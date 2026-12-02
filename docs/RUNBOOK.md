@@ -216,6 +216,11 @@ Quick orientation:
   incidents are urgent but not instant data outages.
 - The operator's view: `printf 'node sync\r\n' | nc <operator-svc> 12120`
   (roles: 0=master 1=slave 2=proxy; states: 0=active 1=prepare 2=down).
+  A TCP connect on 12120 does not mean the index is served: while the operator
+  waits for the first-build approval it answers every request with
+  `SERVER_ERROR first_build_approval_pending`. The index is served only if
+  `node sync` returns NODE lines ending in `END` (the SAF-09 E2E checks use
+  exactly this).
 - Useful log greps (operator): `CIRCUIT BREAKER TRIPPED`, `LEASE CHECK`,
   `LEASE FENCE`, `WARNING: node .* Prepare`, `Promoting Slave`,
   `topology changed` ([lease check](#lease-check) explains the two LEASE

@@ -238,6 +238,9 @@ namespace test_external_follower
 		metrics_formatter::stats_list st;
 		st.push_back(make_pair(string("own_partition"), string("3")));
 		vector<external_follower_registry::record> v = external_follower_registry::instance().get_records();
+		ostringstream n;
+		n << v.size();
+		st.push_back(make_pair(string("external_followers"), n.str()));
 		for (size_t i = 0; i < v.size(); i++) {
 			vector<pair<string, uint64_t> > f = external_follower_registry::record_stats(v[i], now);
 			for (size_t j = 0; j < f.size(); j++) {

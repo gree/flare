@@ -134,7 +134,48 @@ TimeoutStopSec=60
 
 停止中の snapshot は次のファイルの境で止まる（swap は始まらない）。再起動は耐久 cursor の続きから（`following` のまま止まっていたとき）か、取り直し（`seeding` のとき）。
 
-## 8. まだないもの
+## 8. Restore from the standby（F4）
+
+元のクラスタのどの copy も失われたとき、standby の data_dir から**新しい** operator 管理のクラスタを作り直す。standby の中身は「follower が適用した位置（`STANDBY_STATUS` の `cursor`）まで」で、それより後に元のクラスタが ACK した書き込みは入っていない（非同期の複製）。
+
+### 8.1 方式の比較と選択
+
+| 方式 | 内容 | 判断 |
+|---|---|---|
+| **A. 単発の push（採用）** `flared --wal-standby-restore` | follower を止めた data_dir を開き、新クラスタの client ポートへ既存の `repl_snapshot_push` の client 側をそのまま走らせる | 新クラスタ側は既存の受け口（master への REDIRECT、fresh 判定、検証、swap、replica への fan-out）だけを使う。新しい wire も operator の変更もない。standby の DB は読むだけ（checkpoint を作って消す）。partition ごとに再実行できる |
+| B. standby の data_dir で通常の flared を起動 | node map のある flared として push の source にする | 新クラスタの node でも何でもない flared に cluster の identity・node map・`cluster-replication` の設定を持たせることになる。standby の DB の上でサーバが書き込める状態になる。不採用 |
+| C. ファイルを PVC に戻す（backupBootstrap / restore hook） | EBS の snapshot や data_dir を各 pod の PVC に置く | 全 replica に手でコピーする必要があり、履歴の採用（`plan-restore-adoption.md`）の承認も要る。push は master に 1 回送れば replica へ fan-out される。A が使えないときの代替 |
+
+A で足りなかったのは「follower の per-partition な data_dir から push を始める口」だけだった（push の client は `storage` と接続だけを必要とし、cluster を使わない）。これを `flared --wal-standby-restore` として追加した（`wal_standby::main_restore`、規則は `check_restore` / `validate_restore_partitions`）。
+
+### 8.2 手順
+
+1. **follower を止める**（`systemctl stop`）。止まらないうちは RocksDB の LOCK で open が失敗し（終了コード 4）、push は始まらない。`STANDBY_STATUS` の最後の `cursor` を控える（この位置までが復元できる範囲）。
+2. **新しいクラスタを作る**。partition 数は standby の `[partition N]` の数に**一致**させる（N は 0..n-1。push は partition N を新クラスタの partition N へ送る）。replica 数は自由。`spec.clusterReplication.enabled` は `false` のまま。`flare.gree.net/first-build-approved=<新しい FlareCluster の UID>` を付ける（[RUNBOOK](RUNBOOK.md#node-map-lost) の初回構築の承認）。全 partition に Active な master ができ、`curr_items` が 0 であるのを待つ。
+3. **push する**。新クラスタの client ポートに届く host から:
+   ```
+   flared --wal-standby-restore /etc/flare/standby.conf flare-0.new.example:12121
+   ```
+   設定は follower と同じファイル（`data_dir` と partition 番号だけを使う）。どの node でもよい（master でなければ REDIRECT を追う）。まず**全 partition の記録を検査してから**1 つずつ push し、標準出力に 1 行ずつ出す:
+   ```
+   restore partition=0 result=pushed cursor=123456 epoch=… master_id=… destination=…:12121
+   ```
+   push するのは follower が `following` と記録した copy だけ。`seeding` の途中・記録なし・記録と食い違う copy・swap の途中（`.flare_restore_pending`）は終了コード 3 で、何も送らない。
+   終了コード: 0 全 partition を push、2 設定・引数、3 copy が使えない、4 DB を開けない、5 新クラスタが断った・転送が失敗。
+4. **確かめる**。各 master の `stats` の `curr_items` が standby の copy（`flared --dump-checkpoint <data_dir>/flare.rocksdb` の key 数）と一致、replica も同じ数、standby の dump と新クラスタの `dump`（key と value）が一致。新クラスタへの set が成功し replica に複製される。
+5. **client を切り替える**。切替の後に元のクラスタが戻らないようにしてから（戻ると 2 つの履歴ができる）、接続先を新クラスタへ。
+6. standby を新クラスタの standby にしたいときは、古い data_dir を捨て、`discovery` を新クラスタへ変えて follower を新しい（空の）data_dir で起動する（新クラスタの history は元の master_id を引き継ぐが、follower は identity が変わったと見て取り直す）。
+
+### 8.3 失敗したとき
+
+- 新クラスタは push のたびに**空に近い**ことを求める（4096 key 以下）。push が途中で失敗した partition だけ、`... HOST:PORT PARTITION` で再実行できる（swap の前に落ちていれば新クラスタは空のまま）。すでに push 済みの partition を再実行すると `declined`（`not_fresh`）になる。**終了コード 5 の後に新クラスタの状態が分からないときは、新クラスタを作り直す**（FlareCluster を消して PVC ごと作る）。
+- `SERVER_ERROR partition_count_mismatch`: 新クラスタの partition 数が違う。`snapshot_push_disabled`: 新クラスタ側の `cluster-replication-snapshot-push = false`。
+- push の間 standby の WAL は pin される（push 中に DB の WAL を消さない）。standby の data_dir には checkpoint が一時的にできる（終われば消える）ので、その分の空きが要る。
+- standby の data_dir は push しても変わらない（読み取りと checkpoint のみ）。復元をやり直す前に follower を再起動してはいけない（元のクラスタがないので取り直しが続くだけだが、記録が書き換わる）。
+
+E2E は `wal-standby-restore`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyRestore.lean`）。
+
+## 9. まだないもの
 
 - F1 の継続の記録は flared がまだ書かない。それまで、計画的な切替も含めて master が変わるたびに取り直しになる。
 - サーバ側の資源の上限（follower 1 本、snapshot の同時実行・帯域）と master 側の metrics・警報は `flare-wal-standby-boundary` / F5 の範囲。この follower は client の `max_batches` / `max_bytes` と `snapshot_bwlimit_kbps` で自分を絞るだけで、それを信用しない前提の上限は master 側にまだない。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。

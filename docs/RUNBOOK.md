@@ -1112,6 +1112,19 @@ follows and whether the mismatches follow one source or one path.
 See docs/BACKUP_RESTORE.md for the full procedures (tier-1 checkpoints,
 S3 tier-2, single-partition vs multi-partition restore and its caveats).
 
+### Every copy of the cluster is lost: rebuild from the external standby {#standby-restore}
+
+When a `flared --wal-standby-follow` standby exists (docs/WAL_STANDBY_FOLLOW.md)
+and no copy of the source cluster is left, build a NEW FlareCluster (same
+partition count, first build approved with its own UID, replication off), stop
+the follower and run `flared --wal-standby-restore CONFIG HOST:12121` against
+the new cluster. It pushes each partition's proven copy with
+`repl_snapshot_push`; the new master adopts the history and fans it out to its
+replicas. Writes the old cluster acknowledged after the standby's last `cursor`
+are not in the standby. Verify counts and contents before switching clients.
+Steps, exit codes, retries and the comparison with the other paths:
+docs/WAL_STANDBY_FOLLOW.md §8.
+
 ### FlareBackupStale (warning) {#backup-stale}
 
 The chart's alert `FlareBackupStale` fires when

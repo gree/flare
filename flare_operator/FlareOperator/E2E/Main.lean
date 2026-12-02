@@ -56,6 +56,7 @@ import FlareOperator.E2E.Tests.WebhookTls
 import FlareOperator.E2E.Tests.WalArchive
 import FlareOperator.E2E.Tests.WalFollowRollover
 import FlareOperator.E2E.Tests.WalFollowDrain
+import FlareOperator.E2E.Tests.WalStandbyFollow
 import FlareOperator.E2E.Tests.SlowReconcileLease
 import FlareOperator.E2E.Tests.FirstBuildWait
 import FlareOperator.E2E.Tests.FirstBuildExistingCluster
@@ -163,4 +164,4 @@ def main (args : List String) : IO UInt32 :=
     Tests.BlueGreenMigration.suite,
     Tests.SnapshotPushSeed.suite,
     Tests.WebhookTls.suite
-  ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite]) args
+  ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite]) args

@@ -1,0 +1,470 @@
+/-
+  E2E/Tests/WalStandbyFollow.lean — the external standby follower on kind
+  (issue flare-wal-standby-replayer, F2; docs/WAL_STANDBY_FOLLOW.md).
+
+  What is real here: a REAL cluster (deployCluster: 1 partition x 2 replicas, rocksdb on a PVC,
+  production-like replication, a SMALL WAL archive: 2 MB write buffer, 4 MB archive cap, 60 s TTL)
+  under a client-like write load (LoadWriter: every write is recorded with its reply), and ONE
+  extra pod, `wal-standby`, that runs the product's own `flared --wal-standby-follow` from the
+  flared image. The standby is OUTSIDE the node map: no StatefulSet, no `node` command, the
+  operator never contacts it, nothing connects to it. It reaches the master by itself: it asks
+  `stats nodes` on the cluster's client Service for the Active master of partition 0 and connects
+  out to its 12121 (`repl_sync_wal`, `repl_snapshot`, `stats`).
+
+  The pod's script is a tiny service manager (`while true; flared ...; done`, a pid file, a pause
+  file) so a test can kill the follower the way a crash would (SIGKILL), stop it cleanly to read
+  its database (`flared --dump-checkpoint` on the data directory) and let it start again, as a
+  systemd unit with Restart= does. The follower's state is on an emptyDir that survives the
+  container's restarts inside the pod.
+
+  The standby's database is compared with the master's copy (`dump`, key, value) after the load
+  has stopped and the standby's cursor has reached the master's position:
+
+  T1  seed and follow: the standby seeds itself with repl_snapshot (STANDBY_STATE `following`,
+      seed_count 1), the node map still has the cluster's own two nodes only, and under a
+      60 s write load every ACKed write is on the standby with its value (0 missing) and the
+      standby's copy equals the master's.
+  T2  restart resumes without a re-seed: the follower is SIGKILLed three times under load and
+      comes back each time; seed_count and the follower's identity do not change, no fail-closed
+      stop is recorded, and the copies are equal afterwards (no write missing, no key extra).
+  T3  a master switch (the master pod is force-deleted under load) ends the chain: the standby
+      stops applying, records a fail-closed reason, re-seeds (seed_count +1) from the new
+      master, and is equal to it afterwards with every ACKed write present.
+  T4  lsn_purged: the follower is held while the master writes far more than its WAL archive
+      holds; when it is let go the master answers lsn_purged, the follower fails closed with
+      reason lsn_purged, re-seeds (seed_count +1) and is equal to the master afterwards.
+  T5  the standby never became a node: the operator's map still has exactly the cluster's
+      nodes, none of them is the standby, and the operator's log never names it.
+
+  The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
+-/
+import FlareOperator.E2E.Framework
+import FlareOperator.E2E.Helpers
+import FlareOperator.E2E.Setup
+import FlareOperator.E2E.NodeOpsHarness
+import FlareOperator.E2E.LoadWriter
+import FlareOperator.Kubectl
+
+namespace FlareOperator.E2E.Tests.WalStandbyFollow
+
+open FlareOperator.E2E
+open FlareOperator.E2E.Helpers
+open FlareOperator.E2E.Setup
+open FlareOperator.E2E.NodeOps
+open FlareOperator.Kubectl
+
+def cfg : ClusterConfig :=
+  { name := "walsb", «namespace» := "flare-wal-standby", partitions := 1, replicas := 2,
+    debugPod := "debug-wal-standby", storageBackend := "rocksdb", usePvc := true,
+    operatorName := "flare-operator-walsb",
+    flaredMemoryLimit := "2Gi", flaredMemoryRequest := "1Gi", flaredCpuLimit := "2",
+    -- a SMALL archive: the size cap binds, so a held follower loses its position (T4)
+    extraFlaredConf :=
+      "rocksdb-write-buffer-size-mb = 2\nrocksdb-wal-ttl-seconds = 60\nrocksdb-wal-size-limit-mb = 4\nrocksdb-block-cache-size-mb = 64" }
+
+private def ns : String := cfg.«namespace»
+private def debugPod : String := cfg.debugPod
+private def port : Nat := cfg.flarePort
+private def standbyPod : String := "wal-standby"
+private def extHost : String := s!"{cfg.name}-nodes-external.{ns}.svc.cluster.local"
+
+private def ctx (test : String) : Ctx := { cfg := cfg, suite := "wal-standby-follow", test := test }
+
+/-! ## The standby pod -/
+
+/-- The standby's configuration: it finds the master through the client Service (`stats nodes`).
+    Requests are bounded; the re-seed pause is short so a test does not wait a minute. -/
+private def standbyConf : String := s!"discovery = {extHost}:12121
+max_batches = 500
+max_response_bytes = 1048576
+poll_interval_ms = 100
+retry_initial_ms = 500
+retry_max_ms = 5000
+reseed_min_interval_s = 5
+status_interval_s = 2
+block_cache_mb = 32
+write_buffer_mb = 16
+[partition 0]
+data_dir = /data/p0
+"
+
+/-- A tiny service manager, as `Restart=on-failure` would be: the follower runs in the
+    background (its pid is in /data/pid), the exit is logged in /data/exits and it is started
+    again unless /data/pause exists. -/
+private def standbyScript : String := s!"mkdir -p /data/p0
+cat > /data/standby.conf <<EOF
+{standbyConf}EOF
+while true; do
+  if [ -f /data/pause ]; then sleep 1; continue; fi
+  flared --wal-standby-follow /data/standby.conf &
+  echo $! > /data/pid
+  wait $!
+  echo \"exit $? $(date +%s)\" >> /data/exits
+  sleep 1
+done
+"
+
+private def indentBlock (s : String) (n : Nat) : String :=
+  String.intercalate "\n" (((s.splitOn "\n").filter (· != "")).map fun l => "".pushn ' ' n ++ l)
+
+private def standbyPodYaml : String := s!"apiVersion: v1
+kind: Pod
+metadata:
+  name: {standbyPod}
+  namespace: {ns}
+  labels:
+    app: wal-standby
+spec:
+  restartPolicy: Never
+  containers:
+    - name: standby
+      image: {cfg.flaredImage}
+      imagePullPolicy: {pullPolicyFor cfg.flaredImageOverride}
+      command: [\"sh\", \"-c\"]
+      args:
+        - |
+{indentBlock standbyScript 10}
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      emptyDir: \{}
+"
+
+/-- A command in the standby pod. -/
+private def sx (cmd : String) : IO (Except String String) :=
+  kubectl ["exec", standbyPod, "-n", ns, "--", "sh", "-c", cmd]
+
+/-- `key=value` of the follower's status line. -/
+private def kv (line key : String) : Option String :=
+  ((line.splitOn " ").filter (!·.isEmpty)).findSome? fun t =>
+    if t.startsWith s!"{key}=" then some (t.drop (key.length + 1)) else none
+
+/-- The follower's last status line (STANDBY_STATUS), `none` = not written yet. -/
+private def status : IO (Option String) := do
+  match ← sx "cat /data/p0/STANDBY_STATUS 2>/dev/null" with
+  | .ok o => let t := o.trim; return if t.startsWith "standby " then some t else none
+  | .error _ => return none
+
+private def statusField (key : String) : IO (Option String) := do
+  return (← status).bind fun l => kv l key
+
+private def statusNat (key : String) : IO (Option Nat) := do
+  return (← statusField key).bind (·.toNat?)
+
+/-- A field of the durable record (STANDBY_STATE), `none` = no record. -/
+private def stateField (key : String) : IO (Option String) := do
+  match ← sx "cat /data/p0/STANDBY_STATE 2>/dev/null" with
+  | .ok o =>
+    return ((o.splitOn "\n").map (·.trim)).findSome? fun l =>
+      if l.startsWith s!"{key} " then some (l.drop (key.length + 1)) else none
+  | .error _ => return none
+
+private def seedCount : IO (Option Nat) := do
+  return (← stateField "seed_count").bind (·.toNat?)
+
+private def following : IO Bool := do
+  return (← stateField "phase") == some "following"
+
+/-- Lines in /data/exits: how many times the follower process ended. -/
+private def exitCount : IO Nat := do
+  match ← sx "wc -l < /data/exits 2>/dev/null || echo 0" with
+  | .ok o => return o.trim.toNat?.getD 0
+  | .error _ => return 0
+
+/-- Hold the follower: it is not started again, and the running one is stopped (`TERM`). -/
+private def stopStandby : IO Bool := do
+  discard <| sx "touch /data/pause; kill -TERM $(cat /data/pid) 2>/dev/null; true"
+  waitForCondition "the follower process is gone" 90 do
+    match ← sx "kill -0 $(cat /data/pid) 2>/dev/null && echo up || echo down" with
+    | .ok o => return containsSubstr o "down"
+    | .error _ => return false
+
+private def startStandby : IO Unit :=
+  discard <| sx "rm -f /data/pause"
+
+/-- A crash: SIGKILL, no clean stop. The pod's script starts it again. -/
+private def killStandby : IO Unit :=
+  discard <| sx "kill -9 $(cat /data/pid) 2>/dev/null; true"
+
+/-! ## The cluster -/
+
+private def statsOf (ip : String) : IO (Option String) := do
+  match ← execInDebugPod debugPod ns s!"printf 'stats\\r\\n' | nc -w 3 {ip} {port}" with
+  | .ok o => return if containsSubstr o "END" then some o else none
+  | .error _ => return none
+
+private def statNat (ip key : String) : IO (Option Nat) := do
+  return (← statsOf ip).bind fun o => (statOf o key).bind (·.toNat?)
+
+/-- (master pod, master ip) of partition 0 in the operator's map. -/
+private def master : IO (Option (String × String)) := do
+  let sync ← operatorTcpCmd debugPod ns cfg.operatorName cfg.operatorPort "node sync"
+  match findMasterFqdn (parseNodeSync sync) 0 with
+  | none => return none
+  | some f =>
+    let pod := podOfFqdn f
+    match ← getPodIp pod ns with
+    | some ip => return some (pod, ip)
+    | none => return none
+
+/-- Every key and value of a database in the `dump` framing (the master's `dump` and
+    `flared --dump-checkpoint` frame alike): `none` = no END (not a complete dump). -/
+private def parseDump (out : String) : Option (List (String × String)) := Id.run do
+  let mut acc : List (String × String) := []
+  let mut pending : Option String := none
+  let mut ended := false
+  for raw in out.splitOn "\n" do
+    let l := (raw.replace "\r" "").trim
+    match pending with
+    | some k =>
+      acc := (k, l) :: acc
+      pending := none
+    | none =>
+      if l.startsWith "VALUE " then pending := ((l.splitOn " ").drop 1).head?
+      else if l == "END" then ended := true
+  return if ended then some acc.reverse else none
+
+/-- The standby's copy, read from its files while the follower is held. -/
+private def standbyCopy : IO (Option (List (String × String))) := do
+  match ← kubectlLong 300 ["exec", standbyPod, "-n", ns, "--", "sh", "-c",
+      "flared --dump-checkpoint /data/p0/flare.rocksdb 2>/dev/null"] with
+  | .ok o => return parseDump o
+  | .error _ => return none
+
+/-- (missing on the standby or another value, extra on the standby) -/
+private def diffCopies (m f : List (String × String)) : Nat × Nat :=
+  let fi : Std.HashMap String String := f.foldl (fun h (k, v) => h.insert k v) {}
+  let mi : Std.HashMap String String := m.foldl (fun h (k, v) => h.insert k v) {}
+  ((m.filter fun (k, v) => fi.get? k != some v).length, (f.filter fun (k, _) => !mi.contains k).length)
+
+/-- The standby has applied everything the master has: its cursor reached the master's position
+    and it is following. -/
+private def waitCaughtUp (timeoutSec : Nat) : IO Bool :=
+  waitForCondition "the standby at the master's position" timeoutSec do
+    match ← master with
+    | none => return false
+    | some (_, ip) =>
+      let head := (← statNat ip "rocksdb_latest_sequence_number").getD 0
+      let cursor := (← statusNat "cursor").getD 0
+      let phase := (← statusField "phase").getD "?"
+      return head > 0 && cursor ≥ head && phase == "following"
+
+/-- After a load has stopped: the standby catches up, is held, and its database is compared
+    with the master's copy; the follower is started again. `none` = the two copies are equal
+    and every ACKed write is on the standby; otherwise what is wrong. -/
+private def verifyEqual (c : Ctx) (acked : List WriteRec) : IO (Option String) := do
+  if !(← waitCaughtUp 300) then
+    return some s!"the standby did not reach the master's position (status: {(← status).getD "none"})"
+  if !(← stopStandby) then return some "the follower did not stop"
+  let copy ← standbyCopy
+  startStandby
+  let some (_, mIp) ← master | return some (unobservable "no master in the operator's map")
+  let some mCopy ← c.ownCopy mIp | return some (unobservable "the master's copy could not be read")
+  let some sCopy := copy | return some (unobservable "the standby's database could not be read")
+  let (missing, extra) := diffCopies mCopy sCopy
+  let lost := missingAcks acked sCopy
+  c.event s!"copies: master {mCopy.length} keys, standby {sCopy.length} keys; missing on the standby {missing}, extra on the standby {extra}; ACKed writes {acked.length}, missing {lost.length}"
+  if !lost.isEmpty then
+    return some s!"{lost.length} ACKed write(s) are not on the standby (first: {(lost.head?.map (·.key)).getD "?"})"
+  if missing != 0 || extra != 0 then
+    return some s!"the standby's copy differs from the master's: {missing} missing or with another value, {extra} extra"
+  return none
+
+private def waitFollowing (what : String) (timeoutSec : Nat) : IO Bool :=
+  waitForCondition what timeoutSec do
+    return (← following) && (← statusField "phase") == some "following"
+
+private def ackedOf (res : LoadResult) : List WriteRec :=
+  (res.recs.filter (·.ack)).map (·.toWrite)
+
+/-! ## Tests -/
+
+private def t1 : IO TestResult := do
+  let c := ctx "t1-seed-and-follow"
+  if !(← waitFollowing "the standby seeded and following" 300) then
+    return .fail s!"the standby did not seed (state {(← stateField "phase").getD "none"}, status {(← status).getD "none"})"
+  match ← seedCount with
+  | some 1 => pure ()
+  | other => return .fail s!"seed_count is {other}, expected 1 after the first seed"
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  if !(← c.startLoad "t1" extHost 2 40) then return .fail (notSetUp "the write load did not start")
+  IO.sleep 60000
+  let some res ← c.stopLoad "t1" 2 | return .fail (unobservable "the load's log could not be read")
+  let acked := ackedOf res
+  if acked.length < 500 then return .fail (notSetUp s!"only {acked.length} ACKed writes")
+  match ← verifyEqual c acked with
+  | some why => return .fail why
+  | none =>
+    if (← seedCount) != some 1 then return .fail "the follower re-seeded although nothing changed"
+    return .pass
+
+private def t2 : IO TestResult := do
+  let c := ctx "t2-restart-resumes"
+  if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
+  let some seed0 ← seedCount | return .fail "no durable record"
+  let inc0 ← stateField "local_incarnation"
+  let epoch0 ← stateField "epoch"
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  if !(← c.startLoad "t2" extHost 2 40) then return .fail (notSetUp "the write load did not start")
+  for i in [0:3] do
+    IO.sleep 15000
+    let exits0 ← exitCount
+    killStandby
+    c.event s!"follower killed (SIGKILL) #{i + 1}"
+    let back ← waitForCondition "the follower ran again" 90 do
+      return (← exitCount) > exits0 && (← statusField "phase") == some "following"
+    if !back then
+      discard <| c.stopLoad "t2" 2
+      return .fail s!"the follower did not come back after kill #{i + 1} (status {(← status).getD "none"})"
+  IO.sleep 15000
+  let some res ← c.stopLoad "t2" 2 | return .fail (unobservable "the load's log could not be read")
+  let acked := ackedOf res
+  match ← verifyEqual c acked with
+  | some why => return .fail why
+  | none =>
+    if (← seedCount) != some seed0 then
+      return .fail s!"a restart re-seeded: seed_count {seed0} -> {(← seedCount)}"
+    if (← stateField "local_incarnation") != inc0 || (← stateField "epoch") != epoch0 then
+      return .fail "the follower's identity changed across the restarts"
+    let fc := (← statusNat "failclosed_count").getD 0
+    if fc != 0 then
+      return .fail s!"the restarted follower failed closed {fc} time(s) (reason {(← statusField "failclosed_reason").getD "?"})"
+    return .pass
+
+private def t3 : IO TestResult := do
+  let c := ctx "t3-master-switch"
+  if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
+  let some seed0 ← seedCount | return .fail "no durable record"
+  let some (m0, _) ← master | return .fail (notSetUp "no master in the operator's map")
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  if !(← c.startLoad "t3" extHost 2 30) then return .fail (notSetUp "the write load did not start")
+  IO.sleep 20000
+  c.event s!"the master {m0} is force-deleted"
+  discard <| kubectl ["delete", "pod", m0, "-n", ns, "--force", "--grace-period=0"]
+  let moved ← waitForCondition "another pod is the master" 240 do
+    match ← master with
+    | some (p, _) => return p != m0
+    | none => return false
+  IO.sleep 30000
+  let some res ← c.stopLoad "t3" 2 | return .fail (unobservable "the load's log could not be read")
+  let acked := ackedOf res
+  if !moved then
+    return .fail (notSetUp s!"the master did not move away from {m0}: the chain did not end")
+  -- the chain ended: stopped, a reason, a new seed
+  let reseeded ← waitForCondition "the standby re-seeded from the new master" 300 do
+    return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
+  if !reseeded then
+    return .fail s!"the standby did not re-seed after the master switch (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
+  let reason := (← statusField "failclosed_reason").getD "-"
+  c.event s!"fail-closed reason: {reason}"
+  if reason == "-" then return .fail "the standby re-seeded without recording why it stopped"
+  match ← verifyEqual c acked with
+  | some why => return .fail why
+  | none => return .pass
+
+/-- One paced stream of sets on `ip`: `ticks` ticks of 100 ms, `perTick` sets each. -/
+private def streamWindow (ip pfx : String) (start perTick ticks : Nat) : IO Nat := do
+  let awk := "awk -v s=" ++ toString start ++ " -v n=" ++ toString perTick ++ " -v t=" ++ toString ticks
+    ++ " -v p=" ++ pfx
+    ++ " 'BEGIN{k=s; for(i=0;i<t;i++){for(j=0;j<n;j++){printf \"set %s%d 0 0 16\\r\\n%016d\\r\\n\", p, k%200000, k; k++}; fflush(); system(\"sleep 0.1\")}}'"
+  let cmd := "(" ++ awk ++ "; sleep 3) | nc -w 40 " ++ ip ++ " " ++ toString port ++ " | grep -c STORED"
+  let secs := ticks / 10 + 60
+  match ← hostCmd "timeout" ["-k", "5", toString secs, "kubectl", "exec", debugPod, "-n", ns, "--", "sh", "-c", cmd] with
+  | .ok o => return o.trim.toNat?.getD 0
+  | .error _ => return 0
+
+/-- The master no longer serves `cursor`: asked without an identity it answers lsn_purged. -/
+private def purged (ip : String) (cursor : Nat) : IO Bool := do
+  match ← execInDebugPod debugPod ns s!"printf 'repl_sync_wal {cursor} - - 1 1\\r\\n' | nc -w 5 {ip} {port}" with
+  | .ok o => return containsSubstr o "lsn_purged"
+  | .error _ => return false
+
+private def t4 : IO TestResult := do
+  let c := ctx "t4-lsn-purged"
+  if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
+  if !(← waitCaughtUp 120) then return .fail (notSetUp "the standby is not at the master's position")
+  let some seed0 ← seedCount | return .fail "no durable record"
+  let cursor0 := (← statusNat "cursor").getD 0
+  if cursor0 == 0 then return .fail (notSetUp "the follower has no cursor")
+  let some (_, mIp) ← master | return .fail (notSetUp "no master in the operator's map")
+  -- hold the follower, then write far more than the archive holds
+  if !(← stopStandby) then return .fail "the follower did not stop"
+  let mut isPurged := false
+  for round in [0:6] do
+    if !isPurged then
+      let ts ← (List.range 4).mapM fun i =>
+        IO.asTask (streamWindow mIp (String.singleton (Char.ofNat (97 + i))) 0 500 100)
+      let mut stored := 0
+      for t in ts do
+        stored := stored + (match ← IO.wait t with | .ok v => v | .error _ => 0)
+      c.event s!"round {round + 1}: {stored} STORED while the follower is held at {cursor0}"
+      -- the archive is looked at every 30 s (60 s TTL)
+      for _ in [0:4] do
+        if !isPurged then
+          IO.sleep 15000
+          isPurged ← purged mIp cursor0
+  if !isPurged then
+    startStandby
+    return .fail (notSetUp s!"the master still serves the follower's position {cursor0} after the writes: the archive did not roll over")
+  startStandby
+  let reseeded ← waitForCondition "the standby re-seeded after lsn_purged" 480 do
+    return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
+  if !reseeded then
+    return .fail s!"the standby did not re-seed (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
+  let reason := (← statusField "failclosed_reason").getD "-"
+  c.event s!"fail-closed reason: {reason}"
+  if reason != "lsn_purged" then return .fail s!"the follower stopped for `{reason}`, expected lsn_purged"
+  match ← verifyEqual c [] with
+  | some why => return .fail why
+  | none => return .pass
+
+private def t5 : IO TestResult := do
+  let sync ← operatorTcpCmd debugPod ns cfg.operatorName cfg.operatorPort "node sync"
+  let entries := parseNodeSync sync
+  let ip := (← getPodIp standbyPod ns).getD "NO-IP"
+  if entries.length != cfg.partitions * cfg.replicas then
+    return .fail s!"the operator's map has {entries.length} node(s), expected {cfg.partitions * cfg.replicas}:\n{sync.take 400}"
+  if entries.any (fun e => containsSubstr e.fqdn standbyPod) || containsSubstr sync ip then
+    return .fail s!"the standby is in the operator's map:\n{sync.take 400}"
+  let opLog ← kubectlLogsLabel s!"app={cfg.operatorName}" ns 5000
+  if containsSubstr opLog standbyPod || containsSubstr opLog ip then
+    return .fail "the operator's log names the standby"
+  return .pass
+
+def suite : TestSuite := {
+  name := "wal-standby-follow"
+  setup := do
+    cleanupCluster cfg
+    deployCluster cfg
+    discard <| waitClusterSettled cfg
+    match ← kubectlApplyStdin standbyPodYaml with
+    | .ok _ => pure ()
+    | .error e => throw (IO.userError s!"the standby pod could not be created: {e.take 300}")
+    if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
+      throw (IO.userError "the standby pod did not become Ready")
+  onFailure := do
+    dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
+    IO.eprintln s!"# standby status: {(← status).getD "none"}"
+    IO.eprintln s!"# standby state: {(← sx "cat /data/p0/STANDBY_STATE 2>&1; echo; cat /data/exits 2>&1").toOption.getD ""}"
+    IO.eprintln s!"# standby log: {(← kubectlLogs standbyPod ns 200)}"
+  teardown := do
+    discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
+    cleanupCluster cfg
+  tests := [
+    { name := "T1: the standby seeds with repl_snapshot and follows under load: every ACKed write is on it (0 missing) and its copy equals the master's", run := t1 },
+    { name := "T2: the follower is killed (SIGKILL) under load: it resumes from its durable cursor without a re-seed and the copies are equal", run := t2 },
+    { name := "T3: a master switch ends the chain: the standby stops, records why, re-seeds from the new master and is equal to it", run := t3 },
+    { name := "T4: lsn_purged: the held follower finds its position purged, fails closed, re-seeds and is equal to the master", run := t4 },
+    { name := "T5: the standby never became a node: it is not in the operator's map and the operator never names it", run := t5 }
+  ]
+}
+
+end FlareOperator.E2E.Tests.WalStandbyFollow

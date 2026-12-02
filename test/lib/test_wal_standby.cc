@@ -23,6 +23,12 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <signal.h>
+#include <pthread.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <connection_tcp.h>
 
 #include <boost/lexical_cast.hpp>
 
@@ -311,7 +317,7 @@ namespace test_wal_standby {
 		cppcut_assert_equal(f.l0 + applied, f.stg->get_repl_last_lsn());
 		expect_prefix(f, 10, applied);
 		string detail;
-		const slice_class got = classify_slice(o.result, o.rc == 0 || o.result != op_repl_sync_wal::client_protocol_error, o.fault, detail);
+		const slice_class got = classify_slice(o.result, o.fault, detail);
 		cut_assert_equal_int(sc, got);
 		cut_assert_equal_int(act, judge_slice(got, detail, 1, 3).act);
 	}
@@ -446,7 +452,7 @@ namespace test_wal_standby {
 		cppcut_assert_equal(f.l0, f.stg->get_repl_last_lsn());
 		expect_prefix(f, 10, 0);
 		string detail;
-		cut_assert_equal_int(sc_identity_changed, classify_slice(o.result, true, o.fault, detail));
+		cut_assert_equal_int(sc_identity_changed, classify_slice(o.result, o.fault, detail));
 		// another lineage
 		reply = good;
 		reply.replace(eb, ee - eb, "EPOCH " + f.epoch + " 99 " + f.src_inc + " OTHER-MASTER\r\n");
@@ -469,7 +475,7 @@ namespace test_wal_standby {
 		cppcut_assert_equal(f.l0, f.stg->get_repl_last_lsn());
 		expect_prefix(f, 10, 0);
 		string detail;
-		const slice_class sc = classify_slice(o.result, true, o.fault, detail);
+		const slice_class sc = classify_slice(o.result, o.fault, detail);
 		cut_assert_equal_int(sc_identity_changed, sc);
 		// F1's decision with no evidence: the chain ends
 		local_view l;
@@ -497,17 +503,17 @@ namespace test_wal_standby {
 		outcome o = follow(f, "SERVER_ERROR lsn_purged\r\n");
 		cut_assert_equal_int(op_repl_sync_wal::client_lsn_purged, o.result);
 		string detail;
-		cut_assert_equal_int(sc_cursor_purged, classify_slice(o.result, true, o.fault, detail));
+		cut_assert_equal_int(sc_cursor_purged, classify_slice(o.result, o.fault, detail));
 		cut_assert_equal_int(act_reseed, judge_slice(sc_cursor_purged, detail, 1, 3).act);
 		o = follow(f, "SERVER_ERROR lsn_ahead 5\r\n");
 		cut_assert_equal_int(op_repl_sync_wal::client_lsn_ahead, o.result);
-		cut_assert_equal_int(sc_cursor_ahead, classify_slice(o.result, true, o.fault, detail));
+		cut_assert_equal_int(sc_cursor_ahead, classify_slice(o.result, o.fault, detail));
 		o = follow(f, "SERVER_ERROR master_id_mismatch OTHER\r\n");
 		cut_assert_equal_int(op_repl_sync_wal::client_master_id_mismatch, o.result);
-		cut_assert_equal_int(sc_identity_changed, classify_slice(o.result, true, o.fault, detail));
+		cut_assert_equal_int(sc_identity_changed, classify_slice(o.result, o.fault, detail));
 		o = follow(f, "SERVER_ERROR generations_unavailable\r\n");
 		cut_assert_equal_int(op_repl_sync_wal::client_no_epoch, o.result);
-		cut_assert_equal_int(sc_identity_changed, classify_slice(o.result, true, o.fault, detail));
+		cut_assert_equal_int(sc_identity_changed, classify_slice(o.result, o.fault, detail));
 		cppcut_assert_equal(f.l0, f.stg->get_repl_last_lsn());
 		close_fixture(f);
 	}
@@ -520,7 +526,7 @@ namespace test_wal_standby {
 			const outcome o = follow(f, string("SERVER_ERROR ") + errors[i] + "\r\n");
 			cut_assert_equal_int(op_repl_sync_wal::client_unknown_reply, o.result);
 			string detail;
-			const slice_class sc = classify_slice(o.result, true, o.fault, detail);
+			const slice_class sc = classify_slice(o.result, o.fault, detail);
 			cut_assert_equal_int(sc_unprovable, sc);
 			cut_assert_equal_int(act_retry, judge_slice(sc, detail, 1, 3).act);
 			cut_assert_equal_int(act_reseed, judge_slice(sc, detail, 3, 3).act);
@@ -537,12 +543,13 @@ namespace test_wal_standby {
 		// the stream ends in the middle of the 5th batch: the 4 verified batches stay applied
 		reply.erase(offs[4] + 30);
 		const outcome o = follow(f, reply);
-		cut_assert_equal_int(op_repl_sync_wal::client_protocol_error, o.result);
+		// a stream that ends inside a batch is the connection breaking (the reply read stage)
+		cut_assert_true(o.result == op_repl_sync_wal::client_transport_error || o.result == op_repl_sync_wal::client_protocol_error);
 		cut_assert_equal_string("", o.fault.c_str());
 		cppcut_assert_equal(f.l0 + 4, f.stg->get_repl_last_lsn());
 		expect_prefix(f, 10, 4);
 		string detail;
-		const slice_class sc = classify_slice(o.result, false, o.fault, detail);
+		const slice_class sc = classify_slice(o.result, o.fault, detail);
 		cut_assert_equal_int(sc_transport, sc);
 		cut_assert_equal_int(act_retry, judge_slice(sc, detail, 1, 3).act);
 		close_fixture(f);
@@ -565,27 +572,217 @@ namespace test_wal_standby {
 	}
 	// }}}
 
+
+	// {{{ a REAL socket: a transport failure keeps the cursor and never re-seeds
+	enum peer_mode { peer_reset_at_once, peer_close_after_request, peer_send_then_close };
+
+	struct peer {
+		int listen_fd;
+		int port;
+		peer_mode mode;
+		string reply;
+		pthread_t th;
+		bool joined;
+		peer(peer_mode m, const string& r = ""): listen_fd(-1), port(0), mode(m), reply(r), joined(false) {}
+	};
+
+	static void* peer_main(void* arg) {
+		peer* p = static_cast<peer*>(arg);
+		const int fd = accept(p->listen_fd, NULL, NULL);
+		if (fd < 0) {
+			return NULL;
+		}
+		if (p->mode == peer_reset_at_once) {
+			struct linger lg;
+			lg.l_onoff = 1;
+			lg.l_linger = 0;
+			setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+			close(fd);			// RST: the client's next write fails
+			return NULL;
+		}
+		// the request line
+		string req;
+		char ch;
+		while (req.find('\n') == string::npos && read(fd, &ch, 1) == 1) {
+			req += ch;
+		}
+		if (p->mode == peer_send_then_close) {
+			size_t off = 0;
+			while (off < p->reply.size()) {
+				const ssize_t n = write(fd, p->reply.data() + off, p->reply.size() - off);
+				if (n <= 0) break;
+				off += n;
+			}
+		}
+		close(fd);				// no END: the reply stream breaks
+		return NULL;
+	}
+
+	void start_peer(peer& p) {
+		p.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+		cut_assert_operator(p.listen_fd, >=, 0);
+		struct sockaddr_in a;
+		memset(&a, 0, sizeof(a));
+		a.sin_family = AF_INET;
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		a.sin_port = 0;
+		cut_assert_equal_int(0, bind(p.listen_fd, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)));
+		cut_assert_equal_int(0, listen(p.listen_fd, 4));
+		socklen_t l = sizeof(a);
+		cut_assert_equal_int(0, getsockname(p.listen_fd, reinterpret_cast<struct sockaddr*>(&a), &l));
+		p.port = ntohs(a.sin_port);
+		cut_assert_equal_int(0, pthread_create(&p.th, NULL, &peer_main, &p));
+	}
+	void stop_peer(peer& p) {
+		if (!p.joined) {
+			pthread_join(p.th, NULL);
+			p.joined = true;
+		}
+		close(p.listen_fd);
+	}
+
+	// one attempt over a real connection_tcp, as partition_runner::_follow_once does it.
+	// `settle`: wait for the peer to be gone (and its RST to arrive) before the request goes out.
+	outcome follow_over_socket(fixture& f, peer& p, bool settle) {
+		signal(SIGPIPE, SIG_IGN);		// flared ignores it too: a write to a reset peer is an error, not a signal
+		connection_tcp* t = new connection_tcp("127.0.0.1", p.port);
+		t->set_connect_timeout_ms(2000);
+		t->set_connect_retry_limit(1);
+		t->set_read_timeout(2000);
+		shared_connection c(t);
+		cut_assert_equal_int(0, c->open());
+		if (settle) {
+			pthread_join(p.th, NULL);
+			p.joined = true;
+			usleep(200000);
+		}
+		const uint64_t cursor = f.stg->get_repl_last_lsn();
+		op_repl_sync_wal op(c, f.stg);
+		op.set_follow_strict(true);
+		op.set_expected_source(f.src_inc, f.mid);
+		outcome o;
+		o.rc = op.run_client_follow(cursor, f.mid, f.stg->get_source_epoch(), f.loc_inc, 1000, 4 << 20);
+		o.result = static_cast<int>(op.get_client_result());
+		o.fault = op.get_wire_fault();
+		o.more = op.get_more_available();
+		return o;
+	}
+
+	// what partition_runner does with one attempt's result: the unprovable counter and the verdict
+	action runner_verdict(const outcome& o, unsigned& unprovable) {
+		string detail;
+		const slice_class sc = classify_slice(o.result, o.fault, detail);
+		if (sc == sc_unprovable) {
+			unprovable++;
+		} else if (sc == sc_ok) {
+			unprovable = 0;
+		}
+		return judge_slice(sc, detail, unprovable, 3).act;
+	}
+
+	void test_socket_request_write_failure_keeps_the_cursor_and_retries() {
+		fixture f;
+		open_fixture(f, 10);
+		const uint64_t c0 = f.stg->get_repl_last_lsn();
+		unsigned unprovable = 0;
+		for (int i = 0; i < 6; i++) {		// well past unprovable_limit
+			peer p(peer_reset_at_once);
+			start_peer(p);
+			const outcome o = follow_over_socket(f, p, true);
+			cut_assert_operator(o.rc, <, 0);
+			cut_assert_equal_int(op_repl_sync_wal::client_transport_error, o.result);
+			cut_assert_equal_int(act_retry, runner_verdict(o, unprovable));
+			cppcut_assert_equal(c0, f.stg->get_repl_last_lsn());
+			stop_peer(p);
+		}
+		cppcut_assert_equal(static_cast<unsigned>(0), unprovable);
+		expect_prefix(f, 10, 0);
+		close_fixture(f);
+	}
+
+	void test_socket_reply_read_failure_keeps_the_cursor_and_retries() {
+		fixture f;
+		open_fixture(f, 10);
+		const uint64_t c0 = f.stg->get_repl_last_lsn();
+		unsigned unprovable = 0;
+		for (int i = 0; i < 6; i++) {
+			peer p(peer_close_after_request);
+			start_peer(p);
+			const outcome o = follow_over_socket(f, p, false);
+			stop_peer(p);
+			cut_assert_operator(o.rc, <, 0);
+			cut_assert_equal_int(op_repl_sync_wal::client_transport_error, o.result);
+			cut_assert_equal_int(act_retry, runner_verdict(o, unprovable));
+			cppcut_assert_equal(c0, f.stg->get_repl_last_lsn());
+		}
+		cppcut_assert_equal(static_cast<unsigned>(0), unprovable);
+		expect_prefix(f, 10, 0);
+		close_fixture(f);
+	}
+
+	void test_socket_cut_mid_reply_keeps_the_verified_part_and_retries() {
+		fixture f;
+		open_fixture(f, 10);
+		string reply = serve(f, f.l0);
+		const vector<size_t> offs = record_offsets(reply);
+		reply.erase(offs[4] + 30);		// the connection drops inside the 5th batch
+		peer p(peer_send_then_close, reply);
+		start_peer(p);
+		const outcome o = follow_over_socket(f, p, false);
+		stop_peer(p);
+		cut_assert_true(o.result == op_repl_sync_wal::client_transport_error || o.result == op_repl_sync_wal::client_protocol_error);
+		unsigned unprovable = 0;
+		cut_assert_equal_int(act_retry, runner_verdict(o, unprovable));
+		cppcut_assert_equal(f.l0 + 4, f.stg->get_repl_last_lsn());		// the 4 verified batches stay, nothing is lost or re-seeded
+		expect_prefix(f, 10, 4);
+		// the retry from the kept cursor finishes the job
+		const outcome o2 = follow(f, serve(f, f.stg->get_repl_last_lsn()));
+		cut_assert_equal_int(op_repl_sync_wal::client_success, o2.result);
+		expect_prefix(f, 10, 10);
+		close_fixture(f);
+	}
+
+	void test_socket_genuine_unknown_reply_still_counts_toward_the_limit() {
+		fixture f;
+		open_fixture(f, 10);
+		unsigned unprovable = 0;
+		for (int i = 1; i <= 3; i++) {
+			peer p(peer_send_then_close, "SERVER_ERROR something_new\r\n");
+			start_peer(p);
+			const outcome o = follow_over_socket(f, p, false);
+			stop_peer(p);
+			cut_assert_equal_int(op_repl_sync_wal::client_unknown_reply, o.result);
+			// the 1st and 2nd are retried, the 3rd (unprovable_limit) re-seeds
+			cut_assert_equal_int(i < 3 ? act_retry : act_reseed, runner_verdict(o, unprovable));
+			cppcut_assert_equal(f.l0, f.stg->get_repl_last_lsn());
+		}
+		cppcut_assert_equal(static_cast<unsigned>(3), unprovable);
+		close_fixture(f);
+	}
+	// }}}
+
 	// {{{ classification of every result
 	void test_classify_every_result() {
 		string d;
-		struct row { int result; bool transport; slice_class sc; action act1; action act3; };
+		struct row { int result; slice_class sc; action act1; action act3; };
 		const row rows[] = {
-			{ op_repl_sync_wal::client_success, true, sc_ok, act_follow, act_follow },
-			{ op_repl_sync_wal::client_protocol_error, false, sc_transport, act_retry, act_retry },
-			{ op_repl_sync_wal::client_lsn_purged, true, sc_cursor_purged, act_reseed, act_reseed },
-			{ op_repl_sync_wal::client_lsn_ahead, true, sc_cursor_ahead, act_reseed, act_reseed },
-			{ op_repl_sync_wal::client_epoch_mismatch, true, sc_identity_changed, act_reseed, act_reseed },
-			{ op_repl_sync_wal::client_master_id_mismatch, true, sc_identity_changed, act_reseed, act_reseed },
-			{ op_repl_sync_wal::client_no_epoch, true, sc_identity_changed, act_reseed, act_reseed },
-			{ op_repl_sync_wal::client_source_changed, true, sc_identity_changed, act_reseed, act_reseed },
-			{ op_repl_sync_wal::client_wire_fault, true, sc_wire_fault, act_reseed, act_reseed },
-			{ op_repl_sync_wal::client_unknown_reply, true, sc_unprovable, act_retry, act_reseed },
-			{ op_repl_sync_wal::client_not_supported, true, sc_unprovable, act_retry, act_reseed },
-			{ op_repl_sync_wal::client_apply_error, true, sc_unprovable, act_retry, act_reseed },
-			{ op_repl_sync_wal::client_server_error, true, sc_unprovable, act_retry, act_reseed },
+			{ op_repl_sync_wal::client_success, sc_ok, act_follow, act_follow },
+			{ op_repl_sync_wal::client_protocol_error, sc_transport, act_retry, act_retry },
+			{ op_repl_sync_wal::client_transport_error, sc_transport, act_retry, act_retry },
+			{ op_repl_sync_wal::client_lsn_purged, sc_cursor_purged, act_reseed, act_reseed },
+			{ op_repl_sync_wal::client_lsn_ahead, sc_cursor_ahead, act_reseed, act_reseed },
+			{ op_repl_sync_wal::client_epoch_mismatch, sc_identity_changed, act_reseed, act_reseed },
+			{ op_repl_sync_wal::client_master_id_mismatch, sc_identity_changed, act_reseed, act_reseed },
+			{ op_repl_sync_wal::client_no_epoch, sc_identity_changed, act_reseed, act_reseed },
+			{ op_repl_sync_wal::client_source_changed, sc_identity_changed, act_reseed, act_reseed },
+			{ op_repl_sync_wal::client_wire_fault, sc_wire_fault, act_reseed, act_reseed },
+			{ op_repl_sync_wal::client_unknown_reply, sc_unprovable, act_retry, act_reseed },
+			{ op_repl_sync_wal::client_not_supported, sc_unprovable, act_retry, act_reseed },
+			{ op_repl_sync_wal::client_apply_error, sc_unprovable, act_retry, act_reseed },
+			{ op_repl_sync_wal::client_server_error, sc_unprovable, act_retry, act_reseed },
 		};
 		for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-			const slice_class got = classify_slice(rows[i].result, rows[i].transport, "x", d);
+			const slice_class got = classify_slice(rows[i].result, "x", d);
 			cut_assert_equal_int(rows[i].sc, got);
 			// 1st occurrence / 3rd in a row (the limit); identity changes are judged with the identity read
 			if (got != sc_identity_changed) {

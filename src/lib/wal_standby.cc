@@ -107,12 +107,17 @@ int mkdir_p(const std::string& path) {
 	return (stat(path.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) ? 0 : -1;
 }
 
+// A flag one thread raises and another reads. volatile orders nothing between
+// threads (a data race in C++), so every access goes through these.
+void flag_set(int* f) { __atomic_store_n(f, 1, __ATOMIC_SEQ_CST); }
+bool flag_get(const int* f) { return __atomic_load_n(f, __ATOMIC_SEQ_CST) != 0; }
+
 }	// namespace
 
 // {{{ classification
-slice_class classify_slice(int client_result, bool transport_ok, const std::string& wire_fault, std::string& detail) {
+slice_class classify_slice(int client_result, const std::string& wire_fault, std::string& detail) {
 	detail.clear();
-	if (!transport_ok || client_result == op_repl_sync_wal::client_protocol_error) {
+	if (client_result == op_repl_sync_wal::client_transport_error || client_result == op_repl_sync_wal::client_protocol_error) {
 		// strict follow reports every content fault as client_wire_fault, so a
 		// bare protocol error is the stream breaking: reconnect, keep the position
 		return sc_transport;
@@ -217,8 +222,8 @@ namespace {
 
 class partition_runner {
 public:
-	partition_runner(const config& c, const partition_config& p, volatile int* stopping):
-			_c(c), _p(p), _stopping(stopping), _rdb(NULL), _fatal(false), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
+	partition_runner(const config& c, const partition_config& p, int* stopping):
+			_c(c), _p(p), _stopping(stopping), _rdb(NULL), _fatal(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
 			_unprovable(0), _waits(0), _failclosed_noted(false), _thread_started(false), _cache_port(0), _cache_at_ms(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
@@ -247,7 +252,7 @@ public:
 	void start() {
 		this->_thread_started = pthread_create(&this->_thread, NULL, &partition_runner::_entry, this) == 0;
 		if (!this->_thread_started) {
-			this->_fatal = true;
+			flag_set(&this->_fatal);
 			log_err("partition %d: cannot start its thread", this->_p.partition);
 		}
 	}
@@ -257,7 +262,7 @@ public:
 			this->_thread_started = false;
 		}
 	}
-	bool fatal() const { return this->_fatal; }
+	bool fatal() const { return flag_get(&this->_fatal); }
 
 	partition_status status() {
 		pthread_mutex_lock(&this->_mu);
@@ -270,9 +275,9 @@ public:
 private:
 	const config&			_c;
 	partition_config		_p;
-	volatile int*			_stopping;
+	int*					_stopping;		// shared with the main thread: flag_get / flag_set only
 	storage_rocksdb*		_rdb;
-	volatile bool			_fatal;
+	int						_fatal;			// set by the worker, read by the main thread: flag_get / flag_set only
 	state_record			_state;
 	int64_t					_last_seed_unix;
 	int						_backoff_ms;
@@ -295,7 +300,7 @@ private:
 		return NULL;
 	}
 
-	bool _stop() const { return *this->_stopping != 0 || this->_fatal; }
+	bool _stop() const { return flag_get(this->_stopping) || flag_get(&this->_fatal); }
 
 	void _sleep_ms(int ms) {
 		for (int left = ms; left > 0 && !this->_stop(); left -= 50) {
@@ -337,7 +342,7 @@ private:
 	void _go_fatal(const std::string& why) {
 		log_err("partition %d: FATAL: %s", this->_p.partition, why.c_str());
 		this->_set_error("fatal: " + why);
-		this->_fatal = true;
+		flag_set(&this->_fatal);
 	}
 
 	// {{{ the durable record
@@ -612,10 +617,10 @@ private:
 		op->set_follow_strict(true);
 		op->set_expected_source(lv.state.incarnation, lv.state.master_id);
 		// the REAL epoch, always: the source refuses another history before it sends a batch
-		const int rc = op->run_client_follow(lv.cursor, lv.master_id, lv.epoch, lv.incarnation,
+		// the failing stage is in the result (client_transport_error for a write or read failure)
+		(void)op->run_client_follow(lv.cursor, lv.master_id, lv.epoch, lv.incarnation,
 			this->_c.max_batches, this->_c.max_response_bytes);
 		const int client_result = static_cast<int>(op->get_client_result());
-		const bool transport_ok = (rc == 0) || (client_result != op_repl_sync_wal::client_protocol_error);
 		const uint64_t server_latest = op->get_server_latest_lsn();
 		const bool more = op->get_more_available();
 		const std::string wire_fault = op->get_wire_fault();
@@ -639,7 +644,7 @@ private:
 		pthread_mutex_unlock(&this->_mu);
 
 		std::string detail;
-		const slice_class sc = classify_slice(client_result, transport_ok, wire_fault, detail);
+		const slice_class sc = classify_slice(client_result, wire_fault, detail);
 		verdict v(act_follow, "ok");
 		if (sc == sc_identity_changed) {
 			// read the source's whole identity and let F1's decision rule on it
@@ -713,7 +718,7 @@ int standby::run(volatile sig_atomic_t* stop) {
 		log_err("wal-standby-follow: %s", err.c_str());
 		return exit_usage;
 	}
-	volatile int stopping = 0;
+	int stopping = 0;
 	std::vector<partition_runner*> runners;
 	for (size_t i = 0; i < this->_c.partitions.size(); i++) {
 		runners.push_back(new partition_runner(this->_c, this->_c.partitions[i], &stopping));
@@ -756,7 +761,7 @@ int standby::run(volatile sig_atomic_t* stop) {
 			usleep(200000);
 		}
 	}
-	stopping = 1;
+	flag_set(&stopping);
 	for (size_t i = 0; i < runners.size(); i++) {
 		runners[i]->join();
 	}

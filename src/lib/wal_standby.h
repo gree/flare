@@ -34,7 +34,11 @@ namespace wal_standby {
 
 // Maps one op_repl_sync_wal result (strict follow) into the policy's class.
 // `wire_fault` is op->get_wire_fault(); `detail` gets the text for the reason.
-slice_class classify_slice(int client_result, bool transport_ok, const std::string& wire_fault, std::string& detail);
+// The failing stage is carried by the result itself: connect failures never
+// reach it (the caller retries), a request write failure and a reply read
+// failure are client_transport_error, a malformed stream is
+// client_protocol_error; both keep the cursor and retry.
+slice_class classify_slice(int client_result, const std::string& wire_fault, std::string& detail);
 
 // What the source says about itself on `stats` (the EPOCH line carries the
 // same identity with every reply).

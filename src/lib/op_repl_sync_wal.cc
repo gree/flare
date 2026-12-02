@@ -94,6 +94,9 @@ int op_repl_sync_wal::run_client(uint64_t lsn, const string& master_id) {
 	// increment. (Every other client op wires run_client the same way; see
 	// op::run_client -> _parse_client_parameters.)
 	if (this->_run_client(lsn, master_id) < 0) {
+		// the request never went out: that is the connection, not a server answer
+		// (the initial result, client_server_error, must not be read as one)
+		if (this->_follow_strict) this->_client_result = client_transport_error;
 		return -1;
 	}
 	return this->_parse_text_client_parameters();
@@ -463,6 +466,9 @@ int op_repl_sync_wal::run_client_follow(uint64_t lsn, const string& master_id,
 	this->_server_line_master_id.clear();
 	this->_wire_fault.clear();
 	if (this->_run_client(lsn, master_id) < 0) {
+		// the request never went out: that is the connection, not a server answer
+		// (the initial result, client_server_error, must not be read as one)
+		if (this->_follow_strict) this->_client_result = client_transport_error;
 		return -1;
 	}
 	return this->_parse_text_client_parameters();
@@ -579,7 +585,7 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 		char* p;
 		if (this->_connection->readline(&p) < 0) {
 			log_err("connection error while reading WAL stream", 0);
-			this->_client_result = client_protocol_error;
+			this->_client_result = this->_follow_strict ? client_transport_error : client_protocol_error;
 			return -1;
 		}
 
@@ -777,7 +783,7 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			// Read BATCH line
 			if (this->_connection->readline(&p) < 0) {
 				log_err("connection error while reading BATCH line", 0);
-				if (this->_follow_strict) this->_client_result = client_protocol_error;
+				if (this->_follow_strict) this->_client_result = client_transport_error;
 				return -1;
 			}
 
@@ -842,14 +848,14 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 					|| batch_data == NULL) {
 				log_err("failed to read batch data (size=%zu)", batch_size);
 				if (batch_data) delete[] batch_data;
-				if (this->_follow_strict) this->_client_result = client_protocol_error;
+				if (this->_follow_strict) this->_client_result = client_transport_error;
 				return -1;
 			}
 
 			// Read trailing newline
 			if (this->_connection->readline(&p) < 0) {
 				delete[] batch_data;
-				if (this->_follow_strict) this->_client_result = client_protocol_error;
+				if (this->_follow_strict) this->_client_result = client_transport_error;
 				return -1;
 			}
 			delete[] p;

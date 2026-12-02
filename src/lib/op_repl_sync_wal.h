@@ -65,6 +65,7 @@ public:
 		client_wire_fault       = 10, // the reply itself is not provable: CRC, malformed line, gap, overlap, duplicate (get_wire_fault names it)
 		client_source_changed   = 11, // the EPOCH line names another incarnation / master_id than the one followed
 		client_unknown_reply    = 12, // a server error or a line this client does not know
+		client_transport_error  = 13, // the request could not be written or the reply stream broke: the data is not in question
 	};
 
 protected:

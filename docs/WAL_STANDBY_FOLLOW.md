@@ -134,10 +134,51 @@ TimeoutStopSec=60
 
 停止中の snapshot は次のファイルの境で止まる（swap は始まらない）。再起動は耐久 cursor の続きから（`following` のまま止まっていたとき）か、取り直し（`seeding` のとき）。
 
-## 8. まだないもの
+## 8. 監視と警報
+
+外部 follower の状態は **master の flared が持つ記録だけ**から見る。operator は follower に接続しない。follower 側（EC2 など）の再起動は、その host の service manager（systemd の `Restart=` など）か watchdog の仕事で、警報は人に知らせるだけ。
+
+### metrics
+
+master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し）。ラベルは `partition`（この node の partition。不明なら `-1`）と `follower`（follower のアドレス）。`external-follower-peers` に書いた peer だけが記録されるので、系列の数は `peers の数 × 指標数` で上から決まる（同時に有効なのは `external-follower-max-followers` まで。無接続になった peer の系列は master の再起動まで残る）。外部 follower を設定していない node には出ない。
+
+| metric | 種類 | 意味 |
+| --- | --- | --- |
+| `flare_node_external_followers` | gauge | 記録のある外部 follower の数 |
+| `flare_node_external_follower_cursor_lsn` | gauge | follower が最後に要求した位置（適用済みの位置） |
+| `flare_node_external_follower_source_lsn` | gauge | そのとき master が持っていた最新の位置 |
+| `flare_node_external_follower_lag_lsn` | gauge | `source_lsn - cursor_lsn`（LSN 単位） |
+| `flare_node_external_follower_last_contact_age_seconds` | gauge | 最後の `repl_sync_wal` からの秒数（一度も来ていなければ 0） |
+| `flare_node_external_follower_wal_requests_total` | counter | `repl_sync_wal` の要求数 |
+| `flare_node_external_follower_wal_refused_total` | counter | `external-follower-max-followers` で断った数 |
+| `flare_node_external_follower_lsn_purged_total` | counter | `lsn_purged` を返した数（master の WAL から外れた） |
+| `flare_node_external_follower_snapshots_total` / `_failed_total` / `_refused_total` | counter | snapshot の完了・失敗・断った数 |
+| `flare_node_external_follower_snapshot_bytes_total` / `_seconds_total` | counter | 送った bytes と所要秒の合計 |
+| `flare_node_external_follower_snapshot_last_seconds` | gauge | 最後の snapshot の所要秒 |
+
+**RPO** は、source（master）の最新の位置から follower の適用済みの位置を引いたもの、つまり `flare_node_external_follower_lag_lsn` そのもの（最後に要求が来た時点の値。無接続の間は `last_contact_age_seconds` だけ古くなるので、両方を見る）。LSN は WAL の通し番号で、byte ではない。
+
+### 警報
+
+chart の `PrometheusRule` に入る。既定では出ない。外部 follower を設定した（master が `external-follower-peers` で起動する）cluster だけ `monitoring.prometheusRule.externalFollower.enabled=true` にする（`monitoring.prometheusRule.enabled` も必要）。しきい値は同じ `externalFollower` の下（`lagLsn` `lagFor` `noContactSeconds` `noContactFor` `eventWindow`）。
+
+| 警報 | 条件 | 対処 |
+| --- | --- | --- |
+| `FlareExternalFollowerLagging` | lag が `lagLsn` を `lagFor` の間超え続ける | follower が遅い（帯域・disk・apply）。follower 側の `STANDBY_STATUS` の `lag_seconds` と `last_error` を見る。遅れが WAL の保持を超えると `lsn_purged`（下記）になる |
+| `FlareExternalFollowerNoContact` | 最後の接続から `noContactSeconds` を超えて `noContactFor` 続く | follower が止まった・経路が切れた。follower の host で service manager の状態と log を確認し再起動する（`Restart=on-failure` なら通常は自動で戻る）。master 側では何もしない |
+| `FlareExternalFollowerReseeded` | `eventWindow` の間に snapshot の完了が増えた | 取り直し（re-seed）。**自動**で、手動の操作は要らない。頻発するなら master の切替か遅れが続いている |
+| `FlareExternalFollowerLsnPurged` | `eventWindow` の間に `lsn_purged` が増えた | follower が master の保持する WAL より遅れた。follower は fail closed で止まり、自分で取り直す。繰り返すなら遅れの原因を直す |
+| `FlareExternalFollowerRefused` | `eventWindow` の間に `wal_refused` が増えた | `external-follower-max-followers` を超える peer がつないだ。想定外の follower なら peers の設定を、想定内なら上限を見直す |
+
+注意:
+- master が替わる・再起動すると、その node の記録と counter は 0 から始まる（`increase` は再起動をまたいで扱える）。取り直しは新しい master から再び起きる。
+- 一度も接続していない follower には系列がないので `NoContact` は出ない。初回の接続は follower 側の log で確認する。
+- follower の停止が前提の保守では、警報を silence する。
+
+## 9. まだないもの
 
 - F1 の継続の記録は flared がまだ書かない。それまで、計画的な切替も含めて master が変わるたびに取り直しになる。
-- サーバ側の資源の上限（follower 1 本、snapshot の同時実行・帯域）と master 側の metrics・警報は `flare-wal-standby-boundary` / F5 の範囲。この follower は client の `max_batches` / `max_bytes` と `snapshot_bwlimit_kbps` で自分を絞るだけで、それを信用しない前提の上限は master 側にまだない。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。
+- master 側の metrics・警報は §8。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。
 - source の位置が 0（空の master）のときは cursor が 0 のままなので seed が受け入れられず、取り直しを繰り返す（`reseed_min_interval_s` の間隔で）。実際の partition では起きない。
 - kind の E2E は `wal-standby-follow`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyFollow.lean`）。CI の dispatch は coder。
 - 外部 follower に対するサーバ側の上限（`external-follower-*`）の kind E2E は `wal-standby-caps`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyCaps.lean`、shard `wal-follow`）。応答上限・max-followers 超過の拒否・snapshot 帯域（実測）・per-follower stats・クラスタ内 replica への無影響を本物の follower で示す。CI の dispatch は coder。

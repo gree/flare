@@ -470,6 +470,10 @@ jobs:
         # runs `aws s3`; nothing renders when it is unset
         run: python3 -m unittest discover -s scripts/tests -p 'test_helm_s3_bandwidth.py' -v
 
+      - name: Test the external follower alerts (chart render)
+        # the alerts render only with externalFollower.enabled, thresholds from values
+        run: python3 -m unittest discover -s scripts/tests -p 'test_helm_external_follower_rules.py' -v
+
       - name: Test the restore hook (provenance check before replacement)
         run: python3 -m unittest discover -s scripts/tests -p 'test_restore_hook.py'
 

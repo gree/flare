@@ -182,6 +182,12 @@ private def statNat (ip key : String) : IO (Option Nat) := do
 private def statStr (ip key : String) : IO (Option String) := do
   return (← statsOf ip).bind fun o => statOf o key
 
+/-- The master's /metrics (port 9150). -/
+private def metricsOf (ip : String) : IO (Option String) := do
+  match ← execInDebugPod debugPod ns s!"printf 'GET /metrics HTTP/1.0\\r\\n\\r\\n' | nc -w 3 {ip} 9150" with
+  | .ok o => return if containsSubstr o "flare_node_" then some o else none
+  | .error _ => return none
+
 /-- A field of the master's per-follower block for `peer`. -/
 private def efStat (mIp peer field : String) : IO (Option Nat) :=
   statNat mIp s!"external_follower.{peer}.{field}"
@@ -371,6 +377,12 @@ private def t3 : IO TestResult := do
   if cursor == 0 || cursor > head then return .fail s!"cursor_lsn {cursor} is not a position of the master (head {head})"
   if own < cursor then return .fail s!"the follower's own cursor {own} is behind the master's record of it {cursor}"
   if lag > 1000 then return .fail s!"a caught-up follower shows lag {lag}"
+  -- the same record is exported as Prometheus metrics, labelled by follower
+  let some m ← metricsOf mIp | return .fail (unobservable "the master's /metrics could not be read")
+  for name in ["cursor_lsn", "lag_lsn", "last_contact_age_seconds", "snapshots_total"] do
+    if !containsSubstr m (s!"flare_node_external_follower_{name}" ++ "{partition=") then
+      return .fail s!"/metrics lacks flare_node_external_follower_{name}"
+  if !containsSubstr m s!"follower=\"{aIp}\"" then return .fail s!"/metrics has no sample for follower {aIp}"
   if age > 5 then return .fail s!"last_contact_age_sec is {age} for a follower polling every 100 ms"
   if (get "snapshot_count").getD 0 != 1 || (get "snapshot_bytes").getD 0 == 0 then
     return .fail "snapshot_count / snapshot_bytes do not show the one seed"

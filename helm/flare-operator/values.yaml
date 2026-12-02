@@ -622,3 +622,12 @@ monitoring:
     enabled: false
     # Extra labels so your Prometheus picks the rules up (e.g. release: prom)
     labels: {}
+    # Alerts for an external WAL standby follower (docs/WAL_STANDBY_FOLLOW.md).
+    # Off: enable only when the flared masters run with external-follower-peers.
+    externalFollower:
+      enabled: false
+      lagLsn: 100000          # lag (LSNs) above this ...
+      lagFor: 10m             # ... for this long
+      noContactSeconds: 300   # no contact for this long ...
+      noContactFor: 5m        # ... held for this long
+      eventWindow: 10m        # re-seed / lsn_purged / refused seen within this

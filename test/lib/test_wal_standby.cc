@@ -882,4 +882,114 @@ namespace test_wal_standby {
 		cut_assert_true(out.find("WBATCH") != std::string::npos, cut_message("the ordinary push keeps its tail: [%s]", out.c_str()));
 	}
 	// }}}
+
+	// {{{ the restore mark and the strict empty rule of the destination
+	std::string run_restore_client(const char* reply, int* rc, op_repl_snapshot_push::client_result* cr, bool dry = false) {
+		storage_rocksdb* s = make_rocksdb(src_dir);
+		cut_assert_equal_int(0, set_key(s, "key", "value"));
+		shared_connection c(new connection_sstream(reply));
+		op_repl_snapshot_push* sp = new op_repl_snapshot_push(c, NULL, s);
+		sp->set_skip_wal_tail(true);
+		sp->set_restore(true);
+		sp->set_dry_run(dry);
+		*rc = sp->run_client(0, 1);
+		*cr = sp->get_client_result();
+		delete sp;
+		const std::string out = static_cast<connection_sstream*>(c.get())->get_output();
+		s->close();
+		delete s;
+		return out;
+	}
+
+	void test_restore_request_carries_the_mark() {
+		int rc = -1;
+		op_repl_snapshot_push::client_result cr = op_repl_snapshot_push::client_result_none;
+		const std::string out = run_restore_client("OK restore=1\r\nSWAPPED\r\nSTORED 0\r\n", &rc, &cr);
+		cut_assert_equal_int(0, rc);
+		cut_assert_true(out.find(" restore=1\r\n") != std::string::npos, cut_message("request: [%s]", out.c_str()));
+		int r2 = -1;
+		const std::string plain = run_push_client(true, &r2);
+		cut_assert_true(plain.find("restore=1") == std::string::npos, cut_message("an ordinary push is unmarked: [%s]", plain.c_str()));
+	}
+
+	void test_restore_fails_closed_against_a_receiver_that_ignores_the_mark() {
+		// an older receiver answers a plain OK (it applied the freshness tolerance): nothing may be sent
+		int rc = 0;
+		op_repl_snapshot_push::client_result cr = op_repl_snapshot_push::client_result_none;
+		const std::string out = run_restore_client("OK\r\nSWAPPED\r\nSTORED 0\r\n", &rc, &cr);
+		cut_assert_equal_int(-1, rc);
+		cut_assert_equal_int(op_repl_snapshot_push::client_result_declined, cr);
+		cut_assert_true(out.find("SNAPSHOT") == std::string::npos, cut_message("nothing sent: [%s]", out.c_str()));
+		cut_assert_true(out.find("FILE") == std::string::npos);
+	}
+
+	void test_restore_dry_run_asks_and_sends_nothing() {
+		int rc = -1;
+		op_repl_snapshot_push::client_result cr = op_repl_snapshot_push::client_result_none;
+		std::string out = run_restore_client("OK restore=1\r\n", &rc, &cr, true);
+		cut_assert_equal_int(0, rc);
+		cut_assert_true(out.find(" restore=1 dryrun=1\r\n") != std::string::npos, cut_message("request: [%s]", out.c_str()));
+		cut_assert_true(out.find("SNAPSHOT") == std::string::npos, cut_message("nothing sent: [%s]", out.c_str()));
+		// an older receiver (plain OK) never counts as accepting
+		out = run_restore_client("OK\r\n", &rc, &cr, true);
+		cut_assert_equal_int(-1, rc);
+		cut_assert_equal_int(op_repl_snapshot_push::client_result_declined, cr);
+		// a refusal is a refusal
+		out = run_restore_client("SERVER_ERROR restore_destination_not_empty\r\n", &rc, &cr, true);
+		cut_assert_equal_int(-1, rc);
+		cut_assert_equal_int(op_repl_snapshot_push::client_result_declined, cr);
+	}
+
+	void test_restore_destination_rule() {
+		typedef op_repl_snapshot_push P;
+		cut_assert_true(P::restore_destination_is_empty(0, true, 0, true));
+		cut_assert_false(P::restore_destination_is_empty(1, true, 0, true));		// a live key
+		cut_assert_false(P::restore_destination_is_empty(0, true, 1, true));		// a tombstone
+		cut_assert_false(P::restore_destination_is_empty(0, false, 0, true));		// tombstones unknown
+		cut_assert_false(P::restore_destination_is_empty(0, true, 0, false));		// a write was taken once
+	}
+
+	int del_key(storage* s, const string& key) {
+		storage::entry e;
+		e.key = key;
+		storage::result r;
+		return s->remove(e, r, 0);
+	}
+
+	void test_pristine_ends_with_the_first_client_write() {
+		storage_rocksdb* s = make_rocksdb(src_dir);
+		cut_assert_true(s->is_pristine());
+		s->close();
+		delete s;
+		s = make_rocksdb(src_dir);			// a restart changes nothing
+		cut_assert_true(s->is_pristine());
+		cut_assert_equal_int(0, set_key(s, "k", "v"));
+		cut_assert_false(s->is_pristine());
+		cut_assert_equal_int(0, del_key(s, "k"));
+		cppcut_assert_equal(static_cast<uint32_t>(0), s->count());
+		cut_assert_false(s->is_pristine());	// no key left, no tombstone: the history is what remains
+		s->close();
+		delete s;
+		s = make_rocksdb(src_dir);
+		cut_assert_false(s->is_pristine());	// and it survives a restart
+		s->close();
+		delete s;
+	}
+
+	void test_pristine_ends_with_a_delete_of_a_missing_key_or_a_truncate() {
+		storage_rocksdb* s = make_rocksdb(src_dir);
+		cut_assert_equal_int(0, del_key(s, "nothing"));
+		cut_assert_false(s->is_pristine());
+		s->close();
+		delete s;
+		cut_remove_path(src_dir, NULL);
+		s = make_rocksdb(src_dir);
+		cut_assert_true(s->is_pristine());
+		cut_assert_equal_int(0, s->truncate(0));
+		cut_assert_false(s->is_pristine());
+		s->close();
+		delete s;
+	}
+
+	// }}}
 }

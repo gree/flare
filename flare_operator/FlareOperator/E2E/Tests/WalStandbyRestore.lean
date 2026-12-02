@@ -2,25 +2,32 @@
   E2E/Tests/WalStandbyRestore.lean — rebuilding a NEW cluster from the external standby
   (issue flare-wal-standby-restore, F4; docs/WAL_STANDBY_FOLLOW.md §8).
 
-  A real source cluster (1 partition x 2 replicas, rocksdb on PVCs) is written under a client-like
+  A real source cluster (2 partitions x 2 replicas, rocksdb on PVCs) is written under a client-like
   load (LoadWriter: every write recorded with its reply) while the product's own
   `flared --wal-standby-follow` runs in one extra pod (outside the node map, as in the
-  wal-standby-follow suite). The follower is stopped at the master's position, the WHOLE source
-  cluster is deleted (StatefulSet, pods, PVCs, operator), a NEW FlareCluster is built (own
-  namespace, own UID, first build approved by the setup), and the standby's copy is pushed into it
-  with `flared --wal-standby-restore` (repl_snapshot_push) from the standby pod.
+  wal-standby-follow suite) and follows BOTH partitions. The follower is stopped at the masters'
+  positions, the WHOLE source cluster is deleted (StatefulSet, pods, PVCs, operator), a NEW
+  FlareCluster is built (own namespace, own UID, first build approved by the setup), and the
+  standby's copies are pushed into it with `flared --wal-standby-restore` (repl_snapshot_push) from
+  the standby pod.
 
-  T1  seed and load: under a 40 s write load every ACKed write is on the standby; the follower is
-      stopped at the master's position (its cursor and key count are recorded).
+  T1  seed and load: under a 40 s write load every ACKed write is on the standby (both partitions
+      hold data); the follower is stopped at the masters' positions (cursors and copies recorded).
   T2  the whole source cluster is deleted: no pod, no PVC, no StatefulSet of it is left.
-  T3  the new cluster is built from nothing: every pod Active, a master for the partition, and
-      every copy EMPTY (curr_items 0), as the restore requires.
-  T4  `flared --wal-standby-restore` pushes the standby's copy: exit 0, `result=pushed`, the cursor
-      it reports is the recorded one, and the standby's own files are unchanged (state, cursor).
-  T5  contents: the new master's copy equals the standby's key for key and value for value, every
-      ACKed write of the source is in it, and the replica's copy equals the master's.
-  T6  the new cluster serves: a new write load is ACKed, replicates (every ACK is on the replica,
-      the copies are equal) and the first-build cluster keeps exactly its own nodes.
+  T3  the new cluster is built from nothing: every pod Active, a master per partition, and every
+      copy EMPTY (curr_items 0), as the restore requires.
+  T4  (a) partition 1's standby record is made not match its database; the restore exits 3 and
+      pushes NOTHING (not even the valid partition 0, which is judged first): both new masters stay
+      empty. The record is put back afterwards.
+  T5  (c) the restore pushes both partitions: exit 0, `result=pushed` for each with its recorded
+      cursor, and the standby's own records are unchanged.
+  T6  contents: each new master's copy equals the standby's copy of that partition key for key and
+      value for value, every ACKed write of the source is in the new cluster, replicas equal masters.
+  T7  the new cluster serves: a new write load is ACKed, replicates, the restored keys stay.
+  T8  (b) a NEW cluster that took ONE write is refused: the restore exits 6 and pushes nothing, a
+      raw `repl_snapshot_push ... restore=1` to the master that holds the key (and, after the key
+      is deleted, to the same master that holds nothing but has a write history) is answered
+      `SERVER_ERROR restore_destination_not_empty`, and the key and its value did not change.
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
@@ -44,7 +51,7 @@ private def commonConf : String :=
 
 /-- The source cluster. -/
 def srcCfg : ClusterConfig :=
-  { name := "walrs", «namespace» := "flare-wal-restore-src", partitions := 1, replicas := 2,
+  { name := "walrs", «namespace» := "flare-wal-restore-src", partitions := 2, replicas := 2,
     debugPod := "debug-wal-restore-src", storageBackend := "rocksdb", usePvc := true,
     operatorName := "flare-operator-walrs",
     flaredMemoryLimit := "2Gi", flaredMemoryRequest := "1Gi", flaredCpuLimit := "2",
@@ -52,7 +59,7 @@ def srcCfg : ClusterConfig :=
 
 /-- The NEW cluster: same partition count, another namespace, another name (so another UID). -/
 def newCfg : ClusterConfig :=
-  { name := "walrn", «namespace» := "flare-wal-restore-new", partitions := 1, replicas := 2,
+  { name := "walrn", «namespace» := "flare-wal-restore-new", partitions := 2, replicas := 2,
     debugPod := "debug-wal-restore-new", storageBackend := "rocksdb", usePvc := true,
     operatorName := "flare-operator-walrn",
     flaredMemoryLimit := "2Gi", flaredMemoryRequest := "1Gi", flaredCpuLimit := "2",
@@ -69,8 +76,9 @@ private def ctxOf (cfg : ClusterConfig) (test : String) : Ctx :=
 
 /-- What the tests hand to each other: the source's ACKed writes, the standby's cursor and copy. -/
 initialize ackedRef : IO.Ref (List WriteRec) ← IO.mkRef []
-initialize cursorRef : IO.Ref Nat ← IO.mkRef 0
-initialize standbyCopyRef : IO.Ref (List (String × String)) ← IO.mkRef []
+initialize cursorsRef : IO.Ref (List Nat) ← IO.mkRef []
+initialize standbyCopiesRef : IO.Ref (List (List (String × String))) ← IO.mkRef []
+initialize stateBeforeRef : IO.Ref (List String) ← IO.mkRef []
 
 /-! ## The standby pod (as in wal-standby-follow) -/
 
@@ -86,9 +94,11 @@ block_cache_mb = 32
 write_buffer_mb = 16
 [partition 0]
 data_dir = /data/p0
+[partition 1]
+data_dir = /data/p1
 "
 
-private def standbyScript : String := s!"mkdir -p /data/p0
+private def standbyScript : String := s!"mkdir -p /data/p0 /data/p1
 cat > /data/standby.conf <<EOF
 {standbyConf}EOF
 while true; do
@@ -136,25 +146,29 @@ private def kv (line key : String) : Option String :=
   ((line.splitOn " ").filter (!·.isEmpty)).findSome? fun t =>
     if t.startsWith s!"{key}=" then some (t.drop (key.length + 1)) else none
 
-private def status : IO (Option String) := do
-  match ← sx "cat /data/p0/STANDBY_STATUS 2>/dev/null" with
+private def parts : List Nat := List.range srcCfg.partitions
+
+private def status (p : Nat) : IO (Option String) := do
+  match ← sx s!"cat /data/p{p}/STANDBY_STATUS 2>/dev/null" with
   | .ok o => let t := o.trim; return if t.startsWith "standby " then some t else none
   | .error _ => return none
 
-private def statusField (key : String) : IO (Option String) := do
-  return (← status).bind fun l => kv l key
+private def statusField (p : Nat) (key : String) : IO (Option String) := do
+  return (← status p).bind fun l => kv l key
 
-private def statusNat (key : String) : IO (Option Nat) := do
-  return (← statusField key).bind (·.toNat?)
+private def statusNat (p : Nat) (key : String) : IO (Option Nat) := do
+  return (← statusField p key).bind (·.toNat?)
 
-private def stateText : IO String := do
-  match ← sx "cat /data/p0/STANDBY_STATE 2>/dev/null" with
+private def stateText (p : Nat) : IO String := do
+  match ← sx s!"cat /data/p{p}/STANDBY_STATE 2>/dev/null" with
   | .ok o => return o
   | .error _ => return ""
 
-private def stateField (key : String) : IO (Option String) := do
-  return ((← stateText).splitOn "\n" |>.map (·.trim)).findSome? fun l =>
+private def stateField (p : Nat) (key : String) : IO (Option String) := do
+  return ((← stateText p).splitOn "\n" |>.map (·.trim)).findSome? fun l =>
     if l.startsWith s!"{key} " then some (l.drop (key.length + 1)) else none
+
+private def statesText : IO (List String) := parts.mapM stateText
 
 private def stopStandby : IO Bool := do
   discard <| sx "touch /data/pause; kill -TERM $(cat /data/pid) 2>/dev/null; true"
@@ -173,19 +187,19 @@ private def statsOf (cfg : ClusterConfig) (ip : String) : IO (Option String) := 
 private def statNat (cfg : ClusterConfig) (ip key : String) : IO (Option Nat) := do
   return (← statsOf cfg ip).bind fun o => (statOf o key).bind (·.toNat?)
 
-/-- (pod, ip) of every node of `cfg` in its operator's map; the master's first. -/
-private def nodesOf (cfg : ClusterConfig) : IO (List (String × String × Bool)) := do
+/-- (pod, ip, is master, partition) of every node of `cfg` in its operator's map. -/
+private def nodesOf (cfg : ClusterConfig) : IO (List (String × String × Bool × Nat)) := do
   let sync ← operatorTcpCmd cfg.debugPod cfg.«namespace» cfg.operatorName cfg.operatorPort "node sync"
-  let mut out : List (String × String × Bool) := []
+  let mut out : List (String × String × Bool × Nat) := []
   for e in parseNodeSync sync do
     let pod := podOfFqdn e.fqdn
     if let some ip ← getPodIp pod cfg.«namespace» then
-      out := out ++ [(pod, ip, e.role == 0)]
+      out := out ++ [(pod, ip, e.role == 0, e.partition.toNat)]
   return out
 
-private def masterIp (cfg : ClusterConfig) : IO (Option String) := do
+private def masterIp (cfg : ClusterConfig) (p : Nat) : IO (Option String) := do
   let sync ← operatorTcpCmd cfg.debugPod cfg.«namespace» cfg.operatorName cfg.operatorPort "node sync"
-  match findMasterFqdn (parseNodeSync sync) 0 with
+  match findMasterFqdn (parseNodeSync sync) p with
   | none => return none
   | some f => getPodIp (podOfFqdn f) cfg.«namespace»
 
@@ -204,10 +218,10 @@ private def parseDump (out : String) : Option (List (String × String)) := Id.ru
       else if l == "END" then ended := true
   return if ended then some acc.reverse else none
 
-/-- The standby's copy, read from its files while the follower is held. -/
-private def standbyCopy : IO (Option (List (String × String))) := do
+/-- The standby's copy of partition `p`, read from its files while the follower is held. -/
+private def standbyCopy (p : Nat) : IO (Option (List (String × String))) := do
   match ← kubectlLong 300 ["exec", standbyPod, "-n", srcNs, "--", "sh", "-c",
-      "flared --dump-checkpoint /data/p0/flare.rocksdb 2>/dev/null"] with
+      s!"flared --dump-checkpoint /data/p{p}/flare.rocksdb 2>/dev/null"] with
   | .ok o => return parseDump o
   | .error _ => return none
 
@@ -219,14 +233,35 @@ private def diffCopies (m f : List (String × String)) : Nat × Nat :=
 private def ackedOf (res : LoadResult) : List WriteRec :=
   (res.recs.filter (·.ack)).map (·.toWrite)
 
+/-- Run the product's restore from the standby pod; (exit code, stdout, stderr). -/
+private def runRestore (extra : String := "") : IO (Option (Nat × String × String)) := do
+  match ← kubectlLong 900 ["exec", standbyPod, "-n", srcNs, "--", "sh", "-c",
+      s!"flared --wal-standby-restore /data/standby.conf {newHost}:12121 {extra} >/tmp/restore.out 2>/tmp/restore.err; echo \"exit=$?\""] with
+  | .error _ => return none
+  | .ok o =>
+    let code := ((o.splitOn "exit=").getLast?.getD "").trim.toNat?.getD 999
+    let out := (← sx "cat /tmp/restore.out").toOption.getD ""
+    let err := (← sx "tail -c 1500 /tmp/restore.err").toOption.getD ""
+    return some (code, out, err)
+
+/-- Items in every node of the new cluster (a node that cannot be read counts as non-empty). -/
+private def newItems : IO (List (String × Nat)) := do
+  let mut out := []
+  for (pod, ip, _, _) in ← nodesOf newCfg do
+    out := out ++ [(pod, (← statNat newCfg ip "curr_items").getD 999999)]
+  return out
+
 /-! ## Tests -/
 
 private def t1 : IO TestResult := do
   let c := ctxOf srcCfg "t1-seed-and-load"
-  let seeded ← waitForCondition "the standby seeded and following" 300 do
-    return (← stateField "phase") == some "following" && (← statusField "phase") == some "following"
+  let seeded ← waitForCondition "the standby seeded and following (every partition)" 300 do
+    let mut all := true
+    for p in parts do
+      if (← stateField p "phase") != some "following" || (← statusField p "phase") != some "following" then all := false
+    return all
   if !seeded then
-    return .fail s!"the standby did not seed (status {(← status).getD "none"})"
+    return .fail s!"the standby did not seed (status {(← status 0).getD "none"} / {(← status 1).getD "none"})"
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()
@@ -235,26 +270,35 @@ private def t1 : IO TestResult := do
   let some res ← c.stopLoad "r1" 2 | return .fail (unobservable "the load's log could not be read")
   let acked := ackedOf res
   if acked.length < 500 then return .fail (notSetUp s!"only {acked.length} ACKed writes")
-  let caught ← waitForCondition "the standby at the master's position" 300 do
-    let some ip ← masterIp srcCfg | return false
-    let head := (← statNat srcCfg ip "rocksdb_latest_sequence_number").getD 0
-    let cursor := (← statusNat "cursor").getD 0
-    return head > 0 && cursor ≥ head && (← statusField "phase") == some "following"
-  if !caught then return .fail s!"the standby did not reach the master's position (status {(← status).getD "none"})"
+  let caught ← waitForCondition "the standby at every master's position" 300 do
+    let mut all := true
+    for p in parts do
+      let some ip ← masterIp srcCfg p | return false
+      let head := (← statNat srcCfg ip "rocksdb_latest_sequence_number").getD 0
+      let cursor := (← statusNat p "cursor").getD 0
+      if !(head > 0 && cursor ≥ head && (← statusField p "phase") == some "following") then all := false
+    return all
+  if !caught then return .fail s!"the standby did not reach the masters' positions (status {(← status 0).getD "none"} / {(← status 1).getD "none"})"
   if !(← stopStandby) then return .fail "the follower did not stop"
-  let cursor := (← statusNat "cursor").getD 0
-  let some copy ← standbyCopy | return .fail (unobservable "the standby's database could not be read")
-  let lost := missingAcks acked copy
-  c.event s!"standby: cursor {cursor}, {copy.length} keys; ACKed writes {acked.length}, missing on the standby {lost.length}"
+  let mut cursors : List Nat := []
+  let mut copies : List (List (String × String)) := []
+  for p in parts do
+    cursors := cursors ++ [(← statusNat p "cursor").getD 0]
+    let some copy ← standbyCopy p | return .fail (unobservable s!"the standby's database of partition {p} could not be read")
+    if copy.length < 20 then return .fail (notSetUp s!"partition {p} holds only {copy.length} key(s) on the standby")
+    copies := copies ++ [copy]
+  let lost := missingAcks acked (copies.foldl (· ++ ·) [])
+  c.event s!"standby: cursors {cursors}, keys {copies.map (·.length)}; ACKed writes {acked.length}, missing on the standby {lost.length}"
   if !lost.isEmpty then
     return .fail s!"{lost.length} ACKed write(s) are not on the standby (first: {(lost.head?.map (·.key)).getD "?"})"
   ackedRef.set acked
-  cursorRef.set cursor
-  standbyCopyRef.set copy
+  cursorsRef.set cursors
+  standbyCopiesRef.set copies
+  stateBeforeRef.set (← statesText)
   return .pass
 
 private def t2 : IO TestResult := do
-  if (← cursorRef.get) == 0 then return .fail (notSetUp "T1 did not leave a standby position")
+  if (← cursorsRef.get).isEmpty then return .fail (notSetUp "T1 did not leave a standby position")
   -- the whole source cluster: StatefulSet and pods, the operator, the PVCs
   cleanupCluster srcCfg
   let gone ← waitForCondition "no pod and no PVC of the source cluster" 180 do
@@ -265,7 +309,7 @@ private def t2 : IO TestResult := do
     return podsGone && pvcsGone
   if !gone then return .fail "the source cluster's pods or PVCs are still there"
   -- the standby pod stays (it is not part of the cluster)
-  match ← sx "test -d /data/p0/flare.rocksdb && echo present" with
+  match ← sx "test -d /data/p0/flare.rocksdb && test -d /data/p1/flare.rocksdb && echo present" with
   | .ok o => if containsSubstr o "present" then return .pass else return .fail "the standby's data is gone"
   | .error e => return .fail (unobservable s!"the standby pod is not reachable: {e.take 200}")
 
@@ -276,62 +320,83 @@ private def t3 : IO TestResult := do
   let nodes ← nodesOf newCfg
   if nodes.length != newCfg.partitions * newCfg.replicas then
     return .fail (notSetUp s!"the new cluster has {nodes.length} node(s) in its map")
-  for (pod, ip, _) in nodes do
-    let n := (← statNat newCfg ip "curr_items").getD 999999
+  for p in parts do
+    if (← masterIp newCfg p).isNone then return .fail (notSetUp s!"no master for partition {p}")
+  for (pod, n) in ← newItems do
     if n != 0 then return .fail (notSetUp s!"{pod} holds {n} item(s): not an empty first build")
   return .pass
 
+/-- (a) a later partition's record does not match its database: nothing is pushed. -/
 private def t4 : IO TestResult := do
-  let c := ctxOf newCfg "t4-restore-push"
-  let cursor := ← cursorRef.get
-  let stateBefore ← stateText
-  c.event s!"flared --wal-standby-restore -> {newHost}:12121"
-  match ← kubectlLong 900 ["exec", standbyPod, "-n", srcNs, "--", "sh", "-c",
-      s!"flared --wal-standby-restore /data/standby.conf {newHost}:12121 2>/tmp/restore.err; echo \"exit=$?\""] with
-  | .error e => return .fail s!"the restore command could not be run: {e.take 300}"
-  | .ok out =>
-    c.event s!"restore output: {out.trim.take 600}"
-    if !containsSubstr out "exit=0" then
-      let err := (← sx "tail -c 1500 /tmp/restore.err").toOption.getD ""
-      return .fail s!"the restore did not exit 0: {out.trim.take 300}\n{err}"
-    let line := ((out.splitOn "\n").map (·.trim)).find? (·.startsWith "restore partition=0 ")
-    match line with
-    | none => return .fail s!"no result line for partition 0: {out.trim.take 300}"
-    | some l =>
-      if kv l "result" != some "pushed" then return .fail s!"partition 0 was not pushed: {l}"
-      if kv l "cursor" != some (toString cursor) then
-        return .fail s!"the pushed cursor is {(kv l "cursor").getD "?"}, the standby held {cursor}"
-  -- the standby's own record and position are untouched by the restore
-  if (← stateText) != stateBefore then return .fail "the standby's STANDBY_STATE changed during the restore"
+  let c := ctxOf newCfg "t4-later-partition-refused-nothing-pushed"
+  let stateBefore ← stateText 1
+  discard <| sx "cp /data/p1/STANDBY_STATE /data/p1/STANDBY_STATE.bak && sed -i 's/^local_incarnation .*/local_incarnation CORRUPT/' /data/p1/STANDBY_STATE"
+  if (← stateField 1 "local_incarnation") != some "CORRUPT" then
+    return .fail (notSetUp "the record of partition 1 could not be changed")
+  let r ← runRestore
+  -- put the record back whatever happened
+  discard <| sx "cp /data/p1/STANDBY_STATE.bak /data/p1/STANDBY_STATE"
+  let some (code, out, err) := r | return .fail "the restore command could not be run"
+  c.event s!"restore exit={code} stdout=[{out.trim.take 300}] stderr=[{err.trim.take 400}]"
+  if (← stateText 1) != stateBefore then return .fail (notSetUp "the record of partition 1 was not put back")
+  if code != 3 then return .fail s!"the restore exited {code}, not 3 (a copy that does not match its record)"
+  if containsSubstr out "result=pushed" then return .fail s!"something was pushed: {out.trim.take 300}"
+  if !containsSubstr err "partition 1" then return .fail s!"the refusal does not name partition 1: {err.trim.take 300}"
+  for (pod, n) in ← newItems do
+    if n != 0 then return .fail s!"{pod} holds {n} item(s) after a refused restore: something was pushed"
   return .pass
 
+/-- (c) the restore pushes both partitions. -/
 private def t5 : IO TestResult := do
-  let c := ctxOf newCfg "t5-contents"
-  let acked ← ackedRef.get
-  let sCopy ← standbyCopyRef.get
-  let ok ← waitClusterSettled newCfg 300
-  if !ok then c.event "the new cluster did not settle in time; the contents decide"
-  let some mIp ← masterIp newCfg | return .fail "the new cluster has no master after the restore"
-  -- the replicas receive the same copy from the master's fan-out; give them a moment to settle
-  let some mCopy ← c.ownCopy mIp | return .fail (unobservable "the new master's copy could not be read")
-  let (missing, extra) := diffCopies sCopy mCopy
-  let lost := missingAcks acked mCopy
-  c.event s!"standby {sCopy.length} keys, new master {mCopy.length} keys; missing on the new master {missing}, extra {extra}; ACKed writes {acked.length}, missing {lost.length}"
-  if !lost.isEmpty then
-    return .fail s!"{lost.length} ACKed write(s) of the source are not in the new cluster (first: {(lost.head?.map (·.key)).getD "?"})"
-  if missing != 0 || extra != 0 then
-    return .fail s!"the new master differs from the standby: {missing} missing or with another value, {extra} extra"
-  for (pod, ip, isMaster) in ← nodesOf newCfg do
-    if !isMaster then
-      let equal ← waitForCondition s!"{pod}'s copy equals the master's" 180 do
-        match ← c.ownCopy ip with
-        | some rc => return diffCopies mCopy rc == (0, 0)
-        | none => return false
-      if !equal then return .fail s!"the replica {pod} does not hold the master's copy"
+  let c := ctxOf newCfg "t5-restore-push"
+  let cursors ← cursorsRef.get
+  let before ← stateBeforeRef.get
+  c.event s!"flared --wal-standby-restore -> {newHost}:12121"
+  let some (code, out, err) ← runRestore | return .fail "the restore command could not be run"
+  c.event s!"restore exit={code} stdout=[{out.trim.take 600}]"
+  if code != 0 then return .fail s!"the restore did not exit 0 (exit={code}): {out.trim.take 300}\n{err}"
+  for p in parts do
+    let line := ((out.splitOn "\n").map (·.trim)).find? (·.startsWith s!"restore partition={p} ")
+    match line with
+    | none => return .fail s!"no result line for partition {p}: {out.trim.take 300}"
+    | some l =>
+      if kv l "result" != some "pushed" then return .fail s!"partition {p} was not pushed: {l}"
+      if kv l "cursor" != some (toString (cursors.getD p 0)) then
+        return .fail s!"partition {p}: the pushed cursor is {(kv l "cursor").getD "?"}, the standby held {cursors.getD p 0}"
+  -- the standby's own records are untouched by the restore
+  if (← statesText) != before then return .fail "a STANDBY_STATE changed during the restore"
   return .pass
 
 private def t6 : IO TestResult := do
-  let c := ctxOf newCfg "t6-serves-and-replicates"
+  let c := ctxOf newCfg "t6-contents"
+  let acked ← ackedRef.get
+  let sCopies ← standbyCopiesRef.get
+  let ok ← waitClusterSettled newCfg 300
+  if !ok then c.event "the new cluster did not settle in time; the contents decide"
+  let mut allMaster : List (String × String) := []
+  for p in parts do
+    let some mIp ← masterIp newCfg p | return .fail s!"the new cluster has no master for partition {p} after the restore"
+    let some mCopy ← c.ownCopy mIp | return .fail (unobservable s!"the new master's copy of partition {p} could not be read")
+    let sCopy := sCopies.getD p []
+    let (missing, extra) := diffCopies sCopy mCopy
+    c.event s!"partition {p}: standby {sCopy.length} keys, new master {mCopy.length} keys; missing {missing}, extra {extra}"
+    if missing != 0 || extra != 0 then
+      return .fail s!"partition {p}: the new master differs from the standby: {missing} missing or with another value, {extra} extra"
+    allMaster := allMaster ++ mCopy
+    for (pod, ip, isMaster, part) in ← nodesOf newCfg do
+      if part == p && !isMaster then
+        let equal ← waitForCondition s!"{pod}'s copy equals the master's" 180 do
+          match ← c.ownCopy ip with
+          | some rc => return diffCopies mCopy rc == (0, 0)
+          | none => return false
+        if !equal then return .fail s!"the replica {pod} does not hold the master's copy"
+  let lost := missingAcks acked allMaster
+  if !lost.isEmpty then
+    return .fail s!"{lost.length} ACKed write(s) of the source are not in the new cluster (first: {(lost.head?.map (·.key)).getD "?"})"
+  return .pass
+
+private def t7 : IO TestResult := do
+  let c := ctxOf newCfg "t7-serves-and-replicates"
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()
@@ -340,22 +405,79 @@ private def t6 : IO TestResult := do
   let some res ← c.stopLoad "r2" 2 | return .fail (unobservable "the load's log could not be read")
   let acked := ackedOf res
   if acked.length < 200 then return .fail s!"the new cluster ACKed only {acked.length} writes"
-  let some mIp ← masterIp newCfg | return .fail "the new cluster has no master"
-  let some mCopy ← c.ownCopy mIp | return .fail (unobservable "the master's copy could not be read")
-  let lost := missingAcks acked mCopy
-  if !lost.isEmpty then return .fail s!"{lost.length} new ACKed write(s) are not on the master"
-  -- the old (restored) keys are still all there
-  let old := missingAcks (← ackedRef.get) mCopy
-  if !old.isEmpty then return .fail s!"{old.length} restored key(s) vanished under the new writes"
-  for (pod, ip, isMaster) in ← nodesOf newCfg do
-    if !isMaster then
-      let equal ← waitForCondition s!"{pod} replicates the new writes" 180 do
-        match ← c.ownCopy ip with
-        | some rc => return diffCopies mCopy rc == (0, 0) && (missingAcks acked rc).isEmpty
-        | none => return false
-      if !equal then return .fail s!"the replica {pod} does not equal the master after the new writes"
+  let old ← ackedRef.get
+  for p in parts do
+    let some mIp ← masterIp newCfg p | return .fail s!"the new cluster has no master for partition {p}"
+    let some mCopy ← c.ownCopy mIp | return .fail (unobservable "the master's copy could not be read")
+    for (pod, ip, isMaster, part) in ← nodesOf newCfg do
+      if part == p && !isMaster then
+        let equal ← waitForCondition s!"{pod} replicates the new writes" 180 do
+          match ← c.ownCopy ip with
+          | some rc => return diffCopies mCopy rc == (0, 0)
+          | none => return false
+        if !equal then return .fail s!"the replica {pod} does not equal the master after the new writes"
+  -- every new and every restored ACKed write is somewhere in the cluster
+  let mut all : List (String × String) := []
+  for p in parts do
+    let some mIp ← masterIp newCfg p | return .fail "no master"
+    let some mCopy ← c.ownCopy mIp | return .fail (unobservable "the master's copy could not be read")
+    all := all ++ mCopy
+  if !(missingAcks acked all).isEmpty then return .fail "a new ACKed write is not on a master"
+  if !(missingAcks old all).isEmpty then return .fail "a restored key vanished under the new writes"
   if (← nodesOf newCfg).length != newCfg.partitions * newCfg.replicas then
     return .fail "the new cluster's map has other nodes than its own"
+  return .pass
+
+/-- (b) a new cluster that took one write is refused, and nothing in it changes. -/
+private def t8 : IO TestResult := do
+  let c := ctxOf newCfg "t8-non-empty-destination-refused"
+  -- a fresh new cluster (the previous one now holds the restore)
+  cleanupCluster newCfg
+  deployCluster newCfg
+  if !(← waitClusterSettled newCfg 300) then return .fail (notSetUp "the second new cluster did not settle")
+  for (pod, n) in ← newItems do
+    if n != 0 then return .fail (notSetUp s!"{pod} holds {n} item(s): not an empty first build")
+  let key := "e2e-nonempty-key"
+  match ← execInDebugPod newCfg.debugPod newNs
+      s!"printf 'set {key} 0 0 5\\r\\nhello\\r\\nquit\\r\\n' | nc -w 3 {newHost} {newCfg.flarePort}" with
+  | .ok o => if !containsSubstr o "STORED" then return .fail (notSetUp s!"the single write was not stored: {o.trim.take 100}")
+  | .error e => return .fail (notSetUp s!"the single write failed: {e.take 100}")
+  -- the master that holds the key
+  let mut holder : Option (Nat × String) := none
+  for p in parts do
+    if let some ip ← masterIp newCfg p then
+      if (← statNat newCfg ip "curr_items").getD 0 == 1 then holder := some (p, ip)
+  let some (hp, hip) := holder | return .fail (notSetUp "no master holds the written key")
+  let some before ← c.ownCopy hip | return .fail (unobservable "the master's copy could not be read")
+  if before != [(key, "hello")] then return .fail (notSetUp s!"the master's copy is not the written key: {before.length} key(s)")
+  -- the product's restore refuses before pushing anything (the early diagnosis, then the receiver's judgement)
+  let some (code, out, err) ← runRestore | return .fail "the restore command could not be run"
+  c.event s!"restore exit={code} stdout=[{out.trim.take 300}] stderr=[{err.trim.take 400}]"
+  if code != 6 then return .fail s!"the restore exited {code}, not 6 (destination not empty): {out.trim.take 200} {err.trim.take 300}"
+  if containsSubstr out "result=pushed" then return .fail "something was pushed into a non-empty cluster"
+  -- the receiver itself refuses a marked request (what the client's check does not replace)
+  let raw := s!"printf 'repl_snapshot_push {hp} {newCfg.partitions} 0 restore=1\\r\\n' | nc -w 5 {hip} {newCfg.flarePort}"
+  match ← execInDebugPod newCfg.debugPod newNs raw with
+  | .ok o => if !containsSubstr o "SERVER_ERROR restore_destination_not_empty" then
+      return .fail s!"the receiver did not refuse the restore push: {o.trim.take 200}"
+  | .error e => return .fail (unobservable s!"the raw push could not be sent: {e.take 200}")
+  -- the key and its value did not change
+  let some after ← c.ownCopy hip | return .fail (unobservable "the master's copy could not be read")
+  if after != before then return .fail s!"the master's copy changed: {after.length} key(s)"
+  -- a destination that holds nothing but ever took a write is refused as well
+  discard <| execInDebugPod newCfg.debugPod newNs
+    s!"printf 'delete {key}\\r\\nquit\\r\\n' | nc -w 3 {newHost} {newCfg.flarePort}"
+  if (← statNat newCfg hip "curr_items").getD 999 != 0 then return .fail (notSetUp "the key was not deleted")
+  match ← execInDebugPod newCfg.debugPod newNs raw with
+  | .ok o => if !containsSubstr o "SERVER_ERROR restore_destination_not_empty" then
+      return .fail s!"a master with a write history accepted a restore push: {o.trim.take 200}"
+  | .error e => return .fail (unobservable s!"the raw push could not be sent: {e.take 200}")
+  -- the product's restore still pushes nothing (the receiver's judgement of partition {hp} is asked first)
+  let some (code2, out2, _) ← runRestore | return .fail "the restore command could not be run"
+  if code2 != 6 then return .fail s!"after the delete the restore exited {code2}, not 6: {out2.trim.take 200}"
+  if containsSubstr out2 "result=pushed" then return .fail "something was pushed into a cluster that took a write"
+  for (pod, n) in ← newItems do
+    if n != 0 then return .fail s!"{pod} holds {n} item(s) after the refused restores"
   return .pass
 
 def suite : TestSuite := {
@@ -372,20 +494,22 @@ def suite : TestSuite := {
       throw (IO.userError "the standby pod did not become Ready")
   onFailure := do
     dumpClusterDiagnostics newNs s!"app={newCfg.operatorName}"
-    IO.eprintln s!"# standby status: {(← status).getD "none"}"
-    IO.eprintln s!"# standby state: {(← stateText)}"
+    IO.eprintln s!"# standby status: {(← status 0).getD "none"} / {(← status 1).getD "none"}"
+    IO.eprintln s!"# standby state: {(← statesText)}"
     IO.eprintln s!"# standby restore stderr: {(← sx "tail -c 2000 /tmp/restore.err 2>&1").toOption.getD ""}"
   teardown := do
     discard <| kubectl ["delete", "pod", standbyPod, "-n", srcNs, "--ignore-not-found", "--force", "--grace-period=0"]
     cleanupCluster newCfg
     cleanupCluster srcCfg
   tests := [
-    { name := "T1: the standby follows the source under load: every ACKed write is on it; the follower is stopped at the master's position", run := t1 },
+    { name := "T1: the standby follows both partitions under load: every ACKed write is on it; the follower is stopped at the masters' positions", run := t1 },
     { name := "T2: the whole source cluster (pods, PVCs, operator) is deleted", run := t2 },
-    { name := "T3: a new cluster is built from nothing: every copy is empty", run := t3 },
-    { name := "T4: flared --wal-standby-restore pushes the standby's copy into the new cluster; the standby's own record is unchanged", run := t4 },
-    { name := "T5: the new cluster equals the standby key for key and value for value, holds every ACKed write, and its replica equals the master", run := t5 },
-    { name := "T6: the new cluster serves writes and replicates them; the restored keys stay", run := t6 }
+    { name := "T3: a new 2-partition cluster is built from nothing: every copy is empty", run := t3 },
+    { name := "T4: a later partition's record does not match its database: exit 3, NOTHING is pushed (the new cluster stays empty)", run := t4 },
+    { name := "T5: flared --wal-standby-restore pushes both partitions; the standby's own records are unchanged", run := t5 },
+    { name := "T6: each new master equals the standby's partition key for key and value for value, holds every ACKed write; replicas equal masters", run := t6 },
+    { name := "T7: the new cluster serves writes and replicates them; the restored keys stay", run := t7 },
+    { name := "T8: a new cluster that took one write is refused (exit 6, receiver: restore_destination_not_empty, also after the key is deleted); its key is unchanged", run := t8 }
   ]
 }
 

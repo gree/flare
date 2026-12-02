@@ -156,19 +156,21 @@ A で足りなかったのは「follower の per-partition な data_dir から p
    ```
    flared --wal-standby-restore /etc/flare/standby.conf flare-0.new.example:12121
    ```
-   設定は follower と同じファイル（`data_dir` と partition 番号だけを使う）。どの node でもよい（master でなければ REDIRECT を追う）。まず**全 partition の記録を検査してから**1 つずつ push し、標準出力に 1 行ずつ出す:
+   設定は follower と同じファイル（`data_dir` と partition 番号だけを使う）。どの node でもよい（master でなければ REDIRECT を追う）。まず Phase 1 で**選んだ全 partition を検査し、1 つでも不可なら何も push せずに終わる**: 記録（state file）と swap の sentinel、**実 DB を開いて**記録と照合（epoch / master_id / incarnation / cursor）、さらに**宛先の各 partition の master の `curr_items` が 0** であること（`stats nodes` で master を探し `stats` を読む）。DB は Phase 2 まで開いたまま（検査した identity をそのまま push する）。全部合格してから Phase 2 で 1 つずつ push し、標準出力に 1 行ずつ出す:
    ```
    restore partition=0 result=pushed cursor=123456 epoch=… master_id=… destination=…:12121
    ```
    push するのは follower が `following` と記録した copy だけ。`seeding` の途中・記録なし・記録と食い違う copy・swap の途中（`.flare_restore_pending`）は終了コード 3 で、何も送らない。
-   終了コード: 0 全 partition を push、2 設定・引数、3 copy が使えない、4 DB を開けない、5 新クラスタが断った・転送が失敗。
+   終了コード: 0 全 partition を push、2 設定・引数、3 copy が使えない、4 DB を開けない、5 push が失敗（宛先が断った・転送が失敗。一部の partition は push 済みのことがある）、6 宛先が到達できない・空の新クラスタでない（何も push していない）。
 4. **確かめる**。各 master の `stats` の `curr_items` が standby の copy（`flared --dump-checkpoint <data_dir>/flare.rocksdb` の key 数）と一致、replica も同じ数、standby の dump と新クラスタの `dump`（key と value）が一致。新クラスタへの set が成功し replica に複製される。
 5. **client を切り替える**。切替の後に元のクラスタが戻らないようにしてから（戻ると 2 つの履歴ができる）、接続先を新クラスタへ。
 6. standby を新クラスタの standby にしたいときは、古い data_dir を捨て、`discovery` を新クラスタへ変えて follower を新しい（空の）data_dir で起動する（新クラスタの history は元の master_id を引き継ぐが、follower は identity が変わったと見て取り直す）。
 
 ### 8.3 失敗したとき
 
-- 新クラスタは push のたびに**空に近い**ことを求める（4096 key 以下）。push が途中で失敗した partition だけ、`... HOST:PORT PARTITION` で再実行できる（swap の前に落ちていれば新クラスタは空のまま）。すでに push 済みの partition を再実行すると `declined`（`not_fresh`）になる。**終了コード 5 の後に新クラスタの状態が分からないときは、新クラスタを作り直す**（FlareCluster を消して PVC ごと作る）。
+- **Phase 1 で止まったとき（終了コード 3 / 4 / 6）は何も push されていない**。原因（標準エラーの 1 行）を直して全体を再実行する。
+- **Phase 2 の途中で push が失敗したとき（終了コード 5）**は、一部の partition が push 済みで新クラスタは空でない。契約: (1) 標準出力の `restore partition=N result=pushed` の行が push 済みの partition、`result=<失敗の理由>` の行が失敗した partition、`result=not_attempted` が未着手。標準エラーの `INCOMPLETE: pushed partitions [...]; not pushed [...]` に同じ一覧が出る。(2) 未完了の partition だけを `... HOST:PORT PARTITION` で 1 つずつ再実行できる（その partition の宛先がまだ空であること）。(3) push 済みの partition を再 push すると宛先が `restore_destination_not_empty` で断り（`result=declined`）、宛先は変わらない。失敗した partition が swap の途中まで進んだ可能性があるとき（転送の途中で切れた）は、その partition の宛先の状態が分からないので、**新クラスタを作り直す**（FlareCluster を消して PVC ごと作る）。
+- **宛先の保護**: restore の push 要求には `restore=1` の印が付く。受け側は印付きの要求に通常の freshness（`curr_items <= 4096`）ではなく**厳密な空判定**を使う: live key が 0、tombstone が 0（数えられなければ空でない）、かつその DB が**一度も client の書き込み（set / remove / incr / truncate）を受けていない**（DB の作成時に `__flare_user_write_state=pristine` を書き、最初の書き込みの前に `written` にする。このキーのない DB——この版より前に作られた DB、swap で入れた copy——は空とみなさない）。満たさなければ `SERVER_ERROR restore_destination_not_empty` で断り、何も変えない。受け側は承認の返事に `OK restore=1` と印を返す。**印を無視する古い受け側は `OK` だけを返すので、client は何も送らずに断る**（fail closed）。通常の push（cluster 内の master → 新 node、印なし）の挙動は変わらない。
 - `SERVER_ERROR partition_count_mismatch`: 新クラスタの partition 数が違う。`snapshot_push_disabled`: 新クラスタ側の `cluster-replication-snapshot-push = false`。
 - push の間 standby の WAL は pin される（push 中に DB の WAL を消さない）。standby の data_dir には checkpoint が一時的にできる（終われば消える）ので、その分の空きが要る。
 - **WAL tail は送らない**（`set_skip_wal_tail`）。restore の source（standby）は checkpoint の後に書かれないので、checkpoint だけで完結する。通常の push は checkpoint の後の WAL（tail）も送るが、standby の tail は `open()` 自身の書き込み（メタデータ CF への tombstone の種付けなど）を含む batch で、その batch は standby の column family ID を指す。受け側は swap のときにメタデータ CF を drop して作り直す（ID が変わる）ので、その batch を適用できず `Invalid column family specified in write batch` で push が失敗した（E2E 46873623753）。通常の push（master → 新 node）の挙動は変えていない。

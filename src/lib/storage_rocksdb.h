@@ -102,6 +102,8 @@ public:
 	// "1" while a RESTORED copy has not been accepted as a master of the
 	// partition its binding names (set at the open that consumed RESTORED).
 	static const char* const kRestoredUnverifiedKey;
+	// "pristine" from the birth of a database until its first client write, then "written"
+	static const char* const kUserWriteStateKey;
 	static const size_t kBulkChainKeep = 8;
 	static const char* const kReplIncarnationKey;
 	static const char* const kReplRestoreDoneKey;
@@ -855,6 +857,8 @@ public:
 	 *	  ("incomplete"). It does not touch the live counter.
 	 */
 	int count_repl_tombstones(uint64_t& n, std::string& why);
+	/** true only for a database born under this code that has taken no client write */
+	bool is_pristine();
 	bool get_repl_tombstones_live(uint64_t& n);
 	/** exact count for tests; returns (uint64_t)-1 on failure */
 	uint64_t get_repl_tombstones();
@@ -879,6 +883,9 @@ private:
 	/** the live delta counter (see above): value and validity, one pair
 	    under _tomb_live_mutex (a leaf) */
 	pthread_mutex_t				_tomb_live_mutex;
+	// the handle whose first-write marker is known to be settled (see _note_user_write)
+	rocksdb::DB*				_user_write_known_db;
+	int _note_user_write();
 	int64_t						_tomb_live;
 	bool						_tomb_live_valid;
 	int							_count_get_fail_for_test;

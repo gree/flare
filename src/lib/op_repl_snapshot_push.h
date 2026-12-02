@@ -115,6 +115,8 @@ protected:
 	int					_partition_size;
 	uint64_t			_bwlimit;			// KB/s the SOURCE throttles the file stream at
 	bool				_relay;				// server side: intra-destination hop (master -> its slave)
+	bool				_restore;			// server side: strict empty-destination rule; client side: send the mark
+	bool				_dry_run;			// restore only: judge the destination, receive nothing
 	bool				_skip_wal_tail;		// client side: send the checkpoint only (restore from a quiescent standby)
 	client_result		_client_result;
 	string				_redirect_host;
@@ -130,6 +132,18 @@ public:
 	// restore): its tail would be the writes of its own open(), which address
 	// the SOURCE's column family ids, and the destination recreates its
 	// metadata family at the swap, so it would refuse them.
+	// SOURCE side: mark the request as a restore ("restore=1"). The
+	// destination then applies the strict empty rule instead of the freshness
+	// tolerance, and must say so in its reply or nothing is sent.
+	void set_restore(bool restore) { this->_restore = restore; };
+	// SOURCE side, with set_restore: only ask whether the destination would accept
+	// ("dryrun=1"); a receiver that would answers "OK restore=1" and changes nothing.
+	void set_dry_run(bool dry) { this->_dry_run = dry; };
+	// DESTINATION side: the strict rule of a restore. Live keys 0, tombstones
+	// exactly 0 (an unknown count is not empty) and no client write ever.
+	static bool restore_destination_is_empty(uint64_t live, bool tombstones_known, uint64_t tombstones, bool pristine) {
+		return live == 0 && tombstones_known && tombstones == 0 && pristine;
+	}
 	void set_skip_wal_tail(bool skip) { this->_skip_wal_tail = skip; };
 	client_result get_client_result() const { return this->_client_result; };
 	string get_redirect_host() const { return this->_redirect_host; };

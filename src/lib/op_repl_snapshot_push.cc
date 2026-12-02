@@ -53,6 +53,8 @@ op_repl_snapshot_push::op_repl_snapshot_push(shared_connection c, cluster* cl, s
 		_partition_size(0),
 		_bwlimit(0),
 		_relay(false),
+		_restore(false),
+		_dry_run(false),
 		_skip_wal_tail(false),
 		_client_result(client_result_none),
 		_redirect_port(0) {
@@ -109,6 +111,12 @@ int op_repl_snapshot_push::_parse_text_server_parameters() {
 		}
 		if (strcmp(q, "relay=1") == 0) {
 			this->_relay = true;
+		}
+		if (strcmp(q, "restore=1") == 0) {
+			this->_restore = true;
+		}
+		if (strcmp(q, "dryrun=1") == 0) {
+			this->_dry_run = true;
 		}
 	}
 	delete[] p;
@@ -210,7 +218,31 @@ int op_repl_snapshot_push::_run_server() {
 		return this->_send_result(result_server_error, "not_fresh");
 	}
 
-	if (this->_connection->write("OK\r\n", 4) < 0) {
+	// A restore (disaster recovery from the wal-standby) replaces NOTHING: the
+	// destination must be a new cluster that never took a write. The tolerance
+	// above is for the live-duplicate trickle of a cluster replication; a
+	// restore has none, so a destination with any key, any tombstone or any
+	// client-write history is refused and left as it is. The reply carries the
+	// mark back ("OK restore=1") so a sender can tell a receiver that applies
+	// this rule from an older one that ignores the unknown token.
+	if (this->_restore && !this->_relay) {
+		uint64_t tombstones = 0;
+		string why;
+		const bool tomb_ok = rdb->count_repl_tombstones(tombstones, why) == 0;
+		const bool pristine = rdb->is_pristine();
+		if (!op_repl_snapshot_push::restore_destination_is_empty(local_items, tomb_ok, tombstones, pristine)) {
+			log_notice("declining snapshot push (restore): destination is not empty (live=%llu, tombstones=%llu%s, pristine=%d)",
+				(unsigned long long)local_items, (unsigned long long)tombstones, tomb_ok ? "" : " [unknown]", pristine ? 1 : 0);
+			return this->_send_result(result_server_error, "restore_destination_not_empty");
+		}
+		if (this->_connection->write("OK restore=1\r\n", 14) < 0) {
+			return -1;
+		}
+		if (this->_dry_run) {
+			// the judgement only: nothing is received, nothing is changed
+			return 0;
+		}
+	} else if (this->_connection->write("OK\r\n", 4) < 0) {
 		return -1;
 	}
 
@@ -641,8 +673,9 @@ int op_repl_snapshot_push::_run_client(int partition, int partition_size) {
 
 	{
 		char req[BUFSIZ];
-		snprintf(req, sizeof(req), "repl_snapshot_push %d %d %llu",
-			partition, partition_size, (unsigned long long)(rdb->get_snapshot_bwlimit() < 0 ? 0 : rdb->get_snapshot_bwlimit()));
+		snprintf(req, sizeof(req), "repl_snapshot_push %d %d %llu%s",
+			partition, partition_size, (unsigned long long)(rdb->get_snapshot_bwlimit() < 0 ? 0 : rdb->get_snapshot_bwlimit()),
+			this->_restore ? (this->_dry_run ? " restore=1 dryrun=1" : " restore=1") : "");
 		if (this->_connection->writeline(req) < 0) {
 			return -1;
 		}
@@ -672,6 +705,22 @@ int op_repl_snapshot_push::_run_client(int partition, int partition_size) {
 		delete[] p;
 		this->_client_result = client_result_declined;
 		return -1;
+	}
+	if (this->_restore) {
+		// an older receiver ignores the unknown token and would apply the
+		// ordinary freshness rule: fail closed, nothing is sent
+		util::next_word(p + n, q, sizeof(q));
+		if (strcmp(q, "restore=1") != 0) {
+			log_notice("snapshot push (restore) declined: the destination does not apply the restore rule (reply=%s)", p);
+			delete[] p;
+			this->_client_result = client_result_declined;
+			return -1;
+		}
+		if (this->_dry_run) {
+			delete[] p;
+			this->_client_result = client_result_success;
+			return 0;
+		}
 	}
 	delete[] p;
 

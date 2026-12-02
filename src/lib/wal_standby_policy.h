@@ -755,6 +755,99 @@ inline verdict check_restore(const local_view& l, bool swap_sentinel_present) {
 	}
 	return verdict(act_follow, "restorable");
 }
+
+/**
+ *	What the restore found out about one selected partition before pushing
+ *	anything: the record, the swap sentinel, whether the database opened, and
+ *	the identity and cursor it holds.
+ */
+struct restore_probe {
+	int			partition;
+	bool		state_ok;		// the state file parsed and names this partition
+	bool		sentinel;		// an interrupted snapshot swap is in the directory
+	bool		opened;			// the database opened
+	local_view	view;			// record + identity + cursor of the opened database
+	restore_probe(): partition(-1), state_ok(false), sentinel(false), opened(false) {}
+};
+
+/** 0 = this copy may be pushed; else the exit code (3 refused, 4 cannot open) and the reason */
+inline int check_restore_probe(const restore_probe& p, std::string& reason) {
+	char num[32];
+	snprintf(num, sizeof(num), "%d", p.partition);
+	const std::string who = std::string("partition ") + num + ": ";
+	if (!p.state_ok) {
+		reason = who + "the state file is absent or not trustworthy: the copy was never proven";
+		return 3;
+	}
+	if (p.sentinel) {
+		reason = who + "an interrupted snapshot swap is in the data directory: the copy is not restorable (start the follower to re-seed it)";
+		return 3;
+	}
+	if (!p.opened) {
+		reason = who + "cannot open the database (is the follower still running? stop it first)";
+		return 4;
+	}
+	const verdict v = check_restore(p.view, false);
+	if (v.act != act_follow) {
+		reason = who + "the copy is not restorable: " + v.reason;
+		return 3;
+	}
+	return 0;
+}
+
+/**
+ *	The value of one `STAT <name> <value>` line (an unsigned number); false =
+ *	absent or not a number.
+ */
+inline bool parse_stat_uint(const std::vector<std::string>& lines, const std::string& name, uint64_t& out) {
+	const std::string prefix = "STAT " + name + " ";
+	for (size_t i = 0; i < lines.size(); i++) {
+		if (lines[i].compare(0, prefix.size(), prefix) != 0) {
+			continue;
+		}
+		const std::string v = lines[i].substr(prefix.size());
+		if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) {
+			return false;
+		}
+		out = strtoull(v.c_str(), NULL, 10);
+		return true;
+	}
+	return false;
+}
+
+/**
+ *	The two phases of a restore. Phase 1 judges EVERY selected partition
+ *	(`probe(i, restore_probe&)` opens its database and fills the probe;
+ *	`destination(i, reason)` returns 0 or an exit code when the destination of
+ *	that partition is not an empty new cluster) and stops at the first one that
+ *	cannot be restored: nothing is pushed. Only when all of them pass does
+ *	Phase 2 push (`push(i)`; false = it failed, the partitions after it are
+ *	not attempted). 0 / the exit code of the first refusal / 5.
+ */
+template <class Probe, class Destination, class Push>
+int restore_execute(size_t n, Probe probe, Destination destination, Push push, std::string& reason) {
+	for (size_t i = 0; i < n; i++) {
+		restore_probe p;
+		probe(i, p);
+		const int rc = check_restore_probe(p, reason);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	for (size_t i = 0; i < n; i++) {
+		const int rc = destination(i, reason);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (!push(i)) {
+			reason = "push failed";
+			return 5;
+		}
+	}
+	return 0;
+}
 // }}}
 
 // {{{ status line

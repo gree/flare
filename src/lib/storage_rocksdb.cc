@@ -96,6 +96,7 @@ const char* const storage_rocksdb::kBulkPendingKey = "__flare_bulk_pending";
 // routing layout, its data was taken from).
 const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_binding";
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
+const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
 const char* const storage_rocksdb::kDiscardedMarkerFile = "copy.discarded";
@@ -108,7 +109,7 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kReplRestoreDoneKey || key == kReplRebuiltFromKey || key == kReplRebuiltFromSuspendedKey || key == kCopyIdKey
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
-		|| key == kReplContinuedKey;
+		|| key == kReplContinuedKey || key == kUserWriteStateKey;
 }
 // }}}
 
@@ -209,6 +210,7 @@ storage_rocksdb::storage_rocksdb(
 	this->_wholelock_writers_waiting = 0;
 	pthread_mutex_init(&this->_tomb_count_mutex, NULL);
 	this->_tomb_scans = 0;
+	this->_user_write_known_db = NULL;
 	pthread_mutex_init(&this->_tomb_live_mutex, NULL);
 	this->_tomb_live = 0;
 	this->_tomb_live_valid = false;
@@ -369,8 +371,51 @@ int storage_rocksdb::_load_or_generate_master_id() {
 	pthread_rwlock_wrlock(&this->_mutex_master_id);
 	this->_master_id = new_id;
 	pthread_rwlock_unlock(&this->_mutex_master_id);
+	// A database born here has taken no client write yet. The marker is what a
+	// strict "empty destination" check (restore) can rely on: deleted keys leave
+	// nothing else behind. A database without it (older, or swapped in) is never
+	// judged pristine.
+	if (this->_persist_generation(kUserWriteStateKey, "pristine") < 0) {
+		return -1;
+	}
 	log_notice("generated new master id (id=%s)", new_id.c_str());
 	return 0;
+}
+
+/**
+ * The first client write (set, remove, incr, truncate) on a pristine database
+ * records that it is no longer pristine, durably, BEFORE the write itself (a
+ * crash in between only errs towards "written"). Afterwards a pointer compare.
+ */
+int storage_rocksdb::_note_user_write() {
+	rocksdb::DB* db = this->_db;
+	if (db == NULL || __atomic_load_n(&this->_user_write_known_db, __ATOMIC_ACQUIRE) == db) {
+		return 0;
+	}
+	string v;
+	rocksdb::Status st = db->Get(this->_read_options, kUserWriteStateKey, &v);
+	if (st.ok() && v == "pristine") {
+		if (this->_persist_generation(kUserWriteStateKey, "written") < 0) {
+			return -1;
+		}
+	} else if (!st.ok() && !st.IsNotFound()) {
+		log_err("failed to read %s: %s", kUserWriteStateKey, st.ToString().c_str());
+		return -1;
+	}
+	__atomic_store_n(&this->_user_write_known_db, db, __ATOMIC_RELEASE);
+	return 0;
+}
+
+bool storage_rocksdb::is_pristine() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	bool ok = false;
+	if (this->_db != NULL) {
+		string v;
+		rocksdb::Status st = this->_db->Get(this->_read_options, kUserWriteStateKey, &v);
+		ok = st.ok() && v == "pristine";
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return ok;
 }
 
 string storage_rocksdb::get_master_id() const {
@@ -1650,6 +1695,7 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 }
 
 void storage_rocksdb::_close_db() {
+	__atomic_store_n(&this->_user_write_known_db, static_cast<rocksdb::DB*>(NULL), __ATOMIC_RELEASE);
 	if (this->_db != NULL) {
 		// the live count describes this copy: unknown until the next seed
 		this->_tomb_set(0, false, "copy closed");
@@ -1912,6 +1958,9 @@ int storage_rocksdb::set(entry& e, result& r, int b) {
 		if (this->_db == NULL) {
 			// Handle closed by a failed reopen (ENOSPC path) — hard error,
 			// never dereference NULL.
+			throw -1;
+		}
+		if (this->_note_user_write() < 0) {
 			throw -1;
 		}
 
@@ -2229,6 +2278,9 @@ int storage_rocksdb::remove(entry& e, result& r, int b) {
 			// never dereference NULL.
 			throw -1;
 		}
+		if (this->_note_user_write() < 0) {
+			throw -1;
+		}
 
 		entry e_current;
 		int e_current_exists = this->_get_header(e.key, e_current);
@@ -2315,6 +2367,9 @@ int storage_rocksdb::incr(entry& e, uint64_t value, result& r, bool increment, i
 		if (this->_db == NULL) {
 			// Handle closed by a failed reopen (ENOSPC path) — hard error,
 			// never dereference NULL.
+			throw -1;
+		}
+		if (this->_note_user_write() < 0) {
 			throw -1;
 		}
 
@@ -2434,6 +2489,14 @@ int storage_rocksdb::truncate(int b) {
 		return -1;
 	}
 
+	if (this->_note_user_write() < 0) {
+		log_err("truncate refused: the first-write marker could not be recorded", 0);
+		if ((b & behavior_skip_lock) == 0) {
+			this->_mutex_slot_unlock_all();
+			pthread_rwlock_unlock(&this->_mutex_wholelock);
+		}
+		return -1;
+	}
 	// Copy retention (design §2): the copy identity moves to its next
 	// generation BEFORE anything is deleted, so a crash part-way never leaves
 	// the old generation naming changed content (an approval for the old

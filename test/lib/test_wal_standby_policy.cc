@@ -629,4 +629,98 @@ namespace test_wal_standby_policy {
 		expect(act_reseed, "local_identity_missing", check_restore(l, false));
 	}
 	// }}}
+
+	// {{{ restore: every partition is judged before any is pushed
+	struct restore_fixture {
+		std::vector<restore_probe> probes;
+		std::vector<int> dest;			// exit code the destination check answers per partition
+		std::vector<bool> push_ok;
+		std::vector<size_t> pushed;
+		explicit restore_fixture(size_t n): probes(n), dest(n, 0), push_ok(n, true) {
+			for (size_t i = 0; i < n; i++) {
+				probes[i].partition = static_cast<int>(i);
+				probes[i].state_ok = true;
+				probes[i].opened = true;
+				probes[i].view = proven();
+			}
+		}
+		void probe(size_t i, restore_probe& p) { p = probes[i]; }
+		int destination(size_t i, std::string&) { return dest[i]; }
+		bool push(size_t i) { pushed.push_back(i); return push_ok[i]; }
+		int run(std::string& reason) {
+			struct pr { restore_fixture* f; void operator()(size_t i, restore_probe& p) const { f->probe(i, p); } };
+			struct de { restore_fixture* f; int operator()(size_t i, std::string& r) const { return f->destination(i, r); } };
+			struct pu { restore_fixture* f; bool operator()(size_t i) const { return f->push(i); } };
+			pr a = { this }; de b = { this }; pu c = { this };
+			return restore_execute(probes.size(), a, b, c, reason);
+		}
+	};
+
+	void test_restore_pushes_all_partitions_when_every_check_passes() {
+		restore_fixture f(3);
+		std::string reason;
+		cut_assert_equal_int(0, f.run(reason));
+		cut_assert_equal_int(3, static_cast<int>(f.pushed.size()));
+	}
+
+	void test_restore_pushes_nothing_when_a_later_partition_changed_identity() {
+		restore_fixture f(3);
+		f.probes[2].view.master_id = "OTHER";
+		std::string reason;
+		cut_assert_equal_int(3, f.run(reason));
+		cut_assert_equal_int(0, static_cast<int>(f.pushed.size()));
+		cut_assert_true(reason.find("partition 2") == 0, cut_message("reason: %s", reason.c_str()));
+	}
+
+	void test_restore_pushes_nothing_when_a_later_database_does_not_open() {
+		restore_fixture f(2);
+		f.probes[1].opened = false;
+		std::string reason;
+		cut_assert_equal_int(4, f.run(reason));
+		cut_assert_equal_int(0, static_cast<int>(f.pushed.size()));
+	}
+
+	void test_restore_pushes_nothing_when_a_later_state_or_sentinel_is_bad() {
+		restore_fixture f(2);
+		f.probes[1].state_ok = false;
+		std::string reason;
+		cut_assert_equal_int(3, f.run(reason));
+		cut_assert_equal_int(0, static_cast<int>(f.pushed.size()));
+		restore_fixture g(2);
+		g.probes[1].sentinel = true;
+		cut_assert_equal_int(3, g.run(reason));
+		cut_assert_equal_int(0, static_cast<int>(g.pushed.size()));
+	}
+
+	void test_restore_pushes_nothing_when_a_destination_is_not_empty() {
+		restore_fixture f(2);
+		f.dest[1] = 6;
+		std::string reason;
+		cut_assert_equal_int(6, f.run(reason));
+		cut_assert_equal_int(0, static_cast<int>(f.pushed.size()));
+	}
+
+	void test_restore_a_failed_push_stops_the_rest() {
+		restore_fixture f(3);
+		f.push_ok[1] = false;
+		std::string reason;
+		cut_assert_equal_int(5, f.run(reason));
+		cut_assert_equal_int(2, static_cast<int>(f.pushed.size()));	// partition 0 pushed, 1 failed, 2 not attempted
+	}
+
+	void test_stat_value_parse() {
+		std::vector<std::string> lines;
+		lines.push_back("STAT pid 12");
+		lines.push_back("STAT curr_items 0");
+		uint64_t v = 99;
+		cut_assert_true(parse_stat_uint(lines, "curr_items", v));
+		cut_assert_equal_int(0, static_cast<int>(v));
+		lines[1] = "STAT curr_items 41";
+		cut_assert_true(parse_stat_uint(lines, "curr_items", v));
+		cut_assert_equal_int(41, static_cast<int>(v));
+		lines[1] = "STAT curr_items x";
+		cut_assert_false(parse_stat_uint(lines, "curr_items", v));
+		cut_assert_false(parse_stat_uint(lines, "missing", v));
+	}
+	// }}}
 }

@@ -76,6 +76,24 @@ private def standbyPod : String := "wal-standby"
 private def srcHost : String := s!"{srcCfg.name}-nodes-external.{srcNs}.svc.cluster.local"
 private def newHost : String := s!"{newCfg.name}-nodes-external.{newNs}.svc.cluster.local"
 
+/-- Remove a cluster so that the next one in the same namespace is a first build: the operator
+    pod that is still terminating after `cleanupCluster` can write the node map ConfigMap and
+    renew the Lease once more, and a node map without its history record is HELD by the next
+    operator (never treated as a first build). Wait until no operator or flared pod of the old
+    cluster is left, then delete those objects again. -/
+private def cleanupForRebuild (cfg : ClusterConfig) : IO Unit := do
+  let ns := cfg.«namespace»
+  cleanupCluster cfg
+  discard <| waitForCondition s!"no pod of {cfg.name} left in {ns}" 180 do
+    match ← kubectl ["get", "pods", "-n", ns, "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"] with
+    | .ok out =>
+      return !(out.splitOn "\n").any fun p =>
+        p.startsWith cfg.operatorName || p.startsWith s!"{cfg.name}-nodes-"
+    | .error _ => return false
+  kubectlDelete "configmap" s!"{cfg.name}-node-map" ns
+  kubectlDelete "configmap" s!"{cfg.name}-history" ns
+  kubectlDelete "lease" s!"{cfg.name}-operator-lease" ns
+
 private def ctxOf (cfg : ClusterConfig) (test : String) : Ctx :=
   { cfg := cfg, suite := "wal-standby-restore", test := test }
 
@@ -437,7 +455,7 @@ private def t7 : IO TestResult := do
 private def t8 : IO TestResult := do
   let c := ctxOf newCfg "t8-non-empty-destination-refused"
   -- a fresh new cluster (the previous one now holds the restore)
-  cleanupCluster newCfg
+  cleanupForRebuild newCfg
   deployCluster newCfg
   if !(← waitClusterSettled newCfg 300) then return .fail (notSetUp "the second new cluster did not settle")
   for (pod, n) in ← newItems do
@@ -489,7 +507,7 @@ private def t8 : IO TestResult := do
     during the reservation is refused (never ACKed), every ACKed write survives, writes work after. -/
 private def t9 : IO TestResult := do
   let c := ctxOf newCfg "t9-writes-during-the-restore-transfer"
-  cleanupCluster newCfg
+  cleanupForRebuild newCfg
   deployCluster newCfg
   if !(← waitClusterSettled newCfg 300) then return .fail (notSetUp "the third new cluster did not settle")
   for (pod, n) in ← newItems do

@@ -2062,6 +2062,32 @@ private def checkTraceMatch (ctx : Ctx) : IO Unit := do
      (judgeLocalCopy want (some [("accbig_value", s!"=sha256:{h64}:5242880")]) [("accbig_value", bigPx)]).length == 1 &&
      (judgeLocalCopy want (some [("accbig_value", "miss")]) [("accbig_value", { bigLoc with answer := some (tans 2 "c" "accbig_value" "miss" "local") })]).length == 1)
 
+-- ─── E2E wal-standby-follow: "the standby is not a node" matches whole names only ──
+
+open FlareOperator.E2E.Helpers in
+private def checkStandbyTokenMatch (ctx : Ctx) : IO Unit := do
+  let ns := "flare-wal-standby"
+  let node := fun (h : String) (port : Nat) => ({ fqdn := h, port := port, role := 1, state := 0, partition := 0, balance := 0 } : NodeSyncEntry)
+  let cluster := [node s!"walsb-nodes-0.walsb-nodes.{ns}.svc.cluster.local" 12121,
+                  node s!"walsb-nodes-1.walsb-nodes.{ns}.svc.cluster.local" 12121]
+  -- the namespace holds the pod name: not a match (the false positive of the first run)
+  check ctx "standby: the pod name inside the namespace is not the standby" (!(cluster.any (isStandbyEntry · "wal-standby" "10.0.0.5")))
+  check ctx "standby: the namespace in a node name is not a token match" (!(namesPod s!"NODE walsb-nodes-0.walsb-nodes.{ns}.svc.cluster.local 12121" "wal-standby"))
+  check ctx "standby: the namespace in a log line is not a token match" (!(namesPod s!"[pod/x] -n {ns} reconcile" "wal-standby"))
+  -- the standby itself is found, on any port
+  check ctx "standby: an entry with the pod's IP is the standby" (isStandbyEntry (node "10.0.0.5" 12121) "wal-standby" "10.0.0.5")
+  check ctx "standby: an entry with the pod's IP on another port is the standby" (isStandbyEntry (node "10.0.0.5" 9999) "wal-standby" "10.0.0.5")
+  check ctx "standby: an entry named by the pod is the standby" (isStandbyEntry (node s!"wal-standby.{ns}.svc.cluster.local" 12121) "wal-standby" "10.0.0.5")
+  check ctx "standby: an entry with the bare pod name is the standby" (isStandbyEntry (node "wal-standby" 12121) "wal-standby" "10.0.0.5")
+  check ctx "standby: the pod name as a token is found" (namesPod s!"connect wal-standby.{ns}.svc:1" "wal-standby")
+  check ctx "standby: the bare pod name is found" (namesPod "peer wal-standby" "wal-standby")
+  -- IPs: another address that merely contains it is not the standby
+  check ctx "standby: 10.0.0.5 is not inside 10.0.0.50" (!(namesIp "NODE 10.0.0.50 12121" "10.0.0.5"))
+  check ctx "standby: 10.0.0.5 is not inside 110.0.0.5" (!(namesIp "from 110.0.0.5:1" "10.0.0.5"))
+  check ctx "standby: 10.0.0.5 is found with a port" (namesIp "from 10.0.0.5:4000" "10.0.0.5")
+  check ctx "standby: 10.0.0.5 is found at the end of a sentence" (namesIp "peer 10.0.0.5." "10.0.0.5")
+  check ctx "standby: an empty name matches nothing" (!(namesPod "anything" ""))
+
 open FlareOperator.E2E.TraceMatch in
 private def checkTraceAmbiguity (ctx : Ctx) : IO Unit := do
   let c := "10.0.0.9:40001"
@@ -3626,6 +3652,7 @@ def run : IO UInt32 := do
   checkTraceParse ctx
   checkTraceMatch ctx
   checkTraceAmbiguity ctx
+  checkStandbyTokenMatch ctx
   checkActivationOrder ctx
   checkSourceEligibility ctx
   checkRebuildConcurrency ctx

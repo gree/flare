@@ -27,7 +27,7 @@
   T2  restart resumes without a re-seed: the follower is SIGKILLed three times under load and
       comes back each time; seed_count and the follower's identity do not change, no fail-closed
       stop is recorded, and the copies are equal afterwards (no write missing, no key extra).
-  T3  a master switch (the master pod is force-deleted under load) ends the chain: the standby
+  T3  a master switch (the master pod is deleted gracefully under load; the operator's drain promotes the replica) ends the chain: the standby
       stops applying, records a fail-closed reason, re-seeds (seed_count +1) from the new
       master, and is equal to it afterwards with every ACKed write present.
   T4  lsn_purged: the follower is held while the master writes far more than its WAL archive
@@ -58,6 +58,10 @@ def cfg : ClusterConfig :=
     debugPod := "debug-wal-standby", storageBackend := "rocksdb", usePvc := true,
     operatorName := "flare-operator-walsb",
     flaredMemoryLimit := "2Gi", flaredMemoryRequest := "1Gi", flaredCpuLimit := "2",
+    -- a preStop drain window, as in production: a graceful delete of the master makes the
+    -- operator promote the replica DURING the window (T3). A force delete does not switch: the
+    -- StatefulSet recreates the same pod on its PVC before the operator declares it dead.
+    drainSeconds := 60,
     -- a SMALL archive: the size cap binds, so a held follower loses its position (T4)
     extraFlaredConf :=
       "rocksdb-write-buffer-size-mb = 2\nrocksdb-wal-ttl-seconds = 60\nrocksdb-wal-size-limit-mb = 4\nrocksdb-block-cache-size-mb = 64" }
@@ -347,9 +351,11 @@ private def t3 : IO TestResult := do
   | .ok _ => pure ()
   if !(← c.startLoad "t3" extHost 2 30) then return .fail (notSetUp "the write load did not start")
   IO.sleep 20000
-  c.event s!"the master {m0} is force-deleted"
-  discard <| kubectl ["delete", "pod", m0, "-n", ns, "--force", "--grace-period=0"]
-  let moved ← waitForCondition "another pod is the master" 240 do
+  -- a graceful delete (not --force): the preStop window lets the operator's drain demote the old
+  -- master to a proxy and promote the replica while the old pod is still there
+  c.event s!"the master {m0} is deleted gracefully (preStop drain {cfg.drainSeconds} s)"
+  discard <| kubectl ["delete", "pod", m0, "-n", ns, "--wait=false"]
+  let moved ← waitForCondition "another pod is the master" 300 do
     match ← master with
     | some (p, _) => return p != m0
     | none => return false
@@ -429,13 +435,13 @@ private def t4 : IO TestResult := do
 private def t5 : IO TestResult := do
   let sync ← operatorTcpCmd debugPod ns cfg.operatorName cfg.operatorPort "node sync"
   let entries := parseNodeSync sync
-  let ip := (← getPodIp standbyPod ns).getD "NO-IP"
+  let some ip ← getPodIp standbyPod ns | return .fail (notSetUp "the standby pod has no IP")
   if entries.length != cfg.partitions * cfg.replicas then
     return .fail s!"the operator's map has {entries.length} node(s), expected {cfg.partitions * cfg.replicas}:\n{sync.take 400}"
-  if entries.any (fun e => containsSubstr e.fqdn standbyPod) || containsSubstr sync ip then
-    return .fail s!"the standby is in the operator's map:\n{sync.take 400}"
+  if entries.any (isStandbyEntry · standbyPod ip) || namesIp sync ip || namesPod sync standbyPod then
+    return .fail s!"the standby ({standbyPod}, {ip}) is in the operator's map:\n{sync.take 400}"
   let opLog ← kubectlLogsLabel s!"app={cfg.operatorName}" ns 5000
-  if containsSubstr opLog standbyPod || containsSubstr opLog ip then
+  if namesPod opLog standbyPod || namesIp opLog ip then
     return .fail "the operator's log names the standby"
   return .pass
 

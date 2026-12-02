@@ -453,4 +453,32 @@ def getTotalItems (debugPod ns label : String) (flarePort : Nat) : IO Nat := do
     total := total + items
   return total
 
+/-! ## Whole-token matching (the standby follower's "never a node" check) -/
+
+/-- `needle` occurs in `s` as a whole token: the character before it is not `glueBefore` and the
+    one after it is not `glueAfter`. A plain substring test is not enough: the standby's pod name
+    `wal-standby` is also a part of the namespace `flare-wal-standby` of every node's name. -/
+def hasToken (glueBefore glueAfter : Char → Bool) (s needle : String) : Bool :=
+  let n := needle.toList
+  let rec go (prev : Option Char) : List Char → Bool
+    | [] => false
+    | cs@(c :: rest) =>
+      (n.isPrefixOf cs && !(prev.any glueBefore) && !((cs.drop n.length).head?.any glueAfter))
+        || go (some c) rest
+  !n.isEmpty && go none s.toList
+
+/-- A pod name as a token: not glued to a name character (`-` included; `.` ends it). -/
+def namesPod (s pod : String) : Bool :=
+  let nameChar := fun (c : Char) => c.isAlphanum || c == '-'
+  hasToken nameChar nameChar s pod
+
+/-- An IPv4 address as a token: not glued to a digit or a dot before it, nor a digit after it. -/
+def namesIp (s ip : String) : Bool :=
+  hasToken (fun c => c.isDigit || c == '.') Char.isDigit s ip
+
+/-- A node-map entry is the standby: its host is exactly the standby's IP or its pod name (alone or
+    as the first label of a longer name), whatever its port. The namespace is not looked at. -/
+def isStandbyEntry (e : NodeSyncEntry) (pod ip : String) : Bool :=
+  e.fqdn == ip || e.fqdn == pod || e.fqdn.startsWith (pod ++ ".")
+
 end FlareOperator.E2E.Helpers

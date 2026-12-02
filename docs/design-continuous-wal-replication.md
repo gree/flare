@@ -665,6 +665,23 @@ connection, a desync) is not a copy:
   swap and the discard still loses the chain (the sentinel discards the DB at
   the next open): the operator then holds the partition (fail closed), as for
   any copy it cannot prove. A push whose tail succeeds is unchanged.
+- the source retries a failed push before it falls back to the dump
+  (`handler_dump_replication.cc`: up to 4 retries, 10 s apart; a decline or a
+  refused connection is final). E2E `snapshot-push-tail-failclosed` 14 showed
+  why: with no retry the source gave up after one failed push and filled the
+  discarded (empty) copy by the logical dump. A dump writes no seed receipt, so
+  the chain ends in reason `new`, the operator adopts nothing and keeps the
+  slave's rebuild held ("not the recorded holder with its copy"). Retrying is
+  safe because the destination is empty again and accepts a push; a push that
+  completes appends "empty copy -> seeded copy" (reason `seed`) to the carried
+  chain and the operator adopts it as for any seed. While the failure persists
+  every retry fails and the source dumps as before; the partition then stays
+  held, never adopted. Rejected alternative: letting the operator accept
+  "recorded copy -> reset empty copy" as the holder's copy. An empty copy
+  produced by a discard is indistinguishable, from its receipts, from a master
+  that lost ACKed data; adopting it would make a data-less copy authoritative,
+  which the fail-closed rule forbids. The dump-filled case stays held until an
+  operator-confirmed reseed.
 
 Control and checks: EV-18 (`CHECK-18-pushtail`); the cutter tests
 `test_push_tail_*` in `test_storage_rocksdb.cc`; the E2E suite

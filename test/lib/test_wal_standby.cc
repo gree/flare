@@ -15,6 +15,7 @@
 #include <app.h>
 #include <connection_iostream.h>
 #include <op_repl_sync_wal.h>
+#include <op_repl_snapshot_push.h>
 #include <storage_rocksdb.h>
 #include <wal_standby.h>
 #include <wal_standby_policy.h>
@@ -843,6 +844,42 @@ namespace test_wal_standby {
 		cut_assert_equal_int(act_reseed, v.act);
 		s->close();
 		delete s;
+	}
+	// }}}
+
+	// {{{ the restore pushes the checkpoint only: no WAL tail
+	// The tail of a restore source is the writes of its own open(); they address the
+	// SOURCE's column family ids, and the destination recreates its metadata family at the
+	// swap, so applying them failed ("Invalid column family specified in write batch").
+	std::string run_push_client(bool skip_tail, int* rc) {
+		storage_rocksdb* s = make_rocksdb(src_dir);
+		for (int i = 0; i < 20; i++) {
+			cut_assert_equal_int(0, set_key(s, "key" + boost::lexical_cast<string>(i), "value"));
+		}
+		shared_connection c(new connection_sstream("OK\r\nSWAPPED\r\nSTORED 0\r\n"));
+		op_repl_snapshot_push* sp = new op_repl_snapshot_push(c, NULL, s);
+		sp->set_skip_wal_tail(skip_tail);
+		*rc = sp->run_client(0, 1);
+		delete sp;
+		const std::string out = static_cast<connection_sstream*>(c.get())->get_output();
+		s->close();
+		delete s;
+		return out;
+	}
+
+	void test_restore_push_sends_no_wal_tail() {
+		int rc = -1;
+		const std::string out = run_push_client(true, &rc);
+		cut_assert_equal_int(0, rc);
+		cut_assert_true(out.find("WBATCH") == std::string::npos, cut_message("no WAL tail batch: [%s]", out.c_str()));
+		cut_assert_true(out.find("WEND\r\n") != std::string::npos, cut_message("the tail is closed empty: [%s]", out.c_str()));
+	}
+
+	void test_default_push_still_sends_the_wal_tail() {
+		int rc = -1;
+		const std::string out = run_push_client(false, &rc);
+		cut_assert_equal_int(0, rc);
+		cut_assert_true(out.find("WBATCH") != std::string::npos, cut_message("the ordinary push keeps its tail: [%s]", out.c_str()));
 	}
 	// }}}
 }

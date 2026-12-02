@@ -920,6 +920,8 @@ int main_restore(const char* config_path, const char* destination, int only_part
 				break;
 			}
 			op_repl_snapshot_push* sp = new op_repl_snapshot_push(conn, NULL, rdb);
+			// nothing writes to the standby after the checkpoint; its tail is only the writes of its own open()
+			sp->set_skip_wal_tail(true);
 			const int r = sp->run_client(p.partition, partition_size);
 			const op_repl_snapshot_push::client_result cr = sp->get_client_result();
 			const std::string rh = sp->get_redirect_host();

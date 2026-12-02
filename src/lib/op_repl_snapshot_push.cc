@@ -53,6 +53,7 @@ op_repl_snapshot_push::op_repl_snapshot_push(shared_connection c, cluster* cl, s
 		_partition_size(0),
 		_bwlimit(0),
 		_relay(false),
+		_skip_wal_tail(false),
 		_client_result(client_result_none),
 		_redirect_port(0) {
 }
@@ -804,7 +805,7 @@ int op_repl_snapshot_push::_run_client(int partition, int partition_size) {
 		// the live duplicate stream against the NEW db.
 		{
 			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
-			if (rdb->get_updates_since(cp_seq, updates) < 0) {
+			if (!this->_skip_wal_tail && rdb->get_updates_since(cp_seq, updates) < 0) {
 				log_err("failed to read WAL tail since checkpoint (seq=%llu) despite the deletion pin", (unsigned long long)cp_seq);
 				r = -1;
 				break;

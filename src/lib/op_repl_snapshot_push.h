@@ -115,6 +115,7 @@ protected:
 	int					_partition_size;
 	uint64_t			_bwlimit;			// KB/s the SOURCE throttles the file stream at
 	bool				_relay;				// server side: intra-destination hop (master -> its slave)
+	bool				_skip_wal_tail;		// client side: send the checkpoint only (restore from a quiescent standby)
 	client_result		_client_result;
 	string				_redirect_host;
 	int					_redirect_port;
@@ -124,6 +125,12 @@ public:
 	virtual ~op_repl_snapshot_push();
 
 	void set_bwlimit(uint64_t bwlimit) { this->_bwlimit = bwlimit; };
+	// SOURCE side: stream no WAL tail (an empty WBATCH list, then WEND). Only
+	// for a source nothing writes to after the checkpoint (the standby
+	// restore): its tail would be the writes of its own open(), which address
+	// the SOURCE's column family ids, and the destination recreates its
+	// metadata family at the swap, so it would refuse them.
+	void set_skip_wal_tail(bool skip) { this->_skip_wal_tail = skip; };
 	client_result get_client_result() const { return this->_client_result; };
 	string get_redirect_host() const { return this->_redirect_host; };
 	int get_redirect_port() const { return this->_redirect_port; };

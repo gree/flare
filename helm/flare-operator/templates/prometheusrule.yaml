@@ -452,15 +452,29 @@ spec:
           annotations:
             summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: {{`{{ $value }}`}} LSNs behind"
             runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
-        # No repl_sync_wal request for noContactSeconds: the standby stopped,
-        # lost its network path, or is fenced. Restart it on its own host.
+        # A follower that made contact before, and has sent no repl_sync_wal
+        # request for noContactSeconds: the standby stopped, lost its network
+        # path, or is fenced. Restart it on its own host.
         - alert: FlareExternalFollowerNoContact
-          expr: flare_node_external_follower_last_contact_age_seconds > {{ .noContactSeconds | default 300 }}
+          expr: flare_node_external_follower_last_contact_age_seconds > {{ .noContactSeconds | default 300 }} and flare_node_external_follower_ever_contacted == 1
           for: {{ .noContactFor | default "5m" }}
           labels:
             severity: critical
           annotations:
             summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: no contact for {{`{{ $value | humanizeDuration }}`}}"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+        # A CONFIGURED peer (external-follower-peers) that has never contacted
+        # this master since the master started (also right after the master
+        # restarted and the standby has not reconnected yet). The master
+        # exports one series per configured peer, contacted or not; the age
+        # counts from the master's start.
+        - alert: FlareExternalFollowerNeverContacted
+          expr: flare_node_external_follower_ever_contacted == 0 and flare_node_external_follower_last_contact_age_seconds > {{ .neverContactedSeconds | default 600 }}
+          for: {{ .neverContactedFor | default "5m" }}
+          labels:
+            severity: critical
+          annotations:
+            summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: never contacted the master ({{`{{ $value | humanizeDuration }}`}} since it started)"
             runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
         # The master served the follower a snapshot: a re-seed (automatic).
         - alert: FlareExternalFollowerReseeded

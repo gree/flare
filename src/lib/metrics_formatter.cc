@@ -131,6 +131,7 @@ const stat_mapping external_follower_fields[] = {
 	{ "source_lsn",            "flare_node_external_follower_source_lsn",             "gauge"   },
 	{ "lag",                   "flare_node_external_follower_lag_lsn",                "gauge"   },
 	{ "last_contact_age_sec",  "flare_node_external_follower_last_contact_age_seconds", "gauge" },
+	{ "ever_contacted",        "flare_node_external_follower_ever_contacted",         "gauge"   },
 	{ "wal_requests",          "flare_node_external_follower_wal_requests_total",     "counter" },
 	{ "wal_refused",           "flare_node_external_follower_wal_refused_total",      "counter" },
 	{ "lsn_purged",            "flare_node_external_follower_lsn_purged_total",       "counter" },

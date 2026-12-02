@@ -39,6 +39,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "connection.h"
@@ -65,7 +66,8 @@ public:
 		string		peer;
 		uint64_t	cursor_lsn;			// last position the follower asked from
 		uint64_t	source_lsn;			// this node's latest position when it asked
-		time_t		last_contact;
+		time_t		last_contact;		// 0 = never contacted since this flared started
+		time_t		configured_at;		// when the peer was configured (= flared start)
 		uint64_t	lsn_purged;			// answers of "lsn_purged" it has received
 		uint64_t	wal_requests;
 		uint64_t	wal_refused;		// refused for the follower limit
@@ -76,7 +78,7 @@ public:
 		uint64_t	snapshot_seconds;	// total serving time
 		uint64_t	snapshot_last_seconds;
 		unsigned	snapshots_active;
-		record(): cursor_lsn(0), source_lsn(0), last_contact(0), lsn_purged(0), wal_requests(0), wal_refused(0),
+		record(): cursor_lsn(0), source_lsn(0), last_contact(0), configured_at(0), lsn_purged(0), wal_requests(0), wal_refused(0),
 			snapshot_count(0), snapshot_failed(0), snapshot_refused(0), snapshot_bytes(0), snapshot_seconds(0),
 			snapshot_last_seconds(0), snapshots_active(0) {}
 	};
@@ -96,7 +98,9 @@ public:
 
 	static external_follower_registry& instance();
 
-	void configure(const config& c);
+	// Also creates a (never contacted) record for EVERY configured peer, so
+	// that a peer that never connects is still exported and can be alerted on.
+	void configure(const config& c, time_t now = time(NULL));
 	void reset();					// config and records (tests)
 	// "a.b.c.d, e.f.g.h" -> set (whitespace and empty items ignored)
 	static set<string> parse_peers(const string& list);
@@ -127,6 +131,10 @@ public:
 	uint64_t snapshot_bwlimit_kbps(const string& peer, uint64_t node_kbps);
 
 	vector<record> get_records();
+	// The "external_follower.<peer>.<field>" stats of one record (without the
+	// prefix). A never-contacted peer has ever_contacted 0 and an age counted
+	// from its configuration, so it is exported and alertable like any other.
+	static vector<pair<string, uint64_t> > record_stats(const record& r, time_t now);
 };
 
 }	// namespace flare

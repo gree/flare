@@ -27,7 +27,9 @@
 #include "connection_iostream.h"
 
 #include <app.h>
+#include <sstream>
 #include <external_follower.h>
+#include <metrics_formatter.h>
 
 using namespace gree::flare;
 
@@ -114,7 +116,7 @@ namespace test_external_follower
 		// and an external follower holding the only slot does not lock an in-cluster peer out
 		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kExt, 1000)));
 		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_not_external), static_cast<int>(r.admit(kInCluster, 1001)));
-		cppcut_assert_equal(static_cast<size_t>(1), r.get_records().size());
+		cppcut_assert_equal(static_cast<size_t>(2), r.get_records().size());	// both configured peers, not the in-cluster one
 	}
 
 	// per-response caps: the client's own max_batches / max_bytes cannot exceed them
@@ -216,7 +218,7 @@ namespace test_external_follower
 		r.snapshot_end(kExt, false, 100, 3);
 		r.note_wal_request(kInCluster, 1, 2, 1006);		// not recorded
 		vector<external_follower_registry::record> v = r.get_records();
-		cppcut_assert_equal(static_cast<size_t>(1), v.size());
+		cppcut_assert_equal(static_cast<size_t>(2), v.size());
 		cut_assert_equal_string(kExt, v[0].peer.c_str());
 		cppcut_assert_equal(static_cast<uint64_t>(60), v[0].cursor_lsn);
 		cppcut_assert_equal(static_cast<uint64_t>(100), v[0].source_lsn);
@@ -229,6 +231,100 @@ namespace test_external_follower
 		cppcut_assert_equal(static_cast<uint64_t>(10), v[0].snapshot_seconds);
 		cppcut_assert_equal(static_cast<uint64_t>(3), v[0].snapshot_last_seconds);
 		cppcut_assert_equal(static_cast<unsigned>(0), v[0].snapshots_active);
+	}
+	// the /metrics text the master would serve for the registry at `now`
+	static string rendered(time_t now)
+	{
+		metrics_formatter::stats_list st;
+		st.push_back(make_pair(string("own_partition"), string("3")));
+		vector<external_follower_registry::record> v = external_follower_registry::instance().get_records();
+		for (size_t i = 0; i < v.size(); i++) {
+			vector<pair<string, uint64_t> > f = external_follower_registry::record_stats(v[i], now);
+			for (size_t j = 0; j < f.size(); j++) {
+				ostringstream o;
+				o << f[j].second;
+				st.push_back(make_pair("external_follower." + v[i].peer + "." + f[j].first, o.str()));
+			}
+		}
+		return metrics_formatter::format(st);
+	}
+
+	static bool has(const string& out, const string& line)
+	{
+		return out.find(line + "\n") != string::npos;
+	}
+
+	static string series(const char* name, const char* peer)
+	{
+		return string("flare_node_external_follower_") + name + "{partition=\"3\",follower=\"" + peer + "\"} ";
+	}
+
+	// right after start, before any contact: every configured peer is exported as never contacted
+	void test_metrics_right_after_start_without_contact()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		const string out = rendered(1000);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
+		cut_assert_true(has(out, series("ever_contacted", kExt2) + "0"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "0"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt2) + "0"));
+		cut_assert_true(has(out, "flare_node_external_followers 2"));
+		cut_assert_false(has(out, series("ever_contacted", kInCluster) + "0"));
+	}
+
+	// a peer that never contacts: the age runs from the configuration and keeps growing
+	void test_metrics_never_contacted_age_grows()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		cut_assert_true(has(rendered(1000 + 600), series("last_contact_age_seconds", kExt) + "600"));
+		cut_assert_true(has(rendered(1000 + 600), series("ever_contacted", kExt) + "0"));
+		cut_assert_true(has(rendered(1000 + 7200), series("last_contact_age_seconds", kExt) + "7200"));
+		// one peer connecting does not hide the other
+		r.admit(kExt, 1100);
+		const string out = rendered(1700);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "1"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "600"));
+		cut_assert_true(has(out, series("ever_contacted", kExt2) + "0"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt2) + "700"));
+	}
+
+	// contact, then the follower stops: the age counts from the last contact
+	void test_metrics_contact_then_stop()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		r.admit(kExt, 1500);
+		r.note_wal_request(kExt, 40, 90, 1500);
+		string out = rendered(1503);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "1"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "3"));
+		out = rendered(1500 + 900);
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "900"));
+		cut_assert_true(has(out, series("lag_lsn", kExt) + "50"));
+	}
+
+	// master flared restart: records are rebuilt from the configuration, so the
+	// peers are never-contacted again and nothing of the old contact is shown
+	void test_metrics_master_restart_resets_contact()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		r.admit(kExt, 1500);
+		r.note_wal_request(kExt, 40, 90, 1500);
+		r.note_lsn_purged(kExt);
+		cut_assert_true(has(rendered(1501), series("ever_contacted", kExt) + "1"));
+		r.reset();							// the process restarts ...
+		cppcut_assert_equal(static_cast<size_t>(0), r.get_records().size());
+		r.configure(configured(), 2000);	// ... and reads its configuration again
+		const string out = rendered(2010);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "10"));
+		cut_assert_true(has(out, series("cursor_lsn", kExt) + "0"));
+		cut_assert_true(has(out, series("wal_requests_total", kExt) + "0"));
+		cut_assert_true(has(out, series("lsn_purged_total", kExt) + "0"));
+		cut_assert_true(has(out, series("ever_contacted", kExt2) + "0"));
 	}
 }
 

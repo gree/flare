@@ -18,6 +18,7 @@ BASE = [
 ALERTS = {
     "FlareExternalFollowerLagging",
     "FlareExternalFollowerNoContact",
+    "FlareExternalFollowerNeverContacted",
     "FlareExternalFollowerReseeded",
     "FlareExternalFollowerLsnPurged",
     "FlareExternalFollowerRefused",
@@ -46,6 +47,14 @@ class ExternalFollowerRulesTest(unittest.TestCase):
         self.assertEqual(rules["FlareExternalFollowerLagging"]["for"], "10m")
         self.assertIn("> 300", rules["FlareExternalFollowerNoContact"]["expr"])
         self.assertIn("[10m]", rules["FlareExternalFollowerReseeded"]["expr"])
+        # a contacted peer that went quiet, and a configured peer never heard from
+        no_contact = rules["FlareExternalFollowerNoContact"]["expr"]
+        self.assertIn("flare_node_external_follower_ever_contacted == 1", no_contact)
+        never = rules["FlareExternalFollowerNeverContacted"]
+        self.assertIn("flare_node_external_follower_ever_contacted == 0", never["expr"])
+        self.assertIn("flare_node_external_follower_last_contact_age_seconds > 600", never["expr"])
+        self.assertEqual(never["for"], "5m")
+        self.assertEqual(never["labels"]["severity"], "critical")
         # the existing rules are untouched
         self.assertIn("FlareMasterMissing", rules)
 
@@ -55,7 +64,11 @@ class ExternalFollowerRulesTest(unittest.TestCase):
             "monitoring.prometheusRule.externalFollower.lagLsn=7",
             "monitoring.prometheusRule.externalFollower.lagFor=3m",
             "monitoring.prometheusRule.externalFollower.noContactSeconds=60",
+            "monitoring.prometheusRule.externalFollower.neverContactedSeconds=120",
+            "monitoring.prometheusRule.externalFollower.neverContactedFor=2m",
             "monitoring.prometheusRule.externalFollower.eventWindow=30m")
+        self.assertIn("> 120", rules["FlareExternalFollowerNeverContacted"]["expr"])
+        self.assertEqual(rules["FlareExternalFollowerNeverContacted"]["for"], "2m")
         self.assertIn("> 7", rules["FlareExternalFollowerLagging"]["expr"])
         self.assertEqual(rules["FlareExternalFollowerLagging"]["for"], "3m")
         self.assertIn("> 60", rules["FlareExternalFollowerNoContact"]["expr"])

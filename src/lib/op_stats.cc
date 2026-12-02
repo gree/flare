@@ -562,20 +562,10 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			for (size_t i = 0; i < recs.size(); i++) {
 				const external_follower_registry::record& r = recs[i];
 				const string k = "external_follower." + r.peer + ".";
-				_send_stat((k + "cursor_lsn").c_str(), r.cursor_lsn);
-				_send_stat((k + "source_lsn").c_str(), r.source_lsn);
-				_send_stat((k + "lag").c_str(), r.source_lsn > r.cursor_lsn ? r.source_lsn - r.cursor_lsn : static_cast<uint64_t>(0));
-				_send_stat((k + "last_contact_age_sec").c_str(),
-					r.last_contact > 0 ? static_cast<uint64_t>(now > r.last_contact ? now - r.last_contact : 0) : static_cast<uint64_t>(0));
-				_send_stat((k + "wal_requests").c_str(), r.wal_requests);
-				_send_stat((k + "wal_refused").c_str(), r.wal_refused);
-				_send_stat((k + "lsn_purged").c_str(), r.lsn_purged);
-				_send_stat((k + "snapshot_count").c_str(), r.snapshot_count);
-				_send_stat((k + "snapshot_failed").c_str(), r.snapshot_failed);
-				_send_stat((k + "snapshot_refused").c_str(), r.snapshot_refused);
-				_send_stat((k + "snapshot_bytes").c_str(), r.snapshot_bytes);
-				_send_stat((k + "snapshot_seconds").c_str(), r.snapshot_seconds);
-				_send_stat((k + "snapshot_last_seconds").c_str(), r.snapshot_last_seconds);
+				const vector<pair<string, uint64_t> > f = external_follower_registry::record_stats(r, now);
+				for (size_t j = 0; j < f.size(); j++) {
+					_send_stat((k + f[j].first).c_str(), f[j].second);
+				}
 			}
 		}
 	}

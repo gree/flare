@@ -30,6 +30,12 @@
       master's position, no reconstruction started since the suite began, the operator logged no
       repair, and the replica is not an external follower record.
 
+  T6  never-contacted peers: B (refused, never made contact) is exported with ever_contacted 0
+      and a contact age; A stopped -> its age grows, ever_contacted stays 1; the master's pod is
+      recreated and BEFORE A reconnects /metrics shows both peers with ever_contacted 0 (no stale
+      healthy value); A reconnects -> ever_contacted 1. (alerts FlareExternalFollowerNoContact /
+      FlareExternalFollowerNeverContacted)
+
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
 import FlareOperator.E2E.Framework
@@ -454,6 +460,59 @@ private def t5 : IO TestResult := do
   (ctx "t5-in-cluster").event s!"replica {rIp}: following, reconstruction_started {recon} (baseline {recon0}), no repair line in the operator's log"
   return .pass
 
+/-- The value of `flare_node_external_follower_<name>{...follower="<peer>"...}` in a /metrics text. -/
+private def efMetric (m name peer : String) : Option Nat :=
+  ((m.splitOn "\n").find? fun l =>
+    l.startsWith (s!"flare_node_external_follower_{name}" ++ "{") && containsSubstr l s!"follower=\"{peer}\"")
+    |>.bind fun l => ((l.splitOn " ").getLast?).bind (·.trim.toNat?)
+
+/-- T6: a configured peer is exported even when it never made contact, also right after the
+    master's flared restarted: stop the standby, see the contact age grow; restart the master and
+    see the series for both peers (never contacted) BEFORE the standby reconnects, then see it
+    reconnect. This is the condition of FlareExternalFollowerNoContact / FlareExternalFollowerNeverContacted. -/
+private def t6 : IO TestResult := do
+  let c := ctx "t6-never-contacted"
+  let some (mPod, mIp) ← master | return .fail (notSetUp "no master in the operator's map")
+  let aIp ← peerIp podA
+  let bIp ← peerIp podB
+  if !(← waitCaughtUp podA 120) then return .fail (notSetUp "the standby is not at the master's position")
+  -- B was refused in T4 and never made contact: its series exists and says so
+  let some m0 ← metricsOf mIp | return .fail (unobservable "the master's /metrics could not be read")
+  if efMetric m0 "ever_contacted" aIp != some 1 then return .fail s!"ever_contacted of the following {aIp} is {repr (efMetric m0 "ever_contacted" aIp)}"
+  if efMetric m0 "ever_contacted" bIp != some 0 then return .fail s!"no ever_contacted 0 series for the never-contacted peer {bIp}"
+  if (efMetric m0 "last_contact_age_seconds" bIp).isNone then return .fail s!"no last_contact_age_seconds series for the never-contacted peer {bIp}"
+  -- the standby stops: the age grows past a few seconds while ever_contacted stays 1
+  if !(← stopStandby podA) then return .fail "the follower did not stop"
+  let grew ← waitForCondition "the contact age of the stopped standby grows" 120 do
+    match ← metricsOf mIp with
+    | some m => return (efMetric m "last_contact_age_seconds" aIp).getD 0 ≥ 10 && efMetric m "ever_contacted" aIp == some 1
+    | none => return false
+  if !grew then return .fail s!"the contact age of the stopped standby {aIp} did not grow in /metrics"
+  c.event s!"stopped {aIp}: age grows, ever_contacted 1; never-contacted {bIp}: ever_contacted 0, age {(efMetric m0 "last_contact_age_seconds" bIp).getD 0}"
+  -- the master's flared restarts (its pod is recreated); the standby is still held
+  discard <| kubectl ["delete", "pod", mPod, "-n", ns, "--wait=false"]
+  discard <| waitClusterSettled cfg
+  let some (_, mIp2) ← master | return .fail (notSetUp "no master after the restart")
+  let seen ← waitForCondition "the restarted master exports both configured peers as never contacted" 180 do
+    match ← metricsOf mIp2 with
+    | some m =>
+      return efMetric m "ever_contacted" aIp == some 0 && efMetric m "ever_contacted" bIp == some 0
+        && (efMetric m "last_contact_age_seconds" aIp).isSome && (efMetric m "last_contact_age_seconds" bIp).isSome
+    | none => return false
+  if !seen then
+    return .fail s!"after the master restarted, /metrics has no never-contacted series for the configured peers {aIp} and {bIp}"
+  -- no stale 'healthy' value: the old contact is gone
+  let some m1 ← metricsOf mIp2 | return .fail (unobservable "the restarted master's /metrics could not be read")
+  if efMetric m1 "ever_contacted" aIp == some 1 then return .fail s!"the restarted master still shows {aIp} as contacted before it reconnected"
+  -- the standby comes back and the series turns to contacted
+  startStandby podA
+  let back ← waitForCondition "the standby reconnects to the restarted master" 300 do
+    match ← metricsOf mIp2 with
+    | some m => return efMetric m "ever_contacted" aIp == some 1
+    | none => return false
+  if !back then return .fail s!"{aIp} did not reconnect to the restarted master"
+  return .pass
+
 def suite : TestSuite := {
   name := "wal-standby-caps"
   setup := do
@@ -502,7 +561,8 @@ external-follower-snapshot-bwlimit = {snapshotKbps}"
     { name := "T2: a per-response cap smaller than the backlog: the follower catches up in several bounded responses, 0 missing", run := t2 },
     { name := "T3: the per-follower stats show cursor, lag, last contact and snapshot count", run := t3 },
     { name := "T4: a second external follower beyond max-followers is refused while the first keeps following", run := t4 },
-    { name := "T5: the in-cluster replica is unaffected: it keeps following, no repair, not an external follower", run := t5 }
+    { name := "T5: the in-cluster replica is unaffected: it keeps following, no repair, not an external follower", run := t5 },
+    { name := "T6: a configured peer that never made contact (or after the master restarted) is exported as never contacted, and a stopped one's age grows", run := t6 }
   ]
 }
 

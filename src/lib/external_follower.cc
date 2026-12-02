@@ -39,9 +39,24 @@ external_follower_registry& external_follower_registry::instance() {
 	return r;
 }
 
-void external_follower_registry::configure(const config& c) {
+void external_follower_registry::configure(const config& c, time_t now) {
 	pthread_mutex_lock(&this->_mutex);
 	this->_config = c;
+	// records follow the configured set: drop unlisted ones, seed the missing
+	for (map<string, record>::iterator it = this->_records.begin(); it != this->_records.end();) {
+		if (c.peers.count(it->first) == 0) {
+			this->_records.erase(it++);
+		} else {
+			++it;
+		}
+	}
+	for (set<string>::const_iterator p = c.peers.begin(); p != c.peers.end(); ++p) {
+		record& rec = this->_records[*p];
+		rec.peer = *p;
+		if (rec.configured_at == 0) {
+			rec.configured_at = now;
+		}
+	}
 	pthread_mutex_unlock(&this->_mutex);
 }
 
@@ -231,6 +246,26 @@ vector<external_follower_registry::record> external_follower_registry::get_recor
 		v.push_back(i->second);
 	}
 	pthread_mutex_unlock(&this->_mutex);
+	return v;
+}
+
+vector<pair<string, uint64_t> > external_follower_registry::record_stats(const record& r, time_t now) {
+	vector<pair<string, uint64_t> > v;
+	const time_t since = r.last_contact > 0 ? r.last_contact : r.configured_at;
+	v.push_back(make_pair("cursor_lsn", r.cursor_lsn));
+	v.push_back(make_pair("source_lsn", r.source_lsn));
+	v.push_back(make_pair("lag", r.source_lsn > r.cursor_lsn ? r.source_lsn - r.cursor_lsn : static_cast<uint64_t>(0)));
+	v.push_back(make_pair("ever_contacted", static_cast<uint64_t>(r.last_contact > 0 ? 1 : 0)));
+	v.push_back(make_pair("last_contact_age_sec", static_cast<uint64_t>(now > since ? now - since : 0)));
+	v.push_back(make_pair("wal_requests", r.wal_requests));
+	v.push_back(make_pair("wal_refused", r.wal_refused));
+	v.push_back(make_pair("lsn_purged", r.lsn_purged));
+	v.push_back(make_pair("snapshot_count", r.snapshot_count));
+	v.push_back(make_pair("snapshot_failed", r.snapshot_failed));
+	v.push_back(make_pair("snapshot_refused", r.snapshot_refused));
+	v.push_back(make_pair("snapshot_bytes", r.snapshot_bytes));
+	v.push_back(make_pair("snapshot_seconds", r.snapshot_seconds));
+	v.push_back(make_pair("snapshot_last_seconds", r.snapshot_last_seconds));
 	return v;
 }
 

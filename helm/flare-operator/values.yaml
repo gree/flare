@@ -630,4 +630,6 @@ monitoring:
       lagFor: 10m             # ... for this long
       noContactSeconds: 300   # no contact for this long ...
       noContactFor: 5m        # ... held for this long
+      neverContactedSeconds: 600  # a configured peer never heard from since the master started, for this long ...
+      neverContactedFor: 5m       # ... held for this long
       eventWindow: 10m        # re-seed / lsn_purged / refused seen within this

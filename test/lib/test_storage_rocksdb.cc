@@ -7671,6 +7671,71 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cut_assert_true(grp.batches / (grp.read_s + grp.apply_s) > 8800.0);
 	}
 
+	// T9 shape (SC-20): a replica far behind drains a backlog of puts followed
+	// by deletes the way the follower does (responses of <= 4 MiB, applied in
+	// groups of <= 128 batches / 1 MiB). When the last response has been
+	// applied the position has passed every delete, so no tombstone may stay:
+	// nothing else will write to an idle replica to move the sweep on.
+	void test_follower_drain_leaves_no_tombstone_the_position_passed() {
+		storage_rocksdb* src = make_rocksdb(wal_master_dir);
+		storage_rocksdb* live = make_rocksdb(wal_slave_dir);
+		storage_set_string(src, "seed", "x");
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		storage_rocksdb* stg = live->open_staging("t9shape", false);
+		cut_assert_not_null(stg);
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+
+		const string big(50000, 'b');
+		for (int i = 0; i < 20; i++) {
+			cut_assert_equal_int(0, storage_set_string(src, "base_" + boost::lexical_cast<string>(i), "v"));
+		}
+		for (int i = 0; i < 300; i++) {
+			cut_assert_equal_int(0, storage_set_string(src, "bulk_" + boost::lexical_cast<string>(i), big));
+		}
+		for (int i = 0; i < 100; i++) {
+			cut_assert_equal_int(0, storage_remove_key(src, "bulk_" + boost::lexical_cast<string>(i)));
+		}
+
+		uint64_t cursor = l0, applied_total = 0, skipped_total = 0, groups = 0;
+		for (;;) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+			bool more = false;
+			cut_assert_equal_int(0, src->get_updates_since(cursor, updates, 4096, 4 * 1024 * 1024, &more, cursor));
+			if (updates.empty()) break;
+			vector<pair<uint64_t, rocksdb::WriteBatch> > g;
+			size_t bytes = 0;
+			for (size_t i = 0; i <= updates.size(); i++) {
+				const bool last = (i == updates.size());
+				if (!last) {
+					g.push_back(updates[i]);
+					bytes += updates[i].second.GetDataSize();
+				}
+				if (!g.empty() && (last || g.size() >= op_repl_sync_wal::kApplyGroupBatches || bytes >= op_repl_sync_wal::kApplyGroupBytes)) {
+					uint64_t ap = 0, sk = 0;
+					storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+					cut_assert_equal_int(0, stg->apply_wal_batches(epoch, "", g, ap, sk, why));
+					applied_total += ap;
+					skipped_total += sk;
+					groups++;
+					g.clear();
+					bytes = 0;
+				}
+			}
+			cursor = stg->get_repl_last_lsn();
+			if (!more) break;
+		}
+		cut_notify("T9 shape: %llu group(s), applied %llu skipped %llu, position %llu of %llu, live tombstones %llu, dropped %llu",
+			(unsigned long long)groups, (unsigned long long)applied_total, (unsigned long long)skipped_total,
+			(unsigned long long)cursor, (unsigned long long)src->get_latest_sequence_number(),
+			(unsigned long long)stg->get_repl_tombstones(), (unsigned long long)stg->get_repl_tombstones_dropped());
+		cppcut_assert_equal(src->get_latest_sequence_number(), cursor);
+		cppcut_assert_equal(static_cast<uint64_t>(0), stg->get_repl_tombstones());
+		drop_rocksdb(src, wal_master_dir);
+		drop_rocksdb(live, wal_slave_dir);
+	}
+
 	// The whole follow loop, as the follower thread runs it, minus the socket:
 	// every slice is a fresh request answered by op_repl_sync_wal's server side
 	// (a new WAL iterator, CRC, framing) and consumed by run_client_follow

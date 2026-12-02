@@ -29,6 +29,7 @@ import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.K8s.Bridge
 import FlareOperator.E2E.TraceMatch
 import FlareOperator.E2E.Helpers
+import FlareOperator.Flare.Protocol
 import FlareOperator.E2E.PromotionTimeline
 import FlareOperator.StateMachine.SourceEligibility
 import FlareOperator.StateMachine.RebuildConcurrency
@@ -3508,6 +3509,42 @@ def checkMigrationForwardGate (ctx : Ctx) : IO Unit := do
 
 private def hasSub (s sub : String) : Bool := (s.splitOn sub).length > 1
 
+open FlareOperator.E2E.Helpers FlareOperator.Flare in
+/-- SAF-09 "index served" is judged only by a positive `node sync` answer
+    (flare-first-build-no-crashloop): a pending operator is NOT serving. -/
+def checkIndexProbe (ctx : Ctx) : IO Unit := do
+  let served (raw : String) := classifyIndexProbe raw == .served
+  let pending := serializeResponse firstBuildPendingResponse
+  let n1 : FlareNode := { serverName := "a-0.svc", serverPort := 12121, role := .Master, state := .Active, partition := 0 }
+  let n2 : FlareNode := { serverName := "a-1.svc", serverPort := 12121, role := .Slave, state := .Active, partition := 0 }
+  -- negative control: the operator's own pending answer, and its shell wrapping
+  check ctx "index probe: the operator's first-build pending answer is NOT served"
+    (!served pending)
+  check ctx "index probe: pending answer through the probe wrapper is observed as not serving (some false)"
+    (indexProbeState (pending ++ "\n\nPROBE_END\n") == some false)
+  -- positive control: a normal index answer, with and without nodes
+  check ctx "index probe: a normal index answer (NODE lines + END) is served"
+    (served (serializeNodeList [n1, n2]))
+  check ctx "index probe: an index with no nodes yet (END alone) is served"
+    (served "END\r\n")
+  check ctx "index probe: a normal answer through the probe wrapper is observed as serving (some true)"
+    (indexProbeState (serializeNodeList [n1, n2] ++ "\nPROBE_END\n") == some true)
+  -- fail closed
+  check ctx "index probe: a bare connect (empty answer) is not served"
+    (!served "" && !served "\n")
+  check ctx "index probe: a connect with silence through the wrapper is not serving (some false)"
+    (indexProbeState "\nPROBE_END\n" == some false)
+  check ctx "index probe: SERVER_ERROR of any other kind is not served"
+    (!served "SERVER_ERROR out of memory\r\n" && !served "ERROR\r\n")
+  check ctx "index probe: an answer without END (cut off / timeout) is not served"
+    (!served "NODE a-0.svc 12121 0 0 0 0 1\r\n")
+  check ctx "index probe: a garbled or unknown answer is not served"
+    (!served "garbage\r\nEND\r\n" && !served "NODE a b c\r\nEND\r\n" && !served "VERSION 1.0\r\n")
+  check ctx "index probe: a pending answer followed by END is not served"
+    (!served (pending ++ "END\r\n"))
+  check ctx "index probe: an unreachable pod or a probe that did not run is not observed (none)"
+    (indexProbeState "UNREACHABLE\n" == none && indexProbeState "" == none)
+
 open FlareOperator.K8s.Bridge in
 /-- Opt-in cross-cluster snapshot-push switch (default unchanged). -/
 def checkSnapshotPushSwitch (ctx : Ctx) : IO Unit := do
@@ -3640,6 +3677,7 @@ def run : IO UInt32 := do
   checkStaleR3RefillUntracked ctx
   checkMigrationForwardGate ctx
   checkSnapshotPushSwitch ctx
+  checkIndexProbe ctx
   let failures ← ctx.failures.get
   let n ← ctx.count.get
   IO.println s!"1..{n}"

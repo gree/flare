@@ -3616,11 +3616,15 @@ private def initCfg : ClusterConfig := {
   readUnavailableError := true
 }
 
-/-- Sample the operator's index port for `secs`: (ever open, observed
-    closed, not observed). Only a successful probe that refused counts as
-    closed — and only when the health port (8080) answered in the same probe,
-    so an unreachable pod is not mistaken for a closed index; no pod IP, a
-    failed exec, an unreachable pod or an unparsable reply is NOT observed. -/
+/-- Sample whether the operator SERVES the index on its index port for `secs`:
+    (ever served, observed not serving, not observed). "Served" needs a
+    positive protocol proof: a read-only `node sync` answered with a
+    well-formed index answer. A TCP connect, a refusal, `SERVER_ERROR` (the
+    first-build pending answer included), silence or an unknown answer is not
+    served. A sample counts as not serving only when the health port (8080)
+    answered in the same probe, so an unreachable pod is not mistaken for a
+    non-serving index; no pod IP, a failed exec or an unreachable pod is NOT
+    observed. -/
 private def Ctx.indexSamples (c : Ctx) (secs : Nat) : IO (Bool × Nat × Nat) := do
   let mut closed := 0
   let mut missed := 0
@@ -3635,8 +3639,8 @@ private def Ctx.indexSamples (c : Ctx) (secs : Nat) : IO (Bool × Nat × Nat) :=
           let mut st : Option Bool := some false
           for ip in ipList do
             if st == some false then
-              match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"if nc -z -w 2 {ip} 8080; then (nc -z -w 2 {ip} {c.cfg.operatorPort} && echo OPEN || echo CLOSED); else echo UNREACHABLE; fi" with
-              | .ok o => st := if containsSubstr o "OPEN" then some true else if containsSubstr o "CLOSED" then some false else none
+              match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» (indexProbeShell ip c.cfg.operatorPort) with
+              | .ok o => st := indexProbeState o
               | .error _ => st := none
           pure st
     match state with

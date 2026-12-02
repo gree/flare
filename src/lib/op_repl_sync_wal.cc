@@ -837,6 +837,15 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 	if (this->_flush_pending() < 0) {
 		return -1;
 	}
+	if (!this->_server_epoch.empty()) {
+		// follow mode: the position has moved (or not) — finish the tombstone
+		// sweep the groups' bounded windows left, whether or not a group
+		// applied a change (T9)
+		const uint64_t dropped = rocksdb->collect_tombstones_until_swept();
+		if (dropped > 0) {
+			log_debug("dropped %llu tombstone(s) the applied position has passed (after the response)", (unsigned long long)dropped);
+		}
+	}
 	log_notice("WAL sync completed successfully (last_applied_lsn=%llu, master_id=%s)",
 		(unsigned long long)rocksdb->get_repl_last_lsn(),
 		rocksdb->get_master_id().c_str());

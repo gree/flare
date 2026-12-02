@@ -5853,6 +5853,42 @@ void test_apply_rule_delete_then_older_put_does_not_resurrect() {
 	drop_rocksdb(s, wal_master_dir);
 }
 
+// An idle replica (or one that caught up in few apply windows) must not keep
+// tombstones the position has passed: one pass looks at 256 metadata rows, so
+// the follower finishes the sweep once a response has been applied (T9: 64 of
+// 100 stayed, none ever dropped on an idle replica).
+void test_tombstones_swept_completely_after_the_position_passed_them() {
+	storage_rocksdb* s = make_rocksdb(wal_master_dir);
+	const string epoch = s->get_source_epoch();
+	const string inc = s->get_incarnation();
+	// nothing to do: a known-zero count returns before any pass
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->collect_tombstones_until_swept(256, 16));
+	for (int i = 0; i < 700; i++) {
+		storage::entry del;
+		del.key = "t" + boost::lexical_cast<string>(i);
+		s->apply_forwarded_change(epoch, inc, 1 + i, del, true);
+	}
+	cppcut_assert_equal(static_cast<uint64_t>(700), s->get_repl_tombstones());
+	cut_assert_equal_int(0, s->set_repl_last_lsn(5000));
+	// one bounded pass leaves most of them: the stuck state
+	const uint64_t first = s->collect_tombstones(256);
+	cut_assert_operator(first, <=, static_cast<uint64_t>(256));
+	cut_assert_operator(s->get_repl_tombstones(), >, static_cast<uint64_t>(0));
+	// the finishing sweep takes the rest, in bounded passes
+	const uint64_t rest = s->collect_tombstones_until_swept(256, 16);
+	cppcut_assert_equal(static_cast<uint64_t>(700), first + rest);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->get_repl_tombstones());
+	uint64_t live = 99;
+	cut_assert_true(s->get_repl_tombstones_live(live));
+	cppcut_assert_equal(static_cast<uint64_t>(0), live);
+	// a tombstone the position has NOT passed is kept, and the sweep ends
+	storage::entry ahead; ahead.key = "ahead";
+	s->apply_forwarded_change(epoch, inc, 9000, ahead, true);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->collect_tombstones_until_swept(256, 16));
+	cppcut_assert_equal(static_cast<uint64_t>(1), s->get_repl_tombstones());
+	drop_rocksdb(s, wal_master_dir);
+}
+
 // Once the applied position has passed the delete, the tombstone may be
 // collected — and an older put is then refused by the POSITION instead
 // (design §3.5). This is the case a wall-clock window could not decide.
@@ -7724,6 +7760,8 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 				}
 			}
 			cursor = stg->get_repl_last_lsn();
+			// what the follower does once a response has been applied
+			stg->collect_tombstones_until_swept();
 			if (!more) break;
 		}
 		cut_notify("T9 shape: %llu group(s), applied %llu skipped %llu, position %llu of %llu, live tombstones %llu, dropped %llu",

@@ -6307,6 +6307,47 @@ uint64_t storage_rocksdb::collect_tombstones(uint64_t budget) {
 	return n;
 }
 
+/**
+ *	Finish the sweep an apply window left unfinished. The sweep inside a
+ *	window looks at `budget` metadata rows, so a replica that caught up in few
+ *	windows keeps the tombstones its position has already passed until a later
+ *	window comes by, and an idle replica has none (T9: 64 of 100 stayed,
+ *	identical across runs). The follower calls this once a response has been
+ *	applied (and on an empty poll), not only after a group that applied
+ *	changes: a group in which the forwarding path had already applied
+ *	everything counts no applied change yet still moves the position.
+ *
+ *	Each pass takes the apply lock on its own, exactly as collect_tombstones
+ *	does, so the exclusion against a forwarded change between its decision and
+ *	its write is the same, and the rule is the same (label <= position, or
+ *	another epoch); only the number of passes is bounded. A known-zero count
+ *	returns before any lock is taken.
+ */
+uint64_t storage_rocksdb::collect_tombstones_until_swept(uint64_t budget, unsigned max_passes) {
+	uint64_t dropped = 0;
+	bool wrapped_once = false;
+	for (unsigned i = 0; i < max_passes; i++) {
+		if (this->_tomb_live_known_zero()) {
+			break;
+		}
+		pthread_rwlock_wrlock(&this->_repl_apply_lock);
+		pthread_rwlock_rdlock(&this->_mutex_wholelock);
+		dropped += this->_collect_tombstones_locked(budget);
+		// the cursor is empty when the pass reached the end of the family
+		const bool wrapped = this->_tombstone_sweep_cursor.empty();
+		pthread_rwlock_unlock(&this->_mutex_wholelock);
+		pthread_rwlock_unlock(&this->_repl_apply_lock);
+		if (wrapped) {
+			// both ends reached: every row was seen since the call began
+			if (wrapped_once) {
+				break;
+			}
+			wrapped_once = true;
+		}
+	}
+	return dropped;
+}
+
 void storage_rocksdb::_wholelock_wrlock_copy_change() {
 	__sync_add_and_fetch(&this->_wholelock_writers_waiting, 1);
 	pthread_rwlock_wrlock(&this->_mutex_wholelock);

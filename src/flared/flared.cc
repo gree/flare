@@ -1032,6 +1032,10 @@ int main(int argc, char **argv) {
 		//     manager restarts it; the durable cursor resumes it).
 		if (strcmp(argv[i], "--wal-standby-follow") == 0) {
 #ifdef HAVE_LIBROCKSDB
+			if (argc - i - 1 < 1) {
+				fprintf(stderr, "usage: flared --wal-standby-follow CONFIG_FILE\n");
+				return 2;
+			}
 			signal(SIGTERM, wal_archive_stop_handler);
 			signal(SIGINT, wal_archive_stop_handler);
 			signal(SIGPIPE, SIG_IGN);

@@ -223,6 +223,13 @@ namespace test_wal_standby {
 	// }}}
 
 	// {{{ following and the durable cursor
+	void test_main_standby_without_a_config_is_a_usage_error() {
+		volatile sig_atomic_t stop = 0;
+		cut_assert_equal_int(2, wal_standby::main_standby(NULL, &stop));
+		cut_assert_equal_int(2, wal_standby::main_standby("", &stop));
+		cut_assert_equal_int(2, wal_standby::main_standby("/nonexistent/wal-standby.conf", &stop));
+	}
+
 	void test_strict_follow_applies_everything() {
 		fixture f;
 		open_fixture(f, 20);

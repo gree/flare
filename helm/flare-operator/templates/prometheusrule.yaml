@@ -448,8 +448,10 @@ spec:
         # How far the follower's cursor trails the master's position, in LSNs
         # (WAL sequence numbers), held for the whole `for` window — that window
         # is the "seconds" of the lag. RPO = master position - follower applied.
+        # Only after the follower made contact in this master's term (the
+        # positions are forgotten at a promotion).
         - alert: FlareExternalFollowerLagging
-          expr: (flare_node_external_follower_lag_lsn > {{ .lagLsn | default 100000 }}) and ignoring(partition, follower) flare_node_external_follower_master == 1
+          expr: (flare_node_external_follower_lag_lsn > {{ .lagLsn | default 100000 }} and flare_node_external_follower_ever_contacted == 1) and ignoring(partition, follower) flare_node_external_follower_master == 1
           for: {{ .lagFor | default "10m" }}
           labels:
             severity: warning

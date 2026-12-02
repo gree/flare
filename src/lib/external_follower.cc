@@ -74,6 +74,10 @@ void external_follower_registry::note_master(bool master, time_t now) {
 		for (map<string, record>::iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
 			i->second.term_started_at = now;
 			i->second.last_contact = 0;
+			// the positions were observed in the previous term, against another
+			// history: lag is 0 until the follower asks this master again
+			i->second.cursor_lsn = 0;
+			i->second.source_lsn = 0;
 		}
 	}
 	this->_master = master;

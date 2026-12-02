@@ -149,7 +149,7 @@ master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し�
 | `flare_node_external_followers` | gauge | 出している外部 follower の数（master なら `external-follower-peers` に設定した peer 全員。未接続も含む。master でなければ 0） |
 | `flare_node_external_follower_cursor_lsn` | gauge | follower が最後に要求した位置（適用済みの位置） |
 | `flare_node_external_follower_source_lsn` | gauge | そのとき master が持っていた最新の位置 |
-| `flare_node_external_follower_lag_lsn` | gauge | `source_lsn - cursor_lsn`（LSN 単位） |
+| `flare_node_external_follower_lag_lsn` | gauge | `source_lsn - cursor_lsn`（LSN 単位）。就任時に `cursor_lsn`・`source_lsn` とも 0 に戻すので、この任期に follower が要求するまでは 0（前の任期の遅れは出さない） |
 | `flare_node_external_follower_last_contact_age_seconds` | gauge | 最後の接触（`repl_sync_wal`、snapshot の開始と終了）からの秒数。**この master 任期中に一度も来ていない peer は、就任（master になった時刻）からの秒数**（0 ではない）。**snapshot を送っている間は 0**。就任や flared の再起動で、接続済みだった peer もここから数え直す |
 | `flare_node_external_follower_ever_contacted` | gauge | この master 任期中（就任後）に一度でも接触（snapshot の開始を含む）したら 1、まだなら 0 |
 | `flare_node_external_follower_wal_requests_total` | counter | `repl_sync_wal` の要求数 |
@@ -167,7 +167,7 @@ chart の `PrometheusRule` に入る。既定では出ない。外部 follower �
 
 | 警報 | 条件 | 対処 |
 | --- | --- | --- |
-| `FlareExternalFollowerLagging` | lag が `lagLsn` を `lagFor` の間超え続ける | follower が遅い（帯域・disk・apply）。follower 側の `STANDBY_STATUS` の `lag_seconds` と `last_error` を見る。遅れが WAL の保持を超えると `lsn_purged`（下記）になる |
+| `FlareExternalFollowerLagging` | この任期に接触した follower（`ever_contacted == 1`）の lag が `lagLsn` を `lagFor` の間超え続ける | follower が遅い（帯域・disk・apply）。follower 側の `STANDBY_STATUS` の `lag_seconds` と `last_error` を見る。遅れが WAL の保持を超えると `lsn_purged`（下記）になる |
 | `FlareExternalFollowerNoContact` | 一度は接続した follower が、最後の接続から `noContactSeconds` を超えて `noContactFor` 続く | follower が止まった・経路が切れた。follower の host で service manager の状態と log を確認し再起動する（`Restart=on-failure` なら通常は自動で戻る）。master 側では何もしない |
 | `FlareExternalFollowerNeverContacted` | 設定した peer が、master の就任から `neverContactedSeconds` を超えても一度も接触せず（snapshot を送っている間は接触扱い）、`neverContactedFor` 続く（`ever_contacted == 0`） | 初回から follower が起動していない・経路が違う・peers のアドレスが違う。master の就任（切替・再起動）直後に follower がまだ戻っていないときも出る（`neverContactedSeconds` が猶予）。follower の host の service manager と log、`external-follower-peers` のアドレスを確認する |
 | `FlareExternalFollowerReseeded` | `eventWindow` の間に snapshot の完了が増えた | 取り直し（re-seed）。**自動**で、手動の操作は要らない。頻発するなら master の切替か遅れが続いている |

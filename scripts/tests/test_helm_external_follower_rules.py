@@ -44,6 +44,7 @@ class ExternalFollowerRulesTest(unittest.TestCase):
         rules = self.rules("monitoring.prometheusRule.externalFollower.enabled=true")
         self.assertTrue(ALERTS <= set(rules))
         self.assertIn("flare_node_external_follower_lag_lsn > 100000", rules["FlareExternalFollowerLagging"]["expr"])
+        self.assertIn("flare_node_external_follower_ever_contacted == 1", rules["FlareExternalFollowerLagging"]["expr"])
         self.assertEqual(rules["FlareExternalFollowerLagging"]["for"], "10m")
         self.assertIn("> 300", rules["FlareExternalFollowerNoContact"]["expr"])
         self.assertIn("[10m]", rules["FlareExternalFollowerReseeded"]["expr"])

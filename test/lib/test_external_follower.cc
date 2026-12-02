@@ -400,6 +400,31 @@ namespace test_external_follower
 		cut_assert_true(has(out, series("wal_requests_total", kExt) + "1"));
 	}
 
+	// a lag of the previous term is not shown after a re-promotion: the
+	// positions are forgotten until the follower asks the new master
+	void test_promotion_forgets_previous_term_lag()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
+		r.admit(kExt, 1100);
+		r.note_wal_request(kExt, 100, 500100, 1100);		// far behind in the old term
+		cut_assert_true(has(rendered(1101), series("lag_lsn", kExt) + "500000"));
+		r.note_master(false, 1200);
+		r.note_master(true, 5000);							// re-promoted, not contacted yet
+		string out = rendered(5010);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
+		cut_assert_true(has(out, series("lag_lsn", kExt) + "0"));
+		cut_assert_true(has(out, series("cursor_lsn", kExt) + "0"));
+		cut_assert_true(has(out, series("source_lsn", kExt) + "0"));
+		// contact again: the lag is the one observed in this term
+		r.admit(kExt, 5020);
+		r.note_wal_request(kExt, 7000, 7040, 5020);
+		out = rendered(5021);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "1"));
+		cut_assert_true(has(out, series("lag_lsn", kExt) + "40"));
+	}
+
 	// a demotion removes the series
 	void test_demotion_removes_series()
 	{

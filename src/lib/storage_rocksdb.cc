@@ -1715,7 +1715,9 @@ int storage_rocksdb::open() {
 	}
 
 	// Never expose a half-restored copy (design §3.9(D)).
-	if (!this->_staging && this->_discard_incomplete_restore() < 0) {
+	string discarded_pred;
+	string discarded_chain;
+	if (!this->_staging && this->_discard_incomplete_restore(discarded_pred, discarded_chain) < 0) {
 		log_err("storage open refused: an interrupted restore could not be cleaned up", 0);
 		return -1;
 	}
@@ -1860,6 +1862,9 @@ int storage_rocksdb::open() {
 
 	if (!this->_staging) {
 		this->recover_bulk_pending();
+		if (!discarded_pred.empty()) {
+			this->_record_discarded_restore_chain(discarded_pred, discarded_chain);
+		}
 	}
 
 	log_notice("storage open (path=%s, type=%s, master_id=%s, sync_writes=%s, wal_ttl=%llus, wal_size_limit=%lluMB)",
@@ -2875,11 +2880,27 @@ int storage_rocksdb::_apply_restore_switch() {
 	return 0;
 }
 
-int storage_rocksdb::_discard_incomplete_restore() {
+int storage_rocksdb::_discard_incomplete_restore(string& pred, string& pred_chain) {
 	const string pending = this->_restore_pending_path();
 	struct stat sb;
 	if (stat(pending.c_str(), &sb) != 0) {
 		return 0;
+	}
+	// The sentinel of a seeding push names the copy it replaced (first line)
+	// and the receipt chain that copy carried (the rest). An empty (old
+	// format / non-seed) sentinel carries nothing.
+	pred.clear();
+	pred_chain.clear();
+	{
+		string content;
+		string rerr;
+		if (copy_fs::read_small_file_status(pending, content, &rerr) == copy_fs::file_present && !content.empty()) {
+			const size_t nl = content.find('\n');
+			pred = content.substr(0, nl);
+			if (nl != string::npos) {
+				pred_chain = content.substr(nl + 1);
+			}
+		}
 	}
 	log_err("an interrupted snapshot restore was found (sentinel=%s): the DB holds the source's data with our replication metadata unset -> discarding it and starting empty; reconstruction will reseed",
 		pending.c_str());
@@ -2890,6 +2911,11 @@ int storage_rocksdb::_discard_incomplete_restore() {
 		log_err("failed to remove the half-restored DB dir [%s] -> refusing to open it", this->_data_path.c_str());
 		return -1;
 	}
+	if (!pred.empty()) {
+		// the sentinel stays until the chain is on the empty copy (a crash in
+		// between discards the empty copy again and retries from the sentinel)
+		return 0;
+	}
 	if (unlink(pending.c_str()) != 0 && errno != ENOENT) {
 		// The data is gone, so opening is safe, but leaving the sentinel
 		// would discard the NEXT (good) restore as well.
@@ -2898,6 +2924,26 @@ int storage_rocksdb::_discard_incomplete_restore() {
 		return -1;
 	}
 	return 0;
+}
+
+void storage_rocksdb::_record_discarded_restore_chain(const string& pred, const string& pred_chain) {
+	// Same shape as abandon_snapshot_tail: the replaced copy's chain, ending
+	// with "replaced -> empty copy", so a later push that completes is still
+	// reachable from the copy the operator recorded.
+	const string pending = this->_restore_pending_path();
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	const string chain = _append_bulk_chain(pred_chain, pred + " " + this->get_copy_id() + " " + this->get_source_epoch());
+	const int r = this->_persist_generation(kBulkChainKey, chain);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	if (r < 0) {
+		log_err("CRITICAL: the receipt chain of the copy discarded at start could not be recorded: a later push is not adopted by the operator until the partition is recovered by hand", 0);
+	}
+	// either way the sentinel goes now: left in place it would discard the
+	// next good copy (and the writes made meanwhile)
+	if (unlink(pending.c_str()) != 0 && errno != ENOENT) {
+		log_err("the discarded restore's sentinel [%s] could not be removed: %s", pending.c_str(), util::strerror(errno));
+	}
+	copy_fs::fsync_dir(this->_data_dir);
 }
 
 int storage_rocksdb::create_snapshot_checkpoint(string& out_path, uint64_t& out_seq) {
@@ -4053,14 +4099,18 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 		// source cannot serve this purpose: the checkpoint carries the
 		// SOURCE's copies of them.
 		{
+			// A seeding push also writes into the sentinel the copy it replaces
+			// (first line) and the receipt chain that copy carried (the rest):
+			// a start that discards this copy by the sentinel hands them on to
+			// the empty copy (_record_discarded_restore_chain), as
+			// abandon_snapshot_tail does in process. Written durably: the old
+			// copy, which held the chain, is destroyed next.
 			const string pending = this->_restore_pending_path();
-			FILE* fp = fopen(pending.c_str(), "w");
-			if (fp == NULL) {
-				log_err("swap_in_snapshot: could not create the restore sentinel [%s]: %s -> refusing the swap",
-					pending.c_str(), util::strerror(errno));
+			const string content = (seed && !seed_pred.empty()) ? seed_pred + "\n" + seed_old_chain : string();
+			if (copy_fs::write_file_durable(this->_data_dir, ".flare_restore_pending", content) < 0) {
+				log_err("swap_in_snapshot: could not create the restore sentinel [%s] -> refusing the swap", pending.c_str());
 				break;
 			}
-			fclose(fp);
 		}
 
 		if (remove_tree(this->_data_path) != 0) {

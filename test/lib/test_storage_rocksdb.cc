@@ -4714,6 +4714,57 @@ void test_push_tail_abandon_keeps_receipt_chain_to_the_recorded_copy() {
 	drop_rocksdb(master, wal_master_dir);
 }
 
+// The same chain across a RESTART: the node dies while the swapped copy still
+// awaits its tail, the next start discards it by the sentinel — and the
+// sentinel carried the replaced copy and its chain, so the empty copy that
+// takes its place is linked from the recorded copy, and a re-push that
+// completes still walks recorded -> empty -> seeded (no REBUILD HELD).
+void test_push_tail_restart_discard_keeps_receipt_chain_to_the_recorded_copy() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	const string recorded = dest->get_copy_id();
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	drop_rocksdb_noremove(dest);
+	dest = make_rocksdb(wal_slave_dir);
+	string v;
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", v));
+	const string empty_copy = dest->get_copy_id();
+	cut_assert_operator(empty_copy != recorded, ==, true);
+	cut_assert_true(dest->get_bulk_chain().find(recorded + " " + empty_copy + " ") != string::npos);
+	// the sentinel is gone once the chain is recorded: a later write survives
+	struct stat sb;
+	cut_assert_operator(stat(restore_sentinel(wal_slave_dir).c_str(), &sb), !=, 0);
+	// the push repeats and completes
+	tail.clear();
+	push_swap_held(master, dest, cp_seq, tail, 900001);
+	apply_tail_rewritten(dest, cp_seq, tail);
+	cut_assert_equal_int(0, dest->complete_snapshot_tail());
+	const string chain = dest->get_bulk_chain();
+	const string seeded = dest->get_copy_id();
+	cut_assert_true(chain.find(recorded + " " + empty_copy + " ") != string::npos);
+	cut_assert_true(chain.find(empty_copy + " " + seeded + " ") != string::npos);
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// An old-format (empty) sentinel discards the copy and records nothing.
+void test_push_tail_restart_discard_with_empty_sentinel_records_no_chain() {
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	const string before = dest->get_copy_id();
+	drop_rocksdb_noremove(dest);
+	FILE* fp = fopen(restore_sentinel(wal_slave_dir).c_str(), "w");
+	cut_assert_not_null(fp);
+	fclose(fp);
+	dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_string("", dest->get_bulk_chain().c_str());
+	struct stat sb;
+	cut_assert_operator(stat(restore_sentinel(wal_slave_dir).c_str(), &sb), !=, 0);
+	drop_rocksdb(dest, wal_slave_dir);
+}
+
 // The completed tail: the copy is whole, promotable, and survives a restart.
 void test_push_tail_completed_copy_is_kept() {
 	storage_rocksdb* master = make_rocksdb(wal_master_dir);

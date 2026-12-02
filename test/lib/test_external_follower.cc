@@ -61,6 +61,20 @@ namespace test_external_follower
 		external_follower_registry::instance().reset();
 	}
 
+	// 0 means "no limit": a negative value must be refused, never turned into 0
+	void test_validate_limits_refuses_negative_values()
+	{
+		string err;
+		cut_assert_true(external_follower_registry::validate_limits(0, 0, 0, err));
+		cut_assert_true(external_follower_registry::validate_limits(1, 2, 1024, err));
+		cut_assert_false(external_follower_registry::validate_limits(-1, 0, 0, err));
+		cut_assert_true(err.find("max-followers") != string::npos);
+		cut_assert_false(external_follower_registry::validate_limits(0, -1, 0, err));
+		cut_assert_true(err.find("snapshot-max-concurrent") != string::npos);
+		cut_assert_false(external_follower_registry::validate_limits(0, 0, -1, err));
+		cut_assert_true(err.find("snapshot-bwlimit") != string::npos);
+	}
+
 	void test_parse_peers()
 	{
 		set<string> s = external_follower_registry::parse_peers(" 1.1.1.1,2.2.2.2 ,, 1.1.1.1;3.3.3.3 ");

@@ -105,6 +105,9 @@ public:
 	void reset();					// config and records (tests)
 	// "a.b.c.d, e.f.g.h" -> set (whitespace and empty items ignored)
 	static set<string> parse_peers(const string& list);
+	// The signed limits must not be negative: 0 means "no limit", so a negative value
+	// (a typo or a bad value) must never silently become 0. Returns false with err set.
+	static bool validate_limits(int max_followers, int snapshot_max_concurrent, int snapshot_bwlimit_kbps, string& err);
 	// address of the peer of an accepted inet connection ("" for any other
 	// kind of connection, which is therefore never external)
 	static string peer_address(const shared_connection& c);

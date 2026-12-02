@@ -29,6 +29,7 @@
  *	$Id$
  */
 #include "ini_option.h"
+#include "external_follower.h"
 
 namespace gree {
 namespace flare {
@@ -528,6 +529,15 @@ int ini_option::load() {
 		if (opt_var_map.count("external-follower-snapshot-bwlimit")) {
 			this->_external_follower_snapshot_bwlimit = opt_var_map["external-follower-snapshot-bwlimit"].as<int>();
 		}
+		{
+			string err;
+			if (!external_follower_registry::validate_limits(this->_external_follower_max_followers,
+						this->_external_follower_snapshot_max_concurrent,
+						this->_external_follower_snapshot_bwlimit, err)) {
+				cout << err << endl;
+				return -1;
+			}
+		}
 
 		if (opt_var_map.count("repl-identity-forward")) {
 			this->_repl_identity_forward = opt_var_map["repl-identity-forward"].as<bool>();
@@ -714,7 +724,18 @@ int ini_option::reload() {
 			log_notice("  external_follower_peers: %s -> %s", this->_external_follower_peers.c_str(), opt_var_map["external-follower-peers"].as<string>().c_str());
 			this->_external_follower_peers = opt_var_map["external-follower-peers"].as<string>();
 		}
-		if (opt_var_map.count("external-follower-max-followers")) {
+		bool external_follower_limits_ok = true;
+		{
+			string err;
+			const int mf = opt_var_map.count("external-follower-max-followers") ? opt_var_map["external-follower-max-followers"].as<int>() : this->_external_follower_max_followers;
+			const int mc = opt_var_map.count("external-follower-snapshot-max-concurrent") ? opt_var_map["external-follower-snapshot-max-concurrent"].as<int>() : this->_external_follower_snapshot_max_concurrent;
+			const int bw = opt_var_map.count("external-follower-snapshot-bwlimit") ? opt_var_map["external-follower-snapshot-bwlimit"].as<int>() : this->_external_follower_snapshot_bwlimit;
+			if (!external_follower_registry::validate_limits(mf, mc, bw, err)) {
+				log_err("  %s: keeping the current external follower limits", err.c_str());
+				external_follower_limits_ok = false;
+			}
+		}
+		if (external_follower_limits_ok && opt_var_map.count("external-follower-max-followers")) {
 			log_notice("  external_follower_max_followers: %d -> %d", this->_external_follower_max_followers, opt_var_map["external-follower-max-followers"].as<int>());
 			this->_external_follower_max_followers = opt_var_map["external-follower-max-followers"].as<int>();
 		}
@@ -726,11 +747,11 @@ int ini_option::reload() {
 			log_notice("  external_follower_wal_max_bytes: %llu -> %llu", (unsigned long long)this->_external_follower_wal_max_bytes, (unsigned long long)opt_var_map["external-follower-wal-max-bytes"].as<uint64_t>());
 			this->_external_follower_wal_max_bytes = opt_var_map["external-follower-wal-max-bytes"].as<uint64_t>();
 		}
-		if (opt_var_map.count("external-follower-snapshot-max-concurrent")) {
+		if (external_follower_limits_ok && opt_var_map.count("external-follower-snapshot-max-concurrent")) {
 			log_notice("  external_follower_snapshot_max_concurrent: %d -> %d", this->_external_follower_snapshot_max_concurrent, opt_var_map["external-follower-snapshot-max-concurrent"].as<int>());
 			this->_external_follower_snapshot_max_concurrent = opt_var_map["external-follower-snapshot-max-concurrent"].as<int>();
 		}
-		if (opt_var_map.count("external-follower-snapshot-bwlimit")) {
+		if (external_follower_limits_ok && opt_var_map.count("external-follower-snapshot-bwlimit")) {
 			log_notice("  external_follower_snapshot_bwlimit: %d -> %d", this->_external_follower_snapshot_bwlimit, opt_var_map["external-follower-snapshot-bwlimit"].as<int>());
 			this->_external_follower_snapshot_bwlimit = opt_var_map["external-follower-snapshot-bwlimit"].as<int>();
 		}

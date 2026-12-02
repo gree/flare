@@ -124,12 +124,20 @@ static void apply_external_follower_options() {
 	external_follower_registry::config c;
 	c.peers = external_follower_registry::parse_peers(ini_option_object().get_external_follower_peers());
 	const int mf = ini_option_object().get_external_follower_max_followers();
-	c.max_followers = mf < 0 ? 0 : static_cast<unsigned>(mf);
+	const int mc = ini_option_object().get_external_follower_snapshot_max_concurrent();
+	const int bw = ini_option_object().get_external_follower_snapshot_bwlimit();
+	string err;
+	if (!external_follower_registry::validate_limits(mf, mc, bw, err)) {
+		// never reached through ini_option (load fails, reload keeps the old values);
+		// kept so a negative value can never reach the registry as "no limit"
+		log_err("%s: external follower limits not changed", err.c_str());
+		return;
+	}
+	c.max_followers = static_cast<unsigned>(mf);
 	c.wal_max_batches = ini_option_object().get_external_follower_wal_max_batches();
 	c.wal_max_response_bytes = ini_option_object().get_external_follower_wal_max_bytes();
-	const int mc = ini_option_object().get_external_follower_snapshot_max_concurrent();
-	c.snapshot_max_concurrent = mc < 0 ? 0 : static_cast<unsigned>(mc);
-	c.snapshot_bwlimit_kbps = ini_option_object().get_external_follower_snapshot_bwlimit();
+	c.snapshot_max_concurrent = static_cast<unsigned>(mc);
+	c.snapshot_bwlimit_kbps = bw;
 	external_follower_registry::instance().configure(c);
 }
 // }}}

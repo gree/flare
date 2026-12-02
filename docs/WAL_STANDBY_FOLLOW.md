@@ -140,3 +140,4 @@ TimeoutStopSec=60
 - サーバ側の資源の上限（follower 1 本、snapshot の同時実行・帯域）と master 側の metrics・警報は `flare-wal-standby-boundary` / F5 の範囲。この follower は client の `max_batches` / `max_bytes` と `snapshot_bwlimit_kbps` で自分を絞るだけで、それを信用しない前提の上限は master 側にまだない。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。
 - source の位置が 0（空の master）のときは cursor が 0 のままなので seed が受け入れられず、取り直しを繰り返す（`reseed_min_interval_s` の間隔で）。実際の partition では起きない。
 - kind の E2E は `wal-standby-follow`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyFollow.lean`）。CI の dispatch は coder。
+- 外部 follower に対するサーバ側の上限（`external-follower-*`）の kind E2E は `wal-standby-caps`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyCaps.lean`、shard `wal-follow`）。応答上限・max-followers 超過の拒否・snapshot 帯域（実測）・per-follower stats・クラスタ内 replica への無影響を本物の follower で示す。CI の dispatch は coder。

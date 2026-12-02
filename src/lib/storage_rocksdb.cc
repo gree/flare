@@ -6307,43 +6307,6 @@ uint64_t storage_rocksdb::collect_tombstones(uint64_t budget) {
 	return n;
 }
 
-/**
- *	Finish the sweep a follower's last apply window left unfinished. The
- *	sweep inside an apply window looks at `budget` metadata rows, so when the
- *	follower caught up in few windows, tombstones the position had already
- *	passed stayed behind until a later write came by (CI 46804851961: 64 of
- *	100 live after the drain, none ever dropped on an idle replica). Each
- *	pass takes the apply lock on its own, exactly as collect_tombstones does,
- *	so the exclusion against a forwarded change between its decision and its
- *	write is the same; only the number of passes is bounded.
- */
-uint64_t storage_rocksdb::collect_tombstones_until_swept(uint64_t budget, unsigned max_passes) {
-	uint64_t dropped = 0;
-	bool wrapped_once = false;
-	for (unsigned i = 0; i < max_passes; i++) {
-		pthread_rwlock_wrlock(&this->_repl_apply_lock);
-		pthread_rwlock_rdlock(&this->_mutex_wholelock);
-		const bool known_zero = this->_tomb_live_known_zero();
-		const uint64_t n = known_zero ? 0 : this->_collect_tombstones_locked(budget);
-		// the cursor is empty when the pass reached the end of the family
-		const bool wrapped = this->_tombstone_sweep_cursor.empty();
-		pthread_rwlock_unlock(&this->_mutex_wholelock);
-		pthread_rwlock_unlock(&this->_repl_apply_lock);
-		dropped += n;
-		if (known_zero) {
-			break;
-		}
-		if (wrapped) {
-			// two ends reached: every row was seen since the call began
-			if (wrapped_once) {
-				break;
-			}
-			wrapped_once = true;
-		}
-	}
-	return dropped;
-}
-
 void storage_rocksdb::_wholelock_wrlock_copy_change() {
 	__sync_add_and_fetch(&this->_wholelock_writers_waiting, 1);
 	pthread_rwlock_wrlock(&this->_mutex_wholelock);

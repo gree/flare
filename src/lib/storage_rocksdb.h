@@ -804,11 +804,6 @@ public:
 	// and resumable: called from inside the applier's window, never as a
 	// long sweep. Returns how many were dropped.
 	uint64_t collect_tombstones(uint64_t budget = 256);
-	// Repeated collect_tombstones passes (each under its own apply lock) until
-	// every row has been seen or max_passes ran; the follower calls it after a
-	// group so a replica that caught up in few windows does not keep
-	// tombstones the position has passed.
-	uint64_t collect_tombstones_until_swept(uint64_t budget = 256, unsigned max_passes = 16);
 private:
 	// Same, with _repl_apply_lock already held exclusively.
 	uint64_t _collect_tombstones_locked(uint64_t budget);

@@ -7735,7 +7735,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		}
 
 		uint64_t cursor = l0, applied_total = 0, skipped_total = 0, groups = 0;
-		for (;;) {
+		for (int round = 0; round < 1000; round++) {
 			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
 			bool more = false;
 			cut_assert_equal_int(0, src->get_updates_since(cursor, updates, 4096, 4 * 1024 * 1024, &more, cursor));
@@ -7763,6 +7763,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 			// what the follower does once a response has been applied
 			stg->collect_tombstones_until_swept();
 			if (!more) break;
+			cut_assert_operator(cursor, >, updates.front().first - 1);
 		}
 		cut_notify("T9 shape: %llu group(s), applied %llu skipped %llu, position %llu of %llu, live tombstones %llu, dropped %llu",
 			(unsigned long long)groups, (unsigned long long)applied_total, (unsigned long long)skipped_total,

@@ -462,7 +462,10 @@ protected:
 	// sentinel or a non-seed restore). When pred is set the sentinel is KEPT
 	// until open() has recorded the chain on the empty copy
 	// (_record_discarded_restore_chain).
+	// -1 also when the sentinel cannot be read or is malformed (DB and
+	// sentinel kept: never taken for an old-format empty one)
 	int _discard_incomplete_restore(string& pred, string& pred_chain);
+	static bool _parse_restore_sentinel(const string& content, string& pred, string& pred_chain);
 	void _record_discarded_restore_chain(const string& pred, const string& pred_chain);
 	// in-place restore (docs/plan-inplace-restore-retention.md): the switch
 	// the restore hook prepared (RESTORE.switch naming staging-<attempt>)

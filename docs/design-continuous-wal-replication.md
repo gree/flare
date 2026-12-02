@@ -672,7 +672,10 @@ connection, a desync) is not a copy:
   copy again and retries from the sentinel, so the chain is never lost). A
   non-seeding push, or an old-format empty sentinel, writes nothing (the copy
   is discarded with no chain, as before; the operator then holds the partition,
-  fail closed). Cutter test
+  fail closed). A sentinel that cannot be read, or whose content is not a copy
+  id followed by `<pred> <succ> <epoch>` lines, is never taken for an empty
+  one: `open()` refuses and keeps both the DB and the sentinel (discarding by
+  it would drop the chain for good). Cutter test
   `test_push_tail_restart_discard_keeps_receipt_chain_to_the_recorded_copy`.
   A push whose tail succeeds is unchanged.
 - the source retries a failed push before it falls back to the dump

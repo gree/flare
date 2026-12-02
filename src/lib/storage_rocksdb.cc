@@ -2880,6 +2880,33 @@ int storage_rocksdb::_apply_restore_switch() {
 	return 0;
 }
 
+/**
+ *	A seeding push's restore sentinel: "<copy id>\n" then the replaced copy's
+ *	receipt chain, one "<pred> <succ> <epoch>" line each. false for anything
+ *	else (the caller fails closed).
+ */
+bool storage_rocksdb::_parse_restore_sentinel(const string& content, string& pred, string& pred_chain) {
+	const size_t nl = content.find('\n');
+	pred = content.substr(0, nl);
+	pred_chain = nl == string::npos ? string() : content.substr(nl + 1);
+	if (pred.empty() || pred.find_first_of(" \t\r") != string::npos) {
+		return false;
+	}
+	istringstream in(pred_chain);
+	string l;
+	while (getline(in, l)) {
+		if (l.empty()) {
+			continue;
+		}
+		istringstream f(l);
+		string a, b, c, extra;
+		if (!(f >> a >> b >> c) || (f >> extra)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 int storage_rocksdb::_discard_incomplete_restore(string& pred, string& pred_chain) {
 	const string pending = this->_restore_pending_path();
 	struct stat sb;
@@ -2887,19 +2914,28 @@ int storage_rocksdb::_discard_incomplete_restore(string& pred, string& pred_chai
 		return 0;
 	}
 	// The sentinel of a seeding push names the copy it replaced (first line)
-	// and the receipt chain that copy carried (the rest). An empty (old
-	// format / non-seed) sentinel carries nothing.
+	// and the receipt chain that copy carried (the rest). Only a sentinel that
+	// is read and really empty (old format / non-seed) carries nothing: one
+	// that cannot be read, or whose content is not that shape, is NOT taken
+	// for an empty one — discarding by it would drop the chain for good.
+	// FAIL CLOSED: refuse to open, keep the DB and the sentinel (the next
+	// start reads it again; a person can inspect it).
 	pred.clear();
 	pred_chain.clear();
 	{
 		string content;
 		string rerr;
-		if (copy_fs::read_small_file_status(pending, content, &rerr) == copy_fs::file_present && !content.empty()) {
-			const size_t nl = content.find('\n');
-			pred = content.substr(0, nl);
-			if (nl != string::npos) {
-				pred_chain = content.substr(nl + 1);
-			}
+		if (copy_fs::read_small_file_status(pending, content, &rerr) != copy_fs::file_present) {
+			log_err("CRITICAL: the restore sentinel [%s] exists but cannot be read (%s) -> refusing to open (the DB and the sentinel are kept)",
+				pending.c_str(), rerr.c_str());
+			return -1;
+		}
+		if (!content.empty() && !_parse_restore_sentinel(content, pred, pred_chain)) {
+			log_err("CRITICAL: the restore sentinel [%s] is not a copy id followed by receipt-chain lines -> refusing to open (the DB and the sentinel are kept)",
+				pending.c_str());
+			pred.clear();
+			pred_chain.clear();
+			return -1;
 		}
 	}
 	log_err("an interrupted snapshot restore was found (sentinel=%s): the DB holds the source's data with our replication metadata unset -> discarding it and starting empty; reconstruction will reseed",

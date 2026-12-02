@@ -876,6 +876,10 @@ int main_restore(const char* config_path, const char* destination, int only_part
 	}
 
 	// Phase 2: open, judge against the record, push, one partition at a time.
+	// connection_tcp counts every byte into the process-wide stats
+	if (stats_object == NULL) {
+		stats_object = new stats();
+	}
 	int rc = restore_exit_ok;
 	for (size_t i = 0; i < todo.size(); i++) {
 		const partition_config& p = *todo[i];

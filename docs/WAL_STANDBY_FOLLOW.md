@@ -140,16 +140,18 @@ TimeoutStopSec=60
 
 ### metrics
 
-master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し）。ラベルは `partition`（この node の partition。不明なら `-1`）と `follower`（follower のアドレス）。`external-follower-peers` に書いた peer だけが記録されるので、系列の数は `peers の数 × 指標数` で上から決まる（同時に有効なのは `external-follower-max-followers` まで。無接続になった peer の系列は master の再起動まで残る）。**設定した peer は、一度も接続していなくても起動直後から全員分の系列が出る**（未接続は `ever_contacted` が 0）。外部 follower を設定していない node には出ない。
+master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し）。**per-peer の系列は「いま partition master である node」だけが出す**。replica と、降格した旧 master は出さない（stats の `external_follower.<peer>.*` も同じ）。master かどうかは node 単位の gauge `flare_node_external_follower_master`（0/1）で分かる。ラベルは `partition`（この node の partition。不明なら `-1`）と `follower`（follower のアドレス）。`external-follower-peers` に書いた peer だけが記録されるので、系列の数は `peers の数 × 指標数` で上から決まる（同時に有効なのは `external-follower-max-followers` まで。無接続になった peer の系列は master の再起動まで残る）。**master になった node は、設定した peer の系列を、一度も接続していなくても全員分出す**（未接続は `ever_contacted` が 0）。外部 follower を設定していない node には出ない。
 
 | metric | 種類 | 意味 |
 | --- | --- | --- |
-| `flare_node_external_followers` | gauge | 外部 follower の数（`external-follower-peers` に設定した peer 全員。未接続も含む） |
+| `flare_node_external_follower_master` | gauge | この node がいま partition master なら 1、そうでなければ 0（node 単位、ラベルなし）。per-peer の系列と警報は 1 の node に限る |
+| `flare_node_external_follower_snapshot_active` | gauge | 外部 follower に snapshot を送っている最中なら 1（node 単位） |
+| `flare_node_external_followers` | gauge | 出している外部 follower の数（master なら `external-follower-peers` に設定した peer 全員。未接続も含む。master でなければ 0） |
 | `flare_node_external_follower_cursor_lsn` | gauge | follower が最後に要求した位置（適用済みの位置） |
 | `flare_node_external_follower_source_lsn` | gauge | そのとき master が持っていた最新の位置 |
 | `flare_node_external_follower_lag_lsn` | gauge | `source_lsn - cursor_lsn`（LSN 単位） |
-| `flare_node_external_follower_last_contact_age_seconds` | gauge | 最後の `repl_sync_wal` からの秒数。**一度も来ていない peer は master の起動（設定）からの秒数**（0 ではない）。master が再起動すると、接続済みだった peer もここから数え直す |
-| `flare_node_external_follower_ever_contacted` | gauge | この master の起動後に一度でも接続したら 1、まだなら 0 |
+| `flare_node_external_follower_last_contact_age_seconds` | gauge | 最後の接触（`repl_sync_wal`、snapshot の開始と終了）からの秒数。**この master 任期中に一度も来ていない peer は、就任（master になった時刻）からの秒数**（0 ではない）。**snapshot を送っている間は 0**。就任や flared の再起動で、接続済みだった peer もここから数え直す |
+| `flare_node_external_follower_ever_contacted` | gauge | この master 任期中（就任後）に一度でも接触（snapshot の開始を含む）したら 1、まだなら 0 |
 | `flare_node_external_follower_wal_requests_total` | counter | `repl_sync_wal` の要求数 |
 | `flare_node_external_follower_wal_refused_total` | counter | `external-follower-max-followers` で断った数 |
 | `flare_node_external_follower_lsn_purged_total` | counter | `lsn_purged` を返した数（master の WAL から外れた） |
@@ -161,21 +163,22 @@ master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し�
 
 ### 警報
 
-chart の `PrometheusRule` に入る。既定では出ない。外部 follower を設定した（master が `external-follower-peers` で起動する）cluster だけ `monitoring.prometheusRule.externalFollower.enabled=true` にする（`monitoring.prometheusRule.enabled` も必要）。しきい値は同じ `externalFollower` の下（`lagLsn` `lagFor` `noContactSeconds` `noContactFor` `neverContactedSeconds` `neverContactedFor` `eventWindow`）。
+chart の `PrometheusRule` に入る。既定では出ない。外部 follower を設定した（master が `external-follower-peers` で起動する）cluster だけ `monitoring.prometheusRule.externalFollower.enabled=true` にする（`monitoring.prometheusRule.enabled` も必要）。全ての警報は `flare_node_external_follower_master == 1`（`and ignoring(partition, follower)`）で現在 master の node に限るので、replica や降格した旧 master からは鳴らない。しきい値は同じ `externalFollower` の下（`lagLsn` `lagFor` `noContactSeconds` `noContactFor` `neverContactedSeconds` `neverContactedFor` `eventWindow`）。
 
 | 警報 | 条件 | 対処 |
 | --- | --- | --- |
 | `FlareExternalFollowerLagging` | lag が `lagLsn` を `lagFor` の間超え続ける | follower が遅い（帯域・disk・apply）。follower 側の `STANDBY_STATUS` の `lag_seconds` と `last_error` を見る。遅れが WAL の保持を超えると `lsn_purged`（下記）になる |
 | `FlareExternalFollowerNoContact` | 一度は接続した follower が、最後の接続から `noContactSeconds` を超えて `noContactFor` 続く | follower が止まった・経路が切れた。follower の host で service manager の状態と log を確認し再起動する（`Restart=on-failure` なら通常は自動で戻る）。master 側では何もしない |
-| `FlareExternalFollowerNeverContacted` | 設定した peer が、master の起動から `neverContactedSeconds` を超えても一度も接続せず、`neverContactedFor` 続く（`ever_contacted == 0`） | 初回から follower が起動していない・経路が違う・peers のアドレスが違う。master の再起動直後に follower がまだ戻っていないときも出る（`neverContactedSeconds` が猶予）。follower の host の service manager と log、`external-follower-peers` のアドレスを確認する |
+| `FlareExternalFollowerNeverContacted` | 設定した peer が、master の就任から `neverContactedSeconds` を超えても一度も接触せず（snapshot を送っている間は接触扱い）、`neverContactedFor` 続く（`ever_contacted == 0`） | 初回から follower が起動していない・経路が違う・peers のアドレスが違う。master の就任（切替・再起動）直後に follower がまだ戻っていないときも出る（`neverContactedSeconds` が猶予）。follower の host の service manager と log、`external-follower-peers` のアドレスを確認する |
 | `FlareExternalFollowerReseeded` | `eventWindow` の間に snapshot の完了が増えた | 取り直し（re-seed）。**自動**で、手動の操作は要らない。頻発するなら master の切替か遅れが続いている |
 | `FlareExternalFollowerLsnPurged` | `eventWindow` の間に `lsn_purged` が増えた | follower が master の保持する WAL より遅れた。follower は fail closed で止まり、自分で取り直す。繰り返すなら遅れの原因を直す |
 | `FlareExternalFollowerRefused` | `eventWindow` の間に `wal_refused` が増えた | `external-follower-max-followers` を超える peer がつないだ。想定外の follower なら peers の設定を、想定内なら上限を見直す |
 
 注意:
-- master が替わる・再起動すると、その node の記録と counter は 0 から始まる（`increase` は再起動をまたいで扱える）。取り直しは新しい master から再び起きる。
-- 一度も接続していない follower も系列は出る（`ever_contacted` 0、age は master の起動から）。`NoContact` は一度接続した follower の停止、`NeverContacted` は未接続を受け持つので、同じ停止で二重には鳴らない。
-- master の flared が再起動すると記録は空から作り直され、設定した peer 全員が `ever_contacted` 0 に戻る。follower が再接続するまで古い「正常」な値は残らず、`neverContactedSeconds` を過ぎても戻らなければ `NeverContacted` になる。
+- master が替わる・再起動すると、新しい master の未接触の時計は就任時刻から 0 で始まる（長く動いた replica が昇格しても、すぐには鳴らない）。counter は node ごとなので、新しい master の系列として現れる（`increase` は系列の出現・再起動を扱える）。降格した旧 master の系列は消える。取り直しは新しい master から再び起きる。
+- snapshot を送っている間（10 分を超えても）は接触扱いで、`last_contact_age_seconds` は 0、`ever_contacted` は 1。終了後は終了時刻から数える。
+- 一度も接続していない follower も master なら系列は出る（`ever_contacted` 0、age は就任から）。`NoContact` は一度接続した follower の停止、`NeverContacted` は未接続を受け持つので、同じ停止で二重には鳴らない。
+- master の flared が再起動すると記録は空から作り直され（就任として扱う）、設定した peer 全員が `ever_contacted` 0 に戻る。follower が再接続するまで古い「正常」な値は残らず、`neverContactedSeconds` を過ぎても戻らなければ `NeverContacted` になる。
 - follower の停止が前提の保守では、警報を silence する。
 
 ## 9. まだないもの

@@ -58,6 +58,14 @@ class ExternalFollowerRulesTest(unittest.TestCase):
         # the existing rules are untouched
         self.assertIn("FlareMasterMissing", rules)
 
+    def test_every_alert_is_limited_to_the_master(self):
+        rules = self.rules("monitoring.prometheusRule.externalFollower.enabled=true")
+        for name in ALERTS:
+            expr = rules[name]["expr"]
+            self.assertIn("and ignoring(partition, follower) flare_node_external_follower_master == 1", expr, name)
+            # the master condition applies to the whole expression, not to its last operand
+            self.assertTrue(expr.startswith("(") and ") and ignoring(" in expr, name)
+
     def test_thresholds_from_values(self):
         rules = self.rules(
             "monitoring.prometheusRule.externalFollower.enabled=true",

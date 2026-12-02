@@ -26,7 +26,7 @@
 namespace gree {
 namespace flare {
 
-external_follower_registry::external_follower_registry() {
+external_follower_registry::external_follower_registry(): _master(false) {
 	pthread_mutex_init(&this->_mutex, NULL);
 }
 
@@ -53,8 +53,8 @@ void external_follower_registry::configure(const config& c, time_t now) {
 	for (set<string>::const_iterator p = c.peers.begin(); p != c.peers.end(); ++p) {
 		record& rec = this->_records[*p];
 		rec.peer = *p;
-		if (rec.configured_at == 0) {
-			rec.configured_at = now;
+		if (rec.term_started_at == 0) {
+			rec.term_started_at = now;
 		}
 	}
 	pthread_mutex_unlock(&this->_mutex);
@@ -64,7 +64,39 @@ void external_follower_registry::reset() {
 	pthread_mutex_lock(&this->_mutex);
 	this->_config = config();
 	this->_records.clear();
+	this->_master = false;
 	pthread_mutex_unlock(&this->_mutex);
+}
+
+void external_follower_registry::note_master(bool master, time_t now) {
+	pthread_mutex_lock(&this->_mutex);
+	if (master && !this->_master) {
+		for (map<string, record>::iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
+			i->second.term_started_at = now;
+			i->second.last_contact = 0;
+		}
+	}
+	this->_master = master;
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+bool external_follower_registry::is_master() {
+	pthread_mutex_lock(&this->_mutex);
+	const bool r = this->_master;
+	pthread_mutex_unlock(&this->_mutex);
+	return r;
+}
+
+bool external_follower_registry::snapshot_active() {
+	pthread_mutex_lock(&this->_mutex);
+	bool r = false;
+	for (map<string, record>::const_iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
+		if (i->second.snapshots_active > 0) {
+			r = true;
+		}
+	}
+	pthread_mutex_unlock(&this->_mutex);
+	return r;
 }
 
 set<string> external_follower_registry::parse_peers(const string& list) {
@@ -184,7 +216,7 @@ void external_follower_registry::note_lsn_purged(const string& peer) {
 	pthread_mutex_unlock(&this->_mutex);
 }
 
-bool external_follower_registry::snapshot_begin(const string& peer) {
+bool external_follower_registry::snapshot_begin(const string& peer, time_t now) {
 	if (!this->is_external(peer)) {
 		return true;
 	}
@@ -201,12 +233,13 @@ bool external_follower_registry::snapshot_begin(const string& peer) {
 		ok = false;
 	} else {
 		rec.snapshots_active++;
+		rec.last_contact = now;		// a serve is contact
 	}
 	pthread_mutex_unlock(&this->_mutex);
 	return ok;
 }
 
-void external_follower_registry::snapshot_end(const string& peer, bool ok, uint64_t bytes, uint64_t seconds) {
+void external_follower_registry::snapshot_end(const string& peer, bool ok, uint64_t bytes, uint64_t seconds, time_t now) {
 	if (!this->is_external(peer)) {
 		return;
 	}
@@ -223,6 +256,7 @@ void external_follower_registry::snapshot_end(const string& peer, bool ok, uint6
 	rec.snapshot_bytes += bytes;
 	rec.snapshot_seconds += seconds;
 	rec.snapshot_last_seconds = seconds;
+	rec.last_contact = now;
 	pthread_mutex_unlock(&this->_mutex);
 }
 
@@ -242,8 +276,10 @@ uint64_t external_follower_registry::snapshot_bwlimit_kbps(const string& peer, u
 vector<external_follower_registry::record> external_follower_registry::get_records() {
 	vector<record> v;
 	pthread_mutex_lock(&this->_mutex);
-	for (map<string, record>::const_iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
-		v.push_back(i->second);
+	if (this->_master) {
+		for (map<string, record>::const_iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
+			v.push_back(i->second);
+		}
 	}
 	pthread_mutex_unlock(&this->_mutex);
 	return v;
@@ -251,12 +287,13 @@ vector<external_follower_registry::record> external_follower_registry::get_recor
 
 vector<pair<string, uint64_t> > external_follower_registry::record_stats(const record& r, time_t now) {
 	vector<pair<string, uint64_t> > v;
-	const time_t since = r.last_contact > 0 ? r.last_contact : r.configured_at;
+	const time_t since = r.last_contact > 0 ? r.last_contact : r.term_started_at;
+	const uint64_t age = r.snapshots_active > 0 ? 0 : static_cast<uint64_t>(now > since ? now - since : 0);
 	v.push_back(make_pair("cursor_lsn", r.cursor_lsn));
 	v.push_back(make_pair("source_lsn", r.source_lsn));
 	v.push_back(make_pair("lag", r.source_lsn > r.cursor_lsn ? r.source_lsn - r.cursor_lsn : static_cast<uint64_t>(0)));
 	v.push_back(make_pair("ever_contacted", static_cast<uint64_t>(r.last_contact > 0 ? 1 : 0)));
-	v.push_back(make_pair("last_contact_age_sec", static_cast<uint64_t>(now > since ? now - since : 0)));
+	v.push_back(make_pair("last_contact_age_sec", age));
 	v.push_back(make_pair("wal_requests", r.wal_requests));
 	v.push_back(make_pair("wal_refused", r.wal_refused));
 	v.push_back(make_pair("lsn_purged", r.lsn_purged));

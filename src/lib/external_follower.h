@@ -66,8 +66,8 @@ public:
 		string		peer;
 		uint64_t	cursor_lsn;			// last position the follower asked from
 		uint64_t	source_lsn;			// this node's latest position when it asked
-		time_t		last_contact;		// 0 = never contacted since this flared started
-		time_t		configured_at;		// when the peer was configured (= flared start)
+		time_t		last_contact;		// 0 = never contacted in this master term
+		time_t		term_started_at;	// start of the current master term (the clock of a never-contacted peer)
 		uint64_t	lsn_purged;			// answers of "lsn_purged" it has received
 		uint64_t	wal_requests;
 		uint64_t	wal_refused;		// refused for the follower limit
@@ -78,7 +78,7 @@ public:
 		uint64_t	snapshot_seconds;	// total serving time
 		uint64_t	snapshot_last_seconds;
 		unsigned	snapshots_active;
-		record(): cursor_lsn(0), source_lsn(0), last_contact(0), configured_at(0), lsn_purged(0), wal_requests(0), wal_refused(0),
+		record(): cursor_lsn(0), source_lsn(0), last_contact(0), term_started_at(0), lsn_purged(0), wal_requests(0), wal_refused(0),
 			snapshot_count(0), snapshot_failed(0), snapshot_refused(0), snapshot_bytes(0), snapshot_seconds(0),
 			snapshot_last_seconds(0), snapshots_active(0) {}
 	};
@@ -91,6 +91,7 @@ private:
 	pthread_mutex_t		_mutex;
 	config				_config;
 	map<string, record>	_records;
+	bool				_master;		// this node is currently a partition master
 
 public:
 	external_follower_registry();
@@ -108,6 +109,16 @@ public:
 	// kind of connection, which is therefore never external)
 	static string peer_address(const shared_connection& c);
 
+	// Whether this node is currently a partition master. Only a master exports
+	// the per-peer series. Becoming master (non-master -> master) starts the
+	// untouched clock of every record at `now` (term_started_at = now,
+	// last_contact = 0, counters kept); ever_contacted and last_contact_age
+	// therefore mean "in this master term". Losing mastership hides the series.
+	void note_master(bool master, time_t now = time(NULL));
+	bool is_master();
+	// a snapshot serve is in flight for any peer
+	bool snapshot_active();
+
 	bool configured();
 	bool is_external(const string& peer);
 
@@ -124,16 +135,18 @@ public:
 
 	// Snapshot serves. begin returns false when the serve must be refused
 	// (over the concurrency cap). end must follow every successful begin.
-	bool snapshot_begin(const string& peer);
-	void snapshot_end(const string& peer, bool ok, uint64_t bytes, uint64_t seconds);
+	bool snapshot_begin(const string& peer, time_t now = time(NULL));
+	void snapshot_end(const string& peer, bool ok, uint64_t bytes, uint64_t seconds, time_t now = time(NULL));
 	// effective bandwidth for an external peer: the smaller non-zero of the
 	// node's cap and the external cap (0 = unlimited)
 	uint64_t snapshot_bwlimit_kbps(const string& peer, uint64_t node_kbps);
 
+	// The records to export: empty unless this node is a master.
 	vector<record> get_records();
 	// The "external_follower.<peer>.<field>" stats of one record (without the
 	// prefix). A never-contacted peer has ever_contacted 0 and an age counted
-	// from its configuration, so it is exported and alertable like any other.
+	// from the start of the master term; while a snapshot is being served the
+	// age is 0 (the serve is contact).
 	static vector<pair<string, uint64_t> > record_stats(const record& r, time_t now);
 };
 

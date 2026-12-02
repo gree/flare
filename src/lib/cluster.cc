@@ -51,6 +51,7 @@
 #include "queue_proxy_write.h"
 #include "queue_update_monitor_option.h"
 #include "coordinator.h"
+#include "external_follower.h"
 #include "proxy_event_listener.h"
 
 #include <functional>
@@ -3714,6 +3715,15 @@ int cluster::_reconstruct_node_partition(bool lock) {
 
 	this->_node_partition_map = npm;
 	this->_node_partition_prepare_map = nppm;
+
+	// every node map change ends here: tell the external follower registry
+	// whether this node is a partition master now (a promotion starts the
+	// untouched clock of its followers; a demotion hides their series)
+	{
+		node_map::iterator me = this->_node_map.find(this->_node_key);
+		external_follower_registry::instance().note_master(
+			me != this->_node_map.end() && me->second.node_role == role_master && me->second.node_partition >= 0, time(NULL));
+	}
 
 	if (lock) {
 		pthread_rwlock_unlock(&this->_mutex_node_partition_map);

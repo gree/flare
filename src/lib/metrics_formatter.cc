@@ -335,6 +335,16 @@ string metrics_formatter::format(const stats_list& stats) {
 			append_header(out, "flare_node_external_followers", "gauge");
 			_append_sample(out, "flare_node_external_followers", "", *count);
 		}
+		const string* master = _lookup(stats, "external_follower_master");
+		if (master != NULL && is_numeric(*master)) {
+			append_header(out, "flare_node_external_follower_master", "gauge");
+			_append_sample(out, "flare_node_external_follower_master", "", *master);
+		}
+		const string* snap = _lookup(stats, "external_follower_snapshot_active");
+		if (snap != NULL && is_numeric(*snap)) {
+			append_header(out, "flare_node_external_follower_snapshot_active", "gauge");
+			_append_sample(out, "flare_node_external_follower_snapshot_active", "", *snap);
+		}
 		const string* part = _lookup(stats, "own_partition");
 		const string plabel = "partition=\"" + label_escape(part != NULL && is_numeric(*part) ? *part : string("-1")) + "\"";
 		for (size_t f = 0; f < sizeof(external_follower_fields) / sizeof(external_follower_fields[0]); f++) {

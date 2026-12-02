@@ -242,6 +242,8 @@ namespace test_metrics_formatter
 	void test_external_follower_metrics() {
 		push("own_partition", "2");
 		push("external_followers", "2");
+		push("external_follower_master", "1");
+		push("external_follower_snapshot_active", "1");
 		push("external_follower.10.0.0.5.cursor_lsn", "900");
 		push("external_follower.10.0.0.5.lag", "100");
 		push("external_follower.10.0.0.5.last_contact_age_sec", "7");
@@ -249,6 +251,8 @@ namespace test_metrics_formatter
 		push("external_follower.fd00::5.cursor_lsn", "5");
 		string out = metrics_formatter::format(stats);
 		cut_assert_true(contains(out, "flare_node_external_followers 2\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_master 1\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_active 1\n"));
 		cut_assert_true(contains(out, "flare_node_external_follower_cursor_lsn{partition=\"2\",follower=\"10.0.0.5\"} 900\n"));
 		cut_assert_true(contains(out, "flare_node_external_follower_cursor_lsn{partition=\"2\",follower=\"fd00::5\"} 5\n"));
 		cut_assert_true(contains(out, "flare_node_external_follower_lag_lsn{partition=\"2\",follower=\"10.0.0.5\"} 100\n"));

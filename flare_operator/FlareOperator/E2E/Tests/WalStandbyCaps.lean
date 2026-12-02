@@ -36,6 +36,16 @@
       healthy value); A reconnects -> ever_contacted 1. (alerts FlareExternalFollowerNoContact /
       FlareExternalFollowerNeverContacted)
 
+  T7  a replica's /metrics has no per-peer external follower series (only the node gauge
+      flare_node_external_follower_master 0), while the master has them.
+  T8  master switch: the new master exports the series with ages counted from ITS promotion (not
+      from the flared start of that long-running pod) and master 1; the old master's pod, now a
+      replica, exports none and master 0. (the alerts are limited to master == 1)
+  T9  a snapshot served slowly (the data dir of A is wiped, the seed is throttled by the
+      bandwidth cap): while it runs the master's snapshot_active is 1 and A's age is 0 with
+      ever_contacted 1 (so FlareExternalFollowerNeverContacted/NoContact cannot match); it is
+      judged by the values, not by an alert firing.
+
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
 import FlareOperator.E2E.Framework
@@ -513,6 +523,111 @@ private def t6 : IO TestResult := do
   if !back then return .fail s!"{aIp} did not reconnect to the restarted master"
   return .pass
 
+/-- Whether a /metrics text carries any per-peer external follower series. -/
+private def hasPeerSeries (m : String) : Bool :=
+  containsSubstr m ("flare_node_external_follower_ever_contacted" ++ "{")
+    || containsSubstr m ("flare_node_external_follower_last_contact_age_seconds" ++ "{")
+
+/-- The node gauge `flare_node_external_follower_<name> <n>` of a /metrics text. -/
+private def nodeGauge (m name : String) : Option Nat :=
+  ((m.splitOn "\n").find? fun l => l.startsWith s!"flare_node_external_follower_{name} ")
+    |>.bind fun l => ((l.splitOn " ").getLast?).bind (·.trim.toNat?)
+
+/-- T7: a replica exports no per-peer series; the master does. -/
+private def t7 : IO TestResult := do
+  let some (mPod, mIp) ← master | return .fail (notSetUp "no master in the operator's map")
+  let some (rPod, rIp) ← replica mPod | return .fail (notSetUp "no replica pod")
+  let some mm ← metricsOf mIp | return .fail (unobservable "the master's /metrics could not be read")
+  let some rm ← metricsOf rIp | return .fail (unobservable "the replica's /metrics could not be read")
+  if nodeGauge mm "master" != some 1 || !hasPeerSeries mm then
+    return .fail s!"the master {mPod} does not export master 1 with per-peer series"
+  if nodeGauge rm "master" != some 0 then
+    return .fail s!"the replica {rPod} exports flare_node_external_follower_master {repr (nodeGauge rm "master")}, expected 0"
+  if hasPeerSeries rm then return .fail s!"the replica {rPod} exports per-peer external follower series"
+  if (← statsOf rIp).any (fun o => containsSubstr o "external_follower.") then
+    return .fail s!"the replica {rPod} has external_follower.<peer> stats"
+  (ctx "t7-replica-no-series").event s!"{rPod}: master 0, no per-peer series; {mPod}: master 1, series present"
+  return .pass
+
+/-- T8: after a master switch the new master counts from its promotion, the old one exports nothing. -/
+private def t8 : IO TestResult := do
+  let c := ctx "t8-master-switch"
+  let some (m1Pod, _) ← master | return .fail (notSetUp "no master in the operator's map")
+  let bIp ← peerIp podB
+  let t0 ← IO.monoMsNow
+  discard <| kubectl ["delete", "pod", m1Pod, "-n", ns, "--wait=false"]
+  let switched ← waitForCondition "another node became the master" 240 do
+    match ← master with
+    | some (p, _) => return p != m1Pod
+    | none => return false
+  if !switched then return .fail (notSetUp s!"the master {m1Pod} was not replaced by the other node")
+  let some (m2Pod, m2Ip) ← master | return .fail (notSetUp "no master after the switch")
+  let seen ← waitForCondition "the new master exports the configured peers" 180 do
+    match ← metricsOf m2Ip with
+    | some m => return nodeGauge m "master" == some 1 && (efMetric m "last_contact_age_seconds" bIp).isSome
+    | none => return false
+  if !seen then return .fail s!"the new master {m2Pod} does not export the per-peer series"
+  let some m ← metricsOf m2Ip | return .fail (unobservable "the new master's /metrics could not be read")
+  let elapsed := ((← IO.monoMsNow) - t0) / 1000
+  -- B never made contact: its age is the time since the promotion, not since the start of the pod
+  let ageB := (efMetric m "last_contact_age_seconds" bIp).getD 99999
+  c.event s!"new master {m2Pod}: age of never-contacted {bIp} {ageB} s; {elapsed} s since the old master was deleted"
+  if ageB > elapsed + 10 then
+    return .fail s!"the never-contacted age {ageB} s on the new master exceeds the time since the switch ({elapsed} s): the clock did not start at promotion"
+  if efMetric m "ever_contacted" bIp != some 0 then
+    return .fail s!"ever_contacted of {bIp} on the new master is {repr (efMetric m "ever_contacted" bIp)}, expected 0"
+  -- the old master's pod comes back as a replica and exports nothing
+  let m1Back ← waitForCondition s!"{m1Pod} is back and reports its role" 300 do
+    match ← getPodIp m1Pod ns with
+    | some ip => return (← metricsOf ip).any fun x => (nodeGauge x "master").isSome
+    | none => return false
+  if !m1Back then return .fail (unobservable s!"{m1Pod} did not come back with /metrics")
+  let some ip1 ← getPodIp m1Pod ns | return .fail (unobservable s!"{m1Pod} has no IP")
+  let some om ← metricsOf ip1 | return .fail (unobservable s!"{m1Pod}'s /metrics could not be read")
+  if nodeGauge om "master" != some 0 then
+    return .fail s!"the old master {m1Pod} exports master {repr (nodeGauge om "master")} after the switch"
+  if hasPeerSeries om then return .fail s!"the old master {m1Pod} still exports per-peer series"
+  return .pass
+
+/-- T9: a long snapshot serve counts as contact: snapshot_active 1, age 0, ever_contacted 1. -/
+private def t9 : IO TestResult := do
+  let c := ctx "t9-snapshot-active"
+  let aIp ← peerIp podA
+  -- let the previous test's follower settle, then force a fresh seed of A
+  if !(← waitForCondition s!"{podA} follows" 600 (following podA)) then
+    return .fail (notSetUp s!"{podA} is not following (status {(← status podA).getD "none"})")
+  if !(← stopStandby podA) then return .fail "the follower did not stop"
+  discard <| sx podA "rm -rf /data/p0/* && mkdir -p /data/p0"
+  let some (_, mIp) ← master | return .fail (notSetUp "no master in the operator's map")
+  startStandby podA
+  let active ← waitForCondition "the master serves the snapshot (snapshot_active 1)" 180 do
+    match ← metricsOf mIp with
+    | some m => return nodeGauge m "snapshot_active" == some 1
+    | none => return false
+  if !active then return .fail s!"snapshot_active never became 1 while {podA} was seeded"
+  -- sample while the serve (throttled by the bandwidth cap) is running
+  let mut samples := 0
+  let mut bad : Option String := none
+  for _ in List.range 4 do
+    match ← metricsOf mIp with
+    | some m =>
+      if nodeGauge m "snapshot_active" == some 1 then
+        samples := samples + 1
+        if efMetric m "last_contact_age_seconds" aIp != some 0 || efMetric m "ever_contacted" aIp != some 1 then
+          bad := some s!"during the snapshot: age {repr (efMetric m "last_contact_age_seconds" aIp)}, ever_contacted {repr (efMetric m "ever_contacted" aIp)}"
+    | none => pure ()
+    IO.sleep 2000
+  c.event s!"{samples} sample(s) with snapshot_active 1"
+  if let some why := bad then return .fail why
+  if samples == 0 then return .fail (notSetUp "the snapshot ended before it could be sampled")
+  -- after the serve the age counts from its end
+  let done ← waitForCondition "the snapshot serve ended" 600 do
+    match ← metricsOf mIp with
+    | some m => return nodeGauge m "snapshot_active" == some 0
+    | none => return false
+  if !done then return .fail "snapshot_active stayed 1"
+  return .pass
+
 def suite : TestSuite := {
   name := "wal-standby-caps"
   setup := do
@@ -562,7 +677,10 @@ external-follower-snapshot-bwlimit = {snapshotKbps}"
     { name := "T3: the per-follower stats show cursor, lag, last contact and snapshot count", run := t3 },
     { name := "T4: a second external follower beyond max-followers is refused while the first keeps following", run := t4 },
     { name := "T5: the in-cluster replica is unaffected: it keeps following, no repair, not an external follower", run := t5 },
-    { name := "T6: a configured peer that never made contact (or after the master restarted) is exported as never contacted, and a stopped one's age grows", run := t6 }
+    { name := "T6: a configured peer that never made contact (or after the master restarted) is exported as never contacted, and a stopped one's age grows", run := t6 },
+    { name := "T7: a replica exports no per-peer external follower series", run := t7 },
+    { name := "T8: after a master switch the new master counts from its promotion and the old master exports nothing", run := t8 },
+    { name := "T9: a long snapshot serve is contact: snapshot_active 1, age 0, ever_contacted 1", run := t9 }
   ]
 }
 

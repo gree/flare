@@ -558,6 +558,10 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 		if (efr.configured()) {
 			const vector<external_follower_registry::record> recs = efr.get_records();
 			const time_t now = time(NULL);
+			// per-peer blocks exist on the current master only (get_records);
+			// the node-level gauges tell a replica from a master with no peers
+			_send_stat("external_follower_master", static_cast<uint64_t>(efr.is_master() ? 1 : 0));
+			_send_stat("external_follower_snapshot_active", static_cast<uint64_t>(efr.snapshot_active() ? 1 : 0));
 			_send_stat("external_followers", static_cast<uint64_t>(recs.size()));
 			for (size_t i = 0; i < recs.size(); i++) {
 				const external_follower_registry::record& r = recs[i];

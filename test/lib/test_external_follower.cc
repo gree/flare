@@ -96,6 +96,7 @@ namespace test_external_follower
 	{
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(configured());
+		r.note_master(true);
 		cut_assert_false(r.is_external(kInCluster));
 		cut_assert_false(r.is_external(""));
 		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_not_external), static_cast<int>(r.admit(kInCluster, 1000)));
@@ -208,21 +209,22 @@ namespace test_external_follower
 	{
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(configured());
+		r.note_master(true);
 		r.admit(kExt, 1000);
 		r.note_wal_request(kExt, 40, 90, 1000);
 		r.note_wal_request(kExt, 60, 100, 1005);
 		r.note_lsn_purged(kExt);
-		cut_assert_true(r.snapshot_begin(kExt));
-		r.snapshot_end(kExt, true, 4096, 7);
-		cut_assert_true(r.snapshot_begin(kExt));
-		r.snapshot_end(kExt, false, 100, 3);
+		cut_assert_true(r.snapshot_begin(kExt, 1006));
+		r.snapshot_end(kExt, true, 4096, 7, 1006);
+		cut_assert_true(r.snapshot_begin(kExt, 1006));
+		r.snapshot_end(kExt, false, 100, 3, 1006);
 		r.note_wal_request(kInCluster, 1, 2, 1006);		// not recorded
 		vector<external_follower_registry::record> v = r.get_records();
 		cppcut_assert_equal(static_cast<size_t>(2), v.size());
 		cut_assert_equal_string(kExt, v[0].peer.c_str());
 		cppcut_assert_equal(static_cast<uint64_t>(60), v[0].cursor_lsn);
 		cppcut_assert_equal(static_cast<uint64_t>(100), v[0].source_lsn);
-		cppcut_assert_equal(static_cast<time_t>(1005), v[0].last_contact);
+		cppcut_assert_equal(static_cast<time_t>(1006), v[0].last_contact);	// a snapshot serve is contact
 		cppcut_assert_equal(static_cast<uint64_t>(2), v[0].wal_requests);
 		cppcut_assert_equal(static_cast<uint64_t>(1), v[0].lsn_purged);
 		cppcut_assert_equal(static_cast<uint64_t>(1), v[0].snapshot_count);
@@ -237,6 +239,8 @@ namespace test_external_follower
 	{
 		metrics_formatter::stats_list st;
 		st.push_back(make_pair(string("own_partition"), string("3")));
+		st.push_back(make_pair(string("external_follower_master"), string(external_follower_registry::instance().is_master() ? "1" : "0")));
+		st.push_back(make_pair(string("external_follower_snapshot_active"), string(external_follower_registry::instance().snapshot_active() ? "1" : "0")));
 		vector<external_follower_registry::record> v = external_follower_registry::instance().get_records();
 		ostringstream n;
 		n << v.size();
@@ -267,6 +271,7 @@ namespace test_external_follower
 	{
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
 		const string out = rendered(1000);
 		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
 		cut_assert_true(has(out, series("ever_contacted", kExt2) + "0"));
@@ -281,6 +286,7 @@ namespace test_external_follower
 	{
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
 		cut_assert_true(has(rendered(1000 + 600), series("last_contact_age_seconds", kExt) + "600"));
 		cut_assert_true(has(rendered(1000 + 600), series("ever_contacted", kExt) + "0"));
 		cut_assert_true(has(rendered(1000 + 7200), series("last_contact_age_seconds", kExt) + "7200"));
@@ -298,6 +304,7 @@ namespace test_external_follower
 	{
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
 		r.admit(kExt, 1500);
 		r.note_wal_request(kExt, 40, 90, 1500);
 		string out = rendered(1503);
@@ -314,13 +321,15 @@ namespace test_external_follower
 	{
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
 		r.admit(kExt, 1500);
 		r.note_wal_request(kExt, 40, 90, 1500);
 		r.note_lsn_purged(kExt);
 		cut_assert_true(has(rendered(1501), series("ever_contacted", kExt) + "1"));
 		r.reset();							// the process restarts ...
 		cppcut_assert_equal(static_cast<size_t>(0), r.get_records().size());
-		r.configure(configured(), 2000);	// ... and reads its configuration again
+		r.configure(configured(), 2000);
+		r.note_master(true, 2000);	// ... and reads its configuration again
 		const string out = rendered(2010);
 		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
 		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "10"));
@@ -328,6 +337,86 @@ namespace test_external_follower
 		cut_assert_true(has(out, series("wal_requests_total", kExt) + "0"));
 		cut_assert_true(has(out, series("lsn_purged_total", kExt) + "0"));
 		cut_assert_true(has(out, series("ever_contacted", kExt2) + "0"));
+	}
+	// a replica (not master) exports no per-peer series, only the node gauges
+	void test_replica_exports_no_peer_series()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);			// never master
+		cppcut_assert_equal(static_cast<size_t>(0), r.get_records().size());
+		const string out = rendered(1000 + 7200);
+		cut_assert_true(has(out, "flare_node_external_follower_master 0"));
+		cut_assert_true(has(out, "flare_node_external_follower_snapshot_active 0"));
+		cut_assert_true(has(out, "flare_node_external_followers 0"));
+		cut_assert_false(out.find("flare_node_external_follower_ever_contacted") != string::npos);
+		cut_assert_false(out.find("flare_node_external_follower_last_contact_age_seconds") != string::npos);
+	}
+
+	// promotion starts the untouched clock at 0, even after a long uptime
+	void test_promotion_starts_clock_from_zero()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		r.note_master(false, 1000);
+		const time_t promoted = 1000 + 86400;		// a day later
+		r.note_master(true, promoted);
+		string out = rendered(promoted + 5);
+		cut_assert_true(has(out, "flare_node_external_follower_master 1"));
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "5"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt2) + "5"));
+		// still master: a repeated notification does not restart the clock
+		r.note_master(true, promoted + 100);
+		cut_assert_true(has(rendered(promoted + 120), series("last_contact_age_seconds", kExt) + "120"));
+	}
+
+	// a promotion forgets the previous term's contact but keeps the counters
+	void test_promotion_resets_contact_keeps_counters()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
+		r.note_wal_request(kExt, 40, 90, 1100);
+		r.note_master(false, 1200);
+		cppcut_assert_equal(static_cast<size_t>(0), r.get_records().size());
+		r.note_master(true, 5000);
+		const string out = rendered(5010);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "10"));
+		cut_assert_true(has(out, series("wal_requests_total", kExt) + "1"));
+	}
+
+	// a demotion removes the series
+	void test_demotion_removes_series()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
+		cut_assert_true(has(rendered(1010), series("ever_contacted", kExt) + "0"));
+		r.note_master(false, 1020);
+		const string out = rendered(1030);
+		cut_assert_true(has(out, "flare_node_external_follower_master 0"));
+		cut_assert_false(out.find(series("ever_contacted", kExt)) != string::npos);
+	}
+
+	// while a snapshot is served the age is 0 and a never-contacted peer
+	// is "contacted"; after it ends the age counts from the end
+	void test_snapshot_counts_as_contact()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(configured(), 1000);
+		r.note_master(true, 1000);
+		cut_assert_true(r.snapshot_begin(kExt, 1100));
+		string out = rendered(1100 + 3600);			// an hour into the serve
+		cut_assert_true(has(out, "flare_node_external_follower_snapshot_active 1"));
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "1"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "0"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt2) + "3700"));	// the other peer is unaffected
+		r.snapshot_end(kExt, true, 1000, 3600, 1100 + 3600);
+		out = rendered(1100 + 3600 + 30);
+		cut_assert_true(has(out, "flare_node_external_follower_snapshot_active 0"));
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "1"));
+		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "30"));
 	}
 }
 

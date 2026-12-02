@@ -57,6 +57,7 @@
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
 #include "wal_archive.h"
+#include "wal_standby.h"
 #endif
 
 #ifdef ENABLE_K8S_OPERATOR
@@ -1042,6 +1043,24 @@ int main(int argc, char **argv) {
 			return f.run(&wal_archive_stop);
 #else
 			fprintf(stderr, "flared built without RocksDB; --wal-archive-follow unavailable\n");
+			return 2;
+#endif
+		}
+		// WAL STANDBY (wal_standby.h, docs/WAL_STANDBY_FOLLOW.md): an external
+		// follower outside the node map; runs in the foreground without a server.
+		//   flared --wal-standby-follow CONFIG_FILE
+		//     Exit 0 stopped (SIGTERM/SIGINT), 2 the configuration is not usable,
+		//     3 a data directory / database / state file failed (a service
+		//     manager restarts it; the durable cursor resumes it).
+		if (strcmp(argv[i], "--wal-standby-follow") == 0) {
+#ifdef HAVE_LIBROCKSDB
+			signal(SIGTERM, wal_archive_stop_handler);
+			signal(SIGINT, wal_archive_stop_handler);
+			signal(SIGPIPE, SIG_IGN);
+			gree::flare::singleton<gree::flare::logger>::instance().open("flared-standby", "daemon", true);
+			return gree::flare::wal_standby::main_standby(argv[i + 1], &wal_archive_stop);
+#else
+			fprintf(stderr, "flared built without RocksDB; --wal-standby-follow unavailable\n");
 			return 2;
 #endif
 		}

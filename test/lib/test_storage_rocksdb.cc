@@ -4528,13 +4528,15 @@ namespace {
 	// checkpoint the master takes a replicated change (default family + labels
 	// in the replication-metadata family, as a label/tombstone write does), so
 	// the tail is what the master's WAL holds past the checkpoint.
+	// tail_version: each push of the same master writes its tail entry with a
+	// newer version (an equal one is not applied: the key already has it)
 	void push_swap_held(storage_rocksdb* master, storage_rocksdb* dest, uint64_t& cp_seq,
-			vector<pair<uint64_t, rocksdb::WriteBatch> >& tail) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> >& tail, uint64_t tail_version = 900000) {
 		string cp_path;
 		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
 		storage::entry e = val_entry("after_cp", "tail", 1);
 		cut_assert_equal_int(storage_rocksdb::apply_applied,
-			master->apply_forwarded_change(master->get_source_epoch(), master->get_incarnation(), 900000, e, false));
+			master->apply_forwarded_change(master->get_source_epoch(), master->get_incarnation(), tail_version, e, false));
 		string staging;
 		cut_assert_equal_int(0, dest->prepare_snapshot_staging(staging));
 		cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
@@ -4701,7 +4703,7 @@ void test_push_tail_abandon_keeps_receipt_chain_to_the_recorded_copy() {
 	cut_assert_true(dest->get_bulk_chain().find(recorded + " " + empty_copy + " ") != string::npos);
 	// the push repeats and completes: the chain walks recorded -> empty -> seeded
 	tail.clear();
-	push_swap_held(master, dest, cp_seq, tail);
+	push_swap_held(master, dest, cp_seq, tail, 900001);
 	apply_tail_rewritten(dest, cp_seq, tail);
 	cut_assert_equal_int(0, dest->complete_snapshot_tail());
 	const string chain = dest->get_bulk_chain();

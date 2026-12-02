@@ -63,6 +63,7 @@ libflare_la_SOURCES = \
 	op_kill.h op_kill.cc \
 	op_meta.h op_meta.cc \
 	op_repl_sync_wal.h op_repl_sync_wal.cc \
+	external_follower.h external_follower.cc \
 	op_repl_snapshot.h op_repl_snapshot.cc \
 	op_repl_snapshot_push.h op_repl_snapshot_push.cc \
 	op_orphan_scan.h op_orphan_scan.cc \

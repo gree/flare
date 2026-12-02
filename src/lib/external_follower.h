@@ -1,0 +1,136 @@
+/*
+ * Flare
+ * --------------
+ * Copyright (C) 2008-2014 GREE, Inc.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ */
+/**
+ *	external_follower.h
+ *
+ *	Server-side resource caps for EXTERNAL followers: standbys that pull this
+ *	node's WAL (repl_sync_wal) and re-seed from it (repl_snapshot) but are
+ *	not in the node map.
+ *
+ *	A peer is external only when its address is listed in
+ *	external-follower-peers. With that list empty (the default) nothing is
+ *	external and every code path behaves exactly as before; a peer that is
+ *	not listed (every in-cluster replica) is never limited here. This class
+ *	is NOT authentication: it bounds what a listed peer can cost.
+ */
+#ifndef	EXTERNAL_FOLLOWER_H
+#define	EXTERNAL_FOLLOWER_H
+
+#include <pthread.h>
+#include <stdint.h>
+#include <time.h>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "connection.h"
+
+using namespace std;
+
+namespace gree {
+namespace flare {
+
+class external_follower_registry {
+public:
+	struct config {
+		set<string>	peers;						// addresses (no port) of the allowed external followers
+		unsigned	max_followers;				// distinct external followers active at once (per node = per partition master)
+		uint64_t	wal_max_batches;			// per repl_sync_wal response; 0 = no cap
+		uint64_t	wal_max_response_bytes;		// per repl_sync_wal response; 0 = no cap
+		unsigned	snapshot_max_concurrent;	// concurrent repl_snapshot serves to external followers; 0 = no extra cap
+		int			snapshot_bwlimit_kbps;		// extra cap on top of rocksdb-snapshot-bwlimit; 0 = none
+		config(): max_followers(1), wal_max_batches(0), wal_max_response_bytes(0),
+			snapshot_max_concurrent(0), snapshot_bwlimit_kbps(0) {}
+	};
+
+	struct record {
+		string		peer;
+		uint64_t	cursor_lsn;			// last position the follower asked from
+		uint64_t	source_lsn;			// this node's latest position when it asked
+		time_t		last_contact;
+		uint64_t	lsn_purged;			// answers of "lsn_purged" it has received
+		uint64_t	wal_requests;
+		uint64_t	wal_refused;		// refused for the follower limit
+		uint64_t	snapshot_count;		// completed serves
+		uint64_t	snapshot_failed;
+		uint64_t	snapshot_refused;	// busy / over the concurrency cap
+		uint64_t	snapshot_bytes;
+		uint64_t	snapshot_seconds;	// total serving time
+		uint64_t	snapshot_last_seconds;
+		unsigned	snapshots_active;
+		record(): cursor_lsn(0), source_lsn(0), last_contact(0), lsn_purged(0), wal_requests(0), wal_refused(0),
+			snapshot_count(0), snapshot_failed(0), snapshot_refused(0), snapshot_bytes(0), snapshot_seconds(0),
+			snapshot_last_seconds(0), snapshots_active(0) {}
+	};
+
+	// A follower that has not made contact for this long no longer holds a
+	// slot of max_followers.
+	static const time_t kActiveWindowSec = 300;
+
+private:
+	pthread_mutex_t		_mutex;
+	config				_config;
+	map<string, record>	_records;
+
+public:
+	external_follower_registry();
+	~external_follower_registry();
+
+	static external_follower_registry& instance();
+
+	void configure(const config& c);
+	void reset();					// config and records (tests)
+	// "a.b.c.d, e.f.g.h" -> set (whitespace and empty items ignored)
+	static set<string> parse_peers(const string& list);
+	// address of the peer of an accepted inet connection ("" for any other
+	// kind of connection, which is therefore never external)
+	static string peer_address(const shared_connection& c);
+
+	bool configured();
+	bool is_external(const string& peer);
+
+	enum admit_result { admit_not_external = 0, admit_ok, admit_follower_limit };
+	// Registers contact from `peer`; refuses a new external follower once
+	// max_followers distinct ones are active.
+	admit_result admit(const string& peer, time_t now);
+
+	// Clamp the client-requested slice to the per-response caps. A cap also
+	// bounds a request for "unbounded" (0). No-op for a peer that is not external.
+	void clamp_wal_request(const string& peer, uint64_t& max_batches, uint64_t& max_response_bytes);
+	void note_wal_request(const string& peer, uint64_t cursor_lsn, uint64_t source_lsn, time_t now);
+	void note_lsn_purged(const string& peer);
+
+	// Snapshot serves. begin returns false when the serve must be refused
+	// (over the concurrency cap). end must follow every successful begin.
+	bool snapshot_begin(const string& peer);
+	void snapshot_end(const string& peer, bool ok, uint64_t bytes, uint64_t seconds);
+	// effective bandwidth for an external peer: the smaller non-zero of the
+	// node's cap and the external cap (0 = unlimited)
+	uint64_t snapshot_bwlimit_kbps(const string& peer, uint64_t node_kbps);
+
+	vector<record> get_records();
+};
+
+}	// namespace flare
+}	// namespace gree
+
+#endif	// EXTERNAL_FOLLOWER_H
+// vim: foldmethod=marker tabstop=2 shiftwidth=2 autoindent

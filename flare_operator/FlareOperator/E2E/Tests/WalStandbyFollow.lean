@@ -35,6 +35,10 @@
       reason lsn_purged, re-seeds (seed_count +1) and is equal to the master afterwards.
   T5  the standby never became a node: the operator's map still has exactly the cluster's
       nodes, none of them is the standby, and the operator's log never names it.
+  T6  a network cut between the standby and the master (packets dropped on every kind node,
+      both directions) under write load, kept for 35 s and restored: the cursor does not move
+      while cut, seed_count and the identity do not change, no fail-closed stop is recorded,
+      the standby catches up from its durable cursor and the copies are equal (0 missing).
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
@@ -445,6 +449,70 @@ private def t5 : IO TestResult := do
     return .fail "the operator's log names the standby"
   return .pass
 
+/-- T6: the network between the standby and the master is cut under write load, kept cut for a
+    while and restored. The follower must not re-seed: it keeps its durable cursor, retries,
+    and catches up from it. (The cut is shorter than the archive's TTL on purpose: the position
+    must still be served when the network is back, otherwise a re-seed would be the right answer.) -/
+private def t6 : IO TestResult := do
+  let c := ctx "t6-network-cut-resumes"
+  if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
+  if !(← waitCaughtUp 120) then return .fail (notSetUp "the standby is not at the master's position")
+  let some seed0 ← seedCount | return .fail "no durable record"
+  let inc0 ← stateField "local_incarnation"
+  let epoch0 ← stateField "epoch"
+  let fc0 := (← statusNat "failclosed_count").getD 0
+  let some (_, mIp) ← master | return .fail (notSetUp "no master in the operator's map")
+  let some sIp ← getPodIp standbyPod ns | return .fail (notSetUp "the standby pod has no IP")
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  if !(← c.startLoad "t6" extHost 2 40) then return .fail (notSetUp "the write load did not start")
+  IO.sleep 15000
+  let rules := podCutRules (← kindNodes) sIp mIp
+  match ← installCuts rules with
+  | .error (why, done) =>
+    removeCuts done
+    discard <| c.stopLoad "t6" 2
+    return .fail (notSetUp s!"the network cut could not be installed: {why}")
+  | .ok _ => pure ()
+  c.event s!"network cut: standby {sIp} <-> master {mIp} (both directions, every node)"
+  IO.sleep 5000
+  let cursorCut := (← statusNat "cursor").getD 0
+  let headCut := (← statNat mIp "rocksdb_latest_sequence_number").getD 0
+  IO.sleep 30000
+  let cursorEnd := (← statusNat "cursor").getD 0
+  let headEnd := (← statNat mIp "rocksdb_latest_sequence_number").getD 0
+  let mut hits := 0
+  for r in rules do
+    hits := hits + (← cutCounter r).getD 0
+  removeCuts rules
+  c.event s!"network restored: cursor {cursorCut} -> {cursorEnd} while cut, master position {headCut} -> {headEnd}, {hits} packet(s) dropped"
+  -- the cut was real: packets were dropped, the master moved on, the standby could not follow
+  if hits == 0 then
+    discard <| c.stopLoad "t6" 2
+    return .fail (notSetUp "the cut dropped no packet: it was not on the standby's path")
+  if headEnd <= cursorEnd then
+    discard <| c.stopLoad "t6" 2
+    return .fail (notSetUp s!"the master did not move ahead of the standby during the cut (cursor {cursorEnd}, master {headEnd})")
+  if cursorEnd > cursorCut + 1000 then
+    discard <| c.stopLoad "t6" 2
+    return .fail (notSetUp s!"the standby still advanced during the cut ({cursorCut} -> {cursorEnd})")
+  IO.sleep 15000
+  let some res ← c.stopLoad "t6" 2 | return .fail (unobservable "the load's log could not be read")
+  let acked := ackedOf res
+  -- caught up from the durable cursor, no re-seed, same identity, no fail-closed stop
+  match ← verifyEqual c acked with
+  | some why => return .fail why
+  | none =>
+    if (← seedCount) != some seed0 then
+      return .fail s!"the network cut caused a re-seed: seed_count {seed0} -> {(← seedCount)}"
+    if (← stateField "local_incarnation") != inc0 || (← stateField "epoch") != epoch0 then
+      return .fail "the follower's identity changed across the network cut"
+    let fc := (← statusNat "failclosed_count").getD 0
+    if fc != fc0 then
+      return .fail s!"the network cut made the follower fail closed ({fc0} -> {fc}, reason {(← statusField "failclosed_reason").getD "?"})"
+    return .pass
+
 def suite : TestSuite := {
   name := "wal-standby-follow"
   setup := do
@@ -469,7 +537,8 @@ def suite : TestSuite := {
     { name := "T2: the follower is killed (SIGKILL) under load: it resumes from its durable cursor without a re-seed and the copies are equal", run := t2 },
     { name := "T3: a master switch ends the chain: the standby stops, records why, re-seeds from the new master and is equal to it", run := t3 },
     { name := "T4: lsn_purged: the held follower finds its position purged, fails closed, re-seeds and is equal to the master", run := t4 },
-    { name := "T5: the standby never became a node: it is not in the operator's map and the operator never names it", run := t5 }
+    { name := "T5: the standby never became a node: it is not in the operator's map and the operator never names it", run := t5 },
+    { name := "T6: the network between the standby and the master is cut under load and restored: no re-seed, the standby catches up from its durable cursor, the copies are equal (0 missing)", run := t6 }
   ]
 }
 

@@ -552,7 +552,16 @@ private def t7 : IO TestResult := do
 /-- T8: after a master switch the new master counts from its promotion, the old one exports nothing. -/
 private def t8 : IO TestResult := do
   let c := ctx "t8-master-switch"
-  let some (m1Pod, _) ← master | return .fail (notSetUp "no master in the operator's map")
+  let some (m1Pod, m1Ip) ← master | return .fail (notSetUp "no master in the operator's map")
+  -- T6 restarted the master, so the replica re-seeds from it first; until it follows again it is
+  -- not a promotable successor and deleting the master only brings the same pod back as master
+  let some (_, rIp) ← replica m1Pod | return .fail (notSetUp "no replica pod")
+  let promotable ← waitForCondition "the replica follows at the master's position" 300 do
+    let head := (← statNat m1Ip "rocksdb_latest_sequence_number").getD 0
+    let applied := (← statNat rIp "repl_applied_lsn").getD 0
+    return (← statStr rIp "repl_follow_state") == some "following" && applied ≥ head
+  if !promotable then
+    return .fail (notSetUp s!"the replica is not following the master (state {(← statStr rIp "repl_follow_state").getD "?"}): no promotable successor")
   let bIp ← peerIp podB
   let t0 ← IO.monoMsNow
   discard <| kubectl ["delete", "pod", m1Pod, "-n", ns, "--wait=false"]

@@ -600,6 +600,57 @@ inherited metadata or an unset cursor: the swap writes a completion marker
 last, in the same batch as the cursor and the generations, and a DB whose
 marker is absent at open is treated as an incomplete restore and rebuilt.
 
+**(E) A pushed seed is complete only when its WAL tail is applied.**
+A snapshot *push* (cross-cluster seed onto a destination master) is the swap
+of (D) **plus** a WAL tail: the writes the source committed after the
+checkpoint, streamed as `WBATCH … WEND`, then `STORED`. The swap's completion
+marker (D) says the checkpoint was restored; it says nothing about the tail.
+Observed failure (F4 E2E): the swap succeeded, the first tail batch was
+refused (`Invalid column family specified in write batch`), no `STORED` was
+sent — and the receiver kept the swapped copy, which the next node map made
+the partition master; its replica then refused it (`master_id` mismatch) and
+every later write failed.
+
+*Cause.* A `WriteBatch` names column families by numeric id. (D) drops and
+recreates the replication-metadata family, so on the receiver it has another
+id than the one the source's batches use; any tail batch that contains a
+write to that family (a label or tombstone write after the checkpoint) is
+refused. *Required, part 1:* the receiver matches the tail's families by what
+they are, not by the source's ids — the default family maps to its own; the
+source's metadata family is **not applied** (it is in the source's sequence
+space and (D) reset it; an absent row is safe, §3.5); reserved keys of the
+default family are not applied (the copy's identity, cursor and generations
+were just written by (D)); any other family, a merge or a range delete
+**refuses the batch**. This is `rewrite_snapshot_tail_batch`, run before
+anything is written.
+
+*Required, part 2 — fail closed.* A pushed copy whose tail did not reach
+`WEND` with every batch applied (a refused or corrupt batch, a lost
+connection, a desync) is not a copy:
+- the restore sentinel of (D) is **held** past the swap
+  (`swap_in_snapshot(…, hold_for_tail)`) and removed only by
+  `complete_snapshot_tail()` once `WEND` was reached and every batch applied,
+  *before* `STORED` is sent; a crash in between discards the copy at the next
+  open, exactly like an incomplete restore;
+- while the tail is pending the copy is *part-way*: `promotion_forbidden`
+  refuses it (flared refuses to act as its master), `rocksdb_copy_partial` is
+  reported 1 (the operator's promotion evidence already refuses a copy that is
+  not proven complete) and no read source is bound;
+- on every exit other than a completed tail the receiver calls
+  `abandon_snapshot_tail`, which discards the swapped copy at once
+  (`hard_reset`: an empty copy with a fresh identity, the state before the
+  push); if the discard itself fails the copy stays part-way and the next
+  start discards it. No `STORED` is sent, so the source takes its fallback
+  (the logical dump) and a later push re-seeds from scratch;
+- relay hops (the destination's slaves) run the same code, so a failed primary
+  tail closes their sessions and they discard theirs.
+
+Control and checks: EV-18 (`CHECK-18-pushtail`); the cutter tests
+`test_push_tail_*` in `test_storage_rocksdb.cc`; the E2E suite
+`snapshot-push-tail-failclosed`, which uses the test seam
+`FLARE_TEST_PUSH_TAIL_FAIL_FILE` (while the named file exists a receiver drops
+the push at `WEND`; never set in production).
+
 No counterexample was found that breaks the rule **with** these four
 preconditions in place. The cases examined are pinned as T4, T5, T7 and
 T10–T13 so the claim is testable rather than asserted.

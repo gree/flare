@@ -42,6 +42,18 @@ namespace flare {
 
 static const size_t kPushChunkBytes = 1024 * 1024;
 
+/**
+ *	TEST SEAM (E2E only, never set in production): while the file named by
+ *	FLARE_TEST_PUSH_TAIL_FAIL_FILE exists, a push receiver drops the push at
+ *	WEND, as if the connection died after the last tail batch — the swapped
+ *	copy must then stay unfit.
+ */
+static bool tail_fail_at_wend_for_test() {
+	const char* f = getenv("FLARE_TEST_PUSH_TAIL_FAIL_FILE");
+	struct stat st;
+	return f != NULL && f[0] != '\0' && stat(f, &st) == 0;
+}
+
 // {{{ ctor/dtor
 bool op_repl_snapshot_push::accept_push = true;
 
@@ -351,9 +363,19 @@ int op_repl_snapshot_push::_run_server() {
 	}
 
 	// verification (CRC above + read-only structural probe inside) and swap
-	if (rdb->swap_in_snapshot(staging, cp_seq, true) < 0) {
+	// hold_for_tail: the swapped copy is NOT whole until its WAL tail is
+	// applied; the guard leaves it marked part-way on every exit that is not
+	// the completed tail (bad batch, lost connection, no WEND)
+	if (rdb->swap_in_snapshot(staging, cp_seq, true, true) < 0) {
 		return -1;
 	}
+	struct tail_guard {
+		storage_rocksdb* rdb;
+		bool done;
+		const char* why;
+		tail_guard(storage_rocksdb* r): rdb(r), done(false), why("the push ended before its WAL tail was complete") {}
+		~tail_guard() { if (!done) { rdb->abandon_snapshot_tail(why); } }
+	} guard(rdb);
 	if (this->_connection->write("SWAPPED\r\n", 9) < 0) {
 		return -1;
 	}
@@ -423,9 +445,22 @@ int op_repl_snapshot_push::_run_server() {
 				return -1;
 			}
 		}
-		rocksdb::WriteBatch batch(string(data, size));
+		// The batch names the SOURCE's column family ids; the swap recreated
+		// the metadata family under another id. Match the families by what
+		// they are before anything is written.
+		rocksdb::WriteBatch incoming(string(data, size));
+		rocksdb::WriteBatch batch;
+		string rewrite_why;
+		if (rdb->rewrite_snapshot_tail_batch(incoming, batch, rewrite_why) < 0) {
+			log_err("snapshot push: WAL tail batch (lsn=%llu) cannot be matched to this copy (%s) -> aborting, the swapped copy is left part-way",
+				(unsigned long long)lsn, rewrite_why.c_str());
+			guard.why = "a tail batch could not be matched to this copy";
+			delete[] data;
+			return -1;
+		}
 		if (rdb->apply_batch_with_lsn(batch, lsn) < 0) {
 			log_err("snapshot push: failed to apply WAL batch (lsn=%llu)", (unsigned long long)lsn);
+			guard.why = "a tail batch failed to apply";
 			delete[] data;
 			return -1;
 		}
@@ -447,6 +482,17 @@ int op_repl_snapshot_push::_run_server() {
 		delete[] data;
 		applied++;
 	}
+	// WEND reached with every batch applied: only now is the copy whole
+	if (tail_fail_at_wend_for_test()) {
+		log_err("snapshot push: FLARE_TEST_PUSH_TAIL_FAIL_FILE (test seam): dropping the push at WEND", 0);
+		guard.why = "test seam";
+		return -1;
+	}
+	if (rdb->complete_snapshot_tail() < 0) {
+		guard.why = "the restore sentinel could not be cleared";
+		return -1;
+	}
+	guard.done = true;
 	// close out the slave sessions
 	for (size_t si = 0; si < slave_sessions.size(); si++) {
 		if (!slave_sessions[si]) {

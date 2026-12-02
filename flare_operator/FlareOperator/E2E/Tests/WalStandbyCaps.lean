@@ -74,6 +74,10 @@ def cfg : ClusterConfig :=
     debugPod := "debug-wal-caps", storageBackend := "rocksdb", usePvc := true,
     operatorName := "flare-operator-walcap",
     flaredMemoryLimit := "2Gi", flaredMemoryRequest := "1Gi", flaredCpuLimit := "2",
+    -- a preStop drain window, as in production: without it a graceful delete of the master is
+    -- the same as a force delete (the StatefulSet recreates the pod on its PVC and it is the
+    -- master again), and T8 never sees a switch
+    drainSeconds := 60,
     extraFlaredConf := baseConf }
 
 private def ns : String := cfg.«namespace»

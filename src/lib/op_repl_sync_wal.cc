@@ -25,6 +25,7 @@
  *	$Id$
  */
 #include "op_repl_sync_wal.h"
+#include "external_follower.h"
 
 namespace gree {
 namespace flare {
@@ -185,6 +186,20 @@ int op_repl_sync_wal::_run_server() {
 		return this->_send_result(result_server_error, "restored_unverified");
 	}
 
+	// EXTERNAL FOLLOWER caps (external-follower-* options): only a peer listed
+	// in external-follower-peers is affected, an in-cluster replica never is.
+	external_follower_registry& efr = external_follower_registry::instance();
+	const string ext_peer = external_follower_registry::peer_address(this->_connection);
+	const bool ext = efr.is_external(ext_peer);
+	if (ext) {
+		if (efr.admit(ext_peer, time(NULL)) == external_follower_registry::admit_follower_limit) {
+			log_warning("repl_sync_wal refused: external follower limit reached (peer=%s)", ext_peer.c_str());
+			return this->_send_result(result_server_error, "external_follower_limit");
+		}
+		// the client's own max_batches / max_bytes cannot exceed the caps
+		efr.clamp_wal_request(ext_peer, this->_max_batches, this->_max_response_bytes);
+	}
+
 	// Master identity token check. A slave that is following a
 	// different lineage (split-brain, restored from backup, synced
 	// against a different cluster) must NOT be allowed to consume WAL
@@ -218,6 +233,9 @@ int op_repl_sync_wal::_run_server() {
 	// THIS source's sequence space, so the source must say which history it
 	// is serving and refuse a follower that belongs to another one. A source
 	// that cannot identify its history serves nobody.
+	if (ext) {
+		efr.note_wal_request(ext_peer, this->_lsn, server_latest, time(NULL));
+	}
 	const string server_epoch = rocksdb->get_source_epoch();
 	const string identity_incarnation = rocksdb->get_incarnation();
 	if (server_epoch.empty()) {
@@ -266,6 +284,7 @@ int op_repl_sync_wal::_run_server() {
 	if (result == storage_rocksdb::ERR_LSN_PURGED) {
 		log_notice("LSN %llu purged from WAL, slave needs full sync", this->_lsn);
 		rocksdb->incr_wal_sync_lsn_purged();
+		if (ext) efr.note_lsn_purged(ext_peer);
 		return this->_send_result(result_server_error, "lsn_purged");
 	}
 	// RocksDB does not always report a purged position as NotFound: when the
@@ -278,6 +297,7 @@ int op_repl_sync_wal::_run_server() {
 		log_notice("LSN %llu is no longer served: the oldest WAL batch available is %llu -> lsn_purged (slave needs a rebuild)",
 			(unsigned long long)this->_lsn, (unsigned long long)updates.front().first);
 		rocksdb->incr_wal_sync_lsn_purged();
+		if (ext) efr.note_lsn_purged(ext_peer);
 		return this->_send_result(result_server_error, "lsn_purged");
 	}
 

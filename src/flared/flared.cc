@@ -40,6 +40,8 @@
 #include "handler_blob_gc.h"
 #include "handler_request.h"
 #include "op_repl_snapshot_push.h"
+#include "external_follower.h"
+#include "external_follower.h"
 #ifdef ENABLE_MYSQL_REPLICATION
 # include "handler_mysql_replication.h"
 #endif
@@ -111,6 +113,23 @@ void sa_usr1_handler(int sig) {
 	// just interrupting -> nothing to do. Async-signal-safe only: no logging
 	// (it allocated and locked inside the handler; see signal_interrupt.h)
 	sigusr1_interrupt_handler(sig);
+}
+// }}}
+
+// {{{ external follower caps
+// Push the external-follower-* options to the registry the repl_sync_wal /
+// repl_snapshot serve paths consult (startup and reload).
+static void apply_external_follower_options() {
+	external_follower_registry::config c;
+	c.peers = external_follower_registry::parse_peers(ini_option_object().get_external_follower_peers());
+	const int mf = ini_option_object().get_external_follower_max_followers();
+	c.max_followers = mf < 0 ? 0 : static_cast<unsigned>(mf);
+	c.wal_max_batches = ini_option_object().get_external_follower_wal_max_batches();
+	c.wal_max_response_bytes = ini_option_object().get_external_follower_wal_max_bytes();
+	const int mc = ini_option_object().get_external_follower_snapshot_max_concurrent();
+	c.snapshot_max_concurrent = mc < 0 ? 0 : static_cast<unsigned>(mc);
+	c.snapshot_bwlimit_kbps = ini_option_object().get_external_follower_snapshot_bwlimit();
+	external_follower_registry::instance().configure(c);
 }
 // }}}
 
@@ -190,6 +209,7 @@ int flared::startup(int argc, char **argv) {
 	}
 
 	singleton<logger>::instance().open(this->_ident, ini_option_object().get_log_facility(), ini_option_object().get_log_stderr());
+	apply_external_follower_options();
 	stats_object = new stats_node();
 	stats_object->startup();
 
@@ -620,6 +640,8 @@ int flared::reload() {
 			ini_option_object().get_rocksdb_snapshot_bwlimit());
 	}
 #endif
+
+	apply_external_follower_options();
 
 	// replication_type
 	this->_cluster->set_replication_type(ini_option_object().get_replication_type());

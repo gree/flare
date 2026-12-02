@@ -109,6 +109,12 @@ ini_option::ini_option():
 		_rocksdb_backup_keep(default_rocksdb_backup_keep),
 		_rocksdb_rebuild_reserve_bytes(-1),
 		_rocksdb_snapshot_bwlimit(default_rocksdb_snapshot_bwlimit),
+		_external_follower_peers(""),
+		_external_follower_max_followers(1),
+		_external_follower_wal_max_batches(0),
+		_external_follower_wal_max_bytes(0),
+		_external_follower_snapshot_max_concurrent(0),
+		_external_follower_snapshot_bwlimit(0),
 		_flush_all_enabled(default_flush_all_enabled),
 		_repl_identity_forward(default_repl_identity_forward),
 		_wal_follow_enabled(default_wal_follow_enabled),
@@ -504,6 +510,24 @@ int ini_option::load() {
 		if (opt_var_map.count("rocksdb-snapshot-bwlimit")) {
 			this->_rocksdb_snapshot_bwlimit = opt_var_map["rocksdb-snapshot-bwlimit"].as<int>();
 		}
+		if (opt_var_map.count("external-follower-peers")) {
+			this->_external_follower_peers = opt_var_map["external-follower-peers"].as<string>();
+		}
+		if (opt_var_map.count("external-follower-max-followers")) {
+			this->_external_follower_max_followers = opt_var_map["external-follower-max-followers"].as<int>();
+		}
+		if (opt_var_map.count("external-follower-wal-max-batches")) {
+			this->_external_follower_wal_max_batches = opt_var_map["external-follower-wal-max-batches"].as<uint64_t>();
+		}
+		if (opt_var_map.count("external-follower-wal-max-bytes")) {
+			this->_external_follower_wal_max_bytes = opt_var_map["external-follower-wal-max-bytes"].as<uint64_t>();
+		}
+		if (opt_var_map.count("external-follower-snapshot-max-concurrent")) {
+			this->_external_follower_snapshot_max_concurrent = opt_var_map["external-follower-snapshot-max-concurrent"].as<int>();
+		}
+		if (opt_var_map.count("external-follower-snapshot-bwlimit")) {
+			this->_external_follower_snapshot_bwlimit = opt_var_map["external-follower-snapshot-bwlimit"].as<int>();
+		}
 
 		if (opt_var_map.count("repl-identity-forward")) {
 			this->_repl_identity_forward = opt_var_map["repl-identity-forward"].as<bool>();
@@ -685,6 +709,30 @@ int ini_option::reload() {
 		if (opt_var_map.count("rocksdb-snapshot-bwlimit")) {
 			log_notice("  rocksdb_snapshot_bwlimit: %d -> %d", this->_rocksdb_snapshot_bwlimit, opt_var_map["rocksdb-snapshot-bwlimit"].as<int>());
 			this->_rocksdb_snapshot_bwlimit = opt_var_map["rocksdb-snapshot-bwlimit"].as<int>();
+		}
+		if (opt_var_map.count("external-follower-peers")) {
+			log_notice("  external_follower_peers: %s -> %s", this->_external_follower_peers.c_str(), opt_var_map["external-follower-peers"].as<string>().c_str());
+			this->_external_follower_peers = opt_var_map["external-follower-peers"].as<string>();
+		}
+		if (opt_var_map.count("external-follower-max-followers")) {
+			log_notice("  external_follower_max_followers: %d -> %d", this->_external_follower_max_followers, opt_var_map["external-follower-max-followers"].as<int>());
+			this->_external_follower_max_followers = opt_var_map["external-follower-max-followers"].as<int>();
+		}
+		if (opt_var_map.count("external-follower-wal-max-batches")) {
+			log_notice("  external_follower_wal_max_batches: %llu -> %llu", (unsigned long long)this->_external_follower_wal_max_batches, (unsigned long long)opt_var_map["external-follower-wal-max-batches"].as<uint64_t>());
+			this->_external_follower_wal_max_batches = opt_var_map["external-follower-wal-max-batches"].as<uint64_t>();
+		}
+		if (opt_var_map.count("external-follower-wal-max-bytes")) {
+			log_notice("  external_follower_wal_max_bytes: %llu -> %llu", (unsigned long long)this->_external_follower_wal_max_bytes, (unsigned long long)opt_var_map["external-follower-wal-max-bytes"].as<uint64_t>());
+			this->_external_follower_wal_max_bytes = opt_var_map["external-follower-wal-max-bytes"].as<uint64_t>();
+		}
+		if (opt_var_map.count("external-follower-snapshot-max-concurrent")) {
+			log_notice("  external_follower_snapshot_max_concurrent: %d -> %d", this->_external_follower_snapshot_max_concurrent, opt_var_map["external-follower-snapshot-max-concurrent"].as<int>());
+			this->_external_follower_snapshot_max_concurrent = opt_var_map["external-follower-snapshot-max-concurrent"].as<int>();
+		}
+		if (opt_var_map.count("external-follower-snapshot-bwlimit")) {
+			log_notice("  external_follower_snapshot_bwlimit: %d -> %d", this->_external_follower_snapshot_bwlimit, opt_var_map["external-follower-snapshot-bwlimit"].as<int>());
+			this->_external_follower_snapshot_bwlimit = opt_var_map["external-follower-snapshot-bwlimit"].as<int>();
 		}
 
 		if (opt_var_map.count("repl-identity-forward")) {
@@ -1043,6 +1091,12 @@ int ini_option::_setup_config_option(program_options::options_description& optio
 		("rocksdb-rebuild-reserve-bytes",		program_options::value<long long>(),	"bytes kept free besides the staging copy during a rebuild (compaction, WAL catch-up, quarantine). UNSET = staged rebuilds STOP (stats rebuild_blocked=reserve_unset); no default is assumed (dynamic, rocksdb only)")
 		("rocksdb-backup-keep",					program_options::value<int>(),		"number of on-disk named backups (checkpoints) to retain under data-dir/backups/; oldest pruned by name order (default 7, dynamic, rocksdb only)")
 		("rocksdb-snapshot-bwlimit",			program_options::value<int>(),		"bandwidth cap in KB/s for serving a snapshot-bootstrap stream (repl_snapshot); 0 = unlimited (default 32768 = ~256 Mbps, dynamic, rocksdb only)")
+		("external-follower-peers",			program_options::value<string>(),	"comma-separated addresses of external followers (standbys outside the node map) allowed to pull this node's WAL and snapshot; only these peers are subject to the external-follower-* caps, in-cluster replicas never are (default empty = none, dynamic)")
+		("external-follower-max-followers",	program_options::value<int>(),		"distinct external followers served at once per node (= per partition master); further ones get SERVER_ERROR external_follower_limit; 0 = unlimited (default 1, dynamic)")
+		("external-follower-wal-max-batches",	program_options::value<uint64_t>(),	"cap on WAL batches per repl_sync_wal response to an external follower; the client's own limit cannot exceed it; 0 = no cap (default 0, dynamic)")
+		("external-follower-wal-max-bytes",	program_options::value<uint64_t>(),	"cap on bytes per repl_sync_wal response to an external follower; 0 = no cap (default 0, dynamic)")
+		("external-follower-snapshot-max-concurrent",	program_options::value<int>(),	"cap on concurrent repl_snapshot serves to external followers (the node still serves one snapshot at a time); 0 = no extra cap (default 0, dynamic)")
+		("external-follower-snapshot-bwlimit",	program_options::value<int>(),	"bandwidth cap in KB/s for snapshot serves to external followers, applied on top of rocksdb-snapshot-bwlimit (the smaller wins); 0 = no extra cap (default 0, dynamic)")
 		("flush-all-enabled",					program_options::value<bool>(),		"administrative gate for the flush_all op; false refuses it with SERVER_ERROR (default true, dynamic)")
 		("repl-identity-forward",			program_options::value<bool>(),		"carry the source's replication identity on forwarded writes so the destination orders them against the WAL stream (SAF-10b); enable only when every node understands it (default false, dynamic)")
 		("repl-follow-enabled",				program_options::value<bool>(),		"run a continuous WAL follower on an active RocksDB slave so a blip is recovered from the applied position without a rebuild (SAF-10c); requires repl-identity-forward cluster-wide (default false, dynamic)")

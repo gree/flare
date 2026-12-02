@@ -52,6 +52,22 @@ void external_follower_registry::reset() {
 	pthread_mutex_unlock(&this->_mutex);
 }
 
+bool external_follower_registry::validate_limits(int max_followers, int snapshot_max_concurrent, int snapshot_bwlimit_kbps, string& err) {
+	if (max_followers < 0) {
+		err = "external-follower-max-followers must be >= 0";
+		return false;
+	}
+	if (snapshot_max_concurrent < 0) {
+		err = "external-follower-snapshot-max-concurrent must be >= 0";
+		return false;
+	}
+	if (snapshot_bwlimit_kbps < 0) {
+		err = "external-follower-snapshot-bwlimit must be >= 0";
+		return false;
+	}
+	return true;
+}
+
 set<string> external_follower_registry::parse_peers(const string& list) {
 	set<string> r;
 	string cur;

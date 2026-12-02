@@ -531,6 +531,12 @@ int op_repl_sync_wal::_flush_pending() {
 		rocksdb->incr_wal_sync_apply_failure();
 		return -1;
 	}
+	if (applied > 0) {
+		const uint64_t dropped = rocksdb->collect_tombstones_until_swept();
+		if (dropped > 0) {
+			log_debug("dropped %llu tombstone(s) the applied position has passed (after the group)", (unsigned long long)dropped);
+		}
+	}
 	return 0;
 }
 #endif

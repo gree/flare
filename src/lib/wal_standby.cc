@@ -775,6 +775,10 @@ int standby::run(volatile sig_atomic_t* stop) {
 }
 
 int main_standby(const char* config_path, volatile sig_atomic_t* stop) {
+	if (config_path == NULL || *config_path == '\0') {
+		fprintf(stderr, "usage: flared --wal-standby-follow CONFIG_FILE\n");
+		return standby::exit_usage;
+	}
 	std::ifstream f(config_path);
 	if (!f) {
 		fprintf(stderr, "wal-standby-follow: cannot read %s\n", config_path);

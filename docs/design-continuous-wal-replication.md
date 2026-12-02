@@ -644,6 +644,27 @@ connection, a desync) is not a copy:
   (the logical dump) and a later push re-seeds from scratch;
 - relay hops (the destination's slaves) run the same code, so a failed primary
   tail closes their sessions and they discard theirs.
+- the discard keeps the receipt chain walkable. The seed's receipt (recorded
+  copy -> seeded copy) is written in the swap's batch and dies with the
+  discarded copy (`hard_reset` wipes the DB that held the chain), and the
+  copy it replaced is gone as well. The operator adopts a later seed of the
+  recorded holder only through a chain that walks from the *recorded* copy to
+  the current one; a chain that restarts at the empty copy leaves the record
+  unmatched, so `rebuildAllowed` refuses every rebuild from the re-seeded
+  master ("not the recorded holder with its copy": E2E
+  `snapshot-push-tail-failclosed` 14). `abandon_snapshot_tail` therefore
+  writes, into the fresh empty copy, the chain the replaced copy carried plus
+  one link "replaced copy -> empty copy". That link is only a step of the
+  walk: the operator follows a seed only when the chain's LAST link ends at the
+  copy's epoch with reason `seed`, which the empty copy (reason `new`) never
+  has, so the empty copy is not adopted and stays an observation. A later push
+  that completes appends "empty copy -> seeded copy" to that chain, so the
+  operator records the seed exactly as for a push whose tail succeeded. The
+  history record itself is untouched by a failed push (the discarded copy was
+  never recorded; no seed receipt of it was ever adopted). A crash between the
+  swap and the discard still loses the chain (the sentinel discards the DB at
+  the next open): the operator then holds the partition (fail closed), as for
+  any copy it cannot prove. A push whose tail succeeds is unchanged.
 
 Control and checks: EV-18 (`CHECK-18-pushtail`); the cutter tests
 `test_push_tail_*` in `test_storage_rocksdb.cc`; the E2E suite

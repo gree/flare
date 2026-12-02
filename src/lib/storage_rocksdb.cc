@@ -4241,6 +4241,8 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 				// counts as part-way until complete_snapshot_tail()
 				pthread_rwlock_wrlock(&this->_mutex_generations);
 				this->_snapshot_tail_pending = true;
+				this->_tail_pred_copy = seed ? seed_pred : string();
+				this->_tail_pred_chain = seed ? seed_old_chain : string();
 				pthread_rwlock_unlock(&this->_mutex_generations);
 				log_notice("restore batch committed; the copy stays part-way (sentinel kept) until its WAL tail is applied", 0);
 			} else {
@@ -5038,6 +5040,8 @@ int storage_rocksdb::complete_snapshot_tail() {
 	copy_fs::fsync_dir(this->_data_dir);
 	pthread_rwlock_wrlock(&this->_mutex_generations);
 	this->_snapshot_tail_pending = false;
+	this->_tail_pred_copy.clear();
+	this->_tail_pred_chain.clear();
 	pthread_rwlock_unlock(&this->_mutex_generations);
 	log_notice("snapshot tail applied: the pushed copy is whole", 0);
 	return 0;
@@ -5054,8 +5058,36 @@ void storage_rocksdb::abandon_snapshot_tail(const char* why) {
 	// stays part-way (snapshot_tail_pending: no promotion, no read source,
 	// copy_partial reported) and the sentinel makes the next start discard it.
 	log_err("CRITICAL: the pushed snapshot was swapped in but its WAL tail failed (%s): discarding the part-way copy (it is never offered as a master, a source or a read binding)", why);
+	string pred;
+	string pred_chain;
+	pthread_rwlock_rdlock(&this->_mutex_generations);
+	pred = this->_tail_pred_copy;
+	pred_chain = this->_tail_pred_chain;
+	pthread_rwlock_unlock(&this->_mutex_generations);
 	if (this->hard_reset() < 0) {
 		log_err("CRITICAL: the part-way pushed copy could not be discarded: it stays marked part-way (not promotable) and is discarded at the next start", 0);
+		return;
+	}
+	pthread_rwlock_wrlock(&this->_mutex_generations);
+	this->_tail_pred_copy.clear();
+	this->_tail_pred_chain.clear();
+	pthread_rwlock_unlock(&this->_mutex_generations);
+	// The discarded copy was never recorded anywhere (its seed receipt died
+	// with it); the copy it REPLACED is gone too and the empty copy now takes
+	// its place. Carry the replaced copy's chain on, ending with
+	// "replaced -> empty copy": a later push that completes seeds from THIS
+	// copy, and the receipt chain the operator walks from the recorded copy
+	// then still reaches it. The link is only a step of that walk: the
+	// operator follows a seed only when its LAST link ends at the copy's epoch
+	// with reason "seed", so the empty copy itself is never adopted.
+	if (!pred.empty()) {
+		pthread_rwlock_rdlock(&this->_mutex_wholelock);
+		const string chain = _append_bulk_chain(pred_chain, pred + " " + this->get_copy_id() + " " + this->get_source_epoch());
+		const int r = this->_persist_generation(kBulkChainKey, chain);
+		pthread_rwlock_unlock(&this->_mutex_wholelock);
+		if (r < 0) {
+			log_err("CRITICAL: the receipt chain of the discarded pushed copy could not be recorded: a later push is not adopted by the operator until the partition is recovered by hand", 0);
+		}
 	}
 }
 

@@ -4681,6 +4681,37 @@ void test_push_tail_abandoned_copy_is_discarded_in_process() {
 	drop_rocksdb(master, wal_master_dir);
 }
 
+// The discarded copy's receipt chain: the copy the push replaced is handed on
+// to the empty copy that took its place, so a later push that completes still
+// has a chain from the recorded copy to the new one (the operator adopts a
+// seed only through that chain; the discard wipes the DB that held it). A
+// chain that is not carried on would leave the operator refusing every
+// rebuild from the re-seeded master (E2E snapshot-push-tail-failclosed 14).
+void test_push_tail_abandon_keeps_receipt_chain_to_the_recorded_copy() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	const string recorded = dest->get_copy_id();
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	dest->abandon_snapshot_tail("test");
+	const string empty_copy = dest->get_copy_id();
+	cut_assert_operator(empty_copy != recorded, ==, true);
+	cut_assert_true(dest->get_bulk_chain().find(recorded + " " + empty_copy + " ") != string::npos);
+	// the push repeats and completes: the chain walks recorded -> empty -> seeded
+	tail.clear();
+	push_swap_held(master, dest, cp_seq, tail);
+	apply_tail_rewritten(dest, cp_seq, tail);
+	cut_assert_equal_int(0, dest->complete_snapshot_tail());
+	const string chain = dest->get_bulk_chain();
+	const string seeded = dest->get_copy_id();
+	cut_assert_true(chain.find(recorded + " " + empty_copy + " ") != string::npos);
+	cut_assert_true(chain.find(empty_copy + " " + seeded + " ") != string::npos);
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
 // The completed tail: the copy is whole, promotable, and survives a restart.
 void test_push_tail_completed_copy_is_kept() {
 	storage_rocksdb* master = make_rocksdb(wal_master_dir);

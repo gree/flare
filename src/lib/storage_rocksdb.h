@@ -230,6 +230,11 @@ protected:
 	// none). Guarded by _mutex_generations.
 	bool _snapshot_tail_pending = false;
 	int64_t _inherited_meta_cf_id = -1;
+	// the copy a tail-awaiting SEED replaced and the chain it carried: kept
+	// until the tail is applied, so a discard can hand them on to the empty
+	// copy that replaces the part-way one (see abandon_snapshot_tail)
+	string _tail_pred_copy;
+	string _tail_pred_chain;
 	// COPY RETENTION (design §3): this instance is a staging copy at
 	// data_dir/staging-<attempt>, not the live one. It is never in the map,
 	// never read, never a source; only the switch makes it live.

@@ -59,6 +59,12 @@ public:
 		client_protocol_error   = 7,  // unparseable response
 		client_epoch_mismatch   = 8,  // the source is serving a different history
 		client_no_epoch         = 9,  // the source does not identify its history
+		// STRICT FOLLOW only (set_follow_strict; the external standby). The
+		// in-cluster follower never sees these: with strict off every one of
+		// the cases below keeps the result it always had.
+		client_wire_fault       = 10, // the reply itself is not provable: CRC, malformed line, gap, overlap, duplicate (get_wire_fault names it)
+		client_source_changed   = 11, // the EPOCH line names another incarnation / master_id than the one followed
+		client_unknown_reply    = 12, // a server error or a line this client does not know
 	};
 
 protected:
@@ -94,6 +100,23 @@ protected:
 	// (never applied verbatim) in follow mode (D2).
 	bool		_follow_mode;
 	uint64_t	_follow_generation;	// D7: 0 = not checked
+	// STRICT FOLLOW (docs/WAL_STANDBY_FOLLOW.md): a follower that is not in the
+	// node map and cannot ask anybody what a surprise means. It refuses, and
+	// writes nothing for, whatever it cannot prove: a CRC that is missing or
+	// wrong, a batch that does not continue the previous one exactly (gap,
+	// overlap, duplicate), a second or incomplete EPOCH line, a source copy
+	// other than the one expected, an error or line it does not know.
+	bool		_follow_strict;
+	string		_expect_source_incarnation;	// "" = not checked
+	string		_expect_source_master_id;	// "" = not checked
+	uint64_t	_follow_from_lsn;		// the applied position the request carried
+	bool		_strict_first;			// no batch of this reply was accepted yet
+	uint64_t	_strict_next;			// the sequence the next batch must start at
+	bool		_epoch_line_seen;
+	string		_server_incarnation;	// from the EPOCH line
+	string		_server_line_master_id;	// from the EPOCH line
+	string		_wire_fault;			// why the reply was refused (strict)
+	int _fail_wire(const char* fault);
 #ifdef HAVE_LIBROCKSDB
 	// Follow mode: batches that passed their CRC and wait to be applied as
 	// one group (see _parse_text_client_parameters).
@@ -106,6 +129,14 @@ protected:
 
 public:
 	void set_follow_generation(uint64_t g) { this->_follow_generation = g; }
+	void set_follow_strict(bool b) { this->_follow_strict = b; }
+	void set_expected_source(const string& incarnation, const string& master_id) {
+		this->_expect_source_incarnation = incarnation;
+		this->_expect_source_master_id = master_id;
+	}
+	const string& get_wire_fault() const { return this->_wire_fault; }
+	const string& get_server_incarnation() const { return this->_server_incarnation; }
+	const string& get_server_line_master_id() const { return this->_server_line_master_id; }
 #ifdef HAVE_LIBROCKSDB
 	// How many verified batches / bytes one apply call takes (follow mode).
 	// A group is one exclusive window of the apply lock.

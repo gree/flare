@@ -25,6 +25,7 @@
  *	$Id$
  */
 #include "op_repl_sync_wal.h"
+#include "wal_standby_policy.h"
 
 namespace gree {
 namespace flare {
@@ -56,7 +57,12 @@ op_repl_sync_wal::op_repl_sync_wal(shared_connection c, storage* st):
 		_skipped(0),
 		_server_latest_lsn(0),
 		_follow_mode(false),
-		_follow_generation(0)
+		_follow_generation(0),
+		_follow_strict(false),
+		_follow_from_lsn(0),
+		_strict_first(true),
+		_strict_next(0),
+		_epoch_line_seen(false)
 #ifdef HAVE_LIBROCKSDB
 		, _pending_bytes(0)
 		, _group_batches(kApplyGroupBatches)
@@ -449,6 +455,13 @@ int op_repl_sync_wal::run_client_follow(uint64_t lsn, const string& master_id,
 	this->_skipped = 0;
 	this->_more_available = false;
 	this->_server_epoch.clear();
+	this->_follow_from_lsn = lsn;
+	this->_strict_first = true;
+	this->_strict_next = 0;
+	this->_epoch_line_seen = false;
+	this->_server_incarnation.clear();
+	this->_server_line_master_id.clear();
+	this->_wire_fault.clear();
 	if (this->_run_client(lsn, master_id) < 0) {
 		return -1;
 	}
@@ -534,6 +547,17 @@ int op_repl_sync_wal::_flush_pending() {
 	return 0;
 }
 #endif
+
+/**
+ *	A reply that cannot be proven. In strict follow the result is
+ *	client_wire_fault and `fault` says why; otherwise the result is the one
+ *	these sites always set (client_protocol_error).
+ */
+int op_repl_sync_wal::_fail_wire(const char* fault) {
+	this->_wire_fault = fault;
+	this->_client_result = this->_follow_strict ? client_wire_fault : client_protocol_error;
+	return -1;
+}
 
 int op_repl_sync_wal::_parse_text_client_stream() {
 #ifdef HAVE_LIBROCKSDB
@@ -638,11 +662,19 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 				// or data-integrity problem, so the caller still
 				// falls back to full dump (which sends key-by-key
 				// and is not subject to this limit).
-				this->_client_result = client_server_error;
+				this->_client_result = this->_follow_strict ? client_unknown_reply : client_server_error;
+				if (this->_follow_strict) this->_wire_fault = "batch_too_large";
 				rocksdb->incr_wal_sync_other_error();
 				log_warning("WAL sync aborted: %s", body);
 			} else {
-				this->_client_result = client_server_error;
+				this->_client_result = this->_follow_strict ? client_unknown_reply : client_server_error;
+				if (this->_follow_strict) {
+					string detail(body);
+					while (!detail.empty() && (detail[detail.size() - 1] == '\n' || detail[detail.size() - 1] == '\r')) {
+						detail.erase(detail.size() - 1);
+					}
+					this->_wire_fault = "server_error " + detail.substr(0, 64);
+				}
 				rocksdb->incr_wal_sync_other_error();
 				log_warning("server error during WAL sync: %s", p);
 			}
@@ -656,6 +688,8 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 		if (strcmp(q, "EPOCH") == 0) {
 			// The history this source is serving, and its current position.
 			n += util::next_word(p+n, q, sizeof(q));
+			const bool second_epoch_line = this->_epoch_line_seen;
+			this->_epoch_line_seen = true;
 			this->_server_epoch = q;
 			// the successor reports the epoch this copy committed: the
 			// continuation exception is over
@@ -668,7 +702,39 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 					this->_server_latest_lsn = 0;
 				}
 			}
+			// the 3rd and 4th tokens name the source copy and its lineage
+			// ("-" = unknown); old sources do not send them
+			string line_incarnation, line_master_id;
+			n += util::next_word(p+n, q, sizeof(q));
+			line_incarnation = q;
+			n += util::next_word(p+n, q, sizeof(q));
+			line_master_id = q;
+			// next_word stops at a blank or '\n', so a token at the end of the line carries its '\r'
+			while (!line_master_id.empty() && (line_master_id[line_master_id.size() - 1] == '\r' || line_master_id[line_master_id.size() - 1] == '\n')) {
+				line_master_id.erase(line_master_id.size() - 1);
+			}
+			while (!line_incarnation.empty() && (line_incarnation[line_incarnation.size() - 1] == '\r' || line_incarnation[line_incarnation.size() - 1] == '\n')) {
+				line_incarnation.erase(line_incarnation.size() - 1);
+			}
+			this->_server_incarnation = line_incarnation;
+			this->_server_line_master_id = line_master_id;
 			delete[] p;
+			if (this->_follow_strict) {
+				if (second_epoch_line) {
+					return this->_fail_wire("duplicate_epoch_line");
+				}
+				if (this->_server_epoch.empty() || line_incarnation.empty() || line_incarnation == "-"
+						|| line_master_id.empty() || line_master_id == "-") {
+					return this->_fail_wire("epoch_line_incomplete");
+				}
+				if ((!this->_expect_source_incarnation.empty() && line_incarnation != this->_expect_source_incarnation)
+						|| (!this->_expect_source_master_id.empty() && line_master_id != this->_expect_source_master_id)) {
+					log_warning("the source copy is not the one followed (incarnation %s, master_id %s): refusing to apply anything",
+						line_incarnation.c_str(), line_master_id.c_str());
+					this->_client_result = client_source_changed;
+					return -1;
+				}
+			}
 			continue;
 		}
 		if (strcmp(q, "MORE") == 0) {
@@ -687,8 +753,7 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			} catch (boost::bad_lexical_cast&) {
 				log_err("malformed LSN line [%s] -> protocol error, nothing applied", p);
 				delete[] p;
-				this->_client_result = client_protocol_error;
-				return -1;
+				return this->_fail_wire("malformed_lsn");
 			}
 			log_debug("received LSN %llu", lsn);
 
@@ -712,6 +777,7 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			// Read BATCH line
 			if (this->_connection->readline(&p) < 0) {
 				log_err("connection error while reading BATCH line", 0);
+				if (this->_follow_strict) this->_client_result = client_protocol_error;
 				return -1;
 			}
 
@@ -719,6 +785,9 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			if (strcmp(q, "BATCH") != 0) {
 				log_err("expected BATCH, got %s", q);
 				delete[] p;
+				if (this->_follow_strict) {
+					return this->_fail_wire("expected_batch_line");
+				}
 				return -1;
 			}
 
@@ -732,15 +801,13 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			} catch (boost::bad_lexical_cast&) {
 				log_err("malformed BATCH size [%s] -> protocol error, nothing applied", q);
 				delete[] p;
-				this->_client_result = client_protocol_error;
-				return -1;
+				return this->_fail_wire("malformed_batch_size");
 			}
 			if (batch_size < kMinWireBatchBytes || batch_size > kMaxWireBatchBytes) {
 				log_err("BATCH size %zu outside [%zu, %zu] -> protocol error, nothing applied",
 					batch_size, kMinWireBatchBytes, kMaxWireBatchBytes);
 				delete[] p;
-				this->_client_result = client_protocol_error;
-				return -1;
+				return this->_fail_wire("batch_size_out_of_range");
 			}
 
 			// Optional CRC-32 (3rd token; absent from older masters -> no
@@ -757,6 +824,10 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 				}
 			}
 			delete[] p;
+			if (this->_follow_strict && !has_crc) {
+				// without a CRC the batch cannot be proven
+				return this->_fail_wire("crc_missing");
+			}
 
 			// Read batch data. MUST be readsize(): raw read() returns
 			// whatever the internal buffer happens to hold (a SHORT read)
@@ -771,12 +842,14 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 					|| batch_data == NULL) {
 				log_err("failed to read batch data (size=%zu)", batch_size);
 				if (batch_data) delete[] batch_data;
+				if (this->_follow_strict) this->_client_result = client_protocol_error;
 				return -1;
 			}
 
 			// Read trailing newline
 			if (this->_connection->readline(&p) < 0) {
 				delete[] batch_data;
+				if (this->_follow_strict) this->_client_result = client_protocol_error;
 				return -1;
 			}
 			delete[] p;
@@ -794,9 +867,8 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 					log_err("WAL sync batch CRC mismatch at LSN %llu (want=%u got=%u size=%zu) -> aborting sync before apply (transport corruption; falling back to full dump)",
 						(unsigned long long)lsn, want_crc, got_crc, batch_size);
 					delete[] batch_data;
-					this->_client_result = client_protocol_error;
 					rocksdb->incr_wal_sync_crc_mismatch();
-					return -1;
+					return this->_fail_wire("crc_mismatch");
 				}
 			}
 
@@ -807,6 +879,24 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			// it has always used.
 			rocksdb::WriteBatch batch(string(batch_data, batch_size));
 			delete[] batch_data;
+
+			if (this->_follow_strict) {
+				// the batch must continue the position it was asked from (the
+				// first one) or the batch before it (the others), exactly
+				const uint32_t count = batch.Count();
+				const wal_standby::seq_verdict sv = wal_standby::check_batch_sequence(
+					this->_follow_from_lsn, this->_strict_first, this->_strict_next, lsn, count);
+				if (sv != wal_standby::seq_ok) {
+					log_err("WAL batch at LSN %llu (%u changes) is %s: it does not continue %llu -> refusing it and the rest of the reply",
+						(unsigned long long)lsn, count, wal_standby::seq_verdict_name(sv),
+						(unsigned long long)(this->_strict_first ? this->_follow_from_lsn : this->_strict_next - 1));
+					return this->_fail_wire(wal_standby::seq_verdict_name(sv));
+				}
+				if (count > 0) {
+					this->_strict_first = false;
+					this->_strict_next = lsn + count;
+				}
+			}
 
 			int result = 0;
 			if (!this->_server_epoch.empty()) {
@@ -831,6 +921,11 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 		} else {
 			log_warning("unexpected line in WAL stream: %s", p);
 			delete[] p;
+			if (this->_follow_strict) {
+				this->_wire_fault = "unexpected_line";
+				this->_client_result = client_unknown_reply;
+				return -1;
+			}
 		}
 	}
 

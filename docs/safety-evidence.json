@@ -7027,7 +7027,7 @@
       "review": {
         "commit": "9ffd27c5a90024dfbb15b86d7018a5394dc6d5ec",
         "date": "2026-12-02",
-        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: storage_rocksdb.cc gains swap_in_snapshot hold_for_tail, complete/abandon_snapshot_tail and rewrite_snapshot_tail_batch, and promotion_forbidden/is_copy_partial additionally report a pushed copy awaiting its tail; failure observations (stats, logs) are unchanged in meaning."
+        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: storage_rocksdb.cc gains swap_in_snapshot hold_for_tail, complete/abandon_snapshot_tail and rewrite_snapshot_tail_batch, and promotion_forbidden/is_copy_partial additionally report a pushed copy awaiting its tail; failure observations (stats, logs) are unchanged in meaning. Change-impact note for fix/snapshot-push-restart-chain, claim unchanged: storage_rocksdb.cc writes the replaced copy and its receipt chain into the restore sentinel of a seeding push and, after a start-time discard by that sentinel, records the chain on the empty copy before removing the sentinel; no failure observation (stats, readiness, logs) changes in meaning."
       },
       "status": {
         "implemented": {
@@ -10064,7 +10064,7 @@
       "review": {
         "commit": "9ffd27c5a90024dfbb15b86d7018a5394dc6d5ec",
         "date": "2026-12-02",
-        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: only test_storage_rocksdb.cc gained push-tail tests; the continuous fetch path is not touched."
+        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: only test_storage_rocksdb.cc gained push-tail tests; the continuous fetch path is not touched. Change-impact note for fix/snapshot-push-restart-chain, claim unchanged: only test_storage_rocksdb.cc gained two restart-discard push-tail tests (and push_swap_held a tail version argument); the continuous fetch path is not touched."
       },
       "status": {
         "implemented": {
@@ -10605,7 +10605,7 @@
       "review": {
         "commit": "9ffd27c5a90024dfbb15b86d7018a5394dc6d5ec",
         "date": "2026-12-02",
-        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: the applied-position batch (cursor and changes in one write) is untouched; the push tail path writes through apply_batch_with_lsn with the same atomic LSN marker, after the batch is rewritten for this copy's column families."
+        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: the applied-position batch (cursor and changes in one write) is untouched; the push tail path writes through apply_batch_with_lsn with the same atomic LSN marker, after the batch is rewritten for this copy's column families. Change-impact note for fix/snapshot-push-restart-chain, claim unchanged: storage_rocksdb.cc writes the replaced copy and its receipt chain into the restore sentinel of a seeding push and, after a start-time discard by that sentinel, records the chain on the empty copy before removing the sentinel (an empty sentinel changes nothing); test_storage_rocksdb.cc gains two restart-discard tests. No decision of this control changes."
       },
       "status": {
         "implemented": {
@@ -12086,7 +12086,7 @@
       "review": {
         "commit": "9ffd27c5a90024dfbb15b86d7018a5394dc6d5ec",
         "date": "2026-12-02",
-        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim extended (not weakened): Snapshot push tail (fix/snapshot-push-tail-failclosed): the receiver of a push now holds the restore sentinel until the WAL tail is applied, treats the copy as part-way meanwhile, discards it on any failure, and matches the tail's column families by name instead of the source's ids. Existing checks kept; unit tests added (CHECK-18-pushtail); E2E pending."
+        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim extended (not weakened): Snapshot push tail (fix/snapshot-push-tail-failclosed): the receiver of a push now holds the restore sentinel until the WAL tail is applied, treats the copy as part-way meanwhile, discards it on any failure, and matches the tail's column families by name instead of the source's ids. Existing checks kept; unit tests added (CHECK-18-pushtail); E2E pending. Change-impact note for fix/snapshot-push-restart-chain, claim unchanged: storage_rocksdb.cc writes the replaced copy and its receipt chain into the restore sentinel of a seeding push and, after a start-time discard by that sentinel, records the chain on the empty copy before removing the sentinel (an empty sentinel changes nothing); test_storage_rocksdb.cc gains two restart-discard tests. No decision of this control changes."
       },
       "status": {
         "implemented": {
@@ -12285,7 +12285,7 @@
       "review": {
         "commit": "9ffd27c5a90024dfbb15b86d7018a5394dc6d5ec",
         "date": "2026-12-02",
-        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: the common apply rule is not touched; the push tail path (apply_batch_with_lsn) now drops the source's metadata-family rows and reserved keys before the write, which that path never decided with the rule."
+        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: the common apply rule is not touched; the push tail path (apply_batch_with_lsn) now drops the source's metadata-family rows and reserved keys before the write, which that path never decided with the rule. Change-impact note for fix/snapshot-push-restart-chain, claim unchanged: storage_rocksdb.cc writes the replaced copy and its receipt chain into the restore sentinel of a seeding push and, after a start-time discard by that sentinel, records the chain on the empty copy before removing the sentinel (an empty sentinel changes nothing); test_storage_rocksdb.cc gains two restart-discard tests. No decision of this control changes."
       },
       "status": {
         "implemented": {
@@ -12821,7 +12821,7 @@
       "review": {
         "commit": "9ffd27c5a90024dfbb15b86d7018a5394dc6d5ec",
         "date": "2026-12-02",
-        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: tombstone collection and delete-history discard are not touched; a pushed copy's metadata family is reset by the swap as before, and its tail rows for it are no longer applied."
+        "note": "Change-impact note for fix/snapshot-push-tail-failclosed, claim unchanged: tombstone collection and delete-history discard are not touched; a pushed copy's metadata family is reset by the swap as before, and its tail rows for it are no longer applied. Change-impact note for fix/snapshot-push-restart-chain, claim unchanged: storage_rocksdb.cc writes the replaced copy and its receipt chain into the restore sentinel of a seeding push and, after a start-time discard by that sentinel, records the chain on the empty copy before removing the sentinel (an empty sentinel changes nothing); test_storage_rocksdb.cc gains two restart-discard tests. No decision of this control changes."
       },
       "status": {
         "implemented": {

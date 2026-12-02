@@ -50,6 +50,9 @@ class binary_response_header;
  */
 class storage {
 public:
+	/** true while a restore holds the destination: client writes are refused (restore_in_progress) */
+	virtual bool is_restore_reserved() { return false; }
+
 	enum 									option {
 		option_none				= 0,
 		option_noreply		= 0x01,

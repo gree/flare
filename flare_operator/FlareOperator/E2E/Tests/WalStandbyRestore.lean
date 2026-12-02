@@ -29,6 +29,11 @@
       is deleted, to the same master that holds nothing but has a write history) is answered
       `SERVER_ERROR restore_destination_not_empty`, and the key and its value did not change.
 
+  T9  (d) the restore of partition 0 is throttled (snapshot_bwlimit_kbps) and a client keeps writing to
+      a fresh new cluster from the moment the destination master reports `rocksdb_restore_reserved 1`:
+      at least one write is refused (SERVER_ERROR, not STORED), every STORED write is on a master after
+      the restore, the standby's partition 0 is complete, and the refused keys can be written afterwards.
+
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
 import FlareOperator.E2E.Framework
@@ -480,6 +485,62 @@ private def t8 : IO TestResult := do
     if n != 0 then return .fail s!"{pod} holds {n} item(s) after the refused restores"
   return .pass
 
+/-- (d) a restore whose transfer is long, while a client keeps writing to the new cluster: a write
+    during the reservation is refused (never ACKed), every ACKed write survives, writes work after. -/
+private def t9 : IO TestResult := do
+  let c := ctxOf newCfg "t9-writes-during-the-restore-transfer"
+  cleanupCluster newCfg
+  deployCluster newCfg
+  if !(← waitClusterSettled newCfg 300) then return .fail (notSetUp "the third new cluster did not settle")
+  for (pod, n) in ← newItems do
+    if n != 0 then return .fail (notSetUp s!"{pod} holds {n} item(s): not an empty first build")
+  let some m0 ← masterIp newCfg 0 | return .fail (notSetUp "no master for partition 0")
+  -- a slow transfer: the same conf plus a bandwidth limit (KiB/s) on the sender
+  discard <| sx "(echo 'snapshot_bwlimit_kbps = 100'; cat /data/standby.conf) > /data/restore-slow.conf; rm -f /tmp/r9.exit"
+  discard <| sx s!"nohup sh -c 'flared --wal-standby-restore /data/restore-slow.conf {newHost}:12121 0 >/tmp/r9.out 2>/tmp/r9.err; echo $? >/tmp/r9.exit' >/dev/null 2>&1 &"
+  -- the writer: wait for the destination master of partition 0 to report the reservation, then keep
+  -- writing 200 keys (about 0.2 s apart) through the service; one line per write: `key reply`
+  let writer := s!"n=0; while [ $n -lt 900 ]; do r=$(printf 'stats\\r\\nquit\\r\\n' | nc -w 2 {m0} {newCfg.flarePort} | tr -d '\\r' | grep rocksdb_restore_reserved); case \"$r\" in *' 1') break;; esac; n=$((n+1)); sleep 0.2; done; echo gate=$n; i=0; while [ $i -lt 200 ]; do i=$((i+1)); printf 'set rk-%s 0 0 3\\r\\nabc\\r\\nquit\\r\\n' $i | nc -w 3 {newHost} {newCfg.flarePort} | tr -d '\\r' | head -1 | sed \"s/^/rk-$i /\"; sleep 0.2; done"
+  let some out := (← kubectlLong 600 ["exec", newCfg.debugPod, "-n", newNs, "--", "sh", "-c", writer]).toOption
+    | return .fail (unobservable "the writer did not run")
+  let lines := ((out.splitOn "\n").map (·.trim)).filter (·.startsWith "rk-")
+  let stored := (lines.filter (containsSubstr · " STORED")).map (·.takeWhile (· != ' '))
+  let refused := lines.filter (containsSubstr · "SERVER_ERROR")
+  c.event s!"writes {lines.length}: stored {stored.length}, refused {refused.length}; {(out.splitOn "\n").headD ""}"
+  -- the restore finishes
+  let finished ← waitForCondition "the slow restore finished" 600 do
+    match ← sx "cat /tmp/r9.exit 2>/dev/null" with
+    | .ok o => return !o.trim.isEmpty
+    | .error _ => return false
+  if !finished then return .fail "the restore did not finish"
+  let code := ((← sx "cat /tmp/r9.exit").toOption.getD "").trim.toNat?.getD 999
+  let rout := (← sx "cat /tmp/r9.out").toOption.getD ""
+  if code != 0 then return .fail s!"the restore exited {code}: {rout.trim.take 200} {((← sx "tail -c 600 /tmp/r9.err").toOption.getD "")}"
+  if !containsSubstr rout "result=pushed" then return .fail s!"partition 0 was not pushed: {rout.trim.take 200}"
+  -- a write during the reservation was refused (the window was real), and a refusal is not a store
+  if refused.isEmpty then return .fail "no write was refused while the restore held the destination (the transfer was too short to test)"
+  -- every ACKed write is in the new cluster after the restore, and the standby's partition 0 is all there
+  let some copy0 := (← standbyCopiesRef.get)[0]? | return .fail (notSetUp "no standby copy of partition 0")
+  let _ ← waitClusterSettled newCfg 300
+  let mut all : List (String × String) := []
+  for p in parts do
+    let some mIp ← masterIp newCfg p | return .fail s!"no master for partition {p} after the restore"
+    let some mCopy ← c.ownCopy mIp | return .fail (unobservable "the master's copy could not be read")
+    all := all ++ mCopy
+  let present := all.map (·.1)
+  let gone := stored.filter fun k => !present.contains k
+  if !gone.isEmpty then return .fail s!"{gone.length} ACKed (STORED) write(s) vanished (first: {gone.headD "?"})"
+  let lostRestored := copy0.filter fun (k, v) => all.find? (·.1 == k) != some (k, v)
+  if !lostRestored.isEmpty then return .fail s!"{lostRestored.length} restored key(s) of partition 0 are missing or changed"
+  -- after the restore every write succeeds, including the keys that were refused
+  for l in refused.take 20 do
+    let key := l.takeWhile (· != ' ')
+    match ← execInDebugPod newCfg.debugPod newNs
+        s!"printf 'set {key} 0 0 3\\r\\nabc\\r\\nquit\\r\\n' | nc -w 3 {newHost} {newCfg.flarePort}" with
+    | .ok o => if !containsSubstr o "STORED" then return .fail s!"a write after the restore was not stored: {key} {o.trim.take 100}"
+    | .error e => return .fail (unobservable s!"a write after the restore failed: {e.take 100}")
+  return .pass
+
 def suite : TestSuite := {
   name := "wal-standby-restore"
   setup := do
@@ -509,7 +570,8 @@ def suite : TestSuite := {
     { name := "T5: flared --wal-standby-restore pushes both partitions; the standby's own records are unchanged", run := t5 },
     { name := "T6: each new master equals the standby's partition key for key and value for value, holds every ACKed write; replicas equal masters", run := t6 },
     { name := "T7: the new cluster serves writes and replicates them; the restored keys stay", run := t7 },
-    { name := "T8: a new cluster that took one write is refused (exit 6, receiver: restore_destination_not_empty, also after the key is deleted); its key is unchanged", run := t8 }
+    { name := "T8: a new cluster that took one write is refused (exit 6, receiver: restore_destination_not_empty, also after the key is deleted); its key is unchanged", run := t8 },
+    { name := "T9: a client writes to the new cluster during a slow restore transfer: refused while reserved (never ACKed), every ACKed write survives, writes succeed after", run := t9 }
   ]
 }
 

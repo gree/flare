@@ -115,6 +115,7 @@ protected:
 	int					_partition_size;
 	uint64_t			_bwlimit;			// KB/s the SOURCE throttles the file stream at
 	bool				_relay;				// server side: intra-destination hop (master -> its slave)
+	string				_restore_id;		// server side: the reservation of this restore request ("" = none)
 	bool				_restore;			// server side: strict empty-destination rule; client side: send the mark
 	bool				_dry_run;			// restore only: judge the destination, receive nothing
 	bool				_skip_wal_tail;		// client side: send the checkpoint only (restore from a quiescent standby)

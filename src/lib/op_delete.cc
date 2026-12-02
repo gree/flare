@@ -149,7 +149,7 @@ int op_delete::_run_server() {
 		retcode = this->_storage->remove(this->_entry, r_storage);
 	}
 	if (retcode < 0) {
-		return this->_send_result(result_server_error, "i/o error");
+		return this->_send_result(result_server_error, this->_storage->is_restore_reserved() ? "restore_in_progress" : "i/o error");
 	}
 
 	if (r_storage == storage::result_deleted) {

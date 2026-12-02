@@ -59,6 +59,7 @@
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
 import FlareOperator.E2E.Setup
+import FlareOperator.E2E.WithheldRetry
 
 namespace FlareOperator.E2E.Tests.TopologyAuthority
 
@@ -182,6 +183,18 @@ private def fenceEvidence (held restarts0 : Nat) (windowSec : Nat := 60) : IO St
 private def heldPassBroadcast (log : String) (held : Nat) : Bool :=
   (log.splitOn "\n").any fun line =>
     containsSubstr line s!"→ v{held}), broadcasting" && !containsSubstr line s!"(v{held} → v{held})"
+
+/-- The operator's log, including the previous container's once the restart
+    count moved past `restarts0` (`kubectl logs` shows the current container
+    only; a process that lost its lease and exited took its log lines with it). -/
+private def logsAcrossRestart (restarts0 : Nat) : IO String := do
+  let label := s!"app={cfg.operatorName}"
+  let cur ← kubectlLogsLabel label cfg.«namespace» 400
+  if ((← operatorRestarts).getD 0) > restarts0 then
+    match ← kubectl ["logs", "-l", label, "-n", cfg.«namespace», "--previous", "--tail=400"] with
+    | .ok prev => return prev ++ "\n" ++ cur
+    | .error _ => return cur
+  else return cur
 
 /-- Run a shell command inside the operator pod. -/
 private def opExec (cmd : String) : IO (Except String String) := do
@@ -341,23 +354,6 @@ private def resumedVersion (log : String) : Option Nat :=
 private def podIps : IO (List (String × String)) := do
   let pods ← getPodNames s!"app=flare,cluster={cfg.name}" cfg.«namespace»
   pods.filterMapM fun p => do return (← getPodIp p cfg.«namespace»).map (p, ·)
-
-/-- Some `retrying an unconfirmed topology send (pending vP; publishing vQ)`
-    line with P ≤ held ≤ Q: a retry whose pending flag was set no later than
-    the withheld pass and whose published map subsumes it. -/
-private def retryCovers (log : String) (held : Nat) : Bool :=
-  (log.splitOn "\n").any fun l =>
-    match (l.splitOn "retrying an unconfirmed topology send (pending v").getLast? with
-    | none => false
-    | some rest =>
-      if !containsSubstr l "retrying an unconfirmed topology send (pending v" then false
-      else
-        let p := (rest.takeWhile Char.isDigit).toNat?
-        let q := ((rest.splitOn "publishing v").getLast?.map (·.takeWhile Char.isDigit)).bind (·.toNat?)
-        match p, q with
-        | some p, some q => p ≤ held && held ≤ q
-        | _, _ => false
-
 
 -- ─── a registration while a pass is sending ───────────────────────────────
 
@@ -691,10 +687,13 @@ def suite : TestSuite := {
             | .error e => ensureBarrierClear; return .fail e
             | .ok held =>
               IO.eprintln s!"# pass held at the pre-send point with version {held}; deleting the lease so the read fails"
+              let restarts0 := (← operatorRestarts).getD 0
               discard <| kubectl ["delete", "lease", leaseName, "-n", cfg.«namespace»]
               releaseAndWait
               IO.sleep 8000
-              let log ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 400
+              -- The process may already have exited (see below): read the
+              -- previous container too, or the fence line is gone with it.
+              let log ← logsAcrossRestart restarts0
               let v1 ← flaredStat survivorIp "node_map_version"
               ensureBarrierClear
               if !containsSubstr log "lease fence: getLease failed" then
@@ -714,37 +713,44 @@ def suite : TestSuite := {
               -- Ready). Asserting the version is unchanged would fail on that
               -- recovery and, worse, contradicts the retry below, which
               -- REQUIRES the version to advance. (v0 = {v0}, v1 = {v1}.)
-              -- RETRY, in this process. A read failure does not cost the
-              -- operator its leadership — it recreates the lease on the next
-              -- tick — so the map it withheld must go out without waiting for
-              -- an unrelated change. Before the retry existed this was
-              -- terminal: the committed version had already advanced, so the
-              -- next pass found nothing to send and the node kept the old map.
-              let delivered ← waitForCondition "the withheld topology is retried by the same process" 180 do
+              -- DELIVERY of the withheld map. The lease stays deleted, and the
+              -- running operator never recreates it: its keeper reports the
+              -- lease lost once no renew has been accepted for a lease
+              -- duration (15 s) and the process exits (LOST LEASE). Which
+              -- happens depends on timing, and both are correct:
+              --  * the process survives: it retries the withheld map itself
+              --    (pending flag), and the retry line must cover held;
+              --  * the process exits: the flag dies with it, and the restarted
+              --    leader publishes under a HIGHER generation (high 32 bits of
+              --    the version), which supersedes what the old generation
+              --    withheld. No retry line can name held then (the first
+              --    version of the new process is its own startup seed): CI
+              --    46829523080 failed on exactly that, pending v12884901888.
+              -- Before the retry existed this was terminal: the committed
+              -- version had already advanced, so the next pass found nothing
+              -- to send and the node kept the old map.
+              let delivered ← waitForCondition "the withheld topology is delivered (retried, or superseded by the restarted leader)" 180 do
                 match ← flaredStat survivorIp "node_map_version" with
                 | some v => return v ≥ held
                 | none => return false
-              let log2 ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 400
+              let log2 ← logsAcrossRestart restarts0
               if !delivered then
                 let vNow ← flaredStat survivorIp "node_map_version"
-                return .fail s!"the withheld topology was never retried: survivor still at {vNow}, expected at least {held}"
-              -- The sending pass must name THIS suppression. The line is
-              -- logged whether or not the version also moved, so what it
-              -- proves is that the flag was set by the withheld pass and
-              -- consumed by the pass that published; it does not isolate
-              -- the flag as the only reason that pass sent (in a live
-              -- cluster the version often moves by itself). Recorded as a
-              -- residual in the register rather than papered over here.
-              -- The pending flag keeps the EARLIEST outstanding version and a
-              -- retry publishes the LATEST committed map (TopologyBroadcast:
-              -- pendingTopologyAfterAttempt). So the retry that covers v{held}
-              -- names some pending vP ≤ held and publishes some vQ ≥ held. P
-              -- is below held when an earlier send was already outstanding:
-              -- CI 36731888436, where this pass was the restarted process's
-              -- first, so its startup seed (v…306) was still pending when the
-              -- fence withheld v…307, and the retry published v…308.
-              if !(retryCovers log2 held) then
-                return .fail s!"the survivor caught up, but no retry line covers the suppressed v{held} (pending ≤ {held} ≤ publishing): the withheld map was not what the retry carried"
+                return .fail s!"the withheld topology was never delivered: survivor still at {vNow}, expected at least {held}"
+              let vFinal ← flaredStat survivorIp "node_map_version"
+              let restarted : Bool := decide (((← operatorRestarts).getD 0) > restarts0)
+              IO.eprintln s!"# withheld v{held} delivered: survivor at {vFinal}; operator {if restarted then "restarted (new leadership generation supersedes)" else "survived (same-process retry)"}"
+              -- Same process: the pending flag keeps the EARLIEST outstanding
+              -- version and a retry publishes the LATEST committed map
+              -- (TopologyBroadcast: pendingTopologyAfterAttempt), so the retry
+              -- that covers v{held} names some pending vP ≤ held and publishes
+              -- some vQ ≥ held (CI 36731888436: the pass was the restarted
+              -- process's first, its startup seed v…306 still pending when the
+              -- fence withheld v…307, and the retry published v…308).
+              -- Restarted: only a strictly higher generation is accepted as
+              -- superseding (WithheldRetry).
+              if !(FlareOperator.E2E.WithheldRetry.withheldDelivered restarted log2 held vFinal) then
+                return .fail s!"the survivor caught up (at {vFinal}), but the withheld v{held} is neither covered by a retry line (pending ≤ {held} ≤ publishing) nor superseded by a restarted leader's higher generation (restarted={restarted})"
               let back ← waitForCondition "topology re-applied after the lease is recreated" 240 do
                 return (← topologyApplied).toOption.isSome
               if !back then

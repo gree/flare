@@ -342,6 +342,17 @@ private def podIps : IO (List (String × String)) := do
   let pods ← getPodNames s!"app=flare,cluster={cfg.name}" cfg.«namespace»
   pods.filterMapM fun p => do return (← getPodIp p cfg.«namespace»).map (p, ·)
 
+/-- The operator log lines that decide whether a withheld map was retried
+    (fences, retry, send, skip, unconfirmed delivery), last `n`, for a failure
+    reason: a retry check that fails must say what the log did show. -/
+private def retryDiag (log : String) (n : Nat := 12) : String :=
+  let keys := ["retrying an unconfirmed topology send", "LEASE FENCE", "lease fence", "PERSIST FENCE",
+    "topology changed (", "SKIPPED", "delivery unconfirmed"]
+  let ls := (log.splitOn "\n").filter fun l => keys.any (containsSubstr l ·)
+  let tail := ls.drop (ls.length - n)
+  if tail.isEmpty then "no fence/retry/send line in the operator log tail"
+  else " | ".intercalate (tail.map (·.trim))
+
 /-- Some `retrying an unconfirmed topology send (pending vP; publishing vQ)`
     line with P ≤ held ≤ Q: a retry whose pending flag was set no later than
     the withheld pass and whose published map subsumes it. -/
@@ -749,7 +760,7 @@ def suite : TestSuite := {
               -- first, so its startup seed (v…306) was still pending when the
               -- fence withheld v…307, and the retry published v…308.
               if !(retryCovers log2 held) then
-                return .fail s!"the survivor caught up, but no retry line covers the suppressed v{held} (pending ≤ {held} ≤ publishing): the withheld map was not what the retry carried"
+                return .fail s!"the survivor caught up, but no retry line covers the suppressed v{held} (pending ≤ {held} ≤ publishing): the withheld map was not what the retry carried; operator log lines: {retryDiag log2}"
               let back ← waitForCondition "topology re-applied after the lease is recreated" 240 do
                 return (← topologyApplied).toOption.isSome
               if !back then

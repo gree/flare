@@ -222,6 +222,25 @@ private def master : IO (Option (String × String)) := do
     | some ip => return some (pod, ip)
     | none => return none
 
+/-- The master, waited for: during a handover the map has no master for a few seconds. -/
+private def waitMaster (timeoutSec : Nat := 180) : IO (Option (String × String)) := do
+  discard <| waitForCondition "a master in the operator's map" timeoutSec do
+    return (← master).isSome
+  master
+
+/-- Delete a pod gracefully and wait until it was replaced (another UID) and a master is seated. -/
+private def deleteAndReplace (pod : String) : IO (Option (String × String)) := do
+  let uid0 := match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
+    | .ok u => u.trim
+    | .error _ => ""
+  discard <| kubectl ["delete", "pod", pod, "-n", ns, "--wait=false"]
+  discard <| waitForCondition s!"{pod} replaced" 300 do
+    match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
+    | .ok u => return u.trim != "" && u.trim != uid0
+    | .error _ => return false
+  discard <| waitClusterSettled cfg
+  waitMaster
+
 /-- (replica pod, replica ip): the cluster's other node. -/
 private def replica (masterPod : String) : IO (Option (String × String)) := do
   let pod := if masterPod == s!"{cfg.name}-nodes-0" then s!"{cfg.name}-nodes-1" else s!"{cfg.name}-nodes-0"
@@ -503,10 +522,9 @@ private def t6 : IO TestResult := do
     | none => return false
   if !grew then return .fail s!"the contact age of the stopped standby {aIp} did not grow in /metrics"
   c.event s!"stopped {aIp}: age grows, ever_contacted 1; never-contacted {bIp}: ever_contacted 0, age {(efMetric m0 "last_contact_age_seconds" bIp).getD 0}"
-  -- the master's flared restarts (its pod is recreated); the standby is still held
-  discard <| kubectl ["delete", "pod", mPod, "-n", ns, "--wait=false"]
-  discard <| waitClusterSettled cfg
-  let some (_, mIp2) ← master | return .fail (notSetUp "no master after the restart")
+  -- the master's pod is recreated (with the drain window the replica takes over by a handover);
+  -- the standby is still held. Whichever node is master afterwards started its term just now.
+  let some (_, mIp2) ← deleteAndReplace mPod | return .fail (notSetUp "no master after the restart")
   let seen ← waitForCondition "the restarted master exports both configured peers as never contacted" 180 do
     match ← metricsOf mIp2 with
     | some m =>
@@ -539,7 +557,7 @@ private def nodeGauge (m name : String) : Option Nat :=
 
 /-- T7: a replica exports no per-peer series; the master does. -/
 private def t7 : IO TestResult := do
-  let some (mPod, mIp) ← master | return .fail (notSetUp "no master in the operator's map")
+  let some (mPod, mIp) ← waitMaster | return .fail (notSetUp "no master in the operator's map")
   let some (rPod, rIp) ← replica mPod | return .fail (notSetUp "no replica pod")
   let some mm ← metricsOf mIp | return .fail (unobservable "the master's /metrics could not be read")
   let some rm ← metricsOf rIp | return .fail (unobservable "the replica's /metrics could not be read")
@@ -556,7 +574,7 @@ private def t7 : IO TestResult := do
 /-- T8: after a master switch the new master counts from its promotion, the old one exports nothing. -/
 private def t8 : IO TestResult := do
   let c := ctx "t8-master-switch"
-  let some (m1Pod, m1Ip) ← master | return .fail (notSetUp "no master in the operator's map")
+  let some (m1Pod, m1Ip) ← waitMaster | return .fail (notSetUp "no master in the operator's map")
   -- T6 restarted the master, so the replica re-seeds from it first; until it follows again it is
   -- not a promotable successor and deleting the master only brings the same pod back as master
   let some (_, rIp) ← replica m1Pod | return .fail (notSetUp "no replica pod")

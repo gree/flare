@@ -707,6 +707,56 @@ inline int validate_config(const config& c, std::string& err) {
 }
 // }}}
 
+// {{{ restore (docs/WAL_STANDBY_FOLLOW.md, "Restore from the standby")
+/**
+ *	`flared --wal-standby-restore` pushes each partition's copy into a NEW
+ *	cluster whose partition count is the number of partitions in the
+ *	configuration, so the partitions must be exactly 0..n-1 (a pushed partition
+ *	N lands on the new cluster's partition N; a gap or a partition outside the
+ *	range cannot line up).
+ */
+inline int validate_restore_partitions(const config& c, std::string& err) {
+	const size_t n = c.partitions.size();
+	std::vector<bool> seen(n, false);
+	char num[32];
+	for (size_t i = 0; i < n; i++) {
+		const int p = c.partitions[i].partition;
+		if (p < 0 || static_cast<size_t>(p) >= n) {
+			snprintf(num, sizeof(num), "%lu", (unsigned long)(n - 1));
+			err = std::string("the partitions must be exactly 0..") + num
+				+ " (the new cluster's partition count is the number of [partition N] sections)";
+			return -1;
+		}
+		seen[p] = true;
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (!seen[i]) {
+			snprintf(num, sizeof(num), "%lu", (unsigned long)i);
+			err = std::string("partition ") + num + " is missing";
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/**
+ *	May this copy be pushed as the restore source? Only a copy the follower had
+ *	PROVEN (`following`, identity and cursor as recorded) and that no swap was
+ *	left half-done in. A copy that is mid-snapshot (`seeding`), unrecorded or
+ *	changed under its record holds nothing a restore may rely on.
+ */
+inline verdict check_restore(const local_view& l, bool swap_sentinel_present) {
+	if (swap_sentinel_present) {
+		return verdict(act_reseed, "interrupted_swap");
+	}
+	const verdict v = check_local(l);
+	if (v.act != act_follow) {
+		return v;
+	}
+	return verdict(act_follow, "restorable");
+}
+// }}}
+
 // {{{ status line
 struct partition_status {
 	int			partition;

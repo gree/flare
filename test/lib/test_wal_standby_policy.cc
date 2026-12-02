@@ -580,4 +580,53 @@ namespace test_wal_standby_policy {
 		cut_assert_null(strchr(line.c_str(), '\n'));
 	}
 	// }}}
+
+	// {{{ restore
+	config restore_cfg(const string& text) {
+		config c;
+		string err;
+		cut_assert_equal_int(0, parse_config(text, c, err));
+		return c;
+	}
+
+	void test_restore_partitions_must_be_0_to_n_minus_1() {
+		string err;
+		config ok = restore_cfg("discovery = h:1\n[partition 1]\ndata_dir = /b\n[partition 0]\ndata_dir = /a\n");
+		cut_assert_equal_int(0, validate_restore_partitions(ok, err));
+		config gap = restore_cfg("discovery = h:1\n[partition 0]\ndata_dir = /a\n[partition 2]\ndata_dir = /c\n");
+		cut_assert_equal_int(-1, validate_restore_partitions(gap, err));
+		cut_assert_not_null(strstr(err.c_str(), "0..1"));
+		config from1 = restore_cfg("discovery = h:1\n[partition 1]\ndata_dir = /a\n");
+		cut_assert_equal_int(-1, validate_restore_partitions(from1, err));
+	}
+
+	void test_restore_accepts_only_a_proven_copy() {
+		expect(act_follow, "restorable", check_restore(proven(), false));
+	}
+
+	void test_restore_refuses_an_interrupted_swap_first() {
+		expect(act_reseed, "interrupted_swap", check_restore(proven(), true));
+	}
+
+	void test_restore_refuses_a_copy_that_was_mid_snapshot_or_unrecorded() {
+		local_view l = proven();
+		l.state.phase = state_record::phase_seeding;
+		expect(act_reseed, "interrupted_snapshot", check_restore(l, false));
+		l = proven();
+		l.state = state_record();
+		expect(act_reseed, "no_state", check_restore(l, false));
+	}
+
+	void test_restore_refuses_a_copy_changed_under_its_record() {
+		local_view l = proven();
+		l.master_id = "M2";
+		expect(act_reseed, "local_master_id_changed", check_restore(l, false));
+		l = proven();
+		l.incarnation = "OTHER";
+		expect(act_reseed, "local_copy_replaced", check_restore(l, false));
+		l = proven();
+		l.cursor = 0;
+		expect(act_reseed, "local_identity_missing", check_restore(l, false));
+	}
+	// }}}
 }

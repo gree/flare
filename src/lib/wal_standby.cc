@@ -24,6 +24,7 @@
 #include "copy_switch_fs.h"
 #include "logger.h"
 #include "op_repl_snapshot.h"
+#include "op_repl_snapshot_push.h"
 #include "op_repl_sync_wal.h"
 #include "stats.h"
 #include "storage_rocksdb.h"
@@ -794,6 +795,159 @@ int main_standby(const char* config_path, volatile sig_atomic_t* stop) {
 	}
 	standby s(c);
 	return s.run(stop);
+}
+// }}}
+
+// {{{ restore: push the standby's copies into a new cluster
+namespace {
+
+// the durable record of a data directory; false = absent or not trustworthy
+bool read_state_file(const std::string& data_dir, state_record& out) {
+	std::ifstream f((data_dir + "/" + kStateFileName).c_str());
+	if (!f) {
+		return false;
+	}
+	std::stringstream ss;
+	ss << f.rdbuf();
+	state_record r;
+	if (parse_state(ss.str(), r) < 0) {
+		return false;
+	}
+	out = r;
+	return true;
+}
+
+}	// namespace
+
+int main_restore(const char* config_path, const char* destination, int only_partition) {
+	if (config_path == NULL || *config_path == '\0' || destination == NULL || *destination == '\0') {
+		fprintf(stderr, "usage: flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]\n");
+		return restore_exit_usage;
+	}
+	std::ifstream f(config_path);
+	if (!f) {
+		fprintf(stderr, "wal-standby-restore: cannot read %s\n", config_path);
+		return restore_exit_usage;
+	}
+	std::stringstream ss;
+	ss << f.rdbuf();
+	config c;
+	std::string err;
+	if (parse_config(ss.str(), c, err) < 0 || validate_config(c, err) < 0 || validate_restore_partitions(c, err) < 0) {
+		fprintf(stderr, "wal-standby-restore: %s: %s\n", config_path, err.c_str());
+		return restore_exit_usage;
+	}
+	std::string dhost;
+	int dport = 0;
+	if (!split_host_port(destination, dhost, dport)) {
+		fprintf(stderr, "wal-standby-restore: destination %s is not host:port\n", destination);
+		return restore_exit_usage;
+	}
+	const int partition_size = static_cast<int>(c.partitions.size());
+	if (only_partition >= partition_size) {
+		fprintf(stderr, "wal-standby-restore: partition %d is not in the configuration\n", only_partition);
+		return restore_exit_usage;
+	}
+
+	// Phase 1: every selected copy is checked BEFORE anything is pushed (a
+	// restore that stops half-way leaves a destination that is no longer empty).
+	std::vector<const partition_config*> todo;
+	for (size_t i = 0; i < c.partitions.size(); i++) {
+		const partition_config& p = c.partitions[i];
+		if (only_partition >= 0 && p.partition != only_partition) {
+			continue;
+		}
+		state_record st;
+		if (!read_state_file(p.data_dir, st) || st.partition != p.partition) {
+			fprintf(stderr, "wal-standby-restore: partition %d: %s/%s is absent or not trustworthy: the copy was never proven\n",
+				p.partition, p.data_dir.c_str(), kStateFileName);
+			return restore_exit_refused;
+		}
+		// The swap sentinel is looked at BEFORE the database is opened: opening a
+		// directory that has one DISCARDS it.
+		struct stat sb;
+		const bool sentinel = stat((p.data_dir + "/.flare_restore_pending").c_str(), &sb) == 0;
+		if (sentinel) {
+			fprintf(stderr, "wal-standby-restore: partition %d: an interrupted snapshot swap is in %s: the copy is not restorable (start the follower to re-seed it)\n",
+				p.partition, p.data_dir.c_str());
+			return restore_exit_refused;
+		}
+		todo.push_back(&p);
+	}
+
+	// Phase 2: open, judge against the record, push, one partition at a time.
+	int rc = restore_exit_ok;
+	for (size_t i = 0; i < todo.size(); i++) {
+		const partition_config& p = *todo[i];
+		state_record st;
+		read_state_file(p.data_dir, st);
+		storage_rocksdb* rdb = new storage_rocksdb(p.data_dir, 32, 1024, c.block_cache_mb, c.write_buffer_mb, 2,
+			3600, 1024, c.sync_writes);
+		if (rdb->open() < 0) {
+			fprintf(stderr, "wal-standby-restore: partition %d: cannot open the database in %s (is the follower still running? stop it first)\n",
+				p.partition, p.data_dir.c_str());
+			delete rdb;
+			return restore_exit_fatal;
+		}
+		local_view l;
+		l.state = st;
+		l.epoch = rdb->get_source_epoch();
+		l.master_id = rdb->get_master_id();
+		l.incarnation = rdb->get_incarnation();
+		l.cursor = rdb->get_repl_last_lsn();
+		const verdict v = check_restore(l, false);
+		if (v.act != act_follow) {
+			fprintf(stderr, "wal-standby-restore: partition %d: the copy is not restorable: %s\n", p.partition, v.reason.c_str());
+			delete rdb;
+			return restore_exit_refused;
+		}
+		if (c.snapshot_bwlimit_kbps > 0) {
+			rdb->set_snapshot_bwlimit(c.snapshot_bwlimit_kbps);
+		}
+		std::string host = dhost;
+		int port = dport;
+		bool pushed = false;
+		std::string how = "no_attempt";
+		for (int hops = 0; hops < 3 && !pushed; hops++) {
+			// a fresh connection per attempt: a REDIRECT names another peer
+			shared_connection conn = bounded_connection(host, port, c.connect_timeout_ms, c.read_timeout_ms * 10);
+			if (conn->open() < 0) {
+				how = "cannot_connect:" + host + ":" + boost::lexical_cast<std::string>(port);
+				break;
+			}
+			op_repl_snapshot_push* sp = new op_repl_snapshot_push(conn, NULL, rdb);
+			const int r = sp->run_client(p.partition, partition_size);
+			const op_repl_snapshot_push::client_result cr = sp->get_client_result();
+			const std::string rh = sp->get_redirect_host();
+			const int rp = sp->get_redirect_port();
+			delete sp;
+			if (r == 0) {
+				pushed = true;
+				how = "pushed";
+			} else if (cr == op_repl_snapshot_push::client_result_redirect && rp > 0) {
+				host = rh;
+				port = rp;
+				how = "redirect_loop";
+			} else if (cr == op_repl_snapshot_push::client_result_declined) {
+				how = "declined";
+				break;
+			} else {
+				how = "transfer_failed";
+				break;
+			}
+		}
+		// one line per partition on stdout: what was pushed and what the copy's position was
+		printf("restore partition=%d result=%s cursor=%llu epoch=%s master_id=%s destination=%s:%d\n",
+			p.partition, pushed ? "pushed" : how.c_str(), (unsigned long long)l.cursor,
+			detail::token(l.epoch).c_str(), detail::token(l.master_id).c_str(), host.c_str(), port);
+		fflush(stdout);
+		delete rdb;
+		if (!pushed) {
+			rc = restore_exit_push_failed;
+			break;
+		}
+	}
+	return rc;
 }
 // }}}
 

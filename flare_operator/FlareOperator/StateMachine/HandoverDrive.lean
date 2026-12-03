@@ -224,6 +224,37 @@ def safeArg (s : String) : Bool :=
 def promotePrepareCmd (hid : String) (partition : Nat) (successor : String) (deadlineMs : Nat) : String :=
   s!"history promote_prepare {hid} {partition} {successor} {deadlineMs}"
 
+/-- F1 (docs/design-wal-standby-chain.md §6): what the operator read of the
+    old master after V1 (the fence): its last sequence L, its process (boot
+    id), its physical copy (incarnation) and lineage (master_id). -/
+structure FenceReading where
+  lastLsn : Nat
+  boot : Nat
+  incarnation : String
+  masterId : String
+  deriving BEq, Repr
+
+/-- The old master is fenced at L only when two readings agree on every
+    field: nothing was written, restarted or replaced between them. A missing
+    reading never fences. -/
+def fenceStable (a b : Option FenceReading) : Option FenceReading :=
+  match a, b with
+  | some x, some y => if x == y then some x else none
+  | _, _ => none
+
+/-- `promote_prepare` with the old master's fence evidence (all or nothing:
+    L, the old master's master_id and incarnation, the lease's generation).
+    `none` when anything is missing, unsafe to send, or the lease generation is
+    0: the successor is then prepared without it (the replicas still
+    continue; an external follower rebuilds). -/
+def promotePrepareCmdFenced (hid : String) (partition : Nat) (successor : String) (deadlineMs : Nat)
+    (fence : Option FenceReading) (leaderEpoch : Nat) : Option String :=
+  match fence with
+  | some f =>
+    if f.lastLsn == 0 || leaderEpoch == 0 || !safeArg f.masterId || !safeArg f.incarnation then none
+    else some s!"{promotePrepareCmd hid partition successor deadlineMs} {f.lastLsn} {f.masterId} {f.incarnation} {leaderEpoch}"
+  | none => none
+
 def prepareCmd (hid : String) (partition : Nat) (successor fromEpoch toEpoch : String) (seq : Nat)
     (masterId : String) (deadlineMs : Nat) (incarnation : String) : String :=
   s!"history prepare {hid} {partition} {successor} {fromEpoch} {toEpoch} {seq} {masterId} {deadlineMs} {incarnation}"

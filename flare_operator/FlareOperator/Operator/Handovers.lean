@@ -217,7 +217,7 @@ def discardHistory (ns hid : String) (keys : List String) : IO Unit := do
     here changes any active state, and no orphan_purge is ever sent. -/
 def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Entry)
     (pods : List Bridge.PodInfo) (repairDests : List String) (now deadlineMono : Nat)
-    (lease : IO Bool) : IO (Option Handover.Entry) := do
+    (lease : IO Bool) (leaseName identity : String) : IO (Option Handover.Entry) := do
   let hid := HistoryContinuation.handoverId e.partition e.attempt e.demotedMs
   let tag := s!"HISTORY CONTINUATION p{e.partition} {hid}"
   let fallback : String → List String → IO (Option Handover.Entry) := fun why discard => do
@@ -293,11 +293,34 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     IO.eprintln s!"[flare-operator] {tag}: the lease was not confirmed; nothing is prepared this tick"
     return none
   let deadline := HandoverDrive.wallDeadline (← Bridge.wallMs) now deadlineMono
-  let prOpt ← podCmdOf e.successor ns (HandoverDrive.promotePrepareCmd hid e.partition e.successor deadline)
+  -- F1 (design-wal-standby-chain §6): the fence evidence for an external
+  -- follower. The old master was demoted at V1, so its last sequence L, boot,
+  -- incarnation and master_id must read the same before and after the
+  -- replicas' barrier (and again after the successor's prepare, below).
+  let fenceOf := fun (o : Option String) =>
+    match o.bind (statNat · "rocksdb_latest_sequence_number"), o.bind (statNat · "reconstruction_boot_id"),
+          o.bind (statStr · "rocksdb_incarnation"), o.bind (statStr · "rocksdb_master_id") with
+    | some l, some b, some i, some m => some ({ lastLsn := l, boot := b, incarnation := i, masterId := m } : HandoverDrive.FenceReading)
+    | _, _, _, _ => none
+  let fence := HandoverDrive.fenceStable (fenceOf oBefore) (fenceOf oAfter)
+  -- the lease's generation (transitions) of the operator driving this handover
+  let leaderEpoch ← match ← Bridge.getLease leaseName ns with
+    | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
+    | .error _ => pure 0
+  let cmd := match HandoverDrive.promotePrepareCmdFenced hid e.partition e.successor deadline fence leaderEpoch with
+    | some c => c
+    | none => HandoverDrive.promotePrepareCmd hid e.partition e.successor deadline
+  let prOpt ← podCmdOf e.successor ns cmd
   let some pr := prOpt
     | IO.eprintln s!"[flare-operator] {tag}: the successor's promote_prepare reply was unreadable; asked again" *> pure none
   let some (toEpoch, seq, masterId) := HandoverDrive.parsePromote pr
     | fallback s!"the successor refused promote_prepare ({(HandoverDrive.historyResult pr).getD "no result"})" [e.successor]
+  -- the old master must not have moved since the fence (a prepare that
+  -- carried evidence is thrown away; the replicas rebuild as before)
+  if fence.isSome then
+    let oAfter2 ← podCmdOf e.oldMaster ns "stats"
+    if HandoverDrive.fenceStable fence (fenceOf oAfter2) == none then
+      return (← fallback "the old master moved after the successor's prepare (L, boot or identity changed)" [e.successor])
   let mut prepared : List (String × String) := []
   for k in ok do
     let some ob := obsList.find? (·.key == k) | continue
@@ -705,7 +728,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           e1 := e
           act := .none
         else
-          match ← continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew with
+          match ← continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew leaseName identity with
           | some e' =>
             e1 := e'
             act := .none

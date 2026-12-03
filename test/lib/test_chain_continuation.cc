@@ -106,15 +106,18 @@ namespace test_chain_continuation {
 		expect(chain_wait, reason_unobservable, decide_chain(follower(), m, evidence(), next(501)));
 	}
 
-	void test_same_epoch_other_copy_reseeds() {
+	// the successor before its continuation commit (still the old epoch, its own
+	// copy) or a replaced copy: never applied, waited for (the bounded wait is
+	// judge_identity's), never continued
+	void test_same_epoch_other_copy_waits() {
 		chain_master_view m = successor();
 		m.epoch = "E";
 		m.incarnation = "I9";
 		m.master_id = "M1";
-		expect(chain_reseed, reason_same_epoch_other_copy, decide_chain(follower(), m, evidence(), next(501)));
+		expect(chain_wait, reason_same_epoch_other_copy, decide_chain(follower(), m, evidence(), next(501)));
 		m.incarnation = "I1";
 		m.master_id = "M9";
-		expect(chain_reseed, reason_same_epoch_other_copy, decide_chain(follower(), m, evidence(), next(501)));
+		expect(chain_wait, reason_same_epoch_other_copy, decide_chain(follower(), m, evidence(), next(501)));
 	}
 
 	// an unplanned failover / crash / rebuild / reseed mints an epoch with
@@ -230,8 +233,10 @@ namespace test_chain_continuation {
 					continued++;
 				}
 				if (same_epoch && complete) {
-					// the same epoch under another copy (the successor's incarnation) is a replaced copy
-					cut_assert_equal_int(chain_reseed, r.decision);
+					// the same epoch under another copy (the successor's incarnation): a successor
+					// before its continuation commit or a replaced copy — waited for, never applied
+					cut_assert_equal_int(chain_wait, r.decision);
+					cut_assert_equal_int(reason_same_epoch_other_copy, r.reason);
 				}
 				if (!complete) {
 					cut_assert_equal_int(chain_wait, r.decision);

@@ -39,7 +39,7 @@
 |---|---|---|---|
 | 1 | follower の epoch / incarnation / master_id のどれかが空 | 取り直し | follower_identity |
 | 2 | master の identity を完全に読めていない | 待つ（コピーは残す） | unobservable |
-| 3 | epoch 同じ、incarnation か master_id が違う（コピー交換・別の lineage） | 取り直し | same_epoch_other_copy |
+| 3 | epoch 同じ、incarnation か master_id が違う（継続 commit 前の後継、コピー交換・別の lineage） | 待つ（上限を超えたら取り直し） | same_epoch_other_copy |
 | 4 | identity 同じ、cursor が purged / ahead | 取り直し | cursor_unservable |
 | 5 | identity 同じ、cursor ok | 同じ chain を続ける | same_identity |
 | 6 | epoch が変わった、記録なし、reason が `continued` | 取り直し（証拠不足） | no_evidence |
@@ -58,6 +58,8 @@
 | 19 | 上のすべてを満たす | 後継の S から続ける | continued |
 
 「待つ」は上限付きの再試行にする（上限はふるまいを持つ F2 が決める）。上限を超えたら取り直し。
+
+行 3 を待つにする理由: 計画的な handover では、operator は後継を master にした map（V2）を準備済みの replica に先に送り、後継はその後に継続の epoch を commit する。その間に V2 を適用済みの Pod から master を聞いた follower（再起動直後の discovery など）は、まだ旧 epoch のままの後継に、後継自身のコピーの識別で答えられる。ここで取り直すと、継続できたはずの follower が snapshot を取り直す（E2E wal-standby-follow T8 で観測）。待つ間は何も当てないので fail closed は変わらない。後継が commit すれば epoch が変わり、行 6 以降で判定される。本当にコピーが入れ替わった source はそのまま同じに読めるので、上限で取り直しになる。
 
 試験（cutter）: 各行を 1 つずつ確かめる試験と、12 個の入力ビットの全組合せ（約 4 千通り）を、契約の条件の積との一致で確かめる試験。後者は「継続するのは全条件が揃う 1 通りだけ」「identity が完全に読めないときは必ず待つ」を含む。
 

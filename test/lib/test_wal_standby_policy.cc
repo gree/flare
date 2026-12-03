@@ -313,9 +313,16 @@ namespace test_wal_standby_policy {
 		expect(act_reseed, "not_continued", judge_identity(proven(), view("E2", "SRC2", "M2", "failover"), none, 1, 3));
 		expect(act_reseed, "not_continued", judge_identity(proven(), view("E2", "SRC2", "M2", "rebuild"), none, 1, 3));
 		expect(act_reseed, "not_continued", judge_identity(proven(), view("E2", "SRC2", "M2", ""), none, 1, 3));
-		// the same epoch, another copy or lineage
-		expect(act_reseed, "same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC9", "M1"), none, 1, 3));
-		expect(act_reseed, "same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC1", "M9"), none, 1, 3));
+	}
+
+	void test_identity_same_epoch_other_copy_waits_then_reseeds() {
+		no_evidence_source none;
+		// the same epoch, another copy or lineage: the successor before its continuation
+		// commit is read so; asked again (nothing applied) up to the limit, then a re-seed
+		expect(act_retry, "same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC9", "M1"), none, 1, 3));
+		expect(act_retry, "same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC1", "M9"), none, 2, 3));
+		expect(act_reseed, "wait_limit:same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC9", "M1"), none, 3, 3));
+		expect(act_reseed, "wait_limit:same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC1", "M9"), none, 3, 3));
 	}
 
 	void test_identity_that_reads_the_same_is_not_provable() {

@@ -99,7 +99,7 @@ enum chain_reason {
 	reason_unobservable,			// the master's identity was not read completely
 	reason_follower_identity,		// the follower has no complete identity to compare
 	reason_cursor_unservable,		// lsn_purged / lsn_ahead
-	reason_same_epoch_other_copy,	// same epoch, other incarnation or master_id: the copy was replaced
+	reason_same_epoch_other_copy,	// same epoch, other incarnation or master_id: a successor before its continuation commit, or a replaced copy (wait, bounded)
 	reason_no_evidence,				// the identity changed and no continuation record was read
 	reason_not_continued,			// the epoch changed for another reason (failover, new, bulk, seed, rebuild)
 	reason_not_durable,
@@ -153,7 +153,12 @@ inline const char* chain_reason_name(chain_reason r) {
  *	 2. The master's identity was not read completely          -> wait
  *	 3. Identity (epoch, incarnation, master_id) is unchanged  -> same chain,
  *	    unless the cursor was purged / is ahead                -> reseed
- *	 4. Same epoch but another incarnation or master_id        -> reseed
+ *	 4. Same epoch but another incarnation or master_id        -> wait
+ *	    (bounded, then reseed): during a planned handover a pod that already
+ *	    applied the promote map names the successor as master before the
+ *	    successor commits its continued epoch; until it does, the successor
+ *	    still reads the old epoch under its own copy's identity. A copy that
+ *	    was really replaced keeps reading so and is re-seeded at the limit.
  *	 5. The epoch changed: continue only through the record
  *	    (present, durable, completed, reason "continued", bound to this
  *	    follower's chain and to this very master, old last LSN known and equal
@@ -171,7 +176,7 @@ inline chain_result decide_chain(const chain_follower& f, const chain_master_vie
 	}
 	if (m.epoch == f.epoch) {
 		if (m.incarnation != f.incarnation || m.master_id != f.master_id) {
-			return chain_result(chain_reseed, reason_same_epoch_other_copy);
+			return chain_result(chain_wait, reason_same_epoch_other_copy);
 		}
 		if (f.cursor != chain_follower::cursor_ok) {
 			return chain_result(chain_reseed, reason_cursor_unservable);

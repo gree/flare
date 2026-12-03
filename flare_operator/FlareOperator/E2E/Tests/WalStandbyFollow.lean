@@ -214,6 +214,16 @@ private def stopStandby : IO Bool := do
 private def startStandby : IO Unit :=
   discard <| sx "rm -f /data/pause"
 
+/-- How many lines of the container's log (every restart of the follower) contain `s`. -/
+private def loggedCount (s : String) : IO Nat := do
+  return (((← kubectlLogs standbyPod ns 100000).splitOn "\n").filter (containsSubstr · s)).length
+
+/-- Switches applied, over every restart of the follower process. -/
+private def continuesLogged : IO Nat := loggedCount "the chain CONTINUES"
+
+/-- Fail-closed decisions, over every restart of the follower process. -/
+private def failclosedLogged : IO Nat := loggedCount "FAIL CLOSED"
+
 /-- A crash: SIGKILL, no clean stop. The pod's script starts it again. -/
 private def killStandby : IO Unit :=
   discard <| sx "kill -9 $(cat /data/pid) 2>/dev/null; true"
@@ -591,8 +601,12 @@ private def t8 : IO TestResult := do
   let c := ctx "t8-restart-around-switch"
   if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
   let some seed0 ← seedCount | return .fail "no durable record"
-  let cont0 := (← statusNat "continued_count").getD 0
-  let fc0 := (← statusNat "failclosed_count").getD 0
+  let some epoch0 ← stateField "epoch" | return .fail "no durable epoch"
+  -- the counters in the status line live in the follower's memory and start
+  -- at 0 after each kill: the durable state and the container's log (which
+  -- keeps every restart's lines) are the evidence here
+  let cont0 ← continuesLogged
+  let fc0 ← failclosedLogged
   let some (m0, _) ← master | return .fail (notSetUp "no master in the operator's map")
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
@@ -611,15 +625,15 @@ private def t8 : IO TestResult := do
   let acked := ackedOf res
   if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
   let continued ← waitForCondition "the standby continued on the new master" 300 do
-    return (← following) && (← statusNat "continued_count").getD 0 > cont0 && (← statusField "phase") == some "following"
+    return (← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following"
   if !continued then
-    return .fail s!"the standby did not continue after the restarts (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
+    return .fail s!"the standby did not continue after the restarts (seed_count {seed0} -> {(← seedCount)}, epoch {epoch0} -> {(← stateField "epoch")}, FAIL CLOSED lines {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
   if (← seedCount) != some seed0 then
-    return .fail s!"a restart around a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (reason {(← statusField "failclosed_reason").getD "-"})"
-  if (← statusNat "continued_count") != some (cont0 + 1) then
-    return .fail s!"the switch was applied {(← statusNat "continued_count")} (expected exactly {cont0 + 1}: never twice)"
-  if (← statusNat "failclosed_count").getD 0 != fc0 then
-    return .fail s!"the restarted follower failed closed (reason {(← statusField "failclosed_reason").getD "-"})"
+    return .fail s!"a restart around a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (FAIL CLOSED lines {fc0} -> {(← failclosedLogged)})"
+  if (← continuesLogged) != cont0 + 1 then
+    return .fail s!"the switch was applied {(← continuesLogged) - cont0} time(s) (expected exactly once: never twice)"
+  if (← failclosedLogged) != fc0 then
+    return .fail s!"the restarted follower failed closed ({(← failclosedLogged) - fc0} FAIL CLOSED line(s))"
   match ← verifyEqual c acked with
   | some why => return .fail why
   | none => return .pass
@@ -639,7 +653,12 @@ def suite : TestSuite := {
     dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
     IO.eprintln s!"# standby status: {(← status).getD "none"}"
     IO.eprintln s!"# standby state: {(← sx "cat /data/p0/STANDBY_STATE 2>&1; echo; cat /data/exits 2>&1").toOption.getD ""}"
-    IO.eprintln s!"# standby log: {(← kubectlLogs standbyPod ns 200)}"
+    -- the periodic status line floods the tail; the decisions (FAIL CLOSED,
+    -- CONTINUES, re-seed, restarts) are the other lines
+    let full ← kubectlLogs standbyPod ns 20000
+    let decisions := (full.splitOn "\n").filter (fun l => (l.splitOn "-run] standby partition=").length ≤ 1)
+    IO.eprintln s!"# standby log (without the periodic status line, last 150): {"\n".intercalate (decisions.drop (decisions.length - 150))}"
+    IO.eprintln s!"# standby log (tail 40): {(← kubectlLogs standbyPod ns 40)}"
   teardown := do
     discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
     cleanupCluster cfg

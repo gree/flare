@@ -88,10 +88,11 @@ RUN cd /build/flare \
     && strip -o /out/flared src/flared/flared
 
 # The binary must need nothing but glibc (libc, libm, libpthread, libdl,
-# librt, the loader): fail the build loudly otherwise.
+# librt, the loader): fail the build loudly otherwise. (--version prints the
+# version and exits non-zero, as --help does: the output is what is checked.)
 RUN ldd /out/flared \
     && ! ldd /out/flared | grep -vE '^\s*(linux-vdso\.so|/lib64/ld-linux-x86-64\.so|lib(c|m|pthread|dl|rt)\.so\.[0-9]+ )' \
-    && /out/flared --version
+    && { /out/flared --version || true; } | grep -q '^flare '
 
 FROM scratch AS binary
 COPY --from=builder /out/flared /flared

@@ -295,8 +295,11 @@ namespace test_wal_standby_policy {
 			ev.incarnation = m.incarnation;
 			ev.seq = 500;
 			ev.has_old_last_lsn = true;
-			ev.old_last_lsn = f.applied_lsn;
+			// the old master's last LSN is the record's, not the follower's
+			// position: proven() is at it (1500)
+			ev.old_last_lsn = 1500;
 			ev.successor_caught_up = true;
+			ev.partition_ok = true;
 			nb.known = true;
 			nb.base = 501;
 			return true;

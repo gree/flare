@@ -72,9 +72,9 @@ struct chain_evidence {
 	bool		has_old_last_lsn;
 	uint64_t	old_last_lsn;		// the old master's last LSN at the barrier (in E's sequence space)
 	bool		successor_caught_up;	// the successor held everything up to old_last_lsn when it committed
-	bool		partition_ok;		// the record's hid names this follower's partition (another partition's record is never used)
+	bool		partition_ok;		// the record's hid names this follower's partition (another partition's record is never used; false unless set)
 	chain_evidence(): present(false), durable(false), completed(false), seq(0),
-		has_old_last_lsn(false), old_last_lsn(0), successor_caught_up(false), partition_ok(true) {}
+		has_old_last_lsn(false), old_last_lsn(0), successor_caught_up(false), partition_ok(false) {}
 };
 
 /**
@@ -192,7 +192,7 @@ inline chain_result decide_chain(const chain_follower& f, const chain_master_vie
 	if (!ev.completed) {
 		return chain_result(chain_reseed, reason_not_completed);
 	}
-	if (ev.from_epoch.empty() || ev.to_epoch.empty() || ev.left_master_id.empty() || ev.left_incarnation.empty()
+	if (!ev.partition_ok || ev.from_epoch.empty() || ev.to_epoch.empty() || ev.left_master_id.empty() || ev.left_incarnation.empty()
 			|| ev.master_id.empty() || ev.incarnation.empty()
 			|| ev.from_epoch != f.epoch || ev.left_master_id != f.master_id || ev.left_incarnation != f.incarnation
 			|| ev.to_epoch != m.epoch || ev.master_id != m.master_id || ev.incarnation != m.incarnation

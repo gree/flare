@@ -47,7 +47,7 @@
 | 8 | 記録あり、reason が `continued` 以外 | 取り直し | not_continued |
 | 9 | 記録が永続的でない | 取り直し | not_durable |
 | 10 | handover が完了していない（abort / rollback / 途中） | 取り直し | not_completed |
-| 11 | binding の不一致（from_epoch・旧 master_id・旧 incarnation・to_epoch・master_id・incarnation、空、to==from。2 回先の epoch の記録もここ） | 取り直し | binding_mismatch |
+| 11 | binding の不一致（hid の partition、from_epoch・旧 master_id・旧 incarnation・to_epoch・master_id・incarnation、空、to==from。2 回先の epoch の記録もここ） | 取り直し | binding_mismatch |
 | 12 | 旧 master の最終 LSN が記録にない | 取り直し | old_last_unknown |
 | 13 | follower の位置 < 旧最終 LSN（追いついていない。取りこぼした分は新 master から引けない） | 取り直し | behind_old_last |
 | 14 | follower の位置 > 旧最終 LSN | 取り直し | ahead_of_old_last |

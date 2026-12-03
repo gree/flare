@@ -45,6 +45,7 @@ namespace test_chain_continuation {
 		ev.has_old_last_lsn = true;
 		ev.old_last_lsn = 1000;
 		ev.successor_caught_up = true;
+		ev.partition_ok = true;
 		return ev;
 	}
 

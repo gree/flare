@@ -55,7 +55,8 @@ struct chain_master_view {
 /**
  *	The continuation record the successor commits together with the new
  *	epoch (one durable batch, replicated in its WAL and readable through
- *	stats). NOT YET WRITTEN BY flared: see the design's "evidence" section.
+ *	stats). Written by the successor's continuation commit and read through
+ *	the repl_continuation probe (design-wal-standby-chain.md §4, §5).
  */
 struct chain_evidence {
 	bool		present;
@@ -71,8 +72,9 @@ struct chain_evidence {
 	bool		has_old_last_lsn;
 	uint64_t	old_last_lsn;		// the old master's last LSN at the barrier (in E's sequence space)
 	bool		successor_caught_up;	// the successor held everything up to old_last_lsn when it committed
+	bool		partition_ok;		// the record's hid names this follower's partition (another partition's record is never used)
 	chain_evidence(): present(false), durable(false), completed(false), seq(0),
-		has_old_last_lsn(false), old_last_lsn(0), successor_caught_up(false) {}
+		has_old_last_lsn(false), old_last_lsn(0), successor_caught_up(false), partition_ok(true) {}
 };
 
 /**

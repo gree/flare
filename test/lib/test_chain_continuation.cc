@@ -143,7 +143,7 @@ namespace test_chain_continuation {
 	}
 
 	void test_binding_must_name_this_chain_and_this_master() {
-		for (int field = 0; field < 8; field++) {
+		for (int field = 0; field < 9; field++) {
 			chain_evidence ev = evidence();
 			switch (field) {
 			case 0: ev.from_epoch = "EX"; break;
@@ -154,6 +154,7 @@ namespace test_chain_continuation {
 			case 5: ev.incarnation = "IX"; break;
 			case 6: ev.from_epoch = ""; break;
 			case 7: ev.incarnation = ""; break;
+			case 8: ev.partition_ok = false; break;	// another partition's record
 			}
 			expect(chain_reseed, reason_binding_mismatch, decide_chain(follower(), successor(), ev, next(501)));
 		}

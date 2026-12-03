@@ -112,6 +112,12 @@ public:
 	// durable grace evidence of a continued replica: "v1 <left epoch> <deadline_ms> <left master_id|-> <committed epoch>"
 	static const char* const kReplContinuedKey;
 	static const uint64_t kContinuationGraceMs;
+	// F1 (docs/design-wal-standby-chain.md §5): the SUCCESSOR's continuation
+	// record, written in the same synced batch as its continuation commit, and
+	// an external follower's own record of the switch it made (same batch as
+	// its epoch / cursor change)
+	static const char* const kReplContinuationKey;
+	static const char* const kStandbyContinuationKey;
 	// History continuation across an ordered handover (design
 	// docs/design-handover-history-continuation.md): a PENDING history,
 	// prepared but not active. "v1 <role> <hid> <partition> <successor>
@@ -567,14 +573,76 @@ public:
 		// the V2 map version the operator armed this record with (0 = not
 		// armed): the commit happens only on that exact map
 		uint64_t armed_version = 0;
+		// F1: what the operator knew of the old master at the fence (successor
+		// only; has_continuation = it passed all of it). caught_up_at_prepare:
+		// the successor's cursor was old_last_lsn and its master_id was the
+		// old master's when it prepared
+		bool has_continuation = false;
+		uint64_t old_last_lsn = 0;
+		string left_master_id;
+		string left_incarnation;
+		uint64_t leader_epoch = 0;
+		bool caught_up_at_prepare = false;
 	};
+	// What the operator passes to promote_prepare (all or nothing)
+	struct continuation_input {
+		uint64_t old_last_lsn = 0;
+		string left_master_id;
+		string left_incarnation;
+		uint64_t leader_epoch = 0;
+	};
+	// The continuation record (design §5). follower_incarnation is only in an
+	// external follower's own copy of it.
+	struct continuation_record {
+		string hid;
+		string from_epoch;
+		string to_epoch;
+		uint64_t seq = 0;
+		string left_master_id;
+		string left_incarnation;
+		string master_id;
+		string incarnation;
+		uint64_t old_last_lsn = 0;
+		bool caught_up = false;
+		uint64_t leader_epoch = 0;
+		uint64_t map_version = 0;
+		string follower_incarnation;
+	};
+	static string serialize_continuation(const continuation_record& r, bool with_follower = false);
+	static bool parse_continuation(const string& text, continuation_record& r, bool with_follower = false);
+	// What `repl_continuation <from_epoch>` answers (design §4)
+	struct continuation_probe_result {
+		string epoch;
+		uint64_t latest = 0;
+		string incarnation;
+		string master_id;
+		bool has_record = false;
+		string record;		// the record line as stored, when has_record
+		string why;			// when !has_record: absent / unreadable / other_from_epoch / stale / not_completed
+		bool next_known = false;
+		uint64_t next_base = 0;
+	};
+	int continuation_probe(const string& from_epoch, continuation_probe_result& out);
+	// the stored record ("" = none), for stats
+	string get_continuation_record();
+	// An external follower's switch to the continued chain, in ONE synced batch
+	// (design §7-4). Everything is checked again under the exclusive lock.
+	struct standby_chain_expect {
+		string epoch;				// E: the history the follower is on
+		string master_id;
+		string local_incarnation;
+		uint64_t cursor = 0;
+	};
+	int standby_continue_chain(const standby_chain_expect& expect, const continuation_record& rec, string& result);
+	// the follower's own record of its last switch ("" = none)
+	string get_standby_continuation();
 	static string serialize_pending(const pending_history& p);
 	static bool parse_pending(const string& text, pending_history& p);
 	bool get_pending_history(pending_history& out);
 	// successor: mint E' (from the current epoch), S (own latest sequence)
 	// and, when the cursor is ahead of S, a new master_id; persist as pending
 	int history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result);
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci = NULL);
 	// replica: requires source epoch == from_epoch and incarnation ==
 	// expected (the copy read at the barrier)
 	int history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result);

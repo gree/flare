@@ -82,6 +82,8 @@ const char* const storage_rocksdb::kReplRebuiltFromSuspendedKey = "__flare_repl_
 const char* const storage_rocksdb::kCopyIdKey = "__flare_copy_id";
 const char* const storage_rocksdb::kReplPendingHistoryKey = "__flare_repl_pending_history";
 const char* const storage_rocksdb::kReplContinuedKey = "__flare_repl_continued";
+const char* const storage_rocksdb::kReplContinuationKey = "__flare_repl_continuation";
+const char* const storage_rocksdb::kStandbyContinuationKey = "__flare_standby_continuation";
 const uint64_t storage_rocksdb::kContinuationGraceMs = 120000;
 // Receipts of COMPLETED bulks (truncate / flush_all): "<pred copy> <succ copy>
 // <new epoch>" per line, the last kBulkChainKeep, written only AFTER the new
@@ -108,7 +110,7 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kReplRestoreDoneKey || key == kReplRebuiltFromKey || key == kReplRebuiltFromSuspendedKey || key == kCopyIdKey
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
-		|| key == kReplContinuedKey;
+		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey;
 }
 // }}}
 
@@ -2983,6 +2985,11 @@ string storage_rocksdb::serialize_pending(const pending_history& p) {
 		<< p.from_epoch << " " << p.to_epoch << " " << p.seq << " " << p.master_id << " "
 		<< p.deadline_ms << " " << (p.incarnation.empty() ? string("-") : p.incarnation)
 		<< " " << p.armed_version;
+	if (p.has_continuation) {
+		// F1: the old master's fence evidence (absent = the 12-item form)
+		o << " " << p.old_last_lsn << " " << p.left_master_id << " " << p.left_incarnation
+			<< " " << p.leader_epoch << " " << (p.caught_up_at_prepare ? 1 : 0);
+	}
 	return o.str();
 }
 
@@ -2992,15 +2999,77 @@ bool storage_rocksdb::parse_pending(const string& text, pending_history& p) {
 	pending_history r;
 	in >> ver >> r.role >> r.hid >> r.partition >> r.successor >> r.from_epoch >> r.to_epoch
 		>> r.seq >> r.master_id >> r.deadline_ms >> r.incarnation >> r.armed_version;
-	if (in.fail() || (in >> extra) || ver != "v1" || (r.role != "successor" && r.role != "replica")
+	if (in.fail()) {
+		return false;
+	}
+	// the F1 tail is all or nothing
+	string first;
+	if (in >> first) {
+		unsigned caught = 0;
+		istringstream n(first);
+		if (!(n >> r.old_last_lsn) || !n.eof()) {
+			return false;
+		}
+		in >> r.left_master_id >> r.left_incarnation >> r.leader_epoch >> caught;
+		if (in.fail() || (in >> extra) || caught > 1 || r.left_master_id.empty() || r.left_incarnation.empty()
+				|| r.leader_epoch == 0) {
+			return false;
+		}
+		r.has_continuation = true;
+		r.caught_up_at_prepare = caught == 1;
+	}
+	if (ver != "v1" || (r.role != "successor" && r.role != "replica")
 			|| r.hid.empty() || r.successor.empty() || r.from_epoch.empty() || r.to_epoch.empty()
 			|| r.master_id.empty() || r.deadline_ms == 0) {
+		return false;
+	}
+	if (r.has_continuation && r.role != "successor") {
 		return false;
 	}
 	if (r.incarnation == "-") {
 		r.incarnation.clear();
 	}
 	p = r;
+	return true;
+}
+
+string storage_rocksdb::serialize_continuation(const continuation_record& r, bool with_follower) {
+	ostringstream o;
+	o << "v1 " << r.hid << " " << r.from_epoch << " " << r.to_epoch << " " << r.seq << " "
+		<< r.left_master_id << " " << r.left_incarnation << " " << r.master_id << " " << r.incarnation << " "
+		<< r.old_last_lsn << " " << (r.caught_up ? 1 : 0) << " " << r.leader_epoch << " " << r.map_version
+		<< " completed";
+	if (with_follower) {
+		o << " follower " << r.follower_incarnation;
+	}
+	return o.str();
+}
+
+bool storage_rocksdb::parse_continuation(const string& text, continuation_record& out, bool with_follower) {
+	istringstream in(text);
+	string ver, done, extra, fw;
+	continuation_record r;
+	unsigned caught = 0;
+	in >> ver >> r.hid >> r.from_epoch >> r.to_epoch >> r.seq >> r.left_master_id >> r.left_incarnation
+		>> r.master_id >> r.incarnation >> r.old_last_lsn >> caught >> r.leader_epoch >> r.map_version >> done;
+	if (in.fail() || ver != "v1" || done != "completed" || caught > 1) {
+		return false;
+	}
+	if (with_follower) {
+		in >> fw >> r.follower_incarnation;
+		if (in.fail() || fw != "follower" || r.follower_incarnation.empty()) {
+			return false;
+		}
+	}
+	if (in >> extra) {
+		return false;
+	}
+	if (r.hid.empty() || r.from_epoch.empty() || r.to_epoch.empty() || r.left_master_id.empty()
+			|| r.left_incarnation.empty() || r.master_id.empty() || r.incarnation.empty()) {
+		return false;
+	}
+	r.caught_up = caught == 1;
+	out = r;
 	return true;
 }
 
@@ -3063,9 +3132,13 @@ bool storage_rocksdb::get_pending_history(pending_history& out) {
 }
 
 int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result) {
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci) {
 	if (this->_staging) {
 		result = "refused:not_live";
+		return -1;
+	}
+	if (ci != NULL && (ci->left_master_id.empty() || ci->left_incarnation.empty() || ci->leader_epoch == 0)) {
+		result = "refused:bad_continuation_args";
 		return -1;
 	}
 	// read, compare and persist in ONE exclusive section (review of
@@ -3086,7 +3159,10 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 		if (pr == pending_present) {
 			// idempotent only for the same request (review of ef2f35a, P2)
 			if (cur.hid == hid && cur.role == "successor" && cur.partition == partition
-					&& cur.successor == successor && cur.deadline_ms == deadline_ms) {
+					&& cur.successor == successor && cur.deadline_ms == deadline_ms
+					&& cur.has_continuation == (ci != NULL)
+					&& (ci == NULL || (cur.old_last_lsn == ci->old_last_lsn && cur.left_master_id == ci->left_master_id
+						&& cur.left_incarnation == ci->left_incarnation && cur.leader_epoch == ci->leader_epoch))) {
 				out = cur;
 				result = "already";
 				r = 0;
@@ -3122,6 +3198,19 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 		}
 		p.deadline_ms = deadline_ms;
 		p.incarnation = this->get_incarnation();
+		if (ci != NULL) {
+			// F1: the fence evidence. A mismatch here does NOT refuse the
+			// prepare (an in-cluster replica's continuation must not depend on
+			// what only an external follower needs): the record just says
+			// caught_up = 0
+			p.has_continuation = true;
+			p.old_last_lsn = ci->old_last_lsn;
+			p.left_master_id = ci->left_master_id;
+			p.left_incarnation = ci->left_incarnation;
+			p.leader_epoch = ci->leader_epoch;
+			p.caught_up_at_prepare = ci->left_master_id == this->get_master_id()
+				&& this->_get_repl_last_lsn_locked() == ci->old_last_lsn;
+		}
 		if (this->_persist_generation(kReplPendingHistoryKey, serialize_pending(p)) < 0) {
 			result = "failed:persist";
 			break;
@@ -3283,12 +3372,34 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		} else {
 			// the successor: its own history now; the cursor > own sequence
 			// branch of a promotion moves the cursor with the new master_id
-			if (this->_get_repl_last_lsn_locked() > p.seq) {
+			const uint64_t cursor_now = this->_get_repl_last_lsn_locked();
+			if (cursor_now > p.seq) {
 				b.Put(kReplLastLsnKey, boost::lexical_cast<string>(p.seq));
 			}
 			b.Delete(kReplRebuiltFromKey);
 			b.Delete(kReplRebuiltFromSuspendedKey);
 			b.Delete(kReplContinuedKey);
+			if (p.has_continuation) {
+				// F1: the continuation record, in THIS batch (docs/design-wal-standby-chain.md §5).
+				// caught_up is decided here, under the exclusive lock, from the
+				// successor's own cursor: it held everything the old master
+				// wrote up to its last LSN (the old master is fenced by V1)
+				continuation_record cr;
+				cr.hid = p.hid;
+				cr.from_epoch = p.from_epoch;
+				cr.to_epoch = p.to_epoch;
+				cr.seq = p.seq;
+				cr.left_master_id = p.left_master_id;
+				cr.left_incarnation = p.left_incarnation;
+				cr.master_id = p.master_id;
+				cr.incarnation = p.incarnation;
+				cr.old_last_lsn = p.old_last_lsn;
+				cr.caught_up = p.caught_up_at_prepare && cursor_now == p.old_last_lsn
+					&& this->get_master_id() == p.left_master_id;
+				cr.leader_epoch = p.leader_epoch;
+				cr.map_version = p.armed_version;
+				b.Put(kReplContinuationKey, serialize_continuation(cr));
+			}
 		}
 		b.Delete(kReplPendingHistoryKey);
 		rocksdb::WriteOptions wo;
@@ -3438,6 +3549,162 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return r;
 }
+
+// {{{ F1: the continuation record, the probe and an external follower's switch
+// (docs/design-wal-standby-chain.md §4, §5, §7)
+string storage_rocksdb::get_continuation_record() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	string v;
+	if (this->_db != NULL) {
+		rocksdb::Status st = this->_db->Get(this->_read_options, kReplContinuationKey, &v);
+		if (!st.ok()) {
+			v.clear();
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return v;
+}
+
+string storage_rocksdb::get_standby_continuation() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	string v;
+	if (this->_db != NULL) {
+		rocksdb::Status st = this->_db->Get(this->_read_options, kStandbyContinuationKey, &v);
+		if (!st.ok()) {
+			v.clear();
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return v;
+}
+
+int storage_rocksdb::continuation_probe(const string& from_epoch, continuation_probe_result& out) {
+	out = continuation_probe_result();
+	if (from_epoch.empty() || from_epoch == "-") {
+		return -1;
+	}
+	// identity before and after: a probe during which any of it changed is not
+	// an answer (the same rule as a repl_sync_wal slice)
+	const string epoch0 = this->get_source_epoch();
+	const string inc0 = this->get_incarnation();
+	const string mid0 = this->get_master_id();
+	if (epoch0.empty() || inc0.empty() || mid0.empty()) {
+		return -1;
+	}
+	out.epoch = epoch0;
+	out.incarnation = inc0;
+	out.master_id = mid0;
+	out.latest = this->get_latest_sequence_number();
+	// a durable read of the stored record: never memory or a grace window
+	string raw;
+	bool found = false, read_error = false;
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	if (this->_db == NULL) {
+		read_error = true;
+	} else {
+		rocksdb::Status st = this->_db->Get(this->_read_options, kReplContinuationKey, &raw);
+		if (st.ok()) {
+			found = true;
+		} else if (!st.IsNotFound()) {
+			read_error = true;
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	continuation_record r;
+	if (read_error) {
+		out.why = "unreadable";
+	} else if (!found) {
+		out.why = "absent";
+	} else if (!parse_continuation(raw, r)) {
+		out.why = "unreadable";
+	} else if (r.from_epoch != from_epoch) {
+		out.why = "other_from_epoch";
+	} else if (r.to_epoch != epoch0 || r.master_id != mid0 || r.incarnation != inc0) {
+		out.why = "stale";
+	} else {
+		out.has_record = true;
+		out.record = raw;
+		// the first batch above S: what a strict follower sees first
+		if (out.latest > r.seq) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+			bool more = false;
+			if (this->get_updates_since(r.seq, updates, 1, 0, &more, r.seq) == 0 && !updates.empty()) {
+				out.next_known = true;
+				out.next_base = updates.front().first;
+			}
+		}
+	}
+	if (this->get_source_epoch() != epoch0 || this->get_incarnation() != inc0 || this->get_master_id() != mid0) {
+		return -2;
+	}
+	return 0;
+}
+
+int storage_rocksdb::standby_continue_chain(const standby_chain_expect& e, const continuation_record& rec, string& result) {
+	if (this->_staging) {
+		result = "refused:not_live";
+		return -1;
+	}
+	if (e.epoch.empty() || e.master_id.empty() || e.local_incarnation.empty() || e.cursor == 0
+			|| rec.from_epoch != e.epoch || rec.to_epoch.empty() || rec.to_epoch == rec.from_epoch
+			|| rec.master_id.empty() || rec.incarnation.empty() || rec.seq == 0
+			|| rec.left_master_id != e.master_id || !rec.caught_up || rec.old_last_lsn != e.cursor) {
+		result = "refused:binding";
+		return -1;
+	}
+	this->_wholelock_wrlock_copy_change();
+	int r = -1;
+	do {
+		if (this->_db == NULL) {
+			result = "refused:closed";
+			break;
+		}
+		// everything again, under the exclusive lock: the copy is the one the
+		// follower's chain describes, and it stands exactly on old_last_lsn
+		if (this->get_source_epoch() != e.epoch || this->get_master_id() != e.master_id
+				|| this->get_incarnation() != e.local_incarnation) {
+			result = "refused:identity";
+			break;
+		}
+		if (this->_get_repl_last_lsn_locked() != e.cursor) {
+			result = "refused:cursor";
+			break;
+		}
+		continuation_record own = rec;
+		own.follower_incarnation = e.local_incarnation;
+		rocksdb::WriteBatch b;
+		b.Put(kReplSourceEpochKey, rec.to_epoch);
+		b.Put(kReplSourceEpochReasonKey, "continued");
+		b.Put(kReplMasterIdKey, rec.master_id);
+		b.Put(kReplLastLsnKey, boost::lexical_cast<string>(rec.seq));
+		b.Put(kStandbyContinuationKey, serialize_continuation(own, true));
+		rocksdb::WriteOptions wo;
+		wo.sync = true;
+		rocksdb::Status st = this->_db->Write(wo, &b);
+		if (!st.ok()) {
+			log_err("standby continuation to %s failed: %s (nothing changed)", rec.to_epoch.c_str(), st.ToString().c_str());
+			result = "failed:write";
+			break;
+		}
+		pthread_rwlock_wrlock(&this->_mutex_generations);
+		this->_source_epoch = rec.to_epoch;
+		this->_source_epoch_reason = "continued";
+		// a batch of the history just left is never applied any more
+		this->_superseded_epoch = rec.from_epoch;
+		pthread_rwlock_unlock(&this->_mutex_generations);
+		pthread_rwlock_wrlock(&this->_mutex_master_id);
+		this->_master_id = rec.master_id;
+		pthread_rwlock_unlock(&this->_mutex_master_id);
+		log_notice("standby continuation (handover %s): epoch %s -> %s, master_id %s, cursor %llu -> %llu",
+			rec.hid.c_str(), rec.from_epoch.c_str(), rec.to_epoch.c_str(), rec.master_id.c_str(),
+			(unsigned long long)e.cursor, (unsigned long long)rec.seq);
+		result = "continued";
+		r = 0;
+	} while (0);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+// }}}
 
 int storage_rocksdb::history_on_map(int partition, const string& master_key, const string& own_key, uint64_t map_version) {
 	pending_history p;

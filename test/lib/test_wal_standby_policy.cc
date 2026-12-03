@@ -279,9 +279,8 @@ namespace test_wal_standby_policy {
 		}
 	};
 
-	// A source that DOES hand a complete, matching record (what flared will write one
-	// day): F1's decision says continue, and F2 still re-seeds because it does not
-	// resume at the successor's sequence yet.
+	// A source that hands a complete, matching record (what the repl_continuation
+	// probe returns): F1's decision says continue, and the follower switches.
 	class full_evidence : public evidence_source {
 	public:
 		virtual bool read(const chain_follower& f, const chain_master_view& m, chain_evidence& ev, chain_next_batch& nb) {
@@ -341,15 +340,191 @@ namespace test_wal_standby_policy {
 		expect(act_reseed, "follower_identity", judge_identity(l, view("E1", "SRC1", "M1"), none, 1, 3));
 	}
 
-	void test_identity_evidence_extension_point_is_consulted_but_not_used_yet() {
+	void test_identity_evidence_is_consulted_and_a_complete_record_continues() {
 		cannot_continue_evidence none_given;
 		expect(act_reseed, "no_evidence", judge_identity(proven(), view("E2", "SRC2", "M2", "continued"), none_given, 1, 3));
 		cut_assert_equal_int(1, none_given.reads);
-		// F1 would let this chain continue; F2 does not use continuation yet
+		// a complete record, bound to this chain and this master: continue
 		full_evidence full;
 		local_view l = proven();
 		chain_master_view m = view("E2", "SRC2", "M2", "continued");
-		expect(act_reseed, "continuation_not_supported", judge_identity(l, m, full, 1, 3));
+		expect(act_continue, "continued", judge_identity(l, m, full, 1, 3));
+		// the same record for a follower that is not at the old master's last LSN
+		l.cursor = 1499;
+		cut_assert_equal_string("behind_old_last", judge_identity(l, m, full, 1, 3).reason.c_str());
+		expect(act_reseed, "behind_old_last", judge_identity(l, m, full, 1, 3));
+	}
+	// }}}
+
+	// {{{ F1: the probe reply, the evidence it gives, the follower's own record
+	vector<string> reply_with_record(const string& next = "NEXT 501") {
+		vector<string> v;
+		v.push_back("EPOCH E2 600 SRC2 M2");
+		v.push_back("CONTINUATION v1 p3-a1-900 E1 E2 500 M1 SRC1 M2 SRC2 1500 1 4 7 completed");
+		v.push_back(next);
+		return v;
+	}
+
+	void test_probe_reply_parses_a_record() {
+		probe_reply r;
+		cut_assert_true(parse_probe_reply(reply_with_record(), r));
+		cut_assert_true(r.ok);
+		cut_assert_true(r.has_record);
+		cut_assert_equal_string("E2", r.epoch.c_str());
+		cut_assert_equal_string("SRC2", r.incarnation.c_str());
+		cut_assert_equal_string("p3-a1-900", r.hid.c_str());
+		cut_assert_equal_int(500, (int)r.seq);
+		cut_assert_equal_int(1500, (int)r.old_last_lsn);
+		cut_assert_true(r.caught_up);
+		cut_assert_equal_int(4, (int)r.leader_epoch);
+		cut_assert_equal_int(7, (int)r.map_version);
+		cut_assert_true(r.next_known);
+		cut_assert_equal_int(501, (int)r.next_base);
+		cut_assert_true(parse_probe_reply(reply_with_record("NEXT none"), r));
+		cut_assert_false(r.next_known);
+	}
+
+	void test_probe_reply_without_a_record() {
+		vector<string> v;
+		v.push_back("EPOCH E2 600 SRC2 M2");
+		v.push_back("CONTINUATION none stale");
+		probe_reply r;
+		cut_assert_true(parse_probe_reply(v, r));
+		cut_assert_true(r.ok);
+		cut_assert_false(r.has_record);
+		cut_assert_equal_string("stale", r.why.c_str());
+		chain_evidence ev;
+		chain_next_batch nb;
+		evidence_of_probe(r, 3, ev, nb);
+		cut_assert_false(ev.present);
+	}
+
+	void test_probe_reply_that_is_not_whole_is_not_a_record() {
+		probe_reply r;
+		// a missing or extra line, a bad number, a "-" identity, a record without "completed"
+		vector<string> v = reply_with_record();
+		v.pop_back();
+		cut_assert_false(parse_probe_reply(v, r));
+		cut_assert_false(r.ok);
+		v = reply_with_record();
+		v.push_back("NEXT 502");
+		cut_assert_false(parse_probe_reply(v, r));
+		v = reply_with_record();
+		v[2] = "NEXT x";
+		cut_assert_false(parse_probe_reply(v, r));
+		v = reply_with_record();
+		v[0] = "EPOCH E2 600 - M2";
+		cut_assert_false(parse_probe_reply(v, r));
+		v = reply_with_record();
+		v[0] = "EPOCH - 600 SRC2 M2";
+		cut_assert_false(parse_probe_reply(v, r));
+		v = reply_with_record();
+		v[1] = "CONTINUATION v1 p3-a1-900 E1 E2 500 M1 SRC1 M2 SRC2 1500 1 4 7";
+		cut_assert_false(parse_probe_reply(v, r));
+		v = reply_with_record();
+		v[1] = "CONTINUATION v1 p3-a1-900 E1 E2 5x0 M1 SRC1 M2 SRC2 1500 1 4 7 completed";
+		cut_assert_false(parse_probe_reply(v, r));
+		v = reply_with_record();
+		v[1] = "CONTINUATION v1 p3-a1-900 E1 E2 500 M1 SRC1 M2 SRC2 1500 2 4 7 completed";
+		cut_assert_false(parse_probe_reply(v, r));
+		v = reply_with_record();
+		v[1] = "CONTINUATION v1 p3-a1-900 E1 E2 500 M1 SRC1 M2 SRC2 1500 1 4 7 completed extra";
+		cut_assert_false(parse_probe_reply(v, r));
+		v.clear();
+		v.push_back("EPOCH E2 600 SRC2 M2");
+		cut_assert_false(parse_probe_reply(v, r));
+		v.push_back("CONTINUATION none");
+		cut_assert_false(parse_probe_reply(v, r));
+		v.clear();
+		cut_assert_false(parse_probe_reply(v, r));
+	}
+
+	void test_probe_evidence_drives_the_decision_to_continue() {
+		probe_reply r;
+		cut_assert_true(parse_probe_reply(reply_with_record(), r));
+		chain_evidence ev;
+		chain_next_batch nb;
+		evidence_of_probe(r, 3, ev, nb);
+		cut_assert_true(ev.present && ev.durable && ev.completed && ev.partition_ok);
+		chain_follower f = chain_follower_of(proven(), chain_follower::cursor_ok);
+		f.applied_lsn = 1500;
+		chain_master_view m = view("E2", "SRC2", "M2", "continued");
+		const chain_result ok = decide_chain(f, m, ev, nb);
+		cut_assert_equal_int(chain_continue_successor, ok.decision);
+		// another partition's record is a binding mismatch
+		evidence_of_probe(r, 4, ev, nb);
+		cut_assert_false(ev.partition_ok);
+		cut_assert_equal_int(reason_binding_mismatch, decide_chain(f, m, ev, nb).reason);
+		// "p30-..." is not partition 3
+		r.hid = "p30-a1-900";
+		evidence_of_probe(r, 3, ev, nb);
+		cut_assert_false(ev.partition_ok);
+		// caught_up = 0, and the first batch not S+1
+		cut_assert_true(parse_probe_reply(reply_with_record(), r));
+		r.caught_up = false;
+		evidence_of_probe(r, 3, ev, nb);
+		cut_assert_equal_int(reason_successor_not_caught_up, decide_chain(f, m, ev, nb).reason);
+		cut_assert_true(parse_probe_reply(reply_with_record("NEXT 503"), r));
+		evidence_of_probe(r, 3, ev, nb);
+		cut_assert_equal_int(reason_gap, decide_chain(f, m, ev, nb).reason);
+		cut_assert_true(parse_probe_reply(reply_with_record("NEXT none"), r));
+		evidence_of_probe(r, 3, ev, nb);
+		cut_assert_equal_int(chain_wait, decide_chain(f, m, ev, nb).decision);
+	}
+
+	string switch_record(const string& from = "E1", const string& to = "E2") {
+		return "v1 p3-a1-900 " + from + " " + to + " 500 M1 SRC1 M2 SRC2 1500 1 4 7 completed follower LOC1";
+	}
+
+	local_view switched_db() {
+		local_view l = proven();
+		l.epoch = "E2";
+		l.master_id = "M2";
+		l.cursor = 500;
+		return l;
+	}
+
+	void test_reconcile_advances_the_state_only_to_the_chain_the_database_switched_to() {
+		state_record out;
+		cut_assert_true(reconcile_state(switched_db(), switch_record(), out));
+		cut_assert_equal_string("E2", out.epoch.c_str());
+		cut_assert_equal_string("SRC2", out.incarnation.c_str());
+		cut_assert_equal_string("M2", out.master_id.c_str());
+		cut_assert_equal_int(500, (int)out.seed_seq);
+		cut_assert_equal_string("LOC1", out.local_incarnation.c_str());
+		cut_assert_equal_int(state_record::phase_following, out.phase);
+		// the cursor moved on since: fine; below S: not
+		local_view l = switched_db();
+		l.cursor = 640;
+		cut_assert_true(reconcile_state(l, switch_record(), out));
+		l.cursor = 499;
+		cut_assert_false(reconcile_state(l, switch_record(), out));
+		// nothing to reconcile when the epochs agree, or there is no record
+		cut_assert_false(reconcile_state(proven(), switch_record(), out));
+		cut_assert_false(reconcile_state(switched_db(), "", out));
+		// a record from another chain, another copy, an unfinished or malformed one
+		cut_assert_false(reconcile_state(switched_db(), switch_record("E0", "E2"), out));
+		cut_assert_false(reconcile_state(switched_db(), switch_record("E1", "E3"), out));
+		l = switched_db();
+		l.master_id = "M9";
+		cut_assert_false(reconcile_state(l, switch_record(), out));
+		l = switched_db();
+		l.incarnation = "LOC2";
+		cut_assert_false(reconcile_state(l, switch_record(), out));
+		l = switched_db();
+		l.state.phase = state_record::phase_seeding;
+		cut_assert_false(reconcile_state(l, switch_record(), out));
+		cut_assert_false(reconcile_state(switched_db(), "v1 p3-a1-900 E1 E2 500 M1 SRC1 M2 SRC2 1500 0 4 7 completed follower LOC1", out));
+		cut_assert_false(reconcile_state(switched_db(), "v1 junk", out));
+	}
+
+	void test_status_line_counts_the_switches() {
+		partition_status s;
+		cut_assert_not_null(strstr(format_status(s, 1).c_str(), "continued_count=0 continued_unix=0 continued_hid=-"));
+		s.continued_count = 2;
+		s.continued_unix = 77;
+		s.continued_hid = "p0-a1-9";
+		cut_assert_not_null(strstr(format_status(s, 1).c_str(), "continued_count=2 continued_unix=77 continued_hid=p0-a1-9"));
 	}
 	// }}}
 

@@ -86,6 +86,11 @@ bool ask_lines(const std::string& host, int port, int connect_ms, int read_ms, c
 		if (line == "END") {
 			return true;
 		}
+		// a command the server does not know (ERROR) or refuses has no END:
+		// it is an answer, and not a whole one
+		if (line == "ERROR" || line.compare(0, 12, "SERVER_ERROR") == 0 || line.compare(0, 12, "CLIENT_ERROR") == 0) {
+			return false;
+		}
 		lines.push_back(line);
 	}
 	return false;
@@ -215,6 +220,53 @@ bool find_master(const config& c, const partition_config& p, std::string& host, 
 	}
 	return false;
 }
+// }}}
+
+// {{{ F1: the repl_continuation probe (docs/design-wal-standby-chain.md §4)
+namespace {
+
+/**
+ *	Reads the continuation record the new master stored with its continuation
+ *	commit. Only when the master's epoch reason says `continued`, and only
+ *	with the follower's REAL epoch (the probe never answers for an empty
+ *	one). The reply's identity must be the one `stats` just gave: another
+ *	master or another copy answering is no evidence.
+ */
+class probe_evidence_source : public evidence_source {
+public:
+	probe_evidence_source(const std::string& host, int port, int connect_ms, int read_ms, int partition):
+			_host(host), _port(port), _connect_ms(connect_ms), _read_ms(read_ms), _partition(partition) {}
+	virtual bool read(const chain_follower& f, const chain_master_view& m, chain_evidence& ev, chain_next_batch& nb) {
+		this->_reply = probe_reply();
+		if (!m.complete || m.epoch_reason != "continued" || f.epoch.empty() || f.epoch == "-" || m.epoch == f.epoch) {
+			return false;
+		}
+		std::vector<std::string> lines;
+		const std::string req = "repl_continuation " + f.epoch + "\r\n";
+		if (!ask_lines(this->_host, this->_port, this->_connect_ms, this->_read_ms, req.c_str(), lines)) {
+			return false;
+		}
+		probe_reply r;
+		if (!parse_probe_reply(lines, r) || r.epoch != m.epoch || r.incarnation != m.incarnation || r.master_id != m.master_id) {
+			return false;
+		}
+		evidence_of_probe(r, this->_partition, ev, nb);
+		if (!ev.present) {
+			return false;
+		}
+		this->_reply = r;
+		return true;
+	}
+	const probe_reply& reply() const { return this->_reply; }
+private:
+	std::string	_host;
+	int			_port;
+	int			_connect_ms, _read_ms;
+	int			_partition;
+	probe_reply	_reply;
+};
+
+}	// namespace
 // }}}
 
 // {{{ one partition
@@ -391,7 +443,20 @@ private:
 		this->_last_seed_unix = this->_state.seeded_unix;
 		this->_publish_identity();
 		while (!this->_stop()) {
-			const local_view lv = this->_local();
+			local_view lv = this->_local();
+			{
+				// a switch reached the database but not the state file (design §7-6)
+				state_record advanced;
+				if (reconcile_state(lv, this->_rdb->get_standby_continuation(), advanced)) {
+					log_notice("partition %d: the state file is advanced to the chain the database already switched to (%s -> %s)",
+						this->_p.partition, lv.state.epoch.c_str(), advanced.epoch.c_str());
+					if (!this->_store_state(advanced)) {
+						break;
+					}
+					this->_publish_identity();
+					lv = this->_local();
+				}
+			}
 			const verdict v = check_local(lv);
 			if (v.act == act_reseed) {
 				if (this->_failclosed_noted && v.reason == "interrupted_snapshot") {
@@ -658,8 +723,12 @@ private:
 				view.master_id = now.master_id;
 				view.epoch_reason = now.epoch_reason;
 			}
-			no_evidence_source none;
-			v = judge_identity(lv, view, none, this->_waits, this->_c.unprovable_limit);
+			probe_evidence_source evidence(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, this->_p.partition);
+			v = judge_identity(lv, view, evidence, this->_waits, this->_c.unprovable_limit);
+			if (v.act == act_continue) {
+				this->_switch_chain(lv, evidence.reply(), source);
+				return;
+			}
 			if (v.act == act_reseed) {
 				v.reason = detail + "/" + v.reason;
 			}
@@ -696,7 +765,61 @@ private:
 			this->_forget_master();
 			this->_reseed_now(v.reason);
 			return;
+		case act_continue:
+			return;						// handled above (the switch), never reaches here
 		}
+	}
+
+	// F1: the decision said the chain continues on the new master. ONE synced
+	// batch in the database (epoch, master_id, cursor := S, the record of the
+	// switch), then the state file. Anything the database refuses is a re-seed.
+	void _switch_chain(const local_view& lv, const probe_reply& r, const std::string& source) {
+		storage_rocksdb::continuation_record rec;
+		rec.hid = r.hid;
+		rec.from_epoch = r.from_epoch;
+		rec.to_epoch = r.to_epoch;
+		rec.seq = r.seq;
+		rec.left_master_id = r.left_master_id;
+		rec.left_incarnation = r.left_incarnation;
+		rec.master_id = r.rec_master_id;
+		rec.incarnation = r.rec_incarnation;
+		rec.old_last_lsn = r.old_last_lsn;
+		rec.caught_up = r.caught_up;
+		rec.leader_epoch = r.leader_epoch;
+		rec.map_version = r.map_version;
+		storage_rocksdb::standby_chain_expect e;
+		e.epoch = lv.epoch;
+		e.master_id = lv.master_id;
+		e.local_incarnation = lv.incarnation;
+		e.cursor = lv.cursor;
+		std::string result;
+		if (this->_rdb->standby_continue_chain(e, rec, result) != 0) {
+			this->_forget_master();
+			this->_reseed_now("continue_refused:" + result);
+			return;
+		}
+		state_record s = this->_state;
+		s.epoch = rec.to_epoch;
+		s.incarnation = rec.incarnation;
+		s.master_id = rec.master_id;
+		s.seed_seq = rec.seq;
+		s.source = source;
+		this->_unprovable = 0;
+		this->_waits = 0;
+		pthread_mutex_lock(&this->_mu);
+		this->_st.continued_count++;
+		this->_st.continued_unix = now_unix();
+		this->_st.continued_hid = rec.hid;
+		this->_st.last_error.clear();
+		pthread_mutex_unlock(&this->_mu);
+		log_notice("partition %d: the chain CONTINUES on %s (handover %s): epoch %s -> %s, cursor %llu -> %llu; no snapshot",
+			this->_p.partition, source.c_str(), rec.hid.c_str(), rec.from_epoch.c_str(), rec.to_epoch.c_str(),
+			(unsigned long long)lv.cursor, (unsigned long long)rec.seq);
+		if (!this->_store_state(s)) {
+			return;						// fatal; the restart reconciles the state file with the database's record
+		}
+		this->_publish_identity();
+		this->_backoff_reset();
 	}
 	// }}}
 };

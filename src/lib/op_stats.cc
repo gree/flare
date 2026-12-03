@@ -489,6 +489,9 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			{
 				storage_rocksdb::pending_history ph;
 				_send_stat("history_pending"                , rdb->get_pending_history(ph) ? storage_rocksdb::serialize_pending(ph) : string("-"));
+				// F1: the successor's continuation record (design-wal-standby-chain §5)
+				const string cont = rdb->get_continuation_record();
+				_send_stat("rocksdb_continuation"           , cont.empty() ? string("-") : cont);
 			}
 			// Common apply rule (SAF-10b): what each delivery path did.
 			// repl_wal_skipped moving while repl_forward_applied moves is the

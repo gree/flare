@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <map>
 #include <string>
@@ -224,6 +225,7 @@ enum action {
 	act_follow = 0,		// keep following (or: the copy is proven, start / continue)
 	act_retry,			// nothing is wrong with the copy; ask again after a backoff
 	act_reseed,			// stop applying; take a snapshot
+	act_continue,		// F1: the chain continues on the new master: switch the copy to it (one batch), then follow
 };
 
 struct verdict {
@@ -363,13 +365,11 @@ inline verdict judge_slice(slice_class c, const std::string& detail,
 }
 
 /**
- *	THE EXTENSION POINT FOR F1. Whether the follower may keep its copy when
- *	the master it follows changed needs a durable continuation record that
- *	flared does not write yet (docs/design-wal-standby-chain.md, "足りないもの").
- *	An evidence source reads it. The only source that exists answers
- *	"unsupported" and the answer is then always a re-seed. F1 continuation is
- *	NOT used yet; a source that returned evidence would still need the
- *	follower to learn to resume at the successor's sequence.
+ *	Whether the follower may keep its copy when the master it follows changed
+ *	needs the durable continuation record the successor wrote with its
+ *	continuation commit (docs/design-wal-standby-chain.md §5). An evidence
+ *	source reads it (the repl_continuation probe, wal_standby.cc). A source
+ *	that cannot read it answers false and the answer is a re-seed.
  */
 class evidence_source {
 public:
@@ -411,7 +411,8 @@ inline chain_follower chain_follower_of(const local_view& l, chain_follower::cur
  *	                              in a row (`wait_count` includes this one), then reseed
  *	  continue_same            -> the identity reads as unchanged although the
  *	                              source said otherwise: not provable, retry, bounded
- *	  continue_successor       -> reseed: F1 continuation is not used yet
+ *	  continue_successor       -> act_continue: the caller switches the copy to the
+ *	                              successor's chain (one batch) and follows from S
  */
 inline verdict judge_identity(const local_view& l, const chain_master_view& m,
 		evidence_source& src, unsigned wait_count, unsigned wait_limit) {
@@ -438,9 +439,214 @@ inline verdict judge_identity(const local_view& l, const chain_master_view& m,
 		}
 		return verdict(act_retry, "identity_unchanged_after_mismatch");
 	case chain_continue_successor:
-		return verdict(act_reseed, "continuation_not_supported");
+		return verdict(act_continue, name);
 	}
 	return verdict(act_reseed, "unknown_chain_decision");
+}
+// }}}
+
+// {{{ F1: the probe reply and the follower's own record of a switch
+// (docs/design-wal-standby-chain.md §4, §7)
+inline std::vector<std::string> split_ws(const std::string& line) {
+	std::vector<std::string> t;
+	size_t i = 0;
+	while (i < line.size()) {
+		while (i < line.size() && line[i] == ' ') {
+			i++;
+		}
+		const size_t b = i;
+		while (i < line.size() && line[i] != ' ') {
+			i++;
+		}
+		if (i > b) {
+			t.push_back(line.substr(b, i - b));
+		}
+	}
+	return t;
+}
+
+inline bool parse_u64(const std::string& s, uint64_t& v) {
+	if (s.empty() || s.size() > 20 || s.find_first_not_of("0123456789") != std::string::npos) {
+		return false;
+	}
+	v = strtoull(s.c_str(), NULL, 10);
+	return true;
+}
+
+/**
+ *	What `repl_continuation <epoch>` answered. ok = the reply is whole and in
+ *	the exact form (a line more or less, a number that does not parse, an
+ *	identity token that is "-": not ok, and never a record).
+ */
+struct probe_reply {
+	bool		ok;
+	std::string	epoch, incarnation, master_id;	// the master's identity (the EPOCH line)
+	uint64_t	latest;
+	bool		has_record;
+	std::string	why;							// no record: absent / unreadable / other_from_epoch / stale / ...
+	std::string	hid, from_epoch, to_epoch, left_master_id, left_incarnation, rec_master_id, rec_incarnation;
+	uint64_t	seq, old_last_lsn, leader_epoch, map_version;
+	bool		caught_up;
+	bool		next_known;
+	uint64_t	next_base;
+	probe_reply(): ok(false), latest(0), has_record(false), seq(0), old_last_lsn(0), leader_epoch(0), map_version(0),
+		caught_up(false), next_known(false), next_base(0) {}
+};
+
+inline bool parse_probe_reply(const std::vector<std::string>& lines, probe_reply& out) {
+	out = probe_reply();
+	probe_reply r;
+	if (lines.size() < 2 || lines.size() > 3) {
+		return false;
+	}
+	const std::vector<std::string> e = split_ws(lines[0]);
+	if (e.size() != 5 || e[0] != "EPOCH" || !parse_u64(e[2], r.latest) || e[1] == "-" || e[3] == "-" || e[4] == "-") {
+		return false;
+	}
+	r.epoch = e[1];
+	r.incarnation = e[3];
+	r.master_id = e[4];
+	const std::vector<std::string> c = split_ws(lines[1]);
+	if (c.size() < 2 || c[0] != "CONTINUATION") {
+		return false;
+	}
+	if (c[1] == "none") {
+		if (c.size() != 3 || lines.size() != 2) {
+			return false;
+		}
+		r.why = c[2];
+		r.ok = true;
+		out = r;
+		return true;
+	}
+	if (c.size() != 15 || c[1] != "v1" || c[14] != "completed" || lines.size() != 3) {
+		return false;
+	}
+	uint64_t caught = 0;
+	if (!parse_u64(c[5], r.seq) || !parse_u64(c[10], r.old_last_lsn) || !parse_u64(c[11], caught) || caught > 1
+			|| !parse_u64(c[12], r.leader_epoch) || !parse_u64(c[13], r.map_version)) {
+		return false;
+	}
+	r.hid = c[2];
+	r.from_epoch = c[3];
+	r.to_epoch = c[4];
+	r.left_master_id = c[6];
+	r.left_incarnation = c[7];
+	r.rec_master_id = c[8];
+	r.rec_incarnation = c[9];
+	r.caught_up = caught == 1;
+	const std::vector<std::string> n = split_ws(lines[2]);
+	if (n.size() != 2 || n[0] != "NEXT") {
+		return false;
+	}
+	if (n[1] != "none") {
+		if (!parse_u64(n[1], r.next_base)) {
+			return false;
+		}
+		r.next_known = true;
+	}
+	r.has_record = true;
+	r.ok = true;
+	out = r;
+	return true;
+}
+
+/**
+ *	The chain evidence a probe reply carries. `durable` is true because the
+ *	server answers only with a record it READ from the database (design §4);
+ *	`partition_ok` is the hid naming this follower's partition ("p<N>-...").
+ */
+inline void evidence_of_probe(const probe_reply& r, int partition, chain_evidence& ev, chain_next_batch& nb) {
+	ev = chain_evidence();
+	nb = chain_next_batch();
+	if (!r.ok || !r.has_record) {
+		return;
+	}
+	ev.present = true;
+	ev.durable = true;
+	ev.completed = true;
+	ev.from_epoch = r.from_epoch;
+	ev.to_epoch = r.to_epoch;
+	ev.left_master_id = r.left_master_id;
+	ev.left_incarnation = r.left_incarnation;
+	ev.master_id = r.rec_master_id;
+	ev.incarnation = r.rec_incarnation;
+	ev.seq = r.seq;
+	ev.has_old_last_lsn = true;
+	ev.old_last_lsn = r.old_last_lsn;
+	ev.successor_caught_up = r.caught_up;
+	char tag[48];
+	snprintf(tag, sizeof(tag), "p%d-", partition);
+	ev.partition_ok = r.hid.compare(0, strlen(tag), tag) == 0;
+	nb.known = r.next_known;
+	nb.base = r.next_base;
+}
+
+/**
+ *	The follower's own record of the switch it made (storage_rocksdb
+ *	kStandbyContinuationKey): "v1 <hid> <from_epoch> <to_epoch> <seq> <left_master_id>
+ *	<left_incarnation> <master_id> <incarnation> <old_last_lsn> <caught_up> <leader_epoch>
+ *	<map_version> completed follower <follower_incarnation>".
+ */
+struct standby_switch_record {
+	std::string	hid, from_epoch, to_epoch, left_master_id, left_incarnation, master_id, incarnation, follower_incarnation;
+	uint64_t	seq, old_last_lsn;
+	bool		caught_up;
+	standby_switch_record(): seq(0), old_last_lsn(0), caught_up(false) {}
+};
+
+inline bool parse_standby_switch(const std::string& text, standby_switch_record& out) {
+	const std::vector<std::string> c = split_ws(text);
+	if (c.size() != 16 || c[0] != "v1" || c[13] != "completed" || c[14] != "follower") {
+		return false;
+	}
+	standby_switch_record r;
+	uint64_t caught = 0, leader = 0, mapv = 0;
+	if (!parse_u64(c[4], r.seq) || !parse_u64(c[9], r.old_last_lsn) || !parse_u64(c[10], caught) || caught > 1
+			|| !parse_u64(c[11], leader) || !parse_u64(c[12], mapv)) {
+		return false;
+	}
+	r.hid = c[1];
+	r.from_epoch = c[2];
+	r.to_epoch = c[3];
+	r.left_master_id = c[5];
+	r.left_incarnation = c[6];
+	r.master_id = c[7];
+	r.incarnation = c[8];
+	r.follower_incarnation = c[15];
+	r.caught_up = caught == 1;
+	out = r;
+	return true;
+}
+
+/**
+ *	A switch batch reached the database but the state file was not rewritten
+ *	(a crash between the two, design §7-6). The database's epoch differs from
+ *	the state's, and the database holds the follower's own record of a switch
+ *	FROM the state's chain TO the database's. Only then may the state be
+ *	advanced to it; anything else stays `local_epoch_changed` (a re-seed).
+ */
+inline bool reconcile_state(const local_view& l, const std::string& db_record, state_record& out) {
+	const state_record& s = l.state;
+	if (s.phase != state_record::phase_following || l.epoch.empty() || l.epoch == s.epoch || db_record.empty()) {
+		return false;
+	}
+	standby_switch_record r;
+	if (!parse_standby_switch(db_record, r)) {
+		return false;
+	}
+	if (r.from_epoch != s.epoch || r.to_epoch != l.epoch || r.left_master_id != s.master_id
+			|| r.left_incarnation != s.incarnation || r.master_id != l.master_id
+			|| r.follower_incarnation != s.local_incarnation || l.incarnation != s.local_incarnation
+			|| !r.caught_up || r.seq == 0 || l.cursor < r.seq) {
+		return false;
+	}
+	out = s;
+	out.epoch = r.to_epoch;
+	out.incarnation = r.incarnation;
+	out.master_id = r.master_id;
+	out.seed_seq = r.seq;
+	return true;
 }
 // }}}
 
@@ -725,8 +931,11 @@ struct partition_status {
 	int64_t		failclosed_unix;
 	uint64_t	failclosed_count;
 	std::string	last_error;
+	uint64_t	continued_count;	// switches to a continued chain (a planned handover that needed no snapshot)
+	int64_t		continued_unix;
+	std::string	continued_hid;
 	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
-		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0) {}
+		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0) {}
 };
 
 /**
@@ -743,10 +952,12 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 	const char* dash = "-";
 	const std::string reason = detail::token(s.failclosed_reason);
 	const std::string error = detail::token(s.last_error);
+	const std::string continued_hid = detail::token(s.continued_hid);
 	snprintf(b, sizeof(b),
 		"standby partition=%d phase=%s source=%s epoch=%s incarnation=%s master_id=%s cursor=%llu source_latest=%llu "
 		"lag_lsn=%llu lag_seconds=%lld contact_age_seconds=%lld snapshots=%llu snapshot_bytes=%llu snapshot_last_ms=%llu "
-		"snapshot_last_unix=%lld failclosed_count=%llu failclosed_reason=%s failclosed_unix=%lld last_error=%s",
+		"snapshot_last_unix=%lld failclosed_count=%llu failclosed_reason=%s failclosed_unix=%lld last_error=%s "
+		"continued_count=%llu continued_unix=%lld continued_hid=%s",
 		s.partition, s.phase.empty() ? dash : s.phase.c_str(), s.source.empty() ? dash : s.source.c_str(),
 		s.epoch.empty() ? dash : s.epoch.c_str(), s.incarnation.empty() ? dash : s.incarnation.c_str(),
 		s.master_id.empty() ? dash : s.master_id.c_str(),
@@ -754,7 +965,9 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 		(unsigned long long)lag, lag_s, age, (unsigned long long)s.snapshots, (unsigned long long)s.snapshot_bytes,
 		(unsigned long long)s.snapshot_last_ms, (long long)s.snapshot_last_unix, (unsigned long long)s.failclosed_count,
 		reason.empty() ? dash : reason.c_str(), (long long)s.failclosed_unix,
-		error.empty() ? dash : error.c_str());
+		error.empty() ? dash : error.c_str(),
+		(unsigned long long)s.continued_count, (long long)s.continued_unix,
+		continued_hid.empty() ? dash : continued_hid.c_str());
 	return b;
 }
 // }}}

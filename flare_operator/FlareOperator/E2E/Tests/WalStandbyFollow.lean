@@ -52,10 +52,16 @@
       without a snapshot (seed_count unchanged, continued_count +1 once: never twice), and the
       copies are equal with every ACKed write present.
 
-  Abort / rollback of a handover, an unplanned failover, a crash of the successor and a rebuild
-  leave no continuation evidence for the follower (design-wal-standby-chain §8); they are proved
-  by the cutter tests (test_wal_standby_policy, test_storage_rocksdb) and the handover suite
-  (history-continuation), since a kind run cannot force them deterministically.
+  T9  a handover that ABORTS: the old master is cut from every replica (iptables, as node-ops S8),
+      its drain is not clean within Th and the operator commits the rollback map. While the
+      rollback is applied the follower must not switch chains (no CONTINUES, no FAIL CLOSED,
+      seed_count and its epoch unchanged). After the cut is removed the retried handover
+      completes and the follower continues exactly once, with no re-seed, and the copies are
+      equal with every ACKed write present.
+
+  An unplanned failover, a crash of the successor and a rebuild leave no continuation evidence
+  for the follower either (design-wal-standby-chain §8); they are proved by the cutter tests
+  (test_wal_standby_policy, test_storage_rocksdb) and the handover suite (history-continuation).
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
@@ -638,6 +644,91 @@ private def t8 : IO TestResult := do
   | some why => return .fail why
   | none => return .pass
 
+/-- T9: a handover that ABORTS (the old master cut from every replica, so its drain is not clean
+    within Th, and the operator commits the rollback map) leaves no continuation evidence: the
+    follower must not switch chains on it. It keeps following the old master's chain (no CONTINUES
+    line, no FAIL CLOSED, seed_count unchanged) while the rollback map is applied; after the cut
+    is removed the retried handover completes and the follower continues exactly once; the copies
+    are equal with every ACKed write present. -/
+private def t9 : IO TestResult := do
+  let c := ctx "t9-abort-rollback"
+  if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
+  let some seed0 ← seedCount | return .fail "no durable record"
+  let some epoch0 ← stateField "epoch" | return .fail "no durable epoch"
+  let cont0 ← continuesLogged
+  let fc0 ← failclosedLogged
+  let some (m0, mip) ← master | return .fail (notSetUp "no master in the operator's map")
+  let peers := (← getPodIps s!"cluster={cfg.name}" ns).filter (· != mip)
+  if peers.isEmpty then return .fail (notSetUp "no replica pod IPs")
+  let nodes ← kindNodes
+  let rules := peers.foldl (fun acc ip => acc ++ podCutRules nodes mip ip) []
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  if !(← c.startLoad "t9" extHost 2 30) then return .fail (notSetUp "the write load did not start")
+  IO.sleep 15000
+  let opLogs := fun (_ : Unit) => kubectlLogsLabel s!"app={cfg.operatorName}" ns 20000
+  match ← installCuts rules with
+  | .error (why, part) =>
+    removeCuts part
+    discard <| c.stopLoad "t9" 2
+    return .fail (notSetUp s!"could not cut the master from its replicas: {why}")
+  | .ok installed =>
+    c.event s!"cut {mip} <-> {peers}; deleting the master {m0} (the node guard starts the handover)"
+    -- one graceful delete: the node guard refuses it and starts the handover
+    discard <| kubectl ["delete", "pod", m0, "-n", ns, "--wait=false"]
+    let rollbackVersion := fun (l : String) =>
+      ((l.splitOn "aborted map committed as v").drop 1).head?.bind fun rest =>
+        (rest.takeWhile Char.isDigit).toNat?
+    let aborted ← waitForCondition "the handover aborted from draining on Th and its rollback map was committed" 120 do
+      let l ← opLogs ()
+      return containsSubstr l "demoting map committed as v" && containsSubstr l "draining -> aborted"
+        && containsSubstr l "not drained within" && (rollbackVersion l).isSome
+    let vBack := rollbackVersion (← opLogs ())
+    let applied ← match vBack with
+      | none => pure false
+      | some v => waitForCondition s!"the rollback map v{v} is applied by the old master" 60 do
+          return ((← statNat mip "node_map_version").getD 0) >= v
+    -- the abort window: give the follower time to see the rollback before the cut is removed
+    IO.sleep 15000
+    let contAbort ← continuesLogged
+    let fcAbort ← failclosedLogged
+    let seedAbort ← seedCount
+    let epochAbort ← stateField "epoch"
+    removeCuts installed
+    c.event s!"aborted={aborted}, rollback v{vBack} applied by the old master={applied}; during the abort: CONTINUES {cont0} -> {contAbort}, FAIL CLOSED {fc0} -> {fcAbort}, seed_count {seed0} -> {seedAbort}, epoch {epoch0} -> {epochAbort}; cut removed"
+    if !aborted || !applied then
+      discard <| c.stopLoad "t9" 2
+      return .fail (notSetUp s!"the forced abort was not produced (aborted from draining on Th={aborted}, rollback v{vBack} applied={applied})")
+    if contAbort != cont0 then
+      discard <| c.stopLoad "t9" 2
+      return .fail s!"the follower switched chains on an ABORTED handover ({contAbort - cont0} CONTINUES line(s) before the retry)"
+    if seedAbort != some seed0 || fcAbort != fc0 then
+      discard <| c.stopLoad "t9" 2
+      return .fail s!"the follower re-seeded or failed closed during the abort (seed_count {seed0} -> {seedAbort}, FAIL CLOSED {fc0} -> {fcAbort})"
+    if epochAbort != some epoch0 then
+      discard <| c.stopLoad "t9" 2
+      return .fail s!"the follower's chain changed during the abort: epoch {epoch0} -> {epochAbort}"
+    -- the retry (the node guard and the still-pending delete) completes the switch
+    let moved ← plannedSwitch c m0
+    IO.sleep 30000
+    let some res ← c.stopLoad "t9" 2 | return .fail (unobservable "the load's log could not be read")
+    let acked := ackedOf res
+    if !moved then return .fail (notSetUp s!"the retried handover did not move the master away from {m0}")
+    let continued ← waitForCondition "the standby continued on the new master after the retry" 300 do
+      return (← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following"
+    if !continued then
+      return .fail s!"the standby did not continue after the retried handover (seed_count {seed0} -> {(← seedCount)}, FAIL CLOSED {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
+    if (← seedCount) != some seed0 then
+      return .fail s!"the retried handover re-seeded: seed_count {seed0} -> {(← seedCount)}"
+    if (← continuesLogged) != cont0 + 1 then
+      return .fail s!"the switch was applied {(← continuesLogged) - cont0} time(s) (expected exactly once, after the retry)"
+    if (← failclosedLogged) != fc0 then
+      return .fail s!"the follower failed closed around the abort and retry ({(← failclosedLogged) - fc0} FAIL CLOSED line(s))"
+    match ← verifyEqual c acked with
+    | some why => return .fail why
+    | none => return .pass
+
 def suite : TestSuite := {
   name := "wal-standby-follow"
   setup := do
@@ -670,7 +761,8 @@ def suite : TestSuite := {
     { name := "T5: the standby never became a node: it is not in the operator's map and the operator never names it", run := t5 },
     { name := "T6: the network between the standby and the master is cut under load and restored: no re-seed, the standby catches up from its durable cursor, the copies are equal (0 missing)", run := t6 },
     { name := "T7: a follower that was behind at a planned switch does not continue: it fails closed, re-seeds and is equal to the new master", run := t7 },
-    { name := "T8: the follower is killed around a planned switch: it still continues without a snapshot, exactly once, and the copies are equal (0 missing)", run := t8 }
+    { name := "T8: the follower is killed around a planned switch: it still continues without a snapshot, exactly once, and the copies are equal (0 missing)", run := t8 },
+    { name := "T9: a handover that aborts and rolls back (master cut from its replicas) never continues the follower's chain; the retried handover continues it exactly once, no re-seed, the copies are equal (0 missing)", run := t9 }
   ]
 }
 

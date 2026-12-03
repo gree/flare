@@ -187,6 +187,15 @@ def ClusterConfig.flaredImage (cfg : ClusterConfig) : String :=
 def pullPolicyFor (override : Option String) : String :=
   if override.isSome then "IfNotPresent" else "Never"
 
+/-- Image and pull policy of an external standby pod (the wal-standby suites): the
+    image named by `FLARE_E2E_STANDBY_IMAGE` when set (loaded into kind, e.g. the
+    Ubuntu jammy build of `Dockerfile.flare-standby-jammy`), else the cluster's own
+    flared image. Only the standby changes; the cluster keeps its image. -/
+def standbyImage (cfg : ClusterConfig) : IO (String × String) := do
+  match (← IO.getEnv "FLARE_E2E_STANDBY_IMAGE").map String.trim with
+  | some i => if i != "" then return (i, "Never") else return (cfg.flaredImage, pullPolicyFor cfg.flaredImageOverride)
+  | none => return (cfg.flaredImage, pullPolicyFor cfg.flaredImageOverride)
+
 /-- Generate a unique namespace name using timestamp to avoid test conflicts.
     Format: {baseName}-{timestamp-ms}
     Example: "flare-test-1710412345678" -/

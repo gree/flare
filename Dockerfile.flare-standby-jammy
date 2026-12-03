@@ -1,0 +1,97 @@
+# flared for an external standby host running Ubuntu 22.04 (jammy).
+#
+# jammy's librocksdb-dev is 6.11, which has no integrated BlobDB
+# (enable_blob_files, blob GC: flared does not compile against it) and
+# cannot read the blob files of a copy written by the cluster's RocksDB.
+# RocksDB is therefore built from source at the cluster image's version
+# (Dockerfile.flare-node-rocksdb: noble's librocksdb8.9 = 8.9.1), with the
+# same compression libraries, so a snapshot taken from a cluster master
+# opens here unchanged.
+#
+# The E2E wal-standby suites run their standby pod from this image when
+# FLARE_E2E_STANDBY_IMAGE names it (workflow input standby_image=jammy);
+# the cluster itself keeps the noble image.
+ARG ROCKSDB_VERSION=8.9.1
+
+FROM --platform=linux/x86_64 ubuntu:jammy AS builder
+ARG ROCKSDB_VERSION
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=UTC
+
+RUN apt-get update && apt-get install -y \
+    git \
+    build-essential \
+    cmake \
+    curl \
+    ca-certificates \
+    autoconf \
+    automake \
+    libtool \
+    libboost-all-dev \
+    libhashkit-dev \
+    libtokyocabinet-dev \
+    libkyotocabinet-dev \
+    uuid-dev \
+    pkg-config \
+    zlib1g-dev \
+    libsnappy-dev \
+    liblz4-dev \
+    libzstd-dev \
+    libbz2-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://github.com/facebook/rocksdb/archive/refs/tags/v${ROCKSDB_VERSION}.tar.gz | tar xz -C /tmp \
+    && cmake -S /tmp/rocksdb-${ROCKSDB_VERSION} -B /tmp/rocksdb-build \
+         -DCMAKE_BUILD_TYPE=Release -DPORTABLE=1 -DFAIL_ON_WARNINGS=OFF \
+         -DWITH_SNAPPY=ON -DWITH_LZ4=ON -DWITH_ZSTD=ON -DWITH_BZ2=ON -DWITH_ZLIB=ON \
+         -DWITH_GFLAGS=OFF -DWITH_TESTS=OFF -DWITH_BENCHMARK_TOOLS=OFF -DWITH_TOOLS=OFF \
+         -DROCKSDB_BUILD_SHARED=ON -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+    && cmake --build /tmp/rocksdb-build -j"$(nproc)" --target rocksdb-shared \
+    && cmake --install /tmp/rocksdb-build \
+    && rm -rf /tmp/rocksdb-${ROCKSDB_VERSION} /tmp/rocksdb-build \
+    && ldconfig
+
+WORKDIR /build
+COPY autogen.sh configure.ac Makefile.am config.guess config.sub depcomp install-sh missing mkinstalldirs \
+     AUTHORS ChangeLog COPYING INSTALL NEWS /build/flare/
+COPY src/ /build/flare/src/
+COPY test/ /build/flare/test/
+
+RUN cd /build/flare \
+    && ./autogen.sh \
+    && ./configure --enable-k8s-operator \
+    && make -j"$(nproc)" \
+    && make install DESTDIR=/build/install
+
+RUN ldd /build/install/usr/local/bin/flared | grep -q "librocksdb.so.* => /usr/local/lib/" \
+    || (echo "FATAL: flared is not linked against the built librocksdb ${ROCKSDB_VERSION}" && \
+        ldd /build/install/usr/local/bin/flared && exit 1)
+
+FROM --platform=linux/x86_64 ubuntu:jammy
+ARG ROCKSDB_VERSION
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y \
+    libboost-program-options1.74.0 \
+    libboost-regex1.74.0 \
+    libboost-serialization1.74.0 \
+    libboost-thread1.74.0 \
+    libboost-system1.74.0 \
+    libhashkit2 \
+    libtokyocabinet9 \
+    libkyotocabinet16v5 \
+    libsnappy1v5 \
+    liblz4-1 \
+    libzstd1 \
+    libbz2-1.0 \
+    libuuid1 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/lib/librocksdb.so* /usr/local/lib/
+COPY --from=builder /build/install/usr/local/ /usr/local/
+RUN ldconfig && ldd /usr/local/bin/flared | (! grep -q "not found")
+
+ENTRYPOINT ["/usr/local/bin/flared"]

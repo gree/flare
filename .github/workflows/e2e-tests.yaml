@@ -32,6 +32,11 @@ on:
         description: 'Optional: run ONLY these suites (comma-separated, e.g. topology-authority) in one leg; empty = full matrix'
         type: string
         default: ''
+      standby_image:
+        description: 'Image of the external standby pod in the wal-standby suites (the cluster keeps its image): default = the cluster flared image, jammy = Dockerfile.flare-standby-jammy (Ubuntu 22.04, RocksDB built from source)'
+        type: choice
+        options: [default, jammy]
+        default: default
 
 permissions:
   contents: read
@@ -769,6 +774,20 @@ jobs:
         if: ${{ contains(matrix.suites, 'wal-archive') && steps.backup_image.outputs.cache-hit == 'true' }}
         run: docker load -i /tmp/flare-backup-image/flare-backup.tar
 
+      # A manual run with standby_image=jammy runs the external standby of the
+      # wal-standby suites from the Ubuntu jammy build (RocksDB 8.9.1 built from
+      # source, as an external standby host on jammy would run it).
+      - name: Build the jammy standby image
+        if: ${{ inputs.standby_image == 'jammy' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.flare-standby-jammy
+          tags: flare-standby-jammy:test
+          load: true
+          cache-from: type=gha,scope=flare-standby-jammy
+          cache-to: type=gha,mode=max,scope=flare-standby-jammy
+
       - name: Load images into kind
         run: |
           kind load docker-image flare-operator:test --name flare-e2e
@@ -777,8 +796,12 @@ jobs:
           if echo ",$SUITES," | grep -q ',wal-archive,'; then
             kind load docker-image flare-backup:test --name flare-e2e
           fi
+          if [ "$STANDBY_IMAGE" = jammy ]; then
+            kind load docker-image flare-standby-jammy:test --name flare-e2e
+          fi
         env:
           SUITES: ${{ matrix.suites }}
+          STANDBY_IMAGE: ${{ inputs.standby_image || 'default' }}
 
       - name: Create namespace
         run: kubectl create namespace flare-system --dry-run=client -o yaml | kubectl apply -f -
@@ -831,6 +854,7 @@ jobs:
         shell: bash
         env:
           EVALUATION: ${{ inputs.evaluation || 'none' }}
+          FLARE_E2E_STANDBY_IMAGE: ${{ inputs.standby_image == 'jammy' && 'flare-standby-jammy:test' || '' }}
           # complete pod logs of failing suites, uploaded with ci-results
           FLARE_E2E_LOG_DIR: ${{ github.workspace }}/ci-results/logs
           SUITE_GROUP: ${{ matrix.group }}
@@ -842,6 +866,7 @@ jobs:
           # the TREE actually tested (a PR run tests a merge commit, not the branch head)
           git rev-parse 'HEAD^{tree}' > ci-results/tested-tree.txt
           echo "$EVALUATION" > ci-results/evaluation.txt
+          echo "${FLARE_E2E_STANDBY_IMAGE:-default}" > ci-results/standby-image.txt
           # scope and suites of this leg (a single-suite run is never full CI)
           echo "$SUITE_GROUP" > ci-results/group.txt
           echo "$SUITES" > ci-results/suites.txt

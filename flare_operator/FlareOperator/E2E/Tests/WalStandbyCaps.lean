@@ -126,7 +126,7 @@ done
 private def indentBlock (s : String) (n : Nat) : String :=
   String.intercalate "\n" (((s.splitOn "\n").filter (· != "")).map fun l => "".pushn ' ' n ++ l)
 
-private def standbyPodYaml (pod : String) : String := s!"apiVersion: v1
+private def standbyPodYaml (pod image pull : String) : String := s!"apiVersion: v1
 kind: Pod
 metadata:
   name: {pod}
@@ -137,8 +137,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: standby
-      image: {cfg.flaredImage}
-      imagePullPolicy: {pullPolicyFor cfg.flaredImageOverride}
+      image: {image}
+      imagePullPolicy: {pull}
       command: [\"sh\", \"-c\"]
       args:
         - |
@@ -674,8 +674,10 @@ def suite : TestSuite := {
       match ← kubectl ["get", "serviceaccount", "default", "-n", ns, "-o", "jsonpath={.metadata.name}"] with
       | .ok name => return (name.trim == "default")
       | .error _ => return false
+    let (image, pull) ← standbyImage cfg
+    IO.println s!"  standby image {image}"
     for p in [podA, podB] do
-      match ← kubectlApplyStdin (standbyPodYaml p) with
+      match ← kubectlApplyStdin (standbyPodYaml p image pull) with
       | .ok _ => pure ()
       | .error e => throw (IO.userError s!"the standby pod {p} could not be created: {e.take 300}")
       if !(← kubectlWaitReady s!"pod/{p}" ns 180) then

@@ -143,7 +143,7 @@ done
 private def indentBlock (s : String) (n : Nat) : String :=
   String.intercalate "\n" (((s.splitOn "\n").filter (· != "")).map fun l => "".pushn ' ' n ++ l)
 
-private def standbyPodYaml : String := s!"apiVersion: v1
+private def standbyPodYaml (image pull : String) : String := s!"apiVersion: v1
 kind: Pod
 metadata:
   name: {standbyPod}
@@ -154,8 +154,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: standby
-      image: {cfg.flaredImage}
-      imagePullPolicy: {pullPolicyFor cfg.flaredImageOverride}
+      image: {image}
+      imagePullPolicy: {pull}
       command: [\"sh\", \"-c\"]
       args:
         - |
@@ -757,11 +757,16 @@ def suite : TestSuite := {
     cleanupCluster cfg
     deployCluster cfg
     discard <| waitClusterSettled cfg
-    match ← kubectlApplyStdin standbyPodYaml with
+    let (image, pull) ← standbyImage cfg
+    match ← kubectlApplyStdin (standbyPodYaml image pull) with
     | .ok _ => pure ()
     | .error e => throw (IO.userError s!"the standby pod could not be created: {e.take 300}")
     if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
       throw (IO.userError "the standby pod did not become Ready")
+    -- which build follows (the OS and the RocksDB the follower is linked against)
+    let osr ← kubectl ["exec", standbyPod, "-n", ns, "--", "sh", "-c",
+      "grep PRETTY_NAME /etc/os-release; ldd \"$(command -v flared)\" | grep rocksdb"]
+    IO.println s!"  standby image {image}: {(match osr with | .ok o => o | .error e => e).trim.replace "\n" " | "}"
   onFailure := do
     dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
     IO.eprintln s!"# standby status: {(← status).getD "none"}"

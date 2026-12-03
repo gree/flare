@@ -200,3 +200,5 @@ caught_up が 0 の記録も書く（継続 commit 自体は有効で、replica 
 | 古い記録の掃除 | epoch 変更のたびに消す / 現在の識別に束縛して無視 | 束縛して無視 | 書き込み経路を増やさない。epoch は毎回新しく、再利用されない |
 | state ファイルの遅れ | 常に取り直し / 証明できるときだけ追いつく | 証明できるときだけ | batch の後の crash で全取り直しにならない（取り直しは重い） |
 | 旧 flared（probe 未対応） | 継続に落とす / 取り直し | 取り直し | fail closed |
+| 後継だけが継続する handover（残りの replica がない、2 台構成） | 今の `continuationPrepare` のまま（`prepared` が空なら継続しない）/ 後継だけでも継続を commit する | 今のまま（変えない）。kind E2E は 3 台にする | 後継だけの継続 commit は in-cluster の handover の状態機械（committingReplicas の空）を変える。F1 の範囲外。外部 follower は 2 台構成の計画的 handover では取り直しになる（安全側）。変えるなら別 Issue（推奨: 後継だけの継続を許す） |
+| 旧 master の fence の読み | V1 の後に 1 回 / 前後 2 回 + 後継 prepare の後にもう 1 回 | 3 回（`fenceStable`） | L・boot・incarnation・master_id が 3 回とも同じでなければ、証拠なしの prepare（または discard）。動いた旧 master の L を記録に書かない |

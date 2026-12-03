@@ -27,9 +27,12 @@
   T2  restart resumes without a re-seed: the follower is SIGKILLed three times under load and
       comes back each time; seed_count and the follower's identity do not change, no fail-closed
       stop is recorded, and the copies are equal afterwards (no write missing, no key extra).
-  T3  a master switch (the master pod is deleted gracefully under load; the operator's drain promotes the replica) ends the chain: the standby
-      stops applying, records a fail-closed reason, re-seeds (seed_count +1) from the new
-      master, and is equal to it afterwards with every ACKed write present.
+  T3  a PLANNED master switch (F1: the master pod is deleted gracefully under load; the operator's
+      ordered handover commits the history continuation) does NOT end the chain: the standby
+      reads the continuation evidence (`repl_continuation`), switches to the new master in one
+      batch and goes on from the successor's sequence. seed_count does not change, no fail-closed
+      stop is recorded, continued_count is +1, the copies are equal and every ACKed write is
+      present (no gap, no duplicate, no other chain).
   T4  lsn_purged: the follower is held while the master writes far more than its WAL archive
       holds; when it is let go the master answers lsn_purged, the follower fails closed with
       reason lsn_purged, re-seeds (seed_count +1) and is equal to the master afterwards.
@@ -39,6 +42,20 @@
       both directions) under write load, kept for 35 s and restored: the cursor does not move
       while cut, seed_count and the identity do not change, no fail-closed stop is recorded,
       the standby catches up from its durable cursor and the copies are equal (0 missing).
+
+  T7  a planned switch the follower did NOT follow to the end (held while the master keeps writing,
+      released after the handover): its position is behind the old master's last sequence, so it
+      must not continue: it fails closed (reason recorded), re-seeds (seed_count +1,
+      continued_count unchanged) and is equal to the new master.
+  T8  the follower is SIGKILLed twice around a planned switch (while the old master drains, and
+      right after the new one is master): it restarts from its durable state, still continues
+      without a snapshot (seed_count unchanged, continued_count +1 once: never twice), and the
+      copies are equal with every ACKed write present.
+
+  Abort / rollback of a handover, an unplanned failover, a crash of the successor and a rebuild
+  leave no continuation evidence for the follower (design-wal-standby-chain §8); they are proved
+  by the cutter tests (test_wal_standby_policy, test_storage_rocksdb) and the handover suite
+  (history-continuation), since a kind run cannot force them deterministically.
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
@@ -58,7 +75,7 @@ open FlareOperator.E2E.NodeOps
 open FlareOperator.Kubectl
 
 def cfg : ClusterConfig :=
-  { name := "walsb", «namespace» := "flare-wal-standby", partitions := 1, replicas := 2,
+  { name := "walsb", «namespace» := "flare-wal-standby", partitions := 1, replicas := 3,
     debugPod := "debug-wal-standby", storageBackend := "rocksdb", usePvc := true,
     operatorName := "flare-operator-walsb",
     flaredMemoryLimit := "2Gi", flaredMemoryRequest := "1Gi", flaredCpuLimit := "2",
@@ -66,6 +83,11 @@ def cfg : ClusterConfig :=
     -- operator promote the replica DURING the window (T3). A force delete does not switch: the
     -- StatefulSet recreates the same pod on its PVC before the operator declares it dead.
     drainSeconds := 60,
+    -- F1: a planned master switch is an ordered handover with history continuation (the node
+    -- guard refuses the first graceful delete of the master and starts it). Three replicas: the
+    -- successor and a remaining replica are both continued, which the handover requires.
+    operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on")],
+    nodeGuard := true,
     -- a SMALL archive: the size cap binds, so a held follower loses its position (T4)
     extraFlaredConf :=
       "rocksdb-write-buffer-size-mb = 2\nrocksdb-wal-ttl-seconds = 60\nrocksdb-wal-size-limit-mb = 4\nrocksdb-block-cache-size-mb = 64" }
@@ -345,37 +367,56 @@ private def t2 : IO TestResult := do
       return .fail s!"the restarted follower failed closed {fc} time(s) (reason {(← statusField "failclosed_reason").getD "?"})"
     return .pass
 
+/-- A planned switch: graceful deletes of the master repeated until the node guard lets the pod go
+    (the first is refused and starts the ordered handover), then the new master and a settled
+    cluster. `false` = the master did not move. -/
+private def plannedSwitch (c : Ctx) (m0 : String) : IO Bool := do
+  let uid0 ← match ← kubectlGetJsonpath "pod" m0 ns "{.metadata.uid}" with
+    | .ok o => pure o.trim | .error _ => pure ""
+  c.event s!"the master {m0} is deleted gracefully (the node guard starts the handover; preStop drain {cfg.drainSeconds} s)"
+  let gone ← waitForCondition s!"the master {m0} is deleted after its handover" 300 do
+    discard <| kubectl ["delete", "pod", m0, "-n", ns, "--wait=false"]
+    match ← kubectlGetJsonpath "pod" m0 ns "{.metadata.uid}" with
+    | .ok o => return o.trim != uid0
+    | .error _ => return true
+  if !gone then return false
+  let moved ← waitForCondition "another pod is the master" 300 do
+    match ← master with
+    | some (p, _) => return p != m0
+    | none => return false
+  if moved then discard <| waitClusterSettled cfg
+  return moved
+
 private def t3 : IO TestResult := do
-  let c := ctx "t3-master-switch"
+  let c := ctx "t3-planned-switch"
   if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
   let some seed0 ← seedCount | return .fail "no durable record"
+  let cont0 := (← statusNat "continued_count").getD 0
+  let fc0 := (← statusNat "failclosed_count").getD 0
   let some (m0, _) ← master | return .fail (notSetUp "no master in the operator's map")
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()
   if !(← c.startLoad "t3" extHost 2 30) then return .fail (notSetUp "the write load did not start")
   IO.sleep 20000
-  -- a graceful delete (not --force): the preStop window lets the operator's drain demote the old
-  -- master to a proxy and promote the replica while the old pod is still there
-  c.event s!"the master {m0} is deleted gracefully (preStop drain {cfg.drainSeconds} s)"
-  discard <| kubectl ["delete", "pod", m0, "-n", ns, "--wait=false"]
-  let moved ← waitForCondition "another pod is the master" 300 do
-    match ← master with
-    | some (p, _) => return p != m0
-    | none => return false
+  let moved ← plannedSwitch c m0
   IO.sleep 30000
   let some res ← c.stopLoad "t3" 2 | return .fail (unobservable "the load's log could not be read")
   let acked := ackedOf res
   if !moved then
-    return .fail (notSetUp s!"the master did not move away from {m0}: the chain did not end")
-  -- the chain ended: stopped, a reason, a new seed
-  let reseeded ← waitForCondition "the standby re-seeded from the new master" 300 do
-    return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
-  if !reseeded then
-    return .fail s!"the standby did not re-seed after the master switch (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
-  let reason := (← statusField "failclosed_reason").getD "-"
-  c.event s!"fail-closed reason: {reason}"
-  if reason == "-" then return .fail "the standby re-seeded without recording why it stopped"
+    return .fail (notSetUp s!"the master did not move away from {m0}: no planned switch happened")
+  -- the chain CONTINUES: no new snapshot, one continuation, nothing failed closed
+  let continued ← waitForCondition "the standby continued on the new master" 300 do
+    return (← following) && (← statusNat "continued_count").getD 0 > cont0 && (← statusField "phase") == some "following"
+  if !continued then
+    return .fail s!"the standby did not continue after the planned switch (seed_count {seed0} -> {(← seedCount)}, continued_count {cont0} -> {(← statusNat "continued_count")}, status {(← status).getD "none"})"
+  if (← seedCount) != some seed0 then
+    return .fail s!"a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (reason {(← statusField "failclosed_reason").getD "-"})"
+  if (← statusNat "continued_count") != some (cont0 + 1) then
+    return .fail s!"continued_count is {(← statusNat "continued_count")}, expected {cont0 + 1}"
+  if (← statusNat "failclosed_count").getD 0 != fc0 then
+    return .fail s!"the standby failed closed during a planned switch (reason {(← statusField "failclosed_reason").getD "-"})"
+  c.event s!"continued: hid {(← statusField "continued_hid").getD "-"}"
   match ← verifyEqual c acked with
   | some why => return .fail why
   | none => return .pass
@@ -513,6 +554,76 @@ private def t6 : IO TestResult := do
       return .fail s!"the network cut made the follower fail closed ({fc0} -> {fc}, reason {(← statusField "failclosed_reason").getD "?"})"
     return .pass
 
+/-- T7: the follower is held (not following the old master to its end) across a planned switch. -/
+private def t7 : IO TestResult := do
+  let c := ctx "t7-behind-old-last"
+  if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
+  let some seed0 ← seedCount | return .fail "no durable record"
+  let cont0 := (← statusNat "continued_count").getD 0
+  let some (m0, _) ← master | return .fail (notSetUp "no master in the operator's map")
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  if !(← c.startLoad "t7" extHost 2 30) then return .fail (notSetUp "the write load did not start")
+  IO.sleep 10000
+  -- held: the old master keeps writing, the follower's position falls behind its last sequence
+  if !(← stopStandby) then return .fail "the follower did not stop"
+  IO.sleep 10000
+  let moved ← plannedSwitch c m0
+  startStandby
+  IO.sleep 15000
+  let some res ← c.stopLoad "t7" 2 | return .fail (unobservable "the load's log could not be read")
+  let acked := ackedOf res
+  if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
+  let reseeded ← waitForCondition "the standby re-seeded" 300 do
+    return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
+  if !reseeded then
+    return .fail s!"the follower that was behind did not re-seed (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
+  if (← statusNat "continued_count").getD 0 != cont0 then
+    return .fail "the follower continued although its position was behind the old master's last sequence"
+  c.event s!"fail-closed reason: {(← statusField "failclosed_reason").getD "-"}"
+  match ← verifyEqual c acked with
+  | some why => return .fail why
+  | none => return .pass
+
+/-- T8: the follower is SIGKILLed around a planned switch. -/
+private def t8 : IO TestResult := do
+  let c := ctx "t8-restart-around-switch"
+  if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
+  let some seed0 ← seedCount | return .fail "no durable record"
+  let cont0 := (← statusNat "continued_count").getD 0
+  let fc0 := (← statusNat "failclosed_count").getD 0
+  let some (m0, _) ← master | return .fail (notSetUp "no master in the operator's map")
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  if !(← c.startLoad "t8" extHost 2 30) then return .fail (notSetUp "the write load did not start")
+  IO.sleep 15000
+  -- a kill while the old master drains, a second right after the new master is in the map
+  let killer ← IO.asTask do
+    IO.sleep 8000
+    killStandby
+  let moved ← plannedSwitch c m0
+  killStandby
+  discard <| IO.wait killer
+  IO.sleep 30000
+  let some res ← c.stopLoad "t8" 2 | return .fail (unobservable "the load's log could not be read")
+  let acked := ackedOf res
+  if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
+  let continued ← waitForCondition "the standby continued on the new master" 300 do
+    return (← following) && (← statusNat "continued_count").getD 0 > cont0 && (← statusField "phase") == some "following"
+  if !continued then
+    return .fail s!"the standby did not continue after the restarts (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
+  if (← seedCount) != some seed0 then
+    return .fail s!"a restart around a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (reason {(← statusField "failclosed_reason").getD "-"})"
+  if (← statusNat "continued_count") != some (cont0 + 1) then
+    return .fail s!"the switch was applied {(← statusNat "continued_count")} (expected exactly {cont0 + 1}: never twice)"
+  if (← statusNat "failclosed_count").getD 0 != fc0 then
+    return .fail s!"the restarted follower failed closed (reason {(← statusField "failclosed_reason").getD "-"})"
+  match ← verifyEqual c acked with
+  | some why => return .fail why
+  | none => return .pass
+
 def suite : TestSuite := {
   name := "wal-standby-follow"
   setup := do
@@ -535,10 +646,12 @@ def suite : TestSuite := {
   tests := [
     { name := "T1: the standby seeds with repl_snapshot and follows under load: every ACKed write is on it (0 missing) and its copy equals the master's", run := t1 },
     { name := "T2: the follower is killed (SIGKILL) under load: it resumes from its durable cursor without a re-seed and the copies are equal", run := t2 },
-    { name := "T3: a master switch ends the chain: the standby stops, records why, re-seeds from the new master and is equal to it", run := t3 },
+    { name := "T3: a planned master switch (ordered handover) does not end the chain: the standby continues on the new master without a snapshot, the copies are equal (0 missing)", run := t3 },
     { name := "T4: lsn_purged: the held follower finds its position purged, fails closed, re-seeds and is equal to the master", run := t4 },
     { name := "T5: the standby never became a node: it is not in the operator's map and the operator never names it", run := t5 },
-    { name := "T6: the network between the standby and the master is cut under load and restored: no re-seed, the standby catches up from its durable cursor, the copies are equal (0 missing)", run := t6 }
+    { name := "T6: the network between the standby and the master is cut under load and restored: no re-seed, the standby catches up from its durable cursor, the copies are equal (0 missing)", run := t6 },
+    { name := "T7: a follower that was behind at a planned switch does not continue: it fails closed, re-seeds and is equal to the new master", run := t7 },
+    { name := "T8: the follower is killed around a planned switch: it still continues without a snapshot, exactly once, and the copies are equal (0 missing)", run := t8 }
   ]
 }
 

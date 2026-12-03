@@ -763,9 +763,10 @@ def suite : TestSuite := {
     | .error e => throw (IO.userError s!"the standby pod could not be created: {e.take 300}")
     if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
       throw (IO.userError "the standby pod did not become Ready")
-    -- which build follows (the OS and the RocksDB the follower is linked against)
+    -- which build follows: the OS and every shared library the follower needs (a single
+    -- binary needs only glibc; the cluster image also names its librocksdb)
     let osr ← kubectl ["exec", standbyPod, "-n", ns, "--", "sh", "-c",
-      "grep PRETTY_NAME /etc/os-release; ldd \"$(command -v flared)\" | grep rocksdb"]
+      "grep PRETTY_NAME /etc/os-release; ldd \"$(command -v flared)\" | sed 's/ (0x.*//'; true"]
     IO.println s!"  standby image {image}: {(match osr with | .ok o => o | .error e => e).trim.replace "\n" " | "}"
   onFailure := do
     dumpClusterDiagnostics ns s!"app={cfg.operatorName}"

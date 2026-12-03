@@ -6,7 +6,7 @@ node map に載らない flared（VM 上など、クラスタの外）が、各 
 
 ## 1. 方針: fail closed
 
-epoch・master_id・incarnation のどれかが変わったとき、または何かを**証明できない**ときは、当てるのを止めて `repl_snapshot` で取り直す。F1 の継続（切替の後も同じ chain を続ける）はまだ使わない。
+epoch・master_id・incarnation のどれかが変わったとき、または何かを**証明できない**ときは、当てるのを止めて `repl_snapshot` で取り直す。計画的な master handover の後は、F1 の継続（`repl_continuation` の証拠が全部揃うときだけ、snapshot を取らずに新 master の S から続ける）を使う。それ以外は取り直し。
 
 - `repl_sync_wal` には**いつも本物の expected_epoch** を付ける。空の epoch（や他の手）で `epoch_mismatch` の先を読むことはしない。`epoch_mismatch` は取り直し。
 - 当てるのは既存の共通の apply 規則（`op_repl_sync_wal::run_client_follow` → `storage_rocksdb::apply_wal_batches`）だけ。apply の論理は複製していない。
@@ -89,7 +89,7 @@ follower は 1 回の slice ごとと、起動時・各ループの先頭で判�
 
 「batch の連続」は follower の呼ぶ `op_repl_sync_wal` の strict mode が見る（`wal_standby::check_batch_sequence`）。最初の batch は cursor+1 を含む batch（cursor 以下から始まってよい。共通の apply 規則が適用済みの分を飛ばす）で、cursor+1 より先から始まれば gap、cursor 以下で終われば duplicate。次からは直前の batch の終わりのすぐ次から始まらなければならない。strict は follower だけが付ける（クラスタ内の follower の挙動は変えていない: `test_not_strict_keeps_the_in_cluster_behaviour`）。
 
-**identity が変わったとき**は `stats` で source の識別（epoch・incarnation・master_id・epoch の reason）を読み直し、F1 の `decide_chain`（`chain_continuation.h`）に渡す。継続の記録（evidence）を渡す口は `wal_standby::evidence_source` で、今ある実装 `no_evidence_source` は常に「ない」と答えるので、答えは取り直し（`no_evidence` / `not_continued` / `same_epoch_other_copy`）になる。識別を読めないときは `unobservable` で `unprovable_limit` 回まで待ち、超えたら取り直し。evidence が完全で F1 が「続けてよい」と言っても、follower は後継の S から再開する経路を持たないので**取り直し**（`continuation_not_supported`）。F1 の継続を使うときは、この 1 行と evidence の実装を差し替える。
+**identity が変わったとき**は `stats` で source の識別（epoch・incarnation・master_id・epoch の reason）を読み直す。epoch が変わっていて reason が `continued` のときだけ、non-applying の probe `repl_continuation <自分の epoch>` で継続の記録（後継が継続 commit と同じ batch に書いたもの）を読み、F1 の `decide_chain`（`chain_continuation.h`）に渡す（`wal_standby::evidence_source`、実装は `probe_evidence_source`）。reason が `continued` でなければ probe はせず取り直し（`not_continued`）。probe を知らない旧 flared・記録なし・読めない記録は `no_evidence`。識別を読めないときは `unobservable` で `unprovable_limit` 回まで待ち、超えたら取り直し。継続してよいのは、記録が完全で、follower の cursor が旧 master の最終 LSN にちょうど一致し、後継が追いついた印（caught_up）があり、S より上の最初の batch が S+1 から始まるときだけ（決定表と故障ごとの扱いは `docs/design-wal-standby-chain.md` §3・§8）。継続するときは 1 つの synced batch（epoch・master_id・cursor := S・follower 側の記録）で切り替え、続けて `STANDBY_STATE` を書き直す。途中で落ちても、DB の記録で証明できるときだけ state を追いつかせ、そうでなければ取り直し。`STANDBY_STATUS` の `continued_count` が増え、`snapshots` は増えない。
 
 取り直しの間隔は `reseed_min_interval_s` 以上空ける（snapshot の連打で master を傷めない）。
 

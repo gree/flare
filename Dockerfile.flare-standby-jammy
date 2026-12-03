@@ -1,16 +1,25 @@
-# flared for an external standby host running Ubuntu 22.04 (jammy).
+# flared as ONE binary for an external standby host (Ubuntu 22.04 jammy or newer).
 #
-# jammy's librocksdb-dev is 6.11, which has no integrated BlobDB
-# (enable_blob_files, blob GC: flared does not compile against it) and
-# cannot read the blob files of a copy written by the cluster's RocksDB.
-# RocksDB is therefore built from source at the cluster image's version
-# (Dockerfile.flare-node-rocksdb: noble's librocksdb8.9 = 8.9.1), with the
-# same compression libraries, so a snapshot taken from a cluster master
+# Every library except glibc is linked statically: RocksDB, boost, hashkit,
+# tokyocabinet, kyotocabinet, uuid, the compression libraries, libstdc++ and
+# libgcc. glibc stays dynamic (a static glibc breaks name resolution through
+# NSS, and the follower resolves its discovery host names); it is built
+# against jammy's glibc 2.35, so it runs on jammy and on every newer release.
+#
+# jammy's librocksdb-dev is 6.11, which has no integrated BlobDB (flared does
+# not compile against it) and cannot read the blob files of a copy written by
+# the cluster. RocksDB is therefore built from source at the cluster image's
+# version (Dockerfile.flare-node-rocksdb: noble's librocksdb8.9 = 8.9.1) with
+# the same compression libraries and with RTTI (a Release build of RocksDB
+# leaves it out; flared derives from rocksdb::WriteBatch::Handler), so a snapshot taken from a cluster master
 # opens here unchanged.
 #
-# The E2E wal-standby suites run their standby pod from this image when
-# FLARE_E2E_STANDBY_IMAGE names it (workflow input standby_image=jammy);
-# the cluster itself keeps the noble image.
+#   docker build -f Dockerfile.flare-standby-jammy --target binary --output out .
+#     -> out/flared (copy it to /usr/local/bin on the standby host)
+#
+# The E2E wal-standby suites run their standby pod from the last stage (a
+# plain ubuntu:jammy with only this binary) when FLARE_E2E_STANDBY_IMAGE
+# names it (workflow input standby_image=jammy); the cluster keeps its image.
 ARG ROCKSDB_VERSION=8.9.1
 
 FROM --platform=linux/x86_64 ubuntu:jammy AS builder
@@ -25,6 +34,7 @@ RUN apt-get update && apt-get install -y \
     cmake \
     curl \
     ca-certificates \
+    file \
     autoconf \
     automake \
     libtool \
@@ -39,18 +49,28 @@ RUN apt-get update && apt-get install -y \
     liblz4-dev \
     libzstd-dev \
     libbz2-dev \
+    liblzo2-dev \
+    liblzma-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://github.com/facebook/rocksdb/archive/refs/tags/v${ROCKSDB_VERSION}.tar.gz | tar xz -C /tmp \
     && cmake -S /tmp/rocksdb-${ROCKSDB_VERSION} -B /tmp/rocksdb-build \
-         -DCMAKE_BUILD_TYPE=Release -DPORTABLE=1 -DFAIL_ON_WARNINGS=OFF \
+         -DCMAKE_BUILD_TYPE=Release -DUSE_RTTI=1 -DPORTABLE=1 -DFAIL_ON_WARNINGS=OFF \
          -DWITH_SNAPPY=ON -DWITH_LZ4=ON -DWITH_ZSTD=ON -DWITH_BZ2=ON -DWITH_ZLIB=ON \
          -DWITH_GFLAGS=OFF -DWITH_TESTS=OFF -DWITH_BENCHMARK_TOOLS=OFF -DWITH_TOOLS=OFF \
-         -DROCKSDB_BUILD_SHARED=ON -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
-    && cmake --build /tmp/rocksdb-build -j"$(nproc)" --target rocksdb-shared \
+         -DROCKSDB_BUILD_SHARED=OFF -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+    && cmake --build /tmp/rocksdb-build -j"$(nproc)" --target rocksdb \
     && cmake --install /tmp/rocksdb-build \
-    && rm -rf /tmp/rocksdb-${ROCKSDB_VERSION} /tmp/rocksdb-build \
-    && ldconfig
+    && rm -rf /tmp/rocksdb-${ROCKSDB_VERSION} /tmp/rocksdb-build
+
+# Only the static archives of the non-glibc libraries stay visible to the
+# linker, so every -lfoo resolves to libfoo.a. (Only the development .so
+# links are removed; the runtime .so.N files are used by the compiler itself.)
+RUN for l in boost_program_options boost_regex boost_serialization boost_thread boost_system \
+             boost_atomic boost_chrono boost_date_time hashkit tokyocabinet kyotocabinet uuid \
+             z snappy lz4 zstd bz2 lzo2 lzma; do \
+      rm -f /usr/lib/x86_64-linux-gnu/lib$l.so; \
+    done
 
 WORKDIR /build
 COPY autogen.sh configure.ac Makefile.am config.guess config.sub depcomp install-sh missing mkinstalldirs \
@@ -60,38 +80,22 @@ COPY test/ /build/flare/test/
 
 RUN cd /build/flare \
     && ./autogen.sh \
-    && ./configure --enable-k8s-operator \
+    && LIBS="-lsnappy -llz4 -lzstd -lbz2 -llzo2 -llzma -lz -lpthread -ldl" \
+       LDFLAGS="-static-libstdc++ -static-libgcc" \
+       ./configure --enable-k8s-operator \
     && make -j"$(nproc)" \
-    && make install DESTDIR=/build/install
+    && mkdir -p /out \
+    && strip -o /out/flared src/flared/flared
 
-RUN ldd /build/install/usr/local/bin/flared | grep -q "librocksdb.so.* => /usr/local/lib/" \
-    || (echo "FATAL: flared is not linked against the built librocksdb ${ROCKSDB_VERSION}" && \
-        ldd /build/install/usr/local/bin/flared && exit 1)
+# The binary must need nothing but glibc (libc, libm, libpthread, libdl,
+# librt, the loader): fail the build loudly otherwise.
+RUN ldd /out/flared \
+    && ! ldd /out/flared | grep -vE '^\s*(linux-vdso\.so|/lib64/ld-linux-x86-64\.so|lib(c|m|pthread|dl|rt)\.so\.[0-9]+ )' \
+    && /out/flared --version
+
+FROM scratch AS binary
+COPY --from=builder /out/flared /flared
 
 FROM --platform=linux/x86_64 ubuntu:jammy
-ARG ROCKSDB_VERSION
-
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && apt-get install -y \
-    libboost-program-options1.74.0 \
-    libboost-regex1.74.0 \
-    libboost-serialization1.74.0 \
-    libboost-thread1.74.0 \
-    libboost-system1.74.0 \
-    libhashkit2 \
-    libtokyocabinet9 \
-    libkyotocabinet16v5 \
-    libsnappy1v5 \
-    liblz4-1 \
-    libzstd1 \
-    libbz2-1.0 \
-    libuuid1 \
-    zlib1g \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /usr/local/lib/librocksdb.so* /usr/local/lib/
-COPY --from=builder /build/install/usr/local/ /usr/local/
-RUN ldconfig && ldd /usr/local/bin/flared | (! grep -q "not found")
-
+COPY --from=builder /out/flared /usr/local/bin/flared
 ENTRYPOINT ["/usr/local/bin/flared"]

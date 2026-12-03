@@ -128,6 +128,7 @@ caught_up が 0 の記録も書く（継続 commit 自体は有効で、replica 
 
 1. 通常は今まで（F2）どおり、本物の expected_epoch で `repl_sync_wal` を引く。
 2. identity が変わった信号（`epoch_mismatch` など）が来たら、`stats` で識別と reason を読み（既存）、epoch が変わっていて reason が `continued` のときだけ probe（`repl_continuation <自分の epoch>`）を引く。reason が `continued` でなければ probe はしない（行 7: `not_continued`）。
+2a. probe の記録の旧最終 LSN（L）より follower の cursor が小さいとき（切替が、旧 chain の最後の batch を引く前の poll 間隔の中に来た）、**判断の前に旧 chain の末尾を旧 master から引く**。相手は、この chain で最後に whole な slice を返した source（計画的な切替では旧 master。drain の間は生きている）。要求は今までと同じ strict follow で、state の本物の epoch・incarnation・master_id を付ける（旧 master は別の履歴を拒否する）。回数は 8 slice までで、各 slice が進む間だけ続ける。接続できない・進まない・strict の検査に落ちたときはそこでやめ、そのまま 3. で判断する（cursor < L なら `behind_old_last` で取り直し、L を越えたなら `ahead_of_old_last` で取り直し）。新しい規則は増えない: 3. の判断は cursor == L のときだけ継続を許す。
 3. 純関数 `decide_chain`（§3）に、follower の chain、master の識別、probe から作った evidence（`durable` = probe が DB の記録として返したもの）と、NEXT を渡す。`待つ` は `unprovable_limit` 回まで。超えたら取り直し。
 4. `chain_continue_successor` のときだけ、**1 つの synced WriteBatch**（`storage_rocksdb::standby_continue_chain`）で次を書く:
    - epoch := E'、epoch reason := `continued`、master_id := 新、cursor := S、
@@ -146,7 +147,7 @@ caught_up が 0 の記録も書く（継続 commit 自体は有効で、replica 
 | 故障 | 後継・master 側に残るもの | follower の判断 | reason |
 |---|---|---|---|
 | 計画的 handover が完了、follower が旧 master を L まで引いていた | 継続の記録（caught_up=1）、reason `continued` | **継続**（取り直さない） | `continued` |
-| 旧 master が L まで引かせる前に止まった・follower が遅い（cursor < L） | 同上 | 取り直し（取りこぼした分は新 master から引けない） | `behind_old_last` |
+| 旧 master が L まで引かせる前に止まった・follower が遅い（cursor < L。§7 2a で旧 master から末尾を引いても L に届かない） | 同上 | 取り直し（取りこぼした分は新 master から引けない） | `behind_old_last` |
 | follower が L より先（別の chain の位置・壊れた cursor） | 同上 | 取り直し | `ahead_of_old_last` |
 | handover の abort / rollback（V2 の前） | pending を捨てる。epoch・記録は変わらない | 同じ identity が続く（切替なし）。切替が起きていれば reason が `continued` でなく記録もない | `same_identity` / `not_continued` |
 | 計画外の failover・crash の後の昇格 | epoch は進む、reason は `continued` でない。記録は古い（`stale`） | 取り直し | `not_continued` |

@@ -225,6 +225,11 @@ bool find_master(const config& c, const partition_config& p, std::string& host, 
 // {{{ F1: the repl_continuation probe (docs/design-wal-standby-chain.md §4)
 namespace {
 
+// slices of the old chain's tail fetched from the old master after a planned
+// switch (each bounded by max_batches / max_response_bytes); the tail is one
+// poll interval of writes, so a few are plenty
+const int kTailCatchUpSlices = 8;
+
 /**
  *	Reads the continuation record the new master stored with its continuation
  *	commit. Only when the master's epoch reason says `continued`, and only
@@ -276,7 +281,7 @@ class partition_runner {
 public:
 	partition_runner(const config& c, const partition_config& p, int* stopping):
 			_c(c), _p(p), _stopping(stopping), _rdb(NULL), _fatal(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
-			_unprovable(0), _waits(0), _failclosed_noted(false), _thread_started(false), _cache_port(0), _cache_at_ms(0) {
+			_unprovable(0), _waits(0), _failclosed_noted(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
 		this->_st.phase = "starting";
@@ -346,6 +351,10 @@ private:
 	std::string				_cache_host;
 	int						_cache_port;
 	uint64_t				_cache_at_ms;
+	// the source of the last whole slice of this chain: after a planned
+	// switch it is the old master, which still holds the chain's tail
+	std::string				_chain_host;
+	int						_chain_port;
 
 	static void* _entry(void* self) {
 		static_cast<partition_runner*>(self)->_run();
@@ -724,9 +733,24 @@ private:
 				view.epoch_reason = now.epoch_reason;
 			}
 			probe_evidence_source evidence(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, this->_p.partition);
-			v = judge_identity(lv, view, evidence, this->_waits, this->_c.unprovable_limit);
+			local_view judged = lv;
+			{
+				// the switch can come while the last batches of the old chain are
+				// not here yet (one poll interval): fetch them from the old master,
+				// same epoch, same strict follow, up to its last LSN and no further
+				// (design-wal-standby-chain.md §7-2). Anything short of it is decided
+				// below as before (behind_old_last: a re-seed).
+				chain_evidence ev;
+				chain_next_batch nb;
+				const chain_follower f = chain_follower_of(lv, chain_follower::cursor_ok);
+				if (evidence.read(f, view, ev, nb) && ev.has_old_last_lsn && lv.cursor < ev.old_last_lsn) {
+					this->_catch_up_tail(lv, ev.old_last_lsn, source);
+					judged = this->_local();
+				}
+			}
+			v = judge_identity(judged, view, evidence, this->_waits, this->_c.unprovable_limit);
 			if (v.act == act_continue) {
-				this->_switch_chain(lv, evidence.reply(), source);
+				this->_switch_chain(judged, evidence.reply(), source);
 				return;
 			}
 			if (v.act == act_reseed) {
@@ -738,6 +762,8 @@ private:
 			} else if (sc == sc_ok) {
 				this->_unprovable = 0;
 				this->_waits = 0;
+				this->_chain_host = host;
+				this->_chain_port = port;
 			}
 			v = judge_slice(sc, detail, this->_unprovable, this->_c.unprovable_limit);
 		}
@@ -768,6 +794,48 @@ private:
 		case act_continue:
 			return;						// handled above (the switch), never reaches here
 		}
+	}
+
+	// F1: the tail of the old chain from the source of its last whole slice
+	// (the old master, alive while it drains). Strict follow, the state's own
+	// epoch and identity: the old master refuses anything else. Bounded: a few
+	// slices and only while each one advances. Never past `old_last`: a batch
+	// beyond it ends the catch-up (the decision then sees ahead_of_old_last).
+	void _catch_up_tail(const local_view& lv, uint64_t old_last, const std::string& new_source) {
+		if (this->_chain_host.empty()) {
+			return;
+		}
+		const std::string from = this->_chain_host + ":" + boost::lexical_cast<std::string>(this->_chain_port);
+		if (from == new_source) {
+			return;
+		}
+		uint64_t cursor = lv.cursor;
+		for (int i = 0; i < kTailCatchUpSlices && cursor < old_last && !this->_stop(); i++) {
+			shared_connection c(bounded_connection(this->_chain_host, this->_chain_port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms));
+			if (c->open() < 0) {
+				log_notice("partition %d: the old chain's tail (%llu..%llu) cannot be fetched from %s: no connection",
+					this->_p.partition, (unsigned long long)cursor, (unsigned long long)old_last, from.c_str());
+				return;
+			}
+			op_repl_sync_wal* op = new op_repl_sync_wal(c, this->_rdb);
+			op->set_follow_strict(true);
+			op->set_expected_source(lv.state.incarnation, lv.state.master_id);
+			(void)op->run_client_follow(cursor, lv.master_id, lv.epoch, lv.incarnation, this->_c.max_batches, this->_c.max_response_bytes);
+			const int client_result = static_cast<int>(op->get_client_result());
+			const std::string wire_fault = op->get_wire_fault();
+			delete op;
+			std::string detail;
+			const uint64_t after = this->_rdb->get_repl_last_lsn();
+			if (classify_slice(client_result, wire_fault, detail) != sc_ok || after <= cursor) {
+				log_notice("partition %d: the old chain's tail stops at %llu (old master's last %llu) from %s (%s)",
+					this->_p.partition, (unsigned long long)after, (unsigned long long)old_last, from.c_str(),
+					detail.empty() ? "no progress" : detail.c_str());
+				return;
+			}
+			cursor = after;
+		}
+		log_notice("partition %d: the old chain's tail fetched from %s up to %llu (old master's last %llu)",
+			this->_p.partition, from.c_str(), (unsigned long long)cursor, (unsigned long long)old_last);
 	}
 
 	// F1: the decision said the chain continues on the new master. ONE synced

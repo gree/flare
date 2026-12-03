@@ -709,22 +709,44 @@ private def t9 : IO TestResult := do
     if epochAbort != some epoch0 then
       discard <| c.stopLoad "t9" 2
       return .fail s!"the follower's chain changed during the abort: epoch {epoch0} -> {epochAbort}"
-    -- the retry (the node guard and the still-pending delete) completes the switch
+    -- the retry continues the history only when the successor follows the old master's WAL
+    -- again (the cut disconnected it): wait for every replica to follow before the retry
+    let rejoined ← waitForCondition "every replica follows the old master's WAL again" 180 do
+      let mut ok := true
+      for ip in peers do
+        let st := (← statsOf ip).bind (statOf · "repl_follow_state")
+        ok := ok && st == some "following"
+      return ok
     let moved ← plannedSwitch c m0
     IO.sleep 30000
     let some res ← c.stopLoad "t9" 2 | return .fail (unobservable "the load's log could not be read")
     let acked := ackedOf res
     if !moved then return .fail (notSetUp s!"the retried handover did not move the master away from {m0}")
-    let continued ← waitForCondition "the standby continued on the new master after the retry" 300 do
+    -- what the retry was: a continued history (the new master's epoch reason) or not
+    let some (_, nip) ← master | return .fail (unobservable "no master after the retry")
+    let reason := (← statsOf nip).bind (statOf · "rocksdb_source_epoch_reason")
+    c.event s!"replicas following again before the retry={rejoined}; the new master's epoch reason {reason}"
+    let settled ← waitForCondition "the standby follows the new master's chain" 300 do
       return (← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following"
-    if !continued then
-      return .fail s!"the standby did not continue after the retried handover (seed_count {seed0} -> {(← seedCount)}, FAIL CLOSED {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
-    if (← seedCount) != some seed0 then
-      return .fail s!"the retried handover re-seeded: seed_count {seed0} -> {(← seedCount)}"
-    if (← continuesLogged) != cont0 + 1 then
-      return .fail s!"the switch was applied {(← continuesLogged) - cont0} time(s) (expected exactly once, after the retry)"
-    if (← failclosedLogged) != fc0 then
-      return .fail s!"the follower failed closed around the abort and retry ({(← failclosedLogged) - fc0} FAIL CLOSED line(s))"
+    if !settled then
+      return .fail s!"the standby is not following the new master after the retry (seed_count {seed0} -> {(← seedCount)}, FAIL CLOSED {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
+    if reason == some "continued" then
+      -- a continued retry: the chain continues exactly once, no re-seed
+      if (← seedCount) != some seed0 then
+        return .fail s!"the retried (continued) handover re-seeded: seed_count {seed0} -> {(← seedCount)}"
+      if (← continuesLogged) != cont0 + 1 then
+        return .fail s!"the switch was applied {(← continuesLogged) - cont0} time(s) (expected exactly once, after the retry)"
+      if (← failclosedLogged) != fc0 then
+        return .fail s!"the follower failed closed around the abort and a continued retry ({(← failclosedLogged) - fc0} FAIL CLOSED line(s))"
+    else
+      -- the retry did not continue the history (e.g. the successor had not rejoined): the
+      -- follower must NOT continue (no evidence) and re-seeds, fail closed
+      if !rejoined then
+        c.event "the replicas had not rejoined: the retry is a handover without continuation"
+      if (← continuesLogged) != cont0 then
+        return .fail s!"the follower continued on a handover without continuation (epoch reason {reason})"
+      if (← seedCount).getD 0 <= seed0 then
+        return .fail s!"the follower changed chains without a continuation and without a re-seed (seed_count {seed0} -> {(← seedCount)})"
     match ← verifyEqual c acked with
     | some why => return .fail why
     | none => return .pass

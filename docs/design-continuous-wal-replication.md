@@ -662,9 +662,22 @@ connection, a desync) is not a copy:
   operator records the seed exactly as for a push whose tail succeeded. The
   history record itself is untouched by a failed push (the discarded copy was
   never recorded; no seed receipt of it was ever adopted). A crash between the
-  swap and the discard still loses the chain (the sentinel discards the DB at
-  the next open): the operator then holds the partition (fail closed), as for
-  any copy it cannot prove. A push whose tail succeeds is unchanged.
+  swap and the discard (or a restart while the tail is awaited) takes the same
+  path at the next open: `swap_in_snapshot` writes, durably and BEFORE the old
+  copy is destroyed, the replaced copy id (first line) and the chain it carried
+  (the rest) into the restore sentinel of a seeding push. `open()` discards the
+  DB as before, then — on the empty copy it has just made — records that chain
+  plus "replaced copy -> empty copy" exactly as `abandon_snapshot_tail` does,
+  and only then removes the sentinel (a crash in between discards the empty
+  copy again and retries from the sentinel, so the chain is never lost). A
+  non-seeding push, or an old-format empty sentinel, writes nothing (the copy
+  is discarded with no chain, as before; the operator then holds the partition,
+  fail closed). A sentinel that cannot be read, or whose content is not a copy
+  id followed by `<pred> <succ> <epoch>` lines, is never taken for an empty
+  one: `open()` refuses and keeps both the DB and the sentinel (discarding by
+  it would drop the chain for good). Cutter test
+  `test_push_tail_restart_discard_keeps_receipt_chain_to_the_recorded_copy`.
+  A push whose tail succeeds is unchanged.
 - the source retries a failed push before it falls back to the dump
   (`handler_dump_replication.cc`: up to 4 retries, 10 s apart; a decline or a
   refused connection is final). E2E `snapshot-push-tail-failclosed` 14 showed

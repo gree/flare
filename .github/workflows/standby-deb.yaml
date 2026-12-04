@@ -28,8 +28,10 @@ concurrency:
   group: standby-deb-${{ github.ref }}
   cancel-in-progress: false
 
+# Building and testing runs with read access only (also for pull requests);
+# only the release job of a tag can write, and it runs no repository code.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   deb:
@@ -85,15 +87,57 @@ jobs:
               -v "$PWD/packaging/flare-standby/test-deb.sh:/t.sh:ro" "$img" sh /t.sh
           done
 
+      - name: Upgrade with systemd running (Ubuntu 22.04 and 24.04)
+        # Two builds of the same binary (0.0.0~test1, ~test2): the running
+        # plain unit and a template instance must be restarted onto the new
+        # binary, a stopped instance stays stopped, removal stops them all.
+        run: |
+          mkdir -p upgrade
+          for v in 1 2; do
+            packaging/flare-standby/build-deb.sh out/flared "0.0.0~test$v" upgrade >/dev/null
+          done
+          for base in ubuntu:jammy ubuntu:noble; do
+            echo "== $base"
+            docker build -q -f packaging/flare-standby/test-systemd.Dockerfile \
+              --build-arg BASE="$base" -t flare-standby-systemd .
+            docker run -d --name fst --privileged --cgroupns=host \
+              -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
+              -v "$PWD/upgrade:/pkg:ro" flare-standby-systemd
+            ok=0
+            for _ in $(seq 1 30); do
+              st=$(docker exec fst systemctl is-system-running 2>/dev/null || true)
+              case "$st" in running|degraded) ok=1; break ;; esac
+              sleep 1
+            done
+            [ "$ok" = 1 ] || { docker logs fst; exit 1; }
+            docker exec fst sh /test/test-deb-upgrade.sh
+            docker rm -f fst
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: flare-standby-deb
           path: dist/
 
+  release:
+    # Attaches the tested .deb to the tag's release. It checks out nothing:
+    # it only downloads the artifact of the deb job.
+    if: ${{ github.ref_type == 'tag' }}
+    needs: deb
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flare-standby-deb
+          path: dist
+
       - name: Attach to the release of the tag
-        if: ${{ github.ref_type == 'tag' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then

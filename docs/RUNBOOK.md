@@ -1123,7 +1123,7 @@ the new cluster. It pushes each partition's proven copy with
 replicas. Writes the old cluster acknowledged after the standby's last `cursor`
 are not in the standby. Verify counts and contents before switching clients.
 Steps, exit codes, retries and the comparison with the other paths:
-docs/WAL_STANDBY_FOLLOW.md §8.
+docs/WAL_STANDBY_FOLLOW.md §9.
 
 ### FlareBackupStale (warning) {#backup-stale}
 

@@ -1,6 +1,6 @@
 /-
   E2E/Tests/WalStandbyRestore.lean — rebuilding a NEW cluster from the external standby
-  (issue flare-wal-standby-restore, F4; docs/WAL_STANDBY_FOLLOW.md §8).
+  (issue flare-wal-standby-restore, F4; docs/WAL_STANDBY_FOLLOW.md §9).
 
   A real source cluster (2 partitions x 2 replicas, rocksdb on PVCs) is written under a client-like
   load (LoadWriter: every write recorded with its reply) while the product's own
@@ -137,7 +137,7 @@ done
 private def indentBlock (s : String) (n : Nat) : String :=
   String.intercalate "\n" (((s.splitOn "\n").filter (· != "")).map fun l => "".pushn ' ' n ++ l)
 
-private def standbyPodYaml : String := s!"apiVersion: v1
+private def standbyPodYaml (image pull : String) : String := s!"apiVersion: v1
 kind: Pod
 metadata:
   name: {standbyPod}
@@ -148,8 +148,8 @@ spec:
   restartPolicy: Never
   containers:
     - name: standby
-      image: {srcCfg.flaredImage}
-      imagePullPolicy: {pullPolicyFor srcCfg.flaredImageOverride}
+      image: {image}
+      imagePullPolicy: {pull}
       command: [\"sh\", \"-c\"]
       args:
         - |
@@ -566,7 +566,8 @@ def suite : TestSuite := {
     cleanupCluster srcCfg
     deployCluster srcCfg
     discard <| waitClusterSettled srcCfg
-    match ← kubectlApplyStdin standbyPodYaml with
+    let (image, pull) ← standbyImage srcCfg
+    match ← kubectlApplyStdin (standbyPodYaml image pull) with
     | .ok _ => pure ()
     | .error e => throw (IO.userError s!"the standby pod could not be created: {e.take 300}")
     if !(← kubectlWaitReady s!"pod/{standbyPod}" srcNs 180) then

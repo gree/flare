@@ -235,7 +235,6 @@ E2E は `wal-standby-restore`（`flare_operator/FlareOperator/E2E/Tests/WalStand
 
 ## 10. まだないもの
 
-- F1 の継続の記録は flared がまだ書かない。それまで、計画的な切替も含めて master が変わるたびに取り直しになる。
 - master 側の metrics・警報は §8。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。
 - source の位置が 0（空の master）のときは cursor が 0 のままなので seed が受け入れられず、取り直しを繰り返す（`reseed_min_interval_s` の間隔で）。実際の partition では起きない。
 - kind の E2E は `wal-standby-follow`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyFollow.lean`）。CI の dispatch は coder。

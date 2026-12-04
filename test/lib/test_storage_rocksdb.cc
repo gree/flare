@@ -4993,6 +4993,9 @@ void test_restore_swap_rechecks_the_reservation() {
 	cut_assert_false(dest->restore_reservation_held("a"));
 	cut_assert_equal_int(0, dest->release_restore("a"));
 	cut_assert_equal_int(0, storage_get_string(dest, "k", out));
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
 
 // ---- snapshot PUSH tail (fail closed) ----------------------------------
 

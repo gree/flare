@@ -103,7 +103,7 @@ jobs:
             {"group":"history-promotion","suites":"history-held,history-firstbuild,history-intent-restart,history-masterless,promotion-disconnected-follower,promotion-disconnected-follower-empty,promotion-proxy-only-copy"},
             {"group":"failover-data","suites":"replace-nodes,failover-during-replication,data-survival-failover,pvc-data-survival,backup-restore,continuous-replication-enable,continuous-replication-multipart-enable"},
             {"group":"breaker-migration","suites":"circuit-breaker,operator-restart,blue-green-migration,continuous-replication-lag-hold-expiry,copy-identity"},
-            {"group":"authority","unit":true,"suites":"topology-authority,resync-failure-self-demote,snapshot-push-seed"},
+            {"group":"authority","unit":true,"suites":"topology-authority,resync-failure-self-demote,snapshot-push-seed,snapshot-push-tail-failclosed"},
             {"group":"cluster-init","suites":"partition-reduction,continuous-replication-lag-hold,cluster-init"},
             {"group":"repair","suites":"replica-repair,prepare-evidence,native-metrics,continuous-replication-upgrade,continuous-replication-lag-hold-unreadable"},
             {"group":"node-ops-switch-a","suites":"node-ops-switch-delete,node-ops-switch-rolling"},

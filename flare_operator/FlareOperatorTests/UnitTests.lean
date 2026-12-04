@@ -28,7 +28,9 @@ import FlareOperator.StateMachine.K8sReconciler
 import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.K8s.Bridge
 import FlareOperator.E2E.TraceMatch
+import FlareOperator.E2E.WithheldRetry
 import FlareOperator.E2E.Helpers
+import FlareOperator.Flare.Protocol
 import FlareOperator.E2E.PromotionTimeline
 import FlareOperator.StateMachine.SourceEligibility
 import FlareOperator.StateMachine.RebuildConcurrency
@@ -1194,6 +1196,34 @@ private def checkTopologyDelivery (ctx : Ctx) : IO Unit := do
     (FlareOperator.Server.pendingTopologyAfterAttempt (some 100) 110 false == some 100)
   check ctx "confirmed latest map clears pending delivery"
     (FlareOperator.Server.pendingTopologyAfterAttempt (some 100) 110 true == none)
+  -- topology-authority "lease unreadable" (CI 46829523080): what proves a
+  -- withheld map was delivered
+  let held := 8589934593
+  let seedRetry := "[flare-operator] retrying an unconfirmed topology send (pending v12884901888; publishing v12884901888)"
+  let coverRetry := "[flare-operator] retrying an unconfirmed topology send (pending v8589934592; publishing v8589934594)"
+  check ctx "a retry line covers the withheld version when pending <= held <= publishing"
+    (FlareOperator.E2E.WithheldRetry.retryCovers coverRetry held)
+  check ctx "a restarted process's startup-seed retry (pending above held) does not cover it"
+    (!FlareOperator.E2E.WithheldRetry.retryCovers seedRetry held)
+  check ctx "a retry publishing below the withheld version does not cover it"
+    (!FlareOperator.E2E.WithheldRetry.retryCovers
+      "[flare-operator] retrying an unconfirmed topology send (pending v8589934590; publishing v8589934592)" held)
+  check ctx "no retry line covers nothing"
+    (!FlareOperator.E2E.WithheldRetry.retryCovers "" held)
+  check ctx "a survivor at a higher generation supersedes the withheld map"
+    (FlareOperator.E2E.WithheldRetry.supersededByNewGeneration held (some 12884901888))
+  check ctx "a survivor at the same generation does not supersede (could be the older map)"
+    (!FlareOperator.E2E.WithheldRetry.supersededByNewGeneration held (some 8589934594))
+  check ctx "an unreadable survivor never supersedes"
+    (!FlareOperator.E2E.WithheldRetry.supersededByNewGeneration held none)
+  check ctx "restarted operator: delivery is the higher generation, not a retry line"
+    (FlareOperator.E2E.WithheldRetry.withheldDelivered true seedRetry held (some 12884901888))
+  check ctx "restarted operator whose survivor stayed in the old generation is not delivered"
+    (!FlareOperator.E2E.WithheldRetry.withheldDelivered true seedRetry held (some held))
+  check ctx "surviving operator: only a covering retry line counts, a newer generation alone does not"
+    (!FlareOperator.E2E.WithheldRetry.withheldDelivered false seedRetry held (some 12884901888))
+  check ctx "surviving operator with a covering retry line is delivered"
+    (FlareOperator.E2E.WithheldRetry.withheldDelivered false coverRetry held (some 8589934594))
   -- CI 38081479454: a registration between the pass's read and its send
   check ctx "a pass's snapshot is sent only while the live map still has its version"
     (FlareOperator.Server.snapshotStillLive 4294967296 4294967296)
@@ -2356,6 +2386,10 @@ private def checkAuthoritativeHistory (ctx : Ctx) : IO Unit := do
   check ctx "history (seed): the recorded holder's copy replaced by a seed is followed through the chain recorded-copy -> current copy (reason seed, healthy): gen+1, reason seed"
     (match seed st 0 "m" (Seen.modern bSd hSeed true false seedChain "seed") "t" with
       | (s', .recorded 0 r _) => r.gen == 4 && r.reason == "seed" && r.binding.copyId == "w9:1" && s'.recorded 0 == some hSeed | _ => false)
+  check ctx "history (seed): a push whose tail failed (copy discarded, an empty copy took its place) and was then repeated is followed through recorded -> empty -> seeded; without the carried link the walk is not provable"
+    ((match seed st 0 "m" (Seen.modern bSd hSeed true false [⟨"u1:3", "e0:1", "9:reset"⟩, ⟨"e0:1", "w9:1", "7:src"⟩] "seed") "t" with
+      | (_, .recorded 0 r _) => r.reason == "seed" && r.binding.copyId == "w9:1" | _ => false)
+      && (seed st 0 "m" (Seen.modern bSd hSeed true false [⟨"e0:1", "w9:1", "7:src"⟩] "seed") "t").1 == st)
   check ctx "history (seed): a node that is not the recorded holder, a chain that does not reach the current copy, or no chain changes nothing"
     ((seed st 0 "s" (Seen.modern bSd hSeed true false seedChain "seed") "t").1 == st
       && (seed st 0 "m" (Seen.modern bSd hSeed true false [⟨"u9:3", "w9:1", "7:src"⟩] "seed") "t").1 == st
@@ -3534,6 +3568,42 @@ def checkMigrationForwardGate (ctx : Ctx) : IO Unit := do
 
 private def hasSub (s sub : String) : Bool := (s.splitOn sub).length > 1
 
+open FlareOperator.E2E.Helpers FlareOperator.Flare in
+/-- SAF-09 "index served" is judged only by a positive `node sync` answer
+    (flare-first-build-no-crashloop): a pending operator is NOT serving. -/
+def checkIndexProbe (ctx : Ctx) : IO Unit := do
+  let served (raw : String) := classifyIndexProbe raw == .served
+  let pending := serializeResponse firstBuildPendingResponse
+  let n1 : FlareNode := { serverName := "a-0.svc", serverPort := 12121, role := .Master, state := .Active, partition := 0 }
+  let n2 : FlareNode := { serverName := "a-1.svc", serverPort := 12121, role := .Slave, state := .Active, partition := 0 }
+  -- negative control: the operator's own pending answer, and its shell wrapping
+  check ctx "index probe: the operator's first-build pending answer is NOT served"
+    (!served pending)
+  check ctx "index probe: pending answer through the probe wrapper is observed as not serving (some false)"
+    (indexProbeState (pending ++ "\n\nPROBE_END\n") == some false)
+  -- positive control: a normal index answer, with and without nodes
+  check ctx "index probe: a normal index answer (NODE lines + END) is served"
+    (served (serializeNodeList [n1, n2]))
+  check ctx "index probe: an index with no nodes yet (END alone) is served"
+    (served "END\r\n")
+  check ctx "index probe: a normal answer through the probe wrapper is observed as serving (some true)"
+    (indexProbeState (serializeNodeList [n1, n2] ++ "\nPROBE_END\n") == some true)
+  -- fail closed
+  check ctx "index probe: a bare connect (empty answer) is not served"
+    (!served "" && !served "\n")
+  check ctx "index probe: a connect with silence through the wrapper is not serving (some false)"
+    (indexProbeState "\nPROBE_END\n" == some false)
+  check ctx "index probe: SERVER_ERROR of any other kind is not served"
+    (!served "SERVER_ERROR out of memory\r\n" && !served "ERROR\r\n")
+  check ctx "index probe: an answer without END (cut off / timeout) is not served"
+    (!served "NODE a-0.svc 12121 0 0 0 0 1\r\n")
+  check ctx "index probe: a garbled or unknown answer is not served"
+    (!served "garbage\r\nEND\r\n" && !served "NODE a b c\r\nEND\r\n" && !served "VERSION 1.0\r\n")
+  check ctx "index probe: a pending answer followed by END is not served"
+    (!served (pending ++ "END\r\n"))
+  check ctx "index probe: an unreachable pod or a probe that did not run is not observed (none)"
+    (indexProbeState "UNREACHABLE\n" == none && indexProbeState "" == none)
+
 open FlareOperator.K8s.Bridge in
 /-- Opt-in cross-cluster snapshot-push switch (default unchanged). -/
 def checkSnapshotPushSwitch (ctx : Ctx) : IO Unit := do
@@ -3667,6 +3737,7 @@ def run : IO UInt32 := do
   checkStaleR3RefillUntracked ctx
   checkMigrationForwardGate ctx
   checkSnapshotPushSwitch ctx
+  checkIndexProbe ctx
   let failures ← ctx.failures.get
   let n ← ctx.count.get
   IO.println s!"1..{n}"

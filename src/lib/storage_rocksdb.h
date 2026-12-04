@@ -235,6 +235,16 @@ protected:
 	string _rebuilt_from_epoch;
 	string _copy_id;
 	bool _copy_identity_consistent = false;
+	// swap_in_snapshot(hold_for_tail): the swapped copy awaits its WAL tail;
+	// and the id the SOURCE's metadata family had in the checkpoint (-1 =
+	// none). Guarded by _mutex_generations.
+	bool _snapshot_tail_pending = false;
+	int64_t _inherited_meta_cf_id = -1;
+	// the copy a tail-awaiting SEED replaced and the chain it carried: kept
+	// until the tail is applied, so a discard can hand them on to the empty
+	// copy that replaces the part-way one (see abandon_snapshot_tail)
+	string _tail_pred_copy;
+	string _tail_pred_chain;
 	// COPY RETENTION (design §3): this instance is a staging copy at
 	// data_dir/staging-<attempt>, not the live one. It is never in the map,
 	// never read, never a source; only the switch makes it live.
@@ -459,7 +469,16 @@ protected:
 	string _restore_pending_path() const;
 	// 0: nothing to do or discarded cleanly. -1: a half-restored DB is on
 	// disk and could NOT be removed — the caller must not open it.
-	int _discard_incomplete_restore();
+	// pred / pred_chain: what the sentinel carried (the copy the interrupted
+	// push replaced and the chain it held; both empty for an old-format
+	// sentinel or a non-seed restore). When pred is set the sentinel is KEPT
+	// until open() has recorded the chain on the empty copy
+	// (_record_discarded_restore_chain).
+	// -1 also when the sentinel cannot be read or is malformed (DB and
+	// sentinel kept: never taken for an old-format empty one)
+	int _discard_incomplete_restore(string& pred, string& pred_chain);
+	static bool _parse_restore_sentinel(const string& content, string& pred, string& pred_chain);
+	void _record_discarded_restore_chain(const string& pred, const string& pred_chain);
 	// in-place restore (docs/plan-inplace-restore-retention.md): the switch
 	// the restore hook prepared (RESTORE.switch naming staging-<attempt>)
 	int _apply_restore_switch();
@@ -802,8 +821,33 @@ public:
 	// the same synced batch as the restore marker, and the epoch reason is
 	// "seed" — the operator's authoritative history follows a seed only
 	// through that receipt.
-	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false,
+	// `hold_for_tail` (the push receiver, whose WAL tail follows the swap): the
+	// restore is NOT complete at the swap. The incomplete-restore sentinel is
+	// kept and the copy counts as part-way (snapshot_tail_pending: no
+	// promotion, no read source, copy_partial reported) until
+	// complete_snapshot_tail(); a crash before that discards the copy at open.
+	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false, bool hold_for_tail = false,
 			const string& expect_restore_id = string());
+	// a restore id passed where hold_for_tail stands (a string literal converts
+	// to bool) must not compile
+	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, const char* expect_restore_id) = delete;
+	// the tail was received, verified and applied up to WEND: the copy is whole
+	int complete_snapshot_tail();
+	// the tail failed (bad batch, lost connection, no WEND): the swapped copy
+	// is discarded (hard_reset: an empty copy, as before the push); if that
+	// fails it stays unfit (no master, no source, no read binding, copy_partial)
+	// and the next start discards it
+	void abandon_snapshot_tail(const char* why);
+	bool snapshot_tail_pending();
+	// Rewrite a WAL-tail batch of the SOURCE for this copy. Column families are
+	// matched by what they ARE, not by the source's numeric ids: the default
+	// family maps to ours; the source's replication-metadata family (whose id
+	// this copy dropped and recreated at the swap) is not applied — that data is
+	// in the source's sequence space and the swap resets it. Reserved keys of
+	// the default family are not applied either (this copy's own identity and
+	// cursor). Anything else (an unknown family, a merge, a range delete)
+	// refuses the batch: returns -1 with the reason in `why`.
+	int rewrite_snapshot_tail_batch(const rocksdb::WriteBatch& in, rocksdb::WriteBatch& out, string& why);
 	// Prepare (wipe + mkdir) the receive-side staging dir and return its
 	// path. Kept inside storage so callers never hand-construct DB paths.
 	int prepare_snapshot_staging(string& out_dir);
@@ -879,6 +923,11 @@ public:
 	// and resumable: called from inside the applier's window, never as a
 	// long sweep. Returns how many were dropped.
 	uint64_t collect_tombstones(uint64_t budget = 256);
+	// Repeated collect_tombstones passes (each under its own apply lock) until
+	// every row has been seen or max_passes ran. The follower calls it once a
+	// response has been applied, so a replica that caught up in few windows,
+	// or that is idle, keeps no tombstone its position has passed.
+	uint64_t collect_tombstones_until_swept(uint64_t budget = 256, unsigned max_passes = 16);
 private:
 	// Same, with _repl_apply_lock already held exclusively.
 	uint64_t _collect_tombstones_locked(uint64_t budget);

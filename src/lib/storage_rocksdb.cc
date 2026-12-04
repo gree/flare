@@ -979,8 +979,16 @@ int storage_rocksdb::new_copy_identity(const char* why) {
 		r = copy_fs::write_file_durable(this->_data_path, copy_fs::kCopyIdFile, id);
 		log_notice("copy identity: %s (%s)", id.c_str(), why);
 	}
-	// a DIFFERENT copy is live now (swap, switch, reset): a partial marker
-	// left by a merge described the copy that is gone
+	// a DIFFERENT copy is live now (swap, switch, reset): a tail still
+	// awaited, and a partial marker left by a merge, described the copy that
+	// is gone (its sentinel with it: it would discard THIS copy at the next open)
+	if (r == 0 && !this->_staging && this->snapshot_tail_pending()) {
+		pthread_rwlock_wrlock(&this->_mutex_generations);
+		this->_snapshot_tail_pending = false;
+		pthread_rwlock_unlock(&this->_mutex_generations);
+		unlink(this->_restore_pending_path().c_str());
+		log_notice("a different copy replaced the one awaiting its snapshot tail", 0);
+	}
 	if (r == 0 && !this->_staging) {
 		struct stat pst;
 		if (::stat((this->_data_dir + "/copy.partial").c_str(), &pst) == 0) {
@@ -1882,7 +1890,9 @@ int storage_rocksdb::open() {
 	}
 
 	// Never expose a half-restored copy (design §3.9(D)).
-	if (!this->_staging && this->_discard_incomplete_restore() < 0) {
+	string discarded_pred;
+	string discarded_chain;
+	if (!this->_staging && this->_discard_incomplete_restore(discarded_pred, discarded_chain) < 0) {
 		log_err("storage open refused: an interrupted restore could not be cleaned up", 0);
 		return -1;
 	}
@@ -2032,6 +2042,9 @@ int storage_rocksdb::open() {
 
 	if (!this->_staging) {
 		this->recover_bulk_pending();
+		if (!discarded_pred.empty()) {
+			this->_record_discarded_restore_chain(discarded_pred, discarded_chain);
+		}
 	}
 
 	log_notice("storage open (path=%s, type=%s, master_id=%s, sync_writes=%s, wal_ttl=%llus, wal_size_limit=%lluMB)",
@@ -3064,11 +3077,63 @@ int storage_rocksdb::_apply_restore_switch() {
 	return 0;
 }
 
-int storage_rocksdb::_discard_incomplete_restore() {
+/**
+ *	A seeding push's restore sentinel: "<copy id>\n" then the replaced copy's
+ *	receipt chain, one "<pred> <succ> <epoch>" line each. false for anything
+ *	else (the caller fails closed).
+ */
+bool storage_rocksdb::_parse_restore_sentinel(const string& content, string& pred, string& pred_chain) {
+	const size_t nl = content.find('\n');
+	pred = content.substr(0, nl);
+	pred_chain = nl == string::npos ? string() : content.substr(nl + 1);
+	if (pred.empty() || pred.find_first_of(" \t\r") != string::npos) {
+		return false;
+	}
+	istringstream in(pred_chain);
+	string l;
+	while (getline(in, l)) {
+		if (l.empty()) {
+			continue;
+		}
+		istringstream f(l);
+		string a, b, c, extra;
+		if (!(f >> a >> b >> c) || (f >> extra)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+int storage_rocksdb::_discard_incomplete_restore(string& pred, string& pred_chain) {
 	const string pending = this->_restore_pending_path();
 	struct stat sb;
 	if (stat(pending.c_str(), &sb) != 0) {
 		return 0;
+	}
+	// The sentinel of a seeding push names the copy it replaced (first line)
+	// and the receipt chain that copy carried (the rest). Only a sentinel that
+	// is read and really empty (old format / non-seed) carries nothing: one
+	// that cannot be read, or whose content is not that shape, is NOT taken
+	// for an empty one — discarding by it would drop the chain for good.
+	// FAIL CLOSED: refuse to open, keep the DB and the sentinel (the next
+	// start reads it again; a person can inspect it).
+	pred.clear();
+	pred_chain.clear();
+	{
+		string content;
+		string rerr;
+		if (copy_fs::read_small_file_status(pending, content, &rerr) != copy_fs::file_present) {
+			log_err("CRITICAL: the restore sentinel [%s] exists but cannot be read (%s) -> refusing to open (the DB and the sentinel are kept)",
+				pending.c_str(), rerr.c_str());
+			return -1;
+		}
+		if (!content.empty() && !_parse_restore_sentinel(content, pred, pred_chain)) {
+			log_err("CRITICAL: the restore sentinel [%s] is not a copy id followed by receipt-chain lines -> refusing to open (the DB and the sentinel are kept)",
+				pending.c_str());
+			pred.clear();
+			pred_chain.clear();
+			return -1;
+		}
 	}
 	log_err("an interrupted snapshot restore was found (sentinel=%s): the DB holds the source's data with our replication metadata unset -> discarding it and starting empty; reconstruction will reseed",
 		pending.c_str());
@@ -3079,6 +3144,11 @@ int storage_rocksdb::_discard_incomplete_restore() {
 		log_err("failed to remove the half-restored DB dir [%s] -> refusing to open it", this->_data_path.c_str());
 		return -1;
 	}
+	if (!pred.empty()) {
+		// the sentinel stays until the chain is on the empty copy (a crash in
+		// between discards the empty copy again and retries from the sentinel)
+		return 0;
+	}
 	if (unlink(pending.c_str()) != 0 && errno != ENOENT) {
 		// The data is gone, so opening is safe, but leaving the sentinel
 		// would discard the NEXT (good) restore as well.
@@ -3087,6 +3157,26 @@ int storage_rocksdb::_discard_incomplete_restore() {
 		return -1;
 	}
 	return 0;
+}
+
+void storage_rocksdb::_record_discarded_restore_chain(const string& pred, const string& pred_chain) {
+	// Same shape as abandon_snapshot_tail: the replaced copy's chain, ending
+	// with "replaced -> empty copy", so a later push that completes is still
+	// reachable from the copy the operator recorded.
+	const string pending = this->_restore_pending_path();
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	const string chain = _append_bulk_chain(pred_chain, pred + " " + this->get_copy_id() + " " + this->get_source_epoch());
+	const int r = this->_persist_generation(kBulkChainKey, chain);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	if (r < 0) {
+		log_err("CRITICAL: the receipt chain of the copy discarded at start could not be recorded: a later push is not adopted by the operator until the partition is recovered by hand", 0);
+	}
+	// either way the sentinel goes now: left in place it would discard the
+	// next good copy (and the writes made meanwhile)
+	if (unlink(pending.c_str()) != 0 && errno != ENOENT) {
+		log_err("the discarded restore's sentinel [%s] could not be removed: %s", pending.c_str(), util::strerror(errno));
+	}
+	copy_fs::fsync_dir(this->_data_dir);
 }
 
 int storage_rocksdb::create_snapshot_checkpoint(string& out_path, uint64_t& out_seq) {
@@ -4417,7 +4507,7 @@ namespace {
 	}
 }
 
-int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, const string& expect_restore_id) {
+int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
 	if (this->_refuse_if_switch_unresolved("swap_in_snapshot")) {
 		return -1;
 	}
@@ -4467,6 +4557,10 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 	// reconstruction (balance 0, readiness-gated NotReady), so nothing
 	// user-visible is interrupted.
 	this->_wholelock_wrlock_copy_change();
+	pthread_rwlock_wrlock(&this->_mutex_generations);
+	this->_snapshot_tail_pending = false;
+	this->_inherited_meta_cf_id = -1;
+	pthread_rwlock_unlock(&this->_mutex_generations);
 
 	// SEED receipt inputs, taken BEFORE the old copy is torn down: the copy
 	// this replaces, and the chain it already carries (a bulk before the seed
@@ -4514,14 +4608,18 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 		// source cannot serve this purpose: the checkpoint carries the
 		// SOURCE's copies of them.
 		{
+			// A seeding push also writes into the sentinel the copy it replaces
+			// (first line) and the receipt chain that copy carried (the rest):
+			// a start that discards this copy by the sentinel hands them on to
+			// the empty copy (_record_discarded_restore_chain), as
+			// abandon_snapshot_tail does in process. Written durably: the old
+			// copy, which held the chain, is destroyed next.
 			const string pending = this->_restore_pending_path();
-			FILE* fp = fopen(pending.c_str(), "w");
-			if (fp == NULL) {
-				log_err("swap_in_snapshot: could not create the restore sentinel [%s]: %s -> refusing the swap",
-					pending.c_str(), util::strerror(errno));
+			const string content = (seed && !seed_pred.empty()) ? seed_pred + "\n" + seed_old_chain : string();
+			if (copy_fs::write_file_durable(this->_data_dir, ".flare_restore_pending", content) < 0) {
+				log_err("swap_in_snapshot: could not create the restore sentinel [%s] -> refusing the swap", pending.c_str());
 				break;
 			}
-			fclose(fp);
 		}
 
 		if (remove_tree(this->_data_path) != 0) {
@@ -4592,6 +4690,11 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 			// cursor is about to be set to the checkpoint sequence, and the
 			// positional rule refuses everything at or below it.
 			if (this->_cf_meta != NULL) {
+				// the id the SOURCE's batches name this family by (the tail
+				// that follows a push); the recreated one gets another
+				pthread_rwlock_wrlock(&this->_mutex_generations);
+				this->_inherited_meta_cf_id = static_cast<int64_t>(this->_cf_meta->GetID());
+				pthread_rwlock_unlock(&this->_mutex_generations);
 				this->_tomb_set(0, false, "metadata family being dropped (snapshot swap)");
 				rocksdb::Status ds = this->_db->DropColumnFamily(this->_cf_meta);
 				this->_db->DestroyColumnFamilyHandle(this->_cf_meta);
@@ -4701,7 +4804,17 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 			// cannot be removed the DB is GOOD but will be discarded and
 			// rebuilt at the next start — costly, never unsafe. Say so at
 			// error level so the cause is visible before that happens.
-			{
+			if (hold_for_tail) {
+				// the restore is whole only once the WAL tail is applied: the
+				// sentinel stays (a crash discards the copy) and the copy
+				// counts as part-way until complete_snapshot_tail()
+				pthread_rwlock_wrlock(&this->_mutex_generations);
+				this->_snapshot_tail_pending = true;
+				this->_tail_pred_copy = seed ? seed_pred : string();
+				this->_tail_pred_chain = seed ? seed_old_chain : string();
+				pthread_rwlock_unlock(&this->_mutex_generations);
+				log_notice("restore batch committed; the copy stays part-way (sentinel kept) until its WAL tail is applied", 0);
+			} else {
 				const string pending = this->_restore_pending_path();
 				int attempts = 0;
 				while (unlink(pending.c_str()) != 0 && errno != ENOENT && ++attempts < 3) {
@@ -5478,6 +5591,131 @@ int storage_rocksdb::discard_copy(const string& request_id, const string& operat
 	return 0;
 }
 
+bool storage_rocksdb::snapshot_tail_pending() {
+	pthread_rwlock_rdlock(&this->_mutex_generations);
+	const bool b = this->_snapshot_tail_pending;
+	pthread_rwlock_unlock(&this->_mutex_generations);
+	return b;
+}
+
+int storage_rocksdb::complete_snapshot_tail() {
+	const string pending = this->_restore_pending_path();
+	if (unlink(pending.c_str()) != 0 && errno != ENOENT) {
+		// still part-way: never reported whole with the sentinel in place
+		log_err("snapshot tail applied but its sentinel [%s] could not be removed: %s -> the copy stays part-way and is rebuilt",
+			pending.c_str(), util::strerror(errno));
+		return -1;
+	}
+	copy_fs::fsync_dir(this->_data_dir);
+	pthread_rwlock_wrlock(&this->_mutex_generations);
+	this->_snapshot_tail_pending = false;
+	this->_tail_pred_copy.clear();
+	this->_tail_pred_chain.clear();
+	pthread_rwlock_unlock(&this->_mutex_generations);
+	log_notice("snapshot tail applied: the pushed copy is whole", 0);
+	return 0;
+}
+
+void storage_rocksdb::abandon_snapshot_tail(const char* why) {
+	if (!this->snapshot_tail_pending()) {
+		return;
+	}
+	// The swapped copy holds the source's checkpoint and an incomplete tail:
+	// neither a copy of the source nor of what this node had. It is discarded
+	// NOW (an empty copy, as before the push: the source falls back to the
+	// dump / a later push re-seeds it). Until the discard has happened the copy
+	// stays part-way (snapshot_tail_pending: no promotion, no read source,
+	// copy_partial reported) and the sentinel makes the next start discard it.
+	log_err("CRITICAL: the pushed snapshot was swapped in but its WAL tail failed (%s): discarding the part-way copy (it is never offered as a master, a source or a read binding)", why);
+	string pred;
+	string pred_chain;
+	pthread_rwlock_rdlock(&this->_mutex_generations);
+	pred = this->_tail_pred_copy;
+	pred_chain = this->_tail_pred_chain;
+	pthread_rwlock_unlock(&this->_mutex_generations);
+	if (this->hard_reset() < 0) {
+		log_err("CRITICAL: the part-way pushed copy could not be discarded: it stays marked part-way (not promotable) and is discarded at the next start", 0);
+		return;
+	}
+	pthread_rwlock_wrlock(&this->_mutex_generations);
+	this->_tail_pred_copy.clear();
+	this->_tail_pred_chain.clear();
+	pthread_rwlock_unlock(&this->_mutex_generations);
+	// The discarded copy was never recorded anywhere (its seed receipt died
+	// with it); the copy it REPLACED is gone too and the empty copy now takes
+	// its place. Carry the replaced copy's chain on, ending with
+	// "replaced -> empty copy": a later push that completes seeds from THIS
+	// copy, and the receipt chain the operator walks from the recorded copy
+	// then still reaches it. The link is only a step of that walk: the
+	// operator follows a seed only when its LAST link ends at the copy's epoch
+	// with reason "seed", so the empty copy itself is never adopted.
+	if (!pred.empty()) {
+		pthread_rwlock_rdlock(&this->_mutex_wholelock);
+		const string chain = _append_bulk_chain(pred_chain, pred + " " + this->get_copy_id() + " " + this->get_source_epoch());
+		const int r = this->_persist_generation(kBulkChainKey, chain);
+		pthread_rwlock_unlock(&this->_mutex_wholelock);
+		if (r < 0) {
+			log_err("CRITICAL: the receipt chain of the discarded pushed copy could not be recorded: a later push is not adopted by the operator until the partition is recovered by hand", 0);
+		}
+	}
+}
+
+namespace {
+	struct tail_rewriter : public rocksdb::WriteBatch::Handler {
+		rocksdb::WriteBatch* out;
+		int64_t meta_cf_id;
+		string bad;
+		tail_rewriter(rocksdb::WriteBatch* o, int64_t m): out(o), meta_cf_id(m) {}
+		bool is_meta(uint32_t cf) const { return cf != 0 && static_cast<int64_t>(cf) == this->meta_cf_id; }
+		rocksdb::Status refuse(const string& what) {
+			this->bad = what;
+			return rocksdb::Status::NotSupported(what);
+		}
+		rocksdb::Status PutCF(uint32_t cf, const rocksdb::Slice& key, const rocksdb::Slice& value) {
+			if (cf == 0) {
+				if (!storage_rocksdb::is_reserved_key(key.ToString())) {
+					return this->out->Put(key, value);
+				}
+				return rocksdb::Status::OK();
+			}
+			return this->is_meta(cf) ? rocksdb::Status::OK() : this->refuse("put in an unknown column family");
+		}
+		rocksdb::Status DeleteCF(uint32_t cf, const rocksdb::Slice& key) {
+			if (cf == 0) {
+				if (!storage_rocksdb::is_reserved_key(key.ToString())) {
+					return this->out->Delete(key);
+				}
+				return rocksdb::Status::OK();
+			}
+			return this->is_meta(cf) ? rocksdb::Status::OK() : this->refuse("delete in an unknown column family");
+		}
+		rocksdb::Status SingleDeleteCF(uint32_t cf, const rocksdb::Slice& key) {
+			return this->DeleteCF(cf, key);
+		}
+		rocksdb::Status MergeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) {
+			return this->refuse("merge");
+		}
+		rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) {
+			return this->refuse("range delete");
+		}
+		void LogData(const rocksdb::Slice&) {}
+	};
+}
+
+int storage_rocksdb::rewrite_snapshot_tail_batch(const rocksdb::WriteBatch& in, rocksdb::WriteBatch& out, string& why) {
+	pthread_rwlock_rdlock(&this->_mutex_generations);
+	const int64_t meta_id = this->_inherited_meta_cf_id;
+	pthread_rwlock_unlock(&this->_mutex_generations);
+	out.Clear();
+	tail_rewriter h(&out, meta_id);
+	rocksdb::Status st = in.Iterate(&h);
+	if (!st.ok()) {
+		why = h.bad.empty() ? st.ToString() : h.bad;
+		return -1;
+	}
+	return 0;
+}
+
 int storage_rocksdb::mark_copy_partial(const char* why) {
 	if (copy_fs::write_file_durable(this->_data_dir, "copy.partial", string(why) + "\n") < 0) {
 		return -1;
@@ -5498,6 +5736,9 @@ int storage_rocksdb::clear_copy_partial(const char* why) {
 }
 
 bool storage_rocksdb::is_copy_partial() {
+	if (this->snapshot_tail_pending()) {
+		return true;		// swapped in, tail not applied: part-way (operator evidence reads this)
+	}
 	// absent only on ENOENT; a marker that cannot be checked counts as present
 	// (fail closed: the copy is not offered as complete) (review P1)
 	string err;
@@ -5564,6 +5805,8 @@ bool storage_rocksdb::promotion_forbidden(string& why) {
 		why = "a copy is being rebuilt (transfer or switch in flight)";
 	} else if (this->is_rebuild_parked()) {
 		why = "a rebuild is parked part-way (its copy was never completed)";
+	} else if (this->snapshot_tail_pending()) {
+		why = "a pushed snapshot was swapped in but its WAL tail was never completely applied";
 	} else if (this->is_copy_partial()) {
 		why = "a merging dump left the copy part-way (copy.partial)";
 	} else if (this->is_quarantined()) {
@@ -6788,6 +7031,47 @@ uint64_t storage_rocksdb::collect_tombstones(uint64_t budget) {
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	pthread_rwlock_unlock(&this->_repl_apply_lock);
 	return n;
+}
+
+/**
+ *	Finish the sweep an apply window left unfinished. The sweep inside a
+ *	window looks at `budget` metadata rows, so a replica that caught up in few
+ *	windows keeps the tombstones its position has already passed until a later
+ *	window comes by, and an idle replica has none (T9: 64 of 100 stayed,
+ *	identical across runs). The follower calls this once a response has been
+ *	applied (and on an empty poll), not only after a group that applied
+ *	changes: a group in which the forwarding path had already applied
+ *	everything counts no applied change yet still moves the position.
+ *
+ *	Each pass takes the apply lock on its own, exactly as collect_tombstones
+ *	does, so the exclusion against a forwarded change between its decision and
+ *	its write is the same, and the rule is the same (label <= position, or
+ *	another epoch); only the number of passes is bounded. A known-zero count
+ *	returns before any lock is taken.
+ */
+uint64_t storage_rocksdb::collect_tombstones_until_swept(uint64_t budget, unsigned max_passes) {
+	uint64_t dropped = 0;
+	bool wrapped_once = false;
+	for (unsigned i = 0; i < max_passes; i++) {
+		if (this->_tomb_live_known_zero()) {
+			break;
+		}
+		pthread_rwlock_wrlock(&this->_repl_apply_lock);
+		pthread_rwlock_rdlock(&this->_mutex_wholelock);
+		dropped += this->_collect_tombstones_locked(budget);
+		// the cursor is empty when the pass reached the end of the family
+		const bool wrapped = this->_tombstone_sweep_cursor.empty();
+		pthread_rwlock_unlock(&this->_mutex_wholelock);
+		pthread_rwlock_unlock(&this->_repl_apply_lock);
+		if (wrapped) {
+			// both ends reached: every row was seen since the call began
+			if (wrapped_once) {
+				break;
+			}
+			wrapped_once = true;
+		}
+	}
+	return dropped;
 }
 
 void storage_rocksdb::_wholelock_wrlock_copy_change() {

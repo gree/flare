@@ -363,6 +363,48 @@ def parseNodeSync (raw : String) : List NodeSyncEntry :=
   let lines := raw.splitOn "\n" |>.map (·.replace "\r" "")
   lines.filterMap parseNodeLine
 
+/-- The verdict of one index probe. `served` only on a POSITIVE protocol proof;
+    everything else (refusal, silence, `SERVER_ERROR` of any kind including the
+    first-build pending answer, an unknown or garbled answer) is `notServed`. -/
+inductive IndexProbe where
+  | served
+  | notServed (why : String)
+  deriving Repr, BEq
+
+/-- Judge the answer to the read-only probe `node sync` on the index port.
+    The index is served only if the answer is well formed: zero or more valid
+    `NODE <fqdn> <port> <role> <state> <partition> <balance> ...` lines, then
+    `END` as the last line. A bare TCP connect, `SERVER_ERROR ...`, `ERROR`,
+    an empty answer or anything else is not served (fail closed). -/
+def classifyIndexProbe (raw : String) : IndexProbe :=
+  let lines := (raw.splitOn "\n").map (fun l => (l.replace "\r" "").trim)
+  match lines.reverse.dropWhile (· == "") with
+  | [] => .notServed "empty answer"
+  | last :: restRev =>
+    if last != "END" then .notServed s!"not terminated by END (last line: {last.take 60})"
+    else
+      match restRev.reverse.find? (fun l => (parseNodeLine l).isNone) with
+      | some bad => .notServed s!"not a NODE line: {bad.take 60}"
+      | none => .served
+
+/-- Shell for one probe of an operator pod: the health port (8080, up from
+    process start) must answer first, so an unreachable pod is never mistaken
+    for a not-serving index; then `node sync` is sent on the index port. The
+    answer is delimited by `PROBE_END` so a probe that printed nothing is told
+    from one that did not run. -/
+def indexProbeShell (ip : String) (port : Nat) : String :=
+  s!"if nc -z -w 2 {ip} 8080; then (printf 'node sync\\r\\n' | nc -w 3 {ip} {port}; echo; echo PROBE_END); else echo UNREACHABLE; fi"
+
+/-- Read the output of `indexProbeShell`: `some true` = a valid index answer,
+    `some false` = observed NOT serving (health port up, no valid answer),
+    `none` = NOT OBSERVED (the pod was unreachable or the probe did not run). -/
+def indexProbeState (out : String) : Option Bool :=
+  match out.splitOn "PROBE_END" with
+  | body :: _ :: _ =>
+    if (body.splitOn "UNREACHABLE").length > 1 then none
+    else some (classifyIndexProbe body == .served)
+  | _ => none
+
 /-- Find the FQDN of the master pod for a given partition. -/
 def findMasterFqdn (entries : List NodeSyncEntry) (partition : Nat) : Option String :=
   entries.find? (fun e => e.role == 0 && e.state == 0 && e.partition == Int.ofNat partition)

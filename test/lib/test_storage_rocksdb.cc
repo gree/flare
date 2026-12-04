@@ -4978,21 +4978,351 @@ void test_restore_swap_rechecks_the_reservation() {
 	cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
 	// the reservation is gone (released) or another request's: nothing is swapped
 	cut_assert_equal_int(0, dest->reserve_restore("a"));
-	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, "b"), <, 0);
+	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, false, "b"), <, 0);
 	cut_assert_true(dest->restore_reservation_held("a"));
 	string out;
 	cut_assert_equal_int(-1, storage_get_string(dest, "k", out));
 	cut_assert_equal_int(0, dest->release_restore("a"));
-	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, "a"), <, 0);
+	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, false, "a"), <, 0);
 	cut_assert_equal_int(-1, storage_get_string(dest, "k", out));
 	// the request's own reservation: swapped, and the reservation is gone
 	cut_assert_equal_int(0, dest->reserve_restore("a"));
-	cut_assert_equal_int(0, dest->swap_in_snapshot(staging, cp_seq, true, "a"));
+	cut_assert_equal_int(0, dest->swap_in_snapshot(staging, cp_seq, true, false, "a"));
 	cut_assert_equal_int(0, storage_get_string(dest, "k", out));
 	cut_assert_false(dest->is_restore_reserved());
 	cut_assert_false(dest->restore_reservation_held("a"));
 	cut_assert_equal_int(0, dest->release_restore("a"));
 	cut_assert_equal_int(0, storage_get_string(dest, "k", out));
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// ---- snapshot PUSH tail (fail closed) ----------------------------------
+
+namespace {
+	// A push as the receiver sees it up to the swap: the master's checkpoint
+	// swapped into `dest` as a seed that WAITS for its WAL tail. After the
+	// checkpoint the master takes a replicated change (default family + labels
+	// in the replication-metadata family, as a label/tombstone write does), so
+	// the tail is what the master's WAL holds past the checkpoint.
+	// tail_version: each push of the same master writes its tail entry with a
+	// newer version (an equal one is not applied: the key already has it)
+	void push_swap_held(storage_rocksdb* master, storage_rocksdb* dest, uint64_t& cp_seq,
+			vector<pair<uint64_t, rocksdb::WriteBatch> >& tail, uint64_t tail_version = 900000) {
+		string cp_path;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		storage::entry e = val_entry("after_cp", "tail", 1);
+		cut_assert_equal_int(storage_rocksdb::apply_applied,
+			master->apply_forwarded_change(master->get_source_epoch(), master->get_incarnation(), tail_version, e, false));
+		string staging;
+		cut_assert_equal_int(0, dest->prepare_snapshot_staging(staging));
+		cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		cut_assert_equal_int(0, dest->swap_in_snapshot(staging, cp_seq, true, true));
+		cut_assert_equal_int(0, master->get_updates_since(cp_seq, tail));
+		cut_assert_operator(tail.size(), >=, static_cast<size_t>(1));
+	}
+
+	int apply_tail_rewritten(storage_rocksdb* dest, uint64_t cp_seq, vector<pair<uint64_t, rocksdb::WriteBatch> >& tail) {
+		int applied = 0;
+		for (size_t i = 0; i < tail.size(); i++) {
+			if (tail[i].first <= cp_seq) {
+				continue;
+			}
+			rocksdb::WriteBatch out;
+			string why;
+			cut_assert_equal_int(0, dest->rewrite_snapshot_tail_batch(tail[i].second, out, why));
+			cut_assert_equal_int(0, dest->apply_batch_with_lsn(out, tail[i].first));
+			applied++;
+		}
+		return applied;
+	}
+}
+
+// The failure seen live (a pushed copy whose tail could not be applied,
+// "Invalid column family specified in write batch"): the swap recreates the
+// metadata family under another id, so a tail batch naming the SOURCE's id is
+// refused by RocksDB. A tail batch that carries metadata-family rows is
+// reproduced here (control: the raw batch is refused) ...
+void test_push_tail_with_metadata_family_rows_is_refused_raw() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	bool raw_refused = false;
+	for (size_t i = 0; i < tail.size(); i++) {
+		if (tail[i].first > cp_seq && dest->apply_batch_with_lsn(tail[i].second, tail[i].first) < 0) {
+			raw_refused = true;
+		}
+	}
+	cut_assert_true(raw_refused);
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// ... and the receiver matches families by what they are: the data lands, the
+// source's metadata rows do not.
+void test_push_tail_with_metadata_family_rows_is_matched_by_family() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	cut_assert_operator(apply_tail_rewritten(dest, cp_seq, tail), >=, 1);
+	string v;
+	cut_assert_equal_int(0, storage_get_string(dest, "after_cp", v));
+	cut_assert_equal_string("tail", v.c_str());
+	cut_assert_equal_int(0, dest->complete_snapshot_tail());
+	cut_assert_false(dest->snapshot_tail_pending());
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// What the receiver may not apply: a merge and a range delete are refused
+// (they cannot be matched), and the reserved keys of the default family (this
+// copy's identity and cursor) are dropped rather than overwritten.
+void test_push_tail_rewrite_refuses_unmatchable_and_drops_reserved() {
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	string why;
+	rocksdb::WriteBatch out;
+	{
+		rocksdb::WriteBatch in;
+		in.Put("plain", "1");
+		in.Put(storage_rocksdb::kReplMasterIdKey, "someone-else");
+		cut_assert_equal_int(0, dest->rewrite_snapshot_tail_batch(in, out, why));
+		cut_assert_equal_int(1, static_cast<int>(out.Count()));
+	}
+	{
+		rocksdb::WriteBatch in;
+		in.Merge("m", "x");
+		cut_assert_equal_int(-1, dest->rewrite_snapshot_tail_batch(in, out, why));
+		cut_assert_false(why.empty());
+	}
+	{
+		rocksdb::WriteBatch in;
+		in.DeleteRange("a", "z");
+		cut_assert_equal_int(-1, dest->rewrite_snapshot_tail_batch(in, out, why));
+	}
+	drop_rocksdb(dest, wal_slave_dir);
+}
+
+// A tail that never completed leaves the swapped copy unfit: not promotable,
+// reported partial, and discarded (not exposed) when the node restarts.
+void test_push_tail_incomplete_copy_is_fail_closed() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	string why;
+	cut_assert_true(dest->snapshot_tail_pending());
+	cut_assert_true(dest->is_copy_partial());
+	cut_assert_true(dest->promotion_forbidden(why));
+	cut_assert_true(why.find("WAL tail") != string::npos);
+	// the node restarts before anything else happens (a crash mid-tail): the
+	// copy is discarded, not exposed
+	drop_rocksdb_noremove(dest);
+	dest = make_rocksdb(wal_slave_dir);
+	string v;
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", v));
+	cut_assert_false(dest->snapshot_tail_pending());
+	cut_assert_false(dest->promotion_forbidden(why));
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// The tail fails while the process lives (bad batch, lost connection, no
+// WEND): the swapped copy is discarded at once, so nothing of it is served and
+// the sentinel does not discard a later good copy.
+void test_push_tail_abandoned_copy_is_discarded_in_process() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	string v;
+	cut_assert_equal_int(0, storage_get_string(dest, "k", v));
+	dest->abandon_snapshot_tail("test");
+	cut_assert_false(dest->snapshot_tail_pending());
+	cut_assert_false(dest->is_copy_partial());
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", v));
+	// a later write survives a restart: no stale sentinel discards it
+	cut_assert_equal_int(0, storage_set_string(dest, "later", "x"));
+	drop_rocksdb_noremove(dest);
+	dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_get_string(dest, "later", v));
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// The discarded copy's receipt chain: the copy the push replaced is handed on
+// to the empty copy that took its place, so a later push that completes still
+// has a chain from the recorded copy to the new one (the operator adopts a
+// seed only through that chain; the discard wipes the DB that held it). A
+// chain that is not carried on would leave the operator refusing every
+// rebuild from the re-seeded master (E2E snapshot-push-tail-failclosed 14).
+void test_push_tail_abandon_keeps_receipt_chain_to_the_recorded_copy() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	const string recorded = dest->get_copy_id();
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	dest->abandon_snapshot_tail("test");
+	const string empty_copy = dest->get_copy_id();
+	cut_assert_operator(empty_copy != recorded, ==, true);
+	cut_assert_true(dest->get_bulk_chain().find(recorded + " " + empty_copy + " ") != string::npos);
+	// the push repeats and completes: the chain walks recorded -> empty -> seeded
+	tail.clear();
+	push_swap_held(master, dest, cp_seq, tail, 900001);
+	apply_tail_rewritten(dest, cp_seq, tail);
+	cut_assert_equal_int(0, dest->complete_snapshot_tail());
+	const string chain = dest->get_bulk_chain();
+	const string seeded = dest->get_copy_id();
+	cut_assert_true(chain.find(recorded + " " + empty_copy + " ") != string::npos);
+	cut_assert_true(chain.find(empty_copy + " " + seeded + " ") != string::npos);
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// The same chain across a RESTART: the node dies while the swapped copy still
+// awaits its tail, the next start discards it by the sentinel — and the
+// sentinel carried the replaced copy and its chain, so the empty copy that
+// takes its place is linked from the recorded copy, and a re-push that
+// completes still walks recorded -> empty -> seeded (no REBUILD HELD).
+void test_push_tail_restart_discard_keeps_receipt_chain_to_the_recorded_copy() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	const string recorded = dest->get_copy_id();
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	drop_rocksdb_noremove(dest);
+	dest = make_rocksdb(wal_slave_dir);
+	string v;
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", v));
+	const string empty_copy = dest->get_copy_id();
+	cut_assert_operator(empty_copy != recorded, ==, true);
+	cut_assert_true(dest->get_bulk_chain().find(recorded + " " + empty_copy + " ") != string::npos);
+	// the sentinel is gone once the chain is recorded: a later write survives
+	struct stat sb;
+	cut_assert_operator(stat(restore_sentinel(wal_slave_dir).c_str(), &sb), !=, 0);
+	// the push repeats and completes
+	tail.clear();
+	push_swap_held(master, dest, cp_seq, tail, 900001);
+	apply_tail_rewritten(dest, cp_seq, tail);
+	cut_assert_equal_int(0, dest->complete_snapshot_tail());
+	const string chain = dest->get_bulk_chain();
+	const string seeded = dest->get_copy_id();
+	cut_assert_true(chain.find(recorded + " " + empty_copy + " ") != string::npos);
+	cut_assert_true(chain.find(empty_copy + " " + seeded + " ") != string::npos);
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// An old-format (empty) sentinel discards the copy and records nothing.
+void test_push_tail_restart_discard_with_empty_sentinel_records_no_chain() {
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	const string before = dest->get_copy_id();
+	drop_rocksdb_noremove(dest);
+	FILE* fp = fopen(restore_sentinel(wal_slave_dir).c_str(), "w");
+	cut_assert_not_null(fp);
+	fclose(fp);
+	dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_string("", dest->get_bulk_chain().c_str());
+	struct stat sb;
+	cut_assert_operator(stat(restore_sentinel(wal_slave_dir).c_str(), &sb), !=, 0);
+	drop_rocksdb(dest, wal_slave_dir);
+}
+
+// A sentinel that cannot be read is NOT taken for an old-format empty one:
+// open refuses and keeps the DB and the sentinel (discarding by it would
+// drop the replaced copy's chain for good). Once readable, the start
+// discards and records the chain as usual.
+void test_push_tail_restart_discard_unreadable_sentinel_refuses_open() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	const string recorded = dest->get_copy_id();
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	drop_rocksdb_noremove(dest);
+	copy_fs::set_read_fault_for_test(".flare_restore_pending", EIO);
+	storage_rocksdb* s = new storage_rocksdb(wal_slave_dir, 32, 4, 16, 4, 2, 86400, 1024);
+	const int r = s->open();
+	delete s;
+	copy_fs::clear_read_faults_for_test();
+	cut_assert_equal_int(-1, r);
+	struct stat sb;
+	cut_assert_equal_int(0, stat(restore_sentinel(wal_slave_dir).c_str(), &sb));
+	cut_assert_equal_int(0, stat((string(wal_slave_dir) + "/flare.rocksdb").c_str(), &sb));
+	// readable again: discarded by the sentinel, chain recorded
+	dest = make_rocksdb(wal_slave_dir);
+	const string empty_copy = dest->get_copy_id();
+	cut_assert_true(dest->get_bulk_chain().find(recorded + " " + empty_copy + " ") != string::npos);
+	cut_assert_operator(stat(restore_sentinel(wal_slave_dir).c_str(), &sb), !=, 0);
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// A sentinel whose content is not "<copy id>" + chain lines is refused the
+// same way (DB and sentinel kept).
+void test_push_tail_restart_discard_malformed_sentinel_refuses_open() {
+	const char* bad[] = {
+		"copy id with spaces\n",
+		"\npred-missing a b\n",
+		"u1:1\nonly two\n",
+		"u1:1\na b c d\n",
+	};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+		cut_assert_equal_int(0, storage_set_string(dest, "kept", "v"));
+		drop_rocksdb_noremove(dest);
+		FILE* fp = fopen(restore_sentinel(wal_slave_dir).c_str(), "w");
+		cut_assert_not_null(fp);
+		fputs(bad[i], fp);
+		fclose(fp);
+		storage_rocksdb* s = new storage_rocksdb(wal_slave_dir, 32, 4, 16, 4, 2, 86400, 1024);
+		const int r = s->open();
+		delete s;
+		cut_assert_equal_int(-1, r, cut_message("sentinel content #%d", static_cast<int>(i)));
+		struct stat sb;
+		cut_assert_equal_int(0, stat(restore_sentinel(wal_slave_dir).c_str(), &sb));
+		// the DB was not discarded
+		unlink(restore_sentinel(wal_slave_dir).c_str());
+		dest = make_rocksdb(wal_slave_dir);
+		string out;
+		cut_assert_equal_int(0, storage_get_string(dest, "kept", out));
+		drop_rocksdb(dest, wal_slave_dir);
+	}
+}
+
+// The completed tail: the copy is whole, promotable, and survives a restart.
+void test_push_tail_completed_copy_is_kept() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	uint64_t cp_seq = 0;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	push_swap_held(master, dest, cp_seq, tail);
+	apply_tail_rewritten(dest, cp_seq, tail);
+	cut_assert_equal_int(0, dest->complete_snapshot_tail());
+	string why;
+	cut_assert_false(dest->is_copy_partial());
+	cut_assert_false(dest->promotion_forbidden(why));
+	drop_rocksdb_noremove(dest);
+	dest = make_rocksdb(wal_slave_dir);
+	string v;
+	cut_assert_equal_int(0, storage_get_string(dest, "k", v));
+	cut_assert_equal_int(0, storage_get_string(dest, "after_cp", v));
 	drop_rocksdb(dest, wal_slave_dir);
 	drop_rocksdb(master, wal_master_dir);
 }
@@ -6327,6 +6657,42 @@ void test_apply_rule_delete_then_older_put_does_not_resurrect() {
 	string out;
 	cut_assert_operator(storage_get_string(s, "k", out), !=, 0);   // still gone
 	cut_assert_operator(s->get_repl_tombstones(), >, static_cast<uint64_t>(0));
+	drop_rocksdb(s, wal_master_dir);
+}
+
+// An idle replica (or one that caught up in few apply windows) must not keep
+// tombstones the position has passed: one pass looks at 256 metadata rows, so
+// the follower finishes the sweep once a response has been applied (T9: 64 of
+// 100 stayed, none ever dropped on an idle replica).
+void test_tombstones_swept_completely_after_the_position_passed_them() {
+	storage_rocksdb* s = make_rocksdb(wal_master_dir);
+	const string epoch = s->get_source_epoch();
+	const string inc = s->get_incarnation();
+	// nothing to do: a known-zero count returns before any pass
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->collect_tombstones_until_swept(256, 16));
+	for (int i = 0; i < 700; i++) {
+		storage::entry del;
+		del.key = "t" + boost::lexical_cast<string>(i);
+		s->apply_forwarded_change(epoch, inc, 1 + i, del, true);
+	}
+	cppcut_assert_equal(static_cast<uint64_t>(700), s->get_repl_tombstones());
+	cut_assert_equal_int(0, s->set_repl_last_lsn(5000));
+	// one bounded pass leaves most of them: the stuck state
+	const uint64_t first = s->collect_tombstones(256);
+	cut_assert_operator(first, <=, static_cast<uint64_t>(256));
+	cut_assert_operator(s->get_repl_tombstones(), >, static_cast<uint64_t>(0));
+	// the finishing sweep takes the rest, in bounded passes
+	const uint64_t rest = s->collect_tombstones_until_swept(256, 16);
+	cppcut_assert_equal(static_cast<uint64_t>(700), first + rest);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->get_repl_tombstones());
+	uint64_t live = 99;
+	cut_assert_true(s->get_repl_tombstones_live(live));
+	cppcut_assert_equal(static_cast<uint64_t>(0), live);
+	// a tombstone the position has NOT passed is kept, and the sweep ends
+	storage::entry ahead; ahead.key = "ahead";
+	s->apply_forwarded_change(epoch, inc, 9000, ahead, true);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->collect_tombstones_until_swept(256, 16));
+	cppcut_assert_equal(static_cast<uint64_t>(1), s->get_repl_tombstones());
 	drop_rocksdb(s, wal_master_dir);
 }
 
@@ -8146,6 +8512,74 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		// the follower must keep up with the ~4,400 writes/s a partition takes
 		// in a bulk fill, with headroom
 		cut_assert_true(grp.batches / (grp.read_s + grp.apply_s) > 8800.0);
+	}
+
+	// T9 shape (SC-20): a replica far behind drains a backlog of puts followed
+	// by deletes the way the follower does (responses of <= 4 MiB, applied in
+	// groups of <= 128 batches / 1 MiB). When the last response has been
+	// applied the position has passed every delete, so no tombstone may stay:
+	// nothing else will write to an idle replica to move the sweep on.
+	void test_follower_drain_leaves_no_tombstone_the_position_passed() {
+		storage_rocksdb* src = make_rocksdb(wal_master_dir);
+		storage_rocksdb* live = make_rocksdb(wal_slave_dir);
+		storage_set_string(src, "seed", "x");
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		storage_rocksdb* stg = live->open_staging("t9shape", false);
+		cut_assert_not_null(stg);
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+
+		const string big(50000, 'b');
+		for (int i = 0; i < 20; i++) {
+			cut_assert_equal_int(0, storage_set_string(src, "base_" + boost::lexical_cast<string>(i), "v"));
+		}
+		for (int i = 0; i < 300; i++) {
+			cut_assert_equal_int(0, storage_set_string(src, "bulk_" + boost::lexical_cast<string>(i), big));
+		}
+		for (int i = 0; i < 100; i++) {
+			cut_assert_equal_int(0, storage_remove_key(src, "bulk_" + boost::lexical_cast<string>(i)));
+		}
+
+		uint64_t cursor = l0, applied_total = 0, skipped_total = 0, groups = 0;
+		for (int round = 0; round < 1000; round++) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+			bool more = false;
+			cut_assert_equal_int(0, src->get_updates_since(cursor, updates, 4096, 4 * 1024 * 1024, &more, cursor));
+			if (updates.empty()) break;
+			vector<pair<uint64_t, rocksdb::WriteBatch> > g;
+			size_t bytes = 0;
+			for (size_t i = 0; i <= updates.size(); i++) {
+				const bool last = (i == updates.size());
+				if (!last) {
+					g.push_back(updates[i]);
+					bytes += updates[i].second.GetDataSize();
+				}
+				if (!g.empty() && (last || g.size() >= op_repl_sync_wal::kApplyGroupBatches || bytes >= op_repl_sync_wal::kApplyGroupBytes)) {
+					uint64_t ap = 0, sk = 0;
+					storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+					cut_assert_equal_int(0, stg->apply_wal_batches(epoch, "", g, ap, sk, why));
+					applied_total += ap;
+					skipped_total += sk;
+					groups++;
+					g.clear();
+					bytes = 0;
+				}
+			}
+			cursor = stg->get_repl_last_lsn();
+			// what the follower does once a response has been applied
+			stg->collect_tombstones_until_swept();
+			if (!more) break;
+			cut_assert_operator(cursor, >, updates.front().first - 1);
+		}
+		cut_notify("T9 shape: %llu group(s), applied %llu skipped %llu, position %llu of %llu, live tombstones %llu, dropped %llu",
+			(unsigned long long)groups, (unsigned long long)applied_total, (unsigned long long)skipped_total,
+			(unsigned long long)cursor, (unsigned long long)src->get_latest_sequence_number(),
+			(unsigned long long)stg->get_repl_tombstones(), (unsigned long long)stg->get_repl_tombstones_dropped());
+		cppcut_assert_equal(src->get_latest_sequence_number(), cursor);
+		cppcut_assert_equal(static_cast<uint64_t>(0), stg->get_repl_tombstones());
+		drop_rocksdb(src, wal_master_dir);
+		drop_rocksdb(live, wal_slave_dir);
 	}
 
 	// The whole follow loop, as the follower thread runs it, minus the socket:

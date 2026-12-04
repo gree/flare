@@ -6657,6 +6657,42 @@ void test_apply_rule_delete_then_older_put_does_not_resurrect() {
 	drop_rocksdb(s, wal_master_dir);
 }
 
+// An idle replica (or one that caught up in few apply windows) must not keep
+// tombstones the position has passed: one pass looks at 256 metadata rows, so
+// the follower finishes the sweep once a response has been applied (T9: 64 of
+// 100 stayed, none ever dropped on an idle replica).
+void test_tombstones_swept_completely_after_the_position_passed_them() {
+	storage_rocksdb* s = make_rocksdb(wal_master_dir);
+	const string epoch = s->get_source_epoch();
+	const string inc = s->get_incarnation();
+	// nothing to do: a known-zero count returns before any pass
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->collect_tombstones_until_swept(256, 16));
+	for (int i = 0; i < 700; i++) {
+		storage::entry del;
+		del.key = "t" + boost::lexical_cast<string>(i);
+		s->apply_forwarded_change(epoch, inc, 1 + i, del, true);
+	}
+	cppcut_assert_equal(static_cast<uint64_t>(700), s->get_repl_tombstones());
+	cut_assert_equal_int(0, s->set_repl_last_lsn(5000));
+	// one bounded pass leaves most of them: the stuck state
+	const uint64_t first = s->collect_tombstones(256);
+	cut_assert_operator(first, <=, static_cast<uint64_t>(256));
+	cut_assert_operator(s->get_repl_tombstones(), >, static_cast<uint64_t>(0));
+	// the finishing sweep takes the rest, in bounded passes
+	const uint64_t rest = s->collect_tombstones_until_swept(256, 16);
+	cppcut_assert_equal(static_cast<uint64_t>(700), first + rest);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->get_repl_tombstones());
+	uint64_t live = 99;
+	cut_assert_true(s->get_repl_tombstones_live(live));
+	cppcut_assert_equal(static_cast<uint64_t>(0), live);
+	// a tombstone the position has NOT passed is kept, and the sweep ends
+	storage::entry ahead; ahead.key = "ahead";
+	s->apply_forwarded_change(epoch, inc, 9000, ahead, true);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->collect_tombstones_until_swept(256, 16));
+	cppcut_assert_equal(static_cast<uint64_t>(1), s->get_repl_tombstones());
+	drop_rocksdb(s, wal_master_dir);
+}
+
 // Once the applied position has passed the delete, the tombstone may be
 // collected — and an older put is then refused by the POSITION instead
 // (design §3.5). This is the case a wall-clock window could not decide.
@@ -8473,6 +8509,74 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		// the follower must keep up with the ~4,400 writes/s a partition takes
 		// in a bulk fill, with headroom
 		cut_assert_true(grp.batches / (grp.read_s + grp.apply_s) > 8800.0);
+	}
+
+	// T9 shape (SC-20): a replica far behind drains a backlog of puts followed
+	// by deletes the way the follower does (responses of <= 4 MiB, applied in
+	// groups of <= 128 batches / 1 MiB). When the last response has been
+	// applied the position has passed every delete, so no tombstone may stay:
+	// nothing else will write to an idle replica to move the sweep on.
+	void test_follower_drain_leaves_no_tombstone_the_position_passed() {
+		storage_rocksdb* src = make_rocksdb(wal_master_dir);
+		storage_rocksdb* live = make_rocksdb(wal_slave_dir);
+		storage_set_string(src, "seed", "x");
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		storage_rocksdb* stg = live->open_staging("t9shape", false);
+		cut_assert_not_null(stg);
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+
+		const string big(50000, 'b');
+		for (int i = 0; i < 20; i++) {
+			cut_assert_equal_int(0, storage_set_string(src, "base_" + boost::lexical_cast<string>(i), "v"));
+		}
+		for (int i = 0; i < 300; i++) {
+			cut_assert_equal_int(0, storage_set_string(src, "bulk_" + boost::lexical_cast<string>(i), big));
+		}
+		for (int i = 0; i < 100; i++) {
+			cut_assert_equal_int(0, storage_remove_key(src, "bulk_" + boost::lexical_cast<string>(i)));
+		}
+
+		uint64_t cursor = l0, applied_total = 0, skipped_total = 0, groups = 0;
+		for (int round = 0; round < 1000; round++) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+			bool more = false;
+			cut_assert_equal_int(0, src->get_updates_since(cursor, updates, 4096, 4 * 1024 * 1024, &more, cursor));
+			if (updates.empty()) break;
+			vector<pair<uint64_t, rocksdb::WriteBatch> > g;
+			size_t bytes = 0;
+			for (size_t i = 0; i <= updates.size(); i++) {
+				const bool last = (i == updates.size());
+				if (!last) {
+					g.push_back(updates[i]);
+					bytes += updates[i].second.GetDataSize();
+				}
+				if (!g.empty() && (last || g.size() >= op_repl_sync_wal::kApplyGroupBatches || bytes >= op_repl_sync_wal::kApplyGroupBytes)) {
+					uint64_t ap = 0, sk = 0;
+					storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+					cut_assert_equal_int(0, stg->apply_wal_batches(epoch, "", g, ap, sk, why));
+					applied_total += ap;
+					skipped_total += sk;
+					groups++;
+					g.clear();
+					bytes = 0;
+				}
+			}
+			cursor = stg->get_repl_last_lsn();
+			// what the follower does once a response has been applied
+			stg->collect_tombstones_until_swept();
+			if (!more) break;
+			cut_assert_operator(cursor, >, updates.front().first - 1);
+		}
+		cut_notify("T9 shape: %llu group(s), applied %llu skipped %llu, position %llu of %llu, live tombstones %llu, dropped %llu",
+			(unsigned long long)groups, (unsigned long long)applied_total, (unsigned long long)skipped_total,
+			(unsigned long long)cursor, (unsigned long long)src->get_latest_sequence_number(),
+			(unsigned long long)stg->get_repl_tombstones(), (unsigned long long)stg->get_repl_tombstones_dropped());
+		cppcut_assert_equal(src->get_latest_sequence_number(), cursor);
+		cppcut_assert_equal(static_cast<uint64_t>(0), stg->get_repl_tombstones());
+		drop_rocksdb(src, wal_master_dir);
+		drop_rocksdb(live, wal_slave_dir);
 	}
 
 	// The whole follow loop, as the follower thread runs it, minus the socket:

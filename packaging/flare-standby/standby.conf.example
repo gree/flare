@@ -1,0 +1,31 @@
+# flare external standby (flared --wal-standby-follow).
+# Copy to /etc/flare-standby/standby.conf, edit, then:
+#   systemctl enable --now flare-standby
+# Reference: docs/WAL_STANDBY_FOLLOW.md (section 2).
+
+# Client ports that answer `stats nodes` (any node of the cluster).
+discovery = flare-0.example:12121, flare-1.example:12121
+max_batches = 1000
+max_response_bytes = 4194304
+poll_interval_ms = 200
+retry_initial_ms = 1000
+retry_max_ms = 30000
+connect_timeout_ms = 3000
+read_timeout_ms = 30000
+reseed_min_interval_s = 60
+unprovable_limit = 3
+snapshot_bwlimit_kbps = 0
+status_interval_s = 10
+sync_writes = true
+block_cache_mb = 256
+write_buffer_mb = 64
+
+# One section per partition. Each data_dir is a separate RocksDB; put each on
+# its own disk when one disk is too slow for all partitions. The service runs
+# as flare-standby: a data_dir outside /var/lib/flare-standby must be owned by
+# that user.
+[partition 0]
+data_dir = /var/lib/flare-standby/p0
+
+[partition 1]
+data_dir = /var/lib/flare-standby/p1

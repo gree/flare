@@ -1,0 +1,103 @@
+name: Standby deb
+
+# The flare-standby .deb (docs/WAL_STANDBY_FOLLOW.md): the single flared
+# binary of Dockerfile.flare-standby-jammy, packaged by
+# packaging/flare-standby/build-deb.sh, installed and started on plain
+# Ubuntu 22.04 and 24.04, then attached to the GitHub release of the tag.
+#   - version tags (v*): v0.1.0-rc80 -> flare-standby_0.1.0~rc80_amd64.deb on
+#     the release v0.1.0-rc80 (a pre-release is created when there is none)
+#   - pull requests that touch the package, and manual runs: build and test,
+#     keep the .deb as a workflow artifact only
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "packaging/flare-standby/**"
+      - "Dockerfile.flare-standby-jammy"
+      - ".github/workflows/standby-deb.yaml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version for a manual build (not released)"
+        required: false
+        default: "0.0.0~dev"
+
+concurrency:
+  group: standby-deb-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            # v0.1.0-rc80 -> 0.1.0~rc80 (a pre-release sorts before 0.1.0)
+            v="${REF_NAME#v}"
+            v="$(printf '%s' "$v" | sed 's/-/~/')"
+          else
+            v="${INPUT_VERSION:-0.0.0~dev}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the single flared binary (jammy, all but glibc linked in)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.flare-standby-jammy
+          target: binary
+          outputs: type=local,dest=out
+          cache-from: type=gha,scope=flare-standby-jammy
+          cache-to: type=gha,mode=max,scope=flare-standby-jammy
+
+      - name: Build the .deb
+        id: deb
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          deb="$(packaging/flare-standby/build-deb.sh out/flared "$VERSION" dist)"
+          (cd dist && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256")
+          echo "deb=$deb" >> "$GITHUB_OUTPUT"
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb"
+
+      - name: Install, start and remove on Ubuntu 22.04 and 24.04
+        run: |
+          for img in ubuntu:jammy ubuntu:noble; do
+            echo "== $img"
+            docker run --rm -v "$PWD/dist:/pkg:ro" \
+              -v "$PWD/packaging/flare-standby/test-deb.sh:/t.sh:ro" "$img" sh /t.sh
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flare-standby-deb
+          path: dist/
+
+      - name: Attach to the release of the tag
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --prerelease --verify-tag --title "$TAG" \
+              --notes "flare-standby (external standby host, Ubuntu 22.04 or newer, amd64): download the .deb and install it with apt install ./flare-standby_*.deb. See docs/WAL_STANDBY_FOLLOW.md."
+          fi
+          gh release upload "$TAG" dist/*.deb dist/*.sha256 --clobber

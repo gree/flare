@@ -15,7 +15,7 @@ epoch・master_id・incarnation のどれかが変わったとき、または何
 ## 2. 起動と設定
 
 ```
-flared --wal-standby-follow /etc/flare/standby.conf
+flared --wal-standby-follow /etc/flare-standby/standby.conf
 ```
 
 前景で動き、`SIGTERM`/`SIGINT` で止まる（終了コード 0）。設定が使えないとき 2、データディレクトリ・DB・状態ファイルが壊れたとき 3（systemd が再起動し、耐久 cursor から続ける）。それ以外の失敗（接続できない・master が見つからない・遅い）は止まらず、バックオフして再試行する。ログは stderr（`journalctl` で読める）。
@@ -121,11 +121,31 @@ standby partition=0 phase=following source=h:12121 epoch=… incarnation=… mas
 
 `failclosed` の行はクラスタには見えない（node map にも promotion の候補にも replica repair の状態にもならない）。master 側から見えるのは `repl_sync_wal` / `repl_snapshot` / `stats` の接続だけ。
 
-## 7. systemd
+## 7. インストールと systemd
+
+standby の host（Ubuntu 22.04 以降、amd64）には deb パッケージ `flare-standby` で入れる。rc の tag ごとに CI（`.github/workflows/standby-deb.yaml`）が作り、その tag の GitHub release に `.deb` と `.sha256` を付ける（tag `v0.1.0-rc80` → `flare-standby_0.1.0~rc80_amd64.deb`）。
+
+```
+curl -fLO https://github.com/gree/flare/releases/download/v0.1.0-rc80/flare-standby_0.1.0~rc80_amd64.deb
+curl -fLO https://github.com/gree/flare/releases/download/v0.1.0-rc80/flare-standby_0.1.0~rc80_amd64.deb.sha256
+sha256sum -c flare-standby_0.1.0~rc80_amd64.deb.sha256
+sudo apt install ./flare-standby_0.1.0~rc80_amd64.deb
+sudo cp /usr/share/flare-standby/standby.conf.example /etc/flare-standby/standby.conf   # 編集する
+sudo systemctl enable --now flare-standby
+```
+
+- 中身: `/usr/lib/flare-standby/flared`（glibc 以外を全部静的リンクした 1 バイナリ。RocksDB 8.9.1。`Dockerfile.flare-standby-jammy`）、`/usr/bin/flare-standby`（同じものへの link。`flare-standby --wal-standby-restore …` のように使える）、systemd unit、設定例、system user `flare-standby`。既存の kvs-flare（`/usr/bin/flared`）とは重ならない。
+- 設定 `/etc/flare-standby/standby.conf` を置くまで unit は起動しない（`ConditionPathExists`）。状態は `/var/lib/flare-standby`（`StateDirectory`、user `flare-standby` の 0700）。それ以外の場所の `data_dir`（partition ごとに別の disk など）は `flare-standby` の所有にする。
+- 更新は新しい `.deb` を `apt install` する（停止・再起動は systemd が行う。再起動は耐久 cursor の続きから）。削除（`apt remove`、purge も）でもデータと設定は消さない。
+- 1 台の host で partition ごとに process を分けるときは `flare-standby@<名前>.service`（設定は `/etc/flare-standby/<名前>.conf`）。ただし master は外部 follower を IP アドレスで数えるので、同じ host の複数の process は 1 つの follower として記録・制限される（分けて数えるのは今後の変更）。disk を分けるだけなら、1 つの process のまま partition ごとの `data_dir` を別の disk に置けばよい。
+
+unit の中身（`packaging/flare-standby/flare-standby.service`）:
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/flared --wal-standby-follow /etc/flare/standby.conf
+User=flare-standby
+StateDirectory=flare-standby
+ExecStart=/usr/lib/flare-standby/flared --wal-standby-follow /etc/flare-standby/standby.conf
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
@@ -197,11 +217,11 @@ A で足りなかったのは「follower の per-partition な data_dir から p
 
 ### 9.2 手順
 
-1. **follower を止める**（`systemctl stop`）。止まらないうちは RocksDB の LOCK で open が失敗し（終了コード 4）、push は始まらない。`STANDBY_STATUS` の最後の `cursor` を控える（この位置までが復元できる範囲）。
+1. **follower を止める**（`sudo systemctl stop flare-standby`）。止まらないうちは RocksDB の LOCK で open が失敗し（終了コード 4）、push は始まらない。`STANDBY_STATUS` の最後の `cursor` を控える（この位置までが復元できる範囲）。
 2. **新しいクラスタを作る**。partition 数は standby の `[partition N]` の数に**一致**させる（N は 0..n-1。push は partition N を新クラスタの partition N へ送る）。replica 数は自由。`spec.clusterReplication.enabled` は `false` のまま。`flare.gree.net/first-build-approved=<新しい FlareCluster の UID>` を付ける（[RUNBOOK](RUNBOOK.md#node-map-lost) の初回構築の承認）。全 partition に Active な master ができ、`curr_items` が 0 であるのを待つ。
 3. **push する**。新クラスタの client ポートに届く host から:
    ```
-   flared --wal-standby-restore /etc/flare/standby.conf flare-0.new.example:12121
+   sudo -u flare-standby flare-standby --wal-standby-restore /etc/flare-standby/standby.conf flare-0.new.example:12121
    ```
    設定は follower と同じファイル（`data_dir` と partition 番号だけを使う）。どの node でもよい（master でなければ REDIRECT を追う）。まず Phase 1 で**選んだ全 partition を検査し、1 つでも不可なら何も push せずに終わる**: 記録（state file）と swap の sentinel、**実 DB を開いて**記録と照合（epoch / master_id / incarnation / cursor）、さらに**宛先の各 partition の master の `curr_items` が 0** であること（`stats nodes` で master を探し `stats` を読む）。DB は Phase 2 まで開いたまま（検査した identity をそのまま push する）。全部合格してから Phase 2 で 1 つずつ push し、標準出力に 1 行ずつ出す:
    ```

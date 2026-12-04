@@ -2309,6 +2309,41 @@ private def Ctx.dataPods (c : Ctx) : IO (List (String × String)) := do
       | _ => none
   | .error _ => return []
 
+/-- Probe every data pod in its OWN task until `finish`: a slow check of the
+    wait that runs beside it (operator restarting, kubectl slow) must not
+    stretch the gap between rounds past the recovery itself (CI 46804851961:
+    one round, then a 21 s check, recovery was over). -/
+private structure RecoveryProber where
+  stop : IO.Ref Bool
+  task : Task (Except IO.Error Unit)
+  probes : IO.Ref (List (String × String × String × List (String × String)))
+  unobserved : IO.Ref Nat
+
+private def Ctx.startRecoveryProber (c : Ctx) (keys : List String) : IO RecoveryProber := do
+  let stop ← IO.mkRef false
+  let probes ← IO.mkRef ([] : List (String × String × String × List (String × String)))
+  let roundN ← IO.mkRef 0
+  let unobserved ← IO.mkRef 0
+  let t ← IO.asTask (do
+    repeat
+      if ← stop.get then break
+      for (pod, ip) in ← c.dataPods do
+        if ← stop.get then break
+        let r ← roundN.modifyGet fun n => (n, n + 1)
+        let marker := s!"init_mark_r{r}"
+        let ts ← utcNow
+        match ← c.getRound ip marker keys (waitSec := 2) with
+        | some ans => probes.modify ((pod, marker, ts, ans) :: ·)
+        | none => unobserved.modify (· + 1)
+      IO.sleep 500)
+  return { stop, task := t, probes, unobserved }
+
+/-- Stop the prober; the rounds in time order and how many were not observed. -/
+private def RecoveryProber.finish (rp : RecoveryProber) : IO (List (String × String × String × List (String × String)) × Nat) := do
+  rp.stop.set true
+  discard <| IO.wait rp.task
+  return ((← rp.probes.get).reverse, ← rp.unobserved.get)
+
 /-- Every rebuild in this suite is a STAGED full dump (no snapshot, no WAL
     catch-up; copy retention: the copy is built next to the old one and
     switched in), throttled so a dump lasts long enough (~50 s for the
@@ -3616,11 +3651,15 @@ private def initCfg : ClusterConfig := {
   readUnavailableError := true
 }
 
-/-- Sample the operator's index port for `secs`: (ever open, observed
-    closed, not observed). Only a successful probe that refused counts as
-    closed — and only when the health port (8080) answered in the same probe,
-    so an unreachable pod is not mistaken for a closed index; no pod IP, a
-    failed exec, an unreachable pod or an unparsable reply is NOT observed. -/
+/-- Sample whether the operator SERVES the index on its index port for `secs`:
+    (ever served, observed not serving, not observed). "Served" needs a
+    positive protocol proof: a read-only `node sync` answered with a
+    well-formed index answer. A TCP connect, a refusal, `SERVER_ERROR` (the
+    first-build pending answer included), silence or an unknown answer is not
+    served. A sample counts as not serving only when the health port (8080)
+    answered in the same probe, so an unreachable pod is not mistaken for a
+    non-serving index; no pod IP, a failed exec or an unreachable pod is NOT
+    observed. -/
 private def Ctx.indexSamples (c : Ctx) (secs : Nat) : IO (Bool × Nat × Nat) := do
   let mut closed := 0
   let mut missed := 0
@@ -3635,8 +3674,8 @@ private def Ctx.indexSamples (c : Ctx) (secs : Nat) : IO (Bool × Nat × Nat) :=
           let mut st : Option Bool := some false
           for ip in ipList do
             if st == some false then
-              match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"if nc -z -w 2 {ip} 8080; then (nc -z -w 2 {ip} {c.cfg.operatorPort} && echo OPEN || echo CLOSED); else echo UNREACHABLE; fi" with
-              | .ok o => st := if containsSubstr o "OPEN" then some true else if containsSubstr o "CLOSED" then some false else none
+              match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» (indexProbeShell ip c.cfg.operatorPort) with
+              | .ok o => st := indexProbeState o
               | .error _ => st := none
           pure st
     match state with
@@ -3865,24 +3904,15 @@ def clusterInitSuite : TestSuite := {
           | .ok uid => discard <| kubectl ["annotate", "flarecluster", initCfg.name, "-n", ns, "--overwrite", s!"flare.gree.net/history-adoption-approved={uid.trim}"]
           | .error e => return .fail s!"precondition: the recreated cluster's uid could not be read: {e}"
           let keys := (List.range 30).map fun i => s!"init_{i}"
-          let probes ← IO.mkRef ([] : List (String × String × String × List (String × String)))
-          let roundN ← IO.mkRef 0
-          let roundsUnobserved ← IO.mkRef 0
+          let rp ← c.startRecoveryProber keys
           let back ← waitForCondition "the operator loads the restored map and both copies are back (probing every pod meanwhile)" 480 do
-            for (pod, ip) in ← c.dataPods do
-              let r ← roundN.modifyGet fun n => (n, n + 1)
-              let marker := s!"init_mark_r{r}"
-              let t ← utcNow
-              match ← c.getRound ip marker keys with
-              | some ans => probes.modify ((pod, marker, t, ans) :: ·)
-              | none => roundsUnobserved.modify (· + 1)
             if !(← c.opReady) then return false
             match ← c.pair with
             | .ok (_, m2, _, s2) => return (← c.currItems m2) == items && (← c.currItems s2) == items
             | .error _ => return false
           discard <| kubectlPatch "flarecluster" initCfg.name ns restoreBalance
           -- (1) verdict on the recovery probes
-          let probeList := (← probes.get).reverse
+          let (probeList, roundsUnobservedN) ← rp.finish
           let mut traceLogs : List (String × List String) := []
           for pod in (probeList.map (·.1)).eraseDups do
             traceLogs := (pod, readTraces (← c.flaredLogAllSince pod restoreAt)) :: traceLogs
@@ -3913,7 +3943,7 @@ def clusterInitSuite : TestSuite := {
               else if cls == "wrong-forwarded" then wrongFwd := d :: wrongFwd
               else if a == expected then nOkUntraced := nOkUntraced + 1
               else wrongUntraced := d :: wrongUntraced
-          IO.eprintln s!"# (1) during recovery (since {restoreAt}): {probeList.length} probe rounds observed, {← roundsUnobserved.get} not observed (connection/exchange incomplete). DATA: correct {nOk} (+{nOkUntraced} correct but untraced); WRONG answered from the node's own copy {wrongLocal.length}; wrong after forwarding {wrongFwd.length}; wrong and unattributable {wrongUntraced.length}. MASKED MISSES (unreadable on the server, END to the client) {masked.length}. AVAILABILITY (reported, not judged here): explicit error replies {nRefused}; rounds not observed {← roundsUnobserved.get}"
+          IO.eprintln s!"# (1) during recovery (since {restoreAt}): {probeList.length} probe rounds observed, {roundsUnobservedN} not observed (connection/exchange incomplete). DATA: correct {nOk} (+{nOkUntraced} correct but untraced); WRONG answered from the node's own copy {wrongLocal.length}; wrong after forwarding {wrongFwd.length}; wrong and unattributable {wrongUntraced.length}. MASKED MISSES (unreadable on the server, END to the client) {masked.length}. AVAILABILITY (reported, not judged here): explicit error replies {nRefused}; rounds not observed {roundsUnobservedN}"
           for d in (wrongLocal.reverse.take 20) do IO.eprintln s!"#   LOCAL wrong: {d}"
           for d in (wrongFwd.reverse.take 10) do IO.eprintln s!"#   forwarded wrong: {d}"
           for d in (wrongUntraced.reverse.take 10) do IO.eprintln s!"#   unattributable wrong: {d}"

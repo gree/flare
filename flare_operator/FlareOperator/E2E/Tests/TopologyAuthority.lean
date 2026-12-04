@@ -355,6 +355,17 @@ private def podIps : IO (List (String × String)) := do
   let pods ← getPodNames s!"app=flare,cluster={cfg.name}" cfg.«namespace»
   pods.filterMapM fun p => do return (← getPodIp p cfg.«namespace»).map (p, ·)
 
+/-- The operator log lines that decide whether a withheld map was retried
+    (fences, retry, send, skip, unconfirmed delivery), last `n`, for a failure
+    reason: a retry check that fails must say what the log did show. -/
+private def retryDiag (log : String) (n : Nat := 12) : String :=
+  let keys := ["retrying an unconfirmed topology send", "LEASE FENCE", "lease fence", "PERSIST FENCE",
+    "topology changed (", "SKIPPED", "delivery unconfirmed"]
+  let ls := (log.splitOn "\n").filter fun l => keys.any (containsSubstr l ·)
+  let tail := ls.drop (ls.length - n)
+  if tail.isEmpty then "no fence/retry/send line in the operator log tail"
+  else " | ".intercalate (tail.map (·.trim))
+
 -- ─── a registration while a pass is sending ───────────────────────────────
 
 /-- The `insend-` barrier (inSendBarrier in Main.lean): a pass held AFTER its
@@ -420,14 +431,17 @@ private def operatorLogsAll : IO String := do
       | .error _ => pure ()
   return acc
 
-/-- One observation of the operator's index port (12120) on every operator
-    pod: `some true` = a probe connected, `some false` = every pod was
-    probed successfully and refused, `none` = NOT OBSERVED (no pod IP, the
-    exec failed, or the probe printed neither). A missed observation is
-    never evidence of a closed port: a sample counts as closed only if the
-    operator's health port (8080, listening from process start) answered in
-    the same probe and 12120 did not. Readiness is not this signal: it
-    reports health, not whether the operator has taken control. -/
+/-- One observation of whether the operator SERVES the index on its index
+    port (12120): `some true` = a read-only `node sync` probe got a well-formed
+    index answer (POSITIVE protocol proof), `some false` = every pod was probed
+    and none gave one (refused, silent, `SERVER_ERROR` — including the
+    first-build pending answer — or an unknown answer), `none` = NOT OBSERVED
+    (no pod IP, the exec failed, or the pod was unreachable). A TCP connect is
+    never evidence of serving, and a missed observation is never evidence of
+    not serving: a sample counts as not serving only if the operator's health
+    port (8080, listening from process start) answered in the same probe.
+    Readiness is not this signal: it reports health, not whether the operator
+    has taken control. -/
 private def indexState : IO (Option Bool) := do
   match ← kubectl ["get", "pods", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "-o", "jsonpath={.items[*].status.podIP}"] with
   | .error _ => return none
@@ -435,14 +449,16 @@ private def indexState : IO (Option Bool) := do
     let ipList := (ips.trim.splitOn " ").filter (· != "")
     if ipList.isEmpty then return none
     for ip in ipList do
-      match ← execInDebugPod cfg.debugPod cfg.«namespace» s!"if nc -z -w 2 {ip} 8080; then (nc -z -w 2 {ip} {cfg.operatorPort} && echo OPEN || echo CLOSED); else echo UNREACHABLE; fi" with
+      match ← execInDebugPod cfg.debugPod cfg.«namespace» (indexProbeShell ip cfg.operatorPort) with
       | .ok o =>
-        if containsSubstr o "OPEN" then return some true
-        else if !containsSubstr o "CLOSED" then return none
+        match indexProbeState o with
+        | some true => return some true
+        | some false => pure ()
+        | none => return none
       | .error _ => return none
     return some false
 
-/-- Sample the index for `secs`: (ever open, closed samples, unobserved samples). -/
+/-- Sample the index for `secs`: (ever served, observed-not-serving samples, unobserved samples). -/
 private def indexSamples (secs : Nat) : IO (Bool × Nat × Nat) := do
   let mut closed := 0
   let mut missed := 0
@@ -750,7 +766,7 @@ def suite : TestSuite := {
               -- Restarted: only a strictly higher generation is accepted as
               -- superseding (WithheldRetry).
               if !(FlareOperator.E2E.WithheldRetry.withheldDelivered restarted log2 held vFinal) then
-                return .fail s!"the survivor caught up (at {vFinal}), but the withheld v{held} is neither covered by a retry line (pending ≤ {held} ≤ publishing) nor superseded by a restarted leader's higher generation (restarted={restarted})"
+                return .fail s!"the survivor caught up (at {vFinal}), but the withheld v{held} is neither covered by a retry line (pending ≤ {held} ≤ publishing) nor superseded by a restarted leader's higher generation (restarted={restarted}); operator log lines: {retryDiag log2}"
               let back ← waitForCondition "topology re-applied after the lease is recreated" 240 do
                 return (← topologyApplied).toOption.isSome
               if !back then

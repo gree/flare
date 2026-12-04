@@ -602,20 +602,30 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
             if !demoted || !took || !exited then
               opOk := false; opDetail := s!"the takeover was not produced as intended (demoted={demoted}, lease taken={took}, operator exited={exited})"
             else
-              -- in the process that lost the lease: after the failed renewal,
-              -- nothing more is decided or sent before it exits
-              let tail := match (prev.splitOn "HANDOVER: the lease could not be renewed").drop 1 with
-                | [] => none
-                | rest => some (String.intercalate "" rest)
-              match tail with
-              | none => checkFail := some "the handover's fast loop never reported the failed lease renewal (see operator-before-takeover.txt)"
-              | some t =>
-                let after := (t.splitOn "LOST LEASE").head!
+              -- in the process that lost the lease: from the first report of
+              -- the lost authority on, nothing more is decided or sent before
+              -- it exits. Which part notices first is timing (47289191648 saw
+              -- each of them): the handover's fast loop (a failed renewal,
+              -- then PASS STOPPED), the handover's lease fence (the map is
+              -- held for retry) or the lease keeper (LOST LEASE: it exits).
+              let markers := ["HANDOVER: the lease could not be renewed", "LEASE FENCE (handover)", "LOST LEASE"]
+              let found := markers.filterMap fun m =>
+                match prev.splitOn m with
+                | b :: _ :: _ => some (b.length, m)
+                | _ => none
+              let first := found.foldl (fun acc x => match acc with
+                | some a => if x.1 < a.1 then some x else some a
+                | none => some x) none
+              match first with
+              | none => checkFail := some "the old leader never reported the lost lease (fast loop, lease fence or lease keeper; see operator-before-takeover.txt)"
+              | some (pos, m) =>
+                let t := prev.drop (pos + m.length)
+                let after := if m == "LOST LEASE" then t else (t.splitOn "LOST LEASE").head!
                 let acted := ["map committed as", "ROLLING: deleted", "graceful drain:", "), broadcasting"].filter (containsSubstr after ·)
-                if !containsSubstr after "PASS STOPPED" then
+                if m == "HANDOVER: the lease could not be renewed" && !containsSubstr after "PASS STOPPED" then
                   checkFail := some "after the failed renewal the pass did not report that it stopped (see operator-before-takeover.txt)"
                 else if !acted.isEmpty then
-                  checkFail := some s!"after the failed renewal the old leader still acted: {acted} (see operator-before-takeover.txt)"
+                  checkFail := some s!"after '{m}' the old leader still acted: {acted} (see operator-before-takeover.txt)"
               let done ← waitForCondition "the next leader finishes the handover from its ledger" 240 do
                 return containsSubstr (← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 20000) "HANDOVER p0 done"
               let l ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 20000

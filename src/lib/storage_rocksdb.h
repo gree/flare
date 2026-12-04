@@ -235,6 +235,16 @@ protected:
 	string _rebuilt_from_epoch;
 	string _copy_id;
 	bool _copy_identity_consistent = false;
+	// swap_in_snapshot(hold_for_tail): the swapped copy awaits its WAL tail;
+	// and the id the SOURCE's metadata family had in the checkpoint (-1 =
+	// none). Guarded by _mutex_generations.
+	bool _snapshot_tail_pending = false;
+	int64_t _inherited_meta_cf_id = -1;
+	// the copy a tail-awaiting SEED replaced and the chain it carried: kept
+	// until the tail is applied, so a discard can hand them on to the empty
+	// copy that replaces the part-way one (see abandon_snapshot_tail)
+	string _tail_pred_copy;
+	string _tail_pred_chain;
 	// COPY RETENTION (design §3): this instance is a staging copy at
 	// data_dir/staging-<attempt>, not the live one. It is never in the map,
 	// never read, never a source; only the switch makes it live.
@@ -802,8 +812,30 @@ public:
 	// the same synced batch as the restore marker, and the epoch reason is
 	// "seed" — the operator's authoritative history follows a seed only
 	// through that receipt.
-	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false,
+	// `hold_for_tail` (the push receiver, whose WAL tail follows the swap): the
+	// restore is NOT complete at the swap. The incomplete-restore sentinel is
+	// kept and the copy counts as part-way (snapshot_tail_pending: no
+	// promotion, no read source, copy_partial reported) until
+	// complete_snapshot_tail(); a crash before that discards the copy at open.
+	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false, bool hold_for_tail = false,
 			const string& expect_restore_id = string());
+	// the tail was received, verified and applied up to WEND: the copy is whole
+	int complete_snapshot_tail();
+	// the tail failed (bad batch, lost connection, no WEND): the swapped copy
+	// is discarded (hard_reset: an empty copy, as before the push); if that
+	// fails it stays unfit (no master, no source, no read binding, copy_partial)
+	// and the next start discards it
+	void abandon_snapshot_tail(const char* why);
+	bool snapshot_tail_pending();
+	// Rewrite a WAL-tail batch of the SOURCE for this copy. Column families are
+	// matched by what they ARE, not by the source's numeric ids: the default
+	// family maps to ours; the source's replication-metadata family (whose id
+	// this copy dropped and recreated at the swap) is not applied — that data is
+	// in the source's sequence space and the swap resets it. Reserved keys of
+	// the default family are not applied either (this copy's own identity and
+	// cursor). Anything else (an unknown family, a merge, a range delete)
+	// refuses the batch: returns -1 with the reason in `why`.
+	int rewrite_snapshot_tail_batch(const rocksdb::WriteBatch& in, rocksdb::WriteBatch& out, string& why);
 	// Prepare (wipe + mkdir) the receive-side staging dir and return its
 	// path. Kept inside storage so callers never hand-construct DB paths.
 	int prepare_snapshot_staging(string& out_dir);

@@ -2356,6 +2356,10 @@ private def checkAuthoritativeHistory (ctx : Ctx) : IO Unit := do
   check ctx "history (seed): the recorded holder's copy replaced by a seed is followed through the chain recorded-copy -> current copy (reason seed, healthy): gen+1, reason seed"
     (match seed st 0 "m" (Seen.modern bSd hSeed true false seedChain "seed") "t" with
       | (s', .recorded 0 r _) => r.gen == 4 && r.reason == "seed" && r.binding.copyId == "w9:1" && s'.recorded 0 == some hSeed | _ => false)
+  check ctx "history (seed): a push whose tail failed (copy discarded, an empty copy took its place) and was then repeated is followed through recorded -> empty -> seeded; without the carried link the walk is not provable"
+    ((match seed st 0 "m" (Seen.modern bSd hSeed true false [⟨"u1:3", "e0:1", "9:reset"⟩, ⟨"e0:1", "w9:1", "7:src"⟩] "seed") "t" with
+      | (_, .recorded 0 r _) => r.reason == "seed" && r.binding.copyId == "w9:1" | _ => false)
+      && (seed st 0 "m" (Seen.modern bSd hSeed true false [⟨"e0:1", "w9:1", "7:src"⟩] "seed") "t").1 == st)
   check ctx "history (seed): a node that is not the recorded holder, a chain that does not reach the current copy, or no chain changes nothing"
     ((seed st 0 "s" (Seen.modern bSd hSeed true false seedChain "seed") "t").1 == st
       && (seed st 0 "m" (Seen.modern bSd hSeed true false [⟨"u9:3", "w9:1", "7:src"⟩] "seed") "t").1 == st

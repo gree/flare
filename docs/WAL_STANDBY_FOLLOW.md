@@ -228,7 +228,7 @@ A で足りなかったのは「follower の per-partition な data_dir から p
 - `SERVER_ERROR partition_count_mismatch`: 新クラスタの partition 数が違う。`snapshot_push_disabled`: 新クラスタ側の `cluster-replication-snapshot-push = false`。
 - push の間 standby の WAL は pin される（push 中に DB の WAL を消さない）。standby の data_dir には checkpoint が一時的にできる（終われば消える）ので、その分の空きが要る。
 - **WAL tail は送らない**（`set_skip_wal_tail`）。restore の source（standby）は checkpoint の後に書かれないので、checkpoint だけで完結する。通常の push は checkpoint の後の WAL（tail）も送るが、standby の tail は `open()` 自身の書き込み（メタデータ CF への tombstone の種付けなど）を含む batch で、その batch は standby の column family ID を指す。受け側は swap のときにメタデータ CF を drop して作り直す（ID が変わる）ので、その batch を適用できず `Invalid column family specified in write batch` で push が失敗した（E2E 46873623753）。通常の push（master → 新 node）の挙動は変えていない。
-- 受け側が swap の後に tail の適用で失敗しても、swap 済みの copy は消えない（通常の push と同じ）。終了コード 5 の後は上のとおり新クラスタを作り直す。
+- 受け側は swap の後、WAL tail の終わり（`WEND`）を受けるまで copy を途中の状態として扱う（restore は tail を送らないので、すぐに `WEND` が来る）。その前に接続が切れると、通常の push と同じく swap 済みの copy を捨てる（fail closed）。捨てた後の DB は空でも restore の空判定を通らないことがあるので、終了コード 5 の後は上のとおり新クラスタを作り直す。
 - standby の data_dir は push しても変わらない（読み取りと checkpoint のみ）。復元をやり直す前に follower を再起動してはいけない（元のクラスタがないので取り直しが続くだけだが、記録が書き換わる）。
 
 E2E は `wal-standby-restore`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyRestore.lean`）。

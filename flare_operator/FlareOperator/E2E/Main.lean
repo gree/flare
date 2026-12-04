@@ -46,6 +46,7 @@ import FlareOperator.E2E.Tests.NativeMetrics
 import FlareOperator.E2E.Tests.BlueGreenMigration
 import FlareOperator.E2E.Tests.VisibilityBench
 import FlareOperator.E2E.Tests.SnapshotPushSeed
+import FlareOperator.E2E.Tests.SnapshotPushTailFailClosed
 import FlareOperator.E2E.Tests.ReadBalance
 import FlareOperator.E2E.Tests.RestoreIsolated
 import FlareOperator.E2E.Tests.NodeOpsSwitch
@@ -165,5 +166,6 @@ def main (args : List String) : IO UInt32 :=
     Tests.NativeMetrics.suite,
     Tests.BlueGreenMigration.suite,
     Tests.SnapshotPushSeed.suite,
+    Tests.SnapshotPushTailFailClosed.suite,
     Tests.WebhookTls.suite
   ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyRestore.suite]) args

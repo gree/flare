@@ -36,6 +36,7 @@
 #include "op_repl_snapshot_push.h"
 #include "op_meta.h"
 #include <inttypes.h>
+#include <unistd.h>
 
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
@@ -247,7 +248,19 @@ int handler_dump_replication::run() {
 			this->_thread->set_op("repl_snapshot_push");
 			string dest_name = this->_replication_server_name;
 			int dest_port = this->_replication_server_port;
-			for (int hops = 0; hops < 3; hops++) {
+			// A push that FAILED (client_result_error: a lost connection, a
+			// destination whose WAL tail did not apply and which discarded the
+			// part-way copy) is retried a bounded number of times before the
+			// dump fallback: the destination is empty again, so it accepts a
+			// push, and a push that completes lets the operator adopt the seed
+			// (a dump into the empty copy carries no seed receipt, so the
+			// operator would keep the partition held). A declined push or a
+			// refused connection is final. See "snapshot push tail" in
+			// docs/design-continuous-wal-replication.md.
+			const int max_push_retries = 4;
+			const int push_retry_wait_sec = 10;
+			int push_retries = 0;
+			for (int hops = 0; hops < 3 + max_push_retries; hops++) {
 				// FRESH connection per attempt: the shared handler connection
 				// carried the features exchange above, and a redirect needs a
 				// different peer anyway.
@@ -272,6 +285,19 @@ int handler_dump_replication::run() {
 					log_notice("snapshot push redirected to %s:%d", redirect_host.c_str(), redirect_port);
 					dest_name = redirect_host;
 					dest_port = redirect_port;
+					continue;
+				}
+				if (sp_rc == op_repl_snapshot_push::client_result_error
+						&& push_retries < max_push_retries
+						&& this->_thread && !this->_thread->is_shutdown_request()) {
+					push_retries++;
+					log_notice("snapshot push failed (attempt %d of %d); retrying in %d s before any full dump",
+						push_retries, max_push_retries + 1, push_retry_wait_sec);
+					for (int w = 0; w < push_retry_wait_sec && !this->_thread->is_shutdown_request(); w++) {
+						sleep(1);
+					}
+					dest_name = this->_replication_server_name;
+					dest_port = this->_replication_server_port;
 					continue;
 				}
 				log_notice("snapshot push not applicable (declined or failed) -> full dump", 0);

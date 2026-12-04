@@ -1081,6 +1081,13 @@ mismatch …`.
 A corrupt copy is never chosen for promotion (the operator's promotion
 evidence rejects it: `the copy is flagged corrupted`).
 
+A snapshot push whose WAL tail fails after the swap is discarded by the
+receiver (`CRITICAL: the pushed snapshot was swapped in but its WAL tail
+failed (…): discarding the part-way copy`); until then, and if the discard
+fails, the copy reports `rocksdb_copy_partial 1` and is never promoted.
+The source falls back to the dump; no manual action is needed.
+Design: design-continuous-wal-replication.md §3.9 (E).
+
 **FlareStorageCorruption on a REPLICA.** On its next reconstruction a
 corrupt replica moves its copy aside (`quarantine-…` in the data dir, never
 deleted) and reseeds from the master (log `local storage is corrupted ->

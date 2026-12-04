@@ -15,15 +15,19 @@
 # opens here unchanged.
 #
 #   docker build -f Dockerfile.flare-standby-jammy --target binary --output out .
-#     -> out/flared (copy it to /usr/local/bin on the standby host)
+#     -> out/flared; packaging/flare-standby/build-deb.sh makes the .deb
+#     (CI: .github/workflows/standby-deb.yaml attaches it to each tag's release)
 #
 # The E2E wal-standby suites run their standby pod from the last stage (a
 # plain ubuntu:jammy with only this binary) when FLARE_E2E_STANDBY_IMAGE
 # names it (workflow input standby_image=jammy); the cluster keeps its image.
 ARG ROCKSDB_VERSION=8.9.1
+# sha256 of github.com/facebook/rocksdb/archive/refs/tags/v${ROCKSDB_VERSION}.tar.gz
+ARG ROCKSDB_SHA256=c22d2097e7aa75629612fd020499bdae0d3e321c7bc4361960c42aaf9cbd6dc1
 
 FROM --platform=linux/x86_64 ubuntu:jammy AS builder
 ARG ROCKSDB_VERSION
+ARG ROCKSDB_SHA256
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV TZ=UTC
@@ -53,7 +57,9 @@ RUN apt-get update && apt-get install -y \
     liblzma-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://github.com/facebook/rocksdb/archive/refs/tags/v${ROCKSDB_VERSION}.tar.gz | tar xz -C /tmp \
+RUN curl -fsSL -o /tmp/rocksdb.tar.gz https://github.com/facebook/rocksdb/archive/refs/tags/v${ROCKSDB_VERSION}.tar.gz \
+    && echo "${ROCKSDB_SHA256}  /tmp/rocksdb.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/rocksdb.tar.gz -C /tmp && rm -f /tmp/rocksdb.tar.gz \
     && cmake -S /tmp/rocksdb-${ROCKSDB_VERSION} -B /tmp/rocksdb-build \
          -DCMAKE_BUILD_TYPE=Release -DUSE_RTTI=1 -DPORTABLE=1 -DFAIL_ON_WARNINGS=OFF \
          -DWITH_SNAPPY=ON -DWITH_LZ4=ON -DWITH_ZSTD=ON -DWITH_BZ2=ON -DWITH_ZLIB=ON \

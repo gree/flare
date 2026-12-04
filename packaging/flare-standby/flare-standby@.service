@@ -1,0 +1,23 @@
+[Unit]
+Description=flare external standby %i (WAL follower of a flare cluster)
+Documentation=https://github.com/gree/flare/blob/master/docs/WAL_STANDBY_FOLLOW.md
+After=network-online.target
+Wants=network-online.target
+# One follower per configuration file /etc/flare-standby/%i.conf, for
+# example one per partition, each with its data_dir on its own disk.
+ConditionPathExists=/etc/flare-standby/%i.conf
+
+[Service]
+User=flare-standby
+Group=flare-standby
+StateDirectory=flare-standby
+StateDirectoryMode=0700
+ExecStart=/usr/lib/flare-standby/flared --wal-standby-follow /etc/flare-standby/%i.conf
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=60
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

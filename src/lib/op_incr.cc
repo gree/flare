@@ -176,7 +176,7 @@ int op_incr::_run_server() {
 	// storage i/o
 	storage::result r_storage;
 	if (this->_storage->incr(this->_entry, this->_value, r_storage, this->_incr) < 0) {
-		return this->_send_result(result_server_error, "i/o error");
+		return this->_send_result(result_server_error, this->_storage->is_restore_reserved() ? "restore_in_progress" : "i/o error");
 	}
 
 	if (r_storage == storage::result_stored) {

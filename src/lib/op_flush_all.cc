@@ -148,7 +148,7 @@ int op_flush_all::_run_server() {
 		if (this->_option & storage::option_noreply) {
 			return 0;
 		} else {
-			return this->_send_result(result_server_error, "unknown error");
+			return this->_send_result(result_server_error, this->_storage->is_restore_reserved() ? "restore_in_progress" : "unknown error");
 		}
 	}
 

@@ -24,6 +24,7 @@
 #include "copy_switch_fs.h"
 #include "logger.h"
 #include "op_repl_snapshot.h"
+#include "op_repl_snapshot_push.h"
 #include "op_repl_sync_wal.h"
 #include "stats.h"
 #include "storage_rocksdb.h"
@@ -985,6 +986,284 @@ int main_standby(const char* config_path, volatile sig_atomic_t* stop) {
 	}
 	standby s(c);
 	return s.run(stop);
+}
+// }}}
+
+// {{{ restore: push the standby's copies into a new cluster
+namespace {
+
+// the durable record of a data directory; false = absent or not trustworthy
+bool read_state_file(const std::string& data_dir, state_record& out) {
+	std::ifstream f((data_dir + "/" + kStateFileName).c_str());
+	if (!f) {
+		return false;
+	}
+	std::stringstream ss;
+	ss << f.rdbuf();
+	state_record r;
+	if (parse_state(ss.str(), r) < 0) {
+		return false;
+	}
+	out = r;
+	return true;
+}
+
+// The state of one restore run: the selected partitions, their databases (opened
+// in Phase 1, kept open for Phase 2 so the identity judged is the identity pushed)
+// and what was pushed.
+class restore_run {
+public:
+	restore_run(const config& c, const std::string& dhost, int dport, int partition_size,
+			const std::vector<const partition_config*>& todo):
+			_c(c), _dhost(dhost), _dport(dport), _partition_size(partition_size), _todo(todo),
+			_rdb(todo.size(), static_cast<storage_rocksdb*>(NULL)), _view(todo.size()), _pushed(todo.size(), false), _attempted(0) {}
+	~restore_run() {
+		for (size_t i = 0; i < this->_rdb.size(); i++) {
+			delete this->_rdb[i];
+		}
+	}
+
+	void probe(size_t i, restore_probe& out) {
+		const partition_config& p = *this->_todo[i];
+		out.partition = p.partition;
+		state_record st;
+		out.state_ok = read_state_file(p.data_dir, st) && st.partition == p.partition;
+		if (!out.state_ok) {
+			return;
+		}
+		// The swap sentinel is looked at BEFORE the database is opened: opening a
+		// directory that has one DISCARDS it.
+		struct stat sb;
+		out.sentinel = stat((p.data_dir + "/.flare_restore_pending").c_str(), &sb) == 0;
+		if (out.sentinel) {
+			return;
+		}
+		const uint64_t cache_mb = this->_c.block_cache_mb < 32 ? this->_c.block_cache_mb : 32;
+		storage_rocksdb* rdb = new storage_rocksdb(p.data_dir, 32, 1024, cache_mb, this->_c.write_buffer_mb, 2,
+			3600, 1024, this->_c.sync_writes);
+		if (rdb->open() < 0) {
+			delete rdb;
+			return;
+		}
+		out.opened = true;
+		this->_rdb[i] = rdb;
+		out.view.state = st;
+		out.view.epoch = rdb->get_source_epoch();
+		out.view.master_id = rdb->get_master_id();
+		out.view.incarnation = rdb->get_incarnation();
+		out.view.cursor = rdb->get_repl_last_lsn();
+		this->_view[i] = out.view;
+	}
+
+	// 0, or restore_exit_destination: this partition's master in the new cluster holds data
+	// (the receiver's strict rule is the authority; this is the early, readable diagnosis)
+	int destination(size_t i, std::string& reason) {
+		const partition_config& p = *this->_todo[i];
+		char num[32];
+		snprintf(num, sizeof(num), "%d", p.partition);
+		const std::string who = std::string("partition ") + num + ": destination ";
+		std::vector<std::string> lines;
+		if (!ask_lines(this->_dhost, this->_dport, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, "stats nodes\r\n", lines)) {
+			reason = who + "cannot be reached (stats nodes)";
+			return restore_exit_destination;
+		}
+		std::string mhost, why;
+		int mport = 0;
+		if (!parse_stats_nodes(lines, p.partition, mhost, mport, why)) {
+			reason = who + "has no single active master for the partition (" + why + ")";
+			return restore_exit_destination;
+		}
+		if (!ask_lines(mhost, mport, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, "stats\r\n", lines)) {
+			reason = who + "master " + mhost + ":" + boost::lexical_cast<std::string>(mport) + " cannot be reached (stats)";
+			return restore_exit_destination;
+		}
+		uint64_t items = 0;
+		if (!parse_stat_uint(lines, "curr_items", items)) {
+			reason = who + "master " + mhost + ":" + boost::lexical_cast<std::string>(mport) + " did not report curr_items";
+			return restore_exit_destination;
+		}
+		if (items != 0) {
+			reason = who + "master " + mhost + ":" + boost::lexical_cast<std::string>(mport)
+				+ " already holds " + boost::lexical_cast<std::string>(items) + " key(s): a restore needs a new, empty cluster";
+			return restore_exit_destination;
+		}
+		// the receiver's own judgement (strict empty rule: no key, no tombstone, no client write ever),
+		// asked for every partition before any is pushed
+		std::string how, host;
+		int port = 0;
+		if (!this->talk(i, true, how, host, port)) {
+			reason = who + "refuses a restore (" + how + " by " + host + ":" + boost::lexical_cast<std::string>(port)
+				+ "; restore_destination_not_empty if it holds or ever held data)";
+			return restore_exit_destination;
+		}
+		return 0;
+	}
+
+	// one conversation with the destination (REDIRECT to the partition's master is followed);
+	// dry = only the destination's judgement. true = accepted / pushed
+	bool talk(size_t i, bool dry, std::string& how, std::string& host, int& port) {
+		const partition_config& p = *this->_todo[i];
+		storage_rocksdb* rdb = this->_rdb[i];
+		if (this->_c.snapshot_bwlimit_kbps > 0) {
+			rdb->set_snapshot_bwlimit(this->_c.snapshot_bwlimit_kbps);
+		}
+		host = this->_dhost;
+		port = this->_dport;
+		how = "no_attempt";
+		for (int hops = 0; hops < 3; hops++) {
+			// a fresh connection per attempt: a REDIRECT names another peer
+			shared_connection conn = bounded_connection(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms * 10);
+			if (conn->open() < 0) {
+				how = "cannot_connect:" + host + ":" + boost::lexical_cast<std::string>(port);
+				return false;
+			}
+			op_repl_snapshot_push* sp = new op_repl_snapshot_push(conn, NULL, rdb);
+			// nothing writes to the standby after the checkpoint; its tail is only the writes of its own open()
+			sp->set_skip_wal_tail(true);
+			// the destination must be a new, empty cluster: its strict rule, not the freshness tolerance
+			sp->set_restore(true);
+			sp->set_dry_run(dry);
+			const int r = sp->run_client(p.partition, this->_partition_size);
+			const op_repl_snapshot_push::client_result cr = sp->get_client_result();
+			const std::string rh = sp->get_redirect_host();
+			const int rp = sp->get_redirect_port();
+			delete sp;
+			if (r == 0) {
+				how = dry ? "accepted" : "pushed";
+				return true;
+			} else if (cr == op_repl_snapshot_push::client_result_redirect && rp > 0) {
+				host = rh;
+				port = rp;
+				how = "redirect_loop";
+			} else if (cr == op_repl_snapshot_push::client_result_declined) {
+				how = "declined";
+				return false;
+			} else {
+				how = "transfer_failed";
+				return false;
+			}
+		}
+		return false;
+	}
+
+	bool push(size_t i) {
+		const partition_config& p = *this->_todo[i];
+		this->_attempted = i + 1;
+		std::string how, host;
+		int port = 0;
+		const bool pushed = this->talk(i, false, how, host, port);
+		// one line per partition on stdout: what was pushed and what the copy's position was
+		const local_view& l = this->_view[i];
+		printf("restore partition=%d result=%s cursor=%llu epoch=%s master_id=%s destination=%s:%d\n",
+			p.partition, how.c_str(), (unsigned long long)l.cursor,
+			detail::token(l.epoch).c_str(), detail::token(l.master_id).c_str(), host.c_str(), port);
+		fflush(stdout);
+		this->_pushed[i] = pushed;
+		return pushed;
+	}
+
+	// Phase 2 stopped part-way: say which partitions the destination holds and which to re-run
+	void report_incomplete() {
+		std::string done, todo;
+		for (size_t i = 0; i < this->_todo.size(); i++) {
+			std::string& dst = this->_pushed[i] ? done : todo;
+			dst += (dst.empty() ? "" : ",") + boost::lexical_cast<std::string>(this->_todo[i]->partition);
+			if (!this->_pushed[i] && i >= this->_attempted) {
+				printf("restore partition=%d result=not_attempted\n", this->_todo[i]->partition);
+			}
+		}
+		fflush(stdout);
+		fprintf(stderr, "wal-standby-restore: INCOMPLETE: pushed partitions [%s]; not pushed [%s]. "
+			"Re-run with PARTITION for each not pushed one; a pushed partition is declined when pushed again\n",
+			done.c_str(), todo.c_str());
+	}
+
+private:
+	const config&								_c;
+	std::string									_dhost;
+	int											_dport;
+	int											_partition_size;
+	std::vector<const partition_config*>		_todo;
+	std::vector<storage_rocksdb*>				_rdb;
+	std::vector<local_view>						_view;
+	std::vector<bool>							_pushed;
+	size_t										_attempted;
+};
+
+struct restore_probe_fn {
+	restore_run* r;
+	explicit restore_probe_fn(restore_run* run): r(run) {}
+	void operator()(size_t i, restore_probe& p) const { r->probe(i, p); }
+};
+struct restore_destination_fn {
+	restore_run* r;
+	explicit restore_destination_fn(restore_run* run): r(run) {}
+	int operator()(size_t i, std::string& reason) const { return r->destination(i, reason); }
+};
+struct restore_push_fn {
+	restore_run* r;
+	explicit restore_push_fn(restore_run* run): r(run) {}
+	bool operator()(size_t i) const { return r->push(i); }
+};
+
+}	// namespace
+
+int main_restore(const char* config_path, const char* destination, int only_partition) {
+	if (config_path == NULL || *config_path == '\0' || destination == NULL || *destination == '\0') {
+		fprintf(stderr, "usage: flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]\n");
+		return restore_exit_usage;
+	}
+	std::ifstream f(config_path);
+	if (!f) {
+		fprintf(stderr, "wal-standby-restore: cannot read %s\n", config_path);
+		return restore_exit_usage;
+	}
+	std::stringstream ss;
+	ss << f.rdbuf();
+	config c;
+	std::string err;
+	if (parse_config(ss.str(), c, err) < 0 || validate_config(c, err) < 0 || validate_restore_partitions(c, err) < 0) {
+		fprintf(stderr, "wal-standby-restore: %s: %s\n", config_path, err.c_str());
+		return restore_exit_usage;
+	}
+	std::string dhost;
+	int dport = 0;
+	if (!split_host_port(destination, dhost, dport)) {
+		fprintf(stderr, "wal-standby-restore: destination %s is not host:port\n", destination);
+		return restore_exit_usage;
+	}
+	const int partition_size = static_cast<int>(c.partitions.size());
+	if (only_partition >= partition_size) {
+		fprintf(stderr, "wal-standby-restore: partition %d is not in the configuration\n", only_partition);
+		return restore_exit_usage;
+	}
+
+	// the selected partitions, in configuration order
+	std::vector<const partition_config*> todo;
+	for (size_t i = 0; i < c.partitions.size(); i++) {
+		if (only_partition < 0 || c.partitions[i].partition == only_partition) {
+			todo.push_back(&c.partitions[i]);
+		}
+	}
+	// connection_tcp counts every byte into the process-wide stats
+	if (stats_object == NULL) {
+		stats_object = new stats();
+	}
+	restore_run run(c, dhost, dport, partition_size, todo);
+	std::string reason;
+	// Phase 1 judges every selected partition (record, swap sentinel, the real
+	// database opened and compared with the record, and the destination of that
+	// partition); only when all pass does Phase 2 push. Nothing is pushed before.
+	const int rc = restore_execute(todo.size(), restore_probe_fn(&run), restore_destination_fn(&run), restore_push_fn(&run), reason);
+	if (rc != restore_exit_ok) {
+		fprintf(stderr, "wal-standby-restore: %s\n", reason.c_str());
+		if (rc == restore_exit_push_failed) {
+			run.report_incomplete();
+		} else {
+			fprintf(stderr, "wal-standby-restore: nothing was pushed\n");
+		}
+	}
+	return rc;
 }
 // }}}
 

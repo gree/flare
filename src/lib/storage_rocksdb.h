@@ -102,6 +102,10 @@ public:
 	// "1" while a RESTORED copy has not been accepted as a master of the
 	// partition its binding names (set at the open that consumed RESTORED).
 	static const char* const kRestoredUnverifiedKey;
+	// "pristine" from the birth of a database until its first client write, then "written"
+	static const char* const kUserWriteStateKey;
+	// the value prefix of kUserWriteStateKey while a restore holds the destination: "restore_reserved:<request id>"
+	static const char* const kRestoreReservedPrefix;
 	static const size_t kBulkChainKeep = 8;
 	static const char* const kReplIncarnationKey;
 	static const char* const kReplRestoreDoneKey;
@@ -304,6 +308,8 @@ protected:
 	// promotable). Never cleared in this process.
 	// a LEAF lock: nothing else is taken while it is held (lock order)
 	pthread_mutex_t _mutex_switch_unresolved;
+	// serialises the first-write marker (_note_user_write) with the restore reservation
+	pthread_mutex_t _mutex_user_write_state;
 	bool _switch_unresolved = false;
 	string _switch_unresolved_why;
 	void _mark_switch_unresolved(const string& why);
@@ -796,7 +802,8 @@ public:
 	// the same synced batch as the restore marker, and the epoch reason is
 	// "seed" — the operator's authoritative history follows a seed only
 	// through that receipt.
-	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false);
+	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false,
+			const string& expect_restore_id = string());
 	// Prepare (wipe + mkdir) the receive-side staging dir and return its
 	// path. Kept inside storage so callers never hand-construct DB paths.
 	int prepare_snapshot_staging(string& out_dir);
@@ -923,6 +930,23 @@ public:
 	 *	  ("incomplete"). It does not touch the live counter.
 	 */
 	int count_repl_tombstones(uint64_t& n, std::string& why);
+	/** true only for a database born under this code that has taken no client write */
+	bool is_pristine();
+	/**
+	 *	Restore reservation (the receiver of a restore push). reserve_restore is a
+	 *	compare-and-swap of the first-write marker from "pristine" to
+	 *	"restore_reserved:<id>", persisted before it returns, under the lock that
+	 *	_note_user_write takes: 0 = reserved, 1 = not pristine (written, or held by
+	 *	another restore), -1 = error. While reserved every client write is refused
+	 *	(the marker never becomes "written"). release_restore puts "pristine" back,
+	 *	only if the reservation is still this id's. restore_reservation_held asks
+	 *	the same question. A reservation found at open is resolved there (empty ->
+	 *	pristine, else written).
+	 */
+	int reserve_restore(const std::string& id);
+	int release_restore(const std::string& id);
+	bool restore_reservation_held(const std::string& id);
+	virtual bool is_restore_reserved();
 	bool get_repl_tombstones_live(uint64_t& n);
 	/** exact count for tests; returns (uint64_t)-1 on failure */
 	uint64_t get_repl_tombstones();
@@ -947,6 +971,12 @@ private:
 	/** the live delta counter (see above): value and validity, one pair
 	    under _tomb_live_mutex (a leaf) */
 	pthread_mutex_t				_tomb_live_mutex;
+	// the handle whose first-write marker is known to be settled (see _note_user_write)
+	rocksdb::DB*				_user_write_known_db;
+	int _note_user_write();
+	// open-time resolution of a restore reservation left by a process that died
+	int _recover_restore_reservation();
+	bool _restore_reservation_is(const string& id);
 	int64_t						_tomb_live;
 	bool						_tomb_live_valid;
 	int							_count_get_fail_for_test;

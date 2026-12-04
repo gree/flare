@@ -1076,6 +1076,34 @@ int main(int argc, char **argv) {
 			return 2;
 #endif
 		}
+		// RESTORE from the standby (docs/WAL_STANDBY_FOLLOW.md): one-shot, with the follower stopped.
+		//   flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]
+		//     Exit 0 pushed, 2 usage, 3 a copy is not restorable, 4 a database could not be
+		//     opened, 5 the destination declined or the transfer failed.
+		if (strcmp(argv[i], "--wal-standby-restore") == 0) {
+#ifdef HAVE_LIBROCKSDB
+			if (argc - i - 1 < 2) {
+				fprintf(stderr, "usage: flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]\n");
+				return 2;
+			}
+			int only = -1;
+			if (argc - i - 1 >= 3) {
+				char* e = NULL;
+				long v = strtol(argv[i + 3], &e, 10);
+				if (*argv[i + 3] == '\0' || *e != '\0' || v < 0 || v > 1000000) {
+					fprintf(stderr, "usage: flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]\n");
+					return 2;
+				}
+				only = static_cast<int>(v);
+			}
+			signal(SIGPIPE, SIG_IGN);
+			gree::flare::singleton<gree::flare::logger>::instance().open("flared-standby-restore", "daemon", true);
+			return gree::flare::wal_standby::main_restore(argv[i + 1], argv[i + 2], only);
+#else
+			fprintf(stderr, "flared built without RocksDB; --wal-standby-restore unavailable\n");
+			return 2;
+#endif
+		}
 		if (strcmp(argv[i], "--wal-replay") == 0) {
 #ifdef HAVE_LIBROCKSDB
 			if (argc - i - 1 < 2) {

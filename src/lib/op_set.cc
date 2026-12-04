@@ -186,7 +186,7 @@ int op_set::_run_server() {
 			+ " result=" + boost::lexical_cast<string>(static_cast<int>(r_storage)));
 	}
 	if (retcode < 0) {
-		return this->_send_result(result_server_error, "i/o error");
+		return this->_send_result(result_server_error, this->_storage->is_restore_reserved() ? "restore_in_progress" : "i/o error");
 	}
 	if (r_storage == storage::result_stored) {
 		stats_object->increment_total_items();

@@ -4863,6 +4863,140 @@ void test_seed_receipt_chain_reason_and_reopen() {
 	drop_rocksdb(master, wal_master_dir);
 }
 
+// ---- restore reservation (the receiver of a restore push) ----
+
+static int refused_incr(storage* s, const string& key) {
+	storage::entry e;
+	e.key = key;
+	storage::result r;
+	return s->incr(e, 1, r, true, 0);
+}
+
+static int refused_remove(storage* s, const string& key) {
+	storage::entry e;
+	e.key = key;
+	storage::result r;
+	return s->remove(e, r, 0);
+}
+
+void test_restore_reservation_cas_and_double_reserve() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_true(s->is_pristine());
+	cut_assert_false(s->is_restore_reserved());
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	cut_assert_true(s->is_restore_reserved());
+	cut_assert_false(s->is_pristine());
+	cut_assert_true(s->restore_reservation_held("a"));
+	cut_assert_false(s->restore_reservation_held("b"));
+	cut_assert_equal_int(1, s->reserve_restore("b"));		// a second restore is refused
+	cut_assert_equal_int(1, s->reserve_restore("a"));
+	cut_assert_true(s->restore_reservation_held("a"));
+	// only the owner releases
+	cut_assert_equal_int(0, s->release_restore("b"));
+	cut_assert_true(s->restore_reservation_held("a"));
+	cut_assert_equal_int(0, s->release_restore("a"));
+	cut_assert_true(s->is_pristine());
+	cut_assert_false(s->is_restore_reserved());
+	// a database that took a client write is never reserved
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+	cut_assert_equal_int(1, s->reserve_restore("c"));
+	cut_assert_false(s->is_restore_reserved());
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_reservation_refuses_every_client_write_path() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	cut_assert_equal_int(-1, storage_set_string(s, "k", "v"));
+	cut_assert_equal_int(-1, refused_incr(s, "n"));
+	cut_assert_equal_int(-1, refused_remove(s, "k"));
+	cut_assert_equal_int(-1, s->truncate(0));
+	// add / replace / append / prepend / cas / touch go through set()
+	{
+		const int behaviors[] = {
+			storage::behavior_add, storage::behavior_replace, storage::behavior_append,
+			storage::behavior_prepend, storage::behavior_cas };
+		for (size_t i = 0; i < sizeof(behaviors) / sizeof(behaviors[0]); i++) {
+			storage::entry e;
+			e.key = "k";
+			e.size = 1;
+			shared_byte data(new uint8_t[1]);
+			data.get()[0] = 'x';
+			e.data = data;
+			storage::result r;
+			cut_assert_equal_int(-1, s->set(e, r, behaviors[i]));
+		}
+	}
+	// nothing was stored, and the reservation is untouched (never "written")
+	string out;
+	cut_assert_equal_int(-1, storage_get_string(s, "k", out));
+	cut_assert_true(s->restore_reservation_held("a"));
+	cut_assert_equal_int(0, s->release_restore("a"));
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));		// writable again
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_reservation_survives_reopen_empty_is_pristine() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(wal_slave_dir);
+	// an empty database left reserved by a dead process: pristine again
+	cut_assert_false(s->is_restore_reserved());
+	cut_assert_true(s->is_pristine());
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_reservation_recovery_of_a_non_empty_database_is_written() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	// a key that arrived without a client write (a replicated apply)
+	{
+		rocksdb::WriteBatch batch;
+		batch.Put("stray", "v");
+		cut_assert_equal_int(0, s->apply_batch_with_lsn(batch, 1));
+	}
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(wal_slave_dir);
+	cut_assert_false(s->is_restore_reserved());
+	cut_assert_false(s->is_pristine());			// fail closed
+	cut_assert_equal_int(1, s->reserve_restore("b"));
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_swap_rechecks_the_reservation() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	string cp_path;
+	uint64_t cp_seq = 0;
+	cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+	string staging;
+	cut_assert_equal_int(0, dest->prepare_snapshot_staging(staging));
+	cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+	cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+	// the reservation is gone (released) or another request's: nothing is swapped
+	cut_assert_equal_int(0, dest->reserve_restore("a"));
+	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, "b"), <, 0);
+	cut_assert_true(dest->restore_reservation_held("a"));
+	string out;
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", out));
+	cut_assert_equal_int(0, dest->release_restore("a"));
+	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, "a"), <, 0);
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", out));
+	// the request's own reservation: swapped, and the reservation is gone
+	cut_assert_equal_int(0, dest->reserve_restore("a"));
+	cut_assert_equal_int(0, dest->swap_in_snapshot(staging, cp_seq, true, "a"));
+	cut_assert_equal_int(0, storage_get_string(dest, "k", out));
+	cut_assert_false(dest->is_restore_reserved());
+	cut_assert_false(dest->restore_reservation_held("a"));
+	cut_assert_equal_int(0, dest->release_restore("a"));
+	cut_assert_equal_int(0, storage_get_string(dest, "k", out));
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
 void test_pull_swap_leaves_no_receipt_and_reason_inherited() {
 	storage_rocksdb* master = make_rocksdb(wal_master_dir);
 	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);

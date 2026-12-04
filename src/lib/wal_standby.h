@@ -74,6 +74,21 @@ private:
 // `flared --wal-standby-follow CONFIG_FILE`: reads, validates and runs.
 int main_standby(const char* config_path, volatile sig_atomic_t* stop);
 
+enum restore_exit_code {
+	restore_exit_ok = 0,			// every selected partition was pushed
+	restore_exit_usage = 2,			// the configuration or the arguments are not usable
+	restore_exit_refused = 3,		// a copy is not restorable (not proven, interrupted swap, identity changed)
+	restore_exit_fatal = 4,			// a database could not be opened (the follower still holds it?)
+	restore_exit_push_failed = 5,	// the destination declined or the transfer failed (some partitions may be pushed: see the stdout lines)
+	restore_exit_destination = 6,	// the destination is not a reachable, empty new cluster (nothing was pushed)
+};
+
+// `flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]`: pushes the standby's copy of
+// every partition (or of PARTITION only) into the NEW cluster that answers on HOST:PORT
+// (repl_snapshot_push; REDIRECT to the partition's master is followed). The follower must be
+// stopped. Prints one `restore partition=N result=...` line per partition.
+int main_restore(const char* config_path, const char* destination, int only_partition);
+
 }	// namespace wal_standby
 }	// namespace flare
 }	// namespace gree

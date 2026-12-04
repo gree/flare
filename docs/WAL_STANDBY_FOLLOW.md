@@ -181,7 +181,59 @@ chart の `PrometheusRule` に入る。既定では出ない。外部 follower �
 - master の flared が再起動すると記録は空から作り直され（就任として扱う）、設定した peer 全員が `ever_contacted` 0 に戻る。follower が再接続するまで古い「正常」な値は残らず、`neverContactedSeconds` を過ぎても戻らなければ `NeverContacted` になる。
 - follower の停止が前提の保守では、警報を silence する。
 
-## 9. まだないもの
+## 9. Restore from the standby（F4）
+
+元のクラスタのどの copy も失われたとき、standby の data_dir から**新しい** operator 管理のクラスタを作り直す。standby の中身は「follower が適用した位置（`STANDBY_STATUS` の `cursor`）まで」で、それより後に元のクラスタが ACK した書き込みは入っていない（非同期の複製）。
+
+### 9.1 方式の比較と選択
+
+| 方式 | 内容 | 判断 |
+|---|---|---|
+| **A. 単発の push（採用）** `flared --wal-standby-restore` | follower を止めた data_dir を開き、新クラスタの client ポートへ既存の `repl_snapshot_push` の client 側をそのまま走らせる | 新クラスタ側は既存の受け口（master への REDIRECT、fresh 判定、検証、swap、replica への fan-out）だけを使う。新しい wire も operator の変更もない。standby の DB は読むだけ（checkpoint を作って消す）。partition ごとに再実行できる |
+| B. standby の data_dir で通常の flared を起動 | node map のある flared として push の source にする | 新クラスタの node でも何でもない flared に cluster の identity・node map・`cluster-replication` の設定を持たせることになる。standby の DB の上でサーバが書き込める状態になる。不採用 |
+| C. ファイルを PVC に戻す（backupBootstrap / restore hook） | EBS の snapshot や data_dir を各 pod の PVC に置く | 全 replica に手でコピーする必要があり、履歴の採用（`plan-restore-adoption.md`）の承認も要る。push は master に 1 回送れば replica へ fan-out される。A が使えないときの代替 |
+
+A で足りなかったのは「follower の per-partition な data_dir から push を始める口」だけだった（push の client は `storage` と接続だけを必要とし、cluster を使わない）。これを `flared --wal-standby-restore` として追加した（`wal_standby::main_restore`、規則は `check_restore` / `validate_restore_partitions`）。
+
+### 9.2 手順
+
+1. **follower を止める**（`systemctl stop`）。止まらないうちは RocksDB の LOCK で open が失敗し（終了コード 4）、push は始まらない。`STANDBY_STATUS` の最後の `cursor` を控える（この位置までが復元できる範囲）。
+2. **新しいクラスタを作る**。partition 数は standby の `[partition N]` の数に**一致**させる（N は 0..n-1。push は partition N を新クラスタの partition N へ送る）。replica 数は自由。`spec.clusterReplication.enabled` は `false` のまま。`flare.gree.net/first-build-approved=<新しい FlareCluster の UID>` を付ける（[RUNBOOK](RUNBOOK.md#node-map-lost) の初回構築の承認）。全 partition に Active な master ができ、`curr_items` が 0 であるのを待つ。
+3. **push する**。新クラスタの client ポートに届く host から:
+   ```
+   flared --wal-standby-restore /etc/flare/standby.conf flare-0.new.example:12121
+   ```
+   設定は follower と同じファイル（`data_dir` と partition 番号だけを使う）。どの node でもよい（master でなければ REDIRECT を追う）。まず Phase 1 で**選んだ全 partition を検査し、1 つでも不可なら何も push せずに終わる**: 記録（state file）と swap の sentinel、**実 DB を開いて**記録と照合（epoch / master_id / incarnation / cursor）、さらに**宛先の各 partition の master の `curr_items` が 0** であること（`stats nodes` で master を探し `stats` を読む）。DB は Phase 2 まで開いたまま（検査した identity をそのまま push する）。全部合格してから Phase 2 で 1 つずつ push し、標準出力に 1 行ずつ出す:
+   ```
+   restore partition=0 result=pushed cursor=123456 epoch=… master_id=… destination=…:12121
+   ```
+   push するのは follower が `following` と記録した copy だけ。`seeding` の途中・記録なし・記録と食い違う copy・swap の途中（`.flare_restore_pending`）は終了コード 3 で、何も送らない。
+   終了コード: 0 全 partition を push、2 設定・引数、3 copy が使えない、4 DB を開けない、5 push が失敗（宛先が断った・転送が失敗。一部の partition は push 済みのことがある）、6 宛先が到達できない・空の新クラスタでない（何も push していない）。
+4. **確かめる**。各 master の `stats` の `curr_items` が standby の copy（`flared --dump-checkpoint <data_dir>/flare.rocksdb` の key 数）と一致、replica も同じ数、standby の dump と新クラスタの `dump`（key と value）が一致。新クラスタへの set が成功し replica に複製される。
+5. **client を切り替える**。切替の後に元のクラスタが戻らないようにしてから（戻ると 2 つの履歴ができる）、接続先を新クラスタへ。
+6. standby を新クラスタの standby にしたいときは、古い data_dir を捨て、`discovery` を新クラスタへ変えて follower を新しい（空の）data_dir で起動する（新クラスタの history は元の master_id を引き継ぐが、follower は identity が変わったと見て取り直す）。
+
+### 9.3 失敗したとき
+
+- **Phase 1 で止まったとき（終了コード 3 / 4 / 6）は何も push されていない**。原因（標準エラーの 1 行）を直して全体を再実行する。
+- **Phase 2 の途中で push が失敗したとき（終了コード 5）**は、一部の partition が push 済みで新クラスタは空でない。契約: (1) 標準出力の `restore partition=N result=pushed` の行が push 済みの partition、`result=<失敗の理由>` の行が失敗した partition、`result=not_attempted` が未着手。標準エラーの `INCOMPLETE: pushed partitions [...]; not pushed [...]` に同じ一覧が出る。(2) 未完了の partition だけを `... HOST:PORT PARTITION` で 1 つずつ再実行できる（その partition の宛先がまだ空であること）。(3) push 済みの partition を再 push すると宛先が `restore_destination_not_empty` で断り（`result=declined`）、宛先は変わらない。失敗した partition が swap の途中まで進んだ可能性があるとき（転送の途中で切れた）は、その partition の宛先の状態が分からないので、**新クラスタを作り直す**（FlareCluster を消して PVC ごと作る）。
+- **宛先の保護**: restore の push 要求には `restore=1` の印が付く。受け側は印付きの要求に通常の freshness（`curr_items <= 4096`）ではなく**厳密な空判定**を使う: live key が 0、tombstone が 0（数えられなければ空でない）、かつその DB が**一度も client の書き込み（set / remove / incr / truncate）を受けていない**（DB の作成時に `__flare_user_write_state=pristine` を書き、最初の書き込みの前に `written` にする。このキーのない DB——この版より前に作られた DB、swap で入れた copy——は空とみなさない）。満たさなければ `SERVER_ERROR restore_destination_not_empty` で断り、何も変えない。受け側は承認の返事に `OK restore=1` と印を返す。**印を無視する古い受け側は `OK` だけを返すので、client は何も送らずに断る**（fail closed）。通常の push（cluster 内の master → 新 node、印なし）の挙動は変わらない。
+- **転送中の保護（restore の予約）**: 空判定を通っただけでは、転送の間に新クラスタへ client の書き込みが入り、swap で消える窓が残る。そこで受け側は印付き（`restore=1`、dryrun でない）の要求を受けると、**先に** first-write marker（`__flare_user_write_state`）を `pristine` から `restore_reserved:<要求 id>`（受け側が作る uuid）へ compare-and-swap し、永続化してから、空判定（live 0・tombstone 0）をして `OK restore=1` を返す。CAS は `_note_user_write`（初回の client 書き込みの記録）と同じ mutex の下で行うので、初回書き込みと予約は直列になり、どちらが先でも「書き込まれた DB は予約できない」「予約された DB は書き込めない」のどちらかになる。二重の予約（別の restore が保持中）と、すでに書き込みのある DB は `restore_destination_not_empty` で断る。dryrun は予約しない。
+  - 予約中は、`_note_user_write` を通る全経路（set / add / replace / append / prepend / cas / incr / decr / delete / touch / flush_all / truncate）の client 書き込みを、書き込む前に `SERVER_ERROR restore_in_progress` で拒否する（ACK しないので、後で消える ACK 済みの書き込みはない）。marker は `written` にならない。`stats` の `rocksdb_restore_reserved` が 1 の間が予約中。
+  - `swap_in_snapshot` は、全体 lock を取った直後（何かを変える前）に、予約がこの要求のものとして残っていることを確かめる。違えば何も変えずに中止する。swap が成功すると、新しい copy の marker（送り元の DB にあるもの。`restore_reserved:*` が入っていたら `written`）になり、予約は消える。
+  - **失敗時**: 転送の失敗・接続断・空判定の不合格・swap 前の中止では、受け側が**同じ要求の予約だけ**を `pristine` に戻す（別の要求の予約は戻さない）。swap の後の失敗（WAL tail。restore は tail を送らない）では swap 済みなので予約はもうない。
+  - **process が落ちたとき**: 起動（open）時に `restore_reserved:*` が残っていれば、live key 0・tombstone 0 なら `pristine` に戻し（予約中は書き込みを拒否していたので空のはず）、空でなければ（または読めなければ）`written` にする（fail closed。以後の restore は断られる）。
+  - **再試行**: 同じ CLI を（必要なら partition を指定して）もう一度実行する。毎回新しい予約から始まる。予約が残って見える間（`rocksdb_restore_reserved` = 1）は、その要求が進行中か、落ちた process の予約が open でまだ解決されていないかのどちらかで、後者は node の再起動で解決される。
+  - relay（master → slave の fan-out）の受け側は `restore=1` を受けないので予約を使わない。slave は client の書き込みを直接受けず、master が受けた書き込みの転送だけを受ける（master が拒否した書き込みは slave に来ない）。
+- `SERVER_ERROR partition_count_mismatch`: 新クラスタの partition 数が違う。`snapshot_push_disabled`: 新クラスタ側の `cluster-replication-snapshot-push = false`。
+- push の間 standby の WAL は pin される（push 中に DB の WAL を消さない）。standby の data_dir には checkpoint が一時的にできる（終われば消える）ので、その分の空きが要る。
+- **WAL tail は送らない**（`set_skip_wal_tail`）。restore の source（standby）は checkpoint の後に書かれないので、checkpoint だけで完結する。通常の push は checkpoint の後の WAL（tail）も送るが、standby の tail は `open()` 自身の書き込み（メタデータ CF への tombstone の種付けなど）を含む batch で、その batch は standby の column family ID を指す。受け側は swap のときにメタデータ CF を drop して作り直す（ID が変わる）ので、その batch を適用できず `Invalid column family specified in write batch` で push が失敗した（E2E 46873623753）。通常の push（master → 新 node）の挙動は変えていない。
+- 受け側が swap の後に tail の適用で失敗しても、swap 済みの copy は消えない（通常の push と同じ）。終了コード 5 の後は上のとおり新クラスタを作り直す。
+- standby の data_dir は push しても変わらない（読み取りと checkpoint のみ）。復元をやり直す前に follower を再起動してはいけない（元のクラスタがないので取り直しが続くだけだが、記録が書き換わる）。
+
+E2E は `wal-standby-restore`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyRestore.lean`）。
+
+## 10. まだないもの
 
 - F1 の継続の記録は flared がまだ書かない。それまで、計画的な切替も含めて master が変わるたびに取り直しになる。
 - master 側の metrics・警報は §8。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。

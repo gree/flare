@@ -828,6 +828,9 @@ public:
 	// complete_snapshot_tail(); a crash before that discards the copy at open.
 	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false, bool hold_for_tail = false,
 			const string& expect_restore_id = string());
+	// a restore id passed where hold_for_tail stands (a string literal converts
+	// to bool) must not compile
+	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, const char* expect_restore_id) = delete;
 	// the tail was received, verified and applied up to WEND: the copy is whole
 	int complete_snapshot_tail();
 	// the tail failed (bad batch, lost connection, no WEND): the swapped copy

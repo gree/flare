@@ -253,7 +253,7 @@ int op_repl_snapshot_push::_run_server() {
 				this->rdb->release_restore(this->id);
 			}
 		}
-	} guard;
+	} reservation;
 	if (this->_restore && !this->_relay) {
 		if (!this->_dry_run) {
 			uuid_t uuid;
@@ -268,8 +268,8 @@ int op_repl_snapshot_push::_run_server() {
 				log_notice("declining snapshot push (restore): the destination took a client write, or another restore holds it", 0);
 				return this->_send_result(result_server_error, "restore_destination_not_empty");
 			}
-			guard.rdb = rdb;
-			guard.id = ubuf;
+			reservation.rdb = rdb;
+			reservation.id = ubuf;
 			this->_restore_id = ubuf;
 			local_items = this->_storage->count();
 		}

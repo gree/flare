@@ -1,0 +1,1122 @@
+/**
+ *	wal_standby_policy.h
+ *
+ *	F2 (docs/WAL_STANDBY_FOLLOW.md): the pure rules of `flared --wal-standby-follow`,
+ *	a follower that is NOT in the node map. It connects out to the partition
+ *	master, pulls its WAL with repl_sync_wal, applies it to its own RocksDB, and
+ *	seeds / re-seeds with repl_snapshot.
+ *
+ *	The follower is FAIL CLOSED: whenever the epoch, master_id, incarnation or
+ *	any identity changes, or anything cannot be proven (gap, overlap, duplicate,
+ *	CRC, unknown reply), it stops applying and re-seeds. The chain continuation
+ *	of F1 (chain_continuation.h) is consulted through an evidence source that
+ *	today always answers "unsupported" -> re-seed.
+ *
+ *	Nothing here reads a socket, a disk or a clock, so every rule is
+ *	unit-testable (test/lib/test_wal_standby.cc). The IO is in wal_standby.cc.
+ */
+#ifndef	WAL_STANDBY_POLICY_H
+#define	WAL_STANDBY_POLICY_H
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "chain_continuation.h"
+
+namespace gree {
+namespace flare {
+namespace wal_standby {
+
+// {{{ batch sequence (strict follow)
+enum seq_verdict {
+	seq_ok = 0,
+	seq_gap,			// a sequence between the position and the batch was never delivered
+	seq_duplicate,		// everything the batch carries was already delivered
+	seq_overlap,		// the batch starts inside what the previous batch covered
+};
+
+inline const char* seq_verdict_name(seq_verdict v) {
+	switch (v) {
+	case seq_ok: return "ok";
+	case seq_gap: return "gap";
+	case seq_duplicate: return "duplicate";
+	case seq_overlap: return "overlap";
+	}
+	return "?";
+}
+
+/**
+ *	One batch of a repl_sync_wal reply, covering [base, base+count-1].
+ *	  first          no batch of this reply was accepted yet
+ *	  cursor         the applied LSN the request was made from
+ *	  next_expected  (not first) the first sequence the batch must start at
+ *	The FIRST batch is the one that holds cursor+1, so it may start at or below
+ *	cursor (the common apply rule skips what is already applied); it may not
+ *	start above cursor+1 and may not end at or below cursor. Every later batch
+ *	starts exactly where the previous one ended. A batch of no changes covers no
+ *	sequence and is not judged.
+ */
+inline seq_verdict check_batch_sequence(uint64_t cursor, bool first, uint64_t next_expected,
+		uint64_t base, uint32_t count) {
+	if (count == 0) {
+		return seq_ok;
+	}
+	const uint64_t end = base + count - 1;
+	if (first) {
+		if (base > cursor + 1) {
+			return seq_gap;
+		}
+		if (end <= cursor) {
+			return seq_duplicate;
+		}
+		return seq_ok;
+	}
+	if (base > next_expected) {
+		return seq_gap;
+	}
+	if (base < next_expected) {
+		return end < next_expected ? seq_duplicate : seq_overlap;
+	}
+	return seq_ok;
+}
+// }}}
+
+// {{{ durable state (STANDBY_STATE in the data directory)
+/**
+ *	What the follower durably knows about the copy in its data directory.
+ *	  seeding    a snapshot was asked for and has not been proven: the copy in
+ *	             the directory is NOT to be continued (nor served)
+ *	  following  the copy is a proven snapshot of `epoch` / `incarnation` /
+ *	             `master_id` taken at `seed_seq`
+ *	The applied cursor is NOT here: it lives in the database, in the same
+ *	WriteBatch as the changes it covers (storage_rocksdb::apply_wal_batches).
+ */
+struct state_record {
+	enum phase_t { phase_none = 0, phase_seeding, phase_following };
+	phase_t		phase;
+	int			partition;
+	std::string	attempt;			// seeding: this attempt's id
+	std::string	source;				// "host:port" the snapshot was taken from
+	std::string	epoch;				// following: the history the copy belongs to
+	std::string	incarnation;		// following: the SOURCE copy that history was read from
+	std::string	master_id;			// following: the lineage
+	std::string	local_incarnation;	// following: this follower's own copy (minted by the swap)
+	uint64_t	seed_seq;			// the checkpoint's exact sequence
+	int64_t		seeded_unix;
+	uint64_t	seed_count;			// snapshots taken into this directory so far
+	state_record(): phase(phase_none), partition(-1), seed_seq(0), seeded_unix(0), seed_count(0) {}
+};
+
+static const char* const kStateFileName = "STANDBY_STATE";
+static const char* const kStatusFileName = "STANDBY_STATUS";
+
+inline std::string format_state(const state_record& r) {
+	std::string o = "FLARE_STANDBY 1\n";
+	o += std::string("phase ") + (r.phase == state_record::phase_following ? "following"
+		: (r.phase == state_record::phase_seeding ? "seeding" : "none")) + "\n";
+	char num[64];
+	snprintf(num, sizeof(num), "%d", r.partition);
+	o += std::string("partition ") + num + "\n";
+	o += "attempt " + (r.attempt.empty() ? std::string("-") : r.attempt) + "\n";
+	o += "source " + (r.source.empty() ? std::string("-") : r.source) + "\n";
+	o += "epoch " + (r.epoch.empty() ? std::string("-") : r.epoch) + "\n";
+	o += "incarnation " + (r.incarnation.empty() ? std::string("-") : r.incarnation) + "\n";
+	o += "master_id " + (r.master_id.empty() ? std::string("-") : r.master_id) + "\n";
+	o += "local_incarnation " + (r.local_incarnation.empty() ? std::string("-") : r.local_incarnation) + "\n";
+	snprintf(num, sizeof(num), "%llu", (unsigned long long)r.seed_seq);
+	o += std::string("seed_seq ") + num + "\n";
+	snprintf(num, sizeof(num), "%lld", (long long)r.seeded_unix);
+	o += std::string("seeded_unix ") + num + "\n";
+	snprintf(num, sizeof(num), "%llu", (unsigned long long)r.seed_count);
+	o += std::string("seed_count ") + num + "\n";
+	o += "end\n";
+	return o;
+}
+
+/**
+ *	0 = parsed; -1 = not trustworthy (wrong header, a missing or unknown key, a
+ *	number that does not parse, no `end` line). An untrustworthy state is the
+ *	same as no state: the copy is re-seeded.
+ */
+inline int parse_state(const std::string& text, state_record& out) {
+	state_record r;
+	size_t pos = 0;
+	bool header = false, ended = false;
+	unsigned seen = 0;
+	while (pos < text.size()) {
+		size_t nl = text.find('\n', pos);
+		if (nl == std::string::npos) {
+			return -1;		// a last line without its newline: torn
+		}
+		const std::string line = text.substr(pos, nl - pos);
+		pos = nl + 1;
+		if (ended) {
+			return -1;		// something after `end`
+		}
+		if (!header) {
+			if (line != "FLARE_STANDBY 1") {
+				return -1;
+			}
+			header = true;
+			continue;
+		}
+		if (line == "end") {
+			ended = true;
+			continue;
+		}
+		const size_t sp = line.find(' ');
+		if (sp == std::string::npos || sp == 0) {
+			return -1;
+		}
+		const std::string k = line.substr(0, sp);
+		std::string v = line.substr(sp + 1);
+		if (v == "-") {
+			v.clear();
+		}
+		char* e = NULL;
+		if (k == "phase") {
+			if (v == "following") r.phase = state_record::phase_following;
+			else if (v == "seeding") r.phase = state_record::phase_seeding;
+			else if (v == "none") r.phase = state_record::phase_none;
+			else return -1;
+			seen |= 1;
+		} else if (k == "partition") {
+			r.partition = static_cast<int>(strtol(v.c_str(), &e, 10));
+			if (v.empty() || *e != '\0') return -1;
+			seen |= 2;
+		} else if (k == "attempt") { r.attempt = v; seen |= 4; }
+		else if (k == "source") { r.source = v; seen |= 8; }
+		else if (k == "epoch") { r.epoch = v; seen |= 16; }
+		else if (k == "incarnation") { r.incarnation = v; seen |= 32; }
+		else if (k == "master_id") { r.master_id = v; seen |= 64; }
+		else if (k == "local_incarnation") { r.local_incarnation = v; seen |= 128; }
+		else if (k == "seed_seq") {
+			r.seed_seq = strtoull(v.c_str(), &e, 10);
+			if (v.empty() || *e != '\0') return -1;
+			seen |= 256;
+		} else if (k == "seeded_unix") {
+			r.seeded_unix = static_cast<int64_t>(strtoll(v.c_str(), &e, 10));
+			if (v.empty() || *e != '\0') return -1;
+			seen |= 512;
+		} else if (k == "seed_count") {
+			r.seed_count = strtoull(v.c_str(), &e, 10);
+			if (v.empty() || *e != '\0') return -1;
+			seen |= 1024;
+		} else {
+			return -1;
+		}
+	}
+	if (!header || !ended || seen != 2047) {
+		return -1;
+	}
+	out = r;
+	return 0;
+}
+// }}}
+
+// {{{ verdicts
+enum action {
+	act_follow = 0,		// keep following (or: the copy is proven, start / continue)
+	act_retry,			// nothing is wrong with the copy; ask again after a backoff
+	act_reseed,			// stop applying; take a snapshot
+	act_continue,		// F1: the chain continues on the new master: switch the copy to it (one batch), then follow
+};
+
+struct verdict {
+	action		act;
+	std::string	reason;
+	verdict(action a, const std::string& r): act(a), reason(r) {}
+};
+
+/**
+ *	What the follower holds locally, read at start and before every slice.
+ */
+struct local_view {
+	state_record	state;			// the durable record (phase_none = absent / untrusted)
+	std::string		epoch;			// the database's source epoch
+	std::string		master_id;		// the database's lineage
+	std::string		incarnation;	// the database's own copy identity
+	uint64_t		cursor;			// the database's applied position
+	local_view(): cursor(0) {}
+};
+
+/**
+ *	Is the copy in the data directory provably the one the durable record
+ *	describes? Anything else is a re-seed: no record, an interrupted snapshot
+ *	(seeding), a copy whose identity or cursor moved under the record.
+ */
+inline verdict check_local(const local_view& l) {
+	switch (l.state.phase) {
+	case state_record::phase_none:
+		return verdict(act_reseed, "no_state");
+	case state_record::phase_seeding:
+		return verdict(act_reseed, "interrupted_snapshot");
+	case state_record::phase_following:
+		break;
+	}
+	const state_record& s = l.state;
+	if (s.epoch.empty() || s.incarnation.empty() || s.master_id.empty() || s.local_incarnation.empty() || s.seed_seq == 0) {
+		return verdict(act_reseed, "state_incomplete");
+	}
+	if (l.epoch.empty() || l.master_id.empty() || l.incarnation.empty() || l.cursor == 0) {
+		return verdict(act_reseed, "local_identity_missing");
+	}
+	if (l.epoch != s.epoch) {
+		return verdict(act_reseed, "local_epoch_changed");
+	}
+	if (l.master_id != s.master_id) {
+		return verdict(act_reseed, "local_master_id_changed");
+	}
+	if (l.incarnation != s.local_incarnation) {
+		return verdict(act_reseed, "local_copy_replaced");
+	}
+	if (l.cursor < s.seed_seq) {
+		return verdict(act_reseed, "cursor_below_seed");
+	}
+	return verdict(act_follow, "local_proven");
+}
+
+/**
+ *	May a repl_sync_wal request be made at all? The expected epoch, lineage and
+ *	copy identity must all be known: an empty expected_epoch (or any other
+ *	trick) would let the source answer past an epoch mismatch, and a batch of
+ *	another history would be applied. Never relaxed.
+ */
+inline bool request_allowed(const local_view& l, std::string& why) {
+	if (check_local(l).act != act_follow) {
+		why = check_local(l).reason;
+		return false;
+	}
+	if (l.epoch.empty() || l.master_id.empty() || l.incarnation.empty()
+			|| l.state.incarnation.empty() || l.cursor == 0) {
+		why = "identity_unknown";
+		return false;
+	}
+	return true;
+}
+// }}}
+
+// {{{ slice classification and judgement
+/**
+ *	What one repl_sync_wal attempt turned out to be, independent of the
+ *	transport (the IO layer maps the op's result into this).
+ */
+enum slice_class {
+	sc_ok = 0,				// applied (or nothing new), carrying the identity followed
+	sc_transport,			// could not connect / the stream broke: the data is not in question
+	sc_cursor_purged,		// lsn_purged: the source no longer holds our position
+	sc_cursor_ahead,		// lsn_ahead: we claim more than the source has
+	sc_identity_changed,	// epoch / master_id / incarnation differ, or the source cannot name its history
+	sc_wire_fault,			// CRC, malformed line, gap, overlap, duplicate: evidence of loss or corruption
+	sc_unprovable,			// unknown reply, apply refusal, a server error: stop applying, ask again a bounded number of times
+};
+
+inline const char* slice_class_name(slice_class c) {
+	switch (c) {
+	case sc_ok: return "ok";
+	case sc_transport: return "transport";
+	case sc_cursor_purged: return "lsn_purged";
+	case sc_cursor_ahead: return "lsn_ahead";
+	case sc_identity_changed: return "identity_changed";
+	case sc_wire_fault: return "wire_fault";
+	case sc_unprovable: return "unprovable";
+	}
+	return "?";
+}
+
+/**
+ *	The verdict for a slice that does not need the source's identity read
+ *	again. `detail` (the wire fault, the server error) is appended to the
+ *	reason. `unprovable_count` is how many unprovable replies came in a row
+ *	INCLUDING this one; at the limit the follower re-seeds. sc_identity_changed
+ *	is judged by judge_identity() instead (it needs the source's full identity).
+ */
+inline verdict judge_slice(slice_class c, const std::string& detail,
+		unsigned unprovable_count, unsigned unprovable_limit) {
+	const std::string suffix = detail.empty() ? std::string() : (":" + detail);
+	switch (c) {
+	case sc_ok:
+		return verdict(act_follow, "ok");
+	case sc_transport:
+		// a lost connection is never a repair trigger: reconnect and resume at the cursor
+		return verdict(act_retry, "transport");
+	case sc_cursor_purged:
+		return verdict(act_reseed, "lsn_purged");
+	case sc_cursor_ahead:
+		return verdict(act_reseed, "lsn_ahead");
+	case sc_wire_fault:
+		return verdict(act_reseed, "wire_fault" + suffix);
+	case sc_unprovable:
+		if (unprovable_count >= unprovable_limit) {
+			return verdict(act_reseed, "unprovable_limit" + suffix);
+		}
+		return verdict(act_retry, "unprovable" + suffix);
+	case sc_identity_changed:
+		// the caller must read the source's identity; without that it is not provable
+		return verdict(act_reseed, "identity_changed" + suffix);
+	}
+	return verdict(act_reseed, "unknown_slice_class");
+}
+
+/**
+ *	Whether the follower may keep its copy when the master it follows changed
+ *	needs the durable continuation record the successor wrote with its
+ *	continuation commit (docs/design-wal-standby-chain.md §5). An evidence
+ *	source reads it (the repl_continuation probe, wal_standby.cc). A source
+ *	that cannot read it answers false and the answer is a re-seed.
+ */
+class evidence_source {
+public:
+	virtual ~evidence_source() {}
+	// false = no evidence / not supported. `ev` and `nb` are then untouched.
+	virtual bool read(const chain_follower& f, const chain_master_view& m,
+		chain_evidence& ev, chain_next_batch& nb) = 0;
+};
+
+class no_evidence_source : public evidence_source {
+public:
+	virtual bool read(const chain_follower&, const chain_master_view&, chain_evidence&, chain_next_batch&) {
+		return false;
+	}
+};
+
+/**
+ *	The follower's chain as chain_continuation.h wants it: the identity of the
+ *	SOURCE copy it followed (state: epoch, incarnation, master_id) and its
+ *	applied position.
+ */
+inline chain_follower chain_follower_of(const local_view& l, chain_follower::cursor_state cs) {
+	chain_follower f;
+	f.epoch = l.state.epoch;
+	f.incarnation = l.state.incarnation;
+	f.master_id = l.state.master_id;
+	f.applied_lsn = l.cursor;
+	f.cursor = cs;
+	return f;
+}
+
+/**
+ *	A signal says the identity changed (epoch_mismatch, master_id_mismatch, the
+ *	EPOCH line names another copy, the source cannot name its history): decide
+ *	with F1's pure decision, with whatever evidence the source gives (none
+ *	today).
+ *	  reseed                   -> reseed (the chain ends)
+ *	  wait                     -> retry, bounded by `wait_limit` identity reads
+ *	                              in a row (`wait_count` includes this one), then reseed
+ *	  continue_same            -> the identity reads as unchanged although the
+ *	                              source said otherwise: not provable, retry, bounded
+ *	  continue_successor       -> act_continue: the caller switches the copy to the
+ *	                              successor's chain (one batch) and follows from S
+ */
+inline verdict judge_identity(const local_view& l, const chain_master_view& m,
+		evidence_source& src, unsigned wait_count, unsigned wait_limit) {
+	chain_evidence ev;
+	chain_next_batch nb;
+	const chain_follower f = chain_follower_of(l, chain_follower::cursor_ok);
+	if (!src.read(f, m, ev, nb)) {
+		ev = chain_evidence();
+		nb = chain_next_batch();
+	}
+	const chain_result r = decide_chain(f, m, ev, nb);
+	const std::string name = chain_reason_name(r.reason);
+	switch (r.decision) {
+	case chain_reseed:
+		return verdict(act_reseed, name);
+	case chain_wait:
+		if (wait_count >= wait_limit) {
+			return verdict(act_reseed, "wait_limit:" + name);
+		}
+		return verdict(act_retry, name);
+	case chain_continue_same:
+		if (wait_count >= wait_limit) {
+			return verdict(act_reseed, "wait_limit:identity_unchanged_after_mismatch");
+		}
+		return verdict(act_retry, "identity_unchanged_after_mismatch");
+	case chain_continue_successor:
+		return verdict(act_continue, name);
+	}
+	return verdict(act_reseed, "unknown_chain_decision");
+}
+// }}}
+
+// {{{ F1: the probe reply and the follower's own record of a switch
+// (docs/design-wal-standby-chain.md §4, §7)
+inline std::vector<std::string> split_ws(const std::string& line) {
+	std::vector<std::string> t;
+	size_t i = 0;
+	while (i < line.size()) {
+		while (i < line.size() && line[i] == ' ') {
+			i++;
+		}
+		const size_t b = i;
+		while (i < line.size() && line[i] != ' ') {
+			i++;
+		}
+		if (i > b) {
+			t.push_back(line.substr(b, i - b));
+		}
+	}
+	return t;
+}
+
+inline bool parse_u64(const std::string& s, uint64_t& v) {
+	if (s.empty() || s.size() > 20 || s.find_first_not_of("0123456789") != std::string::npos) {
+		return false;
+	}
+	v = strtoull(s.c_str(), NULL, 10);
+	return true;
+}
+
+/**
+ *	What `repl_continuation <epoch>` answered. ok = the reply is whole and in
+ *	the exact form (a line more or less, a number that does not parse, an
+ *	identity token that is "-": not ok, and never a record).
+ */
+struct probe_reply {
+	bool		ok;
+	std::string	epoch, incarnation, master_id;	// the master's identity (the EPOCH line)
+	uint64_t	latest;
+	bool		has_record;
+	std::string	why;							// no record: absent / unreadable / other_from_epoch / stale / ...
+	std::string	hid, from_epoch, to_epoch, left_master_id, left_incarnation, rec_master_id, rec_incarnation;
+	uint64_t	seq, old_last_lsn, leader_epoch, map_version;
+	bool		caught_up;
+	bool		next_known;
+	uint64_t	next_base;
+	probe_reply(): ok(false), latest(0), has_record(false), seq(0), old_last_lsn(0), leader_epoch(0), map_version(0),
+		caught_up(false), next_known(false), next_base(0) {}
+};
+
+inline bool parse_probe_reply(const std::vector<std::string>& lines, probe_reply& out) {
+	out = probe_reply();
+	probe_reply r;
+	if (lines.size() < 2 || lines.size() > 3) {
+		return false;
+	}
+	const std::vector<std::string> e = split_ws(lines[0]);
+	if (e.size() != 5 || e[0] != "EPOCH" || !parse_u64(e[2], r.latest) || e[1] == "-" || e[3] == "-" || e[4] == "-") {
+		return false;
+	}
+	r.epoch = e[1];
+	r.incarnation = e[3];
+	r.master_id = e[4];
+	const std::vector<std::string> c = split_ws(lines[1]);
+	if (c.size() < 2 || c[0] != "CONTINUATION") {
+		return false;
+	}
+	if (c[1] == "none") {
+		if (c.size() != 3 || lines.size() != 2) {
+			return false;
+		}
+		r.why = c[2];
+		r.ok = true;
+		out = r;
+		return true;
+	}
+	if (c.size() != 15 || c[1] != "v1" || c[14] != "completed" || lines.size() != 3) {
+		return false;
+	}
+	uint64_t caught = 0;
+	if (!parse_u64(c[5], r.seq) || !parse_u64(c[10], r.old_last_lsn) || !parse_u64(c[11], caught) || caught > 1
+			|| !parse_u64(c[12], r.leader_epoch) || !parse_u64(c[13], r.map_version)) {
+		return false;
+	}
+	r.hid = c[2];
+	r.from_epoch = c[3];
+	r.to_epoch = c[4];
+	r.left_master_id = c[6];
+	r.left_incarnation = c[7];
+	r.rec_master_id = c[8];
+	r.rec_incarnation = c[9];
+	r.caught_up = caught == 1;
+	const std::vector<std::string> n = split_ws(lines[2]);
+	if (n.size() != 2 || n[0] != "NEXT") {
+		return false;
+	}
+	if (n[1] != "none") {
+		if (!parse_u64(n[1], r.next_base)) {
+			return false;
+		}
+		r.next_known = true;
+	}
+	r.has_record = true;
+	r.ok = true;
+	out = r;
+	return true;
+}
+
+/**
+ *	The chain evidence a probe reply carries. `durable` is true because the
+ *	server answers only with a record it READ from the database (design §4);
+ *	`partition_ok` is the hid naming this follower's partition ("p<N>-...").
+ */
+inline void evidence_of_probe(const probe_reply& r, int partition, chain_evidence& ev, chain_next_batch& nb) {
+	ev = chain_evidence();
+	nb = chain_next_batch();
+	if (!r.ok || !r.has_record) {
+		return;
+	}
+	ev.present = true;
+	ev.durable = true;
+	ev.completed = true;
+	ev.from_epoch = r.from_epoch;
+	ev.to_epoch = r.to_epoch;
+	ev.left_master_id = r.left_master_id;
+	ev.left_incarnation = r.left_incarnation;
+	ev.master_id = r.rec_master_id;
+	ev.incarnation = r.rec_incarnation;
+	ev.seq = r.seq;
+	ev.has_old_last_lsn = true;
+	ev.old_last_lsn = r.old_last_lsn;
+	ev.successor_caught_up = r.caught_up;
+	char tag[48];
+	snprintf(tag, sizeof(tag), "p%d-", partition);
+	ev.partition_ok = r.hid.compare(0, strlen(tag), tag) == 0;
+	nb.known = r.next_known;
+	nb.base = r.next_base;
+}
+
+/**
+ *	The follower's own record of the switch it made (storage_rocksdb
+ *	kStandbyContinuationKey): "v1 <hid> <from_epoch> <to_epoch> <seq> <left_master_id>
+ *	<left_incarnation> <master_id> <incarnation> <old_last_lsn> <caught_up> <leader_epoch>
+ *	<map_version> completed follower <follower_incarnation>".
+ */
+struct standby_switch_record {
+	std::string	hid, from_epoch, to_epoch, left_master_id, left_incarnation, master_id, incarnation, follower_incarnation;
+	uint64_t	seq, old_last_lsn;
+	bool		caught_up;
+	standby_switch_record(): seq(0), old_last_lsn(0), caught_up(false) {}
+};
+
+inline bool parse_standby_switch(const std::string& text, standby_switch_record& out) {
+	const std::vector<std::string> c = split_ws(text);
+	if (c.size() != 16 || c[0] != "v1" || c[13] != "completed" || c[14] != "follower") {
+		return false;
+	}
+	standby_switch_record r;
+	uint64_t caught = 0, leader = 0, mapv = 0;
+	if (!parse_u64(c[4], r.seq) || !parse_u64(c[9], r.old_last_lsn) || !parse_u64(c[10], caught) || caught > 1
+			|| !parse_u64(c[11], leader) || !parse_u64(c[12], mapv)) {
+		return false;
+	}
+	r.hid = c[1];
+	r.from_epoch = c[2];
+	r.to_epoch = c[3];
+	r.left_master_id = c[5];
+	r.left_incarnation = c[6];
+	r.master_id = c[7];
+	r.incarnation = c[8];
+	r.follower_incarnation = c[15];
+	r.caught_up = caught == 1;
+	out = r;
+	return true;
+}
+
+/**
+ *	A switch batch reached the database but the state file was not rewritten
+ *	(a crash between the two, design §7-6). The database's epoch differs from
+ *	the state's, and the database holds the follower's own record of a switch
+ *	FROM the state's chain TO the database's. Only then may the state be
+ *	advanced to it; anything else stays `local_epoch_changed` (a re-seed).
+ */
+inline bool reconcile_state(const local_view& l, const std::string& db_record, state_record& out) {
+	const state_record& s = l.state;
+	if (s.phase != state_record::phase_following || l.epoch.empty() || l.epoch == s.epoch || db_record.empty()) {
+		return false;
+	}
+	standby_switch_record r;
+	if (!parse_standby_switch(db_record, r)) {
+		return false;
+	}
+	if (r.from_epoch != s.epoch || r.to_epoch != l.epoch || r.left_master_id != s.master_id
+			|| r.left_incarnation != s.incarnation || r.master_id != l.master_id
+			|| r.follower_incarnation != s.local_incarnation || l.incarnation != s.local_incarnation
+			|| !r.caught_up || r.seq == 0 || l.cursor < r.seq) {
+		return false;
+	}
+	out = s;
+	out.epoch = r.to_epoch;
+	out.incarnation = r.incarnation;
+	out.master_id = r.master_id;
+	out.seed_seq = r.seq;
+	return true;
+}
+// }}}
+
+// {{{ finding the master (`stats nodes` on a client endpoint)
+inline bool split_host_port(const std::string& s, std::string& host, int& port) {
+	const size_t c = s.rfind(':');
+	if (c == std::string::npos || c == 0 || c + 1 >= s.size()) {
+		return false;
+	}
+	char* e = NULL;
+	const long p = strtol(s.c_str() + c + 1, &e, 10);
+	if (*e != '\0' || p <= 0 || p > 65535) {
+		return false;
+	}
+	host = s.substr(0, c);
+	port = static_cast<int>(p);
+	return true;
+}
+
+/**
+ *	`stats nodes` lines ("STAT <host:port>:role master", ":state active",
+ *	":partition 3" ...). The master of a partition is the ONE node that is
+ *	role=master, state=active and serves that partition. Zero or several
+ *	(a switch in progress) is "not known now": the caller waits.
+ */
+inline bool parse_stats_nodes(const std::vector<std::string>& lines, int partition,
+		std::string& host, int& port, std::string& why) {
+	struct node { std::string role, state; long partition; bool has_partition; node(): partition(-1), has_partition(false) {} };
+	std::map<std::string, node> nodes;
+	for (size_t i = 0; i < lines.size(); i++) {
+		std::string line = lines[i];
+		while (!line.empty() && (line[line.size() - 1] == '\r' || line[line.size() - 1] == '\n')) {
+			line.erase(line.size() - 1);
+		}
+		if (line.compare(0, 5, "STAT ") != 0) {
+			continue;
+		}
+		const std::string rest = line.substr(5);
+		const size_t sp = rest.find(' ');
+		if (sp == std::string::npos) {
+			continue;
+		}
+		const std::string key = rest.substr(0, sp);
+		const std::string value = rest.substr(sp + 1);
+		const size_t c = key.rfind(':');
+		if (c == std::string::npos) {
+			continue;
+		}
+		const std::string node_key = key.substr(0, c);
+		const std::string field = key.substr(c + 1);
+		node& n = nodes[node_key];
+		if (field == "role") {
+			n.role = value;
+		} else if (field == "state") {
+			n.state = value;
+		} else if (field == "partition") {
+			char* e = NULL;
+			n.partition = strtol(value.c_str(), &e, 10);
+			n.has_partition = !value.empty() && *e == '\0';
+		}
+	}
+	std::string found;
+	int count = 0;
+	for (std::map<std::string, node>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+		if (it->second.role == "master" && it->second.state == "active"
+				&& it->second.has_partition && it->second.partition == partition) {
+			found = it->first;
+			count++;
+		}
+	}
+	if (count == 0) {
+		why = "no_active_master";
+		return false;
+	}
+	if (count > 1) {
+		why = "several_active_masters";
+		return false;
+	}
+	if (!split_host_port(found, host, port)) {
+		why = "bad_node_key";
+		return false;
+	}
+	return true;
+}
+// }}}
+
+// {{{ configuration
+struct partition_config {
+	int			partition;
+	std::string	source;		// "host:port" of the master to follow; "" = find it with `discovery`
+	std::string	data_dir;
+	partition_config(): partition(-1) {}
+};
+
+struct config {
+	std::vector<std::string>		discovery;			// client endpoints that answer `stats nodes`
+	std::vector<partition_config>	partitions;
+	uint64_t	max_batches;			// per repl_sync_wal request
+	uint64_t	max_response_bytes;
+	int			poll_interval_ms;		// between requests when caught up
+	int			retry_initial_ms;		// backoff after a failure
+	int			retry_max_ms;
+	int			connect_timeout_ms;
+	int			read_timeout_ms;
+	int			reseed_min_interval_s;	// at least this long between two snapshots of one partition
+	unsigned	unprovable_limit;		// unprovable replies / unreadable identities in a row before a re-seed
+	int			snapshot_bwlimit_kbps;	// 0 = the source's default
+	int			status_interval_s;
+	bool		sync_writes;			// fsync the database's WAL on every applied group
+	uint64_t	block_cache_mb;
+	uint64_t	write_buffer_mb;
+	config(): max_batches(1000), max_response_bytes(4ULL << 20), poll_interval_ms(200),
+		retry_initial_ms(1000), retry_max_ms(30000), connect_timeout_ms(3000), read_timeout_ms(30000),
+		reseed_min_interval_s(60), unprovable_limit(3), snapshot_bwlimit_kbps(0), status_interval_s(10),
+		sync_writes(true), block_cache_mb(256), write_buffer_mb(64) {}
+};
+
+namespace detail {
+inline std::string trim(const std::string& s) {
+	size_t b = 0, e = s.size();
+	while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r')) b++;
+	while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) e--;
+	return s.substr(b, e - b);
+}
+// one token of a `key=value` line: no blanks, no control characters
+inline std::string token(const std::string& s) {
+	std::string o = s;
+	for (size_t i = 0; i < o.size(); i++) {
+		if (o[i] == ' ' || o[i] == '\t' || o[i] == '\r' || o[i] == '\n') o[i] = '_';
+	}
+	return o;
+}
+inline bool to_u64(const std::string& v, uint64_t& out) {
+	if (v.empty() || v[0] == '-') return false;
+	char* e = NULL;
+	out = strtoull(v.c_str(), &e, 10);
+	return *e == '\0';
+}
+}	// namespace detail
+
+/**
+ *	  # comment
+ *	  discovery = host:12121, host2:12121      (global)
+ *	  [partition 0]
+ *	  source = host:12121                      (optional: follow this node, no discovery)
+ *	  data_dir = /var/lib/flare-standby/p0
+ *	Unknown keys are an error (a typo must not become a default).
+ *	0 = ok; -1 = `err` says what is wrong.
+ */
+inline int parse_config(const std::string& text, config& out, std::string& err) {
+	config c;
+	int cur = -1;			// index into c.partitions, -1 = global
+	size_t pos = 0;
+	int lineno = 0;
+	while (pos <= text.size()) {
+		size_t nl = text.find('\n', pos);
+		if (nl == std::string::npos) nl = text.size();
+		std::string line = detail::trim(text.substr(pos, nl - pos));
+		pos = nl + 1;
+		lineno++;
+		if (line.empty() || line[0] == '#' || line[0] == ';') {
+			continue;
+		}
+		char where[64];
+		snprintf(where, sizeof(where), "line %d: ", lineno);
+		if (line[0] == '[') {
+			if (line[line.size() - 1] != ']') { err = std::string(where) + "unterminated section"; return -1; }
+			const std::string sec = detail::trim(line.substr(1, line.size() - 2));
+			if (sec == "global") { cur = -1; continue; }
+			if (sec.compare(0, 10, "partition ") != 0) { err = std::string(where) + "unknown section [" + sec + "]"; return -1; }
+			uint64_t p = 0;
+			if (!detail::to_u64(detail::trim(sec.substr(10)), p) || p > 1000000) { err = std::string(where) + "bad partition number"; return -1; }
+			for (size_t i = 0; i < c.partitions.size(); i++) {
+				if (c.partitions[i].partition == static_cast<int>(p)) { err = std::string(where) + "partition listed twice"; return -1; }
+			}
+			partition_config pc;
+			pc.partition = static_cast<int>(p);
+			c.partitions.push_back(pc);
+			cur = static_cast<int>(c.partitions.size()) - 1;
+			continue;
+		}
+		const size_t eq = line.find('=');
+		if (eq == std::string::npos) { err = std::string(where) + "expected key = value"; return -1; }
+		const std::string k = detail::trim(line.substr(0, eq));
+		const std::string v = detail::trim(line.substr(eq + 1));
+		uint64_t n = 0;
+		if (cur >= 0) {
+			partition_config& pc = c.partitions[cur];
+			if (k == "source") pc.source = v;
+			else if (k == "data_dir") pc.data_dir = v;
+			else { err = std::string(where) + "unknown partition key " + k; return -1; }
+			continue;
+		}
+		if (k == "discovery") {
+			c.discovery.clear();
+			size_t b = 0;
+			while (b <= v.size()) {
+				size_t cm = v.find(',', b);
+				if (cm == std::string::npos) cm = v.size();
+				const std::string item = detail::trim(v.substr(b, cm - b));
+				if (!item.empty()) c.discovery.push_back(item);
+				b = cm + 1;
+			}
+		}
+		else if (k == "sync_writes") {
+			if (v == "true" || v == "1") c.sync_writes = true;
+			else if (v == "false" || v == "0") c.sync_writes = false;
+			else { err = std::string(where) + "sync_writes is true or false"; return -1; }
+		}
+		else if (!detail::to_u64(v, n)) { err = std::string(where) + "the value of " + k + " is not a number"; return -1; }
+		else if (k == "max_batches") c.max_batches = n;
+		else if (k == "max_response_bytes") c.max_response_bytes = n;
+		else if (k == "poll_interval_ms") c.poll_interval_ms = static_cast<int>(n);
+		else if (k == "retry_initial_ms") c.retry_initial_ms = static_cast<int>(n);
+		else if (k == "retry_max_ms") c.retry_max_ms = static_cast<int>(n);
+		else if (k == "connect_timeout_ms") c.connect_timeout_ms = static_cast<int>(n);
+		else if (k == "read_timeout_ms") c.read_timeout_ms = static_cast<int>(n);
+		else if (k == "reseed_min_interval_s") c.reseed_min_interval_s = static_cast<int>(n);
+		else if (k == "unprovable_limit") c.unprovable_limit = static_cast<unsigned>(n);
+		else if (k == "snapshot_bwlimit_kbps") c.snapshot_bwlimit_kbps = static_cast<int>(n);
+		else if (k == "status_interval_s") c.status_interval_s = static_cast<int>(n);
+		else if (k == "block_cache_mb") c.block_cache_mb = n;
+		else if (k == "write_buffer_mb") c.write_buffer_mb = n;
+		else { err = std::string(where) + "unknown key " + k; return -1; }
+	}
+	out = c;
+	return 0;
+}
+
+/**
+ *	The requests must be BOUNDED (max_batches and max_response_bytes both set and
+ *	within limits), every partition must have its own data directory, and every
+ *	partition must have a way to find its master.
+ */
+inline int validate_config(const config& c, std::string& err) {
+	if (c.partitions.empty()) { err = "no [partition N] section"; return -1; }
+	if (c.max_batches < 1 || c.max_batches > 100000) { err = "max_batches must be 1..100000 (a request must be bounded)"; return -1; }
+	if (c.max_response_bytes < 1024 || c.max_response_bytes > (64ULL << 20)) { err = "max_response_bytes must be 1024..67108864 (a request must be bounded)"; return -1; }
+	if (c.poll_interval_ms < 10) { err = "poll_interval_ms must be at least 10"; return -1; }
+	if (c.retry_initial_ms < 100) { err = "retry_initial_ms must be at least 100"; return -1; }
+	if (c.retry_max_ms < c.retry_initial_ms) { err = "retry_max_ms must not be below retry_initial_ms"; return -1; }
+	if (c.connect_timeout_ms < 100 || c.read_timeout_ms < 1000) { err = "connect_timeout_ms >= 100 and read_timeout_ms >= 1000"; return -1; }
+	if (c.unprovable_limit < 1) { err = "unprovable_limit must be at least 1"; return -1; }
+	if (c.status_interval_s < 1) { err = "status_interval_s must be at least 1"; return -1; }
+	if (c.block_cache_mb < 1 || c.write_buffer_mb < 1) { err = "block_cache_mb and write_buffer_mb must be at least 1"; return -1; }
+	std::map<std::string, int> dirs;
+	for (size_t i = 0; i < c.discovery.size(); i++) {
+		std::string h; int p;
+		if (!split_host_port(c.discovery[i], h, p)) { err = "discovery endpoint " + c.discovery[i] + " is not host:port"; return -1; }
+	}
+	for (size_t i = 0; i < c.partitions.size(); i++) {
+		const partition_config& p = c.partitions[i];
+		if (p.data_dir.empty() || p.data_dir[0] != '/') { err = "partition has no absolute data_dir"; return -1; }
+		if (dirs.count(p.data_dir)) { err = "two partitions share the data_dir " + p.data_dir; return -1; }
+		dirs[p.data_dir] = p.partition;
+		if (p.source.empty()) {
+			if (c.discovery.empty()) { err = "a partition has neither source nor a discovery endpoint"; return -1; }
+		} else {
+			std::string h; int port;
+			if (!split_host_port(p.source, h, port)) { err = "source " + p.source + " is not host:port"; return -1; }
+		}
+	}
+	return 0;
+}
+// }}}
+
+// {{{ restore (docs/WAL_STANDBY_FOLLOW.md, "Restore from the standby")
+/**
+ *	`flared --wal-standby-restore` pushes each partition's copy into a NEW
+ *	cluster whose partition count is the number of partitions in the
+ *	configuration, so the partitions must be exactly 0..n-1 (a pushed partition
+ *	N lands on the new cluster's partition N; a gap or a partition outside the
+ *	range cannot line up).
+ */
+inline int validate_restore_partitions(const config& c, std::string& err) {
+	const size_t n = c.partitions.size();
+	std::vector<bool> seen(n, false);
+	char num[32];
+	for (size_t i = 0; i < n; i++) {
+		const int p = c.partitions[i].partition;
+		if (p < 0 || static_cast<size_t>(p) >= n) {
+			snprintf(num, sizeof(num), "%lu", (unsigned long)(n - 1));
+			err = std::string("the partitions must be exactly 0..") + num
+				+ " (the new cluster's partition count is the number of [partition N] sections)";
+			return -1;
+		}
+		seen[p] = true;
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (!seen[i]) {
+			snprintf(num, sizeof(num), "%lu", (unsigned long)i);
+			err = std::string("partition ") + num + " is missing";
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/**
+ *	May this copy be pushed as the restore source? Only a copy the follower had
+ *	PROVEN (`following`, identity and cursor as recorded) and that no swap was
+ *	left half-done in. A copy that is mid-snapshot (`seeding`), unrecorded or
+ *	changed under its record holds nothing a restore may rely on.
+ */
+inline verdict check_restore(const local_view& l, bool swap_sentinel_present) {
+	if (swap_sentinel_present) {
+		return verdict(act_reseed, "interrupted_swap");
+	}
+	const verdict v = check_local(l);
+	if (v.act != act_follow) {
+		return v;
+	}
+	return verdict(act_follow, "restorable");
+}
+
+/**
+ *	What the restore found out about one selected partition before pushing
+ *	anything: the record, the swap sentinel, whether the database opened, and
+ *	the identity and cursor it holds.
+ */
+struct restore_probe {
+	int			partition;
+	bool		state_ok;		// the state file parsed and names this partition
+	bool		sentinel;		// an interrupted snapshot swap is in the directory
+	bool		opened;			// the database opened
+	local_view	view;			// record + identity + cursor of the opened database
+	restore_probe(): partition(-1), state_ok(false), sentinel(false), opened(false) {}
+};
+
+/** 0 = this copy may be pushed; else the exit code (3 refused, 4 cannot open) and the reason */
+inline int check_restore_probe(const restore_probe& p, std::string& reason) {
+	char num[32];
+	snprintf(num, sizeof(num), "%d", p.partition);
+	const std::string who = std::string("partition ") + num + ": ";
+	if (!p.state_ok) {
+		reason = who + "the state file is absent or not trustworthy: the copy was never proven";
+		return 3;
+	}
+	if (p.sentinel) {
+		reason = who + "an interrupted snapshot swap is in the data directory: the copy is not restorable (start the follower to re-seed it)";
+		return 3;
+	}
+	if (!p.opened) {
+		reason = who + "cannot open the database (is the follower still running? stop it first)";
+		return 4;
+	}
+	const verdict v = check_restore(p.view, false);
+	if (v.act != act_follow) {
+		reason = who + "the copy is not restorable: " + v.reason;
+		return 3;
+	}
+	return 0;
+}
+
+/**
+ *	The value of one `STAT <name> <value>` line (an unsigned number); false =
+ *	absent or not a number.
+ */
+inline bool parse_stat_uint(const std::vector<std::string>& lines, const std::string& name, uint64_t& out) {
+	const std::string prefix = "STAT " + name + " ";
+	for (size_t i = 0; i < lines.size(); i++) {
+		if (lines[i].compare(0, prefix.size(), prefix) != 0) {
+			continue;
+		}
+		const std::string v = lines[i].substr(prefix.size());
+		if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) {
+			return false;
+		}
+		out = strtoull(v.c_str(), NULL, 10);
+		return true;
+	}
+	return false;
+}
+
+/**
+ *	The two phases of a restore. Phase 1 judges EVERY selected partition
+ *	(`probe(i, restore_probe&)` opens its database and fills the probe;
+ *	`destination(i, reason)` returns 0 or an exit code when the destination of
+ *	that partition is not an empty new cluster) and stops at the first one that
+ *	cannot be restored: nothing is pushed. Only when all of them pass does
+ *	Phase 2 push (`push(i)`; false = it failed, the partitions after it are
+ *	not attempted). 0 / the exit code of the first refusal / 5.
+ */
+template <class Probe, class Destination, class Push>
+int restore_execute(size_t n, Probe probe, Destination destination, Push push, std::string& reason) {
+	for (size_t i = 0; i < n; i++) {
+		restore_probe p;
+		probe(i, p);
+		const int rc = check_restore_probe(p, reason);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	for (size_t i = 0; i < n; i++) {
+		const int rc = destination(i, reason);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (!push(i)) {
+			reason = "push failed";
+			return 5;
+		}
+	}
+	return 0;
+}
+// }}}
+
+// {{{ status line
+struct partition_status {
+	int			partition;
+	std::string	phase;				// starting|seeding|following|retry|reseed_wait|stopped
+	std::string	source;				// host:port
+	std::string	epoch, incarnation, master_id;	// the identity followed
+	uint64_t	cursor;
+	uint64_t	source_latest;		// the source's position at last_contact
+	int64_t		last_contact_unix;	// the last reply that named the source's identity
+	int64_t		behind_since_unix;	// 0 = caught up at the last contact
+	uint64_t	snapshots;			// taken by this process
+	uint64_t	snapshot_bytes;		// size of the copy after the last one
+	uint64_t	snapshot_last_ms;
+	int64_t		snapshot_last_unix;
+	std::string	failclosed_reason;	// the last time the follower stopped applying
+	int64_t		failclosed_unix;
+	uint64_t	failclosed_count;
+	std::string	last_error;
+	uint64_t	continued_count;	// switches to a continued chain (a planned handover that needed no snapshot)
+	int64_t		continued_unix;
+	std::string	continued_hid;
+	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
+		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0) {}
+};
+
+/**
+ *	One `key=value` line per partition (also the content of STANDBY_STATUS).
+ *	lag_lsn is the source's position at the last contact minus the cursor;
+ *	lag_seconds is how long the follower has been behind (0 = caught up);
+ *	contact_age_seconds is the time since the last contact (-1 = never).
+ */
+inline std::string format_status(const partition_status& s, int64_t now_unix) {
+	char b[2048];
+	const uint64_t lag = s.source_latest > s.cursor ? s.source_latest - s.cursor : 0;
+	const long long lag_s = (s.behind_since_unix > 0 && now_unix >= s.behind_since_unix) ? (long long)(now_unix - s.behind_since_unix) : 0;
+	const long long age = s.last_contact_unix > 0 ? (long long)(now_unix - s.last_contact_unix) : -1;
+	const char* dash = "-";
+	const std::string reason = detail::token(s.failclosed_reason);
+	const std::string error = detail::token(s.last_error);
+	const std::string continued_hid = detail::token(s.continued_hid);
+	snprintf(b, sizeof(b),
+		"standby partition=%d phase=%s source=%s epoch=%s incarnation=%s master_id=%s cursor=%llu source_latest=%llu "
+		"lag_lsn=%llu lag_seconds=%lld contact_age_seconds=%lld snapshots=%llu snapshot_bytes=%llu snapshot_last_ms=%llu "
+		"snapshot_last_unix=%lld failclosed_count=%llu failclosed_reason=%s failclosed_unix=%lld last_error=%s "
+		"continued_count=%llu continued_unix=%lld continued_hid=%s",
+		s.partition, s.phase.empty() ? dash : s.phase.c_str(), s.source.empty() ? dash : s.source.c_str(),
+		s.epoch.empty() ? dash : s.epoch.c_str(), s.incarnation.empty() ? dash : s.incarnation.c_str(),
+		s.master_id.empty() ? dash : s.master_id.c_str(),
+		(unsigned long long)s.cursor, (unsigned long long)s.source_latest,
+		(unsigned long long)lag, lag_s, age, (unsigned long long)s.snapshots, (unsigned long long)s.snapshot_bytes,
+		(unsigned long long)s.snapshot_last_ms, (long long)s.snapshot_last_unix, (unsigned long long)s.failclosed_count,
+		reason.empty() ? dash : reason.c_str(), (long long)s.failclosed_unix,
+		error.empty() ? dash : error.c_str(),
+		(unsigned long long)s.continued_count, (long long)s.continued_unix,
+		continued_hid.empty() ? dash : continued_hid.c_str());
+	return b;
+}
+// }}}
+
+}	// namespace wal_standby
+}	// namespace flare
+}	// namespace gree
+
+#endif	// WAL_STANDBY_POLICY_H

@@ -130,6 +130,14 @@ private:
 	int				_rocksdb_backup_keep;
 	long long		_rocksdb_rebuild_reserve_bytes;
 	int				_rocksdb_snapshot_bwlimit;
+	// External followers (standbys outside the node map). Empty peers = none:
+	// nothing below has any effect and every path behaves as before.
+	string			_external_follower_peers;
+	int				_external_follower_max_followers;
+	uint64_t		_external_follower_wal_max_batches;
+	uint64_t		_external_follower_wal_max_bytes;
+	int				_external_follower_snapshot_max_concurrent;
+	int				_external_follower_snapshot_bwlimit;
 	// Administrative gate for the (unauthenticated) flush_all op.
 	bool			_flush_all_enabled;
 	bool			_repl_identity_forward;
@@ -327,6 +335,12 @@ public:
 	int get_rocksdb_backup_keep() { return this->_rocksdb_backup_keep; }
 	long long get_rocksdb_rebuild_reserve_bytes() { return this->_rocksdb_rebuild_reserve_bytes; }
 	int get_rocksdb_snapshot_bwlimit() { return this->_rocksdb_snapshot_bwlimit; }
+	string get_external_follower_peers() { return this->_external_follower_peers; }
+	int get_external_follower_max_followers() { return this->_external_follower_max_followers; }
+	uint64_t get_external_follower_wal_max_batches() { return this->_external_follower_wal_max_batches; }
+	uint64_t get_external_follower_wal_max_bytes() { return this->_external_follower_wal_max_bytes; }
+	int get_external_follower_snapshot_max_concurrent() { return this->_external_follower_snapshot_max_concurrent; }
+	int get_external_follower_snapshot_bwlimit() { return this->_external_follower_snapshot_bwlimit; }
 	bool is_flush_all_enabled() { return this->_flush_all_enabled; }
 	bool is_repl_identity_forward() { return this->_repl_identity_forward; }
 	bool is_wal_follow_enabled() { return this->_wal_follow_enabled; }

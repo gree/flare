@@ -48,7 +48,7 @@ int op_history::_parse_text_server_parameters() {
 	}
 	const string& op = this->_args[0];
 	const size_t n = this->_args.size();
-	if (op == "promote_prepare" && n == 5) return 0;
+	if (op == "promote_prepare" && (n == 5 || n == 9)) return 0;
 	if (op == "prepare" && n == 10) return 0;
 	if (op == "discard" && n == 2) return 0;
 	if (op == "arm" && n == 3) return 0;
@@ -70,7 +70,18 @@ int op_history::_run_server() {
 			return this->_send_result(result_client_error, "bad number");
 		}
 		storage_rocksdb::pending_history out;
-		if (rdb->history_promote_prepare(a[1], partition, a[3], deadline, out, result) == 0) {
+		storage_rocksdb::continuation_input ci;
+		bool with_ci = false;
+		if (a.size() == 9) {
+			// F1: the fence evidence of the old master (all or nothing)
+			if (!u64(a[5], ci.old_last_lsn) || !u64(a[8], ci.leader_epoch)) {
+				return this->_send_result(result_client_error, "bad number");
+			}
+			ci.left_master_id = a[6];
+			ci.left_incarnation = a[7];
+			with_ci = true;
+		}
+		if (rdb->history_promote_prepare(a[1], partition, a[3], deadline, out, result, with_ci ? &ci : NULL) == 0) {
 			extra << "STAT history_from_epoch " << out.from_epoch << "\r\n"
 				<< "STAT history_to_epoch " << out.to_epoch << "\r\n"
 				<< "STAT history_seq " << out.seq << "\r\n"

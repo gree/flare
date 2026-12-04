@@ -237,5 +237,37 @@ namespace test_metrics_formatter
 		string out = metrics_formatter::format(stats);
 		cut_assert_true(contains(out, "flare_node_repl_follow_lag 0\n"));
 	}
+	// per-external-follower stats: labelled by partition and follower, one
+	// header per metric, dotted peer addresses kept whole
+	void test_external_follower_metrics() {
+		push("own_partition", "2");
+		push("external_followers", "2");
+		push("external_follower_master", "1");
+		push("external_follower_snapshot_active", "1");
+		push("external_follower.10.0.0.5.cursor_lsn", "900");
+		push("external_follower.10.0.0.5.lag", "100");
+		push("external_follower.10.0.0.5.last_contact_age_sec", "7");
+		push("external_follower.10.0.0.5.snapshot_count", "1");
+		push("external_follower.fd00::5.cursor_lsn", "5");
+		string out = metrics_formatter::format(stats);
+		cut_assert_true(contains(out, "flare_node_external_followers 2\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_master 1\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_active 1\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_cursor_lsn{partition=\"2\",follower=\"10.0.0.5\"} 900\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_cursor_lsn{partition=\"2\",follower=\"fd00::5\"} 5\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_lag_lsn{partition=\"2\",follower=\"10.0.0.5\"} 100\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_last_contact_age_seconds{partition=\"2\",follower=\"10.0.0.5\"} 7\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_snapshots_total{partition=\"2\",follower=\"10.0.0.5\"} 1\n"));
+		cut_assert_equal_int(1, static_cast<int>(out.find("# TYPE flare_node_external_follower_cursor_lsn gauge\n") != string::npos));
+		cut_assert_equal_int(out.find("# TYPE flare_node_external_follower_cursor_lsn"), static_cast<int>(out.rfind("# TYPE flare_node_external_follower_cursor_lsn")));
+	}
+
+	// no external follower configured: nothing is emitted; unknown partition is -1
+	void test_external_follower_absent_and_unknown_partition() {
+		push("rocksdb_corrupted", "0");
+		cut_assert_false(contains(metrics_formatter::format(stats), "external_follower"));
+		push("external_follower.1.2.3.4.lag", "3");
+		cut_assert_true(contains(metrics_formatter::format(stats), "flare_node_external_follower_lag_lsn{partition=\"-1\",follower=\"1.2.3.4\"} 3\n"));
+	}
 }
 // vim: foldmethod=marker tabstop=2 shiftwidth=2 autoindent

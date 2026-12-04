@@ -82,6 +82,8 @@ const char* const storage_rocksdb::kReplRebuiltFromSuspendedKey = "__flare_repl_
 const char* const storage_rocksdb::kCopyIdKey = "__flare_copy_id";
 const char* const storage_rocksdb::kReplPendingHistoryKey = "__flare_repl_pending_history";
 const char* const storage_rocksdb::kReplContinuedKey = "__flare_repl_continued";
+const char* const storage_rocksdb::kReplContinuationKey = "__flare_repl_continuation";
+const char* const storage_rocksdb::kStandbyContinuationKey = "__flare_standby_continuation";
 const uint64_t storage_rocksdb::kContinuationGraceMs = 120000;
 // Receipts of COMPLETED bulks (truncate / flush_all): "<pred copy> <succ copy>
 // <new epoch>" per line, the last kBulkChainKeep, written only AFTER the new
@@ -96,6 +98,8 @@ const char* const storage_rocksdb::kBulkPendingKey = "__flare_bulk_pending";
 // routing layout, its data was taken from).
 const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_binding";
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
+const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
+const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
 const char* const storage_rocksdb::kDiscardedMarkerFile = "copy.discarded";
@@ -108,7 +112,8 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kReplRestoreDoneKey || key == kReplRebuiltFromKey || key == kReplRebuiltFromSuspendedKey || key == kCopyIdKey
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
-		|| key == kReplContinuedKey;
+		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
+		|| key == kUserWriteStateKey;
 }
 // }}}
 
@@ -205,10 +210,12 @@ storage_rocksdb::storage_rocksdb(
 	pthread_mutex_init(&this->_mutex_rebuild_status, NULL);
 	pthread_mutex_init(&this->_mutex_wal_pin, NULL);
 	pthread_mutex_init(&this->_mutex_switch_unresolved, NULL);
+	pthread_mutex_init(&this->_mutex_user_write_state, NULL);
 	pthread_mutex_init(&this->_mutex_blob_gc_last_error, NULL);
 	this->_wholelock_writers_waiting = 0;
 	pthread_mutex_init(&this->_tomb_count_mutex, NULL);
 	this->_tomb_scans = 0;
+	this->_user_write_known_db = NULL;
 	pthread_mutex_init(&this->_tomb_live_mutex, NULL);
 	this->_tomb_live = 0;
 	this->_tomb_live_valid = false;
@@ -238,6 +245,7 @@ storage_rocksdb::~storage_rocksdb() {
 	pthread_rwlock_destroy(&this->_mutex_master_id);
 	pthread_mutex_destroy(&this->_mutex_rebuild_status);
 	pthread_mutex_destroy(&this->_mutex_switch_unresolved);
+	pthread_mutex_destroy(&this->_mutex_user_write_state);
 }
 // }}}
 
@@ -369,8 +377,174 @@ int storage_rocksdb::_load_or_generate_master_id() {
 	pthread_rwlock_wrlock(&this->_mutex_master_id);
 	this->_master_id = new_id;
 	pthread_rwlock_unlock(&this->_mutex_master_id);
+	// A database born here has taken no client write yet. The marker is what a
+	// strict "empty destination" check (restore) can rely on: deleted keys leave
+	// nothing else behind. A database without it (older, or swapped in) is never
+	// judged pristine.
+	if (this->_persist_generation(kUserWriteStateKey, "pristine") < 0) {
+		return -1;
+	}
 	log_notice("generated new master id (id=%s)", new_id.c_str());
 	return 0;
+}
+
+/**
+ * The first client write (set, remove, incr, truncate) on a pristine database
+ * records that it is no longer pristine, durably, BEFORE the write itself (a
+ * crash in between only errs towards "written"). Afterwards a pointer compare.
+ */
+int storage_rocksdb::_note_user_write() {
+	rocksdb::DB* db = this->_db;
+	if (db == NULL || __atomic_load_n(&this->_user_write_known_db, __ATOMIC_ACQUIRE) == db) {
+		return 0;
+	}
+	// the same lock as reserve_restore: a first write and a reservation are ordered
+	pthread_mutex_lock(&this->_mutex_user_write_state);
+	string v;
+	rocksdb::Status st = db->Get(this->_read_options, kUserWriteStateKey, &v);
+	if (st.ok() && v.compare(0, strlen(kRestoreReservedPrefix), kRestoreReservedPrefix) == 0) {
+		// a restore holds this database: refuse BEFORE the write, and stay unsettled
+		pthread_mutex_unlock(&this->_mutex_user_write_state);
+		log_notice("client write refused: a restore holds this database (restore_in_progress)", 0);
+		return -1;
+	}
+	if (st.ok() && v == "pristine") {
+		if (this->_persist_generation(kUserWriteStateKey, "written") < 0) {
+			pthread_mutex_unlock(&this->_mutex_user_write_state);
+			return -1;
+		}
+	} else if (!st.ok() && !st.IsNotFound()) {
+		pthread_mutex_unlock(&this->_mutex_user_write_state);
+		log_err("failed to read %s: %s", kUserWriteStateKey, st.ToString().c_str());
+		return -1;
+	}
+	__atomic_store_n(&this->_user_write_known_db, db, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&this->_mutex_user_write_state);
+	return 0;
+}
+
+bool storage_rocksdb::_restore_reservation_is(const string& id) {
+	// caller holds _mutex_user_write_state
+	if (this->_db == NULL) {
+		return false;
+	}
+	string v;
+	rocksdb::Status st = this->_db->Get(this->_read_options, kUserWriteStateKey, &v);
+	return st.ok() && v == string(kRestoreReservedPrefix) + id;
+}
+
+int storage_rocksdb::reserve_restore(const string& id) {
+	if (id.empty()) {
+		return -1;
+	}
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	pthread_mutex_lock(&this->_mutex_user_write_state);
+	int r = -1;
+	if (this->_db != NULL) {
+		string v;
+		rocksdb::Status st = this->_db->Get(this->_read_options, kUserWriteStateKey, &v);
+		if (st.ok() && v == "pristine") {
+			r = this->_persist_generation(kUserWriteStateKey, string(kRestoreReservedPrefix) + id) < 0 ? -1 : 0;
+		} else if (st.ok() || st.IsNotFound()) {
+			r = 1;
+		} else {
+			log_err("failed to read %s: %s", kUserWriteStateKey, st.ToString().c_str());
+		}
+	}
+	pthread_mutex_unlock(&this->_mutex_user_write_state);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+int storage_rocksdb::release_restore(const string& id) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	pthread_mutex_lock(&this->_mutex_user_write_state);
+	int r = 0;
+	if (this->_restore_reservation_is(id)) {
+		r = this->_persist_generation(kUserWriteStateKey, "pristine") < 0 ? -1 : 0;
+	}
+	pthread_mutex_unlock(&this->_mutex_user_write_state);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+bool storage_rocksdb::restore_reservation_held(const string& id) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	pthread_mutex_lock(&this->_mutex_user_write_state);
+	const bool held = this->_restore_reservation_is(id);
+	pthread_mutex_unlock(&this->_mutex_user_write_state);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return held;
+}
+
+bool storage_rocksdb::is_restore_reserved() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	bool held = false;
+	if (this->_db != NULL) {
+		string v;
+		rocksdb::Status st = this->_db->Get(this->_read_options, kUserWriteStateKey, &v);
+		held = st.ok() && v.compare(0, strlen(kRestoreReservedPrefix), kRestoreReservedPrefix) == 0;
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return held;
+}
+
+/**
+ * A process that died while a restore held this database leaves the
+ * reservation behind. Client writes were refused meanwhile, so the database is
+ * expected to be empty: then it is pristine again; anything else is "written"
+ * (fail closed). Runs at open, before the node serves.
+ */
+int storage_rocksdb::_recover_restore_reservation() {
+	string v;
+	rocksdb::Status st = this->_db->Get(this->_read_options, kUserWriteStateKey, &v);
+	if (!st.ok() || v.compare(0, strlen(kRestoreReservedPrefix), kRestoreReservedPrefix) != 0) {
+		return 0;
+	}
+	uint64_t live = 0;
+	uint64_t tombstones = 0;
+	bool known = true;
+	{
+		rocksdb::ReadOptions ro = this->_read_options;
+		ro.fill_cache = false;
+		rocksdb::Iterator* it = this->_db->NewIterator(ro);
+		for (it->SeekToFirst(); it->Valid() && live == 0; it->Next()) {
+			if (!is_reserved_key(it->key().ToString())) {
+				live++;
+			}
+		}
+		known = known && it->status().ok();
+		delete it;
+	}
+	if (this->_cf_meta != NULL) {
+		rocksdb::ReadOptions ro = this->_read_options;
+		ro.fill_cache = false;
+		rocksdb::Iterator* it = this->_db->NewIterator(ro, this->_cf_meta);
+		for (it->SeekToFirst(); it->Valid() && tombstones == 0; it->Next()) {
+			const rocksdb::Slice val = it->value();
+			if (val.size() >= 2 && val[val.size() - 2] == '|' && val[val.size() - 1] == '1') {
+				tombstones++;
+			}
+		}
+		known = known && it->status().ok();
+		delete it;
+	}
+	const char* next = (known && live == 0 && tombstones == 0) ? "pristine" : "written";
+	log_notice("a restore reservation [%s] was left by a previous process: the database is %s -> %s",
+		v.c_str(), (known && live == 0 && tombstones == 0) ? "empty" : "not empty (or unreadable)", next);
+	return this->_persist_generation(kUserWriteStateKey, next);
+}
+
+bool storage_rocksdb::is_pristine() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	bool ok = false;
+	if (this->_db != NULL) {
+		string v;
+		rocksdb::Status st = this->_db->Get(this->_read_options, kUserWriteStateKey, &v);
+		ok = st.ok() && v == "pristine";
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return ok;
 }
 
 string storage_rocksdb::get_master_id() const {
@@ -1650,6 +1824,7 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 }
 
 void storage_rocksdb::_close_db() {
+	__atomic_store_n(&this->_user_write_known_db, static_cast<rocksdb::DB*>(NULL), __ATOMIC_RELEASE);
 	if (this->_db != NULL) {
 		// the live count describes this copy: unknown until the next seed
 		this->_tomb_set(0, false, "copy closed");
@@ -1770,6 +1945,11 @@ int storage_rocksdb::open() {
 	// the WAL replication subsystem cannot detect cross-lineage sync
 	// attempts, so we fail closed.
 	if (this->_load_or_generate_master_id() < 0) {
+		this->_close_db();
+		return -1;
+	}
+	if (!this->_staging && this->_recover_restore_reservation() < 0) {
+		log_err("failed to resolve a restore reservation left at the last stop", 0);
 		this->_close_db();
 		return -1;
 	}
@@ -1912,6 +2092,9 @@ int storage_rocksdb::set(entry& e, result& r, int b) {
 		if (this->_db == NULL) {
 			// Handle closed by a failed reopen (ENOSPC path) — hard error,
 			// never dereference NULL.
+			throw -1;
+		}
+		if (this->_note_user_write() < 0) {
 			throw -1;
 		}
 
@@ -2229,6 +2412,9 @@ int storage_rocksdb::remove(entry& e, result& r, int b) {
 			// never dereference NULL.
 			throw -1;
 		}
+		if (this->_note_user_write() < 0) {
+			throw -1;
+		}
 
 		entry e_current;
 		int e_current_exists = this->_get_header(e.key, e_current);
@@ -2315,6 +2501,9 @@ int storage_rocksdb::incr(entry& e, uint64_t value, result& r, bool increment, i
 		if (this->_db == NULL) {
 			// Handle closed by a failed reopen (ENOSPC path) — hard error,
 			// never dereference NULL.
+			throw -1;
+		}
+		if (this->_note_user_write() < 0) {
 			throw -1;
 		}
 
@@ -2434,6 +2623,14 @@ int storage_rocksdb::truncate(int b) {
 		return -1;
 	}
 
+	if (this->_note_user_write() < 0) {
+		log_err("truncate refused: the first-write marker could not be recorded", 0);
+		if ((b & behavior_skip_lock) == 0) {
+			this->_mutex_slot_unlock_all();
+			pthread_rwlock_unlock(&this->_mutex_wholelock);
+		}
+		return -1;
+	}
 	// Copy retention (design §2): the copy identity moves to its next
 	// generation BEFORE anything is deleted, so a crash part-way never leaves
 	// the old generation naming changed content (an approval for the old
@@ -2983,6 +3180,11 @@ string storage_rocksdb::serialize_pending(const pending_history& p) {
 		<< p.from_epoch << " " << p.to_epoch << " " << p.seq << " " << p.master_id << " "
 		<< p.deadline_ms << " " << (p.incarnation.empty() ? string("-") : p.incarnation)
 		<< " " << p.armed_version;
+	if (p.has_continuation) {
+		// F1: the old master's fence evidence (absent = the 12-item form)
+		o << " " << p.old_last_lsn << " " << p.left_master_id << " " << p.left_incarnation
+			<< " " << p.leader_epoch << " " << (p.caught_up_at_prepare ? 1 : 0);
+	}
 	return o.str();
 }
 
@@ -2992,15 +3194,77 @@ bool storage_rocksdb::parse_pending(const string& text, pending_history& p) {
 	pending_history r;
 	in >> ver >> r.role >> r.hid >> r.partition >> r.successor >> r.from_epoch >> r.to_epoch
 		>> r.seq >> r.master_id >> r.deadline_ms >> r.incarnation >> r.armed_version;
-	if (in.fail() || (in >> extra) || ver != "v1" || (r.role != "successor" && r.role != "replica")
+	if (in.fail()) {
+		return false;
+	}
+	// the F1 tail is all or nothing
+	string first;
+	if (in >> first) {
+		unsigned caught = 0;
+		istringstream n(first);
+		if (!(n >> r.old_last_lsn) || !n.eof()) {
+			return false;
+		}
+		in >> r.left_master_id >> r.left_incarnation >> r.leader_epoch >> caught;
+		if (in.fail() || (in >> extra) || caught > 1 || r.left_master_id.empty() || r.left_incarnation.empty()
+				|| r.leader_epoch == 0) {
+			return false;
+		}
+		r.has_continuation = true;
+		r.caught_up_at_prepare = caught == 1;
+	}
+	if (ver != "v1" || (r.role != "successor" && r.role != "replica")
 			|| r.hid.empty() || r.successor.empty() || r.from_epoch.empty() || r.to_epoch.empty()
 			|| r.master_id.empty() || r.deadline_ms == 0) {
+		return false;
+	}
+	if (r.has_continuation && r.role != "successor") {
 		return false;
 	}
 	if (r.incarnation == "-") {
 		r.incarnation.clear();
 	}
 	p = r;
+	return true;
+}
+
+string storage_rocksdb::serialize_continuation(const continuation_record& r, bool with_follower) {
+	ostringstream o;
+	o << "v1 " << r.hid << " " << r.from_epoch << " " << r.to_epoch << " " << r.seq << " "
+		<< r.left_master_id << " " << r.left_incarnation << " " << r.master_id << " " << r.incarnation << " "
+		<< r.old_last_lsn << " " << (r.caught_up ? 1 : 0) << " " << r.leader_epoch << " " << r.map_version
+		<< " completed";
+	if (with_follower) {
+		o << " follower " << r.follower_incarnation;
+	}
+	return o.str();
+}
+
+bool storage_rocksdb::parse_continuation(const string& text, continuation_record& out, bool with_follower) {
+	istringstream in(text);
+	string ver, done, extra, fw;
+	continuation_record r;
+	unsigned caught = 0;
+	in >> ver >> r.hid >> r.from_epoch >> r.to_epoch >> r.seq >> r.left_master_id >> r.left_incarnation
+		>> r.master_id >> r.incarnation >> r.old_last_lsn >> caught >> r.leader_epoch >> r.map_version >> done;
+	if (in.fail() || ver != "v1" || done != "completed" || caught > 1) {
+		return false;
+	}
+	if (with_follower) {
+		in >> fw >> r.follower_incarnation;
+		if (in.fail() || fw != "follower" || r.follower_incarnation.empty()) {
+			return false;
+		}
+	}
+	if (in >> extra) {
+		return false;
+	}
+	if (r.hid.empty() || r.from_epoch.empty() || r.to_epoch.empty() || r.left_master_id.empty()
+			|| r.left_incarnation.empty() || r.master_id.empty() || r.incarnation.empty()) {
+		return false;
+	}
+	r.caught_up = caught == 1;
+	out = r;
 	return true;
 }
 
@@ -3063,9 +3327,13 @@ bool storage_rocksdb::get_pending_history(pending_history& out) {
 }
 
 int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result) {
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci) {
 	if (this->_staging) {
 		result = "refused:not_live";
+		return -1;
+	}
+	if (ci != NULL && (ci->left_master_id.empty() || ci->left_incarnation.empty() || ci->leader_epoch == 0)) {
+		result = "refused:bad_continuation_args";
 		return -1;
 	}
 	// read, compare and persist in ONE exclusive section (review of
@@ -3086,7 +3354,10 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 		if (pr == pending_present) {
 			// idempotent only for the same request (review of ef2f35a, P2)
 			if (cur.hid == hid && cur.role == "successor" && cur.partition == partition
-					&& cur.successor == successor && cur.deadline_ms == deadline_ms) {
+					&& cur.successor == successor && cur.deadline_ms == deadline_ms
+					&& cur.has_continuation == (ci != NULL)
+					&& (ci == NULL || (cur.old_last_lsn == ci->old_last_lsn && cur.left_master_id == ci->left_master_id
+						&& cur.left_incarnation == ci->left_incarnation && cur.leader_epoch == ci->leader_epoch))) {
 				out = cur;
 				result = "already";
 				r = 0;
@@ -3122,6 +3393,19 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 		}
 		p.deadline_ms = deadline_ms;
 		p.incarnation = this->get_incarnation();
+		if (ci != NULL) {
+			// F1: the fence evidence. A mismatch here does NOT refuse the
+			// prepare (an in-cluster replica's continuation must not depend on
+			// what only an external follower needs): the record just says
+			// caught_up = 0
+			p.has_continuation = true;
+			p.old_last_lsn = ci->old_last_lsn;
+			p.left_master_id = ci->left_master_id;
+			p.left_incarnation = ci->left_incarnation;
+			p.leader_epoch = ci->leader_epoch;
+			p.caught_up_at_prepare = ci->left_master_id == this->get_master_id()
+				&& this->_get_repl_last_lsn_locked() == ci->old_last_lsn;
+		}
 		if (this->_persist_generation(kReplPendingHistoryKey, serialize_pending(p)) < 0) {
 			result = "failed:persist";
 			break;
@@ -3283,12 +3567,34 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		} else {
 			// the successor: its own history now; the cursor > own sequence
 			// branch of a promotion moves the cursor with the new master_id
-			if (this->_get_repl_last_lsn_locked() > p.seq) {
+			const uint64_t cursor_now = this->_get_repl_last_lsn_locked();
+			if (cursor_now > p.seq) {
 				b.Put(kReplLastLsnKey, boost::lexical_cast<string>(p.seq));
 			}
 			b.Delete(kReplRebuiltFromKey);
 			b.Delete(kReplRebuiltFromSuspendedKey);
 			b.Delete(kReplContinuedKey);
+			if (p.has_continuation) {
+				// F1: the continuation record, in THIS batch (docs/design-wal-standby-chain.md §5).
+				// caught_up is decided here, under the exclusive lock, from the
+				// successor's own cursor: it held everything the old master
+				// wrote up to its last LSN (the old master is fenced by V1)
+				continuation_record cr;
+				cr.hid = p.hid;
+				cr.from_epoch = p.from_epoch;
+				cr.to_epoch = p.to_epoch;
+				cr.seq = p.seq;
+				cr.left_master_id = p.left_master_id;
+				cr.left_incarnation = p.left_incarnation;
+				cr.master_id = p.master_id;
+				cr.incarnation = p.incarnation;
+				cr.old_last_lsn = p.old_last_lsn;
+				cr.caught_up = p.caught_up_at_prepare && cursor_now == p.old_last_lsn
+					&& this->get_master_id() == p.left_master_id;
+				cr.leader_epoch = p.leader_epoch;
+				cr.map_version = p.armed_version;
+				b.Put(kReplContinuationKey, serialize_continuation(cr));
+			}
 		}
 		b.Delete(kReplPendingHistoryKey);
 		rocksdb::WriteOptions wo;
@@ -3438,6 +3744,162 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return r;
 }
+
+// {{{ F1: the continuation record, the probe and an external follower's switch
+// (docs/design-wal-standby-chain.md §4, §5, §7)
+string storage_rocksdb::get_continuation_record() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	string v;
+	if (this->_db != NULL) {
+		rocksdb::Status st = this->_db->Get(this->_read_options, kReplContinuationKey, &v);
+		if (!st.ok()) {
+			v.clear();
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return v;
+}
+
+string storage_rocksdb::get_standby_continuation() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	string v;
+	if (this->_db != NULL) {
+		rocksdb::Status st = this->_db->Get(this->_read_options, kStandbyContinuationKey, &v);
+		if (!st.ok()) {
+			v.clear();
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return v;
+}
+
+int storage_rocksdb::continuation_probe(const string& from_epoch, continuation_probe_result& out) {
+	out = continuation_probe_result();
+	if (from_epoch.empty() || from_epoch == "-") {
+		return -1;
+	}
+	// identity before and after: a probe during which any of it changed is not
+	// an answer (the same rule as a repl_sync_wal slice)
+	const string epoch0 = this->get_source_epoch();
+	const string inc0 = this->get_incarnation();
+	const string mid0 = this->get_master_id();
+	if (epoch0.empty() || inc0.empty() || mid0.empty()) {
+		return -1;
+	}
+	out.epoch = epoch0;
+	out.incarnation = inc0;
+	out.master_id = mid0;
+	out.latest = this->get_latest_sequence_number();
+	// a durable read of the stored record: never memory or a grace window
+	string raw;
+	bool found = false, read_error = false;
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	if (this->_db == NULL) {
+		read_error = true;
+	} else {
+		rocksdb::Status st = this->_db->Get(this->_read_options, kReplContinuationKey, &raw);
+		if (st.ok()) {
+			found = true;
+		} else if (!st.IsNotFound()) {
+			read_error = true;
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	continuation_record r;
+	if (read_error) {
+		out.why = "unreadable";
+	} else if (!found) {
+		out.why = "absent";
+	} else if (!parse_continuation(raw, r)) {
+		out.why = "unreadable";
+	} else if (r.from_epoch != from_epoch) {
+		out.why = "other_from_epoch";
+	} else if (r.to_epoch != epoch0 || r.master_id != mid0 || r.incarnation != inc0) {
+		out.why = "stale";
+	} else {
+		out.has_record = true;
+		out.record = raw;
+		// the first batch above S: what a strict follower sees first
+		if (out.latest > r.seq) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+			bool more = false;
+			if (this->get_updates_since(r.seq, updates, 1, 0, &more, r.seq) == 0 && !updates.empty()) {
+				out.next_known = true;
+				out.next_base = updates.front().first;
+			}
+		}
+	}
+	if (this->get_source_epoch() != epoch0 || this->get_incarnation() != inc0 || this->get_master_id() != mid0) {
+		return -2;
+	}
+	return 0;
+}
+
+int storage_rocksdb::standby_continue_chain(const standby_chain_expect& e, const continuation_record& rec, string& result) {
+	if (this->_staging) {
+		result = "refused:not_live";
+		return -1;
+	}
+	if (e.epoch.empty() || e.master_id.empty() || e.local_incarnation.empty() || e.cursor == 0
+			|| rec.from_epoch != e.epoch || rec.to_epoch.empty() || rec.to_epoch == rec.from_epoch
+			|| rec.master_id.empty() || rec.incarnation.empty() || rec.seq == 0
+			|| rec.left_master_id != e.master_id || !rec.caught_up || rec.old_last_lsn != e.cursor) {
+		result = "refused:binding";
+		return -1;
+	}
+	this->_wholelock_wrlock_copy_change();
+	int r = -1;
+	do {
+		if (this->_db == NULL) {
+			result = "refused:closed";
+			break;
+		}
+		// everything again, under the exclusive lock: the copy is the one the
+		// follower's chain describes, and it stands exactly on old_last_lsn
+		if (this->get_source_epoch() != e.epoch || this->get_master_id() != e.master_id
+				|| this->get_incarnation() != e.local_incarnation) {
+			result = "refused:identity";
+			break;
+		}
+		if (this->_get_repl_last_lsn_locked() != e.cursor) {
+			result = "refused:cursor";
+			break;
+		}
+		continuation_record own = rec;
+		own.follower_incarnation = e.local_incarnation;
+		rocksdb::WriteBatch b;
+		b.Put(kReplSourceEpochKey, rec.to_epoch);
+		b.Put(kReplSourceEpochReasonKey, "continued");
+		b.Put(kReplMasterIdKey, rec.master_id);
+		b.Put(kReplLastLsnKey, boost::lexical_cast<string>(rec.seq));
+		b.Put(kStandbyContinuationKey, serialize_continuation(own, true));
+		rocksdb::WriteOptions wo;
+		wo.sync = true;
+		rocksdb::Status st = this->_db->Write(wo, &b);
+		if (!st.ok()) {
+			log_err("standby continuation to %s failed: %s (nothing changed)", rec.to_epoch.c_str(), st.ToString().c_str());
+			result = "failed:write";
+			break;
+		}
+		pthread_rwlock_wrlock(&this->_mutex_generations);
+		this->_source_epoch = rec.to_epoch;
+		this->_source_epoch_reason = "continued";
+		// a batch of the history just left is never applied any more
+		this->_superseded_epoch = rec.from_epoch;
+		pthread_rwlock_unlock(&this->_mutex_generations);
+		pthread_rwlock_wrlock(&this->_mutex_master_id);
+		this->_master_id = rec.master_id;
+		pthread_rwlock_unlock(&this->_mutex_master_id);
+		log_notice("standby continuation (handover %s): epoch %s -> %s, master_id %s, cursor %llu -> %llu",
+			rec.hid.c_str(), rec.from_epoch.c_str(), rec.to_epoch.c_str(), rec.master_id.c_str(),
+			(unsigned long long)e.cursor, (unsigned long long)rec.seq);
+		result = "continued";
+		r = 0;
+	} while (0);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+// }}}
 
 int storage_rocksdb::history_on_map(int partition, const string& master_key, const string& own_key, uint64_t map_version) {
 	pending_history p;
@@ -3955,7 +4417,7 @@ namespace {
 	}
 }
 
-int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed) {
+int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, const string& expect_restore_id) {
 	if (this->_refuse_if_switch_unresolved("swap_in_snapshot")) {
 		return -1;
 	}
@@ -4025,6 +4487,17 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 
 	int r = -1;
 	do {
+		// A restore push: the destination must still be held by THIS request
+		// (writers are excluded by the lock above). Otherwise nothing is touched.
+		if (!expect_restore_id.empty()) {
+			pthread_mutex_lock(&this->_mutex_user_write_state);
+			const bool held = this->_restore_reservation_is(expect_restore_id);
+			pthread_mutex_unlock(&this->_mutex_user_write_state);
+			if (!held) {
+				log_err("swap_in_snapshot: the restore reservation of this request is gone -> refusing the swap, the local DB is untouched", 0);
+				break;
+			}
+		}
 		if (this->_db != NULL) {
 			// Flush is unnecessary (the DB is about to be discarded); just
 			// close the handle (and its column family handles) so the
@@ -4185,6 +4658,16 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 			// copy is not a restored one)
 			restore.Delete(kPartitionBindingKey);
 			restore.Delete(kRestoredUnverifiedKey);
+			{
+				// the first-write marker of the new copy is the source's own; the
+				// reservation of the old copy is gone with it, and a reserved value
+				// the checkpoint might carry is never kept
+				string um;
+				rocksdb::Status ums = this->_db->Get(this->_read_options, kUserWriteStateKey, &um);
+				if (ums.ok() && um.compare(0, strlen(kRestoreReservedPrefix), kRestoreReservedPrefix) == 0) {
+					restore.Put(kUserWriteStateKey, "written");
+				}
+			}
 			rocksdb::Status st = this->_db->Write(wo, &restore);
 			if (!st.ok()) {
 				log_err("swap_in_snapshot: failed to complete the restore batch: %s", st.ToString().c_str());

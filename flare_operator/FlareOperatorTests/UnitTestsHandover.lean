@@ -511,6 +511,21 @@ def results : List (String × Bool) := Id.run do
                 && (HandoverDrive.parsePromote "STAT history_result prepared\r\nSTAT history_to_epoch 9:e\r\nEND").isNone
                 && HandoverDrive.safeArg "p0-a1-1100" && HandoverDrive.safeArg "pod-0.svc.ns:12121" && !HandoverDrive.safeArg "a b" && !HandoverDrive.safeArg "x'y" && !HandoverDrive.safeArg ""
                 && HandoverDrive.wallDeadline 1000000 5000 12000 == 1007000 && HandoverDrive.wallDeadline 1000000 13000 12000 == 1000000)]
+  -- F1 (design-wal-standby-chain §6): the old master's fence evidence
+  let fr : HandoverDrive.FenceReading := { lastLsn := 500, boot := 7, incarnation := "inc1", masterId := "M0" }
+  r := r ++ [("F1 fence: two equal readings fence the old master; any change (L, boot, incarnation, master_id) or a missing reading does not",
+              HandoverDrive.fenceStable (some fr) (some fr) == some fr
+                && (HandoverDrive.fenceStable (some fr) (some { fr with lastLsn := 501 })).isNone
+                && (HandoverDrive.fenceStable (some fr) (some { fr with boot := 8 })).isNone
+                && (HandoverDrive.fenceStable (some fr) (some { fr with incarnation := "inc2" })).isNone
+                && (HandoverDrive.fenceStable (some fr) (some { fr with masterId := "M1" })).isNone
+                && (HandoverDrive.fenceStable (some fr) none).isNone && (HandoverDrive.fenceStable none (some fr)).isNone)]
+  r := r ++ [("F1 promote_prepare: the 9-word form carries L, the old master_id and incarnation and the lease generation; unsafe, zero or missing evidence falls back to the 5-word form (no record for an external follower)",
+              HandoverDrive.promotePrepareCmdFenced "h" 0 "s:12121" 77 (some fr) 3 == some "history promote_prepare h 0 s:12121 77 500 M0 inc1 3"
+                && (HandoverDrive.promotePrepareCmdFenced "h" 0 "s:12121" 77 (some fr) 0).isNone
+                && (HandoverDrive.promotePrepareCmdFenced "h" 0 "s:12121" 77 (some { fr with lastLsn := 0 }) 3).isNone
+                && (HandoverDrive.promotePrepareCmdFenced "h" 0 "s:12121" 77 (some { fr with incarnation := "a b" }) 3).isNone
+                && (HandoverDrive.promotePrepareCmdFenced "h" 0 "s:12121" 77 none 3).isNone)]
   -- addendum 11: arm before V2, and the publish gate while committingReplicas
   let held := { ent with phase := .committingReplicas }
   let prom := { ent with phase := .promoting }

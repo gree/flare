@@ -928,6 +928,349 @@ void test_history_commit_retry_after_crash_between_pin_and_commit() {
 	cut_remove_path(dir, NULL);
 }
 
+// {{{ F1 (docs/design-wal-standby-chain.md): the continuation record
+namespace {
+// the keys of every Put in a batch
+class f1_keys_handler : public rocksdb::WriteBatch::Handler {
+public:
+	vector<string> keys;
+	rocksdb::Status PutCF(uint32_t, const rocksdb::Slice& k, const rocksdb::Slice&) override {
+		keys.push_back(k.ToString());
+		return rocksdb::Status::OK();
+	}
+	rocksdb::Status DeleteCF(uint32_t, const rocksdb::Slice& k) override {
+		keys.push_back("-" + k.ToString());
+		return rocksdb::Status::OK();
+	}
+	bool has(const string& k) const {
+		for (size_t i = 0; i < keys.size(); i++) {
+			if (keys[i] == k) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
+storage_rocksdb::continuation_input f1_input(storage_rocksdb* s, uint64_t last) {
+	storage_rocksdb::continuation_input ci;
+	ci.old_last_lsn = last;
+	ci.left_master_id = s->get_master_id();
+	ci.left_incarnation = "OLDINC";
+	ci.leader_epoch = 3;
+	return ci;
+}
+
+// prepare + arm + promotion commit of a successor whose follow cursor is `cursor`
+// (the old master's last LSN is `last`); the record text, "" when none
+string f1_commit(storage_rocksdb* s, const char* hid, uint64_t cursor, const storage_rocksdb::continuation_input* ci,
+		storage_rocksdb::pending_history& out) {
+	string res;
+	cut_assert_equal_int(0, s->set_repl_last_lsn(cursor));
+	const uint64_t dl = wal_pin::now_ms() + 60000;
+	cut_assert_equal_int(0, s->history_promote_prepare(hid, 0, "me:12121", dl, out, res, ci));
+	cut_assert_equal_int(0, s->history_arm(hid, 7, res));
+	cut_assert_equal_int(1, s->history_on_promotion(0, "me:12121", 7));
+	string r = s->get_continuation_record();
+	s->wal_pin_release(hid, res);
+	return r;
+}
+}	// namespace
+
+void test_f1_pending_continuation_tail_roundtrip() {
+	storage_rocksdb::pending_history p;
+	p.role = "successor";
+	p.hid = "p0-a1-9";
+	p.successor = "me:12121";
+	p.from_epoch = "E1";
+	p.to_epoch = "E2";
+	p.master_id = "M1";
+	p.deadline_ms = 99;
+	p.incarnation = "I";
+	p.armed_version = 4;
+	// the old 12-item form is read, and has no fence evidence
+	storage_rocksdb::pending_history q;
+	cut_assert_true(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(p), q));
+	cut_assert_false(q.has_continuation);
+	p.has_continuation = true;
+	p.old_last_lsn = 42;
+	p.left_master_id = "M1";
+	p.left_incarnation = "OLD";
+	p.leader_epoch = 3;
+	p.caught_up_at_prepare = true;
+	cut_assert_true(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(p), q));
+	cut_assert_true(q.has_continuation);
+	cut_assert_equal_int(42, (int)q.old_last_lsn);
+	cut_assert_equal_string("OLD", q.left_incarnation.c_str());
+	cut_assert_equal_int(3, (int)q.leader_epoch);
+	cut_assert_true(q.caught_up_at_prepare);
+	// the tail is all or nothing and well formed
+	const string good = storage_rocksdb::serialize_pending(p);
+	cut_assert_false(storage_rocksdb::parse_pending(good + " 9", q));
+	cut_assert_false(storage_rocksdb::parse_pending(good.substr(0, good.rfind(' ')), q));
+	cut_assert_false(storage_rocksdb::parse_pending(good.substr(0, good.rfind(' ')) + " 2", q));
+	p.leader_epoch = 0;
+	cut_assert_false(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(p), q));
+	// a replica never carries it
+	p.leader_epoch = 3;
+	p.role = "replica";
+	cut_assert_false(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(p), q));
+}
+
+void test_f1_continuation_record_roundtrip_and_strict_parse() {
+	storage_rocksdb::continuation_record r;
+	r.hid = "p0-a1-9";
+	r.from_epoch = "E1";
+	r.to_epoch = "E2";
+	r.seq = 500;
+	r.left_master_id = "M1";
+	r.left_incarnation = "I1";
+	r.master_id = "M2";
+	r.incarnation = "I2";
+	r.old_last_lsn = 42;
+	r.caught_up = true;
+	r.leader_epoch = 3;
+	r.map_version = 7;
+	storage_rocksdb::continuation_record q;
+	cut_assert_true(storage_rocksdb::parse_continuation(storage_rocksdb::serialize_continuation(r), q));
+	cut_assert_equal_string(storage_rocksdb::serialize_continuation(r).c_str(), storage_rocksdb::serialize_continuation(q).c_str());
+	cut_assert_false(storage_rocksdb::parse_continuation(storage_rocksdb::serialize_continuation(r) + " x", q));
+	cut_assert_false(storage_rocksdb::parse_continuation("v2 a b", q));
+	// the follower's own copy carries its incarnation
+	r.follower_incarnation = "F9";
+	cut_assert_true(storage_rocksdb::parse_continuation(storage_rocksdb::serialize_continuation(r, true), q, true));
+	cut_assert_equal_string("F9", q.follower_incarnation.c_str());
+	cut_assert_false(storage_rocksdb::parse_continuation(storage_rocksdb::serialize_continuation(r, true), q, false));
+}
+
+void test_f1_successor_commit_writes_the_record_in_the_commit_batch() {
+	const char dir[] = "tmp_rocksdb_f1_commit";
+	storage_rocksdb* s = make_small_wal(dir);
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+	const string e0 = s->get_source_epoch();
+	const storage_rocksdb::continuation_input ci = f1_input(s, 42);
+	storage_rocksdb::pending_history out;
+	string res;
+	const uint64_t dl = wal_pin::now_ms() + 60000;
+	cut_assert_equal_int(0, s->set_repl_last_lsn(42));
+	cut_assert_equal_int(0, s->history_promote_prepare("p0-a1-9", 0, "me:12121", dl, out, res, &ci));
+	cut_assert_equal_string("prepared", res.c_str());
+	// nothing is written by the prepare
+	cut_assert_equal_string("", s->get_continuation_record().c_str());
+	storage_rocksdb::continuation_probe_result pr;
+	cut_assert_equal_int(0, s->continuation_probe(e0, pr));
+	cut_assert_false(pr.has_record);
+	cut_assert_equal_string("absent", pr.why.c_str());
+	// the same request again is "already"; another fence evidence is a different tuple
+	storage_rocksdb::pending_history again;
+	cut_assert_equal_int(0, s->history_promote_prepare("p0-a1-9", 0, "me:12121", dl, again, res, &ci));
+	cut_assert_equal_string("already", res.c_str());
+	storage_rocksdb::continuation_input other = ci;
+	other.old_last_lsn = 43;
+	cut_assert_equal_int(-1, s->history_promote_prepare("p0-a1-9", 0, "me:12121", dl, again, res, &other));
+	cut_assert_equal_string("refused:different_tuple", res.c_str());
+	cut_assert_equal_int(-1, s->history_promote_prepare("p0-a1-9", 0, "me:12121", dl, again, res, NULL));
+	storage_rocksdb::continuation_input bad = ci;
+	bad.leader_epoch = 0;
+	cut_assert_equal_int(-1, s->history_promote_prepare("p0-a1-9", 0, "me:12121", dl, again, res, &bad));
+	cut_assert_equal_string("refused:bad_continuation_args", res.c_str());
+	cut_assert_equal_int(0, s->history_arm("p0-a1-9", 7, res));
+	cut_assert_equal_int(1, s->history_on_promotion(0, "me:12121", 7));
+	s->wal_pin_release("p0-a1-9", res);
+
+	storage_rocksdb::continuation_record rec;
+	cut_assert_true(storage_rocksdb::parse_continuation(s->get_continuation_record(), rec));
+	cut_assert_equal_string("p0-a1-9", rec.hid.c_str());
+	cut_assert_equal_string(e0.c_str(), rec.from_epoch.c_str());
+	cut_assert_equal_string(s->get_source_epoch().c_str(), rec.to_epoch.c_str());
+	cut_assert_equal_string(out.to_epoch.c_str(), rec.to_epoch.c_str());
+	cut_assert_equal_int((int)out.seq, (int)rec.seq);
+	cut_assert_equal_string(ci.left_master_id.c_str(), rec.left_master_id.c_str());
+	cut_assert_equal_string("OLDINC", rec.left_incarnation.c_str());
+	cut_assert_equal_string(s->get_master_id().c_str(), rec.master_id.c_str());
+	cut_assert_equal_string(s->get_incarnation().c_str(), rec.incarnation.c_str());
+	cut_assert_equal_int(42, (int)rec.old_last_lsn);
+	cut_assert_true(rec.caught_up);
+	cut_assert_equal_int(3, (int)rec.leader_epoch);
+	cut_assert_equal_int(7, (int)rec.map_version);
+
+	// ONE batch: the epoch, its reason and the record are written together
+	vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+	bool more = false;
+	cut_assert_equal_int(0, s->get_updates_since(out.seq, updates, 0, 0, &more, out.seq));
+	bool together = false;
+	for (size_t i = 0; i < updates.size(); i++) {
+		f1_keys_handler h;
+		updates[i].second.Iterate(&h);
+		if (h.has(storage_rocksdb::kReplContinuationKey)) {
+			together = h.has(storage_rocksdb::kReplSourceEpochKey) && h.has(storage_rocksdb::kReplSourceEpochReasonKey)
+				&& h.has(storage_rocksdb::kReplMasterIdKey);
+		}
+	}
+	cut_assert_true(together);
+
+	// the probe: this record, bound to the asked epoch and this copy; the first batch above S is S+1
+	cut_assert_equal_int(0, s->continuation_probe(e0, pr));
+	cut_assert_true(pr.has_record);
+	cut_assert_equal_string(s->get_source_epoch().c_str(), pr.epoch.c_str());
+	cut_assert_true(pr.next_known);
+	cut_assert_equal_int((int)(out.seq + 1), (int)pr.next_base);
+	cut_assert_equal_int(0, s->continuation_probe("another-epoch", pr));
+	cut_assert_false(pr.has_record);
+	cut_assert_equal_string("other_from_epoch", pr.why.c_str());
+	cut_assert_equal_int(-1, s->continuation_probe("", pr));
+	cut_assert_equal_int(-1, s->continuation_probe("-", pr));
+
+	// durable: the record and the epoch survive a restart together
+	s->close();
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_int(0, s->continuation_probe(e0, pr));
+	cut_assert_true(pr.has_record);
+	cut_assert_equal_string(rec.to_epoch.c_str(), s->get_source_epoch().c_str());
+
+	// a later epoch change (here: another continuation without a record) makes it stale
+	storage_rocksdb::pending_history out2;
+	const string r2 = f1_commit(s, "p0-a2-9", 5, NULL, out2);
+	cut_assert_equal_string(pr.record.c_str(), r2.c_str());
+	cut_assert_equal_int(0, s->continuation_probe(e0, pr));
+	cut_assert_false(pr.has_record);
+	cut_assert_equal_string("stale", pr.why.c_str());
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+void test_f1_caught_up_is_decided_by_the_successors_own_cursor() {
+	const char dir[] = "tmp_rocksdb_f1_caught_up";
+	storage_rocksdb* s = make_small_wal(dir);
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+	storage_rocksdb::continuation_record rec;
+	storage_rocksdb::pending_history out;
+	// the cursor is the old master's last LSN: caught up
+	storage_rocksdb::continuation_input ci = f1_input(s, 42);
+	cut_assert_true(storage_rocksdb::parse_continuation(f1_commit(s, "p0-a1-1", 42, &ci, out), rec));
+	cut_assert_true(rec.caught_up);
+	// behind at the prepare: the commit still happens (the replicas continue), the record says no
+	ci = f1_input(s, 50);
+	cut_assert_true(storage_rocksdb::parse_continuation(f1_commit(s, "p0-a1-2", 42, &ci, out), rec));
+	cut_assert_false(rec.caught_up);
+	cut_assert_equal_int(50, (int)rec.old_last_lsn);
+	// another lineage than the one the old master had: no
+	ci = f1_input(s, 42);
+	ci.left_master_id = "SOMEONE-ELSE";
+	cut_assert_true(storage_rocksdb::parse_continuation(f1_commit(s, "p0-a1-3", 42, &ci, out), rec));
+	cut_assert_false(rec.caught_up);
+	// the cursor moved between the prepare and the commit: no, whatever the prepare saw
+	ci = f1_input(s, 42);
+	string res;
+	cut_assert_equal_int(0, s->set_repl_last_lsn(42));
+	const uint64_t dl = wal_pin::now_ms() + 60000;
+	cut_assert_equal_int(0, s->history_promote_prepare("p0-a1-4", 0, "me:12121", dl, out, res, &ci));
+	storage_rocksdb::pending_history pend;
+	cut_assert_true(s->get_pending_history(pend));
+	cut_assert_true(pend.caught_up_at_prepare);
+	cut_assert_equal_int(0, s->set_repl_last_lsn(41));
+	cut_assert_equal_int(0, s->history_arm("p0-a1-4", 7, res));
+	cut_assert_equal_int(1, s->history_on_promotion(0, "me:12121", 7));
+	s->wal_pin_release("p0-a1-4", res);
+	cut_assert_true(storage_rocksdb::parse_continuation(s->get_continuation_record(), rec));
+	cut_assert_false(rec.caught_up);
+	// no fence evidence passed: the commit is the old continuation, no record is written
+	cut_assert_equal_int(0, s->set_repl_last_lsn(42));
+	const string before = s->get_continuation_record();
+	cut_assert_equal_string(before.c_str(), f1_commit(s, "p0-a1-5", 42, NULL, out).c_str());
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+void test_f1_standby_switch_is_one_batch_and_refuses_what_it_cannot_prove() {
+	const char dir[] = "tmp_rocksdb_f1_standby";
+	storage_rocksdb* s = make_small_wal(dir);
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+	cut_assert_equal_int(0, s->set_repl_last_lsn(42));
+	const string e0 = s->get_source_epoch();
+	const string m0 = s->get_master_id();
+	const string inc0 = s->get_incarnation();
+	storage_rocksdb::standby_chain_expect e;
+	e.epoch = e0;
+	e.master_id = m0;
+	e.local_incarnation = inc0;
+	e.cursor = 42;
+	storage_rocksdb::continuation_record rec;
+	rec.hid = "p0-a1-9";
+	rec.from_epoch = e0;
+	rec.to_epoch = "E-NEW";
+	rec.seq = 500;
+	rec.left_master_id = m0;
+	rec.left_incarnation = "SRC-INC";
+	rec.master_id = "M-NEW";
+	rec.incarnation = "N-INC";
+	rec.old_last_lsn = 42;
+	rec.caught_up = true;
+	rec.leader_epoch = 3;
+	rec.map_version = 7;
+	string res;
+	// every refusal changes nothing
+	storage_rocksdb::continuation_record bad = rec;
+	bad.caught_up = false;
+	cut_assert_equal_int(-1, s->standby_continue_chain(e, bad, res));
+	bad = rec;
+	bad.old_last_lsn = 41;
+	cut_assert_equal_int(-1, s->standby_continue_chain(e, bad, res));
+	bad = rec;
+	bad.from_epoch = "other";
+	cut_assert_equal_int(-1, s->standby_continue_chain(e, bad, res));
+	bad = rec;
+	bad.left_master_id = "other";
+	cut_assert_equal_int(-1, s->standby_continue_chain(e, bad, res));
+	bad = rec;
+	bad.to_epoch = e0;
+	cut_assert_equal_int(-1, s->standby_continue_chain(e, bad, res));
+	storage_rocksdb::standby_chain_expect ex = e;
+	ex.local_incarnation = "another-copy";
+	cut_assert_equal_int(-1, s->standby_continue_chain(ex, rec, res));
+	cut_assert_equal_string("refused:identity", res.c_str());
+	ex = e;
+	ex.cursor = 43;
+	storage_rocksdb::continuation_record at43 = rec;
+	at43.old_last_lsn = 43;
+	cut_assert_equal_int(-1, s->standby_continue_chain(ex, at43, res));
+	cut_assert_equal_string("refused:cursor", res.c_str());
+	cut_assert_equal_string(e0.c_str(), s->get_source_epoch().c_str());
+	cut_assert_equal_int(42, (int)s->get_repl_last_lsn());
+	cut_assert_equal_string("", s->get_standby_continuation().c_str());
+
+	cut_assert_equal_int(0, s->standby_continue_chain(e, rec, res));
+	cut_assert_equal_string("continued", res.c_str());
+	cut_assert_equal_string("E-NEW", s->get_source_epoch().c_str());
+	cut_assert_equal_string("continued", s->get_source_epoch_reason().c_str());
+	cut_assert_equal_string("M-NEW", s->get_master_id().c_str());
+	cut_assert_equal_int(500, (int)s->get_repl_last_lsn());
+	cut_assert_equal_string(e0.c_str(), s->get_superseded_epoch().c_str());
+	cut_assert_equal_string(inc0.c_str(), s->get_incarnation().c_str());
+	storage_rocksdb::continuation_record own;
+	cut_assert_true(storage_rocksdb::parse_continuation(s->get_standby_continuation(), own, true));
+	cut_assert_equal_string(inc0.c_str(), own.follower_incarnation.c_str());
+	// the same switch again finds the chain already moved: refused, nothing applied twice
+	cut_assert_equal_int(-1, s->standby_continue_chain(e, rec, res));
+	cut_assert_equal_string("refused:identity", res.c_str());
+	// all of it is durable
+	s->close();
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_string("E-NEW", s->get_source_epoch().c_str());
+	cut_assert_equal_string("M-NEW", s->get_master_id().c_str());
+	cut_assert_equal_int(500, (int)s->get_repl_last_lsn());
+	cut_assert_true(storage_rocksdb::parse_continuation(s->get_standby_continuation(), own, true));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+// }}}
+
 // History continuation (design 6th rev. §4-3..6): pending -> commit.
 void test_history_replica_prepare_commit_is_atomic_and_survives_restart() {
 	const char dir[] = "tmp_rocksdb_history_replica";
@@ -4516,6 +4859,140 @@ void test_seed_receipt_chain_reason_and_reopen() {
 	cut_assert_equal_string("seed", dest->get_source_epoch_reason().c_str());
 	cut_assert_true(dest->get_bulk_chain().find(d1 + " " + d2 + " " + dest->get_source_epoch()) != string::npos);
 	cut_assert_true(dest->copy_identity_consistent());
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(master, wal_master_dir);
+}
+
+// ---- restore reservation (the receiver of a restore push) ----
+
+static int refused_incr(storage* s, const string& key) {
+	storage::entry e;
+	e.key = key;
+	storage::result r;
+	return s->incr(e, 1, r, true, 0);
+}
+
+static int refused_remove(storage* s, const string& key) {
+	storage::entry e;
+	e.key = key;
+	storage::result r;
+	return s->remove(e, r, 0);
+}
+
+void test_restore_reservation_cas_and_double_reserve() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_true(s->is_pristine());
+	cut_assert_false(s->is_restore_reserved());
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	cut_assert_true(s->is_restore_reserved());
+	cut_assert_false(s->is_pristine());
+	cut_assert_true(s->restore_reservation_held("a"));
+	cut_assert_false(s->restore_reservation_held("b"));
+	cut_assert_equal_int(1, s->reserve_restore("b"));		// a second restore is refused
+	cut_assert_equal_int(1, s->reserve_restore("a"));
+	cut_assert_true(s->restore_reservation_held("a"));
+	// only the owner releases
+	cut_assert_equal_int(0, s->release_restore("b"));
+	cut_assert_true(s->restore_reservation_held("a"));
+	cut_assert_equal_int(0, s->release_restore("a"));
+	cut_assert_true(s->is_pristine());
+	cut_assert_false(s->is_restore_reserved());
+	// a database that took a client write is never reserved
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+	cut_assert_equal_int(1, s->reserve_restore("c"));
+	cut_assert_false(s->is_restore_reserved());
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_reservation_refuses_every_client_write_path() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	cut_assert_equal_int(-1, storage_set_string(s, "k", "v"));
+	cut_assert_equal_int(-1, refused_incr(s, "n"));
+	cut_assert_equal_int(-1, refused_remove(s, "k"));
+	cut_assert_equal_int(-1, s->truncate(0));
+	// add / replace / append / prepend / cas / touch go through set()
+	{
+		const int behaviors[] = {
+			storage::behavior_add, storage::behavior_replace, storage::behavior_append,
+			storage::behavior_prepend, storage::behavior_cas };
+		for (size_t i = 0; i < sizeof(behaviors) / sizeof(behaviors[0]); i++) {
+			storage::entry e;
+			e.key = "k";
+			e.size = 1;
+			shared_byte data(new uint8_t[1]);
+			data.get()[0] = 'x';
+			e.data = data;
+			storage::result r;
+			cut_assert_equal_int(-1, s->set(e, r, behaviors[i]));
+		}
+	}
+	// nothing was stored, and the reservation is untouched (never "written")
+	string out;
+	cut_assert_equal_int(-1, storage_get_string(s, "k", out));
+	cut_assert_true(s->restore_reservation_held("a"));
+	cut_assert_equal_int(0, s->release_restore("a"));
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));		// writable again
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_reservation_survives_reopen_empty_is_pristine() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(wal_slave_dir);
+	// an empty database left reserved by a dead process: pristine again
+	cut_assert_false(s->is_restore_reserved());
+	cut_assert_true(s->is_pristine());
+	cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_reservation_recovery_of_a_non_empty_database_is_written() {
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, s->reserve_restore("a"));
+	// a key that arrived without a client write (a replicated apply)
+	{
+		rocksdb::WriteBatch batch;
+		batch.Put("stray", "v");
+		cut_assert_equal_int(0, s->apply_batch_with_lsn(batch, 1));
+	}
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(wal_slave_dir);
+	cut_assert_false(s->is_restore_reserved());
+	cut_assert_false(s->is_pristine());			// fail closed
+	cut_assert_equal_int(1, s->reserve_restore("b"));
+	drop_rocksdb(s, wal_slave_dir);
+}
+
+void test_restore_swap_rechecks_the_reservation() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k", "v"));
+	string cp_path;
+	uint64_t cp_seq = 0;
+	cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+	string staging;
+	cut_assert_equal_int(0, dest->prepare_snapshot_staging(staging));
+	cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+	cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+	// the reservation is gone (released) or another request's: nothing is swapped
+	cut_assert_equal_int(0, dest->reserve_restore("a"));
+	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, "b"), <, 0);
+	cut_assert_true(dest->restore_reservation_held("a"));
+	string out;
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", out));
+	cut_assert_equal_int(0, dest->release_restore("a"));
+	cut_assert_operator(dest->swap_in_snapshot(staging, cp_seq, true, "a"), <, 0);
+	cut_assert_equal_int(-1, storage_get_string(dest, "k", out));
+	// the request's own reservation: swapped, and the reservation is gone
+	cut_assert_equal_int(0, dest->reserve_restore("a"));
+	cut_assert_equal_int(0, dest->swap_in_snapshot(staging, cp_seq, true, "a"));
+	cut_assert_equal_int(0, storage_get_string(dest, "k", out));
+	cut_assert_false(dest->is_restore_reserved());
+	cut_assert_false(dest->restore_reservation_held("a"));
+	cut_assert_equal_int(0, dest->release_restore("a"));
+	cut_assert_equal_int(0, storage_get_string(dest, "k", out));
 	drop_rocksdb(dest, wal_slave_dir);
 	drop_rocksdb(master, wal_master_dir);
 }

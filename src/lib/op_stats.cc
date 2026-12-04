@@ -28,6 +28,7 @@
  */
 #include "app.h"
 #include "op_stats.h"
+#include "external_follower.h"
 #include "binary_request_header.h"
 #include "binary_response_header.h"
 #ifdef HAVE_LIBROCKSDB
@@ -488,6 +489,9 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			{
 				storage_rocksdb::pending_history ph;
 				_send_stat("history_pending"                , rdb->get_pending_history(ph) ? storage_rocksdb::serialize_pending(ph) : string("-"));
+				// F1: the successor's continuation record (design-wal-standby-chain §5)
+				const string cont = rdb->get_continuation_record();
+				_send_stat("rocksdb_continuation"           , cont.empty() ? string("-") : cont);
 			}
 			// Common apply rule (SAF-10b): what each delivery path did.
 			// repl_wal_skipped moving while repl_forward_applied moves is the
@@ -546,9 +550,33 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			_send_stat("rocksdb_backup_success"             , rdb->get_backup_success());
 			_send_stat("rocksdb_backup_failure"             , rdb->get_backup_failure());
 			_send_stat("rocksdb_last_backup_epoch"          , static_cast<uint64_t>(rdb->get_last_backup_epoch()));
+			_send_stat("rocksdb_restore_reserved"           , static_cast<uint64_t>(rdb->is_restore_reserved() ? 1 : 0));
 		}
 	}
 #endif
+
+	// External followers (standbys outside the node map; see
+	// external_follower.h): one block per peer, nothing when none is configured.
+	{
+		external_follower_registry& efr = external_follower_registry::instance();
+		if (efr.configured()) {
+			const vector<external_follower_registry::record> recs = efr.get_records();
+			const time_t now = time(NULL);
+			// per-peer blocks exist on the current master only (get_records);
+			// the node-level gauges tell a replica from a master with no peers
+			_send_stat("external_follower_master", static_cast<uint64_t>(efr.is_master() ? 1 : 0));
+			_send_stat("external_follower_snapshot_active", static_cast<uint64_t>(efr.snapshot_active() ? 1 : 0));
+			_send_stat("external_followers", static_cast<uint64_t>(recs.size()));
+			for (size_t i = 0; i < recs.size(); i++) {
+				const external_follower_registry::record& r = recs[i];
+				const string k = "external_follower." + r.peer + ".";
+				const vector<pair<string, uint64_t> > f = external_follower_registry::record_stats(r, now);
+				for (size_t j = 0; j < f.size(); j++) {
+					_send_stat((k + f[j].first).c_str(), f[j].second);
+				}
+			}
+		}
+	}
 
 	return 0;
 }

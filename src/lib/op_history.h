@@ -8,6 +8,7 @@
  *	(replica) or is promoted (successor).
  *
  *	syntax: history promote_prepare <hid> <partition> <successor> <deadline_ms>
+ *	            [<old_last_lsn> <left_master_id> <left_incarnation> <leader_epoch>]   (F1: the old master's fence evidence, all or nothing)
  *	        history prepare <hid> <partition> <successor> <from_epoch> <to_epoch> <seq> <master_id> <deadline_ms> <incarnation>
  *	        history arm <hid> <map_version>     (bind to the exact V2 map)
  *	        history discard <hid>

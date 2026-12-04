@@ -431,4 +431,82 @@ spec:
           annotations:
             summary: "Flare WAL archive: segment uploads failing"
             runbook: docs/RUNBOOK.md#wal-archive
+{{- with .Values.monitoring.prometheusRule.externalFollower }}
+{{- if .enabled }}
+    # External WAL standby follower (docs/WAL_STANDBY_FOLLOW.md). Rendered only
+    # when monitoring.prometheusRule.externalFollower.enabled is true, i.e. the
+    # flared masters run with external-follower-peers. Every signal is the
+    # MASTER's own record of the follower (flare_node_external_follower_*); the
+    # operator never contacts the follower. The follower's restart is its own
+    # service manager's job. Every expression is limited to the node that is the
+    # partition master now (flare_node_external_follower_master == 1; the per-peer
+    # series exist only there too), so a replica or a demoted master never fires.
+    # The untouched clock of a peer starts at each promotion, and a snapshot
+    # being served counts as contact.
+    - name: flare-external-follower
+      rules:
+        # How far the follower's cursor trails the master's position, in LSNs
+        # (WAL sequence numbers), held for the whole `for` window — that window
+        # is the "seconds" of the lag. RPO = master position - follower applied.
+        # Only after the follower made contact in this master's term (the
+        # positions are forgotten at a promotion).
+        - alert: FlareExternalFollowerLagging
+          expr: (flare_node_external_follower_lag_lsn > {{ .lagLsn | default 100000 }} and flare_node_external_follower_ever_contacted == 1) and ignoring(partition, follower) flare_node_external_follower_master == 1
+          for: {{ .lagFor | default "10m" }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: {{`{{ $value }}`}} LSNs behind"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+        # A follower that made contact before, and has sent no repl_sync_wal
+        # request for noContactSeconds: the standby stopped, lost its network
+        # path, or is fenced. Restart it on its own host.
+        - alert: FlareExternalFollowerNoContact
+          expr: (flare_node_external_follower_last_contact_age_seconds > {{ .noContactSeconds | default 300 }} and flare_node_external_follower_ever_contacted == 1) and ignoring(partition, follower) flare_node_external_follower_master == 1
+          for: {{ .noContactFor | default "5m" }}
+          labels:
+            severity: critical
+          annotations:
+            summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: no contact for {{`{{ $value | humanizeDuration }}`}}"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+        # A CONFIGURED peer (external-follower-peers) that has never contacted
+        # this master since the master started (also right after the master
+        # restarted and the standby has not reconnected yet). The master
+        # exports one series per configured peer, contacted or not; the age
+        # counts from the master's start.
+        - alert: FlareExternalFollowerNeverContacted
+          expr: (flare_node_external_follower_ever_contacted == 0 and flare_node_external_follower_last_contact_age_seconds > {{ .neverContactedSeconds | default 600 }}) and ignoring(partition, follower) flare_node_external_follower_master == 1
+          for: {{ .neverContactedFor | default "5m" }}
+          labels:
+            severity: critical
+          annotations:
+            summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: never contacted the master ({{`{{ $value | humanizeDuration }}`}} since it started)"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+        # The master served the follower a snapshot: a re-seed (automatic).
+        - alert: FlareExternalFollowerReseeded
+          expr: (increase(flare_node_external_follower_snapshots_total[{{ .eventWindow | default "10m" }}]) > 0) and ignoring(partition, follower) flare_node_external_follower_master == 1
+          labels:
+            severity: info
+          annotations:
+            summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: re-seeded from a snapshot"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+        # The master answered lsn_purged: the follower fell behind the WAL the
+        # master keeps, so it must re-seed (the follower does it on its own).
+        - alert: FlareExternalFollowerLsnPurged
+          expr: (increase(flare_node_external_follower_lsn_purged_total[{{ .eventWindow | default "10m" }}]) > 0) and ignoring(partition, follower) flare_node_external_follower_master == 1
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: fell behind the retained WAL (lsn_purged)"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+        # A listed follower was refused for external-follower-max-followers.
+        - alert: FlareExternalFollowerRefused
+          expr: (increase(flare_node_external_follower_wal_refused_total[{{ .eventWindow | default "10m" }}]) > 0) and ignoring(partition, follower) flare_node_external_follower_master == 1
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: refused (external-follower-max-followers reached)"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+{{- end }}
+{{- end }}
 {{- end }}

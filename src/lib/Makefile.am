@@ -33,6 +33,8 @@ libflare_la_SOURCES = \
 	handler_wal_follower.h handler_wal_follower.cc \
 	handler_source_validator.h handler_source_validator.cc \
 	source_eligibility.h \
+	chain_continuation.h \
+	wal_standby_policy.h \
 	copy_protection.h \
 	copy_switch.h copy_switch_fs.h copy_switch.cc copy_capacity.h copy_discard_grant.h \
 	wal_pin.h wal_pin.cc \
@@ -63,6 +65,7 @@ libflare_la_SOURCES = \
 	op_kill.h op_kill.cc \
 	op_meta.h op_meta.cc \
 	op_repl_sync_wal.h op_repl_sync_wal.cc \
+	external_follower.h external_follower.cc \
 	op_repl_snapshot.h op_repl_snapshot.cc \
 	op_repl_snapshot_push.h op_repl_snapshot_push.cc \
 	op_orphan_scan.h op_orphan_scan.cc \
@@ -70,6 +73,7 @@ libflare_la_SOURCES = \
 	op_backup.h op_copy_discard.h op_rebuild_resume.h op_backup.cc op_copy_discard.cc op_rebuild_resume.cc \
 	op_wal_pin.h op_wal_pin.cc \
 	op_history.h op_history.cc \
+	op_repl_continuation.h op_repl_continuation.cc \
 	op_node_add.h op_node_add.cc \
 	op_node_remove.h op_node_remove.cc \
 	op_node_role.h op_node_role.cc \
@@ -126,5 +130,5 @@ if ENABLE_KYOTOCABINET
 libflare_la_SOURCES += storage_kch.h storage_kch.cc
 endif
 if ENABLE_ROCKSDB
-libflare_la_SOURCES += storage_rocksdb.h storage_rocksdb.cc wal_archive.h wal_archive.cc
+libflare_la_SOURCES += storage_rocksdb.h storage_rocksdb.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
 endif

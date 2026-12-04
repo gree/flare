@@ -41,6 +41,7 @@
 #include "op_rebuild_resume.h"
 #include "op_wal_pin.h"
 #include "op_history.h"
+#include "op_repl_continuation.h"
 
 namespace gree {
 namespace flare {
@@ -136,6 +137,8 @@ op* op_parser_text_node::_determine_op(const char* first, const char* buf, int& 
 		r = new op_meta(this->_connection, singleton<flared>::instance().get_cluster(), singleton<flared>::instance().get_storage());
 	} else if (strcmp(first, "repl_sync_wal") == 0) {
 		r = new op_repl_sync_wal(this->_connection, singleton<flared>::instance().get_storage());
+	} else if (strcmp(first, "repl_continuation") == 0) {
+		r = new op_repl_continuation(this->_connection, singleton<flared>::instance().get_storage());
 	} else if (strcmp(first, "repl_snapshot") == 0) {
 		r = new op_repl_snapshot(this->_connection, singleton<flared>::instance().get_storage());
 	} else if (strcmp(first, "repl_snapshot_push") == 0) {

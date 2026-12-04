@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "external_follower.h"
 
 namespace gree {
 namespace flare {
@@ -140,6 +141,44 @@ int op_repl_snapshot::_run_server() {
 	if (rdb->is_restored_unverified()) {
 		log_warning("repl_snapshot refused: this copy is an unverified RESTORED copy", 0);
 		return this->_send_result(result_server_error, "restored_unverified");
+	}
+
+	// EXTERNAL FOLLOWER caps (external-follower-* options). Only a peer listed
+	// in external-follower-peers is affected; an in-cluster replica passes
+	// through untouched. Refused before anything is pinned or flushed.
+	external_follower_registry& efr = external_follower_registry::instance();
+	const string ext_peer = external_follower_registry::peer_address(this->_connection);
+	const bool ext = efr.is_external(ext_peer);
+	if (ext) {
+		if (efr.admit(ext_peer, time(NULL)) == external_follower_registry::admit_follower_limit) {
+			log_warning("repl_snapshot refused: external follower limit reached (peer=%s)", ext_peer.c_str());
+			return this->_send_result(result_server_error, "external_follower_limit");
+		}
+		if (!efr.snapshot_begin(ext_peer)) {
+			log_notice("repl_snapshot refused: external snapshot concurrency cap reached (peer=%s)", ext_peer.c_str());
+			return this->_send_result(result_server_error, "busy");
+		}
+	}
+	// releases the external slot and records the serve on every exit
+	struct ext_serve_guard {
+		external_follower_registry*	r;
+		string						peer;
+		bool						active;
+		bool						ok;
+		uint64_t					bytes;
+		time_t						started;
+		ext_serve_guard(): r(NULL), active(false), ok(false), bytes(0), started(time(NULL)) {}
+		~ext_serve_guard() {
+			if (active) {
+				const time_t now = time(NULL);
+				r->snapshot_end(peer, ok, bytes, now > started ? static_cast<uint64_t>(now - started) : 0);
+			}
+		}
+	} ext_guard;
+	if (ext) {
+		ext_guard.r = &efr;
+		ext_guard.peer = ext_peer;
+		ext_guard.active = true;
 	}
 
 	// VERIFICATION CAPTURE: guards before anything is pinned or flushed
@@ -262,6 +301,9 @@ int op_repl_snapshot::_run_server() {
 			&& (effective_kbps == 0 || this->_peer_bwlimit_request < effective_kbps)) {
 		effective_kbps = this->_peer_bwlimit_request;
 	}
+	// an external follower is also held to external-follower-snapshot-bwlimit,
+	// and a request for "no preference" cannot lift it (it is a min)
+	effective_kbps = efr.snapshot_bwlimit_kbps(ext_peer, effective_kbps);
 	log_notice("snapshot stream bwlimit: %llu KB/s (server=%d, requested=%llu; 0=unlimited)",
 		(unsigned long long)effective_kbps, rdb->get_snapshot_bwlimit(),
 		(unsigned long long)this->_peer_bwlimit_request);
@@ -332,6 +374,7 @@ int op_repl_snapshot::_run_server() {
 				break;
 			}
 			sent += got;
+			ext_guard.bytes += got;
 			if (this->_capture) {
 				// at most once a second: free space must stay at the reserve
 				struct timespec now;
@@ -388,6 +431,7 @@ int op_repl_snapshot::_run_server() {
 		// the connection serves further requests: unbounded again
 		ctcp->set_write_progress_timeout_ms(0);
 	}
+	ext_guard.ok = true;
 	log_notice("snapshot streamed to peer (files=%zu, seq=%llu)", files.size(), (unsigned long long)cp_seq);
 	return 0;
 #else

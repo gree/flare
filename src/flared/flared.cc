@@ -40,6 +40,8 @@
 #include "handler_blob_gc.h"
 #include "handler_request.h"
 #include "op_repl_snapshot_push.h"
+#include "external_follower.h"
+#include "external_follower.h"
 #ifdef ENABLE_MYSQL_REPLICATION
 # include "handler_mysql_replication.h"
 #endif
@@ -55,6 +57,7 @@
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
 #include "wal_archive.h"
+#include "wal_standby.h"
 #endif
 
 #ifdef ENABLE_K8S_OPERATOR
@@ -111,6 +114,31 @@ void sa_usr1_handler(int sig) {
 	// just interrupting -> nothing to do. Async-signal-safe only: no logging
 	// (it allocated and locked inside the handler; see signal_interrupt.h)
 	sigusr1_interrupt_handler(sig);
+}
+// }}}
+
+// {{{ external follower caps
+// Push the external-follower-* options to the registry the repl_sync_wal /
+// repl_snapshot serve paths consult (startup and reload).
+static void apply_external_follower_options() {
+	external_follower_registry::config c;
+	c.peers = external_follower_registry::parse_peers(ini_option_object().get_external_follower_peers());
+	const int mf = ini_option_object().get_external_follower_max_followers();
+	const int mc = ini_option_object().get_external_follower_snapshot_max_concurrent();
+	const int bw = ini_option_object().get_external_follower_snapshot_bwlimit();
+	string err;
+	if (!external_follower_registry::validate_limits(mf, mc, bw, err)) {
+		// never reached through ini_option (load fails, reload keeps the old values);
+		// kept so a negative value can never reach the registry as "no limit"
+		log_err("%s: external follower limits not changed", err.c_str());
+		return;
+	}
+	c.max_followers = static_cast<unsigned>(mf);
+	c.wal_max_batches = ini_option_object().get_external_follower_wal_max_batches();
+	c.wal_max_response_bytes = ini_option_object().get_external_follower_wal_max_bytes();
+	c.snapshot_max_concurrent = static_cast<unsigned>(mc);
+	c.snapshot_bwlimit_kbps = bw;
+	external_follower_registry::instance().configure(c);
 }
 // }}}
 
@@ -190,6 +218,7 @@ int flared::startup(int argc, char **argv) {
 	}
 
 	singleton<logger>::instance().open(this->_ident, ini_option_object().get_log_facility(), ini_option_object().get_log_stderr());
+	apply_external_follower_options();
 	stats_object = new stats_node();
 	stats_object->startup();
 
@@ -621,6 +650,8 @@ int flared::reload() {
 	}
 #endif
 
+	apply_external_follower_options();
+
 	// replication_type
 	this->_cluster->set_replication_type(ini_option_object().get_replication_type());
 	
@@ -1020,6 +1051,56 @@ int main(int argc, char **argv) {
 			return f.run(&wal_archive_stop);
 #else
 			fprintf(stderr, "flared built without RocksDB; --wal-archive-follow unavailable\n");
+			return 2;
+#endif
+		}
+		// WAL STANDBY (wal_standby.h, docs/WAL_STANDBY_FOLLOW.md): an external
+		// follower outside the node map; runs in the foreground without a server.
+		//   flared --wal-standby-follow CONFIG_FILE
+		//     Exit 0 stopped (SIGTERM/SIGINT), 2 the configuration is not usable,
+		//     3 a data directory / database / state file failed (a service
+		//     manager restarts it; the durable cursor resumes it).
+		if (strcmp(argv[i], "--wal-standby-follow") == 0) {
+#ifdef HAVE_LIBROCKSDB
+			if (argc - i - 1 < 1) {
+				fprintf(stderr, "usage: flared --wal-standby-follow CONFIG_FILE\n");
+				return 2;
+			}
+			signal(SIGTERM, wal_archive_stop_handler);
+			signal(SIGINT, wal_archive_stop_handler);
+			signal(SIGPIPE, SIG_IGN);
+			gree::flare::singleton<gree::flare::logger>::instance().open("flared-standby", "daemon", true);
+			return gree::flare::wal_standby::main_standby(argv[i + 1], &wal_archive_stop);
+#else
+			fprintf(stderr, "flared built without RocksDB; --wal-standby-follow unavailable\n");
+			return 2;
+#endif
+		}
+		// RESTORE from the standby (docs/WAL_STANDBY_FOLLOW.md): one-shot, with the follower stopped.
+		//   flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]
+		//     Exit 0 pushed, 2 usage, 3 a copy is not restorable, 4 a database could not be
+		//     opened, 5 the destination declined or the transfer failed.
+		if (strcmp(argv[i], "--wal-standby-restore") == 0) {
+#ifdef HAVE_LIBROCKSDB
+			if (argc - i - 1 < 2) {
+				fprintf(stderr, "usage: flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]\n");
+				return 2;
+			}
+			int only = -1;
+			if (argc - i - 1 >= 3) {
+				char* e = NULL;
+				long v = strtol(argv[i + 3], &e, 10);
+				if (*argv[i + 3] == '\0' || *e != '\0' || v < 0 || v > 1000000) {
+					fprintf(stderr, "usage: flared --wal-standby-restore CONFIG_FILE HOST:PORT [PARTITION]\n");
+					return 2;
+				}
+				only = static_cast<int>(v);
+			}
+			signal(SIGPIPE, SIG_IGN);
+			gree::flare::singleton<gree::flare::logger>::instance().open("flared-standby-restore", "daemon", true);
+			return gree::flare::wal_standby::main_restore(argv[i + 1], argv[i + 2], only);
+#else
+			fprintf(stderr, "flared built without RocksDB; --wal-standby-restore unavailable\n");
 			return 2;
 #endif
 		}

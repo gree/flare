@@ -121,6 +121,28 @@ const stat_mapping flared_gauges[] = {
 	{ "rusage_system",      "flared_process_system_cpu_seconds_total", "counter" },
 };
 
+// per-external-follower stats ("external_follower.<peer>.<field>") ->
+// flare_node_external_follower_*{partition,follower}. The peer is the part
+// between the prefix and the LAST '.', so dotted IPv4 addresses work. The set
+// of peers is bounded by external-follower-peers (the master only records
+// listed peers), so the label cardinality is too.
+const stat_mapping external_follower_fields[] = {
+	{ "cursor_lsn",            "flare_node_external_follower_cursor_lsn",             "gauge"   },
+	{ "source_lsn",            "flare_node_external_follower_source_lsn",             "gauge"   },
+	{ "lag",                   "flare_node_external_follower_lag_lsn",                "gauge"   },
+	{ "last_contact_age_sec",  "flare_node_external_follower_last_contact_age_seconds", "gauge" },
+	{ "ever_contacted",        "flare_node_external_follower_ever_contacted",         "gauge"   },
+	{ "wal_requests",          "flare_node_external_follower_wal_requests_total",     "counter" },
+	{ "wal_refused",           "flare_node_external_follower_wal_refused_total",      "counter" },
+	{ "lsn_purged",            "flare_node_external_follower_lsn_purged_total",       "counter" },
+	{ "snapshot_count",        "flare_node_external_follower_snapshots_total",        "counter" },
+	{ "snapshot_failed",       "flare_node_external_follower_snapshots_failed_total", "counter" },
+	{ "snapshot_refused",      "flare_node_external_follower_snapshots_refused_total", "counter" },
+	{ "snapshot_bytes",        "flare_node_external_follower_snapshot_bytes_total",   "counter" },
+	{ "snapshot_seconds",      "flare_node_external_follower_snapshot_seconds_total", "counter" },
+	{ "snapshot_last_seconds", "flare_node_external_follower_snapshot_last_seconds",  "gauge"   },
+};
+
 void append_header(string& out, const string& name, const char* prom_type) {
 	out += "# HELP " + name + " flared stat\n";
 	out += "# TYPE " + name + " " + prom_type + "\n";
@@ -300,6 +322,50 @@ string metrics_formatter::format(const stats_list& stats) {
 				+ ",epoch=\"" + label_escape(epoch != NULL ? *epoch : string()) + "\"";
 			append_header(out, "flare_node_repl_follow_info", "gauge");
 			_append_sample(out, "flare_node_repl_follow_info", labels, "1");
+		}
+	}
+
+	// external followers (standbys outside the node map): per-peer stats of
+	// this master, labelled by this node's partition and the follower's address
+	{
+		static const char prefix[] = "external_follower.";
+		const size_t plen = sizeof(prefix) - 1;
+		const string* count = _lookup(stats, "external_followers");
+		if (count != NULL && is_numeric(*count)) {
+			append_header(out, "flare_node_external_followers", "gauge");
+			_append_sample(out, "flare_node_external_followers", "", *count);
+		}
+		const string* master = _lookup(stats, "external_follower_master");
+		if (master != NULL && is_numeric(*master)) {
+			append_header(out, "flare_node_external_follower_master", "gauge");
+			_append_sample(out, "flare_node_external_follower_master", "", *master);
+		}
+		const string* snap = _lookup(stats, "external_follower_snapshot_active");
+		if (snap != NULL && is_numeric(*snap)) {
+			append_header(out, "flare_node_external_follower_snapshot_active", "gauge");
+			_append_sample(out, "flare_node_external_follower_snapshot_active", "", *snap);
+		}
+		const string* part = _lookup(stats, "own_partition");
+		const string plabel = "partition=\"" + label_escape(part != NULL && is_numeric(*part) ? *part : string("-1")) + "\"";
+		for (size_t f = 0; f < sizeof(external_follower_fields) / sizeof(external_follower_fields[0]); f++) {
+			const stat_mapping& m = external_follower_fields[f];
+			bool header = false;
+			for (stats_list::const_iterator it = stats.begin(); it != stats.end(); it++) {
+				const string& k = it->first;
+				if (k.compare(0, plen, prefix) != 0 || !is_numeric(it->second)) {
+					continue;
+				}
+				const string::size_type dot = k.rfind('.');
+				if (dot == string::npos || dot < plen || k.compare(dot + 1, string::npos, m.stat_key) != 0) {
+					continue;
+				}
+				if (!header) {
+					append_header(out, m.metric_name, m.prom_type);
+					header = true;
+				}
+				_append_sample(out, m.metric_name,
+						plabel + ",follower=\"" + label_escape(k.substr(plen, dot - plen)) + "\"", it->second);
+			}
 		}
 	}
 

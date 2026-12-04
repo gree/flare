@@ -28,6 +28,7 @@ import FlareOperator.StateMachine.K8sReconciler
 import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.K8s.Bridge
 import FlareOperator.E2E.TraceMatch
+import FlareOperator.E2E.WithheldRetry
 import FlareOperator.E2E.Helpers
 import FlareOperator.E2E.PromotionTimeline
 import FlareOperator.StateMachine.SourceEligibility
@@ -1194,6 +1195,34 @@ private def checkTopologyDelivery (ctx : Ctx) : IO Unit := do
     (FlareOperator.Server.pendingTopologyAfterAttempt (some 100) 110 false == some 100)
   check ctx "confirmed latest map clears pending delivery"
     (FlareOperator.Server.pendingTopologyAfterAttempt (some 100) 110 true == none)
+  -- topology-authority "lease unreadable" (CI 46829523080): what proves a
+  -- withheld map was delivered
+  let held := 8589934593
+  let seedRetry := "[flare-operator] retrying an unconfirmed topology send (pending v12884901888; publishing v12884901888)"
+  let coverRetry := "[flare-operator] retrying an unconfirmed topology send (pending v8589934592; publishing v8589934594)"
+  check ctx "a retry line covers the withheld version when pending <= held <= publishing"
+    (FlareOperator.E2E.WithheldRetry.retryCovers coverRetry held)
+  check ctx "a restarted process's startup-seed retry (pending above held) does not cover it"
+    (!FlareOperator.E2E.WithheldRetry.retryCovers seedRetry held)
+  check ctx "a retry publishing below the withheld version does not cover it"
+    (!FlareOperator.E2E.WithheldRetry.retryCovers
+      "[flare-operator] retrying an unconfirmed topology send (pending v8589934590; publishing v8589934592)" held)
+  check ctx "no retry line covers nothing"
+    (!FlareOperator.E2E.WithheldRetry.retryCovers "" held)
+  check ctx "a survivor at a higher generation supersedes the withheld map"
+    (FlareOperator.E2E.WithheldRetry.supersededByNewGeneration held (some 12884901888))
+  check ctx "a survivor at the same generation does not supersede (could be the older map)"
+    (!FlareOperator.E2E.WithheldRetry.supersededByNewGeneration held (some 8589934594))
+  check ctx "an unreadable survivor never supersedes"
+    (!FlareOperator.E2E.WithheldRetry.supersededByNewGeneration held none)
+  check ctx "restarted operator: delivery is the higher generation, not a retry line"
+    (FlareOperator.E2E.WithheldRetry.withheldDelivered true seedRetry held (some 12884901888))
+  check ctx "restarted operator whose survivor stayed in the old generation is not delivered"
+    (!FlareOperator.E2E.WithheldRetry.withheldDelivered true seedRetry held (some held))
+  check ctx "surviving operator: only a covering retry line counts, a newer generation alone does not"
+    (!FlareOperator.E2E.WithheldRetry.withheldDelivered false seedRetry held (some 12884901888))
+  check ctx "surviving operator with a covering retry line is delivered"
+    (FlareOperator.E2E.WithheldRetry.withheldDelivered false coverRetry held (some 8589934594))
   -- CI 38081479454: a registration between the pass's read and its send
   check ctx "a pass's snapshot is sent only while the live map still has its version"
     (FlareOperator.Server.snapshotStillLive 4294967296 4294967296)

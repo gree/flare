@@ -1961,6 +1961,14 @@ def createZoneVolumes (cfg : ClusterConfig) : IO Unit := do
   for w in ← dataWorkers do
     discard <| kubectl ["label", "node", w, s!"{zoneLabel}={zoneValue}", "--overwrite"]
   let n := cfg.partitions * cfg.replicas + 1
+  -- A static NFS volume mounts <share>/<subDir> as it is: unlike a dynamically
+  -- provisioned one, nothing creates the directory, and the mount fails with
+  -- "No such file or directory" (pods stuck in ContainerCreating). Make them on
+  -- the server first (its export is /exports).
+  let dirs := (List.range n).map fun i => s!"/exports/{zoneVolumeName cfg i}"
+  match ← kubectl (["exec", "-n", "nfs-server", "deploy/nfs-server", "--", "mkdir", "-p"] ++ dirs) with
+  | .ok _ => pure ()
+  | .error e => throw (IO.userError s!"the zone volume directories could not be created on the NFS server: {e}")
   let docs := (List.range n).map fun i =>
     let name := zoneVolumeName cfg i
     s!"apiVersion: v1

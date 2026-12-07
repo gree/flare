@@ -1167,6 +1167,26 @@ An invalid address is refused by the CRD schema; a spec that bypassed it is
 ignored by the operator (no line is written). Optional caps: `walMaxBatches`,
 `walMaxBytes`, `snapshotMaxConcurrent`.
 
+### Register a WAL standby that the cluster dials (reverse dial) {#register-standby-dial}
+
+For a standby outside the cluster that cannot resolve the cluster's pod names
+(docs/WAL_STANDBY_FOLLOW.md §7.2): the partition master connects OUT to it and
+the standby pulls over that connection.
+
+1. Standby: `mode = dial`, `listen = 0.0.0.0:PORT`, `cluster_id = <UID of the
+   FlareCluster>` (`kubectl get flarecluster NAME -o jsonpath='{.metadata.uid}'`),
+   `allow_from = <CIDR of the nodes the masters dial from>`; no `discovery`.
+   Start it before registering it (a master that cannot connect backs off up to 60 s).
+2. CR: add the standby's address to `peers` AND to `dial`:
+   `kubectl -n NS patch flarecluster NAME --type merge -p '{"spec":{"externalFollower":{"peers":["10.0.0.5"],"dial":[{"host":"10.0.0.5","port":12131}]}}}'`
+   (a `dial` host that is not in `peers` is refused). No pod restarts.
+3. Check: the master's `:9150/metrics` has
+   `flare_node_external_follower_dial_connected{follower="10.0.0.5"} 1`, and
+   `STANDBY_STATUS` of the standby shows `mode=dial connected_from=...`. A rising
+   `..._dial_failures_total` means the master cannot reach the standby (route,
+   `allow_from`, `cluster_id`, the standby is down).
+4. To stop: `dial: []` (the connection closes at once; the pods are not touched).
+
 ### FlareBackupStale (warning) {#backup-stale}
 
 The chart's alert `FlareBackupStale` fires when

@@ -179,6 +179,50 @@ chart では同じ項目を `cluster.externalFollower`（`peers` は文字列の
 - standby の host が増えたら `peers` に足す。master の `:9150/metrics` に、その peer の系列が（未接続でも）`ever_contacted 0` で出れば、flared が CR の値を受け取っている。警報（§8）は chart の `monitoring.prometheusRule.externalFollower.enabled=true` で入る。
 - kind E2E は `wal-standby-caps`（T0 が `extra.conf` の行と per-peer 系列、T10 が CR の変更で pod が作り直されないこと）。
 
+### 7.2 逆向きの接続（reverse dial）: master が standby へ接続する
+
+standby が cluster の外にあり、cluster 内の DNS 名（node key）も pod の IP も知らないとき、`discovery` で master を探す方式（pull）は使えない。reverse dial は接続の向きだけを逆にする。**partition master の flared が、登録された standby の宛先へ TCP で接続し**、その接続の上で standby が今までどおり `repl_sync_wal` / `repl_snapshot` / `stats` / `repl_continuation` の**クライアント**になる。取り込み・検証・fail closed・取り直し・F1 の継続・restore は pull と同じコードで、master 側も受け付けた接続と同じ処理（上限・metrics・警報も同じ）で応える。k8s から standby への片方向の経路だけで成り立つ。認証と暗号化はない（12121 と同じくネットワークで守る）。
+
+CR（`spec.externalFollower`）:
+
+```yaml
+spec:
+  externalFollower:
+    peers: ["192.0.2.10"]        # 既存: 許可と上限の対象（standby の送信元アドレス）
+    dial:                         # 新規: master から接続する宛先（host は peers にも必要）
+      - host: 192.0.2.10
+        port: 12131
+    dialIntervalSeconds: 5        # 切れた後の再接続の間隔（失敗は倍々、上限 60 秒）
+```
+
+operator は `extra.conf` に `external-follower-dial = 192.0.2.10:12131`、`external-follower-dial-interval-ms = 5000`、`external-follower-cluster-id = <この FlareCluster の UID>` を書く（動的、SIGHUP、pod は作り直されない）。`dial` の host が `peers` に無い spec は CRD と operator が断る（dial の接続も外部 follower として数え、上限・metrics・警報の対象にするため）。止めるときは `dial: []`（行は `external-follower-dial = ` になる）。ブロックごと消すと行が無くなり、flared の reload は dial の 3 つの key を「書かれていなければ dial なし」として扱うので、接続は止まる。
+
+standby の設定（`mode = dial`）:
+
+```ini
+mode = dial                  # dial | pull（既定 pull）
+listen = 0.0.0.0:12131       # IPv4 のみ（* は全て）
+cluster_id = <FlareCluster の UID>   # 必須: 別の cluster の master を断る
+allow_from = 10.0.0.0/8      # 必須: 受け付ける送信元（IPv4 の CIDR。認証ではなく、誤った相手を早く切るため）
+commit_lock_timeout_ms = 30000       # 任意: snapshot の commit を待つ hello の上限
+snapshot_connect_wait_ms = 30000     # 任意: 取り直しで master の snapshot 接続を待つ上限
+[partition 0]
+data_dir = /data/flare-standby/p0
+```
+
+`mode = dial` では `discovery` と partition の `source` は使えない（設定の誤りとして起動を断る）。`listen` `cluster_id` `allow_from` は `mode = dial` の key で、pull では書けない。正しさは identity の検証（epoch・incarnation・master_id・cursor）だけで保証し、接続元では判断しない。
+
+動き:
+- **dial するのは、その時点で active な partition master の flared だけ。** 就任（map の適用）で dial を始め、降格・proxy・down・CR から宛先を消したときに接続と進行中の snapshot を閉じる。
+- 最初の 1 行（hello）: `repl_dial <partition> <cluster_id> <epoch> <incarnation> <master_id>`。standby は自分の設定にない partition・`cluster_id` の違い・`allow_from` の外を閉じる。採用したら `repl_dial_ok <session_gen>` を返す。**partition ごとの有効な制御接続は 1 本**。新しい hello は、同じ master の再接続も後継 master もそれまでの接続に取って代わる。standby が既に離れた identity の hello（降格に気づいていない旧 master の再接続）は採らず、今の接続を追い出さない。
+- **snapshot の束縛:** 取り直しは `repl_snapshot_request <partition> <session_gen> <attempt_id>`（制御接続）で頼み、master が **2 本目の接続**を張って `repl_dial_snapshot <partition> <cluster_id> <epoch> <incarnation> <master_id> <session_gen> <attempt_id>` で始める。standby は、設定・今の session の identity・session_gen・今進行中の attempt が全部一致し、その attempt にまだ接続が付いていないときだけ受け取る（1 attempt に 1 本）。旧 master の遅れた snapshot、新しい hello の後に届いた snapshot、retry で重複した snapshot は受理時に弾かれる。
+- **fencing（session の切替と swap の直列化）:** partition ごとの fencing lock と token `(session_gen, attempt_id)`。hello の採用は lock を取って token を進め、進行中の attempt を無効にする（その 1 箇所だけで行う）。swap は staging（lock なし。受信・検証・identity の確認・最終照合）と commit（lock の下: token の検査 → 未完了の印・ディレクトリの入れ替え・完了印と cursor と identity の synced batch・`STANDBY_STATE`）に分かれる。commit が先に始まっていれば hello の採用は commit の終わりまで待ち（`commit_lock_timeout_ms` を超えたらその接続を閉じる。master が再接続する）、hello が先なら commit は token の検査で何も変えずに抜ける。
+- `STANDBY_STATUS` に `mode=dial last_hello_unix=… connected_from=…` が付く。
+
+metrics（master、dial の宛先だけ）: `flare_node_external_follower_dial_connected{follower}`（採用されている間 1）、`flare_node_external_follower_dial_failures_total{follower}`（採用に至らなかった dial）。それ以外の per-peer の metrics と警報は pull と同じで、`follower` ラベルは dial の宛先。dial が張れないときは要求が来ないので `FlareExternalFollowerNeverContacted` / `NoContact` が覆う。
+
+kind E2E: `wal-standby-dial`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyDial.lean`）。standby の pod は cluster の DNS も headless Service も持たない。テスト用の seam（本番では設定しない）: master の `FLARE_TEST_DIAL_CLOSE_DELAY_FILE`・`FLARE_TEST_DIAL_SNAPSHOT_DELAY_FILE`・`FLARE_TEST_DIAL_SNAPSHOT_DUP`、standby の `FLARE_TEST_STANDBY_COMMIT_BARRIER_FILE`（1 語目が `before_lock` か `in_lock` の間、commit をその点で止める）。
+
 ## 8. 監視と警報
 
 外部 follower の状態は **master の flared が持つ記録だけ**から見る。operator は follower に接続しない。follower 側（EC2 など）の再起動は、その host の service manager（systemd の `Restart=` など）か watchdog の仕事で、警報は人に知らせるだけ。
@@ -203,6 +247,8 @@ master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し�
 | `flare_node_external_follower_snapshots_total` / `_failed_total` / `_refused_total` | counter | snapshot の完了・失敗・断った数 |
 | `flare_node_external_follower_snapshot_bytes_total` / `_seconds_total` | counter | 送った bytes と所要秒の合計 |
 | `flare_node_external_follower_snapshot_last_seconds` | gauge | 最後の snapshot の所要秒 |
+| `flare_node_external_follower_dial_connected` | gauge | reverse dial（§7.2）の宛先だけ。standby が接続を採用している間 1 |
+| `flare_node_external_follower_dial_failures_total` | counter | reverse dial の宛先だけ。採用に至らなかった dial（接続できない・standby が採らない） |
 
 **RPO** は、source（master）の最新の位置から follower の適用済みの位置を引いたもの、つまり `flare_node_external_follower_lag_lsn` そのもの（最後に要求が来た時点の値。無接続の間は `last_contact_age_seconds` だけ古くなるので、両方を見る）。LSN は WAL の通し番号で、byte ではない。
 

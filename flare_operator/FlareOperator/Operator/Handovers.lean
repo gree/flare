@@ -491,6 +491,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   let mut out : Handover.Ledger := {}
   let mut first := true
   let mut routed := false
+  -- partitions (with start) whose ROLLBACK map (V1') was committed and whose
+  -- window-close line is not logged yet: it is logged when every pod confirmed it
+  let mut rbOpen : List (Nat × Nat) := []
   let mut renewedMs ← IO.monoMsNow
   let mut lastTargeted : Nat := 0
   if !(← releaseDueRef.get).isEmpty then runWalPinReleases ns
@@ -568,6 +571,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- with their start: the master-absent window is logged at the publish
     let mut v1Sent : List (Nat × Nat) := []
     let mut v2Sent : List (Nat × Nat) := []
+    let mut vbSent : List (Nat × Nat) := []
     let mut transit := false
     for e in led.entries do
       let st ← stateRef.get
@@ -1012,12 +1016,23 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           sent := true
           if e1.phase == .demoting then v1Sent := v1Sent ++ [(e.partition, e.startedMs)]
           if e1.phase == .promoting then v2Sent := v2Sent ++ [(e.partition, e.startedMs)]
+          -- the rollback map (V1'): a window that V1 opened closes when it is confirmed
+          if e1.v1.isSome && e1.vBack.isNone
+              && (e1.phase == .rollingBack || (e1.phase == .aborted && !e1.noRollback)) then
+            vbSent := vbSent ++ [(e.partition, e.startedMs)]
+            rbOpen := rbOpen.filter (·.1 != e.partition) ++ [(e.partition, e.startedMs)]
           pure (Handover.recordSent e1 v)
         else pure e1
       if e2.phase != loggedPhase then
         let nowMs ← IO.monoMsNow
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {loggedPhase} -> {e2.phase} after {nowMs - loggedPhaseMs} ms (since start {nowMs - e.startedMs} ms)"
       if act == .finish then
+        -- a rollback map not confirmed in its own tick is confirmed now (every pod applied it)
+        if (e.phase == .rollingBack || e.phase == .aborted) && e.vBack.isSome then
+          if let some st0 := rbOpen.lookup e.partition then
+            let t ← IO.monoMsNow
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} master-absent window closes: rollback published and confirmed (since start {t - st0} ms; confirmed after the publish tick)"
+            rbOpen := rbOpen.filter (·.1 != e.partition)
         if e2.phase == .done then
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} done in {now - e.startedMs} ms: {e.successor} is the master; {e.oldMaster} is a proxy"
           -- the new master still holds the WAL pin: released once the
@@ -1062,10 +1077,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         handoverDirtyRef.set true
         IO.eprintln s!"[flare-operator] WARNING: could not persist the handover ledger ({e}); will retry: {out.summary}"
     if sent then
-      -- the master-absent window (E2E NodeOpsSwitch reads these two lines):
+      -- the master-absent window (E2E NodeOpsSwitch reads these lines: E2E/AbsentWindow.lean):
       -- it opens when the demote map V1 starts to be published (it can first
       -- take effect on a pod from here) and closes when the promoting map V2's
-      -- publication has completed and every pod confirmed it
+      -- publication has completed and every pod confirmed it, or when the
+      -- ROLLBACK map (V1') has (here, or at the tick that sees every pod on it)
       let pubStart ← IO.monoMsNow
       for (p, st0) in v1Sent do
         IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
@@ -1074,6 +1090,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       for (p, st0) in v2Sent do
         if confirmed then
           IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
+      for (p, st0) in vbSent do
+        if confirmed then
+          IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
+          rbOpen := rbOpen.filter (·.1 != p)
       -- a promotion published: the partition Service goes to the new master
       -- now, not a pass later (local kind 2026-10-28: per-request clients got
       -- ECONNREFUSED for ~1.3 s after the old master's preStop ended)

@@ -79,3 +79,39 @@ if pgrep -f /usr/lib/flare-standby/flared >/dev/null; then
 	fail "a flared process is left after removal"
 fi
 echo DEB_UPGRADE_OK
+
+# A failing systemctl is reported, not hidden, and does not fail the install
+# or the removal. A shim in place of /usr/bin/systemctl (the maintainer
+# scripts do not see /usr/local/sbin) fails try-restart and stop of this
+# package's units; everything else goes to the real systemctl.
+apt-get install -y -qq /pkg/flare-standby_0.0.0~test1_amd64.deb >/dev/null
+systemctl start flare-standby.service
+sleep 2
+systemctl is-active --quiet flare-standby.service || fail "flare-standby.service is not active after start (warn test)"
+w1=$(pid_of flare-standby.service)
+mv /usr/bin/systemctl /usr/bin/systemctl.real
+cat > /usr/bin/systemctl <<'SHIM'
+#!/bin/sh
+case "$1" in
+try-restart|stop)
+	case "${2:-}" in flare-standby*) exit 5 ;; esac ;;
+esac
+exec /usr/bin/systemctl.real "$@"
+SHIM
+chmod 0755 /usr/bin/systemctl
+
+out=$(apt-get install -y -qq /pkg/flare-standby_0.0.0~test2_amd64.deb 2>&1) \
+	|| fail "the upgrade failed when try-restart failed: $out"
+echo "$out" | grep -q 'flare-standby: warning: systemctl try-restart flare-standby.service failed (exit 5)' \
+	|| fail "no warning for the failed try-restart: $out"
+dpkg -s flare-standby | grep -q '^Version: 0.0.0~test2$' || fail "the upgrade did not install test2 (warn test)"
+[ "$(pid_of flare-standby.service)" = "$w1" ] || fail "flare-standby.service was restarted although try-restart failed"
+
+out=$(apt-get remove -y -qq flare-standby 2>&1) || fail "the removal failed when stop failed: $out"
+echo "$out" | grep -q 'flare-standby: warning: systemctl stop flare-standby.service failed (exit 5)' \
+	|| fail "no warning for the failed stop: $out"
+dpkg -s flare-standby 2>/dev/null | grep -q '^Status: install ok installed' && fail "the package is still installed (warn test)"
+
+mv -f /usr/bin/systemctl.real /usr/bin/systemctl
+systemctl stop flare-standby.service || true
+echo DEB_WARN_OK

@@ -501,6 +501,10 @@ def results : List (String × Bool) := Id.run do
                 && ok? { ent with phase := .promoting } 5 && !ok? { ent with phase := .preparing } 5
                 && !ok? { ent with phase := .rollingBack, hid := "x" } 3 && ok? { ent with phase := .rollingBack } 4
                 && (match HandoverDrive.casAllowed {} ent 1 with | .ok _ => true | .error _ => false))]
+  r := r ++ [("drive: a lease reading stands in for the next CAS of the tick only within 1.5 s and ages by the time since (rounded up); older, it is read again",
+              HandoverDrive.leaseAgeNow 1000 1000 3 == some 3 && HandoverDrive.leaseAgeNow 1000 1001 3 == some 4
+                && HandoverDrive.leaseAgeNow 1000 2499 3 == some 5 && HandoverDrive.leaseAgeNow 1000 2500 3 == none
+                && HandoverDrive.leaseAgeNow 1000 9000 0 == none)]
   -- review of 0cf92ba (P1): a stale leader's delayed CAS of an older attempt
   -- must not overwrite a newer attempt; a new attempt starts only after the
   -- stored one is over

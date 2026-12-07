@@ -146,6 +146,19 @@ def podCmdOf (key ns cmd : String) : IO (Option String) := do
   | .ok out => pure (if statsReplyComplete out then some out else none)
   | .error _ => pure none
 
+/-- Runs `f` on every element at once (one task each) and returns the results
+    in the order of `xs`; the exec calls of different pods do not depend on
+    each other. -/
+def parMap {α β : Type} (xs : List α) (f : α → IO β) : IO (List β) :=
+  Parallel.parMapIO xs f
+
+/-- `act`, with the ms it took logged as one step of the handover tick. -/
+def stepTimed {α : Type} (tag label : String) (act : IO α) : IO α := do
+  let t0 ← IO.monoMsNow
+  let r ← act
+  IO.eprintln s!"[flare-operator] {tag} step {label}: {(← IO.monoMsNow) - t0} ms"
+  pure r
+
 /-- The pod UID, boot id and copy id of `key` as read now (`uid|boot|copy`,
     the entry's binding strings); none when the pod or any part is missing. -/
 def contBinding (pods : List Bridge.PodInfo) (k : String) (out : Option String) : Option String :=
@@ -228,14 +241,18 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     | some (_, part) => part.slaves.filter (· != e.successor)
     | none => []
   let keys := e.successor :: slaves
-  let oBefore ← podCmdOf e.oldMaster ns "stats"
-  let mut start : List (String × Option String) := []
-  for k in keys do
-    start := start ++ [(k, contBinding pods k (← podCmdOf k ns "stats"))]
-  let mut replies : List (String × Option String) := []
-  for k in keys do
-    replies := replies ++ [(k, ← podCmdOf k ns "stats")]
-  let oAfter ← podCmdOf e.oldMaster ns "stats"
+  -- the old master's first reading and every replica's reading at the start
+  -- do not depend on each other (one round); the replicas' barrier readings
+  -- follow them, then the old master's second reading
+  let (oBefore, start) ← stepTimed tag "reads: old master + replicas (start binding)" do
+    let rs ← parMap (none :: keys.map some) fun
+      | none => do pure (none, ← podCmdOf e.oldMaster ns "stats")
+      | some k => do pure (some k, ← podCmdOf k ns "stats")
+    let ob := ((rs.find? (·.1.isNone)).map (·.2)).getD none
+    pure (ob, rs.filterMap fun (k, o) => k.map fun k => (k, contBinding pods k o))
+  let replies ← stepTimed tag "reads: replicas (barrier)" do
+    parMap keys fun k => do pure (k, ← podCmdOf k ns "stats")
+  let oAfter ← stepTimed tag "read: old master (after the barrier)" (podCmdOf e.oldMaster ns "stats")
   let readyKeys := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
   let mut obsList : List HistoryContinuation.ReplicaObs := []
   for (k, out) in replies do
@@ -310,7 +327,7 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
   let cmd := match HandoverDrive.promotePrepareCmdFenced hid e.partition e.successor deadline fence leaderEpoch with
     | some c => c
     | none => HandoverDrive.promotePrepareCmd hid e.partition e.successor deadline
-  let prOpt ← podCmdOf e.successor ns cmd
+  let prOpt ← stepTimed tag "promote_prepare on the successor" (podCmdOf e.successor ns cmd)
   let some pr := prOpt
     | IO.eprintln s!"[flare-operator] {tag}: the successor's promote_prepare reply was unreadable; asked again" *> pure none
   let some (toEpoch, seq, masterId) := HandoverDrive.parsePromote pr
@@ -318,27 +335,33 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
   -- the old master must not have moved since the fence (a prepare that
   -- carried evidence is thrown away; the replicas rebuild as before)
   if fence.isSome then
-    let oAfter2 ← podCmdOf e.oldMaster ns "stats"
+    let oAfter2 ← stepTimed tag "read: old master (after the successor's prepare)" (podCmdOf e.oldMaster ns "stats")
     if HandoverDrive.fenceStable fence (fenceOf oAfter2) == none then
       return (← fallback "the old master moved after the successor's prepare (L, boot or identity changed)" [e.successor])
-  let mut prepared : List (String × String) := []
-  for k in ok do
-    let some ob := obsList.find? (·.key == k) | continue
-    let out := (replies.lookup k).getD none
-    match ob.bindingNow, ob.epoch, out.bind (statStr · "rocksdb_incarnation") with
-    | some b, some fromEp, some inc =>
-      if !(HandoverDrive.safeArg k && HandoverDrive.safeArg fromEp && HandoverDrive.safeArg toEpoch
-            && HandoverDrive.safeArg masterId && HandoverDrive.safeArg inc) then
-        IO.eprintln s!"[flare-operator] {tag}: {k} is not prepared (an identifier is not safe to send); it rebuilds"
-      else
-        let reply ← podCmdOf k ns (HandoverDrive.prepareCmd hid e.partition e.successor fromEp toEpoch seq masterId deadline inc)
-        if HandoverDrive.resultOk (reply.bind HandoverDrive.historyResult) then
-          prepared := prepared ++ [(k, b)]
+  -- the eligible replicas' prepare requests go out at once (each is its own
+  -- pod; a failed one is discarded on that pod only, as before)
+  let sent ← stepTimed tag s!"prepare on {ok.length} replica(s)" do
+    parMap ok fun k => do
+      let some ob := obsList.find? (·.key == k) | pure (none : Option (String × String))
+      let out := (replies.lookup k).getD none
+      match ob.bindingNow, ob.epoch, out.bind (statStr · "rocksdb_incarnation") with
+      | some b, some fromEp, some inc =>
+        if !(HandoverDrive.safeArg k && HandoverDrive.safeArg fromEp && HandoverDrive.safeArg toEpoch
+              && HandoverDrive.safeArg masterId && HandoverDrive.safeArg inc) then
+          IO.eprintln s!"[flare-operator] {tag}: {k} is not prepared (an identifier is not safe to send); it rebuilds"
+          pure none
         else
-          IO.eprintln s!"[flare-operator] {tag}: {k} did not prepare ({((reply.bind HandoverDrive.historyResult)).getD "unreadable"}); it rebuilds"
-          let _ ← podCmdOf k ns (HandoverDrive.discardCmd hid)
-    | _, _, _ =>
-      IO.eprintln s!"[flare-operator] {tag}: {k} is not prepared (binding, epoch or incarnation unreadable); it rebuilds"
+          let reply ← podCmdOf k ns (HandoverDrive.prepareCmd hid e.partition e.successor fromEp toEpoch seq masterId deadline inc)
+          if HandoverDrive.resultOk (reply.bind HandoverDrive.historyResult) then
+            pure (some (k, b))
+          else
+            IO.eprintln s!"[flare-operator] {tag}: {k} did not prepare ({((reply.bind HandoverDrive.historyResult)).getD "unreadable"}); it rebuilds"
+            let _ ← podCmdOf k ns (HandoverDrive.discardCmd hid)
+            pure none
+      | _, _, _ =>
+        IO.eprintln s!"[flare-operator] {tag}: {k} is not prepared (binding, epoch or incarnation unreadable); it rebuilds"
+        pure none
+  let prepared : List (String × String) := sent.filterMap id
   if prepared.isEmpty then
     return (← fallback "no replica could be prepared" [e.successor])
   IO.eprintln s!"[flare-operator] {tag}: prepared {e.successor} (E'={toEpoch}, S={seq}, master_id={masterId}) and {prepared.map (·.1)} (L={lAfter.getD 0}, deadline {deadline})"
@@ -479,11 +502,24 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   -- failure, refusal or unknown outcome = false = nothing is sent this tick;
   -- the next tick reads the status again (the CAS is idempotent).
   let epochRef ← IO.mkRef (0 : Nat)
+  let leaseSeenRef ← IO.mkRef (none : Option (Nat × Bridge.LeaseInfo))
   let casSave : Handover.Ledger → Handover.Entry → IO Bool := fun l x => do
     let no := fun (why : String) => do
       IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: {why}; the {x.phase} step is NOT taken this tick"
       pure false
-    match ← Bridge.getLease leaseName ns with
+    -- the lease as the previous write of this tick confirmed it, less than
+    -- 1.5 s ago, stands in for a fresh read (the time since is taken off the
+    -- time left; the read after this write still confirms the holder)
+    let t0 ← IO.monoMsNow
+    let seen ← leaseSeenRef.get
+    let l1r ← match seen with
+      | some (at_, li) =>
+        match HandoverDrive.leaseAgeNow at_ t0 li.ageSeconds with
+        | some age => pure (Except.ok { li with ageSeconds := age })
+        | none => Bridge.getLease leaseName ns
+      | none => Bridge.getLease leaseName ns
+    leaseSeenRef.set none
+    match l1r with
     | .error err => no s!"the lease could not be read ({err})"
     | .ok l1 =>
       let rem : Int := (l1.leaseDurationSeconds : Int) - l1.ageSeconds
@@ -502,6 +538,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               if HandoverDrive.leaseKept identity l2.holderIdentity l2.expired ep l2.transitions
                   ((l2.leaseDurationSeconds : Int) - l2.ageSeconds) then
                 epochRef.set ep
+                leaseSeenRef.set (some (← IO.monoMsNow, l2))
                 handoverDirtyRef.set false
                 pure true
               else no "the lease or the leader epoch changed while the status was written"
@@ -727,7 +764,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- that asks for it (its version is recorded afterwards; a restart in
       -- between finds the phase with no version and sends the map again).
       -- Not saved = nothing committed this tick: the entry stays as it was.
-      let durable := fun (x : Handover.Entry) => do
+      let durable := fun (x : Handover.Entry) => stepTimed s!"HANDOVER p{x.partition}" s!"status write ({x.phase}{if x.v2.isSome then ", V2 recorded" else ""})" do
         let l : Handover.Ledger := { entries := out.entries ++ [x] ++ (led.entries.filter fun y =>
           y.partition != x.partition && !(out.entries.any (·.partition == y.partition))) }
         if HandoverDrive.guarded contOn x then casSave l x else
@@ -754,7 +791,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           e1 := e
           act := .none
         else
-          match ← continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew leaseName identity with
+          match ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew leaseName identity with
           | some e' =>
             e1 := e'
             -- prepared: V2 is committed and sent to the prepared replicas
@@ -775,9 +812,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- (CAS) before it is sent to the replicas not yet confirmed committed
       if act == .sendTargeted then
         let hid := e1.hid
-        let mut nowB : List (String × Option String) := []
-        for (k, _) in e1.prepared do
-          nowB := nowB ++ [(k, contBinding pods k (← podCmdOf k ns "stats"))]
+        let nowB : List (String × Option String) ← stepTimed s!"HANDOVER p{e.partition}" "read: prepared replicas' binding" do
+          parMap e1.prepared fun (k, _) => do pure (k, contBinding pods k (← podCmdOf k ns "stats"))
         let (eDrop, dropped) := HandoverDrive.dropChanged e1 nowB
         let mut proceed := true
         if !dropped.isEmpty then
@@ -805,7 +841,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             else
               let before ← stateRef.get
               handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
-              let ok ← commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
+              let ok ← stepTimed s!"HANDOVER p{e.partition}" "V2 promotion commit (gates)" <|
+                commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
               let after ← stateRef.get
               let promoted := (after.lookupNode e1.successor).any (·.role == FlareRole.Master)
                 && after.nodeMapVersion != before.nodeMapVersion
@@ -833,12 +870,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             -- fresh read shows it committed
             if !targets.isEmpty && e1.v2.isSome && contOn && (justCommitted || now >= lastTargeted + 1000) then
               if let some v2 := e1.v2 then
+                -- the arm requests go to the replicas at once; the fresh reading
+                -- after a refused one follows on that replica's own task
+                let armed ← stepTimed s!"HANDOVER p{e.partition}" s!"arm on {targets.length} prepared replica(s)" do
+                  parMap targets fun k => do
+                    let r ← podCmdOf k ns (HandoverDrive.armCmd hid v2)
+                    let res := r.bind HandoverDrive.historyResult
+                    if HandoverDrive.armOk res then pure (k, res, (none : Option HandoverDrive.Reading))
+                    else pure (k, res, some (← contReading pods k ns))
                 let mut failed : List String := []
-                for k in targets do
-                  let r ← podCmdOf k ns (HandoverDrive.armCmd hid v2)
-                  let res := r.bind HandoverDrive.historyResult
-                  if !HandoverDrive.armOk res then
-                    let rd ← contReading pods k ns
+                for (k, res, rd?) in armed do
+                  if let some rd := rd? then
                     match e1.prepared.lookup k with
                     | some b =>
                       if rd.committed e1 b v2 then
@@ -864,7 +906,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             if !targets.isEmpty && e1.v2.isSome && (justCommitted || now >= lastTargeted + 1000) then
               if (← durable e1) then
                 lastTargeted := now
-                let okSend ← publishTo "handover (prepared replicas)" targets
+                let okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo "handover (prepared replicas)" targets
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 sent to the prepared replicas {targets}: reply-confirmed={okSend}"
                 -- the replicas' commit is read at a short interval right here
                 -- (same predicate as the tick's reading), not a tick later: a
@@ -875,9 +917,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 while !pending.isEmpty && polls < 12 && (← IO.monoMsNow) < pollStart + 2500 do
                   if polls > 0 then IO.sleep 150
                   polls := polls + 1
-                  let mut rs : List (String × HandoverDrive.Reading) := []
-                  for k in pending do
-                    rs := rs ++ [(k, ← contReading pods k ns)]
+                  let rs ← parMap pending fun k => do pure (k, ← contReading pods k ns)
                   e1 := HandoverDrive.confirmCommitted e1 rs
                   pending := pending.filter fun k => !e1.committed.contains k
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: prepared replicas read after the send ({polls} reading(s), {(← IO.monoMsNow) - pollStart} ms): committed {e1.committed}"
@@ -896,7 +936,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
         handoverContinuedHistoryRef.set (if !e1.fencedOut.isEmpty && !e1.contMasterId.isEmpty && !e1.toEpoch.isEmpty
           then [(e1.successor, e1.contMasterId, e1.toEpoch)] else [])
-        let ok ← commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
+        let ok ← stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
+          commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
         let after ← stateRef.get
         let promoted := (after.lookupNode e1.successor).any (·.role == FlareRole.Master)
           && after.nodeMapVersion != before.nodeMapVersion
@@ -949,7 +990,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if contFull then
         if let some v2 := e1.v2 then
           let sendV := match fixedV with | some v => v | none => liveV + 1
-          let r ← podCmdOf e1.successor ns (HandoverDrive.armCmd e1.hid sendV)
+          let r ← stepTimed s!"HANDOVER p{e.partition}" "arm on the successor" <| podCmdOf e1.successor ns (HandoverDrive.armCmd e1.hid sendV)
           let res := r.bind HandoverDrive.historyResult
           if HandoverDrive.armOk res then
             IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: successor {e1.successor} armed for v{sendV} (V2 = v{v2}; {res.getD ""})"

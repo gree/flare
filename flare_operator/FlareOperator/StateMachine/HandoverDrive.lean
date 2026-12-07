@@ -38,6 +38,17 @@ def casBound (remaining : Int) : Option Nat :=
 def leaseKept (identity holder : String) (expired : Bool) (epoch1 epoch2 : Nat) (remaining2 : Int) : Bool :=
   holder == identity && !expired && epoch1 == epoch2 && remaining2 > 0
 
+/-- How long a lease reading taken at `seenMs` may stand in for a fresh one
+    before the next CAS of the same tick. -/
+def leaseReuseMs : Nat := 1500
+
+/-- The lease's age (s) at `nowMs`, from the reading the previous write of
+    this tick confirmed (`ageSec` at `seenMs`): the time since is added,
+    rounded up, so the time left is never overstated. `none` = too old, the
+    lease is read again. -/
+def leaseAgeNow (seenMs nowMs ageSec : Nat) : Option Nat :=
+  if nowMs < seenMs + leaseReuseMs then some (ageSec + (nowMs - seenMs + 999) / 1000) else none
+
 /-- An entry whose phase (or whose continuation fields) the leader must write
     with the CAS before it sends. With the continuation off nothing is
     guarded: the plain write of the one-map handover is unchanged. -/

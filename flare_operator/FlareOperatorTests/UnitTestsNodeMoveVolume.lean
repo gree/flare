@@ -1,6 +1,7 @@
 /-
-  UnitTestsNodeMoveVolume.lean — checks of the volume policy of the cordon
-  move (StateMachine/NodeMove.lean: `assess`, keep / reseed / hold in `next`,
+  UnitTestsNodeMoveVolume.lean — checks of the volume plan of the cordon move
+  (StateMachine/NodeMove.lean: `assess`, `planMove` — keep / reseed / blocked
+  from the nodes, the pod and its claims —, `next`, the keep → reseed switch,
   the reseed steps S0..S6 of `step`). Called from UnitTests.run.
 -/
 import FlareOperator.StateMachine.NodeMove
@@ -11,7 +12,7 @@ open FlareOperator.K8s
 open FlareOperator.NodeMove
 
 private def cfg : Config := {}
-private def rcfg : Config := { volumePolicy := .reseed, reseedProvisioners := ["example.csi/disk"] }
+private def rcfg : Config := {}
 
 private def pod (uid : String) (role : FlareRole) (serving : Bool := true) : CurPod :=
   { uid, terminating := false, ready := true, serving, role := some role, active := true, synced := true }
@@ -30,8 +31,7 @@ private def rphaseOf (p : Move × Action) : Option RPhase := p.1.rs.map (·.phas
 private def pvi (name : String := "pv-old") : PvInfo :=
   { name, uid := "pu1", reclaim := "Delete", provisionedBy := "example.csi/disk" }
 private def vr (pv : PvInfo := pvi) : VolRead :=
-  { claim := "data-c-nodes-0", uid := "cu1", scName := "fast", volumeName := pv.name, pv := .ok pv, sc := .ok "example.csi/disk" }
-private def allow : List String := ["example.csi/disk"]
+  { claim := "data-c-nodes-0", uid := "cu1", scName := "fast", volumeName := pv.name, pv := .ok pv, sc := .ok { provisioner := "example.csi/disk" } }
 
 private def whyOf (a : Assessment) : String := a.reseedWhy.getD ""
 private def has (a : Assessment) (needle : String) : Bool := ((whyOf a).splitOn needle).length > 1
@@ -56,88 +56,236 @@ private def ro (copies : Option Nat := some 2) (claim : Option (Option ClaimView
 private def robs (now : Nat) (cur : Option CurPod) (r : ReseedObs) : Obs := { obs now cur with rs := r }
 
 private def oldPod : CurPod := pod "u1" .Proxy false
+private def retained : ReseedObs := ro (pv := some (some (pview (reclaim := "Retain"))))
+private def oldTermObs : ReseedObs := ro (claim := some (some (cview (term := true))))
 private def held (p : Move × Action) : Bool := p.1.held && p.2 == .none
+
+-- ── nodes, pods, plans ─────────────────────────────────────────────────
+private def GiB : Nat := 1073741824
+private def zk : String := "topology.example/zone"
+private def nd (name zone : String) (cpu : Nat := 4000) (mem : Nat := 8 * GiB) : NodeFact :=
+  { name, labels := [(zk, zone), ("kubernetes.io/hostname", name)], cpuM := cpu, memB := mem }
+private def mpod : PodFact :=
+  { name := "c-nodes-0", «namespace» := "ns", node := "w1", cpuM := 500, memB := GiB, labels := [("app", "flare")] }
+private def zoneAff (z : String) : List (List Req) := [[{ key := zk, op := "In", values := [z] }]]
+private def zpv (z : String) : PvInfo := { pvi with hasAffinity := true, affinity := zoneAff z }
+private def hostpv : PvInfo :=
+  { pvi with localOrHost := true, hasAffinity := true,
+             affinity := [[{ key := "kubernetes.io/hostname", op := "In", values := ["w1"] }]] }
+private def cordonedNd (name zone : String) : NodeFact := { nd name zone with unschedulable := true }
+private def plan (nodes : List NodeFact) (vs : List VolRead) (pod : PodFact := mpod) (placed : List PodFact := []) : MovePlan :=
+  planMove nodes pod placed (.ok vs)
+private def keepNodes (p : MovePlan) : List String := match p.choice with | .keep ns => ns | _ => []
+private def isKeep (p : MovePlan) : Bool := match p.choice with | .keep _ => true | _ => false
+private def isReseed (p : MovePlan) : Bool := match p.choice with | .reseed _ _ => true | _ => false
+private def blockedWhy (p : MovePlan) : String := match p.choice with | .blocked w => w | _ => ""
+private def mentions (s needle : String) : Bool := (s.splitOn needle).length > 1
+
+private def unp : CurPod := { pod "u2" .Proxy false with ready := false, active := false, synced := false, unschedulable := true }
+private def kmv : Move :=
+  { id := "mv1-u1", node := "w1", pod := "c-nodes-0", podUid := "u1", key := "k0", role := "slave", partition := 0,
+    phase := .resyncing, startedMs := 0, phaseMs := 0, volume := "keep", alt := some rsv }
 
 def results : List (String × Bool) := Id.run do
   let mut r : List (String × Bool) := []
-  -- ── assess: the five conditions ────────────────────────────────────
-  let good := assess allow [vr]
-  r := r ++ [("volume: a dynamically provisioned Delete claim of an allowlisted provisioner may be reseeded (plan records uids and policy)",
+  -- ── assess: the reseed conditions (no allowlist) ───────────────────
+  let good := assess [vr]
+  r := r ++ [("volume: a dynamically provisioned Delete claim may be reseeded (plan records uids and policy), whatever the provisioner",
               match good.plan with
               | some p => p.claim == "data-c-nodes-0" && p.claimUid == "cu1" && p.pv == "pv-old" && p.pvUid == "pu1" && p.origPolicy == "Delete"
               | none => false)]
   r := r ++ [("volume: no storageClassName -> not reseeded",
-              (assess allow [{ vr with scName := "" }]).plan.isNone && has (assess allow [{ vr with scName := "" }]) "no storageClassName")]
+              (assess [{ vr with scName := "" }]).plan.isNone && has (assess [{ vr with scName := "" }]) "no storageClassName")]
   r := r ++ [("volume: a StorageClass that cannot be read (RBAC denied / missing) -> not reseeded, the reason says so",
-              let a := assess allow [{ vr with sc := .error "forbidden" }]
+              let a := assess [{ vr with sc := .error "forbidden" }]
               a.plan.isNone && has a "could not be read")]
   r := r ++ [("volume: kubernetes.io/no-provisioner (static local volume) -> not reseeded",
-              let a := assess ["kubernetes.io/no-provisioner"] [{ vr with sc := .ok "kubernetes.io/no-provisioner" }]
+              let a := assess [{ vr with sc := .ok { provisioner := "kubernetes.io/no-provisioner" } }]
               a.plan.isNone && has a "no-provisioner")]
   r := r ++ [("volume: a PV not provisioned by the class's provisioner -> not reseeded",
-              (assess allow [vr { pvi with provisionedBy := "" }]).plan.isNone
-              && (assess allow [vr { pvi with provisionedBy := "other.csi/x" }]).plan.isNone)]
+              (assess [vr { pvi with provisionedBy := "" }]).plan.isNone
+              && (assess [vr { pvi with provisionedBy := "other.csi/x" }]).plan.isNone)]
   r := r ++ [("volume: reclaimPolicy Retain -> not reseeded",
-              let a := assess allow [vr { pvi with reclaim := "Retain" }]
+              let a := assess [vr { pvi with reclaim := "Retain" }]
               a.plan.isNone && has a "not Delete")]
-  r := r ++ [("volume: a provisioner that is not in nodeReplacement.reseedProvisioners (empty by default) -> not reseeded",
-              (assess [] [vr]).plan.isNone && has (assess [] [vr]) "reseedProvisioners"
-              && (assess ["another.csi/x"] [vr]).plan.isNone)]
   r := r ++ [("volume: an unreadable PV, an unbound claim or two claims -> not reseeded",
-              (assess allow [{ vr with pv := .error "forbidden" }]).plan.isNone
-              && (assess allow [{ vr with volumeName := "" }]).plan.isNone
-              && (assess allow [vr, vr]).plan.isNone)]
-  r := r ++ [("volume: a pod with no claim (tmpfs) has nothing to reseed and is not blocked by reseed",
-              let a := assess allow []
-              !a.hasClaim && a.plan.isNone && a.reseedWhy.isNone && a.pinned.isNone && a.nodeBound.isNone)]
-  -- pins: hold's rc80 rule, keep's warning
-  let zone := { pvi with anyAffinity := true }
-  r := r ++ [("volume: a zone-only nodeAffinity pins for hold (rc80) but is no node-bound warning for keep",
-              (assess allow [vr zone]).pinned.isSome && (assess allow [vr zone]).nodeBound.isNone)]
-  r := r ++ [("volume: a hostname affinity, a local or a hostPath volume is node-bound (keep warns)",
-              (assess allow [vr { pvi with anyAffinity := true, hostnameAffinity := true }]).nodeBound.isSome
-              && (assess allow [vr { pvi with localOrHost := true }]).nodeBound.isSome)]
-  r := r ++ [("volume: an unreadable volume pins for hold (never taken for movable)",
-              (assess allow [{ vr with pv := .error "x" }]).pinned.isSome)]
-  r := r ++ [("volume: the PV JSON is read (annotation, reclaim policy, hostname and zone affinity, local)",
+              (assess [{ vr with pv := .error "forbidden" }]).plan.isNone
+              && (assess [{ vr with volumeName := "" }]).plan.isNone
+              && (assess [vr, vr]).plan.isNone)]
+  r := r ++ [("volume: a pod with no claim (tmpfs) has nothing to reseed",
+              let a := assess []
+              !a.hasClaim && a.plan.isNone && a.reseedWhy.isNone)]
+  r := r ++ [("volume: the PV JSON is read (annotation, reclaim policy, zone affinity terms, hostname affinity, local)",
               let j := (Lean.Json.parse "{\"metadata\":{\"name\":\"p\",\"uid\":\"u\",\"annotations\":{\"pv.kubernetes.io/provisioned-by\":\"example.csi/disk\"}},\"spec\":{\"persistentVolumeReclaimPolicy\":\"Delete\",\"nodeAffinity\":{\"required\":{\"nodeSelectorTerms\":[{\"matchExpressions\":[{\"key\":\"topology.example/zone\",\"operator\":\"In\",\"values\":[\"a\"]}]}]}}}}").toOption.getD Lean.Json.null
               let p := PvInfo.ofJson j
-              let h := (Lean.Json.parse "{\"spec\":{\"nodeAffinity\":{\"required\":{\"nodeSelectorTerms\":[{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"In\",\"values\":[\"n1\"]}]}]}},\"local\":{\"path\":\"/x\"}}}").toOption.getD Lean.Json.null
+              let h := (Lean.Json.parse "{\"spec\":{\"nodeAffinity\":{\"required\":{\"nodeSelectorTerms\":[{\"matchFields\":[{\"key\":\"metadata.name\",\"operator\":\"In\",\"values\":[\"n1\"]}]}]}},\"local\":{\"path\":\"/x\"}}}").toOption.getD Lean.Json.null
+              let hp := PvInfo.ofJson h
               p.name == "p" && p.uid == "u" && p.provisionedBy == "example.csi/disk" && p.reclaim == "Delete"
-                && p.anyAffinity && !p.hostnameAffinity && !p.localOrHost
-                && (PvInfo.ofJson h).hostnameAffinity && (PvInfo.ofJson h).localOrHost)]
-  -- ── next: keep / hold / reseed ─────────────────────────────────────
+                && p.hasAffinity && !p.localOrHost && p.affinity == zoneAff "a"
+                && hp.localOrHost && hp.hasAffinity && termsHold hp.affinity [] "n1" && !termsHold hp.affinity [] "n2")]
+  r := r ++ [("volume: the StorageClass JSON is read (provisioner, allowedTopologies)",
+              let j := (Lean.Json.parse "{\"provisioner\":\"example.csi/disk\",\"allowedTopologies\":[{\"matchLabelExpressions\":[{\"key\":\"topology.example/zone\",\"values\":[\"a\",\"b\"]}]}]}").toOption.getD Lean.Json.null
+              let sc := ScInfo.ofJson j
+              sc.provisioner == "example.csi/disk" && sc.allowedTopologies == [[{ key := zk, op := "In", values := ["a", "b"] }]])]
+  -- ── quantities, node and pod JSON ──────────────────────────────────
+  r := r ++ [("plan: quantities (cpu 100m / 2 / 1.5, memory 128Mi / 1Gi / 1G / 512, rounded up; an exponent is not understood)",
+              parseQty "100m" 1000 == some 100 && parseQty "2" 1000 == some 2000 && parseQty "1.5" 1000 == some 1500
+              && parseQty "128Mi" 1 == some (128 * 1048576) && parseQty "1Gi" 1 == some GiB && parseQty "1G" 1 == some 1000000000
+              && parseQty "512" 1 == some 512 && parseQty "1e3" 1 == none && parseQty "" 1 == none && parseQty "x" 1 == none)]
+  r := r ++ [("plan: a node's JSON (Ready, unschedulable, taints, labels, allocatable) is read",
+              let j := (Lean.Json.parse "{\"metadata\":{\"name\":\"w2\",\"labels\":{\"topology.example/zone\":\"b\"}},\"spec\":{\"unschedulable\":true,\"taints\":[{\"key\":\"dedicated\",\"value\":\"x\",\"effect\":\"NoSchedule\"}]},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}],\"allocatable\":{\"cpu\":\"3920m\",\"memory\":\"8Gi\",\"pods\":\"50\"}}}").toOption.getD Lean.Json.null
+              let n := NodeFact.ofJson j
+              n.name == "w2" && n.ready && n.unschedulable && n.taints == [{ key := "dedicated", value := "x", effect := "NoSchedule" }]
+                && n.labels == [(zk, "b")] && n.cpuM == 3920 && n.memB == 8 * GiB && n.pods == 50)]
+  r := r ++ [("plan: a pod's JSON (requests, init max, tolerations, nodeSelector, required node/pod anti affinity) is read",
+              let j := (Lean.Json.parse "{\"metadata\":{\"name\":\"p\",\"namespace\":\"ns\",\"labels\":{\"app\":\"flare\"}},\"spec\":{\"nodeName\":\"w1\",\"containers\":[{\"resources\":{\"requests\":{\"cpu\":\"250m\",\"memory\":\"1Gi\"}}},{\"resources\":{\"requests\":{\"cpu\":\"250m\"}}}],\"initContainers\":[{\"resources\":{\"requests\":{\"cpu\":\"2\"}}}],\"tolerations\":[{\"operator\":\"Exists\"}],\"nodeSelector\":{\"disk\":\"ssd\"},\"affinity\":{\"nodeAffinity\":{\"requiredDuringSchedulingIgnoredDuringExecution\":{\"nodeSelectorTerms\":[{\"matchExpressions\":[{\"key\":\"k\",\"operator\":\"Exists\"}]}]}},\"podAntiAffinity\":{\"requiredDuringSchedulingIgnoredDuringExecution\":[{\"labelSelector\":{\"matchLabels\":{\"app\":\"flare\"}},\"topologyKey\":\"kubernetes.io/hostname\"}]}}},\"status\":{\"phase\":\"Running\"}}").toOption.getD Lean.Json.null
+              let p := PodFact.ofJson j
+              p.name == "p" && p.«namespace» == "ns" && p.node == "w1" && p.cpuM == 2000 && p.memB == GiB && !p.done
+                && p.tolerations.length == 1 && p.nodeSelector == [("disk", "ssd")] && p.affinity.length == 1
+                && p.anti == [{ selector := some [{ key := "app", op := "In", values := ["flare"] }], topologyKey := "kubernetes.io/hostname" }])]
+  -- ── the plan: keep, reseed, nothing ────────────────────────────────
+  let nodesAB := [cordonedNd "w1" "a", nd "w2" "b"]
+  r := r ++ [("plan: a zone volume (zone a) and the only other node in zone b -> keep has no node; a dynamic Delete volume reseeds there",
+              let p := plan nodesAB [vr (zpv "a")]
+              isReseed p && p.choice.nodes == ["w2"])]
+  r := r ++ [("plan: zone volume, no free node in its zone and the volume cannot be reseeded (Retain) -> blocked, NOTHING chosen, both reasons given",
+              let p := plan nodesAB [vr { zpv "a" with reclaim := "Retain" }]
+              let w := blockedWhy p
+              !isKeep p && !isReseed p && mentions w "keep:" && mentions w "reseed: not possible" && mentions w "cordoned" && mentions w "nodeAffinity")]
+  r := r ++ [("plan: a node in the volume's zone appears -> keep (the plan is made again every pass)",
+              let p := plan (nodesAB ++ [nd "w3" "a"]) [vr (zpv "a")]
+              isKeep p && keepNodes p == ["w3"] && p.alt.isSome)]
+  r := r ++ [("plan: keep wins over reseed when both are possible (the data is reused); the reseed stays as the fallback",
+              let p := plan [cordonedNd "w1" "a", nd "w3" "a", nd "w2" "b"] [vr (zpv "a")]
+              isKeep p && keepNodes p == ["w3"] && p.alt.isSome && p.reseedNodes.length == 3 - 1)]
+  r := r ++ [("plan: a static local volume (node-bound, no-provisioner) -> blocked, not deleted, even with free nodes elsewhere",
+              let p := plan [cordonedNd "w1" "a", nd "w2" "a"]
+                [{ vr hostpv with sc := .ok { provisioner := "kubernetes.io/no-provisioner" } }]
+              !isKeep p && !isReseed p && mentions (blockedWhy p) "node-local")]
+  r := r ++ [("plan: a volume with no nodeAffinity (network storage) -> keep on any node that can run the pod",
+              let p := plan [cordonedNd "w1" "a", nd "w2" "b", nd "w3" "a"] [vr pvi]
+              isKeep p && keepNodes p == ["w2", "w3"])]
+  r := r ++ [("plan: no claim (tmpfs / emptyDir) -> as before; unreadable volumes -> blocked, never taken for no claim",
+              (match (plan nodesAB []).choice with | .noVolume => true | _ => false)
+              && (match (planMove nodesAB mpod [] (.error "forbidden")).choice with | .blocked _ => true | _ => false))]
+  r := r ++ [("plan: an unreadable PV or an unbound claim -> not keep; the reseed conditions decide",
+              !isKeep (plan [nd "w2" "a"] [{ vr pvi with pv := .error "x" }])
+              && !isKeep (plan [nd "w2" "a"] [{ vr pvi with volumeName := "" }]))]
+  r := r ++ [("plan: reseed nodes follow the StorageClass's allowedTopologies",
+              let sc := { provisioner := "example.csi/disk", allowedTopologies := zoneAff "c" : ScInfo }
+              let ns := [cordonedNd "w1" "a", nd "w2" "b", nd "w4" "c"]
+              let p := plan ns [{ vr (zpv "a") with sc := .ok sc }]
+              isReseed p && p.choice.nodes == ["w4"]
+              && !isReseed (plan [cordonedNd "w1" "a", nd "w2" "b"] [{ vr (zpv "a") with sc := .ok sc }]))]
+  -- node filters (a keep on a volume without affinity: only the node filters decide)
+  let one := fun (n : NodeFact) (pod : PodFact) (placed : List PodFact) => keepNodes (plan [cordonedNd "w1" "a", n] [vr pvi] pod placed)
+  r := r ++ [("plan: a node that is not Ready, cordoned, or tainted NoSchedule / NoExecute is not a candidate; a tolerated taint is",
+              (one { nd "w2" "a" with ready := false } mpod []).isEmpty
+              && (one (cordonedNd "w2" "a") mpod []).isEmpty
+              && (one { nd "w2" "a" with taints := [{ key := "d", effect := "NoSchedule" }] } mpod []).isEmpty
+              && (one { nd "w2" "a" with taints := [{ key := "d", effect := "NoExecute" }] } mpod []).isEmpty
+              && (one { nd "w2" "a" with taints := [{ key := "d", effect := "PreferNoSchedule" }] } mpod []) == ["w2"]
+              && (one { nd "w2" "a" with taints := [{ key := "d", value := "x", effect := "NoSchedule" }] }
+                    { mpod with tolerations := [{ key := "d", value := "x", effect := "NoSchedule" }] } []) == ["w2"]
+              && (one { nd "w2" "a" with taints := [{ key := "d", value := "x", effect := "NoSchedule" }] }
+                    { mpod with tolerations := [{ key := "d", value := "y", effect := "NoSchedule" }] } []).isEmpty
+              && (one { nd "w2" "a" with taints := [{ key := "d", effect := "NoSchedule" }] }
+                    { mpod with tolerations := [{ op := "Exists" }] } []) == ["w2"])]
+  r := r ++ [("plan: the pod's nodeSelector and required nodeAffinity must match the node",
+              (one (nd "w2" "a") { mpod with nodeSelector := [("disk", "ssd")] } []).isEmpty
+              && (one { nd "w2" "a" with labels := [("disk", "ssd")] } { mpod with nodeSelector := [("disk", "ssd")] } []) == ["w2"]
+              && (one (nd "w2" "a") { mpod with affinity := zoneAff "b" } []).isEmpty
+              && (one (nd "w2" "a") { mpod with affinity := zoneAff "a" } []) == ["w2"]
+              && (one (nd "w2" "a") { mpod with affinity := [[{ key := "metadata.name", op := "In", values := ["w2"], field := true }]] } []) == ["w2"])]
+  r := r ++ [("plan: the requests must fit allocatable minus the pods already placed (cpu, memory, pod count)",
+              let other := { mpod with name := "o", node := "w2", cpuM := 3600, memB := GiB }
+              (one (nd "w2" "a") mpod [other]).isEmpty
+              && (one (nd "w2" "a") mpod [{ other with cpuM := 3500 }]) == ["w2"]
+              && (one (nd "w2" "a") mpod [{ other with cpuM := 100, memB := 7 * GiB + GiB / 2 }]).isEmpty
+              && (one { nd "w2" "a" with pods := 1 } mpod [{ other with cpuM := 1, memB := 1 }]).isEmpty
+              && (one (nd "w2" "a") mpod [{ other with cpuM := 4000, done := true }]) == ["w2"]
+              && (one (nd "w2" "a") mpod [{ other with cpuM := 3600, node := "w9" }]) == ["w2"])]
+  r := r ++ [("plan: required podAntiAffinity: a node whose topology already holds a matching pod is excluded",
+              let anti : AntiTerm := { selector := some [{ key := "app", op := "In", values := ["flare"] }], topologyKey := "kubernetes.io/hostname" }
+              let peer := { mpod with name := "c-nodes-1", node := "w2", cpuM := 1, memB := 1 }
+              (one (nd "w2" "a") { mpod with anti := [anti] } [peer]).isEmpty
+              && (one (nd "w2" "a") { mpod with anti := [anti] } [{ peer with node := "w3" }]) == ["w2"]
+              && (one (nd "w2" "a") { mpod with anti := [anti] } [{ peer with labels := [("app", "other")] }]) == ["w2"]
+              && (one (nd "w2" "a") { mpod with anti := [anti] } [{ peer with «namespace» := "other" }]) == ["w2"])]
+  -- ── next: the plan decides ─────────────────────────────────────────
   let others := [copy "a" "w2", copy "b" "w3"]
   let c0 : Cand := { pod := "c-nodes-0", key := "k0", uid := "u1", node := "w1", role := "slave", partition := 0, others,
-                     successor := none, pinned := some "its claim data-c-nodes-0 is on volume pv-old, pinned to its node (nodeAffinity)",
-                     hasClaim := true, plan := good.plan }
+                     successor := none, plan := plan [cordonedNd "w1" "a", nd "w3" "a"] [vr (zpv "a")] }
   let l0 : Ledger := {}
-  r := r ++ [("volume: keep (default) moves a pod whose PV has a zone nodeAffinity (rc80 refused it); the move records no reseed",
+  r := r ++ [("next: keep -> a keep move that records the reseed fallback (alt), no reseed record, the nodes in the reason",
               match (next cfg l0 ["w1"] [c0] 1).1 with
-              | .start m => m.volume == "keep" && m.rs.isNone
+              | .start m => m.volume == "keep" && m.rs.isNone && m.alt.isSome && mentions m.reason "w3"
               | .idle => false)]
-  r := r ++ [("volume: hold keeps rc80: the same pod is blocked, the reason names the volume",
-              match next { cfg with volumePolicy := .hold } l0 ["w1"] [c0] 1 with
-              | (.idle, bl) => bl.length == 1 && (bl.head!.reason.splitOn "pv-old").length > 1
-              | _ => false)]
-  r := r ++ [("volume: reseed starts a claim that passes the conditions and records the plan",
-              match (next rcfg l0 ["w1"] [c0] 1).1 with
-              | .start m => m.volume == "reseed" && (m.rs.map (·.phase)) == some RPhase.verify && (m.rs.map (·.pvUid)) == some "pu1"
+  r := r ++ [("next: reseed -> a reseed move with the plan recorded",
+              match (next cfg l0 ["w1"] [{ c0 with plan := plan nodesAB [vr (zpv "a")] }] 1).1 with
+              | .start m => m.volume == "reseed" && (m.rs.map (·.phase)) == some RPhase.verify && (m.rs.map (·.pvUid)) == some "pu1" && m.alt.isNone
               | .idle => false)]
-  r := r ++ [("volume: reseed with a claim that fails a condition: not started, blocked with 'reseed conditions not met'; the claim is not touched",
-              let bad := { c0 with plan := none, reseedWhy := some "volume pv-old has reclaimPolicy Retain, not Delete" }
-              match next rcfg l0 ["w1"] [bad] 1 with
-              | (.idle, bl) => bl.length == 1 && (bl.head!.reason.splitOn "reseed conditions not met").length > 1
+  r := r ++ [("next: blocked -> nothing starts (no proxy, no deleted pod), the pod is reported with the reason",
+              let bad := { c0 with plan := plan nodesAB [vr { zpv "a" with reclaim := "Retain" }] }
+              match next cfg l0 ["w1"] [bad] 1 with
+              | (.idle, bl) => bl.length == 1 && mentions bl.head!.reason "nothing is changed" && mentions bl.head!.reason "keep:"
               | _ => false)]
-  r := r ++ [("volume: reseed with no claim (tmpfs) moves like keep",
-              match (next rcfg l0 ["w1"] [{ c0 with hasClaim := false, plan := none, pinned := none }] 1).1 with
-              | .start m => m.rs.isNone
+  r := r ++ [("next: the blocked pod starts by itself once a node appears (same candidate, a new plan)",
+              let bad := { c0 with plan := plan nodesAB [vr (zpv "a")] |> fun p => { p with choice := .blocked "no node" } }
+              (match (next cfg l0 ["w1"] [bad] 1).1 with | .idle => true | _ => false)
+              && (match (next cfg l0 ["w1"] [c0] 1).1 with | .start _ => true | _ => false))]
+  r := r ++ [("next: no claim (tmpfs) moves like keep with no alt",
+              match (next cfg l0 ["w1"] [{ c0 with plan := {} }] 1).1 with
+              | .start m => m.rs.isNone && m.alt.isNone && m.volume == "keep"
               | .idle => false)]
   -- minCopies N-1 pinned (design tests): N counts the moving copy
   r := r ++ [("volume: minCopies 3, this + 2 real: starts; this + 1: refused; minCopies 2 with 1 other: starts",
               (startBlock cfg "slave" ["w1"] [copy "a" "w2", copy "b" "w3"]).isNone
               && (startBlock cfg "slave" ["w1"] [copy "a" "w2"]).isSome
               && (startBlock { cfg with minCopies := 2 } "slave" ["w1"] [copy "a" "w2"]).isNone)]
+  -- ── keep -> reseed switch ──────────────────────────────────────────
+  let sw0 := step cfg kmv { obs 1000 (some unp) with rs := ro }
+  r := r ++ [("switch: the recreated pod becomes Unschedulable -> the time is recorded, nothing else changes",
+              sw0.1.unschedMs == 1000 && phaseOf sw0 == .resyncing && actOf sw0 == .none)]
+  let kw : Move := { kmv with unschedMs := 1000 }
+  r := r ++ [("switch: Unschedulable for less than 60 s -> waits (even if a reseed has nodes)",
+              (step cfg kw { obs 60999 (some unp) with rs := ro, altNodes := some 2 }).1 == kw)]
+  let sw1 := step cfg kw { obs 61000 (some unp) with rs := ro (gen := 9), altNodes := some 2 }
+  r := r ++ [("switch: Unschedulable for 60 s and a reseed has a node -> reseeding at S1 (retainOld), switched, volume reseed, gen recorded; the old PV is kept until S6",
+              phaseOf sw1 == .reseeding && rphaseOf sw1 == some RPhase.retainOld && sw1.1.rs.any (fun x => x.switched && x.gen == 9)
+              && sw1.1.volume == "reseed" && sw1.1.alt.isNone && actOf sw1 == .none && !sw1.1.stuck)]
+  r := r ++ [("switch: the switch time is configurable (unschedSwitchMs)",
+              phaseOf (step { cfg with unschedSwitchMs := 5000 } kw { obs 6000 (some unp) with rs := ro, altNodes := some 1 }) == .reseeding)]
+  r := r ++ [("switch: a reseed with no node either, or not read, or no fallback -> no switch; the reason says why, the resync deadline still makes it STUCK",
+              let a := step cfg kw { obs 61000 (some unp) with rs := ro, altNodes := some 0 }
+              let b := step cfg kw { obs 61000 (some unp) with rs := ro }
+              let c := step cfg { kw with alt := none } { obs 61000 (some unp) with rs := ro }
+              phaseOf a == .resyncing && mentions a.1.reason "no node either"
+              && phaseOf b == .resyncing && phaseOf c == .resyncing && mentions c.1.reason "cannot be reseeded"
+              && (step cfg { kw with alt := none } { obs (cfg.resyncTimeoutMs + 1) (some unp) with rs := ro }).1.stuck
+              && (step cfg kw { obs (cfg.resyncTimeoutMs + 1) (some unp) with rs := ro, altNodes := some 0 }).1.stuck)]
+  r := r ++ [("switch: the pod got a node -> the Unschedulable time is cleared; a stuck keep move never switches",
+              (step cfg kw { obs 5000 (some { unp with unschedulable := false }) with rs := ro }).1.unschedMs == 0
+              && phaseOf (step cfg { kw with stuck := true } { obs 61000 (some unp) with rs := ro, altNodes := some 2 }) == .resyncing)]
+  let sv1 : Move := { rmv .retainOld with podUid := "u1", rs := some { rsv with phase := .retainOld, switched := true } }
+  r := r ++ [("switch S1: the Unschedulable pod holds the name, the PV is Delete -> retainOld (the old pod u1 is long gone)",
+              actOf (step cfg sv1 (robs 62000 (some unp) (ro))) == .reseed .retainOld
+              && actOf (step cfg sv1 (robs 62000 none (ro))) == .reseed .retainOld)]
+  r := r ++ [("switch S1: the pod got a node meanwhile and the volume is untouched -> back to keep (resyncing), the fallback kept",
+              let s := step cfg sv1 (robs 62000 (some { unp with unschedulable := false }) (ro))
+              phaseOf s == .resyncing && s.1.rs.isNone && s.1.volume == "keep" && s.1.alt.isSome && actOf s == .none)]
+  r := r ++ [("switch S1/S2: a pod that runs while the PV is already Retain -> held, the claim is not deleted",
+              let run := some { unp with unschedulable := false }
+              held (step cfg sv1 (robs 62000 run retained))
+              && held (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true } } (robs 62000 run retained)))]
+  r := r ++ [("switch S2: PV Retain (fresh), N-1 real copies, the Unschedulable pod -> the claim is deleted",
+              actOf (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true } } (robs 62000 (some unp) retained)) == .reseed .deleteClaim)]
+  r := r ++ [("switch S3/S4: the pod on the claim is not the recorded one -> straight to S4, where it is deleted by its uid while the claim is Terminating",
+              rphaseOf (step cfg { sv1 with rs := some { rsv with phase := .deletePod, switched := true } } (robs 62000 (some unp) retained)) == some RPhase.awaitNewClaim
+              && actOf (step cfg { sv1 with rs := some { rsv with phase := .awaitNewClaim, switched := true } } (robs 62000 (some unp) oldTermObs)) == .reseed (.deleteStrayPod "u2"))]
+  r := r ++ [("switch: the record (alt, unschedMs, switched) survives the JSON ledger",
+              (match Move.fromJson? kw.toJson with | some m2 => m2 == kw | none => false)
+              && (match Move.fromJson? sv1.toJson with | some m2 => m2 == sv1 | none => false))]
   -- ── unserved -> reseeding (never released) ─────────────────────────
   let un : Move := { rmv .verify with phase := .unserved, phaseMs := 4000 }
   let drained := { obs 5000 (some oldPod) with inEndpoints := some false, quietMs := some 10000, currConnections := some 0,
@@ -188,7 +336,6 @@ def results : List (String × Bool) := Id.run do
               && held (step rcfg v1 (robs 6000 (some oldPod) (ro (pv := none)))))]
   -- ── S2 deleteClaim ─────────────────────────────────────────────────
   let v2 := rmv .deleteClaim
-  let retained := ro (pv := some (some (pview (reclaim := "Retain"))))
   r := r ++ [("reseed S2: old PV Retain (read fresh) and N-1 -> action deleteClaim",
               actOf (step rcfg v2 (robs 6000 (some oldPod) retained)) == .reseed .deleteClaim)]
   r := r ++ [("reseed S2 (reviewer): the old PV is NOT Retain -> the claim is not deleted, held",
@@ -220,7 +367,7 @@ def results : List (String × Bool) := Id.run do
               && rphaseOf (step rcfg v3 (robs 6000 (some (pod "u2" .Proxy false)) retained)) == some RPhase.awaitNewClaim)]
   -- ── S4 awaitNewClaim ───────────────────────────────────────────────
   let v4 := rmv .awaitNewClaim
-  let oldTerm := ro (claim := some (some (cview (term := true))))
+  let oldTerm := oldTermObs
   let stray := { pod "u2" .Proxy false with ready := false }
   r := r ++ [("reseed S4: a pod made on the Terminating old claim (another uid, not Ready) is deleted by its uid",
               actOf (step rcfg v4 (robs 6000 (some stray) oldTerm)) == .reseed (.deleteStrayPod "u2"))]

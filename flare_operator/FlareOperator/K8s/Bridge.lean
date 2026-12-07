@@ -60,6 +60,8 @@ structure PodInfo where
   revision : String := ""
   /-- carries the `flare.gree.net/serving` label (the client Service selects it) -/
   serving : Bool := false
+  /-- Pending and not scheduled: PodScheduled=False with reason Unschedulable -/
+  unschedulable : Bool := false
   deriving Repr, BEq
 
 /-- Convert a PodInfo to a node key matching the FQDN used by flared for registration.
@@ -84,21 +86,24 @@ def getFlareClusterCRD (crName ns : String) : IO (Except String FlareClusterView
     column count is wrong is dropped rather than guessed. -/
 def parsePodRows (ns output : String) : List PodInfo :=
   (output.splitOn "\n").filterMap fun line =>
-    let row := fun (name ip ready hostname subdomain nodeName uid rc ts rev serving : String) =>
+    let row := fun (name ip ready hostname subdomain nodeName uid rc ts rev serving unsched : String) =>
       if name.trim.isEmpty then none
       else some ({
         name := name.trim, ip := ip.trim, port := 12121,
         hostname := hostname.trim, subdomain := subdomain.trim, «namespace» := ns,
         ready := ready.trim == "True", nodeName := nodeName.trim,
         terminating := !ts.trim.isEmpty, uid := uid.trim, restarts := rc.trim.toNat?,
-        revision := rev.trim, serving := serving.trim == "true" } : PodInfo)
+        revision := rev.trim, serving := serving.trim == "true",
+        unschedulable := nodeName.trim.isEmpty && unsched.trim == "Unschedulable" } : PodInfo)
     match line.trim.splitOn "|" with
+    | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts, rev, serving, unsched] =>
+      row name ip ready hostname subdomain nodeName uid rc ts rev serving unsched
     | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts, rev, serving] =>
-      row name ip ready hostname subdomain nodeName uid rc ts rev serving
+      row name ip ready hostname subdomain nodeName uid rc ts rev serving ""
     | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts, rev] =>
-      row name ip ready hostname subdomain nodeName uid rc ts rev ""
+      row name ip ready hostname subdomain nodeName uid rc ts rev "" ""
     | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts] =>
-      row name ip ready hostname subdomain nodeName uid rc ts "" ""
+      row name ip ready hostname subdomain nodeName uid rc ts "" "" ""
     | _ => none
 
 /-- List flared pods matching the cluster label selector.
@@ -117,7 +122,7 @@ def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := 
   -- no deletionTimestamp) keeps every column in place.
   let result ← retryConservative s!"list pods for {crName}" do
     kubectl ["get", "pods", "-n", ns, "-l", s!"app=flare,cluster={crName}",
-             "-o", "jsonpath={range .items[*]}{.metadata.name}|{.status.podIP}|{.status.conditions[?(.type==\"Ready\")].status}|{.spec.hostname}|{.spec.subdomain}|{.spec.nodeName}|{.metadata.uid}|{.status.containerStatuses[0].restartCount}|{.metadata.deletionTimestamp}|{.metadata.labels.controller-revision-hash}|{.metadata.labels.flare\\.gree\\.net/serving}{\"\\n\"}{end}"]
+             "-o", "jsonpath={range .items[*]}{.metadata.name}|{.status.podIP}|{.status.conditions[?(.type==\"Ready\")].status}|{.spec.hostname}|{.spec.subdomain}|{.spec.nodeName}|{.metadata.uid}|{.status.containerStatuses[0].restartCount}|{.metadata.deletionTimestamp}|{.metadata.labels.controller-revision-hash}|{.metadata.labels.flare\\.gree\\.net/serving}|{.status.conditions[?(.type==\"PodScheduled\")].reason}{\"\\n\"}{end}"]
   match result with
   | .error e => return .error e
   | .ok output => return .ok (parsePodRows ns output)
@@ -771,13 +776,44 @@ def readPodVolumes (pod ns : String) : IO (Except String (List NodeMove.VolRead)
               | .ok j => match Lean.Json.parse j with
                 | .error _ => pure (.error s!"volume {cview.volumeName} did not parse")
                 | .ok v => pure (.ok (NodeMove.PvInfo.ofJson v))
-          let sc : Except String String ←
+          let sc : Except String NodeMove.ScInfo ←
             if scName.isEmpty then pure (.error "no storageClassName")
-            else match ← kubectl ["get", "storageclass", scName, "-o", "jsonpath={.provisioner}"] with
+            else match ← kubectl ["get", "storageclass", scName, "-o", "json"] with
               | .error e => pure (.error e)
-              | .ok p => pure (if p.trim.isEmpty then .error "no provisioner" else .ok p.trim)
+              | .ok out => match Lean.Json.parse out with
+                | .error _ => pure (.error "the StorageClass did not parse")
+                | .ok j =>
+                  let i := NodeMove.ScInfo.ofJson j
+                  pure (if i.provisioner.isEmpty then .error "no provisioner" else .ok i)
           vs := vs ++ [{ claim := c, uid := cview.uid, scName, volumeName := cview.volumeName, pv, sc }]
     return .ok vs
+
+/-- The nodes of the cluster, as the plan needs them (an error is not an empty list). -/
+def readNodeFacts : IO (Except String (List NodeMove.NodeFact)) := do
+  match ← kubectl ["get", "nodes", "-o", "json"] with
+  | .error e => return .error s!"nodes unreadable: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error _ => return .error "the node list did not parse"
+    | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.NodeFact.ofJson)
+
+/-- Every pod of the cluster (requests, labels, node): what is already placed. -/
+def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
+  match ← kubectl ["get", "pods", "-A", "-o", "json"] with
+  | .error e => return .error s!"pods unreadable: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error _ => return .error "the pod list did not parse"
+    | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.PodFact.ofJson)
+
+/-- One pod with its scheduling constraints. -/
+def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"pod {pod} unreadable: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error _ => return .error s!"pod {pod} did not parse"
+    | .ok j => return .ok (NodeMove.PodFact.ofJson j)
 
 /-- A claim read NOW: outer none = unreadable, inner none = not found. -/
 def readClaimView (claim ns : String) : IO (Option (Option NodeMove.ClaimView)) := do

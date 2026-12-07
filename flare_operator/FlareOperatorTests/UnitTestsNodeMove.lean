@@ -255,14 +255,14 @@ def results : List (String × Bool) := Id.run do
               match next cfg l0 ["w1", "w2"] [cand "c-nodes-0" "w1" "slave" [copy "a" "w3"], cand "c-nodes-1" "w2" "slave" others34] 1 with
               | (.start m, bl) => m.pod == "c-nodes-1" && bl.length == 1
               | _ => false)]
-  r := r ++ [("node move: a pod whose data is on a node-local volume is blocked, not started; the reason names the volume and another pod still moves",
-              let pinned := { cand "c-nodes-0" "w1" "slave" others34 with pinned := some "its claim data-c-nodes-0 is on node-local volume pv-1" }
-              match next { cfg with volumePolicy := .hold } l0 ["w1", "w2"] [pinned, c1c] 1 with
+  r := r ++ [("node move: a pod whose plan is blocked (no node can take its data) is not started; the reason is shown and another pod still moves",
+              let blk := { cand "c-nodes-0" "w1" "slave" others34 with plan := { choice := .blocked "no node can take over its data. keep: pv-1" } }
+              match next cfg l0 ["w1", "w2"] [blk, c1c] 1 with
               | (.start m, bl) => m.pod == "c-nodes-1" && bl.length == 1 && bl.head!.pod == "c-nodes-0"
-                  && (bl.head!.reason.splitOn "pv-1").length > 1 && (bl.head!.reason.splitOn "cannot leave the node").length > 1
+                  && (bl.head!.reason.splitOn "pv-1").length > 1 && (bl.head!.reason.splitOn "nothing is changed").length > 1
               | _ => false)]
-  r := r ++ [("node move: a pinned master is blocked too, even with a successor",
-              match next { cfg with volumePolicy := .hold } l0 ["w1"] [{ cand "c-nodes-0" "w1" "master" others2 (some "k1") with pinned := some "pinned" }] 1 with
+  r := r ++ [("node move: a blocked master is blocked too, even with a successor",
+              match next cfg l0 ["w1"] [{ cand "c-nodes-0" "w1" "master" others2 (some "k1") with plan := { choice := .blocked "x" } }] 1 with
               | (.idle, bl) => bl.length == 1
               | _ => false)]
   r := r ++ [("node move: pods on schedulable nodes are not candidates",

@@ -1853,12 +1853,14 @@ inductive Scenario where
   | cordonPinned
   /-- C1 with a third load of noreply deletes -/
   | cordonMasterNoreply
-  /-- volumePolicy keep on volumes whose nodeAffinity names only a zone -/
+  /-- keep: volumes whose nodeAffinity names only a zone, a free node in the zone -/
   | cordonKeepZone
-  /-- volumePolicy reseed on a dynamically provisioned Delete class -/
+  /-- no free node in the volumes' zone (static volumes): nothing is changed
+      until a node of the zone appears, then the move runs by itself (keep) -/
+  | cordonZoneHold
+  /-- reseed: a dynamic Delete class whose volumes are pinned to a zone with no
+      free node, the other zone has one -/
   | cordonReseed
-  /-- volumePolicy reseed on a Retain class: the claim is not touched -/
-  | cordonReseedBlocked
   deriving BEq
 
 def Scenario.slug : Scenario → String
@@ -1889,7 +1891,7 @@ def Scenario.slug : Scenario → String
   | .cordonMasterNoreply => "cordon-master-noreply"
   | .cordonKeepZone => "cordon-keep"
   | .cordonReseed => "cordon-reseed"
-  | .cordonReseedBlocked => "cordon-reseed-blocked"
+  | .cordonZoneHold => "cordon-hold"
 
 def Scenario.title : Scenario → String
   | .op .deleteMaster => "(S1) kubectl delete pod of the MASTER under a client-like load: the pod is replaced; 0 write errors, 0 acknowledged writes missing on the final master and replica"
@@ -1913,11 +1915,11 @@ def Scenario.title : Scenario → String
   | .cordonRestartQuiet => "(C9) flared restarts after the serving label is removed (a client connection held, so not yet released) and gets one request: the move is not released until a full quiet interval after it"
   | .cordonNoOperator => "(C8) the operator is away (scaled to 0): the node guard fails closed, cordon + drain of the replica's worker evicts nothing (the drain fails), the replica keeps its pod; redundant after the operator returns"
   | .cordonStuck => "(C10) a cordon move goes STUCK: a client keeps a connection to replica A, A's worker is cordoned, the move stays unserved and past the 60 s unserved deadline is marked stuck (held, Warning FlareCordonMoveStuck, flare_operator_cordon_moves_stuck >= 1); a drain of A's worker is refused (429) and A keeps its pod; a NEW move of replica B (its worker cordoned next) runs to done meanwhile; the closed connection does not release the stuck move, the uncordon cancels it and A serves again on the same pod; 0 write errors, 0 missing"
-  | .cordonPinned => "(C11) PVC on a node-local volume (local-path): cordon + drain (90 s) of the replica's worker never starts a move — the recreated pod could not leave the node; the drain's evictions are held, the replica keeps its pod and serving label, FlareCordonMoveBlocked says its data cannot leave the node; uncordon ends it"
+  | .cordonPinned => "(C11) static local volumes (no-provisioner class, one per worker, bound to its node): cordon + drain (90 s) of the replica's worker never starts a move — neither keep (no other node holds the volume) nor reseed (a static volume is not re-created) is possible; the drain's evictions are held, the replica keeps its pod and serving label, FlareCordonMoveBlocked says why and nothing was changed; uncordon ends it"
   | .cordonMasterNoreply => "(C12) C1 (kubectl cordon + drain of the MASTER's worker, node guard, cordon move) while a third load deletes each key it stored with noreply (20/s): the forwards of those deletes to the replica are answered and not counted as failed, so the replica is still the move's successor and the handover drains; the move completes, 0 write errors, 0 missing, and the final master's proxy_write_failed is 0"
-  | .cordonKeepZone => "(V1) volumePolicy keep, PVs whose nodeAffinity names only a zone (the workers carry the zone label): cordon + drain of the replica's worker under a client-like load recreates the replica on another worker ON ITS OWN claim and volume (same claim uid and volume), it comes back with its data; 0 write errors, 0 missing"
-  | .cordonReseed => "(V2) volumePolicy reseed on a dynamically provisioned Delete class (allowlisted provisioner): cordon + drain of the replica's worker under a client-like load deletes the replica's claim after setting the old volume to Retain, the StatefulSet makes a new claim and volume, the partition is copied again and the old volume is released; 0 write errors, 0 missing; only that claim changed"
-  | .cordonReseedBlocked => "(V3) volumePolicy reseed on a Retain class: no move starts, the claim and the pod are untouched, FlareCordonMoveBlocked says the reseed conditions are not met; uncordon ends it"
+  | .cordonKeepZone => "(V1) PVs whose nodeAffinity names only a zone, a free worker in that zone (the workers carry the zone label): the operator plans keep; cordon + drain of the replica's worker under a client-like load recreates the replica on another worker ON ITS OWN claim and volume (same claim uid and volume), it comes back with its data; 0 write errors, 0 missing"
+  | .cordonZoneHold => "(V4) PVs pinned to a zone with NO free worker in it (static volumes): cordon of the replica's worker changes nothing — the replica keeps its pod (same uid), its serving label and role, no move starts, FlareCordonMoveBlocked says why; when a worker of the zone appears (the spare gets the zone label) the move starts by itself and recreates the replica on its OWN claim and volume there; the pair is redundant again"
+  | .cordonReseed => "(V2) a dynamic Delete class (provisioner nfs.csi.k8s.io) whose volumes are pinned to a zone with no free worker, another zone with a free worker: the operator plans reseed by itself (no setting); cordon + drain of the replica's worker under a client-like load deletes the replica's claim after setting the old volume to Retain, the StatefulSet makes a new claim and volume, the partition is copied again and the old volume is released; 0 write errors, 0 missing; only that claim changed"
   | .cordonCancel => "(C4) cordon of the replica's worker, uncordon once its move is proxied: the move is cancelled, the replica gets the serving label back on the same pod and is a synced replica again"
   | .sigtermHold => "(S6) a sync client write held on a cut replica across a SIGTERM (cut removed 40 s after it): the client gets STORED and the replica holds the value"
 
@@ -1933,34 +1935,44 @@ inductive SwitchStorage where
   /-- static NFS volumes (class `flare-zone`) whose nodeAffinity names only a
       zone; the data workers carry that zone label -/
   | pvcZone
+  /-- pre-made volumes of the dynamic class `flare-nfs` (provisioned-by set,
+      Delete) pinned to zone A, which two workers carry; the third worker is
+      in zone B -/
+  | pvcZoneDyn
+  /-- static local volumes (class `flare-static`, no-provisioner), one per
+      data worker, bound to that worker -/
+  | pvcStatic
   deriving BEq
 
 /-- The network StorageClass the node-ops-cordon-pvc leg installs. -/
 def nfsStorageClass : String := "flare-nfs"
 
-private def reseedBlockedCond : String :=
-  "V3: volumePolicy reseed on a Retain class (flare-nfs-retain), minCopies 2 on a 2-copy pair; cordon + drain (90 s) of the replica's worker"
-
 private def pinnedCond : String :=
-  "C11: a PVC on a node-local volume (local-path), minCopies 2 on a 2-copy pair; cordon + drain (90 s) of the replica's worker"
+  "C11: static local volumes (flare-static), minCopies 2 on a 2-copy pair; cordon + drain (90 s) of the replica's worker"
 
-/-- The static class and the zone label of the zone suite, the dynamic NFS
-    provisioner, and the Retain class (.github/kind/nfs-storage.yaml). -/
+/-- The static class and the zone label of the zone suite, and the dynamic NFS
+    provisioner (.github/kind/nfs-storage.yaml). -/
 def zoneStorageClass : String := "flare-zone"
-def nfsRetainStorageClass : String := "flare-nfs-retain"
 def nfsProvisioner : String := "nfs.csi.k8s.io"
 private def zoneLabel : String := "topology.kubernetes.io/zone"
 private def zoneValue : String := "flare-e2e-zone"
+private def zoneValueB : String := "flare-e2e-zone-b"
+def staticLocalStorageClass : String := "flare-static"
 
 private def zoneVolumeName (cfg : ClusterConfig) (i : Nat) : String := s!"{cfg.«namespace»}-zone-{i}"
 
 /-- Static volumes the claims of the zone suite bind to: NFS (csi-driver-nfs)
     with a nodeAffinity that names ONLY a zone, as a block-storage CSI writes
     it. The data workers get the zone label. One more than the pods need. -/
-def createZoneVolumes (cfg : ClusterConfig) : IO Unit := do
+def createZoneVolumes (cfg : ClusterConfig) (dyn : Bool := false) : IO Unit := do
+  -- dyn: the first two workers are zone A (the volumes' zone), the others zone B
+  let mut i := 0
   for w in ← dataWorkers do
-    discard <| kubectl ["label", "node", w, s!"{zoneLabel}={zoneValue}", "--overwrite"]
-  let n := cfg.partitions * cfg.replicas + 1
+    let z := if dyn && i >= 2 then zoneValueB else zoneValue
+    discard <| kubectl ["label", "node", w, s!"{zoneLabel}={z}", "--overwrite"]
+    i := i + 1
+  -- dyn: exactly the pods' volumes, so the claim made by a reseed gets a new, dynamic one
+  let n := if dyn then cfg.partitions * cfg.replicas else cfg.partitions * cfg.replicas + 1
   -- A static NFS volume mounts <share>/<subDir> as it is: unlike a dynamically
   -- provisioned one, nothing creates the directory, and the mount fails with
   -- "No such file or directory" (pods stuck in ContainerCreating). Make them on
@@ -1974,13 +1986,15 @@ def createZoneVolumes (cfg : ClusterConfig) : IO Unit := do
     s!"apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: {name}
+  name: {name}{if dyn then s!"
+  annotations:
+    pv.kubernetes.io/provisioned-by: {nfsProvisioner}" else ""}
 spec:
   capacity:
     storage: {cfg.pvcSize}
   accessModes: [\"ReadWriteOnce\"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: {zoneStorageClass}
+  persistentVolumeReclaimPolicy: {if dyn then "Delete" else "Retain"}
+  storageClassName: {if dyn then nfsStorageClass else zoneStorageClass}
   mountOptions: [\"nfsvers=4.1\"]
   csi:
     driver: {nfsProvisioner}
@@ -2017,7 +2031,50 @@ private def claimRows (c : Ctx) : IO (List (String × String × String)) := do
       | _ => none
   | .error _ => return []
 
-/-- V1: volumePolicy keep on volumes with a zone-only nodeAffinity. The move
+/-- Static local volumes for C11: a class with no provisioner, and one volume
+    per data worker (a directory on that worker, bound to it by its hostname). -/
+def createStaticLocalVolumes (cfg : ClusterConfig) : IO Unit := do
+  let mut docs : List String := [s!"apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {staticLocalStorageClass}
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+"]
+  let mut i := 0
+  for w in ← dataWorkers do
+    docs := docs ++ [s!"apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {cfg.«namespace»}-static-{i}
+spec:
+  capacity:
+    storage: {cfg.pvcSize}
+  accessModes: [\"ReadWriteOnce\"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: {staticLocalStorageClass}
+  hostPath:
+    path: /var/flare-e2e/{cfg.«namespace»}-static-{i}
+    type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [\"{w}\"]
+"]
+    i := i + 1
+  match ← kubectlApplyManifest (String.intercalate "---\n" docs) with
+  | .ok _ => pure ()
+  | .error e => throw (IO.userError s!"the static local volumes could not be created: {e}")
+
+def deleteStaticLocalVolumes (cfg : ClusterConfig) : IO Unit := do
+  for i in List.range 8 do
+    discard <| kubectl ["delete", "pv", s!"{cfg.«namespace»}-static-{i}", "--ignore-not-found", "--wait=false"]
+  discard <| kubectl ["delete", "storageclass", staticLocalStorageClass, "--ignore-not-found"]
+
+/-- V1: keep on volumes with a zone-only nodeAffinity. The move
     of the replica (C2 under load: 0 errors, 0 missing) recreates the pod on
     its OWN claim: no claim and no volume changes. -/
 def keepZoneTest (c : Ctx) : IO TestResult := do
@@ -2029,7 +2086,7 @@ def keepZoneTest (c : Ctx) : IO TestResult := do
       | .error _ => pure ""
     if key != zoneLabel then
       return .fail (notSetUp s!"the volume {v} of claim {n} is not pinned by a zone-only nodeAffinity (key '{key}')")
-  c.conditions ["V1: volumePolicy keep, PVs with a zone-only nodeAffinity, minCopies 2 on a 2-copy pair; cordon + drain of the replica's worker under a client-like load"]
+  c.conditions ["V1: PVs with a zone-only nodeAffinity and a free worker in the zone (keep), minCopies 2 on a 2-copy pair; cordon + drain of the replica's worker under a client-like load"]
   let r ← switchTest c .cordonReplica
   match r with
   | .pass =>
@@ -2040,8 +2097,76 @@ def keepZoneTest (c : Ctx) : IO TestResult := do
     return .pass
   | other => return other
 
-/-- V2: volumePolicy reseed on flare-nfs (dynamic, Delete, allowlisted). The
-    move of the replica under load (0 errors, 0 missing) makes a NEW claim and
+/-- V4: the volumes are pinned to a zone that has no free worker. Cordoning
+    the replica's worker changes NOTHING (same pod, serving label, no move,
+    FlareCordonMoveBlocked with the reason); when a worker of the zone appears
+    (the spare gets the zone label) the move starts by itself, keeps the claim
+    and the volume, and the pair is redundant again. -/
+def zoneHoldTest (c : Ctx) : IO TestResult := do
+  match ← c.placement with
+  | .error e => return .fail e
+  | .ok p =>
+    if !(← operatorSettled c) then
+      return .fail (notSetUp "the operator did not finish its startup grace period")
+    if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
+      return .fail (notSetUp "the cluster did not start this test with a healthy pair")
+    let some spare := p.spare.head?
+      | return .fail (notSetUp "the cluster has no spare data worker")
+    let before ← claimRows c
+    if before.isEmpty then return .fail (notSetUp "the cluster has no claims")
+    c.conditions ["V4: static volumes pinned to a zone, no free worker in it (the spare is taken out of the zone), minCopies 2 on a 2-copy pair; cordon of the replica's worker, then the spare joins the zone"]
+    let ns := c.cfg.«namespace»
+    let (uid0, serving0) ← podUidServing c p.replica.name
+    if uid0.isEmpty || !serving0 then return .fail (notSetUp s!"{p.replica.name} has no readable uid or no serving label before the test")
+    let opLogs := do return (← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 30000)
+    discard <| kubectl ["label", "node", spare, s!"{zoneLabel}-"]
+    match ← kubectl ["cordon", p.replica.node] with
+    | .error e => return .fail (notSetUp s!"cordon failed: {e.take 200}")
+    | .ok _ => pure ()
+    let mut fails : List String := []
+    let blockedEv := fun (_ : Unit) => do
+      match ← kubectl ["get", "events", "-n", ns, "--field-selector", "reason=FlareCordonMoveBlocked", "-o", "jsonpath={.items[*].message}"] with
+      | .ok o => pure o
+      | .error _ => pure ""
+    let seen ← waitForCondition "FlareCordonMoveBlocked names the replica" 180 do
+      return containsSubstr (← blockedEv ()) p.replica.name
+    let ev ← blockedEv ()
+    c.event s!"blocked events: {ev.take 400}"
+    if !seen then fails := fails ++ ["no FlareCordonMoveBlocked event names the replica"]
+    if seen && !containsSubstr ev "keep:" then fails := fails ++ ["the event does not give the keep reason"]
+    -- nothing changes while it holds
+    IO.sleep 40000
+    let (uid1, serving1) ← podUidServing c p.replica.name
+    if uid1 != uid0 then fails := fails ++ [s!"{p.replica.name} was replaced while the plan held ({uid0} -> {uid1})"]
+    if !serving1 then fails := fails ++ [s!"{p.replica.name} lost its serving label while the plan held"]
+    if containsSubstr (← opLogs) s!"NODE MOVE started: {p.replica.name}" then
+      fails := fails ++ [s!"a move of {p.replica.name} started with no node for its volume"]
+    -- a worker of the zone appears: the move starts by itself
+    discard <| kubectl ["label", "node", spare, s!"{zoneLabel}={zoneValue}", "--overwrite"]
+    let started ← waitForCondition s!"the move of {p.replica.name} starts by itself" 300 do
+      return containsSubstr (← opLogs) s!"NODE MOVE started: {p.replica.name}"
+    if !started then fails := fails ++ [s!"no move of {p.replica.name} started within 300 s of the zone getting a free worker"]
+    let moved ← waitForCondition s!"{p.replica.name} is recreated" 600 do
+      let (u, _) ← podUidServing c p.replica.name
+      return !u.isEmpty && u != uid0
+    if !moved then fails := fails ++ [s!"{p.replica.name} was not recreated within 600 s"]
+    let node ← match ← kubectl ["get", "pod", p.replica.name, "-n", ns, "-o", "jsonpath={.spec.nodeName}"] with
+      | .ok o => pure o.trim
+      | .error _ => pure ""
+    c.event s!"{p.replica.name} is on {node} (spare {spare})"
+    if moved && node != spare then fails := fails ++ [s!"{p.replica.name} runs on '{node}', not on the worker that joined the zone ({spare})"]
+    let after ← claimRows c
+    c.event s!"claims before {before} after {after}"
+    if before != after then fails := fails ++ [s!"keep changed a claim or its volume: before {before}, after {after}"]
+    for x in ((← opLogs).splitOn "\n").filter (fun x => containsSubstr x "NODE MOVE") do c.art "cordon-move.txt" x
+    uncordon p.replica.node
+    if !(← waitForCondition "the pair is redundant again" 300 (redundant c none)) then
+      fails := fails ++ ["the pair is not redundant after the move"]
+    return if fails.isEmpty then .pass else .fail (String.intercalate "; " fails)
+
+/-- V2: the operator plans reseed by itself (volumes pinned to a zone with no
+    free worker, a dynamic Delete class, a worker in another zone). The move
+    of the replica under load (0 errors, 0 missing) makes a NEW claim and
     volume for the replica only, and the old volume is released. -/
 def reseedTest (c : Ctx) : IO TestResult := do
   match ← c.placement with
@@ -2051,7 +2176,7 @@ def reseedTest (c : Ctx) : IO TestResult := do
     let claim := s!"data-{p.replica.name}"
     let some (_, uid0, pv0) := before.find? (·.1 == claim)
       | return .fail (notSetUp s!"no claim {claim} before the move: {before}")
-    c.conditions ["V2: volumePolicy reseed (flare-nfs, provisioner allowlisted), minCopies 2 on a 2-copy pair; cordon + drain of the replica's worker under a client-like load"]
+    c.conditions ["V2: zone-pinned volumes of a dynamic Delete class (flare-nfs), no free worker in the zone, one in another zone (reseed), minCopies 2 on a 2-copy pair; cordon + drain of the replica's worker under a client-like load"]
     let r ← switchTest c .cordonReplica
     match r with
     | .pass =>
@@ -2073,6 +2198,8 @@ def reseedTest (c : Ctx) : IO TestResult := do
       if !gone then fails := fails ++ [s!"the old volume {pv0} still exists 240 s after the move"]
       let logs ← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 30000
       for x in (logs.splitOn "\n").filter (fun x => containsSubstr x "NODE MOVE") do c.art "cordon-move.txt" x
+      if !containsSubstr logs s!"FlareCordonMoveStarted" && !containsSubstr logs s!"NODE MOVE started: {p.replica.name}" then
+        fails := fails ++ ["the operator log has no start of the replica's move"]
       for step in ["S1:", "S2:", "S3:", "S6:"] do
         if !containsSubstr logs s!"reseed {step}" then fails := fails ++ [s!"the operator log has no 'reseed {step}' line"]
       return if fails.isEmpty then .pass else .fail (String.intercalate "; " fails)
@@ -2085,9 +2212,13 @@ private def scenarioSuite (sc : Scenario) (st : SwitchStorage) : TestSuite :=
     | .pvcLocal => (s!"sw-{sc.slug}", s!"node-ops-switch-{sc.slug}")
     | .pvcNfs => (s!"swn-{sc.slug}", s!"node-ops-switch-nfs-{sc.slug}")
     | .pvcZone => (s!"swz-{sc.slug}", s!"node-ops-switch-nfs-zone-{sc.slug}")
+    | .pvcZoneDyn => (s!"swd-{sc.slug}", s!"node-ops-switch-nfs-zonedyn-{sc.slug}")
+    | .pvcStatic => (s!"sws-{sc.slug}", s!"node-ops-switch-static-{sc.slug}")
   let cfgS := cfgOf s!"node-{short}" tmpfs (!tmpfs)
   let cfg0 := if st == .pvcNfs then { cfgS with storageClass := some nfsStorageClass }
     else if st == .pvcZone then { cfgS with storageClass := some zoneStorageClass }
+    else if st == .pvcZoneDyn then { cfgS with storageClass := some nfsStorageClass }
+    else if st == .pvcStatic then { cfgS with storageClass := some staticLocalStorageClass }
     else cfgS
   -- S7: the save-failure seam, and a preStop window that outlasts the
   -- operator's restart (its startup is not what S7 measures)
@@ -2117,23 +2248,14 @@ private def scenarioSuite (sc : Scenario) (st : SwitchStorage) : TestSuite :=
     else if sc == .cordonBlocked then
       { cfg0 with nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 3 }
     -- C11: minCopies 2 met, so only the pinned volume blocks the move
-    else if sc == .cordonPinned then
-      { cfg0 with nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
-                  nodeReplacementVolumePolicy := "hold" }
-    else if sc == .cordonKeepZone then
+    else if sc == .cordonPinned || sc == .cordonKeepZone || sc == .cordonZoneHold || sc == .cordonReseed then
       { cfg0 with nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2 }
-    else if sc == .cordonReseed then
-      { cfg0 with nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
-                  nodeReplacementVolumePolicy := "reseed", nodeReplacementReseedProvisioners := nfsProvisioner }
-    else if sc == .cordonReseedBlocked then
-      { cfg0 with storageClass := some nfsRetainStorageClass, nodeGuard := true, nodeReplacement := true,
-                  nodeReplacementMinCopies := 2, nodeReplacementVolumePolicy := "reseed",
-                  nodeReplacementReseedProvisioners := nfsProvisioner }
     else cfg0
   let c : Ctx := { cfg, suite, test := s!"s-{sc.slug}" }
   { name := suite
     setup := do
-      if st == .pvcZone then createZoneVolumes cfg
+      if st == .pvcZone || st == .pvcZoneDyn then createZoneVolumes cfg (dyn := st == .pvcZoneDyn)
+      if st == .pvcStatic then createStaticLocalVolumes cfg
       if sc == .op .helmUpgrade then deployHelmCluster cfg (← helmChartRollingUpdate cfg)
       else deployCluster cfg
       discard <| waitClusterSettled cfg
@@ -2141,10 +2263,11 @@ private def scenarioSuite (sc : Scenario) (st : SwitchStorage) : TestSuite :=
       if sc == .op .helmUpgrade then cleanupHelmCluster cfg
       for w in ← dataWorkers do uncordon w
       cleanupCluster cfg
-      if st == .pvcZone then deleteZoneVolumes cfg
+      if st == .pvcZone || st == .pvcZoneDyn then deleteZoneVolumes cfg
+      if st == .pvcStatic then deleteStaticLocalVolumes cfg
     onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
-    tests := [{ name := sc.title, run := match sc with | .op o => switchTest c o | .gate => gateTest c | .sigtermHold => sigtermHoldTest c | .abortExhaust => abortExhaustTest c | .nodeGuard => nodeGuardTest c | .cordonBlocked => cordonBlockedTest c | .cordonCancel => cordonCancelTest c | .cordonNoSuccessor => cordonNoSuccessorTest c | .cordonOperatorRestart => cordonOperatorRestartTest c | .cordonTwoNodes => cordonTwoNodesTest c | .cordonNoOperator => cordonNoOperatorTest c | .cordonRestartQuiet => cordonRestartQuietTest c | .cordonStuck => cordonStuckTest c | .cordonPinned => cordonBlockedTest c pinnedCond (some "cannot leave the node") | .cordonKeepZone => keepZoneTest c | .cordonReseed => reseedTest c | .cordonReseedBlocked => cordonBlockedTest c reseedBlockedCond (some "reseed conditions not met") | .cordonMasterNoreply => switchTest c .cordonMaster (noreplyDeletes := true) }] }
+    tests := [{ name := sc.title, run := match sc with | .op o => switchTest c o | .gate => gateTest c | .sigtermHold => sigtermHoldTest c | .abortExhaust => abortExhaustTest c | .nodeGuard => nodeGuardTest c | .cordonBlocked => cordonBlockedTest c | .cordonCancel => cordonCancelTest c | .cordonNoSuccessor => cordonNoSuccessorTest c | .cordonOperatorRestart => cordonOperatorRestartTest c | .cordonTwoNodes => cordonTwoNodesTest c | .cordonNoOperator => cordonNoOperatorTest c | .cordonRestartQuiet => cordonRestartQuietTest c | .cordonStuck => cordonStuckTest c | .cordonPinned => cordonBlockedTest c pinnedCond (some "no-provisioner") | .cordonKeepZone => keepZoneTest c | .cordonZoneHold => zoneHoldTest c | .cordonReseed => reseedTest c | .cordonMasterNoreply => switchTest c .cordonMaster (noreplyDeletes := true) }] }
 
 /-- A4 (history continuation, flare-hc-e2e): S1 with three copies and the
     continuation on, under the same client-like load — 0 write errors, 0
@@ -2525,12 +2648,14 @@ def scenarios : List Scenario := [.op .deleteMaster, .op .rollingRestart, .op .r
 def switchSuites : List TestSuite :=
   scenarios.map (fun sc => scenarioSuite sc .pvcLocal) ++ scenarios.map (fun sc => scenarioSuite sc .tmpfs)
     -- the cordon move needs storage that can leave its node: tmpfs, or a PVC
-    -- on network storage; on a node-local PV it is not started (C11)
+    -- on network storage; on a static local PV (no other node holds it, no re-creation) it is not started (C11)
     ++ [Scenario.op .cordonMaster, .op .cordonReplica, .cordonBlocked, .cordonCancel, .cordonNoSuccessor, .cordonOperatorRestart, .cordonTwoNodes, .cordonNoOperator, .cordonRestartQuiet, .cordonStuck, .cordonMasterNoreply].map (fun sc => scenarioSuite sc .tmpfs)
     ++ [Scenario.op .cordonMaster, .op .cordonReplica].map (fun sc => scenarioSuite sc .pvcNfs)
-    ++ [scenarioSuite .cordonPinned .pvcLocal]
-    -- volumePolicy (keep on zone-only volumes, reseed, reseed refused)
-    ++ [scenarioSuite .cordonKeepZone .pvcZone, scenarioSuite .cordonReseed .pvcNfs, scenarioSuite .cordonReseedBlocked .pvcNfs]
+    -- the operator's plan per pod: keep on a zone volume with a free node,
+    -- nothing (then keep once a node of the zone appears), nothing on a static
+    -- local volume, reseed when only another zone has a free node
+    ++ [scenarioSuite .cordonKeepZone .pvcZone, scenarioSuite .cordonZoneHold .pvcZone,
+        scenarioSuite .cordonPinned .pvcStatic, scenarioSuite .cordonReseed .pvcZoneDyn]
     ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite]
 
 end FlareOperator.E2E.Tests.NodeOpsSwitch

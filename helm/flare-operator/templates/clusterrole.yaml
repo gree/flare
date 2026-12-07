@@ -34,24 +34,20 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
-  # Claims and their volumes (nodeReplacement.volumePolicy: hold reads them to
-  # refuse a node-pinned volume, keep to warn about one, reseed to check the
-  # five conditions)
+  # Claims and their volumes (the cordon move plans keep / reseed from them)
   - apiGroups: [""]
     resources: ["persistentvolumeclaims", "persistentvolumes"]
     verbs: ["get", "list"]
-  {{- if eq (.Values.nodeReplacement.volumePolicy | default "keep") "reseed" }}
-  # reseed only: the old PV is set to Retain before its claim is deleted and
-  # back to Delete once the new copy is checked (a conditional patch; no
-  # delete of the PV: its provisioner removes the disk), the claim is deleted
-  # with a uid precondition, and the claim's StorageClass is read
+  # reseed: the old PV is set to Retain before its claim is deleted and back to
+  # Delete once the new copy is checked (a conditional patch; no delete of the
+  # PV: its provisioner removes the disk), the claim is deleted with a uid
+  # precondition, and the claim's StorageClass is read
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["delete"]
   - apiGroups: [""]
     resources: ["persistentvolumes"]
     verbs: ["patch"]
-  {{- end }}
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
     verbs: ["get"]

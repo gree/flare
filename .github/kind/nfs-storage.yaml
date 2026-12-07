@@ -76,21 +76,6 @@ volumeBindingMode: Immediate
 mountOptions:
   - nfsvers=4.1
 ---
-# A class whose volumes are Retain: a deleted claim would leave them Released.
-# The reseed policy must refuse it (node-ops-switch-nfs-cordon-reseed-blocked).
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: flare-nfs-retain
-provisioner: nfs.csi.k8s.io
-parameters:
-  server: nfs-server.nfs-server.svc.cluster.local
-  share: /
-reclaimPolicy: Retain
-volumeBindingMode: Immediate
-mountOptions:
-  - nfsvers=4.1
----
 # Static volumes (flare-zone PVs made by the zone suite) belong to no provisioner.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass

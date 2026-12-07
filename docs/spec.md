@@ -155,12 +155,15 @@ SAFETY-TODO.md.
   million items). The move starts only if the partition has at least
   `nodeReplacement.minCopies` (default 3) real copies, counting the one
   being moved. With 3 copies, the master and one more copy remain during
-  the move. What happens to the Pod's PersistentVolumeClaim is set by
-  `nodeReplacement.volumePolicy`, not inferred from the volume: `keep`
-  (default) recreates the Pod on its own claim, `reseed` (explicit opt-in)
-  re-provisions the claim in recorded, UID-guarded steps and releases the old
-  disk only after the new copy was checked, `hold` leaves a Pod whose volume
-  is pinned to its node unmoved. See
+  the move. What happens to the Pod's PersistentVolumeClaim is not a setting: before a
+  Pod is deleted or made a proxy the operator plans it, per Pod, from the nodes
+  and the volume. `keep` (the claim is reused on a node that can run the Pod
+  with it) comes first, then `reseed` (a dynamically provisioned claim is
+  re-provisioned in recorded, UID-guarded steps; the old disk is released only
+  after the new copy was checked), and when neither is possible nothing is
+  changed (the Pod is not moved, the reason is reported and the plan is made
+  again every pass). A keep move whose Pod stays Unschedulable for 60 s
+  switches to reseed when that is possible. See
   [RUNBOOK.md#cordon-move](RUNBOOK.md#cordon-move).
 - **Connections are of three kinds, with different time limits** (user
   decision, 2026-11-13). A Pod's connection count (`curr_connections`)

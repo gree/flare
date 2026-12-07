@@ -199,18 +199,6 @@ private def envNat (name : String) (dflt : Nat) : IO Nat := do
   | some v => return v.trim.toNat?.getD dflt
   | none => return dflt
 
-/-- nodeReplacement.volumePolicy; a value that is none of keep / reseed / hold
-    is `hold` (the chart refuses it; here nothing is deleted on a typo) -/
-private def nodeReplacementVolumePolicy : IO NodeMove.VolumePolicy := do
-  match ← IO.getEnv "FLARE_NODE_REPLACEMENT_VOLUME_POLICY" with
-  | none => return .keep
-  | some v =>
-    match NodeMove.VolumePolicy.fromString? v.trim with
-    | some p => return p
-    | none =>
-      IO.eprintln s!"[flare-operator] WARNING: FLARE_NODE_REPLACEMENT_VOLUME_POLICY={v} is not keep, reseed or hold; using hold"
-      return .hold
-
 /-- values.yaml nodeReplacement.* reach the operator as environment variables -/
 private def nodeReplacementCfg : IO NodeMove.Config := do
   return { minCopies := ← envNat "FLARE_NODE_REPLACEMENT_MIN_COPIES" 3,
@@ -219,9 +207,7 @@ private def nodeReplacementCfg : IO NodeMove.Config := do
            evictWaitMs := (← envNat "FLARE_NODE_REPLACEMENT_EVICT_WAIT_SECONDS" 60) * 1000,
            unservedTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_UNSERVED_TIMEOUT_SECONDS" 1800) * 1000,
            resyncTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_RESYNC_TIMEOUT_SECONDS" 3600) * 1000,
-           volumePolicy := ← nodeReplacementVolumePolicy,
-           reseedProvisioners := ((← IO.getEnv "FLARE_NODE_REPLACEMENT_RESEED_PROVISIONERS").getD "").splitOn ","
-             |>.map (·.trim) |>.filter (· != "") }
+           unschedSwitchMs := (← envNat "FLARE_NODE_REPLACEMENT_UNSCHEDULABLE_SWITCH_SECONDS" 60) * 1000 }
 
 /-- how long total_connections of `pod` has not increased by more than the
     operator's own stats connections (none = not readable) -/
@@ -351,6 +337,26 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
   let gen? : Option Nat ← match ← getLease leaseName ns with
     | .ok l => pure (some l.transitions)
     | .error _ => pure none
+  -- the plan: nodes and placed pods are read once per pass, and only when a
+  -- plan is needed; the pod's own facts and claims per pod
+  let clusterCache ← IO.mkRef (none : Option (Except String (List NodeMove.NodeFact × List NodeMove.PodFact)))
+  let planPod : String → IO NodeMove.MovePlan := fun podName => do
+    let cluster ← match ← clusterCache.get with
+      | some r => pure r
+      | none =>
+        let r : Except String (List NodeMove.NodeFact × List NodeMove.PodFact) ← match ← Bridge.readNodeFacts with
+          | .error e => pure (.error e)
+          | .ok ns => match ← Bridge.readPlacedPods with
+            | .error e => pure (.error e)
+            | .ok ps => pure (.ok (ns, ps))
+        clusterCache.set (some r)
+        pure r
+    match cluster with
+    | .error e => pure { choice := .blocked s!"the nodes or pods could not be read ({e})" }
+    | .ok (nodes, placed) =>
+      match ← Bridge.readPodFact podName ns with
+      | .error e => pure { choice := .blocked s!"its scheduling constraints could not be read ({e})" }
+      | .ok pf => pure (NodeMove.planMove nodes pf placed (← Bridge.readPodVolumes podName ns))
   -- ── the running move ────────────────────────────────────────────────
   for m in led0.moves.filter (!·.finished) do
     let st ← stateRef.get
@@ -370,7 +376,8 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
             | none => pure false
           else pure false
         pure (some { uid := p.uid, terminating := p.terminating, ready := p.ready, serving := p.serving,
-                     role := n.map (·.role), active := n.any (·.state == FlareState.Active), synced })
+                     role := n.map (·.role), active := n.any (·.state == FlareState.Active), synced,
+                     unschedulable := p.unschedulable })
     let handover : NodeMove.HandoverView :=
       if !handoverLoaded then .running
       else if m.role != "master" then .none
@@ -401,10 +408,17 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
             pure (some (NodeMove.realCopies (if rs.phase == .releaseOld then [] else [m.node]) others))
           else pure none
         pure { gen := gen?.getD 0, copies, claim := ← Bridge.readClaimView rs.claim ns, pv := ← Bridge.readPvView rs.pv }
-      | _, _ => pure {}
+      | _, _ => pure { gen := gen?.getD 0 }
+    -- keep: the recreated pod has been Unschedulable long enough: can a reseed
+    -- run (planned again, from what is there now)?
+    let altNodes : Option Nat ←
+      if m.phase == .resyncing && m.alt.isSome && m.unschedMs > 0 && wallNow >= m.unschedMs + cfg.unschedSwitchMs
+          && cur.any (·.unschedulable) then
+        pure (some (← planPod m.pod).reseedNodes.length)
+      else pure none
     let obs : NodeMove.Obs := {
       nowMs := wallNow, nodeCordoned := cordoned.contains m.node, cur, handover, successorIsMaster,
-      inEndpoints, quietMs := quiet, currConnections := curr, ownProxy, rs := rsObs }
+      inEndpoints, quietMs := quiet, currConnections := curr, ownProxy, rs := rsObs, altNodes }
     let (m1, act) := NodeMove.step cfg m obs
     if m1 != m then
       let l1 := (← ledRef.get).upsert m1 |>.trim
@@ -420,7 +434,7 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
           Bridge.emitEvent crName ns "FlareCordonMoveDone" s!"pod {m.pod} moved off node {m.node}; its replacement serves again" false
         else if m1.phase == .reseeding then
           Bridge.emitEvent crName ns "FlareReseedStarted"
-            s!"pod {m.pod} on cordoned node {m.node} is drained; its volume is re-seeded (nodeReplacement.volumePolicy reseed): claim {(m1.rs.map (·.claim)).getD "?"}, volume {(m1.rs.map (·.pv)).getD "?"} is kept (Retain) until the new copy is checked" false
+            s!"pod {m.pod} on cordoned node {m.node} {if m.phase == .resyncing then s!"could not be placed with its volume ({m1.reason})" else "is drained"}; its volume is re-seeded: claim {(m1.rs.map (·.claim)).getD "?"}, volume {(m1.rs.map (·.pv)).getD "?"} is kept (Retain) until the new copy is checked" false
       if m1.phase == .reseeding && (m1.rs.map (·.phase)) != (m.rs.map (·.phase)) then
         IO.eprintln s!"[flare-operator] NODE MOVE {m.pod}: reseed step {(m.rs.map (·.phase.toString)).getD "-"} -> {(m1.rs.map (·.phase.toString)).getD "-"}"
       if m1.held && !m.held && m1.phase == .reseeding && (m1.rs.map (·.phase)) == some NodeMove.RPhase.releaseOld then
@@ -526,33 +540,20 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       let mut succ : Option String := none
       if movable && (role == "master" || role == "slave") && part >= 0 then
         (others, succ) ← collectCopies st pods repairLed ns cordoned k part role false
-      -- the pod's claims: what keep / reseed / hold may do with them (read
-      -- only for a pod that could start, a tmpfs pod has no claim)
-      let mut asm : NodeMove.Assessment := {}
-      if movable && (role == "master" || role == "slave") then
-        match ← Bridge.readPodVolumes p.name ns with
-        | .ok vs => asm := NodeMove.assess cfg.reseedProvisioners vs
-        | .error e =>
-          let why := s!"its volumes could not be read ({e})"
-          asm := { hasClaim := true, pinned := some why, reseedWhy := some why }
+      -- the plan (keep / reseed / blocked) is made before anything is
+      -- changed, for a pod that could start (a proxy holds no data)
+      let plan : NodeMove.MovePlan ←
+        if movable && (role == "master" || role == "slave") then planPod p.name else pure {}
       cands := cands ++ [{ pod := p.name, key := k, uid := p.uid, node := p.nodeName, role,
-                           partition := part, others, successor := succ, movable, pinned := asm.pinned,
-                           nodeBound := asm.nodeBound, hasClaim := asm.hasClaim, reseedWhy := asm.reseedWhy,
-                           plan := asm.plan }]
+                           partition := part, others, successor := succ, movable, plan }]
   let (start, blocked) := NodeMove.next cfg led cordoned cands wallNow
   if let .start m := start then
     led := { led with seq := led.seq + 1, blocked := blocked }
     led := (led.upsert m).trim
     if ← save led then
       IO.eprintln s!"[flare-operator] NODE MOVE started: {m.pod} ({m.role}) on cordoned node {m.node}, request {m.id}"
-      Bridge.emitEvent crName ns "FlareCordonMoveStarted" s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}" false
-      -- keep: a volume bound to one node cannot follow the pod; the recreated pod
-      -- waits for it (a warning; the resync deadline makes the move STUCK)
-      if cfg.volumePolicy == .keep then
-        if let some c := cands.find? (·.pod == m.pod) then
-          if let some w := c.nodeBound then
-            Bridge.emitEvent crName ns "FlareCordonMoveWaitsForNode"
-              s!"pod {m.pod}: {w}; with volumePolicy keep the recreated pod stays Pending until that node can run it (nodeReplacement.resyncTimeoutSeconds, then STUCK)" true
+      Bridge.emitEvent crName ns "FlareCordonMoveStarted"
+        s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}: {m.reason}" false
       -- C7 option B: allowed with only copies on other cordoned nodes left
       if let some c := cands.find? (·.pod == m.pod) then
         if NodeMove.leavesOnlyCordoned cordoned c.node c.others then

@@ -225,7 +225,7 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a pod on a cordoned node cannot be moved (fewer real copies than nodeReplacement.minCopies, or no successor); its eviction is held"
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a pod on a cordoned node cannot be moved (fewer real copies than nodeReplacement.minCopies, no successor, or volumePolicy hold/reseed conditions not met); its eviction is held"
             runbook: docs/RUNBOOK.md#cordon-move
 
         - alert: FlareCordonMoveHeld

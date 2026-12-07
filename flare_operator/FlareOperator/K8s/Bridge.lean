@@ -983,14 +983,20 @@ structure LeaseInfo where
   /-- spec.leaseTransitions: the leadership GENERATION. Incremented by
       every takeover; the fencing token (see Main's version composition). -/
   transitions : Nat := 0
-  /-- seconds since the last renewal, at the read -/
+  /-- seconds since the last renewal, at the read: a difference of two
+      whole-second floors, so the real age is in (age − 1, age + 1) — a bound
+      on the time left must use `HandoverDrive.leaseRemainingAt`, not this -/
   ageSeconds : Nat := 0
+  /-- `IO.monoMsNow` taken BEFORE the kubectl call that produced this reading
+      was started (its processing delay counts as elapsed time) -/
+  startedMs : Nat := 0
   deriving Repr, BEq
 
 /-- Get lease info including expiry check.
     Uses shell date arithmetic to determine if the lease has expired. -/
 def getLease (leaseName ns : String) : IO (Except String LeaseInfo) := do
   try
+    let startedMs ← IO.monoMsNow
     -- ONE kubectl GET for every field (holder, duration, renewTime,
     -- resourceVersion): the previous three separate reads were not a
     -- consistent snapshot — holder/renewTime could come from different
@@ -1010,7 +1016,7 @@ def getLease (leaseName ns : String) : IO (Except String LeaseInfo) := do
       let age := ageStr.trim.toNat?.getD 0
       return .ok { holderIdentity := holder.trim, leaseDurationSeconds := dur,
                    expired := age ≥ dur, resourceVersion := rv.trim,
-                   transitions := transStr.trim.toNat?.getD 0, ageSeconds := age }
+                   transitions := transStr.trim.toNat?.getD 0, ageSeconds := age, startedMs := startedMs }
     | _ => return .error s!"unexpected getLease output: {result.stdout}"
   catch e =>
     return .error s!"getLease error: {e}"

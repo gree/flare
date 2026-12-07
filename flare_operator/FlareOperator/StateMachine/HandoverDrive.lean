@@ -42,12 +42,18 @@ def leaseKept (identity holder : String) (expired : Bool) (epoch1 epoch2 : Nat) 
     before the next CAS of the same tick. -/
 def leaseReuseMs : Nat := 1500
 
-/-- The lease's age (s) at `nowMs`, from the reading the previous write of
-    this tick confirmed (`ageSec` at `seenMs`): the time since is added,
-    rounded up, so the time left is never overstated. `none` = too old, the
-    lease is read again. -/
-def leaseAgeNow (seenMs nowMs ageSec : Nat) : Option Nat :=
-  if nowMs < seenMs + leaseReuseMs then some (ageSec + (nowMs - seenMs + 999) / 1000) else none
+/-- A reading started at `startedMs` may stand in for a fresh one at `nowMs`
+    only within `leaseReuseMs`. -/
+def leaseReusable (startedMs nowMs : Nat) : Bool := nowMs < startedMs + leaseReuseMs
+
+/-- The time left (s) of a lease at `nowMs`, from a reading of `ageSec` whose
+    kubectl call was started at `startedMs`; never overstated. `ageSec` is a
+    difference of two whole-second floors (real age < ageSec + 1: the `+ 1`),
+    and everything from the start of the call to `nowMs` is counted as
+    elapsed, rounded up, so the call's own processing delay is covered:
+    `dur − (ageSec + 1) − ⌈(nowMs − startedMs) / 1000⌉`. -/
+def leaseRemainingAt (dur ageSec startedMs nowMs : Nat) : Int :=
+  (dur : Int) - ageSec - 1 - ((nowMs - startedMs + 999) / 1000 : Nat)
 
 /-- An entry whose phase (or whose continuation fields) the leader must write
     with the CAS before it sends. With the continuation off nothing is

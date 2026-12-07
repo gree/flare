@@ -243,12 +243,16 @@ def ErrorBound.violation (b : ErrorBound) (svc peer : LoadStats) : Option String
 def writeWaitMs : Nat := 20000
 
 /-- The master-absent window of each completed ordered handover in an
-    operator log: from the V1 map (the old master is demoted, the partition
-    has no master: `requested -> demoting`) to the pass that promotes the
-    successor and publishes V2 to every pod (`-> promoting`), both read from
-    the "(since start N ms)" of the operator's phase-change lines. Aborted
-    attempts have no window (the old master serves again). One value per
-    handover, in log order. -/
+    operator log: from the start of the V1 (demote) map's publication — the
+    first moment it can take effect on a pod, line "master-absent window
+    opens: V1 publish begins" — to the completion of the promoting map V2's
+    publication with every pod's confirmation, line "master-absent window
+    closes: V2 published and confirmed". A V2 publication that was not
+    confirmed in its own tick has no such line: the window then closes at the
+    handover's `promoting -> done` line (the successor confirmed master).
+    Both are read from the "(since start N ms)" of the operator's lines.
+    Aborted attempts have no window (the old master serves again). One value
+    per handover, in log order. -/
 def absentWindowsMs (log : String) : List Nat := Id.run do
   let since := fun (l : String) => match l.splitOn "(since start " with
     | _ :: r :: _ => (r.splitOn " ms").head?.bind String.toNat?
@@ -261,9 +265,10 @@ def absentWindowsMs (log : String) : List Nat := Id.run do
   for l in log.splitOn "\n" do
     match part l, since l with
     | some p, some t =>
-      if containsSubstr l " requested -> demoting after " then
+      if containsSubstr l "master-absent window opens: V1 publish begins" then
         starts := (p, t) :: starts.filter (·.1 != p)
-      else if containsSubstr l " -> promoting after " then
+      else if containsSubstr l "master-absent window closes: V2 published and confirmed"
+          || containsSubstr l " promoting -> done after " then
         match starts.lookup p with
         | some t0 =>
           out := out ++ [t - t0]

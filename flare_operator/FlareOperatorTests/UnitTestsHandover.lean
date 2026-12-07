@@ -501,10 +501,20 @@ def results : List (String × Bool) := Id.run do
                 && ok? { ent with phase := .promoting } 5 && !ok? { ent with phase := .preparing } 5
                 && !ok? { ent with phase := .rollingBack, hid := "x" } 3 && ok? { ent with phase := .rollingBack } 4
                 && (match HandoverDrive.casAllowed {} ent 1 with | .ok _ => true | .error _ => false))]
-  r := r ++ [("drive: a lease reading stands in for the next CAS of the tick only within 1.5 s and ages by the time since (rounded up); older, it is read again",
-              HandoverDrive.leaseAgeNow 1000 1000 3 == some 3 && HandoverDrive.leaseAgeNow 1000 1001 3 == some 4
-                && HandoverDrive.leaseAgeNow 1000 2499 3 == some 5 && HandoverDrive.leaseAgeNow 1000 2500 3 == none
-                && HandoverDrive.leaseAgeNow 1000 9000 0 == none)]
+  r := r ++ [("drive: a lease reading stands in for the next CAS only if its read started < 1.5 s ago (boundary 1499/1500 ms)",
+              HandoverDrive.leaseReusable 1000 1000 && HandoverDrive.leaseReusable 1000 2499
+                && !HandoverDrive.leaseReusable 1000 2500 && !HandoverDrive.leaseReusable 1000 9000)]
+  -- time left = dur − (age + 1) − ceil((now − started)/1000): the floor's +1 s and the read's own delay
+  r := r ++ [("drive: the time left counts the age's floor (+1 s) and everything since the read was started (rounded up); delta 0 keeps the +1",
+              HandoverDrive.leaseRemainingAt 15 3 1000 1000 == 11 && HandoverDrive.leaseRemainingAt 15 3 1000 1001 == 10
+                && HandoverDrive.leaseRemainingAt 15 3 1000 2000 == 10 && HandoverDrive.leaseRemainingAt 15 3 1000 2001 == 9
+                && HandoverDrive.leaseRemainingAt 15 14 1000 1000 == 0 && HandoverDrive.leaseRemainingAt 15 15 1000 1000 == -1)]
+  r := r ++ [("drive: age just under/over the CAS margin: age 9 of 15 s (5 s left) is written, age 10 (4 s) is not; a slow getLease (3.2 s) takes 4 s off; real age 3.999 s read as 3 is counted as ≥ 4 s",
+              (HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 9 0 0)).isSome
+                && (HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 10 0 0)).isNone
+                && HandoverDrive.leaseRemainingAt 15 3 0 3200 == 7 && HandoverDrive.leaseRemainingAt 15 3 0 0 == 11
+                && HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 9 0 1000) == none
+                && HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 8 0 1000) == some 4)]
   -- review of 0cf92ba (P1): a stale leader's delayed CAS of an older attempt
   -- must not overwrite a newer attempt; a new attempt starts only after the
   -- stored one is over

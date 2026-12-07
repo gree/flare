@@ -502,27 +502,27 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   -- failure, refusal or unknown outcome = false = nothing is sent this tick;
   -- the next tick reads the status again (the CAS is idempotent).
   let epochRef ← IO.mkRef (0 : Nat)
-  let leaseSeenRef ← IO.mkRef (none : Option (Nat × Bridge.LeaseInfo))
+  let leaseSeenRef ← IO.mkRef (none : Option Bridge.LeaseInfo)
   let casSave : Handover.Ledger → Handover.Entry → IO Bool := fun l x => do
     let no := fun (why : String) => do
       IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: {why}; the {x.phase} step is NOT taken this tick"
       pure false
-    -- the lease as the previous write of this tick confirmed it, less than
-    -- 1.5 s ago, stands in for a fresh read (the time since is taken off the
-    -- time left; the read after this write still confirms the holder)
+    -- the lease as the previous write of this tick confirmed it, its read
+    -- started less than 1.5 s ago, stands in for a fresh read (the time left
+    -- is leaseRemainingAt: the floor's +1 s and the time since the read was
+    -- started are taken off; the read after this write still confirms the holder)
     let t0 ← IO.monoMsNow
     let seen ← leaseSeenRef.get
     let l1r ← match seen with
-      | some (at_, li) =>
-        match HandoverDrive.leaseAgeNow at_ t0 li.ageSeconds with
-        | some age => pure (Except.ok { li with ageSeconds := age })
-        | none => Bridge.getLease leaseName ns
+      | some li =>
+        if HandoverDrive.leaseReusable li.startedMs t0 then pure (Except.ok li)
+        else Bridge.getLease leaseName ns
       | none => Bridge.getLease leaseName ns
     leaseSeenRef.set none
     match l1r with
     | .error err => no s!"the lease could not be read ({err})"
     | .ok l1 =>
-      let rem : Int := (l1.leaseDurationSeconds : Int) - l1.ageSeconds
+      let rem : Int := HandoverDrive.leaseRemainingAt l1.leaseDurationSeconds l1.ageSeconds l1.startedMs t0
       if l1.holderIdentity != identity || l1.expired then no "this operator does not hold the lease"
       else match HandoverDrive.casBound rem with
         | none => no s!"the lease has {rem} s left, less than the {HandoverDrive.casMarginSec} s the status write needs"
@@ -536,9 +536,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             | .error err => no s!"the lease could not be confirmed after the write ({err})"
             | .ok l2 =>
               if HandoverDrive.leaseKept identity l2.holderIdentity l2.expired ep l2.transitions
-                  ((l2.leaseDurationSeconds : Int) - l2.ageSeconds) then
+                  (HandoverDrive.leaseRemainingAt l2.leaseDurationSeconds l2.ageSeconds l2.startedMs (← IO.monoMsNow)) then
                 epochRef.set ep
-                leaseSeenRef.set (some (← IO.monoMsNow, l2))
+                leaseSeenRef.set (some l2)
                 handoverDirtyRef.set false
                 pure true
               else no "the lease or the leader epoch changed while the status was written"
@@ -564,6 +564,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let before := led
     out := {}
     let mut sent := false
+    -- the partitions whose V1 (demote) / V2 (promoting) map this tick commits,
+    -- with their start: the master-absent window is logged at the publish
+    let mut v1Sent : List (Nat × Nat) := []
+    let mut v2Sent : List (Nat × Nat) := []
     let mut transit := false
     for e in led.entries do
       let st ← stateRef.get
@@ -944,6 +948,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if ok && promoted then
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: promoting map committed as v{after.nodeMapVersion} (promotion gates passed)"
           sent := true
+          v2Sent := v2Sent ++ [(e.partition, e.startedMs)]
           e1 := Handover.recordSent e1 after.nodeMapVersion
           act := .none
         else
@@ -1005,6 +1010,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             (v, { Handover.apply cur e1 with nodeMapVersion := v })
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: {e1.phase} map committed as v{v}"
           sent := true
+          if e1.phase == .demoting then v1Sent := v1Sent ++ [(e.partition, e.startedMs)]
+          if e1.phase == .promoting then v2Sent := v2Sent ++ [(e.partition, e.startedMs)]
           pure (Handover.recordSent e1 v)
         else pure e1
       if e2.phase != loggedPhase then
@@ -1055,7 +1062,18 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         handoverDirtyRef.set true
         IO.eprintln s!"[flare-operator] WARNING: could not persist the handover ledger ({e}); will retry: {out.summary}"
     if sent then
-      let _ ← publish "handover"
+      -- the master-absent window (E2E NodeOpsSwitch reads these two lines):
+      -- it opens when the demote map V1 starts to be published (it can first
+      -- take effect on a pod from here) and closes when the promoting map V2's
+      -- publication has completed and every pod confirmed it
+      let pubStart ← IO.monoMsNow
+      for (p, st0) in v1Sent do
+        IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
+      let confirmed ← publish "handover"
+      let pubEnd ← IO.monoMsNow
+      for (p, st0) in v2Sent do
+        if confirmed then
+          IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
       -- a promotion published: the partition Service goes to the new master
       -- now, not a pass later (local kind 2026-10-28: per-request clients got
       -- ECONNREFUSED for ~1.3 s after the old master's preStop ended)

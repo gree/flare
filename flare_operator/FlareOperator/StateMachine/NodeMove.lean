@@ -994,27 +994,53 @@ def Toleration.tolerates (t : Toleration) (x : Taint) : Bool :=
   (t.effect.isEmpty || t.effect == x.effect)
     && (if t.key.isEmpty then t.op == "Exists" else t.key == x.key && (t.op == "Exists" || t.value == x.value))
 
-/-- a quantity ("100m", "2", "1500Mi", "1G") times `scale`, rounded up; none =
-    not understood (an exponent form is not) -/
+/-- all ASCII digits, at least one (`String.toNat?` also takes `_`) -/
+private def digitsNat? (s : String) : Option Nat :=
+  if s.isEmpty || !s.all Char.isDigit then none else s.toNat?
+
+/-- a Kubernetes quantity ("100m", "2", "1500Mi", "1G", "0.5", "1e3", "+2",
+    "12E6", "5u", "100n") times `scale`, rounded up. The grammar is the
+    apimachinery one: [+-] digits [. digits] then a binary suffix (Ki..Ei), a
+    decimal suffix (n u m k M G T P E) or an exponent (e/E [+-] digits). `none`
+    = not a valid quantity (also a negative one, an empty string, white space,
+    an exponent beyond ±40): the caller must not take it for 0. -/
 def parseQty (s : String) (scale : Nat) : Option Nat :=
-  let cs := s.trim.toList
-  let num := cs.takeWhile fun c => c.isDigit || c == '.'
-  let suf := String.mk (cs.dropWhile fun c => c.isDigit || c == '.')
-  let parts := (String.mk num).splitOn "."
-  let nd : Option (Nat × Nat) := match parts with
-    | [a] => (a.toNat?).map fun n => (n, 1)
-    | [a, b] => ((a ++ b).toNat?).map fun n => (n, 10 ^ b.length)
-    | _ => none
-  let mult : Option (Nat × Nat) := match suf with
-    | "" => some (1, 1) | "m" => some (1, 1000)
-    | "k" => some (1000, 1) | "M" => some (10 ^ 6, 1) | "G" => some (10 ^ 9, 1)
-    | "T" => some (10 ^ 12, 1) | "P" => some (10 ^ 15, 1) | "E" => some (10 ^ 18, 1)
-    | "Ki" => some (2 ^ 10, 1) | "Mi" => some (2 ^ 20, 1) | "Gi" => some (2 ^ 30, 1)
-    | "Ti" => some (2 ^ 40, 1) | "Pi" => some (2 ^ 50, 1) | "Ei" => some (2 ^ 60, 1)
-    | _ => none
-  match nd, mult with
-  | some (n, d), some (mn, md) => some ((n * mn * scale + d * md - 1) / (d * md))
-  | _, _ => none
+  let cs := s.toList
+  let body := match cs with | '+' :: r => some r | '-' :: _ => none | r => some r
+  match body with
+  | none => none
+  | some body =>
+    let ip := body.takeWhile Char.isDigit
+    let r1 := body.dropWhile Char.isDigit
+    let (fp, r2) := match r1 with
+      | '.' :: r => (r.takeWhile Char.isDigit, r.dropWhile Char.isDigit)
+      | r => ([], r)
+    if ip.isEmpty && fp.isEmpty then none
+    else
+      let digits := String.mk (ip ++ fp)
+      let fl := fp.length
+      -- the value is n / 10^fl * mn / md * 10^ex
+      let mult : Option (Nat × Nat × Int) := match String.mk r2 with
+        | "" => some (1, 1, 0) | "n" => some (1, 10 ^ 9, 0) | "u" => some (1, 10 ^ 6, 0) | "m" => some (1, 1000, 0)
+        | "k" => some (1000, 1, 0) | "M" => some (10 ^ 6, 1, 0) | "G" => some (10 ^ 9, 1, 0)
+        | "T" => some (10 ^ 12, 1, 0) | "P" => some (10 ^ 15, 1, 0) | "E" => some (10 ^ 18, 1, 0)
+        | "Ki" => some (2 ^ 10, 1, 0) | "Mi" => some (2 ^ 20, 1, 0) | "Gi" => some (2 ^ 30, 1, 0)
+        | "Ti" => some (2 ^ 40, 1, 0) | "Pi" => some (2 ^ 50, 1, 0) | "Ei" => some (2 ^ 60, 1, 0)
+        | _ =>
+          match r2 with
+          | c :: rest =>
+            if c == 'e' || c == 'E' then
+              let (neg, ds) := match rest with | '-' :: d => (true, d) | '+' :: d => (false, d) | d => (false, d)
+              (digitsNat? (String.mk ds)).bind fun e =>
+                if e > 40 then none else some (1, 1, if neg then -(e : Int) else (e : Int))
+            else none
+          | [] => none
+      match digitsNat? digits, mult with
+      | some n, some (mn, md, ex) =>
+        let num := n * mn * (if ex > 0 then 10 ^ ex.toNat else 1)
+        let den := 10 ^ fl * md * (if ex < 0 then 10 ^ (-ex).toNat else 1)
+        some ((num * scale + den - 1) / den)
+      | _, _ => none
 
 /-- a required podAntiAffinity term (the labelSelector none = matches no pod) -/
 structure AntiTerm where
@@ -1034,6 +1060,9 @@ structure PodFact where
   labels : List (String × String) := []
   cpuM : Nat := 0
   memB : Nat := 0
+  /-- non-empty: the requests could not be understood (an invalid quantity, a
+      form this does not model); cpuM / memB are then NOT to be used -/
+  reqUnknown : String := ""
   tolerations : List Toleration := []
   nodeSelector : List (String × String) := []
   /-- required nodeAffinity (terms) -/
@@ -1042,23 +1071,55 @@ structure PodFact where
   deriving Repr, BEq, Inhabited
 
 open Lean in
-private def containerReq (c : Json) (k : String) (scale : Nat) : Nat :=
-  ((parseQty (jstr c ["resources", "requests", k]) scale).getD 0)
+/-- one resource of one container: absent = 0, present and not a valid
+    quantity = none -/
+private def containerReq (c : Json) (k : String) (scale : Nat) : Option Nat :=
+  match jat c ["resources", "requests", k] with
+  | Json.null => some 0
+  | Json.str q => parseQty q scale
+  | _ => none
+
+open Lean in
+/-- A pod's effective request of one resource, as the scheduler computes it:
+    max(sum of the containers + the restartable init containers (sidecars,
+    restartPolicy Always), each init container + the sidecars started before
+    it) + spec.overhead. A restartPolicy other than Always on an init
+    container is a form this does not know: none. -/
+private def effectiveReq (j : Json) (k : String) (scale : Nat) : Option Nat := do
+  let mut sum := 0
+  for c in jlist (jat j ["spec", "containers"]) do
+    sum := sum + (← containerReq c k scale)
+  let mut sidecars := 0
+  let mut peak := 0
+  for c in jlist (jat j ["spec", "initContainers"]) do
+    let r ← containerReq c k scale
+    match jat c ["restartPolicy"] with
+    | Json.null => peak := max peak (r + sidecars)
+    | Json.str "Always" => sidecars := sidecars + r; peak := max peak sidecars
+    | _ => none
+  let oh ← match jat j ["spec", "overhead", k] with
+    | Json.null => some 0
+    | Json.str q => parseQty q scale
+    | _ => none
+  return max (sum + sidecars) peak + oh
 
 open Lean in
 /-- a `kubectl get pod -o json` (or one item of a list) -/
 def PodFact.ofJson (j : Json) : PodFact :=
-  let cs := jlist (jat j ["spec", "containers"])
-  let ics := jlist (jat j ["spec", "initContainers"])
-  let sum := fun (k : String) (scale : Nat) => cs.foldl (fun a c => a + containerReq c k scale) 0
-  let imax := fun (k : String) (scale : Nat) => ics.foldl (fun a c => max a (containerReq c k scale)) 0
+  let cpu := effectiveReq j "cpu" 1000
+  let mem := effectiveReq j "memory" 1
+  let unknown :=
+    if jhas j ["spec", "resources"] then "pod-level spec.resources is not modelled"
+    else if cpu.isNone then "a cpu request or overhead is not a valid quantity (or an init container has an unknown restartPolicy)"
+    else if mem.isNone then "a memory request or overhead is not a valid quantity (or an init container has an unknown restartPolicy)"
+    else ""
   let aff := jat j ["spec", "affinity", "nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution", "nodeSelectorTerms"]
   let antiTerms := jlist (jat j ["spec", "affinity", "podAntiAffinity", "requiredDuringSchedulingIgnoredDuringExecution"])
   let phase := jstr j ["status", "phase"]
   { name := jstr j ["metadata", "name"], «namespace» := jstr j ["metadata", "namespace"],
     node := jstr j ["spec", "nodeName"], done := phase == "Succeeded" || phase == "Failed",
     labels := jpairs (jat j ["metadata", "labels"]),
-    cpuM := max (sum "cpu" 1000) (imax "cpu" 1000), memB := max (sum "memory" 1) (imax "memory" 1),
+    cpuM := cpu.getD 0, memB := mem.getD 0, reqUnknown := unknown,
     tolerations := (jlist (jat j ["spec", "tolerations"])).map fun t =>
       { key := jstr t ["key"], op := (let o := jstr t ["operator"]; if o.isEmpty then "Equal" else o),
         value := jstr t ["value"], effect := jstr t ["effect"] },
@@ -1082,19 +1143,25 @@ structure NodeFact where
   cpuM : Nat := 0
   memB : Nat := 0
   pods : Nat := 110
+  /-- non-empty: the allocatable could not be understood -/
+  allocUnknown : String := ""
   deriving Repr, BEq, Inhabited
 
 open Lean in
 def NodeFact.ofJson (j : Json) : NodeFact :=
+  let cpu := parseQty (jstr j ["status", "allocatable", "cpu"]) 1000
+  let mem := parseQty (jstr j ["status", "allocatable", "memory"]) 1
+  let podsJ := jat j ["status", "allocatable", "pods"]
+  let pods := match podsJ with | Json.str x => digitsNat? x | Json.null => some 110 | _ => none
   { name := jstr j ["metadata", "name"],
     ready := (jlist (jat j ["status", "conditions"])).any fun c => jstr c ["type"] == "Ready" && jstr c ["status"] == "True",
     unschedulable := jat j ["spec", "unschedulable"] == Json.bool true,
     taints := (jlist (jat j ["spec", "taints"])).map fun t =>
       { key := jstr t ["key"], value := jstr t ["value"], effect := jstr t ["effect"] },
     labels := jpairs (jat j ["metadata", "labels"]),
-    cpuM := (parseQty (jstr j ["status", "allocatable", "cpu"]) 1000).getD 0,
-    memB := (parseQty (jstr j ["status", "allocatable", "memory"]) 1).getD 0,
-    pods := ((jstr j ["status", "allocatable", "pods"]).toNat?).getD 110 }
+    cpuM := cpu.getD 0, memB := mem.getD 0, pods := pods.getD 110,
+    allocUnknown := if cpu.isNone then "cpu allocatable" else if mem.isNone then "memory allocatable"
+      else if pods.isNone then "pods allocatable" else "" }
 
 /-- a PersistentVolume as the start decision needs it -/
 structure PvInfo where
@@ -1211,7 +1278,10 @@ def nodeReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (
           && sel.all (·.holds p.labels "")
           && ((nodes.find? (·.name == p.node)).bind (·.labels.lookup t.topologyKey)) == some tv
     | _, _ => false
-  [ if !n.ready then some "not Ready" else none,
+  [ if !pod.reqUnknown.isEmpty then some s!"checked without the pod's requests ({pod.reqUnknown})" else none,
+    if !n.allocUnknown.isEmpty then some s!"with an allocatable that cannot be understood ({n.allocUnknown})" else none,
+    if here.any (!·.reqUnknown.isEmpty) then some "holding a pod whose requests cannot be understood" else none,
+    if !n.ready then some "not Ready" else none,
     if n.unschedulable then some "cordoned (unschedulable)" else none,
     (n.taints.find? fun t => (t.effect == "NoSchedule" || t.effect == "NoExecute")
         && !pod.tolerations.any (·.tolerates t)).map fun t => s!"tainted {t.key}:{t.effect}, which the pod does not tolerate",
@@ -1251,7 +1321,7 @@ structure MovePlan where
     every pass). keep first (the data is reused, nothing is copied), then
     reseed, else blocked with both reasons. `vols` = the pod's claims as read
     (`.error`: not readable, never taken for "no claim"). -/
-def planMove (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact)
+private def planMoveCore (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact)
     (vols : Except String (List VolRead)) : MovePlan :=
   match vols with
   | .error e => { choice := .blocked s!"its volumes could not be read ({e})" }
@@ -1297,6 +1367,25 @@ def planMove (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact)
       | some p => if !reseedNodes.isEmpty then { choice := .reseed p reseedNodes, reseedNodes := rn }
                   else { choice := .blocked s!"no node can take over its data. keep: {keepWhy}. reseed: {reseedWhy}" }
       | none => { choice := .blocked s!"no node can take over its data. keep: {keepWhy}. reseed: not possible ({reseedWhy})" }
+
+def planMove (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact)
+    (vols : Except String (List VolRead)) : MovePlan :=
+  match vols with
+  | .ok (_ :: _) =>
+    if !pod.reqUnknown.isEmpty then
+      { choice := .blocked s!"its resource requests cannot be understood ({pod.reqUnknown}), so no node can be checked; nothing is changed" }
+    else planMoveCore nodes pod placed vols
+  | _ => planMoveCore nodes pod placed vols
+
+/-- The nodes a plan offers: the keep nodes and the reseed nodes; for a pod
+    without a claim every node that passes `nodeReject`; none when blocked.
+    Shared by the move and the readiness check. -/
+def MovePlan.candidates (plan : MovePlan) (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) : List String :=
+  match plan.choice with
+  | .noVolume => (nodes.filter fun n => (nodeReject nodes pod placed n).isNone).map (·.name)
+  | .blocked _ => []
+  | .keep ns => (ns ++ plan.reseedNodes).eraseDups
+  | .reseed _ ns => (ns ++ plan.reseedNodes).eraseDups
 
 /-- A flared pod on a cordoned node, with what the start decision needs. -/
 structure Cand where

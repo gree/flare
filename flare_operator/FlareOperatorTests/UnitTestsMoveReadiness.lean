@@ -27,7 +27,14 @@ private def vr : VolRead :=
 private def nodes : List NodeFact :=
   [nd "a1" "za", nd "a2" "za", nd "a3" "za", nd "b1" "zb", nd "b2" "zb", nd "b3" "zb"]
 private def flared : List PodFact := [fp "p0" "a1", fp "p1" "a2", fp "p2" "b1", fp "p3" "b2"]
-private def volsOk : List (String × Except String (List VolRead)) := flared.map fun p => (p.name, .ok [vr])
+/-- the claim of a pod in zone `z`: its volume is pinned to the zone and the class provisions there only -/
+private def vrZ (z : String) : VolRead :=
+  { vr with pv := .ok { pvi with hasAffinity := true, affinity := [[{ key := zk, op := "In", values := [z] }]] },
+            sc := .ok { provisioner := "example.csi/disk", allowedTopologies := [[{ key := zk, op := "In", values := [z] }]] } }
+private def zoneOfPod (p : PodFact) : String := if p.node.startsWith "a" then "za" else "zb"
+private def volsOf (ps : List PodFact) : List (String × Except String (List VolRead)) :=
+  ps.map fun p => (p.name, .ok [vrZ (zoneOfPod p)])
+private def volsOk : List (String × Except String (List VolRead)) := volsOf flared
 
 private def moveBase : Move :=
   { id := "mv1-u1", node := "w1", pod := "p0", podUid := "u1", key := "k0", role := "slave", partition := 0,
@@ -79,6 +86,7 @@ def results : List (String × Bool) := Id.run do
   -- storage
   let staticVol : List (String × Except String (List VolRead)) :=
     [("p0", .ok [{ vr with sc := .ok { provisioner := "kubernetes.io/no-provisioner" } }])]
+  let staticVol2 := volsOk.map fun (n, v) => if n == "p0" then (n, (staticVol.head!).2) else (n, v)
   let s := readiness zk nodes flared flared staticVol
   r := r ++ [("readiness: a static (no-provisioner) claim cannot be re-created -> StorageNotReseedable, naming the pod",
               !s.ok && s.reason == "StorageNotReseedable" && mentions s.message "p0" && mentions s.message "no-provisioner")]
@@ -91,8 +99,58 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("readiness: pods without a claim (tmpfs) need no storage finding",
               (readiness zk nodes flared flared (flared.map fun p => (p.name, .ok []))).ok)]
   r := r ++ [("readiness: both findings are in the message, NoSpareNode is the reason",
-              let x := readiness zk tight flared flared staticVol
+              let x := readiness zk tight flared flared staticVol2
               x.reason == "NoSpareNode" && mentions x.message "zone zb" && mentions x.message "no-provisioner")]
+  -- per pod: the plan's own function decides (no false green)
+  -- p1 asks for more than the spare node of its zone has free; p0 fits: one usable pod must not make the zone green
+  let big := flared.map fun p => if p.name == "p1" then { p with memB := 6 * GiB } else p
+  let nodesBusy := nodes.map fun n => if n.name == "a3" then { n with memB := 4 * GiB } else n
+  let fg := readiness zk nodesBusy big big volsOk
+  r := r ++ [("readiness: one pod fits the zone's spare node but another does not -> NoSpareNode naming the pod that does not (no false green)",
+              !fg.ok && fg.reason == "NoSpareNode" && mentions fg.message "pod p1" && mentions fg.message "zone za"
+              && !mentions fg.message "pod p0")]
+  -- the pods of one zone differ in their volumes' zone: the spare node of the zone does not serve a pod pinned elsewhere
+  let pinned := volsOk.map fun (n, v) => if n == "p0" then (n, .ok [vrZ "zb"]) else (n, v)
+  let pn := readiness zk (nodes.filter fun n => n.name != "b3") flared flared pinned
+  r := r ++ [("readiness: a pod whose volume is pinned to a zone with no spare node is not served by a spare node elsewhere",
+              !pn.ok && pn.reason == "NoSpareNode" && mentions pn.message "pod p0")]
+  -- a pod whose nodeAffinity excludes the spare node
+  let aff := flared.map fun p => if p.name == "p3" then { p with affinity := [[{ key := "kubernetes.io/hostname", op := "In", values := ["b1", "b2"] }]] } else p
+  r := r ++ [("readiness: a pod whose nodeAffinity excludes the spare node -> NoSpareNode naming it",
+              let x := readiness zk nodes aff aff volsOk
+              !x.ok && mentions x.message "pod p3" && !mentions x.message "pod p2")]
+  -- unknown requests: fail closed, for the pod and for the node it would join
+  let unk := flared.map fun p => if p.name == "p2" then { p with reqUnknown := "bad quantity" } else p
+  r := r ++ [("readiness: a pod whose requests cannot be understood has no place (fail closed), with a claim or without",
+              let a := readiness zk nodes unk unk volsOk
+              let b := readiness zk nodes unk unk []
+              !a.ok && a.reason == "NoSpareNode" && mentions a.message "pod p2" && mentions a.message "cannot be understood"
+              && !b.ok && mentions b.message "pod p2")]
+  let unkOn := nodes.map fun n => if n.name == "b3" then { n with allocUnknown := "memory allocatable" } else n
+  r := r ++ [("readiness: a spare node whose allocatable cannot be understood does not count",
+              (readiness zk unkOn flared flared volsOk).reason == "NoSpareNode")]
+  let hogOn := flared ++ [{ fp "other" "b3" with reqUnknown := "bad" }]
+  r := r ++ [("readiness: a spare node holding a pod with unknown requests does not count",
+              (readiness zk nodes flared hogOn volsOk).reason == "NoSpareNode")]
+  -- readiness True never meets a blocked plan on the same facts (they share planMove)
+  let variants : List (List NodeFact × List PodFact × List PodFact) :=
+    [(nodes, flared, flared), (tight, flared, flared), (nodesBusy, big, big), (cordoned, flared, flared), (nodes, flared, busy),
+     (nodes, aff, aff), (nodes, unk, unk), (unkOn, flared, flared), (nodes.filter (·.name != "a3"), flared, flared),
+     (nodes, flared, flared ++ [{ fp "z1" "a3" with cpuM := 3900 }]), (small, flared, flared)]
+  let shares := variants.all fun (ns, fl, pl) =>
+    let vs := volsOf fl
+    let rd := readiness zk ns fl pl vs
+    !rd.ok || fl.all fun p =>
+      let cord := ns.map fun n => if n.name == p.node then { n with unschedulable := true } else n
+      match (planMove cord p pl ((vs.lookup p.name).getD (.ok []))).choice with
+      | .blocked _ => false
+      | _ => true
+  r := r ++ [("readiness: whenever it is True, the cordon move's plan (same planMove) is not blocked for any flared pod (shared function)",
+              shares && variants.any fun (ns, fl, pl) => (readiness zk ns fl pl (volsOf fl)).ok)]
+  r := r ++ [("readiness: a keep-only claim (cannot be re-created) is StorageNotReseedable even though a keep node exists",
+              let kp := volsOk.map fun (n, v) => if n == "p3" then (n, .ok [{ vrZ "zb" with sc := .ok { provisioner := "kubernetes.io/no-provisioner" } }]) else (n, v)
+              let x := readiness zk nodes flared flared kp
+              !x.ok && x.reason == "StorageNotReseedable" && mentions x.message "p3")]
   -- actual failures
   r := r ++ [("cannotPlace: a move whose recreated pod is Unschedulable, or whose volume failed to provision, is flagged; a finished one is not",
               !moveBase.cannotPlace

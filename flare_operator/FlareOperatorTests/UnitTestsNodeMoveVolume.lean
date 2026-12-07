@@ -128,10 +128,10 @@ def results : List (String × Bool) := Id.run do
               let sc := ScInfo.ofJson j
               sc.provisioner == "example.csi/disk" && sc.allowedTopologies == [[{ key := zk, op := "In", values := ["a", "b"] }]])]
   -- ── quantities, node and pod JSON ──────────────────────────────────
-  r := r ++ [("plan: quantities (cpu 100m / 2 / 1.5, memory 128Mi / 1Gi / 1G / 512, rounded up; an exponent is not understood)",
+  r := r ++ [("plan: quantities (cpu 100m / 2 / 1.5, memory 128Mi / 1Gi / 1G / 512, rounded up; an exponent is understood too, see the next check)",
               parseQty "100m" 1000 == some 100 && parseQty "2" 1000 == some 2000 && parseQty "1.5" 1000 == some 1500
               && parseQty "128Mi" 1 == some (128 * 1048576) && parseQty "1Gi" 1 == some GiB && parseQty "1G" 1 == some 1000000000
-              && parseQty "512" 1 == some 512 && parseQty "1e3" 1 == none && parseQty "" 1 == none && parseQty "x" 1 == none)]
+              && parseQty "512" 1 == some 512 && parseQty "1e3" 1 == some 1000 && parseQty "" 1 == none && parseQty "x" 1 == none)]
   r := r ++ [("plan: a node's JSON (Ready, unschedulable, taints, labels, allocatable) is read",
               let j := (Lean.Json.parse "{\"metadata\":{\"name\":\"w2\",\"labels\":{\"topology.example/zone\":\"b\"}},\"spec\":{\"unschedulable\":true,\"taints\":[{\"key\":\"dedicated\",\"value\":\"x\",\"effect\":\"NoSchedule\"}]},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}],\"allocatable\":{\"cpu\":\"3920m\",\"memory\":\"8Gi\",\"pods\":\"50\"}}}").toOption.getD Lean.Json.null
               let n := NodeFact.ofJson j
@@ -450,6 +450,78 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("reseed: the move without its step record does nothing",
               let m := { rmv .verify with rs := none }
               actOf (step rcfg m (robs 6000 (some oldPod) (ro))) == .none && (step rcfg m (robs 6000 (some oldPod) (ro))).1.held)]
+  -- ── Kubernetes quantities, effective requests (fail closed) ─────────
+  let q := fun (x : String) (sc : Nat) => parseQty x sc
+  r := r ++ [("quantity: binary suffixes Ki Mi Gi Ti Pi Ei",
+              q "1Ki" 1 == some 1024 && q "1Mi" 1 == some (2 ^ 20) && q "1Gi" 1 == some (2 ^ 30) && q "1Ti" 1 == some (2 ^ 40)
+              && q "1Pi" 1 == some (2 ^ 50) && q "1Ei" 1 == some (2 ^ 60) && q "10Ki" 1 == some 10240)]
+  r := r ++ [("quantity: decimal suffixes k M G T P E (and E is a suffix, not an exponent)",
+              q "1k" 1 == some 1000 && q "1M" 1 == some (10 ^ 6) && q "1G" 1 == some (10 ^ 9) && q "1T" 1 == some (10 ^ 12)
+              && q "1P" 1 == some (10 ^ 15) && q "1E" 1 == some (10 ^ 18) && q "2k" 1000 == some 2000000)]
+  r := r ++ [("quantity: milli / micro / nano round up (500m cpu, 1u and 1n are 1 milli)",
+              q "m" 1000 == none && q "500m" 1 == some 1 && q "1500m" 1000 == some 1500 && q "1u" 1000 == some 1
+              && q "1n" 1000 == some 1 && q "2500u" 1000 == some 3 && q "1000000u" 1 == some 1 && q "1500m" 1 == some 2)]
+  r := r ++ [("quantity: exponent forms 1e3, 1E3, 12e-1, 1e+2, 2.5e2, 0e5",
+              q "1e3" 1 == some 1000 && q "1E3" 1 == some 1000 && q "12e-1" 1 == some 2 && q "1e+2" 1 == some 100
+              && q "2.5e2" 1 == some 250 && q "0e5" 1 == some 0 && q "1e3" 1000 == some 1000000 && q "129e6" 1 == some 129000000)]
+  r := r ++ [("quantity: decimals and signs (0.5, .5, 5., 1.25Gi, +2, 0)",
+              q "0.5" 1000 == some 500 && q ".5" 1000 == some 500 && q "5." 1 == some 5 && q "1.25Gi" 1 == some (5 * 2 ^ 28)
+              && q "+2" 1000 == some 2000 && q "0" 1 == some 0 && q "0.0001" 1000 == some 1)]
+  r := r ++ [("quantity: invalid values are unknown, never 0 (empty, white space, -1, ., 1..2, 1.2.3, 1Gi2, 1ki, 1mi, 1e, 1e+, 1e999, 1 Gi, x, Gi, 1_0)",
+              ["", " 1", "1 ", "-1", ".", "1..2", "1.2.3", "1Gi2", "1ki", "1mi", "1e", "1e+", "1e999", "1 Gi", "x", "Gi", "1_0", "+", "--1", "1K"].all
+                fun x => (q x 1).isNone)]
+  let podJ := fun (spec : String) =>
+    PodFact.ofJson ((Lean.Json.parse ("{\"metadata\":{\"name\":\"p\"},\"spec\":" ++ spec ++ "}")).toOption.getD Lean.Json.null)
+  let ct := fun (cpu mem : String) => "{\"resources\":{\"requests\":{\"cpu\":\"" ++ cpu ++ "\",\"memory\":\"" ++ mem ++ "\"}}}"
+  let sc := fun (cpu mem : String) => "{\"restartPolicy\":\"Always\",\"resources\":{\"requests\":{\"cpu\":\"" ++ cpu ++ "\",\"memory\":\"" ++ mem ++ "\"}}}"
+  let f1 := podJ ("{\"containers\":[" ++ ct "1" "1Gi" ++ "," ++ ct "250m" "1e9" ++ "]}")
+  r := r ++ [("requests: containers are summed (exponent memory counted, not zero)",
+              f1.reqUnknown.isEmpty && f1.cpuM == 1250 && f1.memB == GiB + 1000000000)]
+  let f2 := podJ ("{\"containers\":[" ++ ct "1" "1Gi" ++ "],\"initContainers\":[" ++ ct "4" "512Mi" ++ "," ++ ct "2" "4Gi" ++ "]}")
+  r := r ++ [("requests: a regular init container larger than the containers sets the pod's request (max per resource)",
+              f2.reqUnknown.isEmpty && f2.cpuM == 4000 && f2.memB == 4 * GiB)]
+  let f3 := podJ ("{\"containers\":[" ++ ct "1" "1Gi" ++ "],\"initContainers\":[" ++ sc "500m" "256Mi" ++ "," ++ ct "2" "100Mi" ++ "]}")
+  r := r ++ [("requests: a sidecar init container (restartPolicy Always) is added to the sum and to the later init containers",
+              -- steady: 1 + 0.5 = 1.5 cpu, 1Gi + 256Mi; init: 2 + 0.5 = 2.5 cpu (peak), 100Mi + 256Mi
+              f3.reqUnknown.isEmpty && f3.cpuM == 2500 && f3.memB == GiB + 256 * 1048576)]
+  let f4 := podJ ("{\"containers\":[" ++ ct "1" "1Gi" ++ "],\"initContainers\":[" ++ ct "3" "100Mi" ++ "," ++ sc "500m" "2Gi" ++ "]}")
+  r := r ++ [("requests: an init container before the sidecar does not carry it; the sidecar still counts in the steady sum",
+              f4.reqUnknown.isEmpty && f4.cpuM == 3000 && f4.memB == 3 * GiB)]
+  let f5 := podJ ("{\"overhead\":{\"cpu\":\"250m\",\"memory\":\"120Mi\"},\"containers\":[" ++ ct "1" "1Gi" ++ "]}")
+  r := r ++ [("requests: spec.overhead is added", f5.reqUnknown.isEmpty && f5.cpuM == 1250 && f5.memB == GiB + 120 * 1048576)]
+  r := r ++ [("requests: no requests at all is a real 0 (best effort), not unknown",
+              let f := podJ "{\"containers\":[{\"name\":\"a\"}]}"
+              f.reqUnknown.isEmpty && f.cpuM == 0 && f.memB == 0)]
+  r := r ++ [("requests: an invalid quantity (container, init container, overhead) makes the pod unknown",
+              !(podJ ("{\"containers\":[" ++ ct "1" "1Gix" ++ "]}")).reqUnknown.isEmpty
+              && !(podJ ("{\"containers\":[" ++ ct "oops" "1Gi" ++ "]}")).reqUnknown.isEmpty
+              && !(podJ ("{\"containers\":[" ++ ct "1" "1Gi" ++ "],\"initContainers\":[" ++ ct "-1" "1Gi" ++ "]}")).reqUnknown.isEmpty
+              && !(podJ ("{\"overhead\":{\"cpu\":\"x\"},\"containers\":[" ++ ct "1" "1Gi" ++ "]}")).reqUnknown.isEmpty)]
+  r := r ++ [("requests: forms that are not modelled are refused (init restartPolicy other than Always, spec.resources)",
+              !(podJ ("{\"containers\":[" ++ ct "1" "1Gi" ++ "],\"initContainers\":[{\"restartPolicy\":\"Never\"}]}")).reqUnknown.isEmpty
+              && !(podJ ("{\"resources\":{\"requests\":{\"cpu\":\"1\"}},\"containers\":[" ++ ct "1" "1Gi" ++ "]}")).reqUnknown.isEmpty)]
+  -- the plan and the nodes with unknown requests
+  let nodeJ := fun (cpu mem : String) =>
+    NodeFact.ofJson ((Lean.Json.parse ("{\"metadata\":{\"name\":\"w9\"},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}],\"allocatable\":{\"cpu\":\"" ++ cpu ++ "\",\"memory\":\"" ++ mem ++ "\"}}}")).toOption.getD Lean.Json.null)
+  r := r ++ [("nodes: allocatable in any valid form is read; an invalid one is unknown and the node is rejected",
+              let n := nodeJ "4" "16e9"
+              let bad := nodeJ "4" "lots"
+              n.allocUnknown.isEmpty && n.cpuM == 4000 && n.memB == 16000000000
+              && !bad.allocUnknown.isEmpty && (nodeReject [bad] ({ name := "x" } : PodFact) [] bad).isSome)]
+  let nodeA : NodeFact := { name := "n1", cpuM := 4000, memB := 8 * GiB }
+  let podA : PodFact := { name := "x", «namespace» := "ns", cpuM := 1000, memB := GiB }
+  let hog := podJ ("{\"nodeName\":\"n1\",\"containers\":[" ++ ct "1" "9Gx" ++ "]}")
+  let hogOnN1 := { hog with node := "n1" }
+  r := r ++ [("plan: a placed pod whose requests are unknown excludes its node (not counted as 0)",
+              (nodeReject [nodeA] podA [] nodeA).isNone && (nodeReject [nodeA] podA [hogOnN1] nodeA).isSome)]
+  let unkPod : PodFact := { podA with reqUnknown := "bad" }
+  let vrOk : VolRead := { claim := "c", uid := "cu", scName := "fast", volumeName := "pv", pv := .ok { name := "pv", uid := "pu", reclaim := "Delete", provisionedBy := "example.csi/disk" }, sc := .ok { provisioner := "example.csi/disk" } }
+  r := r ++ [("plan: the pod's own unknown requests make a claim-carrying plan blocked, with the reason (nothing is changed)",
+              match (planMove [nodeA] unkPod [] (.ok [vrOk])).choice with
+              | .blocked w => decide ((w.splitOn "cannot be understood").length > 1)
+              | _ => false)]
+  r := r ++ [("plan: the same pod with understood requests has a place (so the block above is the unknown, not the nodes)",
+              match (planMove [nodeA] podA [] (.ok [vrOk])).choice with | .keep _ => true | _ => false)]
   return r
 
 end FlareOperator.UnitTestsNodeMoveVolume

@@ -455,9 +455,13 @@ public:
 
 	// the runner waits for the master's snapshot connection of its attempt; the connection is marked as
 	// being received (a new hello's adoption shuts it)
-	shared_connection_tcp wait_snapshot(int timeout_ms, const int* stopping) {
+	// A newer session voids the attempt (adoption advances the token): the wait ends then, not at the timeout.
+	shared_connection_tcp wait_snapshot(int timeout_ms, const int* stopping, uint64_t gen, const std::string& attempt_id) {
 		pthread_mutex_lock(&this->_mu);
 		for (int left = timeout_ms; !this->_pending && left > 0 && !__atomic_load_n(stopping, __ATOMIC_SEQ_CST); left -= 100) {
+			if (!this->_gate_attempt_is_unlocked(gen, attempt_id)) {
+				break;
+			}
 			struct timespec ts;
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_nsec += 100 * 1000000L;
@@ -483,6 +487,15 @@ public:
 	}
 
 private:
+	// attempt_is takes the fencing lock, which a commit may hold for a while: never wait for it with _mu held
+	// in the other order (adopt takes the gate first, then _mu), so ask without _mu
+	bool _gate_attempt_is_unlocked(uint64_t gen, const std::string& attempt_id) {
+		pthread_mutex_unlock(&this->_mu);
+		const bool r = this->_gate.attempt_is(gen, attempt_id);
+		pthread_mutex_lock(&this->_mu);
+		return r;
+	}
+
 	int							_partition;
 	dial::fencing_gate			_gate;
 	pthread_mutex_t				_adopt_mu;
@@ -1283,7 +1296,7 @@ private:
 			}
 		}
 		// 2. the master's connection for this attempt (accepted by the listener only if it matches the session and the attempt)
-		shared_connection_tcp snap = this->_slot->wait_snapshot(this->_c.snapshot_connect_wait_ms, this->_stopping);
+		shared_connection_tcp snap = this->_slot->wait_snapshot(this->_c.snapshot_connect_wait_ms, this->_stopping, gen, attempt);
 		if (!snap) {
 			this->_set_error("seed: the master did not open the snapshot connection");
 			log_warning("partition %d: no snapshot connection of attempt %s arrived within %d ms", this->_p.partition, attempt.c_str(), this->_c.snapshot_connect_wait_ms);

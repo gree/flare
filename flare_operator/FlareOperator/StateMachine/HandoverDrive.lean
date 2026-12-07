@@ -133,6 +133,17 @@ def committedKeys (e : Entry) (rs : List (String × Reading)) : List String :=
       | some r => if r.committed e b v2 then some k else none
       | none => none
 
+/-- The entry with the replicas these readings confirm committed added (the
+    same predicate as `committedKeys`: binding, no pending, epoch, master_id,
+    map version ≥ V2). Used by the poll right after the targeted send. -/
+def confirmCommitted (e : Entry) (rs : List (String × Reading)) : Entry :=
+  { e with committed := (e.committed ++ committedKeys e rs).eraseDups }
+
+/-- Every prepared replica (at least one) is recorded committed: the step of
+    committingReplicas that goes on to promoting. -/
+def allCommitted (e : Entry) : Bool :=
+  !e.prepared.isEmpty && e.prepared.all fun (k, _) => e.committed.contains k
+
 /-- EVERY prepared replica was read fresh, bound the same, and still pending
     (an unreadable replica is never zero). -/
 def zeroProven (e : Entry) (rs : List (String × Reading)) : Bool :=

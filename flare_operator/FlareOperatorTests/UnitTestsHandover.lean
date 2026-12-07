@@ -534,6 +534,15 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.committedKeys ent [("r1:12121", rd "u2|b2|c2" "v1 replica h 0 s a 9:e 5 M 1 i" "9:e" 9)] == []
                 && HandoverDrive.committedKeys ent [("r1:12121", { rd "u2|b2|c2" "-" "9:e" 9 with masterId := some "X" })] == []
                 && HandoverDrive.committedKeys { ent with v2 := none } good == [])]
+  let all2 := [("r1:12121", rd "u2|b2|c2" "-" "9:e" 9), ("r2:12121", rd "u3|b3|c3" "-" "9:e" 9)]
+  let e1c := HandoverDrive.confirmCommitted ent good
+  let e2c := HandoverDrive.confirmCommitted e1c all2
+  r := r ++ [("drive: the poll right after the targeted send adds only replicas the committed predicate confirms (no pending, epoch, master_id, version ≥ V2, binding), keeps earlier ones, and goes on to promoting only when every prepared replica is committed",
+              e1c.committed == ["r1:12121"] && !HandoverDrive.allCommitted e1c
+                && e2c.committed == ["r1:12121", "r2:12121"] && HandoverDrive.allCommitted e2c
+                && (HandoverDrive.confirmCommitted ent [("r1:12121", { rd "u2|b2|c2" "-" "9:e" 9 with binding := some "u9|b2|c2" })]).committed == []
+                && (HandoverDrive.confirmCommitted ent [("r1:12121", { rd "u2|b2|c2" "-" "9:e" 9 with pending := some "v1 replica h 0 s a 9:e 5 M 1 i" })]).committed == []
+                && !HandoverDrive.allCommitted { ent with prepared := [] })]
   let pend := "v1 replica p0-a1-1100 0 s:12121 8:e 9:e 500 M 99999 inc"
   let p1 := ("r1:12121", rd "u2|b2|c2" pend "8:e" 8)
   let pending := [p1, ("r2:12121", rd "u3|b3|c3" pend "8:e" 8)]

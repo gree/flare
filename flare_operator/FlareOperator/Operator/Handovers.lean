@@ -546,7 +546,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         continue
       -- the two reads are independent and each is a kubectl exec (seconds
       -- under load): they run side by side, the tick pays for one
-      let oldTask ← IO.asTask (prio := .dedicated) (podStatsOf e.oldMaster ns)
+      -- (committingReplicas asks nothing of the old master's own counters:
+      -- its terminating pod's exec is not paid for in every tick of the wait)
+      let oldTask ← IO.asTask (prio := .dedicated)
+        (if e.phase == .committingReplicas then pure none else podStatsOf e.oldMaster ns)
       let succOut ← podStatsOf e.successor ns
       let oldOut ← match oldTask.get with
         | .ok o => pure o
@@ -850,15 +853,34 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                     proceed := false
                     act := .none
                 targets := (e1.prepared.map (·.1)).filter fun k => !e1.committed.contains k
+          let mut advance := false
           if proceed then
             if !targets.isEmpty && e1.v2.isSome && (justCommitted || now >= lastTargeted + 1000) then
               if (← durable e1) then
                 lastTargeted := now
                 let okSend ← publishTo "handover (prepared replicas)" targets
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 sent to the prepared replicas {targets}: reply-confirmed={okSend}"
+                -- the replicas' commit is read at a short interval right here
+                -- (same predicate as the tick's reading), not a tick later: a
+                -- tick is the pods list, the stats reads and the status write
+                let pollStart ← IO.monoMsNow
+                let mut pending := targets
+                let mut polls := 0
+                while !pending.isEmpty && polls < 12 && (← IO.monoMsNow) < pollStart + 2500 do
+                  if polls > 0 then IO.sleep 150
+                  polls := polls + 1
+                  let mut rs : List (String × HandoverDrive.Reading) := []
+                  for k in pending do
+                    rs := rs ++ [(k, ← contReading pods k ns)]
+                  e1 := HandoverDrive.confirmCommitted e1 rs
+                  pending := pending.filter fun k => !e1.committed.contains k
+                IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: prepared replicas read after the send ({polls} reading(s), {(← IO.monoMsNow) - pollStart} ms): committed {e1.committed}"
+                if HandoverDrive.allCommitted e1 then
+                  e1 := Handover.toPhase e1 .promoting (← IO.monoMsNow)
+                  advance := true
               else
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 is recorded; it is sent to the prepared replicas once the status write succeeds"
-            act := .none
+            act := if advance then .send else .none
       if act == .send && e1.phase == .promoting && e1.v2.isNone && !(← durable e1) then
         e1 := e
         act := .none

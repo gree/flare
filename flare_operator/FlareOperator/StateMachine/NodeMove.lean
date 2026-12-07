@@ -124,6 +124,10 @@ inductive Phase where
   | cancelled
   deriving Repr, BEq, Inhabited
 
+def Phase.isFinal : Phase → Bool
+  | .done | .cancelled => true
+  | _ => false
+
 def Phase.toString : Phase → String
   | .pending => "pending"
   | .handingOver => "handingOver"
@@ -298,6 +302,9 @@ structure Move where
   alt : Option Reseed := none
   /-- keep move: since when the recreated pod is Unschedulable (0 = it is not) -/
   unschedMs : Nat := 0
+  /-- reseed move: the provisioner's last ProvisioningFailed message for the new
+      claim ("" = none): an actual failure the plan could not predict -/
+  placeFail : String := ""
   deriving Repr, BEq, Inhabited
 
 /-- A pod that cannot be moved now (under minCopies, ...): what is shown. -/
@@ -313,6 +320,12 @@ structure Ledger where
   moves : List Move := []
   blocked : List Blocked := []
   deriving Repr, BEq, Inhabited
+
+/-- the plan was right on paper but the cluster could not place the move:
+    the recreated pod is Unschedulable, or the new volume failed to provision
+    (status, Event, gauge, alert FlareCordonMoveCannotPlace) -/
+def Move.cannotPlace (m : Move) : Bool :=
+  !m.phase.isFinal && (m.unschedMs > 0 || !m.placeFail.isEmpty)
 
 /-- Finished and nothing left to do (a cancelled move still owes the serving label). -/
 def Move.finished (m : Move) : Bool :=
@@ -498,6 +511,9 @@ structure Obs where
   /-- flared's own view (stats own_role) says proxy (none = unread) -/
   ownProxy : Option Bool := none
   rs : ReseedObs := {}
+  /-- reseed S4/S5: the provisioner's ProvisioningFailed message for the new
+      claim while it is unbound ("" = none, or not read) -/
+  provisionFailed : String := ""
   /-- keep move: nodes a reseed could use now (planned again by Main once the
       recreated pod has been Unschedulable long enough; none = not read) -/
   altNodes : Option Nat := none
@@ -856,7 +872,14 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
     match m.rs with
     | none => (rhold m "reseeding without a record of its steps; nothing is done", .none)
     | some rs =>
-      let (m1, a) := reseedStep cfg m rs o
+      let (m1, a0) := reseedStep cfg m rs o
+      -- an actual failure the plan could not predict: shown, never acted on
+      let m1 := if m1.phase == .reseeding && (rs.phase == .awaitNewClaim || rs.phase == .resync) then
+          { m1 with placeFail := o.provisionFailed,
+                    reason := if o.provisionFailed.isEmpty || m1.held then m1.reason
+                              else s!"ProvisioningFailed for the new volume of claim {rs.claim}: {o.provisionFailed}" }
+        else m1
+      let a := a0
       -- past the deadline the move stops being THE running move (risk B13);
       -- S0..S2 hold no copy beyond the proxy, S3.. wait for the cluster
       let limit := if rs.phase == .verify || rs.phase == .retainOld || rs.phase == .deleteClaim
@@ -1248,7 +1271,11 @@ def planMove (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact)
     let keepNodes := if keepBlock.isSome then [] else (nodes.filter fun n => (keepRej n).isNone).map (·.name)
     let keepWhy := match keepBlock with
       | some w => w
-      | none => groupReasons (nodes.filterMap keepRej)
+      | none =>
+        let g := groupReasons (nodes.filterMap keepRej)
+        match vs.findSome? (fun (v : VolRead) => match v.pv with | .ok p => if p.localOrHost then some (v.claim, p.name) else none | .error _ => none) with
+        | some (c, pn) => s!"its claim {c} is on node-local volume {pn} (it follows no pod to another node); {g}"
+        | none => g
     let topo := match vs with
       | [v] => match v.sc with | .ok sc => sc.allowedTopologies | .error _ => []
       | _ => []
@@ -1422,7 +1449,7 @@ def Move.toJson (m : Move) : Json :=
     ("restored", Json.bool m.restored), ("stuck", Json.bool m.stuck), ("stuckMs", Json.num m.stuckMs),
     ("startedMs", Json.num m.startedMs),
     ("phaseMs", Json.num m.phaseMs), ("releasedMs", Json.num m.releasedMs), ("unservedMs", Json.num m.unservedMs),
-    ("volume", Json.str m.volume), ("unschedMs", Json.num m.unschedMs)] ++
+    ("volume", Json.str m.volume), ("unschedMs", Json.num m.unschedMs), ("placeFail", Json.str m.placeFail)] ++
     (match m.rs with
      | some r => [("reseed", Reseed.toJson r)]
      | none => []) ++
@@ -1453,7 +1480,7 @@ def Move.fromJson? (j : Json) : Option Move := do
          stuck := (j.getObjValAs? Bool "stuck").toOption.getD false, stuckMs := (n "stuckMs").getD 0,
          startedMs := (n "startedMs").getD 0, phaseMs := (n "phaseMs").getD 0, releasedMs := (n "releasedMs").getD 0,
          unservedMs := (n "unservedMs").getD 0, volume := (s "volume").getD "keep",
-         unschedMs := (n "unschedMs").getD 0, rs := rs, alt := alt }
+         unschedMs := (n "unschedMs").getD 0, placeFail := (s "placeFail").getD "", rs := rs, alt := alt }
 
 open Lean in
 def Ledger.toJson (l : Ledger) : Json :=

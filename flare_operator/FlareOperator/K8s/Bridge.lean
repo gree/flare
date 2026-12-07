@@ -825,6 +825,14 @@ def readClaimView (claim ns : String) : IO (Option (Option NodeMove.ClaimView)) 
     | .ok j => return some (some (NodeMove.ClaimView.ofJson j))
     | .error _ => return none
 
+/-- The newest ProvisioningFailed message of a claim ("" = none or unreadable). -/
+def readProvisionFailed (claim ns : String) : IO String := do
+  match ← kubectl ["get", "events", "-n", ns, "--field-selector",
+      s!"involvedObject.kind=PersistentVolumeClaim,involvedObject.name={claim},reason=ProvisioningFailed",
+      "-o", "jsonpath={range .items[*]}{.message}{\"\\n\"}{end}"] with
+  | .error _ => return ""
+  | .ok out => return ((out.splitOn "\n").filter (!·.trim.isEmpty)).getLast?.getD "" |>.trim |>.take 300
+
 /-- A PersistentVolume read NOW (same convention). -/
 def readPvView (pv : String) : IO (Option (Option NodeMove.PvView)) := do
   match ← kubectl ["get", "pv", pv, "--ignore-not-found", "-o", "json"] with
@@ -992,29 +1000,67 @@ def emitEvent (crName ns reason message : String) (warning : Bool := false) : IO
   | .ok _ => pure ()
   | .error e => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded: {e}"
 
-/-- Set the FirstBuildApproval=Required condition (merge patch on the status
-    subresource). Best-effort: the caller retries on its next tick. -/
-def setFirstBuildCondition (crName ns uid : String) : IO Bool := do
-  let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
-  let patch := (NodeMapRecovery.approvalConditionPatch crName uid now).compress
+/-- The FlareCluster's status.conditions as read (none = unreadable). -/
+def readStatusConditions (crName ns : String) : IO (Option (Array Lean.Json)) := do
+  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o", "jsonpath={.status.conditions}"] with
+  | .error _ => return none
+  | .ok out =>
+    if out.trim.isEmpty then return some #[]
+    match Lean.Json.parse out with
+    | .ok (Lean.Json.arr a) => return some a
+    | _ => return none
+
+/-- Write the whole conditions array (a merge patch replaces an array, so the
+    others are carried over: read, change one entry, write all). -/
+private def patchStatusConditions (crName ns : String) (cs : Array Lean.Json) : IO Bool := do
+  let patch := (Lean.Json.mkObj [("status", Lean.Json.mkObj [("conditions", Lean.Json.arr cs)])]).compress
   match ← kubectl ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=merge", "-p", patch] with
   | .ok _ => return true
   | .error e =>
-    IO.eprintln s!"[flare-operator] warning: the FirstBuildApproval condition is not set: {e}"
+    IO.eprintln s!"[flare-operator] warning: the status condition is not written: {e}"
     return false
 
-/-- Remove the FirstBuildApproval condition when there is one (read first: a
-    cluster without it is not written to). -/
-def clearFirstBuildCondition (crName ns : String) : IO Unit := do
-  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o",
-      s!"jsonpath=\{.status.conditions[?(@.type==\"{NodeMapRecovery.approvalConditionType}\")].status}"] with
-  | .ok out =>
-    if out.trim.isEmpty then return
-    match ← kubectl ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=merge", "-p",
-        NodeMapRecovery.approvalConditionClearPatch.compress] with
-    | .ok _ => pure ()
-    | .error e => IO.eprintln s!"[flare-operator] warning: the FirstBuildApproval condition is not removed: {e}"
-  | .error e => IO.eprintln s!"[flare-operator] warning: the FirstBuildApproval condition is not read: {e}"
+private def condField (c : Lean.Json) (k : String) : String :=
+  ((c.getObjValAs? String k).toOption).getD ""
+
+/-- Set one condition by type, keeping the other conditions; nothing is written
+    when it is already as asked (lastTransitionTime moves only with `status`).
+    Best-effort: false = not written, the caller tries again on its next pass. -/
+def setStatusCondition (crName ns type status reason message : String) : IO Bool := do
+  match ← readStatusConditions crName ns with
+  | none => return false
+  | some cs =>
+    let old := cs.find? (condField · "type" == type)
+    if old.any (fun c => condField c "status" == status && condField c "reason" == reason && condField c "message" == message) then
+      return true
+    let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+    let since := match old with
+      | some c => if condField c "status" == status && !(condField c "lastTransitionTime").isEmpty
+                  then condField c "lastTransitionTime" else now
+      | none => now
+    let entry := Lean.Json.mkObj [("type", type), ("status", status), ("reason", reason),
+      ("message", message), ("lastTransitionTime", since)]
+    let cs' := if old.isSome then cs.map (fun c => if condField c "type" == type then entry else c) else cs.push entry
+    patchStatusConditions crName ns cs'
+
+/-- Remove one condition by type when there is one (read first: a cluster
+    without it is not written to). -/
+def clearStatusCondition (crName ns type : String) : IO Unit := do
+  match ← readStatusConditions crName ns with
+  | none => IO.eprintln s!"[flare-operator] warning: the {type} condition is not read"
+  | some cs =>
+    if !cs.any (condField · "type" == type) then return
+    let _ ← patchStatusConditions crName ns (cs.filter (condField · "type" != type))
+
+/-- Set the FirstBuildApproval=Required condition (status subresource).
+    Best-effort: the caller retries on its next tick. -/
+def setFirstBuildCondition (crName ns uid : String) : IO Bool :=
+  setStatusCondition crName ns NodeMapRecovery.approvalConditionType "Required"
+    "FirstBuildApprovalRequired" (NodeMapRecovery.approvalMessage crName uid)
+
+/-- Remove the FirstBuildApproval condition when there is one. -/
+def clearFirstBuildCondition (crName ns : String) : IO Unit :=
+  clearStatusCondition crName ns NodeMapRecovery.approvalConditionType
 
 /-- Read the nodeMap data from a ConfigMap.
     kubectl get configmap <name> -n <ns> -o jsonpath='{.data.nodeMap}' -/

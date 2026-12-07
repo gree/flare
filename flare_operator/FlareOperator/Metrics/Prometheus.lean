@@ -167,6 +167,14 @@ structure OperatorMetrics where
   -- Service leaving the pod and its client connections closing
   cordonMoveUnservedSeconds : Gauge
   cordonMoveLastUnservedSeconds : Gauge
+  -- 1 while the cluster's layout cannot take a cordon move (a zone with a
+  -- flared pod and no spare node, or a volume that cannot be re-created):
+  -- the FlareCluster condition NodeReplacementReady is False — alert
+  -- FlareNodeReplacementNotReady. Also: moves whose recreated pod is
+  -- Unschedulable or whose new volume failed to provision — alert
+  -- FlareCordonMoveCannotPlace.
+  nodeReplacementNotReady : Gauge
+  cordonMoveCannotPlace : Gauge
 
   -- Gauge: 1 while the blast-radius circuit breaker is tripped (the FSM's
   -- last pass ended in EmergencyPaused), else 0. Page on this: it means a
@@ -263,6 +271,8 @@ def initMetrics : IO OperatorMetrics := do
   let cordonMovesStuck ← IO.mkRef 0.0
   let cordonMoveUnservedSeconds ← IO.mkRef 0.0
   let cordonMoveLastUnservedSeconds ← IO.mkRef 0.0
+  let nodeReplacementNotReady ← IO.mkRef 0.0
+  let cordonMoveCannotPlace ← IO.mkRef 0.0
   let circuitBreakerTripped ← IO.mkRef 0.0
   let firstBuildWaiting ← IO.mkRef 0.0
   let partitionsDesired ← IO.mkRef 0.0
@@ -305,6 +315,8 @@ def initMetrics : IO OperatorMetrics := do
     cordonMovesStuck := { value := cordonMovesStuck }
     cordonMoveUnservedSeconds := { value := cordonMoveUnservedSeconds }
     cordonMoveLastUnservedSeconds := { value := cordonMoveLastUnservedSeconds }
+    nodeReplacementNotReady := { value := nodeReplacementNotReady }
+    cordonMoveCannotPlace := { value := cordonMoveCannotPlace }
     circuitBreakerTripped := { value := circuitBreakerTripped }
     firstBuildWaiting := { value := firstBuildWaiting }
     partitionsDesired := { value := partitionsDesired }
@@ -595,6 +607,13 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ "# HELP flare_operator_cordon_move_last_unserved_seconds Seconds the most recently released cordon move waited in unserved\n"
   output := output ++ "# TYPE flare_operator_cordon_move_last_unserved_seconds gauge\n"
   output := output ++ formatGauge "flare_operator_cordon_move_last_unserved_seconds" labels (← metrics.cordonMoveLastUnservedSeconds.value.get)
+
+  output := output ++ "# HELP flare_operator_node_replacement_not_ready 1 while the cluster layout cannot take a cordon move (condition NodeReplacementReady False: no spare node in a zone, or a volume that cannot be re-created)\n"
+  output := output ++ "# TYPE flare_operator_node_replacement_not_ready gauge\n"
+  output := output ++ formatGauge "flare_operator_node_replacement_not_ready" labels (← metrics.nodeReplacementNotReady.value.get)
+  output := output ++ "# HELP flare_operator_cordon_move_cannot_place Cordon moves whose recreated pod is Unschedulable or whose new volume failed to provision\n"
+  output := output ++ "# TYPE flare_operator_cordon_move_cannot_place gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_move_cannot_place" labels (← metrics.cordonMoveCannotPlace.value.get)
 
   -- Circuit breaker state (gauge)
   output := output ++ "# HELP flare_operator_circuit_breaker_tripped 1 while failover is paused by the blast-radius breaker\n"

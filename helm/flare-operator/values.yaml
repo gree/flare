@@ -301,11 +301,20 @@ cluster:
   #   snapshotBwlimitKbps: KB/s cap for snapshot serves to standbys (0 = no extra cap)
   #   walMaxBatches / walMaxBytes: per-response WAL caps (0 = none)
   #   snapshotMaxConcurrent: concurrent snapshot serves to standbys (0 = no extra cap)
+  #   dial: [{host, port}] REVERSE DIAL: the partition master connects OUT to these standbys
+  #     (the standby listens, mode = dial) and the standby pulls over that connection; for a
+  #     standby the cluster's pod network cannot be reached from. Every dial host must also be in
+  #     peers. dial: [] stops dialing. The operator also writes this FlareCluster's UID, which the
+  #     standby's cluster_id must equal.
+  #   dialIntervalSeconds: wait before dialing again after a connection ended (flared default 5)
   # Pair it with monitoring.prometheusRule.externalFollower.enabled for alerts.
   # externalFollower:
   #   peers: ["10.0.0.5"]
   #   maxFollowers: 1
   #   snapshotBwlimitKbps: 51200
+  #   dial:
+  #     - host: 10.0.0.5
+  #       port: 12131
   # Declarative read-routing policy (CRD spec.readBalance). flared routes
   # reads by balance weight; the operator normalizes every node map to this
   # policy, so manual flare-admin balance edits are reverted — change this

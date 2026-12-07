@@ -1124,6 +1124,36 @@ private def checkBreakerUnavailable (ctx : Ctx) : IO Unit := do
       && ({ externalFollowerMaxFollowers := some 2147483647 } : RocksdbConfigSpec).externalFollowerValid
       && !({ externalFollowerMaxFollowers := some 2147483648 } : RocksdbConfigSpec).externalFollowerValid
       && !({ externalFollowerSnapshotBwlimitKbps := some 4294967296 } : RocksdbConfigSpec).externalFollowerValid)
+  let efd : RocksdbConfigSpec := { ef with
+      externalFollowerDial := some [("10.0.0.5", 12131)]
+      externalFollowerDialIntervalSeconds := some 7
+      externalFollowerClusterId := some "0c8f1d2a-uid" }
+  check ctx "reverse dial settings render after the caps: targets host:port, the interval in ms, the cluster id"
+    (efd.toExtraConf.endsWith "external-follower-dial = 10.0.0.5:12131\nexternal-follower-dial-interval-ms = 7000\nexternal-follower-cluster-id = 0c8f1d2a-uid"
+      && efd.hasAny
+      && ({ externalFollowerDial := some [("10.0.0.5", 1), ("10.0.0.6", 2)] } : RocksdbConfigSpec).toExtraConf
+        == "external-follower-dial = 10.0.0.5:1,10.0.0.6:2"
+      && ({ externalFollowerDialIntervalSeconds := some 1 } : RocksdbConfigSpec).toExtraConf == "external-follower-dial-interval-ms = 1000"
+      && ((ef.toExtraConf.splitOn "\n").all (fun l => !l.startsWith "external-follower-dial" && !l.startsWith "external-follower-cluster-id")))
+  check ctx "reverse dial [] renders an explicit empty list (a reload ignores an absent key): that is how a registration is removed"
+    (({ externalFollowerDial := some [] } : RocksdbConfigSpec).toExtraConf == "external-follower-dial = ")
+  check ctx "reverse dial validation: an IPv4 peer with a TCP port, no duplicate, interval 1..2147483 s, the cluster id while dialing"
+    (efd.externalFollowerValid
+      && ({ efd with externalFollowerDial := some [], externalFollowerClusterId := none } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.9.9", 12131)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.0.5", 0)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.0.5", 65536)] } : RocksdbConfigSpec).externalFollowerValid
+      && ({ efd with externalFollowerDial := some [("10.0.0.5", 65535)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.0.5", 1), ("10.0.0.5", 1)] } : RocksdbConfigSpec).externalFollowerValid
+      && ({ efd with externalFollowerDial := some [("10.0.0.5", 1), ("10.0.0.5", 2)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("host.example", 12131)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDialIntervalSeconds := some 0 } : RocksdbConfigSpec).externalFollowerValid
+      && ({ efd with externalFollowerDialIntervalSeconds := some 2147483 } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDialIntervalSeconds := some 2147484 } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerClusterId := none } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerClusterId := some "" } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerClusterId := some "two words" } : RocksdbConfigSpec).externalFollowerValid
+      && !({ externalFollowerDial := some [("10.0.0.5", 12131)], externalFollowerClusterId := some "u" } : RocksdbConfigSpec).externalFollowerValid)
   check ctx "read-unavailable-error renders into extra.conf only when set"
     (({ readUnavailableError := some true } : RocksdbConfigSpec).toExtraConf == "read-unavailable-error = true"
       && ({ readUnavailableError := some false } : RocksdbConfigSpec).toExtraConf == "read-unavailable-error = false"

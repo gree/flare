@@ -345,7 +345,14 @@ private def dumpDialState (why : String) : IO Unit := do
 private def killMasterNoSettle (p : Nat) : IO Bool := do
   let some (m0, _) ← master p | return false
   let uid0 ← podUid m0
-  discard <| kubectl ["delete", "pod", m0, "-n", ns, "--force", "--grace-period=0", "--wait=false"]
+  -- The node guard refuses a force delete (grace 0) of a master: it skips the preStop and the ordered
+  -- handover. The pod's own UID in the delete-override annotation is the guard's explicit exception, and
+  -- this is the crash the test wants. (Without it the delete was refused, the UID never changed and every
+  -- caller reported "the master pod was not replaced".)
+  discard <| kubectl ["annotate", "pod", m0, "-n", ns, "--overwrite", s!"flare.gree.net/delete-override={uid0}"]
+  match ← kubectl ["delete", "pod", m0, "-n", ns, "--force", "--grace-period=0", "--wait=false"] with
+  | .ok _ => pure ()
+  | .error e => IO.eprintln s!"# force delete of {m0} failed: {e.trim.take 400}"
   waitForCondition s!"the master pod {m0} is replaced and Ready" 300 do
     let u ← podUid m0
     return u != "" && u != uid0 && (← podReady m0)

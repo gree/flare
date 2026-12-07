@@ -517,6 +517,26 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
       | some vb => if allApplied o.entryVersions vb then (e, .finish) else (e, .none)
   | .done => (e, .finish)
 
+/-- `step`, without a tick boundary between "V1 applied" and the drain check.
+    The step demoting → draining only says the old master reports ≥ V1; the
+    drain (nothing in flight, counters unchanged) must then be read AFTER
+    that observation (flared reports the in-flight count before the map
+    version, so the same reply proves nothing). `fresh` reads the old master
+    again — only when the step just moved demoting → draining — and the entry
+    is stepped once more on that reading. Every drain check, the bound (Th)
+    and the abort rules are the ones of `step`; a failed or unreadable fresh
+    reading leaves the entry draining for the next tick. Returns the
+    intermediate (draining) entry too, for the caller's log. -/
+def stepChain {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs) (fresh : Entry → m Obs) :
+    m (Entry × Action × Option Entry) := do
+  let (e1, a1) := step cfg e o
+  if e.phase == .demoting && e1.phase == .draining && a1 == .none then
+    let o2 ← fresh e1
+    let (e2, a2) := step cfg e1 o2
+    return (e2, a2, some e1)
+  else
+    return (e1, a1, none)
+
 /-- Record the version a `.send` was published with. -/
 def recordSent (e : Entry) (version : Nat) : Entry :=
   match e.phase with

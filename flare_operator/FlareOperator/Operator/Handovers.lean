@@ -544,8 +544,13 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if e.phase == .requested && (st.lookupNode e.oldMaster).any (·.role == FlareRole.Proxy) then
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: {e.oldMaster} was drained without it"
         continue
-      let oldOut ← podStatsOf e.oldMaster ns
+      -- the two reads are independent and each is a kubectl exec (seconds
+      -- under load): they run side by side, the tick pays for one
+      let oldTask ← IO.asTask (prio := .dedicated) (podStatsOf e.oldMaster ns)
       let succOut ← podStatsOf e.successor ns
+      let oldOut ← match oldTask.get with
+        | .ok o => pure o
+        | .error _ => pure none
       let mut versions : List (String × Option Nat) := []
       -- every pod's version is needed only to confirm a promote or rollback
       let needAll := e.phase == .promoting || e.phase == .aborted || e.phase == .rollingBack
@@ -673,7 +678,19 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if let some v := (Lean.Json.parse e.fencedBy).toOption.bind HandoverFence.FencedBy.fromJson? |>.bind (fun f => HandoverFence.parseValue? f.value) then
           Fence.finish crName ns v.approvalId
         fenceFinishedRef.modify (e.hid :: ·)
-      let (e1, act) := Handover.step cfg e obs
+      -- V1 observed applied: the drain is read at once on a fresh reading of
+      -- the old master, not a whole tick (pods, both execs, sleep) later
+      let (e1, act, mid) ← Handover.stepChain cfg e obs fun eMid => do
+        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
+        let o2 ← podStatsOf e.oldMaster ns
+        pure { obs with
+          nowMs := ← IO.monoMsNow,
+          oldMapVersion := o2.bind (statNat · "node_map_version"),
+          oldBoot := o2.bind (statNat · "reconstruction_boot_id"),
+          inFlightToSuccessor := o2.bind (statDest · "proxy_write_in_flight" e.successor),
+          droppedToSuccessor := o2.bind (statDest · "proxy_write_dropped" e.successor),
+          failedToSuccessor := o2.bind (statDest · "proxy_write_failed" e.successor) }
+      let mut e := match mid with | some m => m | none => e
       if e.phase == .requested && e1.phase == .demoting then
         let demoteBoot := (PromotionEvidence.bindingOf none succOut).bootId.getD "?"
         -- the reading the drain then proves current (SAF-08: the successor's
@@ -731,7 +748,16 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           match ← continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew leaseName identity with
           | some e' =>
             e1 := e'
-            act := .none
+            -- prepared: V2 is committed and sent to the prepared replicas
+            -- in this same tick (the step of committingReplicas without V2
+            -- asks for exactly that whatever the reading; it only waited
+            -- for the next tick). With no replica prepared the entry is
+            -- promoting and the ordinary send below takes it.
+            if e'.phase == .committingReplicas && e'.v2.isNone then
+              act := .sendTargeted
+              e := e'
+              IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: prepared; V2 is committed in this tick"
+            else act := .none
           | none => act := .none
       -- .sendTargeted — V2 to the prepared replicas only (addendum 1/2/3):
       -- their binding is read again first; a replica that changed is dropped
@@ -739,7 +765,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- through the promotion gates like the promoting path and recorded
       -- (CAS) before it is sent to the replicas not yet confirmed committed
       if act == .sendTargeted then
-        let hid := e.hid
+        let hid := e1.hid
         let mut nowB : List (String × Option String) := []
         for (k, _) in e1.prepared do
           nowB := nowB ++ [(k, contBinding pods k (← podCmdOf k ns "stats"))]

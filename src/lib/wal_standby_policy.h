@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "chain_continuation.h"
+#include "standby_dial_policy.h"
 
 namespace gree {
 namespace flare {
@@ -758,10 +759,18 @@ struct config {
 	bool		sync_writes;			// fsync the database's WAL on every applied group
 	uint64_t	block_cache_mb;
 	uint64_t	write_buffer_mb;
+	// REVERSE DIAL (mode = dial): the master connects to this standby; nothing here connects out
+	bool		dial;					// mode = dial (false = pull, the default)
+	std::string	listen;					// host:port to listen on
+	std::string	cluster_id;				// the FlareCluster UID: another cluster's master is refused
+	std::string	allow_from;				// IPv4 CIDR list the master's address must be in
+	int			commit_lock_timeout_ms;	// a hello waits at most this long for a snapshot commit (then it is closed)
+	int			snapshot_connect_wait_ms;	// how long a re-seed waits for the master's snapshot connection
 	config(): max_batches(1000), max_response_bytes(4ULL << 20), poll_interval_ms(200),
 		retry_initial_ms(1000), retry_max_ms(30000), connect_timeout_ms(3000), read_timeout_ms(30000),
 		reseed_min_interval_s(60), unprovable_limit(3), snapshot_bwlimit_kbps(0), status_interval_s(10),
-		sync_writes(true), block_cache_mb(256), write_buffer_mb(64) {}
+		sync_writes(true), block_cache_mb(256), write_buffer_mb(64),
+		dial(false), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000) {}
 };
 
 namespace detail {
@@ -851,6 +860,14 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 				b = cm + 1;
 			}
 		}
+		else if (k == "mode") {
+			if (v == "dial") c.dial = true;
+			else if (v == "pull") c.dial = false;
+			else { err = std::string(where) + "mode is dial or pull"; return -1; }
+		}
+		else if (k == "listen") c.listen = v;
+		else if (k == "cluster_id") c.cluster_id = v;
+		else if (k == "allow_from") c.allow_from = v;
 		else if (k == "sync_writes") {
 			if (v == "true" || v == "1") c.sync_writes = true;
 			else if (v == "false" || v == "0") c.sync_writes = false;
@@ -868,6 +885,8 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 		else if (k == "unprovable_limit") c.unprovable_limit = static_cast<unsigned>(n);
 		else if (k == "snapshot_bwlimit_kbps") c.snapshot_bwlimit_kbps = static_cast<int>(n);
 		else if (k == "status_interval_s") c.status_interval_s = static_cast<int>(n);
+		else if (k == "commit_lock_timeout_ms") c.commit_lock_timeout_ms = static_cast<int>(n);
+		else if (k == "snapshot_connect_wait_ms") c.snapshot_connect_wait_ms = static_cast<int>(n);
 		else if (k == "block_cache_mb") c.block_cache_mb = n;
 		else if (k == "write_buffer_mb") c.write_buffer_mb = n;
 		else { err = std::string(where) + "unknown key " + k; return -1; }
@@ -892,6 +911,23 @@ inline int validate_config(const config& c, std::string& err) {
 	if (c.unprovable_limit < 1) { err = "unprovable_limit must be at least 1"; return -1; }
 	if (c.status_interval_s < 1) { err = "status_interval_s must be at least 1"; return -1; }
 	if (c.block_cache_mb < 1 || c.write_buffer_mb < 1) { err = "block_cache_mb and write_buffer_mb must be at least 1"; return -1; }
+	if (c.dial) {
+		// the master connects here: nothing is discovered, nothing is dialed out
+		if (!c.discovery.empty()) { err = "mode = dial does not use discovery (the master connects to this standby)"; return -1; }
+		std::string h; int port;
+		if (c.listen.empty() || !split_host_port(c.listen, h, port)) { err = "mode = dial needs listen = host:port"; return -1; }
+		if (!dial::valid_token(c.cluster_id)) { err = "mode = dial needs cluster_id (the FlareCluster UID, one word)"; return -1; }
+		std::vector<dial::cidr> cidrs;
+		if (!dial::parse_allow_from(c.allow_from, cidrs, err)) { return -1; }
+		if (c.commit_lock_timeout_ms < 100) { err = "commit_lock_timeout_ms must be at least 100"; return -1; }
+		if (c.snapshot_connect_wait_ms < 1000) { err = "snapshot_connect_wait_ms must be at least 1000"; return -1; }
+		for (size_t i = 0; i < c.partitions.size(); i++) {
+			if (!c.partitions[i].source.empty()) { err = "mode = dial does not use a partition source"; return -1; }
+		}
+	} else if (!c.listen.empty() || !c.cluster_id.empty() || !c.allow_from.empty()) {
+		err = "listen, cluster_id and allow_from belong to mode = dial";
+		return -1;
+	}
 	std::map<std::string, int> dirs;
 	for (size_t i = 0; i < c.discovery.size(); i++) {
 		std::string h; int p;
@@ -902,7 +938,9 @@ inline int validate_config(const config& c, std::string& err) {
 		if (p.data_dir.empty() || p.data_dir[0] != '/') { err = "partition has no absolute data_dir"; return -1; }
 		if (dirs.count(p.data_dir)) { err = "two partitions share the data_dir " + p.data_dir; return -1; }
 		dirs[p.data_dir] = p.partition;
-		if (p.source.empty()) {
+		if (c.dial) {
+			// the master finds this standby
+		} else if (p.source.empty()) {
 			if (c.discovery.empty()) { err = "a partition has neither source nor a discovery endpoint"; return -1; }
 		} else {
 			std::string h; int port;
@@ -1077,8 +1115,11 @@ struct partition_status {
 	uint64_t	continued_count;	// switches to a continued chain (a planned handover that needed no snapshot)
 	int64_t		continued_unix;
 	std::string	continued_hid;
+	bool		dial;				// mode = dial: the extra status fields are written
+	int64_t		last_hello_unix;	// the last hello that was adopted
+	std::string	connected_from;		// the master's address of the adopted connection
 	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
-		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0) {}
+		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0), dial(false), last_hello_unix(0) {}
 };
 
 /**
@@ -1111,7 +1152,15 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 		error.empty() ? dash : error.c_str(),
 		(unsigned long long)s.continued_count, (long long)s.continued_unix,
 		continued_hid.empty() ? dash : continued_hid.c_str());
-	return b;
+	std::string out = b;
+	if (s.dial) {
+		// reverse dial: how the master reached this standby (appended: the pull line is unchanged)
+		char d[512];
+		const std::string from = detail::token(s.connected_from);
+		snprintf(d, sizeof(d), " mode=dial last_hello_unix=%lld connected_from=%s", (long long)s.last_hello_unix, from.empty() ? dash : from.c_str());
+		out += d;
+	}
+	return out;
 }
 // }}}
 

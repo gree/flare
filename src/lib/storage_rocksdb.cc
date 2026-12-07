@@ -4507,8 +4507,8 @@ namespace {
 	}
 }
 
-int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
-	if (this->_refuse_if_switch_unresolved("swap_in_snapshot")) {
+int storage_rocksdb::verify_staged_snapshot(const string& staging_dir, string* epoch_out, string* master_id_out) {
+	if (this->_refuse_if_switch_unresolved("verify_staged_snapshot")) {
 		return -1;
 	}
 	// STRUCTURAL VERIFICATION before the point of no return: open the staged
@@ -4549,8 +4549,34 @@ int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkp
 			log_err("swap_in_snapshot: the staged checkpoint carries no source epoch (a source older than continuous replication?) -> refusing BEFORE the swap; the local DB is untouched and the caller falls back to the full dump", 0);
 			return -1;
 		}
+		if (epoch_out != NULL) {
+			*epoch_out = epoch;
+		}
+		if (master_id_out != NULL) {
+			*master_id_out = gs.ok() ? tmp : string();
+		}
 	}
+	return 0;
+}
 
+int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
+	if (this->_refuse_if_switch_unresolved("swap_in_snapshot")) {
+		return -1;
+	}
+	if (this->verify_staged_snapshot(staging_dir) < 0) {
+		return -1;
+	}
+	return this->_swap_in_verified(staging_dir, checkpoint_seq, seed, hold_for_tail, expect_restore_id);
+}
+
+int storage_rocksdb::commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq) {
+	if (this->_refuse_if_switch_unresolved("commit_staged_snapshot")) {
+		return -1;
+	}
+	return this->_swap_in_verified(staging_dir, checkpoint_seq, false, false, string());
+}
+
+int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
 	// Exclusive access for the whole swap: writers/readers take the
 	// wholelock in read mode, so a write lock parks every op while the DB
 	// handle is torn down and rebuilt. The node is a Prepare slave during

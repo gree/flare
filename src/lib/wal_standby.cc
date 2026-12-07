@@ -14,7 +14,16 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+
 #include <fstream>
+#include <functional>
+#include <set>
 #include <sstream>
 
 #include <boost/lexical_cast.hpp>
@@ -57,20 +66,20 @@ shared_connection bounded_connection(const std::string& host, int port, int conn
 	return shared_connection(t);
 }
 
-// One request, the reply's lines up to END (at most `max_lines`). false when
-// the connection or the reply is not whole.
-bool ask_lines(const std::string& host, int port, int connect_ms, int read_ms, const char* request,
-		std::vector<std::string>& lines) {
+// One request on an OPEN connection, the reply's lines up to END (at most 100000). false when
+// the connection or the reply is not whole. The whole-request deadline is cleared again: on a
+// connection that goes on (the reverse dial's control connection) it would otherwise apply to
+// every later read.
+bool ask_lines_on(const shared_connection& c, int read_ms, const char* request, std::vector<std::string>& lines) {
 	lines.clear();
-	connection_tcp* t = new connection_tcp(host, port);
-	t->set_connect_timeout_ms(connect_ms);
-	t->set_connect_retry_limit(1);
-	t->set_read_timeout(read_ms);
-	shared_connection c(t);
-	if (c->open() < 0) {
-		return false;
+	connection_tcp* t = dynamic_cast<connection_tcp*>(c.get());
+	if (t != NULL) {
+		t->set_deadline_from_now(read_ms + 3000);
 	}
-	t->set_deadline_from_now(read_ms + 3000);
+	struct deadline_clear {
+		connection_tcp* t;
+		~deadline_clear() { if (t != NULL) t->clear_deadlines(); }
+	} clear = { t };
 	if (c->write(request, strlen(request)) < 0) {
 		return false;
 	}
@@ -96,6 +105,25 @@ bool ask_lines(const std::string& host, int port, int connect_ms, int read_ms, c
 	}
 	return false;
 }
+
+// One request on a NEW connection (pull mode): see ask_lines_on.
+bool ask_lines(const std::string& host, int port, int connect_ms, int read_ms, const char* request,
+		std::vector<std::string>& lines) {
+	lines.clear();
+	connection_tcp* t = new connection_tcp(host, port);
+	t->set_connect_timeout_ms(connect_ms);
+	t->set_connect_retry_limit(1);
+	t->set_read_timeout(read_ms);
+	shared_connection c(t);
+	if (c->open() < 0) {
+		return false;
+	}
+	return ask_lines_on(c, read_ms, request, lines);
+}
+
+// A request and its replies, wherever the connection comes from: a new connection to the master
+// (pull) or the control connection the master dialed (reverse dial).
+typedef std::function<bool (const char*, std::vector<std::string>&)> asker;
 
 int mkdir_p(const std::string& path) {
 	std::string cur;
@@ -167,10 +195,11 @@ slice_class classify_slice(int client_result, const std::string& wire_fault, std
 // }}}
 
 // {{{ the source
-bool probe_source(const std::string& host, int port, int connect_ms, int read_ms, source_identity& out) {
+namespace {
+bool probe_via(const asker& ask, source_identity& out) {
 	out = source_identity();
 	std::vector<std::string> lines;
-	if (!ask_lines(host, port, connect_ms, read_ms, "stats\r\n", lines)) {
+	if (!ask("stats\r\n", lines)) {
 		return false;
 	}
 	bool e = false, i = false, m = false;
@@ -192,6 +221,13 @@ bool probe_source(const std::string& host, int port, int connect_ms, int read_ms
 	}
 	out.complete = e && i && m;
 	return true;
+}
+}	// namespace
+
+bool probe_source(const std::string& host, int port, int connect_ms, int read_ms, source_identity& out) {
+	return probe_via([&](const char* req, std::vector<std::string>& lines) {
+		return ask_lines(host, port, connect_ms, read_ms, req, lines);
+	}, out);
 }
 
 bool find_master(const config& c, const partition_config& p, std::string& host, int& port, std::string& why) {
@@ -240,8 +276,7 @@ const int kTailCatchUpSlices = 8;
  */
 class probe_evidence_source : public evidence_source {
 public:
-	probe_evidence_source(const std::string& host, int port, int connect_ms, int read_ms, int partition):
-			_host(host), _port(port), _connect_ms(connect_ms), _read_ms(read_ms), _partition(partition) {}
+	probe_evidence_source(const asker& ask, int partition): _ask(ask), _partition(partition) {}
 	virtual bool read(const chain_follower& f, const chain_master_view& m, chain_evidence& ev, chain_next_batch& nb) {
 		this->_reply = probe_reply();
 		if (!m.complete || m.epoch_reason != "continued" || f.epoch.empty() || f.epoch == "-" || m.epoch == f.epoch) {
@@ -249,7 +284,7 @@ public:
 		}
 		std::vector<std::string> lines;
 		const std::string req = "repl_continuation " + f.epoch + "\r\n";
-		if (!ask_lines(this->_host, this->_port, this->_connect_ms, this->_read_ms, req.c_str(), lines)) {
+		if (!this->_ask(req.c_str(), lines)) {
 			return false;
 		}
 		probe_reply r;
@@ -265,11 +300,522 @@ public:
 	}
 	const probe_reply& reply() const { return this->_reply; }
 private:
-	std::string	_host;
-	int			_port;
-	int			_connect_ms, _read_ms;
+	asker		_ask;
 	int			_partition;
 	probe_reply	_reply;
+};
+
+}	// namespace
+// }}}
+
+// {{{ reverse dial: the sessions the master opens (design: STANDBY-REVERSE-DIAL, docs/WAL_STANDBY_FOLLOW.md)
+namespace {
+
+// One adopted control connection: the master dialed it, named itself in the hello and was answered
+// with its session_gen. The runner of the partition is the client of repl_sync_wal / stats /
+// repl_continuation over it.
+struct dial_session {
+	shared_connection_tcp	conn;
+	dial::hello				hello;
+	uint64_t				gen;
+	std::string				from;		// "ip:port" of the master's end
+	int64_t					at;
+	dial_session(): gen(0), at(0) {}
+};
+typedef boost::shared_ptr<dial_session> shared_dial_session;
+
+// TEST SEAM (FLARE_TEST_STANDBY_COMMIT_BARRIER_FILE, never set in production): holds the snapshot
+// commit at `point` ("before_lock": staging and the final check are done, the critical section is
+// not entered; "in_lock": inside it) while the file exists and its first word is `point`. The held
+// state is announced by <file>.reached.<point>. Anything else (no variable, no file, another word)
+// does not wait.
+void test_commit_barrier(const char* point) {
+	const char* f = getenv("FLARE_TEST_STANDBY_COMMIT_BARRIER_FILE");
+	if (f == NULL || *f == '\0') {
+		return;
+	}
+	bool announced = false;
+	for (int i = 0; i < 6000; i++) {
+		std::ifstream in(f);
+		std::string word;
+		if (!in || !(in >> word) || word != point) {
+			return;
+		}
+		if (!announced) {
+			announced = true;
+			std::ofstream mark((std::string(f) + ".reached." + point).c_str());
+			mark << "reached\n";
+			log_warning("TEST SEAM: the snapshot commit is held at %s (FLARE_TEST_STANDBY_COMMIT_BARRIER_FILE)", point);
+		}
+		usleep(100 * 1000);
+	}
+}
+
+// The per-partition meeting point of the listener thread (which accepts what the master dials) and
+// the partition's runner (which follows and re-seeds over it).
+class dial_slot {
+public:
+	explicit dial_slot(int partition): _partition(partition), _claimed(false), _on_adopted(NULL), _on_adopted_arg(NULL) {
+		pthread_mutex_init(&this->_adopt_mu, NULL);
+		pthread_mutex_init(&this->_mu, NULL);
+		pthread_cond_init(&this->_cv, NULL);
+	}
+	~dial_slot() {
+		pthread_cond_destroy(&this->_cv);
+		pthread_mutex_destroy(&this->_mu);
+		pthread_mutex_destroy(&this->_adopt_mu);
+	}
+
+	dial::fencing_gate& gate() { return this->_gate; }
+
+	// told after a hello was adopted (status line)
+	void set_adopted_hook(void (*fn)(void*, const dial_session&), void* arg) {
+		this->_on_adopted = fn;
+		this->_on_adopted_arg = arg;
+	}
+
+	/**
+	 *	THE adoption of a hello (design 3, 4.2): one at a time per partition. The fencing lock is
+	 *	taken (a snapshot commit in its critical section is waited for, at most `lock_timeout_ms`),
+	 *	the token advances (the attempt in flight is invalid from here), the old connection closes,
+	 *	the answer carries the new session_gen, and only then the runner sees the session.
+	 *	false + why = the new connection is to be closed.
+	 */
+	bool adopt(const shared_dial_session& s, int lock_timeout_ms, std::string& why) {
+		pthread_mutex_lock(&this->_adopt_mu);
+		const bool ok = this->_adopt_locked(s, lock_timeout_ms, why);
+		pthread_mutex_unlock(&this->_adopt_mu);
+		return ok;
+	}
+
+	shared_dial_session session() {
+		pthread_mutex_lock(&this->_mu);
+		shared_dial_session r = this->_current;
+		pthread_mutex_unlock(&this->_mu);
+		return r;
+	}
+
+	// A session is given up (a broken stream, or the process is stopping): its socket is shut down,
+	// which ends a read or write of the runner at once, and it is no longer the current one.
+	// The descriptor is closed when its last holder lets go (the runner may still be inside a read).
+	void drop(const shared_dial_session& s) {
+		if (!s) {
+			return;
+		}
+		s->conn->shutdown_both();
+		pthread_mutex_lock(&this->_mu);
+		if (this->_current == s) {
+			this->_current.reset();
+		}
+		pthread_mutex_unlock(&this->_mu);
+	}
+
+	// the runner decided to re-seed: a new attempt of the CURRENT session
+	bool begin_attempt(uint64_t& gen, std::string& attempt_id) {
+		pthread_mutex_lock(&this->_mu);
+		this->_claimed = false;
+		this->_pending.reset();
+		pthread_mutex_unlock(&this->_mu);
+		return this->_gate.begin_attempt(this->_prefix(), gen, attempt_id);
+	}
+	void end_attempt() {
+		this->_gate.end_attempt();
+		pthread_mutex_lock(&this->_mu);
+		this->_claimed = false;
+		this->_pending.reset();
+		this->_receiving.reset();
+		pthread_mutex_unlock(&this->_mu);
+	}
+
+	/**
+	 *	A connection that opened with repl_dial_snapshot (design 4.1): accepted only if every rule
+	 *	holds, one per attempt. snapshot_accept = it is now waiting for the runner.
+	 */
+	dial::snapshot_verdict offer_snapshot(const dial::snapshot_hello& h, const std::string& cluster_id, const shared_connection_tcp& conn) {
+		// the fencing token is the authority at the commit; this read only decides whether to keep the connection
+		const std::string attempt = this->_gate.attempt();
+		pthread_mutex_lock(&this->_mu);
+		dial::session_view v;
+		v.adopted = this->_current != NULL;
+		if (v.adopted) {
+			v.session_gen = this->_current->gen;
+			v.id = this->_current->hello.id;
+		}
+		v.attempt_id = attempt;
+		v.attempt_claimed = this->_claimed;
+		const dial::snapshot_verdict r = dial::check_snapshot_hello(h, this->_partition, cluster_id, v);
+		if (r == dial::snapshot_accept) {
+			this->_claimed = true;
+			this->_pending = conn;
+			pthread_cond_broadcast(&this->_cv);
+		}
+		pthread_mutex_unlock(&this->_mu);
+		return r;
+	}
+
+	// the runner waits for the master's snapshot connection of its attempt; the connection is marked as
+	// being received (a new hello's adoption shuts it)
+	shared_connection_tcp wait_snapshot(int timeout_ms, const int* stopping) {
+		pthread_mutex_lock(&this->_mu);
+		for (int left = timeout_ms; !this->_pending && left > 0 && !__atomic_load_n(stopping, __ATOMIC_SEQ_CST); left -= 100) {
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_nsec += 100 * 1000000L;
+			if (ts.tv_nsec >= 1000000000L) {
+				ts.tv_sec++;
+				ts.tv_nsec -= 1000000000L;
+			}
+			pthread_cond_timedwait(&this->_cv, &this->_mu, &ts);
+		}
+		shared_connection_tcp r = this->_pending;
+		this->_pending.reset();
+		this->_receiving = r;
+		pthread_mutex_unlock(&this->_mu);
+		return r;
+	}
+
+	// the session this slot lost to a newer one (for the log)
+	size_t retired_count() {
+		pthread_mutex_lock(&this->_mu);
+		const size_t n = this->_retired.size();
+		pthread_mutex_unlock(&this->_mu);
+		return n;
+	}
+
+private:
+	int							_partition;
+	dial::fencing_gate			_gate;
+	pthread_mutex_t				_adopt_mu;
+	pthread_mutex_t				_mu;
+	pthread_cond_t				_cv;
+	shared_dial_session			_current;
+	std::vector<dial::identity>	_retired;
+	bool						_claimed;
+	shared_connection_tcp		_pending;		// accepted snapshot connection, not yet taken by the runner
+	shared_connection_tcp		_receiving;		// the snapshot connection the runner is reading
+	void						(*_on_adopted)(void*, const dial_session&);
+	void*						_on_adopted_arg;
+
+	// a per-process random prefix (an attempt of a previous run is never mistaken for this one's)
+	static std::string _prefix() {
+		static std::string p;
+		if (p.empty()) {
+			char b[32];
+			snprintf(b, sizeof(b), "a%llx", (unsigned long long)now_ms() ^ (static_cast<unsigned long long>(getpid()) << 20));
+			p = b;
+		}
+		return p;
+	}
+
+	bool _adopt_locked(const shared_dial_session& s, int lock_timeout_ms, std::string& why) {
+		// 1. is it a master this standby already left?
+		pthread_mutex_lock(&this->_mu);
+		const bool has = this->_current != NULL;
+		const dial::identity cur = has ? this->_current->hello.id : dial::identity();
+		const dial::adoption verdict = dial::decide_adoption(has, cur, s->hello.id, this->_retired);
+		pthread_mutex_unlock(&this->_mu);
+		if (verdict == dial::adopt_refuse_retired) {
+			why = "retired_identity";
+			return false;
+		}
+		// 2. the fencing lock: the token advances, the attempt in flight is void
+		uint64_t gen = 0;
+		if (!this->_gate.adopt(lock_timeout_ms, gen)) {
+			why = "commit_lock_timeout";
+			return false;
+		}
+		s->gen = gen;
+		// 3. the old connection (and the snapshot it may be receiving) goes
+		shared_dial_session old;
+		shared_connection_tcp receiving, pending;
+		pthread_mutex_lock(&this->_mu);
+		old = this->_current;
+		this->_current.reset();
+		receiving = this->_receiving;
+		pending = this->_pending;
+		this->_receiving.reset();
+		this->_pending.reset();
+		this->_claimed = false;
+		if (old && !old->hello.id.same_as(s->hello.id)) {
+			dial::note_retired(this->_retired, old->hello.id);
+		}
+		pthread_mutex_unlock(&this->_mu);
+		if (receiving) {
+			receiving->shutdown_both();
+		}
+		if (pending) {
+			pending->shutdown_both();
+		}
+		if (old) {
+			// the runner may be inside a read of it: shut down, the last holder closes
+			old->conn->shutdown_both();
+		}
+		// 4. the answer, then the runner may use the connection
+		const std::string reply = dial::format_hello_ok(gen);
+		if (s->conn->writeline(reply.c_str()) < 0) {
+			why = "reply_failed";
+			s->conn->close();
+			return false;
+		}
+		pthread_mutex_lock(&this->_mu);
+		this->_current = s;
+		pthread_mutex_unlock(&this->_mu);
+		if (this->_on_adopted != NULL) {
+			this->_on_adopted(this->_on_adopted_arg, *s);
+		}
+		return true;
+	}
+};
+
+// The listening socket and what it accepts: the first line of a connection says what it is (design 3, 4.1).
+class dial_listener {
+public:
+	dial_listener(const config& c, int* stopping): _c(c), _stopping(stopping), _fd(-1), _thread_started(false), _handlers(0) {
+		dial::parse_allow_from(c.allow_from, this->_allow, this->_err);
+		for (size_t i = 0; i < c.partitions.size(); i++) {
+			this->_partitions.insert(c.partitions[i].partition);
+		}
+		pthread_mutex_init(&this->_mu, NULL);
+	}
+	~dial_listener() {
+		if (this->_fd >= 0) {
+			::close(this->_fd);
+		}
+		pthread_mutex_destroy(&this->_mu);
+	}
+
+	void add_slot(int partition, dial_slot* slot) { this->_slots[partition] = slot; }
+
+	bool start(std::string& err) {
+		std::string host;
+		int port = 0;
+		if (!split_host_port(this->_c.listen, host, port)) {
+			err = "listen is not host:port";
+			return false;
+		}
+		struct sockaddr_in addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(static_cast<uint16_t>(port));
+		if (host == "*" || host.empty()) {
+			addr.sin_addr.s_addr = htonl(INADDR_ANY);
+		} else if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+			err = "listen needs an IPv4 address (or *)";
+			return false;
+		}
+		this->_fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (this->_fd < 0) {
+			err = std::string("socket: ") + util::strerror(errno);
+			return false;
+		}
+		int on = 1;
+		setsockopt(this->_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+		if (bind(this->_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || listen(this->_fd, 16) != 0) {
+			err = std::string("cannot listen on ") + this->_c.listen + ": " + util::strerror(errno);
+			::close(this->_fd);
+			this->_fd = -1;
+			return false;
+		}
+		this->_thread_started = pthread_create(&this->_thread, NULL, &dial_listener::_entry, this) == 0;
+		if (!this->_thread_started) {
+			err = "cannot start the listener thread";
+			return false;
+		}
+		return true;
+	}
+
+	void join() {
+		if (this->_thread_started) {
+			pthread_join(this->_thread, NULL);
+			this->_thread_started = false;
+		}
+		// the handlers are short (a hello is read within a deadline): wait for the last ones
+		for (int i = 0; i < 200; i++) {
+			pthread_mutex_lock(&this->_mu);
+			const int n = this->_handlers;
+			pthread_mutex_unlock(&this->_mu);
+			if (n == 0) {
+				break;
+			}
+			usleep(50 * 1000);
+		}
+	}
+
+private:
+	const config&					_c;
+	int*							_stopping;
+	int								_fd;
+	pthread_t						_thread;
+	bool							_thread_started;
+	std::vector<dial::cidr>			_allow;
+	std::string						_err;
+	std::set<int>					_partitions;
+	std::map<int, dial_slot*>		_slots;
+	pthread_mutex_t					_mu;
+	int								_handlers;		// under _mu
+
+	static const int kMaxHandlers = 64;
+	static const int kHelloReadMs = 5000;
+
+	struct handler_arg {
+		dial_listener*			self;
+		shared_connection_tcp	conn;
+		std::string				from;
+	};
+
+	static void* _entry(void* self) {
+		static_cast<dial_listener*>(self)->_loop();
+		return NULL;
+	}
+	static void* _handle_entry(void* a) {
+		handler_arg* h = static_cast<handler_arg*>(a);
+		h->self->_handle(h->conn, h->from);
+		pthread_mutex_lock(&h->self->_mu);
+		h->self->_handlers--;
+		pthread_mutex_unlock(&h->self->_mu);
+		delete h;
+		return NULL;
+	}
+
+	void _loop() {
+		while (!flag_get(this->_stopping)) {
+			struct pollfd pfd;
+			pfd.fd = this->_fd;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			if (poll(&pfd, 1, 200) <= 0 || (pfd.revents & POLLIN) == 0) {
+				continue;
+			}
+			struct sockaddr_in peer;
+			socklen_t len = sizeof(peer);
+			const int sock = accept(this->_fd, reinterpret_cast<struct sockaddr*>(&peer), &len);
+			if (sock < 0) {
+				continue;
+			}
+			char ip[INET_ADDRSTRLEN] = "";
+			inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+			const std::string from = std::string(ip) + ":" + boost::lexical_cast<std::string>(ntohs(peer.sin_port));
+			// allow_from first: a source outside it is closed before anything is read from it
+			if (!dial::allowed(this->_allow, ntohl(peer.sin_addr.s_addr))) {
+				log_warning("reverse dial: connection from %s refused (outside allow_from)", from.c_str());
+				::close(sock);
+				continue;
+			}
+			pthread_mutex_lock(&this->_mu);
+			const bool busy = this->_handlers >= kMaxHandlers;
+			if (!busy) {
+				this->_handlers++;
+			}
+			pthread_mutex_unlock(&this->_mu);
+			if (busy) {
+				log_warning("reverse dial: connection from %s refused (too many connections waiting for their hello)", from.c_str());
+				::close(sock);
+				continue;
+			}
+			handler_arg* a = new handler_arg();
+			a->self = this;
+			a->conn.reset(new connection_tcp(sock, peer));
+			a->from = from;
+			pthread_t t;
+			pthread_attr_t attr;
+			pthread_attr_init(&attr);
+			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			if (pthread_create(&t, &attr, &dial_listener::_handle_entry, a) != 0) {
+				pthread_mutex_lock(&this->_mu);
+				this->_handlers--;
+				pthread_mutex_unlock(&this->_mu);
+				delete a;
+				::close(sock);
+			}
+			pthread_attr_destroy(&attr);
+		}
+	}
+
+	// the first line of an accepted connection
+	void _handle(const shared_connection_tcp& conn, const std::string& from) {
+		conn->set_read_timeout(kHelloReadMs);
+		conn->set_deadline_from_now(kHelloReadMs);
+		char* p = NULL;
+		if (conn->readline(&p) < 0 || p == NULL) {
+			log_warning("reverse dial: nothing usable from %s within %d ms: closed", from.c_str(), kHelloReadMs);
+			conn->close();
+			return;
+		}
+		std::string line(p);
+		delete[] p;
+		while (!line.empty() && (line[line.size() - 1] == '\n' || line[line.size() - 1] == '\r')) {
+			line.erase(line.size() - 1);
+		}
+		conn->clear_deadlines();
+		if (line.compare(0, 19, "repl_dial_snapshot ") == 0) {
+			this->_handle_snapshot(conn, from, line);
+			return;
+		}
+		dial::hello h;
+		const dial::hello_verdict hv = dial::check_hello(line, this->_partitions, this->_c.cluster_id, h);
+		if (hv != dial::hello_ok) {
+			log_warning("reverse dial: hello from %s refused (%s)", from.c_str(), dial::hello_verdict_name(hv));
+			conn->close();
+			return;
+		}
+		std::map<int, dial_slot*>::iterator it = this->_slots.find(h.partition);
+		if (it == this->_slots.end()) {
+			conn->close();
+			return;
+		}
+		shared_dial_session s(new dial_session());
+		s->conn = conn;
+		s->hello = h;
+		s->from = from;
+		s->at = now_unix();
+		conn->set_read_timeout(this->_c.read_timeout_ms);
+		set_keepalive(conn->get_sock());
+		std::string why;
+		if (!it->second->adopt(s, this->_c.commit_lock_timeout_ms, why)) {
+			log_warning("reverse dial: hello of partition %d from %s not adopted (%s): closed", h.partition, from.c_str(), why.c_str());
+			conn->close();
+			return;
+		}
+		log_notice("reverse dial: partition %d adopted from %s (session %llu, epoch %s, incarnation %s, master_id %s)", h.partition, from.c_str(),
+			(unsigned long long)s->gen, h.id.epoch.c_str(), h.id.incarnation.c_str(), h.id.master_id.c_str());
+	}
+
+	void _handle_snapshot(const shared_connection_tcp& conn, const std::string& from, const std::string& line) {
+		dial::snapshot_hello sh;
+		if (!dial::parse_snapshot_hello(line, sh)) {
+			log_warning("reverse dial: snapshot hello from %s refused (bad_syntax)", from.c_str());
+			conn->close();
+			return;
+		}
+		std::map<int, dial_slot*>::iterator it = this->_slots.find(sh.base.partition);
+		if (it == this->_slots.end()) {
+			log_warning("reverse dial: snapshot hello from %s refused (unknown_partition)", from.c_str());
+			conn->close();
+			return;
+		}
+		conn->set_read_timeout(this->_c.read_timeout_ms);
+		const dial::snapshot_verdict v = it->second->offer_snapshot(sh, this->_c.cluster_id, conn);
+		if (v != dial::snapshot_accept) {
+			log_warning("reverse dial: snapshot connection of partition %d from %s refused (%s)", sh.base.partition, from.c_str(),
+				dial::snapshot_verdict_name(v));
+			conn->close();
+			return;
+		}
+		log_notice("reverse dial: snapshot connection of partition %d from %s accepted (session %llu, attempt %s)", sh.base.partition, from.c_str(),
+			(unsigned long long)sh.session_gen, sh.attempt_id.c_str());
+	}
+
+	static void set_keepalive(int sock) {
+		if (sock < 0) {
+			return;
+		}
+		int on = 1;
+		setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+		int idle = 30, intvl = 10, cnt = 3;
+		setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+		setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+		setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+	}
 };
 
 }	// namespace
@@ -280,12 +826,16 @@ namespace {
 
 class partition_runner {
 public:
-	partition_runner(const config& c, const partition_config& p, int* stopping):
-			_c(c), _p(p), _stopping(stopping), _rdb(NULL), _fatal(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
+	partition_runner(const config& c, const partition_config& p, int* stopping, dial_slot* slot = NULL):
+			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
 			_unprovable(0), _waits(0), _failclosed_noted(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
 		this->_st.phase = "starting";
+		this->_st.dial = slot != NULL;
+		if (slot != NULL) {
+			slot->set_adopted_hook(&partition_runner::_adopted_hook, this);
+		}
 	}
 	~partition_runner() {
 		delete this->_rdb;
@@ -334,6 +884,7 @@ private:
 	const config&			_c;
 	partition_config		_p;
 	int*					_stopping;		// shared with the main thread: flag_get / flag_set only
+	dial_slot*				_slot;			// reverse dial: the connection the master dialed (NULL = pull)
 	storage_rocksdb*		_rdb;
 	int						_fatal;			// set by the worker, read by the main thread: flag_get / flag_set only
 	state_record			_state;
@@ -360,6 +911,15 @@ private:
 	static void* _entry(void* self) {
 		static_cast<partition_runner*>(self)->_run();
 		return NULL;
+	}
+
+	// the listener thread adopted a hello of this partition
+	static void _adopted_hook(void* self, const dial_session& s) {
+		partition_runner* r = static_cast<partition_runner*>(self);
+		pthread_mutex_lock(&r->_mu);
+		r->_st.last_hello_unix = s.at;
+		r->_st.connected_from = s.from;
+		pthread_mutex_unlock(&r->_mu);
 	}
 
 	bool _stop() const { return flag_get(this->_stopping) || flag_get(&this->_fatal); }
@@ -488,6 +1048,9 @@ private:
 
 	// {{{ seed (repl_snapshot)
 	bool _seed(const std::string& cause) {
+		if (this->_slot != NULL) {
+			return this->_seed_dial(cause);
+		}
 		// at least reseed_min_interval_s between two snapshots of one partition
 		while (!this->_stop() && this->_last_seed_unix > 0
 				&& now_unix() < this->_last_seed_unix + this->_c.reseed_min_interval_s) {
@@ -618,6 +1181,253 @@ private:
 	}
 	// }}}
 
+	// {{{ seed over the reverse dial (design 4, 4.1, 4.2)
+	// The same seed as above, with the transport the master chose: the control connection it dialed
+	// carries `stats` and `repl_snapshot_request`, the snapshot arrives on a second connection the master
+	// dials for this attempt. The transfer lands in staging (no lock), is verified and checked against the
+	// probed history there, and only the commit - token check, then sentinel, directory swap, synced
+	// batch, STANDBY_STATE - runs under the partition's fencing lock.
+	bool _seed_dial(const std::string& cause) {
+		while (!this->_stop() && this->_last_seed_unix > 0
+				&& now_unix() < this->_last_seed_unix + this->_c.reseed_min_interval_s) {
+			this->_set_phase("reseed_wait");
+			this->_sleep_ms(500);
+		}
+		if (this->_stop()) {
+			return false;
+		}
+		this->_set_phase("seeding");
+		shared_dial_session sess = this->_slot->session();
+		if (!sess || !sess->conn->is_available()) {
+			this->_set_error("seed: no connection from the master");
+			log_warning("partition %d: seed (%s) waits: the master has not connected", this->_p.partition, cause.c_str());
+			return false;
+		}
+		const std::string source = sess->from;
+		source_identity before;
+		if (!this->_probe_dial(sess, before) || !before.complete) {
+			this->_set_error("seed: " + source + " did not name its identity");
+			log_warning("partition %d: seed (%s) waits: %s did not name its identity (epoch, incarnation, master_id)", this->_p.partition, cause.c_str(), source.c_str());
+			this->_slot->drop(sess);
+			return false;
+		}
+		if (!same_identity(sess->hello.id, before)) {
+			this->_set_error("seed: the master's identity changed since its hello");
+			log_warning("partition %d: seed (%s): the master's identity is not the one it named in its hello: the connection is closed, the master connects again", this->_p.partition, cause.c_str());
+			this->_slot->drop(sess);
+			return false;
+		}
+		// The record goes down BEFORE the directory is touched (as in pull mode)
+		state_record seeding = this->_state;
+		seeding.phase = state_record::phase_seeding;
+		seeding.partition = this->_p.partition;
+		seeding.attempt = storage_rocksdb::new_attempt_id();
+		seeding.source = source;
+		seeding.seeded_unix = now_unix();
+		seeding.epoch.clear();
+		seeding.incarnation.clear();
+		seeding.master_id.clear();
+		seeding.local_incarnation.clear();
+		seeding.seed_seq = 0;
+		if (!this->_store_state(seeding)) {
+			return false;
+		}
+		this->_last_seed_unix = seeding.seeded_unix;
+		log_notice("partition %d: seed from %s (cause %s, reverse dial, session %llu): epoch %s, incarnation %s, master_id %s", this->_p.partition, source.c_str(),
+			cause.c_str(), (unsigned long long)sess->gen, before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
+
+		const uint64_t t0 = now_ms();
+		uint64_t gen = 0;
+		std::string attempt;
+		if (!this->_slot->begin_attempt(gen, attempt) || gen != sess->gen) {
+			this->_slot->end_attempt();
+			this->_set_error("seed: the master's session changed");
+			return false;
+		}
+		struct attempt_guard {
+			dial_slot* s;
+			~attempt_guard() { s->end_attempt(); }
+		} guard = { this->_slot };
+
+		// 1. ask the master (over the connection it dialed) to open the snapshot connection
+		dial::snapshot_request req;
+		req.partition = this->_p.partition;
+		req.session_gen = gen;
+		req.attempt_id = attempt;
+		{
+			const std::string line = dial::format_snapshot_request(req) + "\r\n";
+			connection_tcp* t = sess->conn.get();
+			t->set_deadline_from_now(this->_c.read_timeout_ms + 3000);
+			bool ok = sess->conn->write(line.c_str(), line.size()) >= 0;
+			char* reply = NULL;
+			std::string r;
+			if (ok && sess->conn->readline(&reply) >= 0 && reply != NULL) {
+				r = reply;
+				delete[] reply;
+			} else {
+				ok = false;
+			}
+			t->clear_deadlines();
+			while (!r.empty() && (r[r.size() - 1] == '\n' || r[r.size() - 1] == '\r')) {
+				r.erase(r.size() - 1);
+			}
+			if (!ok) {
+				this->_set_error("seed: the master did not answer the snapshot request");
+				this->_slot->drop(sess);
+				return false;
+			}
+			if (r != "OK") {
+				this->_set_error("seed: the master refused the snapshot request (" + r + ")");
+				log_warning("partition %d: the master refused the snapshot request: %s", this->_p.partition, r.c_str());
+				return false;
+			}
+		}
+		// 2. the master's connection for this attempt (accepted by the listener only if it matches the session and the attempt)
+		shared_connection_tcp snap = this->_slot->wait_snapshot(this->_c.snapshot_connect_wait_ms, this->_stopping);
+		if (!snap) {
+			this->_set_error("seed: the master did not open the snapshot connection");
+			log_warning("partition %d: no snapshot connection of attempt %s arrived within %d ms", this->_p.partition, attempt.c_str(), this->_c.snapshot_connect_wait_ms);
+			return false;
+		}
+		// 3. receive into staging: no lock, nothing of the live copy is touched
+		std::string staging;
+		if (this->_rdb->prepare_snapshot_staging(staging) < 0) {
+			snap->close();
+			this->_set_error("seed: cannot prepare the staging directory");
+			return false;
+		}
+		struct staging_guard {
+			storage_rocksdb* rdb;
+			std::string dir;
+			bool armed;
+			~staging_guard() { if (armed) rdb->remove_snapshot_staging(dir); }
+		} sguard = { this->_rdb, staging, true };
+		op_repl_snapshot* sp = new op_repl_snapshot(shared_connection(snap), this->_rdb);
+		sp->set_receive_dir(staging);
+		if (this->_c.snapshot_bwlimit_kbps > 0) {
+			sp->set_bwlimit(static_cast<uint64_t>(this->_c.snapshot_bwlimit_kbps));
+		}
+		dial_slot* slot = this->_slot;
+		sp->set_space_watch([this, slot, gen, attempt](std::string& w) -> bool {
+			if (this->_stop()) {
+				w = "stopping";
+				return false;
+			}
+			if (!slot->gate().attempt_is(gen, attempt)) {
+				w = "superseded";
+				return false;
+			}
+			return true;
+		});
+		const int rc = sp->run_client();
+		const bool busy = sp->is_busy();
+		const uint64_t seq = sp->get_received_seq();
+		delete sp;
+		snap->close();
+		if (rc != 0) {
+			this->_set_error(busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
+			log_warning("partition %d: seed from %s %s; the copy in %s is NOT continued (record: seeding)", this->_p.partition,
+				source.c_str(), busy ? "is busy" : "failed", this->_p.data_dir.c_str());
+			return false;
+		}
+		// 4. staging checks (still no lock): the staged copy opens, carries the probed history
+		std::string staged_epoch, staged_master;
+		if (this->_rdb->verify_staged_snapshot(staging, &staged_epoch, &staged_master) < 0) {
+			this->_set_error("seed: the staged snapshot failed verification");
+			return false;
+		}
+		if (staged_epoch != before.epoch || staged_master != before.master_id) {
+			this->_set_error("seed: the snapshot is not of the probed history");
+			log_err("partition %d: the staged snapshot carries epoch %s / lineage %s, not the probed %s / %s -> not accepted", this->_p.partition,
+				staged_epoch.c_str(), staged_master.c_str(), before.epoch.c_str(), before.master_id.c_str());
+			return false;
+		}
+		// 5. the final check: the master that sent it is still the one adopted, with the identity probed
+		source_identity after;
+		if (this->_slot->session() != sess || !this->_probe_dial(sess, after) || !after.same_as(before)) {
+			this->_set_error("seed: the source changed during the snapshot");
+			log_err("partition %d: the source's identity changed (or could not be read) while the snapshot was taken -> not accepted", this->_p.partition);
+			return false;
+		}
+		test_commit_barrier("before_lock");
+		// 6. the commit, under the fencing lock: the token first, then the swap and the state
+		this->_slot->gate().lock_for_commit();
+		struct unlock_guard {
+			dial::fencing_gate* g;
+			bool held;
+			void release() { if (held) { held = false; g->unlock(); } }
+			~unlock_guard() { release(); }
+		} lock = { &this->_slot->gate(), true };
+		if (!this->_slot->gate().token_is(gen, attempt)) {
+			this->_set_error("seed: superseded by a newer session");
+			log_warning("partition %d: the snapshot of attempt %s (session %llu) is dropped at the commit: a newer session was adopted; the live copy, its cursor and STANDBY_STATE are unchanged",
+				this->_p.partition, attempt.c_str(), (unsigned long long)gen);
+			return false;
+		}
+		test_commit_barrier("in_lock");
+		sguard.armed = false;			// the commit renames the staging directory (or removes it itself)
+		if (this->_rdb->commit_staged_snapshot(staging, seq) < 0) {
+			sguard.armed = true;		// a refused commit leaves the directory: remove it
+			this->_set_error("seed: the snapshot commit failed");
+			return false;
+		}
+		const std::string got_epoch = this->_rdb->get_source_epoch();
+		const std::string got_master = this->_rdb->get_master_id();
+		const std::string got_local = this->_rdb->get_incarnation();
+		const uint64_t cursor = this->_rdb->get_repl_last_lsn();
+		if (cursor == 0 || got_local.empty() || got_epoch != before.epoch || got_master != before.master_id || (seq != 0 && seq != cursor)) {
+			this->_set_error("seed: the committed snapshot is not of the probed history");
+			log_err("partition %d: the committed copy carries epoch %s / lineage %s at %llu, not the probed %s / %s (checkpoint %llu) -> not accepted", this->_p.partition,
+				got_epoch.c_str(), got_master.c_str(), (unsigned long long)cursor, before.epoch.c_str(), before.master_id.c_str(), (unsigned long long)seq);
+			return false;
+		}
+		state_record following = seeding;
+		following.phase = state_record::phase_following;
+		following.epoch = before.epoch;
+		following.incarnation = before.incarnation;
+		following.master_id = before.master_id;
+		following.local_incarnation = got_local;
+		following.seed_seq = cursor;
+		following.seed_count = seeding.seed_count + 1;
+		following.attempt.clear();
+		if (!this->_store_state(following)) {
+			return false;
+		}
+		lock.release();
+		const uint64_t ms = now_ms() - t0;
+		pthread_mutex_lock(&this->_mu);
+		this->_st.snapshots++;
+		this->_st.snapshot_bytes = this->_rdb->local_copy_bytes();
+		this->_st.snapshot_last_ms = ms;
+		this->_st.snapshot_last_unix = now_unix();
+		this->_st.source = source;
+		this->_st.last_error.clear();
+		this->_st.source_latest = cursor;
+		this->_st.behind_since_unix = 0;
+		pthread_mutex_unlock(&this->_mu);
+		this->_publish_identity();
+		this->_unprovable = 0;
+		this->_waits = 0;
+		this->_backoff_reset();
+		log_notice("partition %d: SEEDED from %s in %llu ms (reverse dial): %llu bytes, cursor %llu, epoch %s, incarnation %s, master_id %s", this->_p.partition,
+			source.c_str(), (unsigned long long)ms, (unsigned long long)this->_rdb->local_copy_bytes(), (unsigned long long)cursor,
+			before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
+		return true;
+	}
+
+	static bool same_identity(const dial::identity& a, const source_identity& b) {
+		return b.complete && a.complete() && a.epoch == b.epoch && a.incarnation == b.incarnation && a.master_id == b.master_id;
+	}
+
+	// `stats` over the control connection: the master's identity now
+	bool _probe_dial(const shared_dial_session& sess, source_identity& out) {
+		const int read_ms = this->_c.read_timeout_ms;
+		return probe_via([&](const char* req, std::vector<std::string>& lines) {
+			return ask_lines_on(shared_connection(sess->conn), read_ms, req, lines);
+		}, out);
+	}
+	// }}}
+
 	// {{{ follow (repl_sync_wal)
 	bool _master(std::string& host, int& port, std::string& why) {
 		const uint64_t now = now_ms();
@@ -662,13 +1472,29 @@ private:
 		}
 		std::string host, fwhy;
 		int port = 0;
-		if (!this->_master(host, port, fwhy)) {
-			this->_set_phase("retry");
-			this->_set_error("master not found: " + fwhy);
-			this->_backoff();
-			return;
+		shared_dial_session sess;
+		shared_connection c;
+		std::string source;
+		if (this->_slot != NULL) {
+			// reverse dial: no master to look up, no connection to open: the one the master dialed
+			sess = this->_slot->session();
+			if (!sess || !sess->conn->is_available()) {
+				this->_set_phase("waiting_hello");
+				this->_set_error("no connection from the master");
+				this->_sleep_ms(200);
+				return;
+			}
+			source = sess->from;
+			c = shared_connection(sess->conn);
+		} else {
+			if (!this->_master(host, port, fwhy)) {
+				this->_set_phase("retry");
+				this->_set_error("master not found: " + fwhy);
+				this->_backoff();
+				return;
+			}
+			source = host + ":" + boost::lexical_cast<std::string>(port);
 		}
-		const std::string source = host + ":" + boost::lexical_cast<std::string>(port);
 		if (source != this->_last_source) {
 			if (!this->_last_source.empty()) {
 				log_notice("partition %d: the master is now %s (was %s); its identity is checked on the next reply", this->_p.partition,
@@ -680,13 +1506,15 @@ private:
 		this->_st.source = source;
 		pthread_mutex_unlock(&this->_mu);
 
-		shared_connection c(bounded_connection(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms));
-		if (c->open() < 0) {
-			this->_forget_master();
-			this->_set_phase("retry");
-			this->_set_error("cannot connect to " + source);
-			this->_backoff();
-			return;
+		if (this->_slot == NULL) {
+			c = bounded_connection(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms);
+			if (c->open() < 0) {
+				this->_forget_master();
+				this->_set_phase("retry");
+				this->_set_error("cannot connect to " + source);
+				this->_backoff();
+				return;
+			}
 		}
 		op_repl_sync_wal* op = new op_repl_sync_wal(c, this->_rdb);
 		op->set_follow_strict(true);
@@ -700,6 +1528,9 @@ private:
 		const bool more = op->get_more_available();
 		const std::string wire_fault = op->get_wire_fault();
 		const bool named = !op->get_server_incarnation().empty();
+		// reverse dial: the history the reply names against the one the master said in its hello
+		const bool drifted = sess && named && !(sess->hello.id.epoch == op->get_server_epoch()
+			&& sess->hello.id.incarnation == op->get_server_incarnation() && sess->hello.id.master_id == op->get_server_line_master_id());
 		delete op;
 
 		const uint64_t cursor_after = this->_rdb->get_repl_last_lsn();
@@ -720,20 +1551,40 @@ private:
 
 		std::string detail;
 		const slice_class sc = classify_slice(client_result, wire_fault, detail);
+		// reverse dial: after a stream that broke or could not be proven, or when the reply names another history than
+		// the hello did, the connection is closed (the master dials again with what it is now). A reply that was read
+		// to its end (a refusal like lsn_purged or an identity change) leaves the connection fit for the next request.
+		struct session_guard {
+			dial_slot*			slot;
+			shared_dial_session	sess;
+			bool				drop;
+			~session_guard() { if (drop && sess) slot->drop(sess); }
+		} sguard = { this->_slot, sess, drifted || sc == sc_transport || sc == sc_wire_fault || sc == sc_unprovable };
+		if (drifted) {
+			log_notice("partition %d: the master's reply names another history than its hello: the connection is closed", this->_p.partition);
+		}
 		verdict v(act_follow, "ok");
 		if (sc == sc_identity_changed) {
 			// read the source's whole identity and let F1's decision rule on it
 			this->_waits++;
 			source_identity now;
 			chain_master_view view;
-			if (probe_source(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, now) && now.complete) {
+			const bool probed = sess ? this->_probe_dial(sess, now)
+				: probe_source(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, now);
+			if (probed && now.complete) {
 				view.complete = true;
 				view.epoch = now.epoch;
 				view.incarnation = now.incarnation;
 				view.master_id = now.master_id;
 				view.epoch_reason = now.epoch_reason;
 			}
-			probe_evidence_source evidence(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, this->_p.partition);
+			const int connect_ms = this->_c.connect_timeout_ms, read_ms = this->_c.read_timeout_ms;
+			probe_evidence_source evidence(sess
+				? asker([sess, read_ms](const char* req, std::vector<std::string>& lines) {
+					return ask_lines_on(shared_connection(sess->conn), read_ms, req, lines); })
+				: asker([host, port, connect_ms, read_ms](const char* req, std::vector<std::string>& lines) {
+					return ask_lines(host, port, connect_ms, read_ms, req, lines); }),
+				this->_p.partition);
 			local_view judged = lv;
 			{
 				// the switch can come while the last batches of the old chain are
@@ -912,8 +1763,19 @@ int standby::run(volatile sig_atomic_t* stop) {
 	}
 	int stopping = 0;
 	std::vector<partition_runner*> runners;
+	std::vector<dial_slot*> slots;
+	dial_listener* listener = NULL;
+	if (this->_c.dial) {
+		listener = new dial_listener(this->_c, &stopping);
+	}
 	for (size_t i = 0; i < this->_c.partitions.size(); i++) {
-		runners.push_back(new partition_runner(this->_c, this->_c.partitions[i], &stopping));
+		dial_slot* slot = NULL;
+		if (listener != NULL) {
+			slot = new dial_slot(this->_c.partitions[i].partition);
+			slots.push_back(slot);
+			listener->add_slot(this->_c.partitions[i].partition, slot);
+		}
+		runners.push_back(new partition_runner(this->_c, this->_c.partitions[i], &stopping, slot));
 	}
 	int rc = exit_ok;
 	for (size_t i = 0; i < runners.size(); i++) {
@@ -922,11 +1784,22 @@ int standby::run(volatile sig_atomic_t* stop) {
 			break;
 		}
 	}
+	if (rc == exit_ok && listener != NULL) {
+		std::string lerr;
+		if (!listener->start(lerr)) {
+			log_err("wal-standby-follow: %s", lerr.c_str());
+			rc = exit_fatal;
+		} else {
+			log_notice("wal-standby-follow: reverse dial: listening on %s for cluster %s (allow_from %s)", this->_c.listen.c_str(),
+				this->_c.cluster_id.c_str(), this->_c.allow_from.c_str());
+		}
+	}
 	if (rc == exit_ok) {
 		for (size_t i = 0; i < runners.size(); i++) {
 			runners[i]->start();
 		}
-		log_notice("wal-standby-follow: following %zu partition(s); requests are bounded (%llu batches, %llu bytes)", runners.size(),
+		log_notice("wal-standby-follow: following %zu partition(s)%s; requests are bounded (%llu batches, %llu bytes)", runners.size(),
+			this->_c.dial ? " (mode dial: the master connects here)" : "",
 			(unsigned long long)this->_c.max_batches, (unsigned long long)this->_c.max_response_bytes);
 		int64_t next_status = 0;
 		for (;;) {
@@ -954,6 +1827,13 @@ int standby::run(volatile sig_atomic_t* stop) {
 		}
 	}
 	flag_set(&stopping);
+	if (listener != NULL) {
+		listener->join();
+	}
+	// a runner blocked on a control connection is released by closing it
+	for (size_t i = 0; i < slots.size(); i++) {
+		slots[i]->drop(slots[i]->session());
+	}
 	for (size_t i = 0; i < runners.size(); i++) {
 		runners[i]->join();
 	}
@@ -963,6 +1843,10 @@ int standby::run(volatile sig_atomic_t* stop) {
 		copy_fs::write_file_durable(runners[i]->config_of().data_dir, kStatusFileName, line + "\n");
 		delete runners[i];
 	}
+	for (size_t i = 0; i < slots.size(); i++) {
+		delete slots[i];
+	}
+	delete listener;
 	return rc;
 }
 

@@ -831,6 +831,15 @@ public:
 	// a restore id passed where hold_for_tail stands (a string literal converts
 	// to bool) must not compile
 	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, const char* expect_restore_id) = delete;
+	// swap_in_snapshot in two steps, for the external standby's reverse dial (design 4.2).
+	// verify_staged_snapshot: every check that does not touch the live copy (the staged
+	// checkpoint opens read-only and carries a source epoch); takes no lock and may be slow.
+	// commit_staged_snapshot: the swap itself (restore sentinel, directory swap, one synced
+	// batch with the completion marker, cursor and source identity); the caller holds its
+	// fencing lock and has checked its token. swap_in_snapshot is the two in a row.
+	// `epoch` / `master_id` (optional) get the history the staged checkpoint carries.
+	int verify_staged_snapshot(const string& staging_dir, string* epoch_out = NULL, string* master_id_out = NULL);
+	int commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq);
 	// the tail was received, verified and applied up to WEND: the copy is whole
 	int complete_snapshot_tail();
 	// the tail failed (bad batch, lost connection, no WEND): the swapped copy
@@ -851,6 +860,9 @@ public:
 	// Prepare (wipe + mkdir) the receive-side staging dir and return its
 	// path. Kept inside storage so callers never hand-construct DB paths.
 	int prepare_snapshot_staging(string& out_dir);
+private:
+	int _swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id);
+public:
 	// Remove the receive staging dir (after a failed or refused bootstrap, so
 	// the fallback full dump does not run next to an abandoned copy).
 	int remove_snapshot_staging(const string& path);

@@ -1714,19 +1714,31 @@ The chart's `nodeReplacement` description says the same.
 **Cluster layout, checked beforehand (condition `NodeReplacementReady`).**
 Moves should not be the first time anyone learns there is nowhere to go. When
 the cluster is created and every 2 minutes after, the operator checks, for
-**each zone that has a flared pod** (nodes without the zone label are one
-group): a *spare node* exists (Ready, not cordoned, no taint the pod does not
-tolerate, the pod's `nodeSelector` / required `nodeAffinity` match, **no
-flared pod of this cluster on it**, the pod's cpu / memory requests fit what
-is free there), and every pod's claim can be re-created (the StorageClass can
-be read and the reseed conditions hold; a pod without a claim needs nothing).
+**each flared pod** (its node taken as cordoned), with the same function the
+move's plan uses, so a `True` here never meets a blocked plan on the same facts:
+a *spare node* exists (the plan's keep or reseed node: Ready, not cordoned, no
+taint the pod does not tolerate, the pod's `nodeSelector` / required
+`nodeAffinity` match, the pod's own volume `nodeAffinity` and the class's
+`allowedTopologies` allow it, **no flared pod of this cluster on it**, the
+pod's effective cpu / memory requests fit what is free there). Requests are
+computed as the scheduler does: the larger of the containers' sum (plus the
+restartable init containers, `restartPolicy: Always`) and each init container
+(plus the sidecars started before it), plus `spec.overhead`. Quantities follow
+the Kubernetes grammar (`1e3`, `0.5`, `100m`, `5u`, `10Ki`..`Ei`, `k`..`E`, `+2`);
+one that cannot be understood, an unknown init `restartPolicy` or pod-level
+`spec.resources` is **unknown, never 0**: the node (or the pod) is ruled out, so
+the answer fails closed. Every pod's claim must also be re-creatable (the
+StorageClass can be read and the reseed conditions hold; a pod without a claim
+needs nothing). A claim that can only be kept (static / local volume, `Retain`)
+is `StorageNotReseedable` even when a keep node exists: a move could not fall
+back when the kept volume's node never returns.
 The answer is the FlareCluster condition (`kubectl get flarecluster <name>
 -o jsonpath='{.status.conditions}'`):
 
 | `NodeReplacementReady` | reason | meaning / what to do |
 |---|---|---|
-| `True` | `Ready` | every zone with a flared pod has a spare node and the volumes can be re-created |
-| `False` | `NoSpareNode` | the message names the zone: add a node to it (or free the room). Without it a keep move has no node, and a reseed has no node in the zone |
+| `True` | `Ready` | every flared pod has a spare node by the move's own plan and the volumes can be re-created |
+| `False` | `NoSpareNode` | the message names the pod and its zone: add a node it can run on (inside its volume's zone, with its requests free). Without it a keep move has no node, and a reseed has no node in the zone |
 | `False` | `StorageNotReseedable` | the message names the pod and why (static local volume, `Retain` volume, class unreadable): a pod whose volume cannot follow it cannot be moved when its node is the only one that can run it |
 
 `False` raises the Event `FlareNodeReplacementNotReady` once per change and the

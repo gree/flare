@@ -171,8 +171,12 @@ SAFETY-TODO.md.
   shown in status, an Event and an alert. The StorageClass of the claim is the
   place a volume is rebuilt (an existing class is used; none is created).
   The operator also checks the cluster layout beforehand, at creation and in
-  every reconcile: each zone with a flared Pod needs a spare node (no flared Pod,
-  the requests free) and the claims must be re-creatable, reported as the
+  every reconcile: each flared Pod is judged by the move's own plan (the same function `planMove`,
+  its node cordoned): a keep or reseed node with no flared Pod on it, inside its
+  PV nodeAffinity and its StorageClass allowedTopologies, with the Pod's effective
+  requests free (init containers, restartable-init sidecars and `spec.overhead`
+  counted; a quantity that cannot be understood is unknown and rules the node or
+  the Pod out). A True never meets a blocked plan. The claims must also be re-creatable, reported as the
   condition `NodeReplacementReady` (reason NoSpareNode / StorageNotReseedable)
   and the alert `FlareNodeReplacementNotReady`. See
   [RUNBOOK.md#cordon-move](RUNBOOK.md#cordon-move).

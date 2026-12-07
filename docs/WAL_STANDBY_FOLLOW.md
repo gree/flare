@@ -154,6 +154,31 @@ TimeoutStopSec=60
 
 停止中の snapshot は次のファイルの境で止まる（swap は始まらない）。再起動は耐久 cursor の続きから（`following` のまま止まっていたとき）か、取り直し（`seeding` のとき）。
 
+### 7.1 standby を FlareCluster の CR で登録する
+
+master が standby を受け付けるには、flared の `external-follower-peers`（standby の IPv4 アドレス、port なし、カンマ区切り）を設定する。operator が `extra.conf` を所有する cluster（CR に `spec.rocksdb` がある cluster。chart の既定は `maxTotalThreadQueue` などで該当）では、このファイルを手で書き換えても operator に上書きされる。**CR の `spec.externalFollower` に書く**。operator が `external-follower-*` の行を `extra.conf` に書き、全 pod に SIGHUP を送る。これらは動的な設定なので、変更で pod は作り直されない。
+
+```yaml
+apiVersion: flare.gree.net/v1alpha1
+kind: FlareCluster
+spec:
+  externalFollower:
+    peers: ["10.0.0.5", "10.0.1.7"]   # IPv4 のみ。port・CIDR・host 名は CRD が断る
+    maxFollowers: 1                    # external-follower-max-followers（0 = 無制限、flared の既定は 1）
+    snapshotBwlimitKbps: 51200         # external-follower-snapshot-bwlimit（KB/s、0 = 上乗せなし）
+    # 任意:
+    # walMaxBatches: 100               # external-follower-wal-max-batches（0 = 上限なし）
+    # walMaxBytes: 1048576             # external-follower-wal-max-bytes（0 = 上限なし）
+    # snapshotMaxConcurrent: 1         # external-follower-snapshot-max-concurrent（0 = 上乗せなし）
+```
+
+chart では同じ項目を `cluster.externalFollower`（`peers` は文字列のリスト）に書く。chart は IPv4 でない peer の render を失敗させる。既定は何も書かない（`extra.conf` に行を出さず、これまでと同じ動作）。
+
+- 書いた項目だけが `extra.conf` の行になる（`peers` は `external-follower-peers = 10.0.0.5,10.0.1.7`）。範囲は flared と同じ（数値は 0 以上、`int` の範囲内）。CRD を通らない spec（古い CRD）でも、operator は検証に落ちたブロックを丸ごと無視し、`extra.conf` に書かない。
+- **止めるときは `peers: []`**（行は `external-follower-peers = ` になり、flared は誰も受け付けない）。ブロックごと消すと行が無くなるだけで、flared の reload は「書かれていない key」を無視するため、動いている master のメモリ上の peers は残る（次の再起動で消える）。数値の上限も同じで、消しても元の値には戻らない。戻すときは値を書く。
+- standby の host が増えたら `peers` に足す。master の `:9150/metrics` に、その peer の系列が（未接続でも）`ever_contacted 0` で出れば、flared が CR の値を受け取っている。警報（§8）は chart の `monitoring.prometheusRule.externalFollower.enabled=true` で入る。
+- kind E2E は `wal-standby-caps`（T0 が `extra.conf` の行と per-peer 系列、T10 が CR の変更で pod が作り直されないこと）。
+
 ## 8. 監視と警報
 
 外部 follower の状態は **master の flared が持つ記録だけ**から見る。operator は follower に接続しない。follower 側（EC2 など）の再起動は、その host の service manager（systemd の `Restart=` など）か watchdog の仕事で、警報は人に知らせるだけ。

@@ -106,6 +106,26 @@ def kubectlApplyManifest (manifest : String) (verb : String := "apply") : IO (Ex
 @[noinline] private def optBool (o : Lean.Json) (k : String) : Option Bool :=
   (o.getObjValD k).getBool?.toOption
 
+/-- `spec.externalFollower` into the spec the extra.conf is rendered from.
+    `peers` is an array of IPv4 strings (`[]` = serve none, rendered
+    explicitly: a reload ignores an absent key). A block that fails the
+    validation the CRD schema also does (not an IPv4 address, duplicate, a
+    number beyond flared's int) is IGNORED whole, so a bad value never reaches
+    flared's file; absent = nothing rendered. -/
+@[noinline] private def withExternalFollower (r : RocksdbConfigSpec) (o : Lean.Json) : RocksdbConfigSpec :=
+  let peers : Option (List String) :=
+    match o.getObjValD "peers" with
+    | .arr a => some (a.toList.map fun j => (j.getStr?.toOption.getD "?"))
+    | _ => none
+  let r' : RocksdbConfigSpec := { r with
+    externalFollowerPeers := peers
+    externalFollowerMaxFollowers := optNat o "maxFollowers"
+    externalFollowerSnapshotBwlimitKbps := optNat o "snapshotBwlimitKbps"
+    externalFollowerWalMaxBatches := optNat o "walMaxBatches"
+    externalFollowerWalMaxBytes := optNat o "walMaxBytes"
+    externalFollowerSnapshotMaxConcurrent := optNat o "snapshotMaxConcurrent" }
+  if r'.externalFollowerValid then r' else r
+
 /-- Parse a FlareClusterView from a Lean.Json object. -/
 private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     : Except String FlareClusterView := do
@@ -151,6 +171,7 @@ private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     rebuildReserveBytes := optNat rocksdbObj "rebuildReserveBytes"
     clientIdleTimeoutSeconds := optNat rocksdbObj "clientIdleTimeoutSeconds"
   }
+  let rocksdb := withExternalFollower rocksdb (spec.getObjValD "externalFollower")
   -- The circuit breaker knobs were published in the CRD examples and the
   -- Runbook but never parsed — the safety valve silently ran on defaults
   -- regardless of what the user set (external review P1-5).

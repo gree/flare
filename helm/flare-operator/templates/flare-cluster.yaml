@@ -160,6 +160,20 @@ spec:
   rocksdb:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- /* External WAL-standby followers (docs/WAL_STANDBY_FOLLOW.md). Maps 1:1
+         to the CRD's spec.externalFollower; the operator writes the
+         external-follower-* lines into extra.conf and SIGHUPs, no pod is
+         recreated. Absent by default (nothing is written). Peers are checked
+         here too so a bad address fails the render, not the apply. */}}
+  {{- with $c.externalFollower }}
+  {{- range $ip := (.peers | default list) }}
+  {{- if not (regexMatch "^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$" (toString $ip)) }}
+  {{- fail (printf "cluster.externalFollower.peers: %q is not an IPv4 address (no port, no CIDR, no host name)" (toString $ip)) }}
+  {{- end }}
+  {{- end }}
+  externalFollower:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with $c.readBalance }}
   readBalance:
     {{- toYaml . | nindent 4 }}

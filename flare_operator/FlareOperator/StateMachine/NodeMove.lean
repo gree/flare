@@ -208,6 +208,9 @@ structure Reseed where
   /-- a keep move that switched to reseed: the pod holding the name is the
       recreated, Unschedulable one (it never ran), not the recorded pod -/
   switched : Bool := false
+  /-- a switched move: the uid of the Unschedulable recreated pod the switch
+      was decided on; the steps run only while that very pod holds the name -/
+  switchPodUid : String := ""
   deriving Repr, BEq, Inhabited
 
 /-- The baseline of a moving pod's client request counter for the quiet
@@ -630,7 +633,7 @@ def reseedStep (cfg : Config) (m : Move) (rs : Reseed) (o : Obs) : Move × Actio
   let podSame := o.podPresent m
   -- a switched move: the name is held by the recreated pod that never ran
   -- (Unschedulable), or by none; any other pod may hold the volume's data
-  let podOk := if rs.switched then o.cur.all (·.unschedulable) else podSame
+  let podOk := if rs.switched then o.cur.all (fun c => c.unschedulable && c.uid == rs.switchPodUid) else podSame
   match rs.phase with
   | .verify =>
     if !o.nodeCordoned then (cancel m now "the node was uncordoned before the volume was touched", .none)
@@ -854,7 +857,7 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
           && m.alt.isSome && o.altNodes.any (· > 0) then
         let alt := m.alt.getD {}
         ({ m with phase := .reseeding, volume := "reseed", alt := none, unschedMs := 0, phaseMs := now, held := false,
-                  rs := some { alt with phase := .retainOld, gen := o.rs.gen, switched := true },
+                  rs := some { alt with phase := .retainOld, gen := o.rs.gen, switched := true, switchPodUid := c.uid },
                   reason := s!"the recreated pod {m.pod} has been Unschedulable for {(now - m.unschedMs) / 1000} s; switching to reseed" }, .none)
       -- the old pod is gone already: a stuck resyncing move has no data
       -- action left; it still finishes (label back, done) if the pod syncs
@@ -1425,7 +1428,8 @@ def Reseed.toJson (r : Reseed) : Json :=
   Json.mkObj [("phase", Json.str r.phase.toString), ("gen", Json.num r.gen), ("claim", Json.str r.claim),
     ("claimUid", Json.str r.claimUid), ("pv", Json.str r.pv), ("pvUid", Json.str r.pvUid),
     ("origPolicy", Json.str r.origPolicy), ("copies", Json.num r.copies),
-    ("newClaimUid", Json.str r.newClaimUid), ("newPv", Json.str r.newPv), ("switched", Json.bool r.switched)]
+    ("newClaimUid", Json.str r.newClaimUid), ("newPv", Json.str r.newPv), ("switched", Json.bool r.switched),
+    ("switchPodUid", Json.str r.switchPodUid)]
 
 open Lean in
 /-- strict: a record of steps that does not parse fails the whole ledger read
@@ -1437,7 +1441,8 @@ def Reseed.fromJson? (j : Json) : Option Reseed := do
          claimUid := (s "claimUid").getD "", pv := (s "pv").getD "", pvUid := (s "pvUid").getD "",
          origPolicy := (s "origPolicy").getD "Delete", copies := ((j.getObjValAs? Nat "copies").toOption).getD 0,
          newClaimUid := (s "newClaimUid").getD "", newPv := (s "newPv").getD "",
-         switched := ((j.getObjValAs? Bool "switched").toOption).getD false }
+         switched := ((j.getObjValAs? Bool "switched").toOption).getD false,
+         switchPodUid := (s "switchPodUid").getD "" }
 
 open Lean in
 def Move.toJson (m : Move) : Json :=

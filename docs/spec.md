@@ -163,7 +163,18 @@ SAFETY-TODO.md.
   after the new copy was checked), and when neither is possible nothing is
   changed (the Pod is not moved, the reason is reported and the plan is made
   again every pass). A keep move whose Pod stays Unschedulable for 60 s
-  switches to reseed when that is possible. See
+  switches to reseed when that is possible (bound to the Pod, claim and volume
+  UIDs and the move's attempt; the old volume is made `Retain` first and kept
+  until the new copy is synced and N-1 real copies are re-checked). The
+  candidate nodes are a **prediction**, not a scheduler reservation or a CSI
+  capacity guarantee: the real failures (Unschedulable, ProvisioningFailed) are
+  shown in status, an Event and an alert. The StorageClass of the claim is the
+  place a volume is rebuilt (an existing class is used; none is created).
+  The operator also checks the cluster layout beforehand, at creation and in
+  every reconcile: each zone with a flared Pod needs a spare node (no flared Pod,
+  the requests free) and the claims must be re-creatable, reported as the
+  condition `NodeReplacementReady` (reason NoSpareNode / StorageNotReseedable)
+  and the alert `FlareNodeReplacementNotReady`. See
   [RUNBOOK.md#cordon-move](RUNBOOK.md#cordon-move).
 - **Connections are of three kinds, with different time limits** (user
   decision, 2026-11-13). A Pod's connection count (`curr_connections`)

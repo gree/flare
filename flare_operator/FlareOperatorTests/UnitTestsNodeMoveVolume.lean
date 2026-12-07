@@ -267,7 +267,7 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("switch: the pod got a node -> the Unschedulable time is cleared; a stuck keep move never switches",
               (step cfg kw { obs 5000 (some { unp with unschedulable := false }) with rs := ro }).1.unschedMs == 0
               && phaseOf (step cfg { kw with stuck := true } { obs 61000 (some unp) with rs := ro, altNodes := some 2 }) == .resyncing)]
-  let sv1 : Move := { rmv .retainOld with podUid := "u1", rs := some { rsv with phase := .retainOld, switched := true } }
+  let sv1 : Move := { rmv .retainOld with podUid := "u1", rs := some { rsv with phase := .retainOld, switched := true, switchPodUid := "u2" } }
   r := r ++ [("switch S1: the Unschedulable pod holds the name, the PV is Delete -> retainOld (the old pod u1 is long gone)",
               actOf (step cfg sv1 (robs 62000 (some unp) (ro))) == .reseed .retainOld
               && actOf (step cfg sv1 (robs 62000 none (ro))) == .reseed .retainOld)]
@@ -277,12 +277,19 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("switch S1/S2: a pod that runs while the PV is already Retain -> held, the claim is not deleted",
               let run := some { unp with unschedulable := false }
               held (step cfg sv1 (robs 62000 run retained))
-              && held (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true } } (robs 62000 run retained)))]
+              && held (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true, switchPodUid := "u2" } } (robs 62000 run retained)))]
   r := r ++ [("switch S2: PV Retain (fresh), N-1 real copies, the Unschedulable pod -> the claim is deleted",
-              actOf (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true } } (robs 62000 (some unp) retained)) == .reseed .deleteClaim)]
+              actOf (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true, switchPodUid := "u2" } } (robs 62000 (some unp) retained)) == .reseed .deleteClaim)]
   r := r ++ [("switch S3/S4: the pod on the claim is not the recorded one -> straight to S4, where it is deleted by its uid while the claim is Terminating",
-              rphaseOf (step cfg { sv1 with rs := some { rsv with phase := .deletePod, switched := true } } (robs 62000 (some unp) retained)) == some RPhase.awaitNewClaim
-              && actOf (step cfg { sv1 with rs := some { rsv with phase := .awaitNewClaim, switched := true } } (robs 62000 (some unp) oldTermObs)) == .reseed (.deleteStrayPod "u2"))]
+              rphaseOf (step cfg { sv1 with rs := some { rsv with phase := .deletePod, switched := true, switchPodUid := "u2" } } (robs 62000 (some unp) retained)) == some RPhase.awaitNewClaim
+              && actOf (step cfg { sv1 with rs := some { rsv with phase := .awaitNewClaim, switched := true, switchPodUid := "u2" } } (robs 62000 (some unp) oldTermObs)) == .reseed (.deleteStrayPod "u2"))]
+  r := r ++ [("switch (CAS): the switch records the uid of the Unschedulable pod it was decided on; another pod (new uid) holding the name later never lets S1/S2 act",
+              sw1.1.rs.any (fun x => x.switchPodUid == "u2")
+              && held (step cfg sv1 (robs 62000 (some { unp with uid := "u9" }) retained))
+              && held (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true, switchPodUid := "u2" } }
+                        (robs 62000 (some { unp with uid := "u9" }) retained))
+              && actOf (step cfg { sv1 with rs := some { rsv with phase := .deleteClaim, switched := true, switchPodUid := "u2" } }
+                        (robs 62000 (some { unp with uid := "u9" }) retained)) == .none)]
   r := r ++ [("switch: the record (alt, unschedMs, switched) survives the JSON ledger",
               (match Move.fromJson? kw.toJson with | some m2 => m2 == kw | none => false)
               && (match Move.fromJson? sv1.toJson with | some m2 => m2 == sv1 | none => false))]

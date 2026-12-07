@@ -313,6 +313,13 @@ spec:
                     without restarting, for the first-build approval of a new
                     cluster; removed once the wait ends. The message names the
                     annotation (flare.gree.net/first-build-approved) and the UID.
+                    NodeReplacementReady (True / False, with a reason): whether the
+                    cluster is laid out so a cordon move finds a place — every zone
+                    with a flared pod has a spare node (Ready, schedulable, no flared
+                    pod, the pod's requests free) and the pods' volumes can be
+                    re-created. Reasons: Ready, NoSpareNode, StorageNotReseedable.
+                    Checked when the cluster is created and every 2 minutes. A
+                    prediction, not a reservation. Alert FlareNodeReplacementNotReady.
                   type: array
                   items:
                     type: object

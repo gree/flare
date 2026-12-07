@@ -1689,6 +1689,52 @@ reseeded the move waits as before and turns [stuck](#cordon-move-stuck) after
 `nodeReplacement.resyncTimeoutSeconds` (alert `FlareCordonMoveStuck`). If the
 pod gets a node before S1 changed anything the move returns to keep.
 
+**The plan is a prediction {#cordon-move-layout}.** The candidate nodes are
+not a scheduler reservation, and a StorageClass's `allowedTopologies` is not
+proof that the CSI driver has capacity there. The plan is made again right
+before the pod is touched, but the cluster can still change in between
+(another pod takes the room) and a provisioner can still fail. What really
+happened is shown, never hidden: a recreated pod that stays `Unschedulable`
+is in `status.nodeMoves[].reason` (and the Event
+`FlareCordonMoveUnschedulable`), a `ProvisioningFailed` of the new claim in
+the same place (Event `FlareCordonMoveProvisioningFailed`), and both raise the
+alert `FlareCordonMoveCannotPlace`. Nothing is deleted on a guess beyond the
+steps above: the old volume stays until the new copy is checked.
+
+**Contract: an existing StorageClass is the place a volume is rebuilt.** The
+operator never creates a StorageClass or a volume by itself; a reseed asks the
+claim's own StorageClass (through the StatefulSet's `volumeClaimTemplates`) for
+a new volume. So for a pod to be movable when its volume cannot follow it, the
+class must be dynamic (not `kubernetes.io/no-provisioner`), its volumes
+`Delete`-reclaimed and provisioned by it, and it must be able to provision in
+a zone that still has a free node (`allowedTopologies`, or no restriction;
+`volumeBindingMode: WaitForFirstConsumer` lets the scheduler pick the zone).
+The chart's `nodeReplacement` description says the same.
+
+**Cluster layout, checked beforehand (condition `NodeReplacementReady`).**
+Moves should not be the first time anyone learns there is nowhere to go. When
+the cluster is created and every 2 minutes after, the operator checks, for
+**each zone that has a flared pod** (nodes without the zone label are one
+group): a *spare node* exists (Ready, not cordoned, no taint the pod does not
+tolerate, the pod's `nodeSelector` / required `nodeAffinity` match, **no
+flared pod of this cluster on it**, the pod's cpu / memory requests fit what
+is free there), and every pod's claim can be re-created (the StorageClass can
+be read and the reseed conditions hold; a pod without a claim needs nothing).
+The answer is the FlareCluster condition (`kubectl get flarecluster <name>
+-o jsonpath='{.status.conditions}'`):
+
+| `NodeReplacementReady` | reason | meaning / what to do |
+|---|---|---|
+| `True` | `Ready` | every zone with a flared pod has a spare node and the volumes can be re-created |
+| `False` | `NoSpareNode` | the message names the zone: add a node to it (or free the room). Without it a keep move has no node, and a reseed has no node in the zone |
+| `False` | `StorageNotReseedable` | the message names the pod and why (static local volume, `Retain` volume, class unreadable): a pod whose volume cannot follow it cannot be moved when its node is the only one that can run it |
+
+`False` raises the Event `FlareNodeReplacementNotReady` once per change and the
+alert `FlareNodeReplacementNotReady` (after 10 minutes). It does not stop
+anything: it is the early warning; the plan before each move is the last safety
+net (a pod with no place is left where it is, `FlareCordonMoveBlocked`).
+Like the plan, it is a prediction.
+
 *reseed conditions.* The claim is deleted only if **all** hold, checked when
 the move starts and again before the claim is deleted: (1) the pod has exactly
 one claim, it has a `storageClassName` and that StorageClass exists; (2) its
@@ -1763,7 +1809,8 @@ operator records a move in `status.nodeMoves` and walks it through:
 `kubectl get flarecluster <name> -o jsonpath='{.status.nodeMoves}'` shows the
 record; the operator log lines start with `NODE MOVE`; Events carry
 `FlareCordonMoveStarted / Blocked / Held / Stuck / Released / Cancelled / Done`, the
-Warnings `FlareCordonMoveOnCordonedCopy` (below), and for
+Warnings `FlareCordonMoveOnCordonedCopy` (below), `FlareCordonMoveUnschedulable` and
+`FlareCordonMoveProvisioningFailed` ([prediction](#cordon-move-layout)), and for
 reseed `FlareReseedStarted` and the Warning `FlareReseedOldVolumeKept`.
 
 **Not enough copies (`FlareCordonMoveBlocked`).** The move starts only if the

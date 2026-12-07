@@ -67,10 +67,11 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Events (emit K8s events for operator actions)
+  # Events (emit K8s events for operator actions; read the ProvisioningFailed
+  # event of a reseed's new claim to show the real failure)
   - apiGroups: [""]
     resources: ["events"]
-    verbs: ["create", "patch"]
+    verbs: ["get", "list", "create", "patch"]
   # Leases (leader election)
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]

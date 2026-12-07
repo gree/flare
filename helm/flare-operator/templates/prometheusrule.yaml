@@ -228,6 +228,30 @@ spec:
             summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a pod on a cordoned node cannot be moved (fewer real copies than nodeReplacement.minCopies, no successor, or no node can take its data: keep and reseed both impossible, nothing was changed); its eviction is held"
             runbook: docs/RUNBOOK.md#cordon-move
 
+        # The cluster layout cannot take a cordon move (condition
+        # NodeReplacementReady False): a zone with a flared pod and no spare
+        # node, or a volume that cannot be re-created. Raised before any node is
+        # cordoned, so capacity can be added in advance.
+        - alert: FlareNodeReplacementNotReady
+          expr: flare_operator_node_replacement_not_ready > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a cordon move may find no place (condition NodeReplacementReady is False: see its reason, NoSpareNode or StorageNotReseedable); add a spare node to the zone / use a re-creatable StorageClass before a node is cordoned"
+            runbook: docs/RUNBOOK.md#cordon-move-layout
+
+        # The plan predicted a place and the cluster did not give one: a
+        # recreated pod is Unschedulable, or its new volume failed to provision.
+        - alert: FlareCordonMoveCannotPlace
+          expr: flare_operator_cordon_move_cannot_place > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a cordon move's recreated pod is Unschedulable or its new volume failed to provision (status.nodeMoves[].reason, Events FlareCordonMoveUnschedulable / FlareCordonMoveProvisioningFailed)"
+            runbook: docs/RUNBOOK.md#cordon-move-layout
+
         - alert: FlareCordonMoveHeld
           expr: flare_operator_cordon_move_held > 0
           for: 2m

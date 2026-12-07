@@ -2134,6 +2134,17 @@ def zoneHoldTest (c : Ctx) : IO TestResult := do
     c.event s!"blocked events: {ev.take 400}"
     if !seen then fails := fails ++ ["no FlareCordonMoveBlocked event names the replica"]
     if seen && !containsSubstr ev "keep:" then fails := fails ++ ["the event does not give the keep reason"]
+    -- the layout check says so beforehand too: the zone has no spare node
+    -- (the condition is read every 2 minutes)
+    let readyCond := fun (_ : Unit) => do
+      match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", ns, "-o",
+          "jsonpath={.status.conditions[?(@.type==\"NodeReplacementReady\")].status}|{.status.conditions[?(@.type==\"NodeReplacementReady\")].reason}"] with
+      | .ok o => pure o.trim
+      | .error _ => pure ""
+    let notReady ← waitForCondition "the condition NodeReplacementReady is False (NoSpareNode)" 300 do
+      return (← readyCond ()) == "False|NoSpareNode"
+    c.event s!"NodeReplacementReady: {← readyCond ()}"
+    if !notReady then fails := fails ++ [s!"the condition NodeReplacementReady is '{← readyCond ()}', not False|NoSpareNode, while the zone has no spare node"]
     -- nothing changes while it holds
     IO.sleep 40000
     let (uid1, serving1) ← podUidServing c p.replica.name

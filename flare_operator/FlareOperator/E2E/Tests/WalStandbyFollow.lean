@@ -230,6 +230,13 @@ private def continuesLogged : IO Nat := loggedCount "the chain CONTINUES"
 /-- Fail-closed decisions, over every restart of the follower process. -/
 private def failclosedLogged : IO Nat := loggedCount "FAIL CLOSED"
 
+/-- The follower's decision lines over every restart (fail-closed reasons, switches, seeds, the old
+    chain's tail, state-file advances), last 14: what a failed restart test needs to say why. -/
+private def decisionLog : IO String := do
+  let keys := ["FAIL CLOSED", "CONTINUES", "seed from", "old chain's tail", "state file is advanced", "FATAL", "cannot"]
+  let ls := ((← kubectlLogs standbyPod ns 100000).splitOn "\n").filter fun l => keys.any (containsSubstr l ·)
+  return " | ".intercalate (ls.drop (ls.length - 14))
+
 /-- A crash: SIGKILL, no clean stop. The pod's script starts it again. -/
 private def killStandby : IO Unit :=
   discard <| sx "kill -9 $(cat /data/pid) 2>/dev/null; true"
@@ -633,13 +640,13 @@ private def t8 : IO TestResult := do
   let continued ← waitForCondition "the standby continued on the new master" 300 do
     return (← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following"
   if !continued then
-    return .fail s!"the standby did not continue after the restarts (seed_count {seed0} -> {(← seedCount)}, epoch {epoch0} -> {(← stateField "epoch")}, FAIL CLOSED lines {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
+    return .fail s!"the standby did not continue after the restarts (seed_count {seed0} -> {(← seedCount)}, epoch {epoch0} -> {(← stateField "epoch")}, FAIL CLOSED lines {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"}; decisions: {← decisionLog}"
   if (← seedCount) != some seed0 then
-    return .fail s!"a restart around a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (FAIL CLOSED lines {fc0} -> {(← failclosedLogged)})"
+    return .fail s!"a restart around a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (FAIL CLOSED lines {fc0} -> {(← failclosedLogged)}); decisions: {← decisionLog}"
   if (← continuesLogged) != cont0 + 1 then
     return .fail s!"the switch was applied {(← continuesLogged) - cont0} time(s) (expected exactly once: never twice)"
   if (← failclosedLogged) != fc0 then
-    return .fail s!"the restarted follower failed closed ({(← failclosedLogged) - fc0} FAIL CLOSED line(s))"
+    return .fail s!"the restarted follower failed closed ({(← failclosedLogged) - fc0} FAIL CLOSED line(s); decisions: {← decisionLog}"
   match ← verifyEqual c acked with
   | some why => return .fail why
   | none => return .pass

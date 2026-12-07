@@ -3717,6 +3717,16 @@ def checkSnapshotPushSwitch (ctx : Ctx) : IO Unit := do
       (String.intercalate "\n    " ((renderFlaredExtraConf {} none false).splitOn "\n")) &&
      !hasSub (FlareOperator.Migration.Provision.configMapYaml pk) "cluster-replication-server-name")
 
+/-- `kubectlApplyStdin` (wal-standby-dial, CI 47836258726): the YAML of a pod whose script holds
+    `printf 'a\nb'` reached kubectl with its single quotes eaten and `\n` turned into `n`, so the
+    standby's conf was garbage and it never ran. The shell command must hand the YAML over byte for byte. -/
+def checkApplyStdin (ctx : Ctx) : IO Unit := do
+  let yaml := "args:\n  - |\n      printf 'mode = dial\\nlisten = 0.0.0.0:12131\\n' $cid\n      echo \"it's $x\"\n"
+  for sh in ["sh", "bash"] do
+    let out ← IO.Process.output { cmd := sh, args := #["-c", FlareOperator.E2E.Helpers.applyStdinShell yaml "cat"] }
+    check ctx s!"{sh}: the YAML of a pod script with single quotes and printf escapes reaches the sink unchanged"
+      (out.exitCode == 0 && out.stdout == yaml ++ "\n")
+
 def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
   for (name, ok) in FlareOperator.UnitTestsHandover.results do
@@ -3735,6 +3745,7 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in (← FlareOperator.UnitTestsPass.results) do
     check ctx name ok
+  checkApplyStdin ctx
   checkObserve ctx
   checkRequestResolve ctx
   checkGate ctx

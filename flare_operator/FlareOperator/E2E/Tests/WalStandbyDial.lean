@@ -301,6 +301,45 @@ private def mountedConf (pod : String) : IO String := do
   | .ok o => return o
   | .error _ => return ""
 
+/-- Everything that says why the standby is not (or no longer) following, on stderr: the standby's
+    process state, configuration, exit log, log tail and per-partition STANDBY_STATUS/STANDBY_STATE,
+    and for every flared pod its role, `external_follower.*` stats, extra.conf and dial log lines.
+    Printed when a test fails, so a CI run that is later cut off by its time limit still has it. -/
+private def dumpDialState (why : String) : IO Unit := do
+  IO.eprintln s!"# --- wal-standby-dial state: {why} ---"
+  let sline (label cmd : String) : IO Unit := do
+    let out := match ← sx cmd with
+      | .ok o => o
+      | .error e => s!"(unreadable: {e.take 200})"
+    IO.eprintln s!"# standby {label}: {out.replace "\n" " | "}"
+  sline "process" "ps -eo pid,etime,args | grep -E 'flared|sleep' | grep -v grep; ls -l /data /data/p0 /data/p1 2>&1"
+  sline "pause/cluster_id/allow_from" "ls -l /data/pause /data/cluster_id /data/allow_from 2>&1; cat /data/cluster_id 2>&1"
+  sline "exits" "cat /data/exits 2>&1"
+  sline "standby.conf" "cat /data/standby.conf 2>&1"
+  sline "listening" "(ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | head -20"
+  for p in partitions do
+    IO.eprintln s!"# standby p{p} STANDBY_STATUS: {(← status p).getD "none"}"
+    IO.eprintln s!"# standby p{p} STANDBY_STATE: {(← stateText p).replace "\n" " | "}"
+  let full ← kubectlLogs standbyPod ns 400
+  let lines := full.splitOn "\n"
+  IO.eprintln s!"# standby log (tail 120 of {lines.length}):\n{"\n".intercalate (lines.drop (lines.length - 120))}"
+  let sIp ← standbyIp
+  for pod in ← flaredPods do
+    let podIp := (← getPodIp pod ns).getD ""
+    let st := ((← statsOf podIp).getD "").splitOn "\n" |>.filter fun l =>
+      containsSubstr l "external_follower" || containsSubstr l "STAT role" || containsSubstr l "STAT state"
+    IO.eprintln s!"# flared {pod} ({podIp}) stats: {" | ".intercalate (st.map String.trim)}"
+    IO.eprintln s!"# flared {pod} extra.conf: {(← mountedConf pod).replace "\n" " | "}"
+    let lg ← kubectlLogs pod ns 3000
+    let dl := (lg.splitOn "\n").filter (containsSubstr · "reverse dial")
+    IO.eprintln s!"# flared {pod} reverse-dial log (last 15 of {dl.length}): {" | ".intercalate (dl.drop (dl.length - 15))}"
+  for p in partitions do
+    if let some (mPod, mIp) ← master p then
+      let ef := ((← statsOf mIp).getD "").splitOn "\n" |>.filter (containsSubstr · "external_follower")
+      IO.eprintln s!"# master p{p} {mPod} ({mIp}) stats external_follower.* (standby {sIp}): {" | ".intercalate (ef.map String.trim)}"
+    else
+      IO.eprintln s!"# master p{p}: none in the operator's map"
+
 /-- Delete the master of `p` without waiting: the StatefulSet recreates it (a restarted master has a new
     source epoch and dials with a new hello). Returns once the pod is replaced and Ready. -/
 private def killMasterNoSettle (p : Nat) : IO Bool := do
@@ -813,6 +852,22 @@ private def t11 : IO TestResult := do
 private def crExternalFollowerYaml (sIp : String) : String :=
   s!"    peers: [{sIp}]\n    dial:\n      - host: {sIp}\n        port: {listenPort}\n    dialIntervalSeconds: 2"
 
+/-- Set when T0 fails: the standby never followed, so every later test would only wait out its own
+    timeout (T1..T11 took over an hour in one run and the job's limit cut the suite off before its
+    diagnostics). -/
+initialize registrationFailed : IO.Ref Bool ← IO.mkRef false
+
+/-- Runs a test; a failure prints the standby/master state at that moment, and a failed T0 makes the
+    tests after it fail at once. -/
+private def watched (isT0 : Bool) (run : IO TestResult) : IO TestResult := do
+  if !isT0 && (← registrationFailed.get) then
+    return .fail "T0 failed (the standby was never adopted and following): not waiting again, see the state printed there"
+  let r ← run
+  if let .fail why := r then
+    dumpDialState why
+    if isT0 then registrationFailed.set true
+  return r
+
 def suite : TestSuite := {
   name := "wal-standby-dial"
   setup := do
@@ -845,6 +900,7 @@ def suite : TestSuite := {
     if uid == "" then throw (IO.userError "the FlareCluster has no UID")
     clusterUid.set uid
     discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
+    registrationFailed.set false
   onFailure := do
     dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
     for p in partitions do
@@ -861,18 +917,18 @@ def suite : TestSuite := {
     discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
     cleanupCluster cfg
   tests := [
-    { name := "T0: the CR's dial lines reach extra.conf and the masters of both partitions dial the standby, which has no cluster DNS (mode=dial, connected_from, dial_connected 1)", run := t0 },
-    { name := "T1: both partitions seed over the dial and follow under write load: every ACKed write is on the standby and each copy equals its master's", run := t1 },
-    { name := "T2: a planned handover continues the chain over the dial without a snapshot (continued_count +1, no fail-closed), the copies are equal", run := t2 },
-    { name := "T3: the master pod is deleted under load: the new master dials, the standby catches up, the copies are equal and no ACKed write is missing", run := t3 },
-    { name := "T4: the old master's close is delayed across a planned switch: the standby keeps the new master's connection and is equal", run := t4 },
-    { name := "T5: 60 s of write load across both partitions: 0 ACKed writes missing on the standby, copies equal", run := t5 },
-    { name := "T6: a late snapshot connection of an old master is refused after the new hello is adopted; the standby ends equal to the new master", run := t6 },
-    { name := "T7: a switch while a snapshot is being received aborts the receive without changing the copy; the standby re-seeds on the new session", run := t7 },
-    { name := "T8: the commit barrier: a hello adopted before the critical section drops the commit (copy, cursor, state unchanged); a hello during it waits for the commit to finish", run := t8 },
-    { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := t9 },
-    { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := t10 },
-    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := t11 }
+    { name := "T0: the CR's dial lines reach extra.conf and the masters of both partitions dial the standby, which has no cluster DNS (mode=dial, connected_from, dial_connected 1)", run := watched true t0 },
+    { name := "T1: both partitions seed over the dial and follow under write load: every ACKed write is on the standby and each copy equals its master's", run := watched false t1 },
+    { name := "T2: a planned handover continues the chain over the dial without a snapshot (continued_count +1, no fail-closed), the copies are equal", run := watched false t2 },
+    { name := "T3: the master pod is deleted under load: the new master dials, the standby catches up, the copies are equal and no ACKed write is missing", run := watched false t3 },
+    { name := "T4: the old master's close is delayed across a planned switch: the standby keeps the new master's connection and is equal", run := watched false t4 },
+    { name := "T5: 60 s of write load across both partitions: 0 ACKed writes missing on the standby, copies equal", run := watched false t5 },
+    { name := "T6: a late snapshot connection of an old master is refused after the new hello is adopted; the standby ends equal to the new master", run := watched false t6 },
+    { name := "T7: a switch while a snapshot is being received aborts the receive without changing the copy; the standby re-seeds on the new session", run := watched false t7 },
+    { name := "T8: the commit barrier: a hello adopted before the critical section drops the commit (copy, cursor, state unchanged); a hello during it waits for the commit to finish", run := watched false t8 },
+    { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := watched false t9 },
+    { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := watched false t10 },
+    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 }
   ]
 }
 

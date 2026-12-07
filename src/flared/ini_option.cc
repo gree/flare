@@ -30,9 +30,31 @@
  */
 #include "ini_option.h"
 #include "external_follower.h"
+#include "standby_dial_policy.h"
 
 namespace gree {
 namespace flare {
+
+// The reverse-dial settings together: every target host:port, every host also a peer,
+// a usable interval and (when something is dialed) the cluster id the hello names.
+static bool validate_external_follower_dial(const string& dial, int interval_ms, const string& cluster_id, const string& peers, string& err) {
+	std::vector<wal_standby::dial::target> targets;
+	if (!wal_standby::dial::parse_targets(dial, targets, err)) {
+		return false;
+	}
+	if (targets.empty()) {
+		return true;
+	}
+	if (interval_ms < 100) {
+		err = "external-follower-dial-interval-ms must be at least 100";
+		return false;
+	}
+	if (!wal_standby::dial::valid_token(cluster_id)) {
+		err = "external-follower-dial needs external-follower-cluster-id (one word)";
+		return false;
+	}
+	return wal_standby::dial::dial_hosts_are_peers(targets, external_follower_registry::parse_peers(peers), err);
+}
 
 // {{{ ctor/dtor
 /**
@@ -116,6 +138,9 @@ ini_option::ini_option():
 		_external_follower_wal_max_bytes(0),
 		_external_follower_snapshot_max_concurrent(0),
 		_external_follower_snapshot_bwlimit(0),
+		_external_follower_dial(""),
+		_external_follower_dial_interval_ms(5000),
+		_external_follower_cluster_id(""),
 		_flush_all_enabled(default_flush_all_enabled),
 		_repl_identity_forward(default_repl_identity_forward),
 		_wal_follow_enabled(default_wal_follow_enabled),
@@ -538,6 +563,23 @@ int ini_option::load() {
 				return -1;
 			}
 		}
+		if (opt_var_map.count("external-follower-dial")) {
+			this->_external_follower_dial = opt_var_map["external-follower-dial"].as<string>();
+		}
+		if (opt_var_map.count("external-follower-dial-interval-ms")) {
+			this->_external_follower_dial_interval_ms = opt_var_map["external-follower-dial-interval-ms"].as<int>();
+		}
+		if (opt_var_map.count("external-follower-cluster-id")) {
+			this->_external_follower_cluster_id = opt_var_map["external-follower-cluster-id"].as<string>();
+		}
+		{
+			string err;
+			if (!validate_external_follower_dial(this->_external_follower_dial, this->_external_follower_dial_interval_ms,
+						this->_external_follower_cluster_id, this->_external_follower_peers, err)) {
+				cout << err << endl;
+				return -1;
+			}
+		}
 
 		if (opt_var_map.count("repl-identity-forward")) {
 			this->_repl_identity_forward = opt_var_map["repl-identity-forward"].as<bool>();
@@ -754,6 +796,24 @@ int ini_option::reload() {
 		if (external_follower_limits_ok && opt_var_map.count("external-follower-snapshot-bwlimit")) {
 			log_notice("  external_follower_snapshot_bwlimit: %d -> %d", this->_external_follower_snapshot_bwlimit, opt_var_map["external-follower-snapshot-bwlimit"].as<int>());
 			this->_external_follower_snapshot_bwlimit = opt_var_map["external-follower-snapshot-bwlimit"].as<int>();
+		}
+		{
+			// The dial group is replaced as a whole by what the file says: an absent key
+			// is "no dial" (a removed registration stops the connection, no pod restart)
+			const string dial = opt_var_map.count("external-follower-dial") ? opt_var_map["external-follower-dial"].as<string>() : string();
+			const int interval = opt_var_map.count("external-follower-dial-interval-ms") ? opt_var_map["external-follower-dial-interval-ms"].as<int>() : 5000;
+			const string cid = opt_var_map.count("external-follower-cluster-id") ? opt_var_map["external-follower-cluster-id"].as<string>() : string();
+			string err;
+			if (!validate_external_follower_dial(dial, interval, cid, this->_external_follower_peers, err)) {
+				log_err("  %s: keeping the current external follower dial settings", err.c_str());
+			} else {
+				if (dial != this->_external_follower_dial) {
+					log_notice("  external_follower_dial: [%s] -> [%s]", this->_external_follower_dial.c_str(), dial.c_str());
+				}
+				this->_external_follower_dial = dial;
+				this->_external_follower_dial_interval_ms = interval;
+				this->_external_follower_cluster_id = cid;
+			}
 		}
 
 		if (opt_var_map.count("repl-identity-forward")) {
@@ -1118,6 +1178,9 @@ int ini_option::_setup_config_option(program_options::options_description& optio
 		("external-follower-wal-max-bytes",	program_options::value<uint64_t>(),	"cap on bytes per repl_sync_wal response to an external follower; 0 = no cap (default 0, dynamic)")
 		("external-follower-snapshot-max-concurrent",	program_options::value<int>(),	"cap on concurrent repl_snapshot serves to external followers (the node still serves one snapshot at a time); 0 = no extra cap (default 0, dynamic)")
 		("external-follower-snapshot-bwlimit",	program_options::value<int>(),	"bandwidth cap in KB/s for snapshot serves to external followers, applied on top of rocksdb-snapshot-bwlimit (the smaller wins); 0 = no extra cap (default 0, dynamic)")
+		("external-follower-dial",	program_options::value<string>(),	"reverse dial: comma-separated host:port of external standbys that THIS node connects to while it is a partition master; the standby then pulls over that connection (every host must also be in external-follower-peers; default empty = none, dynamic)")
+		("external-follower-dial-interval-ms",	program_options::value<int>(),	"base wait before dialing a standby again after its connection ended; failed dials back off by doubling up to 60 s (default 5000, dynamic)")
+		("external-follower-cluster-id",	program_options::value<string>(),	"the cluster id (FlareCluster UID) this node names in its reverse-dial hello; a standby refuses another cluster's master (default empty = no dial, dynamic)")
 		("flush-all-enabled",					program_options::value<bool>(),		"administrative gate for the flush_all op; false refuses it with SERVER_ERROR (default true, dynamic)")
 		("repl-identity-forward",			program_options::value<bool>(),		"carry the source's replication identity on forwarded writes so the destination orders them against the WAL stream (SAF-10b); enable only when every node understands it (default false, dynamic)")
 		("repl-follow-enabled",				program_options::value<bool>(),		"run a continuous WAL follower on an active RocksDB slave so a blip is recovered from the applied position without a rebuild (SAF-10c); requires repl-identity-forward cluster-wide (default false, dynamic)")

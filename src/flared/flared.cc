@@ -41,7 +41,7 @@
 #include "handler_request.h"
 #include "op_repl_snapshot_push.h"
 #include "external_follower.h"
-#include "external_follower.h"
+#include "external_follower_dial.h"
 #ifdef ENABLE_MYSQL_REPLICATION
 # include "handler_mysql_replication.h"
 #endif
@@ -138,7 +138,30 @@ static void apply_external_follower_options() {
 	c.wal_max_response_bytes = ini_option_object().get_external_follower_wal_max_bytes();
 	c.snapshot_max_concurrent = static_cast<unsigned>(mc);
 	c.snapshot_bwlimit_kbps = bw;
+	c.dial_hosts.clear();
+	external_follower_dialer::settings ds;
+	string derr;
+	if (wal_standby::dial::parse_targets(ini_option_object().get_external_follower_dial(), ds.targets, derr)) {
+		for (size_t i = 0; i < ds.targets.size(); i++) {
+			c.dial_hosts.insert(ds.targets[i].host);
+		}
+		ds.interval_ms = ini_option_object().get_external_follower_dial_interval_ms();
+		ds.cluster_id = ini_option_object().get_external_follower_cluster_id();
+	} else {
+		// never reached through ini_option (it validates); no dial rather than a wrong one
+		log_err("%s: no reverse dial", derr.c_str());
+		ds.targets.clear();
+		c.dial_hosts.clear();
+	}
 	external_follower_registry::instance().configure(c);
+	// the dial follows this node's mastership (told by every node map change)
+	static bool listener_set = false;
+	if (!listener_set) {
+		external_follower_registry::instance().set_master_listener(
+			boost::bind(&external_follower_dialer::note_master, &external_follower_dialer::instance(), _1, _2));
+		listener_set = true;
+	}
+	external_follower_dialer::instance().configure(ds);
 }
 // }}}
 
@@ -738,6 +761,8 @@ int flared::reload() {
  */
 int flared::shutdown() {
 	log_notice("shutting down active, and pool threads...", 0);
+	// no reverse-dial connection (or snapshot sent on one) outlives the node's request threads
+	external_follower_dialer::instance().stop_all();
 	// A request being executed (on a proxy, a client write being forwarded
 	// to its master) is finished and answered before its thread is
 	// interrupted: threads close their client connection after the current

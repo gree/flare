@@ -56,6 +56,10 @@ void external_follower_registry::configure(const config& c, time_t now) {
 		if (rec.term_started_at == 0) {
 			rec.term_started_at = now;
 		}
+		rec.dial = c.dial_hosts.count(*p) > 0;
+		if (!rec.dial) {
+			rec.dial_connected = 0;
+		}
 	}
 	pthread_mutex_unlock(&this->_mutex);
 }
@@ -65,10 +69,17 @@ void external_follower_registry::reset() {
 	this->_config = config();
 	this->_records.clear();
 	this->_master = false;
+	this->_listener = master_listener();
 	pthread_mutex_unlock(&this->_mutex);
 }
 
-void external_follower_registry::note_master(bool master, time_t now) {
+void external_follower_registry::set_master_listener(master_listener l) {
+	pthread_mutex_lock(&this->_mutex);
+	this->_listener = l;
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+void external_follower_registry::note_master(bool master, time_t now, int partition) {
 	pthread_mutex_lock(&this->_mutex);
 	if (master && !this->_master) {
 		for (map<string, record>::iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
@@ -81,7 +92,11 @@ void external_follower_registry::note_master(bool master, time_t now) {
 		}
 	}
 	this->_master = master;
+	const master_listener l = this->_listener;
 	pthread_mutex_unlock(&this->_mutex);
+	if (l) {
+		l(master, master ? partition : -1);
+	}
 }
 
 bool external_follower_registry::is_master() {
@@ -136,10 +151,40 @@ set<string> external_follower_registry::parse_peers(const string& list) {
 	return r;
 }
 
+void external_follower_registry::note_dial(const string& peer, bool connected) {
+	pthread_mutex_lock(&this->_mutex);
+	map<string, record>::iterator it = this->_records.find(peer);
+	if (it != this->_records.end() && it->second.dial) {
+		it->second.dial_connected = connected ? 1 : 0;
+	}
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+void external_follower_registry::note_dial_failure(const string& peer) {
+	pthread_mutex_lock(&this->_mutex);
+	map<string, record>::iterator it = this->_records.find(peer);
+	if (it != this->_records.end() && it->second.dial) {
+		it->second.dial_failures++;
+		it->second.dial_connected = 0;
+	}
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+void external_follower_registry::note_dials_closed() {
+	pthread_mutex_lock(&this->_mutex);
+	for (map<string, record>::iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
+		i->second.dial_connected = 0;
+	}
+	pthread_mutex_unlock(&this->_mutex);
+}
+
 string external_follower_registry::peer_address(const shared_connection& c) {
 	const connection_tcp* t = dynamic_cast<const connection_tcp*>(c.get());
 	if (t == NULL) {
 		return "";
+	}
+	if (!t->get_dial_label().empty()) {
+		return t->get_dial_label();
 	}
 	const string p = t->get_peer();		// "ip:port"
 	const size_t colon = p.rfind(':');
@@ -323,6 +368,10 @@ vector<pair<string, uint64_t> > external_follower_registry::record_stats(const r
 	v.push_back(make_pair("snapshot_bytes", r.snapshot_bytes));
 	v.push_back(make_pair("snapshot_seconds", r.snapshot_seconds));
 	v.push_back(make_pair("snapshot_last_seconds", r.snapshot_last_seconds));
+	if (r.dial) {
+		v.push_back(make_pair("dial_connected", static_cast<uint64_t>(r.dial_connected)));
+		v.push_back(make_pair("dial_failures", r.dial_failures));
+	}
 	return v;
 }
 

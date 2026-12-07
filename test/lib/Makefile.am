@@ -40,6 +40,7 @@ noinst_LTLIBRARIES =	\
 	test_op_quit.la	\
 	test_op_repl_snapshot_push.la	\
 	test_op_repl_sync_wal.la	\
+	test_op_repl_snapshot_request.la	\
 	test_external_follower.la	\
 	test_op_replace.la	\
 	test_op_set.la	\
@@ -138,6 +139,7 @@ test_op_prepend_la_SOURCES	= test_op_prepend.cc connection_iostream.cc
 test_op_quit_la_SOURCES	= test_op_quit.cc connection_iostream.cc
 test_op_repl_snapshot_push_la_SOURCES	= test_op_repl_snapshot_push.cc connection_iostream.cc
 test_op_repl_sync_wal_la_SOURCES	= test_op_repl_sync_wal.cc connection_iostream.cc
+test_op_repl_snapshot_request_la_SOURCES	= test_op_repl_snapshot_request.cc connection_iostream.cc
 test_external_follower_la_SOURCES	= test_external_follower.cc connection_iostream.cc
 test_op_replace_la_SOURCES	= test_op_replace.cc connection_iostream.cc
 test_op_set_la_SOURCES	= test_op_set.cc connection_iostream.cc mock_cluster.cc

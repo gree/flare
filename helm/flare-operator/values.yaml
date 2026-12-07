@@ -581,8 +581,8 @@ nodeReplacement:
   # not a scheduler reservation or a CSI capacity guarantee: real failures
   # (Unschedulable, ProvisioningFailed) are shown in status.nodeMoves, Events
   # and the alert FlareCordonMoveCannotPlace. The cluster layout is checked
-  # beforehand (condition NodeReplacementReady: each zone with a flared pod
-  # needs a spare node that holds none and has the requests free; alert
+  # beforehand (condition NodeReplacementReady: each flared pod
+  # needs a spare node (by the move's own plan) that holds none and has its requests free; alert
   # FlareNodeReplacementNotReady).
   # A keep move whose recreated pod stays Unschedulable this many seconds
   # switches to reseed when that is possible (else the resync deadline above

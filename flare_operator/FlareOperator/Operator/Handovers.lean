@@ -709,6 +709,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {e1.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms){if e1.reason.isEmpty || e1.reason == e.reason then "" else s!" — {e1.reason}"}"
         if e1.phase == .aborted then
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} observed at the abort: successor eligible={succEligible}, old master same pod={oldSameProcess}, old map v={obs.oldMapVersion} (V1 {e.v1}), boot {obs.oldBoot} (start {e.oldBoot}), in flight={obs.inFlightToSuccessor}, dropped={obs.droppedToSuccessor} (start {e.dropped0}), failed={obs.failedToSuccessor} (start {e.failed0})"
+      -- the phase the line above reported: a later step of this tick (the
+      -- prepare, the targeted send and its short reading that goes on to
+      -- promoting) moves the entry on without that line, so the change is
+      -- reported once more where the tick ends
+      let loggedPhase := e1.phase
+      let loggedPhaseMs := e.phaseMs
       -- V2 promotes an existing copy: it goes through the pass's promotion
       -- commit (fresh evidence, pod identity, the authoritative-history
       -- intent persisted before the map). A refused V2 is not retried
@@ -960,6 +966,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           sent := true
           pure (Handover.recordSent e1 v)
         else pure e1
+      if e2.phase != loggedPhase then
+        let nowMs ← IO.monoMsNow
+        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {loggedPhase} -> {e2.phase} after {nowMs - loggedPhaseMs} ms (since start {nowMs - e.startedMs} ms)"
       if act == .finish then
         if e2.phase == .done then
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} done in {now - e.startedMs} ms: {e.successor} is the master; {e.oldMaster} is a proxy"

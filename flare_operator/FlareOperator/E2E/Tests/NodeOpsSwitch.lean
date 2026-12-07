@@ -305,6 +305,8 @@ structure SwitchObs where
   absentMs : List Nat := []
   /-- fail when a window exceeds W/2 (off for scenarios that hold a step on purpose) -/
   absentChecked : Bool := false
+  /-- the scenario does an ordered handover, so a missing window is a failure -/
+  absentRequired : Bool := false
 
 /-- The target: the operation happened, 0 errors on both loads, 0
     acknowledged writes missing on the final master and on the replica
@@ -323,6 +325,8 @@ def switchVerdict (o : SwitchObs) : Option String :=
       let why := (o.errorBound.bind (·.violation o.svc o.peer)).getD ""
       some s!"WRITE ERRORS beyond the bound of the held commit: {why}; svc {o.svc.errors} {o.svc.errorKinds} by pod {o.svcByPod}, peer {o.peer.errors} {o.peer.errorKinds} by pod {o.peerByPod}"
     else if errs != 0 && !o.errorsAllowed && o.errorBound.isNone then some s!"WRITE ERRORS: {o.svc.errors} on the client path {o.svc.errorKinds} by pod {o.svcByPod}, {o.peer.errors} on the proxy path {o.peer.errorKinds} by pod {o.peerByPod} (a planned switch must only delay)"
+    else if o.absentChecked && o.absentRequired && o.absentMs.isEmpty then
+      some s!"MASTER-ABSENT WINDOW unmeasured: {absentSummary o.absentMs} (a planned switch that does an ordered handover must report its window; the operator's phase lines '-> demoting' and '-> promoting' are missing or were cut from the log)"
     else if o.absentChecked && o.absentMs.any (· > writeWaitMs / 2) then
       some s!"MASTER ABSENT too long: {absentSummary o.absentMs} (a planned switch must leave the partition without a master for less than W/2 of the clients' W = {writeWaitMs / 1000} s)"
     else if !o.redundant then some "redundancy (master + active replica) was not restored within the bound"
@@ -764,7 +768,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
         checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the final master counted proxy_write_failed={failed} (noreply forwards counted as failed?)")
     let ips := ips0 ++ ips1 ++ ips2
     -- the master-absent window of each handover, from the operators' logs
-    let absentMs := absentWindowsMs (← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 30000)
+    let absentMs := absentWindowsMs (← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000)
     c.event (absentSummary absentMs)
     let newM := (← c.roles).bind (·.1)
     let ps := (← c.pods).getD []
@@ -796,7 +800,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                            missingMaster := mm, missingReplica := mr, missingReplicaLater := mrLater,
                            redundant := red, newMaster := newM, checkFail,
                            errorsAllowed := op == SwitchOp.deleteMasterLeaseTakeover, errorBound,
-                           absentMs, absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry }
+                           absentMs, absentRequired := op == .deleteMaster || op == .rollingRestart || op == .drainMaster,
+                           absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry }
     c.art "report.txt" (o.svc.summary "svc")
     c.art "report.txt" (o.peer.summary "peer")
     c.art "report.txt" (absentSummary absentMs)

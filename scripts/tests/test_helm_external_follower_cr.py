@@ -76,6 +76,19 @@ class ExternalFollowerCrTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("FlareExternalFollowerLagging", proc.stdout)
 
+    def test_crd_peers_unique_without_unique_items(self):
+        # The API server refuses uniqueItems in a CRD schema (quadratic cost):
+        # the whole CRD would fail to apply. Uniqueness is a set list type.
+        proc = self.render(show="templates/crds.yaml")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("uniqueItems", proc.stdout)
+        crd = next(d for d in yaml.safe_load_all(proc.stdout)
+                   if d and d.get("kind") == "CustomResourceDefinition"
+                   and d["metadata"]["name"] == "flareclusters.flare.gree.net")
+        peers = (crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+                 ["properties"]["spec"]["properties"]["externalFollower"]["properties"]["peers"])
+        self.assertEqual(peers.get("x-kubernetes-list-type"), "set")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,7 @@ spec:
                     peers:
                       type: array
                       maxItems: 64
-                      uniqueItems: true
+                      x-kubernetes-list-type: set
                       description: >-
                         IPv4 addresses (no port, no CIDR, no host name) of the
                         standbys allowed to follow; only these are subject to

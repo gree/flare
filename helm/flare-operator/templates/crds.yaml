@@ -363,9 +363,12 @@ spec:
                     Nodes the operator moves off, one at a time. `moves[]` holds
                     {id, generation, node, pod, podUid, key, role, partition, phase,
                     successor, reason, held, attempts, admittedUid, restored, stuck,
-                    stuckMs, startedMs, phaseMs, releasedMs, unservedMs}; unservedMs is
+                    stuckMs, startedMs, phaseMs, releasedMs, unservedMs, volume, reseed};
+                    `volume` is keep or reseed (nodeReplacement.volumePolicy at the start);
+                    `reseed` (reseed moves) records the steps S0..S6: {phase, gen, claim,
+                    claimUid, pv, pvUid, origPolicy, copies, newClaimUid, newPv}; unservedMs is
                     how long the move waited in unserved before its release; phase is pending, handingOver,
-                    proxied, unserved, released, deleted, resyncing, done or cancelled.
+                    proxied, unserved, released, deleted, resyncing, reseeding, done or cancelled.
                     `stuck` = past the phase deadline (nodeReplacement.unservedTimeoutSeconds
                     / resyncTimeoutSeconds): no longer the running move, never released.
                     `blocked[]` lists the pods that cannot be moved now (fewer real

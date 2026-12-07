@@ -526,12 +526,9 @@ legacyMasterSwitch: false
 # replica on another node, a replica is demoted to a proxy; the pod leaves the
 # client Service (it needs the serving label, which the operator manages), and
 # only then may it be evicted (the node guard refuses before that, 429).
-# Needs nodeGuard.enabled. Needs storage that can follow the pod: tmpfs, or a
-# PVC whose PersistentVolume has no nodeAffinity (verified on NFS). A pod
-# whose PV is local, hostPath or has a required nodeAffinity (local-path, and
-# zone-pinned volumes such as EBS too: the affinity is not evaluated) is not
-# moved: it is reported blocked and keeps serving. EBS / Ceph are not
-# verified — RUNBOOK #cordon-move.
+# Needs nodeGuard.enabled. What happens to the pod's volume is chosen by
+# nodeReplacement.volumePolicy (below); the operator does not infer it from a
+# PersistentVolume's nodeAffinity. See RUNBOOK #cordon-move.
 nodeReplacement:
   enabled: true
   # A partition needs at least this many real copies (master + replicas, counting
@@ -556,7 +553,36 @@ nodeReplacement:
   # a move waiting this long for the recreated pod to come back as an Active,
   # synced replica (`deleted` / `resyncing`) is marked STUCK the same way.
   # 0 = no deadline
-  resyncTimeoutSeconds: 1800
+  resyncTimeoutSeconds: 3600
+  # What happens to the pod's PersistentVolumeClaim when its node is cordoned
+  # (cluster-wide: it applies to the claim of EVERY flared pod of this
+  # release; there is no per-pod setting).
+  #   keep    (default) the claim is kept: the pod is deleted and the
+  #           StatefulSet recreates it on the SAME claim. It starts where the
+  #           volume attaches (block storage: another node of the volume's
+  #           zone; NFS: anywhere) with its old data and catches up as a
+  #           replica. A volume bound to one node (kubernetes.io/hostname
+  #           affinity, local, hostPath) leaves the pod Pending while that node
+  #           is cordoned: the operator warns (FlareCordonMoveWaitsForNode) and
+  #           the move turns STUCK after resyncTimeoutSeconds.
+  #   reseed  (explicit opt-in; deletes claims) for a claim that passes ALL of:
+  #           it has a storageClassName whose StorageClass exists; the
+  #           provisioner is not kubernetes.io/no-provisioner; the PV carries
+  #           pv.kubernetes.io/provisioned-by equal to that provisioner; the PV
+  #           reclaimPolicy is Delete; the provisioner is in reseedProvisioners
+  #           below. The old PV is first set to Retain, the claim and pod are
+  #           deleted, the StatefulSet creates a new claim on a new, empty
+  #           volume that is re-seeded from the partition, and the old disk is
+  #           released only after the new copy was checked (RUNBOOK). A claim
+  #           that fails a condition (or cannot be read) is not touched: the
+  #           pod is not moved, like hold (FlareCordonMoveBlocked).
+  #   hold    the eviction stays held (429) for a pod whose PV is local,
+  #           hostPath or has any nodeAffinity (the release before this one).
+  volumePolicy: keep
+  # provisioners (StorageClass .provisioner) the operator may reseed. Empty by
+  # default: you state which provisioners re-create a volume for a deleted
+  # claim. Used only with volumePolicy: reseed.
+  reseedProvisioners: []
 
 nodeGuard:
   enabled: true

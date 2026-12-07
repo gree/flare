@@ -54,6 +54,41 @@
   and the node guard's `admitted` write and the operator's `released` /
   `cancelled` write exclude each other: whichever commits first wins.
 
+  VOLUME POLICY (design NODE-REPLACEMENT-VOLUME-POLICY-2026-12-07 v3;
+  nodeReplacement.volumePolicy). The operator no longer infers what to do
+  from a PV's nodeAffinity:
+
+    keep    (default) the pod is recreated on its own PVC. It comes back where
+            the PV attaches; a PV pinned to one node only warns, and the
+            existing resync deadline turns a pod that cannot come back STUCK.
+    reseed  (explicit opt-in) a claim whose StorageClass/PV pass the five
+            reseed conditions (`assess`) is deleted and re-provisioned: the
+            `reseeding` phase below (S0..S6, `RPhase`). Any other claim is
+            not touched: the pod is not moved (blocked) like `hold`.
+    hold    rc80: a pod whose PV is local, hostPath or has a nodeAffinity is
+            not moved (blocked); the eviction stays held.
+
+  reseeding: replaces `released`..`done` for a reseed move. Every step is
+  recorded (the Move, with the leader generation) BEFORE its action runs, the
+  actions carry UID preconditions, the old PV is made `Retain` first and the
+  disk is released only at S6 after a fresh N-1 real-copy check:
+
+    S0 verify        fresh N-1 real copies, claim/PV UIDs and policy as recorded
+    S1 retainOld     old PV -> Retain (resourceVersion patch)
+    S2 deleteClaim   old PV re-read fresh and still Retain, N-1 again, then the
+                     claim is deleted (uid precondition)
+    S3 deletePod     the old pod is deleted (uid precondition)
+    S4 awaitNewClaim the StatefulSet makes a new claim (another uid, another
+                     PV) and pod; a pod stuck on the Terminating old claim is
+                     deleted (uid precondition)
+    S5 resync        as `resyncing`: the new pod is a synced replica
+    S6 releaseOld    N-1 real copies (the new one counts) re-checked, the old
+                     PV goes back to Delete; done when the PV is gone / being
+                     removed by its provisioner
+
+  Anything that does not match the record, or cannot be read, stops the move
+  (`held`, nothing further is changed) and is re-evaluated every pass.
+
   Everything here is pure; Main reads the observations and carries out the
   action a step asks for AFTER the step's new state is persisted.
 -/
@@ -72,6 +107,8 @@ inductive Phase where
   | released
   | deleted
   | resyncing
+  /-- reseed move only (replaces released..done): `Move.rs` holds the step -/
+  | reseeding
   | done
   | cancelled
   deriving Repr, BEq, Inhabited
@@ -84,6 +121,7 @@ def Phase.toString : Phase → String
   | .released => "released"
   | .deleted => "deleted"
   | .resyncing => "resyncing"
+  | .reseeding => "reseeding"
   | .done => "done"
   | .cancelled => "cancelled"
 
@@ -97,12 +135,82 @@ def Phase.fromString? : String → Option Phase
   | "released" => some .released
   | "deleted" => some .deleted
   | "resyncing" => some .resyncing
+  | "reseeding" => some .reseeding
   | "done" => some .done
   | "cancelled" => some .cancelled
   | _ => none
 
 /-- the label the client Service selects on (chart: `<name>-nodes-external`) -/
 def servingLabel : String := "flare.gree.net/serving"
+
+/-- nodeReplacement.volumePolicy (cluster-wide, every flared claim) -/
+inductive VolumePolicy where
+  | keep
+  | reseed
+  | hold
+  deriving Repr, BEq, Inhabited
+
+def VolumePolicy.toString : VolumePolicy → String
+  | .keep => "keep"
+  | .reseed => "reseed"
+  | .hold => "hold"
+
+instance : ToString VolumePolicy := ⟨VolumePolicy.toString⟩
+
+def VolumePolicy.fromString? : String → Option VolumePolicy
+  | "keep" => some .keep
+  | "reseed" => some .reseed
+  | "hold" => some .hold
+  | _ => none
+
+/-- the steps of a reseed (design S0..S6); the recorded step is the one to run next -/
+inductive RPhase where
+  | verify
+  | retainOld
+  | deleteClaim
+  | deletePod
+  | awaitNewClaim
+  | resync
+  | releaseOld
+  deriving Repr, BEq, Inhabited
+
+def RPhase.toString : RPhase → String
+  | .verify => "verify"
+  | .retainOld => "retainOld"
+  | .deleteClaim => "deleteClaim"
+  | .deletePod => "deletePod"
+  | .awaitNewClaim => "awaitNewClaim"
+  | .resync => "resync"
+  | .releaseOld => "releaseOld"
+
+instance : ToString RPhase := ⟨RPhase.toString⟩
+
+def RPhase.fromString? : String → Option RPhase
+  | "verify" => some .verify
+  | "retainOld" => some .retainOld
+  | "deleteClaim" => some .deleteClaim
+  | "deletePod" => some .deletePod
+  | "awaitNewClaim" => some .awaitNewClaim
+  | "resync" => some .resync
+  | "releaseOld" => some .releaseOld
+  | _ => none
+
+/-- What a reseed move recorded at its start and keeps updating. -/
+structure Reseed where
+  phase : RPhase := .verify
+  /-- the leader generation (Lease transitions) the step was recorded under -/
+  gen : Nat := 0
+  claim : String := ""
+  claimUid : String := ""
+  pv : String := ""
+  pvUid : String := ""
+  /-- the old PV's reclaimPolicy when the move started (always Delete) -/
+  origPolicy : String := "Delete"
+  /-- real copies counted by the last S0 check -/
+  copies : Nat := 0
+  newClaimUid : String := ""
+  newPv : String := ""
+  deriving Repr, BEq, Inhabited
 
 /-- The baseline of a moving pod's client request counter for the quiet
     check: the counter, the operator's own share of it, when it last grew,
@@ -146,6 +254,10 @@ structure Config where
   /-- handover attempts before the move holds -/
   maxHandoverAttempts : Nat := 3
   retryDelayMs : Nat := 5000
+  /-- what happens to a pod's volume (cluster-wide) -/
+  volumePolicy : VolumePolicy := .keep
+  /-- StorageClass provisioners the operator may reseed (explicit allowlist) -/
+  reseedProvisioners : List String := []
   deriving Repr
 
 structure Move where
@@ -185,6 +297,10 @@ structure Move where
       Service leaving the pod and its client connections closing (an idle
       persistent client keeps one open up to flared's client idle timeout) -/
   unservedMs : Nat := 0
+  /-- the volume policy the move started under ("keep" / "reseed") -/
+  volume : String := "keep"
+  /-- reseed move: the recorded steps (some from the start, until done) -/
+  rs : Option Reseed := none
   deriving Repr, BEq, Inhabited
 
 /-- A pod that cannot be moved now (under minCopies, ...): what is shown. -/
@@ -247,6 +363,12 @@ def Ledger.heldKeys (l : Ledger) : List String :=
       | .handingOver => (if m.successor.isEmpty then acc else acc ++ [m.successor]) ++ [m.key]
       | .proxied | .unserved | .released => acc ++ [m.key]
       | .deleted => acc ++ [m.key]
+      -- the pod is deleted and its volume re-provisioned: held until the new
+      -- pod is seated (S5 on, like resyncing)
+      | .reseeding =>
+        (match m.rs with
+         | some r => if r.phase == .resync || r.phase == .releaseOld then acc else acc ++ [m.key]
+         | none => acc ++ [m.key])
       | .resyncing | .done | .cancelled => acc) []
 
 -- ═══════════════════════════════════════════════════════════════════════
@@ -333,6 +455,35 @@ inductive HandoverView where
   | aborted (why : String)
   deriving Repr, BEq, Inhabited
 
+/-- the claim as read now (reseed) -/
+structure ClaimView where
+  uid : String
+  terminating : Bool
+  volumeName : String
+  deriving Repr, BEq, Inhabited
+
+/-- a PersistentVolume as read now (reseed) -/
+structure PvView where
+  uid : String
+  reclaim : String
+  /-- metadata.resourceVersion: the patch of the policy is conditional on it -/
+  rv : String := ""
+  /-- has a deletionTimestamp: the provisioner is removing it -/
+  deleting : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- What a reseed step reads FRESH for the pass (none = unreadable; an inner
+    none = not found). Never a value kept from an earlier pass. -/
+structure ReseedObs where
+  /-- the leader generation now (Lease transitions) -/
+  gen : Nat := 0
+  /-- real copies of the partition: S0/S2 besides the moving pod, S6 with the
+      new copy; none = could not be counted -/
+  copies : Option Nat := none
+  claim : Option (Option ClaimView) := none
+  pv : Option (Option PvView) := none
+  deriving Repr, BEq, Inhabited
+
 structure Obs where
   nowMs : Nat
   nodeCordoned : Bool
@@ -347,7 +498,28 @@ structure Obs where
   currConnections : Option Nat := none
   /-- flared's own view (stats own_role) says proxy (none = unread) -/
   ownProxy : Option Bool := none
+  rs : ReseedObs := {}
   deriving Repr
+
+/-- what a reseed step asks Main to do AFTER its record was written -/
+inductive RAction where
+  /-- old PV -> Retain, patch conditional on the resourceVersion just read -/
+  | retainOld
+  /-- re-read the old PV, only if it is still Retain delete the claim (uid precondition) -/
+  | deleteClaim
+  | deletePod
+  /-- a pod made while the old claim is Terminating (uid precondition) -/
+  | deleteStrayPod (uid : String)
+  /-- old PV back to Delete (resourceVersion patch) -/
+  | restoreDelete
+  deriving Repr, BEq, Inhabited
+
+def RAction.label : RAction → String
+  | .retainOld => "retainOld"
+  | .deleteClaim => "deleteClaim"
+  | .deletePod => "deletePod"
+  | .deleteStrayPod u => s!"deleteStrayPod({u})"
+  | .restoreDelete => "restoreDelete"
 
 inductive Action where
   | none
@@ -356,6 +528,7 @@ inductive Action where
   | removeServing
   | restoreServing
   | deletePod
+  | reseed (a : RAction)
   deriving Repr, BEq, Inhabited
 
 def Action.label : Action → String
@@ -365,6 +538,7 @@ def Action.label : Action → String
   | .removeServing => "removeServing"
   | .restoreServing => "restoreServing"
   | .deletePod => "deletePod"
+  | .reseed a => s!"reseed:{a.label}"
 
 /-- `stuck` is kept: a stuck move never becomes the active move again (another
     may be running by then; two would break "one move at a time"). -/
@@ -416,6 +590,129 @@ def drainWhy (cfg : Config) (o : Obs) : String :=
     | none => "curr_connections unreadable"
   s!"{p}; {a}; {b}; {c}"
 
+/-- N-1 real copies are enough (rc80 startBlock: `minCopies - 1`, and never fewer than 1) -/
+def copiesEnough (cfg : Config) (n : Nat) : Bool := n >= 1 && n >= cfg.minCopies - 1
+
+private def rhold (m : Move) (why : String) : Move := { m with held := true, reason := why }
+
+/-- One step of a reseed (S0..S6). Same contract as `step`: Main persists the
+    returned move (CAS) and only then carries out the action. A step that has
+    to act under another leader generation than the one recorded is recorded
+    again first. Unreadable or mismatching facts never advance and never act:
+    the move is held (and looked at again next pass). -/
+def reseedStep (cfg : Config) (m : Move) (rs : Reseed) (o : Obs) : Move × Action :=
+  let now := o.nowMs
+  let ro := o.rs
+  let enter := fun (p : RPhase) (rs' : Reseed) =>
+    ({ m with phase := .reseeding, rs := some { rs' with phase := p, gen := ro.gen }, phaseMs := now,
+              held := false, reason := s!"reseed step {p}" } : Move)
+  -- record the generation before an action under a new leader
+  let act := fun (a : RAction) =>
+    ((if rs.gen != ro.gen then { m with rs := some { rs with gen := ro.gen } } else m), Action.reseed a)
+  let podSame := o.podPresent m
+  match rs.phase with
+  | .verify =>
+    if !o.nodeCordoned then (cancel m now "the node was uncordoned before the volume was touched", .none)
+    else if !podSame then (cancel m now "the pod went away before the volume was touched", .none)
+    else if m.stuck then (m, .none)
+    else match ro.copies, ro.claim, ro.pv with
+      | some n, some (some c), some (some v) =>
+        if c.uid != rs.claimUid || c.terminating || c.volumeName != rs.pv then
+          (rhold m s!"reseed S0: claim {rs.claim} is not the one recorded (uid {c.uid}, volume {c.volumeName}); nothing was changed", .none)
+        else if v.uid != rs.pvUid then
+          (rhold m s!"reseed S0: volume {rs.pv} is not the one recorded (uid {v.uid}); nothing was changed", .none)
+        else if v.reclaim != rs.origPolicy then
+          (rhold m s!"reseed S0: volume {rs.pv} has reclaimPolicy {v.reclaim}, not {rs.origPolicy}: the reseed conditions do not hold; nothing was changed", .none)
+        else if !copiesEnough cfg n then
+          (rhold m s!"reseed S0: only {n} real copy(ies) besides this pod; nodeReplacement.minCopies is {cfg.minCopies} (needs {cfg.minCopies - 1}); the pod stays a proxy (uncordon to cancel)", .none)
+        else (enter .retainOld { rs with copies := n }, .none)
+      | _, _, _ => (rhold m "reseed S0: the copies, the claim or the volume could not be read; nothing was changed", .none)
+  | .retainOld =>
+    if m.stuck then (m, .none)
+    else if !podSame then (rhold m "reseed S1: the pod is not the one recorded; the volume is not touched", .none)
+    else match ro.claim, ro.pv with
+      | some (some c), some (some v) =>
+        if v.uid != rs.pvUid then (rhold m s!"reseed S1: volume {rs.pv} is not the one recorded (uid {v.uid})", .none)
+        else if c.uid != rs.claimUid then (rhold m s!"reseed S1: claim {rs.claim} has another uid ({c.uid}); the volume is not touched", .none)
+        else if v.reclaim == "Retain" then (enter .deleteClaim rs, .none)
+        else if v.reclaim == rs.origPolicy then act .retainOld
+        else (rhold m s!"reseed S1: volume {rs.pv} has reclaimPolicy {v.reclaim}", .none)
+      | _, _ => (rhold m "reseed S1: the claim or the volume could not be read", .none)
+  | .deleteClaim =>
+    if m.stuck then (m, .none)
+    else if !podSame then (rhold m "reseed S2: another pod holds the name before the claim was deleted; the claim is not deleted", .none)
+    else match ro.claim, ro.pv with
+      | some none, some (some v) =>
+        if v.uid != rs.pvUid then (rhold m s!"reseed S2: volume {rs.pv} is not the one recorded (uid {v.uid})", .none)
+        else (enter .deletePod rs, .none)
+      | some none, some none =>
+        (rhold m s!"reseed S2: claim {rs.claim} and volume {rs.pv} are both gone; nothing more is done", .none)
+      | some (some c), some (some v) =>
+        if c.uid != rs.claimUid then
+          (rhold m s!"reseed S2: a claim {rs.claim} with another uid ({c.uid}) is there first; the old claim is not deleted", .none)
+        else if v.uid != rs.pvUid then (rhold m s!"reseed S2: volume {rs.pv} is not the one recorded (uid {v.uid})", .none)
+        else if c.terminating then (enter .deletePod rs, .none)
+        -- the reviewer's rule: the claim goes only while the old PV is Retain
+        -- (read fresh now, and again by Main right before the delete)
+        else if v.reclaim != "Retain" then
+          (rhold m s!"reseed S2: volume {rs.pv} has reclaimPolicy {v.reclaim}, not Retain; the claim is not deleted", .none)
+        else match ro.copies with
+          | some n =>
+            if copiesEnough cfg n then act .deleteClaim
+            else (rhold m s!"reseed S2: only {n} real copy(ies) besides this pod now (needs {cfg.minCopies - 1}); the claim is not deleted", .none)
+          | none => (rhold m "reseed S2: the real copies could not be counted; the claim is not deleted", .none)
+      | _, _ => (rhold m "reseed S2: the claim or the volume could not be read; the claim is not deleted", .none)
+  | .deletePod =>
+    match o.cur with
+    | none => (enter .awaitNewClaim rs, .none)
+    | some c =>
+      if c.uid != m.podUid then (enter .awaitNewClaim rs, .none)
+      else if c.terminating then (m, .none)
+      else act .deletePod
+  | .awaitNewClaim =>
+    match ro.claim with
+    | some (some c) =>
+      if c.uid == rs.claimUid then
+        -- the old claim is still Terminating (pvc-protection): a pod the
+        -- StatefulSet made meanwhile is stuck on it and goes
+        match o.cur with
+        | some p => if p.uid != m.podUid && !p.ready then act (.deleteStrayPod p.uid) else (m, .none)
+        | none => (m, .none)
+      else if c.volumeName.isEmpty then (m, .none)
+      else if c.volumeName == rs.pv then
+        (rhold m s!"reseed S4: the new claim {rs.claim} is bound to the OLD volume {rs.pv}; stopped (the old volume stays Retain)", .none)
+      else match o.cur with
+        | some p =>
+          if p.uid != m.podUid then (enter .resync { rs with newClaimUid := c.uid, newPv := c.volumeName }, .none)
+          else (m, .none)
+        | none => (m, .none)
+    | _ => (m, .none)
+  | .resync =>
+    match o.cur with
+    | none => (m, .none)
+    | some c =>
+      if c.uid == m.podUid then (m, .none)
+      else if !c.terminating && c.serving then (enter .releaseOld rs, .none)
+      else if !c.terminating && c.ready && c.active && c.synced && c.role == some FlareRole.Slave then (m, .restoreServing)
+      else (m, .none)
+  | .releaseOld =>
+    match ro.pv with
+    | some none => ({ goto m .done now with rs := some { rs with phase := .releaseOld, gen := ro.gen } }, .none)
+    | some (some v) =>
+      if v.uid != rs.pvUid then
+        (rhold m s!"reseed S6: volume {rs.pv} is not the one recorded (uid {v.uid}); left as it is", .none)
+      else if v.reclaim == "Delete" then
+        if v.deleting then ({ goto m .done now with rs := some { rs with phase := .releaseOld, gen := ro.gen } }, .none)
+        else ({ m with reason := s!"reseed S6: volume {rs.pv} is back to Delete; waiting for its provisioner to release the disk" }, .none)
+      else if v.reclaim == "Retain" then
+        match ro.copies with
+        | some n =>
+          if copiesEnough cfg n then act .restoreDelete
+          else (rhold m s!"reseed S6: only {n} real copy(ies) now (the new one counted; needs {cfg.minCopies - 1}); the old volume {rs.pv} is KEPT (Retain), its disk is not released", .none)
+        | none => (rhold m s!"reseed S6: the real copies could not be counted; the old volume {rs.pv} is KEPT (Retain)", .none)
+      else (rhold m s!"reseed S6: volume {rs.pv} has reclaimPolicy {v.reclaim}; left as it is", .none)
+    | none => (m, .none)
+
 /-- One step of the move. Pure: Main persists the new move (CAS) and then
     carries out the action. Unreadable observations never advance a phase. -/
 def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
@@ -463,7 +760,15 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
     -- stuck: never released (the guard keeps holding the pod); only an
     -- uncordon (cancel) or the pod going away ends it
     else if m.stuck then (m, .none)
-    else if drained cfg o then ({ goto m .released now with releasedMs := now, unservedMs := now - m.phaseMs }, .none)
+    else if drained cfg o then
+      match m.rs with
+      -- a reseed move never reaches `released`: the pod is deleted by the
+      -- operator itself, after its claim (S3), and the guard keeps holding it
+      | some r0 =>
+        let g := goto m .reseeding now
+        ({ g with releasedMs := now, unservedMs := now - m.phaseMs,
+                  rs := some { r0 with phase := RPhase.verify, gen := o.rs.gen } }, .none)
+      | none => ({ goto m .released now with releasedMs := now, unservedMs := now - m.phaseMs }, .none)
     else if pastDeadline m now cfg.unservedTimeoutMs then
       (markStuck { m with held := true } now
         s!"the client Service still reaches the pod ({drainWhy cfg o}); held as a proxy, never released; the next move may start", .none)
@@ -515,6 +820,19 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
         (markStuck m now
           s!"the recreated pod {m.pod} (uid {c.uid}) is not an Active, Ready, synced Slave (ready {c.ready}, active {c.active}, synced {c.synced}, terminating {c.terminating}, role {roleLabel c.role}); the next move may start", .none)
       else (m, .none)
+  | .reseeding =>
+    match m.rs with
+    | none => (rhold m "reseeding without a record of its steps; nothing is done", .none)
+    | some rs =>
+      let (m1, a) := reseedStep cfg m rs o
+      -- past the deadline the move stops being THE running move (risk B13);
+      -- S0..S2 hold no copy beyond the proxy, S3.. wait for the cluster
+      let limit := if rs.phase == .verify || rs.phase == .retainOld || rs.phase == .deleteClaim
+        then cfg.unservedTimeoutMs else cfg.resyncTimeoutMs
+      if !m1.stuck && m1.phase == .reseeding && a == .none && m1.rs.any (·.phase == rs.phase)
+          && pastDeadline m now limit then
+        (markStuck m1 now s!"reseed step {rs.phase} is not finished (the pod's volume is kept; see the reason above); the next move may start", .none)
+      else (m1, a)
   | .cancelled =>
     if m.restored then (m, .none)
     else match o.cur with
@@ -528,6 +846,131 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
 -- ═══════════════════════════════════════════════════════════════════════
 -- Starting a move
 -- ═══════════════════════════════════════════════════════════════════════
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- The pod's volume (volumePolicy)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- a PersistentVolume as the start decision needs it -/
+structure PvInfo where
+  name : String
+  uid : String
+  reclaim : String
+  /-- annotation pv.kubernetes.io/provisioned-by ("" = absent) -/
+  provisionedBy : String := ""
+  /-- spec.local or spec.hostPath -/
+  localOrHost : Bool := false
+  /-- any spec.nodeAffinity.required -/
+  anyAffinity : Bool := false
+  /-- a required term on kubernetes.io/hostname -/
+  hostnameAffinity : Bool := false
+  deriving Repr, BEq, Inhabited
+
+open Lean in
+private def jstr (j : Json) (path : List String) : String :=
+  let r := path.foldl (fun (acc : Option Json) k => acc.bind fun x => (x.getObjVal? k).toOption) (some j)
+  match r with
+  | some (Json.str x) => x
+  | _ => ""
+
+open Lean in
+private def jhas (j : Json) (path : List String) : Bool :=
+  (path.foldl (fun (acc : Option Json) k => acc.bind fun x => (x.getObjVal? k).toOption) (some j)).any (· != Json.null)
+
+open Lean in
+/-- a `kubectl get pv -o json` -/
+def PvInfo.ofJson (v : Json) : PvInfo :=
+  let terms : List Json := match (v.getObjVal? "spec" >>= (·.getObjVal? "nodeAffinity")
+      >>= (·.getObjVal? "required") >>= (·.getObjVal? "nodeSelectorTerms")) with
+    | .ok (Json.arr a) => a.toList
+    | _ => []
+  let keysOf := fun (t : Json) (f : String) => match t.getObjVal? f with
+    | .ok (Json.arr a) => a.toList.map fun e => jstr e ["key"]
+    | _ => []
+  { name := jstr v ["metadata", "name"], uid := jstr v ["metadata", "uid"],
+    reclaim := jstr v ["spec", "persistentVolumeReclaimPolicy"],
+    provisionedBy := jstr v ["metadata", "annotations", "pv.kubernetes.io/provisioned-by"],
+    localOrHost := jhas v ["spec", "local"] || jhas v ["spec", "hostPath"],
+    anyAffinity := jhas v ["spec", "nodeAffinity", "required"],
+    hostnameAffinity := terms.any fun t =>
+      (keysOf t "matchExpressions" ++ keysOf t "matchFields").contains "kubernetes.io/hostname" }
+
+open Lean in
+def PvView.ofJson (v : Json) : PvView :=
+  { uid := jstr v ["metadata", "uid"], reclaim := jstr v ["spec", "persistentVolumeReclaimPolicy"],
+    rv := jstr v ["metadata", "resourceVersion"], deleting := !(jstr v ["metadata", "deletionTimestamp"]).isEmpty }
+
+open Lean in
+def ClaimView.ofJson (v : Json) : ClaimView :=
+  { uid := jstr v ["metadata", "uid"], terminating := !(jstr v ["metadata", "deletionTimestamp"]).isEmpty,
+    volumeName := jstr v ["spec", "volumeName"] }
+
+/-- One claim of the pod, with what was read about its volume and class. An
+    `.error` is a read that failed (API error, no permission, not found). -/
+structure VolRead where
+  claim : String
+  uid : String := ""
+  scName : String := ""
+  volumeName : String := ""
+  pv : Except String PvInfo
+  /-- the claim's StorageClass → its provisioner -/
+  sc : Except String String
+
+structure Assessment where
+  hasClaim : Bool := false
+  pinned : Option String := none
+  nodeBound : Option String := none
+  reseedWhy : Option String := none
+  plan : Option Reseed := none
+  deriving Repr
+
+def staticProvisioner : String := "kubernetes.io/no-provisioner"
+
+/-- Which of the policies may handle the claims of one pod, and why not.
+    `reseedWhy` follows the five conditions of the design in order: a claim
+    that fails any of them (or cannot be read) is never deleted. -/
+def assess (allow : List String) (vs : List VolRead) : Assessment :=
+  let pinned := vs.findSome? fun v =>
+    match v.pv with
+    | .error e => some s!"its claim {v.claim} or its volume could not be read ({e})"
+    | .ok p =>
+      if v.volumeName.isEmpty then some s!"its claim {v.claim} is not bound to a volume"
+      else if p.localOrHost then some s!"its claim {v.claim} is on node-local volume {p.name}"
+      else if p.anyAffinity then some s!"its claim {v.claim} is on volume {p.name}, pinned to its node (nodeAffinity)"
+      else none
+  let nodeBound := vs.findSome? fun v =>
+    match v.pv with
+    | .ok p =>
+      if p.localOrHost then some s!"its claim {v.claim} is on node-local volume {p.name}"
+      else if p.hostnameAffinity then some s!"its claim {v.claim} is on volume {p.name}, bound to one node (kubernetes.io/hostname)"
+      else none
+    | .error _ => none
+  let r : Except String Reseed :=
+    match vs with
+    | [] => .error ""
+    | _ :: _ :: _ => .error "the pod has more than one claim"
+    | [v] =>
+      if v.scName.isEmpty then .error s!"claim {v.claim} has no storageClassName"
+      else match v.sc with
+      | .error e => .error s!"StorageClass {v.scName} of claim {v.claim} could not be read ({e})"
+      | .ok prov =>
+        if prov == staticProvisioner then
+          .error s!"StorageClass {v.scName} is {staticProvisioner} (a static local volume is not re-created)"
+        else match v.pv with
+        | .error e => .error s!"the volume of claim {v.claim} could not be read ({e})"
+        | .ok p =>
+          if v.volumeName.isEmpty then .error s!"claim {v.claim} is not bound to a volume"
+          else if p.provisionedBy != prov then
+            .error s!"volume {p.name} was not provisioned dynamically by {prov} (provisioned-by is \"{p.provisionedBy}\")"
+          else if p.reclaim != "Delete" then
+            .error s!"volume {p.name} has reclaimPolicy {p.reclaim}, not Delete (a deleted claim would leave it Released)"
+          else if !allow.contains prov then
+            .error s!"provisioner {prov} is not in nodeReplacement.reseedProvisioners"
+          else if v.uid.isEmpty || p.uid.isEmpty then .error s!"the uid of claim {v.claim} or volume {p.name} is unknown"
+          else .ok { claim := v.claim, claimUid := v.uid, pv := p.name, pvUid := p.uid, origPolicy := p.reclaim }
+  { hasClaim := !vs.isEmpty, pinned, nodeBound,
+    reseedWhy := match r with | .error e => if vs.isEmpty then none else some e | .ok _ => none,
+    plan := match r with | .ok p => some p | .error _ => none }
 
 /-- A flared pod on a cordoned node, with what the start decision needs. -/
 structure Cand where
@@ -543,10 +986,20 @@ structure Cand where
   successor : Option String
   /-- Terminating / not Ready pods are not moved -/
   movable : Bool := true
-  /-- why its data cannot follow it to another node (a node-local PV: the
-      recreated pod would stay Pending and the move `resyncing`); none =
-      tmpfs or network storage -/
+  /-- hold (rc80): why its data cannot follow it to another node (a PV with a
+      nodeAffinity, local or hostPath; an unreadable claim or volume too); none
+      = tmpfs or a volume without a pin -/
   pinned : Option String := none
+  /-- keep: the PV is bound to ONE node (hostname affinity, local, hostPath):
+      the recreated pod cannot start while that node is cordoned (a warning
+      only; the resync deadline makes it STUCK) -/
+  nodeBound : Option String := none
+  /-- the pod mounts a claim (none: tmpfs, a reseed has nothing to do) -/
+  hasClaim : Bool := false
+  /-- reseed: why the claim cannot be reseeded (none = it can; `plan` is set) -/
+  reseedWhy : Option String := none
+  /-- reseed: what the move records when it starts -/
+  plan : Option Reseed := none
   deriving Repr
 
 inductive Start where
@@ -570,8 +1023,10 @@ def next (cfg : Config) (l : Ledger) (cordoned : List String) (cs : List Cand) (
     if ra != rb then ra < rb else a.pod < b.pod).toList
   let why : Cand → Option String := fun c =>
     if !c.movable then some "the pod is not Ready or is terminating"
-    else if let some p := c.pinned then
-      some s!"{p}: its data cannot leave the node (use tmpfs or network storage; uncordon to keep it here)"
+    else if cfg.volumePolicy == .hold && c.pinned.isSome then
+      some s!"{c.pinned.getD ""}: its data cannot leave the node (nodeReplacement.volumePolicy is hold; use keep or reseed, or tmpfs / network storage; uncordon to keep it here)"
+    else if cfg.volumePolicy == .reseed && c.hasClaim && c.plan.isNone then
+      some s!"reseed conditions not met: {c.reseedWhy.getD "the claim could not be assessed"}; the claim is not deleted (nodeReplacement.volumePolicy is reseed)"
     else if c.role == "master" && c.successor.isNone then
       some "no caught-up replica on an uncordoned node to take the master over"
     else startBlock cfg c.role [c.node] c.others
@@ -583,7 +1038,9 @@ def next (cfg : Config) (l : Ledger) (cordoned : List String) (cs : List Cand) (
       (.start { id := s!"mv{l.seq + 1}-{c.uid.take 8}", node := c.node, pod := c.pod, podUid := c.uid,
                 key := c.key, role := c.role, partition := c.partition, phase := .pending,
                 successor := c.successor.getD "", startedMs := nowMs, phaseMs := nowMs,
-                reason := "started" },
+                reason := "started",
+                volume := if cfg.volumePolicy == .reseed && c.hasClaim then "reseed" else "keep",
+                rs := if cfg.volumePolicy == .reseed && c.hasClaim then c.plan else none },
        blocked.filter fun b => b.pod != c.pod)
 
 -- ═══════════════════════════════════════════════════════════════════════
@@ -632,6 +1089,8 @@ def Ledger.admit (l : Ledger) (m : Move) (reviewUid : String) : Ledger :=
 def Move.cancellable (m : Move) : Bool :=
   match m.phase with
   | .pending | .handingOver | .proxied | .unserved => true
+  -- S0 only reads: nothing of the volume is changed yet
+  | .reseeding => m.rs.any (·.phase == .verify)
   | _ => false
 
 -- ═══════════════════════════════════════════════════════════════════════
@@ -639,15 +1098,37 @@ def Move.cancellable (m : Move) : Bool :=
 -- ═══════════════════════════════════════════════════════════════════════
 
 open Lean in
+def Reseed.toJson (r : Reseed) : Json :=
+  Json.mkObj [("phase", Json.str r.phase.toString), ("gen", Json.num r.gen), ("claim", Json.str r.claim),
+    ("claimUid", Json.str r.claimUid), ("pv", Json.str r.pv), ("pvUid", Json.str r.pvUid),
+    ("origPolicy", Json.str r.origPolicy), ("copies", Json.num r.copies),
+    ("newClaimUid", Json.str r.newClaimUid), ("newPv", Json.str r.newPv)]
+
+open Lean in
+/-- strict: a record of steps that does not parse fails the whole ledger read
+    (the operator then touches nothing and leaves the old PV as it is) -/
+def Reseed.fromJson? (j : Json) : Option Reseed := do
+  let s := fun (k : String) => (j.getObjValAs? String k).toOption
+  let phase ← (s "phase") >>= RPhase.fromString?
+  pure { phase, gen := ((j.getObjValAs? Nat "gen").toOption).getD 0, claim := (s "claim").getD "",
+         claimUid := (s "claimUid").getD "", pv := (s "pv").getD "", pvUid := (s "pvUid").getD "",
+         origPolicy := (s "origPolicy").getD "Delete", copies := ((j.getObjValAs? Nat "copies").toOption).getD 0,
+         newClaimUid := (s "newClaimUid").getD "", newPv := (s "newPv").getD "" }
+
+open Lean in
 def Move.toJson (m : Move) : Json :=
-  Json.mkObj [("id", Json.str m.id), ("generation", Json.num m.generation), ("node", Json.str m.node),
+  Json.mkObj ([("id", Json.str m.id), ("generation", Json.num m.generation), ("node", Json.str m.node),
     ("pod", Json.str m.pod), ("podUid", Json.str m.podUid), ("key", Json.str m.key), ("role", Json.str m.role),
     ("partition", Json.num m.partition), ("phase", Json.str m.phase.toString),
     ("successor", Json.str m.successor), ("reason", Json.str m.reason), ("held", Json.bool m.held),
     ("attempts", Json.num m.attempts), ("admittedUid", Json.str m.admittedUid),
     ("restored", Json.bool m.restored), ("stuck", Json.bool m.stuck), ("stuckMs", Json.num m.stuckMs),
     ("startedMs", Json.num m.startedMs),
-    ("phaseMs", Json.num m.phaseMs), ("releasedMs", Json.num m.releasedMs), ("unservedMs", Json.num m.unservedMs)]
+    ("phaseMs", Json.num m.phaseMs), ("releasedMs", Json.num m.releasedMs), ("unservedMs", Json.num m.unservedMs),
+    ("volume", Json.str m.volume)] ++
+    (match m.rs with
+     | some r => [("reseed", Reseed.toJson r)]
+     | none => []))
 
 open Lean in
 def Move.fromJson? (j : Json) : Option Move := do
@@ -657,6 +1138,9 @@ def Move.fromJson? (j : Json) : Option Move := do
   let node ← s "node"
   let pod ← s "pod"
   let phase ← (s "phase") >>= Phase.fromString?
+  let rs ← match j.getObjVal? "reseed" with
+    | .ok r => (Reseed.fromJson? r).map some
+    | .error _ => some none
   pure { id, node, pod, phase,
          generation := (n "generation").getD 1, podUid := (s "podUid").getD "", key := (s "key").getD "",
          role := (s "role").getD "", partition := (j.getObjValAs? Int "partition").toOption.getD (-1),
@@ -665,7 +1149,8 @@ def Move.fromJson? (j : Json) : Option Move := do
          admittedUid := (s "admittedUid").getD "", restored := (j.getObjValAs? Bool "restored").toOption.getD false,
          stuck := (j.getObjValAs? Bool "stuck").toOption.getD false, stuckMs := (n "stuckMs").getD 0,
          startedMs := (n "startedMs").getD 0, phaseMs := (n "phaseMs").getD 0, releasedMs := (n "releasedMs").getD 0,
-         unservedMs := (n "unservedMs").getD 0 }
+         unservedMs := (n "unservedMs").getD 0, volume := (s "volume").getD "keep",
+         rs := rs }
 
 open Lean in
 def Ledger.toJson (l : Ledger) : Json :=

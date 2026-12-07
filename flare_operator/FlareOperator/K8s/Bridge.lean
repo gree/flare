@@ -267,7 +267,7 @@ def topologyProbe (podName ns : String) : IO (Option String × Option String × 
     the operator pod against a replaced pod and prove the refusal. Prints the
     HTTP status on the last line. -/
 def uidPreconditionDeleteCommand (podName ns uid : String)
-    (apiBase : String := "https://kubernetes.default.svc") : String :=
+    (apiBase : String := "https://kubernetes.default.svc") (resource : String := "pods") : String :=
   let sa := "/var/run/secrets/kubernetes.io/serviceaccount"
   let body := s!"\{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"DeleteOptions\",\"preconditions\":\{\"uid\":\"{uid}\"},\"propagationPolicy\":\"Background\"}"
   -- DEADLINES (review): --connect-timeout bounds the TCP/TLS connect,
@@ -275,20 +275,20 @@ def uidPreconditionDeleteCommand (podName ns uid : String)
   -- never answers cannot stall the reconcile (and with it the lease renewal).
   -- curl's own exit code is printed after the status so the caller can tell
   -- "timed out" (28) from an HTTP refusal.
-  s!"curl -sS -X DELETE --connect-timeout 3 --max-time 10 --cacert {sa}/ca.crt -H \"Authorization: Bearer $(cat {sa}/token)\" -H 'Content-Type: application/json' -d '{body}' -w '\n%\{http_code}' {apiBase}/api/v1/namespaces/{ns}/pods/{podName}; echo \"\ncurl_exit=$?\""
+  s!"curl -sS -X DELETE --connect-timeout 3 --max-time 10 --cacert {sa}/ca.crt -H \"Authorization: Bearer $(cat {sa}/token)\" -H 'Content-Type: application/json' -d '{body}' -w '\n%\{http_code}' {apiBase}/api/v1/namespaces/{ns}/{resource}/{podName}; echo \"\ncurl_exit=$?\""
 
 /-- Delete a pod ONLY IF its UID equals `expectedUid`, enforced by the API
     server (review item 1: a client-side re-read followed by a name delete
     still races a same-name replacement). 200/202 = deleted; 409 = the
     precondition failed, i.e. a different pod now holds the name; 404 =
     already gone. -/
-def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except String Unit) := do
+def deleteWithUidPrecondition (resource podName ns expectedUid : String) : IO (Except String Unit) := do
   -- Outer wall as well (same policy as the kubectl wrapper): SIGTERM at 20s,
   -- SIGKILL 5s later, so this call returns within ~25s whatever curl does.
   -- A timeout or transport failure does NOT mean "not deleted": the API may
   -- have accepted the delete and only the response was lost. The outcome is
   -- UNKNOWN; the caller must re-observe the pod before deciding anything.
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "5", "20", "sh", "-c", uidPreconditionDeleteCommand podName ns expectedUid] }
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "5", "20", "sh", "-c", uidPreconditionDeleteCommand podName ns expectedUid (resource := resource)] }
   if out.exitCode == 124 then
     return .error s!"delete with UID precondition for {podName} hit the wall (20s, +5s kill grace) with no answer from the API: deletion outcome UNKNOWN — re-observe the pod before any retry"
   let lines := (out.stdout.splitOn "\n").filter (· != "")
@@ -298,9 +298,12 @@ def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except 
     return .error s!"delete with UID precondition for {podName}: transport failure (curl exit {curlExit}: {out.stderr.trim}); deletion outcome UNKNOWN — the API may have accepted it and only the answer was lost; re-observe the pod before any retry"
   match code with
   | "200" | "202" => return .ok ()
-  | "409" => return .error s!"apiserver refused: pod {podName} no longer has UID {expectedUid} (precondition failed; a replacement holds the name) — not deleted"
-  | "404" => return .error s!"pod {podName} is already gone"
+  | "409" => return .error s!"apiserver refused: {resource} {podName} no longer has UID {expectedUid} (precondition failed; a replacement holds the name) — not deleted"
+  | "404" => return .error s!"{resource} {podName} is already gone"
   | _ => return .error s!"delete with UID precondition failed (http {code}): {out.stderr.trim}"
+
+def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except String Unit) :=
+  deleteWithUidPrecondition "pods" podName ns expectedUid
 
 /-- Update (or create) a ConfigMap with the current node-map data.
     Used to persist the operator's view of the cluster for observability.
@@ -739,37 +742,85 @@ def listCordonedNodes : IO (Except String (List String)) := do
   | .error e => return .error s!"list cordoned nodes: {e}"
   | .ok out => return .ok ((out.splitOn "\n").map (·.trim) |>.filter (· != ""))
 
-/-- Why a pod's data cannot follow it to another node, from its claims'
-    PersistentVolumes: a `local` or `hostPath` volume, or one whose
-    `nodeAffinity` pins it to nodes (local-path and other node-local
-    provisioners). none = every claim's volume can be attached elsewhere
-    (network storage), or the pod has no claim (tmpfs). An unreadable pod,
-    claim or volume is a reason too: a move is not started on a volume
-    nobody could read (the recreated pod would stay Pending). -/
-def pinnedVolumeOf (pod ns : String) : IO (Option String) := do
+/-- The claims of a pod with their volumes and StorageClasses, as read now
+    (`NodeMove.assess` decides what they allow). A pod whose claims cannot be
+    listed is an `.error`; a claim, volume or class that cannot be read is an
+    `.error` inside its `VolRead` (never taken for "no claim"). -/
+def readPodVolumes (pod ns : String) : IO (Except String (List NodeMove.VolRead)) := do
   match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
       "jsonpath={range .spec.volumes[*]}{.persistentVolumeClaim.claimName}{\"\\n\"}{end}"] with
-  | .error e => return some s!"its volumes could not be read ({e})"
+  | .error e => return .error s!"its volumes could not be read ({e})"
   | .ok out =>
     let claims := (out.splitOn "\n").map (·.trim) |>.filter (· != "")
+    let mut vs : List NodeMove.VolRead := []
     for c in claims do
-      let pv ← match ← kubectl ["get", "pvc", c, "-n", ns, "-o", "jsonpath={.spec.volumeName}"] with
-        | .error e => return some s!"its claim {c} could not be read ({e})"
-        | .ok v => pure v.trim
-      if pv.isEmpty then return some s!"its claim {c} is not bound to a volume"
-      match ← kubectl ["get", "pv", pv, "-o", "json"] with
-      | .error e => return some s!"the volume {pv} of its claim {c} could not be read ({e})"
-      | .ok j =>
-        match Lean.Json.parse j with
-        | .error _ => return some s!"the volume {pv} of its claim {c} did not parse"
-        | .ok v =>
-          let spec := (v.getObjVal? "spec").toOption.getD Lean.Json.null
-          let has (f : String) := (spec.getObjVal? f).isOk
-          if has "local" || has "hostPath" then
-            return some s!"its claim {c} is on node-local volume {pv}"
-          if ((spec.getObjVal? "nodeAffinity") >>= (·.getObjVal? "required")).isOk then
-            return some s!"its claim {c} is on volume {pv}, pinned to its node (nodeAffinity)"
-    return none
+      match ← kubectl ["get", "pvc", c, "-n", ns, "-o", "json"] with
+      | .error e =>
+        vs := vs ++ [{ claim := c, pv := .error s!"claim unreadable: {e}", sc := .error "claim unreadable" }]
+      | .ok cj =>
+        match Lean.Json.parse cj with
+        | .error _ => vs := vs ++ [{ claim := c, pv := .error "claim did not parse", sc := .error "claim did not parse" }]
+        | .ok cv =>
+          let cview := NodeMove.ClaimView.ofJson cv
+          let scName := (match (cv.getObjVal? "spec" >>= (·.getObjVal? "storageClassName")) with
+            | .ok (Lean.Json.str x) => x | _ => "")
+          let pv : Except String NodeMove.PvInfo ←
+            if cview.volumeName.isEmpty then pure (.error "the claim is not bound to a volume")
+            else match ← kubectl ["get", "pv", cview.volumeName, "-o", "json"] with
+              | .error e => pure (.error s!"volume {cview.volumeName}: {e}")
+              | .ok j => match Lean.Json.parse j with
+                | .error _ => pure (.error s!"volume {cview.volumeName} did not parse")
+                | .ok v => pure (.ok (NodeMove.PvInfo.ofJson v))
+          let sc : Except String String ←
+            if scName.isEmpty then pure (.error "no storageClassName")
+            else match ← kubectl ["get", "storageclass", scName, "-o", "jsonpath={.provisioner}"] with
+              | .error e => pure (.error e)
+              | .ok p => pure (if p.trim.isEmpty then .error "no provisioner" else .ok p.trim)
+          vs := vs ++ [{ claim := c, uid := cview.uid, scName, volumeName := cview.volumeName, pv, sc }]
+    return .ok vs
+
+/-- A claim read NOW: outer none = unreadable, inner none = not found. -/
+def readClaimView (claim ns : String) : IO (Option (Option NodeMove.ClaimView)) := do
+  match ← kubectl ["get", "pvc", claim, "-n", ns, "--ignore-not-found", "-o", "json"] with
+  | .error _ => return none
+  | .ok out =>
+    if out.trim.isEmpty then return some none
+    match Lean.Json.parse out with
+    | .ok j => return some (some (NodeMove.ClaimView.ofJson j))
+    | .error _ => return none
+
+/-- A PersistentVolume read NOW (same convention). -/
+def readPvView (pv : String) : IO (Option (Option NodeMove.PvView)) := do
+  match ← kubectl ["get", "pv", pv, "--ignore-not-found", "-o", "json"] with
+  | .error _ => return none
+  | .ok out =>
+    if out.trim.isEmpty then return some none
+    match Lean.Json.parse out with
+    | .ok j => return some (some (NodeMove.PvView.ofJson j))
+    | .error _ => return none
+
+/-- Set a PersistentVolume's reclaimPolicy. The patch carries the
+    resourceVersion that was read: a volume changed in between is refused. -/
+def patchPvReclaim (pv rv policy : String) : IO (Except String Unit) := do
+  let body := (Lean.Json.mkObj [("metadata", Lean.Json.mkObj [("resourceVersion", Lean.Json.str rv)]),
+    ("spec", Lean.Json.mkObj [("persistentVolumeReclaimPolicy", Lean.Json.str policy)])]).compress
+  match ← kubectl ["patch", "pv", pv, "--type=merge", "-p", body] with
+  | .ok _ => return .ok ()
+  | .error e => return .error s!"patch of volume {pv} to {policy} refused: {e}"
+
+/-- Delete a claim ONLY IF its uid is `claimUid` (apiserver precondition) AND
+    its volume, read again right now, is the recorded one with reclaimPolicy
+    Retain. The reviewer's rule: a claim whose volume could still be Delete
+    is never deleted. -/
+def deleteClaimIfRetained (claim ns claimUid pv pvUid : String) : IO (Except String Unit) := do
+  match ← readPvView pv with
+  | none => return .error s!"volume {pv} could not be read; the claim {claim} is not deleted"
+  | some none => return .error s!"volume {pv} is gone; the claim {claim} is not deleted"
+  | some (some v) =>
+    if v.uid != pvUid then return .error s!"volume {pv} is not the recorded one (uid {v.uid}); the claim is not deleted"
+    else if v.reclaim != "Retain" then
+      return .error s!"volume {pv} has reclaimPolicy {v.reclaim}, not Retain; the claim {claim} is not deleted"
+    else deleteWithUidPrecondition "persistentvolumeclaims" claim ns claimUid
 
 /-- Wall clock in ms (the move's persisted times must survive a restart). -/
 def wallMs : IO Nat := do

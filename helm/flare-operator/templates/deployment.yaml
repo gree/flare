@@ -91,6 +91,16 @@ spec:
               value: {{ .Values.nodeReplacement.unservedTimeoutSeconds | quote }}
             - name: FLARE_NODE_REPLACEMENT_RESYNC_TIMEOUT_SECONDS
               value: {{ .Values.nodeReplacement.resyncTimeoutSeconds | quote }}
+            {{- if not (has (.Values.nodeReplacement.volumePolicy | default "keep") (list "keep" "reseed" "hold")) }}
+            {{- fail "nodeReplacement.volumePolicy must be keep, reseed or hold" }}
+            {{- end }}
+            {{- if and (eq (.Values.nodeReplacement.volumePolicy | default "keep") "reseed") (not .Values.nodeReplacement.reseedProvisioners) }}
+            {{- fail "nodeReplacement.volumePolicy reseed needs nodeReplacement.reseedProvisioners (the StorageClass provisioners that re-create a volume for a deleted claim)" }}
+            {{- end }}
+            - name: FLARE_NODE_REPLACEMENT_VOLUME_POLICY
+              value: {{ .Values.nodeReplacement.volumePolicy | default "keep" | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESEED_PROVISIONERS
+              value: {{ join "," (.Values.nodeReplacement.reseedProvisioners | default list) | quote }}
             {{- else }}
             - name: FLARE_NODE_REPLACEMENT
               value: "off"

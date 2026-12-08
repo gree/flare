@@ -115,6 +115,7 @@ jobs:
             {"group":"node-ops-switch-g","suites":"node-ops-switch-node-guard,node-ops-switch-tmpfs-node-guard"},
             {"group":"node-ops-switch-h","suites":"node-ops-switch-leasetakeover,node-ops-switch-tmpfs-leasetakeover"},
             {"group":"node-ops-switch-i","suites":"node-ops-switch-observefail,node-ops-switch-tmpfs-observefail"},
+            {"group":"node-ops-switch-j","suites":"node-ops-switch-rollbackloss,node-ops-switch-tmpfs-rollbackloss"},
             {"group":"node-ops-switch-helm","suites":"node-ops-switch-helm-upgrade,node-ops-switch-tmpfs-helm-upgrade"},
             {"group":"node-ops-webhook-tls","suites":"node-ops-webhook-tls"},
             {"group":"node-ops-switch-tmpfs-a","suites":"node-ops-switch-tmpfs-delete,node-ops-switch-tmpfs-rolling"},

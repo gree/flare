@@ -1338,7 +1338,7 @@ struct seed_gate {
  *	The class of a hold, for alerts and for the reader. Reasons are the verdicts' own (a "detail/reason" form
  *	from the identity judge is matched on its last part).
  */
-inline std::string hold_kind(const std::string& reason) {
+inline std::string hold_kind(const std::string& reason, bool planned_tail_read = false) {
 	std::string r = reason;
 	const size_t sl = r.rfind('/');
 	if (sl != std::string::npos) {
@@ -1351,7 +1351,8 @@ inline std::string hold_kind(const std::string& reason) {
 		if (r.compare(0, strlen(receipt[i]), receipt[i]) == 0) return "receipt_mismatch";
 	}
 	if (r == "not_continued" || r == "no_evidence" || r == "wait_limit:no_evidence" || r == "wait_limit:not_continued") {
-		return "unplanned_failover";
+		// the old master's tail was read to its end first: the switch was planned, only its history was not continued
+		return planned_tail_read ? "planned_switch_not_continued" : "unplanned_failover";
 	}
 	if (r.compare(0, 10, "wait_limit") == 0 || r == "same_epoch_other_copy" || r == "follower_identity" || r == "unobservable"
 			|| r.compare(0, 9, "identity_") == 0) {

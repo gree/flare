@@ -1004,6 +1004,13 @@ namespace test_wal_standby_policy {
 	void test_hold_kinds() {
 		cut_assert_equal_string("unplanned_failover", hold_kind("identity_changed/not_continued").c_str());
 		cut_assert_equal_string("unplanned_failover", hold_kind("identity_changed/no_evidence").c_str());
+		// the old master's tail was read to its end first: a planned switch whose history was not continued
+		cut_assert_equal_string("planned_switch_not_continued", hold_kind("identity_changed/not_continued", true).c_str());
+		cut_assert_equal_string("planned_switch_not_continued", hold_kind("not_continued", true).c_str());
+		cut_assert_equal_string("unplanned_failover", hold_kind("not_continued", false).c_str());
+		// the tail only changes the class of the continuation verdicts
+		cut_assert_equal_string("receipt_mismatch", hold_kind("gap", true).c_str());
+		cut_assert_equal_string("source_identity", hold_kind("unobservable", true).c_str());
 		cut_assert_equal_string("receipt_mismatch", hold_kind("identity_changed/binding_mismatch").c_str());
 		cut_assert_equal_string("receipt_mismatch", hold_kind("identity_changed/receipt_incomplete").c_str());
 		cut_assert_equal_string("receipt_mismatch", hold_kind("identity_changed/behind_old_last").c_str());

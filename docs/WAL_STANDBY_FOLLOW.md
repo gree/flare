@@ -107,6 +107,7 @@ follower は 1 回の slice ごとと、起動時・各ループの先頭で判�
 | hold の kind | 含まれる reason | 意味 |
 |---|---|---|
 | `unplanned_failover` | `not_continued` `no_evidence` | 計画的でない切替（failover・再起動・作り直し）で epoch が変わり、継続の記録がない。**同じ CR のまま全 pod を空で作り直した master もここ**（cluster_id は同じ UID）。 |
+| `planned_switch_not_continued` | `not_continued` `no_evidence` | 計画的な切替で旧 master の tail を最後まで読み（TAIL_END、コピーはちょうど S）、そのあと新 master の履歴が継続でなかった。failover ではない（コピーは S まで整っている）。原因の調べ方は `unplanned_failover` と同じ（後継だけで継続できない構成かを operator のログで見る）。 |
 | `receipt_mismatch` | `receipt_incomplete` `binding_mismatch` `not_durable` `not_completed` `old_last_unknown` `behind_old_last` `ahead_of_old_last` `successor_not_caught_up` `gap` `overlap` `continue_refused:*` | 計画的な handover の receipt が完全でない・食い違う。 |
 | `source_identity` | `same_epoch_other_copy` `unobservable` `follower_identity` `wait_limit:*` | source が名乗る identity が読めない・copy が入れ替わった。 |
 | `cursor_unservable` | `lsn_purged` `lsn_ahead` | source が cursor の位置を持たない。 |
@@ -408,7 +409,7 @@ groups:
         labels: {severity: critical}
         annotations: {summary: "standby partition {{ $labels.partition }}: a planned handover's receipt is not complete ({{ $labels.reason }})"}
       - alert: FlareStandbyUnplannedFailover
-        expr: flare_standby_hold_info{kind=~"unplanned_failover|source_identity"} == 1
+        expr: flare_standby_hold_info{kind=~"unplanned_failover|planned_switch_not_continued|source_identity"} == 1
         for: 0m
         labels: {severity: critical}
         annotations: {summary: "standby partition {{ $labels.partition }}: the source changed without a continuation ({{ $labels.reason }})"}

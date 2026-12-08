@@ -619,7 +619,7 @@ class partition_runner {
 public:
 	partition_runner(const config& c, const partition_config& p, int* stopping, dial_slot* slot = NULL):
 			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
-			_unprovable(0), _waits(0), _latch_set(false), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
+			_unprovable(0), _waits(0), _planned_tail_s(0), _latch_set(false), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
 		this->_st.phase = "starting";
@@ -687,6 +687,7 @@ private:
 	int						_backoff_ms;
 	unsigned				_unprovable;
 	unsigned				_waits;
+	uint64_t				_planned_tail_s;	// S of the last planned switch's tail read to its end and acknowledged (0 = none)
 	// HOLD_COPY (STANDBY-RESEED-POLICY)
 	bool					_latch_set;				// STANDBY_LATCH exists (or could not be read), or the state shows a seed was started
 	bool					_first_seed_running;	// this process wrote the latch and has not yet proven that seed
@@ -917,7 +918,9 @@ private:
 		hold_record h;
 		h.partition = this->_p.partition;
 		h.reason = reason;
-		h.kind = hold_kind(reason);
+		// a hold right after a planned switch's tail was read to S (the copy still at S) is a planned switch whose
+		// history was not continued, not a crash or a failover
+		h.kind = hold_kind(reason, this->_planned_tail_s > 0 && lv.cursor == this->_planned_tail_s);
 		h.since_unix = now_unix();
 		h.epoch = lv.state.epoch.empty() ? lv.epoch : lv.state.epoch;
 		h.incarnation = lv.state.incarnation;
@@ -1724,6 +1727,7 @@ private:
 		}
 		log_notice("partition %d: the old master's tail is read to S=%llu and applied durably (epoch %s, incarnation %s, master_id %s): its session is finished",
 			this->_p.partition, (unsigned long long)s, this->_state.epoch.c_str(), this->_state.incarnation.c_str(), this->_state.master_id.c_str());
+		this->_planned_tail_s = s;
 		this->_slot->session_retired(sess, s);
 	}
 	// }}}

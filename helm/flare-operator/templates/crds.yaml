@@ -372,6 +372,13 @@ spec:
                     without restarting, for the first-build approval of a new
                     cluster; removed once the wait ends. The message names the
                     annotation (flare.gree.net/first-build-approved) and the UID.
+                    NodeReplacementReady (True / False, with a reason): whether the
+                    cluster is laid out so a cordon move finds a place — every flared
+                    pod has a spare node by the move's own plan (Ready, schedulable,
+                    no flared pod, inside its volume's zone, its effective requests free) and the pods' volumes can be
+                    re-created. Reasons: Ready, NoSpareNode, StorageNotReseedable.
+                    Checked when the cluster is created and every 2 minutes. A
+                    prediction, not a reservation. Alert FlareNodeReplacementNotReady.
                   type: array
                   items:
                     type: object
@@ -422,13 +429,18 @@ spec:
                     Nodes the operator moves off, one at a time. `moves[]` holds
                     {id, generation, node, pod, podUid, key, role, partition, phase,
                     successor, reason, held, attempts, admittedUid, restored, stuck,
-                    stuckMs, startedMs, phaseMs, releasedMs, unservedMs}; unservedMs is
+                    stuckMs, startedMs, phaseMs, releasedMs, unservedMs, unschedMs, volume, reseed, alt};
+                    `volume` is keep or reseed (the operator's plan at the start, or after a switch);
+                    `alt` is the reseed a keep move falls back to when its recreated pod stays Unschedulable;
+                    `reseed` (reseed moves) records the steps S0..S6: {phase, gen, claim,
+                    claimUid, pv, pvUid, origPolicy, copies, newClaimUid, newPv, switched}; unservedMs is
                     how long the move waited in unserved before its release; phase is pending, handingOver,
-                    proxied, unserved, released, deleted, resyncing, done or cancelled.
+                    proxied, unserved, released, deleted, resyncing, reseeding, done or cancelled.
                     `stuck` = past the phase deadline (nodeReplacement.unservedTimeoutSeconds
                     / resyncTimeoutSeconds): no longer the running move, never released.
                     `blocked[]` lists the pods that cannot be moved now (fewer real
-                    copies than nodeReplacement.minCopies, no successor) with the
+                    copies than nodeReplacement.minCopies, no successor, no node that can take the pod's
+                    data: nothing is changed for them) with the
                     reason. Written only by the operator and the node guard (its
                     `admitted` record), always as a compare-and-swap on this value;
                     read back on start, so a move survives an operator restart.

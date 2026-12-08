@@ -57,12 +57,18 @@ EOF
 cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# A failing systemctl does not fail the install (the package is in place
+# either way), but it is reported on stderr with what is left to do by hand.
+warn() {
+	echo "flare-standby: warning: $*" >&2
+}
 if [ "$1" = configure ]; then
 	if ! getent passwd flare-standby >/dev/null; then
 		adduser --system --group --home /var/lib/flare-standby --no-create-home flare-standby >/dev/null
 	fi
 	if [ -d /run/systemd/system ]; then
-		systemctl daemon-reload >/dev/null || true
+		systemctl daemon-reload >/dev/null \
+			|| warn "systemctl daemon-reload failed (exit $?); run it by hand before starting a unit"
 		# Upgrade ($2 = the version replaced): the running followers still
 		# execute the replaced binary. Restart every active unit of this
 		# package (the plain unit and each template instance) so that it
@@ -71,7 +77,8 @@ if [ "$1" = configure ]; then
 		if [ -n "${2:-}" ]; then
 			for u in $(systemctl list-units --type=service --state=active --plain --no-legend \
 					'flare-standby.service' 'flare-standby@*.service' | awk '{print $1}'); do
-				systemctl try-restart "$u" || true
+				systemctl try-restart "$u" \
+					|| warn "systemctl try-restart $u failed (exit $?); it may still run the replaced binary: restart it by hand"
 			done
 		fi
 	fi
@@ -82,6 +89,9 @@ EOF
 cat > "$root/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+warn() {
+	echo "flare-standby: warning: $*" >&2
+}
 # Removal stops every unit of this package (the plain unit and each template
 # instance). An upgrade does not stop them here: postinst restarts the active
 # ones once the new binary is in place, so a follower is down only for the
@@ -89,7 +99,8 @@ set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
 	for u in $(systemctl list-units --type=service --all --plain --no-legend \
 			'flare-standby.service' 'flare-standby@*.service' | awk '{print $1}'); do
-		systemctl stop "$u" || true
+		systemctl stop "$u" \
+			|| warn "systemctl stop $u failed (exit $?); its flared may still be running: stop it by hand"
 	done
 fi
 exit 0
@@ -99,7 +110,8 @@ cat > "$root/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
 if [ -d /run/systemd/system ]; then
-	systemctl daemon-reload >/dev/null || true
+	systemctl daemon-reload >/dev/null \
+		|| echo "flare-standby: warning: systemctl daemon-reload failed (exit $?); run it by hand" >&2
 fi
 # The data under /var/lib/flare-standby and the configuration are kept,
 # also on purge: a standby's copy is the point of having one.

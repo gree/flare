@@ -26,6 +26,7 @@
 #ifndef	WAL_STANDBY_POLICY_H
 #define	WAL_STANDBY_POLICY_H
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -419,14 +420,16 @@ inline chain_follower chain_follower_of(const local_view& l, chain_follower::cur
  *	today).
  *	  reseed                   -> reseed (the chain ends)
  *	  wait                     -> retry, bounded by `wait_limit` identity reads
- *	                              in a row (`wait_count` includes this one), then reseed
+ *	                              in a row (`wait_count` includes this one), then reseed;
+ *	                              same_epoch_other_copy also for `wait_window_s` seconds
  *	  continue_same            -> the identity reads as unchanged although the
  *	                              source said otherwise: not provable, retry, bounded
  *	  continue_successor       -> act_continue: the caller switches the copy to the
  *	                              successor's chain (one batch) and follows from S
  */
 inline verdict judge_identity(const local_view& l, const chain_master_view& m,
-		evidence_source& src, unsigned wait_count, unsigned wait_limit) {
+		evidence_source& src, unsigned wait_count, unsigned wait_limit,
+		unsigned waited_s = UINT_MAX, unsigned wait_window_s = 0) {
 	chain_evidence ev;
 	chain_next_batch nb;
 	const chain_follower f = chain_follower_of(l, chain_follower::cursor_ok);
@@ -440,7 +443,10 @@ inline verdict judge_identity(const local_view& l, const chain_master_view& m,
 	case chain_reseed:
 		return verdict(act_reseed, name);
 	case chain_wait:
-		if (wait_count >= wait_limit) {
+		// a successor of a planned handover reads as "same epoch, other copy" until it commits the continuation, and
+		// the handover (the old master's drain) takes far longer than `wait_limit` backed-off reads: this wait is
+		// bounded by time as well (`waited_s` since the first read of this wait, against `wait_window_s`)
+		if (wait_count >= wait_limit && !(r.reason == reason_same_epoch_other_copy && waited_s < wait_window_s)) {
 			return verdict(act_reseed, "wait_limit:" + name);
 		}
 		return verdict(act_retry, name);
@@ -818,6 +824,7 @@ struct config {
 	int			read_timeout_ms;
 	int			reseed_min_interval_s;	// at least this long between two snapshots of one partition
 	unsigned	unprovable_limit;		// unprovable replies / unreadable identities in a row before a re-seed
+	unsigned	identity_wait_s;		// a successor read at the same epoch under another copy (a planned handover that has not committed yet) is waited for this long
 	int			snapshot_bwlimit_kbps;	// 0 = the source's default
 	int			status_interval_s;
 	bool		sync_writes;			// fsync the database's WAL on every applied group
@@ -834,7 +841,7 @@ struct config {
 	std::string	metrics_dir;			// optional: flare_standby_p<N>.prom is written here too (a textfile collector's directory)
 	config(): max_batches(1000), max_response_bytes(4ULL << 20), poll_interval_ms(200),
 		retry_initial_ms(1000), retry_max_ms(30000), connect_timeout_ms(3000), read_timeout_ms(30000),
-		reseed_min_interval_s(60), unprovable_limit(3), snapshot_bwlimit_kbps(0), status_interval_s(10),
+		reseed_min_interval_s(60), unprovable_limit(3), identity_wait_s(180), snapshot_bwlimit_kbps(0), status_interval_s(10),
 		sync_writes(true), block_cache_mb(256), write_buffer_mb(64),
 		dial(false), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000), retire_drain_timeout_ms(30000) {}
 };
@@ -950,6 +957,7 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 		else if (k == "read_timeout_ms") c.read_timeout_ms = static_cast<int>(n);
 		else if (k == "reseed_min_interval_s") c.reseed_min_interval_s = static_cast<int>(n);
 		else if (k == "unprovable_limit") c.unprovable_limit = static_cast<unsigned>(n);
+		else if (k == "identity_wait_s") c.identity_wait_s = static_cast<unsigned>(n);
 		else if (k == "snapshot_bwlimit_kbps") c.snapshot_bwlimit_kbps = static_cast<int>(n);
 		else if (k == "status_interval_s") c.status_interval_s = static_cast<int>(n);
 		else if (k == "commit_lock_timeout_ms") c.commit_lock_timeout_ms = static_cast<int>(n);

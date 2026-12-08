@@ -20,6 +20,7 @@ connect_timeout_ms = 3000
 read_timeout_ms = 30000
 reseed_min_interval_s = 60
 unprovable_limit = 3
+identity_wait_s = 180
 snapshot_bwlimit_kbps = 0
 status_interval_s = 10
 sync_writes = true

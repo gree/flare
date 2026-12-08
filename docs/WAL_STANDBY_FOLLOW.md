@@ -37,6 +37,7 @@ retry_max_ms = 30000
 connect_timeout_ms = 3000
 read_timeout_ms = 30000
 reseed_min_interval_s = 60    # 同じ partition の snapshot の最小間隔
+identity_wait_s = 180         # 継続 commit 前の後継（同じ epoch・別のコピー）を待つ秒数の下限（計画切替の drain は数十秒かかる。超えたら取り直し）
 unprovable_limit = 3          # 証明できない応答が続く回数の上限（超えたら取り直し）
 snapshot_bwlimit_kbps = 0     # 0 = source の既定
 status_interval_s = 10
@@ -100,7 +101,7 @@ follower は 1 回の slice ごとと、起動時・各ループの先頭で判�
 
 「batch の連続」は follower の呼ぶ `op_repl_sync_wal` の strict mode が見る（`wal_standby::check_batch_sequence`）。最初の batch は cursor+1 を含む batch（cursor 以下から始まってよい。共通の apply 規則が適用済みの分を飛ばす）で、cursor+1 より先から始まれば gap、cursor 以下で終われば duplicate。次からは直前の batch の終わりのすぐ次から始まらなければならない。strict は follower だけが付ける（クラスタ内の follower の挙動は変えていない: `test_not_strict_keeps_the_in_cluster_behaviour`）。
 
-**identity が変わったとき**は `stats` で source の識別（epoch・incarnation・master_id・epoch の reason）を読み直す。epoch が変わっていて reason が `continued` のときだけ、non-applying の probe `repl_continuation <自分の epoch>` で継続の記録（後継が継続 commit と同じ batch に書いたもの）を読み、F1 の `decide_chain`（`chain_continuation.h`）に渡す（`wal_standby::evidence_source`、実装は `probe_evidence_source`）。reason が `continued` でなければ probe はせず取り直し（`not_continued`）。probe を知らない旧 flared・記録なし・読めない記録は `no_evidence`。識別を読めないときは `unobservable` で `unprovable_limit` 回まで待ち、超えたら取り直し。epoch が同じで incarnation か master_id が違うとき（継続 commit 前の後継に繋いだとき、またはコピーが入れ替わったとき）も `same_epoch_other_copy` で同じ回数まで待ち（何も当てない）、超えたら取り直し。継続してよいのは、記録が完全で、follower の cursor が旧 master の最終 LSN にちょうど一致し、後継が追いついた印（caught_up）があり、S より上の最初の batch が S+1 から始まるときだけ（決定表と故障ごとの扱いは `docs/design-wal-standby-chain.md` §3・§8）。継続するときは 1 つの synced batch（epoch・master_id・cursor := S・follower 側の記録）で切り替え、続けて `STANDBY_STATE` を書き直す。途中で落ちても、DB の記録で証明できるときだけ state を追いつかせ、そうでなければ取り直し。`STANDBY_STATUS` の `continued_count` が増え、`snapshots` は増えない。
+**identity が変わったとき**は `stats` で source の識別（epoch・incarnation・master_id・epoch の reason）を読み直す。epoch が変わっていて reason が `continued` のときだけ、non-applying の probe `repl_continuation <自分の epoch>` で継続の記録（後継が継続 commit と同じ batch に書いたもの）を読み、F1 の `decide_chain`（`chain_continuation.h`）に渡す（`wal_standby::evidence_source`、実装は `probe_evidence_source`）。reason が `continued` でなければ probe はせず取り直し（`not_continued`）。probe を知らない旧 flared・記録なし・読めない記録は `no_evidence`。識別を読めないときは `unobservable` で `unprovable_limit` 回まで待ち、超えたら取り直し。epoch が同じで incarnation か master_id が違うとき（継続 commit 前の後継に繋いだとき、またはコピーが入れ替わったとき）も `same_epoch_other_copy` で待ち（何も当てない）、`unprovable_limit` 回に加えて `identity_wait_s` 秒（既定 180。計画切替では旧 master の drain が終わって後継が継続 commit するまで数十秒かかる）を超えたら取り直し。継続してよいのは、記録が完全で、follower の cursor が旧 master の最終 LSN にちょうど一致し、後継が追いついた印（caught_up）があり、S より上の最初の batch が S+1 から始まるときだけ（決定表と故障ごとの扱いは `docs/design-wal-standby-chain.md` §3・§8）。継続するときは 1 つの synced batch（epoch・master_id・cursor := S・follower 側の記録）で切り替え、続けて `STANDBY_STATE` を書き直す。途中で落ちても、DB の記録で証明できるときだけ state を追いつかせ、そうでなければ取り直し。`STANDBY_STATUS` の `continued_count` が増え、`snapshots` は増えない。
 
 表の「取り直し」は**自動では行わない**。`reseed_min_interval_s` はユーザーの初期化や初回 seed の再試行の間隔（snapshot の連打で master を傷めない）。
 

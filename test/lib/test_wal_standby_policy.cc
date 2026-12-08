@@ -331,6 +331,21 @@ namespace test_wal_standby_policy {
 		expect(act_reseed, "wait_limit:same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC1", "M9"), none, 3, 3));
 	}
 
+	void test_identity_same_epoch_other_copy_waits_for_the_handover_window() {
+		no_evidence_source none;
+		// a planned handover's successor reads at the old epoch under its own copy until it commits (the old master's
+		// drain takes tens of seconds): the count limit alone does not end the wait, the time window does
+		expect(act_retry, "same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC9", "M1"), none, 3, 3, 4, 180));
+		expect(act_retry, "same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC1", "M9"), none, 9, 3, 179, 180));
+		// a copy that really was replaced keeps reading so: still a re-seed (a hold), after the window
+		expect(act_reseed, "wait_limit:same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC9", "M1"), none, 9, 3, 180, 180));
+		// the count limit is still a floor
+		expect(act_retry, "same_epoch_other_copy", judge_identity(proven(), view("E1", "SRC9", "M1"), none, 2, 3, 500, 180));
+		// the window is for this case only
+		expect(act_reseed, "wait_limit:unobservable", judge_identity(proven(), chain_master_view(), none, 3, 3, 4, 180));
+		expect(act_reseed, "wait_limit:identity_unchanged_after_mismatch", judge_identity(proven(), view("E1", "SRC1", "M1"), none, 3, 3, 4, 180));
+	}
+
 	void test_identity_that_reads_the_same_is_not_provable() {
 		no_evidence_source none;
 		// the source said "another history" but now reads as the one followed: ask again, bounded

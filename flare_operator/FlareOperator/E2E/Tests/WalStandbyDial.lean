@@ -818,17 +818,24 @@ private def t8 : IO TestResult := do
     discard <| sx "rm -f /data/conf.extra"
     return .fail "the commit held inside the lock did not finish"
   let after2 ← standbyLines
-  let seededIdx := (findFrom after2 "(reverse dial): " base2).getD 0
-  let seededIdx := (after2.enum.find? fun (i, l) => i ≥ base2 && containsSubstr l "SEEDED from").map (·.1) |>.getD seededIdx
+  -- the commit's work under the lock ends with "restore completed" (the swap, logged inside the critical section); the
+  -- SEEDED line is written after the lock is released, so a hello that was waiting for the lock is adopted (and logged)
+  -- between the two, in either order with SEEDED. The adoption must come after the swap, never before it.
+  let restoreIdx := (after2.enum.find? fun (i, l) => i ≥ base2 && containsSubstr l "restore completed").map (·.1)
   let adoptIdx := (after2.enum.find? fun (i, l) => i ≥ base2 && containsSubstr l "reverse dial: partition 0 adopted from").map (·.1)
   discard <| sx "rm -f /data/conf.extra"
-  match adoptIdx with
-  | some a => if a < seededIdx then return .fail "a new hello was adopted before the held commit finished"
-  | none => pure ()
+  let early : Option String := match adoptIdx, restoreIdx with
+    | some a, some r => if a < r then some "a new hello was adopted before the held commit finished" else none
+    | some _, none => some "a new hello was adopted but the held commit never completed its swap"
+    | none, _ => none
+  -- the recovery below runs even when the order was wrong: a held standby must not cascade into the next tests
   discard <| waitClusterSettled cfg
   -- the copy just committed was of the master that was killed: the new master has a new epoch, so the standby holds it
-  if !(← resetIfHeld 0 "t8-in-lock-commit" 120) then return .fail "the reset of partition 0 failed"
-  if !(← waitFollowing "the standby following" 480) then
+  let resetOk ← resetIfHeld 0 "t8-in-lock-commit" 120
+  let following ← if resetOk then waitFollowing "the standby following" 480 else pure false
+  if let some why := early then return .fail why
+  if !resetOk then return .fail "the reset of partition 0 failed"
+  if !following then
     return .fail s!"the standby is not following after the in-lock commit (status {(← status 0).getD "none"})"
   verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
 

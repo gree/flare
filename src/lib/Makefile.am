@@ -77,6 +77,7 @@ libflare_la_SOURCES = \
 	op_history.h op_history.cc \
 	op_repl_continuation.h op_repl_continuation.cc \
 	op_repl_snapshot_request.h op_repl_snapshot_request.cc \
+	op_repl_retired_ack.h op_repl_retired_ack.cc \
 	op_node_add.h op_node_add.cc \
 	op_node_remove.h op_node_remove.cc \
 	op_node_role.h op_node_role.cc \

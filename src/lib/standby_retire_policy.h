@@ -186,6 +186,9 @@ private:
 // }}}
 
 // {{{ the retiring master (R1, R2, R3)
+/** a pin base / a pinned-WAL reading that is not known (yet): the first reading becomes the base, an unknown one is not judged */
+inline uint64_t pin_bytes_unknown() { return ~static_cast<uint64_t>(0); }
+
 /** What a retiring is bound to (R3): the handover and the map that demoted this node, and the history it served. */
 struct retire_binding {
 	std::string	hid;			// the handover the demotion belongs to ("" = this node was told none)
@@ -271,6 +274,13 @@ public:
 		}
 		if (now_ms >= this->_started_ms + static_cast<uint64_t>(this->_limits.drain_ms > 0 ? this->_limits.drain_ms : 0)) {
 			return this->ended(retire_deadline);
+		}
+		if (pin_bytes_now == pin_bytes_unknown()) {
+			return retire_none;			// the WAL could not be measured now: the deadline still holds
+		}
+		if (this->_pin_base == pin_bytes_unknown()) {
+			this->_pin_base = pin_bytes_now;		// the base is the first reading (taking it in the demotion's critical section is avoided)
+			return retire_none;
 		}
 		if (this->_limits.pin_bytes > 0 && pin_bytes_now > this->_pin_base && pin_bytes_now - this->_pin_base > this->_limits.pin_bytes) {
 			return this->ended(retire_pin_limit);

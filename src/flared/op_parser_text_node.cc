@@ -43,6 +43,7 @@
 #include "op_history.h"
 #include "op_repl_continuation.h"
 #include "op_repl_snapshot_request.h"
+#include "op_repl_retired_ack.h"
 
 namespace gree {
 namespace flare {
@@ -143,6 +144,9 @@ op* op_parser_text_node::_determine_op(const char* first, const char* buf, int& 
 	} else if (strcmp(first, "repl_snapshot_request") == 0) {
 		// only the reverse dial's control connection installs a handler; anywhere else it is refused
 		r = new op_repl_snapshot_request(this->_connection);
+	} else if (strcmp(first, "repl_retired_ack") == 0) {
+		// only a retiring master's dial control connection installs a handler; anywhere else it is refused
+		r = new op_repl_retired_ack(this->_connection);
 	} else if (strcmp(first, "repl_snapshot") == 0) {
 		r = new op_repl_snapshot(this->_connection, singleton<flared>::instance().get_storage());
 	} else if (strcmp(first, "repl_snapshot_push") == 0) {

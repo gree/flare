@@ -458,6 +458,15 @@ public:
 		this->_unlock();
 		return a;
 	}
+	/** is an attempt in flight? A commit that holds the lock for longer than `timeout_ms` answers true (a snapshot is being committed) */
+	bool attempt_in_flight(int timeout_ms) {
+		if (!this->_lock(timeout_ms)) {
+			return true;
+		}
+		const bool r = !this->_attempt.empty();
+		this->_unlock();
+		return r;
+	}
 	bool attempt_is(uint64_t gen, const std::string& attempt_id) {
 		this->_lock(-1);
 		const bool r = this->_gen == gen && !attempt_id.empty() && this->_attempt == attempt_id;

@@ -1236,6 +1236,26 @@ empty or partial copy: nothing is lost by resetting it. A directory that is
 meant to start from nothing (a new standby host) has to be empty INCLUDING
 `STANDBY_LATCH`: with no latch and an empty copy the first seed is automatic.
 
+**Planned switches are not supposed to hold the standby.** A demoted master
+keeps its connection to the standby and hands over the rest of its WAL (the
+tail drain, docs/WAL_STANDBY_FOLLOW.md §7.2), so a node replacement, a pod
+roll or a cordon move continues the chain (`continued_count` +1, `retire_drained`
++1 in `STANDBY_STATUS`, `hold=0`). When the tail is not handed over the master
+exports `flare_node_external_follower_retire_limit_exceeded_total` (alert
+`FlareExternalFollowerRetireLimit`, critical) and the standby holds with the
+reason of the receipt (`behind_old_last` and the like): read the old master's
+log (`retiring ended without the standby's ack (<reason>)`: `deadline` the
+standby read too slowly or not at all, `pin_bytes` the WAL kept grew past
+`external-follower-retire-pin-bytes`, `lsn_gap` the standby was farther than
+`external-follower-retire-max-lsn` from the master, `conn_error` the standby or
+the route died, `other` the pod was deleted or the process stopped first) and
+fix that (the standby host, the route, `allow_from`) before the next switch.
+Then decide as above. The switch itself is never delayed by the standby: the
+retiring ends by itself within `external-follower-retire-drain-ms` (30 s) and the
+pod's preStop does not wait for it. The standby keeps a new master's hello
+waiting for the tail for at most `retire_drain_timeout_ms` (30 s); a slow standby
+therefore delays only its own continuation.
+
 Other standby alerts (examples in docs/WAL_STANDBY_FOLLOW.md §8.2):
 `FlareStandbySourceGone` / `FlareStandbyRpoBudgetExceeded` (no contact or no
 progress for longer than the RPO budget: the master is unreachable, the route or

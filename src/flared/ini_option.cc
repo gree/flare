@@ -141,6 +141,9 @@ ini_option::ini_option():
 		_external_follower_dial(""),
 		_external_follower_dial_interval_ms(5000),
 		_external_follower_cluster_id(""),
+		_external_follower_retire_drain_ms(30000),
+		_external_follower_retire_pin_bytes(256ULL * 1024 * 1024),
+		_external_follower_retire_max_lsn(2000000),
 		_flush_all_enabled(default_flush_all_enabled),
 		_repl_identity_forward(default_repl_identity_forward),
 		_wal_follow_enabled(default_wal_follow_enabled),
@@ -580,6 +583,19 @@ int ini_option::load() {
 				return -1;
 			}
 		}
+		if (opt_var_map.count("external-follower-retire-drain-ms")) {
+			this->_external_follower_retire_drain_ms = opt_var_map["external-follower-retire-drain-ms"].as<int>();
+		}
+		if (opt_var_map.count("external-follower-retire-pin-bytes")) {
+			this->_external_follower_retire_pin_bytes = opt_var_map["external-follower-retire-pin-bytes"].as<uint64_t>();
+		}
+		if (opt_var_map.count("external-follower-retire-max-lsn")) {
+			this->_external_follower_retire_max_lsn = opt_var_map["external-follower-retire-max-lsn"].as<uint64_t>();
+		}
+		if (this->_external_follower_retire_drain_ms < 1000 || this->_external_follower_retire_drain_ms > 600000) {
+			cout << "external-follower-retire-drain-ms must be between 1000 and 600000" << endl;
+			return -1;
+		}
 
 		if (opt_var_map.count("repl-identity-forward")) {
 			this->_repl_identity_forward = opt_var_map["repl-identity-forward"].as<bool>();
@@ -814,6 +830,25 @@ int ini_option::reload() {
 				this->_external_follower_dial_interval_ms = interval;
 				this->_external_follower_cluster_id = cid;
 			}
+		}
+		if (opt_var_map.count("external-follower-retire-drain-ms")) {
+			const int ms = opt_var_map["external-follower-retire-drain-ms"].as<int>();
+			if (ms < 1000 || ms > 600000) {
+				log_err("  external-follower-retire-drain-ms must be between 1000 and 600000: keeping %d", this->_external_follower_retire_drain_ms);
+			} else {
+				if (ms != this->_external_follower_retire_drain_ms) {
+					log_notice("  external_follower_retire_drain_ms: %d -> %d", this->_external_follower_retire_drain_ms, ms);
+				}
+				this->_external_follower_retire_drain_ms = ms;
+			}
+		}
+		if (opt_var_map.count("external-follower-retire-pin-bytes")) {
+			log_notice("  external_follower_retire_pin_bytes: %llu -> %llu", (unsigned long long)this->_external_follower_retire_pin_bytes, (unsigned long long)opt_var_map["external-follower-retire-pin-bytes"].as<uint64_t>());
+			this->_external_follower_retire_pin_bytes = opt_var_map["external-follower-retire-pin-bytes"].as<uint64_t>();
+		}
+		if (opt_var_map.count("external-follower-retire-max-lsn")) {
+			log_notice("  external_follower_retire_max_lsn: %llu -> %llu", (unsigned long long)this->_external_follower_retire_max_lsn, (unsigned long long)opt_var_map["external-follower-retire-max-lsn"].as<uint64_t>());
+			this->_external_follower_retire_max_lsn = opt_var_map["external-follower-retire-max-lsn"].as<uint64_t>();
 		}
 
 		if (opt_var_map.count("repl-identity-forward")) {
@@ -1181,6 +1216,9 @@ int ini_option::_setup_config_option(program_options::options_description& optio
 		("external-follower-dial",	program_options::value<string>(),	"reverse dial: comma-separated host:port of external standbys that THIS node connects to while it is a partition master; the standby then pulls over that connection (every host must also be in external-follower-peers; default empty = none, dynamic)")
 		("external-follower-dial-interval-ms",	program_options::value<int>(),	"base wait before dialing a standby again after its connection ended; failed dials back off by doubling up to 60 s (default 5000, dynamic)")
 		("external-follower-cluster-id",	program_options::value<string>(),	"the cluster id (FlareCluster UID) this node names in its reverse-dial hello; a standby refuses another cluster's master (default empty = no dial, dynamic)")
+		("external-follower-retire-drain-ms",	program_options::value<int>(),	"tail drain: how long a demoted master keeps its dial connection to hand the standby the rest of its WAL up to its last position, then closes it (1000..600000, default 30000, dynamic)")
+		("external-follower-retire-pin-bytes",	program_options::value<uint64_t>(),	"tail drain: the most WAL the retiring pin may keep beyond what was there when it began; past it the tail is not handed over (default 268435456, 0 = no limit, dynamic)")
+		("external-follower-retire-max-lsn",	program_options::value<uint64_t>(),	"tail drain: a standby more than this many sequences short of the master's last position at the demotion gets no tail (default 2000000, 0 = no limit, dynamic)")
 		("flush-all-enabled",					program_options::value<bool>(),		"administrative gate for the flush_all op; false refuses it with SERVER_ERROR (default true, dynamic)")
 		("repl-identity-forward",			program_options::value<bool>(),		"carry the source's replication identity on forwarded writes so the destination orders them against the WAL stream (SAF-10b); enable only when every node understands it (default false, dynamic)")
 		("repl-follow-enabled",				program_options::value<bool>(),		"run a continuous WAL follower on an active RocksDB slave so a blip is recovered from the applied position without a rebuild (SAF-10c); requires repl-identity-forward cluster-wide (default false, dynamic)")

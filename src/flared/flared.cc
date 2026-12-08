@@ -148,6 +148,9 @@ static void apply_external_follower_options() {
 		}
 		ds.interval_ms = ini_option_object().get_external_follower_dial_interval_ms();
 		ds.cluster_id = ini_option_object().get_external_follower_cluster_id();
+		ds.retire.drain_ms = ini_option_object().get_external_follower_retire_drain_ms();
+		ds.retire.pin_bytes = ini_option_object().get_external_follower_retire_pin_bytes();
+		ds.retire.max_lsn = ini_option_object().get_external_follower_retire_max_lsn();
 	} else {
 		// never reached through ini_option (it validates); no dial rather than a wrong one
 		log_err("%s: no reverse dial", derr.c_str());

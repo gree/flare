@@ -29,9 +29,11 @@
       (status mode=dial, connected_from = the master, dial_connected 1 on the master).
   T1  (design §10 item 1) both partitions seed (seed_count 1) and follow under a 40 s write load:
       per partition the standby's copy equals the master's, every ACKed write is on the standby.
-  T2  (item 2) a planned handover with the standby caught up continues the chain: no snapshot,
-      continued_count +1, no fail-closed, copies equal. (Run with no load: under load the old
-      master's tail is not reachable once its dial closes, and a re-seed would be the right answer.)
+  T2  (item 2, tail drain) a planned handover UNDER WRITE LOAD with the standby following continues the
+      chain: the demoted master does not close its connection, it retires (fixes S, hands over the tail,
+      TAIL_END, the standby's repl_retired_ack), the new master's hello is held until then: no snapshot
+      (seed_count unchanged), continued_count +1, retire_drained +1, no fail-closed, no HOLD, copies equal,
+      0 ACKed writes missing.
   T3  (item 3) the partition-0 master pod is force-deleted under load: the new master dials, the
       standby catches up (a re-seed is accepted: a restarted master has a new epoch and leaves no
       continuation evidence), copies equal, 0 ACKed writes missing, dial_connected 1 again.
@@ -43,9 +45,12 @@
       switch happens: after the new master's hello is adopted, a late snapshot connection of the old
       history (forged from the debug pod with the old identity) is refused at acceptance, and the
       standby ends equal to the NEW master.
-  T7  (item 5c) a switch while a (throttled) snapshot is being received: the receive is aborted, the
-      durable seed_count does not change, nothing is committed; the standby then re-seeds on the new
-      session and is equal.
+  T7  (item 5c) a switch while a (throttled) snapshot of the USER'S RESET is being received: the receive is
+      aborted by the master's loss and nothing is committed from it (no SEEDED line between the abort and
+      the new session's adoption). The user's request stays until a new copy is proven (STANDBY-RESEED-POLICY:
+      a seed that is interrupted inside the process is tried again), so the standby takes ONE new snapshot
+      from the new master: seed_count seed0+1 exactly (not +2), reset_count +1, no hold, equal. (A seed that
+      is interrupted and then restarted WITHOUT a pending user request holds: wal-standby-hold H1.)
   T8  (item 5e) the commit barrier: (a) held before the critical section while a new hello is adopted:
       the commit is dropped by the token check, the live copy's cursor does not move; (b) held inside
       it: the new hello waits, the commit finishes first (SEEDED before the next adoption); copies
@@ -554,22 +559,45 @@ private def t1 : IO TestResult := do
     return .pass
 
 private def t2 : IO TestResult := do
-  let c := ctx "t2-planned-handover"
+  let c := ctx "t2-planned-handover-under-load"
   if !(← waitFollowing "the standby following" 120) then return .fail "the standby is not following"
   if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
   let seed0 ← seedCount 0
   let cont0 := (← statusNat 0 "continued_count").getD 0
+  let drained0 := (← statusNat 0 "retire_drained").getD 0
   let fc0 ← failclosedLogged
+  let holds0 ← logCount "HOLD_COPY ("
   let some (m0, _) ← master 0 | return .fail (notSetUp "no master of partition 0")
-  if !(← plannedSwitch c 0 m0) then return .fail (notSetUp s!"the master did not move away from {m0}")
+  match ← c.ensureLoadWriter with
+  | .error e => return .fail (notSetUp e)
+  | .ok _ => pure ()
+  -- the handover happens WHILE the master takes writes: the standby is behind by the writes of the last poll, the
+  -- old master's tail is what makes the chain continue without a snapshot
+  if !(← c.startLoad "t2" extHost 2 40) then return .fail (notSetUp "the write load did not start")
+  IO.sleep 10000
+  let moved ← plannedSwitch c 0 m0
   let continued ← waitForCondition "the standby continued on the new master" 300 do
     return (← following 0) && (← statusNat 0 "continued_count").getD 0 > cont0
+  IO.sleep 10000
+  let some res ← c.stopLoad "t2" 2 | return .fail (unobservable "the load's log could not be read")
+  if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
+  let acked := ackedOf res
+  c.event s!"{loadStats res |>.summary "t2"}"
+  if acked.length < 300 then return .fail (notSetUp s!"only {acked.length} ACKed writes")
   if !continued then
-    return .fail s!"the standby did not continue after the planned handover (seed_count {seed0} -> {← seedCount 0}, status {(← status 0).getD "none"})"
+    return .fail s!"the standby did not continue after the planned handover under load (seed_count {seed0} -> {← seedCount 0}, hold {(← statusField 0 "hold").getD "-"} {(← statusField 0 "hold_reason").getD "-"}, status {(← status 0).getD "none"})"
   if (← seedCount 0) != seed0 then
-    return .fail s!"a planned handover re-seeded: seed_count {seed0} -> {← seedCount 0} (reason {(← statusField 0 "failclosed_reason").getD "-"})"
+    return .fail s!"a planned handover under load re-seeded: seed_count {seed0} -> {← seedCount 0} (reason {(← statusField 0 "failclosed_reason").getD "-"})"
+  if (← heldNow 0) || (← logCount "HOLD_COPY (") != holds0 then
+    return .fail s!"a planned handover under load held the copy ({(← statusField 0 "hold_reason").getD "-"}): the old master's tail was not handed over"
   if (← failclosedLogged) != fc0 then return .fail "the standby failed closed during a planned handover"
-  verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
+  if (← statusNat 0 "continued_count").getD 0 != cont0 + 1 then
+    return .fail s!"the chain was continued {(← statusNat 0 "continued_count").getD 0 - cont0} time(s), expected once"
+  if (← statusNat 0 "retire_drained").getD 0 != drained0 + 1 then
+    return .fail s!"the old master's tail was not read to its end and acknowledged exactly once (retire_drained {drained0} -> {(← statusNat 0 "retire_drained").getD 0}; retire_holds {(← statusNat 0 "retire_holds").getD 0}, retire_hold_timeouts {(← statusNat 0 "retire_hold_timeouts").getD 0})"
+  if (← statusNat 0 "retire_hold_timeouts").getD 0 != 0 then
+    return .fail "the new master's hello was adopted by the hold's time limit, not after the old tail"
+  verifyEqual c acked >>= fun | some why => return .fail why | none => return .pass
 
 private def t3 : IO TestResult := do
   let c := ctx "t3-master-pod-deleted"
@@ -679,15 +707,22 @@ private def t7 : IO TestResult := do
   let c := ctx "t7-switch-while-receiving"
   if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
   if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
-  let seed0 ← seedCount 0
-  let recv0 ← logCount "snapshot bootstrap: receiving"
+  -- the throttle is read at start: restart the follower with it before the user's reset
   discard <| sx "printf 'snapshot_bwlimit_kbps = 16\\n' > /data/conf.extra"
+  discard <| restartStandby
+  if !(← waitFollowing "the standby following with the throttle" 300) then
+    discard <| sx "rm -f /data/conf.extra"
+    return .fail "the standby did not follow after the restart with the throttle"
+  let seed0 ← seedCount 0
+  let reset0 := (← statusNat 0 "reset_count").getD 0
+  let recv0 ← logCount "snapshot bootstrap: receiving"
   discard <| forceReseed [0]
   if !(← waitLogGrows "snapshot bootstrap: receiving" recv0 180) then
     discard <| sx "rm -f /data/conf.extra"
     return .fail (notSetUp "the standby never started receiving a snapshot")
   let failed0 ← logCount "snapshot bootstrap failed mid-stream"
   let seeded0 ← logCount "SEEDED from"
+  let base ← standbyLines
   if !(← bounceMaster 0) then
     discard <| sx "rm -f /data/conf.extra"
     return .fail (notSetUp "the master pod was not replaced")
@@ -695,18 +730,27 @@ private def t7 : IO TestResult := do
   if !aborted then
     discard <| sx "rm -f /data/conf.extra"
     return .fail "the receive was not aborted by the switch"
-  if (← seedCount 0) != seed0 then
-    discard <| sx "rm -f /data/conf.extra"
-    return .fail s!"the aborted receive changed the durable seed_count ({seed0} -> {← seedCount 0})"
-  if (← logCount "SEEDED from") != seeded0 then
-    discard <| sx "rm -f /data/conf.extra"
-    return .fail "a snapshot was committed from the aborted receive"
-  -- lift the throttle, the standby re-seeds on the new session
+  -- the user's request is still there: the standby takes ONE new snapshot, from the new master (the retry of a seed
+  -- inside the process); lift the throttle so that it can finish
   discard <| sx "rm -f /data/conf.extra"
   discard <| restartStandby
-  if !(← waitFollowing "the standby following the new session" 480) then
+  if !(← waitFollowing "the standby following the new session" 600) then
     return .fail s!"the standby did not re-seed (status {(← status 0).getD "none"})"
-  if (← seedCount 0) <= seed0 then return .fail "no new seed was recorded"
+  -- nothing was committed from the aborted receive: between the abort and the first adoption of the NEW master there is no SEEDED
+  let after ← standbyLines
+  let abortIdx := (findFrom after "snapshot bootstrap failed mid-stream" base.length).getD base.length
+  let adoptIdx := (findFrom after "reverse dial: partition 0 adopted from" abortIdx).getD after.length
+  let early := after.enum.filter fun (i, l) => i > abortIdx && i < adoptIdx && containsSubstr l "SEEDED from"
+  if !early.isEmpty then return .fail "a snapshot was committed from the aborted receive"
+  if (← logCount "SEEDED from") != seeded0 + 1 then
+    return .fail s!"expected exactly one new snapshot (the user's reset, on the new master), the log has {(← logCount "SEEDED from") - seeded0}"
+  if (← seedCount 0) != seed0 + 1 then
+    return .fail s!"seed_count {seed0} -> {← seedCount 0}: expected exactly one new seed (the user's reset completing on the new master)"
+  if (← heldNow 0) then
+    return .fail s!"the standby is held ({(← statusField 0 "hold_reason").getD "-"}) although the user's request is what took the new snapshot"
+  if (← statusNat 0 "reset_count").getD 0 != reset0 + 1 then
+    return .fail s!"reset_count {reset0} -> {(← statusNat 0 "reset_count").getD 0}: the user's reset did not finish exactly once"
+  c.event s!"the aborted receive committed nothing; the user's reset completed on the new master (seed_count {seed0} -> {← seedCount 0})"
   verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
 
 private def t8 : IO TestResult := do
@@ -960,12 +1004,12 @@ def suite : TestSuite := {
   tests := [
     { name := "T0: the CR's dial lines reach extra.conf and the masters of both partitions dial the standby, which has no cluster DNS (mode=dial, connected_from, dial_connected 1)", run := watched true t0 },
     { name := "T1: both partitions seed over the dial and follow under write load: every ACKed write is on the standby and each copy equals its master's", run := watched false t1 },
-    { name := "T2: a planned handover continues the chain over the dial without a snapshot (continued_count +1, no fail-closed), the copies are equal", run := watched false t2 },
+    { name := "T2: a planned handover under write load continues the chain over the dial without a snapshot: the old master hands over its tail (retire_drained +1), continued_count +1, no hold, no ACKed write missing, the copies are equal", run := watched false t2 },
     { name := "T3: the master pod is deleted under load: the new master dials, the standby catches up, the copies are equal and no ACKed write is missing", run := watched false t3 },
     { name := "T4: the old master's close is delayed across a planned switch: the standby keeps the new master's connection and is equal", run := watched false t4 },
     { name := "T5: 60 s of write load across both partitions: 0 ACKed writes missing on the standby, copies equal", run := watched false t5 },
     { name := "T6: a late snapshot connection of an old master is refused after the new hello is adopted; the standby ends equal to the new master", run := watched false t6 },
-    { name := "T7: a switch while a snapshot is being received aborts the receive without changing the copy; the standby re-seeds on the new session", run := watched false t7 },
+    { name := "T7: a switch while the user's reset is being received aborts the receive (nothing committed from it); the pending request then takes exactly one new snapshot from the new master", run := watched false t7 },
     { name := "T8: the commit barrier: a hello adopted before the critical section drops the commit (copy, cursor, state unchanged); a hello during it waits for the commit to finish", run := watched false t8 },
     { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := watched false t9 },
     { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := watched false t10 },

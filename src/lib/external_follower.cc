@@ -26,7 +26,7 @@
 namespace gree {
 namespace flare {
 
-external_follower_registry::external_follower_registry(): _master(false) {
+external_follower_registry::external_follower_registry(): _master(false), _map_version(0) {
 	pthread_mutex_init(&this->_mutex, NULL);
 }
 
@@ -68,7 +68,9 @@ void external_follower_registry::reset() {
 	pthread_mutex_lock(&this->_mutex);
 	this->_config = config();
 	this->_records.clear();
+	this->_retires.clear();
 	this->_master = false;
+	this->_map_version = 0;
 	this->_listener = master_listener();
 	pthread_mutex_unlock(&this->_mutex);
 }
@@ -79,8 +81,9 @@ void external_follower_registry::set_master_listener(master_listener l) {
 	pthread_mutex_unlock(&this->_mutex);
 }
 
-void external_follower_registry::note_master(bool master, time_t now, int partition) {
+void external_follower_registry::note_master(bool master, time_t now, int partition, uint64_t map_version) {
 	pthread_mutex_lock(&this->_mutex);
+	this->_map_version = map_version;
 	if (master && !this->_master) {
 		for (map<string, record>::iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
 			i->second.term_started_at = now;
@@ -97,6 +100,72 @@ void external_follower_registry::note_master(bool master, time_t now, int partit
 	if (l) {
 		l(master, master ? partition : -1);
 	}
+}
+
+uint64_t external_follower_registry::last_map_version() {
+	pthread_mutex_lock(&this->_mutex);
+	const uint64_t v = this->_map_version;
+	pthread_mutex_unlock(&this->_mutex);
+	return v;
+}
+
+void external_follower_registry::note_retire_begin(const string& peer) {
+	pthread_mutex_lock(&this->_mutex);
+	retire_record& r = this->_retires[peer];
+	r.peer = peer;
+	r.retiring = 1;
+	r.started++;
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+void external_follower_registry::note_retire_end(const string& peer, const string& reason, uint64_t duration_ms, bool had_begun) {
+	pthread_mutex_lock(&this->_mutex);
+	retire_record& r = this->_retires[peer];
+	r.peer = peer;
+	r.retiring = 0;
+	if (reason == "acked") {
+		r.acked++;
+	} else if (reason == "deadline") {
+		r.deadline++;
+	} else if (reason == "pin_bytes") {
+		r.pin_bytes++;
+	} else if (reason == "lsn_gap") {
+		r.lsn_gap++;
+	} else if (reason == "conn_error") {
+		r.conn_error++;
+	} else {
+		r.other++;
+	}
+	if (had_begun) {
+		r.last_ms = duration_ms;
+	}
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+vector<external_follower_registry::retire_record> external_follower_registry::get_retire_records() {
+	vector<retire_record> v;
+	pthread_mutex_lock(&this->_mutex);
+	for (map<string, retire_record>::const_iterator i = this->_retires.begin(); i != this->_retires.end(); ++i) {
+		v.push_back(i->second);
+	}
+	pthread_mutex_unlock(&this->_mutex);
+	return v;
+}
+
+vector<pair<string, uint64_t> > external_follower_registry::retire_stats(const retire_record& r) {
+	vector<pair<string, uint64_t> > v;
+	v.push_back(make_pair("retiring", static_cast<uint64_t>(r.retiring)));
+	v.push_back(make_pair("started", r.started));
+	v.push_back(make_pair("acked", r.acked));
+	v.push_back(make_pair("deadline", r.deadline));
+	v.push_back(make_pair("pin_bytes", r.pin_bytes));
+	v.push_back(make_pair("lsn_gap", r.lsn_gap));
+	v.push_back(make_pair("conn_error", r.conn_error));
+	v.push_back(make_pair("other", r.other));
+	// the alert's one number: the tail was NOT handed over because a limit was reached
+	v.push_back(make_pair("limit_exceeded", r.deadline + r.pin_bytes + r.lsn_gap));
+	v.push_back(make_pair("last_ms", r.last_ms));
+	return v;
 }
 
 bool external_follower_registry::is_master() {

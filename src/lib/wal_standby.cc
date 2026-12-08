@@ -356,7 +356,8 @@ void test_commit_barrier(const char* point) {
 // the partition's runner (which follows and re-seeds over it).
 class dial_slot {
 public:
-	explicit dial_slot(int partition): _partition(partition), _claimed(false), _on_adopted(NULL), _on_adopted_arg(NULL) {
+	explicit dial_slot(int partition, int hold_timeout_ms = 30000): _partition(partition), _claimed(false), _on_adopted(NULL), _on_adopted_arg(NULL),
+			_hold_timeout_ms(hold_timeout_ms), _hold_since_ms(0), _holds(0), _hold_timeouts(0), _drained(0), _drained_unix(0), _drained_s(0) {
 		pthread_mutex_init(&this->_adopt_mu, NULL);
 		pthread_mutex_init(&this->_mu, NULL);
 		pthread_cond_init(&this->_cv, NULL);
@@ -382,11 +383,47 @@ public:
 	 *	the answer carries the new session_gen, and only then the runner sees the session.
 	 *	false + why = the new connection is to be closed.
 	 */
-	bool adopt(const shared_dial_session& s, int lock_timeout_ms, std::string& why) {
+	enum adopt_result { adopt_done = 0, adopt_held, adopt_refused };
+	adopt_result adopt(const shared_dial_session& s, int lock_timeout_ms, std::string& why) {
 		pthread_mutex_lock(&this->_adopt_mu);
-		const bool ok = this->_adopt_locked(s, lock_timeout_ms, why);
+		const adopt_result r = this->_adopt_locked(s, lock_timeout_ms, why, false);
 		pthread_mutex_unlock(&this->_adopt_mu);
-		return ok;
+		return r;
+	}
+
+	// the history the copy follows (the identity of its STANDBY_STATE): a master of that history is never refused as one this
+	// standby has left (a rollback after the old master's tail was acknowledged)
+	void set_copy_identity(const dial::identity& id) {
+		pthread_mutex_lock(&this->_mu);
+		this->_copy_id = id;
+		pthread_mutex_unlock(&this->_mu);
+	}
+
+	/**
+	 *	The held hello (a new master's, answered repl_dial_wait) is judged: adopted once the old session is read to its end,
+	 *	gone, or the hold limit passed; closed when its master closed it or the standby stops. Called by the listener thread
+	 *	every poll and by the runner when its session ends.
+	 */
+	void tick(uint64_t now_ms, bool stopping) {
+		pthread_mutex_lock(&this->_adopt_mu);
+		this->_tick_locked(now_ms, stopping);
+		pthread_mutex_unlock(&this->_adopt_mu);
+	}
+
+	// counters for the status
+	void hold_stats(uint64_t& holds, uint64_t& timeouts, unsigned& holding) {
+		pthread_mutex_lock(&this->_mu);
+		holds = this->_holds;
+		timeouts = this->_hold_timeouts;
+		holding = this->_hold ? 1 : 0;
+		pthread_mutex_unlock(&this->_mu);
+	}
+	void drained_stats(uint64_t& n, int64_t& unix_at, uint64_t& s) {
+		pthread_mutex_lock(&this->_mu);
+		n = this->_drained;
+		unix_at = this->_drained_unix;
+		s = this->_drained_s;
+		pthread_mutex_unlock(&this->_mu);
 	}
 
 	shared_dial_session session() {
@@ -404,11 +441,50 @@ public:
 			return;
 		}
 		s->conn->shutdown_both();
+		bool was_current = false;
 		pthread_mutex_lock(&this->_mu);
 		if (this->_current == s) {
 			this->_current.reset();
+			was_current = true;
 		}
+		const bool held = this->_hold != NULL;
 		pthread_mutex_unlock(&this->_mu);
+		if (was_current && held) {
+			// the session a new master's hello was waiting for is gone: nothing more to wait for
+			pthread_mutex_lock(&this->_adopt_mu);
+			this->_tick_locked(now_ms(), false);
+			pthread_mutex_unlock(&this->_adopt_mu);
+		}
+	}
+
+	/**
+	 *	The old master's session was read to its S, S is durable here and the master has the ack: the session is over.
+	 *	It is NOT noted as left (the copy is still on its history until a continuation commits); the hello held for it, if any,
+	 *	is adopted now.
+	 */
+	void session_retired(const shared_dial_session& s, uint64_t at_s) {
+		if (!s) {
+			return;
+		}
+		s->conn->shutdown_both();
+		pthread_mutex_lock(&this->_adopt_mu);
+		pthread_mutex_lock(&this->_mu);
+		if (this->_current == s) {
+			this->_current.reset();
+			this->_drained_id = s->hello.id;
+		}
+		this->_drained++;
+		this->_drained_unix = now_unix();
+		this->_drained_s = at_s;
+		const bool held = this->_hold != NULL;
+		pthread_mutex_unlock(&this->_mu);
+		if (held) {
+			const shared_dial_session h = this->_take_hold();
+			if (h) {
+				this->_finish_hold(h, dial::hold_exit_drained);
+			}
+		}
+		pthread_mutex_unlock(&this->_adopt_mu);
 	}
 
 	// the runner decided to re-seed: a new attempt of the CURRENT session
@@ -509,6 +585,97 @@ private:
 	shared_connection_tcp		_receiving;		// the snapshot connection the runner is reading
 	void						(*_on_adopted)(void*, const dial_session&);
 	void*						_on_adopted_arg;
+	// TAIL DRAIN: a new master's hello held until the old session is read to its end (under _mu unless noted)
+	int							_hold_timeout_ms;
+	shared_dial_session			_hold;
+	uint64_t					_hold_since_ms;
+	uint64_t					_holds;
+	uint64_t					_hold_timeouts;
+	dial::identity				_copy_id;
+	dial::identity				_drained_id;		// the history of the last session read to its end (noted as left when another is adopted)
+	uint64_t					_drained;
+	int64_t						_drained_unix;
+	uint64_t					_drained_s;
+
+	// the peer closed its end (or the socket is broken): a read of one byte without waiting says so without consuming anything
+	static bool _peer_closed(const shared_connection_tcp& c) {
+		if (!c) {
+			return true;
+		}
+		const int sock = c->get_sock();
+		if (sock < 0) {
+			return true;
+		}
+		char b;
+		const ssize_t n = recv(sock, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+		if (n == 0) {
+			return true;
+		}
+		if (n < 0) {
+			return !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
+		}
+		return false;
+	}
+
+	shared_dial_session _take_hold() {
+		pthread_mutex_lock(&this->_mu);
+		shared_dial_session h = this->_hold;
+		this->_hold.reset();
+		pthread_mutex_unlock(&this->_mu);
+		return h;
+	}
+
+	// under _adopt_mu
+	void _tick_locked(uint64_t now, bool stopping) {
+		shared_dial_session held, cur;
+		uint64_t since = 0;
+		pthread_mutex_lock(&this->_mu);
+		held = this->_hold;
+		cur = this->_current;
+		since = this->_hold_since_ms;
+		pthread_mutex_unlock(&this->_mu);
+		if (!held) {
+			return;
+		}
+		dial::hold_view_now v;
+		v.stopping = stopping;
+		v.pending_peer_closed = _peer_closed(held->conn);
+		v.current_gone = !cur || _peer_closed(cur->conn);
+		const dial::hold_exit e = dial::judge_hold(v, since, now, this->_hold_timeout_ms);
+		if (e == dial::hold_exit_none) {
+			return;
+		}
+		const shared_dial_session h = this->_take_hold();
+		if (h) {
+			this->_finish_hold(h, e);
+		}
+	}
+
+	// under _adopt_mu: the held hello leaves the hold
+	void _finish_hold(const shared_dial_session& h, dial::hold_exit e) {
+		if (e == dial::hold_exit_timeout) {
+			pthread_mutex_lock(&this->_mu);
+			this->_hold_timeouts++;
+			pthread_mutex_unlock(&this->_mu);
+		}
+		if (!dial::hold_exit_adopts(e)) {
+			log_notice("reverse dial: partition %d: the held hello from %s is closed (%s)", this->_partition, h->from.c_str(), dial::hold_exit_name(e));
+			h->conn->close();
+			return;
+		}
+		std::string why;
+		if (e == dial::hold_exit_timeout) {
+			log_warning("reverse dial: partition %d: the old master's tail was not read to its end within %d ms: its session is dropped and the new master's hello from %s is adopted "
+				"(the chain continues only if the new master's receipt covers the copy's position; otherwise the copy is held)", this->_partition, this->_hold_timeout_ms, h->from.c_str());
+		}
+		if (this->_adopt_locked(h, 30000, why, true) != adopt_done) {
+			log_warning("reverse dial: partition %d: the held hello from %s was not adopted (%s): closed", this->_partition, h->from.c_str(), why.c_str());
+			h->conn->close();
+			return;
+		}
+		log_notice("reverse dial: partition %d: the held hello from %s adopted after the old session (%s; session %llu)", this->_partition, h->from.c_str(),
+			dial::hold_exit_name(e), (unsigned long long)h->gen);
+	}
 
 	// a per-process random prefix (an attempt of a previous run is never mistaken for this one's)
 	static std::string _prefix() {
@@ -521,25 +688,56 @@ private:
 		return p;
 	}
 
-	bool _adopt_locked(const shared_dial_session& s, int lock_timeout_ms, std::string& why) {
-		// 1. is it a master this standby already left?
+	adopt_result _adopt_locked(const shared_dial_session& s, int lock_timeout_ms, std::string& why, bool from_hold) {
+		// an attempt in flight is read BEFORE _mu is taken (a commit may hold the fencing lock for a while)
+		const bool attempt_in_flight = this->_gate.attempt_in_flight(lock_timeout_ms < 1000 ? lock_timeout_ms : 1000);
+		// 1. is it a master this standby already left? (the history the copy itself is still on is never "left")
 		pthread_mutex_lock(&this->_mu);
 		const bool has = this->_current != NULL;
 		const dial::identity cur = has ? this->_current->hello.id : dial::identity();
-		const dial::adoption verdict = dial::decide_adoption(has, cur, s->hello.id, this->_retired);
+		const dial::adoption verdict = dial::decide_adoption_for_copy(has, cur, s->hello.id, this->_retired, this->_copy_id);
+		const bool alive = has && !_peer_closed(this->_current->conn);
 		pthread_mutex_unlock(&this->_mu);
 		if (verdict == dial::adopt_refuse_retired) {
 			why = "retired_identity";
-			return false;
+			return adopt_refused;
 		}
-		// 2. the fencing lock: the token advances, the attempt in flight is void
+		// 2. another master's hello while the old session is alive and not read to its end: HELD (design v4)
+		if (!from_hold) {
+			dial::hold_view hv;
+			hv.has_current = has;
+			hv.current_alive = alive;
+			hv.same_identity = has && cur.same_as(s->hello.id);
+			hv.attempt_in_flight = attempt_in_flight;
+			if (dial::decide_hold(hv) == dial::hold_wait) {
+				if (s->conn->writeline(dial::format_hello_wait().c_str()) < 0) {
+					why = "reply_failed";
+					s->conn->close();
+					return adopt_refused;
+				}
+				shared_dial_session replaced;
+				pthread_mutex_lock(&this->_mu);
+				replaced = this->_hold;
+				this->_hold = s;
+				this->_hold_since_ms = now_ms();
+				this->_holds++;
+				pthread_mutex_unlock(&this->_mu);
+				if (replaced) {
+					// a newer hello of the partition takes its place
+					log_notice("reverse dial: partition %d: the held hello from %s is replaced by one from %s", this->_partition, replaced->from.c_str(), s->from.c_str());
+					replaced->conn->close();
+				}
+				return adopt_held;
+			}
+		}
+		// 3. the fencing lock: the token advances, the attempt in flight is void
 		uint64_t gen = 0;
 		if (!this->_gate.adopt(lock_timeout_ms, gen)) {
 			why = "commit_lock_timeout";
-			return false;
+			return adopt_refused;
 		}
 		s->gen = gen;
-		// 3. the old connection (and the snapshot it may be receiving) goes
+		// 4. the old connection (and the snapshot it may be receiving) goes
 		shared_dial_session old;
 		shared_connection_tcp receiving, pending;
 		pthread_mutex_lock(&this->_mu);
@@ -552,6 +750,12 @@ private:
 		this->_claimed = false;
 		if (old && !old->hello.id.same_as(s->hello.id)) {
 			dial::note_retired(this->_retired, old->hello.id);
+		} else if (!old && this->_drained_id.complete() && !this->_drained_id.same_as(s->hello.id)) {
+			// the session read to its end earlier: the history it served is left now that another master is adopted
+			dial::note_retired(this->_retired, this->_drained_id);
+		}
+		if (!old) {
+			this->_drained_id = dial::identity();
 		}
 		pthread_mutex_unlock(&this->_mu);
 		if (receiving) {
@@ -564,12 +768,12 @@ private:
 			// the runner may be inside a read of it: shut down, the last holder closes
 			old->conn->shutdown_both();
 		}
-		// 4. the answer, then the runner may use the connection
+		// 5. the answer, then the runner may use the connection
 		const std::string reply = dial::format_hello_ok(gen);
 		if (s->conn->writeline(reply.c_str()) < 0) {
 			why = "reply_failed";
 			s->conn->close();
-			return false;
+			return adopt_refused;
 		}
 		pthread_mutex_lock(&this->_mu);
 		this->_current = s;
@@ -577,7 +781,7 @@ private:
 		if (this->_on_adopted != NULL) {
 			this->_on_adopted(this->_on_adopted_arg, *s);
 		}
-		return true;
+		return adopt_done;
 	}
 };
 
@@ -691,8 +895,17 @@ private:
 		return NULL;
 	}
 
+	// the hellos held for an old session's tail are judged at every poll (hold limit, a closed peer, a gone session)
+	void _tick_slots(bool stopping) {
+		const uint64_t now = now_ms();
+		for (std::map<int, dial_slot*>::iterator i = this->_slots.begin(); i != this->_slots.end(); ++i) {
+			i->second->tick(now, stopping);
+		}
+	}
+
 	void _loop() {
 		while (!flag_get(this->_stopping)) {
+			this->_tick_slots(false);
 			struct pollfd pfd;
 			pfd.fd = this->_fd;
 			pfd.events = POLLIN;
@@ -743,6 +956,8 @@ private:
 			}
 			pthread_attr_destroy(&attr);
 		}
+		// stopping: a held hello is closed, nothing is adopted any more
+		this->_tick_slots(true);
 	}
 
 	// the first line of an accepted connection
@@ -785,9 +1000,16 @@ private:
 		conn->set_read_timeout(this->_c.read_timeout_ms);
 		set_keepalive(conn->get_sock());
 		std::string why;
-		if (!it->second->adopt(s, this->_c.commit_lock_timeout_ms, why)) {
+		const dial_slot::adopt_result ar = it->second->adopt(s, this->_c.commit_lock_timeout_ms, why);
+		if (ar == dial_slot::adopt_refused) {
 			log_warning("reverse dial: hello of partition %d from %s not adopted (%s): closed", h.partition, from.c_str(), why.c_str());
 			conn->close();
+			return;
+		}
+		if (ar == dial_slot::adopt_held) {
+			// answered repl_dial_wait: the connection stays with the slot until the old session is read to its end (at most retire_drain_timeout_ms)
+			log_notice("reverse dial: partition %d: the hello from %s (epoch %s, incarnation %s, master_id %s) is held until the old master's tail is read (at most %d ms)",
+				h.partition, from.c_str(), h.id.epoch.c_str(), h.id.incarnation.c_str(), h.id.master_id.c_str(), this->_c.retire_drain_timeout_ms);
 			return;
 		}
 		log_notice("reverse dial: partition %d adopted from %s (session %llu, epoch %s, incarnation %s, master_id %s)", h.partition, from.c_str(),
@@ -890,6 +1112,10 @@ public:
 		pthread_mutex_lock(&this->_mu);
 		partition_status s = this->_st;
 		pthread_mutex_unlock(&this->_mu);
+		if (this->_slot != NULL) {
+			this->_slot->hold_stats(s.retire_holds, s.retire_hold_timeouts, s.retire_holding);
+			this->_slot->drained_stats(s.retire_drained, s.retire_drained_unix, s.retire_last_s);
+		}
 		return s;
 	}
 	const partition_config& config_of() const { return this->_p; }
@@ -981,6 +1207,14 @@ private:
 		this->_st.master_id = this->_state.master_id;
 		this->_st.cursor = this->_rdb->get_repl_last_lsn();
 		pthread_mutex_unlock(&this->_mu);
+		if (this->_slot != NULL) {
+			// the history the copy is on: a master of it is never refused as one this standby has left (a rollback after the tail was acked)
+			dial::identity id;
+			id.epoch = this->_state.epoch;
+			id.incarnation = this->_state.incarnation;
+			id.master_id = this->_state.master_id;
+			this->_slot->set_copy_identity(id);
+		}
 	}
 	void _go_fatal(const std::string& why) {
 		log_err("partition %d: FATAL: %s", this->_p.partition, why.c_str());
@@ -1756,6 +1990,7 @@ private:
 		const uint64_t server_latest = op->get_server_latest_lsn();
 		const bool more = op->get_more_available();
 		const std::string wire_fault = op->get_wire_fault();
+		const uint64_t tail_end_s = op->get_tail_end();
 		const bool named = !op->get_server_incarnation().empty();
 		// reverse dial: the history the reply names against the one the master said in its hello
 		const bool drifted = sess && named && !(sess->hello.id.epoch == op->get_server_epoch()
@@ -1784,6 +2019,11 @@ private:
 
 		std::string detail;
 		const slice_class sc = classify_slice(client_result, wire_fault, detail);
+		if (sess && tail_end_s > 0 && sc == sc_ok) {
+			// the old master's last word: this session ends here, whatever the next master does
+			this->_on_tail_end(sess, tail_end_s);
+			return;
+		}
 		// reverse dial: after a stream that broke or could not be proven, or when the reply names another history than
 		// the hello did, the connection is closed (the master dials again with what it is now). A reply that was read
 		// to its end (a refusal like lsn_purged or an identity change) leaves the connection fit for the next request.
@@ -1884,6 +2124,54 @@ private:
 			return;						// handled above (the switch), never reaches here
 		}
 	}
+
+	// {{{ the tail drain (standby_retire_policy.h): the old master said TAIL_END <S>
+	// R2: the copy is at S exactly and S is durable; only then the master is told (repl_retired_ack), and only when that is
+	// taken the session is over and the new master's held hello is adopted. Anything short of it leaves the session as it is
+	// (the old master ends by its deadline, the hold ends by its limit).
+	void _on_tail_end(const shared_dial_session& sess, uint64_t s) {
+		const uint64_t cursor = this->_rdb->get_repl_last_lsn();
+		const bool current = this->_slot->session() == sess;
+		bool synced = false;
+		if (current && cursor == s) {
+			synced = this->_rdb->sync_wal_now() == 0;
+		}
+		const dial::tail_end_verdict v = dial::judge_tail_end(s, cursor, synced, current);
+		if (v != dial::tail_end_ack) {
+			const char* why = v == dial::tail_end_short ? "the copy is short of S" : v == dial::tail_end_past ? "the copy is past S"
+				: v == dial::tail_end_unsynced ? "S could not be made durable" : "the session is not the current one";
+			log_warning("partition %d: the old master's TAIL_END %llu is not acknowledged: %s (cursor %llu)", this->_p.partition,
+				(unsigned long long)s, why, (unsigned long long)cursor);
+			return;
+		}
+		bool ok = false;
+		{
+			const std::string line = dial::format_retired_ack(s) + "\r\n";
+			connection_tcp* t = sess->conn.get();
+			t->set_deadline_from_now(this->_c.read_timeout_ms);
+			char* reply = NULL;
+			std::string r;
+			if (sess->conn->write(line.c_str(), line.size()) >= 0 && sess->conn->readline(&reply) >= 0 && reply != NULL) {
+				r = reply;
+				delete[] reply;
+				while (!r.empty() && (r[r.size() - 1] == '\n' || r[r.size() - 1] == '\r')) {
+					r.erase(r.size() - 1);
+				}
+				ok = r == "OK";
+				if (!ok) {
+					log_warning("partition %d: the old master refused the acknowledgement of S=%llu (%s)", this->_p.partition, (unsigned long long)s, r.c_str());
+				}
+			}
+			t->clear_deadlines();
+		}
+		if (!ok) {
+			return;
+		}
+		log_notice("partition %d: the old master's tail is read to S=%llu and applied durably (epoch %s, incarnation %s, master_id %s): its session is finished",
+			this->_p.partition, (unsigned long long)s, this->_state.epoch.c_str(), this->_state.incarnation.c_str(), this->_state.master_id.c_str());
+		this->_slot->session_retired(sess, s);
+	}
+	// }}}
 
 	// F1: the tail of the old chain from the source of its last whole slice
 	// (the old master, alive while it drains). Strict follow, the state's own
@@ -2028,7 +2316,7 @@ int standby::run(volatile sig_atomic_t* stop) {
 	for (size_t i = 0; i < this->_c.partitions.size(); i++) {
 		dial_slot* slot = NULL;
 		if (listener != NULL) {
-			slot = new dial_slot(this->_c.partitions[i].partition);
+			slot = new dial_slot(this->_c.partitions[i].partition, this->_c.retire_drain_timeout_ms);
 			slots.push_back(slot);
 			listener->add_slot(this->_c.partitions[i].partition, slot);
 		}

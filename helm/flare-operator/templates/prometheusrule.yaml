@@ -507,6 +507,17 @@ spec:
           annotations:
             summary: "Flare p{{`{{ $labels.partition }}`}} external follower {{`{{ $labels.follower }}`}}: refused (external-follower-max-followers reached)"
             runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
+        # A demoted master did NOT hand its standby the rest of its WAL because a limit was reached (the retiring's
+        # time, the WAL its pin may keep, or the standby being too far from its last position). Not limited to the
+        # current master: the node that retires is exactly the one that is no longer master. The standby cannot
+        # continue the chain and HOLDS its copy (flare_standby_hold); the user's reset takes a new snapshot.
+        - alert: FlareExternalFollowerRetireLimit
+          expr: increase(flare_node_external_follower_retire_limit_exceeded_total[{{ .eventWindow | default "10m" }}]) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: "Flare external follower {{`{{ $labels.follower }}`}}: the demoted master's tail was not handed over (a retiring limit was reached)"
+            runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
 {{- end }}
 {{- end }}
 {{- end }}

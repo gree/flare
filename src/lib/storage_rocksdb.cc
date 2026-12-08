@@ -3263,6 +3263,38 @@ int storage_rocksdb::enable_file_deletions() {
 	return r;
 }
 
+int storage_rocksdb::sync_wal_now() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	int r = -1;
+	if (this->_db != NULL) {
+		const rocksdb::Status s = this->_db->FlushWAL(true);
+		if (s.ok()) {
+			r = 0;
+		} else {
+			log_err("FlushWAL(sync) failed: %s", s.ToString().c_str());
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+uint64_t storage_rocksdb::wal_total_bytes() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	uint64_t total = ~static_cast<uint64_t>(0);
+	if (this->_db != NULL) {
+		rocksdb::VectorLogPtr files;
+		const rocksdb::Status s = this->_db->GetSortedWalFiles(files);
+		if (s.ok()) {
+			total = 0;
+			for (size_t i = 0; i < files.size(); i++) {
+				total += files[i]->SizeFileBytes();
+			}
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return total;
+}
+
 // {{{ history continuation across an ordered handover (pending -> commit)
 string storage_rocksdb::serialize_pending(const pending_history& p) {
 	ostringstream o;

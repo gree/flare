@@ -155,6 +155,26 @@ namespace test_standby_retire {
 		cut_assert_equal_string("pin_bytes", dial::retire_reason_name(f.s.machine().reason()));
 	}
 
+	void test_the_first_reading_is_the_base_when_none_was_given()
+	{
+		session_fixture f;
+		cut_assert_equal_int(dial::retire_none, f.s.start(binding(), 900, 850, f.limits, 1000, dial::pin_bytes_unknown()));
+		cut_assert_equal_int(dial::retire_none, f.s.tick(1100, 7000));					// the base becomes 7000
+		cut_assert_equal_int(dial::retire_none, f.s.tick(1200, 7000 + 1000));
+		cut_assert_equal_int(dial::retire_pin_limit, f.s.tick(1300, 7000 + 1001));
+		cut_assert_true(f.pin_is_zero());
+	}
+
+	void test_a_reading_that_failed_is_not_judged_but_the_deadline_still_is()
+	{
+		session_fixture f;
+		f.start();
+		cut_assert_equal_int(dial::retire_none, f.s.tick(1100, dial::pin_bytes_unknown()));
+		cut_assert_true(f.s.active());
+		cut_assert_equal_int(dial::retire_deadline, f.s.tick(1000 + 30000, dial::pin_bytes_unknown()));
+		cut_assert_true(f.pin_is_zero());
+	}
+
 	void test_a_wal_that_shrinks_is_not_growth()
 	{
 		session_fixture f;

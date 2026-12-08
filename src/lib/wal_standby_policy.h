@@ -781,12 +781,13 @@ struct config {
 	std::string	allow_from;				// IPv4 CIDR list the master's address must be in
 	int			commit_lock_timeout_ms;	// a hello waits at most this long for a snapshot commit (then it is closed)
 	int			snapshot_connect_wait_ms;	// how long a re-seed waits for the master's snapshot connection
+	int			retire_drain_timeout_ms;	// a new master's hello is held at most this long for the old master's tail (then it is adopted)
 	std::string	metrics_dir;			// optional: flare_standby_p<N>.prom is written here too (a textfile collector's directory)
 	config(): max_batches(1000), max_response_bytes(4ULL << 20), poll_interval_ms(200),
 		retry_initial_ms(1000), retry_max_ms(30000), connect_timeout_ms(3000), read_timeout_ms(30000),
 		reseed_min_interval_s(60), unprovable_limit(3), snapshot_bwlimit_kbps(0), status_interval_s(10),
 		sync_writes(true), block_cache_mb(256), write_buffer_mb(64),
-		dial(false), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000) {}
+		dial(false), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000), retire_drain_timeout_ms(30000) {}
 };
 
 namespace detail {
@@ -904,6 +905,7 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 		else if (k == "status_interval_s") c.status_interval_s = static_cast<int>(n);
 		else if (k == "commit_lock_timeout_ms") c.commit_lock_timeout_ms = static_cast<int>(n);
 		else if (k == "snapshot_connect_wait_ms") c.snapshot_connect_wait_ms = static_cast<int>(n);
+		else if (k == "retire_drain_timeout_ms") c.retire_drain_timeout_ms = static_cast<int>(n);
 		else if (k == "block_cache_mb") c.block_cache_mb = n;
 		else if (k == "write_buffer_mb") c.write_buffer_mb = n;
 		else { err = std::string(where) + "unknown key " + k; return -1; }
@@ -938,6 +940,7 @@ inline int validate_config(const config& c, std::string& err) {
 		if (!dial::parse_allow_from(c.allow_from, cidrs, err)) { return -1; }
 		if (c.commit_lock_timeout_ms < 100) { err = "commit_lock_timeout_ms must be at least 100"; return -1; }
 		if (c.snapshot_connect_wait_ms < 1000) { err = "snapshot_connect_wait_ms must be at least 1000"; return -1; }
+		if (c.retire_drain_timeout_ms < 1000 || c.retire_drain_timeout_ms > 600000) { err = "retire_drain_timeout_ms must be between 1000 and 600000"; return -1; }
 		for (size_t i = 0; i < c.partitions.size(); i++) {
 			if (!c.partitions[i].source.empty()) { err = "mode = dial does not use a partition source"; return -1; }
 		}
@@ -1428,9 +1431,17 @@ struct partition_status {
 	uint64_t	reset_count;		// initializations finished by this process
 	int64_t		reset_unix;
 	std::string	reset_reason;
+	// TAIL DRAIN (mode = dial; standby_retire_policy.h)
+	uint64_t	retire_drained;		// old master sessions read to their S, applied durably and acknowledged
+	int64_t		retire_drained_unix;
+	uint64_t	retire_last_s;		// the S of the last one
+	uint64_t	retire_holds;		// new masters' hellos held (repl_dial_wait)
+	uint64_t	retire_hold_timeouts;	// holds that ended by the limit (the old session was dropped, the hello adopted)
+	unsigned	retire_holding;		// 1 while a hello is held
 	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
 		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0), dial(false), last_hello_unix(0),
-		hold(false), hold_since_unix(0), latch_set(false), caught_up_unix(0), progress_unix(0), reset_pending(false), reset_count(0), reset_unix(0) {}
+		hold(false), hold_since_unix(0), latch_set(false), caught_up_unix(0), progress_unix(0), reset_pending(false), reset_count(0), reset_unix(0),
+		retire_drained(0), retire_drained_unix(0), retire_last_s(0), retire_holds(0), retire_hold_timeouts(0), retire_holding(0) {}
 };
 
 /**
@@ -1499,6 +1510,10 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 		const std::string from = detail::token(s.connected_from);
 		snprintf(d, sizeof(d), " mode=dial last_hello_unix=%lld connected_from=%s", (long long)s.last_hello_unix, from.empty() ? dash : from.c_str());
 		out += d;
+		snprintf(d, sizeof(d), " retire_drained=%llu retire_drained_unix=%lld retire_last_s=%llu retire_holds=%llu retire_hold_timeouts=%llu retire_holding=%u",
+			(unsigned long long)s.retire_drained, (long long)s.retire_drained_unix, (unsigned long long)s.retire_last_s,
+			(unsigned long long)s.retire_holds, (unsigned long long)s.retire_hold_timeouts, s.retire_holding);
+		out += d;
 	}
 	return out;
 }
@@ -1557,6 +1572,20 @@ inline std::string format_metrics(const partition_status& s, int64_t now_unix) {
 		}
 		o += "# HELP flare_standby_hold_info why the copy is held\n# TYPE flare_standby_hold_info gauge\n";
 		o += std::string("flare_standby_hold_info{partition=\"") + p + "\",kind=\"" + kind + "\",reason=\"" + reason + "\"} 1\n";
+	}
+	if (s.dial) {
+		// the tail drain: how a planned handover reached this standby (dial mode only)
+		struct { const char* name; const char* help; const char* type; std::string val; } rd[] = {
+			{ "flare_standby_retire_drained_total", "old master sessions read to their last position S, applied durably and acknowledged", "counter", detail::u64s(s.retire_drained) },
+			{ "flare_standby_retire_holds_total", "new master hellos held until the old session was read to its end", "counter", detail::u64s(s.retire_holds) },
+			{ "flare_standby_retire_hold_timeouts_total", "holds that ended by the limit (the old tail was not completed)", "counter", detail::u64s(s.retire_hold_timeouts) },
+			{ "flare_standby_retire_holding", "1 while a new master's hello is held", "gauge", detail::u64s(s.retire_holding) },
+		};
+		for (size_t i = 0; i < sizeof(rd) / sizeof(rd[0]); i++) {
+			snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s %s\n", rd[i].name, rd[i].help, rd[i].name, rd[i].type);
+			o += b;
+			o += std::string(rd[i].name) + L + " " + rd[i].val + "\n";
+		}
 	}
 	return o;
 }

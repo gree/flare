@@ -573,6 +573,12 @@ public:
 	// disk growth bounded by the transfer duration.
 	int disable_file_deletions();
 	int enable_file_deletions();
+	// The bytes of every WAL file this DB holds now (live and archived); ~0 = not readable now. The tail drain
+	// of a demoted master (standby_retire_policy.h) reads it to bound the WAL its file-deletion pin keeps.
+	uint64_t wal_total_bytes();
+	// Makes every write applied so far durable (fsync of the WAL); 0 = done. The standby calls it before it acknowledges
+	// the old master's last position S (repl_retired_ack), whatever sync-writes it runs with.
+	int sync_wal_now();
 	// WAL retention across an ordered handover (wal_pin.h). set: the marker
 	// is written durably FIRST, then file deletions are disabled on this
 	// handle; the same hid again is a no-op. release: only the pin of that

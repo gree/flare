@@ -259,6 +259,7 @@ cluster_id = <FlareCluster の UID>   # 必須: 別の cluster の master を断
 allow_from = 10.0.0.0/8      # 必須: 受け付ける送信元（IPv4 の CIDR。認証ではなく、誤った相手を早く切るため）
 commit_lock_timeout_ms = 30000       # 任意: snapshot の commit を待つ hello の上限
 snapshot_connect_wait_ms = 30000     # 任意: 取り直しで master の snapshot 接続を待つ上限
+retire_drain_timeout_ms = 30000      # 任意: 新しい master の hello を、旧 master の tail を読み切るまで保留する上限（1000..600000）
 [partition 0]
 data_dir = /data/flare-standby/p0
 ```
@@ -266,11 +267,51 @@ data_dir = /data/flare-standby/p0
 `mode = dial` では `discovery` と partition の `source` は使えない（設定の誤りとして起動を断る）。`listen` `cluster_id` `allow_from` は `mode = dial` の key で、pull では書けない。正しさは identity の検証（epoch・incarnation・master_id・cursor）だけで保証し、接続元では判断しない。
 
 動き:
-- **dial するのは、その時点で active な partition master の flared だけ。** 就任（map の適用）で dial を始め、降格・proxy・down・CR から宛先を消したときに接続と進行中の snapshot を閉じる。
+- **dial するのは、その時点で active な partition master の flared だけ。** 就任（map の適用）で dial を始める。CR から宛先を消した・別の partition の master になった・プロセスが止まるときは、接続と進行中の snapshot を閉じる。**計画的な切替の降格では制御接続を閉じず、retiring に入る**（次の「tail drain」）。
 - 最初の 1 行（hello）: `repl_dial <partition> <cluster_id> <epoch> <incarnation> <master_id>`。standby は自分の設定にない partition・`cluster_id` の違い・`allow_from` の外を閉じる。採用したら `repl_dial_ok <session_gen>` を返す。**partition ごとの有効な制御接続は 1 本**。新しい hello は、同じ master の再接続も後継 master もそれまでの接続に取って代わる。standby が既に離れた identity の hello（降格に気づいていない旧 master の再接続）は採らず、今の接続を追い出さない。
 - **snapshot の束縛:** 取り直しは `repl_snapshot_request <partition> <session_gen> <attempt_id>`（制御接続）で頼み、master が **2 本目の接続**を張って `repl_dial_snapshot <partition> <cluster_id> <epoch> <incarnation> <master_id> <session_gen> <attempt_id>` で始める。standby は、設定・今の session の identity・session_gen・今進行中の attempt が全部一致し、その attempt にまだ接続が付いていないときだけ受け取る（1 attempt に 1 本）。旧 master の遅れた snapshot、新しい hello の後に届いた snapshot、retry で重複した snapshot は受理時に弾かれる。
 - **fencing（session の切替と swap の直列化）:** partition ごとの fencing lock と token `(session_gen, attempt_id)`。hello の採用は lock を取って token を進め、進行中の attempt を無効にする（その 1 箇所だけで行う）。swap は staging（lock なし。受信・検証・identity の確認・最終照合）と commit（lock の下: token の検査 → 未完了の印・ディレクトリの入れ替え・完了印と cursor と identity の synced batch・`STANDBY_STATE`）に分かれる。commit が先に始まっていれば hello の採用は commit の終わりまで待ち（`commit_lock_timeout_ms` を超えたらその接続を閉じる。master が再接続する）、hello が先なら commit は token の検査で何も変えずに抜ける。
 - `STANDBY_STATUS` に `mode=dial last_hello_unix=… connected_from=…` が付く。
+
+#### tail drain: 降格した旧 master が tail を standby に渡し切る
+
+計画的な切替では、クラスタ内の後継は旧 master の最終 LSN S まで追いついてから昇格するが、standby はその待ちに入っていない（切替を外部ホストに依存させないため）。切替の時点で standby は S より少し手前（C < S）で、C+1..S は**旧 master の WAL にしかない**（新 master の WAL は S+1 から自分の番号で始まり、旧番号との対応はどこにも記録されていない）。F1 の継続は cursor == S を条件にするので、tail が渡らないと、master が動くたびに standby は継続できない（HOLD_COPY で止まる）。tail drain は、旧 master が持っている WAL をそのまま読ませる。
+
+旧 master:
+1. 降格（node map の適用。write 区間を排他で取った中）で、dial の制御接続を閉じずに **retiring** に入る。受け付け済みの書き込みはすべて WAL に入り、新しい書き込みは受けないので、**S はこの時点の最新 sequence で固定**される（`rocksdb_latest_sequence_number`）。S が読めなければ（storage がない）retiring に入らず、v3 どおり閉じる。
+2. standby は同じ接続の `repl_sync_wal` で S まで読む。応答は S を超える batch を**送らない**（降格後にこの node が後継の書き込みを自分の番号で適用しても、S を超える分は含めない）、EPOCH 行の位置も S に丸める。応答が S までを覆ったら、END の前に **`TAIL_END <S>`** を送る（retiring の接続だけ。クラスタ内の follower には出ない）。
+3. standby は S を**永続的に適用**（cursor が S ちょうど、WAL を sync）してから **`repl_retired_ack <S>`** を返す。旧 master は ACK（S と TAIL_END の後であること）を受けて閉じる。ACK の前に閉じた場合、standby の位置が S なら継続の判定へ、S 未満なら HOLD_COPY（取り直さない）。
+4. retiring は、**最初に当たったもの**で終わる（`external_follower_retire.<standby>.*` の理由）:
+
+   | 理由 | 条件 | 設定 |
+   | --- | --- | --- |
+   | `acked` | standby が S を永続適用して ACK した（唯一の正常な終わり） | |
+   | `deadline` | 経過が上限を超えた | `external-follower-retire-drain-ms`（既定 30000、1000..600000） |
+   | `pin_bytes` | pin が保持した WAL が、retiring 開始時より増えた量が上限を超えた | `external-follower-retire-pin-bytes`（既定 268435456、0 = 無制限） |
+   | `lsn_gap` | 降格の時点で standby の位置が S から離れすぎている（standby が最後に要求した位置との差）。tail は渡さず閉じる | `external-follower-retire-max-lsn`（既定 2000000、0 = 無制限） |
+   | `conn_error` | 接続が切れた・送信が終わらなかった（standby の死・読まない） | |
+   | `other` | プロセスの停止（SIGTERM の drain の最初）・CR から宛先を消した・別の partition・位置が読めない・新しい retiring に置き換わった・rollback で解いた | |
+
+   どれも上限に当たれば**tail を渡さずに閉じ**、standby は取り直さずに HOLD する（best effort）。pod が読み切り前に消える（preStop は standby を待たない、強制削除、node 障害）場合も同じ。
+5. **切替・書き込み・preStop は retiring を待たない。** retiring は旧 master の中の別スレッドの接続で、handover の段の確認項目に入らない。送信は全て deadline 付き（残り時間で `set_write_deadline`／読みの deadline、上限では別スレッドが接続を shutdown する）。standby が読まない（TCP の窓が詰まる）場合も deadline で切る。WAL の保持（`disable_file_deletions` の pin）は retiring ごとに 1 つで、**全ての出口（ACK・接続エラー・上限・プロセス終了・rollback・新しい retiring・開始できなかったとき）で外す**。retiring 中の `repl_snapshot_request` は `retiring` で断る。
+
+standby（`mode = dial`）:
+- 別の master の hello（identity が違う）が来たとき、今の session が生きていて、読み切っておらず、取り直しの attempt が進行中でなければ、**`repl_dial_wait` を返して接続を保留**する（閉じない。新 master も別の接続を張らない）。今の session を TAIL_END まで読み、S を永続適用して ACK したら session を終え、保留中の hello を採用する（`repl_dial_ok <session_gen>`）。そのあと F1 の継続判定（cursor == S、receipt が完全）で継続するか HOLD する。
+- 保留の上限は `retire_drain_timeout_ms`（既定 30000）。超えたら今の session を捨てて新しい hello を採用する（その後の判定は F1 の receipt。足りなければ HOLD_COPY）。保留の間に今の session が切れたら（旧 master の死）すぐ採用し、保留中の接続を新 master が閉じたら（rollback）捨てる。standby の停止では閉じる。
+- 保留は fencing を変えない: 旧 session の適用は今の token の下で行い、新 hello の採用（token を進める）は ACK の後（または上限）。採用の後に届いた旧 session の書き込みは token 不一致で捨てる。旧 session を読み切る間、snapshot の commit は起きない（retiring の旧 master は snapshot を断り、新 session はまだ採用していない）。
+- standby が「離れた」と記録する identity は、standby の copy がまだその履歴の上にあるときは拒否しない（rollback の後の旧 master の dial を採る）。
+
+rollback（handover が V2 の前に取り消されて、旧 master が再び master になる）: retiring は handover の識別（降格した map の version と、その時の WAL pin の hid）に束縛する。再び master になった map が**同じ履歴で、別の hid ではなく、降格した map より新しい**ときだけ retiring を解く（別の handover・古い map・別の履歴の map は retiring を変えない）。
+- tail の開始前: 何もしない（retiring に入っていない）。
+- tail の途中・TAIL_END の後で ACK の前: retiring を解き、同じ接続で通常の follow に戻る（S は未固定のまま。standby の ACK は `not_retiring` で断られ、standby は同じ session を続ける。保留中の新 hello は、新 master が master でなくなって閉じる）。
+- ACK の後: 旧 master は閉じ、再び master になれば同じ identity で dial し直す。standby は同じ identity（決定表 5）を S から続ける。保留していた hello は新 master が閉じて捨てる。
+- 新 hello を採用した後: 新 master は継続の commit をしていないので、standby は新 master の識別で待ち（決定表 3）になり何も適用しない。旧 master が dial し直せば、同じ identity で続ける。
+
+観測:
+- master（旧 master も。master でなくても出る）: `flare_node_external_follower_retiring{follower}`（retiring の間 1）、`…_retire_started_total`、`…_retire_acked_total`、`…_retire_deadline_total`、`…_retire_pin_bytes_total`、`…_retire_lsn_gap_total`、`…_retire_conn_error_total`、`…_retire_other_total`、**`…_retire_limit_exceeded_total`**（deadline + pin_bytes + lsn_gap: 上限に当たって tail を渡せなかった数）、`…_retire_last_ms`（最後の retiring の所要 ms）。警報 **`FlareExternalFollowerRetireLimit`**（critical、`eventWindow` の間に `limit_exceeded` が増えた。master 条件なし）。
+- standby: `STANDBY_STATUS`（dial のとき）に `retire_drained` `retire_drained_unix` `retire_last_s` `retire_holds` `retire_hold_timeouts` `retire_holding`、`STANDBY_METRICS` に `flare_standby_retire_drained_total` `…_retire_holds_total` `…_retire_hold_timeouts_total` `…_retire_holding`。log: `reverse dial: partition N: the hello from … is held until the old master's tail is read` / `the old master's tail is read to S=… and applied durably` / `the old master's tail was not read to its end within … ms`（保留の上限）。旧 master の log: `demoted — retiring: …` / `retired — the standby has S=… durably` / `retiring ended without the standby's ack (…)`。
+
+kind E2E: `wal-standby-dial` T2（負荷あり、継続 1・取り直し 0・`retire_drained` +1）、`wal-standby-retire`（R0 基準の切替、R1 standby の遮断、R2 standby の SIGKILL、R3 旧 master の強制削除）、`wal-standby-dial-roll-p1/-p2`・`wal-standby-dial-cordon-p2`（継続・tail drain・HOLD の数を報告し、**HOLD 0・取り直し 0** を判定）。
 
 metrics（master、dial の宛先だけ）: `flare_node_external_follower_dial_connected{follower}`（採用されている間 1）、`flare_node_external_follower_dial_failures_total{follower}`（採用に至らなかった dial）。それ以外の per-peer の metrics と警報は pull と同じで、`follower` ラベルは dial の宛先。dial が張れないときは要求が来ないので `FlareExternalFollowerNeverContacted` / `NoContact` が覆う。
 
@@ -304,6 +345,7 @@ master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し�
 | `flare_node_external_follower_snapshot_last_seconds` | gauge | 最後の snapshot の所要秒 |
 | `flare_node_external_follower_dial_connected` | gauge | reverse dial（§7.2）の宛先だけ。standby が接続を採用している間 1 |
 | `flare_node_external_follower_dial_failures_total` | counter | reverse dial の宛先だけ。採用に至らなかった dial（接続できない・standby が採らない） |
+| `flare_node_external_follower_retiring` / `_retire_*_total` / `_retire_last_ms` | gauge / counter | tail drain（§7.2）。**降格した旧 master も出す**（上の「master だけ」の例外。ラベルは `follower` のみ）。`_retire_limit_exceeded_total` は上限（時間・pin した WAL・LSN 差）で tail を渡せなかった数 |
 
 **RPO** は、source（master）の最新の位置から follower の適用済みの位置を引いたもの、つまり `flare_node_external_follower_lag_lsn` そのもの（最後に要求が来た時点の値。無接続の間は `last_contact_age_seconds` だけ古くなるので、両方を見る）。LSN は WAL の通し番号で、byte ではない。
 
@@ -319,6 +361,7 @@ chart の `PrometheusRule` に入る。既定では出ない。外部 follower �
 | `FlareExternalFollowerReseeded` | `eventWindow` の間に snapshot の完了が増えた | 取り直し（re-seed）。**自動**で、手動の操作は要らない。頻発するなら master の切替か遅れが続いている |
 | `FlareExternalFollowerLsnPurged` | `eventWindow` の間に `lsn_purged` が増えた | follower が master の保持する WAL より遅れた。follower は fail closed で止まり、自分で取り直す。繰り返すなら遅れの原因を直す |
 | `FlareExternalFollowerRefused` | `eventWindow` の間に `wal_refused` が増えた | `external-follower-max-followers` を超える peer がつないだ。想定外の follower なら peers の設定を、想定内なら上限を見直す |
+| `FlareExternalFollowerRetireLimit`（critical） | `eventWindow` の間に `retire_limit_exceeded` が増えた（master 条件なし: 出すのは降格した旧 master） | 計画的な切替で、旧 master が tail を standby に渡し切れなかった（30 秒・pin した WAL・LSN 差のどれかの上限）。standby は継続できず HOLD する（`FlareStandbyHoldCopy`）。standby の遅れ・経路・停止を直し、RUNBOOK の standby-hold の手順でユーザーが初期化する |
 
 注意:
 - master が替わる・再起動すると、新しい master の未接触の時計は就任時刻から 0 で始まる（長く動いた replica が昇格しても、すぐには鳴らない）。counter は node ごとなので、新しい master の系列として現れる（`increase` は系列の出現・再起動を扱える）。降格した旧 master の系列は消える。取り直しは新しい master から再び起きる。
@@ -453,6 +496,6 @@ E2E は `wal-standby-restore`（`flare_operator/FlareOperator/E2E/Tests/WalStand
 - master 側の metrics・警報は §8。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。
 - source の位置が 0（空の master）のときは cursor が 0 のままなので seed が受け入れられず、seed を繰り返す（初回 seed の再試行、またはユーザーの初期化の再試行。`reseed_min_interval_s` の間隔で）。実際の partition では起きない。
 - v4（計画的な切替で旧 master の tail を渡し切る）は別の作業で、未実装。負荷の下の計画的な切替で旧 master の tail に届かないときは、今は receipt が揃わず **hold** になる（自動では取り直さない）。
-- HOLD_COPY の kind E2E は `wal-standby-hold`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyHold.lean`、shard `wal-follow-hold`）: 初回 seed の latch、初回 seed の中断後の再起動、計画外 failover（master の強制削除＋delete-override 注釈）、同じ CR で全 copy を失って空の master になる場合、ユーザーの初期化。他の standby suite（`wal-standby-follow` `wal-standby-dial` `wal-standby-dial-roll-*`）は、取り直しが必要な場面で hold を確かめてからユーザーの初期化を行う。CI の dispatch は coder。
+- HOLD_COPY の kind E2E は `wal-standby-hold`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyHold.lean`、shard `wal-follow-hold`）: 初回 seed の latch、初回 seed の中断後の再起動、計画外 failover（master の強制削除＋delete-override 注釈）、同じ CR で全 copy を失って空の master になる場合、ユーザーの初期化。他の standby suite（`wal-standby-follow` `wal-standby-dial` `wal-standby-dial-roll-*`）は、取り直しが必要な場面で hold を確かめてからユーザーの初期化を行う（計画的な切替は tail drain で継続し、roll・cordon の suite は HOLD 0 を判定する）。tail drain の kind E2E は `wal-standby-retire`（shard `wal-follow-retire`）。CI の dispatch は coder。
 - kind の E2E は `wal-standby-follow`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyFollow.lean`）。CI の dispatch は coder。
 - 外部 follower に対するサーバ側の上限（`external-follower-*`）の kind E2E は `wal-standby-caps`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyCaps.lean`、shard `wal-follow`）。応答上限・max-followers 超過の拒否・snapshot 帯域（実測）・per-follower stats・クラスタ内 replica への無影響を本物の follower で示す。CI の dispatch は coder。

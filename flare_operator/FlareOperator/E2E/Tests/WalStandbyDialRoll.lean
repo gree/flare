@@ -22,11 +22,15 @@
          and cordon move on), the move completes, the same assertions.
 
   Reported (stderr and report.txt of the test's artifact directory), per partition: continuations
-  (continued_count delta) vs re-seeds (seed_count delta), FAIL CLOSED lines, and the longest time the
-  standby lagged the master (not following, or more than `lagOps` sequence numbers behind) as seen by
-  the samples. Re-seeds are recorded, never a failure: the standby HOLDS its copy when a planned
-  switch under load cannot be continued (the tail drain is a separate work item), the hold is reported and the
-  user's reset takes the new snapshot before the final comparison.
+  (continued_count delta), tail drains (retire_drained delta), holds (HOLD_COPY lines of the standby log, with
+  their reasons) and re-seeds (seed_count delta), FAIL CLOSED lines, and the longest time the standby lagged
+  the master (not following, or more than `lagOps` sequence numbers behind) as seen by the samples.
+
+  Judged (tail drain, design STANDBY-REVERSE-DIAL-V4): a planned switch with the normal grace must be
+  CONTINUED by the old master's tail: HOLD 0 and no re-seed in the whole operation, at least one continuation
+  (a master moved), and a tail drain for every continuation. A hold is reported with its reason (and is still
+  initialized by the user's reset so that the final comparison runs) but fails the test: the target of this
+  suite is 0.
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of these suites is the coder's.
 -/
@@ -539,6 +543,10 @@ private def operationRun (e : Env) (cordon : Bool) : IO TestResult := do
     seed0 := seed0 ++ [(p, ← seedCount e p)]
     cont0 := cont0 ++ [(p, (← statusNat e p "continued_count").getD 0)]
   let fc0 ← logCount e "FAIL CLOSED"
+  let holds0 ← logCount e "HOLD_COPY ("
+  let mut drain0 : List (Nat × Nat) := []
+  for p in e.parts do
+    drain0 := drain0 ++ [(p, (← statusNat e p "retire_drained").getD 0)]
   let rev0 ← stsRevision e
   c.conditions [s!"standby: dial, no cluster DNS; scenario {if cordon then "cordon + drain of the partition-0 master's node" else s!"pod template change (memory limit 2Gi -> {rolledMemory}), the operator's rolling"} under 2 x 150/s via {e.extHost}"]
   if !(← c.startLoad "roll" e.extHost 2 150) then return .fail (notSetUp "the write load did not start")
@@ -581,19 +589,31 @@ private def operationRun (e : Env) (cordon : Bool) : IO TestResult := do
   let acked := ackedOf res
   -- the report
   let mut rep : List String := [s!"suite {e.suite}: {if cordon then "cordon move" else "pod template roll"}, partitions {e.cfg.partitions}, operation {(tOpEnd - tOp) / 1000} s, {samples.length} samples (period ~1.5 s), ACKed writes {acked.length}"]
+  let mut totalConts := 0
+  let mut totalDrains := 0
+  let mut totalReseeds := 0
   for p in e.parts do
     let seq := (samples.map fun l => l.find? (·.p == p)).filterMap id
     let seedNow ← seedCount e p
     let contNow := (← statusNat e p "continued_count").getD 0
     let reseeds := seedNow - (seed0.lookup p).getD 0
     let conts := contNow - (cont0.lookup p).getD 0
+    let drains := ((← statusNat e p "retire_drained").getD 0) - (drain0.lookup p).getD 0
+    totalConts := totalConts + conts
+    totalDrains := totalDrains + drains
+    totalReseeds := totalReseeds + reseeds
     let (lag, gap) := lagOf seq
     let froms := (seq.map (·.connectedFrom)).eraseDups
     let held ← heldNow e p
     let holdWhy := (← statusField e p "hold_reason").getD "-"
-    rep := rep ++ [s!"partition {p}: held at the end {held} (reason {holdWhy}, kind {(← statusField e p "hold_kind").getD "-"}), continuations {conts}, re-seeds {reseeds}, longest lag {lag / 1000}.{(lag % 1000) / 100} s (lagging = not following or > {lagOps} sequence numbers behind), largest gap {gap}, masters connected from {froms.length}: {froms}"]
+    rep := rep ++ [s!"partition {p}: held at the end {held} (reason {holdWhy}, kind {(← statusField e p "hold_kind").getD "-"}), continuations {conts}, tail drains {drains}, re-seeds {reseeds}, longest lag {lag / 1000}.{(lag % 1000) / 100} s (lagging = not following or > {lagOps} sequence numbers behind), largest gap {gap}, masters connected from {froms.length}: {froms}"]
   let fcNow ← logCount e "FAIL CLOSED"
-  rep := rep ++ [s!"FAIL CLOSED lines in the standby log during the run: {fcNow - fc0}"]
+  let holdsNow ← logCount e "HOLD_COPY ("
+  let holdLines := (((← kubectlLogs standbyPod e.ns 200000).splitOn "\n").filter (containsSubstr · "HOLD_COPY (")).drop holds0
+  let holdWhy := holdLines.map fun l => (((l.splitOn "HOLD_COPY (").drop 1).headD "").takeWhile (· != ')')
+  rep := rep ++ [s!"FAIL CLOSED lines in the standby log during the run: {fcNow - fc0}",
+    s!"planned switches seen as continuations {totalConts}, tail drains {totalDrains}, HOLD_COPY {holdsNow - holds0} (target 0), re-seeds {totalReseeds}",
+    s!"HOLD_COPY lines: {holdWhy}"]
   for l in rep do
     IO.eprintln s!"# REPORT {l}"
     c.art "report.txt" l
@@ -607,7 +627,8 @@ private def operationRun (e : Env) (cordon : Bool) : IO TestResult := do
   if !vs.isEmpty then
     return .fail s!"the live copy was observed in a partial or inconsistent state: {"; ".intercalate (vs.take 5)} ({vs.length} violation(s), see violations.txt)"
   if acked.length < 1000 then return .fail (notSetUp s!"only {acked.length} ACKed writes")
-  -- a held partition is recorded (above) and then initialized by the user, so that equality is still checked
+  -- a held partition is recorded (above) and initialized by the user so that equality is still checked; it fails the
+  -- test below: planned switches with the normal grace are continued by the old master's tail (HOLD 0)
   for p in e.parts do
     if (← heldNow e p) then
       c.event s!"partition {p} is held (reason {(← statusField e p "hold_reason").getD "-"}); the user's reset takes a new snapshot"
@@ -619,9 +640,17 @@ private def operationRun (e : Env) (cordon : Bool) : IO TestResult := do
     let up ← waitForCondition s!"the master {mPod} counts its dial connection" 120 do
       return (← dialStat e mIp sIp "dial_connected") == some 1
     if !up then return .fail s!"the master {mPod} of partition {p} does not report dial_connected 1"
-  match ← verifyEqual e c acked with
-  | some why => return .fail why
-  | none => return .pass
+  if let some why ← verifyEqual e c acked then return .fail why
+  -- the judgement of the tail drain: no hold and no re-seed through the whole operation, every continuation by a drained tail
+  if holdsNow != holds0 then
+    return .fail s!"the standby held its copy during a planned {if cordon then "cordon move" else "roll"}: {holdsNow - holds0} HOLD_COPY ({holdWhy}); the old master's tail was not handed over (target 0)"
+  if totalReseeds != 0 then
+    return .fail s!"the standby took {totalReseeds} new snapshot(s) during a planned operation"
+  if totalConts == 0 then
+    return .fail (unobservable s!"no master moved as the standby saw it (continuations 0, tail drains {totalDrains}): the scenario did not exercise a handover")
+  if totalDrains < totalConts then
+    return .fail s!"{totalConts} continuation(s) but only {totalDrains} tail drain(s): a chain was continued without the old master's tail"
+  return .pass
 
 /-- `spec.externalFollower` of the suite (the lines are indented 4 spaces under it). -/
 private def crExternalFollowerYaml (sIp : String) : String :=

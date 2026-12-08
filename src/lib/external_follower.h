@@ -91,6 +91,23 @@ public:
 			snapshot_last_seconds(0), snapshots_active(0), dial(false), dial_connected(0), dial_failures(0) {}
 	};
 
+	// Tail drain of a demoted master toward a dialed standby (standby_retire_policy.h). Kept whether or not
+	// this node is a master now: the old master is exactly the node that is not, and its limit hits are what an
+	// alert must see. Counted per dial destination.
+	struct retire_record {
+		string		peer;
+		unsigned	retiring;				// 1 while a retiring is in progress
+		uint64_t	started;				// retirings begun (the pin taken)
+		uint64_t	acked;					// ended by the standby's ack of S
+		uint64_t	deadline;				// ended by the time limit
+		uint64_t	pin_bytes;				// ended by the pinned-WAL limit
+		uint64_t	lsn_gap;				// not begun / ended: the standby was too far from S
+		uint64_t	conn_error;				// the connection broke or a send did not finish
+		uint64_t	other;					// shutdown, superseded, another partition, no position
+		uint64_t	last_ms;				// duration of the last retiring
+		retire_record(): retiring(0), started(0), acked(0), deadline(0), pin_bytes(0), lsn_gap(0), conn_error(0), other(0), last_ms(0) {}
+	};
+
 	// A follower that has not made contact for this long no longer holds a
 	// slot of max_followers.
 	static const time_t kActiveWindowSec = 300;
@@ -101,6 +118,8 @@ private:
 	map<string, record>	_records;
 	bool				_master;		// this node is currently a partition master
 	master_listener		_listener;
+	uint64_t			_map_version;
+	map<string, retire_record>	_retires;
 
 public:
 	external_follower_registry();
@@ -129,7 +148,9 @@ public:
 	// last_contact = 0, counters kept); ever_contacted and last_contact_age
 	// therefore mean "in this master term". Losing mastership hides the series.
 	// `partition` is the partition this node is master of (-1 when it is not).
-	void note_master(bool master, time_t now = time(NULL), int partition = -1);
+	void note_master(bool master, time_t now = time(NULL), int partition = -1, uint64_t map_version = 0);
+	// the version of the node map of the last note_master (0 = not told): read by the master listener it calls
+	uint64_t last_map_version();
 	// Told after every note_master (outside the registry's lock, never blocking): flared's reverse
 	// dial starts and stops its connections with it.
 	void set_master_listener(master_listener l);
@@ -145,6 +166,14 @@ public:
 	void note_dial_failure(const string& peer);
 	// Losing mastership closes every dial connection
 	void note_dials_closed();
+
+	// Tail drain (see retire_record): `reason` is retire_reason_name(). begin = the pin was taken; end = it was
+	// released (an end without a begin counts too: the lsn limit refuses a tail before any pin).
+	void note_retire_begin(const string& peer);
+	void note_retire_end(const string& peer, const string& reason, uint64_t duration_ms, bool had_begun);
+	vector<retire_record> get_retire_records();
+	// "<field>" -> value for one record (op_stats prefixes "external_follower_retire.<peer>.")
+	static vector<pair<string, uint64_t> > retire_stats(const retire_record& r);
 
 	bool configured();
 	bool is_external(const string& peer);

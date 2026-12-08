@@ -162,6 +162,7 @@ namespace test_wal_standby {
 		string request;
 		bool more;
 		string server_incarnation;
+		uint64_t tail_end;
 	};
 
 	// the follower's side, as partition_runner::_follow_once does it
@@ -179,6 +180,7 @@ namespace test_wal_standby {
 		o.fault = op.get_wire_fault();
 		o.more = op.get_more_available();
 		o.server_incarnation = op.get_server_incarnation();
+		o.tail_end = op.get_tail_end();
 		o.request = static_cast<connection_sstream*>(cc.get())->get_output();
 		return o;
 	}
@@ -991,5 +993,162 @@ namespace test_wal_standby {
 		delete s;
 	}
 
+	// }}}
+
+	// {{{ the tail drain: a retiring source serves up to S and says TAIL_END (standby_retire_policy.h)
+	// the reply of a source that is retiring with last position `s`
+	string serve_retiring(fixture& f, uint64_t cursor, uint64_t s, uint64_t max_batches = 1000) {
+		char request[BUFSIZ];
+		snprintf(request, sizeof(request), " %llu %s %s %llu %llu\r\n", (unsigned long long)cursor, f.mid.c_str(), f.epoch.c_str(),
+			(unsigned long long)max_batches, (unsigned long long)(4 << 20));
+		shared_connection sc(new connection_sstream(request));
+		serving_sync_wal srv(sc, f.src);
+		cut_assert_equal_int(0, srv._parse_text_server_parameters());
+		srv.set_retire_tail(s);
+		srv._run_server();
+		return static_cast<connection_sstream*>(sc.get())->get_output();
+	}
+
+	void test_a_retiring_source_ends_its_reply_with_tail_end_and_the_follower_reaches_s_exactly() {
+		fixture f;
+		open_fixture(f, 10);
+		const uint64_t s = f.src->get_latest_sequence_number();
+		const string reply = serve_retiring(f, f.stg->get_repl_last_lsn(), s);
+		const string tail = "TAIL_END " + boost::lexical_cast<string>(s) + "\r\nEND\r\n";
+		cut_assert_equal_int(static_cast<int>(reply.size() - tail.size()), static_cast<int>(reply.rfind(tail)));
+		const outcome o = follow(f, reply);
+		cut_assert_equal_int(0, o.rc);
+		cut_assert_equal_int(op_repl_sync_wal::client_success, o.result);
+		cppcut_assert_equal(s, o.tail_end);
+		cppcut_assert_equal(s, f.stg->get_repl_last_lsn());
+		expect_prefix(f, 10, 10);
+		close_fixture(f);
+	}
+
+	void test_what_the_source_wrote_after_s_is_neither_sent_nor_counted() {
+		// the node applied a successor's writes after its demotion, in its own numbering: not the history of S
+		fixture f;
+		open_fixture(f, 10);
+		const uint64_t s = f.src->get_latest_sequence_number();
+		for (int i = 10; i < 16; i++) {
+			cut_assert_equal_int(0, set_key(f.src, "g" + boost::lexical_cast<string>(i), "later"));
+		}
+		cut_assert_true(f.src->get_latest_sequence_number() > s);
+		const string reply = serve_retiring(f, f.stg->get_repl_last_lsn(), s);
+		cut_assert_true(reply.find("later") == string::npos);
+		// the EPOCH line names S as the source's position, not the node's latest
+		const string epoch_line = "EPOCH " + f.epoch + " " + boost::lexical_cast<string>(s) + " ";
+		cut_assert_true(reply.find(epoch_line) != string::npos);
+		cut_assert_true(reply.find("MORE") == string::npos);
+		const outcome o = follow(f, reply);
+		cut_assert_equal_int(op_repl_sync_wal::client_success, o.result);
+		cppcut_assert_equal(s, o.tail_end);
+		cppcut_assert_equal(s, f.stg->get_repl_last_lsn());
+		expect_prefix(f, 10, 10);
+		cut_assert_false(has_key(f.stg, "g10"));
+		close_fixture(f);
+	}
+
+	void test_a_reply_cut_by_the_bounds_has_more_and_no_tail_end_until_s_is_covered() {
+		fixture f;
+		open_fixture(f, 10);
+		const uint64_t s = f.src->get_latest_sequence_number();
+		const string first = serve_retiring(f, f.stg->get_repl_last_lsn(), s, 4);
+		cut_assert_true(first.find("MORE\r\n") != string::npos);
+		cut_assert_true(first.find("TAIL_END") == string::npos);
+		outcome o = follow(f, first);
+		cut_assert_equal_int(op_repl_sync_wal::client_success, o.result);
+		cut_assert_true(o.more);
+		cppcut_assert_equal(static_cast<uint64_t>(0), o.tail_end);
+		cut_assert_true(f.stg->get_repl_last_lsn() < s);
+		// asking again from where it is: the rest, then TAIL_END
+		for (int i = 0; i < 5 && f.stg->get_repl_last_lsn() < s; i++) {
+			o = follow(f, serve_retiring(f, f.stg->get_repl_last_lsn(), s, 4));
+			cut_assert_equal_int(op_repl_sync_wal::client_success, o.result);
+		}
+		cppcut_assert_equal(s, f.stg->get_repl_last_lsn());
+		cppcut_assert_equal(s, o.tail_end);
+		expect_prefix(f, 10, 10);
+		close_fixture(f);
+	}
+
+	void test_a_follower_already_at_s_is_told_tail_end_at_once() {
+		fixture f;
+		open_fixture(f, 6);
+		const uint64_t s = f.src->get_latest_sequence_number();
+		cut_assert_equal_int(op_repl_sync_wal::client_success, follow(f, serve(f, f.stg->get_repl_last_lsn())).result);
+		cppcut_assert_equal(s, f.stg->get_repl_last_lsn());
+		const string reply = serve_retiring(f, s, s);
+		cut_assert_true(reply.find("LSN ") == string::npos);
+		const outcome o = follow(f, reply);
+		cut_assert_equal_int(op_repl_sync_wal::client_success, o.result);
+		cppcut_assert_equal(s, o.tail_end);
+		cppcut_assert_equal(s, f.stg->get_repl_last_lsn());
+		close_fixture(f);
+	}
+
+	void test_a_follower_past_s_is_refused_as_ahead() {
+		fixture f;
+		open_fixture(f, 6);
+		const uint64_t s = f.src->get_latest_sequence_number();
+		for (int i = 6; i < 9; i++) {
+			cut_assert_equal_int(0, set_key(f.src, "g" + boost::lexical_cast<string>(i), "later"));
+		}
+		const string reply = serve_retiring(f, s + 1, s);
+		cut_assert_true(reply.find("SERVER_ERROR lsn_ahead") != string::npos);
+		cut_assert_true(reply.find("TAIL_END") == string::npos);
+		close_fixture(f);
+	}
+
+	void test_a_source_that_is_not_retiring_never_says_tail_end() {
+		fixture f;
+		open_fixture(f, 5);
+		const string reply = serve(f, f.stg->get_repl_last_lsn());
+		cut_assert_true(reply.find("TAIL_END") == string::npos);
+		const outcome o = follow(f, reply);
+		cppcut_assert_equal(static_cast<uint64_t>(0), o.tail_end);
+		close_fixture(f);
+	}
+
+	// a retiring reply of 4 batches with `edit` applied to it, followed by a fresh follower
+	outcome follow_edited_tail(const std::string& what) {
+		fixture f;
+		open_fixture(f, 4);
+		const uint64_t s = f.src->get_latest_sequence_number();
+		const string good = serve_retiring(f, f.stg->get_repl_last_lsn(), s);
+		const string tail = "TAIL_END " + boost::lexical_cast<string>(s) + "\r\n";
+		const size_t at = good.rfind(tail);
+		cut_assert_true(at != string::npos);
+		string bad = good;
+		if (what == "malformed") {
+			bad.replace(at, tail.size(), "TAIL_END nonsense\r\n");
+		} else if (what == "repeated") {
+			bad.insert(at, tail);
+		} else {
+			// a batch after TAIL_END: the reply is not the tail of anything
+			bad.insert(at + tail.size(), record(good, 0));
+		}
+		const outcome o = follow(f, bad);
+		close_fixture(f);
+		return o;
+	}
+
+	void test_a_malformed_tail_end_is_a_wire_fault() {
+		const outcome o = follow_edited_tail("malformed");
+		cut_assert_equal_int(op_repl_sync_wal::client_wire_fault, o.result);
+		cut_assert_equal_string("tail_end_malformed", o.fault.c_str());
+	}
+
+	void test_a_repeated_tail_end_is_a_wire_fault() {
+		const outcome o = follow_edited_tail("repeated");
+		cut_assert_equal_int(op_repl_sync_wal::client_wire_fault, o.result);
+		cut_assert_equal_string("duplicate_tail_end", o.fault.c_str());
+	}
+
+	void test_a_batch_after_tail_end_is_a_wire_fault() {
+		const outcome o = follow_edited_tail("batch_after");
+		cut_assert_equal_int(op_repl_sync_wal::client_wire_fault, o.result);
+		cut_assert_equal_string("batch_after_tail_end", o.fault.c_str());
+	}
 	// }}}
 }

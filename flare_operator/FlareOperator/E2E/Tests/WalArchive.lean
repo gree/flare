@@ -1079,15 +1079,13 @@ spec:
 private def walJobs : IO (List String) :=
   return (← jobNames).filter (containsSubstr · s!"{cluster}-backup-wal-")
 
-/-- The operator Service's selector as a JSON object (to put back). -/
-private def operatorSelector : IO (Option String) := do
-  match ← kubectlGetJsonpath "svc" cfg.operatorName nsName "{.spec.selector}" with
-  | .ok v => return if v.trim.startsWith "{" then some v.trim else none
-  | .error _ => return none
-
-private def patchSelector (sel : String) : IO Bool := do
+/-- A merge patch of the operator Service's selector. The cut adds a key nothing
+    matches; putting it back means removing that key (`null`): a merge patch
+    with the original keys would leave the added one in place, and the Service
+    would stay without endpoints. -/
+private def patchSelector (entry : String) : IO Bool := do
   match ← kubectl ["patch", "svc", cfg.operatorName, "-n", nsName, "--type=merge", "-p",
-      s!"\{\"spec\":\{\"selector\":{sel}}}"] with
+      s!"\{\"spec\":\{\"selector\":\{{entry}}}}"] with
   | .ok _ => return true
   | .error _ => return false
 
@@ -1109,6 +1107,11 @@ private def overlapRetryTest : IO TestResult := do
       s!"echo 'forced {baseSeq} 0' > /wal/p0/out/needs-base; rm -f /wal/rebase-at"] with
   | .ok _ => pure ()
   | .error e => return .fail (notSetUp s!"needs-base could not be forced: {e.take 200}")
+  -- the forced mark clears only for a base NEWER than its lsn (`baseSeq`); an idle
+  -- cluster's next base has the same seq, so the archiver would ask again and again
+  let some ip ← masterIp | return .fail (notSetUp "no master's address")
+  let nW ← writeKeys cfg.debugPod nsName ip cfg.flarePort "t7" 20
+  if nW == 0 then return .fail (notSetUp "no write was answered: the next base cannot be newer")
   IO.sleep 25000   -- several 5 s passes
   let walDuring ← walJobs
   let upLog ← match ← kubectl ["logs", pod, "-n", nsName, "-c", "upload", "--tail=100"] with
@@ -1124,12 +1127,11 @@ private def overlapRetryTest : IO TestResult := do
   let back ← waitFollowing "a chain is followed on the new base" 420 (newerBase := 0)
   if !back then fails := fails ++ ["the archive did not follow a chain again after the new base"]
   -- (b) retry: the operator is unreachable for the first seconds of the Job
-  let some sel ← operatorSelector | return .fail (notSetUp "the operator Service's selector cannot be read")
-  if !(← patchSelector "{\"e2e-no-endpoints\":\"x\"}") then return .fail (notSetUp "the operator Service could not be cut")
+  if !(← patchSelector "\"e2e-no-endpoints\":\"x\"") then return .fail (notSetUp "the operator Service could not be cut")
   let name := s!"{cluster}-backup-e2e-retry"
   let created ← kubectl ["create", "job", name, s!"--from=cronjob/{cluster}-backup", "-n", nsName]
   IO.sleep 15000
-  let restored ← patchSelector sel
+  let restored ← patchSelector "\"e2e-no-endpoints\":null"
   if !restored then return .fail "the operator Service selector could not be restored"
   if let .error e := created then return .fail (notSetUp s!"could not create job {name}: {e.take 200}")
   let ok ← waitForCondition s!"backup job {name} succeeded" 300 do

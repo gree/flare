@@ -59,6 +59,7 @@ import FlareOperator.E2E.Tests.WalFollowRollover
 import FlareOperator.E2E.Tests.WalFollowDrain
 import FlareOperator.E2E.Tests.WalStandbyFollow
 import FlareOperator.E2E.Tests.WalStandbyDial
+import FlareOperator.E2E.Tests.WalStandbyHold
 import FlareOperator.E2E.Tests.WalStandbyDialRoll
 import FlareOperator.E2E.Tests.WalStandbyCaps
 import FlareOperator.E2E.Tests.WalStandbyRestore
@@ -170,4 +171,4 @@ def main (args : List String) : IO UInt32 :=
     Tests.SnapshotPushSeed.suite,
     Tests.SnapshotPushTailFailClosed.suite,
     Tests.WebhookTls.suite
-  ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyRestore.suite] ++ Tests.WalStandbyDialRoll.suites) args
+  ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyHold.suite, Tests.WalStandbyRestore.suite] ++ Tests.WalStandbyDialRoll.suites) args

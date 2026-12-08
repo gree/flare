@@ -276,7 +276,7 @@ const int kTailCatchUpSlices = 8;
  */
 class probe_evidence_source : public evidence_source {
 public:
-	probe_evidence_source(const asker& ask, int partition): _ask(ask), _partition(partition) {}
+	probe_evidence_source(const asker& ask, int partition, bool cluster_ok): _ask(ask), _partition(partition), _cluster_ok(cluster_ok) {}
 	virtual bool read(const chain_follower& f, const chain_master_view& m, chain_evidence& ev, chain_next_batch& nb) {
 		this->_reply = probe_reply();
 		if (!m.complete || m.epoch_reason != "continued" || f.epoch.empty() || f.epoch == "-" || m.epoch == f.epoch) {
@@ -291,7 +291,7 @@ public:
 		if (!parse_probe_reply(lines, r) || r.epoch != m.epoch || r.incarnation != m.incarnation || r.master_id != m.master_id) {
 			return false;
 		}
-		evidence_of_probe(r, this->_partition, ev, nb);
+		evidence_of_probe(r, this->_partition, ev, nb, this->_cluster_ok);
 		if (!ev.present) {
 			return false;
 		}
@@ -302,6 +302,7 @@ public:
 private:
 	asker		_ask;
 	int			_partition;
+	bool		_cluster_ok;
 	probe_reply	_reply;
 };
 
@@ -841,7 +842,7 @@ class partition_runner {
 public:
 	partition_runner(const config& c, const partition_config& p, int* stopping, dial_slot* slot = NULL):
 			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
-			_unprovable(0), _waits(0), _failclosed_noted(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
+			_unprovable(0), _waits(0), _latch_set(false), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
 		this->_st.phase = "starting";
@@ -905,7 +906,14 @@ private:
 	int						_backoff_ms;
 	unsigned				_unprovable;
 	unsigned				_waits;
-	bool					_failclosed_noted;
+	// HOLD_COPY (STANDBY-RESEED-POLICY)
+	bool					_latch_set;				// STANDBY_LATCH exists (or could not be read), or the state shows a seed was started
+	bool					_first_seed_running;	// this process wrote the latch and has not yet proven that seed
+	bool					_held;
+	bool					_reset_ignored = false;
+	hold_record				_hold;
+	bool					_reset_pending;
+	reset_request			_reset;
 	pthread_t				_thread;
 	bool					_thread_started;
 	pthread_mutex_t			_mu;
@@ -1021,11 +1029,207 @@ private:
 	}
 	// }}}
 
+	// {{{ HOLD_COPY: the latch, the hold, the user's reset (all next to the database, never in it)
+	std::string _file(const char* name) const { return this->_p.data_dir + "/" + name; }
+	static bool _read_file(const std::string& path, std::string& out) {
+		std::ifstream f(path.c_str());
+		if (!f) {
+			return false;
+		}
+		std::stringstream ss;
+		ss << f.rdbuf();
+		out = ss.str();
+		return true;
+	}
+	void _remove_file(const char* name) {
+		const std::string path = this->_file(name);
+		if (unlink(path.c_str()) < 0 && errno != ENOENT) {
+			this->_go_fatal(std::string("cannot remove ") + name);
+		}
+	}
+	void _load_latch() {
+		std::string text;
+		const bool exists = _read_file(this->_file(kLatchFileName), text);
+		bool readable = false;
+		this->_latch_set = latch_is_set(exists, text, this->_p.partition, this->_state.phase != state_record::phase_none, &readable);
+		if (exists && !readable) {
+			// a latch that cannot be read is NOT an absent latch
+			log_warning("partition %d: %s is not trustworthy -> read as SET (no automatic seed)", this->_p.partition, kLatchFileName);
+		} else if (!exists && this->_latch_set) {
+			// a directory that predates the latch: it was seeded
+			this->_write_latch();
+		}
+		pthread_mutex_lock(&this->_mu);
+		this->_st.latch_set = this->_latch_set;
+		pthread_mutex_unlock(&this->_mu);
+	}
+	bool _write_latch() {
+		latch_record l;
+		l.partition = this->_p.partition;
+		l.first_seed_unix = now_unix();
+		if (copy_fs::write_file_durable(this->_p.data_dir, kLatchFileName, format_latch(l)) != 0) {
+			this->_go_fatal(std::string("cannot write ") + kLatchFileName);
+			return false;
+		}
+		return true;
+	}
+	// before the first snapshot of this directory is asked for: the latch goes down durably FIRST
+	bool _begin_seed() {
+		if (this->_latch_set) {
+			return true;
+		}
+		if (!this->_write_latch()) {
+			return false;
+		}
+		this->_latch_set = true;
+		this->_first_seed_running = true;
+		pthread_mutex_lock(&this->_mu);
+		this->_st.latch_set = true;
+		pthread_mutex_unlock(&this->_mu);
+		log_notice("partition %d: the first seed starts: %s is written, this directory is never seeded automatically again", this->_p.partition, kLatchFileName);
+		return true;
+	}
+	void _load_hold() {
+		this->_held = false;
+		std::string text;
+		if (!_read_file(this->_file(kHoldFileName), text)) {
+			return;
+		}
+		hold_record h;
+		if (parse_hold(text, h) < 0 || h.partition != this->_p.partition) {
+			// an unreadable hold is a hold: the copy is not touched
+			h = hold_record();
+			h.partition = this->_p.partition;
+			h.reason = "hold_record_unreadable";
+			h.kind = "local_record";
+			h.since_unix = now_unix();
+			log_warning("partition %d: %s is not trustworthy -> the copy stays held", this->_p.partition, kHoldFileName);
+		} else if (this->_state.phase == state_record::phase_following && this->_state.seeded_unix >= h.since_unix) {
+			// seeded again after the hold began (the reset finished, the process stopped before it removed the file)
+			log_notice("partition %d: a stale %s (the copy was seeded after the hold began) is removed", this->_p.partition, kHoldFileName);
+			this->_remove_file(kHoldFileName);
+			return;
+		}
+		this->_held = true;
+		this->_hold = h;
+		this->_publish_hold();
+	}
+	void _publish_hold() {
+		pthread_mutex_lock(&this->_mu);
+		this->_st.hold = this->_held;
+		this->_st.hold_reason = this->_held ? this->_hold.reason : std::string();
+		this->_st.hold_kind = this->_held ? this->_hold.kind : std::string();
+		this->_st.hold_since_unix = this->_held ? this->_hold.since_unix : 0;
+		this->_st.reset_pending = this->_reset_pending;
+		pthread_mutex_unlock(&this->_mu);
+	}
+	// HOLD_COPY: nothing of the copy is touched, nothing is applied, the reason is recorded (and survives a restart)
+	void _enter_hold(const std::string& reason, const local_view& lv) {
+		hold_record h;
+		h.partition = this->_p.partition;
+		h.reason = reason;
+		h.kind = hold_kind(reason);
+		h.since_unix = now_unix();
+		h.epoch = lv.state.epoch.empty() ? lv.epoch : lv.state.epoch;
+		h.incarnation = lv.state.incarnation;
+		h.master_id = lv.state.master_id.empty() ? lv.master_id : lv.state.master_id;
+		h.cursor = lv.cursor;
+		h.source = this->_last_source;
+		if (copy_fs::write_file_durable(this->_p.data_dir, kHoldFileName, format_hold(h)) != 0) {
+			this->_go_fatal(std::string("cannot write ") + kHoldFileName);
+			return;
+		}
+		this->_held = true;
+		this->_hold = h;
+		this->_unprovable = 0;
+		this->_waits = 0;
+		this->_note_failclosed(reason);
+		this->_publish_hold();
+		this->_set_phase("hold");
+		log_err("partition %d: HOLD_COPY (%s, kind %s): the copy (cursor %llu, epoch %s, master_id %s) is kept untouched, nothing is applied and no snapshot is taken; "
+			"the user's `flared --wal-standby-reset` is the only way out", this->_p.partition, reason.c_str(), h.kind.c_str(),
+			(unsigned long long)lv.cursor, h.epoch.c_str(), h.master_id.c_str());
+	}
+	// a new request file (written by `flared --wal-standby-reset`) or one left by a restart
+	void _poll_reset() {
+		if (this->_reset_pending) {
+			return;
+		}
+		std::string text;
+		if (!_read_file(this->_file(kResetFileName), text)) {
+			return;
+		}
+		reset_request r;
+		if (parse_reset(text, r) < 0 || r.partition != this->_p.partition) {
+			// not a request (no reason, torn, another partition's): ignored and said so; the file is left for the user
+			if (!this->_reset_ignored) {
+				log_warning("partition %d: %s is not a valid request for this partition (reason required): ignored", this->_p.partition, kResetFileName);
+				this->_reset_ignored = true;
+			}
+			return;
+		}
+		this->_reset_ignored = false;
+		this->_reset = r;
+		this->_reset_pending = true;
+		pthread_mutex_lock(&this->_mu);
+		this->_st.reset_reason = r.reason;
+		pthread_mutex_unlock(&this->_mu);
+		this->_publish_hold();
+		log_notice("partition %d: the user's reset is requested by %s: %s", this->_p.partition, r.requested_by.c_str(), r.reason.c_str());
+	}
+	seed_gate _gate() {
+		seed_gate g;
+		g.latch_set = this->_latch_set;
+		g.copy_empty = this->_rdb->get_repl_last_lsn() == 0 && this->_rdb->count() == 0;
+		g.first_seed_running = this->_first_seed_running;
+		g.reset_requested = this->_reset_pending;
+		return g;
+	}
+	// the new copy is proven (STANDBY_STATE is `following`): the first seed is over, a hold is lifted, a reset is done
+	void _after_seed_proven() {
+		this->_first_seed_running = false;
+		const bool was_held = this->_held;
+		const hold_record before = this->_hold;
+		if (was_held) {
+			this->_held = false;
+			this->_remove_file(kHoldFileName);
+		}
+		const int64_t now = now_unix();
+		if (this->_reset_pending) {
+			std::string log_text;
+			_read_file(this->_file(kResetLogFileName), log_text);
+			char b[1024];
+			snprintf(b, sizeof(b), "reset partition=%d requested_unix=%lld requested_by=%s done_unix=%lld reason=%s was_held=%d held_reason=%s held_cursor=%llu cursor=%llu\n",
+				this->_p.partition, (long long)this->_reset.requested_unix, detail::dashed(this->_reset.requested_by).c_str(), (long long)now,
+				detail::dashed(this->_reset.reason).c_str(), was_held ? 1 : 0, was_held ? detail::dashed(before.reason).c_str() : "-",
+				(unsigned long long)(was_held ? before.cursor : 0), (unsigned long long)this->_rdb->get_repl_last_lsn());
+			copy_fs::write_file_durable(this->_p.data_dir, kResetLogFileName, log_text + b);
+			this->_remove_file(kResetFileName);
+			this->_reset_pending = false;
+			pthread_mutex_lock(&this->_mu);
+			this->_st.reset_count++;
+			this->_st.reset_unix = now;
+			pthread_mutex_unlock(&this->_mu);
+			log_notice("partition %d: the user's reset is done (%s): a new copy at cursor %llu", this->_p.partition, this->_reset.reason.c_str(),
+				(unsigned long long)this->_rdb->get_repl_last_lsn());
+		}
+		pthread_mutex_lock(&this->_mu);
+		this->_st.caught_up_unix = now;
+		this->_st.progress_unix = now;
+		pthread_mutex_unlock(&this->_mu);
+		this->_publish_hold();
+	}
+	// }}}
+
 	void _run() {
 		this->_load_state();
+		this->_load_latch();
+		this->_load_hold();
+		this->_poll_reset();
 		this->_last_seed_unix = this->_state.seeded_unix;
 		this->_publish_identity();
 		while (!this->_stop()) {
+			this->_poll_reset();
 			local_view lv = this->_local();
 			{
 				// a switch reached the database but not the state file (design §7-6)
@@ -1040,13 +1244,26 @@ private:
 					lv = this->_local();
 				}
 			}
-			const verdict v = check_local(lv);
-			if (v.act == act_reseed) {
-				if (this->_failclosed_noted && v.reason == "interrupted_snapshot") {
-					// the record was written by _reseed_now, which already said why
-					this->_failclosed_noted = false;
-				} else if (v.reason != "no_state") {
-					this->_note_failclosed(v.reason);
+			if (this->_reset_pending) {
+				// the user asked for it: the one way a copy is replaced (a seed that fails or is interrupted is tried again,
+				// the request stays until the new copy is proven)
+				if (!this->_seed("user_reset")) {
+					this->_set_phase("retry");
+					this->_backoff();
+				}
+				continue;
+			}
+			if (this->_held) {
+				this->_set_phase("hold");
+				this->_sleep_ms(500);
+				continue;
+			}
+			const verdict raw = check_local(lv);
+			if (raw.act == act_reseed) {
+				const verdict v = apply_seed_policy(raw, this->_gate());
+				if (v.act == act_hold) {
+					this->_enter_hold(v.reason, lv);
+					continue;
 				}
 				if (!this->_seed(v.reason)) {
 					this->_set_phase("retry");
@@ -1089,7 +1306,10 @@ private:
 			return false;
 		}
 		// The record goes down BEFORE the directory is touched: from here until
-		// the snapshot is proven, a restart re-seeds instead of continuing.
+		// the snapshot is proven, a restart holds the copy instead of continuing (and never seeds on its own).
+		if (!this->_begin_seed()) {
+			return false;
+		}
 		state_record seeding = this->_state;
 		seeding.phase = state_record::phase_seeding;
 		seeding.partition = this->_p.partition;
@@ -1172,6 +1392,7 @@ private:
 		if (!this->_store_state(following)) {
 			return false;
 		}
+		this->_after_seed_proven();
 		const uint64_t ms = now_ms() - t0;
 		pthread_mutex_lock(&this->_mu);
 		this->_st.snapshots++;
@@ -1231,6 +1452,9 @@ private:
 			return false;
 		}
 		// The record goes down BEFORE the directory is touched (as in pull mode)
+		if (!this->_begin_seed()) {
+			return false;
+		}
 		state_record seeding = this->_state;
 		seeding.phase = state_record::phase_seeding;
 		seeding.partition = this->_p.partition;
@@ -1407,6 +1631,7 @@ private:
 			return false;
 		}
 		lock.release();
+		this->_after_seed_proven();
 		const uint64_t ms = now_ms() - t0;
 		pthread_mutex_lock(&this->_mu);
 		this->_st.snapshots++;
@@ -1461,26 +1686,17 @@ private:
 	// anything but a good reply: look the master up again next time
 	void _forget_master() { this->_cache_port = 0; }
 
-	void _reseed_now(const std::string& reason) {
-		// the copy stays, nothing is applied; the next turn of the loop finds
-		// the record untrusted and seeds
-		this->_note_failclosed(reason);
-		this->_failclosed_noted = true;
-		state_record s = this->_state;
-		s.phase = state_record::phase_seeding;
-		s.attempt = "failclosed";
-		if (!this->_store_state(s)) {
-			return;
-		}
-		this->_unprovable = 0;
-		this->_waits = 0;
+	// The follower can no longer prove the copy it holds is the one it followed. A copy that was proven once is
+	// an established copy (the latch is set): it is HELD, never replaced by itself.
+	void _stop_applying(const std::string& reason) {
+		this->_enter_hold(reason, this->_local());
 	}
 
 	void _follow_once(const local_view& lv) {
 		std::string why;
 		if (!request_allowed(lv, why)) {
 			// never an empty expected epoch, never a request without a proven copy
-			this->_reseed_now("request_not_allowed:" + why);
+			this->_stop_applying("request_not_allowed:" + why);
 			return;
 		}
 		std::string host, fwhy;
@@ -1553,6 +1769,7 @@ private:
 			this->_st.last_contact_unix = now_unix();
 			if (cursor_after >= server_latest) {
 				this->_st.behind_since_unix = 0;
+				this->_st.caught_up_unix = now_unix();
 			} else if (this->_st.behind_since_unix == 0) {
 				this->_st.behind_since_unix = now_unix();
 			}
@@ -1560,6 +1777,9 @@ private:
 		}
 		pthread_mutex_lock(&this->_mu);
 		this->_st.cursor = cursor_after;
+		if (cursor_after > lv.cursor) {
+			this->_st.progress_unix = now_unix();
+		}
 		pthread_mutex_unlock(&this->_mu);
 
 		std::string detail;
@@ -1597,7 +1817,10 @@ private:
 					return ask_lines_on(shared_connection(sess->conn), read_ms, req, lines); })
 				: asker([host, port, connect_ms, read_ms](const char* req, std::vector<std::string>& lines) {
 					return ask_lines(host, port, connect_ms, read_ms, req, lines); }),
-				this->_p.partition);
+				this->_p.partition,
+				// the receipt's cluster binding: over the reverse dial the master named its cluster in its hello and it
+				// was checked at adoption; a pull follower is bound to the master it follows by the chain's own identity
+				sess ? (!this->_c.cluster_id.empty() && sess->hello.cluster_id == this->_c.cluster_id) : true);
 			local_view judged = lv;
 			{
 				// the switch can come while the last batches of the old chain are
@@ -1653,8 +1876,9 @@ private:
 			this->_backoff();
 			return;
 		case act_reseed:
+		case act_hold:
 			this->_forget_master();
-			this->_reseed_now(v.reason);
+			this->_stop_applying(v.reason);
 			return;
 		case act_continue:
 			return;						// handled above (the switch), never reaches here
@@ -1728,7 +1952,7 @@ private:
 		std::string result;
 		if (this->_rdb->standby_continue_chain(e, rec, result) != 0) {
 			this->_forget_master();
-			this->_reseed_now("continue_refused:" + result);
+			this->_stop_applying("continue_refused:" + result);
 			return;
 		}
 		state_record s = this->_state;
@@ -1761,6 +1985,22 @@ private:
 // }}}
 
 // {{{ the process
+namespace {
+// the status line (log + STANDBY_STATUS) and the metrics (STANDBY_METRICS, and metrics_dir/flare_standby_p<N>.prom for a textfile collector)
+void write_status(const config& c, partition_runner* r, int64_t now) {
+	const partition_status st = r->status();
+	const std::string line = format_status(st, now);
+	log_notice("%s", line.c_str());
+	const std::string& dir = r->config_of().data_dir;
+	copy_fs::write_file_durable(dir, kStatusFileName, line + "\n");
+	const std::string metrics = format_metrics(st, now);
+	copy_fs::write_file_durable(dir, kMetricsFileName, metrics);
+	if (!c.metrics_dir.empty()) {
+		copy_fs::write_file_durable(c.metrics_dir, std::string("flare_standby_p") + boost::lexical_cast<std::string>(st.partition) + ".prom", metrics);
+	}
+}
+}	// namespace
+
 standby::standby(const config& c): _c(c) {
 }
 
@@ -1773,6 +2013,10 @@ int standby::run(volatile sig_atomic_t* stop) {
 	if (validate_config(this->_c, err) < 0) {
 		log_err("wal-standby-follow: %s", err.c_str());
 		return exit_usage;
+	}
+	if (!this->_c.metrics_dir.empty() && mkdir_p(this->_c.metrics_dir) < 0) {
+		log_err("wal-standby-follow: cannot create metrics_dir %s: %s", this->_c.metrics_dir.c_str(), util::strerror(errno));
+		return exit_fatal;
 	}
 	int stopping = 0;
 	std::vector<partition_runner*> runners;
@@ -1831,9 +2075,7 @@ int standby::run(volatile sig_atomic_t* stop) {
 			if (now >= next_status) {
 				next_status = now + this->_c.status_interval_s;
 				for (size_t i = 0; i < runners.size(); i++) {
-					const std::string line = format_status(runners[i]->status(), now);
-					log_notice("%s", line.c_str());
-					copy_fs::write_file_durable(runners[i]->config_of().data_dir, kStatusFileName, line + "\n");
+					write_status(this->_c, runners[i], now);
 				}
 			}
 			usleep(200000);
@@ -1851,9 +2093,7 @@ int standby::run(volatile sig_atomic_t* stop) {
 		runners[i]->join();
 	}
 	for (size_t i = 0; i < runners.size(); i++) {
-		const std::string line = format_status(runners[i]->status(), now_unix());
-		log_notice("%s", line.c_str());
-		copy_fs::write_file_durable(runners[i]->config_of().data_dir, kStatusFileName, line + "\n");
+		write_status(this->_c, runners[i], now_unix());
 		delete runners[i];
 	}
 	for (size_t i = 0; i < slots.size(); i++) {
@@ -2161,6 +2401,82 @@ int main_restore(const char* config_path, const char* destination, int only_part
 		}
 	}
 	return rc;
+}
+// }}}
+
+// {{{ reset: the user's explicit initialization of ONE partition's copy
+int main_reset(const char* config_path, int partition, const char* reason, bool force) {
+	const char* usage = "usage: flared --wal-standby-reset CONFIG_FILE PARTITION REASON [--force]";
+	if (config_path == NULL || *config_path == '\0' || partition < 0 || reason == NULL || *reason == '\0') {
+		fprintf(stderr, "%s\n", usage);
+		return reset_exit_usage;
+	}
+	std::ifstream f(config_path);
+	if (!f) {
+		fprintf(stderr, "wal-standby-reset: cannot read %s\n", config_path);
+		return reset_exit_usage;
+	}
+	std::stringstream ss;
+	ss << f.rdbuf();
+	config c;
+	std::string err;
+	if (parse_config(ss.str(), c, err) < 0 || validate_config(c, err) < 0) {
+		fprintf(stderr, "wal-standby-reset: %s: %s\n", config_path, err.c_str());
+		return reset_exit_usage;
+	}
+	const partition_config* pc = NULL;
+	for (size_t i = 0; i < c.partitions.size(); i++) {
+		if (c.partitions[i].partition == partition) {
+			pc = &c.partitions[i];
+		}
+	}
+	if (pc == NULL) {
+		fprintf(stderr, "wal-standby-reset: partition %d is not in %s\n", partition, config_path);
+		return reset_exit_usage;
+	}
+	// what the user is about to throw away
+	state_record st;
+	const bool have_state = read_state_file(pc->data_dir, st) && st.partition == partition;
+	std::string hold_text;
+	hold_record hold;
+	bool held = false;
+	{
+		std::ifstream hf((pc->data_dir + "/" + kHoldFileName).c_str());
+		if (hf) {
+			std::stringstream hs;
+			hs << hf.rdbuf();
+			held = true;
+			hold_text = hs.str();
+			if (parse_hold(hold_text, hold) < 0) {
+				hold = hold_record();
+				hold.reason = "hold_record_unreadable";
+			}
+		}
+	}
+	if (held) {
+		printf("partition %d is held: reason=%s kind=%s since_unix=%lld cursor=%llu epoch=%s master_id=%s\n", partition,
+			detail::token(hold.reason).c_str(), detail::token(hold.kind).c_str(), (long long)hold.since_unix,
+			(unsigned long long)hold.cursor, detail::dashed(hold.epoch).c_str(), detail::dashed(hold.master_id).c_str());
+	}
+	if (!held && !force) {
+		fprintf(stderr, "wal-standby-reset: partition %d is not held%s. A reset REPLACES the copy in %s with a new snapshot of the master; "
+			"if that is what you want, add --force\n", partition, have_state ? " (its copy is being followed)" : "", pc->data_dir.c_str());
+		return reset_exit_not_held;
+	}
+	reset_request r;
+	r.partition = partition;
+	r.requested_unix = static_cast<int64_t>(time(NULL));
+	const char* user = getenv("USER");
+	r.requested_by = (user != NULL && *user != '\0') ? user : "unknown";
+	r.reason = reason;
+	if (mkdir_p(pc->data_dir) < 0 || copy_fs::write_file_durable(pc->data_dir, kResetFileName, format_reset(r)) != 0) {
+		fprintf(stderr, "wal-standby-reset: cannot write %s/%s: %s\n", pc->data_dir.c_str(), kResetFileName, util::strerror(errno));
+		return reset_exit_io;
+	}
+	printf("reset requested: partition=%d reason=%s requested_by=%s. The follower takes a new snapshot of the master and replaces the copy; "
+		"STANDBY_STATUS shows reset_pending=1 until it is proven (then reset_count rises and %s records it)\n",
+		partition, detail::token(r.reason).c_str(), detail::token(r.requested_by).c_str(), kResetLogFileName);
+	return reset_exit_ok;
 }
 // }}}
 

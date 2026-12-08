@@ -132,6 +132,7 @@ jobs:
             {"group":"wal-archive","suites":"wal-archive"},
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-dial,wal-standby-restore"},
             {"group":"wal-follow-dial-roll","suites":"wal-standby-dial-roll-p1,wal-standby-dial-roll-p2"},
+            {"group":"wal-follow-hold","suites":"wal-standby-hold"},
             {"group":"node-ops-standby-dial-cordon","suites":"wal-standby-dial-cordon-p2"},
             {"group":"continuous-replication","suites":"copy-retention-measure,continuous-replication,continuous-replication-scale,continuous-replication-sustained,continuous-replication-outage,continuous-replication-outage-tmpfs,visibility-bench"}
           ]'

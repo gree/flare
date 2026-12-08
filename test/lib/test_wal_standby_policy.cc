@@ -1173,6 +1173,26 @@ namespace test_wal_standby_policy {
 		cut_assert_not_null(strstr(format_status(n, 1000).c_str(), "progress_age_seconds=-1 rpo_estimate_seconds=-1"));
 	}
 
+	void test_rpo_of_a_held_copy_grows_after_a_restart() {
+		// the process restarted while the copy was held: nothing was confirmed in it, the hold's start is the floor
+		partition_status h;
+		h.partition = 0;
+		h.hold = true;
+		h.hold_since_unix = 900;
+		cut_assert_equal_int(100, static_cast<int>(rpo_estimate_seconds(h, 1000)));
+		cut_assert_equal_int(160, static_cast<int>(rpo_estimate_seconds(h, 1060)));
+		cut_assert_not_null(strstr(format_status(h, 1000).c_str(), "progress_age_seconds=100 rpo_estimate_seconds=100"));
+		cut_assert_not_null(strstr(format_status(h, 1060).c_str(), "progress_age_seconds=160 rpo_estimate_seconds=160"));
+		cut_assert_not_null(strstr(format_metrics(h, 1060).c_str(), "flare_standby_rpo_estimate_seconds{partition=\"0\"} 160\n"));
+		// confirmed earlier in this process: that time wins over the hold's start
+		h.caught_up_unix = 800;
+		cut_assert_equal_int(200, static_cast<int>(rpo_estimate_seconds(h, 1000)));
+		// not held and never confirmed: still unknown
+		h.hold = false;
+		h.caught_up_unix = 0;
+		cut_assert_equal_int(-1, static_cast<int>(rpo_estimate_seconds(h, 1000)));
+	}
+
 	void test_metrics_text() {
 		partition_status s;
 		s.partition = 4;

@@ -1438,10 +1438,18 @@ struct partition_status {
  *	difference is the supporting number. -1 = never confirmed in this process.
  */
 inline long long rpo_estimate_seconds(const partition_status& s, int64_t now_unix) {
-	if (s.caught_up_unix <= 0) {
+	// a held copy restarted: this process never confirmed it, but the copy is no newer than the moment the hold began
+	const int64_t since = s.caught_up_unix > 0 ? s.caught_up_unix : (s.hold ? s.hold_since_unix : 0);
+	if (since <= 0) {
 		return -1;
 	}
-	return now_unix >= s.caught_up_unix ? (long long)(now_unix - s.caught_up_unix) : 0;
+	return now_unix >= since ? (long long)(now_unix - since) : 0;
+}
+
+/** Seconds since the cursor last moved; a held copy that this process never saw move counts from the hold. -1 = unknown. */
+inline long long progress_age_seconds(const partition_status& s, int64_t now_unix) {
+	const int64_t since = s.progress_unix > 0 ? s.progress_unix : (s.hold ? s.hold_since_unix : 0);
+	return since > 0 && now_unix >= since ? (long long)(now_unix - since) : -1;
 }
 
 /**
@@ -1480,7 +1488,7 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 		continued_hid.empty() ? dash : continued_hid.c_str(),
 		s.hold ? 1 : 0, hold_reason.empty() ? dash : hold_reason.c_str(), hold_kind.empty() ? dash : hold_kind.c_str(),
 		(long long)s.hold_since_unix, s.latch_set ? 1 : 0,
-		s.progress_unix > 0 && now_unix >= s.progress_unix ? (long long)(now_unix - s.progress_unix) : -1LL,
+		progress_age_seconds(s, now_unix),
 		rpo_estimate_seconds(s, now_unix), s.reset_pending ? 1 : 0, (unsigned long long)s.reset_count, (long long)s.reset_unix,
 		reset_reason.empty() ? dash : reset_reason.c_str());
 	std::string out = b;
@@ -1509,7 +1517,7 @@ inline std::string format_metrics(const partition_status& s, int64_t now_unix) {
 	char b[512];
 	const uint64_t lag = s.source_latest > s.cursor ? s.source_latest - s.cursor : 0;
 	const long long age = s.last_contact_unix > 0 ? (long long)(now_unix - s.last_contact_unix) : -1;
-	const long long prog = s.progress_unix > 0 && now_unix >= s.progress_unix ? (long long)(now_unix - s.progress_unix) : -1;
+	const long long prog = progress_age_seconds(s, now_unix);
 	const long long hold_age = s.hold && s.hold_since_unix > 0 && now_unix >= s.hold_since_unix ? (long long)(now_unix - s.hold_since_unix) : 0;
 	struct { const char* name; const char* help; const char* type; } defs[] = {
 		{ "flare_standby_hold", "1 while the copy is held (kept untouched, nothing applied) until the user resets it", "gauge" },
@@ -1521,8 +1529,8 @@ inline std::string format_metrics(const partition_status& s, int64_t now_unix) {
 		{ "flare_standby_source_lsn", "the source's position at the last contact", "gauge" },
 		{ "flare_standby_lag_lsn", "source_lsn - cursor_lsn (not a time)", "gauge" },
 		{ "flare_standby_last_contact_age_seconds", "seconds since the last reply of the source (-1 = never)", "gauge" },
-		{ "flare_standby_last_progress_age_seconds", "seconds since the cursor last moved (-1 = not in this process)", "gauge" },
-		{ "flare_standby_rpo_estimate_seconds", "seconds since the copy was last confirmed at the source's position (-1 = never in this process)", "gauge" },
+		{ "flare_standby_last_progress_age_seconds", "seconds since the cursor last moved (-1 = unknown; a held copy counts from the hold)", "gauge" },
+		{ "flare_standby_rpo_estimate_seconds", "seconds since the copy was last confirmed at the source's position (-1 = unknown; a held copy counts from the hold)", "gauge" },
 		{ "flare_standby_snapshots_total", "snapshots taken by this process", "counter" },
 		{ "flare_standby_continued_total", "planned handovers continued without a snapshot", "counter" },
 		{ "flare_standby_failclosed_total", "times the follower stopped applying", "counter" },

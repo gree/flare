@@ -35,7 +35,8 @@
       mints no empty master (it reports the masterless partitions), nothing dials the standby, the
       standby takes no snapshot and the dump of each copy is the same as before the loss.
   H5  the user then approves an empty rebuild under the same CR (the operator stopped, node map, history
-      record and Lease deleted, the first build of this UID approved, FLARE_NODE_MAP_RESET=1): empty
+      record and Lease deleted, the first build of this UID approved, FLARE_NODE_MAP_RESET=1, then every
+      flared pod and PVC made new so that they register with the fresh operator): empty
       masters are seated and dial the standby with the same cluster_id (checked: hello received); the
       standby holds both partitions and does NOT overwrite its copy: the dump of each copy is the same
       as before the loss.
@@ -359,8 +360,10 @@ private def h4 : IO TestResult := do
 /-- The user's explicit approval to rebuild the cluster EMPTY under the same CR (RUNBOOK #node-map-lost: no copy,
     "accept a fresh start deliberately"): the operator is stopped, the node map, the history record and the Lease
     (the memory of the old cluster) are deleted, the first build of THIS FlareCluster (its UID) is approved and
-    FLARE_NODE_MAP_RESET=1 is set; the operator then starts fresh and seats empty masters, which dial the standby
-    with the same cluster_id. -/
+    FLARE_NODE_MAP_RESET=1 is set; the operator then starts fresh. Its pods must register with it (flared
+    registers once, at its start), so every flared pod and PVC is made new too; the first build then seats empty
+    masters, which dial the standby with the same cluster_id. (The `approved=` of the operator's history log is
+    the migration approval, a different annotation; a first build needs none.) -/
 private def approveEmptyRebuild (c : Ctx) : IO Bool := do
   let op := cfg.operatorName
   discard <| kubectl ["scale", "deployment", op, "-n", hns, "--replicas=0"]
@@ -376,7 +379,13 @@ private def approveEmptyRebuild (c : Ctx) : IO Bool := do
   discard <| kubectl ["set", "env", s!"deployment/{op}", "-n", hns, "FLARE_NODE_MAP_RESET=1"]
   c.event "approved: node map, history and Lease deleted, first build of this UID approved, FLARE_NODE_MAP_RESET=1"
   discard <| kubectl ["scale", "deployment", op, "-n", hns, "--replicas=1"]
-  kubectlRolloutStatus s!"deployment/{op}" hns 240
+  if !(← kubectlRolloutStatus s!"deployment/{op}" hns 240) then return false
+  -- flared registers with the operator once, at its start: the pods that ran under the old map are unknown to
+  -- the fresh operator (nodes=0, no copy of any partition), so the empty rebuild also makes every pod new
+  -- (empty PVCs): they register with the fresh operator, every copy reads empty and the first build seats
+  -- the masters (RUNBOOK #first-build-exception)
+  c.event "the operator is fresh: rebuilding every flared pod and PVC empty so that they register with it"
+  loseEveryCopy
 
 /-- H5: the user approves an empty rebuild under the same CR. Empty masters are seated, dial the standby (same
     cluster_id) and the standby HOLDS both partitions: it does not overwrite its copy with them. -/

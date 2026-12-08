@@ -403,9 +403,11 @@ namespace test_standby_dial {
 	// }}}
 
 	// {{{ the standby's configuration
-	static const char* const dial_config =
-		"mode = dial\nlisten = 0.0.0.0:12131\ncluster_id = uid-1\nallow_from = 10.0.0.0/8\n"
+	static const char* const dial_head =
+		"mode = dial\nlisten = 0.0.0.0:12131\ncluster_id = uid-1\nallow_from = 10.0.0.0/8\n";
+	static const char* const dial_parts =
 		"[partition 0]\ndata_dir = /d/p0\n[partition 1]\ndata_dir = /d/p1\n";
+	static const string dial_config = string(dial_head) + dial_parts;
 
 	void test_config_mode_dial()
 	{
@@ -420,6 +422,24 @@ namespace test_standby_dial {
 		config p;
 		cut_assert_equal_int(0, parse_config("discovery = a:1\n[partition 0]\ndata_dir = /d\n", p, err));
 		cut_assert_false(p.dial);
+	}
+
+	// the hold of a new master's hello for the old master's tail (tail drain)
+	void test_config_retire_drain_timeout()
+	{
+		config c;
+		string err;
+		cut_assert_equal_int(0, parse_config(dial_config, c, err));
+		cut_assert_equal_int(30000, c.retire_drain_timeout_ms);
+		cut_assert_equal_int(0, validate_config(c, err));
+		cut_assert_equal_int(0, parse_config(string(dial_head) + "retire_drain_timeout_ms = 5000\n" + dial_parts, c, err));
+		cut_assert_equal_int(5000, c.retire_drain_timeout_ms);
+		cut_assert_equal_int(0, validate_config(c, err));
+		// out of range: refused rather than held for ever or not at all
+		cut_assert_equal_int(0, parse_config(string(dial_head) + "retire_drain_timeout_ms = 999\n" + dial_parts, c, err));
+		cut_assert_equal_int(-1, validate_config(c, err));
+		cut_assert_equal_int(0, parse_config(string(dial_head) + "retire_drain_timeout_ms = 600001\n" + dial_parts, c, err));
+		cut_assert_equal_int(-1, validate_config(c, err));
 	}
 
 	void test_config_mode_dial_requires_its_keys()

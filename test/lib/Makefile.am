@@ -54,6 +54,7 @@ noinst_LTLIBRARIES =	\
 	test_wal_standby_policy.la	\
 	test_standby_dial.la	\
 	test_standby_retire.la	\
+	test_standby_hold.la	\
 	test_copy_protection.la	\
 	test_handler_reconstruction.la	\
 	test_copy_switch.la	\
@@ -155,6 +156,7 @@ test_chain_continuation_la_SOURCES	= test_chain_continuation.cc
 test_wal_standby_policy_la_SOURCES	= test_wal_standby_policy.cc
 test_standby_dial_la_SOURCES	= test_standby_dial.cc
 test_standby_retire_la_SOURCES	= test_standby_retire.cc
+test_standby_hold_la_SOURCES	= test_standby_hold.cc
 test_copy_protection_la_SOURCES	= test_copy_protection.cc
 test_handler_reconstruction_la_SOURCES	= test_handler_reconstruction.cc mock_cluster.cc
 test_copy_switch_la_SOURCES	= test_copy_switch.cc

@@ -23,8 +23,9 @@
   R1  the standby is CUT OFF from the old master (packets dropped between their addresses, both directions)
       from before the switch until 45 s after it: V1 comes while the standby cannot read. Asserted: 0 write
       errors and a master-less window like the baseline (+3 s); the old master's retiring (while sampled) lasts
-      at most the 30 s limit (+ sampling slack) and ends; the new master's hello is held and then adopted at the
-      hold limit (retire_hold_timeouts >= 1); the standby does NOT re-seed (seed_count and the seed log
+      at most the 30 s limit (+ sampling slack) and ends; the new master's hello is held (retire_holds +1) and adopted
+      when the stuck old session ends or at the hold limit, whichever is first, with no acknowledged tail
+      (retire_drained unchanged); the standby does NOT re-seed (seed_count and the seed log
       unchanged) and HOLDS partition 0 with a reason; after the cut is removed the user's reset takes the new
       snapshot and the standby equals the master with every ACKed write.
   R2  the standby is SIGKILLed (its process restarts from the durable state) a few seconds after the switch
@@ -35,7 +36,7 @@
       errors, a baseline window, the standby HOLDS partition 0 with a reason and does not re-seed, its copy is
       intact (same keys as before the switch, dumped), then the user's reset and equality.
 
-  The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
+  The kind pods cannot be run from a build pod: the CI dispatch of this suite is the coder's.
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -142,11 +143,13 @@ structure Before where
   seedLog : Nat
   failclosed : Nat
   holdTimeouts : Nat
+  holds0 : Nat
 
 private def before : IO Before := do
   return { seed := ← seedCount 0, cont := (← statusNat 0 "continued_count").getD 0,
            drained := (← statusNat 0 "retire_drained").getD 0, holds := ← holdsLogged, seedLog := ← seedLogged,
-           failclosed := ← failclosedLogged, holdTimeouts := (← statusNat 0 "retire_hold_timeouts").getD 0 }
+           failclosed := ← failclosedLogged, holdTimeouts := (← statusNat 0 "retire_hold_timeouts").getD 0,
+           holds0 := (← statusNat 0 "retire_holds").getD 0 }
 
 /-- The partition-0 master is switched (the node guard's ordered handover) under write load; `disturb` runs just
     before the delete (with the old master's pod and IP), `during` runs concurrently with the switch. The old
@@ -286,10 +289,14 @@ private def r1 : IO TestResult := do
     if !held then
       return .fail s!"the standby did not hold although it could not read the old master's tail ({← holdText 0}; continued_count {b.cont} -> {(← statusNat 0 "continued_count").getD 0}; status {(← status 0).getD "none"})"
     if let some why ← noReseed b then return .fail why
-    c.event s!"held: {← holdText 0}; retire_holds {(← statusNat 0 "retire_holds").getD 0}, retire_hold_timeouts {b.holdTimeouts} -> {(← statusNat 0 "retire_hold_timeouts").getD 0}"
+    c.event s!"held: {← holdText 0}; retire_holds {b.holds0} -> {(← statusNat 0 "retire_holds").getD 0}, retire_hold_timeouts {b.holdTimeouts} -> {(← statusNat 0 "retire_hold_timeouts").getD 0}, retire_drained {b.drained} -> {(← statusNat 0 "retire_drained").getD 0}"
     if ((← statusField 0 "hold_reason").getD "-") == "-" then return .fail "the hold has no reason"
-    if (← statusNat 0 "retire_hold_timeouts").getD 0 < b.holdTimeouts + 1 then
-      return .fail "the new master's hello was not held and adopted at the hold's time limit (retire_hold_timeouts did not grow)"
+    -- the new master's hello waited for the old tail (it was held), the tail was never acknowledged, and the hello was adopted
+    -- when the stuck old session ended (the standby's read timeout) or at the hold's limit: whichever came first
+    if (← statusNat 0 "retire_holds").getD 0 < b.holds0 + 1 then
+      return .fail "the new master's hello was not held while the old session was alive (retire_holds did not grow)"
+    if (← statusNat 0 "retire_drained").getD 0 != b.drained then
+      return .fail "the old master's tail was acknowledged although the standby was cut off from it"
     if let some why ← settle c then return .fail why
     verifyEqual c (ackedOf o.res) >>= fun | some why => return .fail why | none => return .pass
 

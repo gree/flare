@@ -565,6 +565,9 @@ namespace test_standby_retire {
 		v = live_session();
 		v.attempt_in_flight = true;
 		cut_assert_equal_int(dial::hold_adopt_now, dial::decide_hold(v));			// a re-seed in flight is void across a switch
+		v = live_session();
+		v.incoming_is_copy_history = true;
+		cut_assert_equal_int(dial::hold_adopt_now, dial::decide_hold(v));			// the old master dialing again after a rollback
 	}
 
 	void test_hold_then_read_to_the_end_then_adopt_in_that_order()

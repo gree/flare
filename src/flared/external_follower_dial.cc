@@ -585,7 +585,7 @@ struct external_follower_dialer::worker {
 			log_notice("reverse dial to %s:%d: connected, session %llu (partition %d, epoch %s)", this->t.host.c_str(), this->t.port,
 				(unsigned long long)this->session_gen, partition, h.id.epoch.c_str());
 			c->set_read_timeout(kSessionReadMs);
-			static const char* const allowed[] = { "repl_sync_wal", "repl_continuation", "stats", "repl_snapshot_request" };
+			static const char* const allowed[] = { "repl_sync_wal", "repl_continuation", "stats", "repl_snapshot_request", "repl_retired_ack" };
 			this->serve(c, allowed, sizeof(allowed) / sizeof(allowed[0]), false, true);
 			// the end of a retiring (an ack, a limit, a broken connection, the process stopping): the pin goes, the end is reported
 			this->retire_fail_on_exit();

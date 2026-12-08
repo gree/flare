@@ -37,6 +37,7 @@ libflare_la_SOURCES = \
 	wal_standby_policy.h \
 	standby_dial_policy.h \
 	standby_retire_policy.h \
+	wal_standby_dial_slot.h \
 	copy_protection.h \
 	copy_switch.h copy_switch_fs.h copy_switch.cc copy_capacity.h copy_discard_grant.h \
 	wal_pin.h wal_pin.cc \

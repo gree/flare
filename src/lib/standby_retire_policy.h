@@ -494,7 +494,9 @@ struct hold_view {
 	bool		current_drained;	// TAIL_END was received, S applied and acked: nothing more to read from it
 	bool		same_identity;		// the hello names the identity of the current connection (a reconnect)
 	bool		attempt_in_flight;	// a re-seed attempt of the current session is running (it cannot go on across a switch)
-	hold_view(): has_current(false), current_alive(false), current_drained(false), same_identity(false), attempt_in_flight(false) {}
+	bool		incoming_is_copy_history;	// the hello names the history the COPY is still on (the old master after a rollback)
+	hold_view(): has_current(false), current_alive(false), current_drained(false), same_identity(false), attempt_in_flight(false),
+		incoming_is_copy_history(false) {}
 };
 
 enum hold_decision {
@@ -505,10 +507,11 @@ enum hold_decision {
 /**
  *	A hello of ANOTHER master (identity differs) while the current session is alive and not yet read
  *	to its end is held. A reconnect of the same master, no current session, a session that is gone or
- *	drained, a snapshot attempt in flight (a switch voids it anyway) are adopted at once.
+ *	drained, a snapshot attempt in flight (a switch voids it anyway), and the history the copy itself is still on (the old
+ *	master dialing again after a rollback: there is no tail to wait for on the session it replaces) are adopted at once.
  */
 inline hold_decision decide_hold(const hold_view& v) {
-	if (!v.has_current || !v.current_alive || v.current_drained || v.same_identity || v.attempt_in_flight) {
+	if (!v.has_current || !v.current_alive || v.current_drained || v.same_identity || v.attempt_in_flight || v.incoming_is_copy_history) {
 		return hold_adopt_now;
 	}
 	return hold_wait;

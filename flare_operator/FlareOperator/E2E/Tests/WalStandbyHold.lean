@@ -264,8 +264,13 @@ private def h3 : IO TestResult := do
   if !(← waitForCondition "partition 0 is held (left by H2)" 120 (heldNow 0)) then
     return .fail (notSetUp "partition 0 is not held (H2 did not leave the hold)")
   let seed0 ← seedCount 0
+  -- right after H2's restart the status line can show the hold before its reason and cursor are filled in:
+  -- read them once both are there (bounded), they are what the reset log must record
+  discard <| waitForCondition "the held status shows its reason and cursor" 60 do
+    return (← holdReason 0) != "-" && (← holdReason 0) != "" && (← statusNat 0 "cursor").getD 0 > 0
   let heldWhy ← holdReason 0
   let heldCursor := (← statusNat 0 "cursor").getD 0
+  c.event s!"held before the reset: reason {heldWhy}, cursor {heldCursor}"
   if !(← resetCopy 0 "e2e-after-failover") then return .fail "the reset command failed"
   if (← statusField 0 "reset_pending") != some "1" && (← heldNow 0) then
     c.event "reset_pending not seen yet (the follower had not picked the request up)"

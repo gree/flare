@@ -31,6 +31,8 @@
 #include <sys/socket.h>
 #include <connection_tcp.h>
 
+#include <fstream>
+#include <sstream>
 #include <boost/lexical_cast.hpp>
 
 using namespace std;
@@ -1149,6 +1151,118 @@ namespace test_wal_standby {
 		const outcome o = follow_edited_tail("batch_after");
 		cut_assert_equal_int(op_repl_sync_wal::client_wire_fault, o.result);
 		cut_assert_equal_string("batch_after_tail_end", o.fault.c_str());
+	}
+	// }}}
+
+	// {{{ a held copy after a restart (the process, not the policy): hold 1 and phase hold from the first status, nothing applied
+	struct standby_process {
+		string		config_path;
+		volatile sig_atomic_t	stop;
+		int			rc;
+		pthread_t	thread;
+		standby_process(): stop(0), rc(-1) {}
+	};
+	void* run_standby_process(void* arg) {
+		standby_process* sp = static_cast<standby_process*>(arg);
+		sp->rc = wal_standby::main_standby(sp->config_path.c_str(), &sp->stop);
+		return NULL;
+	}
+	string read_whole(const string& path) {
+		ifstream f(path.c_str());
+		stringstream ss;
+		ss << f.rdbuf();
+		return ss.str();
+	}
+	// the value of `key=` in a status line, "" when the line has none
+	string status_value(const string& line, const string& key) {
+		const string k = " " + key + "=";
+		const size_t b = line.find(k);
+		if (b == string::npos) {
+			return "";
+		}
+		const size_t e = line.find(' ', b + k.size());
+		return line.substr(b + k.size(), e == string::npos ? string::npos : e - b - k.size());
+	}
+
+	void test_a_held_copy_is_held_from_the_first_status_after_a_restart() {
+		const string root = "tmp_standby_hold_restart";
+		cut_remove_path(root.c_str(), NULL);
+		mkdir(root.c_str(), 0700);
+		char cwd[4096];
+		cut_assert_not_null(getcwd(cwd, sizeof(cwd)));
+		const string dir = string(cwd) + "/" + root + "/p0";
+		// a held copy of 5 keys, as the process before the restart left it
+		{
+			storage_rocksdb* s = make_rocksdb(dir.c_str());
+			for (int i = 0; i < 5; i++) {
+				cut_assert_equal_int(0, set_key(s, "k" + boost::lexical_cast<string>(i), "v" + boost::lexical_cast<string>(i)));
+			}
+			s->close();
+			delete s;
+		}
+		const uint64_t cursor_before = [&]() {
+			storage_rocksdb* s = make_rocksdb(dir.c_str());
+			const uint64_t c = s->get_repl_last_lsn();
+			s->close();
+			delete s;
+			return c;
+		}();
+		hold_record h;
+		h.partition = 0;
+		h.reason = "master_id_mismatch/not_continued";
+		h.kind = hold_kind(h.reason);
+		h.since_unix = time(NULL) - 100;
+		h.master_id = "M1";
+		h.cursor = cursor_before;
+		{
+			ofstream f((dir + "/" + kHoldFileName).c_str());
+			f << format_hold(h);
+		}
+		standby_process sp;
+		sp.config_path = string(cwd) + "/" + root + "/standby.conf";
+		{
+			ofstream f(sp.config_path.c_str());
+			f << "mode = dial\nlisten = 127.0.0.1:" << (30000 + getpid() % 20000) << "\ncluster_id = c1\nallow_from = 127.0.0.0/8\n"
+				<< "status_interval_s = 1\nblock_cache_mb = 8\nwrite_buffer_mb = 8\n[partition 0]\ndata_dir = " << dir << "\n";
+		}
+		cut_assert_equal_int(0, pthread_create(&sp.thread, NULL, &run_standby_process, &sp));
+		// every status line the process writes says hold 1 and phase hold (there is no master: no hello will come); the file
+		// is not there before the first line, and the first line is not a hold 0
+		int reads = 0;
+		string last;
+		for (int i = 0; i < 400 && reads < 4; i++) {
+			usleep(25000);
+			const string line = read_whole(dir + "/" + kStatusFileName);
+			if (line.empty() || line == last) {
+				continue;
+			}
+			last = line;
+			reads++;
+			cut_assert_equal_string("1", status_value(line, "hold").c_str(), line.c_str());
+			cut_assert_equal_string("hold", status_value(line, "phase").c_str(), line.c_str());
+			cut_assert_equal_string("master_id_mismatch/not_continued", status_value(line, "hold_reason").c_str(), line.c_str());
+		}
+		sp.stop = 1;
+		pthread_join(sp.thread, NULL);
+		cppcut_assert_operator(1, <=, reads);
+		cut_assert_equal_int(0, sp.rc);
+		// the stop's last status is the hold too, and the hold record and the copy are as they were
+		const string fin = read_whole(dir + "/" + kStatusFileName);
+		cut_assert_equal_string("1", status_value(fin, "hold").c_str(), fin.c_str());
+		cut_assert_equal_string("0", status_value(fin, "snapshots").c_str(), fin.c_str());
+		hold_record again;
+		cut_assert_equal_int(0, parse_hold(read_whole(dir + "/" + kHoldFileName), again));
+		cut_assert_equal_int(static_cast<int>(h.since_unix), static_cast<int>(again.since_unix));
+		storage_rocksdb* s = make_rocksdb(dir.c_str());
+		cppcut_assert_equal(cursor_before, s->get_repl_last_lsn());
+		for (int i = 0; i < 5; i++) {
+			string v;
+			cut_assert_true(has_key(s, "k" + boost::lexical_cast<string>(i), &v));
+			cut_assert_equal_string(("v" + boost::lexical_cast<string>(i)).c_str(), v.c_str());
+		}
+		s->close();
+		delete s;
+		cut_remove_path(root.c_str(), NULL);
 	}
 	// }}}
 }

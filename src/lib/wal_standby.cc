@@ -619,7 +619,7 @@ namespace {
 class partition_runner {
 public:
 	partition_runner(const config& c, const partition_config& p, int* stopping, dial_slot* slot = NULL):
-			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
+			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _loaded(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
 			_unprovable(0), _waits(0), _planned_tail_s(0), _latch_set(false), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
@@ -663,6 +663,8 @@ public:
 		}
 	}
 	bool fatal() const { return flag_get(&this->_fatal); }
+	// the state, the latch and the hold are read: only now is the status the copy's (before it, a hold would show as 0)
+	bool loaded() const { return flag_get(&this->_loaded); }
 
 	partition_status status() {
 		pthread_mutex_lock(&this->_mu);
@@ -683,6 +685,7 @@ private:
 	dial_slot*				_slot;			// reverse dial: the connection the master dialed (NULL = pull)
 	storage_rocksdb*		_rdb;
 	int						_fatal;			// set by the worker, read by the main thread: flag_get / flag_set only
+	int						_loaded;		// the same: the files next to the database are read
 	state_record			_state;
 	int64_t					_last_seed_unix;
 	int						_backoff_ms;
@@ -917,6 +920,8 @@ private:
 		this->_held = true;
 		this->_hold = h;
 		this->_publish_hold();
+		log_notice("partition %d: HOLD_COPY restored from %s (%s, kind %s, since %lld, cursor %llu): nothing is applied until the user's reset", this->_p.partition,
+			kHoldFileName, h.reason.c_str(), h.kind.c_str(), (long long)h.since_unix, (unsigned long long)h.cursor);
 	}
 	void _publish_hold() {
 		pthread_mutex_lock(&this->_mu);
@@ -1035,6 +1040,11 @@ private:
 		this->_poll_reset();
 		this->_last_seed_unix = this->_state.seeded_unix;
 		this->_publish_identity();
+		if (this->_held) {
+			// from the first status on: a held copy shows phase hold and hold 1 at once, not after a hello
+			this->_set_phase("hold");
+		}
+		flag_set(&this->_loaded);
 		while (!this->_stop()) {
 			this->_poll_reset();
 			local_view lv = this->_local();
@@ -1968,6 +1978,18 @@ int standby::run(volatile sig_atomic_t* stop) {
 			this->_c.dial ? " (mode dial: the master connects here)" : "",
 			(unsigned long long)this->_c.max_batches, (unsigned long long)this->_c.max_response_bytes);
 		int64_t next_status = 0;
+		// the first status line is written when every partition has read its files (hold, state): a restart never publishes
+		// a held copy as hold 0 for the interval between the process starting and the thread reading STANDBY_HOLD
+		for (int waited = 0; waited < 3000; waited++) {
+			bool all = true;
+			for (size_t i = 0; i < runners.size(); i++) {
+				all = all && (runners[i]->loaded() || runners[i]->fatal());
+			}
+			if (all || *stop) {
+				break;
+			}
+			usleep(10000);
+		}
 		for (;;) {
 			if (*stop) {
 				break;
@@ -2002,7 +2024,10 @@ int standby::run(volatile sig_atomic_t* stop) {
 		runners[i]->join();
 	}
 	for (size_t i = 0; i < runners.size(); i++) {
-		write_status(this->_c, runners[i], now_unix());
+		if (runners[i]->loaded()) {
+			// a runner stopped before it read its files knows nothing of the hold: its status must not replace the last true one
+			write_status(this->_c, runners[i], now_unix());
+		}
 		delete runners[i];
 	}
 	for (size_t i = 0; i < slots.size(); i++) {

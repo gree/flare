@@ -106,6 +106,15 @@ structure ClusterConfig where
       cluster the OPERATOR provisions (a blue/green migration target copies
       the source CR's spec.rocksdb). -/
   reserveInCr : Bool := false
+  /-- More `spec.rocksdb` lines in the CR (YAML, each indented 4 spaces, one
+      per line): the startup-only options a suite would otherwise put in
+      `extraFlaredConf`, which the operator drops at its first rewrite once the
+      CR owns extra.conf. Implies the rocksdb block (like `reserveInCr`). -/
+  crRocksdbExtra : String := ""
+  /-- A `spec.externalFollower` block in the CR (YAML, each line indented 4
+      spaces, e.g. `    peers: [10.0.0.5]`): the operator writes the
+      external-follower-* lines into extra.conf. Empty = no block. -/
+  crExternalFollower : String := ""
   /-- preStop drain window (seconds). >0 adds a `sleep {drainSeconds}` preStop
       hook so flared stays alive+Ready while Terminating — the window the
       operator's graceful drain (demote leaving master to a live proxy, promote
@@ -170,6 +179,8 @@ structure ClusterConfig where
       it disabled. -/
   nodeReplacement : Bool := false
   nodeReplacementMinCopies : Nat := 3
+  /-- nodeReplacement.unschedulableSwitchSeconds (keep → reseed after this) -/
+  nodeReplacementSwitchSeconds : Nat := 60
   tlsSidecarImage : String := "alpine/socat:1.8.0.0"
   deriving Repr
 
@@ -334,7 +345,8 @@ def operatorDeploymentYaml (cfg : ClusterConfig) : String :=
       [("FLARE_NODE_GUARD", "on"), ("FLARE_WEBHOOK_PORT", "9444"), ("FLARE_OPERATOR_SERVICE_ACCOUNT", "flare-operator"),
        ("FLARE_RECEIPT_KEY_SECRET", s!"{cfg.operatorName}-receipt-key")]
     else []) ++ (if cfg.nodeReplacement then
-      [("FLARE_NODE_REPLACEMENT_MIN_COPIES", toString cfg.nodeReplacementMinCopies)]
+      [("FLARE_NODE_REPLACEMENT_MIN_COPIES", toString cfg.nodeReplacementMinCopies),
+       ("FLARE_NODE_REPLACEMENT_UNSCHEDULABLE_SWITCH_SECONDS", toString cfg.nodeReplacementSwitchSeconds)]
     else [("FLARE_NODE_REPLACEMENT", "off")])
   let envBlock :=
     if env.isEmpty then ""
@@ -706,15 +718,17 @@ metadata:
 spec:
   partitions: {cfg.partitions}
   replicas: {cfg.replicas}" ++
-  (if cfg.readUnavailableError || cfg.reserveInCr then
+  (if cfg.readUnavailableError || cfg.reserveInCr || !cfg.crRocksdbExtra.isEmpty || !cfg.crExternalFollower.isEmpty then
     "\n  rocksdb:" ++ (if cfg.readUnavailableError then "\n    readUnavailableError: true" else "") ++
       -- the operator owns extra.conf once the CR has a rocksdb block: the
       -- default follow goes in the CR too, or its rewrite would drop it
       (if cfg.walFollowByDefault then "\n    replIdentityForward: true\n    replFollowEnabled: true\n    replFollowPollIntervalUsec: 200000" else "") ++
       (match cfg.rebuildReserveBytes with
        | some n => s!"\n    rebuildReserveBytes: {n}"
-       | none => "")
-   else "")
+       | none => "") ++
+      (if cfg.crRocksdbExtra.isEmpty then "" else "\n" ++ cfg.crRocksdbExtra)
+   else "") ++
+  (if cfg.crExternalFollower.isEmpty then "" else "\n  externalFollower:\n" ++ cfg.crExternalFollower)
 
 /-- Generate partition Service YAML for a single partition. -/
 def partitionServiceYaml (cfg : ClusterConfig) (partIdx : Nat) : String :=

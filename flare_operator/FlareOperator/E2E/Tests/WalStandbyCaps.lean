@@ -5,14 +5,25 @@
 
   The cluster is the one of wal-standby-follow (1 partition x 2 replicas, rocksdb on a PVC), and
   two extra pods run the product's own `flared --wal-standby-follow`: `wal-cap-a` and `wal-cap-b`.
-  Neither is in the node map. Their pod addresses are written into the master's
-  `external-follower-peers` BEFORE the cluster is deployed (both pods are created first, held by a
-  pause file, so the addresses are known), together with the caps:
+  Neither is in the node map. Their pod addresses and the caps come from the FlareCluster CR
+  (issue flare-cr-external-follower-peers), NOT from `extraFlaredConf`: both pods are created
+  first (held by a pause file, so the addresses are known), then the cluster is deployed with
 
-      external-follower-max-followers = 1
-      external-follower-wal-max-batches = 100      (the follower itself asks for 500)
-      external-follower-snapshot-max-concurrent = 1
-      external-follower-snapshot-bwlimit = 1024    (KB/s)
+      spec.externalFollower:
+        peers: [<A>, <B>]
+        maxFollowers: 1
+        walMaxBatches: 100            (the follower itself asks for 500)
+        snapshotMaxConcurrent: 1
+        snapshotBwlimitKbps: 1024     (KB/s)
+
+  and the OPERATOR writes the external-follower-* lines into extra.conf (the CR carries a rocksdb
+  block, so the operator owns the file) and SIGHUPs the pods.
+
+  T0  the operator's extra.conf carries the lines from the CR, the master exports the per-follower
+      series of both configured peers (ever_contacted 0) and the chart's externalFollower alert
+      rules render (scripts/tests/test_helm_external_follower_*.py, run by the CI job).
+  T10 (last) a change of the CR (maxFollowers 1 -> 2 -> 1) reaches the mounted extra.conf and
+      flared's reload without recreating any pod (same UIDs, restartCount 0).
 
   T1  snapshot bandwidth: about 20 MB are written to the master first, then follower A is let go.
       It seeds with repl_snapshot; the master's per-follower stats give the bytes and the seconds
@@ -78,7 +89,16 @@ def cfg : ClusterConfig :=
     -- the same as a force delete (the StatefulSet recreates the pod on its PVC and it is the
     -- master again), and T8 never sees a switch
     drainSeconds := 60,
-    extraFlaredConf := baseConf }
+    extraFlaredConf := baseConf,
+    -- the CR owns extra.conf (it carries externalFollower): the startup-only options of
+    -- `baseConf` and the follow lines and the reserve must be in the CR too, or the operator's
+    -- first rewrite drops them from the file
+    reserveInCr := true,
+    crRocksdbExtra := "    writeBufferSizeMb: 4\n    walTtlSeconds: 600\n    walSizeLimitMb: 256\n    blockCacheSizeMb: 64" }
+
+/-- `spec.externalFollower` of the suite (the lines are indented 4 spaces under it). -/
+private def crExternalFollowerYaml (aIp bIp : String) (maxFollowers : Nat) : String :=
+  s!"    peers: [{aIp}, {bIp}]\n    maxFollowers: {maxFollowers}\n    walMaxBatches: {walBatchCap}\n    snapshotMaxConcurrent: 1\n    snapshotBwlimitKbps: {snapshotKbps}"
 
 private def ns : String := cfg.«namespace»
 private def debugPod : String := cfg.debugPod
@@ -659,6 +679,75 @@ private def t9 : IO TestResult := do
   if !done then return .fail "snapshot_active stayed 1"
   return .pass
 
+/-- The extra.conf the flared pods mount (the master's). -/
+private def mountedConf (pod : String) : IO String := do
+  match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", "cat /etc/flared/extra.conf"] with
+  | .ok o => return o
+  | .error _ => return ""
+
+/-- T0: the CR's lines are in the file the operator owns, and flared took them (per-peer series). -/
+private def t0 : IO TestResult := do
+  let c := ctx "t0-cr-peers"
+  let aIp ← peerIp podA
+  let bIp ← peerIp podB
+  let some (mPod, mIp) ← waitMaster | return .fail (notSetUp "no master in the operator's map")
+  let landed ← waitForCondition "the master's mounted extra.conf carries the CR's external follower lines" 240 do
+    let conf ← mountedConf mPod
+    return containsSubstr conf s!"external-follower-peers = {aIp},{bIp}"
+      && containsSubstr conf "external-follower-max-followers = 1"
+      && containsSubstr conf s!"external-follower-wal-max-batches = {walBatchCap}"
+      && containsSubstr conf "external-follower-snapshot-max-concurrent = 1"
+      && containsSubstr conf s!"external-follower-snapshot-bwlimit = {snapshotKbps}"
+  if !landed then
+    return .fail s!"the operator never wrote the CR's lines into extra.conf; the file is: {(← mountedConf mPod).replace "\n" " | "}"
+  -- the startup-only options the operator took over from extraFlaredConf are still in the file
+  let conf ← mountedConf mPod
+  for k in ["rocksdb-write-buffer-size-mb = 4", "rocksdb-wal-ttl-seconds = 600", "repl-follow-enabled = true"] do
+    if !containsSubstr conf k then return .fail s!"the operator's extra.conf lost `{k}`: {conf.replace "\n" " | "}"
+  -- flared took the list from the SIGHUP: a series per configured peer, never contacted yet
+  let seen ← waitForCondition "the master exports both configured peers" 240 do
+    match ← metricsOf mIp with
+    | some m => return (efMetric m "ever_contacted" aIp).isSome && (efMetric m "ever_contacted" bIp).isSome
+    | none => return false
+  if !seen then return .fail s!"the master {mPod} does not export the per-follower series of {aIp} and {bIp}: flared did not take the peers from the CR"
+  c.event s!"the master {mPod} serves peers {aIp},{bIp} from the CR"
+  return .pass
+
+/-- T10: a CR change is applied by the reload; no pod is recreated. -/
+private def t10 : IO TestResult := do
+  let c := ctx "t10-cr-change"
+  let aIp ← peerIp podA
+  let bIp ← peerIp podB
+  let some (mPod, _) ← waitMaster | return .fail (notSetUp "no master in the operator's map")
+  let pods := [s!"{cfg.name}-nodes-0", s!"{cfg.name}-nodes-1"]
+  let ids : IO (List String) := pods.mapM fun p => do
+    match ← kubectlGetJsonpath "pod" p ns "{.metadata.uid}/{.status.containerStatuses[0].restartCount}" with
+    | .ok u => return u.trim
+    | .error _ => return "?"
+  let before ← ids
+  let patch := fun (n : Nat) =>
+    kubectl ["patch", "flarecluster", cfg.name, "-n", ns, "--type", "merge",
+      "-p", s!"\{\"spec\":\{\"externalFollower\":\{\"maxFollowers\":{n}}}}"]
+  for n in [2, 1] do
+    match ← patch n with
+    | .error e => return .fail s!"could not patch maxFollowers to {n}: {e}"
+    | .ok _ => pure ()
+    let landed ← waitForCondition s!"the mounted extra.conf carries maxFollowers {n}" 240 do
+      return containsSubstr (← mountedConf mPod) s!"external-follower-max-followers = {n}"
+    if !landed then return .fail s!"the operator never wrote external-follower-max-followers = {n}"
+    -- flared logs the change when it reloads
+    let reloaded ← waitForCondition s!"flared reloaded maxFollowers {n}" 240 do
+      return containsSubstr (← kubectlLogs mPod ns 3000) s!"external_follower_max_followers: {if n == 2 then 1 else 2} -> {n}"
+    if !reloaded then return .fail s!"flared did not log the reload of external_follower_max_followers to {n}"
+  -- the peers, and so the series, are untouched by a change of another field
+  let conf ← mountedConf mPod
+  if !containsSubstr conf s!"external-follower-peers = {aIp},{bIp}" then
+    return .fail s!"the patch of maxFollowers dropped the peers: {conf.replace "\n" " | "}"
+  let after ← ids
+  c.event s!"pods before {before}, after {after}"
+  if before != after then return .fail s!"a pod was recreated or restarted by the CR change: {before} -> {after}"
+  return .pass
+
 def suite : TestSuite := {
   name := "wal-standby-caps"
   setup := do
@@ -684,12 +773,7 @@ def suite : TestSuite := {
         throw (IO.userError s!"the standby pod {p} did not become Ready")
     let some aIp ← getPodIp podA ns | throw (IO.userError "no IP for the first standby")
     let some bIp ← getPodIp podB ns | throw (IO.userError "no IP for the second standby")
-    let capConf := s!"external-follower-peers = {aIp},{bIp}
-external-follower-max-followers = 1
-external-follower-wal-max-batches = {walBatchCap}
-external-follower-snapshot-max-concurrent = 1
-external-follower-snapshot-bwlimit = {snapshotKbps}"
-    deployCluster { cfg with extraFlaredConf := baseConf ++ "\n" ++ capConf }
+    deployCluster { cfg with crExternalFollower := crExternalFollowerYaml aIp bIp 1 }
     discard <| waitClusterSettled cfg
     if let some (mPod, _) ← master then
       if let some (_, rIp) ← replica mPod then
@@ -705,6 +789,7 @@ external-follower-snapshot-bwlimit = {snapshotKbps}"
     discard <| kubectl ["delete", "pod", podA, podB, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
     cleanupCluster cfg
   tests := [
+    { name := "T0: the operator writes the CR's external follower lines into extra.conf and the master exports both configured peers", run := t0 },
     { name := "T1: the snapshot bandwidth cap bounds the seed of an external follower (measured)", run := t1 },
     { name := "T2: a per-response cap smaller than the backlog: the follower catches up in several bounded responses, 0 missing", run := t2 },
     { name := "T3: the per-follower stats show cursor, lag, last contact and snapshot count", run := t3 },
@@ -713,7 +798,8 @@ external-follower-snapshot-bwlimit = {snapshotKbps}"
     { name := "T6: a configured peer that never made contact (or after the master restarted) is exported as never contacted, and a stopped one's age grows", run := t6 },
     { name := "T7: a replica exports no per-peer external follower series", run := t7 },
     { name := "T8: after a master switch the new master counts from its promotion and the old master exports nothing", run := t8 },
-    { name := "T9: a long snapshot serve is contact: snapshot_active 1, age 0, ever_contacted 1", run := t9 }
+    { name := "T9: a long snapshot serve is contact: snapshot_active 1, age 0, ever_contacted 1", run := t9 },
+    { name := "T10: a change of spec.externalFollower reaches extra.conf and the reload without recreating a pod", run := t10 }
   ]
 }
 

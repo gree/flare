@@ -30,7 +30,7 @@ theorem keys_prefixFree : RocksdbConfigSpec.keys.Pairwise PrefixFree := by
   unfold PrefixFree RocksdbConfigSpec.keys RocksdbConfigSpec.entries
   decide
 
-theorem keys_length : RocksdbConfigSpec.keys.length = 27 := by
+theorem keys_length : RocksdbConfigSpec.keys.length = 33 := by
   simp [RocksdbConfigSpec.keys, RocksdbConfigSpec.entries]
 
 /-- The line order is fixed by the key list, whatever the values are. -/
@@ -400,6 +400,54 @@ theorem clientIdleTimeoutSeconds_some (r : RocksdbConfigSpec) (v : Nat) (h : r.c
 theorem clientIdleTimeoutSeconds_none (r : RocksdbConfigSpec) (h : r.clientIdleTimeoutSeconds = none) :
     ∀ s, ("client-idle-timeout = " ++ s) ∉ r.lines :=
   not_mem_none r "client-idle-timeout" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerPeers_some (r : RocksdbConfigSpec) (v : List String) (h : r.externalFollowerPeers = some v) :
+    r.lines.count ("external-follower-peers = " ++ String.intercalate "," v) = 1 :=
+  count_some r "external-follower-peers" (String.intercalate "," v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerPeers_none (r : RocksdbConfigSpec) (h : r.externalFollowerPeers = none) :
+    ∀ s, ("external-follower-peers = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-peers" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerMaxFollowers_some (r : RocksdbConfigSpec) (v : Nat) (h : r.externalFollowerMaxFollowers = some v) :
+    r.lines.count ("external-follower-max-followers = " ++ toString v) = 1 :=
+  count_some r "external-follower-max-followers" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerMaxFollowers_none (r : RocksdbConfigSpec) (h : r.externalFollowerMaxFollowers = none) :
+    ∀ s, ("external-follower-max-followers = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-max-followers" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerSnapshotBwlimitKbps_some (r : RocksdbConfigSpec) (v : Nat) (h : r.externalFollowerSnapshotBwlimitKbps = some v) :
+    r.lines.count ("external-follower-snapshot-bwlimit = " ++ toString v) = 1 :=
+  count_some r "external-follower-snapshot-bwlimit" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerSnapshotBwlimitKbps_none (r : RocksdbConfigSpec) (h : r.externalFollowerSnapshotBwlimitKbps = none) :
+    ∀ s, ("external-follower-snapshot-bwlimit = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-snapshot-bwlimit" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerWalMaxBatches_some (r : RocksdbConfigSpec) (v : Nat) (h : r.externalFollowerWalMaxBatches = some v) :
+    r.lines.count ("external-follower-wal-max-batches = " ++ toString v) = 1 :=
+  count_some r "external-follower-wal-max-batches" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerWalMaxBatches_none (r : RocksdbConfigSpec) (h : r.externalFollowerWalMaxBatches = none) :
+    ∀ s, ("external-follower-wal-max-batches = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-wal-max-batches" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerWalMaxBytes_some (r : RocksdbConfigSpec) (v : Nat) (h : r.externalFollowerWalMaxBytes = some v) :
+    r.lines.count ("external-follower-wal-max-bytes = " ++ toString v) = 1 :=
+  count_some r "external-follower-wal-max-bytes" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerWalMaxBytes_none (r : RocksdbConfigSpec) (h : r.externalFollowerWalMaxBytes = none) :
+    ∀ s, ("external-follower-wal-max-bytes = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-wal-max-bytes" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerSnapshotMaxConcurrent_some (r : RocksdbConfigSpec) (v : Nat) (h : r.externalFollowerSnapshotMaxConcurrent = some v) :
+    r.lines.count ("external-follower-snapshot-max-concurrent = " ++ toString v) = 1 :=
+  count_some r "external-follower-snapshot-max-concurrent" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerSnapshotMaxConcurrent_none (r : RocksdbConfigSpec) (h : r.externalFollowerSnapshotMaxConcurrent = none) :
+    ∀ s, ("external-follower-snapshot-max-concurrent = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-snapshot-max-concurrent" (by simp [RocksdbConfigSpec.entries, h])
 
 /-- A zero is rendered like any other value. -/
 theorem zero_is_rendered (r : RocksdbConfigSpec) (h : r.walTtlSeconds = some 0) :

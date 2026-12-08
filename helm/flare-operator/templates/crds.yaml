@@ -75,6 +75,65 @@ spec:
                         cluster-replication-snapshot-push (an older flared
                         rejects a config with an unknown key). Read when a
                         seed starts.
+                externalFollower:
+                  type: object
+                  description: >-
+                    External WAL-standby followers (docs/WAL_STANDBY_FOLLOW.md):
+                    standbys OUTSIDE the node map that pull a master's WAL and
+                    snapshot. The operator writes the fields into flared's
+                    extra.conf (external-follower-*); a change is applied by
+                    SIGHUP, no pod is recreated. Absent = nothing is written.
+                    To stop serving every standby set peers to [] rather than
+                    removing the block (a reload ignores an absent key).
+                  properties:
+                    peers:
+                      type: array
+                      maxItems: 64
+                      x-kubernetes-list-type: set
+                      description: >-
+                        IPv4 addresses (no port, no CIDR, no host name) of the
+                        standbys allowed to follow; only these are subject to
+                        the caps below (flared external-follower-peers).
+                      items:
+                        type: string
+                        pattern: '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+                    maxFollowers:
+                      type: integer
+                      minimum: 0
+                      maximum: 2147483647
+                      description: >-
+                        Distinct external followers served at once per node; 0
+                        = unlimited, flared default 1
+                        (external-follower-max-followers)
+                    snapshotBwlimitKbps:
+                      type: integer
+                      minimum: 0
+                      maximum: 2147483647
+                      description: >-
+                        Bandwidth cap in KB/s for snapshot serves to external
+                        followers, on top of rocksdb snapshotBwlimit (the
+                        smaller wins); 0 = no extra cap
+                        (external-follower-snapshot-bwlimit)
+                    walMaxBatches:
+                      type: integer
+                      minimum: 0
+                      description: >-
+                        Cap on WAL batches per response to an external
+                        follower; 0 = no cap (external-follower-wal-max-batches)
+                    walMaxBytes:
+                      type: integer
+                      minimum: 0
+                      description: >-
+                        Cap on bytes per WAL response to an external follower;
+                        0 = no cap (external-follower-wal-max-bytes)
+                    snapshotMaxConcurrent:
+                      type: integer
+                      minimum: 0
+                      maximum: 2147483647
+                      description: >-
+                        Cap on concurrent snapshot serves to external
+                        followers; 0 = no extra cap
+                        (external-follower-snapshot-max-concurrent)
                 readBalance:
                   type: object
                   description: >-
@@ -313,6 +372,13 @@ spec:
                     without restarting, for the first-build approval of a new
                     cluster; removed once the wait ends. The message names the
                     annotation (flare.gree.net/first-build-approved) and the UID.
+                    NodeReplacementReady (True / False, with a reason): whether the
+                    cluster is laid out so a cordon move finds a place — every flared
+                    pod has a spare node by the move's own plan (Ready, schedulable,
+                    no flared pod, inside its volume's zone, its effective requests free) and the pods' volumes can be
+                    re-created. Reasons: Ready, NoSpareNode, StorageNotReseedable.
+                    Checked when the cluster is created and every 2 minutes. A
+                    prediction, not a reservation. Alert FlareNodeReplacementNotReady.
                   type: array
                   items:
                     type: object
@@ -363,13 +429,18 @@ spec:
                     Nodes the operator moves off, one at a time. `moves[]` holds
                     {id, generation, node, pod, podUid, key, role, partition, phase,
                     successor, reason, held, attempts, admittedUid, restored, stuck,
-                    stuckMs, startedMs, phaseMs, releasedMs, unservedMs}; unservedMs is
+                    stuckMs, startedMs, phaseMs, releasedMs, unservedMs, unschedMs, volume, reseed, alt};
+                    `volume` is keep or reseed (the operator's plan at the start, or after a switch);
+                    `alt` is the reseed a keep move falls back to when its recreated pod stays Unschedulable;
+                    `reseed` (reseed moves) records the steps S0..S6: {phase, gen, claim,
+                    claimUid, pv, pvUid, origPolicy, copies, newClaimUid, newPv, switched}; unservedMs is
                     how long the move waited in unserved before its release; phase is pending, handingOver,
-                    proxied, unserved, released, deleted, resyncing, done or cancelled.
+                    proxied, unserved, released, deleted, resyncing, reseeding, done or cancelled.
                     `stuck` = past the phase deadline (nodeReplacement.unservedTimeoutSeconds
                     / resyncTimeoutSeconds): no longer the running move, never released.
                     `blocked[]` lists the pods that cannot be moved now (fewer real
-                    copies than nodeReplacement.minCopies, no successor) with the
+                    copies than nodeReplacement.minCopies, no successor, no node that can take the pod's
+                    data: nothing is changed for them) with the
                     reason. Written only by the operator and the node guard (its
                     `admitted` record), always as a compare-and-swap on this value;
                     read back on start, so a move survives an operator restart.

@@ -45,6 +45,8 @@ import FlareOperatorTests.UnitTestsAbsentWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsFailover
 import FlareOperatorTests.UnitTestsNodeMove
+import FlareOperatorTests.UnitTestsNodeMoveVolume
+import FlareOperatorTests.UnitTestsMoveReadiness
 import FlareOperatorTests.UnitTestsFence
 import FlareOperatorTests.UnitTestsPass
 
@@ -1095,6 +1097,36 @@ private def checkBreakerUnavailable (ctx : Ctx) : IO Unit := do
     (({ clientIdleTimeoutSeconds := some 120 } : RocksdbConfigSpec).toExtraConf == "client-idle-timeout = 120"
       && ({ clientIdleTimeoutSeconds := some 120 } : RocksdbConfigSpec).hasAny
       && ({ maxTotalThreadQueue := some 1 } : RocksdbConfigSpec).toExtraConf == "max-total-thread-queue = 1")
+  let ef : RocksdbConfigSpec := {
+      externalFollowerPeers := some ["10.0.0.5", "10.0.1.7"]
+      externalFollowerMaxFollowers := some 2
+      externalFollowerSnapshotBwlimitKbps := some 51200
+      externalFollowerWalMaxBatches := some 100
+      externalFollowerWalMaxBytes := some 1048576
+      externalFollowerSnapshotMaxConcurrent := some 1 }
+  check ctx "external follower settings render into extra.conf, peers joined with a comma, only when set"
+    (ef.toExtraConf == "external-follower-peers = 10.0.0.5,10.0.1.7\nexternal-follower-max-followers = 2\nexternal-follower-snapshot-bwlimit = 51200\nexternal-follower-wal-max-batches = 100\nexternal-follower-wal-max-bytes = 1048576\nexternal-follower-snapshot-max-concurrent = 1"
+      && ef.hasAny
+      && ({} : RocksdbConfigSpec).toExtraConf == ""
+      && !({} : RocksdbConfigSpec).hasAny
+      && ({ externalFollowerMaxFollowers := some 0 } : RocksdbConfigSpec).toExtraConf == "external-follower-max-followers = 0")
+  check ctx "external follower peers [] renders an explicit empty list (a reload ignores an absent key)"
+    (({ externalFollowerPeers := some [] } : RocksdbConfigSpec).toExtraConf == "external-follower-peers = ")
+  check ctx "external follower lines reach the whole extra.conf with the replication block"
+    ((FlareOperator.K8s.Bridge.renderFlaredExtraConf ef none).startsWith "external-follower-peers = 10.0.0.5,10.0.1.7\n"
+      && (FlareOperator.K8s.Bridge.renderFlaredExtraConf ef none).endsWith "\n\ncluster-replication = false")
+  check ctx "external follower validation: IPv4 only, no port/host/CIDR/duplicate, numbers within int"
+    (ef.externalFollowerValid
+      && ({} : RocksdbConfigSpec).externalFollowerValid
+      && ({ externalFollowerPeers := some [] } : RocksdbConfigSpec).externalFollowerValid
+      && isIPv4 "255.0.0.1" && !isIPv4 "256.0.0.1" && !isIPv4 "10.0.0" && !isIPv4 "10.0.0.5:12121"
+      && !isIPv4 "10.0.0.5/32" && !isIPv4 "host.example" && !isIPv4 "" && !isIPv4 "1.2.3.4.5" && !isIPv4 "1..3.4"
+      && !isIPv4 "::1" && !isIPv4 "1.2.3.-4"
+      && !({ externalFollowerPeers := some ["10.0.0.5", "10.0.0.5"] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ externalFollowerPeers := some ["10.0.0.5:1"] } : RocksdbConfigSpec).externalFollowerValid
+      && ({ externalFollowerMaxFollowers := some 2147483647 } : RocksdbConfigSpec).externalFollowerValid
+      && !({ externalFollowerMaxFollowers := some 2147483648 } : RocksdbConfigSpec).externalFollowerValid
+      && !({ externalFollowerSnapshotBwlimitKbps := some 4294967296 } : RocksdbConfigSpec).externalFollowerValid)
   check ctx "read-unavailable-error renders into extra.conf only when set"
     (({ readUnavailableError := some true } : RocksdbConfigSpec).toExtraConf == "read-unavailable-error = true"
       && ({ readUnavailableError := some false } : RocksdbConfigSpec).toExtraConf == "read-unavailable-error = false"
@@ -3673,6 +3705,10 @@ def run : IO UInt32 := do
   for (name, ok) in (← FlareOperator.UnitTestsFailover.probeResults) do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNodeMove.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsNodeMoveVolume.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsMoveReadiness.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsFence.results do
     check ctx name ok

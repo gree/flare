@@ -56,6 +56,7 @@ import FlareOperator.StateMachine.CopyDiscardApproval
 import FlareOperator.StateMachine.RedundantCopy
 import FlareOperator.StateMachine.PromotionEvidence
 import FlareOperator.StateMachine.AuthoritativeHistory
+import FlareOperator.StateMachine.MoveReadiness
 
 namespace FlareOperator
 
@@ -191,6 +192,11 @@ initialize nodeMoveBaseRef : IO.Ref (List (String × (Nat × Nat))) ← IO.mkRef
 /-- phases and blocked pods already announced as Events -/
 initialize nodeMoveAnnouncedRef : IO.Ref (List String) ← IO.mkRef []
 
+/-- when the layout check last ran (mono ms; 0 = never) and the last result's
+    text (an Event is sent when it changes) -/
+initialize moveReadinessAtRef : IO.Ref Nat ← IO.mkRef 0
+initialize moveReadinessLastRef : IO.Ref String ← IO.mkRef ""
+
 private def nodeReplacementEnabled : IO Bool := do
   return (← IO.getEnv "FLARE_NODE_REPLACEMENT") != some "off"
 
@@ -206,7 +212,8 @@ private def nodeReplacementCfg : IO NodeMove.Config := do
            quietMs := (← envNat "FLARE_NODE_REPLACEMENT_QUIET_SECONDS" 10) * 1000,
            evictWaitMs := (← envNat "FLARE_NODE_REPLACEMENT_EVICT_WAIT_SECONDS" 60) * 1000,
            unservedTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_UNSERVED_TIMEOUT_SECONDS" 1800) * 1000,
-           resyncTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_RESYNC_TIMEOUT_SECONDS" 1800) * 1000 }
+           resyncTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_RESYNC_TIMEOUT_SECONDS" 3600) * 1000,
+           unschedSwitchMs := (← envNat "FLARE_NODE_REPLACEMENT_UNSCHEDULABLE_SWITCH_SECONDS" 60) * 1000 }
 
 /-- how long total_connections of `pod` has not increased by more than the
     operator's own stats connections (none = not readable) -/
@@ -237,12 +244,58 @@ private def observeClientConnections (pod ns : String) (stats : Option String) :
       nodeMoveConnRef.modify fun l => (pod, b) :: l.filter (·.1 != pod)
       return (some (now - b.lastIncrease), curr)
 
+/-- The other copies of partition `part` as `realCopies` / `startBlock` want
+    them, and (for a master) the replica that can take it over. `includeSelf`:
+    the pod `k` itself counts (reseed S6: the new copy). -/
+private def collectCopies (st : FlareClusterState) (pods : List Bridge.PodInfo) (repairLed : ReplicaRepair.Ledger)
+    (ns : String) (cordoned : List String) (k : String) (part : Int) (role : String) (includeSelf : Bool)
+    : IO (List NodeMove.CopyFact × Option String) := do
+  let mut others : List NodeMove.CopyFact := []
+  let mut succ : Option String := none
+  let masterKey := match st.partitionMap.find? (fun (i, _) => (i : Int) == part) with
+    | some (_, pt) => pt.master
+    | none => none
+  let mStats ← match masterKey with
+    | some mk => podStatsOf mk ns
+    | none => pure none
+  for (ck, cn) in st.nodeMap do
+    if (ck == k && !includeSelf) || cn.partition != part || cn.role == FlareRole.Proxy then continue
+    let cp := pods.find? (·.toNodeKey == ck)
+    let nodeName := (cp.map (·.nodeName)).getD ""
+    let active := cn.state == FlareState.Active && (cp.any fun x => x.ready && !x.terminating)
+    let cStats ← if active then podStatsOf ck ns else pure none
+    let sameHistory := match mStats, cStats with
+      | some mo, some co =>
+        NodeMove.sameHistoryOf (statStr mo "rocksdb_master_id") (statStr mo "rocksdb_source_epoch")
+          (statStr co "rocksdb_master_id") (statStr co "rocksdb_source_epoch")
+          (statNat co "rocksdb_copy_identity_consistent") (statNat co "rocksdb_quarantined")
+      | _, _ => false
+    let repairOpen := repairLed.entries.any (·.nodeKey == some ck)
+    let dropIncreased ← match mStats, masterKey with
+      | some mo, some mk =>
+        if mk == ck then pure false
+        else
+          let d := (statDest mo "proxy_write_dropped" ck).getD 0
+          let f := (statDest mo "proxy_write_failed" ck).getD 0
+          let bk := s!"{mk}|{ck}"
+          match (← nodeMoveBaseRef.get).lookup bk with
+          | some (d0, f0) => pure (d > d0 || f > f0)
+          | none =>
+            nodeMoveBaseRef.modify fun l => (bk, (d, f)) :: l
+            pure false
+      | _, _ => pure false
+    others := others ++ [{ key := ck, nodeName, active, sameHistory, repairOpen, dropIncreased }]
+    if role == "master" && succ.isNone && cn.role == FlareRole.Slave && active && sameHistory
+        && !cordoned.contains nodeName && !repairOpen && !dropIncreased then
+      if (cStats.bind (fun o => statNat o "repl_read_source_eligible")) == some 1 then succ := some ck
+  return (others, succ)
+
 /-- One pass of the cordon move: reads the cordoned nodes and the record,
     steps the running move, persists (CAS) before it acts, and starts the
     next one. Returns the keys held out of assignment. -/
 private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     (repairLed : ReplicaRepair.Ledger) (metrics : OperatorMetrics) (leaseHeld : IO Bool)
-    : IO (List String) := do
+    (leaseName : String) : IO (List String) := do
   if !(← nodeReplacementEnabled) then return []
   let cfg ← nodeReplacementCfg
   let heldFallback ← nodeMoveHeldRef.get
@@ -286,22 +339,51 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
   let hled ← handoverRef.get
   let handoverLoaded ← handoverLoadedRef.get
   let podByName := fun (n : String) => pods.find? (·.name == n)
+  -- the leadership generation (Lease transitions) a reseed step is recorded under
+  let gen? : Option Nat ← match ← getLease leaseName ns with
+    | .ok l => pure (some l.transitions)
+    | .error _ => pure none
+  -- the plan: nodes and placed pods are read once per pass, and only when a
+  -- plan is needed; the pod's own facts and claims per pod
+  let clusterCache ← IO.mkRef (none : Option (Except String (List NodeMove.NodeFact × List NodeMove.PodFact)))
+  let planPod : String → IO NodeMove.MovePlan := fun podName => do
+    let cluster ← match ← clusterCache.get with
+      | some r => pure r
+      | none =>
+        let r : Except String (List NodeMove.NodeFact × List NodeMove.PodFact) ← match ← Bridge.readNodeFacts with
+          | .error e => pure (.error e)
+          | .ok ns => match ← Bridge.readPlacedPods with
+            | .error e => pure (.error e)
+            | .ok ps => pure (.ok (ns, ps))
+        clusterCache.set (some r)
+        pure r
+    match cluster with
+    | .error e => pure { choice := .blocked s!"the nodes or pods could not be read ({e})" }
+    | .ok (nodes, placed) =>
+      match ← Bridge.readPodFact podName ns with
+      | .error e => pure { choice := .blocked s!"its scheduling constraints could not be read ({e})" }
+      | .ok pf => pure (NodeMove.planMove nodes pf placed (← Bridge.readPodVolumes podName ns))
   -- ── the running move ────────────────────────────────────────────────
   for m in led0.moves.filter (!·.finished) do
     let st ← stateRef.get
+    if m.phase == .reseeding && gen?.isNone then
+      IO.eprintln s!"[flare-operator] NODE MOVE {m.pod}: the leadership generation could not be read; no reseed step is taken this pass"
+      continue
     let cur : Option NodeMove.CurPod ← match podByName m.pod with
       | none => pure none
       | some p =>
         let k := p.toNodeKey
         let n := st.lookupNode k
-        let needSynced := (m.phase == .resyncing || m.phase == .cancelled) && p.uid != m.podUid || m.phase == .cancelled
+        let needSynced := (m.phase == .resyncing || m.phase == .cancelled
+          || (m.phase == .reseeding && m.rs.any (·.phase == .resync))) && p.uid != m.podUid || m.phase == .cancelled
         let synced ← if needSynced && n.any (·.role == FlareRole.Slave) then
             match ← podStatsOf k ns with
             | some out => pure (statNat out "repl_read_source_eligible" == some 1)
             | none => pure false
           else pure false
         pure (some { uid := p.uid, terminating := p.terminating, ready := p.ready, serving := p.serving,
-                     role := n.map (·.role), active := n.any (·.state == FlareState.Active), synced })
+                     role := n.map (·.role), active := n.any (·.state == FlareState.Active), synced,
+                     unschedulable := p.unschedulable })
     let handover : NodeMove.HandoverView :=
       if !handoverLoaded then .running
       else if m.role != "master" then .none
@@ -324,9 +406,33 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
         let (q, c) ← observeClientConnections m.pod ns stats
         pure (ep, q, c, stats.bind (fun o => (statStr o "own_role").map (· == "proxy")))
       else pure (none, none, none, none)
+    -- a reseed step reads its facts FRESH for this pass
+    let rsObs : NodeMove.ReseedObs ← match m.phase, m.rs with
+      | .reseeding, some rs =>
+        let copies ← if rs.phase == .verify || rs.phase == .deleteClaim || rs.phase == .releaseOld then
+            let (others, _) ← collectCopies st pods repairLed ns cordoned m.key m.partition m.role (rs.phase == .releaseOld)
+            pure (some (NodeMove.realCopies (if rs.phase == .releaseOld then [] else [m.node]) others))
+          else pure none
+        pure { gen := gen?.getD 0, copies, claim := ← Bridge.readClaimView rs.claim ns, pv := ← Bridge.readPvView rs.pv }
+      | _, _ => pure { gen := gen?.getD 0 }
+    -- reseed S4/S5: the new claim is unbound — did its provisioner fail?
+    let provisionFailed : String ←
+      match m.rs, rsObs.claim with
+      | some rs, some (some c) =>
+        if m.phase == .reseeding && c.uid != rs.claimUid && c.volumeName.isEmpty
+            && (rs.phase == .awaitNewClaim || rs.phase == .resync) then Bridge.readProvisionFailed rs.claim ns
+        else pure ""
+      | _, _ => pure ""
+    -- keep: the recreated pod has been Unschedulable long enough: can a reseed
+    -- run (planned again, from what is there now)?
+    let altNodes : Option Nat ←
+      if m.phase == .resyncing && m.alt.isSome && m.unschedMs > 0 && wallNow >= m.unschedMs + cfg.unschedSwitchMs
+          && cur.any (·.unschedulable) then
+        pure (some (← planPod m.pod).reseedNodes.length)
+      else pure none
     let obs : NodeMove.Obs := {
       nowMs := wallNow, nodeCordoned := cordoned.contains m.node, cur, handover, successorIsMaster,
-      inEndpoints, quietMs := quiet, currConnections := curr, ownProxy }
+      inEndpoints, quietMs := quiet, currConnections := curr, ownProxy, rs := rsObs, altNodes, provisionFailed }
     let (m1, act) := NodeMove.step cfg m obs
     if m1 != m then
       let l1 := (← ledRef.get).upsert m1 |>.trim
@@ -340,6 +446,13 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
           Bridge.emitEvent crName ns "FlareCordonMoveCancelled" s!"{m1.reason}: the move of {m.pod} off {m.node} was cancelled" false
         else if m1.phase == .done then
           Bridge.emitEvent crName ns "FlareCordonMoveDone" s!"pod {m.pod} moved off node {m.node}; its replacement serves again" false
+        else if m1.phase == .reseeding then
+          Bridge.emitEvent crName ns "FlareReseedStarted"
+            s!"pod {m.pod} on cordoned node {m.node} {if m.phase == .resyncing then s!"could not be placed with its volume ({m1.reason})" else "is drained"}; its volume is re-seeded: claim {(m1.rs.map (·.claim)).getD "?"}, volume {(m1.rs.map (·.pv)).getD "?"} is kept (Retain) until the new copy is checked" false
+      if m1.phase == .reseeding && (m1.rs.map (·.phase)) != (m.rs.map (·.phase)) then
+        IO.eprintln s!"[flare-operator] NODE MOVE {m.pod}: reseed step {(m.rs.map (·.phase.toString)).getD "-"} -> {(m1.rs.map (·.phase.toString)).getD "-"}"
+      if m1.held && !m.held && m1.phase == .reseeding && (m1.rs.map (·.phase)) == some NodeMove.RPhase.releaseOld then
+        Bridge.emitEvent crName ns "FlareReseedOldVolumeKept" s!"{m1.reason} (pod {m.pod}); the old volume is kept" true
       if m1.held && !m.held then
         Bridge.emitEvent crName ns "FlareCordonMoveHeld" s!"{m1.reason} (pod {m.pod}, node {m.node})" true
       -- risk B13: past the phase's deadline; no longer the active move (the
@@ -348,6 +461,14 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
         IO.eprintln s!"[flare-operator] NODE MOVE {m.pod}@{m.node}: {m1.reason}"
         Bridge.emitEvent crName ns "FlareCordonMoveStuck" s!"{m1.reason} (pod {m.pod}, node {m.node}, request {m.id})" true
     else if m1.held && m.held && m1.reason != m.reason then pure ()
+    -- an actual failure of the placement the plan predicted (Unschedulable,
+    -- ProvisioningFailed): one Event per move and cause; also in status and the gauge
+    if m1.unschedMs > 0 && m.unschedMs == 0 then
+      announce s!"unsched|{m1.id}" "FlareCordonMoveUnschedulable"
+        s!"the recreated pod {m.pod} (move {m.id}) is Unschedulable (its volume or a node filter keeps it off every node); it switches to a new volume after {cfg.unschedSwitchMs / 1000} s when that is possible, else the resync deadline makes the move STUCK" true
+    if !m1.placeFail.isEmpty && m1.placeFail != m.placeFail then
+      announce s!"provfail|{m1.id}|{m1.placeFail}" "FlareCordonMoveProvisioningFailed"
+        s!"the new volume of {m.pod} (move {m.id}) could not be provisioned: {m1.placeFail}" true
     -- the action follows the persisted state
     match act with
     | .none => pure ()
@@ -399,6 +520,31 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
         | .ok _ => IO.eprintln s!"[flare-operator] NODE MOVE {m1.pod}: no eviction within {cfg.evictWaitMs / 1000} s of the release; deleted (uid {m1.podUid})"
         | .error e => IO.eprintln s!"[flare-operator] NODE MOVE {m1.pod}: delete not confirmed ({e}); the next pass reads it again"
       else passLeaseLostRef.set true
+    | .reseed ra =>
+      -- the step's record (with the leader generation) is persisted above
+      if !(← leaseHeld) then passLeaseLostRef.set true
+      else match m1.rs with
+        | none => pure ()
+        | some rs =>
+          let log := fun (what : String) (r : Except String Unit) =>
+            match r with
+            | .ok _ => IO.eprintln s!"[flare-operator] NODE MOVE {m1.pod}: reseed {what}"
+            | .error e => IO.eprintln s!"[flare-operator] NODE MOVE {m1.pod}: reseed {what} not done ({e}); the next pass reads it again"
+          match ra with
+          | .retainOld =>
+            match rsObs.pv with
+            | some (some v) => log s!"S1: volume {rs.pv} -> Retain" (← Bridge.patchPvReclaim rs.pv v.rv "Retain")
+            | _ => pure ()
+          | .deleteClaim =>
+            log s!"S2: claim {rs.claim} (uid {rs.claimUid}) deleted" (← Bridge.deleteClaimIfRetained rs.claim ns rs.claimUid rs.pv rs.pvUid)
+          | .deletePod =>
+            log s!"S3: pod {m1.pod} (uid {m1.podUid}) deleted" (← Bridge.deletePodWithUidPrecondition m1.pod ns m1.podUid)
+          | .deleteStrayPod uid =>
+            log s!"S4: pod {m1.pod} (uid {uid}) made on the Terminating claim deleted" (← Bridge.deletePodWithUidPrecondition m1.pod ns uid)
+          | .restoreDelete =>
+            match rsObs.pv with
+            | some (some v) => log s!"S6: volume {rs.pv} -> Delete (its provisioner releases the disk)" (← Bridge.patchPvReclaim rs.pv v.rv "Delete")
+            | _ => pure ()
   -- ── starting the next move ──────────────────────────────────────────
   let mut led ← ledRef.get
   let st ← stateRef.get
@@ -415,55 +561,21 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       let mut others : List NodeMove.CopyFact := []
       let mut succ : Option String := none
       if movable && (role == "master" || role == "slave") && part >= 0 then
-        let masterKey := match st.partitionMap.find? (fun (i, _) => (i : Int) == part) with
-          | some (_, pt) => pt.master
-          | none => none
-        let mStats ← match masterKey with
-          | some mk => podStatsOf mk ns
-          | none => pure none
-        for (ck, cn) in st.nodeMap do
-          if ck == k || cn.partition != part || cn.role == FlareRole.Proxy then continue
-          let cp := pods.find? (·.toNodeKey == ck)
-          let nodeName := (cp.map (·.nodeName)).getD ""
-          let active := cn.state == FlareState.Active && (cp.any fun x => x.ready && !x.terminating)
-          let cStats ← if active then podStatsOf ck ns else pure none
-          let sameHistory := match mStats, cStats with
-            | some mo, some co =>
-              NodeMove.sameHistoryOf (statStr mo "rocksdb_master_id") (statStr mo "rocksdb_source_epoch")
-                (statStr co "rocksdb_master_id") (statStr co "rocksdb_source_epoch")
-                (statNat co "rocksdb_copy_identity_consistent") (statNat co "rocksdb_quarantined")
-            | _, _ => false
-          let repairOpen := repairLed.entries.any (·.nodeKey == some ck)
-          let dropIncreased ← match mStats, masterKey with
-            | some mo, some mk =>
-              if mk == ck then pure false
-              else
-                let d := (statDest mo "proxy_write_dropped" ck).getD 0
-                let f := (statDest mo "proxy_write_failed" ck).getD 0
-                let bk := s!"{mk}|{ck}"
-                match (← nodeMoveBaseRef.get).lookup bk with
-                | some (d0, f0) => pure (d > d0 || f > f0)
-                | none =>
-                  nodeMoveBaseRef.modify fun l => (bk, (d, f)) :: l
-                  pure false
-            | _, _ => pure false
-          others := others ++ [{ key := ck, nodeName, active, sameHistory, repairOpen, dropIncreased }]
-          if role == "master" && succ.isNone && cn.role == FlareRole.Slave && active && sameHistory
-              && !cordoned.contains nodeName && !repairOpen && !dropIncreased then
-            if (cStats.bind (fun o => statNat o "repl_read_source_eligible")) == some 1 then succ := some ck
-      -- a node-local volume cannot follow the pod: the move is not started
-      -- (read only for a pod that could start, a tmpfs pod has no claim)
-      let pinned ← if movable && (role == "master" || role == "slave") then Bridge.pinnedVolumeOf p.name ns
-        else pure none
+        (others, succ) ← collectCopies st pods repairLed ns cordoned k part role false
+      -- the plan (keep / reseed / blocked) is made before anything is
+      -- changed, for a pod that could start (a proxy holds no data)
+      let plan : NodeMove.MovePlan ←
+        if movable && (role == "master" || role == "slave") then planPod p.name else pure {}
       cands := cands ++ [{ pod := p.name, key := k, uid := p.uid, node := p.nodeName, role,
-                           partition := part, others, successor := succ, movable, pinned }]
+                           partition := part, others, successor := succ, movable, plan }]
   let (start, blocked) := NodeMove.next cfg led cordoned cands wallNow
   if let .start m := start then
     led := { led with seq := led.seq + 1, blocked := blocked }
     led := (led.upsert m).trim
     if ← save led then
       IO.eprintln s!"[flare-operator] NODE MOVE started: {m.pod} ({m.role}) on cordoned node {m.node}, request {m.id}"
-      Bridge.emitEvent crName ns "FlareCordonMoveStarted" s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}" false
+      Bridge.emitEvent crName ns "FlareCordonMoveStarted"
+        s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}: {m.reason}" false
       -- C7 option B: allowed with only copies on other cordoned nodes left
       if let some c := cands.find? (·.pod == m.pod) then
         if NodeMove.leavesOnlyCordoned cordoned c.node c.others then
@@ -492,8 +604,47 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
         | none => some m) none with
   | some m => metrics.cordonMoveLastUnservedSeconds.set (m.unservedMs.toFloat / 1000.0)
   | none => pure ()
+  metrics.cordonMoveCannotPlace.set (final.moves.filter (·.cannotPlace)).length.toFloat
   metrics.cordonMoveBlocked.set (if final.active.isNone then final.blocked.length.toFloat else 0.0)
   return heldNow
+
+/-- Is the cluster laid out so that a cordon move finds a place (StateMachine/
+    MoveReadiness.lean)? At the first pass and every 2 minutes after: a spare
+    node in each zone that has a flared pod, and claims whose volumes can be
+    re-created. The answer is the condition NodeReplacementReady (with the
+    reason), an Event when it changes and the gauge behind the alert
+    FlareNodeReplacementNotReady. A prediction, not a reservation. -/
+private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (leaseHeld : IO Bool) : IO Unit := do
+  if !(← nodeReplacementEnabled) then return
+  let now ← IO.monoMsNow
+  let last ← moveReadinessAtRef.get
+  if last != 0 && now < last + 120000 then return
+  moveReadinessAtRef.set (if now == 0 then 1 else now)
+  let pods ← match ← Bridge.listFlaredPodsE crName ns with
+    | .ok ps => pure ps
+    | .error _ => return
+  let nodes ← match ← Bridge.readNodeFacts with
+    | .ok n => pure n
+    | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
+  let placed ← match ← Bridge.readPlacedPods with
+    | .ok p => pure p
+    | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
+  let names := pods.map (·.name)
+  let flared := placed.filter fun p => p.«namespace» == ns && names.contains p.name
+  let mut vols : List (String × Except String (List NodeMove.VolRead)) := []
+  for p in flared do
+    vols := vols ++ [(p.name, ← Bridge.readPodVolumes p.name ns)]
+  let r := NodeMove.readiness "topology.kubernetes.io/zone" nodes flared placed vols
+  metrics.nodeReplacementNotReady.set (if r.ok then 0.0 else 1.0)
+  if !(← leaseHeld) then return
+  let _ ← Bridge.setStatusCondition crName ns NodeMove.readinessType (if r.ok then "True" else "False") r.reason r.message
+  let sig := s!"{r.reason}|{r.message}"
+  if sig != (← moveReadinessLastRef.get) then
+    moveReadinessLastRef.set sig
+    IO.eprintln s!"[flare-operator] node replacement readiness: {r.reason}: {r.message}"
+    if !r.ok then
+      Bridge.emitEvent crName ns "FlareNodeReplacementNotReady"
+        s!"a cordon move may find no place: {r.message}. Add the capacity before a node is cordoned (RUNBOOK#cordon-move)" true
 
 /-- The serving label of every pod that can serve and has none (a pod of the
     chart's StatefulSet is created without it: the operator labels it once it
@@ -3499,11 +3650,12 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   let heldKeys := heldKeys ++ handoverHeld.filter (fun k => !heldKeys.contains k)
   -- 2c. CORDON MOVE: a pod on a cordoned node is moved off, one at a time;
   -- the pod it empties (and a master's successor) is held out of assignment
-  let moveHeld ← runNodeMoves crName ns stateRef (← ledgerRef.get) metrics leaseHeldNow
+  let moveHeld ← runNodeMoves crName ns stateRef (← ledgerRef.get) metrics leaseHeldNow leaseName
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not confirmed during the cordon move; no FSM step, rolling or send this pass"
     return
   let heldKeys := heldKeys ++ moveHeld.filter (fun k => !heldKeys.contains k)
+  runMoveReadiness crName ns metrics leaseHeldNow
   nodeGuardRepairRef.set ((← ledgerRef.get).entries.filterMap (·.nodeKey))
 
   runReachabilityStep crName ns stateRef unreachCyclesRef

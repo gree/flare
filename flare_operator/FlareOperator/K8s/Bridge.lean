@@ -60,6 +60,8 @@ structure PodInfo where
   revision : String := ""
   /-- carries the `flare.gree.net/serving` label (the client Service selects it) -/
   serving : Bool := false
+  /-- Pending and not scheduled: PodScheduled=False with reason Unschedulable -/
+  unschedulable : Bool := false
   deriving Repr, BEq
 
 /-- Convert a PodInfo to a node key matching the FQDN used by flared for registration.
@@ -84,21 +86,24 @@ def getFlareClusterCRD (crName ns : String) : IO (Except String FlareClusterView
     column count is wrong is dropped rather than guessed. -/
 def parsePodRows (ns output : String) : List PodInfo :=
   (output.splitOn "\n").filterMap fun line =>
-    let row := fun (name ip ready hostname subdomain nodeName uid rc ts rev serving : String) =>
+    let row := fun (name ip ready hostname subdomain nodeName uid rc ts rev serving unsched : String) =>
       if name.trim.isEmpty then none
       else some ({
         name := name.trim, ip := ip.trim, port := 12121,
         hostname := hostname.trim, subdomain := subdomain.trim, «namespace» := ns,
         ready := ready.trim == "True", nodeName := nodeName.trim,
         terminating := !ts.trim.isEmpty, uid := uid.trim, restarts := rc.trim.toNat?,
-        revision := rev.trim, serving := serving.trim == "true" } : PodInfo)
+        revision := rev.trim, serving := serving.trim == "true",
+        unschedulable := nodeName.trim.isEmpty && unsched.trim == "Unschedulable" } : PodInfo)
     match line.trim.splitOn "|" with
+    | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts, rev, serving, unsched] =>
+      row name ip ready hostname subdomain nodeName uid rc ts rev serving unsched
     | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts, rev, serving] =>
-      row name ip ready hostname subdomain nodeName uid rc ts rev serving
+      row name ip ready hostname subdomain nodeName uid rc ts rev serving ""
     | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts, rev] =>
-      row name ip ready hostname subdomain nodeName uid rc ts rev ""
+      row name ip ready hostname subdomain nodeName uid rc ts rev "" ""
     | [name, ip, ready, hostname, subdomain, nodeName, uid, rc, ts] =>
-      row name ip ready hostname subdomain nodeName uid rc ts "" ""
+      row name ip ready hostname subdomain nodeName uid rc ts "" "" ""
     | _ => none
 
 /-- List flared pods matching the cluster label selector.
@@ -117,7 +122,7 @@ def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := 
   -- no deletionTimestamp) keeps every column in place.
   let result ← retryConservative s!"list pods for {crName}" do
     kubectl ["get", "pods", "-n", ns, "-l", s!"app=flare,cluster={crName}",
-             "-o", "jsonpath={range .items[*]}{.metadata.name}|{.status.podIP}|{.status.conditions[?(.type==\"Ready\")].status}|{.spec.hostname}|{.spec.subdomain}|{.spec.nodeName}|{.metadata.uid}|{.status.containerStatuses[0].restartCount}|{.metadata.deletionTimestamp}|{.metadata.labels.controller-revision-hash}|{.metadata.labels.flare\\.gree\\.net/serving}{\"\\n\"}{end}"]
+             "-o", "jsonpath={range .items[*]}{.metadata.name}|{.status.podIP}|{.status.conditions[?(.type==\"Ready\")].status}|{.spec.hostname}|{.spec.subdomain}|{.spec.nodeName}|{.metadata.uid}|{.status.containerStatuses[0].restartCount}|{.metadata.deletionTimestamp}|{.metadata.labels.controller-revision-hash}|{.metadata.labels.flare\\.gree\\.net/serving}|{.status.conditions[?(.type==\"PodScheduled\")].reason}{\"\\n\"}{end}"]
   match result with
   | .error e => return .error e
   | .ok output => return .ok (parsePodRows ns output)
@@ -267,7 +272,7 @@ def topologyProbe (podName ns : String) : IO (Option String × Option String × 
     the operator pod against a replaced pod and prove the refusal. Prints the
     HTTP status on the last line. -/
 def uidPreconditionDeleteCommand (podName ns uid : String)
-    (apiBase : String := "https://kubernetes.default.svc") : String :=
+    (apiBase : String := "https://kubernetes.default.svc") (resource : String := "pods") : String :=
   let sa := "/var/run/secrets/kubernetes.io/serviceaccount"
   let body := s!"\{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"DeleteOptions\",\"preconditions\":\{\"uid\":\"{uid}\"},\"propagationPolicy\":\"Background\"}"
   -- DEADLINES (review): --connect-timeout bounds the TCP/TLS connect,
@@ -275,20 +280,20 @@ def uidPreconditionDeleteCommand (podName ns uid : String)
   -- never answers cannot stall the reconcile (and with it the lease renewal).
   -- curl's own exit code is printed after the status so the caller can tell
   -- "timed out" (28) from an HTTP refusal.
-  s!"curl -sS -X DELETE --connect-timeout 3 --max-time 10 --cacert {sa}/ca.crt -H \"Authorization: Bearer $(cat {sa}/token)\" -H 'Content-Type: application/json' -d '{body}' -w '\n%\{http_code}' {apiBase}/api/v1/namespaces/{ns}/pods/{podName}; echo \"\ncurl_exit=$?\""
+  s!"curl -sS -X DELETE --connect-timeout 3 --max-time 10 --cacert {sa}/ca.crt -H \"Authorization: Bearer $(cat {sa}/token)\" -H 'Content-Type: application/json' -d '{body}' -w '\n%\{http_code}' {apiBase}/api/v1/namespaces/{ns}/{resource}/{podName}; echo \"\ncurl_exit=$?\""
 
 /-- Delete a pod ONLY IF its UID equals `expectedUid`, enforced by the API
     server (review item 1: a client-side re-read followed by a name delete
     still races a same-name replacement). 200/202 = deleted; 409 = the
     precondition failed, i.e. a different pod now holds the name; 404 =
     already gone. -/
-def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except String Unit) := do
+def deleteWithUidPrecondition (resource podName ns expectedUid : String) : IO (Except String Unit) := do
   -- Outer wall as well (same policy as the kubectl wrapper): SIGTERM at 20s,
   -- SIGKILL 5s later, so this call returns within ~25s whatever curl does.
   -- A timeout or transport failure does NOT mean "not deleted": the API may
   -- have accepted the delete and only the response was lost. The outcome is
   -- UNKNOWN; the caller must re-observe the pod before deciding anything.
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "5", "20", "sh", "-c", uidPreconditionDeleteCommand podName ns expectedUid] }
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "5", "20", "sh", "-c", uidPreconditionDeleteCommand podName ns expectedUid (resource := resource)] }
   if out.exitCode == 124 then
     return .error s!"delete with UID precondition for {podName} hit the wall (20s, +5s kill grace) with no answer from the API: deletion outcome UNKNOWN — re-observe the pod before any retry"
   let lines := (out.stdout.splitOn "\n").filter (· != "")
@@ -298,9 +303,12 @@ def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except 
     return .error s!"delete with UID precondition for {podName}: transport failure (curl exit {curlExit}: {out.stderr.trim}); deletion outcome UNKNOWN — the API may have accepted it and only the answer was lost; re-observe the pod before any retry"
   match code with
   | "200" | "202" => return .ok ()
-  | "409" => return .error s!"apiserver refused: pod {podName} no longer has UID {expectedUid} (precondition failed; a replacement holds the name) — not deleted"
-  | "404" => return .error s!"pod {podName} is already gone"
+  | "409" => return .error s!"apiserver refused: {resource} {podName} no longer has UID {expectedUid} (precondition failed; a replacement holds the name) — not deleted"
+  | "404" => return .error s!"{resource} {podName} is already gone"
   | _ => return .error s!"delete with UID precondition failed (http {code}): {out.stderr.trim}"
+
+def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except String Unit) :=
+  deleteWithUidPrecondition "pods" podName ns expectedUid
 
 /-- Update (or create) a ConfigMap with the current node-map data.
     Used to persist the operator's view of the cluster for observability.
@@ -773,37 +781,124 @@ def listCordonedNodes : IO (Except String (List String)) := do
   | .error e => return .error s!"list cordoned nodes: {e}"
   | .ok out => return .ok ((out.splitOn "\n").map (·.trim) |>.filter (· != ""))
 
-/-- Why a pod's data cannot follow it to another node, from its claims'
-    PersistentVolumes: a `local` or `hostPath` volume, or one whose
-    `nodeAffinity` pins it to nodes (local-path and other node-local
-    provisioners). none = every claim's volume can be attached elsewhere
-    (network storage), or the pod has no claim (tmpfs). An unreadable pod,
-    claim or volume is a reason too: a move is not started on a volume
-    nobody could read (the recreated pod would stay Pending). -/
-def pinnedVolumeOf (pod ns : String) : IO (Option String) := do
+/-- The claims of a pod with their volumes and StorageClasses, as read now
+    (`NodeMove.assess` decides what they allow). A pod whose claims cannot be
+    listed is an `.error`; a claim, volume or class that cannot be read is an
+    `.error` inside its `VolRead` (never taken for "no claim"). -/
+def readPodVolumes (pod ns : String) : IO (Except String (List NodeMove.VolRead)) := do
   match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
       "jsonpath={range .spec.volumes[*]}{.persistentVolumeClaim.claimName}{\"\\n\"}{end}"] with
-  | .error e => return some s!"its volumes could not be read ({e})"
+  | .error e => return .error s!"its volumes could not be read ({e})"
   | .ok out =>
     let claims := (out.splitOn "\n").map (·.trim) |>.filter (· != "")
+    let mut vs : List NodeMove.VolRead := []
     for c in claims do
-      let pv ← match ← kubectl ["get", "pvc", c, "-n", ns, "-o", "jsonpath={.spec.volumeName}"] with
-        | .error e => return some s!"its claim {c} could not be read ({e})"
-        | .ok v => pure v.trim
-      if pv.isEmpty then return some s!"its claim {c} is not bound to a volume"
-      match ← kubectl ["get", "pv", pv, "-o", "json"] with
-      | .error e => return some s!"the volume {pv} of its claim {c} could not be read ({e})"
-      | .ok j =>
-        match Lean.Json.parse j with
-        | .error _ => return some s!"the volume {pv} of its claim {c} did not parse"
-        | .ok v =>
-          let spec := (v.getObjVal? "spec").toOption.getD Lean.Json.null
-          let has (f : String) := (spec.getObjVal? f).isOk
-          if has "local" || has "hostPath" then
-            return some s!"its claim {c} is on node-local volume {pv}"
-          if ((spec.getObjVal? "nodeAffinity") >>= (·.getObjVal? "required")).isOk then
-            return some s!"its claim {c} is on volume {pv}, pinned to its node (nodeAffinity)"
-    return none
+      match ← kubectl ["get", "pvc", c, "-n", ns, "-o", "json"] with
+      | .error e =>
+        vs := vs ++ [{ claim := c, pv := .error s!"claim unreadable: {e}", sc := .error "claim unreadable" }]
+      | .ok cj =>
+        match Lean.Json.parse cj with
+        | .error _ => vs := vs ++ [{ claim := c, pv := .error "claim did not parse", sc := .error "claim did not parse" }]
+        | .ok cv =>
+          let cview := NodeMove.ClaimView.ofJson cv
+          let scName := (match (cv.getObjVal? "spec" >>= (·.getObjVal? "storageClassName")) with
+            | .ok (Lean.Json.str x) => x | _ => "")
+          let pv : Except String NodeMove.PvInfo ←
+            if cview.volumeName.isEmpty then pure (.error "the claim is not bound to a volume")
+            else match ← kubectl ["get", "pv", cview.volumeName, "-o", "json"] with
+              | .error e => pure (.error s!"volume {cview.volumeName}: {e}")
+              | .ok j => match Lean.Json.parse j with
+                | .error _ => pure (.error s!"volume {cview.volumeName} did not parse")
+                | .ok v => pure (.ok (NodeMove.PvInfo.ofJson v))
+          let sc : Except String NodeMove.ScInfo ←
+            if scName.isEmpty then pure (.error "no storageClassName")
+            else match ← kubectl ["get", "storageclass", scName, "-o", "json"] with
+              | .error e => pure (.error e)
+              | .ok out => match Lean.Json.parse out with
+                | .error _ => pure (.error "the StorageClass did not parse")
+                | .ok j =>
+                  let i := NodeMove.ScInfo.ofJson j
+                  pure (if i.provisioner.isEmpty then .error "no provisioner" else .ok i)
+          vs := vs ++ [{ claim := c, uid := cview.uid, scName, volumeName := cview.volumeName, pv, sc }]
+    return .ok vs
+
+/-- The nodes of the cluster, as the plan needs them (an error is not an empty list). -/
+def readNodeFacts : IO (Except String (List NodeMove.NodeFact)) := do
+  match ← kubectl ["get", "nodes", "-o", "json"] with
+  | .error e => return .error s!"nodes unreadable: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error _ => return .error "the node list did not parse"
+    | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.NodeFact.ofJson)
+
+/-- Every pod of the cluster (requests, labels, node): what is already placed. -/
+def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
+  match ← kubectl ["get", "pods", "-A", "-o", "json"] with
+  | .error e => return .error s!"pods unreadable: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error _ => return .error "the pod list did not parse"
+    | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.PodFact.ofJson)
+
+/-- One pod with its scheduling constraints. -/
+def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"pod {pod} unreadable: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error _ => return .error s!"pod {pod} did not parse"
+    | .ok j => return .ok (NodeMove.PodFact.ofJson j)
+
+/-- A claim read NOW: outer none = unreadable, inner none = not found. -/
+def readClaimView (claim ns : String) : IO (Option (Option NodeMove.ClaimView)) := do
+  match ← kubectl ["get", "pvc", claim, "-n", ns, "--ignore-not-found", "-o", "json"] with
+  | .error _ => return none
+  | .ok out =>
+    if out.trim.isEmpty then return some none
+    match Lean.Json.parse out with
+    | .ok j => return some (some (NodeMove.ClaimView.ofJson j))
+    | .error _ => return none
+
+/-- The newest ProvisioningFailed message of a claim ("" = none or unreadable). -/
+def readProvisionFailed (claim ns : String) : IO String := do
+  match ← kubectl ["get", "events", "-n", ns, "--field-selector",
+      s!"involvedObject.kind=PersistentVolumeClaim,involvedObject.name={claim},reason=ProvisioningFailed",
+      "-o", "jsonpath={range .items[*]}{.message}{\"\\n\"}{end}"] with
+  | .error _ => return ""
+  | .ok out => return ((out.splitOn "\n").filter (!·.trim.isEmpty)).getLast?.getD "" |>.trim |>.take 300
+
+/-- A PersistentVolume read NOW (same convention). -/
+def readPvView (pv : String) : IO (Option (Option NodeMove.PvView)) := do
+  match ← kubectl ["get", "pv", pv, "--ignore-not-found", "-o", "json"] with
+  | .error _ => return none
+  | .ok out =>
+    if out.trim.isEmpty then return some none
+    match Lean.Json.parse out with
+    | .ok j => return some (some (NodeMove.PvView.ofJson j))
+    | .error _ => return none
+
+/-- Set a PersistentVolume's reclaimPolicy. The patch carries the
+    resourceVersion that was read: a volume changed in between is refused. -/
+def patchPvReclaim (pv rv policy : String) : IO (Except String Unit) := do
+  let body := (Lean.Json.mkObj [("metadata", Lean.Json.mkObj [("resourceVersion", Lean.Json.str rv)]),
+    ("spec", Lean.Json.mkObj [("persistentVolumeReclaimPolicy", Lean.Json.str policy)])]).compress
+  match ← kubectl ["patch", "pv", pv, "--type=merge", "-p", body] with
+  | .ok _ => return .ok ()
+  | .error e => return .error s!"patch of volume {pv} to {policy} refused: {e}"
+
+/-- Delete a claim ONLY IF its uid is `claimUid` (apiserver precondition) AND
+    its volume, read again right now, is the recorded one with reclaimPolicy
+    Retain. The reviewer's rule: a claim whose volume could still be Delete
+    is never deleted. -/
+def deleteClaimIfRetained (claim ns claimUid pv pvUid : String) : IO (Except String Unit) := do
+  match ← readPvView pv with
+  | none => return .error s!"volume {pv} could not be read; the claim {claim} is not deleted"
+  | some none => return .error s!"volume {pv} is gone; the claim {claim} is not deleted"
+  | some (some v) =>
+    if v.uid != pvUid then return .error s!"volume {pv} is not the recorded one (uid {v.uid}); the claim is not deleted"
+    else if v.reclaim != "Retain" then
+      return .error s!"volume {pv} has reclaimPolicy {v.reclaim}, not Retain; the claim {claim} is not deleted"
+    else deleteWithUidPrecondition "persistentvolumeclaims" claim ns claimUid
 
 /-- Wall clock in ms (the move's persisted times must survive a restart). -/
 def wallMs : IO Nat := do
@@ -939,29 +1034,67 @@ def emitEvent (crName ns reason message : String) (warning : Bool := false) : IO
   | .ok _ => pure ()
   | .error e => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded: {e}"
 
-/-- Set the FirstBuildApproval=Required condition (merge patch on the status
-    subresource). Best-effort: the caller retries on its next tick. -/
-def setFirstBuildCondition (crName ns uid : String) : IO Bool := do
-  let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
-  let patch := (NodeMapRecovery.approvalConditionPatch crName uid now).compress
+/-- The FlareCluster's status.conditions as read (none = unreadable). -/
+def readStatusConditions (crName ns : String) : IO (Option (Array Lean.Json)) := do
+  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o", "jsonpath={.status.conditions}"] with
+  | .error _ => return none
+  | .ok out =>
+    if out.trim.isEmpty then return some #[]
+    match Lean.Json.parse out with
+    | .ok (Lean.Json.arr a) => return some a
+    | _ => return none
+
+/-- Write the whole conditions array (a merge patch replaces an array, so the
+    others are carried over: read, change one entry, write all). -/
+private def patchStatusConditions (crName ns : String) (cs : Array Lean.Json) : IO Bool := do
+  let patch := (Lean.Json.mkObj [("status", Lean.Json.mkObj [("conditions", Lean.Json.arr cs)])]).compress
   match ← kubectl ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=merge", "-p", patch] with
   | .ok _ => return true
   | .error e =>
-    IO.eprintln s!"[flare-operator] warning: the FirstBuildApproval condition is not set: {e}"
+    IO.eprintln s!"[flare-operator] warning: the status condition is not written: {e}"
     return false
 
-/-- Remove the FirstBuildApproval condition when there is one (read first: a
-    cluster without it is not written to). -/
-def clearFirstBuildCondition (crName ns : String) : IO Unit := do
-  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o",
-      s!"jsonpath=\{.status.conditions[?(@.type==\"{NodeMapRecovery.approvalConditionType}\")].status}"] with
-  | .ok out =>
-    if out.trim.isEmpty then return
-    match ← kubectl ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=merge", "-p",
-        NodeMapRecovery.approvalConditionClearPatch.compress] with
-    | .ok _ => pure ()
-    | .error e => IO.eprintln s!"[flare-operator] warning: the FirstBuildApproval condition is not removed: {e}"
-  | .error e => IO.eprintln s!"[flare-operator] warning: the FirstBuildApproval condition is not read: {e}"
+private def condField (c : Lean.Json) (k : String) : String :=
+  ((c.getObjValAs? String k).toOption).getD ""
+
+/-- Set one condition by type, keeping the other conditions; nothing is written
+    when it is already as asked (lastTransitionTime moves only with `status`).
+    Best-effort: false = not written, the caller tries again on its next pass. -/
+def setStatusCondition (crName ns type status reason message : String) : IO Bool := do
+  match ← readStatusConditions crName ns with
+  | none => return false
+  | some cs =>
+    let old := cs.find? (condField · "type" == type)
+    if old.any (fun c => condField c "status" == status && condField c "reason" == reason && condField c "message" == message) then
+      return true
+    let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+    let since := match old with
+      | some c => if condField c "status" == status && !(condField c "lastTransitionTime").isEmpty
+                  then condField c "lastTransitionTime" else now
+      | none => now
+    let entry := Lean.Json.mkObj [("type", type), ("status", status), ("reason", reason),
+      ("message", message), ("lastTransitionTime", since)]
+    let cs' := if old.isSome then cs.map (fun c => if condField c "type" == type then entry else c) else cs.push entry
+    patchStatusConditions crName ns cs'
+
+/-- Remove one condition by type when there is one (read first: a cluster
+    without it is not written to). -/
+def clearStatusCondition (crName ns type : String) : IO Unit := do
+  match ← readStatusConditions crName ns with
+  | none => IO.eprintln s!"[flare-operator] warning: the {type} condition is not read"
+  | some cs =>
+    if !cs.any (condField · "type" == type) then return
+    let _ ← patchStatusConditions crName ns (cs.filter (condField · "type" != type))
+
+/-- Set the FirstBuildApproval=Required condition (status subresource).
+    Best-effort: the caller retries on its next tick. -/
+def setFirstBuildCondition (crName ns uid : String) : IO Bool :=
+  setStatusCondition crName ns NodeMapRecovery.approvalConditionType "Required"
+    "FirstBuildApprovalRequired" (NodeMapRecovery.approvalMessage crName uid)
+
+/-- Remove the FirstBuildApproval condition when there is one. -/
+def clearFirstBuildCondition (crName ns : String) : IO Unit :=
+  clearStatusCondition crName ns NodeMapRecovery.approvalConditionType
 
 /-- Read the nodeMap data from a ConfigMap.
     kubectl get configmap <name> -n <ns> -o jsonpath='{.data.nodeMap}' -/

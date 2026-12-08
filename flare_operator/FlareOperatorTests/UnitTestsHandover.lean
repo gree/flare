@@ -504,6 +504,32 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("drive: a lease reading stands in for the next CAS only if its read started < 1.5 s ago (boundary 1499/1500 ms)",
               HandoverDrive.leaseReusable 1000 1000 && HandoverDrive.leaseReusable 1000 2499
                 && !HandoverDrive.leaseReusable 1000 2500 && !HandoverDrive.leaseReusable 1000 9000)]
+  -- the drive's status writes: one record before each action, none in a tick that acts on nothing
+  let acts : List Handover.Action := [.none, .send, .finish, .prepare, .sendTargeted]
+  r := r ++ [("drive: a record before the map is made exactly when a map is committed (act = send), and before the promotion commit only for a promoting entry without V2; no tick makes both for an entry that already holds V2, and none for a finish/none tick",
+              acts.all (fun a => HandoverDrive.recordBeforeSend a == (a == .send))
+                && HandoverDrive.recordBeforeCommit .send { fresh with phase := .promoting }
+                && !HandoverDrive.recordBeforeCommit .send { fresh with phase := .promoting, v2 := some 7 }
+                && !HandoverDrive.recordBeforeCommit .send { fresh with phase := .demoting }
+                && !HandoverDrive.recordBeforeCommit .none { fresh with phase := .promoting }
+                && !HandoverDrive.recordBeforeCommit .finish { fresh with phase := .promoting })]
+  -- the order inside one promoting tick without V2: the promoting record, the commit, then (act is none after
+  -- a commit through the gates) no second record of the same tick; the tick's persist holds the version
+  r := r ++ [("drive: a continuation tick that already sent V2 to the prepared replicas records promoting once (act = send), not twice",
+              HandoverDrive.recordBeforeSend .send && !HandoverDrive.recordBeforeCommit .send { fresh with phase := .promoting, v2 := some 7, hid := "h" })]
+  r := r ++ [("drive: the lease is read beside a tick's reads only where the entry's tick can write with the CAS phases, and only with the continuation on",
+              HandoverDrive.leasePrefetch true { fresh with phase := .preparing }
+                && HandoverDrive.leasePrefetch true { fresh with phase := .committingReplicas }
+                && HandoverDrive.leasePrefetch true { fresh with phase := .promoting }
+                && HandoverDrive.leasePrefetch true { fresh with phase := .rollingBack }
+                && !HandoverDrive.leasePrefetch true { fresh with phase := .requested }
+                && !HandoverDrive.leasePrefetch true { fresh with phase := .demoting }
+                && !HandoverDrive.leasePrefetch true { fresh with phase := .done }
+                && !HandoverDrive.leasePrefetch false { fresh with phase := .preparing })]
+  -- a reading started early is no fresher than its start: 1.4 s old it is reusable and 2 s (rounded up) are counted; 1.5 s old it is read again
+  r := r ++ [("drive: a lease read started beside the tick's reads and used 1.4 s later is reusable with its time left cut by the whole wait; at 1.5 s it is not reusable",
+              HandoverDrive.leaseReusable 5000 6400 && HandoverDrive.leaseRemainingAt 15 3 5000 6400 == 9
+                && !HandoverDrive.leaseReusable 5000 6500)]
   -- time left = dur − (age + 1) − ceil((now − started)/1000): the floor's +1 s and the read's own delay
   r := r ++ [("drive: the time left counts the age's floor (+1 s) and everything since the read was started (rounded up); delta 0 keeps the +1",
               HandoverDrive.leaseRemainingAt 15 3 1000 1000 == 11 && HandoverDrive.leaseRemainingAt 15 3 1000 1001 == 10

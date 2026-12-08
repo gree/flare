@@ -55,6 +55,27 @@ def leaseReusable (startedMs nowMs : Nat) : Bool := nowMs < startedMs + leaseReu
 def leaseRemainingAt (dur ageSec startedMs nowMs : Nat) : Int :=
   (dur : Int) - ageSec - 1 - ((nowMs - startedMs + 999) / 1000 : Nat)
 
+/-- Which status writes one tick of the drive makes, in order, before the map
+    it commits is published. Each is a record BEFORE the action it covers:
+    `phase` before the promotion commit (the entry is promoting, V2 not yet
+    committed) and `send` before every map this tick commits (act = send).
+    A tick that commits no map and starts no promotion writes nothing here
+    (the tick's own persist records what changed). Used by Main's drive for
+    both decisions, so a write is made exactly when its action is. -/
+def recordBeforeCommit (act : Action) (x : Entry) : Bool :=
+  act == .send && x.phase == .promoting && x.v2.isNone
+
+def recordBeforeSend (act : Action) : Bool := act == .send
+
+/-- The entry's tick may write with the CAS (`guarded`) and so reads the
+    lease; that read is started beside the tick's own reads of the pods
+    (not after them, when the first write needs it). It stands in only under
+    `leaseReusable` and its time left is counted from its start
+    (`leaseRemainingAt`): the same rules as the reading a write leaves behind. -/
+def leasePrefetch (on : Bool) (x : Entry) : Bool :=
+  on && (x.phase == .preparing || x.phase == .committingReplicas || x.phase == .promoting
+    || x.phase == .rollingBack)
+
 /-- An entry whose phase (or whose continuation fields) the leader must write
     with the CAS before it sends. With the continuation off nothing is
     guarded: the plain write of the one-map handover is unchanged. -/

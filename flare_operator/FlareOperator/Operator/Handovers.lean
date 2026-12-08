@@ -601,12 +601,19 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- under load): they run side by side, the tick pays for one
       -- (committingReplicas asks nothing of the old master's own counters:
       -- its terminating pod's exec is not paid for in every tick of the wait)
+      -- the lease the entry's status writes will check is read beside them
+      -- (a write that finds no reading < 1.5 s old reads it itself)
+      let leaseTask ← if HandoverDrive.leasePrefetch contOn e && (← leaseSeenRef.get).isNone then
+          some <$> IO.asTask (prio := .dedicated) (Bridge.getLease leaseName ns)
+        else pure none
       let oldTask ← IO.asTask (prio := .dedicated)
         (if e.phase == .committingReplicas then pure none else podStatsOf e.oldMaster ns)
       let succOut ← podStatsOf e.successor ns
       let oldOut ← match oldTask.get with
         | .ok o => pure o
         | .error _ => pure none
+      if let some lt := leaseTask then
+        if let .ok (.ok li) := lt.get then leaseSeenRef.set (some li)
       let mut versions : List (String × Option Nat) := []
       -- every pod's version is needed only to confirm a promote or rollback
       let needAll := e.phase == .promoting || e.phase == .aborted || e.phase == .rollingBack
@@ -943,9 +950,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               else
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 is recorded; it is sent to the prepared replicas once the status write succeeds"
             act := if advance then .send else .none
-      if act == .send && e1.phase == .promoting && e1.v2.isNone && !(← durable e1) then
-        e1 := e
-        act := .none
+      -- (the write is its own statement: an action inside the condition of an
+      -- `if` is run before the condition, so it was made in every tick)
+      if HandoverDrive.recordBeforeCommit act e1 then
+        if !(← durable e1) then
+          e1 := e
+          act := .none
       if act == .send && e1.phase == .promoting && e1.v2.isNone then
         let before ← stateRef.get
         -- the lossless exception only after a drain proven clean
@@ -981,9 +991,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             e1 := { e1 with phase := .aborted, phaseMs := now, noRollback := true,
                             reason := "the promotion gates refused the successor and the old master is gone: the failover rules apply" }
             act := .finish
-      if act == .send && !(← durable e1) then
-        e1 := e
-        act := .none
+      if HandoverDrive.recordBeforeSend act then
+        if !(← durable e1) then
+          e1 := e
+          act := .none
       -- rolling back a continuation: the pending records go with V1'
       if act == .send && e1.phase == .rollingBack && e1.vBack.isNone && contOn then
         let slaves := match st.partitionMap.find? (fun (i, _) => i == e.partition) with

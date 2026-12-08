@@ -649,10 +649,15 @@ def noSuccessorAttempt (e : Entry) (now : Nat) : Entry :=
 
 /-- The retry of the aborted entry `prev` of partition's old master pod
     (`k`, `uid`) is due: it is retryable, is for this same pod, and the retry
-    delay has passed. -/
+    delay has passed, and the rollback window of the aborted attempt is closed
+    (or was never opened): the attempt's entry is replaced by the retry's, so a
+    window still open in the ledger (`rbCloseDue`) must be closed by the step
+    first. Otherwise the replacement loses the window's close line for good
+    (E2E 47955967062: the retry, due 5 s after the abort, replaced the entry
+    before the resuming pass could close the interrupted rollback's window). -/
 def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) : Bool :=
   match prev with
-  | some e => retryable cfg e && e.oldMaster == k && e.oldUid == uid
+  | some e => retryable cfg e && !rbCloseDue e && e.oldMaster == k && e.oldUid == uid
                 && now >= e.phaseMs + cfg.retryDelayMs
   | none => false
 

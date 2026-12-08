@@ -119,6 +119,21 @@ def results : List (String × Bool) := Id.run do
                 && !rbCloseDue { eRb with phase := .promoting } && !rbCloseDue { eRb with phase := .done })]
   r := r ++ [("rollback window: a ledger saved before the flag existed reads as not closed (one resumed close at the upgrade, never none)",
               (eRb.toJson.getObjVal? "rbWindowClosed").toOption.isNone && rbCloseDue (resume eRb))]
+  -- the real transition order of node-ops-switch-rollbackloss: V1' published while the
+  -- entry is aborted (Th expired) → pass interrupted → resuming pass (the retry delay has
+  -- already passed) → rollback confirmed, window closed → only then the retry (attempt 2)
+  let cfgR : Config := {}
+  let eAb : Entry := { eRb with phase := .aborted, phaseMs := 1000, attempt := 1 }
+  let tLate := 1000 + cfgR.retryDelayMs + 3000
+  let eRs := resume eAb
+  r := r ++ [("rollback window: an aborted attempt whose rollback window is still open is not retried, even when the retry delay has passed (the retry would replace the entry and lose the close)",
+              retryable cfgR eRs && !retryDue cfgR (some eRs) "m" "" tLate && (retryDecision cfgR (some eRs) "m" "" tLate 0 (some "s")).isNone)]
+  let eCl := markRbClosed eRs
+  let eRetry := retryDecision cfgR (some (resume eCl)) "m" "" tLate 0 (some "s")
+  r := r ++ [("rollback window: after the resuming pass closed it (one close), the retry starts: attempt 2 replaces the entry, whose window is not open",
+              retryDue cfgR (some (resume eCl)) "m" "" tLate
+                && (eRetry.map (·.attempt)) == some 2 && eRetry.all (fun x => !rbCloseDue x)
+                && !retryDue cfgR (some (resume { eAb with rbWindowClosed := true })) "m" "" 0)]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

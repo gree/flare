@@ -1137,6 +1137,36 @@ are not in the standby. Verify counts and contents before switching clients.
 Steps, exit codes, retries and the comparison with the other paths:
 docs/WAL_STANDBY_FOLLOW.md §9.
 
+### Register a WAL standby (external follower) through the CR {#register-standby}
+
+A standby (`flared --wal-standby-follow`, docs/WAL_STANDBY_FOLLOW.md) is not in
+the node map, so each master must be told its address. The operator owns
+flared's `extra.conf` whenever the CR carries a `spec.rocksdb` block, so a
+hand-edited line is overwritten. Set it in the CR (chart:
+`cluster.externalFollower`):
+
+```
+kubectl -n NS patch flarecluster NAME --type merge -p \
+  '{"spec":{"externalFollower":{"peers":["10.0.0.5"],"maxFollowers":1,"snapshotBwlimitKbps":51200}}}'
+```
+
+1. `peers`: the standby's IPv4 address as the master sees it (no port, no CIDR,
+   no host name). Every address of a multi-standby setup goes in one list.
+2. The operator rewrites `extra.conf` and sends SIGHUP; no pod restarts. Check
+   `kubectl -n NS exec NAME-nodes-0 -- cat /etc/flared/extra.conf` for the
+   `external-follower-*` lines (kubelet propagates a ConfigMap in up to ~90 s),
+   then the master's `:9150/metrics`: `flare_node_external_follower_ever_contacted`
+   exists for each peer (0 until it connects).
+3. Start the standby. `ever_contacted` becomes 1 and `..._lag_lsn` shrinks.
+4. Alerts: `monitoring.prometheusRule.externalFollower.enabled=true` (needs
+   `monitoring.prometheusRule.enabled`).
+5. To stop serving every standby set `peers: []`. Removing the block only drops
+   the line; a running flared keeps its old list until it restarts.
+
+An invalid address is refused by the CRD schema; a spec that bypassed it is
+ignored by the operator (no line is written). Optional caps: `walMaxBatches`,
+`walMaxBytes`, `snapshotMaxConcurrent`.
+
 ### FlareBackupStale (warning) {#backup-stale}
 
 The chart's alert `FlareBackupStale` fires when

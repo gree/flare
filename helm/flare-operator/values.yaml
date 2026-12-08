@@ -289,6 +289,23 @@ cluster:
     maxTotalThreadQueue: 200000
     replIdentityForward: true
     replFollowEnabled: true
+  # External WAL-standby followers (CRD spec.externalFollower; docs/
+  # WAL_STANDBY_FOLLOW.md, RUNBOOK "Register a WAL standby"). A standby
+  # OUTSIDE the node map pulls a master's WAL and snapshot; flared serves only
+  # the addresses listed in peers. The operator writes these into extra.conf
+  # (external-follower-*) and SIGHUPs: a change recreates no pod. Absent by
+  # default, nothing is written. To stop serving every standby set peers: []
+  # (do not remove the block: a reload ignores an absent key).
+  #   peers: IPv4 addresses, no port (the standby's address as the master sees it)
+  #   maxFollowers: distinct standbys served at once per node (0 = unlimited, flared default 1)
+  #   snapshotBwlimitKbps: KB/s cap for snapshot serves to standbys (0 = no extra cap)
+  #   walMaxBatches / walMaxBytes: per-response WAL caps (0 = none)
+  #   snapshotMaxConcurrent: concurrent snapshot serves to standbys (0 = no extra cap)
+  # Pair it with monitoring.prometheusRule.externalFollower.enabled for alerts.
+  # externalFollower:
+  #   peers: ["10.0.0.5"]
+  #   maxFollowers: 1
+  #   snapshotBwlimitKbps: 51200
   # Declarative read-routing policy (CRD spec.readBalance). flared routes
   # reads by balance weight; the operator normalizes every node map to this
   # policy, so manual flare-admin balance edits are reverted — change this

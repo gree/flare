@@ -480,6 +480,11 @@ jobs:
         # the alerts render only with externalFollower.enabled, thresholds from values
         run: python3 -m unittest discover -s scripts/tests -p 'test_helm_external_follower_rules.py' -v
 
+      - name: Test the external follower CR field (chart render)
+        # cluster.externalFollower reaches the FlareCluster spec, absent by default,
+        # a bad peer fails the render, and it renders next to the alert rules
+        run: python3 -m unittest discover -s scripts/tests -p 'test_helm_external_follower_cr.py' -v
+
       - name: Test the restore hook (provenance check before replacement)
         run: python3 -m unittest discover -s scripts/tests -p 'test_restore_hook.py'
 

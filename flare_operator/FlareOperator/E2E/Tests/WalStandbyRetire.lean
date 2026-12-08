@@ -32,8 +32,9 @@
       begins, i.e. around V1: 0 write errors, a baseline window, NO re-seed ever; the standby either continued
       (it finished the tail first) or HOLDS with a reason; then equal (after the user's reset when held).
   R3  the old master is FORCE-DELETED (the node guard's delete-override annotation, grace 0) as soon as the
-      new master is in the map while the standby is cut off from it (its tail can never be read): 0 write
-      errors, a baseline window, the standby HOLDS partition 0 with a reason and does not re-seed, its copy is
+      new master is in the map while the standby is cut off from it (its tail can never be read): write
+      errors are reported, not failed (a force delete cuts the pod's connections; it is the audited
+      override, not a planned switch), 0 ACKed writes missing, a baseline window, the standby HOLDS partition 0 with a reason and does not re-seed, its copy is
       intact (same keys as before the switch, dumped), then the user's reset and equality.
 
   The kind pods cannot be run from a build pod: the CI dispatch of this suite is the coder's.
@@ -188,12 +189,16 @@ private def switchUnderLoad (c : Ctx) (tag : String) (disturb : String → Strin
   return .ok { moved, oldPod := m0, res, samples }
 
 /-- The write-path judgement every test shares: a planned switch only delays (no write error) and the master-less
-    window is the baseline's, not longer. -/
-private def judgeWrites (c : Ctx) (o : Outcome) (isBaseline : Bool) : IO (Option String) := do
+    window is the baseline's, not longer. `forced`: the old pod is force-deleted (the audited delete-override, not a
+    planned switch): the connections it holds are cut, so write errors are reported but allowed; no ACKed write may
+    be missing (checked by the caller's verifyEqual). -/
+private def judgeWrites (c : Ctx) (o : Outcome) (isBaseline : Bool) (forced : Bool := false) : IO (Option String) := do
   let st := loadStats o.res
   c.event ((loadStats o.res).summary "switch")
   if (ackedOf o.res).length < 300 then return some (notSetUp s!"only {(ackedOf o.res).length} ACKed writes")
-  if st.errors != 0 then
+  if st.errors != 0 && forced then
+    c.event s!"write errors while the old pod was force-deleted (its connections cut; allowed outside a planned switch, no ACKed write may be missing): {st.errors} {st.errorKinds}"
+  else if st.errors != 0 then
     return some s!"WRITE ERRORS during a planned switch: {st.errors} {st.errorKinds} (a planned switch must only delay)"
   if isBaseline then
     baselineStallUs.set st.maxStallUs
@@ -374,7 +379,7 @@ private def r3 : IO TestResult := do
   | .error e => return .fail e
   | .ok o =>
     if !o.moved then return .fail (notSetUp s!"the master did not move away from {o.oldPod}")
-    if let some why ← judgeWrites c o false then return .fail why
+    if let some why ← judgeWrites c o false (forced := true) then return .fail why
     let held ← waitForCondition "the standby holds partition 0" 240 (heldNow 0)
     if !held then
       return .fail s!"the standby did not hold although the old master was deleted before it could read its tail ({← holdText 0}; status {(← status 0).getD "none"})"
@@ -414,7 +419,7 @@ def suite : TestSuite := {
     { name := "R0: a planned switch under write load with a healthy standby: the old master hands over its tail (retire_drained +1), the chain continues, no hold, no re-seed, 0 write errors, copies equal; the baseline master-less window", run := watched true r0 },
     { name := "R1: the standby is cut off from the old master across the switch: 0 write errors, a baseline window, the old master's retiring ends within its limit, the new hello is held then adopted at the limit, the standby HOLDS (no re-seed), then equal after the user's reset", run := watched false r1 },
     { name := "R2: the standby is SIGKILLed around V1: 0 write errors, a baseline window, no re-seed; it continues or holds with a reason, then equal", run := watched false r2 },
-    { name := "R3: the old master is force-deleted (delete-override) while the standby cannot read its tail: 0 write errors, a baseline window, the standby HOLDS with a reason and its copy is intact, then equal after the user's reset", run := watched false r3 }
+    { name := "R3: the old master is force-deleted (delete-override) while the standby cannot read its tail: write errors reported (its connections are cut), 0 ACKed writes missing, a baseline window, the standby HOLDS with a reason and its copy is intact, then equal after the user's reset", run := watched false r3 }
   ]
 }
 

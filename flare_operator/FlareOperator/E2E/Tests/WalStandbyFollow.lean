@@ -45,10 +45,10 @@
 
   T7  a planned switch the follower did NOT follow to the end (stopped while the master keeps writing,
       started after the handover): its position is behind the old master's last sequence when it
-      starts. The old master is still reachable (a proxy), so the follower first reads the old
-      chain's tail up to its last sequence from it (the nodes `stats nodes` names) and then
-      continues on the new master exactly once: no snapshot (seed_count unchanged), no hold, and
-      equal to the new master with every ACKed write.
+      starts. If the old master (a proxy now) is still there, the follower reads the old chain's
+      tail from it (the nodes `stats nodes` names) and continues exactly once with no snapshot; if
+      the old pod is already replaced, it HOLDS (behind_old_last) and its copy is untouched until
+      the user's reset. Either way it never re-seeds by itself, and ends equal to the new master.
   T8  the follower is SIGKILLed twice around a planned switch (while the old master drains, and
       right after the new one is master): it restarts from its durable state, still continues
       without a snapshot (seed_count unchanged, continued_count +1 once: never twice), and the
@@ -637,16 +637,28 @@ private def t7 : IO TestResult := do
   let some res ← c.stopLoad "t7" 2 | return .fail (unobservable "the load's log could not be read")
   let acked := ackedOf res
   if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
-  let continued ← waitForCondition "the follower read the old tail and continued on the new master" 300 do
-    return (← following) && (← continuesLogged) > contLog0
-  if !continued then
-    return .fail s!"the follower that was behind did not read the old master's tail and continue (hold {(← statusField "hold").getD "-"} {(← statusField "hold_reason").getD "-"}, status {(← status).getD "none"})"
-  if (← continuesLogged) != contLog0 + 1 then
-    return .fail s!"the chain continued {(← continuesLogged) - contLog0} times (exactly once expected)"
-  if (← seedCount).getD 0 != seed0 then
-    return .fail s!"the follower took a snapshot (seed_count {seed0} -> {(← seedCount)})"
-  if (← statusField "hold") == some "1" then
-    return .fail s!"the follower holds after continuing ({(← statusField "hold_reason").getD "-"})"
+  -- Two safe outcomes, decided by timing: the old master (a proxy now) is still there when the follower
+  -- starts, so it reads the old tail and continues exactly once; or the old pod is already replaced, the tail
+  -- is unreadable, and it HOLDS (behind_old_last) with its copy untouched until the user's reset. Never a
+  -- snapshot by itself.
+  let outcome ← waitForCondition "the follower continued or holds" 300 do
+    return ((← following) && (← continuesLogged) > contLog0) || (← heldNow)
+  if !outcome then
+    return .fail s!"the follower that was behind neither continued nor held (status {(← status).getD "none"})"
+  if (← heldNow) then
+    c.event s!"the old tail was not readable when the follower started: it holds ({(← statusField "hold_reason").getD "-"})"
+    if (← continuesLogged) != contLog0 then
+      return .fail "the follower continued and then held"
+    if let some why ← holdThenReset c seed0 "e2e-behind-old-last" then return .fail why
+    if !(← waitForCondition "the standby following after the user's reset" 300 do
+        return (← following) && (← seedCount).getD 0 > seed0) then
+      return .fail s!"the user's reset did not take a new snapshot (status {(← status).getD "none"})"
+  else
+    c.event "the follower read the old master's tail and continued"
+    if (← continuesLogged) != contLog0 + 1 then
+      return .fail s!"the chain continued {(← continuesLogged) - contLog0} times (exactly once expected)"
+    if (← seedCount).getD 0 != seed0 then
+      return .fail s!"the follower took a snapshot (seed_count {seed0} -> {(← seedCount)})"
   let _ := cont0
   match ← verifyEqual c acked with
   | some why => return .fail why
@@ -843,7 +855,7 @@ def suite : TestSuite := {
     { name := "T4: lsn_purged: the held follower finds its position purged, fails closed, re-seeds and is equal to the master", run := t4 },
     { name := "T5: the standby never became a node: it is not in the operator's map and the operator never names it", run := t5 },
     { name := "T6: the network between the standby and the master is cut under load and restored: no re-seed, the standby catches up from its durable cursor, the copies are equal (0 missing)", run := t6 },
-    { name := "T7: a follower that was behind at a planned switch reads the old master's tail and continues exactly once: no snapshot, no hold, equal to the new master", run := t7 },
+    { name := "T7: a follower that was behind at a planned switch continues once from the old master's tail, or holds until the user's reset when the tail is gone; never a snapshot by itself; equal to the new master", run := t7 },
     { name := "T8: the follower is killed around a planned switch: it still continues without a snapshot, exactly once, and the copies are equal (0 missing)", run := t8 },
     { name := "T9: a handover that aborts and rolls back (master cut from its replicas) never continues the follower's chain; the retried handover continues it exactly once, no re-seed, the copies are equal (0 missing)", run := t9 }
   ]

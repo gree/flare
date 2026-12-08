@@ -414,6 +414,29 @@ inline chain_follower chain_follower_of(const local_view& l, chain_follower::cur
 }
 
 /**
+ *	How long a run of identity waits has lasted, for judge_identity's `waited_s`.
+ *	The caller passes a MONOTONIC clock in milliseconds (CLOCK_MONOTONIC), never the wall
+ *	clock: a wall clock stepped by NTP or an operator would end the window early (or never)
+ *	and send a planned handover's standby into HOLD for nothing. A clock that reads earlier
+ *	than the start (it must not, but a caller may mix clocks) counts as 0 s waited, not as a
+ *	huge unsigned value.
+ */
+struct identity_wait_timer {
+	bool		running;
+	uint64_t	since_ms;
+	identity_wait_timer(): running(false), since_ms(0) {}
+	void start(uint64_t mono_now_ms) { this->running = true; this->since_ms = mono_now_ms; }
+	void stop() { this->running = false; this->since_ms = 0; }
+	unsigned waited_s(uint64_t mono_now_ms) const {
+		if (!this->running || mono_now_ms <= this->since_ms) {
+			return 0;
+		}
+		const uint64_t s = (mono_now_ms - this->since_ms) / 1000;
+		return s > UINT_MAX ? UINT_MAX : static_cast<unsigned>(s);
+	}
+};
+
+/**
  *	A signal says the identity changed (epoch_mismatch, master_id_mismatch, the
  *	EPOCH line names another copy, the source cannot name its history): decide
  *	with F1's pure decision, with whatever evidence the source gives (none

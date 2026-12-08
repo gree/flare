@@ -620,7 +620,7 @@ class partition_runner {
 public:
 	partition_runner(const config& c, const partition_config& p, int* stopping, dial_slot* slot = NULL):
 			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _loaded(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
-			_unprovable(0), _waits(0), _waits_since(0), _planned_tail_s(0), _latch_set(false), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
+			_unprovable(0), _waits(0), _planned_tail_s(0), _latch_set(false), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
 		this->_st.phase = "starting";
@@ -691,7 +691,7 @@ private:
 	int						_backoff_ms;
 	unsigned				_unprovable;
 	unsigned				_waits;
-	time_t					_waits_since;		// when this run of identity waits began
+	identity_wait_timer		_waits_since;		// when this run of identity waits began (monotonic clock)
 	uint64_t				_planned_tail_s;	// S of the last planned switch's tail read to its end and acknowledged (0 = none)
 	// HOLD_COPY (STANDBY-RESEED-POLICY)
 	bool					_latch_set;				// STANDBY_LATCH exists (or could not be read), or the state shows a seed was started
@@ -1624,7 +1624,7 @@ private:
 		if (sc == sc_identity_changed) {
 			// read the source's whole identity and let F1's decision rule on it
 			if (this->_waits++ == 0) {
-				this->_waits_since = now_unix();
+				this->_waits_since.start(now_ms());
 			}
 			source_identity now;
 			chain_master_view view;
@@ -1663,7 +1663,7 @@ private:
 				}
 			}
 			v = judge_identity(judged, view, evidence, this->_waits, this->_c.unprovable_limit,
-				static_cast<unsigned>(now_unix() - this->_waits_since), this->_c.identity_wait_s);
+				this->_waits_since.waited_s(now_ms()), this->_c.identity_wait_s);
 			if (v.act == act_continue) {
 				this->_switch_chain(judged, evidence.reply(), source);
 				return;

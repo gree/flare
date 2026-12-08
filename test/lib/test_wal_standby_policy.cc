@@ -346,6 +346,37 @@ namespace test_wal_standby_policy {
 		expect(act_reseed, "wait_limit:identity_unchanged_after_mismatch", judge_identity(proven(), view("E1", "SRC1", "M1"), none, 3, 3, 4, 180));
 	}
 
+	void test_identity_wait_window_is_measured_on_the_monotonic_clock() {
+		no_evidence_source none;
+		const chain_master_view successor = view("E1", "SRC9", "M1");
+		// three identity reads of a planned handover's successor, 1 s apart on the monotonic clock; meanwhile the
+		// wall clock is stepped an hour forward, then an hour back (NTP / an operator)
+		const uint64_t mono[] = { 5000000, 5001000, 5002000 };
+		const int64_t wall[] = { 1796742119, 1796742119 + 3600 + 1, 1796742119 - 3600 + 2 };
+		identity_wait_timer timer;
+		timer.start(mono[0]);
+		for (unsigned i = 0; i < 3; i++) {
+			const unsigned waited = timer.waited_s(mono[i]);
+			cut_assert_equal_uint(i, waited);
+			// the wait goes on: the window (180 s) is not over on the monotonic clock
+			expect(act_retry, "same_epoch_other_copy", judge_identity(proven(), successor, none, 3, 3, waited, 180));
+			// what a wall-clock difference would have said: the window over (+3600 s) or a wrapped unsigned
+			// (-3598 s): a re-seed, i.e. a HOLD of the planned handover's standby
+			if (i > 0) {
+				const unsigned by_wall = static_cast<unsigned>(wall[i] - wall[0]);
+				cut_assert_true(by_wall >= 180);
+				expect(act_reseed, "wait_limit:same_epoch_other_copy", judge_identity(proven(), successor, none, 3, 3, by_wall, 180));
+			}
+		}
+		// the window still ends: 180 s later on the monotonic clock a copy that stays replaced holds
+		cut_assert_equal_uint(180, timer.waited_s(mono[0] + 180000));
+		expect(act_reseed, "wait_limit:same_epoch_other_copy", judge_identity(proven(), successor, none, 9, 3, timer.waited_s(mono[0] + 180000), 180));
+		// a clock that reads earlier than the start counts as 0 s, never as a wrapped value; a stopped timer is 0
+		cut_assert_equal_uint(0, timer.waited_s(mono[0] - 1000));
+		timer.stop();
+		cut_assert_equal_uint(0, timer.waited_s(mono[2]));
+	}
+
 	void test_identity_that_reads_the_same_is_not_provable() {
 		no_evidence_source none;
 		// the source said "another history" but now reads as the one followed: ask again, bounded

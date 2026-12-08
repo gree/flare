@@ -421,9 +421,29 @@ private def h5 : IO TestResult := do
   IO.sleep 30000
   if (← seedLogCount 0) + (← seedLogCount 1) != seeds0 then
     return .fail "the standby took a snapshot of the rebuilt master by itself"
+  let restored0 ← partitions.mapM fun p => do return (p, (← logCount s!"partition {p}: HOLD_COPY restored"))
   match ← sameAsBeforeLoss c with
   | some why => return .fail why
   | none => pure ()
+  -- the dumps restarted the follower: from its first status line on it says hold 1 and phase hold for both partitions, before any
+  -- hello (the file it read is STANDBY_HOLD; E2E 47994914891 saw `phase=starting hold=0` of partition 1 as the first line of the
+  -- restarted process: written before that partition's thread had read the record). Every read of a 20 s window is checked.
+  let restarted ← waitForCondition "the restarted follower has restored the hold of every partition from its record" 240 do
+    let mut ok := true
+    for p in partitions do
+      ok := ok && (← logCount s!"partition {p}: HOLD_COPY restored") > (restored0.lookup p).getD 0
+    return ok
+  if !restarted then return .fail s!"the restarted follower did not restore the hold from STANDBY_HOLD ({← standbyBrief})"
+  for _ in List.range 40 do
+    for p in partitions do
+      let line := (← status p).getD "none"
+      if kv line "hold" != some "1" || kv line "phase" != some "hold" then
+        return .fail s!"partition {p}: a restarted follower's status is not hold 1 / phase hold: {line.take 400}"
+      if !(← fileExists s!"/data/p{p}/STANDBY_HOLD") then return .fail s!"partition {p}: STANDBY_HOLD is gone after the restart"
+    IO.sleep 500
+  c.event "after the restart every status read of both partitions said hold 1, phase hold; the hold record was restored from its file"
+  if (← seedLogCount 0) + (← seedLogCount 1) != seeds0 then
+    return .fail "a restarted follower took a snapshot of a held copy"
   for p in partitions do
     if !(← heldNow p) then return .fail s!"partition {p} left the hold by itself after a dump/restart"
     if (← metric p "flare_standby_hold") != some 1 then return .fail s!"partition {p}: the metrics do not say hold 1"

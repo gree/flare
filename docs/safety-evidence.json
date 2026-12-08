@@ -10062,9 +10062,9 @@
         "SAF-10"
       ],
       "review": {
-        "commit": "a4c43a3f4ad32e8875008cd35ee0005cad565c02",
+        "commit": "e2f72252caf6c00e5bc8100502e5f8b182860b7a",
         "date": "2026-12-08",
-        "note": "Change-impact note for fix/handover-nomaster-window (d081ba5e..a4c43a3f), claim unchanged: the unit-test runner UnitTests.lean only calls one more pure check module (UnitTestsAbsentWindow, the pairing and verdict of the E2E master-absent window); no continuous-fetch, follower or rebuild code, test expectation or assumption of this claim changed. Follow-up (rollback window resume): the same check module gains cases for a rollback window closed by a resuming pass after an interrupted pass and for the writers' wait bound; the operator now keeps that window's open/close state in the handover ledger (vBack plus a closed flag) instead of a process-local list, which changes no decision of this claim."
+        "note": "Change-impact note for fix/handover-nomaster-window (d081ba5e..e2f72252), claim unchanged: the unit-test runner UnitTests.lean only calls one more pure check module (UnitTestsAbsentWindow, the pairing and verdict of the E2E master-absent window); no continuous-fetch, follower or rebuild code, test expectation or assumption of this claim changed. Follow-up (rollback window resume): the same check module gains cases for a rollback window closed by a resuming pass after an interrupted pass and for the writers' wait bound; the operator now keeps that window's open/close state in the handover ledger (vBack plus a closed flag) instead of a process-local list, which changes no decision of this claim. Follow-up (retry vs open rollback window): the same check module gained two cases on the retry guard (retryDue waits for the rollback window's close); no code, test expectation or assumption this claim rests on changed."
       },
       "status": {
         "implemented": {
@@ -12084,9 +12084,9 @@
         "SAF-10"
       ],
       "review": {
-        "commit": "a4c43a3f4ad32e8875008cd35ee0005cad565c02",
+        "commit": "e2f72252caf6c00e5bc8100502e5f8b182860b7a",
         "date": "2026-12-08",
-        "note": "Change-impact note for fix/handover-nomaster-window (d081ba5e..a4c43a3f), claim unchanged: the unit-test runner UnitTests.lean only calls one more pure check module (UnitTestsAbsentWindow, the pairing and verdict of the E2E master-absent window); nothing this claim rests on (code, test expectation or assumption) changed. Follow-up (rollback window resume): the same check module gains cases for a rollback window closed by a resuming pass after an interrupted pass and for the writers' wait bound; the operator now keeps that window's open/close state in the handover ledger (vBack plus a closed flag) instead of a process-local list, which changes no decision of this claim."
+        "note": "Change-impact note for fix/handover-nomaster-window (d081ba5e..e2f72252), claim unchanged: the unit-test runner UnitTests.lean only calls one more pure check module (UnitTestsAbsentWindow, the pairing and verdict of the E2E master-absent window); nothing this claim rests on (code, test expectation or assumption) changed. Follow-up (rollback window resume): the same check module gains cases for a rollback window closed by a resuming pass after an interrupted pass and for the writers' wait bound; the operator now keeps that window's open/close state in the handover ledger (vBack plus a closed flag) instead of a process-local list, which changes no decision of this claim. Follow-up (retry vs open rollback window): the same check module gained two cases on the retry guard (retryDue waits for the rollback window's close); no code, test expectation or assumption this claim rests on changed."
       },
       "status": {
         "implemented": {

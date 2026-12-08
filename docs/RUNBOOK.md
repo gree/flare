@@ -2066,10 +2066,19 @@ kubectl get flarecluster <name> -o jsonpath='{.status.conditions[?(@.type=="Plac
 It is checked every 30 seconds; a clash must be seen in two checks in a row
 before the condition and the Event `FlarePlacementNotSpread` say so (a
 handover in progress is not reported), and the alert fires after 30 minutes
-of it. A clash is reported only where the nodes could avoid it: with fewer
-nodes carrying flared pods than a partition has copies (for example 2 nodes
-for 3 copies, or a node lost), nothing is reported — there is no place to
-move to. Pods whose node is not known (Pending) are left out.
+of it. A clash is reported only where it could be avoided: the nodes the
+flared pods are on, plus the nodes a pod of that partition (or a master)
+could be run on, must be at least as many as the partition has copies (as
+there are masters). A node counts when the cordon move's own check accepts it
+for the pod: Ready, not cordoned, no taint the pod does not tolerate,
+nodeSelector and required nodeAffinity and required podAntiAffinity
+satisfied, the pod's requests free, and, for a pod with a claim, inside its
+volume's nodeAffinity (a pod bound to its node by its data has no other
+place). So 3 copies on nodes A and B with an eligible empty node C **is**
+reported, and with C cordoned, NotReady, tainted or full it is not (there is
+no place to move to). If the nodes or the pods cannot be read, only the nodes
+the pods are on count and the condition's message says so (it then reports
+less, never more). Pods whose node is not known (Pending) are left out.
 
 **The operator only reports. It changes no pod, claim or role to repair a
 layout** (user decision 2026-12-09): the repair below is done by a person,

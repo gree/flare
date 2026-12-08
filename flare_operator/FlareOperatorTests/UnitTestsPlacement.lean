@@ -243,6 +243,53 @@ def results : List (String × Bool) := Id.run do
                   [(key "a1", "A"), (key "a2", "A"), (key "a3", "A"), (key "b1", "B")] 1).ok)]
   r := r ++ [("detect: the layout the seating makes is never reported (all 720 orders)",
               allOrders.all fun o => (evaluate (seat o threeNodes 2 3) threeNodes 2).ok)]
+  -- ── detection counts the nodes a pod could be run on ───────────────
+  -- 3 copies of p0 on A (a1 a2) and B (b1); node C holds no flared pod
+  let overlap := withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0), ("b1", .Slave, .Active, 0)]
+  let overlapNodes := [(key "a1", "A"), (key "a2", "A"), (key "b1", "B")]
+  let nf := fun (n : String) => ({ name := n, cpuM := 4000, memB := 8000000000 } : NodeMove.NodeFact)
+  let podF := fun (n nd : String) => ({ name := n, node := nd, cpuM := 100, memB := 1000000 } : NodeMove.PodFact)
+  let facts := [podF "a1" "A", podF "a2" "A", podF "b1" "B"]
+  let reachWith := fun (nodesC : List NodeMove.NodeFact) =>
+    (["a1", "a2", "b1"].map fun n =>
+      (key n, NodeMove.placeableNodes nodesC (podF n ((overlapNodes.lookup (key n)).getD "")) facts (.ok [])))
+  let withC := fun (c : NodeMove.NodeFact) => reachWith [nf "A", nf "B", c]
+  r := r ++ [("detect: 3 copies on A/B, an eligible empty node C → reported (the old node count 2 < 3 hid it)",
+              !(evaluate overlap overlapNodes 1 (withC (nf "C"))).ok
+                && (evaluate overlap overlapNodes 1).ok)]
+  r := r ++ [("detect: node C cordoned / NotReady → not reported",
+              (evaluate overlap overlapNodes 1 (withC { nf "C" with unschedulable := true })).ok
+                && (evaluate overlap overlapNodes 1 (withC { nf "C" with ready := false })).ok)]
+  r := r ++ [("detect: node C with a NoSchedule taint the pod does not tolerate, or too little cpu → not reported",
+              (evaluate overlap overlapNodes 1 (withC { nf "C" with taints := [{ key := "dedicated", effect := "NoSchedule" }] })).ok
+                && (evaluate overlap overlapNodes 1 (withC { nf "C" with cpuM := 50 })).ok)]
+  r := r ++ [("detect: a pod with a claim bound to its node by the volume (reseed / blocked) has no other place: not counted",
+              NodeMove.placeableNodes [nf "A", nf "B", nf "C"] (podF "a1" "A") facts
+                (.ok [{ claim := "data-a1", volumeName := "pv-a1",
+                        pv := .error "unreadable", sc := .error "unreadable" }]) == [])]
+  -- 2 masters on A, a different eligible node B (no copy clash: 2 partitions x 2 copies, spread over A B C)
+  let twoMasters := withRoles [("a1", .Master, .Active, 0), ("a2", .Master, .Active, 1),
+                               ("b1", .Slave, .Active, 0), ("c1", .Slave, .Active, 1)]
+  let tmNodes := [(key "a1", "A"), (key "a2", "A"), (key "b1", "B"), (key "c1", "C")]
+  let tmFacts := [podF "a1" "A", podF "a2" "A", podF "b1" "B", podF "c1" "C"]
+  let tmReach := fun (extra : List NodeMove.NodeFact) =>
+    (["a1", "a2"].map fun n =>
+      (key n, NodeMove.placeableNodes ([nf "A", nf "B", nf "C"] ++ extra) (podF n "A") tmFacts (.ok [])))
+  r := r ++ [("detect: two masters on A with B and C eligible → reported as MastersShareNode",
+              let d := evaluate twoMasters tmNodes 2 (tmReach [])
+              !d.ok && d.reason == "MastersShareNode")]
+  -- masters on A, only node A and B exist and B holds a pod: still 2 nodes for 2 masters → reported;
+  -- but a single node cannot spread 2 masters: not reported
+  r := r ++ [("detect: both masters on the only node that exists → not reported",
+              (evaluate (withRoles [("a1", .Master, .Active, 0), ("a2", .Master, .Active, 1)])
+                [(key "a1", "A"), (key "a2", "A")] 2
+                (["a1", "a2"].map fun n => (key n, NodeMove.placeableNodes [nf "A"] (podF n "A") [podF "a1" "A", podF "a2" "A"] (.ok [])))).ok)]
+  r := r ++ [("detect: the 2 nodes x 3 pods layout (3 copies per partition on 2 nodes, no spare node) is not reported with the reach of the nodes that exist",
+              (evaluate (withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0), ("b1", .Slave, .Active, 0)])
+                  overlapNodes 1 (reachWith [nf "A", nf "B"])).ok)]
+  r := r ++ [("detect: reach not read → message says so, and the result is the node-count one",
+              let d := evaluate overlap overlapNodes 1 [] false
+              d.ok && (d.message.splitOn "could not be read").length == 2)]
   r := r ++ [("condition: the type is PlacementSpread", conditionType == "PlacementSpread")]
   return r
 

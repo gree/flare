@@ -25,6 +25,7 @@
 -/
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.Flare.Protocol
+import FlareOperator.StateMachine.NodeMove
 
 namespace FlareOperator.Placement
 
@@ -154,13 +155,20 @@ def pickSpread (state : FlareClusterState) (nodes : NodeOf) (p : Int) (keys : Li
 
 /-! ## Detection (read-only) -/
 
+/-- pod key → the nodes the pod could be run on besides its own
+    (`NodeMove.placeableNodes`; empty / absent = none known) -/
+abbrev Reach := List (String × List String)
+
 /-- What the layout breaks. `copies`: partition, node, the pods of that
     partition on it. `masters`: node, (partition, pod) of the masters on it. -/
 structure Spread where
   copies : List (Nat × String × List String) := []
   masters : List (String × List (Nat × String)) := []
-  /-- how many distinct nodes carry a flared pod of the cluster -/
+  /-- how many distinct nodes the cluster's pods are on or could be run on -/
   nodeCount : Nat := 0
+  /-- false: the nodes a pod could move to could not be read; the judgement used
+      only the nodes the pods are on -/
+  reachKnown : Bool := true
   deriving Repr, BEq
 
 def Spread.ok (s : Spread) : Bool := s.copies.isEmpty && s.masters.isEmpty
@@ -173,29 +181,52 @@ private def groupBy {α : Type} (key : α → String) (l : List α) : List (Stri
     if acc.any (·.1 == k) then acc.map fun (k', xs) => if k' == k then (k', xs ++ [x]) else (k', xs)
     else acc ++ [(k, [x])]
 
+/-- the clashes before "could it be avoided": copies of one partition on one
+    node, masters on one node (pods whose node is unknown are left out) -/
+private def rawClashes (state : FlareClusterState) (nodes : NodeOf) (numPartitions : Nat)
+    : List (Nat × String × List String) × List (String × List (Nat × String)) :=
+  let placed := state.nodeMap.filterMap fun (k, n) =>
+    if isSeat n then (nodeOf nodes k).map fun nd => (k, n, nd) else none
+  let copies := (List.range numPartitions).flatMap fun p =>
+    let ofP := placed.filter fun (_, n, _) => n.partition == Int.ofNat p
+    (groupBy (fun (_, _, nd) => nd) ofP).filterMap fun (nd, xs) =>
+      if xs.length ≥ 2 then some (p, nd, xs.map fun (k, _, _) => k) else none
+  let mastersPlaced := placed.filter fun (_, n, _) => n.role == FlareRole.Master
+  let masters := (groupBy (fun (_, _, nd) => nd) mastersPlaced).filterMap fun (nd, xs) =>
+    if xs.length ≥ 2 then some (nd, xs.map fun (k, n, _) => (n.partition.toNat, k)) else none
+  (copies, masters)
+
+/-- the keys of the pods in a raw clash: the pods whose reach `evaluate` needs -/
+def clashPods (state : FlareClusterState) (nodes : NodeOf) (numPartitions : Nat) : List String :=
+  let (cs, ms) := rawClashes state nodes numPartitions
+  (cs.flatMap (fun (_, _, ks) => ks) ++ ms.flatMap (fun (_, xs) => xs.map (·.2))).eraseDups
+
 /-- The pods of the cluster that share what they must not.
     - two or more copies (Master / Slave, not Down) of one partition on one node;
     - two or more masters on one node.
-    A clash is reported only where it could be avoided: the cluster's pods are
-    on at least as many nodes as the partition has copies (resp. as there are
-    masters). Pods whose node is unknown are left out (no false alarm while a
-    pod is Pending); with no node known at all the result is empty. -/
-def evaluate (state : FlareClusterState) (nodes : NodeOf) (numPartitions : Nat) : Spread :=
-  let placed := state.nodeMap.filterMap fun (k, n) =>
-    if isSeat n then (nodeOf nodes k).map fun nd => (k, n, nd) else none
-  let nodeCount := (nodes.map (·.2)).eraseDups.length
-  let copyClashes := (List.range numPartitions).flatMap fun p =>
-    let ofP := placed.filter fun (_, n, _) => n.partition == Int.ofNat p
+    A clash is reported only where it could be avoided: the nodes the cluster's
+    pods are on, plus the nodes a seat of that partition (resp. a master) could
+    be run on (`reach`, from `NodeMove.placeableNodes`: Ready, schedulable,
+    taints, nodeSelector, nodeAffinity, podAntiAffinity, free requests, the
+    volume's nodeAffinity), are at least as many as the partition has copies
+    (resp. as there are masters). Pods whose node is unknown are left out (no
+    false alarm while a pod is Pending); with no node known at all the result
+    is empty. With `reach = []` only the nodes the pods are on count. -/
+def evaluate (state : FlareClusterState) (nodes : NodeOf) (numPartitions : Nat)
+    (reach : Reach := []) (reachKnown : Bool := true) : Spread :=
+  let reachOf := fun (ks : List String) => ks.flatMap fun k => (reach.lookup k).getD []
+  let podNodes := (nodes.map (·.2)).eraseDups
+  let (copies, masters) := rawClashes state nodes numPartitions
+  let copyClashes := copies.filter fun (p, _, _) =>
     let seats := state.nodeMap.filter fun (_, n) => isSeat n && n.partition == Int.ofNat p
-    if nodeCount < seats.length then []
-    else (groupBy (fun (_, _, nd) => nd) ofP).filterMap fun (nd, xs) =>
-      if xs.length ≥ 2 then some (p, nd, xs.map fun (k, _, _) => k) else none
-  let mastersPlaced := placed.filter fun (_, n, _) => n.role == FlareRole.Master
+    let pool := (podNodes ++ reachOf (seats.map (·.1))).eraseDups
+    seats.length ≤ pool.length
+  let masterKeys := (state.nodeMap.filter fun (_, n) => isSeat n && n.role == FlareRole.Master).map (·.1)
+  let masterPool := (podNodes ++ reachOf masterKeys).eraseDups
   let masterClashes :=
-    if nodeCount < (state.nodeMap.filter fun (_, n) => isSeat n && n.role == FlareRole.Master).length then []
-    else (groupBy (fun (_, _, nd) => nd) mastersPlaced).filterMap fun (nd, xs) =>
-      if xs.length ≥ 2 then some (nd, xs.map fun (k, n, _) => (n.partition.toNat, k)) else none
-  { copies := copyClashes, masters := masterClashes, nodeCount }
+    if masterKeys.length ≤ masterPool.length then masters else []
+  let nodeCount := (podNodes ++ reachOf (state.nodeMap.map (·.1))).eraseDups.length
+  { copies := copyClashes, masters := masterClashes, nodeCount, reachKnown }
 
 /-- `PlacementSpread` condition: type, status, reason, message -/
 def conditionType : String := "PlacementSpread"
@@ -207,13 +238,15 @@ def Spread.reason (s : Spread) : String :=
   else "CopiesAndMastersShareNode"
 
 def Spread.message (s : Spread) : String :=
-  if s.ok then
+  (if s.ok then
     s!"every partition's copies and every master are on different nodes ({s.nodeCount} node(s))"
   else
     let cs := s.copies.map fun (p, nd, ks) =>
       s!"partition {p}: copies {String.intercalate ", " ks} are all on node {nd}"
     let ms := s.masters.map fun (nd, xs) =>
       s!"masters {String.intercalate ", " (xs.map fun (p, k) => s!"p{p}:{k}")} are all on node {nd}"
-    String.intercalate "; " (cs ++ ms)
+    String.intercalate "; " (cs ++ ms))
+  ++ (if s.reachKnown then ""
+      else " (the nodes the pods could move to could not be read: judged by the nodes the pods are on only, so a clash an empty node could avoid may not be shown)")
 
 end FlareOperator.Placement

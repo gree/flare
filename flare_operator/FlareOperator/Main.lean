@@ -666,7 +666,8 @@ private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (l
     handover in progress is not reported — the condition PlacementSpread (with
     the reason and the pods and nodes), an Event on a change and the alert
     FlarePlacementNotSpread behind the gauges. A clash is reported only where
-    the nodes the pods are on could avoid it. -/
+    it could be avoided: the nodes the pods are on plus the nodes they could
+    be run on (the cordon move's own keep conditions). -/
 private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     (partitions : Nat) (metrics : OperatorMetrics) (leaseHeld : IO Bool) : IO Unit := do
   let now ← IO.monoMsNow
@@ -681,7 +682,27 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
     metrics.placementCopiesShareNode.set 0.0
     metrics.placementMastersShareNode.set 0.0
     return
-  let r := Placement.evaluate (← stateRef.get) nodes partitions
+  let st ← stateRef.get
+  -- "could the clash be avoided": the nodes the pods in a clash could be run
+  -- on, by the cordon move's own plan (NodeMove.placeableNodes). Read only for
+  -- the pods in a clash; unreadable → the nodes the pods are on only (reports
+  -- less, and the message says so).
+  let clash := Placement.clashPods st nodes partitions
+  let mut reach : Placement.Reach := []
+  let mut reachKnown := true
+  if !clash.isEmpty then
+    match ← Bridge.readNodeFacts, ← Bridge.readPlacedPods with
+    | .ok nfs, .ok placed =>
+      for p in pods do
+        if !clash.contains p.toNodeKey then continue
+        match placed.find? (fun f => f.name == p.name && f.«namespace» == ns) with
+        | none => reachKnown := false
+        | some f =>
+          let vols ← Bridge.readPodVolumes p.name ns
+          if let .error _ := vols then reachKnown := false
+          reach := reach ++ [(p.toNodeKey, NodeMove.placeableNodes nfs f placed vols)]
+    | _, _ => reachKnown := false
+  let r := Placement.evaluate st nodes partitions reach reachKnown
   metrics.placementCopiesShareNode.set r.copies.length.toFloat
   metrics.placementMastersShareNode.set r.masters.length.toFloat
   let sig := if r.ok then "" else s!"{r.reason}|{r.message}"

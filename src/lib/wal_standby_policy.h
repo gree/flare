@@ -1234,6 +1234,64 @@ inline std::string u64s(uint64_t v) {
 }	// namespace detail
 
 /**
+ *	What STANDBY_RESET_LOG says about the finished initializations of one partition: how many, when the last one
+ *	was done and its reason. The log is append-only and lives next to the database, so a restarted process reads
+ *	its reset_count back from it instead of starting at 0. Lines that are not a whole `reset` line of this
+ *	partition (a torn last line, another partition's) are not counted.
+ */
+struct reset_log_summary {
+	uint64_t	count;
+	int64_t		last_done_unix;
+	std::string	last_reason;		// as the line wrote it (a token, "-" = none)
+	reset_log_summary(): count(0), last_done_unix(0) {}
+};
+
+inline reset_log_summary summarize_reset_log(const std::string& text, int partition) {
+	reset_log_summary out;
+	size_t pos = 0;
+	while (pos < text.size()) {
+		const size_t nl = text.find('\n', pos);
+		if (nl == std::string::npos) {
+			break;						// a torn last line
+		}
+		const std::string line = text.substr(pos, nl - pos);
+		pos = nl + 1;
+		std::map<std::string, std::string> kv;
+		size_t at = 0;
+		bool head = false;
+		while (at <= line.size()) {
+			size_t sp = line.find(' ', at);
+			if (sp == std::string::npos) {
+				sp = line.size();
+			}
+			const std::string w = line.substr(at, sp - at);
+			at = sp + 1;
+			if (!head) {
+				if (w != "reset") {
+					kv.clear();
+					break;
+				}
+				head = true;
+				continue;
+			}
+			const size_t eq = w.find('=');
+			if (eq != std::string::npos && eq > 0) {
+				kv[w.substr(0, eq)] = w.substr(eq + 1);
+			}
+		}
+		uint64_t part = 0, done = 0;
+		if (!head || !detail::num(kv, "partition", part) || !detail::num(kv, "done_unix", done) || !kv.count("reason")
+				|| kv["reason"].empty() || static_cast<int>(part) != partition) {
+			continue;
+		}
+		out.count++;
+		out.last_done_unix = static_cast<int64_t>(done);
+		out.last_reason = kv["reason"];
+	}
+	return out;
+}
+
+/**
  *	The first-seed latch: written (durably) BEFORE the first snapshot of a data directory is asked for, never
  *	removed. Absent = no seed of this directory was ever started. A latch that cannot be parsed is NOT absent:
  *	the caller treats it as set.
@@ -1478,7 +1536,7 @@ struct partition_status {
 	int64_t		caught_up_unix;		// the last time the cursor was confirmed at the source's position (0 = never)
 	int64_t		progress_unix;		// the last time the cursor moved (0 = never in this process)
 	bool		reset_pending;		// the user asked for an initialization that is not finished
-	uint64_t	reset_count;		// initializations finished by this process
+	uint64_t	reset_count;		// initializations finished in this data directory (read back from STANDBY_RESET_LOG at start)
 	int64_t		reset_unix;
 	std::string	reset_reason;
 	// TAIL DRAIN (mode = dial; standby_retire_policy.h)

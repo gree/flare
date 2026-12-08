@@ -1193,6 +1193,30 @@ namespace test_wal_standby_policy {
 		cut_assert_not_null(strstr(format_status(n, 1000).c_str(), "progress_age_seconds=-1 rpo_estimate_seconds=-1"));
 	}
 
+	void test_reset_count_is_read_back_from_the_reset_log() {
+		// what _after_seed_proven appends, one line per finished reset
+		const string l1 = "reset partition=0 requested_unix=100 requested_by=ops done_unix=110 reason=first was_held=0 held_reason=- held_cursor=0 cursor=5\n";
+		const string l2 = "reset partition=0 requested_unix=200 requested_by=- done_unix=230 reason=e2e-force-reseed was_held=1 held_reason=x held_cursor=9 cursor=14173\n";
+		reset_log_summary none = summarize_reset_log("", 0);
+		cut_assert_equal_int(0, static_cast<int>(none.count));
+		reset_log_summary r = summarize_reset_log(l1 + l2, 0);
+		cut_assert_equal_int(2, static_cast<int>(r.count));
+		cut_assert_equal_int(230, static_cast<int>(r.last_done_unix));
+		cut_assert_equal_string("e2e-force-reseed", r.last_reason.c_str());
+		// another partition's line and a torn last line are not counted
+		r = summarize_reset_log(l1 + "reset partition=1 requested_unix=1 done_unix=2 reason=z\n" + "reset partition=0 requested_unix=1 done_unix=3 reas", 0);
+		cut_assert_equal_int(1, static_cast<int>(r.count));
+		cut_assert_equal_string("first", r.last_reason.c_str());
+		// a restart: the restored values are what the status line and the metrics show
+		partition_status s;
+		s.partition = 0;
+		s.reset_count = r.count;
+		s.reset_unix = r.last_done_unix;
+		s.reset_reason = r.last_reason;
+		cut_assert_not_null(strstr(format_status(s, 1000).c_str(), "reset_count=1 reset_unix=110 reset_reason=first"));
+		cut_assert_not_null(strstr(format_metrics(s, 1000).c_str(), "flare_standby_resets_total{partition=\"0\"} 1\n"));
+	}
+
 	void test_rpo_of_a_held_copy_grows_after_a_restart() {
 		// the process restarted while the copy was held: nothing was confirmed in it, the hold's start is the floor
 		partition_status h;

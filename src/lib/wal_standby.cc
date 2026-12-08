@@ -880,6 +880,19 @@ private:
 		log_notice("partition %d: the first seed starts: %s is written, this directory is never seeded automatically again", this->_p.partition, kLatchFileName);
 		return true;
 	}
+	// the finished resets are on disk (STANDBY_RESET_LOG): a restart does not make them 0
+	void _load_reset_log() {
+		std::string text;
+		_read_file(this->_file(kResetLogFileName), text);
+		const reset_log_summary r = summarize_reset_log(text, this->_p.partition);
+		pthread_mutex_lock(&this->_mu);
+		this->_st.reset_count = r.count;
+		this->_st.reset_unix = r.last_done_unix;
+		if (r.count > 0 && r.last_reason != "-") {
+			this->_st.reset_reason = r.last_reason;
+		}
+		pthread_mutex_unlock(&this->_mu);
+	}
 	void _load_hold() {
 		this->_held = false;
 		std::string text;
@@ -1018,6 +1031,7 @@ private:
 		this->_load_state();
 		this->_load_latch();
 		this->_load_hold();
+		this->_load_reset_log();
 		this->_poll_reset();
 		this->_last_seed_unix = this->_state.seeded_unix;
 		this->_publish_identity();

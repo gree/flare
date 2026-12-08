@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 
 #include <fstream>
+#include <algorithm>
 #include <functional>
 #include <set>
 #include <sstream>
@@ -1738,16 +1739,62 @@ private:
 	// slices and only while each one advances. Never past `old_last`: a batch
 	// beyond it ends the catch-up (the decision then sees ahead_of_old_last).
 	void _catch_up_tail(const local_view& lv, uint64_t old_last, const std::string& new_source) {
-		if (this->_chain_host.empty()) {
-			return;
-		}
-		const std::string from = this->_chain_host + ":" + boost::lexical_cast<std::string>(this->_chain_port);
-		if (from == new_source) {
-			return;
-		}
 		uint64_t cursor = lv.cursor;
+		std::vector<std::string> tried;
+		if (!this->_chain_host.empty()) {
+			const std::string from = this->_chain_host + ":" + boost::lexical_cast<std::string>(this->_chain_port);
+			if (from != new_source) {
+				tried.push_back(from);
+				this->_tail_from(this->_chain_host, this->_chain_port, lv, old_last, cursor);
+			}
+		}
+		if (cursor < old_last && !this->_stop()) {
+			// this process never read the old master (a restart around the switch: _chain_host is a memory of one
+			// process): the old master is a node of the cluster still, so ask the nodes `stats nodes` names. The strict
+			// follow (expected incarnation and master_id) is refused by every node but the old master.
+			const std::vector<std::string> cands = this->_tail_candidates(new_source);
+			for (size_t i = 0; i < cands.size() && cursor < old_last && !this->_stop(); i++) {
+				if (std::find(tried.begin(), tried.end(), cands[i]) != tried.end()) {
+					continue;
+				}
+				tried.push_back(cands[i]);
+				std::string h;
+				int pt = 0;
+				if (!split_host_port(cands[i], h, pt)) {
+					continue;
+				}
+				this->_tail_from(h, pt, lv, old_last, cursor);
+			}
+		}
+		if (tried.empty()) {
+			log_notice("partition %d: the old chain's tail (%llu..%llu) cannot be fetched: no node to ask", this->_p.partition,
+				(unsigned long long)cursor, (unsigned long long)old_last);
+		}
+	}
+
+	// the nodes `stats nodes` lists for this partition but the new master (empty when no discovery endpoint answers)
+	std::vector<std::string> _tail_candidates(const std::string& new_source) {
+		std::vector<std::string> out;
+		for (size_t i = 0; i < this->_c.discovery.size() && out.empty(); i++) {
+			std::string h;
+			int pt = 0;
+			if (!split_host_port(this->_c.discovery[i], h, pt)) {
+				continue;
+			}
+			std::vector<std::string> lines;
+			if (!ask_lines(h, pt, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, "stats nodes\r\n", lines)) {
+				continue;
+			}
+			out = parse_stats_node_candidates(lines, this->_p.partition, new_source);
+		}
+		return out;
+	}
+
+	// slices of the old chain's tail from one node, advancing `cursor` (the copy's position) while each slice advances it
+	void _tail_from(const std::string& host, int port, const local_view& lv, uint64_t old_last, uint64_t& cursor) {
+		const std::string from = host + ":" + boost::lexical_cast<std::string>(port);
 		for (int i = 0; i < kTailCatchUpSlices && cursor < old_last && !this->_stop(); i++) {
-			shared_connection c(bounded_connection(this->_chain_host, this->_chain_port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms));
+			shared_connection c(bounded_connection(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms));
 			if (c->open() < 0) {
 				log_notice("partition %d: the old chain's tail (%llu..%llu) cannot be fetched from %s: no connection",
 					this->_p.partition, (unsigned long long)cursor, (unsigned long long)old_last, from.c_str());
@@ -1766,6 +1813,7 @@ private:
 				log_notice("partition %d: the old chain's tail stops at %llu (old master's last %llu) from %s (%s)",
 					this->_p.partition, (unsigned long long)after, (unsigned long long)old_last, from.c_str(),
 					detail.empty() ? "no progress" : detail.c_str());
+				cursor = after > cursor ? after : cursor;
 				return;
 			}
 			cursor = after;

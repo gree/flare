@@ -747,6 +747,55 @@ inline bool parse_stats_nodes(const std::vector<std::string>& lines, int partiti
 	}
 	return true;
 }
+/**
+ *	The nodes of `stats nodes` that may hold `partition` ("host:port", the order of the lines' keys), except `except`
+ *	(the new master). A follower that restarted around a planned switch has no memory of the old master's address: these
+ *	are the candidates it asks for the old chain's tail. Any role: the old master is a proxy by then. A node that
+ *	names another partition is left out (a demoted master is a proxy: partition -1, kept); the strict follow (expected incarnation and master_id) refuses a wrong node.
+ */
+inline std::vector<std::string> parse_stats_node_candidates(const std::vector<std::string>& lines, int partition, const std::string& except) {
+	struct node { long partition; bool has_partition; node(): partition(-1), has_partition(false) {} };
+	std::map<std::string, node> nodes;
+	for (size_t i = 0; i < lines.size(); i++) {
+		std::string line = lines[i];
+		while (!line.empty() && (line[line.size() - 1] == '\r' || line[line.size() - 1] == '\n')) {
+			line.erase(line.size() - 1);
+		}
+		if (line.compare(0, 5, "STAT ") != 0) {
+			continue;
+		}
+		const std::string rest = line.substr(5);
+		const size_t sp = rest.find(' ');
+		if (sp == std::string::npos) {
+			continue;
+		}
+		const std::string key = rest.substr(0, sp);
+		const std::string value = rest.substr(sp + 1);
+		const size_t c = key.rfind(':');
+		if (c == std::string::npos) {
+			continue;
+		}
+		node& n = nodes[key.substr(0, c)];
+		if (key.compare(c + 1, std::string::npos, "partition") == 0) {
+			char* e = NULL;
+			n.partition = strtol(value.c_str(), &e, 10);
+			n.has_partition = !value.empty() && *e == '\0';
+		}
+	}
+	std::vector<std::string> out;
+	for (std::map<std::string, node>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+		std::string h;
+		int pt = 0;
+		if (it->first == except || !split_host_port(it->first, h, pt)) {
+			continue;
+		}
+		if (it->second.has_partition && it->second.partition >= 0 && it->second.partition != partition) {
+			continue;
+		}
+		out.push_back(it->first);
+	}
+	return out;
+}
 // }}}
 
 // {{{ configuration

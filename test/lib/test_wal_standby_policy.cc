@@ -574,6 +574,19 @@ namespace test_wal_standby_policy {
 		cut_assert_equal_string("no_active_master", why.c_str());
 	}
 
+	void test_tail_candidates_are_the_other_nodes_of_the_partition() {
+		// a follower restarted around a planned switch asks the nodes but the new master: the slave, and the demoted old
+		// master (a proxy by now, partition -1); not a node of another partition
+		const vector<string> c = parse_stats_node_candidates(nodes(), 0, "a.example:12121");
+		cut_assert_equal_int(2, static_cast<int>(c.size()));
+		cut_assert_equal_string("b.example:12121", c[0].c_str());
+		cut_assert_equal_string("p.example:12121", c[1].c_str());
+		const vector<string> d = parse_stats_node_candidates(nodes(), 1, "c.example:12121");
+		cut_assert_equal_int(1, static_cast<int>(d.size()));
+		cut_assert_equal_string("p.example:12121", d[0].c_str());
+		cut_assert_true(parse_stats_node_candidates(vector<string>(), 0, "a.example:12121").empty());
+	}
+
 	void test_find_master_is_unknown_while_a_switch_is_in_progress() {
 		string host, why;
 		int port = 0;

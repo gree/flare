@@ -9,6 +9,10 @@
  */
 #include <cppcutter.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fstream>
+#include <sstream>
 #include <wal_standby_policy.h>
 
 using namespace std;
@@ -300,6 +304,8 @@ namespace test_wal_standby_policy {
 			ev.old_last_lsn = 1500;
 			ev.successor_caught_up = true;
 			ev.partition_ok = true;
+			ev.hid = "p3-a1-900";
+			ev.cluster_ok = true;
 			nb.known = true;
 			nb.base = 501;
 			return true;
@@ -405,7 +411,7 @@ namespace test_wal_standby_policy {
 		cut_assert_equal_string("stale", r.why.c_str());
 		chain_evidence ev;
 		chain_next_batch nb;
-		evidence_of_probe(r, 3, ev, nb);
+		evidence_of_probe(r, 3, ev, nb, true);
 		cut_assert_false(ev.present);
 	}
 
@@ -454,7 +460,7 @@ namespace test_wal_standby_policy {
 		cut_assert_true(parse_probe_reply(reply_with_record(), r));
 		chain_evidence ev;
 		chain_next_batch nb;
-		evidence_of_probe(r, 3, ev, nb);
+		evidence_of_probe(r, 3, ev, nb, true);
 		cut_assert_true(ev.present && ev.durable && ev.completed && ev.partition_ok);
 		chain_follower f = chain_follower_of(proven(), chain_follower::cursor_ok);
 		f.applied_lsn = 1500;
@@ -462,23 +468,23 @@ namespace test_wal_standby_policy {
 		const chain_result ok = decide_chain(f, m, ev, nb);
 		cut_assert_equal_int(chain_continue_successor, ok.decision);
 		// another partition's record is a binding mismatch
-		evidence_of_probe(r, 4, ev, nb);
+		evidence_of_probe(r, 4, ev, nb, true);
 		cut_assert_false(ev.partition_ok);
 		cut_assert_equal_int(reason_binding_mismatch, decide_chain(f, m, ev, nb).reason);
 		// "p30-..." is not partition 3
 		r.hid = "p30-a1-900";
-		evidence_of_probe(r, 3, ev, nb);
+		evidence_of_probe(r, 3, ev, nb, true);
 		cut_assert_false(ev.partition_ok);
 		// caught_up = 0, and the first batch not S+1
 		cut_assert_true(parse_probe_reply(reply_with_record(), r));
 		r.caught_up = false;
-		evidence_of_probe(r, 3, ev, nb);
+		evidence_of_probe(r, 3, ev, nb, true);
 		cut_assert_equal_int(reason_successor_not_caught_up, decide_chain(f, m, ev, nb).reason);
 		cut_assert_true(parse_probe_reply(reply_with_record("NEXT 503"), r));
-		evidence_of_probe(r, 3, ev, nb);
+		evidence_of_probe(r, 3, ev, nb, true);
 		cut_assert_equal_int(reason_gap, decide_chain(f, m, ev, nb).reason);
 		cut_assert_true(parse_probe_reply(reply_with_record("NEXT none"), r));
-		evidence_of_probe(r, 3, ev, nb);
+		evidence_of_probe(r, 3, ev, nb, true);
 		cut_assert_equal_int(chain_wait, decide_chain(f, m, ev, nb).decision);
 	}
 
@@ -906,6 +912,308 @@ namespace test_wal_standby_policy {
 		lines[1] = "STAT curr_items x";
 		cut_assert_false(parse_stat_uint(lines, "curr_items", v));
 		cut_assert_false(parse_stat_uint(lines, "missing", v));
+	}
+	// }}}
+
+	// {{{ HOLD_COPY (STANDBY-RESEED-POLICY): the first-seed latch, the hold, the user's reset
+	seed_gate gate(bool latch_set, bool copy_empty, bool running = false, bool reset = false) {
+		seed_gate g;
+		g.latch_set = latch_set;
+		g.copy_empty = copy_empty;
+		g.first_seed_running = running;
+		g.reset_requested = reset;
+		return g;
+	}
+
+	// the latch states: absent + empty copy = the one automatic seed
+	void test_first_seed_only_when_no_latch_and_empty() {
+		expect(act_reseed, "first_seed", apply_seed_policy(verdict(act_reseed, "no_state"), gate(false, true)));
+		// no latch but the copy holds data (a directory somebody filled, a lost latch file): never an automatic seed
+		expect(act_hold, "no_state", apply_seed_policy(verdict(act_reseed, "no_state"), gate(false, false)));
+		// the latch is set (a seed was started once): an empty copy is NOT a first seed
+		expect(act_hold, "no_state", apply_seed_policy(verdict(act_reseed, "no_state"), gate(true, true)));
+		expect(act_hold, "no_state", apply_seed_policy(verdict(act_reseed, "no_state"), gate(true, false)));
+		// the default gate (nothing known) holds
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), seed_gate()));
+	}
+
+	void test_the_first_seed_of_this_process_may_be_retried() {
+		// the source was busy / the transfer broke: the same first seed is tried again, nothing is lost
+		expect(act_reseed, "first_seed_retry", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), gate(true, true, true)));
+		// after a restart the process has not started it: held
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), gate(true, true, false)));
+	}
+
+	// every row of the decision table that used to re-seed is a hold once a copy exists
+	void test_every_reseed_row_is_a_hold_for_an_established_copy() {
+		const char* const rows[] = {
+			"no_state", "interrupted_snapshot", "state_incomplete", "local_identity_missing", "local_epoch_changed",
+			"local_master_id_changed", "local_copy_replaced", "cursor_below_seed", "lsn_purged", "lsn_ahead",
+			"wire_fault:crc_mismatch", "wire_fault:gap", "wire_fault:duplicate", "wire_fault:overlap",
+			"unprovable_limit:x", "request_not_allowed:identity_unknown",
+			"identity_changed/no_evidence", "identity_changed/not_continued", "x/not_durable", "x/not_completed",
+			"x/binding_mismatch", "x/receipt_incomplete", "x/old_last_unknown", "x/behind_old_last", "x/ahead_of_old_last",
+			"x/successor_not_caught_up", "x/gap", "x/overlap", "x/cursor_unservable", "x/follower_identity",
+			"wait_limit:same_epoch_other_copy", "wait_limit:unobservable", "wait_limit:identity_unchanged_after_mismatch",
+			"continue_refused:cursor_moved",
+		};
+		for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+			// latch set, a real copy: a hold, whatever the reason
+			expect(act_hold, rows[i], apply_seed_policy(verdict(act_reseed, rows[i]), gate(true, false)));
+			// even an EMPTY copy with the latch set (somebody emptied it, or the first seed never finished)
+			expect(act_hold, rows[i], apply_seed_policy(verdict(act_reseed, rows[i]), gate(true, true)));
+		}
+		// a verdict that is not a re-seed passes through
+		expect(act_follow, "ok", apply_seed_policy(verdict(act_follow, "ok"), gate(true, false)));
+		expect(act_retry, "transport", apply_seed_policy(verdict(act_retry, "transport"), gate(true, false)));
+		expect(act_continue, "continued", apply_seed_policy(verdict(act_continue, "continued"), gate(true, false)));
+	}
+
+	// the identity judge's re-seed verdicts, as the follower's loop sees them
+	void test_failover_and_a_foreign_master_hold_the_copy() {
+		no_evidence_source none;
+		const verdict failover = judge_identity(proven(), view("E2", "SRC2", "M2", "failover"), none, 1, 3);
+		expect(act_reseed, "not_continued", failover);
+		expect(act_hold, "not_continued", apply_seed_policy(failover, gate(true, false)));
+		// an empty / other-lineage master that names a new epoch with no record
+		const verdict other = judge_identity(proven(), view("E9", "SRC9", "M9", ""), none, 1, 3);
+		expect(act_hold, "not_continued", apply_seed_policy(other, gate(true, false)));
+		// a planned handover whose receipt is incomplete: the cluster is not proven
+		class no_cluster : public evidence_source {
+		public:
+			virtual bool read(const chain_follower& f, const chain_master_view& m, chain_evidence& ev, chain_next_batch& nb) {
+				full_evidence full;
+				full.read(f, m, ev, nb);
+				ev.cluster_ok = false;
+				return true;
+			}
+		} nc;
+		const verdict v = judge_identity(proven(), view("E2", "SRC2", "M2", "continued"), nc, 1, 3);
+		expect(act_reseed, "receipt_incomplete", v);
+		expect(act_hold, "receipt_incomplete", apply_seed_policy(v, gate(true, false)));
+		// and the complete receipt still continues: a hold is for what is not proven
+		full_evidence full;
+		expect(act_continue, "continued", judge_identity(proven(), view("E2", "SRC2", "M2", "continued"), full, 1, 3));
+	}
+
+	void test_a_user_reset_takes_a_snapshot_in_every_state() {
+		expect(act_reseed, "user_reset", apply_seed_policy(verdict(act_reseed, "no_evidence"), gate(true, false, false, true)));
+		expect(act_reseed, "user_reset", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), gate(true, true, false, true)));
+	}
+
+	void test_hold_kinds() {
+		cut_assert_equal_string("unplanned_failover", hold_kind("identity_changed/not_continued").c_str());
+		cut_assert_equal_string("unplanned_failover", hold_kind("identity_changed/no_evidence").c_str());
+		cut_assert_equal_string("receipt_mismatch", hold_kind("identity_changed/binding_mismatch").c_str());
+		cut_assert_equal_string("receipt_mismatch", hold_kind("identity_changed/receipt_incomplete").c_str());
+		cut_assert_equal_string("receipt_mismatch", hold_kind("identity_changed/behind_old_last").c_str());
+		cut_assert_equal_string("receipt_mismatch", hold_kind("continue_refused:cursor_moved").c_str());
+		cut_assert_equal_string("cursor_unservable", hold_kind("lsn_purged").c_str());
+		cut_assert_equal_string("cursor_unservable", hold_kind("lsn_ahead").c_str());
+		cut_assert_equal_string("source_identity", hold_kind("identity_changed/wait_limit:same_epoch_other_copy").c_str());
+		cut_assert_equal_string("wire_fault", hold_kind("wire_fault:gap").c_str());
+		cut_assert_equal_string("local_record", hold_kind("interrupted_snapshot").c_str());
+		cut_assert_equal_string("local_record", hold_kind("local_copy_replaced").c_str());
+		cut_assert_equal_string("local_record", hold_kind("no_state").c_str());
+		cut_assert_equal_string("other", hold_kind("something_new").c_str());
+	}
+
+	void test_latch_record_round_trip_and_untrusted_forms() {
+		latch_record l;
+		l.partition = 3;
+		l.first_seed_unix = 1700000123;
+		latch_record got;
+		cut_assert_equal_int(0, parse_latch(format_latch(l), got));
+		cut_assert_equal_int(3, got.partition);
+		cut_assert_equal_int(1700000123, static_cast<int>(got.first_seed_unix));
+		// a torn, headerless, duplicated or incomplete latch is "unreadable" (the caller reads that as SET)
+		const string ok = format_latch(l);
+		cut_assert_equal_int(-1, parse_latch(ok.substr(0, ok.size() - 1), got));		// no final newline
+		cut_assert_equal_int(-1, parse_latch(ok.substr(0, ok.size() - 4), got));		// no `end`
+		cut_assert_equal_int(-1, parse_latch("partition 3\nfirst_seed_unix 1\nend\n", got));
+		cut_assert_equal_int(-1, parse_latch("FLARE_STANDBY_LATCH 1\npartition 3\nend\n", got));
+		cut_assert_equal_int(-1, parse_latch("FLARE_STANDBY_LATCH 1\npartition 3\npartition 3\nfirst_seed_unix 1\nend\n", got));
+		cut_assert_equal_int(-1, parse_latch("FLARE_STANDBY_LATCH 1\npartition 3\nfirst_seed_unix 1\nend\nextra\n", got));
+		cut_assert_equal_int(-1, parse_latch("FLARE_STANDBY_LATCH 1\npartition x\nfirst_seed_unix 1\nend\n", got));
+		cut_assert_equal_int(-1, parse_latch("", got));
+	}
+
+	void test_latch_is_set_reads_every_state_as_set_but_absent() {
+		latch_record l;
+		l.partition = 3;
+		l.first_seed_unix = 1700000000;
+		bool readable = false;
+		// absent, no seed ever started: the only "not set"
+		cut_assert_false(latch_is_set(false, "", 3, false, &readable));
+		// absent, but the durable state says a seed was started (a directory that predates the latch)
+		cut_assert_true(latch_is_set(false, "", 3, true));
+		// present and intact
+		cut_assert_true(latch_is_set(true, format_latch(l), 3, false, &readable));
+		cut_assert_true(readable);
+		// present but torn / garbage / another partition's: still SET, never "absent"
+		cut_assert_true(latch_is_set(true, "", 3, false, &readable));
+		cut_assert_false(readable);
+		cut_assert_true(latch_is_set(true, "garbage\n", 3, false, &readable));
+		cut_assert_false(readable);
+		cut_assert_true(latch_is_set(true, format_latch(l), 4, false, &readable));
+		cut_assert_false(readable);
+	}
+
+	// A restart: the latch written before the first snapshot is read back from disk, and the empty copy it
+	// leaves behind (the seed never finished) is held, not seeded.
+	void test_the_latch_survives_a_restart() {
+		const string dir = "/tmp/test_wal_standby_latch_" + string(cut_take_printf("%d", (int)getpid()));
+		cut_remove_path(dir.c_str(), NULL);
+		cut_assert_equal_int(0, mkdir(dir.c_str(), 0755));
+		latch_record l;
+		l.partition = 0;
+		l.first_seed_unix = 1700000000;
+		{
+			ofstream f((dir + "/" + kLatchFileName).c_str());
+			f << format_latch(l);
+		}
+		// the "restarted" process: no state worth anything (phase none), an empty database
+		string text;
+		{
+			ifstream f((dir + "/" + kLatchFileName).c_str());
+			stringstream ss;
+			ss << f.rdbuf();
+			text = ss.str();
+		}
+		seed_gate g;
+		g.latch_set = latch_is_set(!text.empty(), text, 0, false);
+		g.copy_empty = true;
+		cut_assert_true(g.latch_set);
+		expect(act_hold, "no_state", apply_seed_policy(verdict(act_reseed, "no_state"), g));
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), g));
+		// the same directory before any latch: a first seed
+		g.latch_set = latch_is_set(false, "", 0, false);
+		expect(act_reseed, "first_seed", apply_seed_policy(verdict(act_reseed, "no_state"), g));
+		cut_remove_path(dir.c_str(), NULL);
+	}
+
+	void test_hold_record_round_trip() {
+		hold_record h;
+		h.partition = 2;
+		h.reason = "identity_changed/not_continued";
+		h.kind = hold_kind(h.reason);
+		h.since_unix = 1700000500;
+		h.epoch = "E1";
+		h.incarnation = "SRC1";
+		h.master_id = "M1";
+		h.cursor = 4242;
+		h.source = "10.0.0.9:12121";
+		hold_record got;
+		cut_assert_equal_int(0, parse_hold(format_hold(h), got));
+		cut_assert_equal_int(2, got.partition);
+		cut_assert_equal_string(h.reason.c_str(), got.reason.c_str());
+		cut_assert_equal_string("unplanned_failover", got.kind.c_str());
+		cut_assert_equal_int(1700000500, static_cast<int>(got.since_unix));
+		cut_assert_equal_string("E1", got.epoch.c_str());
+		cut_assert_equal_int(4242, static_cast<int>(got.cursor));
+		cut_assert_equal_string("10.0.0.9:12121", got.source.c_str());
+		// empty identity fields survive as empty
+		h.epoch.clear();
+		h.source.clear();
+		cut_assert_equal_int(0, parse_hold(format_hold(h), got));
+		cut_assert_true(got.epoch.empty() && got.source.empty());
+		// a hold without a reason is not a record (an unreadable hold file is held, not ignored: the IO layer)
+		cut_assert_equal_int(-1, parse_hold("FLARE_STANDBY_HOLD 1\npartition 2\nreason -\nkind -\nsince_unix 1\nepoch -\nincarnation -\nmaster_id -\ncursor 1\nsource -\nend\n", got));
+		const string ok = format_hold(h);
+		cut_assert_equal_int(-1, parse_hold(ok.substr(0, ok.size() - 1), got));
+	}
+
+	void test_reset_request_needs_a_reason_and_one_partition() {
+		reset_request r;
+		r.partition = 1;
+		r.requested_unix = 1700000900;
+		r.requested_by = "operator";
+		r.reason = "master_was_rebuilt_empty";
+		reset_request got;
+		cut_assert_equal_int(0, parse_reset(format_reset(r), got));
+		cut_assert_equal_int(1, got.partition);
+		cut_assert_equal_string("operator", got.requested_by.c_str());
+		cut_assert_equal_string("master_was_rebuilt_empty", got.reason.c_str());
+		// whitespace in a reason is kept on one line
+		r.reason = "rebuilt after outage";
+		cut_assert_equal_int(0, parse_reset(format_reset(r), got));
+		cut_assert_equal_string("rebuilt_after_outage", got.reason.c_str());
+		// no reason: not a request
+		r.reason = "";
+		cut_assert_equal_int(-1, parse_reset(format_reset(r), got));
+		cut_assert_equal_int(-1, parse_reset("FLARE_STANDBY_RESET 1\npartition 1\nrequested_unix 1\nrequested_by u\nend\n", got));
+	}
+
+	void test_status_line_carries_the_hold_and_the_rpo() {
+		partition_status s;
+		s.partition = 1;
+		s.cursor = 100;
+		s.source_latest = 150;
+		s.last_contact_unix = 990;
+		s.caught_up_unix = 900;
+		s.progress_unix = 950;
+		s.latch_set = true;
+		string line = format_status(s, 1000);
+		cut_assert_not_null(strstr(line.c_str(), "hold=0 hold_reason=- hold_kind=- hold_since_unix=0 latch=1 progress_age_seconds=50 rpo_estimate_seconds=100 reset_pending=0"));
+		cut_assert_not_null(strstr(line.c_str(), "lag_lsn=50"));
+		s.hold = true;
+		s.hold_reason = "identity_changed/not_continued";
+		s.hold_kind = "unplanned_failover";
+		s.hold_since_unix = 960;
+		s.reset_pending = true;
+		s.reset_reason = "rebuilt after outage";
+		line = format_status(s, 1000);
+		cut_assert_not_null(strstr(line.c_str(), "hold=1 hold_reason=identity_changed/not_continued hold_kind=unplanned_failover hold_since_unix=960"));
+		cut_assert_not_null(strstr(line.c_str(), "reset_pending=1"));
+		cut_assert_not_null(strstr(line.c_str(), "reset_reason=rebuilt_after_outage"));
+		// never confirmed: -1, not 0
+		partition_status n;
+		n.partition = 0;
+		cut_assert_equal_int(-1, static_cast<int>(rpo_estimate_seconds(n, 1000)));
+		cut_assert_not_null(strstr(format_status(n, 1000).c_str(), "progress_age_seconds=-1 rpo_estimate_seconds=-1"));
+	}
+
+	void test_metrics_text() {
+		partition_status s;
+		s.partition = 4;
+		s.cursor = 100;
+		s.source_latest = 130;
+		s.last_contact_unix = 995;
+		s.caught_up_unix = 900;
+		s.latch_set = true;
+		string m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_hold{partition=\"4\"} 0\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_lag_lsn{partition=\"4\"} 30\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_last_contact_age_seconds{partition=\"4\"} 5\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_rpo_estimate_seconds{partition=\"4\"} 100\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_latch{partition=\"4\"} 1\n"));
+		cut_assert_null(strstr(m.c_str(), "flare_standby_hold_info"));
+		s.hold = true;
+		s.hold_reason = "identity_changed/not_continued";
+		s.hold_kind = "unplanned_failover";
+		s.hold_since_unix = 940;
+		m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_hold{partition=\"4\"} 1\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_hold_seconds{partition=\"4\"} 60\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_hold_info{partition=\"4\",kind=\"unplanned_failover\",reason=\"identity_changed/not_continued\"} 1\n"));
+		// every sample line has a HELP and a TYPE before it
+		cut_assert_not_null(strstr(m.c_str(), "# TYPE flare_standby_rpo_estimate_seconds gauge\n"));
+		// the reason can never break the label
+		s.hold_reason = "a\"b\\c d";
+		m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "reason=\"a_b_c_d\""));
+	}
+
+	void test_metrics_dir_must_be_absolute() {
+		config c;
+		string err;
+		const string base = "mode = dial\nlisten = 0.0.0.0:12125\ncluster_id = c1\nallow_from = 10.0.0.0/8\n[partition 0]\ndata_dir = /var/lib/s/p0\n";
+		cut_assert_equal_int(0, parse_config(base + "", c, err));
+		cut_assert_equal_int(0, parse_config("metrics_dir = /var/lib/prom\n" + base, c, err));
+		cut_assert_equal_string("/var/lib/prom", c.metrics_dir.c_str());
+		cut_assert_equal_int(0, validate_config(c, err));
+		cut_assert_equal_int(0, parse_config("metrics_dir = prom\n" + base, c, err));
+		cut_assert_equal_int(-1, validate_config(c, err));
 	}
 	// }}}
 }

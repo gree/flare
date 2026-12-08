@@ -31,11 +31,15 @@
   H3  the user's reset of the held partition takes a new snapshot: following again, hold 0, reset_count 1,
       STANDBY_RESET_LOG records it (who, why, the held reason, the cursor that was replaced), the hold and
       request files are gone, and the copy equals the master's.
-  H4  the same CR, EVERY copy lost (all PVCs and all pods deleted at once, the operator recreates an
-      empty cluster that has the same FlareCluster UID, so the standby's cluster_id still matches): the
-      standby holds both partitions and does NOT overwrite its copy with the empty master's: the dump of
-      each copy is the same as before the loss and still holds its keys.
-  H5  the user's reset of both partitions takes the new masters' snapshots: following, equal to each
+  H4  the same CR, EVERY copy lost (all PVCs and all pods deleted at once) and NO approval: the operator
+      mints no empty master (it reports the masterless partitions), nothing dials the standby, the
+      standby takes no snapshot and the dump of each copy is the same as before the loss.
+  H5  the user then approves an empty rebuild under the same CR (the operator stopped, node map, history
+      record and Lease deleted, the first build of this UID approved, FLARE_NODE_MAP_RESET=1): empty
+      masters are seated and dial the standby with the same cluster_id (checked: hello received); the
+      standby holds both partitions and does NOT overwrite its copy: the dump of each copy is the same
+      as before the loss.
+  H6  the user's reset of both partitions takes the new masters' snapshots: following, equal to each
       master with every ACKed write of the new cluster.
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
@@ -297,47 +301,126 @@ private def loseEveryCopy : IO Bool := do
       ok := ok && u != "" && u != uid0 && (← podReady pod)
     return ok
 
+/-- What the standby holds right now, per partition: the dump and the seed count. -/
+private def copiesNow : IO (Option (List (Nat × List (String × String)) × List (Nat × Nat))) := do
+  let mut copies : List (Nat × List (String × String)) := []
+  let mut seeds : List (Nat × Nat) := []
+  for p in partitions do
+    let some cp ← copyOf p | return none
+    copies := copies ++ [(p, cp)]
+    seeds := seeds ++ [(p, ← seedCount p)]
+  return some (copies, seeds)
+
+/-- The copies the standby held before the loss (H4 leaves them for H5). -/
+initialize beforeLossRef : IO.Ref (List (Nat × List (String × String)) × List (Nat × Nat)) ← IO.mkRef ([], [])
+
+/-- The held (or untouched) copy of every partition is what it was before the loss. -/
+private def sameAsBeforeLoss (c : Ctx) : IO (Option String) := do
+  let (before, seed0) ← beforeLossRef.get
+  for (p, cp) in before do
+    if (← seedCount p) != (seed0.lookup p).getD 0 then return some s!"partition {p}: seed_count changed"
+    let some after ← copyOf p | return some (unobservable s!"the copy of partition {p} could not be dumped")
+    let (missing, extra) := diffCopies cp after
+    c.event s!"partition {p}: {cp.length} keys before the loss, {after.length} now; differences {missing} + {extra}"
+    if missing != 0 || extra != 0 || cp.length != after.length then
+      return some s!"partition {p}: the copy is not what it was before the loss ({missing} changed or missing, {extra} extra)"
+  return none
+
+/-- H4: every copy of the cluster is lost (all PVCs and pods) under the SAME CR and the user does not approve
+    a rebuild. The operator mints no empty master (the history record and the node map survive, the empty copies
+    are not the recorded history), so no master dials the standby: nothing reaches it and its copy is untouched. -/
 private def h4 : IO TestResult := do
-  let c := ctx "h4-every-copy-lost-same-cr"
+  let c := ctx "h4-every-copy-lost-no-approval"
   if !(← waitFollowing "the standby following" 300) then return .fail s!"the standby is not following ({← standbyBrief})"
   if !(← waitCaughtUp 240) then return .fail (notSetUp "the standby is not at the masters' positions")
-  let mut before : List (Nat × List (String × String)) := []
-  let mut seed0 : List (Nat × Nat) := []
-  for p in partitions do
-    let some cp ← copyOf p | return .fail (unobservable s!"the copy of partition {p} could not be dumped")
+  let some state ← copiesNow | return .fail (unobservable "a copy of the standby could not be dumped")
+  for (p, cp) in state.1 do
     if cp.isEmpty then return .fail (notSetUp s!"the standby's copy of partition {p} is empty before the loss")
-    before := before ++ [(p, cp)]
-    seed0 := seed0 ++ [(p, ← seedCount p)]
+  beforeLossRef.set state
   let seeds0 := (← seedLogCount 0) + (← seedLogCount 1)
   let uid0 ← clusterUidNow
-  c.event s!"copies before the loss: {before.map fun (p, cp) => s!"p{p} {cp.length} keys"}; deleting every PVC and every pod at once"
+  c.event s!"copies before the loss: {state.1.map fun (p, cp) => s!"p{p} {cp.length} keys"}; deleting every PVC and every pod at once"
   if !(← loseEveryCopy) then return .fail (notSetUp "the pods were not all replaced")
-  discard <| waitClusterSettled cfg
   if (← clusterUidNow) != uid0 then return .fail (notSetUp "the FlareCluster was recreated: not the same CR")
-  -- the empty masters dial the standby with the same cluster_id: it must hold, not seed
+  -- safety: without the user's approval the operator seats no empty master (it says so) ...
+  let masterless ← waitForCondition "the operator reports a partition with no master" 180 do
+    return containsSubstr (← kubectlLogsLabel s!"app={cfg.operatorName}" ns 400) "has NO master"
+  if !masterless then return .fail (notSetUp s!"the operator did not report a masterless partition")
+  IO.sleep 60000
+  if ← waitClusterSettled cfg 30 0 then
+    return .fail "a master per partition came back without any approval: the operator minted an empty master"
+  -- ... so nothing dialed the standby: it has no new snapshot and its copy is byte for byte what it was
+  if (← seedLogCount 0) + (← seedLogCount 1) != seeds0 then return .fail "the standby took a snapshot without a master"
+  c.event s!"the standby with no master: partition 0 {(← statusField 0 "phase").getD "?"}, partition 1 {(← statusField 1 "phase").getD "?"}"
+  match ← sameAsBeforeLoss c with
+  | some why => return .fail why
+  | none => return .pass
+
+/-- The user's explicit approval to rebuild the cluster EMPTY under the same CR (RUNBOOK #node-map-lost: no copy,
+    "accept a fresh start deliberately"): the operator is stopped, the node map, the history record and the Lease
+    (the memory of the old cluster) are deleted, the first build of THIS FlareCluster (its UID) is approved and
+    FLARE_NODE_MAP_RESET=1 is set; the operator then starts fresh and seats empty masters, which dial the standby
+    with the same cluster_id. -/
+private def approveEmptyRebuild (c : Ctx) : IO Bool := do
+  let op := cfg.operatorName
+  discard <| kubectl ["scale", "deployment", op, "-n", hns, "--replicas=0"]
+  let down ← waitForCondition "the operator pod is gone" 180 do
+    match ← kubectl ["get", "pods", "-n", hns, "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"] with
+    | .ok out => return !(out.splitOn "\n").any (·.startsWith op)
+    | .error _ => return false
+  if !down then return false
+  kubectlDelete "configmap" s!"{cfg.name}-node-map" hns
+  kubectlDelete "configmap" s!"{cfg.name}-history" hns
+  kubectlDelete "lease" s!"{cfg.name}-operator-lease" hns
+  approveFirstBuild cfg
+  discard <| kubectl ["set", "env", s!"deployment/{op}", "-n", hns, "FLARE_NODE_MAP_RESET=1"]
+  c.event "approved: node map, history and Lease deleted, first build of this UID approved, FLARE_NODE_MAP_RESET=1"
+  discard <| kubectl ["scale", "deployment", op, "-n", hns, "--replicas=1"]
+  kubectlRolloutStatus s!"deployment/{op}" hns 240
+
+/-- H5: the user approves an empty rebuild under the same CR. Empty masters are seated, dial the standby (same
+    cluster_id) and the standby HOLDS both partitions: it does not overwrite its copy with them. -/
+private def h5 : IO TestResult := do
+  let c := ctx "h5-approved-empty-rebuild-holds"
+  if (← beforeLossRef.get).1.isEmpty then return .fail (notSetUp "H4 left no record of the copies before the loss")
+  let seeds0 := (← seedLogCount 0) + (← seedLogCount 1)
+  let hello0 ← partitions.mapM fun p => do return (p, (← statusNat p "last_hello_unix").getD 0)
+  if !(← approveEmptyRebuild c) then return .fail (notSetUp "the operator did not come back after the approval")
+  if !(← waitClusterSettled cfg 600 10) then
+    return .fail (notSetUp s!"no master per partition after the user approved the empty rebuild ({← standbyBrief})")
+  let log ← kubectlLogsLabel s!"app={cfg.operatorName}" ns 3000
+  c.event s!"operator: {(log.splitOn "\n").filter (containsSubstr · "node map: starting fresh") |>.take 1}"
+  -- the precondition: an empty master dialed the standby (the standby saw a hello after the approval)
+  let dialed ← waitForCondition "an empty master dials the standby (hello received)" 300 do
+    let mut ok := true
+    for p in partitions do
+      ok := ok && ((← statusNat p "last_hello_unix").getD 0) > (hello0.lookup p).getD 0
+    return ok
+  if !dialed then return .fail (notSetUp s!"no empty master dialed the standby ({← standbyBrief})")
   for p in partitions do
     if !(← waitForCondition s!"partition {p} holds its copy" 480 (heldNow p)) then
       return .fail s!"partition {p} did not hold when its master was rebuilt empty under the same CR ({← standbyBrief})"
     c.event s!"partition {p}: held, reason {← holdReason p}, kind {← holdKind p}"
-  -- wait: a hold that came late would still be too late if a seed had already replaced the copy
+  -- a hold that came late would still be too late if a seed had already replaced the copy
   IO.sleep 30000
   if (← seedLogCount 0) + (← seedLogCount 1) != seeds0 then
     return .fail "the standby took a snapshot of the rebuilt master by itself"
-  for (p, cp) in before do
-    if (← seedCount p) != (seed0.lookup p).getD 0 then return .fail s!"partition {p}: seed_count changed while held"
-    let some after ← copyOf p | return .fail (unobservable s!"the held copy of partition {p} could not be dumped")
-    let (missing, extra) := diffCopies cp after
-    c.event s!"partition {p}: {cp.length} keys before the loss, {after.length} after the hold; differences {missing} + {extra}"
-    if missing != 0 || extra != 0 || cp.length != after.length then
-      return .fail s!"partition {p}: the held copy is not what it was before the loss ({missing} changed or missing, {extra} extra)"
+  match ← sameAsBeforeLoss c with
+  | some why => return .fail why
+  | none => pure ()
+  for p in partitions do
     if !(← heldNow p) then return .fail s!"partition {p} left the hold by itself after a dump/restart"
     if (← metric p "flare_standby_hold") != some 1 then return .fail s!"partition {p}: the metrics do not say hold 1"
+  -- the reset variable is a one-time acceptance: remove it (the operator restarts and loads its map)
+  discard <| kubectl ["set", "env", s!"deployment/{cfg.operatorName}", "-n", hns, "FLARE_NODE_MAP_RESET-"]
+  discard <| kubectlRolloutStatus s!"deployment/{cfg.operatorName}" hns 240
+  discard <| waitClusterSettled cfg 300 10
   return .pass
 
-private def h5 : IO TestResult := do
-  let c := ctx "h5-reset-after-rebuild"
+private def h6 : IO TestResult := do
+  let c := ctx "h6-reset-after-rebuild"
   for p in partitions do
-    if !(← heldNow p) then return .fail (notSetUp s!"partition {p} is not held (H4 did not leave the hold)")
+    if !(← heldNow p) then return .fail (notSetUp s!"partition {p} is not held (H5 did not leave the hold)")
   -- a seed needs a master that has a position: write to the new cluster first
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
@@ -369,8 +452,9 @@ def suite : TestSuite := {
     { name := "H1: a first seed interrupted by a crash is not repeated by the standby: it holds (interrupted_snapshot); the refusals (no reason, not held); only the user's reset seeds, and the copy equals the master's", run := h1 },
     { name := "H2: an unplanned failover (master force-deleted with the delete-override) holds partition 0: copy and seed_count unchanged, the alert metrics are there, the hold survives a restart", run := h2 },
     { name := "H3: the user's reset of the held partition takes a new snapshot: following, hold cleared, the reset recorded, the copy equals the master's", run := h3 },
-    { name := "H4: the same CR with every copy lost (PVCs and pods): the standby holds both partitions and does not overwrite its copy with the empty master", run := h4 },
-    { name := "H5: the user's reset of both partitions takes the new masters' snapshots: equal, every ACKed write on the standby", run := h5 }
+    { name := "H4: the same CR with every copy lost (PVCs and pods) and no approval: no master is made, nothing dials the standby, its copy is untouched", run := h4 },
+    { name := "H5: the user approves an empty rebuild under the same CR: an empty master dials the standby, which holds both partitions and does not overwrite its copy", run := h5 },
+    { name := "H6: the user's reset of both partitions takes the new masters' snapshots: equal, every ACKed write on the standby", run := h6 }
   ]
 }
 

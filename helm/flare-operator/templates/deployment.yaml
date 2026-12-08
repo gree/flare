@@ -91,6 +91,8 @@ spec:
               value: {{ .Values.nodeReplacement.unservedTimeoutSeconds | quote }}
             - name: FLARE_NODE_REPLACEMENT_RESYNC_TIMEOUT_SECONDS
               value: {{ .Values.nodeReplacement.resyncTimeoutSeconds | quote }}
+            - name: FLARE_NODE_REPLACEMENT_UNSCHEDULABLE_SWITCH_SECONDS
+              value: {{ .Values.nodeReplacement.unschedulableSwitchSeconds | default 60 | quote }}
             {{- else }}
             - name: FLARE_NODE_REPLACEMENT
               value: "off"

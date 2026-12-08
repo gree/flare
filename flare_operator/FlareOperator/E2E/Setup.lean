@@ -179,6 +179,8 @@ structure ClusterConfig where
       it disabled. -/
   nodeReplacement : Bool := false
   nodeReplacementMinCopies : Nat := 3
+  /-- nodeReplacement.unschedulableSwitchSeconds (keep → reseed after this) -/
+  nodeReplacementSwitchSeconds : Nat := 60
   tlsSidecarImage : String := "alpine/socat:1.8.0.0"
   deriving Repr
 
@@ -343,7 +345,8 @@ def operatorDeploymentYaml (cfg : ClusterConfig) : String :=
       [("FLARE_NODE_GUARD", "on"), ("FLARE_WEBHOOK_PORT", "9444"), ("FLARE_OPERATOR_SERVICE_ACCOUNT", "flare-operator"),
        ("FLARE_RECEIPT_KEY_SECRET", s!"{cfg.operatorName}-receipt-key")]
     else []) ++ (if cfg.nodeReplacement then
-      [("FLARE_NODE_REPLACEMENT_MIN_COPIES", toString cfg.nodeReplacementMinCopies)]
+      [("FLARE_NODE_REPLACEMENT_MIN_COPIES", toString cfg.nodeReplacementMinCopies),
+       ("FLARE_NODE_REPLACEMENT_UNSCHEDULABLE_SWITCH_SECONDS", toString cfg.nodeReplacementSwitchSeconds)]
     else [("FLARE_NODE_REPLACEMENT", "off")])
   let envBlock :=
     if env.isEmpty then ""

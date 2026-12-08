@@ -552,12 +552,9 @@ legacyMasterSwitch: false
 # replica on another node, a replica is demoted to a proxy; the pod leaves the
 # client Service (it needs the serving label, which the operator manages), and
 # only then may it be evicted (the node guard refuses before that, 429).
-# Needs nodeGuard.enabled. Needs storage that can follow the pod: tmpfs, or a
-# PVC whose PersistentVolume has no nodeAffinity (verified on NFS). A pod
-# whose PV is local, hostPath or has a required nodeAffinity (local-path, and
-# zone-pinned volumes such as EBS too: the affinity is not evaluated) is not
-# moved: it is reported blocked and keeps serving. EBS / Ceph are not
-# verified — RUNBOOK #cordon-move.
+# Needs nodeGuard.enabled. What happens to the pod's volume is decided by the
+# operator per pod, BEFORE anything is changed (no setting): see RUNBOOK
+# #cordon-move.
 nodeReplacement:
   enabled: true
   # A partition needs at least this many real copies (master + replicas, counting
@@ -582,7 +579,41 @@ nodeReplacement:
   # a move waiting this long for the recreated pod to come back as an Active,
   # synced replica (`deleted` / `resyncing`) is marked STUCK the same way.
   # 0 = no deadline
-  resyncTimeoutSeconds: 1800
+  resyncTimeoutSeconds: 3600
+  # What happens to a pod's PersistentVolumeClaim is not a setting: before a
+  # pod is deleted or made a proxy the operator plans it, per pod.
+  #   keep    when a node exists that can run the pod with its claim (Ready,
+  #           not cordoned, no taint the pod does not tolerate, nodeSelector /
+  #           required nodeAffinity / the PV's nodeAffinity match, the pod's
+  #           requests fit what is free, required podAntiAffinity holds): the
+  #           claim is kept, the StatefulSet recreates the pod on it, old data
+  #           reused, no copy.
+  #   reseed  otherwise, when the claim is dynamically provisioned (a
+  #           StorageClass that is not kubernetes.io/no-provisioner, the PV
+  #           provisioned-by that provisioner, reclaimPolicy Delete) and a node
+  #           exists in the StorageClass's allowedTopologies: the old PV is
+  #           set to Retain, the claim and pod are deleted, a new, empty volume
+  #           is re-seeded from the partition, the old disk is released only
+  #           after the new copy was checked (RUNBOOK).
+  #   neither nothing is changed (the pod is not made a proxy, not deleted):
+  #           the reason is in status.nodeMoves[].blocked, an Event and the
+  #           alert FlareCordonMoveBlocked; it is planned again every pass, so
+  #           a node that appears starts the move by itself.
+  # Contract: an EXISTING StorageClass is the place a volume is rebuilt. The
+  # operator creates no class and no volume itself; a reseed asks the claim's
+  # own class (volumeClaimTemplates) for a new volume, so that class must be
+  # dynamic (not kubernetes.io/no-provisioner), Delete-reclaimed, and able to
+  # provision in a zone with a free node. The candidate nodes are a prediction,
+  # not a scheduler reservation or a CSI capacity guarantee: real failures
+  # (Unschedulable, ProvisioningFailed) are shown in status.nodeMoves, Events
+  # and the alert FlareCordonMoveCannotPlace. The cluster layout is checked
+  # beforehand (condition NodeReplacementReady: each flared pod
+  # needs a spare node (by the move's own plan) that holds none and has its requests free; alert
+  # FlareNodeReplacementNotReady).
+  # A keep move whose recreated pod stays Unschedulable this many seconds
+  # switches to reseed when that is possible (else the resync deadline above
+  # makes it STUCK).
+  unschedulableSwitchSeconds: 60
 
 nodeGuard:
   enabled: true

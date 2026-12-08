@@ -126,7 +126,8 @@ jobs:
             {"group":"node-ops-cordon","suites":"node-ops-switch-tmpfs-cordon-master,node-ops-switch-tmpfs-cordon-replica,node-ops-switch-tmpfs-cordon-blocked,node-ops-switch-tmpfs-cordon-cancel"},
             {"group":"node-ops-cordon-b","suites":"node-ops-switch-tmpfs-cordon-no-successor,node-ops-switch-tmpfs-cordon-operator-restart,node-ops-switch-tmpfs-cordon-two-nodes,node-ops-switch-tmpfs-cordon-no-operator,node-ops-switch-tmpfs-cordon-restart-quiet"},
             {"group":"node-ops-cordon-c","suites":"node-ops-switch-tmpfs-cordon-stuck,node-ops-switch-tmpfs-cordon-master-noreply"},
-            {"group":"node-ops-cordon-pvc","suites":"node-ops-switch-nfs-cordon-master,node-ops-switch-nfs-cordon-replica,node-ops-switch-cordon-pinned"},
+            {"group":"node-ops-cordon-pvc","suites":"node-ops-switch-nfs-cordon-master,node-ops-switch-nfs-cordon-replica"},
+            {"group":"node-ops-cordon-volume","suites":"node-ops-switch-nfs-zone-cordon-keep,node-ops-switch-nfs-zone-cordon-hold,node-ops-switch-static-cordon-pinned,node-ops-switch-nfs-zonedyn-cordon-reseed"},
             {"group":"node-ops-apiserver-outage","suites":"node-ops-apiserver-outage"},
             {"group":"stats-cost","suites":"stats-cost"},
             {"group":"wal-archive","suites":"wal-archive"},
@@ -972,4 +973,16 @@ jobs:
 
       - name: Delete kind cluster
         if: always()
-        run: kind delete cluster --name flare-e2e
+        # Teardown only (the runner is thrown away): it never decides the
+        # result. With the NFS legs, docker sometimes cannot kill the
+        # control-plane container that runs the NFS server while the workers
+        # still hold its mounts ("did not receive an exit event"; runs
+        # 47284506194, 47789353019, 47797822358 after every test passed):
+        # remove the workers first, then retry the whole cluster once.
+        continue-on-error: true
+        run: |
+          kind delete cluster --name flare-e2e && exit 0
+          echo "kind delete failed; removing the workers first and retrying"
+          docker ps -aq --filter label=io.x-k8s.kind.cluster=flare-e2e --filter label=io.x-k8s.kind.role=worker | xargs -r docker rm -f -v || true
+          sleep 10
+          kind delete cluster --name flare-e2e

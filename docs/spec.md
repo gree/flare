@@ -155,7 +155,30 @@ SAFETY-TODO.md.
   million items). The move starts only if the partition has at least
   `nodeReplacement.minCopies` (default 3) real copies, counting the one
   being moved. With 3 copies, the master and one more copy remain during
-  the move. See
+  the move. What happens to the Pod's PersistentVolumeClaim is not a setting: before a
+  Pod is deleted or made a proxy the operator plans it, per Pod, from the nodes
+  and the volume. `keep` (the claim is reused on a node that can run the Pod
+  with it) comes first, then `reseed` (a dynamically provisioned claim is
+  re-provisioned in recorded, UID-guarded steps; the old disk is released only
+  after the new copy was checked), and when neither is possible nothing is
+  changed (the Pod is not moved, the reason is reported and the plan is made
+  again every pass). A keep move whose Pod stays Unschedulable for 60 s
+  switches to reseed when that is possible (bound to the Pod, claim and volume
+  UIDs and the move's attempt; the old volume is made `Retain` first and kept
+  until the new copy is synced and N-1 real copies are re-checked). The
+  candidate nodes are a **prediction**, not a scheduler reservation or a CSI
+  capacity guarantee: the real failures (Unschedulable, ProvisioningFailed) are
+  shown in status, an Event and an alert. The StorageClass of the claim is the
+  place a volume is rebuilt (an existing class is used; none is created).
+  The operator also checks the cluster layout beforehand, at creation and in
+  every reconcile: each flared Pod is judged by the move's own plan (the same function `planMove`,
+  its node cordoned): a keep or reseed node with no flared Pod on it, inside its
+  PV nodeAffinity and its StorageClass allowedTopologies, with the Pod's effective
+  requests free (init containers, restartable-init sidecars and `spec.overhead`
+  counted; a quantity that cannot be understood is unknown and rules the node or
+  the Pod out). A True never meets a blocked plan. The claims must also be re-creatable, reported as the
+  condition `NodeReplacementReady` (reason NoSpareNode / StorageNotReseedable)
+  and the alert `FlareNodeReplacementNotReady`. See
   [RUNBOOK.md#cordon-move](RUNBOOK.md#cordon-move).
 - **Connections are of three kinds, with different time limits** (user
   decision, 2026-11-13). A Pod's connection count (`curr_connections`)

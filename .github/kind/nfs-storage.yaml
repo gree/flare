@@ -75,3 +75,11 @@ reclaimPolicy: Delete
 volumeBindingMode: Immediate
 mountOptions:
   - nfsvers=4.1
+---
+# Static volumes (flare-zone PVs made by the zone suite) belong to no provisioner.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: flare-zone
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: Immediate

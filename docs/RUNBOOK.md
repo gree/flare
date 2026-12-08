@@ -1783,30 +1783,132 @@ Chart values: `nodeReplacement.*` (needs `nodeGuard.enabled`; the chart refuses
 `nodeReplacement.enabled` without it). `FLARE_NODE_REPLACEMENT=off` on the
 operator turns the whole feature off.
 
-**Storage.** The cordon move needs storage the recreated pod can take to
-another node:
+**The plan, per pod (no setting).** Before a pod is deleted or made a proxy
+the operator plans what happens to its claim, from the nodes, the pod and its
+volumes; it is made again on every pass, so the pod needs nothing from you.
+tmpfs (`emptyDir`) pods have no claim: they always come back empty and resync
+(E2E `node-ops-switch-tmpfs-cordon-*`: errors 0, missing 0).
 
-- **tmpfs**: the pod comes back empty on another node and resyncs (E2E
-  `node-ops-switch-tmpfs-cordon-*`: errors 0, missing 0).
-- **PVC whose PersistentVolume has no `nodeAffinity`** (verified on NFS,
-  csi-driver-nfs): the recreated pod comes back on another node with its
-  old data and resyncs as a replica (E2E `node-ops-switch-nfs-cordon-master`
-  / `-replica`: errors 0, missing 0).
-- **PVC whose PersistentVolume is `local`, `hostPath`, or has a required
-  `nodeAffinity`**: the move is **not started**. This includes local PV and
-  local-path, and also volumes whose `nodeAffinity` only names a zone (for
-  example an EBS volume's `topology.ebs.csi.aws.com/zone`): the operator does
-  not judge whether another node satisfies the affinity, it blocks every PV
-  that has one. EBS, Ceph and other network storage are **not verified**;
-  a CSI driver that writes no `nodeAffinity` on its PVs is treated like NFS.
-  The operator reads each claim's PersistentVolume before it starts a move; a
-  pinned one (or one it cannot read) reports the pod blocked
-  (`FlareCordonMoveBlocked`: "… its data cannot leave the node"), the node
-  guard keeps holding its eviction (429) and the pod keeps serving where it
-  is (E2E `node-ops-switch-cordon-pinned`). Uncordon to end it; to move such
-  a pod anyway, the data has to be given up (delete the claim with the pod,
-  the copy reseeds from its partition) — the
-  [break-glass](#cordon-move-break-glass) path, not the cordon move.
+| result | when | what the cordon move does |
+|---|---|---|
+| **keep** | a node exists that is Ready, not cordoned, has no `NoSchedule` / `NoExecute` taint the pod does not tolerate, matches the pod's `nodeSelector` and required `nodeAffinity` and the PV's `nodeAffinity`, has the pod's cpu / memory requests free (allocatable minus the requests of the pods there) and passes the pod's required `podAntiAffinity` | nothing to the claim: the pod is deleted and the StatefulSet recreates it **on the same claim**, with its old data (E2E `node-ops-switch-nfs-zone-cordon-keep`). It catches up as a replica (WAL archive; a snapshot if it is behind the archive). |
+| **reseed** | no keep node, the claim passes the conditions below, and a node exists with the same filters except that the **StorageClass's `allowedTopologies`** replace the PV's `nodeAffinity` | the claim is deleted and re-provisioned (new, empty volume, usually another node/zone) and the partition is copied again (E2E `node-ops-switch-nfs-zonedyn-cordon-reseed`) |
+| **nothing** | neither | **nothing is changed**: the pod is not made a proxy and not deleted, its eviction stays held (429). The reason is in `status.nodeMoves[].blocked`, an Event and the alert `FlareCordonMoveBlocked`, e.g. "no node can take over its data. keep: 1 node(s) cordoned (unschedulable); 2 node(s) outside volume pv-x's nodeAffinity. reseed: not possible (StorageClass … is kubernetes.io/no-provisioner …)". It is planned again every pass: a node that appears (or an uncordon of another one) starts the move by itself (E2E `node-ops-switch-nfs-zone-cordon-hold`, `node-ops-switch-static-cordon-pinned`). |
+
+keep wins over reseed whenever both are possible (the data is reused, nothing
+is copied). Zone-only volumes are the usual case: a block volume pinned to a
+zone is kept when another node of that zone is free, re-created in another
+zone when only that has room, and the pod stays put (and keeps serving) when
+neither has. A static local volume (no-provisioner class, bound to one node)
+is never moved: the pod stays until the node is uncordoned or removed.
+Not read by the plan: topology spread constraints, the anti-affinity other
+pods declare against this one, and pod-count limits other than the node's
+`allocatable.pods`.
+
+**Unschedulable after the start.** If a keep move's recreated pod stays
+`Unschedulable` for `nodeReplacement.unschedulableSwitchSeconds` (default 60)
+and a reseed is possible (planned again at that moment), the move switches to
+reseed at step S1 (the old PV is made `Retain`; the claim goes only after the
+checks below, and the old PV is kept until S6). If the volume cannot be
+reseeded the move waits as before and turns [stuck](#cordon-move-stuck) after
+`nodeReplacement.resyncTimeoutSeconds` (alert `FlareCordonMoveStuck`). If the
+pod gets a node before S1 changed anything the move returns to keep.
+
+**The plan is a prediction {#cordon-move-layout}.** The candidate nodes are
+not a scheduler reservation, and a StorageClass's `allowedTopologies` is not
+proof that the CSI driver has capacity there. The plan is made again right
+before the pod is touched, but the cluster can still change in between
+(another pod takes the room) and a provisioner can still fail. What really
+happened is shown, never hidden: a recreated pod that stays `Unschedulable`
+is in `status.nodeMoves[].reason` (and the Event
+`FlareCordonMoveUnschedulable`), a `ProvisioningFailed` of the new claim in
+the same place (Event `FlareCordonMoveProvisioningFailed`), and both raise the
+alert `FlareCordonMoveCannotPlace`. Nothing is deleted on a guess beyond the
+steps above: the old volume stays until the new copy is checked.
+
+**Contract: an existing StorageClass is the place a volume is rebuilt.** The
+operator never creates a StorageClass or a volume by itself; a reseed asks the
+claim's own StorageClass (through the StatefulSet's `volumeClaimTemplates`) for
+a new volume. So for a pod to be movable when its volume cannot follow it, the
+class must be dynamic (not `kubernetes.io/no-provisioner`), its volumes
+`Delete`-reclaimed and provisioned by it, and it must be able to provision in
+a zone that still has a free node (`allowedTopologies`, or no restriction;
+`volumeBindingMode: WaitForFirstConsumer` lets the scheduler pick the zone).
+The chart's `nodeReplacement` description says the same.
+
+**Cluster layout, checked beforehand (condition `NodeReplacementReady`).**
+Moves should not be the first time anyone learns there is nowhere to go. When
+the cluster is created and every 2 minutes after, the operator checks, for
+**each flared pod** (its node taken as cordoned), with the same function the
+move's plan uses, so a `True` here never meets a blocked plan on the same facts:
+a *spare node* exists (the plan's keep or reseed node: Ready, not cordoned, no
+taint the pod does not tolerate, the pod's `nodeSelector` / required
+`nodeAffinity` match, the pod's own volume `nodeAffinity` and the class's
+`allowedTopologies` allow it, **no flared pod of this cluster on it**, the
+pod's effective cpu / memory requests fit what is free there). Requests are
+computed as the scheduler does: the larger of the containers' sum (plus the
+restartable init containers, `restartPolicy: Always`) and each init container
+(plus the sidecars started before it), plus `spec.overhead`. Quantities follow
+the Kubernetes grammar (`1e3`, `0.5`, `100m`, `5u`, `10Ki`..`Ei`, `k`..`E`, `+2`);
+one that cannot be understood, an unknown init `restartPolicy` or pod-level
+`spec.resources` is **unknown, never 0**: the node (or the pod) is ruled out, so
+the answer fails closed. Every pod's claim must also be re-creatable (the
+StorageClass can be read and the reseed conditions hold; a pod without a claim
+needs nothing). A claim that can only be kept (static / local volume, `Retain`)
+is `StorageNotReseedable` even when a keep node exists: a move could not fall
+back when the kept volume's node never returns.
+The answer is the FlareCluster condition (`kubectl get flarecluster <name>
+-o jsonpath='{.status.conditions}'`):
+
+| `NodeReplacementReady` | reason | meaning / what to do |
+|---|---|---|
+| `True` | `Ready` | every flared pod has a spare node by the move's own plan and the volumes can be re-created |
+| `False` | `NoSpareNode` | the message names the pod and its zone: add a node it can run on (inside its volume's zone, with its requests free). Without it a keep move has no node, and a reseed has no node in the zone |
+| `False` | `StorageNotReseedable` | the message names the pod and why (static local volume, `Retain` volume, class unreadable): a pod whose volume cannot follow it cannot be moved when its node is the only one that can run it |
+
+`False` raises the Event `FlareNodeReplacementNotReady` once per change and the
+alert `FlareNodeReplacementNotReady` (after 10 minutes). It does not stop
+anything: it is the early warning; the plan before each move is the last safety
+net (a pod with no place is left where it is, `FlareCordonMoveBlocked`).
+Like the plan, it is a prediction.
+
+*reseed conditions.* The claim is deleted only if **all** hold, checked when
+the move starts and again before the claim is deleted: (1) the pod has exactly
+one claim, it has a `storageClassName` and that StorageClass exists; (2) its
+`provisioner` is not `kubernetes.io/no-provisioner`; (3) the PV has the
+annotation `pv.kubernetes.io/provisioned-by` equal to that provisioner; (4)
+the PV's `persistentVolumeReclaimPolicy` is `Delete`. There is no allowlist of
+provisioners: a dynamic provisioner that made the volume and a `Delete`
+policy are what make a deleted claim re-created. Anything unreadable (API
+error, missing permission) fails the check. Static local PVs and hostPath are
+never reseeded. The operator's ClusterRole therefore always carries
+`delete` on claims and `patch` on volumes (conditional, uid-guarded, see the
+steps).
+
+The reseed is a state machine in `status.nodeMoves[].reseed` (`phase`; the
+move's own `phase` is `reseeding`). Each step is written (with the leader
+generation, `gen`) **before** it runs, so a restarted or new leader resumes
+from the record, and the claim/pod/PV are always addressed by the recorded UID:
+
+| step | what happens | stops (held, nothing further is changed) |
+|---|---|---|
+| S0 `verify` | fresh count: at least `minCopies - 1` real copies besides this pod; claim, PV and policy are the recorded ones. An uncordon still cancels the move here | fewer copies, unreadable, another uid, PV not `Delete` |
+| S1 `retainOld` | the old PV is set to `Retain` (patch conditional on its resourceVersion) | the PV changed |
+| S2 `deleteClaim` | the old PV is read again and must still be `Retain`; the copies are counted again; the claim is deleted (uid precondition, the claim stays `Terminating` while the pod uses it) | the PV is not `Retain`, fewer copies, a claim or pod with another uid is already there |
+| S3 `deletePod` | the old pod is deleted (uid precondition) | |
+| S4 `awaitNewClaim` | the StatefulSet creates a new claim (another uid) bound to a **new** PV and a new pod; a pod it made while the old claim was `Terminating` is deleted (uid precondition) | the new claim is bound to the old PV; STUCK after `resyncTimeoutSeconds` |
+| S5 `resync` | like `resyncing`: the new pod is seated as a replica; when synced it gets the serving label back | STUCK after `resyncTimeoutSeconds` (the old PV stays `Retain`) |
+| S6 `releaseOld` | the copies are counted again (the new one counts, at least `minCopies - 1`) and the old PV goes back to `Delete`; its provisioner releases the disk. The move is `done` only when the PV is gone or being removed | fewer copies: the old PV is **kept** (`Retain`), Event `FlareReseedOldVolumeKept` |
+
+Because the disk is released last, a copy lost at any moment before S6 never
+costs the moved copy's data. **Recover a kept old volume:** the old PV is still
+there (`kubectl get pv <name>`, `Retain`, `Released`). Clear its `claimRef`
+(`kubectl patch pv <name> --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'`)
+so it is `Available`, create a claim with `volumeName: <name>` and use it as
+the flared data dir as it is (not with `--wal-standby-restore`). To drop it
+instead, delete the PV and its disk by hand once the partition is healthy.
+The move's `minCopies` keeps its meaning: N counts the moving copy, N - 1
+real copies besides it are required to start (and in S0 and S2).
 
 **Check the copy count first.** The chart defaults are `cluster.replicas: 3`
 (a master and two replicas per partition) and `nodeReplacement.minCopies: 3`
@@ -1834,6 +1936,7 @@ operator records a move in `status.nodeMoves` and walks it through:
 | `handingOver` | (master only) the handover runs |
 | `proxied` | the pod is a proxy; the operator removes its `flare.gree.net/serving` label |
 | `unserved` | (bounded: held after `drainWaitSeconds`, [stuck](#cordon-move-stuck) after `unservedTimeoutSeconds`) waiting until (a) the client Service (`<name>-nodes-external`, which selects the label) no longer lists the pod in its EndpointSlices, (b) the pod's `client_requests` (data requests) did not grow for 10 s (`quietSeconds`; an older flared without it: `total_connections` minus the operator's own stats connections), (c) `curr_connections` is 0 (minus the operator's own one), and flared's own `own_role` is `proxy`. The quiet baseline is bound to the flared process (`reconstruction_boot_id`): a restarted flared, or a counter that went down, starts the 10 s again |
+| `reseeding` | (the plan is reseed, or a keep move switched to it; replaces `released` … `done`) the steps S0–S6 above; the node guard keeps holding the pod's eviction, the operator deletes the pod itself (S3) |
 | `released` | written **only by the operator**. The node guard now lets an eviction or delete of this pod through. If nothing evicts within 60 s the operator deletes it (UID precondition) |
 | `deleted` | the old pod is gone; waiting for the StatefulSet to recreate it (counts against `resyncTimeoutSeconds`, like `resyncing`) |
 | `resyncing` | the StatefulSet recreated it on another node; the operator seats it as a replica; when Ready, Active and synced (R3 eligible) as a Slave it gets the serving label back — never while it is Terminating. Bounded: a pod that does not become such a Slave within `nodeReplacement.resyncTimeoutSeconds` (1800 s, counted from entering `deleted` / `resyncing`) makes the move [stuck](#cordon-move-stuck) |
@@ -1842,8 +1945,10 @@ operator records a move in `status.nodeMoves` and walks it through:
 
 `kubectl get flarecluster <name> -o jsonpath='{.status.nodeMoves}'` shows the
 record; the operator log lines start with `NODE MOVE`; Events carry
-`FlareCordonMoveStarted / Blocked / Held / Stuck / Released / Cancelled / Done`, and the
-Warning `FlareCordonMoveOnCordonedCopy` (below).
+`FlareCordonMoveStarted / Blocked / Held / Stuck / Released / Cancelled / Done`, the
+Warnings `FlareCordonMoveOnCordonedCopy` (below), `FlareCordonMoveUnschedulable` and
+`FlareCordonMoveProvisioningFailed` ([prediction](#cordon-move-layout)), and for
+reseed `FlareReseedStarted` and the Warning `FlareReseedOldVolumeKept`.
 
 **Not enough copies (`FlareCordonMoveBlocked`).** The move starts only if the
 partition would keep enough *real* copies. A real copy is on another node
@@ -1953,7 +2058,7 @@ no deadline):
 | value | default | phase | waits for |
 |---|---|---|---|
 | `nodeReplacement.unservedTimeoutSeconds` | 1800 | `unserved` (from entering it) | the client Service / connections to leave the pod |
-| `nodeReplacement.resyncTimeoutSeconds` | 1800 | `deleted` + `resyncing` (from entering each) | the recreated pod to come back as a Ready, Active, synced Slave |
+| `nodeReplacement.resyncTimeoutSeconds` | 3600 | `deleted` + `resyncing` (reseed: S3–S6, from entering each) | the recreated pod to come back as a Ready, Active, synced Slave (keep: the volume's node to run it) |
 
 Past it the operator marks the move `stuck: true` (`stuckMs`, the phase is
 kept) with the reason `STUCK in <phase> for <n> s — …` in
@@ -2021,9 +2126,9 @@ the Service selector loses the serving label requirement.
 - `pending` / `handingOver` / `proxied` have no deadline: a handover that
   keeps aborting is held (alert `FlareCordonMoveHeld`) and still the running
   move.
-- A pod whose PV is local, hostPath or has a required `nodeAffinity` (a
-  zone-pinned EBS volume included) is not moved (blocked, "its data cannot
-  leave the node"); use tmpfs or a PV without `nodeAffinity` (verified: NFS).
+- A pod whose data has no node to go to (see [the plan](#cordon-move)) is not
+  moved and nothing is changed for it: `FlareCordonMoveBlocked`, its eviction
+  stays held, it keeps serving; the move starts by itself when a node appears.
 
 ## Seeding a new cluster via cluster replication {#replication-seeding}
 

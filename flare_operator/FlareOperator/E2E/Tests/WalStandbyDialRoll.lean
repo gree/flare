@@ -24,8 +24,9 @@
   Reported (stderr and report.txt of the test's artifact directory), per partition: continuations
   (continued_count delta) vs re-seeds (seed_count delta), FAIL CLOSED lines, and the longest time the
   standby lagged the master (not following, or more than `lagOps` sequence numbers behind) as seen by
-  the samples. Re-seeds are recorded, never a failure: the current code re-seeds on a planned switch
-  under load.
+  the samples. Re-seeds are recorded, never a failure: the standby HOLDS its copy when a planned
+  switch under load cannot be continued (the tail drain is a separate work item), the hold is reported and the
+  user's reset takes the new snapshot before the final comparison.
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of these suites is the coder's.
 -/
@@ -502,6 +503,21 @@ private def cordonMove (e : Env) (c : Ctx) : IO (Except String String) := do
       return .ok s!"drained {node} (master {mPod})"
     | none => return .error (notSetUp "the drain left no result")
 
+/-- STANDBY-RESEED-POLICY: a partition whose copy cannot be proven is HELD, not re-seeded by the standby. A planned
+    handover under write load leaves the old master's tail out of reach until the tail drain exists (a separate
+    work item), so a hold is what this suite records; the user's reset then takes the new snapshot. -/
+private def heldNow (e : Env) (p : Nat) : IO Bool := do
+  return (← statusField e p "hold") == some "1"
+
+private def resetCopy (e : Env) (p : Nat) (reason : String) : IO Bool := do
+  match ← sx e s!"flared --wal-standby-reset /data/standby.conf {p} {reason} 2>&1" with
+  | .ok o =>
+    IO.println s!"  reset p{p}: {o.trim.replace "\n" " | "}"
+    return true
+  | .error err =>
+    IO.eprintln s!"# the reset of partition {p} failed: {err.trim.take 400}"
+    return false
+
 private def operationRun (e : Env) (cordon : Bool) : IO TestResult := do
   let c := e.ctx (if cordon then "t1-cordon-under-load" else "t1-roll-under-load")
   let sIp ← standbyIp e
@@ -573,7 +589,9 @@ private def operationRun (e : Env) (cordon : Bool) : IO TestResult := do
     let conts := contNow - (cont0.lookup p).getD 0
     let (lag, gap) := lagOf seq
     let froms := (seq.map (·.connectedFrom)).eraseDups
-    rep := rep ++ [s!"partition {p}: continuations {conts}, re-seeds {reseeds}, longest lag {lag / 1000}.{(lag % 1000) / 100} s (lagging = not following or > {lagOps} sequence numbers behind), largest gap {gap}, masters connected from {froms.length}: {froms}"]
+    let held ← heldNow e p
+    let holdWhy := (← statusField e p "hold_reason").getD "-"
+    rep := rep ++ [s!"partition {p}: held at the end {held} (reason {holdWhy}, kind {(← statusField e p "hold_kind").getD "-"}), continuations {conts}, re-seeds {reseeds}, longest lag {lag / 1000}.{(lag % 1000) / 100} s (lagging = not following or > {lagOps} sequence numbers behind), largest gap {gap}, masters connected from {froms.length}: {froms}"]
   let fcNow ← logCount e "FAIL CLOSED"
   rep := rep ++ [s!"FAIL CLOSED lines in the standby log during the run: {fcNow - fc0}"]
   for l in rep do
@@ -589,6 +607,11 @@ private def operationRun (e : Env) (cordon : Bool) : IO TestResult := do
   if !vs.isEmpty then
     return .fail s!"the live copy was observed in a partial or inconsistent state: {"; ".intercalate (vs.take 5)} ({vs.length} violation(s), see violations.txt)"
   if acked.length < 1000 then return .fail (notSetUp s!"only {acked.length} ACKed writes")
+  -- a held partition is recorded (above) and then initialized by the user, so that equality is still checked
+  for p in e.parts do
+    if (← heldNow e p) then
+      c.event s!"partition {p} is held (reason {(← statusField e p "hold_reason").getD "-"}); the user's reset takes a new snapshot"
+      if !(← resetCopy e p "roll-handover-tail") then return .fail s!"the reset of partition {p} failed"
   if !(← waitFollowing e "the standby following after the operation" 480) then
     return .fail s!"the standby is not following after the operation (p0 {(← status e 0).getD "none"})"
   for p in e.parts do

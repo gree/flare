@@ -1187,6 +1187,61 @@ the standby pulls over that connection.
    `allow_from`, `cluster_id`, the standby is down).
 4. To stop: `dial: []` (the connection closes at once; the pods are not touched).
 
+### A WAL standby is held (HOLD_COPY): `FlareStandbyHoldCopy` (critical) {#standby-hold}
+
+The external standby (docs/WAL_STANDBY_FOLLOW.md §4) is the last copy of the
+data, so it never replaces its copy by itself. Except for its very first
+snapshot, anything it cannot prove (an unplanned failover, a master rebuilt
+empty under the same FlareCluster, an incomplete handover receipt, an
+interrupted seed, `lsn_purged`) makes it HOLD: the copy is kept untouched,
+nothing is applied, and **new writes are not reaching the standby** until you
+decide. The RPO is growing (`flare_standby_rpo_estimate_seconds`).
+
+1. **Read why.** On the standby host: `STANDBY_STATUS` of the partition
+   (`phase=hold hold_reason=… hold_kind=… hold_since_unix=…`) or
+   `cat DATA_DIR/STANDBY_HOLD` (reason, the epoch / master_id / cursor of the copy
+   that was held, the source). The log has a `HOLD_COPY (...)` line.
+2. **Decide: is the held copy worth more than the master's?**
+   - `unplanned_failover` after a master crash or restart: the master is the
+     authority again; the only thing the held copy may have that the new master
+     lacks is a write the old master acknowledged and the new one never got. If
+     that matters, dump the held copy first (stop the follower:
+     `flared --dump-checkpoint DATA_DIR/flare.rocksdb`, or copy DATA_DIR away) and
+     compare with the master's `dump`; then reset.
+   - The master was rebuilt EMPTY or restored from an old backup under the same
+     FlareCluster (the same UID, so `cluster_id` still matches): **do not reset.**
+     The held copy may be the only good one. Rebuild the cluster from it
+     ([standby-restore](#standby-restore)) or restore the master first.
+   - `receipt_mismatch`, `cursor_unservable`, `wire_fault`, `local_record`: the
+     standby could not prove its copy; the master is normally right. Check why
+     (the reason says which binding or record is missing) before resetting.
+3. **Initialize (re-seed) the partition**, only when 2. says the master's copy
+   should replace the standby's. One partition at a time:
+   ```
+   flared --wal-standby-reset /etc/flare-standby/standby.conf PARTITION "why: <one line, e.g. the ticket>"
+   ```
+   The reason is required and is recorded (`STANDBY_RESET_LOG`). The follower may
+   keep running: it takes a new snapshot of the master, replaces the copy and, when
+   the new copy is proven, removes `STANDBY_HOLD` and the request.
+   `STANDBY_STATUS` shows `reset_pending=1` until then, then `reset_count` rises and
+   the alert resolves by itself. If the process is stopped, the request waits in
+   `DATA_DIR/STANDBY_RESET_REQUEST` and is acted on at the next start. A partition
+   that is not held needs `--force` (it replaces a copy that is being followed).
+4. Verify: `STANDBY_STATUS` `phase=following`, `hold=0`, `lag_lsn` shrinking, and
+   `snapshots`/`seed_count` up by one.
+
+A first seed that was interrupted (the standby was restarted while its first
+snapshot was running) also holds, with the reason `interrupted_snapshot` and an
+empty or partial copy: nothing is lost by resetting it. A directory that is
+meant to start from nothing (a new standby host) has to be empty INCLUDING
+`STANDBY_LATCH`: with no latch and an empty copy the first seed is automatic.
+
+Other standby alerts (examples in docs/WAL_STANDBY_FOLLOW.md §8.2):
+`FlareStandbySourceGone` / `FlareStandbyRpoBudgetExceeded` (no contact or no
+progress for longer than the RPO budget: the master is unreachable, the route or
+`allow_from`/`cluster_id` changed, or the follower is down: nothing is held, it
+retries), `FlareStandbyLagging` (warning: slower than the writes).
+
 ### FlareBackupStale (warning) {#backup-stale}
 
 The chart's alert `FlareBackupStale` fires when

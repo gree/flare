@@ -4,13 +4,19 @@ node map に載らない flared（VM 上など、クラスタの外）が、各 
 
 純関数の規則は `src/lib/wal_standby_policy.h`、IO は `src/lib/wal_standby.cc`、試験は `test/lib/test_wal_standby_policy.cc`（純関数）と `test/lib/test_wal_standby.cc`（RocksDB 上）。契約の根拠は `docs/design-wal-standby-chain.md`（F1）と `src/lib/chain_continuation.h`。
 
-## 1. 方針: fail closed
+## 1. 方針: fail closed、そして自分では取り直さない（HOLD_COPY）
 
-epoch・master_id・incarnation のどれかが変わったとき、または何かを**証明できない**ときは、当てるのを止めて `repl_snapshot` で取り直す。計画的な master handover の後は、F1 の継続（`repl_continuation` の証拠が全部揃うときだけ、snapshot を取らずに新 master の S から続ける）を使う。それ以外は取り直し。
+standby は全損のときの**最後の copy** なので、copy を自分で置き換えない。
 
-- `repl_sync_wal` には**いつも本物の expected_epoch** を付ける。空の epoch（や他の手）で `epoch_mismatch` の先を読むことはしない。`epoch_mismatch` は取り直し。
+- **自動の snapshot は初回の 1 回だけ**: 「初回 seed の latch」が無く、copy が空のときだけ（§4.1）。
+- **続けてよいのは F1 の receipt が完全なときだけ**: 計画的な master handover の後、`repl_continuation` の記録が cluster・partition・handover の attempt（hid）・旧 master と新 master の identity・旧最終 LSN S を全部束縛し、follower の cursor がちょうど S で、新 master がその handover を採用済み（completed・durable・successor が S まで保持）で、S より上の最初の batch が S+1 のときだけ、snapshot なしに新 master の S から続ける。束縛が 1 つでも足りなければ続けない。
+- **それ以外はすべて HOLD_COPY**: epoch・master_id・incarnation のどれかが変わった、何かを証明できない（欠番・重なり・重複・CRC・知らない応答）、cursor を source がもう持たない（`lsn_purged` / `lsn_ahead`）、記録がない・食い違う、空や別系統の master、計画外 failover、receipt の不整合。copy には**一切触れず**、何も当てず、状態と理由を記録して止まる（§4.1）。取り直しはユーザーの明示操作（`flared --wal-standby-reset`、§4.2）だけ。
+
+止まっている間は新しい書き込みが standby に入らない。そのため hold は即時に critical で知らせる（§8.2）。
+
+- `repl_sync_wal` には**いつも本物の expected_epoch** を付ける。空の epoch（や他の手）で `epoch_mismatch` の先を読むことはしない。
 - 当てるのは既存の共通の apply 規則（`op_repl_sync_wal::run_client_follow` → `storage_rocksdb::apply_wal_batches`）だけ。apply の論理は複製していない。
-- 取り直しは既存の `op_repl_snapshot::run_client` → `swap_in_snapshot`（検証、未完了 sentinel、完了印と cursor を同じ synced batch に書く）。
+- snapshot は既存の `op_repl_snapshot::run_client` → `swap_in_snapshot`（検証、未完了 sentinel、完了印と cursor を同じ synced batch に書く）。reverse dial では staging に受けて検証してから commit する。
 
 ## 2. 起動と設定
 
@@ -59,15 +65,20 @@ data_dir の中:
 | `flare.rocksdb/` | 自分の RocksDB（`flared --dump-checkpoint` で読める） |
 | `STANDBY_STATE` | 耐久の記録: `phase`（`seeding` / `following`）、追っている source の `epoch` `incarnation` `master_id`、自分の copy の `local_incarnation`、`seed_seq`、`seed_count`。tmp＋fsync＋rename で原子的に書く。`end` 行のない・知らないキー・欠けたキーは信用しない（記録なしと同じ） |
 | `STANDBY_STATUS` | 最新の状態の 1 行（§6） |
+| `STANDBY_LATCH` | **初回 seed の latch**。最初の snapshot を頼む**前**に tmp＋fsync＋rename で書き、消さない。DB の外（data_dir の直下）。ファイルがあれば（壊れていても）「set」と読む |
+| `STANDBY_HOLD` | HOLD_COPY の記録（reason・kind・開始時刻・止めた時の identity と cursor・source）。再起動しても hold のまま。読めないときも hold |
+| `STANDBY_RESET_REQUEST` | ユーザーの初期化の要求（`flared --wal-standby-reset` が書く: partition・要求時刻・要求者・理由）。新しい copy が証明されるまで残る |
+| `STANDBY_RESET_LOG` | 完了した初期化の記録（1 行ずつ追記: 要求者・理由・hold の reason と cursor・新しい cursor） |
+| `STANDBY_METRICS` | Prometheus text 形式の指標（§8.2）。`metrics_dir` を設定するとそこにも `flare_standby_p<N>.prom` を書く |
 | `.flare_restore_pending` | snapshot の swap の最中だけある（`swap_in_snapshot` の sentinel） |
 
 **cursor は DB の中**にある（`__flare_repl_last_lsn`）。適用する変更と**同じ WriteBatch**に書かれる（`apply_wal_batches`）ので、再起動は cursor の続きから始まり、二重に当てることも欠番もない。cursor が進んだ分のデータは必ず入っていて、進んでいない分は入っていない（`test_cursor_survives_restart_and_resume_is_idempotent`）。
 
-**DB を使ってよいのは `STANDBY_STATE` が `following` で、`STANDBY_STATUS` の `phase` が `seeding` / `reseed_wait` でないときだけ**。`seeding` の間の data_dir は「前のコピー」か「受信途中」で、継続も参照もしない。
+**DB を使ってよいのは `STANDBY_STATE` が `following` で、`STANDBY_STATUS` の `phase` が `seeding` / `reseed_wait` でないときだけ**。`seeding` の間の data_dir は「前のコピー」か「受信途中」で、継続も参照もしない。`hold` の間の copy は触られていない（`STANDBY_STATE` は `following` のまま）が、止めた理由が解決するまで使わない。ただし**最後の copy として復元（§9）には使える**（`following` と記録された copy だけ）。
 
 ## 4. fail closed のトリガー
 
-follower は 1 回の slice ごとと、起動時・各ループの先頭で判定する。**止める**とはその応答から先を当てないこと（検証済みの前の部分は当たっている）で、**取り直し**とは `STANDBY_STATE` を `seeding` にして snapshot を取ること。
+follower は 1 回の slice ごとと、起動時・各ループの先頭で判定する。**止める**とはその応答から先を当てないこと（検証済みの前の部分は当たっている）。下の表の「取り直し」の行は、**初回 seed（§4.1）でなければ HOLD_COPY**（copy をそのまま保持して止まる）。判定の reason と、hold の kind（alert の分類、§8.2）は次のとおり。
 
 | トリガー | 判定 | reason |
 |---|---|---|
@@ -91,17 +102,56 @@ follower は 1 回の slice ごとと、起動時・各ループの先頭で判�
 
 **identity が変わったとき**は `stats` で source の識別（epoch・incarnation・master_id・epoch の reason）を読み直す。epoch が変わっていて reason が `continued` のときだけ、non-applying の probe `repl_continuation <自分の epoch>` で継続の記録（後継が継続 commit と同じ batch に書いたもの）を読み、F1 の `decide_chain`（`chain_continuation.h`）に渡す（`wal_standby::evidence_source`、実装は `probe_evidence_source`）。reason が `continued` でなければ probe はせず取り直し（`not_continued`）。probe を知らない旧 flared・記録なし・読めない記録は `no_evidence`。識別を読めないときは `unobservable` で `unprovable_limit` 回まで待ち、超えたら取り直し。epoch が同じで incarnation か master_id が違うとき（継続 commit 前の後継に繋いだとき、またはコピーが入れ替わったとき）も `same_epoch_other_copy` で同じ回数まで待ち（何も当てない）、超えたら取り直し。継続してよいのは、記録が完全で、follower の cursor が旧 master の最終 LSN にちょうど一致し、後継が追いついた印（caught_up）があり、S より上の最初の batch が S+1 から始まるときだけ（決定表と故障ごとの扱いは `docs/design-wal-standby-chain.md` §3・§8）。継続するときは 1 つの synced batch（epoch・master_id・cursor := S・follower 側の記録）で切り替え、続けて `STANDBY_STATE` を書き直す。途中で落ちても、DB の記録で証明できるときだけ state を追いつかせ、そうでなければ取り直し。`STANDBY_STATUS` の `continued_count` が増え、`snapshots` は増えない。
 
-取り直しの間隔は `reseed_min_interval_s` 以上空ける（snapshot の連打で master を傷めない）。
+表の「取り直し」は**自動では行わない**。`reseed_min_interval_s` はユーザーの初期化や初回 seed の再試行の間隔（snapshot の連打で master を傷めない）。
+
+| hold の kind | 含まれる reason | 意味 |
+|---|---|---|
+| `unplanned_failover` | `not_continued` `no_evidence` | 計画的でない切替（failover・再起動・作り直し）で epoch が変わり、継続の記録がない。**同じ CR のまま全 pod を空で作り直した master もここ**（cluster_id は同じ UID）。 |
+| `receipt_mismatch` | `receipt_incomplete` `binding_mismatch` `not_durable` `not_completed` `old_last_unknown` `behind_old_last` `ahead_of_old_last` `successor_not_caught_up` `gap` `overlap` `continue_refused:*` | 計画的な handover の receipt が完全でない・食い違う。 |
+| `source_identity` | `same_epoch_other_copy` `unobservable` `follower_identity` `wait_limit:*` | source が名乗る identity が読めない・copy が入れ替わった。 |
+| `cursor_unservable` | `lsn_purged` `lsn_ahead` | source が cursor の位置を持たない。 |
+| `wire_fault` | `wire_fault:*` `unprovable_limit:*` | CRC・欠番・重複・知らない応答が続いた。 |
+| `local_record` | `no_state` `interrupted_snapshot` `state_incomplete` `local_*` `cursor_below_seed` `request_not_allowed:*` `hold_record_unreadable` | 手元の記録・DB が証明できない（初回 seed の中断を含む）。 |
+
+### 4.1 初回 seed の latch
+
+「standby が空」は DB の大きさだけでは判定しない（空の DB は、全損の後・手で消した後・seed の途中でも見える）。DB の外の `STANDBY_LATCH` で区別する。
+
+| latch | copy | 結果 |
+|---|---|---|
+| 無い | 空（cursor 0 かつ key 0） | **自動で初回 seed**（最初の snapshot を頼む前に latch を書く） |
+| 無い | 空でない | HOLD（記録が無いのに copy がある） |
+| ある（壊れていても） | 空でも空でなくても | HOLD。空は初回ではない |
+| 無いが `STANDBY_STATE` が `seeding`/`following`（latch より前の版の directory） | — | latch を書いて set として扱う |
+
+初回 seed が始まったら latch が立つので、**中断（クラッシュ・再起動）の後は自動で seed しない**（`STANDBY_STATE` は `seeding` のまま、reason `interrupted_snapshot` で hold）。同じプロセスの中での、同じ初回 seed の再試行（source が busy・転送の失敗）は新しい判断ではないので続ける。
+
+### 4.2 HOLD_COPY と初期化（取り直し）
+
+hold の間 follower は: copy に触れない（DB を書かない・swap しない・staging を入れない）、何も当てない、`STANDBY_HOLD` に reason・kind・止めた時の epoch / master_id / cursor / source を耐久に書き、`STANDBY_STATUS` を `phase=hold hold=1 hold_reason=… hold_kind=…` にし、critical で log する（`HOLD_COPY (...)`）。master の接続は採用し続けるが使わない。再起動しても hold のまま。
+
+**初期化はユーザーの明示操作だけ**:
+
+```
+flared --wal-standby-reset CONFIG_FILE PARTITION REASON [--force]
+```
+
+- partition 単位。REASON は必須（無いと終了コード 2。記録に残る）。
+- hold していない partition は `--force` が無いと断る（終了コード 3）。copy を正常に追えているものを置き換える操作なので、意図して付ける。
+- `STANDBY_RESET_REQUEST` を data_dir に書くだけ（follower が動いていても止まっていても、次の周回／起動で拾う）。follower は新しい snapshot を取って copy を置き換え、**証明できたら**要求と hold を消し、`STANDBY_RESET_LOG` に 1 行追記し、`reset_count` を増やす。途中で落ちても要求は残るので、再起動後にやり直す。
+- 取り直しは master の現在の copy で置き換わる。置き換わる前の copy は残らない（退避の世代は持たない）。**先に、手元の copy でしか取り出せないものが無いか確かめる**（RUNBOOK の手順）。
+
+
 
 ## 5. snapshot の境界
 
 1. master を見つけ、`stats` で識別（epoch・incarnation・master_id）を読む。読めなければ待つ。
-2. `STANDBY_STATE` を `seeding` で書く（**DB に触る前**。ここから証明されるまでは、再起動しても続けず取り直す）。
+2. 初めてなら `STANDBY_LATCH` を書き（§4.1）、続けて `STANDBY_STATE` を `seeding` で書く（**DB に触る前**。ここから証明されるまでは、再起動しても続けず、自動の取り直しもせず hold する）。
 3. `repl_snapshot` を受け、`swap_in_snapshot` が検証・swap・完了印（cursor・epoch・incarnation）を 1 回の synced batch で書く。途中で落ちると sentinel が残り、次の open が半端な DB を捨てる。
 4. swap の後、DB の epoch と master_id が 1. で読んだものと同じか、cursor が 0 でないか、もう一度 `stats` を読んで識別が 1. と同じか（snapshot の間に master が変わっていないか）を確かめる。1 つでも違えば受け入れない（記録は `seeding` のまま）。
 5. 通ったら `STANDBY_STATE` を `following`（source の識別、自分の incarnation、seed_seq）で書く。
 
-3. と 5. の間で落ちた場合は、記録が `seeding` のままなので次の起動で取り直しになる（無駄だが安全）。
+3. と 5. の間で落ちた場合は、記録が `seeding` のままなので次の起動で hold になる（latch が立っているので自動では seed しない。ユーザーの初期化を待つ。無駄だが安全）。ユーザーの初期化の seed も同じ境界で、5. の後に hold と要求を消す。
 
 ## 6. stats とログ
 
@@ -117,7 +167,10 @@ standby partition=0 phase=following source=h:12121 epoch=… incarnation=… mas
 - `snapshots` `snapshot_bytes` `snapshot_last_ms` はこのプロセスが取った snapshot（bytes は取った後のコピーの大きさ）。
 - `failclosed_*` は最後に止めた理由と時刻、回数。
 
-`phase`: `starting` `seeding` `following` `retry` `reseed_wait` `stopped`。
+- `hold` `hold_reason` `hold_kind` `hold_since_unix`: HOLD_COPY（§4.2）。`latch`: 初回 seed の latch があるか。`reset_pending` `reset_count` `reset_unix` `reset_reason`: ユーザーの初期化。
+- `progress_age_seconds`: cursor が最後に進んでからの秒数（-1 = このプロセスではまだ）。`rpo_estimate_seconds`: copy が最後に source の位置に追いついていた（確認できた）時からの秒数（-1 = このプロセスではまだ）。LSN は時間ではないので、`lag_lsn` は補助、RPO の見積りはこちら。hold の間は接触が無いので伸び続ける。
+
+`phase`: `starting` `seeding` `following` `retry` `reseed_wait` `hold` `stopped`。
 
 `failclosed` の行はクラスタには見えない（node map にも promotion の候補にも replica repair の状態にもならない）。master 側から見えるのは `repl_sync_wal` / `repl_snapshot` / `stats` の接続だけ。
 
@@ -225,9 +278,11 @@ kind E2E: `wal-standby-dial`（`flare_operator/FlareOperator/E2E/Tests/WalStandb
 
 ## 8. 監視と警報
 
+### 8.1 master 側
+
 外部 follower の状態は **master の flared が持つ記録だけ**から見る。operator は follower に接続しない。follower 側（EC2 など）の再起動は、その host の service manager（systemd の `Restart=` など）か watchdog の仕事で、警報は人に知らせるだけ。
 
-### metrics
+#### metrics
 
 master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し）。**per-peer の系列は「いま partition master である node」だけが出す**。replica と、降格した旧 master は出さない（stats の `external_follower.<peer>.*` も同じ）。master かどうかは node 単位の gauge `flare_node_external_follower_master`（0/1）で分かる。ラベルは `partition`（この node の partition。不明なら `-1`）と `follower`（follower のアドレス）。`external-follower-peers` に書いた peer だけが記録されるので、系列の数は `peers の数 × 指標数` で上から決まる（同時に有効なのは `external-follower-max-followers` まで。無接続になった peer の系列は master の再起動まで残る）。**master になった node は、設定した peer の系列を、一度も接続していなくても全員分出す**（未接続は `ever_contacted` が 0）。外部 follower を設定していない node には出ない。
 
@@ -252,7 +307,7 @@ master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し�
 
 **RPO** は、source（master）の最新の位置から follower の適用済みの位置を引いたもの、つまり `flare_node_external_follower_lag_lsn` そのもの（最後に要求が来た時点の値。無接続の間は `last_contact_age_seconds` だけ古くなるので、両方を見る）。LSN は WAL の通し番号で、byte ではない。
 
-### 警報
+#### 警報
 
 chart の `PrometheusRule` に入る。既定では出ない。外部 follower を設定した（master が `external-follower-peers` で起動する）cluster だけ `monitoring.prometheusRule.externalFollower.enabled=true` にする（`monitoring.prometheusRule.enabled` も必要）。全ての警報は `flare_node_external_follower_master == 1`（`and ignoring(partition, follower)`）で現在 master の node に限るので、replica や降格した旧 master からは鳴らない。しきい値は同じ `externalFollower` の下（`lagLsn` `lagFor` `noContactSeconds` `noContactFor` `neverContactedSeconds` `neverContactedFor` `eventWindow`）。
 
@@ -271,6 +326,75 @@ chart の `PrometheusRule` に入る。既定では出ない。外部 follower �
 - 一度も接続していない follower も master なら系列は出る（`ever_contacted` 0、age は就任から）。`NoContact` は一度接続した follower の停止、`NeverContacted` は未接続を受け持つので、同じ停止で二重には鳴らない。
 - master の flared が再起動すると記録は空から作り直され（就任として扱う）、設定した peer 全員が `ever_contacted` 0 に戻る。follower が再接続するまで古い「正常」な値は残らず、`neverContactedSeconds` を過ぎても戻らなければ `NeverContacted` になる。
 - follower の停止が前提の保守では、警報を silence する。
+
+### 8.2 standby 側（hold・RPO）
+
+standby は自分の port を持たないので、指標は **`STANDBY_METRICS`**（`status_interval_s` ごと、各 data_dir）と、設定 `metrics_dir = /var/lib/node_exporter/textfile` の `flare_standby_p<N>.prom` に Prometheus text 形式で書く。host の node_exporter（`--collector.textfile.directory`）か同等の agent が読む。standby の host の指標は master 側の `flare_node_external_follower_*` とは別の系列で、partition ごとに `partition` ラベルが付く。
+
+| metric | 意味 |
+|---|---|
+| `flare_standby_hold` | HOLD_COPY の間 1 |
+| `flare_standby_hold_seconds` | hold が始まってからの秒数（hold でなければ 0） |
+| `flare_standby_hold_info{kind,reason}` | hold の間だけ出る（値 1）。`kind` は §4 の分類 |
+| `flare_standby_latch` | 初回 seed の latch が立っていれば 1 |
+| `flare_standby_reset_pending` / `flare_standby_resets_total` | ユーザーの初期化が未完了なら 1 / このプロセスで完了した数 |
+| `flare_standby_cursor_lsn` `_source_lsn` `_lag_lsn` | 適用済みの位置・最後の接触の時の source の位置・その差（LSN。時間ではない） |
+| `flare_standby_last_contact_age_seconds` | 最後の応答からの秒数（-1 = まだ無い） |
+| `flare_standby_last_progress_age_seconds` | cursor が最後に進んでからの秒数（-1 = このプロセスではまだ） |
+| `flare_standby_rpo_estimate_seconds` | **RPO の推定**: copy が最後に source の位置にいたことが確認できてからの秒数（-1 = このプロセスではまだ） |
+| `flare_standby_snapshots_total` `_continued_total` `_failclosed_total` | snapshot・継続・止めた回数 |
+
+chart の PrometheusRule は master 側の指標だけを扱い、standby の host の指標は chart の対象外なので、**standby の host の Prometheus 用の例**を示す（しきい値は実負荷の heartbeat と許容 RPO から決める。ここは例）。
+
+```yaml
+groups:
+  - name: flare-standby
+    rules:
+      # copy が止まっている（取り直しはユーザーの初期化だけ）: 単発でも即時
+      - alert: FlareStandbyHoldCopy
+        expr: flare_standby_hold == 1
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "standby partition {{ $labels.partition }} is held (copy kept, nothing applied)"
+          runbook: docs/RUNBOOK.md#standby-hold
+      # receipt の不整合 / 計画外 failover / 空・別系統の master は hold の kind で分けて知らせる
+      - alert: FlareStandbyReceiptMismatch
+        expr: flare_standby_hold_info{kind="receipt_mismatch"} == 1
+        for: 0m
+        labels: {severity: critical}
+        annotations: {summary: "standby partition {{ $labels.partition }}: a planned handover's receipt is not complete ({{ $labels.reason }})"}
+      - alert: FlareStandbyUnplannedFailover
+        expr: flare_standby_hold_info{kind=~"unplanned_failover|source_identity"} == 1
+        for: 0m
+        labels: {severity: critical}
+        annotations: {summary: "standby partition {{ $labels.partition }}: the source changed without a continuation ({{ $labels.reason }})"}
+      # 初期化が終わらない
+      - alert: FlareStandbyResetStuck
+        expr: flare_standby_reset_pending == 1
+        for: 30m
+        labels: {severity: critical}
+      # 予期しない source の消失: 接触が途絶えて RPO 予算（ここでは 10 分）を超えた
+      - alert: FlareStandbySourceGone
+        expr: flare_standby_last_contact_age_seconds > 600
+        for: 1m
+        labels: {severity: critical}
+      - alert: FlareStandbyRpoBudgetExceeded
+        expr: flare_standby_rpo_estimate_seconds > 600
+        for: 1m
+        labels: {severity: critical}
+      # 通常の遅れ: RPO 予算の半分で warning（LSN の差は時間ではないので補助）
+      - alert: FlareStandbyLagging
+        expr: flare_standby_rpo_estimate_seconds > 300
+        for: 5m
+        labels: {severity: warning}
+      - alert: FlareStandbyNoProgress
+        expr: flare_standby_lag_lsn > 0 and flare_standby_last_progress_age_seconds > 300
+        for: 5m
+        labels: {severity: warning}
+```
+
+hold は復旧（ユーザーの初期化で新しい copy が証明される）すると `flare_standby_hold` が 0 に戻り、自動で解消する。v4（旧 master の tail 渡し切り）の drain 上限超過は、その実装で `hold_info{kind="receipt_mismatch"}` に入る（別 Issue）。
 
 ## 9. Restore from the standby（F4）
 
@@ -302,7 +426,7 @@ A で足りなかったのは「follower の per-partition な data_dir から p
    終了コード: 0 全 partition を push、2 設定・引数、3 copy が使えない、4 DB を開けない、5 push が失敗（宛先が断った・転送が失敗。一部の partition は push 済みのことがある）、6 宛先が到達できない・空の新クラスタでない（何も push していない）。
 4. **確かめる**。各 master の `stats` の `curr_items` が standby の copy（`flared --dump-checkpoint <data_dir>/flare.rocksdb` の key 数）と一致、replica も同じ数、standby の dump と新クラスタの `dump`（key と value）が一致。新クラスタへの set が成功し replica に複製される。
 5. **client を切り替える**。切替の後に元のクラスタが戻らないようにしてから（戻ると 2 つの履歴ができる）、接続先を新クラスタへ。
-6. standby を新クラスタの standby にしたいときは、古い data_dir を捨て、`discovery` を新クラスタへ変えて follower を新しい（空の）data_dir で起動する（新クラスタの history は元の master_id を引き継ぐが、follower は identity が変わったと見て取り直す）。
+6. standby を新クラスタの standby にしたいときは、古い data_dir を（全ファイルごと: `STANDBY_LATCH` も）捨て、`discovery` を新クラスタへ変えて follower を新しい（空の）data_dir で起動する。latch の無い空の directory なので**初回 seed が自動で行われる**。古い data_dir を残したまま向き先だけ変えると、identity が変わったので hold する（copy は触られない。意図して取り直すなら `flared --wal-standby-reset`）。
 
 ### 9.3 失敗したとき
 
@@ -327,6 +451,8 @@ E2E は `wal-standby-restore`（`flare_operator/FlareOperator/E2E/Tests/WalStand
 ## 10. まだないもの
 
 - master 側の metrics・警報は §8。snapshot を取る間 master は WAL の削除を止め（pin）、snapshot は 1 本ずつなので、in-cluster の replica の再構築と競合すると `busy` で待つ。
-- source の位置が 0（空の master）のときは cursor が 0 のままなので seed が受け入れられず、取り直しを繰り返す（`reseed_min_interval_s` の間隔で）。実際の partition では起きない。
+- source の位置が 0（空の master）のときは cursor が 0 のままなので seed が受け入れられず、seed を繰り返す（初回 seed の再試行、またはユーザーの初期化の再試行。`reseed_min_interval_s` の間隔で）。実際の partition では起きない。
+- v4（計画的な切替で旧 master の tail を渡し切る）は別の作業で、未実装。負荷の下の計画的な切替で旧 master の tail に届かないときは、今は receipt が揃わず **hold** になる（自動では取り直さない）。
+- HOLD_COPY の kind E2E は `wal-standby-hold`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyHold.lean`、shard `wal-follow-hold`）: 初回 seed の latch、初回 seed の中断後の再起動、計画外 failover（master の強制削除＋delete-override 注釈）、同じ CR で全 copy を失って空の master になる場合、ユーザーの初期化。他の standby suite（`wal-standby-follow` `wal-standby-dial` `wal-standby-dial-roll-*`）は、取り直しが必要な場面で hold を確かめてからユーザーの初期化を行う。CI の dispatch は coder。
 - kind の E2E は `wal-standby-follow`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyFollow.lean`）。CI の dispatch は coder。
 - 外部 follower に対するサーバ側の上限（`external-follower-*`）の kind E2E は `wal-standby-caps`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyCaps.lean`、shard `wal-follow`）。応答上限・max-followers 超過の拒否・snapshot 帯域（実測）・per-follower stats・クラスタ内 replica への無影響を本物の follower で示す。CI の dispatch は coder。

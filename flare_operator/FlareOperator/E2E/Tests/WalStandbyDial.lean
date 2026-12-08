@@ -94,13 +94,13 @@ def cfg : ClusterConfig :=
     reserveInCr := true,
     crRocksdbExtra := "    writeBufferSizeMb: 4\n    walTtlSeconds: 600\n    walSizeLimitMb: 256\n    blockCacheSizeMb: 64" }
 
-private def ns : String := cfg.«namespace»
-private def debugPod : String := cfg.debugPod
-private def port : Nat := cfg.flarePort
-private def standbyPod : String := "wal-standby-dial"
-private def listenPort : Nat := 12131
-private def extHost : String := s!"{cfg.name}-nodes-external.{ns}.svc.cluster.local"
-private def partitions : List Nat := [0, 1]
+def ns : String := cfg.«namespace»
+def debugPod : String := cfg.debugPod
+def port : Nat := cfg.flarePort
+def standbyPod : String := "wal-standby-dial"
+def listenPort : Nat := 12131
+def extHost : String := s!"{cfg.name}-nodes-external.{ns}.svc.cluster.local"
+def partitions : List Nat := [0, 1]
 
 private def ctx (test : String) : Ctx := { cfg := cfg, suite := "wal-standby-dial", test := test }
 
@@ -111,7 +111,7 @@ initialize clusterUid : IO.Ref String ← IO.mkRef ""
 
 /-- Held until /data/cluster_id exists and /data/pause is gone; the configuration is rewritten at every
     start. -/
-private def standbyScript : String := "mkdir -p /data/p0 /data/p1
+def standbyScript : String := "mkdir -p /data/p0 /data/p1
 touch /data/pause
 while true; do
   if [ -f /data/pause ] || [ ! -s /data/cluster_id ]; then sleep 1; continue; fi
@@ -136,7 +136,7 @@ private def indentBlock (s : String) (n : Nat) : String :=
 
 /-- No Service, no headless Service, no cluster DNS: dnsPolicy None with one nameserver that nothing
     answers on. -/
-private def standbyPodYaml (image pull : String) : String := s!"apiVersion: v1
+def standbyPodYaml (image pull : String) : String := s!"apiVersion: v1
 kind: Pod
 metadata:
   name: {standbyPod}
@@ -164,77 +164,100 @@ spec:
       emptyDir: \{}
 "
 
-private def sx (cmd : String) : IO (Except String String) :=
+def sx (cmd : String) : IO (Except String String) :=
   kubectl ["exec", standbyPod, "-n", ns, "--", "sh", "-c", cmd]
 
-private def kv (line key : String) : Option String :=
+def kv (line key : String) : Option String :=
   ((line.splitOn " ").filter (!·.isEmpty)).findSome? fun t =>
     if t.startsWith s!"{key}=" then some (t.drop (key.length + 1)) else none
 
 /-- The follower's last status line of partition `p`. -/
-private def status (p : Nat) : IO (Option String) := do
+def status (p : Nat) : IO (Option String) := do
   match ← sx s!"cat /data/p{p}/STANDBY_STATUS 2>/dev/null" with
   | .ok o => let t := o.trim; return if t.startsWith "standby " then some t else none
   | .error _ => return none
 
-private def statusField (p : Nat) (key : String) : IO (Option String) := do
+def statusField (p : Nat) (key : String) : IO (Option String) := do
   return (← status p).bind fun l => kv l key
 
-private def statusNat (p : Nat) (key : String) : IO (Option Nat) := do
+def statusNat (p : Nat) (key : String) : IO (Option Nat) := do
   return (← statusField p key).bind (·.toNat?)
 
-private def stateText (p : Nat) : IO String := do
+def stateText (p : Nat) : IO String := do
   match ← sx s!"cat /data/p{p}/STANDBY_STATE 2>/dev/null" with
   | .ok o => return o
   | .error _ => return ""
 
-private def stateField (p : Nat) (key : String) : IO (Option String) := do
+def stateField (p : Nat) (key : String) : IO (Option String) := do
   return ((← stateText p).splitOn "\n" |>.map (·.trim)).findSome? fun l =>
     if l.startsWith s!"{key} " then some (l.drop (key.length + 1)) else none
 
-private def seedCount (p : Nat) : IO Nat :=
+def seedCount (p : Nat) : IO Nat :=
   return ((← stateField p "seed_count").bind (·.toNat?)).getD 0
 
-private def following (p : Nat) : IO Bool := do
+def following (p : Nat) : IO Bool := do
   return (← stateField p "phase") == some "following" && (← statusField p "phase") == some "following"
 
-private def allFollowing : IO Bool := do
+def allFollowing : IO Bool := do
   let mut ok := true
   for p in partitions do
     ok := ok && (← following p)
   return ok
 
-private def waitFollowing (what : String) (timeoutSec : Nat) : IO Bool :=
+def waitFollowing (what : String) (timeoutSec : Nat) : IO Bool :=
   waitForCondition what timeoutSec allFollowing
 
-private def stopStandby : IO Bool := do
+def stopStandby : IO Bool := do
   discard <| sx "touch /data/pause; kill -TERM $(cat /data/pid) 2>/dev/null; true"
   waitForCondition "the follower process is gone" 90 do
     match ← sx "kill -0 $(cat /data/pid) 2>/dev/null && echo up || echo down" with
     | .ok o => return containsSubstr o "down"
     | .error _ => return false
 
-private def startStandby : IO Unit :=
+def startStandby : IO Unit :=
   discard <| sx "rm -f /data/pause"
 
-private def restartStandby : IO Bool := do
+def restartStandby : IO Bool := do
   let ok ← stopStandby
   startStandby
   return ok
 
-/-- Make the standby re-seed although it holds a copy: its record is turned into an untrusted
-    (seeding) one, as a fail-closed decision leaves it. -/
+/-- The user's initialization of partition `p` (`flared --wal-standby-reset`): the only way a copy is replaced by a
+    new snapshot now (STANDBY-RESEED-POLICY). `force` is for a partition that is not held. -/
+def resetCopy (p : Nat) (reason : String) (force : Bool := false) : IO Bool := do
+  match ← sx s!"flared --wal-standby-reset /data/standby.conf {p} {reason}{if force then " --force" else ""} 2>&1" with
+  | .ok o =>
+    IO.println s!"  reset p{p}: {o.trim.replace "\n" " | "}"
+    return true
+  | .error e =>
+    IO.eprintln s!"# the reset of partition {p} failed: {e.trim.take 400}"
+    return false
+
+def heldNow (p : Nat) : IO Bool := do
+  return (← statusField p "hold") == some "1"
+
+/-- Make the standby take a new snapshot although it holds a good copy: the user's reset (with --force), as an
+    operator would to initialize it. The follower keeps running; the request stays until the new copy is proven. -/
 private def forceReseed (ps : List Nat) : IO Bool := do
-  let ok ← stopStandby
+  let mut ok := true
   for p in ps do
-    discard <| sx s!"sed -i 's/^phase following/phase seeding/;s/^attempt .*/attempt failclosed/' /data/p{p}/STANDBY_STATE"
-  startStandby
+    ok := ok && (← resetCopy p "e2e-force-reseed" (force := true))
   return ok
 
-private def standbyLines : IO (List String) := do
+/-- After a master restart or a pod replacement the standby HOLDS its copy (a restarted master has a new epoch and
+    leaves no continuation evidence, and the standby never replaces a copy by itself): wait for the hold, then do
+    what the operator does, the user's reset. Nothing to do when the partition was not held (it followed). -/
+private def resetIfHeld (p : Nat) (reason : String) (timeoutSec : Nat := 240) : IO Bool := do
+  discard <| waitForCondition s!"partition {p} is held" timeoutSec (heldNow p)
+  if (← heldNow p) then
+    IO.println s!"  partition {p} held: {(← statusField p "hold_reason").getD "-"} ({(← statusField p "hold_kind").getD "-"})"
+    return ← resetCopy p reason
+  return true
+
+def standbyLines : IO (List String) := do
   return (← kubectlLogs standbyPod ns 200000).splitOn "\n"
 
-private def logCount (needle : String) : IO Nat := do
+def logCount (needle : String) : IO Nat := do
   return ((← standbyLines).filter (containsSubstr · needle)).length
 
 private def adoptedCount : IO Nat := logCount "reverse dial: partition 0 adopted from"
@@ -242,31 +265,31 @@ private def adoptedCount : IO Nat := logCount "reverse dial: partition 0 adopted
 private def failclosedLogged : IO Nat := logCount "FAIL CLOSED"
 
 /-- Index of the first line at or after `from` that contains `needle`. -/
-private def findFrom (ls : List String) (needle : String) (from_ : Nat) : Option Nat :=
+def findFrom (ls : List String) (needle : String) (from_ : Nat) : Option Nat :=
   ((ls.enum.drop from_).find? fun (_, l) => containsSubstr l needle).map (·.1)
 
-private def waitLogGrows (needle : String) (base : Nat) (timeoutSec : Nat) : IO Bool :=
+def waitLogGrows (needle : String) (base : Nat) (timeoutSec : Nat) : IO Bool :=
   waitForCondition s!"the standby log has more `{needle}` than {base}" timeoutSec do
     return (← logCount needle) > base
 
-private def standbyIp : IO String := do
+def standbyIp : IO String := do
   return ((← getPodIp standbyPod ns).getD "")
 
 /-! ## The cluster -/
 
-private def statsOf (ip : String) : IO (Option String) := do
+def statsOf (ip : String) : IO (Option String) := do
   match ← execInDebugPod debugPod ns s!"printf 'stats\\r\\n' | nc -w 3 {ip} {port}" with
   | .ok o => return if containsSubstr o "END" then some o else none
   | .error _ => return none
 
-private def statNat (ip key : String) : IO (Option Nat) := do
+def statNat (ip key : String) : IO (Option Nat) := do
   return (← statsOf ip).bind fun o => (statOf o key).bind (·.toNat?)
 
-private def statStr (ip key : String) : IO (Option String) := do
+def statStr (ip key : String) : IO (Option String) := do
   return (← statsOf ip).bind fun o => statOf o key
 
 /-- (master pod, master ip) of partition `p` in the operator's map. -/
-private def master (p : Nat) : IO (Option (String × String)) := do
+def master (p : Nat) : IO (Option (String × String)) := do
   let sync ← operatorTcpCmd debugPod ns cfg.operatorName cfg.operatorPort "node sync"
   match findMasterFqdn (parseNodeSync sync) p with
   | none => return none
@@ -276,21 +299,21 @@ private def master (p : Nat) : IO (Option (String × String)) := do
     | some ip => return some (pod, ip)
     | none => return none
 
-private def dialStat (mIp sIp field : String) : IO (Option Nat) :=
+def dialStat (mIp sIp field : String) : IO (Option Nat) :=
   statNat mIp s!"external_follower.{sIp}.{field}"
 
-private def podUid (pod : String) : IO String := do
+def podUid (pod : String) : IO String := do
   match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
   | .ok o => return o.trim
   | .error _ => return ""
 
-private def podReady (pod : String) : IO Bool := do
+def podReady (pod : String) : IO Bool := do
   match ← kubectlGetJsonpath "pod" pod ns "{.status.conditions[?(@.type==\"Ready\")].status}" with
   | .ok o => return o.trim == "True"
   | .error _ => return false
 
 /-- Every flared pod of the cluster. -/
-private def flaredPods : IO (List String) := getPodNames s!"cluster={cfg.name}" ns
+def flaredPods : IO (List String) := getPodNames s!"cluster={cfg.name}" ns
 
 private def setSeam (file : String) (on : Bool) : IO Unit := do
   for p in ← flaredPods do
@@ -305,7 +328,7 @@ private def mountedConf (pod : String) : IO String := do
     process state, configuration, exit log, log tail and per-partition STANDBY_STATUS/STANDBY_STATE,
     and for every flared pod its role, `external_follower.*` stats, extra.conf and dial log lines.
     Printed when a test fails, so a CI run that is later cut off by its time limit still has it. -/
-private def dumpDialState (why : String) : IO Unit := do
+def dumpDialState (why : String) : IO Unit := do
   IO.eprintln s!"# --- wal-standby-dial state: {why} ---"
   let sline (label cmd : String) : IO Unit := do
     let out := match ← sx cmd with
@@ -342,7 +365,7 @@ private def dumpDialState (why : String) : IO Unit := do
 
 /-- Delete the master of `p` without waiting: the StatefulSet recreates it (a restarted master has a new
     source epoch and dials with a new hello). Returns once the pod is replaced and Ready. -/
-private def killMasterNoSettle (p : Nat) : IO Bool := do
+def killMasterNoSettle (p : Nat) : IO Bool := do
   let some (m0, _) ← master p | return false
   let uid0 ← podUid m0
   -- The node guard refuses a force delete (grace 0) of a master: it skips the preStop and the ordered
@@ -357,14 +380,14 @@ private def killMasterNoSettle (p : Nat) : IO Bool := do
     let u ← podUid m0
     return u != "" && u != uid0 && (← podReady m0)
 
-private def bounceMaster (p : Nat) : IO Bool := do
+def bounceMaster (p : Nat) : IO Bool := do
   if !(← killMasterNoSettle p) then return false
   discard <| waitClusterSettled cfg
   return (← master p).isSome
 
 /-- A planned switch: graceful deletes of the master of `p` until the node guard lets the pod go, then a
     new master and a settled cluster. -/
-private def plannedSwitch (c : Ctx) (p : Nat) (m0 : String) : IO Bool := do
+def plannedSwitch (c : Ctx) (p : Nat) (m0 : String) : IO Bool := do
   let uid0 ← podUid m0
   c.event s!"the master {m0} of partition {p} is deleted gracefully (the node guard starts the handover)"
   let gone ← waitForCondition s!"the master {m0} is deleted after its handover" 300 do
@@ -395,19 +418,19 @@ private def parseDump (out : String) : Option (List (String × String)) := Id.ru
       else if l == "END" then ended := true
   return if ended then some acc.reverse else none
 
-private def standbyCopy (p : Nat) : IO (Option (List (String × String))) := do
+def standbyCopy (p : Nat) : IO (Option (List (String × String))) := do
   match ← kubectlLong 300 ["exec", standbyPod, "-n", ns, "--", "sh", "-c",
       s!"flared --dump-checkpoint /data/p{p}/flare.rocksdb 2>/dev/null"] with
   | .ok o => return parseDump o
   | .error _ => return none
 
-private def diffCopies (m f : List (String × String)) : Nat × Nat :=
+def diffCopies (m f : List (String × String)) : Nat × Nat :=
   let fi : Std.HashMap String String := f.foldl (fun h (k, v) => h.insert k v) {}
   let mi : Std.HashMap String String := m.foldl (fun h (k, v) => h.insert k v) {}
   ((m.filter fun (k, v) => fi.get? k != some v).length, (f.filter fun (k, _) => !mi.contains k).length)
 
 /-- Every partition's standby has applied what its master has and follows. -/
-private def waitCaughtUp (timeoutSec : Nat) : IO Bool :=
+def waitCaughtUp (timeoutSec : Nat) : IO Bool :=
   waitForCondition "the standby at every master's position" timeoutSec do
     let mut ok := true
     for p in partitions do
@@ -421,7 +444,7 @@ private def waitCaughtUp (timeoutSec : Nat) : IO Bool :=
 
 /-- After a load: the standby catches up, is held, and each partition's database is compared with its
     master's copy; the follower is started again. `none` = equal and every ACKed write is on the standby. -/
-private def verifyEqual (c : Ctx) (acked : List WriteRec) : IO (Option String) := do
+def verifyEqual (c : Ctx) (acked : List WriteRec) : IO (Option String) := do
   if !(← waitCaughtUp 420) then
     return some s!"the standby did not reach the masters' positions (status p0: {(← status 0).getD "none"}; p1: {(← status 1).getD "none"})"
   if !(← stopStandby) then return some "the follower did not stop"
@@ -447,7 +470,7 @@ private def verifyEqual (c : Ctx) (acked : List WriteRec) : IO (Option String) :
     return some s!"{lost.length} ACKed write(s) are not on the standby (first: {(lost.head?.map (·.key)).getD "?"})"
   return none
 
-private def ackedOf (res : LoadResult) : List WriteRec :=
+def ackedOf (res : LoadResult) : List WriteRec :=
   (res.recs.filter (·.ack)).map (·.toWrite)
 
 /-- A line sent to the standby's listener from inside the cluster (a forged master). -/
@@ -464,7 +487,7 @@ private def lastSession : IO Nat := do
     let rest := ((l.splitOn "(session ").drop 1).headD ""
     return (rest.takeWhile Char.isDigit).toNat?.getD 0
 
-private def identityOf (ip : String) : IO (Option (String × String × String)) := do
+def identityOf (ip : String) : IO (Option (String × String × String)) := do
   match ← statStr ip "rocksdb_source_epoch", ← statStr ip "rocksdb_incarnation", ← statStr ip "rocksdb_master_id" with
   | some e, some i, some m => return some (e.trim, i.trim, m.trim)
   | _, _, _ => return none
@@ -562,6 +585,9 @@ private def t3 : IO TestResult := do
   let some res ← c.stopLoad "t3" 2 | return .fail (unobservable "the load's log could not be read")
   if !ok then return .fail (notSetUp "the master pod was not replaced")
   let acked := ackedOf res
+  -- the restarted master has a new epoch and no continuation evidence: the standby holds its copy (the dedicated
+  -- suite wal-standby-hold checks the hold itself); the user's reset takes the new snapshot
+  if !(← resetIfHeld 0 "t3-master-restart") then return .fail "the reset of partition 0 failed"
   if !(← waitFollowing "the standby following the restarted master" 480) then
     return .fail s!"the standby did not recover (status {(← status 0).getD "none"})"
   let some (_, mIp) ← master 0 | return .fail (unobservable "no master after the restart")
@@ -753,6 +779,8 @@ private def t8 : IO TestResult := do
   | some a => if a < seededIdx then return .fail "a new hello was adopted before the held commit finished"
   | none => pure ()
   discard <| waitClusterSettled cfg
+  -- the copy just committed was of the master that was killed: the new master has a new epoch, so the standby holds it
+  if !(← resetIfHeld 0 "t8-in-lock-commit" 120) then return .fail "the reset of partition 0 failed"
   if !(← waitFollowing "the standby following" 480) then
     return .fail s!"the standby is not following after the in-lock commit (status {(← status 0).getD "none"})"
   verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
@@ -856,7 +884,7 @@ private def t11 : IO TestResult := do
   return .pass
 
 /-- `spec.externalFollower` of the suite (the lines are indented 4 spaces under it). -/
-private def crExternalFollowerYaml (sIp : String) : String :=
+def crExternalFollowerYaml (sIp : String) : String :=
   s!"    peers: [{sIp}]\n    dial:\n      - host: {sIp}\n        port: {listenPort}\n    dialIntervalSeconds: 2"
 
 /-- Set when T0 fails: the standby never followed, so every later test would only wait out its own
@@ -875,54 +903,60 @@ private def watched (isT0 : Bool) (run : IO TestResult) : IO TestResult := do
     if isT0 then registrationFailed.set true
   return r
 
+def setupDial : IO Unit := do
+  cleanupCluster cfg
+  discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
+  let _ ← waitForCondition s!"namespace {ns} not Terminating" 60 do
+    match ← kubectl ["get", "namespace", ns, "-o", "jsonpath={.status.phase}"] with
+    | .ok phase => return (phase.trim != "Terminating")
+    | .error _ => return true
+  discard <| kubectl ["create", "namespace", ns]
+  let _ ← waitForCondition s!"default ServiceAccount in {ns}" 120 do
+    match ← kubectl ["get", "serviceaccount", "default", "-n", ns, "-o", "jsonpath={.metadata.name}"] with
+    | .ok name => return (name.trim == "default")
+    | .error _ => return false
+  let (image, pull) ← standbyImage cfg
+  IO.println s!"  standby image {image}"
+  -- the standby first (held): its address goes into the CR
+  match ← kubectlApplyStdin (standbyPodYaml image pull) with
+  | .ok _ => pure ()
+  | .error e => throw (IO.userError s!"the standby pod could not be created: {e.take 300}")
+  if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
+    throw (IO.userError "the standby pod did not become Ready")
+  let some sIp ← getPodIp standbyPod ns | throw (IO.userError "no IP for the standby")
+  deployCluster { cfg with crExternalFollower := crExternalFollowerYaml sIp }
+  discard <| waitClusterSettled cfg
+  -- its cluster_id is the FlareCluster's UID, which exists now: release the standby
+  let uid ← match ← kubectlGetJsonpath "flarecluster" cfg.name ns "{.metadata.uid}" with
+    | .ok o => pure o.trim
+    | .error e => throw (IO.userError s!"the FlareCluster's UID could not be read: {e.take 200}")
+  if uid == "" then throw (IO.userError "the FlareCluster has no UID")
+  clusterUid.set uid
+  discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
+  registrationFailed.set false
+
+def onFailureDial : IO Unit := do
+  dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
+  for p in partitions do
+    IO.eprintln s!"# standby p{p} status: {(← status p).getD "none"}"
+    IO.eprintln s!"# standby p{p} state: {(← stateText p).replace "\n" " | "}"
+  let full ← kubectlLogs standbyPod ns 20000
+  let decisions := (full.splitOn "\n").filter (fun l => (l.splitOn "-run] standby partition=").length ≤ 1)
+    |>.filter (fun l => !containsSubstr l "WAL sync completed")
+  IO.eprintln s!"# standby log (without status and WAL lines, last 200): {"\n".intercalate (decisions.drop (decisions.length - 200))}"
+  for p in partitions do
+    if let some (_, mIp) ← master p then
+      IO.eprintln s!"# master p{p} external followers: {((← statsOf mIp).getD "").splitOn "\n" |>.filter (containsSubstr · "external_follower") |> String.intercalate " | "}"
+
+def teardownDial : IO Unit := do
+  discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
+  cleanupCluster cfg
+
 def suite : TestSuite := {
   name := "wal-standby-dial"
-  setup := do
-    cleanupCluster cfg
-    discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
-    let _ ← waitForCondition s!"namespace {ns} not Terminating" 60 do
-      match ← kubectl ["get", "namespace", ns, "-o", "jsonpath={.status.phase}"] with
-      | .ok phase => return (phase.trim != "Terminating")
-      | .error _ => return true
-    discard <| kubectl ["create", "namespace", ns]
-    let _ ← waitForCondition s!"default ServiceAccount in {ns}" 120 do
-      match ← kubectl ["get", "serviceaccount", "default", "-n", ns, "-o", "jsonpath={.metadata.name}"] with
-      | .ok name => return (name.trim == "default")
-      | .error _ => return false
-    let (image, pull) ← standbyImage cfg
-    IO.println s!"  standby image {image}"
-    -- the standby first (held): its address goes into the CR
-    match ← kubectlApplyStdin (standbyPodYaml image pull) with
-    | .ok _ => pure ()
-    | .error e => throw (IO.userError s!"the standby pod could not be created: {e.take 300}")
-    if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
-      throw (IO.userError "the standby pod did not become Ready")
-    let some sIp ← getPodIp standbyPod ns | throw (IO.userError "no IP for the standby")
-    deployCluster { cfg with crExternalFollower := crExternalFollowerYaml sIp }
-    discard <| waitClusterSettled cfg
-    -- its cluster_id is the FlareCluster's UID, which exists now: release the standby
-    let uid ← match ← kubectlGetJsonpath "flarecluster" cfg.name ns "{.metadata.uid}" with
-      | .ok o => pure o.trim
-      | .error e => throw (IO.userError s!"the FlareCluster's UID could not be read: {e.take 200}")
-    if uid == "" then throw (IO.userError "the FlareCluster has no UID")
-    clusterUid.set uid
-    discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
-    registrationFailed.set false
-  onFailure := do
-    dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
-    for p in partitions do
-      IO.eprintln s!"# standby p{p} status: {(← status p).getD "none"}"
-      IO.eprintln s!"# standby p{p} state: {(← stateText p).replace "\n" " | "}"
-    let full ← kubectlLogs standbyPod ns 20000
-    let decisions := (full.splitOn "\n").filter (fun l => (l.splitOn "-run] standby partition=").length ≤ 1)
-      |>.filter (fun l => !containsSubstr l "WAL sync completed")
-    IO.eprintln s!"# standby log (without status and WAL lines, last 200): {"\n".intercalate (decisions.drop (decisions.length - 200))}"
-    for p in partitions do
-      if let some (_, mIp) ← master p then
-        IO.eprintln s!"# master p{p} external followers: {((← statsOf mIp).getD "").splitOn "\n" |>.filter (containsSubstr · "external_follower") |> String.intercalate " | "}"
-  teardown := do
-    discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
-    cleanupCluster cfg
+  setup := setupDial
+  onFailure := onFailureDial
+  teardown := teardownDial
   tests := [
     { name := "T0: the CR's dial lines reach extra.conf and the masters of both partitions dial the standby, which has no cluster DNS (mode=dial, connected_from, dial_connected 1)", run := watched true t0 },
     { name := "T1: both partitions seed over the dial and follow under write load: every ACKed write is on the standby and each copy equals its master's", run := watched false t1 },

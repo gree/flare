@@ -6,6 +6,8 @@
 
 **第 1 版（1b441ac8）の時点では、flared が出す証拠が足りず、すべての master 切替で取り直しだった。** この第 2 版（F1）は、足りないものを §4〜§9 で定める: 後継の継続 commit と**同じ batch** に書く継続の記録、それを読む non-applying の probe（`repl_continuation`）、follower 側の原子的な切替、故障ごとの決定表、P1〜P6 の再証明。継続するのは、記録が完全で、follower の位置が旧 master の最終 LSN と**ちょうど**一致し、後継が追いついた印があるときだけ。それ以外は今までと同じく取り直し（fail closed）。
 
+**取り直しの意味（STANDBY-RESEED-POLICY, `docs/WAL_STANDBY_FOLLOW.md` §1・§4.1・§4.2）:** 外部 follower は最後の copy なので、この文書の決定表で「取り直し」と書いた行は、自動の snapshot ではなく **HOLD_COPY**（copy に触れず・何も当てず・理由を記録して止まり、ユーザーの `flared --wal-standby-reset` だけが取り直す）になる。自動の snapshot は初回（DB の外の latch が無く copy が空）だけ。継続の receipt には、決定表の束縛に加えて **cluster・handover の attempt（hid）・S（`seq` ≠ 0）** が要る（`receipt_incomplete`）。クラスタ内の replica の取り直しはこの方針の対象外（従来どおり）。
+
 ## 1. 外部 follower が観測できるもの・できないもの（第 1 版の時点。§4 の probe で「読める」に変わるものは §4 に書く）
 
 読めるのは、master の 12121 への `repl_sync_wal`（応答の最初の行 `EPOCH <epoch> <latest> <incarnation> <master_id>`、続く WAL batch）と `stats`（`rocksdb_source_epoch`、`rocksdb_source_epoch_reason` など）だけ。

@@ -241,6 +241,40 @@ private def decisionLog : IO String := do
 private def killStandby : IO Unit :=
   discard <| sx "kill -9 $(cat /data/pid) 2>/dev/null; true"
 
+/-! ## HOLD_COPY (STANDBY-RESEED-POLICY)
+
+A follower that can no longer prove its copy is the one it followed does not take a snapshot by itself: it HOLDS
+the copy (nothing applied, seed_count unchanged, `hold=1` in the status) and waits for the user's reset. The
+tests that used to wait for the automatic re-seed now check the hold and then do what the operator does. -/
+
+private def heldNow : IO Bool := do
+  return (← statusField "hold") == some "1"
+
+/-- The user's reset of partition 0 (`flared --wal-standby-reset`): the only way a held copy is replaced. -/
+private def resetCopy (reason : String) : IO Bool := do
+  match ← sx s!"flared --wal-standby-reset /data/standby.conf 0 {reason} 2>&1" with
+  | .ok o =>
+    IO.println s!"  reset: {o.trim.replace "\n" " | "}"
+    return true
+  | .error e =>
+    IO.eprintln s!"# the reset command failed: {e.trim.take 400}"
+    return false
+
+/-- The follower must HOLD (the copy untouched: seed_count `seed0`, still held after a pause longer than the
+    re-seed interval), then the user's reset starts the new snapshot. `none` = done, else what is wrong. -/
+private def holdThenReset (c : Ctx) (seed0 : Nat) (reason : String) : IO (Option String) := do
+  if !(← waitForCondition "the standby holds its copy" 300 heldNow) then
+    return some s!"the follower did not hold (status {(← status).getD "none"})"
+  let held := (← statusField "hold_reason").getD "-"
+  c.event s!"HOLD_COPY: reason {held}, kind {(← statusField "hold_kind").getD "-"}, cursor {(← statusNat "cursor").getD 0}"
+  IO.sleep 15000
+  if (← seedCount) != some seed0 || !(← heldNow) then
+    return some s!"the held follower changed its copy or left the hold by itself (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
+  if (← statusField "phase") != some "hold" then
+    return some s!"the held follower's phase is not `hold`: {(← status).getD "none"}"
+  if !(← resetCopy reason) then return some "the reset command failed"
+  return none
+
 /-! ## The cluster -/
 
 private def statsOf (ip : String) : IO (Option String) := do
@@ -489,6 +523,7 @@ private def t4 : IO TestResult := do
     startStandby
     return .fail (notSetUp s!"the master still serves the follower's position {cursor0} after the writes: the archive did not roll over")
   startStandby
+  if let some why ← holdThenReset c seed0 "e2e-lsn-purged" then return .fail why
   let reseeded ← waitForCondition "the standby re-seeded after lsn_purged" 480 do
     return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
   if !reseeded then
@@ -598,6 +633,7 @@ private def t7 : IO TestResult := do
   let some res ← c.stopLoad "t7" 2 | return .fail (unobservable "the load's log could not be read")
   let acked := ackedOf res
   if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
+  if let some why ← holdThenReset c seed0 "e2e-behind-old-last" then return .fail why
   let reseeded ← waitForCondition "the standby re-seeded" 300 do
     return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
   if !reseeded then
@@ -733,12 +769,14 @@ private def t9 : IO TestResult := do
     let some (_, nip) ← master | return .fail (unobservable "no master after the retry")
     let reason := (← statsOf nip).bind (statOf · "rocksdb_source_epoch_reason")
     c.event s!"replicas following again before the retry={rejoined}; the new master's epoch reason {reason}"
-    let settled ← waitForCondition "the standby follows the new master's chain" 300 do
-      return (← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following"
+    let settled ← waitForCondition "the standby follows the new master's chain (or holds its copy)" 300 do
+      return ((← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following") || (← heldNow)
     if !settled then
       return .fail s!"the standby is not following the new master after the retry (seed_count {seed0} -> {(← seedCount)}, FAIL CLOSED {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
     if reason == some "continued" then
-      -- a continued retry: the chain continues exactly once, no re-seed
+      -- a continued retry: the chain continues exactly once, no re-seed, no hold
+      if (← heldNow) then
+        return .fail s!"the follower held its copy on a continued handover (hold_reason {(← statusField "hold_reason").getD "-"})"
       if (← seedCount) != some seed0 then
         return .fail s!"the retried (continued) handover re-seeded: seed_count {seed0} -> {(← seedCount)}"
       if (← continuesLogged) != cont0 + 1 then
@@ -752,8 +790,11 @@ private def t9 : IO TestResult := do
         c.event "the replicas had not rejoined: the retry is a handover without continuation"
       if (← continuesLogged) != cont0 then
         return .fail s!"the follower continued on a handover without continuation (epoch reason {reason})"
-      if (← seedCount).getD 0 <= seed0 then
-        return .fail s!"the follower changed chains without a continuation and without a re-seed (seed_count {seed0} -> {(← seedCount)})"
+      -- the copy is held, not replaced by itself: seed_count unchanged until the user's reset
+      if let some why ← holdThenReset c seed0 "e2e-no-continuation" then return .fail why
+      if !(← waitForCondition "the standby follows the new master after the reset" 480 do
+          return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following" && !(← heldNow)) then
+        return .fail s!"the standby did not take a new snapshot after the reset (status {(← status).getD "none"})"
     match ← verifyEqual c acked with
     | some why => return .fail why
     | none => return .pass

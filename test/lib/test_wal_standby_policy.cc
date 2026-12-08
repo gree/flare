@@ -1191,9 +1191,20 @@ namespace test_wal_standby_policy {
 		cut_assert_not_null(strstr(format_status(h, 1000).c_str(), "progress_age_seconds=100 rpo_estimate_seconds=100"));
 		cut_assert_not_null(strstr(format_status(h, 1060).c_str(), "progress_age_seconds=160 rpo_estimate_seconds=160"));
 		cut_assert_not_null(strstr(format_metrics(h, 1060).c_str(), "flare_standby_rpo_estimate_seconds{partition=\"0\"} 160\n"));
-		// confirmed earlier in this process: that time wins over the hold's start
+		// a confirmation, earlier or later than the hold's start, does not move the base of a held copy
 		h.caught_up_unix = 800;
-		cut_assert_equal_int(200, static_cast<int>(rpo_estimate_seconds(h, 1000)));
+		cut_assert_equal_int(100, static_cast<int>(rpo_estimate_seconds(h, 1000)));
+		h.caught_up_unix = 950;
+		cut_assert_equal_int(100, static_cast<int>(rpo_estimate_seconds(h, 1000)));
+		// monotone over time while held, whatever the confirmations do
+		long long last = -1;
+		for (int64_t t = 1000; t < 1100; t++) {
+			h.caught_up_unix = (t % 3 == 0) ? t : h.caught_up_unix;
+			const long long r = rpo_estimate_seconds(h, t);
+			cut_assert_operator(r, >=, last);
+			last = r;
+		}
+		h.caught_up_unix = 800;
 		// not held and never confirmed: still unknown
 		h.hold = false;
 		h.caught_up_unix = 0;

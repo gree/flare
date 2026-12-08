@@ -1451,8 +1451,10 @@ struct partition_status {
  *	difference is the supporting number. -1 = never confirmed in this process.
  */
 inline long long rpo_estimate_seconds(const partition_status& s, int64_t now_unix) {
-	// a held copy restarted: this process never confirmed it, but the copy is no newer than the moment the hold began
-	const int64_t since = s.caught_up_unix > 0 ? s.caught_up_unix : (s.hold ? s.hold_since_unix : 0);
+	// a held copy counts from the hold's start and from nothing else: that time is persisted, and a confirmation
+	// seen later in this process (against a source of another line) must not move the base, or the estimate would
+	// shrink (and differ before and after a restart). Not held: from the last confirmation.
+	const int64_t since = (s.hold && s.hold_since_unix > 0) ? s.hold_since_unix : s.caught_up_unix;
 	if (since <= 0) {
 		return -1;
 	}

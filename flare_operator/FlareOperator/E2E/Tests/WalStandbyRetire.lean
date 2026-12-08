@@ -35,7 +35,8 @@
       new master is in the map while the standby is cut off from it (its tail can never be read): write
       errors are reported, not failed (a force delete cuts the pod's connections; it is the audited
       override, not a planned switch), 0 ACKed writes missing, a baseline window, the standby HOLDS partition 0 with a reason and does not re-seed, its copy is
-      intact (same keys as before the switch, dumped), then the user's reset and equality.
+      intact (every key it had before the switch, unchanged; the writes applied before the hold may be added) and
+      unchanged while held (two dumps 30 s apart), then the user's reset and equality.
 
   The kind pods cannot be run from a build pod: the CI dispatch of this suite is the coder's.
 -/
@@ -386,12 +387,20 @@ private def r3 : IO TestResult := do
     if let some why ← noReseed b then return .fail why
     c.event s!"held with a reason: {← holdText 0}"
     if ((← statusField 0 "hold_reason").getD "-") == "-" then return .fail "the hold has no reason"
-    -- the copy is untouched while held: what it had before the switch, plus nothing
+    -- the copy is not replaced: every key it had before the switch is still there with its value (the writes it
+    -- applied from the old master before the cut and the hold are extra keys, allowed); and it is untouched while
+    -- held: a second dump 30 s later is the same copy
     let some keysHeld ← copyOf 0 | return .fail (unobservable "the held copy could not be dumped")
-    c.event s!"copy keys before the switch {keysBefore.length}, while held {keysHeld.length}"
-    let (changed, extra) := diffCopies keysBefore keysHeld
-    if extra != 0 || changed != 0 || keysHeld.length < keysBefore.length then
-      return .fail s!"the held copy is not what the standby had (changed {changed}, extra {extra}, keys {keysBefore.length} -> {keysHeld.length}): the standby applied or replaced something while held"
+    c.event s!"copy keys before the switch {keysBefore.length}, at the hold {keysHeld.length}"
+    let (changed, _) := diffCopies keysBefore keysHeld
+    if changed != 0 || keysHeld.length < keysBefore.length then
+      return .fail s!"the held copy lost or changed what the standby had before the switch (changed or missing {changed}, keys {keysBefore.length} -> {keysHeld.length}): it was replaced"
+    IO.sleep 30000
+    let some keysLater ← copyOf 0 | return .fail (unobservable "the held copy could not be dumped again")
+    let (changed2, extra2) := diffCopies keysHeld keysLater
+    c.event s!"the held copy 30 s later: keys {keysLater.length}, changed {changed2}, extra {extra2}"
+    if changed2 != 0 || extra2 != 0 || keysLater.length != keysHeld.length then
+      return .fail s!"the standby changed its copy while held (changed {changed2}, extra {extra2}, keys {keysHeld.length} -> {keysLater.length})"
     if let some why ← settle c then return .fail why
     verifyEqual c (ackedOf o.res) >>= fun | some why => return .fail why | none => return .pass
 

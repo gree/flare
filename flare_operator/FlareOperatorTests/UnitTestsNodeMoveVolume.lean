@@ -501,13 +501,22 @@ def results : List (String × Bool) := Id.run do
               !(podJ ("{\"containers\":[" ++ ct "1" "1Gi" ++ "],\"initContainers\":[{\"restartPolicy\":\"Never\"}]}")).reqUnknown.isEmpty
               && !(podJ ("{\"resources\":{\"requests\":{\"cpu\":\"1\"}},\"containers\":[" ++ ct "1" "1Gi" ++ "]}")).reqUnknown.isEmpty)]
   -- the plan and the nodes with unknown requests
+  let nodeJa := fun (alloc : String) =>
+    NodeFact.ofJson ((Lean.Json.parse ("{\"metadata\":{\"name\":\"w9\"},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}],\"allocatable\":{" ++ alloc ++ "}}}")).toOption.getD Lean.Json.null)
   let nodeJ := fun (cpu mem : String) =>
-    NodeFact.ofJson ((Lean.Json.parse ("{\"metadata\":{\"name\":\"w9\"},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}],\"allocatable\":{\"cpu\":\"" ++ cpu ++ "\",\"memory\":\"" ++ mem ++ "\"}}}")).toOption.getD Lean.Json.null)
+    nodeJa ("\"cpu\":\"" ++ cpu ++ "\",\"memory\":\"" ++ mem ++ "\",\"pods\":\"110\"")
   r := r ++ [("nodes: allocatable in any valid form is read; an invalid one is unknown and the node is rejected",
               let n := nodeJ "4" "16e9"
               let bad := nodeJ "4" "lots"
               n.allocUnknown.isEmpty && n.cpuM == 4000 && n.memB == 16000000000
               && !bad.allocUnknown.isEmpty && (nodeReject [bad] ({ name := "x" } : PodFact) [] bad).isSome)]
+  r := r ++ [("nodes: a missing, null or invalid pods allocatable is unknown (maxPods is a kubelet setting, no default) and the node is rejected",
+              let cm := "\"cpu\":\"4\",\"memory\":\"16Gi\""
+              let ok := nodeJa (cm ++ ",\"pods\":\"30\"")
+              let unk := [nodeJa cm, nodeJa (cm ++ ",\"pods\":null"), nodeJa (cm ++ ",\"pods\":\"many\""),
+                          nodeJa (cm ++ ",\"pods\":\"-1\""), nodeJa (cm ++ ",\"pods\":30")]
+              ok.allocUnknown.isEmpty && ok.pods == 30
+              && unk.all fun n => !n.allocUnknown.isEmpty && (nodeReject [n] ({ name := "x" } : PodFact) [] n).isSome)]
   let nodeA : NodeFact := { name := "n1", cpuM := 4000, memB := 8 * GiB }
   let podA : PodFact := { name := "x", «namespace» := "ns", cpuM := 1000, memB := GiB }
   let hog := podJ ("{\"nodeName\":\"n1\",\"containers\":[" ++ ct "1" "9Gx" ++ "]}")

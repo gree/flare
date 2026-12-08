@@ -1152,14 +1152,15 @@ def NodeFact.ofJson (j : Json) : NodeFact :=
   let cpu := parseQty (jstr j ["status", "allocatable", "cpu"]) 1000
   let mem := parseQty (jstr j ["status", "allocatable", "memory"]) 1
   let podsJ := jat j ["status", "allocatable", "pods"]
-  let pods := match podsJ with | Json.str x => digitsNat? x | Json.null => some 110 | _ => none
+  -- maxPods is a kubelet setting: a missing or unreadable pod count is unknown, never a default
+  let pods := match podsJ with | Json.str x => digitsNat? x | _ => none
   { name := jstr j ["metadata", "name"],
     ready := (jlist (jat j ["status", "conditions"])).any fun c => jstr c ["type"] == "Ready" && jstr c ["status"] == "True",
     unschedulable := jat j ["spec", "unschedulable"] == Json.bool true,
     taints := (jlist (jat j ["spec", "taints"])).map fun t =>
       { key := jstr t ["key"], value := jstr t ["value"], effect := jstr t ["effect"] },
     labels := jpairs (jat j ["metadata", "labels"]),
-    cpuM := cpu.getD 0, memB := mem.getD 0, pods := pods.getD 110,
+    cpuM := cpu.getD 0, memB := mem.getD 0, pods := pods.getD 0,
     allocUnknown := if cpu.isNone then "cpu allocatable" else if mem.isNone then "memory allocatable"
       else if pods.isNone then "pods allocatable" else "" }
 

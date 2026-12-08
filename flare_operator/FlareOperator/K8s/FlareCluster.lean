@@ -224,7 +224,46 @@ structure RocksdbConfigSpec where
       flared: `client-idle-timeout` (dynamic, SIGHUP; removing it goes back to
       net_read_timeout). -/
   clientIdleTimeoutSeconds : Option Nat := none
+  /-- External WAL-standby followers (`spec.externalFollower`, docs/
+      WAL_STANDBY_FOLLOW.md): standbys OUTSIDE the node map that pull a
+      master's WAL and snapshot. Carried here because the operator writes the
+      whole `extra.conf` from this one structure. All dynamic (SIGHUP); a
+      reload only updates keys PRESENT in the file, so to stop serving a
+      standby set `peers: []` (renders `external-follower-peers = `), do not
+      remove the block. flared: `external-follower-peers` (IPv4 addresses, no
+      port, joined with `,`), `external-follower-max-followers`,
+      `external-follower-snapshot-bwlimit` (KB/s),
+      `external-follower-wal-max-batches`, `external-follower-wal-max-bytes`,
+      `external-follower-snapshot-max-concurrent`. -/
+  externalFollowerPeers : Option (List String) := none
+  externalFollowerMaxFollowers : Option Nat := none
+  externalFollowerSnapshotBwlimitKbps : Option Nat := none
+  externalFollowerWalMaxBatches : Option Nat := none
+  externalFollowerWalMaxBytes : Option Nat := none
+  externalFollowerSnapshotMaxConcurrent : Option Nat := none
   deriving Repr, BEq
+
+/-- `a.b.c.d`, each part 1-3 decimal digits and at most 255 (IPv4 only, no
+    port, no CIDR, no host name — flared matches the peer's address text). -/
+def isIPv4 (s : String) : Bool :=
+  match s.splitOn "." with
+  | [a, b, c, d] => [a, b, c, d].all fun p =>
+      !p.isEmpty && p.length ≤ 3 && p.all Char.isDigit && (p.toNat?.getD 256) ≤ 255
+  | _ => false
+
+/-- flared keeps the limits in an `int`: a larger value would wrap negative. -/
+def externalFollowerIntMax : Nat := 2147483647
+
+/-- What the CRD schema also enforces, for a spec that did not go through it
+    (a stale CRD): every peer an IPv4 address, no duplicates, every number
+    within flared's `int`. -/
+def RocksdbConfigSpec.externalFollowerValid (r : RocksdbConfigSpec) : Bool :=
+  let peersOk := match r.externalFollowerPeers with
+    | some ps => ps.all isIPv4 && ps.eraseDups.length == ps.length
+    | none => true
+  let inRange := fun (o : Option Nat) => o.all (· ≤ externalFollowerIntMax)
+  peersOk && inRange r.externalFollowerMaxFollowers && inRange r.externalFollowerSnapshotBwlimitKbps &&
+    inRange r.externalFollowerSnapshotMaxConcurrent
 
 /-- True when at least one rocksdb field has been set by the user. -/
 def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
@@ -237,7 +276,10 @@ def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
   r.flushAllEnabled.isSome || r.backupKeep.isSome || r.readUnavailableError.isSome ||
   r.replIdentityForward.isSome || r.replFollowEnabled.isSome || r.replFollowPollIntervalUsec.isSome ||
   r.maxTotalThreadQueue.isSome || r.noreplyWindowLimit.isSome || r.rebuildReserveBytes.isSome ||
-  r.clientIdleTimeoutSeconds.isSome
+  r.clientIdleTimeoutSeconds.isSome ||
+  r.externalFollowerPeers.isSome || r.externalFollowerMaxFollowers.isSome ||
+  r.externalFollowerSnapshotBwlimitKbps.isSome || r.externalFollowerWalMaxBatches.isSome ||
+  r.externalFollowerWalMaxBytes.isSome || r.externalFollowerSnapshotMaxConcurrent.isSome
 
 /-- A field's rendered value. `noinline`: inlined, each `Option.map` became a
     two-way match with the rest of the `entries` list copied into both
@@ -245,6 +287,9 @@ def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
     22 minutes, 26 hours). -/
 @[simp, noinline] def RocksdbConfigSpec.natValue (v : Option Nat) : Option String :=
   v.map toString
+
+@[simp, noinline] def RocksdbConfigSpec.peersValue (v : Option (List String)) : Option String :=
+  v.map (String.intercalate ",")
 
 @[simp, noinline] def RocksdbConfigSpec.boolValue (v : Option Bool) : Option String :=
   v.map fun b => if b then "true" else "false"
@@ -281,7 +326,13 @@ def RocksdbConfigSpec.entries (r : RocksdbConfigSpec) : List (String × Option S
     ("repl-follow-poll-interval-usec", natValue r.replFollowPollIntervalUsec),
     ("max-total-thread-queue", natValue r.maxTotalThreadQueue),
     ("noreply-window-limit", natValue r.noreplyWindowLimit),
-    ("client-idle-timeout", natValue r.clientIdleTimeoutSeconds) ]
+    ("client-idle-timeout", natValue r.clientIdleTimeoutSeconds),
+    ("external-follower-peers", peersValue r.externalFollowerPeers),
+    ("external-follower-max-followers", natValue r.externalFollowerMaxFollowers),
+    ("external-follower-snapshot-bwlimit", natValue r.externalFollowerSnapshotBwlimitKbps),
+    ("external-follower-wal-max-batches", natValue r.externalFollowerWalMaxBatches),
+    ("external-follower-wal-max-bytes", natValue r.externalFollowerWalMaxBytes),
+    ("external-follower-snapshot-max-concurrent", natValue r.externalFollowerSnapshotMaxConcurrent) ]
 
 /-- The flared keys, in line order. -/
 def RocksdbConfigSpec.keys : List String :=

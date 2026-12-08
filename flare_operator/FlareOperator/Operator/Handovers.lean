@@ -232,10 +232,13 @@ def discardHistory (ns hid : String) (keys : List String) : IO Unit := do
     here changes any active state, and no orphan_purge is ever sent. -/
 def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Entry)
     (pods : List Bridge.PodInfo) (repairDests : List String) (now deadlineMono : Nat)
-    (lease : IO Bool) (leaseName identity : String) : IO (Option Handover.Entry) := do
+    (lease : IO Bool) (leaseName identity : String) (recorded : IO Bool) : IO (Option Handover.Entry) := do
   let hid := HistoryContinuation.handoverId e.partition e.attempt e.demotedMs
   let tag := s!"HISTORY CONTINUATION p{e.partition} {hid}"
   let fallback : String → List String → IO (Option Handover.Entry) := fun why discard => do
+    -- the status write of the `preparing` phase runs beside the reads above;
+    -- nothing is sent (not even a discard) before it is confirmed
+    if !(← recorded) then return none
     discardHistory ns hid discard
     IO.eprintln s!"[flare-operator] {tag}: {why}; no continuation, the replicas rebuild as before"
     pure (some (Handover.afterPrepare e now "" 0 "" "" []))
@@ -308,6 +311,11 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     IO.eprintln s!"[flare-operator] {tag}: {k} is not continued ({why}); it rebuilds"
   if !(HandoverDrive.safeArg hid && HandoverDrive.safeArg e.successor) then
     return (← fallback "an identifier is not safe to send" [])
+  -- record before act: the first command that changes anything (the
+  -- successor's promote_prepare) goes out only after the `preparing` status
+  -- write is confirmed; a refused write sends nothing (the caller keeps the
+  -- entry as it was)
+  if !(← recorded) then return none
   if !(← lease) then
     IO.eprintln s!"[flare-operator] {tag}: the lease was not confirmed; nothing is prepared this tick"
     return none
@@ -336,10 +344,14 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     | fallback s!"the successor refused promote_prepare ({(HandoverDrive.historyResult pr).getD "no result"})" [e.successor]
   -- the old master must not have moved since the fence (a prepare that
   -- carried evidence is thrown away; the replicas rebuild as before)
-  if fence.isSome then
-    let oAfter2 ← stepTimed tag "read: old master (after the successor's prepare)" (podCmdOf e.oldMaster ns "stats")
-    if HandoverDrive.fenceStable fence (fenceOf oAfter2) == none then
-      return (← fallback "the old master moved after the successor's prepare (L, boot or identity changed)" [e.successor])
+  -- (the reading is taken beside the replicas' prepare requests below: a
+  -- replica's prepare only records a pending history on that replica, which
+  -- a discard removes, and does not depend on the fence reading; when the
+  -- old master did move, every replica asked is discarded with the successor)
+  let oAfter2Task ← if fence.isSome then
+      some <$> IO.asTask (prio := .dedicated)
+        (stepTimed tag "read: old master (after the successor's prepare)" (podCmdOf e.oldMaster ns "stats"))
+    else pure none
   -- the eligible replicas' prepare requests go out at once (each is its own
   -- pod; a failed one is discarded on that pod only, as before)
   let sent ← stepTimed tag s!"prepare on {ok.length} replica(s)" do
@@ -363,6 +375,10 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
       | _, _, _ =>
         IO.eprintln s!"[flare-operator] {tag}: {k} is not prepared (binding, epoch or incarnation unreadable); it rebuilds"
         pure none
+  if let some t := oAfter2Task then
+    let oAfter2 ← IO.ofExcept (← IO.wait t)
+    if HandoverDrive.fenceStable fence (fenceOf oAfter2) == none then
+      return (← fallback "the old master moved after the successor's prepare (L, boot or identity changed)" (e.successor :: ok))
   let prepared : List (String × String) := sent.filterMap id
   if prepared.isEmpty then
     return (← fallback "no replica could be prepared" [e.successor])
@@ -810,11 +826,23 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- history continuation: .prepare — the phase is written first (CAS),
       -- then the reads and sends; nothing active changes
       if act == .prepare then
-        if !(← durable e1) then
+        -- the `preparing` status write and the prepare's reads (stats of the
+        -- old master and of every replica: they send nothing and change
+        -- nothing) run side by side; every command waits for the write
+        -- (continuationPrepare awaits `recorded` before its first send)
+        let recTask ← IO.asTask (prio := .dedicated) (durable e1)
+        let recorded : IO Bool := do
+          match ← IO.wait recTask with
+          | .ok b => pure b
+          | .error err =>
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the preparing status write raised ({err}); nothing is prepared this tick"
+            pure false
+        let prepared ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew leaseName identity recorded
+        if !(← recorded) then
           e1 := e
           act := .none
         else
-          match ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew leaseName identity with
+          match prepared with
           | some e' =>
             e1 := e'
             -- prepared: V2 is committed and sent to the prepared replicas
@@ -835,11 +863,26 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- (CAS) before it is sent to the replicas not yet confirmed committed
       if act == .sendTargeted then
         let hid := e1.hid
+        -- the status write of the entry as it stands (committingReplicas, V2
+        -- not yet committed) runs beside the replicas' binding reading (a
+        -- read; it changes nothing). The V2 commit below waits for the write,
+        -- and the V2 send for the reading's verdict (a replica that changed
+        -- is dropped by a later write, as before).
+        let w1 : Option (Handover.Entry × Task (Except IO.Error Bool)) ←
+          if e1.v2.isNone then do pure (some (e1, ← IO.asTask (prio := .dedicated) (durable e1))) else pure none
+        let awaitW : Task (Except IO.Error Bool) → IO Bool := fun t => do
+          match ← IO.wait t with
+          | .ok b => pure b
+          | .error err =>
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: a status write raised ({err})"
+            pure false
         let nowB : List (String × Option String) ← stepTimed s!"HANDOVER p{e.partition}" "read: prepared replicas' binding" do
           parMap e1.prepared fun (k, _) => do pure (k, contBinding pods k (← podCmdOf k ns "stats"))
         let (eDrop, dropped) := HandoverDrive.dropChanged e1 nowB
         let mut proceed := true
         if !dropped.isEmpty then
+          if let some (_, t) := w1 then
+            let _ ← awaitW t
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: prepared replica(s) {dropped.map (·.1)} changed pod, process or copy (or are unreadable) since the prepare: dropped from the continuation (they rebuild)"
           if (← durable eDrop) then
             e1 := eDrop
@@ -857,7 +900,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if proceed then
           let mut justCommitted := false
           if e1.v2.isNone then
-            if !(← durable e1) then
+            let recorded ← match w1 with
+              | some (snap, t) => if e1 == snap then awaitW t else do
+                  let _ ← awaitW t
+                  durable e1
+              | none => durable e1
+            if !recorded then
               e1 := e
               act := .none
               proceed := false
@@ -886,6 +934,13 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                   act := .finish
                 proceed := false
           let mut targets := (e1.prepared.map (·.1)).filter fun k => !e1.committed.contains k
+          -- the status write that records V2 before it is sent runs beside the
+          -- arm requests (the arm only makes a replica able to commit exactly
+          -- this V2; the map itself goes out after BOTH are done)
+          let w2 : Option (Handover.Entry × Task (Except IO.Error Bool)) ←
+            if proceed && !targets.isEmpty && e1.v2.isSome && contOn && (justCommitted || now >= lastTargeted + 1000) then
+              do pure (some (e1, ← IO.asTask (prio := .dedicated) (durable e1)))
+            else pure none
           if proceed then
             -- addendum 11: each prepared replica not yet committed is armed
             -- for this exact V2 (idempotent) BEFORE the map goes to it; one
@@ -914,6 +969,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                     | none => pure ()
                 if !failed.isEmpty then
                   let eArm := HandoverDrive.dropPrepared e1 failed
+                  if let some (_, t) := w2 then
+                    let _ ← awaitW t
                   if (← durable eArm) then
                     e1 := eArm
                     discardHistory ns hid failed
@@ -927,7 +984,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           let mut advance := false
           if proceed then
             if !targets.isEmpty && e1.v2.isSome && (justCommitted || now >= lastTargeted + 1000) then
-              if (← durable e1) then
+              let recordedV2 ← match w2 with
+                | some (snap, t) => if e1 == snap then awaitW t else do
+                    let _ ← awaitW t
+                    durable e1
+                | none => durable e1
+              if recordedV2 then
                 lastTargeted := now
                 let okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo "handover (prepared replicas)" targets
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 sent to the prepared replicas {targets}: reply-confirmed={okSend}"
@@ -950,6 +1012,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               else
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 is recorded; it is sent to the prepared replicas once the status write succeeds"
             act := if advance then .send else .none
+          -- no write of this tick is left in flight
+          if let some (_, t) := w2 then
+            let _ ← awaitW t
       -- (the write is its own statement: an action inside the condition of an
       -- `if` is run before the condition, so it was made in every tick)
       if HandoverDrive.recordBeforeCommit act e1 then

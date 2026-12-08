@@ -2725,6 +2725,14 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let cur ← stateRef.get
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
+  -- a commit that promotes reads the history record (a kubectl read): it is
+  -- started now, beside the candidates' own readings below, and used where
+  -- the record is needed (the intent is still written against the version
+  -- this read saw, so a record that changed meanwhile refuses the write)
+  let crNameP ← historyCrRef.get
+  let nPartsP := ((cur.nodeMap ++ ucs.nodeMap).foldl (fun a kv => max a (kv.2.partition + 1)) (0 : Int)).toNat
+  let storeTask ← if promoted.isEmpty || crNameP.isEmpty then pure none
+    else some <$> IO.asTask (prio := .dedicated) (timedHistory "commit: loadHistory" (loadHistory crNameP ns nPartsP))
   if !promoted.isEmpty then
     let r3w ← r3WithheldRef.get
     let blocked := promoted.filter r3w.contains
@@ -2791,12 +2799,17 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
           | none =>
             IO.eprintln s!"[flare-operator] promotion of {k}: the first master of partition {part}, which no copy has held (its own copy read: binding {st.partitionBinding.getD "-"}, restored {st.restoredUnverified.getD 0})"
       else if !riskPass then
-        let podNow ← podIdentityNow (extractPodName k) ns
-        let ready := match ← kubectl ["get", "pod", extractPodName k, "-n", ns, "-o",
-            "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"] with
+        -- the three readings of the candidate do not depend on each other:
+        -- they are taken together (each is a kubectl call), not one after the other
+        let podT ← IO.asTask (prio := .dedicated) (podIdentityNow (extractPodName k) ns)
+        let readyT ← IO.asTask (prio := .dedicated) (kubectl ["get", "pod", extractPodName k, "-n", ns, "-o",
+            "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"])
+        let statsT ← IO.asTask (prio := .dedicated) (Bridge.queryPodStats (extractPodName k) ns "stats")
+        let podNow ← IO.ofExcept (← IO.wait podT)
+        let ready := match ← IO.ofExcept (← IO.wait readyT) with
           | .ok o => o.trim == "True"
           | .error _ => false
-        let replyNow ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
+        let replyNow ← match ← IO.ofExcept (← IO.wait statsT) with
           | .ok out => pure (some out)
           | .error _ => pure none
         let n? := cur.lookupNode k
@@ -2917,7 +2930,9 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let fresh := (← IO.monoMsNow) - (← historyLoadedAtRef.get) < 5000 && (← historyLoadedAtRef.get) != 0
   let store ← if crName.isEmpty then pure none
     else if !promotes && fresh then historyStoreRef.get
-    else timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
+    else match storeTask with
+      | some t => IO.ofExcept (← IO.wait t)
+      | none => timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
   let gated ← do
     let mut nodeMap := gated.state.nodeMap
     for (k, a) in gated.state.nodeMap do

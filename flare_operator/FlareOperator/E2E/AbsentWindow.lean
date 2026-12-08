@@ -6,6 +6,12 @@
     "HANDOVER p<p> master-absent window opens: V1 publish begins (since start N ms)"
     "HANDOVER p<p> master-absent window closes: V2 published and confirmed (since start N ms; ...)"
     "HANDOVER p<p> master-absent window closes: rollback published and confirmed (since start N ms; ...)"
+    "HANDOVER p<p> master-absent window closes: rollback published and confirmed (resumed: ...)"
+  The last one is logged by the pass that resumed the handover from its
+  ledger after the one that published V1' was interrupted (lease lost, API
+  failure): once per window (the ledger keeps whether it was logged). It has
+  no `since start` (another process's clock): the window counts as closed,
+  its length is not measured.
   A V2 publication that was not confirmed in its own tick has no V2 close
   line: the window then closes at the handover's `promoting -> done` line.
   Every open is paired with the next close of the same partition; a phase
@@ -21,6 +27,10 @@ open FlareOperator.E2E.Helpers
 /-- How a window ended. -/
 inductive CloseKind where
   | v2 | rollback | done
+  /-- a rollback window closed by a pass that did not open it (the lease or
+      the API was lost after V1' was published): the close line has no
+      duration, the open line is in the log of the earlier pass -/
+  | rollbackResumed
   deriving BEq, Repr
 
 structure Window where
@@ -64,6 +74,13 @@ def scan (log : String) : Scan := Id.run do
   let mut r : Scan := {}
   for l in log.splitOn "\n" do
     match partOf l, sinceOf l with
+    | some p, none =>
+      if containsSubstr l "master-absent window closes: rollback published and confirmed (resumed" then
+        match starts.lookup p with
+        | some _ =>
+          r := { r with windows := r.windows ++ [{ partition := p, ms := 0, kind := .rollbackResumed }] }
+          starts := starts.filter (·.1 != p)
+        | none => r := { r with strayCloses := r.strayCloses + 1 }
     | some p, some t =>
       if containsSubstr l "master-absent window opens: V1 publish begins" then
         -- an open while one is still open: the earlier one never closed
@@ -88,15 +105,17 @@ def scan (log : String) : Scan := Id.run do
 
 /-- Every window as a report line part. -/
 def Scan.describe (s : Scan) : String :=
-  let kind := fun (k : CloseKind) => match k with | .v2 => "V2" | .rollback => "rollback" | .done => "done"
+  let kind := fun (k : CloseKind) => match k with
+    | .v2 => "V2" | .rollback => "rollback" | .done => "done" | .rollbackResumed => "rollback, resumed: length not measured"
   let ws := s.windows.map fun w => s!"p{w.partition} {w.ms} ms ({kind w.kind})"
   let us := s.unclosed.map fun (p, t) => s!"p{p} UNCLOSED (opened at {t} ms)"
   s!"{ws ++ us}"
 
 /-- Why a log's windows fail, if they do. `pairing`: unclosed windows and
     unequal numbers of opens and closes; `bound`: a window above `boundMs`;
-    `required`: no window at all. -/
-def violation (s : Scan) (boundMs : Nat) (required pairing bound : Bool) : Option String :=
+    `required`: no window at all; `hardMs`: the writers' wait W, every window
+    must stay below it (also where `bound`, the W/2 margin, is off). -/
+def violation (s : Scan) (boundMs : Nat) (required pairing bound : Bool) (hardMs : Option Nat := none) : Option String :=
   if required && s.windows.isEmpty && s.unclosed.isEmpty then
     some "unmeasured: a planned switch that does an ordered handover must report its window"
   else if pairing && !s.unclosed.isEmpty then
@@ -105,6 +124,10 @@ def violation (s : Scan) (boundMs : Nat) (required pairing bound : Bool) : Optio
     some s!"{s.opened} window(s) opened, {s.windows.length} closed, {s.strayCloses} close line(s) without an open"
   else if bound && s.windows.any (·.ms > boundMs) then
     some s!"a window exceeds {boundMs} ms: {s.describe}"
+  -- the writers' wait W: no window, the abort/retry (rollback) ones included,
+  -- may reach it (the W/2 margin above is for the ordinary path only)
+  else if hardMs.any (fun w => s.windows.any (·.ms >= w)) then
+    some s!"a window reaches W = {hardMs.getD 0} ms (the writers' wait): {s.describe}"
   else none
 
 end FlareOperator.E2E.AbsentWindow

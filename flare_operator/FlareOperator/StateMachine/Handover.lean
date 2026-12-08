@@ -163,6 +163,11 @@ structure Entry where
       also requires that epoch (an arm refusal promotes it the ordinary
       way, with a new epoch) -/
   successorArmed : Bool := false
+  /-- the master-absent window of the ROLLBACK map (V1') was closed in the
+      operator's log (every pod confirmed V1'). Kept in the ledger, with
+      vBack, so that a window left open by a lost lease or a failed API call
+      is closed by whoever resumes the handover, once (see `rbCloseDue`) -/
+  rbWindowClosed : Bool := false
   deriving Repr, Inhabited, BEq
 
 structure Ledger where
@@ -614,6 +619,18 @@ def frozenKeys (l : Ledger) (slavesOf : Nat → List String) : List String :=
     (fun acc e => acc ++ (e.successor :: (if e.fencedOut.isEmpty then [] else [e.fencedOut])) ++ slavesOf e.partition) []
     |>.eraseDups
 
+/-- The rollback map V1' was published (vBack recorded) and its window's close
+    line is not logged yet. Derived from the ledger entry alone: the open
+    state survives a leader loss, an API failure or a restart (reconstructed
+    from vBack + the persisted flag, no process-local list). Whether every pod
+    confirmed V1' is the caller's check (the `.finish` action, or the publish). -/
+def rbCloseDue (e : Entry) : Bool :=
+  (e.phase == .rollingBack || e.phase == .aborted) && e.vBack.isSome && !e.rbWindowClosed
+
+/-- The close line of the entry's rollback window is (about to be) logged:
+    record it so it is not logged again. -/
+def markRbClosed (e : Entry) : Entry := { e with rbWindowClosed := true }
+
 /-- An aborted handover that rolled back (or never sent a map) and may be
     tried again for the same old master pod. -/
 def retryable (cfg : Config) (e : Entry) : Bool :=
@@ -718,6 +735,7 @@ def Entry.toJson (e : Entry) : Json :=
     ++ (if e.fencedOut.isEmpty then [] else [("fencedOut", Json.str e.fencedOut)])
     ++ (if e.fencedBy.isEmpty then [] else [("fencedBy", Json.str e.fencedBy)])
     ++ (if e.successorArmed then [("successorArmed", Json.bool true)] else [])
+    ++ (if e.rbWindowClosed then [("rbWindowClosed", Json.bool true)] else [])
 
 open Lean in
 def Entry.fromJson? (j : Json) : Option Entry := do
@@ -755,7 +773,8 @@ def Entry.fromJson? (j : Json) : Option Entry := do
          successorStopped := (j.getObjValAs? String "successorStopped").toOption.getD "",
          fencedOut := (j.getObjValAs? String "fencedOut").toOption.getD "",
          fencedBy := (j.getObjValAs? String "fencedBy").toOption.getD "",
-         successorArmed := (j.getObjValAs? Bool "successorArmed").toOption.getD false }
+         successorArmed := (j.getObjValAs? Bool "successorArmed").toOption.getD false,
+         rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false }
 
 open Lean in
 def Ledger.toJson (l : Ledger) : Json :=

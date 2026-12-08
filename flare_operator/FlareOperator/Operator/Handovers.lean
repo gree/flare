@@ -177,6 +177,8 @@ def contReading (pods : List Bridge.PodInfo) (k ns : String) : IO HandoverDrive.
          masterId := out.bind (statStr · "rocksdb_master_id"),
          version := out.bind (statNat · "node_map_version") }
 
+/-- close lines of the rollback windows whose ledger record is not persisted yet -/
+initialize pendingCloseRef : IO.Ref (List String) ← IO.mkRef []
 /-- WAL pins of finished continuations still to release (memory only: the
     pin's own deadline and the free-space floor release it after a restart). -/
 initialize releaseDueRef : IO.Ref (List HandoverDrive.ReleaseDue) ← IO.mkRef []
@@ -491,9 +493,15 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   let mut out : Handover.Ledger := {}
   let mut first := true
   let mut routed := false
-  -- partitions (with start) whose ROLLBACK map (V1') was committed and whose
-  -- window-close line is not logged yet: it is logged when every pod confirmed it
+  -- partitions (with start) whose ROLLBACK map (V1') this process published:
+  -- only the time of the close line comes from it. WHETHER the window is still
+  -- open is the ledger's (vBack + rbWindowClosed: Handover.rbCloseDue), so a
+  -- lost lease / failed API call / restart does not lose it; a close of a
+  -- window this process did not open is logged as "resumed" (no duration).
   let mut rbOpen : List (Nat × Nat) := []
+  -- close lines of this tick: logged only once the ledger that records them
+  -- is persisted (pendingCloseRef carries them over a failed save)
+  let mut closeLines : List String := []
   let mut renewedMs ← IO.monoMsNow
   let mut lastTargeted : Nat := 0
   if !(← releaseDueRef.get).isEmpty then runWalPinReleases ns
@@ -1026,13 +1034,19 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if e2.phase != loggedPhase then
         let nowMs ← IO.monoMsNow
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {loggedPhase} -> {e2.phase} after {nowMs - loggedPhaseMs} ms (since start {nowMs - e.startedMs} ms)"
+      -- a rollback map not confirmed in its own tick is confirmed now (every
+      -- pod applied it): its window closes, once (the ledger flag)
+      let rbClose := act == .finish && Handover.rbCloseDue e
+      let e2 ← if rbClose then do
+          let t ← IO.monoMsNow
+          let line := match rbOpen.lookup e.partition with
+            | some st0 => s!"[flare-operator] HANDOVER p{e.partition} master-absent window closes: rollback published and confirmed (since start {t - st0} ms; confirmed after the publish tick)"
+            | none => s!"[flare-operator] HANDOVER p{e.partition} master-absent window closes: rollback published and confirmed (resumed: the window was opened by an earlier pass of another process or leader term; its duration is not measured here)"
+          closeLines := closeLines ++ [line]
+          rbOpen := rbOpen.filter (·.1 != e.partition)
+          pure (Handover.markRbClosed e2)
+        else pure e2
       if act == .finish then
-        -- a rollback map not confirmed in its own tick is confirmed now (every pod applied it)
-        if (e.phase == .rollingBack || e.phase == .aborted) && e.vBack.isSome then
-          if let some st0 := rbOpen.lookup e.partition then
-            let t ← IO.monoMsNow
-            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} master-absent window closes: rollback published and confirmed (since start {t - st0} ms; confirmed after the publish tick)"
-            rbOpen := rbOpen.filter (·.1 != e.partition)
         if e2.phase == .done then
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} done in {now - e.startedMs} ms: {e.successor} is the master; {e.oldMaster} is a proxy"
           -- the new master still holds the WAL pin: released once the
@@ -1062,20 +1076,32 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- the node guard reads the ledger between ticks (a promote map committed
     -- here shows the old master as a proxy before the handover is done)
     handoverRef.set out
+    -- the ledger is saved; the close lines it records are logged after the
+    -- save only (a failed save keeps them for the next successful one; if the
+    -- process is gone by then, the persisted ledger still says "open" and the
+    -- resuming process logs the close — once either way)
+    let persist : Handover.Ledger → IO Bool := fun l => do
+      -- a ledger with a continuation entry is saved by the guarded CAS
+      let saved ← match l.entries.find? (HandoverDrive.guarded contOn) with
+        | some gx => do
+          let ok ← casSave l gx
+          pure (if ok then (Except.ok () : Except String Unit) else .error "the guarded status write did not complete")
+        | none => Bridge.writeHandovers crName ns l
+      match saved with
+      | .ok _ =>
+        handoverDirtyRef.set false
+        let pend ← pendingCloseRef.modifyGet fun p => (p, [])
+        for ln in pend do IO.eprintln ln
+        pure true
+      | .error e =>
+        handoverDirtyRef.set true
+        IO.eprintln s!"[flare-operator] WARNING: could not persist the handover ledger ({e}); will retry: {l.summary}"
+        pure false
+    pendingCloseRef.modify (· ++ closeLines)
     -- the versions just sent and the other phase changes (the phase that
     -- asked for each map was saved before it was committed)
     if out != before || (← handoverDirtyRef.get) then
-      -- a ledger with a continuation entry is saved by the guarded CAS
-      let saved ← match out.entries.find? (HandoverDrive.guarded contOn) with
-        | some gx => do
-          let ok ← casSave out gx
-          pure (if ok then (Except.ok () : Except String Unit) else .error "the guarded status write did not complete")
-        | none => Bridge.writeHandovers crName ns out
-      match saved with
-      | .ok _ => handoverDirtyRef.set false
-      | .error e =>
-        handoverDirtyRef.set true
-        IO.eprintln s!"[flare-operator] WARNING: could not persist the handover ledger ({e}); will retry: {out.summary}"
+      let _ ← persist out
     if sent then
       -- the master-absent window (E2E NodeOpsSwitch reads these lines: E2E/AbsentWindow.lean):
       -- it opens when the demote map V1 starts to be published (it can first
@@ -1090,10 +1116,31 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       for (p, st0) in v2Sent do
         if confirmed then
           IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
-      for (p, st0) in vbSent do
-        if confirmed then
-          IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
-          rbOpen := rbOpen.filter (·.1 != p)
+      -- TEST SEAM (FLARE_TEST_HANDOVER_RB_EXIT_FILE, unset in production):
+      -- while the named file exists, the pass ends right after the rollback
+      -- map V1' was published, as a lost lease or a failed API call would
+      -- (the file is removed: once). The window's close is then the
+      -- ledger's, logged by the pass that resumes (node-ops-switch-rollbackloss)
+      if !vbSent.isEmpty then
+        if let some f ← IO.getEnv "FLARE_TEST_HANDOVER_RB_EXIT_FILE" then
+          if ← System.FilePath.pathExists f then
+            IO.FS.removeFile f
+            IO.eprintln s!"[flare-operator] HANDOVER: TEST SEAM: pass ended after the rollback map was published (FLARE_TEST_HANDOVER_RB_EXIT_FILE); the window's close is left to the next pass"
+            handoverRef.set out
+            return Handover.blockedKeys out ++ Handover.drainHeldKeys out cfg ++ (← frozen out)
+      if confirmed && !vbSent.isEmpty then
+        -- the rollback map was confirmed in its own tick: close the window,
+        -- recorded in the ledger first (the line follows the save)
+        let ps := vbSent.filter fun (p, _) => out.entries.any fun x => x.partition == p && Handover.rbCloseDue x
+        if !ps.isEmpty then
+          out := { entries := out.entries.map fun x =>
+            if ps.any (·.1 == x.partition) && Handover.rbCloseDue x then Handover.markRbClosed x else x }
+          led := out
+          handoverRef.set out
+          pendingCloseRef.modify (· ++ ps.map fun (p, st0) =>
+            s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)")
+          for (p, _) in ps do rbOpen := rbOpen.filter (·.1 != p)
+          let _ ← persist out
       -- a promotion published: the partition Service goes to the new master
       -- now, not a pass later (local kind 2026-10-28: per-request clients got
       -- ECONNREFUSED for ~1.3 s after the old master's preStop ended)

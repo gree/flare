@@ -3,10 +3,12 @@
   master-absent windows (E2E/AbsentWindow.lean). Called from UnitTests.run.
 -/
 import FlareOperator.E2E.AbsentWindow
+import FlareOperator.StateMachine.Handover
 
 namespace FlareOperator.UnitTestsAbsentWindow
 
 open FlareOperator.E2E.AbsentWindow
+open FlareOperator.Handover
 
 private def opens (p : Nat) (t : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {t} ms)"
@@ -16,6 +18,8 @@ private def rb (p : Nat) (t : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (since start {t} ms; publish took 5 ms)"
 private def phase (p : Nat) (t : Nat) (a b : String) : String :=
   s!"[flare-operator] HANDOVER p{p} m-0 -> m-1: {a} -> {b} after 10 ms (since start {t} ms)"
+private def rbResumed (p : Nat) : String :=
+  s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (resumed: the window was opened by an earlier pass of another process or leader term; its duration is not measured here)"
 private def lines (ls : List String) : String := "\n".intercalate ls
 
 private def bound : Nat := 10000
@@ -73,6 +77,48 @@ def results : List (String × Bool) := Id.run do
   -- pairing without the bound (a scenario that holds a step on purpose)
   r := r ++ [("absent window: the pairing check alone ignores a long window but not an unclosed one",
               (violation b bound false true false).isNone && (violation u bound false true false).isSome)]
+  -- the pass that published V1' was interrupted: the resuming pass closes the window once
+  let ri := scan (lines [opens 0 100, phase 0 12000 "draining" "aborted", "HANDOVER: TEST SEAM: pass ended", rbResumed 0])
+  r := r ++ [("absent window: an interrupted rollback window closed by the resuming pass is one closed window (resumed, no length)",
+              ri.windows == [{ partition := "0", ms := 0, kind := .rollbackResumed }] && ri.unclosed.isEmpty
+                && ri.opened == 1 && ri.strayCloses == 0 && (verdict ri).isNone)]
+  let rr := scan (lines [opens 0 100, rbResumed 0, rbResumed 0])
+  r := r ++ [("absent window: a second resumed close of the same window is a stray and fails (no double close)",
+              rr.windows.length == 1 && rr.strayCloses == 1 && (verdict rr).any (·.startsWith "1 window(s) opened"))]
+  r := r ++ [("absent window: an interrupted rollback window never resumed is UNCLOSED",
+              (verdict (scan (lines [opens 0 100, phase 0 12000 "draining" "aborted", "HANDOVER: TEST SEAM: pass ended"]))).any (·.startsWith "UNCLOSED"))]
+  -- the same interruption on the V2 path: no V2 close line, the done line of the resuming pass closes it
+  let v2i := scan (lines [opens 0 100, "HANDOVER: TEST SEAM: pass ended", phase 0 900 "promoting" "done"])
+  r := r ++ [("absent window: V2 published, pass interrupted before the confirmation: the resuming pass's done line closes it once",
+              v2i.windows == [{ partition := "0", ms := 800, kind := .done }] && v2i.unclosed.isEmpty && v2i.strayCloses == 0 && (verdict v2i).isNone)]
+  let v2c := scan (lines [opens 0 100, v2 0 500, phase 0 900 "promoting" "done"])
+  r := r ++ [("absent window: V2 confirmed in its tick, then the done line: one window, no stray",
+              v2c.windows.length == 1 && v2c.strayCloses == 0 && v2c.opened == 1)]
+  -- the writers' wait W bounds every window, the abort/retry ones too
+  let w := scan (lines [opens 0 100, rb 0 21000])
+  r := r ++ [("absent window: a rollback window at or above W fails even with the W/2 margin off",
+              (violation w bound false true false (some 20000)).any (·.startsWith "a window reaches W")
+                && (violation (scan (lines [opens 0 100, rb 0 11300])) bound false true false (some 20000)).isNone)]
+  -- the ledger: the open/close state of the rollback window survives an interruption
+  let eRb : Entry := { partition := 0, oldMaster := "m", successor := "s", phase := .rollingBack, v1 := some 43, vBack := some 44 }
+  let resume := fun (e : Entry) => (Entry.fromJson? e.toJson).getD default
+  r := r ++ [("rollback window: V1' published (vBack set, not closed) is open, and still open after the ledger is saved and read by another pass",
+              rbCloseDue eRb && rbCloseDue (resume eRb) && !eRb.rbWindowClosed)]
+  let cl := markRbClosed (resume eRb)
+  r := r ++ [("rollback window: the close is recorded in the ledger and survives the next resume (closed once: not due again)",
+              !rbCloseDue cl && !rbCloseDue (resume cl) && (resume cl).rbWindowClosed)]
+  -- three passes: publish (interrupted) → resume closes → a second resume does not
+  let pass := fun (e : Entry) (n : Nat) => if rbCloseDue e then (markRbClosed e, n + 1) else (e, n)
+  let (e1, n1) := pass (resume eRb) 0
+  let (e2, n2) := pass (resume e1) n1
+  let (_, n3) := pass (resume { e2 with phase := .aborted }) n2
+  r := r ++ [("rollback window: publish interrupted, then two resuming passes → exactly one close",
+              n1 == 1 && n3 == 1)]
+  r := r ++ [("rollback window: aborted-with-vBack (the confirmed-in-next-tick state) is open too; no vBack, or another phase, is not",
+              rbCloseDue { eRb with phase := .aborted } && !rbCloseDue { eRb with vBack := none }
+                && !rbCloseDue { eRb with phase := .promoting } && !rbCloseDue { eRb with phase := .done })]
+  r := r ++ [("rollback window: a ledger saved before the flag existed reads as not closed (one resumed close at the upgrade, never none)",
+              (eRb.toJson.getObjVal? "rbWindowClosed").toOption.isNone && rbCloseDue (resume eRb))]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

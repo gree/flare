@@ -151,6 +151,16 @@ private def before : IO Before := do
            failclosed := ← failclosedLogged, holdTimeouts := (← statusNat 0 "retire_hold_timeouts").getD 0,
            holds0 := (← statusNat 0 "retire_holds").getD 0 }
 
+/-- The standby has finished its first seed (following) and is at the masters' positions. The baselines of `before`
+    are taken only after this: a baseline taken while the first seed is still running counts that seed as a re-seed
+    by the switch (47967076235: seed_count 0 -> 1 in R0). -/
+private def awaitStandby : IO (Option String) := do
+  if !(← waitFollowing "the standby following (first seed finished)" 600) then
+    return some s!"the standby is not following (status {(← status 0).getD "none"})"
+  if !(← waitCaughtUp 240) then return some (notSetUp "the standby is not at the masters' positions")
+  if (← seedCount 0) == 0 then return some (notSetUp "the standby follows but its seed_count is 0")
+  return none
+
 /-- The partition-0 master is switched (the node guard's ordered handover) under write load; `disturb` runs just
     before the delete (with the old master's pod and IP), `during` runs concurrently with the switch. The old
     master's retiring statistics are sampled while it lives. -/
@@ -219,6 +229,7 @@ private def noReseed (b : Before) : IO (Option String) := do
 
 private def r0 : IO TestResult := do
   let c := ctx "r0-baseline"
+  if let some why ← awaitStandby then return .fail why
   let b ← before
   match ← switchUnderLoad c "r0" (fun _ _ => pure ()) (fun _ => IO.asTask (pure ())) with
   | .error e => return .fail e
@@ -258,6 +269,7 @@ private def cutBetween (sIp mIp : String) : IO (Except String (List CutRule)) :=
 
 private def r1 : IO TestResult := do
   let c := ctx "r1-standby-cut-off"
+  if let some why ← awaitStandby then return .fail why
   let b ← before
   let sIp ← standbyIp
   let cuts ← IO.mkRef ([] : List CutRule)
@@ -304,6 +316,7 @@ private def r1 : IO TestResult := do
 
 private def r2 : IO TestResult := do
   let c := ctx "r2-standby-killed-around-v1"
+  if let some why ← awaitStandby then return .fail why
   let b ← before
   let during := fun (_ : String) => IO.asTask do
     IO.sleep 3000
@@ -333,6 +346,7 @@ private def copyOf (p : Nat) : IO (Option (List (String × String))) := standbyC
 
 private def r3 : IO TestResult := do
   let c := ctx "r3-old-master-force-deleted"
+  if let some why ← awaitStandby then return .fail why
   let b ← before
   let sIp ← standbyIp
   let some keysBefore ← copyOf 0 | return .fail (unobservable "the standby's copy of partition 0 could not be dumped")

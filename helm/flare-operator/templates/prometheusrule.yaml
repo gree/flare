@@ -241,6 +241,19 @@ spec:
             summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a cordon move may find no place (condition NodeReplacementReady is False: see its reason, NoSpareNode or StorageNotReseedable); add a spare node to the zone / use a re-creatable StorageClass before a node is cordoned"
             runbook: docs/RUNBOOK.md#cordon-move-layout
 
+        # Copies of one partition on one node, or two masters on one node
+        # (condition PlacementSpread False): one node failure then takes
+        # more than it must. Detection only (the operator changes nothing);
+        # ticket weight: the repair is a person's, at a low-load time.
+        - alert: FlarePlacementNotSpread
+          expr: flare_operator_placement_copies_share_node > 0 or flare_operator_placement_masters_share_node > 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: copies of one partition or two masters are on one node (condition PlacementSpread is False: see its message for the pods and the node); a node failure takes more than it should. Nothing was changed; repair by hand"
+            runbook: docs/RUNBOOK.md#placement-spread
+
         # The plan predicted a place and the cluster did not give one: a
         # recreated pod is Unschedulable, or its new volume failed to provision.
         - alert: FlareCordonMoveCannotPlace

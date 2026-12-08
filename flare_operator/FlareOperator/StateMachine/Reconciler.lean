@@ -5,6 +5,7 @@
 
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.Flare.Protocol
+import FlareOperator.StateMachine.Placement
 
 namespace FlareOperator.Reconciler
 
@@ -148,10 +149,8 @@ def partitionsNeedingSlave (state : FlareClusterState)
     candidate — that slave becomes the partition's cross-zone copy.
     Falls back to the first needing partition (the placement-blind choice)
     when the candidate's zone is unknown or no cross-zone option exists. -/
-def findPartitionNeedingSlaveZoneAware (state : FlareClusterState)
-    (numPartitions maxSlaves : Nat) (zones : List (String × String))
-    (candidateKey : String) : Option Nat :=
-  let needing := partitionsNeedingSlave state numPartitions maxSlaves
+def pickZoneAware (state : FlareClusterState) (zones : List (String × String))
+    (candidateKey : String) (needing : List Nat) : Option Nat :=
   match zoneOf zones candidateKey with
   | none => needing.head?
   | some z =>
@@ -161,6 +160,31 @@ def findPartitionNeedingSlaveZoneAware (state : FlareClusterState)
         | none => false) with
     | [] => needing.head?
     | p :: _ => some p
+
+def findPartitionNeedingSlaveZoneAware (state : FlareClusterState)
+    (numPartitions maxSlaves : Nat) (zones : List (String × String))
+    (candidateKey : String) : Option Nat :=
+  pickZoneAware state zones candidateKey (partitionsNeedingSlave state numPartitions maxSlaves)
+
+/-- Node-aware slave placement (StateMachine/Placement): of the partitions
+    short of a slave, prefer one where the candidate's NODE holds no other copy
+    (a node failure then takes at most one copy of a partition), then the zone
+    rule above. A preference: when every needing partition already has a copy
+    on the node, the choice is the zone-aware one. With no node known
+    (`nodes = []`) it IS the zone-aware choice. -/
+def findPartitionNeedingSlavePlaced (state : FlareClusterState)
+    (numPartitions maxSlaves : Nat) (zones nodes : List (String × String))
+    (candidateKey : String) : Option Nat :=
+  pickZoneAware state zones candidateKey
+    (Placement.preferNodeFreePartitions state nodes candidateKey
+      (partitionsNeedingSlave state numPartitions maxSlaves))
+
+theorem findPartitionNeedingSlavePlaced_blind (state : FlareClusterState)
+    (n maxS : Nat) (zones : List (String × String)) (key : String) :
+    findPartitionNeedingSlavePlaced state n maxS zones [] key
+      = findPartitionNeedingSlaveZoneAware state n maxS zones key := by
+  simp [findPartitionNeedingSlavePlaced, findPartitionNeedingSlaveZoneAware,
+    Placement.preferNodeFreePartitions_blind]
 
 /-- Standby test for one node key against the readBalance.standby selectors.
     podName matches the key itself or its first DNS label (the STS ordinal
@@ -191,14 +215,18 @@ def isStandbyKey (rb : ReadBalanceSpec) (podZones : List (String × String))
     (the TCP registration fast path) pass just that node's key. -/
 def findActiveSlaveForPartition (state : FlareClusterState) (pIdx : Nat)
     (livePodKeys : List String) (standbyKeys : List String := [])
-    (excludedKeys : List String := []) : Option String :=
+    (excludedKeys : List String := []) (nodes : List (String × String) := []) : Option String :=
   let isCandidate := fun ((key, n) : String × FlareNode) =>
     n.role == FlareRole.Slave && n.state == FlareState.Active
       && n.partition == Int.ofNat pIdx && livePodKeys.contains key
       && !excludedKeys.contains key
   -- standby slaves are the promotion choice of LAST resort: prefer any
   -- non-standby candidate; with only standby candidates left, availability
-  -- wins and one is still returned.
+  -- wins and one is still returned. Within the non-standby tier a slave on a
+  -- node that holds no other partition's master is preferred (Placement).
+  (state.nodeMap.find? (fun kv => isCandidate kv && !standbyKeys.contains kv.1
+      && !Placement.hostsOtherMaster state nodes kv.1 (Int.ofNat pIdx))
+    |>.map Prod.fst).orElse fun _ =>
   (state.nodeMap.find? (fun kv => isCandidate kv && !standbyKeys.contains kv.1)
     |>.map Prod.fst).orElse fun _ =>
       state.nodeMap.find? isCandidate |>.map Prod.fst
@@ -209,7 +237,7 @@ def findActiveSlaveForPartition (state : FlareClusterState) (pIdx : Nat)
     don't block their own partition from being filled. -/
 def autoAssign (state : FlareClusterState) (crd : FlareClusterView) (nodeKey : String) (node : FlareNode)
     (livePodKeys : List String) (zones : List (String × String) := [])
-    (excludedKeys : List String := []) : FlareClusterState × FlareNode :=
+    (excludedKeys : List String := []) (nodes : List (String × String) := []) : FlareClusterState × FlareNode :=
   let numPartitions := crd.spec.partitions
   let maxSlaves := if crd.spec.replicas > 1 then crd.spec.replicas - 1 else 0
   -- Standby slaves must be the zombie-guard's promotion choice of last
@@ -244,7 +272,7 @@ def autoAssign (state : FlareClusterState) (crd : FlareClusterView) (nodeKey : S
     -- hold (CI 37025254148 follow-up: this guard crowned the far-behind
     -- follower when the ex-master came back, and the ex-master would then
     -- have rebuilt from it).
-    match findActiveSlaveForPartition cleanState pIdx livePodKeys standbyKeys excludedKeys with
+    match findActiveSlaveForPartition cleanState pIdx livePodKeys standbyKeys excludedKeys nodes with
     | some slaveKey =>
       match cleanState.lookupNode slaveKey with
       | some slaveNode =>
@@ -314,7 +342,7 @@ def autoAssign (state : FlareClusterState) (crd : FlareClusterView) (nodeKey : S
       (newState, newNode)
   | none =>
     -- Try Slave (enters Prepare state — reconstruction needed before Active)
-    match findPartitionNeedingSlaveZoneAware cleanState numPartitions maxSlaves zones nodeKey with
+    match findPartitionNeedingSlavePlaced cleanState numPartitions maxSlaves zones nodes nodeKey with
     | some pIdx =>
       let newNode := { node with role := FlareRole.Slave, state := FlareState.Prepare, partition := Int.ofNat pIdx, balance := 0 }
       let part := (cleanState.lookupPartition pIdx).getD {}
@@ -348,7 +376,7 @@ theorem findPartitionNeedingSlaveZoneAware_cross
         | none => false) = true)
     (h : findPartitionNeedingSlaveZoneAware state n maxS zones key = some p) :
     ∃ mz, masterZoneFor state zones p = some mz ∧ mz ≠ z := by
-  unfold findPartitionNeedingSlaveZoneAware at h
+  unfold findPartitionNeedingSlaveZoneAware pickZoneAware at h
   rw [hz] at h
   dsimp only at h
   cases hfil : (partitionsNeedingSlave state n maxS).filter (fun q =>

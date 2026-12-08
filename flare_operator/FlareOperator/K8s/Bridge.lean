@@ -735,6 +735,12 @@ def podZones (pods : List PodInfo) (nodeZones : List (String × String))
     if p.nodeName.isEmpty then none
     else (nodeZones.lookup p.nodeName).map fun z => (p.toNodeKey, z)
 
+/-- nodeKey → Kubernetes node name for every pod already scheduled
+    (StateMachine/Placement: node-aware placement). A pod without a node
+    (Pending) has no entry. -/
+def podNodes (pods : List PodInfo) : List (String × String) :=
+  pods.filterMap fun p => if p.nodeName.isEmpty then none else some (p.toNodeKey, p.nodeName)
+
 -- ===========================================================================
 -- Cordon move (StateMachine/NodeMove.lean)
 -- ===========================================================================

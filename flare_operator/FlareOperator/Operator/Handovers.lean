@@ -78,13 +78,19 @@ def handoverSuccessorOk (cs : FlareClusterState) (k podUid : String) (reply : Op
 /-- The successor a handover of `oldMaster` takes now: the first Active slave
     of the partition (map order) that the precheck accepts this tick, else
     the first Active slave (the handover then waits on it in `requested`).
+    The order is the map's, with the slaves on a node that holds no other
+    partition's master first.
     Map order alone picked a slave whose flared had just restarted while the
     other one was ready (1f92e17 copy-identity 2: the old master's pod was
     gone before the restarted one read eligible). -/
 def pickHandoverSuccessor (cs : FlareClusterState) (part : FlarePartition) (partIdx : Int)
     (oldMaster : String) (pods : List Bridge.PodInfo) (repairDests : List String) (ns : String) : IO (Option String) := do
   let readyKeys := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
-  let cands := Handover.successorCandidates cs part.slaves partIdx oldMaster readyKeys repairDests
+  -- among the slaves the precheck may accept, one on a node that holds no other
+  -- partition's master is tried first (Placement); the precheck and every
+  -- safety condition are unchanged, only the order
+  let cands := Placement.spreadSlaves cs (Bridge.podNodes pods) partIdx
+    (Handover.successorCandidates cs part.slaves partIdx oldMaster readyKeys repairDests)
   for k in cands do
     let some sp := pods.find? fun p => p.toNodeKey == k | continue
     let .ok out ← Bridge.queryPodStats sp.name ns "stats" | continue

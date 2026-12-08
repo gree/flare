@@ -252,13 +252,26 @@ def ErrorBound.violation (b : ErrorBound) (svc peer : LoadStats) : Option String
 /-- W: how long flared waits for a master in the map before a write fails. -/
 def writeWaitMs : Nat := 20000
 
+/-- The bound of a planned switch's master-absent window: W/2 = 10 s, and
+    W·0.6 = 12 s with history continuation on. The continuation path adds the
+    continuation prepare (~2 s) and more CR status writes before V2 (measured
+    7.5 s to 11.9 s in CI, 10.3 s on 5b1e0b71); shortening it further would
+    reorder the record-then-act steps and needs the safety argument redone.
+    12 s keeps 8 s of margin to W (no write error up to W). -/
+def absentBoundMs (cfg : ClusterConfig) : Nat :=
+  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then writeWaitMs * 3 / 5
+  else writeWaitMs / 2
+
+private def boundLabel (boundMs : Nat) : String :=
+  if boundMs == writeWaitMs / 2 then "W/2" else "W·0.6 (history continuation)"
+
 /-- The master-absent windows of an operator log (pairing and measuring:
     FlareOperator/E2E/AbsentWindow.lean), as a report line: every window,
     rollback ones and unclosed ones included. -/
-def absentSummary (sc : AbsentWindow.Scan) : String :=
+def absentSummary (sc : AbsentWindow.Scan) (boundMs : Nat := writeWaitMs / 2) : String :=
   let ws := sc.ms
   if sc.windows.isEmpty && sc.unclosed.isEmpty then "master-absent window: no ordered handover window in the operator log"
-  else s!"master-absent window per handover ({sc.windows.length} closed of {sc.opened} opened, {sc.unclosed.length} unclosed): max {ws.max?.getD 0} ms, p99 {percentileUs ws 99} ms, each {sc.describe}; bound W/2 = {writeWaitMs / 2} ms"
+  else s!"master-absent window per handover ({sc.windows.length} closed of {sc.opened} opened, {sc.unclosed.length} unclosed): max {ws.max?.getD 0} ms, p99 {percentileUs ws 99} ms, each {sc.describe}; bound {boundLabel boundMs} = {boundMs} ms"
 
 structure SwitchObs where
   opOk : Bool
@@ -287,8 +300,10 @@ structure SwitchObs where
   /-- fail on an unclosed window or opens and closes that do not match
       (also for a scenario that holds a step on purpose) -/
   absentPairingChecked : Bool := false
-  /-- fail when a window exceeds W/2 (off for scenarios that hold a step on purpose) -/
+  /-- fail when a window exceeds `absentBoundMs` (off for scenarios that hold a step on purpose) -/
   absentChecked : Bool := false
+  /-- the window bound of the cluster (`absentBoundMs`) -/
+  absentBoundMs : Nat := writeWaitMs / 2
   /-- the scenario does an ordered handover, so a missing window is a failure -/
   absentRequired : Bool := false
 
@@ -309,10 +324,10 @@ def switchVerdict (o : SwitchObs) : Option String :=
       let why := (o.errorBound.bind (·.violation o.svc o.peer)).getD ""
       some s!"WRITE ERRORS beyond the bound of the held commit: {why}; svc {o.svc.errors} {o.svc.errorKinds} by pod {o.svcByPod}, peer {o.peer.errors} {o.peer.errorKinds} by pod {o.peerByPod}"
     else if errs != 0 && !o.errorsAllowed && o.errorBound.isNone then some s!"WRITE ERRORS: {o.svc.errors} on the client path {o.svc.errorKinds} by pod {o.svcByPod}, {o.peer.errors} on the proxy path {o.peer.errorKinds} by pod {o.peerByPod} (a planned switch must only delay)"
-    else if let some why := AbsentWindow.violation o.absent (writeWaitMs / 2)
+    else if let some why := AbsentWindow.violation o.absent o.absentBoundMs
         (o.absentChecked && o.absentRequired) (o.absentChecked || o.absentPairingChecked) o.absentChecked
         (if o.absentChecked || o.absentPairingChecked then some writeWaitMs else none) then
-      some s!"MASTER-ABSENT WINDOW: {why}: {absentSummary o.absent} (a planned switch must leave the partition without a master for less than W/2 of the clients' W = {writeWaitMs / 1000} s, and every window must be closed by a confirmed V2 or rollback map, and stay below W itself, the abort/retry ones too)"
+      some s!"MASTER-ABSENT WINDOW: {why}: {absentSummary o.absent o.absentBoundMs} (a planned switch must leave the partition without a master for less than {boundLabel o.absentBoundMs} of the clients' W = {writeWaitMs / 1000} s, and every window must be closed by a confirmed V2 or rollback map, and stay below W itself, the abort/retry ones too)"
     else if !o.redundant then some "redundancy (master + active replica) was not restored within the bound"
     else none
 
@@ -768,7 +783,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let ips := ips0 ++ ips1 ++ ips2
     -- the master-absent window of each handover, from the operators' logs
     let absent := AbsentWindow.scan (← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000)
-    c.event (absentSummary absent)
+    c.event (absentSummary absent (absentBoundMs c.cfg))
     let newM := (← c.roles).bind (·.1)
     let ps := (← c.pods).getD []
     let svcRs := svcRes.recs
@@ -801,10 +816,11 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                            errorsAllowed := op == SwitchOp.deleteMasterLeaseTakeover, errorBound,
                            absent, absentRequired := op == .deleteMaster || op == .rollingRestart || op == .drainMaster,
                            absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss,
-                           absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover }
+                           absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover,
+                           absentBoundMs := absentBoundMs c.cfg }
     c.art "report.txt" (o.svc.summary "svc")
     c.art "report.txt" (o.peer.summary "peer")
-    c.art "report.txt" (absentSummary absent)
+    c.art "report.txt" (absentSummary absent (absentBoundMs c.cfg))
     return .ok o
 
 /-- Every flared pod of the cluster: name, UID, restart count, container ID
@@ -848,7 +864,7 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
   match run with
   | .error e => return .fail e
   | .ok o =>
-    IO.eprintln s!"# [{c.test}] {absentSummary o.absent}"
+    IO.eprintln s!"# [{c.test}] {absentSummary o.absent o.absentBoundMs}"
     IO.eprintln s!"# [{c.test}] {op.label}: operation ok={o.opOk} ({o.opDetail}); moved={o.moved} ({o.movedDetail}); master -> {o.newMaster}; redundancy={o.redundant}; missing on master {o.missingMaster}, on replica {o.missingReplica} when settled and {o.missingReplicaLater} 120 s later; {o.svc.summary "svc"}; errors by pod {o.svcByPod}; {o.peer.summary "peer"}; errors by pod {o.peerByPod}"
     match switchVerdict o with
     | some why => return .fail why

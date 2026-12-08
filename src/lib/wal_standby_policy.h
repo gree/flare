@@ -37,6 +37,7 @@
 
 #include "chain_continuation.h"
 #include "standby_dial_policy.h"
+#include "standby_retire_policy.h"
 
 namespace gree {
 namespace flare {

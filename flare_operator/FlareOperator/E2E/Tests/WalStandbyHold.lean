@@ -260,7 +260,9 @@ private def h2 : IO TestResult := do
 
 private def h3 : IO TestResult := do
   let c := ctx "h3-user-reset"
-  if !(← heldNow 0) then return .fail (notSetUp "partition 0 is not held (H2 did not leave the hold)")
+  -- the hold comes back after H2's restart (a new master's hello is held for up to 30 s first): wait, bounded
+  if !(← waitForCondition "partition 0 is held (left by H2)" 120 (heldNow 0)) then
+    return .fail (notSetUp "partition 0 is not held (H2 did not leave the hold)")
   let seed0 ← seedCount 0
   let heldWhy ← holdReason 0
   let heldCursor := (← statusNat 0 "cursor").getD 0

@@ -785,11 +785,14 @@ private def t8 : IO TestResult := do
   let between := (after.enum.filter fun (i, l) => i ≥ base.length && i < dropIdx
       && (containsSubstr l "restore completed" || containsSubstr l "SEEDED from"))
   if !between.isEmpty then return .fail "the dropped commit still changed the copy (restore completed / SEEDED before the drop)"
-  if (← seedCount 0) != seed0 then return .fail s!"the dropped commit changed seed_count ({seed0} -> {← seedCount 0})"
-  c.event s!"cursor while held {cursor0}, after the drop {(← statusNat 0 "cursor").getD 0}"
-  if (← statusNat 0 "cursor").getD 0 != cursor0 then return .fail "the live copy's cursor moved although the commit was dropped"
+  -- the user's request is still pending, so the new session's snapshot follows the drop within a second: the live
+  -- seed_count and cursor are not read at the drop (they race with that snapshot); the log order above shows that
+  -- nothing was committed before the drop, and the request ends in exactly one new seed (as in T7)
+  c.event s!"cursor while held {cursor0}"
   if !(← waitFollowing "the standby re-seeded on the new session" 480) then
     return .fail s!"the standby did not re-seed after the drop (status {(← status 0).getD "none"})"
+  if (← seedCount 0) != seed0 + 1 then
+    return .fail s!"seed_count {seed0} -> {← seedCount 0}: expected exactly one new seed (the user's reset, on the new master), none from the dropped commit"
   match ← verifyEqual c [] with
   | some why => return .fail why
   | none => pure ()

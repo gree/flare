@@ -47,7 +47,8 @@ log() { echo "flare-wal-upload: $*" >&2; }
 
 # Names of this CronJob's Jobs that still have an active pod (scheduled runs
 # are <cronjob>-<time>, requested ones <cronjob>-wal-<time>). Prints nothing
-# when none is active; returns 1 when the Jobs cannot be listed.
+# when none is active; returns 1 when the Jobs cannot be listed (the caller
+# then does not ask: fail closed).
 active_backup_jobs() {
   out=$(kubectl get jobs -n "$NAMESPACE" \
     -o 'jsonpath={range .items[?(@.status.active)]}{.metadata.name}{"\n"}{end}' 2>/dev/null) || return 1
@@ -68,7 +69,11 @@ rebase() {
       return 0
     fi
   else
-    log "could not list backup jobs ($1): asking anyway"
+    # Whether a backup Job is running is unknown: do not ask (a second base
+    # run could overlap a running one). The rate limit stamp is not taken,
+    # so the next pass checks again.
+    log "not asking for a new base ($1): could not list backup jobs; checking again on the next pass"
+    return 0
   fi
   echo "$now" > "$WAL_DIR/rebase-at"
   if kubectl create job -n "$NAMESPACE" --from="cronjob/${BACKUP_CRONJOB}" "${BACKUP_CRONJOB}-wal-${now}" >/dev/null 2>&1; then

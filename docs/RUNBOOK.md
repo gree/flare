@@ -2066,10 +2066,19 @@ kubectl get flarecluster <name> -o jsonpath='{.status.conditions[?(@.type=="Plac
 It is checked every 30 seconds; a clash must be seen in two checks in a row
 before the condition and the Event `FlarePlacementNotSpread` say so (a
 handover in progress is not reported), and the alert fires after 30 minutes
-of it. A clash is reported only where it could be avoided: the nodes the
-flared pods are on, plus the nodes a pod of that partition (or a master)
-could be run on, must be at least as many as the partition has copies (as
-there are masters). A node counts when the cordon move's own check accepts it
+of it. A clash is reported only where it could be avoided, that is, where
+the pods concerned can be given nodes that are all different (a perfect
+matching of pods to nodes). For the copies of one partition: every Master or
+Slave seat of that partition (not Down) gets a node of its own, out of the
+node it is on and the nodes it could be run on; only that partition's seats
+count, never the nodes of other partitions' pods. For the masters: every
+master gets a node of its own, out of the node it is on, the nodes it could
+be run on, and the nodes of the Active slaves of its partition (a handover
+could make that copy the master). This is conservative for masters: the
+move the operator would actually make may differ, and a clash is not
+reported when no such assignment exists. Two seats that can only be on node
+A, with a third that could move to C, are not reported: the count of nodes
+is 3 but the overlap cannot be solved. A node counts when the cordon move's own check accepts it
 for the pod: Ready, not cordoned, no taint the pod does not tolerate,
 nodeSelector and required nodeAffinity and required podAntiAffinity
 satisfied, the pod's requests free, and, for a pod with a claim, inside its

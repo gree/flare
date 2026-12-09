@@ -196,35 +196,93 @@ private def rawClashes (state : FlareClusterState) (nodes : NodeOf) (numPartitio
     if xs.length ≥ 2 then some (nd, xs.map fun (k, n, _) => (n.partition.toNat, k)) else none
   (copies, masters)
 
-/-- the keys of the pods in a raw clash: the pods whose reach `evaluate` needs -/
+/-- the nodes seat `k` could be on: where it is, plus where it could be run -/
+private def candidates (nodes : NodeOf) (reach : Reach) (k : String) : List String :=
+  ((nodeOf nodes k).toList ++ (reach.lookup k).getD []).eraseDups
+
+/-- Kuhn's augmenting path: seat `i` tries the nodes `nds`; a node taken by
+    another seat is kept if that seat can move to one it has not tried yet.
+    Returns the new owners and the nodes visited. -/
+private partial def augment (arr : Array (List String)) (nds : List String) (i : Nat)
+    (owner : List (String × Nat)) (visited : List String)
+    : Option (List (String × Nat)) × List String :=
+  match nds with
+  | [] => (none, visited)
+  | nd :: rest =>
+    if visited.contains nd then augment arr rest i owner visited
+    else
+      let visited := nd :: visited
+      match owner.lookup nd with
+      | none => (some ((nd, i) :: owner), visited)
+      | some j =>
+        match augment arr (arr.getD j []) j owner visited with
+        | (some o, v) => (some ((nd, i) :: o.filter (·.1 != nd)), v)
+        | (none, v) => augment arr rest i owner v
+
+/-- every seat (its candidate nodes) can be given a node of its own, all
+    different: a perfect matching of seats to nodes -/
+def hasDistinctAssignment (cands : List (List String)) : Bool := Id.run do
+  let arr := cands.toArray
+  let mut owner : List (String × Nat) := []
+  for i in [0:arr.size] do
+    match augment arr (arr.getD i []) i owner [] with
+    | (some o, _) => owner := o
+    | (none, _) => return false
+  return true
+
+/-- the seats of partition `p` whose node is known -/
+private def placedSeats (state : FlareClusterState) (nodes : NodeOf) (p : Int) : List String :=
+  (state.nodeMap.filter fun (k, n) => isSeat n && n.partition == p && (nodeOf nodes k).isSome).map (·.1)
+
+/-- the placed masters -/
+private def placedMasters (state : FlareClusterState) (nodes : NodeOf) : List (String × FlareNode) :=
+  state.nodeMap.filter fun (k, n) => isSeat n && n.role == FlareRole.Master && (nodeOf nodes k).isSome
+
+/-- the nodes of the Active slaves of partition `p`: where a handover could make
+    the master -/
+private def successorNodes (state : FlareClusterState) (nodes : NodeOf) (p : Int) : List String :=
+  state.nodeMap.filterMap fun (k, n) =>
+    if n.role == FlareRole.Slave && n.state == FlareState.Active && n.partition == p
+    then nodeOf nodes k else none
+
+/-- the keys of the pods `evaluate` needs the reach of: every seat of a
+    partition with copies on one node, every master when masters share a node -/
 def clashPods (state : FlareClusterState) (nodes : NodeOf) (numPartitions : Nat) : List String :=
   let (cs, ms) := rawClashes state nodes numPartitions
-  (cs.flatMap (fun (_, _, ks) => ks) ++ ms.flatMap (fun (_, xs) => xs.map (·.2))).eraseDups
+  (cs.flatMap (fun (p, _, _) => placedSeats state nodes (Int.ofNat p))
+    ++ (if ms.isEmpty then [] else (placedMasters state nodes).map (·.1))).eraseDups
 
 /-- The pods of the cluster that share what they must not.
     - two or more copies (Master / Slave, not Down) of one partition on one node;
     - two or more masters on one node.
-    A clash is reported only where it could be avoided: the nodes the cluster's
-    pods are on, plus the nodes a seat of that partition (resp. a master) could
-    be run on (`reach`, from `NodeMove.placeableNodes`: Ready, schedulable,
-    taints, nodeSelector, nodeAffinity, podAntiAffinity, free requests, the
-    volume's nodeAffinity), are at least as many as the partition has copies
-    (resp. as there are masters). Pods whose node is unknown are left out (no
-    false alarm while a pod is Pending); with no node known at all the result
-    is empty. With `reach = []` only the nodes the pods are on count. -/
+    A clash is reported only where it could be avoided, i.e. where the pods
+    concerned can be given nodes that are all different:
+    - copies of partition p: every seat of p (Master / Slave, not Down, node
+      known) gets a node of its own, out of the node it is on and the nodes it
+      could be run on (`reach`, from `NodeMove.placeableNodes`: Ready,
+      schedulable, taints, nodeSelector, nodeAffinity, podAntiAffinity, free
+      requests, the volume's nodeAffinity). Only p's seats count, not the nodes
+      of other partitions' pods.
+    - masters: every master gets a node of its own out of the node it is on, the
+      nodes it could be run on, and the nodes of the Active slaves of its
+      partition (a handover could make that copy the master). Conservative: the
+      move the operator would make may differ, a clash is not reported when no
+      such assignment exists.
+    Pods whose node is unknown are left out (no false alarm while a pod is
+    Pending); with no node known at all the result is empty. With `reach = []`
+    only the nodes the pods are on (and the slaves' nodes for masters) count. -/
 def evaluate (state : FlareClusterState) (nodes : NodeOf) (numPartitions : Nat)
     (reach : Reach := []) (reachKnown : Bool := true) : Spread :=
-  let reachOf := fun (ks : List String) => ks.flatMap fun k => (reach.lookup k).getD []
   let podNodes := (nodes.map (·.2)).eraseDups
   let (copies, masters) := rawClashes state nodes numPartitions
   let copyClashes := copies.filter fun (p, _, _) =>
-    let seats := state.nodeMap.filter fun (_, n) => isSeat n && n.partition == Int.ofNat p
-    let pool := (podNodes ++ reachOf (seats.map (·.1))).eraseDups
-    seats.length ≤ pool.length
-  let masterKeys := (state.nodeMap.filter fun (_, n) => isSeat n && n.role == FlareRole.Master).map (·.1)
-  let masterPool := (podNodes ++ reachOf masterKeys).eraseDups
+    hasDistinctAssignment ((placedSeats state nodes (Int.ofNat p)).map (candidates nodes reach))
+  let ms := placedMasters state nodes
   let masterClashes :=
-    if masterKeys.length ≤ masterPool.length then masters else []
+    if hasDistinctAssignment (ms.map fun (k, n) =>
+        (candidates nodes reach k ++ successorNodes state nodes n.partition).eraseDups)
+    then masters else []
+  let reachOf := fun (ks : List String) => ks.flatMap fun k => (reach.lookup k).getD []
   let nodeCount := (podNodes ++ reachOf (state.nodeMap.map (·.1))).eraseDups.length
   { copies := copyClashes, masters := masterClashes, nodeCount, reachKnown }
 

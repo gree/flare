@@ -188,7 +188,7 @@ SAFETY-TODO.md.
   already accept: no safety condition, promotion evidence, proven follower
   order or `minCopies` is changed, and when only one candidate qualifies it is
   taken. A layout that breaks the rule (two copies of a partition on one node,
-  two masters on one node, where it could be avoided: the nodes the pods are on plus the nodes they could be run on by the cordon move's own placement check) is reported by the
+  two masters on one node, where it could be avoided: the partition's own copies (resp. the masters) can be given nodes that are all different, each out of the node it is on and the nodes it could be run on by the cordon move's own placement check; for a master also the nodes of its partition's Active slaves) is reported by the
   FlareCluster condition `PlacementSpread`, an Event and the alert
   `FlarePlacementNotSpread`; the operator never repairs it by itself. See
   [RUNBOOK.md#placement-spread](RUNBOOK.md#placement-spread).

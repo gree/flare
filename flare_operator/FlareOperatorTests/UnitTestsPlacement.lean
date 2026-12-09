@@ -211,7 +211,10 @@ def results : List (String × Bool) := Id.run do
               s.ok && s.reason == "Spread" && s.count == 0 && s.nodeCount == 3)]
   let dupCopies := withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0), ("c1", .Slave, .Active, 0),
                               ("b1", .Master, .Active, 1), ("c2", .Slave, .Active, 1)]
-  let d1 := evaluate dupCopies threeNodes 2
+  -- every other node of the cluster is eligible for every pod (an idealised reach)
+  let reachAll := fun (nodes : List (String × String)) =>
+    nodes.map fun (k, nd) => (k, ((nodes.map (·.2)).eraseDups.filter (· != nd)))
+  let d1 := evaluate dupCopies threeNodes 2 (reachAll threeNodes)
   r := r ++ [("detect: two copies of p0 on node A → False, reason CopiesShareNode, naming partition, node and pods",
               !d1.ok && d1.reason == "CopiesShareNode" && d1.copies == [(0, "A", [key "a1", key "a2"])]
                 && d1.masters.isEmpty
@@ -225,7 +228,7 @@ def results : List (String × Bool) := Id.run do
                 && (d2.message.splitOn "node A").length == 2)]
   let bothBroken := withRoles [("a1", .Master, .Active, 0), ("a2", .Master, .Active, 1), ("c1", .Slave, .Active, 0),
                                ("c2", .Slave, .Active, 1), ("b1", .Slave, .Active, 1), ("a3", .Slave, .Active, 0)]
-  let d3 := evaluate bothBroken (threeNodes ++ [(key "a3", "A")]) 2
+  let d3 := evaluate bothBroken (threeNodes ++ [(key "a3", "A")]) 2 (reachAll threeNodes)
   r := r ++ [("detect: two copies of p0 on node A and both masters on A → CopiesAndMastersShareNode",
               !d3.ok && d3.reason == "CopiesAndMastersShareNode" && !d3.copies.isEmpty && !d3.masters.isEmpty)]
   r := r ++ [("detect: 2 nodes for 3 copies per partition cannot be spread: not reported (no permanent alert on a small cluster)",
@@ -233,7 +236,8 @@ def results : List (String × Bool) := Id.run do
                   [(key "a1", "A"), (key "a2", "A"), (key "b1", "B")] 1).ok)]
   r := r ++ [("detect: 1 partition, 2 copies, a second node in the cluster, both copies on node A → reported",
               !(evaluate (withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0)])
-                  [(key "a1", "A"), (key "a2", "A"), (key "b1", "B")] 1).ok)]
+                  [(key "a1", "A"), (key "a2", "A"), (key "b1", "B")] 1
+                  (reachAll [(key "a1", "A"), (key "a2", "A"), (key "b1", "B")])).ok)]
   r := r ++ [("detect: pods whose node is not known (Pending) and a cluster with no node known are not reported",
               (evaluate dupCopies [] 2).ok
                 && (evaluate dupCopies (threeNodes.filter fun (k, _) => k != key "a2") 2).ok)]
@@ -290,6 +294,40 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("detect: reach not read → message says so, and the result is the node-count one",
               let d := evaluate overlap overlapNodes 1 [] false
               d.ok && (d.message.splitOn "could not be read").length == 2)]
+  -- ── the avoidability is a matching of the partition's own seats ────
+  let nodesOf3 := [(key "a1", "A"), (key "a2", "A"), (key "b1", "B")]
+  let three := withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0), ("b1", .Slave, .Active, 0)]
+  r := r ++ [("matching: two seats that can only be on A, the third could move to C → not reported (the union of nodes is 3, the overlap is not solvable)",
+              (evaluate (withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0), ("a3", .Slave, .Active, 0)])
+                [(key "a1", "A"), (key "a2", "A"), (key "a3", "B")] 1
+                [(key "a3", ["C"])]).ok)]
+  r := r ++ [("matching: every seat has another node (a1 and a2 can move to C and D) → reported",
+              !(evaluate three nodesOf3 1 [(key "a1", ["C"]), (key "a2", ["C"]), (key "b1", ["C"])]).ok)]
+  r := r ++ [("matching: only one of the two seats on A can move → reported (the other stays on A, the third on B... 3 seats need 3 nodes: A, C, B)",
+              !(evaluate three nodesOf3 1 [(key "a2", ["C"])]).ok)]
+  r := r ++ [("matching: an empty node that is only another partition's reach is not counted",
+              (evaluate (withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0),
+                                    ("x1", .Master, .Active, 1), ("x2", .Slave, .Active, 1)])
+                [(key "a1", "A"), (key "a2", "A"), (key "x1", "B"), (key "x2", "C")] 2
+                [(key "x1", ["D"]), (key "x2", ["D"])]).ok)]
+  r := r ++ [("matching: nodes of other partitions' pods are not counted (p0 on A only, B holds p1)",
+              (evaluate (withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0), ("b1", .Master, .Active, 1)])
+                [(key "a1", "A"), (key "a2", "A"), (key "b1", "B")] 2).ok)]
+  r := r ++ [("matching: clashPods lists every seat of the partition with a clash",
+              (clashPods three nodesOf3 1).length == 3)]
+  -- masters: the handover can make a slave's node the master's node
+  let mm := fun (slaveNodes : List String) =>
+    evaluate (withRoles [("a1", .Master, .Active, 0), ("a2", .Master, .Active, 1),
+                         ("s1", .Slave, .Active, 0), ("s2", .Slave, .Active, 1)])
+      [(key "a1", "A"), (key "a2", "A"), (key "s1", slaveNodes.getD 0 "A"), (key "s2", slaveNodes.getD 1 "A")] 2
+  r := r ++ [("matching: both partitions' slaves only on the master's node A → masters not reported",
+              (mm ["A", "A"]).masters.isEmpty)]
+  r := r ++ [("matching: slaves on other nodes (B, C) → masters on A reported",
+              !(mm ["B", "C"]).masters.isEmpty)]
+  r := r ++ [("matching: both slaves on node B → reported (one master can go to B, the other stays on A)",
+              !(mm ["B", "B"]).masters.isEmpty)]
+  r := r ++ [("matching: one slave on B, the other on A → reported (p0's master to B, p1's stays on A)",
+              !(mm ["B", "A"]).masters.isEmpty)]
   r := r ++ [("condition: the type is PlacementSpread", conditionType == "PlacementSpread")]
   return r
 

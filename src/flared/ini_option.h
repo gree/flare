@@ -138,6 +138,16 @@ private:
 	uint64_t		_external_follower_wal_max_bytes;
 	int				_external_follower_snapshot_max_concurrent;
 	int				_external_follower_snapshot_bwlimit;
+	// Reverse dial (docs/WAL_STANDBY_FOLLOW.md): the partition master connects out to these
+	// standbys ("host:port,..."; every host is also a peer). Empty = no dial.
+	string			_external_follower_dial;
+	int				_external_follower_dial_interval_ms;
+	string			_external_follower_cluster_id;
+	// Tail drain of a demoted master toward its dialed standby (standby_retire_policy.h): the whole
+	// retiring, the WAL its pin may keep, the LSN distance worth waiting for (0 = no limit for the last two)
+	int				_external_follower_retire_drain_ms;
+	uint64_t		_external_follower_retire_pin_bytes;
+	uint64_t		_external_follower_retire_max_lsn;
 	// Administrative gate for the (unauthenticated) flush_all op.
 	bool			_flush_all_enabled;
 	bool			_repl_identity_forward;
@@ -341,6 +351,12 @@ public:
 	uint64_t get_external_follower_wal_max_bytes() { return this->_external_follower_wal_max_bytes; }
 	int get_external_follower_snapshot_max_concurrent() { return this->_external_follower_snapshot_max_concurrent; }
 	int get_external_follower_snapshot_bwlimit() { return this->_external_follower_snapshot_bwlimit; }
+	string get_external_follower_dial() { return this->_external_follower_dial; }
+	int get_external_follower_dial_interval_ms() { return this->_external_follower_dial_interval_ms; }
+	string get_external_follower_cluster_id() { return this->_external_follower_cluster_id; }
+	int get_external_follower_retire_drain_ms() { return this->_external_follower_retire_drain_ms; }
+	uint64_t get_external_follower_retire_pin_bytes() { return this->_external_follower_retire_pin_bytes; }
+	uint64_t get_external_follower_retire_max_lsn() { return this->_external_follower_retire_max_lsn; }
 	bool is_flush_all_enabled() { return this->_flush_all_enabled; }
 	bool is_repl_identity_forward() { return this->_repl_identity_forward; }
 	bool is_wal_follow_enabled() { return this->_wal_follow_enabled; }

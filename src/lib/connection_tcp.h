@@ -97,6 +97,10 @@ protected:
 	// ones make one attempt each instead of waiting again (see
 	// queue_proxy_write::_run_foreign). Cleared by the first delivery.
 	bool								_sender_given_up;
+	// Reverse dial: set on a connection THIS process opened to a registered
+	// external standby; the external-follower registry counts it under this
+	// label (the dial destination) instead of the peer's socket address.
+	string							_dial_label;
 
 public:
 	static int read_timeout;												// msec, connections this process opens
@@ -140,6 +144,10 @@ public:
 	// true when the last open() timed out less than `ms` ago
 	bool open_failed_within(int ms) const;
 	bool sender_given_up() const { return this->_sender_given_up; };
+	void set_dial_label(const string& l) { this->_dial_label = l; };
+	const string& get_dial_label() const { return this->_dial_label; };
+	// wakes a thread blocked in read()/write() on this socket from another thread (the descriptor stays open until close())
+	void shutdown_both() { const int s = this->_sock; if (s >= 0) { ::shutdown(s, SHUT_RDWR); } };
 	void set_sender_given_up(bool v) { this->_sender_given_up = v; };
 	virtual int read(char** p, int expect_len, bool readline, bool& actual);
 	virtual int readline(char** p);

@@ -8,9 +8,17 @@
  *
  *	The follower is FAIL CLOSED: whenever the epoch, master_id, incarnation or
  *	any identity changes, or anything cannot be proven (gap, overlap, duplicate,
- *	CRC, unknown reply), it stops applying and re-seeds. The chain continuation
- *	of F1 (chain_continuation.h) is consulted through an evidence source that
- *	today always answers "unsupported" -> re-seed.
+ *	CRC, unknown reply), it stops applying. The chain continuation of F1
+ *	(chain_continuation.h) is the only way an established copy is kept across a
+ *	change of master, and only on a complete receipt.
+ *
+ *	A standby is the LAST copy of the data, so it never replaces a copy by
+ *	itself (docs/WAL_STANDBY_FOLLOW.md, "HOLD_COPY"): the one automatic seed is
+ *	the FIRST one (no seed was ever started: the durable latch is absent, and
+ *	the copy is empty). Every other `act_reseed` verdict below is turned into
+ *	`act_hold` by apply_seed_policy(): the copy is not touched, nothing is
+ *	applied, the state and the reason are recorded, and only the user's
+ *	explicit reset (`flared --wal-standby-reset`) takes a new snapshot.
  *
  *	Nothing here reads a socket, a disk or a clock, so every rule is
  *	unit-testable (test/lib/test_wal_standby.cc). The IO is in wal_standby.cc.
@@ -18,6 +26,7 @@
 #ifndef	WAL_STANDBY_POLICY_H
 #define	WAL_STANDBY_POLICY_H
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +37,8 @@
 #include <vector>
 
 #include "chain_continuation.h"
+#include "standby_dial_policy.h"
+#include "standby_retire_policy.h"
 
 namespace gree {
 namespace flare {
@@ -226,6 +237,7 @@ enum action {
 	act_retry,			// nothing is wrong with the copy; ask again after a backoff
 	act_reseed,			// stop applying; take a snapshot
 	act_continue,		// F1: the chain continues on the new master: switch the copy to it (one batch), then follow
+	act_hold,			// HOLD_COPY: keep the copy untouched, apply nothing, record why, wait for the user's reset
 };
 
 struct verdict {
@@ -402,20 +414,45 @@ inline chain_follower chain_follower_of(const local_view& l, chain_follower::cur
 }
 
 /**
+ *	How long a run of identity waits has lasted, for judge_identity's `waited_s`.
+ *	The caller passes a MONOTONIC clock in milliseconds (CLOCK_MONOTONIC), never the wall
+ *	clock: a wall clock stepped by NTP or an operator would end the window early (or never)
+ *	and send a planned handover's standby into HOLD for nothing. A clock that reads earlier
+ *	than the start (it must not, but a caller may mix clocks) counts as 0 s waited, not as a
+ *	huge unsigned value.
+ */
+struct identity_wait_timer {
+	bool		running;
+	uint64_t	since_ms;
+	identity_wait_timer(): running(false), since_ms(0) {}
+	void start(uint64_t mono_now_ms) { this->running = true; this->since_ms = mono_now_ms; }
+	void stop() { this->running = false; this->since_ms = 0; }
+	unsigned waited_s(uint64_t mono_now_ms) const {
+		if (!this->running || mono_now_ms <= this->since_ms) {
+			return 0;
+		}
+		const uint64_t s = (mono_now_ms - this->since_ms) / 1000;
+		return s > UINT_MAX ? UINT_MAX : static_cast<unsigned>(s);
+	}
+};
+
+/**
  *	A signal says the identity changed (epoch_mismatch, master_id_mismatch, the
  *	EPOCH line names another copy, the source cannot name its history): decide
  *	with F1's pure decision, with whatever evidence the source gives (none
  *	today).
  *	  reseed                   -> reseed (the chain ends)
  *	  wait                     -> retry, bounded by `wait_limit` identity reads
- *	                              in a row (`wait_count` includes this one), then reseed
+ *	                              in a row (`wait_count` includes this one), then reseed;
+ *	                              same_epoch_other_copy also for `wait_window_s` seconds
  *	  continue_same            -> the identity reads as unchanged although the
  *	                              source said otherwise: not provable, retry, bounded
  *	  continue_successor       -> act_continue: the caller switches the copy to the
  *	                              successor's chain (one batch) and follows from S
  */
 inline verdict judge_identity(const local_view& l, const chain_master_view& m,
-		evidence_source& src, unsigned wait_count, unsigned wait_limit) {
+		evidence_source& src, unsigned wait_count, unsigned wait_limit,
+		unsigned waited_s = UINT_MAX, unsigned wait_window_s = 0) {
 	chain_evidence ev;
 	chain_next_batch nb;
 	const chain_follower f = chain_follower_of(l, chain_follower::cursor_ok);
@@ -429,7 +466,10 @@ inline verdict judge_identity(const local_view& l, const chain_master_view& m,
 	case chain_reseed:
 		return verdict(act_reseed, name);
 	case chain_wait:
-		if (wait_count >= wait_limit) {
+		// a successor of a planned handover reads as "same epoch, other copy" until it commits the continuation, and
+		// the handover (the old master's drain) takes far longer than `wait_limit` backed-off reads: this wait is
+		// bounded by time as well (`waited_s` since the first read of this wait, against `wait_window_s`)
+		if (wait_count >= wait_limit && !(r.reason == reason_same_epoch_other_copy && waited_s < wait_window_s)) {
 			return verdict(act_reseed, "wait_limit:" + name);
 		}
 		return verdict(act_retry, name);
@@ -554,9 +594,12 @@ inline bool parse_probe_reply(const std::vector<std::string>& lines, probe_reply
 /**
  *	The chain evidence a probe reply carries. `durable` is true because the
  *	server answers only with a record it READ from the database (design §4);
- *	`partition_ok` is the hid naming this follower's partition ("p<N>-...").
+ *	`partition_ok` is the hid naming this follower's partition ("p<N>-...");
+ *	`cluster_ok` is the caller's proof that the receipt comes from the cluster
+ *	this follower is bound to (reverse dial: the hello's cluster_id; false =
+ *	the receipt is never used).
  */
-inline void evidence_of_probe(const probe_reply& r, int partition, chain_evidence& ev, chain_next_batch& nb) {
+inline void evidence_of_probe(const probe_reply& r, int partition, chain_evidence& ev, chain_next_batch& nb, bool cluster_ok = false) {
 	ev = chain_evidence();
 	nb = chain_next_batch();
 	if (!r.ok || !r.has_record) {
@@ -565,6 +608,8 @@ inline void evidence_of_probe(const probe_reply& r, int partition, chain_evidenc
 	ev.present = true;
 	ev.durable = true;
 	ev.completed = true;
+	ev.hid = r.hid;
+	ev.cluster_ok = cluster_ok;
 	ev.from_epoch = r.from_epoch;
 	ev.to_epoch = r.to_epoch;
 	ev.left_master_id = r.left_master_id;
@@ -731,6 +776,55 @@ inline bool parse_stats_nodes(const std::vector<std::string>& lines, int partiti
 	}
 	return true;
 }
+/**
+ *	The nodes of `stats nodes` that may hold `partition` ("host:port", the order of the lines' keys), except `except`
+ *	(the new master). A follower that restarted around a planned switch has no memory of the old master's address: these
+ *	are the candidates it asks for the old chain's tail. Any role: the old master is a proxy by then. A node that
+ *	names another partition is left out (a demoted master is a proxy: partition -1, kept); the strict follow (expected incarnation and master_id) refuses a wrong node.
+ */
+inline std::vector<std::string> parse_stats_node_candidates(const std::vector<std::string>& lines, int partition, const std::string& except) {
+	struct node { long partition; bool has_partition; node(): partition(-1), has_partition(false) {} };
+	std::map<std::string, node> nodes;
+	for (size_t i = 0; i < lines.size(); i++) {
+		std::string line = lines[i];
+		while (!line.empty() && (line[line.size() - 1] == '\r' || line[line.size() - 1] == '\n')) {
+			line.erase(line.size() - 1);
+		}
+		if (line.compare(0, 5, "STAT ") != 0) {
+			continue;
+		}
+		const std::string rest = line.substr(5);
+		const size_t sp = rest.find(' ');
+		if (sp == std::string::npos) {
+			continue;
+		}
+		const std::string key = rest.substr(0, sp);
+		const std::string value = rest.substr(sp + 1);
+		const size_t c = key.rfind(':');
+		if (c == std::string::npos) {
+			continue;
+		}
+		node& n = nodes[key.substr(0, c)];
+		if (key.compare(c + 1, std::string::npos, "partition") == 0) {
+			char* e = NULL;
+			n.partition = strtol(value.c_str(), &e, 10);
+			n.has_partition = !value.empty() && *e == '\0';
+		}
+	}
+	std::vector<std::string> out;
+	for (std::map<std::string, node>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+		std::string h;
+		int pt = 0;
+		if (it->first == except || !split_host_port(it->first, h, pt)) {
+			continue;
+		}
+		if (it->second.has_partition && it->second.partition >= 0 && it->second.partition != partition) {
+			continue;
+		}
+		out.push_back(it->first);
+	}
+	return out;
+}
 // }}}
 
 // {{{ configuration
@@ -753,15 +847,26 @@ struct config {
 	int			read_timeout_ms;
 	int			reseed_min_interval_s;	// at least this long between two snapshots of one partition
 	unsigned	unprovable_limit;		// unprovable replies / unreadable identities in a row before a re-seed
+	unsigned	identity_wait_s;		// a successor read at the same epoch under another copy (a planned handover that has not committed yet) is waited for this long
 	int			snapshot_bwlimit_kbps;	// 0 = the source's default
 	int			status_interval_s;
 	bool		sync_writes;			// fsync the database's WAL on every applied group
 	uint64_t	block_cache_mb;
 	uint64_t	write_buffer_mb;
+	// REVERSE DIAL (mode = dial): the master connects to this standby; nothing here connects out
+	bool		dial;					// mode = dial (false = pull, the default)
+	std::string	listen;					// host:port to listen on
+	std::string	cluster_id;				// the FlareCluster UID: another cluster's master is refused
+	std::string	allow_from;				// IPv4 CIDR list the master's address must be in
+	int			commit_lock_timeout_ms;	// a hello waits at most this long for a snapshot commit (then it is closed)
+	int			snapshot_connect_wait_ms;	// how long a re-seed waits for the master's snapshot connection
+	int			retire_drain_timeout_ms;	// a new master's hello is held at most this long for the old master's tail (then it is adopted)
+	std::string	metrics_dir;			// optional: flare_standby_p<N>.prom is written here too (a textfile collector's directory)
 	config(): max_batches(1000), max_response_bytes(4ULL << 20), poll_interval_ms(200),
 		retry_initial_ms(1000), retry_max_ms(30000), connect_timeout_ms(3000), read_timeout_ms(30000),
-		reseed_min_interval_s(60), unprovable_limit(3), snapshot_bwlimit_kbps(0), status_interval_s(10),
-		sync_writes(true), block_cache_mb(256), write_buffer_mb(64) {}
+		reseed_min_interval_s(60), unprovable_limit(3), identity_wait_s(180), snapshot_bwlimit_kbps(0), status_interval_s(10),
+		sync_writes(true), block_cache_mb(256), write_buffer_mb(64),
+		dial(false), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000), retire_drain_timeout_ms(30000) {}
 };
 
 namespace detail {
@@ -851,6 +956,15 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 				b = cm + 1;
 			}
 		}
+		else if (k == "mode") {
+			if (v == "dial") c.dial = true;
+			else if (v == "pull") c.dial = false;
+			else { err = std::string(where) + "mode is dial or pull"; return -1; }
+		}
+		else if (k == "listen") c.listen = v;
+		else if (k == "cluster_id") c.cluster_id = v;
+		else if (k == "allow_from") c.allow_from = v;
+		else if (k == "metrics_dir") c.metrics_dir = v;
 		else if (k == "sync_writes") {
 			if (v == "true" || v == "1") c.sync_writes = true;
 			else if (v == "false" || v == "0") c.sync_writes = false;
@@ -866,8 +980,12 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 		else if (k == "read_timeout_ms") c.read_timeout_ms = static_cast<int>(n);
 		else if (k == "reseed_min_interval_s") c.reseed_min_interval_s = static_cast<int>(n);
 		else if (k == "unprovable_limit") c.unprovable_limit = static_cast<unsigned>(n);
+		else if (k == "identity_wait_s") c.identity_wait_s = static_cast<unsigned>(n);
 		else if (k == "snapshot_bwlimit_kbps") c.snapshot_bwlimit_kbps = static_cast<int>(n);
 		else if (k == "status_interval_s") c.status_interval_s = static_cast<int>(n);
+		else if (k == "commit_lock_timeout_ms") c.commit_lock_timeout_ms = static_cast<int>(n);
+		else if (k == "snapshot_connect_wait_ms") c.snapshot_connect_wait_ms = static_cast<int>(n);
+		else if (k == "retire_drain_timeout_ms") c.retire_drain_timeout_ms = static_cast<int>(n);
 		else if (k == "block_cache_mb") c.block_cache_mb = n;
 		else if (k == "write_buffer_mb") c.write_buffer_mb = n;
 		else { err = std::string(where) + "unknown key " + k; return -1; }
@@ -892,6 +1010,25 @@ inline int validate_config(const config& c, std::string& err) {
 	if (c.unprovable_limit < 1) { err = "unprovable_limit must be at least 1"; return -1; }
 	if (c.status_interval_s < 1) { err = "status_interval_s must be at least 1"; return -1; }
 	if (c.block_cache_mb < 1 || c.write_buffer_mb < 1) { err = "block_cache_mb and write_buffer_mb must be at least 1"; return -1; }
+	if (c.dial) {
+		// the master connects here: nothing is discovered, nothing is dialed out
+		if (!c.discovery.empty()) { err = "mode = dial does not use discovery (the master connects to this standby)"; return -1; }
+		std::string h; int port;
+		if (c.listen.empty() || !split_host_port(c.listen, h, port)) { err = "mode = dial needs listen = host:port"; return -1; }
+		if (!dial::valid_token(c.cluster_id)) { err = "mode = dial needs cluster_id (the FlareCluster UID, one word)"; return -1; }
+		std::vector<dial::cidr> cidrs;
+		if (!dial::parse_allow_from(c.allow_from, cidrs, err)) { return -1; }
+		if (c.commit_lock_timeout_ms < 100) { err = "commit_lock_timeout_ms must be at least 100"; return -1; }
+		if (c.snapshot_connect_wait_ms < 1000) { err = "snapshot_connect_wait_ms must be at least 1000"; return -1; }
+		if (c.retire_drain_timeout_ms < 1000 || c.retire_drain_timeout_ms > 600000) { err = "retire_drain_timeout_ms must be between 1000 and 600000"; return -1; }
+		for (size_t i = 0; i < c.partitions.size(); i++) {
+			if (!c.partitions[i].source.empty()) { err = "mode = dial does not use a partition source"; return -1; }
+		}
+	} else if (!c.listen.empty() || !c.cluster_id.empty() || !c.allow_from.empty()) {
+		err = "listen, cluster_id and allow_from belong to mode = dial";
+		return -1;
+	}
+	if (!c.metrics_dir.empty() && c.metrics_dir[0] != '/') { err = "metrics_dir must be an absolute path"; return -1; }
 	std::map<std::string, int> dirs;
 	for (size_t i = 0; i < c.discovery.size(); i++) {
 		std::string h; int p;
@@ -902,7 +1039,9 @@ inline int validate_config(const config& c, std::string& err) {
 		if (p.data_dir.empty() || p.data_dir[0] != '/') { err = "partition has no absolute data_dir"; return -1; }
 		if (dirs.count(p.data_dir)) { err = "two partitions share the data_dir " + p.data_dir; return -1; }
 		dirs[p.data_dir] = p.partition;
-		if (p.source.empty()) {
+		if (c.dial) {
+			// the master finds this standby
+		} else if (p.source.empty()) {
 			if (c.discovery.empty()) { err = "a partition has neither source nor a discovery endpoint"; return -1; }
 		} else {
 			std::string h; int port;
@@ -1056,6 +1195,345 @@ int restore_execute(size_t n, Probe probe, Destination destination, Push push, s
 }
 // }}}
 
+// {{{ HOLD_COPY: the first-seed latch, the hold record, the user's reset request
+// (STANDBY-RESEED-POLICY). All three live in the data directory NEXT TO the database, never in it: a
+// database that was emptied, replaced or half-written must not read as "never seeded".
+static const char* const kLatchFileName = "STANDBY_LATCH";
+static const char* const kHoldFileName = "STANDBY_HOLD";
+static const char* const kResetFileName = "STANDBY_RESET_REQUEST";
+static const char* const kResetLogFileName = "STANDBY_RESET_LOG";
+static const char* const kMetricsFileName = "STANDBY_METRICS";
+
+namespace detail {
+/**
+ *	One `FLARE_STANDBY_<KIND> 1` header, `key value` lines, `end`. Every key of `keys` exactly once, nothing
+ *	else, nothing after `end`, a last line without its newline is torn. 0 = parsed into `kv`.
+ */
+inline int parse_record(const std::string& text, const std::string& header, const char* const* keys, size_t nkeys,
+		std::map<std::string, std::string>& kv) {
+	kv.clear();
+	size_t pos = 0;
+	bool seen_header = false, ended = false;
+	while (pos < text.size()) {
+		const size_t nl = text.find('\n', pos);
+		if (nl == std::string::npos) {
+			return -1;
+		}
+		const std::string line = text.substr(pos, nl - pos);
+		pos = nl + 1;
+		if (ended) {
+			return -1;
+		}
+		if (!seen_header) {
+			if (line != header + " 1") {
+				return -1;
+			}
+			seen_header = true;
+			continue;
+		}
+		if (line == "end") {
+			ended = true;
+			continue;
+		}
+		const size_t sp = line.find(' ');
+		if (sp == std::string::npos || sp == 0 || sp + 1 >= line.size()) {
+			return -1;
+		}
+		const std::string k = line.substr(0, sp);
+		bool known = false;
+		for (size_t i = 0; i < nkeys; i++) {
+			known = known || k == keys[i];
+		}
+		if (!known || kv.count(k)) {
+			return -1;
+		}
+		kv[k] = line.substr(sp + 1);
+	}
+	return (seen_header && ended && kv.size() == nkeys) ? 0 : -1;
+}
+inline bool num(const std::map<std::string, std::string>& kv, const char* k, uint64_t& out) {
+	std::map<std::string, std::string>::const_iterator it = kv.find(k);
+	return it != kv.end() && to_u64(it->second, out);
+}
+inline std::string dashed(const std::string& v) { return v.empty() ? std::string("-") : token(v); }
+inline std::string undashed(const std::string& v) { return v == "-" ? std::string() : v; }
+inline std::string u64s(uint64_t v) {
+	char b[32];
+	snprintf(b, sizeof(b), "%llu", (unsigned long long)v);
+	return b;
+}
+}	// namespace detail
+
+/**
+ *	What STANDBY_RESET_LOG says about the finished initializations of one partition: how many, when the last one
+ *	was done and its reason. The log is append-only and lives next to the database, so a restarted process reads
+ *	its reset_count back from it instead of starting at 0. Lines that are not a whole `reset` line of this
+ *	partition (a torn last line, another partition's) are not counted.
+ */
+struct reset_log_summary {
+	uint64_t	count;
+	int64_t		last_done_unix;
+	std::string	last_reason;		// as the line wrote it (a token, "-" = none)
+	reset_log_summary(): count(0), last_done_unix(0) {}
+};
+
+inline reset_log_summary summarize_reset_log(const std::string& text, int partition) {
+	reset_log_summary out;
+	size_t pos = 0;
+	while (pos < text.size()) {
+		const size_t nl = text.find('\n', pos);
+		if (nl == std::string::npos) {
+			break;						// a torn last line
+		}
+		const std::string line = text.substr(pos, nl - pos);
+		pos = nl + 1;
+		std::map<std::string, std::string> kv;
+		size_t at = 0;
+		bool head = false;
+		while (at <= line.size()) {
+			size_t sp = line.find(' ', at);
+			if (sp == std::string::npos) {
+				sp = line.size();
+			}
+			const std::string w = line.substr(at, sp - at);
+			at = sp + 1;
+			if (!head) {
+				if (w != "reset") {
+					kv.clear();
+					break;
+				}
+				head = true;
+				continue;
+			}
+			const size_t eq = w.find('=');
+			if (eq != std::string::npos && eq > 0) {
+				kv[w.substr(0, eq)] = w.substr(eq + 1);
+			}
+		}
+		uint64_t part = 0, done = 0;
+		if (!head || !detail::num(kv, "partition", part) || !detail::num(kv, "done_unix", done) || !kv.count("reason")
+				|| kv["reason"].empty() || static_cast<int>(part) != partition) {
+			continue;
+		}
+		out.count++;
+		out.last_done_unix = static_cast<int64_t>(done);
+		out.last_reason = kv["reason"];
+	}
+	return out;
+}
+
+/**
+ *	The first-seed latch: written (durably) BEFORE the first snapshot of a data directory is asked for, never
+ *	removed. Absent = no seed of this directory was ever started. A latch that cannot be parsed is NOT absent:
+ *	the caller treats it as set.
+ */
+struct latch_record {
+	int			partition;
+	int64_t		first_seed_unix;
+	latch_record(): partition(-1), first_seed_unix(0) {}
+};
+
+inline std::string format_latch(const latch_record& r) {
+	return "FLARE_STANDBY_LATCH 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
+		+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\nend\n";
+}
+
+inline int parse_latch(const std::string& text, latch_record& out) {
+	static const char* const keys[] = { "partition", "first_seed_unix" };
+	std::map<std::string, std::string> kv;
+	if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys, 2, kv) < 0) {
+		return -1;
+	}
+	uint64_t p = 0, t = 0;
+	if (!detail::num(kv, "partition", p) || !detail::num(kv, "first_seed_unix", t) || p > 1000000) {
+		return -1;
+	}
+	out.partition = static_cast<int>(p);
+	out.first_seed_unix = static_cast<int64_t>(t);
+	return 0;
+}
+
+/**
+ *	Is the first-seed latch SET for this data directory? `exists` = the file is there, `text` its content.
+ *	A file that is there is a set latch even when it cannot be read or names another partition (a seed was started
+ *	once; a damaged mark is never read as "never seeded"). No file: set only when the durable state already shows a
+ *	seed (an upgraded directory that predates the latch). `readable` is set when the mark is intact.
+ */
+inline bool latch_is_set(bool exists, const std::string& text, int partition, bool state_started, bool* readable = NULL) {
+	latch_record l;
+	const bool ok = exists && parse_latch(text, l) == 0 && l.partition == partition;
+	if (readable != NULL) {
+		*readable = ok;
+	}
+	return exists || state_started;
+}
+
+/**
+ *	Why the copy is held. Written when the follower stops, removed when the user's reset has seeded the copy again.
+ *	It survives a restart: a held copy stays held.
+ */
+struct hold_record {
+	int			partition;
+	std::string	reason;			// the verdict's reason (e.g. "no_evidence", "interrupted_snapshot")
+	std::string	kind;			// hold_kind(reason): the class an alert groups by
+	int64_t		since_unix;
+	std::string	epoch, incarnation, master_id;	// the history the held copy was following (empty: none)
+	uint64_t	cursor;			// the copy's applied position when it was held
+	std::string	source;			// the master that was being followed / answered ("" = none)
+	hold_record(): partition(-1), since_unix(0), cursor(0) {}
+};
+
+inline std::string format_hold(const hold_record& r) {
+	return "FLARE_STANDBY_HOLD 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition))
+		+ "\nreason " + detail::dashed(r.reason) + "\nkind " + detail::dashed(r.kind)
+		+ "\nsince_unix " + detail::u64s(static_cast<uint64_t>(r.since_unix))
+		+ "\nepoch " + detail::dashed(r.epoch) + "\nincarnation " + detail::dashed(r.incarnation)
+		+ "\nmaster_id " + detail::dashed(r.master_id) + "\ncursor " + detail::u64s(r.cursor)
+		+ "\nsource " + detail::dashed(r.source) + "\nend\n";
+}
+
+inline int parse_hold(const std::string& text, hold_record& out) {
+	static const char* const keys[] = { "partition", "reason", "kind", "since_unix", "epoch", "incarnation", "master_id", "cursor", "source" };
+	std::map<std::string, std::string> kv;
+	if (detail::parse_record(text, "FLARE_STANDBY_HOLD", keys, 9, kv) < 0) {
+		return -1;
+	}
+	uint64_t p = 0, t = 0, c = 0;
+	if (!detail::num(kv, "partition", p) || !detail::num(kv, "since_unix", t) || !detail::num(kv, "cursor", c) || p > 1000000
+			|| kv["reason"] == "-") {
+		return -1;
+	}
+	hold_record r;
+	r.partition = static_cast<int>(p);
+	r.reason = kv["reason"];
+	r.kind = detail::undashed(kv["kind"]);
+	r.since_unix = static_cast<int64_t>(t);
+	r.epoch = detail::undashed(kv["epoch"]);
+	r.incarnation = detail::undashed(kv["incarnation"]);
+	r.master_id = detail::undashed(kv["master_id"]);
+	r.cursor = c;
+	r.source = detail::undashed(kv["source"]);
+	out = r;
+	return 0;
+}
+
+/**
+ *	The user's request to initialize (re-seed) ONE partition's copy. Written by `flared --wal-standby-reset`; the
+ *	follower acts on it and removes it only when the new snapshot is proven, so a crash in between does not lose
+ *	the request. The reason is required.
+ */
+struct reset_request {
+	int			partition;
+	int64_t		requested_unix;
+	std::string	requested_by;
+	std::string	reason;
+	reset_request(): partition(-1), requested_unix(0) {}
+};
+
+inline std::string format_reset(const reset_request& r) {
+	return "FLARE_STANDBY_RESET 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition))
+		+ "\nrequested_unix " + detail::u64s(static_cast<uint64_t>(r.requested_unix))
+		+ "\nrequested_by " + detail::dashed(r.requested_by) + "\nreason " + detail::dashed(r.reason) + "\nend\n";
+}
+
+inline int parse_reset(const std::string& text, reset_request& out) {
+	static const char* const keys[] = { "partition", "requested_unix", "requested_by", "reason" };
+	std::map<std::string, std::string> kv;
+	if (detail::parse_record(text, "FLARE_STANDBY_RESET", keys, 4, kv) < 0) {
+		return -1;
+	}
+	uint64_t p = 0, t = 0;
+	if (!detail::num(kv, "partition", p) || !detail::num(kv, "requested_unix", t) || p > 1000000 || kv["reason"] == "-") {
+		return -1;		// a reset without a reason is not a request
+	}
+	reset_request r;
+	r.partition = static_cast<int>(p);
+	r.requested_unix = static_cast<int64_t>(t);
+	r.requested_by = detail::undashed(kv["requested_by"]);
+	r.reason = kv["reason"];
+	out = r;
+	return 0;
+}
+
+/**
+ *	What decides whether a verdict to re-seed may be carried out by the follower on its own.
+ *	  latch_set           the first-seed latch exists (or could not be read), or the durable state already
+ *	                      shows a seed was started (an upgrade of a directory that predates the latch)
+ *	  copy_empty          the database holds nothing: no applied position, no key
+ *	  first_seed_running  THIS process wrote the latch and has not yet proven that seed: a retry of the same
+ *	                      first seed (the source was busy, the transfer broke) is not a new decision
+ *	  reset_requested     the user asked for this partition to be initialized (STANDBY_RESET_REQUEST)
+ */
+struct seed_gate {
+	bool	latch_set;
+	bool	copy_empty;
+	bool	first_seed_running;
+	bool	reset_requested;
+	seed_gate(): latch_set(true), copy_empty(false), first_seed_running(false), reset_requested(false) {}
+};
+
+/**
+ *	The class of a hold, for alerts and for the reader. Reasons are the verdicts' own (a "detail/reason" form
+ *	from the identity judge is matched on its last part).
+ */
+inline std::string hold_kind(const std::string& reason, bool planned_tail_read = false) {
+	std::string r = reason;
+	const size_t sl = r.rfind('/');
+	if (sl != std::string::npos) {
+		r = r.substr(sl + 1);
+	}
+	static const char* const receipt[] = { "receipt_incomplete", "binding_mismatch", "old_last_unknown", "behind_old_last",
+		"ahead_of_old_last", "successor_not_caught_up", "not_durable", "not_completed", "next_unknown", "gap", "overlap",
+		"continue_refused", "wait_limit:next_unknown", NULL };
+	for (size_t i = 0; receipt[i] != NULL; i++) {
+		if (r.compare(0, strlen(receipt[i]), receipt[i]) == 0) return "receipt_mismatch";
+	}
+	if (r == "not_continued" || r == "no_evidence" || r == "wait_limit:no_evidence" || r == "wait_limit:not_continued") {
+		// the old master's tail was read to its end first: the switch was planned, only its history was not continued
+		return planned_tail_read ? "planned_switch_not_continued" : "unplanned_failover";
+	}
+	if (r.compare(0, 10, "wait_limit") == 0 || r == "same_epoch_other_copy" || r == "follower_identity" || r == "unobservable"
+			|| r.compare(0, 9, "identity_") == 0) {
+		return "source_identity";
+	}
+	if (r == "lsn_purged" || r == "lsn_ahead" || r == "cursor_unservable") {
+		return "cursor_unservable";
+	}
+	if (r.compare(0, 10, "wire_fault") == 0 || r.compare(0, 16, "unprovable_limit") == 0) {
+		return "wire_fault";
+	}
+	if (r == "interrupted_snapshot" || r == "no_state" || r == "state_incomplete" || r.compare(0, 6, "local_") == 0
+			|| r == "cursor_below_seed" || r.compare(0, 19, "request_not_allowed") == 0) {
+		return "local_record";
+	}
+	return "other";
+}
+
+/**
+ *	The one place a verdict to re-seed meets the standby's policy. Anything that is not `act_reseed` passes
+ *	through. A re-seed is carried out only when
+ *	  - the user asked for it (reset_requested): reason "user_reset", or
+ *	  - it is the first seed: no latch, an empty copy (the database's size alone never decides: a latch that is
+ *	    set, or unreadable, means a seed was started once), or the retry of this process's own first seed.
+ *	Everything else is HOLD_COPY: the copy is kept and nothing is applied until the user resets it.
+ */
+inline verdict apply_seed_policy(const verdict& v, const seed_gate& g) {
+	if (v.act != act_reseed) {
+		return v;
+	}
+	if (g.reset_requested) {
+		return verdict(act_reseed, "user_reset");
+	}
+	if (g.first_seed_running) {
+		return verdict(act_reseed, "first_seed_retry");
+	}
+	if (!g.latch_set && g.copy_empty) {
+		return verdict(act_reseed, "first_seed");
+	}
+	return verdict(act_hold, v.reason);
+}
+// }}}
+
 // {{{ status line
 struct partition_status {
 	int			partition;
@@ -1077,9 +1555,55 @@ struct partition_status {
 	uint64_t	continued_count;	// switches to a continued chain (a planned handover that needed no snapshot)
 	int64_t		continued_unix;
 	std::string	continued_hid;
+	bool		dial;				// mode = dial: the extra status fields are written
+	int64_t		last_hello_unix;	// the last hello that was adopted
+	std::string	connected_from;		// the master's address of the adopted connection
+	// HOLD_COPY (STANDBY-RESEED-POLICY)
+	bool		hold;				// the copy is kept untouched and nothing is applied until the user resets it
+	std::string	hold_reason;
+	std::string	hold_kind;
+	int64_t		hold_since_unix;
+	bool		latch_set;			// a first seed was started in this data directory (never cleared)
+	int64_t		caught_up_unix;		// the last time the cursor was confirmed at the source's position (0 = never)
+	int64_t		progress_unix;		// the last time the cursor moved (0 = never in this process)
+	bool		reset_pending;		// the user asked for an initialization that is not finished
+	uint64_t	reset_count;		// initializations finished in this data directory (read back from STANDBY_RESET_LOG at start)
+	int64_t		reset_unix;
+	std::string	reset_reason;
+	// TAIL DRAIN (mode = dial; standby_retire_policy.h)
+	uint64_t	retire_drained;		// old master sessions read to their S, applied durably and acknowledged
+	int64_t		retire_drained_unix;
+	uint64_t	retire_last_s;		// the S of the last one
+	uint64_t	retire_holds;		// new masters' hellos held (repl_dial_wait)
+	uint64_t	retire_hold_timeouts;	// holds that ended by the limit (the old session was dropped, the hello adopted)
+	unsigned	retire_holding;		// 1 while a hello is held
 	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
-		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0) {}
+		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0), dial(false), last_hello_unix(0),
+		hold(false), hold_since_unix(0), latch_set(false), caught_up_unix(0), progress_unix(0), reset_pending(false), reset_count(0), reset_unix(0),
+		retire_drained(0), retire_drained_unix(0), retire_last_s(0), retire_holds(0), retire_hold_timeouts(0), retire_holding(0) {}
 };
+
+/**
+ *	How long the data the source holds may be ahead of this copy, in seconds: the time since the copy was last
+ *	confirmed at the source's position. LSNs are not time, so this is the RPO estimate an alert uses; the LSN
+ *	difference is the supporting number. -1 = never confirmed in this process.
+ */
+inline long long rpo_estimate_seconds(const partition_status& s, int64_t now_unix) {
+	// a held copy counts from the hold's start and from nothing else: that time is persisted, and a confirmation
+	// seen later in this process (against a source of another line) must not move the base, or the estimate would
+	// shrink (and differ before and after a restart). Not held: from the last confirmation.
+	const int64_t since = (s.hold && s.hold_since_unix > 0) ? s.hold_since_unix : s.caught_up_unix;
+	if (since <= 0) {
+		return -1;
+	}
+	return now_unix >= since ? (long long)(now_unix - since) : 0;
+}
+
+/** Seconds since the cursor last moved; a held copy that this process never saw move counts from the hold. -1 = unknown. */
+inline long long progress_age_seconds(const partition_status& s, int64_t now_unix) {
+	const int64_t since = s.progress_unix > 0 ? s.progress_unix : (s.hold ? s.hold_since_unix : 0);
+	return since > 0 && now_unix >= since ? (long long)(now_unix - since) : -1;
+}
 
 /**
  *	One `key=value` line per partition (also the content of STANDBY_STATUS).
@@ -1088,7 +1612,7 @@ struct partition_status {
  *	contact_age_seconds is the time since the last contact (-1 = never).
  */
 inline std::string format_status(const partition_status& s, int64_t now_unix) {
-	char b[2048];
+	char b[3072];
 	const uint64_t lag = s.source_latest > s.cursor ? s.source_latest - s.cursor : 0;
 	const long long lag_s = (s.behind_since_unix > 0 && now_unix >= s.behind_since_unix) ? (long long)(now_unix - s.behind_since_unix) : 0;
 	const long long age = s.last_contact_unix > 0 ? (long long)(now_unix - s.last_contact_unix) : -1;
@@ -1096,11 +1620,15 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 	const std::string reason = detail::token(s.failclosed_reason);
 	const std::string error = detail::token(s.last_error);
 	const std::string continued_hid = detail::token(s.continued_hid);
+	const std::string hold_reason = detail::token(s.hold_reason);
+	const std::string hold_kind = detail::token(s.hold_kind);
+	const std::string reset_reason = detail::token(s.reset_reason);
 	snprintf(b, sizeof(b),
 		"standby partition=%d phase=%s source=%s epoch=%s incarnation=%s master_id=%s cursor=%llu source_latest=%llu "
 		"lag_lsn=%llu lag_seconds=%lld contact_age_seconds=%lld snapshots=%llu snapshot_bytes=%llu snapshot_last_ms=%llu "
 		"snapshot_last_unix=%lld failclosed_count=%llu failclosed_reason=%s failclosed_unix=%lld last_error=%s "
-		"continued_count=%llu continued_unix=%lld continued_hid=%s",
+		"continued_count=%llu continued_unix=%lld continued_hid=%s hold=%d hold_reason=%s hold_kind=%s hold_since_unix=%lld "
+		"latch=%d progress_age_seconds=%lld rpo_estimate_seconds=%lld reset_pending=%d reset_count=%llu reset_unix=%lld reset_reason=%s",
 		s.partition, s.phase.empty() ? dash : s.phase.c_str(), s.source.empty() ? dash : s.source.c_str(),
 		s.epoch.empty() ? dash : s.epoch.c_str(), s.incarnation.empty() ? dash : s.incarnation.c_str(),
 		s.master_id.empty() ? dash : s.master_id.c_str(),
@@ -1110,10 +1638,98 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 		reason.empty() ? dash : reason.c_str(), (long long)s.failclosed_unix,
 		error.empty() ? dash : error.c_str(),
 		(unsigned long long)s.continued_count, (long long)s.continued_unix,
-		continued_hid.empty() ? dash : continued_hid.c_str());
-	return b;
+		continued_hid.empty() ? dash : continued_hid.c_str(),
+		s.hold ? 1 : 0, hold_reason.empty() ? dash : hold_reason.c_str(), hold_kind.empty() ? dash : hold_kind.c_str(),
+		(long long)s.hold_since_unix, s.latch_set ? 1 : 0,
+		progress_age_seconds(s, now_unix),
+		rpo_estimate_seconds(s, now_unix), s.reset_pending ? 1 : 0, (unsigned long long)s.reset_count, (long long)s.reset_unix,
+		reset_reason.empty() ? dash : reset_reason.c_str());
+	std::string out = b;
+	if (s.dial) {
+		// reverse dial: how the master reached this standby (appended: the pull line is unchanged)
+		char d[512];
+		const std::string from = detail::token(s.connected_from);
+		snprintf(d, sizeof(d), " mode=dial last_hello_unix=%lld connected_from=%s", (long long)s.last_hello_unix, from.empty() ? dash : from.c_str());
+		out += d;
+		snprintf(d, sizeof(d), " retire_drained=%llu retire_drained_unix=%lld retire_last_s=%llu retire_holds=%llu retire_hold_timeouts=%llu retire_holding=%u",
+			(unsigned long long)s.retire_drained, (long long)s.retire_drained_unix, (unsigned long long)s.retire_last_s,
+			(unsigned long long)s.retire_holds, (unsigned long long)s.retire_hold_timeouts, s.retire_holding);
+		out += d;
+	}
+	return out;
 }
 // }}}
+
+/**
+ *	The same state as Prometheus text exposition (the textfile-collector format), one partition. The standby has no
+ *	socket of its own: this file is what its host's metrics agent reads (docs/WAL_STANDBY_FOLLOW.md "metrics").
+ *	flare_standby_hold is 1 while the copy is held; the `kind` label is the class (hold_kind) and `reason` the verdict.
+ *	Every series carries `partition`.
+ */
+inline std::string format_metrics(const partition_status& s, int64_t now_unix) {
+	char p[32];
+	snprintf(p, sizeof(p), "%d", s.partition);
+	const std::string L = std::string("{partition=\"") + p + "\"}";
+	std::string o;
+	char b[512];
+	const uint64_t lag = s.source_latest > s.cursor ? s.source_latest - s.cursor : 0;
+	const long long age = s.last_contact_unix > 0 ? (long long)(now_unix - s.last_contact_unix) : -1;
+	const long long prog = progress_age_seconds(s, now_unix);
+	const long long hold_age = s.hold && s.hold_since_unix > 0 && now_unix >= s.hold_since_unix ? (long long)(now_unix - s.hold_since_unix) : 0;
+	struct { const char* name; const char* help; const char* type; } defs[] = {
+		{ "flare_standby_hold", "1 while the copy is held (kept untouched, nothing applied) until the user resets it", "gauge" },
+		{ "flare_standby_hold_seconds", "seconds since the hold began (0 when not held)", "gauge" },
+		{ "flare_standby_latch", "1 once a first seed was started in this data directory", "gauge" },
+		{ "flare_standby_reset_pending", "1 while a user initialization request is not finished", "gauge" },
+		{ "flare_standby_resets_total", "initializations finished by this process", "counter" },
+		{ "flare_standby_cursor_lsn", "the applied position", "gauge" },
+		{ "flare_standby_source_lsn", "the source's position at the last contact", "gauge" },
+		{ "flare_standby_lag_lsn", "source_lsn - cursor_lsn (not a time)", "gauge" },
+		{ "flare_standby_last_contact_age_seconds", "seconds since the last reply of the source (-1 = never)", "gauge" },
+		{ "flare_standby_last_progress_age_seconds", "seconds since the cursor last moved (-1 = unknown; a held copy counts from the hold)", "gauge" },
+		{ "flare_standby_rpo_estimate_seconds", "seconds since the copy was last confirmed at the source's position (-1 = unknown; a held copy counts from the hold)", "gauge" },
+		{ "flare_standby_snapshots_total", "snapshots taken by this process", "counter" },
+		{ "flare_standby_continued_total", "planned handovers continued without a snapshot", "counter" },
+		{ "flare_standby_failclosed_total", "times the follower stopped applying", "counter" },
+	};
+	const std::string vals[] = {
+		s.hold ? "1" : "0", detail::u64s((uint64_t)hold_age), s.latch_set ? "1" : "0", s.reset_pending ? "1" : "0",
+		detail::u64s(s.reset_count), detail::u64s(s.cursor), detail::u64s(s.source_latest), detail::u64s(lag),
+		(age < 0 ? std::string("-1") : detail::u64s((uint64_t)age)), (prog < 0 ? std::string("-1") : detail::u64s((uint64_t)prog)),
+		(rpo_estimate_seconds(s, now_unix) < 0 ? std::string("-1") : detail::u64s((uint64_t)rpo_estimate_seconds(s, now_unix))),
+		detail::u64s(s.snapshots), detail::u64s(s.continued_count), detail::u64s(s.failclosed_count),
+	};
+	for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+		snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s %s\n", defs[i].name, defs[i].help, defs[i].name, defs[i].type);
+		o += b;
+		o += std::string(defs[i].name) + L + " " + vals[i] + "\n";
+	}
+	if (s.hold) {
+		// the class and the reason as labels of one series: an alert groups by kind, a reader sees the reason
+		const std::string kind = s.hold_kind.empty() ? std::string("other") : detail::token(s.hold_kind);
+		std::string reason = detail::token(s.hold_reason);
+		for (size_t i = 0; i < reason.size(); i++) {
+			if (reason[i] == '"' || reason[i] == '\\') reason[i] = '_';
+		}
+		o += "# HELP flare_standby_hold_info why the copy is held\n# TYPE flare_standby_hold_info gauge\n";
+		o += std::string("flare_standby_hold_info{partition=\"") + p + "\",kind=\"" + kind + "\",reason=\"" + reason + "\"} 1\n";
+	}
+	if (s.dial) {
+		// the tail drain: how a planned handover reached this standby (dial mode only)
+		struct { const char* name; const char* help; const char* type; std::string val; } rd[] = {
+			{ "flare_standby_retire_drained_total", "old master sessions read to their last position S, applied durably and acknowledged", "counter", detail::u64s(s.retire_drained) },
+			{ "flare_standby_retire_holds_total", "new master hellos held until the old session was read to its end", "counter", detail::u64s(s.retire_holds) },
+			{ "flare_standby_retire_hold_timeouts_total", "holds that ended by the limit (the old tail was not completed)", "counter", detail::u64s(s.retire_hold_timeouts) },
+			{ "flare_standby_retire_holding", "1 while a new master's hello is held", "gauge", detail::u64s(s.retire_holding) },
+		};
+		for (size_t i = 0; i < sizeof(rd) / sizeof(rd[0]); i++) {
+			snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s %s\n", rd[i].name, rd[i].help, rd[i].name, rd[i].type);
+			o += b;
+			o += std::string(rd[i].name) + L + " " + rd[i].val + "\n";
+		}
+	}
+	return o;
+}
 
 }	// namespace wal_standby
 }	// namespace flare

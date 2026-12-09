@@ -171,6 +171,13 @@ spec:
   {{- fail (printf "cluster.externalFollower.peers: %q is not an IPv4 address (no port, no CIDR, no host name)" (toString $ip)) }}
   {{- end }}
   {{- end }}
+  {{- /* a dial target is also a peer (the dial connection is counted, capped and alerted like any external follower) */}}
+  {{- $efPeers := (.peers | default list) | toStrings }}
+  {{- range $d := (.dial | default list) }}
+  {{- if not (has (toString $d.host) $efPeers) }}
+  {{- fail (printf "cluster.externalFollower.dial: host %q must also be listed in cluster.externalFollower.peers" (toString $d.host)) }}
+  {{- end }}
+  {{- end }}
   externalFollower:
     {{- toYaml . | nindent 4 }}
   {{- end }}

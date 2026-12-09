@@ -15,12 +15,19 @@ open FlareOperator.Kubectl
 -- kubectl helpers
 -- ===========================================================================
 
+/-- The shell command that feeds `yaml` to `sink` on stdin. The YAML goes through a single-quoted
+    shell word: its own single quotes (a pod script's `printf '...'`) are closed, escaped and
+    reopened, or the shell eats them (and the `\n` of a printf format with them); printf, not echo:
+    a dash echo turns `\n` into a newline. -/
+def applyStdinShell (yaml : String) (sink : String := "kubectl apply -f -") : String :=
+  s!"printf '%s\\n' '{yaml.replace "'" "'\\''"}' | {sink}"
+
 /-- Apply YAML from stdin via kubectl. -/
 def kubectlApplyStdin (yaml : String) : IO (Except String String) := do
   try
     let result ← IO.Process.output {
       cmd := "sh"
-      args := #["-c", s!"echo '{yaml}' | kubectl apply -f -"]
+      args := #["-c", applyStdinShell yaml]
     }
     if result.exitCode == 0 then
       return .ok result.stdout

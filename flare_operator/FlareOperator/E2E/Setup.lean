@@ -164,6 +164,11 @@ structure ClusterConfig where
       relocate to. (Ported from the node-operations harness, source
       f3861b0e77e343079d52b9fa026345d9d211a459.) -/
   multiNode : Bool := false
+  /-- Flared pods per data worker with `multiNode`. 1 (the default): one per
+      worker (required pod anti-affinity). More: a hard hostname spread
+      (maxSkew 1) puts partitions x replicas / workers pods on each worker —
+      the 3 workers x 2 pods layout of the node-aware placement suite. -/
+  podsPerWorker : Nat := 1
   /-- A PodDisruptionBudget over the flared pods, as the chart renders it
       (`cluster.pdb.maxUnavailable`); `none` = no PDB (most suites). -/
   pdbMaxUnavailable : Option Nat := none
@@ -264,18 +269,21 @@ def nodeSelectorBlock (cfg : ClusterConfig) (indent : Nat) : String :=
     control-plane (tolerating its taint); flared pods on the data workers, one
     per worker. `flaredLabel` = the flared pods' cluster label, `none` for
     infrastructure pods. -/
-def multiNodeBlock (indent : Nat) (flaredLabel : Option String) : String :=
+def multiNodeBlock (indent : Nat) (flaredLabel : Option String) (perWorker : Nat := 1) : String :=
   let pad := String.mk (List.replicate indent ' ')
   match flaredLabel with
   | none =>
     s!"\n{pad}nodeSelector:\n{pad}  node-role.kubernetes.io/control-plane: \"\"\n{pad}tolerations:\n{pad}  - key: node-role.kubernetes.io/control-plane\n{pad}    operator: Exists\n{pad}    effect: NoSchedule"
   | some sel =>
+    if perWorker > 1 then
+      s!"\n{pad}nodeSelector:\n{pad}  flare-e2e/data: \"true\"\n{pad}topologySpreadConstraints:\n{pad}  - maxSkew: 1\n{pad}    topologyKey: kubernetes.io/hostname\n{pad}    whenUnsatisfiable: DoNotSchedule\n{pad}    labelSelector:\n{pad}      matchLabels:\n{pad}        cluster: {sel}"
+    else
     s!"\n{pad}nodeSelector:\n{pad}  flare-e2e/data: \"true\"\n{pad}affinity:\n{pad}  podAntiAffinity:\n{pad}    requiredDuringSchedulingIgnoredDuringExecution:\n{pad}      - labelSelector:\n{pad}          matchLabels:\n{pad}            cluster: {sel}\n{pad}        topologyKey: kubernetes.io/hostname"
 
 /-- Required node affinity (pool In, hostname NotIn avoidNodes) and, for the
     flared pods, required co-location with each other. Empty when unset. -/
 def placementBlock (cfg : ClusterConfig) (indent : Nat) (colocateLabel : Option String) : String :=
-  if cfg.multiNode then multiNodeBlock indent colocateLabel else
+  if cfg.multiNode then multiNodeBlock indent colocateLabel cfg.podsPerWorker else
   if cfg.nodeHost.isSome || (cfg.avoidNodes.isEmpty && cfg.nodePool.isNone) then "" else
   let pad := String.mk (List.replicate indent ' ')
   let pool := match cfg.nodePool.map (·.splitOn "=") with

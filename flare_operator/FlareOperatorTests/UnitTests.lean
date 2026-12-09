@@ -43,6 +43,7 @@ import FlareOperatorTests.UnitTestsHandover
 import FlareOperatorTests.UnitTestsRolling
 import FlareOperatorTests.UnitTestsAbsentWindow
 import FlareOperatorTests.UnitTestsNodeGuard
+import FlareOperatorTests.UnitTestsPlacement
 import FlareOperatorTests.UnitTestsFailover
 import FlareOperatorTests.UnitTestsNodeMove
 import FlareOperatorTests.UnitTestsNodeMoveVolume
@@ -3133,6 +3134,52 @@ private def checkStaleR3RefillUntracked (ctx : Ctx) : IO Unit := do
       && never ((fLegacy "needs_rebuild" "m" "5:x").replace "reason x" "reason lineage differs: copy N1, master m M2") (some "m")
       && never rb none)
 
+-- ─── a recreated EMPTY master vs. the revalidating copies that hold the data ──
+
+/-- node-ops-placement-spread 48189241288: a master pod deleted without the
+    node guard came back empty under the same name before any tick saw it
+    gone. It re-registers as Slave/Prepare with lastMasterOf; the Active
+    slaves, whose map has no master now, read `revalidating`. On a backend
+    without copy evidence that is `unknown` (never promoted) while the empty
+    pod is `empty` (promotable). With data in the partition the refill must
+    not crown the empty pod over them, whether or not their data was read. -/
+private def checkRecreatedEmptyMaster (ctx : Ctx) : IO Unit := do
+  let rev := fun (items : Nat) =>
+    s!"STAT repl_read_source_eligible 0\r\nSTAT repl_read_source_state revalidating\r\nSTAT curr_items {items}\r\nEND\r\n"
+  let kEmpty := "STAT repl_read_source_eligible 0\r\nSTAT repl_read_source_state none\r\nSTAT curr_items 0\r\nEND\r\n"
+  let st := fun (g : FlareState) =>
+    ({ holdState with nodeMap := [("m", holdNode .Slave .Prepare 0 "m" 0), ("f", holdNode .Slave .Active 0 "f"),
+                                  ("g", holdNode .Slave g 0 "g")] }).rebuildPartitionMap
+  let obs : PromotionEvidence.Observed :=
+    { mapPrepare := false, mapActive := true, podReady := true, partitionHasMaster := false,
+      lastMasterHistory := some ("M", "2:e") }
+  check ctx "recreated empty master: the empty pod is promotable (empty), the revalidating copies are not (unknown)"
+    (PromotionEvidence.classify (some kEmpty) obs == .empty
+      && (match PromotionEvidence.classify (some (rev 30)) obs with | .unknown _ => true | _ => false))
+  let live := ["m", "f", "g"]
+  let replies := [("m", kEmpty), ("f", rev 30), ("g", rev 30)]
+  let (aM, _) := staleR3Refill (st .Active) replies live ["f", "g"] ["m"] []
+  check ctx "recreated empty master: both slaves read WITH data: the empty pod is not crowned"
+    (aM == none)
+  let (bM, _) := staleR3Refill (st .Active) replies live ["f"] ["m"] []
+  check ctx "recreated empty master: one slave read with data, one unread: not crowned"
+    (bM == none)
+  let (cM, _) := staleR3Refill (st .Active) replies live [] ["m"] []
+  check ctx "recreated empty master: the Active slaves are live but UNREAD (not read empty): the empty pod waits for them"
+    (cM == none)
+  let (dM, _) := staleR3Refill (st .Active) replies live [] ["m", "f"] []
+  check ctx "recreated empty master: one slave read empty, the other still unread: not crowned"
+    (dM == none)
+  let (eM, _) := staleR3Refill (st .Active) [("m", kEmpty), ("f", rev 0), ("g", rev 0)] live [] ["m", "f", "g"] []
+  check ctx "recreated empty master: every copy READ empty (a cluster with no data): the empty pod is crowned as before"
+    (eM == some "m")
+  let (fM, _) := staleR3Refill (st .Prepare) [("m", kEmpty), ("f", rev 0)] live [] ["m", "f"] []
+  check ctx "recreated empty master: an unread PREPARE slave (mid-rebuild, never probed) does not hold it: no deadlock"
+    (fM == some "m")
+  let (gM, _) := staleR3Refill (st .Active) replies ["m", "f"] [] ["m", "f"] []
+  check ctx "recreated empty master: a slave whose pod is gone is not 'unread live' (dead detection and the data guard own that case)"
+    (gM == some "m")
+
 -- ─── promotion by reason (decision 2026-10-08) ────────────────────────────
 
 private def checkPromotionEvidence (ctx : Ctx) : IO Unit := do
@@ -3740,6 +3787,8 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNodeGuard.results do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsPlacement.results do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsFailover.results do
     check ctx name ok
   for (name, ok) in (← FlareOperator.UnitTestsFailover.probeResults) do
@@ -3815,6 +3864,7 @@ def run : IO UInt32 := do
   checkPromotionEvidence ctx
   checkStaleR3Refill ctx
   checkStaleR3RefillUntracked ctx
+  checkRecreatedEmptyMaster ctx
   checkMigrationForwardGate ctx
   checkSnapshotPushSwitch ctx
   checkIndexProbe ctx

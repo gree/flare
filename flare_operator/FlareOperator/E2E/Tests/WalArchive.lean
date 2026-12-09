@@ -50,6 +50,11 @@
       value, none deleted that came back), and the replay applied at least
       the writes made after the base (so the archive, not the base alone,
       produced them).
+  T7  a stand-in backup Job (name prefix `<cluster>-backup-`) is active while
+      the archiver needs a base: no `<cluster>-backup-wal-*` Job is created,
+      and one is after the Job ends; a backup Job started while the operator
+      Service has no endpoints (the delay of a NetworkPolicy that does not
+      know the new pod yet) retries its connections and succeeds.
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -1052,6 +1057,96 @@ private def exactRestoreTest : IO TestResult := do
   c.event s!"SUMMARY T6: base seq {base0.2.1}; {t6Before.length} writes before, {t6After.length} after; expected {want.size} keys; replay applied(max) {appliedMax}; copies checked {checked}; failures {fails.length}"
   if fails.isEmpty then return .pass else return .fail (String.intercalate "; " fails)
 
+/-! ## T7: no base request while a backup Job runs; a late-recognised pod is retried -/
+
+private def holdJobYaml : String := s!"apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {cluster}-backup-hold
+  namespace: {nsName}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: hold
+          image: {backupImage}
+          imagePullPolicy: IfNotPresent
+          command: [\"sleep\", \"50\"]
+"
+
+private def walJobs : IO (List String) :=
+  return (← jobNames).filter (containsSubstr · s!"{cluster}-backup-wal-")
+
+/-- A merge patch of the operator Service's selector. The cut adds a key nothing
+    matches; putting it back means removing that key (`null`): a merge patch
+    with the original keys would leave the added one in place, and the Service
+    would stay without endpoints. -/
+private def patchSelector (entry : String) : IO Bool := do
+  match ← kubectl ["patch", "svc", cfg.operatorName, "-n", nsName, "--type=merge", "-p",
+      s!"\{\"spec\":\{\"selector\":\{{entry}}}}"] with
+  | .ok _ => return true
+  | .error _ => return false
+
+private def overlapRetryTest : IO TestResult := do
+  let c := ctx "overlap-retry"
+  c.conditions ["T7: a base is not requested while a backup Job is active, and is requested after it ends",
+    "T7: a backup Job whose first connections are refused (operator Service without endpoints) retries and succeeds"]
+  if !(← waitFollowing "a chain is followed" 600) then
+    return .fail (notSetUp s!"the archive is not following a chain: {repr (← readArch)}")
+  let some pod ← archiverPod | return .fail (notSetUp "no archiver pod")
+  let some (_, baseSeq, _) ← latestBase | return .fail (notSetUp "no base in the bucket")
+  let mut fails : List String := []
+  -- (a) overlap: a backup Job is active, the archiver wants a base
+  let walBefore ← walJobs
+  match ← applyText "hold-job" holdJobYaml with
+  | .ok _ => pure ()
+  | .error e => return .fail (notSetUp s!"the stand-in backup Job: {e.take 200}")
+  match ← kubectl ["exec", pod, "-n", nsName, "-c", "upload", "--", "sh", "-c",
+      s!"echo 'forced {baseSeq} 0' > /wal/p0/out/needs-base; rm -f /wal/rebase-at"] with
+  | .ok _ => pure ()
+  | .error e => return .fail (notSetUp s!"needs-base could not be forced: {e.take 200}")
+  -- the forced mark clears only for a base NEWER than its lsn (`baseSeq`); an idle
+  -- cluster's next base has the same seq, so the archiver would ask again and again
+  let some ip ← masterIp | return .fail (notSetUp "no master's address")
+  let nW ← writeKeys cfg.debugPod nsName ip cfg.flarePort "t7" 20
+  if nW == 0 then return .fail (notSetUp "no write was answered: the next base cannot be newer")
+  IO.sleep 25000   -- several 5 s passes
+  let walDuring ← walJobs
+  let upLog ← match ← kubectl ["logs", pod, "-n", nsName, "-c", "upload", "--tail=100"] with
+    | .ok l => pure l | .error _ => pure ""
+  let blocked := containsSubstr upLog "backup job still running"
+  c.event s!"while the Job runs: wal jobs {walBefore} -> {walDuring}; archiver said 'still running': {blocked}"
+  if walDuring != walBefore then fails := fails ++ [s!"a base was requested while a backup Job was active: {walDuring}"]
+  if !blocked then fails := fails ++ ["the archiver did not log that it is holding back (needs-base was not seen?)"]
+  discard <| kubectl ["delete", "job", s!"{cluster}-backup-hold", "-n", nsName, "--wait=false"]
+  let asked ← waitForCondition "the base is requested once the Job is gone" 120 do
+    return (← walJobs).length > walBefore.length
+  if !asked then fails := fails ++ ["no base was requested after the backup Job ended"]
+  let back ← waitFollowing "a chain is followed on the new base" 420 (newerBase := 0)
+  if !back then fails := fails ++ ["the archive did not follow a chain again after the new base"]
+  -- (b) retry: the operator is unreachable for the first seconds of the Job
+  if !(← patchSelector "\"e2e-no-endpoints\":\"x\"") then return .fail (notSetUp "the operator Service could not be cut")
+  let name := s!"{cluster}-backup-e2e-retry"
+  let created ← kubectl ["create", "job", name, s!"--from=cronjob/{cluster}-backup", "-n", nsName]
+  IO.sleep 15000
+  let restored ← patchSelector "\"e2e-no-endpoints\":null"
+  if !restored then return .fail "the operator Service selector could not be restored"
+  if let .error e := created then return .fail (notSetUp s!"could not create job {name}: {e.take 200}")
+  let ok ← waitForCondition s!"backup job {name} succeeded" 300 do
+    match ← kubectlGetJsonpath "job" name nsName "{.status.succeeded}" with
+    | .ok v => return v.trim == "1"
+    | .error _ => return false
+  let log ← match ← kubectl ["logs", s!"job/{name}", "-n", nsName, "--tail=60"] with
+    | .ok l => pure l | .error e => pure s!"(no log: {e.take 100})"
+  let retried := containsSubstr log "retrying in"
+  c.event s!"retry job: succeeded={ok}, retried={retried}"
+  if !ok then fails := fails ++ [s!"the backup Job did not succeed after the delay: {log.take 500}"]
+  if !retried then fails := fails ++ ["the Job's log shows no retry: the connection was not refused (seam not effective)"]
+  c.event s!"SUMMARY T7: wal jobs {walBefore.length} -> {walDuring.length} while a Job ran, asked after={asked}, retry job succeeded={ok}, retried={retried}"
+  if fails.isEmpty then return .pass else return .fail (String.intercalate "; " fails)
+
 /-! ## The suite -/
 
 private def setupInfra : IO Unit := do
@@ -1097,7 +1192,8 @@ def suite : TestSuite :=
       { name := "T3 on/off: walArchive false/true recreates only the archiver; flared pods untouched; the archive resumes after the last segment", run := toggleTest },
       { name := "T4 offline replay: until time, interrupted replay continues, an incomplete archive exits 4, a database past the base is refused", run := replayTest },
       { name := "T5 the restore refuses an incomplete archive (corrupt newest segment) until accept-incomplete is set", run := refuseTest },
-      { name := "T6 exact restore: base + archive give back exactly the written keys and values (overwrites, deletes, rewrites) on every copy", run := exactRestoreTest }
+      { name := "T6 exact restore: base + archive give back exactly the written keys and values (overwrites, deletes, rewrites) on every copy", run := exactRestoreTest },
+      { name := "T7 backup overlap and retry: no base request while a backup Job runs; a Job whose connections are refused at first still succeeds", run := overlapRetryTest }
     ] }
 
 end FlareOperator.E2E.Tests.WalArchive

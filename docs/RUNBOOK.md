@@ -2182,6 +2182,119 @@ the Service selector loses the serving label requirement.
   moved and nothing is changed for it: `FlareCordonMoveBlocked`, its eviction
   stays held, it keeps serving; the move starts by itself when a node appears.
 
+## FlarePlacementNotSpread (warning, ticket) {#placement-spread}
+
+**What it means.** The operator reads the Kubernetes node of every flared pod
+and gives copies and masters to pods so that one node failure costs the
+least: a new copy goes to a pod on a node that holds **no other copy of the
+same partition**, and a master (a promotion, a handover successor, a refill)
+goes to a pod on a node that holds **no other partition's master**. These
+are preferences: when no candidate satisfies them the operator proceeds as
+before, and nothing that guards data (a live Active slave, promotion
+evidence, the proven order of followers, `minCopies`) is relaxed for them.
+Example, 3 nodes × 2 pods, 2 partitions × 3 copies: each node ends with one
+copy of partition 0 and one of partition 1, and the two masters on two
+different nodes.
+
+The alert says the layout is not that: the FlareCluster condition
+`PlacementSpread` is `False`
+
+```bash
+kubectl get flarecluster <name> -o jsonpath='{.status.conditions[?(@.type=="PlacementSpread")]}'
+```
+
+| reason | meaning |
+|---|---|
+| `CopiesShareNode` | two or more copies (master or replica, not Down) of one partition are on one node; one node failure takes both. The message lists `partition N: copies <pods> are all on node <node>` |
+| `MastersShareNode` | two or more masters are on one node; one node failure fails two partitions over at once. The message lists the masters and the node |
+| `CopiesAndMastersShareNode` | both |
+| `Spread` (`True`) | every partition's copies and every master are on different nodes |
+
+It is checked every 30 seconds; a clash must be seen in two checks in a row
+before the condition and the Event `FlarePlacementNotSpread` say so (a
+handover in progress is not reported), and the alert fires after 30 minutes
+of it. A clash is reported only where it could be avoided, that is, where
+the pods concerned can be given nodes that are all different (a perfect
+matching of pods to nodes). For the copies of one partition: every Master or
+Slave seat of that partition (not Down) gets a node of its own, out of the
+node it is on and the nodes it could be run on; only that partition's seats
+count, never the nodes of other partitions' pods. For the masters: every
+master gets a node of its own, out of the node it is on, the nodes it could
+be run on, and the nodes of the Active slaves of its partition (a handover
+could make that copy the master). This is conservative for masters: the
+move the operator would actually make may differ, and a clash is not
+reported when no such assignment exists. Two seats that can only be on node
+A, with a third that could move to C, are not reported: the count of nodes
+is 3 but the overlap cannot be solved. A node counts when the cordon move's own check accepts it
+for the pod: Ready, not cordoned, no taint the pod does not tolerate,
+nodeSelector and required nodeAffinity and required podAntiAffinity
+satisfied, the pod's requests free, and, for a pod with a claim, inside its
+volume's nodeAffinity (a pod bound to its node by its data has no other
+place). So 3 copies on nodes A and B with an eligible empty node C **is**
+reported, and with C cordoned, NotReady, tainted or full it is not (there is
+no place to move to). If the nodes or the pods cannot be read, only the nodes
+the pods are on count and the condition's message says so (it then reports
+less, never more). Pods whose node is not known (Pending) are left out.
+
+**The operator only reports. It changes no pod, claim or role to repair a
+layout** (user decision 2026-12-09): the repair below is done by a person,
+for copies at a low-load time and on the user's instruction. No setting
+turns the preference or the report off.
+
+**How the layout breaks.** A pod that is recreated or moved (a crash, a
+rolling replacement, a cordon move) keeps its role only by the operator's
+map; where the *scheduler* puts a pod is not chosen by the operator, and a
+pod that comes back as a proxy is seated by the rule above only if a seat of
+a suitable partition is open. A cluster created before the rule existed, or
+a failover with only one candidate, can leave a clash behind.
+
+**Masters on one node: hand one over (no data is copied).** The new master is
+a replica that already holds the copy, so no data moves for the new master.
+
+1. Pick the partition whose master to move: the partition that has a replica
+   on a node that holds no other master (the operator picks the same kind of
+   successor: it tries the replicas on master-free nodes first).
+2. `kubectl delete pod <that master pod>` once (without `--force`). The node
+   guard refuses it and starts the ordered handover
+   ([the node guard](#node-guard)); wait for `HANDOVER p<N> done` in the
+   operator log. **Do not repeat the delete**: the pod stays and, now a
+   proxy, is seated again as a replica of the new master.
+3. Check `PlacementSpread` is `True` after the next checks. If not, the new
+   master landed on a node that holds a master too (only such replicas were
+   accepted): repeat for another partition.
+
+**Copies on one node: re-create one of them on another node (a full copy).**
+This copies a whole partition (the size of one copy) into the pod that gets
+the seat, and while it runs the partition that gives up a copy has **one copy
+fewer**: do it at a low-load time, one pair at a time, only when every
+partition involved keeps at least `minCopies` caught-up copies, and only on
+the user's instruction.
+
+1. Find the pair in the message: partition P has copies on pods X and Y of
+   node N. Keep the master where it is (the master is never the pod to
+   re-create; if X is the master of P, re-create Y).
+2. Exchange Y's seat with a replica W of another partition Q: pick W so
+   that node N holds no copy of Q and W's node holds no copy of P (in the
+   3 × 2 example: partition 0 on pods a1, a2 of node A, partition 1 on pods
+   b1, b2 of node B; Y = a2, W = b2). Delete Y and W **together**, so both
+   come back as proxies before either is seated: the rule seats Y in the
+   partition that has no copy on node N (Q) and W in P. A pod deleted alone
+   is seated back into its old partition, the only open seat, which restores
+   the same layout — safe, but not a repair.
+3. Delete without `--force`; a replica needs no handover. Wait for both pods
+   to be Ready and Active (`kubectl get pods`, the operator log
+   `Prepare` → `Active`), then check `PlacementSpread`.
+
+The steps for copies are not automated and have not been run against a
+real cluster by this release's tests (the unit tests cover the seating
+rule; the E2E checks the rule, not this repair): treat step 2 as the
+outline and verify each pod's partition afterwards.
+
+**Cordon moves.** A pod moved off a cordoned node is placed by the
+Kubernetes scheduler, not by the operator; the operator's part is the
+master's successor (the same rule). After a move or a node replacement the
+condition tells whether the new layout still holds.
+
 ## Seeding a new cluster via cluster replication {#replication-seeding}
 
 Standing up a cluster whose data comes from another flare (classic or

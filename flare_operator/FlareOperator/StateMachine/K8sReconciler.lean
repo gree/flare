@@ -16,6 +16,7 @@
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.Flare.Protocol
 import FlareOperator.StateMachine.Reconciler
+import FlareOperator.StateMachine.Placement
 import FlareOperator.StateMachine.FailoverOrder
 
 namespace FlareOperator.K8sReconciler
@@ -82,7 +83,7 @@ inductive FlareReconcileStep where
 /-- Responses from the K8s API server. -/
 inductive K8sResponse where
   | CRDResponse (crd : Option FlareClusterView)
-  | PodListResponse (pods : List String) (zones : List (String × String)) (terminating : List String) (dataBearing : List String) (unhealthy : List String) (repairHeld : List String) (followUnfit : List String) (followUnproven : List String) (followRanked : List String) (knownEmpty : List String) (promotionBlocked : List String) (historyHolders : List (Nat × String)) (deadMasterReleased : List String)
+  | PodListResponse (pods : List String) (zones : List (String × String)) (nodes : List (String × String)) (terminating : List String) (dataBearing : List String) (unhealthy : List String) (repairHeld : List String) (followUnfit : List String) (followUnproven : List String) (followRanked : List String) (knownEmpty : List String) (promotionBlocked : List String) (historyHolders : List (Nat × String)) (deadMasterReleased : List String)
   | PatchResponse (success : Bool)
   | NoResponse
   deriving Repr
@@ -127,6 +128,8 @@ structure FlareReconcileState where
   livePodKeys : List String := []
   /-- nodeKey → zone, from the last pod listing ([] when topology unknown). -/
   podZones : List (String × String) := []
+  /-- nodeKey → Kubernetes node name, from the last pod listing ([] = unknown). -/
+  podNodes : List (String × String) := []
   deadNodeKeys : List String := []
   /-- Node keys of Terminating pods (deletionTimestamp set) this tick. Used to
       exclude a draining node from role re-assignment (it must stay a proxy). -/
@@ -1097,6 +1100,9 @@ structure SuccessorGates where
   standby : List String := []
   /-- Nodes read holding data this pass (the refill's last-resort tier). -/
   dataBearing : List String := []
+  /-- pod key → Kubernetes node (Placement): among the slaves the gates accept,
+      one on a node that holds no other partition's master is tried first. -/
+  nodes : List (String × String) := []
 
 /-- Keys the failover never promotes this pass. -/
 def SuccessorGates.excluded (g : SuccessorGates) (state : FlareClusterState) : List String :=
@@ -1115,7 +1121,8 @@ def SuccessorGates.excluded (g : SuccessorGates) (state : FlareClusterState) : L
     changes. -/
 def failoverCandidates (g : SuccessorGates) (state : FlareClusterState) : FlareClusterState :=
   deprioritizeStandbySlaves g.standby
-    (shapePromotionCandidates (g.excluded state) g.followRanked g.followUnproven state.rebuildPartitionMap)
+    (shapePromotionCandidates (g.excluded state) g.followRanked g.followUnproven
+      (Placement.shapeSlavesBySpread state.rebuildPartitionMap g.nodes))
 
 /-- This pass's gates, from the PodListResponse fields. -/
 def FlareReconcileState.successorGates (s : FlareReconcileState) : SuccessorGates :=
@@ -1123,7 +1130,7 @@ def FlareReconcileState.successorGates (s : FlareReconcileState) : SuccessorGate
     repairHeld := s.repairHeldKeys, followUnfit := s.followUnfitKeys,
     promotionBlocked := s.promotionBlockedKeys, followRanked := s.followRankedKeys,
     followUnproven := s.followUnprovenKeys, standby := s.standbyNodeKeys,
-    dataBearing := s.dataBearingKeys }
+    dataBearing := s.dataBearingKeys, nodes := s.podNodes }
 
 /-- Followers the masterless REFILL owns rather than the failover: excluded
     from the failover only as unfit (FollowEvidence, R3 source eligibility,
@@ -1357,11 +1364,15 @@ def detectDrainingNodesPure (state : FlareClusterState) (terminatingKeys : List 
     never by the corpse of the node that just failed. -/
 def assignProxiesPure (state : FlareClusterState) (crd : FlareClusterView)
     (livePodKeys : List String) (zones : List (String × String) := [])
-    (terminatingKeys : List String := []) (excludedKeys : List String := []) : FlareClusterState :=
-  state.nodeMap.foldl (init := state) fun currentState (nodeKey, node) =>
+    (terminatingKeys : List String := []) (excludedKeys : List String := [])
+    (nodes : List (String × String) := []) : FlareClusterState :=
+  -- the walk order puts proxies on node-distinct, master-free nodes first, so
+  -- the masters of a new cluster land on different nodes (Placement); with
+  -- no node known it is the node map's own order
+  (Placement.spreadProxyOrder nodes state terminatingKeys state.nodeMap).foldl (init := state) fun currentState (nodeKey, node) =>
     if node.role == FlareRole.Proxy && node.state != FlareState.Down
         && !terminatingKeys.contains nodeKey then
-      let (newState, _) := autoAssign currentState crd nodeKey node livePodKeys zones excludedKeys
+      let (newState, _) := autoAssign currentState crd nodeKey node livePodKeys zones excludedKeys nodes
       newState
     else
       currentState
@@ -1454,7 +1465,8 @@ def promoteMasterlessPartition (state : FlareClusterState) (pIdx : Nat)
     (dataBearingKeys : List String := []) (excludedKeys : List String := [])
     (holdUnfit : Bool := false) (knownEmptyKeys : List String := [])
     (blockedKeys : List String := []) (preferKey : Option String := none)
-    (rankedKeys : List String := []) (releasedKeys : List String := []) : FlareClusterState :=
+    (rankedKeys : List String := []) (nodes : List (String × String) := [])
+    (releasedKeys : List String := []) : FlareClusterState :=
   if FlareOperator.Reconciler.hasMasterForPartition state pIdx then state
   else
     -- within ONE tier (each still has to satisfy that tier's own condition):
@@ -1467,7 +1479,12 @@ def promoteMasterlessPartition (state : FlareClusterState) (pIdx : Nat)
       (FlareOperator.FailoverOrder.firstRanked rankedKeys state.nodeMap pred).orElse (fun _ =>
         (match preferKey with
           | some k => state.nodeMap.find? (fun (kv : String × FlareNode) => kv.1 == k && pred kv)
-          | none => none).orElse (fun _ => state.nodeMap.find? pred))
+          | none => none).orElse (fun _ =>
+            -- ties in map order: a copy on a node that holds no other
+            -- partition's master first (Placement), then the map's first
+            (state.nodeMap.find? (fun (kv : String × FlareNode) =>
+                pred kv && !Placement.hostsOtherMaster state nodes kv.1 (Int.ofNat pIdx))).orElse
+              (fun _ => state.nodeMap.find? pred)))
     -- SAF-10c: `excludedKeys` are followers KNOWN to hold an unusable copy
     -- (StateMachine/FollowEvidence); they are not "in sync" whatever their
     -- map state says. The data-bearing last-resort tiers below are left as
@@ -1560,11 +1577,11 @@ def promoteMasterlessPartitions (state : FlareClusterState) (crd : FlareClusterV
     (holdEnabled : Bool := false) (holdExpiredParts : List Nat := [])
     (knownEmptyKeys : List String := []) (blockedKeys : List String := [])
     (holders : List (Nat × String) := []) (rankedKeys : List String := [])
-    (releasedKeys : List String := []) : FlareClusterState :=
+    (nodes : List (String × String) := []) (releasedKeys : List String := []) : FlareClusterState :=
   (List.range crd.spec.partitions).foldl
     (fun s pIdx => promoteMasterlessPartition s pIdx livePodKeys standbyKeys dataBearingKeys excludedKeys
       (holdEnabled && !holdExpiredParts.contains pIdx) knownEmptyKeys blockedKeys (holders.lookup pIdx)
-      rankedKeys releasedKeys) state
+      rankedKeys nodes releasedKeys) state
 
 /-- Partitions left masterless because the refill held an unfit follower
     (see `promoteMasterlessPartition`): (partition, held follower keys). -/
@@ -1704,13 +1721,14 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
 
   | .AfterListPods =>
     match resp with
-    | .PodListResponse pods zones terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders deadMasterReleased =>
+    | .PodListResponse pods zones nodes terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders deadMasterReleased =>
       -- CRITICAL: Check grace period (Main.lean:355-359)
       if s.graceCycles > 0 then
         -- Still in startup grace period - skip dead node detection AND drain
         ({ s with reconcileStep := .AfterDetectDead,
                   livePodKeys := pods,
                   podZones := zones,
+                  podNodes := nodes,
                   dataBearingKeys := dataBearing,
                   knownEmptyKeys := knownEmpty,
                   unhealthyKeys := unhealthy,
@@ -1741,6 +1759,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
         ({ s with reconcileStep := .AfterDetectDead,
                   livePodKeys := pods,
                   podZones := zones,
+                  podNodes := nodes,
                   dataBearingKeys := dataBearing,
                   knownEmptyKeys := knownEmpty,
                   unhealthyKeys := unhealthy,
@@ -1834,7 +1853,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
           -- the drain guard refuses (and reports) rather than seating a
           -- copy of unknown currency.
           (shapePromotionCandidates (s.followUnfitKeys ++ s.followUnprovenKeys) s.followRankedKeys []
-            afterFailover.rebuildPartitionMap))
+            (Placement.shapeSlavesBySpread afterFailover.rebuildPartitionMap s.podNodes)))
         s.drainNodeKeys
     -- Masters the drain guard kept (no promotable successor): the partition
     -- will lose its only data-bearing node at grace expiry and the operator
@@ -1882,12 +1901,13 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
       -- otherwise be re-assigned a role here, undoing the drain (flapping).
       -- Also exclude nodes held by the replica-repair ledger: they must stay
       -- Proxy until they have applied that map (see repairHeldKeys).
-      let stateWithProxies := assignProxiesPure state crd s.livePodKeys s.podZones (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys
+      let stateWithProxies := assignProxiesPure state crd s.livePodKeys s.podZones (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys s.podNodes
       -- Refill partitions that lost every master to a total restart (all
       -- replicas re-registered as Slave/Prepare, so no proxy exists for
       -- autoAssign and no Down entry exists for failover).
       let stateWithMasters := promoteMasterlessPartitions stateWithProxies crd s.livePodKeys s.standbyNodeKeys s.dataBearingKeys s.followUnfitKeys
-        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.deadMasterReleasedKeys
+        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys
+        s.podNodes s.deadMasterReleasedKeys
       let holdEffects := refillHoldEffects stateWithProxies stateWithMasters crd s
       -- a partition still masterless after the refill: what the refill saw
       -- for each of its copies (CI 807ae59, history (5): a replica on the
@@ -2033,7 +2053,8 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
         if failoverKeys.isEmpty then clusterState
         else handleFailoverWithPromotion candidates failoverKeys
       let recovered := promoteMasterlessPartitions afterFailover crd s.livePodKeys [] s.dataBearingKeys s.followUnfitKeys
-        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.deadMasterReleasedKeys
+        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys
+        s.podNodes s.deadMasterReleasedKeys
       let refilled := (List.range crd.spec.partitions).filter (fun p =>
         !FlareOperator.Reconciler.hasMasterForPartition afterFailover p
           && FlareOperator.Reconciler.hasMasterForPartition recovered p)
@@ -2132,7 +2153,7 @@ theorem flareReconcileStep_decreases_measure (resp : K8sResponse)
     | NoResponse => right; simp [flareReconcileCore, h, flareReconcileTerminalBool]
   | AfterListPods =>
     cases resp with
-    | PodListResponse pods zones terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders deadMasterReleased =>
+    | PodListResponse pods zones nodes terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders deadMasterReleased =>
       simp only [flareReconcileCore, h]
       split <;> (left; simp [flareReconcileMeasure])
     | CRDResponse _ => right; simp [flareReconcileCore, h, flareReconcileTerminalBool]

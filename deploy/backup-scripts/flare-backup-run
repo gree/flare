@@ -24,6 +24,10 @@
 #      SNAPSHOT_AFTER_HOUR_UTC(default 0): the daily generation is created by
 #        the first SUCCESSFUL run at-or-after this UTC hour (e.g. 18 = first
 #        run after 18:00 UTC / 03:00 JST). Generations are named by UTC date.
+# Connections to the operator and flared are retried (about 60 s in all,
+# backing off 1 2 4 8 16 29 s) when they are refused or time out: a Job pod
+# is up a few seconds before the NetworkPolicy lets it through. A reply that
+# says ERROR is a protocol error and fails at once.
 # auth: keyless via AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE (OIDC), or any
 #       credentials aws-cli understands (env/secret).
 set -e
@@ -33,11 +37,30 @@ DATA_DIR="${DATA_DIR:-/data/flare}"
 KEEP_DAYS="${KEEP_DAYS:-14}"
 SNAPSHOT_AFTER_HOUR_UTC="${SNAPSHOT_AFTER_HOUR_UTC:-0}"
 
+NC="${NC:-nc}"; SLEEP="${SLEEP:-sleep}"   # test seams
+
+# send_retry HOST PORT TIMEOUT LINE: prints the reply. Only a failed
+# connection (refused, timed out) is retried; whatever answers is returned.
+send_retry() {
+  _delay=1; _spent=0
+  while :; do
+    if _out=$(printf '%s\r\n' "$4" | $NC -w "$3" "$1" "$2"); then
+      printf '%s\n' "$_out"; return 0
+    fi
+    [ "$_spent" -ge 60 ] && { echo "no connection to $1:$2 after ${_spent} s" >&2; return 1; }
+    [ $((_spent + _delay)) -gt 60 ] && _delay=$((60 - _spent))
+    echo "connection to $1:$2 failed, retrying in ${_delay} s" >&2
+    $SLEEP "$_delay"; _spent=$((_spent + _delay)); _delay=$((_delay * 2))
+  done
+}
+
 # ---- delta: one target pod per partition of the chosen role ----
 RC=0; [ "$BACKUP_ROLE" = "slave" ] && RC=1
 # NODE <name> <port> <role> <state> <partition> ...; role master=0 slave=1,
 # state Active=0. One Active node per partition ($6). Emits "<pod>:<partition>".
-TARGETS=$(printf 'node sync\r\n' | nc -w 5 "$OPERATOR_SVC" "$OPERATOR_PORT" \
+SYNC=$(send_retry "$OPERATOR_SVC" "$OPERATOR_PORT" 5 'node sync') \
+  || { echo "operator not reachable"; exit 1; }
+TARGETS=$(printf '%s\n' "$SYNC" \
   | awk -v rc="$RC" '/^NODE/ && $4==rc && $5==0 { part=$6; if (!(part in s)) { s[part]=1; split($2,a,"."); print a[1]":"part } }')
 [ -z "$TARGETS" ] && { echo "no backup targets for role=$BACKUP_ROLE via node sync"; exit 1; }
 
@@ -49,7 +72,7 @@ for T in $TARGETS; do
   DST="${BUCKET}/${CLUSTER}/latest/p${PART}"
 
   # 1) fresh consistent checkpoint
-  REPLY=$(printf 'backup %s\r\n' "$STAMP" | nc -w 30 "$HOST" "$FLARE_PORT" || true)
+  REPLY=$(send_retry "$HOST" "$FLARE_PORT" 30 "backup $STAMP" || true)
   case "$REPLY" in *ERROR*|"") echo "checkpoint FAILED on ${POD}"; FAIL=1; continue ;; esac
 
   # 2) copy the checkpoint out of the pod (intra-cluster)

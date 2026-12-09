@@ -453,8 +453,12 @@ theorem externalFollowerSnapshotMaxConcurrent_none (r : RocksdbConfigSpec) (h : 
 
 theorem externalFollowerDial_some (r : RocksdbConfigSpec) (v : List (String × Nat)) (h : r.externalFollowerDial = some v) :
     r.lines.count ("external-follower-dial = " ++ String.intercalate "," (v.map fun (h, p) => h ++ ":" ++ toString p)) = 1 :=
-  count_some r "external-follower-dial" (String.intercalate "," (v.map fun (h, p) => h ++ ":" ++ toString p))
-    (by simp [RocksdbConfigSpec.entries, h])
+  -- the value is spelled out with a typed binder: the pair pattern under `count_some`'s
+  -- argument was left with an unsolved type and the term did not elaborate
+  have hm : ("external-follower-dial",
+      some (String.intercalate "," (v.map fun ((a, b) : String × Nat) => a ++ ":" ++ toString b))) ∈ r.entries := by
+    simp [RocksdbConfigSpec.entries, h]
+  count_some r "external-follower-dial" _ hm
 
 theorem externalFollowerDial_none (r : RocksdbConfigSpec) (h : r.externalFollowerDial = none) :
     ∀ s, ("external-follower-dial = " ++ s) ∉ r.lines :=

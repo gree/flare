@@ -38,6 +38,44 @@ def casBound (remaining : Int) : Option Nat :=
 def leaseKept (identity holder : String) (expired : Bool) (epoch1 epoch2 : Nat) (remaining2 : Int) : Bool :=
   holder == identity && !expired && epoch1 == epoch2 && remaining2 > 0
 
+/-- How long a lease reading taken at `seenMs` may stand in for a fresh one
+    before the next CAS of the same tick. -/
+def leaseReuseMs : Nat := 1500
+
+/-- A reading started at `startedMs` may stand in for a fresh one at `nowMs`
+    only within `leaseReuseMs`. -/
+def leaseReusable (startedMs nowMs : Nat) : Bool := nowMs < startedMs + leaseReuseMs
+
+/-- The time left (s) of a lease at `nowMs`, from a reading of `ageSec` whose
+    kubectl call was started at `startedMs`; never overstated. `ageSec` is a
+    difference of two whole-second floors (real age < ageSec + 1: the `+ 1`),
+    and everything from the start of the call to `nowMs` is counted as
+    elapsed, rounded up, so the call's own processing delay is covered:
+    `dur − (ageSec + 1) − ⌈(nowMs − startedMs) / 1000⌉`. -/
+def leaseRemainingAt (dur ageSec startedMs nowMs : Nat) : Int :=
+  (dur : Int) - ageSec - 1 - ((nowMs - startedMs + 999) / 1000 : Nat)
+
+/-- Which status writes one tick of the drive makes, in order, before the map
+    it commits is published. Each is a record BEFORE the action it covers:
+    `phase` before the promotion commit (the entry is promoting, V2 not yet
+    committed) and `send` before every map this tick commits (act = send).
+    A tick that commits no map and starts no promotion writes nothing here
+    (the tick's own persist records what changed). Used by Main's drive for
+    both decisions, so a write is made exactly when its action is. -/
+def recordBeforeCommit (act : Action) (x : Entry) : Bool :=
+  act == .send && x.phase == .promoting && x.v2.isNone
+
+def recordBeforeSend (act : Action) : Bool := act == .send
+
+/-- The entry's tick may write with the CAS (`guarded`) and so reads the
+    lease; that read is started beside the tick's own reads of the pods
+    (not after them, when the first write needs it). It stands in only under
+    `leaseReusable` and its time left is counted from its start
+    (`leaseRemainingAt`): the same rules as the reading a write leaves behind. -/
+def leasePrefetch (on : Bool) (x : Entry) : Bool :=
+  on && (x.phase == .preparing || x.phase == .committingReplicas || x.phase == .promoting
+    || x.phase == .rollingBack)
+
 /-- An entry whose phase (or whose continuation fields) the leader must write
     with the CAS before it sends. With the continuation off nothing is
     guarded: the plain write of the one-map handover is unchanged. -/
@@ -132,6 +170,17 @@ def committedKeys (e : Entry) (rs : List (String × Reading)) : List String :=
       match rs.lookup k with
       | some r => if r.committed e b v2 then some k else none
       | none => none
+
+/-- The entry with the replicas these readings confirm committed added (the
+    same predicate as `committedKeys`: binding, no pending, epoch, master_id,
+    map version ≥ V2). Used by the poll right after the targeted send. -/
+def confirmCommitted (e : Entry) (rs : List (String × Reading)) : Entry :=
+  { e with committed := (e.committed ++ committedKeys e rs).eraseDups }
+
+/-- Every prepared replica (at least one) is recorded committed: the step of
+    committingReplicas that goes on to promoting. -/
+def allCommitted (e : Entry) : Bool :=
+  !e.prepared.isEmpty && e.prepared.all fun (k, _) => e.committed.contains k
 
 /-- EVERY prepared replica was read fresh, bound the same, and still pending
     (an unreadable replica is never zero). -/

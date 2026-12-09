@@ -559,28 +559,18 @@ def writeHandovers (crName ns : String) (l : Handover.Ledger) : IO (Except Strin
   | .error e => return .error e
   | .ok _ => return .ok ()
 
-/-- Compare-and-swap of `status.handovers` before a history-continuation send
-    (design addendum 3 §1): reads the stored record, refuses when it was
-    written by a newer leader or is a phase ahead of `x`
-    (HandoverDrive.casAllowed), then a JSON patch whose `test` holds exactly
-    what was read and whose `add` writes `new`. Both calls are bounded by
-    `boundSec` together; a timeout is "outcome unknown" (the caller sends
-    nothing this tick and reads again next tick). -/
-def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger) (epoch : Nat)
-    (boundSec : Nat) : IO (Except String Unit) := do
+/-- The record this process wrote by its last successful CAS (`ns/cr`, the
+    ledger, its JSON): the next CAS tests against it instead of reading the CR
+    again (one kubectl process less). The `test` op is what decides: a foreign
+    write in between changes the stored value, the patch is refused and the
+    cache dropped (the next call reads the stored record as before). -/
+initialize casLastWritten : IO.Ref (Option (String × Handover.Ledger × Lean.Json)) ← IO.mkRef none
+
+/-- The check and the JSON patch of one CAS against `stored` (the record as
+    read, `raw` its JSON, none = no `status.handovers`). -/
+def casHandoversWith (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger) (epoch : Nat)
+    (boundSec : Nat) (stored : Handover.Ledger) (raw : Option Lean.Json) : IO (Except String Unit) := do
   let t0 ← IO.monoMsNow
-  let rd := max 1 (boundSec / 2)
-  let got ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
-  if got.exitCode != 0 then
-    return .error s!"handover CAS: the record could not be read (exit {got.exitCode}); nothing was written"
-  let some j := (Lean.Json.parse got.stdout).toOption
-    | return .error "handover CAS: the record did not parse; nothing was written"
-  let raw := (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption
-  let stored ← match raw with
-    | none => pure (some ({} : Handover.Ledger))
-    | some r => pure (Handover.Ledger.fromJson? r)
-  let some stored := stored
-    | return .error "handover CAS: status.handovers is present but does not parse; nothing was written"
   match HandoverDrive.casAllowed stored x epoch with
   | .error e => return .error s!"handover CAS refused: {e}"
   | .ok _ =>
@@ -599,6 +589,50 @@ def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledge
     if out.exitCode == 0 then return .ok ()
     else if out.exitCode == 124 then return .error s!"handover CAS timed out after {boundSec}s (outcome unknown; re-read)"
     else return .error s!"handover CAS refused: {out.stderr.trim}"
+
+/-- Compare-and-swap of `status.handovers` before a history-continuation send
+    (design addendum 3 §1): reads the stored record, refuses when it was
+    written by a newer leader or is a phase ahead of `x`
+    (HandoverDrive.casAllowed), then a JSON patch whose `test` holds exactly
+    what was read and whose `add` writes `new`. Both calls are bounded by
+    `boundSec` together; a timeout is "outcome unknown" (the caller sends
+    nothing this tick and reads again next tick). -/
+def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger) (epoch : Nat)
+    (boundSec : Nat) : IO (Except String Unit) := do
+  let id := s!"{ns}/{crName}"
+  let t0 ← IO.monoMsNow
+  if let some (cr, stored, raw) ← casLastWritten.get then
+    if cr == id then
+      match ← casHandoversWith crName ns x new epoch boundSec stored (some raw) with
+      | .ok () =>
+        casLastWritten.set (some (id, new, new.toJson))
+        return .ok ()
+      | .error e =>
+        casLastWritten.set none
+        -- a timeout is an unknown outcome: never written twice blind
+        if e.startsWith "handover CAS timed out" then return .error e
+        -- a refusal (the record is not what this process wrote, or the
+        -- cached form differs from the stored one): read it and decide
+  let rd := max 1 (boundSec / 2 - min (boundSec / 2) (((← IO.monoMsNow) - t0) / 1000))
+  let got ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
+  if got.exitCode != 0 then
+    return .error s!"handover CAS: the record could not be read (exit {got.exitCode}); nothing was written"
+  let some j := (Lean.Json.parse got.stdout).toOption
+    | return .error "handover CAS: the record did not parse; nothing was written"
+  let raw := (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption
+  let stored ← match raw with
+    | none => pure (some ({} : Handover.Ledger))
+    | some r => pure (Handover.Ledger.fromJson? r)
+  let some stored := stored
+    | return .error "handover CAS: status.handovers is present but does not parse; nothing was written"
+  let used := ((← IO.monoMsNow) - t0 + 999) / 1000
+  match ← casHandoversWith crName ns x new epoch (boundSec - min boundSec used) stored raw with
+  | .ok () =>
+    casLastWritten.set (some (id, new, new.toJson))
+    return .ok ()
+  | .error e =>
+    casLastWritten.set none
+    return .error e
 
 /-- How many stats connections the operator opened to each pod (every
     `queryPodStats` is one connection to flared, and flared counts it in
@@ -1088,14 +1122,20 @@ structure LeaseInfo where
   /-- spec.leaseTransitions: the leadership GENERATION. Incremented by
       every takeover; the fencing token (see Main's version composition). -/
   transitions : Nat := 0
-  /-- seconds since the last renewal, at the read -/
+  /-- seconds since the last renewal, at the read: a difference of two
+      whole-second floors, so the real age is in (age − 1, age + 1) — a bound
+      on the time left must use `HandoverDrive.leaseRemainingAt`, not this -/
   ageSeconds : Nat := 0
+  /-- `IO.monoMsNow` taken BEFORE the kubectl call that produced this reading
+      was started (its processing delay counts as elapsed time) -/
+  startedMs : Nat := 0
   deriving Repr, BEq
 
 /-- Get lease info including expiry check.
     Uses shell date arithmetic to determine if the lease has expired. -/
 def getLease (leaseName ns : String) : IO (Except String LeaseInfo) := do
   try
+    let startedMs ← IO.monoMsNow
     -- ONE kubectl GET for every field (holder, duration, renewTime,
     -- resourceVersion): the previous three separate reads were not a
     -- consistent snapshot — holder/renewTime could come from different
@@ -1115,7 +1155,7 @@ def getLease (leaseName ns : String) : IO (Except String LeaseInfo) := do
       let age := ageStr.trim.toNat?.getD 0
       return .ok { holderIdentity := holder.trim, leaseDurationSeconds := dur,
                    expired := age ≥ dur, resourceVersion := rv.trim,
-                   transitions := transStr.trim.toNat?.getD 0, ageSeconds := age }
+                   transitions := transStr.trim.toNat?.getD 0, ageSeconds := age, startedMs := startedMs }
     | _ => return .error s!"unexpected getLease output: {result.stdout}"
   catch e =>
     return .error s!"getLease error: {e}"

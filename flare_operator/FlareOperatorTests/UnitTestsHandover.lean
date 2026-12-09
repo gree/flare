@@ -35,6 +35,60 @@ private def okObs (now : Nat) : Obs :=
 private def roleOf (s : FlareClusterState) (k : String) : Option (FlareRole × FlareState) :=
   (s.lookupNode k).map fun n => (n.role, n.state)
 
+/-- The masterless phase has no pass boundary between "V1 applied" and the
+    drain check (flare-handover-nomaster-window): `stepChain` reads the old
+    master afresh once, only after V1 was seen applied, and every safety
+    check of `step` still decides. -/
+private def chainResults : List (String × Bool) := Id.run do
+  let cfg : Config := {}
+  let ccfg : Config := { continuation := true }
+  let demoting : Entry :=
+    { fresh with phase := .demoting, demotedMs := 1100, phaseMs := 1100, v1 := some 42, oldBoot := some 7,
+                 dropped0 := some 3, failed0 := some 0, successorBinding := "u1|b1|c1" }
+  let mut r : List (String × Bool) := []
+  -- the fresh reading costs one read; `reads` counts them and returns `o`
+  let run := fun (c : Config) (e : Entry) (o : Obs) (fo : Obs) =>
+    ((stepChain c e o (fun _ => modify (· + 1) *> pure fo) : StateM Nat _).run 0)
+  -- V1 applied, drain clean on the fresh reading: promoted in the same pass, one fresh read
+  let ((e1, a1, mid1), n1) := run cfg demoting { okObs 1200 with oldMapVersion := some 42, inFlightToSuccessor := some 2 } (okObs 1210)
+  r := r ++ [("chain: V1 applied and the fresh reading drained → promoting + send in the same pass (one fresh read, no second tick)",
+              e1.phase == .promoting && a1 == .send && e1.drainProven && n1 == 1 && mid1.any (·.phase == .draining))]
+  -- with the continuation the same pass prepares
+  let ((e1c, a1c, _), _) := run ccfg demoting { okObs 1200 with oldMapVersion := some 42 } (okObs 1210)
+  r := r ++ [("chain: continuation on — the same pass goes on to prepare",
+              e1c.phase == .preparing && a1c == .prepare && e1c.drainProven)]
+  -- V1 not applied: no fresh read, still demoting
+  let ((e2, a2, mid2), n2) := run cfg demoting { okObs 1200 with oldMapVersion := some 41 } (okObs 1210)
+  r := r ++ [("chain: V1 not yet applied — still demoting, no fresh read (the drain is never read before V1 is seen applied)",
+              e2.phase == .demoting && a2 == .none && n2 == 0 && mid2.isNone)]
+  -- fresh reading: still in flight / a drop / a failure / unreadable / another boot → not promoted
+  let v1ok := { okObs 1200 with oldMapVersion := some 42 }
+  let ((e3, a3, _), n3) := run cfg demoting v1ok { okObs 1210 with inFlightToSuccessor := some 1 }
+  let ((e4, _, _), _) := run cfg demoting v1ok { okObs 1210 with droppedToSuccessor := some 4 }
+  let ((e5, _, _), _) := run cfg demoting v1ok { okObs 1210 with failedToSuccessor := some 1 }
+  let ((e6, _, _), _) := run cfg demoting v1ok { okObs 1210 with inFlightToSuccessor := none, droppedToSuccessor := none }
+  let ((e7, a7, _), _) := run cfg demoting v1ok { okObs 1210 with oldBoot := some 8 }
+  r := r ++ [("chain: forwards still in flight, a drop, a failure or an unreadable counter on the fresh reading keep it draining (next tick re-reads); a restarted old master aborts with the rollback map",
+              e3.phase == .draining && a3 == .none && n3 == 1 && e4.phase == .draining && e5.phase == .draining
+                && e6.phase == .draining && e7.phase == .aborted && a7 == .send)]
+  -- Th: a drain observed clean on the fresh reading past the bound is still taken (as step does); a fresh one not clean past it aborts
+  let ((e8, a8, _), _) := run cfg demoting { v1ok with nowMs := 1100 + 10000 + 50 } { okObs (1100 + 10100) with inFlightToSuccessor := some 1 }
+  r := r ++ [("chain: past Th without a clean drain on the fresh reading aborts with the rollback map",
+              e8.phase == .aborted && a8 == .send)]
+  -- other phases are one plain step
+  let draining := { demoting with phase := .draining }
+  let ((e9, a9, mid9), n9) := run cfg draining (okObs 1300) (okObs 1310)
+  let (e9', a9') := step cfg draining (okObs 1300)
+  r := r ++ [("chain: only demoting → draining chains; a draining entry is stepped once (same result as step, no fresh read)",
+              e9 == e9' && a9 == a9' && n9 == 0 && mid9.isNone)]
+  -- the step after prepare: committingReplicas without V2 always asks for the targeted send, whatever was read
+  let prep := afterPrepare { draining with phase := .preparing, drainProven := true } 1300 "p0-a1-1100" 500 "9:e" "M" [("r1:12121", "u2|b2|c2")]
+  let (c1, ca1) := step ccfg prep (okObs 1400)
+  let (c2, ca2) := step ccfg prep { okObs 1400 with successorEligible := true, committedKeys := ["r1:12121"], zeroCommitProven := true, nowMs := 1100 + 10001 }
+  r := r ++ [("chain: a prepared entry without V2 asks for sendTargeted on any reading (Main does it in the prepare's own tick)",
+              c1.phase == .committingReplicas && ca1 == .sendTargeted && c2.phase == .committingReplicas && ca2 == .sendTargeted)]
+  return r
+
 /-- A3b (addendum 2 §3, 4, 5): recovery from a partial commit, a stopped
     successor and an unknown outcome. -/
 private def recoveryResults : List (String × Bool) := Id.run do
@@ -462,6 +516,46 @@ def results : List (String × Bool) := Id.run do
                 && ok? { ent with phase := .promoting } 5 && !ok? { ent with phase := .preparing } 5
                 && !ok? { ent with phase := .rollingBack, hid := "x" } 3 && ok? { ent with phase := .rollingBack } 4
                 && (match HandoverDrive.casAllowed {} ent 1 with | .ok _ => true | .error _ => false))]
+  r := r ++ [("drive: a lease reading stands in for the next CAS only if its read started < 1.5 s ago (boundary 1499/1500 ms)",
+              HandoverDrive.leaseReusable 1000 1000 && HandoverDrive.leaseReusable 1000 2499
+                && !HandoverDrive.leaseReusable 1000 2500 && !HandoverDrive.leaseReusable 1000 9000)]
+  -- the drive's status writes: one record before each action, none in a tick that acts on nothing
+  let acts : List Handover.Action := [.none, .send, .finish, .prepare, .sendTargeted]
+  r := r ++ [("drive: a record before the map is made exactly when a map is committed (act = send), and before the promotion commit only for a promoting entry without V2; no tick makes both for an entry that already holds V2, and none for a finish/none tick",
+              acts.all (fun a => HandoverDrive.recordBeforeSend a == (a == .send))
+                && HandoverDrive.recordBeforeCommit .send { fresh with phase := .promoting }
+                && !HandoverDrive.recordBeforeCommit .send { fresh with phase := .promoting, v2 := some 7 }
+                && !HandoverDrive.recordBeforeCommit .send { fresh with phase := .demoting }
+                && !HandoverDrive.recordBeforeCommit .none { fresh with phase := .promoting }
+                && !HandoverDrive.recordBeforeCommit .finish { fresh with phase := .promoting })]
+  -- the order inside one promoting tick without V2: the promoting record, the commit, then (act is none after
+  -- a commit through the gates) no second record of the same tick; the tick's persist holds the version
+  r := r ++ [("drive: a continuation tick that already sent V2 to the prepared replicas records promoting once (act = send), not twice",
+              HandoverDrive.recordBeforeSend .send && !HandoverDrive.recordBeforeCommit .send { fresh with phase := .promoting, v2 := some 7, hid := "h" })]
+  r := r ++ [("drive: the lease is read beside a tick's reads only where the entry's tick can write with the CAS phases, and only with the continuation on",
+              HandoverDrive.leasePrefetch true { fresh with phase := .preparing }
+                && HandoverDrive.leasePrefetch true { fresh with phase := .committingReplicas }
+                && HandoverDrive.leasePrefetch true { fresh with phase := .promoting }
+                && HandoverDrive.leasePrefetch true { fresh with phase := .rollingBack }
+                && !HandoverDrive.leasePrefetch true { fresh with phase := .requested }
+                && !HandoverDrive.leasePrefetch true { fresh with phase := .demoting }
+                && !HandoverDrive.leasePrefetch true { fresh with phase := .done }
+                && !HandoverDrive.leasePrefetch false { fresh with phase := .preparing })]
+  -- a reading started early is no fresher than its start: 1.4 s old it is reusable and 2 s (rounded up) are counted; 1.5 s old it is read again
+  r := r ++ [("drive: a lease read started beside the tick's reads and used 1.4 s later is reusable with its time left cut by the whole wait; at 1.5 s it is not reusable",
+              HandoverDrive.leaseReusable 5000 6400 && HandoverDrive.leaseRemainingAt 15 3 5000 6400 == 9
+                && !HandoverDrive.leaseReusable 5000 6500)]
+  -- time left = dur − (age + 1) − ceil((now − started)/1000): the floor's +1 s and the read's own delay
+  r := r ++ [("drive: the time left counts the age's floor (+1 s) and everything since the read was started (rounded up); delta 0 keeps the +1",
+              HandoverDrive.leaseRemainingAt 15 3 1000 1000 == 11 && HandoverDrive.leaseRemainingAt 15 3 1000 1001 == 10
+                && HandoverDrive.leaseRemainingAt 15 3 1000 2000 == 10 && HandoverDrive.leaseRemainingAt 15 3 1000 2001 == 9
+                && HandoverDrive.leaseRemainingAt 15 14 1000 1000 == 0 && HandoverDrive.leaseRemainingAt 15 15 1000 1000 == -1)]
+  r := r ++ [("drive: age just under/over the CAS margin: age 9 of 15 s (5 s left) is written, age 10 (4 s) is not; a slow getLease (3.2 s) takes 4 s off; real age 3.999 s read as 3 is counted as ≥ 4 s",
+              (HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 9 0 0)).isSome
+                && (HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 10 0 0)).isNone
+                && HandoverDrive.leaseRemainingAt 15 3 0 3200 == 7 && HandoverDrive.leaseRemainingAt 15 3 0 0 == 11
+                && HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 9 0 1000) == none
+                && HandoverDrive.casBound (HandoverDrive.leaseRemainingAt 15 8 0 1000) == some 4)]
   -- review of 0cf92ba (P1): a stale leader's delayed CAS of an older attempt
   -- must not overwrite a newer attempt; a new attempt starts only after the
   -- stored one is over
@@ -495,6 +589,15 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.committedKeys ent [("r1:12121", rd "u2|b2|c2" "v1 replica h 0 s a 9:e 5 M 1 i" "9:e" 9)] == []
                 && HandoverDrive.committedKeys ent [("r1:12121", { rd "u2|b2|c2" "-" "9:e" 9 with masterId := some "X" })] == []
                 && HandoverDrive.committedKeys { ent with v2 := none } good == [])]
+  let all2 := [("r1:12121", rd "u2|b2|c2" "-" "9:e" 9), ("r2:12121", rd "u3|b3|c3" "-" "9:e" 9)]
+  let e1c := HandoverDrive.confirmCommitted ent good
+  let e2c := HandoverDrive.confirmCommitted e1c all2
+  r := r ++ [("drive: the poll right after the targeted send adds only replicas the committed predicate confirms (no pending, epoch, master_id, version ≥ V2, binding), keeps earlier ones, and goes on to promoting only when every prepared replica is committed",
+              e1c.committed == ["r1:12121"] && !HandoverDrive.allCommitted e1c
+                && e2c.committed == ["r1:12121", "r2:12121"] && HandoverDrive.allCommitted e2c
+                && (HandoverDrive.confirmCommitted ent [("r1:12121", { rd "u2|b2|c2" "-" "9:e" 9 with binding := some "u9|b2|c2" })]).committed == []
+                && (HandoverDrive.confirmCommitted ent [("r1:12121", { rd "u2|b2|c2" "-" "9:e" 9 with pending := some "v1 replica h 0 s a 9:e 5 M 1 i" })]).committed == []
+                && !HandoverDrive.allCommitted { ent with prepared := [] })]
   let pend := "v1 replica p0-a1-1100 0 s:12121 8:e 9:e 500 M 99999 inc"
   let p1 := ("r1:12121", rd "u2|b2|c2" pend "8:e" 8)
   let pending := [p1, ("r2:12121", rd "u3|b3|c3" pend "8:e" 8)]
@@ -566,6 +669,7 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.publishGate false [] (some ks) == .skip
                 && HandoverDrive.holdsV2 held && !HandoverDrive.holdsV2 prom && !HandoverDrive.holdsV2 { held with phase := .done })]
   r := r ++ recoveryResults
+  r := r ++ chainResults
   return r
 
 end FlareOperator.UnitTestsHandover

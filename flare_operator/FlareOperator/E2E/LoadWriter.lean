@@ -65,10 +65,23 @@ def resolve(h, limit):
     # timeout of its own): a lookup still running at the deadline is TIMEOUT
     box = {}
     def run():
-        try:
-            box['ip'] = socket.gethostbyname(h)
-        except Exception as e:
-            box['err'] = e
+        # a failed lookup is asked again until the deadline, as a client's
+        # resolver does: the cluster's DNS can lose a query when a node
+        # drain evicts one of its replicas (a service name, not a flared
+        # pod), which is a delay for a client, not a write error
+        end = time.monotonic() + limit
+        while True:
+            try:
+                box['ip'] = socket.gethostbyname(h)
+                return
+            except socket.gaierror as e:
+                box['err'] = e
+                if time.monotonic() + 0.3 >= end:
+                    return
+                time.sleep(0.3)
+            except Exception as e:
+                box['err'] = e
+                return
     t = threading.Thread(target=run, daemon=True)
     t.start()
     t.join(limit)

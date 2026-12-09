@@ -749,22 +749,23 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
 private def nodeMoveAdmit (crName ns leaseName identity : String) (led : NodeMove.Ledger)
     (raw : Option Lean.Json) (m : NodeMove.Move) (reviewUid : String) : IO NodeGuard.Verdict := do
   let margin := 5   -- the API call's bound (4 s) + 1 s
-  let remaining := fun (l : Bridge.LeaseInfo) => (l.leaseDurationSeconds : Int) - l.ageSeconds
+  let remaining := fun (l : Bridge.LeaseInfo) (nowMs : Nat) =>
+    HandoverDrive.leaseRemainingAt l.leaseDurationSeconds l.ageSeconds l.startedMs nowMs
   match ← getLease leaseName ns with
   | .error e => return .hold s!"flare: the lease could not be read ({e}); only the current leader releases a pod"
   | .ok l1 =>
     if l1.holderIdentity != identity || l1.expired then
       return .hold "flare: this operator does not hold the lease; only the current leader releases a pod"
-    else if remaining l1 < margin then
-      return .hold s!"flare: the lease has {remaining l1} s left, less than the {margin} s the write needs; retry"
+    else if remaining l1 (← IO.monoMsNow) < margin then
+      return .hold s!"flare: the lease has {remaining l1 (← IO.monoMsNow)} s left, less than the {margin} s the write needs; retry"
     else
-      let bound := (min 4 (remaining l1 - 1)).toNat
+      let bound := (min 4 (remaining l1 (← IO.monoMsNow) - 1)).toNat
       match ← Bridge.casNodeMoves crName ns raw (led.admit m reviewUid) bound with
       | .error e => return .hold s!"flare: the release of {m.pod} was not recorded ({e}); retry"
       | .ok _ =>
         match ← getLease leaseName ns with
         | .ok l2 =>
-          if l2.holderIdentity == identity && !l2.expired && l2.transitions == l1.transitions && remaining l2 > 0 then
+          if l2.holderIdentity == identity && !l2.expired && l2.transitions == l1.transitions && remaining l2 (← IO.monoMsNow) > 0 then
             return .allow s!"the cordon move {m.id} (generation {m.generation}) released {m.pod}: drained from the client Service; the admission is recorded"
           else return .hold "flare: leadership changed while the release was recorded; retry"
         | .error _ => return .hold "flare: the lease could not be confirmed after the write; retry"

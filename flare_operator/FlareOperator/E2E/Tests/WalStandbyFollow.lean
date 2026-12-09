@@ -43,10 +43,12 @@
       while cut, seed_count and the identity do not change, no fail-closed stop is recorded,
       the standby catches up from its durable cursor and the copies are equal (0 missing).
 
-  T7  a planned switch the follower did NOT follow to the end (held while the master keeps writing,
-      released after the handover): its position is behind the old master's last sequence, so it
-      must not continue: it fails closed (reason recorded), re-seeds (seed_count +1,
-      continued_count unchanged) and is equal to the new master.
+  T7  a planned switch the follower did NOT follow to the end (stopped while the master keeps writing,
+      started after the handover): its position is behind the old master's last sequence when it
+      starts. If the old master (a proxy now) is still there, the follower reads the old chain's
+      tail from it (the nodes `stats nodes` names) and continues exactly once with no snapshot; if
+      the old pod is already replaced, it HOLDS (behind_old_last) and its copy is untouched until
+      the user's reset. Either way it never re-seeds by itself, and ends equal to the new master.
   T8  the follower is SIGKILLed twice around a planned switch (while the old master drains, and
       right after the new one is master): it restarts from its durable state, still continues
       without a snapshot (seed_count unchanged, continued_count +1 once: never twice), and the
@@ -230,9 +232,50 @@ private def continuesLogged : IO Nat := loggedCount "the chain CONTINUES"
 /-- Fail-closed decisions, over every restart of the follower process. -/
 private def failclosedLogged : IO Nat := loggedCount "FAIL CLOSED"
 
+/-- The follower's decision lines over every restart (fail-closed reasons, switches, seeds, the old
+    chain's tail, state-file advances), last 14: what a failed restart test needs to say why. -/
+private def decisionLog : IO String := do
+  let keys := ["FAIL CLOSED", "CONTINUES", "seed from", "old chain's tail", "state file is advanced", "FATAL", "cannot"]
+  let ls := ((← kubectlLogs standbyPod ns 100000).splitOn "\n").filter fun l => keys.any (containsSubstr l ·)
+  return " | ".intercalate (ls.drop (ls.length - 14))
+
 /-- A crash: SIGKILL, no clean stop. The pod's script starts it again. -/
 private def killStandby : IO Unit :=
   discard <| sx "kill -9 $(cat /data/pid) 2>/dev/null; true"
+
+/-! ## HOLD_COPY (STANDBY-RESEED-POLICY)
+
+A follower that can no longer prove its copy is the one it followed does not take a snapshot by itself: it HOLDS
+the copy (nothing applied, seed_count unchanged, `hold=1` in the status) and waits for the user's reset. The
+tests that used to wait for the automatic re-seed now check the hold and then do what the operator does. -/
+
+private def heldNow : IO Bool := do
+  return (← statusField "hold") == some "1"
+
+/-- The user's reset of partition 0 (`flared --wal-standby-reset`): the only way a held copy is replaced. -/
+private def resetCopy (reason : String) : IO Bool := do
+  match ← sx s!"flared --wal-standby-reset /data/standby.conf 0 {reason} 2>&1" with
+  | .ok o =>
+    IO.println s!"  reset: {o.trim.replace "\n" " | "}"
+    return true
+  | .error e =>
+    IO.eprintln s!"# the reset command failed: {e.trim.take 400}"
+    return false
+
+/-- The follower must HOLD (the copy untouched: seed_count `seed0`, still held after a pause longer than the
+    re-seed interval), then the user's reset starts the new snapshot. `none` = done, else what is wrong. -/
+private def holdThenReset (c : Ctx) (seed0 : Nat) (reason : String) : IO (Option String) := do
+  if !(← waitForCondition "the standby holds its copy" 300 heldNow) then
+    return some s!"the follower did not hold (status {(← status).getD "none"})"
+  let held := (← statusField "hold_reason").getD "-"
+  c.event s!"HOLD_COPY: reason {held}, kind {(← statusField "hold_kind").getD "-"}, cursor {(← statusNat "cursor").getD 0}"
+  IO.sleep 15000
+  if (← seedCount) != some seed0 || !(← heldNow) then
+    return some s!"the held follower changed its copy or left the hold by itself (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
+  if (← statusField "phase") != some "hold" then
+    return some s!"the held follower's phase is not `hold`: {(← status).getD "none"}"
+  if !(← resetCopy reason) then return some "the reset command failed"
+  return none
 
 /-! ## The cluster -/
 
@@ -482,6 +525,7 @@ private def t4 : IO TestResult := do
     startStandby
     return .fail (notSetUp s!"the master still serves the follower's position {cursor0} after the writes: the archive did not roll over")
   startStandby
+  if let some why ← holdThenReset c seed0 "e2e-lsn-purged" then return .fail why
   let reseeded ← waitForCondition "the standby re-seeded after lsn_purged" 480 do
     return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
   if !reseeded then
@@ -584,6 +628,8 @@ private def t7 : IO TestResult := do
   IO.sleep 10000
   -- held: the old master keeps writing, the follower's position falls behind its last sequence
   if !(← stopStandby) then return .fail "the follower did not stop"
+  -- the status counters live in the follower's memory and restart at 0: the log is the evidence
+  let contLog0 ← continuesLogged
   IO.sleep 10000
   let moved ← plannedSwitch c m0
   startStandby
@@ -591,13 +637,29 @@ private def t7 : IO TestResult := do
   let some res ← c.stopLoad "t7" 2 | return .fail (unobservable "the load's log could not be read")
   let acked := ackedOf res
   if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
-  let reseeded ← waitForCondition "the standby re-seeded" 300 do
-    return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following"
-  if !reseeded then
-    return .fail s!"the follower that was behind did not re-seed (seed_count {seed0} -> {(← seedCount)}, status {(← status).getD "none"})"
-  if (← statusNat "continued_count").getD 0 != cont0 then
-    return .fail "the follower continued although its position was behind the old master's last sequence"
-  c.event s!"fail-closed reason: {(← statusField "failclosed_reason").getD "-"}"
+  -- Two safe outcomes, decided by timing: the old master (a proxy now) is still there when the follower
+  -- starts, so it reads the old tail and continues exactly once; or the old pod is already replaced, the tail
+  -- is unreadable, and it HOLDS (behind_old_last) with its copy untouched until the user's reset. Never a
+  -- snapshot by itself.
+  let outcome ← waitForCondition "the follower continued or holds" 300 do
+    return ((← following) && (← continuesLogged) > contLog0) || (← heldNow)
+  if !outcome then
+    return .fail s!"the follower that was behind neither continued nor held (status {(← status).getD "none"})"
+  if (← heldNow) then
+    c.event s!"the old tail was not readable when the follower started: it holds ({(← statusField "hold_reason").getD "-"})"
+    if (← continuesLogged) != contLog0 then
+      return .fail "the follower continued and then held"
+    if let some why ← holdThenReset c seed0 "e2e-behind-old-last" then return .fail why
+    if !(← waitForCondition "the standby following after the user's reset" 300 do
+        return (← following) && (← seedCount).getD 0 > seed0) then
+      return .fail s!"the user's reset did not take a new snapshot (status {(← status).getD "none"})"
+  else
+    c.event "the follower read the old master's tail and continued"
+    if (← continuesLogged) != contLog0 + 1 then
+      return .fail s!"the chain continued {(← continuesLogged) - contLog0} times (exactly once expected)"
+    if (← seedCount).getD 0 != seed0 then
+      return .fail s!"the follower took a snapshot (seed_count {seed0} -> {(← seedCount)})"
+  let _ := cont0
   match ← verifyEqual c acked with
   | some why => return .fail why
   | none => return .pass
@@ -633,13 +695,13 @@ private def t8 : IO TestResult := do
   let continued ← waitForCondition "the standby continued on the new master" 300 do
     return (← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following"
   if !continued then
-    return .fail s!"the standby did not continue after the restarts (seed_count {seed0} -> {(← seedCount)}, epoch {epoch0} -> {(← stateField "epoch")}, FAIL CLOSED lines {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
+    return .fail s!"the standby did not continue after the restarts (seed_count {seed0} -> {(← seedCount)}, epoch {epoch0} -> {(← stateField "epoch")}, FAIL CLOSED lines {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"}; decisions: {← decisionLog}"
   if (← seedCount) != some seed0 then
-    return .fail s!"a restart around a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (FAIL CLOSED lines {fc0} -> {(← failclosedLogged)})"
+    return .fail s!"a restart around a planned switch re-seeded: seed_count {seed0} -> {(← seedCount)} (FAIL CLOSED lines {fc0} -> {(← failclosedLogged)}); decisions: {← decisionLog}"
   if (← continuesLogged) != cont0 + 1 then
     return .fail s!"the switch was applied {(← continuesLogged) - cont0} time(s) (expected exactly once: never twice)"
   if (← failclosedLogged) != fc0 then
-    return .fail s!"the restarted follower failed closed ({(← failclosedLogged) - fc0} FAIL CLOSED line(s))"
+    return .fail s!"the restarted follower failed closed ({(← failclosedLogged) - fc0} FAIL CLOSED line(s); decisions: {← decisionLog}"
   match ← verifyEqual c acked with
   | some why => return .fail why
   | none => return .pass
@@ -726,12 +788,14 @@ private def t9 : IO TestResult := do
     let some (_, nip) ← master | return .fail (unobservable "no master after the retry")
     let reason := (← statsOf nip).bind (statOf · "rocksdb_source_epoch_reason")
     c.event s!"replicas following again before the retry={rejoined}; the new master's epoch reason {reason}"
-    let settled ← waitForCondition "the standby follows the new master's chain" 300 do
-      return (← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following"
+    let settled ← waitForCondition "the standby follows the new master's chain (or holds its copy)" 300 do
+      return ((← following) && (← stateField "epoch") != some epoch0 && (← statusField "phase") == some "following") || (← heldNow)
     if !settled then
       return .fail s!"the standby is not following the new master after the retry (seed_count {seed0} -> {(← seedCount)}, FAIL CLOSED {fc0} -> {(← failclosedLogged)}, status {(← status).getD "none"})"
     if reason == some "continued" then
-      -- a continued retry: the chain continues exactly once, no re-seed
+      -- a continued retry: the chain continues exactly once, no re-seed, no hold
+      if (← heldNow) then
+        return .fail s!"the follower held its copy on a continued handover (hold_reason {(← statusField "hold_reason").getD "-"})"
       if (← seedCount) != some seed0 then
         return .fail s!"the retried (continued) handover re-seeded: seed_count {seed0} -> {(← seedCount)}"
       if (← continuesLogged) != cont0 + 1 then
@@ -745,8 +809,11 @@ private def t9 : IO TestResult := do
         c.event "the replicas had not rejoined: the retry is a handover without continuation"
       if (← continuesLogged) != cont0 then
         return .fail s!"the follower continued on a handover without continuation (epoch reason {reason})"
-      if (← seedCount).getD 0 <= seed0 then
-        return .fail s!"the follower changed chains without a continuation and without a re-seed (seed_count {seed0} -> {(← seedCount)})"
+      -- the copy is held, not replaced by itself: seed_count unchanged until the user's reset
+      if let some why ← holdThenReset c seed0 "e2e-no-continuation" then return .fail why
+      if !(← waitForCondition "the standby follows the new master after the reset" 480 do
+          return (← following) && (← seedCount).getD 0 > seed0 && (← statusField "phase") == some "following" && !(← heldNow)) then
+        return .fail s!"the standby did not take a new snapshot after the reset (status {(← status).getD "none"})"
     match ← verifyEqual c acked with
     | some why => return .fail why
     | none => return .pass
@@ -788,7 +855,7 @@ def suite : TestSuite := {
     { name := "T4: lsn_purged: the held follower finds its position purged, fails closed, re-seeds and is equal to the master", run := t4 },
     { name := "T5: the standby never became a node: it is not in the operator's map and the operator never names it", run := t5 },
     { name := "T6: the network between the standby and the master is cut under load and restored: no re-seed, the standby catches up from its durable cursor, the copies are equal (0 missing)", run := t6 },
-    { name := "T7: a follower that was behind at a planned switch does not continue: it fails closed, re-seeds and is equal to the new master", run := t7 },
+    { name := "T7: a follower that was behind at a planned switch continues once from the old master's tail, or holds until the user's reset when the tail is gone; never a snapshot by itself; equal to the new master", run := t7 },
     { name := "T8: the follower is killed around a planned switch: it still continues without a snapshot, exactly once, and the copies are equal (0 missing)", run := t8 },
     { name := "T9: a handover that aborts and rolls back (master cut from its replicas) never continues the follower's chain; the retried handover continues it exactly once, no re-seed, the copies are equal (0 missing)", run := t9 }
   ]

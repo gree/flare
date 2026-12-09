@@ -575,6 +575,16 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 					_send_stat((k + f[j].first).c_str(), f[j].second);
 				}
 			}
+			// the tail drain of a demoted master: exported on every node that has retired (the old master is not
+			// a master any more), so a limit hit stays visible after the demotion
+			const vector<external_follower_registry::retire_record> rets = efr.get_retire_records();
+			for (size_t i = 0; i < rets.size(); i++) {
+				const string k = "external_follower_retire." + rets[i].peer + ".";
+				const vector<pair<string, uint64_t> > f = external_follower_registry::retire_stats(rets[i]);
+				for (size_t j = 0; j < f.size(); j++) {
+					_send_stat((k + f[j].first).c_str(), f[j].second);
+				}
+			}
 		}
 	}
 

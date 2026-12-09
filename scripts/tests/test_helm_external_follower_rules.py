@@ -67,6 +67,19 @@ class ExternalFollowerRulesTest(unittest.TestCase):
             # the master condition applies to the whole expression, not to its last operand
             self.assertTrue(expr.startswith("(") and ") and ignoring(" in expr, name)
 
+    def test_retire_limit_alert_is_critical_and_not_limited_to_the_master(self):
+        # the node that retires is the one that is no longer master: its series would be hidden by a master condition
+        rules = self.rules("monitoring.prometheusRule.externalFollower.enabled=true")
+        rule = rules["FlareExternalFollowerRetireLimit"]
+        self.assertIn("flare_node_external_follower_retire_limit_exceeded_total[10m]", rule["expr"])
+        self.assertNotIn("flare_node_external_follower_master", rule["expr"])
+        self.assertEqual(rule["labels"]["severity"], "critical")
+        self.assertNotIn("for", rule)
+        rules = self.rules("monitoring.prometheusRule.externalFollower.enabled=true",
+                           "monitoring.prometheusRule.externalFollower.eventWindow=30m")
+        self.assertIn("[30m]", rules["FlareExternalFollowerRetireLimit"]["expr"])
+        self.assertNotIn("FlareExternalFollowerRetireLimit", self.rules())
+
     def test_thresholds_from_values(self):
         rules = self.rules(
             "monitoring.prometheusRule.externalFollower.enabled=true",

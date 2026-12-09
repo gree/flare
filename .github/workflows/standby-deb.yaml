@@ -4,7 +4,8 @@ name: Standby deb
 # binary of Dockerfile.flare-standby-jammy, packaged by
 # packaging/flare-standby/build-deb.sh, installed and started on plain
 # Ubuntu 22.04 and 24.04, then attached to the GitHub release of the tag.
-#   - version tags (v*): v0.1.0-rc80 -> flare-standby_0.1.0~rc80_amd64.deb on
+#   - version tags (v*): v0.1.0-rc80 -> flare-standby_0.1.0-rc80_amd64.deb
+#     (package version 0.1.0~rc80; the file name has no "~") on
 #     the release v0.1.0-rc80 (a pre-release is created when there is none)
 #   - pull requests that touch the package, and manual runs: build and test,
 #     keep the .deb as a workflow artifact only
@@ -74,6 +75,13 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           deb="$(packaging/flare-standby/build-deb.sh out/flared "$VERSION" dist)"
+          # The file name carries no "~": a release asset name has it replaced
+          # by ".", so the name in the .sha256 would not match the download
+          # and sha256sum -c would fail. The package version inside keeps "~"
+          # (0.1.0~rc80 sorts before 0.1.0); dpkg reads that, not the file name.
+          case "$(basename "$deb")" in
+            *"~"*) named="dist/$(basename "$deb" | tr '~' '-')"; mv "$deb" "$named"; deb="$named" ;;
+          esac
           (cd dist && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256")
           echo "deb=$deb" >> "$GITHUB_OUTPUT"
           dpkg-deb -I "$deb"

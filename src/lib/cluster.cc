@@ -3721,8 +3721,11 @@ int cluster::_reconstruct_node_partition(bool lock) {
 	// untouched clock of its followers; a demotion hides their series)
 	{
 		node_map::iterator me = this->_node_map.find(this->_node_key);
-		external_follower_registry::instance().note_master(
-			me != this->_node_map.end() && me->second.node_role == role_master && me->second.node_partition >= 0, time(NULL));
+		const bool master_now = me != this->_node_map.end() && me->second.node_role == role_master && me->second.node_partition >= 0;
+		// the version of the map being installed (a retiring master binds to the map that demoted it)
+		external_follower_registry::instance().note_master(master_now, time(NULL),
+			master_now && me->second.node_state == state_active ? me->second.node_partition : -1,
+			this->_applying_map_version);
 	}
 
 	if (lock) {

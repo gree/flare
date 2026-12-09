@@ -2697,6 +2697,73 @@ void test_swap_in_snapshot_clears_corruption_latch() {
 	drop_rocksdb(slave,  wal_slave_dir);
 }
 
+// The reverse dial splits the swap (design 4.2): verify_staged_snapshot is every check that does not
+// touch the live copy (it opens the staged checkpoint read-only and reports the history it carries) and
+// may run long without any lock; commit_staged_snapshot is the swap itself. swap_in_snapshot is the two
+// in a row, so a copy committed this way is the one swap_in_snapshot would have produced.
+void test_staged_snapshot_verify_touches_nothing_and_commit_swaps() {
+	storage_rocksdb* master = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave  = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(master, "k1", "v1"));
+	cut_assert_equal_int(0, storage_set_string(slave, "own", "mine"));
+
+	string cp_path;
+	uint64_t cp_seq = 0;
+	cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+	string staging;
+	cut_assert_equal_int(0, slave->prepare_snapshot_staging(staging));
+	cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+	cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+
+	const string incarnation_before = slave->get_incarnation();
+	const uint64_t cursor_before = slave->get_repl_last_lsn();
+	string epoch, master_id;
+	cut_assert_equal_int(0, slave->verify_staged_snapshot(staging, &epoch, &master_id));
+	// it names the history the staged copy carries ...
+	cut_assert_equal_string(master->get_source_epoch().c_str(), epoch.c_str());
+	cut_assert_equal_string(master->get_master_id().c_str(), master_id.c_str());
+	// ... and the live copy is exactly as it was
+	string out;
+	cut_assert_equal_int(0, storage_get_string(slave, "own", out));
+	cut_assert_equal_string("mine", out.c_str());
+	cut_assert_operator(storage_get_string(slave, "k1", out), !=, 0);
+	cut_assert_equal_string(incarnation_before.c_str(), slave->get_incarnation().c_str());
+	cppcut_assert_equal(cursor_before, slave->get_repl_last_lsn());
+	struct stat st;
+	cut_assert_equal_int(0, stat(staging.c_str(), &st));			// the staging directory is still there
+
+	// the commit is the swap: the source's data, lineage and cursor, a new incarnation, the sentinel gone
+	cut_assert_equal_int(0, slave->commit_staged_snapshot(staging, cp_seq));
+	cut_assert_equal_int(0, storage_get_string(slave, "k1", out));
+	cut_assert_equal_string("v1", out.c_str());
+	cut_assert_operator(storage_get_string(slave, "own", out), !=, 0);
+	cppcut_assert_equal(cp_seq, slave->get_repl_last_lsn());
+	cut_assert_equal_string(master->get_master_id().c_str(), slave->get_master_id().c_str());
+	cut_assert_equal_string(master->get_source_epoch().c_str(), slave->get_source_epoch().c_str());
+	cut_assert_true(incarnation_before != slave->get_incarnation());
+	cut_assert_operator(stat((string(wal_slave_dir) + "/.flare_restore_pending").c_str(), &st), !=, 0);
+
+	drop_rocksdb(master, wal_master_dir);
+	drop_rocksdb(slave,  wal_slave_dir);
+}
+
+// A staged checkpoint that fails verification is refused without any effect on the live copy, and
+// without ever reaching the commit: the caller (which holds no lock while it verifies) just drops it.
+void test_staged_snapshot_verify_refuses_an_unopenable_staging_dir() {
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_int(0, storage_set_string(slave, "own", "mine"));
+	string staging;
+	cut_assert_equal_int(0, slave->prepare_snapshot_staging(staging));		// empty: not a checkpoint
+	string epoch, master_id;
+	cut_assert_operator(slave->verify_staged_snapshot(staging, &epoch, &master_id), <, 0);
+	cut_assert_equal_string("", epoch.c_str());
+	string out;
+	cut_assert_equal_int(0, storage_get_string(slave, "own", out));
+	cut_assert_equal_string("mine", out.c_str());
+	cut_assert_equal_int(0, slave->remove_snapshot_staging(staging));
+	drop_rocksdb(slave, wal_slave_dir);
+}
+
 // analyze_checkpoint(): open a checkpoint READ-ONLY and stream one CSV row per
 // live key (key,expire,ttl,size). Exercises the inline path, the BLOB path
 // (values >= min_blob_size 4096 live in blob files and must be dereferenced),

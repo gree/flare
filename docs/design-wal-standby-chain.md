@@ -6,6 +6,8 @@
 
 **第 1 版（1b441ac8）の時点では、flared が出す証拠が足りず、すべての master 切替で取り直しだった。** この第 2 版（F1）は、足りないものを §4〜§9 で定める: 後継の継続 commit と**同じ batch** に書く継続の記録、それを読む non-applying の probe（`repl_continuation`）、follower 側の原子的な切替、故障ごとの決定表、P1〜P6 の再証明。継続するのは、記録が完全で、follower の位置が旧 master の最終 LSN と**ちょうど**一致し、後継が追いついた印があるときだけ。それ以外は今までと同じく取り直し（fail closed）。
 
+**取り直しの意味（STANDBY-RESEED-POLICY, `docs/WAL_STANDBY_FOLLOW.md` §1・§4.1・§4.2）:** 外部 follower は最後の copy なので、この文書の決定表で「取り直し」と書いた行は、自動の snapshot ではなく **HOLD_COPY**（copy に触れず・何も当てず・理由を記録して止まり、ユーザーの `flared --wal-standby-reset` だけが取り直す）になる。自動の snapshot は初回（DB の外の latch が無く copy が空）だけ。継続の receipt には、決定表の束縛に加えて **cluster・handover の attempt（hid）・S（`seq` ≠ 0）** が要る（`receipt_incomplete`）。クラスタ内の replica の取り直しはこの方針の対象外（従来どおり）。
+
 ## 1. 外部 follower が観測できるもの・できないもの（第 1 版の時点。§4 の probe で「読める」に変わるものは §4 に書く）
 
 読めるのは、master の 12121 への `repl_sync_wal`（応答の最初の行 `EPOCH <epoch> <latest> <incarnation> <master_id>`、続く WAL batch）と `stats`（`rocksdb_source_epoch`、`rocksdb_source_epoch_reason` など）だけ。
@@ -205,3 +207,14 @@ caught_up が 0 の記録も書く（継続 commit 自体は有効で、replica 
 | 旧 flared（probe 未対応） | 継続に落とす / 取り直し | 取り直し | fail closed |
 | 後継だけが継続する handover（残りの replica がない、2 台構成） | 今の `continuationPrepare` のまま（`prepared` が空なら継続しない）/ 後継だけでも継続を commit する | 今のまま（変えない）。kind E2E は 3 台にする | 後継だけの継続 commit は in-cluster の handover の状態機械（committingReplicas の空）を変える。F1 の範囲外。外部 follower は 2 台構成の計画的 handover では取り直しになる（安全側）。変えるなら別 Issue（推奨: 後継だけの継続を許す） |
 | 旧 master の fence の読み | V1 の後に 1 回 / 前後 2 回 + 後継 prepare の後にもう 1 回 | 3 回（`fenceStable`） | L・boot・incarnation・master_id が 3 回とも同じでなければ、証拠なしの prepare（または discard）。動いた旧 master の L を記録に書かない |
+
+## 11. 旧 master の tail の渡し切り（reverse dial、tail drain）
+
+前提の §1: 旧 master の LSN（E の空間）と後継の S は別の空間で、対応は記録されていない。そのため、standby の位置 C が S より手前なら C+1..S は旧 master の WAL にしかなく、決定表 13（`behind_old_last`）は取り直し（HOLD_COPY では保持して止まる）になる。pull では standby が旧 master（proxy になっても到達できる）から S まで読んで条件 (c) を満たしたが、reverse dial では降格した旧 master が接続を閉じるので、その tail に届かない。
+
+- **旧 master は降格で接続を閉じず retiring に入る。** S は、降格の map を適用する write 区間（排他）の中で読む最新 sequence（受け付け済みの書き込みはすべて WAL にある。新しい書き込みは W で待つか新 master に行く）。以後の応答は S を超える batch を送らない（降格後に後継の書き込みを自分の番号で適用しても S の履歴に混ぜない）。standby の位置が S に達したら `TAIL_END <S>`、standby が S を永続適用して `repl_retired_ack <S>`、旧 master が閉じる。
+- **standby は新 master の hello を保留する**（`repl_dial_wait`）。旧 session を S まで読み切って ACK したら採用し、そのあと §3 の決定表と receipt（cluster、handover attempt、from/to identity、S、cursor の S までの連続到達、新 master の採用完了）で継続か HOLD。保留の上限（既定 30 秒）を超えたら旧 session を捨てて採用し、判定は同じ。**この保留は決定表を変えない**: 位置 C と S の関係、receipt の完全さで決まる点は §3 のまま。tail の読み切りは、行 13 を行 19 に変える手段にすぎない。
+- **best effort:** 30 秒・pin した WAL（256 MiB）・LSN 差（200 万）のどれか、standby の停止・遮断、旧 master の pod の消失（preStop は待たない・強制削除・node 障害）で tail は渡らず、standby は HOLD（取り直さない）。データは壊れず、止まっている間は前の copy を持つ。切替・書き込み・preStop は retiring を待たない。
+- **rollback（R3）:** retiring は降格した map と WAL pin の hid に束縛し、同じ履歴・別の hid でない・新しい map の再昇格だけが retiring を解く。tail の途中なら同じ接続で通常の follow に戻り、ACK の後なら旧 master は同じ identity で dial し直し、standby は決定表 5（`same_identity`）で S から続ける。standby が copy の履歴の上にいる identity は「離れた」として拒否しない。
+- **fencing:** partition ごとの token は、新 hello の採用（ACK の後、または保留の上限）の 1 箇所でだけ進む。旧 session の適用は採用の前の token の下、採用の後に届く旧 session の書き込みは token 不一致で捨てる。保留の間に snapshot の commit は起きない。
+

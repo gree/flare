@@ -112,10 +112,17 @@ def kubectlApplyManifest (manifest : String) (verb : String := "apply") : IO (Ex
     validation the CRD schema also does (not an IPv4 address, duplicate, a
     number beyond flared's int) is IGNORED whole, so a bad value never reaches
     flared's file; absent = nothing rendered. -/
-@[noinline] private def withExternalFollower (r : RocksdbConfigSpec) (o : Lean.Json) : RocksdbConfigSpec :=
+@[noinline] private def withExternalFollower (r : RocksdbConfigSpec) (o : Lean.Json) (uid : String) : RocksdbConfigSpec :=
   let peers : Option (List String) :=
     match o.getObjValD "peers" with
     | .arr a => some (a.toList.map fun j => (j.getStr?.toOption.getD "?"))
+    | _ => none
+  -- REVERSE DIAL: `dial: [{host, port}]` (`[]` = dial none, rendered explicitly so a removal reaches
+  -- flared). The cluster id the hello names is the FlareCluster's UID, written only while something is dialed.
+  let dial : Option (List (String × Nat)) :=
+    match o.getObjValD "dial" with
+    | .arr a => some (a.toList.map fun j =>
+        ((j.getObjValD "host").getStr?.toOption.getD "?", (j.getObjValD "port").getNat?.toOption.getD 0))
     | _ => none
   let r' : RocksdbConfigSpec := { r with
     externalFollowerPeers := peers
@@ -123,7 +130,11 @@ def kubectlApplyManifest (manifest : String) (verb : String := "apply") : IO (Ex
     externalFollowerSnapshotBwlimitKbps := optNat o "snapshotBwlimitKbps"
     externalFollowerWalMaxBatches := optNat o "walMaxBatches"
     externalFollowerWalMaxBytes := optNat o "walMaxBytes"
-    externalFollowerSnapshotMaxConcurrent := optNat o "snapshotMaxConcurrent" }
+    externalFollowerSnapshotMaxConcurrent := optNat o "snapshotMaxConcurrent"
+    externalFollowerDial := dial
+    externalFollowerDialIntervalSeconds := optNat o "dialIntervalSeconds"
+    externalFollowerClusterId :=
+      (match dial with | some (_ :: _) => some uid | _ => none) }
   if r'.externalFollowerValid then r' else r
 
 /-- Parse a FlareClusterView from a Lean.Json object. -/
@@ -171,7 +182,8 @@ private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     rebuildReserveBytes := optNat rocksdbObj "rebuildReserveBytes"
     clientIdleTimeoutSeconds := optNat rocksdbObj "clientIdleTimeoutSeconds"
   }
-  let rocksdb := withExternalFollower rocksdb (spec.getObjValD "externalFollower")
+  let uid := ((json.getObjValD "metadata").getObjValD "uid").getStr?.toOption.getD ""
+  let rocksdb := withExternalFollower rocksdb (spec.getObjValD "externalFollower") uid
   -- The circuit breaker knobs were published in the CRD examples and the
   -- Runbook but never parsed — the safety valve silently ran on defaults
   -- regardless of what the user set (external review P1-5).

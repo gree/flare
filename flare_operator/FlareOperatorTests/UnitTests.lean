@@ -1126,6 +1126,36 @@ private def checkBreakerUnavailable (ctx : Ctx) : IO Unit := do
       && ({ externalFollowerMaxFollowers := some 2147483647 } : RocksdbConfigSpec).externalFollowerValid
       && !({ externalFollowerMaxFollowers := some 2147483648 } : RocksdbConfigSpec).externalFollowerValid
       && !({ externalFollowerSnapshotBwlimitKbps := some 4294967296 } : RocksdbConfigSpec).externalFollowerValid)
+  let efd : RocksdbConfigSpec := { ef with
+      externalFollowerDial := some [("10.0.0.5", 12131)]
+      externalFollowerDialIntervalSeconds := some 7
+      externalFollowerClusterId := some "0c8f1d2a-uid" }
+  check ctx "reverse dial settings render after the caps: targets host:port, the interval in ms, the cluster id"
+    (efd.toExtraConf.endsWith "external-follower-dial = 10.0.0.5:12131\nexternal-follower-dial-interval-ms = 7000\nexternal-follower-cluster-id = 0c8f1d2a-uid"
+      && efd.hasAny
+      && ({ externalFollowerDial := some [("10.0.0.5", 1), ("10.0.0.6", 2)] } : RocksdbConfigSpec).toExtraConf
+        == "external-follower-dial = 10.0.0.5:1,10.0.0.6:2"
+      && ({ externalFollowerDialIntervalSeconds := some 1 } : RocksdbConfigSpec).toExtraConf == "external-follower-dial-interval-ms = 1000"
+      && ((ef.toExtraConf.splitOn "\n").all (fun l => !l.startsWith "external-follower-dial" && !l.startsWith "external-follower-cluster-id")))
+  check ctx "reverse dial [] renders an explicit empty list (a reload ignores an absent key): that is how a registration is removed"
+    (({ externalFollowerDial := some [] } : RocksdbConfigSpec).toExtraConf == "external-follower-dial = ")
+  check ctx "reverse dial validation: an IPv4 peer with a TCP port, no duplicate, interval 1..2147483 s, the cluster id while dialing"
+    (efd.externalFollowerValid
+      && ({ efd with externalFollowerDial := some [], externalFollowerClusterId := none } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.9.9", 12131)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.0.5", 0)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.0.5", 65536)] } : RocksdbConfigSpec).externalFollowerValid
+      && ({ efd with externalFollowerDial := some [("10.0.0.5", 65535)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("10.0.0.5", 1), ("10.0.0.5", 1)] } : RocksdbConfigSpec).externalFollowerValid
+      && ({ efd with externalFollowerDial := some [("10.0.0.5", 1), ("10.0.0.5", 2)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDial := some [("host.example", 12131)] } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDialIntervalSeconds := some 0 } : RocksdbConfigSpec).externalFollowerValid
+      && ({ efd with externalFollowerDialIntervalSeconds := some 2147483 } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerDialIntervalSeconds := some 2147484 } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerClusterId := none } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerClusterId := some "" } : RocksdbConfigSpec).externalFollowerValid
+      && !({ efd with externalFollowerClusterId := some "two words" } : RocksdbConfigSpec).externalFollowerValid
+      && !({ externalFollowerDial := some [("10.0.0.5", 12131)], externalFollowerClusterId := some "u" } : RocksdbConfigSpec).externalFollowerValid)
   check ctx "read-unavailable-error renders into extra.conf only when set"
     (({ readUnavailableError := some true } : RocksdbConfigSpec).toExtraConf == "read-unavailable-error = true"
       && ({ readUnavailableError := some false } : RocksdbConfigSpec).toExtraConf == "read-unavailable-error = false"
@@ -3735,6 +3765,16 @@ def checkSnapshotPushSwitch (ctx : Ctx) : IO Unit := do
       (String.intercalate "\n    " ((renderFlaredExtraConf {} none false).splitOn "\n")) &&
      !hasSub (FlareOperator.Migration.Provision.configMapYaml pk) "cluster-replication-server-name")
 
+/-- `kubectlApplyStdin` (wal-standby-dial, CI 47836258726): the YAML of a pod whose script holds
+    `printf 'a\nb'` reached kubectl with its single quotes eaten and `\n` turned into `n`, so the
+    standby's conf was garbage and it never ran. The shell command must hand the YAML over byte for byte. -/
+def checkApplyStdin (ctx : Ctx) : IO Unit := do
+  let yaml := "args:\n  - |\n      printf 'mode = dial\\nlisten = 0.0.0.0:12131\\n' $cid\n      echo \"it's $x\"\n"
+  for sh in ["sh", "bash"] do
+    let out ← IO.Process.output { cmd := sh, args := #["-c", FlareOperator.E2E.Helpers.applyStdinShell yaml "cat"] }
+    check ctx s!"{sh}: the YAML of a pod script with single quotes and printf escapes reaches the sink unchanged"
+      (out.exitCode == 0 && out.stdout == yaml ++ "\n")
+
 def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
   for (name, ok) in FlareOperator.UnitTestsHandover.results do
@@ -3757,6 +3797,7 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in (← FlareOperator.UnitTestsPass.results) do
     check ctx name ok
+  checkApplyStdin ctx
   checkObserve ctx
   checkRequestResolve ctx
   checkGate ctx

@@ -191,6 +191,10 @@ initialize nodeMoveConnRef : IO.Ref (List (String × NodeMove.QuietBase)) ← IO
 initialize nodeMoveBaseRef : IO.Ref (List (String × (Nat × Nat))) ← IO.mkRef []
 /-- phases and blocked pods already announced as Events -/
 initialize nodeMoveAnnouncedRef : IO.Ref (List String) ← IO.mkRef []
+/-- This pass's dead-master releases (key, partition): candidates only. The Event
+    FlareDeadMasterPromotion is emitted for one of them only once the persisted
+    node map has it as its partition's master (review of 8b1323c6, P2). -/
+initialize deadMasterPendingRef : IO.Ref (List (String × Int)) ← IO.mkRef []
 
 /-- when the layout check last ran (mono ms; 0 = never) and the last result's
     text (an Event is sent when it changes) -/
@@ -2296,6 +2300,21 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       if !movedNow.isEmpty then
         IO.eprintln s!"[flare-operator] master changed on partition(s) {movedNow}: their slaves are read every pass for 5 passes (a promotion's surviving slave declares needs_rebuild)"
       let masterMoved := fun (part : Int) => forced.any (·.1 == part)
+      -- Decision 2026-12-09: a partition without a master in the map whose last
+      -- master is CONFIRMED DEAD (its pod gone, another incarnation, re-registered,
+      -- or Down by the existing dead detection) does not wait for it: see
+      -- `PromotionEvidence.masterIncarnationGone`. The pass keeps the identity of
+      -- the last Active master through masterless passes (`MasterTrack`).
+      let deadMasterParts : List Int := track.last.filterMap fun (part, (k, ep, uid)) =>
+        if cs.nodeMap.any (fun kv => kv.2.role == FlareRole.Master && kv.2.partition == part) then none
+        else
+          let node := cs.lookupNode k
+          let pod := pods.find? (fun p => Bridge.PodInfo.toNodeKey p == k)
+          if PromotionEvidence.masterIncarnationGone (some (k, ep, uid)) (node.map (·.regEpoch))
+              (node.any (·.state == FlareState.Down)) (pod.map (·.uid)) (pod.any (·.terminating))
+          then some part else none
+      let mut deadMasterReleased : List String := []
+      deadMasterPendingRef.set []
       -- the slaves chosen for a read this pass are read together
       let slaveReadings : List (String × Int × Option FollowEvidence.Reading) ←
         Parallel.parMapIO (cs.nodeMap.filter fun (_, n) => n.role == FlareRole.Slave && n.state != FlareState.Down)
@@ -2426,8 +2445,13 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
                 untrackedLastMasterReadEmpty := match ← untrackedLastMaster cs part with
                   | some lm => knownEmpty.contains lm
                   | none => false
-                attributedRejoin := PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf }
+                attributedRejoin := PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf
+                masterDead := part ≥ 0 && deadMasterParts.contains part }
               let cls := PromotionEvidence.classify reply obs
+              if cls == .lagging && ((reply.map PromotionEvidence.parseStats).getD {}).deadMasterRelease obs then
+                deadMasterReleased := deadMasterReleased ++ [key]
+                IO.eprintln s!"[flare-operator] PROMOTION NOT LOSS-FREE (pending): partition {part}'s master is CONFIRMED DEAD (pod gone, replaced or re-registered, or Down) and {key} is its re-validating copy with data: it is a candidate of the refill without waiting for the ex-master (the PROMOTION NOT LOSS-FREE line and the Event FlareDeadMasterPromotion follow only if it is seated). A write the old master acknowledged but had not yet forwarded is lost if it is."
+                deadMasterPendingRef.modify (· ++ [(key, part)])
               evidence := evidence ++ [(key, cls, PromotionEvidence.bindingOf (some p.uid) reply)]
               if !cls.promotable then heldDetail := heldDetail ++ [s!"{key}: {PromotionEvidence.r3DetailOf reply}"]
               observedFor := observedFor ++ [(key, obs)]
@@ -2490,7 +2514,8 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
                     match st.part p with
                     | some (.known r _) => some (p, r.holder)
                     | _ => none
-                | none => []))
+                | none => [])
+              deadMasterReleased)
   | .PatchService =>
     -- Service patching happens in executeEffects (PatchService effect)
     -- This just signals completion
@@ -2529,6 +2554,13 @@ private def executeEffects (effects : List K8sReconciler.FlareEffect)
         let v := (FlareClusterState.fromNodeMapData data).nodeMapVersion
         persistedVersionRef.modify (max v)
         markNodeMapPersisted crName ns v
+        -- the success Event names only a released candidate the persisted map seats
+        -- as its partition's master; the others of the pass were not promoted
+        let committed ← _stateRef.get
+        for (k, part) in ← deadMasterPendingRef.get do
+          if (committed.lookupNode k).any (fun n => n.role == FlareRole.Master && n.partition == part) then
+            Bridge.emitEvent crName ns "FlareDeadMasterPromotion" s!"p{part}: the master died (incarnation gone); {k} (re-validating, has data) was promoted without waiting - NOT LOSS-FREE: a write the old master acknowledged but had not yet forwarded may be lost" true
+        deadMasterPendingRef.set []
       | .error e => IO.eprintln s!"[flare-operator] warning: failed to update ConfigMap: {e}"
 
     | .SendSighup _podNames =>

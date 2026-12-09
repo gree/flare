@@ -255,6 +255,11 @@ structure Observed where
       committed replica replacing a stopped successor); `none` = no proven
       handover for it. Main sets it only for a proven handover's commit. -/
   continuedHistory : Option (String × String) := none
+  /-- the partition's last master is CONFIRMED DEAD (`masterIncarnationGone`):
+      its pod incarnation is gone, replaced or re-registered, or the map has it
+      Down. A transient unreachability is never this. Set by Main for the
+      partition of the candidate; false = alive, never seen, or not checked. -/
+  masterDead : Bool := false
 
 /-- An UNTRACKED partition with no master (user decision 2026-10-16, upgrade
     from rc56 on tmpfs, CI 38714646714): a copy whose R3 validation was against
@@ -432,6 +437,40 @@ def Class.notContinued : Class → Class
   | .continued => .unknown "continued without the continued history"
   | c => c
 
+/-- Decision 2026-12-09 ("死活監視して死んでいるならすぐに slave を master 昇格"):
+    an Active, Ready slave that READ revalidating with DATA, on a backend
+    without copy evidence, in a partition whose last master is confirmed dead
+    and which has no master in the map. Its re-validation can never finish (no
+    master to validate against), so `revalidating` is not evidence about its
+    history: it is the partition's surviving copy, judged `lagging` (the
+    refill's logged last resort, NOT LOSS-FREE). -/
+def Stats.deadMasterRelease (s : Stats) (o : Observed) : Bool :=
+  !s.isLegacy && s.noCopyEvidence && s.sourceState == some "revalidating"
+    && o.masterDead && !o.partitionHasMaster && o.mapActive && !o.mapPrepare && o.podReady
+    && (s.items.getD 0) > 0
+
+/-- The last master of a partition without a master in the map is CONFIRMED
+    DEAD, from what the operator remembers of it (`last` = key, registration
+    epoch, pod UID while it was the Active master; `none` = never seen by this
+    process: not confirmed) and what it sees now: the master's pod is gone, is
+    another incarnation (UID), re-registered (another registration epoch), or the
+    map has the node Down (the existing dead detection: NotReady streak,
+    stuck-Down). A live pod of the SAME incarnation that is not Down is alive
+    whatever its replies were (a network blip is not a death), and a Terminating
+    pod belongs to an ordered handover. -/
+def masterIncarnationGone (last : Option (String × Nat × String)) (nodeEpoch : Option Nat)
+    (nodeDown : Bool) (podUid : Option String) (terminating : Bool) : Bool :=
+  match last with
+  | none => false
+  | some (_, epoch, uid) =>
+    match podUid with
+    | none => true
+    | some u =>
+      !terminating
+        && ((!uid.isEmpty && !u.isEmpty && u != uid)
+            || (match nodeEpoch with | some e => e != epoch | none => false)
+            || nodeDown)
+
 /-- The class of a copy once the stats are complete and valid, no forbidden
     marker was reported and its restore provenance holds: the history
     judgement (attributed rejoin, REJOINING, R3 needs_rebuild, follow reasons,
@@ -470,7 +509,9 @@ def classifyBody (s : Stats) (o : Observed) : Class :=
     else if o.mapActive && !o.mapPrepare && o.podReady then .legacy
     else .unknown "a pre-R3 flared that is not Active, Ready and idle"
   else if s.noCopyEvidence then
-    if s.sourceState == some "revalidating" then .unknown "re-validating with no master, and no copy evidence to tell its history"
+    if s.sourceState == some "revalidating" then
+      if s.deadMasterRelease o then .lagging
+      else .unknown "re-validating with no master, and no copy evidence to tell its history"
     else if s.eligible == some 1 && o.partitionHasMaster && o.mapActive && !o.mapPrepare then .eligible
     else if s.items == some 0 then .empty
     else if o.mapActive && !o.mapPrepare && o.podReady then .legacy

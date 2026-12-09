@@ -151,6 +151,8 @@ def main (args : List String) : IO UInt32 :=
     Tests.ContinuousReplicationLimits.promotionDisconnectedSuite,
     Tests.ContinuousReplicationLimits.promotionDisconnectedEmptySuite,
     Tests.ContinuousReplicationLimits.promotionProxyOnlySuite,
+    Tests.ContinuousReplicationLimits.deadMasterPromoteSuite,
+    Tests.ContinuousReplicationLimits.deadMasterPromoteTchSuite,
     Tests.StatsCost.suite,
     Tests.ContinuousReplicationLimits.historyHeldSuite,
     Tests.ContinuousReplicationLimits.historyIntentSuite,

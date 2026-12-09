@@ -83,7 +83,7 @@ inductive FlareReconcileStep where
 /-- Responses from the K8s API server. -/
 inductive K8sResponse where
   | CRDResponse (crd : Option FlareClusterView)
-  | PodListResponse (pods : List String) (zones : List (String × String)) (nodes : List (String × String)) (terminating : List String) (dataBearing : List String) (unhealthy : List String) (repairHeld : List String) (followUnfit : List String) (followUnproven : List String) (followRanked : List String) (knownEmpty : List String) (promotionBlocked : List String) (historyHolders : List (Nat × String))
+  | PodListResponse (pods : List String) (zones : List (String × String)) (nodes : List (String × String)) (terminating : List String) (dataBearing : List String) (unhealthy : List String) (repairHeld : List String) (followUnfit : List String) (followUnproven : List String) (followRanked : List String) (knownEmpty : List String) (promotionBlocked : List String) (historyHolders : List (Nat × String)) (deadMasterReleased : List String)
   | PatchResponse (success : Bool)
   | NoResponse
   deriving Repr
@@ -189,6 +189,13 @@ structure FlareReconcileState where
       person's choice (RUNBOOK #history-held-masterless) or the adopted last
       master must not lose to map order (history-masterless (c), 38040348416). -/
   historyHolders : List (Nat × String) := []
+  /-- Active slaves of a partition whose last master is CONFIRMED DEAD
+      (`PromotionEvidence.masterIncarnationGone`) that read `revalidating` with
+      data and were judged `lagging` for it (`Stats.deadMasterRelease`). The
+      refill does not hold them for the ex-master (`promoteMasterlessPartition`'s
+      `releasedKeys`): the master is not coming back with its copy, so waiting
+      gains nothing. The promotion is logged NOT LOSS-FREE. -/
+  deadMasterReleasedKeys : List String := []
   /-- Partitions whose wait for a returning ex-master is OVER (masterless for
       longer than FLARE_FOLLOW_FAILOVER_WAIT_SECONDS, set by Main). In every
       other partition the refill's data-bearing last resort does not crown a
@@ -1458,7 +1465,8 @@ def promoteMasterlessPartition (state : FlareClusterState) (pIdx : Nat)
     (dataBearingKeys : List String := []) (excludedKeys : List String := [])
     (holdUnfit : Bool := false) (knownEmptyKeys : List String := [])
     (blockedKeys : List String := []) (preferKey : Option String := none)
-    (rankedKeys : List String := []) (nodes : List (String × String) := []) : FlareClusterState :=
+    (rankedKeys : List String := []) (nodes : List (String × String) := [])
+    (releasedKeys : List String := []) : FlareClusterState :=
   if FlareOperator.Reconciler.hasMasterForPartition state pIdx then state
   else
     -- within ONE tier (each still has to satisfy that tier's own condition):
@@ -1537,7 +1545,7 @@ def promoteMasterlessPartition (state : FlareClusterState) (pIdx : Nat)
           && n.state != FlareState.Down && n.role != FlareRole.Master
           && livePodKeys.contains key && dataBearingKeys.contains key
           && !blockedKeys.contains key
-          && !(holdUnfit && excludedKeys.contains key
+          && !(holdUnfit && excludedKeys.contains key && !releasedKeys.contains key
                 && !(exMasterBackEmpty state pIdx livePodKeys knownEmptyKeys
                       && (unobservedCopies state pIdx livePodKeys dataBearingKeys knownEmptyKeys).isEmpty))))
       -- An EMPTY partition: no copy holds data and the ex-master came back
@@ -1569,11 +1577,11 @@ def promoteMasterlessPartitions (state : FlareClusterState) (crd : FlareClusterV
     (holdEnabled : Bool := false) (holdExpiredParts : List Nat := [])
     (knownEmptyKeys : List String := []) (blockedKeys : List String := [])
     (holders : List (Nat × String) := []) (rankedKeys : List String := [])
-    (nodes : List (String × String) := []) : FlareClusterState :=
+    (nodes : List (String × String) := []) (releasedKeys : List String := []) : FlareClusterState :=
   (List.range crd.spec.partitions).foldl
     (fun s pIdx => promoteMasterlessPartition s pIdx livePodKeys standbyKeys dataBearingKeys excludedKeys
       (holdEnabled && !holdExpiredParts.contains pIdx) knownEmptyKeys blockedKeys (holders.lookup pIdx)
-      rankedKeys nodes) state
+      rankedKeys nodes releasedKeys) state
 
 /-- Partitions left masterless because the refill held an unfit follower
     (see `promoteMasterlessPartition`): (partition, held follower keys). -/
@@ -1670,7 +1678,9 @@ def refillHoldEffects (before after : FlareClusterState) (crd : FlareClusterView
   ++ crowned.map (fun k =>
     let p : Nat := ((after.lookupNode k).map (·.partition.toNat)).getD 0
     let why :=
-      if !s.followHoldEnabled then "the hold is disabled (FLARE_FOLLOW_FAILOVER_WAIT_SECONDS=0)"
+      if s.deadMasterReleasedKeys.contains k then
+        "the partition's master is CONFIRMED DEAD (its pod was replaced, gone or re-registered, or it was failed over Down) and this copy was re-validating with data and no master to validate against: promoted without waiting for the ex-master. A write the old master had acknowledged but not yet forwarded to it is lost (async replication); the empty or new incarnation of the master is never promoted over it"
+      else if !s.followHoldEnabled then "the hold is disabled (FLARE_FOLLOW_FAILOVER_WAIT_SECONDS=0)"
       else if s.followHoldExpiredParts.contains p then
         "the wait for the ex-master EXPIRED (FLARE_FOLLOW_FAILOVER_WAIT_SECONDS): the accepted-loss policy, not evidence that nothing was lost"
       else if exMasterBackEmpty before p s.livePodKeys s.knownEmptyKeys then
@@ -1711,7 +1721,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
 
   | .AfterListPods =>
     match resp with
-    | .PodListResponse pods zones nodes terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders =>
+    | .PodListResponse pods zones nodes terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders deadMasterReleased =>
       -- CRITICAL: Check grace period (Main.lean:355-359)
       if s.graceCycles > 0 then
         -- Still in startup grace period - skip dead node detection AND drain
@@ -1727,6 +1737,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
                   repairHeldKeys := repairHeld,
                   followUnfitKeys := followUnfit,
                   promotionBlockedKeys := promotionBlocked,
+                  deadMasterReleasedKeys := deadMasterReleased,
                   historyHolders := historyHolders,
                   followUnprovenKeys := followUnproven,
                   followRankedKeys := followRanked,
@@ -1757,6 +1768,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
                   repairHeldKeys := repairHeld,
                   followUnfitKeys := followUnfit,
                   promotionBlockedKeys := promotionBlocked,
+                  deadMasterReleasedKeys := deadMasterReleased,
                   historyHolders := historyHolders,
                   followUnprovenKeys := followUnproven,
                   followRankedKeys := followRanked,
@@ -1895,7 +1907,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
       -- autoAssign and no Down entry exists for failover).
       let stateWithMasters := promoteMasterlessPartitions stateWithProxies crd s.livePodKeys s.standbyNodeKeys s.dataBearingKeys s.followUnfitKeys
         s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys
-        s.podNodes
+        s.podNodes s.deadMasterReleasedKeys
       let holdEffects := refillHoldEffects stateWithProxies stateWithMasters crd s
       -- a partition still masterless after the refill: what the refill saw
       -- for each of its copies (CI 807ae59, history (5): a replica on the
@@ -2042,7 +2054,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
         else handleFailoverWithPromotion candidates failoverKeys
       let recovered := promoteMasterlessPartitions afterFailover crd s.livePodKeys [] s.dataBearingKeys s.followUnfitKeys
         s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys
-        s.podNodes
+        s.podNodes s.deadMasterReleasedKeys
       let refilled := (List.range crd.spec.partitions).filter (fun p =>
         !FlareOperator.Reconciler.hasMasterForPartition afterFailover p
           && FlareOperator.Reconciler.hasMasterForPartition recovered p)
@@ -2141,7 +2153,7 @@ theorem flareReconcileStep_decreases_measure (resp : K8sResponse)
     | NoResponse => right; simp [flareReconcileCore, h, flareReconcileTerminalBool]
   | AfterListPods =>
     cases resp with
-    | PodListResponse pods zones nodes terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders =>
+    | PodListResponse pods zones nodes terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders deadMasterReleased =>
       simp only [flareReconcileCore, h]
       split <;> (left; simp [flareReconcileMeasure])
     | CRDResponse _ => right; simp [flareReconcileCore, h, flareReconcileTerminalBool]

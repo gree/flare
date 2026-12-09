@@ -816,6 +816,60 @@ once a minute, `CRITICAL: partition P has NO master
 each copy and its class, also when there is no copy or every copy is
 forbidden (FlareMasterMissing fires from the same gauge).
 
+## A master pod died without a handover: the slave is promoted at once {#dead-master-promote}
+
+Log lines: `PROMOTION NOT LOSS-FREE (pending): partition P's master is
+CONFIRMED DEAD ...`, then `PROMOTION NOT LOSS-FREE: <slave> was seated by
+the masterless refill ... the partition's master is CONFIRMED DEAD`; Event
+`FlareDeadMasterPromotion` (Warning) on the FlareCluster, emitted after the
+node map that seats the slave is persisted and naming that slave only (the
+`(pending)` line lists candidates, which may not all be seated). The existing alert
+on `PROMOTION NOT LOSS-FREE` fires.
+
+A master pod that is deleted without the node guard (`kubectl delete pod
+--force --grace-period=0`, a node failure) can come back under the same name
+before any pass sees it gone. The pod is new and, on tmpfs, empty. The
+surviving slaves read `re-validating` (their map has no master to validate
+against), which on a backend without copy evidence is `unknown`: never a
+promotion candidate. Since #217 the empty pod is not promoted either while a
+slave may hold the data, so before this change the partition stayed without
+a master (writes failed, CRITICAL log) until a person acted.
+
+Decision 2026-12-09: **no waiting time when the master is known dead.** The
+operator promotes the slave at once, in the same pass, when ALL of these hold:
+
+1. The partition has no master in the map, and this operator process saw the
+   partition's last Active master (its node key, registration epoch and pod
+   UID are remembered through masterless passes).
+2. That master is **confirmed dead**: its pod is gone; or the pod under that
+   name has another UID (the pod was replaced); or the node re-registered
+   (another registration epoch: a new flared process); or the map has it
+   `Down` (the existing dead detection: NotReady streak, stuck-Down
+   restart). A Terminating pod is an ordered handover and never counts.
+3. The slave is Active in the map, its pod is Ready, it read `re-validating`
+   with data (`curr_items` > 0), no forbidden marker, and is not the empty
+   new incarnation. It is judged `lagging` and seated by the refill's logged
+   last resort without the wait for the ex-master. With several such slaves
+   the existing order decides: the proven order (largest applied position
+   of the last master's epoch), then the recorded history holder, then map
+   order.
+
+What does **not** promote: a master that is alive (same pod UID, same
+registration epoch, not Down) even if it did not answer a probe or the
+network blipped: that is not a death, so there is never a second master; a
+slave whose stats could not be read, that is not Ready, or that holds no
+data (#217: the partition waits for it, and dead detection ends the wait
+for a slave that stays NotReady); the empty new incarnation of the master
+(never promoted over a slave with data); an operator that has just started
+and has not yet seen the master (it falls back to the earlier behaviour:
+the partition waits).
+
+**What can be lost.** The promotion is NOT LOSS-FREE: a write the old master
+had acknowledged but not yet forwarded to the slave (asynchronous
+replication) is not in the slave's copy. The slave holds everything it
+received. After the promotion the partition accepts writes again and the
+old master's pod, when it is back, rebuilds as a slave from the new master.
+
 ## A master's flared restarted: its replica rebuilds {#master-restart-rebuild}
 
 Log lines: the master's `node add` re-registers it as `Slave P<n> (Prepare)`,

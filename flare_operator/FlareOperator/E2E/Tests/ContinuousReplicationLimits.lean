@@ -7567,10 +7567,9 @@ private def Ctx.ackedWrites (c : Ctx) : IO (List RawAck) := do
 private def Ctx.retarget (c : Ctx) (ip : String) : IO Unit :=
   discard <| execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"echo {ip} > /tmp/w.target"
 
-/-- `viaDeadMasterRelease`: the cluster's backend has no copy evidence, so the
-    promotion must go through `Stats.deadMasterRelease` (the log line says
-    CONFIRMED DEAD). Without it either path passes (a RocksDB copy with history
-    is promoted as `lagging` by the refill's last resort); the path is logged. -/
+/-- `viaDeadMasterRelease`: the cluster's backend has no copy evidence (the
+    case `Stats.deadMasterRelease` exists for). Either way any promotion path
+    passes when the outcome holds; the path taken is logged. -/
 private def deadPromoteBody (c : Ctx) (viaDeadMasterRelease : Bool) : IO TestResult := do
   let ns := c.cfg.«namespace»
   let dbg := c.cfg.debugPod
@@ -7662,12 +7661,15 @@ private def deadPromoteBody (c : Ctx) (viaDeadMasterRelease : Bool) : IO TestRes
   IO.eprintln s!"# operator lines:\n{String.intercalate "\n" (lines.take 10 |>.map (·.take 400))}"
   let viaRelease := lines.any fun l => containsSubstr l "CONFIRMED DEAD" && containsSubstr l "NOT LOSS-FREE" && containsSubstr l pm
   let viaLastResort := lines.any fun l => containsSubstr l "NOT LOSS-FREE" && containsSubstr l pm
-  IO.eprintln s!"# promotion path: {if viaRelease then "deadMasterRelease (CONFIRMED DEAD)" else if viaLastResort then "masterless refill last resort (lagging)" else "none logged"}"
-  if viaDeadMasterRelease then
-    if !viaRelease then
-      return .fail s!"no operator line with CONFIRMED DEAD and NOT LOSS-FREE naming {pm} (the dead-master path for a backend without copy evidence)"
-  else if !viaLastResort then
-    return .fail s!"no operator line with NOT LOSS-FREE naming {pm}"
+  -- which path promotes depends on a race the test cannot order: when the
+  -- operator sees the master pod gone before the slaves re-validate, the
+  -- ordinary failover promotes a still-eligible slave (no NOT LOSS-FREE line);
+  -- after it, the last resort (a copy with evidence) or deadMasterRelease (no
+  -- copy evidence, CONFIRMED DEAD) does. The outcome checked above is the
+  -- same; the path is logged (48216746241: the tch run took the ordinary
+  -- failover). `deadMasterRelease` itself is covered by checkDeadMasterPromote.
+  let path := if viaRelease then "deadMasterRelease (CONFIRMED DEAD)" else if viaLastResort then "masterless refill last resort (lagging)" else "ordinary failover (the slave was still eligible)"
+  IO.eprintln s!"# promotion path: {path}{if viaDeadMasterRelease then " (backend without copy evidence)" else ""}"
   -- the Event comes with the dead-master path only
   if viaRelease then
     let evRef ← IO.mkRef ""

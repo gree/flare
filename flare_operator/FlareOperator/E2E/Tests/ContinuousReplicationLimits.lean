@@ -7504,4 +7504,170 @@ def promotionProxyOnlySuite : TestSuite := {
   ]
 }
 
+-- ─── dead-master promotion of a revalidating slave (fix/dead-master-promote-revalidating) ──
+--
+-- A master whose pod is force-deleted (tmpfs: the recreated pod of the same
+-- name is EMPTY) is CONFIRMED DEAD once its incarnation is gone. A slave that
+-- was re-validating with data is then promoted at once, NOT LOSS-FREE, and
+-- the empty pod comes back as a slave. Whether the pod is recreated before or
+-- after the operator's tick is not deterministic; every check below holds in
+-- either order. No node guard: a force delete is not refused.
+
+private def deadPromoteCfg : ClusterConfig := {
+  name := "dead-promote"
+  «namespace» := "flare-dead-promote"
+  partitions := 1
+  replicas := 3
+  operatorName := "flare-operator"
+  debugPod := "debug-dead-promote"
+  storageBackend := "rocksdb"
+  useTmpfs := true
+  tmpfsSize := "512Mi"
+  extraFlaredConf := flags
+}
+
+/-- The debug pod's uptime in hundredths of a second: the clock of the writer's log. -/
+private def upCenti (c : Ctx) : IO (Option Nat) := do
+  match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» "cut -d' ' -f1 /proc/uptime" with
+  | .ok o => return parseCenti o.trim
+  | .error _ => return none
+
+/-- One marker write of the writer's log with its uptime stamp (hundredths). -/
+private structure RawAck where
+  centi : Nat
+  key : String
+  value : String
+  reply : String
+
+private def rawAcks (raw : String) : List RawAck :=
+  (raw.splitOn "\n").filterMap fun l =>
+    match ((l.trim).splitOn " ").filter (· != "") with
+    | "W" :: _ :: u :: _ :: k :: v :: rest =>
+      (parseCenti u).map fun cs => { centi := cs, key := k, value := v, reply := String.intercalate " " rest }
+    | _ => none
+
+private def Ctx.ackedWrites (c : Ctx) : IO (List RawAck) := do
+  let raw := (← execInDebugPod c.cfg.debugPod c.cfg.«namespace» "cat /tmp/w.acks").toOption.getD ""
+  return (rawAcks raw).filter (·.reply == "STORED")
+
+private def Ctx.retarget (c : Ctx) (ip : String) : IO Unit :=
+  discard <| execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"echo {ip} > /tmp/w.target"
+
+private def deadPromoteBody (c : Ctx) : IO TestResult := do
+  let ns := c.cfg.«namespace»
+  let dbg := c.cfg.debugPod
+  let some (m, a, b) ← c.threeEqual 300 | return .fail (notSetUp "one master, two Active slaves, all Ready")
+  let mIp := (← getPodIp m ns).getD ""
+  c.retarget mIp
+  let script := writerScript "dm" c.cfg.flarePort
+  if let .error e ← execInDebugPod dbg ns s!"cat > /tmp/w.sh <<'EOF_W'\n{script}EOF_W\nnohup sh /tmp/w.sh > /dev/null 2>&1 &" then
+    return .fail (notSetUp s!"could not start the marker writer: {e}")
+  -- load is on; wait until every write acknowledged more than 5 s ago is in
+  -- both slaves' own copies (they hold data and follow) and there are enough
+  let aIp := (← getPodIp a ns).getD ""
+  let bIp := (← getPodIp b ns).getD ""
+  let loaded ← waitForCondition "enough acknowledged writes, the older ones on both slaves" 240 do
+    let some u ← upCenti c | return false
+    let old := (← c.ackedWrites).filter fun w => w.centi + 500 <= u
+    if old.length < 40 then return false
+    let kv := old.map fun w => (w.key, w.value)
+    match ← c.localDump aIp, ← c.localDump bIp with
+    | some da, some db => return (missingFrom kv da).isEmpty && (missingFrom kv db).isEmpty
+    | _, _ => return false
+  if !loaded then return .fail (notSetUp "the slaves did not hold the master's acknowledged writes under load")
+  let some uDel ← upCenti c | return .fail (unobservable "the debug pod's uptime")
+  let some uid0 ← c.podUid m | return .fail (unobservable s!"{m}'s UID")
+  let since ← utcNow
+  match ← kubectl ["delete", "pod", m, "-n", ns, "--grace-period=0", "--force", "--wait=false"] with
+  | .error e => return .fail (notSetUp s!"could not force-delete {m}: {e}")
+  | .ok _ => IO.eprintln s!"# master {m} (uid {uid0}) force-deleted at uptime {uDel}; slaves {a} {b}"
+  -- follow the map: a promoted slave (never the recreated pod of the same
+  -- name) and writes accepted again
+  let t0 ← IO.monoMsNow
+  let mut promoted : Option String := none
+  let mut writableMs : Option Nat := none
+  let mut emptySeated := 0
+  let mut emptySeatedMax := 0
+  let mut probe := 0
+  for _ in [0:120] do
+    IO.sleep 2000
+    let (mm, _) ← c.p0RolesStep
+    let uid ← c.podUid m
+    let recreated := uid.isSome && uid != some uid0
+    if mm == some m && recreated then emptySeated := emptySeated + 1 else emptySeated := 0
+    emptySeatedMax := max emptySeatedMax emptySeated
+    if let some p := mm then
+      if p != m then
+        promoted := some p
+        if let some ip ← getPodIp p ns then
+          c.retarget ip
+          probe := probe + 1
+          if (← memcachedSet dbg ns ip c.cfg.flarePort s!"dm_after_{probe}" "after") then
+            writableMs := some ((← IO.monoMsNow) - t0)
+            break
+  IO.eprintln s!"# promoted {promoted}, writable again after {writableMs} ms; longest run of samples with the recreated {m} as master: {emptySeatedMax}"
+  if emptySeatedMax >= 15 then
+    discard <| execInDebugPod dbg ns "touch /tmp/w.stop"
+    return .fail s!"the EMPTY recreated pod {m} stayed master for {emptySeatedMax} samples (2 s apart)"
+  let some pm := promoted | do
+    discard <| execInDebugPod dbg ns "touch /tmp/w.stop"
+    return .fail s!"no slave was promoted within 240 s (the data-bearing {a}/{b}); the partition stayed masterless or the empty {m} was kept"
+  if writableMs.isNone then
+    discard <| execInDebugPod dbg ns "touch /tmp/w.stop"
+    return .fail s!"{pm} is master but the partition did not accept a write within 240 s"
+  -- 10 s more of load on the new master, then stop and let everything settle
+  IO.sleep 10000
+  if let some ip ← getPodIp pm ns then c.retarget ip
+  discard <| execInDebugPod dbg ns "touch /tmp/w.stop"
+  IO.sleep 5000
+  let acked ← c.ackedWrites
+  let safe := (acked.filter fun w => w.centi + 500 <= uDel).map fun w => (w.key, w.value)
+  let some (m2, s1, s2) ← c.threeEqual 400
+    | return .fail s!"the cluster did not return to one master and two Active, Ready slaves holding the master's keys (promoted {pm})"
+  IO.eprintln s!"# settled: master {m2}, slaves {s1} {s2}; {safe.length} writes acknowledged >= 5 s before the delete, {acked.length} acknowledged in all"
+  if m2 == m then return .fail s!"the recreated EMPTY pod {m} is master after settling"
+  if ![s1, s2].contains m then return .fail s!"the recreated pod {m} did not return as an Active slave (master {m2}, slaves {s1} {s2})"
+  let some uid1 ← c.podUid m | return .fail (unobservable s!"{m}'s UID after")
+  if uid1 == uid0 then return .fail (notSetUp s!"{m} was not recreated (same UID {uid0})")
+  -- (4) every write acknowledged >= 5 s before the delete is on the new master
+  -- and, once the empty pod synced, on every copy
+  for p in [m2, s1, s2] do
+    match ← dumpOf c p with
+    | .error e => return .fail e
+    | .ok d =>
+      let miss := missingFrom safe d
+      if !miss.isEmpty then
+        return .fail s!"DATA: {p} lacks {miss.length} of {safe.length} writes acknowledged >= 5 s before the delete: {miss.take 5}"
+  -- (2) the operator's log and the Event
+  let log ← c.opLogSince since
+  let lines := (log.splitOn "\n").filter fun l => containsSubstr l "CONFIRMED DEAD" || containsSubstr l "NOT LOSS-FREE"
+  IO.eprintln s!"# operator lines:\n{String.intercalate "\n" (lines.take 10 |>.map (·.take 400))}"
+  if !(lines.any fun l => containsSubstr l "CONFIRMED DEAD" && containsSubstr l "NOT LOSS-FREE" && containsSubstr l pm) then
+    return .fail s!"no operator line with CONFIRMED DEAD and NOT LOSS-FREE naming {pm}"
+  let evRef ← IO.mkRef ""
+  let evSeen ← waitForCondition "Event FlareDeadMasterPromotion" 60 do
+    match ← kubectl ["get", "events", "-n", ns, "--field-selector", "reason=FlareDeadMasterPromotion", "-o", "jsonpath={.items[*].message}"] with
+    | .ok o => evRef.set o; return !o.trim.isEmpty
+    | .error _ => return false
+  if !evSeen then return .fail "no Event FlareDeadMasterPromotion"
+  let evMsg ← evRef.get
+  if !containsSubstr evMsg pm then IO.eprintln s!"# note: the Event message does not name {pm}: {evMsg.take 300}"
+  return .pass
+
+def deadMasterPromoteSuite : TestSuite := {
+  name := "dead-master-promote"
+  setup := do
+    deployCluster deadPromoteCfg
+    discard <| waitClusterSettled deadPromoteCfg
+  teardown := cleanupCluster deadPromoteCfg
+  onFailure := dumpClusterDiagnostics deadPromoteCfg.«namespace» s!"app={deadPromoteCfg.operatorName}"
+  afterEach := fun i => saveFullLogs deadPromoteCfg.«namespace» s!"after-test-{i}"
+  tests :=
+    let c : Ctx := { cfg := deadPromoteCfg }
+    [
+    { name := "(D1) tmpfs, 1 partition x 3 copies, writes under load: the master pod is force-deleted; the same-named EMPTY pod never becomes master, a slave with data is promoted (CONFIRMED DEAD, NOT LOSS-FREE, Event FlareDeadMasterPromotion), the partition accepts writes again, every write acknowledged >= 5 s before the delete is on the new master, and the empty pod returns as a synced slave"
+      run := deadPromoteBody c }
+  ]
+}
+
 end FlareOperator.E2E.Tests.ContinuousReplicationLimits

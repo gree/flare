@@ -1388,6 +1388,22 @@ def MovePlan.candidates (plan : MovePlan) (nodes : List NodeFact) (pod : PodFact
   | .keep ns => (ns ++ plan.reseedNodes).eraseDups
   | .reseed _ ns => (ns ++ plan.reseedNodes).eraseDups
 
+/-- The nodes a pod could be run on besides the one it is on, by the move's own
+    plan (`planMove`; the same keep conditions: Ready, schedulable, taints,
+    nodeSelector, required nodeAffinity, required podAntiAffinity, free
+    requests, and the volume's nodeAffinity). A pod without a claim: every
+    node that passes `nodeReject`; a pod whose claim is kept: the keep nodes.
+    A pod that is bound to its node by its data (the claim cannot follow:
+    `reseed` / `blocked`) has no other place: none. Shared by the readiness
+    check's plan and node-aware placement's "could this be avoided". -/
+def placeableNodes (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact)
+    (vols : Except String (List VolRead)) : List String :=
+  let plan := planMove nodes pod placed vols
+  match plan.choice with
+  | .noVolume => plan.candidates nodes pod placed
+  | .keep ns => ns
+  | _ => []
+
 /-- A flared pod on a cordoned node, with what the start decision needs. -/
 structure Cand where
   pod : String

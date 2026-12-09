@@ -129,6 +129,7 @@ jobs:
             {"group":"node-ops-cordon-pvc","suites":"node-ops-switch-nfs-cordon-master,node-ops-switch-nfs-cordon-replica"},
             {"group":"node-ops-cordon-volume","suites":"node-ops-switch-nfs-zone-cordon-keep,node-ops-switch-nfs-zone-cordon-hold,node-ops-switch-static-cordon-pinned,node-ops-switch-nfs-zonedyn-cordon-reseed"},
             {"group":"node-ops-apiserver-outage","suites":"node-ops-apiserver-outage"},
+            {"group":"node-ops-placement-spread","suites":"node-ops-placement-spread"},
             {"group":"stats-cost","suites":"stats-cost"},
             {"group":"wal-archive","suites":"wal-archive"},
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-dial,wal-standby-restore,wal-standby-split"},

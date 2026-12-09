@@ -180,6 +180,18 @@ SAFETY-TODO.md.
   condition `NodeReplacementReady` (reason NoSpareNode / StorageNotReseedable)
   and the alert `FlareNodeReplacementNotReady`. See
   [RUNBOOK.md#cordon-move](RUNBOOK.md#cordon-move).
+- **Node-aware placement** (user decision, 2026-12-09). When the operator
+  seats a new copy (proxy → replica), refills or promotes a master, or picks a
+  handover or cordon-move successor, it prefers a pod on a node that holds no
+  other copy of the same partition and, for a master, no other partition's
+  master. This is a preference ordered inside the choices the existing gates
+  already accept: no safety condition, promotion evidence, proven follower
+  order or `minCopies` is changed, and when only one candidate qualifies it is
+  taken. A layout that breaks the rule (two copies of a partition on one node,
+  two masters on one node, where it could be avoided: the partition's own copies (resp. the masters) can be given nodes that are all different, each out of the node it is on and the nodes it could be run on by the cordon move's own placement check; for a master also the nodes of its partition's Active slaves) is reported by the
+  FlareCluster condition `PlacementSpread`, an Event and the alert
+  `FlarePlacementNotSpread`; the operator never repairs it by itself. See
+  [RUNBOOK.md#placement-spread](RUNBOOK.md#placement-spread).
 - **Connections are of three kinds, with different time limits** (user
   decision, 2026-11-13). A Pod's connection count (`curr_connections`)
   includes all accepted connections, so the cordon move above waits for

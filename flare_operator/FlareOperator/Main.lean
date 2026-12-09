@@ -2191,8 +2191,26 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
         | some (_, u0), some p => !u0.isEmpty && u0 == p.uid
         | _, _ => false
       let unreachableDown := reachDown ++ (← duplicateDownRef.get).filter (!reachDown.contains ·)
-      let unhealthyKeys := (newUnready.filter (fun kv => kv.2 ≥ unreadyDeadCycles)).map Prod.fst
+      -- Decision 2026-12-09 (a dead master's slave is promoted at once): the
+      -- master the map names whose pod is now ANOTHER incarnation (recreated
+      -- under the same name, another UID) that is not Ready is dead now — the
+      -- process that held the role is gone, and waiting for the NotReady streak
+      -- (unreadyDeadCycles) kept the partition without a writable master for
+      -- ~70 s (E2E D3, 5a3f41b8). A recreated pod that is Ready registers and is
+      -- handled as before; a Terminating pod is the handover's.
+      let lastMasters := (← probeMastersRef.get).last
+      let replacedMasters := (← stateRef.get).nodeMap.filterMap fun (k, n) =>
+        if n.role == FlareRole.Master && n.state == FlareState.Active then
+          match lastMasters.find? (fun (_, (k', _, _)) => k' == k), pods.find? (fun p => Bridge.PodInfo.toNodeKey p == k) with
+          | some (_, (_, _, u0)), some p =>
+            if !u0.isEmpty && u0 != p.uid && !p.ready && !p.terminating then some k else none
+          | _, _ => none
+        else none
+      for k in replacedMasters do
+        IO.eprintln s!"[flare-operator] CRITICAL: master {k}'s pod was replaced (another UID, not Ready): its process is gone -> treating it as dead now; failover/refill will act on it"
+      let unhealthy0 := (newUnready.filter (fun kv => kv.2 ≥ unreadyDeadCycles)).map Prod.fst
         ++ unreachableDown.filter (fun k => !(newUnready.filter (fun kv => kv.2 ≥ unreadyDeadCycles)).any (·.1 == k))
+      let unhealthyKeys := unhealthy0 ++ replacedMasters.filter (!unhealthy0.contains ·)
       for (k, n) in newUnready do
         if n == unreadyDeadCycles then
           IO.eprintln s!"[flare-operator] CRITICAL: node {k} pod is PRESENT but has been NotReady for {n} ticks -> treating it as dead (flared crashed or wedged); failover/refill will act on it"

@@ -1396,6 +1396,21 @@ def unobservedCopies (state : FlareClusterState) (pIdx : Nat)
       && (n.state == FlareState.Down || !livePodKeys.contains key
           || (!dataBearingKeys.contains key && !knownEmptyKeys.contains key))).map Prod.fst
 
+/-- Active slaves of partition `pIdx` that are LIVE but were neither read with
+    data nor read empty this tick (the data probe skips a NotReady pod and an
+    unreadable one is in neither list), other than `candidate`. An unread
+    Active slave may hold the partition's data, so it is never taken for an
+    empty one: the empty-master guard waits for it (a slave that stays
+    NotReady is failed over to Down by dead detection, which ends the wait).
+    A Prepare slave is not counted: it is mid-rebuild, is never probed and
+    cannot finish without a master, so waiting for it would deadlock. -/
+def unreadActiveSlaves (state : FlareClusterState) (pIdx : Nat) (candidate : String)
+    (livePodKeys dataBearingKeys knownEmptyKeys : List String) : List String :=
+  (state.nodeMap.filter fun (key, n) =>
+    key != candidate && n.role == FlareRole.Slave && n.state == FlareState.Active
+      && n.partition == Int.ofNat pIdx && livePodKeys.contains key
+      && !dataBearingKeys.contains key && !knownEmptyKeys.contains key).map Prod.fst
+
 /-- Why a partition has NO master, in one line for the CRITICAL log
     (decision 2026-10-16: emitted also when there is no candidate at all or
     every candidate is forbidden). `classes` = this pass's evidence labels by
@@ -1494,8 +1509,14 @@ def promoteMasterlessPartition (state : FlareClusterState) (pIdx : Nat)
           -- surviving copy" when it actually HAS data. A rolled-empty
           -- ex-master must not be crowned (Master/Active is authoritative
           -- and skips reconstruction — it would serve emptiness forever)
-          -- while a data-bearing copy exists in the partition.
-          && (dataBearingKeys.contains key || !partitionHasData)))
+          -- while a data-bearing copy exists in the partition — or while an
+          -- Active slave of it is live but unread (`unreadActiveSlaves`): an
+          -- unread copy is not an empty one. A master pod deleted without the
+          -- node guard comes back empty under the same name before any tick
+          -- sees it gone, and the surviving slaves then read `revalidating`.
+          && (dataBearingKeys.contains key
+                || (!partitionHasData
+                    && (unreadActiveSlaves state pIdx key livePodKeys dataBearingKeys knownEmptyKeys).isEmpty))))
       -- Last resort when the holder was vetoed: crown the data-bearing copy
       -- itself, even mid-Prepare — partial data beats guaranteed emptiness,
       -- and without a master a Prepare slave can never finish reconstructing

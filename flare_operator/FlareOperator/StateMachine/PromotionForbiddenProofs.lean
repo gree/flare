@@ -422,9 +422,9 @@ macro_rules
 theorem refill_noNew (state : FlareClusterState) (pIdx : Nat)
     (live standby dataBearing excluded : List String) (hold : Bool)
     (knownEmpty blocked : List String) (prefer : Option String) (ranked : List String)
-    (nodes : List (String × String)) :
+    (nodes : List (String × String)) (released : List String) :
     NoNewMaster blocked state (promoteMasterlessPartition state pIdx live standby dataBearing excluded
-      hold knownEmpty blocked prefer ranked nodes) := by
+      hold knownEmpty blocked prefer ranked nodes released) := by
   unfold promoteMasterlessPartition
   split
   · exact NoNewMaster.refl _ _
@@ -451,21 +451,22 @@ theorem refill_noNew (state : FlareClusterState) (pIdx : Nat)
 theorem refills_noNew (state : FlareClusterState) (crd : FlareClusterView)
     (live standby dataBearing excluded : List String) (holdEnabled : Bool)
     (holdExpiredParts : List Nat) (knownEmpty blocked : List String)
-    (holders : List (Nat × String)) (ranked : List String) (nodes : List (String × String)) :
+    (holders : List (Nat × String)) (ranked : List String) (nodes : List (String × String))
+    (released : List String) :
     NoNewMaster blocked state (promoteMasterlessPartitions state crd live standby dataBearing excluded
-      holdEnabled holdExpiredParts knownEmpty blocked holders ranked nodes) := by
+      holdEnabled holdExpiredParts knownEmpty blocked holders ranked nodes released) := by
   unfold promoteMasterlessPartitions
   suffices hgen : ∀ (ps : List Nat) (acc : FlareClusterState),
       NoNewMaster blocked acc (ps.foldl (fun s pIdx => promoteMasterlessPartition s pIdx live standby
         dataBearing excluded (holdEnabled && !holdExpiredParts.contains pIdx) knownEmpty blocked
-        (holders.lookup pIdx) ranked nodes) acc) from hgen _ state
+        (holders.lookup pIdx) ranked nodes released) acc) from hgen _ state
   intro ps
   induction ps with
   | nil => intro acc; exact NoNewMaster.refl _ _
   | cons hd tl ih =>
     intro acc
     rw [List.foldl_cons]
-    exact NoNewMaster.trans (refill_noNew _ _ _ _ _ _ _ _ _ _ _ _) (ih _)
+    exact NoNewMaster.trans (refill_noNew _ _ _ _ _ _ _ _ _ _ _ _ _) (ih _)
 
 
 /-! ## Proxy assignment (`autoAssign`, `assignProxiesPure`)
@@ -683,7 +684,7 @@ theorem afterAssignRoles_noNew (resp : K8sResponse) (s : FlareReconcileState)
     have h2 := refills_noNew (assignProxiesPure st crd s.livePodKeys s.podZones
       (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys s.podNodes) crd s.livePodKeys s.standbyNodeKeys
       s.dataBearingKeys s.followUnfitKeys s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys
-      s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes
+      s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes s.deadMasterReleasedKeys
     have h12 := NoNewMaster.trans
       (h1.mono (ex' := s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·))
         (fun k hk => (List.mem_filter.mp hk).1))
@@ -722,7 +723,8 @@ theorem recoveryRefill_noNew (resp : K8sResponse) (s : FlareReconcileState)
           (s.deadNodeKeys.filter (fun k => !(unhealthyMastersKept (failoverCandidates s.successorGates cs)
             s.deadNodeKeys s.unhealthyKeys s.successorGates.lagHeld).contains k)))
       crd s.livePodKeys [] s.dataBearingKeys s.followUnfitKeys s.followHoldEnabled s.followHoldExpiredParts
-      s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes).mono
+      s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes
+      s.deadMasterReleasedKeys).mono
         (ex' := s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·))
         (fun k hk => by simpa using (List.mem_filter.mp hk).2)
     have h1 : NoNewMaster (s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·)) cs

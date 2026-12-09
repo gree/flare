@@ -7526,6 +7526,20 @@ private def deadPromoteCfg : ClusterConfig := {
   extraFlaredConf := flags
 }
 
+/-- The same shape on the Tokyo Cabinet backend: no copy evidence, so the
+    revalidating slave with data can only be promoted by `Stats.deadMasterRelease`. -/
+private def deadPromoteTchCfg : ClusterConfig := {
+  name := "dead-promote-tch"
+  «namespace» := "flare-dead-promote-tch"
+  partitions := 1
+  replicas := 3
+  operatorName := "flare-operator"
+  debugPod := "debug-dead-promote-tch"
+  storageBackend := "tch"
+  useTmpfs := true
+  tmpfsSize := "512Mi"
+}
+
 /-- The debug pod's uptime in hundredths of a second: the clock of the writer's log. -/
 private def upCenti (c : Ctx) : IO (Option Nat) := do
   match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» "cut -d' ' -f1 /proc/uptime" with
@@ -7553,7 +7567,11 @@ private def Ctx.ackedWrites (c : Ctx) : IO (List RawAck) := do
 private def Ctx.retarget (c : Ctx) (ip : String) : IO Unit :=
   discard <| execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"echo {ip} > /tmp/w.target"
 
-private def deadPromoteBody (c : Ctx) : IO TestResult := do
+/-- `viaDeadMasterRelease`: the cluster's backend has no copy evidence, so the
+    promotion must go through `Stats.deadMasterRelease` (the log line says
+    CONFIRMED DEAD). Without it either path passes (a RocksDB copy with history
+    is promoted as `lagging` by the refill's last resort); the path is logged. -/
+private def deadPromoteBody (c : Ctx) (viaDeadMasterRelease : Bool) : IO TestResult := do
   let ns := c.cfg.«namespace»
   let dbg := c.cfg.debugPod
   let some (m, a, b) ← c.threeEqual 300 | return .fail (notSetUp "one master, two Active slaves, all Ready")
@@ -7642,16 +7660,24 @@ private def deadPromoteBody (c : Ctx) : IO TestResult := do
   let log ← c.opLogSince since
   let lines := (log.splitOn "\n").filter fun l => containsSubstr l "CONFIRMED DEAD" || containsSubstr l "NOT LOSS-FREE"
   IO.eprintln s!"# operator lines:\n{String.intercalate "\n" (lines.take 10 |>.map (·.take 400))}"
-  if !(lines.any fun l => containsSubstr l "CONFIRMED DEAD" && containsSubstr l "NOT LOSS-FREE" && containsSubstr l pm) then
-    return .fail s!"no operator line with CONFIRMED DEAD and NOT LOSS-FREE naming {pm}"
-  let evRef ← IO.mkRef ""
-  let evSeen ← waitForCondition "Event FlareDeadMasterPromotion" 60 do
-    match ← kubectl ["get", "events", "-n", ns, "--field-selector", "reason=FlareDeadMasterPromotion", "-o", "jsonpath={.items[*].message}"] with
-    | .ok o => evRef.set o; return !o.trim.isEmpty
-    | .error _ => return false
-  if !evSeen then return .fail "no Event FlareDeadMasterPromotion"
-  let evMsg ← evRef.get
-  if !containsSubstr evMsg pm then IO.eprintln s!"# note: the Event message does not name {pm}: {evMsg.take 300}"
+  let viaRelease := lines.any fun l => containsSubstr l "CONFIRMED DEAD" && containsSubstr l "NOT LOSS-FREE" && containsSubstr l pm
+  let viaLastResort := lines.any fun l => containsSubstr l "NOT LOSS-FREE" && containsSubstr l pm
+  IO.eprintln s!"# promotion path: {if viaRelease then "deadMasterRelease (CONFIRMED DEAD)" else if viaLastResort then "masterless refill last resort (lagging)" else "none logged"}"
+  if viaDeadMasterRelease then
+    if !viaRelease then
+      return .fail s!"no operator line with CONFIRMED DEAD and NOT LOSS-FREE naming {pm} (the dead-master path for a backend without copy evidence)"
+  else if !viaLastResort then
+    return .fail s!"no operator line with NOT LOSS-FREE naming {pm}"
+  -- the Event comes with the dead-master path only
+  if viaRelease then
+    let evRef ← IO.mkRef ""
+    let evSeen ← waitForCondition "Event FlareDeadMasterPromotion" 60 do
+      match ← kubectl ["get", "events", "-n", ns, "--field-selector", "reason=FlareDeadMasterPromotion", "-o", "jsonpath={.items[*].message}"] with
+      | .ok o => evRef.set o; return !o.trim.isEmpty
+      | .error _ => return false
+    if !evSeen then return .fail "no Event FlareDeadMasterPromotion"
+    let evMsg ← evRef.get
+    if !containsSubstr evMsg pm then IO.eprintln s!"# note: the Event message does not name {pm}: {evMsg.take 300}"
   return .pass
 
 def deadMasterPromoteSuite : TestSuite := {
@@ -7666,7 +7692,23 @@ def deadMasterPromoteSuite : TestSuite := {
     let c : Ctx := { cfg := deadPromoteCfg }
     [
     { name := "(D1) tmpfs, 1 partition x 3 copies, writes under load: the master pod is force-deleted; the same-named EMPTY pod never becomes master, a slave with data is promoted (CONFIRMED DEAD, NOT LOSS-FREE, Event FlareDeadMasterPromotion), the partition accepts writes again, every write acknowledged >= 5 s before the delete is on the new master, and the empty pod returns as a synced slave"
-      run := deadPromoteBody c }
+      run := deadPromoteBody c false }
+  ]
+}
+
+def deadMasterPromoteTchSuite : TestSuite := {
+  name := "dead-master-promote-tch"
+  setup := do
+    deployCluster deadPromoteTchCfg
+    discard <| waitClusterSettled deadPromoteTchCfg
+  teardown := cleanupCluster deadPromoteTchCfg
+  onFailure := dumpClusterDiagnostics deadPromoteTchCfg.«namespace» s!"app={deadPromoteTchCfg.operatorName}"
+  afterEach := fun i => saveFullLogs deadPromoteTchCfg.«namespace» s!"after-test-{i}"
+  tests :=
+    let c : Ctx := { cfg := deadPromoteTchCfg }
+    [
+    { name := "(D2) tmpfs, Tokyo Cabinet (no copy evidence), 1 partition x 3 copies, writes under load: the master pod is force-deleted; the empty same-named pod never becomes master, the slave with data is promoted through the dead-master path (CONFIRMED DEAD, NOT LOSS-FREE, Event FlareDeadMasterPromotion), writes resume, every write acknowledged >= 5 s before the delete stays, and the empty pod returns as a synced slave"
+      run := deadPromoteBody c true }
   ]
 }
 

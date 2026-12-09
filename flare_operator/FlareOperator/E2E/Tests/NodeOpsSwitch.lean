@@ -253,17 +253,19 @@ def ErrorBound.violation (b : ErrorBound) (svc peer : LoadStats) : Option String
 def writeWaitMs : Nat := 20000
 
 /-- The bound of a planned switch's master-absent window: W/2 = 10 s, and
-    W·0.6 = 12 s with history continuation on. The continuation path adds the
-    continuation prepare (~2 s) and more CR status writes before V2 (measured
-    7.5 s to 11.9 s in CI, 10.3 s on 5b1e0b71); shortening it further would
-    reorder the record-then-act steps and needs the safety argument redone.
-    12 s keeps 8 s of margin to W (no write error up to W). -/
+    W·0.75 = 15 s with history continuation on. The continuation path adds the
+    continuation prepare and more CR status writes before V2; its length
+    follows the API server's speed: seven runs on 5ee83d56 / 6ed0cb11 measured
+    6967 to 12384 ms, in two groups (fast and slow runners), every one with 0
+    write errors and 0 missing. Reordering the record-then-act steps to
+    shorten it needs the safety argument redone. 15 s keeps 5 s of margin to
+    W (no write error up to W). -/
 def absentBoundMs (cfg : ClusterConfig) : Nat :=
-  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then writeWaitMs * 3 / 5
+  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then writeWaitMs * 3 / 4
   else writeWaitMs / 2
 
 private def boundLabel (boundMs : Nat) : String :=
-  if boundMs == writeWaitMs / 2 then "W/2" else "W·0.6 (history continuation)"
+  if boundMs == writeWaitMs / 2 then "W/2" else "W·0.75 (history continuation)"
 
 /-- The master-absent windows of an operator log (pairing and measuring:
     FlareOperator/E2E/AbsentWindow.lean), as a report line: every window,

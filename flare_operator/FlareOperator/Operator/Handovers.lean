@@ -225,8 +225,9 @@ def discardHistory (ns hid : String) (keys : List String) : IO Unit := do
     fresh stats (twice: the binding at the start and now), then L again;
     `HistoryContinuation.partition` decides who is eligible; the successor
     gets `promote_prepare` and each eligible replica `prepare`. Returns the
-    entry recorded with `afterPrepare` (committingReplicas, or promoting
-    without continuation when nothing can be continued), or `none` = not
+    entry recorded with `afterPrepare` (committingReplicas, also with no
+    replica besides the successor prepared; promoting without continuation
+    only when the successor itself cannot be prepared), or `none` = not
     decided this tick (a read or send failed: asked again next tick, the
     requests are idempotent per hid; the deadline rolls it back). Nothing
     here changes any active state, and no orphan_purge is ever sent. -/
@@ -364,8 +365,10 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
         IO.eprintln s!"[flare-operator] {tag}: {k} is not prepared (binding, epoch or incarnation unreadable); it rebuilds"
         pure none
   let prepared : List (String × String) := sent.filterMap id
+  -- the successor's own prepare stands: no other replica (2 copies) or none
+  -- that could prepare still continues, the others rebuild
   if prepared.isEmpty then
-    return (← fallback "no replica could be prepared" [e.successor])
+    IO.eprintln s!"[flare-operator] {tag}: no replica besides the successor was prepared; the successor continues alone"
   IO.eprintln s!"[flare-operator] {tag}: prepared {e.successor} (E'={toEpoch}, S={seq}, master_id={masterId}) and {prepared.map (·.1)} (L={lAfter.getD 0}, deadline {deadline})"
   return some (Handover.afterPrepare e now hid seq toEpoch masterId prepared)
 
@@ -846,8 +849,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             for (k, same) in dropped do
               if same then
                 discardHistory ns hid [k]
-            if e1.prepared.isEmpty then
-              discardHistory ns hid [e1.successor]
+            -- none left after V2: promoting with the hid kept (the successor's
+            -- own prepare stands, it is armed by the promoting send); before
+            -- V2 the entry stays and commits V2 for the successor alone
+            if e1.prepared.isEmpty && e1.phase != .committingReplicas then
               act := .send
               proceed := false
           else

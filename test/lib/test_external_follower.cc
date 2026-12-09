@@ -29,6 +29,7 @@
 #include <app.h>
 #include <sstream>
 #include <external_follower.h>
+#include <connection_tcp.h>
 #include <metrics_formatter.h>
 
 using namespace gree::flare;
@@ -457,6 +458,108 @@ namespace test_external_follower
 		cut_assert_true(has(out, series("ever_contacted", kExt) + "1"));
 		cut_assert_true(has(out, series("last_contact_age_seconds", kExt) + "30"));
 	}
+
+	// {{{ reverse dial (docs/WAL_STANDBY_FOLLOW.md): the master's connection to a registered standby
+	static external_follower_registry::config dialing()
+	{
+		external_follower_registry::config c = configured();
+		c.dial_hosts.insert(kExt);
+		return c;
+	}
+
+	// dial_connected / dial_failures exist only for a peer this master dials, and follow the connection
+	void test_dial_metrics_for_a_dialed_peer_only()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(dialing(), 1000);
+		r.note_master(true, 1000);
+		string out = rendered(1010);
+		cut_assert_true(has(out, series("dial_connected", kExt) + "0"));
+		cut_assert_true(has(out, series("dial_failures_total", kExt) + "0"));
+		cut_assert_false(out.find(series("dial_connected", kExt2)) != string::npos);	// a pull peer has no dial series
+		r.note_dial(kExt, true);
+		cut_assert_true(has(rendered(1011), series("dial_connected", kExt) + "1"));
+		r.note_dial_failure(kExt);
+		r.note_dial_failure(kExt);
+		out = rendered(1012);
+		cut_assert_true(has(out, series("dial_connected", kExt) + "0"));		// a failed dial is not connected
+		cut_assert_true(has(out, series("dial_failures_total", kExt) + "2"));
+		r.note_dial(kExt, true);
+		r.note_dials_closed();
+		cut_assert_true(has(rendered(1013), series("dial_connected", kExt) + "0"));
+		// not configured, not recorded
+		r.note_dial(kInCluster, true);
+		r.note_dial_failure(kInCluster);
+		cut_assert_false(rendered(1014).find(kInCluster) != string::npos);
+		// a demotion hides the series like every other
+		r.note_master(false, 1020);
+		cut_assert_false(rendered(1021).find(series("dial_connected", kExt)) != string::npos);
+	}
+
+	// the dial is removed from the configuration: the peer goes on as a pull peer with no dial series
+	void test_removing_the_dial_removes_its_series()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(dialing(), 1000);
+		r.note_master(true, 1000);
+		r.note_dial(kExt, true);
+		cut_assert_true(has(rendered(1001), series("dial_connected", kExt) + "1"));
+		r.configure(configured(), 1002);
+		const string out = rendered(1003);
+		cut_assert_false(out.find(series("dial_connected", kExt)) != string::npos);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
+	}
+
+	// a connection the master opened is counted under the dial destination (what the registration names),
+	// not under the address a NAT shows; the caps of an external follower apply to it
+	void test_a_dialed_connection_is_counted_as_its_destination()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		r.configure(dialing(), 1000);
+		connection_tcp* t = new connection_tcp("203.0.113.99", 12131);
+		t->set_dial_label(kExt);
+		shared_connection c(t);
+		cut_assert_equal_string(kExt, external_follower_registry::peer_address(c).c_str());
+		cut_assert_true(r.is_external(external_follower_registry::peer_address(c)));
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kExt, 1000)));
+		// the second configured follower is over max-followers (1) while the first is active
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_follower_limit), static_cast<int>(r.admit(kExt2, 1001)));
+		// without the label the peer is whatever the socket says (here: nothing, not accepted)
+		shared_connection plain(new connection_tcp("203.0.113.99", 12131));
+		cut_assert_equal_string("", external_follower_registry::peer_address(plain).c_str());	// not an accepted connection: no peer
+	}
+
+	// the dialer is told every time this node becomes or stops being a master, with its partition
+	static int g_calls;
+	static bool g_last_master;
+	static int g_last_partition;
+	static void listener(bool master, int partition)
+	{
+		g_calls++;
+		g_last_master = master;
+		g_last_partition = partition;
+	}
+
+	void test_the_master_listener_hears_the_partition()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		g_calls = 0;
+		r.set_master_listener(listener);
+		r.note_master(true, 1000, 4);
+		cppcut_assert_equal(1, g_calls);
+		cut_assert_true(g_last_master);
+		cppcut_assert_equal(4, g_last_partition);
+		r.note_master(false, 1001, 4);
+		cppcut_assert_equal(2, g_calls);
+		cut_assert_false(g_last_master);
+		cppcut_assert_equal(-1, g_last_partition);			// a node that is not a master serves no partition
+		r.note_master(true, 1002);							// master of no active partition: not dialable
+		cppcut_assert_equal(-1, g_last_partition);
+		r.set_master_listener(external_follower_registry::master_listener());
+		r.note_master(true, 1003, 4);
+		cppcut_assert_equal(3, g_calls);
+	}
+	// }}}
 }
 
 // vim: foldmethod=marker tabstop=2 shiftwidth=2 noexpandtab autoindent

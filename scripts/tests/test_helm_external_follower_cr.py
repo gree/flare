@@ -65,6 +65,51 @@ class ExternalFollowerCrTest(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("not an IPv4 address", proc.stderr)
 
+    def test_dial_reaches_the_spec(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+            f.write("cluster:\n  externalFollower:\n    peers: [\"10.0.0.5\"]\n"
+                    "    dial:\n      - host: 10.0.0.5\n        port: 12131\n    dialIntervalSeconds: 7\n")
+            f.flush()
+            proc = subprocess.run(
+                ["helm", "template", "ef", CHART, "--show-only", "templates/flare-cluster.yaml",
+                 "--set", "operator.enabled=true", "--set", "cluster.enabled=true", "-f", f.name],
+                text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = next(d for d in yaml.safe_load_all(proc.stdout) if d and d.get("kind") == "FlareCluster")
+        ef = doc["spec"]["externalFollower"]
+        self.assertEqual(ef["dial"], [{"host": "10.0.0.5", "port": 12131}])
+        self.assertEqual(ef["dialIntervalSeconds"], 7)
+
+    def test_dial_host_must_be_a_peer(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+            f.write("cluster:\n  externalFollower:\n    peers: [\"10.0.0.5\"]\n"
+                    "    dial:\n      - host: 10.0.0.9\n        port: 12131\n")
+            f.flush()
+            proc = subprocess.run(
+                ["helm", "template", "ef", CHART, "--show-only", "templates/flare-cluster.yaml",
+                 "--set", "operator.enabled=true", "--set", "cluster.enabled=true", "-f", f.name],
+                text=True, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("must also be listed", proc.stderr)
+
+    def test_crd_dial_schema(self):
+        proc = self.render(show="templates/crds.yaml")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("uniqueItems", proc.stdout)
+        crd = next(d for d in yaml.safe_load_all(proc.stdout)
+                   if d and d.get("kind") == "CustomResourceDefinition"
+                   and d["metadata"]["name"] == "flareclusters.flare.gree.net")
+        ef = (crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+              ["properties"]["spec"]["properties"]["externalFollower"]["properties"])
+        dial = ef["dial"]
+        self.assertEqual(dial["x-kubernetes-list-type"], "map")
+        self.assertEqual(dial["x-kubernetes-list-map-keys"], ["host", "port"])
+        self.assertEqual(dial["items"]["required"], ["host", "port"])
+        self.assertEqual(dial["items"]["properties"]["port"]["maximum"], 65535)
+        self.assertEqual(ef["dialIntervalSeconds"]["minimum"], 1)
+
     def test_renders_with_alert_rules(self):
         settings = [
             "cluster.externalFollower.peers={10.0.0.5}",

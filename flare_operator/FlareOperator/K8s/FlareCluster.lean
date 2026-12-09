@@ -241,6 +241,18 @@ structure RocksdbConfigSpec where
   externalFollowerWalMaxBatches : Option Nat := none
   externalFollowerWalMaxBytes : Option Nat := none
   externalFollowerSnapshotMaxConcurrent : Option Nat := none
+  /-- REVERSE DIAL (`spec.externalFollower.dial`, docs/WAL_STANDBY_FOLLOW.md): the
+      partition master connects out to these standbys `(host, port)` and the standby
+      pulls over that connection. flared: `external-follower-dial` (`host:port`
+      joined with `,`), `external-follower-dial-interval-ms` (the spec's seconds * 1000)
+      and `external-follower-cluster-id` (the FlareCluster's UID, which the hello
+      names so a standby refuses another cluster's master). Every dial host is
+      also a peer. `some []` renders `external-follower-dial = ` (a reload only
+      updates keys PRESENT in the file: that is how a registration is removed); the
+      cluster id is rendered only while something is dialed. -/
+  externalFollowerDial : Option (List (String × Nat)) := none
+  externalFollowerDialIntervalSeconds : Option Nat := none
+  externalFollowerClusterId : Option String := none
   deriving Repr, BEq
 
 /-- `a.b.c.d`, each part 1-3 decimal digits and at most 255 (IPv4 only, no
@@ -262,8 +274,23 @@ def RocksdbConfigSpec.externalFollowerValid (r : RocksdbConfigSpec) : Bool :=
     | some ps => ps.all isIPv4 && ps.eraseDups.length == ps.length
     | none => true
   let inRange := fun (o : Option Nat) => o.all (· ≤ externalFollowerIntMax)
+  -- a dial target: an IPv4 host that is also a listed peer, a TCP port, no duplicate
+  let dialOk := match r.externalFollowerDial with
+    | some ds => ds.all (fun (h, p) =>
+        isIPv4 h && decide (1 ≤ p) && decide (p ≤ 65535) &&
+          (match r.externalFollowerPeers with | some ps => ps.contains h | none => false))
+        && ds.eraseDups.length == ds.length
+    | none => true
+  -- flared keeps the interval in ms in an `int`
+  let intervalOk := r.externalFollowerDialIntervalSeconds.all (fun n => decide (1 ≤ n) && decide (n ≤ 2147483))
+  -- while something is dialed, the hello needs the cluster id (one word: the UID)
+  let clusterOk := match r.externalFollowerDial with
+    | some (_ :: _) => (match r.externalFollowerClusterId with
+        | some c => !c.isEmpty && c.all (fun ch => ch.isAlphanum || ch == '-')
+        | none => false)
+    | _ => true
   peersOk && inRange r.externalFollowerMaxFollowers && inRange r.externalFollowerSnapshotBwlimitKbps &&
-    inRange r.externalFollowerSnapshotMaxConcurrent
+    inRange r.externalFollowerSnapshotMaxConcurrent && dialOk && intervalOk && clusterOk
 
 /-- True when at least one rocksdb field has been set by the user. -/
 def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
@@ -279,7 +306,9 @@ def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
   r.clientIdleTimeoutSeconds.isSome ||
   r.externalFollowerPeers.isSome || r.externalFollowerMaxFollowers.isSome ||
   r.externalFollowerSnapshotBwlimitKbps.isSome || r.externalFollowerWalMaxBatches.isSome ||
-  r.externalFollowerWalMaxBytes.isSome || r.externalFollowerSnapshotMaxConcurrent.isSome
+  r.externalFollowerWalMaxBytes.isSome || r.externalFollowerSnapshotMaxConcurrent.isSome ||
+  r.externalFollowerDial.isSome || r.externalFollowerDialIntervalSeconds.isSome ||
+  r.externalFollowerClusterId.isSome
 
 /-- A field's rendered value. `noinline`: inlined, each `Option.map` became a
     two-way match with the rest of the `entries` list copied into both
@@ -290,6 +319,12 @@ def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
 
 @[simp, noinline] def RocksdbConfigSpec.peersValue (v : Option (List String)) : Option String :=
   v.map (String.intercalate ",")
+
+@[simp, noinline] def RocksdbConfigSpec.dialValue (v : Option (List (String × Nat))) : Option String :=
+  v.map fun l => String.intercalate "," (l.map fun (h, p) => h ++ ":" ++ toString p)
+
+@[simp, noinline] def RocksdbConfigSpec.secondsAsMsValue (v : Option Nat) : Option String :=
+  v.map fun n => toString (n * 1000)
 
 @[simp, noinline] def RocksdbConfigSpec.boolValue (v : Option Bool) : Option String :=
   v.map fun b => if b then "true" else "false"
@@ -332,7 +367,10 @@ def RocksdbConfigSpec.entries (r : RocksdbConfigSpec) : List (String × Option S
     ("external-follower-snapshot-bwlimit", natValue r.externalFollowerSnapshotBwlimitKbps),
     ("external-follower-wal-max-batches", natValue r.externalFollowerWalMaxBatches),
     ("external-follower-wal-max-bytes", natValue r.externalFollowerWalMaxBytes),
-    ("external-follower-snapshot-max-concurrent", natValue r.externalFollowerSnapshotMaxConcurrent) ]
+    ("external-follower-snapshot-max-concurrent", natValue r.externalFollowerSnapshotMaxConcurrent),
+    ("external-follower-dial", dialValue r.externalFollowerDial),
+    ("external-follower-dial-interval-ms", secondsAsMsValue r.externalFollowerDialIntervalSeconds),
+    ("external-follower-cluster-id", r.externalFollowerClusterId) ]
 
 /-- The flared keys, in line order. -/
 def RocksdbConfigSpec.keys : List String :=

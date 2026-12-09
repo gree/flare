@@ -35,6 +35,9 @@ libflare_la_SOURCES = \
 	source_eligibility.h \
 	chain_continuation.h \
 	wal_standby_policy.h \
+	standby_dial_policy.h \
+	standby_retire_policy.h \
+	wal_standby_dial_slot.h \
 	copy_protection.h \
 	copy_switch.h copy_switch_fs.h copy_switch.cc copy_capacity.h copy_discard_grant.h \
 	wal_pin.h wal_pin.cc \
@@ -74,6 +77,8 @@ libflare_la_SOURCES = \
 	op_wal_pin.h op_wal_pin.cc \
 	op_history.h op_history.cc \
 	op_repl_continuation.h op_repl_continuation.cc \
+	op_repl_snapshot_request.h op_repl_snapshot_request.cc \
+	op_repl_retired_ack.h op_repl_retired_ack.cc \
 	op_node_add.h op_node_add.cc \
 	op_node_remove.h op_node_remove.cc \
 	op_node_role.h op_node_role.cc \

@@ -556,13 +556,18 @@ def recordSent (e : Entry) (version : Nat) : Entry :=
   | _ => e
 
 /-- Record the prepare (Main): the successor's S / E' / master_id and the
-    prepared replicas with their binding. No replica prepared = no
-    continuation: promote as before (the pending successor record is
-    dropped by Main). -/
+    prepared replicas with their binding. The successor's own prepare makes
+    the continuation: with no other replica prepared (a 2-copy partition)
+    `prepared` is empty and the entry still goes to `committingReplicas`
+    with its handover id, V2 is committed, nothing is sent to a replica and
+    the promoting step arms the successor, which commits the continued
+    history (an external standby follows it). An empty `hid` = the successor
+    itself could not be prepared: no continuation, promote as before (the
+    pending successor record is dropped by Main). -/
 def afterPrepare (e : Entry) (now : Nat) (hid : String) (seq : Nat) (toEpoch masterId : String)
     (prepared : List (String × String)) : Entry :=
   let e := { e with hid, contSeq := some seq, toEpoch, contMasterId := masterId, prepared, committed := [] }
-  if prepared.isEmpty then { toPhase e .promoting now "no replica eligible to continue: they rebuild" with hid := "" }
+  if hid.isEmpty then { toPhase e .promoting now "the successor could not be prepared: no continuation, the replicas rebuild" with hid := "" }
   else toPhase e .committingReplicas now
 
 /-- The map an entry's phase asks for, applied to `s`. Requested / aborted

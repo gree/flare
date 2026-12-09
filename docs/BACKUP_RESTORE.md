@@ -321,7 +321,10 @@ node map, holds no copy, and does not pin the master's WAL.
   changes, or the archiver falls behind the master's WAL retention
   (`lsn_purged`; there is no pin), appending stops and the archiver runs the
   backup CronJob once for a new base (at most every
-  `rebaseMinIntervalSeconds`). Old and new chains are never joined. **Until
+  `rebaseMinIntervalSeconds`; not while a Job of the backup CronJob is still
+  running — that run writes the new base — the request is made again once it
+  ends; when the Jobs cannot be listed, nothing is asked until they can).
+  Old and new chains are never joined. **Until
   the new base is uploaded, a restore reaches only the end of the old chain**
   (`FlareWalArchiveNeedsBase`); a master switch is followed by one full base
   upload.

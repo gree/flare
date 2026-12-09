@@ -27,6 +27,7 @@
 #include "op_repl_sync_wal.h"
 #include "external_follower.h"
 #include "wal_standby_policy.h"
+#include "standby_retire_policy.h"
 
 namespace gree {
 namespace flare {
@@ -63,7 +64,10 @@ op_repl_sync_wal::op_repl_sync_wal(shared_connection c, storage* st):
 		_follow_from_lsn(0),
 		_strict_first(true),
 		_strict_next(0),
-		_epoch_line_seen(false)
+		_epoch_line_seen(false),
+		_retire_s(0),
+		_tail_end_sent(false),
+		_tail_end_s(0)
 #ifdef HAVE_LIBROCKSDB
 		, _pending_bytes(0)
 		, _group_batches(kApplyGroupBatches)
@@ -229,6 +233,11 @@ int op_repl_sync_wal::_run_server() {
 	// master. Force a full dump rather than silently returning zero
 	// updates, which would make the slave believe it is synchronized.
 	uint64_t server_latest = rocksdb->get_latest_sequence_number();
+	if (this->_retire_s > 0 && server_latest > this->_retire_s) {
+		// retiring: this history ends at S. What this node applied after its demotion (a successor's
+		// writes, in its own numbering) is not part of it and is neither offered nor counted
+		server_latest = this->_retire_s;
+	}
 	if (this->_lsn > server_latest) {
 		log_warning("slave LSN (%llu) ahead of master latest (%llu) -> forcing resync",
 			this->_lsn, server_latest);
@@ -288,6 +297,19 @@ int op_repl_sync_wal::_run_server() {
 	if (this->_lsn < server_latest) {
 		result = rocksdb->get_updates_since(this->_lsn, updates,
 			this->_max_batches, this->_max_response_bytes, &more, this->_lsn);
+	}
+
+	// retiring: not a batch past S goes on the wire, and the slice reaches S when a batch past it exists
+	bool beyond_s = false;
+	const bool truncated_by_bounds = more;
+	if (this->_retire_s > 0) {
+		while (!updates.empty() && updates.back().first > this->_retire_s) {
+			updates.pop_back();
+			beyond_s = true;
+		}
+		if (beyond_s) {
+			more = false;
+		}
 	}
 
 	if (result == storage_rocksdb::ERR_LSN_PURGED) {
@@ -419,6 +441,16 @@ int op_repl_sync_wal::_run_server() {
 		return this->_send_result(result_server_error, "identity_changed");
 	}
 
+	if (this->_retire_s > 0) {
+		const wal_standby::dial::tail_slice t = wal_standby::dial::judge_tail_slice(this->_retire_s, this->_lsn, beyond_s, truncated_by_bounds);
+		if (t.covers_s) {
+			// everything up to S is in this reply (or the follower already has it): S is final
+			const string line = wal_standby::dial::format_tail_end(this->_retire_s) + line_delimiter;
+			this->_connection->write(line.c_str(), line.size());
+			this->_tail_end_sent = true;
+			more = false;
+		}
+	}
 	if (more) {
 		// Say so explicitly instead of letting the follower infer from a full
 		// slice: the follower asks again immediately rather than sleeping.
@@ -485,6 +517,7 @@ int op_repl_sync_wal::run_client_follow(uint64_t lsn, const string& master_id,
 	this->_server_incarnation.clear();
 	this->_server_line_master_id.clear();
 	this->_wire_fault.clear();
+	this->_tail_end_s = 0;
 	if (this->_run_client(lsn, master_id) < 0) {
 		// the request never went out: that is the connection, not a server answer
 		// (the initial result, client_server_error, must not be read as one)
@@ -768,7 +801,25 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			delete[] p;
 			continue;
 		}
+		if (strcmp(q, "TAIL_END") == 0) {
+			// a retiring source's last word: the position its history ends at (once, after every batch)
+			uint64_t tail_s = 0;
+			const bool ok = wal_standby::dial::parse_tail_end(string(p), tail_s);
+			delete[] p;
+			if (!ok) {
+				return this->_fail_wire("tail_end_malformed");
+			}
+			if (this->_tail_end_s != 0) {
+				return this->_fail_wire("duplicate_tail_end");
+			}
+			this->_tail_end_s = tail_s;
+			continue;
+		}
 		if (strcmp(q, "LSN") == 0) {
+			if (this->_tail_end_s != 0) {
+				delete[] p;
+				return this->_fail_wire("batch_after_tail_end");
+			}
 			n += util::next_digit(p+n, q, sizeof(q));
 			// D3: a malformed or overflowing number is a protocol error, never
 			// an exception out of the follower thread.

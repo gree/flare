@@ -418,8 +418,65 @@ private def t6 : IO TestResult := do
     return .fail s!"{lost.length} ACKed write(s) of the source are not in the new cluster (first: {(lost.head?.map (·.key)).getD "?"})"
   return .pass
 
-private def t7 : IO TestResult := do
-  let c := ctxOf newCfg "t7-serves-and-replicates"
+/-- Up to 20 keys of `a` that `b` lacks or holds with another value. -/
+private def sampleKeys (a b : List (String × String)) : List String :=
+  let bi : Std.HashMap String String := b.foldl (fun h (k, v) => h.insert k v) {}
+  ((a.filter fun (k, v) => bi.get? k != some v).map (·.1)).take 20
+
+private def statLines (o : String) : String :=
+  String.intercalate "\n" (((o.splitOn "\n").map (fun l => (l.replace "\r" "").trim)).filter fun l =>
+    ["follow", "lsn", "repair", "corrupt", "wal_"].any (containsSubstr l ·))
+
+/-- One comparison of a replica with a master's copy, as a line: counts and sample keys both ways. -/
+private def compareLine (label : String) (m r : List (String × String)) : String :=
+  let (missing, extra) := diffCopies m r
+  s!"{label}: master {m.length} keys, replica {r.length} keys; missing {missing} (e.g. {sampleKeys m r}), extra {extra} (e.g. {sampleKeys r m})"
+
+/-- What T7 records when it fails, before the cluster is deleted: the differences, every pod's
+    role/state, the follow/lsn/repair stats of every node, the operator's repair lines and the tail
+    of every pod log. -/
+private def t7Diagnose (c : Ctx) (why : String) : IO Unit := do
+  c.event s!"T7 DIAG begin: {why}"
+  let sync ← operatorTcpCmd newCfg.debugPod newNs newCfg.operatorName newCfg.operatorPort "node sync"
+  c.event s!"T7 DIAG node sync (fqdn port role state partition balance): {sync.trim.take 3000}"
+  let nodes ← nodesOf newCfg
+  for p in parts do
+    let some mIp := (nodes.find? fun (_, _, m, part) => m && part == p).map (·.2.1)
+      | c.event s!"T7 DIAG partition {p}: no master"; continue
+    let mCopy ← c.ownCopy mIp
+    for (pod, ip, isMaster, part) in nodes do
+      if part == p then
+        match ← statsOf newCfg ip with
+        | some o => c.event s!"T7 DIAG {pod} (partition {p}, master={isMaster}) stats: {statLines o}"
+        | none => c.event s!"T7 DIAG {pod} stats unreadable"
+        if !isMaster then
+          match mCopy, ← c.ownCopy ip with
+          | some m, some r => c.event s!"T7 DIAG {compareLine s!"partition {p} {pod}" m r}"
+          | _, _ => c.event s!"T7 DIAG partition {p} {pod}: a copy could not be read"
+  let opLog ← kubectlLogsLabel "app=flare-operator" newNs 3000
+  let repairLines := ((opLog.splitOn "\n").filter fun l =>
+    containsSubstr l "REPLICA REPAIR" || containsSubstr l "repair-ledger" || containsSubstr l "repair ledger")
+  c.event s!"T7 DIAG operator repair lines ({repairLines.length}): {String.intercalate "\n" (repairLines.take 100)}"
+  for (pod, _, _, _) in nodes do
+    c.event s!"T7 DIAG log of {pod} (last 300 lines):\n{← kubectlLogs pod newNs 300}"
+  c.event "T7 DIAG end"
+
+/-- A replica must equal its master's copy: the master is read again every poll (a write may still
+    be in flight), and when the wait runs out both the first and the last comparison are reported. -/
+private def t7ReplicaEquals (c : Ctx) (pod ip mIp : String) (first : List (String × String)) : IO Bool := do
+  let ok ← waitForCondition s!"{pod} replicates the new writes" 180 do
+    match ← c.ownCopy mIp, ← c.ownCopy ip with
+    | some m, some rc => return diffCopies m rc == (0, 0)
+    | _, _ => return false
+  if ok then return true
+  match ← c.ownCopy mIp, ← c.ownCopy ip with
+  | some m, some rc =>
+    c.event s!"T7 {compareLine s!"{pod} vs the master's copy read before the wait" first rc}"
+    c.event s!"T7 {compareLine s!"{pod} vs the master's copy read after the wait" m rc}"
+  | _, _ => c.event s!"T7 {pod}: a copy could not be read after the wait"
+  return false
+
+private def t7Run (c : Ctx) : IO TestResult := do
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()
@@ -434,11 +491,8 @@ private def t7 : IO TestResult := do
     let some mCopy ← c.ownCopy mIp | return .fail (unobservable "the master's copy could not be read")
     for (pod, ip, isMaster, part) in ← nodesOf newCfg do
       if part == p && !isMaster then
-        let equal ← waitForCondition s!"{pod} replicates the new writes" 180 do
-          match ← c.ownCopy ip with
-          | some rc => return diffCopies mCopy rc == (0, 0)
-          | none => return false
-        if !equal then return .fail s!"the replica {pod} does not equal the master after the new writes"
+        if !(← t7ReplicaEquals c pod ip mIp mCopy) then
+          return .fail s!"the replica {pod} does not equal the master after the new writes"
   -- every new and every restored ACKed write is somewhere in the cluster
   let mut all : List (String × String) := []
   for p in parts do
@@ -450,6 +504,14 @@ private def t7 : IO TestResult := do
   if (← nodesOf newCfg).length != newCfg.partitions * newCfg.replicas then
     return .fail "the new cluster's map has other nodes than its own"
   return .pass
+
+private def t7 : IO TestResult := do
+  let c := ctxOf newCfg "t7-serves-and-replicates"
+  let r ← t7Run c
+  match r with
+  | .pass => pure ()
+  | _ => t7Diagnose c "T7 did not pass"
+  return r
 
 /-- (b) a new cluster that took one write is refused, and nothing in it changes. -/
 private def t8 : IO TestResult := do

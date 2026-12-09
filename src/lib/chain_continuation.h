@@ -73,8 +73,12 @@ struct chain_evidence {
 	uint64_t	old_last_lsn;		// the old master's last LSN at the barrier (in E's sequence space)
 	bool		successor_caught_up;	// the successor held everything up to old_last_lsn when it committed
 	bool		partition_ok;		// the record's hid names this follower's partition (another partition's record is never used; false unless set)
+	// the receipt's own binding (STANDBY-RESEED-POLICY): a continuation is a receipt of ONE completed handover
+	// attempt, not a plan. Both are false unless the producer proved them.
+	std::string	hid;				// the handover attempt the record belongs to (the id minted for this attempt)
+	bool		cluster_ok;			// the cluster the receipt comes from is the one this follower is bound to
 	chain_evidence(): present(false), durable(false), completed(false), seq(0),
-		has_old_last_lsn(false), old_last_lsn(0), successor_caught_up(false), partition_ok(false) {}
+		has_old_last_lsn(false), old_last_lsn(0), successor_caught_up(false), partition_ok(false), cluster_ok(false) {}
 };
 
 /**
@@ -109,6 +113,7 @@ enum chain_reason {
 	reason_behind_old_last,			// the follower had not applied up to the old master's last LSN
 	reason_ahead_of_old_last,		// the follower claims more than the old master had
 	reason_successor_not_caught_up,
+	reason_receipt_incomplete,		// the receipt lacks a binding (cluster, partition, attempt id, S, the old last LSN): never continued
 	reason_next_unknown,			// the first batch above S was not read yet
 	reason_gap,						// the first batch above S starts after S+1
 	reason_overlap,					// it starts at or below S (a position already used)
@@ -137,6 +142,7 @@ inline const char* chain_reason_name(chain_reason r) {
 	case reason_behind_old_last: return "behind_old_last";
 	case reason_ahead_of_old_last: return "ahead_of_old_last";
 	case reason_successor_not_caught_up: return "successor_not_caught_up";
+	case reason_receipt_incomplete: return "receipt_incomplete";
 	case reason_next_unknown: return "next_unknown";
 	case reason_gap: return "gap";
 	case reason_overlap: return "overlap";
@@ -164,7 +170,9 @@ inline const char* chain_reason_name(chain_reason r) {
  *	    follower's chain and to this very master, old last LSN known and equal
  *	    to the follower's position, successor caught up) and only when the
  *	    first batch above S is exactly S+1 (not yet read: wait). Anything else
- *	    -> reseed.
+ *	    -> reseed. (The IO layer turns every `reseed` of an established copy
+ *	    into HOLD_COPY: the copy is kept and nothing is applied until the user
+ *	    resets it, wal_standby_policy.h apply_seed_policy.)
  */
 inline chain_result decide_chain(const chain_follower& f, const chain_master_view& m,
 		const chain_evidence& ev, const chain_next_batch& nb) {
@@ -196,6 +204,11 @@ inline chain_result decide_chain(const chain_follower& f, const chain_master_vie
 	}
 	if (!ev.completed) {
 		return chain_result(chain_reseed, reason_not_completed);
+	}
+	// the receipt must name its cluster and its handover attempt and S (the partition, the identities and the old
+	// master's last LSN are checked below)
+	if (!ev.cluster_ok || ev.hid.empty() || ev.seq == 0) {
+		return chain_result(chain_reseed, reason_receipt_incomplete);
 	}
 	if (!ev.partition_ok || ev.from_epoch.empty() || ev.to_epoch.empty() || ev.left_master_id.empty() || ev.left_incarnation.empty()
 			|| ev.master_id.empty() || ev.incarnation.empty()

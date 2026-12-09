@@ -74,6 +74,19 @@ private:
 // `flared --wal-standby-follow CONFIG_FILE`: reads, validates and runs.
 int main_standby(const char* config_path, volatile sig_atomic_t* stop);
 
+enum reset_exit_code {
+	reset_exit_ok = 0,			// the request is written; the running (or the next started) follower acts on it
+	reset_exit_usage = 2,		// the configuration or the arguments are not usable (no reason, unknown partition)
+	reset_exit_not_held = 3,	// the partition is not held and --force was not given: its copy is being followed
+	reset_exit_io = 4,			// the request could not be written
+};
+
+// `flared --wal-standby-reset CONFIG_FILE PARTITION REASON [--force]`: the user's explicit
+// initialization of ONE partition. Writes STANDBY_RESET_REQUEST (with the reason) into that
+// partition's data directory; the follower takes a new snapshot and replaces the copy. Without
+// --force only a held partition is accepted. Needs the reason; touches nothing else.
+int main_reset(const char* config_path, int partition, const char* reason, bool force);
+
 enum restore_exit_code {
 	restore_exit_ok = 0,			// every selected partition was pushed
 	restore_exit_usage = 2,			// the configuration or the arguments are not usable

@@ -19,9 +19,11 @@ open FlareOperator.K8s.Bridge
 
 /-! ## Keys: ordered, distinct, none a prefix of another -/
 
-/-- Neither key is a prefix of the other (so `key = v` cannot be read as another key). -/
+/-- Neither `key = ` is a prefix of the other's (so `key = v` cannot be read as another key).
+    A KEY may be a prefix of another key (`external-follower-dial` of
+    `external-follower-dial-interval-ms`): the separator tells them apart. -/
 def PrefixFree (a b : String) : Prop :=
-  ¬ a.toList <+: b.toList ∧ ¬ b.toList <+: a.toList
+  ¬ (a ++ " = ").toList <+: (b ++ " = ").toList ∧ ¬ (b ++ " = ").toList <+: (a ++ " = ").toList
 
 theorem prefixFree_symm {a b : String} (h : PrefixFree a b) : PrefixFree b a := ⟨h.2, h.1⟩
 
@@ -30,7 +32,7 @@ theorem keys_prefixFree : RocksdbConfigSpec.keys.Pairwise PrefixFree := by
   unfold PrefixFree RocksdbConfigSpec.keys RocksdbConfigSpec.entries
   decide
 
-theorem keys_length : RocksdbConfigSpec.keys.length = 33 := by
+theorem keys_length : RocksdbConfigSpec.keys.length = 36 := by
   simp [RocksdbConfigSpec.keys, RocksdbConfigSpec.entries]
 
 /-- The line order is fixed by the key list, whatever the values are. -/
@@ -52,10 +54,10 @@ theorem keys_not_cluster_replication :
 /-! ## Lines -/
 
 theorem line_prefix {k₁ k₂ s₁ s₂ : String} (h : k₁ ++ " = " ++ s₁ = k₂ ++ " = " ++ s₂) :
-    k₁.toList <+: k₂.toList ∨ k₂.toList <+: k₁.toList := by
+    (k₁ ++ " = ").toList <+: (k₂ ++ " = ").toList ∨ (k₂ ++ " = ").toList <+: (k₁ ++ " = ").toList := by
   have h' := congrArg String.data h
-  simp only [String.data_append, List.append_assoc] at h'
-  exact List.prefix_or_prefix_of_prefix ⟨_, rfl⟩ ⟨_, h'.symm⟩
+  simp only [String.data_append] at h'
+  exact List.prefix_or_prefix_of_prefix (l₃ := (k₁.data ++ " = ".data) ++ s₁.data) ⟨s₁.data, rfl⟩ ⟨s₂.data, h'.symm⟩
 
 def lineOf (e : String × Option String) : Option String :=
   e.2.map fun s => e.1 ++ " = " ++ s
@@ -448,6 +450,31 @@ theorem externalFollowerSnapshotMaxConcurrent_some (r : RocksdbConfigSpec) (v : 
 theorem externalFollowerSnapshotMaxConcurrent_none (r : RocksdbConfigSpec) (h : r.externalFollowerSnapshotMaxConcurrent = none) :
     ∀ s, ("external-follower-snapshot-max-concurrent = " ++ s) ∉ r.lines :=
   not_mem_none r "external-follower-snapshot-max-concurrent" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerDial_some (r : RocksdbConfigSpec) (v : List (String × Nat)) (h : r.externalFollowerDial = some v) :
+    r.lines.count ("external-follower-dial = " ++ String.intercalate "," (v.map fun (h, p) => h ++ ":" ++ toString p)) = 1 :=
+  count_some r "external-follower-dial" (String.intercalate "," (v.map fun (h, p) => h ++ ":" ++ toString p))
+    (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerDial_none (r : RocksdbConfigSpec) (h : r.externalFollowerDial = none) :
+    ∀ s, ("external-follower-dial = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-dial" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerDialIntervalSeconds_some (r : RocksdbConfigSpec) (v : Nat) (h : r.externalFollowerDialIntervalSeconds = some v) :
+    r.lines.count ("external-follower-dial-interval-ms = " ++ toString (v * 1000)) = 1 :=
+  count_some r "external-follower-dial-interval-ms" (toString (v * 1000)) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerDialIntervalSeconds_none (r : RocksdbConfigSpec) (h : r.externalFollowerDialIntervalSeconds = none) :
+    ∀ s, ("external-follower-dial-interval-ms = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-dial-interval-ms" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerClusterId_some (r : RocksdbConfigSpec) (v : String) (h : r.externalFollowerClusterId = some v) :
+    r.lines.count ("external-follower-cluster-id = " ++ v) = 1 :=
+  count_some r "external-follower-cluster-id" v (by simp [RocksdbConfigSpec.entries, h])
+
+theorem externalFollowerClusterId_none (r : RocksdbConfigSpec) (h : r.externalFollowerClusterId = none) :
+    ∀ s, ("external-follower-cluster-id = " ++ s) ∉ r.lines :=
+  not_mem_none r "external-follower-cluster-id" (by simp [RocksdbConfigSpec.entries, h])
 
 /-- A zero is rendered like any other value. -/
 theorem zero_is_rendered (r : RocksdbConfigSpec) (h : r.walTtlSeconds = some 0) :

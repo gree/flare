@@ -134,6 +134,44 @@ spec:
                         Cap on concurrent snapshot serves to external
                         followers; 0 = no extra cap
                         (external-follower-snapshot-max-concurrent)
+                    dial:
+                      type: array
+                      maxItems: 16
+                      x-kubernetes-list-type: map
+                      x-kubernetes-list-map-keys:
+                        - host
+                        - port
+                      description: >-
+                        Reverse dial: the standbys the partition master connects
+                        OUT to (the standby listens, mode = dial). Over that
+                        connection the standby pulls exactly as it would from a
+                        connection it opened (docs/WAL_STANDBY_FOLLOW.md). Every
+                        host must also be listed in peers. The operator writes
+                        external-follower-dial, -dial-interval-ms and the
+                        cluster id (this FlareCluster's UID, which the standby
+                        must be configured with). Use [] to stop dialing (a
+                        reload ignores an absent key); pods are not recreated.
+                      items:
+                        type: object
+                        required: [host, port]
+                        properties:
+                          host:
+                            type: string
+                            pattern: '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+                            description: IPv4 address of the standby (also in peers)
+                          port:
+                            type: integer
+                            minimum: 1
+                            maximum: 65535
+                            description: TCP port the standby listens on
+                    dialIntervalSeconds:
+                      type: integer
+                      minimum: 1
+                      maximum: 2147483
+                      description: >-
+                        Wait before dialing a standby again after its connection
+                        ended; failed dials back off by doubling up to 60 s
+                        (external-follower-dial-interval-ms, flared default 5 s)
                 readBalance:
                   type: object
                   description: >-

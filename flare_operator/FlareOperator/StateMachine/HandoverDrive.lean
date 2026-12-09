@@ -151,8 +151,10 @@ def sameProcess (recorded now : String) : Bool :=
 /-- Before V2 goes out: a prepared replica whose binding now differs (another
     pod, process or copy) or is unreadable is dropped from `prepared` (and
     `committed`); with a same-process one named for a `history discard`.
-    Nothing left = no continuation: promote as before (the handover id is
-    kept only when V2 already went to someone). -/
+    Nothing left = the successor alone continues (its own prepare stands):
+    before V2 the entry stays in `committingReplicas` with its handover id
+    (V2 is committed, no replica is sent it); after V2 it is promoting with
+    the handover id kept. -/
 def dropChanged (e : Entry) (now : List (String × Option String)) : Entry × List (String × Bool) :=
   let cur := fun k => (now.lookup k).getD none
   let bad := e.prepared.filter fun (k, b) => cur k != some b
@@ -162,8 +164,11 @@ def dropChanged (e : Entry) (now : List (String × Option String)) : Entry × Li
     let dropped := bad.map fun (k, b) => (k, (cur k).any (sameProcess b))
     let e' := { e with prepared := good, committed := e.committed.filter fun k => good.any (·.1 == k) }
     if good.isEmpty then
-      ({ e' with phase := .promoting, hid := if e.v2.isNone then "" else e.hid, fullSent := false,
-                 reason := "no prepared replica kept its pod, process and copy: they rebuild" }, dropped)
+      (if e.v2.isNone then
+        ({ e' with reason := "no prepared replica kept its pod, process and copy: the successor continues alone, they rebuild" }, dropped)
+      else
+        ({ e' with phase := .promoting, fullSent := false,
+                   reason := "no prepared replica kept its pod, process and copy: they rebuild" }, dropped))
     else (e', dropped)
 
 /-- Drop `bad` replicas whose arm failed from `prepared` / `committed`

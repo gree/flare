@@ -40,6 +40,8 @@ noinst_LTLIBRARIES =	\
 	test_op_quit.la	\
 	test_op_repl_snapshot_push.la	\
 	test_op_repl_sync_wal.la	\
+	test_op_repl_snapshot_request.la	\
+	test_op_repl_retired_ack.la	\
 	test_external_follower.la	\
 	test_op_replace.la	\
 	test_op_set.la	\
@@ -50,6 +52,9 @@ noinst_LTLIBRARIES =	\
 	test_source_eligibility.la	\
 	test_chain_continuation.la	\
 	test_wal_standby_policy.la	\
+	test_standby_dial.la	\
+	test_standby_retire.la	\
+	test_standby_hold.la	\
 	test_copy_protection.la	\
 	test_handler_reconstruction.la	\
 	test_copy_switch.la	\
@@ -137,6 +142,8 @@ test_op_prepend_la_SOURCES	= test_op_prepend.cc connection_iostream.cc
 test_op_quit_la_SOURCES	= test_op_quit.cc connection_iostream.cc
 test_op_repl_snapshot_push_la_SOURCES	= test_op_repl_snapshot_push.cc connection_iostream.cc
 test_op_repl_sync_wal_la_SOURCES	= test_op_repl_sync_wal.cc connection_iostream.cc
+test_op_repl_snapshot_request_la_SOURCES	= test_op_repl_snapshot_request.cc connection_iostream.cc
+test_op_repl_retired_ack_la_SOURCES	= test_op_repl_retired_ack.cc connection_iostream.cc
 test_external_follower_la_SOURCES	= test_external_follower.cc connection_iostream.cc
 test_op_replace_la_SOURCES	= test_op_replace.cc connection_iostream.cc
 test_op_set_la_SOURCES	= test_op_set.cc connection_iostream.cc mock_cluster.cc
@@ -147,6 +154,9 @@ test_stats_reconstruction_la_SOURCES	= test_stats_reconstruction.cc
 test_source_eligibility_la_SOURCES	= test_source_eligibility.cc
 test_chain_continuation_la_SOURCES	= test_chain_continuation.cc
 test_wal_standby_policy_la_SOURCES	= test_wal_standby_policy.cc
+test_standby_dial_la_SOURCES	= test_standby_dial.cc
+test_standby_retire_la_SOURCES	= test_standby_retire.cc
+test_standby_hold_la_SOURCES	= test_standby_hold.cc
 test_copy_protection_la_SOURCES	= test_copy_protection.cc
 test_handler_reconstruction_la_SOURCES	= test_handler_reconstruction.cc mock_cluster.cc
 test_copy_switch_la_SOURCES	= test_copy_switch.cc

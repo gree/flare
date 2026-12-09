@@ -253,8 +253,9 @@ SAFETY-TODO.md.
     slave that reads `re-validating` with data on a backend without copy
     evidence is promoted at once instead of staying `unknown`, without the
     300 s wait (several: the proven order, the recorded history holder, map
-    order). `PROMOTION NOT LOSS-FREE` is logged and the Event
-    `FlareDeadMasterPromotion` is emitted: a write the old master had
+    order). `PROMOTION NOT LOSS-FREE` is logged and, once the persisted
+    node map seats it, the Event `FlareDeadMasterPromotion` names the
+    promoted slave (a candidate that is not seated gets none): a write the old master had
     acknowledged but not yet forwarded may be lost. An empty new incarnation
     of the master is never promoted over it, and a master that is alive is
     never replaced. RUNBOOK #dead-master-promote.

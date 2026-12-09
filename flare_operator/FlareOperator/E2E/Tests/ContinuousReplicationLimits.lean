@@ -7679,7 +7679,12 @@ private def deadPromoteBody (c : Ctx) (viaDeadMasterRelease : Bool) : IO TestRes
       | .error _ => return false
     if !evSeen then return .fail "no Event FlareDeadMasterPromotion"
     let evMsg ← evRef.get
-    if !containsSubstr evMsg pm then IO.eprintln s!"# note: the Event message does not name {pm}: {evMsg.take 300}"
+    -- the Event is emitted after the map that seats the promoted pod is persisted, for that pod only
+    if !containsSubstr evMsg pm then return .fail s!"the Event FlareDeadMasterPromotion does not name the promoted pod {pm}: {evMsg.take 300}"
+    for other in [a, b] do
+      if other != pm && containsSubstr evMsg other then
+        return .fail s!"the Event FlareDeadMasterPromotion names {other}, which was not promoted (promoted {pm}): {evMsg.take 300}"
+    IO.eprintln s!"# Event FlareDeadMasterPromotion names the promoted pod {pm} only: {evMsg.take 300}"
   return .pass
 
 def deadMasterPromoteSuite : TestSuite := {

@@ -191,6 +191,10 @@ initialize nodeMoveConnRef : IO.Ref (List (String × NodeMove.QuietBase)) ← IO
 initialize nodeMoveBaseRef : IO.Ref (List (String × (Nat × Nat))) ← IO.mkRef []
 /-- phases and blocked pods already announced as Events -/
 initialize nodeMoveAnnouncedRef : IO.Ref (List String) ← IO.mkRef []
+/-- This pass's dead-master releases (key, partition): candidates only. The Event
+    FlareDeadMasterPromotion is emitted for one of them only once the persisted
+    node map has it as its partition's master (review of 8b1323c6, P2). -/
+initialize deadMasterPendingRef : IO.Ref (List (String × Int)) ← IO.mkRef []
 
 /-- when the layout check last ran (mono ms; 0 = never) and the last result's
     text (an Event is sent when it changes) -/
@@ -2309,6 +2313,7 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
               (node.any (·.state == FlareState.Down)) (pod.map (·.uid)) (pod.any (·.terminating))
           then some part else none
       let mut deadMasterReleased : List String := []
+      deadMasterPendingRef.set []
       -- the slaves chosen for a read this pass are read together
       let slaveReadings : List (String × Int × Option FollowEvidence.Reading) ←
         Parallel.parMapIO (cs.nodeMap.filter fun (_, n) => n.role == FlareRole.Slave && n.state != FlareState.Down)
@@ -2444,8 +2449,8 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
               let cls := PromotionEvidence.classify reply obs
               if cls == .lagging && ((reply.map PromotionEvidence.parseStats).getD {}).deadMasterRelease obs then
                 deadMasterReleased := deadMasterReleased ++ [key]
-                IO.eprintln s!"[flare-operator] PROMOTION NOT LOSS-FREE (pending): partition {part}'s master is CONFIRMED DEAD (pod gone, replaced or re-registered, or Down) and {key} is its re-validating copy with data: it is promoted without waiting. A write the old master acknowledged but had not yet forwarded is lost."
-                Bridge.emitEvent crName ns "FlareDeadMasterPromotion" s!"p{part}: the master died (incarnation gone); {key} (re-validating, has data) is promoted without waiting - NOT LOSS-FREE: a write the old master acknowledged but had not yet forwarded may be lost" true
+                IO.eprintln s!"[flare-operator] PROMOTION NOT LOSS-FREE (pending): partition {part}'s master is CONFIRMED DEAD (pod gone, replaced or re-registered, or Down) and {key} is its re-validating copy with data: it is a candidate of the refill without waiting for the ex-master (the PROMOTION NOT LOSS-FREE line and the Event FlareDeadMasterPromotion follow only if it is seated). A write the old master acknowledged but had not yet forwarded is lost if it is."
+                deadMasterPendingRef.modify (· ++ [(key, part)])
               evidence := evidence ++ [(key, cls, PromotionEvidence.bindingOf (some p.uid) reply)]
               if !cls.promotable then heldDetail := heldDetail ++ [s!"{key}: {PromotionEvidence.r3DetailOf reply}"]
               observedFor := observedFor ++ [(key, obs)]
@@ -2548,6 +2553,13 @@ private def executeEffects (effects : List K8sReconciler.FlareEffect)
         let v := (FlareClusterState.fromNodeMapData data).nodeMapVersion
         persistedVersionRef.modify (max v)
         markNodeMapPersisted crName ns v
+        -- the success Event names only a released candidate the persisted map seats
+        -- as its partition's master; the others of the pass were not promoted
+        let committed ← _stateRef.get
+        for (k, part) in ← deadMasterPendingRef.get do
+          if (committed.lookupNode k).any (fun n => n.role == FlareRole.Master && n.partition == part) then
+            Bridge.emitEvent crName ns "FlareDeadMasterPromotion" s!"p{part}: the master died (incarnation gone); {k} (re-validating, has data) was promoted without waiting - NOT LOSS-FREE: a write the old master acknowledged but had not yet forwarded may be lost" true
+        deadMasterPendingRef.set []
       | .error e => IO.eprintln s!"[flare-operator] warning: failed to update ConfigMap: {e}"
 
     | .SendSighup _podNames =>

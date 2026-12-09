@@ -821,7 +821,9 @@ forbidden (FlareMasterMissing fires from the same gauge).
 Log lines: `PROMOTION NOT LOSS-FREE (pending): partition P's master is
 CONFIRMED DEAD ...`, then `PROMOTION NOT LOSS-FREE: <slave> was seated by
 the masterless refill ... the partition's master is CONFIRMED DEAD`; Event
-`FlareDeadMasterPromotion` (Warning) on the FlareCluster. The existing alert
+`FlareDeadMasterPromotion` (Warning) on the FlareCluster, emitted after the
+node map that seats the slave is persisted and naming that slave only (the
+`(pending)` line lists candidates, which may not all be seated). The existing alert
 on `PROMOTION NOT LOSS-FREE` fires.
 
 A master pod that is deleted without the node guard (`kubectl delete pod

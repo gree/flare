@@ -545,6 +545,7 @@ struct external_follower_dialer::worker {
 				continue;
 			}
 			bool adopted = false;
+			bool unserved = false;
 			{
 				const string line = dial::format_hello(h);
 				char* reply = NULL;
@@ -564,8 +565,18 @@ struct external_follower_dialer::worker {
 						}
 					} else {
 						adopted = k == dial::hello_reply_ok;
+						unserved = k == dial::hello_reply_unserved;
 					}
 				}
+			}
+			if (unserved) {
+				// a standby process of another partition: not a failure of the standby, asked again at the backoff's pace
+				efr.note_dial_unserved(this->t.label());
+				failures++;
+				log_notice("reverse dial to %s:%d: the standby process there does not follow partition %d", this->t.host.c_str(), this->t.port, partition);
+				this->release(c);
+				this->nap(dial::next_dial_delay_ms(failures, interval));
+				continue;
 			}
 			if (!adopted) {
 				efr.note_dial_failure(this->t.label());

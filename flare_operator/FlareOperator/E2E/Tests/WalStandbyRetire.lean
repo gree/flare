@@ -87,7 +87,7 @@ structure RetireSample where
 
 private def sampleRetire (mIp sIp : String) (t0 : Nat) : IO (Option RetireSample) := do
   let some out ← statsOf mIp | return none
-  let f := fun (k : String) => ((statOf out s!"external_follower_retire.{sIp}.{k}").bind (·.trim.toNat?))
+  let f := fun (k : String) => ((statOf out s!"external_follower_retire.{sIp}:{listenPort}.{k}").bind (·.trim.toNat?))
   let now ← IO.monoMsNow
   match f "retiring", f "started" with
   | some r, some s =>

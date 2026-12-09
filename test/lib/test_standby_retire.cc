@@ -101,6 +101,11 @@ namespace test_standby_retire {
 		cut_assert_equal_int(dial::hello_reply_bad, dial::parse_hello_reply("repl_dial_wait 3", g));
 		cut_assert_equal_int(dial::hello_reply_bad, dial::parse_hello_reply("", g));
 		cut_assert_equal_string("repl_dial_wait", dial::format_hello_wait().c_str());
+		// a standby process of another partition: told, not a failure
+		cut_assert_equal_int(dial::hello_reply_unserved, dial::parse_hello_reply(dial::format_hello_unserved(), g));
+		cut_assert_equal_int(dial::hello_reply_unserved, dial::parse_hello_reply("repl_dial_refused unknown_partition\r\n", g));
+		cut_assert_equal_int(dial::hello_reply_bad, dial::parse_hello_reply("repl_dial_refused cluster_mismatch", g));
+		cut_assert_equal_int(dial::hello_reply_bad, dial::parse_hello_reply("repl_dial_refused", g));
 	}
 	// }}}
 

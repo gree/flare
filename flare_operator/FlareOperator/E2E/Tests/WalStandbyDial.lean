@@ -305,7 +305,7 @@ def master (p : Nat) : IO (Option (String × String)) := do
     | none => return none
 
 def dialStat (mIp sIp field : String) : IO (Option Nat) :=
-  statNat mIp s!"external_follower.{sIp}.{field}"
+  statNat mIp s!"external_follower.{sIp}:{listenPort}.{field}"
 
 def podUid (pod : String) : IO String := do
   match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with

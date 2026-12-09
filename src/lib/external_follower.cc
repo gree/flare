@@ -42,21 +42,34 @@ external_follower_registry& external_follower_registry::instance() {
 void external_follower_registry::configure(const config& c, time_t now) {
 	pthread_mutex_lock(&this->_mutex);
 	this->_config = c;
+	// The counted keys: a listed address, except one that is dialed (its connections are counted under
+	// the destinations "host:port", so a bare-address record would only be a peer that never contacts),
+	// and every dial destination.
+	set<string> dialed_hosts;
+	for (set<string>::const_iterator d = c.dial_labels.begin(); d != c.dial_labels.end(); ++d) {
+		dialed_hosts.insert(label_host(*d));
+	}
+	set<string> keys(c.dial_labels);
+	for (set<string>::const_iterator p = c.peers.begin(); p != c.peers.end(); ++p) {
+		if (dialed_hosts.count(*p) == 0) {
+			keys.insert(*p);
+		}
+	}
 	// records follow the configured set: drop unlisted ones, seed the missing
 	for (map<string, record>::iterator it = this->_records.begin(); it != this->_records.end();) {
-		if (c.peers.count(it->first) == 0) {
+		if (keys.count(it->first) == 0) {
 			this->_records.erase(it++);
 		} else {
 			++it;
 		}
 	}
-	for (set<string>::const_iterator p = c.peers.begin(); p != c.peers.end(); ++p) {
+	for (set<string>::const_iterator p = keys.begin(); p != keys.end(); ++p) {
 		record& rec = this->_records[*p];
 		rec.peer = *p;
 		if (rec.term_started_at == 0) {
 			rec.term_started_at = now;
 		}
-		rec.dial = c.dial_hosts.count(*p) > 0;
+		rec.dial = c.dial_labels.count(*p) > 0;
 		if (!rec.dial) {
 			rec.dial_connected = 0;
 		}
@@ -92,6 +105,8 @@ void external_follower_registry::note_master(bool master, time_t now, int partit
 			// history: lag is 0 until the follower asks this master again
 			i->second.cursor_lsn = 0;
 			i->second.source_lsn = 0;
+			// asked again in this term: another partition may be followed by another process
+			i->second.dial_unserved = false;
 		}
 	}
 	this->_master = master;
@@ -225,6 +240,9 @@ void external_follower_registry::note_dial(const string& peer, bool connected) {
 	map<string, record>::iterator it = this->_records.find(peer);
 	if (it != this->_records.end() && it->second.dial) {
 		it->second.dial_connected = connected ? 1 : 0;
+		if (connected) {
+			it->second.dial_unserved = false;
+		}
 	}
 	pthread_mutex_unlock(&this->_mutex);
 }
@@ -239,12 +257,27 @@ void external_follower_registry::note_dial_failure(const string& peer) {
 	pthread_mutex_unlock(&this->_mutex);
 }
 
+void external_follower_registry::note_dial_unserved(const string& peer) {
+	pthread_mutex_lock(&this->_mutex);
+	map<string, record>::iterator it = this->_records.find(peer);
+	if (it != this->_records.end() && it->second.dial) {
+		it->second.dial_unserved = true;
+		it->second.dial_connected = 0;
+	}
+	pthread_mutex_unlock(&this->_mutex);
+}
+
 void external_follower_registry::note_dials_closed() {
 	pthread_mutex_lock(&this->_mutex);
 	for (map<string, record>::iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
 		i->second.dial_connected = 0;
 	}
 	pthread_mutex_unlock(&this->_mutex);
+}
+
+string external_follower_registry::label_host(const string& label) {
+	const size_t colon = label.rfind(':');
+	return colon == string::npos ? label : label.substr(0, colon);
 }
 
 string external_follower_registry::peer_address(const shared_connection& c) {
@@ -262,7 +295,7 @@ string external_follower_registry::peer_address(const shared_connection& c) {
 
 bool external_follower_registry::configured() {
 	pthread_mutex_lock(&this->_mutex);
-	const bool r = !this->_config.peers.empty();
+	const bool r = !this->_config.peers.empty() || !this->_config.dial_labels.empty();
 	pthread_mutex_unlock(&this->_mutex);
 	return r;
 }
@@ -272,7 +305,7 @@ bool external_follower_registry::is_external(const string& peer) {
 		return false;
 	}
 	pthread_mutex_lock(&this->_mutex);
-	const bool r = this->_config.peers.count(peer) > 0;
+	const bool r = this->_config.peers.count(peer) > 0 || this->_config.dial_labels.count(peer) > 0;
 	pthread_mutex_unlock(&this->_mutex);
 	return r;
 }
@@ -412,7 +445,9 @@ vector<external_follower_registry::record> external_follower_registry::get_recor
 	pthread_mutex_lock(&this->_mutex);
 	if (this->_master) {
 		for (map<string, record>::const_iterator i = this->_records.begin(); i != this->_records.end(); ++i) {
-			v.push_back(i->second);
+			if (!i->second.dial_unserved) {
+				v.push_back(i->second);
+			}
 		}
 	}
 	pthread_mutex_unlock(&this->_mutex);

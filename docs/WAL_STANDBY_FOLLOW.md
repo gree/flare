@@ -41,6 +41,7 @@ identity_wait_s = 180         # 継続 commit 前の後継（同じ epoch・別�
 unprovable_limit = 3          # 証明できない応答が続く回数の上限（超えたら取り直し）
 snapshot_bwlimit_kbps = 0     # 0 = source の既定
 status_interval_s = 10
+cluster_partitions = 2        # restore だけが使う: 復元先の新しいクラスタの partition 数（省略可、§9。follower は読み捨てる）
 sync_writes = true            # 適用した group ごとに DB の WAL を fsync
 block_cache_mb = 256
 write_buffer_mb = 64
@@ -192,7 +193,7 @@ sudo systemctl enable --now flare-standby
 - 中身: `/usr/lib/flare-standby/flared`（glibc 以外を全部静的リンクした 1 バイナリ。RocksDB 8.9.1。`Dockerfile.flare-standby-jammy`）、`/usr/bin/flare-standby`（同じものへの link。`flare-standby --wal-standby-restore …` のように使える）、systemd unit、設定例、system user `flare-standby`。既存の kvs-flare（`/usr/bin/flared`）とは重ならない。
 - 設定 `/etc/flare-standby/standby.conf` を置くまで unit は起動しない（`ConditionPathExists`）。状態は `/var/lib/flare-standby`（`StateDirectory`、user `flare-standby` の 0700）。それ以外の場所の `data_dir`（partition ごとに別の disk など）は `flare-standby` の所有にする。
 - 更新は新しい `.deb` を `apt install` する（停止・再起動は systemd が行う。再起動は耐久 cursor の続きから）。削除（`apt remove`、purge も）でもデータと設定は消さない。
-- 1 台の host で partition ごとに process を分けるときは `flare-standby@<名前>.service`（設定は `/etc/flare-standby/<名前>.conf`）。ただし master は外部 follower を IP アドレスで数えるので、同じ host の複数の process は 1 つの follower として記録・制限される（分けて数えるのは今後の変更）。disk を分けるだけなら、1 つの process のまま partition ごとの `data_dir` を別の disk に置けばよい。
+- partition ごとに process を分ける構成は §7.3。
 
 unit の中身（`packaging/flare-standby/flare-standby.service`）:
 
@@ -319,6 +320,49 @@ metrics（master、dial の宛先だけ）: `flare_node_external_follower_dial_c
 
 kind E2E: `wal-standby-dial`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyDial.lean`）。standby の pod は cluster の DNS も headless Service も持たない。テスト用の seam（本番では設定しない）: master の `FLARE_TEST_DIAL_CLOSE_DELAY_FILE`・`FLARE_TEST_DIAL_SNAPSHOT_DELAY_FILE`・`FLARE_TEST_DIAL_SNAPSHOT_DUP`、standby の `FLARE_TEST_STANDBY_COMMIT_BARRIER_FILE`（1 語目が `before_lock` か `in_lock` の間、commit をその点で止める）。
 
+### 7.3 partition ごとに process を分ける（disk 性能が足りないとき）
+
+1 つの process は全 partition を 1 つずつの RocksDB に書く。1 つの disk（や 1 つの process の CPU）が全 partition の書き込みに足りないときは、**partition ごとに process を分け、`data_dir` を別の disk に置く**。disk を分けるだけなら 1 つの process のまま `[partition N]` の `data_dir` を別の disk に置けばよく、process まで分けるのは、1 つの process が追いつかないとき（apply と fsync が 1 つの process に集まる）である。
+
+**disk の配置**（例: 2 partition、2 つの disk を `/mnt/disk0` `/mnt/disk1` に mount）:
+
+| 何 | どこ |
+| --- | --- |
+| partition 0 の copy（RocksDB と `STANDBY_*`） | `/mnt/disk0/flare-standby/p0`（process 0 の `data_dir`） |
+| partition 1 の copy | `/mnt/disk1/flare-standby/p1`（process 1 の `data_dir`） |
+| 設定 | `/etc/flare-standby/0.conf` `/etc/flare-standby/1.conf`（process ごとに 1 つ） |
+
+- `data_dir` は process ごとに別のディレクトリで、**別の process の `data_dir` を共有しない**（RocksDB の LOCK で後から起動した方が止まる）。ディレクトリは `flare-standby` user の所有にする（`sudo install -d -o flare-standby -g flare-standby -m 0700 /mnt/disk0/flare-standby/p0`）。`STANDBY_STATE` `STANDBY_LATCH` `STANDBY_HOLD` なども `data_dir` の中なので、process ごとに独立している。
+- 設定ファイルには **その process が追う partition の `[partition N]` だけ**を書く。他の key（`discovery` や `mode = dial` と `listen` など）は process ごとに書く。`mode = dial` のときは `listen` の port を **process ごとに変える**（例: 12131 と 12132）。`metrics_dir` を共有してもよい（`flare_standby_p<N>.prom` は partition 番号で別のファイル）。
+- 復元（§9）は各設定ファイルに `cluster_partitions = <新しいクラスタの partition 数>` を書いておけば、process ごとの設定から partition ごとに実行できる。
+
+**systemd の template unit** `flare-standby@N.service`（`packaging/flare-standby/flare-standby@.service`。deb が入れる）。`N` は設定ファイルの名前で、partition 番号に合わせる:
+
+```ini
+[Unit]
+ConditionPathExists=/etc/flare-standby/%i.conf
+
+[Service]
+User=flare-standby
+StateDirectory=flare-standby
+ExecStart=/usr/lib/flare-standby/flared --wal-standby-follow /etc/flare-standby/%i.conf
+Restart=on-failure
+```
+
+```
+sudo systemctl disable --now flare-standby        # 1 つの process の構成から移るとき。data_dir は消えない
+sudo systemctl enable --now flare-standby@0 flare-standby@1
+journalctl -u flare-standby@1
+```
+
+`flare-standby.service`（`standby.conf` を読む 1 process 構成）はそのまま使える。同じ `data_dir` を `flare-standby` と `flare-standby@N` の両方が開かないこと（1 つの partition を 2 つの process が追うことになる）。
+
+**master 側の記録・上限・metrics は process ごとに分かれる**。reverse dial（§7.2）では master は宛先（`host:port`）ごとに記録する。`external-follower-dial` に process の数だけ宛先を書く（`192.0.2.10:12131,192.0.2.10:12132`。CR は `dial` に host と port を並べる。`peers` は host のまま）。
+
+- 宛先ごとに、記録（`stats` の `external_follower.<host:port>.*`）・metrics のラベル `follower="192.0.2.10:12131"`・`external-follower-max-followers` の枠・tail drain の記録（`external_follower_retire.<host:port>.*`）が別になる。同じ host の 2 つの process は 2 つの follower として数える（`max-followers` はその分だけ要る）。pull（standby から接続）の peer は今までどおりアドレスで数える（port は standby の送信元で毎回違うため）。
+- **master は自分の partition を追わない process にも接続する**（`dial` は全宛先に張る）。その process は hello に `repl_dial_refused unknown_partition` と答えて接続を閉じる。master はそれを standby の失敗とは数えず（`dial_failures` を増やさない）、その宛先の系列を**その master からは出さない**（追っていない process が「一度も接触しない follower」として `FlareExternalFollowerNeverContacted` を出さないため）。再接続は dial の間隔（失敗は倍々、上限 60 秒）で続き、master の就任（切替・再起動）のたびにもう一度確かめる。process が止まっている（接続できない）ときは今までどおり `dial_failures` が増え、追うはずの partition の master には `ever_contacted 0` の系列が残って警報になる。
+- 1 つの process の構成（1 つの宛先が全 partition を追う）は変わらない。変わるのは、dial の宛先の系列のラベルと `stats` のキーが `192.0.2.10` から `192.0.2.10:12131` になることだけ（dial の宛先だけ。pull の peer は変わらない）。ラベルで集計している dashboard は `follower` の値を読み替える。警報の式は `follower` のラベルを値で指定していないので変更は要らない。
+
 ## 8. 監視と警報
 
 ### 8.1 master 側
@@ -327,7 +371,7 @@ kind E2E: `wal-standby-dial`（`flare_operator/FlareOperator/E2E/Tests/WalStandb
 
 #### metrics
 
-master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し）。**per-peer の系列は「いま partition master である node」だけが出す**。replica と、降格した旧 master は出さない（stats の `external_follower.<peer>.*` も同じ）。master かどうかは node 単位の gauge `flare_node_external_follower_master`（0/1）で分かる。ラベルは `partition`（この node の partition。不明なら `-1`）と `follower`（follower のアドレス）。`external-follower-peers` に書いた peer だけが記録されるので、系列の数は `peers の数 × 指標数` で上から決まる（同時に有効なのは `external-follower-max-followers` まで。無接続になった peer の系列は master の再起動まで残る）。**master になった node は、設定した peer の系列を、一度も接続していなくても全員分出す**（未接続は `ever_contacted` が 0）。外部 follower を設定していない node には出ない。
+master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し）。**per-peer の系列は「いま partition master である node」だけが出す**。replica と、降格した旧 master は出さない（stats の `external_follower.<peer>.*` も同じ）。master かどうかは node 単位の gauge `flare_node_external_follower_master`（0/1）で分かる。ラベルは `partition`（この node の partition。不明なら `-1`）と `follower`（pull の follower はアドレス、reverse dial の宛先は `host:port`。§7.3）。`external-follower-peers` に書いた peer だけが記録されるので、系列の数は `peers の数 × 指標数` で上から決まる（同時に有効なのは `external-follower-max-followers` まで。無接続になった peer の系列は master の再起動まで残る）。**master になった node は、設定した peer の系列を、一度も接続していなくても全員分出す**（未接続は `ever_contacted` が 0）。外部 follower を設定していない node には出ない。
 
 | metric | 種類 | 意味 |
 | --- | --- | --- |
@@ -458,7 +502,7 @@ A で足りなかったのは「follower の per-partition な data_dir から p
 ### 9.2 手順
 
 1. **follower を止める**（`sudo systemctl stop flare-standby`）。止まらないうちは RocksDB の LOCK で open が失敗し（終了コード 4）、push は始まらない。`STANDBY_STATUS` の最後の `cursor` を控える（この位置までが復元できる範囲）。
-2. **新しいクラスタを作る**。partition 数は standby の `[partition N]` の数に**一致**させる（N は 0..n-1。push は partition N を新クラスタの partition N へ送る）。replica 数は自由。`spec.clusterReplication.enabled` は `false` のまま。`flare.gree.net/first-build-approved=<新しい FlareCluster の UID>` を付ける（[RUNBOOK](RUNBOOK.md#node-map-lost) の初回構築の承認）。全 partition に Active な master ができ、`curr_items` が 0 であるのを待つ。
+2. **新しいクラスタを作る**。partition 数は standby の `[partition N]` の数に**一致**させる（N は 0..n-1。push は partition N を新クラスタの partition N へ送る）。**一部の partition だけをこの host から復元するとき**（partition ごとに process や host を分けた構成、§7.3）は、設定に `cluster_partitions = <新しいクラスタの partition 数>` を書く。`[partition N]` は 0..cluster_partitions-1 の中のどの部分集合でもよく、残りの partition は別の host（別の設定）から同じ手順で復元する。書かないときは今までどおり 0..n-1 が全部そろっていなければならない（欠けていれば exit 2、メッセージが `cluster_partitions` を示す）。`cluster_partitions` が新クラスタの partition 数と違えば宛先が `partition_count_mismatch` で断り、何も push されない（Phase 1 の dry-run で分かる）。replica 数は自由。`spec.clusterReplication.enabled` は `false` のまま。`flare.gree.net/first-build-approved=<新しい FlareCluster の UID>` を付ける（[RUNBOOK](RUNBOOK.md#node-map-lost) の初回構築の承認）。全 partition に Active な master ができ、`curr_items` が 0 であるのを待つ。
 3. **push する**。新クラスタの client ポートに届く host から:
    ```
    sudo -u flare-standby flare-standby --wal-standby-restore /etc/flare-standby/standby.conf flare-0.new.example:12121
@@ -499,5 +543,6 @@ E2E は `wal-standby-restore`（`flare_operator/FlareOperator/E2E/Tests/WalStand
 - source の位置が 0（空の master）のときは cursor が 0 のままなので seed が受け入れられず、seed を繰り返す（初回 seed の再試行、またはユーザーの初期化の再試行。`reseed_min_interval_s` の間隔で）。実際の partition では起きない。
 - v4（計画的な切替で旧 master の tail を渡し切る）は別の作業で、未実装。負荷の下の計画的な切替で旧 master の tail に届かないときは、今は receipt が揃わず **hold** になる（自動では取り直さない）。
 - HOLD_COPY の kind E2E は `wal-standby-hold`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyHold.lean`、shard `wal-follow-hold`）: 初回 seed の latch、初回 seed の中断後の再起動、計画外 failover（master の強制削除＋delete-override 注釈）、同じ CR で全 copy を失って空の master になる場合、ユーザーの初期化。他の standby suite（`wal-standby-follow` `wal-standby-dial` `wal-standby-dial-roll-*`）は、取り直しが必要な場面で hold を確かめてからユーザーの初期化を行う（計画的な切替は tail drain で継続し、roll・cordon の suite は HOLD 0 を判定する）。tail drain の kind E2E は `wal-standby-retire`（shard `wal-follow-retire`）。CI の dispatch は coder。
+- partition ごとに process と `data_dir` を分けた follow と、process ごとの設定からの一部 partition ずつの restore（§7.3、§9）の kind E2E は `wal-standby-split`（`flare_operator/FlareOperator/E2E/Tests/WalStandbySplit.lean`、shard `wal-follow`）。master 側の宛先ごとの記録・上限・metrics と、自分の partition を追わない process の扱いは cutter（`test_external_follower` `test_standby_retire`）。dial の E2E は 1 つの宛先（`wal-standby-dial`）のまま。CI の dispatch は coder。
 - kind の E2E は `wal-standby-follow`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyFollow.lean`）。CI の dispatch は coder。
 - 外部 follower に対するサーバ側の上限（`external-follower-*`）の kind E2E は `wal-standby-caps`（`flare_operator/FlareOperator/E2E/Tests/WalStandbyCaps.lean`、shard `wal-follow`）。応答上限・max-followers 超過の拒否・snapshot 帯域（実測）・per-follower stats・クラスタ内 replica への無影響を本物の follower で示す。CI の dispatch は coder。

@@ -850,6 +850,45 @@ namespace test_wal_standby_policy {
 		cut_assert_equal_int(-1, validate_restore_partitions(from1, err));
 	}
 
+	// a part of the partitions restored from this host: the new cluster's partition count is stated
+	void test_restore_a_subset_with_cluster_partitions() {
+		string err;
+		config part = restore_cfg("cluster_partitions = 4\ndiscovery = h:1\n[partition 2]\ndata_dir = /c\n");
+		cut_assert_equal_int(4, part.cluster_partitions);
+		cut_assert_equal_int(0, validate_restore_partitions(part, err));
+		config two = restore_cfg("cluster_partitions = 4\ndiscovery = h:1\n[partition 3]\ndata_dir = /d\n[partition 0]\ndata_dir = /a\n");
+		cut_assert_equal_int(0, validate_restore_partitions(two, err));
+		config all = restore_cfg("cluster_partitions = 2\ndiscovery = h:1\n[partition 0]\ndata_dir = /a\n[partition 1]\ndata_dir = /b\n");
+		cut_assert_equal_int(0, validate_restore_partitions(all, err));
+	}
+
+	// fail closed: a partition outside the stated count, or more sections than the count, is refused
+	void test_restore_cluster_partitions_refuses_what_cannot_line_up() {
+		string err;
+		config out = restore_cfg("cluster_partitions = 2\ndiscovery = h:1\n[partition 2]\ndata_dir = /c\n");
+		cut_assert_equal_int(-1, validate_restore_partitions(out, err));
+		cut_assert_not_null(strstr(err.c_str(), "0..1"));
+		config many = restore_cfg("cluster_partitions = 1\ndiscovery = h:1\n[partition 0]\ndata_dir = /a\n[partition 1]\ndata_dir = /b\n");
+		cut_assert_equal_int(-1, validate_restore_partitions(many, err));
+		// without the count a subset stays refused, and the message says how to restore only some
+		config gap = restore_cfg("discovery = h:1\n[partition 0]\ndata_dir = /a\n[partition 2]\ndata_dir = /c\n");
+		cut_assert_equal_int(-1, validate_restore_partitions(gap, err));
+		cut_assert_equal_int(0, gap.cluster_partitions);
+		config from1 = restore_cfg("discovery = h:1\n[partition 1]\ndata_dir = /a\n");
+		cut_assert_equal_int(-1, validate_restore_partitions(from1, err));
+		cut_assert_not_null(strstr(err.c_str(), "cluster_partitions"));
+	}
+
+	void test_cluster_partitions_must_be_a_positive_count() {
+		config c;
+		string err;
+		cut_assert_equal_int(-1, parse_config("cluster_partitions = 0\n[partition 0]\ndata_dir = /a\n", c, err));
+		cut_assert_equal_int(-1, parse_config("cluster_partitions = x\n[partition 0]\ndata_dir = /a\n", c, err));
+		// the follower accepts the same file (the key is the restore's, ignored there)
+		cut_assert_equal_int(0, parse_config("cluster_partitions = 4\ndiscovery = h:1\n[partition 3]\ndata_dir = /a\n", c, err));
+		cut_assert_equal_int(0, validate_config(c, err));
+	}
+
 	void test_restore_accepts_only_a_proven_copy() {
 		expect(act_follow, "restorable", check_restore(proven(), false));
 	}

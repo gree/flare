@@ -233,6 +233,19 @@ SAFETY-TODO.md.
     and needs manual recovery.
   - **The old master coming back** does not hold a switch for 300 s when a
     normal candidate exists.
+  - **A master confirmed dead is not waited for (decision 2026-12-09).**
+    When the partition has no master in the map and its last master is
+    confirmed dead (its pod gone, another pod UID or registration epoch
+    under the same name, or Down by the existing dead detection; never a
+    Terminating pod or a probe that merely did not answer), an Active, Ready
+    slave that reads `re-validating` with data on a backend without copy
+    evidence is promoted at once instead of staying `unknown`, without the
+    300 s wait (several: the proven order, the recorded history holder, map
+    order). `PROMOTION NOT LOSS-FREE` is logged and the Event
+    `FlareDeadMasterPromotion` is emitted: a write the old master had
+    acknowledged but not yet forwarded may be lost. An empty new incarnation
+    of the master is never promoted over it, and a master that is alive is
+    never replaced. RUNBOOK #dead-master-promote.
 - **Circuit breaker.** When too many nodes are down at once, automatic
   promotion and deletion stop (SAF-11).
 - **Lost lease.** A leader whose lease is not renewed stops: it sends no

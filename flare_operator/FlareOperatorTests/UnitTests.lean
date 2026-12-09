@@ -3148,6 +3148,91 @@ private def checkRecreatedEmptyMaster (ctx : Ctx) : IO Unit := do
   check ctx "recreated empty master: a slave whose pod is gone is not 'unread live' (dead detection and the data guard own that case)"
     (gM == some "m")
 
+-- ─── a dead master does not hold its revalidating slaves (2026-12-09) ──────
+
+/-- The refill as Main feeds it when the partition's last master is (`dead`) or
+    is not confirmed dead: the real classifier with `masterDead`, the released
+    keys (lagging by `Stats.deadMasterRelease`), the log lines. -/
+private def deadMasterRefill (st : FlareClusterState) (replies : List (String × String))
+    (live dataBearing knownEmpty : List String) (dead : Bool) (ranked : List String := [])
+    (ready : String → Bool := fun _ => true) : Option String × List String :=
+  let obs : PromotionEvidence.Observed :=
+    { mapPrepare := false, mapActive := true, podReady := true, partitionHasMaster := false,
+      lastMasterHistory := some ("M", "2:e"), masterDead := dead }
+  let judged := replies.map fun (k, r) =>
+    let n? := st.lookupNode k
+    let o := { obs with
+      mapPrepare := (n?.map (fun (n : FlareNode) => n.state)) == some FlareState.Prepare,
+      mapActive := (n?.map (fun (n : FlareNode) => n.state)) == some FlareState.Active,
+      podReady := ready k }
+    (k, PromotionEvidence.classify (some r) o,
+      (PromotionEvidence.classify (some r) o == PromotionEvidence.Class.lagging) && (PromotionEvidence.parseStats r).deadMasterRelease o)
+  let excl := judged.filterMap fun (k, c, _) => if c.normal then none else some k
+  let blocked := judged.filterMap fun (k, c, _) => if c.promotable then none else some k
+  let released := judged.filterMap fun (k, _, r) => if r then some k else none
+  let after := K8sReconciler.promoteMasterlessPartitions st activationCrd live [] dataBearing excl true [] knownEmpty blocked
+    [] ranked released
+  let rs : K8sReconciler.FlareReconcileState :=
+    { followUnfitKeys := excl, followHoldEnabled := true, deadMasterReleasedKeys := released,
+      livePodKeys := live, dataBearingKeys := dataBearing, knownEmptyKeys := knownEmpty }
+  (masterOf after, (K8sReconciler.refillHoldEffects st after activationCrd rs).filterMap fun
+    | .Log m => some m
+    | _ => none)
+
+private def checkDeadMasterPromote (ctx : Ctx) : IO Unit := do
+  let rev := fun (items : Nat) =>
+    s!"STAT repl_read_source_eligible 0\r\nSTAT repl_read_source_state revalidating\r\nSTAT curr_items {items}\r\nEND\r\n"
+  let kEmpty := "STAT repl_read_source_eligible 0\r\nSTAT repl_read_source_state none\r\nSTAT curr_items 0\r\nEND\r\n"
+  let st := fun (slaves : List String) =>
+    ({ holdState with nodeMap := ([("m", holdNode .Slave .Prepare 0 "m" 0)]
+        ++ slaves.map (fun k => (k, holdNode .Slave .Active 0 k))) }).rebuildPartitionMap
+  let live := ["m", "f", "g"]
+  let nlf := fun (ls : List String) => ls.any (containsSub · "PROMOTION NOT LOSS-FREE")
+  let dead := fun (ls : List String) => ls.any (containsSub · "CONFIRMED DEAD")
+  -- the master's pod UID changed: the empty new pod is not promoted, the slave with data is
+  let (aM, aL) := deadMasterRefill (st ["f"]) [("m", kEmpty), ("f", rev 30)] live ["f"] ["m"] true
+  check ctx "dead master (incarnation gone), empty new pod + revalidating slave with data: the slave is promoted at once"
+    (aM == some "f")
+  check ctx "dead master: the promotion is logged NOT LOSS-FREE and names the dead master"
+    (nlf aL && dead aL)
+  -- the old master is alive (same incarnation): the #217 wait stays
+  let (bM, bL) := deadMasterRefill (st ["f"]) [("m", kEmpty), ("f", rev 30)] live ["f"] ["m"] false
+  check ctx "old master alive (same UID, not Down): the revalidating slave is not promoted, nor the empty pod"
+    (bM == none && !nlf bL)
+  -- the slave could not be read / has no data / is not Ready
+  let (cM, _) := deadMasterRefill (st ["f"]) [("m", kEmpty), ("f", "STAT curr_items 30\r\n")] live [] ["m"] true
+  check ctx "dead master, the slave's stats were incomplete (unread): not promoted (the #217 wait for unread slaves)"
+    (cM == none)
+  let obsD : PromotionEvidence.Observed :=
+    { mapPrepare := false, mapActive := true, podReady := true, partitionHasMaster := false,
+      lastMasterHistory := some ("M", "2:e"), masterDead := true }
+  check ctx "dead master, the revalidating slave holds no data: not released (the empty-partition rules decide)"
+    (match PromotionEvidence.classify (some (rev 0)) obsD with
+      | .unknown _ => true
+      | _ => false)
+  let (eM, _) := deadMasterRefill (st ["f"]) [("m", kEmpty), ("f", rev 30)] live ["f"] ["m"] true [] (fun k => k != "f")
+  check ctx "dead master, the slave pod is not Ready: not promoted"
+    (eM == none)
+  -- two slaves: the existing order decides
+  let (fM, _) := deadMasterRefill (st ["f", "g"]) [("m", kEmpty), ("f", rev 30), ("g", rev 30)] live ["f", "g"] ["m"] true
+  check ctx "dead master, two slaves with data and no proven order: map order" (fM == some "f")
+  let (gM, _) := deadMasterRefill (st ["f", "g"]) [("m", kEmpty), ("f", rev 30), ("g", rev 30)] live ["f", "g"] ["m"] true ["g", "f"]
+  check ctx "dead master, two slaves with data: the proven order (largest applied position) decides" (gM == some "g")
+  let (hM, _) := deadMasterRefill (st ["f", "g"]) [("m", kEmpty), ("f", rev 30), ("g", rev 30)] live ["f", "g"] ["m"] false ["g", "f"]
+  check ctx "old master alive, two slaves: nobody is promoted" (hM == none)
+  -- the death judgement
+  let last : Option (String × Nat × String) := some ("m", 7, "uid-1")
+  check ctx "death: the pod is gone" (PromotionEvidence.masterIncarnationGone last (some 7) false none false)
+  check ctx "death: another pod UID under the same name" (PromotionEvidence.masterIncarnationGone last (some 7) false (some "uid-2") false)
+  check ctx "death: the node re-registered (another registration epoch)" (PromotionEvidence.masterIncarnationGone last (some 9) false (some "uid-1") false)
+  check ctx "death: the map has the node Down (dead detection, stuck-Down)" (PromotionEvidence.masterIncarnationGone last (some 7) true (some "uid-1") false)
+  check ctx "no death: same pod, same epoch, not Down (a blip, a single unanswered probe)"
+    (!PromotionEvidence.masterIncarnationGone last (some 7) false (some "uid-1") false)
+  check ctx "no death: never seen by this process (operator restart)"
+    (!PromotionEvidence.masterIncarnationGone none (some 7) true none false)
+  check ctx "no death: a Terminating pod (ordered handover placeholder)"
+    (!PromotionEvidence.masterIncarnationGone last (some 7) true (some "uid-1") true)
+
 -- ─── promotion by reason (decision 2026-10-08) ────────────────────────────
 
 private def checkPromotionEvidence (ctx : Ctx) : IO Unit := do
@@ -3818,6 +3903,7 @@ def run : IO UInt32 := do
   checkStaleR3Refill ctx
   checkStaleR3RefillUntracked ctx
   checkRecreatedEmptyMaster ctx
+  checkDeadMasterPromote ctx
   checkMigrationForwardGate ctx
   checkSnapshotPushSwitch ctx
   checkIndexProbe ctx

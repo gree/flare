@@ -96,7 +96,7 @@ theorem retryDecision_some_prev (cfg : Config) (p : Entry) (k uid : String)
   split at h
   · rename_i hr
     simp only [Bool.and_eq_true] at hr
-    exact hr.1.1.1
+    exact hr.1.1.1.1
   · cases h
 
 /-- A new entry (no previous one) starts at attempt 1. -/

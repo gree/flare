@@ -27,6 +27,11 @@ sync_writes = true
 block_cache_mb = 256
 write_buffer_mb = 64
 
+# restore only (flared --wal-standby-restore): the partition count of the NEW cluster. Needed when this file
+# lists only some of the partitions (one process or host per partition); then any subset of 0..N-1 is allowed
+# and the others are restored from another file. Without it the sections must be exactly 0..n-1.
+#cluster_partitions = 2
+
 # One section per partition. Each data_dir is a separate RocksDB; put each on
 # its own disk when one disk is too slow for all partitions. The service runs
 # as flare-standby: a data_dir outside /var/lib/flare-standby must be owned by
@@ -36,3 +41,9 @@ data_dir = /var/lib/flare-standby/p0
 
 [partition 1]
 data_dir = /var/lib/flare-standby/p1
+
+# One process per partition (a disk that cannot take all partitions): one file per process, with only that
+# partition's section, e.g. /etc/flare-standby/0.conf with [partition 0] and /etc/flare-standby/1.conf with
+# [partition 1] (a different `listen` port each in mode = dial), and
+#   systemctl enable --now flare-standby@0 flare-standby@1
+# Reference: docs/WAL_STANDBY_FOLLOW.md (section 7.3).

@@ -537,7 +537,13 @@ struct target {
 	int			port;
 	target(): port(0) {}
 	bool operator==(const target& o) const { return host == o.host && port == o.port; }
-	std::string label() const { return host; }
+	// The key of everything the master counts for this destination (record, limit, metrics, retiring):
+	// host AND port, so that two standby processes on one host are two followers.
+	std::string label() const {
+		char num[16];
+		snprintf(num, sizeof(num), ":%d", port);
+		return host + num;
+	}
 };
 
 /** "host:port,host:port" (dial targets); false when any item is malformed */

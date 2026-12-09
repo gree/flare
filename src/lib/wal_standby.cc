@@ -540,6 +540,11 @@ private:
 		const dial::hello_verdict hv = dial::check_hello(line, this->_partitions, this->_c.cluster_id, h);
 		if (hv != dial::hello_ok) {
 			log_warning("reverse dial: hello from %s refused (%s)", from.c_str(), dial::hello_verdict_name(hv));
+			if (hv == dial::hello_unknown_partition) {
+				// the master of another partition (one process per partition on this host): it is told, so that it
+				// does not count this process as its failed standby. The line is best effort; the close is the refusal.
+				conn->writeline(dial::format_hello_unserved().c_str());
+			}
 			conn->close();
 			return;
 		}
@@ -2307,10 +2312,17 @@ int main_restore(const char* config_path, const char* destination, int only_part
 		fprintf(stderr, "wal-standby-restore: destination %s is not host:port\n", destination);
 		return restore_exit_usage;
 	}
-	const int partition_size = static_cast<int>(c.partitions.size());
-	if (only_partition >= partition_size) {
-		fprintf(stderr, "wal-standby-restore: partition %d is not in the configuration\n", only_partition);
-		return restore_exit_usage;
+	// the new cluster's partition count: stated, or the number of sections (validated to be 0..n-1)
+	const int partition_size = c.cluster_partitions > 0 ? c.cluster_partitions : static_cast<int>(c.partitions.size());
+	if (only_partition >= 0) {
+		bool listed = false;
+		for (size_t i = 0; i < c.partitions.size(); i++) {
+			listed = listed || c.partitions[i].partition == only_partition;
+		}
+		if (!listed) {
+			fprintf(stderr, "wal-standby-restore: partition %d is not in the configuration\n", only_partition);
+			return restore_exit_usage;
+		}
 	}
 
 	// the selected partitions, in configuration order

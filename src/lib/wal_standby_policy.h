@@ -862,11 +862,12 @@ struct config {
 	int			snapshot_connect_wait_ms;	// how long a re-seed waits for the master's snapshot connection
 	int			retire_drain_timeout_ms;	// a new master's hello is held at most this long for the old master's tail (then it is adopted)
 	std::string	metrics_dir;			// optional: flare_standby_p<N>.prom is written here too (a textfile collector's directory)
+	int			cluster_partitions;		// restore only: the NEW cluster's partition count (0 = not set: the [partition N] sections are all of them, 0..n-1)
 	config(): max_batches(1000), max_response_bytes(4ULL << 20), poll_interval_ms(200),
 		retry_initial_ms(1000), retry_max_ms(30000), connect_timeout_ms(3000), read_timeout_ms(30000),
 		reseed_min_interval_s(60), unprovable_limit(3), identity_wait_s(180), snapshot_bwlimit_kbps(0), status_interval_s(10),
 		sync_writes(true), block_cache_mb(256), write_buffer_mb(64),
-		dial(false), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000), retire_drain_timeout_ms(30000) {}
+		dial(false), cluster_partitions(0), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000), retire_drain_timeout_ms(30000) {}
 };
 
 namespace detail {
@@ -986,6 +987,10 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 		else if (k == "commit_lock_timeout_ms") c.commit_lock_timeout_ms = static_cast<int>(n);
 		else if (k == "snapshot_connect_wait_ms") c.snapshot_connect_wait_ms = static_cast<int>(n);
 		else if (k == "retire_drain_timeout_ms") c.retire_drain_timeout_ms = static_cast<int>(n);
+		else if (k == "cluster_partitions") {
+			if (n < 1 || n > 1000000) { err = std::string(where) + "cluster_partitions must be 1..1000000"; return -1; }
+			c.cluster_partitions = static_cast<int>(n);
+		}
 		else if (k == "block_cache_mb") c.block_cache_mb = n;
 		else if (k == "write_buffer_mb") c.write_buffer_mb = n;
 		else { err = std::string(where) + "unknown key " + k; return -1; }
@@ -1054,22 +1059,41 @@ inline int validate_config(const config& c, std::string& err) {
 
 // {{{ restore (docs/WAL_STANDBY_FOLLOW.md, "Restore from the standby")
 /**
- *	`flared --wal-standby-restore` pushes each partition's copy into a NEW
- *	cluster whose partition count is the number of partitions in the
- *	configuration, so the partitions must be exactly 0..n-1 (a pushed partition
- *	N lands on the new cluster's partition N; a gap or a partition outside the
- *	range cannot line up).
+ *	`flared --wal-standby-restore` pushes each configured partition's copy into
+ *	a NEW cluster; a pushed partition N lands on the new cluster's partition N.
+ *	The new cluster's partition count is the number of partitions in the
+ *	configuration, so they must be exactly 0..n-1 -- unless `cluster_partitions`
+ *	states the count: then the sections are any distinct subset of 0..count-1
+ *	(the other partitions are restored from another host's configuration). A
+ *	partition outside the range, or a subset without the count, cannot line up
+ *	and is refused before anything is opened.
  */
 inline int validate_restore_partitions(const config& c, std::string& err) {
 	const size_t n = c.partitions.size();
-	std::vector<bool> seen(n, false);
 	char num[32];
+	if (c.cluster_partitions > 0) {
+		if (n > static_cast<size_t>(c.cluster_partitions)) {
+			snprintf(num, sizeof(num), "%d", c.cluster_partitions);
+			err = std::string("more [partition N] sections than cluster_partitions = ") + num;
+			return -1;
+		}
+		for (size_t i = 0; i < n; i++) {
+			const int p = c.partitions[i].partition;
+			if (p < 0 || p >= c.cluster_partitions) {
+				snprintf(num, sizeof(num), "%d", c.cluster_partitions - 1);
+				err = std::string("the partitions must be within 0..") + num + " (cluster_partitions is the new cluster's partition count)";
+				return -1;
+			}
+		}
+		return 0;		// duplicates were refused by parse_config
+	}
+	std::vector<bool> seen(n, false);
 	for (size_t i = 0; i < n; i++) {
 		const int p = c.partitions[i].partition;
 		if (p < 0 || static_cast<size_t>(p) >= n) {
 			snprintf(num, sizeof(num), "%lu", (unsigned long)(n - 1));
 			err = std::string("the partitions must be exactly 0..") + num
-				+ " (the new cluster's partition count is the number of [partition N] sections)";
+				+ " (without cluster_partitions, the new cluster's partition count is the number of [partition N] sections)";
 			return -1;
 		}
 		seen[p] = true;
@@ -1077,7 +1101,7 @@ inline int validate_restore_partitions(const config& c, std::string& err) {
 	for (size_t i = 0; i < n; i++) {
 		if (!seen[i]) {
 			snprintf(num, sizeof(num), "%lu", (unsigned long)i);
-			err = std::string("partition ") + num + " is missing";
+			err = std::string("partition ") + num + " is missing (to restore only some partitions here, set cluster_partitions)";
 			return -1;
 		}
 	}

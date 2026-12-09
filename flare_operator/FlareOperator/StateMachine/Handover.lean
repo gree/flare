@@ -163,6 +163,11 @@ structure Entry where
       also requires that epoch (an arm refusal promotes it the ordinary
       way, with a new epoch) -/
   successorArmed : Bool := false
+  /-- the master-absent window of the ROLLBACK map (V1') was closed in the
+      operator's log (every pod confirmed V1'). Kept in the ledger, with
+      vBack, so that a window left open by a lost lease or a failed API call
+      is closed by whoever resumes the handover, once (see `rbCloseDue`) -/
+  rbWindowClosed : Bool := false
   deriving Repr, Inhabited, BEq
 
 structure Ledger where
@@ -517,6 +522,26 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
       | some vb => if allApplied o.entryVersions vb then (e, .finish) else (e, .none)
   | .done => (e, .finish)
 
+/-- `step`, without a tick boundary between "V1 applied" and the drain check.
+    The step demoting → draining only says the old master reports ≥ V1; the
+    drain (nothing in flight, counters unchanged) must then be read AFTER
+    that observation (flared reports the in-flight count before the map
+    version, so the same reply proves nothing). `fresh` reads the old master
+    again — only when the step just moved demoting → draining — and the entry
+    is stepped once more on that reading. Every drain check, the bound (Th)
+    and the abort rules are the ones of `step`; a failed or unreadable fresh
+    reading leaves the entry draining for the next tick. Returns the
+    intermediate (draining) entry too, for the caller's log. -/
+def stepChain {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs) (fresh : Entry → m Obs) :
+    m (Entry × Action × Option Entry) := do
+  let (e1, a1) := step cfg e o
+  if e.phase == .demoting && e1.phase == .draining && a1 == .none then
+    let o2 ← fresh e1
+    let (e2, a2) := step cfg e1 o2
+    return (e2, a2, some e1)
+  else
+    return (e1, a1, none)
+
 /-- Record the version a `.send` was published with. -/
 def recordSent (e : Entry) (version : Nat) : Entry :=
   match e.phase with
@@ -599,6 +624,18 @@ def frozenKeys (l : Ledger) (slavesOf : Nat → List String) : List String :=
     (fun acc e => acc ++ (e.successor :: (if e.fencedOut.isEmpty then [] else [e.fencedOut])) ++ slavesOf e.partition) []
     |>.eraseDups
 
+/-- The rollback map V1' was published (vBack recorded) and its window's close
+    line is not logged yet. Derived from the ledger entry alone: the open
+    state survives a leader loss, an API failure or a restart (reconstructed
+    from vBack + the persisted flag, no process-local list). Whether every pod
+    confirmed V1' is the caller's check (the `.finish` action, or the publish). -/
+def rbCloseDue (e : Entry) : Bool :=
+  (e.phase == .rollingBack || e.phase == .aborted) && e.vBack.isSome && !e.rbWindowClosed
+
+/-- The close line of the entry's rollback window is (about to be) logged:
+    record it so it is not logged again. -/
+def markRbClosed (e : Entry) : Entry := { e with rbWindowClosed := true }
+
 /-- An aborted handover that rolled back (or never sent a map) and may be
     tried again for the same old master pod. -/
 def retryable (cfg : Config) (e : Entry) : Bool :=
@@ -617,10 +654,15 @@ def noSuccessorAttempt (e : Entry) (now : Nat) : Entry :=
 
 /-- The retry of the aborted entry `prev` of partition's old master pod
     (`k`, `uid`) is due: it is retryable, is for this same pod, and the retry
-    delay has passed. -/
+    delay has passed, and the rollback window of the aborted attempt is closed
+    (or was never opened): the attempt's entry is replaced by the retry's, so a
+    window still open in the ledger (`rbCloseDue`) must be closed by the step
+    first. Otherwise the replacement loses the window's close line for good
+    (E2E 47955967062: the retry, due 5 s after the abort, replaced the entry
+    before the resuming pass could close the interrupted rollback's window). -/
 def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) : Bool :=
   match prev with
-  | some e => retryable cfg e && e.oldMaster == k && e.oldUid == uid
+  | some e => retryable cfg e && !rbCloseDue e && e.oldMaster == k && e.oldUid == uid
                 && now >= e.phaseMs + cfg.retryDelayMs
   | none => false
 
@@ -703,6 +745,7 @@ def Entry.toJson (e : Entry) : Json :=
     ++ (if e.fencedOut.isEmpty then [] else [("fencedOut", Json.str e.fencedOut)])
     ++ (if e.fencedBy.isEmpty then [] else [("fencedBy", Json.str e.fencedBy)])
     ++ (if e.successorArmed then [("successorArmed", Json.bool true)] else [])
+    ++ (if e.rbWindowClosed then [("rbWindowClosed", Json.bool true)] else [])
 
 open Lean in
 def Entry.fromJson? (j : Json) : Option Entry := do
@@ -740,7 +783,8 @@ def Entry.fromJson? (j : Json) : Option Entry := do
          successorStopped := (j.getObjValAs? String "successorStopped").toOption.getD "",
          fencedOut := (j.getObjValAs? String "fencedOut").toOption.getD "",
          fencedBy := (j.getObjValAs? String "fencedBy").toOption.getD "",
-         successorArmed := (j.getObjValAs? Bool "successorArmed").toOption.getD false }
+         successorArmed := (j.getObjValAs? Bool "successorArmed").toOption.getD false,
+         rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false }
 
 open Lean in
 def Ledger.toJson (l : Ledger) : Json :=

@@ -4,7 +4,9 @@ Documentation=https://github.com/gree/flare/blob/master/docs/WAL_STANDBY_FOLLOW.
 After=network-online.target
 Wants=network-online.target
 # One follower per configuration file /etc/flare-standby/%i.conf, for
-# example one per partition, each with its data_dir on its own disk.
+# example one per partition (flare-standby@0 follows /etc/flare-standby/0.conf
+# with only [partition 0]), each with its data_dir on its own disk. Reference:
+# docs/WAL_STANDBY_FOLLOW.md section 7.3. Two instances must not share a data_dir.
 ConditionPathExists=/etc/flare-standby/%i.conf
 
 [Service]

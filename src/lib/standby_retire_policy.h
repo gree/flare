@@ -80,9 +80,14 @@ enum hello_reply_kind {
 	hello_reply_bad = 0,
 	hello_reply_ok,			// repl_dial_ok <gen>: adopted
 	hello_reply_wait,		// repl_dial_wait: held until the old session is read to its end; the answer follows
+	hello_reply_unserved,	// repl_dial_refused unknown_partition: this standby process does not follow the master's partition
 };
 
 inline std::string format_hello_wait() { return "repl_dial_wait"; }
+
+// A standby process that follows only some partitions (one process per partition on one host) is dialed by every
+// master of the cluster; the one it does not follow is told so, and does not count it a failed standby.
+inline std::string format_hello_unserved() { return "repl_dial_refused unknown_partition"; }
 
 inline hello_reply_kind parse_hello_reply(const std::string& line, uint64_t& session_gen) {
 	if (parse_hello_ok(line, session_gen)) {
@@ -91,6 +96,9 @@ inline hello_reply_kind parse_hello_reply(const std::string& line, uint64_t& ses
 	const std::vector<std::string> w = split_words(line);
 	if (w.size() == 1 && w[0] == "repl_dial_wait") {
 		return hello_reply_wait;
+	}
+	if (w.size() == 2 && w[0] == "repl_dial_refused" && w[1] == "unknown_partition") {
+		return hello_reply_unserved;
 	}
 	return hello_reply_bad;
 }

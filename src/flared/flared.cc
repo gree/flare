@@ -139,12 +139,12 @@ static void apply_external_follower_options() {
 	c.wal_max_response_bytes = ini_option_object().get_external_follower_wal_max_bytes();
 	c.snapshot_max_concurrent = static_cast<unsigned>(mc);
 	c.snapshot_bwlimit_kbps = bw;
-	c.dial_hosts.clear();
+	c.dial_labels.clear();
 	external_follower_dialer::settings ds;
 	string derr;
 	if (wal_standby::dial::parse_targets(ini_option_object().get_external_follower_dial(), ds.targets, derr)) {
 		for (size_t i = 0; i < ds.targets.size(); i++) {
-			c.dial_hosts.insert(ds.targets[i].host);
+			c.dial_labels.insert(ds.targets[i].label());
 		}
 		ds.interval_ms = ini_option_object().get_external_follower_dial_interval_ms();
 		ds.cluster_id = ini_option_object().get_external_follower_cluster_id();
@@ -155,7 +155,7 @@ static void apply_external_follower_options() {
 		// never reached through ini_option (it validates); no dial rather than a wrong one
 		log_err("%s: no reverse dial", derr.c_str());
 		ds.targets.clear();
-		c.dial_hosts.clear();
+		c.dial_labels.clear();
 	}
 	external_follower_registry::instance().configure(c);
 	// the dial follows this node's mastership (told by every node map change)

@@ -191,6 +191,11 @@ namespace test_standby_dial {
 		cut_assert_equal_int(2, static_cast<int>(t.size()));
 		cut_assert_equal_string("192.0.2.10", t[0].host.c_str());
 		cut_assert_equal_int(12131, t[0].port);
+		// the counting key of a destination is host AND port: two processes of one host are two
+		cut_assert_equal_string("192.0.2.10:12131", t[0].label().c_str());
+		cut_assert_true(dial::parse_targets("192.0.2.10:12131,192.0.2.10:12132", t, err));
+		cut_assert_equal_int(2, static_cast<int>(t.size()));
+		cut_assert_true(t[0].label() != t[1].label());
 		cut_assert_true(dial::parse_targets("", t, err));
 		cut_assert_equal_int(0, static_cast<int>(t.size()));
 		cut_assert_false(dial::parse_targets("192.0.2.10", t, err));

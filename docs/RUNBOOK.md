@@ -1235,7 +1235,7 @@ the standby pulls over that connection.
    `kubectl -n NS patch flarecluster NAME --type merge -p '{"spec":{"externalFollower":{"peers":["10.0.0.5"],"dial":[{"host":"10.0.0.5","port":12131}]}}}'`
    (a `dial` host that is not in `peers` is refused). No pod restarts.
 3. Check: the master's `:9150/metrics` has
-   `flare_node_external_follower_dial_connected{follower="10.0.0.5"} 1`, and
+   `flare_node_external_follower_dial_connected{follower="10.0.0.5:12131"} 1` (the dial destination, host:port: one series per standby process), and
    `STANDBY_STATUS` of the standby shows `mode=dial connected_from=...`. A rising
    `..._dial_failures_total` means the master cannot reach the standby (route,
    `allow_from`, `cluster_id`, the standby is down).

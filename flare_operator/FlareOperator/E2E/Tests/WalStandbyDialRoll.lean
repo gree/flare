@@ -242,7 +242,7 @@ private def master (e : Env) (p : Nat) : IO (Option (String × String)) := do
     | none => return none
 
 private def dialStat (e : Env) (mIp sIp field : String) : IO (Option Nat) :=
-  statNat e mIp s!"external_follower.{sIp}.{field}"
+  statNat e mIp s!"external_follower.{sIp}:{listenPort}.{field}"
 
 private def podNode (e : Env) (pod : String) : IO String := do
   match ← kubectlGetJsonpath "pod" pod e.ns "{.spec.nodeName}" with

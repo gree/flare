@@ -7578,8 +7578,11 @@ private def allNodes : IO (List String) := do
     passes when the outcome holds; the path taken is logged.
     `holdRecreated`: every node is cordoned before the delete, so the recreated
     pod of the same name stays Pending (a new UID, never read) until a slave is
-    promoted; the ex-master can neither come back empty nor be read, and only the
-    dead-master release can seat the re-validating slave. The nodes are
+    promoted; the ex-master can neither come back empty nor be read. A pod
+    replaced under the same name is NOT proof that the old process stopped (a
+    force delete does not wait for the kubelet), so the old master is dead only
+    by the existing detection (the NotReady streak, ~70 s); the slave is then
+    promoted by the failover or the dead-master release. The nodes are
     uncordoned once a slave is master (and by the caller on every exit). -/
 private def deadPromoteBody (c : Ctx) (viaDeadMasterRelease : Bool) (holdRecreated : Bool := false) : IO TestResult := do
   let ns := c.cfg.«namespace»
@@ -7626,7 +7629,15 @@ private def deadPromoteBody (c : Ctx) (viaDeadMasterRelease : Bool) (holdRecreat
     let (mm, _) ← c.p0RolesStep
     let uid ← c.podUid m
     let recreated := uid.isSome && uid != some uid0
-    if mm == some m && recreated then emptySeated := emptySeated + 1 else emptySeated := 0
+    -- the recreated pod counts as an empty master only once it runs (a Pending
+    -- pod cannot serve; the map naming its key then is the old master, not yet
+    -- known dead)
+    let running ← if recreated then
+        match ← kubectl ["get", "pod", m, "-n", ns, "-o", "jsonpath={.status.phase}"] with
+        | .ok o => pure (o.trim == "Running")
+        | .error _ => pure false
+      else pure false
+    if mm == some m && running then emptySeated := emptySeated + 1 else emptySeated := 0
     emptySeatedMax := max emptySeatedMax emptySeated
     if let some p := mm then
       if p != m then
@@ -7695,8 +7706,6 @@ private def deadPromoteBody (c : Ctx) (viaDeadMasterRelease : Bool) (holdRecreat
   -- failover). `deadMasterRelease` itself is covered by checkDeadMasterPromote.
   let path := if viaRelease then "deadMasterRelease (CONFIRMED DEAD)" else if viaLastResort then "masterless refill last resort (lagging)" else "ordinary failover (the slave was still eligible)"
   IO.eprintln s!"# promotion path: {path}{if viaDeadMasterRelease then " (backend without copy evidence)" else ""}"
-  if holdRecreated && !viaRelease then
-    return .fail s!"the ex-master's pod was held Pending but {pm} was not seated by the dead-master release ({path})"
   -- the Event comes with the dead-master path only
   if viaRelease then
     let evRef ← IO.mkRef ""
@@ -7727,7 +7736,7 @@ def deadMasterPromoteSuite : TestSuite := {
     [
     { name := "(D1) tmpfs, 1 partition x 3 copies, writes under load: the master pod is force-deleted; the same-named EMPTY pod never becomes master, a slave with data is promoted (CONFIRMED DEAD, NOT LOSS-FREE, Event FlareDeadMasterPromotion), the partition accepts writes again, every write acknowledged >= 5 s before the delete is on the new master, and the empty pod returns as a synced slave"
       run := deadPromoteBody c false },
-    { name := "(D3) as D1, with the recreated pod held Pending (every node cordoned): the ex-master can neither return empty nor be read, so the slave with data is seated by the dead-master release (CONFIRMED DEAD, NOT LOSS-FREE); the Event FlareDeadMasterPromotion names that pod and no other slave; writes resume, acknowledged writes stay, the pod returns as a synced slave after the uncordon"
+    { name := "(D3) as D1, with the recreated pod held Pending (every node cordoned): the ex-master can neither return empty nor be read, the replaced pod never serves as master; the old master is dead by the existing detection (not earlier: a replaced pod does not prove the old process stopped), then a slave with data is promoted; on the dead-master release the Event FlareDeadMasterPromotion names that pod and no other slave; writes resume, acknowledged writes stay, the pod returns as a synced slave after the uncordon"
       run := do
         try deadPromoteBody c false (holdRecreated := true)
         finally

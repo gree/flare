@@ -305,7 +305,7 @@ def master (p : Nat) : IO (Option (String × String)) := do
     | none => return none
 
 def dialStat (mIp sIp field : String) : IO (Option Nat) :=
-  statNat mIp s!"external_follower.{sIp}.{field}"
+  statNat mIp s!"external_follower.{sIp}:{listenPort}.{field}"
 
 def podUid (pod : String) : IO String := do
   match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
@@ -351,6 +351,15 @@ def dumpDialState (why : String) : IO Unit := do
   let full ← kubectlLogs standbyPod ns 400
   let lines := full.splitOn "\n"
   IO.eprintln s!"# standby log (tail 120 of {lines.length}):\n{"\n".intercalate (lines.drop (lines.length - 120))}"
+  -- the session events (hello, hold, adoption, a session that ended) are rare next to the WAL sync lines that fill
+  -- the tail: read further back and keep only those, so that the order of a hello and the old session's end is seen
+  -- with kubectl's timestamps: the flared log lines carry none
+  let longer := (match ← kubectl ["logs", standbyPod, "-n", ns, "--tail=20000", "--timestamps"] with
+    | .ok o => o
+    | .error e => s!"(unreadable: {e.take 200})").splitOn "\n"
+  let events := longer.filter fun l => !containsSubstr l "WAL sync completed" &&
+    ["reverse dial", "hold", "held", "adopt", "session", "retir", "timed out", "refused", "closed"].any (containsSubstr l ·)
+  IO.eprintln s!"# standby session events (last 80 of {events.length}, from the last {longer.length} log lines):\n{"\n".intercalate (events.drop (events.length - 80))}"
   let sIp ← standbyIp
   for pod in ← flaredPods do
     let podIp := (← getPodIp pod ns).getD ""

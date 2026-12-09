@@ -25,7 +25,9 @@
  *	not in the node map.
  *
  *	A peer is external only when its address is listed in
- *	external-follower-peers. With that list empty (the default) nothing is
+ *	external-follower-peers, or it is a destination this master dials
+ *	(external-follower-dial) -- those are counted by "host:port", one record,
+ *	limit slot and series per dialed process, whatever the host. With that list empty (the default) nothing is
  *	external and every code path behaves exactly as before; a peer that is
  *	not listed (every in-cluster replica) is never limited here. This class
  *	is NOT authentication: it bounds what a listed peer can cost.
@@ -62,7 +64,7 @@ public:
 		uint64_t	wal_max_response_bytes;		// per repl_sync_wal response; 0 = no cap
 		unsigned	snapshot_max_concurrent;	// concurrent repl_snapshot serves to external followers; 0 = no extra cap
 		int			snapshot_bwlimit_kbps;		// extra cap on top of rocksdb-snapshot-bwlimit; 0 = none
-		set<string>	dial_hosts;					// peers this master dials (external-follower-dial); each is also in `peers`
+		set<string>	dial_labels;				// "host:port" of each destination this master dials (external-follower-dial); its host is also in `peers`
 		config(): max_followers(1), wal_max_batches(0), wal_max_response_bytes(0),
 			snapshot_max_concurrent(0), snapshot_bwlimit_kbps(0) {}
 	};
@@ -86,9 +88,10 @@ public:
 		bool		dial;				// this master dials this peer (reverse dial): the dial_* stats are exported
 		unsigned	dial_connected;		// 1 while the dial connection is adopted by the standby
 		uint64_t	dial_failures;		// dials that did not reach an adopted session
+		bool		dial_unserved;		// this term: the standby process there said it does not follow this master's partition
 		record(): cursor_lsn(0), source_lsn(0), last_contact(0), term_started_at(0), lsn_purged(0), wal_requests(0), wal_refused(0),
 			snapshot_count(0), snapshot_failed(0), snapshot_refused(0), snapshot_bytes(0), snapshot_seconds(0),
-			snapshot_last_seconds(0), snapshots_active(0), dial(false), dial_connected(0), dial_failures(0) {}
+			snapshot_last_seconds(0), snapshots_active(0), dial(false), dial_connected(0), dial_failures(0), dial_unserved(false) {}
 	};
 
 	// Tail drain of a demoted master toward a dialed standby (standby_retire_policy.h). Kept whether or not
@@ -136,6 +139,8 @@ public:
 	// The signed limits must not be negative: 0 means "no limit", so a negative value
 	// (a typo or a bad value) must never silently become 0. Returns false with err set.
 	static bool validate_limits(int max_followers, int snapshot_max_concurrent, int snapshot_bwlimit_kbps, string& err);
+	// "host" of a dial label "host:port"
+	static string label_host(const string& label);
 	// address of the peer of an accepted inet connection ("" for any other
 	// kind of connection, which is therefore never external). A connection this
 	// master DIALED is labelled with the dial destination instead (the address
@@ -164,6 +169,11 @@ public:
 	// connection is counted like any other external follower.
 	void note_dial(const string& peer, bool connected);
 	void note_dial_failure(const string& peer);
+	// The standby process at this destination follows another partition than this master's (one process per
+	// partition on one host: every master dials every process). Not a failure: its series is not exported by this
+	// master (it would be a follower that never contacts, and alert as one) until this node becomes master again
+	// or the destination is adopted.
+	void note_dial_unserved(const string& peer);
 	// Losing mastership closes every dial connection
 	void note_dials_closed();
 
@@ -197,7 +207,8 @@ public:
 	// node's cap and the external cap (0 = unlimited)
 	uint64_t snapshot_bwlimit_kbps(const string& peer, uint64_t node_kbps);
 
-	// The records to export: empty unless this node is a master.
+	// The records to export: empty unless this node is a master; a dial destination that does not follow this
+	// master's partition (note_dial_unserved) is left out.
 	vector<record> get_records();
 	// The "external_follower.<peer>.<field>" stats of one record (without the
 	// prefix). A never-contacted peer has ever_contacted 0 and an age counted

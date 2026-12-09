@@ -460,10 +460,13 @@ namespace test_external_follower
 	}
 
 	// {{{ reverse dial (docs/WAL_STANDBY_FOLLOW.md): the master's connection to a registered standby
+	static const char* const kDial = "203.0.113.10:12131";
+	static const char* const kDial2 = "203.0.113.10:12132";
+
 	static external_follower_registry::config dialing()
 	{
 		external_follower_registry::config c = configured();
-		c.dial_hosts.insert(kExt);
+		c.dial_labels.insert(kDial);
 		return c;
 	}
 
@@ -474,26 +477,26 @@ namespace test_external_follower
 		r.configure(dialing(), 1000);
 		r.note_master(true, 1000);
 		string out = rendered(1010);
-		cut_assert_true(has(out, series("dial_connected", kExt) + "0"));
-		cut_assert_true(has(out, series("dial_failures_total", kExt) + "0"));
+		cut_assert_true(has(out, series("dial_connected", kDial) + "0"));
+		cut_assert_true(has(out, series("dial_failures_total", kDial) + "0"));
 		cut_assert_false(out.find(series("dial_connected", kExt2)) != string::npos);	// a pull peer has no dial series
-		r.note_dial(kExt, true);
-		cut_assert_true(has(rendered(1011), series("dial_connected", kExt) + "1"));
-		r.note_dial_failure(kExt);
-		r.note_dial_failure(kExt);
+		r.note_dial(kDial, true);
+		cut_assert_true(has(rendered(1011), series("dial_connected", kDial) + "1"));
+		r.note_dial_failure(kDial);
+		r.note_dial_failure(kDial);
 		out = rendered(1012);
-		cut_assert_true(has(out, series("dial_connected", kExt) + "0"));		// a failed dial is not connected
-		cut_assert_true(has(out, series("dial_failures_total", kExt) + "2"));
-		r.note_dial(kExt, true);
+		cut_assert_true(has(out, series("dial_connected", kDial) + "0"));		// a failed dial is not connected
+		cut_assert_true(has(out, series("dial_failures_total", kDial) + "2"));
+		r.note_dial(kDial, true);
 		r.note_dials_closed();
-		cut_assert_true(has(rendered(1013), series("dial_connected", kExt) + "0"));
+		cut_assert_true(has(rendered(1013), series("dial_connected", kDial) + "0"));
 		// not configured, not recorded
 		r.note_dial(kInCluster, true);
 		r.note_dial_failure(kInCluster);
 		cut_assert_false(rendered(1014).find(kInCluster) != string::npos);
 		// a demotion hides the series like every other
 		r.note_master(false, 1020);
-		cut_assert_false(rendered(1021).find(series("dial_connected", kExt)) != string::npos);
+		cut_assert_false(rendered(1021).find(series("dial_connected", kDial)) != string::npos);
 	}
 
 	// the dial is removed from the configuration: the peer goes on as a pull peer with no dial series
@@ -502,12 +505,13 @@ namespace test_external_follower
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(dialing(), 1000);
 		r.note_master(true, 1000);
-		r.note_dial(kExt, true);
-		cut_assert_true(has(rendered(1001), series("dial_connected", kExt) + "1"));
+		r.note_dial(kDial, true);
+		cut_assert_true(has(rendered(1001), series("dial_connected", kDial) + "1"));
 		r.configure(configured(), 1002);
 		const string out = rendered(1003);
-		cut_assert_false(out.find(series("dial_connected", kExt)) != string::npos);
-		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));
+		cut_assert_false(out.find(series("dial_connected", kDial)) != string::npos);
+		cut_assert_true(has(out, series("ever_contacted", kExt) + "0"));		// the bare address is a pull peer again
+		cut_assert_false(out.find(series("ever_contacted", kDial)) != string::npos);
 	}
 
 	// a connection the master opened is counted under the dial destination (what the registration names),
@@ -517,16 +521,120 @@ namespace test_external_follower
 		external_follower_registry& r = external_follower_registry::instance();
 		r.configure(dialing(), 1000);
 		connection_tcp* t = new connection_tcp("203.0.113.99", 12131);
-		t->set_dial_label(kExt);
+		t->set_dial_label(kDial);
 		shared_connection c(t);
-		cut_assert_equal_string(kExt, external_follower_registry::peer_address(c).c_str());
+		cut_assert_equal_string(kDial, external_follower_registry::peer_address(c).c_str());
 		cut_assert_true(r.is_external(external_follower_registry::peer_address(c)));
-		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kExt, 1000)));
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kDial, 1000)));
 		// the second configured follower is over max-followers (1) while the first is active
 		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_follower_limit), static_cast<int>(r.admit(kExt2, 1001)));
 		// without the label the peer is whatever the socket says (here: nothing, not accepted)
 		shared_connection plain(new connection_tcp("203.0.113.99", 12131));
 		cut_assert_equal_string("", external_follower_registry::peer_address(plain).c_str());	// not an accepted connection: no peer
+	}
+
+	// TWO standby processes on one host (two dial destinations, one address): each has its own record,
+	// series and limit slot -- the master no longer counts them as one follower by the address
+	void test_two_processes_on_one_host_are_two_followers()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		external_follower_registry::config c = dialing();
+		c.dial_labels.insert(kDial2);
+		c.max_followers = 2;
+		r.configure(c, 1000);
+		r.note_master(true, 1000, 0);
+		// the bare address of a dialed host is not a record of its own (it would be a peer that never contacts)
+		string out = rendered(1010);
+		cut_assert_true(has(out, series("ever_contacted", kDial) + "0"));
+		cut_assert_true(has(out, series("ever_contacted", kDial2) + "0"));
+		cut_assert_false(out.find(series("ever_contacted", kExt)) != string::npos);
+		cut_assert_true(has(out, series("ever_contacted", kExt2) + "0"));
+		// both are external, admitted as two followers; a third distinct one is over the limit of 2
+		cut_assert_true(r.is_external(kDial));
+		cut_assert_true(r.is_external(kDial2));
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kDial, 1010)));
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kDial2, 1010)));
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_follower_limit), static_cast<int>(r.admit(kExt2, 1011)));
+		// what one process asks and what is served to it are recorded under its own destination
+		r.note_wal_request(kDial, 100, 150, 1012);
+		r.note_wal_request(kDial2, 7, 9, 1012);
+		r.note_dial(kDial, true);
+		r.note_dial_failure(kDial2);
+		out = rendered(1013);
+		cut_assert_true(has(out, series("cursor_lsn", kDial) + "100"));
+		cut_assert_true(has(out, series("cursor_lsn", kDial2) + "7"));
+		cut_assert_true(has(out, series("lag_lsn", kDial) + "50"));
+		cut_assert_true(has(out, series("lag_lsn", kDial2) + "2"));
+		cut_assert_true(has(out, series("dial_connected", kDial) + "1"));
+		cut_assert_true(has(out, series("dial_connected", kDial2) + "0"));
+		cut_assert_true(has(out, series("dial_failures_total", kDial) + "0"));
+		cut_assert_true(has(out, series("dial_failures_total", kDial2) + "1"));
+		// the snapshot concurrency and the retiring are per destination too
+		r.note_retire_begin(kDial);
+		r.note_retire_end(kDial, "acked", 10, true);
+		r.note_retire_end(kDial2, "deadline", 20, true);
+		const vector<external_follower_registry::retire_record> rets = r.get_retire_records();
+		cppcut_assert_equal(static_cast<size_t>(2), rets.size());
+		for (size_t i = 0; i < rets.size(); i++) {
+			if (rets[i].peer == kDial) {
+				cppcut_assert_equal(static_cast<uint64_t>(1), rets[i].acked);
+				cppcut_assert_equal(static_cast<uint64_t>(0), rets[i].deadline);
+			} else {
+				cut_assert_equal_string(kDial2, rets[i].peer.c_str());
+				cppcut_assert_equal(static_cast<uint64_t>(1), rets[i].deadline);
+			}
+		}
+	}
+
+	// A standby process that follows another partition than this master's (every master dials every process of
+	// the host): its series is not exported by this master -- it would alert as a follower that never contacts --
+	// until the master's term starts again or the destination is adopted. It is not a dial failure either.
+	void test_a_process_of_another_partition_is_not_a_missing_follower()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		external_follower_registry::config c = dialing();
+		c.dial_labels.insert(kDial2);
+		r.configure(c, 1000);
+		r.note_master(true, 1000, 0);
+		cut_assert_true(has(rendered(1010), series("ever_contacted", kDial2) + "0"));		// not known yet: exported
+		r.note_dial_unserved(kDial2);
+		string out = rendered(1011);
+		cut_assert_false(out.find(series("ever_contacted", kDial2)) != string::npos);
+		cut_assert_false(out.find(series("dial_failures_total", kDial2)) != string::npos);
+		cut_assert_true(has(out, series("ever_contacted", kDial) + "0"));					// the process that serves it is
+		cut_assert_true(has(out, series("dial_failures_total", kDial) + "0"));
+		// adopted: exported again
+		r.note_dial(kDial2, true);
+		cut_assert_true(has(rendered(1012), series("dial_connected", kDial2) + "1"));
+		// a new term asks again
+		r.note_dial(kDial2, false);
+		r.note_dial_unserved(kDial2);
+		cut_assert_false(rendered(1013).find(series("ever_contacted", kDial2)) != string::npos);
+		r.note_master(false, 1014);
+		r.note_master(true, 1015, 1);
+		cut_assert_true(has(rendered(1016), series("ever_contacted", kDial2) + "0"));
+		// not a configured destination: nothing is recorded
+		r.note_dial_unserved(kInCluster);
+		cut_assert_false(rendered(1017).find(kInCluster) != string::npos);
+	}
+
+	// one process of the two is over a limit of ONE follower: the other host process is refused, not merged into it
+	void test_the_follower_limit_counts_destinations_not_addresses()
+	{
+		external_follower_registry& r = external_follower_registry::instance();
+		external_follower_registry::config c = dialing();
+		c.dial_labels.insert(kDial2);
+		c.max_followers = 1;
+		r.configure(c, 1000);
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kDial, 1000)));
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_follower_limit), static_cast<int>(r.admit(kDial2, 1001)));
+		cppcut_assert_equal(static_cast<int>(external_follower_registry::admit_ok), static_cast<int>(r.admit(kDial, 1002)));
+	}
+
+	void test_label_host()
+	{
+		cut_assert_equal_string("10.0.0.5", external_follower_registry::label_host("10.0.0.5:12131").c_str());
+		cut_assert_equal_string("10.0.0.5", external_follower_registry::label_host("10.0.0.5").c_str());
 	}
 
 	// the dialer is told every time this node becomes or stops being a master, with its partition

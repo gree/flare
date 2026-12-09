@@ -3202,7 +3202,7 @@ private def deadMasterRefill (st : FlareClusterState) (replies : List (String ×
   let blocked := judged.filterMap fun (k, c, _) => if c.promotable then none else some k
   let released := judged.filterMap fun (k, _, r) => if r then some k else none
   let after := K8sReconciler.promoteMasterlessPartitions st activationCrd live [] dataBearing excl true [] knownEmpty blocked
-    [] ranked released
+    [] ranked (releasedKeys := released)
   let rs : K8sReconciler.FlareReconcileState :=
     { followUnfitKeys := excl, followHoldEnabled := true, deadMasterReleasedKeys := released,
       livePodKeys := live, dataBearingKeys := dataBearing, knownEmptyKeys := knownEmpty }

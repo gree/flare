@@ -195,6 +195,10 @@ initialize nodeMoveAnnouncedRef : IO.Ref (List String) ← IO.mkRef []
     FlareDeadMasterPromotion is emitted for one of them only once the persisted
     node map has it as its partition's master (review of 8b1323c6, P2). -/
 initialize deadMasterPendingRef : IO.Ref (List (String × Int)) ← IO.mkRef []
+/-- (master key, the UID of its pod last seen Ready while it was the map's
+    Active master): a pod of that name with another UID that is not Ready is a
+    replaced master, dead at once. -/
+initialize masterServedUidRef : IO.Ref (List (String × String)) ← IO.mkRef []
 
 /-- when the layout check last ran (mono ms; 0 = never) and the last result's
     text (an Event is sent when it changes) -/
@@ -2198,14 +2202,24 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       -- (unreadyDeadCycles) kept the partition without a writable master for
       -- ~70 s (E2E D3, 5a3f41b8). A recreated pod that is Ready registers and is
       -- handled as before; a Terminating pod is the handover's.
-      let lastMasters := (← probeMastersRef.get).last
-      let replacedMasters := (← stateRef.get).nodeMap.filterMap fun (k, n) =>
+      -- the UID is the last one seen Ready as that master (a pass that saw no
+      -- pod, or the new one NotReady, does not overwrite it: the master track
+      -- records "" for a missing pod, so it lost the old UID — 078d8b8e D3)
+      let servedUids ← masterServedUidRef.get
+      let mapNow ← stateRef.get
+      let replacedMasters := mapNow.nodeMap.filterMap fun (k, n) =>
         if n.role == FlareRole.Master && n.state == FlareState.Active then
-          match lastMasters.find? (fun (_, (k', _, _)) => k' == k), pods.find? (fun p => Bridge.PodInfo.toNodeKey p == k) with
-          | some (_, (_, _, u0)), some p =>
-            if !u0.isEmpty && u0 != p.uid && !p.ready && !p.terminating then some k else none
+          match servedUids.lookup k, pods.find? (fun p => Bridge.PodInfo.toNodeKey p == k) with
+          | some u0, some p =>
+            if u0 != p.uid && !p.ready && !p.terminating then some k else none
           | _, _ => none
         else none
+      masterServedUidRef.set (mapNow.nodeMap.filterMap fun (k, n) =>
+        if n.role == FlareRole.Master && n.state == FlareState.Active then
+          match pods.find? (fun p => Bridge.PodInfo.toNodeKey p == k && p.ready && !p.uid.isEmpty) with
+          | some p => some (k, p.uid)
+          | none => servedUids.lookup k |>.map (k, ·)
+        else none)
       for k in replacedMasters do
         IO.eprintln s!"[flare-operator] CRITICAL: master {k}'s pod was replaced (another UID, not Ready): its process is gone -> treating it as dead now; failover/refill will act on it"
       let unhealthy0 := (newUnready.filter (fun kv => kv.2 ≥ unreadyDeadCycles)).map Prod.fst

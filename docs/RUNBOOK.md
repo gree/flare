@@ -826,6 +826,12 @@ node map that seats the slave is persisted and naming that slave only (the
 `(pending)` line lists candidates, which may not all be seated). The existing alert
 on `PROMOTION NOT LOSS-FREE` fires.
 
+A master whose pod was replaced (another UID under the same name) and is not
+Ready is treated as dead at once (log `CRITICAL: master <key>'s pod was
+replaced`), without the NotReady streak (`FLARE_UNREADY_DEAD_CYCLES`): the
+failover or the refill promotes a slave within a few passes. With a PVC this
+does not wait for the old master's volume to come back.
+
 A master pod that is deleted without the node guard (`kubectl delete pod
 --force --grace-period=0`, a node failure) can come back under the same name
 before any pass sees it gone. The pod is new and, on tmpfs, empty. The

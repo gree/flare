@@ -42,6 +42,7 @@ import FlareOperator.StateMachine.PromotionEvidence
 import FlareOperatorTests.UnitTestsHandover
 import FlareOperatorTests.UnitTestsRolling
 import FlareOperatorTests.UnitTestsNodeGuard
+import FlareOperatorTests.UnitTestsPlacement
 import FlareOperatorTests.UnitTestsFailover
 import FlareOperatorTests.UnitTestsNodeMove
 import FlareOperatorTests.UnitTestsNodeMoveVolume
@@ -3782,6 +3783,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsRolling.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNodeGuard.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsPlacement.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsFailover.results do
     check ctx name ok

@@ -1,0 +1,22 @@
+# Multi-node kind with FIVE data workers, for the external standby's cordon move
+# (wal-standby-dial-cordon-p2): two partitions x two copies, one pod per worker,
+# and a fifth worker free for the pod recreated off the cordoned one.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+  - role: worker
+    labels:
+      flare-e2e/data: "true"

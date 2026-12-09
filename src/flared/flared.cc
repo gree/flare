@@ -27,6 +27,7 @@
  *	$Id$
  */
 #include <cstring>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "signal_interrupt.h"
@@ -41,7 +42,7 @@
 #include "handler_request.h"
 #include "op_repl_snapshot_push.h"
 #include "external_follower.h"
-#include "external_follower.h"
+#include "external_follower_dial.h"
 #ifdef ENABLE_MYSQL_REPLICATION
 # include "handler_mysql_replication.h"
 #endif
@@ -138,7 +139,33 @@ static void apply_external_follower_options() {
 	c.wal_max_response_bytes = ini_option_object().get_external_follower_wal_max_bytes();
 	c.snapshot_max_concurrent = static_cast<unsigned>(mc);
 	c.snapshot_bwlimit_kbps = bw;
+	c.dial_hosts.clear();
+	external_follower_dialer::settings ds;
+	string derr;
+	if (wal_standby::dial::parse_targets(ini_option_object().get_external_follower_dial(), ds.targets, derr)) {
+		for (size_t i = 0; i < ds.targets.size(); i++) {
+			c.dial_hosts.insert(ds.targets[i].host);
+		}
+		ds.interval_ms = ini_option_object().get_external_follower_dial_interval_ms();
+		ds.cluster_id = ini_option_object().get_external_follower_cluster_id();
+		ds.retire.drain_ms = ini_option_object().get_external_follower_retire_drain_ms();
+		ds.retire.pin_bytes = ini_option_object().get_external_follower_retire_pin_bytes();
+		ds.retire.max_lsn = ini_option_object().get_external_follower_retire_max_lsn();
+	} else {
+		// never reached through ini_option (it validates); no dial rather than a wrong one
+		log_err("%s: no reverse dial", derr.c_str());
+		ds.targets.clear();
+		c.dial_hosts.clear();
+	}
 	external_follower_registry::instance().configure(c);
+	// the dial follows this node's mastership (told by every node map change)
+	static bool listener_set = false;
+	if (!listener_set) {
+		external_follower_registry::instance().set_master_listener(
+			boost::bind(&external_follower_dialer::note_master, &external_follower_dialer::instance(), _1, _2));
+		listener_set = true;
+	}
+	external_follower_dialer::instance().configure(ds);
 }
 // }}}
 
@@ -738,6 +765,8 @@ int flared::reload() {
  */
 int flared::shutdown() {
 	log_notice("shutting down active, and pool threads...", 0);
+	// no reverse-dial connection (or snapshot sent on one) outlives the node's request threads
+	external_follower_dialer::instance().stop_all();
 	// A request being executed (on a proxy, a client write being forwarded
 	// to its master) is finished and answered before its thread is
 	// interrupted: threads close their client connection after the current
@@ -1101,6 +1130,35 @@ int main(int argc, char **argv) {
 			return gree::flare::wal_standby::main_restore(argv[i + 1], argv[i + 2], only);
 #else
 			fprintf(stderr, "flared built without RocksDB; --wal-standby-restore unavailable\n");
+			return 2;
+#endif
+		}
+		// RESET (docs/WAL_STANDBY_FOLLOW.md, "HOLD_COPY"): the user's explicit initialization of one partition's copy.
+		//   flared --wal-standby-reset CONFIG_FILE PARTITION REASON [--force]
+		//     Exit 0 requested, 2 usage, 3 not held (without --force), 4 could not write the request.
+		if (strcmp(argv[i], "--wal-standby-reset") == 0) {
+#ifdef HAVE_LIBROCKSDB
+			const char* reset_usage = "usage: flared --wal-standby-reset CONFIG_FILE PARTITION REASON [--force]\n";
+			bool force = false;
+			std::vector<const char*> args;
+			for (int j = i + 1; j < argc; j++) {
+				if (strcmp(argv[j], "--force") == 0) {
+					force = true;
+				} else {
+					args.push_back(argv[j]);
+				}
+			}
+			char* e = NULL;
+			long v = args.size() == 3 ? strtol(args[1], &e, 10) : -1;
+			if (args.size() != 3 || *args[1] == '\0' || *e != '\0' || v < 0 || v > 1000000) {
+				fprintf(stderr, "%s", reset_usage);
+				return 2;
+			}
+			signal(SIGPIPE, SIG_IGN);
+			gree::flare::singleton<gree::flare::logger>::instance().open("flared-standby-reset", "daemon", true);
+			return gree::flare::wal_standby::main_reset(args[0], static_cast<int>(v), args[2], force);
+#else
+			fprintf(stderr, "flared built without RocksDB; --wal-standby-reset unavailable\n");
 			return 2;
 #endif
 		}

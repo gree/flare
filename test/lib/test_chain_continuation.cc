@@ -46,6 +46,8 @@ namespace test_chain_continuation {
 		ev.old_last_lsn = 1000;
 		ev.successor_caught_up = true;
 		ev.partition_ok = true;
+		ev.hid = "p0-attempt1";
+		ev.cluster_ok = true;
 		return ev;
 	}
 
@@ -166,6 +168,20 @@ namespace test_chain_continuation {
 		chain_master_view m = successor();
 		m.epoch = "E3";
 		expect(chain_reseed, reason_binding_mismatch, decide_chain(follower(), m, evidence(), next(501)));
+	}
+
+	// STANDBY-RESEED-POLICY (4): a receipt that lacks a binding is never continued (the IO layer then holds the copy)
+	void test_receipt_must_name_cluster_attempt_and_s() {
+		chain_evidence ev = evidence();
+		ev.cluster_ok = false;
+		expect(chain_reseed, reason_receipt_incomplete, decide_chain(follower(), successor(), ev, next(501)));
+		ev = evidence();
+		ev.hid = "";
+		expect(chain_reseed, reason_receipt_incomplete, decide_chain(follower(), successor(), ev, next(501)));
+		ev = evidence();
+		ev.seq = 0;
+		expect(chain_reseed, reason_receipt_incomplete, decide_chain(follower(), successor(), ev, next(501)));
+		expect(chain_continue_successor, reason_continued, decide_chain(follower(), successor(), evidence(), next(501)));
 	}
 
 	void test_old_last_lsn_must_be_known_and_equal() {

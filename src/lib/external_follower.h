@@ -42,6 +42,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/function.hpp>
+
 #include "connection.h"
 
 using namespace std;
@@ -51,6 +53,8 @@ namespace flare {
 
 class external_follower_registry {
 public:
+	typedef boost::function<void (bool, int)> master_listener;
+
 	struct config {
 		set<string>	peers;						// addresses (no port) of the allowed external followers
 		unsigned	max_followers;				// distinct external followers active at once (per node = per partition master)
@@ -58,6 +62,7 @@ public:
 		uint64_t	wal_max_response_bytes;		// per repl_sync_wal response; 0 = no cap
 		unsigned	snapshot_max_concurrent;	// concurrent repl_snapshot serves to external followers; 0 = no extra cap
 		int			snapshot_bwlimit_kbps;		// extra cap on top of rocksdb-snapshot-bwlimit; 0 = none
+		set<string>	dial_hosts;					// peers this master dials (external-follower-dial); each is also in `peers`
 		config(): max_followers(1), wal_max_batches(0), wal_max_response_bytes(0),
 			snapshot_max_concurrent(0), snapshot_bwlimit_kbps(0) {}
 	};
@@ -78,9 +83,29 @@ public:
 		uint64_t	snapshot_seconds;	// total serving time
 		uint64_t	snapshot_last_seconds;
 		unsigned	snapshots_active;
+		bool		dial;				// this master dials this peer (reverse dial): the dial_* stats are exported
+		unsigned	dial_connected;		// 1 while the dial connection is adopted by the standby
+		uint64_t	dial_failures;		// dials that did not reach an adopted session
 		record(): cursor_lsn(0), source_lsn(0), last_contact(0), term_started_at(0), lsn_purged(0), wal_requests(0), wal_refused(0),
 			snapshot_count(0), snapshot_failed(0), snapshot_refused(0), snapshot_bytes(0), snapshot_seconds(0),
-			snapshot_last_seconds(0), snapshots_active(0) {}
+			snapshot_last_seconds(0), snapshots_active(0), dial(false), dial_connected(0), dial_failures(0) {}
+	};
+
+	// Tail drain of a demoted master toward a dialed standby (standby_retire_policy.h). Kept whether or not
+	// this node is a master now: the old master is exactly the node that is not, and its limit hits are what an
+	// alert must see. Counted per dial destination.
+	struct retire_record {
+		string		peer;
+		unsigned	retiring;				// 1 while a retiring is in progress
+		uint64_t	started;				// retirings begun (the pin taken)
+		uint64_t	acked;					// ended by the standby's ack of S
+		uint64_t	deadline;				// ended by the time limit
+		uint64_t	pin_bytes;				// ended by the pinned-WAL limit
+		uint64_t	lsn_gap;				// not begun / ended: the standby was too far from S
+		uint64_t	conn_error;				// the connection broke or a send did not finish
+		uint64_t	other;					// shutdown, superseded, another partition, no position
+		uint64_t	last_ms;				// duration of the last retiring
+		retire_record(): retiring(0), started(0), acked(0), deadline(0), pin_bytes(0), lsn_gap(0), conn_error(0), other(0), last_ms(0) {}
 	};
 
 	// A follower that has not made contact for this long no longer holds a
@@ -92,6 +117,9 @@ private:
 	config				_config;
 	map<string, record>	_records;
 	bool				_master;		// this node is currently a partition master
+	master_listener		_listener;
+	uint64_t			_map_version;
+	map<string, retire_record>	_retires;
 
 public:
 	external_follower_registry();
@@ -109,7 +137,9 @@ public:
 	// (a typo or a bad value) must never silently become 0. Returns false with err set.
 	static bool validate_limits(int max_followers, int snapshot_max_concurrent, int snapshot_bwlimit_kbps, string& err);
 	// address of the peer of an accepted inet connection ("" for any other
-	// kind of connection, which is therefore never external)
+	// kind of connection, which is therefore never external). A connection this
+	// master DIALED is labelled with the dial destination instead (the address
+	// a NAT may rewrite is not what the registration names).
 	static string peer_address(const shared_connection& c);
 
 	// Whether this node is currently a partition master. Only a master exports
@@ -117,10 +147,33 @@ public:
 	// untouched clock of every record at `now` (term_started_at = now,
 	// last_contact = 0, counters kept); ever_contacted and last_contact_age
 	// therefore mean "in this master term". Losing mastership hides the series.
-	void note_master(bool master, time_t now = time(NULL));
+	// `partition` is the partition this node is master of (-1 when it is not).
+	void note_master(bool master, time_t now = time(NULL), int partition = -1, uint64_t map_version = 0);
+	// the version of the node map of the last note_master (0 = not told): read by the master listener it calls
+	uint64_t last_map_version();
+	// Told after every note_master (outside the registry's lock, never blocking): flared's reverse
+	// dial starts and stops its connections with it.
+	void set_master_listener(master_listener l);
 	bool is_master();
 	// a snapshot serve is in flight for any peer
 	bool snapshot_active();
+
+	// Reverse dial (external-follower-dial): this master's connection to the
+	// peer `peer` (the dial host as configured) is adopted / gone, or a dial
+	// attempt failed. No-ops for a peer that is not configured. A dial
+	// connection is counted like any other external follower.
+	void note_dial(const string& peer, bool connected);
+	void note_dial_failure(const string& peer);
+	// Losing mastership closes every dial connection
+	void note_dials_closed();
+
+	// Tail drain (see retire_record): `reason` is retire_reason_name(). begin = the pin was taken; end = it was
+	// released (an end without a begin counts too: the lsn limit refuses a tail before any pin).
+	void note_retire_begin(const string& peer);
+	void note_retire_end(const string& peer, const string& reason, uint64_t duration_ms, bool had_begun);
+	vector<retire_record> get_retire_records();
+	// "<field>" -> value for one record (op_stats prefixes "external_follower_retire.<peer>.")
+	static vector<pair<string, uint64_t> > retire_stats(const retire_record& r);
 
 	bool configured();
 	bool is_external(const string& peer);

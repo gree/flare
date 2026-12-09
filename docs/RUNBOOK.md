@@ -1167,6 +1167,101 @@ An invalid address is refused by the CRD schema; a spec that bypassed it is
 ignored by the operator (no line is written). Optional caps: `walMaxBatches`,
 `walMaxBytes`, `snapshotMaxConcurrent`.
 
+### Register a WAL standby that the cluster dials (reverse dial) {#register-standby-dial}
+
+For a standby outside the cluster that cannot resolve the cluster's pod names
+(docs/WAL_STANDBY_FOLLOW.md §7.2): the partition master connects OUT to it and
+the standby pulls over that connection.
+
+1. Standby: `mode = dial`, `listen = 0.0.0.0:PORT`, `cluster_id = <UID of the
+   FlareCluster>` (`kubectl get flarecluster NAME -o jsonpath='{.metadata.uid}'`),
+   `allow_from = <CIDR of the nodes the masters dial from>`; no `discovery`.
+   Start it before registering it (a master that cannot connect backs off up to 60 s).
+2. CR: add the standby's address to `peers` AND to `dial`:
+   `kubectl -n NS patch flarecluster NAME --type merge -p '{"spec":{"externalFollower":{"peers":["10.0.0.5"],"dial":[{"host":"10.0.0.5","port":12131}]}}}'`
+   (a `dial` host that is not in `peers` is refused). No pod restarts.
+3. Check: the master's `:9150/metrics` has
+   `flare_node_external_follower_dial_connected{follower="10.0.0.5"} 1`, and
+   `STANDBY_STATUS` of the standby shows `mode=dial connected_from=...`. A rising
+   `..._dial_failures_total` means the master cannot reach the standby (route,
+   `allow_from`, `cluster_id`, the standby is down).
+4. To stop: `dial: []` (the connection closes at once; the pods are not touched).
+
+### A WAL standby is held (HOLD_COPY): `FlareStandbyHoldCopy` (critical) {#standby-hold}
+
+The external standby (docs/WAL_STANDBY_FOLLOW.md §4) is the last copy of the
+data, so it never replaces its copy by itself. Except for its very first
+snapshot, anything it cannot prove (an unplanned failover, a master rebuilt
+empty under the same FlareCluster, an incomplete handover receipt, an
+interrupted seed, `lsn_purged`) makes it HOLD: the copy is kept untouched,
+nothing is applied, and **new writes are not reaching the standby** until you
+decide. The RPO is growing (`flare_standby_rpo_estimate_seconds`).
+
+1. **Read why.** On the standby host: `STANDBY_STATUS` of the partition
+   (`phase=hold hold_reason=… hold_kind=… hold_since_unix=…`) or
+   `cat DATA_DIR/STANDBY_HOLD` (reason, the epoch / master_id / cursor of the copy
+   that was held, the source). The log has a `HOLD_COPY (...)` line.
+2. **Decide: is the held copy worth more than the master's?**
+   - `unplanned_failover` after a master crash or restart: the master is the
+     authority again; the only thing the held copy may have that the new master
+     lacks is a write the old master acknowledged and the new one never got. If
+     that matters, dump the held copy first (stop the follower:
+     `flared --dump-checkpoint DATA_DIR/flare.rocksdb`, or copy DATA_DIR away) and
+     compare with the master's `dump`; then reset.
+   - The master was rebuilt EMPTY or restored from an old backup under the same
+     FlareCluster (the same UID, so `cluster_id` still matches): **do not reset.**
+     The held copy may be the only good one. Rebuild the cluster from it
+     ([standby-restore](#standby-restore)) or restore the master first.
+   - `receipt_mismatch`, `cursor_unservable`, `wire_fault`, `local_record`: the
+     standby could not prove its copy; the master is normally right. Check why
+     (the reason says which binding or record is missing) before resetting.
+3. **Initialize (re-seed) the partition**, only when 2. says the master's copy
+   should replace the standby's. One partition at a time:
+   ```
+   flared --wal-standby-reset /etc/flare-standby/standby.conf PARTITION "why: <one line, e.g. the ticket>"
+   ```
+   The reason is required and is recorded (`STANDBY_RESET_LOG`). The follower may
+   keep running: it takes a new snapshot of the master, replaces the copy and, when
+   the new copy is proven, removes `STANDBY_HOLD` and the request.
+   `STANDBY_STATUS` shows `reset_pending=1` until then, then `reset_count` rises and
+   the alert resolves by itself. If the process is stopped, the request waits in
+   `DATA_DIR/STANDBY_RESET_REQUEST` and is acted on at the next start. A partition
+   that is not held needs `--force` (it replaces a copy that is being followed).
+4. Verify: `STANDBY_STATUS` `phase=following`, `hold=0`, `lag_lsn` shrinking, and
+   `snapshots`/`seed_count` up by one.
+
+A first seed that was interrupted (the standby was restarted while its first
+snapshot was running) also holds, with the reason `interrupted_snapshot` and an
+empty or partial copy: nothing is lost by resetting it. A directory that is
+meant to start from nothing (a new standby host) has to be empty INCLUDING
+`STANDBY_LATCH`: with no latch and an empty copy the first seed is automatic.
+
+**Planned switches are not supposed to hold the standby.** A demoted master
+keeps its connection to the standby and hands over the rest of its WAL (the
+tail drain, docs/WAL_STANDBY_FOLLOW.md §7.2), so a node replacement, a pod
+roll or a cordon move continues the chain (`continued_count` +1, `retire_drained`
++1 in `STANDBY_STATUS`, `hold=0`). When the tail is not handed over the master
+exports `flare_node_external_follower_retire_limit_exceeded_total` (alert
+`FlareExternalFollowerRetireLimit`, critical) and the standby holds with the
+reason of the receipt (`behind_old_last` and the like): read the old master's
+log (`retiring ended without the standby's ack (<reason>)`: `deadline` the
+standby read too slowly or not at all, `pin_bytes` the WAL kept grew past
+`external-follower-retire-pin-bytes`, `lsn_gap` the standby was farther than
+`external-follower-retire-max-lsn` from the master, `conn_error` the standby or
+the route died, `other` the pod was deleted or the process stopped first) and
+fix that (the standby host, the route, `allow_from`) before the next switch.
+Then decide as above. The switch itself is never delayed by the standby: the
+retiring ends by itself within `external-follower-retire-drain-ms` (30 s) and the
+pod's preStop does not wait for it. The standby keeps a new master's hello
+waiting for the tail for at most `retire_drain_timeout_ms` (30 s); a slow standby
+therefore delays only its own continuation.
+
+Other standby alerts (examples in docs/WAL_STANDBY_FOLLOW.md §8.2):
+`FlareStandbySourceGone` / `FlareStandbyRpoBudgetExceeded` (no contact or no
+progress for longer than the RPO budget: the master is unreachable, the route or
+`allow_from`/`cluster_id` changed, or the follower is down: nothing is held, it
+retries), `FlareStandbyLagging` (warning: slower than the writes).
+
 ### FlareBackupStale (warning) {#backup-stale}
 
 The chart's alert `FlareBackupStale` fires when

@@ -118,6 +118,13 @@ protected:
 	string		_server_line_master_id;	// from the EPOCH line
 	string		_wire_fault;			// why the reply was refused (strict)
 	int _fail_wire(const char* fault);
+	// TAIL DRAIN (reverse dial, standby_retire_policy.h). Server side: a demoted master that is
+	// retiring serves the standby up to _retire_s (its last sequence when it stopped taking writes,
+	// 0 = not retiring), never a batch beyond it, and says TAIL_END once everything up to it is in
+	// the reply. Client side: the S the source named in TAIL_END (0 = none).
+	uint64_t	_retire_s;
+	bool		_tail_end_sent;
+	uint64_t	_tail_end_s;
 #ifdef HAVE_LIBROCKSDB
 	// Follow mode: batches that passed their CRC and wait to be applied as
 	// one group (see _parse_text_client_parameters).
@@ -136,6 +143,13 @@ public:
 		this->_expect_source_master_id = master_id;
 	}
 	const string& get_wire_fault() const { return this->_wire_fault; }
+	// server side: only the dial worker of a RETIRING master sets this (an in-cluster follower never sees TAIL_END)
+	void set_retire_tail(uint64_t s) { this->_retire_s = s; }
+	bool get_tail_end_sent() const { return this->_tail_end_sent; }
+	// client side: the S of a TAIL_END line of the last reply (0 = none)
+	uint64_t get_tail_end() const { return this->_tail_end_s; }
+	// server side: the position the follower asked from
+	uint64_t get_request_lsn() const { return this->_lsn; }
 	const string& get_server_incarnation() const { return this->_server_incarnation; }
 	const string& get_server_line_master_id() const { return this->_server_line_master_id; }
 #ifdef HAVE_LIBROCKSDB

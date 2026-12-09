@@ -6,6 +6,7 @@
 import Lean.Data.Json
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
+import FlareOperator.StateMachine.HistoryContinuation
 import FlareOperator.StateMachine.K8sReconciler
 import FlareOperator.StateMachine.PromotionEvidence
 
@@ -384,9 +385,23 @@ def results : List (String × Bool) := Id.run do
               dOff.phase == .promoting && aOff == .send && dOn.phase == .preparing && aOn == .prepare && dOn.drainProven)]
   let prep := afterPrepare dOn 1300 "p0-a1-1100" 500 "9:e" "M" [("r1:12121", "u2|b2|c2"), ("r2:12121", "u3|b3|c3")]
   let none0 := afterPrepare dOn 1300 "p0-a1-1100" 500 "9:e" "M" []
-  r := r ++ [("continuation: after the prepare, committingReplicas with the prepared list; none prepared = promote as before (no hid)",
+  let noSucc := afterPrepare dOn 1300 "" 0 "" "" []
+  r := r ++ [("continuation: after the prepare, committingReplicas with the prepared list; no replica besides the successor (2 copies) = still committingReplicas with the hid kept; the successor not prepared (no hid) = promote as before",
               prep.phase == .committingReplicas && prep.prepared.length == 2 && prep.contSeq == some 500
-                && none0.phase == .promoting && none0.hid.isEmpty)]
+                && none0.phase == .committingReplicas && none0.prepared.isEmpty && none0.hid == "p0-a1-1100"
+                && none0.toEpoch == "9:e" && none0.contMasterId == "M" && none0.contSeq == some 500
+                && noSucc.phase == .promoting && noSucc.hid.isEmpty)]
+  -- 2 copies: the successor alone continues (V2 for it, then promoting with the hid, then done)
+  let (z1, za1) := step ccfg none0 (okObs 1400)
+  let zSent := recordSent none0 9
+  let (z2, za2) := step ccfg zSent (okObs 1500)
+  let zFull := recordSent z2 9
+  let (z3, za3) := step ccfg zFull { okObs 1600 with entryVersions := [("s:12121", some 9)], successorOwnRole := some "master", successorAlive := true, successorEpoch := some "9:e" }
+  r := r ++ [("continuation (2 copies): no prepared replica still commits V2 (sendTargeted), then promotes with the hid kept, arms the successor and is done; WAL pin release is due at once (no continued replica to wait for)",
+              z1.phase == .committingReplicas && za1 == .sendTargeted
+                && z2.phase == .promoting && za2 == .send && z2.hid == "p0-a1-1100" && !z2.fullSent
+                && zFull.fullSent && z3.phase == .done && za3 == .finish
+                && FlareOperator.HistoryContinuation.releaseReady 500 [] [])]
   let (c1, ca1) := step ccfg prep (okObs 1400)
   r := r ++ [("continuation: committingReplicas sends V2 to the prepared replicas only first (sendTargeted)",
               c1.phase == .committingReplicas && ca1 == .sendTargeted)]
@@ -499,7 +514,7 @@ def results : List (String × Bool) := Id.run do
               dEnt.prepared == [("r1:12121", "u2|b2|c2")] && dropped == [("r2:12121", false)]
                 && dSame.prepared.length == 1 && droppedSame == [("r2:12121", true)]
                 && dAll.phase == .promoting && dAll.prepared.isEmpty && dAll.hid == "p0-a1-1100" && !dAll.fullSent
-                && dAllV1.phase == .promoting && dAllV1.hid.isEmpty
+                && dAllV1.phase == .committingReplicas && dAllV1.prepared.isEmpty && dAllV1.hid == "p0-a1-1100"
                 && (HandoverDrive.dropChanged ent [("r1:12121", some "u2|b2|c2"), ("r2:12121", some "u3|b3|c3")]).2.isEmpty)]
   r := r ++ [("drive: flared command lines, the promote_prepare reply, safe arguments and the pending's wall deadline",
               HandoverDrive.promotePrepareCmd "h" 0 "s:12121" 77 == "history promote_prepare h 0 s:12121 77"

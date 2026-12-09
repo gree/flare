@@ -141,6 +141,24 @@ const stat_mapping external_follower_fields[] = {
 	{ "snapshot_bytes",        "flare_node_external_follower_snapshot_bytes_total",   "counter" },
 	{ "snapshot_seconds",      "flare_node_external_follower_snapshot_seconds_total", "counter" },
 	{ "snapshot_last_seconds", "flare_node_external_follower_snapshot_last_seconds",  "gauge"   },
+	// reverse dial: exported only for a peer this master dials
+	{ "dial_connected",        "flare_node_external_follower_dial_connected",         "gauge"   },
+	{ "dial_failures",         "flare_node_external_follower_dial_failures_total",    "counter" },
+};
+
+// the tail drain of a demoted master ("external_follower_retire.<peer>.<field>"); labelled by the dial destination only
+// (the old master is no longer a master of its partition)
+const stat_mapping external_follower_retire_fields[] = {
+	{ "retiring",              "flare_node_external_follower_retiring",               "gauge"   },
+	{ "started",               "flare_node_external_follower_retire_started_total",   "counter" },
+	{ "acked",                 "flare_node_external_follower_retire_acked_total",     "counter" },
+	{ "deadline",              "flare_node_external_follower_retire_deadline_total",  "counter" },
+	{ "pin_bytes",             "flare_node_external_follower_retire_pin_bytes_total", "counter" },
+	{ "lsn_gap",               "flare_node_external_follower_retire_lsn_gap_total",   "counter" },
+	{ "conn_error",            "flare_node_external_follower_retire_conn_error_total", "counter" },
+	{ "other",                 "flare_node_external_follower_retire_other_total",     "counter" },
+	{ "limit_exceeded",        "flare_node_external_follower_retire_limit_exceeded_total", "counter" },
+	{ "last_ms",               "flare_node_external_follower_retire_last_ms",         "gauge"   },
 };
 
 void append_header(string& out, const string& name, const char* prom_type) {
@@ -365,6 +383,27 @@ string metrics_formatter::format(const stats_list& stats) {
 				}
 				_append_sample(out, m.metric_name,
 						plabel + ",follower=\"" + label_escape(k.substr(plen, dot - plen)) + "\"", it->second);
+			}
+		}
+		static const char rprefix[] = "external_follower_retire.";
+		const size_t rlen = sizeof(rprefix) - 1;
+		for (size_t f = 0; f < sizeof(external_follower_retire_fields) / sizeof(external_follower_retire_fields[0]); f++) {
+			const stat_mapping& m = external_follower_retire_fields[f];
+			bool header = false;
+			for (stats_list::const_iterator it = stats.begin(); it != stats.end(); it++) {
+				const string& k = it->first;
+				if (k.compare(0, rlen, rprefix) != 0 || !is_numeric(it->second)) {
+					continue;
+				}
+				const string::size_type dot = k.rfind('.');
+				if (dot == string::npos || dot < rlen || k.compare(dot + 1, string::npos, m.stat_key) != 0) {
+					continue;
+				}
+				if (!header) {
+					append_header(out, m.metric_name, m.prom_type);
+					header = true;
+				}
+				_append_sample(out, m.metric_name, "follower=\"" + label_escape(k.substr(rlen, dot - rlen)) + "\"", it->second);
 			}
 		}
 	}

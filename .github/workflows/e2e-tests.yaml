@@ -131,7 +131,11 @@ jobs:
             {"group":"node-ops-apiserver-outage","suites":"node-ops-apiserver-outage"},
             {"group":"stats-cost","suites":"stats-cost"},
             {"group":"wal-archive","suites":"wal-archive"},
-            {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-restore"},
+            {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-dial,wal-standby-restore"},
+            {"group":"wal-follow-dial-roll","suites":"wal-standby-dial-roll-p1,wal-standby-dial-roll-p2"},
+            {"group":"wal-follow-hold","suites":"wal-standby-hold"},
+            {"group":"wal-follow-retire","suites":"wal-standby-retire"},
+            {"group":"node-ops-standby-dial-cordon","suites":"wal-standby-dial-cordon-p2"},
             {"group":"continuous-replication","suites":"copy-retention-measure,continuous-replication,continuous-replication-scale,continuous-replication-sustained,continuous-replication-outage,continuous-replication-outage-tmpfs,visibility-bench"}
           ]'
           all=$(echo "$default" | jq -r '[.[].suites] | join(",")')
@@ -566,10 +570,15 @@ jobs:
           # suites that live in a node-ops group but are not named node-ops-*
           # (one flared pod per worker): alone on one node their pods never schedule
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',history-continuation-handover-load,'; then multi=1; fi
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then multi=1; fi
           # the continuation cordon move needs a fourth data worker
           kindcfg=.github/kind/multinode.yaml
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then
             kindcfg=.github/kind/multinode4.yaml
+          fi
+          # the standby cordon move: 2 partitions x 2 copies, one pod per worker, and a fifth worker free
+          if [ "$SUITE_GROUP" = node-ops-standby-dial-cordon ] || echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then
+            kindcfg=.github/kind/multinode5.yaml
           fi
           if [ "$multi" = 1 ]; then
             kind create cluster --name flare-e2e --config "$kindcfg" --wait 240s

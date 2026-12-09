@@ -281,6 +281,18 @@ theorem deprioritizeStandbySlaves_avoid {ex : List String} (sk : List String) {s
     simp only [List.mem_append, List.mem_filter] at hj
     rcases hj with ⟨hj, _⟩ | ⟨hj, _⟩ <;> exact h idx p hp j hj
 
+theorem shapeSlavesBySpread_avoid {ex : List String} (nodes : List (String × String))
+    {s : FlareClusterState} (h : SlavesAvoid ex s) :
+    SlavesAvoid ex (Placement.shapeSlavesBySpread s nodes) := by
+  unfold Placement.shapeSlavesBySpread
+  split
+  · exact h
+  · intro i part hmem j hj
+    simp only [List.mem_map] at hmem
+    obtain ⟨⟨idx, p⟩, hp, heq⟩ := hmem
+    obtain ⟨_, rfl⟩ := Prod.mk.inj heq
+    exact h idx p hp j (Placement.spreadSlaves_mem _ _ _ _ _ hj)
+
 theorem deprioritizeStandbySlaves_noNew (ex sk : List String) (s : FlareClusterState) :
     NoNewMaster ex s (deprioritizeStandbySlaves sk s) :=
   NoNewMaster.of_nodeMap_eq (by rw [deprioritizeStandbySlaves_nodeMap])
@@ -295,7 +307,8 @@ theorem failoverCandidates_avoid (g : SuccessorGates) (st : FlareClusterState) :
 theorem failoverCandidates_nodeMap (g : SuccessorGates) (st : FlareClusterState) :
     (failoverCandidates g st).nodeMap = st.nodeMap := by
   unfold failoverCandidates
-  rw [deprioritizeStandbySlaves_nodeMap, shapePromotionCandidates_nodeMap]
+  rw [deprioritizeStandbySlaves_nodeMap, shapePromotionCandidates_nodeMap,
+    Placement.shapeSlavesBySpread_nodeMap]
   rfl
 
 
@@ -359,10 +372,10 @@ theorem afterHandleFailover_noNew (resp : K8sResponse) (s : FlareReconcileState)
     have hav : SlavesAvoid (s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·))
         (deprioritizeStandbySlaves s.standbyNodeKeys
           (shapePromotionCandidates (s.followUnfitKeys ++ s.followUnprovenKeys) s.followRankedKeys []
-            af.rebuildPartitionMap)) :=
+            (Placement.shapeSlavesBySpread af.rebuildPartitionMap s.podNodes))) :=
       deprioritizeStandbySlaves_avoid _ (shapePromotionCandidates_avoid _ _ _ hsubD _)
     refine NoNewMaster.trans ?_ (drain_noNew s.drainNodeKeys _ hav)
-    exact NoNewMaster.of_nodeMap_eq (by rw [deprioritizeStandbySlaves_nodeMap, shapePromotionCandidates_nodeMap]; rfl)
+    exact NoNewMaster.of_nodeMap_eq (by rw [deprioritizeStandbySlaves_nodeMap, shapePromotionCandidates_nodeMap, Placement.shapeSlavesBySpread_nodeMap]; rfl)
 
 
 /-! ## The masterless refill -/
@@ -408,9 +421,10 @@ macro_rules
 
 theorem refill_noNew (state : FlareClusterState) (pIdx : Nat)
     (live standby dataBearing excluded : List String) (hold : Bool)
-    (knownEmpty blocked : List String) (prefer : Option String) (ranked : List String) :
+    (knownEmpty blocked : List String) (prefer : Option String) (ranked : List String)
+    (nodes : List (String × String)) :
     NoNewMaster blocked state (promoteMasterlessPartition state pIdx live standby dataBearing excluded
-      hold knownEmpty blocked prefer ranked) := by
+      hold knownEmpty blocked prefer ranked nodes) := by
   unfold promoteMasterlessPartition
   split
   · exact NoNewMaster.refl _ _
@@ -437,21 +451,21 @@ theorem refill_noNew (state : FlareClusterState) (pIdx : Nat)
 theorem refills_noNew (state : FlareClusterState) (crd : FlareClusterView)
     (live standby dataBearing excluded : List String) (holdEnabled : Bool)
     (holdExpiredParts : List Nat) (knownEmpty blocked : List String)
-    (holders : List (Nat × String)) (ranked : List String) :
+    (holders : List (Nat × String)) (ranked : List String) (nodes : List (String × String)) :
     NoNewMaster blocked state (promoteMasterlessPartitions state crd live standby dataBearing excluded
-      holdEnabled holdExpiredParts knownEmpty blocked holders ranked) := by
+      holdEnabled holdExpiredParts knownEmpty blocked holders ranked nodes) := by
   unfold promoteMasterlessPartitions
   suffices hgen : ∀ (ps : List Nat) (acc : FlareClusterState),
       NoNewMaster blocked acc (ps.foldl (fun s pIdx => promoteMasterlessPartition s pIdx live standby
         dataBearing excluded (holdEnabled && !holdExpiredParts.contains pIdx) knownEmpty blocked
-        (holders.lookup pIdx) ranked) acc) from hgen _ state
+        (holders.lookup pIdx) ranked nodes) acc) from hgen _ state
   intro ps
   induction ps with
   | nil => intro acc; exact NoNewMaster.refl _ _
   | cons hd tl ih =>
     intro acc
     rw [List.foldl_cons]
-    exact NoNewMaster.trans (refill_noNew _ _ _ _ _ _ _ _ _ _ _) (ih _)
+    exact NoNewMaster.trans (refill_noNew _ _ _ _ _ _ _ _ _ _ _ _) (ih _)
 
 
 /-! ## Proxy assignment (`autoAssign`, `assignProxiesPure`)
@@ -494,8 +508,9 @@ theorem find_lookup (l : List (String × FlareNode)) (p : String × FlareNode �
       simp [List.lookup, hka, ih hnd.2 h]
 
 theorem findActiveSlave_spec (s : FlareClusterState) (pIdx : Nat)
-    (live standby excluded : List String) (key : String) (hnd : KeysNodup s)
-    (h : Reconciler.findActiveSlaveForPartition s pIdx live standby excluded = some key) :
+    (live standby excluded : List String) (nodes : List (String × String)) (key : String)
+    (hnd : KeysNodup s)
+    (h : Reconciler.findActiveSlaveForPartition s pIdx live standby excluded nodes = some key) :
     key ∉ excluded ∧ ∃ n, s.lookupNode key = some n ∧ n.role = FlareRole.Slave ∧
       n.partition = Int.ofNat pIdx := by
   unfold Reconciler.findActiveSlaveForPartition at h
@@ -523,10 +538,16 @@ theorem findActiveSlave_spec (s : FlareClusterState) (pIdx : Nat)
   · rw [Option.map_eq_some_iff] at h
     obtain ⟨kv, hkv, rfl⟩ := h
     refine hfin _ (fun kv' h' => hcand kv' ?_) kv hkv
-    exact (Bool.and_eq_true _ _ |>.mp h').1
-  · rw [Option.map_eq_some_iff] at h
-    obtain ⟨kv, hkv, rfl⟩ := h
-    exact hfin _ (fun kv' h' => hcand kv' h') kv hkv
+    exact (Bool.and_eq_true _ _ |>.mp ((Bool.and_eq_true _ _ |>.mp h').1)).1
+  · rw [Option.orElse_eq_some_iff] at h
+    rcases h with h | ⟨_, h⟩
+    · rw [Option.map_eq_some_iff] at h
+      obtain ⟨kv, hkv, rfl⟩ := h
+      refine hfin _ (fun kv' h' => hcand kv' ?_) kv hkv
+      exact (Bool.and_eq_true _ _ |>.mp h').1
+    · rw [Option.map_eq_some_iff] at h
+      obtain ⟨kv, hkv, rfl⟩ := h
+      exact hfin _ (fun kv' h' => hcand kv' h') kv hkv
 
 
 def AssignOk (ex : List String) (before after : FlareClusterState) : Prop :=
@@ -534,8 +555,9 @@ def AssignOk (ex : List String) (before after : FlareClusterState) : Prop :=
 
 theorem autoAssign_spec (state : FlareClusterState) (crd : FlareClusterView) (nodeKey : String)
     (node : FlareNode) (live : List String) (zones : List (String × String))
-    (excluded : List String) (hnd : KeysNodup state) (hn : node.role ≠ FlareRole.Master) :
-    AssignOk excluded state (Reconciler.autoAssign state crd nodeKey node live zones excluded).1 := by
+    (excluded : List String) (nodes : List (String × String)) (hnd : KeysNodup state)
+    (hn : node.role ≠ FlareRole.Master) :
+    AssignOk excluded state (Reconciler.autoAssign state crd nodeKey node live zones excluded nodes).1 := by
   unfold Reconciler.autoAssign
   dsimp only
   have hclean : NoNewMaster excluded state (state.addNode nodeKey node).rebuildPartitionMap :=
@@ -552,7 +574,7 @@ theorem autoAssign_spec (state : FlareClusterState) (crd : FlareClusterView) (no
   · rename_i pIdx hp
     split
     · rename_i slaveKey hs
-      obtain ⟨hnot, sn, hsn, hrole, hpart⟩ := findActiveSlave_spec _ _ _ _ _ _ hcnd hs
+      obtain ⟨hnot, sn, hsn, hrole, hpart⟩ := findActiveSlave_spec _ _ _ _ _ _ _ hcnd hs
       rw [hsn]
       dsimp only
       split
@@ -588,15 +610,15 @@ theorem autoAssign_spec (state : FlareClusterState) (crd : FlareClusterView) (no
 
 theorem assignProxies_noNew (state : FlareClusterState) (crd : FlareClusterView)
     (live : List String) (zones : List (String × String)) (term excluded : List String)
-    (hnd : KeysNodup state) :
-    AssignOk excluded state (assignProxiesPure state crd live zones term excluded) := by
+    (nodes : List (String × String)) (hnd : KeysNodup state) :
+    AssignOk excluded state (assignProxiesPure state crd live zones term excluded nodes) := by
   unfold assignProxiesPure
   suffices hgen : ∀ (l : List (String × FlareNode)) (acc : FlareClusterState),
       AssignOk excluded state acc →
       AssignOk excluded state (l.foldl (fun currentState (kv : String × FlareNode) =>
         if (kv.2.role == FlareRole.Proxy && kv.2.state != FlareState.Down
             && !term.contains kv.1) = true then
-          (Reconciler.autoAssign currentState crd kv.1 kv.2 live zones excluded).1
+          (Reconciler.autoAssign currentState crd kv.1 kv.2 live zones excluded nodes).1
         else currentState) acc) from hgen _ state ⟨NoNewMaster.refl _ _, hnd⟩
   intro l
   induction l with
@@ -611,7 +633,7 @@ theorem assignProxies_noNew (state : FlareClusterState) (crd : FlareClusterView)
         have := (Bool.and_eq_true _ _ |>.mp ((Bool.and_eq_true _ _ |>.mp hcond).1)).1
         revert this
         cases hd.2.role <;> decide
-      have hs := autoAssign_spec acc crd hd.1 hd.2 live zones excluded h.2 hrole
+      have hs := autoAssign_spec acc crd hd.1 hd.2 live zones excluded nodes h.2 hrole
       exact ⟨NoNewMaster.trans h.1 hs.1, hs.2⟩
     · exact h
 
@@ -657,11 +679,11 @@ theorem afterAssignRoles_noNew (resp : K8sResponse) (s : FlareReconcileState)
   | some crd =>
     simp only [flareReconcileCore, hstep, hst, hcrd] at hns
     have h1 := (assignProxies_noNew st crd s.livePodKeys s.podZones
-      (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys hnd).1
+      (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys s.podNodes hnd).1
     have h2 := refills_noNew (assignProxiesPure st crd s.livePodKeys s.podZones
-      (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys) crd s.livePodKeys s.standbyNodeKeys
+      (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys s.podNodes) crd s.livePodKeys s.standbyNodeKeys
       s.dataBearingKeys s.followUnfitKeys s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys
-      s.promotionBlockedKeys s.historyHolders s.followRankedKeys
+      s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes
     have h12 := NoNewMaster.trans
       (h1.mono (ex' := s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·))
         (fun k hk => (List.mem_filter.mp hk).1))
@@ -700,7 +722,7 @@ theorem recoveryRefill_noNew (resp : K8sResponse) (s : FlareReconcileState)
           (s.deadNodeKeys.filter (fun k => !(unhealthyMastersKept (failoverCandidates s.successorGates cs)
             s.deadNodeKeys s.unhealthyKeys s.successorGates.lagHeld).contains k)))
       crd s.livePodKeys [] s.dataBearingKeys s.followUnfitKeys s.followHoldEnabled s.followHoldExpiredParts
-      s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys).mono
+      s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes).mono
         (ex' := s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·))
         (fun k hk => by simpa using (List.mem_filter.mp hk).2)
     have h1 : NoNewMaster (s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·)) cs

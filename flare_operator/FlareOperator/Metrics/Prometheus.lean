@@ -175,6 +175,11 @@ structure OperatorMetrics where
   -- FlareCordonMoveCannotPlace.
   nodeReplacementNotReady : Gauge
   cordonMoveCannotPlace : Gauge
+  -- node-aware placement (StateMachine/Placement; condition PlacementSpread,
+  -- alert FlarePlacementNotSpread): partitions with two or more copies on one
+  -- node, and nodes holding two or more masters. Read-only detection.
+  placementCopiesShareNode : Gauge
+  placementMastersShareNode : Gauge
 
   -- Gauge: 1 while the blast-radius circuit breaker is tripped (the FSM's
   -- last pass ended in EmergencyPaused), else 0. Page on this: it means a
@@ -273,6 +278,8 @@ def initMetrics : IO OperatorMetrics := do
   let cordonMoveLastUnservedSeconds ← IO.mkRef 0.0
   let nodeReplacementNotReady ← IO.mkRef 0.0
   let cordonMoveCannotPlace ← IO.mkRef 0.0
+  let placementCopiesShareNode ← IO.mkRef 0.0
+  let placementMastersShareNode ← IO.mkRef 0.0
   let circuitBreakerTripped ← IO.mkRef 0.0
   let firstBuildWaiting ← IO.mkRef 0.0
   let partitionsDesired ← IO.mkRef 0.0
@@ -317,6 +324,8 @@ def initMetrics : IO OperatorMetrics := do
     cordonMoveLastUnservedSeconds := { value := cordonMoveLastUnservedSeconds }
     nodeReplacementNotReady := { value := nodeReplacementNotReady }
     cordonMoveCannotPlace := { value := cordonMoveCannotPlace }
+    placementCopiesShareNode := { value := placementCopiesShareNode }
+    placementMastersShareNode := { value := placementMastersShareNode }
     circuitBreakerTripped := { value := circuitBreakerTripped }
     firstBuildWaiting := { value := firstBuildWaiting }
     partitionsDesired := { value := partitionsDesired }
@@ -614,6 +623,12 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ "# HELP flare_operator_cordon_move_cannot_place Cordon moves whose recreated pod is Unschedulable or whose new volume failed to provision\n"
   output := output ++ "# TYPE flare_operator_cordon_move_cannot_place gauge\n"
   output := output ++ formatGauge "flare_operator_cordon_move_cannot_place" labels (← metrics.cordonMoveCannotPlace.value.get)
+  output := output ++ "# HELP flare_operator_placement_copies_share_node Partitions with two or more copies on one Kubernetes node (condition PlacementSpread False; read-only detection)\n"
+  output := output ++ "# TYPE flare_operator_placement_copies_share_node gauge\n"
+  output := output ++ formatGauge "flare_operator_placement_copies_share_node" labels (← metrics.placementCopiesShareNode.value.get)
+  output := output ++ "# HELP flare_operator_placement_masters_share_node Kubernetes nodes holding two or more masters (condition PlacementSpread False; read-only detection)\n"
+  output := output ++ "# TYPE flare_operator_placement_masters_share_node gauge\n"
+  output := output ++ formatGauge "flare_operator_placement_masters_share_node" labels (← metrics.placementMastersShareNode.value.get)
 
   -- Circuit breaker state (gauge)
   output := output ++ "# HELP flare_operator_circuit_breaker_tripped 1 while failover is paused by the blast-radius breaker\n"

@@ -197,6 +197,14 @@ initialize nodeMoveAnnouncedRef : IO.Ref (List String) ← IO.mkRef []
 initialize moveReadinessAtRef : IO.Ref Nat ← IO.mkRef 0
 initialize moveReadinessLastRef : IO.Ref String ← IO.mkRef ""
 
+/-- node-aware placement check (StateMachine/Placement): when it last ran
+    (mono ms), the last broken layout seen and in how many checks in a row
+    (a clash must persist before the condition and the Event say so), and the
+    last text published -/
+initialize placementCheckAtRef : IO.Ref Nat ← IO.mkRef 0
+initialize placementSeenRef : IO.Ref (String × Nat) ← IO.mkRef ("", 0)
+initialize placementLastRef : IO.Ref String ← IO.mkRef ""
+
 private def nodeReplacementEnabled : IO Bool := do
   return (← IO.getEnv "FLARE_NODE_REPLACEMENT") != some "off"
 
@@ -252,6 +260,7 @@ private def collectCopies (st : FlareClusterState) (pods : List Bridge.PodInfo) 
     : IO (List NodeMove.CopyFact × Option String) := do
   let mut others : List NodeMove.CopyFact := []
   let mut succ : Option String := none
+  let mut succs : List String := []
   let masterKey := match st.partitionMap.find? (fun (i, _) => (i : Int) == part) with
     | some (_, pt) => pt.master
     | none => none
@@ -285,9 +294,12 @@ private def collectCopies (st : FlareClusterState) (pods : List Bridge.PodInfo) 
             pure false
       | _, _ => pure false
     others := others ++ [{ key := ck, nodeName, active, sameHistory, repairOpen, dropIncreased }]
-    if role == "master" && succ.isNone && cn.role == FlareRole.Slave && active && sameHistory
+    if role == "master" && cn.role == FlareRole.Slave && active && sameHistory
         && !cordoned.contains nodeName && !repairOpen && !dropIncreased then
-      if (cStats.bind (fun o => statNat o "repl_read_source_eligible")) == some 1 then succ := some ck
+      if (cStats.bind (fun o => statNat o "repl_read_source_eligible")) == some 1 then succs := succs ++ [ck]
+  -- of the replicas that may take the master over, one on a node that holds no
+  -- other partition's master first (Placement); the conditions are unchanged
+  succ := Placement.pickSpread st (Bridge.podNodes pods) part succs
   return (others, succ)
 
 /-- One pass of the cordon move: reads the cordoned nodes and the record,
@@ -645,6 +657,67 @@ private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (l
     if !r.ok then
       Bridge.emitEvent crName ns "FlareNodeReplacementNotReady"
         s!"a cordon move may find no place: {r.message}. Add the capacity before a node is cordoned (RUNBOOK#cordon-move)" true
+
+/-- Is every partition's copies on different nodes and every master on its own
+    node (StateMachine/Placement)? READ-ONLY: nothing here changes a pod, a
+    claim or a role (user decision 2026-12-09: a broken layout is reported and
+    mended by a person, RUNBOOK#placement-spread). Every 30 seconds: the
+    gauges, and — once the same clash has been seen twice in a row, so a
+    handover in progress is not reported — the condition PlacementSpread (with
+    the reason and the pods and nodes), an Event on a change and the alert
+    FlarePlacementNotSpread behind the gauges. A clash is reported only where
+    it could be avoided: the nodes the pods are on plus the nodes they could
+    be run on (the cordon move's own keep conditions). -/
+private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClusterState)
+    (partitions : Nat) (metrics : OperatorMetrics) (leaseHeld : IO Bool) : IO Unit := do
+  let now ← IO.monoMsNow
+  let last ← placementCheckAtRef.get
+  if last != 0 && now < last + 30000 then return
+  placementCheckAtRef.set (if now == 0 then 1 else now)
+  let pods ← match ← Bridge.listFlaredPodsE crName ns with
+    | .ok ps => pure ps
+    | .error _ => return
+  let nodes := Bridge.podNodes pods
+  if nodes.isEmpty then
+    metrics.placementCopiesShareNode.set 0.0
+    metrics.placementMastersShareNode.set 0.0
+    return
+  let st ← stateRef.get
+  -- "could the clash be avoided": the nodes the pods in a clash could be run
+  -- on, by the cordon move's own plan (NodeMove.placeableNodes). Read only for
+  -- the pods in a clash; unreadable → the nodes the pods are on only (reports
+  -- less, and the message says so).
+  let clash := Placement.clashPods st nodes partitions
+  let mut reach : Placement.Reach := []
+  let mut reachKnown := true
+  if !clash.isEmpty then
+    match ← Bridge.readNodeFacts, ← Bridge.readPlacedPods with
+    | .ok nfs, .ok placed =>
+      for p in pods do
+        if !clash.contains p.toNodeKey then continue
+        match placed.find? (fun f => f.name == p.name && f.«namespace» == ns) with
+        | none => reachKnown := false
+        | some f =>
+          let vols ← Bridge.readPodVolumes p.name ns
+          if let .error _ := vols then reachKnown := false
+          reach := reach ++ [(p.toNodeKey, NodeMove.placeableNodes nfs f placed vols)]
+    | _, _ => reachKnown := false
+  let r := Placement.evaluate st nodes partitions reach reachKnown
+  metrics.placementCopiesShareNode.set r.copies.length.toFloat
+  metrics.placementMastersShareNode.set r.masters.length.toFloat
+  let sig := if r.ok then "" else s!"{r.reason}|{r.message}"
+  let (seen, n) ← placementSeenRef.get
+  let n := if sig == seen then n + 1 else 1
+  placementSeenRef.set (sig, n)
+  if !r.ok && n < 2 then return
+  if !(← leaseHeld) then return
+  let _ ← Bridge.setStatusCondition crName ns Placement.conditionType (if r.ok then "True" else "False") r.reason r.message
+  if sig != (← placementLastRef.get) then
+    placementLastRef.set sig
+    IO.eprintln s!"[flare-operator] placement spread: {r.reason}: {r.message}"
+    if !r.ok then
+      Bridge.emitEvent crName ns "FlarePlacementNotSpread"
+        s!"copies or masters share a node: {r.message}. Nothing is changed by the operator; see RUNBOOK#placement-spread" true
 
 /-- The serving label of every pod that can serve and has none (a pod of the
     chart's StatefulSet is created without it: the operator labels it once it
@@ -2408,7 +2481,7 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       pinnedSuccessorRef.set keptPins
       let ranked := pinnedFirst ++ (cls.ranked ++ failoverRanked).filter (!pinnedFirst.contains ·)
       let nPartsHolders ← desiredPartitionsRef.get
-      pure (.PodListResponse podKeys (Bridge.podZones pods nodeZones) termKeys dataKeys unhealthyKeys heldKeys
+      pure (.PodListResponse podKeys (Bridge.podZones pods nodeZones) (Bridge.podNodes pods) termKeys dataKeys unhealthyKeys heldKeys
               (PromotionEvidence.unfitKeys cls.unfit notReadyActive sourceIneligible) cls.unproven ranked knownEmpty
               (PromotionEvidence.blockedKeys (← promotionEvidenceRef.get))
               (match ← historyStoreRef.get with
@@ -3655,6 +3728,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     return
   let heldKeys := heldKeys ++ moveHeld.filter (fun k => !heldKeys.contains k)
   runMoveReadiness crName ns metrics leaseHeldNow
+  runPlacementSpread crName ns stateRef (← crdRef.get).spec.partitions metrics leaseHeldNow
   nodeGuardRepairRef.set ((← ledgerRef.get).entries.filterMap (·.nodeKey))
 
   runReachabilityStep crName ns stateRef unreachCyclesRef

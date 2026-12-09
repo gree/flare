@@ -417,6 +417,14 @@ spec:
                     re-created. Reasons: Ready, NoSpareNode, StorageNotReseedable.
                     Checked when the cluster is created and every 2 minutes. A
                     prediction, not a reservation. Alert FlareNodeReplacementNotReady.
+                    PlacementSpread (True / False, with a reason): whether every
+                    partition's copies are on different Kubernetes nodes and every
+                    master on its own node. Reasons: Spread, CopiesShareNode,
+                    MastersShareNode, CopiesAndMastersShareNode; the message names
+                    the pods and the node. Read-only: the operator prefers such
+                    pods when it seats a copy or promotes, and reports a layout
+                    that is not spread, but never repairs it. Alert
+                    FlarePlacementNotSpread.
                   type: array
                   items:
                     type: object

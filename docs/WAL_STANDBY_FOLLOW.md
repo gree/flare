@@ -178,13 +178,13 @@ standby partition=0 phase=following source=h:12121 epoch=… incarnation=… mas
 
 ## 7. インストールと systemd
 
-standby の host（Ubuntu 22.04 以降、amd64）には deb パッケージ `flare-standby` で入れる。rc の tag ごとに CI（`.github/workflows/standby-deb.yaml`）が作り、その tag の GitHub release に `.deb` と `.sha256` を付ける（tag `v0.1.0-rc80` → `flare-standby_0.1.0~rc80_amd64.deb`）。
+standby の host（Ubuntu 22.04 以降、amd64）には deb パッケージ `flare-standby` で入れる。rc の tag ごとに CI（`.github/workflows/standby-deb.yaml`）が作り、その tag の GitHub release に `.deb` と `.sha256` を付ける（tag `v0.1.0-rc81` → `flare-standby_0.1.0-rc81_amd64.deb`。パッケージの版は `0.1.0~rc81` で、ファイル名には `~` を使わない。GitHub は release の asset 名の `~` を `.` に変えるので、`.sha256` の中の名前と合わなくなるため）。
 
 ```
-curl -fLO https://github.com/gree/flare/releases/download/v0.1.0-rc80/flare-standby_0.1.0~rc80_amd64.deb
-curl -fLO https://github.com/gree/flare/releases/download/v0.1.0-rc80/flare-standby_0.1.0~rc80_amd64.deb.sha256
-sha256sum -c flare-standby_0.1.0~rc80_amd64.deb.sha256
-sudo apt install ./flare-standby_0.1.0~rc80_amd64.deb
+curl -fLO https://github.com/gree/flare/releases/download/v0.1.0-rc81/flare-standby_0.1.0-rc81_amd64.deb
+curl -fLO https://github.com/gree/flare/releases/download/v0.1.0-rc81/flare-standby_0.1.0-rc81_amd64.deb.sha256
+sha256sum -c flare-standby_0.1.0-rc81_amd64.deb.sha256
+sudo apt install ./flare-standby_0.1.0-rc81_amd64.deb
 sudo cp /usr/share/flare-standby/standby.conf.example /etc/flare-standby/standby.conf   # 編集する
 sudo systemctl enable --now flare-standby
 ```

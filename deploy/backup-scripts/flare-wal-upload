@@ -14,7 +14,10 @@
 #   3. when the chain cannot continue (the follower wrote needs-base: purged,
 #      another copy/history/lineage) or the master moved, stop appending and
 #      ask for a new base: one run of the backup CronJob, at most every
-#      REBASE_MIN_INTERVAL seconds. Old and new chains are never joined.
+#      REBASE_MIN_INTERVAL seconds, and never while a backup Job of the
+#      CronJob (scheduled or earlier requested) is still active — that run
+#      writes a new base itself, so a second one would only overlap it.
+#      Old and new chains are never joined.
 # Metrics (Prometheus text) are served on METRICS_PORT; segments older than
 # RETAIN_SECONDS are pruned once an hour.
 #
@@ -42,12 +45,36 @@ ncat -lk -p "$METRICS_PORT" --sh-exec \
 # stderr: some callers run inside $( ) and print their result on stdout
 log() { echo "flare-wal-upload: $*" >&2; }
 
+# Names of this CronJob's Jobs that still have an active pod (scheduled runs
+# are <cronjob>-<time>, requested ones <cronjob>-wal-<time>). Prints nothing
+# when none is active; returns 1 when the Jobs cannot be listed (the caller
+# then does not ask: fail closed).
+active_backup_jobs() {
+  out=$(kubectl get jobs -n "$NAMESPACE" \
+    -o 'jsonpath={range .items[?(@.status.active)]}{.metadata.name}{"\n"}{end}' 2>/dev/null) || return 1
+  printf '%s\n' "$out" | grep -F -e "${BACKUP_CRONJOB}-" || true
+}
+
 # Asks for a new base (rate limited, cluster wide: one backup run covers
-# every partition).
+# every partition). Not while a backup Job is running: that run produces the
+# new base, and the request is retried on the next pass (the rate limit stamp
+# is only taken when a Job is really created).
 rebase() {
   now=$(date +%s)
   last=$(cat "$WAL_DIR/rebase-at" 2>/dev/null || echo 0)
   [ $((now - last)) -lt "$REBASE_MIN_INTERVAL" ] && return 0
+  if running=$(active_backup_jobs); then
+    if [ -n "$running" ]; then
+      log "not asking for a new base ($1): backup job still running: $(echo $running)"
+      return 0
+    fi
+  else
+    # Whether a backup Job is running is unknown: do not ask (a second base
+    # run could overlap a running one). The rate limit stamp is not taken,
+    # so the next pass checks again.
+    log "not asking for a new base ($1): could not list backup jobs; checking again on the next pass"
+    return 0
+  fi
   echo "$now" > "$WAL_DIR/rebase-at"
   if kubectl create job -n "$NAMESPACE" --from="cronjob/${BACKUP_CRONJOB}" "${BACKUP_CRONJOB}-wal-${now}" >/dev/null 2>&1; then
     REBASE_REQUESTS=$((REBASE_REQUESTS + 1))

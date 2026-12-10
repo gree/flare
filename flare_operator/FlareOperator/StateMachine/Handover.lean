@@ -606,6 +606,16 @@ def apply (s : FlareClusterState) (e : Entry) : FlareClusterState :=
     | .requested => s
   | _, _ => s
 
+/-- A handover still `requested` (no map sent) whose old master's pod is gone
+    or replaced: nothing is left to hand over and nothing to undo, so the
+    entry is dropped before this pass's failover. Kept, it held its successor
+    out of the failover (`blockedKeys`), and the failover then seated another
+    copy — one the spread would have put behind it (48417530156,
+    node-ops-placement-spread 6: the successor on a free node was held, the
+    copy beside the other partition's master was seated). -/
+def requestedOldGone (e : Entry) (oldSameProcess : Bool) : Bool :=
+  e.phase == .requested && !oldSameProcess
+
 /-- Keys the masterless refill / failover must not promote while a handover
     runs: the successor waits for the drain, then the handover promotes it. -/
 def blockedKeys (l : Ledger) : List String :=

@@ -602,6 +602,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if e.phase == .aborted && !oldSameProcess then
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} closed: the old master {e.oldMaster} is gone"
         continue
+      -- nothing was sent and the old master's pod is gone or replaced: the
+      -- failover of this pass decides, with the successor no longer held
+      if Handover.requestedOldGone e oldSameProcess then
+        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the old master {e.oldMaster} is gone before a map was sent; the failover decides and {e.successor} is no longer held"
+        continue
       -- the one-map drain took it before a map was sent
       if e.phase == .requested && (st.lookupNode e.oldMaster).any (·.role == FlareRole.Proxy) then
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: {e.oldMaster} was drained without it"

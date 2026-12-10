@@ -2593,9 +2593,25 @@ def heldCommitBound (delaySecs : Nat) : ErrorBound :=
 def heldCommitBoundExceeded (delaySecs : Nat) : ErrorBound :=
   { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 30, maxWindowUs := (delaySecs + 15) * 1000000 }
 
+/-- The directory in the operator's container of its test seam
+    FLARE_TEST_ARMED_DROP_DIR (history-continuation-handover-load-dropped). -/
+def armedDropDir : String := "/tmp/armed-drop"
+
 def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Bool := false)
-    (exceedsBound : Bool := false) : IO TestResult := do
+    (exceedsBound : Bool := false) (armedDrop : Bool := false) (armedDropNewer : Bool := false) : IO TestResult := do
   let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+  -- fault injection: the operator's next promoting full broadcast (the one
+  -- that carries the version the successor was armed for) leaves the
+  -- successor out and the live map advances right after it
+  if armedDrop then
+    let ns := c.cfg.«namespace»
+    let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
+      | .ok o => pure o.trim | .error _ => pure ""
+    if opPod.isEmpty then return .fail "no operator pod to arm the test seam in"
+    let touchNewer := if armedDropNewer then s!" && touch {armedDropDir}/newer" else ""
+    match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"mkdir -p {armedDropDir} && touch {armedDropDir}/arm{touchNewer}"] with
+    | .ok _ => pure ()
+    | .error e => return .fail s!"could not arm FLARE_TEST_ARMED_DROP_DIR in {opPod}: {e.take 200}"
   -- delayed successor: the suite sets the seam env on every flared; the
   -- file makes the successor's commit wait, so the replica commits first and
   -- the validator (2 s) probes a successor still at the old master_id/epoch
@@ -2663,6 +2679,73 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
       if !settled then
         return .fail "the third copy did not come back (not all copies Active with the same item count) after the continuation expired"
       return .pass
+    if armedDrop then
+      -- the fault was injected and the successor still continued: the
+      -- broadcast started and was not delivered to it, the operator read the
+      -- successor (not the broadcast record) before it armed again, and no
+      -- continuation expired
+      let opLog ← match ← kubectl ["logs", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "--since-time", t0, "--tail=-1"] with
+        | .ok o => pure o | .error _ => pure ""
+      let lines := opLog.splitOn "\n"
+      let has := fun (needle : String) => lines.any (containsSubstr · needle)
+      let seam := lines.filter fun l => containsSubstr l "TEST SEAM: the promoting map" && containsSubstr l "WITHOUT the successor"
+      let read := lines.filter fun l => containsSubstr l "was broadcast but not confirmed by every pod"
+      let reopen := lines.filter fun l => containsSubstr l "did NOT reach it"
+      let retry := lines.filter fun l => containsSubstr l "promoting map committed as" && containsSubstr l "(retry"
+      let halts := lines.filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
+      c.art "armed-drop.txt" s!"seam {seam.take 2}\nread {read.take 2}\nreopen {reopen.take 2}\nretry {retry.take 2}\nhalts {halts.take 2}"
+      if seam.isEmpty then
+        return .fail "precondition: the test seam did not drop the promoting full send to the successor (not armed, or no armed promoting send): the fault was not injected"
+      -- the newer-map variant (review decision, option B): a newer live map that
+      -- names the successor master is offered to it while its armed version is
+      -- unconfirmed. The successor hold blocks it; the successor's own reading
+      -- shows it did not get it; the armed version (re-armed and re-sent)
+      -- reaches it; the continuation then completes on the continuation epoch
+      -- (no expiry, no HALTED, no fallback to an ordinary promotion)
+      if armedDropNewer then
+        let offered := lines.filter fun l => containsSubstr l "TEST SEAM: the newer map v" && containsSubstr l "was offered to the successor"
+        let some offerLine := offered.head?
+          | return .fail "precondition: the newer map was not offered to the successor (the seam's newer variant did not run)"
+        let numAfter := fun (l needle : String) =>
+          (((l.splitOn needle).drop 1).headD "").takeWhile Char.isDigit |>.toNat?
+        let some newerV := numAfter offerLine "the newer map v"
+          | return .fail s!"could not read the newer map's version from {offerLine.take 200}"
+        let some succV := numAfter offerLine "the successor reads map v"
+          | return .fail s!"could not read the successor's map version from {offerLine.take 300}"
+        -- the un-armed newer map was blocked from the successor: the operator log says so, and the successor itself reads a map below it
+        let blocked := lines.filter fun l => containsSubstr l "SUCCESSOR HOLD: the targeted v" && containsSubstr l s!"v{newerV} is NOT sent to"
+        c.art "armed-drop-newer.txt" s!"offered {offerLine.take 300}\nblocked {blocked.take 2}"
+        if blocked.isEmpty then
+          return .fail s!"the un-armed newer map v{newerV} was not blocked from the successor (no SUCCESSOR HOLD line for it): {offerLine.take 300}"
+        if succV >= newerV then
+          return .fail s!"the successor reads map v{succV}, the un-armed newer v{newerV} reached it: {offerLine.take 300}"
+        if read.any (containsSubstr · "applied") then
+          return .fail s!"the successor was read as applied before it was armed again: {read.take 2}"
+        -- later maps reach the successor only after the arm is confirmed:
+        -- its re-armed version reached it (the handover's own send), and any
+        -- release of the hold after the blocked map comes after that
+        let idx := fun (pred : String → Bool) => lines.findIdx? pred
+        let blockedAt := idx fun l => containsSubstr l "SUCCESSOR HOLD: the targeted v" && containsSubstr l s!"v{newerV} is NOT sent to"
+        let reachedAt := idx fun l => containsSubstr l "reached the successor (retry"
+        let releasedAt := idx fun l => containsSubstr l "SUCCESSOR HOLD RELEASED"
+        match blockedAt, reachedAt with
+        | some b, some rch =>
+          if rch < b then
+            return .fail "the re-armed version reached the successor before the newer map was offered: the race was not exercised"
+          if let some rel := releasedAt then
+            if rel < rch then
+              return .fail "the hold was released before the re-armed version reached the successor"
+        | _, _ => return .fail s!"no retried send reached the successor after the blocked map: blocked {blockedAt}, reached {reachedAt}"
+      if !read.any (containsSubstr · "undelivered") then
+        return .fail s!"the operator did not read the successor as undelivered before re-arming (it must not take a started broadcast for a delivery): {read.take 2}"
+      if reopen.isEmpty || retry.isEmpty then
+        return .fail s!"the armed send was not reopened and re-sent in the same round: reopen {reopen.take 1}, retry {retry.take 1}"
+      if has "the continuation expired" then
+        return .fail "the continuation expired: the successor did not continue after the lost delivery"
+      if !halts.isEmpty then
+        return .fail s!"the handover was HALTED: {halts.take 2}"
+      if !has " done in " then
+        return .fail "the handover did not finish as done"
     let pods := (← c.pods).getD []
     let mut committer : Option PodRow := none
     let mut afterCommit := ""
@@ -2828,6 +2911,38 @@ def continuationLoadExpiredSuite : TestSuite :=
     tests := [{ name := "kubectl delete pod of the MASTER under a write load with the successor's continuation commit delayed 45 s (above the designed bound): the continuation expires, the continued replica is safely rebuilt, the handover finishes as done (a HALTED for the silent successor while its commit is held is allowed, any other is not), all three copies come back, 0 acknowledged writes missing, write errors only TIMEOUT / no_partition_available within the bound (reported)",
                 run := continuationLoadTest c 45 (exceedsBound := true) }] }
 
+/-- history-continuation-handover-load-dropped: the same load and delete as
+    history-continuation-handover-load, with a fault injected at the
+    promoting full send (test seam FLARE_TEST_ARMED_DROP_DIR of the operator,
+    unset in production): the broadcast of the version the successor was armed
+    for STARTS but is not delivered to the successor (one version only), and
+    the live map advances right after it, as a registration's commit does.
+    The old record of that broadcast (started) counts as a send; the fix reads
+    the successor (still pending below the armed version) before it arms and
+    sends again in the same round. Pass: the successor continues (the
+    continuation does not expire, no HALTED, the handover is done), 0 write
+    errors, 0 acknowledged writes missing, the master-absent window within the
+    suite's bound, the replica commits and keeps following (the checks of
+    history-continuation-handover-load). -/
+def continuationLoadDroppedSuite : TestSuite :=
+  let cfg := { cfgOf "node-hc-loadx" true false with
+    replicas := 3,
+    operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_TEST_ARMED_DROP_DIR", armedDropDir)] }
+  let c : Ctx := { cfg, suite := "history-continuation-handover-load-dropped", test := "hc-load-dropped" }
+  { name := "history-continuation-handover-load-dropped"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := "kubectl delete pod of the MASTER under a write load with the promoting full broadcast not delivered to the successor (test seam: one version) and the live map advancing right after it: the operator reads the successor, arms and sends again in the same round, the continuation does not expire, 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound, the replica commits and keeps following",
+                run := continuationLoadTest c (armedDrop := true) },
+              { name := "the same with a NEWER live map then offered to the successor alone while its armed version is unconfirmed (test seam): the successor hold blocks it (operator log, and the successor's own map version stays below it), the operator reads the successor as undelivered, arms and sends again, only that armed send reaches it, the continuation completes on the continuation epoch (no expiry, no HALTED, no ordinary promotion), 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound",
+                run := continuationLoadTest c (armedDrop := true) (armedDropNewer := true) }] }
+
 /-- node-ops-switch-tmpfs-continuation-cordon-master: C1 (cordon + drain of
     the master's worker, the node guard and the cordon move) with three
     copies and the continuation on: the C1 verdict and no rebuild of the
@@ -2866,6 +2981,6 @@ def switchSuites : List TestSuite :=
     -- local volume, reseed when only another zone has a free node
     ++ [scenarioSuite .cordonKeepZone .pvcZone, scenarioSuite .cordonZoneHold .pvcZone,
         scenarioSuite .cordonPinned .pvcStatic, scenarioSuite .cordonReseed .pvcZoneDyn]
-    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite]
+    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite]
 
 end FlareOperator.E2E.Tests.NodeOpsSwitch

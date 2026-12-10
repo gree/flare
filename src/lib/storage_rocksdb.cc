@@ -3848,15 +3848,24 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 	} else if (p.armed_version == map_version) {
 		result = "already";
 		r = 0;
-	} else if (p.armed_version != 0) {
-		result = "refused:armed_for_another_version";
 	} else {
+		// An arm for another version is REPLACED while the record is still
+		// pending: the operator arms for the version it is about to publish,
+		// and when that publish was skipped (the live map moved) the next
+		// arm names the version actually sent. Safe: the record commits at
+		// most once (a commit removes it: a later arm answers no_pending),
+		// and only on the one armed version, so two maps never both commit.
+		const uint64_t previous = p.armed_version;
 		p.armed_version = map_version;
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
 		rocksdb::Status st = this->_db->Put(wo, kReplPendingHistoryKey, serialize_pending(p));
 		if (st.ok()) {
-			log_notice("history continuation: pending handover %s armed for map v%llu", hid.c_str(), (unsigned long long)map_version);
+			if (previous != 0) {
+				log_notice("history continuation: pending handover %s re-armed for map v%llu (was v%llu, never delivered)", hid.c_str(), (unsigned long long)map_version, (unsigned long long)previous);
+			} else {
+				log_notice("history continuation: pending handover %s armed for map v%llu", hid.c_str(), (unsigned long long)map_version);
+			}
 			result = "armed";
 			r = 0;
 		} else {

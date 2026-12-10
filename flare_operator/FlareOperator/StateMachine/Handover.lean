@@ -233,6 +233,11 @@ structure Obs where
   successorAlive : Bool := false
   /-- the successor's rocksdb_source_epoch read this tick -/
   successorEpoch : Option String := none
+  /-- this process saw the targeted V2 send to the prepared replicas SKIPPED
+      (the live map moved after the commit: nothing went out) and has not
+      published it since. False = unknown or sent: a restart forgets it, and
+      the deadline then rules as it always did. -/
+  v2Unsent : Bool := false
   deriving Repr
 
 /-- What Main does after a step. -/
@@ -367,6 +372,10 @@ def replaceSuccessor (e : Entry) (now : Nat) : Option Entry :=
 def halt (e : Entry) (why : String) : Entry :=
   { e with reason := s!"HALTED: {why}" }
 
+/-- How long past its deadline a committingReplicas entry whose targeted V2 was
+    never published (skipped) is kept before the deadline rules (`Obs.v2Unsent`). -/
+def unsentGraceMs : Nat := 6000
+
 /-- One step of one entry. Pure: the caller sends a map for `.send` and then
     records its version with `recordSent`. -/
 def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
@@ -483,7 +492,11 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
       ({ toPhase e .rollingBack o.nowMs "the handover could not be prepared (successor, old master or deadline)" with committed := [] }, .send)
     else (e, .prepare)
   | .committingReplicas =>
+    -- a V2 that never went out (its send was SKIPPED) proves nothing about
+    -- the replicas: the deadline does not roll the handover back for it
+    -- until `unsentGraceMs` later; the round re-arms and re-sends meanwhile
     let expired := o.nowMs >= e.demotedMs + cfg.handoverMs
+      && !(o.v2Unsent && o.nowMs < e.demotedMs + cfg.handoverMs + unsentGraceMs)
     let e := { e with committed := (e.committed ++ o.committedKeys.filter (fun k => e.prepared.any (·.1 == k))).eraseDups }
     if e.v2.isNone then (e, .sendTargeted)
     else if e.prepared.all (fun (k, _) => e.committed.contains k) then
@@ -555,6 +568,50 @@ def recordSent (e : Entry) (version : Nat) : Entry :=
   | .aborted => if e.v1.isSome && e.vBack.isNone && !e.noRollback then { e with vBack := some version } else e
   | _ => e
 
+/-- The promoting full send of a continuation was armed on the successor for
+    `armedV` and marked sent (`recordSent`), but that version was never
+    broadcast (`sent` = the versions broadcast): the publish was SKIPPED
+    because the live map moved on (a registration), or HELD. The successor
+    commits only on exactly `armedV`, which now never comes, so the send is
+    reopened: `fullSent` false and the arm forgotten, and the next step sends
+    again, arming the successor for the version actually published (flared
+    replaces an uncommitted arm). A version that was broadcast stays sent
+    (delivery is retried as before). -/
+def reopenUnsentFullSend (e : Entry) (armedV : Nat) (sent : List Nat) : Entry :=
+  if e.phase == .promoting && !e.hid.isEmpty && e.fullSent && !sent.contains armedV then
+    { e with fullSent := false, successorArmed := false }
+  else e
+
+/-- How many times one round re-arms and re-sends a promoting full send whose
+    armed version was skipped, before it falls back to the reopen (the next
+    round arms it again). -/
+def armRetryMax : Nat := 3
+
+/-- The reopened promoting full send of a continuation (`reopenUnsentFullSend`)
+    is retried within the same round: the entry holds the promotion (V2
+    recorded), has not sent its full map, and its successor is not armed. At
+    most `armRetryMax` tries. -/
+def armRetryDue (e : Entry) (tries : Nat) : Bool :=
+  tries < armRetryMax && e.phase == .promoting && !e.hid.isEmpty && e.v2.isSome
+    && !e.fullSent && !e.successorArmed
+
+/-- Whether the same round still tries the reopened send again: the FIRST try
+    always (the pass's bound must not turn one skipped version into a whole
+    round of delay: 48543787294 test 6 reached the bound just before the
+    retry, 0 tries, and the next round cost ~2.7 s of master-less window); the
+    later ones only while the pass's bound allows. Each try is itself bounded
+    (one arm, one publish through the usual fences). -/
+def armRetryInBound (tries nowMs boundMs : Nat) : Bool :=
+  tries < armRetryMax && (tries == 0 || nowMs < boundMs)
+
+/-- The version a retry commits, armed for `armedFor + 1` while the live map
+    was at `armedFor`: it is committed only when the live map is still there
+    (a registration between the arm and the commit bumps it, and the arm then
+    names a version that will not go out: no commit, the next try arms again).
+    The commit is always exactly the version the successor was armed for. -/
+def armRetryCommit (armedFor live : Nat) : Option Nat :=
+  if live == armedFor then some (armedFor + 1) else none
+
 /-- Record the prepare (Main): the successor's S / E' / master_id and the
     prepared replicas with their binding. The successor's own prepare makes
     the continuation: with no other replica prepared (a 2-copy partition)
@@ -569,6 +626,14 @@ def afterPrepare (e : Entry) (now : Nat) (hid : String) (seq : Nat) (toEpoch mas
   let e := { e with hid, contSeq := some seq, toEpoch, contMasterId := masterId, prepared, committed := [] }
   if hid.isEmpty then { toPhase e .promoting now "the successor could not be prepared: no continuation, the replicas rebuild" with hid := "" }
   else toPhase e .committingReplicas now
+
+/-- The targeted V2 send to the prepared replicas was SKIPPED (not published):
+    the entry is in committingReplicas with V2 recorded and a handover id, and
+    the round has retries left (`armRetryMax`). Each try arms the replicas for
+    live + 1 and commits it as `armRetryCommit` does. -/
+def targetedRetryDue (e : Entry) (tries : Nat) : Bool :=
+  tries < armRetryMax && e.phase == .committingReplicas && !e.hid.isEmpty && e.v2.isSome
+    && e.prepared.any fun (k, _) => !e.committed.contains k
 
 /-- The map an entry's phase asks for, applied to `s`. Requested / aborted
     without V1 change nothing. -/

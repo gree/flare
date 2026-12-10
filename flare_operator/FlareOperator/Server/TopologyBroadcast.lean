@@ -126,17 +126,49 @@ def BroadcastTriggers.label (t : BroadcastTriggers) : String :=
   let p := match t.pending with | some v => s!"v{v}" | none => "none"
   s!"versionMoved={t.versionMoved} pending={p} repairHeld={t.repairHeld} activeNotReady={t.activeNotReady}"
 
-def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : List FlareNode) : IO Bool := do
+/-- TEST SEAM state (set only by the handover's `FLARE_TEST_ARMED_DROP_DIR`
+    seam, empty in production): node keys the NEXT full broadcast does not
+    send to; read and cleared by that broadcast, so it drops one version. -/
+initialize broadcastDropKeysRef : IO.Ref (List String) ← IO.mkRef []
+
+/-- THE SUCCESSOR HOLD (review decision, option B). Every send of a node map
+    (`sendNodeSyncToNode` is called only from the two broadcast functions
+    below) first asks this hook which node keys must NOT get `version`: the
+    armed successor of a history continuation until it has itself confirmed
+    that it applied the armed version. Set by Main at startup
+    (`Handovers.successorHolds`). The default holds nothing; an error inside the
+    hook is the hook's to turn into "held" (it fails closed). -/
+initialize successorHoldRef : IO.Ref (String → Nat → IO (List String)) ← IO.mkRef (fun _ _ => pure [])
+
+/-- The newest version a send withheld from a held successor (`none` = nothing
+    is owed). The reconcile pass sends the live map again once the hold is
+    released; until then it does not re-send for the successor's sake. -/
+initialize heldBackRef : IO.Ref (Option Nat) ← IO.mkRef none
+
+def noteHeldBack (v : Nat) : IO Unit :=
+  heldBackRef.modify fun p => some (max v (p.getD 0))
+
+/-- What a full broadcast did: `confirmed` = EVERY pod reply-confirmed it (a
+    withheld successor makes it false: a held successor's broadcast is not
+    confirmed by every pod); `settled` = every pod that was sent it
+    reply-confirmed, i.e. nothing to retry for the pods that were sent it;
+    `withheld` = the node keys the hold left out. -/
+structure BroadcastOutcome where
+  confirmed : Bool
+  settled : Bool
+  withheld : List String := []
+
+def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : List FlareNode) : IO BroadcastOutcome := do
   -- Get current pod list with IP addresses from K8s
   let pods ← match ← listFlaredPodsE crName ns with
     | .ok ps => pure ps
     | .error e =>
       IO.eprintln s!"[TopologyBroadcast] Pod list unavailable; delivery unconfirmed: {e}"
-      return false
+      return { confirmed := false, settled := false }
 
   if pods.isEmpty then
     IO.eprintln "[TopologyBroadcast] No pods found to broadcast to"
-    return nodes.isEmpty
+    return { confirmed := nodes.isEmpty, settled := nodes.isEmpty }
 
   IO.eprintln s!"[TopologyBroadcast] Broadcasting node sync v{version} ({nodes.length} nodes) to {pods.length} pods"
 
@@ -151,14 +183,23 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   -- broadcast: pods named in the file FLARE_TEST_BROADCAST_SKIP_FILE (one per
   -- line) are not sent the map, so that node stays on the map it has — the
   -- duplicate-master claim the audit must detect. The skip is unconfirmed.
-  let skip ← match ← IO.getEnv "FLARE_TEST_BROADCAST_SKIP_FILE" with
+  let skipFile ← match ← IO.getEnv "FLARE_TEST_BROADCAST_SKIP_FILE" with
     | some f =>
       try pure (((← IO.FS.readFile f).splitOn "\n").map String.trim |>.filter (· != ""))
       catch _ => pure []
     | none => pure []
+  -- one version only (FLARE_TEST_ARMED_DROP_DIR): the keys are consumed here
+  let dropKeys ← broadcastDropKeysRef.modifyGet fun l => (l, [])
+  -- the successor hold: a held successor is not sent this version
+  let held ← (← successorHoldRef.get) ns version
+  let heldPods := pods.filter fun p => held.contains p.toNodeKey
+  if !heldPods.isEmpty then
+    noteHeldBack version
+    IO.eprintln s!"[TopologyBroadcast] SUCCESSOR HOLD: v{version} is NOT sent to {heldPods.map (·.name)} (its armed version is not confirmed applied by the successor itself); everyone else gets it"
+  let skip := skipFile ++ (pods.filter fun p => dropKeys.contains p.toNodeKey).map (·.name)
   if !skip.isEmpty then
     IO.eprintln s!"[TopologyBroadcast] TEST SEAM: not sending v{version} to {skip}"
-  let tasks ← (pods.filter (fun p => !skip.contains p.name)).mapM fun pod =>
+  let tasks ← (pods.filter (fun p => !skip.contains p.name && !held.contains p.toNodeKey)).mapM fun pod =>
     IO.asTask (prio := .dedicated) (sendNodeSyncToNode pod.ip 12121 version nodes)
   let skippedAny := pods.any (fun p => skip.contains p.name)
   let deadline := (← IO.monoMsNow) + 15000
@@ -185,8 +226,10 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
       IO.eprintln "[TopologyBroadcast] WARNING: send task exceeded 15s — abandoning it (bounded broadcast)"
 
   if skippedAny then confirmed := false
-  IO.eprintln s!"[TopologyBroadcast] Broadcast attempt complete (v{version}); all targets reply-confirmed={confirmed}"
-  return confirmed
+  let settled := confirmed
+  if !heldPods.isEmpty then confirmed := false
+  IO.eprintln s!"[TopologyBroadcast] Broadcast attempt complete (v{version}); all targets reply-confirmed={confirmed}{if heldPods.isEmpty then "" else " (a held successor was left out)"}"
+  return { confirmed, settled, withheld := heldPods.map (·.toNodeKey) }
 
 /-- Send the map ONLY to the pods whose node key is in `keys` (history
     continuation, docs/design-handover-history-continuation.md addendum 2:
@@ -197,6 +240,15 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
 def broadcastTopologyToPods (crName ns : String) (version : Nat) (nodes : List FlareNode)
     (keys : List String) : IO Bool := do
   if keys.isEmpty then return true
+  -- the successor hold (see successorHoldRef): a held successor among `keys`
+  -- is not sent this version
+  let held ← (← successorHoldRef.get) ns version
+  let heldKeys := keys.filter held.contains
+  if !heldKeys.isEmpty then
+    noteHeldBack version
+    IO.eprintln s!"[TopologyBroadcast] SUCCESSOR HOLD: the targeted v{version} is NOT sent to {heldKeys} (its armed version is not confirmed applied by the successor itself)"
+  let keys := keys.filter fun k => !held.contains k
+  if keys.isEmpty then return false
   let pods ← match ← listFlaredPodsE crName ns with
     | .ok ps => pure ps
     | .error e =>
@@ -220,7 +272,7 @@ def broadcastTopologyToPods (crName ns : String) (version : Nat) (nodes : List F
   let tasks ← targets.mapM fun pod =>
     IO.asTask (prio := .dedicated) (sendNodeSyncToNode pod.ip 12121 version nodes)
   let deadline := (← IO.monoMsNow) + 15000
-  let mut confirmed := missing.isEmpty && skipped.isEmpty
+  let mut confirmed := missing.isEmpty && skipped.isEmpty && heldKeys.isEmpty
   for t in tasks do
     let mut finished := false
     for _ in [0:300] do

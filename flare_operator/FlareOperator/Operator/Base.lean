@@ -274,6 +274,46 @@ initialize confWriteDelayRef : IO.Ref (Option (String × Nat)) ← IO.mkRef none
     is persisted before it is sent (TopologyBroadcast.persistedCovers). -/
 initialize persistedVersionRef : IO.Ref Nat ← IO.mkRef 0
 
+/-- The map versions this process started a FULL broadcast of (newest first,
+    the last 32). A handover that armed its successor for a version asks
+    whether that version really went out: a send SKIPPED because the live
+    map moved is not in it (Handover.reopenUnsentFullSend). -/
+initialize broadcastVersionsRef : IO.Ref (List Nat) ← IO.mkRef []
+
+def noteBroadcastVersion (v : Nat) : IO Unit :=
+  broadcastVersionsRef.modify fun l => (v :: l).take 32
+
+/-- The versions whose full broadcast every pod reply-confirmed. A version in
+    `broadcastVersionsRef` only STARTED: a delivery to the successor that
+    failed or was delayed is in the first list and not in this one, and the
+    handover then asks the successor itself (HandoverDrive.armedSendDelivered). -/
+initialize confirmedBroadcastsRef : IO.Ref (List Nat) ← IO.mkRef []
+
+def noteBroadcastConfirmed (v : Nat) : IO Unit :=
+  confirmedBroadcastsRef.modify fun l => (v :: l).take 32
+
+/-- How many targeted sends (the map to chosen pods only: V2 to the prepared
+    replicas of a history continuation) this process started. A caller that
+    compares the count before and after its own send knows whether that send
+    went out or was SKIPPED (the live map moved) or HELD. -/
+initialize targetedSendCountRef : IO.Ref Nat ← IO.mkRef 0
+
+def noteTargetedSend : IO Unit :=
+  targetedSendCountRef.modify (· + 1)
+
+/-- The (version, every target reply-confirmed) of the targeted sends this
+    process finished, newest first (the last 32). The handover compares the
+    version with the V2 its replicas were armed for: a send of another
+    version (the live map moved before it started) does not commit them. -/
+initialize targetedResultsRef : IO.Ref (List (Nat × Bool)) ← IO.mkRef []
+
+def noteTargetedResult (v : Nat) (confirmed : Bool) : IO Unit :=
+  targetedResultsRef.modify fun l => ((v, confirmed) :: l).take 32
+
+/-- (partition, version) of a targeted V2 send this process saw SKIPPED and
+    has not published since; read as `Obs.v2Unsent`. -/
+initialize v2UnsentRef : IO.Ref (List (Nat × Nat)) ← IO.mkRef []
+
 /-- Monotonic time (ms) at which this process entered leader mode; the
     startup grace is measured from it in wall-clock seconds. -/
 initialize leaderSinceMsRef : IO.Ref Nat ← IO.mkRef 0
@@ -453,6 +493,12 @@ def persistLedger (crName ns : String) (before after : ReplicaRepair.Ledger)
 -- ═══════════════════════════════════════════════════════════════════════
 
 initialize handoverRef : IO.Ref Handover.Ledger ← IO.mkRef {}
+
+/-- The sends the handover itself makes of its promoting map to its successor
+    right now, as (successor node key, version): the one map a held successor
+    may receive without being read (HandoverDrive.holdVerdict `.ownSend`).
+    Set around the handover's own publish only, empty otherwise. -/
+initialize handoverOwnSendsRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
 /-- The successor and its recorded binding of the handover whose V2 is being
     committed now (set right before commitPromote; the ledger in
     handoverRef is written only at the end of runHandovers). -/

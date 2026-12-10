@@ -595,6 +595,15 @@ def armRetryDue (e : Entry) (tries : Nat) : Bool :=
   tries < armRetryMax && e.phase == .promoting && !e.hid.isEmpty && e.v2.isSome
     && !e.fullSent && !e.successorArmed
 
+/-- Whether the same round still tries the reopened send again: the FIRST try
+    always (the pass's bound must not turn one skipped version into a whole
+    round of delay: 48543787294 test 6 reached the bound just before the
+    retry, 0 tries, and the next round cost ~2.7 s of master-less window); the
+    later ones only while the pass's bound allows. Each try is itself bounded
+    (one arm, one publish through the usual fences). -/
+def armRetryInBound (tries nowMs boundMs : Nat) : Bool :=
+  tries < armRetryMax && (tries == 0 || nowMs < boundMs)
+
 /-- The version a retry commits, armed for `armedFor + 1` while the live map
     was at `armedFor`: it is committed only when the live map is still there
     (a registration between the arm and the commit bumps it, and the arm then

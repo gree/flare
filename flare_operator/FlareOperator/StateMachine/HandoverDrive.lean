@@ -384,6 +384,12 @@ inductive HoldVerdict
   /-- the successor's own reading says it applied the version it was armed
       for: released -/
   | applied
+  /-- the successor's own reading has no pending record any more: it
+      committed (flared removes the record on the commit of the armed
+      version) or the record expired. Nothing is left that a newer map could
+      turn into an ordinary promotion: released (48543787294 test 6 kept the
+      committed successor held until done) -/
+  | committed
   /-- withheld: another version, or no reading (unreadable fails closed) -/
   | held
   deriving Repr, BEq
@@ -399,6 +405,7 @@ def holdVerdict (cfg : Config) (nowMs : Nat) (e : Entry) (own : Bool) (version :
   else match reading with
     | some r =>
       if appliedArmed e.hid r then .applied
+      else if r.pending == some "-" then .committed
       else if armedForVersion e.hid r version then .armedVersion
       else .held
     | none => .held

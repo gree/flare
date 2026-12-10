@@ -744,8 +744,10 @@ def results : List (String × Bool) := Id.run do
                 && !HandoverDrive.targetedCarried 38 4 4 (some (38, true))
                 && !HandoverDrive.targetedCarried 38 3 4 none)]
   -- the same-round retry of a reopened armed send
-  r := r ++ [("arm retry: a reopened promoting full send (V2 recorded, not sent, not armed) is retried in the same round at most armRetryMax times; the retry commits exactly the version armed (live + 1) and only while the live map has not moved since the arm",
-              Handover.armRetryDue reopened 0 && Handover.armRetryDue reopened (Handover.armRetryMax - 1)
+  r := r ++ [("arm retry: a reopened promoting full send (V2 recorded, not sent, not armed) is retried in the same round at most armRetryMax times, the first try even past the pass's bound; the retry commits exactly the version armed (live + 1) and only while the live map has not moved since the arm",
+              Handover.armRetryInBound 0 9000 5000 && Handover.armRetryInBound 1 4000 5000
+                && !Handover.armRetryInBound 1 5000 5000 && !Handover.armRetryInBound Handover.armRetryMax 0 5000
+                && Handover.armRetryDue reopened 0 && Handover.armRetryDue reopened (Handover.armRetryMax - 1)
                 && !Handover.armRetryDue reopened Handover.armRetryMax
                 && !Handover.armRetryDue armedSent 0
                 && !Handover.armRetryDue { reopened with hid := "" } 0
@@ -801,10 +803,9 @@ def results : List (String × Bool) := Id.run do
                 && !HandoverDrive.holdSuccessor ccfg hNow { armedSent with phase := .committingReplicas }
                 && HandoverDrive.holdSuccessor ccfg (hExp - 1) armedSent
                 && !HandoverDrive.holdSuccessor ccfg hExp armedSent)]
-  r := r ++ [("successor hold: a held successor is left out of a version that is not its armed one (the newer live map, 41, of the failing run), whether it reads undelivered, committed or not at all; everyone else is sent it",
+  r := r ++ [("successor hold: a held successor is left out of a version that is not its armed one (the newer live map, 41, of the failing run), whether it reads undelivered or not at all; everyone else is sent it",
               tgt [armedSent] [] (some rdUn) hNow 41 == ["r1:12121", "other:12121"]
                 && tgt [armedSent] [] (some (rdOf (some (pendA 38)) (some 41))) hNow 41 == ["r1:12121", "other:12121"]
-                && tgt [armedSent] [] (some rdCommitted) hNow 41 == ["r1:12121", "other:12121"]
                 && tgt [armedSent] [] none hNow 41 == ["r1:12121", "other:12121"]
                 && tgt [armedSent] [] (some (rdOf none none)) hNow 41 == ["r1:12121", "other:12121"]
                 && tgt [armedSent] [] (some (rdOf (some (pendA 0)) (some 37))) hNow 38 == ["r1:12121", "other:12121"]
@@ -818,10 +819,12 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.holdVerdict ccfg hNow armedSent true 38 none == .ownSend
                 && HandoverDrive.holdVerdict ccfg hNow armedSent false 38 (some rdUn) == .armedVersion
 )]
-  r := r ++ [("successor hold: released when the successor's OWN reading says it applied the armed version (any later map reaches it); not by a committed (pending gone) reading, an armed-for-another-version one, or another handover's record",
+  r := r ++ [("successor hold: released when the successor's OWN reading says it applied the armed version or no longer holds a pending record (committed, or expired: 48543787294 test 6 read 'pending -' after the commit); not by an armed-for-another-version reading, an unreadable one, or another handover's record",
               tgt [armedSent] [] (some rdApplied) hNow 41 == hAll
                 && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some rdApplied) == .applied
-                && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some rdCommitted) == .held
+                && tgt [armedSent] [] (some rdCommitted) hNow 41 == hAll
+                && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some rdCommitted) == .committed
+                && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some (rdOf none none)) == .held
                 && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some (rdOf (some (pendA 39)) (some 38))) == .held
                 && HandoverDrive.holdVerdict ccfg hNow { armedSent with hid := "p9-other" } false 41 (some rdApplied) == .held
                 && HandoverDrive.appliedArmed hidA rdApplied && !HandoverDrive.appliedArmed hidA rdUn

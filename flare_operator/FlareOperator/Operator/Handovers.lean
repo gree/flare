@@ -1401,7 +1401,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           -- reopened: the next round takes over, as above.
           let mut todo := reopened.map (·.1)
           let mut tries := 0
-          while !todo.isEmpty && tries < Handover.armRetryMax && (← IO.monoMsNow) < bound do
+          while !todo.isEmpty && Handover.armRetryInBound tries (← IO.monoMsNow) bound do
             tries := tries + 1
             let mut commits : List (Nat × Nat) := []
             let mut gone : List Nat := []

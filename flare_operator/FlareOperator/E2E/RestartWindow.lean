@@ -98,13 +98,17 @@ structure PollRec where
   b : Nat
   ip : String
   up : Option Nat
+  /-- the connect was refused (no listener), as opposed to a timeout or a
+      partial answer of a pod that is listening but slow -/
+  refused : Bool := false
   deriving Repr
 
 def parsePollLine (l : String) : Option PollRec :=
   match (l.trim.splitOn " ").filter (!·.isEmpty) with
   | [a, b, ip, up] =>
     match a.toNat?, b.toNat? with
-    | some a, some b => some { a, b, ip, up := if up == "-" then none else up.toNat? }
+    | some a, some b =>
+      some { a, b, ip, up := if up == "-" || up == "refused" then none else up.toNat?, refused := up == "refused" }
     | _, _ => none
   | _ => none
 
@@ -135,6 +139,8 @@ while not os.path.exists(stop):
             for l in buf.decode(errors='replace').split('\\r\\n'):
                 if l.startswith('STAT uptime '):
                     up = l.split()[2]
+        except ConnectionRefusedError:
+            up = 'refused'
         except Exception:
             pass
         b = us()
@@ -160,14 +166,17 @@ def findRestart (target : String) (recs : List PollRec) : Option RestartWindow :
         lastOld := some r.a
   return none
 
-/-- Every other pod answered at every read overlapping (openUs, closeUs), and
-    was read at least once there: inside the window the restarted pod is the
-    only one with no listener, so the refusals are its. `none` = it holds;
-    otherwise the pods that did not answer or were not read. -/
+/-- Every other pod was read at least once overlapping (openUs, closeUs) and
+    never REFUSED a connect there: inside the window the restarted pod is the
+    only one with no listener, so the refusals are its. A read that timed out
+    or got no full answer is a listening pod that is slow (e.g. the successor
+    while its continuation commit is held, 48507504516) and cannot refuse a
+    connect. `none` = it holds; otherwise the pods that refused or were not
+    read. -/
 def othersDown (w : RestartWindow) (others : List String) (recs : List PollRec) : List String :=
   others.filter fun ip =>
     let rs := recs.filter fun r => r.ip == ip && r.b ≥ w.openUs && r.a ≤ w.closeUs
-    rs.isEmpty || rs.any (·.up.isNone)
+    rs.isEmpty || rs.any (·.refused)
 
 /-- The measured window, or why there is none (fail closed). -/
 def measureWindow (target : String) (others : List String) (recs : List PollRec) : Except String RestartWindow :=
@@ -177,7 +186,7 @@ def measureWindow (target : String) (others : List String) (recs : List PollRec)
     if !w.valid then .error s!"the window is inverted or empty (open {w.openUs}, close {w.closeUs})"
     else match othersDown w others recs with
       | [] => .ok w
-      | bad => .error s!"pod(s) {bad} did not answer every poll inside the window (or were not polled): the refusals cannot be attributed to the restarted pod"
+      | bad => .error s!"pod(s) {bad} refused a connect inside the window (or were not polled): the refusals cannot be attributed to the restarted pod"
 
 /-- What the restarting task leaves for the load's verdict (one writer of the
     ref, the restarter; the switch run reads it when its loads are stopped). -/

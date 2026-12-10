@@ -89,10 +89,14 @@ def results : List (String × Bool) := Id.run do
               (findRestart t polls).map (fun w => (w.openUs, w.closeUs)) == some (200, 530))]
   r := r ++ [("restart window: measured when the other pods answered every poll inside it",
               (match measureWindow t [o] polls with | .ok w => w.openUs == 200 && w.closeUs == 530 | .error _ => false))]
-  -- another pod silent inside the window: no window (the refusals could not be attributed)
-  let polls2 := polls.map fun p => if p.ip == o && p.a == 301 then { p with up := none } else p
-  r := r ++ [("restart window: another pod that missed a poll inside the window voids it",
+  -- another pod that REFUSED inside the window: no window (the refusals could not be attributed)
+  let polls2 := polls.map fun p => if p.ip == o && p.a == 301 then { p with up := none, refused := true } else p
+  r := r ++ [("restart window: another pod that refused a connect inside the window voids it",
               (match measureWindow t [o] polls2 with | .ok _ => false | .error _ => true))]
+  -- another pod that is slow (a read timed out) inside the window still listens: the window holds (48507504516)
+  let polls3 := polls.map fun p => if p.ip == o && p.a == 301 then { p with up := none } else p
+  r := r ++ [("restart window: another pod that only timed out (listening, slow) inside the window does not void it",
+              (match measureWindow t [o] polls3 with | .ok w => w.openUs == 200 && w.closeUs == 530 | .error _ => false))]
   -- another pod never polled inside the window: no window
   r := r ++ [("restart window: another pod not polled inside the window voids it",
               (match measureWindow t ["10.0.0.9"] polls with | .ok _ => false | .error _ => true))]
@@ -101,7 +105,9 @@ def results : List (String × Bool) := Id.run do
               (findRestart t (polls.take 8)).isNone && (findRestart t (polls.drop 4)).isNone)]
   -- a new answer before any later one cannot invert: first-new close is after the last old open
   r := r ++ [("restart window: parse of a poll line", (parsePollLine "5 9 10.0.0.1 -").map (·.up.isNone) == some true
-              && (parsePollLine "5 9 10.0.0.1 77").map (·.up) == some (some 77) && (parsePollLine "junk").isNone)]
+              && (parsePollLine "5 9 10.0.0.1 77").map (·.up) == some (some 77) && (parsePollLine "junk").isNone
+              && (parsePollLine "5 9 10.0.0.1 refused").map (fun p => (p.refused, p.up.isNone)) == some (true, true)
+              && (parsePollLine "5 9 10.0.0.1 -").map (·.refused) == some false)]
   return r
 
 end FlareOperator.UnitTestsRestartWindow

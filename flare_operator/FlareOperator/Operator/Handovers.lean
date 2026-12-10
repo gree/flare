@@ -299,7 +299,7 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
   -- finite tail: wait for it (bounded) before deciding (42163241045: the
   -- successor's cursor 16808 vs L 16838, decided at once, no continuation)
   let behind : List HistoryContinuation.ReplicaObs := match lAfter with
-    | some l => obsList.filter (HistoryContinuation.tailBehind l)
+    | some _ => obsList.filter (HistoryContinuation.tailBehind src lBefore lAfter)
     | none => []
   if !behind.isEmpty && now < e.phaseMs + HandoverDrive.tailWaitMs then
     IO.eprintln s!"[flare-operator] {tag}: waiting for {behind.map (fun (r : HistoryContinuation.ReplicaObs) => r.key)} to reach the old master's last sequence {lAfter.getD 0} (their follow cursors {behind.map (fun (r : HistoryContinuation.ReplicaObs) => r.cursor)})"

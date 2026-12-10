@@ -463,20 +463,29 @@ def results : List (String × Bool) := Id.run do
                 && z2.phase == .promoting && za2 == .send && z2.hid == "p0-a1-1100" && !z2.fullSent
                 && zFull.fullSent && z3.phase == .done && za3 == .finish
                 && FlareOperator.HistoryContinuation.releaseReady 500 [] [])]
+  let tsrc : FlareOperator.HistoryContinuation.SourceObs := { latestSeq := some 100, epoch := some "3:e", masterId := some "m" }
   let tb : FlareOperator.HistoryContinuation.ReplicaObs :=
-    { key := "r:12121", cursor := some 90, followState := some "idle", activeSlave := true, ready := true, r3Eligible := true }
-  r := r ++ [("continuation prepare: the tail wait is only for a replica nothing else excludes (a pending repair, a partial or quarantined copy, not Ready / Active / R3 eligible, needs_rebuild are not waited for)",
-              FlareOperator.HistoryContinuation.tailBehind 100 tb
-                && !FlareOperator.HistoryContinuation.tailBehind 90 tb
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with repairPending := true }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with partialCopy := true }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with quarantined := true }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with ready := false }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with activeSlave := false }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with r3Eligible := false }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with needsRebuild := true }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with followState := some "stopped" }
-                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with cursor := none })]
+    { key := "r:12121", bindingAtStart := some "b", bindingNow := some "b", cursor := some 90, followState := some "idle",
+      epoch := some "3:e", masterId := some "m", inFlightFromOld := some 0,
+      activeSlave := true, ready := true, r3Eligible := true }
+  let tw := fun (x : FlareOperator.HistoryContinuation.ReplicaObs) => FlareOperator.HistoryContinuation.tailBehind tsrc (some 100) (some 100) x
+  r := r ++ [("continuation prepare: the tail wait is only for a replica the barrier would accept once its cursor reached L (every other exclusion, and an unstable or unreadable barrier, is not waited for)",
+              tw tb
+                && (FlareOperator.HistoryContinuation.excluded tsrc (some 100) (some 100) { tb with cursor := some 100 }).isNone
+                && !tw { tb with cursor := some 100 } && !tw { tb with cursor := none }
+                && !tw { tb with repairPending := true } && !tw { tb with partialCopy := true }
+                && !tw { tb with quarantined := true } && !tw { tb with ready := false }
+                && !tw { tb with activeSlave := false } && !tw { tb with r3Eligible := false }
+                && !tw { tb with needsRebuild := true } && !tw { tb with followState := some "stopped" }
+                && !tw { tb with bindingAtStart := none } && !tw { tb with bindingNow := none }
+                && !tw { tb with bindingNow := some "other" }
+                && !tw { tb with epoch := some "4:x" } && !tw { tb with epoch := none }
+                && !tw { tb with masterId := some "other" } && !tw { tb with masterId := none }
+                && !tw { tb with inFlightFromOld := some 2 } && !tw { tb with inFlightFromOld := none }
+                && !FlareOperator.HistoryContinuation.tailBehind tsrc (some 99) (some 100) tb
+                && !FlareOperator.HistoryContinuation.tailBehind tsrc none (some 100) tb
+                && !FlareOperator.HistoryContinuation.tailBehind { tsrc with latestSeq := none } (some 100) none tb
+                && !FlareOperator.HistoryContinuation.tailBehind { tsrc with epoch := none } (some 100) (some 100) tb)]
   let (c1, ca1) := step ccfg prep (okObs 1400)
   r := r ++ [("continuation: committingReplicas sends V2 to the prepared replicas only first (sendTargeted)",
               c1.phase == .committingReplicas && ca1 == .sendTargeted)]

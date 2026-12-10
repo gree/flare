@@ -20,8 +20,7 @@ open FlareOperator.E2E.NodeOps
 /-- The restart of one flared, on the LOAD WRITER's wall clock (µs since the
     epoch: the clock of `LoadRec.t0` / `t1`): from just before the test sent
     the TERM to the first poll that found the new process listening (it
-    answers `stats` with an uptime younger than the time since the TERM) and
-    its pod Ready. -/
+    answers `stats` with an uptime younger than the time since the TERM). -/
 structure RestartWindow where
   startUs : Nat
   endUs : Nat

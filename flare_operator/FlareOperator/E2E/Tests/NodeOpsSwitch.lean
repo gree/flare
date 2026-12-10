@@ -2471,8 +2471,11 @@ private def writerClockUs (c : Ctx) : IO (Option Nat) := do
 
 /-- After the TERM at `startUs` (writer clock): poll until the pod's NEW flared
     answers `stats` (its uptime is not older than the time since the TERM, the
-    old process had been up for minutes) and the pod is Ready; the writer's
-    clock at that poll. `none` after 90 s, or when the clock cannot be read. -/
+    old process had been up for minutes); the writer's clock at that poll. A
+    refusal needs a pod with nothing listening, which ends when the new
+    process answers: Readiness lags it by up to the probe's period and is not
+    waited for (48492594948: with Ready the window was 37 s). `none` after
+    90 s, or when the clock cannot be read. -/
 private partial def waitRestarted (c : Ctx) (pod : String) (startUs : Option Nat) (tries : Nat := 300) : IO (Option Nat) := do
   let some a := startUs | return none
   if tries == 0 then return none
@@ -2484,7 +2487,7 @@ private partial def waitRestarted (c : Ctx) (pod : String) (startUs : Option Nat
       | some st =>
         let now ← writerClockUs c
         match (statOf st "uptime").bind (·.toNat?), now with
-        | some up, some n => pure (r.ready && !r.deleting && up * 1000000 ≤ (n - a) + 1000000)
+        | some up, some n => pure (!r.deleting && up * 1000000 ≤ (n - a) + 1000000)
         | _, _ => pure false
       | none => pure false
     | none => pure false
@@ -2515,7 +2518,7 @@ private partial def restartCommitter (c : Ctx) (t0 : String) (stop : IO.Ref Bool
         match startUs, endUs with
         | some a, some b =>
           window.set (some { startUs := a, endUs := b })
-          c.event s!"restart window closes: the new flared of {p.name} answers and the pod is Ready (writer clock {b} us; the window is {(b - a) / 1000} ms)"
+          c.event s!"restart window closes: the new flared of {p.name} answers (writer clock {b} us; the window is {(b - a) / 1000} ms)"
         | _, _ => c.event s!"restart window of {p.name} not measured (start {startUs}, end {endUs}): no refusal is tolerated"
         return some p.name
       | .error e => c.event s!"restart of flared in {p.name} failed: {e.take 200}"; return none

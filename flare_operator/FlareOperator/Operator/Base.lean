@@ -283,6 +283,19 @@ initialize broadcastVersionsRef : IO.Ref (List Nat) ← IO.mkRef []
 def noteBroadcastVersion (v : Nat) : IO Unit :=
   broadcastVersionsRef.modify fun l => (v :: l).take 32
 
+/-- How many targeted sends (the map to chosen pods only: V2 to the prepared
+    replicas of a history continuation) this process started. A caller that
+    compares the count before and after its own send knows whether that send
+    went out or was SKIPPED (the live map moved) or HELD. -/
+initialize targetedSendCountRef : IO.Ref Nat ← IO.mkRef 0
+
+def noteTargetedSend : IO Unit :=
+  targetedSendCountRef.modify (· + 1)
+
+/-- (partition, version) of a targeted V2 send this process saw SKIPPED and
+    has not published since; read as `Obs.v2Unsent`. -/
+initialize v2UnsentRef : IO.Ref (List (Nat × Nat)) ← IO.mkRef []
+
 /-- Monotonic time (ms) at which this process entered leader mode; the
     startup grace is measured from it in wall-clock seconds. -/
 initialize leaderSinceMsRef : IO.Ref Nat ← IO.mkRef 0

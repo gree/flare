@@ -2752,6 +2752,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
           -- the full broadcast of the version stays with the handover's
           -- promoting step (and the pass), so the pending flag is not touched
           IO.eprintln s!"[flare-operator] topology changed ({why}): sending v{v} to {ks} only"
+          noteTargetedSend
           broadcastTopologyToPods crName ns v st.getNodes ks
         | none =>
           let pendingBefore ← pendingBroadcastRef.get

@@ -665,6 +665,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let readyNow := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
       let succEligible := (Handover.successorCandidates st [e.successor] (Int.ofNat e.partition) e.oldMaster
         readyNow repairDests).contains e.successor
+      let unsentV2s ← v2UnsentRef.get
       let obs : Handover.Obs := {
         nowMs := now, successorEligible := succEligible, oldSameProcess,
         oldMapVersion := oldOut.bind (statNat · "node_map_version"),
@@ -681,7 +682,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         -- a complete reply with the binding the demote recorded (addendum 4)
         successorAlive := !e.successorBinding.isEmpty && succBinding == some e.successorBinding
           && (succOut.map statsReplyComplete).getD false,
-        successorEpoch := succOut.bind (statStr · "rocksdb_source_epoch") }
+        successorEpoch := succOut.bind (statStr · "rocksdb_source_epoch"),
+        v2Unsent := match e.v2 with
+          | some v2 => unsentV2s.contains (e.partition, v2)
+          | none => false }
       -- still requested and this successor is not accepted now: another
       -- Active slave the precheck accepts takes its place (nothing was sent)
       if e.phase == .requested && (!succEligible || !succR3 || succBinding.isNone) then
@@ -948,13 +952,66 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             if !targets.isEmpty && e1.v2.isSome && (justCommitted || now >= lastTargeted + 1000) then
               if (← durable e1) then
                 lastTargeted := now
-                let okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo "handover (prepared replicas)" targets
-                IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 sent to the prepared replicas {targets}: reply-confirmed={okSend}"
+                -- a send SKIPPED because the live map moved (a registration
+                -- after the V2 commit) never went out: the replicas stay
+                -- armed for a version that will not be published, and the
+                -- deadline must not read that as "no replica committed".
+                -- The round arms the replicas again for live + 1, commits
+                -- exactly that version only if the live map has not moved
+                -- since, records it (CAS) and sends again, through the same
+                -- fences, at most `armRetryMax` times while the pass's bound
+                -- allows. A send that still did not go out stays unsent
+                -- (Obs.v2Unsent: no rollback for it, the next round retries).
+                let mut okSend := false
+                let mut published := false
+                let mut tries := 0
+                let mut go := true
+                let mut sendNow := true
+                while go do
+                  go := false
+                  if sendNow then
+                    let n0 ← targetedSendCountRef.get
+                    okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo "handover (prepared replicas)" targets
+                    published := (← targetedSendCountRef.get) != n0
+                    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 sent to the prepared replicas {targets}: reply-confirmed={okSend}"
+                    let v2Now := e1.v2.getD 0
+                    if published then
+                      v2UnsentRef.modify (·.filter (· != (e.partition, v2Now)))
+                    else
+                      v2UnsentRef.modify fun l => if l.contains (e.partition, v2Now) then l else ((e.partition, v2Now) :: l).take 32
+                      IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the targeted V2 (v{v2Now}) was NOT published (skipped or held: the live map moved or a gate held it); it is not read as refused"
+                  if !published && Handover.targetedRetryDue e1 tries && (← IO.monoMsNow) < bound then
+                    tries := tries + 1
+                    let liveV := (← stateRef.get).nodeMapVersion
+                    let armedAll ← stepTimed s!"HANDOVER p{e.partition}" s!"arm on {targets.length} prepared replica(s) (retry)" do
+                      parMap targets fun k => do
+                        let r ← podCmdOf k ns (HandoverDrive.armCmd hid (liveV + 1))
+                        pure (HandoverDrive.armOk (r.bind HandoverDrive.historyResult))
+                    if !armedAll.all id then
+                      IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the retry's arm of {hid} for v{liveV + 1} was refused on a prepared replica; the next tick handles it"
+                    else
+                      let xs := e1
+                      let committed ← stateRef.modifyGet fun cur =>
+                        match Handover.armRetryCommit liveV cur.nodeMapVersion with
+                        | some v => (some v, { Handover.apply cur xs with nodeMapVersion := v })
+                        | none => (none, cur)
+                      match committed with
+                      | none =>
+                        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the live map moved again before the retry's commit (armed for v{liveV + 1}, nothing committed); armed again"
+                        sendNow := false
+                        go := true
+                      | some v =>
+                        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 committed as v{v} (retry {tries}, armed for v{liveV + 1}); it goes to the prepared replicas"
+                        v2UnsentRef.modify fun l => ((e.partition, v) :: l.filter (·.1 != e.partition)).take 32
+                        e1 := { e1 with v2 := some v }
+                        if (← durable e1) then
+                          sendNow := true
+                          go := true
                 -- the replicas' commit is read at a short interval right here
                 -- (same predicate as the tick's reading), not a tick later: a
                 -- tick is the pods list, the stats reads and the status write
                 let pollStart ← IO.monoMsNow
-                let mut pending := targets
+                let mut pending := if published then targets else []
                 let mut polls := 0
                 while !pending.isEmpty && polls < 12 && (← IO.monoMsNow) < pollStart + 2500 do
                   if polls > 0 then IO.sleep 150

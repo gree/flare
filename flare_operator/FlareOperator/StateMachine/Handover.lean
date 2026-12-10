@@ -233,6 +233,11 @@ structure Obs where
   successorAlive : Bool := false
   /-- the successor's rocksdb_source_epoch read this tick -/
   successorEpoch : Option String := none
+  /-- this process saw the targeted V2 send to the prepared replicas SKIPPED
+      (the live map moved after the commit: nothing went out) and has not
+      published it since. False = unknown or sent: a restart forgets it, and
+      the deadline then rules as it always did. -/
+  v2Unsent : Bool := false
   deriving Repr
 
 /-- What Main does after a step. -/
@@ -367,6 +372,10 @@ def replaceSuccessor (e : Entry) (now : Nat) : Option Entry :=
 def halt (e : Entry) (why : String) : Entry :=
   { e with reason := s!"HALTED: {why}" }
 
+/-- How long past its deadline a committingReplicas entry whose targeted V2 was
+    never published (skipped) is kept before the deadline rules (`Obs.v2Unsent`). -/
+def unsentGraceMs : Nat := 6000
+
 /-- One step of one entry. Pure: the caller sends a map for `.send` and then
     records its version with `recordSent`. -/
 def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
@@ -483,7 +492,11 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
       ({ toPhase e .rollingBack o.nowMs "the handover could not be prepared (successor, old master or deadline)" with committed := [] }, .send)
     else (e, .prepare)
   | .committingReplicas =>
+    -- a V2 that never went out (its send was SKIPPED) proves nothing about
+    -- the replicas: the deadline does not roll the handover back for it
+    -- until `unsentGraceMs` later; the round re-arms and re-sends meanwhile
     let expired := o.nowMs >= e.demotedMs + cfg.handoverMs
+      && !(o.v2Unsent && o.nowMs < e.demotedMs + cfg.handoverMs + unsentGraceMs)
     let e := { e with committed := (e.committed ++ o.committedKeys.filter (fun k => e.prepared.any (·.1 == k))).eraseDups }
     if e.v2.isNone then (e, .sendTargeted)
     else if e.prepared.all (fun (k, _) => e.committed.contains k) then
@@ -604,6 +617,14 @@ def afterPrepare (e : Entry) (now : Nat) (hid : String) (seq : Nat) (toEpoch mas
   let e := { e with hid, contSeq := some seq, toEpoch, contMasterId := masterId, prepared, committed := [] }
   if hid.isEmpty then { toPhase e .promoting now "the successor could not be prepared: no continuation, the replicas rebuild" with hid := "" }
   else toPhase e .committingReplicas now
+
+/-- The targeted V2 send to the prepared replicas was SKIPPED (not published):
+    the entry is in committingReplicas with V2 recorded and a handover id, and
+    the round has retries left (`armRetryMax`). Each try arms the replicas for
+    live + 1 and commits it as `armRetryCommit` does. -/
+def targetedRetryDue (e : Entry) (tries : Nat) : Bool :=
+  tries < armRetryMax && e.phase == .committingReplicas && !e.hid.isEmpty && e.v2.isSome
+    && e.prepared.any fun (k, _) => !e.committed.contains k
 
 /-- The map an entry's phase asks for, applied to `s`. Requested / aborted
     without V1 change nothing. -/

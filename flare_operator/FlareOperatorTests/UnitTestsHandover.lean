@@ -686,6 +686,22 @@ def results : List (String × Bool) := Id.run do
                 && Handover.armRetryCommit 40 40 == some 41
                 && Handover.armRetryCommit 40 41 == none
                 && Handover.armRetryMax == 3)]
+  -- the targeted V2 send to the prepared replicas skipped: retried in the round, and not a rollback
+  let tgt := { sent with committed := [] }
+  let tlate := tgt.demotedMs + 10000
+  r := r ++ [("targeted retry: a committingReplicas entry with V2 recorded and an uncommitted prepared replica is retried at most armRetryMax times; not once all are committed, without V2 or a hid, or in another phase",
+              Handover.targetedRetryDue tgt 0 && Handover.targetedRetryDue tgt (Handover.armRetryMax - 1)
+                && !Handover.targetedRetryDue tgt Handover.armRetryMax
+                && !Handover.targetedRetryDue { tgt with committed := ["r1:12121", "r2:12121"] } 0
+                && !Handover.targetedRetryDue { tgt with v2 := none } 0
+                && !Handover.targetedRetryDue { tgt with hid := "" } 0
+                && !Handover.targetedRetryDue { tgt with phase := .promoting } 0)]
+  r := r ++ [("targeted skip: past the deadline with no replica committed and the V2 send never published (v2Unsent) the entry is NOT rolled back until unsentGraceMs later (it sends again); a V2 that went out and was not committed rolls back as before",
+              (step ccfg tgt { okObs tlate with zeroCommitProven := true }).1.phase == .rollingBack
+                && (let (x, a) := step ccfg tgt { okObs tlate with zeroCommitProven := true, v2Unsent := true }
+                    x.phase == .committingReplicas && a == .sendTargeted && x.v2 == some 9)
+                && (step ccfg tgt { okObs (tlate + Handover.unsentGraceMs - 1) with zeroCommitProven := true, v2Unsent := true }).1.phase == .committingReplicas
+                && (step ccfg tgt { okObs (tlate + Handover.unsentGraceMs) with zeroCommitProven := true, v2Unsent := true }).1.phase == .rollingBack)]
   r := r ++ [("drive: publish gate — while an entry is committingReplicas a fleet-wide publish is skipped and a targeted one keeps only its prepared replicas (never the successor or other pods); an unread ledger fails closed; otherwise as before",
               HandoverDrive.publishGate true [held] none == .skip
                 && HandoverDrive.publishGate true [held] (some ks) == .only ["r1:12121"]

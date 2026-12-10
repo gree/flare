@@ -2488,7 +2488,7 @@ def heldCommitBoundExceeded (delaySecs : Nat) : ErrorBound :=
 def armedDropDir : String := "/tmp/armed-drop"
 
 def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Bool := false)
-    (exceedsBound : Bool := false) (armedDrop : Bool := false) : IO TestResult := do
+    (exceedsBound : Bool := false) (armedDrop : Bool := false) (armedDropNewer : Bool := false) : IO TestResult := do
   let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
   -- fault injection: the operator's next promoting full broadcast (the one
   -- that carries the version the successor was armed for) leaves the
@@ -2498,7 +2498,8 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
     let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
       | .ok o => pure o.trim | .error _ => pure ""
     if opPod.isEmpty then return .fail "no operator pod to arm the test seam in"
-    match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"mkdir -p {armedDropDir} && touch {armedDropDir}/arm"] with
+    let touchNewer := if armedDropNewer then s!" && touch {armedDropDir}/newer" else ""
+    match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"mkdir -p {armedDropDir} && touch {armedDropDir}/arm{touchNewer}"] with
     | .ok _ => pure ()
     | .error e => return .fail s!"could not arm FLARE_TEST_ARMED_DROP_DIR in {opPod}: {e.take 200}"
   -- delayed successor: the suite sets the seam env on every flared; the
@@ -2583,6 +2584,15 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
       c.art "armed-drop.txt" s!"seam {seam.take 2}\nread {read.take 2}\nreopen {reopen.take 2}\nretry {retry.take 2}\nhalts {halts.take 2}"
       if seam.isEmpty then
         return .fail "precondition: the test seam did not drop the promoting full send to the successor (not armed, or no armed promoting send): the fault was not injected"
+      -- the newer-map variant: the successor got a map ABOVE its armed version
+      -- with its pending record still there (no commit on a newer map): read as
+      -- undelivered, not applied (review of 245b2dd1)
+      if armedDropNewer then
+        let newer := lines.filter fun l => containsSubstr l "TEST SEAM: the newer map" && containsSubstr l "alone"
+        if newer.isEmpty then
+          return .fail "precondition: the newer map was not sent to the successor alone (the seam's newer variant did not run)"
+        if read.any (containsSubstr · "applied") then
+          return .fail s!"the successor on a map above its armed version, its pending still there, was read as applied: {read.take 2}"
       if !read.any (containsSubstr · "undelivered") then
         return .fail s!"the operator did not read the successor as undelivered before re-arming (it must not take a started broadcast for a delivery): {read.take 2}"
       if reopen.isEmpty || retry.isEmpty then
@@ -2781,7 +2791,9 @@ def continuationLoadDroppedSuite : TestSuite :=
     onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
     tests := [{ name := "kubectl delete pod of the MASTER under a write load with the promoting full broadcast not delivered to the successor (test seam: one version) and the live map advancing right after it: the operator reads the successor, arms and sends again in the same round, the continuation does not expire, 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound, the replica commits and keeps following",
-                run := continuationLoadTest c (armedDrop := true) }] }
+                run := continuationLoadTest c (armedDrop := true) },
+              { name := "the same with the NEWER map then reaching the successor alone (test seam): it reads a map above its armed version with its pending record still there, which never commits; the operator reads it as undelivered (not applied), arms and sends again, the continuation does not expire, 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound",
+                run := continuationLoadTest c (armedDrop := true) (armedDropNewer := true) }] }
 
 /-- node-ops-switch-tmpfs-continuation-cordon-master: C1 (cordon + drain of
     the master's worker, the node guard and the cordon move) with three

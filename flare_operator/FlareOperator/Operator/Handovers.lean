@@ -231,11 +231,21 @@ def armedDropArm (successors : List String) : IO (Option String) := do
       IO.eprintln s!"[flare-operator] TEST SEAM: the next full broadcast skips the armed successor {successors} (FLARE_TEST_ARMED_DROP_DIR)"
       pure (some dir)
 
-def armedDropAdvance (stateRef : IO.Ref FlareClusterState) (dir : String) (armed : List (Nat × Nat)) : IO Unit := do
+def armedDropAdvance (stateRef : IO.Ref FlareClusterState) (dir : String) (armed : List (Nat × Nat))
+    (crName ns : String) (successors : List String) : IO Unit := do
   broadcastDropKeysRef.set []
   let v ← stateRef.modifyGet fun cur => (cur.nodeMapVersion + 1, { cur with nodeMapVersion := cur.nodeMapVersion + 1 })
   try IO.FS.writeFile (dir ++ "/dropped") s!"{armed}\n" catch _ => pure ()
   IO.eprintln s!"[flare-operator] TEST SEAM: the promoting map {armed} went out WITHOUT the successor and the live map advanced to v{v} after it (a registration's effect)"
+  -- `<dir>/newer`: the advanced (newer) map then reaches the successor alone,
+  -- so it reads a map above its armed version with its pending still there
+  -- (history_on_map commits on the exact armed version only)
+  let newer : System.FilePath := dir ++ "/newer"
+  if ← newer.pathExists then
+    try IO.FS.removeFile newer catch _ => pure ()
+    let st ← stateRef.get
+    let ok ← broadcastTopologyToPods crName ns st.nodeMapVersion st.getNodes successors
+    IO.eprintln s!"[flare-operator] TEST SEAM: the newer map v{st.nodeMapVersion} was sent to the successor {successors} alone (reply-confirmed={ok}): it is above the armed version"
 
 /-- close lines of the rollback windows whose ledger record is not persisted yet -/
 initialize pendingCloseRef : IO.Ref (List String) ← IO.mkRef []
@@ -1277,7 +1287,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let dropDir ← if armedSends.isEmpty then pure none else
         armedDropArm (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
       let mut confirmed ← publish "handover"
-      if let some dir := dropDir then armedDropAdvance stateRef dir armedSends
+      if let some dir := dropDir then
+        armedDropAdvance stateRef dir armedSends crName ns
+          (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
       let pubEnd ← IO.monoMsNow
       -- an armed version that was never delivered to the successor is not a
       -- sent map: it commits only on that exact version, and nothing else

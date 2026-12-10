@@ -160,7 +160,8 @@ def pendingArmedVersion (pending hid : String) : Option Nat :=
     for (`armedDelivery`). -/
 inductive ArmedDelivery
   /-- it holds its pending of this handover, armed for that version, and its
-      map is at least that version: the map reached it -/
+      map is exactly that version: the map reached it and its commit is under
+      way (flared commits on the exact armed version only) -/
   | applied
   /-- no pending record: it committed (a commit removes the record; flared then
       refuses any arm with `refused:no_pending`), or the record expired. Never
@@ -168,7 +169,9 @@ inductive ArmedDelivery
       happened into an ordinary promotion -/
   | committed
   /-- it still holds its pending but is not armed for that version, or its map
-      is below it: the map never reached it -/
+      is below it, or ABOVE it: the armed map never reached it, or a newer map
+      did, on which `history_on_map` never commits (exact version only), so the
+      pending stays until it is armed for a version that reaches it -/
   | undelivered
   /-- unreadable, or the pending is another handover's -/
   | unknown
@@ -180,7 +183,7 @@ def armedDelivery (hid : String) (armedV : Nat) (r : Reading) : ArmedDelivery :=
   | some "-", _ => .committed
   | some p, some v =>
     if (pendingFrom p hid).isNone then .unknown
-    else if v >= armedV && pendingArmedVersion p hid == some armedV then .applied
+    else if v == armedV && pendingArmedVersion p hid == some armedV then .applied
     else .undelivered
   | some _, none => .unknown
 

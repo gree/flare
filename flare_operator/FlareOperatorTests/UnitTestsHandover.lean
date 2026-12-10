@@ -685,11 +685,14 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.pendingArmedVersion (pendA 0) hidA == some 0
                 && HandoverDrive.pendingArmedVersion (pendA 39) "p9-other" == none
                 && HandoverDrive.pendingArmedVersion "-" hidA == none)]
-  r := r ++ [("armed delivery: still pending below the armed version, or pending armed for another version = undelivered; pending armed for it with the map at it = applied; no record = committed (never unsent); unreadable or another handover's = unknown",
+  r := r ++ [("armed delivery: still pending below or above the armed version, or pending armed for another version = undelivered; pending armed for it with the map exactly at it = applied; no record = committed (never unsent); unreadable or another handover's = unknown",
               HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 39)) (some 37)) == .undelivered
                 && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 38)) (some 41)) == .undelivered
                 && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 0)) (some 41)) == .undelivered
                 && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 39)) (some 39)) == .applied
+                -- review of 245b2dd1 (P1): a newer map over a record still armed for 39 never commits it
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 39)) (some 40)) == .undelivered
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 39)) (some 42)) == .undelivered
                 && HandoverDrive.armedDelivery hidA 39 (rdOf (some "-") (some 37)) == .committed
                 && HandoverDrive.armedDelivery hidA 39 (rdOf (some "-") none) == .committed
                 && HandoverDrive.armedDelivery hidA 39 (rdOf none (some 41)) == .unknown

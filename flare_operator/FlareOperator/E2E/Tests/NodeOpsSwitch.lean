@@ -557,33 +557,42 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
         | .error e => opOk := false; opDetail := s!"could not arm the pods-read failure in {opPod}: {e.take 200}"
         | .ok _ =>
           c.event s!"the handover step's pod reads fail in {opPod} ({podsFailFile})"
-          match ← kubectlLong 180 ["delete", "pod", p.master.name, "-n", ns, "--wait=false"] with
-          | .error e =>
+          -- a pass that checked the seam before the touch may still list the
+          -- pods after the delete (48557377221: it saw the Terminating master
+          -- and handed over); delete only once a pass logged the seam
+          let engaged ← waitForCondition "the handover step logged its failed pod read" 60 do
+            return containsSubstr (← kubectlLogs opPod ns 200) "pods unreadable (TEST SEAM"
+          if !engaged then
             discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
-            opOk := false; opDetail := s!"delete failed: {e.take 200}"
-          | .ok _ =>
-            -- held while the handover cannot observe: the FSM sees the
-            -- Terminating master and must leave it
-            let deferred ← waitForCondition "the drain leaves the Terminating master the handover step did not observe" 60 do
-              return containsSubstr (← kubectlLogs opPod ns 3000) "were not observed by this pass's handover step"
-            IO.sleep 20000
-            let held ← kubectlLogs opPod ns 5000
-            for l in (held.splitOn "\n").filter (fun l => containsSubstr l "HANDOVER" || containsSubstr l "graceful drain" || containsSubstr l "PROMOTION committed") do
-              c.art "operator-while-unobserved.txt" l
-            let oneMapDrain := containsSubstr held "graceful drain: demoting Terminating"
-            let promoted := containsSubstr held "PROMOTION committed"
-            c.event s!"while unobserved: deferral logged={deferred}, one-map drain={oneMapDrain}, promotion committed={promoted}; reads restored"
-            discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
-            if !deferred then
-              opOk := false; opDetail := "the operator never logged deferring the unobserved Terminating master (the seam may not have engaged)"
-            else
-              if oneMapDrain || promoted then
-                checkFail := some s!"while the handover step could not observe, the one-map drain={oneMapDrain} / a promotion={promoted} took the master (see operator-while-unobserved.txt)"
-              let done ← waitForCondition "the ordered handover completes once the pods are readable" 180 do
-                return containsSubstr (← kubectlLogs opPod ns 20000) "HANDOVER p0 done"
-              opDetail := s!"delete accepted; held while unobserved; handover done after reads restored={done}"
-              if !done then
-                checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ "no handover completed after the pods became readable")
+            opOk := false; opDetail := "the handover step never logged the failed pod read (the seam did not engage)"
+          else
+            match ← kubectlLong 180 ["delete", "pod", p.master.name, "-n", ns, "--wait=false"] with
+            | .error e =>
+              discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
+              opOk := false; opDetail := s!"delete failed: {e.take 200}"
+            | .ok _ =>
+              -- held while the handover cannot observe: the FSM sees the
+              -- Terminating master and must leave it
+              let deferred ← waitForCondition "the drain leaves the Terminating master the handover step did not observe" 60 do
+                return containsSubstr (← kubectlLogs opPod ns 3000) "were not observed by this pass's handover step"
+              IO.sleep 20000
+              let held ← kubectlLogs opPod ns 5000
+              for l in (held.splitOn "\n").filter (fun l => containsSubstr l "HANDOVER" || containsSubstr l "graceful drain" || containsSubstr l "PROMOTION committed") do
+                c.art "operator-while-unobserved.txt" l
+              let oneMapDrain := containsSubstr held "graceful drain: demoting Terminating"
+              let promoted := containsSubstr held "PROMOTION committed"
+              c.event s!"while unobserved: deferral logged={deferred}, one-map drain={oneMapDrain}, promotion committed={promoted}; reads restored"
+              discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
+              if !deferred then
+                opOk := false; opDetail := "the operator never logged deferring the unobserved Terminating master (the seam may not have engaged)"
+              else
+                if oneMapDrain || promoted then
+                  checkFail := some s!"while the handover step could not observe, the one-map drain={oneMapDrain} / a promotion={promoted} took the master (see operator-while-unobserved.txt)"
+                let done ← waitForCondition "the ordered handover completes once the pods are readable" 180 do
+                  return containsSubstr (← kubectlLogs opPod ns 20000) "HANDOVER p0 done"
+                opDetail := s!"delete accepted; held while unobserved; handover done after reads restored={done}"
+                if !done then
+                  checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ "no handover completed after the pods became readable")
       | other => opOk := false; opDetail := s!"expected exactly one operator pod, saw {other}"
     | .deleteMasterAbortRetry | .deleteMasterRollbackLoss =>
       let opLogs := fun (_ : Unit) => kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 20000

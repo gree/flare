@@ -1398,9 +1398,13 @@ def waitClusterSettled (cfg : ClusterConfig) (maxSec : Nat := 120) (marginSec : 
     let entries := parseNodeSync sync
     -- every node Active (state 0), not only registered: suites start from
     -- synced slaves (parked-slot / redundant-discard "want 2 Active slaves",
-    -- measurement run 43593886831 went on after 20 s with one still syncing)
+    -- measurement run 43593886831 went on after 20 s with one still syncing).
+    -- A Proxy is state 0 too: a pod held as a Proxy by the rebuild limit is
+    -- not settled (48557377221 parked-slot / redundant-discard: nodes-2 was
+    -- still a Proxy and became a slave after the 10 s margin)
+    let seated := entries.filter fun e => (e.role == 0 || e.role == 1) && e.state == 0
     return entries.length ≥ numPods && countMasters entries ≥ cfg.partitions
-      && entries.all (·.state == 0)
+      && entries.all (·.state == 0) && seated.length ≥ numPods
   if settled then IO.sleep (marginSec * 1000).toUInt32
   else IO.eprintln s!"# {cfg.name} not settled within {maxSec}s; continuing as the fixed wait did"
   return settled

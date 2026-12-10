@@ -124,7 +124,7 @@ while not os.path.exists(stop):
         try:
             s = socket.create_connection((ip, port), timeout=0.3)
             s.settimeout(0.3)
-            s.sendall(b'stats\r\nquit\r\n')
+            s.sendall(b'stats\\r\\nquit\\r\\n')
             buf = b''
             while b'END' not in buf:
                 d = s.recv(4096)
@@ -132,13 +132,13 @@ while not os.path.exists(stop):
                     break
                 buf += d
             s.close()
-            for l in buf.decode(errors='replace').split('\r\n'):
+            for l in buf.decode(errors='replace').split('\\r\\n'):
                 if l.startswith('STAT uptime '):
                     up = l.split()[2]
         except Exception:
             pass
         b = us()
-        f.write('%d %d %s %s\n' % (a, b, ip, up))
+        f.write('%d %d %s %s\\n' % (a, b, ip, up))
     time.sleep(0.005)
 "
 

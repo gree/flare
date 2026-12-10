@@ -1150,7 +1150,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let pubStart ← IO.monoMsNow
       for (p, st0) in v1Sent do
         IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
-      let confirmed ← publish "handover"
+      let mut confirmed ← publish "handover"
       let pubEnd ← IO.monoMsNow
       -- an armed version that was never broadcast (the publish was SKIPPED:
       -- the live map moved after the commit, or HELD) is not a sent map: the
@@ -1171,6 +1171,60 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           handoverRef.set out
           for (p, av) in reopened do
             IO.eprintln s!"[flare-operator] HANDOVER p{p}: the promoting map v{av} the successor was armed for was NOT published (skipped or held: the live map moved or a gate held it); the full send is reopened and the successor is armed again for the version published next"
+          let _ ← persist out
+          -- the same round arms and sends again (at most `armRetryMax`
+          -- times, while the pass's bound allows): a skip is caused by a
+          -- registration, and waiting for the next round (its reads and
+          -- status write) cost ~3 s each. Each try arms the successor for
+          -- live + 1, commits only if the live map is still where the arm
+          -- looked (else nothing is committed and the next try arms again),
+          -- and publishes through the same fences (lease, persisted version,
+          -- publication gate, live-map check). What is not published stays
+          -- reopened: the next round takes over, as above.
+          let mut todo := reopened.map (·.1)
+          let mut tries := 0
+          while !todo.isEmpty && tries < Handover.armRetryMax && (← IO.monoMsNow) < bound do
+            tries := tries + 1
+            let mut commits : List (Nat × Nat) := []
+            for p in todo do
+              let some x := out.entries.find? (·.partition == p) | continue
+              if !Handover.armRetryDue x (tries - 1) then continue
+              let liveV := (← stateRef.get).nodeMapVersion
+              let r ← stepTimed s!"HANDOVER p{p}" "arm on the successor (retry)" <| podCmdOf x.successor ns (HandoverDrive.armCmd x.hid (liveV + 1))
+              let res := r.bind HandoverDrive.historyResult
+              if !HandoverDrive.armOk res then
+                IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retry's arm of {x.hid} for v{liveV + 1} on {x.successor} answered {res.getD "nothing"}; the next round arms it again"
+                continue
+              let committed ← stateRef.modifyGet fun cur =>
+                match Handover.armRetryCommit liveV cur.nodeMapVersion with
+                | some v => (some v, { Handover.apply cur x with nodeMapVersion := v })
+                | none => (none, cur)
+              match committed with
+              | none =>
+                IO.eprintln s!"[flare-operator] HANDOVER p{p}: the live map moved again before the retry's commit (armed for v{liveV + 1}, nothing committed); armed again"
+              | some v =>
+                IO.eprintln s!"[flare-operator] HANDOVER p{p}: promoting map committed as v{v} (retry {tries}, armed for v{liveV + 1})"
+                let x2 := Handover.recordSent { x with successorArmed := true } v
+                out := { entries := out.entries.map fun y => if y.partition == p then x2 else y }
+                led := out
+                handoverRef.set out
+                commits := commits ++ [(p, v)]
+            if !commits.isEmpty then
+              confirmed ← publish "handover"
+              let sentVs ← broadcastVersionsRef.get
+              out := { entries := out.entries.map fun y =>
+                match commits.find? (·.1 == y.partition) with
+                | some (_, v) => Handover.reopenUnsentFullSend y v sentVs
+                | none => y }
+              led := out
+              handoverRef.set out
+              todo := todo.filter fun p => commits.any fun (q, v) => q == p && !sentVs.contains v
+                || !commits.any (·.1 == p)
+              for (p, v) in commits do
+                if sentVs.contains v then
+                  IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retried promoting map v{v} was published (retry {tries})"
+          if !todo.isEmpty then
+            IO.eprintln s!"[flare-operator] HANDOVER {todo}: the promoting full send is still not published after {tries} retries; the next round arms it again"
           let _ ← persist out
       for (p, st0) in v2Sent do
         if confirmed then

@@ -675,6 +675,17 @@ def results : List (String × Bool) := Id.run do
                 && Handover.reopenUnsentFullSend { armedSent with hid := "" } 39 [] == { armedSent with hid := "" }
                 && Handover.reopenUnsentFullSend { armedSent with phase := .done } 39 [] == { armedSent with phase := .done }
                 && (Handover.recordSent { reopened with fullSent := false } 41).fullSent == true)]
+  -- the same-round retry of a reopened armed send
+  r := r ++ [("arm retry: a reopened promoting full send (V2 recorded, not sent, not armed) is retried in the same round at most armRetryMax times; the retry commits exactly the version armed (live + 1) and only while the live map has not moved since the arm",
+              Handover.armRetryDue reopened 0 && Handover.armRetryDue reopened (Handover.armRetryMax - 1)
+                && !Handover.armRetryDue reopened Handover.armRetryMax
+                && !Handover.armRetryDue armedSent 0
+                && !Handover.armRetryDue { reopened with hid := "" } 0
+                && !Handover.armRetryDue { reopened with v2 := none } 0
+                && !Handover.armRetryDue { reopened with phase := .done } 0
+                && Handover.armRetryCommit 40 40 == some 41
+                && Handover.armRetryCommit 40 41 == none
+                && Handover.armRetryMax == 3)]
   r := r ++ [("drive: publish gate — while an entry is committingReplicas a fleet-wide publish is skipped and a targeted one keeps only its prepared replicas (never the successor or other pods); an unread ledger fails closed; otherwise as before",
               HandoverDrive.publishGate true [held] none == .skip
                 && HandoverDrive.publishGate true [held] (some ks) == .only ["r1:12121"]

@@ -569,6 +569,27 @@ def reopenUnsentFullSend (e : Entry) (armedV : Nat) (sent : List Nat) : Entry :=
     { e with fullSent := false, successorArmed := false }
   else e
 
+/-- How many times one round re-arms and re-sends a promoting full send whose
+    armed version was skipped, before it falls back to the reopen (the next
+    round arms it again). -/
+def armRetryMax : Nat := 3
+
+/-- The reopened promoting full send of a continuation (`reopenUnsentFullSend`)
+    is retried within the same round: the entry holds the promotion (V2
+    recorded), has not sent its full map, and its successor is not armed. At
+    most `armRetryMax` tries. -/
+def armRetryDue (e : Entry) (tries : Nat) : Bool :=
+  tries < armRetryMax && e.phase == .promoting && !e.hid.isEmpty && e.v2.isSome
+    && !e.fullSent && !e.successorArmed
+
+/-- The version a retry commits, armed for `armedFor + 1` while the live map
+    was at `armedFor`: it is committed only when the live map is still there
+    (a registration between the arm and the commit bumps it, and the arm then
+    names a version that will not go out: no commit, the next try arms again).
+    The commit is always exactly the version the successor was armed for. -/
+def armRetryCommit (armedFor live : Nat) : Option Nat :=
+  if live == armedFor then some (armedFor + 1) else none
+
 /-- Record the prepare (Main): the successor's S / E' / master_id and the
     prepared replicas with their binding. The successor's own prepare makes
     the continuation: with no other replica prepared (a 2-copy partition)

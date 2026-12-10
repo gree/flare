@@ -297,6 +297,13 @@ def results : List (String × Bool) := Id.run do
                 && drainDeferred (some []) ["m:12121"] ["m:12121"] == [])]
   r := r ++ [("handover: with no observation by the handover step (ledger or pods unreadable), every Terminating Active master is deferred (fail closed); a Terminating slave is not",
               drainDeferred none ["m:12121", "s:12121"] ["m:12121"] == ["m:12121"])]
+  -- 48417530156 (placement-spread 6): a requested handover whose old master
+  -- is gone is dropped, so its successor is not held from that pass's failover
+  r := r ++ [("handover: a requested entry whose old master's pod is gone or replaced is dropped (no map was sent); one still the same process is kept",
+              requestedOldGone fresh false && !requestedOldGone fresh true
+                && blockedKeys { entries := [fresh] } == [fresh.successor])]
+  r := r ++ [("handover: an entry that sent a map is not dropped by that rule (its own abort and rollback decide)",
+              !requestedOldGone (recordSent e1 42) false)]
   -- V1: old master master/down, successor still slave; blocked from refill
   let e1s := recordSent e1 42
   let s1 := apply pair e1s

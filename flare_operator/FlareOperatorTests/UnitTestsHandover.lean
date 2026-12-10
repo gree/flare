@@ -463,6 +463,20 @@ def results : List (String × Bool) := Id.run do
                 && z2.phase == .promoting && za2 == .send && z2.hid == "p0-a1-1100" && !z2.fullSent
                 && zFull.fullSent && z3.phase == .done && za3 == .finish
                 && FlareOperator.HistoryContinuation.releaseReady 500 [] [])]
+  let tb : FlareOperator.HistoryContinuation.ReplicaObs :=
+    { key := "r:12121", cursor := some 90, followState := some "idle", activeSlave := true, ready := true, r3Eligible := true }
+  r := r ++ [("continuation prepare: the tail wait is only for a replica nothing else excludes (a pending repair, a partial or quarantined copy, not Ready / Active / R3 eligible, needs_rebuild are not waited for)",
+              FlareOperator.HistoryContinuation.tailBehind 100 tb
+                && !FlareOperator.HistoryContinuation.tailBehind 90 tb
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with repairPending := true }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with partialCopy := true }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with quarantined := true }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with ready := false }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with activeSlave := false }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with r3Eligible := false }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with needsRebuild := true }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with followState := some "stopped" }
+                && !FlareOperator.HistoryContinuation.tailBehind 100 { tb with cursor := none })]
   let (c1, ca1) := step ccfg prep (okObs 1400)
   r := r ++ [("continuation: committingReplicas sends V2 to the prepared replicas only first (sendTargeted)",
               c1.phase == .committingReplicas && ca1 == .sendTargeted)]

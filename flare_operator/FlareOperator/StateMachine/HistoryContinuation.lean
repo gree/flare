@@ -80,6 +80,19 @@ def excluded (src : SourceObs) (lBefore lAfter : Option Nat) (r : ReplicaObs) : 
       | some c => if c != l then some s!"the follow cursor {c} is not the old master's last sequence {l}" else none
   | _, _, _ => some "the old master's last sequence is unreadable"
 
+/-- A replica the prepare waits for (bounded, `tailWaitMs`) before deciding:
+    its WAL follow is running and its cursor is still below the old master's
+    last sequence `l`, AND nothing but that cursor would exclude it. A replica
+    the barrier excludes anyway (not an Active slave, not Ready, not R3
+    eligible, a partial or quarantined copy, a pending replica repair) is not
+    waited for: the wait would only lengthen the master-less window before it
+    is excluded (wal-standby-retire R1, 48472223890: ~4 s for a replica whose
+    repair was pending, then "not continued (a replica repair is pending)"). -/
+def tailBehind (l : Nat) (r : ReplicaObs) : Bool :=
+  !r.needsRebuild && (r.followState == some "following" || r.followState == some "idle")
+    && (match r.cursor with | some c => c < l | none => false)
+    && r.activeSlave && r.ready && r.r3Eligible && !r.partialCopy && !r.quarantined && !r.repairPending
+
 /-- The replicas to prepare (map order) and the excluded ones with why. -/
 def partition (src : SourceObs) (lBefore lAfter : Option Nat) (rs : List ReplicaObs) :
     List String × List (String × String) :=

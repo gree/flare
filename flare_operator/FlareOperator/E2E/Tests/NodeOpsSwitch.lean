@@ -37,6 +37,7 @@ import FlareOperator.E2E.Setup
 import FlareOperator.E2E.NodeOpsHarness
 import FlareOperator.E2E.LoadWriter
 import FlareOperator.E2E.AbsentWindow
+import FlareOperator.E2E.RestartWindow
 import FlareOperator.Kubectl
 import Std.Data.HashMap
 
@@ -46,6 +47,7 @@ open FlareOperator.E2E
 open FlareOperator.E2E.Helpers
 open FlareOperator.E2E.Setup
 open FlareOperator.E2E.NodeOps
+open FlareOperator.E2E.RestartWindow
 open FlareOperator.Kubectl
 
 /-- 1 partition x 2 replicas, rocksdb, prod-like drain window and PDB, one
@@ -297,6 +299,20 @@ structure SwitchObs where
   errorsAllowed : Bool := false
   /-- errors tolerated within this bound (and reported) -/
   errorBound : Option ErrorBound := none
+  /-- peer-path refusals that the test's own restart of a flared explains
+      (`splitRestartRefusals`): left out of `peer`, never hidden — counted
+      and reported here -/
+  restartRefusals : List LoadRec := []
+  /-- the restart window they were decided against -/
+  restartWindow : Option RestartWindow := none
+  /-- the scenario restarts a flared and its own direct probes of the restarted
+      pod must have been refused inside the window and tolerated (so the
+      tolerance is exercised, not only allowed) -/
+  restartProbeRequired : Bool := false
+  /-- the probes refused, and how many of them were not tolerated -/
+  restartProbeRefused : Nat := 0
+  restartProbeLeft : Nat := 0
+  restartMeasureWhy : String := ""
   /-- the master-absent windows of every handover of the scenario -/
   absent : AbsentWindow.Scan := {}
   /-- fail on an unclosed window or opens and closes that do not match
@@ -316,6 +332,9 @@ def switchVerdict (o : SwitchObs) : Option String :=
   if !o.opOk then some (notSetUp s!"the operation did not complete: {o.opDetail}")
   else if !o.moved then some (notSetUp s!"no pod moved: {o.movedDetail}")
   else if let some why := o.checkFail then some s!"SAFETY: {why}"
+  else if o.restartProbeRequired && (o.restartProbeRefused == 0 || o.restartProbeLeft != 0
+      || o.restartRefusals.length < o.restartProbeRefused) then
+    some s!"RESTART TOLERANCE: the test's own probes of the restarted pod were refused {o.restartProbeRefused} time(s), {o.restartProbeLeft} of them not tolerated, {o.restartRefusals.length} refusal(s) tolerated in all; window {repr o.restartWindow} {o.restartMeasureWhy} (the tolerance must fire: probes refused > 0, all tolerated, none counted as a failure)"
   else match o.missingMaster, o.missingReplicaLater with
   | none, _ => some (unobservable "the final master's copy could not be read")
   | _, none => some (unobservable "the replica's copy could not be read")
@@ -339,7 +358,8 @@ def switchVerdict (o : SwitchObs) : Option String :=
     was counted as `proxy_write_failed` for that replica, which made it no
     successor for a cordon move and failed a handover's drain check. -/
 private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (errorBound : Option ErrorBound := none)
-    (absentChecked : Bool := true) : IO (Except String SwitchObs) := do
+    (absentChecked : Bool := true) (restartWindow : Option (IO.Ref RestartMeasure) := none) :
+    IO (Except String SwitchObs) := do
   match ← c.placement with
   | .error e => return .error e
   | .ok p =>
@@ -814,7 +834,31 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
       match copyOf copies2 replicaPod with
       | some d => pure (some (← recordMissing c "replica-later" acks d))
       | none => pure none
-    let o : SwitchObs := { opOk, opDetail, moved, movedDetail, svc := loadStats svcRes, peer := loadStats peerRes,
+    -- the peer refusals of the test's own flared restart, decided on the
+    -- writer's clock (the window is stamped with it) and counted apart
+    -- (the restarter may still be reading its probe: wait for it, bounded)
+    let mut rm : RestartMeasure := {}
+    if let some ref := restartWindow then
+      rm ← ref.get
+      for _ in [0:150] do
+        if rm.started && !rm.finished then
+          IO.sleep 1000
+          rm ← ref.get
+    let rw := rm.window
+    -- the test's own direct probes of the restarted pod go through the same
+    -- split as the peer writers' records (own worker numbers)
+    let probes := rm.probes.map fun r => { r with w := r.w + probeWorkerBase }
+    let probeRefused := (probes.filter isRefusal).length
+    let (restartRefusals, restRecs) := splitRestartRefusals rw 3 (peerRes.recs ++ probes)
+    let peerRest := restRecs.filter (·.w < probeWorkerBase)
+    let probeLeft := (restRecs.filter fun r => r.w ≥ probeWorkerBase && isRefusal r).length
+    if restartWindow.isSome then
+      c.event s!"restart window {repr rw} ({rm.why}): {restartRefusals.length} refusal(s) tolerated as the restart's own (cap {(rw.map (refusalCap · 3)).getD 0} for 2 peer writers + 1 probe writer); own probes refused {probeRefused}, not tolerated {probeLeft}; {(peerRes.recs.filter isRefusal).length - (restartRefusals.filter (·.w < probeWorkerBase)).length} peer refusal(s) outside it or over the cap stay errors"
+    let o : SwitchObs := { opOk, opDetail, moved, movedDetail, svc := loadStats svcRes,
+                           peer := loadStats { peerRes with recs := peerRest },
+                           restartRefusals, restartWindow := rw,
+                           restartProbeRequired := restartWindow.isSome, restartProbeRefused := probeRefused,
+                           restartProbeLeft := probeLeft, restartMeasureWhy := rm.why,
                            svcByPod := errorsByPod ips svcRs, peerByPod := errorsByPod ips peerRs,
                            missingMaster := mm, missingReplica := mr, missingReplicaLater := mrLater,
                            redundant := red, newMaster := newM, checkFail,
@@ -825,6 +869,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                            absentBoundMs := absentBoundMs c.cfg }
     c.art "report.txt" (o.svc.summary "svc")
     c.art "report.txt" (o.peer.summary "peer")
+    if restartWindow.isSome then
+      c.art "report.txt" s!"refusals tolerated as the flared restart's own (peer writers + own probes {o.restartProbeRefused}): {o.restartRefusals.length} (window {repr o.restartWindow}; {(o.restartRefusals.map (·.t0)).min?.getD 0}..{(o.restartRefusals.map (·.t1)).max?.getD 0} us epoch)"
     c.art "report.txt" (absentSummary absent (absentBoundMs c.cfg))
     return .ok o
 
@@ -840,7 +886,8 @@ private def podIncarnations (c : Ctx) : IO (List (String × String × String × 
   | .error _ => return []
 
 def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (errorBound : Option ErrorBound := none)
-    (injectedRestarts : Option (IO.Ref (List String)) := none) (absentChecked : Bool := true) : IO TestResult := do
+    (injectedRestarts : Option (IO.Ref (List String)) := none) (absentChecked : Bool := true)
+    (restartWindow : Option (IO.Ref RestartMeasure) := none) : IO TestResult := do
   -- a flared that restarts INSIDE its pod (same UID) during an operation
   -- that only replaces or keeps pods is no part of the operation
   -- (41278035134: a master's flared died with no log line): recorded before
@@ -849,7 +896,7 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
   let inc0 ← podIncarnations c
   for (n, u, r, cid, last) in inc0 do
     IO.eprintln s!"# [{c.test}] before: {n} uid {u} restarts {r} container {cid} lastState.terminated {last}"
-  let run ← switchRun c op noreplyDeletes errorBound absentChecked
+  let run ← switchRun c op noreplyDeletes errorBound absentChecked restartWindow
   let inc1 ← podIncarnations c
   let mut unexpected : List String := []
   -- a restart the test itself injected (history continuation: flared of the
@@ -870,7 +917,7 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
   | .error e => return .fail e
   | .ok o =>
     IO.eprintln s!"# [{c.test}] {absentSummary o.absent o.absentBoundMs}"
-    IO.eprintln s!"# [{c.test}] {op.label}: operation ok={o.opOk} ({o.opDetail}); moved={o.moved} ({o.movedDetail}); master -> {o.newMaster}; redundancy={o.redundant}; missing on master {o.missingMaster}, on replica {o.missingReplica} when settled and {o.missingReplicaLater} 120 s later; {o.svc.summary "svc"}; errors by pod {o.svcByPod}; {o.peer.summary "peer"}; errors by pod {o.peerByPod}"
+    IO.eprintln s!"# [{c.test}] {op.label}: operation ok={o.opOk} ({o.opDetail}); moved={o.moved} ({o.movedDetail}); master -> {o.newMaster}; redundancy={o.redundant}; missing on master {o.missingMaster}, on replica {o.missingReplica} when settled and {o.missingReplicaLater} 120 s later; {o.svc.summary "svc"}; errors by pod {o.svcByPod}; {o.peer.summary "peer"}; errors by pod {o.peerByPod}; peer refusals tolerated as the flared restart's own {o.restartRefusals.length}"
     match switchVerdict o with
     | some why => return .fail why
     | none => return .pass
@@ -2439,12 +2486,28 @@ private def flaredLogSince (ns pod t0 : String) : IO String := do
     | .ok o => pure o | .error _ => pure ""
   return prev ++ "\n" ++ cur
 
+/-- Read the poller's log (writer clock) from the load writer pod. -/
+private def pollLog (c : Ctx) : IO (List PollRec) := do
+  match ← kubectl ["exec", loadWriterPod c, "-n", c.cfg.«namespace», "--", "cat", "/tmp/rpoll.log"] with
+  | .ok o => return (o.splitOn "\n").filterMap parsePollLine
+  | .error _ => return []
+
+/-- Start the poller (every serving pod's `stats` every ~10 ms on the writers'
+    clock, `pollerScript`); false when it could not be started. -/
+private def startPoller (c : Ctx) (ips : List String) : IO Bool := do
+  let pod := loadWriterPod c
+  let ns := c.cfg.«namespace»
+  let cmd := s!"cat > /tmp/rpoll.py <<'RP_EOF'\n{pollerScript}RP_EOF\nrm -f /tmp/rpoll-stop /tmp/rpoll.log; nohup python3 /tmp/rpoll.py /tmp/rpoll-stop /tmp/rpoll.log {c.cfg.flarePort} {" ".intercalate ips} >/tmp/rpoll.out 2>&1 &"
+  match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", cmd] with
+  | .ok _ => return true
+  | .error e => c.event s!"the restart poller could not start: {e.take 200}"; return false
+
 /-- Restart flared (container restart, the pod and its data directory stay)
     of the first pod whose log says it COMMITTED the continued history as a
     replica — i.e. inside the window in which the delayed successor has not
     committed yet. Returns the pod, or none when `stop` was set first. -/
 private partial def restartCommitter (c : Ctx) (t0 : String) (stop : IO.Ref Bool)
-    (restarted : IO.Ref (List String)) : IO (Option String) := do
+    (restarted : IO.Ref (List String)) (window : IO.Ref RestartMeasure) : IO (Option String) := do
   if ← stop.get then return none
   let ns := c.cfg.«namespace»
   for p in (← c.pods).getD [] do
@@ -2454,11 +2517,58 @@ private partial def restartCommitter (c : Ctx) (t0 : String) (stop : IO.Ref Bool
       -- recorded first: the precondition check of switchTest must expect it
       restarted.set [p.name]
       c.event s!"{p.name} committed the continued history as a replica; restarting its flared inside the successor's delay window"
-      match ← kubectl ["exec", "-n", ns, p.name, "-c", "flared", "--", "sh", "-c", "kill -TERM 1"] with
-      | .ok _ => return some p.name
-      | .error e => c.event s!"restart of flared in {p.name} failed: {e.take 200}"; return none
+      -- the window is MEASURED on the load writer's clock by a poller that
+      -- reads `stats` of every serving pod every ~10 ms (RestartWindow.lean):
+      -- it opens at the last poll the old flared answered and closes at the
+      -- first poll the new one answered. The test's own direct probe (a
+      -- writer against this pod's IP, same program and records as the peer
+      -- writers) runs through it, so the refusals the tolerance explains
+      -- exist in every run.
+      let others := ((← c.pods).getD []).filter fun q => q.name != p.name && q.ready && !q.deleting && !q.ip.isEmpty
+      let otherIps := others.map (·.ip)
+      window.modify fun m => { m with started := true }
+      let polling ← startPoller c (p.ip :: otherIps)
+      let probing ← c.startLoad "rprobe" p.ip 1 100
+      -- wait for the first read of the old flared before the TERM
+      let mut seenOld := false
+      for _ in [0:50] do
+        if polling && !seenOld then
+          if (← pollLog c).any (fun r => r.ip == p.ip && r.up.isSome) then seenOld := true
+          else IO.sleep 200
+      let mut termOk := false
+      if seenOld && probing then
+        match ← kubectl ["exec", "-n", ns, p.name, "-c", "flared", "--", "sh", "-c", "kill -TERM 1"] with
+        | .ok _ => termOk := true
+        | .error e => c.event s!"restart of flared in {p.name} failed: {e.take 200}"
+      else c.event s!"restart of {p.name} not started (poller {polling}, old flared read {seenOld}, probe {probing}): no TERM sent"
+      if !termOk then
+        discard <| kubectl ["exec", loadWriterPod c, "-n", ns, "--", "sh", "-c", "touch /tmp/rpoll-stop /tmp/lw-stop-rprobe"]
+        window.modify fun m => { m with finished := true, why := "the TERM was not sent" }
+        return none
+      c.event s!"TERM sent to {p.name}; polling every ~10 ms on the writer clock"
+      -- until the new flared answers (the old one had been up for minutes)
+      let mut recs : List PollRec := []
+      let mut meas : Except String RestartWindow := .error "the new flared did not answer within 90 s"
+      for _ in [0:180] do
+        if (findRestart p.ip recs).isNone then
+          IO.sleep 500
+          recs ← pollLog c
+      meas := measureWindow p.ip otherIps recs
+      discard <| kubectl ["exec", loadWriterPod c, "-n", ns, "--", "sh", "-c", "touch /tmp/rpoll-stop"]
+      -- the probe ends with the window
+      let probeRes ← c.stopLoad "rprobe" 1
+      match meas with
+      | .ok w =>
+        c.event s!"restart window of {p.name}: open {w.openUs} us, close {w.closeUs} us (writer clock), {(w.closeUs - w.openUs) / 1000} ms; {recs.length} polls, other pods {otherIps} answered every one inside it"
+        window.modify fun m => { m with window := some w, why := s!"{(w.closeUs - w.openUs) / 1000} ms", pollLines := recs.length }
+      | .error why =>
+        c.event s!"restart window of {p.name} not measured: {why}: no refusal is tolerated"
+        window.modify fun m => { m with why := why, pollLines := recs.length }
+      c.art "restart-poll.txt" (String.intercalate "\n" (recs.map fun r => s!"{r.a} {r.b} {r.ip} {r.up}"))
+      window.modify fun m => { m with finished := true, probes := (probeRes.map (·.recs)).getD [] }
+      return some p.name
   IO.sleep 500
-  restartCommitter c t0 stop restarted
+  restartCommitter c t0 stop restarted window
 
 /-- The errors that a held successor commit may cause, and why this bound.
     A write that reaches the partition between the demote and the
@@ -2511,8 +2621,9 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
         s!"echo {delaySecs} > {historyCommitDelayFile}"]
   let stop ← IO.mkRef false
   let restarted ← IO.mkRef ([] : List String)
+  let window ← IO.mkRef ({} : RestartMeasure)
   let restarter ← if restartInWindow then
-      some <$> IO.asTask (restartCommitter c t0 stop restarted)
+      some <$> IO.asTask (restartCommitter c t0 stop restarted window)
     else pure none
   let bound : Option ErrorBound :=
     -- a hold within W = 20 s must cause no error; a restarted replica cannot
@@ -2523,6 +2634,7 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
     else some (heldCommitBound delaySecs)
   let r ← switchTest c .deleteMaster (injectedRestarts := some restarted) (errorBound := bound)
     (absentChecked := delaySecs == 0 && !restartInWindow)
+    (restartWindow := if restartInWindow then some window else none)
   stop.set true
   let restartedPod : Option String ← match restarter with
     | some t => match ← IO.wait t with
@@ -2752,7 +2864,12 @@ def continuationLoadDelayedSuite : TestSuite :=
     continuation evidence and not treat the successor still at the old
     master_id/epoch as another history: no rebuild, no replica repair, it keeps
     following after the successor commits, 0 acknowledged writes missing,
-    copies equal. -/
+    copies equal. The restart itself refuses connections (the pod stays Ready
+    while its listener is gone, and the peer writers reach it through the
+    all-pods Service): peer-path `ConnectionRefusedError:111` inside the
+    measured restart window are counted apart and reported, not errors
+    (`splitRestartRefusals`, E2E/RestartWindow.lean); outside it, on the client
+    path, or over the cap they fail as before. -/
 def continuationLoadRestartSuite : TestSuite :=
   let cfg := { cfgOf "node-hc-loadr" true false with
     replicas := 3, operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on")],

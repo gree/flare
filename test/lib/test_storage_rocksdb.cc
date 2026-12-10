@@ -1319,7 +1319,17 @@ void test_history_replica_prepare_commit_is_atomic_and_survives_restart() {
 	cut_assert_equal_string("armed", res.c_str());
 	cut_assert_equal_int(0, s->history_arm("p0-a1-1", 77, res));
 	cut_assert_equal_string("already", res.c_str());
-	cut_assert_equal_int(-1, s->history_arm("p0-a1-1", 78, res));
+	// an uncommitted arm for another version is replaced (the operator arms
+	// again for the version it really publishes when its send was skipped):
+	// the map of the old version no longer commits
+	cut_assert_equal_int(0, s->history_arm("p0-a1-1", 78, res));
+	cut_assert_equal_string("armed", res.c_str());
+	cut_assert_equal_int(0, s->history_on_map(0, "succ:12121", "me:12121", 77));
+	cut_assert_true(s->get_pending_history(p));
+	cut_assert_equal_int(0, s->history_arm("p0-a1-1", 77, res));
+	cut_assert_equal_string("armed", res.c_str());
+	cut_assert_equal_int(0, s->history_on_map(0, "succ:12121", "me:12121", 78));
+	cut_assert_true(s->get_pending_history(p));
 	// another map version, or this node being the successor: no commit
 	cut_assert_equal_int(0, s->history_on_map(0, "succ:12121", "me:12121", 76));
 	cut_assert_equal_int(0, s->history_on_map(0, "succ:12121", "succ:12121", 77));
@@ -1331,6 +1341,9 @@ void test_history_replica_prepare_commit_is_atomic_and_survives_restart() {
 	cut_assert_equal_int(4242, (int)s->get_repl_last_lsn());
 	cut_assert_equal_string("new-master-id", s->get_rebuilt_from_master_id().c_str());
 	cut_assert_false(s->get_pending_history(p));
+	// committed: no arm (for any version) can make it commit again
+	cut_assert_equal_int(-1, s->history_arm("p0-a1-1", 79, res));
+	cut_assert_equal_string("refused:no_pending", res.c_str());
 	// and it is durable
 	s->close();
 	cut_assert_equal_int(0, s->open());

@@ -330,6 +330,106 @@ def publishGate (known : Bool) (ents : List Entry) (keys : Option (List String))
       else .only (ks.filter fun k => held.any fun e => e.prepared.any (·.1 == k))
 
 -- ═══════════════════════════════════════════════════════════════════════
+-- the successor hold (review decision, option B)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- The successor's own reading confirms it APPLIED the version it is armed
+    for: its pending record is of this handover, armed for a version above 0,
+    and its map is exactly that version (`armedDelivery` = `.applied`, with the
+    armed version taken from the record itself). The only confirmation there
+    is: no broadcast's reply, no other pod's reading. -/
+def appliedArmed (hid : String) (r : Reading) : Bool :=
+  match r.pending, r.version with
+  | some p, some v =>
+    (pendingFrom p hid).isSome
+      && (match pendingArmedVersion p hid with | some a => a > 0 && a == v | none => false)
+  | _, _ => false
+
+/-- The successor's pending record of this handover is armed for exactly
+    `version`: a send of that version is the armed send. -/
+def armedForVersion (hid : String) (r : Reading) (version : Nat) : Bool :=
+  match r.pending with
+  | some p => version > 0 && (pendingFrom p hid).isSome && pendingArmedVersion p hid == some version
+  | none => false
+
+/-- When flared drops the pending record by itself (the pending grace past the
+    handover's own deadline, the same instant `Handover.step` reads as "the
+    continuation expired"). From then on there is nothing left to protect. -/
+def holdExpiresAt (cfg : Config) (e : Entry) : Nat := e.demotedMs + cfg.handoverMs + cfg.pendingGraceMs
+
+/-- The entry's successor is HELD: a continuation in `promoting` with V2
+    recorded whose promoting full send is not yet recorded sent (the arm may
+    already be on the successor, the ledger not yet written: a restart there
+    must not open it) or whose successor was armed; until the pending record
+    expires. Everything here is persisted state (`status.handovers`:
+    phase, hid, v2, fullSent, successorArmed, demotedMs): a restart or a
+    leader change derives the same hold. -/
+def holdSuccessor (cfg : Config) (nowMs : Nat) (e : Entry) : Bool :=
+  e.phase == .promoting && !e.hid.isEmpty && e.v2.isSome
+    && (e.successorArmed || !e.fullSent) && nowMs < holdExpiresAt cfg e
+
+/-- Why a send of `version` may or may not reach an entry's successor. -/
+inductive HoldVerdict
+  /-- no hold: another phase (completed, aborted, rolled back, committing, …),
+      no continuation, or no armed/unsent promoting send -/
+  | notHeld
+  /-- the pending record expired (flared dropped it): nothing left to protect;
+      the existing expiry rule of `Handover.step` applies -/
+  | expired
+  /-- the handover's own promoting send of exactly this version (the full send
+      just armed for it, or the ordinary promotion after a refused arm) -/
+  | ownSend
+  /-- the successor's own reading says this version is the one it is armed for -/
+  | armedVersion
+  /-- the successor's own reading says it applied the version it was armed
+      for: released -/
+  | applied
+  /-- withheld: another version, or no reading (unreadable fails closed) -/
+  | held
+  deriving Repr, BEq
+
+/-- The verdict for one entry and one send of `version`. `own` = the handover
+    is itself sending this version to this successor now; `reading` = the
+    successor's own fresh reading (`none` = not readable). -/
+def holdVerdict (cfg : Config) (nowMs : Nat) (e : Entry) (own : Bool) (version : Nat)
+    (reading : Option Reading) : HoldVerdict :=
+  if e.phase != .promoting || e.hid.isEmpty || e.v2.isNone || !(e.successorArmed || !e.fullSent) then .notHeld
+  else if nowMs >= holdExpiresAt cfg e then .expired
+  else if own then .ownSend
+  else match reading with
+    | some r =>
+      if appliedArmed e.hid r then .applied
+      else if armedForVersion e.hid r version then .armedVersion
+      else .held
+    | none => .held
+
+/-- The successors whose reading a send of `version` needs: held entries'
+    successors that are not sent their own version by the handover. -/
+def holdReadKeys (cfg : Config) (nowMs : Nat) (ents : List Entry) (own : List (String × Nat))
+    (version : Nat) : List String :=
+  (ents.filter fun e => holdSuccessor cfg nowMs e && !own.contains (e.successor, version)).map (·.successor)
+
+/-- The successors a send of `version` leaves out. -/
+def heldSuccessors (cfg : Config) (nowMs : Nat) (ents : List Entry) (own : List (String × Nat))
+    (readings : List (String × Reading)) (version : Nat) : List String :=
+  (ents.filterMap fun e =>
+    if holdVerdict cfg nowMs e (own.contains (e.successor, version)) version (readings.lookup e.successor) == .held
+    then some e.successor else none).eraseDups
+
+/-- The targets of a send of `version` among `all` (node keys): everyone but the
+    held successors. -/
+def sendTargets (cfg : Config) (nowMs : Nat) (ents : List Entry) (own : List (String × Nat))
+    (readings : List (String × Reading)) (version : Nat) (all : List String) : List String :=
+  let held := heldSuccessors cfg nowMs ents own readings version
+  all.filter fun k => !held.contains k
+
+/-- The successors held by persisted state alone (no reading: a superset of
+    what a send leaves out, since a reading can only release). Used where no
+    send is made: the pass's re-send triggers. -/
+def holdKeysPersisted (cfg : Config) (nowMs : Nat) (ents : List Entry) : List String :=
+  (ents.filter (holdSuccessor cfg nowMs)).map (·.successor)
+
+-- ═══════════════════════════════════════════════════════════════════════
 -- flared commands and replies
 -- ═══════════════════════════════════════════════════════════════════════
 

@@ -2584,15 +2584,46 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
       c.art "armed-drop.txt" s!"seam {seam.take 2}\nread {read.take 2}\nreopen {reopen.take 2}\nretry {retry.take 2}\nhalts {halts.take 2}"
       if seam.isEmpty then
         return .fail "precondition: the test seam did not drop the promoting full send to the successor (not armed, or no armed promoting send): the fault was not injected"
-      -- the newer-map variant: the successor got a map ABOVE its armed version
-      -- with its pending record still there (no commit on a newer map): read as
-      -- undelivered, not applied (review of 245b2dd1)
+      -- the newer-map variant (review decision, option B): a newer live map that
+      -- names the successor master is offered to it while its armed version is
+      -- unconfirmed. The successor hold blocks it; the successor's own reading
+      -- shows it did not get it; the armed version (re-armed and re-sent)
+      -- reaches it; the continuation then completes on the continuation epoch
+      -- (no expiry, no HALTED, no fallback to an ordinary promotion)
       if armedDropNewer then
-        let newer := lines.filter fun l => containsSubstr l "TEST SEAM: the newer map" && containsSubstr l "alone"
-        if newer.isEmpty then
-          return .fail "precondition: the newer map was not sent to the successor alone (the seam's newer variant did not run)"
+        let offered := lines.filter fun l => containsSubstr l "TEST SEAM: the newer map v" && containsSubstr l "was offered to the successor"
+        let some offerLine := offered.head?
+          | return .fail "precondition: the newer map was not offered to the successor (the seam's newer variant did not run)"
+        let numAfter := fun (l needle : String) =>
+          (((l.splitOn needle).drop 1).headD "").takeWhile Char.isDigit |>.toNat?
+        let some newerV := numAfter offerLine "the newer map v"
+          | return .fail s!"could not read the newer map's version from {offerLine.take 200}"
+        let some succV := numAfter offerLine "the successor reads map v"
+          | return .fail s!"could not read the successor's map version from {offerLine.take 300}"
+        -- the un-armed newer map was blocked from the successor: the operator log says so, and the successor itself reads a map below it
+        let blocked := lines.filter fun l => containsSubstr l "SUCCESSOR HOLD: the targeted v" && containsSubstr l s!"v{newerV} is NOT sent to"
+        c.art "armed-drop-newer.txt" s!"offered {offerLine.take 300}\nblocked {blocked.take 2}"
+        if blocked.isEmpty then
+          return .fail s!"the un-armed newer map v{newerV} was not blocked from the successor (no SUCCESSOR HOLD line for it): {offerLine.take 300}"
+        if succV >= newerV then
+          return .fail s!"the successor reads map v{succV}, the un-armed newer v{newerV} reached it: {offerLine.take 300}"
         if read.any (containsSubstr · "applied") then
-          return .fail s!"the successor on a map above its armed version, its pending still there, was read as applied: {read.take 2}"
+          return .fail s!"the successor was read as applied before it was armed again: {read.take 2}"
+        -- later maps reach the successor only after the arm is confirmed:
+        -- its re-armed version reached it (the handover's own send), and any
+        -- release of the hold after the blocked map comes after that
+        let idx := fun (pred : String → Bool) => lines.findIdx? pred
+        let blockedAt := idx fun l => containsSubstr l "SUCCESSOR HOLD: the targeted v" && containsSubstr l s!"v{newerV} is NOT sent to"
+        let reachedAt := idx fun l => containsSubstr l "reached the successor (retry"
+        let releasedAt := idx fun l => containsSubstr l "SUCCESSOR HOLD RELEASED"
+        match blockedAt, reachedAt with
+        | some b, some rch =>
+          if rch < b then
+            return .fail "the re-armed version reached the successor before the newer map was offered: the race was not exercised"
+          if let some rel := releasedAt then
+            if rel < rch then
+              return .fail "the hold was released before the re-armed version reached the successor"
+        | _, _ => return .fail s!"no retried send reached the successor after the blocked map: blocked {blockedAt}, reached {reachedAt}"
       if !read.any (containsSubstr · "undelivered") then
         return .fail s!"the operator did not read the successor as undelivered before re-arming (it must not take a started broadcast for a delivery): {read.take 2}"
       if reopen.isEmpty || retry.isEmpty then
@@ -2792,7 +2823,7 @@ def continuationLoadDroppedSuite : TestSuite :=
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
     tests := [{ name := "kubectl delete pod of the MASTER under a write load with the promoting full broadcast not delivered to the successor (test seam: one version) and the live map advancing right after it: the operator reads the successor, arms and sends again in the same round, the continuation does not expire, 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound, the replica commits and keeps following",
                 run := continuationLoadTest c (armedDrop := true) },
-              { name := "the same with the NEWER map then reaching the successor alone (test seam): it reads a map above its armed version with its pending record still there, which never commits; the operator reads it as undelivered (not applied), arms and sends again, the continuation does not expire, 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound",
+              { name := "the same with a NEWER live map then offered to the successor alone while its armed version is unconfirmed (test seam): the successor hold blocks it (operator log, and the successor's own map version stays below it), the operator reads the successor as undelivered, arms and sends again, only that armed send reaches it, the continuation completes on the continuation epoch (no expiry, no HALTED, no ordinary promotion), 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound",
                 run := continuationLoadTest c (armedDrop := true) (armedDropNewer := true) }] }
 
 /-- node-ops-switch-tmpfs-continuation-cordon-master: C1 (cordon + drain of

@@ -2760,11 +2760,15 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
           let pendingBefore ← pendingBroadcastRef.get
           IO.eprintln s!"[flare-operator] topology changed ({why}): broadcasting v{v} now"
           noteBroadcastVersion v
-          let confirmed ← broadcastTopologyToAllPods crName ns v st.getNodes
+          let outcome ← broadcastTopologyToAllPods crName ns v st.getNodes
+          let confirmed := outcome.confirmed
           if confirmed then noteBroadcastConfirmed v
           recordTopologyBroadcast metrics
           updateNodeMapVersion metrics v
-          pendingBroadcastRef.set (pendingTopologyAfterAttempt pendingBefore v confirmed)
+          -- a successor the hold left out is not a failed delivery to retry
+          -- every pass: the pod that were sent it settle it (releaseHeldBack
+          -- owes the successor the live map once it is released)
+          pendingBroadcastRef.set (pendingTopologyAfterAttempt pendingBefore v outcome.settled)
           pure confirmed
     finally
       endPublication gate
@@ -3908,7 +3912,16 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   -- `some v` = a committed send was suppressed OR lacked confirmation from
   -- at least one listed target. Kept as the earliest outstanding version;
   -- retries always send the latest committed map, not a queued stale map.
+  -- the successor hold: once nothing holds a withheld successor back any
+  -- more, the live map is owed to it (pending flag); while it does, nothing
+  -- is re-sent for its sake
+  releaseHeldBack stateRef pendingBroadcastRef ns
   let pendingBefore ← pendingBroadcastRef.get
+  -- ... and a held successor is not a node "that has not confirmed the map"
+  -- either: the re-send triggers below leave it out (it would otherwise be
+  -- re-sent every pass, and every pass would leave it out again)
+  let holdKeys ← heldSuccessorKeys
+  let heldKeys := heldKeys.filter fun k => !holdKeys.contains k
   -- A node held by the replica-repair ledger has not yet reported the map
   -- that demoted it; re-send the current map every pass until it does.
   -- flared accepts an equal version (only an OLDER one is ignored), so a
@@ -3934,7 +3947,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   let readyKeys := (← podAddrsRef.get).map (·.1)
   let unconfirmedActive := finalState.nodeMap.filter (fun kv =>
     (kv.2.role == FlareRole.Master || kv.2.role == FlareRole.Slave)
-      && kv.2.state == FlareState.Active && !readyKeys.contains kv.1)
+      && kv.2.state == FlareState.Active && !readyKeys.contains kv.1 && !holdKeys.contains kv.1)
   if !unconfirmedActive.isEmpty && finalVersion == oldVersion && pendingBefore.isNone && heldKeys.isEmpty then
     IO.eprintln s!"[flare-operator] re-sending v{finalVersion}: {unconfirmedActive.length} node(s) are Active in the map but their pods are not Ready yet (activation not applied locally)"
   let triggers : BroadcastTriggers := {
@@ -4025,7 +4038,8 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
             IO.eprintln s!"[flare-operator] topology changed (v{oldVersion} → v{finalVersion}), broadcasting"
             inSendBarrier finalVersion
             noteBroadcastVersion finalVersion
-            let confirmed ← broadcastTopologyToAllPods crName ns finalVersion finalState.getNodes
+            let outcome ← broadcastTopologyToAllPods crName ns finalVersion finalState.getNodes
+            let confirmed := outcome.confirmed
             if confirmed then noteBroadcastConfirmed finalVersion
             recordTopologyBroadcast metrics
             updateNodeMapVersion metrics finalVersion
@@ -4047,7 +4061,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
               let moves ← tcpMapMovesBetween finalVersion afterVersion
               let src := if moves.isEmpty then "no TCP report recorded for it — moved by this process" else "; ".intercalate moves
               IO.eprintln s!"[flare-operator] WARNING: the live map moved to v{afterVersion} DURING the send of v{finalVersion}: {src}. The next pass publishes v{afterVersion}"
-            pendingBroadcastRef.set (pendingTopologyAfterAttempt pendingBefore finalVersion confirmed)
+            pendingBroadcastRef.set (pendingTopologyAfterAttempt pendingBefore finalVersion outcome.settled)
             if !confirmed then
               IO.eprintln s!"[flare-operator] topology delivery unconfirmed (v{finalVersion}); retained for retry through the lease fence"
         finally
@@ -5255,6 +5269,8 @@ def main (args : List String) : IO Unit := do
     IO.eprintln "[flare-operator] WARNING: replica repair ledger UNAVAILABLE at start; repair actions and drop accounting are HELD until a read succeeds — never starting from an empty ledger over a possibly pending request"
   -- Do not rely on an in-memory pending flag surviving the old process.
   -- Republish the current committed map on startup through the same fence.
+  -- every send of a node map asks the successor hold first (Handovers.successorHolds)
+  successorHoldRef.set successorHolds
   let pendingBroadcastRef ← IO.mkRef (some (← stateRef.get).nodeMapVersion)
   let topologyAuditRef ← IO.mkRef ({} : TopologyObservation.Audit)
   let downCyclesRef ← IO.mkRef ([] : List (String × Nat))

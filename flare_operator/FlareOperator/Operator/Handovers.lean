@@ -210,6 +210,68 @@ def armedSendReached (pods : List Bridge.PodInfo) (ns : String) (x : Handover.En
     IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: the promoting map v{av} was broadcast but not confirmed by every pod; the successor {x.successor} reads: {seen}"
   pure (HandoverDrive.armedSendDelivered x.hid av started confirmed rd)
 
+/-- THE SUCCESSOR HOLD (review decision, option B; the hook of
+    `successorHoldRef`, asked by every full and targeted send of a node map).
+    The node keys a send of `version` leaves out: the successors of the
+    continuations in `promoting` whose armed send is not confirmed applied BY
+    THE SUCCESSOR ITSELF (HandoverDrive.holdVerdict). The ledger is the
+    persisted `status.handovers` (the operator reads it back after a restart
+    or a leader change, and publication waits for it: `v2Gate`), so the hold
+    is derived, not remembered. A successor that is not readable stays held.
+    Delay is the cost; nothing here falls back to an ordinary promotion. -/
+def successorHolds (ns : String) (version : Nat) : IO (List String) := do
+  if !(← historyContinuationOn) then return []
+  let cfg : Handover.Config := { continuation := true }
+  let now ← IO.monoMsNow
+  let ents := (← handoverRef.get).entries
+  let own ← handoverOwnSendsRef.get
+  let mut readings : List (String × HandoverDrive.Reading) := []
+  for k in (HandoverDrive.holdReadKeys cfg now ents own version).eraseDups do
+    let r ← contReading [] k ns
+    if r.pending.isSome then readings := readings ++ [(k, r)]
+  let held := HandoverDrive.heldSuccessors cfg now ents own readings version
+  for e in ents do
+    let rd := readings.lookup e.successor
+    match HandoverDrive.holdVerdict cfg now e (own.contains (e.successor, version)) version rd with
+    | .notHeld => pure ()
+    | v =>
+      let seen := match rd with
+        | some r => s!"pending {r.pending.getD "?"}, map v{r.version.getD 0}"
+        | none => "not read"
+      IO.eprintln s!"[flare-operator] SUCCESSOR HOLD p{e.partition}: send of v{version} to {e.successor}: {reprStr v} (successor reads: {seen})"
+  pure held
+
+/-- The successors held by the persisted ledger alone (no reading): the pass
+    does not re-send the map for their sake while they are held. -/
+def heldSuccessorKeys : IO (List String) := do
+  if !(← historyContinuationOn) then return []
+  let cfg : Handover.Config := { continuation := true }
+  pure (HandoverDrive.holdKeysPersisted cfg (← IO.monoMsNow) (← handoverRef.get).entries)
+
+/-- Runs the handover's own publish with the sends it makes to its successors
+    named (they are the one map a held successor is sent). -/
+def withOwnSends {α : Type} (xs : List (String × Nat)) (act : IO α) : IO α := do
+  handoverOwnSendsRef.set xs
+  try act finally handoverOwnSendsRef.set []
+
+/-- The pass, once per pass and only while a send was withheld from a held
+    successor (`heldBackRef`): reads the successor again (one `stats` per held
+    successor, no broadcast) and, once nothing holds it back any more — it
+    confirmed it applied the armed version, or the handover left `promoting`
+    (done, aborted, rolled back) or its pending record expired — owes it the
+    live map: the pending flag is set, so the next send of the pass publishes
+    it to every pod. While it is still held nothing is sent for its sake, so
+    the hold costs one read per pass, not a re-broadcast. -/
+def releaseHeldBack (stateRef : IO.Ref FlareClusterState) (pendingBroadcastRef : IO.Ref (Option Nat))
+    (ns : String) : IO Unit := do
+  let some hb ← heldBackRef.get | return
+  let live := (← stateRef.get).nodeMapVersion
+  let held ← successorHolds ns live
+  if held.isEmpty then
+    heldBackRef.set none
+    pendingBroadcastRef.modify fun p => some (p.getD live)
+    IO.eprintln s!"[flare-operator] SUCCESSOR HOLD RELEASED: nothing holds a successor back any more (applied, or the handover left promoting, or its pending record expired); v{live} (v{hb} was withheld) is published to every pod now"
+
 /-- TEST SEAM (FLARE_TEST_ARMED_DROP_DIR, a directory in the operator's
     container; unset in production: one getEnv). When `<dir>/arm` exists and
     this tick's promoting full send armed a successor, the arm file is
@@ -237,15 +299,20 @@ def armedDropAdvance (stateRef : IO.Ref FlareClusterState) (dir : String) (armed
   let v ← stateRef.modifyGet fun cur => (cur.nodeMapVersion + 1, { cur with nodeMapVersion := cur.nodeMapVersion + 1 })
   try IO.FS.writeFile (dir ++ "/dropped") s!"{armed}\n" catch _ => pure ()
   IO.eprintln s!"[flare-operator] TEST SEAM: the promoting map {armed} went out WITHOUT the successor and the live map advanced to v{v} after it (a registration's effect)"
-  -- `<dir>/newer`: the advanced (newer) map then reaches the successor alone,
-  -- so it reads a map above its armed version with its pending still there
-  -- (history_on_map commits on the exact armed version only)
+  -- `<dir>/newer`: the advanced (newer) map is then OFFERED to the successor
+  -- alone, as a pass's broadcast would reach it before the operator armed it
+  -- again: a map above its armed version, naming it master. Without the hold
+  -- the successor takes the ordinary promotion on it (history_on_promotion
+  -- commits on the exact armed version only: 48488183997). The successor hold
+  -- must block it; the line records what the successor itself reads after.
   let newer : System.FilePath := dir ++ "/newer"
   if ← newer.pathExists then
     try IO.FS.removeFile newer catch _ => pure ()
     let st ← stateRef.get
     let ok ← broadcastTopologyToPods crName ns st.nodeMapVersion st.getNodes successors
-    IO.eprintln s!"[flare-operator] TEST SEAM: the newer map v{st.nodeMapVersion} was sent to the successor {successors} alone (reply-confirmed={ok}): it is above the armed version"
+    for k in successors do
+      let r ← contReading [] k ns
+      IO.eprintln s!"[flare-operator] TEST SEAM: the newer map v{st.nodeMapVersion} was offered to the successor {k} alone (sent={ok}); the successor reads map v{r.version.getD 0}, pending {r.pending.getD "?"}"
 
 /-- close lines of the rollback windows whose ledger record is not persisted yet -/
 initialize pendingCloseRef : IO.Ref (List String) ← IO.mkRef []
@@ -656,6 +723,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- (partition, version) the successor was armed for in this tick's
     -- promoting full send (the version the commit carried)
     let mut armedSends : List (Nat × Nat) := []
+    -- the promoting full sends of continuations this tick commits, as
+    -- (successor, version): the one map a held successor is sent (own sends)
+    let mut ownSends : List (String × Nat) := []
     let mut transit := false
     for e in led.entries do
       let st ← stateRef.get
@@ -1197,6 +1267,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           -- between the arm and this commit otherwise, and the successor
           -- would wait for a version that never goes out (kept unsent: the
           -- next step arms for the new live version)
+          -- the successor hold lets the handover's own send through: the full
+          -- send armed for exactly this version, or the ordinary promotion
+          -- after a refused arm; a version other than the armed one is held
+          if contFull && (!contArmed || v == armedV) then ownSends := ownSends ++ [(e1.successor, v)]
           if contArmed then
             if v == armedV then armedSends := armedSends ++ [(e.partition, armedV)]
             else IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the live map moved before the promoting map was committed (armed v{armedV}, committed v{v}): the full send is not recorded; the successor is armed again for the version published next"
@@ -1286,7 +1360,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- successor out, and the round waits for the live map to advance
       let dropDir ← if armedSends.isEmpty then pure none else
         armedDropArm (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
-      let mut confirmed ← publish "handover"
+      let mut confirmed ← withOwnSends ownSends (publish "handover")
       if let some dir := dropDir then
         armedDropAdvance stateRef dir armedSends crName ns
           (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
@@ -1369,7 +1443,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 handoverRef.set out
                 commits := commits ++ [(p, v)]
             if !commits.isEmpty then
-              confirmed ← publish "handover"
+              confirmed ← withOwnSends (commits.filterMap fun (p, v) =>
+                  (out.entries.find? (·.partition == p)).map fun y => (y.successor, v)) (publish "handover")
               -- the same evidence as for the first send: a retried map counts
               -- as sent when every pod confirmed it or the successor's reading
               -- does not say it missed it

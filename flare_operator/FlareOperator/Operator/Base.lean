@@ -493,6 +493,12 @@ def persistLedger (crName ns : String) (before after : ReplicaRepair.Ledger)
 -- ═══════════════════════════════════════════════════════════════════════
 
 initialize handoverRef : IO.Ref Handover.Ledger ← IO.mkRef {}
+
+/-- The sends the handover itself makes of its promoting map to its successor
+    right now, as (successor node key, version): the one map a held successor
+    may receive without being read (HandoverDrive.holdVerdict `.ownSend`).
+    Set around the handover's own publish only, empty otherwise. -/
+initialize handoverOwnSendsRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
 /-- The successor and its recorded binding of the handover whose V2 is being
     committed now (set right before commitPromote; the ledger in
     handoverRef is written only at the end of runHandovers). -/

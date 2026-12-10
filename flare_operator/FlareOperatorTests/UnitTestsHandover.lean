@@ -758,6 +758,74 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.publishGate false [] none == .skip
                 && HandoverDrive.publishGate false [] (some ks) == .skip
                 && HandoverDrive.holdsV2 held && !HandoverDrive.holdsV2 prom && !HandoverDrive.holdsV2 { held with phase := .done })]
+  -- the successor hold (option B): an armed successor is left out of every map but its armed one
+  let hs := armedSent.successor
+  let hNow := armedSent.demotedMs + 1000
+  let hExp := HandoverDrive.holdExpiresAt ccfg armedSent
+  let hAll := [hs, "r1:12121", "other:12121"]
+  let rdUn := rdOf (some (pendA 38)) (some 37)       -- armed for v38, its map still below: the armed map has not reached it
+  let rdApplied := rdOf (some (pendA 38)) (some 38)  -- armed for v38 and the map exactly there: applied
+  let rdCommitted := rdOf (some "-") (some 38)       -- pending gone: it committed (or expired): not read as applied
+  let tgt := fun (ents : List Entry) (own : List (String × Nat)) (rd : Option HandoverDrive.Reading) (now v : Nat) =>
+    HandoverDrive.sendTargets ccfg now ents own (match rd with | some x => [(hs, x)] | none => []) v hAll
+  r := r ++ [("successor hold: a promoting continuation whose successor is armed (or whose promoting send is not recorded yet) holds it; no hid, no V2, another phase, an armed entry past the pending deadline do not",
+              HandoverDrive.holdSuccessor ccfg hNow armedSent
+                && HandoverDrive.holdSuccessor ccfg hNow { armedSent with fullSent := false, successorArmed := false }
+                && HandoverDrive.holdSuccessor ccfg hNow { armedSent with fullSent := false }
+                && !HandoverDrive.holdSuccessor ccfg hNow { armedSent with fullSent := true, successorArmed := false }
+                && !HandoverDrive.holdSuccessor ccfg hNow { armedSent with hid := "" }
+                && !HandoverDrive.holdSuccessor ccfg hNow { armedSent with v2 := none }
+                && !HandoverDrive.holdSuccessor ccfg hNow { armedSent with phase := .committingReplicas }
+                && HandoverDrive.holdSuccessor ccfg (hExp - 1) armedSent
+                && !HandoverDrive.holdSuccessor ccfg hExp armedSent)]
+  r := r ++ [("successor hold: a held successor is left out of a version that is not its armed one (the newer live map, 41, of the failing run), whether it reads undelivered, committed or not at all; everyone else is sent it",
+              tgt [armedSent] [] (some rdUn) hNow 41 == ["r1:12121", "other:12121"]
+                && tgt [armedSent] [] (some (rdOf (some (pendA 38)) (some 41))) hNow 41 == ["r1:12121", "other:12121"]
+                && tgt [armedSent] [] (some rdCommitted) hNow 41 == ["r1:12121", "other:12121"]
+                && tgt [armedSent] [] none hNow 41 == ["r1:12121", "other:12121"]
+                && tgt [armedSent] [] (some (rdOf none none)) hNow 41 == ["r1:12121", "other:12121"]
+                && tgt [armedSent] [] (some (rdOf (some (pendA 0)) (some 37))) hNow 38 == ["r1:12121", "other:12121"]
+                && HandoverDrive.heldSuccessors ccfg hNow [armedSent] [] [(hs, rdUn)] 41 == [hs])]
+  r := r ++ [("successor hold: the armed send still reaches it — the handover's own send of that version (no reading needed), and any send of the version its own pending record is armed for",
+              tgt [armedSent] [(hs, 38)] none hNow 38 == hAll
+                && tgt [armedSent] [(hs, 38)] none hNow 41 == ["r1:12121", "other:12121"]
+                && tgt [armedSent] [(hs, 38)] (some rdUn) hNow 38 == hAll
+                && tgt [armedSent] [] (some rdUn) hNow 38 == hAll
+                && tgt [armedSent] [] (some rdUn) hNow 39 == ["r1:12121", "other:12121"]
+                && HandoverDrive.holdVerdict ccfg hNow armedSent true 38 none == .ownSend
+                && HandoverDrive.holdVerdict ccfg hNow armedSent false 38 (some rdUn) == .armedVersion
+)]
+  r := r ++ [("successor hold: released when the successor's OWN reading says it applied the armed version (any later map reaches it); not by a committed (pending gone) reading, an armed-for-another-version one, or another handover's record",
+              tgt [armedSent] [] (some rdApplied) hNow 41 == hAll
+                && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some rdApplied) == .applied
+                && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some rdCommitted) == .held
+                && HandoverDrive.holdVerdict ccfg hNow armedSent false 41 (some (rdOf (some (pendA 39)) (some 38))) == .held
+                && HandoverDrive.holdVerdict ccfg hNow { armedSent with hid := "p9-other" } false 41 (some rdApplied) == .held
+                && HandoverDrive.appliedArmed hidA rdApplied && !HandoverDrive.appliedArmed hidA rdUn
+                && !HandoverDrive.appliedArmed hidA (rdOf (some (pendA 0)) (some 0)))]
+  r := r ++ [("successor hold: released when the handover leaves promoting (done, aborted, rolled back) and when the pending record expires (the existing expiry rule of Handover.step applies)",
+              tgt [{ armedSent with phase := .done }] [] (some rdUn) hNow 41 == hAll
+                && tgt [{ armedSent with phase := .aborted }] [] none hNow 41 == hAll
+                && tgt [{ armedSent with phase := .rollingBack }] [] none hNow 41 == hAll
+                && tgt [armedSent] [] (some rdUn) hExp 41 == hAll
+                && HandoverDrive.holdVerdict ccfg hExp armedSent false 41 (some rdUn) == .expired
+                && HandoverDrive.holdVerdict ccfg hNow { armedSent with phase := .done } false 41 none == .notHeld
+                && HandoverDrive.holdKeysPersisted ccfg hNow [armedSent, { armedSent with phase := .done, successor := "x:1" }] == [hs]
+                && (HandoverDrive.holdKeysPersisted ccfg hNow [{ armedSent with phase := .done }]).isEmpty)]
+  -- restart / leader change: the hold is derived from the persisted ledger alone
+  let persisted := Ledger.fromJson? ({ entries := [armedSent] } : Ledger).toJson
+  let unpersisted := Ledger.fromJson? ({ entries := [{ armedSent with fullSent := false, successorArmed := false }] } : Ledger).toJson
+  let doneP := Ledger.fromJson? ({ entries := [{ armedSent with phase := .done }] } : Ledger).toJson
+  r := r ++ [("successor hold: survives a restart or a leader change — read back from status.handovers (phase, hid, V2, fullSent, successorArmed, demotedMs) the same successor is held with no in-memory state, also when the crash fell between the arm and the status write (promoting send not recorded); a done ledger holds nothing",
+              (persisted.map fun l => HandoverDrive.holdKeysPersisted ccfg hNow l.entries) == some [hs]
+                && (persisted.map fun l => tgt l.entries [] (some rdUn) hNow 41) == some ["r1:12121", "other:12121"]
+                && (unpersisted.map fun l => HandoverDrive.holdKeysPersisted ccfg hNow l.entries) == some [hs]
+                && (doneP.map fun l => HandoverDrive.holdKeysPersisted ccfg hNow l.entries) == some []
+                && persisted.map (·.entries) == some [armedSent])]
+  r := r ++ [("successor hold: a hold on one partition does not touch another's pods; two entries hold two successors; the arm refused (promotion recorded sent, not armed) holds nothing",
+              HandoverDrive.heldSuccessors ccfg hNow [armedSent, { armedSent with partition := 4, successor := "s2:12121" }] [] [] 41 == [hs, "s2:12121"]
+                && HandoverDrive.heldSuccessors ccfg hNow [armedSent, { armedSent with partition := 4, successor := "s2:12121" }] [("s2:12121", 41)] [] 41 == [hs]
+                && HandoverDrive.heldSuccessors ccfg hNow [{ armedSent with fullSent := true, successorArmed := false }] [] [] 41 == [])]
   r := r ++ recoveryResults
   r := r ++ chainResults
   return r

@@ -383,6 +383,48 @@ private def t5 : IO TestResult := do
   if (← newMasterItems 1) != 0 then return .fail "the new master of partition 1 holds data: only partition 0 was pushed"
   return .pass
 
+/-- The replicas' follow state and node map, for a failure message: pod, partition, role, follow state. -/
+private def replicaDiag (nodes : List (String × String × Bool × Nat)) : IO String := do
+  let mut parts : List String := []
+  for (pod, ip, isMaster, part) in nodes do
+    let fs := (← statsOf newCfg ip).bind (fun o => statOf o "repl_follow_state")
+    parts := parts ++ [s!"{pod} p{part} {if isMaster then "master" else "replica"} follow={fs.getD "?"}"]
+  return String.intercalate "; " parts
+
+/-- The (pod, partition, role) assignment of a node map snapshot, for the log. -/
+private def replicaPlacement (nodes : List (String × String × Bool × Nat)) : String :=
+  ", ".intercalate (nodes.map fun (pod, _, m, p) => s!"{pod}=p{p}/{if m then "master" else "replica"}")
+
+/-- Whether every replica equals the master of the partition it belongs to NOW (one node map snapshot per call binds each
+    replica to its partition and that partition's master, and must be unchanged after the comparison: after a restore the replica repair can rebuild a replica into the other
+    partition), is following, and each partition has its expected replicas. `none` = yes, else why not. -/
+private def replicasMatchNow (c : Ctx) : IO (Option String) := do
+  -- one snapshot of the node map binds every replica to its partition AND to
+  -- that partition's master (no second read of the master: a replica moved
+  -- by repair between two reads would mix an old assignment with a new
+  -- master), and the snapshot must still hold after the comparison
+  let nodes ← nodesOf newCfg
+  for p in parts do
+    let n := (nodes.filter fun (_, _, isMaster, part) => part == p && !isMaster).length
+    if n != newCfg.replicas - 1 then
+      return some s!"partition {p} has {n} replica(s), expected {newCfg.replicas - 1}"
+  for (pod, ip, isMaster, part) in nodes do
+    if !isMaster then
+      let some (_, mIp, _, _) := nodes.find? (fun (_, _, m, q) => m && q == part)
+        | return some s!"no master for partition {part} (of {pod})"
+      let some mCopy ← c.ownCopy mIp | return some s!"the master copy of partition {part} could not be read"
+      let some rc ← c.ownCopy ip | return some s!"the copy of {pod} could not be read"
+      let (missing, extra) := diffCopies mCopy rc
+      if missing != 0 || extra != 0 then
+        return some s!"{pod} (partition {part}) differs from its master: {missing} missing or other value, {extra} extra"
+      let fs := (← statsOf newCfg ip).bind (fun o => statOf o "repl_follow_state")
+      if fs != some "following" then
+        return some s!"{pod} (partition {part}) equals its master but its follow state is {fs.getD "?"}"
+  let after ← nodesOf newCfg
+  if after != nodes then
+    return some s!"the node map changed during the comparison (before {replicaPlacement nodes}, after {replicaPlacement after}); compared again"
+  return none
+
 /-- The other partition from the other configuration (as another host would). -/
 private def t6 : IO TestResult := do
   let c := ctxOf newCfg "t6-restore-partition-1-from-the-other-configuration"
@@ -410,13 +452,14 @@ private def t6 : IO TestResult := do
     if missing != 0 || extra != 0 then
       return .fail s!"partition {p}: the new master differs from the standby: {missing} missing or with another value, {extra} extra"
     allMaster := allMaster ++ mCopy
-    for (pod, ip, isMaster, part) in ← nodesOf newCfg do
-      if part == p && !isMaster then
-        let equal ← waitForCondition s!"{pod}'s copy equals the master's" 180 do
-          match ← c.ownCopy ip with
-          | some rc => return diffCopies mCopy rc == (0, 0)
-          | none => return false
-        if !equal then return .fail s!"the replica {pod} does not hold the master's copy"
+  -- replicas: each against the master of the partition it belongs to now, re-read on every check
+  let whyRef ← IO.mkRef (none : Option String)
+  let equal ← waitForCondition "every replica equals its current partition's master and follows it" 180 do
+    let w ← replicasMatchNow c
+    whyRef.set w
+    return w.isNone
+  if !equal then
+    return .fail s!"a replica does not hold its current master's copy ({(← whyRef.get).getD "?"}); node map: {← replicaDiag (← nodesOf newCfg)}"
   let lost := missingAcks acked allMaster
   if !lost.isEmpty then
     return .fail s!"{lost.length} ACKed write(s) of the source are not in the new cluster (first: {(lost.head?.map (·.key)).getD "?"})"

@@ -199,6 +199,34 @@ private def stateField (pod key : String) : IO (Option String) := do
 private def following (pod : String) : IO Bool := do
   return (← stateField pod "phase") == some "following" && (← statusField pod "phase") == some "following"
 
+/-- The user's reset of partition 0 (`flared --wal-standby-reset`): the only way a held copy is replaced. -/
+private def resetCopy (pod reason : String) : IO Bool := do
+  match ← sx pod s!"flared --wal-standby-reset /data/standby.conf 0 {reason} 2>&1" with
+  | .ok o =>
+    IO.println s!"  reset {pod}: {o.trim.replace "\n" " | "}"
+    return true
+  | .error e =>
+    IO.eprintln s!"# the reset of {pod} failed: {e.trim.take 400}"
+    return false
+
+/-- What an ordinary switch or restart of the master (no history continuation: no preparing phase, no arm) does
+    to an external standby since ba9ddb0e: it HOLDS its copy with a reason (it never takes a snapshot by itself),
+    and the user's reset takes the new one. The hold is checked here, so that a change of that behaviour fails
+    at the switch and not later as a precondition; the follower ends `following` for the next test.
+    `none` = done, else what is wrong. -/
+private def holdThenReset (c : Ctx) (pod reason : String) : IO (Option String) := do
+  let held ← waitForCondition s!"{pod} holds its copy" 300 do
+    return (← statusField pod "hold") == some "1" && (← statusField pod "phase") == some "hold"
+  if !held then
+    return some s!"{pod} did not hold after the ordinary switch (status {(← status pod).getD "none"})"
+  let hr := (← statusField pod "hold_reason").getD ""
+  c.event s!"{pod} HOLDS after the switch: reason {if hr.isEmpty then "-" else hr}, kind {(← statusField pod "hold_kind").getD "-"}"
+  if hr.isEmpty then return some s!"{pod} holds without a reason (status {(← status pod).getD "none"})"
+  if !(← resetCopy pod reason) then return some s!"the reset of {pod} failed"
+  if !(← waitForCondition s!"{pod} follows after the user's reset" 480 (following pod)) then
+    return some s!"{pod} did not take a new snapshot after the reset (status {(← status pod).getD "none"})"
+  return none
+
 private def stopStandby (pod : String) : IO Bool := do
   discard <| sx pod "touch /data/pause; kill -TERM $(cat /data/pid) 2>/dev/null; true"
   waitForCondition s!"the follower in {pod} is gone" 90 do
@@ -563,6 +591,8 @@ private def t6 : IO TestResult := do
     | some m => return efMetric m "ever_contacted" aIp == some 1
     | none => return false
   if !back then return .fail s!"{aIp} did not reconnect to the restarted master"
+  -- the restart is an ordinary handover: the standby holds (epoch_mismatch) until the user's reset
+  if let some why ← holdThenReset c podA "e2e-caps-t6" then return .fail why
   return .pass
 
 /-- Whether a /metrics text carries any per-peer external follower series. -/
@@ -638,15 +668,15 @@ private def t8 : IO TestResult := do
   if nodeGauge om "master" != some 0 then
     return .fail s!"the old master {m1Pod} exports master {repr (nodeGauge om "master")} after the switch"
   if hasPeerSeries om then return .fail s!"the old master {m1Pod} still exports per-peer series"
+  -- the switch is an ordinary handover: the standby holds until the user's reset
+  if let some why ← holdThenReset c podA "e2e-caps-t8" then return .fail why
   return .pass
 
 /-- T9: a long snapshot serve counts as contact: snapshot_active 1, age 0, ever_contacted 1. -/
 private def t9 : IO TestResult := do
   let c := ctx "t9-snapshot-active"
   let aIp ← peerIp podA
-  -- let the previous test's follower settle, then force a fresh seed of A
-  if !(← waitForCondition s!"{podA} follows" 600 (following podA)) then
-    return .fail (notSetUp s!"{podA} is not following (status {(← status podA).getD "none"})")
+  -- a fresh seed of A whatever its state (following or held): stop it and wipe its data dir (the latch goes too)
   if !(← stopStandby podA) then return .fail "the follower did not stop"
   discard <| sx podA "rm -rf /data/p0/* && mkdir -p /data/p0"
   let some (_, mIp) ← master | return .fail (notSetUp "no master in the operator's map")

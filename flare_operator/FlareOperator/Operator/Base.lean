@@ -274,6 +274,15 @@ initialize confWriteDelayRef : IO.Ref (Option (String × Nat)) ← IO.mkRef none
     is persisted before it is sent (TopologyBroadcast.persistedCovers). -/
 initialize persistedVersionRef : IO.Ref Nat ← IO.mkRef 0
 
+/-- The map versions this process started a FULL broadcast of (newest first,
+    the last 32). A handover that armed its successor for a version asks
+    whether that version really went out: a send SKIPPED because the live
+    map moved is not in it (Handover.reopenUnsentFullSend). -/
+initialize broadcastVersionsRef : IO.Ref (List Nat) ← IO.mkRef []
+
+def noteBroadcastVersion (v : Nat) : IO Unit :=
+  broadcastVersionsRef.modify fun l => (v :: l).take 32
+
 /-- Monotonic time (ms) at which this process entered leader mode; the
     startup grace is measured from it in wall-clock seconds. -/
 initialize leaderSinceMsRef : IO.Ref Nat ← IO.mkRef 0

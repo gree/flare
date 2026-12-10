@@ -2756,6 +2756,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
         | none =>
           let pendingBefore ← pendingBroadcastRef.get
           IO.eprintln s!"[flare-operator] topology changed ({why}): broadcasting v{v} now"
+          noteBroadcastVersion v
           let confirmed ← broadcastTopologyToAllPods crName ns v st.getNodes
           recordTopologyBroadcast metrics
           updateNodeMapVersion metrics v
@@ -4019,6 +4020,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
             IO.eprintln s!"[flare-operator] broadcast trigger: {triggers.label}"
             IO.eprintln s!"[flare-operator] topology changed (v{oldVersion} → v{finalVersion}), broadcasting"
             inSendBarrier finalVersion
+            noteBroadcastVersion finalVersion
             let confirmed ← broadcastTopologyToAllPods crName ns finalVersion finalState.getNodes
             recordTopologyBroadcast metrics
             updateNodeMapVersion metrics finalVersion

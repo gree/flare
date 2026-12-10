@@ -589,6 +589,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let mut v1Sent : List (Nat × Nat) := []
     let mut v2Sent : List (Nat × Nat) := []
     let mut vbSent : List (Nat × Nat) := []
+    -- (partition, version) the successor was armed for in this tick's
+    -- promoting full send (the version the commit carried)
+    let mut armedSends : List (Nat × Nat) := []
     let mut transit := false
     for e in led.entries do
       let st ← stateRef.get
@@ -1041,6 +1044,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             e1 := { e1 with successorArmed := true }
           else
             IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: arm of {e1.hid} for v{sendV} on the successor {e1.successor} answered {res.getD "nothing"}: the ordinary promotion goes on (it advances its epoch; committed replicas rebuild)"
+      let armedV := match fixedV with | some fv => fv | none => liveV + 1
+      let contArmed := contFull && e1.successorArmed
       let e2 ← if act == .send then do
           let v ← stateRef.modifyGet fun cur =>
             let v := match fixedV with
@@ -1056,7 +1061,14 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               && (e1.phase == .rollingBack || (e1.phase == .aborted && !e1.noRollback)) then
             vbSent := vbSent ++ [(e.partition, e.startedMs)]
             rbOpen := rbOpen.filter (·.1 != e.partition) ++ [(e.partition, e.startedMs)]
-          pure (Handover.recordSent e1 v)
+          -- the armed version must be the committed one: the live map moved
+          -- between the arm and this commit otherwise, and the successor
+          -- would wait for a version that never goes out (kept unsent: the
+          -- next step arms for the new live version)
+          if contArmed then
+            if v == armedV then armedSends := armedSends ++ [(e.partition, armedV)]
+            else IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the live map moved before the promoting map was committed (armed v{armedV}, committed v{v}): the full send is not recorded; the successor is armed again for the version published next"
+          pure (if contArmed && v != armedV then { e1 with successorArmed := false } else Handover.recordSent e1 v)
         else pure e1
       if e2.phase != loggedPhase then
         let nowMs ← IO.monoMsNow
@@ -1140,6 +1152,26 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
       let confirmed ← publish "handover"
       let pubEnd ← IO.monoMsNow
+      -- an armed version that was never broadcast (the publish was SKIPPED:
+      -- the live map moved after the commit, or HELD) is not a sent map: the
+      -- successor commits only on that exact version, and nothing else would
+      -- arm it again. The send is reopened here and the loop's next round
+      -- (bounded by `bound`, as every round is) arms it for the version
+      -- really published. A version that went out stays sent.
+      if !armedSends.isEmpty then
+        let sentVs ← broadcastVersionsRef.get
+        let reopened := armedSends.filter fun (p, av) =>
+          out.entries.any fun x => x.partition == p && x != Handover.reopenUnsentFullSend x av sentVs
+        if !reopened.isEmpty then
+          out := { entries := out.entries.map fun x =>
+            match reopened.find? (·.1 == x.partition) with
+            | some (_, av) => Handover.reopenUnsentFullSend x av sentVs
+            | none => x }
+          led := out
+          handoverRef.set out
+          for (p, av) in reopened do
+            IO.eprintln s!"[flare-operator] HANDOVER p{p}: the promoting map v{av} the successor was armed for was NOT published (skipped or held: the live map moved or a gate held it); the full send is reopened and the successor is armed again for the version published next"
+          let _ ← persist out
       for (p, st0) in v2Sent do
         if confirmed then
           IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"

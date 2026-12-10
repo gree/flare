@@ -664,6 +664,17 @@ def results : List (String × Bool) := Id.run do
                 && dArm.prepared == [("r1:12121", "u2|b2|c2")] && dArm.phase == .committingReplicas
                 && dArmAll.phase == .promoting && dArmAll.prepared.isEmpty && dArmAll.committed.isEmpty
                 && dArmAll.hid == "p0-a1-1100" && dArmAll.v2 == some 9 && !dArmAll.fullSent)]
+  -- the armed promoting send that was skipped (live map moved) is reopened
+  let armedSent := { prom with v2 := some 38, hid := "p0-a1-1100", fullSent := true, successorArmed := true }
+  let reopened := Handover.reopenUnsentFullSend armedSent 39 [37, 40]
+  r := r ++ [("arm skip: a promoting full send armed for v39 that was never broadcast (the live map moved to v40) is reopened — fullSent false, the arm forgotten, the next step sends again; a broadcast version stays sent; other phases and entries without a handover id are untouched",
+              reopened.fullSent == false && reopened.successorArmed == false
+                && reopened.v2 == some 38 && reopened.hid == "p0-a1-1100"
+                && Handover.reopenUnsentFullSend armedSent 39 [39, 40] == armedSent
+                && Handover.reopenUnsentFullSend armedSent 39 [] == reopened
+                && Handover.reopenUnsentFullSend { armedSent with hid := "" } 39 [] == { armedSent with hid := "" }
+                && Handover.reopenUnsentFullSend { armedSent with phase := .done } 39 [] == { armedSent with phase := .done }
+                && (Handover.recordSent { reopened with fullSent := false } 41).fullSent == true)]
   r := r ++ [("drive: publish gate — while an entry is committingReplicas a fleet-wide publish is skipped and a targeted one keeps only its prepared replicas (never the successor or other pods); an unread ledger fails closed; otherwise as before",
               HandoverDrive.publishGate true [held] none == .skip
                 && HandoverDrive.publishGate true [held] (some ks) == .only ["r1:12121"]

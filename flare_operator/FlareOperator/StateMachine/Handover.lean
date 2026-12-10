@@ -555,6 +555,20 @@ def recordSent (e : Entry) (version : Nat) : Entry :=
   | .aborted => if e.v1.isSome && e.vBack.isNone && !e.noRollback then { e with vBack := some version } else e
   | _ => e
 
+/-- The promoting full send of a continuation was armed on the successor for
+    `armedV` and marked sent (`recordSent`), but that version was never
+    broadcast (`sent` = the versions broadcast): the publish was SKIPPED
+    because the live map moved on (a registration), or HELD. The successor
+    commits only on exactly `armedV`, which now never comes, so the send is
+    reopened: `fullSent` false and the arm forgotten, and the next step sends
+    again, arming the successor for the version actually published (flared
+    replaces an uncommitted arm). A version that was broadcast stays sent
+    (delivery is retried as before). -/
+def reopenUnsentFullSend (e : Entry) (armedV : Nat) (sent : List Nat) : Entry :=
+  if e.phase == .promoting && !e.hid.isEmpty && e.fullSent && !sent.contains armedV then
+    { e with fullSent := false, successorArmed := false }
+  else e
+
 /-- Record the prepare (Main): the successor's S / E' / master_id and the
     prepared replicas with their binding. The successor's own prepare makes
     the continuation: with no other replica prepared (a 2-copy partition)

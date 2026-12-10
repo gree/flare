@@ -183,6 +183,60 @@ def contReading (pods : List Bridge.PodInfo) (k ns : String) : IO HandoverDrive.
          masterId := out.bind (statStr · "rocksdb_master_id"),
          version := out.bind (statNat · "node_map_version") }
 
+/-- Did the promoting map the successor was armed for (`av`) reach it? The
+    broadcast of a version is recorded when it STARTS; the versions every pod
+    confirmed are recorded apart. A version that started but was not confirmed
+    may have missed the successor (its delivery failed or was delayed, and the
+    live map moved on), so the successor itself is read: `history_pending`
+    and `node_map_version` (HandoverDrive.armedDelivery). Only a successor that
+    still holds its pending record unarmed for `av`, or below `av`, did not
+    get it. A successor with no pending record committed (flared removes the
+    record on the commit and refuses any later arm with `refused:no_pending`):
+    that is NOT an unsent map, nothing is armed or sent again. Unreadable (two
+    tries): left as sent, as before. -/
+def armedSendReached (pods : List Bridge.PodInfo) (ns : String) (x : Handover.Entry) (av : Nat) : IO Bool := do
+  let started ← broadcastVersionsRef.get
+  let confirmed ← confirmedBroadcastsRef.get
+  let mut rd : Option HandoverDrive.Reading := none
+  if started.contains av && !confirmed.contains av then
+    for i in [0:2] do
+      if rd.isNone then
+        if i > 0 then IO.sleep 200
+        let r ← contReading pods x.successor ns
+        if r.pending.isSome then rd := some r
+    let seen := match rd with
+      | some r => s!"{reprStr (HandoverDrive.armedDelivery x.hid av r)} (pending {r.pending.getD "?"}, map v{r.version.getD 0})"
+      | none => "unreadable (left as sent)"
+    IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: the promoting map v{av} was broadcast but not confirmed by every pod; the successor {x.successor} reads: {seen}"
+  pure (HandoverDrive.armedSendDelivered x.hid av started confirmed rd)
+
+/-- TEST SEAM (FLARE_TEST_ARMED_DROP_DIR, a directory in the operator's
+    container; unset in production: one getEnv). When `<dir>/arm` exists and
+    this tick's promoting full send armed a successor, the arm file is
+    consumed and the NEXT full broadcast does not send to that successor (one
+    version only: the delivery to it is lost, the broadcast is unconfirmed).
+    `armedDropAdvance` then moves the live map by one version, as a
+    registration's commit does (the version moves, the content does not), and
+    writes `<dir>/dropped` (the proof the broadcast went out without the
+    successor and the map moved after it). -/
+def armedDropArm (successors : List String) : IO (Option String) := do
+  match ← IO.getEnv "FLARE_TEST_ARMED_DROP_DIR" with
+  | none => pure none
+  | some dir =>
+    let arm : System.FilePath := dir ++ "/arm"
+    if !(← arm.pathExists) then pure none
+    else
+      try IO.FS.removeFile arm catch _ => pure ()
+      broadcastDropKeysRef.set successors
+      IO.eprintln s!"[flare-operator] TEST SEAM: the next full broadcast skips the armed successor {successors} (FLARE_TEST_ARMED_DROP_DIR)"
+      pure (some dir)
+
+def armedDropAdvance (stateRef : IO.Ref FlareClusterState) (dir : String) (armed : List (Nat × Nat)) : IO Unit := do
+  broadcastDropKeysRef.set []
+  let v ← stateRef.modifyGet fun cur => (cur.nodeMapVersion + 1, { cur with nodeMapVersion := cur.nodeMapVersion + 1 })
+  try IO.FS.writeFile (dir ++ "/dropped") s!"{armed}\n" catch _ => pure ()
+  IO.eprintln s!"[flare-operator] TEST SEAM: the promoting map {armed} went out WITHOUT the successor and the live map advanced to v{v} after it (a registration's effect)"
+
 /-- close lines of the rollback windows whose ledger record is not persisted yet -/
 initialize pendingCloseRef : IO.Ref (List String) ← IO.mkRef []
 /-- WAL pins of finished continuations still to release (memory only: the
@@ -972,22 +1026,33 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                   if sendNow then
                     let n0 ← targetedSendCountRef.get
                     okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo "handover (prepared replicas)" targets
-                    published := (← targetedSendCountRef.get) != n0
-                    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 sent to the prepared replicas {targets}: reply-confirmed={okSend}"
                     let v2Now := e1.v2.getD 0
+                    -- started with V2 itself: a send that started with another
+                    -- version (the live map moved before it) is not V2
+                    published := HandoverDrive.targetedCarried v2Now n0 (← targetedSendCountRef.get) (← targetedResultsRef.get).head?
+                    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 sent to the prepared replicas {targets}: reply-confirmed={okSend} carried-v{v2Now}={published}"
                     if published then
                       v2UnsentRef.modify (·.filter (· != (e.partition, v2Now)))
                     else
                       v2UnsentRef.modify fun l => if l.contains (e.partition, v2Now) then l else ((e.partition, v2Now) :: l).take 32
-                      IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the targeted V2 (v{v2Now}) was NOT published (skipped or held: the live map moved or a gate held it); it is not read as refused"
+                      IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the targeted V2 (v{v2Now}) was NOT published (skipped, held, or sent as another version: the live map moved or a gate held it); it is not read as refused"
                   if !published && Handover.targetedRetryDue e1 tries && (← IO.monoMsNow) < bound then
                     tries := tries + 1
+                    -- a replica that already committed the old V2 (its map
+                    -- arrived: a started delivery the operator had not read yet)
+                    -- is read first and left alone: it is not re-armed (flared
+                    -- refuses an arm once committed) and not sent again
+                    let fresh ← parMap targets fun k => do pure (k, ← contReading pods k ns)
+                    e1 := HandoverDrive.confirmCommitted e1 fresh
+                    targets := targets.filter fun k => !e1.committed.contains k
                     let liveV := (← stateRef.get).nodeMapVersion
                     let armedAll ← stepTimed s!"HANDOVER p{e.partition}" s!"arm on {targets.length} prepared replica(s) (retry)" do
                       parMap targets fun k => do
                         let r ← podCmdOf k ns (HandoverDrive.armCmd hid (liveV + 1))
                         pure (HandoverDrive.armOk (r.bind HandoverDrive.historyResult))
-                    if !armedAll.all id then
+                    if targets.isEmpty then
+                      IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: every prepared replica already committed the V2 it was armed for ({e1.committed}): nothing is armed or sent again"
+                    else if !armedAll.all id then
                       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the retry's arm of {hid} for v{liveV + 1} was refused on a prepared replica; the next tick handles it"
                     else
                       let xs := e1
@@ -1207,27 +1272,39 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let pubStart ← IO.monoMsNow
       for (p, st0) in v1Sent do
         IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
+      -- TEST SEAM (FLARE_TEST_ARMED_DROP_DIR): this broadcast leaves the armed
+      -- successor out, and the round waits for the live map to advance
+      let dropDir ← if armedSends.isEmpty then pure none else
+        armedDropArm (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
       let mut confirmed ← publish "handover"
+      if let some dir := dropDir then armedDropAdvance stateRef dir armedSends
       let pubEnd ← IO.monoMsNow
-      -- an armed version that was never broadcast (the publish was SKIPPED:
-      -- the live map moved after the commit, or HELD) is not a sent map: the
-      -- successor commits only on that exact version, and nothing else would
-      -- arm it again. The send is reopened here and the loop's next round
-      -- (bounded by `bound`, as every round is) arms it for the version
-      -- really published. A version that went out stays sent.
+      -- an armed version that was never delivered to the successor is not a
+      -- sent map: it commits only on that exact version, and nothing else
+      -- would arm it again. Two cases: the publish never started (SKIPPED
+      -- because the live map moved after the commit, or HELD), or it started
+      -- and was not confirmed by every pod and the successor's own reading
+      -- shows it missed it (`armedSendReached`). The send is reopened here and
+      -- the loop's next round (bounded by `bound`, as every round is) arms it
+      -- for the version really published. A version that reached the
+      -- successor, or that it already committed, stays sent.
       if !armedSends.isEmpty then
-        let sentVs ← broadcastVersionsRef.get
+        let mut reached : List (Nat × Nat) := []
+        for (p, av) in armedSends do
+          if let some x := out.entries.find? (·.partition == p) then
+            if ← armedSendReached pods ns x av then reached := reached ++ [(p, av)]
+        let sentFor := fun (p : Nat) (av : Nat) => if reached.contains (p, av) then [av] else []
         let reopened := armedSends.filter fun (p, av) =>
-          out.entries.any fun x => x.partition == p && x != Handover.reopenUnsentFullSend x av sentVs
+          out.entries.any fun x => x.partition == p && x != Handover.reopenUnsentFullSend x av (sentFor p av)
         if !reopened.isEmpty then
           out := { entries := out.entries.map fun x =>
             match reopened.find? (·.1 == x.partition) with
-            | some (_, av) => Handover.reopenUnsentFullSend x av sentVs
+            | some (_, av) => Handover.reopenUnsentFullSend x av (sentFor x.partition av)
             | none => x }
           led := out
           handoverRef.set out
           for (p, av) in reopened do
-            IO.eprintln s!"[flare-operator] HANDOVER p{p}: the promoting map v{av} the successor was armed for was NOT published (skipped or held: the live map moved or a gate held it); the full send is reopened and the successor is armed again for the version published next"
+            IO.eprintln s!"[flare-operator] HANDOVER p{p}: the promoting map v{av} the successor was armed for did NOT reach it (never published: skipped or held; or broadcast but not delivered to it: the live map moved on); the full send is reopened and the successor is armed again for the version published next"
           let _ ← persist out
           -- the same round arms and sends again (at most `armRetryMax`
           -- times, while the pass's bound allows): a skip is caused by a
@@ -1243,12 +1320,25 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           while !todo.isEmpty && tries < Handover.armRetryMax && (← IO.monoMsNow) < bound do
             tries := tries + 1
             let mut commits : List (Nat × Nat) := []
+            let mut gone : List Nat := []
             for p in todo do
               let some x := out.entries.find? (·.partition == p) | continue
               if !Handover.armRetryDue x (tries - 1) then continue
               let liveV := (← stateRef.get).nodeMapVersion
               let r ← stepTimed s!"HANDOVER p{p}" "arm on the successor (retry)" <| podCmdOf x.successor ns (HandoverDrive.armCmd x.hid (liveV + 1))
               let res := r.bind HandoverDrive.historyResult
+              if res == some "refused:no_pending" then
+                -- flared removes the pending record when it commits: the
+                -- successor committed the version it was armed for (the map
+                -- reached it after all). The send is put back as sent, nothing
+                -- is armed or promoted again; the epoch check rules as usual
+                IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retry's arm of {x.hid} on {x.successor} answered refused:no_pending: it already committed the armed version (or its record expired); the full send is kept as sent, not armed or promoted again"
+                let x2 := { x with fullSent := true, successorArmed := true }
+                out := { entries := out.entries.map fun y => if y.partition == p then x2 else y }
+                led := out
+                handoverRef.set out
+                gone := gone ++ [p]
+                continue
               if !HandoverDrive.armOk res then
                 IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retry's arm of {x.hid} for v{liveV + 1} on {x.successor} answered {res.getD "nothing"}; the next round arms it again"
                 continue
@@ -1268,18 +1358,24 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 commits := commits ++ [(p, v)]
             if !commits.isEmpty then
               confirmed ← publish "handover"
-              let sentVs ← broadcastVersionsRef.get
+              -- the same evidence as for the first send: a retried map counts
+              -- as sent when every pod confirmed it or the successor's reading
+              -- does not say it missed it
+              let mut reachedNow : List Nat := []
+              for (p, v) in commits do
+                if let some y := out.entries.find? (·.partition == p) then
+                  if ← armedSendReached pods ns y v then reachedNow := reachedNow ++ [p]
               out := { entries := out.entries.map fun y =>
                 match commits.find? (·.1 == y.partition) with
-                | some (_, v) => Handover.reopenUnsentFullSend y v sentVs
+                | some (_, v) => Handover.reopenUnsentFullSend y v (if reachedNow.contains y.partition then [v] else [])
                 | none => y }
               led := out
               handoverRef.set out
-              todo := todo.filter fun p => commits.any fun (q, v) => q == p && !sentVs.contains v
-                || !commits.any (·.1 == p)
+              todo := todo.filter fun p => !reachedNow.contains p
               for (p, v) in commits do
-                if sentVs.contains v then
-                  IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retried promoting map v{v} was published (retry {tries})"
+                if reachedNow.contains p then
+                  IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retried promoting map v{v} reached the successor (retry {tries})"
+            todo := todo.filter fun p => !gone.contains p
           if !todo.isEmpty then
             IO.eprintln s!"[flare-operator] HANDOVER {todo}: the promoting full send is still not published after {tries} retries; the next round arms it again"
           let _ ← persist out

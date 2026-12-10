@@ -122,7 +122,7 @@ jobs:
             {"group":"node-ops-switch-tmpfs-a","suites":"node-ops-switch-tmpfs-delete,node-ops-switch-tmpfs-rolling"},
             {"group":"node-ops-switch-tmpfs-b","suites":"node-ops-switch-tmpfs-rollboth,node-ops-switch-tmpfs-gate"},
             {"group":"node-ops-switch-continuation","suites":"node-ops-switch-tmpfs-continuation-delete,node-ops-switch-tmpfs-continuation-cordon-master"},
-            {"group":"node-ops-switch-hc-load","suites":"history-continuation-handover-load,history-continuation-handover-load-delayed,history-continuation-handover-load-restart"},
+            {"group":"node-ops-switch-hc-load","suites":"history-continuation-handover-load,history-continuation-handover-load-delayed,history-continuation-handover-load-restart,history-continuation-handover-load-dropped"},
             {"group":"node-ops-switch-hc-load-expired","suites":"history-continuation-handover-load-expired"},
             {"group":"node-ops-switch-tmpfs-c","suites":"node-ops-switch-tmpfs-drain,node-ops-switch-tmpfs-savefail"},
             {"group":"node-ops-cordon","suites":"node-ops-switch-tmpfs-cordon-master,node-ops-switch-tmpfs-cordon-replica,node-ops-switch-tmpfs-cordon-blocked,node-ops-switch-tmpfs-cordon-cancel"},
@@ -573,7 +573,7 @@ jobs:
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',node-ops-'; then multi=1; fi
           # suites that live in a node-ops group but are not named node-ops-*
           # (one flared pod per worker): alone on one node their pods never schedule
-          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',history-continuation-handover-load,'; then multi=1; fi
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',history-continuation-handover-load\(-dropped\)\?,'; then multi=1; fi
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then multi=1; fi
           # the continuation cordon move needs a fourth data worker
           kindcfg=.github/kind/multinode.yaml

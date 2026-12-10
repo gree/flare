@@ -126,6 +126,11 @@ def BroadcastTriggers.label (t : BroadcastTriggers) : String :=
   let p := match t.pending with | some v => s!"v{v}" | none => "none"
   s!"versionMoved={t.versionMoved} pending={p} repairHeld={t.repairHeld} activeNotReady={t.activeNotReady}"
 
+/-- TEST SEAM state (set only by the handover's `FLARE_TEST_ARMED_DROP_DIR`
+    seam, empty in production): node keys the NEXT full broadcast does not
+    send to; read and cleared by that broadcast, so it drops one version. -/
+initialize broadcastDropKeysRef : IO.Ref (List String) ← IO.mkRef []
+
 def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : List FlareNode) : IO Bool := do
   -- Get current pod list with IP addresses from K8s
   let pods ← match ← listFlaredPodsE crName ns with
@@ -151,11 +156,14 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   -- broadcast: pods named in the file FLARE_TEST_BROADCAST_SKIP_FILE (one per
   -- line) are not sent the map, so that node stays on the map it has — the
   -- duplicate-master claim the audit must detect. The skip is unconfirmed.
-  let skip ← match ← IO.getEnv "FLARE_TEST_BROADCAST_SKIP_FILE" with
+  let skipFile ← match ← IO.getEnv "FLARE_TEST_BROADCAST_SKIP_FILE" with
     | some f =>
       try pure (((← IO.FS.readFile f).splitOn "\n").map String.trim |>.filter (· != ""))
       catch _ => pure []
     | none => pure []
+  -- one version only (FLARE_TEST_ARMED_DROP_DIR): the keys are consumed here
+  let dropKeys ← broadcastDropKeysRef.modifyGet fun l => (l, [])
+  let skip := skipFile ++ (pods.filter fun p => dropKeys.contains p.toNodeKey).map (·.name)
   if !skip.isEmpty then
     IO.eprintln s!"[TopologyBroadcast] TEST SEAM: not sending v{version} to {skip}"
   let tasks ← (pods.filter (fun p => !skip.contains p.name)).mapM fun pod =>

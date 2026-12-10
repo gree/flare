@@ -283,6 +283,15 @@ initialize broadcastVersionsRef : IO.Ref (List Nat) ← IO.mkRef []
 def noteBroadcastVersion (v : Nat) : IO Unit :=
   broadcastVersionsRef.modify fun l => (v :: l).take 32
 
+/-- The versions whose full broadcast every pod reply-confirmed. A version in
+    `broadcastVersionsRef` only STARTED: a delivery to the successor that
+    failed or was delayed is in the first list and not in this one, and the
+    handover then asks the successor itself (HandoverDrive.armedSendDelivered). -/
+initialize confirmedBroadcastsRef : IO.Ref (List Nat) ← IO.mkRef []
+
+def noteBroadcastConfirmed (v : Nat) : IO Unit :=
+  confirmedBroadcastsRef.modify fun l => (v :: l).take 32
+
 /-- How many targeted sends (the map to chosen pods only: V2 to the prepared
     replicas of a history continuation) this process started. A caller that
     compares the count before and after its own send knows whether that send
@@ -291,6 +300,15 @@ initialize targetedSendCountRef : IO.Ref Nat ← IO.mkRef 0
 
 def noteTargetedSend : IO Unit :=
   targetedSendCountRef.modify (· + 1)
+
+/-- The (version, every target reply-confirmed) of the targeted sends this
+    process finished, newest first (the last 32). The handover compares the
+    version with the V2 its replicas were armed for: a send of another
+    version (the live map moved before it started) does not commit them. -/
+initialize targetedResultsRef : IO.Ref (List (Nat × Bool)) ← IO.mkRef []
+
+def noteTargetedResult (v : Nat) (confirmed : Bool) : IO Unit :=
+  targetedResultsRef.modify fun l => ((v, confirmed) :: l).take 32
 
 /-- (partition, version) of a targeted V2 send this process saw SKIPPED and
     has not published since; read as `Obs.v2Unsent`. -/

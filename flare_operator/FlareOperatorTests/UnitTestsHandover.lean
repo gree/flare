@@ -675,6 +675,48 @@ def results : List (String × Bool) := Id.run do
                 && Handover.reopenUnsentFullSend { armedSent with hid := "" } 39 [] == { armedSent with hid := "" }
                 && Handover.reopenUnsentFullSend { armedSent with phase := .done } 39 [] == { armedSent with phase := .done }
                 && (Handover.recordSent { reopened with fullSent := false } 41).fullSent == true)]
+  -- a broadcast that STARTED is not a delivery: the successor's own reading decides
+  let hidA := "p0-a1-1100"
+  let pendA := fun (armed : Nat) => s!"v1 successor {hidA} 0 succ:12121 6:aa 6:bb 77 mid 99999 inc {armed} 5 lm li 3 1"
+  let rdOf := fun (pend : Option String) (v : Option Nat) =>
+    ({ pending := pend, version := v } : HandoverDrive.Reading)
+  r := r ++ [("armed delivery: the pending record's armed version is read from the 12th item; another handover's record or no record reads none",
+              HandoverDrive.pendingArmedVersion (pendA 39) hidA == some 39
+                && HandoverDrive.pendingArmedVersion (pendA 0) hidA == some 0
+                && HandoverDrive.pendingArmedVersion (pendA 39) "p9-other" == none
+                && HandoverDrive.pendingArmedVersion "-" hidA == none)]
+  r := r ++ [("armed delivery: still pending below the armed version, or pending armed for another version = undelivered; pending armed for it with the map at it = applied; no record = committed (never unsent); unreadable or another handover's = unknown",
+              HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 39)) (some 37)) == .undelivered
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 38)) (some 41)) == .undelivered
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 0)) (some 41)) == .undelivered
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 39)) (some 39)) == .applied
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some "-") (some 37)) == .committed
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some "-") none) == .committed
+                && HandoverDrive.armedDelivery hidA 39 (rdOf none (some 41)) == .unknown
+                && HandoverDrive.armedDelivery hidA 39 (rdOf (some (pendA 39)) none) == .unknown
+                && HandoverDrive.armedDelivery "p9-other" 39 (rdOf (some (pendA 39)) (some 37)) == .unknown)]
+  r := r ++ [("armed send delivered: never started = not delivered; every pod confirmed = delivered without a reading; started but unconfirmed is delivered unless the successor says undelivered (a committed, applied or unreadable successor is not reopened)",
+              !HandoverDrive.armedSendDelivered hidA 39 [37] [37] none
+                && !HandoverDrive.armedSendDelivered hidA 39 [37] [37] (some (rdOf (some "-") (some 41)))
+                && HandoverDrive.armedSendDelivered hidA 39 [39, 40] [39] none
+                && HandoverDrive.armedSendDelivered hidA 39 [39, 40] [39] (some (rdOf (some (pendA 39)) (some 37)))
+                && !HandoverDrive.armedSendDelivered hidA 39 [39, 40] [40] (some (rdOf (some (pendA 39)) (some 37)))
+                && !HandoverDrive.armedSendDelivered hidA 39 [39] [] (some (rdOf (some (pendA 0)) (some 41)))
+                && HandoverDrive.armedSendDelivered hidA 39 [39] [] (some (rdOf (some "-") (some 41)))
+                && HandoverDrive.armedSendDelivered hidA 39 [39] [] (some (rdOf (some (pendA 39)) (some 39)))
+                && HandoverDrive.armedSendDelivered hidA 39 [39] [] none
+                && HandoverDrive.armedSendDelivered hidA 39 [39] [] (some (rdOf none none)))]
+  r := r ++ [("arm skip, broadcast started but not delivered: the successor still pending below the armed version reopens the send; one that already committed (no pending record) keeps it sent, never re-armed or turned into an ordinary promotion",
+              (let undelivered := HandoverDrive.armedSendDelivered hidA 39 [39, 40] [40] (some (rdOf (some (pendA 39)) (some 37)))
+               let committedAlready := HandoverDrive.armedSendDelivered hidA 39 [39, 40] [40] (some (rdOf (some "-") (some 41)))
+               Handover.reopenUnsentFullSend armedSent 39 (if undelivered then [39] else []) == reopened
+                 && Handover.reopenUnsentFullSend armedSent 39 (if committedAlready then [39] else []) == armedSent))]
+  r := r ++ [("targeted send carried V2: a send started since the count was taken whose newest result is V2 itself; none started, or one of another version (the live map moved before it started), is not V2",
+              HandoverDrive.targetedCarried 38 3 4 (some (38, true))
+                && HandoverDrive.targetedCarried 38 3 4 (some (38, false))
+                && !HandoverDrive.targetedCarried 38 3 4 (some (40, true))
+                && !HandoverDrive.targetedCarried 38 4 4 (some (38, true))
+                && !HandoverDrive.targetedCarried 38 3 4 none)]
   -- the same-round retry of a reopened armed send
   r := r ++ [("arm retry: a reopened promoting full send (V2 recorded, not sent, not armed) is retried in the same round at most armRetryMax times; the retry commits exactly the version armed (live + 1) and only while the live map has not moved since the arm",
               Handover.armRetryDue reopened 0 && Handover.armRetryDue reopened (Handover.armRetryMax - 1)

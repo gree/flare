@@ -2753,12 +2753,15 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
           -- promoting step (and the pass), so the pending flag is not touched
           IO.eprintln s!"[flare-operator] topology changed ({why}): sending v{v} to {ks} only"
           noteTargetedSend
-          broadcastTopologyToPods crName ns v st.getNodes ks
+          let ok ← broadcastTopologyToPods crName ns v st.getNodes ks
+          noteTargetedResult v ok
+          pure ok
         | none =>
           let pendingBefore ← pendingBroadcastRef.get
           IO.eprintln s!"[flare-operator] topology changed ({why}): broadcasting v{v} now"
           noteBroadcastVersion v
           let confirmed ← broadcastTopologyToAllPods crName ns v st.getNodes
+          if confirmed then noteBroadcastConfirmed v
           recordTopologyBroadcast metrics
           updateNodeMapVersion metrics v
           pendingBroadcastRef.set (pendingTopologyAfterAttempt pendingBefore v confirmed)
@@ -4023,6 +4026,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
             inSendBarrier finalVersion
             noteBroadcastVersion finalVersion
             let confirmed ← broadcastTopologyToAllPods crName ns finalVersion finalState.getNodes
+            if confirmed then noteBroadcastConfirmed finalVersion
             recordTopologyBroadcast metrics
             updateNodeMapVersion metrics finalVersion
             -- Re-read the lease AFTER the send. This cannot prevent the race

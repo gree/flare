@@ -147,6 +147,65 @@ def pendingFrom (pending hid : String) : Option String :=
   | "v1" :: _ :: h :: _ :: _ :: fromEpoch :: _ => if h == hid then some fromEpoch else none
   | _ => none
 
+/-- The version a pending record of `hid` is armed for (`history arm`; 0 = not
+    armed): the 12th item of `v1 <role> <hid> <partition> <successor> <from>
+    <to> <seq> <master_id> <deadline> <incarnation> <armed> …`. `none` = no
+    pending, or another handover's. -/
+def pendingArmedVersion (pending hid : String) : Option Nat :=
+  match (pending.splitOn " ").filter (· != "") with
+  | "v1" :: _ :: h :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: a :: _ => if h == hid then a.toNat? else none
+  | _ => none
+
+/-- What the successor's own reading says about the promoting map it was armed
+    for (`armedDelivery`). -/
+inductive ArmedDelivery
+  /-- it holds its pending of this handover, armed for that version, and its
+      map is at least that version: the map reached it -/
+  | applied
+  /-- no pending record: it committed (a commit removes the record; flared then
+      refuses any arm with `refused:no_pending`), or the record expired. Never
+      read as unsent: re-arming or sending again would only turn a commit that
+      happened into an ordinary promotion -/
+  | committed
+  /-- it still holds its pending but is not armed for that version, or its map
+      is below it: the map never reached it -/
+  | undelivered
+  /-- unreadable, or the pending is another handover's -/
+  | unknown
+  deriving Repr, BEq
+
+def armedDelivery (hid : String) (armedV : Nat) (r : Reading) : ArmedDelivery :=
+  match r.pending, r.version with
+  | none, _ => .unknown
+  | some "-", _ => .committed
+  | some p, some v =>
+    if (pendingFrom p hid).isNone then .unknown
+    else if v >= armedV && pendingArmedVersion p hid == some armedV then .applied
+    else .undelivered
+  | some _, none => .unknown
+
+/-- The promoting map a successor was armed for counts as SENT when it went
+    out (`started`) and either every pod confirmed it (`confirmed`) or, when
+    that broadcast was not confirmed (a delivery to the successor failed or was
+    delayed, and the live map may have moved on), the successor's own reading
+    does not say it missed it. Only `undelivered` reopens the send; an
+    already-committed or unreadable successor is left as it is. -/
+def armedSendDelivered (hid : String) (armedV : Nat) (started confirmed : List Nat)
+    (reading : Option Reading) : Bool :=
+  if !started.contains armedV then false
+  else if confirmed.contains armedV then true
+  else match reading with
+    | some r => armedDelivery hid armedV r != .undelivered
+    | none => true
+
+/-- The targeted V2 send to the prepared replicas carried V2 itself: a send
+    started since `before` (the count of sends started) whose version, the
+    newest finished one, is the V2 the replicas were armed for. A send of
+    another version (the live map moved before it started) went out but does
+    not commit them: it is as unsent as a skipped one. -/
+def targetedCarried (v2 before after : Nat) (latest : Option (Nat × Bool)) : Bool :=
+  after != before && latest.map (·.1) == some v2
+
 /-- Counted as committed only when ALL hold: the binding is the recorded one,
     no pending, epoch = toEpoch, master_id = the entry's, and the map version
     is at least V2. -/

@@ -250,6 +250,19 @@ structure NextLeader where
 private def playNextLeader (c : Ctx) (b : NextLeader) : IO (Except String Nat) := do
   let g := (← ledgerGen c) + 10
   if b.ledger && !(← setLedgerGen c g "e2e-next-leader") then return .error "B could not write the ledger generation"
+  -- "every node" means every replica: the pod of the deleted master is
+  -- recreated only after the old one is gone, so wait until all replicas
+  -- exist and answer before installing (a pod that does not exist yet cannot
+  -- hold B's generation, and its data dir is empty when it is created)
+  if b.nodes.isNone then
+    let want := c.cfg.replicas
+    let allUp ← waitForCondition s!"all {want} flared pods answer before B installs" 300 do
+      let ps ← podIps c
+      if ps.length != want then return false
+      for (_, ip) in ps do
+        if (← c.stats ip).isNone then return false
+      return true
+    if !allUp then return .error s!"fewer than {want} flared pods answered: B cannot install on every node"
   let pods ← podIps c
   let ips := (pods.map (·.2)).take (b.nodes.getD pods.length)
   let ok ← installOn c g ips
@@ -342,6 +355,13 @@ private def refusesOldGeneration (c : Ctx) (_t0 : String) : IO (Option String) :
   let pods ← podIps c
   let mut bad : List String := []
   for (n, ip) in pods do
+    -- the premise of the test: B's generation is on this node
+    match ← c.stats ip with
+    | some o =>
+      let installed := ((statOf o "rocksdb_fence_gen").bind String.toNat?).getD 0
+      if installed < g then
+        bad := bad ++ [s!"{n}: B's generation {g} is not installed (rocksdb_fence_gen {(statOf o "rocksdb_fence_gen").getD "-"})"]
+    | none => bad := bad ++ [s!"{n}: stats unreadable"]
     for line in [s!"history discard p0-a1-1 {old}", s!"history arm p0-a1-1 99 {old}",
                  s!"history seal p0-a1-1 {old} 1 m i 10 1 99 - - -", s!"history fence_install {old}"] do
       let r := resultOf (← flaredLine c ip line)

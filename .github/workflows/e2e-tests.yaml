@@ -575,6 +575,8 @@ jobs:
           # (one flared pod per worker): alone on one node their pods never schedule
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',history-continuation-handover-load\(-dropped\)\?,'; then multi=1; fi
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then multi=1; fi
+          # the client serving-gate suites (client-serving-gate-*): one flared pod per labelled worker
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',client-serving-gate-'; then multi=1; fi
           # the continuation cordon move needs a fourth data worker
           kindcfg=.github/kind/multinode.yaml
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then

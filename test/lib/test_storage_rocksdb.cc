@@ -139,6 +139,15 @@ namespace {
 		return s;
 	}
 
+	// opened with the exact key scan failing (a read error): the count is 0 and not exact
+	storage_rocksdb* make_rocksdb_scan_fails(const char* dir) {
+		mkdir(dir, 0700);
+		storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+		s->set_count_scan_fail_for_test(true);
+		s->open();
+		return s;
+	}
+
 	void drop_rocksdb(storage_rocksdb*& s, const char* dir) {
 		if (s) {
 			s->close();
@@ -398,6 +407,80 @@ void test_count_record_is_not_trusted_for_another_copy_or_an_empty_copy() {
 	drop_rocksdb_noremove(s);		// a record: 0 keys
 	s = make_rocksdb(dir);
 	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+// A failed open-time scan leaves 0 in the counter, and that 0 is not exact: a
+// clean close must not turn it into a record the next open trusts.
+void test_failed_open_scan_never_becomes_a_clean_count_record() {
+	const char dir[] = "tmp_rocksdb_count_scan_fail";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	cut_assert_equal_int(0, storage_set_string(s, "b", "2"));
+	cut_assert_equal_int(0, storage_set_string(s, "c", "3"));
+	s->set_count_record_on_close_for_test(false);		// the crash: no record, the next open scans
+	drop_rocksdb_noremove(s);
+
+	s = make_rocksdb_scan_fails(dir);
+	cut_assert_equal_int(0, static_cast<int>(s->count()));	// seeded 0 by the failed scan
+	cut_assert_false(s->count_is_exact_for_test());
+	drop_rocksdb_noremove(s);		// clean close: no record may be written
+
+	s = make_rocksdb(dir);		// a full scan again
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(3, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+// A trusted record keeps the count exact; writes keep it exact; the next record is the new count.
+void test_trusted_count_record_then_writes_then_clean_close_reopens_with_the_new_record() {
+	const char dir[] = "tmp_rocksdb_count_trusted_writes";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	cut_assert_equal_int(0, storage_set_string(s, "b", "2"));
+	drop_rocksdb_noremove(s);		// record: 2
+
+	s = make_rocksdb(dir);
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(2, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_set_string(s, "c", "3"));
+	cut_assert_equal_int(0, storage_remove_key(s, "a"));
+	cut_assert_true(s->count_is_exact_for_test());
+	drop_rocksdb_noremove(s);		// record: 2 (b, c)
+
+	// the scan would fail now: only a trusted record gives the count
+	s = make_rocksdb_scan_fails(dir);
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(2, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_set_string(s, "d", "4"));
+	drop_rocksdb_noremove(s);		// record: 3
+
+	s = make_rocksdb_scan_fails(dir);
+	cut_assert_equal_int(3, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+// The flag is cleared by a failed reseed and by a reset, and set again by an exact scan.
+void test_count_exact_flag_is_cleared_by_failures_and_resets() {
+	const char dir[] = "tmp_rocksdb_count_flag_paths";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(0, s->hard_reset());
+	cut_assert_false(s->count_is_exact_for_test());
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb_noremove(s);		// no record from a reset copy; a stale one would not match anyway
+
+	s = make_rocksdb(dir);		// scans (empty): exact again
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(0, storage_set_string(s, "x", "1"));
+	cut_assert_equal_int(0, storage_set_string(s, "y", "1"));
+	drop_rocksdb_noremove(s);	// clean close with an exact count: record written
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(2, static_cast<int>(s->count()));
 	drop_rocksdb(s, dir);
 }
 

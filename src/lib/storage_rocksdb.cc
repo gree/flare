@@ -1238,119 +1238,28 @@ bool storage_rocksdb::_read_count_record(uint64_t& count) {
 	return true;
 }
 
-namespace {
-// One worker of the parallel live-key count: takes key ranges from a shared
-// queue and counts the non-reserved keys of each on the ONE snapshot.
-struct scan_job {
-	rocksdb::DB* db;
-	rocksdb::ReadOptions ro;				// carries the snapshot
-	const std::vector<std::string>* splits;	// range i = [splits[i-1], splits[i]); open-ended at both ends
-	pthread_mutex_t mutex;
-	size_t next;
-	uint64_t total;
-	bool failed;
-};
-
-void* scan_worker(void* arg) {
-	scan_job* j = static_cast<scan_job*>(arg);
-	for (;;) {
-		size_t i;
-		pthread_mutex_lock(&j->mutex);
-		const bool stop = j->failed || j->next > j->splits->size();
-		i = stop ? 0 : j->next++;
-		pthread_mutex_unlock(&j->mutex);
-		if (stop) {
-			return NULL;
-		}
-		rocksdb::ReadOptions ro = j->ro;
-		rocksdb::Slice upper;
-		if (i < j->splits->size()) {
-			upper = rocksdb::Slice((*j->splits)[i]);
-			ro.iterate_upper_bound = &upper;
-		}
-		rocksdb::Iterator* it = j->db->NewIterator(ro);
-		uint64_t n = 0;
-		if (i == 0) {
-			it->SeekToFirst();
-		} else {
-			it->Seek((*j->splits)[i - 1]);
-		}
-		for (; it->Valid(); it->Next()) {
-			if (!storage_rocksdb::is_reserved_key(it->key().ToString())) {
-				n++;
-			}
-		}
-		const bool ok = it->status().ok();
-		delete it;
-		pthread_mutex_lock(&j->mutex);
-		if (ok) {
-			j->total += n;
-		} else {
-			j->failed = true;
-		}
-		pthread_mutex_unlock(&j->mutex);
-	}
-}
-}	// anonymous namespace
-
 /**
  *	Exact number of live (non-reserved) keys of the data family, on one
  *	snapshot. RocksDB 8.x resolves every blob while an iterator moves (there
- *	is no key-only iterator for a blob family), so the cost is one blob read
- *	per key; the key space is therefore cut into ranges that worker threads
- *	scan at the same time. The ranges are contiguous and cover the whole key
- *	space whatever the cut points are (they only balance the work), so the
- *	sum equals one sequential pass. false: a read failed.
+ *	is no key-only iterator for a blob family, no allow_unprepared_value), so
+ *	the cost is one blob read per key. Cutting the key space into ranges read
+ *	by several threads was measured and did not help (device-bound, see
+ *	docs/safety-evidence.json EV-17 note), so this stays one pass. false: a
+ *	read failed.
  */
 bool storage_rocksdb::_count_live_keys(uint64_t& out) {
 	out = 0;
-	std::vector<std::string> splits;
-	if (this->_open_scan_threads > 1) {
-		std::vector<rocksdb::LiveFileMetaData> files;
-		this->_db->GetLiveFilesMetaData(&files);
-		std::vector<std::string> bounds;
-		for (size_t i = 0; i < files.size(); i++) {
-			if (files[i].column_family_name == rocksdb::kDefaultColumnFamilyName) {
-				bounds.push_back(files[i].smallestkey);
-			}
-		}
-		std::sort(bounds.begin(), bounds.end());
-		bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
-		const size_t parts = static_cast<size_t>(this->_open_scan_threads) * 4;
-		for (size_t k = 1; k < parts && !bounds.empty(); k++) {
-			const std::string& b = bounds[k * bounds.size() / parts];
-			if (!b.empty() && (splits.empty() || splits.back() < b)) {
-				splits.push_back(b);
-			}
+	rocksdb::ReadOptions ro = this->_read_options;
+	ro.fill_cache = false;
+	rocksdb::Iterator* it = this->_db->NewIterator(ro);
+	for (it->SeekToFirst(); it->Valid(); it->Next()) {
+		if (!is_reserved_key(it->key().ToString())) {
+			out++;
 		}
 	}
-	scan_job job;
-	job.db = this->_db;
-	job.ro = this->_read_options;
-	job.ro.fill_cache = false;
-	const rocksdb::Snapshot* snap = this->_db->GetSnapshot();
-	job.ro.snapshot = snap;
-	job.splits = &splits;
-	pthread_mutex_init(&job.mutex, NULL);
-	job.next = 0;
-	job.total = 0;
-	job.failed = false;
-	std::vector<pthread_t> threads;
-	const int want = std::min<int>(this->_open_scan_threads, static_cast<int>(splits.size()) + 1);
-	for (int t = 1; t < want; t++) {
-		pthread_t th;
-		if (pthread_create(&th, NULL, &scan_worker, &job) == 0) {
-			threads.push_back(th);
-		}
-	}
-	scan_worker(&job);		// this thread works too, so a failed pthread_create costs speed only
-	for (size_t t = 0; t < threads.size(); t++) {
-		pthread_join(threads[t], NULL);
-	}
-	this->_db->ReleaseSnapshot(snap);
-	pthread_mutex_destroy(&job.mutex);
-	out = job.total;
-	return !job.failed;
+	const bool ok = it->status().ok();
+	delete it;
+	return ok;
 }
 
 void storage_rocksdb::_seed_curr_items_by_scan(const char* why) {

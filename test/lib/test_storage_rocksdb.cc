@@ -401,41 +401,6 @@ void test_count_record_is_not_trusted_for_another_copy_or_an_empty_copy() {
 	drop_rocksdb(s, dir);
 }
 
-// The parallel exact count (key ranges on one snapshot) must give the same
-// number as one sequential pass, for any number of threads and for a copy with
-// many SST files (the cut points come from the file boundaries) and a WAL tail.
-void test_open_scan_parallel_equals_sequential_and_the_truth() {
-	const char dir[] = "tmp_rocksdb_scan_parallel";
-	cut_remove_path(dir, NULL);
-	storage_rocksdb* s = make_rocksdb(dir);
-	const string v(2048, 'z');
-	for (int round = 0; round < 6; round++) {
-		for (int i = 0; i < 700; i++) {
-			std::ostringstream k; k << "k" << (i * 7 + round * 13) % 2500;	// overlapping keys across files
-			cut_assert_equal_int(0, storage_set_string(s, k.str(), v));
-		}
-		cut_assert_equal_int(0, s->flush_for_test());		// a new SST (and blob file) per round
-	}
-	for (int i = 0; i < 2500; i += 3) {
-		std::ostringstream k; k << "k" << i;
-		storage_remove_key(s, k.str());
-	}
-	const int live = static_cast<int>(s->count());
-	s->set_count_record_on_close_for_test(false);		// a crash: every open scans
-	drop_rocksdb_noremove(s);
-	const int threads[] = {1, 2, 3, 8, 64};
-	for (size_t t = 0; t < sizeof(threads) / sizeof(threads[0]); t++) {
-		s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
-		s->set_open_scan_threads_for_test(threads[t]);
-		s->set_count_record_on_close_for_test(false);
-		cut_assert_equal_int(0, s->open());
-		cut_assert_equal_int(live, static_cast<int>(s->count()));
-		drop_rocksdb_noremove(s);
-	}
-	cut_assert_operator(live, >, 1000);
-	cut_remove_path(dir, NULL);
-}
-
 // REFUTED (S3, spec 2026-12-11): "live keys = metadata rows - tombstones" is NOT
 // an invariant, so the replication-metadata family cannot be the exact count.
 // A client write (set/remove on the master) writes the data family only; a

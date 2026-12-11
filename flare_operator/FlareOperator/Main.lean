@@ -764,16 +764,20 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
       | .error e => IO.eprintln s!"[flare-operator] serving label of {p.name} not removed ({e}); the next pass retries"
     | .add =>
       if !removeOnly && added < 4 then
-        -- the stop announcement is in this operator's memory only (an
-        -- operator restart loses it); the pod's own marker is read before
-        -- every add, and an unreadable one means no label
-        let marker ← Bridge.readStopMarkerState p.name ns
-        if !ServingGate.addAllowed p.uid marker then
-          IO.eprintln s!"[flare-operator] serving label NOT added to {p.name}: its stop marker is {repr marker} (its flared is stopping, or the marker cannot be read); the next pass looks again"
-        else
-          match ← Bridge.setServingLabel p.name ns p.uid true with
-          | .ok _ => added := added + 1; IO.eprintln s!"[flare-operator] serving label added to {p.name} (answers, Ready, Active in the map, no stop marker)"
-          | .error _ => pure ()
+        -- ONE read decides (same UID, not terminating, no current
+        -- serving-stopped annotation, the pod's own stop marker absent) and
+        -- ONE patch adds, testing that read's resourceVersion: a stop that
+        -- starts after the read changes the version and nothing is added
+        -- (Bridge.addServingLabel). The announcement in this operator's
+        -- memory is not the only record: it is lost by an operator restart.
+        if (← stoppingPodsRef.get).contains (p.name, p.uid) then
+          IO.eprintln s!"[flare-operator] serving label ADD refused for {p.name}: its flared announced it is stopping (operator memory)"
+        else match ← Bridge.addServingLabel p.name ns p.uid with
+        | .added cleared =>
+          added := added + 1
+          IO.eprintln s!"[flare-operator] serving label added to {p.name} (answers, Ready, Active in the map, no stop record{if cleared then "; its stale stop annotation was cleared by the same patch" else ""})"
+        | .refused _ => pure ()
+        | .patchFailed _ => pure ()
 
 /-- The allow of a released cordon move (plan C.6): only the CURRENT leader,
     with enough lease left for the write, writes `admitted` (CAS on the record
@@ -5060,7 +5064,7 @@ def main (args : List String) : IO Unit := do
               if labelOff then break
               if i > 0 then IO.sleep ServingGate.servingOffLabelRetryMs.toUInt32
               let r ← if seamFail then pure (Except.error "TEST SEAM: FLARE_TEST_SERVING_LABEL_FAIL_FILE is present")
-                else Bridge.setServingLabel pod ns uid false
+                else Bridge.markServingStopped pod ns uid
               match r with
               | .error e => lastErr := e
               | .ok _ =>

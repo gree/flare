@@ -995,35 +995,125 @@ def addHandoverStop (crName ns key uid at_ : String) (timeoutSec : Nat := 4) : I
     else if out.exitCode == 124 then return .error s!"the stop record timed out after {timeoutSec}s (outcome unknown)"
     else return .error s!"the stop record was refused: {out.stderr.trim}"
 
-/-- Put the serving label on / take it off a pod, only if it is still the
-    pod with `uid`. Adding refuses a terminating pod: such a pod never gets
-    the label back. -/
+/-- The stop marker of the pod's container (`/tmp/flare-serving-off`: the
+    preStop writes the pod's UID there before it announces the stop). The
+    file lives in the container's own filesystem: only that container can have
+    written it, and a restarted container starts without it. -/
+def readStopMarker (pod ns : String) : IO (Except String String) := do
+  match ← execInPod pod ns ["cat", "/tmp/flare-serving-off"] with
+  | .ok out => return .ok out.trim
+  | .error e => return .error e
+
+/-- The pod's stop marker as a state (absent / present / unreadable): read
+    before a serving label is added, since the operator's own record of a stop
+    does not survive its restart. -/
+def readStopMarkerState (pod ns : String) : IO ServingGate.StopMarker := do
+  match ← execInPod pod ns ["bash", "-c",
+      "if [ -e /tmp/flare-serving-off ]; then printf 'present:'; cat /tmp/flare-serving-off; else printf absent; fi"] with
+  | .ok out => return ServingGate.parseStopMarker out
+  | .error _ => return .unreadable
+
+/-- One read of the facts an add is decided on (uid, resourceVersion,
+    deletion, label, stop annotation, restart count of the flared container). -/
+def readPodForServing (pod ns : String) : IO (Option ServingGate.PodRead) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.resourceVersion}|{.metadata.deletionTimestamp}|{.metadata.labels.flare\\.gree\\.net/serving}|{.metadata.annotations.flare\\.gree\\.net/serving-stopped}|{.status.containerStatuses[?(@.name==\"flared\")].restartCount}"] with
+  | .error _ => return none
+  | .ok out => return ServingGate.parsePodRead out
+
+inductive AddResult where
+  | added (clearedStale : Bool)
+  /-- the decision read refused (logged with its reason) -/
+  | refused (why : String)
+  /-- the decision allowed, the one patch did not apply (the pod changed
+      since the read, e.g. a stop announcement or a deletion; or an API error) -/
+  | patchFailed (err : String)
+
+/-- TEST SEAM (FLARE_TEST_SERVING_ADD_DELAY_FILE, unset in production): a file
+    holding `<pod> <ms>` makes the NEXT allowed add of that pod wait `ms`
+    between its decision read and its patch (the file is consumed), so a test
+    can start a stop inside that window. -/
+private def servingAddSeamDelayMs (pod : String) : IO Nat := do
+  match ← IO.getEnv "FLARE_TEST_SERVING_ADD_DELAY_FILE" with
+  | none => return 0
+  | some f =>
+    try
+      let txt ← IO.FS.readFile f
+      match (txt.trim.splitOn " ").filter (· != "") with
+      | [p, ms] =>
+        if p == pod then
+          IO.FS.removeFile f
+          return ms.toNat?.getD 0
+        else return 0
+      | _ => return 0
+    catch _ => return 0
+
+/-- Put the serving label on the pod `pod` (incarnation `uid`). ONE read
+    decides (same UID, not terminating, no current serving-stopped annotation,
+    and with `checkMarker` the pod's own stop marker absent), ONE JSON patch
+    adds, and that patch tests the resourceVersion of the read: a stop that
+    starts after the read (the stop annotation, a deletion) changes the
+    version, the patch fails, nothing is added (fail closed). A stale stop
+    annotation (an earlier incarnation's) is removed by the same patch. -/
+def addServingLabel (pod ns uid : String) (checkMarker : Bool := true) : IO AddResult := do
+  let r ← readPodForServing pod ns
+  let marker ← if checkMarker then readStopMarkerState pod ns else pure ServingGate.StopMarker.absent
+  match ServingGate.addVerdict uid r marker checkMarker with
+  | .refuse why =>
+    IO.eprintln s!"[flare-operator] serving label ADD refused for {pod}: {why}"
+    return .refused why
+  | .allow clearStale =>
+    let rv := (r.map (·.resourceVersion)).getD ""
+    IO.eprintln s!"[flare-operator] serving label ADD decided for {pod}: allowed on resourceVersion {rv} (same uid, not terminating, no current stop annotation{if checkMarker then ", no stop marker" else ""}{if clearStale then "; a stale stop annotation is removed by the same patch" else ""})"
+    let delay ← servingAddSeamDelayMs pod
+    if delay > 0 then
+      IO.eprintln s!"[flare-operator] TEST SEAM: the add patch of {pod} waits {delay} ms after its decision"
+      IO.sleep delay.toUInt32
+    match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=json", "-p",
+        (ServingGate.addPatchOps rv uid clearStale).compress] with
+    | .ok _ => return .added clearStale
+    | .error e =>
+      IO.eprintln s!"[flare-operator] serving label ADD patch for {pod} was refused by the API (the pod changed after the decision read at resourceVersion {rv}, or an API error): nothing added; {e.trim.take 200}"
+      return .patchFailed e
+
+/-- The serving label off a pod, only if it is still the pod with `uid`
+    (idempotent: a pod without the label is already off). Adding goes through
+    `addServingLabel` (its read, its resourceVersion-tested patch). -/
 def setServingLabel (pod ns uid : String) (on : Bool) : IO (Except String Unit) := do
   if on then
-    match ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.metadata.deletionTimestamp}"] with
-    | .error e => return .error e
-    | .ok ts =>
-      if !ts.trim.isEmpty then return .error s!"{pod} is terminating: the serving label is not put back"
-  if !on then
-    -- off is idempotent: a pod without the label is already off (a JSON
-    -- patch `remove` of a missing key is an error), and another pod under
-    -- the name is not touched
-    match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
-        "jsonpath={.metadata.uid}|{.metadata.labels.flare\\.gree\\.net/serving}"] with
-    | .error e => return .error e
-    | .ok out =>
-      match ServingGate.labelOffReadback uid out with
-      | .error e => return .error s!"{pod}: {e}"
-      | .ok true => return .ok ()
-      | .ok false => pure ()
+    match ← addServingLabel pod ns uid (checkMarker := false) with
+    | .added _ => return .ok ()
+    | .refused why => return .error why
+    | .patchFailed e => return .error e
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.labels.flare\\.gree\\.net/serving}"] with
+  | .error e => return .error e
+  | .ok out =>
+    match ServingGate.labelOffReadback uid out with
+    | .error e => return .error s!"{pod}: {e}"
+    | .ok true => return .ok ()
+    | .ok false => pure ()
   let key := "/metadata/labels/flare.gree.net~1serving"
   let ops : List Lean.Json :=
     [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/uid"), ("value", Lean.Json.str uid)],
-     if on then Lean.Json.mkObj [("op", "add"), ("path", key), ("value", "true")]
-     else Lean.Json.mkObj [("op", "remove"), ("path", key)]]
+     Lean.Json.mkObj [("op", "remove"), ("path", key)]]
   match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=json", "-p", (Lean.Json.arr ops.toArray).compress] with
   | .ok _ => return .ok ()
   | .error e => return .error e
+
+/-- A flared announced it is stopping: ONE merge patch takes the serving label
+    off AND sets the serving-stopped annotation (`<uid>:<restart count>`), bound
+    to the pod's UID. Both are one change of the API object (one new
+    resourceVersion), so an add decided before it cannot apply after it. -/
+def markServingStopped (pod ns uid : String) : IO (Except String Unit) := do
+  match ← readPodForServing pod ns with
+  | none => return .error s!"{pod}: its identity could not be read"
+  | some r =>
+    if r.uid != uid then return .error s!"{pod}: another pod now (uid {r.uid}, not {uid})"
+    match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=merge", "-p",
+        (ServingGate.stopPatch uid r.restarts).compress] with
+    | .ok _ => return .ok ()
+    | .error e => return .error e
 
 /-- Read back: the pod `pod` with `uid` carries no serving label. An error is
     "not confirmed" (unreadable, or another pod under the name). -/
@@ -1058,24 +1148,6 @@ def podStopFacts (pod ns : String) : IO (Except String ServingGate.StopFacts) :=
       return .ok { found := !u.isEmpty, uid := u, deleting := !d.trim.isEmpty,
                    podIps := (ips.splitOn ",").filter (· != "") }
     | _ => return .error s!"{pod}: its identity could not be read"
-
-/-- The stop marker of the pod's container (`/tmp/flare-serving-off`: the
-    preStop writes the pod's UID there before it announces the stop). The
-    file lives in the container's own filesystem: only that container can have
-    written it, and a restarted container starts without it. -/
-def readStopMarker (pod ns : String) : IO (Except String String) := do
-  match ← execInPod pod ns ["cat", "/tmp/flare-serving-off"] with
-  | .ok out => return .ok out.trim
-  | .error e => return .error e
-
-/-- The pod's stop marker as a state (absent / present / unreadable): read
-    before a serving label is added, since the operator's own record of a stop
-    does not survive its restart. -/
-def readStopMarkerState (pod ns : String) : IO ServingGate.StopMarker := do
-  match ← execInPod pod ns ["bash", "-c",
-      "if [ -e /tmp/flare-serving-off ]; then printf 'present:'; cat /tmp/flare-serving-off; else printf absent; fi"] with
-  | .ok out => return ServingGate.parseStopMarker out
-  | .error _ => return .unreadable
 
 /-- Delete a pod (uid precondition) after taking it out of the clients'
     Service: the serving label goes first, so no client is sent to a pod that

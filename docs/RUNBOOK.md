@@ -1964,6 +1964,26 @@ runs first and does, in this order:
    sees no error and no wait beyond the usual bound; the only difference is
    that the label can stay for up to one operator pass longer than readiness
    (E2E `client-serving-gate` G9, seam `FLARE_TEST_SERVING_LABEL_FAIL_FILE`);
+   **Stop and add are one consistent state in the API object.** The label is
+   taken off by ONE merge patch that also sets the annotation
+   `flare.gree.net/serving-stopped=<pod UID>:<restart count of the flared
+   container>` (bound to the UID). The ADD is decided on ONE read of the pod
+   (same UID, no `deletionTimestamp`, no current serving-stopped annotation,
+   and the pod's own stop marker absent; an unreadable marker is no add) and
+   done by ONE JSON patch that tests `metadata.resourceVersion` of that read
+   (and the UID): a stop or deletion that starts after the read changes the
+   version, the API refuses the patch and nothing is added (log: `serving label
+   ADD patch for <pod> was refused by the API`; decisions are logged as
+   `serving label ADD decided for <pod>` / `serving label ADD refused for
+   <pod>: <why>`). The annotation is stale once the container has restarted
+   (its restart count is larger) or the pod is another incarnation; the add
+   that follows the new flared's readiness removes it in the same patch. The
+   marker is still written BEFORE the announcement (the operator reads it as
+   the proof for a container-only stop that is not Terminating), so an
+   announcement that is processed only after an add is not prevented by the
+   marker order but undone at once: the label is off before the reply, which
+   the preStop waits for before it fails readiness (E2E G10, G11; seams
+   `FLARE_TEST_SERVING_ADD_DELAY_FILE`);
 2. creates `/tmp/flare-stopping`: the readiness probe fails from then on. It
    comes after the reply on purpose: with readiness failing first, the
    partition Service that still named the master being handed over had no

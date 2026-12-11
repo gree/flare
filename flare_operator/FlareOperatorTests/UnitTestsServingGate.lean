@@ -124,6 +124,44 @@ def results : List (String × Bool) :=
    ("stop marker parse: absent / present with the UID",
       parseStopMarker "absent" == .absent && parseStopMarker "present:u1" == .present "u1"
         && parseStopMarker "present:u1\n" == .present "u1"),
+   ("stop annotation: <uid>:<restarts> round trips; garbage does not parse",
+      parseStopAnnotation (stopAnnotationValue "u1" 3) == some ("u1", 3)
+        && parseStopAnnotation "u1" == none && parseStopAnnotation ":3" == none && parseStopAnnotation "u1:x" == none),
+   ("stop annotation: current for this UID while the container has not restarted; stale once the container restarted or for another UID",
+      stopAnnotationActive "u1" 0 "u1:0" == true && stopAnnotationActive "u1" 1 "u1:0" == false
+        && stopAnnotationActive "u2" 0 "u1:0" == false && stopAnnotationActive "u1" 0 "" == false),
+   ("stop annotation: one that cannot be read stops the add (fail closed)",
+      stopAnnotationActive "u1" 5 "garbage" == true),
+   ("pod read: the six fields parse; no UID or version is no read",
+      parsePodRead "u1|77||true|u1:0|2" == some { uid := "u1", resourceVersion := "77", hasLabel := true, stopAnnotation := "u1:0", restarts := 2 }
+        && parsePodRead "u1|77|2026-12-12T00:00:00Z|||" == some { uid := "u1", resourceVersion := "77", deleting := true }
+        && parsePodRead "|77||||" == none && parsePodRead "u1||||" == none && parsePodRead "" == none),
+   ("add decision: an unmarked, unannotated, not terminating pod of the same UID is allowed on its version",
+      addVerdict "u1" (parsePodRead "u1|77||||0") .absent == .allow false),
+   ("add decision: a deleting pod never gets the label",
+      addVerdict "u1" (parsePodRead "u1|77|2026-12-12T00:00:00Z||||0") .absent matches .refuse _),
+   ("add decision: the current stop annotation refuses it even when the marker is absent (an operator restart, a marker lost)",
+      addVerdict "u1" (parsePodRead "u1|77|||u1:0|0") .absent matches .refuse _),
+   ("add decision: after the container restarted the annotation is stale and is removed by the same patch",
+      addVerdict "u1" (parsePodRead "u1|80|||u1:0|1") .absent == .allow true),
+   ("add decision: another UID under the name, an unreadable pod, a marker, an unreadable marker all refuse",
+      addVerdict "u1" (parsePodRead "u2|77||||0") .absent matches .refuse _
+        && addVerdict "u1" none .absent matches .refuse _
+        && addVerdict "u1" (parsePodRead "u1|77||||0") (.present "u1") matches .refuse _
+        && addVerdict "u1" (parsePodRead "u1|77||||0") .unreadable matches .refuse _),
+   ("add decision: a pod without the marker check (a move's restore) is still bound by the UID, deletion and annotation",
+      addVerdict "u1" (parsePodRead "u1|77||||0") .unreadable (checkMarker := false) == .allow false
+        && addVerdict "u1" (parsePodRead "u1|77|2026-12-12T00:00:00Z||||0") .unreadable (checkMarker := false) matches .refuse _
+        && addVerdict "u1" (parsePodRead "u1|77|||u1:0|0") .unreadable (checkMarker := false) matches .refuse _),
+   ("add patch: ONE patch whose first test is the resourceVersion of the decision read, then the UID; add of the label",
+      (addPatchOps "77" "u1" false).compress ==
+        "[{\"value\":\"77\",\"path\":\"/metadata/resourceVersion\",\"op\":\"test\"},{\"value\":\"u1\",\"path\":\"/metadata/uid\",\"op\":\"test\"},{\"value\":\"true\",\"path\":\"/metadata/labels/flare.gree.net~1serving\",\"op\":\"add\"}]"),
+   ("add patch: a stale stop annotation is removed in the same patch, before the add",
+      ((addPatchOps "77" "u1" true).compress.splitOn "\"op\":\"remove\"").length == 2
+        && ((addPatchOps "77" "u1" true).compress.splitOn "serving-stopped").length == 2),
+   ("stop patch: the label null and the annotation <uid>:<restarts> in ONE merge patch bound to the UID",
+      (stopPatch "u1" 2).compress ==
+        "{\"metadata\":{\"uid\":\"u1\",\"labels\":{\"flare.gree.net/serving\":null},\"annotations\":{\"flare.gree.net/serving-stopped\":\"u1:2\"}}}"),
    ("serving off: the label retries fit far inside the handover wait the preStop's reply allows",
       servingOffLabelAttempts * servingOffLabelRetryMs * 8 <= servingOffHandoverWaitMs)]
 

@@ -26,6 +26,7 @@
   The map is read as evidence only when it was observed: an operator that has
   not loaded the map yet (a restart) never takes labels off for that reason.
 -/
+import Lean.Data.Json
 
 namespace FlareOperator.ServingGate
 
@@ -182,6 +183,100 @@ def addAllowed (_uid : String) (m : StopMarker) : Bool :=
   | .absent => true
   | .present _ => false
   | .unreadable => false
+
+/-- The annotation the operator sets on a pod, in the SAME patch that takes
+    its serving label off, when the pod's flared announced it is stopping
+    (`serving off`). The stop is thereby a fact of the API object: it changes
+    the pod's resourceVersion, and it survives an operator restart. -/
+def stopAnnotationKey : String := "flare.gree.net/serving-stopped"
+
+/-- `<pod UID>:<restart count of the flared container at the announcement>`.
+    The UID alone cannot tell the stopped container from the one that
+    replaced it inside the same pod (a liveness kill restarts only the
+    container); the count can: a larger one is a new incarnation. -/
+def stopAnnotationValue (uid : String) (restarts : Nat) : String := s!"{uid}:{restarts}"
+
+def parseStopAnnotation (v : String) : Option (String × Nat) :=
+  match v.trim.splitOn ":" with
+  | [u, n] => if u.isEmpty then none else n.toNat?.map (u, ·)
+  | _ => none
+
+/-- Does the annotation still stop this incarnation? Empty: no. Another UID
+    (it was written for a pod that no longer exists under the name) or a
+    smaller restart count than the container has now (the stopped container
+    is gone, the new flared is what runs): no, it is stale. Unreadable: yes
+    (fail closed). -/
+def stopAnnotationActive (uid : String) (restarts : Nat) (ann : String) : Bool :=
+  if ann.trim.isEmpty then false
+  else match parseStopAnnotation ann with
+    | none => true
+    | some (u, n) => u == uid && restarts <= n
+
+/-- What one read of the pod shows; the decision to add the label is made on
+    exactly this read, and the add patch tests its `resourceVersion`. -/
+structure PodRead where
+  uid : String := ""
+  resourceVersion : String := ""
+  deleting : Bool := false
+  hasLabel : Bool := false
+  /-- the value of `stopAnnotationKey`, "" when absent -/
+  stopAnnotation : String := ""
+  /-- restartCount of the pod's flared container -/
+  restarts : Nat := 0
+  deriving Repr, BEq
+
+/-- Parse `{uid}|{resourceVersion}|{deletionTimestamp}|{label}|{annotation}|{restartCount}`. -/
+def parsePodRead (out : String) : Option PodRead :=
+  match out.trim.splitOn "|" with
+  | [u, rv, d, l, a, r] =>
+    if u.isEmpty || rv.isEmpty then none
+    else some { uid := u, resourceVersion := rv, deleting := !d.trim.isEmpty,
+                hasLabel := !l.trim.isEmpty, stopAnnotation := a.trim,
+                restarts := if r.trim.isEmpty then 0 else r.trim.toNat?.getD 0 }
+  | _ => none
+
+inductive AddVerdict where
+  /-- add the label; `clearStale`: the same patch removes a stale stop annotation -/
+  | allow (clearStale : Bool)
+  | refuse (why : String)
+  deriving Repr, BEq
+
+/-- May the serving label be ADDED to the pod with `uid`, judged on the read
+    `r` (and, when `checkMarker`, the pod's own stop marker read right after
+    it)? Fail closed on every doubt. -/
+def addVerdict (uid : String) (r : Option PodRead) (marker : StopMarker)
+    (checkMarker : Bool := true) : AddVerdict :=
+  match r with
+  | none => .refuse "the pod could not be read"
+  | some r =>
+    if r.uid != uid then .refuse s!"another pod is under the name now (uid {r.uid}, not {uid})"
+    else if r.deleting then .refuse "the pod is terminating"
+    else if stopAnnotationActive r.uid r.restarts r.stopAnnotation then
+      .refuse s!"its {stopAnnotationKey} annotation ({r.stopAnnotation}) stops this incarnation (flared restarts: {r.restarts})"
+    else if checkMarker && !addAllowed uid marker then
+      .refuse s!"its stop marker is {repr marker} (its flared is stopping, or the marker cannot be read)"
+    else .allow (!r.stopAnnotation.trim.isEmpty)
+
+/-- The ONE JSON patch of an add: it applies only if the pod is still the
+    version the decision was made on (any later change, a stop announcement's
+    annotation or a deletion, changes the resourceVersion and fails the
+    test), and the same incarnation. -/
+def addPatchOps (rv uid : String) (clearStale : Bool) : Lean.Json :=
+  let ann := "/metadata/annotations/flare.gree.net~1serving-stopped"
+  let lbl := "/metadata/labels/flare.gree.net~1serving"
+  Lean.Json.arr <|
+    #[Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+      Lean.Json.mkObj [("op", "test"), ("path", "/metadata/uid"), ("value", Lean.Json.str uid)]]
+    ++ (if clearStale then #[Lean.Json.mkObj [("op", "remove"), ("path", ann)]] else #[])
+    ++ #[Lean.Json.mkObj [("op", "add"), ("path", lbl), ("value", "true")]]
+
+/-- The ONE merge patch of a stop: the label off and the stop annotation on,
+    bound to the pod's UID (a different pod under the name fails the patch). -/
+def stopPatch (uid : String) (restarts : Nat) : Lean.Json :=
+  Lean.Json.mkObj [("metadata", Lean.Json.mkObj [
+    ("uid", Lean.Json.str uid),
+    ("labels", Lean.Json.mkObj [("flare.gree.net/serving", Lean.Json.null)]),
+    ("annotations", Lean.Json.mkObj [(stopAnnotationKey, Lean.Json.str (stopAnnotationValue uid restarts))])])]
 
 /-- The operator answers a `serving off` that passed the authorization with
     OK only when the label is confirmed off (the patch went through and a read

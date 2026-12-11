@@ -74,11 +74,17 @@ def crashFile : String := "/tmp/flare-test-crash"
     exists the operator's label patch for a `serving off` fails -/
 def labelFailFile : String := "/tmp/serving-label-fail"
 
+/-- the file the operator's FLARE_TEST_SERVING_ADD_DELAY_FILE names: `<pod> <ms>`
+    makes the operator's next allowed add of that pod wait `ms` between its
+    decision read and its patch (consumed) -/
+def addDelayFile : String := "/tmp/serving-add-delay"
+
 def gateCfg (name : String) (tmpfs : Bool) : ClusterConfig :=
   { NodeOpsSwitch.cfgOf name tmpfs (!tmpfs) with
     nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
     servingOffWaitSeconds := 10,
-    operatorEnv := [("FLARE_TEST_SERVING_LABEL_FAIL_FILE", labelFailFile)],
+    operatorEnv := [("FLARE_TEST_SERVING_LABEL_FAIL_FILE", labelFailFile),
+                    ("FLARE_TEST_SERVING_ADD_DELAY_FILE", addDelayFile)],
     flaredEnv := [("FLARE_TEST_STORAGE_OPEN_DELAY_FILE", openDelayFile),
                   ("FLARE_TEST_CRASH_FILE", crashFile)] }
 
@@ -397,7 +403,118 @@ def operatorRestartAct (c : Ctx) (p : Placement) : IO (Except String String) := 
   if !done then return .error (notSetUp s!"{pod} did not restart and become Ready within the window")
   if labelled != 0 then
     return .error s!"the pod {pod} carried the serving label in {labelled} of {samples} samples after the operator restart, before its new flared was Ready"
-  return .ok s!"operator restarted right after the serving off of {pod}; the label stayed off in all {samples} samples until the new flared was Ready"
+  -- the ADD decision really ran after the restart (the pod was a candidate:
+  -- Ready, Active, answering) and REFUSED, because of the pod's own record of
+  -- the stop; later, after the new flared registered, it ran again and added
+  -- (clearing the stale annotation) in ONE patch
+  let back ← waitForCondition s!"the serving label of {pod} is back" 180 do
+    return (← servingPods c).contains pod
+  if !back then return .error s!"{pod} did not get its serving label back after the restart"
+  let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
+  let refusedMsg := s!"serving label ADD refused for {pod}"
+  let refused := occurrences opLog refusedMsg
+  if refused == 0 then
+    return .error s!"no ADD decision of the restarted operator for {pod} was logged ('{refusedMsg}'): the add path was not exercised"
+  if !(containsSubstr opLog s!"serving label added to {pod}") then
+    return .error s!"the operator did not log the add of the label to {pod} once its new flared was Ready"
+  let ann ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.metadata.annotations.flare\\.gree\\.net/serving-stopped}"]
+  match ann with
+  | .ok a => if !a.trim.isEmpty then return .error s!"{pod} serves again but still carries the stop annotation '{a.trim}'"
+  | .error e => return .error (unobservable s!"the annotation of {pod} could not be read: {e.take 200}")
+  return .ok s!"operator restarted right after the serving off of {pod}; the label stayed off in all {samples} samples until the new flared was Ready; the restarted operator's ADD decision ran and refused {refused} time(s), then added with the stale stop annotation cleared"
+
+/-- (f) a stop that starts BETWEEN the operator's add decision and its add
+    patch. The replica's label is taken off by hand, so the operator's next
+    pass decides to ADD it (Ready, Active, answering, no stop record); the test
+    seam holds the operator for 15 s after that decision (before its patch).
+    In that window the replica's preStop starts the way the chart's does: its
+    stop marker is written, then `serving off` is announced (the operator sets
+    the serving-stopped annotation in one patch, which changes the pod's
+    resourceVersion). The operator's patch tests the version it decided on:
+    it must be refused by the API, nothing is added. The label is sampled
+    about every 100 ms from the seam's log line to the operator's refusal and
+    must never appear. Then the container is really restarted (liveness
+    failure): the label comes back by an add that clears the stale annotation. -/
+def raceStopAddAct (c : Ctx) (p : Placement) : IO (Except String String) := do
+  let ns := c.cfg.«namespace»
+  let pod := p.replica.name
+  let uid := p.replica.uid
+  let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
+    | .ok o => pure o.trim
+    | .error e => return .error (notSetUp s!"the operator pod could not be found: {e.take 200}")
+  let seamMsg := s!"TEST SEAM: the add patch of {pod} waits"
+  let refusedMsg := s!"serving label ADD patch for {pod} was refused by the API"
+  let addedMsg := s!"serving label added to {pod}"
+  let log0 ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
+  let seam0 := occurrences log0 seamMsg
+  let refused0 := occurrences log0 refusedMsg
+  let added0 := occurrences log0 addedMsg
+  match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"echo '{pod} 15000' > {addDelayFile}"] with
+  | .error e => return .error (notSetUp s!"the add delay could not be set up in {opPod}: {e.take 200}")
+  | .ok _ => pure ()
+  -- the label off by hand: the operator's next pass wants to add it back
+  match ← kubectl ["label", "pod", pod, "-n", ns, "flare.gree.net/serving-"] with
+  | .error e => return .error (notSetUp s!"the label could not be removed by hand: {e.take 200}")
+  | .ok _ => pure ()
+  let inWindow ← waitForCondition s!"the operator decided to add the label of {pod} and waits (seam)" 120 do
+    return occurrences (← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000) seamMsg > seam0
+  if !inWindow then
+    discard <| kubectl ["exec", "-n", ns, opPod, "--", "rm", "-f", addDelayFile]
+    return .error (notSetUp "the operator did not reach its add decision for the pod (no seam line)")
+  c.event s!"the operator is between its add decision and its patch for {pod}: the preStop's announcement starts now"
+  -- the preStop's head, as the chart writes it: the marker, then `serving off`
+  let announce ← do
+    match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", s!"printf '%s' {uid} > /tmp/flare-serving-off"] with
+    | .error e => pure (Except.error (notSetUp s!"the stop marker could not be written in {pod}: {e.take 200}"))
+    | .ok _ => announceFrom c pod pod uid
+  -- sample about every 100 ms until the operator's patch was refused (or 30 s)
+  let mut samples := 0
+  let mut labelled := 0
+  let mut decided := false
+  for i in [0:300] do
+    let sv ← servingPods c
+    samples := samples + 1
+    if sv.contains pod then
+      labelled := labelled + 1
+      c.art "window.txt" s!"{← epochNow} {pod} serving=true VIOLATION (stopping incarnation)"
+    if i % 10 == 9 then
+      if occurrences (← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000) refusedMsg > refused0 then decided := true
+    if decided then break
+    IO.sleep 100
+  match announce with
+  | .error e => return .error e
+  | .ok r =>
+    if !r.startsWith "OK" then return .error s!"the operator did not answer OK to the stop announcement of {pod} (reply '{r}')"
+  if !decided then return .error s!"the operator's add patch for {pod} was not refused by the API within {samples} samples (no '{refusedMsg}' line)"
+  -- a few more seconds of samples after the refusal: the next passes must not add it either
+  for _ in [0:30] do
+    let sv ← servingPods c
+    samples := samples + 1
+    if sv.contains pod then labelled := labelled + 1
+    IO.sleep 100
+  let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
+  if labelled != 0 then
+    return .error s!"the stopping pod {pod} carried the serving label in {labelled} of {samples} samples"
+  if occurrences opLog addedMsg > added0 then
+    return .error s!"the operator logged an add of the label to {pod} while it was stopping"
+  -- the stop becomes real: the container restarts (liveness failure); the
+  -- new flared is a new incarnation and the label returns with the stale
+  -- annotation cleared
+  let restarts0 := (← podRestartCount c pod).getD 0
+  match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", "touch /tmp/flare-test-liveness-fail"] with
+  | .error e => return .error (notSetUp s!"the liveness failure could not be set up in {pod}: {e.take 200}")
+  | .ok _ => pure ()
+  let restarted ← waitForCondition s!"the container of {pod} stopped by the kubelet and restarted" 300 do
+    return (← podRestartCount c pod).getD 0 > restarts0
+  if !restarted then return .error (notSetUp "the kubelet did not restart the container")
+  let back ← waitForCondition s!"the serving label of {pod} is back after the restart" 300 do
+    return (← servingPods c).contains pod
+  if !back then return .error s!"{pod} did not get its serving label back after its container restarted"
+  let ann ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.metadata.annotations.flare\\.gree\\.net/serving-stopped}"]
+  match ann with
+  | .ok a => if !a.trim.isEmpty then return .error s!"{pod} serves again but still carries the stop annotation '{a.trim}'"
+  | .error e => return .error (unobservable s!"the annotation of {pod} could not be read: {e.take 200}")
+  return .ok s!"stop announced between the operator's add decision and its patch for {pod}: the patch was refused by the API, the label stayed off in all {samples} samples (about every 100 ms), and returned with the annotation cleared after the container restart"
 
 /-- The wall-clock spans (µs since the epoch) of the master-absent windows in
     the operator's log (read with timestamps); a window that never closed
@@ -527,7 +644,9 @@ def suiteFor (tmpfs : Bool) : TestSuite :=
        { name := "G9: the label removal cannot be confirmed (the operator's patch fails): no OK, the preStop reports it, readiness fails and the drain runs; no client error, no request over the bound",
          run := gateTest (t "g9-label-fail") "flared stopped by the kubelet in the replica's pod while the operator's label patch fails" false labelFailAct },
        { name := "G10: the operator restarts right after `serving off` during a container-restart preStop (45 s storage open): the label is not put back until the new flared is Ready; no client error, no request over the bound",
-         run := gateTest (t "g10-operator-restart") "operator killed right after the replica's serving off (liveness stop), storage open delayed 45 s" false operatorRestartAct }] }
+         run := gateTest (t "g10-operator-restart") "operator killed right after the replica's serving off (liveness stop), storage open delayed 45 s" false operatorRestartAct },
+       { name := "G11: a stop that starts between the operator's add decision and its add patch (test seam delay): the patch is refused by the API (resourceVersion), the label never appears on the stopping incarnation (sampled every 100 ms), and returns after the container restart",
+         run := gateTest (t "g11-stop-add-race") "stop announced inside the operator's add decision-to-patch window (replica)" false raceStopAddAct }] }
 
 def suites : List TestSuite := [suiteFor false, suiteFor true]
 

@@ -1,10 +1,151 @@
 # 順序付き引き継ぎの master 不在の窓を 100 ms 級にする設計（S4、設計のみ）
 
-Issue `flare-handover-window`（S4）。基準: ブランチ `fix/handover-window` HEAD 05c51ca5（コード 9c1182a1）。
+Issue `flare-handover-window`（S4）。最新の改訂は「改訂 2」（P1 の 2 件。fencing の barrier と seal のロック手順）。基準: ブランチ `fix/handover-window` HEAD 05c51ca5（コード 9c1182a1）。
 このブランチの変更は本書だけで、実装は含まない。関連文書:
 `docs/handover-window.md`（前の job の窓内コスト削減）、
 `docs/design-handover-history-continuation.md`（履歴の継続、prepare/arm/commit）、
 `CLIENT-LATENCY-ROLL-2026-12-11.md` §1・§6 S4（目標と reviewer の指針）。
+
+---
+
+## 改訂 2（0294e9da への reviewer の P1 2 件。設計第 3 版。本節が改訂 1 の R1 の fencing 部分と R2 の seal 手順に優先）
+
+> 状態: 設計のみ。コードは変えない。変更箇所は「【改訂 2: P1-1】」「【改訂 2: P1-2】」の印で示す。
+> 旧記述のうち置き換えたものにも同じ印を付けた（R1 の fencing token の項、R2-2、§3.2 の `seal` の行、§6.2 の試験）。
+
+### P1-1. 古い leader の fencing は「受け側で世代を線形化して確立する」barrier にする
+
+**指摘は正しい。** R1 の「flared が partition ごとに見た最大の `leaderGen` より小さい要求を拒否する」は、
+新しい leader が刻むまでは古い leader の操作を通す。lease の確認と intent の CAS は別オブジェクトで原子的でなく、
+lease の確認の後に止まった leader（A）は、新しい leader（B）の世代を flared が観測する前に副作用を出せる。
+「最大の観測値」だけでは fencing の根拠にならない。以下に置き換える。
+
+#### (1) 世代の採番: lease ではなく、台帳オブジェクトの CAS で採番する
+
+- `leaderGen` は `status.handovers` の台帳（CR、1 つのオブジェクト）の `fence.gen` に置く。**新しい leader は
+  最初に、resourceVersion 付きの CAS で `gen = gen + 1`（と holder の識別子）を書く。** 成功した値が自分の `g`。
+  CAS は線形化可能（単一オブジェクト）なので、`g` は一意で単調に増える。2 人が同時に取りに行っても値は別々で、
+  小さい方が fence される（スラッシングは起きうるが安全）。
+- lease は「誰が採番を試みるか」の選出と生存の目安にだけ使う。**lease の確認は安全性の根拠にしない**（R1 のとおり）。
+- 旧記述の論点 (i)「lease の世代を使えるか」はこれで決着: 使わない。
+
+#### (2) barrier: 副作用の前に、受け側へ世代を installed させる
+
+leader（世代 `g`）は、各 fencing 点について **最初の副作用の前に** その点へ `g` を install し、install の応答を
+揃えてから、はじめて副作用を出す。規則は 3 つ。
+
+1. **install**: 参加する flared 全員（旧 master・successor・各 replica）へ `fence_install <g>` を送る。flared は
+   排他ロックの中で `stored_gen < g` なら `stored_gen = g` を **fsync つきで永続化**して、現在の状態
+   （open/sealed/discarded/committed と arm 済み version、適用済みの map の version、epoch、cursor）の
+   スナップショットを返す。`stored_gen > g` なら `stale_leader` を返し、leader は直ちに停止する（再試行しない）。
+   `stored_gen == g` は冪等に成功。
+2. **全ての操作は `g` を運び、flared は排他ロックの中で `op.g == stored_gen` を検査する。** 状態を変える WriteBatch と
+   **同じ原子的な区間**で検査する（検査してからロックを離すことはしない）。`op.g < stored_gen` は `stale_leader`、
+   `op.g > stored_gen`（install が済んでいない）は `not_installed` で拒否する。つまり install は暗黙には起きない。
+   対象は `open`・`fence_report`・`seal`・`arm`・`discard`・map の適用（V1/V2/V1'）のすべて。
+3. **判断は install の後のスナップショットでする。** install の応答のスナップショットは、その flared について
+   「以後 `g` より古い leader の操作が入らない」時点の状態で、安定している（変えるのは `g` の leader だけ）。
+   leader は全員の install が済んだ後の状態だけから、§5.2 の分類（進める・戻す）を決める。
+
+**なぜこれで足りるか（線形化の論証）。** flared F について、A の操作が F で受理されるのは、F の排他ロック内で
+`stored_gen == a` のとき、つまり B の install が F に着く**前**。B の install の応答は、その受理の**後**の状態を含む。
+B は全 F の install を揃えてから読むので、A が F ごとにどこまで進めていたかを B は漏れなく知る。
+B の install の後は、A のどの操作も（遅延して届いたパケット、再送、停止からの再開のいずれでも）F が拒否する。
+A が F1 では受理され F2 では拒否される中間状態は、「operator がその時点で落ちた」状態と同じで、§5.2 の分類表が
+すでに任意の部分的な進行を扱う。**時計・lease・「最大の観測値」には依存しない。** A が B の `g` を知らなくても、
+fence は受け側の原子的な検査だけで成り立つ。
+
+**進む（V2）と戻る（V1'）の分岐**は、これまでどおり successor の flared の 1 点（`discard` と `commit` が排他）。
+`discard` が成功した後に、A が `g` を持ったまま V2 を送っても、(a) 世代の検査と (b) V2 が運ぶ hid・digest と
+discard 済みの記録の不一致で拒否される。V1' は **`discard` が成功してから**しか送らない。`discard` の成功は
+その hid の commit を永久に不可能にするので、停止から戻った A が V1' を送っても（同じ内容、冪等）二重 master にならない。
+**successor が到達不能のとき**: successor へ install も `discard` も届かない間は V1' を送らない
+（successor が再起動して古い V2 を受ける穴が残るため）。待ちは `master_wait_ms`（20 s）を超えうるので alert を上げる。
+pod が永久に失われたことが API で確かめられ（pod UID が変わり、その copy の記録が再び現れない）、
+binding の 4 つ組が一致しない場合にだけ、install 無しで V1' に進んでよい。安全性を優先し、可用性は alert と運用で補う。
+
+#### (3) 副作用ごとの fencing 点（正確な対応表）
+
+| 副作用 | fencing 点（検査が原子的に行われる場所） | 世代の入れ方 | 古い leader の失敗のしかた |
+|---|---|---|---|
+| flared の操作（`open`・`fence_report`・`seal`・`arm`・`discard`） | 受け側 flared の排他ロック内。状態の WriteBatch と同じ区間で `op.g == stored_gen` | `fence_install` で永続化（fsync、窓の前） | `stale_leader`。状態は変わらない |
+| map の配布（V1・V2・V1'）を各 pod の flared へ | 各 pod の flared の map 適用の排他区間。map は `(g, version, digest)` を運び、`g < stored_gen`（または version が後退）は拒否。適用した `g` は map の永続化と同じ書き込みで保存（追加の fsync なし）。**旧 master と successor は参加者なので install 済み**。それ以外の pod は install 済みとは限らない | 送信に `g` を載せる | `stale_leader`。install 前に届いた場合は適用されうるが、mastership を決めるのは参加者（上の分岐）なので、それ以外の pod が古い V2 を適用しても書き込みは successor で待つだけ（誤った master は生まれない）。その後の V1'（`g` が大きい）で上書きされる |
+| `node-map` ConfigMap の書き込み（窓の後の反映と rollback の反映） | ConfigMap オブジェクトの resourceVersion。**B はこのオブジェクトにも最初の書き込みの前に `g` を annotation として CAS で install する**。以後の書き込みは「読んだ値の annotation の `gen == g`」を条件にした CAS だけ | annotation `fence-gen` | resourceVersion の 409。再読みで `gen > a` を見て中止。**盲目の再試行（新しい rv で同じ内容を書く）は禁止**（再読みのたびに gen を再検査） |
+| intent の CAS と status の CAS（台帳） | 台帳オブジェクトの resourceVersion。**世代 `fence.gen` は同じオブジェクトにある**ので、採番（takeover）と以後の全書き込みが同じ CAS で直列化される。書き込みは「読んだ値の `fence.gen == g`」を条件にした CAS だけ | `fence.gen` | 409、または再読みで `gen > a` を見て中止 |
+| `Lease` の更新 | 世代の fencing 点ではない（選出の目安だけ）。lease を持っていても `g` が古ければ上のどの点でも拒否される | なし | 該当なし |
+
+- 窓の中の副作用（`fence_report`・`seal`・V1/V2 の送信）の fencing 点は上の 1 行目と 2 行目で、**窓の前に install が
+  済んでいる**。窓の中に新しい往復や fsync は足さない（検査は既存の排他区間の中、世代の保存は既存の書き込みに同乗）。
+- operator 側の「送信前の lease とローカル期限の確認」は、これまでどおり早く中止するための最適化にすぎない。
+
+#### (4) 試験: 「古い leader が遅れて再開する」（fencing 点ごと）
+
+停止の手段は、operator の各ステップの前後で止める seam（ファイルで制御する一時停止。既存の
+`FLARE_TEST_*` 系と同じ方式）で入れ、止めている間に B を起動して必要なところまで進めさせてから A を再開する。
+各試験で共通に検査する: 0 エラー、ACK 済みの欠落 0、いつでも master が 1 つ以下、A の副作用が 0
+（拒否の件数と理由が出力に出る）。
+
+| 試験 | 手順 | 期待 |
+|---|---|---|
+| S-F0（reviewer の筋書き） | A が lease を確認した直後に止める。lease を失効させ B が採番・install。A を各位置（`fence_report` の前、`seal` の前、V2 の送信の前、V1' の送信の前）で再開 | A の全操作が `stale_leader`。B の handover が成功／rollback のどちらでも結果が壊れない |
+| S-F1 flared | B が install 済みで rollback（`discard` → V1'）した後、A が `open`・`seal`・`arm`・`discard`・V2 を各 flared（旧 master・successor・replica）へ送る。パケットを遅延させて B の install の後に届く場合と、A が止まって再開する場合の両方 | `stale_leader`、flared の状態・epoch・cursor が不変。successor は master にならない |
+| S-F1b 部分 install | B が一部の flared にだけ install して落ち、C が採番。A・B の遅延した操作が着く | A・B ともに `stale_leader`。C の分類が、部分的な進行から正しく進める／戻す |
+| S-F1c 受理後に停止 | A が successor への `seal` を成功させてから止まる。B が install してスナップショットで sealed を見て進める（または戻す） | B の分類が sealed を反映し、A の `seal` の副作用が二重にならない |
+| S-F2 map | B が rollback（V1'）後、A が V2 を全 pod へ送る。逆に B が前へ進んだ後、A が V1'・V1 を送る | 前者: install 済みの参加者は拒否、未 install の pod が適用しても書き込みは待ちで終わり、V1' で収束。後者: V1' は A が `discard` 成功を持たないので送られない（持っていても hid が commit 済みで `discard` が成功しない）。`g`・version の後退を拒否 |
+| S-F3 ConfigMap | (a) A が ConfigMap を読んだ後に止まり、B が書く → A の CAS が 409。(b) A が読む前に止まり、B が `fence-gen` を install した後に再開 → A は読んで中止（書かない）。(c) V2 を書こうとする A と、rollback の V1' を書く B | いずれも A の書き込みが 0。(c) で ConfigMap が V1' のまま |
+| S-F4 台帳 | A が台帳を読んだ後に止まり、B が採番（`gen` を上げる）。A が status・intent を CAS | 409。再読みの後に `gen` 不一致で中止し、盲目の再試行をしない（再試行ループが世代を再検査することを単体で確認） |
+| S-F5 採番の競合 | A と B が同時に採番 | 値が別々。小さい方の操作は大きい方が install した flared で拒否される |
+
+### P1-2. seal は cursor の待ちをロックの外で行い、ロックの中では再確認して原子的に pause + seal する
+
+**指摘は正しい。** 改訂 1 の R2-2 と §3.2 の `seal` の行は、「排他ロックの中で cursor == L を確認し」と読め、
+§3.2 の旧記述は「排他ロックの中で、cursor == L になるまで最大 `wait_ms` 待つ」と書いていた。ロックを持ったまま待つと、
+cursor を進める follower が止まり、待ちが解けない（または解けるのが deadline になる）。次の手順に置き換える。
+
+`seal <hid> <g> <L> <left_master_id> <left_incarnation> <deadline> [<S> <master_id'>]`
+
+1. **ロック外の待ち（follower は動き続ける）。** ロックを持たずに、cursor が L に届くまで待つ。follower は
+   通常どおり進み、届いた時点で cursor の条件変数が起こす（R2-4(a) で follower も起こしているので idle 周期は挟まらない）。
+   待ちは `deadline`（呼び出しの `wait_ms` から決めた絶対時刻）まで。この間は他の操作（discard・stats 等）を妨げない。
+2. **ロック内の再確認と原子的な pause + seal。** cursor == L になったら、排他ロックを取り、**ロックの中で再確認**する:
+   cursor == L、`op.g == stored_gen`（P1-1）、epoch・master_id・incarnation・open 記録が一致、follow が
+   `following`/`idle` で needs_rebuild でない、deadline 内。すべて満たしたら、同じロックの中で
+   follower を pause し（cursor を固定）、successor は S と master_id'（`cursor > seq` の分岐を含む）を決め、
+   replica は引数の S・master_id' を採り、open → sealed を **1 回の WriteBatch（sync）** で永続化し、ロックを離す。
+   ロックを持つ時間は「再確認 + pause + 1 回の fsync」だけで、待ちを含まない。
+3. **再確認が失敗したら**（cursor が L でなくなった: follower の再接続・rebuild・epoch の変化など）、ロックを離して
+   1 に戻り、deadline までに再試行する。L は V1 の後の旧 master が書き込みを受けないので動かず、再確認は通常 1 回で通る。
+   再試行は異常系で、窓は 1 往復（テスト環境 1〜3 ms、本番相当 2〜6 ms）ずつ延びる。
+4. **deadline を過ぎたら** `refused:tail_behind`（open のまま、ロックは持っていない）。operator は R3 の規則で扱う:
+   successor の `tail_behind` は rollback（`discard` → V1'）、replica の `tail_behind` はその replica を継続から外す。
+   継続なしの昇格にはしない。
+
+試験: (a) seal の待ちの間に follower が cursor を進められること（seam で follower に遅れを作り、待ちの最中に
+別の admin 操作と follower の進みが止まらないことを確かめる。ロック内の待ちに戻ると失敗する）。
+(b) 待ちが解けた直後、ロックを取る前に cursor を L からずらす seam（follower の再接続）で、再確認が失敗して
+ロックを離し、再試行で成功すること、deadline で `tail_behind` になり rollback すること。
+(c) 再確認の失敗時に open が不変であること。(d) seal 中に落ちても cursor と S が食い違わない（WriteBatch の原子性、変更なし）。
+**要確認（S4-2 の着手条件）**: follower の適用が排他ロックと干渉する範囲（follower が共有ロックで進むのか）を
+コードで確かめ、ロック外の待ちで進めることを単体で縛る。
+
+### 改訂 2 後の窓の見積り
+
+| 変更 | 窓への影響 |
+|---|---|
+| P1-1 の install（採番 CAS、`fence_install`、ConfigMap の annotation の CAS） | **窓の前**（fencePlanned の前）で済ませる。窓の中は 0。引き継ぎ時の takeover では窓の外の復旧時間が数百 ms〜数秒延びる |
+| 操作が `g` を運び検査される | 既存の排他区間内の整数の比較。世代は既存の書き込み（open・map の永続化）に同乗するので、窓の中の fsync は増えない。+ 1 ms 未満 |
+| P1-2 の seal（ロック外の待ち + ロック内の再確認） | 正常時は改訂 1 と同じ（待ちは cursor の到達で、ロックは再確認 + pause + fsync だけ）。異常時の再試行が 1 往復ずつ加わる |
+
+**見積りは変わらない**: 案 B（窓内の API 書き込み 0、follower を起こす）で、テスト環境 15〜55 ms、本番相当 30〜100 ms。
+ただし、**窓の外**が増える（採番と install の往復、全参加者の応答待ち）ので、handover の開始から fence までの時間は
+数百 ms 長くなる。参加者が 1 つでも install に応答しなければ fence に進まない（窓は始まらない）。
+
+### 改訂 2 の対応表と残る論点
+
+| 指摘 | 変更した節 | 残る論点 |
+|---|---|---|
+| P1-1 | 本節 P1-1。R1 の fencing token の項・試験を置換。§6.2 に S-F0〜S-F5 を追加 | (i) 採番の CAS 競合時の待ち方、(ii) 未 install の pod が古い V2 を適用したときの見かけの待ちの上限（`master_wait_ms` 未満であること）、(iii) successor 不達時の最長待ちと alert の閾値、(iv) 旧版の operator（`g` 無し）の移行期間（`g` 無しの操作は install 済みの flared が拒否するので、flared 先行の展開は不可。operator 先行にする） |
+| P1-2 | 本節 P1-2。R2-2・§3.2 の `seal` の行を置換 | follower と排他ロックの干渉範囲の確認（コード）。再確認の失敗の頻度 |
 
 ---
 
@@ -40,6 +181,8 @@ Issue `flare-handover-window`（S4）。基準: ブランチ `fix/handover-windo
   V2 が届くまでは master 待ち（待ちでありエラーではない、R6）。取り残しは、窓の後の ConfigMap 反映と
   新しい leader の再送で閉じる。
 
+> 【改訂 2: P1-1】下の「1. fencing token」の「flared が見た最大の `leaderGen` より小さい要求を拒否する」だけでは、新しい leader の世代を flared が観測する前の古い leader の操作を通すため不十分。改訂 2 の install barrier（受け側での世代の確立と、操作ごとの `op.g == stored_gen` の検査）に置き換える。2 の分岐の論証は改訂 2 に統合した。
+
 **「pre-window の lease 世代確認 + ローカル期限」が stale leader を fence するという主張は、取り下げる。**
 確認と送信は原子的でない。確認の後に operator が停止（SIGSTOP、VM の停止、長い GC・スワップ）すれば、
 ローカルのモノトニック時計では期限内でも、実際の lease は失効して別の leader が動いている。時計の進みの差もある。
@@ -56,6 +199,8 @@ operator 側の確認は「早く中止する」ためだけに残し、安全�
    successor は **hid の記録が無い／discard 済みの V2 では master にならず、適用を拒否する**
    （V2 は hid と digest を運び、successor は自分の sealed 記録と一致するものだけを受ける。要実装）。
    これで「V1' と V2 が同時に存在しない」は、leader が 1 人という前提ではなく successor の原子的な状態で保たれる。
+
+【改訂 2: P1-1】試験は改訂 2 の S-F0〜S-F5 に拡張した。以下は元の筋書き。
 
 試験: fence の後に leader A を停止 → leader B が引き継いで rollback（discard → V1'）→ A が再開して V2 を送る。
 A の送信が successor と全 pod に拒否され、旧 master が master に戻っていること。逆（B が前へ進み、A が再開して
@@ -81,8 +226,8 @@ token 無しの map の移行期間の扱い。(iii) V2 の payload が L に依
 1. **open は follower を止めない。** 起動の禁止を、「新 master（open が記録した旧 master 以外）を source とする起動」だけに
    絞る。旧 master（from_epoch の history）を source とする再接続は、open の間も許す。新 master を source とする起動は
    今と同じく commit まで禁止（古い位置で新 master に問い合わせて履歴が混ざるのを防ぐ、という既存の理由は変わらない）。
-2. **follower が止まるのは seal のときだけ。** `seal` は排他ロックの中で cursor == L を確認し、follower を停止して
-   cursor を固定し、S の記録と同じ WriteBatch で永続化する。seal の時点で follower が止まっていれば
+2. **follower が止まるのは seal のときだけ。** 【改訂 2: P1-2】cursor == L の待ちはロックの外で行い（follower は進み続ける）、
+   ロックの中では再確認して follower を停止し cursor を固定、S の記録と同じ WriteBatch で永続化する。待ちをロックの中で行わない。seal の時点で follower が止まっていれば
    （落ちている・`needs_rebuild`）、seal は `follower_not_following` を返す。
 3. **fence の前に遅れを確認する。** 窓の前の最後の再検証で、successor と各 replica の follow 状態が `following` で、
    遅れ（`latestSeq - cursor`、時間に直して `lagMs`）が閾値（既定 20 ms 相当、設定可）以下であることを要求する。
@@ -334,7 +479,7 @@ successor、deadline 内、incarnation 一致、`history_commit` の排他ロッ
 |---|---|---|---|
 | `open <hid> <part> <successor> <E> <E'?> <deadline> <left_master_id> <left_incarnation> <V2>` | successor（`promote_open`、E' を mint して返す）と各 replica（E' を引数で渡す） | fence の前 | open 記録を永続化。検査は今の prepare と同じ（epoch == E、incarnation、他の pending が無い、generations が壊れていない）。S・L は持たない。replica の follower は今と同じく pending があれば開始しない（`cluster.cc:2852`、`history_replica_pending`）。**【改訂 R2】open は動いている follower を止めない（旧 master を source とする再接続は許す）。止めるのは seal だけ** |
 | `fence_report <hid> <part> <V1> <wait_ms>` | 旧 master | fence の直後 | **原子的に**: V1 が適用済みで、この partition の master でなくなっており、書き込み区間に入っている要求が無いことを確認 → proxy 転送の `in_flight`・`held`・再送中が全宛先で 0 になるまで、最大 `wait_ms` サーバ側で待つ → L（最新 sequence）、epoch、master_id、incarnation、boot、宛先ごとの `proxy_write_dropped`/`failed`、`drained` を返す。待ちはサーバ側の条件変数で、operator の 100 ms ポーリングを置き換える。V1 が未適用なら `not_fenced` を返す（operator は再試行） |
-| `seal <hid> <L> <left_master_id> <left_incarnation> <wait_ms> [<S> <master_id'>]` | successor（S なし）と各 replica（S あり） | tail drain | 排他ロックの中で、cursor == L になるまで最大 `wait_ms` 待つ（cursor は受信側のロックを持たずに待つ）。届いたら、epoch と master_id が旧 master のものと同じこと、follow が `following`/`idle` で needs_rebuild でないこと、incarnation が open と同じこと、deadline 内を**同じ排他ロックの中で**確かめ、successor は S = `GetLatestSequenceNumber()` と master_id'（`cursor > seq` の分岐を含む）を決め、replica は引数の S・master_id' を記録して、open → sealed を **1 回の WriteBatch（sync）** で永続化する。届かなければ `refused:tail_behind`（open のまま。**【改訂 R3】継続なしの昇格にせず rollback する**） |
+| `seal <hid> <L> <left_master_id> <left_incarnation> <wait_ms> [<S> <master_id'>]` | successor（S なし）と各 replica（S あり） | tail drain | **【改訂 2: P1-2】cursor == L の待ちはロックの外**（follower は進み続ける）。届いたらロックを取り、ロックの中で cursor == L を再確認し、再確認に失敗したらロックを離して deadline まで再試行（手順は改訂 2 の P1-2）。操作は `g` を運び、ロック内で `op.g == stored_gen` を検査する（P1-1）。再確認が通ったら、epoch と master_id が旧 master のものと同じこと、follow が `following`/`idle` で needs_rebuild でないこと、incarnation が open と同じこと、deadline 内を**同じ排他ロックの中で**確かめ、successor は S = `GetLatestSequenceNumber()` と master_id'（`cursor > seq` の分岐を含む）を決め、replica は引数の S・master_id' を記録して、open → sealed を **1 回の WriteBatch（sync）** で永続化する。deadline までに届かなければ `refused:tail_behind`（open のまま。**【改訂 R3】継続なしの昇格にせず rollback する**） |
 | `arm <hid> <V2>` | 既存。`seal` の引数に V2 を足して 1 往復にまとめる（V2 は予約済み、§4.3） | | 既存の arm（置換可能）と同じ意味 |
 | `discard <hid>` | 既存 | | open・sealed のどちらも捨てる |
 

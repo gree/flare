@@ -268,7 +268,9 @@ def writeWaitMs : Nat := 20000
     old master's last sequence, read after V1); lower this to the measured
     maximum plus margin when the E2E runs are in. -/
 def absentBoundMs (cfg : ClusterConfig) : Nat :=
-  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then
+  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HANDOVER_WINDOW", "on") then
+    HandoverWindow.windowBoundMs
+  else if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then
     HandoverWindow.continuationWindowBoundMs writeWaitMs
   else writeWaitMs / 2
 

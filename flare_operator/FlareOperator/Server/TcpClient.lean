@@ -172,6 +172,22 @@ private def receiveTopologyAck (sock : Socket) : IO Bool := do
       if reply.contains '\n' then return topologyAckAccepted reply
   return false
 
+/-- The 100 ms window's maps (V1, V2, V1') carry the leader generation, and
+    V2 the handover id, on the `node sync` line (docs/handover-window-flared.md
+    §3): `(version, gen, hid)`. Set by the handover drive when it commits the
+    map; every other map (registrations, failover) is sent without them, as
+    before. Newest first, bounded. -/
+initialize mapTagsRef : IO.Ref (List (Nat × Nat × String)) ← IO.mkRef []
+
+def tagMap (version gen : Nat) (hid : String) : IO Unit :=
+  mapTagsRef.modify fun l => ((version, gen, hid) :: l.filter (·.1 != version)).take 16
+
+/-- `node sync <version>` with the generation / handover id of a tagged map. -/
+def nodeSyncLine (version : Nat) (tag : Option (Nat × String)) : String :=
+  match tag with
+  | some (g, hid) => s!"node sync {version} {g} {if hid.isEmpty then "-" else hid}"
+  | none => s!"node sync {version}"
+
 def sendNodeSyncToNode (ip : String) (port : Nat) (version : Nat) (nodes : List FlareNode) : IO Bool := do
   -- Parse IP address
   let ipAddr ← match parseIPv4 ip with
@@ -211,7 +227,8 @@ def sendNodeSyncToNode (ip : String) (port : Nat) (version : Nat) (nodes : List 
       return false
     | .ok () =>
       -- Send "node sync <version>" command
-      sendString sock s!"node sync {version}\r\n"
+      let tag := ((← mapTagsRef.get).find? (·.1 == version)).map fun (_, g, h) => (g, h)
+      sendString sock s!"{nodeSyncLine version tag}\r\n"
 
       -- Send full node list
       let nodeListPayload := serializeNodeList nodes

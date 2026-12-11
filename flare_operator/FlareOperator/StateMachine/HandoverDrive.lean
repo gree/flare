@@ -81,7 +81,7 @@ def leasePrefetch (on : Bool) (x : Entry) : Bool :=
     guarded: the plain write of the one-map handover is unchanged. -/
 def guarded (on : Bool) (x : Entry) : Bool :=
   on && (x.phase == .preparing || x.phase == .committingReplicas || x.phase == .rollingBack
-    || !x.hid.isEmpty || x.contSeq.isSome)
+    || !x.hid.isEmpty || x.contSeq.isSome || x.gen > 0)
 
 /-- The phases only go one way (`preparing → committingReplicas → promoting →
     done`; `rollingBack → aborted`). A stored phase ahead of the one being
@@ -119,6 +119,11 @@ def casAllowed (stored : Ledger) (x : Entry) (epoch : Nat) : Except String Unit 
   | some s =>
     if s.leaderEpoch > epoch then
       .error s!"the stored entry was written by a newer leader (epoch {s.leaderEpoch} > {epoch})"
+    else if s.gen > x.gen then
+      -- the window protocol's generation (docs/design-handover-window-100ms.md,
+      -- P1-1): a stored entry of a newer generation is never overwritten by an
+      -- older one, whatever the lease says
+      .error s!"the stored entry runs under a newer leader generation ({s.gen} > {x.gen})"
     else if s.oldUid != x.oldUid || s.attempt != x.attempt then
       if startsAfter s x then .ok ()
       else .error s!"the stored entry is another handover (old pod {s.oldUid}, attempt {s.attempt}, {s.phase}) that {x.oldUid}/attempt {x.attempt} may not follow"

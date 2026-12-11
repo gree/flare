@@ -1,0 +1,108 @@
+# The operator's side of the 100 ms master-absent window (S4-2)
+
+Design: `docs/design-handover-window-100ms.md` (revision 3). Node side:
+`docs/handover-window-flared.md`. Code: `flare_operator/FlareOperator/StateMachine/HandoverWindowProto.lean`
+(pure decisions, unit-tested in `FlareOperatorTests/UnitTestsHandoverWindowProto.lean`) and, for the
+reads and sends, `Operator/Handovers.lean` (`windowPre`, `windowSeq`, `windowTakeover`, `windowDiscard`,
+`windowRearm`).
+
+**Off by default.** `FLARE_OPERATOR_HANDOVER_WINDOW=on` (with `FLARE_OPERATOR_HISTORY_CONTINUATION=on`)
+turns the window sequence on. A handover whose old master or successor does not report
+`handover_window_ops 1` and a `pod_uid` (`WindowProto.windowCapable`) keeps the legacy sequence, entry by
+entry. Rollout order (design open item iv): **operator first, then flared**; the first generation a node
+installs retires every operator that speaks the lines without `g`, so a flared-first rollout is not
+possible and the operator-first one needs no flag day (the window stays off until every participant
+reports the operations).
+
+## Sequence of one window handover
+
+```
+requested ── pre-window (windowPre; time is free)
+│   lease confirmed → leader generation g (CAS of status.handoverFence, windowEnsureGen)
+│   → node-map ConfigMap carries g (annotation, one CAS) → fence_install g on old master,
+│   successor, replicas (barrier: WindowProto.barrierDecision) → open on the successor (E' minted)
+│   and the replicas → old master's identity and counter totals recorded in the entry
+│   → status.handovers written by the guarded CAS (the entry has gen, hid, V1 intent)
+demoting ── V1 (map tagged with g) to every pod
+│   WINDOW (windowSeq, right after the V1 publish; the loop does not sleep between the steps):
+│   fence_report (waits on the node for V1 and the forwards in flight; retried until 4 s)
+│   → re-validation (boot / incarnation / master_id / epoch / dropped / failed, bindings read beside it)
+│   → seal on the successor (S, master_id' are its; retried inside the 1 s sealing budget)
+│   → seal on the replicas in parallel (S, master_id' from the successor), armed for live version + 1
+│   → R4 gate: a partition with replicas needs ≥ 1 sealed replica
+promoting ── status write (guarded CAS), re-arm only if the live map moved, V2 committed through the
+│            ordinary promotion gates, tagged (g, hid), sent to every pod (the successor in it)
+done
+```
+
+Any failure inside the window (`tail_behind` of the successor, a refusal, a changed identity, a
+re-validation difference, no sealed replica, the budget) is `rollBack`: `rollingBack` → the successor's
+`discard g hid` → **V1' only after that discard answered `discarded`/`already`**
+(`mayRollBackMap`) → every pod. A discard that does not answer keeps the old master fenced and raises the
+alert below; V1' is never sent on a guess.
+
+`stale_leader` from any answer stops the leader (`windowSuperseded`: the process forgets its generation,
+the ConfigMap fence is dropped, CRITICAL line). Maps of the window carry `node sync <v> <g> <hid|->`
+(`TcpClient.tagMap`): V1 and V1' with `g`, V2 with `g` and the hid; every other map is untagged.
+
+## Fencing points (design P1-1 table)
+
+| side effect | point | here |
+|---|---|---|
+| flared operations | node, in the exclusive section | every line carries `g` (`WindowProto.*Cmd`, `armLine`, `discardLine`) |
+| maps | node map gate | `tagMap` |
+| `node-map` ConfigMap | resourceVersion + annotation `flare.gree.net/fence-gen` | `Bridge.installConfigMapGen`, `writeConfigMapFenced` (one JSON patch that tests the resourceVersion; the cache of the last own write makes it one call) |
+| ledger entries | the same patch tests `/status/handoverFence/gen == g` | `Bridge.casHandoversWith` (a refusal is re-read; a larger stored generation supersedes the leader instead of a blind retry) |
+| ledger entry overwritten by an older generation | `HandoverDrive.casAllowed` | `s.gen > x.gen` refused |
+
+## Takeover and restart (design §5.2)
+
+A running entry whose `gen` this process did not win (`needsTakeover`) is handled first: the process wins a
+newer generation, installs it (barrier: the successor must answer, else the entry is `HALTED` and asked
+again with its own generation kept), reads the snapshots and classifies with `WindowProto.recover`:
+
+| successor | old master | decision |
+|---|---|---|
+| committed | – | forward only (V2 to the rest) |
+| sealed | gone, or deadline left | go on with V2 (S, master_id', E' from its snapshot; records re-armed) |
+| sealed | alive, deadline over | roll back |
+| open / none | not at V1 | abandon (discard, nothing to roll back) |
+| open / none | at V1 | roll back |
+| open / none | unreadable | halt (R3: a handover does not promote; the failover rules decide) |
+| unreadable | – | halt, alert, no V1' |
+| discarded | – | roll back (or abandon when V1 is not applied) |
+
+## The reviewer's open items
+
+* **CAS contention on the generation**: bounded retry (8 attempts), back-off 25 ms doubling to 800 ms plus
+  0–24 ms from the holder identity; a lost CAS re-reads the stored value; on giving up the handover stays
+  `requested` (nothing was sent). Two racing leaders always get distinct values (CAS of one object), the
+  smaller is fenced — a contended takeover costs time, not safety. (`genRetry`, `genBackoffMs`)
+* **The wait while a not-yet-installed pod applies an old V2**: bounded by the next map of the live leader,
+  V1' of the rollback (`rollbackPublishMs` = 5 s ≪ `master_wait_ms` = 20 s); the alert is at half the client
+  wait (`absentAlertMs` = 10 s).
+* **Alert when the successor is unreachable**: after 5 s of silence (`successorSilentAlertMs`) a CRITICAL line
+  and the Event `FlareHandoverSuccessorUnreachable`, repeated every 30 s; V1' is not sent meanwhile.
+* **Migration from an operator without `g`**: see the top (operator first; legacy lines work until a
+  generation is installed; the window is used only when every participant reports it).
+
+## E2E
+
+Suites (`E2E/Tests/HandoverWindowE2E.lean`, registered in `E2E/Main.lean`, groups in
+`.github/workflows/e2e-tests.yaml`): `handover-window-pvc`, `handover-window-tmpfs` (window measurement,
+5 handovers under load, max / p99 reported), `handover-window-sf0-before-fence-report`,
+`handover-window-sf0-before-seal`, `handover-window-sf0-before-v2`, `handover-window-sf1-flared`,
+`handover-window-sf1b-partial`, `handover-window-sf1c-sealed`, `handover-window-sf2-map`,
+`handover-window-sf3-configmap`, `handover-window-sf4-ledger`, `handover-window-sf5-gen-race`,
+`handover-window-seal`. The stopped-leader cases use the operator test seam
+`FLARE_TEST_WINDOW_PAUSE_DIR` (`pause-<name>` / `reached-<name>`; names `after-lease`,
+`before-fence-report`, `before-seal`, `before-v2`, `before-v1prime`).
+
+## Not in this change (see the report)
+
+* plan A: the window still contains the `promoting` status write (guarded CAS), the promotion gates'
+  authoritative-history write and the ConfigMap patch; S4-3 removes them.
+* the replicas' arm after a skipped-and-retried V2 (the armed-send retry re-arms the successor only): a
+  replica armed for a version that did not go out leaves the continuation at its deadline (it rebuilds;
+  nothing is lost).
+* V1 goes to every pod and is awaited before `fence_report` (S4-4: old master first).

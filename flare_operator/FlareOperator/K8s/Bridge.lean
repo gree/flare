@@ -338,12 +338,109 @@ def deleteWithUidPrecondition (resource podName ns expectedUid : String) : IO (E
 def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except String Unit) :=
   deleteWithUidPrecondition "pods" podName ns expectedUid
 
+/-- The ConfigMap fence (design P1-1, the `node-map` row): the generation is
+    installed as an annotation before this leader's first write, and every
+    write is a JSON patch that tests the resourceVersion read (or the one the
+    last own write returned) — a newer leader's annotation or write makes the
+    patch fail, and the next read sees a larger annotation. Zero = fence off
+    (the legacy write). -/
+initialize configMapFenceGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- (configmap, resourceVersion, annotation gen) as this process last wrote or read it -/
+initialize configMapCacheRef : IO.Ref (Option (String × String × Nat)) ← IO.mkRef none
+
+def fenceAnnotation : String := "flare.gree.net/fence-gen"
+
+def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat × Option String)) := do
+  match ← kubectl ["get", "configmap", cmName, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"configmap read failed: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error e => return .error s!"configmap read: JSON did not parse: {e}"
+    | .ok j =>
+      let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+      let ann := ((j.getObjVal? "metadata" >>= (·.getObjVal? "annotations") >>= (·.getObjValAs? String fenceAnnotation))).toOption
+      let data := ((j.getObjVal? "data" >>= (·.getObjValAs? String "nodeMap"))).toOption
+      if rv.isEmpty then return .error "configmap read: no resourceVersion"
+      return .ok (rv, (ann.bind (·.toNat?)).getD 0, data)
+
+/-- A patch with `ops`, answering the new resourceVersion (`-o json`), or the
+    refusal. -/
+def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except String String) := do
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
+    "--type=json", "-o", "json", "-p", (Lean.Json.arr ops.toArray).compress] }
+  if out.exitCode != 0 then return .error s!"configmap patch refused: {out.stderr.trim}"
+  match Lean.Json.parse out.stdout with
+  | .ok j => return .ok (((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD "")
+  | .error _ => return .ok ""
+
+/-- Install `g` on the ConfigMap (before this leader's first write). A larger
+    annotation is `stale`; an equal one is already installed. -/
+def installConfigMapGen (cmName ns : String) (g : Nat) : IO (Except String Bool) := do
+  match ← readConfigMapFence cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, _) =>
+    if ann > g then return .ok false
+    else if ann == g then
+      configMapFenceGenRef.set g
+      configMapCacheRef.set (some (cmName, rv, g))
+      return .ok true
+    else
+      let op := if ann == 0
+        then Lean.Json.mkObj [("op", "add"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
+        else Lean.Json.mkObj [("op", "replace"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
+      match ← patchConfigMap cmName ns [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)], op] with
+      | .ok rv2 =>
+        configMapFenceGenRef.set g
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok true
+      | .error e => return .error e
+
+/-- The fenced write of the node map: a JSON patch of `data.nodeMap` that
+    tests the resourceVersion. With a cached resourceVersion (the last own
+    write / install) it is ONE call; a refusal drops the cache and re-reads
+    once, where a larger annotation stops this leader (`superseded`). -/
+def writeConfigMapFenced (cmName ns data : String) (g : Nat) : IO (Except String Unit) := do
+  let attempt := fun (rv : String) =>
+    patchConfigMap cmName ns [
+      Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+      Lean.Json.mkObj [("op", "replace"), ("path", "/data/nodeMap"), ("value", Lean.Json.str data)]]
+  let cached ← configMapCacheRef.get
+  if let some (c, rv, _) := cached then
+    if c == cmName then
+      match ← attempt rv with
+      | .ok rv2 =>
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok ()
+      | .error _ => configMapCacheRef.set none
+  match ← readConfigMapFence cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, _) =>
+    if ann > g then return .error s!"superseded: the node-map ConfigMap carries fence-gen {ann} > {g}"
+    else if ann < g then return .error s!"the node-map ConfigMap does not carry this leader's generation {g} (installed {ann})"
+    else match ← attempt rv with
+      | .ok rv2 =>
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok ()
+      | .error e => return .error e
+
 /-- Update (or create) a ConfigMap with the current node-map data.
     Used to persist the operator's view of the cluster for observability.
     Uses retry logic for resilience.
 
     kubectl create configmap <name> -n <ns> --from-literal=nodeMap=<data> -o yaml --dry-run=client | kubectl apply -f - -/
 def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Except String Unit) := do
+  -- the 100 ms window's leader (a generation installed on the ConfigMap):
+  -- one fenced patch, never a blind apply; a superseded leader stops here
+  let g ← configMapFenceGenRef.get
+  if g > 0 then
+    match ← writeConfigMapFenced cmName ns nodeMapData g with
+    | .ok () => return .ok ()
+    | .error e =>
+      if e.startsWith "superseded" then
+        configMapFenceGenRef.set 0
+        return .error e
+      -- the ConfigMap object may not exist yet (first build): the legacy create below
+      if (e.splitOn "NotFound").length > 1 then pure () else return .error e
   retry s!"update configmap {cmName}" do
     -- Idempotent create-or-update WITHOUT a shell. `nodeMapData` contains node
     -- names sourced from untrusted TCP `node add` input, so it must never be
@@ -587,6 +684,35 @@ def writeHandovers (crName ns : String) (l : Handover.Ledger) : IO (Except Strin
   | .error e => return .error e
   | .ok _ => return .ok ()
 
+/-- The leader generation of the 100 ms window (design P1-1): the value in
+    `status.handoverFence.gen` of the FlareCluster object, with its holder.
+    Read together with the object's resourceVersion. -/
+def readFenceGen (crName ns : String) : IO (Except String (Nat × String)) := do
+  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"fence generation read failed: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error e => return .error s!"fence generation read: CR JSON did not parse: {e}"
+    | .ok j =>
+      let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+      if rv.isEmpty then return .error "fence generation read: no resourceVersion"
+      let gen := ((j.getObjVal? "status" >>= (·.getObjVal? "handoverFence") >>= (·.getObjValAs? Nat "gen"))).toOption.getD 0
+      return .ok (gen, rv)
+
+/-- One CAS of the generation: the patch tests the object's resourceVersion
+    (what was read) and writes `gen`+holder; any other write to the object in
+    between refuses it. `.ok true` = won, `.ok false` = lost (re-read). -/
+def casFenceGen (crName ns rv : String) (gen : Nat) (holder : String) : IO (Except String Bool) := do
+  let ops := Lean.Json.arr #[
+    Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+    Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverFence"),
+      ("value", Lean.Json.mkObj [("gen", Lean.Json.num gen), ("holder", Lean.Json.str holder)])]]
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "flarecluster", crName, "-n", ns,
+    "--subresource=status", "--type=json", "-p", ops.compress] }
+  if out.exitCode == 0 then return .ok true
+  else if out.exitCode == 124 then return .error "fence generation CAS timed out (outcome unknown; re-read)"
+  else return .ok false
+
 /-- The record this process wrote by its last successful CAS (`ns/cr`, the
     ledger, its JSON): the next CAS tests against it instead of reading the CR
     again (one kubectl process less). The `test` op is what decides: a foreign
@@ -606,7 +732,12 @@ def casHandoversWith (crName ns : String) (x : Handover.Entry) (new : Handover.L
     if spent + 1000 > boundSec * 1000 then
       return .error "handover CAS: no time left after the read; nothing was written"
     let left := (boundSec * 1000 - spent) / 1000
+    -- the 100 ms window: an entry of generation g is written only while the
+    -- ledger's generation (`status.handoverFence.gen`, won by a CAS of the
+    -- object) is still g — in the same patch, so a newer leader's takeover
+    -- between the read and the write refuses it (409-equivalent; S-F4)
     let ops : List Lean.Json :=
+      (if x.gen > 0 then [Lean.Json.mkObj [("op", "test"), ("path", "/status/handoverFence/gen"), ("value", Lean.Json.num x.gen)]] else []) ++
       (match raw with
        | some o => [Lean.Json.mkObj [("op", "test"), ("path", "/status/handovers"), ("value", o)]]
        | none => []) ++

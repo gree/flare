@@ -168,6 +168,22 @@ structure Entry where
       vBack, so that a window left open by a lost lease or a failed API call
       is closed by whoever resumes the handover, once (see `rbCloseDue`) -/
   rbWindowClosed : Bool := false
+  /-- the 100 ms window protocol (docs/design-handover-window-100ms.md,
+      revision 3): the leader generation `g` this handover runs under
+      (0 = the legacy sequence, no generation on any line), the old master's
+      TOTAL proxy_write_dropped / failed when the participants were opened
+      (the re-validation after `fence_report` compares totals), L as
+      `fence_report` returned it, and whether the successor's `discard`
+      succeeded (the only thing that lets V1' go out) -/
+  gen : Nat := 0
+  winDropped0 : Option Nat := none
+  winFailed0 : Option Nat := none
+  winL : Option Nat := none
+  winDiscarded : Bool := false
+  /-- the old master's `master_id|incarnation|epoch` when the participants were
+      opened, and the map version the sealed records are armed for -/
+  winOld : String := ""
+  winArm : Nat := 0
   deriving Repr, Inhabited, BEq
 
 structure Ledger where
@@ -821,6 +837,11 @@ def Entry.toJson (e : Entry) : Json :=
     ++ (if e.fencedBy.isEmpty then [] else [("fencedBy", Json.str e.fencedBy)])
     ++ (if e.successorArmed then [("successorArmed", Json.bool true)] else [])
     ++ (if e.rbWindowClosed then [("rbWindowClosed", Json.bool true)] else [])
+    ++ (if e.gen == 0 then [] else [("gen", Json.num e.gen)])
+    ++ optNat "winDropped0" e.winDropped0 ++ optNat "winFailed0" e.winFailed0 ++ optNat "winL" e.winL
+    ++ (if e.winDiscarded then [("winDiscarded", Json.bool true)] else [])
+    ++ (if e.winOld.isEmpty then [] else [("winOld", Json.str e.winOld)])
+    ++ (if e.winArm == 0 then [] else [("winArm", Json.num e.winArm)])
 
 open Lean in
 def Entry.fromJson? (j : Json) : Option Entry := do
@@ -859,7 +880,10 @@ def Entry.fromJson? (j : Json) : Option Entry := do
          fencedOut := (j.getObjValAs? String "fencedOut").toOption.getD "",
          fencedBy := (j.getObjValAs? String "fencedBy").toOption.getD "",
          successorArmed := (j.getObjValAs? Bool "successorArmed").toOption.getD false,
-         rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false }
+         rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false,
+         gen := (o "gen").getD 0, winDropped0 := o "winDropped0", winFailed0 := o "winFailed0",
+         winL := o "winL", winDiscarded := (j.getObjValAs? Bool "winDiscarded").toOption.getD false,
+         winOld := (j.getObjValAs? String "winOld").toOption.getD "", winArm := (o "winArm").getD 0 }
 
 open Lean in
 def Ledger.toJson (l : Ledger) : Json :=

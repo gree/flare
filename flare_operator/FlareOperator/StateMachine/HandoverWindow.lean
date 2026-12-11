@@ -121,4 +121,14 @@ def podsListUsable (listedMs nowMs : Nat) : Bool :=
     the old master's last sequence after V1 (docs/handover-window.md). -/
 def continuationWindowBoundMs (writeWaitMs : Nat) : Nat := writeWaitMs / 2
 
+/-- The bound (ms) the E2E puts on a master-absent window of the 100 ms
+    window sequence (FLARE_OPERATOR_HANDOVER_WINDOW=on; design
+    docs/design-handover-window-100ms.md). The goal is 100 ms-class; with plan
+    A of S4-2 (the status write of `promoting` and the ConfigMap write still
+    inside the window) the expectation on kind is 100–600 ms and on a runner
+    under load up to about 1.5 s, so the bound is the agreed 2 s ceiling of S1
+    — the E2E REPORTS max and p99 and this bound is to be lowered to the
+    measured maximum plus margin when the kind runs are in. -/
+def windowBoundMs : Nat := 2000
+
 end FlareOperator.HandoverWindow

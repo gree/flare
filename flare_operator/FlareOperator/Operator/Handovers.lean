@@ -5,6 +5,7 @@
 -/
 import FlareOperator.Operator.Base
 import FlareOperator.Operator.Fence
+import FlareOperator.StateMachine.HandoverWindowProto
 
 namespace FlareOperator
 
@@ -524,6 +525,426 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
   IO.eprintln s!"[flare-operator] {tag}: prepared {e.successor} (E'={toEpoch}, S={seq}, master_id={masterId}) and {prepared.map (·.1)} (L={lAfter.getD 0}, deadline {deadline})"
   return some (Handover.afterPrepare e now hid seq toEpoch masterId prepared)
 
+-- ═══════════════════════════════════════════════════════════════════════
+-- THE 100 MS WINDOW (docs/design-handover-window-100ms.md, revision 3; the
+-- node side: docs/handover-window-flared.md). Off unless
+-- FLARE_OPERATOR_HANDOVER_WINDOW=on (and the history continuation is on):
+-- then a handover whose participants all speak the window's lines runs
+--   pre-window  : lease, leader generation (CAS of the ledger), the ConfigMap
+--                 fence, `fence_install` barrier, `open` on the successor and
+--                 the replicas, the old master's identity and counters
+--   window      : V1 → fence_report → re-validation → seal (successor, then
+--                 the replicas in parallel) → V2
+--   after       : the ordinary promoting steps
+-- and every other handover (a participant without the operations) keeps the
+-- legacy sequence. The pure decisions are StateMachine/HandoverWindowProto.lean.
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- This process's leader generation (0 = none won yet). -/
+initialize windowGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- (wall ms, mono ms) taken together before the window: flared's wall-clock
+    deadlines are computed from it without a `date` call inside the window. -/
+initialize windowAnchorRef : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
+/-- partition → (first ms the successor was silent, last alert ms) -/
+initialize windowSilentRef : IO.Ref (List (Nat × (Nat × Nat))) ← IO.mkRef []
+
+/-- how long an `open` record lives before flared drops it by itself (design
+    §3.3: shorter than the handover's own deadline: a stale open must not
+    block the partition's next handover for long) -/
+def windowOpenTtlMs : Nat := 30000
+
+/-- TEST SEAM (FLARE_TEST_WINDOW_PAUSE_DIR, unset in production): the E2E's
+    stand-in for a stopped leader. When `<dir>/pause-<name>` exists the drive
+    writes `<dir>/reached-<name>` and waits (≤ 120 s) for the pause file to
+    disappear; the test starts the next leader meanwhile (S-F0..S-F5). -/
+def windowSeam (name : String) : IO Unit := do
+  match ← IO.getEnv "FLARE_TEST_WINDOW_PAUSE_DIR" with
+  | none => pure ()
+  | some dir =>
+    let pause : System.FilePath := s!"{dir}/pause-{name}"
+    if ← pause.pathExists then
+      IO.eprintln s!"[flare-operator] WINDOW TEST SEAM: paused at {name}"
+      try IO.FS.writeFile s!"{dir}/reached-{name}" "1" catch _ => pure ()
+      let t0 ← IO.monoMsNow
+      while (← pause.pathExists) && (← IO.monoMsNow) < t0 + 120000 do
+        IO.sleep 20
+      IO.eprintln s!"[flare-operator] WINDOW TEST SEAM: resumed from {name}"
+
+/-- The leader generation: this process's, or a new one won by a CAS of the
+    ledger object (`status.handoverFence`). A lost CAS is re-read and retried
+    with the bounded back-off of `WindowProto.genRetry`; none = not won this
+    tick (nothing was sent; the handover stays as it was). -/
+def windowEnsureGen (crName ns identity : String) : IO (Option Nat) := do
+  let g ← windowGenRef.get
+  if g > 0 then return some g
+  let mut attempt := 0
+  for _ in [0:WindowProto.genAttemptsMax] do
+    match ← Bridge.readFenceGen crName ns with
+    | .error e =>
+      IO.eprintln s!"[flare-operator] WINDOW: the generation could not be read ({e})"
+      return none
+    | .ok (cur, rv) =>
+      let want := WindowProto.nextGen cur
+      match ← Bridge.casFenceGen crName ns rv want identity with
+      | .ok true =>
+        windowGenRef.set want
+        IO.eprintln s!"[flare-operator] WINDOW: leader generation {want} won (attempt {attempt + 1}, previous {cur})"
+        return some want
+      | .ok false =>
+        match WindowProto.genRetry identity attempt cur with
+        | some (_, delay) =>
+          IO.eprintln s!"[flare-operator] WINDOW: generation CAS lost (stored {cur}); retry {attempt + 2} in {delay} ms"
+          attempt := attempt + 1
+          IO.sleep delay.toUInt32
+        | none =>
+          IO.eprintln s!"[flare-operator] WINDOW: generation CAS lost {attempt + 1} times; left for the next tick"
+          return none
+      | .error e =>
+        IO.eprintln s!"[flare-operator] WINDOW: generation CAS outcome unknown ({e}); re-read next tick"
+        return none
+  return none
+
+/-- This leader was superseded (a participant, the ledger or the ConfigMap
+    carries a larger generation): the process forgets its generation and
+    stops window work; the next window handover wins a new one only if the
+    lease still holds. -/
+def windowSuperseded (why : String) : IO Unit := do
+  windowGenRef.set 0
+  Bridge.configMapFenceGenRef.set 0
+  IO.eprintln s!"[flare-operator] CRITICAL: WINDOW: this leader was superseded ({why}); no further window operation is sent under its generation"
+
+/-- `fence_install g` on `keys` (parallel); the barrier's verdict. -/
+def windowInstall (ns : String) (g : Nat) (required keys : List String) :
+    IO (WindowProto.Barrier × List (String × WindowProto.Install)) := do
+  let rs ← parMap keys fun k => do
+    pure (k, WindowProto.installOf (← podCmdOf k ns (WindowProto.fenceInstallCmd g)))
+  pure (WindowProto.barrierDecision required rs, rs)
+
+/-- The result of the pre-window steps. -/
+inductive WindowPre where
+  /-- all steps done: the entry carries the generation, hid, E', the opened replicas -/
+  | ready (e : Handover.Entry)
+  /-- a participant does not speak the window (or an identity is unreadable): the legacy sequence -/
+  | legacy (why : String)
+  /-- not now (a read, the lease, the CAS or an answer is missing): asked again next tick -/
+  | wait (why : String)
+  /-- superseded: stop -/
+  | stopped
+
+/-- `discard` on `keys` under `g` (parallel): the successor's answer first
+    decides whether V1' may go (`WindowProto.mayRollBackMap`), the others are
+    best effort. Returns the successor's result. -/
+def windowDiscard (ns : String) (e : Handover.Entry) (g : Nat) (others : List String) : IO WindowProto.Res := do
+  let line := WindowProto.discardLine g e.hid
+  let rs ← parMap (e.successor :: others.eraseDups.filter (· != e.successor)) fun k => do
+    pure (k, ← podCmdOf k ns line)
+  for (k, r) in rs do
+    IO.eprintln s!"[flare-operator] WINDOW p{e.partition} {e.hid}: discard on {k}: {((r.bind HandoverDrive.historyResult)).getD "unreadable"}"
+  match rs.lookup e.successor with
+  | some r => pure (WindowProto.classify r)
+  | none => pure .unreadable
+
+/-- The alert of a successor that does not answer (design open item iii):
+    CRITICAL line + Event once it has been silent for `successorSilentAlertMs`,
+    repeated every `successorAlertRepeatMs`. `answered` clears it. -/
+def windowSuccessorSilence (crName ns : String) (partition : Nat) (answered : Bool) (why : String) : IO Unit := do
+  let now ← IO.monoMsNow
+  let cur ← windowSilentRef.get
+  if answered then
+    windowSilentRef.set (cur.filter (·.1 != partition))
+  else
+    let (since, last) := (cur.lookup partition).getD (now, 0)
+    if WindowProto.successorAlertDue (now - since) last now then
+      IO.eprintln s!"[flare-operator] CRITICAL: WINDOW p{partition}: the successor has not answered for {now - since} ms ({why}); the old master is fenced and V1' is NOT sent until the successor's discard is confirmed — the partition has no master"
+      Bridge.emitEvent crName ns "FlareHandoverSuccessorUnreachable" s!"p{partition}: the successor does not answer for {now - since} ms; the master-absent window is open ({why})" true
+      windowSilentRef.set ((partition, (since, now)) :: cur.filter (·.1 != partition))
+    else if (cur.lookup partition).isNone then
+      windowSilentRef.set ((partition, (since, last)) :: cur)
+
+/-- THE PRE-WINDOW STEPS (before V1 is sent; time does not matter here). -/
+def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (e : Handover.Entry)
+    (pods : List Bridge.PodInfo) (repairDests : List String) : IO WindowPre := do
+  let tag := s!"WINDOW p{e.partition}"
+  let part? := st.partitionMap.find? (fun (i, _) => i == e.partition)
+  let readyKeys := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
+  let replicaKeys := match part? with
+    | some (_, part) => part.slaves.filter fun k =>
+        k != e.successor && k != e.oldMaster && readyKeys.contains k && !repairDests.contains k
+          && (st.lookupNode k).any fun n => n.role == FlareRole.Slave && n.partition == Int.ofNat e.partition && n.state == FlareState.Active
+    | none => []
+  let keys := e.oldMaster :: e.successor :: replicaKeys
+  let stats ← parMap keys fun k => do pure (k, ← podCmdOf k ns "stats")
+  let statOf := fun (k : String) => (stats.lookup k).getD none
+  -- migration: the old master and the successor must speak the window; a
+  -- replica that does not is simply left out (it rebuilds)
+  if !WindowProto.windowCapable [statOf e.oldMaster, statOf e.successor] then
+    return .legacy "the old master or the successor does not report the window's operations and a pod UID"
+  let podUidOk := fun (k : String) => match pods.find? (·.toNodeKey == k), (statOf k).bind (statStr · "pod_uid") with
+    | some p, some u => !p.uid.isEmpty && p.uid == u
+    | _, _ => false
+  if !podUidOk e.oldMaster || !podUidOk e.successor then
+    return .wait "the pod UID a participant reports differs from the API's (or is unreadable)"
+  let replicas := replicaKeys.filter fun k => WindowProto.windowCapable [statOf k] && podUidOk k
+  -- the old master's identity and counter totals: what the re-validation compares
+  let some oldOut := statOf e.oldMaster | return .wait "the old master's stats are unreadable"
+  let pre? : Option WindowProto.Pre := do
+    let boot ← statNat oldOut "reconstruction_boot_id"
+    pure { oldBoot := boot, oldMasterId := ← statStr oldOut "rocksdb_master_id",
+           oldIncarnation := ← statStr oldOut "rocksdb_incarnation", oldEpoch := ← statStr oldOut "rocksdb_source_epoch",
+           dropped := ← statNat oldOut "proxy_write_dropped", failed := ← statNat oldOut "proxy_write_failed" }
+  let some pre := pre? | return .wait "the old master does not report its identity and forward counters"
+  -- the lease, then the generation
+  match ← Bridge.leaseFenceNow leaseName ns identity with
+  | .ok true => pure ()
+  | _ => return .wait "the lease is not confirmed"
+  windowSeam "after-lease"
+  let some g ← windowEnsureGen crName ns identity | return .wait "the leader generation was not won"
+  match ← Bridge.installConfigMapGen s!"{crName}-node-map" ns g with
+  | .ok true => pure ()
+  | .ok false =>
+    windowSuperseded "the node-map ConfigMap carries a larger fence-gen"
+    return .stopped
+  | .error err => return .wait s!"the node-map ConfigMap fence was not installed ({err})"
+  -- the barrier
+  let (verdict, _) ← stepTimed tag s!"fence_install g={g} on {keys.length} participant(s)" (windowInstall ns g [e.oldMaster, e.successor] (e.oldMaster :: e.successor :: replicas))
+  match verdict with
+  | .stop stored =>
+    windowSuperseded s!"a participant has generation {stored} > {g}"
+    return .stopped
+  | .wait missing => return .wait s!"{missing} did not answer fence_install; the window does not begin"
+  | .proceed dropped =>
+    let replicas := replicas.filter fun k => !dropped.contains k
+    if !dropped.isEmpty then IO.eprintln s!"[flare-operator] {tag}: {dropped} did not answer fence_install; they rebuild (left out of the continuation)"
+    let hid := HistoryContinuation.handoverId e.partition e.attempt e.demotedMs
+    if !(HandoverDrive.safeArg hid && HandoverDrive.safeArg e.successor) then
+      return .wait "an identifier is not safe to send"
+    -- the anchor for flared's wall-clock deadlines
+    let wall ← Bridge.wallMs
+    let mono ← IO.monoMsNow
+    windowAnchorRef.set (wall, mono)
+    -- the lease's generation (flared requires a non-zero one on the successor's open)
+    let leaderEpoch ← match ← Bridge.leaseStandingNow identity with
+      | some l => pure l.transitions
+      | none =>
+        match ← Bridge.getLease leaseName ns with
+        | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
+        | .error _ => pure 0
+    if leaderEpoch == 0 then return .wait "the lease's generation is unreadable"
+    let succUid := ((pods.find? (·.toNodeKey == e.successor)).map (·.uid)).getD ""
+    let oa : WindowProto.OpenArgs := {
+      role := "successor", hid, gen := g, partition := e.partition, successor := e.successor,
+      deadlineMs := wall + windowOpenTtlMs, leftMasterId := pre.oldMasterId, leftIncarnation := pre.oldIncarnation,
+      leaderEpoch, podUid := succUid }
+    if !oa.safe then return .wait "an identifier of the open line is not safe to send"
+    let sr ← stepTimed tag "open on the successor" (podCmdOf e.successor ns (WindowProto.openCmd oa))
+    let succRes := WindowProto.classify sr
+    let some srec := (match succRes with | .ok _ => sr.bind WindowProto.parseRec | _ => none)
+      | match succRes with
+        | .stale => do windowSuperseded "the successor refused open: stale_leader"; return .stopped
+        | r => do
+          let _ ← windowDiscard ns { e with hid, gen := g } g replicas
+          return .wait s!"the successor's open was not accepted ({repr r})"
+    if srec.toEpoch.isEmpty then return .wait "the successor's open did not return E'"
+    -- the replicas, in parallel (E' from the successor; their own epoch and incarnation)
+    let opened ← stepTimed tag s!"open on {replicas.length} replica(s)" do
+      parMap replicas fun k => do
+        let out := statOf k
+        match out.bind (statStr · "rocksdb_source_epoch"), out.bind (statStr · "rocksdb_incarnation"), contBinding pods k out,
+              (pods.find? (·.toNodeKey == k)).map (·.uid) with
+        | some fromEp, some inc, some b, some uid =>
+          let ra : WindowProto.OpenArgs := { oa with
+            role := "replica", fromEpoch := fromEp, toEpoch := srec.toEpoch, expectedIncarnation := inc, podUid := uid }
+          if !ra.safe then pure (k, none)
+          else
+            let r ← podCmdOf k ns (WindowProto.openCmd ra)
+            match WindowProto.classify r with
+            | .ok _ => pure (k, some b)
+            | other =>
+              IO.eprintln s!"[flare-operator] {tag}: {k} did not open ({repr other}); it rebuilds"
+              pure (k, none)
+        | _, _, _, _ => pure (k, none)
+    let openedOk : List (String × String) := opened.filterMap fun (k, b) => b.map fun bb => (k, bb)
+    let lost := opened.filter (·.2.isNone) |>.map (·.1)
+    if !lost.isEmpty then
+      let _ ← parMap lost fun k => podCmdOf k ns (WindowProto.discardLine g hid)
+    IO.eprintln s!"[flare-operator] {tag}: opened {e.successor} (E'={srec.toEpoch}) and {openedOk.map (·.1)} under generation {g}; hid {hid}"
+    return .ready (WindowProto.afterOpen { e with successorBinding := e.successorBinding } g hid srec.toEpoch openedOk pre)
+
+/-- The in-window result. -/
+inductive WindowSeq where
+  | sealed (e : Handover.Entry)
+  | rollBack (e : Handover.Entry)
+  | stopped
+  /-- nothing decided (V1 not applied yet / nothing readable): asked again -/
+  | again
+
+/-- THE WINDOW: fence_report → re-validation → seal (successor, then replicas
+    in parallel). Everything it needs was read before the window; the only
+    reads are the participants' answers. `liveV` is the live map's version
+    (the records are armed for liveV + 1: V2). The caller commits and sends
+    V2 on `.sealed`, and discards then sends V1' on `.rollBack`. -/
+def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (liveV : IO Nat)
+    (now : Nat) : IO WindowSeq := do
+  let tag := s!"WINDOW p{e.partition} {e.hid}"
+  let g := e.gen
+  let some pre := WindowProto.preOf e | return .rollBack (WindowProto.toRollBack e now "the pre-window evidence is missing from the entry")
+  let some v1 := e.v1 | return .again
+  let t0 ← IO.monoMsNow
+  windowSeam "before-fence-report"
+  -- the binding re-validation reads run beside the old master's report
+  let bindTask ← IO.asTask (prio := .dedicated) do
+    parMap (e.successor :: e.prepared.map (·.1)) fun k => do pure (k, contBinding pods k (← podCmdOf k ns "stats"))
+  -- fence_report: V1 applied, no forward in flight, L — waited for on the node
+  let mut repM : Option WindowProto.FenceRep := none
+  let mut verdictAbort : Option String := none
+  let mut spins := 0
+  while repM.isNone && verdictAbort.isNone && spins < 400 do
+    spins := spins + 1
+    let r ← podCmdOf e.oldMaster ns (WindowProto.fenceReportCmd e.hid g e.partition v1 WindowProto.fenceWaitMs)
+    match WindowProto.fenceVerdict r with
+    | .ready x => repM := some x
+    | .retry =>
+      if (← IO.monoMsNow) - t0 > 4000 then verdictAbort := some "the old master was not fenced and drained within 4 s"
+      else IO.sleep 2
+    | .stop => windowSuperseded "fence_report: stale_leader"; return .stopped
+    | .abort why => verdictAbort := some why
+  let some rep := repM
+    | return .rollBack (WindowProto.toRollBack e now (verdictAbort.getD "the old master was not fenced"))
+  IO.eprintln s!"[flare-operator] {tag}: fenced at L={rep.latestSeq} after {(← IO.monoMsNow) - t0} ms"
+  -- re-validation: the old master's report, the participants' bindings
+  if let some why := WindowProto.revalidate pre rep then
+    return .rollBack (WindowProto.toRollBack { e with winL := some rep.latestSeq } now s!"re-validation: {why}")
+  let binds := match bindTask.get with | .ok b => b | .error _ => []
+  if binds.isEmpty || (binds.lookup e.successor).bind id != some e.successorBinding then
+    return .rollBack (WindowProto.toRollBack e now "re-validation: the successor's pod, process or copy changed (or is unreadable)")
+  let changed := e.prepared.filter fun (k, b) => (binds.lookup k).bind id != some b
+  let mut cur := e
+  for (k, _) in changed do
+    IO.eprintln s!"[flare-operator] {tag}: replica {k} changed (or is unreadable) since it opened; it leaves the continuation"
+    cur := WindowProto.dropReplica cur k
+  if !changed.isEmpty then
+    let _ ← parMap (changed.map (·.1)) fun k => podCmdOf k ns (WindowProto.discardLine g e.hid)
+  windowSeam "before-seal"
+  -- seal: the successor first (S and master_id' are its), then the replicas
+  let (wall0, mono0) ← windowAnchorRef.get
+  let commitDeadline := wall0 + ((← IO.monoMsNow) - mono0) + 40000
+  let armV := WindowProto.armVersionFor (← liveV)
+  let succUid := ((pods.find? (·.toNodeKey == e.successor)).map (·.uid)).getD ""
+  let sa : WindowProto.SealArgs := {
+      hid := e.hid, gen := g, lastLsn := rep.latestSeq, leftMasterId := rep.masterId,
+      leftIncarnation := rep.incarnation, waitMs := WindowProto.sealWaitMs, commitDeadlineMs := commitDeadline,
+      armVersion := armV, podUid := succUid }
+  if !sa.safe then return .rollBack (WindowProto.toRollBack cur now "an identifier of the seal line is not safe to send")
+  let mut sealedRec : Option WindowProto.Rec := none
+  let mut failure : Option String := none
+  let mut silent := false
+  while sealedRec.isNone && failure.isNone do
+    let since := (← IO.monoMsNow) - t0
+    if !WindowProto.sealInBudget since then
+      failure := some "the successor's seal did not complete within the sealing budget"
+    else
+      let r ← podCmdOf e.successor ns (WindowProto.sealCmd { sa with waitMs := WindowProto.sealWaitFor since })
+      match WindowProto.successorSealVerdict r with
+      | .sealed rc => sealedRec := some rc
+      | .rollback why => failure := some why
+      | .stop => windowSuperseded "the successor refused seal: stale_leader"; return .stopped
+      | .retry => silent := r.isNone; IO.sleep 2
+  let some rc := sealedRec
+    | return .rollBack (WindowProto.toRollBack cur now (failure.getD "the successor was not sealed"))
+  IO.eprintln s!"[flare-operator] {tag}: successor sealed (S={rc.seq}, master_id'={rc.masterId}, E'={rc.toEpoch}) {(← IO.monoMsNow) - t0} ms after the fence"
+  -- the replicas, in parallel; each retries inside the budget
+  let ra := { sa with seq := some rc.seq, masterId := rc.masterId }
+  let results ← parMap (cur.prepared.map (·.1)) fun k => do
+    let uid := ((pods.find? (·.toNodeKey == k)).map (·.uid)).getD ""
+    let mut out : Option WindowProto.ReplSeal := none
+    while out.isNone do
+      let since := (← IO.monoMsNow) - t0
+      if !WindowProto.sealInBudget since then out := some (.leave "the seal did not complete within the sealing budget")
+      else
+        let r ← podCmdOf k ns (WindowProto.sealCmd { ra with waitMs := WindowProto.sealWaitFor since, podUid := uid })
+        match WindowProto.replicaSealVerdict r with
+        | .retry => IO.sleep 2
+        | v => out := some v
+    pure (k, out.getD (.leave "no answer"))
+  if results.any fun (_, v) => v == .stop then
+    windowSuperseded "a replica refused seal: stale_leader"
+    return .stopped
+  let sealedKeys := results.filterMap fun (k, v) => if v == .sealed then some k else none
+  for (k, v) in results do
+    if let .leave why := v then
+      IO.eprintln s!"[flare-operator] {tag}: replica {k} leaves the continuation ({why}); it rebuilds"
+  let leavers := results.filterMap fun (k, v) => match v with | .leave _ => some k | _ => none
+  if !leavers.isEmpty then
+    let _ ← parMap leavers fun k => podCmdOf k ns (WindowProto.discardLine g e.hid)
+  if !WindowProto.promotionGate cur.prepared.length sealedKeys.length then
+    return .rollBack (WindowProto.toRollBack cur now "no replica sealed: a successor lost after V2 would lose the acknowledged tail (R4)")
+  let sealed := cur.prepared.filter fun (k, _) => sealedKeys.contains k
+  IO.eprintln s!"[flare-operator] {tag}: sealed {sealedKeys}; the window's sealing took {(← IO.monoMsNow) - t0} ms; V2 (v{armV}) follows"
+  windowSeam "before-v2"
+  return .sealed (WindowProto.afterSealed cur now rep.latestSeq rc.seq rc.toEpoch rc.masterId sealed armV)
+
+/-- Arm the successor and the sealed replicas again for `version` (the live
+    map moved between the seal and the V2 commit). The successor must take
+    it; a replica that does not leaves the continuation. -/
+def windowRearm (ns : String) (e : Handover.Entry) (version : Nat) : IO (Option Handover.Entry) := do
+  let line := WindowProto.armLine e.gen e.hid version
+  let rs ← parMap (e.successor :: e.prepared.map (·.1)) fun k => do
+    pure (k, HandoverDrive.armOk ((← podCmdOf k ns line).bind HandoverDrive.historyResult))
+  if !((rs.lookup e.successor).getD false) then return none
+  let bad := rs.filter (fun (k, ok) => k != e.successor && !ok) |>.map (·.1)
+  let e' := bad.foldl WindowProto.dropReplica e
+  if !bad.isEmpty then
+    let _ ← parMap bad fun k => podCmdOf k ns (WindowProto.discardLine e.gen e.hid)
+  pure (some { e' with winArm := version })
+
+/-- A taking-over leader (design §5.2): a window entry whose generation this
+    process did not win. It wins its own, installs it on the participants,
+    reads their snapshots and classifies (`WindowProto.recover`). The entry
+    comes back with the decision applied; the ordinary steps then carry it. -/
+def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
+    (pods : List Bridge.PodInfo) (now : Nat) : IO (Option Handover.Entry) := do
+  let tag := s!"WINDOW p{e.partition} {e.hid}"
+  match ← Bridge.leaseFenceNow leaseName ns identity with
+  | .ok true => pure ()
+  | _ =>
+    IO.eprintln s!"[flare-operator] {tag}: takeover waits (the lease is not confirmed)"
+    return none
+  let some g ← windowEnsureGen crName ns identity | return none
+  match ← Bridge.installConfigMapGen s!"{crName}-node-map" ns g with
+  | .ok true => pure ()
+  | .ok false => windowSuperseded "the node-map ConfigMap carries a larger fence-gen"; return none
+  | .error err => IO.eprintln s!"[flare-operator] {tag}: takeover: the ConfigMap fence was not installed ({err})"; return none
+  let keys := e.oldMaster :: e.successor :: e.prepared.map (·.1)
+  let (verdict, rs) ← windowInstall ns g [e.successor] keys
+  match verdict with
+  | .stop stored => windowSuperseded s!"a participant has generation {stored} > {g}"; return none
+  | .wait _ =>
+    -- the successor does not answer: no V1' (it may hold a sealed record or a V2)
+    windowSuccessorSilence crName ns e.partition false "fence_install unanswered"
+    return some (Handover.halt e "the successor does not answer fence_install: no V1' while it may hold a sealed record or a V2")
+  | .proceed _ =>
+    windowSuccessorSilence crName ns e.partition true ""
+    let snapOf := fun (k : String) => match rs.lookup k with | some (.installed s) => some s | _ => none
+    let oldOut ← podStatsOf e.oldMaster ns
+    let oldReadable := oldOut.isSome
+    let oldAtV1 := match e.v1, oldOut.bind (statNat · "node_map_version") with
+      | some v1, some ov => ov ≥ v1
+      | _, _ => false
+    let deadlineLeft := now < e.demotedMs + 10000
+    let part := WindowProto.partOf e.hid (snapOf e.successor)
+    let r := WindowProto.recover oldReadable oldAtV1 deadlineLeft part
+    IO.eprintln s!"[flare-operator] {tag}: takeover under generation {g}: successor {repr part}, old master readable={oldReadable} at V1={oldAtV1} -> {repr r}"
+    let e' := WindowProto.applyRecovery e r g now (snapOf e.successor)
+    -- abandoning / rolling back: the participants' records go (the successor's
+    -- discard decides whether V1' may follow)
+    match r with
+    | .abortBeforeFence | .rollBack =>
+      let res ← windowDiscard ns e' g (e'.prepared.map (·.1))
+      let ok := WindowProto.mayRollBackMap res false
+      windowSuccessorSilence crName ns e.partition ok s!"discard {repr res}"
+      pure (some { e' with winDiscarded := ok })
+    | _ => pure (some e')
+
 /-- One handover pass, BEFORE the FSM (like replica repair part 1): start a
     handover for every Terminating Active master that has an Active slave,
     read the observations, step each handover once and commit the map a step
@@ -543,6 +964,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     (route : IO Unit) (renew : IO Bool) (publishTo : String → List String → IO Bool)
     (leaseName identity : String) : IO (List String) := do
   let contOn ← historyContinuationOn
+  -- the 100 ms window's sequence (off unless FLARE_OPERATOR_HANDOVER_WINDOW=on; needs the continuation)
+  let winOn := contOn && WindowProto.windowEnabled (← IO.getEnv "FLARE_OPERATOR_HANDOVER_WINDOW")
   -- addendum 4 §2 / 5: while a continuation commits or its V2 is out, only
   -- the handover promotes in that partition (continuation on only)
   let frozen := fun (l : Handover.Ledger) => do
@@ -659,6 +1082,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   let mut closeLines : List String := []
   let mut renewedMs ← IO.monoMsNow
   let mut lastTargeted : Nat := 0
+  -- the window's next step (V2) follows the seal at once: no sleep, no pod
+  -- listing between them (the pods read at the start of the pass stand)
+  let mut immediate := false
   if !(← releaseDueRef.get).isEmpty then runWalPinReleases ns
   -- The status write of a continuation phase (design addendum 3 §1): CAS
   -- BEFORE the send, with the lease bound (heldUntil − now ≥ 4 s + 1 s; the
@@ -696,7 +1122,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           let ep := l1.transitions
           let stamp := fun (y : Handover.Entry) => if HandoverDrive.guarded true y then { y with leaderEpoch := ep } else y
           match ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } ep bound with
-          | .error err => no s!"the status was not written ({err})"
+          | .error err =>
+            -- a window entry's write is refused when the ledger's generation
+            -- moved on: re-read it (never a blind retry) and, when it is larger
+            -- than this entry's, this leader is superseded and stops
+            if x.gen > 0 then
+              match ← Bridge.readFenceGen crName ns with
+              | .ok (stored, _) =>
+                if WindowProto.fencedBy x.gen stored != .mine then
+                  windowSuperseded s!"the ledger's generation is {stored}, this entry's {x.gen}"
+              | .error _ => pure ()
+            no s!"the status was not written ({err})"
           | .ok _ =>
             match ← Bridge.getLease leaseName ns with
             | .error err => no s!"the lease could not be confirmed after the write ({err})"
@@ -712,7 +1148,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 pure true
               else no "the lease or the leader epoch changed while the status was written"
   repeat
-    if !first then
+    if !first && immediate then
+      immediate := false
+    else if !first then
       IO.sleep 100
       -- local kind 2026-10-28 (S8): an abort, its rollback and the pass
       -- around it outlasted the 15 s lease; the lease expired and the next
@@ -747,6 +1185,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let mut transit := false
     for e in led.entries do
       let st ← stateRef.get
+      -- the 100 ms window: a running window handover whose generation this
+      -- process did not win is classified by a taking-over leader first
+      -- (design §5.2); it waits (kept as it is) until the takeover can run
+      let e ← if contOn && WindowProto.needsTakeover e (← windowGenRef.get) then do
+          match ← windowTakeover crName ns identity leaseName e pods now with
+          | some e' => pure e'
+          | none =>
+            out := { entries := out.entries ++ [e] }
+            transit := true
+            continue
+        else pure e
       -- the old master's pod is still the one the handover started with: a
       -- pod replaced under the same name is another process (its counters and
       -- its copy are not the old master's)
@@ -785,7 +1234,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if let .ok (.ok li) := lt.get then leaseSeenRef.set (some li)
       let mut versions : List (String × Option Nat) := []
       -- every pod's version is needed only to confirm a promote or rollback
-      let needAll := e.phase == .promoting || e.phase == .aborted || e.phase == .rollingBack
+      let needAll := (e.phase == .promoting && !(e.gen > 0 && e.v2.isNone)) || e.phase == .aborted || e.phase == .rollingBack
       for p in pods do
         if p.ip.isEmpty || !needAll then continue
         let o ← if p.toNodeKey == e.oldMaster then pure oldOut
@@ -927,6 +1376,24 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           droppedToSuccessor := o2.bind (statDest · "proxy_write_dropped" e.successor),
           failedToSuccessor := o2.bind (statDest · "proxy_write_failed" e.successor) }
       let mut e := match mid with | some m => m | none => e
+      -- the 100 ms window's pre-window steps, before V1 goes out: lease,
+      -- generation, ConfigMap fence, barrier, open. A participant that does
+      -- not speak the window leaves this handover on the legacy sequence;
+      -- anything not ready keeps it requested (asked again, the start bound rules)
+      let mut e1 := e1
+      let mut act := act
+      if winOn && e.phase == .requested && e1.phase == .demoting && act == .send && e1.gen == 0 then
+        match ← stepTimed s!"HANDOVER p{e.partition}" "window pre-steps" <| windowPre crName ns identity leaseName st e1 pods repairDests with
+        | .ready ew => e1 := ew
+        | .legacy why =>
+          IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the legacy sequence is used ({why})"
+        | .wait why =>
+          IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: not started this tick ({why})"
+          e1 := e
+          act := .none
+        | .stopped =>
+          e1 := e
+          act := .none
       if e.phase == .requested && e1.phase == .demoting then
         let demoteBoot := (PromotionEvidence.bindingOf none succOut).bootId.getD "?"
         -- the reading the drain then proves current (SAF-08: the successor's
@@ -954,8 +1421,6 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- blindly: before promoting the handover rolls back to the old master
       -- (or, with the old master gone, leaves the partition to the failover
       -- rules).
-      let mut e1 := e1
-      let mut act := act
       -- DURABILITY: a map is committed only after the ledger holds the phase
       -- that asks for it (its version is recorded afterwards; a restart in
       -- between finds the phase with no version and sends the map again).
@@ -982,7 +1447,15 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           pure false
       -- history continuation: .prepare — the phase is written first (CAS),
       -- then the reads and sends; nothing active changes
-      if act == .prepare then
+      if act == .prepare && e1.gen > 0 then
+        -- a window entry: the in-window sequence (the V1 tick's own run did
+        -- not finish: asked again here, every operation is idempotent)
+        match ← windowSeq ns e1 pods (do pure (← stateRef.get).nodeMapVersion) now with
+        | .sealed e' => e1 := e'; act := .send
+        | .rollBack e' => e1 := e'; act := .send
+        | .stopped => e1 := e; act := .none
+        | .again => e1 := e; act := .none
+      else if act == .prepare then
         -- The status write of `preparing` (CAS) is started first and runs
         -- BESIDE the prepare's reads (stats of the old master and every
         -- replica: nothing changes anywhere); `continuationPrepare` awaits it
@@ -1211,6 +1684,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if !(← durable e1) then
           e1 := e
           act := .none
+      -- a window entry: the records were armed for the live version + 1 at
+      -- the seal; if the live map moved since, they are armed again now (a
+      -- successor that cannot be armed is rolled back, not promoted)
+      if act == .send && e1.gen > 0 && e1.phase == .promoting && e1.v2.isNone then
+        let liveNow := (← stateRef.get).nodeMapVersion
+        if WindowProto.rearmNeeded e1.winArm liveNow then
+          match ← stepTimed s!"HANDOVER p{e.partition}" "window re-arm (the live map moved)" (windowRearm ns e1 (WindowProto.armVersionFor liveNow)) with
+          | some e' => e1 := e'
+          | none =>
+            IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the successor could not be armed again for v{WindowProto.armVersionFor liveNow}; rolling back"
+            e1 := WindowProto.toRollBack e1 now "the successor could not be armed for the version V2 takes"
       if act == .send && e1.phase == .promoting && e1.v2.isNone then
         let before ← stateRef.get
         -- the lossless exception only after a drain proven clean
@@ -1227,6 +1711,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           sent := true
           v2Sent := v2Sent ++ [(e.partition, e.startedMs)]
           e1 := Handover.recordSent e1 after.nodeMapVersion
+          -- the window's V2 carries the generation and the handover id (flared
+          -- lets a node become master only for a sealed record of that hid);
+          -- it IS the full send: the records were armed by the seal
+          if e1.gen > 0 then
+            Server.tagMap after.nodeMapVersion e1.gen e1.hid
+            e1 := { e1 with fullSent := true, successorArmed := true }
+            -- the successor is sent this version by the handover itself (the
+            -- hold of an armed successor lets the handover's own send through),
+            -- and a send that did not reach it reopens the full send
+            ownSends := ownSends ++ [(e1.successor, after.nodeMapVersion)]
+            armedSends := armedSends ++ [(e.partition, after.nodeMapVersion)]
           act := .none
         else
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the promotion of {e1.successor} was REFUSED by the promotion gates"
@@ -1248,10 +1743,36 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             act := .finish
       if HandoverDrive.recordBeforeSend act then
         if !(← durable e1) then
+          -- the window's pre-steps opened records the ledger never got to name:
+          -- they are discarded now (else the next tick's hid meets another_pending)
+          if e1.gen > 0 && e.gen == 0 then
+            let _ ← windowDiscard ns e1 e1.gen (e1.prepared.map (·.1))
           e1 := e
           act := .none
+      -- the 100 ms window: V1' goes only after the successor's `discard`
+      -- (under the entry's generation) succeeded — that makes the handover's
+      -- commit impossible for ever, so a V2 that a stopped leader still holds
+      -- cannot make a second master. Unconfirmed = nothing is sent this tick.
+      if act == .send && e1.gen > 0 && e1.v1.isSome && e1.vBack.isNone && !e1.noRollback && !e1.winDiscarded
+          && (e1.phase == .rollingBack || e1.phase == .aborted) then
+        windowSeam "before-v1prime"
+        let res ← stepTimed s!"HANDOVER p{e.partition}" "window discard (before V1')" <|
+          windowDiscard ns e1 e1.gen (e1.prepared.map (·.1) ++ ((match st.partitionMap.find? (fun (i, _) => i == e.partition) with
+            | some (_, part) => part.slaves
+            | none => [])))
+        if res == .stale then
+          windowSuperseded "discard: stale_leader"
+          e1 := e
+          act := .none
+        else if WindowProto.mayRollBackMap res false then
+          windowSuccessorSilence crName ns e.partition true ""
+          e1 := { e1 with winDiscarded := true }
+        else
+          windowSuccessorSilence crName ns e.partition false s!"discard {repr res}"
+          IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the successor's discard is not confirmed ({repr res}); V1' is NOT sent (asked again next tick)"
+          act := .none
       -- rolling back a continuation: the pending records go with V1'
-      if act == .send && e1.phase == .rollingBack && e1.vBack.isNone && contOn then
+      if act == .send && e1.gen == 0 && e1.phase == .rollingBack && e1.vBack.isNone && contOn then
         let slaves := match st.partitionMap.find? (fun (i, _) => i == e.partition) with
           | some (_, part) => part.slaves
           | none => []
@@ -1273,7 +1794,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if contFull then
         if let some v2 := e1.v2 then
           let sendV := match fixedV with | some v => v | none => liveV + 1
-          let r ← stepTimed s!"HANDOVER p{e.partition}" "arm on the successor" <| podCmdOf e1.successor ns (HandoverDrive.armCmd e1.hid sendV)
+          let r ← stepTimed s!"HANDOVER p{e.partition}" "arm on the successor" <| podCmdOf e1.successor ns (WindowProto.armLine e1.gen e1.hid sendV)
           let res := r.bind HandoverDrive.historyResult
           if HandoverDrive.armOk res then
             IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: successor {e1.successor} armed for v{sendV} (V2 = v{v2}; {res.getD ""})"
@@ -1289,6 +1810,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               | none => cur.nodeMapVersion + 1
             (v, { Handover.apply cur e1 with nodeMapVersion := v })
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: {e1.phase} map committed as v{v}"
+          -- a window handover's V1 / V1' carry its generation (flared refuses
+          -- a map of an older one)
+          if e1.gen > 0 then Server.tagMap v e1.gen ""
           sent := true
           if e1.phase == .demoting then v1Sent := v1Sent ++ [(e.partition, e.startedMs)]
           if e1.phase == .promoting then v2Sent := v2Sent ++ [(e.partition, e.startedMs)]
@@ -1445,7 +1969,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               let some x := out.entries.find? (·.partition == p) | continue
               if !Handover.armRetryDue x (tries - 1) then continue
               let liveV := (← stateRef.get).nodeMapVersion
-              let r ← stepTimed s!"HANDOVER p{p}" "arm on the successor (retry)" <| podCmdOf x.successor ns (HandoverDrive.armCmd x.hid (liveV + 1))
+              let r ← stepTimed s!"HANDOVER p{p}" "arm on the successor (retry)" <| podCmdOf x.successor ns (WindowProto.armLine x.gen x.hid (liveV + 1))
               let res := r.bind HandoverDrive.historyResult
               if res == some "refused:no_pending" then
                 -- flared removes the pending record when it commits: the
@@ -1503,6 +2027,22 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       for (p, st0) in v2Sent do
         if confirmed then
           IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
+      -- the 100 ms window: V1 is out. The old master is fenced and drained on
+      -- its own node (`fence_report`), re-validated, and the successor and the
+      -- replicas are sealed — then the loop goes on at once with V2
+      if winOn then
+        for (p, _) in v1Sent do
+          match out.entries.find? (·.partition == p) with
+          | some x =>
+            if x.gen > 0 && x.phase == .demoting then
+              match ← windowSeq ns x pods (do pure (← stateRef.get).nodeMapVersion) (← IO.monoMsNow) with
+              | .sealed e' | .rollBack e' =>
+                out := { entries := out.entries.map fun y => if y.partition == p then e' else y }
+                led := out
+                handoverRef.set out
+                immediate := true
+              | .stopped | .again => pure ()
+          | none => pure ()
       -- TEST SEAM (FLARE_TEST_HANDOVER_RB_EXIT_FILE, unset in production):
       -- while the named file exists, the pass ends right after the rollback
       -- map V1' was published, as a lost lease or a failed API call would

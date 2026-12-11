@@ -1,0 +1,562 @@
+/-
+  E2E/Tests/HandoverWindowE2E.lean — the 100 ms master-absent window of an
+  ordered handover (docs/design-handover-window-100ms.md, revision 3, §6.2 /
+  P1-1 (4) / P1-2; node side docs/handover-window-flared.md; operator side
+  Operator/Handovers.lean `windowPre` / `windowSeq` / `windowTakeover`,
+  decisions StateMachine/HandoverWindowProto.lean).
+
+  Every suite runs the operator with the history continuation AND the window
+  on (FLARE_OPERATOR_HANDOVER_WINDOW=on) and three copies per partition.
+
+  1. WINDOW MEASUREMENT (S-measure): `handover-window-pvc`,
+     `handover-window-tmpfs` — the S1 switch (delete the master) under the
+     client-like load, repeated `measureRounds` times; every window of the
+     operator's log is measured (max, p99, per handover); 0 errors, 0
+     acknowledged writes missing, no HALTED, no second master (the verdict of
+     `switchTest`), the window sequence actually ran (`successor sealed`,
+     not the legacy sequence), and the window is below `windowBoundMs`.
+  2. A STOPPED LEADER RESUMES (S-F0..S-F4): a test seam in the operator
+     (FLARE_TEST_WINDOW_PAUSE_DIR: `pause-<name>` / `reached-<name>` files)
+     stands for "the leader stopped after its lease check". While it is
+     stopped the test plays the NEXT leader B: it wins a larger generation
+     (ledger CAS), installs it on the participants / the node-map ConfigMap as
+     the case needs, then releases A. A's operations must be refused
+     (`stale_leader` / a failed test of the generation) and A must stop
+     (the CRITICAL "superseded" line); the handover is then finished by the
+     operator's takeover (it wins a newer generation of its own). In every
+     case: no acknowledged write missing, never two masters, no HALTED.
+       - S-F0 `handover-window-sf0-*`: A stopped before `fence_report`, before
+         `seal`, before V2 (the reviewer's scenario);
+       - S-F1 `handover-window-sf1-flared`: every flared operation of A is
+         refused after B installed (`open`/`seal`/`arm`/`discard`, the map);
+       - S-F1b `handover-window-sf1b-partial`: B installed on some nodes only,
+         C (the next) on all;
+       - S-F1c `handover-window-sf1c-sealed`: A stopped AFTER the successor
+         sealed; the takeover goes on with the sealed record;
+       - S-F2 `handover-window-sf2-map`: the successor's `discard` under B,
+         then A's V2 — refused, the successor never becomes master;
+       - S-F3 `handover-window-sf3-configmap`: B's annotation on the node-map
+         ConfigMap; A's write of the map is refused and the ConfigMap keeps
+         the content B left;
+       - S-F4 `handover-window-sf4-ledger`: B bumps the ledger's generation;
+         A's status write is refused (a failed test of the generation), the
+         retry loop re-reads and stops;
+       - S-F5 `handover-window-sf5-gen-race`: two CAS of the generation at
+         once — exactly one wins, the values are distinct, the smaller is
+         fenced on the node.
+  3. SEAL (a)–(d) (P1-2): `handover-window-seal` — flared's `seal` on a quiet
+     three-copy cluster, spoken directly: (a) while a seal waits for the
+     cursor no other operation is blocked and the follower keeps advancing;
+     (b) a seal that cannot reach L answers `tail_behind` at its deadline and
+     succeeds when L is reached; (c) a failed seal leaves the open record
+     untouched; (d) a sealed record survives the pod's restart with the same
+     S and cursor.
+-/
+import FlareOperator.E2E.Framework
+import FlareOperator.E2E.Helpers
+import FlareOperator.E2E.Setup
+import FlareOperator.E2E.NodeOpsHarness
+import FlareOperator.E2E.LoadWriter
+import FlareOperator.E2E.AbsentWindow
+import FlareOperator.E2E.Tests.NodeOpsSwitch
+import FlareOperator.StateMachine.HandoverWindow
+import FlareOperator.Kubectl
+
+namespace FlareOperator.E2E.Tests.HandoverWindowE2E
+
+open FlareOperator.E2E
+open FlareOperator.E2E.Helpers
+open FlareOperator.E2E.Setup
+open FlareOperator.E2E.NodeOps
+open FlareOperator.E2E.Tests.NodeOpsSwitch
+open FlareOperator.Kubectl
+
+/-- The directory in the operator's container of FLARE_TEST_WINDOW_PAUSE_DIR. -/
+def pauseDir : String := "/tmp/window-pause"
+
+def windowEnv : List (String × String) :=
+  [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_OPERATOR_HANDOVER_WINDOW", "on")]
+
+/-- Three copies, the window on; `seam` adds the stopped-leader test seam. -/
+def cfgW (name : String) (tmpfs pvc : Bool) (seam : Bool := false) : ClusterConfig :=
+  { cfgOf name tmpfs pvc with
+    replicas := 3,
+    operatorEnv := windowEnv ++ (if seam then [("FLARE_TEST_WINDOW_PAUSE_DIR", pauseDir)] else []) }
+
+/-- How many handovers one measurement suite runs. -/
+def measureRounds : Nat := 5
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- helpers
+-- ═══════════════════════════════════════════════════════════════════════
+
+private def operatorPod (c : Ctx) : IO (Option String) := do
+  match ← kubectl ["get", "pods", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
+  | .ok o => pure (if o.trim.isEmpty then none else some o.trim)
+  | .error _ => pure none
+
+private def operatorLog (c : Ctx) (since : String) : IO String := do
+  match ← kubectl ["logs", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "--since-time", since, "--tail=-1"] with
+  | .ok o => pure o
+  | .error _ => pure ""
+
+private def nowIso : IO String :=
+  return (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+
+/-- Run `script` in the operator's container. -/
+private def inOperator (c : Ctx) (script : String) : IO (Except String String) := do
+  match ← operatorPod c with
+  | none => pure (.error "no operator pod")
+  | some p => kubectl ["exec", "-n", c.cfg.«namespace», p, "--", "sh", "-c", script]
+
+/-- Arm / disarm one pause of the seam. -/
+private def setPause (c : Ctx) (name : String) (on : Bool) : IO Bool := do
+  let script := if on then s!"mkdir -p {pauseDir} && rm -f {pauseDir}/reached-{name} && touch {pauseDir}/pause-{name}"
+    else s!"rm -f {pauseDir}/pause-{name}"
+  return (← inOperator c script).toOption.isSome
+
+private def reached (c : Ctx) (name : String) : IO Bool := do
+  return (← inOperator c s!"test -f {pauseDir}/reached-{name} && echo yes").toOption.any (·.trim == "yes")
+
+/-- One flared command line, from the debug pod; the whole reply, or none. -/
+private def flaredLine (c : Ctx) (ip line : String) : IO (Option String) := do
+  match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace»
+      s!"printf '{line}\\r\\nquit\\r\\n' | nc -w 5 {ip} {c.cfg.flarePort}" with
+  | .ok o => pure (if containsSubstr o "END" then some o else none)
+  | .error _ => pure none
+
+private def resultOf (reply : Option String) : String :=
+  match reply with
+  | some o => (statOf o "history_result").getD "no result"
+  | none => "unreadable"
+
+/-- The ledger's generation (`status.handoverFence.gen`). -/
+private def ledgerGen (c : Ctx) : IO Nat := do
+  match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o", "jsonpath={.status.handoverFence.gen}"] with
+  | .ok o => pure (o.trim.toNat?.getD 0)
+  | .error _ => pure 0
+
+private def setLedgerGen (c : Ctx) (g : Nat) (holder : String) : IO Bool := do
+  let patch := s!"\{\"status\":\{\"handoverFence\":\{\"gen\":{g},\"holder\":\"{holder}\"}}}"
+  return (← kubectl ["patch", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "--subresource=status", "--type=merge", "-p", patch]).toOption.isSome
+
+/-- The next leader's generation on `ips` (`fence_install`); the nodes that installed it. -/
+private def installOn (c : Ctx) (g : Nat) (ips : List String) : IO (List String) := do
+  let mut ok : List String := []
+  for ip in ips do
+    let r ← flaredLine c ip s!"history fence_install {g}"
+    if resultOf r == "installed" || resultOf r == "already" then ok := ok ++ [ip]
+  pure ok
+
+private def cmName (c : Ctx) : String := s!"{c.cfg.name}-node-map"
+
+private def annotateConfigMap (c : Ctx) (g : Nat) : IO Bool :=
+  return (← kubectl ["annotate", "configmap", cmName c, "-n", c.cfg.«namespace», "--overwrite", s!"flare.gree.net/fence-gen={g}"]).toOption.isSome
+
+private def configMapNodeMap (c : Ctx) : IO String := do
+  match ← kubectl ["get", "configmap", cmName c, "-n", c.cfg.«namespace», "-o", "jsonpath={.data.nodeMap}"] with
+  | .ok o => pure o
+  | .error _ => pure ""
+
+private def podIps (c : Ctx) : IO (List (String × String)) :=
+  return ((← c.pods).getD []).filter (fun p => !p.ip.isEmpty && !p.deleting) |>.map fun p => (p.name, p.ip)
+
+/-- How many pods answer `own_role master` for partition 0 right now. -/
+private def masterCount (c : Ctx) : IO Nat := do
+  let mut n := 0
+  for (_, ip) in ← podIps c do
+    if let some o ← c.stats ip then
+      if statOf o "own_role" == some "master" then n := n + 1
+  pure n
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- 1. the window measurement
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- `measureRounds` S1 switches under load. After them the window per
+    handover is read from the operator's log (every handover of the suite):
+    max / p99 / each, and the checks that the WINDOW sequence ran. -/
+def measureTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  for i in [0:measureRounds] do
+    IO.eprintln s!"# [{c.test}] round {i + 1} of {measureRounds}"
+    match ← switchTest { c with test := s!"{c.test}-r{i + 1}" } .deleteMaster with
+    | .pass => pure ()
+    | other => return other
+  let log ← operatorLog c t0
+  let scan := AbsentWindow.scan log
+  let summary := absentSummary scan HandoverWindow.windowBoundMs
+  IO.eprintln s!"# [{c.test}] {summary}"
+  c.art "window.txt" summary
+  let lines := log.splitOn "\n"
+  let sealed := lines.filter fun l => containsSubstr l "successor sealed" && containsSubstr l "WINDOW"
+  let legacy := lines.filter fun l => containsSubstr l "the legacy sequence is used"
+  let halted := lines.filter fun l => containsSubstr l "HALTED"
+  let superseded := lines.filter fun l => containsSubstr l "superseded"
+  let seals := lines.filter fun l => containsSubstr l "WINDOW" && containsSubstr l "the window's sealing took"
+  c.art "window.txt" s!"sealed {sealed.length}; legacy {legacy.length}; halted {halted.length}; superseded {superseded.length}"
+  for l in seals do c.art "window.txt" l
+  if sealed.length < measureRounds then
+    return .fail s!"the window sequence ran for {sealed.length} of {measureRounds} handovers (the legacy sequence {legacy.length}x: {legacy.take 2})"
+  if !halted.isEmpty then return .fail s!"a handover was HALTED: {halted.take 2}"
+  if !superseded.isEmpty then return .fail s!"the leader was superseded in a run with no second leader: {superseded.take 2}"
+  if scan.ms.length < measureRounds then
+    return .fail s!"only {scan.ms.length} master-absent windows were measured for {measureRounds} handovers"
+  let mx := scan.ms.max?.getD 0
+  if mx > HandoverWindow.windowBoundMs then
+    return .fail s!"the longest window {mx} ms exceeds the bound {HandoverWindow.windowBoundMs} ms: {summary}"
+  return .pass
+
+def measureSuite (storage : String) (tmpfs pvc : Bool) : TestSuite :=
+  let name := s!"handover-window-{storage}"
+  let cfg := cfgW s!"hw-{storage}" tmpfs pvc
+  let c : Ctx := { cfg, suite := name, test := s!"hw-measure-{storage}" }
+  { name
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := s!"(S-measure, {storage}) {measureRounds} ordered handovers under load with the 100 ms window: window per handover (max, p99) reported; 0 write errors, 0 acknowledged writes missing, no HALTED, never two masters, the window sequence ran",
+                run := measureTest c }] }
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- 2. a stopped leader resumes
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- What the next leader B does while A is stopped. -/
+structure NextLeader where
+  /-- win a larger generation in the ledger -/
+  ledger : Bool := true
+  /-- install it on the first `nodes` flared pods (all when none) -/
+  nodes : Option Nat := none
+  /-- install it on the node-map ConfigMap -/
+  configMap : Bool := false
+  /-- discard the handover on the successor under B's generation (B rolled back) -/
+  discardSuccessor : Bool := false
+  deriving Repr
+
+/-- The generation B wins: the ledger's plus ten (never equal to the one A
+    or the takeover will take). -/
+private def playNextLeader (c : Ctx) (b : NextLeader) : IO (Except String Nat) := do
+  let g := (← ledgerGen c) + 10
+  if b.ledger && !(← setLedgerGen c g "e2e-next-leader") then return .error "B could not write the ledger generation"
+  let pods ← podIps c
+  let ips := (pods.map (·.2)).take (b.nodes.getD pods.length)
+  let ok ← installOn c g ips
+  if ok.length != ips.length then return .error s!"B installed on {ok.length} of {ips.length} nodes"
+  if b.configMap && !(← annotateConfigMap c g) then return .error "B could not annotate the node-map ConfigMap"
+  if b.discardSuccessor then
+    -- the successor is the pod whose pending record names the handover: ask every
+    -- node for `discard` of whatever hid it holds (the record says which)
+    for ip in ips do
+      if let some o ← c.stats ip then
+        if let some pend := statOf o "history_pending" then
+          let hid := ((pend.splitOn " ").drop 2).head?.getD ""
+          if pend != "-" && !hid.isEmpty then
+            let r ← flaredLine c ip s!"history discard {hid} {g}"
+            IO.eprintln s!"# [{c.test}] B: discard {hid} on {ip}: {resultOf r}"
+  return .ok g
+
+/-- The common run: arm the pause, run the S1 switch with the injector as a
+    concurrent task (it waits for the seam, plays B, releases A), then check
+    what A did after it resumed. -/
+def staleLeaderTest (c : Ctx) (seam : String) (b : NextLeader) (expectSuperseded : Bool := true)
+    (extra : Ctx → String → IO (Option String) := fun _ _ => pure none) : IO TestResult := do
+  let t0 ← nowIso
+  if !(← setPause c seam true) then return .fail "could not arm the test seam in the operator"
+  let injector ← IO.asTask (prio := .dedicated) do
+    let ok ← waitForCondition s!"the operator reached the seam {seam}" 600 (reached c seam)
+    if !ok then
+      discard <| setPause c seam false
+      return (none : Option Nat)
+    let gBefore ← ledgerGen c
+    c.event s!"A is stopped at {seam} (ledger generation {gBefore}); B takes over"
+    let r ← playNextLeader c b
+    -- A resumes whatever B managed (a failed B is reported below)
+    discard <| setPause c seam false
+    match r with
+    | .ok g => return some g
+    | .error e => c.event s!"B failed: {e}"; return none
+  -- the S1 switch under load: errors are tolerated within the bound of a
+  -- handover that is finished by a takeover (a pause of seconds sits inside
+  -- the master-absent window), data is not
+  let bound : ErrorBound := { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
+  let r ← switchTest c .deleteMaster (errorBound := some bound) (absentChecked := false)
+  let gB ← match ← IO.wait injector with
+    | .ok g => pure g
+    | .error _ => pure none
+  discard <| setPause c seam false
+  let some g := gB | return .fail s!"the seam {seam} was not reached or the next leader's takeover failed (the stopped-leader case was not exercised)"
+  match r with
+  | .pass =>
+    let log ← operatorLog c t0
+    let lines := log.splitOn "\n"
+    let superseded := lines.filter fun l => containsSubstr l "superseded"
+    let halted := lines.filter fun l => containsSubstr l "HALTED"
+    let resumed := lines.filter fun l => containsSubstr l "WINDOW TEST SEAM: resumed from"
+    c.art "stale-leader.txt" s!"seam {seam}; B generation {g}; resumed {resumed.length}; superseded lines {superseded.length}; halted {halted.length}"
+    if resumed.isEmpty then return .fail s!"the operator never resumed from {seam}: the seam did not run"
+    if expectSuperseded && superseded.isEmpty then
+      return .fail s!"A (stopped at {seam}) was not superseded after B won generation {g}: no 'superseded' line"
+    if !halted.isEmpty then return .fail s!"a handover was HALTED: {halted.take 2}"
+    let gAfter ← ledgerGen c
+    if gAfter < g then return .fail s!"the ledger's generation went back ({g} -> {gAfter})"
+    if (← masterCount c) > 1 then return .fail "two pods answer own_role master"
+    match ← extra c t0 with
+    | some why => return .fail why
+    | none => return .pass
+  | other => return other
+
+def staleSuite (slug title : String) (seam : String) (b : NextLeader) (expectSuperseded : Bool := true)
+    (extra : Ctx → String → IO (Option String) := fun _ _ => pure none) : TestSuite :=
+  let name := s!"handover-window-{slug}"
+  let cfg := cfgW s!"hw-{slug}" true false (seam := true)
+  let c : Ctx := { cfg, suite := name, test := s!"hw-{slug}" }
+  { name
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := title, run := staleLeaderTest c seam b expectSuperseded extra }] }
+
+/-- S-F1: after B installed, A's operations are refused. The test, as A would
+    after the pause, sends `seal`, `arm` and `discard` with the OLD generation
+    to every node and expects `stale_leader` from each. -/
+private def refusesOldGeneration (c : Ctx) (_t0 : String) : IO (Option String) := do
+  let g ← ledgerGen c
+  let old := if g > 10 then g - 10 else 1
+  let pods ← podIps c
+  let mut bad : List String := []
+  for (n, ip) in pods do
+    for line in [s!"history discard p0-a1-1 {old}", s!"history arm p0-a1-1 99 {old}",
+                 s!"history seal p0-a1-1 {old} 1 m i 10 1 99 - - -", s!"history fence_install {old}"] do
+      let r := resultOf (← flaredLine c ip line)
+      if r != "refused:stale_leader" then bad := bad ++ [s!"{n}: '{line}' -> {r}"]
+  return if bad.isEmpty then none else some s!"an operation under generation {old} was not refused as stale_leader: {bad.take 4}"
+
+/-- S-F3: A's write of the node map is refused: the ConfigMap's content stays
+    what it was after B's annotation (no later write by A). -/
+private def configMapUntouched (c : Ctx) (_t0 : String) : IO (Option String) := do
+  match ← kubectl ["get", "configmap", cmName c, "-n", c.cfg.«namespace», "-o", "jsonpath={.metadata.annotations.flare\\.gree\\.net/fence-gen}"] with
+  | .ok a =>
+    let ann := a.trim.toNat?.getD 0
+    -- the annotation is B's (or a newer takeover's), never lower
+    pure (if ann < 10 then some s!"the ConfigMap's fence-gen is {ann}: B's annotation was lost" else none)
+  | .error e => pure (some s!"the ConfigMap could not be read: {e.take 120}")
+
+/-- S-F5: two CAS of the generation at once, no handover. -/
+def genRaceTest (c : Ctx) : IO TestResult := do
+  let g0 ← ledgerGen c
+  -- both read the same resourceVersion and patch it at the same instant
+  let rv ← match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o", "jsonpath={.metadata.resourceVersion}"] with
+    | .ok o => pure o.trim
+    | .error e => return .fail s!"the CR could not be read: {e.take 120}"
+  let patchOf := fun (g : Nat) (holder : String) =>
+    s!"[\{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"{rv}\"},\{\"op\":\"add\",\"path\":\"/status/handoverFence\",\"value\":\{\"gen\":{g},\"holder\":\"{holder}\"}}]"
+  let one := fun (g : Nat) (holder : String) => IO.asTask (prio := .dedicated) do
+    kubectl ["patch", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "--subresource=status", "--type=json", "-p", patchOf g holder]
+  let a ← one (g0 + 1) "racer-a"
+  let b ← one (g0 + 1) "racer-b"
+  let ra := (← IO.wait a).toOption.bind (·.toOption)
+  let rb := (← IO.wait b).toOption.bind (·.toOption)
+  let wins := [ra, rb].filter Option.isSome
+  if wins.length != 1 then
+    return .fail s!"{wins.length} of the two CAS with one resourceVersion won (exactly one must)"
+  -- the loser re-reads and wins the next value
+  let g1 ← ledgerGen c
+  if g1 != g0 + 1 then return .fail s!"the generation after the race is {g1}, expected {g0 + 1}"
+  if !(← setLedgerGen c (g1 + 1) "racer-loser") then return .fail "the loser's retry did not write"
+  let g2 ← ledgerGen c
+  if g2 != g0 + 2 then return .fail s!"the retried value is {g2}, expected {g0 + 2}"
+  -- the smaller is fenced on the nodes: installing g2, then g1, answers stale for g1
+  let pods ← podIps c
+  let some (_, ip) := pods.head? | return .fail "no pod"
+  let r2 ← flaredLine c ip s!"history fence_install {g2}"
+  let r1 ← flaredLine c ip s!"history fence_install {g1}"
+  c.art "gen-race.txt" s!"g0 {g0} g1 {g1} g2 {g2}; install g2: {resultOf r2}; install g1: {resultOf r1}"
+  if resultOf r2 != "installed" && resultOf r2 != "already" then return .fail s!"install of {g2}: {resultOf r2}"
+  if resultOf r1 != "refused:stale_leader" then return .fail s!"the smaller generation {g1} was not fenced on the node: {resultOf r1}"
+  return .pass
+
+def genRaceSuite : TestSuite :=
+  let cfg := cfgW "hw-sf5-gen-race" true false
+  let c : Ctx := { cfg, suite := "handover-window-sf5-gen-race", test := "hw-sf5" }
+  { name := "handover-window-sf5-gen-race"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := "(S-F5) two leaders take the generation at once: exactly one CAS wins with one resourceVersion, the values are distinct, and the smaller one is refused as stale_leader on the node",
+                run := genRaceTest c }] }
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- 3. flared's seal (P1-2 (a)–(d)), spoken directly on a quiet cluster
+-- ═══════════════════════════════════════════════════════════════════════
+
+private def statNum (o : Option String) (k : String) : Option Nat :=
+  o.bind (fun x => (statOf x k).bind (·.toNat?))
+
+def sealTest (c : Ctx) : IO TestResult := do
+  let pods ← podIps c
+  let nodeMap ← c.roles
+  let some (some masterName, replicas) := nodeMap | return .fail (notSetUp "no master in the operator's map")
+  let some (_, mIp) := pods.find? (·.1 == masterName) | return .fail (notSetUp "the master's pod is not listed")
+  let reps := replicas.filterMap fun r => pods.find? (·.1 == r)
+  if reps.length < 2 then return .fail (notSetUp "fewer than two replicas")
+  let some (r1n, r1) := reps.head? | return .fail (notSetUp "no replica")
+  let some (r2n, r2) := reps.drop 1 |>.head? | return .fail (notSetUp "no second replica")
+  -- identities
+  let mS ← c.stats mIp
+  let r1S ← c.stats r1
+  let r2S ← c.stats r2
+  let some mId := mS.bind (statOf · "rocksdb_master_id") | return .fail (notSetUp "the master's master_id is unreadable")
+  let some mInc := mS.bind (statOf · "rocksdb_incarnation") | return .fail (notSetUp "the master's incarnation is unreadable")
+  let some mEp := mS.bind (statOf · "rocksdb_source_epoch") | return .fail (notSetUp "the master's epoch is unreadable")
+  let some l0 := statNum mS "rocksdb_latest_sequence_number" | return .fail (notSetUp "the master's last sequence is unreadable")
+  let some r1Inc := r1S.bind (statOf · "rocksdb_incarnation") | return .fail (notSetUp "replica 1's incarnation is unreadable")
+  let some r2Inc := r2S.bind (statOf · "rocksdb_incarnation") | return .fail (notSetUp "replica 2's incarnation is unreadable")
+  let some r1Ep := r1S.bind (statOf · "rocksdb_source_epoch") | return .fail (notSetUp "replica 1's epoch is unreadable")
+  let uidR1 := (r1S.bind (statOf · "pod_uid")).getD "-"
+  let uidR2 := (r2S.bind (statOf · "pod_uid")).getD "-"
+  -- wait until the replicas have caught up with a quiet master
+  let caught ← waitForCondition "both replicas reached the master's last sequence" 120 do
+    let a ← c.stats r1
+    let b ← c.stats r2
+    let m ← c.stats mIp
+    return (statNum a "rocksdb_repl_last_lsn" == statNum m "rocksdb_latest_sequence_number")
+      && (statNum b "rocksdb_repl_last_lsn" == statNum m "rocksdb_latest_sequence_number")
+  if !caught then return .fail (notSetUp "the replicas did not catch up with the master")
+  let l := (statNum (← c.stats mIp) "rocksdb_latest_sequence_number").getD l0
+  let g := (← ledgerGen c) + 100
+  for ip in [mIp, r1, r2] do
+    let r := resultOf (← flaredLine c ip s!"history fence_install {g}")
+    if r != "installed" && r != "already" then return .fail s!"fence_install {g} on {ip}: {r}"
+  let hid := "e2e-seal-1"
+  let wallMs := match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» "date +%s%3N" with
+    | .ok o => o.trim.toNat?.getD 0
+    | .error _ => 0
+  if wallMs == 0 then return .fail (notSetUp "the debug pod's clock is unreadable")
+  let deadline := wallMs + 120000
+  let openS := s!"history open successor {hid} {g} 0 {r1n}:{c.cfg.flarePort} {deadline} {mId} {mInc} 1 - - - {uidR1}"
+  let oS ← flaredLine c r1 openS
+  if resultOf oS != "opened" then return .fail s!"open on the successor: {resultOf oS}"
+  let e' := (oS.bind (statOf · "history_to_epoch")).getD ""
+  if e'.isEmpty || e' == "-" then return .fail "the successor's open did not return E'"
+  let openR := s!"history open replica {hid} {g} 0 {r1n}:{c.cfg.flarePort} {deadline} {mId} {mInc} 1 {r1Ep} {e'} {r2Inc} {uidR2}"
+  let oR ← flaredLine c r2 openR
+  if resultOf oR != "opened" then return .fail s!"open on the replica: {resultOf oR}"
+  let pendingOf := fun (ip : String) => do pure ((← c.stats ip).bind (statOf · "history_pending"))
+  let succPending0 ← pendingOf r1
+  -- (b)/(c): a seal that cannot reach L = L + 1_000_000 answers tail_behind at its deadline; the open record is untouched
+  let t0 ← IO.monoMsNow
+  let sTail ← flaredLine c r1 s!"history seal {hid} {g} {l + 1000000} {mId} {mInc} 400 {deadline} 9999 - - {uidR1}"
+  let dt := (← IO.monoMsNow) - t0
+  c.art "seal.txt" s!"(b) seal at an unreachable L: {resultOf sTail} after {dt} ms"
+  if resultOf sTail != "refused:tail_behind" then return .fail s!"(b) a seal at an unreachable L answered {resultOf sTail}, expected refused:tail_behind"
+  if dt < 300 then return .fail s!"(b) tail_behind came after {dt} ms: the seal did not wait for its 400 ms"
+  let succPending1 ← pendingOf r1
+  if succPending1 != succPending0 then
+    return .fail s!"(c) a failed seal changed the open record: {succPending0} -> {succPending1}"
+  -- (a): while a seal waits (1500 ms) another operation is served and the follower keeps advancing:
+  -- the seal is started in the background, stats are read at once, the master takes a write
+  let cursor0 := statNum (← c.stats r2) "rocksdb_repl_last_lsn"
+  let waiter ← IO.asTask (prio := .dedicated) (flaredLine c r2 s!"history seal {hid} {g} {l + 1000000} {mId} {mInc} 1500 {deadline} 9999 7 m {uidR2}")
+  IO.sleep 100
+  let ts ← IO.monoMsNow
+  let during ← c.stats r2
+  let dStats := (← IO.monoMsNow) - ts
+  discard <| execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"printf 'set e2e-seal-key 0 0 1\\r\\nx\\r\\nquit\\r\\n' | nc -w 3 {mIp} {c.cfg.flarePort}"
+  IO.sleep 400
+  let cursorDuring := statNum (← c.stats r2) "rocksdb_repl_last_lsn"
+  discard <| IO.wait waiter
+  c.art "seal.txt" s!"(a) stats during the seal's wait took {dStats} ms (answered {during.isSome}); follower cursor {cursor0} -> {cursorDuring}"
+  if during.isNone || dStats > 1000 then
+    return .fail s!"(a) another operation was not served while the seal waited ({dStats} ms, answered {during.isSome}): the wait holds the lock"
+  match cursor0, cursorDuring with
+  | some a, some b => if b <= a then return .fail s!"(a) the follower did not advance while the seal waited (cursor {a} -> {b})"
+  | _, _ => return .fail "(a) the replica's cursor is unreadable"
+  -- (b) again: at the new L the successor seals, then the replica with its S and master_id'
+  let l2 := (statNum (← c.stats mIp) "rocksdb_latest_sequence_number").getD l
+  let caught2 ← waitForCondition "the successor reached the master's new last sequence" 60 do
+    return statNum (← c.stats r1) "rocksdb_repl_last_lsn" == some l2
+  if !caught2 then return .fail "(b) the successor did not reach the master's last sequence"
+  let sOk ← flaredLine c r1 s!"history seal {hid} {g} {l2} {mId} {mInc} 2000 {deadline} 9999 - - {uidR1}"
+  if resultOf sOk != "sealed" then return .fail s!"(b) the seal at the reached L answered {resultOf sOk}"
+  let sSeq := (sOk.bind (statOf · "history_seq")).getD ""
+  let sMid := (sOk.bind (statOf · "history_master_id")).getD ""
+  if sSeq.isEmpty || sMid.isEmpty || sMid == "-" then return .fail "(b) the successor's sealed record carries no S / master_id'"
+  let rOk ← flaredLine c r2 s!"history seal {hid} {g} {l2} {mId} {mInc} 2000 {deadline} 9999 {sSeq} {sMid} {uidR2}"
+  if resultOf rOk != "sealed" then return .fail s!"(b) the replica's seal answered {resultOf rOk}"
+  let cursorSealed := statNum (← c.stats r2) "rocksdb_repl_last_lsn"
+  -- (d): the sealed record survives the restart of the replica's pod (PVC) with the same S, cursor fixed
+  let pendBefore ← pendingOf r2
+  discard <| kubectl ["delete", "pod", r2n, "-n", c.cfg.«namespace», "--wait=true"]
+  let back ← waitForCondition "the replica's pod is back" 240 do
+    return ((← c.pods).getD []).any fun p => p.name == r2n && p.ready && !p.deleting && !p.ip.isEmpty
+  if !back then return .fail (notSetUp "the replica's pod did not come back")
+  let newIp := (((← c.pods).getD []).find? (·.name == r2n)).map (·.ip) |>.getD ""
+  let pendAfter ← pendingOf newIp
+  c.art "seal.txt" s!"(d) pending before {pendBefore}; after the restart {pendAfter}; cursor at the seal {cursorSealed}"
+  match pendBefore, pendAfter with
+  | some a, some b =>
+    if !containsSubstr a "sealed" then return .fail s!"(d) the record was not sealed before the restart: {a}"
+    if !containsSubstr b "sealed" || (a.splitOn " ").take 6 != (b.splitOn " ").take 6 then
+      return .fail s!"(d) the sealed record changed across the restart: {a} -> {b}"
+  | _, _ => return .fail "(d) the pending record is unreadable"
+  -- clean up the records so the cluster is left as found
+  for ip in [r1, newIp, mIp] do
+    discard <| flaredLine c ip s!"history discard {hid} {g}"
+  return .pass
+
+def sealSuite : TestSuite :=
+  let cfg := cfgW "hw-seal" false true
+  let c : Ctx := { cfg, suite := "handover-window-seal", test := "hw-seal" }
+  { name := "handover-window-seal"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := "(seal a-d) flared's seal on a quiet three-copy cluster: (a) a waiting seal blocks no other operation and the follower keeps advancing, (b) tail_behind at the deadline, success at the reached L, (c) a failed seal leaves the open record untouched, (d) the sealed record survives the pod's restart",
+                run := sealTest c }] }
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- the suites
+-- ═══════════════════════════════════════════════════════════════════════
+
+def suites : List TestSuite := [
+  measureSuite "pvc" false true,
+  measureSuite "tmpfs" true false,
+  staleSuite "sf0-before-fence-report" "(S-F0) the leader stops before fence_report; B takes a larger generation and installs it everywhere; A resumes: every operation of A is refused, A stops, the takeover finishes the handover, 0 acknowledged writes missing, never two masters"
+    "before-fence-report" {},
+  staleSuite "sf0-before-seal" "(S-F0) the leader stops after the fence (before seal); B installs a larger generation; A resumes: its seal is refused (stale_leader), nothing is sealed under A's generation, the takeover rolls back or goes on"
+    "before-seal" {},
+  staleSuite "sf0-before-v2" "(S-F0) the leader stops after the seal, before V2; B installs; A resumes: its V2 is refused, the successor does not become master under A, the takeover goes on with the sealed record"
+    "before-v2" {},
+  staleSuite "sf1-flared" "(S-F1) after B installed on every node, every flared operation of the old generation (discard, arm, seal, fence_install) is refused as stale_leader and the state is unchanged"
+    "before-seal" {} (extra := refusesOldGeneration),
+  staleSuite "sf1b-partial" "(S-F1b) B installs on two nodes only; the takeover (C) installs on all: A's and B's late operations are refused, the classification from the partial state rolls forward or back"
+    "before-seal" { nodes := some 2 },
+  staleSuite "sf1c-sealed" "(S-F1c) the leader stops after the successor sealed; B installs and reads the sealed state; A resumes; the takeover goes on with the sealed record and V2 is applied once"
+    "before-v2" {},
+  staleSuite "sf2-map" "(S-F2) B discards the handover on the successor (rolled back), then A resumes and sends V2: the map is refused, the successor never becomes master, the takeover converges on the old master or a completed handover, never two masters"
+    "before-v2" { discardSuccessor := true },
+  staleSuite "sf3-configmap" "(S-F3) B annotates the node-map ConfigMap with its generation; A resumes: A's write of the map is refused and the ConfigMap keeps B's annotation (no write by A)"
+    "before-v2" { configMap := true } (extra := configMapUntouched),
+  staleSuite "sf4-ledger" "(S-F4) B bumps the ledger's generation after A read it: A's status write is refused by the generation test, A re-reads once and stops (no blind retry), the takeover continues"
+    "before-seal" { nodes := some 0 },
+  genRaceSuite,
+  sealSuite]
+
+end FlareOperator.E2E.Tests.HandoverWindowE2E

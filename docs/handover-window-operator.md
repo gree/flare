@@ -150,3 +150,22 @@ invalid"): no ordered handover, then a failover.
 - A ledger write refused with a stored generation *smaller* than the entry's
   is `notPersisted`, not "superseded" (`WindowProto.fencedBy`): the same
   fallback, never a halt of the ordered handover.
+
+## A takeover never rolls back to a replaced old master
+
+`WindowProto.recoverFor` takes whether the old master's pod is still the one the
+window opened on (the entry's `oldUid`). A pod replaced under the same name is
+another process with its own, possibly empty, copy: V1' would make it the master
+and the replicas could not follow it (the record's holder binds the old copy
+id). Before the seal the takeover therefore discards the successor's record and
+abandons the window (`.oldGone`: aborted, `noRollback`, no V1'); the failover
+rules promote a replica. A sealed successor still goes on (it holds every
+acknowledged write). If the discard is not confirmed the entry halts and is
+asked again.
+
+The history intent a window's precomputation persisted is removed when the
+window ends without V2 (`WinCommitReq.drop partition successor`): at a
+takeover's rollback/abandon (the intent was written by the process that opened
+the window), when an entry becomes aborted/rolling back with no V2, and by the
+resolution pass for an intent whose window entry ended without V2. Otherwise it
+stays pending and every later promotion of the partition is refused or held.

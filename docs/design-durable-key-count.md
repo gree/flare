@@ -4,6 +4,27 @@ Status: DESIGN ONLY. No production behaviour changes with this document.
 Base: `fix/node-startup-scan` at 8d4e6a60 (has the clean-shutdown count record
 and the open-time exact scan). Issue: flare-durable-key-count.
 
+**Revision 2 (changes marked `[REV2]`)** answers the review of c6aaf465:
+
+1. P1: the receiver strips the source's WHOLE counter namespace (state, shards,
+   Merge, Put, Delete), writes only its own recomputed delta, and records
+   `ready` only from a local procedure whose invariant it checked (§5.5, §5.1
+   state format). A whole-copy install no longer trusts the source's counter
+   (§5.2, §5.6).
+2. Open with a malformed / overflowed / incomplete / foreign counter never
+   reports exact: it falls back to the full scan and rewrites the counter
+   (§5.3, total operator §5.1).
+3. While `backfilling`, `curr_items` is reported as "not exact" and every
+   decision that uses it is classified and made to wait, refuse or use the scan
+   path (§6.3).
+4. S0 T0 was run on real RocksDB 8.3.2 (`test/experiments/durable_count_t0.cc`,
+   output `docs/design-durable-key-count-t0-results.txt`, summary §13). Findings
+   that changed the design: an old binary replaying a WAL that holds Merge
+   records silently drops everything after the first Merge batch (default
+   recovery mode) or refuses to open; an old binary's SST read, iterator and
+   compaction fail on Merge operands. So the rollout floor and the downgrade
+   purge in §5.5/§8 are now hard rules.
+
 ## 1. Problem
 
 `curr_items` is an in-memory counter (`storage_rocksdb::_curr_items`). It is
@@ -158,9 +179,30 @@ change. Overwrites emit nothing.
 * `__flare_live_count_<i>` for i in 0..S-1 (S = 16): each value is a signed
   64-bit little-endian delta sum. Added to `is_reserved_key`, so `_count_live_keys`,
   `truncate`, dumps and the delta handlers keep ignoring them.
-* `__flare_live_count_state`: `ready` | `backfilling:<E>` | absent. `ready` means
-  the sum of the shards is exactly the live-key count. Absent on a non-empty
-  copy means "unknown (old copy)".
+* `__flare_live_count_state`: `ready:v1:<S>:<copy_id>` | `backfilling:v1:<S>:<copy_id>:<E>` | absent.
+  `ready` means the sum of the shards is exactly the live-key count of THIS copy.
+  Absent on a non-empty copy means "unknown (old copy)". `[REV2]` The state
+  carries the shard count and the copy id (`kCopyIdKey`, already a reserved
+  identity key) so that a counter that did not originate on this copy (a
+  physical copy, a restored backup, a source's batch that slipped through) is
+  recognised as foreign and rejected at open (§5.3).
+* `[REV2]` **Counter namespace** = every key with the prefix `__flare_live_count`
+  (`is_counter_key()`, a prefix test, unlike the exact-key list of
+  `is_reserved_key`). It is written ONLY by the storage's own counter routines
+  (one function builds the Merge, one builds the state transition); no
+  replication/restore/raw-batch input may write it (§5.5).
+* `[REV2]` **The operator is total.** `flare_int64_add` never returns false: an
+  operand whose size is not 8, an overflow of the signed add, or an existing
+  value that is not 8 bytes turns the result into the sticky sentinel
+  `INT64_MIN` ("poisoned"); a poisoned value stays poisoned under any later
+  operand (T0 E6). The reader treats poison as invalid (§5.3). Why not return
+  false: T0 E6 shows a false return makes every later `Get` of that shard
+  `Corruption` while flush/compaction keep the unmerged operands, i.e. an
+  unreadable counter that gets no chance to be recovered; a poisoned value
+  is detectable and the scan fallback repairs it. The operator name
+  `flare_int64_add` is a format contract: RocksDB 8.3.2 does NOT compare the
+  operator name at open (T0 E5d: reopening with a different name succeeded), so
+  a unit test pins the name and the byte format, and the state carries `v1`.
 * The merge operator `flare_int64_add` is registered on the default family
   (`ColumnFamilyOptions::merge_operator`) with `PartialMerge` implemented, so
   the existing data keys are unaffected (they are never merged). `kDefault`
@@ -178,11 +220,15 @@ The delta is the value each path already computes for `_curr_items`:
   the write, as now (it is the cheap serving value).
 * `apply_forwarded_change()`: add the `Merge` to the existing batch.
 * WAL-follow / raw batches / snapshot tail: the delta handler already walks
-  the batch; it additionally (1) drops the source's counter ops (a Merge on a
-  counter key is not a data change and must never be applied as-is) and
-  (2) appends its own `Merge(+delta)`. The `MergeCF`/`NotSupported` branches of
-  `curr_items_delta_handler`, `tombstone_delta_handler`, `tail_rewriter` and
-  `wal_archive.cc` change to "counter merge: skip, anything else: refuse".
+  the batch; it additionally (1) `[REV2]` drops EVERY op on a counter-namespace
+  key (Put, Delete, SingleDelete, Merge, and any DeleteRange whose range covers
+  the namespace is refused) - the shards AND `__flare_live_count_state`, not
+  only the Merge - and (2) appends its own `Merge(+delta)` in the same
+  WriteBatch, only when the local state is `ready` or `backfilling`. The
+  `MergeCF`/`NotSupported` branches of `curr_items_delta_handler`,
+  `tombstone_delta_handler`, `tail_rewriter` and `wal_archive.cc` change to
+  "counter-namespace op: skip, any other Merge/DeleteRange: refuse". Details
+  and the readiness rule are §5.5.
 * `truncate()`: delete in chunked WriteBatches, each with `Merge(-chunk)`, so a
   crash in the middle leaves an exact count (it only has to be atomic per chunk,
   and truncate holds every lock). Replaces the "reset after the loop" step.
@@ -190,22 +236,54 @@ The delta is the value each path already computes for `_curr_items`:
   `_emergency_reopen_empty`): a fresh DB is created with `state=ready` and no
   operands (count 0), in the same first batch that creates it.
 * Whole-copy replacement (`_swap_in_verified`, `switch_to_staging`,
-  `adopt_history`, restore): the counter travels in the checkpoint, exact at the
-  checkpoint's sequence, and the WAL tail rides along. If `state=ready` after
-  the swap, `_curr_items = sum(shards)` and the current exact scans at these
-  sites are skipped; otherwise (a checkpoint from an old copy) the scan runs and
-  the backfill rule of §6 writes the counter. The staged-copy handling of the
-  counter belongs to the same "restore batch" that already carries identity keys.
+  `adopt_history`, restore): `[REV2]` the source's counter namespace inside the
+  checkpoint is NOT trusted. The checkpoint's counter is exact only if the
+  source's invariant held, and the receiver may not record `ready` on someone
+  else's word (a path that delivers only `state=ready`, or only some shards,
+  would otherwise let the receiver claim an exact count it never built). The
+  existing exact scans at these sites STAY (they run today, so there is no
+  regression), and the same "restore batch" that carries the identity keys then
+  writes the receiver's own counter: `Delete` of the whole foreign namespace,
+  `Put(shard_0 = scan result)`, `Put(shard_1..S-1 = 0)`, `Put(state =
+  ready:v1:<S>:<this copy_id>)`, in ONE batch under the swap's exclusive lock
+  (absolute Puts are safe here: nothing else writes the DB). Skipping the scan
+  when the source is `ready` (the earlier draft) is dropped; it can come back
+  as a later, separately reviewed optimisation only with an end-to-end checksum
+  of the counter (§11 Q9).
 
 ### 5.3 Open
 
+`[REV2]` Open never reports an exact count it has not validated. The reader
+`read_counter()` returns `exact(N)` only when ALL of these hold; any other
+outcome is a *counter fault* that is handled by the scan fallback below.
+
+1. `state` parses as `ready:v1:<S'>:<id>` with `S' == S` and `id == this copy's
+   id` (a foreign or old-format state is a fault; `backfilling` is not a fault,
+   it is its own branch).
+2. Every shard `0..S-1` `Get` returns OK with exactly 8 bytes (a missing shard
+   is a fault: `ready` is written together with all S shards, T0 E8; a `Get`
+   status such as `Corruption`/`Invalid argument` is a fault, T0 E5/E6).
+3. No shard is the poison value `INT64_MIN`, no shard is negative-overflowed,
+   and the checked sum of the shards is in `[0, 2^62]` (a negative total or an
+   overflow is a fault).
+
 ```
-state ready        -> curr_items = sum(shards)             (ms)
-state backfilling  -> restart the backfill (§6.2)
+state ready, reader exact          -> curr_items = sum(shards), count_exact=1   (ms)
+state ready, counter fault         -> fail closed: log error + metric flare_node_live_count_fault_total,
+                                      run the exact scan (today's path, same liveness handling),
+                                      then ONE batch rewrites the whole namespace (Delete foreign keys,
+                                      Put shards, Put state=ready:...)  [self-heal]; count_exact=1 after the scan
+state backfilling                  -> count_exact=0; restart the backfill (§6.2); decisions per §6.3
 state absent:
-   copy empty (no non-reserved key)  -> initialise ready, count 0
-   copy non-empty                    -> old copy: backfill (§6)
+   copy empty (no non-reserved key)  -> initialise ready, count 0 (one batch with all shards)
+   copy non-empty                    -> old copy: Stage 1 blocking scan, or Stage 2 online backfill (§6)
 ```
+
+There is no mode in which a malformed counter is "best effort used" or ignored
+while still claiming exact: either validated, or recomputed by the scan. A scan
+that itself fails (iterator error) leaves `count_exact=0` and the node does not
+answer an exactness-gated decision (§6.3), instead of seeding 0 as the current
+fallback does.
 
 The clean-shutdown record (`__flare_count_record`) becomes redundant once all
 copies are `ready`; keep it for one release as a cross-check (log a mismatch),
@@ -221,21 +299,87 @@ cost of S small Gets at open. S=16 is a starting point; the prototype bench
 
 ### 5.5 Replication and rolling upgrade
 
-* The receiver always recomputes. Trusting the source's delta would be wrong
-  whenever the two key sets differ (forwarded writes, local deletes, replicas
-  seeded by a scan); recomputing is what the in-memory counter does today.
-* Skew: a NEW master ships counter merges to an OLD replica, whose handlers
-  refuse `Merge` and so refuse the batch (replication stops). Therefore the
-  rollout order is: (1) release that only TOLERATES counter ops on the receive
-  side (drops them) but does not write them (flag `durable-count=off`);
-  (2) once every replica/standby/cross-cluster follower runs (1), enable
-  `durable-count=on` on masters and run the backfill. The flag also is the
-  rollback: turning it off stops new merges; the counter is then stale, so
-  `state` is reset to absent in the same batch that turns it off at open
-  (never leave a `ready` counter that stopped being maintained).
+**Receiver rule `[REV2]` (answers P1).** A node never imports counter state from
+anyone. Concretely, for every batch it did not build itself (WAL-follow, raw
+replicated batch, forwarded change, snapshot tail, WAL-archive replay, restore
+batch, snapshot-push batch):
+
+1. Every operation on a counter-namespace key is removed: `__flare_live_count_<i>`
+   Put/Delete/Merge AND `__flare_live_count_state` Put/Delete. A batch that
+   carries only `state=ready`, only some shards, or only the source's Merges
+   becomes, after stripping, a batch with no counter content.
+2. The receiver adds its own `Merge(shard, +delta)` computed from its own
+   existence probes (the delta handler it already runs), in the SAME WriteBatch
+   as the data ops, and only while its OWN state is `ready` or `backfilling`.
+   With state absent it adds nothing.
+3. `state` is never written from a received batch. The ONLY writers of
+   `ready` are local procedures, each of which has just established the
+   invariant itself: (a) creation of an empty copy (count 0 by construction,
+   all shards in the creating batch); (b) Stage 1 blocking scan; (c) Stage 2
+   backfill step 4 (§6.2: counted `SN` plus the deltas since); (d) whole-copy
+   swap-in after the receiver's own scan (§5.2); (e) the self-heal rewrite after
+   a counter fault (§5.3). Each writes `ready:v1:<S>:<own copy_id>` in the batch
+   that makes the invariant true.
+4. A receiver that finds a counter-namespace op in a batch where it should not
+   be (a counter op in a snapshot-tail rewrite after the rewrite) fails the
+   batch (refuse, replication stops visibly) rather than apply it: the strip
+   happens in ONE function used by `curr_items_delta_handler`,
+   `tombstone_delta_handler`, `tail_rewriter` and the archive validators, and a
+   unit test feeds all four the same hostile batches (§9).
+5. Defence in depth: even if a foreign counter did land physically (an operator
+   restores files by hand), open rejects it because `state` carries a
+   different copy id (§5.3 step 1).
+
+**Why recompute, not trust.** Trusting the source's delta is wrong whenever the
+two key sets differ (forwarded writes, local deletes, replicas seeded by a scan);
+recomputing is what the in-memory counter does today.
+
+**Rolling upgrade skew (T0 E5, measured on 8.3.2).** Three facts decide the
+order:
+
+* An OLD binary (no merge operator on the default family) that replays a WAL
+  with Merge records: under the default `kPointInTimeRecovery` it opens
+  successfully and silently drops the WAL from the first Merge batch on (T0:
+  `Invalid argument: Merge requires merge_operator != nullptr`, "dropping 49
+  bytes", only 1 of 300 keys survived; flushing makes the loss permanent). Under
+  `kTolerateCorruptedTailRecords` / `kAbsoluteConsistency` it refuses to open;
+  `kSkipAnyCorruptedRecords` drops silently too.
+* An old binary opening SSTs that hold Merge operands: `Get(shard)` and the
+  iterator fail with `Invalid argument: merge_operator is not properly
+  initialized`, so its exact scan fails; its `CompactRange` fails and later
+  writes return the same error (background error).
+* A NEW binary on an OLD DB (no counter, no merge records) is fine (T0 E5a:
+  open OK, shard `Get` = NotFound which maps to state absent).
+
+Therefore, hard rules:
+
+* **R1 rollout floor.** The merge operator is registered on the default family on
+  EVERY open path of S1 and later (`open`, `OpenForReadOnly`, checkpoint probes,
+  staging; `storage_rocksdb.cc` 4602/4632/5181/5221/5306 and the main open), and
+  S1 ships to every pod type and soaks before any Merge is emitted. No node
+  may emit Merge records until every binary that can open that DB directory,
+  INCLUDING THE ROLLBACK TARGET, is at S1 or later. Emission is the flag
+  `durable-count=on`; the operator enforces the floor (a partition rolls to on
+  only after the floor image is the minimum running image).
+* **R2 receive-side tolerance** (S1): strip rule above, accept (and drop)
+  counter ops from a newer source. A NEW master ships counter ops to an OLD
+  replica whose handlers refuse `Merge`, so replication stops (fail closed, not
+  corrupting). Hence masters turn on last, replicas/standbys/cross-cluster
+  followers first, as before.
+* **R3 downgrade below S1 needs the purge** (T0 E9 validated): `durable-count=off`;
+  one batch deletes the whole counter namespace (shards and state); flush every
+  memtable (so no WAL needed for recovery holds a Merge); `CompactRange` with
+  `bottommost_level_compaction=kForce`; check `num_merge_operands == 0` over
+  `GetPropertiesOfAllTables` (and no live WAL containing a Merge); only then may an
+  old binary open the directory. An old binary also counts any leftover plain
+  `__flare_live_count_*` key as a live item (its `is_reserved_key` is an exact-key
+  list), which the delete in the purge prevents. Turning the flag off while
+  staying on S1 or later is safe without the purge: the state is reset to absent in
+  the same batch (never leave a `ready` counter that stopped being maintained).
 * WAL archive/standby chain (`wal_archive.cc`, `op_repl_sync_wal`): the
-  validators accept exactly the counter-merge shape and still refuse any other
-  Merge/DeleteRange.
+  validators accept exactly the counter-namespace shape (strip/skip) and still
+  refuse any other Merge/DeleteRange. External consumers that parse the WAL
+  and refuse Merge are open question Q7.
 
 ### 5.6 Cost summary at 72M keys
 
@@ -245,7 +389,7 @@ cost of S small Gets at open. S=16 is a starting point; the prototype bench
 | write that creates/deletes a key | 1 Put | Put + Merge in one batch (+~25 B WAL) |
 | overwrite | 1 Put | unchanged |
 | disk | - | < 1 KB |
-| swap-in / copy switch | full scan | none when the source is `ready` |
+| swap-in / copy switch | full scan | unchanged (scan, `[REV2]` then writes its own counter; the source counter is not trusted) |
 
 ## 6. Backfill of existing copies (online, bounded, no serving block)
 
@@ -275,13 +419,34 @@ and needs no serving-time protocol.
    meaningless, the next open restarts at step 1 (the `Put` of zeros makes it
    idempotent). The scan is the cost of one restart, never an incorrect count.
 
-During the backfill `curr_items` is not exact. Options: (i) report it as today's
-estimate and mark `count_exact=0` in stats; (ii) keep Stage 1 for the copies
-whose count gates a decision. The count currently gates the empty-master guard
-and replica divergence checks (see open questions).
+During the backfill `curr_items` is not exact: see §6.3 (`[REV2]`, decided).
 
 A backfill also needs a "stop" if the copy is replaced (copy switch) during the
 scan: the snapshot is released and the new copy's own state decides.
+
+### 6.3 `[REV2]` Protecting decisions that read `curr_items` while the count is not exact
+
+The storage exposes `count_exact()` (true only in `ready` and after a validated
+open; false in `backfilling`, after a counter fault until the scan finishes,
+and after a failed scan). `stats` adds `curr_items_exact 0|1` and keeps printing
+`curr_items` for dashboards (with the best available value, never silently
+presented as exact). Existing consumers, and their rule when `count_exact==0`
+(unknown is never read as 0 and never as "equal"):
+
+| Consumer | Uses | Rule while not exact |
+|---|---|---|
+| empty-master guard (`wal_standby.cc` restore: master must hold 0 keys) | `stats curr_items`, `== 0` | A copy is in `backfilling` only because it was non-empty at the start, and counts only fall to 0 through `truncate`/reset which re-establish `ready`. So not-exact means **not empty**: refuse with a distinct reason ("count not exact, retry"); the guard additionally treats a missing `curr_items_exact` line as unknown. Never proceed on unknown. |
+| snapshot-push freshness guard (`op_repl_snapshot_push.cc`, `count() <= fresh_destination_threshold`) | `count()` | Same reasoning: unknown on a non-empty copy => decline `count_unknown` (retryable), as for `not_fresh`. |
+| replica divergence / acceptance comparisons (`handler_reconstruction.cc`, `curr_items` of master vs replica vs standby) | `stats curr_items` equality / tolerance | **Wait or scan path**: if either side reports `curr_items_exact=0` the comparison returns "not comparable yet" (the check does not pass and does not fail; the caller waits with its existing retry/timeout, a timeout is a failure of the step, not a pass). An operator can force the scan path (the node's existing exact scan, `stats`-triggered, rate limited) when waiting is not acceptable. |
+| `_curr_items` close record, metrics | the in-memory value | Record written only when exact; metrics expose `curr_items_exact`. |
+
+The in-memory value during an online backfill starts from the cheap estimate
+(`estimate-num-keys` is unreliable by design, so it is shown but never used by
+a decision) and is replaced by `sum(shards)` the moment step 4 commits. Stage 1
+(blocking scan at open) has no such window at all, which is the reason it is the
+only stage enabled for masters until the §6.3 consumers are implemented and
+tested (S2 ships Stage 1 only; S3 adds Stage 2 together with the §6.3 changes;
+see §8).
 
 ## 7. Validation: periodic audit
 
@@ -302,15 +467,22 @@ test. A cheaper continuous check is the existing clean-shutdown record
 
 ## 8. Staged plan
 
-* **S0 (this document)** + prototype test T0 (see §9) to confirm: merge in a
-  batch survives a crash; the counter in a checkpoint; shard-count choice.
-* **S1** receive-side tolerance (drop counter ops in the three handlers and the
-  WAL archive validator, accept `state`), operator registered on the default
-  family and on read-only opens. No emission. Ship to every pod type.
+* **S0 (this document)** + T0 `[REV2]`: DONE for crash consistency, WAL replay,
+  torn WAL, checkpoint contents, PartialMerge, audit/backfill protocol and
+  rolling skew (§13). Still for S1/S2: the shard-count bench (S in {1,4,16}) on
+  the real write path, the real-scale cold-open timing.
+* **S1** receive-side tolerance (the single strip function: drop the WHOLE
+  counter namespace in the three handlers and the WAL archive validator,
+  `[REV2]` including `state`), the total operator registered on the default
+  family on every open path (R1), `is_reserved_key`/`is_counter_key`. No
+  emission. Ship to every pod type; it is the rollout floor and cannot be
+  rolled back below once S2 is on (R3).
 * **S2** emission behind `durable-count` (ini + Helm value), write paths of §5.2,
   open per §5.3, Stage 1 backfill, scans at swap/switch skipped when `ready`.
-  Enable on standbys/replicas first, masters last (§5.5).
-* **S3** online backfill (§6.2), audit (§7), metrics.
+  Enable on standbys/replicas first, masters last (§5.5). `[REV2]` Only
+  Stage 1 (blocking, `count_exact` is true at serving time) in S2.
+* **S3** online backfill (§6.2) together with the §6.3 consumer changes
+  (`curr_items_exact`, guards, comparisons), audit (§7), metrics.
 * **S4** retire the clean-shutdown record; the flag default becomes on.
 
 Each stage is independently releasable and reversible (flag off + state reset).
@@ -329,7 +501,26 @@ Unit (`test/lib/test_storage_rocksdb.cc`, crash injection):
   missing `Merge` fails.
 * Receive side: a batch containing the source's counter merges is applied; the
   receiver's counter equals its own scan, not the source's; a replica with an
-  extra local key stays exact.
+  extra local key stays exact. `[REV2]` Hostile-batch table, run through every
+  path (WAL-follow, `apply_batch`, `apply_batch_with_lsn`, forwarded change,
+  snapshot tail, archive replay, restore batch): (i) only `state=ready` Put;
+  (ii) a subset of shards plus state; (iii) all shards plus state with a wrong
+  sum; (iv) shard Delete; (v) state Delete; (vi) a Merge only; (vii) a
+  `DeleteRange` over the namespace. After each: the receiver's state is
+  unchanged by the batch and `sum(shards)` equals the receiver's own scan; a
+  receiver with state absent stays absent and never becomes `ready` from the
+  batch. A "before/after" pair proves a missing strip fails the test.
+* Open fault matrix `[REV2]`: malformed shard (size != 8), missing shard, shard
+  = `INT64_MIN` (poison), overflowed total, negative total, shard with a `Get`
+  error, state of a different copy id, state with a different `S`/version:
+  each must (1) log the fault, (2) run the scan, (3) end with `count_exact` and
+  a repaired namespace, (4) never report the corrupt value as `curr_items`.
+* Backfill decisions `[REV2]`: with a backfill held open (seam), the
+  empty-master guard, snapshot-push guard and the divergence comparison each
+  refuse / wait and none passes; after step 4 they proceed.
+* Rolling skew `[REV2]`: the T0 E5 matrix as a regression test against a build
+  with the operator removed (an "old binary" seam) proves S1 emits nothing and
+  that R3's purge makes the old build open and count correctly.
 * Truncate killed between chunks (`FLARE_TEST_TRUNCATE_*` seam style).
 * Checkpoint: counter in a checkpoint opened read-only and as staging equals the
   scan of that checkpoint; swap-in with `ready` source runs no scan (count the
@@ -370,9 +561,10 @@ page cache: open time and the audit result.
    the source's delta when the receiver is "known identical"? (recompute is
    safer, costs the existing handler walk it already does).
 2. Backfill: is the one-time blocking scan of Stage 1 acceptable for the first
-   restart after the upgrade (it is today's cost, once), or must it be the
-   online Stage 2 before enabling on masters? What may read `curr_items` while
-   `backfilling` (empty-master guard, divergence comparison)?
+   restart after the upgrade (it is today's cost, once)? `[REV2]` Proposed:
+   yes, Stage 1 only for S2/masters; Stage 2 only with the §6.3 consumer rules.
+   What may read `curr_items` while not exact is decided in §6.3 (guards refuse
+   or wait, comparisons are "not comparable yet").
 3. Is the sharded counter worth its complexity, or start with S=1 and measure
    (T0)?
 4. Is option (b) wanted anyway for its key-only iterator value (dump, reaper
@@ -386,13 +578,43 @@ page cache: open time and the audit result.
    (`wal_archive` consumers) exist outside this repository that refuse Merge?
 8. Operator evidence (`safety-evidence.json`): which control owns "the count is
    exact after a crash" (a new EV entry)?
+9. `[REV2]` Whole-copy install: keep the receiver's own scan (decided here,
+   costs what it costs today), or later trust a source counter protected by an
+   end-to-end checksum / a verified-by-sampling check?
+10. `[REV2]` R1 enforcement: should the operator refuse to set
+    `durable-count=on` unless every pod image in the partition (and the recorded
+    rollback image) is at the floor, or is a runbook step enough?
 
 ## 12. Not measured / assumptions
 
-* No run was done for this document. The 564-591 s scan is from the earlier
-  investigation; the (b) estimate and the merge-on-hot-key cost are estimates,
-  hence T0.
-* RocksDB 8.3.2 behaviour assumed: `Merge` is allowed in a `WriteBatch` with
-  `Put`/`Delete` across the default family; the user-defined `PartialMerge` is
-  used by flush and compaction; a checkpoint carries the WAL files. T0 checks
-  each.
+* `[REV2]` Measured (§13): everything about RocksDB 8.3.2 semantics listed
+  there. NOT measured: the 564-591 s scan figure (earlier investigation), the
+  (b) estimate, the merge-on-hot-key cost / best S (needs the real write path
+  bench), cold-cache open time at 72M keys, power-loss (as opposed to
+  process-kill and torn-WAL-tail) behaviour with real fsync loss, and the
+  flare-specific integration (the handlers, the guards).
+* T0 is a standalone RocksDB program with a model writer, not the flare write
+  paths; it proves the RocksDB mechanism the design relies on, not that every
+  flare path emits its Merge (that is the per-path test pairs of §9).
+
+## 13. `[REV2]` T0 results (RocksDB 8.3.2)
+
+Program `test/experiments/durable_count_t0.cc` (test code only), full output
+`docs/design-durable-key-count-t0-results.txt`. Options mimic flare: two column
+families, blob files on, small write buffers (many flushes/compactions).
+
+| # | Question | Result |
+|---|---|---|
+| E1 | PartialMerge behaviour | Flush/compaction call `PartialMerge` (180 calls for 200 operands over 20 flushes). After a full compaction a shard has 1 operand/value. With `PartialMerge` returning false, operands still collapse at the full merge (bottommost) - correctness does not depend on PartialMerge, only the number of operands between full merges does. A malformed 3-byte operand and `INT64_MAX+1` are silently wrapped/zeroed by a naive operator -> the total operator with poison (§5.1) and the open validation (§5.3). |
+| E2 | Crash consistency | 6 writer threads (+ one 500-op batch writer) in a child process, SIGKILL at random points, reopen: sum(shards) == scan in 30/30 kills (`sync_writes=false`) and 15/15 (`true`). A multi-op batch is all-or-nothing together with its Merge. (First attempt had a test-model bug that restarted key models per process; fixed, the counts above are from the fixed run.) |
+| E3 | WAL replay | Merge operands that exist only in the WAL replay to the exact count (5000/5000). 40 torn-tail WAL truncations x 3 recovery modes: every opened DB had sum == scan (batch atomicity holds at record granularity). Process-kill and torn tail only; real power loss with lost fsync is not exercised. |
+| E4 | Checkpoint | Checkpoints taken while 4 writers run, with `log_size_for_flush` 0 and "never flush": opened read-write and read-only with the operator, sum(shards) == scan each time, so a checkpoint's counter is exact at its sequence. Read-only open WITHOUT the operator opens, but reading shards that still hold operands fails (E5): the operator must be on every open path (R1). |
+| E5 | Rolling skew | New binary on old DB: fine (state absent). Old binary on a DB with Merge records: WAL replay silently drops from the first Merge batch under the default recovery mode (1/300 keys left, permanent after its flush), refuses to open under TolerateCorruptedTail/AbsoluteConsistency, silently drops under SkipAnyCorrupted; SST operands break its `Get`, iterator scan and compaction/later writes. Operator name is not checked by RocksDB at open. -> R1/R2/R3, name pinned by test. |
+| E6 | Failing operator | A false return makes every `Get` of the key `Corruption` and leaves operands unmerged (no background error in 8.3.2). A total operator with sticky poison is detectable and compaction-safe -> §5.1. |
+| E7 | Audit | sum(shards)@snapshot == scan@same snapshot, 12/12 under 6 writers: the §7 audit needs no write pause. |
+| E8 | Online backfill (§6.2) | Old copy (120k keys), writers deleting/recreating old keys and creating new ones concurrently; exclusion for step 1, snapshot, scan of SN, `Merge(+C)`+`ready`: sum == scan at 6/6 later snapshots under load and after reopen. A crash before step 4 leaves `backfilling` with sum != scan, so open must trust the state, not the sum. |
+| E9 | Downgrade purge | Delete the namespace, flush, forced bottommost compaction: 0 merge operands left, old binary opens, scans 400/400, writes and compacts. |
+
+Not covered by T0 and left to S1/S2 tests: the shard-count choice (S=1 vs 4 vs
+16 on the memtable hot key), flare's handlers, real-scale timing.
+

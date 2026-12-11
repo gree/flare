@@ -142,4 +142,31 @@ def servingOffHandoverWaitMs : Nat := 40000
 /-- What the chart's preStop (and the E2E StatefulSet's) allows the reply. -/
 def servingOffReplyWaitSeconds : Nat := 45
 
+/-- What a read of `{uid}|{serving label}` of the pod says about the label of
+    the pod with `uid`: `true` = that pod carries no serving label (off is
+    confirmed), `false` = it still carries it. Another pod under the name, or
+    an unreadable answer, is an error (nothing is confirmed). -/
+def labelOffReadback (uid out : String) : Except String Bool :=
+  match out.trim.splitOn "|" with
+  | [u, l] =>
+    if u != uid then .error s!"another pod now (uid {u}, not {uid})"
+    else .ok l.trim.isEmpty
+  | _ => .error "its label could not be read"
+
+/-- The operator answers a `serving off` that passed the authorization with
+    OK only when the label is confirmed off (the patch went through and a read
+    back shows the label absent for that UID). A cluster that does not manage
+    the labels (node replacement off) has none to confirm. Anything else is
+    not OK: the preStop must not take an unconfirmed label for a confirmed
+    one. -/
+def servingOffAnswer (labelManaged labelOffConfirmed : Bool) : Bool :=
+  !labelManaged || labelOffConfirmed
+
+/-- The operator's tries to take the label off before it answers (the API may
+    refuse a patch for a moment), and the pause between them. Together far
+    below the handover wait: the label step must not use up the reply budget
+    of a master's handover. -/
+def servingOffLabelAttempts : Nat := 3
+def servingOffLabelRetryMs : Nat := 500
+
 end FlareOperator.ServingGate

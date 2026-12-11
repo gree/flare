@@ -5030,10 +5030,41 @@ def main (args : List String) : IO Unit := do
             return false
           | .allow => pure ()
           stoppingPodsRef.modify fun l => if l.contains (pod, uid) then l else (pod, uid) :: l
-          if (← nodeReplacementEnabled) then
-            match ← Bridge.setServingLabel pod ns uid false with
-            | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared announced it is stopping)"
-            | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at its stop announcement ({e}); the next pass removes it"
+          -- the label comes off and the removal is confirmed by a read back
+          -- (the patch went through AND the pod with this UID shows no
+          -- label), retried a few times; only a confirmed removal is
+          -- answered OK. Otherwise the reply is not OK (the preStop then
+          -- fails readiness itself and drains; the label stays until the
+          -- operator's next pass removes it). The handover wait and the
+          -- Service re-pointing below still happen: a Terminating master's
+          -- partition Service must name the new master whatever the label.
+          let hookT0 ← IO.monoMsNow
+          let labelManaged ← nodeReplacementEnabled
+          let mut labelOff := false
+          if labelManaged then
+            -- TEST SEAM (FLARE_TEST_SERVING_LABEL_FAIL_FILE, unset in
+            -- production): while the named file exists the label patch
+            -- fails as an API error would
+            let seamFail ← match ← IO.getEnv "FLARE_TEST_SERVING_LABEL_FAIL_FILE" with
+              | some f => System.FilePath.pathExists f
+              | none => pure false
+            let mut lastErr := ""
+            for i in [0:ServingGate.servingOffLabelAttempts] do
+              if labelOff then break
+              if i > 0 then IO.sleep ServingGate.servingOffLabelRetryMs.toUInt32
+              let r ← if seamFail then pure (Except.error "TEST SEAM: FLARE_TEST_SERVING_LABEL_FAIL_FILE is present")
+                else Bridge.setServingLabel pod ns uid false
+              match r with
+              | .error e => lastErr := e
+              | .ok _ =>
+                match ← Bridge.servingLabelConfirmedOff pod ns uid with
+                | .ok true => labelOff := true
+                | .ok false => lastErr := "the label is still on after the patch"
+                | .error e => lastErr := s!"read back: {e}"
+            if labelOff then
+              IO.eprintln s!"[flare-operator] serving label cleared on {pod} and confirmed by a read back (its flared announced it is stopping)"
+            else
+              IO.eprintln s!"[flare-operator] serving label of {pod} NOT confirmed off after {ServingGate.servingOffLabelAttempts} tries ({lastErr}); the reply is not OK, the next pass removes it"
           -- the preStop makes readiness fail only after this reply. A master
           -- that is Terminating is still the one its partition Service names
           -- until its ordered handover has moved the master: failing readiness
@@ -5054,12 +5085,12 @@ def main (args : List String) : IO Unit := do
               | .ok ps => ps.any fun p => p.name == pod && p.terminating
               | .error _ => false
             if terminating then
-              let t0 ← IO.monoMsNow
+              let t0 := hookT0
               while (← IO.monoMsNow) - t0 < ServingGate.servingOffHandoverWaitMs && isMasterOf (← stateRef.get) do
                 IO.sleep 250
               IO.eprintln s!"[flare-operator] serving off {pod}: its ordered handover {if isMasterOf (← stateRef.get) then "did not finish" else "finished"} after {(← IO.monoMsNow) - t0} ms; the partition Service is pointed at the current master before the reply"
           ensureServiceRouting (← stateRef.get) crName ns
-          return true
+          return ServingGate.servingOffAnswer labelManaged labelOff
         registrationHookRef.set fun serverName => do
           -- a flared that registers is starting: its pod leaves the clients'
           -- Service at once (before flared listens), not at the next pass

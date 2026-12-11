@@ -100,6 +100,19 @@ def results : List (String × Bool) :=
    ("serving off authorization: the marker never overrides the identity checks (wrong source, wrong UID, missing pod)",
       authorizeServingOff "u1" (some "10.0.0.9") { stopFacts with deleting := false } (proof := true) matches .refuse _
         && authorizeServingOff "u0" (some "10.0.0.5") { stopFacts with deleting := false } (proof := true) matches .refuse _
-        && authorizeServingOff "u1" (some "10.0.0.5") {} (proof := true) matches .refuse _)]
+        && authorizeServingOff "u1" (some "10.0.0.5") {} (proof := true) matches .refuse _),
+   ("serving off answer: OK only when the label is confirmed off; an unconfirmed removal is not OK (fail closed)",
+      servingOffAnswer true true == true && servingOffAnswer true false == false),
+   ("serving off answer: a cluster that does not manage the labels has none to confirm (OK)",
+      servingOffAnswer false false == true),
+   ("serving off read back: the pod's UID and no label is a confirmed removal",
+      labelOffReadback "u1" "u1|" matches .ok true && labelOffReadback "u1" "u1|\n" matches .ok true),
+   ("serving off read back: the label still on is not confirmed",
+      labelOffReadback "u1" "u1|true" matches .ok false),
+   ("serving off read back: another pod under the name, or an unreadable answer, confirms nothing",
+      labelOffReadback "u1" "u2|" matches .error _ && labelOffReadback "u1" "" matches .error _
+        && labelOffReadback "u1" "u1|a|b" matches .error _),
+   ("serving off: the label retries fit far inside the handover wait the preStop's reply allows",
+      servingOffLabelAttempts * servingOffLabelRetryMs * 8 <= servingOffHandoverWaitMs)]
 
 end FlareOperator.UnitTestsServingGate

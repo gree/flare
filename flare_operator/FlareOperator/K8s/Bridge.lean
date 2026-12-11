@@ -1012,11 +1012,10 @@ def setServingLabel (pod ns uid : String) (on : Bool) : IO (Except String Unit) 
         "jsonpath={.metadata.uid}|{.metadata.labels.flare\\.gree\\.net/serving}"] with
     | .error e => return .error e
     | .ok out =>
-      match out.trim.splitOn "|" with
-      | [u, l] =>
-        if u != uid then return .error s!"{pod} is another pod now (uid {u}, not {uid})"
-        if l.trim.isEmpty then return .ok ()
-      | _ => return .error s!"{pod}: its label could not be read"
+      match ServingGate.labelOffReadback uid out with
+      | .error e => return .error s!"{pod}: {e}"
+      | .ok true => return .ok ()
+      | .ok false => pure ()
   let key := "/metadata/labels/flare.gree.net~1serving"
   let ops : List Lean.Json :=
     [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/uid"), ("value", Lean.Json.str uid)],
@@ -1025,6 +1024,14 @@ def setServingLabel (pod ns uid : String) (on : Bool) : IO (Except String Unit) 
   match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=json", "-p", (Lean.Json.arr ops.toArray).compress] with
   | .ok _ => return .ok ()
   | .error e => return .error e
+
+/-- Read back: the pod `pod` with `uid` carries no serving label. An error is
+    "not confirmed" (unreadable, or another pod under the name). -/
+def servingLabelConfirmedOff (pod ns uid : String) : IO (Except String Bool) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.labels.flare\\.gree\\.net/serving}"] with
+  | .error e => return .error e
+  | .ok out => return (ServingGate.labelOffReadback uid out).mapError (s!"{pod}: " ++ ·)
 
 /-- Take the serving label off the pod `pod`, whatever its incarnation (one
     idempotent merge patch: a null label is removed, a missing one is a

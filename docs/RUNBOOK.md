@@ -1945,7 +1945,25 @@ runs first and does, in this order:
    is the one its partition Service names until then; the label is not put back
    while the announcement holds (it ends when the restarted flared registers,
    or the pod is replaced). The reply means "the label is off and the
-   partition Service names the current master";
+   partition Service names the current master": **OK only when the removal is
+   confirmed**, i.e. the JSON patch went through (up to 3 tries, 0.5 s apart)
+   AND a read back shows the pod with that UID without the label. If it is not
+   confirmed (the API refused the patch or could not be read) the operator logs
+   `serving label of <pod> NOT confirmed off`, still waits for a Terminating
+   master's handover and re-points the partition Service (that does not depend
+   on the label), and replies `SERVER_ERROR` (fail closed). The preStop then
+   does not report success: it logs `the operator did not confirm that the
+   serving label is off`, fails readiness at once and goes on with the same
+   drain. It does not retry itself: the operator already retried, and a longer
+   wait here would only keep the pod Ready and labelled while the label cannot
+   be removed. This is the safe choice because the pod is stopping anyway
+   (the announcement is remembered, so the next operator pass removes the
+   label; readiness has failed, so a client LoadBalancer that follows the
+   endpoints drops the pod), and flared keeps answering for at least
+   `cluster.servingOffWaitSeconds` after readiness failed. A client therefore
+   sees no error and no wait beyond the usual bound; the only difference is
+   that the label can stay for up to one operator pass longer than readiness
+   (E2E `client-serving-gate` G9, seam `FLARE_TEST_SERVING_LABEL_FAIL_FILE`);
 2. creates `/tmp/flare-stopping`: the readiness probe fails from then on. It
    comes after the reply on purpose: with readiness failing first, the
    partition Service that still named the master being handed over had no

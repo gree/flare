@@ -70,10 +70,15 @@ def openDelayMs : Nat := 45000
     flared must not find it) -/
 def crashFile : String := "/tmp/flare-test-crash"
 
+/-- the file the operator's FLARE_TEST_SERVING_LABEL_FAIL_FILE names: while it
+    exists the operator's label patch for a `serving off` fails -/
+def labelFailFile : String := "/tmp/serving-label-fail"
+
 def gateCfg (name : String) (tmpfs : Bool) : ClusterConfig :=
   { NodeOpsSwitch.cfgOf name tmpfs (!tmpfs) with
     nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
     servingOffWaitSeconds := 10,
+    operatorEnv := [("FLARE_TEST_SERVING_LABEL_FAIL_FILE", labelFailFile)],
     flaredEnv := [("FLARE_TEST_STORAGE_OPEN_DELAY_FILE", openDelayFile),
                   ("FLARE_TEST_CRASH_FILE", crashFile)] }
 
@@ -185,7 +190,7 @@ def plannedRestartAct (c : Ctx) (p : Placement) : IO (Except String String) := d
   -- the stop was announced: the operator took the label off at the preStop's
   -- call, not only at a later pass
   let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
-  if !(containsSubstr opLog s!"serving label cleared on {pod} (its flared announced it is stopping)") then
+  if !(containsSubstr opLog s!"serving label cleared on {pod} and confirmed by a read back (its flared announced it is stopping)") then
     return .error s!"the operator never received the stop announcement of {pod}'s preStop"
   if labelledNotReady > 3 then
     return .error s!"the pod {pod} kept the serving label while not Ready in {labelledNotReady} of {samples} samples of its slow open"
@@ -287,6 +292,54 @@ def raceAct (c : Ctx) (p : Placement) : IO (Except String String) := do
   match ← refusedKeepsLabel c reply victim.name s!"uid {victim.uid} is not the pod's" with
   | .error e => return .error e
   | .ok d => return .ok s!"the old incarnation's announcement (uid {victim.uid}) after the re-creation: {d}"
+
+/-- (d) the label removal cannot be confirmed: the operator's label patch
+    fails (seam file in the operator pod) while the replica's flared is
+    stopped by the kubelet inside its pod (preStop, then SIGTERM, the pod
+    stays). The operator must NOT answer OK (it logs the unconfirmed removal),
+    the preStop must say it was not confirmed, fail readiness and drain as
+    usual; the next pass takes the label off (the pod is stopping). Clients:
+    no error and no wait beyond the test's bound (the verdict of `gateTest`):
+    the flared keeps answering until its SIGTERM, at least
+    `servingOffWaitSeconds` after readiness failed. -/
+def labelFailAct (c : Ctx) (p : Placement) : IO (Except String String) := do
+  let ns := c.cfg.«namespace»
+  let pod := p.replica.name
+  let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
+    | .ok o => pure o.trim
+    | .error e => return .error (notSetUp s!"the operator pod could not be found: {e.take 200}")
+  match ← kubectl ["exec", "-n", ns, opPod, "--", "touch", labelFailFile] with
+  | .error e => return .error (notSetUp s!"the label failure could not be set up in {opPod}: {e.take 200}")
+  | .ok _ => pure ()
+  let restarts0 := (← podRestartCount c pod).getD 0
+  let r ← do
+    match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", "touch /tmp/flare-test-liveness-fail"] with
+    | .error e => pure (Except.error (notSetUp s!"the liveness failure could not be set up in {pod}: {e.take 200}"))
+    | .ok _ =>
+      let restarted ← waitForCondition s!"the container of {pod} stopped by the kubelet and restarted" 300 do
+        return (← podRestartCount c pod).getD 0 > restarts0
+      if !restarted then pure (Except.error (notSetUp "the kubelet did not restart the container"))
+      else pure (Except.ok ())
+  discard <| kubectl ["exec", "-n", ns, opPod, "--", "rm", "-f", labelFailFile]
+  match r with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
+  if !(containsSubstr opLog s!"serving label of {pod} NOT confirmed off") then
+    return .error s!"the operator did not report the unconfirmed label removal of {pod}"
+  if containsSubstr opLog s!"serving label cleared on {pod} and confirmed by a read back" then
+    return .error s!"the operator confirmed a label removal of {pod} while its patch was failing"
+  let prev ← match ← kubectl ["logs", pod, "-n", ns, "-c", "flared", "--previous", "--tail=400"] with
+    | .ok o => pure o
+    | .error _ => pure ""
+  if !(containsSubstr prev "the operator did not confirm serving off") then
+    return .error s!"the preStop of {pod} did not report the missing confirmation (it must not report success)"
+  if containsSubstr prev "serving label taken off by the operator" then
+    return .error s!"the preStop of {pod} reported a confirmed label removal"
+  -- readiness failed and the drain ran as usual
+  if !(containsSubstr prev "flare preStop: proxy and every forward delivered") && !(containsSubstr prev "forward drain NOT") then
+    return .error s!"the preStop of {pod} did not run its drain after the missing confirmation"
+  return .ok s!"label patch failing: the operator did not answer OK for {pod}, its preStop reported it, failed readiness and drained"
 
 /-- The wall-clock spans (µs since the epoch) of the master-absent windows in
     the operator's log (read with timestamps); a window that never closed
@@ -412,7 +465,9 @@ def suiteFor (tmpfs : Bool) : TestSuite :=
        { name := "G7: a stop announcement for a pod that is not stopping is refused: label and traffic kept",
          run := gateTest (t "g7-not-stopping") "serving off for a Ready, not Terminating replica" false notStoppingAct },
        { name := "G8: the old incarnation's announcement after a same-name re-creation does not take the new incarnation's label",
-         run := gateTest (t "g8-recreated") "replica deleted and re-created, then the old UID's serving off" false raceAct }] }
+         run := gateTest (t "g8-recreated") "replica deleted and re-created, then the old UID's serving off" false raceAct },
+       { name := "G9: the label removal cannot be confirmed (the operator's patch fails): no OK, the preStop reports it, readiness fails and the drain runs; no client error, no request over the bound",
+         run := gateTest (t "g9-label-fail") "flared stopped by the kubelet in the replica's pod while the operator's label patch fails" false labelFailAct }] }
 
 def suites : List TestSuite := [suiteFor false, suiteFor true]
 

@@ -49,6 +49,7 @@ import FlareOperatorTests.UnitTestsFailover
 import FlareOperatorTests.UnitTestsNodeMove
 import FlareOperatorTests.UnitTestsNodeMoveVolume
 import FlareOperatorTests.UnitTestsMoveReadiness
+import FlareOperatorTests.UnitTestsServingGate
 import FlareOperatorTests.UnitTestsFence
 import FlareOperatorTests.UnitTestsPass
 
@@ -3886,6 +3887,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsNodeMoveVolume.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsMoveReadiness.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsServingGate.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsFence.results do
     check ctx name ok

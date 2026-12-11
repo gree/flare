@@ -33,6 +33,7 @@ import FlareOperator.StateMachine.HistoryContinuation
 import FlareOperator.StateMachine.Rolling
 import FlareOperator.StateMachine.NodeGuard
 import FlareOperator.StateMachine.NodeMove
+import FlareOperator.StateMachine.ServingGate
 import FlareOperator.K8s.Admission
 import FlareOperator.Server.WebhookServer
 import FlareOperator.StateMachine.SyncEvidence
@@ -169,8 +170,9 @@ private def runRolling (crName ns : String) (stateRef : IO.Ref FlareClusterState
       IO.eprintln s!"[flare-operator] ROLLING: the lease could not be confirmed; {c.name} is not deleted this pass"
       passLeaseLostRef.set true
       return
-    match ← Bridge.deletePodWithUidPrecondition c.name ns c.uid with
-    | .ok () => IO.eprintln s!"[flare-operator] ROLLING: deleted {c.name} (uid {c.uid}, revision {c.revision} -> {rev})"
+    -- the pod leaves the clients' Service first (serving label off)
+    match ← Bridge.deletePodServingOff c.name ns c.uid with
+    | .ok () => IO.eprintln s!"[flare-operator] ROLLING: deleted {c.name} (uid {c.uid}, revision {c.revision} -> {rev}; serving label off first)"
     | .error e => IO.eprintln s!"[flare-operator] ROLLING: delete of {c.name} not confirmed ({e}); the next pass reads it again"
     rollingStablePassesRef.set 0
   | _ => pure ()
@@ -723,26 +725,46 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
       Bridge.emitEvent crName ns "FlarePlacementNotSpread"
         s!"copies or masters share a node: {r.message}. Nothing is changed by the operator; see RUNBOOK#placement-spread" true
 
-/-- The serving label of every pod that can serve and has none (a pod of the
-    chart's StatefulSet is created without it: the operator labels it once it
-    can serve; a pod a move owns is never touched here). -/
-private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareClusterState) : IO Unit := do
+/-- The serving label of every pod (StateMachine/ServingGate: decided there).
+    A pod of the chart's StatefulSet is created without it. It is put on once
+    the pod answers (Ready, plus one stats round trip of the operator's own)
+    and the operator holds the node Active, and taken off when the pod stops
+    answering, leaves Active or is terminating. A pod a move owns is never
+    touched here. `removeOnly`: only the removals (the start of a pass: a
+    container that restarted loses the label before the pass's slow steps). -/
+private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareClusterState)
+    (removeOnly : Bool := false) : IO Unit := do
   if !(← nodeReplacementEnabled) then return
   let led := (← nodeMoveLedgerCacheRef.get)
   let pods ← match ← Bridge.listFlaredPodsE crName ns with
     | .ok ps => pure ps
     | .error _ => return
   let st ← stateRef.get
-  let mut n := 0
+  let mut added := 0
   for p in pods do
-    if p.serving || p.terminating || !p.ready || p.uid.isEmpty || led.ownsLabel p.name then continue
-    let canServe := match st.lookupNode p.toNodeKey with
-      | some nd => nd.state == FlareState.Active
-      | none => false
-    if !canServe || n >= 4 then continue
-    match ← Bridge.setServingLabel p.name ns p.uid true with
-    | .ok _ => n := n + 1; IO.eprintln s!"[flare-operator] serving label added to {p.name}"
-    | .error _ => pure ()
+    let nd := st.lookupNode p.toNodeKey
+    let obs : ServingGate.Obs :=
+      { hasLabel := p.serving, terminating := p.terminating, ready := p.ready,
+        mapObserved := !st.nodeMap.isEmpty,
+        mapActive := nd.any (·.state == FlareState.Active),
+        owned := led.ownsLabel p.name, uidKnown := !p.uid.isEmpty }
+    let obs ← if !removeOnly && added < 4 && ServingGate.needsProbe obs then
+        -- a real request, not a TCP connect
+        match ← Bridge.queryPodStats p.name ns "stats" with
+        | .ok out => pure { obs with answers := (out.splitOn "STAT ").length > 1 }
+        | .error _ => pure obs
+      else pure obs
+    match ServingGate.decide obs with
+    | .keep => pure ()
+    | .remove =>
+      match ← Bridge.setServingLabel p.name ns p.uid false with
+      | .ok _ => IO.eprintln s!"[flare-operator] serving label removed from {p.name} (ready {p.ready}, terminating {p.terminating}, Active in the map {obs.mapActive})"
+      | .error e => IO.eprintln s!"[flare-operator] serving label of {p.name} not removed ({e}); the next pass retries"
+    | .add =>
+      if !removeOnly && added < 4 then
+        match ← Bridge.setServingLabel p.name ns p.uid true with
+        | .ok _ => added := added + 1; IO.eprintln s!"[flare-operator] serving label added to {p.name} (answers, Ready, Active in the map)"
+        | .error _ => pure ()
 
 /-- The allow of a released cordon move (plan C.6): only the CURRENT leader,
     with enough lease left for the write, writes `admitted` (CAS on the record
@@ -3519,6 +3541,9 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
 
   -- 2. Run the FSM driver
   let oldVersion := (← stateRef.get).nodeMapVersion
+  -- a pod that stopped answering (a flared restarted in its container) or is
+  -- terminating leaves the clients' Service now, before the slow steps below
+  runServingLabels crName ns stateRef (removeOnly := true)
 
   -- 2a'. LEDGER FAULT TOLERANCE (item 4). If the ledger could not be read,
   -- retry now and hold every repair action until it can; if the last save
@@ -4581,7 +4606,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
                 match StatsObservation.deleteGate verdictNow successorOk survivorFollowOk (uidStable && succStable) holdsLease, uidBefore with
                 | .ok (), some uid =>
                   IO.eprintln s!"[flare-operator] EMPTY-MASTER SELF-HEAL: revalidated (master still empty, successor {sKey} still an Active data-bearing slave, continuous replication {survivorVerdict.label}: {survivorVerdict.reason}, pod UID {uid} stable, lease held); gracefully deleting {mPod} — the drain path hands mastership to the slave and the pod reseeds as a slave"
-                  match ← Bridge.deletePodWithUidPrecondition mPod ns uid with
+                  match ← Bridge.deletePodServingOff mPod ns uid with
                   | .ok () =>
                     newStreaks := newStreaks.filter (·.1 != mKey)
                     -- pin the validated successor for the drain that follows
@@ -4676,6 +4701,10 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
               let reason := if dupDown then "for a duplicate master claim (it claimed a master the committed map gives to another node)"
                 else "as unreachable, or for a duplicate master claim that has since ended"
               IO.eprintln s!"[flare-operator] REACHABLE AGAIN: {key} was marked down {reason}; it answers again, so it is restarted now to re-register (not after the stuck-down wait)"
+            -- a pod that is Down answers nothing useful: the label comes off
+            -- first, and a label that cannot be taken off does not hold the restart
+            if let some uid ← Bridge.podUid podName ns then
+              discard <| Bridge.setServingLabel podName ns uid false
             match ← Bridge.deletePodGraceful podName ns with
             | .ok () =>
               downCyclesRef.set (newDown.filter (fun kv => kv.1 != key))
@@ -4960,6 +4989,14 @@ def main (args : List String) : IO Unit := do
     indexServerStarted.set true
     let _ ← IO.asTask (prio := .dedicated) do
       try
+        -- a flared that registers is starting: its pod leaves the clients'
+        -- Service at once (before flared listens), not at the next pass
+        registrationHookRef.set fun serverName => do
+          if !(← nodeReplacementEnabled) then return
+          let pod := extractPodName serverName
+          match ← Bridge.clearServingLabel pod ns with
+          | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared is registering)"
+          | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at registration ({e}); the next pass removes it"
         startServerFromRefs port stateRef crdRef
       catch e =>
         IO.eprintln s!"[flare-operator] TCP server error: {e}"

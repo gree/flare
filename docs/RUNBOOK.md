@@ -1829,6 +1829,82 @@ as `helm` mode's: switching from `helm` under ArgoCD with prune may delete
 the Secret cert-manager just wrote; cert-manager issues it again and the
 cainjector follows, with refusals until the sidecar reloads.
 
+## Client LoadBalancer and the serving label {#client-serving}
+
+Clients enter through `<cluster>-nodes-external`. Its selector includes
+`flare.gree.net/serving: "true"` (with `nodeReplacement.enabled`, the
+default). A client request must never reach a flared that cannot answer it:
+a flared that restarted in its pod listens (the K8s build listens right after it
+registered) while it still opens its storage, which takes minutes on a large
+copy, and answers nothing. A client sent there waits until its own timeout
+(about 82 s in the incident of 2026-12-11).
+
+### When a pod carries the label
+
+A new pod never starts with it (the StatefulSet does not set it); the
+operator owns it:
+
+| state of the pod | serving label |
+|---|---|
+| new pod, or flared (re)started in the pod: it registers with the operator | off (cleared by the operator when the registration arrives, before flared listens) |
+| flared still opens its storage, or not Ready (the readiness probe is a real `stats nodes` round trip) | off |
+| Ready, but the node is not Active in the operator's map (preparing, rebuilding, Down) | off |
+| Ready, Active in the map, and one stats round trip of the operator's own answered | **on** |
+| flared stops answering, the node leaves Active | off (the operator, at the start of its next pass) |
+| the operator deletes the pod (rolling, stuck-down restart, empty-master self-heal) | off first, then the delete (a label that cannot be taken off holds a rolling or self-heal delete for the next pass) |
+| the pod is Terminating (any delete, a drain) | off (the operator, next pass); the `preStop` then waits at least `cluster.servingOffWaitSeconds` (default 10) and for 3 s without a new client connection before it drains the forwards |
+| a cordon move owns the pod | left to the [move](#cordon-move) |
+
+The operator never takes a label off because its own map is not loaded yet
+(an operator restart); the pod list (Ready, Terminating) is evidence on its
+own. Internal traffic (replication, the operator's admin and topology
+connections, peers) is not touched by any of this: only the Service the
+clients use is.
+
+### What the chart cannot do: the load balancer's own health check
+
+The chart controls the Service selector and the pod's readiness. A client
+load balancer that forwards **to pod IPs directly** and decides health by a
+**TCP connect only** (the SYN-ACK comes from the kernel, whatever flared
+does) ignores both for a pod it still lists. That is the environment's to
+configure, outside the chart:
+
+* the load balancer's backends must follow the Service's endpoints (the
+  EndpointSlices of `<cluster>-nodes-external`: Ready **and** selected by the
+  serving label), not its own list; or
+* its health check must be a request flared answers (`stats` on the flare
+  port; a TCP connect is not enough), and a removed endpoint must stop
+  receiving **new** connections within a few seconds (connection draining on).
+
+Verify (any pod, any time; a rolling restart is the real test):
+
+```bash
+# 1. the label is on exactly the pods that answer
+kubectl get pods -l app=flare,cluster=<cluster> -L flare.gree.net/serving
+# 2. the Service lists only those (a pod without the label is absent)
+kubectl get endpointslices -l kubernetes.io/service-name=<cluster>-nodes-external \
+  -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\t"}{.conditions.ready}{"\n"}{end}'
+# 3. the load balancer's backends equal that list (its own console/CLI)
+# 4. during a restart of one pod, watch client latency from the load balancer's
+#    side: no request should wait more than 2 s, and none on the starting pod
+kubectl delete pod <cluster>-nodes-<n>   # then step 1-3 again every few seconds
+```
+
+A starting pod that the load balancer still lists after step 2 shows it:
+the pod's serving label is gone but its address is still a backend.
+
+### Not the primary mechanism: refused connections
+
+flared in the K8s build listens before it opens its storage. Refusing
+connections until the storage is open would turn the hang into an immediate
+error and would also refuse the operator's topology sends and the peers'
+replication connections for those minutes; it is deliberately **not** how
+clients are protected. The serving label (and the load balancer following
+it) is the mechanism. The window that remains in the pod itself is between
+the container's death and its registration with the operator (seconds):
+connections are refused there, not held; a load balancer that follows
+readiness (the Service endpoints) does not send in it.
+
 ## Cordon (`kubectl cordon` / `drain`) moves the pods off a node {#cordon-move}
 
 Design: `flare-ci-inputs/decisions/NODE-OPS-NOSTOP-IMPLEMENTATION-PLAN-2026-10-26.md`

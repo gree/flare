@@ -26,6 +26,8 @@
  *
  *	$Id$
  */
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <sys/stat.h>
@@ -441,6 +443,31 @@ int flared::startup(int argc, char **argv) {
 	default:
 		log_err("unknown storage type [%s]", ini_option_object().get_storage_type().c_str());
 		return -1;
+	}
+	// TEST SEAM (E2E only, never set in production): when
+	// FLARE_TEST_STORAGE_OPEN_DELAY_FILE names a file that exists, flared
+	// reads a number of milliseconds from it, removes it (so only this one
+	// start is slow) and waits that long before it opens the storage. In the
+	// K8s build the port is already listening by now, so this reproduces a
+	// flared that accepts connections and answers none while a large
+	// storage opens (a liveness-kill restart of a big copy).
+	{
+		const char* f = getenv("FLARE_TEST_STORAGE_OPEN_DELAY_FILE");
+		if (f != NULL && *f != '\0') {
+			FILE* fp = fopen(f, "r");
+			if (fp != NULL) {
+				long ms = 0;
+				if (fscanf(fp, "%ld", &ms) != 1) {
+					ms = 0;
+				}
+				fclose(fp);
+				unlink(f);
+				if (ms > 0) {
+					log_warning("TEST SEAM: opening the storage is delayed by %ld ms (FLARE_TEST_STORAGE_OPEN_DELAY_FILE)", ms);
+					usleep((useconds_t)ms * 1000);
+				}
+			}
+		}
 	}
 	if (this->_storage->open() < 0) {
 		return -1;

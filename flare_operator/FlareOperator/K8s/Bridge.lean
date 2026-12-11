@@ -1003,6 +1003,19 @@ def setServingLabel (pod ns uid : String) (on : Bool) : IO (Except String Unit) 
     | .error e => return .error e
     | .ok ts =>
       if !ts.trim.isEmpty then return .error s!"{pod} is terminating: the serving label is not put back"
+  if !on then
+    -- off is idempotent: a pod without the label is already off (a JSON
+    -- patch `remove` of a missing key is an error), and another pod under
+    -- the name is not touched
+    match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+        "jsonpath={.metadata.uid}|{.metadata.labels.flare\\.gree\\.net/serving}"] with
+    | .error e => return .error e
+    | .ok out =>
+      match out.trim.splitOn "|" with
+      | [u, l] =>
+        if u != uid then return .error s!"{pod} is another pod now (uid {u}, not {uid})"
+        if l.trim.isEmpty then return .ok ()
+      | _ => return .error s!"{pod}: its label could not be read"
   let key := "/metadata/labels/flare.gree.net~1serving"
   let ops : List Lean.Json :=
     [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/uid"), ("value", Lean.Json.str uid)],
@@ -1011,6 +1024,29 @@ def setServingLabel (pod ns uid : String) (on : Bool) : IO (Except String Unit) 
   match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=json", "-p", (Lean.Json.arr ops.toArray).compress] with
   | .ok _ => return .ok ()
   | .error e => return .error e
+
+/-- Take the serving label off the pod `pod`, whatever its incarnation (one
+    idempotent merge patch: a null label is removed, a missing one is a
+    no-op). For a flared process that is registering: whatever pod holds the
+    name now is about to answer nothing until it is Active again, and the
+    label is put back only by the operator's own check. -/
+def clearServingLabel (pod ns : String) : IO (Except String Unit) := do
+  match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=merge", "-p",
+      "{\"metadata\":{\"labels\":{\"flare.gree.net/serving\":null}}}"] with
+  | .ok _ => return .ok ()
+  | .error e => return .error e
+
+/-- Delete a pod (uid precondition) after taking it out of the clients'
+    Service: the serving label goes first, so no client is sent to a pod that
+    is about to stop answering. With `strict` a label that could not be taken
+    off stops the delete (the next pass retries); otherwise (a pod that does
+    not answer anyway) the delete goes on. -/
+def deletePodServingOff (pod ns uid : String) (strict : Bool := true) : IO (Except String Unit) := do
+  match ← setServingLabel pod ns uid false with
+  | .ok _ => pure ()
+  | .error e =>
+    if strict then return .error s!"the serving label of {pod} was not taken off ({e}); not deleted"
+  deletePodWithUidPrecondition pod ns uid
 
 /-- Names of the pods the EndpointSlices of Service `svc` list (ready or
     not: any listing means the Service can still send to them). -/

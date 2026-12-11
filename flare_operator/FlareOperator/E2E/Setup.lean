@@ -121,6 +121,10 @@ structure ClusterConfig where
       a replacement) needs to be observable. 0 = no hook (fast pod deletes, the
       default for most suites). Mirrors the chart's cluster.drainSeconds. -/
   drainSeconds : Nat := 0
+  /-- the chart's cluster.servingOffWaitSeconds: the least time after the
+      stop began before the preStop's quiet reading may end the wait (the
+      serving label comes off, the client LoadBalancer follows). 0 = none. -/
+  servingOffWaitSeconds : Nat := 0
   /-- terminationGracePeriodSeconds of the flared StatefulSet; 0 = the suite
       default (5, or the drain window + 75). A suite that must tell a prompt
       exit from a SIGKILL at the grace period sets it long. -/
@@ -468,7 +472,7 @@ def statefulSetYaml (cfg : ClusterConfig) : String :=
                   - /bin/bash
                   - -c
                   - |
-                    end=$(( $(date +%s) + {cfg.drainSeconds} ))
+                    t0=$(date +%s); end=$(( t0 + {cfg.drainSeconds} ))
                     rd() \{ \{ exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort} && printf 'stats\\r\\nquit\\r\\n' >&3 && timeout 5 tr -d '\\r' <&3; } 2>/dev/null; }
                     st() \{ printf '%s\\n' \"$1\" | sed -n \"s/^STAT $2 //p\"; }
                     out=$(rd); d0=$(st \"$out\" proxy_write_dropped); f0=$(st \"$out\" proxy_write_failed)
@@ -482,6 +486,7 @@ def statefulSetYaml (cfg : ClusterConfig) : String :=
                         else
                           echo \"flare preStop: proxy and nothing in flight, but forward drain NOT LOSSLESS (dropped $d0 -> $d, refused $f0 -> $f)\" > /proc/1/fd/1
                         fi
+                        while [ \"$(date +%s)\" -lt $(( t0 + {cfg.servingOffWaitSeconds} )) ] && [ \"$(date +%s)\" -lt \"$end\" ]; do sleep 0.2; done
                         c0=$(st \"$out\" total_connections); q=0
                         while [ \"$(date +%s)\" -lt \"$end\" ] && [ \"$q\" -lt 15 ]; do
                           sleep 0.2

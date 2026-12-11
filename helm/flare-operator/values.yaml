@@ -168,6 +168,13 @@ cluster:
   # so a planned switch is NOT lossless — the chart refuses 0 unless
   # allowAbruptStop: true is set as well.
   drainSeconds: 60
+  # The least time (seconds, within drainSeconds) the preStop waits after the
+  # stop began before a quiet reading ("no new client connection for 3 s")
+  # may end the wait: the operator takes the pod's serving label off within
+  # one pass of seeing it Terminating, and the client LoadBalancer must stop
+  # sending (a LoadBalancer that health-checks by TCP must follow the Service
+  # endpoints: docs/RUNBOOK.md "Client LoadBalancer and the serving label").
+  servingOffWaitSeconds: 10
   # allowAbruptStop: false
   persistence:
     # PVC-backed data dirs: REQUIRED for production. Survives pod loss and

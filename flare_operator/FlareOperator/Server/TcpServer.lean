@@ -58,6 +58,17 @@ initialize leftActiveRef : IO.Ref (List String) ← IO.mkRef []
     (41211110343). Once per process. -/
 initialize firstNodeAddDroppedRef : IO.Ref Bool ← IO.mkRef false
 
+/-- Run for every `node add` (a flared process that is starting; it registers
+    BEFORE it listens or opens its storage) with the registering server name,
+    concurrently with the registration. Main sets it to take the pod's serving
+    label off: the pod answers nothing until it is Active again. The reply
+    waits for it only briefly (`hookWaitMs`): flared gives up on a
+    registration it reads nothing for within 1 s. -/
+initialize registrationHookRef : IO.Ref (String → IO Unit) ← IO.mkRef (fun _ => pure ())
+
+/-- the longest a registration reply waits for `registrationHookRef` -/
+def hookWaitMs : Nat := 400
+
 /-- Encapsulates the shared mutable state for the TCP server.
     All fields are IO.Ref for thread-safe access from concurrent handlers.
     The CRD ref is read-only from the TCP server's perspective (updated
@@ -167,6 +178,11 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
         IO.eprintln s!"[TcpServer] node add read {(← IO.monoMsNow) - acceptedAtMs} ms after its connection was accepted"
       first := false
       let event := parseFlareCommand line
+      let hookTask ← match event with
+        | .NodeAdd n _ =>
+          let hook ← registrationHookRef.get
+          some <$> IO.asTask (prio := .dedicated) (try hook n catch _ => pure ())
+        | _ => pure none
       IO.eprintln s!"[DEBUG] Parsed to: {toString (repr event) |>.take 150}"
       -- Atomic read-modify-write: modifyGet uses Ref.take (destructive read)
       -- to prevent lost updates from concurrent handlers.
@@ -276,6 +292,13 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
         IO.eprintln "[flare-operator] TEST SEAM: the first node add was applied and its connection closed unanswered (FLARE_TEST_DROP_FIRST_NODE_ADD)"
         running := false
       else
+        -- the registering pod's serving label is off before flared (which
+        -- listens as soon as this reply is applied) can be sent a client
+        if let some t := hookTask then
+          let mut waited := 0
+          while waited < hookWaitMs && !(← IO.hasFinished t) do
+            IO.sleep 10
+            waited := waited + 10
         match response with
         | .CloseConnection =>
           running := false

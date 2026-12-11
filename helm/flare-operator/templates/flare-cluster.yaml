@@ -18,6 +18,13 @@
        from a release predating this key) falls back to 60. */}}
 {{- $drain := 60 }}
 {{- if hasKey $c "drainSeconds" }}{{- $drain = $c.drainSeconds }}{{- end }}
+{{- /* servingOffWaitSeconds: the least time the preStop gives the operator to
+       take this pod's serving label off (it does so within one pass of
+       seeing the pod Terminating) and the client LoadBalancer to stop
+       sending, before the "no new client connection" check can end the
+       wait. hasKey, like drainSeconds: 0 is a value. */}}
+{{- $servingOff := 10 }}
+{{- if hasKey $c "servingOffWaitSeconds" }}{{- $servingOff = $c.servingOffWaitSeconds }}{{- end }}
 {{- /* drainSeconds 0 = no preStop: a Terminating master is stopped before
        the ordered handover can move it, so a planned switch of it is NOT
        lossless. Allowed only with the explicit allowAbruptStop (review of
@@ -639,7 +646,7 @@ spec:
                   - /bin/bash
                   - -c
                   - |
-                    end=$(( $(date +%s) + {{ int $drain }} ))
+                    t0=$(date +%s); end=$(( t0 + {{ int $drain }} ))
                     rd() { { exec 3<>/dev/tcp/127.0.0.1/{{ $c.flarePort }} && printf 'stats\r\nquit\r\n' >&3 && timeout 5 tr -d '\r' <&3; } 2>/dev/null; }
                     st() { printf '%s\n' "$1" | sed -n "s/^STAT $2 //p"; }
                     out=$(rd); d0=$(st "$out" proxy_write_dropped); f0=$(st "$out" proxy_write_failed)
@@ -653,6 +660,14 @@ spec:
                         else
                           echo "flare preStop: proxy and nothing in flight, but forward drain NOT LOSSLESS (dropped $d0 -> $d, refused $f0 -> $f)" > /proc/1/fd/1
                         fi
+                        # the pod is out of client traffic first: the operator
+                        # takes its serving label off (the client Service
+                        # selects it) on seeing the pod Terminating, so for at
+                        # least servingOffWaitSeconds after the stop began no
+                        # quiet reading ends the wait (a LoadBalancer that
+                        # forwards to pod IPs keeps sending until its backend
+                        # list follows the Service)
+                        while [ "$(date +%s)" -lt $(( t0 + {{ int $servingOff }} )) ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.2; done
                         # then until no new client connection has arrived for
                         # 3 s: the operator moved the partition Service to the
                         # new master and kube-proxy applied it, so no client
@@ -755,8 +770,14 @@ spec:
     app: flare
     cluster: {{ $c.name }}
     {{- if .Values.nodeReplacement.enabled }}
-    # the operator puts this label on a pod that can serve and takes it off
-    # before a cordon move empties the pod (nodeReplacement)
+    # The operator puts this label on a pod only once flared answers a real
+    # request (Ready + the operator's own stats round trip) and the node is
+    # Active in its map, and takes it off when that stops holding (a flared
+    # restarted in its container), before it deletes the pod itself
+    # (rolling, cordon move) and when the pod is Terminating. A new pod never
+    # starts with it. A client LoadBalancer that health-checks by TCP only
+    # (a kernel answers the SYN while flared still opens its storage) must be
+    # set to follow this Service's endpoints: docs/RUNBOOK.md.
     flare.gree.net/serving: "true"
     {{- end }}
   ports:

@@ -8,7 +8,221 @@ Issue `flare-handover-window`（S4）。基準: ブランチ `fix/handover-windo
 
 ---
 
-## 0. 結論
+## 改訂 1（reviewer の意見 1〜7 への対応。本節が §0〜§9 に優先する）
+
+> 状態: 設計のみ。コードは変えない。S4-1（flared 変更なし）を最初の段に据える点は変えない（意見 7）。
+> S4-2・S4-3 は本改訂の後に再相談する。各項の末尾に、直した節と残る論点を書く。
+> 以下の R1〜R7 は、該当する旧節（§3〜§9）の記述を置き換える。旧節の該当箇所には「改訂 Rn」の印を付けた。
+
+### R1. SAF-09 と durable intent（意見 1。§4.3・§4.4・§5・§9 Q1 を置き換え）
+
+**version の予約だけでは足りない**（指摘のとおり）。「map は永続化されてから送る」を守るため、
+窓の前に **durable intent** を 1 つ、**1 回の書き込み（1 つのオブジェクトの CAS）で**書く。
+
+| intent の中身（すべて同じ書き込み） | 内容 |
+|---|---|
+| `hid`、`partition`、`binding` | successor・旧 master・各 replica の (pod_uid, boot_id, incarnation, copy_id)（R5） |
+| version 範囲 | V1、V2、V1'（rollback 用）を**この順の連番**で予約（V1 < V2 < V1'）。予約は「永続化済みのどの version より大きい」規則に含める |
+| **V2 の完全な payload** | 窓の中で送る node-map の**バイト列そのもの**（不変）。同じオブジェクトに V1・V1' の payload も入れる |
+| `digest` | 3 つの payload それぞれの sha256 と全体の digest |
+| `leaderGen` | この intent を書いた leader の世代（fencing token、下記） |
+| 期限・`openTtl` | |
+
+- **窓の中で送るものは、この payload と byte 一致のものだけ。** operator は送信の直前に digest を再計算して
+  intent と比べる（不一致なら送らず rollback）。窓の中で map を組み立て直さない。
+- V2 の payload が L に依存しないことが前提（V2 の内容は「successor が master、replica が slave」の配置だけ。
+  S・L・E'・master_id' は flared の記録に入り、map には入らない）。**要確認**: V2 に L 依存の欄が無いことを
+  map 生成のコードで確かめる（S4-3 の着手条件。依存があればその欄は窓の後の map で更新する）。
+- これで SAF-09 は文字どおり守られる。窓で送る map は**送る前に永続化済み**（intent の中）。窓の後にするのは
+  「その payload を `node-map` ConfigMap に反映する」ことだけで、新しい内容は作らない。leader が死んでも
+  新しい leader が intent を読み、同じ payload を再送する（node は version と digest が同じ map を無視するので冪等）。
+- 窓の中に ConfigMap 反映が無い間に pod が再起動したら: ConfigMap の V1 を読んで起動し、node-sync で V2 を受ける。
+  V2 が届くまでは master 待ち（待ちでありエラーではない、R6）。取り残しは、窓の後の ConfigMap 反映と
+  新しい leader の再送で閉じる。
+
+**「pre-window の lease 世代確認 + ローカル期限」が stale leader を fence するという主張は、取り下げる。**
+確認と送信は原子的でない。確認の後に operator が停止（SIGSTOP、VM の停止、長い GC・スワップ）すれば、
+ローカルのモノトニック時計では期限内でも、実際の lease は失効して別の leader が動いている。時計の進みの差もある。
+operator 側の確認は「早く中止する」ためだけに残し、安全性の根拠にはしない。根拠は次の 2 つ（flared 側）:
+
+1. **fencing token。** 窓の RPC（`open`・`fence_report`・`seal`・`discard`、V1/V2/V1' の map の配布）はすべて
+   `leaderGen` と intent の digest を運ぶ。flared は partition ごとに見た最大の `leaderGen` を、open 記録と
+   同じ書き込みで永続化し、それより小さい要求を拒否する。新しい leader が最初の操作（discard か再送）で自分の
+   `leaderGen` を刻むと、その後の stale leader の送信はすべて拒否される。map の適用側も `leaderGen` を比べる
+   （要実装。S4-2 の flared 変更に含める）。
+2. **進む（V2）と戻る（V1'）の分岐を successor の flared の 1 点にする。** rollback は、successor へ `discard` を送り、
+   それが成功（= まだ commit していない。以後 seal/commit を拒否する）してから、初めて V1' を旧 master へ送る。
+   commit 済みなら `discard` は `committed` を返し、戻れず進む。`discard` の後に stale leader が V2 を送っても、
+   successor は **hid の記録が無い／discard 済みの V2 では master にならず、適用を拒否する**
+   （V2 は hid と digest を運び、successor は自分の sealed 記録と一致するものだけを受ける。要実装）。
+   これで「V1' と V2 が同時に存在しない」は、leader が 1 人という前提ではなく successor の原子的な状態で保たれる。
+
+試験: fence の後に leader A を停止 → leader B が引き継いで rollback（discard → V1'）→ A が再開して V2 を送る。
+A の送信が successor と全 pod に拒否され、旧 master が master に戻っていること。逆（B が前へ進み、A が再開して
+V1' を送る）も、V1' が `leaderGen` で拒否され、successor が master のままであること。
+
+残る論点: (i) `leaderGen` に lease の世代を使えるか（使えなければ intent の CAS で採番）。(ii) 古い operator が送る
+token 無しの map の移行期間の扱い。(iii) V2 の payload が L に依存しないことの確認。
+
+### R2. open の間も follower は止めない（意見 2。§3.1〜§3.3・§7 を置き換え）
+
+指摘のとおり、open で follower が止まれば、successor/replica の WAL は fence の前から遅れ、L との差が窓に
+持ち込まれる。**コードの現状**（本改訂で確認）:
+
+- 今の pending は動いている follower を**止めない**。`history_replica_pending()` は、動いている follower の判定の**後**で、
+  follower を**新しく起動する**経路だけを塞ぐ（`cluster.cc:2852`）。動いている follower は、期待される source が
+  変わらない限り止まらない。V1（master/down の placeholder）も、すでに追っている follower を残す
+  （`cluster.cc:2808〜2822`、L まで届かせるため）。
+- 初版 §3.2 の「open でも止める」は、**pending があれば起動しない**ことを指していた。open 中に follower が落ちる
+  （接続切れ、再起動、`needs_rebuild`）と、再開できずに差が広がる。これが問題の本質。
+
+**設計（改）**:
+
+1. **open は follower を止めない。** 起動の禁止を、「新 master（open が記録した旧 master 以外）を source とする起動」だけに
+   絞る。旧 master（from_epoch の history）を source とする再接続は、open の間も許す。新 master を source とする起動は
+   今と同じく commit まで禁止（古い位置で新 master に問い合わせて履歴が混ざるのを防ぐ、という既存の理由は変わらない）。
+2. **follower が止まるのは seal のときだけ。** `seal` は排他ロックの中で cursor == L を確認し、follower を停止して
+   cursor を固定し、S の記録と同じ WriteBatch で永続化する。seal の時点で follower が止まっていれば
+   （落ちている・`needs_rebuild`）、seal は `follower_not_following` を返す。
+3. **fence の前に遅れを確認する。** 窓の前の最後の再検証で、successor と各 replica の follow 状態が `following` で、
+   遅れ（`latestSeq - cursor`、時間に直して `lagMs`）が閾値（既定 20 ms 相当、設定可）以下であることを要求する。
+   満たさない replica は継続から外す。successor が満たさなければ **fence に進まず待つ**（上限を超えたら handover を延期）。
+   窓の長さを決める最大の変数は fence の時点の successor の遅れなので、窓の前に抑える。
+4. **follower の idle 周期（新しい発見）。** follower は追いついたとき `_wal_follow_poll_interval_usec`
+   （既定 200 ms）だけ眠る（`handler_wal_follower.cc:197`）。fence 直後の最後の数件は、最悪 200 ms 後にしか取られない。
+   これは窓が 100 ms 級にならない第二の原因。対策（組み合わせてよい）:
+   (a) `seal` が follower を条件変数で起こし、今すぐ pull させて cursor == L まで待つ（flared の小変更、S4-2）。
+   (b) `fence_report` の応答の直後に operator が `await <hid> L`（読み取りのみ）を successor と replica へ並列に送り、
+   同じく起こす。
+   (c) open が立っている間だけ周期を 5〜10 ms に下げる（通常の周期は変えない）。S4-1 では、ini の周期の設定で
+   代用できるかを先に確かめる。
+5. 試験: open の後に successor の follower の接続を断ち（`FLARE_TEST_FOLLOW_PAUSE_FILE` 系の seam）、旧 master を source に
+   再接続して遅れが閉じること。V2 の前に新 master を source とする起動が起きないこと。seal の途中で落ちても
+   cursor と S が食い違わないこと。
+
+残る論点: 起こす実装の選択（a/b/c）、遅れの閾値の既定。
+
+### R3. seal が `tail_behind` のとき（意見 3。§9 Q8 を置き換え）
+
+「継続なしで昇格」は**取り下げる**。successor が L に届かないまま昇格すると、旧 master で ACK 済みの書き込みを
+持たない master が生まれる（ACK の損失）。**新しい規則**:
+
+| 状況 | 処置 |
+|---|---|
+| successor の seal が `tail_behind` | follower を起こして `wait_ms`（既定 200 ms）で 1 回、続けて窓の予算（合計 1 s を目安）の中で再試行する。届かなければ **rollback**: successor へ `discard` → 成功したら V1' を旧 master へ（R1）。**旧 master が生きていれば必ずこれ**。窓は rollback の分だけ延びる（クライアントは待つだけでエラーにならない、R6） |
+| replica の seal が `tail_behind` | その replica を継続から外す（`discard`。full rebuild になる）。ACK 済みのデータは successor にあるので失われない。sealed の replica が 0 台になる場合は R4 の gate に従う |
+| 旧 master が失われた（fence の後に落ちた・到達できない）、かつ seal の前 | **handover の中では昇格しない。** handover を `needsOperator` で止め、旧 master の復帰を待つ（V1 は永続化済みで、旧 master は再起動後も master にならない）。判断は既存の failover の経路に委ね、その経路は今のとおり **NOT LOSS-FREE failover として alert を上げる**（ACK の損失が起きうる唯一の経路）。handover が自分で継続なしの昇格を選ぶ経路は作らない |
+| 旧 master が失われたが seal 済み（successor が L まで持つ） | 進める（ACK の損失は無い） |
+
+「旧 master が生きている」の判定は、旧 master の `fence_report` の応答、または stats が読めたことに限る。
+**読めない = 失われた、と断定しない**（分断かもしれない）。handover は止まり、down の判定は既存の failover の
+経路（別の閾値）が行う。handover は down 判定を代行しない。
+残る論点: 旧 master 不達のまま待ち続ける最長時間。クライアントの待ちは `master_wait_ms`（既定 20 s）を超えるとエラーになるので、
+超える前に failover の判断を出す運用の閾値（alert）を決める必要がある。
+
+### R4. successor 先の V2 の保証範囲と試験（意見 4。§4.2 の順序・§9 Q3 を置き換え）
+
+**WAL_PIN だけでは「successor を失っても ACK 済みの書き込みが残る」ことは示されない**（指摘のとおり）。
+WAL_PIN は successor が S 以降の WAL を保持して replica が追いつけるようにするだけで、successor を失えば
+その WAL ごと無くなる。保証の範囲を次のとおり明示する。
+
+| 区分 | 保証 |
+|---|---|
+| fence より前に ACK された書き込み（≤ L） | sealed の replica が 1 台以上あれば、V2 の後に successor を失っても**残る**（replica の cursor == L が seal の時点で永続化済み）。**sealed の replica が 0 台なら、successor を失うと失われうる。** したがって昇格の gate に「partition に replica が設定されているなら、sealed の replica が 1 台以上」を加える（満たさなければ rollback。replica を直してから再試行）。元々 replica が 0 台の partition は対象外 |
+| V2 の後に ACK された書き込み（> L） | 通常の非同期レプリケーションの保証と同じ（replica に届く前に master を失えば失われうる）。順序（successor 先・replica 先）によらないが、successor 先は「successor が書き込みを受け始めた時点で、replica がまだ新 master の follower を始めていない」区間が長い。その区間に successor を失うと、replica 先より失う量が増えうる |
+
+**試験（§6.2 の 2 に追加）**: 「V2 の後、replica が追いつく前に successor を失う」を決定的に作る。replica の follower の
+起動と commit を遅らせる seam（`FLARE_TEST_FOLLOW_PAUSE_FILE`、`FLARE_TEST_HISTORY_COMMIT_DELAY_FILE`）で
+replica を L に留め、V2 の後に successor へ書き込んで ACK を得てから successor を落とす。検査:
+(a) ≤ L の ACK 済みの欠落が 0、(b) > L の ACK 済みは欠落してよいが、**NOT LOSS-FREE failover として alert が上がり、
+欠落件数が結果に出る**（黙って失われない）、(c) replica が残した sealed の pending（E'）と、その replica が新 master に
+昇格するときの epoch が衝突しない（**要確認**: 昇格の epoch の採番が sealed の `to_epoch` E' を超えること）、
+(d) 履歴が二重にならない。successor 先・replica 先の両方向を試し、successor 先を既定にするかはこの結果で決める。
+残る論点: sealed の replica が 0 台のときの既定（rollback）を設定で緩めるか。
+
+### R5. POD_UID を stats に出す（意見 5。§4.2 の UID の項・§9 Q4 を置き換え）
+
+- operator が pod template に downward API の環境変数 `POD_UID`（`metadata.uid`）を足し、flared が起動時に読んで
+  stats に `pod_uid` として出す。pod template の変更なので、展開は rolling update を伴う
+  （既存の pod は `pod_uid` を出さない）。
+- binding は **(pod_uid, boot_id, incarnation, copy_id) の 4 つ組**で扱う。窓の前に API から読んだ UID と flared が
+  名乗る `pod_uid` の一致を確かめ、窓の中の再検証は 4 つ組が事前の記録と**完全一致**であることを見る（API 読み取り無し）。
+  `open`・`seal` は、引数の `pod_uid` が自分の `POD_UID` と一致しなければ拒否する（IP の再利用で別の pod に届いた
+  open/seal を flared が最後に止める）。
+- `pod_uid` を出さない pod が 1 つでもあれば、窓の中の API 無しの経路は使わず、S4-1 の経路（窓の前に UID を API で読む）に
+  落ちる（互換）。
+- 試験: pod を削除して同名・同 IP で作り直した直後の open/seal が `pod_uid` 不一致で拒否されること。stats の
+  `pod_uid` が API の UID と一致すること。
+残る論点: 全 pod が出すようになってから S4-3 を有効にするゲートと、rolling update の順序。
+
+### R6. V1 の配布中に古い pod 経由で来る書き込み（意見 6。§9 Q5 を置き換え）
+
+**実際の経路で確認した（`src/lib/cluster.cc`）。待ちであり、クライアントのエラーにならない。**
+
+1. 古い map（master = 旧 master）の pod が書き込みを受けると、旧 master へ転送する（proxy リスト付き）。
+2. 旧 master が V1 を適用済みなら、V1 は master/down の placeholder（partition の master key が空）。転送された書き込みは
+   `local_proxy_request` だが、`_is_partition_master_sender`（`cluster.cc:3166`）は「送り元が自分の map で master」でなければ偽
+   （送り元は slave）なので、replica としての適用の枝（`cluster.cc:2308〜2315`）に入らない。次の
+   `p.master.node_key.empty()` の枝（`cluster.cc:2333〜2343`）で `write_section_leave()` して
+   **`wait_map_change` で map の世代が変わるまで条件変数で待つ**。`master_wait_ms`（既定 20000 ms、
+   `ini_option.h` の `default_master_wait_msec`）を超えて初めて `proxy_request_error_partition` を返す。
+3. 待った書き込みは、V2 が旧 master に届いて master が successor になると、ループ先頭へ戻って successor へ転送される
+   （転送が送られなかった場合の再ルーティング `reroute`、最大 5 回、がある。過去の障害の対処）。
+4. 旧 master が V1 を適用する**前**に着いた転送はそのまま適用される（≤ L に含まれる。`fence_report` が
+   `in_flight == 0` を待つ理由）。V1 の後に着いたものは上のとおり待つ。
+5. 古い pod が自分も V1 を受けた後は、自分の map の master が空なので自分の側で待つ（書き込みは `cluster.cc:2321〜2343`、
+   読み取りは `_read_wait_for_master`、`cluster.cc:1435`）。転送側の同期待ち（`q->sync()`）は `net_read_timeout`
+   （既定 10 分）の範囲なので、20 s の待ちでは途中で切れない。
+
+制約: **窓は `master_wait_ms` より十分小さく保つ**（超えるとエラーになる）。rollback や旧 master 不達で窓が延びる
+場合（R3）にも当てはまるので、その間に alert を上げる。
+
+**E2E に足す（S4-1 から）**: V1 の配布を 1 台の pod だけ遅らせる seam（node-sync の送信の遅延。既存の
+`FLARE_TEST_DROP_FIRST_NODE_ADD` と同系統）で、遅らせた pod の LB 経路から高速書き込みを流し、
+(a) クライアントのエラー 0、(b) その pod 経由の応答時間が「窓 + 遅延」で `master_wait_ms` 未満、
+(c) 待った書き込みの ACK 済みが successor にあり、旧 master が V1 の後に適用していない、
+(d) 待ちの失敗（`master_wait_end(false)`）の件数が 0。読み取りの待ち（`source_gated`・`follow_guard`）の E2E が
+既にあるかは未確認なので、確認して足す。
+
+### R-est. 改訂後の窓の見積り
+
+| 変更 | 影響 |
+|---|---|
+| R2: follower を止めない + 遅れの確認 | tail の待ち = fence 時点の遅れ（閾値 20 ms 以下）+ follower を起こして 1 回の pull（kind 2〜10 ms、本番相当 5〜20 ms）。**起こさないと idle 周期（200 ms）が最悪そのまま足される** |
+| R1: intent が payload を持つ | 窓の中の API 書き込みは 0 のまま。窓の前の書き込みは 1 回の CAS（窓の外） |
+| R3: tail_behind は rollback | 正常時は変わらない。`tail_behind` の handover は失敗として記録され、窓は rollback の分（数十 ms〜数秒）延びる。**p100 は成功した handover と rollback した handover を分けて報告する** |
+| R4: sealed の replica ≥ 1 | seal は replica へ並列（変わらない）。0 台のときは rollback |
+| R5: UID を stats から | 窓の中の API 読み取り無し（変わらない） |
+
+**新しい見積り（§7.1 を置き換え）**: 案 B（窓内の API 書き込み 0）で follower を起こす前提 —
+kind **15〜55 ms**、本番相当 **30〜100 ms**（初版より +5〜15 ms）。follower を起こさず周期の設定だけを詰める場合は、
+周期 10 ms で +最大 10 ms 程度。周期 200 ms のままなら +最悪 200 ms で、100 ms 級に届かない。
+案 A（窓内に ConfigMap の CAS 1 回）は変わらず、+0.2〜0.5 s。R1 により、SAF-09 を文字どおり満たす案 B が成り立つので、
+SAF-09 を理由に案 A へ戻る必要は無くなった（reviewer が R1 を受け入れた場合）。これらは推定で、kind の実測
+（05c51ca5 の E2E）で置き換える。
+
+### R7. 段の計画（意見 7。§8 を補う）
+
+S4-1（flared 変更なし）が最初の段であることは変えない。S4-1 に入れるのは: R6 の E2E、R2-3 の fence 前の遅れの確認
+（operator のみ。stats の `follow`・`latestSeq` の差）、R2-4(c) の周期の設定で代用できるかの確認。
+S4-2 の flared 変更に加わるのは: seal での follower の停止と起こし（R2）、`leaderGen` と V2 の hid/digest の検査（R1）、
+`pod_uid`（R5）、旧 master を source とする再接続の許可（R2）。S4-2・S4-3 は本改訂の後に再相談する。
+
+### 改訂の対応表
+
+| 意見 | 変更した節 | 残る論点 |
+|---|---|---|
+| 1 | R1（§4.3・§4.4・§5・§9 Q1 を置換） | `leaderGen` の採番元、token 無しの map の移行、V2 が L 非依存であることの確認 |
+| 2 | R2（§3.1〜§3.3・§7 を修正） | 起こす実装の選択、遅れの閾値 |
+| 3 | R3（§9 Q8 を置換、§3.2 の seal の行を修正） | 旧 master 不達の最長待ちと alert の閾値 |
+| 4 | R4（§4.2 の順序・§9 Q3 を置換、§6.2 に試験を追加） | sealed の replica 0 台の既定、昇格 epoch の採番の確認 |
+| 5 | R5（§4.2 の UID 項・§9 Q4 を置換） | UID 導入の rolling update の順序 |
+| 6 | R6（§9 Q5 を置換、E2E を S4-1 に追加） | 読み取り経路の既存 E2E の有無 |
+| 7 | R7（§8 は変更なし） | S4-2/S4-3 は再相談 |
+
+---
+
+## 0. 結論（初版。上の改訂 1 が優先）
 
 1. **100 ms 級は、条件付きで届く。** 窓の中を「fence → 旧 master の最終 L を 1 回読む → tail drain →
    successor/replica を seal → V2 を successor へ、次に全 pod へ」に畳み、窓内の k8s API 書き込みを
@@ -118,9 +332,9 @@ successor、deadline 内、incarnation 一致、`history_commit` の排他ロッ
 
 | 操作 | 送り先 | 時刻 | 内容 |
 |---|---|---|---|
-| `open <hid> <part> <successor> <E> <E'?> <deadline> <left_master_id> <left_incarnation> <V2>` | successor（`promote_open`、E' を mint して返す）と各 replica（E' を引数で渡す） | fence の前 | open 記録を永続化。検査は今の prepare と同じ（epoch == E、incarnation、他の pending が無い、generations が壊れていない）。S・L は持たない。replica の follower は今と同じく pending があれば開始しない（`cluster.cc:2852`、`history_replica_pending`）。**open でも止める**（pending の存在で判断しているため変更なし） |
+| `open <hid> <part> <successor> <E> <E'?> <deadline> <left_master_id> <left_incarnation> <V2>` | successor（`promote_open`、E' を mint して返す）と各 replica（E' を引数で渡す） | fence の前 | open 記録を永続化。検査は今の prepare と同じ（epoch == E、incarnation、他の pending が無い、generations が壊れていない）。S・L は持たない。replica の follower は今と同じく pending があれば開始しない（`cluster.cc:2852`、`history_replica_pending`）。**【改訂 R2】open は動いている follower を止めない（旧 master を source とする再接続は許す）。止めるのは seal だけ** |
 | `fence_report <hid> <part> <V1> <wait_ms>` | 旧 master | fence の直後 | **原子的に**: V1 が適用済みで、この partition の master でなくなっており、書き込み区間に入っている要求が無いことを確認 → proxy 転送の `in_flight`・`held`・再送中が全宛先で 0 になるまで、最大 `wait_ms` サーバ側で待つ → L（最新 sequence）、epoch、master_id、incarnation、boot、宛先ごとの `proxy_write_dropped`/`failed`、`drained` を返す。待ちはサーバ側の条件変数で、operator の 100 ms ポーリングを置き換える。V1 が未適用なら `not_fenced` を返す（operator は再試行） |
-| `seal <hid> <L> <left_master_id> <left_incarnation> <wait_ms> [<S> <master_id'>]` | successor（S なし）と各 replica（S あり） | tail drain | 排他ロックの中で、cursor == L になるまで最大 `wait_ms` 待つ（cursor は受信側のロックを持たずに待つ）。届いたら、epoch と master_id が旧 master のものと同じこと、follow が `following`/`idle` で needs_rebuild でないこと、incarnation が open と同じこと、deadline 内を**同じ排他ロックの中で**確かめ、successor は S = `GetLatestSequenceNumber()` と master_id'（`cursor > seq` の分岐を含む）を決め、replica は引数の S・master_id' を記録して、open → sealed を **1 回の WriteBatch（sync）** で永続化する。届かなければ `refused:tail_behind`（open のまま。operator が中止する） |
+| `seal <hid> <L> <left_master_id> <left_incarnation> <wait_ms> [<S> <master_id'>]` | successor（S なし）と各 replica（S あり） | tail drain | 排他ロックの中で、cursor == L になるまで最大 `wait_ms` 待つ（cursor は受信側のロックを持たずに待つ）。届いたら、epoch と master_id が旧 master のものと同じこと、follow が `following`/`idle` で needs_rebuild でないこと、incarnation が open と同じこと、deadline 内を**同じ排他ロックの中で**確かめ、successor は S = `GetLatestSequenceNumber()` と master_id'（`cursor > seq` の分岐を含む）を決め、replica は引数の S・master_id' を記録して、open → sealed を **1 回の WriteBatch（sync）** で永続化する。届かなければ `refused:tail_behind`（open のまま。**【改訂 R3】継続なしの昇格にせず rollback する**） |
 | `arm <hid> <V2>` | 既存。`seal` の引数に V2 を足して 1 往復にまとめる（V2 は予約済み、§4.3） | | 既存の arm（置換可能）と同じ意味 |
 | `discard <hid>` | 既存 | | open・sealed のどちらも捨てる |
 
@@ -218,7 +432,7 @@ t6   V2 を全 pod へ（並列）。successor の応答（V2 適用済み、epo
 - 窓の後（クライアントの待ちが解けた後）: replica への V2 の確認、`WAL_PIN` の release の判断、
   status と history intent の確定、node-map ConfigMap の永続化（案 B）、pod UID の監査。
 
-### 4.3 version の予約（案 B の前提）
+### 4.3 version の予約（案 B の前提。【改訂 R1】予約だけでなく payload ごとの durable intent に置換）
 
 SAF-09 は「新しい leader の世代が、永続化されたどの version よりも大きい」「map は、その version が
 永続化されてから送る」。窓内に ConfigMap の書き込みを置かないために、窓の前の `fencePlanned` の
@@ -416,20 +630,20 @@ successor へ同期転送する案（S4 の論点 D、L1/L3 の前提を崩す�
 
 ## 9. 未解決の論点（reviewer への質問）
 
-1. **（最重要）SAF-09 の緩み。** 「map は version が永続化された後にだけ送る」を、
+1. **【改訂 R1 で置換】（最重要）SAF-09 の緩み。** 「map は version が永続化された後にだけ送る」を、
    「version の**予約**（上限）が永続化されていれば、内容（successor が master の map）は窓の後に永続化してよい」
    と読み替えてよいか。否なら案 A（窓内に CAS 1 回）で、100 ms 級は kind のみ、本番相当は 0.3〜0.6 s が最良の上限。
 2. **history intent の `pending`。** 確定前の intent を読み手が「successor が E' を名乗ればそちらが真」と読む規則は、
    failover・昇格 gate・node guard の安全性の議論（`design-authoritative-history.md` の「遷移はこれだけ」）を
    変える。変更した遷移表を別途レビューに出す。`pending` の期間（窓の前〜後）に、別の経路が履歴を動かさないことを
    lease の保持で縛るが十分か。
-3. **successor を先に V2 とする順序。** replica が V2 を受けるまで successor が書き込みを受け、WAL_PIN で
+3. **【改訂 R4 で保証範囲を明示】successor を先に V2 とする順序。** replica が V2 を受けるまで successor が書き込みを受け、WAL_PIN で
    保護される。replica の取りこぼしは deadline で full rebuild に落ちる（継続しないだけ）。この順序の変更を許すか
    （今は replica が先に commit）。
-4. **pod UID を flared に持たせるか。** downward API の POD_UID を stats に出せば、窓内の binding を
+4. **【改訂 R5 で持たせる設計に変更】pod UID を flared に持たせるか。** downward API の POD_UID を stats に出せば、窓内の binding を
    API 無しで UID まで比べられる。持たせない場合、窓内の同一性は boot id・incarnation・copy id で見て、UID は
    窓の後の監査にする（同名・同 IP の別 pod は boot id が違うので検出されるという論証でよいか）。
-5. **V1 を全 pod へ配る必要。** 旧 master が V1 を適用すれば書き込みは止まるが、他の pod は V1 を受けるまで
+5. **【改訂 R6 で確認済み: 待ちでありエラーにならない】V1 を全 pod へ配る必要。** 旧 master が V1 を適用すれば書き込みは止まるが、他の pod は V1 を受けるまで
    旧 master へ転送する。転送された旧 master は master でないので拒否する（クライアントはエラーでなく、
    待ちになるか？）。V1 を並列に配って待たない設計だが、「旧 master への転送の拒否が、クライアントへのエラーに
    ならない」ことを flared のコードで確かめるべき（本書では未確認）。
@@ -439,9 +653,9 @@ successor へ同期転送する案（S4 の論点 D、L1/L3 の前提を崩す�
 7. **高書き込み下の転送の遅れ。** 窓の下限を決める (a) の実測値（kind と本番相当）がまだ無い。
    前の job の kind 計測の後に、書き込み負荷を変えて（毎秒の書き込み数）`fence_report` の drain の待ちを測る。
    これが 50 ms を超える負荷では 100 ms 級の約束は負荷に依存する、と明記する必要があるか。
-8. **flared の `seal` の待ち（`wait_ms`）の上限。** 既定 200 ms などで、超えたら継続なしの昇格に落ちるのか、
+8. **【改訂 R3 で置換: 継続なしの昇格は不可、旧 master が生きていれば rollback】flared の `seal` の待ち（`wait_ms`）の上限。** 既定 200 ms などで、超えたら継続なしの昇格に落ちるのか、
    handover 全体を中止するのか（今の `tailWaitMs` の扱いに合わせる案と、窓を最小にするため中止する案）。
-   本書は「継続なしで進める」を既定にしたい（エラー 0 を優先、窓は `wait_ms` で切れる）。
+   （旧案の「継続なしで進める」は取り下げ。）
 
 ---
 

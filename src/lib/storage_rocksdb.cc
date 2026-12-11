@@ -82,6 +82,7 @@ const char* const storage_rocksdb::kReplRebuiltFromSuspendedKey = "__flare_repl_
 const char* const storage_rocksdb::kCopyIdKey = "__flare_copy_id";
 const char* const storage_rocksdb::kReplPendingHistoryKey = "__flare_repl_pending_history";
 const char* const storage_rocksdb::kReplContinuedKey = "__flare_repl_continued";
+const char* const storage_rocksdb::kReplHandoverDoneKey = "__flare_repl_handover_done";
 const char* const storage_rocksdb::kReplContinuationKey = "__flare_repl_continuation";
 const char* const storage_rocksdb::kStandbyContinuationKey = "__flare_standby_continuation";
 const uint64_t storage_rocksdb::kContinuationGraceMs = 120000;
@@ -113,6 +114,7 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
 		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
+		|| key == kReplHandoverDoneKey
 		|| key == kUserWriteStateKey;
 }
 // }}}
@@ -181,6 +183,10 @@ storage_rocksdb::storage_rocksdb(
 	_blob_gc_ioerror_for_test(false),
 	_lazy_expiry_delete(false),
 	_follow_generation(0),
+	_fence_gen(0),
+	_follow_paused(false),
+	_cursor_ticks(0),
+	_follow_wake_flag(false),
 	_continued_deadline_ms(0),
 	_continuation_grace_ms(kContinuationGraceMs),
 	_expire_filtered(0),
@@ -212,6 +218,16 @@ storage_rocksdb::storage_rocksdb(
 	pthread_mutex_init(&this->_mutex_switch_unresolved, NULL);
 	pthread_mutex_init(&this->_mutex_user_write_state, NULL);
 	pthread_mutex_init(&this->_mutex_blob_gc_last_error, NULL);
+	{
+		pthread_condattr_t ca;
+		pthread_condattr_init(&ca);
+		pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+		pthread_mutex_init(&this->_cursor_mutex, NULL);
+		pthread_cond_init(&this->_cursor_cond, &ca);
+		pthread_mutex_init(&this->_follow_wake_mutex, NULL);
+		pthread_cond_init(&this->_follow_wake_cond, &ca);
+		pthread_condattr_destroy(&ca);
+	}
 	this->_wholelock_writers_waiting = 0;
 	pthread_mutex_init(&this->_tomb_count_mutex, NULL);
 	this->_tomb_scans = 0;
@@ -246,6 +262,10 @@ storage_rocksdb::~storage_rocksdb() {
 	pthread_mutex_destroy(&this->_mutex_rebuild_status);
 	pthread_mutex_destroy(&this->_mutex_switch_unresolved);
 	pthread_mutex_destroy(&this->_mutex_user_write_state);
+	pthread_cond_destroy(&this->_cursor_cond);
+	pthread_mutex_destroy(&this->_cursor_mutex);
+	pthread_cond_destroy(&this->_follow_wake_cond);
+	pthread_mutex_destroy(&this->_follow_wake_mutex);
 }
 // }}}
 
@@ -1811,6 +1831,11 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 	// before any follower can be answered (the caller has not published the
 	// handle yet)
 	this->_wal_pin_after_open();
+	// the installed leader generation lives in a file of the data dir, outside
+	// the DB (a copy switch replaces the DB, never the generation)
+	if (!this->_staging) {
+		this->_fence_gen_load();
+	}
 	this->_cf_default = handles[0];
 	this->_cf_meta = NULL;
 	if (has_meta) {
@@ -3298,8 +3323,16 @@ uint64_t storage_rocksdb::wal_total_bytes() {
 // {{{ history continuation across an ordered handover (pending -> commit)
 string storage_rocksdb::serialize_pending(const pending_history& p) {
 	ostringstream o;
-	o << "v1 " << p.role << " " << p.hid << " " << p.partition << " " << p.successor << " "
-		<< p.from_epoch << " " << p.to_epoch << " " << p.seq << " " << p.master_id << " "
+	// "v1" = the legacy (un-fenced, sealed-at-prepare) record, byte for byte;
+	// "v2 <phase> <gen>" = the 100 ms window's record (open or sealed, with the
+	// generation that wrote it)
+	if (p.phase == "sealed" && p.gen == 0) {
+		o << "v1 ";
+	} else {
+		o << "v2 " << p.phase << " " << p.gen << " ";
+	}
+	o << p.role << " " << p.hid << " " << p.partition << " " << p.successor << " "
+		<< p.from_epoch << " " << p.to_epoch << " " << p.seq << " " << (p.master_id.empty() ? string("-") : p.master_id) << " "
 		<< p.deadline_ms << " " << (p.incarnation.empty() ? string("-") : p.incarnation)
 		<< " " << p.armed_version;
 	if (p.has_continuation) {
@@ -3314,7 +3347,14 @@ bool storage_rocksdb::parse_pending(const string& text, pending_history& p) {
 	istringstream in(text);
 	string ver, extra;
 	pending_history r;
-	in >> ver >> r.role >> r.hid >> r.partition >> r.successor >> r.from_epoch >> r.to_epoch
+	in >> ver;
+	if (ver == "v2") {
+		in >> r.phase >> r.gen;
+		if (in.fail() || (r.phase != "open" && r.phase != "sealed") || r.gen == 0) {
+			return false;
+		}
+	}
+	in >> r.role >> r.hid >> r.partition >> r.successor >> r.from_epoch >> r.to_epoch
 		>> r.seq >> r.master_id >> r.deadline_ms >> r.incarnation >> r.armed_version;
 	if (in.fail()) {
 		return false;
@@ -3335,9 +3375,19 @@ bool storage_rocksdb::parse_pending(const string& text, pending_history& p) {
 		r.has_continuation = true;
 		r.caught_up_at_prepare = caught == 1;
 	}
-	if (ver != "v1" || (r.role != "successor" && r.role != "replica")
+	if ((ver != "v1" && ver != "v2") || (r.role != "successor" && r.role != "replica")
 			|| r.hid.empty() || r.successor.empty() || r.from_epoch.empty() || r.to_epoch.empty()
 			|| r.master_id.empty() || r.deadline_ms == 0) {
+		return false;
+	}
+	if (r.master_id == "-") {
+		// only an open record has no master_id' yet
+		if (r.phase != "open") {
+			return false;
+		}
+		r.master_id.clear();
+	}
+	if (r.phase == "open" && (r.seq != 0 || r.armed_version != 0)) {
 		return false;
 	}
 	if (r.has_continuation && r.role != "successor") {
@@ -3606,6 +3656,11 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		result = "refused:other_handover";
 		return -1;
 	}
+	if (p.phase != "sealed") {
+		// an open record has no S and no L: it can be neither armed nor committed
+		result = "refused:not_sealed";
+		return -1;
+	}
 	bool pinned_here = false;
 	if (p.role == "successor") {
 		// test seam: when FLARE_TEST_HISTORY_COMMIT_DELAY_FILE names a file
@@ -3719,6 +3774,9 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 			}
 		}
 		b.Delete(kReplPendingHistoryKey);
+		if (p.gen != 0) {
+			b.Put(kReplHandoverDoneKey, "v1 " + p.hid + " " + boost::lexical_cast<string>(p.gen) + " committed " + p.to_epoch);
+		}
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
 		rocksdb::Status st = this->_db->Write(wo, &b);
@@ -3727,6 +3785,9 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 			result = "failed:write";
 			break;
 		}
+		// the record is gone: the follower hold of its seal ends (a replica's
+		// follower of the old history is made stale just below)
+		this->_follow_paused = false;
 		pthread_rwlock_wrlock(&this->_mutex_generations);
 		this->_source_epoch = p.to_epoch;
 		this->_source_epoch_reason = "continued";
@@ -3845,6 +3906,8 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 	pending_history p;
 	if (this->_read_pending_locked(p) != pending_present || p.hid != hid) {
 		result = "refused:no_pending";
+	} else if (p.phase != "sealed") {
+		result = "refused:not_sealed";
 	} else if (p.armed_version == map_version) {
 		result = "already";
 		r = 0;
@@ -4037,6 +4100,12 @@ int storage_rocksdb::history_on_map(int partition, const string& master_key, con
 	if (partition < 0 || !this->get_pending_history(p) || (int64_t)p.partition != (int64_t)partition) {
 		return 0;
 	}
+	if (p.phase == "open") {
+		// recorded before the fence: the map still names the old master, which is
+		// not "another master" (a discard); only the operator (or the deadline)
+		// ends it, and only a sealed record can commit
+		return 0;
+	}
 	string r;
 	if (master_key.empty()) {
 		return 0;		// no master yet (the demote map): keep waiting
@@ -4056,6 +4125,14 @@ int storage_rocksdb::history_on_map(int partition, const string& master_key, con
 
 int storage_rocksdb::history_on_promotion(int partition, const string& own_key, uint64_t map_version) {
 	pending_history p;
+	if (this->get_pending_history(p) && p.phase == "open" && p.role == "successor"
+			&& (int64_t)p.partition == (int64_t)partition && own_key == p.successor) {
+		// promoted with no sealed record (a failover, not the handover it was
+		// opened for): it can never commit
+		string dr;
+		this->history_discard(p.hid, "promoted while its record was still open", dr);
+		return 0;
+	}
 	if (!this->get_pending_history(p) || p.role != "successor" || (int64_t)p.partition != (int64_t)partition
 			|| own_key != p.successor || p.armed_version == 0 || map_version != p.armed_version) {
 		return 0;
@@ -4087,8 +4164,18 @@ int storage_rocksdb::history_discard(const string& hid, const string& why, strin
 	} else if (this->_db != NULL) {
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		rocksdb::Status st = this->_db->Delete(wo, kReplPendingHistoryKey);
+		rocksdb::Status st;
+		if (now_p.gen != 0) {
+			rocksdb::WriteBatch db_;
+			db_.Delete(kReplPendingHistoryKey);
+			db_.Put(kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
+			st = this->_db->Write(wo, &db_);
+		} else {
+			st = this->_db->Delete(wo, kReplPendingHistoryKey);
+		}
 		if (st.ok()) {
+			this->_follow_paused = false;
+			this->wake_follower();
 			log_notice("history continuation: pending handover %s discarded (%s)", now_p.hid.c_str(), why.c_str());
 			result = "discarded";
 			r = 0;
@@ -7367,6 +7454,13 @@ int storage_rocksdb::apply_wal_batches(const string& source_epoch, const string&
 			refusal = apply_refused_stale_follower;
 			break;
 		}
+		// A sealed handover record fixes the cursor (the seal decided S and
+		// master_id' from it): set and cleared only under the whole-DB lock in
+		// write mode, which this section excludes
+		if (this->_follow_paused) {
+			refusal = apply_refused_paused;
+			break;
+		}
 		// A batch of the history this copy left by a continuation (its
 		// follower of the old master, or one started toward the new master
 		// before the commit): refused as a stale follower whatever generation
@@ -7526,6 +7620,7 @@ int storage_rocksdb::apply_wal_batches(const string& source_epoch, const string&
 	pthread_rwlock_unlock(&this->_repl_apply_lock);
 
 	if (rc == 0) {
+		this->notify_cursor_moved();
 		this->_repl_wal_applied.add(applied);
 		this->_repl_wal_skipped.add(skipped);
 		if (dropped > 0) {

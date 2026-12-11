@@ -161,8 +161,18 @@ int handler_wal_follower::run() {
 			usleep(50000);
 			continue;
 		}
+		if (rdb->follow_paused()) {
+			// a sealed handover record fixes the cursor (storage_rocksdb_handover.cc):
+			// nothing to fetch until it commits or is discarded, which wakes this
+			rdb->follow_idle_wait(20000);
+			continue;
+		}
 		bool more = false;
 		const int r = this->_follow_once(more);
+		if (r == attempt_error && rdb->follow_paused()) {
+			// the hold began while this slice was in flight and refused it: not a failure
+			continue;
+		}
 
 		if (r == attempt_needs_rebuild) {
 			// Terminal for this handler: the node must be rebuilt, and that
@@ -195,7 +205,10 @@ int handler_wal_follower::run() {
 			// replica catch up after a blip WITHOUT needing a new write to
 			// arrive from anywhere.
 			if (this->_poll_interval_usec > 0) {
-				usleep(this->_poll_interval_usec);
+				// woken early by a seal that is waiting for this follower
+				// (storage_rocksdb::wake_follower), so its tail is not left to the
+				// poll interval
+				rdb->follow_idle_wait(this->_poll_interval_usec);
 			}
 			continue;
 		}

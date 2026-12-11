@@ -8910,6 +8910,718 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	}
 	// }}}
 
+
+	// {{{ the 100 ms window: the lock interference (step 0) and the flared operations
+	// (docs/design-handover-window-100ms.md, S4-2). What the review asked to be
+	// confirmed in code and pinned: the follower applies under _repl_apply_lock
+	// (exclusive) and then the whole-DB lock (shared); every history operation
+	// holds the whole-DB lock EXCLUSIVELY. So a seal that waited for the follower
+	// inside its section would stall it; the seal waits outside, re-checks,
+	// pauses and persists inside, in one section, and nothing here can deadlock
+	// with the follower, the forward path or the (cluster-level) write section.
+	namespace {
+		const char win_dir[] = "tmp_rocksdb_window";
+		const char win_scratch_dir[] = "tmp_rocksdb_window_scratch";
+
+		struct win_fixture {
+			storage_rocksdb* s;
+			storage_rocksdb* scratch;
+			string e0, inc, mid;
+			uint64_t gen;
+			win_fixture(): s(NULL), scratch(NULL), gen(0) {}
+		};
+
+		uint64_t win_now_us() {
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			return static_cast<uint64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+		}
+
+		void win_open(win_fixture& f, uint64_t cursor, uint64_t gen) {
+			f.s = make_rocksdb(win_dir);
+			f.scratch = make_rocksdb(win_scratch_dir);
+			f.e0 = f.s->get_source_epoch();
+			f.inc = f.s->get_incarnation();
+			f.mid = f.s->get_master_id();
+			cut_assert_equal_int(0, f.s->set_repl_last_lsn(cursor));
+			f.gen = gen;
+			if (gen != 0) {
+				storage_rocksdb::fence_snapshot snap;
+				string res;
+				cut_assert_equal_int(0, f.s->history_fence_install(gen, snap, res));
+			}
+		}
+
+		void win_close(win_fixture& f) {
+			storage_rocksdb::_test_hook_seal_after_wait = NULL;
+			storage_rocksdb::_test_hook_seal_in_lock = NULL;
+			drop_rocksdb(f.scratch, win_scratch_dir);
+			drop_rocksdb(f.s, win_dir);
+		}
+
+		// the WAL group the follower would apply: one change at sequence `seq`
+		int win_apply(win_fixture& f, uint64_t seq, storage_rocksdb::apply_outcome& why) {
+			char key[64];
+			snprintf(key, sizeof(key), "w%llu", (unsigned long long)seq);
+			rocksdb::WriteBatch b;
+			b.Put(rocksdb::Slice(key), rocksdb::Slice(serialized_entry(f.scratch, key, "v")));
+			uint64_t ap = 0, sk = 0;
+			return f.s->apply_wal_batch(f.e0, f.inc, seq, b, ap, sk, why);
+		}
+
+		storage_rocksdb::open_args win_replica_open(const win_fixture& f, const char* hid, uint64_t gen) {
+			storage_rocksdb::open_args o;
+			o.hid = hid;
+			o.gen = gen;
+			o.role = "replica";
+			o.partition = 0;
+			o.successor = "succ:12121";
+			o.from_epoch = f.e0;
+			o.to_epoch = "99:window";
+			o.deadline_ms = wal_pin::now_ms() + 60000;
+			o.left_master_id = f.mid;
+			o.left_incarnation = "old-incarnation";
+			o.expected_incarnation = f.inc;
+			return o;
+		}
+
+		storage_rocksdb::open_args win_successor_open(const win_fixture& f, const char* hid, uint64_t gen) {
+			storage_rocksdb::open_args o = win_replica_open(f, hid, gen);
+			o.role = "successor";
+			o.from_epoch.clear();
+			o.to_epoch.clear();
+			o.expected_incarnation.clear();
+			o.leader_epoch = 7;
+			return o;
+		}
+
+		storage_rocksdb::seal_args win_replica_seal(const win_fixture& f, const char* hid, uint64_t gen, uint64_t L, uint64_t wait_ms) {
+			storage_rocksdb::seal_args a;
+			a.hid = hid;
+			a.gen = gen;
+			a.last_lsn = L;
+			a.left_master_id = f.mid;
+			a.left_incarnation = "old-incarnation";
+			a.wait_ms = wait_ms;
+			a.commit_deadline_ms = wal_pin::now_ms() + 60000;
+			a.has_seq = true;
+			a.seq = 500;
+			a.master_id = "new-master-id";
+			return a;
+		}
+
+		struct win_seal_run {
+			storage_rocksdb* s;
+			storage_rocksdb::seal_args a;
+			storage_rocksdb::pending_history out;
+			string res;
+			int rc;
+			volatile bool done;
+			uint64_t took_us;
+		};
+		void* win_run_seal(void* p) {
+			win_seal_run* r = static_cast<win_seal_run*>(p);
+			const uint64_t t0 = win_now_us();
+			r->rc = r->s->history_seal(r->a, r->out, r->res);
+			r->took_us = win_now_us() - t0;
+			r->done = true;
+			return NULL;
+		}
+
+		volatile int win_hook_in_lock = 0;
+		void win_hook_hold_lock(storage_rocksdb*) {
+			win_hook_in_lock = 1;
+			usleep(400000);
+		}
+		volatile int win_hook_calls = 0;
+		volatile int win_hook_moved = 0;
+		void win_hook_move_cursor_once(storage_rocksdb* s) {
+			if (win_hook_calls++ == 0) {
+				// the follower re-connected / a rebuild moved the cursor between the wait and the lock
+				s->set_repl_last_lsn(19);
+				win_hook_moved = 1;
+			}
+		}
+	}
+
+	// STEP 0 (the premise): a section that holds the whole-DB lock exclusively
+	// stalls the follower for as long as it is held — the follower's apply needs
+	// that lock shared. And the re-check + pause + seal is ONE section: the apply
+	// that was waiting is refused afterwards (paused), never applied in between.
+	void test_window_exclusive_section_stalls_the_follower_and_seal_is_atomic() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-lock", 5), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		win_hook_in_lock = 0;
+		storage_rocksdb::_test_hook_seal_in_lock = win_hook_hold_lock;
+		win_seal_run r;
+		r.s = f.s;
+		r.a = win_replica_seal(f, "w-lock", 5, 20, 5000);
+		r.rc = -2;
+		r.done = false;
+		r.took_us = 0;
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, win_run_seal, &r));
+		for (int i = 0; i < 500 && !win_hook_in_lock; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(win_hook_in_lock != 0);
+		// the follower's next group arrives while the seal is inside its section
+		storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+		const uint64_t t0 = win_now_us();
+		const int arc = win_apply(f, 21, why);
+		const uint64_t waited = win_now_us() - t0;
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, r.rc);
+		cut_assert_equal_string("sealed", r.res.c_str());
+		// it waited for the section (the hook holds it 400 ms) ...
+		cut_assert_true(waited > 250000);
+		// ... and was then refused by the hold the seal set in the SAME section:
+		// not applied before the seal, not applied after it
+		cut_assert_equal_int(-1, arc);
+		cppcut_assert_equal(static_cast<int>(storage_rocksdb::apply_refused_paused), static_cast<int>(why));
+		cppcut_assert_equal(static_cast<uint64_t>(20), f.s->get_repl_last_lsn());
+		storage_rocksdb::pending_history p;
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cut_assert_true(f.s->follow_paused());
+		win_close(f);
+	}
+
+	// STEP 0 (the design's assumption): while a seal WAITS for the cursor it holds
+	// no lock, so the follower keeps advancing, the other admin operations are not
+	// held up, and the seal completes right after the cursor reaches L.
+	void test_window_seal_waits_outside_the_lock_and_the_follower_keeps_advancing() {
+		win_fixture f;
+		win_open(f, 9, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-wait", 5), out, res));
+		win_seal_run r;
+		r.s = f.s;
+		r.a = win_replica_seal(f, "w-wait", 5, 20, 20000);
+		r.rc = -2;
+		r.done = false;
+		r.took_us = 0;
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, win_run_seal, &r));
+		uint64_t worst_apply_us = 0, worst_admin_us = 0;
+		for (uint64_t seq = 10; seq <= 20; seq++) {
+			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+			const uint64_t a0 = win_now_us();
+			const int arc = win_apply(f, seq, why);
+			worst_apply_us = std::max(worst_apply_us, win_now_us() - a0);
+			cut_assert_equal_int(0, arc);
+			if (seq < 20) {
+				// other admin operations are served while the seal waits
+				const uint64_t b0 = win_now_us();
+				storage_rocksdb::fence_snapshot snap;
+				cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+				storage_rocksdb::pending_history p;
+				cut_assert_true(f.s->get_pending_history(p));
+				cut_assert_equal_string("open", p.phase.c_str());
+				string dres;
+				cut_assert_equal_int(-1, f.s->history_discard_g("another-hid", 5, "probe", dres));
+				worst_admin_us = std::max(worst_admin_us, win_now_us() - b0);
+				cut_assert_false(r.done);
+				usleep(15000);
+			}
+		}
+		for (int i = 0; i < 1000 && !r.done; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(r.done);
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, r.rc);
+		cut_assert_equal_string("sealed", r.res.c_str());
+		// no apply and no admin call waited for the seal's wait (generous bounds:
+		// they would be the whole deadline if the wait held the lock)
+		cut_assert_true(worst_apply_us < 1000000);
+		cut_assert_true(worst_admin_us < 1000000);
+		// the seal woke on the cursor, it did not sleep a poll interval
+		cut_assert_true(r.took_us < 1500000);
+		cppcut_assert_equal(static_cast<uint64_t>(20), f.s->get_repl_last_lsn());
+		cut_assert_equal_int(500, static_cast<int>(r.out.seq));
+		cut_assert_equal_string("new-master-id", r.out.master_id.c_str());
+		win_close(f);
+	}
+
+	// A re-check that fails (the cursor moved between the wait and the lock: a
+	// re-connect, a rebuild) leaves the lock, changes nothing and waits again
+	// within the deadline; a seal that never reaches L ends as tail_behind with the
+	// open record untouched and the follower not held.
+	void test_window_seal_recheck_failure_retries_and_the_deadline_is_tail_behind() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-retry", 5), out, res));
+		win_hook_calls = 0;
+		win_hook_moved = 0;
+		storage_rocksdb::_test_hook_seal_after_wait = win_hook_move_cursor_once;
+		win_seal_run r;
+		r.s = f.s;
+		r.a = win_replica_seal(f, "w-retry", 5, 20, 20000);
+		r.rc = -2;
+		r.done = false;
+		r.took_us = 0;
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, win_run_seal, &r));
+		for (int i = 0; i < 500 && !win_hook_moved; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(win_hook_moved != 0);
+		// (c) the failed re-check changed nothing: the record is still open, the follower is free
+		usleep(30000);
+		cut_assert_false(r.done);
+		storage_rocksdb::pending_history p;
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("open", p.phase.c_str());
+		cut_assert_false(f.s->follow_paused());
+		// the follower catches up again
+		storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+		cut_assert_equal_int(0, win_apply(f, 20, why));
+		for (int i = 0; i < 1000 && !r.done; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(r.done);
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, r.rc);
+		cut_assert_equal_string("sealed", r.res.c_str());
+		cut_assert_true(win_hook_calls >= 2);
+		cut_assert_true(f.s->follow_paused());
+		win_close(f);
+
+		// the deadline
+		win_fixture g;
+		win_open(g, 10, 5);
+		cut_assert_equal_int(0, g.s->history_open(win_replica_open(g, "w-late", 5), out, res));
+		win_seal_run late;
+		late.s = g.s;
+		late.a = win_replica_seal(g, "w-late", 5, 20, 120);
+		late.rc = -2;
+		late.done = false;
+		late.took_us = 0;
+		win_run_seal(&late);
+		cut_assert_equal_int(-1, late.rc);
+		cut_assert_equal_string("refused:tail_behind", late.res.c_str());
+		cut_assert_true(late.took_us >= 100000);
+		cut_assert_true(late.took_us < 3000000);
+		cut_assert_true(g.s->get_pending_history(p));
+		cut_assert_equal_string("open", p.phase.c_str());
+		cut_assert_false(g.s->follow_paused());
+		// and a cursor already past L is not waited for
+		cut_assert_equal_int(0, g.s->set_repl_last_lsn(25));
+		cut_assert_equal_int(-1, g.s->history_seal(late.a, out, res));
+		cut_assert_equal_string("refused:cursor_ahead", res.c_str());
+		win_close(g);
+	}
+
+	namespace {
+		struct win_stress {
+			win_fixture* f;
+			volatile bool stop;
+			volatile int follower_done, forward_done, ops_done;
+			volatile int follower_applied, forwards_applied, op_cycles;
+			volatile int follower_failures;
+		};
+		void* win_stress_follower(void* p) {
+			win_stress* x = static_cast<win_stress*>(p);
+			uint64_t seq = x->f->s->get_repl_last_lsn() + 1;
+			while (!x->stop) {
+				// an empty group still takes the apply lock and the whole-DB lock
+				// exactly as a real one does (the cursor-only path)
+				storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+				rocksdb::WriteBatch empty;
+				uint64_t ap = 0, sk = 0;
+				const int rc = x->f->s->apply_wal_batch(x->f->e0, x->f->inc, seq, empty, ap, sk, why);
+				if (rc == 0) {
+					x->follower_applied++;
+				} else if (why != storage_rocksdb::apply_refused_paused) {
+					x->follower_failures++;
+				}
+				usleep(200);
+			}
+			x->follower_done = 1;
+			return NULL;
+		}
+		void* win_stress_forward(void* p) {
+			win_stress* x = static_cast<win_stress*>(p);
+			int i = 0;
+			while (!x->stop) {
+				char key[64];
+				snprintf(key, sizeof(key), "fw%d", i);
+				storage::entry e = val_entry(key, "v", 1);
+				x->f->s->apply_forwarded_change(x->f->e0, x->f->inc, 900000 + i, e, false);
+				x->forwards_applied++;
+				i++;
+				usleep(100);
+			}
+			x->forward_done = 1;
+			return NULL;
+		}
+		void* win_stress_ops(void* p) {
+			win_stress* x = static_cast<win_stress*>(p);
+			int i = 0;
+			while (!x->stop) {
+				char hid[32];
+				snprintf(hid, sizeof(hid), "w-stress-%d", i);
+				storage_rocksdb::open_args o = win_replica_open(*x->f, hid, x->f->gen);
+				storage_rocksdb::pending_history out;
+				string res;
+				x->f->s->history_open(o, out, res);
+				storage_rocksdb::fence_snapshot snap;
+				x->f->s->history_fence_snapshot(snap);
+				// a seal that cannot be satisfied: waits outside the lock, then gives up
+				storage_rocksdb::seal_args a = win_replica_seal(*x->f, hid, x->f->gen, 1, 5);
+				x->f->s->history_seal(a, out, res);
+				x->f->s->history_discard_g(hid, x->f->gen, "stress", res);
+				x->op_cycles++;
+				i++;
+			}
+			x->ops_done = 1;
+			return NULL;
+		}
+	}
+
+	// No deadlock between the follower, the forward path and the window's
+	// operations (open, seal, discard, snapshot, install) running together; the
+	// cluster's write section is never taken under the whole-DB lock, and
+	// nothing here takes _repl_apply_lock under it (lock order unchanged).
+	void test_window_operations_do_not_deadlock_with_the_follower_and_the_forward_path() {
+		win_fixture f;
+		win_open(f, 100, 5);
+		win_stress st;
+		st.f = &f;
+		st.stop = false;
+		st.follower_done = st.forward_done = st.ops_done = 0;
+		st.follower_applied = st.forwards_applied = st.op_cycles = 0;
+		st.follower_failures = 0;
+		pthread_t tf, tw, to;
+		cut_assert_equal_int(0, pthread_create(&tf, NULL, win_stress_follower, &st));
+		cut_assert_equal_int(0, pthread_create(&tw, NULL, win_stress_forward, &st));
+		cut_assert_equal_int(0, pthread_create(&to, NULL, win_stress_ops, &st));
+		usleep(1500000);
+		st.stop = true;
+		for (int i = 0; i < 1500 && !(st.follower_done && st.forward_done && st.ops_done); i++) {
+			usleep(10000);
+		}
+		cut_assert_true(st.follower_done && st.forward_done && st.ops_done);
+		pthread_join(tf, NULL);
+		pthread_join(tw, NULL);
+		pthread_join(to, NULL);
+		// all three made progress (none starved by the others)
+		cut_assert_true(st.follower_applied > 10);
+		cut_assert_true(st.forwards_applied > 10);
+		cut_assert_true(st.op_cycles > 5);
+		cut_assert_equal_int(0, st.follower_failures);
+		win_close(f);
+	}
+
+	// install: durable, monotonic, idempotent; a stale leader is refused and never
+	// retried; the generation survives a restart AND a copy-independent reopen.
+	void test_window_fence_install_is_monotonic_and_survives_restart() {
+		win_fixture f;
+		win_open(f, 5, 0);
+		storage_rocksdb::fence_snapshot snap;
+		string res;
+		cppcut_assert_equal(static_cast<uint64_t>(0), f.s->get_fence_gen());
+		cut_assert_equal_int(-1, f.s->history_fence_install(0, snap, res));
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(7), snap.stored_gen);
+		cut_assert_equal_string("none", snap.phase.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		cut_assert_equal_string("already", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_fence_install(6, snap, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(7), f.s->get_fence_gen());
+		cut_assert_equal_int(0, f.s->history_fence_install(9, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		// restart: the generation is read back (a file outside the DB)
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cppcut_assert_equal(static_cast<uint64_t>(9), f.s->get_fence_gen());
+		cut_assert_equal_int(-1, f.s->history_fence_install(8, snap, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		drop_rocksdb(f.s, win_dir);
+	}
+
+	// Every state-changing operation checks `op.g == stored_gen` in its own
+	// exclusive section: older = stale_leader, newer = not_installed, and the
+	// state does not change. The newer leader then takes over the record.
+	void test_window_stale_generation_is_refused_by_every_operation() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, now_p;
+		// not installed yet
+		cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-a", 6), out, res));
+		cut_assert_equal_string("refused:not_installed", res.c_str());
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-a", 5), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		// leader B (gen 6) installs: A (gen 5) is now stale for everything
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_fence_install(6, snap, res));
+		cut_assert_equal_string("open", snap.phase.c_str());
+		cut_assert_equal_string("w-a", snap.hid.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(5), snap.record_gen);
+		cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-a2", 5), out, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		storage_rocksdb::seal_args sa = win_replica_seal(f, "w-a", 5, 20, 50);
+		cut_assert_equal_int(-1, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-a", 5, 77, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-a", 5, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_true(f.s->get_pending_history(now_p));
+		cut_assert_equal_string("open", now_p.phase.c_str());
+		cut_assert_false(f.s->follow_paused());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "w-a", true).c_str());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "", false).c_str());
+		// B seals A's open record (it is the same handover) and later discards it
+		sa = win_replica_seal(f, "w-a", 6, 20, 2000);
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(6), out.gen);
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-a", 5, 77, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(0, f.s->history_arm_g("w-a", 6, 77, res));
+		cut_assert_equal_string("armed", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-a", 5, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(0, f.s->history_discard_g("w-a", 6, "rollback", res));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_false(f.s->get_pending_history(now_p));
+		cut_assert_false(f.s->follow_paused());
+		// the discard is remembered: a V2 for that hid is refused by the gate
+		cut_assert_equal_string("no_sealed_record", f.s->history_map_gate(6, "w-a", true).c_str());
+		cut_assert_equal_string("", f.s->history_map_gate(6, "w-a", false).c_str());
+		cut_assert_equal_string("not_installed", f.s->history_map_gate(7, "w-a", true).c_str());
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		cut_assert_equal_string("discarded", snap.done_state.c_str());
+		win_close(f);
+	}
+
+	// open: idempotent for the same request, refused for another while one is
+	// pending, mints E' on the successor, checks the epoch / incarnation / pod uid
+	// of a replica; an open record can be neither armed nor committed.
+	void test_window_open_states_cannot_be_armed_or_committed() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, again;
+		storage_rocksdb::open_args o = win_successor_open(f, "w-open", 5);
+		cut_assert_equal_int(0, f.s->history_open(o, out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		cut_assert_equal_string("open", out.phase.c_str());
+		cut_assert_equal_string(f.e0.c_str(), out.from_epoch.c_str());
+		cut_assert_true(out.to_epoch != f.e0 && !out.to_epoch.empty());
+		cppcut_assert_equal(static_cast<uint64_t>(0), out.seq);
+		cut_assert_true(out.master_id.empty());
+		cut_assert_equal_int(0, f.s->history_open(o, again, res));
+		cut_assert_equal_string("already", res.c_str());
+		cut_assert_equal_string(out.to_epoch.c_str(), again.to_epoch.c_str());
+		cut_assert_equal_int(-1, f.s->history_open(win_successor_open(f, "w-other", 5), again, res));
+		cut_assert_equal_string("refused:another_pending", res.c_str());
+		storage_rocksdb::open_args diff = o;
+		diff.deadline_ms += 1;
+		cut_assert_equal_int(-1, f.s->history_open(diff, again, res));
+		cut_assert_equal_string("refused:different_tuple", res.c_str());
+		// not armable, not committable, a map does not discard it
+		cut_assert_equal_int(-1, f.s->history_arm("w-open", 41, res));
+		cut_assert_equal_string("refused:not_sealed", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-open", 5, 41, res));
+		cut_assert_equal_string("refused:not_sealed", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_commit("w-open", res));
+		cut_assert_equal_string("refused:not_sealed", res.c_str());
+		cut_assert_equal_int(0, f.s->history_on_map(0, "old:12121", "me:12121", 3));
+		cut_assert_true(f.s->get_pending_history(again));
+		cut_assert_equal_string("open", again.phase.c_str());
+		// promoted with no sealed record: the open record goes
+		cut_assert_equal_int(0, f.s->history_on_promotion(0, "succ:12121", 9));
+		cut_assert_false(f.s->get_pending_history(again));
+		// a replica: epoch, incarnation and the pod it is addressed to are checked
+		storage_rocksdb::open_args ro = win_replica_open(f, "w-rep", 5);
+		storage_rocksdb::open_args bad = ro;
+		bad.from_epoch = "1:other";
+		cut_assert_equal_int(-1, f.s->history_open(bad, again, res));
+		cut_assert_equal_string("refused:epoch", res.c_str());
+		bad = ro;
+		bad.expected_incarnation = "other-incarnation";
+		cut_assert_equal_int(-1, f.s->history_open(bad, again, res));
+		cut_assert_equal_string("refused:incarnation", res.c_str());
+		bad = ro;
+		bad.pod_uid = "uid-of-another-pod";
+		cut_assert_equal_int(-1, f.s->history_open(bad, again, res));
+		cut_assert_equal_string("refused:pod_uid", res.c_str());
+		cut_assert_equal_int(0, f.s->history_open(ro, again, res));
+		cut_assert_equal_string("opened", res.c_str());
+		// open does not hold the follower toward the old master; it does toward the successor
+		cut_assert_false(f.s->history_follow_blocked("old:12121"));
+		cut_assert_true(f.s->history_follow_blocked("succ:12121"));
+		cut_assert_false(f.s->follow_paused());
+		win_close(f);
+	}
+
+	// Each pending state across a restart (crash): open and sealed are durable, a
+	// sealed record holds the follower again after the reopen, committed and
+	// discarded leave their trace, and v1 records keep their exact legacy form.
+	void test_window_pending_states_survive_a_restart() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, p;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-crash", 5), out, res));
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("open", p.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(5), p.gen);
+		cut_assert_false(f.s->follow_paused());
+		cppcut_assert_equal(static_cast<uint64_t>(5), f.s->get_fence_gen());
+		storage_rocksdb::seal_args sa = win_replica_seal(f, "w-crash", 5, 20, 2000);
+		sa.arm_version = 77;
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(77), out.armed_version);
+		// the same seal again is idempotent (a lost reply)
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("already", res.c_str());
+		storage_rocksdb::seal_args other = sa;
+		other.seq = 501;
+		cut_assert_equal_int(-1, f.s->history_seal(other, out, res));
+		cut_assert_equal_string("refused:different_tuple", res.c_str());
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(500), p.seq);
+		cppcut_assert_equal(static_cast<uint64_t>(77), p.armed_version);
+		cut_assert_true(f.s->follow_paused());
+		// and the follower stays refused after the restart too
+		storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+		f.scratch = make_rocksdb(win_scratch_dir);
+		cut_assert_equal_int(-1, win_apply(f, 21, why));
+		cppcut_assert_equal(static_cast<int>(storage_rocksdb::apply_refused_paused), static_cast<int>(why));
+		// committed: the V2 that was armed for
+		cut_assert_equal_string("", f.s->history_map_gate(5, "w-crash", true).c_str());
+		cut_assert_equal_int(1, f.s->history_on_map(0, "succ:12121", "me:12121", 77));
+		cut_assert_false(f.s->follow_paused());
+		cut_assert_equal_string("99:window", f.s->get_source_epoch().c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(500), f.s->get_repl_last_lsn());
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("none", snap.phase.c_str());
+		cut_assert_equal_string("w-crash", snap.done_hid.c_str());
+		cut_assert_equal_string("committed", snap.done_state.c_str());
+		cut_assert_equal_string("99:window", snap.done_epoch.c_str());
+		// a resent V2 of a committed handover passes the gate; another hid does not
+		cut_assert_equal_string("", f.s->history_map_gate(5, "w-crash", true).c_str());
+		cut_assert_equal_string("no_sealed_record", f.s->history_map_gate(5, "w-x", true).c_str());
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("committed", snap.done_state.c_str());
+		cut_assert_false(f.s->follow_paused());
+		drop_rocksdb(f.s, win_dir);
+
+		// the record forms: a legacy prepare is still "v1", the window's is "v2"
+		storage_rocksdb::pending_history legacy;
+		legacy.role = "replica";
+		legacy.hid = "h";
+		legacy.successor = "s:1";
+		legacy.from_epoch = "e1";
+		legacy.to_epoch = "e2";
+		legacy.seq = 4;
+		legacy.master_id = "m";
+		legacy.deadline_ms = 9;
+		legacy.incarnation = "i";
+		cut_assert_equal_string("v1 replica h 0 s:1 e1 e2 4 m 9 i 0", storage_rocksdb::serialize_pending(legacy).c_str());
+		storage_rocksdb::pending_history parsed;
+		cut_assert_true(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(legacy), parsed));
+		cut_assert_equal_string("sealed", parsed.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(0), parsed.gen);
+		storage_rocksdb::pending_history op = legacy;
+		op.phase = "open";
+		op.gen = 3;
+		op.seq = 0;
+		op.master_id.clear();
+		cut_assert_equal_string("v2 open 3 replica h 0 s:1 e1 e2 0 - 9 i 0", storage_rocksdb::serialize_pending(op).c_str());
+		cut_assert_true(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(op), parsed));
+		cut_assert_equal_string("open", parsed.phase.c_str());
+		cut_assert_true(parsed.master_id.empty());
+		cut_assert_false(storage_rocksdb::parse_pending("v1 replica h 0 s:1 e1 e2 4 - 9 i 0", parsed));
+		cut_assert_false(storage_rocksdb::parse_pending("v2 open 0 replica h 0 s:1 e1 e2 0 - 9 i 0", parsed));
+		cut_assert_false(storage_rocksdb::parse_pending("v2 open 3 replica h 0 s:1 e1 e2 5 - 9 i 0", parsed));
+	}
+
+	// The successor: seal decides S and master_id' from its own cursor under the
+	// lock, records the old master's L and the fence evidence, and the commit at
+	// V2 writes the continuation record with caught_up (cursor == L).
+	void test_window_successor_seal_and_commit() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, p;
+		cut_assert_equal_int(0, f.s->history_open(win_successor_open(f, "w-succ", 5), out, res));
+		const string to_epoch = out.to_epoch;
+		storage_rocksdb::seal_args a;
+		a.hid = "w-succ";
+		a.gen = 5;
+		a.last_lsn = 20;
+		a.left_master_id = f.mid;
+		a.left_incarnation = "old-incarnation";
+		a.wait_ms = 500;
+		a.commit_deadline_ms = wal_pin::now_ms() + 60000;
+		a.arm_version = 41;
+		// a replica's S is refused for a successor, and a wrong L is a tail_behind/ahead
+		storage_rocksdb::seal_args bad = a;
+		bad.has_seq = true;
+		bad.seq = 4;
+		bad.master_id = "x";
+		cut_assert_equal_int(-1, f.s->history_seal(bad, out, res));
+		cut_assert_equal_string("refused:bad_args", res.c_str());
+		bad = a;
+		bad.left_master_id = "another-master";
+		cut_assert_equal_int(-1, f.s->history_seal(bad, out, res));
+		cut_assert_equal_string("refused:master_id", res.c_str());
+		cut_assert_equal_int(0, f.s->history_seal(a, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cut_assert_equal_string("sealed", out.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(20), out.old_last_lsn);
+		cut_assert_true(out.caught_up_at_prepare);
+		cut_assert_equal_string(to_epoch.c_str(), out.to_epoch.c_str());
+		// the cursor (20) is above the successor's own sequence: a new master_id
+		cut_assert_true(out.master_id != f.mid && !out.master_id.empty());
+		cppcut_assert_equal(static_cast<uint64_t>(41), out.armed_version);
+		// V2 for another version does not commit; the armed one does
+		cut_assert_equal_int(0, f.s->history_on_promotion(0, "succ:12121", 40));
+		cut_assert_equal_int(0, f.s->history_on_promotion(0, "other:12121", 41));
+		cut_assert_equal_int(1, f.s->history_on_promotion(0, "succ:12121", 41));
+		cut_assert_equal_string(to_epoch.c_str(), f.s->get_source_epoch().c_str());
+		cut_assert_false(f.s->get_pending_history(p));
+		cut_assert_false(f.s->follow_paused());
+		const string cont = f.s->get_continuation_record();
+		storage_rocksdb::continuation_record cr;
+		cut_assert_true(storage_rocksdb::parse_continuation(cont, cr));
+		cut_assert_equal_string("w-succ", cr.hid.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(20), cr.old_last_lsn);
+		cut_assert_true(cr.caught_up);
+		string pres;
+		f.s->wal_pin_release("w-succ", pres);
+		win_close(f);
+	}
+	// }}}
+
 	void teardown()
 	{
 		delete rocksdb_tester;

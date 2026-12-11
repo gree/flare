@@ -42,6 +42,10 @@ class op_node_sync : public op {
 protected:
 	cluster*	_cluster;
 	uint64_t	_node_map_version;
+	// the 100 ms window: `node sync <version> <g> <hid>` names the leader
+	// generation and the handover the map belongs to ("-" = none)
+	uint64_t	_fence_gen;
+	string		_fence_hid;
 
 public:
 	op_node_sync(shared_connection c, cluster* cl);

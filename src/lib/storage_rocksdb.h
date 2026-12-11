@@ -77,6 +77,7 @@ public:
 		apply_refused_stale_follower,	// D7: from a follower that was stopped (overlap after an async stop)	// issued against a copy this node no longer is
 		apply_refused_gap,			// the batch does not continue the applied position: the history between is GONE (or was never served) — rebuild, not retry
 		apply_error,				// storage failure; nothing was written
+		apply_refused_paused,		// a sealed handover record holds the follower: the cursor is fixed until it commits or is discarded
 	};
 
 	static const int ERR_LSN_PURGED       = -1;
@@ -127,6 +128,11 @@ public:
 	// prepared but not active. "v1 <role> <hid> <partition> <successor>
 	// <from_epoch> <to_epoch> <seq> <master_id> <deadline_ms> <incarnation>"
 	static const char* const kReplPendingHistoryKey;
+	// The last handover of the 100 ms window protocol this copy took part in
+	// (docs/design-handover-window-100ms.md): "v1 <hid> <gen> <committed|discarded> <epoch>".
+	// Written in the same batch as the commit / the discard, so a stale V2 for a
+	// discarded hid is recognised and a resent V2 for a committed one is idempotent.
+	static const char* const kReplHandoverDoneKey;
 	// Copy retention (docs/design-copy-retention.md §2): the persistent
 	// identity of THIS stored copy, "<uuid>:<generation>". A different copy
 	// (swap, reset, quarantine, a staging copy) gets a new uuid; replacing the
@@ -378,6 +384,20 @@ protected:
 	// history. Off until the cluster says this node is a master.
 	volatile bool _lazy_expiry_delete;
 	uint64_t _follow_generation;
+	// The 100 ms window: the installed leader generation (guarded by the whole-DB
+	// lock; kept in a file of the data dir, outside the DB, so a copy switch
+	// cannot lose it), the follower hold of a sealed record, the cursor condition
+	// and the follower's wake condition.
+	uint64_t _fence_gen;
+	volatile bool _follow_paused;
+	pthread_mutex_t _cursor_mutex;
+	pthread_cond_t _cursor_cond;
+	uint64_t _cursor_ticks;
+	pthread_mutex_t _follow_wake_mutex;
+	pthread_cond_t _follow_wake_cond;
+	bool _follow_wake_flag;
+	int _fence_gen_load();
+	int _fence_gen_store(uint64_t g);
 	// History continuation (replica commit): the epoch the copy left, and
 	// when (wall clock ms) — under _mutex_generations
 	string _superseded_epoch;
@@ -614,6 +634,12 @@ public:
 		string left_incarnation;
 		uint64_t leader_epoch = 0;
 		bool caught_up_at_prepare = false;
+		// The 100 ms window (design §3.1): "open" = recorded before the fence (no
+		// S, no L; cannot be armed or committed), "sealed" = what the legacy
+		// prepare recorded. gen = the leader generation that opened it (0 = the
+		// legacy, un-fenced protocol, serialized as "v1").
+		string phase = "sealed";
+		uint64_t gen = 0;
 	};
 	// What the operator passes to promote_prepare (all or nothing)
 	struct continuation_input {
@@ -698,6 +724,96 @@ public:
 	// arm: bind the pending record of `hid` to the V2 map version (sent by
 	// the operator BEFORE that map; idempotent for the same version)
 	int history_arm(const string& hid, uint64_t map_version, string& result);
+
+	// {{{ the 100 ms master-absent window (docs/design-handover-window-100ms.md)
+	// Everything below is serialized by the whole-DB lock taken EXCLUSIVELY (the
+	// same lock as every other history operation): the check `op.g == stored_gen`
+	// and the state change it guards are one section. The follower applies a WAL
+	// group under _repl_apply_lock (exclusive) and then the whole-DB lock
+	// (shared), so a section that WAITS for the follower must not hold the
+	// whole-DB lock: seal waits outside it.
+	struct fence_snapshot {
+		uint64_t stored_gen = 0;
+		string phase = "none";			// none | open | sealed
+		string hid;
+		string role;
+		uint64_t armed_version = 0;
+		uint64_t seq = 0;				// S (sealed)
+		string master_id;				// master_id' (sealed)
+		string from_epoch;
+		string to_epoch;
+		uint64_t record_gen = 0;
+		string epoch;					// the source epoch now
+		uint64_t cursor = 0;
+		uint64_t latest_seq = 0;
+		string master_id_now;
+		string incarnation;
+		string done_hid;				// the last handover recorded as committed / discarded
+		uint64_t done_gen = 0;
+		string done_state;
+		string done_epoch;
+	};
+	struct open_args {
+		string hid;
+		uint64_t gen = 0;
+		string role;				// successor | replica
+		uint64_t partition = 0;
+		string successor;
+		string from_epoch;			// "" (successor): the current epoch
+		string to_epoch;			// replica: E' minted by the successor
+		uint64_t deadline_ms = 0;	// the open's TTL (wall clock)
+		string left_master_id;
+		string left_incarnation;
+		uint64_t leader_epoch = 0;	// successor only
+		string expected_incarnation;	// replica only: the copy read by the operator
+		string pod_uid;				// "" = not checked
+	};
+	struct seal_args {
+		string hid;
+		uint64_t gen = 0;
+		uint64_t last_lsn = 0;		// L
+		string left_master_id;
+		string left_incarnation;
+		uint64_t wait_ms = 0;
+		uint64_t commit_deadline_ms = 0;	// wall clock; the sealed record's deadline
+		bool has_seq = false;		// replica: S and master_id' from the successor's seal
+		uint64_t seq = 0;
+		string master_id;
+		uint64_t arm_version = 0;	// 0 = not armed here
+		string pod_uid;
+	};
+	typedef bool (*follow_ok_fn)(void*);
+	void _fill_fence_snapshot_locked(fence_snapshot& snap);
+	uint64_t get_fence_gen();
+	// true when g is the installed generation (a read; the changing operations check again themselves)
+	bool history_gen_is(uint64_t g);
+	int history_fence_install(uint64_t g, fence_snapshot& snap, string& result);
+	int history_fence_snapshot(fence_snapshot& snap);
+	int history_open(const open_args& a, pending_history& out, string& result);
+	// follow_ok is asked INSIDE the lock (nullptr = not asked); false -> follower_not_following
+	int history_seal(const seal_args& a, pending_history& out, string& result,
+		follow_ok_fn follow_ok = NULL, void* follow_ctx = NULL);
+	int history_arm_g(const string& hid, uint64_t gen, uint64_t map_version, string& result);
+	int history_discard_g(const string& hid, uint64_t gen, const string& why, string& result);
+	// the gate of a map (node sync) that carries a generation and a hid:
+	// "" = admit, else the refusal. is_master_in_map: this node is the master of a partition in it.
+	virtual string history_map_gate(uint64_t gen, const string& hid, bool is_master_in_map);
+	// true while the pending record forbids starting a follower toward `source_key`
+	// (a replica's sealed record forbids all; an open one only the successor)
+	virtual bool history_follow_blocked(const string& source_key);
+	// a sealed record holds the follower (its cursor is fixed)
+	bool follow_paused() { return this->_follow_paused; }
+	// the follower waits here instead of sleeping its poll interval; seal wakes it
+	void follow_idle_wait(uint64_t usec);
+	void wake_follower();
+	// returns when the cursor == last_lsn (true), passed it (ahead=true, false) or the
+	// wall-clock deadline passed (false). Takes no lock while waiting.
+	bool wait_cursor_at(uint64_t last_lsn, uint64_t deadline_ms, bool& ahead);
+	void notify_cursor_moved();
+	// test seams (unit tests only)
+	static void (*_test_hook_seal_after_wait)(storage_rocksdb*);
+	static void (*_test_hook_seal_in_lock)(storage_rocksdb*);
+	// }}}
 	virtual int history_on_map(int partition, const string& master_key, const string& own_key, uint64_t map_version);
 	virtual int history_on_promotion(int partition, const string& own_key, uint64_t map_version);
 	int wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result);

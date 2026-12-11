@@ -433,6 +433,10 @@ public:
 	// partition-map lock; a reconstruction re-reads it every attempt.
 	string get_partition_master_key(int partition);
 	string get_own_node_key() { return this->_node_key; }
+	// the 100 ms window: refuse (non-empty) a map that carries a leader generation
+	// and a handover id when this node's storage says so (stale leader, not
+	// installed, or no sealed record for a map that makes this node the master)
+	string handover_map_gate(uint64_t gen, const string& hid, const vector<node>& v);
 	bool is_promotion_refused() { return this->_promotion_refused; }
 	string get_promotion_refused_why() { return this->_promotion_refused ? this->_promotion_refused_why : string(""); }
 	// ---- R3: source eligibility of this node's copy ----------------------

@@ -168,12 +168,12 @@ cluster:
   # so a planned switch is NOT lossless — the chart refuses 0 unless
   # allowAbruptStop: true is set as well.
   drainSeconds: 60
-  # The least time (seconds, within drainSeconds) the preStop waits after the
-  # stop began before a quiet reading ("no new client connection for 3 s")
-  # may end the wait: the operator takes the pod's serving label off within
-  # one pass of seeing it Terminating, and the client LoadBalancer must stop
-  # sending (a LoadBalancer that health-checks by TCP must follow the Service
+  # The least time (seconds, within drainSeconds) the preStop waits, after it
+  # told the operator `serving off` (the operator took the pod's serving label
+  # off and answered), before the drain goes on: a client LoadBalancer that
+  # forwards to pod IPs must stop sending first (it must follow the Service
   # endpoints: docs/RUNBOOK.md "Client LoadBalancer and the serving label").
+  # Applies to every stop the kubelet makes, a container restart too.
   servingOffWaitSeconds: 10
   # allowAbruptStop: false
   persistence:

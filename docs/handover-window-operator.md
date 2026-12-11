@@ -160,7 +160,14 @@ and the replicas could not follow it (the record's holder binds the old copy
 id). Before the seal the takeover therefore discards the successor's record and
 abandons the window (`.oldGone`: aborted, `noRollback`, no V1'); the failover
 rules promote a replica. A sealed successor still goes on (it holds every
-acknowledged write). If the discard is not confirmed the entry halts and is
+acknowledged write). A sealed
+successor goes on whatever the old master's state: the old rule rolled back when the
+old pod was still alive and the demote's 10 s deadline had passed, and V1' then
+let a master that was being deleted (its preStop running) accept writes again;
+the unreplicated tail it had acknowledged was lost when it exited (S-F1c, S-F3:
+4 acknowledged writes missing). The record's own commit deadline is enforced by
+flared. `Handover.step` also never sends V1' (rollingBack) to a pod replaced
+under the old master's name (aborted, `noRollback`). If the discard is not confirmed the entry halts and is
 asked again.
 
 The history intent a window's precomputation persisted is removed when the

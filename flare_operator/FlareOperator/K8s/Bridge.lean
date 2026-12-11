@@ -1068,6 +1068,15 @@ def readStopMarker (pod ns : String) : IO (Except String String) := do
   | .ok out => return .ok out.trim
   | .error e => return .error e
 
+/-- The pod's stop marker as a state (absent / present / unreadable): read
+    before a serving label is added, since the operator's own record of a stop
+    does not survive its restart. -/
+def readStopMarkerState (pod ns : String) : IO ServingGate.StopMarker := do
+  match ← execInPod pod ns ["bash", "-c",
+      "if [ -e /tmp/flare-serving-off ]; then printf 'present:'; cat /tmp/flare-serving-off; else printf absent; fi"] with
+  | .ok out => return ServingGate.parseStopMarker out
+  | .error _ => return .unreadable
+
 /-- Delete a pod (uid precondition) after taking it out of the clients'
     Service: the serving label goes first, so no client is sent to a pod that
     is about to stop answering. With `strict` a label that could not be taken

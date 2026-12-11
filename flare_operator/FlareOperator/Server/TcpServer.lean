@@ -83,8 +83,8 @@ initialize servingOffHookRef : IO.Ref (String → String → Option String → I
     on them (StateMachine/ServingGate `stopping`). Keyed by UID too: a pod
     re-created under the name is not the one that announced. Cleared when that
     pod's flared registers again (the restarted process). In memory: an operator restart
-    forgets it, and the pod's readiness (the preStop makes the probe fail)
-    covers the gap. -/
+    forgets it, so the operator also reads the pod's own stop marker before
+    every label add (`ServingGate.addAllowed`; unreadable = no add). -/
 initialize stoppingPodsRef : IO.Ref (List (String × String)) ← IO.mkRef []
 
 /-- the longest a registration reply waits for `registrationHookRef` -/

@@ -153,6 +153,36 @@ def labelOffReadback (uid out : String) : Except String Bool :=
     else .ok l.trim.isEmpty
   | _ => .error "its label could not be read"
 
+/-- What the pod's own stop marker (`/tmp/flare-serving-off`, written by the
+    preStop with the pod's UID, gone with the container) says now. -/
+inductive StopMarker where
+  /-- the marker file does not exist in the running container -/
+  | absent
+  /-- it exists (the content is what the preStop wrote: the pod's UID) -/
+  | present (content : String)
+  /-- it could not be read (exec failed, container restarting, odd output) -/
+  | unreadable
+  deriving Repr, BEq
+
+/-- The answer of the operator's exec (`present:<content>` / `absent`). -/
+def parseStopMarker (out : String) : StopMarker :=
+  let o := out.trim
+  if o == "absent" then .absent
+  else if o.startsWith "present:" then .present (o.drop "present:".length |>.trim)
+  else .unreadable
+
+/-- May the serving label be ADDED to the pod with `uid`? The stop announcement
+    lives in the operator's memory, which an operator restart loses; the pod's
+    own marker is the record that survives, so it is read before every add.
+    Fail closed: only a readable "no marker" allows the add. A marker that
+    exists stops it whatever it holds (it is only ever written by this
+    container's preStop, and a new container starts without it). -/
+def addAllowed (_uid : String) (m : StopMarker) : Bool :=
+  match m with
+  | .absent => true
+  | .present _ => false
+  | .unreadable => false
+
 /-- The operator answers a `serving off` that passed the authorization with
     OK only when the label is confirmed off (the patch went through and a read
     back shows the label absent for that UID). A cluster that does not manage

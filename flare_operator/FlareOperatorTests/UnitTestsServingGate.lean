@@ -112,6 +112,18 @@ def results : List (String × Bool) :=
    ("serving off read back: another pod under the name, or an unreadable answer, confirms nothing",
       labelOffReadback "u1" "u2|" matches .error _ && labelOffReadback "u1" "" matches .error _
         && labelOffReadback "u1" "u1|a|b" matches .error _),
+   ("label add: no stop marker (read) allows the add",
+      addAllowed "u1" (parseStopMarker "absent") == true),
+   ("label add: the pod's own stop marker (its UID) forbids it, e.g. after an operator restart lost the announcement",
+      addAllowed "u1" (parseStopMarker "present:u1") == false
+        && addAllowed "u1" (parseStopMarker "present:") == false
+        && addAllowed "u1" (parseStopMarker "present:u9") == false),
+   ("label add: a marker that cannot be read forbids it (fail closed)",
+      addAllowed "u1" (parseStopMarker "") == false && addAllowed "u1" (parseStopMarker "garbage") == false
+        && addAllowed "u1" .unreadable == false),
+   ("stop marker parse: absent / present with the UID",
+      parseStopMarker "absent" == .absent && parseStopMarker "present:u1" == .present "u1"
+        && parseStopMarker "present:u1\n" == .present "u1"),
    ("serving off: the label retries fit far inside the handover wait the preStop's reply allows",
       servingOffLabelAttempts * servingOffLabelRetryMs * 8 <= servingOffHandoverWaitMs)]
 

@@ -764,9 +764,16 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
       | .error e => IO.eprintln s!"[flare-operator] serving label of {p.name} not removed ({e}); the next pass retries"
     | .add =>
       if !removeOnly && added < 4 then
-        match ← Bridge.setServingLabel p.name ns p.uid true with
-        | .ok _ => added := added + 1; IO.eprintln s!"[flare-operator] serving label added to {p.name} (answers, Ready, Active in the map)"
-        | .error _ => pure ()
+        -- the stop announcement is in this operator's memory only (an
+        -- operator restart loses it); the pod's own marker is read before
+        -- every add, and an unreadable one means no label
+        let marker ← Bridge.readStopMarkerState p.name ns
+        if !ServingGate.addAllowed p.uid marker then
+          IO.eprintln s!"[flare-operator] serving label NOT added to {p.name}: its stop marker is {repr marker} (its flared is stopping, or the marker cannot be read); the next pass looks again"
+        else
+          match ← Bridge.setServingLabel p.name ns p.uid true with
+          | .ok _ => added := added + 1; IO.eprintln s!"[flare-operator] serving label added to {p.name} (answers, Ready, Active in the map, no stop marker)"
+          | .error _ => pure ()
 
 /-- The allow of a released cordon move (plan C.6): only the CURRENT leader,
     with enough lease left for the write, writes `admitted` (CAS on the record

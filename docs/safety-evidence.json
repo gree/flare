@@ -2111,9 +2111,9 @@
         "SAF-09"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; E2E/Setup.lean mirrors the chart's preStop announcement and readiness file and adds a test-only liveness failure file to the E2E StatefulSet; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; E2E/Setup.lean mirrors the chart's preStop announcement and readiness file and adds a test-only liveness failure file to the E2E StatefulSet; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -2269,9 +2269,9 @@
         "SAF-09"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -3347,9 +3347,9 @@
         "SAF-10"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -4623,9 +4623,9 @@
         "SAF-08"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement; Server/TcpServer.lean answers the line `serving off <pod>` before parsing (no FlareEvent, no reconcileStep, clusterState untouched) and calls that hook. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement; Server/TcpServer.lean answers the line `serving off <pod>` before parsing (no FlareEvent, no reconcileStep, clusterState untouched) and calls that hook. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -5124,9 +5124,9 @@
         "SAF-08"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -6241,9 +6241,9 @@
         "SAF-07"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -7025,9 +7025,9 @@
         "SAF-08"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -7813,9 +7813,9 @@
         "SAF-06"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -7986,9 +7986,9 @@
       ],
       "tasks": [],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -8134,9 +8134,9 @@
         "SAF-10"
       ],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -8434,9 +8434,9 @@
       ],
       "tasks": [],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; the chart's preStop first creates /tmp/flare-stopping (readiness fails) and tells the operator `serving off <pod>` (waits for OK, 3 s bound), then waits servingOffWaitSeconds before the unchanged drain (own role proxy, forwards delivered, quiet reading); the liveness marker comment follows flared's listen-after-open. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; the chart's preStop first creates /tmp/flare-stopping (readiness fails) and tells the operator `serving off <pod>` (waits for OK, 3 s bound), then waits servingOffWaitSeconds before the unchanged drain (own role proxy, forwards delivered, quiet reading); the liveness marker comment follows flared's listen-after-open. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {
@@ -8732,9 +8732,9 @@
       ],
       "tasks": [],
       "review": {
-        "commit": "4edaec93a38578f2e4899bbd22065238896c4c85",
-        "date": "2026-12-11",
-        "note": "Change-impact note for fix/client-serving-gate (4edaec93), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered)."
+        "commit": "75fc27b87d3639c3e2bdee90fc90f4433e6f1fdf",
+        "date": "2026-12-12",
+        "note": "Change-impact note for fix/client-serving-gate (75fc27b8), claim unchanged: the clients' Service selector (serving label) and the pod's stop sequence only; Main.lean only adds the stop announcement of a flared (servingOffHookRef: remembers the pod in stoppingPodsRef and takes its serving label off) and passes it to the serving-label decision (runServingLabels, StateMachine/ServingGate `stopping`); the registration hook also ends an earlier announcement. No topology map, fence, handover, epoch, send or promotion path is changed: the announcement only takes a label off, it is not a node-map event, and flared's listen now follows its storage open (a refused port is an unconfirmed send, retried by the next pass, as before for a send that never answered). Since 4edaec93 the stop announcement is authenticated against the API and changes nothing when the claim does not hold: it carries the pod UID, the operator checks the pod, its UID, the source address and that the pod is stopping (Terminating or its own stop marker) before it removes the label by a UID-tested patch; the topology map, fences, handovers, epochs, sends and promotions are untouched (a refused announcement changes no state)."
       },
       "status": {
         "implemented": {

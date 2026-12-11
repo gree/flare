@@ -216,7 +216,7 @@ initialize placementLastRef : IO.Ref String ← IO.mkRef ""
     two runs — whether the counter is requested ON and the digest table -/
 initialize countGateAtRef : IO.Ref Nat ← IO.mkRef 0
 initialize countGateLastRef : IO.Ref String ← IO.mkRef ""
-initialize countGateOnRef : IO.Ref (Bool × List CountGate.ImageCap) ← IO.mkRef (false, [])
+initialize countGateViewRef : IO.Ref CountGate.GateView ← IO.mkRef CountGate.GateView.initial
 
 private def nodeReplacementEnabled : IO Bool := do
   return (← IO.getEnv "FLARE_NODE_REPLACEMENT") != some "off"
@@ -744,21 +744,25 @@ private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit :=
   let last ← countGateAtRef.get
   if last != 0 && now < last + 60000 then return
   countGateAtRef.set (if now == 0 then 1 else now)
-  match ← CountGateBridge.collect crName ns now with
-  | .error e => IO.eprintln s!"[flare-operator] count gate: {e}"
-  | .ok (i, mentioned) =>
-    if !mentioned then
-      countGateOnRef.set (false, [])
-      return
-    let r := CountGate.evaluate i
-    countGateOnRef.set (i.spec.durableCount, i.spec.images)
+  let pass ← CountGateBridge.collect crName ns now
+  if let .error e := pass then IO.eprintln s!"[flare-operator] count gate: {e}"
+  let prevRequested := (← countGateViewRef.get).requested
+  -- a failed or unknown pass closes the node guard's view and the status at once
+  let (view, step) := CountGate.stepPass pass now
+  countGateViewRef.set view
+  match step with
+  | none => return
+  | some (r, i) =>
+    let requested := match pass with
+      | .ok _ => i.spec.durableCount
+      | .error _ => prevRequested
     if !(← leaseHeld) then return
-    let _ ← CountGateBridge.writeStatus crName ns r i i.spec.durableCount
+    let _ ← CountGateBridge.writeStatus crName ns r i requested
     let sig := s!"{r.gateOpen}|{r.verifiedCap}|{CountGate.refusal r}"
     if sig != (← countGateLastRef.get) then
       countGateLastRef.set sig
       IO.eprintln s!"[flare-operator] count gate: {if r.gateOpen then "open" else "refused"} (verified cap {r.verifiedCap}, {r.readers.length} reader(s)){if r.gateOpen then "" else ": " ++ CountGate.refusal r}"
-      if i.spec.durableCount && !r.gateOpen then
+      if requested && !r.gateOpen then
         Bridge.emitEvent crName ns "DurableCountRefused"
           s!"durable-count cannot be turned on: {CountGate.refusal r}" true
 
@@ -947,8 +951,7 @@ private def nodeGuardAnswer (crName ns leaseName identity : String) (stateRef : 
       | "statefulsets", "UPDATE" =>
         if r.name != s!"{crName}-nodes" then pure (NodeGuard.Verdict.allow "another StatefulSet")
         else if let some why := (← do
-            let (on, table) ← countGateOnRef.get
-            pure (CountGate.templateUpdateRefusal on table (CountGate.objectImages r.object))) then
+            pure (CountGate.viewRefusal (← countGateViewRef.get) (← IO.monoMsNow) (CountGate.objectImages r.object))) then
           -- durable count is on: a template that would start a reader below the
           -- floor is refused (design 5.7.3 item 2)
           pure (NodeGuard.Verdict.deny why)

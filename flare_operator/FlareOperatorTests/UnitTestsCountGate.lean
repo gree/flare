@@ -267,6 +267,56 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("count gate: an unknown pass reports no readers, so the gate cannot open on stale evidence",
     (replaced.1.map fun ps => (evaluate (pods ps)).gateOpen) == none
       && (happy.1.map fun ps => (evaluate (pods ps)).gateOpen) == some false)]
+  -- the node guard's view of the last pass: unknown at once, re-opened only by a complete pass
+  let goodPass : Except String (Input × Bool) := .ok (good, true)
+  let (vOpen, stOpen) := stepPass goodPass 1000
+  let statusGate (st : Option (Result × Input)) : String :=
+    match st with
+    | some (r, i) => ((r.toStatusJson i "t").getObjValAs? String "gate").toOption.getD "?"
+    | none => "none"
+  let tpl := [img 'c']   -- a below-floor template: refused while on, when the view is fresh
+  let admitted (v : GateView) (now : Nat) : Bool := (viewRefusal v now [img 'a']).isNone
+  r := r ++ [("count gate view: a complete pass is known and on; status gate open; a good template is admitted, a below-floor one refused",
+    vOpen == .known true table 1000 && statusGate stOpen == "open"
+      && admitted vOpen 2000 && (viewRefusal vOpen 2000 tpl).isSome)]
+  -- open -> list failure -> closed
+  let (vFail, stFail) := stepPass (.error "pods: kubectl timed out") 61000
+  r := r ++ [("count gate view: open -> a pod list failure -> unknown, status refused, admission refuses even a good template",
+    vFail == .unknown "pods: kubectl timed out" && statusGate stFail == "refused"
+      && !admitted vFail 61001 && (viewRefusal vFail 61001 [img 'a']).isSome
+      && !(stFail.map (·.1.gateOpen)).getD true)]
+  -- open -> incarnation mismatch -> closed (the bridge turns reconcilePass none into the error)
+  let idA : PodIdent := { name := "n-0", uid := "u1", imageId := img 'a', containerId := "c1" }
+  let idB : PodIdent := { name := "n-1", uid := "u3", imageId := img 'a', containerId := "c3" }
+  let idNew : PodIdent := { idA with uid := "u2" }
+  let passOf (before after : Option (List PodIdent)) : Except String (Input × Bool) :=
+    match (reconcilePass before after [(idA, (some 1, 1900))] [] 2000).1 with
+    | some ps => .ok ({ good with pods := ps }, true)
+    | none => .error "pods: the pod set or an identity changed during the pass"
+  let (vMis, stMis) := stepPass (passOf (some [idA]) (some [idNew])) 121000
+  r := r ++ [("count gate view: open -> an incarnation mismatch -> unknown, status refused, admission refuses",
+    (match vMis with | .unknown _ => true | _ => false) && statusGate stMis == "refused" && !admitted vMis 121001)]
+  -- open -> added pod -> closed
+  let (vAdd, stAdd) := stepPass (passOf (some [idA]) (some [idA, idB])) 121000
+  r := r ++ [("count gate view: open -> a pod added during the pass -> unknown, status refused, admission refuses",
+    (match vAdd with | .unknown _ => true | _ => false) && statusGate stAdd == "refused" && !admitted vAdd 121001)]
+  -- API error with old evidence: the old evidence is gone, and would have expired anyway
+  r := r ++ [("count gate view: after an API error the old evidence is not used; known evidence expires by itself",
+    !admitted (stepPass (.error "CR read failed") 62000).1 62001
+      && admitted vOpen (1000 + viewMaxAgeMs) && !admitted vOpen (1000 + viewMaxAgeMs + 1)
+      && !admitted vOpen 999 && !admitted GateView.initial 0)]
+  -- a fresh good pass re-opens
+  let (vBack, stBack) := stepPass goodPass 181000
+  r := r ++ [("count gate view: a fresh complete pass after the failure re-opens the view and the status",
+    vBack == .known true table 181000 && statusGate stBack == "open" && admitted vBack 182000
+      && (match stepPass (passOf (some [idA, idB]) (some [idB, idA])) 181000 with
+            | (.known _ _ _, some _) => true
+            | _ => false))]
+  -- a cluster that never mentions the gate is known off: nothing is refused while fresh
+  let (vOff, stOff) := stepPass (.ok (emptyInput, false)) 5000
+  r := r ++ [("count gate view: a cluster that does not use the gate is known off (no status), admitted while fresh, refused once expired",
+    vOff == .known false [] 5000 && statusGate stOff == "none" && admitted vOff 6000
+      && !admitted vOff (5000 + viewMaxAgeMs + 1))]
   return r
 
 end FlareOperator.UnitTestsCountGate

@@ -278,6 +278,70 @@ def templateUpdateRefusal (on : Bool) (table : List ImageCap) (images : List Str
     if bad.isEmpty then none
     else some s!"durable count is on: the template would start a reader below the floor ({String.intercalate "; " bad}); lowering it needs the purge proof (DowngradeState)"
 
+/-! ## What the node guard may rely on between two passes
+
+  The guard (template admission) never reads the cluster itself: it relies on the
+  last pass. That memory is a state with an explicit UNKNOWN. Any pass that fails or
+  cannot say (a list failure, a pod set or incarnation that moved, an API error)
+  makes it unknown at once; it is `known` again only by a later complete pass; and
+  a known state is not used once it is older than `viewMaxAgeMs`. -/
+
+/-- how long one pass may be relied on: three of the 60 s passes -/
+def viewMaxAgeMs : Nat := 180000
+
+inductive GateView where
+  /-- no complete pass since the last failure (or since start) -/
+  | unknown (why : String)
+  /-- the last pass was complete, at `since` (mono ms): is the counter requested ON,
+      and the digest table (a cluster that never mentions the gate: off, empty) -/
+  | known (on : Bool) (table : List ImageCap) (since : Nat)
+  deriving Repr, BEq
+
+def GateView.initial : GateView := .unknown "no complete pass of the count gate yet"
+
+instance : Inhabited GateView := ⟨GateView.initial⟩
+
+/-- is the counter requested ON, as far as the last complete pass says -/
+def GateView.requested : GateView → Bool
+  | .known on _ _ => on
+  | .unknown _ => false
+
+/-- The evidence a pass stands on, or why none: expired also when `since` is in the future. -/
+def GateView.fresh (v : GateView) (nowMs : Nat) : Bool :=
+  match v with
+  | .known _ _ since => since ≤ nowMs && nowMs ≤ since + viewMaxAgeMs
+  | .unknown _ => false
+
+/-- The Result that stands for a pass that could not be completed: nothing is
+    verified and the gate is closed. -/
+def unknownResult (why : String) : Result :=
+  let e : Entry := { kind := "pass", name := "readers", cap := none, source := "none", why := s!"the observation pass failed: {why}" }
+  { readers := [e], verifiedCap := 0, unknown := [e], gateOpen := false }
+
+def emptyInput : Input :=
+  { generation := 0, observedGeneration := 0, pods := [], refs := [], spec := {} }
+
+/-- One pass → the next view and, when the cluster uses the gate (or the pass
+    failed), the Result to record. A failed pass is unknown immediately and
+    whatever stood before is dropped. -/
+def stepPass (pass : Except String (Input × Bool)) (nowMs : Nat) : GateView × Option (Result × Input) :=
+  match pass with
+  | .error e => (.unknown e, some (unknownResult e, emptyInput))
+  | .ok (i, false) => (.known false [] nowMs, none)
+  | .ok (i, true) => (.known i.spec.durableCount i.spec.images nowMs, some (evaluate i, i))
+
+/-- The template update a reviewed object asks for, judged on the view: unknown or
+    expired is refused (whether or not the counter is on); otherwise as
+    `templateUpdateRefusal`. (None = allowed.) -/
+def viewRefusal (v : GateView) (nowMs : Nat) (images : List String) : Option String :=
+  match v with
+  | .unknown why =>
+    some s!"the durable-count gate state is unknown ({why}); template updates are refused until a complete pass"
+  | .known on table _ =>
+    if !v.fresh nowMs then
+      some "the durable-count gate evidence is expired; template updates are refused until a fresh complete pass"
+    else templateUpdateRefusal on table images
+
 /-! ## Downgrade (5.7.5)
 
   clean -> emitting -> purging -> purgedVerified -> clean. The old binary is kept

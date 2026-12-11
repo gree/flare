@@ -574,12 +574,14 @@ jobs:
           # out on the multinode cluster (40729612644: "failed to create
           # fsnotify watcher: too many open files" cut the S5 log follow)
           sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288
-          case "$SUITE_GROUP" in node-ops*) multi=1 ;; *) multi=0 ;; esac
+          case "$SUITE_GROUP" in node-ops*|handover-window*) multi=1 ;; *) multi=0 ;; esac
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',node-ops-'; then multi=1; fi
           # suites that live in a node-ops group but are not named node-ops-*
           # (one flared pod per worker): alone on one node their pods never schedule
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',history-continuation-handover-load\(-dropped\)\?,'; then multi=1; fi
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then multi=1; fi
+          # the 100 ms window suites (handover-window-*): three copies, one pod per labelled worker
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',handover-window-'; then multi=1; fi
           # the continuation cordon move needs a fourth data worker
           kindcfg=.github/kind/multinode.yaml
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then

@@ -4118,6 +4118,13 @@ int storage_rocksdb::history_on_map(int partition, const string& master_key, con
 		}
 		return 0;
 	}
+	if (p.gen != 0) {
+		// a window record (fenced by generation) is decided by the operator
+		// only (a discard by generation, V1' after a confirmed discard) or by
+		// its deadline: a pod that restarts after the seal is handed the map
+		// that still names the old master, which is not a rollback
+		return 0;
+	}
 	// another master: the handover was rolled back (V1') or replaced
 	this->history_discard(p.hid, "the map names another master (" + master_key + ")", r);
 	return 0;

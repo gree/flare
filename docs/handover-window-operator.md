@@ -30,8 +30,11 @@ demoting ── V1 (map tagged with g) to every pod
 │   → seal on the successor (S, master_id' are its; retried inside the 1 s sealing budget)
 │   → seal on the replicas in parallel (S, master_id' from the successor), armed for live version + 1
 │   → R4 gate: a partition with replicas needs ≥ 1 sealed replica
-promoting ── status write (guarded CAS), re-arm only if the live map moved, V2 committed through the
-│            ordinary promotion gates, tagged (g, hid), sent to every pod (the successor in it)
+promoting ── (S4-3) V2 is committed at once, with no status write and no gates inside the window:
+│            the gates were decided before it (below), the node-side open/sealed records carry a
+│            restart; re-arm only if the live map moved; V2 tagged (g, hid), sent to every pod
+│            (the successor's send is started first); the status write (promoting, V2 recorded)
+│            follows the publish
 done
 ```
 
@@ -44,6 +47,30 @@ alert below; V1' is never sent on a guess.
 `stale_leader` from any answer stops the leader (`windowSuperseded`: the process forgets its generation,
 the ConfigMap fence is dropped, CRITICAL line). Maps of the window carry `node sync <v> <g> <hid|->`
 (`TcpClient.tagMap`): V1 and V1' with `g`, V2 with `g` and the hid; every other map is untagged.
+
+## S4-3: what is inside the window
+
+Only fence → fence_report → re-validation → seal → V2 publish remain. Moved out:
+
+* **the `promoting` status write**: not written before V2 any more. Restart safety is the node side's
+  (open / sealed / committed records, the takeover classification below) and the pre-window evidence
+  (the `demoting` entry carries hid, gen, binding, V1/V2 intent). The entry is written after the publish
+  (`status write (after V2)`); a restart in between finds `demoting` + the node records and takes over.
+* **the promotion gates**: `windowPre` ends by deciding them against the state V1 will leave
+  (`WinCommitReq.precompute` → `commitChecked … precompute`): the evidence reads, the history store, the
+  fresh read of the successor and the history intent's write all run there, with the intent expecting the
+  version V2 will take (live + 2). The window's commit is `windowFastCommit`: it checks in memory that the
+  cluster map's members are what the decision was made on (`gateDigest`) and that the intents are still
+  pending, and commits V2 with the intents' ids. The successor's pod, process and copy are re-read by the
+  window's own re-validation. A decision that does not stand is dropped (with its intents) and the ordinary
+  gates run at once (the old behaviour, slower). A rollback or an abandoned handover drops it
+  (`WinCommitReq.drop`); otherwise the intent's own rule (persisted version ≥ expected, id not carried) does.
+* **the ledger write before the publish**: the tick's write of a window's V2 is made after the publish.
+* the V2 publish starts the successor's send first (`broadcastFirstKeysRef`); the ConfigMap write of the
+  publish (SAF-09 persisted-version fence) stays in front of every send.
+
+Not done: pre-established connections; V1 to the old master first (S4-4) — V1's publish, awaited by all
+pods, still sits inside the measured window.
 
 ## Fencing points (design P1-1 table)
 
@@ -100,8 +127,7 @@ Suites (`E2E/Tests/HandoverWindowE2E.lean`, registered in `E2E/Main.lean`, group
 
 ## Not in this change (see the report)
 
-* plan A: the window still contains the `promoting` status write (guarded CAS), the promotion gates'
-  authoritative-history write and the ConfigMap patch; S4-3 removes them.
+* plan A: the window still contains the V2 publish's ConfigMap write (SAF-09 fence).
 * the replicas' arm after a skipped-and-retried V2 (the armed-send retry re-arms the successor only): a
   replica armed for a version that did not go out leaves the continuation at its deadline (it rebuilds;
   nothing is lost).

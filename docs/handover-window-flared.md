@@ -95,3 +95,12 @@ Stats: `handover_window_ops 1`, `rocksdb_fence_gen`, `pod_uid` (`POD_UID`, else 
 
 * The `g` of a map is a gate at node sync only; the version/`g` pair is not yet persisted with the map.
 * `fence_report`'s `drained` reads the forward counters; it does not take the cluster write section.
+
+## A sealed record survives a restart (S4-3, E2E 48796990479 (d))
+
+A pod restarted after the seal gets the *current* map, which still names the old master (V2 is not out).
+`history_on_map` used to read that as a rollback ("the map names another master") and discarded the
+sealed record. A window record (`gen != 0`) is now ended only by the operator's discard by generation,
+the commit, or the deadline; a legacy record (`gen == 0`) keeps the old rule. Unit test
+`test_window_sealed_record_survives_a_restart_and_the_old_master_map` (the record is also reread from the
+reopened DB: it is written by one synced `_persist_generation`).

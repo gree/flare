@@ -188,6 +188,12 @@ def measureTest (c : Ctx) : IO TestResult := do
   let summary := absentSummary scan HandoverWindow.windowBoundMs
   IO.eprintln s!"# [{c.test}] {summary}"
   c.art "window.txt" summary
+  -- the targets of the design: reported, not asserted (the bound below is the suite's)
+  let nWin := scan.ms.length
+  let within := fun (b : Nat) => (scan.ms.filter (· ≤ b)).length
+  let targets := s!"master-absent window max {scan.ms.max?.getD 0} ms over {nWin}: <= 100 ms {if nWin > 0 && within 100 == nWin then "YES" else "NO"} ({within 100}/{nWin}), <= 300 ms {if nWin > 0 && within 300 == nWin then "YES" else "NO"} ({within 300}/{nWin})"
+  IO.eprintln s!"# [{c.test}] {targets}"
+  c.art "window.txt" targets
   let lines := log.splitOn "\n"
   let sealed := lines.filter fun l => containsSubstr l "successor sealed" && containsSubstr l "WINDOW"
   let legacy := lines.filter fun l => containsSubstr l "the legacy sequence is used"

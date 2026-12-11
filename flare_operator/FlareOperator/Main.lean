@@ -2833,6 +2833,67 @@ private def preCommitBarrier (promoted : List String) : IO Unit := do
 /-- the history read a proven handover's commit started beside its gate reads -/
 initialize historyEarlyLoadRef : IO.Ref (Option (Task (Except IO.Error (Option AuthoritativeHistory.Store)))) ← IO.mkRef none
 
+/-- What the gates of a promotion decide on, in one string: the members of the
+    cluster map before and after (role, state, partition, last master, former
+    slave of) and the partition size. A change in any of them means the
+    decision made before the window no longer stands. -/
+private def gateDigest (cur ucs : FlareClusterState) : String :=
+  let f := fun (s : FlareClusterState) =>
+    (s.nodeMap.map fun (k, n) =>
+      s!"{k}|{repr n.role}|{repr n.state}|{n.partition}|{n.lastMasterOf}|{n.formerSlaveOf}").toArray.qsort (· < ·) |>.toList
+  s!"{f cur}##{f ucs}##{cur.partitionSize}"
+
+/-- Remove the pending promotion intents `ids` from the history record (the
+    precomputed decision of a window that will not use it). -/
+private def dropWindowIntents (ns : String) (ids : List String) : IO Unit := do
+  if ids.isEmpty then return
+  match ← historyStoreRef.get with
+  | some st =>
+    if st.intents.any (fun i => ids.contains i.id) then
+      let crName ← historyCrRef.get
+      let ok ← persistHistory crName ns { st with intents := st.intents.filter fun i => !ids.contains i.id }
+      IO.eprintln s!"[flare-operator] WINDOW: the precomputed history intents {ids} are removed (written={ok}); the intent's own rule drops them at the next version otherwise"
+  | none => pure ()
+
+/-- Forget the precomputed decision of `partition` (the window will not use it). -/
+private def windowDropPrecommit (ns : String) (partition : Nat) : IO Unit := do
+  let l ← windowPrecommitRef.get
+  windowPrecommitRef.set (l.filter (·.partition != partition))
+  for pc in l.filter (·.partition == partition) do
+    dropWindowIntents ns pc.ids
+
+/-- THE WINDOW'S COMMIT of V2: the gates were decided before the window
+    (`commitChecked ... precompute`); here only what is cheap and in memory is
+    re-validated — the cluster map's members are what the decision was made on
+    (`gateDigest`) and the intents are still pending in the history record
+    (the successor's pod, process and copy were re-read by the window's own
+    re-validation) — and the map is committed with the intents' ids. False =
+    the decision does not stand (it is dropped, with its intents): the caller
+    runs the ordinary gates. -/
+private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareClusterState)
+    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) : IO Bool := do
+  let cur ← stateRef.get
+  let promoted := (ucs.nodeMap.filter fun kv =>
+    kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
+  let [k] := promoted | return false
+  let some pc := (← windowPrecommitRef.get).find? (·.successor == k) | return false
+  windowPrecommitRef.modify (·.filter (·.successor != k))
+  let store ← historyStoreRef.get
+  let pending := match store with
+    | some st => pc.ids.all fun id => st.intents.any (·.id == id)
+    | none => pc.ids.isEmpty
+  let same := pc.digest == gateDigest cur ucs
+  if !(same && pending) then
+    IO.eprintln s!"[flare-operator] WINDOW p{pc.partition}: the gates decided before the window do not stand (map unchanged={same}, intents pending={pending}); the ordinary gates run"
+    dropWindowIntents ns pc.ids
+    return false
+  let pendingIds := (store.map fun st => st.intents.map (·.id)).getD []
+  let st0 := FlareClusterState.rebuildPartitionMap ucs
+  let gated := { st0 with transitions := AuthoritativeHistory.keepTransitions (cur.transitions ++ pc.ids) pendingIds }
+  IO.eprintln s!"[flare-operator] PROMOTION committed: [{k}] (the gates were decided before the window; intents {pc.ids})"
+  let _ ← commitClusterState stateRef ucs.nodeMapVersion gated rb standby withheld
+  return true
+
 /-- SAF-08: commit the FSM's state only if every node it PROMOTES is still
     the incarnation that was observed this pass. Readiness and stats are
     snapshots; a flared restart or a same-name replacement after them would
@@ -2840,12 +2901,19 @@ initialize historyEarlyLoadRef : IO.Ref (Option (Task (Except IO.Error (Option A
     whole pass is dropped (not committed, not persisted); the next pass
     recomputes from fresh observations. -/
 private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs : FlareClusterState)
-    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) : IO Unit := do
+    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String)
+    (precompute : Bool := false) (curOverride : Option FlareClusterState := none) : IO Unit := do
   if (← promotionAbortedRef.get) then return
   -- a read left by a commit that returned early is never used by this one
   -- (its content would be older than the resourceVersion a later load set)
   historyEarlyLoadRef.set none
-  let cur ← stateRef.get
+  -- `precompute` (the 100 ms window's gates, decided before the window against
+  -- `curOverride`, the state V1 will leave): every check and the intent's write
+  -- run as for a commit, then nothing is committed and the decision is kept
+  -- for the window (`windowPrecommitRef`, consumed by `windowFastCommit`)
+  let cur ← match curOverride with
+    | some c => pure c
+    | none => stateRef.get
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
   if !promoted.isEmpty then
@@ -3215,6 +3283,19 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   -- it would make a real commit look like it never happened)
   let pendingIds := ((← historyStoreRef.get).map (fun st => st.intents.map (·.id))).getD []
   let gated := { gated with state := { gated.state with transitions := AuthoritativeHistory.keepTransitions (cur.transitions ++ transitionIds) pendingIds } }
+  if precompute then
+    let promotedP := (gated.state.nodeMap.filter fun kv =>
+      kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
+    match promotedP with
+    | [k] =>
+      let part := ((gated.state.lookupNode k).map (·.partition)).getD (-1)
+      if part >= 0 then
+        windowPrecommitRef.modify fun l => l.filter (·.successor != k) ++
+          [{ successor := k, partition := part.toNat, digest := gateDigest cur gated.state, ids := transitionIds,
+             expectedVersion := gated.state.nodeMapVersion }]
+        IO.eprintln s!"[flare-operator] WINDOW p{part}: the promotion gates of {k} are decided before the window (intents {transitionIds}, expected v{gated.state.nodeMapVersion})"
+    | _ => pure ()
+    return
   -- TEST SEAM (FLARE_TEST_POSTINTENT_BARRIER, a directory; inert without it):
   -- stop AFTER the intent is persisted and BEFORE the map commit (an operator
   -- restart in this window must leave the intent provably uncommitted)
@@ -3757,9 +3838,11 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
 
   -- 2b. ORDERED HANDOVER of planned master switches (before the FSM, like
   -- the repair demotions above): its successors are held like repairs.
-  let handoverHeld ← runHandovers crName ns stateRef (← ledgerRef.get)
-    (fun why => publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns why true)
-    (fun proven ucs => do
+  -- the promotion commit of an ordered handover: the ordinary gates (`pre`
+  -- false) or, for the 100 ms window, their decision before the window
+  -- (`pre`, against `curO`, the state V1 will leave)
+  let commitWith : Bool → Option FlareClusterState → Option (String × String) → FlareClusterState → IO Bool :=
+    fun pre curO proven ucs => do
       -- the pass's own aborts start afresh (runReconcileDriver resets it too)
       promotionAbortedRef.set false
       -- judged by a read at commit, not the previous pass's evidence (the
@@ -3780,13 +3863,25 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         -- standby keys are the pass's; [] here only affects read balances
         -- until the next pass's commit
         commitChecked stateRef ucs.nodeMapVersion ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns
+          (precompute := pre) (curOverride := curO)
       finally
         handoverProvenRef.set []
-      pure !(← promotionAbortedRef.get))
+      pure !(← promotionAbortedRef.get)
+  let handoverHeld ← runHandovers crName ns stateRef (← ledgerRef.get)
+    (fun why => publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns why true)
+    (fun proven ucs => commitWith false none proven ucs)
     (do ensureServiceRouting (← stateRef.get) crName ns)
     leaseHeldNow
     (fun why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why (some ks) true)
     leaseName identity
+    (fun req => match req with
+      | .precompute proven cur ucs => do
+        let ok ← commitWith true (some cur) proven ucs
+        let succ? := proven.map (·.1)
+        pure (ok && (← windowPrecommitRef.get).any fun pc => succ? == some pc.successor)
+      | .fast ucs => do
+        windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns
+      | .drop p => do windowDropPrecommit ns p; pure true)
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"
     return

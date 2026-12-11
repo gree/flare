@@ -131,6 +131,11 @@ def BroadcastTriggers.label (t : BroadcastTriggers) : String :=
     send to; read and cleared by that broadcast, so it drops one version. -/
 initialize broadcastDropKeysRef : IO.Ref (List String) ← IO.mkRef []
 
+/-- Node keys the broadcast starts its sends with (the handover's successor: the
+    one pod whose application of the map ends the master-absent window). Set
+    around the handover's own publish only. -/
+initialize broadcastFirstKeysRef : IO.Ref (List String) ← IO.mkRef []
+
 /-- THE SUCCESSOR HOLD (review decision, option B). Every send of a node map
     (`sendNodeSyncToNode` is called only from the two broadcast functions
     below) first asks this hook which node keys must NOT get `version`: the
@@ -201,7 +206,10 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   let skip := skipFile ++ (pods.filter fun p => dropKeys.contains p.toNodeKey).map (·.name)
   if !skip.isEmpty then
     IO.eprintln s!"[TopologyBroadcast] TEST SEAM: not sending v{version} to {skip}"
-  let tasks ← (pods.filter (fun p => !skip.contains p.name && !held.contains p.toNodeKey)).mapM fun pod =>
+  let firstKeys ← broadcastFirstKeysRef.get
+  let targets := pods.filter (fun p => !skip.contains p.name && !held.contains p.toNodeKey)
+  let targets := targets.filter (fun p => firstKeys.contains p.toNodeKey) ++ targets.filter (fun p => !firstKeys.contains p.toNodeKey)
+  let tasks ← targets.mapM fun pod =>
     IO.asTask (prio := .dedicated) (sendNodeSyncToNode pod.ip 12121 version nodes)
   let skippedAny := pods.any (fun p => skip.contains p.name)
   let deadline := (← IO.monoMsNow) + 15000

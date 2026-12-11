@@ -503,6 +503,33 @@ initialize handoverOwnSendsRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
     committed now (set right before commitPromote; the ledger in
     handoverRef is written only at the end of runHandovers). -/
 initialize handoverCommitBindingRef : IO.Ref (List (String × String)) ← IO.mkRef []
+/-- What the 100 ms window asks of the pass's promotion commit (Main.lean). The
+    gates of V2 (the evidence reads, the history store, the intent's write) are
+    decided BEFORE the window (`precompute`, against the state V1 will leave),
+    and the window itself only re-validates in memory and commits (`fast`); a
+    precomputation that no longer holds is dropped (`drop`) and the ordinary
+    gates run. -/
+inductive WinCommitReq where
+  /-- (proven successor and its pod UID) (the state after V1) (the state V2 makes) -/
+  | precompute (proven : Option (String × String)) (cur ucs : FlareClusterState)
+  /-- commit V2 (the state it makes) when the precomputation of that successor still holds -/
+  | fast (ucs : FlareClusterState)
+  /-- forget the precomputation of the partition (rolled back, abandoned) -/
+  | drop (partition : Nat)
+
+/-- The decision of V2's gates made BEFORE the 100 ms window (`WinCommitReq.precompute`):
+    the successor, its partition, what the decision was made on (`digest`), the
+    history intents persisted for it (their ids go into V2's transitions) and the
+    version V2 was expected to take. Consumed by the window's commit. -/
+structure WindowPrecommit where
+  successor : String
+  partition : Nat
+  digest : String
+  ids : List String
+  expectedVersion : Nat
+
+initialize windowPrecommitRef : IO.Ref (List WindowPrecommit) ← IO.mkRef []
+
 /-- A3b: the replacement of a stopped successor promotes a replica that
     COMMITTED the continued history (key, master_id, E'): the authoritative
     history still names E, so the commit-time reading says "rejoining"; this

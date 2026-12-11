@@ -253,7 +253,10 @@ def heldSuccessorKeys : IO (List String) := do
     named (they are the one map a held successor is sent). -/
 def withOwnSends {α : Type} (xs : List (String × Nat)) (act : IO α) : IO α := do
   handoverOwnSendsRef.set xs
-  try act finally handoverOwnSendsRef.set []
+  broadcastFirstKeysRef.set (xs.map (·.1))
+  try act finally
+    handoverOwnSendsRef.set []
+    broadcastFirstKeysRef.set []
 
 /-- The pass, once per pass and only while a send was withheld from a held
     successor (`heldBackRef`): reads the successor again (one `stats` per held
@@ -990,7 +993,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     (repairLed : ReplicaRepair.Ledger) (publish : String → IO Bool)
     (commitPromote : Option (String × String) → FlareClusterState → IO Bool)
     (route : IO Unit) (renew : IO Bool) (publishTo : String → List String → IO Bool)
-    (leaseName identity : String) : IO (List String) := do
+    (leaseName identity : String) (winCommit : WinCommitReq → IO Bool) : IO (List String) := do
   let contOn ← historyContinuationOn
   -- the 100 ms window's sequence (off unless FLARE_OPERATOR_HANDOVER_WINDOW=on; needs the continuation)
   let winOn := contOn && WindowProto.windowEnabled (← IO.getEnv "FLARE_OPERATOR_HANDOVER_WINDOW")
@@ -1421,7 +1424,22 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let mut act := act
       if winOn && e.phase == .requested && e1.phase == .demoting && act == .send && e1.gen == 0 then
         match ← stepTimed s!"HANDOVER p{e.partition}" "window pre-steps" <| windowPre crName ns identity leaseName st e1 pods repairDests with
-        | .ready ew => e1 := ew
+        | .ready ew =>
+          e1 := ew
+          -- the promotion gates of V2 are decided now, against the state V1 will
+          -- leave, so that nothing but a cheap re-validation is left for the
+          -- window (a decision that does not stand later is dropped and the
+          -- ordinary gates run then)
+          let live ← stateRef.get
+          let v1State := { Handover.apply live ew with nodeMapVersion := live.nodeMapVersion + 1 }
+          let ucsP := { Handover.apply v1State { ew with phase := .promoting, drainProven := true } with
+                        nodeMapVersion := live.nodeMapVersion + 2 }
+          handoverCommitBindingRef.set [(ew.successor, ew.successorBinding)]
+          handoverContinuedHistoryRef.set []
+          let okP ← stepTimed s!"HANDOVER p{e.partition}" "window pre-steps: promotion gates (before the window)" <|
+            winCommit (.precompute (some (ew.successor, (succPod.map (·.uid)).getD "")) v1State ucsP)
+          if !okP then
+            IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the promotion gates could not be decided before the window; they run inside it"
         | .legacy why =>
           IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the legacy sequence is used ({why})"
         | .wait why =>
@@ -1717,7 +1735,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             act := if advance then .send else .none
       -- (the write is its own statement: an action inside the condition of an
       -- `if` is run before the condition, so it was made in every tick)
-      if HandoverDrive.recordBeforeCommit act e1 then
+      -- (a window entry is not written here: the node-side open/sealed records and
+      -- the intent decided before the window carry a restart; the entry is written
+      -- after V2, design revision 3 §S4-3)
+      if HandoverDrive.recordBeforeCommit act e1 && e1.gen == 0 then
         if !(← durable e1) then
           e1 := e
           act := .none
@@ -1738,8 +1759,15 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
         handoverContinuedHistoryRef.set (if !e1.fencedOut.isEmpty && !e1.contMasterId.isEmpty && !e1.toEpoch.isEmpty
           then [(e1.successor, e1.contMasterId, e1.toEpoch)] else [])
-        let ok ← stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
-          commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
+        -- a window entry: the gates were decided before the window; only the
+        -- cheap re-validation runs here (false = the ordinary gates)
+        let fastDone ← if e1.gen > 0 then
+            stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before the window)" <|
+              winCommit (.fast (Handover.apply before e1))
+          else pure false
+        let ok ← if fastDone then pure true else
+          stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
+            commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
         let after ← stateRef.get
         let promoted := (after.lookupNode e1.successor).any (·.role == FlareRole.Master)
           && after.nodeMapVersion != before.nodeMapVersion
@@ -1803,6 +1831,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           act := .none
         else if WindowProto.mayRollBackMap res false then
           windowSuccessorSilence crName ns e.partition true ""
+          let _ ← winCommit (.drop e.partition)
           e1 := { e1 with winDiscarded := true }
         else
           windowSuccessorSilence crName ns e.partition false s!"discard {repr res}"
@@ -1940,7 +1969,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     pendingCloseRef.modify (· ++ closeLines)
     -- the versions just sent and the other phase changes (the phase that
     -- asked for each map was saved before it was committed)
-    if out != before || (← handoverDirtyRef.get) then
+    -- a window's V2 is written AFTER it is published (the node-side records and the
+    -- intent decided before the window carry a restart in between)
+    let winV2 := v2Sent.any fun (p, _) => out.entries.any fun x => x.partition == p && x.gen > 0
+    if !winV2 && (out != before || (← handoverDirtyRef.get)) then
       let _ ← persist out
     if sent then
       -- the master-absent window (E2E NodeOpsSwitch reads these lines: E2E/AbsentWindow.lean):
@@ -2064,6 +2096,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       for (p, st0) in v2Sent do
         if confirmed then
           IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
+      if winV2 && (out != before || (← handoverDirtyRef.get)) then
+        let _ ← stepTimed "HANDOVER" "status write (after V2)" (persist out)
       -- the 100 ms window: V1 is out. The old master is fenced and drained on
       -- its own node (`fence_report`), re-validated, and the successor and the
       -- replicas are sealed — then the loop goes on at once with V2

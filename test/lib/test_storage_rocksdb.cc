@@ -9564,6 +9564,37 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cut_assert_false(storage_rocksdb::parse_pending("v2 open 3 replica h 0 s:1 e1 e2 5 - 9 i 0", parsed));
 	}
 
+	// (d) of the first measurement: a sealed record survives a restart AND the map
+	// a restarted pod is handed (it still names the old master) does not discard
+	// it; only the operator's discard by generation (or the deadline) ends it.
+	void test_window_sealed_record_survives_a_restart_and_the_old_master_map() {
+		win_fixture f;
+		win_open(f, 20, 6);
+		string res;
+		storage_rocksdb::pending_history out, p;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-seal-d", 6), out, res));
+		storage_rocksdb::seal_args sa = win_replica_seal(f, "w-seal-d", 6, 20, 2000);
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(500), p.seq);
+		cut_assert_true(f.s->follow_paused());
+		// the map at the restart names the old master
+		cut_assert_equal_int(0, f.s->history_on_map(0, "old:12121", "me:12121", 5));
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cut_assert_true(f.s->follow_paused());
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		drop_rocksdb(f.s, win_dir);
+	}
+
 	// The successor: seal decides S and master_id' from its own cursor under the
 	// lock, records the old master's L and the fence evidence, and the commit at
 	// V2 writes the continuation record with caught_up (cursor == L).

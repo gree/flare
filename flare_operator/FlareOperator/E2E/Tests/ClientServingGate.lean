@@ -24,10 +24,23 @@
   - the idle baseline (same load, no operation) is the reference.
 
   Scenarios (PVC and tmpfs): idle baseline; delete of the replica; delete of
-  the master (ordered handover); rolling restart of the StatefulSet (the
-  operator's rolling, slaves first, the master after its handover); a flared
-  restarted inside its pod whose storage open is delayed by the test seam
-  FLARE_TEST_STORAGE_OPEN_DELAY_FILE (it listens and answers nothing for 45 s).
+  the master by the supported path (the node guard refuses the first delete
+  as a handover request; the operator hands the partition over; the retried
+  delete passes); rolling restart of the StatefulSet (the operator's rolling,
+  slaves first, the master after its handover); a flared stopped by the
+  kubelet inside its pod (a liveness failure: preStop first, then SIGTERM, the
+  pod stays; the storage open of the new flared is delayed 45 s by the test
+  seam FLARE_TEST_STORAGE_OPEN_DELAY_FILE) — a PLANNED stop: 0 errors; and a
+  hard crash of a flared (SIGABRT by the seam FLARE_TEST_CRASH_FILE, no
+  preStop, same slow open) — it cannot be announced: connections must fail
+  fast, never hang; errors are allowed and reported, no request may wait
+  over 2 s.
+
+  The master-absent window of a handover (the handover-window issue's) is read
+  from the operator's log with its wall-clock span. A request that was in
+  flight during a window is judged apart (it may wait the window plus 2 s) and
+  reported apart; every other request must stay within 2 s, so the window can
+  not mask a wait that is this issue's. The total p95/p99/max stays reported.
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -53,11 +66,16 @@ def openDelayFile : String := "/data/open-delay-ms"
 
 def openDelayMs : Nat := 45000
 
+/-- the crash seam's file (the container's own file system: the restarted
+    flared must not find it) -/
+def crashFile : String := "/tmp/flare-test-crash"
+
 def gateCfg (name : String) (tmpfs : Bool) : ClusterConfig :=
   { NodeOpsSwitch.cfgOf name tmpfs (!tmpfs) with
     nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
     servingOffWaitSeconds := 10,
-    flaredEnv := [("FLARE_TEST_STORAGE_OPEN_DELAY_FILE", openDelayFile)] }
+    flaredEnv := [("FLARE_TEST_STORAGE_OPEN_DELAY_FILE", openDelayFile),
+                  ("FLARE_TEST_CRASH_FILE", crashFile)] }
 
 def lbName (c : Ctx) : String := s!"{c.cfg.name}-clients-lb"
 def lbHost (c : Ctx) : String := s!"{lbName c}.{c.cfg.«namespace»}.svc.cluster.local"
@@ -97,11 +115,25 @@ def baselineAct (c : Ctx) (_ : Placement) : IO (Except String String) := do
   discard <| observe c 40 (pure false)
   return .ok "no operation: 40 s of the same load"
 
+/-- `kubectl delete pod` as the operator's node guard supports it: a master's
+    first delete is refused as a handover request (`handing the partition
+    over`), the operator hands the partition over, and the retried delete is
+    allowed once the pod is no longer the master. Anything else refused is an
+    error of the test. -/
 def deleteAct (target : Placement → PodRow) (c : Ctx) (p : Placement) : IO (Except String String) := do
   let t := target p
-  match ← kubectlLong 180 ["delete", "pod", t.name, "-n", c.cfg.«namespace», "--wait=false"] with
+  let ns := c.cfg.«namespace»
+  match ← kubectlLong 180 ["delete", "pod", t.name, "-n", ns, "--wait=false"] with
   | .ok _ => return .ok s!"delete of {t.name} accepted"
-  | .error e => return .error s!"delete failed: {e.take 200}"
+  | .error e =>
+    if !containsSubstr e "handing the partition over" then
+      return .error s!"delete failed: {e.take 200}"
+    for i in [0:60] do
+      IO.sleep 3000
+      match ← kubectlLong 180 ["delete", "pod", t.name, "-n", ns, "--wait=false"] with
+      | .ok _ => return .ok s!"delete of {t.name} accepted after the handover request ({i + 1} retries)"
+      | .error _ => pure ()
+    return .error s!"the delete of {t.name} was refused as a handover request for 180 s"
 
 def rollingAct (c : Ctx) (_ : Placement) : IO (Except String String) := do
   match ← kubectl ["rollout", "restart", s!"statefulset/{c.cfg.name}-nodes", "-n", c.cfg.«namespace»] with
@@ -111,25 +143,9 @@ def rollingAct (c : Ctx) (_ : Placement) : IO (Except String String) := do
       return .error "the StatefulSet rollout did not complete within 900 s"
     return .ok "rollout restart complete"
 
-/-- a flared restarted inside its pod with a slow storage open: the replica's
-    container gets SIGTERM after the delay file is written; the new flared
-    registers, listens and opens nothing for `openDelayMs`. The pod must be
-    off the client Service for all of it. -/
-def restartAct (c : Ctx) (p : Placement) : IO (Except String String) := do
-  let ns := c.cfg.«namespace»
-  let pod := p.replica.name
-  match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", s!"echo {openDelayMs} > {openDelayFile}"] with
-  | .error e => return .error (notSetUp s!"the delay file could not be written: {e.take 200}")
-  | .ok _ => pure ()
-  let restarts0 := (← podRestartCount c pod).getD 0
-  match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", "kill -TERM 1"] with
-  | .error e => return .error (notSetUp s!"flared could not be restarted in {pod}: {e.take 200}")
-  | .ok _ => pure ()
-  let restarted ← waitForCondition s!"the container of {pod} restarted" 120 do
-    return (← podRestartCount c pod).getD 0 > restarts0
-  if !restarted then return .error (notSetUp "the container did not restart")
-  -- the slow window: every second the pod's label and readiness; the pod is
-  -- Not Ready and must be unlabelled (the load runs on)
+/-- every second for the slow open of a restarted flared: the pod's label and
+    readiness (the load runs on). Returns (labelled while not Ready, samples). -/
+def watchSlowOpen (c : Ctx) (pod : String) : IO (Nat × Nat) := do
   let mut labelledNotReady := 0
   let mut samples := 0
   for _ in [0:(openDelayMs / 1000 - 5)] do
@@ -139,19 +155,89 @@ def restartAct (c : Ctx) (p : Placement) : IO (Except String String) := do
     if sv.contains pod && !ready then labelledNotReady := labelledNotReady + 1
     c.art "window.txt" s!"{← epochNow} {pod} serving={sv.contains pod} containerReady={ready}"
     IO.sleep 1000
+  return (labelledNotReady, samples)
+
+/-- a flared stopped by the KUBELET inside its pod (planned: a liveness
+    failure — the probe fails while /tmp/flare-test-liveness-fail exists, as
+    for a hung flared): preStop runs first (it tells the operator, which takes
+    the serving label off, and waits for the client LoadBalancer), then SIGTERM,
+    and the container restarts in the SAME pod, which is not Terminating. The
+    new flared opens its storage slowly (45 s) and listens only after it. The
+    pod must be out of client traffic before the old flared stops and for all
+    of the slow open: 0 errors. -/
+def plannedRestartAct (c : Ctx) (p : Placement) : IO (Except String String) := do
+  let ns := c.cfg.«namespace»
+  let pod := p.replica.name
+  match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", s!"echo {openDelayMs} > {openDelayFile}"] with
+  | .error e => return .error (notSetUp s!"the delay file could not be written: {e.take 200}")
+  | .ok _ => pure ()
+  let restarts0 := (← podRestartCount c pod).getD 0
+  match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", "touch /tmp/flare-test-liveness-fail"] with
+  | .error e => return .error (notSetUp s!"the liveness failure could not be set up in {pod}: {e.take 200}")
+  | .ok _ => pure ()
+  let restarted ← waitForCondition s!"the container of {pod} stopped by the kubelet and restarted" 300 do
+    return (← podRestartCount c pod).getD 0 > restarts0
+  if !restarted then return .error (notSetUp "the kubelet did not restart the container")
+  let (labelledNotReady, samples) ← watchSlowOpen c pod
   let log ← kubectlLogsLabel s!"statefulset.kubernetes.io/pod-name={pod}" ns 2000
   if !(containsSubstr log "TEST SEAM: opening the storage is delayed") then
     return .error (notSetUp "the restarted flared did not report the open delay (the seam is not in this image?)")
-  -- a label seen on a pod that is not Ready can be the pass that has not yet
-  -- removed it; more than a few samples is the gate not working
+  -- the stop was announced: the operator took the label off at the preStop's
+  -- call, not only at a later pass
+  let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
+  if !(containsSubstr opLog s!"serving label cleared on {pod} (its flared announced it is stopping)") then
+    return .error s!"the operator never received the stop announcement of {pod}'s preStop"
   if labelledNotReady > 3 then
     return .error s!"the pod {pod} kept the serving label while not Ready in {labelledNotReady} of {samples} samples of its slow open"
-  return .ok s!"flared restarted in {pod}; slow open {openDelayMs} ms; {labelledNotReady} of {samples} samples labelled while not Ready"
+  return .ok s!"flared stopped by the kubelet in {pod} (preStop announced); slow open {openDelayMs} ms; {labelledNotReady} of {samples} samples labelled while not Ready"
+
+/-- a HARD CRASH of the replica's flared (SIGABRT at its next connection: no
+    preStop, nothing announced) with the same slow open of the new one. The
+    old flared's connections end at once and the new one listens only after
+    its storage is open, so a client is refused fast and never left waiting;
+    until the operator takes the label off (registration of the new flared)
+    clients are sent to it and fail — allowed here, bounded: no request over
+    2 s (the test's verdict). -/
+def crashAct (c : Ctx) (p : Placement) : IO (Except String String) := do
+  let ns := c.cfg.«namespace»
+  let pod := p.replica.name
+  match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", s!"echo {openDelayMs} > {openDelayFile}"] with
+  | .error e => return .error (notSetUp s!"the delay file could not be written: {e.take 200}")
+  | .ok _ => pure ()
+  let restarts0 := (← podRestartCount c pod).getD 0
+  match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", s!"touch {crashFile}"] with
+  | .error e => return .error (notSetUp s!"the crash could not be set up in {pod}: {e.take 200}")
+  | .ok _ => pure ()
+  let restarted ← waitForCondition s!"the container of {pod} crashed and restarted" 120 do
+    return (← podRestartCount c pod).getD 0 > restarts0
+  if !restarted then return .error (notSetUp "the container did not crash/restart")
+  let (labelledNotReady, samples) ← watchSlowOpen c pod
+  return .ok s!"flared crashed in {pod} (SIGABRT); slow open {openDelayMs} ms; {labelledNotReady} of {samples} samples labelled while not Ready"
+
+/-- The wall-clock spans (µs since the epoch) of the master-absent windows in
+    the operator's log (read with timestamps); a window that never closed
+    lasts to the end of time. -/
+def windowSpansUs (c : Ctx) : IO (List (Nat × Nat)) := do
+  let log ← match ← kubectl ["logs", "-l", s!"app={c.cfg.operatorName}", "-n", c.cfg.«namespace», "--timestamps", "--tail=60000"] with
+    | .ok o => pure o
+    | .error _ => pure ""
+  let toUs := fun (stamp : String) => do
+    match ← hostCmd "date" ["-u", "-d", stamp, "+%s%6N"] with
+    | .ok o => pure (o.trim.toNat?)
+    | .error _ => pure none
+  let mut out := []
+  for (o, cl) in AbsentWindow.stampSpans log do
+    let some a ← toUs o | continue
+    let b ← match cl with
+      | some t => pure ((← toUs t).getD 0)
+      | none => pure 99999999999999999
+    out := out ++ [(a, b)]
+  return out
 
 /-- One scenario under the load; `handover`: a master switch is part of it
     (its window is allowed on top of 2 s and reported apart). -/
 def gateTest (c : Ctx) (title : String) (handover : Bool)
-    (act : Ctx → Placement → IO (Except String String)) : IO TestResult := do
+    (act : Ctx → Placement → IO (Except String String)) (errorsAllowed : Bool := false) : IO TestResult := do
   match ← c.placement with
   | .error e => return .fail e
   | .ok p =>
@@ -182,10 +268,17 @@ def gateTest (c : Ctx) (title : String) (handover : Bool)
     let st := loadStats res
     c.art "report.txt" (st.summary "lb")
     c.event (st.summary "lb")
-    -- the master-absent windows of this test's handovers (operator log)
+    -- the master-absent windows of this test's handovers (operator log): the
+    -- requests in flight during one are judged and reported apart
     let absent := AbsentWindow.scan (← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000)
-    let windowMs := if handover then (absent.ms.foldl max 0) else 0
-    c.art "report.txt" s!"handover contribution (apart): master-absent windows {absent.describe}; allowance {windowMs} ms on top of 2 s; requests over 2 s: {st.over2s}, max {st.maxUs / 1000} ms"
+    let windowMs := absent.ms.foldl max 0
+    let spans ← windowSpansUs c
+    let (outside, inWin) := splitByWindows res spans
+    let stOut := loadStats outside
+    let stIn := loadStats inWin
+    c.art "report.txt" s!"handover contribution (apart): master-absent windows {absent.describe}; {inWin.recs.length} request(s) in flight during a window: max {stIn.maxUs / 1000} ms, over 2 s {stIn.over2s}, errors {stIn.errors}; allowance for them {windowMs} ms on top of 2 s"
+    c.art "report.txt" (stOut.summary "lb outside the windows")
+    c.event s!"requests outside the handover windows: over 100 ms {stOut.over100Ms}, p95 {stOut.p95Us / 1000} ms, p99 {stOut.p99Us / 1000} ms, max {stOut.maxUs / 1000} ms; in a window: {inWin.recs.length}, max {stIn.maxUs / 1000} ms"
     -- acknowledged writes missing on the final master and replica
     let acks : List WriteRec := (res.recs.filter (·.ack)).map (·.toWrite)
     let ps := (← c.pods).getD []
@@ -205,10 +298,13 @@ def gateTest (c : Ctx) (title : String) (handover : Bool)
     if !opOk then fails := fails ++ [notSetUp s!"the operation did not complete: {opDetail}"]
     if !red then fails := fails ++ [notSetUp "the cluster did not return to a healthy, fully serving pair"]
     if st.total == 0 then fails := fails ++ [unobservable "the load recorded no request"]
-    if st.errors != 0 then fails := fails ++ [s!"{st.errors} request error(s) {st.errorKinds}"]
+    if st.errors != 0 && !errorsAllowed then fails := fails ++ [s!"{st.errors} request error(s) {st.errorKinds}"]
     if missing != 0 then fails := fails ++ [s!"{missing} acknowledged write(s) missing on the master/replica copies"]
     if !unreadable.isEmpty then fails := fails ++ [unobservable s!"copies not readable: {unreadable}"]
-    if let some v := st.latencyViolation "lb" (2000000 + windowMs * 1000) then fails := fails ++ [v]
+    -- outside the windows: 2 s, whatever the scenario. In a window: the
+    -- window plus 2 s (a window the log did not measure counts as unmeasured).
+    if let some v := stOut.latencyViolation "lb outside the handover windows" 2000000 then fails := fails ++ [v]
+    if let some v := stIn.latencyViolation "lb in a handover window" (2000000 + (if handover then windowMs * 1000 else 0)) then fails := fails ++ [v]
     return if fails.isEmpty then .pass else .fail (String.intercalate "; " fails)
 
 def suiteFor (tmpfs : Bool) : TestSuite :=
@@ -233,8 +329,10 @@ def suiteFor (tmpfs : Bool) : TestSuite :=
          run := gateTest (t "g2-master") "kubectl delete pod (master)" true (deleteAct (·.master)) },
        { name := "G3: rolling restart of the StatefulSet (the operator's rolling: serving label off before each delete)",
          run := gateTest (t "g3-rolling") "kubectl rollout restart statefulset" true rollingAct },
-       { name := "G4: flared restarted inside its pod with a 45 s storage open: the pod carries no serving label, no request waits on it",
-         run := gateTest (t "g4-restart") "flared restarted in the replica's pod, storage open delayed 45 s" false restartAct }] }
+       { name := "G4: flared stopped by the kubelet inside its pod (preStop, then SIGTERM; a 45 s storage open follows): planned, 0 errors, the pod carries no serving label and no request waits on it",
+         run := gateTest (t "g4-planned-restart") "flared stopped by the kubelet in the replica's pod (liveness failure), storage open delayed 45 s" false plannedRestartAct },
+       { name := "G5: flared crashes (SIGABRT, nothing announced) with a 45 s storage open after: connections fail fast and never hang (errors allowed, none over 2 s)",
+         run := gateTest (t "g5-crash") "flared crashed in the replica's pod, storage open delayed 45 s" false crashAct (errorsAllowed := true) }] }
 
 def suites : List TestSuite := [suiteFor false, suiteFor true]
 

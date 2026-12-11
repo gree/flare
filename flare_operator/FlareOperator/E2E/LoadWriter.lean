@@ -403,4 +403,19 @@ def LoadStats.latencyViolation (s : LoadStats) (name : String) (limitUs : Nat :=
     some s!"{name}: a request waited {s.maxUs / 1000} ms (limit {limitUs / 1000} ms; {s.over2s} request(s) over 2 s)"
   else none
 
+/-- A request that was in flight while a master-absent window of a handover
+    was open (wall clock µs; `marginUs` widens each span for the clocks of the
+    operator, the load pod and the host). -/
+def LoadRec.inWindow (r : LoadRec) (spans : List (Nat × Nat)) (marginUs : Nat) : Bool :=
+  spans.any fun (a, b) => r.t0 ≤ b + marginUs && r.t1 + marginUs ≥ a
+
+/-- The requests apart: `(outside every window, in a window)`. The window's
+    wait is the handover-window issue's; everything outside it is this
+    issue's, and the two are judged and reported separately. -/
+def splitByWindows (res : LoadResult) (spans : List (Nat × Nat)) (marginUs : Nat := 1000000) :
+    LoadResult × LoadResult :=
+  let inW := res.recs.filter (·.inWindow spans marginUs)
+  let out := res.recs.filter (fun r => !r.inWindow spans marginUs)
+  ({ res with recs := out }, { res with recs := inW })
+
 end FlareOperator.E2E.NodeOps

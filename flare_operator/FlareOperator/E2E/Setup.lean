@@ -473,6 +473,13 @@ def statefulSetYaml (cfg : ClusterConfig) : String :=
                   - -c
                   - |
                     t0=$(date +%s); end=$(( t0 + {cfg.drainSeconds} ))
+                    : > /tmp/flare-stopping
+                    if timeout 3 bash -c 'exec 4<>/dev/tcp/{operatorSvc}/{cfg.operatorPort} && printf \"serving off %s\\r\\n\" \"$(hostname)\" >&4 && read -r r <&4 && case \"$r\" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
+                      echo \"flare preStop: serving label taken off by the operator; waiting for the client LoadBalancer\" > /proc/1/fd/1
+                    else
+                      echo \"flare preStop: the operator did not confirm serving off (readiness fails now; the operator removes the label at its next pass)\" > /proc/1/fd/1
+                    fi
+                    while [ \"$(date +%s)\" -lt $(( t0 + {cfg.servingOffWaitSeconds} )) ] && [ \"$(date +%s)\" -lt \"$end\" ]; do sleep 0.2; done
                     rd() \{ \{ exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort} && printf 'stats\\r\\nquit\\r\\n' >&3 && timeout 5 tr -d '\\r' <&3; } 2>/dev/null; }
                     st() \{ printf '%s\\n' \"$1\" | sed -n \"s/^STAT $2 //p\"; }
                     out=$(rd); d0=$(st \"$out\" proxy_write_dropped); f0=$(st \"$out\" proxy_write_failed)
@@ -486,7 +493,6 @@ def statefulSetYaml (cfg : ClusterConfig) : String :=
                         else
                           echo \"flare preStop: proxy and nothing in flight, but forward drain NOT LOSSLESS (dropped $d0 -> $d, refused $f0 -> $f)\" > /proc/1/fd/1
                         fi
-                        while [ \"$(date +%s)\" -lt $(( t0 + {cfg.servingOffWaitSeconds} )) ] && [ \"$(date +%s)\" -lt \"$end\" ]; do sleep 0.2; done
                         c0=$(st \"$out\" total_connections); q=0
                         while [ \"$(date +%s)\" -lt \"$end\" ] && [ \"$q\" -lt 15 ]; do
                           sleep 0.2
@@ -620,15 +626,20 @@ spec:
           volumeMounts:
             - name: flared-config
               mountPath: /etc/flared{pvcMount}
-          # mirrors the helm chart: the port answers, or flared waits for its
-          # first index connection (marker present only during that wait, holding the
-          # time of the last attempt step; accepted while younger than 60 s)
+          # mirrors the helm chart: the port answers, or flared is not serving
+          # yet (waits for its first index connection, or opens its storage:
+          # marker present only then, holding the time of the last beat;
+          # accepted while younger than 60 s). TEST SEAM (this E2E StatefulSet
+          # only, not the chart): a file /tmp/flare-test-liveness-fail makes the
+          # probe fail, so the kubelet stops the container the way it does for
+          # a real liveness failure (preStop first, then SIGTERM; the pod is
+          # not Terminating)
           livenessProbe:
             exec:
               command:
                 - /bin/bash
                 - -c
-                - 'read -r t < /tmp/flared-waiting-first-index 2>/dev/null && [ $(( EPOCHSECONDS - t )) -lt 60 ] || exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort}'
+                - '[ ! -e /tmp/flare-test-liveness-fail ] && ( read -r t < /tmp/flared-waiting-first-index 2>/dev/null && [ $(( EPOCHSECONDS - t )) -lt 60 ] || exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort} )'
             initialDelaySeconds: 10
             periodSeconds: 5
             failureThreshold: 6
@@ -642,6 +653,7 @@ spec:
                 - /bin/bash
                 - -c
                 - |
+                  [ ! -e /tmp/flare-stopping ] || exit 1
                   exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort} || exit 1
                   printf 'stats nodes\\r\\nquit\\r\\n' >&3
                   out=$(tr -d '\\r' <&3)

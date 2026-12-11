@@ -21,6 +21,7 @@ import FlareOperator.K8s.FlareCluster
 import FlareOperator.Flare.Protocol
 import FlareOperator.StateMachine.Reconciler
 import FlareOperator.Server.PublicationGate
+import FlareOperator.StateMachine.ServingGate
 
 namespace FlareOperator.Server
 
@@ -65,6 +66,21 @@ initialize firstNodeAddDroppedRef : IO.Ref Bool ← IO.mkRef false
     waits for it only briefly (`hookWaitMs`): flared gives up on a
     registration it reads nothing for within 1 s. -/
 initialize registrationHookRef : IO.Ref (String → IO Unit) ← IO.mkRef (fun _ => pure ())
+
+/-- Run for every `serving off <pod>` line (the preStop of a flared that is
+    about to stop, planned: a liveness kill, a rolling delete). Main sets it
+    to remember the announcement and take the pod's serving label off; the
+    reply `OK` is sent only after it returned, so the preStop that waits for
+    it knows the label is off. -/
+initialize servingOffHookRef : IO.Ref (String → IO Unit) ← IO.mkRef (fun _ => pure ())
+
+/-- Pods whose flared announced it is stopping (`serving off`) and has not
+    registered since: the serving label is not put back on them
+    (StateMachine/ServingGate `stopping`). Cleared when that pod's flared
+    registers again (the restarted process). In memory: an operator restart
+    forgets it, and the pod's readiness (the preStop makes the probe fail)
+    covers the gap. -/
+initialize stoppingPodsRef : IO.Ref (List String) ← IO.mkRef []
 
 /-- the longest a registration reply waits for `registrationHookRef` -/
 def hookWaitMs : Nat := 400
@@ -166,7 +182,12 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
     | none =>
       running := false
     | some line =>
-     if (← firstBuildPendingRef.get) then
+     if let some pod := FlareOperator.ServingGate.parseServingOff line then
+      -- a stopping flared's preStop: label off, then the reply
+      let hook ← servingOffHookRef.get
+      try hook pod catch e => IO.eprintln s!"[flare-operator] serving off {pod}: {e}"
+      sendResponse sock (serializeResponse FlareResponse.OK)
+     else if (← firstBuildPendingRef.get) then
       sendResponse sock (serializeResponse firstBuildPendingResponse)
      else
       -- Parse: pure (String → FlareEvent)

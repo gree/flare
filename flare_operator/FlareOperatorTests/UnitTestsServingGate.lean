@@ -56,6 +56,28 @@ def results : List (String × Bool) :=
    ("serving gate: restart lifecycle — serving, container killed (not Ready) -> off, still opening -> stays off, Ready+Active+answers -> on",
       decide { serving with ready := false } == .remove
         && decide { fresh with ready := false } == .keep
-        && decide fresh == .add)]
+        && decide fresh == .add),
+   ("serving gate: a pod whose flared announced it is stopping (still Ready, still Active) loses the label",
+      decide { serving with stopping := true } == .remove),
+   ("serving gate: a stopping pod is not given the label back while it still answers (no round trip is made either)",
+      decide { fresh with stopping := true } == .keep
+        && needsProbe { fresh with stopping := true } == false),
+   ("serving gate: after the restarted flared registered the announcement is over and the pod is a candidate again",
+      decide { fresh with stopping := false } == .add),
+   ("serving gate: a stopping pod a cordon move owns is left to the move",
+      decide { serving with stopping := true, owned := true } == .keep),
+   ("serving off line: `serving off <pod>` names the pod (a full name is cut to its pod)",
+      parseServingOff "serving off flare-cluster-nodes-1" == some "flare-cluster-nodes-1"
+        && parseServingOff "serving off flare-cluster-nodes-1.flare-cluster-nodes.ns.svc\r\n" == some "flare-cluster-nodes-1"
+        && parseServingOff "  serving   off  p0 " == some "p0"),
+   ("serving off line: anything else is not an announcement (no name, extra words, odd characters, other commands)",
+      parseServingOff "serving off" == none
+        && parseServingOff "serving off a b" == none
+        && parseServingOff "serving on p0" == none
+        && parseServingOff "serving off ../x" == none
+        && parseServingOff "serving off P0" == none
+        && parseServingOff "serving off p0;ls" == none
+        && parseServingOff "stats" == none
+        && parseServingOff "node add p0 1" == none)]
 
 end FlareOperator.UnitTestsServingGate

@@ -740,6 +740,7 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
     | .ok ps => pure ps
     | .error _ => return
   let st ← stateRef.get
+  let stopping ← stoppingPodsRef.get
   let mut added := 0
   for p in pods do
     let nd := st.lookupNode p.toNodeKey
@@ -747,6 +748,7 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
       { hasLabel := p.serving, terminating := p.terminating, ready := p.ready,
         mapObserved := !st.nodeMap.isEmpty,
         mapActive := nd.any (·.state == FlareState.Active),
+        stopping := stopping.contains p.name,
         owned := led.ownsLabel p.name, uidKnown := !p.uid.isEmpty }
     let obs ← if !removeOnly && added < 4 && ServingGate.needsProbe obs then
         -- a real request, not a TCP connect
@@ -4989,11 +4991,25 @@ def main (args : List String) : IO Unit := do
     indexServerStarted.set true
     let _ ← IO.asTask (prio := .dedicated) do
       try
-        -- a flared that registers is starting: its pod leaves the clients'
-        -- Service at once (before flared listens), not at the next pass
-        registrationHookRef.set fun serverName => do
+        -- a stopping flared's preStop (`serving off <pod>`, planned stops:
+        -- liveness kill, rolling delete): the announcement is kept (the
+        -- label is not put back while the pod still answers) and the label
+        -- comes off before the reply, which the preStop waits for. No pod
+        -- API right is given to the pod itself: it only talks to the
+        -- operator's port, as for registration.
+        servingOffHookRef.set fun pod => do
+          stoppingPodsRef.modify fun l => if l.contains pod then l else pod :: l
           if !(← nodeReplacementEnabled) then return
+          match ← Bridge.clearServingLabel pod ns with
+          | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared announced it is stopping)"
+          | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at its stop announcement ({e}); the next pass removes it"
+        registrationHookRef.set fun serverName => do
+          -- a flared that registers is starting: its pod leaves the clients'
+          -- Service at once (before flared listens), not at the next pass
           let pod := extractPodName serverName
+          -- the restarted flared is a new process: an earlier stop announcement ends
+          stoppingPodsRef.modify (·.filter (· != pod))
+          if !(← nodeReplacementEnabled) then return
           match ← Bridge.clearServingLabel pod ns with
           | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared is registering)"
           | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at registration ({e}); the next pass removes it"

@@ -12,7 +12,12 @@
     readiness probe's `stats nodes` round trip, and the operator makes one
     stats round trip of its own before it puts the label on);
   * the operator holds the node Active in its map;
-  * the pod is not terminating.
+  * the pod is not terminating;
+  * the pod's flared did not announce that it is stopping (preStop: `serving
+    off <pod>` on the operator's port; kept until the pod's flared registers
+    again, so a container restart inside the same pod is covered: the pod
+    stays Ready for up to the readiness probe's failure window after the stop
+    began, and without the announcement the label would be put back).
   The label is taken off as soon as any of them stops holding (a container
   restart makes the pod not Ready at once), and before the operator itself
   deletes a pod. A new pod starts WITHOUT the label (the chart's StatefulSet
@@ -34,6 +39,9 @@ structure Obs where
   mapObserved : Bool
   /-- the operator's map holds the node Active -/
   mapActive : Bool
+  /-- flared announced it is stopping (its preStop ran) and has not
+      registered again since -/
+  stopping : Bool := false
   /-- a cordon move owns the label -/
   owned : Bool
   /-- the pod has a UID (a label write is bound to it) -/
@@ -52,7 +60,7 @@ inductive Action where
 /-- Everything but the operator's own round trip holds: the pod is a
     candidate to get the label. -/
 def candidate (o : Obs) : Bool :=
-  !o.terminating && o.ready && o.mapObserved && o.mapActive
+  !o.terminating && !o.stopping && o.ready && o.mapObserved && o.mapActive
 
 /-- Make the round trip only when it can change the outcome. -/
 def needsProbe (o : Obs) : Bool :=
@@ -61,8 +69,20 @@ def needsProbe (o : Obs) : Bool :=
 def decide (o : Obs) : Action :=
   if o.owned || !o.uidKnown then .keep
   else if o.hasLabel then
-    if o.terminating || !o.ready || (o.mapObserved && !o.mapActive) then .remove else .keep
+    if o.terminating || o.stopping || !o.ready || (o.mapObserved && !o.mapActive) then .remove else .keep
   else if candidate o && o.answers then .add
   else .keep
+
+/-- The pod name of a `serving off <pod>` line (what a stopping flared's
+    preStop sends to the operator's port), only for a plausible pod name (a
+    DNS label, optionally followed by its domain: `extractPodName` is applied
+    by the caller). Anything else is not an announcement. -/
+def parseServingOff (line : String) : Option String :=
+  match (line.trim.splitOn " ").filter (· != "") with
+  | ["serving", "off", name] =>
+    let pod := (name.splitOn ".").headD ""
+    if !pod.isEmpty && pod.length <= 63
+        && pod.all (fun c => c.isDigit || (c.isLower && c.isAlpha) || c == '-') then some pod else none
+  | _ => none
 
 end FlareOperator.ServingGate

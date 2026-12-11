@@ -1834,9 +1834,9 @@ cainjector follows, with refusals until the sidecar reloads.
 Clients enter through `<cluster>-nodes-external`. Its selector includes
 `flare.gree.net/serving: "true"` (with `nodeReplacement.enabled`, the
 default). A client request must never reach a flared that cannot answer it:
-a flared that restarted in its pod listens (the K8s build listens right after it
-registered) while it still opens its storage, which takes minutes on a large
-copy, and answers nothing. A client sent there waits until its own timeout
+a flared that restarted in its pod used to listen (right after it registered)
+while it still opened its storage, which takes minutes on a large copy, and
+answered nothing (it now listens only after the storage is open). A client sent there waits until its own timeout
 (about 82 s in the incident of 2026-12-11).
 
 ### When a pod carries the label
@@ -1852,6 +1852,7 @@ operator owns it:
 | Ready, Active in the map, and one stats round trip of the operator's own answered | **on** |
 | flared stops answering, the node leaves Active | off (the operator, at the start of its next pass) |
 | the operator deletes the pod (rolling, stuck-down restart, empty-master self-heal) | off first, then the delete (a label that cannot be taken off holds a rolling or self-heal delete for the next pass) |
+| flared's `preStop` ran (any planned stop, also a container restart inside the pod) | off at once (the `preStop` tells the operator and waits for its reply), and not put back while flared still answers |
 | the pod is Terminating (any delete, a drain) | off (the operator, next pass); the `preStop` then waits at least `cluster.servingOffWaitSeconds` (default 10) and for 3 s without a new client connection before it drains the forwards |
 | a cordon move owns the pod | left to the [move](#cordon-move) |
 
@@ -1893,17 +1894,65 @@ kubectl delete pod <cluster>-nodes-<n>   # then step 1-3 again every few seconds
 A starting pod that the load balancer still lists after step 2 shows it:
 the pod's serving label is gone but its address is still a backend.
 
-### Not the primary mechanism: refused connections
+### flared does not accept clients it cannot answer
 
-flared in the K8s build listens before it opens its storage. Refusing
-connections until the storage is open would turn the hang into an immediate
-error and would also refuse the operator's topology sends and the peers'
-replication connections for those minutes; it is deliberately **not** how
-clients are protected. The serving label (and the load balancer following
-it) is the mechanism. The window that remains in the pod itself is between
-the container's death and its registration with the operator (seconds):
-connections are refused there, not held; a load balancer that follows
-readiness (the Service endpoints) does not send in it.
+In the K8s build flared opens its listening sockets only after the registration
+reply was applied **and** its storage is open (`flared::startup`). Until then
+the port is refused (ECONNREFUSED, at once): a connection is never accepted
+and left unanswered, so no client can hang on a starting flared, whatever the
+load balancer or the Service endpoints say. While it opens, a beat thread keeps
+the liveness marker fresh (at most one hour), so the kubelet does not kill a
+flared that is still opening.
+
+Who connects to flared during that time and what happens to it: the operator's
+node-map send and `stats` probes (refused: the send stays unconfirmed and the
+next pass publishes the live map; the serving gate sees no answer and keeps the
+label off), a peer's replication connection (refused like any unreachable
+node), the kubelet's readiness probe (NotReady). flared's own connections out
+(the registration with the operator, its replication from the master) are not
+affected. A client gets a prompt refusal, not a wait; the serving label and the
+load balancer following the Service endpoints keep clients from being sent
+there at all.
+
+### A planned stop leaves client traffic first
+
+Whatever makes the kubelet stop the flared container — a rolling delete, a
+node drain, a liveness failure that restarts only the container (the pod is
+then **not** Terminating, so the operator would see nothing) — the `preStop`
+runs first and does, in this order:
+
+1. creates `/tmp/flare-stopping`: the readiness probe fails from then on;
+2. sends `serving off <pod>` to the operator's port (the port flared registers
+   on; the pod needs no Kubernetes API right) and waits for its `OK`. The
+   operator remembers the announcement, takes the pod's serving label off and
+   answers; the label is not put back while the announcement holds (it ends
+   when the restarted flared registers, or the pod is replaced). The reply
+   means "the label is off";
+3. waits at least `cluster.servingOffWaitSeconds` (default 10) so a load
+   balancer that follows the endpoints stops sending new connections;
+4. only then the existing drain (proxy, forwards delivered, quiet).
+
+flared keeps answering throughout, so a request already on the pod finishes.
+If the operator cannot be reached (down, not the leader) the `preStop` goes on
+(its log says so): readiness fails by itself within the probe's failure window
+and the operator removes the label at its next pass, but a load balancer may
+still send for that long. Why not a narrow self-patch of the label by the pod:
+it needs `patch` on pods for the flared service account (every flared pod could
+relabel any other pod of the namespace; RBAC cannot restrict by label) and a
+TLS client in the flared image; the operator-port announcement needs neither
+and can do no more than take a label off.
+
+### A hard crash cannot be announced: the bound
+
+SIGKILL, a segfault, an OOM kill, a lost node: no `preStop` runs. The bound
+that holds, and the test that checks it (`client-serving-gate` G5): the dead
+flared's connections end at once, a new connection to the pod is refused or
+reset at once while the process is down, and the new process listens only after
+its storage is open. So a client **fails fast, never hangs**: requests sent to
+that pod fail (errors are possible, until the operator takes the label off at
+the new flared's registration, seconds) and none waits more than 2 s. A client
+should retry on another connection. Nothing in the chart can avoid these
+errors: the pod's death is not known beforehand.
 
 ## Cordon (`kubectl cordon` / `drain`) moves the pods off a node {#cordon-move}
 

@@ -22,7 +22,8 @@
        take this pod's serving label off (it does so within one pass of
        seeing the pod Terminating) and the client LoadBalancer to stop
        sending, before the "no new client connection" check can end the
-       wait. hasKey, like drainSeconds: 0 is a value. */}}
+       wait. hasKey, like drainSeconds: 0 is a value. The preStop tells the
+       operator first (`serving off`), so the wait only covers the LB. */}}
 {{- $servingOff := 10 }}
 {{- if hasKey $c "servingOffWaitSeconds" }}{{- $servingOff = $c.servingOffWaitSeconds }}{{- end }}
 {{- /* drainSeconds 0 = no preStop: a Terminating master is stopped before
@@ -567,13 +568,17 @@ spec:
             - name: data
               mountPath: /data
             {{- end }}
-          # Liveness: the port answers, OR flared is waiting for its first
-          # index connection (a new cluster's operator may wait for the
-          # first-build approval without serving its index; flared listens only
-          # after it registered). The marker exists only during that wait and
-          # holds the time of flared's last attempt step: the probe accepts it
-          # only while younger than 60 s, so a stalled attempt (a resolver
-          # that does not answer) does not pass liveness forever.
+          # Liveness: the port answers, OR flared has not started serving yet:
+          # it waits for its first index connection (a new cluster's operator
+          # may wait for the first-build approval without serving its index)
+          # or opens its storage (minutes for a large copy). flared listens
+          # only after both, so the port is refused until then. The marker
+          # exists only during that time and holds the time of flared's last
+          # beat: the probe accepts it only while younger than 60 s, so a
+          # stalled attempt (a resolver that does not answer) does not pass
+          # liveness forever, and flared stops beating after an hour of
+          # opening. Once flared serves the marker is gone and a hung flared
+          # fails the port check as before.
           livenessProbe:
             exec:
               command:
@@ -600,6 +605,8 @@ spec:
                 - /bin/bash
                 - -c
                 - |
+                  # the preStop of a stopping flared: not Ready from now on
+                  [ ! -e /tmp/flare-stopping ] || exit 1
                   exec 3<>/dev/tcp/127.0.0.1/{{ $c.flarePort }} || exit 1
                   printf 'stats nodes\r\nquit\r\n' >&3
                   out=$(tr -d '\r' <&3)
@@ -647,6 +654,23 @@ spec:
                   - -c
                   - |
                     t0=$(date +%s); end=$(( t0 + {{ int $drain }} ))
+                    # Out of client traffic FIRST, whatever stops this flared
+                    # (a rolling delete, a liveness kill that restarts only
+                    # the container: the pod is not Terminating then and the
+                    # operator would not notice): readiness fails from now on,
+                    # and the operator is told on its own port (the way flared
+                    # registers; no API right for the pod) to take the serving
+                    # label off and not put it back. It answers OK once the
+                    # label is off. Then at least servingOffWaitSeconds pass
+                    # so a client LoadBalancer that forwards to pod IPs stops
+                    # sending before this flared stops accepting.
+                    : > /tmp/flare-stopping
+                    if timeout 3 bash -c 'exec 4<>/dev/tcp/{{ include "flare-operator.fullname" . }}.{{ $ns }}.svc.cluster.local/{{ .Values.service.port }} && printf "serving off %s\r\n" "$(hostname)" >&4 && read -r r <&4 && case "$r" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
+                      echo "flare preStop: serving label taken off by the operator; waiting for the client LoadBalancer" > /proc/1/fd/1
+                    else
+                      echo "flare preStop: the operator did not confirm serving off (readiness fails now; the operator removes the label at its next pass)" > /proc/1/fd/1
+                    fi
+                    while [ "$(date +%s)" -lt $(( t0 + {{ int $servingOff }} )) ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.2; done
                     rd() { { exec 3<>/dev/tcp/127.0.0.1/{{ $c.flarePort }} && printf 'stats\r\nquit\r\n' >&3 && timeout 5 tr -d '\r' <&3; } 2>/dev/null; }
                     st() { printf '%s\n' "$1" | sed -n "s/^STAT $2 //p"; }
                     out=$(rd); d0=$(st "$out" proxy_write_dropped); f0=$(st "$out" proxy_write_failed)
@@ -660,14 +684,6 @@ spec:
                         else
                           echo "flare preStop: proxy and nothing in flight, but forward drain NOT LOSSLESS (dropped $d0 -> $d, refused $f0 -> $f)" > /proc/1/fd/1
                         fi
-                        # the pod is out of client traffic first: the operator
-                        # takes its serving label off (the client Service
-                        # selects it) on seeing the pod Terminating, so for at
-                        # least servingOffWaitSeconds after the stop began no
-                        # quiet reading ends the wait (a LoadBalancer that
-                        # forwards to pod IPs keeps sending until its backend
-                        # list follows the Service)
-                        while [ "$(date +%s)" -lt $(( t0 + {{ int $servingOff }} )) ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.2; done
                         # then until no new client connection has arrived for
                         # 3 s: the operator moved the partition Service to the
                         # new master and kube-proxy applied it, so no client

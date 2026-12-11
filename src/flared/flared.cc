@@ -29,6 +29,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <string>
+#include <pthread.h>
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -237,6 +240,60 @@ flared::~flared() {
 // }}}
 
 // {{{ public methods
+namespace {
+/**
+ *	Refreshes the "alive, still starting" marker while flared opens its
+ *	storage and does not listen yet. Stopped (and the marker removed) by stop()
+ *	or the destructor; gives up refreshing after startup_marker_max_sec.
+ */
+class startup_marker_beat {
+public:
+	static const unsigned startup_marker_max_sec = 3600;
+	explicit startup_marker_beat(const char* path) : _path(path), _stop(false), _started(false) {
+		pthread_mutex_init(&this->_mutex, NULL);
+		pthread_cond_init(&this->_cond, NULL);
+		cluster::write_first_index_marker(this->_path.c_str(), time(NULL));
+		this->_started = (pthread_create(&this->_thread, NULL, &startup_marker_beat::_run, this) == 0);
+	}
+	~startup_marker_beat() { this->stop(); }
+	void stop() {
+		if (this->_started) {
+			pthread_mutex_lock(&this->_mutex);
+			this->_stop = true;
+			pthread_cond_signal(&this->_cond);
+			pthread_mutex_unlock(&this->_mutex);
+			pthread_join(this->_thread, NULL);
+			this->_started = false;
+			unlink(this->_path.c_str());
+		}
+	}
+private:
+	static void* _run(void* arg) {
+		startup_marker_beat* self = static_cast<startup_marker_beat*>(arg);
+		const time_t begin = time(NULL);
+		pthread_mutex_lock(&self->_mutex);
+		while (!self->_stop && (unsigned)(time(NULL) - begin) < startup_marker_max_sec) {
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_sec += 5;
+			pthread_cond_timedwait(&self->_cond, &self->_mutex, &ts);
+			if (self->_stop) {
+				break;
+			}
+			cluster::write_first_index_marker(self->_path.c_str(), time(NULL));
+		}
+		pthread_mutex_unlock(&self->_mutex);
+		return NULL;
+	}
+	std::string _path;
+	bool _stop;
+	bool _started;
+	pthread_t _thread;
+	pthread_mutex_t _mutex;
+	pthread_cond_t _cond;
+};
+}
+
 /**
  *	flared application startup procs
  */
@@ -347,16 +404,10 @@ int flared::startup(int argc, char **argv) {
 																		 ini_option_object().get_proxy_prior_netmask()) < 0) {
 			return -1;
 		}
-		// Listen only AFTER the registration reply was applied. A node-map
-		// send that reached this process earlier — connected into the listen
-		// backlog while `node add` waited — was applied once the running loop
-		// started, i.e. AFTER the registration reply (held as version 0), so
-		// the older map won (topology-authority test 8, CI 38098999795 with
-		// the operator's PublicationGate). Refused instead, that send stays
-		// unconfirmed and the operator's next pass publishes the live map.
-		if (this->_listen() < 0) {
-			return -1;
-		}
+		// The listening sockets are opened later, AFTER the registration
+		// reply was applied AND the storage is open (see below): neither a
+		// client nor an operator send can then hang in the kernel backlog of
+		// a process that is not serving yet.
 	}
 #else
 	if (this->_cluster->startup_node(ini_option_object().get_index_servers(),
@@ -444,13 +495,18 @@ int flared::startup(int argc, char **argv) {
 		log_err("unknown storage type [%s]", ini_option_object().get_storage_type().c_str());
 		return -1;
 	}
+	// Opening a large copy can take minutes (WAL replay, the count seed), and
+	// nothing listens yet: the marker the chart's liveness probe accepts while
+	// it is fresh says "alive, still starting". It is refreshed by a beat
+	// thread for at most startup_marker_max_sec, so an open that never returns
+	// is still restarted by liveness in the end.
+	startup_marker_beat beat(cluster::first_index_wait_marker);
 	// TEST SEAM (E2E only, never set in production): when
 	// FLARE_TEST_STORAGE_OPEN_DELAY_FILE names a file that exists, flared
 	// reads a number of milliseconds from it, removes it (so only this one
-	// start is slow) and waits that long before it opens the storage. In the
-	// K8s build the port is already listening by now, so this reproduces a
-	// flared that accepts connections and answers none while a large
-	// storage opens (a liveness-kill restart of a big copy).
+	// start is slow) and waits that long before it opens the storage: a large
+	// copy opening for a long time (a liveness-kill restart). Nothing listens
+	// yet in the K8s build, so a client is refused, never left waiting.
 	{
 		const char* f = getenv("FLARE_TEST_STORAGE_OPEN_DELAY_FILE");
 		if (f != NULL && *f != '\0') {
@@ -479,6 +535,19 @@ int flared::startup(int argc, char **argv) {
 	// deferred until the storage exists — run it now or the node sits in
 	// prepare forever.
 	this->_cluster->run_boot_shift();
+#ifdef ENABLE_K8S_OPERATOR
+	// Listen only AFTER the registration reply was applied (a node-map send
+	// that reached this process earlier — connected into the listen backlog
+	// while `node add` waited — was applied after the reply, so the older map
+	// won: topology-authority test 8) and AFTER the storage is open (a client
+	// that connected during a long open hung until it finished). Refused
+	// instead, the send stays unconfirmed and the operator's next pass
+	// publishes the live map; a client gets a prompt refusal and retries.
+	if (this->_listen() < 0) {
+		return -1;
+	}
+#endif
+	beat.stop();
 
 	// creating alarm thread in advance
 	shared_thread th_alarm = this->_other_thread_pool->get(thread_pool::thread_type_alarm);
@@ -593,6 +662,20 @@ int flared::run() {
 		}
 
 		vector<shared_connection_tcp> connection_list = this->_server->wait();
+
+		// TEST SEAM (E2E only, never set in production): a hard crash on
+		// demand. pid 1 of a container cannot be killed from inside it, so
+		// while FLARE_TEST_CRASH_FILE names a file that exists flared aborts
+		// (SIGABRT: no preStop, no goodbye to the index) at the next
+		// connection. Put the file on the container's own file system, not
+		// on the data volume: the restarted process must not find it.
+		{
+			static const char* crash_file = getenv("FLARE_TEST_CRASH_FILE");
+			if (crash_file != NULL && *crash_file != '\0' && access(crash_file, F_OK) == 0) {
+				log_err("TEST SEAM: crashing now (FLARE_TEST_CRASH_FILE %s exists)", crash_file);
+				abort();
+			}
+		}
 
 		if (reload_request) {
 			log_notice("received signal [SIGHUP] -> reloading", 0);

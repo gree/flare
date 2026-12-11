@@ -83,3 +83,27 @@ reported the purge verified. Its inputs (`STAT count_purge`) arrive with S2.
   image carries the label of this tree's `count_cap`.
 * `scripts/durable_count_flared_regression.py`: real `flared` processes, an OLD
   one (before the marker handling) and the NEW one, against a marker DB.
+
+## Results (2026-12-12, code at ecc685c9)
+
+* RocksDB build, `make check`: 5927 cutter tests, 0 failures (`nix build .#test-flare-rocksdb`, which
+  also ran the flare-tests suite: 134/134); non-RocksDB build `.#test-flare`: 4023 tests, 0 failures.
+* Operator: `kjob lake build FlareOperator flare_operator flare_e2e flare_unit` ok, `flare_unit` 1462 checks, 0 failed
+  (36 of them `count gate`).
+* Real `flared` processes, OLD (base 59e84e0b) vs NEW, against a marker DB:
+  `docs/durable-key-count-s1-flared-regression.txt` (16 checks, PASS). The OLD main open
+  refuses with `Column families not opened: __flare_count_v1` and leaves the directory
+  byte-identical; NEW serves it; a marker recording capability 2 is refused by NEW (fail
+  closed, directory unchanged, read-only probe refused as well); after the purge proof the
+  marker is dropped and OLD opens and serves the same 20 keys.
+
+## Not in S1 (later stages)
+
+* S2: emission behind `durable-count` (write paths of 5.2), the open-time read of the counter and the
+  fault matrix (5.3), Stage 1 backfill, scans at swap/switch skipped when `ready`, the node-side floor token
+  (5.7.3 item 3), `STAT count_purge` and the operator's purge state machine inputs, the per-consumer
+  refusal of a WAL stream (5.7.3 item 4) with `count_cap` on the dial hello, calling `create_count_marker`
+  before the first emission.
+* S3: online backfill with the 6.3 consumer changes, audit. S4: retire the clean-shutdown record.
+* Measurements that need the real write path or real scale: S = 1 / 4 / 16 bench, the 72M-key cold open,
+  and the E2E of the purge proof (kind: roll with the count on, kill -9, migration pod, backfill under load).

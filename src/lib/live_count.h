@@ -23,6 +23,7 @@
 #include <string.h>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "count_cap.h"
 
@@ -293,6 +294,51 @@ inline int marker_required_cap(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* mar
 		n = n * 10 + (v[i] - '0');
 	}
 	return n;
+}
+
+/**
+ *	The capability the marker records, read through a READ-ONLY open of every
+ *	family, so that a refusal leaves the directory byte-identical (the read-write
+ *	open replays the WAL into new SSTs and writes a new MANIFEST; a read-only one
+ *	replays in memory only). `families` = what ListColumnFamilies returned. need =
+ *	0 without the marker family. A failure of the read-only open itself is returned.
+ */
+inline rocksdb::Status marker_required_cap_readonly(const rocksdb::Options& base, const std::string& dir,
+		const std::vector<std::string>& families, int* need) {
+	*need = 0;
+	bool has = false;
+	for (size_t i = 0; i < families.size(); i++) {
+		if (families[i] == kMarkerCfName) {
+			has = true;
+		}
+	}
+	if (!has) {
+		return rocksdb::Status::OK();
+	}
+	rocksdb::Options ro(base);
+	ro.create_if_missing = false;
+	ro.merge_operator = merge_operator();
+	std::vector<rocksdb::ColumnFamilyDescriptor> all;
+	for (size_t i = 0; i < families.size(); i++) {
+		all.push_back(rocksdb::ColumnFamilyDescriptor(families[i], rocksdb::ColumnFamilyOptions(ro)));
+	}
+	std::vector<rocksdb::ColumnFamilyHandle*> h;
+	rocksdb::DB* db = NULL;
+	rocksdb::Status s = rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(ro), dir, all, &h, &db);
+	if (!s.ok()) {
+		return s;
+	}
+	*need = -1;
+	for (size_t i = 0; i < families.size(); i++) {
+		if (families[i] == kMarkerCfName) {
+			*need = marker_required_cap(db, h[i]);
+		}
+	}
+	for (size_t i = 0; i < h.size(); i++) {
+		db->DestroyColumnFamilyHandle(h[i]);
+	}
+	delete db;
+	return rocksdb::Status::OK();
 }
 
 /** A reader of capability `cap` may open a DB that needs `required`. */

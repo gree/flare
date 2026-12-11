@@ -1870,6 +1870,20 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 		}
 	}
 
+	if (has_marker) {
+		// The capability the marker records is read BEFORE the read-write open: a
+		// refusal must leave the directory byte-identical
+		int need = -1;
+		rocksdb::Status rs = live_count::marker_required_cap_readonly(this->_options, path, existing, &need);
+		if (!rs.ok()) {
+			return rs;
+		}
+		if (!live_count::reader_may_open(live_count::kCountCap, need)) {
+			log_err("count marker requires count_cap %d (this binary has %d, -1 = unreadable): refusing to open, the directory is unchanged", need, live_count::kCountCap);
+			return rocksdb::Status::NotSupported("count marker requires a newer reader");
+		}
+	}
+
 	// the operator is registered on every family's options (default is the one
 	// that matters), whatever the caller's _options held
 	rocksdb::ColumnFamilyOptions cf_options(this->_options);
@@ -4963,6 +4977,20 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 			restore.Delete(kPartitionBindingKey);
 			restore.Delete(kRestoredUnverifiedKey);
 			{
+				// the source's counter namespace (durable live-key count: shards and
+				// state) says nothing about THIS copy and is never trusted: dropped in
+				// the same batch (design 5.5; a later stage writes the receiver's own
+				// counter here, from its own scan)
+				std::unique_ptr<rocksdb::Iterator> ci(this->_db->NewIterator(this->_read_options, this->_cf_default));
+				for (ci->Seek(live_count::kCounterPrefix); ci->Valid() && live_count::is_counter_key(ci->key().ToString()); ci->Next()) {
+					restore.Delete(this->_cf_default, ci->key());
+				}
+				if (!ci->status().ok()) {
+					log_err("swap_in_snapshot: the checkpoint's counter namespace could not be read: %s", ci->status().ToString().c_str());
+					break;
+				}
+			}
+			{
 				// the first-write marker of the new copy is the source's own; the
 				// reservation of the old copy is gone with it, and a reserved value
 				// the checkpoint might carry is never kept
@@ -8006,6 +8034,9 @@ int storage_rocksdb::_apply_batch_with_lsn_locked(const rocksdb::WriteBatch& bat
 		string why;
 		const rocksdb::Status ss = this->_strip_received_batch(batch_in, stripped, use, n, why);
 		if (!ss.ok()) {
+			// as the counting walk below would: a batch that cannot be walked latches
+			// corrupted (a slave self-heals, test_swap_in_snapshot_clears_corruption_latch)
+			(void)this->_note_write_status(ss, "apply_batch_with_lsn (counting)");
 			log_err("apply_batch_with_lsn refused before its write (lsn=%llu): %s", (unsigned long long)master_lsn, why.c_str());
 			return -1;
 		}

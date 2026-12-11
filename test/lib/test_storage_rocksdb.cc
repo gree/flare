@@ -9413,7 +9413,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		wal_archive::base b;
 		cut_assert_equal_int(0, wal_archive::read_base_file(cp, b));
 		const wal_archive::identity id = wa_identity_of(s);
-		drop_rocksdb(s, wal_master_dir);
+		drop_rocksdb_noremove(s);		// the checkpoint lives under the data dir
 
 		wal_archive::record good;
 		good.lsn = b.seq + 1;
@@ -9435,19 +9435,30 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		bad_range.count = wb3.Count();
 		bad_range.data = wb3.Data();
 
+		// the archive's reader is the validator: a segment holding anything but the
+		// counter shape does not read back (the archiver refuses such a batch at ingest)
 		string path, err;
+		wal_archive::identity rid;
+		vector<wal_archive::record> got;
 		vector<wal_archive::record> one(1, bad);
-		cut_assert_true(wal_archive::write_segment(wa_seg_dir, id, one, 1, path, err) != 0, cut_message("a user-key Merge was archived"));
+		cut_assert_equal_int(0, wal_archive::write_segment(wa_seg_dir, id, one, 1, path, err));
+		cut_assert_true(wal_archive::read_segment(path, rid, got, err) != 0, cut_message("a user-key Merge was accepted by the archive validator"));
+		cut_assert_equal_int(0, unlink(path.c_str()));
 		one[0] = bad_range;
-		cut_assert_true(wal_archive::write_segment(wa_seg_dir, id, one, 2, path, err) != 0, cut_message("a DeleteRange was archived"));
+		cut_assert_equal_int(0, wal_archive::write_segment(wa_seg_dir, id, one, 2, path, err));
+		cut_assert_true(wal_archive::read_segment(path, rid, got, err) != 0, cut_message("a DeleteRange was accepted by the archive validator"));
+		cut_assert_equal_int(0, unlink(path.c_str()));
 		one[0] = good;
 		cut_assert_equal_int(0, wal_archive::write_segment(wa_seg_dir, id, one, 3, path, err), cut_message("%s", err.c_str()));
+		got.clear();
+		cut_assert_equal_int(0, wal_archive::read_segment(path, rid, got, err), cut_message("the counter shape was refused: %s", err.c_str()));
+		cppcut_assert_equal(static_cast<size_t>(1), got.size());
 
 		wa_restore_from(cp);
 		string summary;
 		cut_assert_equal_int(0, wa_replay(0, summary), cut_message("%s", summary.c_str()));
-		cppcut_assert_equal(good.last_lsn(), wa_seq_of(wa_restore_dir));
-		// read it back through the read-only path with the operator (the replayed counter is readable)
+		// read it back through the read-only path WITH the operator (the replayed counter is readable;
+		// wa_seq_of opens without one, which is the pre-S1 open that loses the WAL from the first Merge, E5)
 		{
 			rocksdb::Options o;
 			live_count::register_merge_operator(o);
@@ -9459,6 +9470,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 			rocksdb::DB* db = NULL;
 			vector<rocksdb::ColumnFamilyHandle*> h;
 			cut_assert_true(rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(o), wa_restore_dir, d, &h, &db).ok());
+			cppcut_assert_equal(good.last_lsn(), db->GetLatestSequenceNumber());
 			string v;
 			size_t def = 0;
 			for (size_t i = 0; i < n.size(); i++) {
@@ -9471,6 +9483,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 			lc_raw_close(db, h);
 		}
 		wa_reset_dirs();
+		cut_remove_path(wal_master_dir, NULL);
 		cut_notify("wal archive counter shape: %s", summary.c_str());
 	}
 
@@ -9478,14 +9491,27 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		wa_reset_dirs();
 		storage_rocksdb* s = make_rocksdb(wal_master_dir);
 		cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
-		cut_assert_equal_int(0, s->create_count_marker(2));			// a reader of capability 2 is needed
+		cut_assert_equal_int(0, s->create_count_marker(1));
 		string cp;
 		cut_assert_equal_int(0, s->create_named_backup("20261212-000003", cp));
 		cut_assert_true(lc_has_family(cp, "__flare_count_v1"));
 		wal_archive::base b;
 		cut_assert_equal_int(0, wal_archive::read_base_file(cp, b));
 		const wal_archive::identity id = wa_identity_of(s);
-		drop_rocksdb(s, wal_master_dir);
+		drop_rocksdb_noremove(s);		// the checkpoint lives under the data dir
+		// a later release records capability 2 in the checkpoint's marker: raise the row in the copy
+		{
+			rocksdb::DB* db = NULL;
+			vector<rocksdb::ColumnFamilyHandle*> h;
+			vector<string> n = lc_families(cp);
+			cut_assert_true(lc_raw_open(cp, n, &db, h).ok());
+			for (size_t i = 0; i < n.size(); i++) {
+				if (n[i] == "__flare_count_v1") {
+					cut_assert_true(db->Put(rocksdb::WriteOptions(), h[i], live_count::kMarkerCapKey, "2").ok());
+				}
+			}
+			lc_raw_close(db, h);
+		}
 		// the read-only probes (checkpoint dump) refuse
 		cppcut_assert_equal(string("dump failed"), wa_dump(cp));
 		// the replay refuses, before it writes anything
@@ -9504,8 +9530,9 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		string summary;
 		cut_assert_equal_int(1, wa_replay(0, summary));
 		cut_assert_true(summary.find("count_cap") != string::npos, cut_message("%s", summary.c_str()));
+		cppcut_assert_equal(before, lc_file_hash_dir(wa_restore_dir), cut_message("the refused replay changed the directory"));
 		wa_reset_dirs();
-		(void)before;
+		cut_remove_path(wal_master_dir, NULL);
 	}
 
 	// The marker family through the real main open path: created (S2 does it BEFORE
@@ -9576,6 +9603,37 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 			delete t;
 			cut_remove_path(wal_master_dir, NULL);
 		}
+	}
+
+	// A whole-copy install (snapshot swap-in) never keeps the SOURCE's counter
+	// namespace: it is dropped in the restore batch, the receiver's count is its own.
+	void test_live_count_swap_in_drops_the_source_counter_namespace() {
+		storage_rocksdb* master = make_rocksdb(wal_master_dir);
+		storage_rocksdb* slave  = make_rocksdb(wal_slave_dir);
+		cut_assert_equal_int(0, storage_set_string(master, "k1", "v1"));
+		cut_assert_equal_int(0, master->merge_counter_for_test(lc_shard0, 7));
+		cut_assert_equal_int(0, master->merge_counter_for_test(lc_shard1, 9));
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		string staging;
+		cut_assert_equal_int(0, slave->prepare_snapshot_staging(staging));
+		cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		cut_assert_equal_int(0, slave->swap_in_snapshot(staging, cp_seq));
+		string out;
+		cut_assert_equal_int(0, storage_get_string(slave, "k1", out));
+		cppcut_assert_equal(static_cast<uint32_t>(1), slave->count());
+		lc_assert_no_counter(slave);
+		// and still after a reopen
+		drop_rocksdb_noremove(slave);
+		slave = make_rocksdb(wal_slave_dir);
+		lc_assert_no_counter(slave);
+		cppcut_assert_equal(static_cast<uint32_t>(1), slave->count());
+		string raw;
+		cut_assert_true(master->get_counter_raw_for_test(lc_shard0, raw));		// the source keeps its own
+		drop_rocksdb(master, wal_master_dir);
+		drop_rocksdb(slave,  wal_slave_dir);
 	}
 
 	// Purge -> proof -> drop (E10, design 5.7.5). The marker goes only after the

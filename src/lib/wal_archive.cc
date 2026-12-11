@@ -1024,6 +1024,18 @@ int replay(const string& db_dir, const string& seg_dir, int64_t until_us, FILE* 
 		fprintf(report, "replay error=open (%s)\n", ls.ToString().c_str());
 		return 1;
 	}
+	// The marker does not stop THIS path in an old binary (E10c): this one reads
+	// the capability the marker records, read-only (the read-write open would
+	// rewrite the directory), and refuses a replay below it.
+	{
+		int need = -1;
+		rocksdb::Status ms = live_count::marker_required_cap_readonly(opt, db_dir, cfs, &need);
+		if (!ms.ok() || !live_count::reader_may_open(live_count::kCountCap, need)) {
+			fprintf(report, "replay error=count_cap (the count marker requires %d, this binary reports %d; %s)\n",
+				need, live_count::kCountCap, ms.ok() ? "refused" : ms.ToString().c_str());
+			return 1;
+		}
+	}
 	vector<rocksdb::ColumnFamilyDescriptor> desc;
 	for (size_t i = 0; i < cfs.size(); i++) {
 		desc.push_back(rocksdb::ColumnFamilyDescriptor(cfs[i], rocksdb::ColumnFamilyOptions(opt)));
@@ -1034,22 +1046,6 @@ int replay(const string& db_dir, const string& seg_dir, int64_t until_us, FILE* 
 	if (!s.ok() || db == NULL) {
 		fprintf(report, "replay error=open (%s)\n", s.ToString().c_str());
 		return 1;
-	}
-	// The marker does not stop THIS path in an old binary (E10c): this one
-	// reads the capability the marker records and refuses a replay below it.
-	for (size_t i = 0; i < cfs.size(); i++) {
-		if (cfs[i] == live_count::kMarkerCfName) {
-			const int need = live_count::marker_required_cap(db, handles[i]);
-			if (!live_count::reader_may_open(live_count::kCountCap, need)) {
-				fprintf(report, "replay error=count_cap (the count marker requires %d, this binary reports %d)\n",
-					need, live_count::kCountCap);
-				for (size_t k = 0; k < handles.size(); k++) {
-					db->DestroyColumnFamilyHandle(handles[k]);
-				}
-				delete db;
-				return 1;
-			}
-		}
 	}
 	int jfd = -1;
 	auto close_db = [&]() {

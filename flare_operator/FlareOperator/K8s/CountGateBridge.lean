@@ -15,8 +15,9 @@ open FlareOperator.CountGate
 open FlareOperator.Kubectl
 open FlareOperator.K8s.Bridge
 
-/-- One pod's last stats read: the cap (none = unreadable) and when (mono ms). -/
-initialize podCapCache : IO.Ref (List (String × (Option Nat × Nat))) ← IO.mkRef []
+/-- The last stats read of each pod INCARNATION (name, UID, imageID, containerID):
+    a read is never reused for another incarnation of the same name. -/
+initialize podCapCache : IO.Ref CapCache ← IO.mkRef []
 
 /-- how many pods' stats one pass reads (the rest are served from the cache and
     judged by their age): a pass must stay short -/
@@ -57,19 +58,20 @@ def readRefs (crName ns : String) : IO (Except String (List ImageRef)) := do
   | .error e, _ => return .error s!"workloads: {e}"
   | _, .error e => return .error s!"migration workloads: {e}"
 
-/-- The pods' stats (refreshed a few per pass) and their images. -/
+/-- The pods' stats (refreshed a few per pass) and their images. The pod set and
+    every identity field come from one list read; the identities are read again after
+    the probes, and a pod that changed meanwhile gets no cap (unknown). -/
 def readPods (crName ns : String) (nowMs : Nat) : IO (Except String (List PodReport)) := do
-  let pods ← match ← listFlaredPodsE crName ns with
-    | .ok ps => pure ps
+  let sel := s!"app=flare,cluster={crName}"
+  let live ← match ← listJson "pods" ns sel with
+    | .ok j => pure (parsePodIdents j)
     | .error e => return .error s!"pods: {e}"
-  let ids ← match ← listJson "pods" ns s!"app=flare,cluster={crName}" with
-    | .ok j => pure (parsePodImageIds j)
-    | .error _ => pure []
-  let cache ← podCapCache.get
-  -- the pods never read first, then the oldest read
-  let order := pods.toArray.qsort fun x y =>
-    ((cache.lookup x.name).map (·.2)).getD 0 < ((cache.lookup y.name).map (·.2)).getD 0
-  let mut fresh := cache.filter fun (n, _) => pods.any (·.name == n)
+  let cache := pruneCache (← podCapCache.get) live
+  -- the incarnations never read first, then the oldest read; an incomplete
+  -- identity is not probed (it stays unknown)
+  let order := (live.filter (·.complete)).toArray.qsort fun x y =>
+    ((cachedRead cache x).map (·.2)).getD 0 < ((cachedRead cache y).map (·.2)).getD 0
+  let mut probed : CapCache := []
   let mut n := 0
   for p in order.toList do
     if n >= probesPerPass then break
@@ -77,12 +79,14 @@ def readPods (crName ns : String) (nowMs : Nat) : IO (Except String (List PodRep
     let cap : Option Nat ← match ← queryPodStats p.name ns "stats" with
       | .ok out => pure (parseStatsCap out)
       | .error _ => pure none
-    fresh := (p.name, (cap, nowMs)) :: fresh.filter (·.1 != p.name)
+    probed := (p, (cap, nowMs)) :: probed
+  let after ← match ← listJson "pods" ns sel with
+    | .ok j => pure (parsePodIdents j)
+    | .error _ => pure []
+  let kept := probed.filter fun (i, _) => after.contains i
+  let fresh : CapCache := kept ++ cache.filter fun (i, _) => !kept.any (·.1 == i)
   podCapCache.set fresh
-  return .ok (pods.map fun p =>
-    let e := fresh.lookup p.name
-    { name := p.name, imageId := (ids.lookup p.name).getD "",
-      cap := e.bind (·.1), ageSec := match e with | some (_, ts) => (nowMs - ts) / 1000 | none => 0 })
+  return .ok (podReports live fresh nowMs)
 
 /-- Everything the gate judges, as of this pass. -/
 def collect (crName ns : String) (nowMs : Nat) : IO (Except String (Input × Bool)) := do

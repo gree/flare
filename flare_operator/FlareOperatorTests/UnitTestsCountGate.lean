@@ -204,6 +204,42 @@ def results : List (String × Bool) := Id.run do
     refusedR.conditionStatus == "False" && refusedR.conditionReason true == "DurableCountRefused"
       && refusedR.conditionReason false == "ReadersNotVerified" && has refusedR.conditionMessage "pod p"
       && g.conditionStatus == "True" && g.conditionReason true == "ReadersVerified")]
+  -- the cap cache is per pod incarnation (name, UID, imageID, containerID)
+  let podItem (name uid image cid : String) : Json :=
+    obj [("metadata", obj [("name", name), ("uid", uid)]),
+         ("status", obj [("containerStatuses", Json.arr #[obj [("imageID", image), ("containerID", cid)]])])]
+  let idA : PodIdent := { name := "n-0", uid := "u1", imageId := img 'a', containerId := "c1" }
+  let cache : CapCache := [(idA, (some 1, 1000))]
+  let oneGate (live : List PodIdent) (c : CapCache) : Result :=
+    evaluate (pods (podReports live c 2000) (good))
+  let gateOf (ps : List PodReport) : Bool := (evaluate (pods ps)).gateOpen
+  r := r ++ [("count gate: pod identities come from one list item; a missing field is not complete",
+    parsePodIdents (Json.mkObj [("items", Json.arr #[podItem "n-0" "u1" (img 'a') "c1"])]) == [idA]
+      && idA.complete && !{ idA with uid := "" }.complete && !{ idA with imageId := "" }.complete
+      && !{ idA with containerId := "" }.complete
+      && (parsePodIdents (Json.mkObj [("items", Json.arr #[obj [("metadata", obj [("name", "n-0")])]])])).all (!·.complete))]
+  r := r ++ [("count gate: the cached cap is used for the exact same incarnation",
+    (podReports [idA] cache 2000).map (·.cap) == [some 1]
+      && (podReports [idA] cache 2000).map (·.ageSec) == [1])]
+  -- same name re-created (new UID) with a new image NOT in the digest table: unknown, gate closed
+  let idNew : PodIdent := { idA with uid := "u2", imageId := img 'x', containerId := "c2" }
+  r := r ++ [("count gate: same-name re-creation with an image outside the table is unknown and the gate stays closed until fresh stats",
+    (podReports [idNew] cache 2000).map (·.cap) == [none]
+      && !(oneGate [idNew] cache).gateOpen
+      && has (refusal (oneGate [idNew] cache)) "pod n-0"
+      && (pruneCache cache [idNew]).isEmpty
+      && (podReports [idNew] [(idNew, (some 1, 1900))] 2000).map (·.cap) == [some 1]
+      && gateOf (podReports [idNew] [(idNew, (some 1, 1900))] 2000 ++ [ { name := "n-1", imageId := img 'a', cap := some 1 } ]))]
+  -- same UID, container restarted with another image / container
+  r := r ++ [("count gate: an image change on the same UID invalidates the cached cap",
+    (podReports [{ idA with imageId := img 'x', containerId := "c2" }] cache 2000).map (·.cap) == [none]
+      && (podReports [{ idA with imageId := img 'x' }] cache 2000).map (·.cap) == [none]
+      && (podReports [{ idA with containerId := "c2" }] cache 2000).map (·.cap) == [none])]
+  r := r ++ [("count gate: a missing imageID, containerID or UID makes the reader unknown even with a cached read",
+    (podReports [{ idA with imageId := "" }] [({ idA with imageId := "" }, (some 1, 1000))] 2000).map (·.cap) == [none]
+      && (podReports [{ idA with containerId := "" }] [({ idA with containerId := "" }, (some 1, 1000))] 2000).map (·.cap) == [none]
+      && (podReports [{ idA with uid := "" }] [({ idA with uid := "" }, (some 1, 1000))] 2000).map (·.cap) == [none]
+      && !(oneGate [{ idA with imageId := "" }] [({ idA with imageId := "" }, (some 1, 1000))]).gateOpen)]
   return r
 
 end FlareOperator.UnitTestsCountGate

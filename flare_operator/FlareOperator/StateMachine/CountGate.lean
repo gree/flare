@@ -410,6 +410,50 @@ def parsePodImageIds (list : Json) : List (String × String) :=
     | c :: _ => if name.isEmpty then none else some (name, objStr c "imageID")
     | [] => none
 
+/-- One pod incarnation as ONE list item says it: name, UID and the flared
+    container's imageID / containerID. A pod re-created under the same name has a new
+    UID; a restarted container with a new image has a new imageID / containerID. -/
+structure PodIdent where
+  name : String
+  uid : String := ""
+  imageId : String := ""
+  containerId : String := ""
+  deriving Repr, BEq
+
+/-- Every field present: only such an incarnation may use or fill the cap cache. -/
+def PodIdent.complete (p : PodIdent) : Bool :=
+  !p.name.isEmpty && !p.uid.isEmpty && !p.imageId.isEmpty && !p.containerId.isEmpty
+
+/-- The incarnations of one pod list, every field from the same item (never joined
+    by name across two reads). A missing field stays "" (not complete). -/
+def parsePodIdents (list : Json) : List PodIdent :=
+  (arrOf list "items").filterMap fun item =>
+    let md := item.getObjValD "metadata"
+    let name := objStr md "name"
+    if name.isEmpty then none
+    else
+      let c := (arrOf (item.getObjValD "status") "containerStatuses").headD Json.null
+      some { name, uid := objStr md "uid", imageId := objStr c "imageID", containerId := objStr c "containerID" }
+
+/-- cached stats read: the incarnation it was read from, the cap (none = unreadable), mono ms -/
+abbrev CapCache := List (PodIdent × Option Nat × Nat)
+
+/-- The cached read of exactly this incarnation (every field equal and present). -/
+def cachedRead (cache : CapCache) (id : PodIdent) : Option (Option Nat × Nat) :=
+  if id.complete then (cache.find? (·.1 == id)).map (·.2) else none
+
+/-- Entries of incarnations that are no longer listed are dropped. -/
+def pruneCache (cache : CapCache) (live : List PodIdent) : CapCache :=
+  cache.filter fun (i, _) => live.contains i
+
+/-- What the gate is told about each pod: the cap only from a read of this exact
+    incarnation (otherwise unknown until fresh stats are read). -/
+def podReports (live : List PodIdent) (cache : CapCache) (nowMs : Nat) : List PodReport :=
+  live.map fun id =>
+    let e := cachedRead cache id
+    { name := id.name, imageId := id.imageId, cap := e.bind (·.1),
+      ageSec := match e with | some (_, ts) => (nowMs - ts) / 1000 | none => 0 }
+
 /-- The images a reviewed StatefulSet object (the new one) would start. -/
 def objectImages (obj : Json) : List String :=
   let ps := ((obj.getObjValD "spec").getObjValD "template").getObjValD "spec"

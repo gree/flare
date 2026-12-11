@@ -339,7 +339,8 @@ int flared::startup(int argc, char **argv) {
 		// retry; any other answer exits as before. A connection that cannot be
 		// made (refused, timed out, unreachable: a new pod whose IP the network
 		// policy has not admitted yet, an operator that is restarting) is also
-		// waited out, for at most cluster::first_index_connect_budget_ms.
+		// waited out; the wait is bounded absolutely (every connect of it, the
+		// first included, has a deadline), see cluster::first_index_connect_budget_ms.
 		this->_cluster->set_wait_first_index_connect(true);
 		// SIGTERM/SIGINT end the wait at once (the handler only sets the request)
 		this->_cluster->set_first_index_stop(boost::bind(&app::is_shutdown_requested, this));

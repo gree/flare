@@ -31,6 +31,12 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #include <app.h>
 #include <cluster.h>
@@ -1068,6 +1074,161 @@ namespace test_cluster
 				boost::function<bool()>(), 5000, 100, &stopped);
 		cut_assert_true(c.get() != NULL);
 		cut_assert_false(stopped);
+	}
+
+	// ---- the budget is an absolute bound: each connect ends at it ----
+	void test_first_index_attempt_deadline_is_bounded_by_the_budget() {
+		const uint32_t B = cluster::first_index_connect_budget_ms;
+		cppcut_assert_equal((uint32_t)cluster::first_index_attempt_deadline_ms, cluster::first_index_attempt_deadline(0, B));
+		cppcut_assert_equal((uint32_t)5000, cluster::first_index_attempt_deadline(B - 5000, B));
+		cppcut_assert_equal((uint32_t)1, cluster::first_index_attempt_deadline(B - 1, B));
+		cppcut_assert_equal((uint32_t)0, cluster::first_index_attempt_deadline(B, B));
+		cppcut_assert_equal((uint32_t)0, cluster::first_index_attempt_deadline(B + 7, B));
+		cppcut_assert_equal((uint32_t)2000, cluster::first_index_attempt_deadline(0, 2000));
+	}
+
+	void test_first_index_budget_test_seam() {
+		unsetenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS");
+		cppcut_assert_equal((uint32_t)cluster::first_index_connect_budget_ms, cluster::first_index_connect_budget());
+		setenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS", "1500", 1);
+		cppcut_assert_equal((uint32_t)1500, cluster::first_index_connect_budget());
+		setenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS", "99999999", 1);	// never longer than the real budget
+		cppcut_assert_equal((uint32_t)cluster::first_index_connect_budget_ms, cluster::first_index_connect_budget());
+		setenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS", "junk", 1);
+		cppcut_assert_equal((uint32_t)cluster::first_index_connect_budget_ms, cluster::first_index_connect_budget());
+		unsetenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS");
+	}
+
+	// a node cluster that waits for the first index (startup_node only)
+	struct wait_node : public cluster {
+		wait_node() : cluster(req_tp, other_tp, "localhost", 11211) {}
+		using cluster::_wait_first_index_connect;
+	};
+
+	// a listener whose accept queue is full: a further connect() gets no answer
+	// (SYN dropped) and hangs, like a network policy that drops the packets
+	struct blackhole {
+		int lfd;
+		std::vector<int> fillers;
+		int port;
+		blackhole() : lfd(-1), port(0) {
+			lfd = socket(AF_INET, SOCK_STREAM, 0);
+			struct sockaddr_in a;
+			memset(&a, 0, sizeof(a));
+			a.sin_family = AF_INET;
+			a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bind(lfd, (struct sockaddr*)&a, sizeof(a));
+			listen(lfd, 0);
+			socklen_t l = sizeof(a);
+			getsockname(lfd, (struct sockaddr*)&a, &l);
+			port = ntohs(a.sin_port);
+			for (int i = 0; i < 8; i++) {
+				int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+				connect(fd, (struct sockaddr*)&a, sizeof(a));
+				fillers.push_back(fd);
+			}
+		}
+		~blackhole() {
+			for (size_t i = 0; i < fillers.size(); i++) { close(fillers[i]); }
+			if (lfd >= 0) { close(lfd); }
+		}
+		// does a fresh connect hang?
+		bool hangs() {
+			struct sockaddr_in a;
+			memset(&a, 0, sizeof(a));
+			a.sin_family = AF_INET;
+			a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			a.sin_port = htons(port);
+			int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+			connect(fd, (struct sockaddr*)&a, sizeof(a));
+			struct pollfd p = { fd, POLLOUT, 0 };
+			bool h = poll(&p, 1, 300) == 0;
+			close(fd);
+			return h;
+		}
+	};
+
+	struct stop_flag {
+		volatile bool v;
+		stop_flag() : v(false) {}
+		bool get() { return v; }
+	};
+
+	static std::vector<cluster::index_server> one_index(int port) {
+		std::vector<cluster::index_server> s;
+		cluster::index_server i;
+		i.index_server_name = "127.0.0.1";
+		i.index_server_port = port;
+		s.push_back(i);
+		return s;
+	}
+
+	// an index port that never answers: flared exits within budget + epsilon
+	// (not after blocking connects that each outlast the budget)
+	void test_first_index_blackhole_exits_within_the_budget() {
+		blackhole bh;
+		if (!bh.hangs()) { cut_omit("this kernel does not drop the SYN of a full accept queue"); }
+		setenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS", "3000", 1);
+		wait_node n;
+		n.set_wait_first_index_connect(true);
+		long long t0 = mono_ms();
+		int r = n.startup_node(one_index(bh.port), 0);
+		long long dt = mono_ms() - t0;
+		unsetenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS");
+		cppcut_assert_equal(-1, r);
+		cut_assert_true(dt >= 2900, cut_message("ended after %lld ms, before the budget", dt));
+		cut_assert_true(dt < 3000 + 700, cut_message("ended after %lld ms, past the 3000 ms budget", dt));
+	}
+
+	// a budget shorter than one connect timeout still bounds the first plain attempt
+	void test_first_index_blackhole_first_attempt_is_bounded() {
+		blackhole bh;
+		if (!bh.hangs()) { cut_omit("this kernel does not drop the SYN of a full accept queue"); }
+		setenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS", "700", 1);
+		wait_node n;
+		n.set_wait_first_index_connect(true);
+		long long t0 = mono_ms();
+		int r = n.startup_node(one_index(bh.port), 0);
+		long long dt = mono_ms() - t0;
+		unsetenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS");
+		cppcut_assert_equal(-1, r);
+		cut_assert_true(dt < 700 + 700, cut_message("ended after %lld ms", dt));
+	}
+
+	// a stop request ends the wait on a blackholed port promptly (the budget is 120 s)
+	void test_first_index_blackhole_stop_ends_it_promptly() {
+		blackhole bh;
+		if (!bh.hangs()) { cut_omit("this kernel does not drop the SYN of a full accept queue"); }
+		unsetenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS");
+		wait_node n;
+		n.set_wait_first_index_connect(true);
+		stop_later sl(500);
+		n.set_first_index_stop(boost::bind(&stop_later::stop, &sl));
+		long long t0 = mono_ms();
+		int r = n.startup_node(one_index(bh.port), 0);
+		long long dt = mono_ms() - t0;
+		cppcut_assert_equal(-1, r);
+		cut_assert_true(dt >= 450);
+		cut_assert_true(dt < 500 + 1000, cut_message("the stop took %lld ms to end the wait", dt));
+	}
+
+	// a refused port (nothing listens): waited out, then exits at the budget
+	void test_first_index_refused_exits_at_the_budget() {
+		int port;
+		{
+			blackhole b;	// borrow a free port number, then close it
+			port = b.port;
+		}
+		setenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS", "2000", 1);
+		wait_node n;
+		n.set_wait_first_index_connect(true);
+		long long t0 = mono_ms();
+		int r = n.startup_node(one_index(port), 0);
+		long long dt = mono_ms() - t0;
+		unsetenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS");
+		cppcut_assert_equal(-1, r);
+		cut_assert_true(dt >= 1900, cut_message("ended after %lld ms, before the budget", dt));
+		cut_assert_true(dt < 2000 + 700, cut_message("ended after %lld ms", dt));
 	}
 
 	void test_first_index_marker_freshness_rule() {

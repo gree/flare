@@ -121,9 +121,10 @@ Suites (`E2E/Tests/HandoverWindowE2E.lean`, registered in `E2E/Main.lean`, group
 `handover-window-sf0-before-seal`, `handover-window-sf0-before-v2`, `handover-window-sf1-flared`,
 `handover-window-sf1b-partial`, `handover-window-sf1c-sealed`, `handover-window-sf2-map`,
 `handover-window-sf3-configmap`, `handover-window-sf4-ledger`, `handover-window-sf5-gen-race`,
-`handover-window-seal`. The stopped-leader cases use the operator test seam
+`handover-window-sf6-seal-fail`, `handover-window-sf6-promotion-fail`, `handover-window-seal`. The stopped-leader cases use the operator test seam
 `FLARE_TEST_WINDOW_PAUSE_DIR` (`pause-<name>` / `reached-<name>`; names `after-lease`,
-`before-fence-report`, `before-seal`, `before-v2`, `before-v1prime`).
+`before-fence-report`, `before-seal`, `before-v2`, `before-v1prime`); `fail-seal` / `fail-promotion`
+(one shot) make the leader's own seal fail / the promotion gates refuse V2 (S-F6).
 
 ## Not in this change (see the report)
 
@@ -182,10 +183,54 @@ fence_report → seal → V2, so writes only wait (no_partition_available / TIME
 If the fresh window does not open the entry halts and is asked again; when the old
 master exits first it is unreadable/gone and the existing loss-free failover rules
 decide. The old master unreadable before the seal still halts; not fenced is still
-abandoned. The window's own in-leader rollback (the leader that opened it) and the
-legacy ordered handover's rollback are unchanged: they discard the pending records
-before V1' and are followed by the retry; the takeover is the path in which a
-sealed or discarded successor and a dead leader made the rollback unsafe.
+abandoned. The window's own in-leader rollback and the legacy ordered handover's rollback are
+guarded the same way (next section); with a live old master they discard the
+pending records before V1' and are followed by the retry.
+
+## No rollback map V1' to a terminating or gone old master, on any path
+
+Every sender of V1' goes through one guard in `runHandovers` (the single place
+that commits a rollback map: `act == .send` while `Handover.rollbackDue`), right
+before the status write and the window's discard. The pods are read again at
+that point (the tick's list may predate the deletion; unreadable = nothing is
+sent). `Handover.rollbackGuard`: a pod with the old master's name and the
+entry's UID that is not terminating gets V1' as before; a **terminating** pod
+(deletionTimestamp) never does: the partition is handed over again; a pod that is
+not listed under the UID (gone, replaced, unreadable) gets nothing this tick (the
+step's own rule, `noRollback` + the failover rules, applies next tick).
+
+Senders of V1' (all end in that one `.send`):
+
+| path | how it reaches the send | guard |
+| --- | --- | --- |
+| window: fence / re-validation / seal / replica-gate failure | `windowSeq` returns `.rollBack` (`toRollBack`), `rollingBack` | re-handover |
+| window: re-arm failure before V2 | `windowRearm` fails, `toRollBack` | re-handover |
+| window: V2 refused by the promotion gates (before any replica committed) | `aborted`, `act = send` | re-handover |
+| legacy / continuation: prepare failed, no replica committed, successor lost eligibility / changed, old master restarted, V2 refused | `Handover.step` returns `rollingBack` / `aborted` + `.send` | new attempt |
+| a resumed `rollingBack` / `aborted` entry (restart, lost lease) | `Handover.step` `.send` | same guard |
+| taking-over leader (`windowTakeover`) | `recoverFor` | `reHandover` (unchanged, shares `windowReHandover`) |
+
+`Main.lean` only reads the rollback state (the node-move view, the intent
+resolution); it sends nothing. The V2 senders are not rollback maps.
+
+*Window:* `windowReHandover` (the takeover's re-handover, now shared): the old
+hid's records are discarded (confirmed), then `windowOpenAll` opens a fresh
+window under the entry's current generation for the next candidate (the entry's
+successor while its pod is ready, else the pick of a new handover with its binding
+read), V1 kept, demote time reset, the attempt + 1; the ordinary steps then run
+fence_report, seal and V2. No ready candidate: the entry halts (nothing sent) until
+one is ready or the old pod is gone.
+
+*Legacy:* `Handover.restartAfterDemote`: the next attempt from `requested` with
+the next candidate (V1 kept; the demote is re-sent idempotently), the aborted
+attempt's pending records discarded. With no candidate or the attempts used up the
+entry ends `aborted` + `noRollback` (`abandonRollback`): the failover rules seat a
+master once the pod is gone, never V1'.
+
+The ledger's CAS (`HandoverDrive.reHandoverAfter`) accepts that next attempt over
+a stored `rollingBack` / `aborted` / running entry of the same old pod only when
+neither V2 nor V1' was sent and V1 is unchanged; a lower or equal attempt is still
+a stale writer.
 
 The history intent a window's precomputation persisted is removed when the
 window ends without V2 (`WinCommitReq.drop partition successor`): at a

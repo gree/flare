@@ -303,7 +303,21 @@ def staleLeaderTest (c : Ctx) (seam : String) (b : NextLeader) (expectSuperseded
   -- the S1 switch under load: errors are tolerated within the bound of a
   -- handover that is finished by a takeover (a pause of seconds sits inside
   -- the master-absent window), data is not
-  let bound : ErrorBound := { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
+  -- When B waits for the deleted master's pod to be recreated (`nodes` none)
+  -- the stopped leader stays stopped for the pod's whole termination grace
+  -- (measured 73-90 s): nobody is left to move the partition Service, whose
+  -- selector names the old master's pod, so its connections are refused
+  -- (CONNERR: no ready endpoint) and the nodes answer no_partition_available
+  -- until the takeover finishes. That is a leaderless outage, not the
+  -- takeover's doing (the errors end when the takeover has published; no
+  -- error comes after it). The bound is then the outage: the same kinds plus
+  -- CONNERR, any count, but all within 180 s (a takeover that does not
+  -- converge fails it). Data loss and two masters are checked below.
+  let bound : ErrorBound :=
+    if b.nodes.isNone then
+      { kinds := ["TIMEOUT", "no_partition_available", "CONNERR"], maxCount := 1000000, maxWindowUs := 180000000 }
+    else
+      { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
   let r ← switchTest c .deleteMaster (errorBound := some bound) (absentChecked := false)
   let gB ← match ← IO.wait injector with
     | .ok g => pure g

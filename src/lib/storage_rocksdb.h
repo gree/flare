@@ -783,6 +783,8 @@ public:
 		string pod_uid;
 	};
 	typedef bool (*follow_ok_fn)(void*);
+	// this pod's UID (downward API: POD_UID, or FLARE_POD_UID the chart has long set); "" = not set
+	static string pod_uid();
 	void _fill_fence_snapshot_locked(fence_snapshot& snap);
 	uint64_t get_fence_gen();
 	// true when g is the installed generation (a read; the changing operations check again themselves)

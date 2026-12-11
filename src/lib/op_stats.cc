@@ -495,8 +495,8 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 				_send_stat("handover_window_ops"            , static_cast<uint64_t>(1));
 				_send_stat("rocksdb_fence_gen"              , rdb->get_fence_gen());
 				{
-					const char* pod_uid = getenv("POD_UID");
-					_send_stat("pod_uid"                    , (pod_uid != NULL && pod_uid[0] != '\0') ? string(pod_uid) : string("-"));
+					const string pod_uid = storage_rocksdb::pod_uid();
+					_send_stat("pod_uid"                    , pod_uid.empty() ? string("-") : pod_uid);
 				}
 				// F1: the successor's continuation record (design-wal-standby-chain §5)
 				const string cont = rdb->get_continuation_record();

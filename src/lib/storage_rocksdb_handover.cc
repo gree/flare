@@ -69,11 +69,15 @@ void abs_deadline_after(struct timespec& ts, uint64_t usec) {
 	}
 }
 
-string pod_uid_env() {
+}	// anonymous namespace
+
+string storage_rocksdb::pod_uid() {
 	const char* e = getenv("POD_UID");
+	if (e == NULL || e[0] == '\0') {
+		e = getenv("FLARE_POD_UID");
+	}
 	return e == NULL ? string("") : string(e);
 }
-}	// anonymous namespace
 
 // {{{ generation of the leader, kept outside the DB
 int storage_rocksdb::_fence_gen_load() {
@@ -242,7 +246,7 @@ int storage_rocksdb::history_open(const open_args& a, pending_history& out, stri
 		result = "refused:bad_args";
 		return -1;
 	}
-	if (!a.pod_uid.empty() && a.pod_uid != pod_uid_env()) {
+	if (!a.pod_uid.empty() && a.pod_uid != pod_uid()) {
 		result = "refused:pod_uid";
 		return -1;
 	}
@@ -408,7 +412,7 @@ int storage_rocksdb::history_seal(const seal_args& a, pending_history& out, stri
 		result = "refused:bad_args";
 		return -1;
 	}
-	if (!a.pod_uid.empty() && a.pod_uid != pod_uid_env()) {
+	if (!a.pod_uid.empty() && a.pod_uid != pod_uid()) {
 		result = "refused:pod_uid";
 		return -1;
 	}

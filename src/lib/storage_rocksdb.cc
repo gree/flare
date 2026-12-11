@@ -44,6 +44,7 @@
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include <sstream>
 #include <map>
 #include <vector>
 
@@ -99,6 +100,7 @@ const char* const storage_rocksdb::kBulkPendingKey = "__flare_bulk_pending";
 const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_binding";
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
 const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
+const char* const storage_rocksdb::kCountRecordKey = "__flare_count_record";
 const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
@@ -113,7 +115,7 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
 		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
-		|| key == kUserWriteStateKey;
+		|| key == kUserWriteStateKey || key == kCountRecordKey;
 }
 // }}}
 
@@ -1191,6 +1193,51 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 	return r;
 }
 
+void storage_rocksdb::_write_count_record() {
+	if (!this->_count_record_on_close || this->_db == NULL || this->_staging) {
+		return;
+	}
+	// close() runs after the request threads stopped, so nothing writes
+	// between the three steps. The order matters: the sequence is read FIRST,
+	// so a write that slipped in would move the record's own sequence away
+	// from the one it states and the record would never be trusted.
+	const uint64_t seq = this->_db->GetLatestSequenceNumber();
+	const uint64_t count = this->_curr_items.fetch();
+	string copy_id;
+	this->_db->Get(this->_read_options, kCopyIdKey, &copy_id);
+	std::ostringstream v;
+	v << count << " " << (seq + 1) << " " << copy_id;
+	rocksdb::WriteOptions wo;
+	rocksdb::Status s = this->_db->Put(wo, kCountRecordKey, v.str());
+	if (!s.ok()) {
+		log_warning("count record: not written (%s); the next open scans", s.ToString().c_str());
+	}
+}
+
+bool storage_rocksdb::_read_count_record(uint64_t& count) {
+	if (this->_staging) {
+		return false;
+	}
+	string v;
+	if (!this->_db->Get(this->_read_options, kCountRecordKey, &v).ok()) {
+		return false;
+	}
+	std::istringstream in(v);
+	unsigned long long c = 0, seq = 0;
+	if (!(in >> c >> seq) || seq != this->_db->GetLatestSequenceNumber()) {
+		return false;
+	}
+	string copy_id;
+	in >> copy_id;
+	string now_id;
+	this->_db->Get(this->_read_options, kCopyIdKey, &now_id);
+	if (copy_id != now_id) {
+		return false;
+	}
+	count = c;
+	return true;
+}
+
 void storage_rocksdb::_seed_curr_items_by_scan(const char* why) {
 	uint64_t exact = 0;
 	rocksdb::ReadOptions ro = this->_read_options;
@@ -1914,7 +1961,19 @@ int storage_rocksdb::open() {
 	// empty-master guard, the acceptance suite — read it as data loss).
 	// The scan is O(n) at boot only (fill_cache=false), the same routine a
 	// snapshot swap already runs on a full copy; its duration is logged.
-	{
+	// One exception, also exact: a copy that was closed cleanly carries the
+	// count it closed with, valid only while its sequence number is still the
+	// latest (see _write_count_record). Then nothing needs reading: an open of
+	// a large copy no longer scans every value (the iterator resolves each
+	// blob). After a crash the record does not match and the scan below runs.
+	uint64_t recorded = 0;
+	if (this->_read_count_record(recorded)) {
+		this->_curr_items.sub(this->_curr_items.fetch());
+		if (recorded > 0) {
+			this->_curr_items.add(recorded);
+		}
+		log_notice("curr_items seeded from the clean-shutdown record: %llu live key(s), no scan", (unsigned long long)recorded);
+	} else {
 		struct timeval t0, t1;
 		gettimeofday(&t0, NULL);
 		uint64_t exact = 0;
@@ -2068,6 +2127,7 @@ int storage_rocksdb::close() {
 		this->iter_end();
 	}
 
+	this->_write_count_record();
 	this->_close_db();
 
 	log_debug("storage close", 0);

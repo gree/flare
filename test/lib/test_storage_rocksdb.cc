@@ -288,6 +288,119 @@ void test_reopen_counts_wal_only_keys_exactly() {
 	drop_rocksdb(s, wal_master_dir);
 }
 
+// ---------------------------------------------------------------------------
+// The open-time count must not read the values: a copy closed cleanly opens
+// from its count record (no scan), and a copy that was NOT closed cleanly
+// (crash, or any write after the record) is counted by the exact scan.
+// ---------------------------------------------------------------------------
+namespace {
+	// bytes this process read through read(2): includes page-cache hits, so it
+	// measures what the open asks of the storage, not what the disk served
+	uint64_t process_rchar() {
+		FILE* f = fopen("/proc/self/io", "r");
+		if (f == NULL) return 0;
+		char line[128];
+		uint64_t v = 0;
+		while (fgets(line, sizeof(line), f)) {
+			unsigned long long x = 0;
+			if (sscanf(line, "rchar: %llu", &x) == 1) { v = x; break; }
+		}
+		fclose(f);
+		return v;
+	}
+
+	// n keys with 16 KB values (blob files), every 7th key overwritten and
+	// every 5th removed -- after a flush, so part of the history is in SSTs
+	// and blob files and the tail (the last 100 operations) only in the WAL
+	int fill_blob_copy(storage_rocksdb* s, int n) {
+		const string big(16384, 'x');
+		int live = 0;
+		for (int i = 0; i < n; i++) {
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_set_string(s, k.str(), big));
+			live++;
+		}
+		cut_assert_equal_int(0, s->flush_for_test());
+		for (int i = 0; i < n; i += 7) {
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_set_string(s, k.str(), big + "y"));
+		}
+		for (int i = 0; i < n; i += 5) {
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_remove_key(s, k.str()));
+			live--;
+		}
+		for (int i = n; i < n + 100; i++) {		// the WAL-only tail
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_set_string(s, k.str(), big));
+			live++;
+		}
+		return live;
+	}
+}
+
+void test_open_count_from_record_reads_no_values_and_equals_the_scan() {
+	const char dir[] = "tmp_rocksdb_count_record";
+	cut_remove_path(dir, NULL);
+	const int n = 3000;
+	storage_rocksdb* s = make_rocksdb(dir);
+	const int live = fill_blob_copy(s, n);
+	cut_assert_equal_int(live, static_cast<int>(s->count()));
+	drop_rocksdb_noremove(s);		// clean close: the record is written
+
+	uint64_t r0 = process_rchar();
+	s = make_rocksdb(dir);
+	uint64_t with_record = process_rchar() - r0;
+	cut_assert_equal_int(live, static_cast<int>(s->count()));
+	// a write after the open: the record is stale from now on
+	cut_assert_equal_int(0, storage_set_string(s, "after-open", "v"));
+	s->set_count_record_on_close_for_test(false);		// "crash": no new record
+	drop_rocksdb_noremove(s);
+
+	r0 = process_rchar();
+	s = make_rocksdb(dir);		// the stale record is not trusted: exact scan
+	uint64_t scanned = process_rchar() - r0;
+	cut_assert_equal_int(live + 1, static_cast<int>(s->count()));
+	fprintf(stderr, "[count-seed] %d keys (16 KB blob values, ~%d MB): open reads %llu bytes with the record, %llu bytes with the scan\n",
+		live, static_cast<int>((uint64_t)live * 16384 / (1024 * 1024)),
+		(unsigned long long)with_record, (unsigned long long)scanned);
+	// the scan resolved every blob (about the data size); the record path did not
+	cut_assert_operator(scanned, >, (uint64_t)live * 16384 / 2);
+	cut_assert_operator(with_record * 5, <, scanned);	// the rest is WAL replay + metadata, not values
+	drop_rocksdb(s, dir);
+}
+
+void test_open_after_a_crash_with_a_wal_tail_counts_exactly_with_blobs() {
+	const char dir[] = "tmp_rocksdb_count_crash";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	const int live = fill_blob_copy(s, 800);
+	s->set_count_record_on_close_for_test(false);		// the crash: no record
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(live, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+void test_count_record_is_not_trusted_for_another_copy_or_an_empty_copy() {
+	const char dir[] = "tmp_rocksdb_count_record_empty";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	drop_rocksdb_noremove(s);		// a record: 1 key
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(1, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_remove_key(s, "a"));
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb_noremove(s);		// a record: 0 keys
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
 void test_wal_get_updates_since_empty() {
 	storage_rocksdb* m = make_rocksdb(wal_master_dir);
 

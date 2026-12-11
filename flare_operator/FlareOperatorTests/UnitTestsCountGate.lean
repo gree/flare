@@ -1,0 +1,209 @@
+/-
+  UnitTestsCountGate.lean — checks of StateMachine/CountGate.lean, the machine gate
+  of the durable live-key count (docs/design-durable-key-count.md 5.7 and the test
+  list of section 9, "Gate"). Called from UnitTests.run.
+-/
+import FlareOperator.StateMachine.CountGate
+
+namespace FlareOperator.UnitTestsCountGate
+
+open FlareOperator.CountGate
+open Lean (Json)
+
+private def has (h n : String) : Bool := (h.splitOn n).length > 1
+
+private def dg (c : Char) : String := "sha256:" ++ String.mk (List.replicate 64 c)
+
+private def img (c : Char) : String := "registry.example/flared@" ++ dg c
+
+private def table : List ImageCap :=
+  [ { digest := dg 'a', cap := 1 }, { digest := dg 'b', cap := 1 }, { digest := dg 'c', cap := 0 } ]
+
+private def good : Input :=
+  { generation := 7, observedGeneration := 7,
+    pods := [ { name := "n-0", imageId := img 'a', cap := some 1 },
+              { name := "n-1", imageId := img 'a', cap := some 1 } ],
+    refs := [ { kind := "template", name := "StatefulSet/n-nodes/flared", image := img 'a' },
+              { kind := "backup", name := "CronJob/n-backup/backup", image := img 'b' },
+              { kind := "restore", name := "Job/n-restore/restore", image := img 'b' },
+              { kind := "migration", name := "StatefulSet/g-nodes/flared", image := img 'a' } ],
+    spec := { durableCount := true, rollbackImage := img 'b', images := table,
+              consumers := [ { name := "wal-standby", owner := "ops", how := "replication stream", cap := some 1,
+                               evidence := "hello count_cap=1", toleratesMerge := true } ],
+              inventoryRev := 3, inventoryAcceptedRev := 3 } }
+
+/-- the gate is closed and the refusal names `who` -/
+private def blocks (i : Input) (who : String) : Bool :=
+  let r := evaluate i
+  !r.gateOpen && !(mayEnable r) && has (refusal r) who
+
+private def pods (ps : List PodReport) (i : Input := good) : Input := { i with pods := ps }
+private def withSpec (f : Spec → Spec) (i : Input := good) : Input := { i with spec := f i.spec }
+
+private def obj (kvs : List (String × Json)) : Json := Json.mkObj kvs
+
+private def container (n image : String) : Json := obj [("name", n), ("image", image)]
+
+private def podSpec (cs : List Json) (ics : List Json := []) : Json :=
+  obj [("containers", Json.arr cs.toArray), ("initContainers", Json.arr ics.toArray)]
+
+private def workload (kind name : String) (spec : Json) (labels : List (String × Json) := []) : Json :=
+  obj [("kind", kind), ("metadata", obj [("name", name), ("labels", obj labels)]), ("spec", spec)]
+
+private def tmpl (ps : Json) : Json := obj [("template", obj [("spec", ps)])]
+
+def results : List (String × Bool) := Id.run do
+  let mut r : List (String × Bool) := []
+  -- digests
+  r := r ++ [("count gate: a digest reference is evidence, a tag and a malformed digest are not",
+    digestOf (img 'a') == some (dg 'a') && digestOf (dg 'b') == some (dg 'b')
+      && (digestOf "registry.example/flared:v1.2").isNone && (digestOf "flared").isNone
+      && (digestOf ("x@sha256:" ++ String.mk (List.replicate 63 'a'))).isNone
+      && (digestOf ("x@sha256:" ++ String.mk (List.replicate 64 'G'))).isNone)]
+  -- what a pod says
+  r := r ++ [("count gate: STAT count_cap is read; a complete reply without it is a known 0; a cut-off or empty reply is unknown",
+    parseStatsCap "STAT curr_items 3\r\nSTAT count_cap 1\r\nEND\r\n" == some 1
+      && parseStatsCap "STAT count_cap 2\nEND\n" == some 2
+      && parseStatsCap "STAT curr_items 3\r\nSTAT version 1\r\nEND\r\n" == some 0
+      && (parseStatsCap "STAT curr_items 3\r\nSTAT version 1\r\n").isNone
+      && (parseStatsCap "").isNone
+      && (parseStatsCap "ERROR\r\n").isNone)]
+  r := r ++ [("count gate: the image label flare.io/count-cap is read as a number",
+    labelCap (obj [("flare.io/count-cap", "1")]) == some 1
+      && labelCap (obj [("flare.io/count-cap", Json.num 2)]) == some 2
+      && (labelCap (obj [("other", "1")])).isNone
+      && (labelCap (obj [("flare.io/count-cap", "x")])).isNone)]
+  -- the open gate
+  let g := evaluate good
+  r := r ++ [("count gate: every reader at the floor, inventory accepted, current generation -> open, floor recorded",
+    g.gateOpen && g.verifiedCap == 1 && g.unknown.isEmpty && mayEnable g && refusal g == ""
+      && g.readers.length == 8 /- 2 pods, 4 images, the rollback image, 1 consumer -/)]
+  -- each reader alone blocks and is named (design section 9, Gate (i))
+  r := r ++ [("count gate (i): one pod whose stats were not read blocks and is named",
+    blocks (pods [ { name := "n-0", imageId := img 'a', cap := some 1 }, { name := "n-1", imageId := img 'a', cap := none } ]) "n-1")]
+  r := r ++ [("count gate (i): one pod without count_cap (a known 0, pre-S1) blocks and is named",
+    blocks (pods [ { name := "n-0", imageId := img 'a', cap := some 1 }, { name := "old-pod", imageId := img 'c', cap := some 0 } ]) "old-pod")]
+  r := r ++ [("count gate (i): evidence older than maxAge is unknown",
+    blocks (pods [ { name := "stale-pod", imageId := img 'a', cap := some 1, ageSec := 601 } ]) "stale-pod"
+      && (evaluate (pods [ { name := "p", imageId := img 'a', cap := some 1, ageSec := 600 } ])).gateOpen)]
+  r := r ++ [("count gate (i): a pod whose stats contradict the image table is unknown",
+    blocks (pods [ { name := "liar", imageId := img 'c', cap := some 1 } ]) "liar")]
+  r := r ++ [("count gate (i): a template referenced by tag only is unknown",
+    blocks { good with refs := { kind := "template", name := "StatefulSet/n-nodes/flared", image := "registry.example/flared:v9" } :: good.refs.tail } "StatefulSet/n-nodes/flared")]
+  r := r ++ [("count gate (i): an empty rollbackImage is unknown",
+    blocks (withSpec fun s => { s with rollbackImage := "" }) "rollbackImage"
+      && has (refusal (evaluate (withSpec fun s => { s with rollbackImage := "" }))) "no rollback image")]
+  r := r ++ [("count gate (i): a rollbackImage below the floor blocks",
+    blocks (withSpec fun s => { s with rollbackImage := img 'c' }) "rollbackImage")]
+  r := r ++ [("count gate (i): a backup image whose digest the table does not know is unknown",
+    blocks { good with refs := good.refs ++ [ { kind := "backup", name := "CronJob/x-backup/backup", image := img 'e' } ] } "CronJob/x-backup/backup")]
+  r := r ++ [("count gate (i): a backup image without the annotation (tag only) is unknown",
+    blocks { good with refs := good.refs ++ [ { kind := "backup", name := "CronJob/t-backup/backup", image := "registry.example/backup:latest" } ] } "CronJob/t-backup/backup")]
+  r := r ++ [("count gate (i): a migration template below the floor blocks",
+    blocks { good with refs := good.refs ++ [ { kind := "migration", name := "StatefulSet/old-nodes/flared", image := img 'c' } ] } "StatefulSet/old-nodes/flared")]
+  r := r ++ [("count gate (i): a consumer (standby hello) without count_cap is unknown",
+    blocks (withSpec fun s => { s with consumers := [ { name := "standby-x", evidence := "hello", toleratesMerge := true } ] }) "standby-x")]
+  r := r ++ [("count gate (i): an inventory entry without evidence blocks",
+    blocks (withSpec fun s => { s with consumers := [ { name := "wal-archive-reader", cap := some 1, toleratesMerge := true } ] }) "wal-archive-reader")]
+  r := r ++ [("count gate (i): a consumer that does not tolerate Merge counts as 0",
+    blocks (withSpec fun s => { s with consumers := [ { name := "legacy-tool", cap := some 1, evidence := "tested", toleratesMerge := false } ] }) "legacy-tool")]
+  r := r ++ [("count gate (i): a consumer's cap can come from its image digest",
+    (evaluate (withSpec fun s => { s with consumers := [ { name := "img-tool", image := img 'b', evidence := "label", toleratesMerge := true } ] })).gateOpen
+      && blocks (withSpec fun s => { s with consumers := [ { name := "img-tool", image := img 'c', evidence := "label", toleratesMerge := true } ] }) "img-tool")]
+  r := r ++ [("count gate (i): an inventory that is not accepted blocks, accepted again opens",
+    blocks (withSpec fun s => { s with inventoryAcceptedRev := 2 }) "consumers"
+      && blocks (withSpec fun s => { s with inventoryRev := 0, inventoryAcceptedRev := 0 }) "consumers"
+      && (evaluate good).gateOpen)]
+  r := r ++ [("count gate: evidence gathered for an older generation of the spec blocks",
+    blocks { good with observedGeneration := 6 } "spec")]
+  r := r ++ [("count gate: no pod, or no template, blocks",
+    blocks (pods []) "(none)" && blocks { good with refs := good.refs.tail } "(none)")]
+  r := r ++ [("count gate: spec.countGate entries that do not parse are dropped AND reported (the gate stays closed)",
+    blocks (withSpec fun s => { s with malformed := 2 }) "spec.countGate")]
+  -- the floor is the MINIMUM, and a higher cap elsewhere does not lift it
+  r := r ++ [("count gate: verifiedCap is the minimum over every reader",
+    (evaluate { good with pods := [ { name := "p1", imageId := "", cap := some 2 }, { name := "p2", imageId := "", cap := some 1 } ] }).verifiedCap == 1
+      && (evaluate { good with pods := [ { name := "p1", imageId := "", cap := some 2 } ] }).verifiedCap == 1)]
+  -- while ON (section 9 Gate (ii))
+  let bad := evaluate { good with refs := good.refs ++ [ { kind := "backup", name := "CronJob/new/backup", image := img 'c' } ] }
+  r := r ++ [("count gate (ii): while on, a below-floor image added by a spec change is refused and named; off, nothing is refused",
+    (refuseWhileOn true bad).any (·.name == "CronJob/new/backup") && (refuseWhileOn false bad).isEmpty
+      && (refuseWhileOn true g).isEmpty)]
+  r := r ++ [("count gate (ii): a template update to a tag or a below-floor digest is refused while on, allowed off or at the floor",
+    (templateUpdateRefusal true table [img 'a']).isNone
+      && (templateUpdateRefusal true table [img 'c']).isSome
+      && (templateUpdateRefusal true table ["registry.example/flared:old"]).isSome
+      && (templateUpdateRefusal true table [img 'a', img 'e']).isSome
+      && (templateUpdateRefusal false table ["registry.example/flared:old"]).isNone)]
+  -- downgrade (section 9 Gate (v))
+  let nodes := ["n-0", "n-1"]
+  r := r ++ [("count gate (v): emission is disabled before the purge, and the purge proves every node before the floor may be lowered",
+    downgradeStep .emitting false nodes [] == .emitting
+      && downgradeStep .emitting true nodes [] == .purging
+      && downgradeStep .purging true nodes [ { node := "n-0", verified := true } ] == .purging
+      && downgradeStep .purging true nodes [ { node := "n-0", verified := true }, { node := "n-1", verified := false } ] == .purging
+      && downgradeStep .purging true nodes [ { node := "n-0", verified := true }, { node := "n-1", verified := true } ] == .purgedVerified
+      && downgradeStep .purgedVerified true nodes [] == .clean)]
+  r := r ++ [("count gate (v): the floor may not be lowered while emitting or purging, only clean or purged-verified; no node = no proof",
+    !(mayLowerFloor .emitting) && !(mayLowerFloor .purging) && mayLowerFloor .purgedVerified && mayLowerFloor .clean
+      && !(allVerified [] []) && allVerified nodes [ { node := "n-0", verified := true }, { node := "n-1", verified := true } ])]
+  -- discovery
+  let sts := workload "StatefulSet" "n-nodes" (tmpl (podSpec [container "flared" (img 'a')] [container "init" (img 'b')]))
+  let cron := workload "CronJob" "n-backup" (obj [("jobTemplate", obj [("spec", tmpl (podSpec [container "backup" (img 'b')]))])])
+  let job := workload "Job" "n-restore" (tmpl (podSpec [container "restore" (img 'b')]))
+  let opr := workload "Deployment" "n-operator" (tmpl (podSpec [container "op" (img 'a')])) [("app.kubernetes.io/component", "operator")]
+  let arch := workload "Deployment" "n-archive" (tmpl (podSpec [container "uploader" (img 'b')]))
+  let refs := parseWorkloadImages (obj [("items", Json.arr #[sts, cron, job, opr, arch])]) false
+  r := r ++ [("count gate: discovery reads the template (init containers too), CronJob, Job and archive Deployment images, never the operator's own",
+    refs.length == 5
+      && refs.any (fun x => x.kind == "template" && x.name == "StatefulSet/n-nodes/flared" && x.image == img 'a')
+      && refs.any (fun x => x.kind == "template" && x.name == "StatefulSet/n-nodes/init")
+      && refs.any (fun x => x.kind == "backup" && x.name == "CronJob/n-backup/backup")
+      && refs.any (fun x => x.kind == "restore" && x.name == "Job/n-restore/restore")
+      && refs.any (fun x => x.kind == "backup" && x.name == "Deployment/n-archive/uploader")
+      && !refs.any (fun x => has x.name "n-operator"))]
+  let mig := parseWorkloadImages (obj [("items", Json.arr #[sts])]) true
+  r := r ++ [("count gate: every workload of a migration is a migration reader",
+    mig.length == 2 && mig.all (·.kind == "migration"))]
+  let podList := obj [("items", Json.arr #[
+    obj [("metadata", obj [("name", "n-0")]), ("status", obj [("containerStatuses", Json.arr #[obj [("imageID", img 'a')]])])],
+    obj [("metadata", obj [("name", "n-1")]), ("status", obj [])]])]
+  r := r ++ [("count gate: pod imageIDs are read from containerStatuses (a pod without one has no entry)",
+    parsePodImageIds podList == [("n-0", img 'a')])]
+  r := r ++ [("count gate: the images of a reviewed StatefulSet object are its containers and init containers",
+    objectImages (obj [("spec", tmpl (podSpec [container "flared" (img 'a')] [container "i" "x:tag"]))]) == ["x:tag", img 'a'])]
+  -- spec
+  let specJson := obj [("durableCount", obj [("enabled", true)]),
+    ("countGate", obj [("rollbackImage", img 'b'),
+      ("images", Json.arr #[obj [("digest", dg 'a'), ("cap", Json.num 1)], obj [("digest", "not-a-digest"), ("cap", Json.num 1)]]),
+      ("consumers", Json.arr #[obj [("name", "wal-standby"), ("cap", Json.num 1), ("evidence", "hello"), ("toleratesMerge", true)], obj [("owner", "no name")]]),
+      ("inventoryRev", Json.num 4), ("inventoryAcceptedRev", Json.num 4)])]
+  let sp := Spec.fromSpecJson specJson
+  r := r ++ [("count gate: spec.countGate is read, an entry that does not parse is counted as malformed",
+    sp.durableCount && sp.rollbackImage == img 'b' && sp.images.length == 1 && sp.consumers.length == 1
+      && sp.malformed == 2 && sp.inventoryRev == 4 && sp.inventoryAcceptedRev == 4
+      && !(Spec.fromSpecJson (obj [])).durableCount && (Spec.fromSpecJson (obj [])).malformed == 0)]
+  -- status
+  let sj := (evaluate good).toStatusJson good "2026-12-12T00:00:00Z"
+  r := r ++ [("count gate: status.countFloor records the floor, the gate, the readers and which reader paths the marker stops (E10)",
+    (sj.getObjValAs? Nat "verifiedCap").toOption == some 1
+      && (sj.getObjValAs? String "gate").toOption == some "open"
+      && (sj.getObjValAs? Nat "inventoryRev").toOption == some 3
+      && (sj.getObjValAs? Nat "observedGeneration").toOption == some 7
+      && ((sj.getObjValD "markerEnforced").getObjValAs? Bool "flared-open").toOption == some true
+      && ((sj.getObjValD "markerEnforced").getObjValAs? Bool "readonly-probe").toOption == some false
+      && ((sj.getObjValD "markerEnforced").getObjValAs? Bool "wal-replay").toOption == some false
+      && ((sj.getObjVal? "readers").toOption.bind fun a => a.getArr?.toOption).any (·.size > 0))]
+  let refusedStatus := (evaluate (pods [ { name := "p", imageId := img 'a', cap := none } ])).toStatusJson good "t"
+  r := r ++ [("count gate: a refused gate records verifiedCap 0 and lists the unknown readers",
+    (refusedStatus.getObjValAs? Nat "verifiedCap").toOption == some 0
+      && (refusedStatus.getObjValAs? String "gate").toOption == some "refused"
+      && ((refusedStatus.getObjVal? "unknown").toOption.bind fun a => a.getArr?.toOption).any (·.size == 1))]
+  let refusedR := evaluate (pods [ { name := "p", imageId := img 'a', cap := none } ])
+  r := r ++ [("count gate: condition text says refused with the reader named; open says verified",
+    refusedR.conditionStatus == "False" && refusedR.conditionReason true == "DurableCountRefused"
+      && refusedR.conditionReason false == "ReadersNotVerified" && has refusedR.conditionMessage "pod p"
+      && g.conditionStatus == "True" && g.conditionReason true == "ReadersVerified")]
+  return r
+
+end FlareOperator.UnitTestsCountGate

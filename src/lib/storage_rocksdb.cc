@@ -28,6 +28,7 @@
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include "storage_rocksdb.h"
+#include "live_count.h"
 #include "copy_switch_fs.h"
 #include "wal_archive.h"
 #include <time.h>
@@ -115,8 +116,10 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
 		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
-		|| key == kUserWriteStateKey || key == kCountRecordKey;
+		|| key == kUserWriteStateKey || key == kCountRecordKey
+		|| live_count::is_counter_key(key);
 }
+const char* const storage_rocksdb::kCountPurgeVerifiedFile = "COUNT_PURGE_VERIFIED";
 // }}}
 
 // {{{ ctor/dtor
@@ -138,6 +141,7 @@ storage_rocksdb::storage_rocksdb(
 	_db(NULL),
 	_cf_default(NULL),
 	_cf_meta(NULL),
+	_cf_count_marker(NULL),
 	_iter_snapshot(NULL),
 	_iter(NULL),
 	_iter_first(false),
@@ -152,6 +156,7 @@ storage_rocksdb::storage_rocksdb(
 	_incarnation(""),
 	_generations_broken(false),
 	_repl_forward_applied(0),
+	_count_ops_stripped(0),
 	_repl_forward_skipped(0),
 	_repl_wal_applied(0),
 	_repl_wal_skipped(0),
@@ -288,6 +293,10 @@ void storage_rocksdb::_setup_rocksdb_options() {
 	// General settings
 	this->_options.create_if_missing = true;
 	this->_options.max_open_files = -1;  // Keep all files open
+	// Durable count S1: the merge operator is on EVERY open path, so this
+	// binary can replay, read and compact the Merge records a later stage emits
+	// (an old binary without it drops the WAL from the first Merge on, T0 E5)
+	live_count::register_merge_operator(this->_options);
 
 	// Write options. `sync` is configurable via ini_option's
 	// `rocksdb_sync_writes` — default false keeps the established
@@ -1845,20 +1854,35 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 	vector<string> existing;
 	rocksdb::Status ls = rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(this->_options), path, &existing);
 	bool has_meta = false;
+	bool has_marker = false;
 	if (ls.ok()) {
 		for (size_t i = 0; i < existing.size(); i++) {
 			if (existing[i] == kReplMetaCfName) {
 				has_meta = true;
+			} else if (existing[i] == live_count::kMarkerCfName) {
+				has_marker = true;
+			} else if (existing[i] != rocksdb::kDefaultColumnFamilyName) {
+				// fail closed: a family this binary does not know is never opened
+				// around (RocksDB would refuse it as well; the reason is named)
+				log_err("RocksDB directory has an unknown column family [%s]: refusing to open", existing[i].c_str());
+				return rocksdb::Status::InvalidArgument("unknown column family: " + existing[i]);
 			}
 		}
 	}
 
+	// the operator is registered on every family's options (default is the one
+	// that matters), whatever the caller's _options held
+	rocksdb::ColumnFamilyOptions cf_options(this->_options);
+	cf_options.merge_operator = live_count::merge_operator();
 	vector<rocksdb::ColumnFamilyDescriptor> descriptors;
-	descriptors.push_back(rocksdb::ColumnFamilyDescriptor(
-		rocksdb::kDefaultColumnFamilyName, rocksdb::ColumnFamilyOptions(this->_options)));
+	descriptors.push_back(rocksdb::ColumnFamilyDescriptor(rocksdb::kDefaultColumnFamilyName, cf_options));
 	if (has_meta) {
 		descriptors.push_back(rocksdb::ColumnFamilyDescriptor(
 			kReplMetaCfName, rocksdb::ColumnFamilyOptions(this->_options)));
+	}
+	if (has_marker) {
+		descriptors.push_back(rocksdb::ColumnFamilyDescriptor(
+			live_count::kMarkerCfName, rocksdb::ColumnFamilyOptions(this->_options)));
 	}
 
 	vector<rocksdb::ColumnFamilyHandle*> handles;
@@ -1875,9 +1899,22 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 	this->_wal_pin_after_open();
 	this->_cf_default = handles[0];
 	this->_cf_meta = NULL;
+	this->_cf_count_marker = NULL;
 	if (has_meta) {
 		this->_cf_meta = handles[1];
-	} else {
+	}
+	if (has_marker) {
+		this->_cf_count_marker = handles[has_meta ? 2 : 1];
+		// fail closed: the marker names the capability a reader needs; a binary
+		// below it (or a marker that cannot be read) must not serve this copy
+		const int need = live_count::marker_required_cap(this->_db, this->_cf_count_marker);
+		if (!live_count::reader_may_open(live_count::kCountCap, need)) {
+			log_err("count marker requires count_cap %d (this binary has %d, -1 = unreadable): refusing to open", need, live_count::kCountCap);
+			this->_close_db();
+			return rocksdb::Status::NotSupported("count marker requires a newer reader");
+		}
+	}
+	if (!has_meta) {
 		rocksdb::ColumnFamilyHandle* cf = NULL;
 		rocksdb::Status cs = this->_db->CreateColumnFamily(
 			rocksdb::ColumnFamilyOptions(this->_options), kReplMetaCfName, &cf);
@@ -1898,6 +1935,10 @@ void storage_rocksdb::_close_db() {
 	if (this->_db != NULL) {
 		// the live count describes this copy: unknown until the next seed
 		this->_tomb_set(0, false, "copy closed");
+		if (this->_cf_count_marker != NULL) {
+			this->_db->DestroyColumnFamilyHandle(this->_cf_count_marker);
+			this->_cf_count_marker = NULL;
+		}
 		if (this->_cf_meta != NULL) {
 			this->_db->DestroyColumnFamilyHandle(this->_cf_meta);
 			this->_cf_meta = NULL;
@@ -4585,9 +4626,13 @@ namespace {
 	 *	the replication-metadata family, so probes cannot use the one-argument
 	 *	form any more.
 	 */
-	rocksdb::Status open_read_only_all_cfs(const rocksdb::Options& options,
+	rocksdb::Status open_read_only_all_cfs(const rocksdb::Options& options_in,
 			const string& dir, rocksdb::DB** db,
 			vector<rocksdb::ColumnFamilyHandle*>& handles) {
+		// the merge operator on every read-only open (R1): a Get of a counter
+		// shard that holds operands fails without it (T0 E4/E5)
+		rocksdb::Options options = options_in;
+		live_count::register_merge_operator(options);
 		vector<string> names;
 		rocksdb::Status ls = rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(options), dir, &names);
 		if (!ls.ok() || names.empty()) {
@@ -4599,7 +4644,30 @@ namespace {
 			descriptors.push_back(rocksdb::ColumnFamilyDescriptor(
 				names[i], rocksdb::ColumnFamilyOptions(options)));
 		}
-		return rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(options), dir, descriptors, &handles, db);
+		rocksdb::Status st = rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(options), dir, descriptors, &handles, db);
+		if (!st.ok()) {
+			return st;
+		}
+		// The marker does NOT stop this path in an OLD binary (E10c: it lists and
+		// opens every family). A binary of this stage checks the capability the
+		// marker records and refuses a reader that is below it (fail closed).
+		for (size_t i = 0; i < names.size(); i++) {
+			if (names[i] == live_count::kMarkerCfName) {
+				const int need = live_count::marker_required_cap(*db, handles[i]);
+				if (!live_count::reader_may_open(live_count::kCountCap, need)) {
+					log_err("read-only open of %s: the count marker requires count_cap %d (this binary has %d, -1 = unreadable)",
+						dir.c_str(), need, live_count::kCountCap);
+					for (size_t k = 0; k < handles.size(); k++) {
+						(*db)->DestroyColumnFamilyHandle(handles[k]);
+					}
+					handles.clear();
+					delete *db;
+					*db = NULL;
+					return rocksdb::Status::NotSupported("count marker requires a newer reader");
+				}
+			}
+		}
+		return st;
 	}
 
 	void close_read_only(rocksdb::DB* db, vector<rocksdb::ColumnFamilyHandle*>& handles) {
@@ -5825,7 +5893,12 @@ namespace {
 		rocksdb::Status SingleDeleteCF(uint32_t cf, const rocksdb::Slice& key) {
 			return this->DeleteCF(cf, key);
 		}
-		rocksdb::Status MergeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) {
+		rocksdb::Status MergeCF(uint32_t cf, const rocksdb::Slice& key, const rocksdb::Slice&) {
+			// the source's counter Merge is dropped (the receiver writes its own
+			// delta, design 5.5); any other Merge is refused
+			if (live_count::is_counter_op(cf, key)) {
+				return rocksdb::Status::OK();
+			}
 			return this->refuse("merge");
 		}
 		rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) {
@@ -5844,6 +5917,15 @@ int storage_rocksdb::rewrite_snapshot_tail_batch(const rocksdb::WriteBatch& in, 
 	rocksdb::Status st = in.Iterate(&h);
 	if (!st.ok()) {
 		why = h.bad.empty() ? st.ToString() : h.bad;
+		return -1;
+	}
+	// a counter-namespace operation that survived the rewrite fails the batch
+	// (replication stops visibly) instead of being applied
+	live_count::batch_scan left;
+	st = live_count::scan_batch(out, &left);
+	if (!st.ok() || left.counter_ops != 0 || left.other_merge != 0 || left.range_delete != 0) {
+		why = "counter-namespace operation left after the snapshot tail rewrite";
+		out.Clear();
 		return -1;
 	}
 	return 0;
@@ -6381,6 +6463,247 @@ int storage_rocksdb::flush_for_test() {
 	return r;
 }
 
+// {{{ durable live-key count, stage S1: marker family and the purge proof
+bool storage_rocksdb::has_count_marker() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	const bool r = this->_cf_count_marker != NULL;
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+int storage_rocksdb::create_count_marker(int required_cap) {
+	if (required_cap < 1 || required_cap > 999) {
+		return -1;
+	}
+	pthread_rwlock_wrlock(&this->_mutex_wholelock);
+	int r = -1;
+	do {
+		if (this->_db == NULL) {
+			break;
+		}
+		if (this->_cf_count_marker == NULL) {
+			rocksdb::ColumnFamilyHandle* cf = NULL;
+			rocksdb::Status cs = this->_db->CreateColumnFamily(
+				rocksdb::ColumnFamilyOptions(this->_options), live_count::kMarkerCfName, &cf);
+			if (!cs.ok()) {
+				log_err("failed to create the count marker column family: %s", cs.ToString().c_str());
+				break;
+			}
+			this->_cf_count_marker = cf;
+		}
+		// the capability a reader needs, durable before the caller may emit
+		rocksdb::WriteOptions wo;
+		wo.sync = true;
+		rocksdb::Status ps = this->_db->Put(wo, this->_cf_count_marker, live_count::kMarkerCapKey,
+			boost::lexical_cast<string>(required_cap));
+		if (!ps.ok()) {
+			log_err("failed to record the count marker capability: %s", ps.ToString().c_str());
+			break;
+		}
+		r = 0;
+	} while (false);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+void (*storage_rocksdb::_test_hook_purge_before_proof)(storage_rocksdb*) = NULL;
+
+int storage_rocksdb::purge_count_namespace_and_prove(string& proof) {
+	pthread_rwlock_wrlock(&this->_mutex_wholelock);
+	int r = -1;
+	std::ostringstream rep;
+	do {
+		if (this->_db == NULL) {
+			rep << "error=closed";
+			break;
+		}
+		// 1. one batch per chunk deletes the whole counter namespace (shards and state)
+		const string prefix = live_count::kCounterPrefix;
+		size_t deleted = 0;
+		{
+			rocksdb::ReadOptions ro;
+			ro.fill_cache = false;
+			std::unique_ptr<rocksdb::Iterator> it(this->_db->NewIterator(ro, this->_cf_default));
+			rocksdb::WriteBatch wb;
+			rocksdb::WriteOptions wo;
+			wo.sync = true;
+			for (it->Seek(prefix); it->Valid() && live_count::is_counter_key(it->key().ToString()); it->Next()) {
+				wb.Delete(this->_cf_default, it->key());
+				deleted++;
+				if (wb.Count() >= 1000) {
+					if (!this->_db->Write(wo, &wb).ok()) {
+						rep << "error=delete";
+						break;
+					}
+					wb.Clear();
+				}
+			}
+			if (!it->status().ok()) {
+				rep << "error=scan (" << it->status().ToString() << ")";
+				break;
+			}
+			if (wb.Count() > 0 && !this->_db->Write(wo, &wb).ok()) {
+				rep << "error=delete";
+				break;
+			}
+		}
+		rep << "deleted=" << deleted;
+		// 2. every memtable out of the WAL (the WAL that recovery would replay holds no Merge afterwards)
+		rocksdb::FlushOptions fo;
+		fo.wait = true;
+		vector<rocksdb::ColumnFamilyHandle*> cfs;
+		cfs.push_back(this->_cf_default);
+		if (this->_cf_meta != NULL) {
+			cfs.push_back(this->_cf_meta);
+		}
+		if (this->_cf_count_marker != NULL) {
+			cfs.push_back(this->_cf_count_marker);
+		}
+		bool ok = true;
+		for (size_t i = 0; i < cfs.size() && ok; i++) {
+			ok = this->_db->Flush(fo, cfs[i]).ok();
+		}
+		ok = ok && this->_db->FlushWAL(true).ok();
+		// 3. forced bottommost compaction: the operands and tombstones fold away
+		rocksdb::CompactRangeOptions co;
+		co.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+		for (size_t i = 0; i < cfs.size() && ok; i++) {
+			ok = this->_db->CompactRange(co, cfs[i], NULL, NULL).ok();
+		}
+		if (!ok) {
+			rep << " error=flush_or_compaction";
+			break;
+		}
+		if (_test_hook_purge_before_proof != NULL) {
+			_test_hook_purge_before_proof(this);
+		}
+		// 4. PROOF (per node). Anything that cannot be established is a failure.
+		uint64_t operands = 0;
+		for (size_t i = 0; i < cfs.size(); i++) {
+			rocksdb::TablePropertiesCollection props;
+			rocksdb::Status ps = this->_db->GetPropertiesOfAllTables(cfs[i], &props);
+			if (!ps.ok()) {
+				rep << " error=sst_properties (" << ps.ToString() << ")";
+				ok = false;
+				break;
+			}
+			for (rocksdb::TablePropertiesCollection::const_iterator pi = props.begin(); pi != props.end(); ++pi) {
+				operands += pi->second->num_merge_operands;
+			}
+		}
+		if (!ok) {
+			break;
+		}
+		rep << " sst_merge_operands=" << operands;
+		uint64_t wal_merges = 0;
+		{
+			std::vector<std::unique_ptr<rocksdb::LogFile> > wals;
+			rocksdb::Status ws = this->_db->GetSortedWalFiles(wals);
+			if (!ws.ok()) {
+				rep << " error=wal_list (" << ws.ToString() << ")";
+				break;
+			}
+			uint64_t first_alive = 0;
+			for (size_t i = 0; i < wals.size(); i++) {
+				if (wals[i]->Type() == rocksdb::kAliveLogFile && (first_alive == 0 || wals[i]->StartSequence() < first_alive)) {
+					first_alive = wals[i]->StartSequence();
+				}
+			}
+			if (first_alive != 0) {
+				std::unique_ptr<rocksdb::TransactionLogIterator> ti;
+				rocksdb::Status us = this->_db->GetUpdatesSince(first_alive, &ti);
+				if (!us.ok()) {
+					rep << " error=wal_read (" << us.ToString() << ")";
+					break;
+				}
+				for (; ti->Valid(); ti->Next()) {
+					rocksdb::BatchResult br = ti->GetBatch();
+					live_count::batch_scan sc;
+					if (br.writeBatchPtr == NULL || !live_count::scan_batch(*br.writeBatchPtr, &sc).ok()) {
+						rep << " error=wal_batch";
+						ok = false;
+						break;
+					}
+					wal_merges += sc.merges;
+				}
+				if (!ok || !ti->status().ok()) {
+					if (ok) {
+						rep << " error=wal_iter (" << ti->status().ToString() << ")";
+					}
+					ok = false;
+					break;
+				}
+			}
+		}
+		if (!ok) {
+			break;
+		}
+		rep << " wal_merge_records=" << wal_merges;
+		uint64_t visible = 0;
+		{
+			rocksdb::ReadOptions ro;
+			ro.fill_cache = false;
+			std::unique_ptr<rocksdb::Iterator> it(this->_db->NewIterator(ro, this->_cf_default));
+			for (it->Seek(prefix); it->Valid() && live_count::is_counter_key(it->key().ToString()); it->Next()) {
+				visible++;
+			}
+			if (!it->status().ok()) {
+				rep << " error=visible_scan (" << it->status().ToString() << ")";
+				break;
+			}
+		}
+		rep << " counter_keys_visible=" << visible;
+		if (operands != 0 || wal_merges != 0 || visible != 0) {
+			rep << " verdict=not_clean (the marker stays: dropping it first removes the only guard, E10f)";
+			break;
+		}
+		const uint64_t seq = this->_db->GetLatestSequenceNumber();
+		// 5. only now the marker family goes
+		if (this->_cf_count_marker != NULL) {
+			rocksdb::Status ds = this->_db->DropColumnFamily(this->_cf_count_marker);
+			if (!ds.ok()) {
+				rep << " error=drop (" << ds.ToString() << ")";
+				break;
+			}
+			this->_db->DestroyColumnFamilyHandle(this->_cf_count_marker);
+			this->_cf_count_marker = NULL;
+			rep << " marker=dropped";
+		} else {
+			rep << " marker=absent";
+		}
+		rep << " seq=" << seq << " verdict=verified";
+		if (copy_fs::write_file_durable(this->_data_dir, kCountPurgeVerifiedFile, rep.str() + "\n") < 0) {
+			rep << " error=marker_file";
+			break;
+		}
+		r = 0;
+	} while (false);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	proof = rep.str();
+	if (r != 0) {
+		log_err("count namespace purge did not verify: %s", proof.c_str());
+	} else {
+		log_notice("count namespace purge verified: %s", proof.c_str());
+	}
+	return r;
+}
+
+int storage_rocksdb::merge_counter_for_test(const string& key, int64_t delta) {
+	// no lock: the purge test hook calls it with the whole-lock held
+	if (this->_db == NULL) {
+		return -1;
+	}
+	return this->_db->Merge(this->_write_options, this->_cf_default, key, live_count::delta_operand(delta)).ok() ? 0 : -1;
+}
+
+bool storage_rocksdb::get_counter_raw_for_test(const string& key, string& value) {
+	if (this->_db == NULL) {
+		return false;
+	}
+	return this->_db->Get(rocksdb::ReadOptions(), this->_cf_default, key, &value).ok();
+}
+// }}}
+
 uint64_t storage_rocksdb::size() {
 	uint64_t size = 0;
 	std::string value;
@@ -6510,7 +6833,12 @@ public:
 	}
 	// flare never writes these; counting them is not defined, so the batch
 	// is refused (the default handler would skip a default-family Merge)
-	rocksdb::Status MergeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) override {
+	// (a counter-namespace Merge is not a live key: it is skipped here, and the
+	// raw-batch paths have stripped it before this walk)
+	rocksdb::Status MergeCF(uint32_t cf, const rocksdb::Slice& key, const rocksdb::Slice&) override {
+		if (live_count::is_counter_op(cf, key)) {
+			return rocksdb::Status::OK();
+		}
 		return rocksdb::Status::NotSupported("Merge in a replicated batch");
 	}
 	rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) override {
@@ -6581,7 +6909,10 @@ public:
 		return this->DeleteCF(cf, key);
 	}
 	// see curr_items_delta_handler: refused, never silently uncounted
-	rocksdb::Status MergeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) override {
+	rocksdb::Status MergeCF(uint32_t cf, const rocksdb::Slice& key, const rocksdb::Slice&) override {
+		if (live_count::is_counter_op(cf, key)) {
+			return rocksdb::Status::OK();
+		}
 		return rocksdb::Status::NotSupported("Merge in a replicated batch");
 	}
 	rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) override {
@@ -6693,17 +7024,59 @@ rocksdb::Status storage_rocksdb::_count_batch(const rocksdb::WriteBatch& batch, 
 	return st;
 }
 
-int storage_rocksdb::apply_batch(const rocksdb::WriteBatch& batch) {
+/**
+ *	Durable count S1, receive side (design 5.5): a batch this node did not build
+ *	never imports counter state. `use` is the batch to apply: the original when
+ *	it holds nothing of the namespace, else `stripped` (every counter operation
+ *	removed by the one strip function). A Merge elsewhere or a DeleteRange is
+ *	refused, as before. Called with the handles stable (under the batch's locks).
+ */
+rocksdb::Status storage_rocksdb::_strip_received_batch(const rocksdb::WriteBatch& batch, rocksdb::WriteBatch& stripped,
+		const rocksdb::WriteBatch*& use, size_t& counter_ops, string& why) {
+	use = &batch;
+	counter_ops = 0;
+	live_count::batch_scan sc;
+	rocksdb::Status st = live_count::scan_batch(batch, &sc);
+	if (!st.ok()) {
+		why = st.ToString();
+		return st;
+	}
+	if (sc.counter_ops == 0 && sc.other_merge == 0 && sc.range_delete == 0) {
+		return rocksdb::Status::OK();
+	}
+	st = live_count::strip_batch(batch, &stripped, this->_cf_default, this->_cf_meta, &counter_ops, &why);
+	if (st.ok()) {
+		use = &stripped;
+		this->_count_ops_stripped.add(counter_ops);
+	}
+	return st;
+}
+
+int storage_rocksdb::apply_batch(const rocksdb::WriteBatch& batch_in) {
 	// the apply lock in read mode excludes the tombstone collection (which
 	// holds it exclusively) between the delta handlers' reads and the write;
 	// lock order _repl_apply_lock -> whole-DB -> slots
 	pthread_rwlock_rdlock(&this->_repl_apply_lock);
-	const std::vector<int> slots = this->_lock_batch_slots(batch);
+	const std::vector<int> slots = this->_lock_batch_slots(batch_in);
 	if (this->_db == NULL) {
 		this->_unlock_batch_slots(slots);
 		pthread_rwlock_unlock(&this->_repl_apply_lock);
 		return -1;
 	}
+	rocksdb::WriteBatch stripped;
+	const rocksdb::WriteBatch* use = &batch_in;
+	{
+		size_t n = 0;
+		string why;
+		const rocksdb::Status ss = this->_strip_received_batch(batch_in, stripped, use, n, why);
+		if (!ss.ok()) {
+			this->_unlock_batch_slots(slots);
+			pthread_rwlock_unlock(&this->_repl_apply_lock);
+			log_err("replicated batch refused before its write: %s", why.c_str());
+			return -1;
+		}
+	}
+	const rocksdb::WriteBatch& batch = *use;
 	// O(1) curr_items bookkeeping for the replica path: replicated batches
 	// bypass set()/remove(), so walk the batch for its live-key delta first.
 	curr_items_delta_handler h(this->_db, &this->_read_options, this->_count_get_fail_for_test == 1);
@@ -7056,8 +7429,12 @@ namespace {
 			this->_record(key, NULL, true, cf);
 			return rocksdb::Status::OK();
 		}
-		rocksdb::Status MergeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) {
-			this->unsupported = true;
+		rocksdb::Status MergeCF(uint32_t cf, const rocksdb::Slice& key, const rocksdb::Slice&) {
+			// the source's counter Merge consumes its sequence number and is
+			// dropped; the receiver counts by its own probes (design 5.5)
+			if (!live_count::is_counter_op(cf, key)) {
+				this->unsupported = true;
+			}
 			this->index++;
 			return rocksdb::Status::OK();
 		}
@@ -7611,7 +7988,7 @@ int storage_rocksdb::apply_batch_with_lsn(const rocksdb::WriteBatch& batch, uint
 	return r;
 }
 
-int storage_rocksdb::_apply_batch_with_lsn_locked(const rocksdb::WriteBatch& batch, uint64_t master_lsn) {
+int storage_rocksdb::_apply_batch_with_lsn_locked(const rocksdb::WriteBatch& batch_in, uint64_t master_lsn) {
 	if (this->_db == NULL) {
 		return -1;
 	}
@@ -7622,6 +7999,18 @@ int storage_rocksdb::_apply_batch_with_lsn_locked(const rocksdb::WriteBatch& bat
 	// and "LSN marker updated" is impossible — the slave is always
 	// crash-consistent with respect to its recorded replication
 	// position. See ROCKSDB_REPLICATION.md (S5) for rationale.
+	rocksdb::WriteBatch stripped;
+	const rocksdb::WriteBatch* use = &batch_in;
+	{
+		size_t n = 0;
+		string why;
+		const rocksdb::Status ss = this->_strip_received_batch(batch_in, stripped, use, n, why);
+		if (!ss.ok()) {
+			log_err("apply_batch_with_lsn refused before its write (lsn=%llu): %s", (unsigned long long)master_lsn, why.c_str());
+			return -1;
+		}
+	}
+	const rocksdb::WriteBatch& batch = *use;
 	rocksdb::WriteBatch merged(batch.Data());
 	string lsn_value = boost::lexical_cast<string>(master_lsn);
 	rocksdb::Status put_status = merged.Put(kReplLastLsnKey, lsn_value);

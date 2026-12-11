@@ -8,6 +8,9 @@
 # - tar/gzip for kubectl cp on this (client) side.
 # Base from AWS's public ECR (no Docker Hub pull-rate limits in CI).
 FROM public.ecr.aws/aws-cli/aws-cli:2.15.0
+# durable live-key count capability of this image (docs/design-durable-key-count.md 5.7.1):
+# read by the operator gate from the image config, never inferred from the tag
+LABEL flare.io/count-cap="1"
 
 ARG KUBECTL_VERSION=v1.28.4
 RUN yum install -y tar gzip nmap-ncat ca-certificates \

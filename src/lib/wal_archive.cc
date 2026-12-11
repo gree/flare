@@ -46,6 +46,7 @@
 #include "connection_tcp.h"
 #include "stats.h"
 #include "logger.h"
+#include "live_count.h"
 #include "storage_rocksdb.h"
 #include "util.h"
 
@@ -184,7 +185,13 @@ uint32_t crc_of(const string& data) {
 }
 
 // Accepts only the operations a physical replay reproduces exactly; anything
-// else (Merge, DeleteRange, blob indexes, transaction markers) is refused.
+// else (a Merge outside the counter namespace, DeleteRange, blob indexes,
+// transaction markers) is refused. The counter namespace (durable live-key
+// count, live_count.h) is the one Merge shape accepted: the replay is
+// sequence-exact (it checks the sequence number after every batch), so it
+// cannot drop an operation, it reproduces the donor's counter physically with
+// the operator registered; a node never TRUSTS that counter (the receiver
+// rule of docs/design-durable-key-count.md 5.5: state needs the local copy id).
 class replayable_ops : public rocksdb::WriteBatch::Handler {
 public:
 	rocksdb::Status PutCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) override {
@@ -196,7 +203,10 @@ public:
 	rocksdb::Status SingleDeleteCF(uint32_t, const rocksdb::Slice&) override {
 		return rocksdb::Status::OK();
 	}
-	rocksdb::Status MergeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) override {
+	rocksdb::Status MergeCF(uint32_t cf, const rocksdb::Slice& key, const rocksdb::Slice&) override {
+		if (live_count::is_counter_op(cf, key)) {
+			return rocksdb::Status::OK();
+		}
 		return rocksdb::Status::NotSupported("merge");
 	}
 	rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&, const rocksdb::Slice&) override {
@@ -1007,6 +1017,7 @@ int replay(const string& db_dir, const string& seg_dir, int64_t until_us, FILE* 
 	// bounded memtables: the replay writes the whole chain through them
 	opt.write_buffer_size = 16 << 20;
 	opt.max_write_buffer_number = 2;
+	live_count::register_merge_operator(opt);
 	vector<string> cfs;
 	rocksdb::Status ls = rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(opt), db_dir, &cfs);
 	if (!ls.ok() || cfs.empty()) {
@@ -1023,6 +1034,22 @@ int replay(const string& db_dir, const string& seg_dir, int64_t until_us, FILE* 
 	if (!s.ok() || db == NULL) {
 		fprintf(report, "replay error=open (%s)\n", s.ToString().c_str());
 		return 1;
+	}
+	// The marker does not stop THIS path in an old binary (E10c): this one
+	// reads the capability the marker records and refuses a replay below it.
+	for (size_t i = 0; i < cfs.size(); i++) {
+		if (cfs[i] == live_count::kMarkerCfName) {
+			const int need = live_count::marker_required_cap(db, handles[i]);
+			if (!live_count::reader_may_open(live_count::kCountCap, need)) {
+				fprintf(report, "replay error=count_cap (the count marker requires %d, this binary reports %d)\n",
+					need, live_count::kCountCap);
+				for (size_t k = 0; k < handles.size(); k++) {
+					db->DestroyColumnFamilyHandle(handles[k]);
+				}
+				delete db;
+				return 1;
+			}
+		}
 	}
 	int jfd = -1;
 	auto close_db = [&]() {

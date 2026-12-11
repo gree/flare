@@ -57,6 +57,8 @@ import FlareOperator.StateMachine.RedundantCopy
 import FlareOperator.StateMachine.PromotionEvidence
 import FlareOperator.StateMachine.AuthoritativeHistory
 import FlareOperator.StateMachine.MoveReadiness
+import FlareOperator.StateMachine.CountGate
+import FlareOperator.K8s.CountGateBridge
 
 namespace FlareOperator
 
@@ -208,6 +210,13 @@ initialize moveReadinessLastRef : IO.Ref String ← IO.mkRef ""
 initialize placementCheckAtRef : IO.Ref Nat ← IO.mkRef 0
 initialize placementSeenRef : IO.Ref (String × Nat) ← IO.mkRef ("", 0)
 initialize placementLastRef : IO.Ref String ← IO.mkRef ""
+
+/-- durable-count gate (StateMachine/CountGate, design 5.7): when it last ran
+    (mono ms), the last verdict published, and what the node guard needs between
+    two runs — whether the counter is requested ON and the digest table -/
+initialize countGateAtRef : IO.Ref Nat ← IO.mkRef 0
+initialize countGateLastRef : IO.Ref String ← IO.mkRef ""
+initialize countGateOnRef : IO.Ref (Bool × List CountGate.ImageCap) ← IO.mkRef (false, [])
 
 private def nodeReplacementEnabled : IO Bool := do
   return (← IO.getEnv "FLARE_NODE_REPLACEMENT") != some "off"
@@ -723,6 +732,36 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
       Bridge.emitEvent crName ns "FlarePlacementNotSpread"
         s!"copies or masters share a node: {r.message}. Nothing is changed by the operator; see RUNBOOK#placement-spread" true
 
+/-- The durable-count gate (S1: no emission): every 60 s, read the readers'
+    evidence (pod stats `count_cap`, the digest table, the template / rollback /
+    backup / migration images, the consumer inventory), judge it with
+    `CountGate.evaluate`, and record `status.countFloor` and the condition
+    `DurableCountGate`. Only for a cluster whose spec mentions
+    `countGate` / `durableCount` (opt-in: no probes otherwise). Read-only
+    except those two status writes, and only by the lease holder. -/
+private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit := do
+  let now ← IO.monoMsNow
+  let last ← countGateAtRef.get
+  if last != 0 && now < last + 60000 then return
+  countGateAtRef.set (if now == 0 then 1 else now)
+  match ← CountGateBridge.collect crName ns now with
+  | .error e => IO.eprintln s!"[flare-operator] count gate: {e}"
+  | .ok (i, mentioned) =>
+    if !mentioned then
+      countGateOnRef.set (false, [])
+      return
+    let r := CountGate.evaluate i
+    countGateOnRef.set (i.spec.durableCount, i.spec.images)
+    if !(← leaseHeld) then return
+    let _ ← CountGateBridge.writeStatus crName ns r i i.spec.durableCount
+    let sig := s!"{r.gateOpen}|{r.verifiedCap}|{CountGate.refusal r}"
+    if sig != (← countGateLastRef.get) then
+      countGateLastRef.set sig
+      IO.eprintln s!"[flare-operator] count gate: {if r.gateOpen then "open" else "refused"} (verified cap {r.verifiedCap}, {r.readers.length} reader(s)){if r.gateOpen then "" else ": " ++ CountGate.refusal r}"
+      if i.spec.durableCount && !r.gateOpen then
+        Bridge.emitEvent crName ns "DurableCountRefused"
+          s!"durable-count cannot be turned on: {CountGate.refusal r}" true
+
 /-- The serving label of every pod that can serve and has none (a pod of the
     chart's StatefulSet is created without it: the operator labels it once it
     can serve; a pod a move owns is never touched here). -/
@@ -907,6 +946,12 @@ private def nodeGuardAnswer (crName ns leaseName identity : String) (stateRef : 
           | v, _ => pure v
       | "statefulsets", "UPDATE" =>
         if r.name != s!"{crName}-nodes" then pure (NodeGuard.Verdict.allow "another StatefulSet")
+        else if let some why := (← do
+            let (on, table) ← countGateOnRef.get
+            pure (CountGate.templateUpdateRefusal on table (CountGate.objectImages r.object))) then
+          -- durable count is on: a template that would start a reader below the
+          -- floor is refused (design 5.7.3 item 2)
+          pure (NodeGuard.Verdict.deny why)
         else match r.replicas with
           | (some new, some old) =>
             pure (NodeGuard.scale (← nodeGuardInitRef.get) st r.username opAccount old new fun i =>
@@ -3771,6 +3816,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   let heldKeys := heldKeys ++ moveHeld.filter (fun k => !heldKeys.contains k)
   runMoveReadiness crName ns metrics leaseHeldNow
   runPlacementSpread crName ns stateRef (← crdRef.get).spec.partitions metrics leaseHeldNow
+  runCountGate crName ns leaseHeldNow
   nodeGuardRepairRef.set ((← ledgerRef.get).entries.filterMap (·.nodeKey))
 
   runReachabilityStep crName ns stateRef unreachCyclesRef

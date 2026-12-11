@@ -499,6 +499,19 @@ def mayRollBackMap (discardResult : Res) (successorProvenGone : Bool) : Bool :=
   | .ok w => w == "discarded" || w == "already"
   | _ => successorProvenGone
 
+/-- What a re-handover's discard answer means: `stale_leader` = this leader was
+    superseded (a newer leader owns the partition: stop quietly, nothing is
+    persisted or halted by it); confirmed = the fresh window may open;
+    anything else = unconfirmed (halt, asked again). -/
+inductive DiscardStep where
+  | superseded | confirmed | unconfirmed
+  deriving Repr, BEq
+
+def discardStep (res : Res) : DiscardStep :=
+  match res with
+  | .stale => .superseded
+  | r => if mayRollBackMap r false then .confirmed else .unconfirmed
+
 /-- A participant's state as a recovering leader reads it from the snapshot
     (`hid` = the handover being recovered). -/
 inductive Part where

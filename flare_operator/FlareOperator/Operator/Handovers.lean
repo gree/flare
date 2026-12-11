@@ -1006,7 +1006,12 @@ def windowReHandover (crName ns identity leaseName tag : String) (e : Handover.E
     (pods : List Bridge.PodInfo) (succ : String) : IO (Option Handover.Entry) := do
   let e' := { WindowProto.applyRecovery e .reHandover g now none with successor := succ }
   let res ← windowDiscard ns e g (e.prepared.map (·.1))
-  let ok := WindowProto.mayRollBackMap res false
+  -- stale_leader: this leader was superseded (a taking-over leader owns the
+  -- partition): it stops, it must not halt the entry nor persist anything
+  if WindowProto.discardStep res == .superseded then
+    windowSuperseded "discard: stale_leader"
+    return none
+  let ok := WindowProto.discardStep res == .confirmed
   windowSuccessorSilence crName ns e.partition ok s!"discard {repr res}"
   if !ok then
     return some (Handover.halt e s!"the successor's discard is not confirmed ({repr res}): no fresh window yet (and no V1' to a terminating old master)")

@@ -312,6 +312,9 @@ def results : List (String × Bool) := Id.run do
                 && !(HandoverDrive.casAllowed (stored win) { nxt win with v1 := some 99 } 0).toBool
                 && !(HandoverDrive.casAllowed (stored win) { nxt win with attempt := win.attempt + 2 } 0).toBool
                 && !(HandoverDrive.casAllowed (stored { win with phase := .done }) (nxt win) 0).toBool)]
+  r := r ++ [("re-handover discard: stale_leader = this leader was superseded (stop quietly, never a HALT of the entry); discarded/already = confirmed; any other answer = unconfirmed",
+              discardStep .stale == .superseded && discardStep (.ok "discarded") == .confirmed && discardStep (.ok "already") == .confirmed
+                && discardStep .unreadable == .unconfirmed && discardStep (.ok "none") == .unconfirmed)]
   r := r ++ [("window proto: a taking-over leader finishes a committed handover forward only (no re-arm, no rollback)",
               let f := applyRecovery opened .forward 6 1000 none
               f.phase == .promoting && f.successorArmed && f.gen == 6 && !f.winDiscarded)]

@@ -169,3 +169,7 @@ takeover's rollback/abandon (the intent was written by the process that opened
 the window), when an entry becomes aborted/rolling back with no V2, and by the
 resolution pass for an intent whose window entry ended without V2. Otherwise it
 stays pending and every later promotion of the partition is refused or held.
+
+## A registering node gets the current generation
+
+A pod recreated on an empty volume holds generation 0, and a node at 0 takes any leader's `fence_install`. When a node registers (`node add`) the operator therefore installs the ledger's current generation (`status.handoverFence.gen`) on it before it takes part: the first attempt is waited for (at most 5 s, then the registration is answered), the attempts go on in the background (every 2 s, at most 90 s). Nothing is sent while the ledger holds 0 (the window was never used); a node that already holds a newer generation answers stale, which counts as done. A takeover (B) therefore does not wait for the deleted master's pod: it installs its generation on the pods present after about the lease's expiry, and a pod that appears later receives the ledger's generation when it registers. Until then such a pod answers `refused:not_installed` to every window operation and to a map that would make it master (test_window_pod_without_generation_takes_no_leader_operation_until_installed).

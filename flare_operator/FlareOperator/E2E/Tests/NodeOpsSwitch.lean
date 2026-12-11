@@ -266,7 +266,7 @@ def writeWaitMs : Nat := 20000
     4–6 s, so 10 s fails a return to the old sequence and passes a slow
     runner. The 2 s goal of the issue is not reached (the prepare needs the
     old master's last sequence, read after V1); lower this to the measured
-    maximum plus margin when the kind runs are in. -/
+    maximum plus margin when the E2E runs are in. -/
 def absentBoundMs (cfg : ClusterConfig) : Nat :=
   if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then
     HandoverWindow.continuationWindowBoundMs writeWaitMs

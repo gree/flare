@@ -113,10 +113,10 @@ def podsListUsable (listedMs nowMs : Nat) : Bool :=
     `kubectl exec` / API call in sequence. The window is now the V1 publish and
     the drain proof, the prepare, the V2 commit and its two publishes, the
     reads on the pod's own port and the status writes beside the reads: the
-    expectation is 4–6 s on a runner of the earlier 6.9 s kind. The bound is
-    W/2, the ordinary one (a slow runner of the old 12.4 s kind must now pass
+    expectation is 4–6 s on a runner of the earlier 6.9 s group. The bound is
+    W/2, the ordinary one (a slow runner of the old 12.4 s group must now pass
     with margin, a return to the old sequence must not); it is to be lowered
-    to the measured maximum plus margin once the kind runs of this change are
+    to the measured maximum plus margin once the E2E runs of this change are
     in. The goal of 2 s is NOT reached by this change: the prepare must read
     the old master's last sequence after V1 (docs/handover-window.md). -/
 def continuationWindowBoundMs (writeWaitMs : Nat) : Nat := writeWaitMs / 2

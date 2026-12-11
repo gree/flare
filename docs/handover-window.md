@@ -49,8 +49,8 @@ history intent to move before V1. They depend on the old master being demoted:
   read at the commit; both exist only after the drain.
 
 So the 2 s goal is not reached by moving these steps; this change makes every
-step cheaper instead and takes out the waits between them. Expected window on
-kind: 4–6 s (to be replaced by the measurement of the first kind runs).
+step cheaper instead and takes out the waits between them. Expected window in
+the E2E cluster: 4–6 s (to be replaced by the measurement of the first runs).
 
 ## What changed
 
@@ -152,5 +152,5 @@ pendings discarded.
 * Prepare before V1 (needs flared).
 * Pod identity from the pod list instead of `kubectl get pod` in the gates, and
   fewer lease/CAS round trips per status write, would take another ~1 s.
-* After the kind runs: lower `continuationWindowBoundMs` to the measured
+* After the first E2E runs: lower `continuationWindowBoundMs` to the measured
   maximum plus margin.

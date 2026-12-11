@@ -317,6 +317,19 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("count gate view: a cluster that does not use the gate is known off (no status), admitted while fresh, refused once expired",
     vOff == .known false [] 5000 && statusGate stOff == "none" && admitted vOff 6000
       && !admitted vOff (5000 + viewMaxAgeMs + 1))]
+  -- availability: without fresh evidence the CR decides; a cluster that does not request the counter is never blocked
+  let blocked (v : GateView) (now : Nat) (live : Option Bool) : Bool := (viewRefusal v now [img 'a'] live).isSome
+  r := r ++ [("count gate view: unknown (start / failed pass) and the CR does not request the counter -> template updates admitted",
+    !blocked GateView.initial 0 (some false) && !blocked vFail 61001 (some false)
+      && !blocked vOff (5000 + viewMaxAgeMs + 1) (some false))]
+  r := r ++ [("count gate view: unknown or expired and the counter is requested, or the CR cannot be read -> refused",
+    blocked GateView.initial 0 (some true) && blocked vFail 61001 (some true)
+      && blocked vOpen (1000 + viewMaxAgeMs + 1) (some true)
+      && blocked GateView.initial 0 none && blocked vFail 61001 none)]
+  r := r ++ [("count gate view: a fresh view ignores the CR read (below-floor template refused, good one admitted)",
+    (viewRefusal vOpen 2000 tpl (some false)).isSome && (viewRefusal vOpen 2000 [img 'a'] (some true)).isNone)]
+  r := r ++ [("count gate view: only a view that has seen the gate in use has status to close on a failed pass",
+    vOpen.mentions && !vOff.mentions && !vFail.mentions && !GateView.initial.mentions)]
   return r
 
 end FlareOperator.UnitTestsCountGate

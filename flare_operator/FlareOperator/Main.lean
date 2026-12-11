@@ -216,6 +216,8 @@ initialize placementLastRef : IO.Ref String ← IO.mkRef ""
     two runs — whether the counter is requested ON and the digest table -/
 initialize countGateAtRef : IO.Ref Nat ← IO.mkRef 0
 initialize countGateLastRef : IO.Ref String ← IO.mkRef ""
+initialize countGateRunningRef : IO.Ref Bool ← IO.mkRef false
+initialize countGateStatusRef : IO.Ref (String × Nat) ← IO.mkRef ("", 0)
 initialize countGateViewRef : IO.Ref CountGate.GateView ← IO.mkRef CountGate.GateView.initial
 
 private def nodeReplacementEnabled : IO Bool := do
@@ -739,32 +741,50 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
     `DurableCountGate`. Only for a cluster whose spec mentions
     `countGate` / `durableCount` (opt-in: no probes otherwise). Read-only
     except those two status writes, and only by the lease holder. -/
-private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit := do
-  let now ← IO.monoMsNow
-  let last ← countGateAtRef.get
-  if last != 0 && now < last + 60000 then return
-  countGateAtRef.set (if now == 0 then 1 else now)
+private def runCountGatePass (crName ns : String) (leaseHeld : IO Bool) (now : Nat) : IO Unit := do
   let pass ← CountGateBridge.collect crName ns now
   if let .error e := pass then IO.eprintln s!"[flare-operator] count gate: {e}"
-  let prevRequested := (← countGateViewRef.get).requested
-  -- a failed or unknown pass closes the node guard's view and the status at once
+  let prev ← countGateViewRef.get
+  -- a failed or unknown pass closes the node guard's view at once
   let (view, step) := CountGate.stepPass pass now
   countGateViewRef.set view
   match step with
   | none => return
   | some (r, i) =>
+    -- a cluster that never used the gate has no status to close: a failed pass
+    -- writes nothing there (the guard's view above is already unknown)
+    if (match pass with | .error _ => !prev.mentions | .ok _ => false) then return
     let requested := match pass with
       | .ok _ => i.spec.durableCount
-      | .error _ => prevRequested
+      | .error _ => prev.requested
     if !(← leaseHeld) then return
-    let _ ← CountGateBridge.writeStatus crName ns r i requested
-    let sig := s!"{r.gateOpen}|{r.verifiedCap}|{CountGate.refusal r}"
+    -- the status is written when its content changed, and refreshed every 10 min
+    let sig := s!"{requested}|{r.gateOpen}|{r.verifiedCap}|{CountGate.refusal r}"
+    let (lastSig, lastAt) ← countGateStatusRef.get
+    if sig != lastSig || now >= lastAt + 600000 then
+      if ← CountGateBridge.writeStatus crName ns r i requested then
+        countGateStatusRef.set (sig, now)
     if sig != (← countGateLastRef.get) then
       countGateLastRef.set sig
       IO.eprintln s!"[flare-operator] count gate: {if r.gateOpen then "open" else "refused"} (verified cap {r.verifiedCap}, {r.readers.length} reader(s)){if r.gateOpen then "" else ": " ++ CountGate.refusal r}"
       if requested && !r.gateOpen then
         Bridge.emitEvent crName ns "DurableCountRefused"
           s!"durable-count cannot be turned on: {CountGate.refusal r}" true
+
+/-- Started from the reconcile pass but run on its own thread: the pass never
+    waits for the gate's reads or status writes, and a pass still running is not
+    started twice. -/
+private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit := do
+  let now ← IO.monoMsNow
+  let last ← countGateAtRef.get
+  if last != 0 && now < last + 60000 then return
+  if ← countGateRunningRef.get then return
+  countGateAtRef.set (if now == 0 then 1 else now)
+  countGateRunningRef.set true
+  let _ ← IO.asTask (prio := .dedicated) do
+    try runCountGatePass crName ns leaseHeld now
+    catch e => IO.eprintln s!"[flare-operator] count gate: pass raised {e}"
+    countGateRunningRef.set false
 
 /-- The serving label of every pod that can serve and has none (a pod of the
     chart's StatefulSet is created without it: the operator labels it once it
@@ -951,7 +971,11 @@ private def nodeGuardAnswer (crName ns leaseName identity : String) (stateRef : 
       | "statefulsets", "UPDATE" =>
         if r.name != s!"{crName}-nodes" then pure (NodeGuard.Verdict.allow "another StatefulSet")
         else if let some why := (← do
-            pure (CountGate.viewRefusal (← countGateViewRef.get) (← IO.monoMsNow) (CountGate.objectImages r.object))) then
+            let v ← countGateViewRef.get
+            let now ← IO.monoMsNow
+            -- no fresh pass to rely on: ask the CR whether the counter is requested at all
+            let live ← if v.fresh now then pure none else CountGateBridge.readDurableRequested crName ns
+            pure (CountGate.viewRefusal v now (CountGate.objectImages r.object) live)) then
           -- durable count is on: a template that would start a reader below the
           -- floor is refused (design 5.7.3 item 2)
           pure (NodeGuard.Verdict.deny why)

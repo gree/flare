@@ -330,17 +330,34 @@ def stepPass (pass : Except String (Input × Bool)) (nowMs : Nat) : GateView × 
   | .ok (i, false) => (.known false [] nowMs, none)
   | .ok (i, true) => (.known i.spec.durableCount i.spec.images nowMs, some (evaluate i, i))
 
-/-- The template update a reviewed object asks for, judged on the view: unknown or
-    expired is refused (whether or not the counter is on); otherwise as
-    `templateUpdateRefusal`. (None = allowed.) -/
-def viewRefusal (v : GateView) (nowMs : Nat) (images : List String) : Option String :=
+/-- Does the last complete pass say the cluster uses the gate at all? (A failed
+    pass drops this: the status of a cluster that never used it is not touched.) -/
+def GateView.mentions : GateView → Bool
+  | .known on table _ => on || !table.isEmpty
+  | .unknown _ => false
+
+/-- What a view that cannot be relied on does: `live` is the durable-count request
+    read from the CR at the moment of the admission. -/
+def staleRefusal (live : Option Bool) (msg : String) : Option String :=
+  match live with
+  | some false => none
+  | _ => some msg
+
+/-- The template update a reviewed object asks for, judged on the view.
+    A fresh known view decides as `templateUpdateRefusal`. Without fresh evidence
+    (unknown at start or after a failed pass, or expired) the view cannot say, so
+    `live` decides: `some false` (durable count is not requested; the cluster does
+    not use the counter) admits, so a cluster without the feature is never blocked
+    by the gate's own availability; `some true` refuses (the gate state is unknown
+    while the counter is on or being turned on), and `none` (the CR cannot be read
+    either) refuses. (None = allowed.) -/
+def viewRefusal (v : GateView) (nowMs : Nat) (images : List String) (live : Option Bool := none) : Option String :=
   match v with
-  | .unknown why =>
-    some s!"the durable-count gate state is unknown ({why}); template updates are refused until a complete pass"
   | .known on table _ =>
-    if !v.fresh nowMs then
-      some "the durable-count gate evidence is expired; template updates are refused until a fresh complete pass"
-    else templateUpdateRefusal on table images
+    if v.fresh nowMs then templateUpdateRefusal on table images
+    else staleRefusal live "the durable-count gate evidence is expired; template updates are refused until a fresh complete pass"
+  | .unknown why =>
+    staleRefusal live s!"the durable-count gate state is unknown ({why}); template updates are refused until a complete pass"
 
 /-! ## Downgrade (5.7.5)
 

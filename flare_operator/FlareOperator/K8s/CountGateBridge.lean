@@ -39,6 +39,13 @@ def readSpec (crName ns : String) : IO (Except String (Lean.Json × Nat)) := do
 def specMentionsGate (spec : Lean.Json) : Bool :=
   (spec.getObjVal? "countGate").isOk || (spec.getObjVal? "durableCount").isOk
 
+/-- Is the durable counter requested in the CR now (none: the CR cannot be read)?
+    The node guard asks this only when the last pass cannot be relied on. -/
+def readDurableRequested (crName ns : String) : IO (Option Bool) := do
+  match ← readSpec crName ns with
+  | .error _ => return none
+  | .ok (spec, _) => return some (specMentionsGate spec && (Spec.fromSpecJson spec).durableCount)
+
 private def listJson (resources : String) (ns selector : String) : IO (Except String Lean.Json) := do
   match ← kubectl ["get", resources, "-n", ns, "-l", selector, "-o", "json"] with
   | .error e => return .error e

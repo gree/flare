@@ -534,19 +534,48 @@ emitted) -> `emitting` (`on`) -> `purging` -> `purged-verified` -> `clean`.
 pre-S1 releases checks for a marker, and RocksDB does not check the merge
 operator name at open (T0 E5), so a binary that was released before this change
 cannot be made to refuse by anything we write to the DB, except a mechanism
-RocksDB itself enforces. Candidate, to be measured before it is relied on (T0
-E10, not yet run): S2 creates, in the same batch as the first emission, an extra
-(empty) column family `__flare_count_v1`; RocksDB 8.3.2 refuses `DB::Open` when
-the directory has a column family that the opener did not list ("You have to
-open all column families"), and flare opens with an explicit column family list.
-If E10 confirms this for the pre-S1 open paths (read-write, read-only, checkpoint
-probe), the old binary fails to open a DB that may hold operands, and the family
-is dropped by step 4 of the purge after the proof. If E10 fails (for example a
-path that opens with `ListColumnFamilies`), the design relies on the operator
-gate alone and says so in the status (`markerEnforced: false`). Either way the
-operator refusing to roll to a lower image is the primary control, and the
-marker is defence in depth for hands-on starts (a manual `docker run` of an old
-image, a restore with an old tool).
+RocksDB itself enforces. `[REV3]` E10 (measured, §13.1) shows what that mechanism
+does and does not cover. S2 creates an extra (empty) column family
+`__flare_count_v1` BEFORE the first emission (`CreateColumnFamily` is a durable
+MANIFEST edit, not part of a WriteBatch; emission is enabled only after it
+returned OK). RocksDB 8.3.2 then refuses an open that does not list every column
+family of the directory:
+
+* REFUSED, before any WAL replay, directory byte-identical afterwards (every
+  non-LOG file has the same size and hash; no WAL deleted, no flush, no new
+  MANIFEST/OPTIONS), error
+  `Invalid argument: Column families not opened: __flare_count_v1`: the flared
+  main open `storage_rocksdb::_open_db` of v0.1.0-rc67, rc68, rc80, rc81 and HEAD
+  (it lists only `default` and `flare_repl_meta`; every live-copy open, reopen,
+  swap and staging switch goes through it), and the pre-meta one-argument
+  `DB::Open` of rc1..rc40 (which refuses any DB with a family, as it already
+  refuses a meta-family DB today). The same refusal holds for a checkpoint taken
+  from a marker DB (the checkpoint carries the family).
+* NOT REFUSED: the two paths that call `ListColumnFamilies` and open EVERY family:
+  `open_read_only_all_cfs` (checkpoint probes, `analyze_checkpoint`,
+  `dump_checkpoint`, `checkpoint_binding`) and the `wal_archive.cc` replay (rc80,
+  rc81, HEAD). The read-only open leaves the directory unchanged but its reads
+  of shards that hold operands fail (an iterator scan returned 0 keys: E5). The
+  REPLAY opens read-write and, on a DB that holds Merge records, rewrote the
+  directory (deleted the WAL files, flushed): it is exactly the E5 silent-loss
+  path, and the marker does not stop it. Those two paths stay controlled by the
+  operator gate (inventory entry per reader, §5.7.2/§5.7.3), and S1 adds the
+  floor/`count_cap` check to them so that FUTURE binaries refuse; the old ones
+  cannot be changed.
+* The family does not hide anything else: a DB without the marker but with
+  operands (state before S2 creates the family, or after a wrong-order drop) is
+  opened silently by `_open_db` (E10 scenario F, keys=0), so the ORDER is part of
+  the contract: create the family first, drop it only after the proof (§5.7.5
+  step 3; E10 part 3 variant 1 shows that dropping it first, with the WAL still
+  holding Merge records, gives an old binary that opens "OK" with 0 of 2000 keys).
+
+So `markerEnforced` is per reader: `status.countFloor.markerEnforced` lists
+`flared-open` (true for every supported tag) and `readonly-probe` / `wal-replay`
+(false: gate only). The operator refusing to roll to a lower image stays the
+primary control; the marker is the defence in depth for hands-on starts of the
+flared binary (a manual `docker run` of an old image, a pod template edited
+around the operator). It is NOT a control for the replay tool or for read-only
+probes run by hand with an old image.
 
 ## 6. Backfill of existing copies (online, bounded, no serving block)
 
@@ -640,7 +669,7 @@ test. A cheaper continuous check is the existing clean-shutdown record
   discovery, refusal) - all without emission. The gate is exercised against
   `on` being refused before any S2 code exists.
 * **S2** (`[REV3]` precondition: the §5.7 gate passes, inventory accepted, E10
-  measured and the marker family decided) emission behind `durable-count` (ini + Helm value), write paths of §5.2,
+  measured (§13.1, done) and the marker family decided (Q11)) emission behind `durable-count` (ini + Helm value), write paths of §5.2,
   open per §5.3, Stage 1 backfill, scans at swap/switch skipped when `ready`.
   Enable on standbys/replicas first, masters last (§5.5). `[REV2]` Only
   Stage 1 (blocking, `count_exact` is true at serving time) in S2.
@@ -693,8 +722,9 @@ Unit (`test/lib/test_storage_rocksdb.cc`, crash injection):
   (iv) a consumer hello below the floor is refused the WAL stream; (v) downgrade:
   proof step fails if one SST operand or one WAL Merge remains (inject), passes
   after purge; the operator refuses the lower image before `purged-verified`;
-  (vi) the E10 marker family: old-binary seam refuses to open, and the purge
-  removes the family.
+  (vi) the E10 marker family: the old-binary seam (the three open paths of §13.1)
+  refuses to open, create-before-emission and drop-after-proof order are enforced,
+  and the purge removes the family.
 * Truncate killed between chunks (`FLARE_TEST_TRUNCATE_*` seam style).
 * Checkpoint: counter in a checkpoint opened read-only and as staging equals the
   scan of that checkpoint; swap-in with `ready` source runs no scan (count the
@@ -765,9 +795,37 @@ page cache: open time and the audit result.
     is silent data loss (T0 E5). The node also has an emission interlock (floor
     token), so a missing or bypassed operator cannot start emission. Downgrade
     goes through the purge-and-prove state machine (§5.7.5).
-11. `[REV3]` Open for the reviewer: is the E10 marker column family acceptable if
-    it measures as working (it adds one empty family to every DB that has ever
-    emitted), or do we rely on the operator gate only?
+11. `[REV3]` Open for the reviewer (E10 is now measured, §13.1): is the marker
+    column family acceptable? Material:
+    * Measured: the flared main open path of every supported tag (rc67, rc68, rc80,
+      rc81, HEAD) refuses a DB with the extra family, before WAL replay, directory
+      unchanged, and a refused open is non-destructive (the next open by a binary
+      that lists every family recovers all 2000 of 2000 keys, WAL intact). The
+      reverse works: purge, flush, bottommost compaction, then
+      `DropColumnFamily`, and the old open path opens it with the data intact
+      (2000/2000), also when the WAL tail still held records written to the
+      marker family. Not covered: the read-only all-families open (no mutation, reads
+      of operand shards fail) and the `wal_archive` replay (opens read-write and
+      rewrites a Merge-holding DB: the E5 loss path).
+    * Option A, marker + operator gate (RECOMMENDED): adds the hands-on-start
+      refusal for the main binary at the cost of one empty family on every DB that
+      has ever emitted (no data cost; one more family handle in S1+ code, which
+      already opens every listed family), the create-before-emission and
+      drop-after-proof ordering in the S2 and purge procedures, and a purge step
+      to drop it. If a node is stuck with the marker after an aborted purge, a
+      new-enough binary still opens it, an old one refuses (fail-closed, which is
+      the point). Residual: replay tool and read-only probes by hand with an old
+      image remain gate-only.
+    * Option B, gate only: no extra family, no drop step, simplest purge; a hands-on
+      start of an old flared image on an emitting DB is silently destructive (E5:
+      1 of 300 keys left after the WAL drop). Not recommended given R1 is the only
+      guard and the failure is silent.
+    * Option C, A plus changing the unlisted paths: not possible for released tags
+      (the replay and probe code in rc80/rc81 is fixed); it only helps future
+      binaries (done in S1 either way).
+    Recommendation: A. It is cheap, reversible (drop the family), and the
+    measurement shows it blocks the one path that has no other guard, while the
+    remaining holes are documented and owned by the operator gate.
 
 ## 12. Not measured / assumptions
 
@@ -777,9 +835,13 @@ page cache: open time and the audit result.
   bench), cold-cache open time at 72M keys, power-loss (as opposed to
   process-kill and torn-WAL-tail) behaviour with real fsync loss, and the
   flare-specific integration (the handlers, the guards).
-* `[REV3]` NOT measured: E10 (an unlisted column family makes the pre-S1 open
-  paths fail), the `count_cap` reporting plumbing, the operator gate itself, and
-  how many external consumers exist. §5.7.5's marker is a hypothesis until E10.
+* `[REV3]` Measured (§13.1): E10 (the extra column family and the old open paths).
+  NOT measured: the `count_cap` reporting plumbing, the operator gate itself, how
+  many external consumers exist, and E10 against the real flared binaries of the
+  old tags (the open paths were copied from the tag sources into the standalone
+  program; the call sequences are identical to rc67/rc68/rc80/rc81 and HEAD, but
+  no flared process was started), power loss with lost fsync, and external tools
+  (`ldb`, `sst_dump`) that list every family.
 * T0 is a standalone RocksDB program with a model writer, not the flare write
   paths; it proves the RocksDB mechanism the design relies on, not that every
   flare path emits its Merge (that is the per-path test pairs of §9).
@@ -801,6 +863,33 @@ families, blob files on, small write buffers (many flushes/compactions).
 | E7 | Audit | sum(shards)@snapshot == scan@same snapshot, 12/12 under 6 writers: the §7 audit needs no write pause. |
 | E8 | Online backfill (§6.2) | Old copy (120k keys), writers deleting/recreating old keys and creating new ones concurrently; exclusion for step 1, snapshot, scan of SN, `Merge(+C)`+`ready`: sum == scan at 6/6 later snapshots under load and after reopen. A crash before step 4 leaves `backfilling` with sum != scan, so open must trust the state, not the sum. |
 | E9 | Downgrade purge | Delete the namespace, flush, forced bottommost compaction: 0 merge operands left, old binary opens, scans 400/400, writes and compacts. |
+
+### 13.1 `[REV3]` E10 results (RocksDB 8.3.2)
+
+Program `test/experiments/durable_count_e10.cc` (test code only), full output
+`docs/design-durable-key-count-e10-results.txt`. The old open paths are copied
+from the tag sources (`git grep` of `DB::Open`, `OpenForReadOnly`,
+`ListColumnFamilies` in v0.1.0-rc1/rc20/rc40/rc67/rc68/rc80/rc81 and HEAD):
+rc1..rc40 open with the one-argument `DB::Open` (default family only); rc67, rc68,
+rc80, rc81 and HEAD open through `_open_db` (`ListColumnFamilies`, keep only
+`default` and `flare_repl_meta`, `DB::Open`); the read-only probes and the
+`wal_archive` replay (rc80 onward) list and open all families. Source DBs are
+written by a separate process that exits without a clean close (half of the 2000
+writes only in the WAL); the directory before and after each attempt is compared
+by size and hash (LOG excluded).
+
+| # | Question | Result |
+|---|---|---|
+| E10a | Old main open vs a DB with the marker family | `_open_db` (rc67..HEAD): `Invalid argument: Column families not opened: __flare_count_v1`, in all marker scenarios (with and without the meta family, with and without Merge operands in SST and WAL). Directory UNCHANGED (no WAL deleted, no flush, no MANIFEST/OPTIONS). The legacy one-argument open (rc1..rc40) refuses likewise. |
+| E10b | Non-destructive | After a refused open, a binary listing every family opens the same directory and sees 2000/2000 keys (the WAL tail was not consumed). |
+| E10c | Paths that list every family | Read-only all-families open: opens, directory unchanged, reads of operand shards fail (scan returned 0 keys). `wal_archive` replay: opens read-write, and on a Merge-holding DB deleted the WAL files, flushed and rewrote CURRENT/MANIFEST (E5 loss path). The marker does NOT stop these two. |
+| E10d | Control without the marker | A Merge-holding DB without the family: `_open_db` opens "OK" with 0 keys visible (silent, E5). |
+| E10e | Purge then drop | Delete namespace, flush, forced bottommost compaction, `DropColumnFamily`: `_open_db`, read-only all-families and replay open, 2000/2000 keys. The same when the WAL tail still holds a write to the dropped family (2000/2000). The dropped family is no longer listed. |
+| E10f | Wrong order | `DropColumnFamily` with Merge records still in the WAL: `_open_db` opens "OK" with 0 of 2000 keys: dropping the marker before the proof removes the only guard (order is part of the procedure, §5.7.5). |
+| E10g | Checkpoint | A checkpoint of a marker DB carries the family: `_open_db` refuses it, the read-only all-families open accepts it. |
+
+Limits: standalone program with copied call sequences (no flared process), process
+exit not power loss, one RocksDB build, `ldb`/`sst_dump` not run.
 
 Not covered by T0 and left to S1/S2 tests: the shard-count choice (S=1 vs 4 vs
 16 on the memtable hot key), flare's handlers, real-scale timing.

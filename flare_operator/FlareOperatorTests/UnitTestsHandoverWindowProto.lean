@@ -132,6 +132,10 @@ def results : List (String × Bool) := Id.run do
                 && genBackoffMs 24 1 < 50)]
   r := r ++ [("window proto: a write of generation g stands only while the ledger's generation is g; a larger stored one supersedes (no blind retry)",
               fencedBy 5 5 == .mine && fencedBy 5 6 == .superseded 6 && fencedBy 5 9 == .superseded 9)]
+  r := r ++ [("window proto: a generation that reads back as 0 (a pruned field) is 'not persisted', never 'superseded' (E2E 48791085697)",
+              fencedBy 1 0 == .notPersisted 0 && fencedBy 3 2 == .notPersisted 2
+                && readbackOf 1 1 == .persisted && readbackOf 1 0 == .notPersisted 0
+                && readbackOf 4 7 == .lost 7 && readbackOf 4 3 == .notPersisted 3)]
   r := r ++ [("window proto: the ledger CAS refuses an entry of an older generation than the stored one (S-F4)",
               let st : Handover.Ledger := { entries := [{ partition := 0, oldMaster := "m", successor := "s", phase := .demoting, gen := 6, oldUid := "u", leaderEpoch := 1 }] }
               let x : Handover.Entry := { partition := 0, oldMaster := "m", successor := "s", phase := .demoting, gen := 5, oldUid := "u", leaderEpoch := 1 }

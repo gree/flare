@@ -106,3 +106,21 @@ Suites (`E2E/Tests/HandoverWindowE2E.lean`, registered in `E2E/Main.lean`, group
   replica armed for a version that did not go out leaves the continuation at its deadline (it rebuilds;
   nothing is lost).
 * V1 goes to every pod and is awaited before `fence_report` (S4-4: old master first).
+
+## The ledger generation must persist (E2E 48791085697)
+
+`status.handoverFence` (`gen`, `holder`) is part of the FlareCluster CRD
+schema (`helm/flare-operator/templates/crds.yaml`). Without it the API server
+pruned the value written by the generation CAS, it read back as 0, and the
+ledger patch's `test` on `/status/handoverFence/gen` was refused ("request is
+invalid"): no ordered handover, then a failover.
+
+- After winning a generation the operator reads it back
+  (`WindowProto.readbackOf`). A value that is not the one written is
+  `notPersisted`: CRITICAL line, the window is not used by this process
+  (`windowLedgerBrokenRef`), and the handover takes the legacy sequence at
+  once — before any `fence_install`/`open` is sent. A larger stored value is a
+  lost race (retry next tick).
+- A ledger write refused with a stored generation *smaller* than the entry's
+  is `notPersisted`, not "superseded" (`WindowProto.fencedBy`): the same
+  fallback, never a halt of the ordered handover.

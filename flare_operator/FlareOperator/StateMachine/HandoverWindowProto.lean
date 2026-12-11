@@ -258,15 +258,36 @@ def genRetry (identity : String) (attempt storedNow : Nat) : Option (Nat × Nat)
 
 /-- A status / ledger write of a window entry stands only while the ledger's
     generation is the entry's own: a larger one means a newer leader took
-    over (stop, never retry blindly); a smaller one cannot be (the entry's
-    generation was won by a CAS). -/
+    over (stop, never retry blindly); a smaller one means the generation the
+    CAS "won" is not in the stored object (a CRD that prunes
+    `status.handoverFence`, 2026-12: E2E 48791085697) — the ledger cannot
+    fence, so the window is not used (the legacy sequence), it is NOT a
+    newer leader. -/
 inductive Fenced where
   | mine
   | superseded (stored : Nat)
+  | notPersisted (stored : Nat)
   deriving Repr, BEq
 
 def fencedBy (entryGen stored : Nat) : Fenced :=
-  if stored == entryGen then .mine else .superseded stored
+  if stored == entryGen then .mine
+  else if stored > entryGen then .superseded stored
+  else .notPersisted stored
+
+/-- What a read-back after the generation CAS says. The CAS tested the
+    resourceVersion and wrote `want`; the stored value must be `want`
+    (a larger one: a newer leader already took over, retry next tick;
+    a smaller one: the write did not persist, the ledger cannot fence). -/
+inductive Readback where
+  | persisted
+  | lost (stored : Nat)
+  | notPersisted (stored : Nat)
+  deriving Repr, BEq
+
+def readbackOf (want stored : Nat) : Readback :=
+  if stored == want then .persisted
+  else if stored > want then .lost stored
+  else .notPersisted stored
 
 -- ═══════════════════════════════════════════════════════════════════════
 -- 3. the barrier

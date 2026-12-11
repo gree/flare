@@ -570,6 +570,13 @@ def windowSeam (name : String) : IO Unit := do
         IO.sleep 20
       IO.eprintln s!"[flare-operator] WINDOW TEST SEAM: resumed from {name}"
 
+/-- Set when the ledger object did not keep a generation this process won
+    (the field is pruned, or the object is not writable that way): the window
+    is not used any more in this process — every handover takes the legacy
+    sequence at once (an ordered handover, never a failover). A restart
+    (a fixed CRD) tries again. -/
+initialize windowLedgerBrokenRef : IO.Ref (Option String) ← IO.mkRef none
+
 /-- The leader generation: this process's, or a new one won by a CAS of the
     ledger object (`status.handoverFence`). A lost CAS is re-read and retried
     with the bounded back-off of `WindowProto.genRetry`; none = not won this
@@ -587,9 +594,26 @@ def windowEnsureGen (crName ns identity : String) : IO (Option Nat) := do
       let want := WindowProto.nextGen cur
       match ← Bridge.casFenceGen crName ns rv want identity with
       | .ok true =>
-        windowGenRef.set want
-        IO.eprintln s!"[flare-operator] WINDOW: leader generation {want} won (attempt {attempt + 1}, previous {cur})"
-        return some want
+        -- read back what the CAS wrote: a generation the stored object does
+        -- not carry cannot fence a single ledger write
+        match ← Bridge.readFenceGen crName ns with
+        | .error e =>
+          IO.eprintln s!"[flare-operator] WINDOW: the generation written could not be read back ({e}); left for the next tick"
+          return none
+        | .ok (back, _) =>
+          match WindowProto.readbackOf want back with
+          | .persisted =>
+            windowGenRef.set want
+            IO.eprintln s!"[flare-operator] WINDOW: leader generation {want} won (attempt {attempt + 1}, previous {cur})"
+            return some want
+          | .lost back =>
+            IO.eprintln s!"[flare-operator] WINDOW: generation {want} was overtaken (stored {back}); left for the next tick"
+            return none
+          | .notPersisted back =>
+            let why := s!"generation {want} was written but reads back {back}: status.handoverFence is not kept by the FlareCluster CRD (pruned?)"
+            windowLedgerBrokenRef.set (some why)
+            IO.eprintln s!"[flare-operator] CRITICAL: WINDOW: {why}; the window is NOT used by this process, handovers take the legacy sequence"
+            return none
       | .ok false =>
         match WindowProto.genRetry identity attempt cur with
         | some (_, delay) =>
@@ -694,11 +718,15 @@ def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (
            dropped := ← statNat oldOut "proxy_write_dropped", failed := ← statNat oldOut "proxy_write_failed" }
   let some pre := pre? | return .wait "the old master does not report its identity and forward counters"
   -- the lease, then the generation
+  if let some why ← windowLedgerBrokenRef.get then return .legacy why
   match ← Bridge.leaseFenceNow leaseName ns identity with
   | .ok true => pure ()
   | _ => return .wait "the lease is not confirmed"
   windowSeam "after-lease"
-  let some g ← windowEnsureGen crName ns identity | return .wait "the leader generation was not won"
+  let some g ← windowEnsureGen crName ns identity
+    | match ← windowLedgerBrokenRef.get with
+      | some why => return .legacy why
+      | none => return .wait "the leader generation was not won"
   match ← Bridge.installConfigMapGen s!"{crName}-node-map" ns g with
   | .ok true => pure ()
   | .ok false =>
@@ -1129,8 +1157,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             if x.gen > 0 then
               match ← Bridge.readFenceGen crName ns with
               | .ok (stored, _) =>
-                if WindowProto.fencedBy x.gen stored != .mine then
+                match WindowProto.fencedBy x.gen stored with
+                | .mine => pure ()
+                | .superseded _ =>
                   windowSuperseded s!"the ledger's generation is {stored}, this entry's {x.gen}"
+                | .notPersisted _ =>
+                  -- not a newer leader: the object lost the generation
+                  let why := s!"the ledger's generation is {stored}, this entry's {x.gen}: the generation is not kept"
+                  windowLedgerBrokenRef.set (some why)
+                  windowGenRef.set 0
+                  Bridge.configMapFenceGenRef.set 0
+                  IO.eprintln s!"[flare-operator] CRITICAL: WINDOW: {why}; the window is NOT used by this process"
               | .error _ => pure ()
             no s!"the status was not written ({err})"
           | .ok _ =>

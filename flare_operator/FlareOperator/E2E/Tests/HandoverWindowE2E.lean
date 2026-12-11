@@ -442,8 +442,11 @@ def sealTest (c : Ctx) : IO TestResult := do
     let r := resultOf (← flaredLine c ip s!"history fence_install {g}")
     if r != "installed" && r != "already" then return .fail s!"fence_install {g} on {ip}: {r}"
   let hid := "e2e-seal-1"
-  let wallMs := match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» "date +%s%3N" with
-    | .ok o => o.trim.toNat?.getD 0
+  -- flared's deadline is wall-clock ms; the debug pod's busybox `date` has no
+  -- `%N` (`+%s%3N` printed a literal and did not parse: E2E 48791085697), so
+  -- whole seconds ×1000 — ample for a 120 s deadline
+  let wallMs := match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» "date -u +%s" with
+    | .ok o => (o.trim.toNat?.getD 0) * 1000
     | .error _ => 0
   if wallMs == 0 then return .fail (notSetUp "the debug pod's clock is unreadable")
   let deadline := wallMs + 120000

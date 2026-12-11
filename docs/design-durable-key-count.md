@@ -25,6 +25,21 @@ and the open-time exact scan). Issue: flare-durable-key-count.
    compaction fail on Merge operands. So the rollout floor and the downgrade
    purge in §5.5/§8 are now hard rules.
 
+**Revision 3 (changes marked `[REV3]`)** answers the review of 18fd322a (one P1:
+the rollout floor guarantee). The floor is no longer "the operator enforces it,
+or a runbook" (old Q10): it is a machine gate in the design (§5.7). Summary:
+
+1. Before the first Merge can be emitted, every reader of the DB or its WAL must
+   have reported S1+ through a defined channel, the operator records the verified
+   floor in the CR status, and `durable-count=on` is refused while any reader is
+   unknown (§5.7.1-5.7.3).
+2. An external WAL consumer inventory is a mandatory gate input (§5.7.4).
+3. Downgrade below S1 is a state machine with a proof step (no merge operand in
+   WAL/SSTs) before the floor is lowered; how the old binary is prevented is
+   stated, including what older releases cannot do (§5.7.5).
+4. Q10 is closed: operator enforcement, plus a node-side emission interlock, no
+   runbook-only path (§11).
+
 ## 1. Problem
 
 `curr_items` is an in-memory counter (`storage_rocksdb::_curr_items`). It is
@@ -353,20 +368,22 @@ order:
 
 Therefore, hard rules:
 
-* **R1 rollout floor.** The merge operator is registered on the default family on
-  EVERY open path of S1 and later (`open`, `OpenForReadOnly`, checkpoint probes,
-  staging; `storage_rocksdb.cc` 4602/4632/5181/5221/5306 and the main open), and
-  S1 ships to every pod type and soaks before any Merge is emitted. No node
-  may emit Merge records until every binary that can open that DB directory,
-  INCLUDING THE ROLLBACK TARGET, is at S1 or later. Emission is the flag
-  `durable-count=on`; the operator enforces the floor (a partition rolls to on
-  only after the floor image is the minimum running image).
+* **R1 rollout floor** `[REV3]`. The merge operator is registered on the default
+  family on EVERY open path of S1 and later (`open`, `OpenForReadOnly`, checkpoint
+  probes, staging; `storage_rocksdb.cc` 4602/4632/5181/5221/5306 and the main
+  open), and S1 ships to every pod type and soaks before any Merge is emitted.
+  No node may emit a Merge until EVERY reader of that DB or its WAL is proven S1+
+  by the machine gate of §5.7 (running pods, the StatefulSet template, the
+  recorded rollback image, backup/restore tools, WAL consumers, migration pods).
+  This is enforced by the operator and, independently, by the node (emission
+  interlock, §5.7.3); it is not a runbook step.
 * **R2 receive-side tolerance** (S1): strip rule above, accept (and drop)
   counter ops from a newer source. A NEW master ships counter ops to an OLD
   replica whose handlers refuse `Merge`, so replication stops (fail closed, not
   corrupting). Hence masters turn on last, replicas/standbys/cross-cluster
   followers first, as before.
-* **R3 downgrade below S1 needs the purge** (T0 E9 validated): `durable-count=off`;
+* **R3 downgrade below S1 needs the purge** (T0 E9 validated; `[REV3]` the full
+  state machine and its proof step are §5.7.5, this bullet is the mechanism): `durable-count=off`;
   one batch deletes the whole counter namespace (shards and state); flush every
   memtable (so no WAL needed for recovery holds a Merge); `CompactRange` with
   `bottommost_level_compaction=kForce`; check `num_merge_operands == 0` over
@@ -378,8 +395,8 @@ Therefore, hard rules:
   the same batch (never leave a `ready` counter that stopped being maintained).
 * WAL archive/standby chain (`wal_archive.cc`, `op_repl_sync_wal`): the
   validators accept exactly the counter-namespace shape (strip/skip) and still
-  refuse any other Merge/DeleteRange. External consumers that parse the WAL
-  and refuse Merge are open question Q7.
+  refuse any other Merge/DeleteRange. `[REV3]` External consumers that parse the
+  WAL are an inventory item of the gate (§5.7.4), no longer an open question.
 
 ### 5.6 Cost summary at 72M keys
 
@@ -390,6 +407,148 @@ Therefore, hard rules:
 | overwrite | 1 Put | unchanged |
 | disk | - | < 1 KB |
 | swap-in / copy switch | full scan | unchanged (scan, `[REV2]` then writes its own counter; the source counter is not trusted) |
+
+### 5.7 `[REV3]` Capability gate, floor record and downgrade (answers the P1)
+
+Why this is in the design: T0 E5 showed an old binary replaying a WAL with Merge
+records opens and silently loses that batch and everything after it. One
+unverified reader is therefore a data-loss path, so "every reader is S1+" must be
+checked by code before the first Merge exists, and be re-checked on every later
+change of the reader set.
+
+**5.7.1 Readers and how each reports its capability.** A reader is anything that
+opens the RocksDB directory, or parses its WAL / batches. Capability is the single
+value `count_cap` (integer; 0 = pre-S1 or unknown, 1 = S1 receive-side tolerance +
+operator on every open path, 2 = S2 emission). It must be reported by the reader
+itself (a running process) or by an immutable artifact tied to the image digest,
+never inferred from a tag name or a version string.
+
+| Reader | Reports `count_cap` by | Operator verifies |
+|---|---|---|
+| flared pods of the cluster (all partitions, masters/replicas/standbys) | new line `STAT count_cap <n>` in `stats` (S1 adds it; absent = 0) | stats of every running pod, per pod, read each reconcile |
+| StatefulSet / pod template (what a restart or a reschedule would start) | image annotation `flare.io/count-cap` (a label baked at build, `LABEL`) read from the image config by digest, plus the same value in the Helm chart's values for the chart version | template image digest resolved to the annotation; tag-only references are unknown |
+| recorded rollback target image | the same annotation; the operator stores the digest in `status.countFloor.rollbackImage` (set at install/upgrade from the previous template, and by an explicit `rollbackImage` field; never empty once any Merge could exist) | annotation of that digest |
+| backup / restore tools that open the DB (`Dockerfile.backup`, `deploy/backup-scripts`, `flare-restore-hook`, checkpoint/restore jobs) | same image annotation; tool scripts print `count_cap` in their log line at start | image annotation of every image referenced by the chart's CronJobs/Jobs and by the restore hook config |
+| migration-provisioned pods (the template written by the migration path) | same image annotation, read from the provisioned template, not from the chart | the migration template digest |
+| external WAL consumers: `wal-standby`, archive readers (`wal_archive.cc`, `op_repl_sync_wal`, `flare-wal-follow`, `flare-wal-upload`), cross-cluster followers | standby/follower `hello` line gets `count_cap=<n>` (absent = 0); archive reader images by annotation; consumers that are not images (scripts, third-party) by an entry in the inventory (5.7.4) | live consumers from their hello, archive readers by annotation, the rest from the inventory |
+
+**5.7.2 Where the floor is recorded (CR status).** `status.countFloor` of the
+FlareCluster resource:
+
+```
+countFloor:
+  verifiedCap: 1            # minimum count_cap over every reader below, at observedAt
+  observedAt: <time>
+  observedGeneration: <metadata.generation>
+  readers:                  # one entry per reader, each with cap, source, evidence
+    - {kind: pod, name: ..., cap: 1, source: stats}
+    - {kind: template, digest: sha256:..., cap: 1, source: annotation}
+    - {kind: rollbackImage, digest: ..., cap: 1, source: annotation}
+    - {kind: backup|restore|migration|consumer, ...}
+  unknown: []               # readers whose cap could not be established
+  inventoryRev: <n>         # accepted external-consumer inventory (5.7.4)
+```
+
+Rules: `unknown` must be empty and `verifiedCap >= 1` for the gate to open. An
+entry whose evidence is older than `countFloor.maxAge` (default 10 min for pods,
+the image digest for annotations) counts as unknown. Any change of spec that adds
+a reader or an image (template edit, rollback image, a new CronJob, a new
+consumer) resets `verifiedCap` to unknown until the next reconcile re-verifies.
+
+**5.7.3 The gate.**
+
+1. Operator: `durable-count` can move to `on` only while `verifiedCap >= 1`,
+   `unknown` is empty and `observedGeneration` equals the current generation. The
+   admission webhook (or, if none exists, the reconciler refusing and writing a
+   `DurableCountRefused` condition with the reader list) rejects the change. The
+   operator turns `on` partition by partition, replicas/standbys/followers first,
+   masters last (§5.5); before each partition it re-runs the check.
+2. While `on`, the operator refuses (admission / reconcile refusal with a
+   condition) any spec change that would introduce a reader below the floor:
+   template image, `rollbackImage`, backup/restore image, a new standby or
+   consumer, a migration template. The only way down is 5.7.5.
+3. Node-side emission interlock (independent of the operator, so a hand-edited
+   ini or a missing operator cannot start emission): the flag `durable-count=on`
+   alone does not emit. The node also needs a `count_floor_token` in its config,
+   which the operator writes (a hash of `{cluster, verifiedCap, inventoryRev,
+   rollbackImage digest}`) only after the gate passed. Without a valid token the
+   node refuses to start emission, logs it, and reports `STAT durable_count
+   refused`. This does not prove the readers, it proves the operator gate ran;
+   the proof is the CR status. Standalone (no operator) installs keep the flag
+   off and cannot turn it on except by the token written by `flarectl count-gate
+   --confirm` after the same checks (stats of the listed peers, the inventory
+   file); there is no unchecked `on`.
+4. Per-pod fail closed: a node that receives a `hello` from a standby/consumer
+   without `count_cap >= 1` after emission is on stops serving that consumer's
+   WAL stream (visible refusal), instead of sending Merge records to it.
+
+**5.7.4 External WAL consumer inventory (part of the gate).** Before emission an
+inventory is created and accepted; it is an input to `countFloor` and has an
+owner. It lists every consumer of WAL/archive/batches: in-repo (`wal-standby`,
+`op_repl_sync_wal`, `wal_archive` validators and uploaders, `flare-wal-follow`,
+`flare-wal-upload`, cross-cluster followers `external_follower`) and outside the
+repo (any tool or third-party that reads the archive bucket, parses WAL files,
+or follows the replication stream). Each entry: name, owner, how it reads
+(replication stream / WAL files / checkpoint open), image or script, `count_cap`
+and the evidence, and "tolerates Merge / counter-namespace ops: yes/no, tested
+how". An entry with unknown or no evidence blocks the gate. The inventory is a
+file/CR (`spec.countGate.consumers`) reviewed and `inventoryRev` bumped; an
+unlisted consumer discovered later is a gate violation: it is added, the gate
+re-runs, and if it is below the floor emission is turned off and 5.7.5 applies.
+This closes Q7 as a gate input, not as a question: we cannot see outside the
+repository, so the control is "no entry, no emission".
+
+**5.7.5 Downgrade (below S1) and keeping the old binary off a dirty DB.**
+
+State machine per DB directory (and for the cluster): `clean` (no Merge ever
+emitted) -> `emitting` (`on`) -> `purging` -> `purged-verified` -> `clean`.
+
+1. *Disable emission.* Set `durable-count=off` (and reset `state` to absent, the
+   same batch as §5.5). Remove the floor token. From here no new Merge is
+   written. Replication: replicas/standbys must be off before masters stop
+   emitting is irrelevant (off emits nothing); the order is masters first so no
+   source keeps producing operands.
+2. *Purge.* One batch deletes the whole counter namespace; flush every memtable
+   (so no WAL still needed for recovery holds a Merge; roll the WAL and drop
+   obsolete ones); `CompactRange` bottommost `kForce`; checkpoint-based variant
+   for a copy that cannot be compacted in place (take a checkpoint after the
+   flush+compaction, verify it, and use that as the downgraded copy).
+3. *Verify (proof, per node).* `num_merge_operands == 0` for every SST over
+   `GetPropertiesOfAllTables` (all CFs), `GetLiveFilesMetaData` shows no file
+   written before the purge compaction at the bottommost level, no live WAL file
+   contains a Merge record (scan with `GetSortedWalFiles` + the batch iterator),
+   and no counter-namespace key is visible. The node reports
+   `STAT count_purge verified <seqno>` and writes the marker
+   `COUNT_PURGE_VERIFIED` (a file with the seqno and the SST/WAL proof) next to
+   the DB. Archive/standby WAL that was shipped while emitting is NOT covered by
+   the proof: archived WAL segments from the emitting period still contain
+   Merge records, so a consumer below the floor must not read them; the operator
+   records `archive.emittedUpTo` and the old-binary readers of the archive stay
+   forbidden for those segments (they need the S1+ tolerant reader or a
+   re-seed from a purged snapshot).
+4. *Lower the floor.* Only when every node of the cluster has verified, the
+   operator sets `status.countFloor.verifiedCap` back down / `allowRollbackBelow:
+   true` and permits the image change. The operator refuses a template/rollback
+   image below the floor at any earlier point (5.7.3 item 2): this is the control
+   that prevents the old binary from being started.
+
+*What stops an old binary on its own?* Honest statement: nothing in the
+pre-S1 releases checks for a marker, and RocksDB does not check the merge
+operator name at open (T0 E5), so a binary that was released before this change
+cannot be made to refuse by anything we write to the DB, except a mechanism
+RocksDB itself enforces. Candidate, to be measured before it is relied on (T0
+E10, not yet run): S2 creates, in the same batch as the first emission, an extra
+(empty) column family `__flare_count_v1`; RocksDB 8.3.2 refuses `DB::Open` when
+the directory has a column family that the opener did not list ("You have to
+open all column families"), and flare opens with an explicit column family list.
+If E10 confirms this for the pre-S1 open paths (read-write, read-only, checkpoint
+probe), the old binary fails to open a DB that may hold operands, and the family
+is dropped by step 4 of the purge after the proof. If E10 fails (for example a
+path that opens with `ListColumnFamilies`), the design relies on the operator
+gate alone and says so in the status (`markerEnforced: false`). Either way the
+operator refusing to roll to a lower image is the primary control, and the
+marker is defence in depth for hands-on starts (a manual `docker run` of an old
+image, a restore with an old tool).
 
 ## 6. Backfill of existing copies (online, bounded, no serving block)
 
@@ -476,8 +635,14 @@ test. A cheaper continuous check is the existing clean-shutdown record
   `[REV2]` including `state`), the total operator registered on the default
   family on every open path (R1), `is_reserved_key`/`is_counter_key`. No
   emission. Ship to every pod type; it is the rollout floor and cannot be
-  rolled back below once S2 is on (R3).
-* **S2** emission behind `durable-count` (ini + Helm value), write paths of §5.2,
+  rolled back below once S2 is on (R3). `[REV3]` S1 also adds `STAT count_cap`,
+  the `hello` `count_cap` field, the image annotation `flare.io/count-cap` on
+  every image built from this repo (flared, backup, restore, standby, tools,
+  operator), and the operator side of the gate (CR `status.countFloor`, reader
+  discovery, refusal) - all without emission. The gate is exercised against
+  `on` being refused before any S2 code exists.
+* **S2** (`[REV3]` precondition: the §5.7 gate passes, inventory accepted, E10
+  measured and the marker family decided) emission behind `durable-count` (ini + Helm value), write paths of §5.2,
   open per §5.3, Stage 1 backfill, scans at swap/switch skipped when `ready`.
   Enable on standbys/replicas first, masters last (§5.5). `[REV2]` Only
   Stage 1 (blocking, `count_exact` is true at serving time) in S2.
@@ -521,6 +686,17 @@ Unit (`test/lib/test_storage_rocksdb.cc`, crash injection):
 * Rolling skew `[REV2]`: the T0 E5 matrix as a regression test against a build
   with the operator removed (an "old binary" seam) proves S1 emits nothing and
   that R3's purge makes the old build open and count correctly.
+* Gate `[REV3]`: (i) `on` refused with one pod reporting no `count_cap`, one
+  template tag-only, an empty/unknown `rollbackImage`, a backup image without the
+  annotation, a migration template below the floor, a standby hello without
+  `count_cap`, an inventory entry without evidence - each case alone blocks and
+  names the reader; (ii) a spec change adding a below-floor image while `on` is
+  refused; (iii) node without a valid floor token never emits even with the flag;
+  (iv) a consumer hello below the floor is refused the WAL stream; (v) downgrade:
+  proof step fails if one SST operand or one WAL Merge remains (inject), passes
+  after purge; the operator refuses the lower image before `purged-verified`;
+  (vi) the E10 marker family: old-binary seam refuses to open, and the purge
+  removes the family.
 * Truncate killed between chunks (`FLARE_TEST_TRUNCATE_*` seam style).
 * Checkpoint: counter in a checkpoint opened read-only and as staging equals the
   scan of that checkpoint; swap-in with `ready` source runs no scan (count the
@@ -574,16 +750,26 @@ page cache: open time and the audit result.
 6. Counting the keys of a `copy.partial` / `snapshot_tail_pending` copy: stay
    "unknown" until the tail completes (needs a flag), or report the counter as
    it is?
-7. Do cross-cluster followers and external tools that parse the WAL
-   (`wal_archive` consumers) exist outside this repository that refuse Merge?
+7. `[REV3]` CLOSED: external WAL consumers are an inventory input of the gate
+   (§5.7.4); no entry or no evidence means no emission. Residual: a consumer
+   nobody lists is not detectable by us; the control is that the inventory is
+   owned and re-accepted (`inventoryRev`).
 8. Operator evidence (`safety-evidence.json`): which control owns "the count is
    exact after a crash" (a new EV entry)?
 9. `[REV2]` Whole-copy install: keep the receiver's own scan (decided here,
    costs what it costs today), or later trust a source counter protected by an
    end-to-end checksum / a verified-by-sampling check?
-10. `[REV2]` R1 enforcement: should the operator refuse to set
-    `durable-count=on` unless every pod image in the partition (and the recorded
-    rollback image) is at the floor, or is a runbook step enough?
+10. `[REV3]` CLOSED. Decision: the operator enforces R1 as a machine gate
+    (§5.7.3): `durable-count=on` is refused while any reader (running pods,
+    template, rollback image, backup/restore, consumers, migration pods) is
+    unknown or below the floor, and the verified floor is recorded in
+    `status.countFloor`. A runbook alone is not accepted, because a missed reader
+    is silent data loss (T0 E5). The node also has an emission interlock (floor
+    token), so a missing or bypassed operator cannot start emission. Downgrade
+    goes through the purge-and-prove state machine (§5.7.5).
+11. `[REV3]` Open for the reviewer: is the E10 marker column family acceptable if
+    it measures as working (it adds one empty family to every DB that has ever
+    emitted), or do we rely on the operator gate only?
 
 ## 12. Not measured / assumptions
 
@@ -593,6 +779,9 @@ page cache: open time and the audit result.
   bench), cold-cache open time at 72M keys, power-loss (as opposed to
   process-kill and torn-WAL-tail) behaviour with real fsync loss, and the
   flare-specific integration (the handlers, the guards).
+* `[REV3]` NOT measured: E10 (an unlisted column family makes the pre-S1 open
+  paths fail), the `count_cap` reporting plumbing, the operator gate itself, and
+  how many external consumers exist. §5.7.5's marker is a hypothesis until E10.
 * T0 is a standalone RocksDB program with a model writer, not the flare write
   paths; it proves the RocksDB mechanism the design relies on, not that every
   flare path emits its Merge (that is the per-path test pairs of §9).

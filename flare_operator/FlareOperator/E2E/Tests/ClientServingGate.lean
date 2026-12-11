@@ -302,12 +302,22 @@ def raceAct (c : Ctx) (p : Placement) : IO (Except String String) := do
     no error and no wait beyond the test's bound (the verdict of `gateTest`):
     the flared keeps answering until its SIGTERM, at least
     `servingOffWaitSeconds` after readiness failed. -/
+def occurrences (hay needle : String) : Nat := (hay.splitOn needle).length - 1
+
 def labelFailAct (c : Ctx) (p : Placement) : IO (Except String String) := do
   let ns := c.cfg.«namespace»
   let pod := p.replica.name
   let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
     | .ok o => pure o.trim
     | .error e => return .error (notSetUp s!"the operator pod could not be found: {e.take 200}")
+  -- the operator's log holds every earlier gate of this cluster (the same pod
+  -- names were announced and confirmed there): only lines added after this
+  -- point count, so each message is compared by its count before and after
+  let confirmedMsg := s!"serving label cleared on {pod} and confirmed by a read back"
+  let unconfirmedMsg := s!"serving label of {pod} NOT confirmed off"
+  let logBefore ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
+  let confirmed0 := occurrences logBefore confirmedMsg
+  let unconfirmed0 := occurrences logBefore unconfirmedMsg
   match ← kubectl ["exec", "-n", ns, opPod, "--", "touch", labelFailFile] with
   | .error e => return .error (notSetUp s!"the label failure could not be set up in {opPod}: {e.take 200}")
   | .ok _ => pure ()
@@ -325,9 +335,9 @@ def labelFailAct (c : Ctx) (p : Placement) : IO (Except String String) := do
   | .error e => return .error e
   | .ok _ => pure ()
   let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
-  if !(containsSubstr opLog s!"serving label of {pod} NOT confirmed off") then
+  if occurrences opLog unconfirmedMsg <= unconfirmed0 then
     return .error s!"the operator did not report the unconfirmed label removal of {pod}"
-  if containsSubstr opLog s!"serving label cleared on {pod} and confirmed by a read back" then
+  if occurrences opLog confirmedMsg > confirmed0 then
     return .error s!"the operator confirmed a label removal of {pod} while its patch was failing"
   let prev ← match ← kubectl ["logs", pod, "-n", ns, "-c", "flared", "--previous", "--tail=400"] with
     | .ok o => pure o

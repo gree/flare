@@ -4999,6 +4999,11 @@ def main (args : List String) : IO Unit := do
         -- operator's port, as for registration.
         servingOffHookRef.set fun pod => do
           stoppingPodsRef.modify fun l => if l.contains pod then l else pod :: l
+          -- the preStop makes readiness fail only after this reply: the
+          -- partition Service that still names this pod (a master handed over
+          -- an instant ago) must already name the current master by then, or
+          -- it would have no endpoint and refuse the clients
+          ensureServiceRouting (← stateRef.get) crName ns
           if !(← nodeReplacementEnabled) then return
           match ← Bridge.clearServingLabel pod ns with
           | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared announced it is stopping)"

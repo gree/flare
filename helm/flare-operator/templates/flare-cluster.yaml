@@ -657,19 +657,23 @@ spec:
                     # Out of client traffic FIRST, whatever stops this flared
                     # (a rolling delete, a liveness kill that restarts only
                     # the container: the pod is not Terminating then and the
-                    # operator would not notice): readiness fails from now on,
-                    # and the operator is told on its own port (the way flared
-                    # registers; no API right for the pod) to take the serving
-                    # label off and not put it back. It answers OK once the
-                    # label is off. Then at least servingOffWaitSeconds pass
-                    # so a client LoadBalancer that forwards to pod IPs stops
-                    # sending before this flared stops accepting.
-                    : > /tmp/flare-stopping
+                    # operator would not notice): the operator is told on its
+                    # own port (the way flared registers; no API right for the
+                    # pod) to take the serving label off and not put it back,
+                    # and to point the partition Service at the current master
+                    # (a master handed over an instant ago is still named by
+                    # it). It answers OK once both are done. Only then does
+                    # readiness fail: failing it first left that Service with
+                    # no endpoint and refused the clients. Then at least
+                    # servingOffWaitSeconds pass so a client LoadBalancer that
+                    # forwards to pod IPs stops sending before this flared
+                    # stops accepting.
                     if timeout 3 bash -c 'exec 4<>/dev/tcp/{{ include "flare-operator.fullname" . }}.{{ $ns }}.svc.cluster.local/{{ .Values.service.port }} && printf "serving off %s\r\n" "$(hostname)" >&4 && read -r r <&4 && case "$r" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
                       echo "flare preStop: serving label taken off by the operator; waiting for the client LoadBalancer" > /proc/1/fd/1
                     else
                       echo "flare preStop: the operator did not confirm serving off (readiness fails now; the operator removes the label at its next pass)" > /proc/1/fd/1
                     fi
+                    : > /tmp/flare-stopping
                     while [ "$(date +%s)" -lt $(( t0 + {{ int $servingOff }} )) ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.2; done
                     rd() { { exec 3<>/dev/tcp/127.0.0.1/{{ $c.flarePort }} && printf 'stats\r\nquit\r\n' >&3 && timeout 5 tr -d '\r' <&3; } 2>/dev/null; }
                     st() { printf '%s\n' "$1" | sed -n "s/^STAT $2 //p"; }

@@ -1921,13 +1921,18 @@ node drain, a liveness failure that restarts only the container (the pod is
 then **not** Terminating, so the operator would see nothing) — the `preStop`
 runs first and does, in this order:
 
-1. creates `/tmp/flare-stopping`: the readiness probe fails from then on;
-2. sends `serving off <pod>` to the operator's port (the port flared registers
+1. sends `serving off <pod>` to the operator's port (the port flared registers
    on; the pod needs no Kubernetes API right) and waits for its `OK`. The
-   operator remembers the announcement, takes the pod's serving label off and
-   answers; the label is not put back while the announcement holds (it ends
-   when the restarted flared registers, or the pod is replaced). The reply
-   means "the label is off";
+   operator remembers the announcement, takes the pod's serving label off,
+   points the partition Service at the current master (a master handed over an
+   instant ago is still named by it) and answers; the label is not put back
+   while the announcement holds (it ends when the restarted flared registers,
+   or the pod is replaced). The reply means "the label is off and the
+   partition Service names the current master";
+2. creates `/tmp/flare-stopping`: the readiness probe fails from then on. It
+   comes after the reply on purpose: with readiness failing first, the
+   partition Service that still named the handed-over master had no endpoint
+   and refused clients for the moments until the operator re-pointed it;
 3. waits at least `cluster.servingOffWaitSeconds` (default 10) so a load
    balancer that follows the endpoints stops sending new connections;
 4. only then the existing drain (proxy, forwards delivered, quiet).

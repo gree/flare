@@ -505,9 +505,7 @@ emitted) -> `emitting` (`on`) -> `purging` -> `purged-verified` -> `clean`.
 
 1. *Disable emission.* Set `durable-count=off` (and reset `state` to absent, the
    same batch as §5.5). Remove the floor token. From here no new Merge is
-   written. Replication: replicas/standbys must be off before masters stop
-   emitting is irrelevant (off emits nothing); the order is masters first so no
-   source keeps producing operands.
+   written. Order: masters first, so no source keeps producing operands for replicas.
 2. *Purge.* One batch deletes the whole counter namespace; flush every memtable
    (so no WAL still needed for recovery holds a Merge; roll the WAL and drop
    obsolete ones); `CompactRange` bottommost `kForce`; checkpoint-based variant

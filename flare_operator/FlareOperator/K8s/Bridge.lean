@@ -23,6 +23,8 @@ import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
 import FlareOperator.StateMachine.ServiceSelector
 import FlareOperator.StateMachine.NodeMapRecovery
+import FlareOperator.StateMachine.HandoverWindow
+import FlareOperator.Server.TcpClient
 
 namespace FlareOperator.K8s.Bridge
 
@@ -106,6 +108,14 @@ def parsePodRows (ns output : String) : List PodInfo :=
       row name ip ready hostname subdomain nodeName uid rc ts "" "" ""
     | _ => none
 
+/-- (pod name, IP, mono ms of the pod list that read it): the addresses of the
+    last pod listing, for the direct admin reads (queryPodStats). Replaced as a
+    whole by every successful listing. -/
+initialize podAddrRef : IO.Ref (List (String × String × Nat)) ← IO.mkRef []
+
+/-- the pods of the last successful listing and the mono ms its call started -/
+initialize podsListedRef : IO.Ref (Option (List PodInfo × Nat)) ← IO.mkRef none
+
 /-- List flared pods matching the cluster label selector.
     Returns typed PodInfo list instead of raw tuples.
     Uses retry logic for resilience against transient API failures.
@@ -113,6 +123,7 @@ def parsePodRows (ns output : String) : List PodInfo :=
     kubectl get pods -n <ns> -l app=flare,cluster=<crName>
     -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP} 12121 {.status.conditions[?(.type=="Ready")].status}{\n}{end}' -/
 def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := do
+  let listedAt ← IO.monoMsNow
   -- ONE response for every field (SAF-08, review 2026-10-05): Ready, UID,
   -- container restart count and deletionTimestamp used to come from two
   -- list calls joined by pod name, so a pod replaced under the same name
@@ -125,7 +136,24 @@ def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := 
              "-o", "jsonpath={range .items[*]}{.metadata.name}|{.status.podIP}|{.status.conditions[?(.type==\"Ready\")].status}|{.spec.hostname}|{.spec.subdomain}|{.spec.nodeName}|{.metadata.uid}|{.status.containerStatuses[0].restartCount}|{.metadata.deletionTimestamp}|{.metadata.labels.controller-revision-hash}|{.metadata.labels.flare\\.gree\\.net/serving}|{.status.conditions[?(.type==\"PodScheduled\")].reason}{\"\\n\"}{end}"]
   match result with
   | .error e => return .error e
-  | .ok output => return .ok (parsePodRows ns output)
+  | .ok output =>
+    let pods := parsePodRows ns output
+    -- the addresses of this snapshot, for the direct admin reads
+    -- (HandoverWindow: used only while this listing is recent)
+    podAddrRef.set (pods.filter (fun p => !p.ip.isEmpty) |>.map fun p => (p.name, p.ip, listedAt))
+    podsListedRef.set (some (pods, listedAt))
+    return .ok pods
+
+/-- The pods of the last successful listing, when it is younger than
+    `HandoverWindow.podsListMaxAgeMs`; else a new listing. Used by the map
+    sends of the handover (a pod list taken by the fast loop a moment before
+    serves the send). -/
+def listFlaredPodsRecent (crName ns : String) : IO (Except String (List PodInfo)) := do
+  match ← podsListedRef.get with
+  | some (pods, at_) =>
+    if FlareOperator.HandoverWindow.podsListUsable at_ (← IO.monoMsNow) then return .ok pods
+    else listFlaredPodsE crName ns
+  | none => listFlaredPodsE crName ns
 
 /-- The StatefulSet's update revision (status.updateRevision): the revision
     every pod must be created from. With updateStrategy OnDelete the
@@ -643,9 +671,41 @@ initialize statsProbeCount : IO.Ref (List (String × Nat)) ← IO.mkRef []
 def probesTo (pod : String) : IO Nat := do
   return ((← statsProbeCount.get).lookup pod).getD 0
 
-/-- Query flared stats via kubectl exec and bash /dev/tcp. -/
+/-- direct admin reads answered / fallen back to the exec (counters for the log) -/
+initialize adminDirectCountRef : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
+
+/-- A flared command line answered directly by the pod's port 12121 (no API
+    server round trip), or none. Only for an address read by a pod list taken
+    less than `HandoverWindow.addrMaxAgeMs` ago, and only an END-terminated
+    reply counts (`HandoverWindow.directAnswer`); every other outcome returns
+    none and the caller uses the exec. `FLARE_OPERATOR_DIRECT_ADMIN=off` turns
+    it off. -/
+def directAdminRead (podName cmd : String) : IO (Option String) := do
+  let enabled := HandoverWindow.directEnabled (← IO.getEnv "FLARE_OPERATOR_DIRECT_ADMIN")
+  if !enabled then return none
+  let now ← IO.monoMsNow
+  match (← podAddrRef.get).find? (·.1 == podName) with
+  | none => return none
+  | some (_, ip, seen) =>
+    if !HandoverWindow.useDirect enabled ip seen now then return none
+    match ← FlareOperator.Server.queryFlaredAdmin ip 12121 cmd 1500 600 with
+    | .ok out =>
+      adminDirectCountRef.modify fun (d, f) => (d + 1, f)
+      return some out
+    | .error why =>
+      let (d, f) ← adminDirectCountRef.modifyGet fun (d, f) => ((d, f + 1), (d, f + 1))
+      -- the first few and then every 50th: a cluster whose pods cannot be
+      -- reached directly falls back every time, quietly
+      if f ≤ 5 || f % 50 == 0 then
+        IO.eprintln s!"[flare-operator] admin read of {podName} ({ip}) fell back to kubectl exec: {why} (direct {d}, fallbacks {f})"
+      return none
+
+/-- Query flared stats (or another flared command line that answers up to
+    END): directly on the pod's port when its address is recent
+    (`directAdminRead`), else via kubectl exec and bash /dev/tcp. -/
 def queryPodStats (podName ns : String) (statsCmd : String) : IO (Except String String) := do
   statsProbeCount.modify fun l => (podName, (l.lookup podName).getD 0 + 1) :: l.filter (·.1 != podName)
+  if let some out ← directAdminRead podName statsCmd then return .ok out
   -- Read until the END line and return at once; the connection would stay
   -- open (memcached protocol), so a plain `cat` always ran into its 3 s
   -- timeout and every stats probe cost ≥3 s of reconcile time. The overall
@@ -1227,6 +1287,36 @@ def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := d
         | .error e => s!"the renew failed after {elapsed}ms ({e})"
       IO.eprintln s!"[flare-operator] LEASE CHECK: authority NOT confirmed — {why}; the gated action is skipped"
     return .ok held
+
+/-- The lease reading that the last status write of the handover confirmed
+    after its CAS (this operator the holder, time left), with the identity it
+    was read for. See `leaseFenceNow`. -/
+initialize leaseConfirmedRef : IO.Ref (Option (String × LeaseInfo)) ← IO.mkRef none
+
+def rememberLease (identity : String) (l : LeaseInfo) : IO Unit :=
+  leaseConfirmedRef.set (some (identity, l))
+
+/-- The remembered lease reading, when it still stands in for a fresh
+    renew-and-read (`HandoverWindow.leaseStands`); none otherwise. Never used
+    while the lease-renew delay seam is active (that seam tests the fence
+    itself). -/
+def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
+  if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
+    if ← System.FilePath.pathExists f then return none
+  match ← leaseConfirmedRef.get with
+  | some (who, l) =>
+    if who == identity && FlareOperator.HandoverWindow.leaseStands identity l.holderIdentity l.expired
+        l.leaseDurationSeconds l.ageSeconds l.startedMs (← IO.monoMsNow) then return some l
+    else return none
+  | none => return none
+
+/-- The lease fence of a map publish, the history write and the prepare: a
+    reading left by the last status write that still stands in
+    (`leaseStandingNow`: this operator the holder, young, time to spare), else
+    the renew-and-read of `holdLeaseNow`. -/
+def leaseFenceNow (leaseName ns identity : String) : IO (Except String Bool) := do
+  if (← leaseStandingNow identity).isSome then return .ok true
+  holdLeaseNow leaseName ns identity
 
 /-- Acquire an expired lease using JSON Patch with test-and-set.
 

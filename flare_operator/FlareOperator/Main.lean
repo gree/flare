@@ -1395,7 +1395,7 @@ private def loadHistory (crName ns : String) (partitions : Nat) : IO (Option Aut
 private def persistHistory (crName ns : String) (st : AuthoritativeHistory.Store) : IO Bool := do
   let (leaseName, identity) ← historyLeaseRef.get
   let leader ← if leaseName.isEmpty then pure false else
-    match ← holdLeaseNow leaseName ns identity with
+    match ← leaseFenceNow leaseName ns identity with
     | .ok held => pure held
     | .error _ => pure false
   if !leader then
@@ -2705,7 +2705,8 @@ private def inSendBarrier (version : Nat) : IO Unit :=
     steps must not wait a pass for their map. True = every pod confirmed. -/
 private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
-    (leaseName identity crName ns : String) (why : String) (keys : Option (List String)) : IO Bool := do
+    (leaseName identity crName ns : String) (why : String) (keys : Option (List String))
+    (recentPods : Bool := false) : IO Bool := do
   let st ← stateRef.get
   let v := st.nodeMapVersion
   let hold : IO Bool := do
@@ -2716,7 +2717,9 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     IO.eprintln s!"[flare-operator] topology send of v{v} ({why}) HELD: a history continuation is committing its replicas; only the prepared replicas get V2 until the successor is armed"
     return (← hold)
   let keys := match gate with | .only ks => some ks | _ => keys
-  let stillLeader ← match ← holdLeaseNow leaseName ns identity with
+  -- the fence: the reading the handover's last status write left behind when
+  -- it still stands in (HandoverWindow.leaseStands), else renew-and-read
+  let stillLeader ← match ← leaseFenceNow leaseName ns identity with
     | .ok held => pure held
     | .error e =>
       IO.eprintln s!"[flare-operator] lease fence ({why}): getLease failed ({e}); v{v} held for the next pass"
@@ -2753,14 +2756,14 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
           -- promoting step (and the pass), so the pending flag is not touched
           IO.eprintln s!"[flare-operator] topology changed ({why}): sending v{v} to {ks} only"
           noteTargetedSend
-          let ok ← broadcastTopologyToPods crName ns v st.getNodes ks
+          let ok ← broadcastTopologyToPods crName ns v st.getNodes ks recentPods
           noteTargetedResult v ok
           pure ok
         | none =>
           let pendingBefore ← pendingBroadcastRef.get
           IO.eprintln s!"[flare-operator] topology changed ({why}): broadcasting v{v} now"
           noteBroadcastVersion v
-          let outcome ← broadcastTopologyToAllPods crName ns v st.getNodes
+          let outcome ← broadcastTopologyToAllPods crName ns v st.getNodes recentPods
           let confirmed := outcome.confirmed
           if confirmed then noteBroadcastConfirmed v
           recordTopologyBroadcast metrics
@@ -2775,8 +2778,8 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
 
 private def publishLiveMap (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
-    (leaseName identity crName ns : String) (why : String) : IO Bool :=
-  publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why none
+    (leaseName identity crName ns : String) (why : String) (recentPods : Bool := false) : IO Bool :=
+  publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why none recentPods
 
 /-- TEST SEAM (SAF-08): with FLARE_TEST_PROMOTION_BARRIER=<dir> and
     <dir>/promote-arm present, a pass that is about to commit a promotion
@@ -2827,6 +2830,9 @@ private def preCommitBarrier (promoted : List String) : IO Unit := do
     IO.eprintln s!"[flare-operator] TEST BARRIER: released before the promotion commit"
 
 
+/-- the history read a proven handover's commit started beside its gate reads -/
+initialize historyEarlyLoadRef : IO.Ref (Option (Task (Except IO.Error (Option AuthoritativeHistory.Store)))) ← IO.mkRef none
+
 /-- SAF-08: commit the FSM's state only if every node it PROMOTES is still
     the incarnation that was observed this pass. Readiness and stats are
     snapshots; a flared restart or a same-name replacement after them would
@@ -2836,6 +2842,9 @@ private def preCommitBarrier (promoted : List String) : IO Unit := do
 private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs : FlareClusterState)
     (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) : IO Unit := do
   if (← promotionAbortedRef.get) then return
+  -- a read left by a commit that returned early is never used by this one
+  -- (its content would be older than the resourceVersion a later load set)
+  historyEarlyLoadRef.set none
   let cur ← stateRef.get
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
@@ -2849,6 +2858,15 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
     -- decision 2026-10-08: promote only a candidate classified promotable on
     -- THIS pass, whose pod, flared process and copy are still the ones read
     preCommitBarrier promoted
+    -- A PROVEN HANDOVER's commit (the master-absent window is open): the
+    -- authoritative-history record is read now, beside the gate reads below,
+    -- and used at the intent in place of the read that used to follow them.
+    -- The intent's write is a replace with the resourceVersion of THIS read
+    -- (persistHistory), so a record changed by anyone in between fails the
+    -- write and the commit aborts: the read's age needs no separate check.
+    if !(← handoverProvenRef.get).isEmpty && !(← historyCrRef.get).isEmpty then
+      let nPartsE := ((cur.nodeMap ++ ucs.nodeMap).foldl (fun a kv => max a (kv.2.partition + 1)) (0 : Int)).toNat
+      historyEarlyLoadRef.set (some (← IO.asTask (prio := .dedicated) (loadHistory (← historyCrRef.get) ns nPartsE)))
     let ev ← promotionEvidenceRef.get
     -- review 2026-10-08: no pass-type bypass. The ONLY exception is the
     -- first master of a partition no copy has held (first build, a new
@@ -2905,14 +2923,17 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
           | none =>
             IO.eprintln s!"[flare-operator] promotion of {k}: the first master of partition {part}, which no copy has held (its own copy read: binding {st.partitionBinding.getD "-"}, restored {st.restoredUnverified.getD 0})"
       else if !riskPass then
+        -- the Ready read goes beside the identity-then-stats read of the same
+        -- pod (the pod UID is read BEFORE the stats, as before)
+        let readyTask ← IO.asTask (prio := .dedicated) (kubectl ["get", "pod", extractPodName k, "-n", ns, "-o",
+            "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"])
         let podNow ← podIdentityNow (extractPodName k) ns
-        let ready := match ← kubectl ["get", "pod", extractPodName k, "-n", ns, "-o",
-            "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"] with
-          | .ok o => o.trim == "True"
-          | .error _ => false
         let replyNow ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
           | .ok out => pure (some out)
           | .error _ => pure none
+        let ready := match readyTask.get with
+          | .ok (.ok o) => o.trim == "True"
+          | _ => false
         let n? := cur.lookupNode k
         let hist ← recordedHistory part
         let nPartsB ← desiredPartitionsRef.get
@@ -3029,9 +3050,17 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let promotes := gated.state.nodeMap.any fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master
   let fresh := (← IO.monoMsNow) - (← historyLoadedAtRef.get) < 5000 && (← historyLoadedAtRef.get) != 0
+  -- the read started beside the gate reads, when this commit has one (a
+  -- proven handover's); consumed once
+  let early ← historyEarlyLoadRef.modifyGet fun t => (t, none)
   let store ← if crName.isEmpty then pure none
     else if !promotes && fresh then historyStoreRef.get
-    else timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
+    else match early with
+      | some t =>
+        match t.get with
+        | .ok st => pure st
+        | .error _ => timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
+      | none => timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
   let gated ← do
     let mut nodeMap := gated.state.nodeMap
     for (k, a) in gated.state.nodeMap do
@@ -3729,7 +3758,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   -- 2b. ORDERED HANDOVER of planned master switches (before the FSM, like
   -- the repair demotions above): its successors are held like repairs.
   let handoverHeld ← runHandovers crName ns stateRef (← ledgerRef.get)
-    (publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns)
+    (fun why => publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns why true)
     (fun proven ucs => do
       -- the pass's own aborts start afresh (runReconcileDriver resets it too)
       promotionAbortedRef.set false
@@ -3756,7 +3785,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
       pure !(← promotionAbortedRef.get))
     (do ensureServiceRouting (← stateRef.get) crName ns)
     leaseHeldNow
-    (fun why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why (some ks))
+    (fun why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why (some ks) true)
     leaseName identity
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"

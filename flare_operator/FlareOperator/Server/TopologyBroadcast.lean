@@ -158,9 +158,11 @@ structure BroadcastOutcome where
   settled : Bool
   withheld : List String := []
 
-def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : List FlareNode) : IO BroadcastOutcome := do
-  -- Get current pod list with IP addresses from K8s
-  let pods ← match ← listFlaredPodsE crName ns with
+def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : List FlareNode)
+    (recentPods : Bool := false) : IO BroadcastOutcome := do
+  -- Get current pod list with IP addresses from K8s (`recentPods`: the
+  -- handover's sends take a listing younger than HandoverWindow.podsListMaxAgeMs)
+  let pods ← match ← (if recentPods then listFlaredPodsRecent crName ns else listFlaredPodsE crName ns) with
     | .ok ps => pure ps
     | .error e =>
       IO.eprintln s!"[TopologyBroadcast] Pod list unavailable; delivery unconfirmed: {e}"
@@ -209,12 +211,12 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   -- pod froze the loop for 22 min live). 15s >> connect(3s)+sends(3s each).
   for t in tasks do
     let mut finished := false
-    for _ in [0:300] do
+    for _ in [0:3000] do
       if (← IO.hasFinished t) then
         finished := true
         break
       if (← IO.monoMsNow) >= deadline then break
-      IO.sleep 50
+      IO.sleep 5
     if finished then
       match t.get with
       | .ok ok => confirmed := confirmed && ok
@@ -238,7 +240,7 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
     pods and every send was reply-confirmed; a key with no pod is
     unconfirmed (the caller re-reads before it advances). -/
 def broadcastTopologyToPods (crName ns : String) (version : Nat) (nodes : List FlareNode)
-    (keys : List String) : IO Bool := do
+    (keys : List String) (recentPods : Bool := false) : IO Bool := do
   if keys.isEmpty then return true
   -- the successor hold (see successorHoldRef): a held successor among `keys`
   -- is not sent this version
@@ -249,7 +251,7 @@ def broadcastTopologyToPods (crName ns : String) (version : Nat) (nodes : List F
     IO.eprintln s!"[TopologyBroadcast] SUCCESSOR HOLD: the targeted v{version} is NOT sent to {heldKeys} (its armed version is not confirmed applied by the successor itself)"
   let keys := keys.filter fun k => !held.contains k
   if keys.isEmpty then return false
-  let pods ← match ← listFlaredPodsE crName ns with
+  let pods ← match ← (if recentPods then listFlaredPodsRecent crName ns else listFlaredPodsE crName ns) with
     | .ok ps => pure ps
     | .error e =>
       IO.eprintln s!"[TopologyBroadcast] Pod list unavailable; targeted delivery unconfirmed: {e}"
@@ -275,12 +277,12 @@ def broadcastTopologyToPods (crName ns : String) (version : Nat) (nodes : List F
   let mut confirmed := missing.isEmpty && skipped.isEmpty && heldKeys.isEmpty
   for t in tasks do
     let mut finished := false
-    for _ in [0:300] do
+    for _ in [0:3000] do
       if (← IO.hasFinished t) then
         finished := true
         break
       if (← IO.monoMsNow) >= deadline then break
-      IO.sleep 50
+      IO.sleep 5
     if finished then
       match t.get with
       | .ok ok => confirmed := confirmed && ok

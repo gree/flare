@@ -38,6 +38,7 @@ import FlareOperator.E2E.NodeOpsHarness
 import FlareOperator.E2E.LoadWriter
 import FlareOperator.E2E.AbsentWindow
 import FlareOperator.E2E.RestartWindow
+import FlareOperator.StateMachine.HandoverWindow
 import FlareOperator.Kubectl
 import Std.Data.HashMap
 
@@ -254,20 +255,25 @@ def ErrorBound.violation (b : ErrorBound) (svc peer : LoadStats) : Option String
 /-- W: how long flared waits for a master in the map before a write fails. -/
 def writeWaitMs : Nat := 20000
 
-/-- The bound of a planned switch's master-absent window: W/2 = 10 s, and
-    W·0.75 = 15 s with history continuation on. The continuation path adds the
-    continuation prepare and more CR status writes before V2; its length
-    follows the API server's speed: seven runs on 5ee83d56 / 6ed0cb11 measured
-    6967 to 12384 ms, in two groups (fast and slow runners), every one with 0
-    write errors and 0 missing. Reordering the record-then-act steps to
-    shorten it needs the safety argument redone. 15 s keeps 5 s of margin to
-    W (no write error up to W). -/
+/-- The bound of a planned switch's master-absent window: W/2 = 10 s, with
+    or without history continuation. Under continuation it was W·0.75 = 15 s:
+    seven runs on 5ee83d56 / 6ed0cb11 measured 6967 to 12384 ms. The
+    continuation prepare, the promotion gates and the status writes still sit
+    inside the window, but the flared reads go to the pod's own port, the
+    `preparing` write runs beside the prepare's reads and the publishes reuse
+    the lease reading of the write before them
+    (StateMachine/HandoverWindow.lean, docs/handover-window.md): expected
+    4–6 s, so 10 s fails a return to the old sequence and passes a slow
+    runner. The 2 s goal of the issue is not reached (the prepare needs the
+    old master's last sequence, read after V1); lower this to the measured
+    maximum plus margin when the kind runs are in. -/
 def absentBoundMs (cfg : ClusterConfig) : Nat :=
-  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then writeWaitMs * 3 / 4
+  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then
+    HandoverWindow.continuationWindowBoundMs writeWaitMs
   else writeWaitMs / 2
 
 private def boundLabel (boundMs : Nat) : String :=
-  if boundMs == writeWaitMs / 2 then "W/2" else "W·0.75 (history continuation)"
+  if boundMs == writeWaitMs / 2 then "W/2" else s!"{boundMs} ms"
 
 /-- The master-absent windows of an operator log (pairing and measuring:
     FlareOperator/E2E/AbsentWindow.lean), as a report line: every window,
@@ -816,8 +822,16 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
         checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the final master counted proxy_write_failed={failed} (noreply forwards counted as failed?)")
     let ips := ips0 ++ ips1 ++ ips2
     -- the master-absent window of each handover, from the operators' logs
-    let absent := AbsentWindow.scan (← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000)
+    let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000
+    let absent := AbsentWindow.scan opLog
     c.event (absentSummary absent (absentBoundMs c.cfg))
+    -- a handover that was HALTED (a silent successor, no continuation proof)
+    -- is no ordinary switch: the scenarios that bound the window must show none
+    let halted := (opLog.splitOn "\n").filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
+    c.event s!"HALTED handover lines in the operator log: {halted.length}"
+    if absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss
+        && !halted.isEmpty then
+      checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the handover was HALTED ({halted.length} line(s), first: {(halted.head?.getD "").take 300})")
     let newM := (← c.roles).bind (·.1)
     let ps := (← c.pods).getD []
     let svcRs := svcRes.recs

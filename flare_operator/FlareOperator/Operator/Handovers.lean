@@ -367,10 +367,16 @@ def discardHistory (ns hid : String) (keys : List String) : IO Unit := do
     only when the successor itself cannot be prepared), or `none` = not
     decided this tick (a read or send failed: asked again next tick, the
     requests are idempotent per hid; the deadline rolls it back). Nothing
-    here changes any active state, and no orphan_purge is ever sent. -/
+    here changes any active state, and no orphan_purge is ever sent.
+    `written` is the outcome of the status write of `preparing`, started
+    before this call and awaited just before the first request that changes
+    anything (`promote_prepare`): the reads run beside the write, no send
+    waits for less than it did. The paths that return before that point
+    (`fallback`'s discards excepted: idempotent, nothing to undo) send
+    nothing; the caller awaits the write and drops the result when it failed. -/
 def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Entry)
     (pods : List Bridge.PodInfo) (repairDests : List String) (now deadlineMono : Nat)
-    (lease : IO Bool) (leaseName identity : String) : IO (Option Handover.Entry) := do
+    (written : IO Bool) (lease : IO Bool) (leaseName identity : String) : IO (Option Handover.Entry) := do
   let hid := HistoryContinuation.handoverId e.partition e.attempt e.demotedMs
   let tag := s!"HISTORY CONTINUATION p{e.partition} {hid}"
   let fallback : String → List String → IO (Option Handover.Entry) := fun why discard => do
@@ -444,7 +450,15 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     IO.eprintln s!"[flare-operator] {tag}: {k} is not continued ({why}); it rebuilds"
   if !(HandoverDrive.safeArg hid && HandoverDrive.safeArg e.successor) then
     return (← fallback "an identifier is not safe to send" [])
-  if !(← lease) then
+  -- the status write of `preparing` ran beside the reads above (it is
+  -- awaited here): no request that changes anything goes out before it is
+  -- confirmed (HandoverWindow.prepareMaySend), as when it came first
+  let wrote ← written
+  if !wrote then
+    IO.eprintln s!"[flare-operator] {tag}: the status write of this phase was not confirmed; nothing is prepared this tick"
+    return none
+  let leaseOk ← lease
+  if !HandoverWindow.prepareMaySend wrote leaseOk then
     IO.eprintln s!"[flare-operator] {tag}: the lease was not confirmed; nothing is prepared this tick"
     return none
   let deadline := HandoverDrive.wallDeadline (← Bridge.wallMs) now deadlineMono
@@ -459,9 +473,12 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     | _, _, _, _ => none
   let fence := HandoverDrive.fenceStable (fenceOf oBefore) (fenceOf oAfter)
   -- the lease's generation (transitions) of the operator driving this handover
-  let leaderEpoch ← match ← Bridge.getLease leaseName ns with
-    | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
-    | .error _ => pure 0
+  let leaderEpoch ← match ← Bridge.leaseStandingNow identity with
+    | some l => pure l.transitions
+    | none =>
+      match ← Bridge.getLease leaseName ns with
+      | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
+      | .error _ => pure 0
   let cmd := match HandoverDrive.promotePrepareCmdFenced hid e.partition e.successor deadline fence leaderEpoch with
     | some c => c
     | none => HandoverDrive.promotePrepareCmd hid e.partition e.successor deadline
@@ -688,6 +705,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                   (HandoverDrive.leaseRemainingAt l2.leaseDurationSeconds l2.ageSeconds l2.startedMs (← IO.monoMsNow)) then
                 epochRef.set ep
                 leaseSeenRef.set (some l2)
+                -- the confirmation after the write also serves the publishes
+                -- and the history write that follow within 1.5 s
+                Bridge.rememberLease identity l2
                 handoverDirtyRef.set false
                 pure true
               else no "the lease or the leader epoch changed while the status was written"
@@ -963,24 +983,40 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- history continuation: .prepare — the phase is written first (CAS),
       -- then the reads and sends; nothing active changes
       if act == .prepare then
-        if !(← durable e1) then
-          e1 := e
+        -- The status write of `preparing` (CAS) is started first and runs
+        -- BESIDE the prepare's reads (stats of the old master and every
+        -- replica: nothing changes anywhere); `continuationPrepare` awaits it
+        -- before its first request that changes anything, so nothing is sent
+        -- on an unconfirmed write, exactly as before. Only the reads no
+        -- longer wait for it (~0.5 s of the master-absent window).
+        let wTask ← IO.asTask (prio := .dedicated) (durable e1)
+        let written : IO Bool := do
+          match wTask.get with
+          | .ok b => pure b
+          | .error err =>
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the status write of {e1.phase} failed ({err})"
+            pure false
+        let prepared ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) written
+          (do match ← Bridge.leaseFenceNow leaseName ns identity with | .ok held => pure held | .error _ => pure false) leaseName identity
+        -- the write is awaited whatever the prepare returned (a path that
+        -- sent nothing may not have reached it); a write not confirmed drops
+        -- the result: the entry stays as it was
+        match HandoverWindow.prepareResult (← written) prepared with
+        | some e' =>
+          e1 := e'
+          -- prepared: V2 is committed and sent to the prepared replicas
+          -- in this same tick (the step of committingReplicas without V2
+          -- asks for exactly that whatever the reading; it only waited
+          -- for the next tick). With no replica prepared the entry is
+          -- promoting and the ordinary send below takes it.
+          if e'.phase == .committingReplicas && e'.v2.isNone then
+            act := .sendTargeted
+            e := e'
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: prepared; V2 is committed in this tick"
+          else act := .none
+        | none =>
+          if !(← written) then e1 := e
           act := .none
-        else
-          match ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) renew leaseName identity with
-          | some e' =>
-            e1 := e'
-            -- prepared: V2 is committed and sent to the prepared replicas
-            -- in this same tick (the step of committingReplicas without V2
-            -- asks for exactly that whatever the reading; it only waited
-            -- for the next tick). With no replica prepared the entry is
-            -- promoting and the ordinary send below takes it.
-            if e'.phase == .committingReplicas && e'.v2.isNone then
-              act := .sendTargeted
-              e := e'
-              IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: prepared; V2 is committed in this tick"
-            else act := .none
-          | none => act := .none
       -- .sendTargeted — V2 to the prepared replicas only (addendum 1/2/3):
       -- their binding is read again first; a replica that changed is dropped
       -- (CAS) and, in the same process, told to discard; V2 is committed

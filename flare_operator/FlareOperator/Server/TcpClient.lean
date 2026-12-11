@@ -14,6 +14,7 @@ import Std.Internal.UV.TCP
 import Std.Net.Addr
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.Flare.Protocol
+import FlareOperator.StateMachine.HandoverWindow
 
 namespace FlareOperator.Server
 
@@ -52,12 +53,13 @@ private def parseIPv4 (s : String) : Option IPv4Addr :=
 private def sendString (sock : Socket) (s : String) : IO Unit := do
   let promise ← sock.send s.toUTF8
   let t := promise.result!
-  for _ in [0:60] do
+  -- polled every 2 ms (50 ms steps added up to ~0.2 s per node sync)
+  for _ in [0:1500] do
     if (← IO.hasFinished t) then
       match t.get with
       | .ok _ => return ()
       | .error e => throw (IO.userError s!"socket send failed: {e}")
-    IO.sleep 50
+    IO.sleep 2
   throw (IO.userError "send timed out after 3s (peer accepted but stalled)")
 
 /-- A flared's answer to `version`: one line starting `VERSION `. -/
@@ -67,7 +69,7 @@ def versionReplyAnswers (reply : String) : Bool :=
 /-- Wait for `t` until the monotonic `deadline` (ms); true when it finished. -/
 private def finishedBy {α : Type} (t : Task α) (deadline : Nat) : IO Bool := do
   while !(← IO.hasFinished t) && (← IO.monoMsNow) < deadline do
-    IO.sleep 10
+    IO.sleep 2
   IO.hasFinished t
 
 /-- Can the OPERATOR reach this flared? It must accept a TCP connection AND
@@ -157,7 +159,7 @@ private def receiveTopologyAck (sock : Socket) : IO Bool := do
     let p ← sock.recv? 64
     let t := p.result!
     while !(← IO.hasFinished t) && (← IO.monoMsNow) < deadline do
-      IO.sleep 25
+      IO.sleep 2
     if !(← IO.hasFinished t) then return false
     match t.get with
     | .error _ => return false
@@ -194,11 +196,11 @@ def sendNodeSyncToNode (ip : String) (port : Nat) (version : Nat) (nodes : List 
     let connectPromise ← sock.connect addr
     let connectTask := connectPromise.result!
     let mut connected := false
-    for _ in [0:60] do
+    for _ in [0:1500] do
       if (← IO.hasFinished connectTask) then
         connected := true
         break
-      IO.sleep 50
+      IO.sleep 2
     if !connected then
       IO.eprintln s!"[TcpClient] connect to {ip}:{port} timed out after 3s — skipping target"
       return false
@@ -226,10 +228,65 @@ def sendNodeSyncToNode (ip : String) (port : Nat) (version : Nat) (nodes : List 
     try
       let shutdownPromise ← sock.shutdown
       let t := shutdownPromise.result!
-      for _ in [0:20] do
+      for _ in [0:500] do
         if (← IO.hasFinished t) then
           break
-        IO.sleep 50
+        IO.sleep 2
+    catch _ =>
+      pure ()
+
+-- ===========================================================================
+-- Direct admin requests (stats / history …) on the flared port
+-- ===========================================================================
+
+/-- One flared command line on `ip:port`, answered with the lines up to and
+    including `END` (the reply of `stats` and of the `history …` commands),
+    as the `kubectl exec` + `/dev/tcp` request of Bridge.queryPodStats reads
+    it, but with no API-server round trip. `Except.error` = nothing usable
+    was read in time: the connection was refused, silent or closed before
+    END; the caller falls back to the exec. The connect gets its own short
+    budget (`connectMs`) so a stale address costs little before the fall
+    back. -/
+def queryFlaredAdmin (ip : String) (port : Nat) (cmd : String)
+    (timeoutMs : Nat := 3000) (connectMs : Nat := 800) : IO (Except String String) := do
+  let t0 ← IO.monoMsNow
+  let deadline := t0 + timeoutMs
+  let ipAddr ← match parseIPv4 ip with
+    | some addr => pure addr
+    | none => return .error s!"invalid IP address {ip}"
+  let sock ← Socket.new
+  let addr := SocketAddress.v4 (SocketAddressV4.mk ipAddr port.toUInt16)
+  try
+    let connectTask := (← sock.connect addr).result!
+    if !(← finishedBy connectTask (min deadline (t0 + connectMs))) then return .error "connect timed out"
+    match connectTask.get with
+    | .error e => return .error s!"connect failed: {e}"
+    | .ok () => pure ()
+    let sendTask := (← sock.send (cmd ++ "\r\n").toUTF8).result!
+    if !(← finishedBy sendTask deadline) then return .error "send timed out"
+    match sendTask.get with
+    | .error e => return .error s!"send failed: {e}"
+    | .ok _ => pure ()
+    let mut bytes := ByteArray.empty
+    while (← IO.monoMsNow) < deadline do
+      let t := (← sock.recv? 8192).result!
+      if !(← finishedBy t deadline) then return .error "reply timed out"
+      match t.get with
+      | .error e => return .error s!"recv failed: {e}"
+      | .ok none => return .error "closed before END"
+      | .ok (some chunk) =>
+        if chunk.isEmpty then return .error "closed before END"
+        bytes := bytes ++ chunk
+        if let some text := String.fromUTF8? bytes then
+          if let some out := HandoverWindow.directAnswer text then return .ok out
+        if bytes.size > 4194304 then return .error "reply too large"
+    return .error "reply timed out"
+  catch e =>
+    return .error s!"{e}"
+  finally
+    try
+      let shutdownTask := (← sock.shutdown).result!
+      let _ ← finishedBy shutdownTask ((← IO.monoMsNow) + 500)
     catch _ =>
       pure ()
 

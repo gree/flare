@@ -23,6 +23,7 @@ import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
 import FlareOperator.StateMachine.ServiceSelector
 import FlareOperator.StateMachine.NodeMapRecovery
+import FlareOperator.StateMachine.ServingGate
 
 namespace FlareOperator.K8s.Bridge
 
@@ -1034,6 +1035,30 @@ def clearServingLabel (pod ns : String) : IO (Except String Unit) := do
   match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=merge", "-p",
       "{\"metadata\":{\"labels\":{\"flare.gree.net/serving\":null}}}"] with
   | .ok _ => return .ok ()
+  | .error e => return .error e
+
+/-- What the API says about the pod a stop announcement names: its UID, its
+    addresses and whether it is being deleted. A pod that does not exist is
+    `found := false`; any other failure is an error (the caller refuses). -/
+def podStopFacts (pod ns : String) : IO (Except String ServingGate.StopFacts) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.deletionTimestamp}|{range .status.podIPs[*]}{.ip},{end}"] with
+  | .error e =>
+    if (e.splitOn "NotFound").length > 1 then return .ok {} else return .error e
+  | .ok out =>
+    match out.trim.splitOn "|" with
+    | [u, d, ips] =>
+      return .ok { found := !u.isEmpty, uid := u, deleting := !d.trim.isEmpty,
+                   podIps := (ips.splitOn ",").filter (· != "") }
+    | _ => return .error s!"{pod}: its identity could not be read"
+
+/-- The stop marker of the pod's container (`/tmp/flare-serving-off`: the
+    preStop writes the pod's UID there before it announces the stop). The
+    file lives in the container's own filesystem: only that container can have
+    written it, and a restarted container starts without it. -/
+def readStopMarker (pod ns : String) : IO (Except String String) := do
+  match ← execInPod pod ns ["cat", "/tmp/flare-serving-off"] with
+  | .ok out => return .ok out.trim
   | .error e => return .error e
 
 /-- Delete a pod (uid precondition) after taking it out of the clients'

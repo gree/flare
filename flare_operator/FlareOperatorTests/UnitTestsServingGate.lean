@@ -16,6 +16,10 @@ private def serving : Obs :=
 /-- a new pod: no label yet, otherwise ready to serve (it answers) -/
 private def fresh : Obs := { serving with hasLabel := false, answers := true }
 
+/-- the API's view of a Terminating pod (uid u1, address 10.0.0.5) -/
+private def stopFacts : StopFacts :=
+  { found := true, uid := "u1", podIps := ["10.0.0.5"], deleting := true }
+
 def results : List (String × Bool) :=
   [("serving gate: a labelled pod that is Ready and Active keeps the label",
       decide serving == .keep),
@@ -66,18 +70,36 @@ def results : List (String × Bool) :=
       decide { fresh with stopping := false } == .add),
    ("serving gate: a stopping pod a cordon move owns is left to the move",
       decide { serving with stopping := true, owned := true } == .keep),
-   ("serving off line: `serving off <pod>` names the pod (a full name is cut to its pod)",
-      parseServingOff "serving off flare-cluster-nodes-1" == some "flare-cluster-nodes-1"
-        && parseServingOff "serving off flare-cluster-nodes-1.flare-cluster-nodes.ns.svc\r\n" == some "flare-cluster-nodes-1"
-        && parseServingOff "  serving   off  p0 " == some "p0"),
-   ("serving off line: anything else is not an announcement (no name, extra words, odd characters, other commands)",
-      parseServingOff "serving off" == none
-        && parseServingOff "serving off a b" == none
-        && parseServingOff "serving on p0" == none
-        && parseServingOff "serving off ../x" == none
-        && parseServingOff "serving off P0" == none
-        && parseServingOff "serving off p0;ls" == none
+   ("serving off line: `serving off <pod> <uid>` is a claim (a full name is cut to its pod)",
+      parseServingOff "serving off flare-cluster-nodes-1 0a1b-22" == some ("flare-cluster-nodes-1", "0a1b-22")
+        && parseServingOff "serving off flare-cluster-nodes-1.flare-cluster-nodes.ns.svc 0a1b-22\r\n" == some ("flare-cluster-nodes-1", "0a1b-22")
+        && parseServingOff "  serving   off  p0  u1 " == some ("p0", "u1")),
+   ("serving off line: anything else is not a claim (no UID, no name, extra words, odd characters, other commands)",
+      parseServingOff "serving off p0" == none
+        && parseServingOff "serving off" == none
+        && parseServingOff "serving off a b c" == none
+        && parseServingOff "serving on p0 u1" == none
+        && parseServingOff "serving off ../x u1" == none
+        && parseServingOff "serving off P0 u1" == none
+        && parseServingOff "serving off p0 U1" == none
+        && parseServingOff "serving off p0;ls u1" == none
         && parseServingOff "stats" == none
-        && parseServingOff "node add p0 1" == none)]
+        && parseServingOff "node add p0 1" == none),
+   ("serving off authorization: a Terminating pod, its UID, its own address -> allowed",
+      authorizeServingOff "u1" (some "10.0.0.5") stopFacts == .allow),
+   ("serving off authorization: a request from another pod's address (a victim named) is refused",
+      authorizeServingOff "u1" (some "10.0.0.9") stopFacts matches .refuse _
+        && authorizeServingOff "u1" none stopFacts matches .refuse _),
+   ("serving off authorization: a pod re-created under the name (another UID) is refused: the old one's request is void",
+      authorizeServingOff "u0" (some "10.0.0.5") stopFacts matches .refuse _),
+   ("serving off authorization: no such pod is refused",
+      authorizeServingOff "u1" (some "10.0.0.5") {} matches .refuse _),
+   ("serving off authorization: a pod that is not Terminating needs its stop marker; without it nothing is allowed, with it (a container-only restart) it is",
+      authorizeServingOff "u1" (some "10.0.0.5") { stopFacts with deleting := false } == .needsProof
+        && authorizeServingOff "u1" (some "10.0.0.5") { stopFacts with deleting := false } (proof := true) == .allow),
+   ("serving off authorization: the marker never overrides the identity checks (wrong source, wrong UID, missing pod)",
+      authorizeServingOff "u1" (some "10.0.0.9") { stopFacts with deleting := false } (proof := true) matches .refuse _
+        && authorizeServingOff "u0" (some "10.0.0.5") { stopFacts with deleting := false } (proof := true) matches .refuse _
+        && authorizeServingOff "u1" (some "10.0.0.5") {} (proof := true) matches .refuse _)]
 
 end FlareOperator.UnitTestsServingGate

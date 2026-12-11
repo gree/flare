@@ -1921,8 +1921,23 @@ node drain, a liveness failure that restarts only the container (the pod is
 then **not** Terminating, so the operator would see nothing) — the `preStop`
 runs first and does, in this order:
 
-1. sends `serving off <pod>` to the operator's port (the port flared registers
-   on; the pod needs no Kubernetes API right) and waits for its `OK`. The
+1. writes its own UID (downward API `FLARE_POD_UID`) to
+   `/tmp/flare-serving-off`, sends `serving off <pod> <uid>` to the operator's
+   port (the port flared registers on; the pod needs no Kubernetes API right)
+   and waits for its `OK`. The port is open to every workload that reaches
+   the Service, so the operator checks the claim against the API and refuses
+   (fail closed, logged `serving off <pod> refused (...)`, nothing changed,
+   reply `SERVER_ERROR`) unless all hold: the pod exists with that UID (a pod
+   re-created under the name is another incarnation: the old one's request is
+   void); the connection's source address is one of the pod's `status.podIPs`
+   (another pod cannot announce for a victim); and the pod is stopping: it is
+   Terminating (`deletionTimestamp`), or, for a stop that restarts only the
+   container, the operator reads `/tmp/flare-serving-off` in that pod (an
+   exec) and it holds the UID: a file only that container can create, gone
+   with the container. The label is then removed with a JSON patch that tests
+   `metadata.uid`, and the announcement is remembered by (name, UID). No
+   shared token: one readable by any pod would let that pod announce for all
+   of them; the per-pod API facts bind each request to its own pod. The
    operator remembers the announcement, takes the pod's serving label off,
    points the partition Service at the current master and answers. For a
    master that is Terminating the reply is held (up to 40 s; the preStop waits

@@ -673,7 +673,18 @@ spec:
                     # servingOffWaitSeconds pass so a client LoadBalancer that
                     # forwards to pod IPs stops sending before this flared
                     # stops accepting.
-                    if timeout 45 bash -c 'exec 4<>/dev/tcp/{{ include "flare-operator.fullname" . }}.{{ $ns }}.svc.cluster.local/{{ .Values.service.port }} && printf "serving off %s\r\n" "$(hostname)" >&4 && read -r r <&4 && case "$r" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
+                    # The announcement carries the pod's own UID (downward API)
+                    # and the operator checks it against the API: the pod
+                    # exists with that UID, the connection comes from its
+                    # address, and it is Terminating, or (a stop that restarts
+                    # only the container) this marker, written here before the
+                    # announcement, holds the UID: a file only this container
+                    # can create (a restarted container starts without it).
+                    # No shared token: any pod that could read one could use
+                    # it for every pod; the API facts bind each request to
+                    # its own pod.
+                    printf '%s' "$FLARE_POD_UID" > /tmp/flare-serving-off
+                    if timeout 45 bash -c 'exec 4<>/dev/tcp/{{ include "flare-operator.fullname" . }}.{{ $ns }}.svc.cluster.local/{{ .Values.service.port }} && printf "serving off %s %s\r\n" "$(hostname)" "$FLARE_POD_UID" >&4 && read -r r <&4 && case "$r" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
                       echo "flare preStop: serving label taken off by the operator; waiting for the client LoadBalancer" > /proc/1/fd/1
                     else
                       echo "flare preStop: the operator did not confirm serving off (readiness fails now; the operator removes the label at its next pass)" > /proc/1/fd/1

@@ -67,20 +67,25 @@ initialize firstNodeAddDroppedRef : IO.Ref Bool ← IO.mkRef false
     registration it reads nothing for within 1 s. -/
 initialize registrationHookRef : IO.Ref (String → IO Unit) ← IO.mkRef (fun _ => pure ())
 
-/-- Run for every `serving off <pod>` line (the preStop of a flared that is
-    about to stop, planned: a liveness kill, a rolling delete). Main sets it
-    to remember the announcement and take the pod's serving label off; the
-    reply `OK` is sent only after it returned, so the preStop that waits for
-    it knows the label is off. -/
-initialize servingOffHookRef : IO.Ref (String → IO Unit) ← IO.mkRef (fun _ => pure ())
+/-- Run for every `serving off <pod> <uid>` line (the preStop of a flared that
+    is about to stop, planned: a liveness kill, a rolling delete) with the pod,
+    the UID it claims and the connection's source address. Main verifies the
+    claim against the API (ServingGate.authorizeServingOff); only a verified
+    stop is remembered and takes the pod's serving label off, and only then
+    is the reply `OK` sent (after the label is off, so the preStop that waits
+    for it knows). It returns false for a claim it refused: nothing was
+    changed, and the reply is an error. -/
+initialize servingOffHookRef : IO.Ref (String → String → Option String → IO Bool) ←
+  IO.mkRef (fun _ _ _ => pure false)
 
-/-- Pods whose flared announced it is stopping (`serving off`) and has not
-    registered since: the serving label is not put back on them
-    (StateMachine/ServingGate `stopping`). Cleared when that pod's flared
-    registers again (the restarted process). In memory: an operator restart
+/-- Pods (name, UID) whose flared announced it is stopping (`serving off`,
+    verified) and has not registered since: the serving label is not put back
+    on them (StateMachine/ServingGate `stopping`). Keyed by UID too: a pod
+    re-created under the name is not the one that announced. Cleared when that
+    pod's flared registers again (the restarted process). In memory: an operator restart
     forgets it, and the pod's readiness (the preStop makes the probe fail)
     covers the gap. -/
-initialize stoppingPodsRef : IO.Ref (List String) ← IO.mkRef []
+initialize stoppingPodsRef : IO.Ref (List (String × String)) ← IO.mkRef []
 
 /-- the longest a registration reply waits for `registrationHookRef` -/
 def hookWaitMs : Nat := 400
@@ -182,11 +187,24 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
     | none =>
       running := false
     | some line =>
-     if let some pod := FlareOperator.ServingGate.parseServingOff line then
-      -- a stopping flared's preStop: label off, then the reply
-      let hook ← servingOffHookRef.get
-      try hook pod catch e => IO.eprintln s!"[flare-operator] serving off {pod}: {e}"
-      sendResponse sock (serializeResponse FlareResponse.OK)
+     if line.trim.startsWith "serving off" then
+      -- a stopping flared's preStop: the claim is verified against the API
+      -- and the connection's source; label off, then the reply. A line that
+      -- is not a well-formed claim, or a claim that does not hold, changes
+      -- nothing.
+      let src ← try
+          pure (some (toString (← sock.getPeerName).ipAddr))
+        catch _ => pure none
+      let ok ← match FlareOperator.ServingGate.parseServingOff line with
+        | some (pod, uid) =>
+          let hook ← servingOffHookRef.get
+          try hook pod uid src catch e =>
+            IO.eprintln s!"[flare-operator] serving off {pod}: {e}"
+            pure false
+        | none =>
+          IO.eprintln s!"[flare-operator] serving off refused: not a well-formed `serving off <pod> <uid>` (from {src.getD "?"})"
+          pure false
+      sendResponse sock (serializeResponse (if ok then FlareResponse.OK else FlareResponse.ServerError "serving off refused"))
      else if (← firstBuildPendingRef.get) then
       sendResponse sock (serializeResponse firstBuildPendingResponse)
      else

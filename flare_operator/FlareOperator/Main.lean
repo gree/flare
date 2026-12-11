@@ -748,7 +748,7 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
       { hasLabel := p.serving, terminating := p.terminating, ready := p.ready,
         mapObserved := !st.nodeMap.isEmpty,
         mapActive := nd.any (·.state == FlareState.Active),
-        stopping := stopping.contains p.name,
+        stopping := stopping.contains (p.name, p.uid),
         owned := led.ownsLabel p.name, uidKnown := !p.uid.isEmpty }
     let obs ← if !removeOnly && added < 4 && ServingGate.needsProbe obs then
         -- a real request, not a TCP connect
@@ -4997,10 +4997,41 @@ def main (args : List String) : IO Unit := do
         -- comes off before the reply, which the preStop waits for. No pod
         -- API right is given to the pod itself: it only talks to the
         -- operator's port, as for registration.
-        servingOffHookRef.set fun pod => do
-          stoppingPodsRef.modify fun l => if l.contains pod then l else pod :: l
+        servingOffHookRef.set fun pod uid src => do
+          -- the claim is checked against the API before anything changes
+          -- (the port is open to every workload that reaches the Service):
+          -- the named pod has that UID, the connection comes from its
+          -- address, and it is stopping (Terminating, or its own stop marker
+          -- holds the UID). Anything else is refused and logged; nothing is
+          -- changed.
+          let facts ← match ← Bridge.podStopFacts pod ns with
+            | .ok f => pure f
+            | .error e =>
+              IO.eprintln s!"[flare-operator] serving off {pod} refused: the pod could not be read ({e})"
+              return false
+          let verdict ← match ServingGate.authorizeServingOff uid src facts with
+            | .needsProof =>
+              let proof ← match ← Bridge.readStopMarker pod ns with
+                | .ok m => pure (m == uid)
+                | .error _ => pure false
+              -- the incarnation is read again: the marker was read from the
+              -- pod now under the name
+              let again ← match ← Bridge.podStopFacts pod ns with
+                | .ok f => pure f
+                | .error _ => pure {}
+              pure (ServingGate.authorizeServingOff uid src again proof)
+            | v => pure v
+          match verdict with
+          | .refuse why =>
+            IO.eprintln s!"[flare-operator] serving off {pod} refused ({why}; from {src.getD "?"}); nothing changed"
+            return false
+          | .needsProof =>
+            IO.eprintln s!"[flare-operator] serving off {pod} refused (the pod is not stopping: not Terminating, no stop marker; from {src.getD "?"}); nothing changed"
+            return false
+          | .allow => pure ()
+          stoppingPodsRef.modify fun l => if l.contains (pod, uid) then l else (pod, uid) :: l
           if (← nodeReplacementEnabled) then
-            match ← Bridge.clearServingLabel pod ns with
+            match ← Bridge.setServingLabel pod ns uid false with
             | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared announced it is stopping)"
             | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at its stop announcement ({e}); the next pass removes it"
           -- the preStop makes readiness fail only after this reply. A master
@@ -5028,12 +5059,13 @@ def main (args : List String) : IO Unit := do
                 IO.sleep 250
               IO.eprintln s!"[flare-operator] serving off {pod}: its ordered handover {if isMasterOf (← stateRef.get) then "did not finish" else "finished"} after {(← IO.monoMsNow) - t0} ms; the partition Service is pointed at the current master before the reply"
           ensureServiceRouting (← stateRef.get) crName ns
+          return true
         registrationHookRef.set fun serverName => do
           -- a flared that registers is starting: its pod leaves the clients'
           -- Service at once (before flared listens), not at the next pass
           let pod := extractPodName serverName
           -- the restarted flared is a new process: an earlier stop announcement ends
-          stoppingPodsRef.modify (·.filter (· != pod))
+          stoppingPodsRef.modify (·.filter (·.1 != pod))
           if !(← nodeReplacementEnabled) then return
           match ← Bridge.clearServingLabel pod ns with
           | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared is registering)"

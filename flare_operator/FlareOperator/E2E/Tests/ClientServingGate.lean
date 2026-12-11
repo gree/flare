@@ -214,6 +214,80 @@ def crashAct (c : Ctx) (p : Placement) : IO (Except String String) := do
   let (labelledNotReady, samples) ← watchSlowOpen c pod
   return .ok s!"flared crashed in {pod} (SIGABRT); slow open {openDelayMs} ms; {labelledNotReady} of {samples} samples labelled while not Ready"
 
+/-- Send `serving off <target> <uid>` to the operator's port from inside the
+    pod `sender` (its source address is that pod's). Returns the operator's
+    reply line (`OK` when it acted, an error line when it refused). -/
+def announceFrom (c : Ctx) (sender target uid : String) : IO (Except String String) := do
+  let ns := c.cfg.«namespace»
+  let svc := s!"{c.cfg.operatorName}.{ns}.svc.cluster.local"
+  match ← kubectl ["exec", "-n", ns, sender, "-c", "flared", "--", "bash", "-c",
+      s!"exec 4<>/dev/tcp/{svc}/{c.cfg.operatorPort} && printf 'serving off {target} {uid}\\r\\n' >&4 && timeout 50 head -n1 <&4"] with
+  | .ok o => return .ok o.trim
+  | .error e => return .error e.trim
+
+/-- the operator refused this stop announcement and changed nothing: the reply
+    is not OK, the victim keeps its serving label and the operator logged the
+    refusal with `reason` -/
+def refusedKeepsLabel (c : Ctx) (reply : Except String String) (victim reason : String) : IO (Except String String) := do
+  let ns := c.cfg.«namespace»
+  match reply with
+  | .error e => return .error (notSetUp s!"the announcement could not be sent: {e.take 200}")
+  | .ok r =>
+    if r.startsWith "OK" then return .error s!"the operator ACCEPTED an announcement it must refuse (reply '{r}')"
+    let sv ← servingPods c
+    if !sv.contains victim then return .error s!"{victim} lost its serving label after a refused announcement"
+    let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
+    if !(containsSubstr opLog s!"serving off {victim} refused") || !(containsSubstr opLog reason) then
+      return .error s!"the operator did not log the refusal of the announcement for {victim} ({reason})"
+    return .ok s!"refused (reply '{r}'), {victim} keeps its label"
+
+/-- (a) a spoofed request: another pod (the master) announces the stop of the
+    replica with the replica's real name AND UID. The source address is not the
+    replica's: refused; the replica keeps its label and its traffic. -/
+def spoofAct (c : Ctx) (p : Placement) : IO (Except String String) := do
+  let victim := p.replica
+  let reply ← announceFrom c p.master.name victim.name victim.uid
+  let r ← refusedKeepsLabel c reply victim.name "is not an address of the pod"
+  if let .ok _ := r then discard <| observe c 15 (pure false)
+  match r with
+  | .ok d =>
+    if !(← servingPods c).contains victim.name then return .error s!"{victim.name} lost its serving label within 15 s of the refused announcement"
+    return .ok s!"spoofed announcement from {p.master.name}: {d}"
+  | .error e => return .error e
+
+/-- (b) a request for a pod that is not stopping: the replica itself (right
+    name, right UID, its own address) sends it while it is Ready and not
+    Terminating and has no stop marker: refused, label and traffic kept. -/
+def notStoppingAct (c : Ctx) (p : Placement) : IO (Except String String) := do
+  let victim := p.replica
+  let reply ← announceFrom c victim.name victim.name victim.uid
+  let r ← refusedKeepsLabel c reply victim.name "the pod is not stopping"
+  if let .ok _ := r then discard <| observe c 15 (pure false)
+  match r with
+  | .ok d =>
+    if !(← servingPods c).contains victim.name then return .error s!"{victim.name} lost its serving label within 15 s of the refused announcement"
+    return .ok s!"announcement for a pod that is not stopping: {d}"
+  | .error e => return .error e
+
+/-- (c) the same-name re-creation race: the replica is deleted and re-created
+    under the same name (a new UID); the OLD incarnation's announcement then
+    arrives (sent from the new pod: its name and address are right, only the
+    UID is the old one's). It must not take the new incarnation's label. -/
+def raceAct (c : Ctx) (p : Placement) : IO (Except String String) := do
+  let victim := p.replica
+  match ← deleteAct (·.replica) c p with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  let recreated ← waitForCondition s!"{victim.name} re-created (a new UID), Ready and serving" 600 do
+    let ps := (← c.pods).getD []
+    let sv ← servingPods c
+    return ps.any fun q => q.name == victim.name && q.uid != victim.uid && q.ready && !q.deleting && sv.contains q.name
+  if !recreated then return .error (notSetUp s!"{victim.name} was not re-created and serving again")
+  let reply ← announceFrom c victim.name victim.name victim.uid
+  match ← refusedKeepsLabel c reply victim.name s!"uid {victim.uid} is not the pod's" with
+  | .error e => return .error e
+  | .ok d => return .ok s!"the old incarnation's announcement (uid {victim.uid}) after the re-creation: {d}"
+
 /-- The wall-clock spans (µs since the epoch) of the master-absent windows in
     the operator's log (read with timestamps); a window that never closed
     lasts to the end of time. -/
@@ -332,7 +406,13 @@ def suiteFor (tmpfs : Bool) : TestSuite :=
        { name := "G4: flared stopped by the kubelet inside its pod (preStop, then SIGTERM; a 45 s storage open follows): planned, 0 errors, the pod carries no serving label and no request waits on it",
          run := gateTest (t "g4-planned-restart") "flared stopped by the kubelet in the replica's pod (liveness failure), storage open delayed 45 s" false plannedRestartAct },
        { name := "G5: flared crashes (SIGABRT, nothing announced) with a 45 s storage open after: connections fail fast and never hang (errors allowed, none over 2 s)",
-         run := gateTest (t "g5-crash") "flared crashed in the replica's pod, storage open delayed 45 s" false crashAct (errorsAllowed := true) }] }
+         run := gateTest (t "g5-crash") "flared crashed in the replica's pod, storage open delayed 45 s" false crashAct (errorsAllowed := true) },
+       { name := "G6: a stop announcement for another pod (its real name and UID, sent from a different pod) is refused: the victim keeps its label and its traffic",
+         run := gateTest (t "g6-spoof") "spoofed serving off for the replica, sent from the master's pod" false spoofAct },
+       { name := "G7: a stop announcement for a pod that is not stopping is refused: label and traffic kept",
+         run := gateTest (t "g7-not-stopping") "serving off for a Ready, not Terminating replica" false notStoppingAct },
+       { name := "G8: the old incarnation's announcement after a same-name re-creation does not take the new incarnation's label",
+         run := gateTest (t "g8-recreated") "replica deleted and re-created, then the old UID's serving off" false raceAct }] }
 
 def suites : List TestSuite := [suiteFor false, suiteFor true]
 

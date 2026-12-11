@@ -336,8 +336,9 @@ int cluster::startup_node(const vector<index_server>& index_servers, uint32_t pr
 		// flared listens only after its registration, so the liveness probe
 		// cannot reach its port while it waits here: this marker tells the
 		// probe that the process is alive and waiting (the chart's liveness
-		// accepts it while it is fresh). It exists only during that wait,
-		// never afterwards, and is removed on a shutdown request too.
+		// accepts it while it is fresh). It exists during that wait and is
+		// removed after it (also on a shutdown request); flared writes it again
+		// while it opens its storage, before it listens (flared.cc).
 		first_index_wait_result r = run_first_index_wait(
 				boost::bind(&cluster::_first_index_attempt, this, boost::ref(c), boost::ref(v)),
 				boost::bind(&cluster::_sleep_ms, _1, this->_first_index_stop),

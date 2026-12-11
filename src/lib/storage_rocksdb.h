@@ -497,6 +497,9 @@ protected:
 	int _clear_quarantine_marker(const char* why);
 	// exact count of live (non-reserved) keys -> curr_items; logs `why`
 	void _seed_curr_items_by_scan(const char* why);
+	bool _count_live_keys(uint64_t& out);
+	// threads of the exact open-time count (the key space is cut into ranges)
+	int _open_scan_threads = 8;
 	bool _count_record_on_close = true;
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);
@@ -824,6 +827,7 @@ public:
 	// Blob garbage collection (ini rocksdb-blob-gc, default on); takes
 	// effect at the next open
 	// test only: close() leaves no count record (the state a crash leaves)
+	void set_open_scan_threads_for_test(int n) { this->_open_scan_threads = n < 1 ? 1 : n; }
 	void set_count_record_on_close_for_test(bool on) { this->_count_record_on_close = on; }
 	void set_blob_gc(bool on) { this->_blob_gc = on; this->_options.enable_blob_garbage_collection = on; }
 	bool get_blob_gc() const { return this->_blob_gc; }

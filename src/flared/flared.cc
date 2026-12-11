@@ -252,6 +252,9 @@ public:
 		pthread_cond_init(&this->_cond, NULL);
 		cluster::write_first_index_marker(this->_path.c_str(), time(NULL));
 		this->_started = (pthread_create(&this->_thread, NULL, &startup_marker_beat::_run, this) == 0);
+		if (!this->_started) {
+			unlink(this->_path.c_str());
+		}
 	}
 	~startup_marker_beat() { this->stop(); }
 	void stop() {
@@ -498,7 +501,22 @@ int flared::startup(int argc, char **argv) {
 	// it is fresh says "alive, still starting". It is refreshed by a beat
 	// thread for at most startup_marker_max_sec, so an open that never returns
 	// is still restarted by liveness in the end.
+#ifdef ENABLE_K8S_OPERATOR
 	startup_marker_beat beat(cluster::first_index_wait_marker);
+#endif
+	// TEST SEAM (E2E only): while the file named by FLARE_TEST_STORAGE_OPEN_HOLD_FILE
+	// exists the storage open waits (SIGTERM ends it), the slow open of a large
+	// copy made deterministic: liveness must not kill the pod, nothing listens.
+	{
+		const char* hold = getenv("FLARE_TEST_STORAGE_OPEN_HOLD_FILE");
+		struct stat hsb;
+		if (hold != NULL && hold[0] != '\0' && stat(hold, &hsb) == 0) {
+			log_warning("storage open held by FLARE_TEST_STORAGE_OPEN_HOLD_FILE (test seam)", 0);
+			while (stat(hold, &hsb) == 0 && !this->is_shutdown_requested()) {
+				usleep(100000);
+			}
+		}
+	}
 	if (this->_storage->open() < 0) {
 		return -1;
 	}
@@ -521,7 +539,9 @@ int flared::startup(int argc, char **argv) {
 		return -1;
 	}
 #endif
+#ifdef ENABLE_K8S_OPERATOR
 	beat.stop();
+#endif
 
 	// creating alarm thread in advance
 	shared_thread th_alarm = this->_other_thread_pool->get(thread_pool::thread_type_alarm);

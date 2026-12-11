@@ -401,6 +401,99 @@ void test_count_record_is_not_trusted_for_another_copy_or_an_empty_copy() {
 	drop_rocksdb(s, dir);
 }
 
+// The parallel exact count (key ranges on one snapshot) must give the same
+// number as one sequential pass, for any number of threads and for a copy with
+// many SST files (the cut points come from the file boundaries) and a WAL tail.
+void test_open_scan_parallel_equals_sequential_and_the_truth() {
+	const char dir[] = "tmp_rocksdb_scan_parallel";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	const string v(2048, 'z');
+	for (int round = 0; round < 6; round++) {
+		for (int i = 0; i < 700; i++) {
+			std::ostringstream k; k << "k" << (i * 7 + round * 13) % 2500;	// overlapping keys across files
+			cut_assert_equal_int(0, storage_set_string(s, k.str(), v));
+		}
+		cut_assert_equal_int(0, s->flush_for_test());		// a new SST (and blob file) per round
+	}
+	for (int i = 0; i < 2500; i += 3) {
+		std::ostringstream k; k << "k" << i;
+		storage_remove_key(s, k.str());
+	}
+	const int live = static_cast<int>(s->count());
+	s->set_count_record_on_close_for_test(false);		// a crash: every open scans
+	drop_rocksdb_noremove(s);
+	const int threads[] = {1, 2, 3, 8, 64};
+	for (size_t t = 0; t < sizeof(threads) / sizeof(threads[0]); t++) {
+		s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+		s->set_open_scan_threads_for_test(threads[t]);
+		s->set_count_record_on_close_for_test(false);
+		cut_assert_equal_int(0, s->open());
+		cut_assert_equal_int(live, static_cast<int>(s->count()));
+		drop_rocksdb_noremove(s);
+	}
+	cut_assert_operator(live, >, 1000);
+	cut_remove_path(dir, NULL);
+}
+
+// REFUTED (S3, spec 2026-12-11): "live keys = metadata rows - tombstones" is NOT
+// an invariant, so the replication-metadata family cannot be the exact count.
+// A client write (set/remove on the master) writes the data family only; a
+// replicated write leaves a row that a later local remove does not clear.
+void test_metadata_rows_minus_tombstones_is_not_the_live_count() {
+	const char dir[] = "tmp_rocksdb_meta_not_count";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	const string e0 = s->get_source_epoch();
+	const string inc = s->get_incarnation();
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));		// client writes: no metadata row
+	cut_assert_equal_int(0, storage_set_string(s, "c", "3"));
+	storage::entry fwd;
+	fwd.key = "b";
+	fwd.flag = 0; fwd.expire = 0; fwd.version = 0;
+	fwd.size = 1;
+	fwd.data = shared_byte(new uint8_t[1]);
+	fwd.data.get()[0] = 'x';
+	cut_assert_equal_int(storage_rocksdb::apply_applied, s->apply_forwarded_change(e0, inc, 900000, fwd, false));	// one row, one key
+	cut_assert_equal_int(0, storage_remove_key(s, "b"));		// the key is gone, its row stays
+	storage::entry gone;
+	gone.key = "never-there";
+	cut_assert_equal_int(storage_rocksdb::apply_applied, s->apply_forwarded_change(e0, inc, 900001, gone, true));	// a row (tombstone), no key
+	const int live = static_cast<int>(s->count());		// a, c
+	cut_assert_equal_int(2, live);
+	uint64_t tomb = 0;
+	string why;
+	cut_assert_equal_int(0, s->count_repl_tombstones(tomb, why));
+	cut_assert_equal_int(1, static_cast<int>(tomb));
+	drop_rocksdb_noremove(s);
+
+	const string rdir = string(dir) + "/flare.rocksdb";
+	rocksdb::DB* db = NULL;
+	rocksdb::Options opt;
+	vector<string> names;
+	rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(opt), rdir, &names);
+	vector<rocksdb::ColumnFamilyDescriptor> d;
+	for (size_t i = 0; i < names.size(); i++) {
+		d.push_back(rocksdb::ColumnFamilyDescriptor(names[i], rocksdb::ColumnFamilyOptions(opt)));
+	}
+	vector<rocksdb::ColumnFamilyHandle*> h;
+	cut_assert_true(rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(opt), rdir, d, &h, &db).ok());
+	int meta_rows = -1;
+	for (size_t i = 0; i < names.size(); i++) {
+		if (names[i] == "flare_repl_meta") {
+			meta_rows = 0;
+			rocksdb::Iterator* it = db->NewIterator(rocksdb::ReadOptions(), h[i]);
+			for (it->SeekToFirst(); it->Valid(); it->Next()) meta_rows++;
+			delete it;
+		}
+	}
+	for (size_t i = 0; i < h.size(); i++) db->DestroyColumnFamilyHandle(h[i]);
+	delete db;
+	cut_assert_equal_int(2, meta_rows);		// "b" (removed locally) and the tombstone
+	cut_assert_operator(meta_rows - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
+	cut_remove_path(dir, NULL);
+}
+
 void test_wal_get_updates_since_empty() {
 	storage_rocksdb* m = make_rocksdb(wal_master_dir);
 

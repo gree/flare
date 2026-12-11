@@ -182,9 +182,10 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("window proto: recovery — fenced and not sealed (or discarded): roll back",
               recover true true true .opened == .rollBack && recover true true true .none == .rollBack
                 && recover true true false .opened == .rollBack && recover true true true .discarded == .rollBack)]
-  r := r ++ [("window proto: recovery — a sealed successor goes on (even with the old master gone), rolls back only when the old master is alive and the deadline is over",
+  r := r ++ [("window proto: recovery — a sealed successor always goes on (old master gone or alive, deadline left or not): never rolled back to a master that is being deleted (S-F1c / S-F3: 4 acknowledged writes lost)",
               recover true true true .sealedRec == .goOn && recover false true true .sealedRec == .goOn
-                && recover false true false .sealedRec == .goOn && recover true true false .sealedRec == .rollBack)]
+                && recover false true false .sealedRec == .goOn && recover true true false .sealedRec == .goOn
+                && recoverFor true true true false .sealedRec == .goOn && recoverFor true true false false .sealedRec == .goOn)]
   r := r ++ [("window proto: recovery — the old master unreadable before the seal halts (R3: the handover does not promote; the failover decides); an unanswering successor halts without V1'",
               (match recover false true true .opened with | .halt _ => true | _ => false)
                 && (match recover false false true .none with | .halt _ => true | _ => false)

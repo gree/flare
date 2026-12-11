@@ -540,7 +540,13 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
     else (e, .sendTargeted)
   | .rollingBack =>
     match e.vBack with
-    | none => (e, .send)
+    | none =>
+      -- V1' makes the old master the master again: not for a pod that was
+      -- replaced under the same name (another process, possibly empty, that
+      -- would accept writes the failover then loses)
+      if !o.oldSameProcess then
+        ({ toPhase e .aborted o.nowMs "the old master pod was replaced or went away before the rollback map: no rollback (the failover rules apply)" with noRollback := true }, .finish)
+      else (e, .send)
     | some vb => if allApplied o.entryVersions vb then (toPhase e .aborted o.nowMs "rolled back to the old master", .finish) else (e, .none)
   | .aborted =>
     -- a rollback map was due (V1 was sent, the old master still the same

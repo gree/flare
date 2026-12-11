@@ -545,16 +545,22 @@ inductive Recovery where
 
 /-- `oldReadable` = the old master answered; `oldAtV1` = its map version ≥ V1;
     `deadlineLeft` = the handover's own deadline has not passed. -/
-def recover (oldReadable oldAtV1 deadlineLeft : Bool) (succ : Part) : Recovery :=
+def recover (oldReadable oldAtV1 _deadlineLeft : Bool) (succ : Part) : Recovery :=
   match succ with
   | .committed => .forward
   | .unreadable => .halt "the successor does not answer: no V1' while it may still hold a sealed record or a V2"
   | .discarded => if oldAtV1 then .rollBack else .abortBeforeFence
   | .sealedRec =>
-    -- sealed at L: the successor holds every ACK'd write; going on is safe
-    -- even when the old master is gone. With the old master alive and the
-    -- deadline over, the record would expire anyway: roll back.
-    if !oldReadable || deadlineLeft then .goOn else .rollBack
+    -- sealed at L: the successor holds every ACK'd write and the old master is
+    -- fenced; going on is safe whether the old master is gone or alive. Never
+    -- rolled back here: V1' would let a master that is being deleted (its
+    -- preStop still running) accept writes again, and its unreplicated tail
+    -- is lost when it exits (S-F1c / S-F3: 4 acknowledged writes missing). The
+    -- demote's own deadline (`deadlineLeft`) is not the record's: the sealed
+    -- record carries its own commit deadline, which flared enforces (an
+    -- expired record cannot be armed or committed, and the entry's own
+    -- rollback path then applies).
+    .goOn
   | .opened | .none =>
     if !oldReadable then .halt "the old master cannot be read before the seal (not promoted by the handover; the failover rules decide)"
     else if oldAtV1 then .rollBack

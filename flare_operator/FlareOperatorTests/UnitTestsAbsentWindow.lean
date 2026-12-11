@@ -100,7 +100,7 @@ def results : List (String × Bool) := Id.run do
               (violation w bound false true false (some 20000)).any (·.startsWith "a window reaches W")
                 && (violation (scan (lines [opens 0 100, rb 0 11300])) bound false true false (some 20000)).isNone)]
   -- the ledger: the open/close state of the rollback window survives an interruption
-  let eRb : Entry := { partition := 0, oldMaster := "m", successor := "s", phase := .rollingBack, v1 := some 43, vBack := some 44 }
+  let eRb : Entry := { partition := 0, oldMaster := "m", oldUid := "um", successor := "s", phase := .rollingBack, v1 := some 43, vBack := some 44 }
   let resume := fun (e : Entry) => (Entry.fromJson? e.toJson).getD default
   r := r ++ [("rollback window: V1' published (vBack set, not closed) is open, and still open after the ledger is saved and read by another pass",
               rbCloseDue eRb && rbCloseDue (resume eRb) && !eRb.rbWindowClosed)]
@@ -127,11 +127,11 @@ def results : List (String × Bool) := Id.run do
   let tLate := 1000 + cfgR.retryDelayMs + 3000
   let eRs := resume eAb
   r := r ++ [("rollback window: an aborted attempt whose rollback window is still open is not retried, even when the retry delay has passed (the retry would replace the entry and lose the close)",
-              retryable cfgR eRs && !retryDue cfgR (some eRs) "m" "" tLate && (retryDecision cfgR (some eRs) "m" "" tLate 0 (some "s")).isNone)]
+              retryable cfgR eRs && !retryDue cfgR (some eRs) "m" "um" tLate && (retryDecision cfgR (some eRs) "m" "um" tLate 0 (some "s")).isNone)]
   let eCl := markRbClosed eRs
-  let eRetry := retryDecision cfgR (some (resume eCl)) "m" "" tLate 0 (some "s")
+  let eRetry := retryDecision cfgR (some (resume eCl)) "m" "um" tLate 0 (some "s")
   r := r ++ [("rollback window: after the resuming pass closed it (one close), the retry starts: attempt 2 replaces the entry, whose window is not open",
-              retryDue cfgR (some (resume eCl)) "m" "" tLate
+              retryDue cfgR (some (resume eCl)) "m" "um" tLate
                 && (eRetry.map (·.attempt)) == some 2 && eRetry.all (fun x => !rbCloseDue x)
                 && !retryDue cfgR (some (resume { eAb with rbWindowClosed := true })) "m" "" 0)]
   return r

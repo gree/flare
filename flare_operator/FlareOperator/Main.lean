@@ -496,7 +496,7 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       let okMaster := (st.lookupNode m1.key).any (fun n => n.role == FlareRole.Master && n.state == FlareState.Active)
       let succOk := (st.lookupNode m1.successor).any (fun n => n.role == FlareRole.Slave && n.state == FlareState.Active
                         && n.partition == m1.partition)
-      if handoverLoaded && free && okMaster && succOk then
+      if handoverLoaded && free && okMaster && succOk && !m1.podUid.isEmpty then
         let now ← IO.monoMsNow
         let entry : Handover.Entry :=
           { partition := m1.partition.toNat, oldMaster := m1.key, successor := m1.successor,

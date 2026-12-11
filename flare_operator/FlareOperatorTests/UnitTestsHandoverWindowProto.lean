@@ -278,6 +278,34 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("rollback guard: the window's refused promotion (aborted, V2 not sent) — terminating: re-handover, live: V1' as before",
               Handover.rollbackDue refused && guardOf refused true true == .reHandover && guardOf refused true false == .send
                 && guardOf refused false false == .hold)]
+  -- ── an unknown old UID (legacy ledger entry without oldUid) is never the same incarnation
+  let legacyJson := "{\"partition\":2,\"oldMaster\":\"o:1\",\"successor\":\"s:1\",\"phase\":\"rollingBack\",\"gen\":5,\"v1\":7}"
+  let legacyE : Handover.Entry := match (Lean.Json.parse legacyJson).toOption >>= Handover.Entry.fromJson? with
+    | some e => e
+    | none => { base with oldUid := "parse-failed" }
+  let pods1 : List (String × String) := [("o:1", "replacement-uid")]
+  let known : Handover.Entry := { legacyE with oldUid := "uo" }
+  let listedOf := fun (x : Handover.Entry) (ps : List (String × String)) => x.oldPodListed ps
+  r := r ++ [("old identity: an entry without oldUid parses with an empty oldUid and the same-name pod (any UID, also an empty one) is NOT its old master",
+              legacyE.oldUid.isEmpty && !legacyE.isOldPod "o:1" "replacement-uid" && !legacyE.isOldPod "o:1" ""
+                && !legacyE.isOldPod "o:1" "uo")]
+  r := r ++ [("old identity: a known oldUid matches only the same name AND UID",
+              known.isOldPod "o:1" "uo" && !known.isOldPod "o:1" "replacement-uid" && !known.isOldPod "x:1" "uo"
+                && !known.isOldPod "o:1" "")]
+  r := r ++ [("old identity (takeover classification / normal path oldSame): the pod list of a same-name replacement is not the old master for an entry without oldUid; for a known oldUid only the original",
+              !listedOf legacyE pods1 && !listedOf legacyE [] && !listedOf known pods1
+                && listedOf known [("o:1", "uo")] && listedOf known [("x:1", "z"), ("o:1", "uo")]
+                && WindowProto.recoverFor (listedOf legacyE pods1) true true true WindowProto.Part.opened false == .oldGone)]
+  r := r ++ [("old identity (rollback guard listed check): an entry without oldUid with a same-name, non-terminating pod gets NO V1' (hold); with the known UID the guard decides as before",
+              Handover.rollbackDue legacyE
+                && guardOf legacyE (listedOf legacyE pods1) false == .hold
+                && guardOf { legacyE with phase := .aborted } (listedOf legacyE pods1) false == .hold
+                && guardOf { known with phase := .rollingBack } (listedOf known [("o:1", "uo")]) false == .send
+                && guardOf { known with phase := .rollingBack } (listedOf known pods1) false == .hold)]
+  r := r ++ [("old identity: a requested entry without oldUid is dropped as 'old master gone' (nothing was sent), never kept as the same process; the retry of an aborted entry without oldUid is not due for any pod",
+              Handover.requestedOldGone { legacyE with phase := .requested } (listedOf legacyE pods1)
+                && !Handover.retryDue ({} : Handover.Config) (some { legacyE with phase := .aborted }) "o:1" "replacement-uid" 1000000
+                && !Handover.retryDue ({} : Handover.Config) (some { legacyE with phase := .aborted }) "o:1" "" 1000000)]
   r := r ++ [("rollback guard: the legacy ordered handover's rollingBack and aborted — terminating: no V1' (a new ordered handover), live: V1'",
               Handover.rollbackDue legacyRb && Handover.rollbackDue legacyAb
                 && guardOf legacyRb true true == .reHandover && guardOf legacyAb true true == .reHandover

@@ -1082,8 +1082,7 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     -- the old master's pod is the one the window opened on, or it was replaced /
     -- is gone (a replaced pod is another process with its own, possibly empty,
     -- copy: never rolled back to)
-    let oldSame := e.oldUid.isEmpty
-      || pods.any (fun p => p.toNodeKey == e.oldMaster && p.uid == e.oldUid)
+    let oldSame := pods.any (fun p => e.isOldPod p.toNodeKey p.uid)
     -- the old master's pod has a deletionTimestamp: its preStop answers for at
     -- most drainSeconds and the pod then exits (a rollback to it loses what it
     -- acknowledges meanwhile and has not replicated)
@@ -1377,8 +1376,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- the old master's pod is still the one the handover started with: a
       -- pod replaced under the same name is another process (its counters and
       -- its copy are not the old master's)
-      let oldSameProcess := e.oldUid.isEmpty
-        || pods.any (fun p => p.toNodeKey == e.oldMaster && p.uid == e.oldUid)
+      let oldSameProcess := pods.any (fun p => e.isOldPod p.toNodeKey p.uid)
       -- an aborted handover stays as a marker until its old master's pod is
       -- gone (the one-map drain takes over; no second handover is started for it)
       if e.phase == .aborted && !oldSameProcess then
@@ -1964,7 +1962,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if act == .send && Handover.rollbackDue e1 then
         let fresh ← Bridge.listFlaredPodsE crName ns
         let (listed, term, freshPods) := match fresh with
-          | .ok ps => (ps.any (fun p => p.toNodeKey == e1.oldMaster && (e1.oldUid.isEmpty || p.uid == e1.oldUid)),
+          | .ok ps => (ps.any (fun p => e1.isOldPod p.toNodeKey p.uid),
                        ps.any (fun p => p.toNodeKey == e1.oldMaster && p.terminating), ps)
           | .error _ => (false, false, pods)
         match Handover.rollbackGuard e1 listed term with
@@ -2130,7 +2128,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           continue
         -- a planned handover (the pod not Terminating) that gave up: the old
         -- master keeps serving; its delete stays refused (no marker kept)
-        let oldTerminating := pods.any fun p => p.toNodeKey == e2.oldMaster && p.uid == e2.oldUid && p.terminating
+        let oldTerminating := pods.any fun p => e2.isOldPod p.toNodeKey p.uid && p.terminating
         if e2.phase == .aborted && !oldTerminating && !Handover.retryable cfg e2 then
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the planned handover of {e2.oldMaster} gave up ({e2.reason}); it stays the master and is not deleted"
           continue

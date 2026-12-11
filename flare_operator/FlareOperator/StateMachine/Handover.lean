@@ -749,6 +749,20 @@ def noSuccessorAttempt (e : Entry) (now : Nat) : Entry :=
            drainProven := false, successorBinding := "", startedMs := now, phaseMs := now,
            reason := s!"attempt {e.attempt + 1}: no replica the handover accepts (eligible, complete binding) when the retry was due" }
 
+/-- The pod `(key, uid)` is KNOWN to be the incarnation the handover opened on:
+    the entry's `oldUid` is recorded (non-empty), and name and UID both match.
+    An entry without an old UID (a legacy / damaged ledger: `Entry.fromJson?`
+    defaults it to "") can never tell a replacement (same name, new UID, not
+    terminating) from the original: it is NOT the same incarnation — fail
+    closed, no rollback map V1' and no "still the old master" decision by name
+    alone. -/
+def Entry.isOldPod (e : Entry) (key uid : String) : Bool :=
+  !e.oldUid.isEmpty && !uid.isEmpty && e.oldMaster == key && e.oldUid == uid
+
+/-- Some pod of `pods` (key, uid) is the old master's known incarnation. -/
+def Entry.oldPodListed (e : Entry) (pods : List (String × String)) : Bool :=
+  pods.any fun (k, u) => e.isOldPod k u
+
 /-- The retry of the aborted entry `prev` of partition's old master pod
     (`k`, `uid`) is due: it is retryable, is for this same pod, and the retry
     delay has passed, and the rollback window of the aborted attempt is closed
@@ -759,7 +773,7 @@ def noSuccessorAttempt (e : Entry) (now : Nat) : Entry :=
     before the resuming pass could close the interrupted rollback's window). -/
 def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) : Bool :=
   match prev with
-  | some e => retryable cfg e && !rbCloseDue e && e.oldMaster == k && e.oldUid == uid
+  | some e => retryable cfg e && !rbCloseDue e && e.isOldPod k uid
                 && now >= e.phaseMs + cfg.retryDelayMs
   | none => false
 

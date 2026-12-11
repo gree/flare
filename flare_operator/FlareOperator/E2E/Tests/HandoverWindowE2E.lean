@@ -52,6 +52,9 @@
          (`Handover.rollbackGuard`), the partition is handed over again under
          the current generation and gets a master; the S1 bound, 0
          acknowledged writes missing.
+       - S-F7 `handover-window-sf7-legacy-old-uid`: the old master is replaced
+         by a same-name pod while the ledger entry has no `oldUid` (legacy
+         format): an unknown old UID is never the same incarnation, no V1'.
   3. SEAL (a)–(d) (P1-2): `handover-window-seal` — flared's `seal` on a quiet
      three-copy cluster, spoken directly: (a) while a seal waits for the
      cursor no other operation is blocked and the follower keeps advancing;
@@ -404,6 +407,94 @@ def ownRollbackSuite (slug title failName : String) : TestSuite :=
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
     tests := [{ name := title, run := ownRollbackTest c failName }] }
 
+/-- The ledger's `status.handovers` JSON with the `oldUid` of every entry removed
+    (a ledger written before the field existed). -/
+private def stripOldUids (raw : String) : Except String String := do
+  let j ← Lean.Json.parse raw
+  let es ← j.getObjVal? "entries"
+  let arr ← es.getArr?
+  let arr' := arr.map fun e => match e with
+    | .obj kvs => Lean.Json.mkObj (kvs.fold (fun acc k v => if k == "oldUid" then acc else acc ++ [(k, v)]) [])
+    | o => o
+  return (Lean.Json.mkObj [("entries", Lean.Json.arr arr')]).compress
+
+/-- S-F7: the old master is REPLACED by a same-name pod (the delete, then the
+    StatefulSet creates it again: a new UID, not terminating) while a window
+    handover is pending, and the ledger entry is in the legacy format without
+    `oldUid` (seeded here while the leader is stopped at the seam). The next
+    leader must not take an unknown old UID for the same incarnation: no
+    rollback map V1' to the new pod (`Handover.Entry.isOldPod`), the
+    partition gets a master, the S1 bound, 0 acknowledged writes missing. -/
+def legacyOldUidTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  let seam := "before-seal"
+  let oldName ← match ← c.placement with
+    | .ok p => pure (p.master.name, p.master.uid)
+    | .error e => return .fail e
+  if !(← setPause c seam true) then return .fail "could not arm the test seam in the operator"
+  let ns := c.cfg.«namespace»
+  let injector ← IO.asTask (prio := .dedicated) do
+    let ok ← waitForCondition s!"the operator reached the seam {seam}" 600 (reached c seam)
+    if !ok then
+      discard <| setPause c seam false
+      return (some "the seam was not reached")
+    -- the ledger entry as an older operator wrote it: no oldUid
+    let raw ← match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", ns, "-o", "jsonpath={.status.handovers}"] with
+      | .ok o => pure o
+      | .error _ => pure ""
+    let stripped ← match stripOldUids raw with
+      | .ok o => pure o
+      | .error e => discard <| setPause c seam false; return (some s!"the ledger does not parse: {e}")
+    if !containsSubstr raw "oldUid" then
+      discard <| setPause c seam false
+      return (some "the ledger entry the window opened has no oldUid to remove")
+    let patch := s!"\{\"status\":\{\"handovers\":{stripped}}}"
+    if (← kubectl ["patch", "flarecluster", c.cfg.name, "-n", ns, "--subresource=status", "--type=merge", "-p", patch]).toOption.isNone then
+      discard <| setPause c seam false
+      return (some "could not write the legacy ledger entry")
+    c.event s!"ledger entry without oldUid written; the leader is stopped at {seam} and the old master {oldName.1} is replaced; a new leader takes over"
+    -- the leader process goes (a new one reads the legacy entry), while the
+    -- deleted master's pod is created again under the same name
+    discard <| kubectl ["delete", "pod", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "--wait=false"]
+    return none
+  let bound : ErrorBound := { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
+  let r ← switchTest c .deleteMaster (errorBound := some bound) (absentChecked := false)
+  match ← IO.wait injector with
+  | .ok (some why) => return .fail s!"the legacy-ledger case was not exercised: {why}"
+  | .ok none => pure ()
+  | .error e => return .fail s!"the injector failed: {e}"
+  match r with
+  | .pass =>
+    let log ← operatorLog c t0
+    let lines := log.splitOn "\n"
+    let rb := lines.filter fun l => containsSubstr l "HANDOVER" && (containsSubstr l "rollingBack map committed" || containsSubstr l "aborted map committed")
+    let halted := lines.filter fun l => containsSubstr l "HALTED"
+    let unknownSame := lines.filter fun l => containsSubstr l "same pod=true"
+    let replaced := ((← c.pods).getD []).any fun p => p.name == oldName.1 && p.uid != oldName.2 && !p.deleting
+    c.art "legacy-old-uid.txt" s!"old master {oldName.1} uid {oldName.2} replaced {replaced}; rollback maps committed {rb.length}; same-pod=true lines {unknownSame.length}; halted {halted.length}"
+    if !replaced then return .fail s!"the old master {oldName.1} was not replaced by a same-name pod with a new UID: the case was not exercised"
+    if !rb.isEmpty then return .fail s!"a rollback map V1' was committed although the old master's incarnation is unknown / replaced: {rb.take 2}"
+    if !unknownSame.isEmpty then return .fail s!"an entry without oldUid was taken for the same pod: {unknownSame.take 2}"
+    if !halted.isEmpty then return .fail s!"a handover was HALTED: {halted.take 2}"
+    if (← masterCount c) != 1 then return .fail "the partition does not have exactly one master"
+    return .pass
+  | other => return other
+
+def legacyOldUidSuite : TestSuite :=
+  let name := "handover-window-sf7-legacy-old-uid"
+  let cfg := cfgW "hw-sf7-legacy-old-uid" true false (seam := true)
+  let c : Ctx := { cfg, suite := name, test := "hw-sf7-legacy-old-uid" }
+  { name
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := "(S-F7) the old master is replaced by a same-name pod while the ledger entry has no oldUid: no rollback map to the new incarnation, the partition gets a master, S1 bound, 0 acknowledged writes missing", run := legacyOldUidTest c }] }
+
 /-- S-F1: after B installed, A's operations are refused. The test, as A would
     after the pause, sends `seal`, `arm` and `discard` with the OLD generation
     to every node and expects `stale_leader` from each. -/
@@ -657,6 +748,7 @@ def suites : List TestSuite := [
     "before-seal" { nodes := some 0 },
   ownRollbackSuite "sf6-seal-fail" "(S-F6) the leader's own handover fails at the seal while the old master is deleted: no rollback map to the terminating old master, a fresh window gives the partition a master, S1 bound, 0 acknowledged writes missing" "seal",
   ownRollbackSuite "sf6-promotion-fail" "(S-F6) the promotion gates refuse V2 while the old master is deleted: no rollback map to the terminating old master, a fresh window gives the partition a master, S1 bound, 0 acknowledged writes missing" "promotion",
+  legacyOldUidSuite,
   genRaceSuite,
   sealSuite]
 

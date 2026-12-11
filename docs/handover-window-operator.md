@@ -199,6 +199,15 @@ entry's UID that is not terminating gets V1' as before; a **terminating** pod
 not listed under the UID (gone, replaced, unreadable) gets nothing this tick (the
 step's own rule, `noRollback` + the failover rules, applies next tick).
 
+**Unknown old UID.** A ledger entry without `oldUid` (legacy / damaged ledger;
+`Entry.fromJson?` yields "") cannot tell a same-name replacement pod from the old
+master. It is never "the same incarnation": every comparison of the old identity
+(takeover classification, the normal path's `oldSameProcess`, the retry, the
+guard's listed check, the terminating check) goes through `Entry.isOldPod`, which
+needs a recorded, matching UID. Such an entry therefore never gets V1' (the guard
+holds, the takeover abandons the window, the failover rules decide), and an ordered
+handover is not started without the pod's UID. E2E: `handover-window-sf7-legacy-old-uid`.
+
 Senders of V1' (all end in that one `.send`):
 
 | path | how it reaches the send | guard |

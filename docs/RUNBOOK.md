@@ -1924,15 +1924,19 @@ runs first and does, in this order:
 1. sends `serving off <pod>` to the operator's port (the port flared registers
    on; the pod needs no Kubernetes API right) and waits for its `OK`. The
    operator remembers the announcement, takes the pod's serving label off,
-   points the partition Service at the current master (a master handed over an
-   instant ago is still named by it) and answers; the label is not put back
+   points the partition Service at the current master and answers. For a
+   master that is Terminating the reply is held (up to 40 s; the preStop waits
+   45 s) until its ordered handover has moved the master, because that master
+   is the one its partition Service names until then; the label is not put back
    while the announcement holds (it ends when the restarted flared registers,
    or the pod is replaced). The reply means "the label is off and the
    partition Service names the current master";
 2. creates `/tmp/flare-stopping`: the readiness probe fails from then on. It
    comes after the reply on purpose: with readiness failing first, the
-   partition Service that still named the handed-over master had no endpoint
-   and refused clients for the moments until the operator re-pointed it;
+   partition Service that still named the master being handed over had no
+   endpoint, and clients that connected between the end of the master-absent
+   window and the Service's re-pointing were refused (CONNERR, 11 errors over
+   3.1 s in the delete-master E2E);
 3. waits at least `cluster.servingOffWaitSeconds` (default 10) so a load
    balancer that follows the endpoints stops sending new connections;
 4. only then the existing drain (proxy, forwards delivered, quiet).

@@ -4999,15 +4999,35 @@ def main (args : List String) : IO Unit := do
         -- operator's port, as for registration.
         servingOffHookRef.set fun pod => do
           stoppingPodsRef.modify fun l => if l.contains pod then l else pod :: l
-          -- the preStop makes readiness fail only after this reply: the
-          -- partition Service that still names this pod (a master handed over
-          -- an instant ago) must already name the current master by then, or
-          -- it would have no endpoint and refuse the clients
+          if (← nodeReplacementEnabled) then
+            match ← Bridge.clearServingLabel pod ns with
+            | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared announced it is stopping)"
+            | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at its stop announcement ({e}); the next pass removes it"
+          -- the preStop makes readiness fail only after this reply. A master
+          -- that is Terminating is still the one its partition Service names
+          -- until its ordered handover has moved the master: failing readiness
+          -- before that leaves the Service with no endpoint, and every client
+          -- that connects between then and the Service's re-pointing is
+          -- refused (CONNERR; local kind 2026-12-11: errors from the close of
+          -- the master-absent window for ~3 s). So the reply waits for the
+          -- handover (bounded), points the Service at the new master, and only
+          -- then answers.
+          let isMasterOf : FlareClusterState → Bool := fun st =>
+            st.partitionMap.any fun (_, part) => match part.master with
+              | some k => match st.lookupNode k with
+                | some n => extractPodName n.serverName == pod
+                | none => false
+              | none => false
+          if isMasterOf (← stateRef.get) then
+            let terminating := match ← Bridge.listFlaredPodsE crName ns with
+              | .ok ps => ps.any fun p => p.name == pod && p.terminating
+              | .error _ => false
+            if terminating then
+              let t0 ← IO.monoMsNow
+              while (← IO.monoMsNow) - t0 < ServingGate.servingOffHandoverWaitMs && isMasterOf (← stateRef.get) do
+                IO.sleep 250
+              IO.eprintln s!"[flare-operator] serving off {pod}: its ordered handover {if isMasterOf (← stateRef.get) then "did not finish" else "finished"} after {(← IO.monoMsNow) - t0} ms; the partition Service is pointed at the current master before the reply"
           ensureServiceRouting (← stateRef.get) crName ns
-          if !(← nodeReplacementEnabled) then return
-          match ← Bridge.clearServingLabel pod ns with
-          | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared announced it is stopping)"
-          | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at its stop announcement ({e}); the next pass removes it"
         registrationHookRef.set fun serverName => do
           -- a flared that registers is starting: its pod leaves the clients'
           -- Service at once (before flared listens), not at the next pass

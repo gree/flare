@@ -85,4 +85,12 @@ def parseServingOff (line : String) : Option String :=
         && pod.all (fun c => c.isDigit || (c.isLower && c.isAlpha) || c == '-') then some pod else none
   | _ => none
 
+/-- The longest the operator holds the reply to a Terminating master's
+    `serving off` for its ordered handover (the preStop waits for the reply at
+    most `servingOffReplyWaitSeconds`, which is longer). -/
+def servingOffHandoverWaitMs : Nat := 40000
+
+/-- What the chart's preStop (and the E2E StatefulSet's) allows the reply. -/
+def servingOffReplyWaitSeconds : Nat := 45
+
 end FlareOperator.ServingGate

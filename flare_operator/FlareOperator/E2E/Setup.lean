@@ -473,7 +473,7 @@ def statefulSetYaml (cfg : ClusterConfig) : String :=
                   - -c
                   - |
                     t0=$(date +%s); end=$(( t0 + {cfg.drainSeconds} ))
-                    if timeout 3 bash -c 'exec 4<>/dev/tcp/{operatorSvc}/{cfg.operatorPort} && printf \"serving off %s\\r\\n\" \"$(hostname)\" >&4 && read -r r <&4 && case \"$r\" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
+                    if timeout 45 bash -c 'exec 4<>/dev/tcp/{operatorSvc}/{cfg.operatorPort} && printf \"serving off %s\\r\\n\" \"$(hostname)\" >&4 && read -r r <&4 && case \"$r\" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
                       echo \"flare preStop: serving label taken off by the operator; waiting for the client LoadBalancer\" > /proc/1/fd/1
                     else
                       echo \"flare preStop: the operator did not confirm serving off (readiness fails now; the operator removes the label at its next pass)\" > /proc/1/fd/1

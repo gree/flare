@@ -1608,6 +1608,11 @@ private def observeHistory (stateRef : IO.Ref FlareClusterState) (crName ns : St
       if hos.any (fun e => e.phase == .promoting && e.fencedOut == i.target) then
         store := { store with intents := store.intents.filter (·.id != i.id) }
         changes := changes ++ [s!"p{p}: intent dropped: {i.id}: superseded — its target {i.target} stopped (proven) and a committed replica replaces it"]
+      else if hos.any (fun e => e.successor == i.target && e.gen > 0 && e.v2.isNone
+          && (e.phase == .aborted || e.phase == .rollingBack)) then
+        -- the 100 ms window that precomputed this intent ended without V2
+        store := { store with intents := store.intents.filter (·.id != i.id) }
+        changes := changes ++ [s!"p{p}: intent dropped: {i.id}: its window was rolled back or abandoned without V2"]
       else if hos.any (fun e => e.successor == i.target && (e.phase == .committingReplicas || (e.phase == .promoting && e.v2.isSome)))
           && !targetSeenBound i then
         pure ()
@@ -2856,11 +2861,16 @@ private def dropWindowIntents (ns : String) (ids : List String) : IO Unit := do
   | none => pure ()
 
 /-- Forget the precomputed decision of `partition` (the window will not use it). -/
-private def windowDropPrecommit (ns : String) (partition : Nat) : IO Unit := do
+private def windowDropPrecommit (ns : String) (partition : Nat) (successor : String) : IO Unit := do
   let l ← windowPrecommitRef.get
   windowPrecommitRef.set (l.filter (·.partition != partition))
   for pc in l.filter (·.partition == partition) do
     dropWindowIntents ns pc.ids
+  -- the intent a window's precomputation persisted before another process took
+  -- over (a rollback / abandon by a new leader) is not in this process's memory
+  match ← historyStoreRef.get with
+  | some st => dropWindowIntents ns ((st.intents.filter fun i => i.partition == partition && i.target == successor).map (·.id))
+  | none => pure ()
 
 /-- THE WINDOW'S COMMIT of V2: the gates were decided before the window
     (`commitChecked ... precompute`); here only what is cheap and in memory is
@@ -3881,7 +3891,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         pure (ok && (← windowPrecommitRef.get).any fun pc => succ? == some pc.successor)
       | .fast ucs => do
         windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns
-      | .drop p => do windowDropPrecommit ns p; pure true)
+      | .drop p succ => do windowDropPrecommit ns p succ; pure true)
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"
     return

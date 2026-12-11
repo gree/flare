@@ -511,6 +511,12 @@ inductive Recovery where
   /-- a successor committed: forward only — the remaining pods get V2, the
       replicas' commit is confirmed -/
   | forward
+  /-- fenced or not, nothing sealed, and the old master's POD was replaced or is
+      gone (another process under the same name, with its own, possibly empty,
+      copy): discard the successor's record, send NO rollback map (it would
+      make the new process the master) and leave the partition to the failover
+      rules -/
+  | oldGone
   /-- nothing is decided: the old master cannot be read before the seal
       (R3: a partition is not promoted by a handover; the failover rules
       decide) or the successor does not answer (alert, no V1') -/
@@ -533,6 +539,19 @@ def recover (oldReadable oldAtV1 deadlineLeft : Bool) (succ : Part) : Recovery :
     if !oldReadable then .halt "the old master cannot be read before the seal (not promoted by the handover; the failover rules decide)"
     else if oldAtV1 then .rollBack
     else .abortBeforeFence
+
+/-- `recover` for a taking-over leader that knows whether the old master's pod is
+    still the one the window opened on (`oldSame`; the entry's `oldUid`). A
+    replaced / gone old master is never rolled back to (V1' would make the new,
+    possibly empty, process the master and strand the replicas): before the
+    seal the window is abandoned without a rollback map; a sealed successor
+    goes on (it holds every acknowledged write). -/
+def recoverFor (oldSame oldReadable oldAtV1 deadlineLeft : Bool) (succ : Part) : Recovery :=
+  if oldSame then recover oldReadable oldAtV1 deadlineLeft succ
+  else match succ with
+    | .opened | .none | .discarded => .oldGone
+    | .sealedRec => .goOn
+    | _ => recover false false deadlineLeft succ
 
 -- ═══════════════════════════════════════════════════════════════════════
 -- 6. the open items, as numbers
@@ -628,6 +647,9 @@ def applyRecovery (e0 : Entry) (r : Recovery) (gen now : Nat) (succ : Option Sna
   match r with
   | .abortBeforeFence => toAbandon e now "the handover was abandoned by a new leader (nothing was fenced)"
   | .rollBack => toRollBack e now "a new leader rolls the handover back (fenced, not sealed)"
+  | .oldGone =>
+    { Handover.toPhase e .aborted now "a new leader abandons the handover: the old master's pod was replaced or is gone (no rollback to another process; the failover rules apply)"
+        with noRollback := true, winDiscarded := true }
   | .goOn =>
     let e := match succ with
       | some sn => { e with contSeq := some sn.seq, toEpoch := if sn.toEpoch.isEmpty then e.toEpoch else sn.toEpoch,

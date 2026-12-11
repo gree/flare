@@ -185,6 +185,13 @@ def results : List (String × Bool) := Id.run do
                 && (match recover false false true .none with | .halt _ => true | _ => false)
                 && (match recover true true true .unreadable with | .halt _ => true | _ => false)
                 && (match recover false true true .unreadable with | .halt _ => true | _ => false))]
+  r := r ++ [("window proto: recovery — the old master's pod was replaced or is gone: never rolled back to (even readable and at V1); before the seal the window is abandoned without a rollback map",
+              recoverFor false true true true .opened == .oldGone && recoverFor false true true true .none == .oldGone
+                && recoverFor false true true true .discarded == .oldGone && recoverFor false false false false .opened == .oldGone
+                && recoverFor true true true true .opened == .rollBack && recoverFor true true false true .opened == .abortBeforeFence)]
+  r := r ++ [("window proto: recovery — with the old pod replaced a sealed successor goes on, a committed one is finished, an unanswering one halts",
+              recoverFor false true true false .sealedRec == .goOn && recoverFor false true true true .committed == .forward
+                && (match recoverFor false true true true .unreadable with | .halt _ => true | _ => false))]
   -- ── migration and the open items
   let cap := some "STAT handover_window_ops 1\r\nSTAT pod_uid abc\r\nEND\r\n"
   r := r ++ [("window proto: migration — the window needs every participant to report the window's operations and a pod UID; one that does not keeps the legacy sequence",
@@ -228,6 +235,9 @@ def results : List (String × Bool) := Id.run do
               (applyRecovery opened .abortBeforeFence 6 1000 none).phase == .aborted && (applyRecovery opened .abortBeforeFence 6 1000 none).gen == 6
                 && (applyRecovery opened .rollBack 6 1000 none).phase == .rollingBack && !(applyRecovery opened .rollBack 6 1000 none).winDiscarded
                 && (applyRecovery opened .rollBack 6 1000 none).gen == 6)]
+  r := r ++ [("window proto: a taking-over leader abandoning for a replaced old master: aborted, no rollback map (noRollback), discarded, its generation",
+              let a := applyRecovery opened .oldGone 6 1000 none
+              a.phase == .aborted && a.noRollback && a.winDiscarded && a.gen == 6)]
   r := r ++ [("window proto: a taking-over leader goes on with a sealed successor: S, master_id' and E' come from its snapshot, the records are armed again, V2 not sent",
               let g := applyRecovery opened .goOn 6 1000 (some snapS)
               g.phase == .promoting && g.contSeq == some 77 && g.contMasterId == "m9" && g.toEpoch == "e7" && g.winArm == 0

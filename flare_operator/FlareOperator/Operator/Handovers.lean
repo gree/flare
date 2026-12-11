@@ -933,7 +933,7 @@ def windowRearm (ns : String) (e : Handover.Entry) (version : Nat) : IO (Option 
     reads their snapshots and classifies (`WindowProto.recover`). The entry
     comes back with the decision applied; the ordinary steps then carry it. -/
 def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
-    (pods : List Bridge.PodInfo) (now : Nat) : IO (Option Handover.Entry) := do
+    (pods : List Bridge.PodInfo) (now : Nat) (winCommit : WinCommitReq → IO Bool) : IO (Option Handover.Entry) := do
   let tag := s!"WINDOW p{e.partition} {e.hid}"
   match ← Bridge.leaseFenceNow leaseName ns identity with
   | .ok true => pure ()
@@ -963,17 +963,31 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
       | _, _ => false
     let deadlineLeft := now < e.demotedMs + 10000
     let part := WindowProto.partOf e.hid (snapOf e.successor)
-    let r := WindowProto.recover oldReadable oldAtV1 deadlineLeft part
-    IO.eprintln s!"[flare-operator] {tag}: takeover under generation {g}: successor {repr part}, old master readable={oldReadable} at V1={oldAtV1} -> {repr r}"
+    -- the old master's pod is the one the window opened on, or it was replaced /
+    -- is gone (a replaced pod is another process with its own, possibly empty,
+    -- copy: never rolled back to)
+    let oldSame := e.oldUid.isEmpty
+      || pods.any (fun p => p.toNodeKey == e.oldMaster && p.uid == e.oldUid)
+    let r := WindowProto.recoverFor oldSame oldReadable oldAtV1 deadlineLeft part
+    IO.eprintln s!"[flare-operator] {tag}: takeover under generation {g}: successor {repr part}, old master readable={oldReadable} at V1={oldAtV1} same pod={oldSame} -> {repr r}"
     let e' := WindowProto.applyRecovery e r g now (snapOf e.successor)
     -- abandoning / rolling back: the participants' records go (the successor's
     -- discard decides whether V1' may follow)
     match r with
-    | .abortBeforeFence | .rollBack =>
+    | .abortBeforeFence | .rollBack | .oldGone =>
       let res ← windowDiscard ns e' g (e'.prepared.map (·.1))
       let ok := WindowProto.mayRollBackMap res false
       windowSuccessorSilence crName ns e.partition ok s!"discard {repr res}"
-      pure (some { e' with winDiscarded := ok })
+      if r == .oldGone && !ok then
+        -- the entry stays as it was (its own generation): asked again next tick
+        pure (some (Handover.halt e s!"the successor's discard is not confirmed ({repr res}): the handover is not abandoned yet"))
+      else
+        -- the window will not commit V2: the intent its precomputation
+        -- persisted (by the process that opened the window, not this one)
+        -- must not stay pending, or it blocks every later promotion of the
+        -- partition
+        if ok then let _ ← winCommit (.drop e.partition e.successor)
+        pure (some { e' with winDiscarded := ok })
     | _ => pure (some e')
 
 /-- One handover pass, BEFORE the FSM (like replica repair part 1): start a
@@ -1229,7 +1243,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- process did not win is classified by a taking-over leader first
       -- (design §5.2); it waits (kept as it is) until the takeover can run
       let e ← if contOn && WindowProto.needsTakeover e (← windowGenRef.get) then do
-          match ← windowTakeover crName ns identity leaseName e pods now with
+          match ← windowTakeover crName ns identity leaseName e pods now winCommit with
           | some e' => pure e'
           | none =>
             out := { entries := out.entries ++ [e] }
@@ -1468,6 +1482,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- prepare, the targeted send and its short reading that goes on to
       -- promoting) moves the entry on without that line, so the change is
       -- reported once more where the tick ends
+      -- a window that ends without V2 (aborted / rolling back, no V2 sent): the
+      -- history intent its precomputation persisted is not pending any more
+      if winOn && e1.gen > 0 && e1.v2.isNone && e1.phase != e.phase
+          && (e1.phase == .aborted || e1.phase == .rollingBack) then
+        let _ ← winCommit (.drop e.partition e.successor)
       let loggedPhase := e1.phase
       let loggedPhaseMs := e.phaseMs
       -- V2 promotes an existing copy: it goes through the pass's promotion
@@ -1831,7 +1850,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           act := .none
         else if WindowProto.mayRollBackMap res false then
           windowSuccessorSilence crName ns e.partition true ""
-          let _ ← winCommit (.drop e.partition)
+          let _ ← winCommit (.drop e.partition e.successor)
           e1 := { e1 with winDiscarded := true }
         else
           windowSuccessorSilence crName ns e.partition false s!"discard {repr res}"

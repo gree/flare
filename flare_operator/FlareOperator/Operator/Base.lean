@@ -514,8 +514,10 @@ inductive WinCommitReq where
   | precompute (proven : Option (String × String)) (cur ucs : FlareClusterState)
   /-- commit V2 (the state it makes) when the precomputation of that successor still holds -/
   | fast (ucs : FlareClusterState)
-  /-- forget the precomputation of the partition (rolled back, abandoned) -/
-  | drop (partition : Nat)
+  /-- forget the precomputation of the partition (rolled back, abandoned) and
+      the pending history intents of `successor` (persisted by the process that
+      opened the window, which may be another one) -/
+  | drop (partition : Nat) (successor : String)
 
 /-- The decision of V2's gates made BEFORE the 100 ms window (`WinCommitReq.precompute`):
     the successor, its partition, what the decision was made on (`digest`), the

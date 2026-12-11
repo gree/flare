@@ -58,6 +58,12 @@ initialize leftActiveRef : IO.Ref (List String) ← IO.mkRef []
     (41211110343). Once per process. -/
 initialize firstNodeAddDroppedRef : IO.Ref Bool ← IO.mkRef false
 
+/-- Called with the node key after a `node add` was applied and before it is
+    answered (set by Main: the current leader generation is installed on the
+    registering node, bounded; see Handovers.registerInstall). A no-op by
+    default. -/
+initialize nodeRegisteredHookRef : IO.Ref (String → IO Unit) ← IO.mkRef fun _ => pure ()
+
 /-- Encapsulates the shared mutable state for the TCP server.
     All fields are IO.Ref for thread-safe access from concurrent handlers.
     The CRD ref is read-only from the TCP server's perspective (updated
@@ -237,6 +243,12 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
           let (newState, resp, demoted, _) := r
           if !demoted.isEmpty then leftActiveRef.modify fun l => l ++ demoted.filter (!l.contains ·)
           pure (newState, resp)
+      -- the registering node gets the current leader generation before it
+      -- takes part (it is answered only after the install, bounded)
+      if !gated then
+        if let .NodeAdd serverName serverPort := event then
+          if response matches .ServerError .. then pure () else
+            (← nodeRegisteredHookRef.get) (FlareClusterState.toNodeKey serverName serverPort)
       -- Trace logging + register socket after first NodeAdd
       match event with
       | .Meta =>

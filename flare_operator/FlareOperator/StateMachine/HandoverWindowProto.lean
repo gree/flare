@@ -335,6 +335,26 @@ def barrierDecision (required : List String) (replies : List (String × Install)
 -- 4. the in-window sequence
 -- ═══════════════════════════════════════════════════════════════════════
 
+/-- What the operator does when a node registers (`node add`) and the ledger
+    holds generation `ledger`: a node created on an empty volume holds no
+    generation (0) and would accept any leader's `fence_install`, so before it
+    takes part the current generation is installed on it. `ledger` 0 = the
+    window was never used (nothing to install). `.retry`: the node did not
+    answer yet (it is starting); a `stale` answer means the node already holds
+    a newer generation, which is as good. -/
+inductive RegisterInstall where
+  | skip
+  | done
+  | retry
+  deriving Repr, BEq
+
+def registerInstallStep (ledger : Nat) (reply : Option String) : RegisterInstall :=
+  if ledger == 0 then .skip
+  else match installOf reply with
+    | .installed _ => .done
+    | .stale _ => .done
+    | .unanswered => .retry
+
 /-- What the window has to see before it may start (migration, open item iv):
     every participant reports the window's operations and a pod UID. The
     operator is rolled out FIRST (it speaks the legacy lines until a

@@ -245,24 +245,20 @@ structure NextLeader where
   discardSuccessor : Bool := false
   deriving Repr
 
+/-- How long B waits before it takes over: the lease's expiry. -/
+def takeoverDelayMs : UInt32 := 15000
+
 /-- The generation B wins: the ledger's plus ten (never equal to the one A
     or the takeover will take). -/
 private def playNextLeader (c : Ctx) (b : NextLeader) : IO (Except String Nat) := do
   let g := (← ledgerGen c) + 10
   if b.ledger && !(← setLedgerGen c g "e2e-next-leader") then return .error "B could not write the ledger generation"
-  -- "every node" means every replica: the pod of the deleted master is
-  -- recreated only after the old one is gone, so wait until all replicas
-  -- exist and answer before installing (a pod that does not exist yet cannot
-  -- hold B's generation, and its data dir is empty when it is created)
-  if b.nodes.isNone then
-    let want := c.cfg.replicas
-    let allUp ← waitForCondition s!"all {want} flared pods answer before B installs" 300 do
-      let ps ← podIps c
-      if ps.length != want then return false
-      for (_, ip) in ps do
-        if (← c.stats ip).isNone then return false
-      return true
-    if !allUp then return .error s!"fewer than {want} flared pods answered: B cannot install on every node"
+  -- B takes over after about the lease's expiry (15 s), the realistic time a
+  -- standby needs to notice a stopped leader. It installs on the pods present:
+  -- the pod of the deleted master is recreated on an empty volume and receives
+  -- the current generation when it registers (the operator installs the
+  -- ledger's generation on every registering node), so B need not wait for it.
+  IO.sleep takeoverDelayMs
   let pods ← podIps c
   let ips := (pods.map (·.2)).take (b.nodes.getD pods.length)
   let ok ← installOn c g ips
@@ -303,21 +299,7 @@ def staleLeaderTest (c : Ctx) (seam : String) (b : NextLeader) (expectSuperseded
   -- the S1 switch under load: errors are tolerated within the bound of a
   -- handover that is finished by a takeover (a pause of seconds sits inside
   -- the master-absent window), data is not
-  -- When B waits for the deleted master's pod to be recreated (`nodes` none)
-  -- the stopped leader stays stopped for the pod's whole termination grace
-  -- (measured 73-90 s): nobody is left to move the partition Service, whose
-  -- selector names the old master's pod, so its connections are refused
-  -- (CONNERR: no ready endpoint) and the nodes answer no_partition_available
-  -- until the takeover finishes. That is a leaderless outage, not the
-  -- takeover's doing (the errors end when the takeover has published; no
-  -- error comes after it). The bound is then the outage: the same kinds plus
-  -- CONNERR, any count, but all within 180 s (a takeover that does not
-  -- converge fails it). Data loss and two masters are checked below.
-  let bound : ErrorBound :=
-    if b.nodes.isNone then
-      { kinds := ["TIMEOUT", "no_partition_available", "CONNERR"], maxCount := 1000000, maxWindowUs := 180000000 }
-    else
-      { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
+  let bound : ErrorBound := { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
   let r ← switchTest c .deleteMaster (errorBound := some bound) (absentChecked := false)
   let gB ← match ← IO.wait injector with
     | .ok g => pure g
@@ -366,6 +348,18 @@ def staleSuite (slug title : String) (seam : String) (b : NextLeader) (expectSup
 private def refusesOldGeneration (c : Ctx) (_t0 : String) : IO (Option String) := do
   let g ← ledgerGen c
   let old := if g > 10 then g - 10 else 1
+  -- the recreated master pod registers after B installed (B did not wait for
+  -- it): the operator installs the ledger's generation on it when it
+  -- registers, so every replica ends at B's generation
+  let want := c.cfg.replicas
+  let _ ← waitForCondition s!"all {want} flared pods hold generation {g} (register-time install)" 300 do
+    let ps ← podIps c
+    if ps.length != want then return false
+    for (_, ip) in ps do
+      match ← c.stats ip with
+      | some o => if ((statOf o "rocksdb_fence_gen").bind String.toNat?).getD 0 < g then return false
+      | none => return false
+    return true
   let pods ← podIps c
   let mut bad : List String := []
   for (n, ip) in pods do

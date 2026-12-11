@@ -5092,6 +5092,7 @@ def main (args : List String) : IO Unit := do
   let startIndexServer : IO Unit := do
     if (← indexServerStarted.get) then return
     indexServerStarted.set true
+    nodeRegisteredHookRef.set fun key => registerInstall crName ns key
     let _ ← IO.asTask (prio := .dedicated) do
       try
         startServerFromRefs port stateRef crdRef

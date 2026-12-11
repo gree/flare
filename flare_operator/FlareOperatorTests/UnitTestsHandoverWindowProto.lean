@@ -75,6 +75,11 @@ def results : List (String × Bool) := Id.run do
               installOf (reply "installed") == .unanswered && installOf none == .unanswered
                 && installOf (reply "refused:stale_leader" "STAT fence_stored_gen 9\r\n") == .stale 9
                 && (match installOf (installedReply 5) with | .installed s => s.storedGen == 5 | _ => false))]
+  r := r ++ [("window proto: a registering node gets the ledger's generation (none when the window was never used; retried while it does not answer; a newer one already there is enough)",
+              registerInstallStep 0 (installedReply 5) == .skip && registerInstallStep 0 none == .skip
+                && registerInstallStep 7 (installedReply 7) == .done && registerInstallStep 7 none == .retry
+                && registerInstallStep 7 (reply "installed") == .retry
+                && registerInstallStep 7 (reply "refused:stale_leader" "STAT fence_stored_gen 9\r\n") == .done)]
   r := r ++ [("window proto: fence_report's fenced answer parses; drained with nothing in flight only",
               (match (some (fencedText 123)).bind parseFenceRep with
                 | some f => f.latestSeq == 123 && f.boot == 7 && f.drained && f.mapVersion == 9 && f.masterId == "m1"

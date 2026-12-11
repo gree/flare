@@ -647,6 +647,39 @@ def windowInstall (ns : String) (g : Nat) (required keys : List String) :
     pure (k, WindowProto.installOf (← podCmdOf k ns (WindowProto.fenceInstallCmd g)))
   pure (WindowProto.barrierDecision required rs, rs)
 
+/-- One attempt of the register-time install: the ledger's current generation
+    on the node `key` (`fence_install`). -/
+def registerInstallOnce (crName ns key : String) : IO WindowProto.RegisterInstall := do
+  match ← Bridge.readFenceGen crName ns with
+  | .error e =>
+    IO.eprintln s!"[flare-operator] WINDOW: register-time install on {key}: the generation could not be read ({e.take 120})"
+    return .retry
+  | .ok (g, _) =>
+    if g == 0 then return .skip
+    let reply ← podCmdOf key ns (WindowProto.fenceInstallCmd g)
+    let r := WindowProto.registerInstallStep g reply
+    if r == .done then
+      IO.eprintln s!"[flare-operator] WINDOW: generation {g} installed on the registering node {key}"
+    return r
+
+/-- A node that registers (`node add`) holds the ledger's current generation
+    before it takes part: a node recreated on an empty volume starts at 0 and
+    would otherwise accept an old leader's `fence_install`. The first attempt
+    is waited for (at most `waitMs`, then the registration is answered); the
+    node may still be starting, so the attempts go on in the background
+    (every 2 s, at most 90 s). -/
+def registerInstall (crName ns key : String) (waitMs : Nat := 5000) : IO Unit := do
+  let t ← IO.asTask (prio := .dedicated) do
+    for i in [0:45] do
+      match ← registerInstallOnce crName ns key with
+      | .retry => IO.sleep 2000
+      | _ => return
+      if i + 1 == 45 then
+        IO.eprintln s!"[flare-operator] WINDOW: the current generation could not be installed on {key} (no answer in 90 s)"
+  let t0 ← IO.monoMsNow
+  while !(← IO.hasFinished t) && (← IO.monoMsNow) < t0 + waitMs do
+    IO.sleep 20
+
 /-- The result of the pre-window steps. -/
 inductive WindowPre where
   /-- all steps done: the entry carries the generation, hid, E', the opened replicas -/

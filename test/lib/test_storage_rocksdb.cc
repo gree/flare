@@ -9409,6 +9409,54 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		win_close(f);
 	}
 
+	// A pod recreated on an empty volume holds generation 0 until it is made a
+	// participant (the operator installs the ledger's generation when the node
+	// registers). Before that it takes no operation of any leader (all
+	// not_installed), and a map that would make it master is refused; after the
+	// install it is at the current generation and an older leader is stale on
+	// every operation (docs: S-F1, the recreated master pod).
+	void test_window_pod_without_generation_takes_no_leader_operation_until_installed() {
+		win_fixture f;
+		win_open(f, 20, 0);
+		string res;
+		storage_rocksdb::pending_history out;
+		storage_rocksdb::fence_snapshot snap;
+		cppcut_assert_equal(static_cast<uint64_t>(0), f.s->get_fence_gen());
+		// an old leader (generation 5) and the current one (7): neither is accepted
+		for (uint64_t g = 5; g <= 7; g += 2) {
+			cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-new", g), out, res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			storage_rocksdb::seal_args sa = win_replica_seal(f, "w-new", g, 20, 50);
+			cut_assert_equal_int(-1, f.s->history_seal(sa, out, res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			cut_assert_equal_int(-1, f.s->history_arm_g("w-new", g, 77, res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			cut_assert_equal_int(-1, f.s->history_discard_g("w-new", g, "late", res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			// a node map that makes this node the master is not taken under a generation it does not hold
+			cut_assert_equal_string("not_installed", f.s->history_map_gate(g, "w-new", true).c_str());
+		}
+		storage_rocksdb::pending_history now_p;
+		cut_assert_false(f.s->get_pending_history(now_p));
+		// the register-time install brings it to the current generation
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(7), f.s->get_fence_gen());
+		// the old leader is now stale on everything, the map included
+		cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-old", 5), out, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-old", 5, 77, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-old", 5, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_fence_install(5, snap, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "w-old", true).c_str());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "", false).c_str());
+		cut_assert_false(f.s->get_pending_history(now_p));
+		win_close(f);
+	}
+
 	// open: idempotent for the same request, refused for another while one is
 	// pending, mints E' on the successor, checks the epoch / incarnation / pod uid
 	// of a replica; an open record can be neither armed nor committed.

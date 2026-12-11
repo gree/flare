@@ -301,7 +301,7 @@ spec:
               mountPath: /data
           # the port answers, or flared has not started serving yet (it opens its
           # listening sockets after its storage: the marker, fresh while it
-          # beats, says "alive, still starting"; same rule as the chart)
+          # beats, says 'alive, still starting'; same rule as the chart)
           livenessProbe:
             exec:
               command:

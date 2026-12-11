@@ -240,6 +240,33 @@ def results : List (String × Bool) := Id.run do
       && (podReports [{ idA with containerId := "" }] [({ idA with containerId := "" }, (some 1, 1000))] 2000).map (·.cap) == [none]
       && (podReports [{ idA with uid := "" }] [({ idA with uid := "" }, (some 1, 1000))] 2000).map (·.cap) == [none]
       && !(oneGate [{ idA with imageId := "" }] [({ idA with imageId := "" }, (some 1, 1000))]).gateOpen)]
+  -- two list reads around the probes: only the same complete set of incarnations reports
+  let idB : PodIdent := { name := "n-1", uid := "u3", imageId := img 'a', containerId := "c3" }
+  let probedA : CapCache := [(idA, (some 1, 1900))]
+  let reported (r : Option (List PodReport) × CapCache) : Bool := r.1.isSome
+  let happy := reconcilePass (some [idA, idB]) (some [idB, idA]) probedA cache 2000
+  r := r ++ [("count gate: two identical lists report every pod (happy path) and cache the probe",
+    reported happy && (happy.1.getD []).map (·.name) == ["n-0", "n-1"]
+      && (happy.1.getD []).map (·.cap) == [some 1, none]
+      && cachedRead happy.2 idA == some (some 1, 1900))]
+  let replaced := reconcilePass (some [idA]) (some [idNew]) probedA cache 2000
+  r := r ++ [("count gate: a pod replaced between the lists makes the pass unknown and drops the old cache entry",
+    !reported replaced && replaced.2.isEmpty)]
+  let added := reconcilePass (some [idA]) (some [idA, idB]) probedA cache 2000
+  r := r ++ [("count gate: a pod added between the lists makes the pass unknown",
+    !reported added && added.2.isEmpty)]
+  let removed := reconcilePass (some [idA, idB]) (some [idA]) probedA cache 2000
+  r := r ++ [("count gate: a pod removed between the lists makes the pass unknown; nothing is cached",
+    !reported removed && removed.2.isEmpty)]
+  let failed := reconcilePass (some [idA]) none probedA cache 2000
+  let emptied := reconcilePass (some [idA]) (some []) probedA cache 2000
+  let firstFailed := reconcilePass none (some [idA]) probedA cache 2000
+  r := r ++ [("count gate: a failed or empty second list (or a failed first) is unknown, never the old cache",
+    !reported failed && !reported emptied && !reported firstFailed
+      && failed.2.isEmpty && emptied.2.isEmpty && firstFailed.2.isEmpty)]
+  r := r ++ [("count gate: an unknown pass reports no readers, so the gate cannot open on stale evidence",
+    (replaced.1.map fun ps => (evaluate (pods ps)).gateOpen) == none
+      && (happy.1.map fun ps => (evaluate (pods ps)).gateOpen) == some false)]
   return r
 
 end FlareOperator.UnitTestsCountGate

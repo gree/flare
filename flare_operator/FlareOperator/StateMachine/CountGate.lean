@@ -454,6 +454,27 @@ def podReports (live : List PodIdent) (cache : CapCache) (nowMs : Nat) : List Po
     { name := id.name, imageId := id.imageId, cap := e.bind (·.1),
       ageSec := match e with | some (_, ts) => (nowMs - ts) / 1000 | none => 0 }
 
+/-- Two pod lists describe the same set of incarnations (name, UID, imageID,
+    containerID), in any order. -/
+def sameIncarnations (a b : List PodIdent) : Bool :=
+  a.length == b.length && a.all b.contains && b.all a.contains
+
+/-- One pass over two list reads (`before` drives the probes, `after` follows them;
+    `none` = that list failed) and the probes made in between. The pass may report
+    readers only when BOTH lists succeeded and describe the SAME set of incarnations;
+    otherwise the whole pass is unknown (`none`: the gate stays closed) and no probe
+    is cached; the cache is emptied (an entry of a changed identity is never carried
+    over). On success the cache holds only incarnations of the agreed set. -/
+def reconcilePass (before after : Option (List PodIdent)) (probed cache : CapCache)
+    (nowMs : Nat) : Option (List PodReport) × CapCache :=
+  match before, after with
+  | some b, some a =>
+    let both := b.filter a.contains
+    let kept := probed.filter fun (i, _) => both.contains i
+    let fresh := kept ++ (pruneCache cache both).filter fun (i, _) => !kept.any (·.1 == i)
+    if sameIncarnations b a then (some (podReports b fresh nowMs), fresh) else (none, [])
+  | _, _ => (none, [])
+
 /-- The images a reviewed StatefulSet object (the new one) would start. -/
 def objectImages (obj : Json) : List String :=
   let ps := ((obj.getObjValD "spec").getObjValD "template").getObjValD "spec"

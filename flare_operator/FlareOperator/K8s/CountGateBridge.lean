@@ -59,8 +59,8 @@ def readRefs (crName ns : String) : IO (Except String (List ImageRef)) := do
   | _, .error e => return .error s!"migration workloads: {e}"
 
 /-- The pods' stats (refreshed a few per pass) and their images. The pod set and
-    every identity field come from one list read; the identities are read again after
-    the probes, and a pod that changed meanwhile gets no cap (unknown). -/
+    every identity field come from one list read; the pods are listed again after the
+    probes, and unless both lists give the same incarnations the whole pass is unknown. -/
 def readPods (crName ns : String) (nowMs : Nat) : IO (Except String (List PodReport)) := do
   let sel := s!"app=flare,cluster={crName}"
   let live ← match ← listJson "pods" ns sel with
@@ -80,13 +80,14 @@ def readPods (crName ns : String) (nowMs : Nat) : IO (Except String (List PodRep
       | .ok out => pure (parseStatsCap out)
       | .error _ => pure none
     probed := (p, (cap, nowMs)) :: probed
-  let after ← match ← listJson "pods" ns sel with
-    | .ok j => pure (parsePodIdents j)
-    | .error _ => pure []
-  let kept := probed.filter fun (i, _) => after.contains i
-  let fresh : CapCache := kept ++ cache.filter fun (i, _) => !kept.any (·.1 == i)
+  let after : Option (List PodIdent) ← match ← listJson "pods" ns sel with
+    | .ok j => pure (some (parsePodIdents j))
+    | .error _ => pure none
+  let (reports, fresh) := reconcilePass (some live) after probed cache nowMs
   podCapCache.set fresh
-  return .ok (podReports live fresh nowMs)
+  match reports with
+  | some r => return .ok r
+  | none => return .error "pods: the pod set or an identity changed during the pass (or the second list failed): readers unknown"
 
 /-- Everything the gate judges, as of this pass. -/
 def collect (crName ns : String) (nowMs : Nat) : IO (Except String (Input × Bool)) := do

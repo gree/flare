@@ -6,6 +6,7 @@
 -/
 import FlareOperator.StateMachine.HandoverWindowProto
 import FlareOperator.StateMachine.Handover
+import FlareOperator.StateMachine.HandoverDrive
 
 namespace FlareOperator.UnitTestsHandoverWindowProto
 
@@ -261,9 +262,56 @@ def results : List (String × Bool) := Id.run do
                 && !g.fullSent && !g.successorArmed && g.gen == 6)]
   r := r ++ [("window proto: a taking-over leader re-handovers for a terminating old master: demoting again (V1 kept, no rollback phase, no V1'), a fresh demote time for the fresh hid and deadline, the old window's records cleared, its generation",
               let h := applyRecovery { opened with hid := "h1", toEpoch := "e7", winL := some 9, winDiscarded := true, v1 := some 4, demotedMs := 100, committed := ["r:1"] } .reHandover 6 1000 none
-              h.phase == .demoting && h.v1 == some 4 && h.vBack.isNone && h.demotedMs == 1000 && h.hid.isEmpty
+              h.phase == .demoting && h.attempt == opened.attempt + 1 && h.v1 == some 4 && h.vBack.isNone && h.demotedMs == 1000 && h.hid.isEmpty
                 && h.prepared.isEmpty && h.committed.isEmpty && h.winL.isNone && !h.winDiscarded && h.toEpoch.isEmpty
                 && !h.noRollback && h.gen == 6)]
+  -- ── every path that can send V1' (the leader's own rollbacks, the legacy handover): a terminating or gone old master never gets it
+  let win := { opened with phase := .rollingBack }                          -- fence / seal / re-arm failure (toRollBack)
+  let refused := { opened with phase := .aborted }                          -- refused promotion (V2 not sent)
+  let legacyRb : Handover.Entry := { base with gen := 0, phase := .rollingBack, prepared := [] }
+  let legacyAb : Handover.Entry := { legacyRb with phase := .aborted }
+  let guardOf := fun (x : Handover.Entry) (listed term : Bool) => Handover.rollbackGuard x listed term
+  r := r ++ [("rollback guard: the window's own rollback (fence / seal / re-arm failure) — a terminating old master gets NO V1' (re-handover), a live one the existing V1', an unlisted one nothing",
+              (toRollBack opened 5 "x").phase == .rollingBack && Handover.rollbackDue (toRollBack opened 5 "x")
+                && guardOf win true true == .reHandover && guardOf win true false == .send && guardOf win false false == .hold
+                && guardOf win false true == .hold)]
+  r := r ++ [("rollback guard: the window's refused promotion (aborted, V2 not sent) — terminating: re-handover, live: V1' as before",
+              Handover.rollbackDue refused && guardOf refused true true == .reHandover && guardOf refused true false == .send
+                && guardOf refused false false == .hold)]
+  r := r ++ [("rollback guard: the legacy ordered handover's rollingBack and aborted — terminating: no V1' (a new ordered handover), live: V1'",
+              Handover.rollbackDue legacyRb && Handover.rollbackDue legacyAb
+                && guardOf legacyRb true true == .reHandover && guardOf legacyAb true true == .reHandover
+                && guardOf legacyRb true false == .send && guardOf legacyAb true false == .send
+                && guardOf legacyRb false false == .hold && guardOf legacyAb false true == .hold)]
+  r := r ++ [("rollback guard: no rollback is due without V1, after V1' was sent, with noRollback, or in another phase (nothing to guard, the existing behaviour)",
+              !Handover.rollbackDue { win with v1 := none } && !Handover.rollbackDue { win with vBack := some 9 }
+                && !Handover.rollbackDue { win with noRollback := true } && !Handover.rollbackDue { win with phase := .promoting }
+                && !Handover.rollbackDue { refused with noRollback := true } && !Handover.rollbackDue { legacyRb with phase := .done }
+                && guardOf { win with vBack := some 9 } true true == .send)]
+  let restarted := Handover.restartAfterDemote { legacyRb with hid := "hx", prepared := [("r:1", "b")], committed := ["r:1"], v2 := none, drainProven := true, reason := "no replica committed" } "s:2" 5000
+  r := r ++ [("rollback guard: the legacy re-handover starts the next attempt with the next candidate from requested (V1 kept, nothing sent, the aborted attempt's records and binding cleared)",
+              restarted.phase == .requested && restarted.attempt == legacyRb.attempt + 1 && restarted.successor == "s:2"
+                && restarted.v1 == some 8 && restarted.vBack.isNone && restarted.v2.isNone && !restarted.noRollback
+                && restarted.hid.isEmpty && restarted.prepared.isEmpty && restarted.committed.isEmpty
+                && restarted.successorBinding.isEmpty && !restarted.drainProven && restarted.startedMs == 5000 && restarted.oldUid == "uo")]
+  let ab := Handover.abandonRollback legacyRb 7 "attempts used up"
+  r := r ++ [("rollback guard: with no candidate / attempts used up the legacy entry ends without a rollback (noRollback, aborted: the failover rules apply), never V1'",
+              ab.phase == .aborted && ab.noRollback && !Handover.rollbackDue ab && ab.vBack.isNone)]
+  r := r ++ [("rollback guard: the ledger's CAS lets a re-handover (next attempt, V1 unchanged, no V2 / V1' sent) follow a stored rollingBack / aborted / demoting entry, and nothing else",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let nxt := fun (x : Handover.Entry) => { x with attempt := x.attempt + 1, phase := .demoting }
+              (HandoverDrive.casAllowed (stored win) (nxt win) 0).toBool
+                && (HandoverDrive.casAllowed (stored refused) (nxt refused) 0).toBool
+                && (HandoverDrive.casAllowed (stored legacyRb) (Handover.restartAfterDemote legacyRb "s:2" 1) 0).toBool
+                && (HandoverDrive.casAllowed (stored opened) (nxt opened) 0).toBool
+                -- the same attempt, a lower phase, is still a stale write
+                && !(HandoverDrive.casAllowed (stored win) { win with phase := .demoting } 0).toBool
+                -- V1' or V2 sent, another V1, a skipped attempt, a finished handover: refused
+                && !(HandoverDrive.casAllowed (stored { win with vBack := some 9 }) (nxt win) 0).toBool
+                && !(HandoverDrive.casAllowed (stored { win with v2 := some 9 }) (nxt win) 0).toBool
+                && !(HandoverDrive.casAllowed (stored win) { nxt win with v1 := some 99 } 0).toBool
+                && !(HandoverDrive.casAllowed (stored win) { nxt win with attempt := win.attempt + 2 } 0).toBool
+                && !(HandoverDrive.casAllowed (stored { win with phase := .done }) (nxt win) 0).toBool)]
   r := r ++ [("window proto: a taking-over leader finishes a committed handover forward only (no re-arm, no rollback)",
               let f := applyRecovery opened .forward 6 1000 none
               f.phase == .promoting && f.successorArmed && f.gen == 6 && !f.winDiscarded)]

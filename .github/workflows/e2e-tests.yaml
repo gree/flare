@@ -128,6 +128,7 @@ jobs:
             {"group":"handover-window-stale-a","suites":"handover-window-sf0-before-fence-report,handover-window-sf0-before-seal,handover-window-sf0-before-v2"},
             {"group":"handover-window-stale-b","suites":"handover-window-sf1-flared,handover-window-sf1b-partial,handover-window-sf1c-sealed"},
             {"group":"handover-window-stale-c","suites":"handover-window-sf2-map,handover-window-sf3-configmap,handover-window-sf4-ledger"},
+            {"group":"handover-window-own-rollback","suites":"handover-window-sf6-seal-fail,handover-window-sf6-promotion-fail"},
             {"group":"handover-window-node","suites":"handover-window-sf5-gen-race,handover-window-seal"},
             {"group":"node-ops-switch-tmpfs-c","suites":"node-ops-switch-tmpfs-drain,node-ops-switch-tmpfs-savefail"},
             {"group":"node-ops-cordon","suites":"node-ops-switch-tmpfs-cordon-master,node-ops-switch-tmpfs-cordon-replica,node-ops-switch-tmpfs-cordon-blocked,node-ops-switch-tmpfs-cordon-cancel"},

@@ -44,6 +44,14 @@
        - S-F5 `handover-window-sf5-gen-race`: two CAS of the generation at
          once — exactly one wins, the values are distinct, the smaller is
          fenced on the node.
+       - S-F6 `handover-window-sf6-seal-fail`, `handover-window-sf6-promotion-fail`:
+         the leader's OWN handover fails mid-window (a test seam fails the
+         seal once / the promotion gates refuse V2 once, FLARE_TEST_WINDOW_PAUSE_DIR
+         `fail-<name>`) while the old master is being deleted (the S1 switch):
+         the rollback map V1' is never sent to the terminating old master
+         (`Handover.rollbackGuard`), the partition is handed over again under
+         the current generation and gets a master; the S1 bound, 0
+         acknowledged writes missing.
   3. SEAL (a)–(d) (P1-2): `handover-window-seal` — flared's `seal` on a quiet
      three-copy cluster, spoken directly: (a) while a seal waits for the
      cursor no other operation is blocked and the follower keeps advancing;
@@ -345,6 +353,57 @@ def staleSuite (slug title : String) (seam : String) (b : NextLeader) (expectSup
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
     tests := [{ name := title, run := staleLeaderTest c seam b expectSuperseded extra }] }
 
+/-- Arm one failure of the seam (`fail-<name>`, consumed by the operator when it fires). -/
+private def setFail (c : Ctx) (name : String) : IO Bool :=
+  return (← inOperator c s!"mkdir -p {pauseDir} && touch {pauseDir}/fail-{name}").toOption.isSome
+
+/-- S-F6: the leader's own handover fails mid-window while the old master is
+    deleted (the S1 switch under load). The seam fails the seal / the promotion
+    once. The old master's pod is terminating, so V1' must never be sent to it
+    (the old behaviour: V1' to a master that exits: the 94 s absent window and
+    lost acknowledged writes); the partition gets a master through a fresh
+    window, within the S1 bound, with no acknowledged write missing. -/
+def ownRollbackTest (c : Ctx) (failName : String) : IO TestResult := do
+  let t0 ← nowIso
+  if !(← setFail c failName) then return .fail "could not arm the failure seam in the operator"
+  let bound : ErrorBound := { kinds := ["TIMEOUT", "no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
+  let r ← switchTest c .deleteMaster (errorBound := some bound) (absentChecked := false)
+  match r with
+  | .pass =>
+    let log ← operatorLog c t0
+    let lines := log.splitOn "\n"
+    let fired := lines.filter fun l => containsSubstr l s!"WINDOW TEST SEAM: {failName} fails"
+    let refused := lines.filter fun l => containsSubstr l "is TERMINATING: no rollback map V1'"
+    let fresh := lines.filter fun l => containsSubstr l "re-handover under generation" && containsSubstr l "fresh window"
+    -- a rollback map the operator committed ("<phase> map committed as v<N>" of
+    -- the phase rollingBack or aborted)
+    let rb := lines.filter fun l => containsSubstr l "HANDOVER" && (containsSubstr l "rollingBack map committed" || containsSubstr l "aborted map committed")
+    let halted := lines.filter fun l => containsSubstr l "HALTED"
+    c.art "own-rollback.txt" s!"seam {failName}: fired {fired.length}; V1' refused (terminating) {refused.length}; fresh windows {fresh.length}; rollback maps committed {rb.length}; halted {halted.length}"
+    if fired.isEmpty then return .fail s!"the failure seam {failName} never fired: the leader's own rollback was not exercised"
+    if refused.isEmpty then return .fail "the guard never refused a rollback map for the terminating old master (no 'is TERMINATING: no rollback map V1'' line)"
+    if !rb.isEmpty then return .fail s!"a rollback map V1' was committed in a run whose old master was deleted: {rb.take 2}"
+    if fresh.isEmpty then return .fail "no fresh window opened after the refused rollback (the partition was not handed over again)"
+    if !halted.isEmpty then return .fail s!"a handover was HALTED: {halted.take 2}"
+    if (← masterCount c) > 1 then return .fail "two pods answer own_role master"
+    return .pass
+  | other => return other
+
+def ownRollbackSuite (slug title failName : String) : TestSuite :=
+  let name := s!"handover-window-{slug}"
+  let cfg := cfgW s!"hw-{slug}" true false (seam := true)
+  let c : Ctx := { cfg, suite := name, test := s!"hw-{slug}" }
+  { name
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := title, run := ownRollbackTest c failName }] }
+
 /-- S-F1: after B installed, A's operations are refused. The test, as A would
     after the pause, sends `seal`, `arm` and `discard` with the OLD generation
     to every node and expects `stale_leader` from each. -/
@@ -596,6 +655,8 @@ def suites : List TestSuite := [
     "before-v2" { configMap := true } (extra := configMapUntouched),
   staleSuite "sf4-ledger" "(S-F4) B bumps the ledger's generation after A read it: A's status write is refused by the generation test, A re-reads once and stops (no blind retry), the takeover continues"
     "before-seal" { nodes := some 0 },
+  ownRollbackSuite "sf6-seal-fail" "(S-F6) the leader's own handover fails at the seal while the old master is deleted: no rollback map to the terminating old master, a fresh window gives the partition a master, S1 bound, 0 acknowledged writes missing" "seal",
+  ownRollbackSuite "sf6-promotion-fail" "(S-F6) the promotion gates refuse V2 while the old master is deleted: no rollback map to the terminating old master, a fresh window gives the partition a master, S1 bound, 0 acknowledged writes missing" "promotion",
   genRaceSuite,
   sealSuite]
 

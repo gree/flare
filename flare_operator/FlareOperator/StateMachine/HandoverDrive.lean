@@ -108,6 +108,18 @@ def startsAfter (s x : Entry) : Bool :=
     && (if s.oldUid != x.oldUid then true
         else s.phase == .aborted && x.attempt == s.attempt + 1)
 
+/-- A handover of the same old master pod that never rolled back (no V2, no
+    V1' sent) may be followed by its re-handover (next attempt, V1 unchanged,
+    back in `requested` / `demoting`) whatever phase is stored: the old
+    master's pod is terminating, so the rollback the stored phase asks for
+    (`rollingBack`, `aborted`) is never sent, and the phases only moving
+    forward (`canAdvance`) must not keep the partition from a master. A lower
+    or equal attempt, a sent V2 / V1', or another V1 is still a stale writer. -/
+def reHandoverAfter (s x : Entry) : Bool :=
+  s.oldUid == x.oldUid && x.attempt == s.attempt + 1 && s.phase != .done
+    && s.v1.isSome && x.v1 == s.v1 && s.v2.isNone && x.v2.isNone && s.vBack.isNone && x.vBack.isNone
+    && (x.phase == .requested || x.phase == .demoting)
+
 /-- May `x` (written by the leader of `epoch`) replace what is stored? A
     stored entry written by a newer leader refuses, whichever handover it
     is. The same handover (old pod and attempt) may only move its phase
@@ -125,7 +137,7 @@ def casAllowed (stored : Ledger) (x : Entry) (epoch : Nat) : Except String Unit 
       -- older one, whatever the lease says
       .error s!"the stored entry runs under a newer leader generation ({s.gen} > {x.gen})"
     else if s.oldUid != x.oldUid || s.attempt != x.attempt then
-      if startsAfter s x then .ok ()
+      if startsAfter s x || reHandoverAfter s x then .ok ()
       else .error s!"the stored entry is another handover (old pod {s.oldUid}, attempt {s.attempt}, {s.phase}) that {x.oldUid}/attempt {x.attempt} may not follow"
     else if !canAdvance s.phase x.phase then
       .error s!"the stored phase {s.phase} is ahead of {x.phase}"

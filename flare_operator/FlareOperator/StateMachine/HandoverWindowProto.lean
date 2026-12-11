@@ -691,7 +691,7 @@ def applyRecovery (e0 : Entry) (r : Recovery) (gen now : Nat) (succ : Option Sna
     -- own deadline; the open (`windowOpenAll`) fills the new hid, E' and the
     -- opened replicas
     { Handover.toPhase e .demoting now "a new leader re-handovers: the old master's pod is terminating, so no rollback to it (a fresh window)" with
-        demotedMs := now, hid := "", prepared := [], committed := [], winL := none, winDiscarded := false,
+        attempt := e.attempt + 1, demotedMs := now, hid := "", prepared := [], committed := [], winL := none, winDiscarded := false,
         winArm := 0, contSeq := none, contMasterId := "", fullSent := false, successorArmed := false,
         v2 := none, toEpoch := "" }
   | .goOn =>

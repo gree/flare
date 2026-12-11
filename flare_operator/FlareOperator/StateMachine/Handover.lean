@@ -780,6 +780,61 @@ def retryDecision (cfg : Config) (prev : Option Entry) (k uid : String) (now pId
     | none => if retry then prev.map (noSuccessorAttempt · now) else none
   else none
 
+/-- A rollback map (V1') is due: V1 was sent (the old master is the
+    master/down placeholder), no V2 and no V1' went out, and the entry still
+    wants the old master back (`rollingBack`, or `aborted` without
+    `noRollback`). -/
+def rollbackDue (e : Entry) : Bool :=
+  e.v1.isSome && e.vBack.isNone && !e.noRollback && (e.phase == .rollingBack || e.phase == .aborted)
+
+/-- What may be done with a due rollback map. -/
+inductive RollbackGuard where
+  /-- the old master's pod is the one the handover started with and is not
+      terminating: V1' goes (the existing behaviour) -/
+  | send
+  /-- the old master's pod is terminating (deletionTimestamp: its preStop
+      answers for at most drainSeconds, then it exits; what it acknowledges
+      meanwhile and has not replicated is lost): NEVER V1'; the partition is
+      handed over again to a live, caught-up candidate -/
+  | reHandover
+  /-- the old master's pod is gone or replaced (not listed under the entry's
+      UID): no V1'; nothing is sent this tick, the step's own rule (no
+      rollback to another process, the failover rules) applies next tick -/
+  | hold
+  deriving Repr, BEq
+
+/-- The decision of every path that can send V1' (the leader's in-window
+    rollback after a fence / seal / re-arm failure, the refused promotion,
+    the legacy ordered handover's abort): `listed` = a pod with the old
+    master's name AND the entry's UID exists, `terminating` = that pod has a
+    deletionTimestamp. A fail-closed decision: only a listed, live pod gets
+    V1'. -/
+def rollbackGuard (e : Entry) (listed terminating : Bool) : RollbackGuard :=
+  if !rollbackDue e then .send
+  else if !listed then .hold
+  else if terminating then .reHandover
+  else .send
+
+/-- The legacy (non-window) ordered handover, rolled back to a terminating
+    old master: no V1'; the handover starts again from `requested` with the
+    next attempt and the candidate `succ` (V1 stays: the old master is
+    already the down placeholder and the demote is re-sent idempotently). Any
+    record the aborted attempt prepared is dropped (the caller discards the
+    nodes' pending records). -/
+def restartAfterDemote (e : Entry) (succ : String) (now : Nat) : Entry :=
+  { e with attempt := e.attempt + 1, successor := succ, phase := .requested, phaseMs := now, startedMs := now,
+           demotedMs := 0, vBack := none, v2 := none, drainProven := false, successorBinding := "",
+           oldBoot := none, dropped0 := none, failed0 := none, hid := "", contSeq := none, toEpoch := "",
+           contMasterId := "", prepared := [], committed := [], fullSent := false, successorArmed := false,
+           fencedOut := "", successorStopped := "", rbWindowClosed := false,
+           reason := s!"attempt {e.attempt + 1}: the old master is terminating, so no rollback map: handed over again to {succ} (after: {e.reason})" }
+
+/-- The legacy rollback to a terminating old master found no candidate (or
+    the attempts are used up): no V1', the entry ends without a rollback
+    (the failover rules seat a master once the pod is gone). -/
+def abandonRollback (e : Entry) (now : Nat) (why : String) : Entry :=
+  { toPhase e .aborted now why with noRollback := true }
+
 /-- Old masters the one-map drain must leave alone: their handover is in
     progress (requested … promoting), or aborted and still to be retried.
     Once the attempts are used up the drain gets the master back (the old

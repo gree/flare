@@ -269,12 +269,18 @@ protected:
 	// first-build approval answers every request on its index port with
 	// "SERVER_ERROR first_build_approval_pending" (nothing else: no node map, no
 	// registration). Only that exact answer to the first `node add` makes
-	// startup_node wait and retry; a refused or timed-out connection, any other
-	// answer, and everything after the registration behave as before.
+	// startup_node wait and retry; any other answer and everything after the
+	// registration behave as before. A connection that cannot be made (refused,
+	// timed out, unreachable, resolver) also waits, but only for
+	// first_index_connect_budget_ms of consecutive failures (a new pod's IP is
+	// admitted by the network policy some seconds late; the operator may be
+	// restarting); then startup fails as before.
 	// false = never wait (the legacy index server, a non-K8s build).
 	bool								_wait_first_index_connect;
 	// the pending answer was seen: the attempts that follow are bounded (and stoppable)
 	bool								_first_index_waiting;
+	// monotonic ms of the first of the consecutive connect failures (0 = none)
+	uint64_t							_first_index_connect_fail_since_ms;
 	// ends the first-index wait (flared: its shutdown request); empty = never
 	boost::function<bool()>	_first_index_stop;
 	uint32_t							_max_total_thread_queue;
@@ -314,6 +320,10 @@ public:
 	// min(cap, base * 2^n) and the result lies in [ceiling/2, ceiling];
 	// jitter_permille (0..1000) picks the point
 	static uint32_t first_index_backoff_ms(unsigned attempt, uint32_t jitter_permille);
+	// how long consecutive connect failures are waited out before startup fails
+	static const uint32_t first_index_connect_budget_ms = 120000;
+	// true while `failing_ms` (time since the first of the consecutive connect failures) is within the budget
+	static bool first_index_connect_budget_left(uint64_t failing_ms);
 
 	// the result of one registration attempt (connect + node add)
 	enum first_index_step {
@@ -322,7 +332,7 @@ public:
 		first_index_failed		// anything else: startup fails, as before
 	};
 	// the decision (pure): only an explicit pending answer, with the wait enabled, waits
-	static first_index_step first_index_decide(bool wait_enabled, bool connected, bool added, bool pending_answer);
+	static first_index_step first_index_decide(bool wait_enabled, bool connected, bool added, bool pending_answer, bool connect_budget_left);
 	// the line is exactly the pending answer (a trailing line delimiter is ignored)
 	static bool is_first_build_pending_line(const char* line);
 

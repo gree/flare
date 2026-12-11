@@ -116,6 +116,7 @@ cluster::cluster(thread_pool* req_tp, thread_pool* other_tp, string server_name,
 		_proxy_prior_netmask(0), 
 		_wait_first_index_connect(false),
 		_first_index_waiting(false),
+		_first_index_connect_fail_since_ms(0),
 		_max_total_thread_queue(0),
 		_read_unavailable_error(false) {
 	this->_node_key = this->to_node_key(server_name, server_port);
@@ -436,9 +437,14 @@ bool cluster::is_first_build_pending_line(const char* line) {
 	return strcmp(rest, "") == 0 || strcmp(rest, "\n") == 0 || strcmp(rest, "\r\n") == 0;
 }
 
-cluster::first_index_step cluster::first_index_decide(bool wait_enabled, bool connected, bool added, bool pending_answer) {
+bool cluster::first_index_connect_budget_left(uint64_t failing_ms) {
+	return failing_ms < first_index_connect_budget_ms;
+}
+
+cluster::first_index_step cluster::first_index_decide(bool wait_enabled, bool connected, bool added, bool pending_answer, bool connect_budget_left) {
 	if (!connected) {
-		return first_index_failed;
+		// refused, timed out, unreachable, resolver: waited out (bounded) only with the wait enabled
+		return (wait_enabled && connect_budget_left) ? first_index_pending : first_index_failed;
 	}
 	if (added) {
 		return first_index_registered;
@@ -457,14 +463,28 @@ cluster::first_index_step cluster::_first_index_attempt(shared_connection& c, ve
 		c = this->_open_index();
 	}
 	if (!c) {
-		log_err("failed to connect to index server", 0);
-		return first_index_decide(this->_wait_first_index_connect, false, false, false);
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		uint64_t now_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1;	// +1: never 0
+		if (this->_first_index_connect_fail_since_ms == 0) {
+			this->_first_index_connect_fail_since_ms = now_ms;
+		}
+		first_index_step r = first_index_decide(this->_wait_first_index_connect, false, false, false,
+				first_index_connect_budget_left(now_ms - this->_first_index_connect_fail_since_ms));
+		if (r == first_index_pending) {
+			log_warning("failed to connect to index server; waiting and retrying (%llu msec of the %u msec budget used)", (unsigned long long)(now_ms - this->_first_index_connect_fail_since_ms), (unsigned)first_index_connect_budget_ms);
+			this->_first_index_waiting = true;	// the attempts that follow are bounded and stoppable
+		} else {
+			log_err("failed to connect to index server", 0);
+		}
+		return r;
 	}
+	this->_first_index_connect_fail_since_ms = 0;	// connected: the failures are not consecutive any more
 	op_node_add* p_na = new op_node_add(c, this);
 	bool added = p_na->run_client(v) >= 0;
 	bool pending = p_na->first_build_pending();
 	delete p_na;
-	first_index_step r = first_index_decide(this->_wait_first_index_connect, true, added, pending);
+	first_index_step r = first_index_decide(this->_wait_first_index_connect, true, added, pending, false);
 	if (r == first_index_pending) {
 		this->_first_index_waiting = true;
 		c.reset();	// the operator serves nothing yet: a new connection per attempt
@@ -496,7 +516,7 @@ cluster::first_index_wait_result cluster::run_first_index_wait(const boost::func
 		uint32_t ms = first_index_backoff_ms(n, jitter_permille());
 		// log on the first answer, then about once a minute at the cap (3 s)
 		if (n == 0 || n % 20 == 0) {
-			log_warning("the operator waits for the first-build approval (answer %u: %s); retrying in %u msec -- flared keeps waiting", n + 1, first_build_pending_answer, ms);
+			log_warning("first registration with the index server is not done yet (try %u; the operator answers %s or is not reachable); retrying in %u msec -- flared keeps waiting", n + 1, first_build_pending_answer, ms);
 		}
 		sleep_ms(ms);
 		if (stop && stop()) {

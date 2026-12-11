@@ -779,19 +779,91 @@ namespace test_cluster
 		cppcut_assert_equal((uint32_t)2000, cluster::first_index_backoff_ms(2, 5000)); // jitter clamped to the ceiling (500*2^2)
 	}
 
-	// THE decision: only the explicit pending answer, with the wait enabled, waits
+	// THE decision: the explicit pending answer, or (bounded) a failed connect, with the wait enabled, waits
 	void test_first_index_decide_only_the_explicit_signal_waits() {
-		// not connected (refused, timed out, resolver): fails, whatever else is set
-		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(true, false, false, false));
-		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(true, false, false, true));
+		// not connected (refused, timed out, resolver), wait on, budget left: waits
+		cppcut_assert_equal((int)cluster::first_index_pending, (int)cluster::first_index_decide(true, false, false, false, true));
+		// ... budget used up: fails as before
+		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(true, false, false, false, false));
+		// ... wait off: fails whatever the budget
+		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(false, false, false, false, true));
+		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(false, false, false, true, true));
 		// registered: goes on
-		cppcut_assert_equal((int)cluster::first_index_registered, (int)cluster::first_index_decide(true, true, true, false));
-		cppcut_assert_equal((int)cluster::first_index_registered, (int)cluster::first_index_decide(false, true, true, false));
-		// connected, not registered, no pending answer (any other answer, a closed connection): fails
-		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(true, true, false, false));
+		cppcut_assert_equal((int)cluster::first_index_registered, (int)cluster::first_index_decide(true, true, true, false, false));
+		cppcut_assert_equal((int)cluster::first_index_registered, (int)cluster::first_index_decide(false, true, true, false, false));
+		// connected, not registered, no pending answer (any other answer, a closed connection): fails, budget irrelevant
+		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(true, true, false, false, true));
 		// the pending answer waits only when the wait is enabled
-		cppcut_assert_equal((int)cluster::first_index_pending, (int)cluster::first_index_decide(true, true, false, true));
-		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(false, true, false, true));
+		cppcut_assert_equal((int)cluster::first_index_pending, (int)cluster::first_index_decide(true, true, false, true, false));
+		cppcut_assert_equal((int)cluster::first_index_failed, (int)cluster::first_index_decide(false, true, false, true, false));
+	}
+
+	void test_first_index_connect_budget() {
+		cut_assert_true(cluster::first_index_connect_budget_left(0));
+		cut_assert_true(cluster::first_index_connect_budget_left(cluster::first_index_connect_budget_ms - 1));
+		cut_assert_false(cluster::first_index_connect_budget_left(cluster::first_index_connect_budget_ms));
+		cut_assert_false(cluster::first_index_connect_budget_left(cluster::first_index_connect_budget_ms + 1));
+	}
+
+	// a clock for the connect-failure bound: each failed attempt costs `cost` ms, each sleep its ms
+	struct budget_run {
+		uint64_t now, since, cost;
+		int connect_ok_after;	// attempts that fail to connect before one registers (-1 = never)
+		int attempts;
+		bool wait_on;
+		budget_run(bool w, int ok_after) : now(1), since(0), cost(1500), connect_ok_after(ok_after), attempts(0), wait_on(w) {}
+		cluster::first_index_step attempt() {
+			attempts++;
+			if (connect_ok_after >= 0 && attempts > connect_ok_after) { return cluster::first_index_registered; }
+			now += cost;
+			if (since == 0) { since = now; }
+			return cluster::first_index_decide(wait_on, false, false, false, cluster::first_index_connect_budget_left(now - since));
+		}
+		void sleep(uint32_t ms) { now += ms; }
+	};
+
+	static bool budget_stop(budget_run* b) { return b->attempts >= 3; }
+
+	// refused on the first attempts, then registered: the wait covers it
+	void test_first_index_connect_failure_then_registered() {
+		budget_run b(true, 5);
+		cluster::first_index_wait_result r = cluster::run_first_index_wait(
+				boost::bind(&budget_run::attempt, &b), boost::bind(&budget_run::sleep, &b, _1),
+				&jit_hi, boost::function<bool()>());
+		cppcut_assert_equal((int)cluster::first_index_wait_registered, (int)r);
+		cppcut_assert_equal(6, b.attempts);
+	}
+
+	// wait off: the first refused connection ends startup, no sleep
+	void test_first_index_connect_failure_without_the_wait_fails() {
+		budget_run b(false, 5);
+		cluster::first_index_wait_result r = cluster::run_first_index_wait(
+				boost::bind(&budget_run::attempt, &b), boost::bind(&budget_run::sleep, &b, _1),
+				&jit_hi, boost::function<bool()>());
+		cppcut_assert_equal((int)cluster::first_index_wait_failed, (int)r);
+		cppcut_assert_equal(1, b.attempts);
+	}
+
+	// never reachable: the wait ends (failed) once the budget is used, not before
+	void test_first_index_connect_failure_bound_exceeded() {
+		budget_run b(true, -1);
+		cluster::first_index_wait_result r = cluster::run_first_index_wait(
+				boost::bind(&budget_run::attempt, &b), boost::bind(&budget_run::sleep, &b, _1),
+				&jit_hi, boost::function<bool()>());
+		cppcut_assert_equal((int)cluster::first_index_wait_failed, (int)r);
+		cut_assert_true(b.now - b.since >= cluster::first_index_connect_budget_ms);
+		cut_assert_true(b.now - b.since < cluster::first_index_connect_budget_ms + 2 * cluster::first_index_backoff_cap_ms + 2 * b.cost);
+	}
+
+	// SIGTERM during a connect-failure wait ends it (stopped), well inside the budget
+	void test_first_index_connect_failure_stop_requested() {
+		budget_run b(true, -1);
+		cluster::first_index_wait_result r = cluster::run_first_index_wait(
+				boost::bind(&budget_run::attempt, &b), boost::bind(&budget_run::sleep, &b, _1),
+				&jit_lo, boost::bind(&budget_stop, &b));
+		cppcut_assert_equal((int)cluster::first_index_wait_stopped, (int)r);
+		cppcut_assert_equal(3, b.attempts);
+		cut_assert_true(b.now - b.since < cluster::first_index_connect_budget_ms);
 	}
 
 	// the answer is exactly one line; nothing close to it counts

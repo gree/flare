@@ -170,6 +170,23 @@ flared. `Handover.step` also never sends V1' (rollingBack) to a pod replaced
 under the old master's name (aborted, `noRollback`). If the discard is not confirmed the entry halts and is
 asked again.
 
+A takeover never rolls back to a terminating old master. When the old master is
+fenced (V1 applied), nothing is sealed (or the record was discarded) and its pod has a
+deletionTimestamp, V1' would let a master that exits after `drainSeconds` accept
+writes again (S-F2: master absent 94 s, failover "NOT LOSS-FREE", CONNERR 2032).
+`WindowProto.recover` answers `reHandover` instead: the successor's (and the
+replicas') record of the old hid is discarded (confirmed, as for any V1'), then
+`windowOpenAll` opens a fresh window under the taking-over leader's generation
+(new hid, new E', demote time reset, V1 kept); the ordinary steps then run
+fence_report → seal → V2, so writes only wait (no_partition_available / TIMEOUT).
+If the fresh window does not open the entry halts and is asked again; when the old
+master exits first it is unreadable/gone and the existing loss-free failover rules
+decide. The old master unreadable before the seal still halts; not fenced is still
+abandoned. The window's own in-leader rollback (the leader that opened it) and the
+legacy ordered handover's rollback are unchanged: they discard the pending records
+before V1' and are followed by the retry; the takeover is the path in which a
+sealed or discarded successor and a dead leader made the rollback unsafe.
+
 The history intent a window's precomputation persisted is removed when the
 window ends without V2 (`WinCommitReq.drop partition successor`): at a
 takeover's rollback/abandon (the intent was written by the process that opened

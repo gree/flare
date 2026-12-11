@@ -721,6 +721,70 @@ def windowSuccessorSilence (crName ns : String) (partition : Nat) (answered : Bo
     else if (cur.lookup partition).isNone then
       windowSilentRef.set ((partition, (since, last)) :: cur)
 
+/-- THE OPEN of a window (successor, then the replicas in parallel) under the
+    generation `g`, whose `fence_install` barrier has passed: a fresh handover
+    id from the entry's attempt and demote time, E' minted by the successor's
+    open. Shared by the pre-window steps and by a taking-over leader that
+    re-handovers (`windowTakeover`: the old master is Terminating). -/
+def windowOpenAll (ns identity leaseName : String) (e : Handover.Entry) (g : Nat) (pods : List Bridge.PodInfo)
+    (pre : WindowProto.Pre) (replicas : List String) (statOf : String → Option String) : IO WindowPre := do
+  let tag := s!"WINDOW p{e.partition}"
+  let hid := HistoryContinuation.handoverId e.partition e.attempt e.demotedMs
+  if !(HandoverDrive.safeArg hid && HandoverDrive.safeArg e.successor) then
+    return .wait "an identifier is not safe to send"
+  -- the anchor for flared's wall-clock deadlines
+  let wall ← Bridge.wallMs
+  let mono ← IO.monoMsNow
+  windowAnchorRef.set (wall, mono)
+  -- the lease's generation (flared requires a non-zero one on the successor's open)
+  let leaderEpoch ← match ← Bridge.leaseStandingNow identity with
+    | some l => pure l.transitions
+    | none =>
+      match ← Bridge.getLease leaseName ns with
+      | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
+      | .error _ => pure 0
+  if leaderEpoch == 0 then return .wait "the lease's generation is unreadable"
+  let succUid := ((pods.find? (·.toNodeKey == e.successor)).map (·.uid)).getD ""
+  let oa : WindowProto.OpenArgs := {
+    role := "successor", hid, gen := g, partition := e.partition, successor := e.successor,
+    deadlineMs := wall + windowOpenTtlMs, leftMasterId := pre.oldMasterId, leftIncarnation := pre.oldIncarnation,
+    leaderEpoch, podUid := succUid }
+  if !oa.safe then return .wait "an identifier of the open line is not safe to send"
+  let sr ← stepTimed tag "open on the successor" (podCmdOf e.successor ns (WindowProto.openCmd oa))
+  let succRes := WindowProto.classify sr
+  let some srec := (match succRes with | .ok _ => sr.bind WindowProto.parseRec | _ => none)
+    | match succRes with
+      | .stale => do windowSuperseded "the successor refused open: stale_leader"; return .stopped
+      | r => do
+        let _ ← windowDiscard ns { e with hid, gen := g } g replicas
+        return .wait s!"the successor's open was not accepted ({repr r})"
+  if srec.toEpoch.isEmpty then return .wait "the successor's open did not return E'"
+  -- the replicas, in parallel (E' from the successor; their own epoch and incarnation)
+  let opened ← stepTimed tag s!"open on {replicas.length} replica(s)" do
+    parMap replicas fun k => do
+      let out := statOf k
+      match out.bind (statStr · "rocksdb_source_epoch"), out.bind (statStr · "rocksdb_incarnation"), contBinding pods k out,
+            (pods.find? (·.toNodeKey == k)).map (·.uid) with
+      | some fromEp, some inc, some b, some uid =>
+        let ra : WindowProto.OpenArgs := { oa with
+          role := "replica", fromEpoch := fromEp, toEpoch := srec.toEpoch, expectedIncarnation := inc, podUid := uid }
+        if !ra.safe then pure (k, none)
+        else
+          let r ← podCmdOf k ns (WindowProto.openCmd ra)
+          match WindowProto.classify r with
+          | .ok _ => pure (k, some b)
+          | other =>
+            IO.eprintln s!"[flare-operator] {tag}: {k} did not open ({repr other}); it rebuilds"
+            pure (k, none)
+      | _, _, _, _ => pure (k, none)
+  let openedOk : List (String × String) := opened.filterMap fun (k, b) => b.map fun bb => (k, bb)
+  let lost := opened.filter (·.2.isNone) |>.map (·.1)
+  if !lost.isEmpty then
+    let _ ← parMap lost fun k => podCmdOf k ns (WindowProto.discardLine g hid)
+  IO.eprintln s!"[flare-operator] {tag}: opened {e.successor} (E'={srec.toEpoch}) and {openedOk.map (·.1)} under generation {g}; hid {hid}"
+  return .ready (WindowProto.afterOpen { e with successorBinding := e.successorBinding } g hid srec.toEpoch openedOk pre)
+
+
 /-- THE PRE-WINDOW STEPS (before V1 is sent; time does not matter here). -/
 def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (e : Handover.Entry)
     (pods : List Bridge.PodInfo) (repairDests : List String) : IO WindowPre := do
@@ -779,60 +843,7 @@ def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (
   | .proceed dropped =>
     let replicas := replicas.filter fun k => !dropped.contains k
     if !dropped.isEmpty then IO.eprintln s!"[flare-operator] {tag}: {dropped} did not answer fence_install; they rebuild (left out of the continuation)"
-    let hid := HistoryContinuation.handoverId e.partition e.attempt e.demotedMs
-    if !(HandoverDrive.safeArg hid && HandoverDrive.safeArg e.successor) then
-      return .wait "an identifier is not safe to send"
-    -- the anchor for flared's wall-clock deadlines
-    let wall ← Bridge.wallMs
-    let mono ← IO.monoMsNow
-    windowAnchorRef.set (wall, mono)
-    -- the lease's generation (flared requires a non-zero one on the successor's open)
-    let leaderEpoch ← match ← Bridge.leaseStandingNow identity with
-      | some l => pure l.transitions
-      | none =>
-        match ← Bridge.getLease leaseName ns with
-        | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
-        | .error _ => pure 0
-    if leaderEpoch == 0 then return .wait "the lease's generation is unreadable"
-    let succUid := ((pods.find? (·.toNodeKey == e.successor)).map (·.uid)).getD ""
-    let oa : WindowProto.OpenArgs := {
-      role := "successor", hid, gen := g, partition := e.partition, successor := e.successor,
-      deadlineMs := wall + windowOpenTtlMs, leftMasterId := pre.oldMasterId, leftIncarnation := pre.oldIncarnation,
-      leaderEpoch, podUid := succUid }
-    if !oa.safe then return .wait "an identifier of the open line is not safe to send"
-    let sr ← stepTimed tag "open on the successor" (podCmdOf e.successor ns (WindowProto.openCmd oa))
-    let succRes := WindowProto.classify sr
-    let some srec := (match succRes with | .ok _ => sr.bind WindowProto.parseRec | _ => none)
-      | match succRes with
-        | .stale => do windowSuperseded "the successor refused open: stale_leader"; return .stopped
-        | r => do
-          let _ ← windowDiscard ns { e with hid, gen := g } g replicas
-          return .wait s!"the successor's open was not accepted ({repr r})"
-    if srec.toEpoch.isEmpty then return .wait "the successor's open did not return E'"
-    -- the replicas, in parallel (E' from the successor; their own epoch and incarnation)
-    let opened ← stepTimed tag s!"open on {replicas.length} replica(s)" do
-      parMap replicas fun k => do
-        let out := statOf k
-        match out.bind (statStr · "rocksdb_source_epoch"), out.bind (statStr · "rocksdb_incarnation"), contBinding pods k out,
-              (pods.find? (·.toNodeKey == k)).map (·.uid) with
-        | some fromEp, some inc, some b, some uid =>
-          let ra : WindowProto.OpenArgs := { oa with
-            role := "replica", fromEpoch := fromEp, toEpoch := srec.toEpoch, expectedIncarnation := inc, podUid := uid }
-          if !ra.safe then pure (k, none)
-          else
-            let r ← podCmdOf k ns (WindowProto.openCmd ra)
-            match WindowProto.classify r with
-            | .ok _ => pure (k, some b)
-            | other =>
-              IO.eprintln s!"[flare-operator] {tag}: {k} did not open ({repr other}); it rebuilds"
-              pure (k, none)
-        | _, _, _, _ => pure (k, none)
-    let openedOk : List (String × String) := opened.filterMap fun (k, b) => b.map fun bb => (k, bb)
-    let lost := opened.filter (·.2.isNone) |>.map (·.1)
-    if !lost.isEmpty then
-      let _ ← parMap lost fun k => podCmdOf k ns (WindowProto.discardLine g hid)
-    IO.eprintln s!"[flare-operator] {tag}: opened {e.successor} (E'={srec.toEpoch}) and {openedOk.map (·.1)} under generation {g}; hid {hid}"
-    return .ready (WindowProto.afterOpen { e with successorBinding := e.successorBinding } g hid srec.toEpoch openedOk pre)
+    return ← windowOpenAll ns identity leaseName e g pods pre replicas statOf
 
 /-- The in-window result. -/
 inductive WindowSeq where
@@ -1001,12 +1012,47 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     -- copy: never rolled back to)
     let oldSame := e.oldUid.isEmpty
       || pods.any (fun p => p.toNodeKey == e.oldMaster && p.uid == e.oldUid)
-    let r := WindowProto.recoverFor oldSame oldReadable oldAtV1 deadlineLeft part
-    IO.eprintln s!"[flare-operator] {tag}: takeover under generation {g}: successor {repr part}, old master readable={oldReadable} at V1={oldAtV1} same pod={oldSame} -> {repr r}"
+    -- the old master's pod has a deletionTimestamp: its preStop answers for at
+    -- most drainSeconds and the pod then exits (a rollback to it loses what it
+    -- acknowledges meanwhile and has not replicated)
+    let oldTerminating := pods.any (fun p => p.toNodeKey == e.oldMaster && p.terminating)
+    let r := WindowProto.recoverFor oldSame oldReadable oldAtV1 deadlineLeft part oldTerminating
+    IO.eprintln s!"[flare-operator] {tag}: takeover under generation {g}: successor {repr part}, old master readable={oldReadable} at V1={oldAtV1} same pod={oldSame} terminating={oldTerminating} -> {repr r}"
     let e' := WindowProto.applyRecovery e r g now (snapOf e.successor)
     -- abandoning / rolling back: the participants' records go (the successor's
     -- discard decides whether V1' may follow)
     match r with
+    | .reHandover =>
+      -- the old hid's records go first (the successor's discard makes its
+      -- commit impossible for ever), then a fresh window opens: nothing is
+      -- sent to the old master but the window's own fence_report
+      let res ← windowDiscard ns e g (e.prepared.map (·.1))
+      let ok := WindowProto.mayRollBackMap res false
+      windowSuccessorSilence crName ns e.partition ok s!"discard {repr res}"
+      if !ok then
+        return some (Handover.halt e s!"the successor's discard is not confirmed ({repr res}): no fresh window yet (and no V1' to a terminating old master)")
+      let readyKeys := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
+      let replicas := e.prepared.map (·.1) |>.filter readyKeys.contains
+      let stats ← parMap (e.oldMaster :: e.successor :: replicas) fun k => do pure (k, ← podCmdOf k ns "stats")
+      let statOf := fun (k : String) => (stats.lookup k).getD none
+      let some oldOut := statOf e.oldMaster
+        | return some (Handover.halt e "re-handover: the old master's stats are unreadable (the failover rules apply when it goes)")
+      let pre? : Option WindowProto.Pre := do
+        let boot ← statNat oldOut "reconstruction_boot_id"
+        pure { oldBoot := boot, oldMasterId := ← statStr oldOut "rocksdb_master_id",
+               oldIncarnation := ← statStr oldOut "rocksdb_incarnation", oldEpoch := ← statStr oldOut "rocksdb_source_epoch",
+               dropped := ← statNat oldOut "proxy_write_dropped", failed := ← statNat oldOut "proxy_write_failed" }
+      let some pre := pre?
+        | return some (Handover.halt e "re-handover: the old master does not report its identity and forward counters")
+      match ← windowOpenAll ns identity leaseName e' g pods pre replicas statOf with
+      | .ready ew =>
+        IO.eprintln s!"[flare-operator] {tag}: re-handover under generation {g}: fresh window {ew.hid} (the old master {e.oldMaster} is terminating: no V1')"
+        pure (some ew)
+      | .stopped => return none
+      | .legacy why | .wait why =>
+        -- the entry keeps its own generation: asked again next tick (the old
+        -- hid is discarded; the next takeover classifies it as discarded)
+        pure (some (Handover.halt e s!"re-handover: the fresh window did not open ({why})"))
     | .abortBeforeFence | .rollBack | .oldGone =>
       let res ← windowDiscard ns e' g (e'.prepared.map (·.1))
       let ok := WindowProto.mayRollBackMap res false

@@ -531,6 +531,14 @@ inductive Recovery where
   /-- a successor committed: forward only — the remaining pods get V2, the
       replicas' commit is confirmed -/
   | forward
+  /-- fenced (V1 applied), not sealed, and the old master's pod is TERMINATING
+      (deletionTimestamp: its preStop answers for at most drainSeconds, then it
+      exits): V1' is never sent to it — it would serve again and lose its
+      unreplicated tail when it exits. The successor's record is discarded and
+      a FRESH window (open → fence → fence_report → seal → V2) starts under the
+      taking-over leader's generation; writes only wait. When the old master
+      goes before it completes, the failover rules decide. -/
+  | reHandover
   /-- fenced or not, nothing sealed, and the old master's POD was replaced or is
       gone (another process under the same name, with its own, possibly empty,
       copy): discard the successor's record, send NO rollback map (it would
@@ -545,11 +553,12 @@ inductive Recovery where
 
 /-- `oldReadable` = the old master answered; `oldAtV1` = its map version ≥ V1;
     `deadlineLeft` = the handover's own deadline has not passed. -/
-def recover (oldReadable oldAtV1 _deadlineLeft : Bool) (succ : Part) : Recovery :=
+def recover (oldReadable oldAtV1 _deadlineLeft : Bool) (succ : Part) (oldTerminating : Bool := false) : Recovery :=
   match succ with
   | .committed => .forward
   | .unreadable => .halt "the successor does not answer: no V1' while it may still hold a sealed record or a V2"
-  | .discarded => if oldAtV1 then .rollBack else .abortBeforeFence
+  | .discarded =>
+    if oldAtV1 then (if oldReadable && oldTerminating then .reHandover else .rollBack) else .abortBeforeFence
   | .sealedRec =>
     -- sealed at L: the successor holds every ACK'd write and the old master is
     -- fenced; going on is safe whether the old master is gone or alive. Never
@@ -563,7 +572,7 @@ def recover (oldReadable oldAtV1 _deadlineLeft : Bool) (succ : Part) : Recovery 
     .goOn
   | .opened | .none =>
     if !oldReadable then .halt "the old master cannot be read before the seal (not promoted by the handover; the failover rules decide)"
-    else if oldAtV1 then .rollBack
+    else if oldAtV1 then (if oldTerminating then .reHandover else .rollBack)
     else .abortBeforeFence
 
 /-- `recover` for a taking-over leader that knows whether the old master's pod is
@@ -572,8 +581,8 @@ def recover (oldReadable oldAtV1 _deadlineLeft : Bool) (succ : Part) : Recovery 
     possibly empty, process the master and strand the replicas): before the
     seal the window is abandoned without a rollback map; a sealed successor
     goes on (it holds every acknowledged write). -/
-def recoverFor (oldSame oldReadable oldAtV1 deadlineLeft : Bool) (succ : Part) : Recovery :=
-  if oldSame then recover oldReadable oldAtV1 deadlineLeft succ
+def recoverFor (oldSame oldReadable oldAtV1 deadlineLeft : Bool) (succ : Part) (oldTerminating : Bool := false) : Recovery :=
+  if oldSame then recover oldReadable oldAtV1 deadlineLeft succ oldTerminating
   else match succ with
     | .opened | .none | .discarded => .oldGone
     | .sealedRec => .goOn
@@ -676,6 +685,15 @@ def applyRecovery (e0 : Entry) (r : Recovery) (gen now : Nat) (succ : Option Sna
   | .oldGone =>
     { Handover.toPhase e .aborted now "a new leader abandons the handover: the old master's pod was replaced or is gone (no rollback to another process; the failover rules apply)"
         with noRollback := true, winDiscarded := true }
+  | .reHandover =>
+    -- back to the demoting phase (V1 stays: the old master is fenced) with a
+    -- fresh demote time, so the fresh window gets its own handover id and its
+    -- own deadline; the open (`windowOpenAll`) fills the new hid, E' and the
+    -- opened replicas
+    { Handover.toPhase e .demoting now "a new leader re-handovers: the old master's pod is terminating, so no rollback to it (a fresh window)" with
+        demotedMs := now, hid := "", prepared := [], committed := [], winL := none, winDiscarded := false,
+        winArm := 0, contSeq := none, contMasterId := "", fullSent := false, successorArmed := false,
+        v2 := none, toEpoch := "" }
   | .goOn =>
     let e := match succ with
       | some sn => { e with contSeq := some sn.seq, toEpoch := if sn.toEpoch.isEmpty then e.toEpoch else sn.toEpoch,

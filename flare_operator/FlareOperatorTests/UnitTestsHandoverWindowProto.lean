@@ -186,6 +186,17 @@ def results : List (String × Bool) := Id.run do
               recover true true true .sealedRec == .goOn && recover false true true .sealedRec == .goOn
                 && recover false true false .sealedRec == .goOn && recover true true false .sealedRec == .goOn
                 && recoverFor true true true false .sealedRec == .goOn && recoverFor true true false false .sealedRec == .goOn)]
+  r := r ++ [("window proto: recovery — fenced, not sealed, the old master's pod TERMINATING (readable, at V1): never rolled back to; a fresh window (re-handover) instead (S-F2: V1' to a terminating master lost 2032 requests / master absent 94 s)",
+              recover true true true .opened true == .reHandover && recover true true true .none true == .reHandover
+                && recover true true false .discarded true == .reHandover
+                && recoverFor true true true true .opened true == .reHandover
+                && recoverFor true true true false .discarded true == .reHandover)]
+  r := r ++ [("window proto: recovery — a terminating old master changes nothing else: not fenced is still abandoned, unreadable still halts, a sealed successor still goes on, a committed one is forward; not terminating still rolls back",
+              recover true false true .opened true == .abortBeforeFence && recover true false true .discarded true == .abortBeforeFence
+                && (match recover false true true .opened true with | .halt _ => true | _ => false)
+                && recover true true true .sealedRec true == .goOn && recover true true true .committed true == .forward
+                && recover true true true .opened false == .rollBack
+                && recoverFor false true true true .opened true == .oldGone)]
   r := r ++ [("window proto: recovery — the old master unreadable before the seal halts (R3: the handover does not promote; the failover decides); an unanswering successor halts without V1'",
               (match recover false true true .opened with | .halt _ => true | _ => false)
                 && (match recover false false true .none with | .halt _ => true | _ => false)
@@ -248,6 +259,11 @@ def results : List (String × Bool) := Id.run do
               let g := applyRecovery opened .goOn 6 1000 (some snapS)
               g.phase == .promoting && g.contSeq == some 77 && g.contMasterId == "m9" && g.toEpoch == "e7" && g.winArm == 0
                 && !g.fullSent && !g.successorArmed && g.gen == 6)]
+  r := r ++ [("window proto: a taking-over leader re-handovers for a terminating old master: demoting again (V1 kept, no rollback phase, no V1'), a fresh demote time for the fresh hid and deadline, the old window's records cleared, its generation",
+              let h := applyRecovery { opened with hid := "h1", toEpoch := "e7", winL := some 9, winDiscarded := true, v1 := some 4, demotedMs := 100, committed := ["r:1"] } .reHandover 6 1000 none
+              h.phase == .demoting && h.v1 == some 4 && h.vBack.isNone && h.demotedMs == 1000 && h.hid.isEmpty
+                && h.prepared.isEmpty && h.committed.isEmpty && h.winL.isNone && !h.winDiscarded && h.toEpoch.isEmpty
+                && !h.noRollback && h.gen == 6)]
   r := r ++ [("window proto: a taking-over leader finishes a committed handover forward only (no re-arm, no rollback)",
               let f := applyRecovery opened .forward 6 1000 none
               f.phase == .promoting && f.successorArmed && f.gen == 6 && !f.winDiscarded)]

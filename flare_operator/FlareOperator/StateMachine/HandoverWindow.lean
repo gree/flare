@@ -42,6 +42,14 @@ namespace FlareOperator.HandoverWindow
     request is a `kubectl exec`, as before); anything else leaves them on. -/
 def directEnabled (envValue : Option String) : Bool := envValue != some "off"
 
+/-- The command lines that may go directly: `stats` (read only) and the
+    handover's own `history …` / `wal_pin …` requests, each idempotent per
+    handover id (a repeat by the exec fallback changes nothing). Every other
+    command (`copy_discard`, `rebuild_resume`, `authority …`, …) keeps the
+    `kubectl exec` it always used. -/
+def directAllowed (cmd : String) : Bool :=
+  cmd == "stats" || cmd.startsWith "history " || cmd.startsWith "wal_pin "
+
 /-- How long a pod address read by a pod list may be used for a direct
     request. The handover's fast loop lists the pods every 100 ms; a pod
     replaced meanwhile gets another IP, the old one then refuses or stays
@@ -52,10 +60,10 @@ def addrMaxAgeMs : Nat := 5000
 def addrUsable (seenMs nowMs : Nat) : Bool :=
   seenMs ≤ nowMs && nowMs < seenMs + addrMaxAgeMs
 
-/-- A direct request is made only for a non-empty address of a pod that was
-    listed recently, with the direct path on. -/
-def useDirect (enabled : Bool) (ip : String) (seenMs nowMs : Nat) : Bool :=
-  enabled && !ip.isEmpty && addrUsable seenMs nowMs
+/-- A direct request is made only for an allowed command, a non-empty address
+    of a pod that was listed recently, with the direct path on. -/
+def useDirect (enabled : Bool) (cmd ip : String) (seenMs nowMs : Nat) : Bool :=
+  enabled && directAllowed cmd && !ip.isEmpty && addrUsable seenMs nowMs
 
 /-- A reply is complete when one of its lines is `END` (the same rule as the
     `kubectl exec` path: `statsReplyComplete`). -/

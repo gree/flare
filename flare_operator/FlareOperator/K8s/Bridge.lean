@@ -687,7 +687,7 @@ def directAdminRead (podName cmd : String) : IO (Option String) := do
   match (← podAddrRef.get).find? (·.1 == podName) with
   | none => return none
   | some (_, ip, seen) =>
-    if !HandoverWindow.useDirect enabled ip seen now then return none
+    if !HandoverWindow.useDirect enabled cmd ip seen now then return none
     match ← FlareOperator.Server.queryFlaredAdmin ip 12121 cmd 1500 600 with
     | .ok out =>
       adminDirectCountRef.modify fun (d, f) => (d + 1, f)

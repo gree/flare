@@ -18,9 +18,15 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("window: a pod address read 1 s ago is usable, one read 5 s ago (or in the future) is not",
               addrUsable 10000 11000 && addrUsable 10000 10000 && addrUsable 10000 14999
                 && !addrUsable 10000 15000 && !addrUsable 10000 20000 && !addrUsable 10000 9999)]
-  r := r ++ [("window: a direct request needs the switch on, a non-empty IP and a recent listing",
-              useDirect true "10.0.0.1" 100 200 && !useDirect false "10.0.0.1" 100 200
-                && !useDirect true "" 100 200 && !useDirect true "10.0.0.1" 100 9000)]
+  r := r ++ [("window: a direct request needs the switch on, an allowed command, a non-empty IP and a recent listing",
+              useDirect true "stats" "10.0.0.1" 100 200 && !useDirect false "stats" "10.0.0.1" 100 200
+                && !useDirect true "stats" "" 100 200 && !useDirect true "stats" "10.0.0.1" 100 9000
+                && !useDirect true "copy_discard r1 delete c1" "10.0.0.1" 100 200)]
+  r := r ++ [("window: only stats and the handover's history / wal_pin lines go directly (copy_discard, rebuild_resume, authority stay on the exec)",
+              directAllowed "stats" && directAllowed "history arm h-1 7" && directAllowed "history prepare h-1 0 k a b 1 m 2 i"
+                && directAllowed "history discard h-1" && directAllowed "wal_pin release h-1"
+                && !directAllowed "copy_discard r1 delete c1" && !directAllowed "rebuild_resume" && !directAllowed "authority status 0"
+                && !directAllowed "statsx" && !directAllowed "history" && !directAllowed "")]
   r := r ++ [("window: only a reply with an END line is an answer (no END = not read: the exec decides)",
               (directAnswer statsReply).isSome && (directAnswer "STAT pid 1\r\nSTAT x 2\r\n").isNone
                 && (directAnswer "").isNone && (directAnswer "SERVER_ERROR busy\r\n").isNone

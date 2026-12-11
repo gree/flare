@@ -342,7 +342,7 @@ def labelFailAct (c : Ctx) (p : Placement) : IO (Except String String) := do
   let prev ← match ← kubectl ["logs", pod, "-n", ns, "-c", "flared", "--previous", "--tail=400"] with
     | .ok o => pure o
     | .error _ => pure ""
-  if !(containsSubstr prev "the operator did not confirm serving off") then
+  if !(containsSubstr prev "the operator did not confirm that the serving label is off") then
     return .error s!"the preStop of {pod} did not report the missing confirmation (it must not report success)"
   if containsSubstr prev "serving label taken off by the operator" then
     return .error s!"the preStop of {pod} reported a confirmed label removal"

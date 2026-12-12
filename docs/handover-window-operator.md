@@ -208,6 +208,18 @@ needs a recorded, matching UID. Such an entry therefore never gets V1' (the guar
 holds, the takeover abandons the window, the failover rules decide), and an ordered
 handover is not started without the pod's UID. E2E: `handover-window-sf7-legacy-old-uid`.
 
+*Proof by process.* A taking-over leader may still prove the old master of such an
+entry: the pod of the old master's name answers with the flared boot id
+(`reconstruction_boot_id`: time, pid, random — one per process) that the demote
+recorded in the entry (`oldBoot`). Equal = the same process; the entry then takes
+that pod's UID (`Entry.adoptOldUid`) and the ordinary comparisons apply, so a
+terminating old master gets the fresh window (no V1') at once, as with a recorded
+UID. Another boot id, no recorded boot id or an unreadable pod prove nothing: the
+old master is gone (`oldGone`, design 5.2 "old master lost, before the seal": no
+promotion by the handover, no L to seal against, the failover rules decide and
+alert NOT LOSS-FREE). In S-F7 the replaced pod is still the terminating original
+when the next leader takes over, so the proof holds and the window re-opens.
+
 Senders of V1' (all end in that one `.send`):
 
 | path | how it reaches the send | guard |

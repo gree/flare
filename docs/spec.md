@@ -192,6 +192,20 @@ SAFETY-TODO.md.
   FlareCluster condition `PlacementSpread`, an Event and the alert
   `FlarePlacementNotSpread`; the operator never repairs it by itself. See
   [RUNBOOK.md#placement-spread](RUNBOOK.md#placement-spread).
+  **Declared failure domains** (design copy placement, 2026-12-12): what is spread
+  over is declared by `spec.placement.failureDomains` (the chart renders it from
+  `zoneSpread` / `hostnameSpread`, the same values as the pods' topology spread
+  constraints; absent = hostname soft + zone soft), never inferred from labels; a
+  domain that is `off` is not looked at at all. A new copy is seated by
+  `assignSeats`, one min-cost flow over all waiting proxies whose cost is
+  lexicographic (node clash, then zone repeats over all copies, hard above soft),
+  existing seats never moved. The per-partition series
+  `flare_operator_placement_partition_*`, the conditions `PlacementRedundant`,
+  `PlacementDomainsKnown`, `PlacementDomainsMismatch` and the alerts
+  `FlarePlacementRedundancyLost` (critical: all copies on one hostname value in
+  any mode, or one zone of a hard zone domain; never with an unknown copy),
+  `FlarePlacementRedundancyUnknown`, `FlarePlacementDomainUnknown` report it. See
+  [RUNBOOK.md#placement-redundancy](RUNBOOK.md#placement-redundancy).
 - **Connections are of three kinds, with different time limits** (user
   decision, 2026-11-13). A Pod's connection count (`curr_connections`)
   includes all accepted connections, so the cordon move above waits for

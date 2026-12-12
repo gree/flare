@@ -246,13 +246,73 @@ spec:
         # more than it must. Detection only (the operator changes nothing);
         # ticket weight: the repair is a person's, at a low-load time.
         - alert: FlarePlacementNotSpread
-          expr: flare_operator_placement_copies_share_node > 0 or flare_operator_placement_masters_share_node > 0
+          expr: >-
+            flare_operator_placement_copies_share_node > 0
+            or flare_operator_placement_masters_share_node > 0
+            or sum by (cluster) (flare_operator_placement_unresolved{mode="hard"}) > 0
           for: 30m
           labels:
             severity: warning
           annotations:
             summary: "Flare cluster {{`{{ $labels.cluster }}`}}: copies of one partition or two masters are on one node (condition PlacementSpread is False: see its message for the pods and the node); a node failure takes more than it should. Nothing was changed; repair by hand"
             runbook: docs/RUNBOOK.md#placement-spread
+
+        # A partition whose every copy is on ONE value of a declared failure
+        # domain, that the operator did not resolve (design copy placement 5,
+        # 8.8; D4, D6). Series exist only for domains the cluster DECLARED
+        # (cluster.hostnameSpread / zoneSpread, not off). Critical for
+        #   - the hostname domain in ANY mode (soft or hard): all copies of a
+        #     multi-copy partition on one node is the node-loss data-loss
+        #     configuration;
+        #   - a hard zone domain.
+        # A soft zone never pages. Never for a partition with an unknown seat
+        # (unknown_seats == 0: an unlocated copy may be on another node; that is
+        # FlarePlacementRedundancyUnknown). `unresolved` is, until the automatic
+        # rebalance exists, the raw violation.
+        - alert: FlarePlacementRedundancyLost
+          expr: >-
+            (
+                flare_operator_placement_unresolved{domain="node"} == 1
+              or
+                flare_operator_placement_unresolved{domain!="node", mode="hard"} == 1
+            )
+              and on (cluster, partition, domain) flare_operator_placement_partition_distinct_domains < 2
+              and on (cluster, partition, domain) flare_operator_placement_partition_seats >= 2
+              and on (cluster, partition, domain) flare_operator_placement_partition_unknown_seats == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}} partition {{`{{ $labels.partition }}`}}: every copy is on one {{`{{ $labels.domain }}`}} and the operator has not resolved it (reason {{`{{ $labels.reason }}`}}); losing it loses the partition (condition PlacementRedundant False NodeLossWouldLoseData)"
+            runbook: docs/RUNBOOK.md#placement-redundancy
+
+        # A copy's node (or zone label) is not known, so the redundancy of its
+        # partition cannot be judged: the critical alert above stays silent for
+        # it. Fix the label or the pod's node.
+        - alert: FlarePlacementRedundancyUnknown
+          expr: >-
+            flare_operator_placement_partition_unknown_seats > 1
+            or (
+              flare_operator_placement_partition_unknown_seats > 0
+                and on (cluster, partition, domain) flare_operator_placement_partition_seats >= 1
+            )
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}} partition {{`{{ $labels.partition }}`}}: a copy's {{`{{ $labels.domain }}`}} is not known (a Pending pod or a node without the declared label), so the redundancy cannot be judged (condition PlacementRedundant Unknown SeatsUnlocated)"
+            runbook: docs/RUNBOOK.md#placement-redundancy
+
+        # Pods on nodes that lack a declared domain label (condition
+        # PlacementDomainsKnown False LabelMissing).
+        - alert: FlarePlacementDomainUnknown
+          expr: flare_operator_placement_domain_unknown_pods > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: pods run on nodes without the {{`{{ $labels.domain }}`}} label the cluster declared (condition PlacementDomainsKnown is False); no placement decision uses them"
+            runbook: docs/RUNBOOK.md#placement-redundancy
 
         # The plan predicted a place and the cluster did not give one: a
         # recreated pod is Unschedulable, or its new volume failed to provision.

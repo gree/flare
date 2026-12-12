@@ -2184,6 +2184,57 @@ the Service selector loses the serving label requirement.
   moved and nothing is changed for it: `FlareCordonMoveBlocked`, its eviction
   stays held, it keeps serving; the move starts by itself when a node appears.
 
+## FlarePlacementRedundancyLost / RedundancyUnknown / DomainUnknown {#placement-redundancy}
+
+Design: `docs/design-copy-placement.md` (sections 2.1, 5, 8.8).
+
+**What is declared.** What the operator spreads the copies of a partition over
+is **declared**, never inferred from node labels. The chart renders
+`cluster.zoneSpread` / `cluster.hostnameSpread` (`""` = off, `soft`, `hard`)
+into both the pods' `topologySpreadConstraints` and the FlareCluster's
+`spec.placement.failureDomains`; `status.placementDomains` shows the effective
+list and its origin (`declared`, or `defaulted` for a CR without the field:
+hostname soft + zone soft). A domain that is `off` has no series, no condition,
+no alert and no log. A single-AZ cluster sets `zoneSpread: ""`. The condition
+`PlacementDomainsMismatch` is `True` when a hand-edited pod template disagrees
+with the declaration (the operator follows the declaration and never edits the
+template).
+
+**FlarePlacementRedundancyLost (critical, `for: 5m`).** A partition with two or
+more copies whose copies are **all on one value** of a declared domain, that the
+operator did not resolve: the hostname domain in **any mode** (soft or hard; one
+node's loss takes the whole partition), or a **hard** zone domain. A soft zone
+never pages. It is never raised for a partition with an unknown copy (below).
+Until the automatic rebalance exists, "not resolved" means the raw violation:
+`flare_operator_placement_unresolved{reason}` is `RawViolation` (a layout that
+avoids it exists) or `NoValidPlacement` (fewer nodes or zones than copies).
+Condition `PlacementRedundant` is `False NodeLossWouldLoseData`.
+
+```bash
+kubectl get flarecluster <name> -o jsonpath='{.status.conditions[?(@.type=="PlacementRedundant")]}'
+kubectl get flarecluster <name> -o jsonpath='{.status.placementDomains}'
+```
+
+Act: `NoValidPlacement`: add or restore a node (or a zone, for a zone
+declaration). `RawViolation`: the layout can be fixed by a cordon move of the
+pod that sits beside another copy of the partition
+([RUNBOOK#cordon-move](#cordon-move)); see also
+[FlarePlacementNotSpread](#placement-spread).
+
+**FlarePlacementRedundancyUnknown (warning, `for: 15m`).** A copy of the partition
+is on a pod whose node is not known (Pending) or whose node lacks the declared
+label. Its redundancy cannot be judged, so the critical alert is suppressed for
+that partition (condition `PlacementRedundant` is `Unknown SeatsUnlocated`);
+two copies on node A and one unlocated copy may still be on node B. Fix the
+label (`kubectl label node <n> topology.kubernetes.io/zone=<z>`) or wait for
+the pod to be scheduled; the partition is judged again at the next check.
+
+**FlarePlacementDomainUnknown (warning, `for: 15m`).** Pods run on nodes without
+a label of a declared domain (condition `PlacementDomainsKnown` is `False
+LabelMissing`, naming the nodes). No placement decision uses such a pod for that
+domain. If the domain is not meant to be spread over, set `zoneSpread: ""` (off)
+instead of labelling.
+
 ## FlarePlacementNotSpread (warning, ticket) {#placement-spread}
 
 **What it means.** The operator reads the Kubernetes node of every flared pod

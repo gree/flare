@@ -490,6 +490,19 @@ jobs:
         # minDomains is off by default and needs hostnameSpread: hard
         run: python3 -m unittest discover -s scripts/tests -p 'test_helm_placement_domains.py' -v
 
+      - name: Install promtool
+        run: |
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL -o prom.tgz https://github.com/prometheus/prometheus/releases/download/v2.54.1/prometheus-2.54.1.linux-amd64.tar.gz
+          tar -xzf prom.tgz --strip-components=1 -C /tmp prometheus-2.54.1.linux-amd64/promtool
+          sudo mv /tmp/promtool /usr/local/bin/promtool
+          rm -f prom.tgz
+
+      - name: Test the placement alerts (chart render, promtool rule tests)
+        # the exact expressions of FlarePlacementRedundancyLost (D4: hostname in
+        # any mode; D6: never with an unknown seat) and the positive / negative
+        # rows of the design's table, through `promtool test rules`
+        run: python3 -m unittest discover -s scripts/tests -p 'test_prometheus_placement_rules.py' -v
+
       - name: Test the external follower alerts (chart render)
         # the alerts render only with externalFollower.enabled, thresholds from values
         run: python3 -m unittest discover -s scripts/tests -p 'test_helm_external_follower_rules.py' -v

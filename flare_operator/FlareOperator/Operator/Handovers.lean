@@ -89,7 +89,7 @@ def pickHandoverSuccessor (cs : FlareClusterState) (part : FlarePartition) (part
   -- among the slaves the precheck may accept, one on a node that holds no other
   -- partition's master is tried first (Placement); the precheck and every
   -- safety condition are unchanged, only the order
-  let cands := Placement.spreadSlaves cs (Bridge.podNodes pods) partIdx
+  let cands := Placement.spreadSlaves cs (← Bridge.podNodesDeclared pods) partIdx
     (Handover.successorCandidates cs part.slaves partIdx oldMaster readyKeys repairDests)
   for k in cands do
     let some sp := pods.find? fun p => p.toNodeKey == k | continue

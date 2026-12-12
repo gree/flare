@@ -319,7 +319,7 @@ private def collectCopies (st : FlareClusterState) (pods : List Bridge.PodInfo) 
       if (cStats.bind (fun o => statNat o "repl_read_source_eligible")) == some 1 then succs := succs ++ [ck]
   -- of the replicas that may take the master over, one on a node that holds no
   -- other partition's master first (Placement); the conditions are unchanged
-  succ := Placement.pickSpread st (Bridge.podNodes pods) part succs
+  succ := Placement.pickSpread st (← Bridge.podNodesDeclared pods) part succs
   return (others, succ)
 
 /-- One pass of the cordon move: reads the cordoned nodes and the record,
@@ -3687,6 +3687,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
        prevCrd.spec.replicas != crd.spec.replicas then
       IO.eprintln s!"[flare-operator] CRD changed: partitions {prevCrd.spec.partitions}→{crd.spec.partitions}, replicas {prevCrd.spec.replicas}→{crd.spec.replicas}"
     crdRef.set crd
+    Bridge.placementHostnameOffRef.set (crd.spec.placement.hostname == DomainMode.off)
     desiredPartitionsRef.set crd.spec.partitions
     -- the authoritative history exists BEFORE the first node map is persisted
     if !(← timedHistory "ensureHistoryStore" (ensureHistoryStore crName ns crd.spec.partitions)) then return

@@ -794,6 +794,16 @@ def podZones (pods : List PodInfo) (nodeZones : List (String × String))
     if p.nodeName.isEmpty then none
     else (nodeZones.lookup p.nodeName).map fun z => (p.toNodeKey, z)
 
+/-- spec.placement declares the hostname domain `off` (set each reconcile from the
+    CR): the node-aware successor preferences then see no node at all -/
+initialize placementHostnameOffRef : IO.Ref Bool ← IO.mkRef false
+
+/-- `podNodes`, or nothing when the hostname domain is declared off (design copy
+    placement 2.1: an `off` domain is invisible to every choice) -/
+def podNodesDeclared (pods : List PodInfo) : IO (List (String × String)) := do
+  if ← placementHostnameOffRef.get then return []
+  else return pods.filterMap fun p => if p.nodeName.isEmpty then none else some (p.toNodeKey, p.nodeName)
+
 /-- nodeKey → Kubernetes node name for every pod already scheduled
     (StateMachine/Placement: node-aware placement). A pod without a node
     (Pending) has no entry. -/

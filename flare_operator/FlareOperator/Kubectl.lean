@@ -64,16 +64,56 @@ def timeoutSecs (ms : Nat) : String :=
   let r := ms % 1000
   s!"{ms / 1000}.{if r < 10 then "00" else if r < 100 then "0" else ""}{r}"
 
-/-- `kubectl` with a wall-clock deadline of `timeoutMs` of its own (SIGTERM at the deadline, SIGKILL 1 s
-    later), instead of `kubectl`'s usual 30 s outer wall: for a call whose caller has a time budget
+/-- What a hard-bounded child run came to. -/
+structure BoundedRun where
+  exitCode : UInt32
+  stdout : String
+  stderr : String
+  /-- the child had to be stopped at the deadline (TERM, or KILL after the grace) -/
+  timedOut : Bool
+  /-- wall-clock ms from before the spawn to after the reap -/
+  elapsedMs : Nat
+
+/-- Time kept back from a budget for starting the `timeout` wrapper and reaping it, so the whole run (spawn and
+    reap included) still ends within the budget. -/
+def boundedReserveMs (budgetMs : Nat) : Nat := min 50 (budgetMs / 4)
+
+/-- How long a child gets, after SIGTERM, to end by itself before SIGKILL: part of the budget, never added to it. -/
+def boundedGraceMs : Nat := 300
+
+/-- `(termAtMs, killAtMs)` of a run with `budgetMs`: TERM at max(budget − grace, budget/2) and KILL at the budget,
+    both measured from the start of the child, after the reserve for spawn and reap is taken off. Both ≥ 1 (a
+    zero timeout of GNU `timeout` means "no timeout"). -/
+def boundedSchedule (budgetMs : Nat) : Nat × Nat :=
+  let eff := max (budgetMs - boundedReserveMs budgetMs) 2
+  let term := max (max (eff - boundedGraceMs) (eff / 2)) 1
+  (term, eff)
+
+/-- Run `cmd args` and END IT, kill included, within `budgetMs`: the whole child (its process group, so a shell's
+    `sleep` too) gets SIGTERM at max(budget − grace, budget/2) and SIGKILL at the budget; a child that ignores
+    TERM is therefore gone at the budget, not a kill grace later. The spawn and the reap are inside the budget
+    (`boundedReserveMs`). Any command: kubectl in production, `sh -c …` in the tests. -/
+def runBounded (budgetMs : Nat) (cmd : String) (args : List String) : IO BoundedRun := do
+  let t0 ← IO.monoMsNow
+  let (term, kill) := boundedSchedule budgetMs
+  let result ← IO.Process.output
+    { cmd := "timeout"
+      args := #["-k", timeoutSecs (kill - term), timeoutSecs term, cmd] ++ args.toArray }
+  let dt := (← IO.monoMsNow) - t0
+  -- 124: stopped by TERM; 137: had to be KILLed (GNU timeout reports 128+9 then)
+  let timedOut := (result.exitCode == 124 || result.exitCode == 137) && dt + 1 >= term
+  return { exitCode := result.exitCode, stdout := result.stdout, stderr := result.stderr
+           timedOut := timedOut, elapsedMs := dt }
+
+/-- `kubectl` with a hard wall-clock budget of `timeoutMs` of its own (`runBounded`: the child is gone, kill
+    included, within it), instead of `kubectl`'s usual 30 s outer wall: for a call whose caller has a time budget
     smaller than that (the prewarm RPCs of a handover). No answer in time is an `.error`. -/
 def kubectlBounded (timeoutMs : Nat) (args : List String) : IO (Except String String) := do
   try
-    let result ← IO.Process.output
-      { cmd := "timeout", args := #["-k", "1", timeoutSecs (max timeoutMs 1), "kubectl"] ++ args.toArray }
+    let result ← runBounded (max timeoutMs 1) "kubectl" args
     if result.exitCode == 0 then
       return .ok result.stdout
-    else if result.exitCode == 124 then
+    else if result.timedOut then
       return .error s!"kubectl timed out after {timeoutMs} ms (args: {args.take 4})"
     else
       let m := s!"kubectl failed (exit {result.exitCode}): {result.stderr}"

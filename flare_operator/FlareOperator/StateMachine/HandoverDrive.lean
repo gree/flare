@@ -625,7 +625,7 @@ structure PrewarmStopResult where
 
 /-- The stop phase after a timed-out prewarm: `prewarm cancel`, then `prewarm status` every `pollMs`, until the
     stop is observed or `boundMs` has passed since the cancel was issued. EVERY RPC gets the time that is left of
-    the bound as its deadline, so the whole phase ends within `boundMs` (plus the scheduling of the process) even
+    the bound as its deadline, so the whole phase ends within `boundMs` (the runner's budget includes the kill grace and the spawn/reap) even
     when the successor never answers; a reply that arrives after the bound is ignored; no answer within it is
     "stop not confirmed" (the caller logs and counts it, and V1 goes on). `fuel` only bounds the loop. -/
 def prewarmStopPhase {m : Type → Type} [Monad m] (env : PrewarmEnv m) (boundMs pollMs : Nat)

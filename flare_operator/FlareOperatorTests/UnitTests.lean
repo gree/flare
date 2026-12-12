@@ -52,6 +52,7 @@ import FlareOperatorTests.UnitTestsNodeMoveVolume
 import FlareOperatorTests.UnitTestsMoveReadiness
 import FlareOperatorTests.UnitTestsFence
 import FlareOperatorTests.UnitTestsPass
+import FlareOperatorTests.UnitTestsRealProc
 
 open FlareOperator.K8s
 open FlareOperator.ReplicaRepair
@@ -3893,6 +3894,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsFence.results do
     check ctx name ok
   for (name, ok) in (← FlareOperator.UnitTestsPass.results) do
+    check ctx name ok
+  for (name, ok) in (← FlareOperator.UnitTestsRealProc.results) do
     check ctx name ok
   checkApplyStdin ctx
   checkObserve ctx

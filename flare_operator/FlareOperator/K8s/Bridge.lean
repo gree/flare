@@ -653,7 +653,7 @@ def queryPodStats (podName ns : String) (statsCmd : String) : IO (Except String 
   execInPod podName ns ["bash", "-c", s!"exec 3<>/dev/tcp/localhost/12121; printf '{statsCmd}\\r\\n' >&3; timeout 3 bash -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; case \"$line\" in END*) break;; esac; done' <&3; exec 3>&-"]
 
 /-- `queryPodStats` with a deadline of its own: the whole `kubectl exec` (connect, send, read) ends within
-    `timeoutMs` — the exec is killed at the deadline (`kubectlBounded`), and the read inside the pod is bounded
+    `timeoutMs` — the exec is gone — kill included — by the deadline (`kubectlBounded`), and the read inside the pod is bounded
     by the same time, so nothing is left running there. No answer in time is an `.error`. -/
 def queryPodStatsBounded (podName ns : String) (statsCmd : String) (timeoutMs : Nat) : IO (Except String String) := do
   statsProbeCount.modify fun l => (podName, (l.lookup podName).getD 0 + 1) :: l.filter (·.1 != podName)

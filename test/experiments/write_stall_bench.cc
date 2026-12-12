@@ -21,7 +21,10 @@
  *	blob GC compaction loop of flared runs beside the writers), MAXJOBS / L0_TRIG / L0_SLOW / L0_STOP /
  *	SUBCOMP (RocksDB settings tried before they are defaults), META_PIN=1 (one record in the meta
  *	family at start: it pins the WAL until max_total_wal_size flushes that family), KILL_AT_WAL_MB (with
- *	`kill`: end the run as soon as the live WAL has reached this size).
+ *	`kill`: end the run as soon as the live WAL has reached this size), FLUSH_SLEEP_MS (every flush
+ *	sleeps this long before it starts: a slow / blocked flush, as a busy disk or a stuck compaction
+ *	slot would make it). The live WAL is the rocksdb_live_wal_bytes stat, sampled every 20 ms by its
+ *	own thread, so the maximum is the peak and not a once-a-second reading.
  *	Latencies are from the INTENDED start of a set (open loop: a stall is not hidden by
  *	the writer being late), set_service is from the call.
  *
@@ -37,6 +40,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <rocksdb/listener.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +63,13 @@ uint64_t envu(const char* n, uint64_t d) {
 	return v != NULL && v[0] != '\0' ? strtoull(v, NULL, 10) : d;
 }
 
+// a slow flush: the flush thread waits before it writes the memtable
+struct slow_flush : public rocksdb::EventListener {
+	explicit slow_flush(unsigned ms) : _ms(ms) {}
+	void OnFlushBegin(rocksdb::DB*, const rocksdb::FlushJobInfo&) override { usleep(_ms * 1000); }
+	unsigned _ms;
+};
+
 storage_rocksdb* make(const string& dir) {
 	mkdir(dir.c_str(), 0700);
 	storage_rocksdb* s = new storage_rocksdb(dir, 1024, 4096, envu("CACHE_MB", 64), envu("WB_MB", 64), envu("MWB", 3),
@@ -71,6 +82,7 @@ storage_rocksdb* make(const string& dir) {
 	if (envu("L0_SLOW", 0) > 0) o.level0_slowdown_writes_trigger = static_cast<int>(envu("L0_SLOW", 0));
 	if (envu("L0_STOP", 0) > 0) o.level0_stop_writes_trigger = static_cast<int>(envu("L0_STOP", 0));
 	if (envu("SUBCOMP", 0) > 0) o.max_subcompactions = static_cast<uint32_t>(envu("SUBCOMP", 0));
+	if (envu("FLUSH_SLEEP_MS", 0) > 0) o.listeners.push_back(std::make_shared<slow_flush>(static_cast<unsigned>(envu("FLUSH_SLEEP_MS", 0))));
 	return s;
 }
 
@@ -146,6 +158,9 @@ struct shared {
 	volatile bool stop;
 	uint64_t errors;
 	uint64_t gc_steps;
+	volatile uint64_t max_live_wal;	// peak of the live WAL bytes (sampler thread)
+	volatile uint64_t max_live_files;
+	volatile double t_max_live;
 };
 
 struct targ { shared* sh; int id; };
@@ -251,6 +266,22 @@ void* follower(void* p) {
 	return NULL;
 }
 
+// samples the live WAL (the stat's own source) every 20 ms: the peak, not a
+// once-a-second reading
+void* wal_sampler(void* p) {
+	shared* sh = static_cast<shared*>(p);
+	while (!sh->stop) {
+		uint64_t b = 0, f = 0;
+		if (sh->s->live_wal_size(b, f) && b > sh->max_live_wal) {
+			sh->max_live_wal = b;
+			sh->max_live_files = f;
+			sh->t_max_live = now_s() - sh->t_start;
+		}
+		usleep(20 * 1000);
+	}
+	return NULL;
+}
+
 uint32_t pct(vector<uint32_t>& v, double q) {
 	if (v.empty()) return 0;
 	size_t i = static_cast<size_t>(q * (v.size() - 1));
@@ -331,6 +362,10 @@ int main(int argc, char** argv) {
 		}
 		pthread_t rt, ft, gt;
 		sh.gc_steps = 0;
+		sh.max_live_wal = sh.max_live_files = 0;
+		sh.t_max_live = 0;
+		pthread_t wt;
+		pthread_create(&wt, NULL, wal_sampler, &sh);
 		const bool do_gc = envu("BLOB_GC_LOOP", 0) > 0;
 		if (do_gc) pthread_create(&gt, NULL, blob_gc, &sh);
 		const bool do_read = sh.read_rate > 0;
@@ -346,15 +381,12 @@ int main(int argc, char** argv) {
 			uint64_t sets = 0;
 			for (int i = 0; i < sh.threads; i++) sets += sh.sets[i];
 			const uint64_t l0 = stat_of(st, "rocksdb_cf_default_l0_files");
-			const uint64_t live = dir_bytes(db, ".log") ;
-			const uint64_t all = live;
-			(void)all;
-			// archived WAL are in db/archive (the .log files there count as archive)
-			const string arch = db + "/archive";
-			const uint64_t archb = dir_bytes(arch, ".log");
+			const uint64_t live = stat_of(st, "rocksdb_live_wal_bytes");
+			// archived WAL are in db/archive
+			const uint64_t archb = dir_bytes(db + "/archive", ".log");
 			const uint64_t pend = stat_of(st, "rocksdb_pending_compaction_bytes");
 			max_l0 = max(max_l0, l0);
-			max_wal = max(max_wal, live - min(live, archb));
+			max_wal = max(max_wal, live);
 			max_arch = max(max_arch, archb);
 			max_pending = max(max_pending, pend);
 			const uint32_t pivm = sh.poll_iv_max_us;
@@ -362,16 +394,17 @@ int main(int argc, char** argv) {
 			printf("%.0f %llu %llu %llu %llu %llu %.0f %.0f %.2f %.1f\n", now_s() - sh.t_start, (unsigned long long)l0,
 				(unsigned long long)stat_of(st, "rocksdb_write_stopped"), (unsigned long long)stat_of(st, "rocksdb_write_delayed_rate_bytes"),
 				(unsigned long long)(stat_of(st, "rocksdb_write_stall_micros_total") / 1000), (unsigned long long)(sets - last_sets),
-				(live - min(live, archb)) / 1048576.0, archb / 1048576.0, pend / 1e9, pivm / 1000.0);
+				live / 1048576.0, archb / 1048576.0, pend / 1e9, pivm / 1000.0);
 			fflush(stdout);
 			last_sets = sets;
 			// kill_at_wal_mb: stop as soon as the live WAL has grown to this many MB, so the
 			// kill -9 leaves the worst case for the replay (the WAL bound just reached)
-			if (kill9 && envu("KILL_AT_WAL_MB", 0) > 0 && (live - min(live, archb)) / 1048576.0 >= envu("KILL_AT_WAL_MB", 0)) {
+			if (kill9 && envu("KILL_AT_WAL_MB", 0) > 0 && live / 1048576.0 >= envu("KILL_AT_WAL_MB", 0)) {
 				sh.t_end = now_s();
 			}
 		}
 		sh.stop = true;
+		pthread_join(wt, NULL);
 		for (int i = 0; i < sh.threads; i++) pthread_join(th[i], NULL);
 		if (do_read) pthread_join(rt, NULL);
 		pthread_join(ft, NULL);
@@ -403,6 +436,9 @@ int main(int argc, char** argv) {
 			(unsigned long long)stat_of(st, "rocksdb_cf_default_stall_compaction_delays_total"), (unsigned long long)stat_of(st, "rocksdb_cf_default_stall_compaction_stops_total"),
 			(unsigned long long)(stat_of(st, "rocksdb_write_stall_micros_total") / 1000), (unsigned long long)max_l0, max_pending / 1e9);
 		printf("SUMMARY blob_gc_steps=%llu\n", (unsigned long long)sh.gc_steps);
+		printf("SUMMARY live_wal bound_mb=%llu peak_mb=%.0f peak_files=%llu at_s=%.1f peak_over_bound=%.2f (20 ms samples of rocksdb_live_wal_bytes; 1 s max %.0f MB)\n",
+			(unsigned long long)envu("WAL_MB", 16), sh.max_live_wal / 1048576.0, (unsigned long long)sh.max_live_files, sh.t_max_live,
+			sh.max_live_wal / 1048576.0 / (double)envu("WAL_MB", 16), max_wal / 1048576.0);
 		printf("SUMMARY wal max_live_mb=%.0f max_archive_mb=%.0f follower polls=%llu max_poll_ms=%.1f avg_poll_ms=%.1f avg_poll_bytes=%.0f\n", max_wal / 1048576.0, max_arch / 1048576.0,
 			(unsigned long long)sh.polls, sh.poll_max_us / 1000.0, sh.polls ? sh.poll_total_us / 1000.0 / sh.polls : 0.0, sh.polls ? sh.poll_bytes / (double)sh.polls : 0.0);
 		fflush(stdout);

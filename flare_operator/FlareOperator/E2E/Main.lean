@@ -13,6 +13,7 @@ import FlareOperator.E2E.Tests.ScaleInSlave
 import FlareOperator.E2E.Tests.ScaleInMaster
 import FlareOperator.E2E.Tests.ReplaceNodes
 import FlareOperator.E2E.Tests.NodePlacementSpread
+import FlareOperator.E2E.Tests.NodePlacementRebalance
 import FlareOperator.E2E.Tests.ClusterReplication
 import FlareOperator.E2E.Tests.PartitionReduction
 import FlareOperator.E2E.Tests.WalRetentionConfig
@@ -176,4 +177,4 @@ def main (args : List String) : IO UInt32 :=
     Tests.SnapshotPushSeed.suite,
     Tests.SnapshotPushTailFailClosed.suite,
     Tests.WebhookTls.suite
-  ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.NodePlacementSpread.suite, Tests.NodePlacementSpread.domainsSuite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyHold.suite, Tests.WalStandbyRetire.suite, Tests.WalStandbyRestore.suite, Tests.WalStandbySplit.suite] ++ Tests.WalStandbyDialRoll.suites) args
+  ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.NodePlacementSpread.suite, Tests.NodePlacementSpread.domainsSuite, Tests.NodePlacementRebalance.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyHold.suite, Tests.WalStandbyRetire.suite, Tests.WalStandbyRestore.suite, Tests.WalStandbySplit.suite] ++ Tests.WalStandbyDialRoll.suites) args

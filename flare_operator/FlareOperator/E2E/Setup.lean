@@ -173,6 +173,13 @@ structure ClusterConfig where
       (maxSkew 1) puts partitions x replicas / workers pods on each worker —
       the 3 workers x 2 pods layout of the node-aware placement suite. -/
   podsPerWorker : Nat := 1
+  /-- Flared pods beyond partitions x replicas (spare proxies: nothing seats them
+      while every partition has its copies): the targets of a placement rebalance. -/
+  extraPods : Nat := 0
+  /-- With `podsPerWorker` > 1: the hostname spread constraint of the flared pods,
+      `hard` (DoNotSchedule, the default) or `soft` (ScheduleAnyway: the scheduler
+      prefers spreading but a tainted or full worker is no obstacle). -/
+  podSpread : String := "hard"
   /-- A PodDisruptionBudget over the flared pods, as the chart renders it
       (`cluster.pdb.maxUnavailable`); `none` = no PDB (most suites). -/
   pdbMaxUnavailable : Option Nat := none
@@ -273,21 +280,22 @@ def nodeSelectorBlock (cfg : ClusterConfig) (indent : Nat) : String :=
     control-plane (tolerating its taint); flared pods on the data workers, one
     per worker. `flaredLabel` = the flared pods' cluster label, `none` for
     infrastructure pods. -/
-def multiNodeBlock (indent : Nat) (flaredLabel : Option String) (perWorker : Nat := 1) : String :=
+def multiNodeBlock (indent : Nat) (flaredLabel : Option String) (perWorker : Nat := 1)
+    (spread : String := "hard") : String :=
   let pad := String.mk (List.replicate indent ' ')
   match flaredLabel with
   | none =>
     s!"\n{pad}nodeSelector:\n{pad}  node-role.kubernetes.io/control-plane: \"\"\n{pad}tolerations:\n{pad}  - key: node-role.kubernetes.io/control-plane\n{pad}    operator: Exists\n{pad}    effect: NoSchedule"
   | some sel =>
     if perWorker > 1 then
-      s!"\n{pad}nodeSelector:\n{pad}  flare-e2e/data: \"true\"\n{pad}topologySpreadConstraints:\n{pad}  - maxSkew: 1\n{pad}    topologyKey: kubernetes.io/hostname\n{pad}    whenUnsatisfiable: DoNotSchedule\n{pad}    labelSelector:\n{pad}      matchLabels:\n{pad}        cluster: {sel}"
+      s!"\n{pad}nodeSelector:\n{pad}  flare-e2e/data: \"true\"\n{pad}topologySpreadConstraints:\n{pad}  - maxSkew: 1\n{pad}    topologyKey: kubernetes.io/hostname\n{pad}    whenUnsatisfiable: {if spread == "soft" then "ScheduleAnyway" else "DoNotSchedule"}\n{pad}    labelSelector:\n{pad}      matchLabels:\n{pad}        cluster: {sel}"
     else
     s!"\n{pad}nodeSelector:\n{pad}  flare-e2e/data: \"true\"\n{pad}affinity:\n{pad}  podAntiAffinity:\n{pad}    requiredDuringSchedulingIgnoredDuringExecution:\n{pad}      - labelSelector:\n{pad}          matchLabels:\n{pad}            cluster: {sel}\n{pad}        topologyKey: kubernetes.io/hostname"
 
 /-- Required node affinity (pool In, hostname NotIn avoidNodes) and, for the
     flared pods, required co-location with each other. Empty when unset. -/
 def placementBlock (cfg : ClusterConfig) (indent : Nat) (colocateLabel : Option String) : String :=
-  if cfg.multiNode then multiNodeBlock indent colocateLabel cfg.podsPerWorker else
+  if cfg.multiNode then multiNodeBlock indent colocateLabel cfg.podsPerWorker cfg.podSpread else
   if cfg.nodeHost.isSome || (cfg.avoidNodes.isEmpty && cfg.nodePool.isNone) then "" else
   let pad := String.mk (List.replicate indent ' ')
   let pool := match cfg.nodePool.map (·.splitOn "=") with
@@ -432,7 +440,7 @@ spec:
 def statefulSetYaml (cfg : ClusterConfig) : String :=
   let cluster := cfg.name
   let ns := cfg.«namespace»
-  let numPods := cfg.partitions * cfg.replicas
+  let numPods := cfg.partitions * cfg.replicas + cfg.extraPods
   let operatorSvc := s!"{cfg.operatorName}.{ns}.svc.cluster.local"
   let image := cfg.flaredImage
   -- Without a PVC the pod-local dir may contain leftovers from a previous
@@ -1342,7 +1350,7 @@ def cleanupCluster (cfg : ClusterConfig) : IO Unit := do
 
 /-- Wait for cluster to be stable (all pods ready + node registration + grace period). -/
 def waitForStable (cfg : ClusterConfig) (graceSec : Nat := 50) : IO Bool := do
-  let numPods := cfg.partitions * cfg.replicas
+  let numPods := cfg.partitions * cfg.replicas + cfg.extraPods
 
   -- Wait for StatefulSet rollout
   IO.eprintln s!"# Waiting for StatefulSet {cfg.name}-nodes to be ready..."

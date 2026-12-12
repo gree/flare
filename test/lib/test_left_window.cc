@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -855,6 +856,86 @@ namespace test_left_window
 		const logical_state after = ls_of(dir_a);
 		cppcut_assert_equal(before.latest, after.latest);
 		cppcut_assert_equal(before.digest, after.digest);
+		cut_remove_path(dir_a, NULL);
+	}
+
+	// the drain: writers run while the fence closes the gate. Every write that was acknowledged is in the DB at L, every one
+	// that was refused is not, and L does not move after the answer (no write is half way when F3 reads it).
+	struct writer_args {
+		storage_rocksdb* s;
+		int id;
+		vector<string> acked;
+		bool stop;
+	};
+
+	void* writer_main(void* p) {
+		writer_args* w = static_cast<writer_args*>(p);
+		for (int i = 0; i < 100000 && !w->stop; i++) {
+			char k[48];
+			snprintf(k, sizeof(k), "w%d-%06d", w->id, i);
+			if (left_test::set_string(w->s, k, "v") != 0) {
+				break;
+			}
+			w->acked.push_back(k);
+		}
+		return NULL;
+	}
+
+	void test_the_fence_drains_the_writes_inside_the_gate_so_that_l_covers_every_acknowledged_write()
+	{
+		fixture f;
+		open_fixture(f, dir_a, 5);
+		const storage_rocksdb::left_window_args a = window(f);
+		cppcut_assert_equal(string("pending"), p0(f, a));
+		const int n = 4;
+		writer_args w[n];
+		pthread_t t[n];
+		for (int i = 0; i < n; i++) {
+			w[i].s = f.s;
+			w[i].id = i;
+			w[i].stop = false;
+			cppcut_assert_equal(0, pthread_create(&t[i], NULL, writer_main, &w[i]));
+		}
+		usleep(150 * 1000);
+		uint64_t l = 0;
+		cppcut_assert_equal(string("fenced"), fence(f, a, &l));
+		for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
+		size_t acked = 0;
+		for (int i = 0; i < n; i++) acked += w[i].acked.size();
+		cppcut_assert_operator(acked, >, static_cast<size_t>(0));
+		// L did not move once the fence answered, however long the writers kept trying
+		cppcut_assert_equal(l, f.s->get_latest_sequence_number());
+		destroy(f.s);
+		const logical_state ls = ls_of(dir_a);
+		cppcut_assert_equal(l, ls.latest);
+		// the DB holds exactly the acknowledged keys (and the 5 of the fixture): not one more, not one less
+		f.s = make_db(dir_a, false);
+		cppcut_assert_equal(string("fenced"), state_of(f.s));
+		destroy(f.s);
+		{
+			const string path = string(dir_a) + "/flare.rocksdb";
+			rocksdb::DBOptions o;
+			vector<string> names;
+			cppcut_assert_equal(true, rocksdb::DB::ListColumnFamilies(o, path, &names).ok());
+			vector<rocksdb::ColumnFamilyDescriptor> d;
+			for (size_t i = 0; i < names.size(); i++) d.push_back(rocksdb::ColumnFamilyDescriptor(names[i], rocksdb::ColumnFamilyOptions()));
+			vector<rocksdb::ColumnFamilyHandle*> h;
+			rocksdb::DB* db = NULL;
+			cppcut_assert_equal(true, rocksdb::DB::OpenForReadOnly(o, path, d, &h, &db).ok());
+			set<string> present;
+			rocksdb::Iterator* it = db->NewIterator(rocksdb::ReadOptions(), h[0]);
+			for (it->SeekToFirst(); it->Valid(); it->Next()) {
+				const string k = it->key().ToString();
+				if (k.size() > 1 && k[0] == 'w' && k.find('-') != string::npos) present.insert(k);
+			}
+			delete it;
+			set<string> want;
+			for (int i = 0; i < n; i++) for (size_t j = 0; j < w[i].acked.size(); j++) want.insert(w[i].acked[j]);
+			cppcut_assert_equal(want.size(), present.size());
+			cppcut_assert_equal(true, want == present);
+			for (size_t i = 0; i < h.size(); i++) delete h[i];
+			delete db;
+		}
 		cut_remove_path(dir_a, NULL);
 	}
 

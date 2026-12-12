@@ -133,6 +133,10 @@ def statDest (out name dest : String) : Option Nat :=
 -- addenda 1-3; off unless FLARE_OPERATOR_HISTORY_CONTINUATION=on)
 -- ═══════════════════════════════════════════════════════════════════════
 
+/-- FLARE_OPERATOR_PREWARM=off turns the successor prewarm off (on by default). -/
+def prewarmOn : IO Bool := do
+  return (← IO.getEnv "FLARE_OPERATOR_PREWARM") != some "off"
+
 def historyContinuationOn : IO Bool := do
   return (← IO.getEnv "FLARE_OPERATOR_HISTORY_CONTINUATION") == some "on"
 
@@ -725,6 +729,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- (successor, version): the one map a held successor is sent (own sends)
     let mut ownSends : List (String × Nat) := []
     let mut transit := false
+    prewarmIssuedRef.modify (·.filter fun (p, k, _) => led.entries.any fun e => e.partition == p && e.successor == k && e.phase == .requested)
     for e in led.entries do
       let st ← stateRef.get
       -- the old master's pod is still the one the handover started with: a
@@ -894,6 +899,44 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if let some v := (Lean.Json.parse e.fencedBy).toOption.bind HandoverFence.FencedBy.fromJson? |>.bind (fun f => HandoverFence.parseValue? f.value) then
           Fence.finish crName ns v.approvalId
         fenceFinishedRef.modify (e.hid :: ·)
+      -- SUCCESSOR PREWARM (docs/switch-latency-analysis.md, improvement 2): a PLANNED handover (every ledger
+      -- entry is one; a failover has none) asks the successor to read its hot files into the page cache
+      -- BEFORE V1, and waits for it at most prewarmBoundMs; on a timeout it goes on and the successor is
+      -- as warm as it got (the window is never longer for it). Reads and the wait are in `requested`, so
+      -- the old master keeps serving; the FSM is not stepped meanwhile (V1 is the step that ends `requested`).
+      if e.phase == .requested && succEligible && succR3 && succBinding.isSome && oldSameProcess then
+        let mine := (← prewarmIssuedRef.get).find? fun (p, k, _) => p == e.partition && k == e.successor
+        let issuedMs := mine.bind (·.2.2)
+        let unavailable := !(← prewarmOn) || (mine.isSome && issuedMs.isNone)
+        let reply ← match issuedMs with
+          | some _ => podCmdOf e.successor ns HandoverDrive.prewarmStatusCmd
+          | none => pure none
+        let finished := HandoverDrive.prewarmFinished (reply.bind HandoverDrive.prewarmState)
+        let setIssued := fun (v : Option Nat) =>
+          prewarmIssuedRef.modify fun l => (e.partition, e.successor, v) :: l.filter fun (p, _, _) => p != e.partition
+        match HandoverDrive.prewarmStep true e.phase unavailable issuedMs finished now HandoverDrive.prewarmBoundMs with
+        | .issue =>
+          let r ← podCmdOf e.successor ns HandoverDrive.prewarmCmd
+          let st := r.bind HandoverDrive.prewarmState
+          if st == some "running" || HandoverDrive.prewarmFinished st then
+            setIssued (some now)
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM issued to {e.successor} before V1 (bound {HandoverDrive.prewarmBoundMs} ms): {HandoverDrive.prewarmSummary r}"
+            out := { entries := out.entries ++ [e] }
+            transit := true
+            continue
+          else
+            setIssued none
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM not started on {e.successor} ({HandoverDrive.prewarmSummary r}); V1 is not delayed"
+        | .wait =>
+          out := { entries := out.entries ++ [e] }
+          transit := true
+          continue
+        | .proceed =>
+          if let some t0 := issuedMs then
+            -- timed out: stop the run so its reads do not overlap the window
+            let last ← if finished then pure reply else podCmdOf e.successor ns HandoverDrive.prewarmCancelCmd
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM {if finished then "finished" else "TIMED OUT (cancelled)"} after {now - t0} ms (since start {now - e.startedMs} ms), V1 follows: {HandoverDrive.prewarmSummary last}"
+            setIssued none
       -- V1 observed applied: the drain is read at once on a fresh reading of
       -- the old master, not a whole tick (pods, both execs, sleep) later
       let (e1, act, mid) ← Handover.stepChain cfg e obs fun eMid => do

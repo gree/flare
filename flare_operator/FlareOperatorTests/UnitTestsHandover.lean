@@ -222,6 +222,57 @@ private def recoveryResults : List (String × Bool) := Id.run do
                 && bindingUid "u1|b1|c1" == "u1")]
   return r
 
+/-- Successor prewarm (docs/switch-latency-analysis.md, improvement 2): issued before V1, waited for at most
+    the bound, never on a failover. -/
+private def prewarmResults : List (String × Bool) := Id.run do
+  let bound := HandoverDrive.prewarmBoundMs
+  let pstep := fun (planned : Bool) (ph : Phase) (unavail : Bool) (issued : Option Nat) (fin : Bool) (now : Nat) =>
+    HandoverDrive.prewarmStep planned ph unavail issued fin now bound
+  let runningReply := "STAT prewarm_state running\r\nSTAT prewarm_reason none\r\nSTAT prewarm_bytes_read 1048576\r\nEND\r\n"
+  let doneReply := "STAT prewarm_state done\r\nSTAT prewarm_reason budget\r\nSTAT prewarm_bytes_read 536870912\r\nSTAT prewarm_bytes_skipped_cached 4096\r\nSTAT prewarm_bytes_budget 536870912\r\nSTAT prewarm_files_total 12\r\nSTAT prewarm_files_done 9\r\nSTAT prewarm_files_missing 1\r\nSTAT prewarm_rate_kbps 51200\r\nSTAT prewarm_elapsed_ms 10500\r\nEND\r\n"
+  let mut r : List (String × Bool) := []
+  -- before V1: a requested planned handover that has not asked yet asks; the entry's own V1 step is the one
+  -- that ends `requested`, and from then on (demoting and later) the prewarm is never issued or waited for
+  let o := okObs 2000
+  let (e1, act) := Handover.step { startMs := 30000 } fresh o
+  r := r ++ [("prewarm: issued BEFORE V1 — a requested planned handover asks first, and the step that sends V1 (requested -> demoting, send) is the step the wait gates",
+              pstep true .requested false none false 2000 == .issue
+                && e1.phase == .demoting && act == .send
+                && [Phase.demoting, .draining, .promoting, .committingReplicas, .done, .aborted, .rollingBack].all fun ph =>
+                     pstep true ph false none false 2000 == .proceed && pstep true ph false (some 2000) false 2001 == .proceed)]
+  r := r ++ [("prewarm: asked once, then waited for while it runs (V1 held), V1 follows the moment the run is finished",
+              pstep true .requested false (some 2000) false 2001 == .wait
+                && pstep true .requested false (some 2000) false (2000 + bound - 1) == .wait
+                && pstep true .requested false (some 2000) true 2500 == .proceed
+                && pstep true .requested false (some 2000) true 2000 == .proceed)]
+  -- the bound: the window never waits longer than prewarmBoundMs for it
+  let waits := (List.range (bound + 200)).filter fun dt => pstep true .requested false (some 7000) false (7000 + dt) == .wait
+  r := r ++ [("prewarm: the wait is BOUNDED — still running at issued + bound, V1 goes on (no tick after the bound waits); the bound is 60 s and the wait is never longer than it",
+              bound == 60000
+                && pstep true .requested false (some 7000) false (7000 + bound) == .proceed
+                && pstep true .requested false (some 7000) false (7000 + bound + 5000) == .proceed
+                && waits.length == bound
+                && waits.all (· < bound))]
+  r := r ++ [("prewarm: NOT on a failover — a handover that is not planned (no entry: failover, drain without a handover) never issues nor waits, whatever the state; a successor that cannot be asked (no op, unreadable reply, switch off) does not delay V1",
+              [Phase.requested, .demoting, .promoting, .done].all (fun ph =>
+                  pstep false ph false none false 2000 == .proceed
+                    && pstep false ph false (some 2000) false 2001 == .proceed)
+                && pstep true .requested true none false 2000 == .proceed
+                && pstep true .requested true (some 2000) false 2001 == .proceed)]
+  r := r ++ [("prewarm: flared command lines and reply parsing — `prewarm start 0 <bound ms>` (budget and rate flared's defaults), status and cancel; done/aborted end the wait, running/idle/no reply do not",
+              HandoverDrive.prewarmCmd == "prewarm start 0 60000"
+                && HandoverDrive.prewarmStatusCmd == "prewarm status" && HandoverDrive.prewarmCancelCmd == "prewarm cancel"
+                && HandoverDrive.prewarmState runningReply == some "running"
+                && HandoverDrive.prewarmState doneReply == some "done"
+                && HandoverDrive.prewarmState "SERVER_ERROR prewarm_no_files\r\n" == none
+                && HandoverDrive.prewarmFinished (some "done") && HandoverDrive.prewarmFinished (some "aborted")
+                && !HandoverDrive.prewarmFinished (some "running") && !HandoverDrive.prewarmFinished (some "idle")
+                && !HandoverDrive.prewarmFinished none)]
+  r := r ++ [("prewarm: the log line carries the run's stats (state/reason, bytes read and already cached, budget, files, rate, flared's elapsed time); no reply says so",
+              HandoverDrive.prewarmSummary (some doneReply) == "done/budget, read 536870912 B, already cached 4096 B, budget 536870912 B, files 9/12 (1 gone), rate 51200 KB/s, flared elapsed 10500 ms"
+                && HandoverDrive.prewarmSummary none == "no reply")]
+  return r
+
 -- the checks are one long `do` (each `r := r ++ …` nests the rest): past
 -- ~70 of them the default recursion depth is exceeded
 set_option maxRecDepth 4096 in
@@ -854,6 +905,7 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.heldSuccessors ccfg hNow [{ armedSent with fullSent := true, successorArmed := false }] [] [] 41 == [])]
   r := r ++ recoveryResults
   r := r ++ chainResults
+  r := r ++ prewarmResults
   return r
 
 end FlareOperator.UnitTestsHandover

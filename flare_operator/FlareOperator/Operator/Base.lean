@@ -521,6 +521,11 @@ initialize rollingHandoverRef : IO.Ref (List (String × String)) ← IO.mkRef []
     in `requested` logs it when it changes, not on every tick (review of
     644b3b8). -/
 initialize handoverHeldLogRef : IO.Ref (List (Nat × String)) ← IO.mkRef []
+/-- the successor prewarms of planned handovers still in `requested`: (partition, successor, monotonic ms the
+    `prewarm start` was issued; none = nothing (more) to wait for: refused, unreadable, finished or timed out).
+    Dropped when the entry leaves `requested` or changes successor. Per process: a restarted operator asks
+    again; pages already resident are skipped by flared, so the second run is short. -/
+initialize prewarmIssuedRef : IO.Ref (List (Nat × String × Option Nat)) ← IO.mkRef []
 /-- Active masters whose pod was NOT Terminating when this pass's handover
     step read the pods. The FSM reads the pods again later in the pass; a
     master deleted in between must not be taken by the one-map drain before

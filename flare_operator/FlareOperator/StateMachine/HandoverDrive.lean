@@ -545,4 +545,57 @@ structure ReleaseDue where
     exact armed map. -/
 def pendingGraceMs : Nat := 30000
 
+-- ═══════════════════════════════════════════════════════════════════════
+-- SUCCESSOR PREWARM (docs/switch-latency-analysis.md, improvement 2)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- How long a planned handover waits, before V1, for the successor's page
+    cache to be warmed (flared `prewarm`). On expiry the handover goes on
+    with the successor as warm as it got: the window never grows by it. -/
+def prewarmBoundMs : Nat := 60000
+
+/-- flared's own deadline of the run: the wait's bound, so a run the operator
+    stopped following ends by itself at the same time. Budget 0 = flared's
+    default (the block cache size, capped by free memory); the rate is flared's
+    default (50 MB/s). -/
+def prewarmCmd : String := s!"prewarm start 0 {prewarmBoundMs}"
+def prewarmStatusCmd : String := "prewarm status"
+def prewarmCancelCmd : String := "prewarm cancel"
+
+/-- `idle` / `running` / `done` / `aborted`; none = no such line (an old
+    flared that answers `ERROR`, an unreadable reply). -/
+def prewarmState (out : String) : Option String := statLine out "prewarm_state"
+
+/-- The run is over (done or aborted: either way flared reads nothing more). -/
+def prewarmFinished (state : Option String) : Bool := state == some "done" || state == some "aborted"
+
+/-- One line for the handover log: what the run did (from a `prewarm status` / `cancel` reply). -/
+def prewarmSummary (out : Option String) : String :=
+  match out with
+  | none => "no reply"
+  | some o =>
+    let g := fun (k : String) => (statLine o s!"prewarm_{k}").getD "?"
+    s!"{g "state"}/{g "reason"}, read {g "bytes_read"} B, already cached {g "bytes_skipped_cached"} B, budget {g "bytes_budget"} B, files {g "files_done"}/{g "files_total"} ({g "files_missing"} gone), rate {g "rate_kbps"} KB/s, flared elapsed {g "elapsed_ms"} ms"
+
+inductive PrewarmStep
+  | issue     -- send `prewarm start` to the successor now
+  | wait      -- running: V1 is not sent yet
+  | proceed   -- nothing to wait for: V1 may go
+  deriving Repr, BEq
+
+/-- What the handover does about the prewarm this tick.
+    * only a PLANNED handover prewarms (`planned`: the ledger's entries — a
+      failover has none and never reaches here), and only before V1
+      (`phase = requested`): once the demote is out nothing waits for a cache;
+    * the command is issued once (`issuedMs`), then waited for until the run
+      is `finished` or `boundMs` has passed since it was issued;
+    * a successor that cannot be asked (`unavailable`: no `prewarm` op, the
+      reply unreadable, the switch off) proceeds at once. -/
+def prewarmStep (planned : Bool) (phase : Handover.Phase) (unavailable : Bool)
+    (issuedMs : Option Nat) (finished : Bool) (nowMs boundMs : Nat) : PrewarmStep :=
+  if !planned || phase != .requested || unavailable then .proceed
+  else match issuedMs with
+    | none => .issue
+    | some t0 => if finished || nowMs >= t0 + boundMs then .proceed else .wait
+
 end FlareOperator.HandoverDrive

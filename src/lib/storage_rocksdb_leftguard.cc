@@ -180,6 +180,7 @@ storage_rocksdb::left_guard_status storage_rocksdb::get_left_guard_status() {
 	}
 	r.record_missing_tolerated = this->_lg_record_missing_tolerated;
 	r.foreign_record = this->_lg_foreign_record;
+	r.identity_reason = this->_lg_identity_reason;
 	pthread_mutex_unlock(&this->_lg_mutex);
 	copy_state::record cs;
 	r.record_present = this->get_copy_state(cs);
@@ -208,6 +209,7 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 	this->_lg_marker_present = false;
 	this->_cs_present = false;
 	this->_lg_foreign_record = false;
+	this->_lg_identity_reason.clear();
 
 	// G1: the marker
 	left_fence::marker m;
@@ -228,10 +230,47 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 		detail = "marker: " + mwhy;
 	}
 
-	// this copy's own identity (the reserved key and the COPY_ID file): what a record or a detail key must name to be about it
+	// emptiness of the default family: an empty copy has no record or detail key to judge, and is given its identity by this open (G1)
+	bool db_empty;
+	{
+		rocksdb::Iterator* it = this->_db->NewIterator(this->_read_options, this->_cf_default != NULL ? this->_cf_default : this->_db->DefaultColumnFamily());
+		it->SeekToFirst();
+		db_empty = !it->Valid() && it->status().ok();
+		delete it;
+	}
+
+	// this copy's own identity (the reserved key and the COPY_ID file): what a record or a detail key must name to be about it.
+	// Each source is present(value) / absent (NotFound, ENOENT) / unreadable (any other error, a short read, an empty value): an
+	// identity that was not obtained is not "no identity to compare with".
+	enum ident { id_present, id_absent, id_unreadable };
 	string own_key_id, own_file_id;
-	const bool own_key_ok = this->_db->Get(this->_read_options, kCopyIdKey, &own_key_id).ok();
-	copy_fs::read_small_file_status(this->_data_path + "/" + copy_fs::kCopyIdFile, own_file_id, NULL);
+	ident key_st;
+	{
+		const rocksdb::Status ks = this->_db->Get(this->_read_options, kCopyIdKey, &own_key_id);
+		key_st = ks.IsNotFound() ? id_absent : (!ks.ok() || own_key_id.empty() ? id_unreadable : id_present);
+	}
+	ident file_st;
+	{
+		const copy_fs::file_status fs = copy_fs::read_small_file_status(this->_data_path + "/" + copy_fs::kCopyIdFile, own_file_id, NULL);
+		file_st = fs == copy_fs::file_absent ? id_absent : (fs == copy_fs::file_error || own_file_id.empty() ? id_unreadable : id_present);
+	}
+	// The reserved key lives in the same DB as the record and the detail key: with the key present, the identity is proven when the
+	// COPY_ID file agrees with it, or is absent (a restore that left no marker: the copy is reported inconsistent by the open and
+	// is replaced by a verified rebuild, which a frozen copy could not take part in). Everything else on a non-empty DB (the key
+	// absent or unreadable, the file unreadable, the two disagreeing) leaves the classifier unable to tell whether a record or a
+	// detail key is about this copy: fail closed. Whatever is short of both sources agreeing is reported in stats.
+	const bool both_agree = key_st == id_present && file_st == id_present && own_key_id == own_file_id;
+	const bool identity_proven = both_agree || (key_st == id_present && file_st == id_absent);
+	const bool identity_unprovable = !db_empty && !identity_proven;
+	if (!db_empty && !both_agree) {
+		static const char* const names[] = {"present", "absent", "unreadable"};
+		in.identity_reason = key_st == id_present && file_st == id_present ? string("key_file_disagree")
+			: string("key_") + names[key_st] + ",file_" + names[file_st];
+		this->_lg_identity_reason = in.identity_reason;
+		if (identity_unprovable) {
+			log_warning("old master guard: this copy's own identity is not proven (%s): a copy state record or a detail key found is not taken as evidence about it", in.identity_reason.c_str());
+		}
+	}
 
 	// G2: the copy state record, and what it must agree with
 	string raw;
@@ -249,11 +288,14 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 			detail = "copy state: " + cwhy;
 		} else {
 			// the record names THIS copy and does not claim more writes than the DB has seen
-			const string& key_id = own_key_id;
-			const string& file_id = own_file_id;
-			const bool ks_ok = own_key_ok;
 			const uint64_t latest = this->_db->GetLatestSequenceNumber();
-			if ((ks_ok && cr.copy_id != key_id) || (!file_id.empty() && cr.copy_id != file_id)) {
+			if (identity_unprovable) {
+				// this copy's identity is not known: the record cannot be shown to be about it, so it is not taken (as a record of
+				// another copy is not), and nothing may call the copy ok on it
+				in.record.st = left_guard::ev_absent;
+				this->_lg_foreign_record = true;
+				in.identity_unprovable_evidence = true;
+			} else if (cr.copy_id != own_key_id) {
 				// A record of ANOTHER copy: it got here as an ordinary key (a binary that did not know the key applied a
 				// master's record from its stream, or a source's key came with files) and says nothing about this copy: a
 				// record names the copy it describes. It is not evidence, and is not trusted either: this copy is judged as
@@ -261,7 +303,7 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 				// key still count (they name this copy or they are broken evidence).
 				in.record.st = left_guard::ev_absent;
 				this->_lg_foreign_record = true;
-				log_warning("old master guard: the copy state record names copy %s, this copy is %s: ignored as another copy's", cr.copy_id.c_str(), ks_ok ? key_id.c_str() : file_id.c_str());
+				log_warning("old master guard: the copy state record names copy %s, this copy is %s: ignored as another copy's", cr.copy_id.c_str(), own_key_id.c_str());
 			} else if (latest < cr.seq_before + cr.n_ops) {
 				in.record.st = left_guard::ev_invalid;
 				detail = "copy state: the DB is at sequence " + boost::lexical_cast<string>(latest) + ", before the record (" + boost::lexical_cast<string>(cr.seq_before + cr.n_ops) + "): rolled back";
@@ -294,11 +336,15 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 		if (is.fail() || (is >> extra) || ver != "v1" || hid.empty() || copy.empty()) {
 			in.pending.st = left_guard::ev_invalid;
 			detail = "left_pending: malformed";
-		} else if ((own_key_ok && copy != own_key_id) || (!own_file_id.empty() && copy != own_file_id)) {
+		} else if (identity_unprovable) {
+			in.pending.st = left_guard::ev_absent;
+			this->_lg_foreign_record = true;
+			in.identity_unprovable_evidence = true;
+		} else if (copy != own_key_id) {
 			// another copy's detail key (applied as an ordinary key by a binary that did not know it): not about this copy
 			in.pending.st = left_guard::ev_absent;
 			this->_lg_foreign_record = true;
-			log_warning("old master guard: the left_pending key names copy %s, this copy is %s: ignored as another copy's", copy.c_str(), own_key_ok ? own_key_id.c_str() : own_file_id.c_str());
+			log_warning("old master guard: the left_pending key names copy %s, this copy is %s: ignored as another copy's", copy.c_str(), own_key_id.c_str());
 		} else {
 			in.pending.st = left_guard::ev_valid;
 			in.pending.hid = hid;
@@ -308,15 +354,8 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 	}
 
 	// emptiness of the default family, and the COPY_ID file
-	{
-		rocksdb::Iterator* it = this->_db->NewIterator(this->_read_options, this->_cf_default != NULL ? this->_cf_default : this->_db->DefaultColumnFamily());
-		it->SeekToFirst();
-		in.db_empty = !it->Valid() && it->status().ok();
-		delete it;
-		string f;
-		const copy_fs::file_status fs = copy_fs::read_small_file_status(this->_data_path + "/" + copy_fs::kCopyIdFile, f, NULL);
-		in.copy_id_file_present = fs != copy_fs::file_absent;
-	}
+	in.db_empty = db_empty;
+	in.copy_id_file_present = file_st != id_absent;
 	in.enforce_missing_record = left_guard::kEnforceMissingRecord;
 	{
 		struct stat rst;
@@ -444,10 +483,10 @@ int storage_rocksdb::_persist_copy_id(const string& id, bool keep_kind) {
 	if (kind != copy_state::kKindLeftPending) {
 		// a copy that is not (any more) the one a window was prepared for carries no trace of it
 		string v;
-		if (this->_db->Get(this->_read_options, kLeftPendingKey, &v).ok()) {
+		if (!this->_db->Get(this->_read_options, kLeftPendingKey, &v).IsNotFound()) {
 			b.Delete(kLeftPendingKey);
 		}
-		if (this->_db->Get(this->_read_options, kLeftRejoinKey, &v).ok()) {
+		if (!this->_db->Get(this->_read_options, kLeftRejoinKey, &v).IsNotFound()) {
 			b.Delete(kLeftRejoinKey);
 		}
 	}

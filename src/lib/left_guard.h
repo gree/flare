@@ -89,7 +89,11 @@ struct inputs {
 	// this very open. What the checkpoint carries of the copy state record and of a window's detail key belongs to the copy it
 	// was taken from, so neither is evidence about this one. A LEFT_FENCE marker in data_dir still is.
 	bool restored_copy;
-	inputs(): db_empty(true), copy_id_file_present(false), enforce_missing_record(kEnforceMissingRecord), restored_copy(false) {}
+	// This copy's own identity is not proven on a non-empty DB (a source absent or unreadable, or the two disagree), and a copy state
+	// record or a detail key was found and therefore not taken as evidence: nothing may call the copy ok on that. The marker still counts.
+	bool identity_unprovable_evidence;
+	string identity_reason;
+	inputs(): db_empty(true), copy_id_file_present(false), enforce_missing_record(kEnforceMissingRecord), restored_copy(false), identity_unprovable_evidence(false) {}
 };
 
 struct decision {

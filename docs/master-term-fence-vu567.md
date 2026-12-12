@@ -173,3 +173,11 @@ operator 側の追加 CPU は N に比例（thread 生成が支配的）。flare
 - `operator_seen_at` の更新が応答より前であること（新 op の実装で決める。E2E で確認）。
 - 専用 timer の中の `step` と pass の `reachVerdict` 参照（ref の更新順序・`reachPodIdRef` との整合）。
 - member ゲートの `Mem` の履歴の置き場所（in-memory。operator 再起動で失う → settle の後に再構築）。
+
+---
+
+## 改訂 8 の追記（reviewer の changes requested。P1 / P2）
+
+- **P1（heartbeat の成功の定義）**: 上の V-U7 は「成功は有効な `HB` または旧 flared の `op_error`」としていたが、`op_error`（未知 op・引数不正）は node が `operator_seen_at` を更新する**前**に返りうる。よって「operator が到達した」と「node が fresh になった」は一致しない。改訂 8 は `reached`（生存。streak 用。今と同じ）と `freshEvidence`（`hb_since`・settle・resume の根拠。**node が更新した後に返し、更新後の age を載せた有効な `HB` だけ**）を分け、能力ゲート（`STAT lease_cap ≥ 1` が「検査→更新→応答」と `repl_lease_query` の宣言）、旧版の扱い（旧版が member の partition の M は再開しない／旧版の後継の昇格に settle を要求しない）、展開順を設計書 §I-3 O3.1・§I-2.7 に書いた。上の V-U7 の「probe は heartbeat に置換できる」は、**能力ありの node は HB、旧版は `version` の probe**に読み替える。
+- **P2（member 集合）**: V-U5 の結論（O4.2 の member は M の map の p の master と slave のみ）に、設計書の §I-4.2.1 の部分分断 3・§I-3 O4.2-4（単独 master）が合っていなかったので統一した。
+- 試験: `UnitTestsMasterTermHB.lean`（動作に未接続のモデル。operator 側の分類・検証・settle・resume の判定を固定する）。flared 側（HB handler の順序）は S2 の cutter test（設計書 §I-7.2 (6)）。

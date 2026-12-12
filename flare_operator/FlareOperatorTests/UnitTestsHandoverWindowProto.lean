@@ -444,6 +444,13 @@ def results : List (String × Bool) := Id.run do
                 && !WindowProto.writeAheadOnly a2 12
                 && a3.attempt == wa.attempt + 1 && hid3 != wa.hid
                 && (HandoverDrive.casAllowed (stored wa) (WindowProto.writeAheadEntry a3 hid3) 0).toBool)]
+  r := r ++ [("S10 sequence (leader lease taken mid-handover, window off: E2E 48936543910 tmpfs variant): a legacy ordered-handover entry (generation 0, no hid) is in no phase a window takeover or a write-ahead-only entry, whatever generation the process holds, so the next leader's ordinary steps carry it and the S-F4 takeover / write-ahead paths never touch it",
+              let leg := { win with attempt := 1, v1 := some 8, v2 := none, vBack := none, gen := 0, hid := "", toEpoch := "", prepared := [] }
+              let phases := [Handover.Phase.requested, .demoting, .draining, .committingReplicas, .promoting, .rollingBack, .aborted, .done]
+              phases.all fun ph =>
+                let x := { leg with phase := ph }
+                [0, 1, 12].all fun g =>
+                  !WindowProto.needsTakeover x g && !WindowProto.writeAheadOnly x g)]
   r := r ++ [("S-F4 sequence (E2E 48923547627): the rebase keeps no V1 of another old pod or of a handover whose V2 / V1' was sent, and nothing from a stored entry that is over; a V1 the store holds is never replaced; the fill-in of a missing V1 is the only widening of the re-handover write (another V1 still refused)",
               let st1 := { win with phase := .demoting, attempt := 1, v1 := none, v2 := none, vBack := none, gen := 1 }
               let mem := { st1 with attempt := 2, v1 := some 8 }

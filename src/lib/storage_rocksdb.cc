@@ -204,6 +204,7 @@ storage_rocksdb::storage_rocksdb(
 	_rebuild_stale_discarded(0),
 	_corrupted(false),
 	_curr_items(0),
+	_count_exact(false),
 	_resync_failure_count(0),
 	_resync_failure_threshold(0),
 	_wal_max_batch_bytes(0),
@@ -1218,6 +1219,15 @@ void storage_rocksdb::_write_count_record() {
 	if (!this->_count_record_on_close || this->_db == NULL || this->_staging) {
 		return;
 	}
+	if (!this->_count_exact) {
+		// the count is not known exact: no record, and none left behind that
+		// a later open could take for one
+		rocksdb::Status ds = this->_db->Delete(rocksdb::WriteOptions(), kCountRecordKey);
+		if (!ds.ok()) {
+			log_warning("count record: stale record not deleted (%s); its sequence no longer matches, the next open scans", ds.ToString().c_str());
+		}
+		return;
+	}
 	// close() runs after the request threads stopped, so nothing writes
 	// between the three steps. The order matters: the sequence is read FIRST,
 	// so a write that slipped in would move the record's own sequence away
@@ -1278,7 +1288,7 @@ bool storage_rocksdb::_count_live_keys(uint64_t& out) {
 			out++;
 		}
 	}
-	const bool ok = it->status().ok();
+	const bool ok = it->status().ok() && !this->_count_scan_fail_for_test;
 	delete it;
 	return ok;
 }
@@ -1290,6 +1300,7 @@ void storage_rocksdb::_seed_curr_items_by_scan(const char* why) {
 	if (ok && exact > 0) {
 		this->_curr_items.add(exact);
 	}
+	this->_count_exact = ok;
 	log_notice("curr_items seeded by an exact scan (%s): %llu live key(s)%s", why, (unsigned long long)exact, ok ? "" : " (scan FAILED -> 0)");
 }
 
@@ -1553,6 +1564,7 @@ void storage_rocksdb::_dc_seed(const char* why, bool allow_record) {
 		}
 		__atomic_store_n(&this->_dc_on, 1, __ATOMIC_RELEASE);
 		__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+		this->_count_exact = true;
 		log_notice("curr_items from the durable counter (%s): %llu live key(s), no scan", why, (unsigned long long)n);
 		return;
 	}
@@ -1589,6 +1601,7 @@ void storage_rocksdb::_dc_seed(const char* why, bool allow_record) {
 		this->_curr_items.add(count);
 	}
 	__atomic_store_n(&this->_dc_exact, ok ? 1 : 0, __ATOMIC_RELEASE);
+	this->_count_exact = ok;	// the clean-shutdown record at close is written only from an exact count
 	if (!ok) {
 		return;			// a count that was not established is never recorded as exact
 	}
@@ -3316,6 +3329,8 @@ int storage_rocksdb::truncate(int b) {
 	// drift, but the storage error listener escalates anyway.
 	if (r == 0) {
 		this->_curr_items.sub(this->_curr_items.fetch());
+	} else {
+		this->_count_exact = false;
 	}
 
 	// Advance the epoch BEFORE releasing the whole-lock, so no reader can
@@ -5539,21 +5554,16 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 		bool swap_scanned = false;
 		{
 			uint64_t exact = 0;
-			rocksdb::ReadOptions ro = this->_read_options;
-			ro.fill_cache = false;
-			rocksdb::Iterator* it = this->_db->NewIterator(ro);
 			this->_dc_scans.incr();
-			for (it->SeekToFirst(); it->Valid(); it->Next()) {
-				if (!is_reserved_key(it->key().ToString())) {
-					exact++;
-				}
-			}
-			swap_scanned = it->status().ok();
-			delete it;
+			swap_scanned = this->_count_live_keys(exact);
 			this->_curr_items.sub(this->_curr_items.fetch());
-			if (exact > 0) this->_curr_items.add(exact);
-			swap_exact = exact;
+			if (swap_scanned && exact > 0) this->_curr_items.add(exact);
+			swap_exact = swap_scanned ? exact : 0;
+			this->_count_exact = swap_scanned;
 			__atomic_store_n(&this->_dc_exact, swap_scanned ? 1 : 0, __ATOMIC_RELEASE);
+			if (!swap_scanned) {
+				log_warning("snapshot install: the exact key scan failed -> count 0, not exact; no count record at close", 0);
+			}
 		}
 
 		this->_clear_header_cache();
@@ -6038,6 +6048,7 @@ int storage_rocksdb::_emergency_reopen_empty(const char* who) {
 		return -1;
 	}
 	this->_curr_items.sub(this->_curr_items.fetch());
+	this->_count_exact = false;
 	this->_dc_seed_empty("emergency reopen on an empty copy");
 	this->_clear_header_cache();
 	this->_corrupted = false;
@@ -6072,6 +6083,7 @@ int storage_rocksdb::hard_reset() {
 		}
 		// Empty DB: reset the live-key counter and clear the corruption latch.
 		this->_curr_items.sub(this->_curr_items.fetch());
+		this->_count_exact = false;
 		this->_clear_header_cache();
 		this->_corrupted = false;
 		this->_hard_reset.incr();
@@ -6167,6 +6179,7 @@ int storage_rocksdb::quarantine_reset(string& moved_to) {
 			}
 		}
 		this->_curr_items.sub(this->_curr_items.fetch());
+		this->_count_exact = false;
 		this->_clear_header_cache();
 		this->_corrupted = false;
 		this->_hard_reset.incr();

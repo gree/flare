@@ -1,5 +1,7 @@
 # master term fence (P7) 実装前の検証 V-T1〜V-T13（コード確認・結果・設計への影響）
 
+> **改訂 5（範囲訂正、2026-12-13）**: 昇格に fence 証拠を要求する前提（§3 V-T13 のゲート、F2・F3・F10、D5・D7〜D9、§4 の「証拠が無ければ止める」）は**撤回**。昇格は規則 12 のまま。V-T ごとの有効／不要の再分類と P-1〜P-8 の新しい扱いは `design-master-term-fence.md` §I-6。本書の事実の確認（file:line）自体は有効。V-T13 の参照モデルの試験は休眠（接続しない）。
+
 > **状態**: 実装前の検証記録。**本番の挙動は変えない**（このコミットが足すのは本書と、事実を固定する単体試験だけ。どの試験も実装に接続していない）。
 > **対象設計**: `docs/design-master-term-fence.md`（rev 4、`d6b0c04e`、reviewer 承認済み）。ユーザー決定（2026-12-12）: 到達できない旧 master がいて終了も証明できないときは、届く slave を**昇格しない**。partition は停止し、旧 master に届くようになってから fence して切替（または旧 master のまま復帰）。人の fence-attest は非常時の経路として残す。
 > **基準コード**: `d6b0c04e` のツリー（flared は `src/`、operator は `flare_operator/FlareOperator/`）。

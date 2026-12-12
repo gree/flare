@@ -921,4 +921,115 @@ namespace test_left_guard_disk
 		cppcut_assert_equal(true, cc.find("this->_persist_copy_id(id, false)") != string::npos);
 		cppcut_assert_equal(true, cc.find("this->_persist_copy_id(next, true)") != string::npos);
 	}
+
+	void none_dir(const char*) {}
+
+	// ---- the copy's own identity as a tri-state (review of 79ed7db5, P1) ----------------------------------------------------
+
+	const string K_ID = storage_rocksdb::kCopyIdKey;
+
+	struct id_damage {
+		const char* name;
+		bool proven;		// the identity is still proven after the damage
+		const char* want_reason;
+		bool fault_file;	// COPY_ID read fails with EIO while the copy is opened
+		void (*apply)(const char* dir);
+	};
+
+	void id_key_absent(const char* dir) { raw_db r(dir); r.del(K_ID); }
+	void id_file_absent(const char* dir) { unlink((string(dir) + "/flare.rocksdb/" + copy_fs::kCopyIdFile).c_str()); }
+	void id_both_absent(const char* dir) { id_key_absent(dir); id_file_absent(dir); }
+	void id_key_empty(const char* dir) { raw_db r(dir); r.put(K_ID, ""); }
+	void id_file_empty(const char* dir) { spit(string(dir) + "/flare.rocksdb/" + copy_fs::kCopyIdFile, ""); }
+	void id_disagree(const char* dir) { spit(string(dir) + "/flare.rocksdb/" + copy_fs::kCopyIdFile, "another-copy:1"); }
+
+	// a non-empty serving copy, closed; the record and the identity are this copy's
+	void make_serving_disk(const char* dir, string& id, string& record) {
+		storage_rocksdb* s = open_db(dir, true);
+		for (int i = 0; i < 10; i++) {
+			char k[32];
+			snprintf(k, sizeof(k), "key%03d", i);
+			cppcut_assert_equal(0, left_test::set_string(s, k, "v"));
+		}
+		cppcut_assert_equal(0, s->note_role_serving());
+		id = s->get_copy_id();
+		record = s->get_copy_state_text();
+		destroy(s);
+	}
+
+	void test_an_identity_that_is_not_proven_takes_no_record_or_detail_as_evidence()
+	{
+		const id_damage damages[] = {
+			{"none", true, "", false, none_dir},
+			{"key absent", false, "key_absent,file_present", false, id_key_absent},
+			{"file absent (the key names the copy)", true, "key_present,file_absent", false, id_file_absent},
+			{"both absent", false, "key_absent,file_absent", false, id_both_absent},
+			{"key unreadable (empty value)", false, "key_unreadable,file_present", false, id_key_empty},
+			{"file unreadable (empty)", false, "key_present,file_unreadable", false, id_file_empty},
+			{"file unreadable (EIO)", false, "key_present,file_unreadable", true, none_dir},
+			{"key and file disagree", false, "key_file_disagree", false, id_disagree},
+		};
+		// who the evidence names: this copy / another copy / nothing
+		const char* whose[] = {"this copy's record", "another copy's record", "this copy's detail", "another copy's detail", "no record, no detail"};
+		for (size_t d = 0; d < sizeof(damages) / sizeof(damages[0]); d++) {
+			for (size_t w = 0; w < sizeof(whose) / sizeof(whose[0]); w++) {
+				const string what = string(damages[d].name) + " / " + whose[w];
+				string id, record;
+				make_serving_disk(dir_a, id, record);
+				cs::record rec;
+				string why;
+				cppcut_assert_equal(true, cs::parse(record, rec, why));
+				{
+					raw_db r(dir_a);
+					if (w == 0 || w == 1) {
+						rec.copy_id = w == 0 ? id : string("the-masters-copy:1");
+						r.put(K_STATE, cs::serialize(rec));
+					} else {
+						r.del(K_STATE);
+						if (w == 2 || w == 3) {
+							r.put(K_DETAIL, "v1 p0-a1-9 " + (w == 2 ? id : string("the-masters-copy:1")) + " E m i 5 0");
+						}
+					}
+				}
+				damages[d].apply(dir_a);
+				if (damages[d].fault_file) copy_fs::set_read_fault_for_test(copy_fs::kCopyIdFile, EIO);
+				storage_rocksdb* s = new storage_rocksdb(dir_a, 32, 4, 16, 4, 2, 86400, 1024);
+				live.insert(s);
+				cppcut_assert_equal(0, s->open());
+				copy_fs::clear_read_faults_for_test();
+				const storage_rocksdb::left_guard_status st = s->get_left_guard_status();
+				const bool evidence = w != 4;
+				if (damages[d].proven) {
+					// the control: with the identity proven, this copy's evidence counts and another copy's is ignored
+					if (st.identity_reason != damages[d].want_reason) cut_fail("%s: the reason is [%s], expected [%s]", what.c_str(), st.identity_reason.c_str(), damages[d].want_reason);
+					const bool foreign = w == 1 || w == 3;
+					if (st.foreign_record != foreign) cut_fail("%s: foreign_record is %d", what.c_str(), st.foreign_record);
+				} else {
+					if (st.identity_reason != damages[d].want_reason) {
+						cut_fail("%s: the reason is [%s], expected [%s]", what.c_str(), st.identity_reason.c_str(), damages[d].want_reason);
+					}
+					if (evidence) {
+						// a record or a detail key was found: never ok, whoever it names
+						if (st.state == "ok") cut_fail("%s: the copy is ok on a record or a detail key it cannot prove to be its own", what.c_str());
+						if (st.state != "unknown") cut_fail("%s: the state is %s, expected unknown", what.c_str(), st.state.c_str());
+						if (st.why.compare(0, 24, "own_identity_unprovable:") != 0) cut_fail("%s: the reason is [%s]", what.c_str(), st.why.c_str());
+						if (!st.foreign_record) cut_fail("%s: the record / detail is not reported as not taken", what.c_str());
+						check_every_point_refuses(s, what);
+					} else if (st.foreign_record) {
+						cut_fail("%s: nothing was found, yet something is reported as not taken", what.c_str());
+					}
+				}
+				destroy(s);
+			}
+		}
+	}
+
+	void test_a_marker_is_still_evidence_when_the_identity_is_not_proven()
+	{
+		make_fenced_disk(dir_a);
+		id_both_absent(dir_a);
+		storage_rocksdb* s = open_db(dir_a);
+		cppcut_assert_equal(string("broken"), string(s->get_left_guard_status().state));
+		destroy(s);
+	}
 }

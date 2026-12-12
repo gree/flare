@@ -44,8 +44,14 @@ decision make(state s, const string& why) {
 
 decision classify(const inputs& in) {
 	const marker_in& m = in.marker;
-	const record_in& r = in.record;
-	const pending_in& p = in.pending;
+	record_in r = in.record;
+	pending_in p = in.pending;
+	if (in.restored_copy) {
+		// the checkpoint's own record and detail key are another copy's: not evidence (the open mints this copy's identity and
+		// rewrites the record). Unreadable media stay evidence of the medium, a marker in data_dir stays evidence of data_dir.
+		if (r.st == ev_valid || r.st == ev_invalid) r = record_in();
+		if (p.st == ev_valid || p.st == ev_invalid) p = pending_in();
+	}
 
 	// 1. G4: a medium that cannot be read, or does not fit its own digest
 	if (m.st == ev_unreadable) return make(st_broken, "marker_unreadable");
@@ -85,6 +91,9 @@ decision classify(const inputs& in) {
 	if (has_pending) return make(st_broken, "left_pending_key_without_copy_state");
 	if (in.db_empty && !in.copy_id_file_present) {
 		return make(st_ok, "new_copy");
+	}
+	if (in.restored_copy) {
+		return make(st_ok, "restored_copy");
 	}
 	if (in.enforce_missing_record) {
 		return make(st_unknown, "copy_state_missing");

@@ -504,6 +504,49 @@ namespace test_left_guard_disk
 		destroy(master);
 	}
 
+	void test_a_copy_restored_from_a_backup_of_a_prepared_master_is_a_new_ordinary_copy()
+	{
+		// a checkpoint taken while the master was prepared for a window (P0) carries the left_pending record and the detail key
+		storage_rocksdb* master = open_db(dir_a, true);
+		cppcut_assert_equal(0, left_test::set_string(master, "k", "v"));
+		cppcut_assert_equal(0, master->note_role_serving());
+		storage_rocksdb::fence_snapshot snap;
+		string res;
+		cppcut_assert_equal(0, master->history_fence_install(5, snap, res));
+		storage_rocksdb::left_window_args a;
+		a.hid = "p0-a1-9"; a.gen = 5; a.partition = 0; a.leader_epoch = 7; a.map_version = 12;
+		a.from_epoch = master->get_source_epoch(); a.left_copy_id = master->get_copy_id();
+		a.left_master_id = master->get_master_id(); a.left_incarnation = master->get_incarnation();
+		a.succ_master_id = a.left_master_id; a.succ_incarnation = "i"; a.succ_copy_id = "s:1";
+		cppcut_assert_equal(0, master->left_pending(a, res));
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cppcut_assert_equal(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		const string master_id = master->get_copy_id();
+		// put the checkpoint's files where a restore puts them, with the RESTORED marker
+		cut_remove_path(dir_b, NULL);
+		mkdir(dir_b, 0700);
+		cppcut_assert_equal(0, system(("mkdir -p '" + string(dir_b) + "/flare.rocksdb' && cp -a '" + cp_path + "'/. '" + dir_b + "/flare.rocksdb'/").c_str()));
+		spit(string(dir_b) + "/flare.rocksdb/RESTORED", "restored\n");
+		master->remove_snapshot_checkpoint(cp_path);
+		storage_rocksdb* r = open_db(dir_b);
+		cppcut_assert_equal(string("ok"), string(r->get_left_guard_status().state));
+		cs::record rec;
+		cppcut_assert_equal(true, r->get_copy_state(rec));
+		cppcut_assert_equal(string("replica"), rec.kind);
+		cppcut_assert_equal(r->get_copy_id(), rec.copy_id);
+		cppcut_assert_equal(true, r->get_copy_id() != master_id);
+		string v;
+		cppcut_assert_equal(false, reserved(r, storage_rocksdb::kLeftPendingKey, v));
+		check_nothing_refuses(r, "restored copy");
+		destroy(r);
+		r = open_db(dir_b);
+		cppcut_assert_equal(string("ok"), string(r->get_left_guard_status().state));
+		cppcut_assert_equal(false, r->get_left_guard_status().record_missing_tolerated);
+		destroy(r);
+		destroy(master);
+	}
+
 	void test_a_seeded_swap_does_the_same_in_its_restore_batch()
 	{
 		storage_rocksdb* master = open_db(dir_a, true);

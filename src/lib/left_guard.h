@@ -85,7 +85,11 @@ struct inputs {
 	bool db_empty;				// no key at all in the default family
 	bool copy_id_file_present;	// data_dir/.../COPY_ID exists
 	bool enforce_missing_record;
-	inputs(): db_empty(true), copy_id_file_present(false), enforce_missing_record(kEnforceMissingRecord) {}
+	// A RESTORED marker is in the copy: its files were put there from a backup checkpoint and it is given a NEW identity by
+	// this very open. What the checkpoint carries of the copy state record and of a window's detail key belongs to the copy it
+	// was taken from, so neither is evidence about this one. A LEFT_FENCE marker in data_dir still is.
+	bool restored_copy;
+	inputs(): db_empty(true), copy_id_file_present(false), enforce_missing_record(kEnforceMissingRecord), restored_copy(false) {}
 };
 
 struct decision {

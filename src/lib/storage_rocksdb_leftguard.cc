@@ -40,6 +40,7 @@
 #include "storage_rocksdb.h"
 #include "copy_switch_fs.h"
 #include <time.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <cstdlib>
 #include <cstring>
@@ -302,6 +303,10 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 		in.copy_id_file_present = fs != copy_fs::file_absent;
 	}
 	in.enforce_missing_record = left_guard::kEnforceMissingRecord;
+	{
+		struct stat rst;
+		in.restored_copy = ::stat((this->_data_path + "/RESTORED").c_str(), &rst) == 0;
+	}
 
 	left_guard::decision d = left_guard::classify(in);
 	if (!detail.empty() && d.st != left_guard::st_ok) {

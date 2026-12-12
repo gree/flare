@@ -311,6 +311,7 @@ namespace test_left_guard
 		const char* records[] = { "absent", "serving", "replica", "left_pending", "invalid", "unreadable" };
 		const char* pendings[] = { "absent", "match", "other_hid", "other_copy", "invalid", "unreadable" };
 		int rows = 0;
+		for (int rs = 0; rs < 2; rs++) {
 		for (int e = 0; e < 2; e++) {
 			for (int empty = 0; empty < 2; empty++) {
 				for (int cf = 0; cf < 2; cf++) {
@@ -324,14 +325,19 @@ namespace test_left_guard
 								in.db_empty = empty != 0;
 								in.copy_id_file_present = cf != 0;
 								in.enforce_missing_record = e != 0;
+								in.restored_copy = rs != 0;
 								const lg::decision d = lg::classify(in);
 								rows++;
+								// in a restored copy the checkpoint's own record and detail key (valid or invalid) are another
+								// copy's and are not evidence; everything else is
+								const bool ignore_rec = rs != 0 && (in.record.st == lg::ev_valid || in.record.st == lg::ev_invalid);
+								const bool ignore_det = rs != 0 && (in.pending.st == lg::ev_valid || in.pending.st == lg::ev_invalid);
 								const bool any_g1 = in.marker.st != lg::ev_absent;
-								const bool any_g2 = in.record.st == lg::ev_valid && in.record.kind == "left_pending";
-								const bool any_detail = in.pending.st != lg::ev_absent;
-								const bool any_bad = in.marker.st == lg::ev_invalid || in.marker.st == lg::ev_unreadable
-									|| in.record.st == lg::ev_invalid || in.record.st == lg::ev_unreadable
-									|| in.pending.st == lg::ev_invalid || in.pending.st == lg::ev_unreadable;
+								const bool any_g2 = !ignore_rec && in.record.st == lg::ev_valid && in.record.kind == "left_pending";
+								const bool any_detail = !ignore_det && in.pending.st != lg::ev_absent;
+								const bool rec_bad = in.record.st == lg::ev_unreadable || (!ignore_rec && in.record.st == lg::ev_invalid);
+								const bool det_bad = in.pending.st == lg::ev_unreadable || (!ignore_det && in.pending.st == lg::ev_invalid);
+								const bool any_bad = in.marker.st == lg::ev_invalid || in.marker.st == lg::ev_unreadable || rec_bad || det_bad;
 								// THE invariant: any trace of an old master, or any unreadable / contradicting medium, is never ok
 								if (any_g1 || any_g2 || any_detail || any_bad) {
 									if (d.st == lg::st_ok) {
@@ -343,10 +349,12 @@ namespace test_left_guard
 									cppcut_assert_equal(string("fenced"), in.marker.state);
 									cppcut_assert_equal(string("left_pending"), in.record.kind);
 									cppcut_assert_equal(string("match"), string(pendings[c]));
+									cppcut_assert_equal(0, rs);
 								}
 								if (d.st == lg::st_hold) {
 									cppcut_assert_equal(string("left_pending"), in.record.kind);
 									cppcut_assert_equal(string("match"), string(pendings[c]));
+									cppcut_assert_equal(0, rs);
 								}
 								// the open never produces undecided
 								cppcut_assert_equal(true, d.st != lg::st_undecided);
@@ -360,7 +368,8 @@ namespace test_left_guard
 				}
 			}
 		}
-		cppcut_assert_equal(2 * 2 * 2 * 6 * 6 * 6, rows);
+		}
+		cppcut_assert_equal(2 * 2 * 2 * 2 * 6 * 6 * 6, rows);
 	}
 
 	lg::decision classify_with(const char* marker, const char* record, const char* pending, bool db_empty, bool cf, bool enforce) {
@@ -372,6 +381,34 @@ namespace test_left_guard
 		in.copy_id_file_present = cf;
 		in.enforce_missing_record = enforce;
 		return lg::classify(in);
+	}
+
+	void test_a_restored_copy_is_a_new_copy_whatever_its_checkpoint_carried()
+	{
+		lg::inputs in;
+		in.db_empty = false;
+		in.copy_id_file_present = false;		// a checkpoint carries no COPY_ID file
+		in.enforce_missing_record = true;
+		in.restored_copy = true;
+		// a backup taken from a master that was prepared for a window: its record and detail key are not this copy's
+		in.record = record_of("left_pending");
+		in.pending = pending_of("match");
+		cppcut_assert_equal(static_cast<int>(lg::st_ok), static_cast<int>(lg::classify(in).st));
+		// from a serving master, from a replica, from a copy whose record does not parse: the same
+		in.record = record_of("serving");
+		cppcut_assert_equal(static_cast<int>(lg::st_ok), static_cast<int>(lg::classify(in).st));
+		in.record = record_of("invalid");
+		cppcut_assert_equal(static_cast<int>(lg::st_ok), static_cast<int>(lg::classify(in).st));
+		// with no record at all, in the reader stage too (the open gives it its identity and its record)
+		in.record = record_of("absent");
+		in.pending = pending_of("absent");
+		cppcut_assert_equal(static_cast<int>(lg::st_ok), static_cast<int>(lg::classify(in).st));
+		// but a LEFT_FENCE marker in data_dir is evidence about data_dir, and an unreadable medium stays unreadable
+		in.marker = marker_of("fenced");
+		cppcut_assert_equal(static_cast<int>(lg::st_broken), static_cast<int>(lg::classify(in).st));
+		in.marker = marker_of("absent");
+		in.record = record_of("unreadable");
+		cppcut_assert_equal(static_cast<int>(lg::st_broken), static_cast<int>(lg::classify(in).st));
 	}
 
 	void test_the_design_table_of_section_4_2_1a()

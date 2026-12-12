@@ -38,6 +38,9 @@ Issue `flare-old-master-discard`（P6）。設計: `docs/design-old-master-conti
 8. **凍結した open**: master_id・世代・identity の初期化が書き込みを要するときは、その書き込みを諦めて open を続ける（`frozen_open`）。通常の旧 master は全部のキーを持つので書き込みは起きない（試験: 凍結 open は disk を変えない）。
 9. **stats**: `left_guard`（常に）、凍結・窓の途中・拒否があるときだけ `left_guard_*`。pin の owner は `wal_pin_left_*`。
 10. **`history` の新しい行**: `left_pending <hid> <g> <part> <leader_epoch> <map_version> <E> <left_copy_id> <left_master_id> <left_incarnation> <succ_master_id> <succ_incarnation> <succ_copy_id>`、`left_pending_cancel <hid> <g>`、`fence_report <hid> <g> <part> <V1> <wait_ms> marked <leader_epoch> <map_version> <E> <left_copy_id> <left_master_id> <left_incarnation> <succ_master_id> <succ_incarnation> <succ_copy_id>`（印の無い `fence_report` の 6 語は今のまま）。`fence_report` の応答の `fence_marker_durable 1` は、marker が durable になった後にだけ付く。
+11. **別のコピーの記録・window の key は証拠にしない**: 予約キーを知らない旧版の flared は、master の WAL にある `__flare_repl_copy_state` / `__flare_repl_left_pending` を**ふつうの key として replica に適用する**（`wal_decoder` が捨てるのは `is_reserved_key` が知っている名前だけ）。ローリング更新でその replica を上げると、master のコピーを指す記録が見つかる。記録は自分が記述するコピーの id を名指すので、**自分の copy_id と違う記録・detail key は「別のコピーのもの」として無視**する（記録なしと同じ扱い。stats `left_guard_copy_state_foreign`）。marker は data_dir の証拠で、これは無視しない。旧版に戻す場合も、予約キーは旧版でふつうの key として見える（件数が 1 つ増え、dump に出る）。無害だが、戻す手順に書く。
+12. **RESTORED のコピー**: backup の checkpoint から置いたコピー（`RESTORED` marker）は、checkpoint が運んできた記録・detail key を証拠にしない（open が新しい identity を作り、記録を `replica` で書き直す）。data_dir の `LEFT_FENCE` は証拠のまま。
+13. **凍結したコピーを戻す手作業**: marker は copy ではなく data_dir に置く（copy の入れ替えを跨いで残る）。人が DB だけを消して作り直しても、`LEFT_FENCE` が残っていれば新しいコピーも `broken` になる。段 1 の手順は「data_dir ごと作り直す」か「`LEFT_FENCE` も消す」。承認つきの経路は段 2。
 
 ## 段 2 に残るもの
 
@@ -49,4 +52,7 @@ Issue `flare-old-master-discard`（P6）。設計: `docs/design-old-master-conti
 
 ## 検証の範囲
 
-`docs/old-master-continuation-stage1-report` ではなく Issue の報告に、実行した suite と実行できなかったものを書く。
+- 新規の cutter 7 module（`test_left_digest` 8、`test_left_pin` 18、`test_left_record` 12、`test_left_guard` 11、`test_left_guard_disk` 13、`test_left_window` 17、`test_left_op` 12。段 0 の `test_left_copy_tail` 12 と `test_old_master_stage0` 13 は表を 1 か所更新して通る）。
+- 既存の suite は**変更なし**で通る。変えた既存の試験は `test_old_master_stage0` の V6 の表だけで、その試験自身が「G1 を閉じたらこの表を更新する」と書いていた箇所（`_emergency_reopen_empty` を mint する側に移した。厳しくなる向き）。
+- `nix build .#test-flare-rocksdb`（RocksDB 版の build、`make check` の全 cutter、flare-tests の sandbox の e2e）と `nix build .#flare`（RocksDB なしの版の build と `make check`）。結果は Issue の報告に書く。
+- 実行していないもの: kind 上の E2E（段 4）、実機での fsync の遅延（V9）、書き込み量（V8）、abort の費用（V18）。operator は触っていない（Lean は未実行）。

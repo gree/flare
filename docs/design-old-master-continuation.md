@@ -1,7 +1,16 @@
-# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 7）
+# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 8）
 
 Issue `flare-old-master-discard`（P6）。基準: ブランチ `fix/handover-window-s4-2` HEAD 6fa30a4a（窓プロトコル）。
 このブランチの変更は本書だけで、コードは変えない。
+
+**改訂 8（reviewer の改訂 7 レビューへの対応: P1）**: 改訂 7 は changes requested。`kind=serving` は「最後に serving と記録された」履歴で、**現在の master 権限の証明ではない**。
+通常の crash と「未計画 failover で別コピーが昇格した後の旧コピーの再起動」はどちらも `serving` を残し、`left_guard=ok` になる。次を直した。
+
+| 改訂 7 への指摘 | 本書での扱い |
+|---|---|
+| P1. `serving` は権限の証明でない。API 不通・古い map で旧コピーが Master を受けても serve / write / promotion の拒否が保証されない。権限の鮮度ゲートか別の durable な fencing 根拠を定義すること。今の flared が再起動後に master として serve する前に何を検証するかをコードで確認すること | **§4.2.1b（新）**。(1) **`serving` はローカル DB の健全性（整合した状態記録）だけを意味し、権限を一切与えない**と明記し、§4.2.1a の表の「ふつうの master の再起動」を「ローカルに健全な master 記録」に改めた。(2) **今の flared の挙動をコードで確認**（§4.2.1b.1）: 再起動した flared は index（flarei / operator）への登録に成功し、その応答の map を受けるまで listen せず（K8s 版）、map が Master を割り当てれば `promotion_forbidden`（ローカルのコピーの健全性）と partition binding の検査だけを通って**新しい source epoch を発行して**書き込み可能になる。**他のコピー・epoch・map の鮮度との照合は flared には無い**。権限は index 側（flarei: down した master の role を proxy にする、preserve した master が戻っても別の master があれば proxy にする、operator: `lastMasterHistory` の分類）にだけ有る。つまり古い map / 誤った Master 割り当てを index が出せば、今の旧 master は書き込み可能になる。(3) **選択: 別 Issue（P7 案）に分離**（§4.2.1b.3）。未計画 failover 一般の権限鮮度ゲートは P6 と独立に今も存在する問題で、flarei / operator / map 形式にまたがるため。**P6 は今より弱くならず（P6 の追加はすべて拒否の方向）、P6 自身が権限を与える唯一の経路（rollback V1' の unfence）だけ再起動を跨がせない**（§4.2.1b.2）。P7 の設計スケッチは §4.2.1b.4 |
+| E2E: 旧 master kill → 未計画 failover → 旧コピー再起動（API 不通・古い map・誤った Master 割り当て）で書き込み不可、正しい新 epoch の Slave としてのみ再参加 | §13.2 に追加。**今の挙動を固定する特性化試験**（API 不通 = listen も書き込みもしない、正しい map = Slave として再合流、継続が選ばれない）は P6 の段 1 で、**古い map・誤った Master 割り当てで「書き込み不可」を保証する試験は P7 の受け入れ試験**（P6 は今の挙動のまま、今の限界を隠さない）。P6 の unfence は再起動後に拒否する試験を追加 |
+| Q-B/K/M/N と承認 | 変更なし。**ユーザー確認待ち**。設計の承認・実装の着手・有効化は別々の承認（§14）。P7 を起票するかもユーザー確認（§14 Q-O） |
 
 **改訂 7（reviewer の改訂 6 レビューへの対応: P1 / P2）**: 改訂 6 は changes requested。次を直した。
 
@@ -527,7 +536,7 @@ digest = H("flare/copy_state/v1" ‖ 上の全項目)   （§3.1.1 の符号化�
 
 | 記録 | G1（marker） | 結果 |
 |---|---|---|
-| `serving`（digest・copy_id・seq 束縛が整合）・E が自分の最後の leader_epoch と一致 | 無い | **ふつうの master の再起動**（P-OR は使わない。肯定の記録が根拠） |
+| `serving`（digest・copy_id・seq 束縛が整合）・E が自分の最後の leader_epoch と一致 | 無い | **ローカルに健全な master 記録**（P-OR は使わない）。**これは権限の証明ではない**: 「最後に serving と記録された」だけで、現在も master であることは言っていない。Master として serve / write / promote するかは今の flared と同じ経路（map の割り当て、§4.2.1b.1）で決まり、本書は何も足さない・何も緩めない |
 | `serving` | **有る** | `broken`（不一致） |
 | `left_pending`（整合）| marker 有効（`fenced` / `hold:*`）| `left_guard` 満たされる（従来、§4.3） |
 | `left_*` | 無い・読めない・不一致 | `broken`（従来） |
@@ -550,7 +559,7 @@ digest・copy_id・seq 束縛は crash の前後で整合する（記録の batc
   **DB 全体の巻き戻し**以外に無い。
 - **しない（限界）**: DB 全体を、P0 より前の一貫した状態（同じ copy_id・同じファイル群）へ戻された場合は、局所の値だけでは検出できない。守りは (a) snapshot / restore / DB swap 経路が必ず
   copy_id を回転する（V13 で全経路を確認）、(b) install は `latest == L`・H2 との copy_id 一致を要し、巻き戻したコピーは L に届かず D12 で HOLD、(c) 既存の epoch の検査と control plane。
-- **failover（旧 master が応答しない）**: 旧 master が停止して別が master になった場合、旧コピーは `serving` の記録のままで、局所には区別が無い。これは**現行と同じ**
+- **failover（旧 master が応答しない）**: 旧 master が停止して別が master になった場合、旧コピーは `serving` の記録のままで、局所には区別が無い（`serving` は権限の証明でない: §4.2.1b）。これは**現行と同じ**
   （既存の `epoch_mismatch` の rebuild / discard 経路が受け持つ。継続の対象外で、本書は悪化させない: 継続の install は grant・G1・`left_*` の記録を要するので、`serving` のコピーは継続されない）。
 - **API の不通・古い map・同名の再作成**: 分類に使わない（上記 (a) の理由）。API 不通は §8.2 の sticky HOLD。古い map は、自分を master にしない方向にだけ効く（②③）。
   同名の再作成された pod / PVC は別の copy_id（空 DB なら「新規」、DB が有って `COPY_ID` / 記録が合わなければ `broken` / `unknown`）で、grant は copy_id・UID に束縛されて効かない。
@@ -564,6 +573,61 @@ reader（強制）版・有効化に進む。記録が無いコピーが残っ�
 **`left_guard_unknown` のとき**（`broken` と同じ 4 か所、同じ関数 `left_guard_check()`、同じ応答。理由の表示だけ `unknown:<why>` で区別）:
 role の Master / promote の適用拒否、map で自分を master にしない、client 書き込みと local read は `left_guard_refused`、内部の書き込みと replication は R-FROZEN で停止、
 install（D18）の前提は HOLD-A `left_evidence_unknown`（旧コピー無変更）。stats `left_guard=unknown:<why>`、alert を出す。
+
+#### 4.2.1b `serving` は権限の証明でない: 権限の鮮度と、P6 の範囲（改訂 8、reviewer 指摘 P1）
+
+**0. 規則（明記）**: `__flare_repl_copy_state` の `kind=serving` が意味するのは **「このコピーのローカル DB は整合している（digest・copy_id・seq 束縛が合い、`left_*` でも `broken` でもない）」** だけで、
+**「このコピーが今も master として serve / write / promote してよい」という権限の証明ではない**。通常の crash と、未計画 failover で別コピーが昇格した後の旧コピーの再起動は、
+どちらも `serving` を残し、**局所の値では区別できない**。したがって `left_guard=ok` は「継続・fence の証拠が欠けていない」ことだけを言い、
+**`left_guard` も `serving` の記録も、Master として listen・write・promote する根拠に使わない**。使うと権限を**増やす**ことになるので、本書は使わない。
+
+**1. 今の flared は、再起動した旧 master に何をするか（コード確認、基準 `kjob/flare-p6-design-8` の `src/`）**:
+
+| 段階 | 今の挙動 | 場所 |
+|---|---|---|
+| 起動・登録 | `startup_node` は index（flarei / operator）へ接続して `node add` に成功しなければ**起動を失敗させる**（`return -1`）。接続不能のとき process は終了する（再起動ループ）。例外は operator が `first_build_approval_pending` と答えたときの待機だけで、その間も listen しない | `cluster.cc:318-` `_first_index_attempt` 449-、`flared.cc:344-361` |
+| listen | K8s 版は**登録の応答を適用した後**にだけ listen する。非 K8s 版は先に listen するが、この時点の role は proxy（map 無し）で master として何も受けない | `flared.cc:353-357`、`flared.cc:289-293` |
+| 最初の map | 応答の map を `_reconstruct_node` で適用する。**最初の map（version 0）は無条件に受理**し、自分の role が proxy 以外なら boot shift を予約する。`node_map_version` が現在より古い map は無視する（それ以降の単調性だけ） | `cluster.cc:1553`、`1584-1585`、`flared.cc:454` |
+| Master の role | boot shift（proxy → master）は `_shift_node_role` を通る。ここで flared が自分で見るのは **`promotion_forbidden`（コピーの健全性: discard 済み・switch 未解決・rebuild 中・partial・quarantine・copy identity 不一致）と partition binding だけ**。通れば `history_on_promotion` / `advance_source_epoch("promotion")` で**新しい source epoch を発行**し、state が active なら再構築を飛ばして master になる | `cluster.cc:2958-2979`、`3045-3060`、`3082` |
+| 書き込みの関所 | `pre_proxy_write` / `pre_proxy_read` は、map の partition の master が自分で、`_promotion_refused` でなければ通す。**他のコピー・epoch・term・map の鮮度との照合は無い** | `cluster.cc:2128`、`2286-2300` |
+| slave 側の epoch 検査 | `epoch_mismatch` は slave が**master の WAL を引くときの**検査で、master が自分に role を適用するときの検査ではない | `op_repl_sync_wal.cc:266`、`handler_reconstruction.cc:1211` |
+| 権限の源 | **index 側だけ**。flarei は down した node の role を proxy にし、master を preserve した node が戻っても別の master がいれば proxy にする（`cluster.cc:886-`、`1038`）。operator は割り当て前に `lastMasterHistory` で旧コピーを分類する（`PromotionEvidence.lean` ほか）。flared 側に独立の鮮度の検査は**無い** | 同左 |
+
+**結論（今の事実）**: 未計画 failover の後に再起動した旧 master は、(a) **index が不通なら今も書き込めない**（起動しない・listen しない）、
+(b) index が正しい map（別コピーが master、自分は proxy / slave）を返せば slave として再同期する（`_shift_node_role` の slave 分岐、truncate を伴う full dump）、
+(c) **index が古い map・誤った Master 割り当てを返せば、flared はそれを止めずに新しい epoch で書き込み可能になる**。(c) は **P6 と無関係に今の flare にある**。
+
+**2. P6 の範囲と「今より弱くならない」こと（選択: 別 Issue に分離 + P6 は権限を足さない）**:
+
+- **P6 の追加は拒否・停止の方向だけ**: `left_guard`（§4.2）、R-FROZEN（§4.2.0）、状態記録の `broken` / `unknown`、fenced install の前提。いずれも Master の割り当てを**通す**方向には働かない。
+  `serving` の旧コピーに Master の role が来たときの経路は**今と同一**（上の表のとおり。P6 は挙動を変えない）。したがって (a)(b)(c) は P6 の前後で変わらず、P6 は今より弱くならない。
+- **P6 が足すもの**: (i) 継続の印のある窓で fence された旧 master（`left_*`）が、marker / 記録を失っても Master にも promotion にもならず、writes を受けない（`left_guard`）。(ii) その旧 master を、grant・後継の確認・`latest == L`・
+  pin の 3 者の証拠で Slave として継続させる（作り直さない）。**(ii) は Slave の role を与える経路で、Master の権限は与えない**。
+- **P6 が Master の権限を与える唯一の経路は rollback（V1'、`left_fence_release`）の unfence** で、`left_pending → serving` に戻す。fence 中に未計画 failover が起きていれば、unfence は権限を失った master を戻してしまう。
+  そこで **規則 R-U（新）**: unfence は、**fence を行った同じ process の中で**だけ許す（メモリ上の `fenced_by_this_process` と、operator 命令の `(hid, copy_id, E)` の一致）。
+  **再起動をまたいだ `left_pending` の unfence は flared が拒否**する（HOLD-A `unfence_after_restart`、旧コピー無変更、解除は fenced install か人の承認）。
+  再起動後の旧 master を権限の確認なしに master へ戻さないため（P7 が入るまでの保守的な既定。P7 が入れば緩められる）。V1' の rollback が旧 master の再起動と重なったときは人の手が要る（頻度は低い）。
+- **P6 は P7 に依存しない**: Master の権限を与える経路が R-U で閉じているため。P6 の有効化・段の順序は P7 を待たない。ただし **P7 が無い間、(c) は残る**ことを §14 と E2E に明記する。
+
+**3. 別 Issue（P7 案）「flared の master 権限の鮮度ゲート」**: 未計画 failover 一般の問題（旧 master の再起動・古い map・誤った Master 割り当て）。P6 から切り離して起票する（**起票はユーザー確認待ち**、Q-O）。
+P6 の設計書はここに概要だけを置き、P7 の承認・実装を前提にしない。
+
+**4. P7 の設計スケッチ（採否は別 Issue の設計で決める。P6 はこれに依存しない）**:
+
+- **durable な fencing 根拠 = partition ごとの単調な `master_term`**。index（flarei / operator）が **master が変わるたび**（failover・計画的 handover・割り当て）に増やし、map の各 partition に載せる。
+  flared は `max_master_term_seen` を `__flare_repl_copy_state` の記録に**同じ synced batch で**持つ（role の適用と同じ batch。§4.2.1a の規則をそのまま使う）。
+- **ゲート**: flared は、map の自分の partition の `master_term` が `max_master_term_seen` **以上**で、かつ**今回の起動で index から得た新しい応答**に由来するときだけ、
+  Master として listen / write / promote する。`term` が自分の記録より**小さい**（index が古い状態から戻った・古い map）なら `authority_refused`（`left_guard` と同じ 4 か所の関所、R-FROZEN と同様に旧コピーは無変更）。
+  term が無い map（旧 index）は今の挙動（互換、段階移行）。
+- **新鮮さ**: 登録の応答に起動ごとの nonce を載せて往復させる（署名なし・鎖は使わない。「今回の起動のあとに index が答えた」ことだけを言う）。API 不通・応答が無いときは今と同じく起動しない。
+- **peer の照会（reduce-only）**: Master になる前に、同じ partition の peer（slave）に source epoch / role を問う。**自分より新しい epoch の master を名乗る peer が 1 つでも有れば拒否**する。
+  peer protocol に認証は無いので、応答は**権限を減らす方向にだけ**使う（偽の応答は DoS に留まり、偽の「問題なし」は何も許可しない）。
+- **限界**: index が `term` ごと誤った割り当て（operator の不具合）を出す場合は止められない（control plane）。term が無い旧 index・全 index の状態の巻き戻し（term も戻る）は、
+  `max_master_term_seen` を持つ flared にだけ検出される（巻き戻しの検出は flared が一度は新しい term を見ていることが前提）。
+- **移行**: map 形式の追加は後方互換（旧 flared は無視）。writer（flared が term を記録）→ index が term を出す → reader（強制）の 3 段。有効化は別の承認。
+
+**5. この節の E2E と検証**: §13.2 の `…-restart-after-failover-*`（今の挙動の特性化と、P7 の受け入れ試験の区別）と `…-unfence-after-restart`。V16（新、段 0）: 上の表のコード確認を、実際の flared の
+ログ・統計で再確認する（失敗時の挙動、boot shift の順序）。
 
 #### 4.2.2 `left_guard_unknown` の解除（これ以外では消えない）
 
@@ -1075,6 +1139,7 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 - **V13（新）**: (1) `__flare_repl_copy_state` の書き方（role / fence / install / unfence の**全遷移が同じ batch**であること、role を DB の外にも持つ経路の列挙と、記録の後に書く順序、`is_reserved_key` への追加、stream / snapshot の対象外）、(2) **予約キー・DB を消せる経路の全列挙**（`flush_all`、DeleteRange、CF の drop、restore、snapshot / reseed / DB swap）と、各経路が記録を保護する・copy_id を回転すること、(3) `paranoid_checks` / `verify_checksums` で破損が Corruption になること、(4) §4.2.3 O1 の RocksDB recovery と**自動 flush / compaction が sequence を進めない**こと（§4.2.0 の LS の前提）、O0〜O4 の間に flared が DB へ書く経路が無いこと、(5) role / map の適用が書く永続状態の全列挙（§4.2.0）、(6) `seq_before` / `n_ops` が gate の内側で確定すること。**記録を遷移と同じ batch に置けない遷移が見つかったら出荷しない**（§4.2.1a）。
 - **V14（新）**: peer protocol に認証が無いことの最終確認（`repl_continuation` / `repl_sync_wal` / snapshot の各経路。§4.2.1 の根拠のファイルを実装の時点で再確認する）。認証が見つかった場合も G3 は判定に使わず、別の改訂で扱う。
 - **V15（新）**: 有効化の前（reader 版の前）に、operator が全 partition の全コピーについて、有効な `__flare_repl_copy_state`（digest・copy_id・seq 束縛が整合）を持つことを一覧で確認できること。記録の無いコピーが 1 つでも残れば有効化しない（§4.2.1a の移行）。
+- **V16（新、改訂 8）**: §4.2.1b.1 の表（再起動した旧 master に今の flared が何をするか）を、実際の flared のログ・stats で再確認する: index 不通で起動しないこと、最初の map（version 0）の受理、boot shift で `promotion_forbidden` と binding だけを見て新 epoch を発行すること、古い map・誤った Master 割り当てで今は書き込み可能になること（P7 の根拠の実測）。R-U の同一 process の判定が再起動で必ず失われること。
 - **V11（新）**: `install_margin`（§6.2）の根拠となる fsync の停止の上限、`confirm_ttl`、`left_grant_wait_ms`。
 
 **段 1: flared — 後継の記録 v2、`LEFT_FENCE`、pin の owner（§7.0: 必須の依存。先に入れて検証する）、digest の正準符号化**（外部に見える変更は追加項目のみ）
@@ -1144,6 +1209,11 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-h2-dup-field-differs` | H2 が再掲する束縛項目（`hid`・`partition`・`gen`・`leader_epoch`・`E`・`L`・`left_copy_id`・`left_master_id`・`left_incarnation`）を**1 つずつ** d01 の値と違えて記録に載せる（`d2` は整合するように作り直した版と、しない版の両方） | 旧 master・後継・operator のどれも `h2_field_mismatch:<項目>`（R-D1）。`d2` を作り直しても通らない。seal は rollback、operator は grant を出さない |
 | `…-succ-binding-changes` | 後継 binding の許可表（§3.1.2）の各行について、許可される変化（master_id の 1 回の変化、incarnation の増加、copy_id の世代の +0 / +1、map_version の増加）を 1 つずつ／**許可されない変化**（copy_id の uuid の変化、世代の +2、incarnation の同値・減少、`master_id' = left_master_id`、`leader_epoch` / `gen` / `partition` の変化、`map_version_c` が減る・台帳に無い値、`committed_at_ms` の範囲外）を 1 つずつ | 許可: 継続が進む。許可外: 3 者のどれでも拒否（seal の rollback / confirm 拒否 / grant 無し） |
 | `…-unfence-order` | rollback（V1'）で marker 削除と gate 開放の間の kill | marker が残れば書き込み不可、削除後なら通常の master |
+| `…-restart-after-failover-api-down`（P6 段 1、今の挙動の特性化） | 旧 master を kill → 未計画 failover で別コピーが昇格 → index（operator / flarei）を止めたまま旧コピーを再起動する | 旧コピーは起動せず listen もしない（`startup_node` 失敗）。書き込み 0。継続（P6）は選ばれない。**今の挙動の固定で、回帰したら失敗** |
+| `…-restart-after-failover-correct-map`（P6 段 1） | 同上で、index が正しい map（別コピーが新 epoch の master、旧コピーは proxy / slave）を返す | 旧コピーは書き込み不可で、**新 epoch の Slave としてのみ**再参加（full dump の再同期、または既存の discard / rebuild）。`serving` の記録のコピーに継続の install は走らない |
+| `…-restart-after-failover-stale-map`（**P7 の受け入れ試験**、P6 の範囲外） | 同上で、index に古い map（旧コピーが master、`master_term` が古い）を返させる | P7 のゲートで `authority_refused`、書き込み 0、Slave として再参加。**P7 が無い間は今の挙動のまま書き込み可能になる**（`serving` は権限の証明でない、§4.2.1b）。P6 はこの試験を満たさず、満たすとも言わない |
+| `…-restart-after-failover-wrong-master` （**P7 の受け入れ試験**） | 同上で、index が誤って旧コピーに Master を割り当てる（term が新しいものを含む / 含まないものを別に） | term の巻き戻し・peer が新しい epoch の master を名乗る場合は拒否。term も正しく見える誤割り当て（control plane の誤り）は止められない限界を試験で明示 |
+| `…-unfence-after-restart`（P6） | fence（`fenced` marker）の後、rollback（V1'）の前に旧 master を kill → 再起動 → `left_fence_release` を送る | R-U: 拒否（HOLD-A `unfence_after_restart`、旧コピー無変更、書き込み不可）。同じ process 内の release は従来どおり通る。fenced install か人の承認でのみ抜ける |
 | `…-kill-each-phase` | 判定中・grant の CAS の前後・confirm・install の batch の前後・DB とファイルの間・追いつき中に、旧 master / 後継 / operator を kill | §6.1 の表のとおり。中間状態なし |
 | `…-api-outage-each-phase` | 同じ各 phase で K8s API（operator の status 書き込み、grant）を不通にする | grant 無しで wait → HOLD-A `no_grant`、旧コピー**論理状態が不変（LS の比較、§4.2.0）**。**復旧後に届いた grant は無視（sticky）、自動の再合流・rebuild・discard なし**。再開は人の承認だけ |
 | `…-operator-down-hold-sticky` | operator を停止し `left_grant_wait_ms` を超える、その後に再起動して grant を出させる | HOLD が解けない。自動の staged rebuild・discard が起きない。alert が続く |
@@ -1187,7 +1257,7 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 **それぞれ別の承認**である。設計が承認されても実装は始まらず、実装が済んでも有効化にはならない。Q-B/K/M/N は保守的な既定を置いたまま**ユーザー確認待ち**で、
 確認が済むまで既定を決定として扱わない。
 
-確認していない（段 0 で確認する）: V1・V2・V5〜V15（§13.1。V14 は peer protocol に認証が無いことの最終確認。V13 は §4.2.1a の状態記録の全遷移の同一 batch・DB を消す経路・自動 compaction が sequence を進めないこと。V15 は有効化の前に全コピーが状態記録を持つことの一覧確認）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
+確認していない（段 0 で確認する）: V1・V2・V5〜V16（§13.1。V16 は §4.2.1b の表（今の flared が再起動した旧 master に何をするか）の実機・ログでの再確認。V14 は peer protocol に認証が無いことの最終確認。V13 は §4.2.1a の状態記録の全遷移の同一 batch・DB を消す経路・自動 compaction が sequence を進めないこと。V15 は有効化の前に全コピーが状態記録を持つことの一覧確認）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
 そのコピーを forbidden / unknown と分類する経路（`lastMasterHistory` が E' の master と違うことを理由にしたもの）を全部は辿っていない
 （段 3 の単体で縛る）。
 
@@ -1209,3 +1279,5 @@ reviewer への確認（質問）:
 - **Q-L** `confirm_ttl`（30 秒）、`install_margin`（10 秒）、`left_grant_wait_ms`（10 分）の既定（§6.2、§3.5）。段 0 の V11 の実測で確定する。
 - **Q-M（既定を置いた、ユーザー確認待ち）** latch は新しい計画的な handover を**最大 `confirm_ttl`（30 秒）**だけ止める。その後は新しい handover が進み、旧 master は HOLD-A に落ちる（§6.2）。
 - **Q-N（既定を置いた、ユーザー確認待ち）** v1 では HOLD-B（§6.2、§8.1）からの再継続はしない。人が承認した rebuild だけ。
+- **Q-O（ユーザー確認待ち）** 未計画 failover 後の旧 master の再起動・古い map・誤った Master 割り当て（今の flare にある、`serving` は権限の証明でない）への **flared の master 権限の鮮度ゲート**を、**別 Issue（P7 案、§4.2.1b.4）として起票するか**。P6 は P7 に依存せず今より弱くならないが、P7 が無い間はこの限界が残る。起票・設計・実装・有効化はそれぞれ別の承認。
+- **Q-P（既定を置いた、ユーザー確認待ち）** R-U（§4.2.1b.2）: 再起動をまたいだ `left_pending` の unfence を拒否し（人の承認か fenced install だけ）、rollback と旧 master の再起動が重なったときは人の手を要する。P7 が入るまでの保守的な既定として許容できるか。

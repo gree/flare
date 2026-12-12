@@ -413,7 +413,7 @@ structure Stability where
   digest : String := ""
   passes : Nat := 0
   sinceMs : Nat := 0
-  deriving Repr, BEq
+  deriving Repr, BEq, Inhabited
 
 def Stability.update (s : Stability) (d : String) (nowMs : Nat) : Stability :=
   if s.digest == d then { s with passes := s.passes + 1 }
@@ -556,7 +556,7 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
       else if let some why := blocked then
         finish (inPlan r1 pl) .none "Waiting" why
       else if now < pl.noticeUntilMs then
-        finish (inPlan r1 pl) .none "Planned" s!"{pl.id}: notice period, the first move starts in {(pl.noticeUntilMs - now) / 1000} s"
+        finish (inPlan r1 pl) .none "Planned" s!"{pl.id}: notice period, no move starts for {c.noticeMs / 1000} s after the plan was made"
       else if now < r1.lastDoneMs + c.cooldownMs then
         finish (inPlan r1 pl) .none "Waiting" "cool-down after the last move"
       else
@@ -612,7 +612,7 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
       else if let some why := blocked then
         finish (inPlan r1 pl) .none "Waiting" why
       else if now < pl.noticeUntilMs then
-        finish (inPlan r1 pl) .none "Planned" s!"{pl.id}: notice period, the first move starts in {(pl.noticeUntilMs - now) / 1000} s"
+        finish (inPlan r1 pl) .none "Planned" s!"{pl.id}: notice period, no move starts for {c.noticeMs / 1000} s after the plan was made"
       else if now < r1.lastDoneMs + c.cooldownMs then
         finish (inPlan r1 pl) .none "Waiting" "cool-down after the last move"
       else

@@ -984,6 +984,37 @@ def casNodeMoves (crName ns : String) (old : Option Lean.Json) (new : NodeMove.L
   else if out.exitCode == 124 then return .error s!"node moves CAS timed out after {timeoutSec}s (outcome unknown; re-read)"
   else return .error s!"node moves CAS refused: {out.stderr.trim}"
 
+/-- Compare-and-swap of one status field (a JSON patch with a `test` on the value
+    that was read): the write fails when another writer changed it meanwhile.
+    `old = none` (the field was absent) is an unconditional `add`. Bounded. -/
+def casStatusField (crName ns field : String) (old : Option Lean.Json) (new : Lean.Json)
+    (timeoutSec : Nat := 10) : IO (Except String Unit) := do
+  let ops : List Lean.Json :=
+    (match old with
+     | some o => [Lean.Json.mkObj [("op", "test"), ("path", s!"/status/{field}"), ("value", o)]]
+     | none => []) ++
+    [Lean.Json.mkObj [("op", "add"), ("path", s!"/status/{field}"), ("value", new)]]
+  let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p",
+    (Lean.Json.arr ops.toArray).compress]
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
+  if out.exitCode == 0 then return .ok ()
+  else if out.exitCode == 124 then return .error s!"status.{field} CAS timed out after {timeoutSec}s (outcome unknown; re-read)"
+  else return .error s!"status.{field} CAS refused: {out.stderr.trim}"
+
+/-- `status.<field>` (raw, `none` = absent) and one annotation of the FlareCluster,
+    from one read -/
+def readStatusFieldAndAnnotation (crName ns field annotation : String)
+    : IO (Except String (Option Lean.Json × Option String)) := do
+  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o", "json"] with
+  | .error e => return .error e
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error e => return .error s!"the FlareCluster did not parse: {e}"
+    | .ok j =>
+      let raw := (j.getObjVal? "status" >>= (·.getObjVal? field)).toOption
+      let ann := (j.getObjVal? "metadata" >>= (·.getObjVal? "annotations") >>= (·.getObjValAs? String annotation)).toOption
+      return .ok (raw, ann)
+
 /-- The kubelet-confirmed stops of flared pods the node guard recorded
     (design addendum 5 §1): `status.handoverStops` = [{key, uid, at}], the
     newest last. A field of its own: the handover loop rewrites

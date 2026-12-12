@@ -2045,6 +2045,17 @@ int storage_rocksdb::open() {
 		return -1;
 	}
 
+	// the test-only seam of the E2E suites (left_limits.h: FLARE_TEST_LEFT_LIMITS, never set in production)
+	if (!this->_staging) {
+		left_limits::table t = this->_left_limits;
+		const int n = left_limits::apply_test_overrides(t, getenv("FLARE_TEST_LEFT_LIMITS"));
+		if (n > 0) {
+			this->_left_limits = t;
+			this->_left_pin_lease_ms = t.left_pin_lease_ms;
+			this->_left_pin_hard_cap_ms = t.left_pin_hard_cap_ms;
+			log_warning("TEST SEAM: %d limit(s) of the old master continuation overridden by FLARE_TEST_LEFT_LIMITS", n);
+		}
+	}
 	// INV-LG, O2..O4: what the disk says, decided ONCE, before anything else of flared's writes. The reads here are
 	// the only thing the open does to the copy until the decision is made.
 	if (this->_staging) {

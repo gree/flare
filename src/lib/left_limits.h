@@ -22,6 +22,7 @@
 #define	LEFT_LIMITS_H
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string>
 
 using namespace std;
@@ -94,6 +95,57 @@ inline bool valid(const table& t, string& why) {
 	}
 	why = "";
 	return true;
+}
+
+/**
+ *	THE TEST-ONLY SEAM (stage 3, for the E2E suites of design 13.2, whose waits cannot be the production ones): the process
+ *	environment variable FLARE_TEST_LEFT_LIMITS, `key=value` pairs separated by commas, overrides the named limits of THIS process's table.
+ *	Keys: pin_lease_ms, pin_hard_cap_ms, rejoin_max_ms, grant_wait_ms, confirm_ttl_ms, install_margin_ms, clock_skew_ms. It is not an
+ *	approval (`reviewed` is untouched, and flared never decides to mark a window on it) and it is NEVER set in production: no manifest, chart
+ *	or default carries it. Anything it cannot read (an unknown key, a non-number, a table that no longer holds its orderings) leaves the
+ *	table exactly as it was: a seam is applied whole or not at all. Returns the number of limits it changed.
+ */
+inline int apply_test_overrides(table& t, const char* spec) {
+	if (spec == NULL || spec[0] == '\0') {
+		return 0;
+	}
+	table n = t;
+	int changed = 0;
+	const string all = spec;
+	size_t pos = 0;
+	while (pos <= all.size()) {
+		size_t comma = all.find(',', pos);
+		if (comma == string::npos) comma = all.size();
+		const string item = all.substr(pos, comma - pos);
+		pos = comma + 1;
+		if (item.empty()) {
+			continue;
+		}
+		const size_t eq = item.find('=');
+		if (eq == string::npos || eq == 0 || eq + 1 >= item.size() || item.find_first_not_of("0123456789", eq + 1) != string::npos) {
+			return 0;
+		}
+		const string key = item.substr(0, eq);
+		const uint64_t v = strtoull(item.c_str() + eq + 1, NULL, 10);
+		uint64_t* f = NULL;
+		if (key == "pin_lease_ms") f = &n.left_pin_lease_ms;
+		else if (key == "pin_hard_cap_ms") f = &n.left_pin_hard_cap_ms;
+		else if (key == "rejoin_max_ms") f = &n.left_rejoin_max_ms;
+		else if (key == "grant_wait_ms") f = &n.left_grant_wait_ms;
+		else if (key == "confirm_ttl_ms") f = &n.confirm_ttl_ms;
+		else if (key == "install_margin_ms") f = &n.install_margin_ms;
+		else if (key == "clock_skew_ms") f = &n.clock_skew_ms;
+		if (f == NULL || v == 0) {
+			return 0;
+		}
+		*f = v;
+		changed++;
+	}
+	if (n.left_rejoin_max_ms > n.left_pin_hard_cap_ms || n.left_pin_lease_ms > n.left_pin_hard_cap_ms || n.install_margin_ms >= n.confirm_ttl_ms) {
+		return 0;
+	}
+	t = n;
+	return changed;
 }
 
 // true only when the shipped table is reviewed and valid: nothing in stage 1 may mark a window otherwise

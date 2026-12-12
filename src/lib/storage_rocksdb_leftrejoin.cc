@@ -85,6 +85,20 @@ bool crash_at(const char* point) {
 			if (want[i] == '-') want[i] = '_';
 		}
 		if (want == point) {
+			// ONCE per data volume when FLARE_TEST_REJOIN_CRASH_ONCE_DIR names a directory on it (the container is restarted with the
+			// same environment: without this the restarted process would die at the same point for ever)
+			const char* once = getenv("FLARE_TEST_REJOIN_CRASH_ONCE_DIR");
+			if (once != NULL && once[0] != '\0') {
+				const string f = string(once) + "/.rejoin-crash-once-" + point;
+				struct stat st;
+				if (::stat(f.c_str(), &st) == 0) {
+					return false;
+				}
+				FILE* fp = fopen(f.c_str(), "w");
+				if (fp != NULL) {
+					fclose(fp);
+				}
+			}
 			log_err("TEST SEAM: the process dies at %s (FLARE_TEST_REJOIN_CRASH_AT)", point);
 			_exit(86);
 		}

@@ -30,6 +30,7 @@
 #include <cppcutter.h>
 
 #include <left_rejoin.h>
+#include <left_limits.h>
 #include <left_digest.h>
 
 #include <functional>
@@ -790,6 +791,33 @@ namespace test_left_rejoin
 			f.guard_state = "fenced";
 			r.reason = "fenced";
 			cppcut_assert_equal(string("identity_inconsistent"), lr::check_exit(r, f));
+		}
+	}
+
+	// ---- the test-only seam of the limits ----------------------------------------------------------------------------------
+
+	void test_the_test_only_limits_seam_is_applied_whole_or_not_at_all_and_is_not_an_approval()
+	{
+		left_limits::table t = left_limits::shipped();
+		cppcut_assert_equal(false, t.reviewed);
+		cppcut_assert_equal(0, left_limits::apply_test_overrides(t, NULL));
+		cppcut_assert_equal(0, left_limits::apply_test_overrides(t, ""));
+		cppcut_assert_equal(3, left_limits::apply_test_overrides(t, "grant_wait_ms=20000,confirm_ttl_ms=5000,install_margin_ms=1000"));
+		cppcut_assert_equal(static_cast<uint64_t>(20000), t.left_grant_wait_ms);
+		cppcut_assert_equal(static_cast<uint64_t>(5000), t.confirm_ttl_ms);
+		cppcut_assert_equal(static_cast<uint64_t>(1000), t.install_margin_ms);
+		// the seam is not an approval: the table is still not reviewed and does not become valid
+		cppcut_assert_equal(false, t.reviewed);
+		string why;
+		cppcut_assert_equal(false, left_limits::valid(t, why));
+		cppcut_assert_equal(false, left_limits::continuation_approved());
+		// anything it cannot read leaves the table as it was
+		left_limits::table u = left_limits::shipped();
+		const char* const bad[] = { "grant_wait_ms", "grant_wait_ms=", "=5", "grant_wait_ms=x", "grant_wait_ms=5,nope=1", "grant_wait_ms=0",
+			"confirm_ttl_ms=5000,install_margin_ms=5000", "rejoin_max_ms=99999999999,pin_hard_cap_ms=1", "grant_wait_ms=-5" };
+		for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			cppcut_assert_equal(0, left_limits::apply_test_overrides(u, bad[i]));
+			cppcut_assert_equal(true, u.left_grant_wait_ms == left_limits::shipped().left_grant_wait_ms && u.confirm_ttl_ms == left_limits::shipped().confirm_ttl_ms);
 		}
 	}
 }

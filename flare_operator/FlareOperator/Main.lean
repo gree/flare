@@ -2910,7 +2910,7 @@ private def windowDropPrecommit (ns : String) (partition : Nat) (successor : Str
   -- the intent a window's precomputation persisted before another process took
   -- over (a rollback / abandon by a new leader) is not in this process's memory
   match ← historyStoreRef.get with
-  | some st => dropWindowIntents ns ((st.intents.filter fun i => i.partition == partition && i.target == successor).map (·.id))
+  | some st => dropWindowIntents ns (AuthoritativeHistory.windowIntentIds st partition successor)
   | none => pure ()
 
 /-- THE WINDOW'S COMMIT of V2: the gates were decided before the window
@@ -2926,8 +2926,14 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
   let cur ← stateRef.get
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
-  let [k] := promoted | return false
-  let some pc := (← windowPrecommitRef.get).find? (·.successor == k) | return false
+  let [k] := promoted
+    | do
+      IO.eprintln s!"[flare-operator] WINDOW: no decision before the window applies: the map V2 makes promotes {promoted} (exactly one successor expected); the ordinary gates run"
+      return false
+  let some pc := (← windowPrecommitRef.get).find? (·.successor == k)
+    | do
+      IO.eprintln s!"[flare-operator] WINDOW: no decision was made before the window for {k} (none recorded in this process: a re-handover after a takeover, or dropped); the ordinary gates run"
+      return false
   windowPrecommitRef.modify (·.filter (·.successor != k))
   let store ← historyStoreRef.get
   let pending := match store with
@@ -2935,7 +2941,7 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
     | none => pc.ids.isEmpty
   let same := pc.digest == gateDigest cur ucs
   if !(same && pending) then
-    IO.eprintln s!"[flare-operator] WINDOW p{pc.partition}: the gates decided before the window do not stand (map unchanged={same}, intents pending={pending}); the ordinary gates run"
+    IO.eprintln s!"[flare-operator] WINDOW p{pc.partition}: the gates decided before the window do not stand (map unchanged={same}, intents {pc.ids} pending={pending}, digest at decision {pc.digest.length} chars vs now {(gateDigest cur ucs).length}); the ordinary gates run"
     dropWindowIntents ns pc.ids
     return false
   let pendingIds := (store.map fun st => st.intents.map (·.id)).getD []
@@ -2971,7 +2977,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
     let r3w ← r3WithheldRef.get
     let blocked := promoted.filter r3w.contains
     if !blocked.isEmpty then
-      IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {blocked}: its stats could not be read completely on this pass (R3 Unknown) — a copy that cannot be confirmed is not promoted; nothing from this pass is committed, the next pass reads again"
+      refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {blocked}: its stats could not be read completely on this pass (R3 Unknown) — a copy that cannot be confirmed is not promoted; nothing from this pass is committed, the next pass reads again"
       promotionAbortedRef.set true
       return
     -- decision 2026-10-08: promote only a candidate classified promotable on
@@ -3013,7 +3019,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         let expected := PromotionEvidence.bindingFor part.toNat nPartsF cur.partitionSize
         match replyNow with
         | none =>
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part}, but its copy could not be read (restore provenance unknown) — nothing from this pass is committed, the next pass reads again"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part}, but its copy could not be read (restore provenance unknown) — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
           return
         | some out =>
@@ -3036,7 +3042,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             attributedRejoin := (n1?.map fun n => PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf).getD false }
           match PromotionEvidence.firstMasterDecision replyNow obsF expected with
           | some why =>
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part} — {why} — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part} — {why} — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
           | none =>
@@ -3085,7 +3091,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         else if allows && proven && !PromotionEvidence.commitTimeAllows cls then
           IO.eprintln s!"[flare-operator] promotion of {k}: {cls.label} at commit, accepted for an ordered handover whose drain was proven clean"
         if podNow.isNone || !allows then
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: an existing copy promoted on a pass that did not read it, read at commit as {cls.label}{if podNow.isNone then " (pod unreadable)" else ""} — nothing from this pass is committed, the next pass reads again"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: an existing copy promoted on a pass that did not read it, read at commit as {cls.label}{if podNow.isNone then " (pod unreadable)" else ""} — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
           return
         checked := checked ++ [k]
@@ -3100,7 +3106,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
       let now := PromotionEvidence.bindingOf (podNow.map (·.1)) replyNow
       let (ok, why) := PromotionEvidence.commitAllows (entry.map (·.2.1)) ((entry.map (·.2.2)).getD { podUid := none, bootId := none, copyId := none }) now
       if !ok then
-        IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why} — nothing from this pass is committed, the next pass reads again"
+        refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why} — nothing from this pass is committed, the next pass reads again"
         promotionAbortedRef.set true
         return
       -- the identity alone does not keep the reason: the same process and
@@ -3109,11 +3115,11 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
       | some (_, passCls, _), some obs =>
         let (ok2, why2) := PromotionEvidence.reclassifyAllows passCls (PromotionEvidence.classify replyNow obs)
         if !ok2 then
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why2} — nothing from this pass is committed, the next pass reads again"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why2} — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
           return
       | _, _ =>
-        IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: no observation of it on this pass to classify it again — nothing from this pass is committed"
+        refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: no observation of it on this pass to classify it again — nothing from this pass is committed"
         promotionAbortedRef.set true
         return
       if (entry.map (·.2.1)) == some .lagging then
@@ -3129,7 +3135,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         | some (u0, some r0), some (u1, some r1) => !u0.isEmpty && u0 == u1 && r0 == r1
         | _, _ => false
       if !same then
-        IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its pod changed after it was observed (observed {obs}, now {now}) — a restarted or replaced copy is not promoted on the old one's standing; nothing from this pass is committed, the next pass re-decides"
+        refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its pod changed after it was observed (observed {obs}, now {now}) — a restarted or replaced copy is not promoted on the old one's standing; nothing from this pass is committed, the next pass re-decides"
         promotionAbortedRef.set true
         return
   -- Copy retention §10: one rebuild per partition and one in the cluster.
@@ -3203,6 +3209,9 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
     pure { gated with state := FlareClusterState.rebuildPartitionMap { gated.state with nodeMap := nodeMap } }
   let promotedFinal := (gated.state.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
+  let dropped := promoted.filter fun k => !promotedFinal.contains k
+  if !dropped.isEmpty then
+    refusePromotion s!"[flare-operator] PROMOTION REFUSED (gate: rebuild / copy-retention decision) for {dropped}: the pass's gated map no longer promotes it (promoted before the gate {promoted}, after {promotedFinal}); held nodes {gated.held.map Prod.fst}"
   let membersH := cur.nodeMap.map fun (_, n) => (n.role == FlareRole.Master || n.role == FlareRole.Slave, n.partition, n.lastMasterOf)
   let existingH := promotedFinal.filter fun k =>
     !PromotionEvidence.firstMasterOfNewPartition
@@ -3212,7 +3221,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   if !existingH.isEmpty then
     match store with
     | none =>
-      IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the authoritative history could not be loaded — nothing from this pass is committed"
+      refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the authoritative history could not be loaded — nothing from this pass is committed"
       promotionAbortedRef.set true
       return
     | some st0 =>
@@ -3252,7 +3261,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
           else
             let fmtEv := fun (l : List (String × PromotionEvidence.Class × PromotionEvidence.Binding)) =>
               l.map fun (key, c, b) => s!"{key}={c.label} {repr b}"
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first build exception for partition {p} is REJECTED — a copy is not empty at the commit or its pod / boot / copy changed since this pass's reading (pass {fmtEv (passEvAll.filter fun e => copiesP.contains e.1)}; commit {fmtEv freshAll}) — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first build exception for partition {p} is REJECTED — a copy is not empty at the commit or its pod / boot / copy changed since this pass's reading (pass {fmtEv (passEvAll.filter fun e => copiesP.contains e.1)}; commit {fmtEv freshAll}) — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
         match st.part p.toNat with
@@ -3287,7 +3296,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             | some (u, r) => seenOf u (some r)
             | none => .unreadable
           if !consistent then
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh read at the history intent is {freshCls.label}, not the reading that chose it — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh read at the history intent is {freshCls.label}, not the reading that chose it — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
           match seenK with
@@ -3309,24 +3318,24 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
               st := st'
               transitionIds := transitionIds ++ [iid]
             | none =>
-              IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} already has a pending history intent — nothing from this pass is committed"
+              refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} already has a pending history intent — nothing from this pass is committed"
               promotionAbortedRef.set true
               return
           | _ =>
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh copy at the history intent is not a modern, HEALTHY copy (unreadable / legacy / unhealthy) — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh copy at the history intent is not a modern, HEALTHY copy (unreadable / legacy / unhealthy) — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
         | some (.known _ (some hold)) =>
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} is HELD ({hold}) — RUNBOOK #history-held"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} is HELD ({hold}) — RUNBOOK #history-held"
           promotionAbortedRef.set true
           return
         | other =>
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p}'s authoritative history is {match other with | some (.unknown c w) => s!"{c.label} ({w})" | _ => "not recorded"} — held (never treated as a first build or as empty)"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p}'s authoritative history is {match other with | some (.unknown c w) => s!"{c.label} ({w})" | _ => "not recorded"} — held (never treated as a first build or as empty)"
           promotionAbortedRef.set true
           return
       if !transitionIds.isEmpty then
         if !(← persistHistory crName ns st) then
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the history intent could not be persisted — nothing from this pass is committed"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the history intent could not be persisted — nothing from this pass is committed"
           promotionAbortedRef.set true
           return
         IO.eprintln s!"[flare-operator] AUTHORITATIVE HISTORY: promotion intent(s) {transitionIds} persisted for {existingH} (before the map commit)"
@@ -3365,7 +3374,18 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   if !promotedNow.isEmpty then
     let observed ← podIdentityRef.get
     IO.eprintln s!"[flare-operator] PROMOTION committed: {promotedNow.map fun k => s!"{k} (pod incarnation observed {observed.lookup k})"}"
-  let _ ← commitClusterState stateRef ver gated.state rb standby withheld
+  let advanced ← commitClusterState stateRef ver gated.state rb standby withheld
+  -- the merge onto the live map is the last gate: a promotion it does not
+  -- carry (the live entry of the node is newer, a duplicate master is demoted,
+  -- the map did not change) is reported with both entries, never silently
+  if !promotedNow.isEmpty then
+    let after ← stateRef.get
+    for k in promotedNow do
+      unless (after.lookupNode k).any (·.role == FlareRole.Master) do
+        let fmtN := fun (n? : Option FlareNode) => match n? with
+          | some n => s!"role {repr n.role} state {repr n.state} partition {n.partition} regEpoch {n.regEpoch}"
+          | none => "absent"
+        refusePromotion s!"[flare-operator] PROMOTION REFUSED (gate: merge onto the live map) for {k}: after the commit the node is not a master (advanced={advanced}, map version expected {gated.state.nodeMapVersion}, live before {cur.nodeMapVersion} after {after.nodeMapVersion}); live before: {fmtN (cur.lookupNode k)}; committed state: {fmtN (gated.state.lookupNode k)}; live after: {fmtN (after.lookupNode k)}"
   pure ()
 
 /-- FSM driver loop helper.
@@ -3896,6 +3916,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     fun pre curO proven ucs => do
       -- the pass's own aborts start afresh (runReconcileDriver resets it too)
       promotionAbortedRef.set false
+      promotionRefusalRef.set ""
       -- judged by a read at commit, not the previous pass's evidence (the
       -- pass resets this flag when it reads again)
       promotionRiskPassRef.set false

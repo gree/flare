@@ -395,6 +395,15 @@ def beginIntent (s : Store) (i : Intent) : Option Store :=
     if i.fromGen == r.gen && i.fromHist == r.hist then some { s with intents := s.intents ++ [i] } else none
   | _, _ => none
 
+/-- The ids of the pending intents a window's precomputation persisted for
+    `target` in `partition`: what a window that will not commit (a discarded
+    old hid, a re-handover) must remove before the next promotion of the
+    partition can begin its own intent (`beginIntent` refuses while one is
+    pending). Only that partition's and that target's: another partition's, or
+    another target's intent (another handover's) is never named. -/
+def windowIntentIds (s : Store) (partition : Nat) (target : String) : List String :=
+  (s.intents.filter fun i => i.partition == partition && i.target == target).map (·.id)
+
 /-- Resolve from the PERSISTED map (its version and the transition ids it
     carries) and a FRESH observation of the target. -/
 def resolveIntent (s : Store) (i : Intent) (persistedVersion : Nat) (persistedIds : List String)

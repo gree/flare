@@ -2624,6 +2624,23 @@ private def checkAuthoritativeHistory (ctx : Ctx) : IO Unit := do
   check ctx "history (supplement): an intent whose fromGen / fromHist is not the CURRENT record is refused; a record changed under a pending intent = HOLD at resolution"
     ((beginIntent st { i with fromGen := 2 }).isNone && (beginIntent st { i with fromHist := ⟨"M", "1:old"⟩ }).isNone
       && (match resolveIntent (withI.setPart 0 (.known { rec0 with gen := 9 } none)) i 12 ["t-11"] true (modern bS ⟨"M", "4:p"⟩ false) "t" with | (_, .held 0 _) => true | _ => false))
+  -- a legacy entry's re-handover after a takeover: the old leader's precomputation
+  -- left its intent pending; the fresh window's gates (the SAME gates) refuse
+  -- until that intent is dropped with the discarded old hid, then pass
+  let stale : Intent := { i with id := "t4294967305-p0-648038" }
+  let some withStale := beginIntent st stale | check ctx "history (re-handover): the old leader's intent is begun" false
+  let staleIds := windowIntentIds withStale 0 "s"
+  let afterDrop : Store := { withStale with intents := withStale.intents.filter fun x => !staleIds.contains x.id }
+  check ctx "history (re-handover after a takeover): the fresh window's intent is refused while the old leader's is pending, and begins once the discarded hid's intent is dropped"
+    (staleIds == ["t4294967305-p0-648038"]
+      && (beginIntent withStale { i with id := "t8589934596-p0-130359" }).isNone
+      && (beginIntent afterDrop { i with id := "t8589934596-p0-130359" }).isSome)
+  check ctx "history (re-handover after a takeover): the drop names only that partition's and that successor's intents; a real gate failure (a changed record, an unknown partition) still refuses the fresh intent"
+    (windowIntentIds withStale 1 "s" == [] && windowIntentIds withStale 0 "m" == []
+      && (beginIntent afterDrop { i with id := "t-n", fromGen := 2 }).isNone
+      && (beginIntent afterDrop { i with id := "t-n", fromHist := ⟨"M", "1:old"⟩ }).isNone
+      && (beginIntent (afterDrop.setPart 0 (.known { rec0 with gen := 9 } none)) { i with id := "t-n" }).isNone
+      && (beginIntent absent { i with id := "t-n" }).isNone)
   check ctx "history (supplement): a pending intent's id is NEVER dropped from the committed map (the last 16 otherwise)"
     (let many := (List.range 30).map (s!"t{·}")
      keepTransitions many ["t3"] == ["t3"] ++ (many.drop 14) && (keepTransitions many []).length == 16)

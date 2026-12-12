@@ -332,6 +332,16 @@ initialize podIdentityRef : IO.Ref (List (String × (String × Option Nat))) ←
     incarnation changed after it was observed; nothing from this pass is
     committed or persisted. Reset at the start of every pass. -/
 initialize promotionAbortedRef : IO.Ref Bool ← IO.mkRef false
+/-- Why the promotion commit of this pass was refused (the gate and its inputs),
+    set by every refusal of `commitChecked` / the window's fast commit and
+    printed by the handover where it reports the refusal. Cleared at the start
+    of a handover's commit. -/
+initialize promotionRefusalRef : IO.Ref String ← IO.mkRef ""
+/-- Log a refusal of the promotion gates (the message names the gate and what
+    it compared) and keep it for the handover's REFUSED line. -/
+def refusePromotion (msg : String) : IO Unit := do
+  IO.eprintln msg
+  promotionRefusalRef.set msg
 /-- The successor(s) of an ordered handover whose drain was proven clean,
     set only while the handover commits its promotion (commitChecked). -/
 initialize handoverProvenRef : IO.Ref (List String) ← IO.mkRef []

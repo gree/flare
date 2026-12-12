@@ -1009,7 +1009,7 @@ def windowRearm (ns : String) (e : Handover.Entry) (version : Nat) : IO (Option 
     own rollback paths. `e` is the entry as it stands (old hid, its records);
     none = superseded (stop). -/
 def windowReHandover (crName ns identity leaseName tag : String) (e : Handover.Entry) (g now : Nat)
-    (pods : List Bridge.PodInfo) (succ : String) : IO (Option Handover.Entry) := do
+    (pods : List Bridge.PodInfo) (succ : String) (winCommit : WinCommitReq → IO Bool) : IO (Option Handover.Entry) := do
   let e' := { WindowProto.applyRecovery e .reHandover g now none with successor := succ }
   let res ← windowDiscard ns e g (e.prepared.map (·.1))
   -- stale_leader: this leader was superseded (a taking-over leader owns the
@@ -1021,6 +1021,12 @@ def windowReHandover (crName ns identity leaseName tag : String) (e : Handover.E
   windowSuccessorSilence crName ns e.partition ok s!"discard {repr res}"
   if !ok then
     return some (Handover.halt e s!"the successor's discard is not confirmed ({repr res}): no fresh window yet (and no V1' to a terminating old master)")
+  -- the discard is confirmed: the old window's commit is impossible for ever, so
+  -- the history intent its precomputation persisted (by the leader that opened
+  -- it, perhaps another process) is not pending any more; left, it refuses
+  -- every promotion of the partition ("already has a pending history intent")
+  -- until the next pass's observation drops it
+  let _ ← winCommit (.drop e.partition e.successor)
   let readyKeys := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
   let replicas := e.prepared.map (·.1) |>.filter fun k => readyKeys.contains k && k != succ
   let stats ← parMap (e.oldMaster :: succ :: replicas) fun k => do pure (k, ← podCmdOf k ns "stats")
@@ -1122,7 +1128,7 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     | .reHandover =>
       -- the old master's pod is terminating: no V1'; the old hid's records go,
       -- then a fresh window opens under this generation
-      windowReHandover crName ns identity leaseName tag e g now pods e.successor
+      windowReHandover crName ns identity leaseName tag e g now pods e.successor winCommit
     | .abortBeforeFence | .rollBack | .oldGone =>
       let res ← windowDiscard ns e' g (e'.prepared.map (·.1))
       let ok := WindowProto.mayRollBackMap res false
@@ -1790,7 +1796,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 e1 := Handover.recordSent e1 after.nodeMapVersion
                 justCommitted := true
               else
-                IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the promotion of {e1.successor} was REFUSED by the promotion gates (before any replica committed)"
+                IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the promotion of {e1.successor} was REFUSED by the promotion gates (before any replica committed): {(← promotionRefusalRef.get).trim.replace "[flare-operator] " ""} (gate ok={ok}, promoted={promoted}, attempt {e1.attempt}, hid {e1.hid})"
                 discardHistory ns hid (e1.successor :: e1.prepared.map (·.1))
                 if oldSameProcess then
                   e1 := { e1 with phase := .rollingBack, phaseMs := now, committed := [],
@@ -1987,7 +1993,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             armedSends := armedSends ++ [(e.partition, after.nodeMapVersion)]
           act := .none
         else
-          IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the promotion of {e1.successor} was REFUSED by the promotion gates"
+          IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the promotion of {e1.successor} was REFUSED by the promotion gates: {(← promotionRefusalRef.get).trim.replace "[flare-operator] " ""} (gate ok={ok}, promoted={promoted}, attempt {e1.attempt}, hid {e1.hid}, gen {e1.gen}, live map v{before.nodeMapVersion} -> v{after.nodeMapVersion}, window arm {e1.winArm})"
           if !e1.fencedOut.isEmpty then
             -- a replacement after commits: never back to the old master (the
             -- committed replicas refuse its epoch); held, asked again next tick
@@ -2046,7 +2052,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             act := .none
           | some succ =>
             if e1.gen > 0 then
-              match ← windowReHandover crName ns identity leaseName s!"WINDOW p{e.partition} {e1.hid}" e1 e1.gen now freshPods succ with
+              match ← windowReHandover crName ns identity leaseName s!"WINDOW p{e.partition} {e1.hid}" e1 e1.gen now freshPods succ winCommit with
               | some ew => e1 := ew
               | none => e1 := e
               act := .none

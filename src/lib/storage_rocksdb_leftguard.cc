@@ -452,6 +452,15 @@ int storage_rocksdb::note_role_serving() {
 	if (this->_lg_state != left_guard::st_ok || this->_lg_fence_started) {
 		return 1;
 	}
+	{
+		// a copy that is prepared for a window (P0) is still the master that serves until the fence: a role assignment
+		// that arrives meanwhile does not take its record back to `serving` (that would leave `serving` next to a pending
+		// marker); only the cancel does, before the fence
+		copy_state::record cur;
+		if (this->get_copy_state(cur) && cur.kind == copy_state::kKindLeftPending) {
+			return 0;
+		}
+	}
 	return this->_cs_transition(copy_state::kKindServing, "", NULL, false);
 }
 

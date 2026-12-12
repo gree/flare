@@ -1,0 +1,82 @@
+# E10 results: test/experiments/durable_count_e10.cc, RocksDB 8.3.2 (nix store build, same build as T0). Test code only; no flare code.
+E10 extra column family vs. old open paths, RocksDB 8.3.2
+
+== Part 1: old open path vs DB (unflushed WAL tail present: half the 2000 writes only in the WAL)
+
+Scenario A control: default only (no marker)
+  legacy  (rc1..rc40  DB::Open default only) -> OK keys=2000  dir:  deleted:000008.log changed:CURRENT deleted:MANIFEST-000005 new:000013.sst new:000014.blob new:000015.log new:MANIFEST-000016 new:OPTIONS-000018
+  open_db (rc67..HEAD _open_db default+meta) -> OK keys=2000  dir:  deleted:000008.log changed:CURRENT deleted:MANIFEST-000005 new:000013.sst new:000014.blob new:000015.log new:MANIFEST-000016 new:OPTIONS-000018
+  ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=1) keys=2000  dir: UNCHANGED
+  replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=1) keys=2000  dir:  deleted:000008.log changed:CURRENT deleted:MANIFEST-000005 new:000013.sst new:000014.blob new:000015.log new:MANIFEST-000016 new:OPTIONS-000018
+
+Scenario B control: default+meta (no marker)
+  legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: flare_repl_meta  dir: UNCHANGED
+  open_db (rc67..HEAD _open_db default+meta) -> OK keys=2000  dir:  deleted:000004.log deleted:000010.log changed:CURRENT deleted:MANIFEST-000005 deleted:OPTIONS-000007 new:000015.sst new:000016.blob new:000017.sst new:000018.log new:MANIFEST-000019 new:OPTIONS-000021
+  ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=2) keys=2000  dir: UNCHANGED
+  replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=2) keys=2000  dir:  deleted:000004.log deleted:000010.log changed:CURRENT deleted:MANIFEST-000005 deleted:OPTIONS-000007 new:000015.sst new:000016.blob new:000017.sst new:000018.log new:MANIFEST-000019 new:OPTIONS-000021
+
+Scenario C marker on default+meta+marker, no merge ops
+  legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: __flare_count_v1, flare_repl_meta  dir: UNCHANGED
+  open_db (rc67..HEAD _open_db default+meta) -> Invalid argument: Column families not opened: __flare_count_v1  dir: UNCHANGED
+  ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=3) keys=2000  dir: UNCHANGED
+  replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=3) keys=2000  dir:  deleted:000004.log deleted:000012.log changed:CURRENT deleted:MANIFEST-000005 deleted:OPTIONS-000009 new:000017.sst new:000018.blob new:000019.sst new:000020.log new:MANIFEST-000021 new:OPTIONS-000023
+
+Scenario D marker on default+marker (no meta), no merge ops
+  legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: __flare_count_v1  dir: UNCHANGED
+  open_db (rc67..HEAD _open_db default+meta) -> Invalid argument: Column families not opened: __flare_count_v1  dir: UNCHANGED
+  ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=2) keys=2000  dir: UNCHANGED
+  replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=2) keys=2000  dir:  deleted:000010.log changed:CURRENT deleted:MANIFEST-000005 deleted:OPTIONS-000007 new:000015.sst new:000016.blob new:000017.log new:MANIFEST-000018 new:OPTIONS-000020
+
+Scenario E marker + merge operands in WAL and SST (S2 state)
+  legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: __flare_count_v1, flare_repl_meta  dir: UNCHANGED
+  open_db (rc67..HEAD _open_db default+meta) -> Invalid argument: Column families not opened: __flare_count_v1  dir: UNCHANGED
+  ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=3) keys=0  dir: UNCHANGED
+  replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=3) keys=0  dir:  deleted:000004.log deleted:000012.log changed:CURRENT deleted:MANIFEST-000005 deleted:OPTIONS-000009 new:000017.sst new:000018.blob new:000019.sst new:000020.log new:MANIFEST-000021 new:OPTIONS-000023
+
+Scenario F NO marker but merge operands (today's E5 hazard)
+  legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: flare_repl_meta  dir: UNCHANGED
+  open_db (rc67..HEAD _open_db default+meta) -> OK keys=0  dir:  deleted:000004.log deleted:000010.log changed:CURRENT deleted:MANIFEST-000005 deleted:OPTIONS-000007 new:000015.sst new:000016.blob new:000017.sst new:000018.log new:MANIFEST-000019 new:OPTIONS-000021
+  ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=2) keys=0  dir: UNCHANGED
+  replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=2) keys=0  dir:  deleted:000004.log deleted:000010.log changed:CURRENT deleted:MANIFEST-000005 deleted:OPTIONS-000007 new:000015.sst new:000016.blob new:000017.sst new:000018.log new:MANIFEST-000019 new:OPTIONS-000021
+
+(dir: UNCHANGED means every non-LOG file has identical size+FNV hash after the attempt: no WAL deleted/rewritten, no flush from replay, no new MANIFEST/OPTIONS)
+
+== Part 2: a refused open leaves the WAL tail replayable later
+  old open_db: Invalid argument: Column families not opened: __flare_count_v1; afterwards a binary that lists every CF opens: OK, keys=2000 (expected 2000)
+
+== Part 3: downgrade purge: delete counter namespace, flush, bottommost compaction, DROP marker CF, then old binaries
+
+Variant 0: purge in the documented order (purge+proof, then drop marker)
+  new binary open: OK (cfs=3)
+  counter before = 2000, scan = 2000
+  DropColumnFamily(marker): OK
+  old legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: flare_repl_meta
+  old open_db (rc67..HEAD _open_db default+meta) -> OK keys=2000 (expected 2000)
+  old ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=2) keys=2000 (expected 2000)
+  old replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=2) keys=2000 (expected 2000)
+  (old open_db then new binary reopen of that dir: cfs=default,flare_repl_meta,)
+
+Variant 1: drop marker FIRST while merge operands are still in the WAL (wrong order, for contrast)
+  new binary open: OK (cfs=3)
+  counter before = 2000, scan = 2000
+  DropColumnFamily(marker): OK
+  old legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: flare_repl_meta
+  old open_db (rc67..HEAD _open_db default+meta) -> OK keys=0 (expected 2000)
+  old ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=2) keys=0 (expected 2000)
+  old replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=2) keys=0 (expected 2000)
+  (old open_db then new binary reopen of that dir: cfs=default,flare_repl_meta,)
+
+Variant 2: drop marker, but never flush: WAL tail still holds records written to the marker CF
+  new binary open: OK (cfs=3)
+  counter before = 2000, scan = 2000
+  DropColumnFamily(marker): OK
+  old legacy  (rc1..rc40  DB::Open default only) -> Invalid argument: Column families not opened: flare_repl_meta
+  old open_db (rc67..HEAD _open_db default+meta) -> OK keys=2000 (expected 2000)
+  old ro_all  (OpenForReadOnly, all CFs listed)   -> OK (cfs listed=2) keys=2000 (expected 2000)
+  old replay  (wal_archive replay, all CFs listed) -> OK (cfs listed=2) keys=2000 (expected 2000)
+  (old open_db then new binary reopen of that dir: cfs=default,flare_repl_meta,)
+
+== Part 4: checkpoint of a DB with the marker CF
+  CreateCheckpoint: OK
+  old ro_all on the checkpoint: OK (cfs listed=3) keys=0
+  old open_db on the checkpoint: Invalid argument: Column families not opened: __flare_count_v1

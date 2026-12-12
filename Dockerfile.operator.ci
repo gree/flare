@@ -3,6 +3,9 @@
 # toolchain, /lib64/ld-linux-x86-64.so.2) instead of building Lean again.
 # Release images keep using Dockerfile.operator (builds from source).
 FROM --platform=linux/amd64 ubuntu:noble
+# durable live-key count capability of this image (docs/design-durable-key-count.md 5.7.1):
+# read by the operator gate from the image config, never inferred from the tag
+LABEL flare.io/count-cap="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
 

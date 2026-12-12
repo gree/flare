@@ -185,6 +185,41 @@ spec:
   readBalance:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- /* Durable live-key count, stage S1 (docs/design-durable-key-count.md 5.7):
+         the machine gate's inputs. NOTHING is emitted by this release; the
+         operator reads these, probes every reader's count_cap and records the
+         verified floor in status.countFloor. `durableCount.enabled` is a request:
+         it is refused (condition DurableCountGate, Event DurableCountRefused)
+         while any reader is unknown or below the floor. Checked here too, so a
+         request without a rollback image, a digest table or an accepted inventory
+         fails the render, not the apply. */}}
+  {{- with $c.countGate }}
+  {{- range $e := (.images | default list) }}
+  {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" (toString $e.digest)) }}
+  {{- fail (printf "cluster.countGate.images: %q is not a sha256 digest (a tag can move: it is no evidence)" (toString $e.digest)) }}
+  {{- end }}
+  {{- end }}
+  {{- if and $c.durableCount $c.durableCount.enabled }}
+  {{- if not .rollbackImage }}
+  {{- fail "cluster.durableCount.enabled needs cluster.countGate.rollbackImage (the image a rollback would start; a digest reference)" }}
+  {{- end }}
+  {{- if not .images }}
+  {{- fail "cluster.durableCount.enabled needs cluster.countGate.images (digest -> count_cap of every image that opens the DB)" }}
+  {{- end }}
+  {{- if or (not .inventoryRev) (ne (int .inventoryRev) (int (.inventoryAcceptedRev | default 0))) }}
+  {{- fail "cluster.durableCount.enabled needs the external consumer inventory accepted: countGate.inventoryRev set and inventoryAcceptedRev equal to it" }}
+  {{- end }}
+  {{- end }}
+  countGate:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if and $c.durableCount (not $c.countGate) $c.durableCount.enabled }}
+  {{- fail "cluster.durableCount.enabled needs cluster.countGate (rollbackImage, images, consumers, inventory)" }}
+  {{- end }}
+  {{- with $c.durableCount }}
+  durableCount:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: v1
 kind: Service

@@ -84,6 +84,7 @@ const command_mapping memcached_commands[] = {
 // pass the numeric check and are emitted verbatim as fixed-point seconds
 const stat_mapping flared_gauges[] = {
 	{ "node_map_version",   "flared_node_map_version",                 "gauge"   },
+	{ "count_cap",          "flared_count_cap",                        "gauge"   },
 	{ "proxy_write_dropped",     "flare_node_proxy_write_dropped",     "counter" },
 	// in-cluster forwards to replicas: queued now (gauge) and answered with a
 	// refusal / with "already newer" (counters); the drain gate reads them

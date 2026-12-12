@@ -28,6 +28,7 @@
  */
 #include "app.h"
 #include "op_stats.h"
+#include "count_cap.h"
 #include "external_follower.h"
 #include "binary_request_header.h"
 #include "binary_response_header.h"
@@ -156,6 +157,8 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 	_send_stat("rusage_user"					, usage_user);
 	_send_stat("rusage_system"				, usage_system);
 	_send_stat("curr_items" 					, stats_object->get_curr_items(st));
+	// durable live-key count capability (design 5.7.1): what the operator's gate reads per pod
+	_send_stat(live_count::kCountCapStat		, static_cast<uint32_t>(live_count::kCountCap));
 	_send_stat("total_items"					, stats_object->get_total_items());
 	_send_stat("bytes"								, stats_object->get_bytes(st));
 	_send_stat("curr_connections" 		, stats_object->get_curr_connections(req_tp, other_tp));

@@ -16,6 +16,9 @@
 # The gem pulls in the `tokyocabinet` native extension, hence the build-deps
 # dance (installed, used for the gem build, then removed to keep the image small).
 FROM ruby:2.7-slim
+# durable live-key count capability of this image (docs/design-durable-key-count.md 5.7.1):
+# read by the operator gate from the image config, never inferred from the tag
+LABEL flare.io/count-cap="1"
 
 # Debian bullseye (what ruby:2.7-slim is built on) reached EOL: its packages
 # moved off deb.debian.org to archive.debian.org (404 on every .deb) and the

@@ -1,0 +1,91 @@
+# T0 results: test/experiments/durable_count_t0.cc, RocksDB 8.3.2 (nix store build), run all (e1..e9). Test code only; no flare code.
+RocksDB 8.3.2
+E1 PartialMerge / operand collapse
+  variant=PartialMerge=true: L0 files before compaction=4
+  after full compaction: GetMergeOperands status=OK operands=1; partial calls=180 full calls=6 partial-returned-false=0
+  malformed 3-byte operand: Get=OK value_len=8 dec=0 (operator treats size!=8 as 0 -> must be rejected by OUR validation)
+  INT64_MAX+1 in the operator: result=-9223372036854775808 (signed overflow wraps unless the operator checks; design requires saturating/refusing)
+  variant=PartialMerge=false: L0 files before compaction=4
+  after full compaction: GetMergeOperands status=OK operands=1; partial calls=20 full calls=6 partial-returned-false=20
+  malformed 3-byte operand: Get=OK value_len=8 dec=0 (operator treats size!=8 as 0 -> must be rejected by OUR validation)
+  INT64_MAX+1 in the operator: result=-9223372036854775808 (signed overflow wraps unless the operator checks; design requires saturating/refusing)
+E2 crash consistency (SIGKILL of a multi-thread writer, reopen, sum==scan)
+  final scan=283549
+  sync_writes=0: 30/30 kills reopened with sum==scan
+  final scan=136620
+  sync_writes=1: 15/15 kills reopened with sum==scan
+E3 WAL replay: merge operands only in the WAL; torn WAL tail
+  after WAL replay the count is 5000 (expected 5000)
+  recovery_mode=PointInTime: 40 torn WALs: opened=40 refused=0, of opened sum==scan in 40
+  recovery_mode=TolerateCorruptedTail: 40 torn WALs: opened=40 refused=0, of opened sum==scan in 40
+  recovery_mode=AbsoluteConsistency: 40 torn WALs: opened=40 refused=0, of opened sum==scan in 40
+E4 checkpoint contents (taken while writers are active)
+  checkpoint 0: seq=500479
+  checkpoint 1: seq=850989
+  checkpoint 2: seq=1189599
+  checkpoint opened read-only WITHOUT operator: open=OK
+    Get(shard) without operator: OK
+    scan still works: 59940
+E5 rolling skew
+  (a) new binary on old DB: open=OK
+      Get(shard) on an old DB: NotFound:  (must mean state=absent -> unknown)
+  (b0) old binary on DB with merge records only in the WAL: open=OK
+       Get(data key)=NotFound: 
+       Get(shard) without operator=NotFound: 
+       scan (non-reserved keys)=1 (expected 300), iterator status=OK
+       old binary Put=OK
+       old binary Flush=OK
+       old binary CompactRange=OK
+       Put after compaction=OK
+  (b1) old binary on DB with merge operands in an SST (flushed): open=OK
+       Get(data key)=OK
+       Get(shard) without operator=Invalid argument: merge_operator is not properly initialized.
+       scan (non-reserved keys)=0 (expected 300), iterator status=Invalid argument: merge_operator_ must be set.
+       old binary Put=OK
+       old binary Flush=OK
+       old binary CompactRange=Invalid argument: merge_operator is not properly initialized.
+       Put after compaction=Invalid argument: merge_operator is not properly initialized.
+  (b2) old binary on DB with merge operands + old binary compaction: open=OK
+       Get(data key)=OK
+       Get(shard) without operator=Invalid argument: merge_operator is not properly initialized.
+       scan (non-reserved keys)=0 (expected 300), iterator status=Invalid argument: merge_operator_ must be set.
+       old binary Put=OK
+       old binary Flush=OK
+       old binary CompactRange=Invalid argument: merge_operator is not properly initialized.
+       Put after compaction=Invalid argument: merge_operator is not properly initialized.
+  (c) OLD binary (no operator) replaying a WAL with merge records, wal_recovery_mode=PointInTime(default): open=OK
+       scan=1 (expected 300) iterator status=OK
+       Flush after replay=OK
+       the NEW binary reopening what the old binary replayed+flushed sees 1 keys (data lost beyond the first merge batch if < 300)
+  (c) OLD binary (no operator) replaying a WAL with merge records, wal_recovery_mode=TolerateCorruptedTail: open=Invalid argument: Merge requires `ColumnFamilyOptions::merge_operator != nullptr`
+  (c) OLD binary (no operator) replaying a WAL with merge records, wal_recovery_mode=AbsoluteConsistency: open=Invalid argument: Merge requires `ColumnFamilyOptions::merge_operator != nullptr`
+  (c) OLD binary (no operator) replaying a WAL with merge records, wal_recovery_mode=SkipAnyCorruptedRecords: open=OK
+       scan=1 (expected 300) iterator status=OK
+       Flush after replay=OK
+       the NEW binary reopening what the old binary replayed+flushed sees 1 keys (data lost beyond the first merge batch if < 300)
+  (d) reopen with a different operator name: open=OK
+E6 what a failing merge operator does; a total operator with a poison sentinel
+  StrictOp: Write of an overflowing pair=OK (merge is lazy: the write itself succeeds)
+  StrictOp: Get(shard)=Corruption: Merge operator failed
+  StrictOp: Flush=OK
+  StrictOp: later ordinary Put=OK
+  StrictOp: CompactRange=OK
+  StrictOp: Put after the failed compaction=OK  (8.3.2: no background error; the unmerged operands are kept and every Get of the key stays Corruption)
+  TotalOp: flush+compaction with overflow and malformed operands: compact=OK, later Put=OK
+  TotalOp: shard 0 = -9223372036854775808 (POISON -> open must reject)
+  TotalOp: shard 1 = -9223372036854775808 (POISON -> open must reject)
+  TotalOp: shard 2 = 3
+  TotalOp: poison after a later -5 = -9223372036854775808 (sticky: yes)
+E7 audit without a write pause: sum(shards)@SN == scan@SN while writers run
+  last audit: sum=89625 scan=89625
+  12/12 audits equal
+E8 online backfill of an old copy while writers run (design 6.2), then kill/restart
+  C (count at SN)=139544
+  post-ready audits under load: 6/6 equal
+  crash before step 4: state=backfilling:1 sum=1 scan=1001 -> sum != scan, so the state (not the sum) is what open must trust
+E9 downgrade purge: Delete counter keys, flush, full compaction, then the OLD binary
+  purge: compact=OK, merge operands left in SSTs=0
+  OLD binary on the purged DB: open=OK
+  scan=400 (expected 400) iterator=OK
+  old binary Put=OK CompactRange=OK
+RESULT: all checks passed

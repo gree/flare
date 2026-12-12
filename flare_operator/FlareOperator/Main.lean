@@ -778,12 +778,19 @@ private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit :=
   let now ← IO.monoMsNow
   let last ← countGateAtRef.get
   if last != 0 && now < last + 60000 then return
-  if ← countGateRunningRef.get then return
+  if ← countGateRunningRef.get then
+    -- a pass that does not finish within the bound (hung read): the view it
+    -- left is dropped, admission asks the live CR; no second pass is started
+    countGateViewRef.modify (CountGate.stuckView · last now)
+    return
   countGateAtRef.set (if now == 0 then 1 else now)
   countGateRunningRef.set true
   let _ ← IO.asTask (prio := .dedicated) do
     try runCountGatePass crName ns leaseHeld now
-    catch e => IO.eprintln s!"[flare-operator] count gate: pass raised {e}"
+    catch e =>
+      IO.eprintln s!"[flare-operator] count gate: pass raised {e}"
+      -- whatever view stood is no longer evidence: unknown at once
+      countGateViewRef.set (CountGate.failedView (toString e))
     countGateRunningRef.set false
 
 /-- The serving label of every pod that can serve and has none (a pod of the

@@ -330,6 +330,27 @@ def results : List (String × Bool) := Id.run do
     (viewRefusal vOpen 2000 tpl (some false)).isSome && (viewRefusal vOpen 2000 [img 'a'] (some true)).isNone)]
   r := r ++ [("count gate view: only a view that has seen the gate in use has status to close on a failed pass",
     vOpen.mentions && !vOff.mentions && !vFail.mentions && !GateView.initial.mentions)]
+  -- the pass's task raises (the catch): the earlier known view (counter not requested) must not stand
+  let vRaised := failedView "boom"
+  r := r ++ [("count gate view: an exception in the pass drops a fresh known-off view at once (unknown with a reason)",
+    (match vRaised with | .unknown w => w.length > 0 | _ => false) && !vRaised.fresh 6000
+      && vOff.fresh 6000)]
+  r := r ++ [("count gate view: after an exception, admission re-reads the CR: requested -> refused, unreadable -> refused, not requested -> admitted",
+    blocked vRaised 6001 (some true) && blocked vRaised 6001 none && !blocked vRaised 6001 (some false)
+      && !blocked vOff 6001 (some true)   -- the stale known-off view would have let it through
+      && blocked vRaised 6001 (some true) && (viewRefusal vRaised 6001 [img 'a'] (some true)).isSome)]
+  -- a pass that never finishes: within the bound the view stands, past it the view is unknown
+  r := r ++ [("count gate view: a pass still running within the bound leaves the view; past the bound it is unknown and the CR decides",
+    stuckView vOff 5000 (5000 + viewMaxAgeMs) == vOff
+      && (match stuckView vOff 5000 (5000 + viewMaxAgeMs + 1) with | .unknown _ => true | _ => false)
+      && blocked (stuckView vOff 5000 (5000 + viewMaxAgeMs + 1)) (5000 + viewMaxAgeMs + 1) (some true)
+      && !blocked (stuckView vOff 5000 (5000 + viewMaxAgeMs + 1)) (5000 + viewMaxAgeMs + 1) (some false)
+      && blocked (stuckView vOff 5000 (5000 + viewMaxAgeMs + 1)) (5000 + viewMaxAgeMs + 1) none)]
+  -- no pass at all (task not running): a known view older than the bound is not fresh and the CR decides
+  r := r ++ [("count gate view: no pass for longer than the bound -> not fresh, the CR decides (requested/unreadable refuse, not requested admits)",
+    !vOff.fresh (5000 + viewMaxAgeMs + 1) && !vOpen.fresh (1000 + viewMaxAgeMs + 1)
+      && blocked vOff (5000 + viewMaxAgeMs + 1) (some true) && blocked vOff (5000 + viewMaxAgeMs + 1) none
+      && !blocked vOff (5000 + viewMaxAgeMs + 1) (some false))]
   return r
 
 end FlareOperator.UnitTestsCountGate

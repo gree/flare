@@ -330,6 +330,18 @@ def stepPass (pass : Except String (Input × Bool)) (nowMs : Nat) : GateView × 
   | .ok (i, false) => (.known false [] nowMs, none)
   | .ok (i, true) => (.known i.spec.durableCount i.spec.images nowMs, some (evaluate i, i))
 
+/-- The view after the pass's task raised an exception (the task's catch): the
+    earlier known view is dropped at once, so admission asks the live CR. -/
+def failedView (why : String) : GateView := .unknown s!"the observation pass raised: {why}"
+
+/-- The view a pass that started at `startedMs` and has not finished by `nowMs`
+    leaves behind: past the bound it is unknown (stuck, hung read), however
+    the previous view looked. Within the bound it is unchanged. -/
+def stuckView (v : GateView) (startedMs nowMs : Nat) : GateView :=
+  if startedMs + viewMaxAgeMs < nowMs then
+    .unknown s!"the observation pass has not finished within {viewMaxAgeMs / 1000} s"
+  else v
+
 /-- Does the last complete pass say the cluster uses the gate at all? (A failed
     pass drops this: the status of a cluster that never used it is not touched.) -/
 def GateView.mentions : GateView → Bool

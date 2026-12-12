@@ -2904,6 +2904,10 @@ int cluster::_reconcile_wal_follower_locked() {
 	bool desired = this->_wal_follow_enabled
 		&& this->_storage != NULL
 		&& this->_storage->get_type() == storage::type_rocksdb;
+	if (desired && !this->_storage->left_guard_check(left_guard::pt_internal_write).empty()) {
+		// R-FROZEN: a frozen copy (the old master guard) starts no replication client and applies no stream
+		desired = false;
+	}
 	string source_key;
 	if (desired) {
 		node_map::iterator me = this->_node_map.find(this->_node_key);
@@ -3197,6 +3201,13 @@ int cluster::_shift_node_role(string node_key, role old_role, int old_partition,
 		}
 	}
 
+	if (this->_storage != NULL && (new_role == role_slave || new_role == role_master)
+			&& !this->_storage->left_guard_check(left_guard::pt_internal_write).empty()) {
+		// R-FROZEN (design 4.2.0): a copy that carries the evidence of an old master pulls nothing, applies nothing and
+		// receives no snapshot. A Slave assignment is taken (the role is in the map as a view) and nothing is started.
+		log_notice("old master guard: the copy is frozen — the reconstruction a %s role asks for is not started", cluster::role_cast(new_role).c_str());
+		return 0;
+	}
 	log_debug("creating reconstruction thread(s)... (type=%s)", cluster::role_cast(new_role).c_str());
 	if (new_role == role_master && old_role == role_proxy) {
 		int partition_size = this->_node_partition_map.size() + this->_node_partition_prepare_map.size();

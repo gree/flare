@@ -389,6 +389,13 @@ namespace test_left_op
 		map_self(cluster::role_master, cluster::state_active, 104);
 		cppcut_assert_equal(static_cast<int>(cluster::role_proxy), static_cast<int>(role_of_self()));
 		cppcut_assert_equal(false, mc->take_map_refusal().empty());
+		// a Slave assignment is taken as a view, and nothing is started for it: no reconstruction, no replication client
+		// (R-FROZEN: a frozen copy pulls nothing, applies nothing, receives no snapshot)
+		map_self(cluster::role_slave, cluster::state_prepare, 105);
+		cppcut_assert_equal(std::string(""), mc->take_map_refusal());
+		cppcut_assert_equal(static_cast<int>(cluster::role_slave), static_cast<int>(role_of_self()));
+		map_self(cluster::role_slave, cluster::state_active, 106);
+		cppcut_assert_equal(static_cast<int>(cluster::role_slave), static_cast<int>(role_of_self()));
 		// the copy was never changed by any of it
 		cppcut_assert_equal(std::string("fenced"), stg->get_left_guard_status().state);
 		cppcut_assert_equal(-1, left_test::set_string(stg, "x", "v"));

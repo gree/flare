@@ -2700,6 +2700,10 @@ bool cluster::get_own_assignment(role& r, state& st, int& partition) {
 
 int cluster::resume_after_left_guard() {
 	int rc = 0;
+	__sync_add_and_fetch(&this->_left_resume_calls, 1);
+	if (this->_other_thread_pool == NULL || this->_storage == NULL) {
+		return 0;		// startup has not given this node its threads and its storage yet: the boot shift runs the same dispatch
+	}
 	pthread_rwlock_wrlock(&this->_mutex_node_map);
 	pthread_rwlock_wrlock(&this->_mutex_node_partition_map);
 	node_map::iterator me = this->_node_map.find(this->_node_key);

@@ -487,6 +487,8 @@ public:
 	// the reconstruction its Slave / Prepare role asked for while it was frozen is dispatched now, the way the role shift does
 	// it (the existing rebuild / the WAL catch-up from S). 0 = nothing to do or dispatched, -1 = no source yet (the boot shift's retry applies).
 	int resume_after_left_guard();
+	// how many times it was asked (the cutters; it dispatches nothing before the node has its thread pool and storage)
+	uint64_t get_left_resume_calls() const { return this->_left_resume_calls; }
 	// true when this node's copy is being rebuilt, so a forward carrying
 	// another history is expected to be refused: own assignment is a slave in
 	// state_prepare, or (backstop) the storage reports a parked / in-flight
@@ -648,6 +650,7 @@ public:
 
 protected:
 	int _shift_node_state(string node_key, state old_state, state new_state);
+	volatile uint64_t _left_resume_calls = 0;
 	int _shift_node_role(string node_key, role old_role, int old_partition, role new_role, int new_partition);
 	// restore provenance: the binding the accepted map gives this node in
 	// `partition`, count informational ("v1 partition=.. partitions=.. size=.. hash=.. resolver=..

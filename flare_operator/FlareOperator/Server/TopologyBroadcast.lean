@@ -136,6 +136,34 @@ initialize broadcastDropKeysRef : IO.Ref (List String) ← IO.mkRef []
     around the handover's own publish only. -/
 initialize broadcastFirstKeysRef : IO.Ref (List String) ← IO.mkRef []
 
+/-- The node keys whose answers end the handover window's map send
+    (`HandoverWindow.requiredV1` / `requiredV2`); the others get
+    `HandoverWindow.stragglerMs` more and are retried after the window by the
+    pending flag. Set around the window's own V1 / V2 publish only (none =
+    every target counts, as always). -/
+initialize broadcastRequiredRef : IO.Ref (Option (List String)) ← IO.mkRef none
+
+/-- TEST SEAM (FLARE_TEST_BROADCAST_DELAY_FILE, unset in production: one
+    getEnv per broadcast). Lines `<pod name> <ms>`: the send to that pod is
+    delayed by ms, as a slow or silent target would. Only a window send (one
+    with a required set) and only a pod that is NOT required by it: a required
+    pod's answer is never delayed, and no other broadcast is. -/
+def broadcastDelays (required : Option (List String)) (pods : List Bridge.PodInfo) : IO (List (String × Nat)) := do
+  match ← IO.getEnv "FLARE_TEST_BROADCAST_DELAY_FILE" with
+  | none => pure []
+  | some _ => if required.isNone then pure [] else
+    let some f ← IO.getEnv "FLARE_TEST_BROADCAST_DELAY_FILE" | pure []
+    try
+      let ls := ((← IO.FS.readFile f).splitOn "\n").map String.trim |>.filter (· != "")
+      pure (ls.filterMap fun l =>
+        match l.splitOn " " with
+        | [n, ms] =>
+          match ms.toNat?, pods.find? (·.name == n) with
+          | some m, some p => if required.any (·.contains p.toNodeKey) then none else some (n, m)
+          | _, _ => none
+        | _ => none)
+    catch _ => pure []
+
 /-- THE SUCCESSOR HOLD (review decision, option B). Every send of a node map
     (`sendNodeSyncToNode` is called only from the two broadcast functions
     below) first asks this hook which node keys must NOT get `version`: the
@@ -162,9 +190,14 @@ structure BroadcastOutcome where
   confirmed : Bool
   settled : Bool
   withheld : List String := []
+  /-- the required participants (`broadcastRequiredRef`) all confirmed; the
+      same as `confirmed` when no required set was given -/
+  requiredConfirmed : Bool := false
 
 def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : List FlareNode)
     (recentPods : Bool := false) : IO BroadcastOutcome := do
+  let t0 ← IO.monoMsNow
+  let required ← broadcastRequiredRef.get
   -- Get current pod list with IP addresses from K8s (`recentPods`: the
   -- handover's sends take a listing younger than HandoverWindow.podsListMaxAgeMs)
   let pods ← match ← (if recentPods then listFlaredPodsRecent crName ns else listFlaredPodsE crName ns) with
@@ -177,6 +210,7 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
     IO.eprintln "[TopologyBroadcast] No pods found to broadcast to"
     return { confirmed := nodes.isEmpty, settled := nodes.isEmpty }
 
+  let tList ← IO.monoMsNow
   IO.eprintln s!"[TopologyBroadcast] Broadcasting node sync v{version} ({nodes.length} nodes) to {pods.length} pods"
 
   -- Fan out per pod: one unreachable target (e.g. a just-recreated pod's
@@ -200,6 +234,7 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   -- the successor hold: a held successor is not sent this version
   let held ← (← successorHoldRef.get) ns version
   let heldPods := pods.filter fun p => held.contains p.toNodeKey
+  let tHold ← IO.monoMsNow
   if !heldPods.isEmpty then
     noteHeldBack version
     IO.eprintln s!"[TopologyBroadcast] SUCCESSOR HOLD: v{version} is NOT sent to {heldPods.map (·.name)} (its armed version is not confirmed applied by the successor itself); everyone else gets it"
@@ -209,37 +244,69 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   let firstKeys ← broadcastFirstKeysRef.get
   let targets := pods.filter (fun p => !skip.contains p.name && !held.contains p.toNodeKey)
   let targets := targets.filter (fun p => firstKeys.contains p.toNodeKey) ++ targets.filter (fun p => !firstKeys.contains p.toNodeKey)
+  let tSend ← IO.monoMsNow
+  let delays ← broadcastDelays required pods
+  if !delays.isEmpty then IO.eprintln s!"[TopologyBroadcast] TEST SEAM: sends delayed {delays} (FLARE_TEST_BROADCAST_DELAY_FILE)"
   let tasks ← targets.mapM fun pod =>
-    IO.asTask (prio := .dedicated) (sendNodeSyncToNode pod.ip 12121 version nodes)
+    IO.asTask (prio := .dedicated) do
+      if let some (_, ms) := delays.find? (·.1 == pod.name) then IO.sleep ms.toUInt32
+      let ok ← sendNodeSyncToNode pod.ip 12121 version nodes
+      pure (ok, (← IO.monoMsNow) - tSend)
   let skippedAny := pods.any (fun p => skip.contains p.name)
-  let deadline := (← IO.monoMsNow) + 15000
-  let mut confirmed := true
+  let deadline := tSend + 15000
   -- Belt over TcpClient's own deadlines: the broadcast runs synchronously
   -- in the reconcile loop, so NOTHING here may wait unboundedly (one stuck
   -- pod froze the loop for 22 min live). 15s >> connect(3s)+sends(3s each).
-  for t in tasks do
-    let mut finished := false
-    for _ in [0:3000] do
-      if (← IO.hasFinished t) then
-        finished := true
-        break
-      if (← IO.monoMsNow) >= deadline then break
-      IO.sleep 5
-    if finished then
+  -- Inside a window (`required` set) the wait ends `stragglerMs` after the
+  -- last REQUIRED target answered: one slow or silent pod cannot stretch the
+  -- master-absent window; it is retried by the pending flag.
+  let isReq := fun (p : Bridge.PodInfo) => required.any (·.contains p.toNodeKey)
+  let mut requiredDoneAt : Option Nat := none
+  let mut abandoned := false
+  repeat
+    let mut all := true
+    let mut reqAll := true
+    for (t, pod) in tasks.zip targets do
+      if !(← IO.hasFinished t) then
+        all := false
+        if isReq pod then reqAll := false
+    let now ← IO.monoMsNow
+    if reqAll && required.isSome && requiredDoneAt.isNone then requiredDoneAt := some now
+    if HandoverWindow.sendMayStop required all requiredDoneAt now then
+      abandoned := !all
+      break
+    if now >= deadline then
+      abandoned := !all
+      break
+    IO.sleep 5
+  let mut confirmed := true
+  let mut confirmedKeys : List String := []
+  let mut slowest : Option (String × Nat) := none
+  for (t, pod) in tasks.zip targets do
+    if (← IO.hasFinished t) then
       match t.get with
-      | .ok ok => confirmed := confirmed && ok
+      | .ok (ok, ms) =>
+        confirmed := confirmed && ok
+        if ok then confirmedKeys := confirmedKeys ++ [pod.toNodeKey]
+        if slowest.all (fun (_, m) => ms > m) then slowest := some (pod.name, ms)
+        if ms >= 300 || !ok then
+          IO.eprintln s!"[TopologyBroadcast] WINDOW TIMING v{version}: {pod.name}{if isReq pod then " (required)" else ""} answered after {ms} ms, reply-confirmed={ok}"
       | .error e =>
         confirmed := false
         IO.eprintln s!"[TopologyBroadcast] send task failed: {e}"
     else
       confirmed := false
-      IO.eprintln "[TopologyBroadcast] WARNING: send task exceeded 15s — abandoning it (bounded broadcast)"
+      IO.eprintln s!"[TopologyBroadcast] WINDOW TIMING v{version}: {pod.name}{if isReq pod then " (required)" else ""} did not answer in {(← IO.monoMsNow) - tSend} ms — abandoned{if abandoned && required.isSome then " (not required: retried after the window by the pending flag)" else " (bounded broadcast)"}"
 
   if skippedAny then confirmed := false
   let settled := confirmed
+  let reqOk := (heldPods.isEmpty) && !skippedAny &&
+    HandoverWindow.requiredConfirmed required confirmedKeys confirmed
   if !heldPods.isEmpty then confirmed := false
-  IO.eprintln s!"[TopologyBroadcast] Broadcast attempt complete (v{version}); all targets reply-confirmed={confirmed}{if heldPods.isEmpty then "" else " (a held successor was left out)"}"
-  return { confirmed, settled, withheld := heldPods.map (·.toNodeKey) }
+  let tEnd ← IO.monoMsNow
+  IO.eprintln s!"[TopologyBroadcast] Broadcast attempt complete (v{version}); all targets reply-confirmed={confirmed}{if heldPods.isEmpty then "" else " (a held successor was left out)"}{if required.isSome then s!"; required participants confirmed={reqOk}" else ""}"
+  IO.eprintln s!"[TopologyBroadcast] WINDOW TIMING v{version}: pod list {tList - t0} ms, hold decision {tHold - tList} ms, sends {tEnd - tSend} ms{match slowest with | some (n, m) => s!" (slowest answer {n} {m} ms)" | none => ""}, total {tEnd - t0} ms"
+  return { confirmed, settled, withheld := heldPods.map (·.toNodeKey), requiredConfirmed := reqOk }
 
 /-- Send the map ONLY to the pods whose node key is in `keys` (history
     continuation, docs/design-handover-history-continuation.md addendum 2:

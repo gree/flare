@@ -121,6 +121,49 @@ def podsListUsable (listedMs nowMs : Nat) : Bool :=
     the old master's last sequence after V1 (docs/handover-window.md). -/
 def continuationWindowBoundMs (writeWaitMs : Nat) : Nat := writeWaitMs / 2
 
+/-- THE REQUIRED PARTICIPANTS of a window's map sends. A send of V1 or V2 inside
+    the master-absent window ends when the participants that the protocol needs
+    have answered; any other pod gets `stragglerMs` more and is then left to the
+    retry the pending flag already keeps (the pass re-sends the version to every
+    pod until all confirm it; a pod that misses the first send is on the live
+    map by that retry, by its registration or by the audit, as before).
+
+    V1 (demote): the old master (`fence_report` waits for it to apply V1), the
+    successor and the prepared replicas (the window's participants: the records
+    of the window are on them). V2 (promote): the successor (it becomes master
+    only on the version it was armed for) and the sealed replicas (the records
+    that make the continuation lossless). The old master is NOT required for V2:
+    it is fenced under the window's generation, has applied V1 and is leaving;
+    its V2 is a proxy map that the retry delivers. -/
+def requiredV1 (oldMaster successor : String) (prepared : List String) : List String :=
+  (oldMaster :: successor :: prepared).eraseDups
+
+def requiredV2 (successor : String) (sealed : List String) : List String :=
+  (successor :: sealed).eraseDups
+
+/-- How long a send waits for the pods that are not required once every
+    required pod has answered (ms). -/
+def stragglerMs : Nat := 200
+
+/-- The send of a map may stop waiting. `required = none`: every target
+    counts (the ordinary send waits for all, bounded by its own deadlines).
+    `requiredDoneAt` = the time every required target had finished. -/
+def sendMayStop (required : Option (List String)) (allFinished : Bool)
+    (requiredDoneAt : Option Nat) (now : Nat) : Bool :=
+  allFinished ||
+    match required, requiredDoneAt with
+    | some _, some t => now ≥ t + stragglerMs
+    | _, _ => false
+
+/-- The required participants all confirmed: every required key is among the
+    keys that were sent and reply-confirmed. `none` = no required set: the
+    send's own `confirmed` decides. -/
+def requiredConfirmed (required : Option (List String)) (confirmedKeys : List String)
+    (allConfirmed : Bool) : Bool :=
+  match required with
+  | none => allConfirmed
+  | some ks => allConfirmed || (!ks.isEmpty && ks.all confirmedKeys.contains)
+
 /-- The bound (ms) the E2E puts on a master-absent window of the 100 ms
     window sequence (FLARE_OPERATOR_HANDOVER_WINDOW=on; design
     docs/design-handover-window-100ms.md). The goal is 100 ms-class; with plan

@@ -85,6 +85,15 @@ open FlareOperator.Kubectl
 /-- The directory in the operator's container of FLARE_TEST_WINDOW_PAUSE_DIR. -/
 def pauseDir : String := "/tmp/window-pause"
 
+/-- FLARE_TEST_BROADCAST_DELAY_FILE in the operator's container (lines `<pod> <ms>`):
+    delays the window sends to pods the send does not require. Absent = no delay. -/
+def delayFile : String := "/tmp/bdelay"
+
+/-- How long the seam delays a send to a pod that is not required (more than
+    the window's bound: unless a slow pod is left to the retry, the window
+    exceeds it). -/
+def delayMs : Nat := 4000
+
 def windowEnv : List (String × String) :=
   [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_OPERATOR_HANDOVER_WINDOW", "on")]
 
@@ -92,7 +101,8 @@ def windowEnv : List (String × String) :=
 def cfgW (name : String) (tmpfs pvc : Bool) (seam : Bool := false) : ClusterConfig :=
   { cfgOf name tmpfs pvc with
     replicas := 3,
-    operatorEnv := windowEnv ++ (if seam then [("FLARE_TEST_WINDOW_PAUSE_DIR", pauseDir)] else []) }
+    operatorEnv := windowEnv ++ [("FLARE_TEST_BROADCAST_DELAY_FILE", delayFile)]
+      ++ (if seam then [("FLARE_TEST_WINDOW_PAUSE_DIR", pauseDir)] else []) }
 
 /-- How many handovers one measurement suite runs. -/
 def measureRounds : Nat := 5
@@ -191,9 +201,18 @@ def measureTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
   for i in [0:measureRounds] do
     IO.eprintln s!"# [{c.test}] round {i + 1} of {measureRounds}"
+    -- the seam: in every second round the send of V2 to a pod it does not
+    -- require (the old master, which is leaving) answers 4 s late; the window
+    -- must stay inside its bound (the straggler is retried after the window)
+    let slow := i % 2 == 1
+    let script := if slow
+      then "printf '" ++ String.intercalate "\\n" ((List.range 3).map fun n => s!"{c.cfg.name}-nodes-{n} {delayMs}") ++ "\\n' > " ++ delayFile
+      else s!"rm -f {delayFile}"
+    if !(← inOperator c script).toOption.isSome then return .fail "the delay seam could not be set in the operator's container"
     match ← switchTest { c with test := s!"{c.test}-r{i + 1}" } .deleteMaster with
     | .pass => pure ()
     | other => return other
+  discard <| inOperator c s!"rm -f {delayFile}"
   let log ← operatorLog c t0
   let scan := AbsentWindow.scan log
   let summary := absentSummary scan HandoverWindow.windowBoundMs
@@ -217,6 +236,13 @@ def measureTest (c : Ctx) : IO TestResult := do
     return .fail s!"the window sequence ran for {sealed.length} of {measureRounds} handovers (the legacy sequence {legacy.length}x: {legacy.take 2})"
   if !halted.isEmpty then return .fail s!"a handover was HALTED: {halted.take 2}"
   if !superseded.isEmpty then return .fail s!"the leader was superseded in a run with no second leader: {superseded.take 2}"
+  -- the seam engaged: a slow pod the window send does not require was left to the retry
+  let timing := lines.filter fun l => containsSubstr l "WINDOW TIMING"
+  for l in timing do c.art "window.txt" l
+  let left := lines.filter fun l => containsSubstr l "WINDOW TIMING" && containsSubstr l "abandoned (not required"
+  c.art "window.txt" s!"slow pods left to the retry after the window: {left.length}"
+  if left.isEmpty then
+    return .fail "the delay seam never engaged: no send left a slow, not required pod to the retry (the window send did not end on its required participants)"
   if scan.ms.length < measureRounds then
     return .fail s!"only {scan.ms.length} master-absent windows were measured for {measureRounds} handovers"
   let mx := scan.ms.max?.getD 0

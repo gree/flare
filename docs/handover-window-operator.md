@@ -271,3 +271,72 @@ stays pending and every later promotion of the partition is refused or held.
 ## A registering node gets the current generation
 
 A pod recreated on an empty volume holds generation 0, and a node at 0 takes any leader's `fence_install`. When a node registers (`node add`) the operator therefore installs the ledger's current generation (`status.handoverFence.gen`) on it before it takes part: the first attempt is waited for (at most 5 s, then the registration is answered), the attempts go on in the background (every 2 s, at most 90 s). Nothing is sent while the ledger holds 0 (the window was never used); a node that already holds a newer generation answers stale, which counts as done. A takeover (B) therefore does not wait for the deleted master's pod: it installs its generation on the pods present after about the lease's expiry, and a pod that appears later receives the ledger's generation when it registers. Until then such a pod answers `refused:not_installed` to every window operation and to a map that would make it master (test_window_pod_without_generation_takes_no_leader_operation_until_installed).
+
+## What lies inside the master-absent window, and what ends it (2026-12-12)
+
+E2E 48906389006 (handover-window-tmpfs, the 2nd handover) measured one window of
+5436 ms (bound 2000 ms) from the log markers `window opens: V1 publish begins` to
+`window closes: V2 published and confirmed`; the other windows of that run and of
+the runs before took 347–680 ms (one 1032 ms). The timed steps inside it summed to
+about 0.4 s (fence 9 ms, seal 27 ms, sealing 54 ms, V2 commit 0 ms, V2 publish
+288 ms); about 5 s had no timer. Observed: the V1 publish, the tick between the seal
+and the V2 commit, and the per-target answers were untimed; every send of that
+window was `reply-confirmed=true`, no `[Retry]` and no lease line. Not observed: which
+of the untimed steps took the time. Inferred from the code, the steps that can take
+seconds inside the window are:
+
+1. the V1 publish's own kubectl calls before its first byte: the lease fence
+   (renew-and-read when the status write's reading is older than 1.5 s), the
+   ConfigMap write of the map's version (a fenced patch, a re-read on a stale
+   resourceVersion, then the `retry` loop with its back-off) and the pod list;
+2. the tick between the seal and the V2 commit read the terminating old master
+   (`podStatsOf`: a direct read with a 1.5 s budget, then a `kubectl exec` with a 3 s
+   `timeout`) although nothing in the step of a `promoting` window entry without V2 uses
+   that reading;
+3. the broadcast waits for every pod: a target that connects late or answers late
+   holds the window for its 3 s connect + 3 s answer deadlines, though only the
+   successor and the sealed replicas are needed for the window to end.
+
+The 1032 ms of 5ef1312a is of the same class (it is below the 3 s connect deadline,
+so (3) is not excluded there; (1) and (2) are).
+
+### Timing (every in-window step)
+
+`WINDOW TIMING` lines: the V1 publish, the sealing, `sealed -> V2 publish begins`
+(the tick's reads, the commit), the V2 publish, and one summary line at the close; per
+broadcast the pod list, the hold decision, the sends, the slowest answer and every
+target that answered after 300 ms or not at all (`WINDOW TIMING vN: <pod> answered
+after N ms`, `did not answer in N ms — abandoned`); `PUBLISH TIMING` for the lease
+fence, the persist, the publication gate and the broadcast of each publish;
+`WINDOW PREWARM` for the work moved out (below); `read: the successor before the V2
+commit` as a step.
+
+### Changes
+
+* Before the window opens, a V1 of a window entry prewarms what its publish needs
+  (`prewarmWindowPublish`: lease reading, persisted version, pod list). None of it takes effect
+  on a pod; the publish finds the reading standing, the version covered and the listing young,
+  and does each again when it does not (fail closed). The master is still the master
+  until V1's first byte, so these seconds are not master-absent time; the marker now
+  follows them, and `WINDOW PREWARM` reports them.
+* The tick before the V2 commit does not read the old master (a `promoting` window entry
+  with no V2 recorded: `Handover.step` reads nothing of it there; the fence and the drain
+  were proven by `fence_report` and the re-validation).
+* A send inside the window ends on its required participants
+  (`HandoverWindow.requiredV1` / `requiredV2`, `broadcastRequiredRef`), and waits
+  `stragglerMs` (200 ms) more for the others. V1: the old master (its `fence_report`
+  waits for V1), the successor and the prepared replicas. V2: the successor (it
+  becomes master only on the version it was armed for) and the sealed replicas (the
+  records that make the continuation lossless). Not required for V2: the old master —
+  fenced under the window's generation, it applied V1 and is leaving — and pods outside
+  the window. The version stays `pending` while any pod has not confirmed it (`settled`
+  is unchanged), so the pass sends it again to every pod, and
+  `done` still needs every pod on V2 (`allApplied`): nothing is dropped, the
+  stragglers are retried after the window. A required pod that did not confirm leaves the
+  send unconfirmed as before. The retry, the hold of the successor and the rollback
+  sends (V1') are unchanged; a send of a mixed tick (a legacy entry among the window's)
+  waits for every pod.
+* Test seam `FLARE_TEST_BROADCAST_DELAY_FILE` (lines `<pod> <ms>`; unset in production;
+  only a window send and only a pod it does not require): the handover-window
+  measurement suites delay the old master's V2 by 4 s in every second round and fail
+  unless the window stays inside the 2 s bound and the send left that pod to the retry.

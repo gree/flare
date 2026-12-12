@@ -60,6 +60,29 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("window: the bound under history continuation is W/2 (10 s of 20 s), under the old 3/4 (15 s)",
               continuationWindowBoundMs 20000 == 10000 && continuationWindowBoundMs 20000 < 20000 * 3 / 4
                 && continuationWindowBoundMs 20000 > 6967 && continuationWindowBoundMs 20000 < 12384)]
+  -- the window's required participants (a slow pod does not stretch the window)
+  r := r ++ [("window: V1 is required of the old master, the successor and the prepared replicas",
+              requiredV1 "n2" "n0" ["n1"] == ["n2", "n0", "n1"] && requiredV1 "n2" "n0" [] == ["n2", "n0"]
+                && requiredV1 "n2" "n0" ["n0"] == ["n2", "n0"])]
+  r := r ++ [("window: V2 is required of the successor and the sealed replicas, NOT of the old master",
+              requiredV2 "n0" ["n1"] == ["n0", "n1"] && !(requiredV2 "n0" ["n1"]).contains "n2"
+                && requiredV2 "n0" [] == ["n0"])]
+  r := r ++ [("window: a send waits for the stragglers 200 ms after the last required pod answered, no longer",
+              stragglerMs == 200
+                && !sendMayStop (some ["n0"]) false none 9000
+                && !sendMayStop (some ["n0"]) false (some 1000) 1199
+                && sendMayStop (some ["n0"]) false (some 1000) 1200
+                && sendMayStop (some ["n0"]) false (some 1000) 9000)]
+  r := r ++ [("window: with no required set a send waits for every target (as before), and stops when all finished",
+              !sendMayStop none false none 99999 && !sendMayStop none false (some 1) 99999
+                && sendMayStop none true none 0 && sendMayStop (some ["n0"]) true none 0)]
+  r := r ++ [("window: the required participants confirm when each is among the confirmed keys (a missing or unconfirmed one: no)",
+              requiredConfirmed (some ["n0", "n1"]) ["n0", "n1"] false
+                && !requiredConfirmed (some ["n0", "n1"]) ["n0"] false
+                && !requiredConfirmed (some ["n0", "n1"]) [] false
+                && !requiredConfirmed (some []) ["n0"] false
+                && requiredConfirmed (some ["n0"]) [] true
+                && requiredConfirmed none [] true && !requiredConfirmed none ["n0"] false)]
   return r
 
 end FlareOperator.UnitTestsHandoverWindow

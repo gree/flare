@@ -2714,6 +2714,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     (recentPods : Bool := false) : IO Bool := do
   let st ← stateRef.get
   let v := st.nodeMapVersion
+  let tPub0 ← IO.monoMsNow
   let hold : IO Bool := do
     pendingBroadcastRef.modify fun p => some (p.getD v)
     pure false
@@ -2729,6 +2730,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     | .error e =>
       IO.eprintln s!"[flare-operator] lease fence ({why}): getLease failed ({e}); v{v} held for the next pass"
       pure false
+  let tPubLease ← IO.monoMsNow
   if !stillLeader then
     IO.eprintln s!"[flare-operator] LEASE FENCE ({why}): the lease was not confirmed (another holder, or the renew failed or answered late — see the LEASE CHECK line); v{v} held for retry"
     hold
@@ -2741,6 +2743,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
       | .error e =>
         IO.eprintln s!"[flare-operator] PERSIST FENCE ({why}): could not persist v{v} ({e}); held for retry"
         pure false
+  let tPubPersist ← IO.monoMsNow
   if !persisted then hold
   else
   match ← tryBeginPublication v with
@@ -2768,8 +2771,13 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
           let pendingBefore ← pendingBroadcastRef.get
           IO.eprintln s!"[flare-operator] topology changed ({why}): broadcasting v{v} now"
           noteBroadcastVersion v
+          let tBc0 ← IO.monoMsNow
           let outcome ← broadcastTopologyToAllPods crName ns v st.getNodes recentPods
-          let confirmed := outcome.confirmed
+          -- inside a window the send ends on the required participants
+          -- (broadcastRequiredRef): they are the ones the version is armed
+          -- for; the rest is retried by the pending flag (settled below)
+          let confirmed := outcome.confirmed || outcome.requiredConfirmed
+          IO.eprintln s!"[flare-operator] PUBLISH TIMING ({why}) v{v}: lease fence {tPubLease - tPub0} ms, persist {tPubPersist - tPubLease} ms, publication gate {tBc0 - tPubPersist} ms, broadcast {(← IO.monoMsNow) - tBc0} ms (required confirmed={outcome.requiredConfirmed}, all confirmed={outcome.confirmed})"
           if confirmed then noteBroadcastConfirmed v
           recordTopologyBroadcast metrics
           updateNodeMapVersion metrics v
@@ -2780,6 +2788,39 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
           pure confirmed
     finally
       endPublication gate
+
+/-- What the handover's V1 publish would otherwise do inside the master-absent
+    window before its first byte: the lease reading, the persisted version of
+    the map (the ConfigMap write) and the pod list. They are kubectl calls
+    (seconds under load, with a retry loop behind the ConfigMap write); none of
+    them takes effect on a pod, so they run BEFORE the window opens, and the
+    publish finds the lease reading standing (`leaseFenceNow`), the version
+    covered (`persistedCovers`) and the listing young (`listFlaredPodsRecent`).
+    Every one of them is still done again by the publish when it no longer
+    stands (fail closed); a failure here is the publish's to meet. -/
+private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
+    (leaseName identity crName ns : String) : IO Unit := do
+  let t0 ← IO.monoMsNow
+  let st ← stateRef.get
+  let v := st.nodeMapVersion
+  let lease ← try
+      match ← leaseFenceNow leaseName ns identity with
+      | .ok h => pure s!"{h}"
+      | .error e => pure s!"error ({e.take 80})"
+    catch _ => pure "error"
+  let t1 ← IO.monoMsNow
+  let persisted ← if persistedCovers (← persistedVersionRef.get) v then pure "covered"
+    else match ← updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st) with
+      | .ok () =>
+        persistedVersionRef.modify (max v)
+        pure "written"
+      | .error e => pure s!"error ({e.take 80})"
+  let t2 ← IO.monoMsNow
+  let pods ← match ← listFlaredPodsE crName ns with
+    | .ok ps => pure s!"{ps.length} pods"
+    | .error e => pure s!"error ({e.take 80})"
+  let t3 ← IO.monoMsNow
+  IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list {t3 - t2} ms ({pods}); total {t3 - t0} ms"
 
 private def publishLiveMap (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
@@ -3884,6 +3925,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     leaseHeldNow
     (fun why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why (some ks) true)
     leaseName identity
+    (prewarmWindowPublish stateRef leaseName identity crName ns)
     (fun req => match req with
       | .precompute proven cur ucs => do
         let ok ← commitWith true (some cur) proven ucs

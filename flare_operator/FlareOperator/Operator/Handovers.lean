@@ -258,6 +258,12 @@ def withOwnSends {α : Type} (xs : List (String × Nat)) (act : IO α) : IO α :
     handoverOwnSendsRef.set []
     broadcastFirstKeysRef.set []
 
+/-- Runs a publish with the window's required participants named
+    (`broadcastRequiredRef`: the send ends on their answers). -/
+def withRequired {α : Type} (ks : Option (List String)) (act : IO α) : IO α := do
+  broadcastRequiredRef.set ks
+  try act finally broadcastRequiredRef.set none
+
 /-- The pass, once per pass and only while a send was withheld from a held
     successor (`heldBackRef`): reads the successor again (one `stats` per held
     successor, no broadcast) and, once nothing holds it back any more — it
@@ -1150,7 +1156,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     (repairLed : ReplicaRepair.Ledger) (publish : String → IO Bool)
     (commitPromote : Option (String × String) → FlareClusterState → IO Bool)
     (route : IO Unit) (renew : IO Bool) (publishTo : String → List String → IO Bool)
-    (leaseName identity : String) (winCommit : WinCommitReq → IO Bool) : IO (List String) := do
+    (leaseName identity : String) (prewarm : IO Unit) (winCommit : WinCommitReq → IO Bool) : IO (List String) := do
   let contOn ← historyContinuationOn
   -- the 100 ms window's sequence (off unless FLARE_OPERATOR_HANDOVER_WINDOW=on; needs the continuation)
   let winOn := contOn && WindowProto.windowEnabled (← IO.getEnv "FLARE_OPERATOR_HANDOVER_WINDOW")
@@ -1273,6 +1279,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   -- the window's next step (V2) follows the seal at once: no sleep, no pod
   -- listing between them (the pods read at the start of the pass stand)
   let mut immediate := false
+  -- the window's own clock (log only): when the seal finished, and the V1
+  -- publish's duration, to attribute what lies between V1 and V2
+  let mut sealedAtMs : Option Nat := none
+  let mut v1PubMs : Nat := 0
+  let mut sealMs : Nat := 0
   if !(← releaseDueRef.get).isEmpty then runWalPinReleases ns
   -- The status write of a continuation phase (design addendum 3 §1): CAS
   -- BEFORE the send, with the lease bound (heldUntil − now ≥ 4 s + 1 s; the
@@ -1420,9 +1431,18 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let leaseTask ← if HandoverDrive.leasePrefetch contOn e && (← leaseSeenRef.get).isNone then
           some <$> IO.asTask (prio := .dedicated) (Bridge.getLease leaseName ns)
         else pure none
+      -- a window entry that waits for its V2 commit (promoting, V2 not yet
+      -- recorded) needs no reading of the old master: the step reads nothing
+      -- of it (the old master was fenced and drained by `windowSeq`, whose
+      -- reports are the evidence), and its terminating pod's answer is the
+      -- slow one (a direct read that times out falls back to an exec)
+      let oldRead := !(e.phase == .committingReplicas || (e.phase == .promoting && e.gen > 0 && e.v2.isNone))
+      let tHead0 ← IO.monoMsNow
       let oldTask ← IO.asTask (prio := .dedicated)
-        (if e.phase == .committingReplicas then pure none else podStatsOf e.oldMaster ns)
-      let succOut ← podStatsOf e.successor ns
+        (if oldRead then podStatsOf e.oldMaster ns else pure none)
+      let succOut ← if e.phase == .promoting && e.gen > 0 && e.v2.isNone then
+          stepTimed s!"WINDOW p{e.partition}" "read: the successor before the V2 commit" (podStatsOf e.successor ns)
+        else podStatsOf e.successor ns
       let oldOut ← match oldTask.get with
         | .ok o => pure o
         | .error _ => pure none
@@ -2199,18 +2219,39 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- take effect on a pod from here) and closes when the promoting map V2's
       -- publication has completed and every pod confirmed it, or when the
       -- ROLLBACK map (V1') has (here, or at the tick that sees every pod on it)
+      -- the window's participants (the node keys whose answers end a send inside
+      -- it) and the V1 prewarm, before the window opens (see prewarmWindowPublish)
+      let winV1 := v1Sent.filterMap fun (p, _) =>
+        (out.entries.find? (·.partition == p)).bind fun x => if x.gen > 0 then some x else none
+      let winV2Ent := armedSends.filterMap fun (p, _) =>
+        (out.entries.find? (·.partition == p)).bind fun x => if x.gen > 0 then some x else none
+      let allWin := (v1Sent.length == winV1.length) && (armedSends.length == winV2Ent.length) && winOn
+      if allWin && !winV1.isEmpty then prewarm
       let pubStart ← IO.monoMsNow
       for (p, st0) in v1Sent do
         IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
+      if let some t := sealedAtMs then if !v2Sent.isEmpty then
+        IO.eprintln s!"[flare-operator] WINDOW TIMING: sealed -> V2 publish begins: {pubStart - t} ms (the tick's reads, the V2 commit and the tick head)"
+      let required : Option (List String) :=
+        if allWin && (!winV1.isEmpty || !winV2Ent.isEmpty) then
+          some ((winV1.flatMap fun x => HandoverWindow.requiredV1 x.oldMaster x.successor (x.prepared.map (·.1)))
+            ++ (winV2Ent.flatMap fun x => HandoverWindow.requiredV2 x.successor (x.prepared.map (·.1)))).eraseDups
+        else none
+      if let some ks := required then
+        IO.eprintln s!"[flare-operator] WINDOW: this send ends on the answers of {ks} (the others get {HandoverWindow.stragglerMs} ms more and are retried after the window)"
       -- TEST SEAM (FLARE_TEST_ARMED_DROP_DIR): this broadcast leaves the armed
       -- successor out, and the round waits for the live map to advance
       let dropDir ← if armedSends.isEmpty then pure none else
         armedDropArm (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
-      let mut confirmed ← withOwnSends ownSends (publish "handover")
+      let confirmed0 ← withRequired required (withOwnSends ownSends (publish "handover"))
+      let mut confirmed := confirmed0
       if let some dir := dropDir then
         armedDropAdvance stateRef dir armedSends crName ns
           (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
       let pubEnd ← IO.monoMsNow
+      if !v1Sent.isEmpty then
+        v1PubMs := pubEnd - pubStart
+        IO.eprintln s!"[flare-operator] WINDOW TIMING: V1 publish took {v1PubMs} ms (confirmed={confirmed})"
       -- an armed version that was never delivered to the successor is not a
       -- sent map: it commits only on that exact version, and nothing else
       -- would arm it again. Two cases: the publish never started (SKIPPED
@@ -2315,6 +2356,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       for (p, st0) in v2Sent do
         if confirmed then
           IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
+          IO.eprintln s!"[flare-operator] WINDOW TIMING p{p}: V1 publish {v1PubMs} ms, sealing {sealMs} ms, sealed -> V2 publish begins {match sealedAtMs with | some t => pubStart - t | none => 0} ms, V2 publish {pubEnd - pubStart} ms"
       if winV2 && (out != before || (← handoverDirtyRef.get)) then
         let _ ← stepTimed "HANDOVER" "status write (after V2)" (persist out)
       -- the 100 ms window: V1 is out. The old master is fenced and drained on
@@ -2327,6 +2369,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             if x.gen > 0 && x.phase == .demoting then
               match ← windowSeq ns x pods (do pure (← stateRef.get).nodeMapVersion) (← IO.monoMsNow) with
               | .sealed e' | .rollBack e' =>
+                sealedAtMs := some (← IO.monoMsNow)
+                sealMs := (← IO.monoMsNow) - pubEnd
                 out := { entries := out.entries.map fun y => if y.partition == p then e' else y }
                 led := out
                 handoverRef.set out

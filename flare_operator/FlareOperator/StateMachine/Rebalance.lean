@@ -501,7 +501,12 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
       | some w => finish r .none "Waiting" w
       | none =>
         let (moves, trunc) := plan c o.pods
-        let moves := moves.filter fun m => !(r.history.contains (digest (apply o.pods m)))
+        -- the undo check: the plan stops before the first move that would lead back
+        -- to a layout an earlier move left (each move is judged on the layout the
+        -- ones before it lead to, so what remains is still a consistent plan)
+        let moves := (moves.foldl (init := (o.pods, ([] : List Move), false)) fun (cur, acc, stop) m =>
+          let nxt := apply cur m
+          if stop || r.history.contains (digest nxt) then (cur, acc, true) else (nxt, acc ++ [m], false)).2.1
         match moves with
         | [] =>
           let why := "no move that strictly lowers the potential is possible (not enough spare proxies, a longer chain would be needed, or the move would undo an earlier one)"

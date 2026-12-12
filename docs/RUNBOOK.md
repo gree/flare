@@ -899,12 +899,12 @@ to the old history therefore rebuilds from the master once.
 The source of a rebuild is the master. The sender reads every checkpoint file twice (a CRC-32 pass that is announced in
 the file header, then the stream). Since `flare-switch-web-latency` **both reads are charged to the same limiter**,
 `rocksdb-snapshot-bwlimit` (KB/s, chart/CR `snapshotBwlimit`), so the limit now bounds the **disk read rate** of the
-sender, and the stream (a second, mostly cache-hit read) runs at the same rate: **a rebuild takes about
+sender, and the stream (a second read, from disk again because the CRC pass drops what it read) runs at the same rate: **a rebuild takes about
 `2 × copy size ÷ limit`**. (Before, only the stream was limited: a rebuild took about `copy size ÷ limit`, with the CRC pass at full disk speed
 on top. The rebuild is therefore about twice as slow at an unchanged setting; that is the price of the disk bound.)
 The sender also reads with
-`POSIX_FADV_SEQUENTIAL` and drops (`POSIX_FADV_DONTNEED`) only the pages its own read brought in, so the hot pages of
-the serving master stay cached (Linux only; residency is recorded with `mincore` before the first read of a file).
+`POSIX_FADV_SEQUENTIAL` and drops (`POSIX_FADV_DONTNEED`), chunk by chunk in both passes, only the pages its own read brought in, so the hot pages of
+the serving master stay cached (Linux only; residency is recorded with `mincore` once, before the CRC pass; each non-resident byte is therefore read twice from disk, which the 2× time already counts).
 The integrity check is unchanged: the receiver verifies each file's CRC before it installs anything, a mismatch aborts.
 
 * **Default: 32768 KB/s (32 MB/s)** — kept. That is already about 15–30 % of a typical 100–200 MB/s volume, so the

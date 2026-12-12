@@ -126,12 +126,22 @@ void snapshot_reader::_drop_range(uint64_t from, uint64_t to) {
 #endif
 }
 
+// drop what [released, pos) holds of non-resident pages; a page cut by `pos` is left for the next call
+void snapshot_reader::_release_to(uint64_t& released, uint64_t pos) {
+	if (pos > released) {
+		this->_drop_range(released, pos);
+		const uint64_t ps = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+		released = (pos >= this->_size) ? pos : (pos / ps) * ps;
+	}
+}
+
 int snapshot_reader::crc(uint32_t& out, char* buf) {
 	if (this->_fd < 0) {
 		return -1;
 	}
 	uint32_t c = 0;
 	uint64_t off = 0;
+	uint64_t released = 0;
 	while (off < this->_size) {
 		size_t want = static_cast<size_t>(std::min<uint64_t>(this->_chunk, this->_size - off));
 		size_t have = 0;
@@ -148,9 +158,11 @@ int snapshot_reader::crc(uint32_t& out, char* buf) {
 		c = util::crc32(c, reinterpret_cast<const uint8_t*>(buf), have);
 		off += have;
 		this->_charge(have);
+		// the pages this pass faulted in are dropped now (the originally resident ones stay)
+		this->_release_to(released, off);
 	}
 	out = c;
-	// the pages stay: the stream pass reads them next, and releases them as it sends
+	// the stream pass re-reads from disk (through the same limiter)
 	return 0;
 }
 
@@ -187,12 +199,7 @@ ssize_t snapshot_reader::read(char* buf, size_t want) {
 }
 
 void snapshot_reader::release_sent() {
-	if (this->_pos > this->_released) {
-		this->_drop_range(this->_released, this->_pos);
-		// a page cut by `_pos` was left: keep it in the next range
-		const uint64_t ps = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
-		this->_released = (this->_pos >= this->_size) ? this->_pos : (this->_pos / ps) * ps;
-	}
+	this->_release_to(this->_released, this->_pos);
 }
 
 int snapshot_reader::page_resident(const std::string& path, uint64_t off) {

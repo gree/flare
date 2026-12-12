@@ -4291,15 +4291,65 @@ void storage_rocksdb::_wal_pin_before_open(rocksdb::DBOptions& opts) {
 	pthread_mutex_lock(&this->_mutex_wal_pin);
 	wal_pin::pin p;
 	string why;
-	wal_pin::state st = wal_pin::read(this->_data_dir, wal_pin::now_ms(), this->_wal_pin_max_ms, p, why);
-	if (st == wal_pin::state_expired) {
-		if (wal_pin::remove(this->_data_dir) == 0) {
-			log_notice("WAL_PIN: the pin of handover %s (seq %llu) expired before this open: removed, normal open", p.hid.c_str(), (unsigned long long)p.seq);
-			st = wal_pin::state_absent;
-		} else {
-			// could not remove it: keep protecting
-			why = "an expired marker could not be removed";
-			st = wal_pin::state_invalid;
+	this->_wal_pin_left_present = false;
+	this->_wal_pin_left = wal_pin::left_owner();
+	this->_wal_pin_left_reason.clear();
+	// an old master's owner is judged separately (v2 marker); a marker without one is judged exactly as before
+	const wal_pin::marker_result mr = wal_pin::read_marker(this->_data_dir, wal_pin::now_ms(), this->_wal_pin_max_ms,
+		this->_left_pin_lease_ms, this->_left_pin_hard_cap_ms);
+	wal_pin::state st;
+	bool left_kept = false;
+	if (!mr.m.has_left) {
+		st = wal_pin::read(this->_data_dir, wal_pin::now_ms(), this->_wal_pin_max_ms, p, why);
+		if (st == wal_pin::state_expired) {
+			if (wal_pin::remove(this->_data_dir) == 0) {
+				log_notice("WAL_PIN: the pin of handover %s (seq %llu) expired before this open: removed, normal open", p.hid.c_str(), (unsigned long long)p.seq);
+				st = wal_pin::state_absent;
+			} else {
+				// could not remove it: keep protecting
+				why = "an expired marker could not be removed";
+				st = wal_pin::state_invalid;
+			}
+		}
+	} else {
+		// a v2 marker: the follower owner (if any) and the old master's owner each keep their own rule
+		st = mr.m.has_pin ? mr.follower : wal_pin::state_absent;
+		if (mr.m.has_pin) {
+			p = mr.m.p;
+		}
+		why = mr.why;
+		left_kept = mr.left_state == wal_pin::owner_valid;
+		const bool pin_kept = mr.m.has_pin && st == wal_pin::state_valid;
+		if (st != wal_pin::state_invalid && (!left_kept || (mr.m.has_pin && !pin_kept))) {
+			// something expired or is not believed: the marker keeps only what is still valid
+			wal_pin::marker keep;
+			if (pin_kept) {
+				keep.has_pin = true;
+				keep.p = mr.m.p;
+			}
+			if (left_kept) {
+				keep.has_left = true;
+				keep.l = mr.m.l;
+			}
+			const int rc = (keep.has_pin || keep.has_left) ? wal_pin::write_marker(this->_data_dir, keep) : wal_pin::remove(this->_data_dir);
+			if (rc == 0) {
+				if (!left_kept) {
+					log_notice("WAL_PIN: the old master's owner %s of handover %s is gone before this open (%s)", mr.m.l.copy_id.c_str(), mr.m.l.hid.c_str(), mr.why.c_str());
+					this->_wal_pin_left_lost++;
+				}
+				if (mr.m.has_pin && !pin_kept) {
+					st = wal_pin::state_absent;
+				}
+			} else {
+				// could not rewrite it: keep protecting everything
+				why = "a marker with an expired owner could not be rewritten";
+				st = wal_pin::state_invalid;
+				left_kept = false;
+			}
+		}
+		if (left_kept && st != wal_pin::state_invalid) {
+			this->_wal_pin_left_present = true;
+			this->_wal_pin_left = mr.m.l;
 		}
 	}
 	this->_wal_pin_state = st;
@@ -4309,15 +4359,20 @@ void storage_rocksdb::_wal_pin_before_open(rocksdb::DBOptions& opts) {
 	this->_wal_pin_requested_deadline = p.requested_deadline_ms;
 	this->_wal_pin_reason = why;
 	this->_wal_pin_deletions_disabled = false;
-	this->_wal_pin_protected_open = (st == wal_pin::state_valid || st == wal_pin::state_invalid);
+	this->_wal_pin_protected_open = (st == wal_pin::state_valid || st == wal_pin::state_invalid || this->_wal_pin_left_present);
 	if (this->_wal_pin_protected_open) {
 		opts.WAL_ttl_seconds = wal_pin::kKeepAllTtlSeconds;
 		opts.WAL_size_limit_MB = wal_pin::kKeepAllSizeLimitMb;
 		opts.recycle_log_file_num = 0;
 		if (st == wal_pin::state_valid) {
 			log_notice("WAL_PIN: handover %s pins the WAL from seq %llu until %llu: opening with every WAL file kept", p.hid.c_str(), (unsigned long long)p.seq, (unsigned long long)p.deadline_ms);
-		} else {
+		} else if (st == wal_pin::state_invalid) {
 			log_err("CRITICAL: WAL_PIN exists but cannot be used (%s): opening with every WAL file kept (fail closed); release it with a matching history_release or an approved release for this boot", why.c_str());
+		}
+		if (this->_wal_pin_left_present) {
+			log_notice("WAL_PIN: the old master's owner left:%s of handover %s keeps the WAL (lease until %llu, hard cap %llu): opening with every WAL file kept",
+				this->_wal_pin_left.copy_id.c_str(), this->_wal_pin_left.hid.c_str(),
+				(unsigned long long)this->_wal_pin_left.lease_deadline_ms, (unsigned long long)this->_wal_pin_left.cap_ms);
 		}
 	}
 	pthread_mutex_unlock(&this->_mutex_wal_pin);
@@ -4328,7 +4383,7 @@ void storage_rocksdb::_wal_pin_after_open() {
 		return;
 	}
 	pthread_mutex_lock(&this->_mutex_wal_pin);
-	if (this->_wal_pin_state == wal_pin::state_valid || this->_wal_pin_state == wal_pin::state_invalid) {
+	if (this->_wal_pin_state == wal_pin::state_valid || this->_wal_pin_state == wal_pin::state_invalid || this->_wal_pin_left_present) {
 		rocksdb::Status s = this->_db->DisableFileDeletions();
 		if (s.ok()) {
 			this->_wal_pin_deletions_disabled = true;
@@ -4351,14 +4406,29 @@ void storage_rocksdb::_wal_pin_after_open() {
 // uncertain (the marker may come back at a crash): it is reported as a
 // failure and the handle stays protected; the next release retries.
 int storage_rocksdb::_wal_pin_release_locked(const string& why) {
-	if (wal_pin::remove(this->_data_dir) < 0) {
+	// an invalid marker is removed whole (both owners). A valid follower pin goes alone: the old master's
+	// owner, if there is one, stays in a marker of its own
+	const bool keep_left = this->_wal_pin_left_present && this->_wal_pin_state != wal_pin::state_invalid;
+	int rc;
+	if (keep_left) {
+		wal_pin::marker m;
+		m.has_left = true;
+		m.l = this->_wal_pin_left;
+		rc = wal_pin::write_marker(this->_data_dir, m);
+	} else {
+		rc = wal_pin::remove(this->_data_dir);
+	}
+	if (rc < 0) {
 		log_err("WAL_PIN: the marker of %s could not be removed durably: the pin stays (deletions still disabled)", this->_wal_pin.hid.c_str());
 		return -1;
 	}
 	this->_wal_pin_state = wal_pin::state_absent;
 	this->_wal_pin_reason = why;
 	this->_wal_pin_released++;
-	if (this->_wal_pin_deletions_disabled && this->_db != NULL) {
+	if (!keep_left) {
+		this->_wal_pin_left_present = false;
+	}
+	if (this->_wal_pin_deletions_disabled && this->_db != NULL && !this->_wal_pin_left_present) {
 		// non-forced: releases only this pin's DisableFileDeletions
 		rocksdb::Status s = _test_enable_fault ? rocksdb::Status::IOError("injected enable failure")
 			: this->_db->EnableFileDeletions(false);
@@ -4375,10 +4445,56 @@ int storage_rocksdb::_wal_pin_release_locked(const string& why) {
 	return 0;
 }
 
-int storage_rocksdb::wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result) {
+// caller holds _mutex_wholelock (read) and _mutex_wal_pin. The old master's owner goes (released, or lost:
+// its lease / hard cap passed, the floor, not believed); the follower pin, if valid, stays in a v1 marker.
+// An invalid marker cannot be rewritten: the owner stays (fail closed) and -1 is returned.
+int storage_rocksdb::_wal_pin_left_release_locked(const string& why, bool lost) {
+	if (!this->_wal_pin_left_present) {
+		return 0;
+	}
+	if (this->_wal_pin_state == wal_pin::state_invalid) {
+		return -1;
+	}
+	int rc;
+	if (this->_wal_pin_state == wal_pin::state_valid) {
+		wal_pin::marker m;
+		m.has_pin = true;
+		m.p = this->_wal_pin;
+		rc = wal_pin::write_marker(this->_data_dir, m);
+	} else {
+		rc = wal_pin::remove(this->_data_dir);
+	}
+	if (rc < 0) {
+		log_err("WAL_PIN: the old master's owner left:%s could not be removed durably: it stays", this->_wal_pin_left.copy_id.c_str());
+		return -1;
+	}
+	log_notice("WAL_PIN: the old master's owner left:%s of handover %s is %s: %s", this->_wal_pin_left.copy_id.c_str(),
+		this->_wal_pin_left.hid.c_str(), lost ? "LOST (pin_lost)" : "released", why.c_str());
+	this->_wal_pin_left_present = false;
+	this->_wal_pin_left_reason = why;
+	if (lost) {
+		this->_wal_pin_left_lost++;
+	} else {
+		this->_wal_pin_left_released++;
+	}
+	if (this->_wal_pin_state == wal_pin::state_absent && this->_wal_pin_deletions_disabled && this->_db != NULL) {
+		rocksdb::Status s = _test_enable_fault ? rocksdb::Status::IOError("injected enable failure")
+			: this->_db->EnableFileDeletions(false);
+		if (s.ok()) {
+			this->_wal_pin_deletions_disabled = false;
+		} else {
+			log_err("WAL_PIN: EnableFileDeletions after the release of left:%s failed: %s — deletions stay disabled until it succeeds",
+				this->_wal_pin_left.copy_id.c_str(), s.ToString().c_str());
+		}
+	}
+	return 0;
+}
+
+int storage_rocksdb::wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result, const string& left_copy_id) {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 	pthread_mutex_lock(&this->_mutex_wal_pin);
 	int r = -1;
+	const bool want_left = !left_copy_id.empty();
 	if (this->_wal_pin_state == wal_pin::state_valid && this->_wal_pin.hid == hid) {
 		// idempotent only for the SAME pin (review of f0171df, P2): the
 		// sequence and the requested deadline must match, else the caller
@@ -4386,12 +4502,25 @@ int storage_rocksdb::wal_pin_set(const string& hid, uint64_t seq, uint64_t deadl
 		const bool same_deadline = deadline_ms == this->_wal_pin.deadline_ms
 			|| (this->_wal_pin_requested_deadline != 0 && deadline_ms == this->_wal_pin_requested_deadline);
 		if (seq == this->_wal_pin.seq && same_deadline) {
-			result = "already";
-			r = 0;
+			if (!want_left) {
+				result = "already";
+				r = 0;
+			} else if (this->_wal_pin_left_present && this->_wal_pin_left.copy_id == left_copy_id
+					&& this->_wal_pin_left.hid == hid && this->_wal_pin_left.seq == seq) {
+				result = "already";
+				r = 0;
+			} else {
+				// the old master's owner was asked for and is not this one
+				result = this->_wal_pin_left_present ? "refused:another_pin" : "refused:different_pin";
+			}
 		} else {
 			result = "refused:different_pin";
 		}
 	} else if (this->_wal_pin_state == wal_pin::state_valid || this->_wal_pin_state == wal_pin::state_invalid) {
+		result = "refused:another_pin";
+	} else if (want_left && this->_wal_pin_left_present
+			&& !(this->_wal_pin_left.copy_id == left_copy_id && this->_wal_pin_left.hid == hid)) {
+		// one old master's owner at a time: another window's is still held
 		result = "refused:another_pin";
 	} else {
 		wal_pin::pin p;
@@ -4403,17 +4532,48 @@ int storage_rocksdb::wal_pin_set(const string& hid, uint64_t seq, uint64_t deadl
 		const uint64_t now = wal_pin::now_ms();
 		p.deadline_ms = (now > 0 && deadline_ms > now + this->_wal_pin_max_ms) ? now + this->_wal_pin_max_ms : deadline_ms;
 		p.requested_deadline_ms = deadline_ms;
+		// the old master's owner: its own lease and absolute cap (left_limits.h), written in THIS marker write
+		wal_pin::marker m;
+		m.has_pin = true;
+		m.p = p;
+		const bool left_was_present = this->_wal_pin_left_present;
+		wal_pin::left_owner prev_left = this->_wal_pin_left;
+		if (this->_wal_pin_left_present) {
+			m.has_left = true;
+			m.l = this->_wal_pin_left;
+		} else if (want_left) {
+			m.has_left = true;
+			m.l.copy_id = left_copy_id;
+			m.l.hid = hid;
+			m.l.seq = seq;
+			m.l.created_ms = now;
+			m.l.cap_ms = now + this->_left_pin_hard_cap_ms;
+			const uint64_t lease = now + this->_left_pin_lease_ms;
+			m.l.lease_deadline_ms = lease < m.l.cap_ms ? lease : m.l.cap_ms;
+		}
 		string why;
-		if (!wal_pin::parse(wal_pin::serialize(p), p, why)) {
+		wal_pin::pin reparsed;
+		wal_pin::marker mparsed;
+		if (want_left && now == 0) {
+			result = "refused:clock";
+		} else if (!wal_pin::parse(wal_pin::serialize(p), reparsed, why)
+				|| !wal_pin::parse_marker(wal_pin::serialize_marker(m), mparsed, why)) {
 			result = "refused:" + why;
-		} else if (wal_pin::write(this->_data_dir, p) < 0) {
+		} else if (wal_pin::write_marker(this->_data_dir, m) < 0) {
 			result = "failed:write";
 		} else if (this->_db == NULL
 				|| (!this->_wal_pin_deletions_disabled && !this->_db->DisableFileDeletions().ok())) {
 			// a disable still held from a release whose enable failed is
 			// REUSED, never stacked (review of 4eb6974, P2): one disable per
 			// handle, balanced by the one enable of the next release
-			wal_pin::remove(this->_data_dir);
+			if (left_was_present) {
+				wal_pin::marker back;
+				back.has_left = true;
+				back.l = prev_left;
+				wal_pin::write_marker(this->_data_dir, back);
+			} else {
+				wal_pin::remove(this->_data_dir);
+			}
 			result = "failed:disable_file_deletions";
 		} else {
 			this->_wal_pin_deletions_disabled = true;
@@ -4421,8 +4581,80 @@ int storage_rocksdb::wal_pin_set(const string& hid, uint64_t seq, uint64_t deadl
 			this->_wal_pin = p;
 			this->_wal_pin_requested_deadline = deadline_ms;
 			this->_wal_pin_reason = "";
-			log_notice("WAL_PIN: handover %s pins the WAL from seq %llu until %llu", hid.c_str(), (unsigned long long)seq, (unsigned long long)deadline_ms);
+			if (m.has_left) {
+				this->_wal_pin_left_present = true;
+				this->_wal_pin_left = m.l;
+				this->_wal_pin_left_reason = "";
+			}
+			log_notice("WAL_PIN: handover %s pins the WAL from seq %llu until %llu%s", hid.c_str(), (unsigned long long)seq, (unsigned long long)deadline_ms,
+				want_left ? (" (with the old master's owner left:" + left_copy_id + ")").c_str() : "");
 			result = "pinned";
+			r = 0;
+		}
+	}
+	pthread_mutex_unlock(&this->_mutex_wal_pin);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+int storage_rocksdb::wal_pin_release_left(const string& hid, const string& left_copy_id, string& result) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	pthread_mutex_lock(&this->_mutex_wal_pin);
+	int r = -1;
+	if (!this->_wal_pin_left_present) {
+		result = "already";
+		r = 0;
+	} else if (this->_wal_pin_left.hid != hid || this->_wal_pin_left.copy_id != left_copy_id) {
+		result = "refused:other_owner";
+	} else if (this->_wal_pin_state == wal_pin::state_invalid) {
+		result = "refused:invalid_marker";
+	} else if (this->_wal_pin_left_release_locked("released by the operator", false) == 0) {
+		result = "released";
+		r = 0;
+	} else {
+		result = "failed";
+	}
+	pthread_mutex_unlock(&this->_mutex_wal_pin);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+/**
+ *	Renew the old master's lease: min(now + lease, the absolute cap). Never shortens, never passes the
+ *	cap, refuses an owner whose lease or cap has already passed (a lost owner is not revived) or that is not
+ *	believed. The caller authenticates the renewal (grant: stage 2); here the cap is what bounds a renewal
+ *	that should not have been accepted.
+ */
+int storage_rocksdb::wal_pin_renew_left(const string& hid, const string& left_copy_id, string& result) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	pthread_mutex_lock(&this->_mutex_wal_pin);
+	int r = -1;
+	const uint64_t now = wal_pin::now_ms();
+	string why;
+	if (!this->_wal_pin_left_present) {
+		result = "refused:no_owner";
+	} else if (this->_wal_pin_left.hid != hid || this->_wal_pin_left.copy_id != left_copy_id) {
+		result = "refused:other_owner";
+	} else if (this->_wal_pin_state == wal_pin::state_invalid) {
+		result = "refused:invalid_marker";
+	} else if (wal_pin::decide_left(this->_wal_pin_left, now, this->_left_pin_lease_ms, this->_left_pin_hard_cap_ms, why) != wal_pin::owner_valid) {
+		result = "refused:expired";
+	} else {
+		wal_pin::left_owner next = this->_wal_pin_left;
+		next.lease_deadline_ms = wal_pin::renewed_lease(this->_wal_pin_left, now, this->_left_pin_lease_ms);
+		wal_pin::marker m;
+		m.has_left = true;
+		m.l = next;
+		if (this->_wal_pin_state == wal_pin::state_valid) {
+			m.has_pin = true;
+			m.p = this->_wal_pin;
+		}
+		if (wal_pin::write_marker(this->_data_dir, m) < 0) {
+			result = "failed:write";
+		} else {
+			const bool at_cap = next.lease_deadline_ms >= next.cap_ms;
+			this->_wal_pin_left = next;
+			result = at_cap ? "capped" : "renewed";
 			r = 0;
 		}
 	}
@@ -4494,28 +4726,42 @@ int storage_rocksdb::wal_pin_tick(uint64_t now_ms) {
 	if (this->_wal_pin_state == wal_pin::state_valid && now_ms > 0 && this->_wal_pin.deadline_ms <= now_ms) {
 		this->_wal_pin_release_locked("the deadline passed");
 	}
-	if (this->_wal_pin_state == wal_pin::state_valid || this->_wal_pin_state == wal_pin::state_invalid) {
+	if (this->_wal_pin_left_present && now_ms > 0 && this->_wal_pin_state != wal_pin::state_invalid) {
+		// the old master's owner: its lease, or the absolute cap, whichever is first (pin_lost)
+		string lwhy;
+		if (wal_pin::decide_left(this->_wal_pin_left, now_ms, this->_left_pin_lease_ms, this->_left_pin_hard_cap_ms, lwhy) != wal_pin::owner_valid) {
+			this->_wal_pin_left_release_locked(lwhy, true);
+		}
+	}
+	if (this->_wal_pin_state == wal_pin::state_valid || this->_wal_pin_state == wal_pin::state_invalid || this->_wal_pin_left_present) {
 		int64_t floor = this->_wal_pin_floor_bytes;
 		if (floor < 0) {
 			floor = this->_rebuild_reserve_bytes > 0 ? this->_rebuild_reserve_bytes / 2 : 0;
 		}
 		if (floor > 0) {
 			if (free_bytes >= 0 && free_bytes < floor) {
-				log_err("CRITICAL: WAL_PIN: free space %lld is below the floor %lld: the pin of %s is released (a follower behind S rebuilds in full; the master's data is kept)",
-					(long long)free_bytes, (long long)floor, this->_wal_pin.hid.c_str());
-				if (this->_wal_pin_release_locked("free space below the floor") == 0) {
-					this->_wal_pin_floor_releases++;
+				if (this->_wal_pin_left_present && this->_wal_pin_state != wal_pin::state_invalid) {
+					// the old master's owner goes FIRST: the replicas' pin is what must be protected
+					log_err("CRITICAL: WAL_PIN: free space %lld is below the floor %lld: the old master's owner left:%s is released first (pin_lost; the old master rebuilds or holds)",
+						(long long)free_bytes, (long long)floor, this->_wal_pin_left.copy_id.c_str());
+					this->_wal_pin_left_release_locked("free space below the floor", true);
+				} else if (this->_wal_pin_state == wal_pin::state_valid || this->_wal_pin_state == wal_pin::state_invalid) {
+					log_err("CRITICAL: WAL_PIN: free space %lld is below the floor %lld: the pin of %s is released (a follower behind S rebuilds in full; the master's data is kept)",
+						(long long)free_bytes, (long long)floor, this->_wal_pin.hid.c_str());
+					if (this->_wal_pin_release_locked("free space below the floor") == 0) {
+						this->_wal_pin_floor_releases++;
+					}
 				}
 			}
 		}
 	}
-	if (this->_wal_pin_state == wal_pin::state_absent && this->_wal_pin_deletions_disabled && this->_db != NULL) {
+	if (this->_wal_pin_state == wal_pin::state_absent && !this->_wal_pin_left_present && this->_wal_pin_deletions_disabled && this->_db != NULL) {
 		// a release whose enable failed: retry it
 		if (!_test_enable_fault && this->_db->EnableFileDeletions(false).ok()) {
 			this->_wal_pin_deletions_disabled = false;
 		}
 	}
-	purge = this->_wal_pin_protected_open && this->_wal_pin_state == wal_pin::state_absent;
+	purge = this->_wal_pin_protected_open && this->_wal_pin_state == wal_pin::state_absent && !this->_wal_pin_left_present;
 	int removed = 0;
 	if (purge) {
 		// the whole destructive section runs under the SAME locks a new pin
@@ -4542,7 +4788,7 @@ int storage_rocksdb::wal_pin_tick(uint64_t now_ms) {
 
 // caller holds _mutex_wholelock (read) and _mutex_wal_pin
 int storage_rocksdb::_wal_archive_purge_locked(uint64_t now_ms) {
-	if (this->_wal_pin_state != wal_pin::state_absent) {
+	if (this->_wal_pin_state != wal_pin::state_absent || this->_wal_pin_left_present) {
 		return 0;
 	}
 
@@ -4610,6 +4856,18 @@ storage_rocksdb::wal_pin_status storage_rocksdb::get_wal_pin_status() {
 	r.deletions_disabled = this->_wal_pin_deletions_disabled;
 	r.released = this->_wal_pin_released;
 	r.floor_releases = this->_wal_pin_floor_releases;
+	r.left_present = this->_wal_pin_left_present;
+	if (this->_wal_pin_left_present) {
+		r.left_copy_id = this->_wal_pin_left.copy_id;
+		r.left_hid = this->_wal_pin_left.hid;
+		r.left_seq = this->_wal_pin_left.seq;
+		r.left_created_ms = this->_wal_pin_left.created_ms;
+		r.left_lease_deadline_ms = this->_wal_pin_left.lease_deadline_ms;
+		r.left_cap_ms = this->_wal_pin_left.cap_ms;
+	}
+	r.left_released = this->_wal_pin_left_released;
+	r.left_lost = this->_wal_pin_left_lost;
+	r.left_reason = this->_wal_pin_left_reason;
 	pthread_mutex_unlock(&this->_mutex_wal_pin);
 	return r;
 }

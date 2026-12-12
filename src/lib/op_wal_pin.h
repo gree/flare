@@ -29,6 +29,8 @@ protected:
 	storage*	_storage;
 	string		_action;
 	string		_arg;
+	// release: the owner when it is the old master's (left:<copy_id>), empty = the follower pin
+	string		_owner;
 	uint64_t	_seq;
 	uint64_t	_deadline_ms;
 

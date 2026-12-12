@@ -485,6 +485,16 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 				_send_stat("wal_pin_deletions_disabled"     , w.deletions_disabled ? 1 : 0);
 				_send_stat("wal_pin_released"               , w.released);
 				_send_stat("wal_pin_floor_releases"         , w.floor_releases);
+				// the old master's owner (v2 marker): shown only while one exists or has gone, so a
+				// replica-only pin's stats are exactly what they were
+				if (w.left_present || w.left_released != 0 || w.left_lost != 0) {
+					_send_stat("wal_pin_left_owner"             , w.left_present ? w.left_copy_id : string("-"));
+					_send_stat("wal_pin_left_hid"               , w.left_present ? w.left_hid : string("-"));
+					_send_stat("wal_pin_left_lease_deadline_ms" , w.left_lease_deadline_ms);
+					_send_stat("wal_pin_left_cap_ms"            , w.left_cap_ms);
+					_send_stat("wal_pin_left_released"          , w.left_released);
+					_send_stat("wal_pin_left_lost"              , w.left_lost);
+				}
 			}
 			{
 				storage_rocksdb::pending_history ph;

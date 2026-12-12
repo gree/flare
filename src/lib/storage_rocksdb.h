@@ -51,6 +51,7 @@
 #include "storage.h"
 #include "util.h"
 #include "wal_pin.h"
+#include "left_limits.h"
 #include "copy_discard_grant.h"
 
 using namespace std;
@@ -285,9 +286,20 @@ protected:
 	int64_t _wal_pin_floor_bytes = -1;	// -1 = half the rebuild reserve
 	uint64_t _wal_pin_released = 0;
 	uint64_t _wal_pin_floor_releases = 0;
+	// The old master's owner (left:<copy_id>, a v2 marker; design 7.2). Its own lease and absolute hard
+	// cap come from the reviewed constants (left_limits.h), never from _wal_pin_max_ms. Guarded by
+	// _mutex_wal_pin like the follower pin above.
+	bool _wal_pin_left_present = false;
+	wal_pin::left_owner _wal_pin_left;
+	string _wal_pin_left_reason;
+	uint64_t _wal_pin_left_released = 0;
+	uint64_t _wal_pin_left_lost = 0;		// lease / hard cap / floor / not believed: the owner went before it was released
+	uint64_t _left_pin_lease_ms = left_limits::shipped().left_pin_lease_ms;
+	uint64_t _left_pin_hard_cap_ms = left_limits::shipped().left_pin_hard_cap_ms;
 	void _wal_pin_before_open(rocksdb::DBOptions& opts);
 	void _wal_pin_after_open();
 	int _wal_pin_release_locked(const string& why);
+	int _wal_pin_left_release_locked(const string& why, bool lost);
 	int _wal_archive_purge_locked(uint64_t now_ms);
 	pthread_mutex_t _mutex_rebuild_status;
 	string _rebuild_blocked;
@@ -835,7 +847,16 @@ public:
 	// }}}
 	virtual int history_on_map(int partition, const string& master_key, const string& own_key, uint64_t map_version);
 	virtual int history_on_promotion(int partition, const string& own_key, uint64_t map_version);
-	int wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result);
+	// `left_copy_id` non-empty: the old master's owner left:<copy_id> is taken in the SAME marker write
+	int wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result, const string& left_copy_id = string());
+	// release / renew the old master's owner (the follower pin is untouched)
+	int wal_pin_release_left(const string& hid, const string& left_copy_id, string& result);
+	int wal_pin_renew_left(const string& hid, const string& left_copy_id, string& result);
+	// TEST SEAM (unit tests only): the limits are the reviewed constants in left_limits.h in flared
+	void set_left_pin_limits_for_test(uint64_t lease_ms, uint64_t hard_cap_ms) {
+		this->_left_pin_lease_ms = lease_ms;
+		this->_left_pin_hard_cap_ms = hard_cap_ms;
+	}
 	enum pending_read { pending_absent = 0, pending_present, pending_error };
 	pending_read _read_pending_locked(pending_history& out);
 	// TEST SEAM (unit tests only): the pending record reads as an error
@@ -855,6 +876,17 @@ public:
 		bool deletions_disabled = false;
 		uint64_t released = 0;
 		uint64_t floor_releases = 0;
+		// the old master's owner
+		bool left_present = false;
+		string left_copy_id;
+		string left_hid;
+		uint64_t left_seq = 0;
+		uint64_t left_created_ms = 0;
+		uint64_t left_lease_deadline_ms = 0;
+		uint64_t left_cap_ms = 0;
+		uint64_t left_released = 0;
+		uint64_t left_lost = 0;
+		string left_reason;
 	};
 	wal_pin_status get_wal_pin_status();
 	// TEST SEAM (unit tests only): called inside wal_pin_tick after the

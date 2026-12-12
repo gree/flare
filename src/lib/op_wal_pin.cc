@@ -45,7 +45,14 @@ int op_wal_pin::_parse_text_server_parameters() {
 		if (deadline.empty() || end == NULL || *end != '\0') {
 			return -1;
 		}
-	} else if (this->_action != "release" && this->_action != "release_invalid") {
+	} else if (this->_action == "release") {
+		// release <hid> [left:<copy_id>]: the old master's owner (design 7.2) is released on its own
+		if (in >> this->_owner) {
+			if (this->_owner.compare(0, 5, "left:") != 0 || this->_owner.size() <= 5) {
+				return -1;
+			}
+		}
+	} else if (this->_action != "release_invalid") {
 		return -1;
 	}
 	if (this->_arg.empty() || (in >> extra)) {
@@ -64,7 +71,11 @@ int op_wal_pin::_run_server() {
 	if (this->_action == "set") {
 		rdb->wal_pin_set(this->_arg, this->_seq, this->_deadline_ms, result);
 	} else if (this->_action == "release") {
-		rdb->wal_pin_release(this->_arg, result);
+		if (this->_owner.empty()) {
+			rdb->wal_pin_release(this->_arg, result);
+		} else {
+			rdb->wal_pin_release_left(this->_arg, this->_owner.substr(5), result);
+		}
 	} else {
 		ostringstream own;
 		own << stats_object->get_reconstruction_boot_id();

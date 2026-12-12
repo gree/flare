@@ -152,6 +152,18 @@ def podCmdOf (key ns cmd : String) : IO (Option String) := do
   | .ok out => pure (if statsReplyComplete out then some out else none)
   | .error _ => pure none
 
+/-- `podCmdOf` with a deadline of its own (the whole exec ends within `timeoutMs`; none = no answer in time). -/
+def podCmdBounded (key ns cmd : String) (timeoutMs : Nat) : IO (Option String) := do
+  match ← Bridge.queryPodStatsBounded (extractPodName key) ns cmd timeoutMs with
+  | .ok out => pure (if statsReplyComplete out then some out else none)
+  | .error _ => pure none
+
+/-- The prewarm RPCs to `key` as the stop phase sees them (real clock, real sleep). -/
+def prewarmEnvOf (key ns : String) : HandoverDrive.PrewarmEnv IO where
+  rpc := fun ms cmd => podCmdBounded key ns cmd ms
+  nowMs := IO.monoMsNow
+  sleepMs := fun ms => IO.sleep ms.toUInt32
+
 /-- Runs `f` on every element at once (one task each) and returns the results
     in the order of `xs`; the exec calls of different pods do not depend on
     each other. -/
@@ -904,15 +916,20 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         let mine := (← prewarmIssuedRef.get).find? fun (p, k, _) => p == e.partition && k == e.successor
         let issuedMs := mine.bind (·.2.2)
         let unavailable := mine.isSome && issuedMs.isNone
+        -- every RPC has a deadline of its own, never past what is left of the bound it belongs to: a flared that
+        -- hangs cannot hold the tick (or V1) for kubectl's 30 s wall
         let reply ← match issuedMs with
-          | some _ => podCmdOf e.successor ns HandoverDrive.prewarmStatusCmd
+          | some t0 =>
+            match HandoverDrive.prewarmRpcDeadline (HandoverDrive.prewarmBoundMs - ((← IO.monoMsNow) - t0)) HandoverDrive.prewarmRpcCapMs with
+            | some d => podCmdBounded e.successor ns HandoverDrive.prewarmStatusCmd d
+            | none => pure none
           | none => pure none
         let finished := HandoverDrive.prewarmFinished (reply.bind HandoverDrive.prewarmState)
         let setIssued := fun (v : Option Nat) =>
           prewarmIssuedRef.modify fun l => (e.partition, e.successor, v) :: l.filter fun (p, _, _) => p != e.partition
         match HandoverDrive.prewarmStep true e.phase unavailable issuedMs finished now HandoverDrive.prewarmBoundMs with
         | .issue =>
-          let r ← podCmdOf e.successor ns HandoverDrive.prewarmCmd
+          let r ← podCmdBounded e.successor ns HandoverDrive.prewarmCmd HandoverDrive.prewarmRpcCapMs
           let st := r.bind HandoverDrive.prewarmState
           if st == some "running" || HandoverDrive.prewarmFinished st then
             setIssued (some now)
@@ -936,17 +953,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             let mut stopped := finished
             let mut waited := 0
             if !finished then
-              let t1 ← IO.monoMsNow
-              let c ← podCmdOf e.successor ns HandoverDrive.prewarmCancelCmd
-              if c.isSome then last := c
-              let mut step := HandoverDrive.prewarmStopStep (c.bind HandoverDrive.prewarmState) 0 HandoverDrive.prewarmStopBoundMs
-              while step == .poll do
-                IO.sleep HandoverDrive.prewarmStopPollMs.toUInt32
-                waited := (← IO.monoMsNow) - t1
-                let r ← podCmdOf e.successor ns HandoverDrive.prewarmStatusCmd
-                if r.isSome then last := r
-                step := HandoverDrive.prewarmStopStep (r.bind HandoverDrive.prewarmState) waited HandoverDrive.prewarmStopBoundMs
-              stopped := step == .stopped
+              let res ← HandoverDrive.prewarmStopPhase (prewarmEnvOf e.successor ns)
+                HandoverDrive.prewarmStopBoundMs HandoverDrive.prewarmStopPollMs
+              if res.last.isSome then last := res.last
+              stopped := res.stopped
+              waited := res.waited
             IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM {if finished then "finished" else "TIMED OUT (cancelled)"} after {now - t0} ms (since start {now - e.startedMs} ms), V1 follows: {HandoverDrive.prewarmSummary last}"
             if !stopped then
               prewarmStopUnconfirmedRef.modify (· + 1)

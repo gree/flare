@@ -4,6 +4,7 @@
   of the operator's build time). Called from UnitTests.run.
 -/
 import Lean.Data.Json
+import FlareOperator.Kubectl
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
 import FlareOperator.StateMachine.HistoryContinuation
@@ -285,6 +286,78 @@ private def prewarmResults : List (String × Bool) := Id.run do
   r := r ++ [("prewarm: the log line carries the run's stats (state/reason, bytes read and already cached, budget, files, rate, flared's elapsed time); no reply says so",
               HandoverDrive.prewarmSummary (some doneReply) == "done/budget, read 536870912 B, already cached 4096 B, budget 536870912 B, files 9/12 (1 gone), rate 51200 KB/s, flared elapsed 10500 ms"
                 && HandoverDrive.prewarmSummary none == "no reply")]
+  return r
+
+/-- The prewarm RPCs' deadlines, on a model with a virtual clock: state = (clock ms, deadlines handed to the RPCs).
+    `answer clock cmd` = (ms the RPC takes if it is allowed to, its reply); an RPC takes at most the deadline it
+    was given (the real one is killed there: no answer), unless `ignoresDeadline` (a misbehaving transport: it
+    returns when it likes, and the phase must still not believe a reply that came after the bound). -/
+private def prewarmModel (answer : Nat → String → Nat × Option String) (ignoresDeadline : Bool := false) :
+    HandoverDrive.PrewarmEnv (StateM (Nat × List Nat)) where
+  rpc := fun timeout cmd => do
+    let (clock, dl) ← get
+    let (took, reply) := answer clock cmd
+    if took <= timeout || ignoresDeadline then
+      set (clock + took, timeout :: dl)
+      pure reply
+    else
+      set (clock + timeout, timeout :: dl)
+      pure none
+  nowMs := do pure (← get).1
+  sleepMs := fun ms => modify fun (c, d) => (c + ms, d)
+
+private def prewarmRpcResults : List (String × Bool) := Id.run do
+  let bound := HandoverDrive.prewarmStopBoundMs
+  let poll := HandoverDrive.prewarmStopPollMs
+  let runR := "STAT prewarm_state running\r\nEND\r\n"
+  let doneR := "STAT prewarm_state aborted\r\nSTAT prewarm_reason cancelled\r\nEND\r\n"
+  let run := fun (m : HandoverDrive.PrewarmEnv (StateM (Nat × List Nat))) =>
+    (HandoverDrive.prewarmStopPhase m bound poll).run (0, [])
+  let mut r : List (String × Bool) := []
+  -- an RPC that never answers: cancel and every poll end at their deadline; the phase ends within the bound
+  let (never, (clk1, dls1)) := run (prewarmModel fun _ _ => (1000000, none))
+  r := r ++ [("prewarm RPC deadline: a successor that NEVER answers — the stop phase ends within the 2 s bound (not kubectl's 30 s), the stop is NOT confirmed, and no RPC was given more than the time left",
+              !never.stopped && never.last.isNone && clk1 <= bound && never.waited <= bound && never.waited == clk1
+                && dls1.all (· <= bound) && dls1.getLast? == some bound)]
+  -- slow answers inside the bound: observed late, still confirmed, still inside the bound
+  let (slow, (clk2, _)) := run (prewarmModel fun clock cmd =>
+    if cmd == HandoverDrive.prewarmCancelCmd then (300, some runR)
+    else if clock < 900 then (200, some runR) else (200, some doneR))
+  r := r ++ [("prewarm RPC deadline: slow answers (300 ms cancel, 200 ms polls) — the stop is observed once the run is over, inside the bound",
+              slow.stopped && clk2 <= bound && slow.waited == clk2 && HandoverDrive.prewarmSummary slow.last == HandoverDrive.prewarmSummary (some doneR))]
+  -- every answer is slow and running: polling stops at the bound, never past it
+  let (slowRun, (clk3, dls3)) := run (prewarmModel fun _ _ => (450, some runR))
+  r := r ++ [("prewarm RPC deadline: answers that keep saying running — polled until the bound, then given up (not confirmed), ended within the bound; the last RPC is cut to the time left",
+              !slowRun.stopped && clk3 <= bound && slowRun.waited <= bound && dls3.all (· <= bound) && dls3.all (· > 0))]
+  -- an answer that arrives AFTER the bound is ignored (the stop is not claimed from it)
+  let (late, _) := run (prewarmModel (ignoresDeadline := true) fun _ _ => (bound + 500, some doneR))
+  r := r ++ [("prewarm RPC deadline: a reply that arrives after the bound is ignored — NOT CONFIRMED, V1's evidence is not taken from a late answer",
+              !late.stopped && late.last.isNone)]
+  -- a reply inside the bound after a first slow one is accepted; the cancel's own reply can confirm at once
+  let (quick, (clk4, dls4)) := run (prewarmModel fun _ _ => (50, some doneR))
+  r := r ++ [("prewarm RPC deadline: a prompt answer to the cancel confirms the stop with no poll",
+              quick.stopped && clk4 == 50 && dls4.length == 1)]
+  -- the deadline of one RPC is the cap, and never more than what is left; nothing left = no RPC
+  r := r ++ [("prewarm RPC deadline: start / status RPCs get min(cap 3 s, time left to the 60 s bound); with nothing left none is made",
+              HandoverDrive.prewarmRpcDeadline 60000 HandoverDrive.prewarmRpcCapMs == some 3000
+                && HandoverDrive.prewarmRpcDeadline 1200 HandoverDrive.prewarmRpcCapMs == some 1200
+                && HandoverDrive.prewarmRpcDeadline 0 HandoverDrive.prewarmRpcCapMs == none
+                && HandoverDrive.prewarmRpcCapMs < 30000 && HandoverDrive.prewarmRpcCapMs > 0)]
+  -- the wait phase's worst case: ticks of status RPCs, each cut to min(cap, left): the sum never passes the bound
+  let waitSim := Id.run do
+    let mut clock := 0
+    let mut ticks := 0
+    while clock < HandoverDrive.prewarmBoundMs && ticks < 100000 do
+      ticks := ticks + 1
+      match HandoverDrive.prewarmRpcDeadline (HandoverDrive.prewarmBoundMs - clock) HandoverDrive.prewarmRpcCapMs with
+      | some d => clock := clock + d      -- a flared that never answers: each RPC runs to its deadline
+      | none => clock := HandoverDrive.prewarmBoundMs
+    return clock
+  r := r ++ [("prewarm RPC deadline: a flared that hangs in the wait phase cannot stretch the 60 s bound — status RPCs run to their (shrinking) deadlines and end exactly at the bound",
+              waitSim == HandoverDrive.prewarmBoundMs)]
+  r := r ++ [("kubectlBounded: timeout seconds are rendered with milliseconds (GNU timeout takes 1.500)",
+              Kubectl.timeoutSecs 1500 == "1.500" && Kubectl.timeoutSecs 2000 == "2.000" && Kubectl.timeoutSecs 5 == "0.005"
+                && Kubectl.timeoutSecs 100 == "0.100" && Kubectl.timeoutSecs 60000 == "60.000")]
   return r
 
 -- the checks are one long `do` (each `r := r ++ …` nests the rest): past
@@ -920,6 +993,7 @@ def results : List (String × Bool) := Id.run do
   r := r ++ recoveryResults
   r := r ++ chainResults
   r := r ++ prewarmResults
+  r := r ++ prewarmRpcResults
   return r
 
 end FlareOperator.UnitTestsHandover

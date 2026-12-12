@@ -598,6 +598,65 @@ def prewarmStopStep (state : Option String) (waitedMs boundMs : Nat) : PrewarmSt
   if prewarmStopped state then .stopped
   else if waitedMs >= boundMs then .giveUp else .poll
 
+/-- The longest a single prewarm RPC (`start`, and the `status` of the wait) may take: each is one `kubectl exec`,
+    and without a deadline of its own it would run to the 30 s outer wall of `kubectl`. -/
+def prewarmRpcCapMs : Nat := 3000
+
+/-- The deadline of one prewarm RPC: the cap, and never more than what is left of the bound it belongs to
+    (`remainingMs`). None = nothing is left: the RPC is not made. -/
+def prewarmRpcDeadline (remainingMs capMs : Nat) : Option Nat :=
+  if remainingMs == 0 then none else some (min capMs remainingMs)
+
+/-- What the prewarm RPCs need of the world, so the stop phase can be run on a model: `rpc timeoutMs cmd` is
+    one RPC to the successor that must return within `timeoutMs` (none = no answer in time / unreadable). -/
+structure PrewarmEnv (m : Type → Type) where
+  rpc : Nat → String → m (Option String)
+  nowMs : m Nat
+  sleepMs : Nat → m Unit
+
+structure PrewarmStopResult where
+  /-- the stop was observed within the bound -/
+  stopped : Bool
+  /-- the last reply that arrived within the bound -/
+  last : Option String
+  /-- ms from the cancel to the end of the phase -/
+  waited : Nat
+  deriving Repr
+
+/-- The stop phase after a timed-out prewarm: `prewarm cancel`, then `prewarm status` every `pollMs`, until the
+    stop is observed or `boundMs` has passed since the cancel was issued. EVERY RPC gets the time that is left of
+    the bound as its deadline, so the whole phase ends within `boundMs` (plus the scheduling of the process) even
+    when the successor never answers; a reply that arrives after the bound is ignored; no answer within it is
+    "stop not confirmed" (the caller logs and counts it, and V1 goes on). `fuel` only bounds the loop. -/
+def prewarmStopPhase {m : Type → Type} [Monad m] (env : PrewarmEnv m) (boundMs pollMs : Nat)
+    (fuel : Nat := 1000) : m PrewarmStopResult := do
+  let t0 ← env.nowMs
+  -- an answer counts only when it came back inside the bound
+  let ask := fun (cmd : String) => do
+    let now ← env.nowMs
+    match prewarmRpcDeadline (boundMs - (now - t0)) boundMs with
+    | none => pure none
+    | some d =>
+      let r ← env.rpc d cmd
+      let now2 ← env.nowMs
+      pure (if now2 - t0 > boundMs then none else r)
+  let mut last : Option String := none
+  let mut stopped := false
+  let c ← ask prewarmCancelCmd
+  if c.isSome then last := c
+  stopped := prewarmStopped (c.bind prewarmState)
+  let mut n := 0
+  while !stopped && n < fuel do
+    n := n + 1
+    let waited := (← env.nowMs) - t0
+    if waited >= boundMs then break
+    env.sleepMs (min pollMs (boundMs - waited))
+    let r ← ask prewarmStatusCmd
+    if r.isSome then last := r
+    stopped := prewarmStopped (r.bind prewarmState)
+  let waited := (← env.nowMs) - t0
+  pure { stopped := stopped, last := last, waited := waited }
+
 inductive PrewarmStep
   | issue     -- send `prewarm start` to the successor now
   | wait      -- running: V1 is not sent yet

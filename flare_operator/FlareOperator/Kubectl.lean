@@ -59,6 +59,30 @@ def kubectl (args : List String) : IO (Except String String) := do
     noteFailure s!"kubectl error: {e} (args: {args.take 4})"
     return .error s!"kubectl error: {e}"
 
+/-- Seconds argument of `timeout` for `ms` milliseconds (GNU timeout takes a fraction: `1.500`). -/
+def timeoutSecs (ms : Nat) : String :=
+  let r := ms % 1000
+  s!"{ms / 1000}.{if r < 10 then "00" else if r < 100 then "0" else ""}{r}"
+
+/-- `kubectl` with a wall-clock deadline of `timeoutMs` of its own (SIGTERM at the deadline, SIGKILL 1 s
+    later), instead of `kubectl`'s usual 30 s outer wall: for a call whose caller has a time budget
+    smaller than that (the prewarm RPCs of a handover). No answer in time is an `.error`. -/
+def kubectlBounded (timeoutMs : Nat) (args : List String) : IO (Except String String) := do
+  try
+    let result ← IO.Process.output
+      { cmd := "timeout", args := #["-k", "1", timeoutSecs (max timeoutMs 1), "kubectl"] ++ args.toArray }
+    if result.exitCode == 0 then
+      return .ok result.stdout
+    else if result.exitCode == 124 then
+      return .error s!"kubectl timed out after {timeoutMs} ms (args: {args.take 4})"
+    else
+      let m := s!"kubectl failed (exit {result.exitCode}): {result.stderr}"
+      noteFailure s!"{m.take 300} (args: {args.take 4})"
+      return .error m
+  catch e =>
+    noteFailure s!"kubectl error: {e} (args: {args.take 4})"
+    return .error s!"kubectl error: {e}"
+
 /-- Apply a manifest to the cluster by writing it to a temp file and running
     `kubectl apply -f <file>` (argv-direct, no shell).
 

@@ -1226,6 +1226,8 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
         pure (some { e' with winDiscarded := ok })
     | _ => pure (some e')
 
+-- the body is one long do-block; the old master continuation's few extra statements pass the default depth
+set_option maxRecDepth 4096 in
 /-- One handover pass, BEFORE the FSM (like replica repair part 1): start a
     handover for every Terminating Active master that has an Active slave,
     read the observations, step each handover once and commit the map a step

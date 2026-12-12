@@ -735,7 +735,9 @@ int storage_rocksdb::_persist_generation(const char* key, const string& value) {
 	rocksdb::Status st = this->_w_put(wo, key, value);
 	if (!st.ok()) {
 		log_err("failed to persist %s: %s", key, st.ToString().c_str());
-		return -1;
+		// -2: the write gate of the old master guard refused it. Nothing was attempted on the disk and nothing changed, so
+		// the callers that mark their identity unavailable on a failed write (fail closed) do not for this one
+		return st.IsAborted() ? -2 : -1;
 	}
 	return 0;
 }
@@ -1830,7 +1832,7 @@ int storage_rocksdb::advance_source_epoch(const char* reason) {
 		} else {
 			this->_source_epoch_reason = "";
 		}
-	} else {
+	} else if (r != -2) {
 		this->_generations_broken = true;
 	}
 	pthread_rwlock_unlock(&this->_mutex_generations);
@@ -1853,7 +1855,7 @@ int storage_rocksdb::advance_incarnation() {
 	int r = this->_persist_generation(kReplIncarnationKey, minted);
 	if (r == 0) {
 		this->_incarnation = minted;
-	} else {
+	} else if (r != -2) {
 		this->_generations_broken = true;
 	}
 	pthread_rwlock_unlock(&this->_mutex_generations);
@@ -2660,7 +2662,10 @@ int storage_rocksdb::remove(entry& e, result& r, int b) {
 			log_debug("removed data (key=%s)", e.key.c_str());
 		} else {
 			log_err("RocksDB::Delete() failed: %s", status.ToString().c_str());
-			this->_listener->on_storage_error();
+			// a write the old master guard's gate refused is not a storage error (nothing was attempted on the disk)
+			if (!status.IsAborted() && this->_listener != NULL) {
+				this->_listener->on_storage_error();
+			}
 			throw -1;
 		}
 

@@ -1607,6 +1607,12 @@ public:
 	static const char* _test_left_crash_point;
 	// TEST SEAM: what RocksDB would do by itself while the copy is frozen (an automatic compaction / flush), bypassing the gate
 	int force_background_work_for_test();
+	// TEST SEAMS (unit tests only): a reserved key read / written raw (bypassing every gate: the way a disk is damaged or
+	// a source's keys travel in a checkpoint), and the emergency empty reopen (G1) that a failed reopen reaches
+	bool read_reserved_for_test(const string& key, string& value);
+	int write_reserved_for_test(const string& key, const string& value);
+	int delete_reserved_for_test(const string& key);
+	int emergency_reopen_empty_for_test();
 	// the writes the gate itself refused, for the tests
 	uint64_t gate_refused_count() const { return this->_wg_refused; }
 	int check_partition_binding(const std::string& want, bool as_master, std::string& why);

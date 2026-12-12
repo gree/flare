@@ -836,5 +836,40 @@ int storage_rocksdb::force_background_work_for_test() {
 	return 0;
 }
 
+bool storage_rocksdb::read_reserved_for_test(const string& key, string& value) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	const bool ok = this->_db != NULL && this->_db->Get(this->_read_options, key, &value).ok();
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return ok;
+}
+
+int storage_rocksdb::write_reserved_for_test(const string& key, const string& value) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	rocksdb::WriteOptions wo;
+	wo.sync = true;
+	const int r = this->_db != NULL && this->_db->Put(wo, key, value).ok() ? 0 : -1;
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+int storage_rocksdb::delete_reserved_for_test(const string& key) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	rocksdb::WriteOptions wo;
+	wo.sync = true;
+	const int r = this->_db != NULL && this->_db->Delete(wo, key).ok() ? 0 : -1;
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+int storage_rocksdb::emergency_reopen_empty_for_test() {
+	this->_wholelock_wrlock_copy_change();
+	if (this->_db != NULL) {
+		this->_close_db();
+	}
+	const int r = this->_emergency_reopen_empty("test");
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
 }	// namespace flare
 }	// namespace gree

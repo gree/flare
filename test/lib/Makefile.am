@@ -72,7 +72,7 @@ if ENABLE_KYOTOCABINET
 noinst_LTLIBRARIES += test_storage_kch.la
 endif
 if ENABLE_ROCKSDB
-noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la test_left_copy_tail.la test_old_master_stage0.la test_left_digest.la test_left_pin.la test_left_record.la test_left_guard.la
+noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la test_left_copy_tail.la test_old_master_stage0.la test_left_digest.la test_left_pin.la test_left_record.la test_left_guard.la test_left_window.la
 endif
 if ENABLE_ZOOKEEPER
 noinst_LTLIBRARIES += test_zookeeper_coordinator.la test_zookeeper_lock.la
@@ -118,6 +118,7 @@ test_left_digest_la_SOURCES	= test_left_digest.cc
 test_left_pin_la_SOURCES	= test_left_pin.cc
 test_left_record_la_SOURCES	= test_left_record.cc
 test_left_guard_la_SOURCES	= test_left_guard.cc
+test_left_window_la_SOURCES	= test_left_window.cc
 test_op_history_la_SOURCES	= test_op_history.cc connection_iostream.cc mock_cluster.cc
 endif
 test_key_resolver_modular_la_SOURCES	= test_key_resolver_modular.cc

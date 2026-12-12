@@ -267,8 +267,13 @@ spec:
         #   - a hard zone domain.
         # A soft zone never pages. Never for a partition with an unknown seat
         # (unknown_seats == 0: an unlocated copy may be on another node; that is
-        # FlarePlacementRedundancyUnknown). `unresolved` is, until the automatic
-        # rebalance exists, the raw violation.
+        # FlarePlacementRedundancyUnknown). `unresolved` is the raw violation
+        # that the automatic rebalance (design 8) did not resolve, with its
+        # reason: NoValidPlacement (no layout avoids it), LocalOptimum (no move
+        # that strictly lowers the potential), Halted (a move timed out or plans
+        # kept being discarded) or BoundExceeded (open longer than
+        # placement.resolveBoundSeconds, also while the rebalance is paused). A
+        # violation under a noticed or running plan has no series and does not page.
         - alert: FlarePlacementRedundancyLost
           expr: >-
             (
@@ -285,6 +290,19 @@ spec:
           annotations:
             summary: "Flare cluster {{`{{ $labels.cluster }}`}} partition {{`{{ $labels.partition }}`}}: every copy is on one {{`{{ $labels.domain }}`}} and the operator has not resolved it (reason {{`{{ $labels.reason }}`}}); losing it loses the partition (condition PlacementRedundant False NodeLossWouldLoseData)"
             runbook: docs/RUNBOOK.md#placement-redundancy
+
+        # The automatic rebalance is stopped with a reason (status.placementPlan
+        # .unresolved: LocalOptimum, Halted or BoundExceeded). A ticket, never a
+        # page: the page is FlarePlacementRedundancyLost above, and only for the
+        # data-loss shapes of D4.
+        - alert: FlarePlacementRebalanceUnresolved
+          expr: flare_operator_placement_rebalance_state{state="Unresolved"} == 1
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: the automatic placement rebalance has stopped (condition PlacementRebalance Unresolved; reason in status.placementPlan.unresolved: LocalOptimum needs a spare proxy on a better node, Halted needs the plan and Events read, BoundExceeded + paused needs the pause lifted)"
+            runbook: docs/RUNBOOK.md#placement-rebalance
 
         # A copy's node (or zone label) is not known, so the redundancy of its
         # partition cannot be judged: the critical alert above stays silent for

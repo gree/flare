@@ -2,6 +2,8 @@
 
 Issue: flare-copy-placement. Base: `origin/feature/lossless-switch` (f3fdd85a).
 Status: design only. No production code is changed by this document.
+Revision 2: alert metric restricted to multi-copy partitions (5); assignment
+redefined as a lexicographic min-cost flow (4.1); D1 gate stated (9, 11).
 
 ## 0. Summary
 
@@ -97,28 +99,82 @@ assignSeats
   : List (PodKey x PartitionId)                   -- new seats only
 ```
 
-Pure, total, deterministic (ties by map order, as today). It never moves a
-`current` seat. It is a bipartite assignment between the proxies to be seated
-and the open seats, with cost, solved by augmenting paths (the operator already
-has Kuhn's matching in `Placement.hasDistinctAssignment`):
+Pure, total, deterministic. It never moves a `current` seat. It is an
+assignment of the proxies to be seated (m of them) to the open seats, solved as
+**one min-cost flow** whose cost encodes the objectives lexicographically.
+(Kuhn's matching alone maximises only the *number* of clean edges; it gives no
+guarantee about zone diversity or master spread among the maximum matchings, so
+it is not the procedure. `Placement.hasDistinctAssignment` stays what it is, a
+feasibility check.)
 
-1. **Hard-preferred feasibility:** an edge (proxy x, seat of p) is *clean* iff
-   `node(x)` holds no seat of p among `current` and no other assigned seat of
-   p. Find a maximum matching over clean edges (so the dead end of greedy is
-   avoided: the matching reshuffles which proxy takes which partition).
-2. **Remaining proxies** (matching incomplete) are assigned on non-clean edges,
-   choosing the partition whose conflicting node holds the fewest copies of it
-   (never two beyond what is forced).
-3. **Lexicographic cost among clean matchings:** (a) fewer partitions whose
-   seats share a zone, i.e. maximise distinct zones over *all* copies of p, not
-   only vs. the master; (b) masters on distinct nodes (only for the masterless
-   refill); (c) map order.
+Network (all capacities integer, all costs natural numbers):
+
+- source -> proxy x (cap 1, cost 0);
+- proxy x -> gadget `(node(x), p)` for each partition p with an open seat
+  (cap 1, cost 0; for a masterless refill the arc into the master seat of p
+  carries the level-2 cost below);
+- node gadget `(v, p)` -> zone gadget `(zone(v), p)`: parallel arcs of
+  increasing marginal cost. The first unit costs 0 if `v` holds no seat of p in
+  `current`, else `B3`; every further unit costs `B3`. (Convex marginals, so the
+  flow takes the cheap unit first: this is "no two seats of p on one node,
+  counting current seats", expressed without a pairwise constraint);
+- zone gadget `(z, p)` -> partition sink `t_p`: the j-th unit (counting the seats
+  of p already in z in `current`) costs `B2 * (j - 1)`. Total over p is
+  `copies - distinct zones`, so minimising it maximises distinct zones over
+  **all** copies of p, not only against the master. With no zone info
+  (`Zone? = none`) all arcs cost 0;
+- master spread (only seats created by the masterless refill): the arc into a
+  master seat costs `B1` when the node already hosts another partition's
+  master (current, or assigned earlier in the same flow through a node-level
+  convex gadget as above);
+- `t_p` -> sink: cap = number of open seats of p, cost 0.
+
+Costs are lexicographic **levels**: `B3` node clash, `B2` zone, `B1` master
+spread, and a level 0 tie-break `sum_i seatRank(sigma(x_i)) * R^(m-i)` over the
+proxies in map order (`R` = number of open seats + 1, `x_i` the i-th proxy).
+Each weight is chosen larger than the largest possible total of all lower
+levels (`B1 > R^(m+1)`, `B2 > ` max level-1 total, `B3 > ` max level-2 total;
+all are computable from m, the seat count and the partition count), so a
+cheaper higher level always wins regardless of the lower ones. All quantities are `Nat`, which is
+unbounded in Lean, so no overflow argument is needed. Level 0 makes the
+optimum **unique**: the lexicographically smallest assignment in (proxy order,
+seat order) among the optimal ones, i.e. deterministic ties by map order, as
+today.
+
+Guarantees (these are the spec, and the tests of section 10 check them):
+
+1. **Clean-maximum is kept.** The number of node clashes is minimal over *all*
+   assignments (level `B3` dominates), which is equivalent to the clean matching
+   having maximum cardinality. If a clash-free assignment exists, the result has
+   none.
+2. **Within the clash-minimal assignments**, the number of zone repeats
+   (copies minus distinct zones, summed over partitions) is minimal.
+3. **Within those**, master-spread clashes are minimal, then ties are broken
+   as above.
+4. Order of the three objectives is strict: a gain in a lower level never
+   pays for a loss in a higher one.
+
+Complexity: m <= number of waiting proxies (at 10x: <= 60; typically 1 to 6).
+The graph has `V = O(m + N*P + Z*P + P)` and `E = O(m*P)` arcs for N nodes,
+Z zones, P partitions. Successive shortest augmenting paths (Bellman-Ford/SPFA on the residual graph;
+original costs are >= 0, so no negative cycle exists initially and none is
+created by shortest-path augmentation) cost `O(m * V * E)`: at 10x about
+`60 * 400 * 1300 ~ 3*10^7` basic steps in the worst case, per reconcile tick,
+and far less in practice (SPFA). Hungarian on an expanded cost matrix is an
+equivalent alternative; the flow form is chosen because the "no second seat of
+p on a node" rule is not a per-edge cost, and the convex arcs express it
+exactly. If the operator's per-tick budget is ever a concern, skip the optimum
+and fall back to the greedy order when `m*E` exceeds a configured bound; the
+fallback is a preference, never a safety step.
 
 Seating happens one proxy per tick today because each seat needs a safe
 transition (Prepare -> reconstruct -> Active). `assignSeats` is computed over
-the whole set of waiting proxies each tick and **only the first assignment is
-applied**; the rest is a plan that keeps the choice consistent between ticks
-(otherwise the one-at-a-time application re-introduces greedy behaviour).
+the whole set of waiting proxies each tick and **only the first assignment (in
+proxy map order) is applied**; the rest is a plan. Because the level-0 optimum is
+unique and the other costs depend on the applied seat only through `current`,
+the tail of the optimum is the optimum of the residual problem, so the next
+tick's replan reproduces the rest (a test, section 10). The one-at-a-time
+application therefore does not reintroduce greedy behaviour.
 
 ### 4.2 Existence guarantee (the "valid assignment always exists" claim)
 
@@ -139,7 +195,7 @@ The chart's `maxSkew: 1` produces `n_v = ceil(pods / nodes)` or less, so under
 that constraint the guarantee holds whenever `pods/nodes <= P`, which is the
 normal case. Because existing seats are sticky (changing one costs a rebuild),
 existence of *a* layout does not mean the *current* seats can be completed:
-that is what the matching (4.1, step 1) and, if it still fails, the rebalance
+that is what the min-cost assignment (4.1, which minimises clashes) and, if it still fails, the rebalance
 (section 8) deal with.
 
 ### 4.3 Limits
@@ -184,15 +240,49 @@ Surfaced state (all new, all read-only, nothing changes a pod):
 | Signal | Value |
 |---|---|
 | `status.conditions[PlacementSpread]` | already exists; add per-partition `r(p)` to the message |
-| `status.conditions[PlacementRedundant]` (new) | `False` reason `NodeLossWouldLoseData` when some partition has `r(p) < minCopiesToSurvive` where survive means >= 1 copy left after the worst single node loss, i.e. all seats of p on one node; `False` reason `NodeLossWouldDegrade` when `r(p) < copies(p)` but >= 2 |
-| metric `flare_operator_placement_min_distinct_nodes{cluster}` | min over partitions of `r(p)` |
+| `status.conditions[PlacementRedundant]` (new) | `False` reason `NodeLossWouldLoseData` when some partition with >= 2 located seats has `r(p) = 1` (all its seats on one node); `False` reason `NodeLossWouldDegrade` when `2 <= r(p) < seats(p)` |
+| metric `flare_operator_placement_partition_seats{cluster,partition}` | number of **located** seats of p (Master/Slave, not Down, `partition >= 0`, node known) |
+| metric `flare_operator_placement_partition_distinct_nodes{cluster,partition}` | `r(p)`; **emitted only for partitions with >= 1 located seat** (no series for an empty partition) |
+| metric `flare_operator_placement_multicopy_min_distinct_nodes{cluster}` | min of `r(p)` over partitions with **>= 2** located seats; **absent** when no partition has 2 seats. Summary for dashboards only, not used by an alert |
 | metric `flare_operator_placement_unavoidable{cluster}` | 1 when clashes exist and no assignment avoids them (section 4 reports `avoidable=false`) |
 | alert `FlarePlacementNotSpread` | stays warning; also fires for the unavoidable case after 30 min, "wait for a node" in the runbook |
-| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`, when `min_distinct_nodes < 2` for a partition with >= 2 seats (all copies on one node: a node failure is a full partition outage) |
+| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`, exact expression below |
+
+The old single gauge `placement_min_distinct_nodes` (a minimum over *all*
+partitions) is **dropped from this design**: a partition with one seat has
+`r = 1` by definition and would make the cluster-wide minimum 1 no matter what
+the multi-copy partitions look like, so no threshold on it can express "a
+partition with >= 2 seats is all on one node". The per-partition series carry
+the condition, and the multi-copy minimum is restricted by construction.
+
+Exact alert (PromQL):
+
+```
+flare_operator_placement_partition_distinct_nodes < 2
+  and on (cluster, partition)
+flare_operator_placement_partition_seats >= 2
+```
+
+with `for: 5m`. The operator rebuilds both gauge families from scratch each
+reconcile (a partition that disappears loses its series; no stale value keeps an
+alert alive). Seats with an unknown node are excluded from both gauges, so a
+Pending or just-started pod never produces `r = 1` by itself.
+
+| Case (located seats of p, by node) | seats | `r(p)` | Alert? |
+|---|---|---|---|
+| positive: 2 seats, both on A | 2 | 1 | **fires** |
+| positive: 3 seats, all on A (`replicas: 2`) | 3 | 1 | **fires** |
+| positive: 3 seats on A, A, A while another partition is fine | 3 | 1 | **fires** for that partition only (`partition` label) |
+| negative: single-copy partition on A (1 seat) | 1 | 1 | no (`seats >= 2` fails). The removed cluster-wide min would have been 1 here |
+| negative: empty partition (0 seats, e.g. all Down) | 0 | no series | no |
+| negative: single-copy partition on A **and** a healthy 3-copy partition (A, B, C) | 1 / 3 | 1 / 3 | no; with a cluster-wide min the healthy partition is also "1" and a real clash elsewhere would be masked or confused |
+| negative: 3 seats on A, A, B | 3 | 2 | no (critical); `PlacementRedundant=False NodeLossWouldDegrade`, warning class |
+| negative: 2 seats, A and an unlocated (Pending) pod | 1 located | 1 | no (`seats >= 2` over located seats fails) |
+| negative: one of 3 seats Down, the other two on A and B | 2 | 2 | no |
 
 Today `evaluate` reports only *avoidable* clashes (so a 3-copy partition on 2
 nodes is silent). Keep that for the warning (no flapping while waiting for a
-node), but the CRITICAL alert and `min_distinct_nodes` use the **raw** state:
+node), but the CRITICAL alert and the `partition_*` gauges use the **raw** state:
 it is true regardless of avoidability, because the risk exists either way.
 
 ## 6. Interaction with Kubernetes scheduling
@@ -297,9 +387,13 @@ copies`) and always preceded by `PlacementSpread=False` for 2 checks in a row
 - **D1 (changes the 2026-12-09 decision):** allow the cheap rebalance above?
   Options: off (today); masters only (handover, no data copy); masters + slave
   swap. Recommendation: masters first (zero-copy, reversible); swap behind the
-  flag after one release of evidence. Without D1 nothing in section 8 is built.
+  flag after one release of evidence. **D1 is a gate, not a default: no
+  rebalance code (planner, flag, handover or swap trigger, E2E) is implemented
+  or merged until the user's decision on D1 is recorded in the Issue.** Until
+  then the operator only reports a bad layout, as decided on 2026-12-09. Steps
+  1 to 3 of section 11 do not depend on D1 and may proceed; step 4 may not.
 - **D2:** CRITICAL alert `FlarePlacementRedundancyLost` for "all seats of a
-  partition on one node" (a warning alert today). Recommendation: yes.
+  partition on one node" (a warning alert today), now defined on per-partition series restricted to partitions with >= 2 located seats (section 5). Recommendation: yes.
 - **D3:** `minDomains` chart value (default unset). Recommendation: add, off.
 
 Sections 3-7 need no decision (they extend an accepted preference and are
@@ -319,10 +413,26 @@ read-only elsewhere).
   `Placement.evaluate` ok.
 - Unavoidable: 2 nodes, c=3: all pods are seated (assign anyway), the clash
   count is the minimum (each partition on 2 distinct nodes), `evaluate`
-  reports it, `min_distinct_nodes = 2`.
-- All copies of one partition on one node: CRITICAL signal computed.
+  reports it, each `partition_distinct_nodes` series is 2 and the critical alert does not fire.
+- Alert metrics (section 5 table, one test per row): positive (2 seats on A;
+  3 seats on A; one bad partition among healthy ones gives the series only for
+  that `partition`) and negative (single-copy partition; empty partition has no
+  `distinct_nodes` series; single-copy + healthy 3-copy; A,A,B; Pending
+  seat excluded; one Down). The alert expression is evaluated with a
+  promtool rule test (`promtool test rules`) on these series, firing only for
+  the positive rows. `multicopy_min_distinct_nodes` is absent with only
+  single-copy partitions.
+- Lexicographic optimality (brute force over small instances: enumerate all
+  assignments of m <= 6 proxies and compare): minimal node clashes, then
+  minimal zone repeats, then minimal master clashes, then the smallest
+  (proxy order, seat order). Include an instance where a maximum clean matching
+  exists in two forms, one zone-diverse and one not, and a Kuhn-only choice
+  would pick the non-diverse one: `assignSeats` must pick the diverse one.
+- Replan consistency: applying only the first assignment and replanning
+  reproduces the tail of the previous plan, for random instances (seeded).
 - Blindness: `nodes = []` gives the old result (theorem).
-- Zone: 2 zones, key over all copies, node still dominant over zone.
+- Zone: 2 zones, key over all copies, node still dominant over zone (a
+  zone-diverse layout with one node clash loses to a zone-poor layout with none).
 - Stickiness: `current` seats never change.
 - Safety: output seats are a subset of what the seating gate accepts; promotion
   functions unchanged (the existing `*_blind` and `*_mem` lemmas still hold).
@@ -356,4 +466,5 @@ read-only elsewhere).
    behind the existing behaviour for `nodes = []`.
 2. `PlacementRedundant` condition, metrics, alert (D2).
 3. kind E2E additions for assignment and drain.
-4. D1 rebalance planner, then its E2E.
+4. D1 rebalance planner, then its E2E. **Blocked until the user's D1
+   decision is recorded**; do not start it before then.

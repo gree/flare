@@ -130,3 +130,40 @@ item 3); the proof of the readers remains the CR status.
 * Standbys (`flare-wal-standby`): their storage reads the same permission file, but no operator path
   arms them yet (inventory input).
 * Retiring the clean-shutdown record (S4).
+
+## Measurements (2026-12-12, this tree, local NVMe, 8 cores, RocksDB 8.3.2)
+
+Program `test/experiments/durable_count_s2_cold_open.cc` on the real `storage_rocksdb`.
+
+**Cold open after `kill -9` (design 10).** A database filled through `set()` by 16 threads with the
+production-like mix (90% 100-byte values, 10% 6 KB values in blob files), armed, then `SIGKILL`ed
+while writing (no clean close, WAL tail pending), 59.5 GB on disk, **65,005,485 live keys**. The page
+cache of every file was evicted (`posix_fadvise DONTNEED`) before each step:
+
+| | seconds |
+|---|---|
+| `open()` with the durable counter (WAL replay included): `scans=0`, `count_exact=1`, `curr_items=65005485` | **0.296** |
+| the full scan the open used to run (one blob read per key), same database, cold | 64.6 |
+
+The counter equalled the scan (65,005,485). Extrapolation to 72M keys: the counter open does not
+depend on the key count (17 point reads plus the unchanged WAL replay), so it stays at well under a
+second; the scan would be about 72 s here (production measured 564-591 s on its slower storage).
+The target of "tens of seconds" is met with a large margin on this hardware; the production figure
+needs the production volume. The fill took over an hour because of blob writes and compaction on the
+same disk, so the target 72M was not reached; 65M was the state at the kill.
+
+**Write cost, 3M creates, 16 threads, 100-byte values, no fsync** (creates per second, two runs each):
+
+| | counter off | counter on |
+|---|---|---|
+| S=16 (shipped) | 181k, 193k, 187k, 199k | 98k, 98k, 112k, 100k |
+| S=1 | 182k, 201k | 114k, 117k |
+| S=4 | 170k, 205k | 99k, 103k |
+| S=64 | 200k, 179k | 95k, 97k |
+
+A batch without the Merge costs nothing (173-179k with the Merge elided), so the cost is the extra
+memtable/WAL entry: about +1 microsecond per create single threaded (453k to 312k/s). It applies only
+to creates and deletes; an overwrite emits nothing. More shards did not help; S=1 measured about 15%
+faster than 16, within a noisy environment. S stays 16 (the design value; the state carries S, so a
+change is a format bump that makes the next open scan once). Whether S=1 is wanted is a question for
+the reviewer.

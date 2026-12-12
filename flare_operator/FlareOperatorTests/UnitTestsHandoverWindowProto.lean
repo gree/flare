@@ -353,6 +353,16 @@ def results : List (String × Bool) := Id.run do
                 && !(HandoverDrive.casAllowed (stored win) { nxt win with v1 := some 99 } 0).toBool
                 && !(HandoverDrive.casAllowed (stored win) { nxt win with attempt := win.attempt + 2 } 0).toBool
                 && !(HandoverDrive.casAllowed (stored { win with phase := .done }) (nxt win) 0).toBool)]
+  r := r ++ [("old identity (process proof): the ledger's CAS lets the adopted entry (the proven UID filled in, same old master) replace the stored entry without UID, as the same attempt's step or as the next attempt's re-handover; another old master name, a stale attempt, or two UIDs stay refused",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let sl := { win with oldUid := "", phase := .demoting }
+              let ad := { sl with oldUid := "uo" }
+              (HandoverDrive.casAllowed (stored sl) ad 0).toBool
+                && (HandoverDrive.casAllowed (stored sl) { ad with attempt := ad.attempt + 1, phase := .requested } 0).toBool
+                && !(HandoverDrive.casAllowed (stored sl) { ad with oldMaster := "other:1" } 0).toBool
+                && !(HandoverDrive.casAllowed (stored sl) { ad with attempt := ad.attempt + 2, phase := .requested } 0).toBool
+                && !(HandoverDrive.casAllowed (stored sl) { ad with attempt := ad.attempt + 1, phase := .requested, v1 := some 99 } 0).toBool
+                && !(HandoverDrive.casAllowed (stored { sl with oldUid := "u1" }) { ad with attempt := ad.attempt + 1, phase := .requested } 0).toBool)]
   r := r ++ [("re-handover discard: stale_leader = this leader was superseded (stop quietly, never a HALT of the entry); discarded/already = confirmed; any other answer = unconfirmed",
               discardStep .stale == .superseded && discardStep (.ok "discarded") == .confirmed && discardStep (.ok "already") == .confirmed
                 && discardStep .unreadable == .unconfirmed && discardStep (.ok "none") == .unconfirmed)]

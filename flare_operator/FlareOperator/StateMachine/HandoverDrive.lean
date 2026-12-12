@@ -108,6 +108,18 @@ def startsAfter (s x : Entry) : Bool :=
     && (if s.oldUid != x.oldUid then true
         else s.phase == .aborted && x.attempt == s.attempt + 1)
 
+/-- `x` is the stored entry `s` with the old pod's UID recorded: `s` has none
+    (a legacy ledger entry) and `x` is the same old master with the UID the
+    taking-over leader proved by the flared boot id (`Entry.adoptOldUid`). The
+    adoption is the same handover's identity being filled in, not another
+    handover (a stored entry that is over is followed by another handover as
+    before, `startsAfter`): without this a stored entry without UID refused every write of
+    the adopted entry (E2E 48906377732: "the stored entry is another handover
+    (old pod , attempt 1, demoting) that <uid>/attempt 3 may not follow"), so
+    the fresh window after the adoption was never written. -/
+def adoptsOldUid (s x : Entry) : Bool :=
+  s.oldUid.isEmpty && !x.oldUid.isEmpty && s.oldMaster == x.oldMaster && s.phase != .done && s.phase != .aborted
+
 /-- A handover of the same old master pod that never rolled back (no V2, no
     V1' sent) may be followed by its re-handover (next attempt, V1 unchanged,
     back in `requested` / `demoting`) whatever phase is stored: the old
@@ -116,7 +128,7 @@ def startsAfter (s x : Entry) : Bool :=
     forward (`canAdvance`) must not keep the partition from a master. A lower
     or equal attempt, a sent V2 / V1', or another V1 is still a stale writer. -/
 def reHandoverAfter (s x : Entry) : Bool :=
-  s.oldUid == x.oldUid && x.attempt == s.attempt + 1 && s.phase != .done
+  (s.oldUid == x.oldUid || adoptsOldUid s x) && x.attempt == s.attempt + 1 && s.phase != .done
     && s.v1.isSome && x.v1 == s.v1 && s.v2.isNone && x.v2.isNone && s.vBack.isNone && x.vBack.isNone
     && (x.phase == .requested || x.phase == .demoting)
 
@@ -136,7 +148,7 @@ def casAllowed (stored : Ledger) (x : Entry) (epoch : Nat) : Except String Unit 
       -- P1-1): a stored entry of a newer generation is never overwritten by an
       -- older one, whatever the lease says
       .error s!"the stored entry runs under a newer leader generation ({s.gen} > {x.gen})"
-    else if s.oldUid != x.oldUid || s.attempt != x.attempt then
+    else if (s.oldUid != x.oldUid && !adoptsOldUid s x) || s.attempt != x.attempt then
       if startsAfter s x || reHandoverAfter s x then .ok ()
       else .error s!"the stored entry is another handover (old pod {s.oldUid}, attempt {s.attempt}, {s.phase}) that {x.oldUid}/attempt {x.attempt} may not follow"
     else if !canAdvance s.phase x.phase then

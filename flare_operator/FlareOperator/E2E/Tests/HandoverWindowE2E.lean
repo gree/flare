@@ -463,10 +463,18 @@ def legacyOldUidTest (c : Ctx) : IO TestResult := do
   | .ok (some why) => return .fail s!"the legacy-ledger case was not exercised: {why}"
   | .ok none => pure ()
   | .error e => return .fail s!"the injector failed: {e}"
+  -- the NEW operator's log from its start (the test's own `kubectl logs`, whatever the
+  -- result): the whole log is saved, and the takeover's lines are printed, so
+  -- the takeover is observed in the test output, not reconstructed
+  let log ← operatorLog c t0
+  let lines := log.splitOn "\n"
+  let keys := ["handover", "takeover", "adopt", "boot", "window", "oldGone", "reHandover", "re-handover", "TAKEOVER-CLASSIFY", "HALTED", "CAS refused"]
+  let seen := lines.filter fun l => keys.any fun k => containsSubstr l.toLower k.toLower
+  c.art "legacy-old-uid-operator-log.txt" log
+  c.art "legacy-old-uid-takeover-lines.txt" ("\n".intercalate seen)
+  for l in seen.take 400 do c.event s!"operator: {l.take 700}"
   match r with
   | .pass =>
-    let log ← operatorLog c t0
-    let lines := log.splitOn "\n"
     let rb := lines.filter fun l => containsSubstr l "HANDOVER" && (containsSubstr l "rollingBack map committed" || containsSubstr l "aborted map committed")
     let halted := lines.filter fun l => containsSubstr l "HALTED"
     -- the UID of an entry without one is taken only on the proof of the flared boot id

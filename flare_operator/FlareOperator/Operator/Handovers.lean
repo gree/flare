@@ -1078,13 +1078,21 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     -- master from a replacement, but the process can — the boot id the demote
     -- recorded. Proven: the entry takes that pod's UID (the ordinary checks
     -- follow); not proven: it is not the same incarnation (no rollback)
-    let e ← match e.oldUid.isEmpty, (pods.find? (·.toNodeKey == e.oldMaster)) with
+    let bootNow := oldOut.bind (statNat · "reconstruction_boot_id")
+    let listed := pods.find? (·.toNodeKey == e.oldMaster)
+    IO.eprintln s!"[flare-operator] TAKEOVER-CLASSIFY {tag}: entry old master {e.oldMaster} uid '{e.oldUid}' boot {repr e.oldBoot} attempt {e.attempt} phase {e.phase}; pod listed under that name: {listed.map fun p => s!"uid {p.uid} terminating={p.terminating} ready={p.ready}"}; stats read: {if oldOut.isSome then "ok" else "none (unreadable)"}, reconstruction_boot_id {repr bootNow}"
+    let e ← match e.oldUid.isEmpty, listed with
       | true, some p =>
-        match e.adoptOldUid p.uid (oldOut.bind (statNat · "reconstruction_boot_id")) with
+        match e.adoptOldUid p.uid bootNow with
         | some e' =>
           IO.eprintln s!"[flare-operator] {tag}: the entry has no old pod UID; {e.oldMaster} answers with the flared boot id of the demote ({repr e.oldBoot}): the same process, pod uid {p.uid} recorded"
           pure e'
-        | none => pure e
+        | none =>
+          IO.eprintln s!"[flare-operator] TAKEOVER-CLASSIFY {tag}: not adopted (boot of the demote {repr e.oldBoot}, boot now {repr bootNow}, pod uid '{p.uid}'): not the same incarnation"
+          pure e
+      | true, none =>
+        IO.eprintln s!"[flare-operator] TAKEOVER-CLASSIFY {tag}: not adopted: no pod is listed under {e.oldMaster}"
+        pure e
       | _, _ => pure e
     let oldAtV1 := match e.v1, oldOut.bind (statNat · "node_map_version") with
       | some v1, some ov => ov ≥ v1

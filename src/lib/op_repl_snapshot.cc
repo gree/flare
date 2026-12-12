@@ -25,6 +25,7 @@
  */
 #include "op_repl_snapshot.h"
 #include "bwlimitter.h"
+#include "snapshot_reader.h"
 #include <boost/lexical_cast.hpp>
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
@@ -309,6 +310,8 @@ int op_repl_snapshot::_run_server() {
 		(unsigned long long)this->_peer_bwlimit_request);
 	bwlimitter bw;
 	bw.set_bwlimit(effective_kbps);
+	bwlimit_throttle throttle(bw);
+	snapshot_reader reader(&throttle, kSnapshotChunkBytes);
 
 	int r = 0;
 	string abort_why;		// capture: why the serve was ended early
@@ -329,20 +332,20 @@ int op_repl_snapshot::_run_server() {
 		// (next_word), so mixed-version reseeds keep working. Costs one
 		// extra sequential read of the (hardlinked, immutable) checkpoint
 		// file before streaming it.
+		// The same limiter is charged for BOTH reads (this CRC pass and the
+		// stream below), so rocksdb-snapshot-bwlimit bounds the disk read
+		// rate too; pages this serve faults in are dropped once sent.
 		string child = cp_path + "/" + name;
 		uint32_t crc = 0;
-		{
-			FILE* cf = fopen(child.c_str(), "rb");
-			if (cf == NULL) {
-				log_err("failed to open checkpoint file for checksum [%s]", child.c_str());
-				r = -1;
-				break;
-			}
-			size_t got;
-			while ((got = fread(buf, 1, kSnapshotChunkBytes, cf)) > 0) {
-				crc = util::crc32(crc, reinterpret_cast<const uint8_t*>(buf), got);
-			}
-			fclose(cf);
+		if (reader.open(child) < 0) {
+			log_err("failed to open checkpoint file for checksum [%s]", child.c_str());
+			r = -1;
+			break;
+		}
+		if (reader.crc(crc, buf) < 0) {
+			log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
+			r = -1;
+			break;
 		}
 
 		snprintf(line, sizeof(line), "FILE %s %llu %u\r\n", name.c_str(), (unsigned long long)size, crc);
@@ -352,17 +355,11 @@ int op_repl_snapshot::_run_server() {
 			break;
 		}
 
-		FILE* fp = fopen(child.c_str(), "rb");
-		if (fp == NULL) {
-			log_err("failed to open checkpoint file [%s]", child.c_str());
-			r = -1;
-			break;
-		}
 		uint64_t sent = 0;
 		while (sent < size) {
 			size_t want = static_cast<size_t>(min<uint64_t>(kSnapshotChunkBytes, size - sent));
-			size_t got = fread(buf, 1, want, fp);
-			if (got == 0) {
+			ssize_t got = reader.read(buf, want);
+			if (got <= 0) {
 				log_err("short read streaming checkpoint file [%s] (sent=%llu size=%llu)",
 					child.c_str(), (unsigned long long)sent, (unsigned long long)size);
 				r = -1;
@@ -390,13 +387,11 @@ int op_repl_snapshot::_run_server() {
 					}
 				}
 			}
-			long sleep_usec = bw.sleep_for_bwlimit(got);
-			if (sleep_usec > 0) {
-				usleep(sleep_usec);
-			}
+			reader.release_sent();
 		}
-		fclose(fp);
+		reader.close();
 	}
+	reader.close();
 	delete[] buf;
 
 	rdb->peaks_sample(true, true);

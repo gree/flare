@@ -82,7 +82,7 @@ def settleRequired (cap : Cap) (_gateOpen : Bool) : Bool :=
   match cap with
   | .capable => true
   | .unknown => true
-  | .legacy => false
+  | .legacy => true   -- rev 10: no waiver (see `UnitTestsMasterTermRace` RC-5..RC-9); a legacy node cannot satisfy it
 
 /-- rev 9: besides W of continuous valid HB, the LAST valid HB must be recent
     (`now - lastOk < S - RPC`). Found by the explicit-interleaving model
@@ -100,10 +100,12 @@ inductive Q
   | timeout
   deriving BEq, Repr
 
-/-- O4.2 (a)(b): resume only when EVERY member gave a valid OPSEEN and all ages >= S -/
+/-- O4.2 (a)(b): resume only when EVERY member gave a valid OPSEEN and all ages >= S.
+    rev 10: `OPSEEN -` (the node has not seen the operator since its own boot = never) is UNKNOWN,
+    not stale (`UnitTestsMasterTermRace` RC-5/RC-6: a restarted X must not let M resume). -/
 def resumeOk (members : List Q) : Bool :=
   members.all fun q => match q with
-    | .ok none => true
+    | .ok none => false
     | .ok (some a) => a ≥ sMs
     | _ => false
 
@@ -259,8 +261,10 @@ def results : List (String × Bool) := Id.run do
     nE.key == some (e + 1, 1) && (handleHb nE 2100 true e 99).1.key == some (e + 1, 1))]
 
   -- (HB-4) a legacy member blocks resume
-  r := r ++ [("HB-4: all members answer a valid stale OPSEEN -> resume",
-    resumeOk [.ok (some 9000), .ok none, .ok (some 8000)])]
+  r := r ++ [("HB-4: all members answer a valid stale OPSEEN (real age >= S) -> resume",
+    resumeOk [.ok (some 9000), .ok (some 8000), .ok (some 60000)])]
+  r := r ++ [("HB-4 (rev 10): a member that reports never-seen (`OPSEEN -`, restarted since the operator's last HB) is unknown -> no resume; rev 9 counted it as stale",
+    !(resumeOk [.ok (some 9000), .ok none, .ok (some 8000)]) && !(resumeOk [.ok none]))]
   r := r ++ [("HB-4: ONE legacy member (`op_error` to repl_lease_query) is unknown -> no resume, whatever the others say",
     !(resumeOk [.ok (some 9000), .opError, .ok none]))]
   r := r ++ [("HB-4: malformed / timeout member -> no resume; a fresh member (age < S) -> no resume",
@@ -275,17 +279,21 @@ def results : List (String × Bool) := Id.run do
     settleOk .capable true { since := 20000, lastOk := some 22900 } 23000)]
   r := r ++ [("HB-5: an UNKNOWN-capability successor needs the settle (fail closed) and cannot get it from op_error rounds",
     settleRequired .unknown true && !(settleOk .unknown true { since := 20000, lastOk := none } 99000))]
-  r := r ++ [("HB-5: a LEGACY successor needs no settle (gate closed or open): rule 12 promotion is not blocked by an HB it can never answer",
-    settleOk .legacy false { since := 0, lastOk := none } 0 && settleOk .legacy true { since := 0, lastOk := none } 0)]
-  -- the fallback is safe only together with HB-4: a legacy successor X is a member of M's map -> M's poll gets op_error
-  r := r ++ [("HB-5: the waiver is paired with HB-4: with a legacy successor in M's member set M never resumes, so the settle has nothing to protect",
+  r := r ++ [("HB-5 (rev 10): a LEGACY successor needs the settle like everyone else (no waiver) and can never satisfy it: its HB answer is op_error, so hb_since only resets and lastOk stays none",
+    settleRequired .legacy true && settleRequired .legacy false
+      && !(settleOk .legacy false { since := 0, lastOk := none } 99000)
+      && !(settleOk .legacy true { since := 0, lastOk := none } 99000)
+      && (stepHb (stepHb { since := 0, lastOk := none } 5000 false) 10000 false).lastOk.isNone)]
+  -- the waiver is gone: HB-4 (a legacy member blocks M's resume) is a second, independent layer, not the reason for promotion
+  r := r ++ [("HB-5 (rev 10): a legacy member still blocks M's resume (HB-4) but promotion does not rely on it any more",
     let membersOfM := [Q.ok (some 9000), Q.opError]   -- the legacy successor + another stale slave
-    !(resumeOk membersOfM) && !(settleRequired .legacy true))]
-  -- a mixed roll: every combination of (gate, cap) leaves at least one promotable candidate when a legacy/unknown-resolved one exists
-  r := r ++ [("HB-5: a mixed roll never blocks a promotion forever: a legacy-only set of live candidates is promotable (no settle) and a capable one after W",
-    let caps := [Cap.legacy, Cap.capable, Cap.legacy]
+    !(resumeOk membersOfM) && settleRequired .legacy true)]
+  -- availability cost of dropping the waiver: a legacy-only set of candidates is held; it becomes promotable when a pod restarts as the new image
+  r := r ++ [("HB-5 (rev 10): the cost: a legacy-only candidate set is held (masterless) until a candidate is capable; a mixed roll ends it",
     let stuck : Hb := { since := 99000, lastOk := none }
-    caps.any fun c => settleOk c false stuck 100000)]
+    let held := [Cap.legacy, Cap.legacy].all fun c => !(settleOk c false stuck 100000)
+    let restarted : Hb := { since := 96000, lastOk := some 99500 }   -- restarted as the new image, valid HB for >= W
+    held && settleOk Cap.capable false restarted 100000)]
   r := r ++ [("HB-5: the settle for a capable candidate follows hb_since: one non-fresh round resets it, W of fresh rounds restores it",
     let h0 : Hb := { since := 0, lastOk := some 0 }
     let h1 := stepHb h0 5000 true     -- gap 5 s < S - RPC = 7 s: continues

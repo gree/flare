@@ -229,7 +229,14 @@ private def barrierHeldVersion : IO (Option Nat) := do
     polls for `release`, and if the file is removed again before its next
     poll it waits out the full 120s ceiling. The operator deletes `reached`
     on its way out, so that file disappearing is the confirmation. -/
-private def releaseAndWait (pod : Option String := none) : IO Unit := do
+/-- How a release ended: the barrier is free, the operator container could
+    not be asked (it exited or restarted after the release), or the pass is
+    still held after 60 s. -/
+private inductive Released where
+  | free | unreachable | stillHeld
+  deriving BEq, Repr
+
+private def releaseAndConfirm (pod : Option String := none) : IO Released := do
   -- With the pod already resolved the release is ONE kubectl call: the
   -- lease keeper may end the process on seeing a foreign holder (at most
   -- 5 s after the takeover), and a release that lost that race cannot
@@ -239,9 +246,13 @@ private def releaseAndWait (pod : Option String := none) : IO Unit := do
   | none => discard <| opExec s!"touch {barrierDir}/release"
   for _ in [0:60] do
     match ← opExec s!"test -f {barrierDir}/reached && echo held || echo free" with
-    | .ok out => if containsSubstr out "free" then break
-    | .error _ => break
+    | .ok out => if containsSubstr out "free" then return .free
+    | .error _ => return .unreachable
     IO.sleep 1000
+  return .stillHeld
+
+private def releaseAndWait (pod : Option String := none) : IO Unit := do
+  discard <| releaseAndConfirm pod
 
 /-- Idempotent teardown for every exit path, including failures: release a
     pass if one is still held (so a failed assertion never leaves the
@@ -638,8 +649,8 @@ def suite : TestSuite := {
                 | .ok _ =>
                   cap.mark "lease patched; releasing the held pass"
                   let releaseAt ← nowStamp
-                  releaseAndWait opPod
-                  cap.mark "release confirmed (barrier file gone)"
+                  let rel ← releaseAndConfirm opPod
+                  cap.mark s!"release returned {repr rel}"
                   cap.snapshot "after-release"
                   -- The fence line may be in the container this pass ran in,
                   -- which the designed exit replaces; read across the restart.
@@ -669,11 +680,23 @@ def suite : TestSuite := {
                     if !containsSubstr log s!"LEASE FENCE" then
                       return .fail s!"the resumed pass never reported the fence for v{held}; it may have crashed, timed out or exited before the check — no suppression is proved ({why})"
                     return .fail s!"a fence line exists but not for the pass that was held (v{held}) ({why})"
-                  -- the fence line must be this pass's, logged after its release
-                  if (← cap.fenceAfterRelease held) == some false then
+                  -- the fence line must be this pass's, logged after its
+                  -- release; only a captured release line followed by it
+                  -- proves that (an uncaptured release is not a pass)
+                  if rel == .stillHeld then
+                    cap.printExcerpt releaseAt 20
+                    restoreAuthority
+                    return .fail s!"the release of the held pass (v{held}) was not confirmed: the barrier was still held after 60 s"
+                  match ← cap.fenceAfterRelease held with
+                  | some true => pure ()
+                  | some false =>
                     cap.printExcerpt releaseAt 20
                     restoreAuthority
                     return .fail s!"the fence line for v{held} is not after the held pass's release in the captured stream"
+                  | none =>
+                    cap.printExcerpt releaseAt 20
+                    restoreAuthority
+                    return .fail s!"UNKNOWN: the held pass's release line (v{held}) was not captured, so the fence cannot be shown to follow it (release returned {repr rel})"
                   if heldPassBroadcast log held then
                     restoreAuthority
                     return .fail s!"the pass both fenced and broadcast v{held}"

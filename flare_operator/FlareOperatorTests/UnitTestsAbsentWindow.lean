@@ -134,6 +134,30 @@ def results : List (String × Bool) := Id.run do
               retryDue cfgR (some (resume eCl)) "m" "" tLate
                 && (eRetry.map (·.attempt)) == some 2 && eRetry.all (fun x => !rbCloseDue x)
                 && !retryDue cfgR (some (resume { eAb with rbWindowClosed := true })) "m" "" 0)]
+  -- CI 48996935957 (node-ops-placement-rebalance): the ordered handover the placement rebalance
+  -- asked for aborted at attempt 1 (nothing sent, v1 none); the pod is not Terminating and the
+  -- handover is not a planned one, so nobody retries it — it held the old master out of the drain
+  -- (and the rebalance `Waiting`) until the end of the run
+  let eOrph : Entry := { partition := 0, oldMaster := "m", successor := "s", oldUid := "u", phase := .aborted,
+                         phaseMs := 1000, attempt := 1 }
+  let tAfter := 1000 + cfgR.retryDelayMs
+  r := r ++ [("orphaned retry: the entry held the old master before it is closed",
+              retryable cfgR eOrph && drainHeldKeys { entries := [eOrph] } cfgR == ["m"])]
+  r := r ++ [("orphaned retry: an aborted handover nobody retries (pod not Terminating, not planned) is closed once the retry delay has passed",
+              orphanedRetry cfgR eOrph false false tAfter
+                && drainHeldKeys { entries := ([eOrph].filter fun x => !orphanedRetry cfgR x false false tAfter) } cfgR == [])]
+  r := r ++ [("orphaned retry: not before the retry delay (the rebalance sees the abort first)",
+              !orphanedRetry cfgR eOrph false false (tAfter - 1))]
+  r := r ++ [("orphaned retry: a Terminating old master's entry stays (the start step retries it)",
+              !orphanedRetry cfgR eOrph true false tAfter && retryDue cfgR (some eOrph) "m" "u" tAfter)]
+  r := r ++ [("orphaned retry: a planned handover's entry stays (the start step retries it)",
+              !orphanedRetry cfgR eOrph false true tAfter)]
+  r := r ++ [("orphaned retry: an entry whose rollback window is still open is not closed (the close line is owed)",
+              !orphanedRetry cfgR { eAb with phaseMs := 1000 } false false tAfter
+                && orphanedRetry cfgR { eAb with phaseMs := 1000, rbWindowClosed := true } false false tAfter)]
+  r := r ++ [("orphaned retry: a running handover and an exhausted (already drain-free) one are not touched",
+              !orphanedRetry cfgR { eOrph with phase := .requested } false false tAfter
+                && !orphanedRetry cfgR { eOrph with attempt := cfgR.maxAttempts } false false tAfter)]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

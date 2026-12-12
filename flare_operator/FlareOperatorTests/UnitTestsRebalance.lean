@@ -423,6 +423,46 @@ def results : List (String × Bool) := Id.run do
               thr2.2 == .none && thr2.1.halted.isNone)]
   let thr3 := step thrC thr2.1 { nowMs := 4000, pods := thr.map (fun x => if x.key == "s2" then { x with active := true } else x), synced := ["n"] }
   r := r ++ [("retire: once the third copy is Active the old copy is retired", thr3.2 == .retire "s1" 0)]
+  -- CI 48996935957 (node-ops-placement-rebalance): both masters on one node, the copies already
+  -- spread (Φ = [0, 1]); the plan is the one handover. It is aborted (the old master stays), the
+  -- plan is discarded, and the record then stays Waiting for as long as a gate is closed. The
+  -- gate that held it was the aborted-but-retryable ledger entry nobody retried
+  -- (Handover.orphanedRetry closes it): once the gate is open the rebalance plans afresh.
+  let hoLayout := [pod "m0" "A" .master 0, pod "s0" "B" .slave 0, pod "m1" "A" .master 1, pod "s1" "C" .slave 1,
+                   pod "x" "A" .proxy 0, pod "y" "A" .proxy 0]
+  let hc := simCfg hardHost
+  let mut rc : Record := {}
+  let mut nowH := 1000
+  let mut actH : Action := .none
+  for _ in List.range 20 do
+    if actH == .none then
+      let (r', a) := step hc rc { nowMs := nowH, pods := hoLayout }
+      rc := r'
+      actH := a
+      nowH := nowH + 1000
+  r := r ++ [("handover abort: Φ is [0, 1] and the plan's move is the ordered handover",
+              phi hardHost hoLayout == [0, 1] && (match actH with | .handover .. => true | _ => false))]
+  let (rcAb, actAb) := step hc rc { nowMs := nowH, pods := hoLayout, handover := .aborted }
+  r := r ++ [("handover abort: an aborted handover discards the plan and asks nothing",
+              actAb == .none && rcAb.plan.isNone && rcAb.discardsTotal == 1)]
+  let mut rcW := rcAb
+  let mut waitOk := true
+  for _ in List.range 30 do
+    nowH := nowH + 1000
+    let (r', a) := step hc rcW { nowMs := nowH, pods := hoLayout, closed := some "a handover, a replica repair or a held pod is in progress" }
+    rcW := r'
+    if a != .none || r'.state != "Waiting" || r'.plan.isSome then waitOk := false
+  r := r ++ [("handover abort: while the gate stays closed the record stays Waiting, no plan, no move (the observed end state)",
+              waitOk)]
+  let mut rcF := rcW
+  let mut againAct := false
+  for _ in List.range 30 do
+    nowH := nowH + 1000
+    let (r', a) := step hc rcF { nowMs := nowH, pods := hoLayout }
+    rcF := r'
+    if (match a with | .handover .. => true | _ => false) then againAct := true
+  r := r ++ [("handover abort: once the gate is open the rebalance plans again and asks the handover again",
+              againAct)]
   -- JSON round trip of a plan
   let (rec1, _) := step (simCfg hardHost) {} { nowMs := 1000, pods := e2eLayout }
   r := r ++ [("record: JSON round trip keeps the plan, its steps and the counters",

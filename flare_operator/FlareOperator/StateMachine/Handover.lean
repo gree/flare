@@ -741,6 +741,18 @@ def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) :
                 && now >= e.phaseMs + cfg.retryDelayMs
   | none => false
 
+/-- An aborted, still "retryable" entry nobody will retry: the retry is driven by
+    the start step only for a Terminating old master or a planned handover
+    (`plannedHandoverRef`); an ordered handover the placement rebalance asked for
+    is neither. Such an entry would hold the old master out of the drain
+    (`drainHeldKeys`) and keep the rebalance `Waiting` for ever (CI 48996935957,
+    node-ops-placement-rebalance: p0 aborted at 16:54:06, held until the end).
+    It is dropped once the retry delay has passed — the rebalance has seen the
+    abort in the passes since — when no map was sent or the rollback window is
+    closed (`retryable`, `rbCloseDue`). The old master stays the master. -/
+def orphanedRetry (cfg : Config) (e : Entry) (terminating planned : Bool) (now : Nat) : Bool :=
+  retryable cfg e && !rbCloseDue e && !terminating && !planned && now >= e.phaseMs + cfg.retryDelayMs
+
 /-- What the start step does for the Active master `k` (pod `uid`) of
     partition `pIdx`, given the partition's previous entry `prev` and the
     successor `succ?` the IO picked (only asked for when `prev` is none or

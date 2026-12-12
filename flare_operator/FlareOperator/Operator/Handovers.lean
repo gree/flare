@@ -737,6 +737,14 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if e.phase == .aborted && !oldSameProcess then
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} closed: the old master {e.oldMaster} is gone"
         continue
+      -- an aborted handover that nobody retries (its pod is not Terminating and
+      -- the handover is not a planned one: e.g. the placement rebalance's own
+      -- request) is closed; it would hold the drain and the rebalance for ever
+      if Handover.orphanedRetry cfg e
+          (pods.any fun p => p.toNodeKey == e.oldMaster && p.uid == e.oldUid && p.terminating)
+          (planned.any fun (k, u) => k == e.oldMaster && u == e.oldUid) now then
+        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} closed: the aborted handover of {e.oldMaster} ({e.reason}) is not retried (the pod is not Terminating and the handover is not a planned one); {e.oldMaster} stays the master"
+        continue
       -- nothing was sent and the old master's pod is gone or replaced: the
       -- failover of this pass decides, with the successor no longer held
       if Handover.requestedOldGone e oldSameProcess then

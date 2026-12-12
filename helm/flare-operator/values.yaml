@@ -652,6 +652,46 @@ nodeReplacement:
   # makes it STUCK).
   unschedulableSwitchSeconds: 60
 
+# Automatic placement rebalance (docs/design-copy-placement.md section 8; RUNBOOK
+# #placement-rebalance). When a partition's copies share a node or a zone (as
+# declared by cluster.zoneSpread / hostnameSpread) and a better layout exists, the
+# operator plans the fix, shows it in status.placementPlan and the condition
+# PlacementRebalance, and does it ONE MOVE AT A TIME with the operations it
+# already has: a spare proxy on a better node is seated as one more slave, and only
+# when it is Active and synced is the colocated slave demoted to a proxy (the
+# copies never fall below their number), or an ordered handover moves a master.
+# Every move strictly lowers the potential (node clashes, zone shortfall, master
+# clashes), so the rebalance converges and never oscillates. It starts nothing
+# while a drain, cordon move, rolling update, handover, repair or a copy that is
+# not Active is in the way, and stops with a reason (LocalOptimum / Halted /
+# BoundExceeded: status.placementPlan.unresolved, flare_operator_placement_unresolved).
+# There is no on/off flag; a stop switch is the annotation
+# flare.gree.net/placement-rebalance-paused=<reason> on the FlareCluster. A slave
+# move needs a spare proxy on the better node (a pod beyond partitions x replicas).
+placement:
+  # A partition needs at least this many Active copies (master included) for a move.
+  rebalanceMinCopies: 2
+  # The most moves in one plan; a longer improvement is done in the next plan.
+  maxMoves: 8
+  # The layout must have been unchanged for this many passes (about 5 s each) and
+  # stableSeconds before a plan is made or a move starts (flapping pods or nodes
+  # keep resetting it: nothing is chased).
+  stablePasses: 5
+  stableSeconds: 300
+  # A plan is shown this long before its first move; the gap between two moves.
+  planNoticeSeconds: 300
+  cooldownSeconds: 600
+  # One move (seat, sync, retire / a handover) may take this long, then the
+  # rebalance halts with the reason (Halted) for haltBackoffSeconds.
+  moveTimeoutSeconds: 1800
+  haltBackoffSeconds: 3600
+  # More plans discarded within an hour than this (the layout keeps changing under
+  # them) halts the rebalance (Halted).
+  maxDiscards: 3
+  # A violation open this long while the cluster was allowed to act is reported
+  # BoundExceeded (the clock stops while a drain, cordon move or rolling update runs).
+  resolveBoundSeconds: 1800
+
 nodeGuard:
   enabled: true
   tlsImage: alpine/socat:1.8.0.0

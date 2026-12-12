@@ -553,6 +553,20 @@ spec:
                     hostname soft + zone soft) and a message.
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                placementPlan:
+                  description: |
+                    The automatic placement rebalance (design copy placement 8):
+                    the plan (id, the layout it was made from, phiBefore /
+                    phiTarget, steps [{move {kind seat|handover, partition, src,
+                    dst}, state pending|started|seated|done}], noticeUntilMs),
+                    its bounds (halted, discards, unresolved {reason
+                    LocalOptimum|Halted|BoundExceeded, sinceMs}), the counters
+                    and the state (Idle / Planned / Executing / Waiting / Paused /
+                    Unresolved) with its reason. Written by the operator before it
+                    acts; a restarted operator or a new leader resumes or
+                    abandons the plan from it.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
                 migrationPhase:
                   type: string
                   enum: [None, Dumping, Forwarding]

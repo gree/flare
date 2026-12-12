@@ -4,6 +4,11 @@ Issue: flare-copy-placement. Base: `origin/feature/lossless-switch` (f3fdd85a).
 Status: design only. No production code is changed by this document.
 Revision 2: alert metric restricted to multi-copy partitions (5); assignment
 redefined as a lexicographic min-cost flow (4.1); D1 gate stated (9, 11).
+Revision 3 (user decisions D1-D3, 2026-12-12): automatic rebalance designed as a
+planned, convergent process (8: potential function, termination and target
+proofs, no-undo, hysteresis, one step at a time, plan in CR status, pause);
+the CRITICAL alert repositioned as "not resolved by the rebalance" (5, 8.8);
+`minDomains` added, default off (6).
 
 ## 0. Summary
 
@@ -23,9 +28,12 @@ redefined as a lexicographic min-cost flow (4.1); D1 gate stated (9, 11).
   3. an explicit answer for "no node-free seat exists": assign anyway
      (availability), raise a CRITICAL alert when a partition can lose
      redundancy to one node failure, and publish a redundancy figure;
-  4. a **cheap rebalance**, the one new behaviour that changes data placement,
-     which the 2026-12-09 decision ruled out ("never repairs by itself"). It
-     needs a user decision (section 9, D1).
+  4. an **automatic rebalance**, the one new behaviour that changes data
+     placement (the 2026-12-09 decision said "never repairs by itself"; the
+     user allowed it on 2026-12-12, D1, on condition that it never loops, is
+     planned, and converges). Section 8: it executes only moves that strictly
+     decrease a lexicographic potential, one step at a time, from a plan
+     recorded in the CR status.
 - **Safety is never traded for placement** (section 7): placement only orders or
   narrows candidates the existing gates (R3 eligibility, lossless handover,
   `minCopies`, promotion evidence) already accept.
@@ -79,7 +87,7 @@ partitions x 3 copies = 60 pods on 6 nodes, 10 pods per node).
 | Rebuild / replacement target | `ReplicaRepair` rebuilds the follower **in place** (same pod, no target choice). A lost pod comes back through the StatefulSet scheduler, then is seated as in the slave row | none beyond slave seating | the new pod is a proxy and goes through `assignSeats`; no separate code |
 | Node move (cordon) | `NodeMove.placeableNodes` / `startBlock`: node chosen by the scheduler under filters; `Placement.evaluate` reuses `placeableNodes` as "reach" | does not forbid landing on a node that holds another copy of the same partition | add the partition's other copies' nodes as a **preference** to the move's re-creation check and to the "can be avoided" computation; never a new block (section 6.3) |
 | Detection | `Placement.evaluate`, condition `PlacementSpread`, warning alert after 30 min | copies / masters sharing a node, only where avoidable | add redundancy figure and CRITICAL class (section 5) |
-| Zones | `partitionsInSingleZone`, `findZoneRepairSwap` (slave swap, steady state, >= 2 slaves) | already a repair swap for zones | reuse as the model for the node swap (section 8) |
+| Zones | `partitionsInSingleZone`, `findZoneRepairSwap` (slave swap, steady state, >= 2 slaves) | already a repair swap for zones | reuse as the model for the planned node swap (section 8) |
 
 ## 4. The assignment function
 
@@ -246,7 +254,8 @@ Surfaced state (all new, all read-only, nothing changes a pod):
 | metric `flare_operator_placement_multicopy_min_distinct_nodes{cluster}` | min of `r(p)` over partitions with **>= 2** located seats; **absent** when no partition has 2 seats. Summary for dashboards only, not used by an alert |
 | metric `flare_operator_placement_unavoidable{cluster}` | 1 when clashes exist and no assignment avoids them (section 4 reports `avoidable=false`) |
 | alert `FlarePlacementNotSpread` | stays warning; also fires for the unavoidable case after 30 min, "wait for a node" in the runbook |
-| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`, exact expression below |
+| metric `flare_operator_placement_unresolved{cluster,partition,reason}` (new, 8.8) | 1 for a partition in raw violation that the automatic rebalance could not resolve (`NoValidPlacement`, `LocalOptimum`, `Halted`, `BoundExceeded`) |
+| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`: a raw violation (this table) **that the rebalance could not resolve within the bound**, or for which no valid placement exists. Final expression in 8.8; the raw expression below is its conjunct |
 
 The old single gauge `placement_min_distinct_nodes` (a minimum over *all*
 partitions) is **dropped from this design**: a partition with one seat has
@@ -255,7 +264,9 @@ the multi-copy partitions look like, so no threshold on it can express "a
 partition with >= 2 seats is all on one node". The per-partition series carry
 the condition, and the multi-copy minimum is restricted by construction.
 
-Exact alert (PromQL):
+Raw violation (PromQL; since rev 3 this is a conjunct of the alert in 8.8, which
+adds `flare_operator_placement_unresolved == 1`; the table below classifies the
+raw violation, and "fires" means "fires once the rebalance has not resolved it"):
 
 ```
 flare_operator_placement_partition_distinct_nodes < 2
@@ -263,7 +274,7 @@ flare_operator_placement_partition_distinct_nodes < 2
 flare_operator_placement_partition_seats >= 2
 ```
 
-with `for: 5m`. The operator rebuilds both gauge families from scratch each
+(`for: 5m` applies to the alert of 8.8.) The operator rebuilds both gauge families from scratch each
 reconcile (a partition that disappears loses its series; no stale value keeps an
 alert alive). Seats with an unknown node are excluded from both gauges, so a
 Pending or just-started pod never produces `r = 1` by itself.
@@ -312,10 +323,15 @@ does) and a pod's node is the scheduler's. Options:
 
 A cheap scheduler-side help that fits with option 1: keep `hostnameSpread`
 (equal pods per node), which is the premise of 4.2. Add the chart value
-`minDomains` (= expected node count) when `hostnameSpread: hard`, so that a
-cluster with fewer nodes than expected does not silently pack 4/2 (with
-`DoNotSchedule` the surplus pods stay Pending instead; this trades availability
-for spread, so leave it unset by default and document it).
+`minDomains` (D3, decided 2026-12-12: **added, default off**; = expected node
+count) used when `hostnameSpread: hard`, so that a cluster with fewer nodes than
+expected does not silently pack 4/2 (with `DoNotSchedule` the surplus pods stay
+Pending instead; this trades availability for spread, so it is unset by default
+and documented). Rendered into the constraint only when set; with
+`hostnameSpread: soft` it is ignored (Kubernetes requires `DoNotSchedule` for
+`minDomains`), and the chart fails the render if it is set with `soft`. Chart
+render tests: unset renders no `minDomains`; set + hard renders it; set + soft
+fails.
 
 ### 6.3 Cordon moves
 
@@ -347,57 +363,296 @@ evidence and ranked follower order, `minCopies`, the node guard, PDB, the
 - A promotion is never changed to satisfy placement: a failover successor that
   is less spread but the only one eligible is taken; a handover waits for its
   accepted successor rather than a spread one.
-- A rebalance step (section 8) uses only existing safe operations and is
-  skipped while any gate is closed.
+- A rebalance step (section 8) is a choice among existing safe operations
+  (ordered handover, slave swap), each still passing its own gate at execution
+  time; R3, lossless handover and `minCopies` are never loosened, and a step is
+  skipped, never forced, while any gate is closed.
 
-## 8. Rebalance
+## 8. Automatic rebalance (rev 3)
 
 A layout that arises from failures (node loss then return) is not fixed by the
-preference alone: copies stay where they are. The 2026-12-09 decision made the
-operator report only. Proposal (decision D1 below): allow the operator to
-correct a layout **only when it is cheap**.
+preference alone: copies stay where they are. User decision D1 (2026-12-12):
+the operator **may swap masters and slaves automatically**, but swaps must not
+loop, must be planned, and the placement must converge. This section replaces
+the rev-2 "cheap rebalance behind a flag" (there is no `placement.rebalance`
+behaviour flag any more; only the caps in 8.6 are tunable, plus the stop switch
+in 8.5).
 
-**Cheap** = all of the following:
+The rebalance is **a planner over safe operations that already exist**. It
+invents no new way to change a pod. Everything it does is one of:
 
-1. the move is a **role change that copies no data**: an ordered handover to a
-   replica that already holds the copy (fixes *master* spread, zero data
-   moved), or
-2. a **slave swap** between two Active slaves of different partitions (the
-   existing `applyZoneRepairSwap` shape, which costs two rebuilds) only when
-   (a) the partition's other copies are Active and in sync, (b) there are at
-   least 2 other Active copies of each of the two partitions, so no partition
-   drops below `minCopies` (the swap keeps master + one Active slave for each),
-   (c) steady state: no Prepare node, no handover or move in flight, no open
-   repair (this also throttles to one in flight), (d) the data size to
-   reconstruct is below `placement.rebalanceMaxBytes` (default: rebuild
-   estimated under 5 min on the measured copy rate; unset size = not cheap),
-   (e) inside an optional low-load window, and (f) the swap strictly reduces
-   the number of clashes (never a lateral move), found by `assignSeats` over
-   the whole cluster.
+- **(a) master move**: an ordered handover to a slave that already holds the
+  copy (`Handovers`, lossless, no data moved);
+- **(b) slave swap**: two Active slaves of different partitions exchange
+  partitions, i.e. each is re-seated and rebuilt (the existing
+  `applyZoneRepairSwap` shape, two rebuilds).
 
-Order of preference: handover for master spread (free) first, swap for copy
-spread second. Never a pod delete or cordon move from the rebalance (the
-scheduler decides where a deleted pod lands; section 6). Not cheap: reported,
-not touched (as today). Default **off** (`placement.rebalance: off | masters |
-copies`) and always preceded by `PlacementSpread=False` for 2 checks in a row
-(the existing debounce).
+### 8.1 Cheap (the only moves ever planned)
 
-## 9. Decisions needed from the user
+A move is planned only if all of the following hold in the observed state:
 
-- **D1 (changes the 2026-12-09 decision):** allow the cheap rebalance above?
-  Options: off (today); masters only (handover, no data copy); masters + slave
-  swap. Recommendation: masters first (zero-copy, reversible); swap behind the
-  flag after one release of evidence. **D1 is a gate, not a default: no
-  rebalance code (planner, flag, handover or swap trigger, E2E) is implemented
-  or merged until the user's decision on D1 is recorded in the Issue.** Until
-  then the operator only reports a bad layout, as decided on 2026-12-09. Steps
-  1 to 3 of section 11 do not depend on D1 and may proceed; step 4 may not.
-- **D2:** CRITICAL alert `FlarePlacementRedundancyLost` for "all seats of a
-  partition on one node" (a warning alert today), now defined on per-partition series restricted to partitions with >= 2 located seats (section 5). Recommendation: yes.
-- **D3:** `minDomains` chart value (default unset). Recommendation: add, off.
+1. steady state: no Prepare node, no handover / node move / repair in flight,
+   no drain, no rolling update (8.7);
+2. every partition touched keeps at least `minCopies` copies and **at least 2
+   other Active in-sync copies** (master + one slave) during the move;
+3. (b) only: the data to reconstruct is within `placement.rebalanceMaxBytes`
+   (default: estimated under 5 min on the measured copy rate; unknown size =
+   not cheap);
+4. at most one rebuild in flight per cluster (8.4).
 
-Sections 3-7 need no decision (they extend an accepted preference and are
-read-only elsewhere).
+Anything else is not planned: it is reported (conditions and alert, section 5)
+and waits.
+
+### 8.2 Potential function and convergence
+
+State `S` is the set of seats (pod, partition, role) with the pods' nodes and
+zones. Define
+
+```
+Phi(S) = ( C(S), Z(S), M(S) )        -- compared lexicographically, each in Nat
+C = sum_p ( seats(p) - distinct_nodes(p) )        node clashes (durability)
+Z = sum_p ( seats(p) - distinct_zones(p) )        zone repeats
+M = (#partitions with a located master) - (distinct nodes holding a master)
+```
+
+(`C`, `Z`, `M` are exactly the three cost levels of 4.1, evaluated on the whole
+state; the min-cost flow of 4.1 on all seats gives `Phi_min`.) `Phi` is
+bounded below by `(0,0,0)` and above by `(Cmax, Zmax, Mmax)` for a given
+cluster, so the order on its values is a finite well-order of length at most
+`(Cmax+1)(Zmax+1)(Mmax+1)`.
+
+**Rule 1 (strict decrease).** A *chain* (below) is executed only if
+`Phi(S after) < Phi(S before)` strictly. A lateral move (equal `Phi`) is never
+planned, even if the new layout "looks nicer"; the tie-break of level 0 in 4.1
+is used to choose among equal moves, never to justify one.
+
+**Chain.** One handover is a chain of length 1. A single slave swap is a chain
+of length 1. Some improvements need a rotation (3 pods p->q->r->p) or a master
+path (p moves to a node that already hosts a master only because q moves on):
+each step alone is lateral, the whole is strictly decreasing. A chain is
+therefore a short ordered list of steps (at most `placement.maxChain`, default
+3 steps) that is decided and recorded as one unit: `Phi` must strictly decrease
+between chain boundaries, and a started chain is completed forward before
+anything else (8.4). Every step of a chain is individually safe (8.1); only the
+*value* of `Phi` inside a chain may be lateral.
+
+**Theorem 1 (termination).** Between two external events (a pod or node state
+change, a new seat), the rebalance executes finitely many chains.
+*Proof.* Each executed chain strictly decreases `Phi` (Rule 1); `Phi` takes
+values in a finite well-ordered set; each chain has at most `maxChain` steps. So
+the number of executed steps is at most `maxChain * (Cmax+1)(Zmax+1)(Mmax+1)`.
+Within the sequence no state repeats (a repeat would need an increase), hence no
+move is undone and nothing oscillates. QED.
+
+**Theorem 2 (the target is reached when reachable).** Let `sigma*` be the unique
+minimum of the lexicographic min-cost flow of 4.1 over the whole state with the
+masters fixed (copy phase) and `sigma` the current seating. The difference
+`sigma* - sigma` is a flow that decomposes into cycles `C_1..C_k` (each cycle
+re-seats the pods on it; a cycle of length 2 is a swap). Then:
+(i) every cycle has cost `<= 0`. Reason: `sigma* - C_j` is also feasible (drop
+one cycle of the optimal flow), so optimality of `sigma*` gives
+`cost(C_j) <= 0` (the arcs of the cost network are linear, convex gadgets fill
+the cheap arc first, so the layout cost `Phi` of a layout never exceeds the
+linear cost of any flow that represents it);
+(ii) applying a cycle with negative cost strictly decreases `Phi`
+(`Phi(sigma + C) <= Phi(sigma) + cost(C) < Phi(sigma)`), so each such cycle is
+a legal chain by Rule 1; cycles of cost 0 are skipped;
+(iii) after all negative cycles are applied, `Phi = Phi(sigma*) = Phi_min`,
+because `Phi(sigma*) = Phi(sigma) + sum cost(C_j)` and the zero cycles add 0.
+So **if every negative cycle has length <= `maxChain` and passes 8.1, the
+rebalance ends exactly at the optimum value `Phi_min`** (not necessarily at the
+same seats as `sigma*`: zero-cost differences, i.e. the level-0 tie-break, are
+not worth a rebuild and are never moved). The master phase is the same argument
+on the partition-to-node master choice (paths instead of cycles, executed from
+the sink end so that only the last handover is strict; a chain). If a needed
+cycle is longer than `maxChain`, or fails 8.1, the layout is a local optimum:
+that is the "could not be resolved" state of 8.8, reported, not forced.
+
+*Limit stated honestly:* the copy phase never changes a master's seat. A clash
+that involves a master pod and cannot be removed by re-seating slaves alone is
+left to the alert. (Possible extension, not in this revision: a handover first
+makes the clashing copy a slave.)
+
+**Phases.** Plan order is fixed: first copy phase (`C`, `Z` levels, slave swaps),
+then master phase (`M` level, handovers). A handover changes neither `C` nor
+`Z`; a slave swap changes no master. So the lexicographic order is respected
+by phase order.
+
+### 8.3 No oscillation, determinism, hysteresis
+
+1. **Never undo.** Within one run Theorem 1 gives it. Across runs (an external
+   event raised `Phi` in between), the operator keeps the last `H` executed
+   chains (default 16) in `status.placementPlan.history` with the state digest
+   before each; a candidate chain whose result digest equals one of them is
+   rejected (tabu). A rejection makes the layout "unresolved" (8.8) instead of
+   a ping-pong.
+2. **Deterministic.** The plan is a pure function of the observed state: the
+   unique optimum of 4.1 (level-0 tie-break), cycles decomposed in a fixed order
+   (by least pod key), chains ordered by `(Phi gain desc, bytes asc, first pod
+   key)`. Two leaders given the same state compute the same plan; the input is
+   sorted before use, so the pod listing order does not matter.
+3. **Hysteresis (act on stable observations only).** The planner input is
+   digested (seats, pod -> node, pod Ready, node Ready/cordon, in-flight
+   operations). A plan is computed, and a chain started, only when the digest
+   has been **identical for `placement.stablePasses` consecutive passes**
+   (default 5) **and** at least `placement.stableSeconds` (default 300 s). Any
+   change resets the counter. After each completed chain the same stability is
+   required again, plus a cool-down `placement.cooldownSeconds` (default 600 s).
+   Pods restarting or a node flapping NotReady/Ready therefore keep resetting
+   the counter and produce **no move**; the rebalance does not chase them.
+4. **Plan validity.** Before each step the operator compares the observed state
+   with the state the plan expects. Mismatch = the plan is discarded (not
+   repaired), the counter restarts, and a new plan is computed from a stable
+   state. Discards are counted: more than `placement.maxDiscards` (default 3)
+   within one hour backs the rebalance off exponentially (up to 6 h) and marks
+   the layout unresolved (8.8).
+
+### 8.4 A plan, one move at a time
+
+The operator computes the plan (ordered list of chains, each a list of steps),
+publishes it, and executes **one step at a time**:
+
+- a step starts only when the previous one is complete (pod Active, copy in
+  sync, no Prepare) and the cluster is steady (8.1, 8.3);
+- **one rebuild in flight per cluster**; between chains a cool-down (8.3);
+- the plan recorded in the CR (8.5) names the **step in progress**; a started
+  chain is finished forward (an abandoned half-chain would leave a lateral
+  state with no strict decrease, and replanning from it could pick the
+  inverse);
+- any safety condition closing (8.1 condition fails, minCopies at risk, a node
+  guard refusal, breaker tripped, drain/rolling starting) **stops** execution at
+  a step boundary (a rebuild already running is left to finish; it is a normal
+  repair). When the conditions hold again and the observed state matches the
+  plan's expectation, execution **resumes** from the recorded step; otherwise
+  the plan is discarded (8.3.4);
+- a step is never forced: each move is one of the safe operations, taken only
+  if its own gate (R3, lossless handover, `minCopies`) accepts it at that time.
+  A refusal leaves the plan waiting, not retrying in a loop (backoff per step,
+  exponential, 10 min to 2 h).
+
+**Leader change.** The plan, its cursor and its history live in the FlareCluster
+status (8.5), not in operator memory. A new leader reads it and, per step,
+decides from the *observed* state: state equals the step's "before" (not yet
+started: start it), "after" (done: advance the cursor), or the step's in-flight
+marker (a Prepare / handover that exists in the node map: wait). Anything else
+is a mismatch (discard). The node map stays the authority; the plan is advisory
+and cannot double-apply a move (the "started" mark is written before the action
+and every operation it triggers is idempotent on observed state).
+
+### 8.5 What the operator sees, and how to pause
+
+- `status.placementPlan`:
+  `{ id, digest, phiBefore, phiTarget, phase, steps: [{ chain, kind, pods,
+  partitions, bytes, expectedPhi, state: pending|started|done }], cursor,
+  startedAt, history[H], discards, unresolved: { reason, since } }`.
+- Condition `PlacementRebalance`: `Idle`, `Planned` (computed, notice period),
+  `Executing`, `Waiting` (reason: unstable input, cool-down, a gate, a drain),
+  `Paused`, `Unresolved`.
+- Events (kubectl describe): `PlacementPlanComputed` (with `Phi` before/target,
+  number of chains, total bytes), `PlacementStepStarted`,
+  `PlacementStepCompleted`, `PlacementPlanDiscarded`, `PlacementPlanPaused`.
+- **Notice before the first move:** a plan is published as `Planned` and no
+  step starts for `placement.planNoticeSeconds` (default 300 s) after
+  publication, so a person can read it and pause.
+- **Pause / resume.** The repo has no placement-specific pause. `spec.paused`
+  freezes migration phases only and the circuit breaker is a failover
+  mechanism; neither is reused (different meaning, wrong blast radius).
+  Proposal: the annotation `flare.gree.net/placement-rebalance-paused:
+  "<reason>"` on the FlareCluster (`kubectl annotate flarecluster NAME
+  flare.gree.net/placement-rebalance-paused=maintenance`; remove with
+  `...paused-`). It is a stop switch, not a behaviour flag: it never enables
+  anything, and the default (absent) is the designed behaviour. While present,
+  the operator starts no step; a step already running finishes (its pod is
+  mid-rebuild and cannot be abandoned safely); `PlacementRebalance=Paused` and
+  the Event are shown; the annotation value is copied into the condition. The
+  alert of 5 is **not** silenced by a pause (8.8). Documented in RUNBOOK
+  (placement-rebalance).
+
+### 8.6 Caps (chart values, defaults chosen to be conservative)
+
+`placement.rebalanceMaxBytes`, `placement.maxChain` (3), `placement.stablePasses`
+(5), `placement.stableSeconds` (300), `placement.cooldownSeconds` (600),
+`placement.planNoticeSeconds` (300), `placement.maxDiscards` (3),
+`placement.resolveBoundSeconds` (1800, 8.8), optional `placement.window` (low-load
+window; outside it nothing starts, existing plans stay `Waiting`). None of
+them disables the rebalance; setting `rebalanceMaxBytes: 0` makes every swap
+"not cheap" and so leaves only handovers, which is an operator's explicit
+choice, shown in the condition.
+
+### 8.7 Interaction with drains, cordon moves and rolling updates
+
+The rebalance **pauses** (starts nothing, keeps its plan `Waiting`, resets the
+stability counter) while any of these is true:
+
+- a node move (cordon) or `NodeMove` is in flight, or any node hosting flared
+  pods is cordoned / draining / NotReady;
+- a StatefulSet rolling update, an operator-driven roll (`spec.paused`-style
+  phases, migration) or a chart upgrade is in progress;
+- a handover, repair, Prepare node or failover is open;
+- the circuit breaker is tripped or the cluster is `EmergencyPaused`.
+
+These mechanisms win: they never wait for the rebalance, and the rebalance never
+starts a pod deletion or cordon move itself (the scheduler decides where a
+deleted pod lands; section 6). When they end, the stable-pass counter starts
+from zero, then the plan is validated (8.3.4) or recomputed. A drain naturally
+changes the layout; the rebalance then optimises the layout that the drain and
+the return produced, once stable.
+
+### 8.8 Unresolved placement and the CRITICAL alert (D2)
+
+The rebalance cannot always converge. The layout is **unresolved** (reason in
+`status.placementPlan.unresolved`) when:
+
+- `NoValidPlacement`: no assignment avoids the clash (fewer nodes than copies,
+  section 4.2 does not apply); nothing to plan;
+- `LocalOptimum`: the only improving chains are longer than `maxChain` or are
+  not cheap (8.1) or are rejected as undo (8.3.1);
+- `Halted`: the plan was discarded more than `maxDiscards` times (inputs keep
+  changing) or a step keeps being refused;
+- `BoundExceeded`: a raw violation (below) has lasted longer than
+  `placement.resolveBoundSeconds` since the **last stable observation or the end
+  of the last drain/rolling/move** (the clock does not run while 8.7 holds, with
+  a ceiling of 6 h), whatever the reason, including `Paused`.
+
+Alert `FlarePlacementRedundancyLost` stays **critical** but its meaning changes
+(D2): *a partition with >= 2 located seats all on one node that the automatic
+rebalance could not resolve within the bound, or for which no valid placement
+exists.* A fixable violation under a running or noticed plan does not page.
+The operator exports a new gauge
+`flare_operator_placement_unresolved{cluster,partition,reason}` (1 for the
+partitions that meet both the raw violation and an unresolved reason; series
+rebuilt every reconcile). Final expression (the rev-2 raw conditions remain
+as conjuncts, so the table of section 5 still holds for the violation part):
+
+```
+flare_operator_placement_unresolved == 1
+  and on (cluster, partition) flare_operator_placement_partition_distinct_nodes < 2
+  and on (cluster, partition) flare_operator_placement_partition_seats >= 2
+```
+
+with `for: 5m`. The runbook (placement-rebalance) lists the reason values and
+the action: `NoValidPlacement` add / restore a node; `LocalOptimum` / `Halted`
+read the plan and Events, pause if needed, fix by hand (cordon move);
+`BoundExceeded` + `Paused`: resume. The warning `FlarePlacementNotSpread`
+stays for avoidable clashes still being worked on.
+
+Exports: `flare_operator_placement_rebalance_state{cluster,state}`,
+`..._plan_steps_total`, `..._steps_done_total`, `..._discards_total`.
+
+## 9. Decisions
+
+Recorded by the user on 2026-12-12:
+
+- **D1: decided.** Automatic master/slave swaps are allowed, provided they do
+  not loop, are planned, and the placement converges. Design: section 8.
+  The rev-2 gate is lifted; the flag `placement.rebalance` is not introduced.
+  Step 4 of section 11 may proceed once this revision is reviewed.
+- **D2: decided.** The CRITICAL alert stays, repositioned as "violation that
+  the automatic rebalance could not resolve within the bound, or no valid
+  placement exists" (8.8).
+- **D3: decided.** Add chart value `minDomains`, default off (section 6).
+
+Sections 3-7 need no decision.
 
 ## 10. Tests
 
@@ -418,10 +673,14 @@ read-only elsewhere).
   3 seats on A; one bad partition among healthy ones gives the series only for
   that `partition`) and negative (single-copy partition; empty partition has no
   `distinct_nodes` series; single-copy + healthy 3-copy; A,A,B; Pending
-  seat excluded; one Down). The alert expression is evaluated with a
-  promtool rule test (`promtool test rules`) on these series, firing only for
-  the positive rows. `multicopy_min_distinct_nodes` is absent with only
+  seat excluded; one Down). `multicopy_min_distinct_nodes` is absent with only
   single-copy partitions.
+- Alert (8.8), promtool rule test (`promtool test rules`) on
+  `placement_unresolved` + the two raw series: fires only when the raw violation
+  holds **and** an unresolved reason is present for 5 m; does not fire for a
+  raw violation with a running plan (no `unresolved` series), does not fire for
+  an unresolved series whose partition is not a violation, and fires for
+  `NoValidPlacement` and for `BoundExceeded` while `Paused`.
 - Lexicographic optimality (brute force over small instances: enumerate all
   assignments of m <= 6 proxies and compare): minimal node clashes, then
   minimal zone repeats, then minimal master clashes, then the smallest
@@ -436,8 +695,44 @@ read-only elsewhere).
 - Stickiness: `current` seats never change.
 - Safety: output seats are a subset of what the seating gate accepts; promotion
   functions unchanged (the existing `*_blind` and `*_mem` lemmas still hold).
-- Rebalance planner: picks a swap only under conditions (a)-(f); none when any
-  fails; a swap strictly reduces `Spread.count`.
+
+Rebalance planner (8):
+- **Termination, exhaustive.** Enumerate every state up to symmetry for
+  `N <= 4` nodes, `P <= 3` partitions, `c <= 3`, up to 2 pods per node, 1 or 2
+  zones, every choice of masters. For each, run the planner-executor model
+  (`plan`, apply one chain, observe, replan) to a fixpoint and assert: (1)
+  `Phi` strictly decreases at every chain boundary; (2) the run ends within the
+  bound of Theorem 1; (3) no state digest repeats within the run.
+- **Target reached.** With `maxChain = infinity` and 8.1 satisfied, the final
+  `Phi` equals `Phi_min` of 4.1 on the same state (Theorem 2), for every state
+  of the exhaustive set. With `maxChain = 2`, the cases that end above
+  `Phi_min` are exactly those whose every improving cycle is longer than 2, and
+  they report `LocalOptimum` (a rotation instance is included).
+- **No undo.** For every executed chain in every run, the next states never
+  contain the chain's inverse; the tabu check rejects an inverse injected into
+  a candidate list after an external event raised `Phi`.
+- **Determinism.** The same state gives byte-identical plans; shuffling the
+  pod / seat input order does not change the plan; two simulated leaders on the
+  same state agree on every step.
+- **Lateral moves are never planned:** states with `Phi = Phi_min` produce an
+  empty plan even when seats differ from `sigma*` (level-0 only).
+- **Cheap conditions:** a swap is planned only under 8.1 (1)-(4); none when any
+  fails (one test per condition); a chain never takes a partition below
+  `minCopies` at any step.
+- **Hysteresis (model-based).** An input trace that flaps (pod restart, node
+  NotReady/Ready) with a period shorter than `stablePasses` yields no step over a
+  long trace (property test, seeded traces); a trace that settles yields the plan
+  after exactly `stablePasses` passes and `stableSeconds`.
+- **Plan record and resume.** For a plan serialised to status and a restarted
+  executor (leader change) at every cursor position and at every of
+  before / in-flight / after states: no step is applied twice, none skipped; a
+  mismatching state discards the plan; discards > `maxDiscards` back off and set
+  `Halted`.
+- **Pauses.** While any of the 8.7 conditions or the pause annotation holds, no
+  step starts (one test per condition); a running step is not abandoned; the
+  alert-side `BoundExceeded` clock stops during 8.7 and runs while `Paused`.
+- **Rate limit.** At most one rebuild in flight; cool-down respected between
+  chains.
 
 ### kind E2E (extends `E2E/Tests/NodePlacementSpread.lean`, 3 workers x 2 pods)
 
@@ -448,15 +743,27 @@ read-only elsewhere).
 - **Node drain / failure:** cordon + drain one worker (both pods leave): each
   partition keeps >= 2 of 3 copies on distinct nodes, no write loss, and
   `PlacementRedundant` stays True; with the node returned the pods are seated
-  without a clash. Then take the node out for good (taint): 6 pods on 2
-  nodes (3/3): every partition has copies on 2 nodes, `PlacementSpread`
-  reports `unavoidable`, the warning (not critical) is raised, and the cluster
-  still serves.
-- **Rebalance (only with D1):** force a clash (pre-seat two copies of one
-  partition on one worker by deleting pods in a chosen order with a held
-  scheduler), enable `placement.rebalance=masters`: masters spread via
-  handover with no rebuild; with `copies`: one swap, two rebuilds, no
-  partition below `minCopies` during it, and the clash count falls to zero.
+  without a clash. The rebalance does nothing while the drain runs (8.7). Then
+  take the node out for good (taint): 6 pods on 2 nodes (3/3): every partition
+  has copies on 2 nodes, `PlacementSpread` reports `unavoidable`, the warning
+  is raised, and the critical alert fires with reason `NoValidPlacement` only
+  when a partition has all its seats on one node; the cluster still serves.
+- **Converge from a clashed placement:** force a clash (pre-seat two copies of
+  one partition on one worker by deleting pods in a chosen order with a held
+  scheduler). Assert: `status.placementPlan` appears (`Planned`, notice
+  period) before any move; the plan executes one step at a time (observed
+  rebuild count never > 1 in flight); no partition is below `minCopies` during
+  it; masters move by handover without rebuild; `Phi` reaches `(0,0,0)` (verdict
+  from pods and node map); after convergence **no further moves occur for a
+  window of 10 x `stableSeconds`** (no new plan, history length unchanged).
+- **Flapping does not loop:** while a clash is planned, flap a node
+  (`kubectl cordon/uncordon` or stop/start kubelet) and restart pods with a
+  period shorter than `stableSeconds`: no step starts and no plan is
+  discarded in a loop; stop the flapping and the plan executes and converges.
+- **Pause:** annotate `placement-rebalance-paused`: no step starts, a running
+  step finishes, condition `Paused`; remove: it resumes from the recorded
+  cursor. Kill the operator leader mid-plan: the new leader resumes without
+  repeating or skipping a step.
 - A rebalance never runs while a handover/move is in flight or a copy is
   Prepare.
 
@@ -464,7 +771,13 @@ read-only elsewhere).
 
 1. `assignSeats` (pure) + unit tests + blindness theorem; wire into seating
    behind the existing behaviour for `nodes = []`.
-2. `PlacementRedundant` condition, metrics, alert (D2).
+2. `PlacementRedundant` condition, per-partition metrics, `placement_unresolved`
+   and the alert (D2, 8.8).
 3. kind E2E additions for assignment and drain.
-4. D1 rebalance planner, then its E2E. **Blocked until the user's D1
-   decision is recorded**; do not start it before then.
+4. Rebalance (D1 decided): `Phi` and the planner as pure functions with the
+   exhaustive tests (termination, target, no-undo, determinism) **before** any
+   executor; then status plan record + conditions + Events (read-only, plan
+   published but not executed); then the executor, the pause annotation and
+   the 8.7 gates; then the E2E. The planner-only step can ship first and gives
+   the operator the plan visibility before anything is executed.
+5. `minDomains` chart value (D3), unset by default, documented.

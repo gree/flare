@@ -634,6 +634,41 @@ void test_wal_live_size_is_bounded() {
 	cut_remove_path(dir, NULL);
 }
 
+// The default live WAL bound (256 MB) is above 3 memtables of 64 MB, and a
+// follower is still served incrementally across it: with ~3 MB written nothing
+// has switched yet, so every position is read from the live WAL, and a reopen
+// (the WAL replayed, then archived) serves the same positions.
+void test_wal_default_bound_serves_the_live_wal() {
+	const char dir[] = "tmp_rocksdb_wal_default";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(256, static_cast<int>(s->get_max_total_wal_size_mb()));
+	cut_assert_operator(s->get_max_total_wal_size_mb(), >=, static_cast<uint64_t>(3 * 64));
+	cut_assert_equal_int(0, s->open());
+	const uint64_t first = s->get_latest_sequence_number();
+	const string value(1000, 'v');
+	for (int i = 0; i < 3000; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "dflt_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, updates, 0, 0));
+	cut_assert_operator(updates.size(), >=, static_cast<size_t>(3000));
+	cut_assert_operator(updates.front().first, <=, first + 1);
+	// the same position after a reopen
+	s->close();
+	delete s;
+	s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	vector<pair<uint64_t, rocksdb::WriteBatch> > again;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, again, 0, 0));
+	cut_assert_operator(again.size(), >=, static_cast<size_t>(3000));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // The write-stall state is exported (write_stall_stats): the stopped / delayed
 // flags, the cumulative stall micros, and per family the L0 file count and the
 // cumulative delay / stop counts by cause. Read from DB properties, so the

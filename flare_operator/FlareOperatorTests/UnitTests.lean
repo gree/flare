@@ -32,6 +32,7 @@ import FlareOperator.E2E.WithheldRetry
 import FlareOperator.E2E.Helpers
 import FlareOperator.Flare.Protocol
 import FlareOperator.E2E.PromotionTimeline
+import FlareOperator.E2E.AuthorityTimeline
 import FlareOperator.StateMachine.SourceEligibility
 import FlareOperator.StateMachine.RebuildConcurrency
 import FlareOperator.StateMachine.RedundantCopy
@@ -3429,6 +3430,39 @@ private def checkPromotionEvidence (ctx : Ctx) : IO Unit := do
     (FlareOperator.E2E.PromotionTimeline.parseTs "2026-10-08T04:31:08.5Z x" == some ("2026-10-08T04:31:08.500000000", "x")
       && FlareOperator.E2E.PromotionTimeline.parseTs "[flare-operator] x" == none
       && FlareOperator.E2E.PromotionTimeline.parseTs "2026-10-08T04:31:08Z x" == some ("2026-10-08T04:31:08.000000000", "x"))
+  -- topology-authority test 8 (CI 48990037068): the merged timeline and its verdict
+  let AT := FlareOperator.E2E.AuthorityTimeline
+  check ctx "authority timeline: epoch milliseconds, across a day and a leap-year boundary"
+    (AT.toMs "1970-01-01T00:00:01.500000000" == some 1500
+      && (AT.toMs "2026-12-13T00:00:00.100000000").bind (fun b => (AT.toMs "2026-12-12T23:59:59.900000000").map (b - ·)) == some 200
+      && (AT.toMs "2024-03-01T00:00:00.000000000").bind (fun b => (AT.toMs "2024-02-28T00:00:00.000000000").map (b - ·)) == some (2 * 86400000))
+  let opS := "2026-12-12T10:00:05.000000000Z [flare-operator] TEST BARRIER: released (v7)\n2026-12-12T10:00:00.000000000Z [flare-operator] TEST BARRIER: holding (v7)\nno stamp here\n"
+  let mg := AT.merge [("op", opS), ("pod", "2026-12-12T10:00:03.500Z [NTC] x\n")]
+  check ctx "authority timeline: streams merge in time order and unstamped lines are dropped"
+    (mg.map (·.1) == ["2026-12-12T10:00:00.000000000", "2026-12-12T10:00:03.500000000", "2026-12-12T10:00:05.000000000"]
+      && mg.length == 3)
+  check ctx "authority timeline: the excerpt keeps only lines within the window of the pivot"
+    ((AT.excerpt mg "2026-12-12T10:00:04.000000000" 1).length == 1
+      && (AT.excerpt mg "2026-12-12T10:00:04.000000000" 5).length == 3
+      && (AT.excerpt mg "not a timestamp" 5).isEmpty)
+  let ops := fun (xs : List String) => (AT.merge [("op", String.intercalate "\n" xs)])
+  let fenceLine := "2026-12-12T10:00:05.100Z [flare-operator] LEASE FENCE: the lease was not confirmed — suppressing topology broadcast (v6 → v7); held for retry"
+  let relLine := "2026-12-12T10:00:05.000Z [flare-operator] TEST BARRIER: released (v7)"
+  let lostLine := fun (t : String) => s!"2026-12-12T10:00:{t}Z [flare-operator] LOST LEASE -- exiting (another holder has the lease)"
+  let vd := fun (xs : List String) => AT.verdict (ops xs) 7
+  let has := fun (hay n : String) => (hay.splitOn n).length > 1
+  check ctx "authority verdict: a fence for the held version is reported as logged"
+    (has (vd [relLine, fenceLine]) "fence for v7 logged")
+  check ctx "authority verdict: LOST LEASE before the release names the keeper race, not a pass that failed to fence"
+    (has (vd [lostLine "04.000", relLine]) "BEFORE the release")
+  check ctx "authority verdict: released and no fence, no loss: the pass did not fence"
+    (has (vd [relLine]) "the pass did not fence")
+  check ctx "authority verdict: released, then lost the lease, still no fence line: reported as a missing fence line"
+    (has (vd [relLine, lostLine "06.000"]) "did not log the fence")
+  check ctx "authority verdict: a fence for another version is not accepted"
+    (has (AT.verdict (ops [relLine, fenceLine.replace "v7" "v9"]) 7) "the pass did not fence")
+  check ctx "authority verdict: an empty stream says so"
+    (has (vd []) "missing")
   let idle := PromotionEvidence.successorIdle
   check ctx "rolling / node guard (review of ba85535): a caught-up successor is idle by its own markers and R3 eligible, or a pre-R3 flared holding data"
     (idle (some "STAT repl_read_source_eligible 1\r\nSTAT curr_items 5\r\nEND\r\n")

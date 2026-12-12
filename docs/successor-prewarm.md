@@ -61,8 +61,8 @@ R3/binding checks:
 3. V1 follows when the run is `done`/`aborted`, or when `HandoverDrive.prewarmBoundMs` (60 s) has passed since the
    start: then `prewarm cancel` is sent first (its reads must not overlap the window) and the handover goes on with the
    successor as warm as it got. **The window never grows by it**: the wait is entirely before V1.
-4. A successor that cannot be asked (an older flared answers `ERROR`, the reply is unreadable, `prewarm start` refused,
-   `FLARE_OPERATOR_PREWARM=off`) does not delay V1 at all.
+4. A successor that cannot be asked (an older flared answers `ERROR`, the reply is unreadable, `prewarm start` refused)
+   does not delay V1 at all.
 
 Only planned handovers: every ledger entry is one (rolling, node move, serving off, node guard); a failover has no
 entry and never reaches the step. `HandoverDrive.prewarmStep` is the pure decision (tested). Timings are in the
@@ -134,7 +134,7 @@ start extends it.
   hot key (here 200 k keys ≈ 0.8 GB instead of 4.4 GB).
 * The block cache is not warmed (see above).
 * The 60 s wait is spent before V1 on every planned handover (rolling restarts take up to 60 s longer per node; the
-  old master keeps serving meanwhile). `FLARE_OPERATOR_PREWARM=off` removes the step.
+  old master keeps serving meanwhile). There is no switch to turn the step off (no behaviour flags); a successor that cannot be asked, or a bounded wait, already keeps it from delaying the window.
 * Linux only (`mincore`); elsewhere the op ends `aborted/unsupported` and V1 is not delayed.
 
 ## Tests

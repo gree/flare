@@ -924,7 +924,7 @@ to the successor and holds V1 until the run is done or 60 s have passed (the old
 reads its SST/blob files into the page cache at 50 MB/s, within the smaller of the block cache size and its free memory
 (less 256 MB), skipping pages already cached. Operator log, one line each: `HANDOVER p<N> PREWARM issued …` and
 `PREWARM finished | TIMED OUT (cancelled) after <ms> ms …` with the bytes read. It never runs on a failover, and a
-successor that cannot be asked does not delay V1. To stop it: `FLARE_OPERATOR_PREWARM=off` on the operator. By hand:
+successor that cannot be asked does not delay V1. There is no switch to turn it off; the wait is bounded. By hand:
 `prewarm status | cancel | start <budget_mb> <deadline_ms> [<rate_kbps>]` on a flared (`STAT prewarm_*`). Details and limits
 (the hot set larger than what 60 s reads): `docs/successor-prewarm.md`.
 

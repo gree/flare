@@ -133,10 +133,6 @@ def statDest (out name dest : String) : Option Nat :=
 -- addenda 1-3; off unless FLARE_OPERATOR_HISTORY_CONTINUATION=on)
 -- ═══════════════════════════════════════════════════════════════════════
 
-/-- FLARE_OPERATOR_PREWARM=off turns the successor prewarm off (on by default). -/
-def prewarmOn : IO Bool := do
-  return (← IO.getEnv "FLARE_OPERATOR_PREWARM") != some "off"
-
 def historyContinuationOn : IO Bool := do
   return (← IO.getEnv "FLARE_OPERATOR_HISTORY_CONTINUATION") == some "on"
 
@@ -907,7 +903,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if e.phase == .requested && succEligible && succR3 && succBinding.isSome && oldSameProcess then
         let mine := (← prewarmIssuedRef.get).find? fun (p, k, _) => p == e.partition && k == e.successor
         let issuedMs := mine.bind (·.2.2)
-        let unavailable := !(← prewarmOn) || (mine.isSome && issuedMs.isNone)
+        let unavailable := mine.isSome && issuedMs.isNone
         let reply ← match issuedMs with
           | some _ => podCmdOf e.successor ns HandoverDrive.prewarmStatusCmd
           | none => pure none

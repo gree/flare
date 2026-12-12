@@ -727,4 +727,17 @@ def applyRecovery (e0 : Entry) (r : Recovery) (gen now : Nat) (succ : Option Sna
 def needsTakeover (e : Entry) (myGen : Nat) : Bool :=
   e.gen > 0 && e.phase != .done && e.phase != .aborted && e.gen != myGen
 
+/-- Does the takeover's result `e'` of the stored entry `e` go to the ledger's
+    CAS before the tick goes on? Only an entry that carries the generation the
+    takeover won (`applyRecovery` / the fresh window stamp it) and a next step
+    of the handover (the re-handover's attempt, the adopted old UID). A result
+    that kept the entry's OWN generation (a halt: asked again next tick) is
+    never written: its generation is older than the ledger's, the generation
+    test would refuse it, and the refusal's re-read would take the taking-over
+    leader itself for a superseded one and drop the generation it just won
+    (the takeover would start over every tick). -/
+def takeoverResultNeedsWrite (e e' : Entry) : Bool :=
+  e'.gen > 0 && e'.gen != e.gen && (e'.attempt != e.attempt || e'.oldUid != e.oldUid)
+    && e'.phase != .aborted
+
 end FlareOperator.WindowProto

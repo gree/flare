@@ -375,6 +375,20 @@ def results : List (String × Bool) := Id.run do
                 && !(HandoverDrive.casAllowed (stored sl) a3 0).toBool
                 && !(HandoverDrive.casAllowed (stored sl) { a2 with oldMaster := "other:1" } 0).toBool
                 && !(HandoverDrive.casAllowed (stored sl) { a2 with v1 := some 99 } 0).toBool)]
+  r := r ++ [("S-F4 sequence: B bumped the ledger's generation after A read it; the takeover wins a larger one and its re-handover (attempt 2, the new generation) is written over the stored entry of A's generation, A's own late write (its generation, the stored attempt) is refused as an older generation, and a takeover result that kept the entry's own generation (a halt) is not written (it would be refused by the generation test and drop the generation just won)",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let sa := { win with phase := .demoting, attempt := 1 }
+              let won := win.gen + 11
+              let re := WindowProto.applyRecovery sa .reHandover won 1000 none
+              let halted := Handover.halt { sa with oldUid := "uo" } "the successor does not answer"
+              let aLate := { sa with phase := .promoting }
+              WindowProto.needsTakeover sa 0 && re.gen == won && re.attempt == 2
+                && WindowProto.takeoverResultNeedsWrite sa re
+                && (HandoverDrive.casAllowed (stored sa) re 0).toBool
+                && !(HandoverDrive.casAllowed (stored re) aLate 0).toBool
+                && !WindowProto.takeoverResultNeedsWrite { sa with oldUid := "" } halted
+                && !WindowProto.takeoverResultNeedsWrite sa (WindowProto.applyRecovery sa .goOn won 1000 none)
+                && !WindowProto.takeoverResultNeedsWrite sa { re with phase := .aborted })]
   r := r ++ [("re-handover discard: stale_leader = this leader was superseded (stop quietly, never a HALT of the entry); discarded/already = confirmed; any other answer = unconfirmed",
               discardStep .stale == .superseded && discardStep (.ok "discarded") == .confirmed && discardStep (.ok "already") == .confirmed
                 && discardStep .unreadable == .unconfirmed && discardStep (.ok "none") == .unconfirmed)]

@@ -346,6 +346,14 @@ def staleLeaderTest (c : Ctx) (seam : String) (b : NextLeader) (expectSuperseded
     | .error _ => pure none
   discard <| setPause c seam false
   let some g := gB | return .fail s!"the seam {seam} was not reached or the next leader's takeover failed (the stopped-leader case was not exercised)"
+  -- the takeover's lines are printed whatever the result (a failing suite's
+  -- diagnostics hold only the operator log's tail): observed, not reconstructed
+  if !(match r with | .pass => true | _ => false) then
+    let log ← operatorLog c t0
+    let keys := ["handover", "takeover", "window", "re-handover", "TAKEOVER-CLASSIFY", "HALTED", "superseded", "REFUSED", "PROMOTION"]
+    let seen := (log.splitOn "\n").filter fun l => keys.any fun k => containsSubstr l.toLower k.toLower
+    c.art "stale-leader-operator-lines.txt" ("\n".intercalate seen)
+    for l in seen.take 300 do c.event s!"operator: {l.take 600}"
   match r with
   | .pass =>
     let log ← operatorLog c t0

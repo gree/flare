@@ -1412,11 +1412,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             -- before its first write (E2E 48913416964: stored attempt 1,
             -- proposed attempt 3). Not written: the entry stays as stored,
             -- the takeover is asked again next tick.
-            if e'.gen > 0 && (e'.attempt != e.attempt || e'.oldUid != e.oldUid) && e'.phase != .aborted then
+            if WindowProto.takeoverResultNeedsWrite e e' then
               let l : Handover.Ledger := { entries := out.entries ++ [e'] ++ (led.entries.filter fun y =>
                 y.partition != e'.partition && !(out.entries.any (·.partition == y.partition))) }
               if ← casSave l e' then pure e'
               else
+                IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the takeover's result (attempt {e.attempt} -> {e'.attempt}, generation {e.gen} -> {e'.gen}) was not written; the entry stays as stored, the takeover is asked again next tick"
                 out := { entries := out.entries ++ [e] }
                 transit := true
                 continue

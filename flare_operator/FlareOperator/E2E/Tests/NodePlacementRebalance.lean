@@ -42,6 +42,11 @@ open FlareOperator.Kubectl
 private def cfg : ClusterConfig :=
   { name := "rebalance", «namespace» := "flare-rebalance", partitions := 2, replicas := 2, extraPods := 2,
     debugPod := "debug-rebalance", multiNode := true, podsPerWorker := 2, podSpread := "soft",
+    -- the master move is an ordered (lossless) handover, which needs the successor's
+    -- complete identity (pod UID, boot id, copy id); only the RocksDB flared reports
+    -- the copy id (CI 48996935957: with the default backend the handover of p0 was
+    -- held "does not report a complete identity" and aborted after 30 s)
+    storageBackend := "rocksdb",
     -- hostname soft (the chart default), zone off; the pod template carries the soft constraint
     crPlacement := "      - { key: kubernetes.io/hostname, mode: \"soft\" }\n      - { key: topology.kubernetes.io/zone, mode: \"off\" }",
     -- short timings so a plan of three moves converges in minutes (the chart's

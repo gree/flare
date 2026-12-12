@@ -1326,6 +1326,15 @@ def cleanupCluster (cfg : ClusterConfig) : IO Unit := do
   kubectlDelete "flarecluster" cfg.name ns
   kubectlDelete "statefulset" s!"{cfg.name}-nodes" ns
   kubectlDelete "deployment" cfg.operatorName ns
+  -- The old operator pod outlives its Deployment (graceful termination) and keeps
+  -- reconciling: it can write the node map and take the lease again after the
+  -- deletes below, and the next deploy of the same namespace then starts with a
+  -- node map but no history record ("no history record although the cluster has
+  -- a node map": nothing is promoted; CI 48996935957, node-ops-placement-domains
+  -- after node-ops-placement-spread). Wait for it to be gone first. (An empty
+  -- selection returns at once.)
+  discard <| kubectl ["wait", "--for=delete", "pod", "-l", s!"app={cfg.operatorName}", "-n", ns,
+                      "--timeout=120s"]
   kubectlDelete "service" s!"{cfg.name}-nodes" ns
   kubectlDelete "service" cfg.operatorName ns
   kubectlDelete "configmap" s!"{cfg.name}-config" ns

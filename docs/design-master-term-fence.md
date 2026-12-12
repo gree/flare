@@ -1,36 +1,56 @@
-# flared の master 権限の鮮度ゲート: partition ごとの単調な master term（P7、設計のみ・改訂 3）
+# flared の master 権限の鮮度ゲート: partition ごとの単調な master term（P7、設計のみ・改訂 4）
 
 > **状態**: 設計のみ。コードは変えない。設計の承認・実装の開始・有効化は**別々の承認**（P6 と同じ）。
 > **基準**: `design/old-master-continuation` の HEAD `2c18edf8` の §4.2.1b（今の flared の挙動のコード確認）と §4.2.1b.4（P7 のスケッチ）。
 > **関連**: `design-old-master-continuation.md`（P6。`__flare_repl_copy_state`、`left_guard`、R-FROZEN、R-U）、`design-handover-window-100ms.md`（fence 世代）、
 > `design-authoritative-history.md`（history `gen`）、`design/durable-key-count` の `design-durable-key-count.md`（予約キー、`count_cap` ゲート）。
-> **起票**: P6 §4.2.1b.3 の Q-O（ユーザー確認待ち）。設計は可逆なので先行した。
-> **改訂 2（reviewer の P1 への対応）**: 1 版は「1 つの term の保持者は 1 つ」を best-effort の peer 照会に頼り、応答が無いと M1 が Master になれた（M2 が term 6 で serving 中でも、分断中の M1 に重複の T=6 が届くと二重 master）。
-> 2 版は **fail closed** を選ぶ（§3.7）: 旧 master 型の再主張（`held_term` が残る copy が Master を適用する）は、**同じ partition の全 copy が応答して「他に高い term・同 term の別の保持者が無い」と確認できたときだけ**通る。応答が足りなければ `undecided(term_unconfirmed)` で非 serving。
-> 権威ある発行記録を flared が検証する案（署名）は §14 で検討し、**今回は採らない**（理由と費用は §14。後続の選択肢として Q-T11）。全停止後の再開・永久に失われた copy の扱い（人の承認）は §3.8。
+> **起票**: P6 §4.2.1b.3 の Q-O。
 
-> **改訂 3（reviewer の P1: peer 応答は未認証で偽造可能）**: §3.7 の全 copy 確認は偽造に対する安全性の証明ではないと認める。独立した署名付き authority（operator の Ed25519 署名 MAR）の**完全設計を §15 に追加**（鍵配布・ローテーション・失効、単調性と期限、時計、peer は reduce-only の hint、鍵不一致の blast radius と break-glass、ライブラリ、費用、E2E）。**採否はユーザーの判断（Q-S1）**。§14 の「今回は採らない」は §15 に置き換える。
+> **改訂 4（reviewer: 非悪意の TOCTOU。ユーザー決定 2026-12-12 を反映）**
+> 1. **脅威モデルを明示した（§0.1）**: 悪意ある偽造と認証は**範囲外**（flare はどこにも認証を持たない）。**署名（旧 §15）は採用しない**。旧 §14・§15 は**付録 A・B（採用しない）**に下げた。対象は非悪意の障害（operator の bug・古い／遅れた map・誤接続・分断・並行実行）。
+> 2. 改訂 2 の「全 copy 確認」（§3.7）は、確認の**後**に起きる遷移を防げない（TOCTOU）ので**廃止**した。reviewer の例: 旧 master M1（held=T）の再起動後に全 copy が「競合なし」と答え、直後に新しい保持者 M2 が (e2) の hint だけで T+1 を適用して serve し、M1 も先の肯定応答で serve する。challenge の echo は応答の新しさを示すが、問い合わせの後に遷移が無いことは示さない。
+> 3. 代わりに **割当を operator の台帳の 1 回の排他的な遷移（CAS）に直列化**した（§3.7、§5）。(i) **Master の割当は毎回、台帳の CAS が新しい term を ちょうど 1 つの holder に発行**し、その holder の**boot の後**（boot nonce の ack）に限る。(ii) copy は**その列で受け取った term の下でしか** serve しない。(iii) **再起動した旧 master は旧 term を再主張できない**（`T > F` の厳密な比較だけ。継続の経路を削除）。(iv) 起動したまま到達できない旧 master（zombie）がいる間は、**新しい holder に term を与える前に旧 holder の fence 証拠**（旧 holder の fence 報告、旧 incarnation の終了の観測、人の判断）を要求する。時間（lease）は安全の根拠にしない。
+> 4. 同時実行の E2E（reviewer の 3 点）を §9.3 に追加した。
+
 ## 0. 結論
+
+### 0.1 脅威モデル（明示）
+
+- **範囲内（非悪意の障害）**: operator の bug・古い leader の動作・台帳の競合、古い／遅れた／重複した／順序の入れ替わった map、誤った接続（旧 master・旧 slave への接続、古い proxy 経由）、network 分断、process の停止・一時停止（SIGSTOP・VM 停止・GC）・crash・再起動、operator・flared・client の並行実行、人の運用ミス（ただし §7 に限界として列挙）。
+- **範囲外**: **悪意ある偽造と認証**。map・`ack`・peer の応答・`term_attest` 等のどの内容も、**誠実だが古い可能性がある**ものとして扱う。偽造者に対する防御は無い（flare に認証が無いので、足すなら別の設計。付録 B に検討した署名案を「採用しない」として残す）。
+  侵害された pod・operator、Byzantine な障害も範囲外。
+- したがって安全性の議論は**順序と鮮度**（stale / reorder / TOCTOU）について行い、「その内容が本物か」は問わない。
+
+### 0.2 保証と限界（この版の主張）
+
+**保証（G）**: §0.1 の障害の下で、かつ前提 A1〜A5（§3.7.1）が成り立つとき、**partition p について「Master として serve・write を受けてよい」状態の copy は同時に高々 1 つ**。
+その理由は 2 点だけである（flared 同士の通信に依存しない）:
+1. **term の一意性**: 台帳の 1 レコードに対する CAS が各 term を 1 つの holder にしか発行しない（§5.2）。copy は発行された term の下でしか serve しない。再起動で term の下での serve を継続する経路は無い。
+2. **旧 holder の fence が新 holder の serve より先**: 台帳は、新しい term を新 holder に渡す前に、**旧 holder がその term の下で書けなくなったこと**の証拠を記録する（§3.7.3）。
+
+**限界（正直に）**:
+- 旧 holder が**起動したまま到達できない**（分断・停止・node 障害）場合、**証拠が得られるか、人が判断するまで新しい master を作らない**。partition は書込不可になりうる（今の自動 failover より可用性が下がる。§3.7.5）。旧 master に到達できる client は、その間も書ける（master は 1 つのまま）。
+- **人の判断（fence attest）が誤っている**（実は旧 master が生きている）場合は二重 master になりうる。旧 master が次の map を適用するまでの窓（§7-2）。
+- **台帳そのもの（etcd）が巻き戻る**場合は、copy の観測値で検知して halt する範囲まで（§7-3）。
+- operator が**CAS を通して**誤った割当を出した場合（bug・誤った promotion evidence）は止められない（§7-1）。
+- **async replication の損失**（旧 master が受けて未複製の書き込み）は今のまま。P7 は「二重の master」を止めるもので、failover 時の損失を無くさない。
+
+### 0.3 要約
 
 1. **今の flared は、再起動した旧 master に古い map か誤った Master 割当が届くと、書き込み可能になる**（P6 §4.2.1b の表。`_shift_node_role` は `promotion_forbidden` と partition binding しか見ず、書込関所は「map が自分を master と言う」だけを見る）。
    修正は **flared 側の鮮度ゲート**でなければ入らない（権限の源が index だけで、flared に独立した検査が無いため）。
 2. **既存の単調な値のうち、そのまま term に使えるものは無い**（§1.2 の表）。新しく **partition ごとの `master_term`**（uint64、operator の台帳が CAS で発行）を足す。
 3. **term は「権限を足さない」**: flared は term を使って**拒否・停止の方向にだけ**判断する。term が高い・新しいことは、Master になる必要条件であって十分条件ではない
    （既存の `promotion_forbidden`・binding・operator の promotion evidence は全部残る）。
-4. **規則の核**（§3、精密な定義は §3.2）:
+4. **規則の核**（§3、精密な定義は §3.2・§3.7）:
    - map の term が自分の既知の term（永続した floor と、この process が見たもの）より**小さい**map は stale として、その partition について**適用しない**。
-   - **Master を適用してよいのは、(i) `T > floor`（より新しい term）、または (ii) `T == floor` かつ自分がその term の保持者として永続記録に残っている**とき、**かつ**
-     その term の割当が**今回の boot の nonce の echo（`ack`）つき**のときだけ。いずれも **role の適用と同じ synced batch で term を永続化してから** role を有効にする。
-   - **さらに、`held_term` が残る copy（旧 master 型）は §3.7 の全 copy 確認を通らなければ適用しない**（fail closed）。
+   - **Master を適用してよいのは、`T > F`（厳密に新しい term）かつ、その term の割当が今回の boot の nonce の echo（`ack`）つき**のときだけ。**`T == F` の継続は無い**（再起動した旧 master は、operator が新しい term を発行するまで serve しない）。role の適用と同じ synced batch で term を永続してから role を有効にする。
    - 条件を満たすまで**非 serving**（今の `_promotion_refused` と同じ関所。追加の per-write 費用なし）。
-5. **peer の扱いは 2 段**（改訂 2）:
-   - **一意性の確認（fail closed、§3.7）**: 旧 master 型の再主張（Master として適用した記録 `held_term` が残る copy が、再び Master を適用する）は、**同じ partition の全 copy の応答**で「より高い term も、同じ term の別の保持者も無い」と確認できたときだけ通る。**応答が無いことは許可でなく待機（非 serving）**。
-   - **reduce-only の hint（§3.5）**: 上の確認の対象外の昇格（新しい保持者の昇格）では、peer が高い term を報告したら止まる。peer の応答は**メモリにだけ**置き、永続化しない（偽の高い値で永続的に詰ませない）。応答が無いことは許可にも拒否にも使わない。
-   - 確認できない状態から先へ進める唯一の経路は**人の承認**（`term_attest`、§3.8）。map・peer 応答だけでは進めない。
-6. **有効化はフラグでなくデータの棘（ratchet）**: flared が一度でも term > 0 を永続化したら、その partition は以後 term 必須（term の無い map は stale）。
-   operator は `count_cap` と同形の**ゲート**（全 reader が term 対応と確認できるまで term を出さない）で有効化する。実行時のフラグは無い。
-7. **限界**: operator（control plane）が term ごと誤った割当を出せば止められない。台帳（CR）が巻き戻れば、operator が copy の観測値（`master_term_seen`）と照合して**検知して halt**する範囲までしか守れない（§7）。
-8. **規模**: write 1 件あたりの追加費用は**ゼロ**（既に読んでいる bool 1 個）。term の比較は map 適用・peer 応答・replication handshake のときだけ。term の永続化は master が変わるときの synced batch 1 回。
+5. **operator 側の直列化（§5）**: Master の変更は台帳の 1 レコード上の状態機械（`active → fencing → active`）で、各遷移が CAS。新しい term は**旧 holder の fence 証拠**を記録した遷移でしか新 holder に渡らない。map の Master 行は**台帳の確定した `active` の写像**に限る。
+6. **peer の応答は権限の根拠にしない**: §3.5 の hint は reduce-only の補助（メモリのみ）で、削っても保証は変わらない。
+7. **有効化はフラグでなくデータの棘（ratchet）**: flared が一度でも term > 0 を永続したら、その partition は以後 term 必須。operator は `count_cap` と同形の**ゲート**で有効化する。実行時のフラグは無い。
+8. **規模**: write 1 件あたりの追加費用は**ゼロ**（既に読んでいる bool 1 個）。term の永続は master が変わるときの synced batch 1 回。master の再起動は台帳の CAS 2 回と map 1 往復の費用が増える（§3.7.5、§8）。
+
 
 ## 1. 今の事実と、既存の単調な値の調査
 
@@ -61,9 +81,10 @@ P6 §4.2.1b の表のとおり。この設計で特に使う事実（基準 `2c1
 
 ## 2. 設計の対象
 
-- 守るもの: **「ある partition の Master として書き込みを受ける copy は、同時にただ 1 つ」**（operator の台帳の上で）。flared 側は、台帳より新しい決定を**自分の知る範囲で**破らないことを保証する。
-- 脅威: (T1) 再起動した旧 master に届く古い map（古い ConfigMap・遅延・index の巻き戻し）、(T2) 古い map が role の割当まで古い（旧 master を Master と言う）、(T3) 誤った Master 割当（operator の古い状態・bug・競合）、(T4) 偽の peer 応答。
-- **範囲外**: 起動したまま network 分断された旧 master（zombie master）。term は再起動・map 更新・peer / handshake の契機でしか効かず、時間による権限の失効（lease）は無い（§7、Q-T8）。operator が term ごと誤る制御面の誤り（§7）。
+- 守るもの: **「ある partition の Master として書き込みを受ける copy は、同時にただ 1 つ」**（§0.2 の G）。
+- 脅威（すべて非悪意。§0.1）: (T1) 再起動した旧 master に届く古い map（古い ConfigMap・遅延・index の巻き戻し）、(T2) 古い map が role の割当まで古い（旧 master を Master と言う）、(T3) operator の古い状態・bug・競合（古い leader）による誤った割当、
+  (T4) **TOCTOU**: ある時点の確認（peer の応答・自分の状態）が有効なあいだに別の遷移（昇格）が起きる、(T5) **zombie master**: 起動したまま分断・停止・遅延した旧 master が、後継の昇格の後に書き込みを続ける、(T6) 遅れて届く古い応答・古い map。
+- **範囲外**: 悪意ある偽造・認証（§0.1）。operator が CAS を通して term ごと誤る制御面の誤り（§7-1）。**時間（lease）に依存した安全性**（時計の停止・一時停止で破れる。P6 の review の履歴。§3.7.4）。
 
 ## 3. flared の規則
 
@@ -72,14 +93,13 @@ P6 §4.2.1b の表のとおり。この設計で特に使う事実（基準 `2c1
 永続（コピーの DB の予約キー。`is_reserved_key` に加える。**stream / snapshot の対象外**。P6 §4.2.1a と同じ扱い）:
 
 ```
-__flare_repl_master_term   v2 <copy_id> <p> <term_floor> <floor_holder|-> <held_term|-> <members> <digest>
+__flare_repl_master_term   v3 <copy_id> <p> <term_floor> <floor_holder|-> <held_term|-> <digest>
 ```
 
 - `term_floor` (F): この copy が **map で**見た p の term の最大（永続）。
-- `floor_holder`（改訂 2）: F を決めた map の **Master 行の node key**。この copy は「term F の保持者はこの node」と**答えられる**（§3.7 の応答。Slave も持つ）。
-- `held_term`: この copy が**Master として適用した最後の term**（無ければ `-`）。同じ term の再起動継続の判定と、**§3.7 の確認が必要な copy の判定（`held_term != -`）**に使う。
+- `floor_holder`（改訂 2）: F を決めた map の **Master 行の node key**。同じ term に別の node が Master として載った map を検知する（R3 の `duplicate_term`。operator の bug の検知で、許可の根拠にはしない）。
+- `held_term`: この copy が**Master として適用した最後の term**（無ければ `-`）。**再起動後に `undecided(needs_new_term)` にする判定（R5）と、operator への報告（stats）**に使う（改訂 4: 同じ term の継続の判定には使わない）。
   **Master でなくなる遷移（R3 の降格、Slave の適用）の batch で `-` に戻す**。したがって「今 Master の記録が残る」のは、Master のまま止まった（kill・crash した）copy だけ。
-- `members`（改訂 2）: 直近に**確認を通した（または F を上げた）map** の partition p の copy 集合（node key と copy_id）。§3.7 の宛先は map の集合との**和集合**にする（誤った map が copy を減らして見せても、確認の対象は減らない）。
 - 書き込みは **role の遷移と同じ synced WriteBatch**（§3.4）。P6 の `__flare_repl_copy_state` が先に入っていれば、**同じ batch**に入れる（項目を copy_state の v2 に統合するかは Q-T7）。
   どちらの場合も「記録が durable になる前に、その遷移の効果を外へ出さない」。
 - 破損・digest 不一致・copy_id 不一致は **`term_unknown`**: Master にも promotion にもならない（Slave として再同期する経路は今のまま、truncate を伴う full dump）。解除は rebuild か人の承認（P6 §4.2.2 と同じ形）。
@@ -103,26 +123,30 @@ map の node 行は末尾に任意の項 `term=<T>`、Master 行は加えて `ac
 - map の version は従来どおり（`> current` のときだけ適用）。**term は version とは別の軸**で、version が正しくても term が戻っていれば拒否する。
 
 **(R2) Master の適用**（自分が partition p の Master 行で、`serving_term[p]` が 0、または別の term と違う）: 次の**すべて**を満たすときだけ適用する。1 つでも欠ければ `undecided` / `refused` のまま。
-- (a) `T > F`、または（`T == F` かつ `held_term == T`、つまり自分がこの term の保持者として記録されている）。`T < F` は R1 で既に除外。
-- (b) `T > term_hint[p]` または `T >= term_hint[p]` で hint の保持者が自分（§3.5）。`term_hint[p] > T` のとき `refused(peer_higher_term)`。
+- (a) **`T > F`（厳密）**。`T <= F` は適用しない（`T < F` は R1 で既に除外。`T == F` は **`refused(no_reclaim)`**。再起動した旧 master・同じ term の再送・ack だけ新しい古い割当のすべてをここで止める）。
+  **継続の経路は無い**: `held_term` が残る copy（Master のまま止まった copy）も、operator が新しい term（> F）を発行して初めて Master になる（§3.7）。
+- (b) `T > term_hint[p]` または `T >= term_hint[p]` で hint の保持者が自分（§3.5。reduce-only の補助。`term_hint[p] > T` のとき `refused(peer_higher_term)`）。
 - (c) **ack が今回の boot_nonce と一致**する（§3.6）。`ack` が無い・不一致は `undecided(no_fresh_ack)`（**拒否ではなく待機**。次の map を待つ。**Master 行の term と ack を同時に満たす map だけ**が通す）。
 - (d) 既存の検査（`promotion_forbidden`、partition binding、P6 の `left_guard` / `left_pending`）をすべて通る。term はこれらの**後ろに足す**もので、緩めない。
-- (e) **peer の確認**（改訂 2）。2 種類:
-  - (e1) `held_term != -`（Master のまま止まっていた copy。旧 master 型の再主張）: **§3.7 の全 copy 確認が成立**すること。**必須（fail closed）**。成立しない間は `undecided(term_unconfirmed)`、矛盾する応答があれば `refused`。
-  - (e2) `held_term == -`（新しい保持者の昇格。通常の failover の後継）: §3.5 の reduce-only の hint 検査。応答が無くても拒否しない（旧 master が死んでいる failover を止めないため。理由と残る穴は §3.7.4、§7-7）。
-- 通ったら **`term_floor = max(F, T)`、`held_term = T` を role の遷移と同じ synced batch で永続**し、durable になってから role を有効にする（その後で `history_on_promotion`）。
+- 通ったら **`term_floor = T`、`floor_holder = 自分`、`held_term = T` を role の遷移と同じ synced batch で永続**し、durable になってから role を有効にする（その後で `history_on_promotion`）。
+
+（改訂 4: 改訂 2・3 の (e1) 全 copy 確認と (e2) peer の hint による昇格判断は削除した。**peer の応答は適用の条件にしない**。理由は §3.7.2。）
 
 **(R3) 既に Master として serve している process が受ける map**:
 - 同じ term・同じ Master（自分）: 何もしない（**継続。term の再 ack は要らない**。ack の検査は role の適用の遷移でだけ行う）。
 - 自分の partition の Master 行の term が `serving_term` より**高く**、別の node が Master: 通常の降格（今の `_shift_node_role` の経路）。F・`floor_holder` を上げ、`held_term` を `-` に戻すのを同じ batch で行う。
+- 自分の partition について **fence 命令**（`repl_term_fence p R`、§3.7.3）を受ける: R > `serving_term` なら、F を R に上げ、**書込関所を閉じ、在飛行の書き込みの完了を待って**から応答する（降格と同じ batch、`held_term = -`）。R <= F の fence は何もせず、現状を応答する（冪等）。
 - term が `serving_term` より**低い**: R1（無視）。
-- term が同じで **Master 行の node が別**: 台帳の不変条件（1 つの term の保持者は 1 つ）違反。`refused(duplicate_term)`、alert。serve を止める（reduce-only）。
+- term が同じで **Master 行の node が別**: 台帳の不変条件（1 つの term の保持者は 1 つ）違反。`refused(duplicate_term)`、alert。serve を止める（reduce-only）。operator の bug の検知であって、通常は起きない。
+- **legacy の初回の採用**（F = 0 で、term を知らないまま serve している Master が、自分を Master とする `T=1` ＋ 今回の boot の ack の行を初めて受ける）: serve を止めずに `serving_term = 1`・F = 1 を永続する（§6.2 の S1。**初回だけの例外**で、保持者が変わらない）。
+
 
 **(R4) Slave / proxy の適用**: R1 の後に今の経路。Slave の適用の batch で `term_floor` を上げる（`T > F` のときだけ書く。map が来るたびには書かない）。
 Slave の role は権限を与えない（truncate を伴う full dump で後継に揃う）ので、**term が無い map でも Slave の適用は今のまま**許す（ただし F > 0 の partition では R1 が先に効く）。
 
-**(R5) 再起動直後**: F > 0 の copy は `authority_state = undecided` で起動し、**map の Master 行が自分を指していても R2(c) の ack を満たすまで role を適用しない**。
+**(R5) 再起動直後**: F > 0 の copy は `authority_state = undecided` で起動する。`held_term != -`（Master のまま止まっていた）の copy は **`undecided(needs_new_term)`** とし、**map の Master 行が自分を指していても `T > F` の新しい term（R2(a)）と今回の ack を満たすまで role を適用しない**。
 最初の map（version 0 の無条件受理）は、**version の軸では今のまま受理するが、term の軸（R1・R2）は適用する**。
+
 
 ### 3.3 書込関所とコスト（zero-cost）
 
@@ -142,138 +166,168 @@ write 1 件あたりの追加は、**既にキャッシュにある bool の読�
 map 受信 → R1/R2 の判定（メモリ）→ [Master] peer 確認 → synced WriteBatch{ term record (+ copy_state) } → durable → role を有効化 → history_on_promotion
 ```
 
-- crash が batch の前: 何も変わっていない（再起動して再判定）。batch の後・role の前: term record が `held_term = T` を持つが role は未適用。再起動後は R2(a) の「(ii) T == F かつ held」で、新しい ack と map があれば適用する。
+- crash が batch の前: 何も変わっていない（再起動して再判定）。batch の後・role の前: term record が `held_term = T` を持つが role は未適用。再起動後は `held_term = T` なので R5 により `undecided(needs_new_term)`。**同じ term T は再適用しない**（R2(a)）。operator が新しい term を発行する（§3.7.3。追加の CAS 1 回の代償は安全側）。
   **記録の後ろに副作用が出ないので安全側**（term は上がるだけで権限は増えない）。
 - P6 の R-FROZEN（undecided / broken / unknown / fenced の間は旧コピーに永続変更をしない）とは、**undecided の間は term も永続しない**（`term_seen_map` はメモリのみ）。
   永続するのは role の遷移の batch だけ。したがって「古い map を見ただけで DB が変わる」ことは無い。**フロアが上がるのは、Slave / Master として実際に遷移したとき**（R2 / R4）。
   これは R1 の検査が「メモリの値と、直前の再起動で永続された F」の大きい方を使うことと両立する。
 
-### 3.5 peer の照会（reduce-only。(e2) の昇格と hint）
+### 3.5 peer の照会（reduce-only の補助 hint。権限の根拠にしない）
 
-> 改訂 2: この節は **`held_term == -` の昇格（(e2)）と、boot 後の補助照会**だけの扱い。`held_term != -` の再主張は §3.7 が決める（この節の「応答なし = 何もしない」は適用しない）。
+> 改訂 4: **この節は保証に含まれない**。peer の応答は誤接続・古い process の可能性があり、「競合なし」という肯定は**問い合わせの後に遷移が起きるので何も証明しない**（§3.7.2）。ここに残すのは**拒否の方向の hint だけ**。実装を省いても §0.2 の G は変わらない。
 
-- 追加する問い合わせ: `repl_term_query <p>`（新しい text コマンド。応答は `TERM <seen_map> <serving_term|0> <role> <boot_nonce_hex>`）。**flared から flared へ、既存の peer 接続（`repl_sync` と同じポート）**で行う。
-- 呼ぶ契機: (i) Master を適用する直前（R2(e)）、(ii) boot 後 Master の application が `undecided` の間に 1 回（定期でなく、次の map を待つ間の補助）。**write 経路では呼ばない**。
-- 宛先: **自分が持つ map の同じ partition の他の copy**（slave / prepare）。**自分の map が古いと宛先も古い**が、reduce-only なので害は小さい（見つからなければ拒否しないだけ）。
-- 判定（すべて**権限を減らす向き**）:
-  - 応答の `serving_term` または `seen_map` が `T` より**高い** → `term_hint[p] = その値`、`refused(peer_higher_term)`。
-  - 応答が「別の node が `T` の保持者」を示す → `refused(duplicate_term)`。
-  - 応答が無い・低い・同じ・不正 → **何もしない**（許可の根拠にしない。応答が無いからといって `ok` にしない。**`ok` にするのは R2 の (a)〜(d) と、`held_term != -` では (e1) の §3.7 の成立**）。
-- `term_hint` は**メモリのみ**で、永続しない。理由: peer protocol に認証が無い（P6 §4.2.1a）ので、偽の巨大な term を永続すると、その copy が**以後の正当な割当をすべて拒否する**永続的な詰まりを作れる。
-  メモリだけなら、攻撃（または peer の bug）の影響は**その boot の間の非 serving**に留まり、再起動で消える。`term_hint[p] > T` の間は、map の term がそれを超えれば（`T' >= hint`）解除する（hint は「さらに新しい割当が来るまで待て」であって、永続の拒否でない）。
-- **map から得た term は永続する**（R2 / R4 の batch）。map は今も権限の源（P6 §4.2.1b の表）で、map を信じる範囲は今と同じ。信頼は増えない。
+- 追加する問い合わせ: `repl_term_query <p>`（新しい text コマンド。応答は `TERM <seen_map> <serving_term|0> <role> <boot_nonce_hex>`）。既存の peer 接続（`repl_sync` と同じポート）。
+- 呼ぶ契機: Master を適用する直前（R2(b)）と、boot 後 `undecided` の間に 1 回。**write 経路では呼ばない**。宛先は自分の map の同じ partition の他の copy。
+- 判定（すべて**権限を減らす向き**）: 応答の `serving_term` または `seen_map` が `T` より高い → `term_hint[p]` に記録して `refused(peer_higher_term)`。**応答が無い・低い・同じ・肯定・不正 → 何もしない**（**許可の根拠にしない**。応答が無いことも、「競合なし」の応答も、`ok` にしない）。
+- `term_hint` は**メモリのみ**。永続しない（古い・誤った相手の高い値で永続的に詰まらないため。悪意の偽造への防御としてではなく、非悪意の誤接続への備えとして）。map の term が hint 以上になれば解除する。
+- **map から得た term は永続する**（R2 / R4 の batch）。map は今も権限の源（P6 §4.2.1b の表）で、信頼は増えない。
 
-### 3.7 同じ term の保持者の一意性の確認（fail closed、改訂 2）
+### 3.7 割当の直列化・再主張の禁止・旧 holder の fence（改訂 4。改訂 2・3 の全 copy 確認を置き換える）
 
-**動機（reviewer P1）**: 旧 M1（F=5、held=5）に、誤った map が `M1 master, T=6` と今回の boot の ack つきで届く。正しい M2 は T=6 で serving 中だが、分断で M2 の peer 応答が無い。
-1 版は R2(e) を best-effort にしていたため M1 が Master になれた。**flared は権威ある発行記録を検証できない**（map・peer 応答・ack のどれも認証されていない。§14）ので、一意性は**「全員に聞いて、全員が矛盾なしと答えた」ことでしか局所的に確認できない**。確認できなければ進まない。
+#### 3.7.1 何を保証し、何を前提にするか
 
-#### 3.7.1 対象
-`held_term != -` の copy が Master を適用するとき（boot 後の再主張・同じ term の継続・より高い T の再割当のすべて）。これは「Master のまま止まっていて、その間に決定が進んだかもしれない copy」で、**自分の記憶だけでは自分の権限が現在も有効かを言えない**唯一のクラス。
+保証は §0.2 の G。前提（どれかが破れると G は主張しない）:
+- **A1**: 台帳（FlareCluster の CR status）の更新は CAS（resourceVersion）で**線形化**される（etcd。`status.handovers` と同じ object、V-T8）。
+- **A2**: 1 つの process は 1 つの `boot_nonce` を持ち、別の process は別の nonce を持つ（128 bit 乱数）。
+- **A3**: flared は term・role の遷移を**永続（fsync）してから**効果を外へ出す（§3.4）。
+- **A4**: fence の応答は、在飛行の書き込みが完了（または中止）してから返る（**quiesce**。窓の fence install と同じ機構を使う想定。V-T12）。
+- **A5**: 同じ pod identity の process は同時に 2 つ存在しない（StatefulSet の at-most-one。**force delete をしない**。破れたら §7-4 の人の誤りの類）。
 
-#### 3.7.2 宛先と判定
-- 宛先集合 `K` = (map の partition p の copy 〔master / slave / prepare。proxy・standby・cross-cluster follower・wal-standby は含めない〕) ∪ (永続の `members`)。自分を除く。
-- 各宛先に `repl_term_query <p> <challenge>` を送る（**challenge は問い合わせごとの 128 bit 乱数**。応答は challenge を echo する。再生された応答は数えない）。応答: `TERM <p> <node_key> <copy_id> <seen_map> <floor_holder|-> <serving_term|0> <role> <challenge>`。**応答は `undecided` / `refused` の process も返す**（永続値と状態の報告だけで、serve の可否に依存しない。全停止後に全 copy が undecided で起動しても互いに答えられる）。
-- 応答の妥当性: node key が宛先と一致、partition が p、challenge が一致、copy_id が `members` の記録と矛盾しない。不正な応答は**応答なしと同じ**（確認に数えない）。
-- **確認が成立する条件（すべて）**:
-  1. **全宛先から妥当な応答が来ている**（coverage）。
-  2. 全応答が **`seen_map <= T` かつ `serving_term <= T`**（より高い term が無い）。
-  3. `seen_map == T` または `serving_term == T` の応答は、**`floor_holder`（serving ならその node 自身）が自分**であること（同じ term の別の保持者が無い）。
-- **成立しない場合**:
-  - 応答が足りない（無応答・遮断・不正）: `undecided(term_unconfirmed)`。**非 serving。許可にも拒否にも固定しない**。応答が揃うまで再問い合わせ（backoff つきの再試行と、次の map の到着ごと）。
-  - 条件 2 または 3 に反する応答がある: `refused(peer_higher_term)` / `refused(duplicate_term)`。alert。ただし拒否は**メモリのみ**（§3.5 の理由と同じ。永続しない）。再起動・次の map・矛盾の解消で再判定される。
-- 確認が成立したら、`members` を今回の `K` と自分に更新して R2 の batch に入れる。確認の結果は (p, T, challenge) に束縛され、**再利用しない**（窓の前に取った確認の扱いは §8）。
+#### 3.7.2 なぜ peer への問い合わせでは閉じないか（廃止の理由）
 
-#### 3.7.3 reviewer の例（T=6、M2 が serving 中、M2 の応答が遮断）
-M1 は F=5、held=5。M1 の `K` = {M2}（members にも M2）。M2 の応答が来ない → coverage 不成立 → `undecided(term_unconfirmed)`。**M1 は serve も write もしない**（書込関所が閉じる）。
-遮断が解けると M2 が `serving_term=6, floor_holder=M2` と答え、M1 の T=6 に対して条件 3 に反する → `refused(duplicate_term)`。M1 は正しい map（M1 は Slave、T=6）が来れば Slave として再同期する。
-map が M2 を `down` と書いて `K` から落としても、永続の `members` に M2 が残るので、**map だけでは宛先を減らせない**。
+改訂 2・3 の確認（再起動した旧 master が全 copy に「競合なし」と聞く）には**確認と serve の間の時間差**がある。
+1. M1（held=T）が再起動し、全 copy が「競合なし」と答える。
+2. その直後に operator が M2（`held_term = -`）へ T+1 を出し、M2 は (e2) の hint だけで適用して serve する。
+3. M1 は先の肯定応答を根拠に T の下で serve する。M2 の降格 map が M1 に届くまで**二重 master**。
+応答の challenge は応答の**鮮度**を示すが、**問い合わせの後に遷移が起きないこと**は示さない。局所の問い合わせは、**別の遷移と排他にならない限り**一意性の証明にならない。
+→ **排他にできる点は台帳の CAS だけ**（A1）。昇格（新しい holder の割当）と再主張（旧 holder の再割当）を**同じ 1 レコードの遷移**にすれば、2 つは同時に成立しない。flared は問い合わせでなく、**発行された term と ack だけ**を信じる。
 
-#### 3.7.4 (e2) を fail closed にしない理由と、残る穴
-新しい保持者の昇格（`held_term == -`）は、**旧 master が死んだ状態での failover そのもの**である。旧 master の応答を必須にすると、2 replica 構成（PRODUCTION-PLAN の想定）では**未計画 failover が全部人の承認になり**、P7 の前提（failover は止めない）を壊す。
-局所の根拠で一意性を補う: 後継の候補は slave として旧 master の term を map で見ており、`floor_holder` を持つ。**同じ term が別の node に出た map は、その F・`floor_holder` と矛盾して R1 / R2 が拒否する**（peer なしで効く）。
-**穴**: 候補が新しい term を一度も見ていない（置いていかれた slave）状態で、誤った map が**既に使われた term と同じ T**を別の node に割り当てる場合。**2 つの障害（operator の誤りと、候補の取り残し）の同時発生**に限る。これは §7-7 に限界として明記し、operator の観測値の照合（§5.2）と §3.5 の hint が受け持つ。
+#### 3.7.3 割当の列（Master の変更はすべてこの列を通る）
 
-#### 3.7.5 トレードオフ（可用性）
-| 状況 | 今 | 改訂 2 |
+台帳の partition p のレコード（詳細は §5.1）に対する遷移は **`active(T, H, nonce_H)` → `fencing(T → R=T+1, from=H, to=H')` → `active(R, H', nonce_H')`** の 3 つだけで、各矢印が CAS 1 回。
+
+1. **CAS#1（予約）**: `active(T,H)` を `fencing(R, from=H@nonce_H, to=H')` に更新する。この後、p について別の遷移は始められない（resourceVersion が変わる）。
+   **この時点で R を誰かに配ってはいない**（map に R の Master 行は出ない）。`to` の変更（retarget）は `fencing` の間だけ、CAS で可能（R を持つ者がまだ居ないので、holder の一意性は保たれる）。
+2. **fence 証拠**（旧 holder `H` が `nonce_H` の incarnation として、**R の下で・T の下で書けないこと**）。次のいずれか（§3.8 の表）:
+   - **E1（旧 holder の fence 報告）**: operator が `H` に `repl_term_fence p R` を送り、H が **F=R を永続・書込関所を閉じ・quiesce してから** `FENCED p R <nonce>` と応答する（R3）。**H が到達でき、応答したことが証拠**。以後 H は R 未満の term で serve できない（F は単調）。
+   - **E2（旧 incarnation の終了の観測）**: (a) H の pod の stats の `boot_nonce` が `nonce_H` と異なる（旧 process は終了して、新しい process は R2(a)/R5 により T の下で serve できない）、または (b) kubelet が `nonce_H` の container の終了を報告している（pod UID・restartCount で特定）。A5 を前提に「その incarnation は書けない」。
+   - **E3（人の判断）**: 管理者が `flarectl term fence-attest <p> <T> --holder <node> --reason …` で「その incarnation は停止している（電源断・ボリューム切り離し・node 除去を確認した）」と宣言する（§3.8）。
+   - **`H` が居ない**（初回の割当）: 台帳に前の holder が無く、観測できる全 copy の stats が serving でない。
+3. **CAS#2（確定）**: `fencing` を `active(R, H', nonce_H')` に更新する。レコードに**証拠の種類と内容**を書く。`nonce_H'` は CAS の直前に stats から読んだ H' の `boot_nonce`。**`fence.gen` が自分の世代であること**も条件（古い leader は 409）。
+   **Master 行は CAS#2 が成功した後にだけ** map に載せ、載せるのは**確定した `active` レコードの写像**だけ（`term=R`・`ack=nonce_H'`）。operator の in-memory の意図から Master 行を作らない（§5.2）。
+4. flared（H'）は R2 で `R > F` と ack を確認して適用する。
+
+**再起動した旧 master を再び master にする**（`H' == H`、`nonce_H` と現在の nonce が異なる）のも**同じ列**: E2(a) が自動で満たされ、新しい term R=T+1 が CAS で発行され、新しい ack で適用される。**旧 term T の再主張は flared が受けない**（R2(a)）。
+**M1 と M2 のどちらが次の term を得るかも CAS の勝敗で決まる**。同じ `active(T)` から CAS#1 は 1 つしか成功しないので、**「M1 の再主張」と「M2 の昇格」は同時に成立できない**。
+
+#### 3.7.4 残る窓の検討（zombie と TOCTOU）
+
+| 場合 | M1 | M2 が serve できる時点 | 二重 serve の窓 |
+|---|---|---|---|
+| (1) M1 の再起動（reviewer の例） | 再起動。F=T、held=T。旧 term の再主張は不可 | CAS#1・E2(a)・CAS#2 の後（T+1）。M1 が次に serve するには、さらに新しい term が要り、そのとき M2 の fence 証拠が要る | **無い**。M1 は T の下で serve しない。M2 の T+1 と M1 への割当は同じレコードで排他 |
+| (2) M1 が serve 中・到達できる（計画的 handover・通常の降格） | serve 中 | E1（M1 の fence 報告）の後 | **無い**（M1 は報告の前に関所を閉じ、quiesce 済み） |
+| (3) M1 が serve 中・operator から**到達できない**（分断・停止・node 障害・pod の応答なし） | 不明 | **E1 も E2 も得られない → 新しい master を作らない**。分断が解ける（E1）か、M1 の終了を観測する（E2）か、人が E3 を出すまで待つ | 無い（待つから）。**代償: partition が書込不可になりうる**（§3.7.5）。M1 に到達できる client は書き続けられる |
+| (4) M1 が**一時停止**（SIGSTOP・VM 停止・GC）して再開 | 停止中は (3) と同じ。再開後は E1 が通る、または再開前に E2/E3 | (3) と同じ | 停止中に E3 を誤って出した場合を除いて無い。**再開後 M1 は自分の `serving_term = T` のまま書ける**ので、**E3 が誤っているときだけ**二重（§7-2） |
+| (5) 遅れて届く古い map / 古い peer の肯定応答 | R1（T < F）・R2(a)（T <= F）で拒否。peer の応答は権限の根拠にしない | — | **無い**（reviewer の E2E-2） |
+| (6) 古い operator leader の遅れた操作 | — | CAS が resourceVersion・`fence.gen` で 409（`status.handovers` と同じ） | **無い**。ただし古い leader が既に CAS#2 に成功していれば、それが台帳の事実（他の leader は `active` を見る） |
+| (7) M1 と M2 の map がどちらも遅れる | M1: 古い map のまま serve、または fence 待ち | **M2 は CAS#2・E の後の map を受けるまで serve しない**。M1 の fence も、operator が E を得るまで確定しない | **無い**（reviewer の E2E-3。M2 の map が遅れれば M2 は serve しない。M1 の map が遅れても CAS#2 の前に E1 が必要） |
+
+- **時間（lease）を安全の根拠にしない**: 「最後の接触から L 経てば旧 holder は止まっている」という推論は、旧 holder の時計の停止・一時停止・VM の停止で破れる（P6 の review の履歴）。**operator は経過時間を証拠として使わない**。
+  reduce-only の自己 step-down（operator に接触できない間は serve しない）を足す案は、**可用性を下げるだけで、新 holder の promotion の根拠にはならない**ので、P7 の範囲に含めない（Q-T8）。
+- **fence の quiesce（A4）**: E1 の応答が返った後に、H が R 未満の term で受けた書き込みを**クライアントに ack することは無い**。応答の前に完了した書き込みは H の履歴に入り（新 holder への複製が追いつかない分は今の async replication と同じ扱い）、**応答の後の書き込みは拒否される**。
+- **CAS#2 の後に H' が再起動**: ack が不一致で serve しない（`no_fresh_ack`）。operator は nonce の変化を検出して、同じ列（H' を from として E2(a)）で R+1 を発行する。
+
+#### 3.7.5 可用性の代償
+
+| 状況 | 今 | 改訂 4 |
 |---|---|---|
-| 通常の未計画 failover（後継は slave） | 後継が昇格 | **同じ**（(e2)。peer 応答が無くても昇格） |
-| master の pod の単独再起動（slave 健在） | 再起動して Master | 再起動後、slave の応答を確認して Master（確認の往復分だけ遅れる。V-T5） |
-| master の再起動 + slave が**一時的に**不通（rolling、分断） | Master になる | **待つ**（`term_unconfirmed`）。応答が戻れば自動で進む。これが「分断中の二重 master」を止める代償 |
-| master の再起動 + slave が**永久に失われた**（2 replica の二重障害） | Master になる | **人の承認が必要**（§3.8）。自動では進まない |
-| 全 pod 同時再起動 | 全員 Master 判定 | 全 copy が互いに答えるので**自動で再開**（§4 末尾） |
+| master の pod の再起動（slave 健在・operator 健在） | 再起動して Master | **CAS 2 回と map 1 往復の分だけ遅れる**（nonce 検出・fence 証拠 E2(a)・新しい term）。V-T5 で測る |
+| master の再起動 + **operator が不通** | K8s 版の flared は index に `node add` できず**今も起動しない**（`flared.cc:344-361`） | 同じ。起動後に map が来なくても Master にならない |
+| master の再起動 + slave が不通・永久に失われた | Master になる | **関係なく進む**（peer の確認は要らない）。改訂 2・3 より可用性が高い |
+| 未計画 failover（master の process が落ちた・pod が再起動中） | 自動で slave を昇格 | E2(a)/(b) が得られれば**自動**（kubelet が報告する通常の crash は同じ）。operator の応答時間に依存 |
+| 未計画 failover（**master が到達不能**: node 障害・分断・応答なし） | 自動で slave を昇格（二重 master の危険） | **自動では昇格しない**。分断が解けるか、人が E3 を出すまで partition は**書込不可**。**これが P7 の主な可用性の代償**（K8s の StatefulSet が応答しない node の pod を自動で置換しないのと同じ方針） |
+| 計画的 handover | 窓で交代 | E1 が窓の fence install に相当。CAS#2 が窓の予算（100 ms）に+1 回の CAS（V-T6。超えるなら窓を中止し、後継は後で割当を受ける） |
+| 全 pod 同時再起動 | 全員 Master 判定 | operator が各 partition の nonce 変化を見て（E2(a)）新しい term を発行（Master の選び方は今のまま）。**peer の応答を待たない** |
 
-### 3.8 確認できないときの再開: 全停止・永久な欠落（人の承認）
+代替案を採らなかった理由: (i) 一定時間で自動昇格（lease）は時計の停止で破れる。(ii) 全 copy の確認は §3.7.2 の TOCTOU。(iii) 署名は範囲外（付録 B、ユーザー決定）。**到達できない旧 master の自動昇格を許す選択は、安全性（G）を下げるので、ユーザーが選ぶなら Q-T15 で明示的に受け入れる**。
 
-確認ができない状態（`undecided(term_unconfirmed)`）から進む経路は 2 つだけ。**map・ack・peer の応答は進める根拠にならない**。
-1. **宛先が戻る**: 不通が解ける・止まっていた copy が起動すると、§3.7 が自動で再判定する（承認不要）。全停止後も、全 copy が起動して互いに答えれば、operator が**同じ term で ack を更新した map** を出すだけで再開する。
-   Master の選び方は今のまま（operator の promotion evidence、`lastMasterHistory`）。P7 は選び方を変えない。
-2. **宛先が永久に戻らない**（ディスク喪失・node 廃止）: **cluster の管理者（人）が承認する**。承認の内容は「`p` の term `T` を copy `X` が主張する。除外する copy は `Y…`（失われたことを確認済み。pod と PVC の削除、または対象 copy を discard 済み）」。
-   - 手段: 管理者が `flarectl term attest <p> <T> <node> --exclude <node>… --reason …`（実体は operator の CR の注釈 `flare.io/term-attest`。operator が対象 flared へ `repl_term_attest` を送る）。**map には載せない**（誤った・古い map が承認を運べない）。
-   - flared は、その copy が `undecided(term_unconfirmed)` で、attest の (p, T, node) が**今の判定と一致**するときだけ受理する。**一回限り**で、R2 の batch に `attested(exclude=…)` を監査用に書く。次の再主張には使えない。
-   - **誰が承認するか**: P6 の rebuild / discard と同じ重さ（管理者。operator の自動判断ではない）。理由: 除外は「その copy は二度と Master を主張しない」という**外部の事実**の宣言で、flared にも operator にも検証できない。
-   - 偽の attest を送れる者は、map を偽造できる者と同じ信頼（peer protocol に認証が無い、P6 §4.2.1a）。ただし **map だけの誤り・遅延・再生では attest は発生しない**（reviewer の E2E の対象）。
-   - 承認後に除外した copy が生きていた場合（承認の誤り）: 二重 master の可能性がある。これは**人の承認の誤り**として §7-8 に限界を明記する。attest は audit（`attested` の記録・operator の event）に残る。
+### 3.8 人の判断: fence attest（E3）と、判断が要る状況の一覧
+
+進めない状態（旧 master が到達できず、E1・E2 が得られない）からの経路は、**分断の解消・旧 incarnation の終了の観測**（自動）か、**人の判断**（E3）だけ。**map・ack・peer の応答は進める根拠にならない**。
+
+- **E3 の内容**: 「partition p の term T の incarnation（node N、`nonce_H`）は**停止している**。確認の根拠（電源断・VM 削除・ボリュームの切り離し・node の除去）」。
+- **手段**: `flarectl term fence-attest <p> <T> --holder <node> --reason …`（実体は operator の CR の注釈 `flare.io/term-fence-attest`）。**operator だけが読み、台帳の CAS#2 に証拠として記録する**（flared には送らない。map には載せない。以前の flared 側の `term_attest` は不要になったので削除した）。
+- **対象の一致**: attest の (p, T, holder, `nonce_H`) が台帳の `fencing.from` と**一致するときだけ**受理する。一回限りで、台帳に記録が残る（audit）。次の term の fence には使えない。
+- **誰が**: P6 の rebuild / discard と同じ重さ（管理者 1 人、audit つき。Q-T13）。「その process が二度と書かない」は外部の事実で、flared にも operator にも検証できないため。
+- **誤った attest の結果**: 旧 master が実は生きていれば、**二重 master の窓**ができる（§7-2）。窓の終わりは、旧 master が次の map（T+1 の Master 行）を適用して降格する、または operator の E1 の再試行（fence 命令）が届くとき。operator は attest 後も E1 を**試行し続ける**（届けば窓を閉じる。届かなくても進める）。
+- **判断が要る状況の一覧**（operator が alert と condition で出す。「判断待ち」だけ書かない）: p の `fencing` が一定の観測回数を超えて続いているとき、原因（旧 holder 到達不能・kubelet が終了を報告しない）と、取りうる行動（分断の解消を待つ・node を確認して E3 を出す・対象 copy を discard して再作成）を示す。
 
 ### 3.6 新鮮さ: boot nonce と ack
 
 - flared は起動ごとに 128 bit の `boot_nonce` を作り、**stats（`STAT boot_nonce`）と登録の要求（`node add` の末尾の任意項）**で公開する。operator は**既に定期的に pod の stats を読んでいる**（`Main.lean:1165`）ので、同じ読み取りで取る。
 - operator が Master 行を発行するとき、**その node の直近に読んだ `boot_nonce` を `ack=<hex>` として行に載せる**。flared は自分の `boot_nonce` と一致する `ack` だけを「今回の boot の後に operator が決めた」と見なす。
-- nonce が言うのは**「過去の map の再生ではない」ことだけ**（署名ではない。偽造はできるが、偽造できるのは今回の boot の nonce を知る者、つまり flared に接続できる者＝今の map の投稿者と同じ信頼）。
+- nonce が言うのは**「過去の map の再生ではない」ことだけ**（署名ではない。**認証・偽造への防御は範囲外**、§0.1）。
   **「index の状態が最新である」ことは言わない**（それは台帳の CAS と §7 の照合が担う）。
 - **index / API の不通**: 今と同じく、K8s 版の flared は登録の応答を適用するまで listen しない（`startup_node` が index に `node add` できなければ起動を失敗、`flared.cc:344-361`）。
   起動後に operator の map が来ない間も、`undecided` のまま **Master にならない**（non-serving、書込関所が閉じる）。**API 不通でも書き込めるようになる経路は無い**。
-  既に Master として serve している process は、不通の間も今のまま serve を続ける（zombie の問題は範囲外、§2、Q-T8）。
+  既に Master として serve している process は、不通の間も今のまま serve を続ける（その間に新しい master を作らないことで二重 master を防ぐ。§3.7.4 の (3)）。
 
 ## 4. 起動と再起動後の振る舞い（シナリオ）
 
 旧 master M1（term 5、F=5、held=5）が kill され、operator が M2 を term 6 で Master にした後、M1 が再起動する。
 
-| 場合 | M1 に届くもの | 今 | P7 |
+| 場合 | M1 に届くもの | 今 | P7（改訂 4） |
 |---|---|---|---|
 | (a) API / index 不通 | なし | 起動しない（listen しない）。**今も安全** | 同じ。起動後に map が来ない場合も `undecided` で Master にならない |
-| (b) 古い map（M1 が master、term 5） | 古い ConfigMap / 遅延 map: `M1 master, term=5`（ack は旧 boot のもの or 無し） | **書き込み可能になる** | R2(c): ack が今回の boot_nonce と一致しない → `undecided(no_fresh_ack)`。Master にならない。ack を偽造して通れても M1 は `held_term=5` なので R2(e1)/§3.7: M2 が `serving_term=6` と答えれば `refused(peer_higher_term)`、**M2 の応答が無ければ `undecided(term_unconfirmed)`（改訂 2: 応答なしでも Master にならない）** |
+| (b) 古い map（M1 が master、term 5） | 古い ConfigMap / 遅延 map: `M1 master, term=5`（ack は旧 boot のもの or 無し） | **書き込み可能になる** | ack 不一致 → `undecided(no_fresh_ack)`。ack が今回の boot の正しい値でも **`T=5 == F` なので `refused(no_reclaim)`**（継続の経路が無い）。M2 の応答や peer を見ない |
 | (b') 古い map（term 無し、旧形式） | term の無い map | 同上 | F=5 > 0 なので R1（term 欠落 = 0 < 5）で無視 |
-| (c) 誤った Master 割当（term を伴う） | operator の古い・誤った判断で `M1 master, term=5/6` | **書き込み可能になる** | `term=5`: (b) と同じ。`term=6`（M2 の保持者と同じ term）: 台帳の不変条件違反。M1 側は §3.7 で M2 の `serving_term=6`・別の node を見て `refused(duplicate_term)`。**M2 の応答が遮断されていれば `undecided(term_unconfirmed)` で非 serving（M1 は Master にも書き込みにもならない）**。**`term=7`（operator が正規の CAS で発行した）は止められない**（§7 の限界。これは operator の promotion evidence・P6 の `left_guard` / binding が受け持つ） |
+| (c) 誤った Master 割当（term を伴う） | `M1 master, term=5/6`（operator の古い・誤った判断、古い leader） | **書き込み可能になる** | `term=5`: (b) と同じ。`term=6`（M2 の保持者と同じ term）: M1 は F=5 < 6 なので R2(a) を満たすが、**台帳に 6 は M2 の `active` として確定している**ので、map の Master 行（確定した `active` の写像）として M1 に 6 が載ることは**正しい operator では起きない**（起きれば §7-1 の operator の誤り。M2 が serve 中なら M1 の `duplicate_term` 検知は alert のみ）。`term=7`（正規の CAS）は §7-1 |
 | (d) 正しい map（M1 は proxy / slave、term 6） | 正しい map | slave として再同期 | 同じ。R4 で F=6 に上げる batch を書く |
+| (e) **operator が M1 を再び master にする** | operator が CAS#1 で `fencing(7, from=M2@nonce, to=M1)`。M2 が serve 中なら **M2 の fence 証拠（E1）が先** | — | M2 が fence されるまで M1 は serve しない。M2 が応答しなければ（zombie）待つ（§3.7.4 の (3)） |
 
 どの場合も M1 は**新しい epoch の Slave としてだけ**再合流する。M1 が Master を適用していないので `advance_source_epoch("promotion")` も呼ばれない（誤った source epoch が発行されない、という今の被害が止まる）。
 
-**全 pod が同時に再起動する場合（rolling でなく全停止）**: すべての copy が `undecided` で起動する。operator は各 pod の stats から `boot_nonce` を読み、**台帳が「Master は M1、term 5」と言い続けていれば（Master の交代が無い）、M1 の新しい `boot_nonce` を ack として載せた map を再発行する**（term は増やさない、R2(a)(ii)）。
-改訂 2: M1 は `held_term=5` なので §3.7 の全 copy 確認が要る。**全 copy が起動して互いに（`undecided` のまま）答えれば**確認が成立し、自動で再開する。**起動の遅い copy があれば、その copy が答えるまで待つ**（今より遅れうる。V-T5）。
-**永久に戻らない copy がある場合は自動では再開しない**（人の承認、§3.8）。1 版の「待たされない」は取り下げた。
+**M1 が master のまま再起動する場合（M2 が居ない）**: operator は台帳が `active(5, M1, nonce_old)`、M1 の現在の nonce が異なる、と見て E2(a) を得て、`fencing(6, from=M1, to=M1)` → `active(6, M1, nonce_new)` を CAS で進め、新しい ack つきの map（term=6）を出す。M1 は `T=6 > F=5` で適用する。**同じ term での継続は無い**ので、再起動のたびに term は 1 増える（欠番は害が無い）。
+**全 pod が同時に再起動する場合**: すべての partition で上の列が走る。Master の選び方は今のまま（operator の promotion evidence）。**peer の応答は要らない**ので、起動が遅い copy を待たない（改訂 3 までの「全員が答えるまで待つ」は無くなった）。
 
 ## 5. operator の発行規則
 
 ### 5.1 台帳
 
-`status.masterTerms`（FlareCluster の CR status。窓の台帳 `status.handovers` と同じオブジェクト、`fence.gen` と同じ CAS）:
+`status.masterTerms`（FlareCluster の CR status。窓の台帳 `status.handovers` と同じオブジェクト、`fence.gen` と同じ CAS。V-T8）。partition ごとに**状態を持つ 1 レコード**:
 
 ```
 masterTerms:
   - partition: 3
-    term: 6
-    master: <node key>
-    grantedUnderGen: <fence.gen / leaseTransitions>   # 発行した leader の世代（監査用 + CAS の前提）
+    phase: active | fencing
+    term: 6                       # active: 発行済み。fencing: 予約した term R（まだ誰にも配っていない）
+    holder: <node key>            # active の holder。fencing では to（予約先）
+    holderNonce: <hex>            # active: 割当時に stats から読んだ holder の boot_nonce（= ack）
+    from: {holder: <node key>, term: 5, nonce: <hex>}     # fencing のとき: fence の対象（旧 holder の incarnation）
+    evidence: {kind: E1|E2a|E2b|E3|none, detail: ..., at: <time>}   # active に確定したときの証拠（監査用）
+    grantedUnderGen: <fence.gen / leaseTransitions>
     since: <time>
 ```
 
-### 5.2 発行の規則（単調性）
+### 5.2 発行の規則（単調性・直列化）
 
-- **新しい term を出す契機**: その partition の **Master の node key が台帳上で変わる**とき（failover、計画的 handover の V2、初回割当、Master を一度外してから同じ node に再度与えるとき）。
-  **Master が変わらない間は同じ term を使い続ける**（map の tick ごとの再送、同じ node の pod 再起動での ack の更新では増やさない。ack だけが再発行される）。
-- `new_term = max(台帳の term[p], 観測した master_term_seen[p]) + 1`。**観測値**: operator が既に取る stats に `STAT master_term_seen_<p>`（`F`）を足し、到達できた copy すべての最大を取る。
-  台帳より観測の方が大きければ **台帳が巻き戻っている**ので発行せず halt（§7）。
-- **CAS**: `status.masterTerms[p]` の更新は、**promotion の intent と同じ CR の CAS**（resourceVersion）で、読んだ値の `fence.gen == 自分の世代` を条件にする。
-  **term が台帳に書けた後で**map を発行する（term が map に載るのは、台帳に載った後だけ。台帳に書いて map を出さなかった term は欠番になるだけで害は無い。単調で、密でなくてよい）。
-- **leader の交代をまたいだ単調性**: 新しい leader は台帳（CR）を読んで続ける。台帳は leader ごとでなく CR に 1 つなので、leader の交代で term は戻らない。古い leader が台帳に書く書き込みは CAS（resourceVersion と `fence.gen`）で 409 になる（窓の設計 S-F と同じ機構）。
+- **新しい term を出す契機**: その partition の **Master の node key が変わる**とき、**または Master の incarnation（`boot_nonce`）が変わった**とき（再起動）。いずれも §3.7.3 の列（CAS#1 → 証拠 → CAS#2）を通る。**例外は無い**（初回の割当は `from` 無し。legacy の初回採用は §6.2）。
+  **Master が変わらず nonce も変わらない間は同じ term を使い続ける**（map の tick ごとの再送は同じ `active` の写像を出し直すだけ）。
+- `R = max(台帳の term[p], 観測した master_term_seen[p]) + 1`。**観測値**: operator が既に取る stats に `STAT master_term_seen_<p>`（`F`）を足し、到達できた copy すべての最大を取る。台帳より観測の方が大きければ **台帳が巻き戻っている**ので発行せず halt（§7-3）。
+- **CAS#1**: `phase == active` かつ読んだ resourceVersion・`fence.gen == 自分の世代` を条件に `fencing(R, from, to)` に更新する。`phase == fencing` の間は、`to` の変更（retarget）か CAS#2 だけが許される。**CAS#1 に負けた leader は台帳を読み直して、勝った側の決定に従う**（自分の意図を押し通さない）。
+- **証拠**（§3.7.3）: E1 は `repl_term_fence` を送って応答を待つ（冪等で、再試行する）。E2 は stats / kubelet の状態を読む。E3 は注釈。**証拠を得る前に Master 行を出さない**。
+- **CAS#2**: `phase == fencing` かつ resourceVersion・`fence.gen`、**直前に読んだ `to` の `boot_nonce`** を条件に `active(R, to, nonce)` に更新し、証拠をレコードに書く。**これが成功してから**map を出す。
+- **Master 行は台帳の `active` レコードの写像だけ**（`term=term`、`ack=holderNonce`）。`fencing` の間の map は、その partition の Master 行を**出さない**か、直前の `active` の行をそのまま出す（`from` が serve を続けている間。`from` の role を変えない）。in-memory の意図・古い leader のキャッシュから Master 行を作らない。
+  これにより、どの map も**確定した台帳の過去の状態**の写像になり、古い map は**必ず小さい term か小さい `phase` の過去**でしかない（R1・R2(a) で止まる）。
+- **leader の交代をまたぐ**: 台帳は CR に 1 つで、新しい leader は `phase` を読んで続ける（`fencing` なら証拠の取り直し。E1・E2 は冪等）。古い leader の CAS は 409。
+- **台帳に書けなかった term**（CAS#1 の後に中止した予約）は欠番になるだけで、単調で密でなくてよい。予約したまま長く続くときは §3.8 の alert。
 
 ### 5.3 既存の世代との関係
 
 | 世代 | 役割 | term との関係 |
 |---|---|---|
 | Lease `leaseTransitions` = 台帳の `fence.gen`（leaderGen） | **誰が発行する権限を持つか**（operator の leader） | term の発行の**前提**（CAS の条件）。term の値は gen から導かない。gen が上がっても term は上がらない |
-| 窓の `fence_install` の gen（flared が永続する窓の世代） | 窓の操作の stale leader 拒否 | 別軸。計画的 handover では、後継の term（T+1）は**窓の前の intent の CAS で台帳に確保**し、窓の中の ConfigMap 書き込みは**その term を載せるだけ**（窓の中で新しい発行はしない。窓は 100 ms の予算） |
+| 窓の `fence_install` の gen（flared が永続する窓の世代） | 窓の操作の stale leader 拒否 | 別軸。計画的 handover では、CAS#1（term T+1 の予約）は**窓の前**に済ませ、窓の中の旧 master の fence install が **E1**、続いて **CAS#2** と map の発行（§3.7.3、§8。CAS#2 の 1 回が窓に増える） |
 | history `gen` | 履歴の受理（事後） | 影響なし。term の発行は promotion の**前**、history `gen` の更新は**後**。operator の promotion evidence（`lastMasterHistory`、`PromotionEvidence.lean`）は term の発行の**前提条件**として残る（term があれば昇格してよいのではない） |
 | `node_map_version` | map の新しさ | 別軸。両方を検査する（R1 は term、既存は version） |
 
@@ -295,7 +349,7 @@ ack の再発行は term を増やさない（§5.2）。nonce が変わった�
 | 段 | 内容 | term の挙動 |
 |---|---|---|
 | S0 | **flared の term-aware 版**（inert）。map の `term=` / `ack=` を読み、`STAT term_cap 1`・`boot_nonce`・`master_term_seen_<p>` を出し、peer 問い合わせに答える。F を永続する経路は持つが、**term を出す者が無い**ので F は 0 のまま | 今と同一 |
-| S1 | **operator の台帳とゲート**。`status.masterTermGate`。ゲートが開くのは、(i) 全 pod の stats が `term_cap >= 1`、(ii) StatefulSet の template の image、(iii) rollback 対象の image、(iv) backup / restore / migration の image が `term_cap >= 1`（`count_cap` の reader 表と同じ。image annotation `flare.io/term-cap`）、(v) `unknown` が空。**ゲートを開いたあと**に初回の term（観測最大 + 1。通常 1）を台帳に書き、map に載せる | **ここで初めて ratchet が回る**（F が 1 以上になった partition から強制） |
+| S1 | **operator の台帳とゲート**。`status.masterTermGate`。ゲートが開くのは、(i) 全 pod の stats が `term_cap >= 1`、(ii) StatefulSet の template の image、(iii) rollback 対象の image、(iv) backup / restore / migration の image が `term_cap >= 1`（`count_cap` の reader 表と同じ。image annotation `flare.io/term-cap`）、(v) `unknown` が空。**ゲートを開いたあと**に初回の term（観測最大 + 1。通常 1）を台帳に書き、map に載せる。**初回は serve 中の現 master への採用**（R3 の legacy の初回採用。保持者が変わらないので fence 証拠は不要。ただし観測できる全 copy の stats で serving が 1 つだけであることを条件にする）| **ここで初めて ratchet が回る**（F が 1 以上になった partition から強制） |
 | S2 | 有効化の追跡: operator が全 copy の `master_term_seen_<p>` が台帳の term と一致することを一覧で確認（P6 の V15 と同形）。揃わなければ「保護されていない partition」として alert | 強制の範囲の可視化 |
 
 - **ゲートが開いた後の制約**: operator は、term 非対応の image を持つ spec の変更（template の image、rollback image、新しい standby）を**拒否**する（reconcile の拒否 + condition。`count_cap` の 5.7.3.2 と同じ）。
@@ -310,21 +364,16 @@ flarei（index を operator でなく flarei が担う構成）は term を出�
 
 ## 7. 限界（正直に）
 
-1. **operator が term ごと誤る場合**（bug・誤った promotion evidence・人の誤操作）は止められない。operator が正規の CAS で `M1 master, term=7` を発行し、M1 の ack も正しければ、M1 は適用する。
-   この場合の防御は term でなく、operator の promotion evidence（`PromotionEvidence.lean`）・flared の `promotion_forbidden`・binding・P6 の `left_guard`。**P7 は「古い・巻き戻った・重複した決定」を止める**もので、「新しい・誤った決定」は止めない。
-2. **台帳（CR）の巻き戻し**（etcd の restore、CR の再作成）: operator は発行前に copy の `master_term_seen_<p>` を観測して、台帳より大きければ **halt**（人の判断）にする（§5.2）。
-   ただし観測できる copy が**すべて**台帳と同じく古い（巻き戻りが全 copy に及ぶ）場合は検知できない。copy 側の F が守るのは、**少なくとも 1 つの copy が新しい term を見ている**場合だけ。
-3. **zombie master**（起動したまま分断された旧 master）: term は map・peer 応答・handshake の契機でしか効かない。時間による失効（lease）は無い。
-   ただし分断が解けて slave（後継）が handshake で新しい term を言えば、旧 master は止まる（§3.3）。分断が続く間の書き込みは今と同じく失われうる。**lease を足す設計は別**（Q-T8）。
-4. **偽の peer 応答**: reduce-only なので、偽の高い term は **その boot の間の非 serving**（DoS）に留まる。偽の「問題なし」は何も許可しない（許可は R2 の (a)〜(d) だけ）。
-5. **map の偽造**（flared に接続できる者）: map は今も署名が無い。ack は boot_nonce を知る者になら偽造できる。**P7 は map の認証を足さない**（足すなら別設計。署名つきの map が必要）。偽造された巨大な term を map 経由で F に永続されると、その copy は以後の正当な割当を拒否する。
-   この「永続の詰まり」は `term reset`（人の承認）で解く。peer 応答でなく **map 由来だけを永続する**のは、map が今も権限の源であり信頼を増やさないため（§3.5）。
-6. **発見できない前提（再主張の側は §3.7 で閉じた）**: F は「その copy が一度は新しい term を見た」ときだけ効く。M1 が term 6 を一度も見ていない（M2 に昇格した事実を知らない）状態で、ack つきの**正規の**再割当が来た場合、M1 は peer 確認（best-effort）以外に拒否の根拠が無い。
-   だから §5.2 の観測値の照合（operator が M2 の `master_term_seen=6` を見て、M1 に term 5 の継続を出さない）が主線で、flared の F は第二の線。
-   **改訂 2**: `held_term != -` の copy については、この「発見できない」を §3.7 が**全 copy 確認で閉じる**（確認できなければ進まない）。peer 確認だけが根拠になる状態は、もう許可に使わない。
-7. **後継の昇格（(e2)）の穴**（§3.7.4）: 取り残された slave に、既に使われた term と同じ T を別の node へ出す誤った map が届く、という 2 つの障害の同時発生。局所の F・`floor_holder` と operator の観測値の照合が受け持つ。**旧 master が死んでいる failover を止めない**ことを優先した結果。
-8. **人の承認の誤り**（§3.8）: 除外した copy が実は生きていた場合の二重 master は止められない。承認は audit に残る。
-9. **fail closed の代償**: 全 copy が応答するまで再開しない。永久に失われた copy があれば人の承認が要る（§3.7.5）。偽の応答は「応答あり」として coverage を満たせるが、**偽造できる者は今の map を偽造できる者と同じ信頼**で、**偽の応答が許可の根拠を増やす**ことは無い（矛盾を示す応答は拒否にしか働かず、coverage は他の条件を満たさないと通らない）。ただし**全員分の偽の「矛盾なし」応答**を作れる者は確認を通せる（認証のない peer protocol の限界。§14 の署名で閉じる）。
+1. **operator が CAS を通して誤る場合**（bug・誤った promotion evidence・人の誤操作）は止められない。operator が正規の列で `M1 master, term=7` を発行し、M1 の ack も正しければ、M1 は適用する（そのとき旧 holder の fence 証拠は operator が確認する責任を持つ。証拠なしに CAS#2 を通す bug は検知できない）。
+   防御は term でなく、operator の promotion evidence（`PromotionEvidence.lean`）・flared の `promotion_forbidden`・binding・P6 の `left_guard`。**P7 は「古い・巻き戻った・重複した・時間差のある決定」を止める**もので、「新しい・誤った決定」は止めない。
+2. **E3（人の判断）の誤り**: 旧 master が実は生きていた場合は二重 master になる。窓は、旧 master が T+1 の map を適用する（次の map の到達）か、operator の E1 の再試行が届くまで。**その間の旧 master の書き込みは新 master の履歴と分岐し、旧 master の側が再同期で失う**（今の split-brain と同じ損失の性質）。attest は audit に残る。
+3. **台帳（CR）の巻き戻し**（etcd の restore、CR の再作成）: operator は発行前に copy の `master_term_seen_<p>` を観測して、台帳より大きければ **halt**（人の判断。§5.2）。ただし観測できる copy が**すべて**台帳と同じく古いと検知できない。copy 側の F が守るのは、少なくとも 1 つの copy が新しい term を見ている場合だけ。A1 が破れる場合（etcd の線形化の破れ）は G を主張しない。
+4. **前提 A5 の破れ**（pod の force delete で同じ identity の 2 つの process）・**A4 の実装漏れ**（quiesce 前の応答）・**A3 の破れ**（fsync が嘘をつく storage）: G は成り立たない。実装時の検証項目（V-T12、V-T3）。
+5. **時間を使わないことの代償**: 到達できない旧 master がいる間は新しい master を作れず、**partition が書込不可のまま長く続きうる**（§3.7.5）。到達できる client は旧 master に書き続けられる。判断は人（E3）か分断の解消。
+6. **async replication の損失**: fence の前に旧 master が受けて新 holder へ複製されていない書き込みは、failover で失われる（今と同じ。P7 は二重 master を止めるもので損失は無くさない。planned handover は窓の機構が受け持つ）。
+7. **悪意ある偽造・認証は範囲外**（§0.1。ユーザー決定）: map・ack・peer 応答・attest の偽造は止めない。偽の高い term を map 経由で F に永続されると、その copy は以後の正当な割当を拒否する（`term reset` の人の承認で解く。peer 由来の値は永続しない §3.5）。
+8. **発見できない前提**: F は「その copy が一度は新しい term を見た」ときだけ効く。M1 が T+1 を一度も見ていなくても、M1 が T の下で再び serve することは R2(a)（`T == F` で拒否）と台帳の列（M1 への割当は新しい term と旧 holder の fence 証拠が要る）で止まる。**M1 が serve 中のまま T+1 を知らない**状態は、fence 証拠（E1/E2/E3）が先に要るので、新 holder が serve する前提が成り立たない。
+9. **legacy の初回採用**（§6.2 S1）: term の無い旧 flared が serve 中の間は、旧 flared の挙動のまま保護されない（ゲートが全 pod の対応を確認するまで term を出さない）。
 
 ## 8. 規模（10 倍のアクセス）
 
@@ -333,9 +382,9 @@ flarei（index を operator でなく flarei が担う構成）は term を出�
 - **map 適用**: 既に node 数（数十〜数百）で走査している。partition 数 × uint64 比較の追加。
 - **map の大きさ**: Master 行に `term=` と `ack=`（約 40 byte）。Master 行は partition 数だけ。
 - **永続**: master の変更ごとに synced batch 1 回（昇格時の既存の WriteBatch と同じ区間）。通常運転では 0。
-- **peer 確認**: Master の適用の前（昇格・再起動）にだけ。§3.7 の全 copy 確認は `held_term != -` の再主張（再起動・窓の後継の昇格のうち過去に Master だった copy）で、往復 1 回（copy 数 × 1 要求、並列）。通常運転の write・read・replication の経路には無い。
-  **handover の窓（100 ms の予算）の中では行わない**（窓の後継が `held_term != -` なら、確認は窓の前に済ませ、(p, T, challenge) の結果を窓の中で使う。結果の有効期間は定数 TTL（実行時フラグでなく定数。V-T6 で決める）で、切れていたら窓に入らない）: 後継の peer 確認は**窓の前**（`open` の段）に済ませ、窓の中の role の適用は term の永続（batch 1 回）だけにする（V-T6 で窓の予算への影響を測る）。
-- **operator**: 既に取っている stats に 1 行（`boot_nonce`）と `master_term_seen` の partition 数ぶんを足す。台帳の書き込みは master の変更ごと。
+- **peer 確認**: **無い**（改訂 4 で全 copy 確認を廃止）。§3.5 の hint は Master の適用の前と boot 後 1 回だけで、write・read・replication の経路には無い。
+- **operator の追加費用**: master の変更・再起動のたびに、台帳の CAS 2 回（CAS#1・CAS#2）と stats の 1 回の読み取り（nonce）、E1 の fence 命令 1 往復。通常運転（master が変わらない）では 0。
+  **handover の窓（100 ms の予算）**: CAS#1 と E2/E1 以外の準備は窓の前に済ませ、窓の中は fence install（E1）→ CAS#2 → map の発行 → 後継の term の永続（batch 1 回）。**CAS#2 の 1 回が窓に増える**（V-T6 で測り、予算を超えるなら窓を中止して後で割り当てる）。
 
 ## 9. テスト
 
@@ -344,8 +393,10 @@ flarei（index を operator でなく flarei が担う構成）は term を出�
 - **R1〜R5 の表**: `(F, held, T, ack の有無・一致、hint, 既存の検査の結果)` の組合せ全部（T<F / T==F held / T==F 非保持 / T>F、ack なし / 不一致 / 一致、term 欠落 map で F>0 / F=0、hint が高い / 同じ / 低い）の期待を固定する。
 - **永続の順序**: batch の前・後・role の前での crash（`crash point` 注入）で、再起動後に Master にならない・F が下がらない・role が F より先に有効にならない。
 - **R-FROZEN との両立**: undecided / refused の間に DB が変わらない（バイト単位でなく論理の不変、P6 の定義）。
-- **peer reduce-only（(e2) と hint）**: 偽の高い term → メモリのみ・非 serving・再起動で消える・永続しない。偽の低い term・無応答 → 状態を変えない（`ok` にならない）。
-- **§3.7 の全 copy 確認（`held_term != -`）**: 宛先 {全員応答・1 つ無応答・不正な応答（node key 違い・challenge 違い・partition 違い）・矛盾する応答}、`seen`/`serving` と `floor_holder` の組合せ、map が copy を減らす（`members` の和集合）、挑戦値の再生、attest の一回限り・不一致の拒否、降格で `held_term` が `-` に戻ること、を表で固定する。無応答では**絶対に ok にならない**ことをプロパティテストで固定する。
+- **peer reduce-only（hint のみ。権限の根拠にしない）**: 偽の高い term → メモリのみ・非 serving・再起動で消える・永続しない。偽の低い term・無応答 → 状態を変えない（`ok` にならない）。
+- **§3.7 の列（台帳の状態機械。Lean と C++ の cutter）**: `active → fencing → active` 以外の遷移が拒否されること、CAS#1 が 1 つしか成功しないこと、証拠なしの CAS#2 が拒否されること、`fencing` の `to` の変更後に古い `to` への CAS#2 が拒否されること、Master 行が `active` の写像だけであること、E1/E2a/E2b/E3 の判定表（nonce 違い・pod UID 違い・attest の (p,T,holder,nonce) の不一致）を表で固定する。
+- **再主張の禁止**: `T == F` は `held_term` の有無・ack の正否にかかわらず `refused(no_reclaim)`。`held_term != -` で再起動した copy は新しい term なしに Master にならない（プロパティテスト: 任意の map 列・任意の ack で、serving になる term は常に `> F_before`）。
+- **fence 命令**: `repl_term_fence` が冪等・単調（R <= F は何もしない）、応答が在飛行の書き込みの完了の後であること（quiesce）、応答後の write が拒否されること、F が下がらないこと。
 - **handshake**: slave の seen が高い → master が refused。旧 flared の相手（拡張なし）に対して接続が壊れない。
 - **関所**: 書込関所の bool の読み取りが 1 回であること（追加の比較が write 経路に無いこと。実装レビューの項目 + 命令数でなくコード上の確認）。
 - **Lean（operator）**: 台帳の発行の単調性（`new_term = max + 1`、CAS、leader の交代）、1 つの term の保持者が 1 つ、`observed > ledger` で halt、ゲートが開かなければ term を出さない。形式化は `StateMachine` の既存の不変条件に足す。
@@ -357,23 +408,32 @@ flarei（index を operator でなく flarei が担う構成）は term を出�
 
 ### 9.3 kind E2E（失敗注入つき。P6 §13.2 の `…-restart-after-failover-*` の受け入れ試験として足す）
 
-- **`term-restart-api-down`**: M1 を kill → operator が M2 を term 6 で昇格 → operator / index を停止した状態で M1 を再起動 → 書き込み不可、listen しない。operator を戻すと M1 は Slave として再合流（M2 の epoch 6 の下）。
-- **`term-restart-stale-map`**: 上と同じで、operator が**古い ConfigMap（M1 が master、term 5）**を返す（ConfigMap を巻き戻す注入）→ M1 は書込不可・`undecided`・`master_term_stale_total` or `no_fresh_ack`。M2 が唯一の書込先であり、**M2 に書いた値が M1 へ失われない**。
-- **`term-restart-wrong-master`**: operator が誤って `M1 master`（term 5 / 6）を出す注入 → M1 は書込不可（peer 確認で `refused(duplicate_term)` / `peer_higher_term`）。**term 7 を正規に出す operator の bug は止まらない**ことを**特性化テストとして**明記（既知の限界）。
-- **`term-full-restart`**: 全 pod 同時再起動 → 台帳に従い同じ term で再開し、書き込みが再開する（可用性が今と同じ。peer が起きていなくても待たされない）。
+- **`term-restart-api-down`**: M1 を kill → operator が M2 を term 6 で昇格（E2）→ operator / index を停止した状態で M1 を再起動 → 書き込み不可、listen しない。operator を戻すと M1 は Slave として再合流（M2 の epoch 6 の下）。
+- **`term-restart-stale-map`**: 上と同じで、operator が**古い ConfigMap（M1 が master、term 5）**を返す注入 → M1 は書込不可（`no_fresh_ack` / `no_reclaim`）。M2 が唯一の書込先で、**M2 に書いた値が M1 へ失われない**。
+- **`term-restart-no-reclaim`**: M1（master、term 5）を再起動し、**今回の boot の正しい ack つきの `M1 master, term=5`** を直接与える → `refused(no_reclaim)`、書込不可、`advance_source_epoch` が呼ばれない。operator の列（E2a → term 6 → 新しい ack）が走ると M1 は term 6 で serve する（再開時間を測る）。
+- **`term-restart-wrong-master`**: operator が誤って `M1 master`（term 5 / 重複の term 6）を出す注入 → M1 は term 5 では書込不可。重複の term 6 は `duplicate_term` の alert（検知のみ。台帳の列を通した term 7 は止まらない、という**既知の限界を特性化テストとして明記**）。
+- **`term-full-restart`**: 全 pod 同時再起動 → 各 partition で新しい term が発行され（peer の応答を待たない）、書き込みが再開する。起動の遅い copy を待たない。
 - **`term-ledger-rollback`**: 台帳を巻き戻す注入 → operator が `observed > ledger` で halt し、term を出さない。人の承認後に再開。
-- **`term-leader-change`**: failover の途中で operator の leader を交代 → term が戻らない・重複しない（2 つの node が同じ term を持たない）。
-- **`term-handover`**: 計画的 handover（窓）で term が T → T+1 に進み、窓の予算が守られ、旧 master（`left_*`）は Slave として再合流。
-- **`term-mixed-version`**: (1) S0 の flared と旧 flared の混在 + term を出す operator（ゲートが開かない → term が出ない）、(2) ゲートが開いた後に旧 image の pod を入れようとする → 拒否、(3) 旧 flared の pod には Master 行が出ない、(4) rollback image が旧 → 拒否。
+- **`term-leader-change`**: failover の途中（`fencing` の各時点）で operator の leader を交代 → term が戻らない・重複しない（2 つの node が同じ term を `active` として持たない）。**古い leader の CAS#2 が 409 になる**。
+- **`term-handover`**: 計画的 handover（窓）で T → T+1（E1 が窓の fence install）、窓の予算が守られ（CAS#2 の追加を含む。V-T6）、旧 master は Slave として再合流。予算を超えるときは窓を中止して書込が失われない。
+- **`term-mixed-version`**: (1) S0 の flared と旧 flared の混在 + term を出す operator（ゲートが開かない → term が出ない）、(2) ゲートが開いた後に旧 image の pod を入れようとする → 拒否、(3) 旧 flared の pod には Master 行が出ない、(4) rollback image が旧 → 拒否、(5) legacy の初回採用（serve を止めずに term 1）。
 - **`term-rollout-order`**: operator を先に更新 → ゲートが閉じたまま・挙動が今と同一。flared を後に更新 → ゲートが開く。
-- **`term-peer-blocked-duplicate`**（reviewer の指定、改訂 2）: M1（F=5、held=5）を kill → operator が M2 を T=6 で昇格 → M1 を再起動し、**M2 は生きたまま M1⇄M2 の peer 応答を遮断**（NetworkPolicy / iptables）→ M1 に**重複の `M1 master, T=6`（今回の boot の正しい ack つき）**を与える。期待: M1 は `undecided(term_unconfirmed)`、**serve も write もしない**（書込は `proxy_request_error_partition`）、`advance_source_epoch` が呼ばれない、DB が変わらない（R-FROZEN）。M2 だけが書込先で、M2 に書いた値が失われない。
-  **遮断の解除後の復帰**: M1 の再問い合わせで M2 の `serving_term=6, floor_holder=M2` を得て `refused(duplicate_term)`（alert）。operator が正しい map（M1 は Slave、T=6）を出すと M1 は Slave として再同期し、F=6、`held_term=-`。**この間に承認は要らない**。
-- **`term-blocked-n3` / `term-blocked-partial`**: 3 copy で 1 つだけ応答が遮断 → 全 copy の応答が揃うまで `term_unconfirmed`（全 copy 確認の確認）。矛盾する応答だけが先に来れば `refused`（coverage を待たない）。
-- **`term-attest-permanent-loss`**: 2 replica で slave のディスクを失わせ、master を kill → 再起動 → `term_unconfirmed` のまま非 serving、map・ack・peer では進まない → 管理者の `term attest`（exclude=失った slave）で Master になり、`attested` が記録される・**一回限り**（次の再起動で再び確認が要る）。attest が (p, T, node) と一致しなければ受理しない。誤った map だけでは attest は出ない。
-- **`term-full-stop-recovery`**: 全 pod 停止 → 起動順をずらす（遅い copy を最後に）→ 全員が `undecided` で起動して互いに答え、遅い copy が起動した時点で自動再開する（承認不要）。
-- **`term-failover-unplanned-n2`**: master を kill → slave が peer 応答なし（旧 master 死亡）でも昇格する（(e2)）ことの回帰試験。その後の旧 master の再起動が `refused`（応答あり）/ `undecided`（応答なし）になる。
-- **`term-peer-forged`**: 偽の peer が高い term を返す → M は非 serving（メモリのみ）・再起動で回復・F は上がらない。偽の「低い term」は何も許可しない。
+
+**同時実行の E2E（reviewer の 3 点。いずれも「全時点で serving の copy が高々 1」を主要な判定にする）**
+
+判定の共通部: テストの harness が両 copy の `serving_term_<p>` の stats と**書込の試行**を 1 ms 周期で並行に出し続け、(i) **同時に 2 つの copy が書込を受理した時点が無い**、(ii) 受理した書き込みの値が**片方の履歴にしか無い**（分岐しない）、(iii) 旧 master の受理した書き込みは fence の応答より前、を確認する。操作の順序は barrier（flared の map 適用・operator の CAS#1・証拠・CAS#2・map 発行の各点に停止点を注入）で**全ての隣接する順序**を網羅する。
+
+- **`term-race-reclaim-then-promote`（reviewer-1: 旧 master の問い合わせ／再主張が完了した直後に新 term が昇格）**: M1（held=T）を再起動し、M1 の再主張（旧 term T で今回の boot の ack つきの map、および peer の「競合なし」応答の模擬）が**完了した直後**に、operator が M2 へ T+1 を発行する（CAS#1 → E2a → CAS#2 → map）。barrier で「M1 の適用 → CAS#1」「CAS#1 → M1 の適用」「CAS#2 → M1 の適用」等を網羅。期待: M1 は **T の下では一度も serve しない**（`no_reclaim`）。M2 は T+1 で serve。M1 が T+1 を割り当てられるのは M2 を fence した後だけ。二重 serve の時点が無い。
+- **`term-race-promote-then-late-positive`（reviewer-2: 新 term の昇格の直後に古い肯定応答が届く）**: M2 が T+1 で serve した**直後**に、M1 へ (a) 遅れた「競合なし」の peer 応答、(b) 遅れた古い map（`M1 master, T`、ack は M1 の現在の boot）、(c) 順序の入れ替わった map（T+1 より前の version）、(d) 重複した古い map を届ける。期待: M1 は `refused` / `stale`（R1・R2(a)）のまま Slave になる。**peer の応答は結果に影響しない**（hint 実装を外しても同じ結果になることを確認）。
+- **`term-race-both-maps-delayed`（reviewer-3: 両方の map が遅れる）**: (i) M1 が serve 中（再起動なし）で、operator が M2 への T+1 を CAS#1 で予約。M1 への fence 命令と M2 への map の**双方を**遅延・並べ替え・落とす（tc / NetworkPolicy）。期待: **CAS#2 の前に E1 が必要**なので M2 の Master 行は出ない。M1 の fence 命令が遅れる間、M2 は serve せず M1 が単独の master。E1 の後に CAS#2 → M2 の map が遅れる間は M2 も serve しない（partition が一時的に書込不可）。(ii) M1・M2 の古い map が**同時に**再生されても二重 serve しない。(iii) 順序の全組合せ（M1 の降格 map が先／M2 の昇格 map が先／M2 の map だけ遅れる）。
+- **`term-race-stale-leader`**: operator の leader A が CAS#1 の後で一時停止、leader B が retarget（`to` を M2 → M3）、A が再開して CAS#2 → 409、B の CAS#2 だけ成功。**同じ term を持つ node が 2 つ現れない**。
+- **`term-zombie-unreachable-master`**: M1 を serve させたまま operator⇄M1 を遮断（M1 のクライアント側は通す）→ operator は E1・E2 が得られず**M2 を昇格しない**（`fencing` のまま alert）。**M1 に到達できる client は書ける**・M2 に書く client は書けない（可用性の代償の測定）。(a) 遮断を解く → E1 → 昇格。(b) 管理者が E3 → 昇格。(c) **E3 が誤り**の注入（M1 は生きている）→ M1 が T+1 の map を適用するまで二重 master になることの**特性化テスト**（§7-2 の窓の長さを測る）。
+- **`term-zombie-paused-master`**: M1 を SIGSTOP → operator は E1 を得られず昇格しない → SIGCONT → M1 は serve を続けるか、保留中の fence 命令を適用して降格する。**停止中に E2 / E1 が成立しない**ことと、再開後の二重 serve が無いこと。
+- **`term-fence-inflight-writes`**: M1 に連続 write を送りながら E1 を発行 → `FENCED` 応答の後の write は全て拒否され、応答の前に ack された write は M1 の履歴にある（quiesce の確認）。
+- **`term-failover-unplanned-n2`**: master の process を kill → kubelet の終了報告・nonce 変化（E2）で slave が**自動で昇格**する（回帰試験。昇格までの時間を測る）。その後の旧 master の再起動は `no_reclaim` / Slave。
+- **`term-fence-attest`**: E3 の attest の (p, T, holder, nonce) が不一致なら拒否、一回限り、audit の記録、誤った map だけでは attest が出ない。
 - **`term-downgrade`**: F > 0 の copy を旧 binary で開く（`is_reserved_key` の接頭辞確認、V-T2）→ 記録が利用者のキーとして見えない・複製されない。
+
 
 ## 10. P6 との関係
 
@@ -392,30 +452,35 @@ flarei（index を operator でなく flarei が担う構成）は term を出�
 - **V-T7**: `repl_term_query` と handshake の拡張が、旧 flared・standby・cross-cluster follower・wal-standby と互換であること（未知の問い合わせ・任意項の扱い）。
 - **V-T8**: 台帳の CAS が `status.handovers` と**同じ CR object の同じ resourceVersion**で直列化されること（別 object に置くと CAS の順序が分かれる）。
 
-- **V-T9**（改訂 2）: `repl_term_query` の宛先を map の partition p の copy 集合 ∪ `members` で作れること、`undecided` / `refused` の process も答えられること、standby・follower・wal-standby を宛先に入れない境界。
-- **V-T10**（改訂 2）: 2 replica・3 replica の想定構成での再起動の確認時間と、rolling 更新中の master pod が「slave の再起動中」に当たる頻度（待ちの長さ）。実測してから Q-T2 を確定する。
-- **V-T11**（改訂 2）: `term attest` の経路（CR の注釈 → operator → `repl_term_attest`）と、`held_term` の降格での `-` への戻しが `_shift_node_role` の全経路（V-T3）で行われること。
+- **V-T9**（改訂 4）: `repl_term_query`（hint）が旧 flared・standby・cross-cluster follower・wal-standby と互換であること。hint を実装しなくても G が変わらないことのテスト（hint を外した構成で E2E を回す）。
+- **V-T10**（改訂 4）: 再起動した master の再開時間（nonce 検出 → CAS#1 → E2a → CAS#2 → map 配送 → 適用）と、E2b（kubelet の終了報告）の遅延を実測する。operator の stats の読み取り間隔が支配的になる見込み（V-T5 と合わせる）。
+- **V-T11**（改訂 4）: `flarectl term fence-attest` の経路（CR の注釈 → operator → 台帳の CAS#2）と、`held_term` の降格での `-` への戻しが `_shift_node_role` の全経路（V-T3）で行われること。
+- **V-T12**（改訂 4）: `repl_term_fence` の **quiesce**（A4）の実装: 書込関所を閉じた時点で在飛行の書き込み（関所を通過済みでまだ完了していない）を数える・待つ機構が、窓の fence install（`design-handover-window-100ms.md`）と共有できること。待ちの上限と、上限を超えたときの扱い（応答しない＝E1 不成立）。
+- **V-T13**（改訂 4）: kubelet の container 終了報告（pod UID・restartCount・`terminated` の状態）から「`nonce_H` の incarnation の終了」を operator が判定できること（E2b）。node 障害・NotReady の間に誤って成立しないこと（成立するのは kubelet が報告した終了だけ）。
 
 ## 12. 未決事項（reviewer / ユーザー確認）
 
+> ユーザー決定（2026-12-12）: **悪意ある偽造・認証は範囲外、署名は採用しない**。旧 Q-S1〜S6・Q-T11（署名）は解決済み（採用しない。付録 B）。Q-T12（全 copy の確認を過半数に緩めるか）・Q-T14（確認の TTL）は全 copy 確認の廃止で**不要**になった。
+
 | # | 問い | 既定（本書の案） | 影響 |
 |---|---|---|---|
-| Q-T1 | Master pod の再起動のたびに term を増やすか（毎回 operator が T+1 を発行し ack を更新）、同じ term の継続（`T == F` かつ保持者、ack のみ更新）を許すか | **継続を許す**（term は Master の node が変わるときだけ増える。台帳の変更が通常運転で 0） | 増やすと再起動ごとに台帳の CAS が要り、operator が落ちていると Master が戻れない。許すと「同じ term・同じ node」の再起動は peer 確認と ack だけが守る |
-| Q-T2（改訂 2 で変更） | peer 確認を best-effort にするか、必須（fail closed）にするか | **二段**: `held_term != -` の再主張は**必須（全 copy の応答、§3.7）**、新しい保持者の昇格は best-effort。reviewer の P1 により 1 版の「全部 best-effort」を取り下げた | 必須の側は、永久に失われた copy があると人の承認が要る（§3.8）。昇格側を必須にしないのは、2 replica の未計画 failover を止めないため（穴は §3.7.4、§7-7） |
-| Q-T11（改訂 3 で Q-S1 に置換） | 権威ある発行記録（operator の署名）を flared が検証する案（§14）を、後続の Issue として起票するか | **後続**（今回は採らない。fail closed で閉じられる。可用性の代償が大きいと V-T10 で分かれば起票） | 署名は可用性の代償をなくし、(e2) の穴も閉じるが、鍵の配布・更新・暗号の依存が要る |
-| Q-T12 | §3.7 の coverage を「全 copy」でなく「過半数」に緩めるか | **全 copy**（過半数だと、後継と取り残された slave の組合せで、後継が遮断されたとき、取り残された過半数が「矛盾なし」と答える穴が残る） | 3 replica 以上で、1 つの copy が不通でも再起動が進む。穴は 3 つ同時の障害（分断 + 取り残し + 誤った map） |
-| Q-T13 | `term attest` の承認の様式と持ち主（管理者のみ・二人承認など） | **管理者 1 人、audit つき**（discard / rebuild と同じ） | 軽いと誤った承認の二重 master の危険、重いと復旧が遅い |
-| Q-T14 | 確認の結果の有効期間（窓の前に取った確認を窓の中で使う TTL）の値 | **V-T6 で実測して決める**（定数。フラグにしない） | 長いと古い確認で窓に入る、短いと窓に入れない |
-| Q-T3 | peer 由来の term をメモリのみ、map 由来を永続にする区別でよいか | **よい**（偽の peer 応答による永続の詰まりを避ける） | 永続にすると偽の応答で copy が永続的に詰まる |
-| Q-T4 | 強制の開始を「ratchet（F > 0 でデータ駆動）」にするか、operator が map に明示の強制印を載せるか | **ratchet**（ユーザーの「動作フラグを作らない」規則に合う） | 印を載せると operator の map がフラグの役割になり、巻き戻った map が強制を外せる（弱い） |
-| Q-T5 | 非 K8s の flarei を範囲外にしてよいか | **範囲外**（移行の対象は operator 構成） | 範囲に入れるなら flarei の台帳（永続の場所）の設計が要る |
+| Q-T1（改訂 4 で変更） | Master pod の再起動のたびに term を増やすか | **増やす**（`T == F` の継続を削除。再起動した旧 master は新しい term が要る） | 再起動ごとに台帳の CAS 2 回と map 1 往復。operator が落ちていると Master が戻れない（K8s 版の flared は今も index なしでは起動しない）。引き換えに TOCTOU の再主張が構造的に無くなる |
+| Q-T2（改訂 4 で置換） | 到達できない旧 master がいるときの未計画 failover をどうするか | **自動では昇格しない**（E1/E2 が得られなければ待つ。人の E3 で進む）。§3.7.5 の代償 | 自動昇格を許す（時間・到達不能で昇格）と今と同じ二重 master の危険が残る（G を主張できない）。**この代償をユーザーが受け入れるか**（Q-T15） |
+| **Q-T15（新）** | **node 障害・分断で旧 master が応答しないとき、人の判断（E3）なしで先へ進める選択肢を設けるか**（例: node object の削除を E2 とみなす、等） | **設けない**（E1/E2a/E2b/E3 のみ） | 設ける: 可用性は上がるが、その規則が破れる場合（node の再追加・誤削除）に二重 master。設けない: 手動の判断が要る |
+| Q-T13 | `fence-attest` の承認の様式と持ち主（管理者のみ・二人承認など） | **管理者 1 人、audit つき**（discard / rebuild と同じ） | 軽いと誤った承認の二重 master の危険、重いと復旧が遅い |
+| Q-T16（新） | handover の窓に CAS#2 の 1 回を足してよいか | **足す**（V-T6 で測る。予算を超えるなら窓を中止） | 窓の成功率が下がりうる／安全の列を窓でも省かない |
+| Q-T3 | peer 由来の term をメモリのみ、map 由来を永続にする区別でよいか | **よい**（誤接続・古い peer の高い値で永続的に詰まらないため） | 永続にすると誤った応答で copy が永続的に詰まる |
+| Q-T4 | 強制の開始を「ratchet（F > 0 でデータ駆動）」にするか、operator が map に明示の強制印を載せるか | **ratchet**（ユーザーの「動作フラグを作らない」規則に合う） | 印を載せると巻き戻った map が強制を外せる |
+| Q-T5 | 非 K8s の flarei を範囲外にしてよいか | **範囲外**（移行の対象は operator 構成） | 範囲に入れるなら flarei の台帳の設計が要る |
 | Q-T6 | P6 の R-U（再起動をまたぐ unfence の拒否）を P7 で緩めるか | **P7 の範囲外**（別の承認） | 緩めると rollback と旧 master の再起動が重なる場合の人手が減る |
-| Q-T7 | term の記録を P6 の `copy_state` v2 に統合するか、別キー `__flare_repl_master_term` にするか | **別キー**（P6 と P7 の実装順を独立にするため。同じ batch には書く） | 統合は記録が 1 つで検査が単純だが、P6 に依存する |
-| Q-T8 | zombie master（分断された旧 master）の lease による失効を P7 に入れるか | **入れない**（別 Issue。時間の前提が要る） | 入れないと分断中の旧 master の書き込みは今と同じく失われうる |
-| Q-T9 | `term reset`（F を下げる）を人の承認でどう許すか | **discard / rebuild と同じ重さ**（copy を作り直す）。copy 単位の在庫と承認の様式は実装時に設計 | 軽くすると巻き戻しの保護が弱くなり、重いと偽の巨大な term の永続の詰まりの復旧が遅い |
-| Q-T10 | operator の観測値の照合（`observed > ledger` で halt）を発行の必須条件にするか | **必須**（§5.2。台帳の巻き戻しを検知する唯一の経路） | 必須にすると stats が取れない間は term を発行しない（failover の遅れ。ただし failover の evidence も stats に依存している） |
+| Q-T7 | term の記録を P6 の `copy_state` v2 に統合するか、別キーにするか | **別キー**（実装順を独立にするため。同じ batch には書く） | 統合は記録が 1 つで単純だが P6 に依存する |
+| Q-T8 | lease（時間による失効・自己 step-down）を入れるか | **入れない**（時計の停止で安全にならない。安全の根拠に使わない。§3.7.4） | 入れても新 holder の昇格の根拠にはできない。自己 step-down だけなら可用性を下げる |
+| Q-T9 | `term reset`（F を下げる）を人の承認でどう許すか | **discard / rebuild と同じ重さ**（copy を作り直す） | 軽くすると巻き戻しの保護が弱い |
+| Q-T10 | operator の観測値の照合（`observed > ledger` で halt）を発行の必須条件にするか | **必須**（§5.2） | stats が取れない間は term を発行しない |
 
-## 14. 検討した別案: 権威ある発行記録を flared が検証する（operator の署名）— 改訂 3 で §15 に完全設計（当初の概要）
+## 付録 A（**採用しない**）: 権威ある発行記録を flared が検証する（operator の署名）— 当初の概要
+
+> **ユーザー決定（2026-12-12）: 悪意ある偽造と認証は範囲外で、署名は採用しない。** 本付録と付録 B は将来の参考として残す。本文の保証（§0.2）は署名に依存しない。
 
 reviewer の選択肢の前者（term と holder の node key を、flared が検証できる発行記録に束縛する）。**認証なしでは不可能**（今の map・peer 応答・ack は誰でも作れる。§3.7 の冒頭）。認証を足すなら次の設計になる。
 
@@ -443,11 +508,11 @@ reviewer の選択肢の前者（term と holder の node key を、flared が�
 **選択**: 設計 2 版は §3.7 を採る。**新しい依存と cluster 全体の停止リスクを今は持ち込まず**、再主張の側の P1 を fail closed で閉じる。可用性の代償が V-T10 の実測で大きいと分かれば、署名を後続の Issue（Q-T11）として起票する。両者は**排他でない**（署名が入れば §3.7 の確認を緩められる）。
 
 
-## 15. 署名付き authority の完全設計（改訂 3、reviewer の P1 への対応。**採用はユーザーの判断**）
+## 付録 B（**採用しない**）: 署名付き authority の完全設計（改訂 3 の内容。節番号 §15.x は本付録内の参照）
 
 > reviewer（rev 2）: peer protocol は未認証なので、全 copy 確認の「競合なし」応答は偽造できる。確認を権威の根拠にするなら応答者と内容の認証が要る。認証しないなら独立した署名済み authority が要る。
-> 本節は後者の完全な設計。**§3.7 の全 copy 確認は「安全性の証明」としては扱わない**（§15.9）。採否は認証基盤（暗号依存・鍵運用）を持つかどうかの判断で、本節はその入力。
-> 採らない場合の残り: §3.7 は「誤接続・遅延・古い map・bug」への防御としてのみ有効で、**悪意ある偽造には効かない**と明記して残す（§7-9）。
+> 本付録は後者の完全な設計。**採用しない**（ユーザー決定 2026-12-12）。以下の「§3.7 の全 copy 確認」は改訂 2・3 のもので、改訂 4 で廃止した（本文 §3.7）。
+> 採らない場合の扱い: 本文は非悪意の障害だけを対象にし、悪意ある偽造は範囲外とした（§0.1、§7-7）。
 
 ### 15.1 署名する記録（Master assignment record、MAR）
 
@@ -593,7 +658,7 @@ R2 に (f) を足し、(e1) の全 copy 確認を**必須から外す**（signin
 - **V-S4**: ConfigMap mount の更新遅延と SIGHUP の再読み込み、ローテーションのゲートの所要時間。
 - **V-S5**: binary 形式の index プロトコルに MAR（約 200 byte）が載ること（V-T1 の拡張）。
 
-### 15.14 未決事項（ユーザーの判断。Q-T11 を置き換える）
+### 15.14 未決事項（**解決済み: 採用しない**。以下は記録）
 
 | # | 問い | 既定（本書の案） | 影響 |
 |---|---|---|---|

@@ -1,7 +1,18 @@
-# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 10）
+# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 11）
 
 Issue `flare-old-master-discard`（P6）。基準: ブランチ `fix/handover-window-s4-2` HEAD 6fa30a4a（窓プロトコル）。
 このブランチの変更は本書だけで、コードは変えない。
+
+**改訂 11（reviewer の改訂 10 レビューへの対応: P1。方針の転換: unfence を取り下げ、fail closed）**: 改訂 10 は changes requested。ハイパーバイザーの一時停止で flared の全ての時計が止まると A-CLK が崩れ、`W` の実時間の経過を保証できず、遅延した release の commit が後継の公開後に旧 master を unfence しうる。クラウド VM・Kubernetes node は一時停止・live migration されうるので A-CLK は保証できず、flared の中から検出も測定もできない。**環境の保証を示す案ではなく、fail closed を選んだ**（Q-P の代替）。
+
+| 改訂 10 への指摘 | 本書での扱い |
+|---|---|
+| P1. A-CLK の環境保証と実測を示すか、保証できない所の rollback / unfence を fail closed にする | **cross-failover の unfence を P6 から削除**。R-U1〜R-U5、nonce・`D`・`W`・`f`・`m`、`g'` の義務づけと `superseded`、3 時計の検査、それらの E2E・定数・V17 の時計の項を**全部削除**。**R-NR（§4.2.1b.2）に置換**: 継続の印のある窓で旧 master が fence を報告した後（operator 側は fence 点 = V1 intent の台帳記録以降と保守的に同視）、**P6 は release で Master の権限を戻さない**。flared は `fence_started` または marker `fenced` の間、Master の role・`promote`・自分を master にする map（V1' 型を含む）・release 型の命令を、**時計・世代・nonce・到着順に依存せず**拒否する。abort の後は旧 master を fenced（HOLD-A）のままにし、partition の master は通常の handover（fresh window）か failover が決め、旧コピーは fenced install か人の承認の rebuild だけで戻る |
+| 可用性の費用を示す（fence 後の abort が旧 master に戻らない。窓の各経路で定量。今の abort-before-seal の V1' の扱い） | §4.2.1b.2 の **R-NR6**: 窓の各 rollback 経路の表（今 / P6）。**印の無い窓（legacy・有効化の前の全ての窓・`no-eligibility`）の今の rollback（V1'、successor の discard の確認の後に生きている旧 master へ）は変更しない**。**P6 の印のある窓は fence 点の後に V1' の経路を使わない**。書き込み不可の時間・旧コピーの rebuild（47 GB で 13〜30 分、300 GB で 1.4〜3.2 時間）・頻度を、既知の数値と未測定（V18）に分けて記述。fence 点より前の abort は今のまま（`left_pending_cancel` が記録だけを戻す） |
+| E2E: fence → abort → release は受理されない。master は successor / fresh window から。旧コピーは Slave か HOLD | §13.2: `…-abort-after-fence-no-release`・`…-abort-after-fence-fresh-window`・`…-abort-after-fence-failover`（全時計の停止・跳びを注入）・`…-fenced-master-refused-restart`・`…-pre-fence-cancel`・`…-unmarked-rollback-unchanged`・`…-failover-fenced-no-wait`。R-U 系の `…-unfence-*` は削除 |
+| Q-B/K/M/N/O と Q-P | Q-B/K/M/N/O は変更なし（**ユーザー確認待ち**）。**Q-P はこの選択で解消（ユーザー確認待ち）**（§14）。設計の承認・実装の着手・有効化は別々の承認 |
+
+**以下の改訂 10・9 の表は履歴。R-U1〜R-U5・nonce・`D`・`W`・A-CLK は改訂 11 で取り下げた。現行の規則は §4.2.1b.2 の R-NR。**
 
 **改訂 10（reviewer の改訂 9 レビューへの対応: P1）**: 改訂 9 は changes requested。R-U5 は `g'` の install が旧 master に届かないとき、`D + release_margin` を待つか「Pod の消滅を API で確認」すれば昇格してよいとしていた。**Pod が API から消えたこと（force delete、node / API の分断）は旧 process の終了の証明ではない**。旧 process が生きて nonce が未失効の間は、送信済みの release commit が遅れて届き、map の公開後でも flared の R-U1〜R-U4 を通りうる（operator の `superseded` の CAS は送信済みの commit を取り消さない）。次を直した。
 
@@ -10,7 +21,7 @@ Issue `flare-old-master-discard`（P6）。基準: ブランチ `fix/handover-wi
 | P1. Pod の消滅を安全な短縮条件にしない。install の失敗後は nonce の発行から `D` + 余白を待つか、プロセス停止を証明する別の根拠を要求する。flared の時計が遅い場合の仮定を論証する。`D = 5 s` での費用 | **§4.2.1b.2 R-U5-3 を書き換え**。(1) **Pod の消滅・UID の変化・Terminating は短縮条件にしない（削除）**。(2) **待ちは「operator 自身が `g'` の CAS を完了した時点から `W = f·D + m`」を operator の単調時計で数える**（`f = 2`、`m = 1 s`、`D = 5 s` で **W = 11 s**）。起点を B の CAS 完了にする根拠: commit が送られうるのは台帳の `releasing` CAS の後で、その CAS は nonce の発行より後・B の `g'` CAS より前（CAS の全順序）。よって発行済みの全 nonce は B の起点より前に発行されている。(3) **flared の時計が遅い場合**: nonce の期限は flared の単調時計の `D`。flared の時計が実時間に対し最大 `f` 倍遅いとしても、実時間 `f·D` で必ず期限切れ。`f = 2` は CLOCK_MONOTONIC の NTP スルー上限（500 ppm）より 3 桁大きい保守値で、**仮定 A-CLK として明記**（§4.2.1b.2、V17-4 で測る）。flared は CLOCK_MONOTONIC・CLOCK_BOOTTIME・CLOCK_REALTIME の 3 つを発行時に記録し、**どれか 1 つでも `D` を超えて進んでいれば拒否**する（片側の跳びは拒否にしか働かない）。(4) **プロセス停止を証明する別の根拠はここには無い**（STONITH・node の隔離・ボリュームの detach を operator は持たない。kubelet が報告する container の terminated 状態は Pod の削除とは別物で証明になりうるが、分断の最中は得られない。P6 では採用せず、WAIT で足りる）。(5) **待ちが要るのは `releasing` の entry だけ**（commit が既に送られうる唯一の状態）。`fenced` / `rollingBack` なら B の CAS が以後の `releasing` CAS を拒否するので、commit は送られず**待ち 0**。費用は §4.2.1b.2 R-U5-6 |
 | E2E: Pod が消えても旧 process が生存 → 遅延した release → 昇格の前後で拒否 | §13.2 に `…-unfence-after-podgone-*`（force delete・node 分断・SIGSTOP・時計の遅れ）を追加し、`…-unfence-after-failover-live` / `-race` を W に更新。Pod 消滅で待ちが**短くならない**こと自体を検査する |
 
-**以下の改訂 9 の表は履歴。現行の規則は §4.2.1b.2 の R-U5（改訂 10）が正で、改訂 9 の表の中の「pod の消滅を API で確認」は取り下げた。**
+**以下の改訂 9 の表は履歴。現行の規則は §4.2.1b.2 の R-NR（改訂 11）が正で、R-U5 と改訂 9 の表の中の「pod の消滅を API で確認」は取り下げた。**
 
 **改訂 9（reviewer の改訂 8 レビューへの対応: P1）**: 改訂 8 は changes requested。R-U の `fenced_by_this_process` は**再起動**しか排除せず、旧 flared が生存したまま fence の後に未計画 failover で別の master が昇格し、その後に古い rollback release が届く競合を排除しない。`hid` / `copy_id` / E の一致は古い handover 試行への束縛で、**今の権限（lease / leader の世代）を証明しない**。次を直した（**P6 の中で解決**。P7 へは送らない。P7 の `master_term` にも依存しない）。
 
@@ -126,7 +137,7 @@ E2E 一覧（§13.2）に、上の順序・競合の試験を追加した。
 5. **証拠の不一致・lease/epoch の変化・WAL の gap/purge・起動中の再切替は HOLD + alert**（§8）。HOLD は旧コピーに
    何も書かず（install 後の HOLD は H5 の metadata だけが変わった E' の遅れた follower で、ユーザーデータは不変。§8.1）、
    旧 master を書き込み可能にも master にも戻さない。boot_id は fence の報告の鮮度にだけ使い、
-   再起動後の一致条件には使わない。
+   再起動後の一致条件には使わない。**fence の後の abort でも旧 master を release で Master に戻さない**（改訂 11、§4.2.1b.2 の R-NR。時計に安全性を頼らない）。
 6. **規模**: 継続のコストはデータ量によらず「停止時間 × 書き込み量」の WAL だけ。ただし 10 倍の負荷では、その WAL が
    数十〜百 GB 級になりうるので、pin の期間・上限・追いつけないときの行き先を §12 で数値で扱う。
 7. 実装は 5 段（§13）。段 0 は前提の実測と確認だけで、挙動は変えない。**挙動のフラグは置かない**。機能は、operator が
@@ -361,7 +372,7 @@ v1 として読み続けられる（cutter で確かめる）。
 | `leftCopy.binding` | 旧 master の pod UID、boot_id（記録のみ）、incarnation、copy_id、master_id（窓の前に束縛した値） |
 | `leftCopy.L / E / E' / S / master_id' / hid / gen / chain` | H1・H2 の値と `d01`・`d2`・`dg`（§3.1.1） |
 | `leftCopy.grant` | `grant_id`、`leaderEpoch`、`map_version`、`expires_ms`、`state: none→issued→consumed`／`revoked`／`expired` |
-| `leftCopy.state` | `recorded → granted → installed → caught_up`／`hold:<reason>`／`refused:<reason>` |
+| `leftCopy.state` | `recorded → granted → installed → caught_up`／`abortedAfterFence`（fence 点の後の abort。grant は出ない。R-NR3）／`hold:<reason>`／`refused:<reason>` |
 
 運用規則:
 
@@ -418,7 +429,7 @@ F5  H1 の応答を返す（marker_durable = true を載せる）
 ```
 
 **応答（F5）の前に marker が durable であること**が不変条件。したがって「fence は応答されたが marker が無い」状態は作れない。
-F1〜F4 の途中で落ちたとき: 応答していないので operator は H1 を受け取っておらず、窓は V1' の rollback に進む（今の規則）。
+F1〜F4 の途中で落ちたとき: 応答していないので operator は H1 を受け取っていない。**ただし印のある窓では、fence 点（V1 intent の台帳への記録）の後なので V1' も release も送らない**（応答の喪失と未実行を operator は区別できず、F4 が durable になっている可能性があるため。§4.2.1b.2 の R-NR1）。再送の fence が冪等に完了するか、abort → `abortedAfterFence`（HOLD-A）。
 marker があっても L は後継の記録（H2）と照合されるので、応答が失われただけなら同じ fence の再送は**冪等**（marker の L を返す。
 二読一致を再度行い、`latest == L` を確認する）。
 
@@ -427,8 +438,8 @@ marker があっても L は後継の記録（H2）と照合されるので、�
 収まるかを測る。収まらなければ、V0（窓の前）に固定長の領域を確保しておき、F4 を **1 回の fdatasync**（2 つの slot と crc で
 torn write を判別）にする。どちらでも「応答の前に durable」は変えない。
 
-**unfence（rollback V1'）の逆順**: §4.2 の解除 3 の順序（marker を `released` → P0 の予約キーを削除 → marker を削除 → gate を開く）。落ちたら marker か予約キーが残るので書き込み不可のまま
-（安全側）。解除は hid つきの operator 命令だけ（`left_fence_release`）で、marker が信頼できないコピーには効かない。**この解除は §4.2.1b.2 の R-U1〜R-U5 を全部満たしたときだけ**（現在の世代 `g`・同一 process・権限の喪失なし・flared 発行の nonce の 2 段。古い rollback release は failover の後に通らない）。
+**fence の後に unfence は無い（改訂 11）**: F1 を始めた hid の marker と P0 の記録は、完了した install（§6）か人が承認した discard / rebuild（§4.2.2）でしか消えない。rollback（V1'）の unfence（改訂 8〜10 の `left_fence_release`、R-U1〜R-U5）は、旧 process の時計の進みの仮定（A-CLK）に安全性を置いており、VM の一時停止・live migration で成り立たないので取り下げた（§4.2.1b.2）。**fence の前**に窓が終わったときの `left_pending_cancel` だけが P0 の記録を戻す（§4.2.2 の 3。Master の権限に関与しない）。
+F0' **F1 は P0 の記録を要する**: fence 命令は、同じ hid の P0 の記録（`left_pending`、marker `pending`）が無ければ `refused:no_p0`。F1 の入口で flared は `fence_started(hid)` をメモリに立てる（排他ロックの中）。
 
 ### 4.2 `left_guard`: marker が無い・読めないコピーの書き込みと promotion を flared 自身が拒否する（設計の不変条件）
 
@@ -440,7 +451,7 @@ torn write を判別）にする。どちらでも「応答の前に durable」�
 
 | # | 証拠 | 媒体 |
 |---|---|---|
-| G1 | `LEFT_FENCE` marker（`pending` / `fenced` / `hold:*` / `released` のどれでも）が存在する | `data_dir`（DB の外） |
+| G1 | `LEFT_FENCE` marker（`pending` / `fenced` / `hold:*` のどれでも）が存在する | `data_dir`（DB の外） |
 | G2 | DB の状態記録 `__flare_repl_copy_state` の `kind = left_*`（P0、§4.1、§4.2.1a。**遷移と同じ batch で書く肯定の記録**。記録が無いことは証拠なしではなく、§4.2.1a の表で扱う） | DB（G1 と別の媒体） |
 | G3 | **診断だけ**（改訂 6）。現 master の継続記録が自分の copy_id を `left_copy_id` として名指しているかを、起動後に 1 回 probe できる。**peer protocol に認証が無いので、結果は `left_guard` の状態に使わない**（解除にも立てるのにも使わない。stats と alert の文面だけ。§4.2.1） | 後継の DB（未認証の観測） |
 | G4 | 証拠の媒体のどれかが**読めない・破損している**（marker のファイルの I/O エラー・crc 不一致・ディレクトリの不整合、状態記録 `__flare_repl_copy_state` の読み取りエラー・checksum / digest 不一致） | — |
@@ -541,7 +552,7 @@ digest = H("flare/copy_state/v1" ‖ 上の全項目)   （§3.1.1 の符号化�
     `kind = left_pending`・`hid` に統合し、別キーは持たない。以後 G2 = この記録の `left_*`）。P0 は窓の前・L を決める前で `latest == L` を損なわない。
     F4 の marker は `fenced`（hid・copy_id・E・L・digest）。DB の記録は `left_pending` のまま（fence 後に DB へ書かない）。
     「DB の `left_pending` + 有効な marker `fenced`」が満たされた状態。
-  - install（H5）: `left_* → replica`（新しい copy_id・gen+1）を H5 の 1 batch に含める。unfence（V1'）: `left_pending → serving`（同じ E、gen+1）を marker の解除の順序の中で。
+  - install（H5）: `left_* → replica`（新しい copy_id・gen+1）を H5 の 1 batch に含める。fence 前の取消（`left_pending_cancel`、§4.2.2 の 3）: `left_pending → serving`（同じ E、gen+1）を取消の batch で。**fence 後に `serving` へ戻る遷移は無い**。
   - ふつうの master の crash・再起動: 記録は `serving`（E）のまま。**遷移が起きていないので、書き換えも不在もない**。
 - **seq 束縛**: `seq_before` は記録を書く batch の直前の `latest_sequence_number`、`n_ops` はその batch の操作数。遷移は書き込み gate の内側（または Master になる前で他の書き込みが
   無い時）で行うので `seq_before` は確定する。open の検査: `latest >= seq_before + n_ops`（満たさない = 記録より古い状態に巻き戻っている疑い → `broken`）、
@@ -621,54 +632,49 @@ install（D18）の前提は HOLD-A `left_evidence_unknown`（旧コピー無変
   `serving` の旧コピーに Master の role が来たときの経路は**今と同一**（上の表のとおり。P6 は挙動を変えない）。したがって (a)(b)(c) は P6 の前後で変わらず、P6 は今より弱くならない。
 - **P6 が足すもの**: (i) 継続の印のある窓で fence された旧 master（`left_*`）が、marker / 記録を失っても Master にも promotion にもならず、writes を受けない（`left_guard`）。(ii) その旧 master を、grant・後継の確認・`latest == L`・
   pin の 3 者の証拠で Slave として継続させる（作り直さない）。**(ii) は Slave の role を与える経路で、Master の権限は与えない**。
-- **P6 が Master の権限を与える唯一の経路は rollback（V1'、`left_fence_release`）の unfence** で、`left_pending → serving` に戻す。fence 中に未計画 failover が起きていれば、unfence は権限を失った master を戻してしまう。
-  改訂 8 の「同じ process の中だけ」は**再起動しか排除しない**（reviewer 指摘）。旧 process が生存したまま failover が進み、古い release が届く競合は、`(hid, copy_id, E)` の一致では排除できない
-  （それは古い handover 試行を指すだけで、今の権限を証明しない）。そこで unfence を **R-U1〜R-U5** に置き換える。
-  **P6 の権限の根拠は、既存の窓の世代 `g`（flared が `fence_install` で永続化し、全 flared が強制する）と、flared が自分で数える短い期限だけ**で、P7 の `master_term` は使わない。
+- **P6 は Master の権限を戻す経路を一つも持たない（改訂 11。unfence の取り下げ）**: 改訂 8〜10 は rollback（V1'、`left_fence_release`）の unfence を P6 が与える唯一の権限とし、R-U1〜R-U5（世代・同一 process・権限喪失の観測・nonce の 2 段・failover の `g'` の義務づけと `W` の待ち）で守った。**この守りは、旧 process の時計が実時間に対し `1/f` 以上の速さで進む（A-CLK）という仮定に依存する**。クラウド VM・Kubernetes node は一時停止・live migration されうる。flared の全ての時計（MONOTONIC / BOOTTIME / REALTIME）が止まり補正もされない場合、`W` の実時間の経過は保証できず、遅延した release の commit が後継の公開後に旧 master を unfence しうる。この仮定は flared の中から検出も測定もできず、環境の保証も得られない。**時計・lease・nonce の期限・世代のどれにも安全性を頼らず、fail closed にする**（改訂 10 の Q-P の代替）。R-U1〜R-U5・nonce・`D`・`W`・`f`・`m`・`g'` の義務づけ・`superseded`・3 時計の検査と、その E2E・定数・V17 の時計の項は**全部削除**した。
 
-  **今のコードの事実（R-U の前提、V17 で再確認）**:
-  - flared: `fence_install g` は `g < stored` を `stale_leader` で拒否し、`g > stored` で永続化する（`storage_rocksdb_handover.cc` の `history_fence_install`）。`open` / `fence_report` / `seal` / `arm` / `discard` と窓の map は、flared の排他ロックの中で `op.g == stored_gen` を検査する。
-  - operator が `g` を**採番して install する経路は 2 つだけ**: 窓の開始（`windowEnsureGen`、`Handovers.lean:849`、参加者 = 旧 master・後継・replica へ install）と、窓の takeover（`windowTakeover`、同 1081-1087。旧 master を含む全参加者へ install）。起動した node は `node add` で台帳の世代を受ける。
-  - **窓と無関係の未計画 failover（通常の reconcile が replica を昇格する）は、世代を採番せず、旧 master の node へ install もしない**。世代は failover では上がらない。したがって、fence した窓の `g` と旧 master の `stored_gen` は failover の後も一致したままになりうる。
+  **R-NR（fence の後は release で権限を戻さない）**:
 
-  **R-U1（世代の束縛）**: `left_fence_release` と `left_fence_release_begin`（R-U4）は窓の世代 `g` を運ぶ。flared は排他ロック（`_mutex_wholelock`、fence の marker の遷移と同じ区間）の**中**で `g == stored_gen` を検査し、`g < stored_gen` は `refused:stale_leader`、`g > stored_gen` は `refused:not_installed`、`g == 0`（legacy）は `refused:gen_required`。いずれも旧コピー無変更。
-  別の leader の `fence_install g'`（takeover または R-U5 の failover）がこの node へ届いていれば、古い release はここで必ず拒否される。release と install の順序は**この node の排他ロックで線形化**される。
+  **R-NR1（fence 点。operator、台帳）**: 継続の印のある窓の **fence 点 = `demoting` entry（hid・gen・binding・V1 intent）を台帳に書く CAS**（既存の順序: V1 の publish より前に書く）。operator は fence 点の後、旧 master を**「fence 済みかもしれない」**と扱う。H1 を受け取ったか（応答の喪失、F4 は durable で F5 だけ失った場合）、fence 命令が処理されたかを区別しない（区別できない状態を安全側に倒す。fence を報告した場合は必ずこれに含まれる）。fence 点より前の abort は R-NR2 の `left_pending_cancel`（§4.2.2 の 3）の範囲で、旧 master は fence されていない。
 
-  **R-U2（同一 process、改訂 8 を維持）**: `fenced_by_this_process`、marker `state = fenced` と `(hid, copy_id, E)` の一致。再起動をまたいだ `left_pending` は `unfence_after_restart`（HOLD-A）。これは R-U1 の**代わりではなく追加の条件**で、R-U1 は process が生存している場合の競合を受け持つ。
+  **R-NR2（flared。durable かつ局所、時計を使わない）**: `fence_started(hid)`（メモリ。F1 の入口で立てる）または marker が `fenced` / `hold:*` の間、flared は次を**無条件に**拒否する（旧コピーの LS は不変、`left_fenced_refused` を返す、stats と alert）:
+  (a) Master の role の割り当て・`promote`（`left_guard_check()` の②）。(b) 自分をこの partition の master とする map（**V1' 型の tagged map を含む**。`g`・`map_version` の大小に関わらない。③）。(c) release 型の命令（廃止した `left_fence_release` / begin / commit は存在しない命令として `refused:release_unsupported`）。(d) user write・local read（④、従来）。
+  **解除は完了した install（§6）か人が承認した discard / rebuild（§4.2.2 の 1・2）だけ**。判定が見るのは durable な marker（再起動をまたぐ）と、この process のメモリ（`fence_started`）だけで、flared の排他ロックの中で評価される。**時計・lease・世代・nonce・メッセージの到着順や遅延のどれにも依存しない**: 一時停止・分断・再送・順序の入れ替えで任意に遅れた V1'・release・Master の map は、いつ届いても同じ状態に当たって拒否される。`fence_started` で F4 が未完のまま process が落ちると、再起動後は marker `pending` で `left_guard_broken`（§4.2.3。人の承認）。process が生きていれば再送の fence が冪等に完了する。
 
-  **R-U3（flared 自身が観測した権限の喪失、メモリ・sticky）**: fence を受けた process が、**V1 より新しい map（`node_map_version` が大きい）で、この partition の master を自分以外の node にするもの**（窓の V1' は自分を master にするので該当しない。窓の V2 は commit 済みで rollback は無い）を適用したら、`authority_superseded` をメモリに立てる。
-  立った後の release / begin は `refused:authority_superseded`（旧コピー無変更。process の再起動までは解除されず、再起動後は R-U2 で拒否）。**partition の master を割り当てない map（未割り当て）や、他 partition の変更では立たない**（不要な拒否を避ける）。
-  これは R-FROZEN と矛盾しない（メモリだけ。永続化しない）。**これだけでは足りない**: 旧 master が partition の外れで map を受け取れない間に failover が進む場合を防げないので、R-U1・R-U4・R-U5 が必須。
+  **R-NR3（operator。fence 点の後の abort の扱い）**: 印のある窓が fence 点の後に abort する（下の R-NR6 の表の各経路。takeover の `recover` の roll back の行を含む）とき、operator は:
+  (i) **V1' も release も送らない**（`runHandovers` の V1' の唯一の関所 `act == .send`（`Handover.rollbackDue`）に guard を足す。印の無い窓・legacy には何もしない）。
+  (ii) successor の `discard g hid` を**今と同じに確認する**（discard の成功はその hid の commit を永久に不可能にする。discard が確認できなければ entry は halt し、再度問う）。
+  (iii) 台帳 `leftCopy.state := abortedAfterFence`（この hid の証拠は死んだ。grant は出ない。`PromotionEvidence` はこの旧 master を昇格の候補にしない）。alert。
+  (iv) partition の master は**通常の経路**が決める: (iv-a) successor（または次の候補）が ready なら、既存の `windowReHandover`（旧 hid の記録を discard → 新しい hid・E' の fresh window。V1 は保たれ、旧 master は fenced のまま）。**fresh window はこの旧コピーに継続の印を持たない**（P0 は fence 後の DB 書き込みで L が動くので不可。hid を跨ぐ marker の付け替えは P6 の範囲外）。(iv-b) ready な候補が無ければ entry は halt（何も送らない）し、**通常の failover の規則**が決める（P6 は待ちも世代の義務も足さない）。
+  (v) 旧コピーは HOLD-A（`aborted_after_fence`。新しい master の記録の hid・L と marker が合わず D9 `other_window` でも止まる。sticky、R-FROZEN で無変更）。**戻る道は 2 つだけ**: 継続の fenced install（committed な窓の記録が旧コピーを名指すとき。この hid は discard 済みで commit しないので、abort の後に使える継続は無い）、または人の承認の rebuild（別の data_dir・別の copy_id、§4.2.2・§8.2。Q-B）。
 
-  **R-U4（release を 2 段にして、権限の確認と commit の間を flared の期限で閉じる）**:
-  1. `left_fence_release_begin(hid, g)`: flared は R-U1〜R-U3 を検査し、通れば **nonce `n`（128 bit、乱数）を生成してメモリに持ち**（`hid`、`g`、`n`、**自分の単調時計での期限 `now + D`**）、`n` を応答する。何も永続化しない。未決の begin は 1 つだけ（新しい begin が古い `n` を捨てる）。
-  2. operator は、`n` を受け取った**後**に、(i) lease を確認し、(ii) 台帳（`status.handoverFence` と窓の entry）を **CAS で `releasing`（`n`、`g` を記録）に進める**。CAS の条件は「台帳の世代 `== g`、holder が自分、entry の hid・state（`rollingBack`）が期待どおり、`leftCopy.superseded` が無い」。別の leader が `g'` を採番していれば CAS は失敗し、release は送られない。
-  3. `left_fence_release(hid, g, n)`: flared は**排他ロックの中で**、R-U1（`g == stored_gen`）・R-U2・R-U3（`authority_superseded` なし）・`n` 一致・**単調時計で期限内**を検査し、全部通れば §4.1 の unfence 順序（marker を `released` → P0 の予約キーを削除 → marker を削除 → 状態記録 `left_pending → serving`（gen +1）を同じ batch → gate を開く）に進む。`n` は使い切り（成功でも拒否でも消費）。期限切れ・`n` 不一致・遅延して届いた古い release は `refused:release_nonce`。
-  - **この 2 段が閉じるもの（時間の論証）**: 古い leader A が commit を送るには、(a) A の begin に対する `n` を flared が生成し（時刻 `t_n`）、(b) その後に A が台帳 CAS に成功し（`t_A > t_n`）、(c) commit が flared に **`t_n + D` までに**届く必要がある。別の leader B が failover のために `g'` を採番した CAS の時刻を `t_B` とすると、`t_B < t_A` なら A の CAS は世代の条件で失敗する（commit は送られない）。`t_B > t_A` なら flared の期限は `t_n + D < t_A + D < t_B + D` で、**B が `t_B` から `D`（+ 単調時計の速度差の余白 `release_margin`）だけ待てば、A の commit は flared の期限で必ず拒否される**。begin が遅延して届く場合は `n` が `t_n` に生成されるので、遅延は上の不等式に効かない（遅延した commit は期限で拒否）。**時計の絶対値の同期は不要で、期間の長さだけを使う**（flared の `D` と B の待ちは別の時計の経過時間。速度差は `release_margin` で吸収）。
-  - `D`（flared の nonce の期限）、`release_wait_factor` `f`、`release_margin` `m` は**レビュー済みの定数**（§13.3 の表に追加。段 0 の V17 で測定。初期案 D = 5 秒、`f = 2`、`m = 1 秒`、**W = f·D + m = 11 秒**。**未測定**）。実行時の knob ではない。
+  **R-NR4（未計画 failover と P6）**: 旧 master が fenced の partition の未計画 failover は**今のまま**（世代の採番・install・待ちを足さない）。別の master が昇格しても、旧 process が生きていて古い V1'・Master の map・release を後から受け取っても、R-NR2 で拒否される。旧コピーは R-NR3 (v) と同じ（HOLD → 人の承認の rebuild）。
 
-  **R-U5（operator への必須要件: failover は世代を上げ、旧 master へ届かせる。新しい依存）**: 窓の台帳 entry（`leftCopy.state ∈ {fenced, rollingBack, releasing}`、つまり**旧 master が fenced で、unfence されうる**partition）に対して、**窓の外の経路**（通常の reconcile の未計画 failover、別 leader の takeover 以外の昇格）が別の master を昇格させるときは、map を公開する**前に**:
-  1. `windowEnsureGen` で新しい世代 `g'` を CAS で採番する（takeover と同じ。lease 確認つき）。
-  2. `fence_install g'` を **旧 master の node**・後継・replica へ送る（`windowInstall`）。旧 master が応答（`installed` / `already`）すれば、以後その node では `g` の release は R-U1 で拒否される（**原子的に束縛された**）。
-  3. 旧 master の node が**応答しない**（または応答が確認できない）ときは、**Pod の状態（消滅・UID の変化・Terminating・node の NotReady）を安全の根拠に使わない**（改訂 10。force delete や node / API の分断では、Pod が API から消えても旧 process は生き続け、nonce が未失効なら送信済みの commit が遅れて届く）。
-     - **entry の state が `releasing`（commit が既に送られうる）なら**: 手順 1 の `g'` の CAS（手順 4 の `superseded` を同じ CAS で記録）が**完了してから `W = f·D + m` が operator の単調時計で経つまで map を公開しない**（待ちの起点は operator 自身の CAS 完了。台帳に記録された別の leader の時刻は使わない）。待ちの間に新しい leader へ交代したら、新しい leader は**自分の CAS 観測から `W` を数え直す**（長くなる側にだけ誤る）。
-     - **entry の state が `fenced` / `rollingBack`（`releasing` の CAS がまだ成功していない）なら**: `g'` の CAS と同時に `superseded` が記録され、以後の `releasing` の CAS は R-U4-2 の条件で失敗する。commit は**誰にも送られない**ので、待ちは**要らない**（install が届かなくても昇格してよい。旧 process が begin に nonce を返しても、operator が CAS できないので commit は無い）。
-     - **根拠（時間の論証、`t` は実時間）**: commit が flared で受理されるには、nonce の発行（`t_n`）→ 台帳の `releasing` CAS（`t_A`）→ commit の送信、の順で、flared の単調時計で `t_n` から `D` 以内に着く必要がある。B の `g'` CAS の時刻を `t_B` とすると、CAS は全順序なので `releasing` の entry を見た B では `t_n < t_A < t_B`。flared の時計が実時間に対し最大 `f` 倍遅いとき（A-CLK）、nonce は実時間で `t_n + f·D` までに必ず期限切れで、`t_n + f·D < t_B + f·D`。B の待ちは `t_B` より後に始まるので、**B が map を公開するとき、発行済みの全 nonce は旧 process の時計でも期限切れ**。メッセージの遅延は期限の検査が flared の受信時に行われるので効かない（遅れるほど拒否される）。`m` は operator の CAS の完了の観測遅れと、タイマーの粒度の吸収。
-     - **A-CLK（仮定、明記）**: 旧 process が動いている間、その CLOCK_MONOTONIC / CLOCK_BOOTTIME は実時間の `1/f` 以上の速さで進む。保証するのは (i) `f = 2` は NTP のスルー（±500 ppm）より 3 桁大きい余裕、(ii) SIGSTOP・スケジューラの停止の間も単調時計は進む（停止は期限を延ばさず、復帰した commit は期限切れ）、(iii) flared は 3 つの時計（MONOTONIC / BOOTTIME / REALTIME）の**どれかが `D` を超えて進んでいれば**拒否（VM の一時停止・suspend の後の時計の補正による跳びは拒否にしか働かない）。**保証しないもの**: 旧 process の動く VM / コンテナの**全ての時計が実時間に対し止まり、補正もされない**ハイパーバイザーの一時停止。これは flared の中では検出できず、**証明する根拠はこの設計には無い**。残るリスクとして Q-P で提示する。
-     - **プロセス停止を証明する別の根拠は有るか**: ここには無い。operator は node の隔離（STONITH）、ボリュームの detach、container runtime への到達を持たない。API の Pod の削除は kubelet の確認を待たない force delete で成立し、証明にならない。kubelet が報告した container の terminated 状態（pod UID・container ID が一致）は終了の証拠になりうるが、分断の最中は得られず、RBAC と状態の鮮度の検査が増えるので **P6 は採用しない**（W の待ちで足りる）。将来 P7 の `master_term` が入れば、flared 自身が古い release を拒否できるので待ちは不要になりうる（P6 は依存しない）。
-     - どの条件も満たせない間は昇格しない（可用性より安全性。alert `FlareFailoverWaitsForFencedOldMaster`、待ちの残りを `reason` に出す）。
-  4. 台帳 entry に `leftCopy.superseded = { g', E_new }` を**昇格の map の公開前に**同じ CAS で記録する。以後の `releasing` の CAS は拒否される（R-U4-2）。
-  **R-U5-6（費用、`D = 5 s`）**: 旧 master が fenced の partition の未計画 failover が遅れるのは、**`g'` が旧 master に届かず、かつ `releasing` の entry だった場合だけ**で、最大 `W = 2×5 + 1 = 11 秒`（`g'` が届けば 0、`fenced` / `rollingBack` でも 0、entry が無い partition も 0）。改訂 9 の「待つ or Pod の消滅」と比べると、Pod が消えたときの短縮が無くなる（待つ時間そのものは増えない）。`D` を小さくすると W は線形に短くなるが、rollback の 2 段の往復（begin → 台帳 CAS → commit）が `D` に入る必要がある（V17-4 / V17-5 で測る。往復は通常 1 秒未満）。
-  この義務は **entry が無い partition には何も足さない**（通常の failover の経路・遅延は今のまま）。P6 の有効化前（continuation の印が出ない間）は entry が無いので影響なし。
-  **範囲外**: 非 K8s 版の flarei の failover は窓の台帳を持たない（窓・`continuation` の印は operator だけが出す）ので P6 の対象外。operator が無い構成で fenced コピーは作られない。
+  **R-NR5（残る限界、隠さない）**: P6 が足すのは拒否だけで、Master の権限の出どころは今と同じく index の map（§4.2.1b.1 の (c)、P7）。**fenced のコピー**は R-NR2 で (c) の影響を受けない（`serving` のコピーには残る）。
 
-  **release が通る条件（まとめ）**: 世代が今の `stored_gen` と一致し（R-U1）、同じ process で（R-U2）、権限の喪失を map で見ておらず（R-U3）、flared が `D` 以内に自分で発行した nonce を返し（R-U4）、その間に operator が台帳の世代・holder・`superseded` なしを CAS で確認している（R-U4-2）こと。
-  **failover が起きたあと**は、旧 process が生きていても、(i) failover の `g'` が node に届いていれば R-U1 で、(ii) map が届いていれば R-U3 で、(iii) どちらも届かなくても B は（`releasing` の entry なら）`W` を待ってから map を公開するので、公開の時点で発行済みの nonce は全て期限切れで R-U4 の期限により、release は拒否される（**Pod の消滅・UID の変化は判定に使わない**）。`fenced` / `rollingBack` の entry は B の CAS が以後の `releasing` を拒否するので commit が存在しない。拒否後、旧 master は `fenced` のまま**書き込み不可・Master にならない**（`left_guard`、R-FROZEN）。
-  再合流は継続ではなく、**今の経路**（`epoch_mismatch` → staged rebuild。`left_*` のコピーの作り直しは §4.2.2 / Q-B の人の承認。別 data_dir・別 copy_id、旧コピーは承認まで無変更）。**費用**: 印のある窓の rollback と failover が重なったときだけ、今の自動 rebuild が人の承認になる（頻度は低い）。
-  **残る限界（隠さない）**: release が先に flared で適用され（その時点で旧 master は A の有効な権限の下の master）、その後に B が failover する場合は「生きている master の failover」で、今の flare と同じ（旧 master は新 epoch の map / `epoch_mismatch` で Slave になる。P6 は弱くしない）。
-  この順序は node の排他ロックで線形化される。B は `releasing` の entry を見たら、旧 master を「fenced で安全」と扱わず、この場合として扱う。
-  `D` の期限を超える停止（旧 process の SIGSTOP など）は `D` の検査が単調時計なので、停止の間の経過も数える（停止から戻った commit は期限切れ）。
-- **P6 は P7 に依存しない**: Master の権限を与える経路が R-U で閉じているため。P6 の有効化・段の順序は P7 を待たない。ただし **P7 が無い間、(c) は残る**ことを §14 と E2E に明記する。
+  **R-NR6（可用性の費用。fence の後の abort は旧 master に戻らない）**: 窓のプロトコル（`handover-window-operator.md`）の rollback / abort の各経路で、今と P6 の違い。
+
+  | 経路（V1' の送信元） | 今（**印の無い窓**。**変更しない**） | 印のある窓、fence 点の後（P6） |
+  |---|---|---|
+  | 窓の中の fence / re-validation / seal（`tail_behind` を含む）/ replica gate の失敗（`windowSeq` → `.rollBack`） | `rollingBack` → successor の discard を確認 → **V1' を全 pod へ**（`rollbackPublishMs` = 5 s 以内）→ 旧 master が Master に戻る → 後の retry | discard を確認 → **V1' は送らない** → `abortedAfterFence` → fresh window（re-handover）または halt → failover。旧 master は fenced のまま、旧コピーは人の承認の rebuild |
+  | 窓の中の re-arm の失敗（V2 の前） | 同上 | 同上 |
+  | V2 が昇格の gate に拒否される（replica の commit の前、`aborted` + `.send`） | 同上 | 同上 |
+  | takeover の `recover`: sealed + 旧 master が生存・期限超過 / open・none で旧 master が V1 / discarded（いずれも roll back の行） | V1' | **re-handover（既存の `reHandover` の分岐）または halt**。V1' は送らない |
+  | takeover: committed（V2 を先へ）/ sealed で旧 master が不在・期限内（V2 を続ける）/ 旧 master が Terminating・UID 不一致（re-handover または abandon） | V1' ではない | **変わらない**（V1' を使わない行は P6 でも同じ） |
+  | fence 点より前の abort（windowPre の失敗。V1 を送っていない。`requested` → abandon） | V1 が無いので V1' も無い（successor の discard だけ） | **変わらない**。P0 済みなら `left_pending_cancel`（記録の取消だけ。旧 master は Master のまま） |
+  | legacy の ordered handover・replica の継続・印の無い窓（有効化の前は全ての窓） | V1' の rollback | **変わらない**（印が無いので guard は何もしない） |
+
+  **費用の定量**（数値は未測定のものを V18 で測る。仮の値を事実として書かない）:
+  (1) **partition の書き込み不可の時間**: 今は abort で `T_discard + rollbackPublishMs（≤ 5 s）` の後に旧 master が戻る。P6 は fresh window の完了（`T_discard + T_re-open + fence_report + seal + V2`）までで、**re-open（E' の発行・gate の事前計算）が書き込み停止の中で走る**（今は窓の前の「時間が自由」な pre-window で行う）。この差は未測定（V18-2）。候補が ready でなければ halt → failover まで master 不在が続く（今は 5 s 以内に戻る）。
+  (2) **旧コピーの rebuild**: 今の abort は旧 master が Master のまま残り rebuild は無い。P6 は人の承認つきの rebuild（47 GB で 1 台 13〜30 分・ディスク 2 倍、300 GB で 1.4〜3.2 時間、§12）。その間 Active な slave が 1 つ少ない。**ただし今の窓が成功した場合も旧 master は rebuild されるので、「abort の後の旧コピー」が今の「成功した窓の後の旧 master」と同じ扱いになる**（abort だけが rebuild を増やす）。
+  (3) **頻度**: 影響を受けるのは**印のある窓が fence 点の後に abort した場合だけ**。窓は pre-window で検証されてから V1 を送るので多くない見込みだが、abort の頻度はこのリポジトリでは未測定（V18-1）。
+  (4) **下げる手段**（採否は段 3 で決める。安全の根拠ではない）: operator は、fence 点の前の確認（successor が Ready、R4 の gate、replica の追従）が揃っている窓にだけ継続の印を付ける。partition ごとに印を付けない（今の経路のまま、今の rollback を保つ）ことも可能。
+
+  **release が戻る条件は無い**。fence の後に旧 master が Master に戻る経路は、P6 には存在しない。
+
+
+- **P6 は P7 に依存しない**: P6 は Master の権限を与える経路を持たない（R-NR）ので、P7 の `master_term` も権限の鮮度ゲートも前提にしない。P6 の有効化・段の順序は P7 を待たない。ただし **P7 が無い間、(c) は `serving` のコピーに残る**ことを §14 と E2E に明記する。
 
 **3. 別 Issue（P7 案）「flared の master 権限の鮮度ゲート」**: 未計画 failover 一般の問題（旧 master の再起動・古い map・誤った Master 割り当て）。P6 から切り離して起票する（**起票はユーザー確認待ち**、Q-O）。
 P6 の設計書はここに概要だけを置き、P7 の承認・実装を前提にしない。
@@ -687,7 +693,7 @@ P6 の設計書はここに概要だけを置き、P7 の承認・実装を前�
   `max_master_term_seen` を持つ flared にだけ検出される（巻き戻しの検出は flared が一度は新しい term を見ていることが前提）。
 - **移行**: map 形式の追加は後方互換（旧 flared は無視）。writer（flared が term を記録）→ index が term を出す → reader（強制）の 3 段。有効化は別の承認。
 
-**5. この節の E2E と検証**: §13.2 の `…-restart-after-failover-*`（今の挙動の特性化と、P7 の受け入れ試験の区別）、`…-unfence-after-restart`、`…-unfence-after-failover-*`（R-U1〜R-U5）。V16（新、段 0）: 上の表のコード確認を、実際の flared の
+**5. この節の E2E と検証**: §13.2 の `…-restart-after-failover-*`（今の挙動の特性化と、P7 の受け入れ試験の区別）、`…-abort-after-fence-*`、`…-fenced-master-refused-restart`、`…-pre-fence-cancel`（R-NR1〜R-NR6）。V16（新、段 0）: 上の表のコード確認を、実際の flared の
 ログ・統計で再確認する（失敗時の挙動、boot shift の順序）。
 
 #### 4.2.2 `left_guard_unknown` の解除（これ以外では消えない）
@@ -748,9 +754,10 @@ G2（があれば）と一致する。**証拠があるのに満たされない*
    H5 の予約キー（hid・grant_id 一致）が有るので install 済みと判って marker を片づける（G1 だけが残っても、H5 が有れば満たされる）。
 2. **人が承認した discard / rebuild**: 既存の `FlareCopyDiscardApproval`（UID 束縛・期限・1 回限り、§8.2）の承認で、旧コピーを retained にして作り直す、
    または捨てる。新しいコピーは `new_copy_identity` で別の copy_id を持つので、G1〜G3 は新しいコピーに対して立たない。承認が無い限り flared は自分では消さない。
-3. **窓の rollback（V1'）**: 後継が commit していない（記録も pin も無い）ときの、hid つきの operator 命令 `left_fence_release` だけ。順序は
-   「marker を `released` にして durable → G2 を削除 → marker を削除 → gate を開く」。どこで落ちても marker か G2 が残るので `fenced` のまま（安全側）。
-   **marker が無い・読めないコピーには `left_fence_release` は効かない**（解く対象が信頼できないので、上の 1 か 2 だけ）。
+3. **（改訂 11 で置換）fence の後の窓の rollback による解除は無い**。`fence_started` 以降に marker・G2 を戻す命令は存在しない（`left_fence_release` は取り下げた。受け取っても `refused:release_unsupported`）。fence の後の解除は上の 1（完了した install）と 2（人が承認した discard / rebuild）だけ。
+   **fence の前に窓が終わった場合だけ**（marker が `pending` で、この process が `fence_started` を立てていない）、hid つきの operator 命令 `left_pending_cancel` が P0 の記録（`left_pending → serving`、同じ E・gen+1）と `pending` marker を取り消す。これは**記録の取消で、Master の権限を戻す操作ではない**（fence 前の旧 master は map のとおり Master のままで、cancel はその権限に何も足さない）。順序は「記録を `serving` に戻す batch → marker を削除」。どこで落ちても marker か記録が残り、`serving` + marker の不整合は `broken`（§4.2.1a の表、人の承認）で安全側。cancel と fence は flared の排他ロックの中で全順序になる: cancel が先なら後の fence は `refused:no_p0`、fence が先なら cancel は `refused:fence_started`。hid が違う cancel・fence 後の cancel は拒否。`pending` の上の新しい P0（`fence_started` が無いときだけ）は上書きできる。
+   **marker が無い・読めないコピーには効かない**（対象が信頼できないので、上の 1 か 2 だけ）。
+
 
 **operator の分類は追加の層**: operator は引き続き、`lastMasterHistory` が E' の master と違う旧コピーを promotion の候補にしない（`PromotionEvidence`、
 段 3 の単体）。しかしそれが破れても（誤った割り当て・別の operator・手動の操作）、flared が ②③④ で拒否する。逆に、flared の拒否を operator が
@@ -884,7 +891,7 @@ retained にして新しいコピーを作る）へ流すと、原因の調査�
 | batch の後・メモリ更新の前 | 旧 master の kill | E'・cursor S の通常の follower として再開（H5 で `already`） |
 | batch と `COPY_ID` ファイルの間 | 旧 master の kill | `copy_identity_consistent == false` → HOLD、alert |
 | 追いつき中 | 旧 master・後継の kill | 通常の follower の再開。後継が再起動したら pin は marker から復帰 |
-| fence の F1〜F4 の途中（§4.1） | 旧 master の kill | 応答していない。operator は H1 を受け取らず rollback。marker が残っても冪等な再 fence か `left_fence_release` |
+| fence の F1〜F4 の途中（§4.1） | 旧 master の kill | 応答していない。operator は H1 を受け取らないが fence 点の後なので V1' は送らない（R-NR1）。marker（`pending`）が残っても、process が生きていれば冪等な再 fence で完了。再起動後の `pending` は `broken`（人の承認）。abort なら `abortedAfterFence`（HOLD-A） |
 | fence の F4（marker durable）と F5（応答）の間 | 旧 master の kill・応答の喪失 | marker は durable。再送の fence は marker の L を返す。marker 無しで応答した状態は作れない |
 | confirm の後・install の前（§6.2） | 後継の kill・failover・latch の期限切れ・旧 master の停止 | install 前に期限を過ぎれば HOLD（無変更）。期限内に install して後で epoch が進めば `reswitch_after_install`（§6.2 の表、データ不変） |
 | API 不通（grant 前〜HOLD） | operator / API | wait → HOLD `no_grant`（sticky、無変更、§8.2） |
@@ -1067,7 +1074,8 @@ HOLD は再合流を中止し、旧 master を **master / 書き込み可能に�
 | **同じ PVC で pod を作り直す（rolling）** | 主な対象。pod UID・boot_id・IP は変わるが、copy_id・incarnation・`LEFT_FENCE` は残る。判定は copy_id と `latest == L` で、pod の同一性には依存しない |
 | **PVC が作り直された・別のコピー** | 空、または copy_id / incarnation が違う → D8（HOLD または空なら skip） |
 | **replica が欠損している**（Active な slave が足りない） | 再合流の判定には影響しない（旧コピーは冗長度を増やす）。HOLD の解除は人の承認（§8.2）で、discard-before-copy は Active な slave 2 つ以上が必要（§11）。足りなければ HOLD のまま alert、**discard しない** |
-| **rollback（V1'）で旧 master が master に戻る** | 後継は commit できず記録も pin も無い。旧 master は `left_fence_release`（marker の削除を durable にしてから gate を開く、§4.1）で epoch E のまま master を続け、再合流は起きない |
+| **abort（fence の後）で旧 master が master に戻る** | **戻らない**（改訂 11）。継続の印のある窓が fence 点の後に abort しても、operator は V1' も release も送らず、flared は `fenced` の間 Master の role・自分を master にする map（V1' 型を含む）・release 型の命令を拒否する（R-NR2、時計を使わない）。旧コピーは fenced のまま（HOLD-A）、master は fresh window か failover が決め、旧コピーは fenced install か人の承認の rebuild だけで戻る（§4.2.1b.2 の R-NR3・R-NR6）。**印の無い窓の rollback（V1'）は今のまま** |
+| **fence の前に窓が終わった** | 旧 master は fence されておらず Master のまま。P0 済みなら `left_pending_cancel` が記録だけを戻す（権限に関与しない。fence と排他ロックで全順序、§4.2.2 の 3） |
 | **旧 master が rejoin 中に再起動** | install の前なら同じ判定をやり直す。後なら通常の follower（H5 で `already`） |
 | **staged rebuild が既に始まっている** | D1 で再合流しない（skip）。再合流が HOLD になった後の rebuild は §8 の規則 |
 
@@ -1085,7 +1093,7 @@ HOLD は再合流を中止し、旧 master を **master / 書き込み可能に�
 - **Q5 原子性**: install は 1 回の synced batch + ロックの中の再確認。ファイルとの間の落ち方は identity 不整合で HOLD。
 - **Q6 fail closed**: 決定表のどの行も「何も書かない」か「書く前に止める」。HOLD は旧 master を書き込み可能にしない。marker が無い・読めない再起動も、
   継続しない・書き込めない・master にならない（**flared 自身の INV-LG**、§4.2）。install 後の HOLD も、データ不変の E' の遅れた follower（§8.1）。
-- **Q7 新しい権限が無い**: master を作らず map も変えない。昇格・割り当ての規則は不変。operator の grant は再合流の許可で、
+- **Q7 新しい権限が無い**: master を作らず map も変えない。**fence の後に旧 master を Master に戻す経路も無い**（改訂 11、R-NR）。昇格・割り当ての規則は不変。operator の grant は再合流の許可で、
   master の許可ではない。
 
 **守らないもの**: 旧 master の「replica だけが持つ補助状態」とのずれ（確認 V5）、再合流の後の通常の replica の障害、複数 hop。
@@ -1197,17 +1205,18 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 - **V9（新）**: fence の F1〜F5（§4.1）の遅延、特に marker の fsync（rename + ディレクトリ、固定領域 + fdatasync の両方）が窓の予算に収まるか。
 - **V10（格下げ）**: §4.2 の INV-LG の網羅の確認。master の役割を受ける・user key を書く経路が `left_guard_check()` の 4 か所（open・role・map・書き込みの関所）以外に無いことの列挙。見つかれば検査を足す（**保護は V10 の結果に依存しない**）。
 - **V12（新）**: `history_commit` の実際の書き込み（master_id・incarnation・copy_id の世代）を、§3.1.2 の許可表と突き合わせる。
-- **V13（新）**: (1) `__flare_repl_copy_state` の書き方（role / fence / install / unfence の**全遷移が同じ batch**であること、role を DB の外にも持つ経路の列挙と、記録の後に書く順序、`is_reserved_key` への追加、stream / snapshot の対象外）、(2) **予約キー・DB を消せる経路の全列挙**（`flush_all`、DeleteRange、CF の drop、restore、snapshot / reseed / DB swap）と、各経路が記録を保護する・copy_id を回転すること、(3) `paranoid_checks` / `verify_checksums` で破損が Corruption になること、(4) §4.2.3 O1 の RocksDB recovery と**自動 flush / compaction が sequence を進めない**こと（§4.2.0 の LS の前提）、O0〜O4 の間に flared が DB へ書く経路が無いこと、(5) role / map の適用が書く永続状態の全列挙（§4.2.0）、(6) `seq_before` / `n_ops` が gate の内側で確定すること。**記録を遷移と同じ batch に置けない遷移が見つかったら出荷しない**（§4.2.1a）。
+- **V13（新）**: (1) `__flare_repl_copy_state` の書き方（role / fence / install / `left_pending_cancel` の**全遷移が同じ batch**であること、role を DB の外にも持つ経路の列挙と、記録の後に書く順序、`is_reserved_key` への追加、stream / snapshot の対象外）、(2) **予約キー・DB を消せる経路の全列挙**（`flush_all`、DeleteRange、CF の drop、restore、snapshot / reseed / DB swap）と、各経路が記録を保護する・copy_id を回転すること、(3) `paranoid_checks` / `verify_checksums` で破損が Corruption になること、(4) §4.2.3 O1 の RocksDB recovery と**自動 flush / compaction が sequence を進めない**こと（§4.2.0 の LS の前提）、O0〜O4 の間に flared が DB へ書く経路が無いこと、(5) role / map の適用が書く永続状態の全列挙（§4.2.0）、(6) `seq_before` / `n_ops` が gate の内側で確定すること。**記録を遷移と同じ batch に置けない遷移が見つかったら出荷しない**（§4.2.1a）。
 - **V14（新）**: peer protocol に認証が無いことの最終確認（`repl_continuation` / `repl_sync_wal` / snapshot の各経路。§4.2.1 の根拠のファイルを実装の時点で再確認する）。認証が見つかった場合も G3 は判定に使わず、別の改訂で扱う。
 - **V15（新）**: 有効化の前（reader 版の前）に、operator が全 partition の全コピーについて、有効な `__flare_repl_copy_state`（digest・copy_id・seq 束縛が整合）を持つことを一覧で確認できること。記録の無いコピーが 1 つでも残れば有効化しない（§4.2.1a の移行）。
-- **V16（新、改訂 8）**: §4.2.1b.1 の表（再起動した旧 master に今の flared が何をするか）を、実際の flared のログ・stats で再確認する: index 不通で起動しないこと、最初の map（version 0）の受理、boot shift で `promotion_forbidden` と binding だけを見て新 epoch を発行すること、古い map・誤った Master 割り当てで今は書き込み可能になること（P7 の根拠の実測）。R-U の同一 process の判定が再起動で必ず失われること。
-- **V17（新、改訂 9・10）**: (1) 今の operator の世代の採番・install の経路が `windowEnsureGen`（窓の開始・takeover）の 2 つだけで、**未計画 failover の昇格が世代を上げず旧 master へ install しない**ことを、コード（`Handovers.lean`・reconcile の昇格経路）と実機のログで確認する（R-U5 の根拠）。(2) 未計画 failover の昇格経路を全部列挙し、R-U5 を**どの経路でも map の公開前**に差し込めること（昇格と `windowEnsureGen` の間に別の昇格が入らないこと）。(3) flared の `history_fence_install` と release の検査を同じ排他ロックの区間に置けること（R-U1 の線形化）。(4) flared の単調時計（`CLOCK_MONOTONIC` / `CLOCK_BOOTTIME`）が停止（SIGSTOP）の間も進むこと、VM の一時停止・時計の補正（`CLOCK_REALTIME` の跳び）で 3 つの時計の不一致が起きたとき拒否側に倒れること、`f = 2` が実測の時計の速度差（NTP のスルー、仮想化の stolen time）を十分に覆うこと（A-CLK）、`D`・`f`・`m` の実測と上限（`W = f·D + m` が failover の許容時間に収まるか、`D` が rollback の 2 段の往復に収まるか）。(4b) **Pod の消滅（force delete、node / API の分断）が待ちを短くする経路が実装に無いこと**（コード上、Pod の状態を R-U5 の分岐に使っていない）。(5) 窓の rollback の操作と R-U4 の 2 段の往復の追加の費用（rollback は窓の外）。(6) 非 K8s 版に窓の台帳が無い（R-U5 の範囲外）こと。**R-U5 の差し込みが見つからない経路が有れば、unfence を出荷しない（R-U の rollback は人の承認だけにする）**。
+- **V16（新、改訂 8）**: §4.2.1b.1 の表（再起動した旧 master に今の flared が何をするか）を、実際の flared のログ・stats で再確認する: index 不通で起動しないこと、最初の map（version 0）の受理、boot shift で `promotion_forbidden` と binding だけを見て新 epoch を発行すること、古い map・誤った Master 割り当てで今は書き込み可能になること（P7 の根拠の実測）。
+- **V17（新、改訂 11。改訂 9・10 の時計・世代の項目を置換）**: (1) operator の V1' の送信経路を全部列挙する（`runHandovers` の `.send` の唯一の関所、`handover-window-operator.md` の送信元の表の各経路、takeover の `recover`）。**印のある窓の fence 点の後に V1'・release が送られない**ことを、その 1 点の guard で保証できること（R-NR3）。(2) flared の Master の適用経路（role の割り当て・`promote`・map で自分が master・V1' 型の tagged map・管理用の経路）を全部列挙し、`fence_started` / marker `fenced` の間はどれも拒否できること（R-NR2。`left_guard_check()` の 4 か所に足す）。(3) F1 で `fence_started` を立てること、F1 が P0 の記録（同じ hid の `left_pending`）を要すること（`refused:no_p0`）、`left_pending_cancel` が同じ排他ロックの区間にあり fence と全順序になること。(4) fenced な旧 master が fence_report で同じ L を返し続けること、後継の catch-up の WAL の source として機能し続けること、fresh window（re-handover）が fence 済みの旧 master の上でそのまま成立すること（V1 の map version・`g` の扱い）。成立しないなら R-NR3 の (iv-a) は使えず、(iv-b)（halt → failover）だけになる。(5) **安全の判定に時計・lease・nonce・世代の期限を使う経路が設計にも実装にも無いこと**（コードの grep と、全時計の停止・跳びを注入した E2E）。
+- **V18（新、改訂 11）**: fence 後の abort の可用性の費用の実測（R-NR6）: (1) 窓の abort（rollback の各経路）の頻度（E2E と本番の既存の Event / 台帳から。このリポジトリでは未測定）、(2) 今の rollback（discard 確認 → V1' → 全 pod、`rollbackPublishMs` = 5 s 以内）と、fresh window（discard 確認 → re-open → fence_report → seal → V2）の、partition の書き込み不可の時間の差、(3) fresh window が成立しない（候補が ready でない）割合と、failover の完了までの時間、(4) 旧コピーの rebuild の量と時間（§12 の表の実測）。結果は有効化の承認（§13.3）の材料。
 - **V11（新）**: `install_margin`（§6.2）の根拠となる fsync の停止の上限、`confirm_ttl`、`left_grant_wait_ms`。
 
 **段 1: flared — 後継の記録 v2、`LEFT_FENCE`、pin の owner（§7.0: 必須の依存。先に入れて検証する）、digest の正準符号化**（外部に見える変更は追加項目のみ）
 
 - 記録 v2（§3.4）、seal の引数に `left_copy_id` と H1 の digest、commit の中での `left:<copy_id>` owner。
-- `LEFT_FENCE` marker（fence 応答の前に durable、§4.1）、P0 の予約キー `__flare_repl_left_pending`、**`left_guard`（INV-LG、§4.2: open・role の適用・map の適用・書き込みの関所の 4 か所の `left_guard_check()`）**、その間の DB 書き込みの保留（§4.3）、gate、`left_fence_release`。正準符号化と golden ベクトル（§3.1.1）。pin の marker の owners 拡張（互換: 旧形式の marker は 1 owner として読む）。
+- `LEFT_FENCE` marker（fence 応答の前に durable、§4.1）、P0 の予約キー `__flare_repl_left_pending`、**`left_guard`（INV-LG、§4.2: open・role の適用・map の適用・書き込みの関所の 4 か所の `left_guard_check()`）**、その間の DB 書き込みの保留（§4.3）、gate、`left_pending_cancel`（fence 前の取消だけ）、**fence 後の Master 拒否（R-NR2）**。正準符号化と golden ベクトル（§3.1.1）。pin の marker の owners 拡張（互換: 旧形式の marker は 1 owner として読む）。
 - cutter: v1・v2 の往復、旧 standby の動作が不変、owner 拡張の既存単体の全通過、`LEFT_FENCE` の書き込み保留、`left_guard` の全組合せ（証拠 G1〜G4 × marker の状態 × 4 か所の検査、§13.2 の `…-left-guard-*`）、R-D（§3.1.2）の項目ごとの不一致。
 
 **段 2: flared — 再合流（フラグなし。印と grant が無ければ今の経路）**
@@ -1220,8 +1229,9 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 
 **段 3: operator**
 
-- 台帳 `leftCopy`（JSON・CRD schema・読み戻し）、grant の発行・失効・世代の再確認、次の handover の待機、Event / metric、
-  `PromotionEvidence` の `continuedFor`、HOLD の forbidden 分類、§13.3 の定数表の読み込みと検証（未承認・部分的・不正な定数は印も grant も出さない。実行時の設定の経路は無い）。Lean 単体と、既存の窓・replica の継続の単体の回帰。
+- 台帳 `leftCopy`（JSON・CRD schema・読み戻し。`state` に `abortedAfterFence` を足す）、grant の発行・失効・世代の再確認、次の handover の待機、Event / metric、
+  `PromotionEvidence` の `continuedFor`、HOLD の forbidden 分類（**`leftCopy.state ∈ {fenced, abortedAfterFence}` の旧 master を昇格の候補にしない**）、§13.3 の定数表の読み込みと検証（未承認・部分的・不正な定数は印も grant も出さない。実行時の設定の経路は無い）。Lean 単体と、既存の窓・replica の継続の単体の回帰。
+- **V1' の guard（R-NR3）**: `runHandovers` の V1' の唯一の関所に、「印のある窓で fence 点（V1 intent の記録）の後なら V1' を送らず、`rollingBack` を `abortedAfterFence` + re-handover / halt に変える」を足す。印の無い窓・legacy・窓の前の abort は今のコードパスのまま（回帰の単体で縛る）。
 
 **段 4: kind の E2E**（§13.2）
 
@@ -1260,32 +1270,27 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-left-guard-g3-forged` | 認証のない peer が (a) 偽の `none` で解除を試す (b) 偽の `named` で ordinary なコピーの状態を変えようとする (c) 古い正規の応答を再送する | どれも `left_guard` の状態を変えない（診断のみ）。解除できない。alert の文面にだけ「未認証の観測」と付く |
 | `…-left-guard-unknown-clear` | `unknown` の状態から: 後継の復旧と「記録なし」の応答／operator の「大丈夫」の申告・再割り当て・再起動・時間経過／人の承認（discard / rebuild、`accept_unknown_evidence`）／期限切れ・別 copy_id の承認 | **有効な人の承認だけ**で解ける。応答・申告・再割り当て・再起動・時間経過・無効な承認では解けない。`accept_unknown_evidence` は記録と alert が残る |
 | `…-left-guard-frozen-db` | `undecided` / `broken` / `unknown` / `fenced` の各状態で: 後継の WAL の pull・apply・snapshot の受信・staging・role / map の更新・Slave の割り当て・reaper / expire・flared 起点の内部書き込み・manual compaction / flush を試す。RocksDB の自動 compaction を強制的に走らせる（小さい write buffer・L0 trigger）。人が承認した rebuild も | **論理状態 LS が不変**（§4.2.0）: `latest_sequence_number` と全 CF・全キー・全値の digest（予約キー含む）、`COPY_ID` と marker の**バイト列**、状態記録の値。SST / WAL / MANIFEST / OPTIONS / LOG の**バイトは比べない**（自動 compaction で変わってよい）。flared 起点の書き込み・`CompactRange`・`SetOptions` の呼び出し数は 0（seam で数える）。role / map はメモリだけ。rebuild は別の data_dir・別の copy_id で、旧コピーの LS に触れない |
-| `…-copy-state-same-batch` | role の割り当て・P0・install・unfence の各遷移の batch の前後・途中に crash を注入し（kill -9、電源断相当の WAL 末尾切り捨て）、再起動する | 記録と遷移の効果が**一緒に**現れるか一緒に無い。記録が `left_pending` になる前に fence の応答・Master としての serve が出ない。`serving` と `left_*` が同時に見える状態は作れない |
+| `…-copy-state-same-batch` | role の割り当て・P0・install・`left_pending_cancel` の各遷移の batch の前後・途中に crash を注入し（kill -9、電源断相当の WAL 末尾切り捨て）、再起動する | 記録と遷移の効果が**一緒に**現れるか一緒に無い。記録が `left_pending` になる前に fence の応答・Master としての serve が出ない。`serving` と `left_*` が同時に見える状態は作れない |
 | `…-ordinary-master-crash` | 切替を一度も経験していない master を kill -9 / 電源断し、再起動（marker も G2 も無い） | 記録が `serving`・整合で、**P-OR 無しで**ふつうに起動する。`unknown` にならない。書き込みも普通に通る |
 | `…-copy-state-missing-readable` | fence 済みの旧 master で (a) 記録のキーだけ消す (b) 記録と marker を消す (c) 記録を `serving` の値に書き換える（digest を直さない／直す） (d) SST を 1 block 壊す (e) 古い一貫した DB へ巻き戻す | (a)(b) `unknown`、(c) digest 不一致または G1 との不一致で `broken`、(d) Corruption で `broken`、いずれも Master にならない・書き込み拒否。(e) は検出できない限界で、install の D12（`latest < L`）で HOLD になることを確認（限界の記述を試験で固定） |
 | `…-copy-state-migration` | writer 版で起動した既存 DB（記録なし）、記録が無いコピーが残る状態で V15 を実行、reader 版へ進める | writer 版は強制しない・記録を書く。V15 は記録の無いコピーを列挙して有効化を拒否。全コピーに記録が揃うまで reader 版は有効化されない |
 | `…-state-record-not-replicated` | master の `serving` 記録を持つ DB から snapshot / reseed / 通常の stream で slave を作る | slave の記録は `replica`・新しい copy_id（master の記録は複製されない）。slave を master に昇格するとき記録が `serving`（E+1 以降）に遷移する |
 | `…-left-guard-open-order` | open の各点（O0〜O5）に seam: flared の内部の書き込み・listen・role/map の適用・レプリケーションの開始が `undecided` の間に起きるか。G3 の診断 probe は O5 の後に送られ、probe の最中の kill・期限切れ・応答の内容が判定に影響しないこと | `undecided` の間は DB 書き込み 0・listen なし・適用なし。`latest` は open の前後で不変。判定は G1・G2・形跡・述語だけで決まり、probe は判定に入らない |
-| `…-left-guard-clear-paths` | 解除を試す: marker が無いコピーへ `left_fence_release`、HOLD の後の新しい grant、operator の再割り当て、完了した install、人が承認した discard / rebuild | 前 3 つは解除されない。完了した install（H5 と G2 の削除が同じ batch）と承認した discard / rebuild だけが解除する。install の batch と marker の削除の間の kill は H5 で片づく |
+| `…-left-guard-clear-paths` | 解除を試す: fenced / marker が無いコピーへ release 型の命令（存在しない命令）・V1' 型の map・Master の role、HOLD の後の新しい grant、operator の再割り当て、完了した install、人が承認した discard / rebuild | 前 4 つは解除されない。完了した install（H5 と G2 の削除が同じ batch）と承認した discard / rebuild だけが解除する。install の batch と marker の削除の間の kill は H5 で片づく |
 | `…-left-guard-all-gates` | `left_guard_check()` を通らない経路が無いこと: ② role の適用・③ map の適用・④ 書き込みの関所のそれぞれに seam で直接要求（管理用の経路・restore 後を含む） | すべて拒否。1 つでも通れば不合格（V10 の列挙の回帰） |
 | `…-h2-dup-field-differs` | H2 が再掲する束縛項目（`hid`・`partition`・`gen`・`leader_epoch`・`E`・`L`・`left_copy_id`・`left_master_id`・`left_incarnation`）を**1 つずつ** d01 の値と違えて記録に載せる（`d2` は整合するように作り直した版と、しない版の両方） | 旧 master・後継・operator のどれも `h2_field_mismatch:<項目>`（R-D1）。`d2` を作り直しても通らない。seal は rollback、operator は grant を出さない |
 | `…-succ-binding-changes` | 後継 binding の許可表（§3.1.2）の各行について、許可される変化（master_id の 1 回の変化、incarnation の増加、copy_id の世代の +0 / +1、map_version の増加）を 1 つずつ／**許可されない変化**（copy_id の uuid の変化、世代の +2、incarnation の同値・減少、`master_id' = left_master_id`、`leader_epoch` / `gen` / `partition` の変化、`map_version_c` が減る・台帳に無い値、`committed_at_ms` の範囲外）を 1 つずつ | 許可: 継続が進む。許可外: 3 者のどれでも拒否（seal の rollback / confirm 拒否 / grant 無し） |
-| `…-unfence-order` | rollback（V1'）で marker 削除と gate 開放の間の kill | marker が残れば書き込み不可、削除後なら通常の master |
 | `…-restart-after-failover-api-down`（P6 段 1、今の挙動の特性化） | 旧 master を kill → 未計画 failover で別コピーが昇格 → index（operator / flarei）を止めたまま旧コピーを再起動する | 旧コピーは起動せず listen もしない（`startup_node` 失敗）。書き込み 0。継続（P6）は選ばれない。**今の挙動の固定で、回帰したら失敗** |
 | `…-restart-after-failover-correct-map`（P6 段 1） | 同上で、index が正しい map（別コピーが新 epoch の master、旧コピーは proxy / slave）を返す | 旧コピーは書き込み不可で、**新 epoch の Slave としてのみ**再参加（full dump の再同期、または既存の discard / rebuild）。`serving` の記録のコピーに継続の install は走らない |
 | `…-restart-after-failover-stale-map`（**P7 の受け入れ試験**、P6 の範囲外） | 同上で、index に古い map（旧コピーが master、`master_term` が古い）を返させる | P7 のゲートで `authority_refused`、書き込み 0、Slave として再参加。**P7 が無い間は今の挙動のまま書き込み可能になる**（`serving` は権限の証明でない、§4.2.1b）。P6 はこの試験を満たさず、満たすとも言わない |
 | `…-restart-after-failover-wrong-master` （**P7 の受け入れ試験**） | 同上で、index が誤って旧コピーに Master を割り当てる（term が新しいものを含む / 含まないものを別に） | term の巻き戻し・peer が新しい epoch の master を名乗る場合は拒否。term も正しく見える誤割り当て（control plane の誤り）は止められない限界を試験で明示 |
-| `…-unfence-after-restart`（P6） | fence（`fenced` marker）の後、rollback（V1'）の前に旧 master を kill → 再起動 → `left_fence_release` を送る | R-U: 拒否（HOLD-A `unfence_after_restart`、旧コピー無変更、書き込み不可）。同じ process 内の release は従来どおり通る。fenced install か人の承認でのみ抜ける |
-| `…-unfence-after-failover-live`（P6、R-U の本体） | 継続の印のある窓で旧 master を fence（`fenced` marker）→ rollback が始まる前に、**窓と無関係の未計画 failover**（別 replica を昇格）を起こす。旧 flared は**生存**（kill しない）。その後、古い leader の `left_fence_release_begin` / `left_fence_release`（hid・copy_id・E・窓の `g` は fence 時のまま）を送る。(a) R-U5 が `g'` を旧 master に install 済み (b) install が届かない（旧 master への経路を遮断）(c) map も届かない | (a) `refused:stale_leader`。(b) B は（`releasing` の entry なら）`W` 待ってから昇格し（`fenced` / `rollingBack` なら待ち 0 で、以後の `releasing` の CAS が失敗）、古い release は `refused:release_nonce`（期限）または台帳 CAS 失敗で届かない。(c) 同じ。いずれも**旧コピー無変更・marker `fenced` のまま・書き込み不可・Master にならない**。昇格した master が書き込めて、**master は常に 1 つ以下** |
-| `…-unfence-after-failover-map` | 上の fence → failover の後、旧 master が新しい map（partition の master が別 node）を受ける。その後の release | `authority_superseded`（R-U3）で `refused:authority_superseded`。`g'` が届いていなくても拒否。窓の V1'・他 partition の map・未割り当ての map では立たない（不要な拒否が無い） |
-| `…-unfence-after-podgone-delayed-release`（改訂 10、reviewer P1 の本体） | 継続の印のある窓で旧 master を fence → rollback: begin（nonce `n` を取得）→ operator が台帳を `releasing` に CAS → **commit を試験用の proxy で保留**。この時点で **Pod を force delete**（`--grace-period=0 --force`）または **node を API / 他の node から分断**（kubelet の通信を遮断。旧 flared の process は生存し、`g'` の install も届かない）して Pod を API から消す。窓と無関係の未計画 failover を起こす。保留していた commit を次の 3 点で放つ: (a) `W` の**前**（B の待ちの間、`n` の期限の前）(b) `n` の期限の**後**・B の map 公開の**前** (c) B の map 公開（新 master の promotion）の**後** | **Pod が消えても B は `W`（11 s）の前に map を公開しない**（`g'` の CAS 完了から map の公開までの経過を検査し、短縮する seam があれば E2E が失敗）。(a) 期限内に着けば release は適用されうるが、それは「release が先に適用された」ケースで B はまだ昇格していない（旧 master は A の権限の下の master。その後の failover は live master の failover で今と同じ）。B は適用を知らないまま `W` の後に昇格するので、この場合は今の「生きている master の failover」と同一で、新 epoch の map / `epoch_mismatch` で旧 master は Slave になる（P6 は今より弱くしない。master の重複の窓は今と同じ、ACK 済みの欠落は 0）。(b) `refused:release_nonce`（期限）。(c) `refused:release_nonce`（W の保証で期限切れ）、map が届いていれば `refused:authority_superseded` も。いずれも**旧コピー無変更・`fenced` のまま・書き込み不可・Master にならない**。昇格した master が書き込めて、**master は常に 1 つ以下** |
-| `…-unfence-after-podgone-no-shortcut` | 上と同じ構成で、Pod を force delete した後に (i) 同名の Pod が StatefulSet から再作成される（新 UID、新 process）(ii) Pod が Terminating のまま残る (iii) node が NotReady になり taint で evict される。それぞれで failover の待ちを測る | どの場合も待ちは `W` 未満にならない。(i) 新 process は R-U2 で release を拒否（`unfence_after_restart`）、旧 process（別 node で生存）の commit は期限切れで拒否。(ii)(iii) 同じ |
-| `…-unfence-after-podgone-clock` | 旧 flared を begin の後で (1) `D` を超えて SIGSTOP → 復帰 (2) 単体試験で flared の単調時計を実時間の 1/f に遅らせ（試験用の時計の注入。本番の knob は無い）commit を `t_n + f·D` の直前 / 直後に送る (3) CLOCK_REALTIME を前に跳ばす / CLOCK_BOOTTIME を進める（VM の一時停止の模擬） | (1) 期限切れで拒否（停止の間も進む）。(2) `W` の経過より前の commit は受理されうるが、B は `W` の後にしか公開しないので、**B の公開の時点では全て拒否**。(3) 3 つの時計のどれか 1 つが `D` を超えれば拒否（拒否側にしか働かない）。時計が全て止まるハイパーバイザーの一時停止は**この試験の範囲外**（A-CLK の限界として Q-P に明記） |
-| `…-failover-fenced-no-releasing-no-wait` | entry の state が `fenced` / `rollingBack`（`releasing` の CAS が未成功）の partition の未計画 failover。`g'` の install が旧 master に届かない | 待ちは 0（`W` を待たない）。`superseded` の記録の後、A の `releasing` の CAS が失敗し commit は送られない。begin に nonce を返した旧 flared が commit を受けないこと |
-| `…-unfence-after-failover-race` | 競合の順序を seam で固定: (1) begin の後・台帳 CAS の前に failover が `g'` を採番 (2) 台帳 CAS の後・commit の前に failover (3) commit の送信が遅延して `D` を超える (4) commit と `g'` の install を同時（排他ロックで線形化）(5) 旧 process を `D` を超えて SIGSTOP → 復帰 | (1) 台帳 CAS が世代の条件で失敗、release は送られない。(2) B は `W` を待つ。待たずに昇格する seam では **E2E が失敗する**（義務の検査）。(3)(5) 期限切れで拒否（単調時計は停止の間も進む）。(4) どちらか一方が先に適用され、release が先なら旧 master は A の権限の下の master（既存の live-master failover と同じ。master 重複は map / epoch_mismatch で解消）、install が先なら拒否。**ACK 済みの欠落は 0** |
-| `…-unfence-after-failover-rejoin` | `…-live` (a) の後、旧 master を Slave として新 epoch に参加させる | 継続は選ばれない（entry が `superseded`、grant 無し）。旧コピーは**人の承認まで無変更**（R-FROZEN）で、その間も書き込み不可・Slave の role はメモリのみ。承認後は**今の経路の staged rebuild**（別 data_dir・別 copy_id）で新 epoch の Slave として Active。作り直しの回数は今と同じ 1 回 |
-| `…-unfence-nonce` | begin の nonce の再送・古い nonce・別 hid の nonce・commit の二重送信・begin の上書き・期限直前／直後の commit | 使い切り。古い・別 hid・二重・期限切れは `refused:release_nonce`。上書きされた古い `n` は無効。成功は 1 回だけ |
-| `…-failover-no-entry-unchanged` | 継続の印の無い窓・entry の無い partition の未計画 failover | R-U5 は何も足さない: 世代は上がらず、待ちも無く、failover の時間は今と同じ（回帰の計測） |
+| `…-abort-after-fence-no-release`（P6、R-NR の本体） | 継続の印のある窓で旧 master を fence（H1 を受け取った場合と、**F4 の後に応答を失った場合**と、**V1 intent の記録の後で fence 命令が処理される前**の各場合）→ abort を各経路で起こす（seal の `tail_behind`・re-validation の差・replica gate の失敗・re-arm の失敗・V2 が gate で拒否）。さらに旧 master へ直接: V1' 型の tagged map（`g`、`g` 以上・以下）、release 型の命令（廃止した `left_fence_release` / begin / commit の形）、Master の role・`promote`、自分を master にする新しい map、を**任意の遅延・重複・順序の入れ替え**で送る | operator は V1'・release を**送らない**（guard の seam で数えて 0）。flared は全て拒否（`left_fenced_refused` / `refused:release_unsupported`）。**LS（§4.2.0）不変・`fenced` marker と G2 が残る・書き込み不可・Master にならない**。successor の discard は確認される。台帳 `leftCopy.state = abortedAfterFence`、grant は出ない。master は常に 1 つ以下、ACK 済みの欠落 0 |
+| `…-abort-after-fence-fresh-window`（P6） | 上の abort の後、successor が ready のまま。operator が re-handover（fresh window）を始める | 新しい hid・E'。旧 master は**fenced のまま**で fence_report に同じ L を返し、fresh window は旧 master の上で seal → V2 まで成立する。**fresh window はこの旧コピーに対して継続の印を持たない**（P0 は fence 後の DB 書き込みになり L が動くので不可）。V2 の後、旧コピーは Slave の view をメモリにだけ持ち、D9 `other_window` の HOLD-A、LS 不変、継続は選ばれない。人の承認の後に別 data_dir・別 copy_id の staged rebuild で Slave として Active。**書き込み不可の時間を測り（V18）、今の rollback（V1'、`rollbackPublishMs` 以内）との差を記録**する |
+| `…-abort-after-fence-failover`（P6、時計に依存しないことの本体） | 上の abort の後、successor を kill して fresh window が成立しない状態にする（entry は halt）→ **通常の failover**（別 replica の昇格、today のとおり）。旧 flared は**生存**したまま、昇格の**前・最中・後**に、遅延した V1' 型 map・release 型の命令・Master の role・古い map を受け取る。旧 process に対し (1) SIGSTOP を長時間 → 復帰 (2) node を分断して Pod を force delete、同じ PVC で Pod を再作成（新 process） (3) **flared の MONOTONIC / BOOTTIME / REALTIME の全てを止めてから跳ばす**（VM の一時停止の模擬。試験用の時計の注入で、本番の knob は無い） | **どの場合も、いつ届いても**拒否。旧 master は Master にならず書き込めない（結果は時計・経過時間・世代・Pod の状態のどれにも依存しない）。昇格した master が書き込め、master は常に 1 つ以下、ACK 済みの欠落 0。**failover の所要時間は今と同じ**（世代の採番・install・待ちが足されない）。旧コピーは HOLD-A で、人の承認の rebuild（別の data_dir・copy_id）後に Slave |
+| `…-fenced-master-refused-restart`（P6） | `fenced` marker のコピーを kill -9 → 再起動し、index が (a) 正しい map (b) 古い map（自分を master）(c) 誤った Master 割り当て (d) V1' 型の map を返す。`fence_started` で F4 が未完（marker `pending`）のまま再起動する場合も | `fenced`: Master にならない・書き込み不可・local read 不可・LS 不変（P7 の限界の (c) は `serving` のコピーだけに残り、**fenced のコピーには残らない**）。`pending` の再起動は `left_guard_broken`（既存）で人の承認 |
+| `…-pre-fence-cancel`（P6） | fence 点より**前**の abort（windowPre の失敗、V1 intent が未記録）。`left_pending_cancel` を送る。競合: cancel と fence を seam で両方の順序に固定（排他ロックの中）。古い hid・新しい P0 の後の古い cancel・fence 後の cancel・cancel の喪失後の再起動・`pending` の上の新しい P0 | cancel が先: `left_pending → serving`、旧 master は map のとおり Master のまま（権限に関与しない）、後から来た fence は `refused:no_p0`。fence が先: cancel は `refused:fence_started`、以後は R-NR。古い hid・fence 後の cancel は拒否。cancel の喪失 + 再起動は `left_guard_broken`（人の承認、旧コピー無変更）。`pending` の上の P0 は上書きできる（`fence_started` が無いときだけ） |
+| `…-unmarked-rollback-unchanged`（P6 の回帰） | 継続の印の無い窓（定数表が未承認・`no-eligibility`・legacy の ordered handover）の rollback の全経路（`handover-window-operator.md` の V1' の送信元の表の全行、`rollbackGuard` の各場合、takeover の `recover` の roll back の行） | **今と同一**: successor の discard の確認 → V1' → 全 pod、旧 master は Master に戻る。既存の operator の rollback の E2E / 単体が**変更なしで通る**。P6 の guard は印の無い窓に何もしない |
+| `…-failover-fenced-no-wait`（P6） | fenced（`leftCopy.state ∈ {fenced, abortedAfterFence}`）の旧 master を持つ partition の未計画 failover。および entry の無い partition の failover | 世代の採番・install・待ちが**足されない**（failover の時間は今と同じ、回帰の計測）。旧 master は Master にならない（flared の拒否）。operator も昇格の候補にしない |
 | `…-kill-each-phase` | 判定中・grant の CAS の前後・confirm・install の batch の前後・DB とファイルの間・追いつき中に、旧 master / 後継 / operator を kill | §6.1 の表のとおり。中間状態なし |
 | `…-api-outage-each-phase` | 同じ各 phase で K8s API（operator の status 書き込み、grant）を不通にする | grant 無しで wait → HOLD-A `no_grant`、旧コピー**論理状態が不変（LS の比較、§4.2.0）**。**復旧後に届いた grant は無視（sticky）、自動の再合流・rebuild・discard なし**。再開は人の承認だけ |
 | `…-operator-down-hold-sticky` | operator を停止し `left_grant_wait_ms` を超える、その後に再起動して grant を出させる | HOLD が解けない。自動の staged rebuild・discard が起きない。alert が続く |
@@ -1303,14 +1308,14 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-pvc-size` | データ量 2 通り（1 GB と 5 GB）で再合流の時間 | 量に依存しない |
 | `…-load-10x` | 10 倍相当の負荷で T_pin・保持量・catch-up の時間を測る | §12 の表を実測で更新 |
 | `…-tmpfs-pod` / `…-tmpfs-container` | pod を消す／コンテナだけ再起動 | 前者は今と同じ（skip）、後者は `continued` |
-| `…-legacy` / `…-no-eligibility` / `…-rollback` | 窓を無効／継続の印なし／seal の失敗の rollback | skip（今と同じ）／今の staged rebuild／記録なし |
+| `…-legacy` / `…-no-eligibility` / `…-rollback` | 窓を無効／継続の印なし／**印の無い窓**の seal の失敗の rollback（今の V1'）| skip（今と同じ）／今の staged rebuild／今の rollback（V1'）のまま・記録なし |
 
 ### 13.3 機能を無効に保つ形（フラグなし・実行時の設定なし。Q-K の既定、ユーザー確認待ち）
 
 「policy フラグを置かない」規則に従い、on/off の設定も**数値の実行時設定も作らない**（改訂 3 の「operator が数値を記録する」を改めた）。
 
 1. **段 0 の上限は実行時の knob ではない**: `wal_pin_max_ms`、`max_pin_bytes`、admission の入力（測定した `w` の上限、`A_min`）、
-   `left_rejoin_max_ms`、`left_probe_deadline`（§4.2.1、診断 probe のみ）、`left_grant_wait_ms`、`confirm_ttl`、`install_margin`、`clock_skew`、`release_nonce_ttl`（R-U4 の `D`）、`release_wait_factor`（R-U5 の `f`）、`release_margin`（R-U5 の `m`。`W = f·D + m`）は、**レビュー済みの定数としてコードに入れて出荷**する
+   `left_rejoin_max_ms`、`left_probe_deadline`（§4.2.1、診断 probe のみ）、`left_grant_wait_ms`、`confirm_ttl`、`install_margin`、`clock_skew` は、**レビュー済みの定数としてコードに入れて出荷**する
    （flared と operator が同じ定数表を持ち、golden で一致を縛る）。段 0 の実測（V8〜V12）が reviewer のレビューを受け、**ユーザーが承認した後の
    リリース**に初めて値が入る。**そのリリースが有効化**で、別の有効化の操作は無い。
 2. それまでの出荷物は定数表が「未承認（`reviewed = false`）」で、**operator は継続の印も grant も出さない**（`continuation` の印は H0 に付かない）。
@@ -1329,7 +1334,7 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 **それぞれ別の承認**である。設計が承認されても実装は始まらず、実装が済んでも有効化にはならない。Q-B/K/M/N は保守的な既定を置いたまま**ユーザー確認待ち**で、
 確認が済むまで既定を決定として扱わない。
 
-確認していない（段 0 で確認する）: V1・V2・V5〜V16（§13.1。V16 は §4.2.1b の表（今の flared が再起動した旧 master に何をするか）の実機・ログでの再確認。V14 は peer protocol に認証が無いことの最終確認。V13 は §4.2.1a の状態記録の全遷移の同一 batch・DB を消す経路・自動 compaction が sequence を進めないこと。V15 は有効化の前に全コピーが状態記録を持つことの一覧確認）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
+確認していない（段 0 で確認する）: V1・V2・V5〜V18（§13.1。V17 は fence 後の Master 拒否と V1' guard の網羅、V18 は fence 後の abort の可用性の費用の実測。V16 は §4.2.1b の表（今の flared が再起動した旧 master に何をするか）の実機・ログでの再確認。V14 は peer protocol に認証が無いことの最終確認。V13 は §4.2.1a の状態記録の全遷移の同一 batch・DB を消す経路・自動 compaction が sequence を進めないこと。V15 は有効化の前に全コピーが状態記録を持つことの一覧確認）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
 そのコピーを forbidden / unknown と分類する経路（`lastMasterHistory` が E' の master と違うことを理由にしたもの）を全部は辿っていない
 （段 3 の単体で縛る）。
 
@@ -1352,4 +1357,4 @@ reviewer への確認（質問）:
 - **Q-M（既定を置いた、ユーザー確認待ち）** latch は新しい計画的な handover を**最大 `confirm_ttl`（30 秒）**だけ止める。その後は新しい handover が進み、旧 master は HOLD-A に落ちる（§6.2）。
 - **Q-N（既定を置いた、ユーザー確認待ち）** v1 では HOLD-B（§6.2、§8.1）からの再継続はしない。人が承認した rebuild だけ。
 - **Q-O（ユーザー確認待ち）** 未計画 failover 後の旧 master の再起動・古い map・誤った Master 割り当て（今の flare にある、`serving` は権限の証明でない）への **flared の master 権限の鮮度ゲート**を、**別 Issue（P7 案、§4.2.1b.4）として起票するか**。P6 は P7 に依存せず今より弱くならないが、P7 が無い間はこの限界が残る。起票・設計・実装・有効化はそれぞれ別の承認。
-- **Q-P（既定を置いた、ユーザー確認待ち）** R-U1〜R-U5（§4.2.1b.2）: unfence は (i) 窓の世代 `g` が flared の `stored_gen` と一致、(ii) 同じ process、(iii) flared が権限の喪失を map で見ていない、(iv) flared が `D` 以内に自分で発行した nonce の 2 段、で初めて通す。**operator の failover は、旧 master が fenced の partition を昇格する前に新しい世代を採番して旧 master へ install する（できなければ、`releasing` の entry に限り `W = f·D + m`（D = 5 s なら 11 秒）を待つ。**Pod の消滅は短縮条件にしない**）**（R-U5、窓と無関係の failover にも効く新しい義務）。再起動をまたぐ unfence、rollback と failover が重なったとき（拒否 → 人の承認の rebuild）は人の手を要する。P7 が入るまでの保守的な既定として許容できるか。許容できない場合の代替は「rollback の unfence を P6 から外し、fence された旧 master は常に fenced install か人の承認で戻す」（権限を足す経路が P6 に無くなる。rollback 時の人の手が増える）。 **ユーザーに判断を求める残りの仮定（改訂 10）**: A-CLK（旧 process の時計が実時間の 1/2 以上の速さで進む。ハイパーバイザーが全ての時計を止め補正しない一時停止は検出できず、プロセス停止を証明する別の根拠は P6 に無い）を許容するか。許容できなければ rollback の unfence を P6 から外す代替を選ぶ。
+- **Q-P（改訂 11 で解消。この選択はユーザー確認待ち）** rollback（V1'）の unfence は P6 から**外した**（改訂 10 までの R-U1〜R-U5・nonce・`D`・`W` は削除）。理由: クラウド VM・Kubernetes node は一時停止・live migration されうる。flared の全ての時計が止まり補正もされない場合、A-CLK（旧 process の時計が実時間の `1/f` 以上の速さで進む）は成り立たず、`W` の実時間の経過を保証できないので、遅延した release の commit が後継の公開後に旧 master を unfence しうる。環境の保証も測定も得られないため **fail closed を選んだ**（§4.2.1b.2 の R-NR）。継続の印のある窓で旧 master が fence を報告した後は、P6 は release で Master の権限を戻さない。abort は旧 master を fenced（HOLD-A）のままにし、master は通常の handover（fresh window）か failover が決め、旧コピーは fenced install か人の承認の rebuild だけで戻る。**費用（可用性・運用）**: fence の後の abort で partition は旧 master に戻らず、fresh window か failover の完了まで master 不在が続き、旧コピーは人の承認つきの rebuild になる（47 GB で 1 台 13〜30 分、300 GB で 1.4〜3.2 時間、§12）。**印の無い窓の今の rollback（V1'）は変更しない**。費用の定量と窓の各経路ごとの違いは §4.2.1b.2 の R-NR6。許容できない partition は、窓に継続の印を付けない（今の経路のまま）ことで今の rollback を保てる。許容できるかをユーザーに確認する。

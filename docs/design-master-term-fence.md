@@ -1,4 +1,4 @@
-# flared の master 権限の鮮度ゲート: partition ごとの単調な master term（P7、設計のみ・改訂 2）
+# flared の master 権限の鮮度ゲート: partition ごとの単調な master term（P7、設計のみ・改訂 3）
 
 > **状態**: 設計のみ。コードは変えない。設計の承認・実装の開始・有効化は**別々の承認**（P6 と同じ）。
 > **基準**: `design/old-master-continuation` の HEAD `2c18edf8` の §4.2.1b（今の flared の挙動のコード確認）と §4.2.1b.4（P7 のスケッチ）。
@@ -9,6 +9,7 @@
 > 2 版は **fail closed** を選ぶ（§3.7）: 旧 master 型の再主張（`held_term` が残る copy が Master を適用する）は、**同じ partition の全 copy が応答して「他に高い term・同 term の別の保持者が無い」と確認できたときだけ**通る。応答が足りなければ `undecided(term_unconfirmed)` で非 serving。
 > 権威ある発行記録を flared が検証する案（署名）は §14 で検討し、**今回は採らない**（理由と費用は §14。後続の選択肢として Q-T11）。全停止後の再開・永久に失われた copy の扱い（人の承認）は §3.8。
 
+> **改訂 3（reviewer の P1: peer 応答は未認証で偽造可能）**: §3.7 の全 copy 確認は偽造に対する安全性の証明ではないと認める。独立した署名付き authority（operator の Ed25519 署名 MAR）の**完全設計を §15 に追加**（鍵配布・ローテーション・失効、単調性と期限、時計、peer は reduce-only の hint、鍵不一致の blast radius と break-glass、ライブラリ、費用、E2E）。**採否はユーザーの判断（Q-S1）**。§14 の「今回は採らない」は §15 に置き換える。
 ## 0. 結論
 
 1. **今の flared は、再起動した旧 master に古い map か誤った Master 割当が届くと、書き込み可能になる**（P6 §4.2.1b の表。`_shift_node_role` は `promotion_forbidden` と partition binding しか見ず、書込関所は「map が自分を master と言う」だけを見る）。
@@ -401,7 +402,7 @@ flarei（index を operator でなく flarei が担う構成）は term を出�
 |---|---|---|---|
 | Q-T1 | Master pod の再起動のたびに term を増やすか（毎回 operator が T+1 を発行し ack を更新）、同じ term の継続（`T == F` かつ保持者、ack のみ更新）を許すか | **継続を許す**（term は Master の node が変わるときだけ増える。台帳の変更が通常運転で 0） | 増やすと再起動ごとに台帳の CAS が要り、operator が落ちていると Master が戻れない。許すと「同じ term・同じ node」の再起動は peer 確認と ack だけが守る |
 | Q-T2（改訂 2 で変更） | peer 確認を best-effort にするか、必須（fail closed）にするか | **二段**: `held_term != -` の再主張は**必須（全 copy の応答、§3.7）**、新しい保持者の昇格は best-effort。reviewer の P1 により 1 版の「全部 best-effort」を取り下げた | 必須の側は、永久に失われた copy があると人の承認が要る（§3.8）。昇格側を必須にしないのは、2 replica の未計画 failover を止めないため（穴は §3.7.4、§7-7） |
-| Q-T11 | 権威ある発行記録（operator の署名）を flared が検証する案（§14）を、後続の Issue として起票するか | **後続**（今回は採らない。fail closed で閉じられる。可用性の代償が大きいと V-T10 で分かれば起票） | 署名は可用性の代償をなくし、(e2) の穴も閉じるが、鍵の配布・更新・暗号の依存が要る |
+| Q-T11（改訂 3 で Q-S1 に置換） | 権威ある発行記録（operator の署名）を flared が検証する案（§14）を、後続の Issue として起票するか | **後続**（今回は採らない。fail closed で閉じられる。可用性の代償が大きいと V-T10 で分かれば起票） | 署名は可用性の代償をなくし、(e2) の穴も閉じるが、鍵の配布・更新・暗号の依存が要る |
 | Q-T12 | §3.7 の coverage を「全 copy」でなく「過半数」に緩めるか | **全 copy**（過半数だと、後継と取り残された slave の組合せで、後継が遮断されたとき、取り残された過半数が「矛盾なし」と答える穴が残る） | 3 replica 以上で、1 つの copy が不通でも再起動が進む。穴は 3 つ同時の障害（分断 + 取り残し + 誤った map） |
 | Q-T13 | `term attest` の承認の様式と持ち主（管理者のみ・二人承認など） | **管理者 1 人、audit つき**（discard / rebuild と同じ） | 軽いと誤った承認の二重 master の危険、重いと復旧が遅い |
 | Q-T14 | 確認の結果の有効期間（窓の前に取った確認を窓の中で使う TTL）の値 | **V-T6 で実測して決める**（定数。フラグにしない） | 長いと古い確認で窓に入る、短いと窓に入れない |
@@ -414,7 +415,7 @@ flarei（index を operator でなく flarei が担う構成）は term を出�
 | Q-T9 | `term reset`（F を下げる）を人の承認でどう許すか | **discard / rebuild と同じ重さ**（copy を作り直す）。copy 単位の在庫と承認の様式は実装時に設計 | 軽くすると巻き戻しの保護が弱くなり、重いと偽の巨大な term の永続の詰まりの復旧が遅い |
 | Q-T10 | operator の観測値の照合（`observed > ledger` で halt）を発行の必須条件にするか | **必須**（§5.2。台帳の巻き戻しを検知する唯一の経路） | 必須にすると stats が取れない間は term を発行しない（failover の遅れ。ただし failover の evidence も stats に依存している） |
 
-## 14. 検討した別案: 権威ある発行記録を flared が検証する（operator の署名）— 今回は採らない
+## 14. 検討した別案: 権威ある発行記録を flared が検証する（operator の署名）— 改訂 3 で §15 に完全設計（当初の概要）
 
 reviewer の選択肢の前者（term と holder の node key を、flared が検証できる発行記録に束縛する）。**認証なしでは不可能**（今の map・peer 応答・ack は誰でも作れる。§3.7 の冒頭）。認証を足すなら次の設計になる。
 
@@ -441,3 +442,164 @@ reviewer の選択肢の前者（term と holder の node key を、flared が�
 
 **選択**: 設計 2 版は §3.7 を採る。**新しい依存と cluster 全体の停止リスクを今は持ち込まず**、再主張の側の P1 を fail closed で閉じる。可用性の代償が V-T10 の実測で大きいと分かれば、署名を後続の Issue（Q-T11）として起票する。両者は**排他でない**（署名が入れば §3.7 の確認を緩められる）。
 
+
+## 15. 署名付き authority の完全設計（改訂 3、reviewer の P1 への対応。**採用はユーザーの判断**）
+
+> reviewer（rev 2）: peer protocol は未認証なので、全 copy 確認の「競合なし」応答は偽造できる。確認を権威の根拠にするなら応答者と内容の認証が要る。認証しないなら独立した署名済み authority が要る。
+> 本節は後者の完全な設計。**§3.7 の全 copy 確認は「安全性の証明」としては扱わない**（§15.9）。採否は認証基盤（暗号依存・鍵運用）を持つかどうかの判断で、本節はその入力。
+> 採らない場合の残り: §3.7 は「誤接続・遅延・古い map・bug」への防御としてのみ有効で、**悪意ある偽造には効かない**と明記して残す（§7-9）。
+
+### 15.1 署名する記録（Master assignment record、MAR）
+
+operator が台帳の CAS で term を確保した**後**に、1 partition・1 term・1 holder につき 1 つ署名する。
+
+```
+MAR v1 = {
+  cluster_id,          # FlareCluster の UID（namespace/name でなく UID。CR の再作成で別 cluster になる）
+  partition,
+  term,                # §5.2 の master_term
+  holder_node_key, holder_copy_id,   # P6 の copy_id（DB に永続された識別。node key だけでは作り直した copy と区別できない）
+  map_version,         # 発行時の node_map_version（診断と順序の補助。権限の根拠にしない）
+  issued_at,           # operator の UTC（壁時計）
+  not_after,           # issued_at + L（lease 上限。§15.4）
+  key_id               # 署名した鍵
+}
+sig = Ed25519( "flare-mar-v1\0" || canonical(MAR) )     # ドメイン分離。canonical は固定順・固定幅のバイナリ
+```
+
+- Master 行は `mar=<base64(MAR||sig)>` を載せる（約 200 byte。旧 flared は末尾項を読まない、V-T1）。**`ack`（boot nonce）は MAR の外に残す**: MAR は term と holder の権威（長く有効）、ack は「今回の boot の後に決めた」の鮮度（短命）で、役割が別。MAR だけで role を適用させない（再起動後の再生を止めるため。nonce は署名の外だが、攻撃者が ack を偽造しても有効な MAR は operator しか作れないので、偽造 ack で通るのは「operator が過去に正しく出した MAR の再生」に限り、これは §15.3 の単調性と §15.4 の期限が止める）。
+- **署名は Master 行だけ**。Slave・proxy 行は権限を与えないので署名しない（R4 のまま）。
+
+### 15.2 flared の検証（R2 の (e) を置き換える）
+
+R2 に (f) を足し、(e1) の全 copy 確認を**必須から外す**（signing が ratchet に入った partition について）:
+
+- (f1) `key_id` が信頼する公開鍵集合にあり、Ed25519 検証が通る。
+- (f2) `cluster_id` が自分の cluster（起動時に ConfigMap/Secret の公開鍵と一緒に mount する cluster_id）と一致、`partition` が p、`holder_node_key` / `holder_copy_id` が**自分**と一致。
+- (f3) `term` が R2(a) を満たす: `T > F`、または `T == F` かつ `held_term == T` かつ MAR の holder が `floor_holder`（自分）。**`T == F` で holder が `floor_holder` と違う MAR は、署名が正しくても拒否**（`refused(duplicate_term)`。operator の不変条件違反を flared 自身の永続記録で検出）。
+- (f4) `now < not_after` かつ `now >= issued_at - skew`（skew は定数）。期限切れは**拒否でなく待機**（次の MAR を待つ。`undecided(mar_expired)`）。
+- 通ったら F・`floor_holder`・`held_term`・**`mar_digest`（検証した MAR のハッシュ）**を role の遷移と同じ synced batch で永続（§3.4）。
+
+**ratchet**: copy が一度でも MAR つきの Master 適用を永続したら（`sig_floor = 1` を同じ batch に書く）、以後その partition では **MAR のない Master 行・署名が不正・未知 key_id・期限切れ・T < F の MAR をすべて拒否**する（旧 map・旧形式 map・偽造 map は Master を作れない）。`sig_floor` は下げる経路が無い（人の承認の `term reset` のみ、Q-T9）。実行時フラグは作らない。
+
+### 15.3 再生（replay）と単調性
+
+署名は永久に検証が通るので、**古い正しい MAR の再生**を単調性で止める:
+- flared は `T < F`、または `T == F` で別 holder の MAR を**署名が正しくても受理しない**（f3）。F は map と MAR から永続で上がるだけ。
+- 旧 master M1（F=5、held=5）に「M1, T=5」の古い正しい MAR を再生すると、`T == F`・holder=自分なので (f3) は通る。これを止めるのが **(f4) の期限** と **§3.7 の peer 確認（reduce-only の hint に降格、§15.5）**・**ack**。つまり**同じ holder・同じ term の再生は、期限内なら M1 を「正当な再起動継続」と区別できない**。これは仕様（term が変わっていなければ M1 が正しい Master）で、operator が term を T+1 に上げて M2 に出した後は、M1 の古い MAR の `not_after` が切れるまでの間だけ窓がある。
+  - 窓の長さ = L（§15.4）。**operator は term を上げる前に、旧 holder の MAR が失効する（`not_after` を過ぎる）か、旧 holder が fence された（reachable で降格を確認）ことを待たない**（待てば failover が L だけ遅れる）。残る窓は「M1 が分断で生きたまま、期限内に再起動した」場合だけで、**これは zombie master（§7-3）と同じクラス**で、期限 L が上限を決める。
+- 結論: **term が上がった後の再生は完全に止まる。同 term・同 holder の再生は L で上限づけ**。L は §15.4。
+
+### 15.4 期限・更新（lease 上限）と時計
+
+- `L` = 定数（案: 10 分。実行時フラグにしない。V-S3 で決める）。operator は**稼働中の Master の MAR を L/3 ごとに再署名して map に載せる**（term は増やさない。`issued_at`・`not_after` だけ更新、`map_version` は通常の tick）。flared は新しい MAR を受けて `mar_digest` だけを更新する（Master 継続中は適用済みの role に触らない。更新は永続しない＝メモリの `not_after`）。
+- **期限切れは reduce-only**: Master として serve 中の process が `now >= not_after` になっても新しい MAR が来ないとき、**step down（`undecided(mar_expired)`、非 serving）**する。期限は権限を**減らす**向きにしか働かない（切れたら止まる。切れないことは許可を与えない）。
+  - **operator / API が L より長く落ちると、全 Master が止まる**（可用性の代償）。今は operator が落ちても serve を続ける。**これは §7-3 の zombie 対策を得る代わりに、制御面の障害を書き込み停止に変える**。L と更新間隔が V-S3 の主題。**期限による step down を「flared が自動で入れる」か「期限は起動・再起動時の検査だけに使う（serve 中の Master は期限で止まらない）」かは Q-S4**。既定は後者（serve 中は止めない。期限は**新たに Master を適用する**判定にだけ使う）。後者なら zombie 対策は付かないが、制御面の障害が書き込み停止にならない。
+- **時計**: 検証は flared の壁時計と MAR の `issued_at`/`not_after`（operator の壁時計）を比べる。skew が大きい・時計が停止/後退した場合:
+  - flared の時計が**遅れる/停止**: 期限切れが検出されない → **許可を与える向きに誤る**（期限切れの MAR を有効と見る）。対策: 期限を許可の根拠にしない — 期限切れの MAR を有効と見ても、それで通るのは (f3) の単調性を満たす MAR だけ（term 巻き戻しや別 holder は通らない）。残る穴は §15.3 の「同 term・同 holder の再生」で、**時計が止まっている間は L の上限が効かない**。flared は monotonic clock（`CLOCK_MONOTONIC`）で「最後に有効な MAR を受けてからの経過」を測り、**受けた時点の operator 時刻と自分の monotonic の対**で期限を判定する（壁時計の後退・停止に依存しない。ただし process の寿命内だけ。再起動で対が失われるので、再起動後は `issued_at` と壁時計を比べるしかない）。
+  - 時計が**進みすぎる**: 有効な MAR を期限切れと見る → `undecided(mar_expired)`（止まる向き。可用性の問題）。
+  - 結論: 期限は reduce-only。時計の誤りが許可に回るのは「同 term・同 holder の再生」の窓だけで、L と monotonic の併用で狭める。
+
+### 15.5 peer 照会の扱い
+
+署名が入る（`sig_floor`）partition では、**§3.7 の全 copy 確認は必須条件でなくなる**。peer 照会は残すが **reduce-only の hint だけ**（§3.5 と同じ。メモリのみ、高い term・別 holder を見たら止まる、応答なしは何も許さない・何も拒まない）。偽の応答が許可を作れないので、認証が無くても害は DoS（その boot の非 serving）に留まる。`sig_floor` がまだ立っていない partition（移行前）では §3.7 が従来どおり働く（**ただし偽造に対する証明ではない**）。
+
+### 15.6 鍵の配布・更新・失効
+
+- **秘密鍵**: K8s Secret `{cr}-mar-signing`（`ed25519` 秘密鍵、`key_id`）。**operator SA だけが get 可能**（RBAC の resourceNames で絞る。flared の SA・利用者は読めない）。operator は起動時に読み、メモリにだけ保持（ログ・CR・ConfigMap に出さない）。
+- **公開鍵**: ConfigMap `{cr}-mar-trust`（`key_id → 公開鍵`、`cluster_id`、`not_before`/`retire_after`）を全 flared pod に mount（読み取り専用）。flared は**起動時に読み、SIGHUP で再読み込み**（再起動不要。mount の更新は kubelet の遅延があるので、operator が「全 flared が key_id X を報告した」を確認してから使う）。登録応答に公開鍵を載せる案は**採らない**（登録は index/map と同じ未認証の経路で、攻撃者が差し替えられる。trust の根は K8s の RBAC が守る mount に置く）。
+- **trust の根**: mount された ConfigMap を書ける者 = 公開鍵を差し替えられる者。ConfigMap の書込権限も operator SA と cluster 管理者に限る（RBAC）。**flared を信頼する範囲は「K8s API の RBAC」と同じ**に揃う。
+- **ローテーション**（overlap 窓つき、ゲートあり）:
+  1. 新しい鍵対を生成し、公開鍵を `{cr}-mar-trust` に**追加**（旧鍵は残す）。
+  2. 各 flared は stats に `STAT mar_keys <key_id,…>` を出す。**ゲート**: 全 pod（と standby・image 表）が新 `key_id` を報告するまで operator は新鍵で署名しない（`count_cap` / `term_cap` と同じゲート。`unknown` が空）。
+  3. ゲートが開いたら operator が新鍵で署名を始める（既存の MAR は旧鍵のまま `not_after` まで有効）。
+  4. 全 Master の MAR が新鍵に更新された（L/3 ごとの再署名で最大 L）後、旧鍵を `retire_after` つきで trust から**外す**。
+- **失効・侵害**: 秘密鍵の侵害 = 任意の MAR を偽造できる（§15.8）。手順（人の承認、break-glass）: (1) 新鍵対を作り trust に追加（旧鍵を `revoked` として印を付ける。revoked の鍵の MAR は期限内でも拒否）、(2) ゲート（全 flared が新鍵・revoked を認識）、(3) operator が新鍵で全 Master の MAR を再署名、(4) 旧鍵を削除。**手順 2 の間は旧鍵の MAR が拒否されて Master が一時停止する**可能性があるので、順序は「新鍵の MAR を先に出す → revoked にする」。侵害時は侵害者の MAR が有効な間（最長 L）が窓。
+
+### 15.7 鍵の不一致・紛失（blast radius と break-glass）
+
+| 状況 | 影響 | 回復 |
+|---|---|---|
+| flared の trust に operator の鍵が無い（配布漏れ・誤った ConfigMap） | **その cluster の全 partition で新しい Master を適用できない**（既に serve 中の Master は §15.4 の既定なら継続。再起動・failover は不可） | ゲートがあるので**通常は起きない**（全 flared が報告するまで operator が署名しない）。起きたら cluster 管理者が trust を直す（ConfigMap の修正 → SIGHUP）。**署名検証を一時的に無効化するフラグは作らない** |
+| operator の Secret を失った（紛失） | 新しい MAR を出せない → 新しい Master が決まらない | 新鍵対を作り、**管理者が `mar-trust-reset` を承認**: 新公開鍵を trust に追加（旧鍵は revoked）。ゲートを経由する。保有する Master の既存の MAR は期限まで継続 |
+| 一部の flared だけ旧 trust（rolling 更新・mount の遅延） | その pod だけ Master になれない | ゲートが全 pod の報告を待つので、operator は署名しない。報告が揃わない pod が長く残れば operator が alert |
+| `cluster_id` の不一致（別 cluster の鍵・CR の再作成） | 全 Master 適用が拒否される | CR の再作成は別 cluster として扱う（意図どおり）。復旧は人の承認で trust を更新 |
+
+**break-glass（人の承認）**: すべて**データの変更**（Secret/ConfigMap/CR の注釈）で行い、flared の動作を変える実行時フラグは作らない。`term attest`（§3.8）は署名の導入後は、(1) `sig_floor` の partition では**署名された attest**（管理者が別の署名鍵、または operator の鍵で署名した `ATTEST` 記録）に置き換え、(2) 署名前の partition は従来どおり。attest も MAR と同じ検証経路に乗せることで、map・peer では進められない性質を保つ。
+**blast radius の一文**: 鍵の不一致は「cluster 全体で、新しい Master を適用できない」。serve 中の Master の継続（既定、Q-S4）と、起動時の検証の失敗が**書き込み停止にならないこと**で、最悪でも **failover と再起動ができない**に留める。
+
+### 15.8 限界（署名でも残るもの）
+
+- **operator pod の侵害 / 秘密鍵の流出**: 任意の MAR を署名できる。署名は「operator が出した」ことしか言わない（§7-1 と同じ）。
+- **operator の bug による二重署名**（同 term・別 holder）: 台帳の CAS が防ぐが、flared の (f3) は **F・floor_holder を持つ copy** についてだけ検出する（取り残された copy では検出できない）。ただし**署名のない偽造は完全に止まる**ので、§3.7.4 の穴（誤った map による同 term の重複）は**偽造の経路では閉じる**。operator の bug の経路は残る。
+- **同 term・同 holder の期限内再生**（§15.3）: L で上限。
+- **zombie master**: §15.4 の既定（serve 中は期限で止めない）では残る。Q-S4 で「期限で step down」を選べば L に抑えられるが、制御面の障害が書き込み停止になる。
+- **flared の信頼境界**: 公開鍵の mount を書き換えられる者 = 権限を偽造できる。K8s RBAC と同じ信頼。
+
+### 15.9 §3.7 / §3.8 との関係
+
+- 署名を採る場合: `sig_floor` の partition では **§3.7 を必須から外す**（reduce-only の hint、§15.5）。**fail closed の代償（一時的な不通で待つ、永久喪失で人の承認）はなくなる**（鍵の運用に失敗しなければ）。(e2) の穴の偽造経路も閉じる。
+- 署名を採らない場合: §3.7 は残る。ただし**偽造された応答を防がない**ので、安全性の根拠とは書かず、「誤接続・遅延・bug に対する防御」とする。reviewer の指摘（応答者と内容の認証）を満たさない。**この場合、認証を足さずに閉じる設計は存在しない**（同 term の保持者の一意性は、独立した権威か認証された全員の合意のどちらかが要る）。
+- 両者は排他でない。移行中（`sig_floor` が立つ前）は §3.7 が残る。
+
+### 15.10 暗号ライブラリと費用
+
+- **現状（確認済み、コード読み）**: flared のビルドは暗号ライブラリを**宣言していない**（`nix/default.nix` の buildInputs は boost・zlib・libmemcached・tokyocabinet・libuuid・（rocksdb）。`Dockerfile.flare-node`・`debian/control`・`configure.ac` にも openssl / libsodium が無い）。operator の image は `openssl` の**コマンドだけ**（webhook-cert 用、`Dockerfile.operator`）で、Lean 側に Ed25519 の実装は無い。**推移的に libssl が入っている可能性は未確認**（V-S1）。
+- **選択肢**:
+  | | libsodium | OpenSSL（libcrypto、≥ 1.1.1） |
+  |---|---|---|
+  | Ed25519 | `crypto_sign_verify_detached` 1 関数。API が小さく誤用しにくい。小さい依存 | `EVP_DigestVerify`（EVP_PKEY_ED25519）。API が大きく、初期化・メモリ管理の誤りの余地が多い。ただし多くの環境で既に入っている |
+  | flared の追加 | nix: `libsodium` を buildInputs に。Debian: `libsodium-dev`。configure.ac に `AC_CHECK_LIB(sodium, …)` | nix: `openssl`。Debian: `libssl-dev`。configure.ac に `AC_CHECK_LIB(crypto, …)` |
+  | operator（署名側） | Lean に FFI が必要（C の薄い stub を lake でリンク）、または | **`openssl pkeyutl -sign -rawin -inkey …` を呼ぶ**（image に既にある。Ed25519 は OpenSSL ≥ 1.1.1 / 3.x で `-rawin` が使える。V-S1 で image の版を確認）。**サブプロセスで秘密鍵のパスを渡す**ので、鍵が `/proc` やログに出ないことの確認が要る |
+  | 推奨 | 長期は libsodium + Lean の C stub（署名が µs・プロセス境界なし） | **短期は OpenSSL**（operator は既存の CLI で済み、flared の検証だけ libcrypto を足す）。ただし OpenSSL のバージョン差と license（Apache-2.0 / OpenSSL 1.x は特殊）を V-S1 で確認 |
+  推奨は**検証側（flared）は libsodium**（誤用しにくく小さい）、署名側（operator）は**当面 OpenSSL CLI**。理由: flared は C++ で追加の依存が小さいことが重要、operator は既に openssl を持つ。ただし**両者の Ed25519 の出力が互換（RFC 8032）**であることを E2E で固定する（S-K）。
+- **費用**（実測前の見積り。V-S2 で測る）:
+  - **role の変更 1 回**（Master 適用）: Ed25519 検証は 1 回あたりおよそ 50〜100 µs（現代の x86 で libsodium）。ack/MAR の parse は µs 未満。永続の synced batch（ms 級）に比べて無視できる。handover の窓（100 ms の予算）に入れても影響は小さい（検証は窓の前の MAR の受領時に済ませられる）。
+  - **MAR の再署名（operator）**: partition 数 × L/3 ごとに 1 回。partition 数が数百でも、1 回 数十 µs（libsodium）〜 サブプロセスなら ms 級。tick を律速しない。
+  - **write 1 件あたり: ゼロ**（検証は role の遷移のときだけ。既存の bool を読むだけ。§3.3）。
+  - 運用の費用: 鍵の生成・配布・ローテーションの手順、alert（期限切れ・trust の不一致）、人の承認の break-glass。
+
+### 15.11 互換と展開（実行時フラグなし）
+
+`count_cap` / `term_cap` と同じゲートの形:
+- **S0'**: flared の署名検証版（inert）。`STAT mar_cap 1`、`STAT mar_keys`、trust の mount と SIGHUP、MAR の parse と検証。MAR の無い map は今のまま扱う（`sig_floor = 0`）。
+- **S1'**: operator の鍵・trust・ゲート（`status.marGate`）。開く条件: 全 pod が `mar_cap >= 1` かつ現行 `key_id` を報告、image 表（StatefulSet の template・rollback・backup/restore/migration の image）が `mar_cap >= 1`、`unknown` が空。**ゲートが開く前は MAR を出さない**。
+- **S2'（ratchet）**: ゲートが開いたあと、operator が MAR つきの Master 行を出し始める。flared が MAR つきの適用を永続した時点で `sig_floor = 1`（その partition から強制）。以後 MAR なしの Master は拒否。
+- **ゲートが開いた後の制約**: `mar_cap` 非対応の image を持つ spec の変更は拒否（`term_cap` と同じ）。旧 flared の pod には Master 行を出さない。
+- **更新順**: flared → operator。逆は害は無い（旧 flared は `mar=` を読まない）が保護された、と誤解させるのでゲートが拒否する。
+- **移行中の混在**: `sig_floor = 0` の copy は §3.7（偽造に対する証明ではない）で動く。
+
+### 15.12 E2E（追加。reviewer 指定の項目を含む）
+
+- **`mar-forged-peer-answers`**: 偽の peer が全 copy ぶんの「競合なし」応答を返す。`sig_floor` の partition では**偽応答は何も許可しない**（MAR が無い Master 行は拒否）。§3.7 のみの partition（署名前）では**通ってしまうことを特性化テストとして明記**（既知の限界）。
+- **`mar-misdirected-connection`**: M1 の `repl_term_query` が別 cluster / 別 partition の flared に繋がる（誤接続）。応答は node key・cluster_id・partition の不一致で数えられない。署名の partition では応答が無くても Master 判定に影響しない。
+- **`mar-forged-record`**: (1) 署名なし、(2) 別鍵（未知 key_id）、(3) 署名のバイト改ざん、(4) 別 cluster_id、(5) 別 partition、(6) 別 holder（node key / copy_id 違い）の MAR を Master 行に載せる → すべて拒否、書込不可、DB 不変。
+- **`mar-replay-old`**: M1（T=5）→ M2 に T=6 → M1 再起動 → **古い正しい `M1, T=5` の MAR を再生**: `T=5 < F`（M1 が T=6 を見ていれば）または M1 が T=6 を見ていない場合は同 term の再生なので §15.3 の窓（期限 L 内）。期限後は `mar_expired`、**T=6 以上を一度見ていれば即拒否**。窓の挙動を特性化し、L の長さを V-S3 で確認。
+- **`mar-replay-newer-term-old-holder`**: T=7（M2）が出た後、M1 に「M1, T=6」の署名正しい MAR → 拒否（T < F）。
+- **`mar-duplicate-t6-blocked`**（reviewer 指定）: M2 が T=6 で serving、M1⇄M2 の peer 応答を遮断、M1 に重複 `M1 master, T=6`（偽造・署名なし/別鍵）→ **M1 は serve しない**。operator が正しく署名した MAR を M1 に出すことは台帳の CAS が許さない（同 term の 2 holder）。**さらに operator の bug を模擬**（同 term・別 holder に署名）→ M1 に F=5 で届けば適用してしまう（§15.8 の限界）が、M1 が F=6 を見ていれば (f3) で拒否 — 両方を特性化。
+- **`mar-key-rotation`**: 新鍵を trust に追加 → ゲートが閉じている間（一部の pod が新鍵を報告しない）は operator が旧鍵のまま署名 → 全員が報告したら新鍵で署名 → 旧鍵を外す。**全工程で書込が止まらない**。途中で failover を入れても Master が決まる。
+- **`mar-wrong-key`**: trust に operator の鍵が無い cluster → 新しい Master を適用できない・既存の serve 中 Master は継続（Q-S4 既定）・alert。trust を直す（SIGHUP）と復帰。
+- **`mar-key-compromise-revoke`**: 侵害した旧鍵で偽造した MAR → revoke 後に拒否、新鍵の MAR は通る。
+- **`mar-expiry-reduce-only`**: operator を L より長く止める → 新しい Master の適用は拒否（`mar_expired`）、既に serving の Master は既定では継続。時計の後退・停止の注入で、**期限切れの許可への誤りが単調性の外へ出ない**ことを確認。
+- **`mar-rollout-gate`**: flared 混在でゲートが閉じている間は MAR が出ない・ゲートが開いた後に旧 image を入れると拒否・`mar_cap` の無い pod に Master 行が出ない。
+- **`mar-sign-verify-interop`**: operator の署名側（OpenSSL CLI）と flared の検証側（libsodium）が RFC 8032 のテストベクタと実 MAR の両方で一致する。
+- **unit**: canonical の固定（フィールド順・幅・ドメイン分離。1 bit の違いで検証が落ちる）、(f1)〜(f4) の表、`sig_floor` の ratchet、MAR 更新（`not_after` のみ変更）が role を触らないこと、monotonic と壁時計の併用の判定表。
+
+### 15.13 実装前の検証（追加）
+
+- **V-S1**: flared / operator image の OpenSSL・libsodium の有無と版、推移的な libcrypto のリンクの有無、`openssl pkeyutl -sign -rawin` が Ed25519 で使えるか、秘密鍵をサブプロセスに渡す方法で漏れが無いか、ライセンス。
+- **V-S2**: Ed25519 の検証・署名の実測（flared の x86/arm、operator）と、handover の窓への影響。
+- **V-S3**: L・再署名間隔の値と、operator / API 停止時の Master の挙動（Q-S4）。
+- **V-S4**: ConfigMap mount の更新遅延と SIGHUP の再読み込み、ローテーションのゲートの所要時間。
+- **V-S5**: binary 形式の index プロトコルに MAR（約 200 byte）が載ること（V-T1 の拡張）。
+
+### 15.14 未決事項（ユーザーの判断。Q-T11 を置き換える）
+
+| # | 問い | 既定（本書の案） | 影響 |
+|---|---|---|---|
+| **Q-S1** | **認証基盤（operator の署名と鍵運用）を採用するか** | **ユーザーが決める。** 採らないなら §3.7 は偽造に効かないと明記し、悪意ある偽造は範囲外とする。採るなら §15 | 採る: 暗号依存・鍵運用・cluster 全体の停止リスクと引き換えに、重複 term・偽造 map・偽の peer 応答を止め、可用性の代償（§3.7.5）をなくす。採らない: 依存なし、偽造は止まらない |
+| Q-S2 | flared の暗号ライブラリ | **libsodium（検証側）**、operator は当面 OpenSSL CLI | OpenSSL 一本化も可（依存は 1 つだが API が大きい） |
+| Q-S3 | 秘密鍵の置き場所 | **K8s Secret（operator SA のみ）** | KMS / 外部 HSM は運用が増える。Secret は etcd 暗号化に依存 |
+| Q-S4 | 期限切れで serve 中の Master を止めるか | **止めない**（期限は新規の Master 適用だけに使う） | 止めると zombie の窓が L に抑わるが、operator / API の障害が書き込み停止になる |
+| Q-S5 | `term attest` を署名つきにするか | **署名つき**（`sig_floor` の partition） | 署名が無いと attest が偽造できる |
+| Q-S6 | L の値と再署名間隔 | V-S3 で決める（案: 10 分 / L÷3） | 短いと operator の依存が強く、長いと再生の窓が広い |

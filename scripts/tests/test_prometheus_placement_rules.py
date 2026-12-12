@@ -233,6 +233,8 @@ class PlacementRulesTest(unittest.TestCase):
         self.assertEqual(norm(self.rules["FlarePlacementRedundancyUnknown"]["expr"]), UNKNOWN)
         self.assertEqual(self.rules["FlarePlacementRedundancyUnknown"]["for"], "15m")
         self.assertEqual(self.rules["FlarePlacementRedundancyUnknown"]["labels"]["severity"], "warning")
+        self.assertEqual(self.rules["FlarePlacementRebalanceUnresolved"]["for"], "30m")
+        self.assertEqual(self.rules["FlarePlacementRebalanceUnresolved"]["labels"]["severity"], "warning")
         self.assertEqual(self.rules["FlarePlacementDomainUnknown"]["for"], "15m")
         self.assertEqual(self.rules["FlarePlacementDomainUnknown"]["expr"].strip(),
                          "flare_operator_placement_domain_unknown_pods > 0")
@@ -252,7 +254,8 @@ class PlacementRulesTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("promtool"), "promtool is required")
     def test_promtool_rows(self):
         wanted = {"FlarePlacementRedundancyLost", "FlarePlacementRedundancyUnknown",
-                  "FlarePlacementDomainUnknown", "FlarePlacementNotSpread"}
+                  "FlarePlacementDomainUnknown", "FlarePlacementNotSpread",
+                  "FlarePlacementRebalanceUnresolved"}
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             group = {"groups": [{"name": "placement", "rules": [

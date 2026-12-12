@@ -312,9 +312,17 @@ def suite : TestSuite :=
           return .pass },
       { name := "converged: the plan is done, Φ is 0 (series), the condition is Idle, and there is no unresolved series",
         run := do
-          let ok ← waitForCondition "the condition PlacementRebalance is Idle" 180 do
-            return (← condition "PlacementRebalance" "reason") == "Idle"
-          if !ok then return .fail s!"PlacementRebalance is {← condition "PlacementRebalance" "reason"}: {← condition "PlacementRebalance" "message"}"
+          -- converged means every copy Active as well: after the master handover the old
+          -- master's seat is re-seated as a slave and rebuilds (Prepare), a rebuild still
+          -- in flight is not converged (CI 49011368674: nodes-3 was Prepare here)
+          let c := ctx "converged"
+          let ok ← waitForCondition "the condition PlacementRebalance is Idle and every copy is Active" 180 do
+            if (← condition "PlacementRebalance" "reason") != "Idle" then return false
+            match ← layout c with
+            | some (seats, proxies) => return seats.length == 4 && seats.all (·.state == 0) && proxies.length == 2
+            | none => return false
+          if !ok then
+            return .fail s!"PlacementRebalance is {← condition "PlacementRebalance" "reason"}: {← condition "PlacementRebalance" "message"}; layout {(← layout c).map fun (s, p) => (render s, p)}"
           let phis ← metricLines "flare_operator_placement_rebalance_phi{"
           if phis.isEmpty || !(phis.all fun l => lineValue l == some 0) then
             return .fail s!"the potential is not 0: {phis}"
@@ -334,7 +342,15 @@ def suite : TestSuite :=
           let some (s1, _) ← layout c | return .fail (unobservable "the layout cannot be read")
           if planNat j1 "plansTotal" != planNat j0 "plansTotal" || planNat j1 "stepsDone" != planNat j0 "stepsDone" then
             return .fail s!"the rebalance acted in the quiet window: before {j0.compress}; after {j1.compress}"
-          if s0 != s1 then return .fail s!"the layout changed in the quiet window: {render s0} -> {render s1}"
+          -- the placement (pod → node, partition, role) must stay; a seat's state is not placement:
+          -- Prepare → Active of the same seat is a rebuild finishing, reported but not oscillation
+          let place (ss : List Seat) := ss.map fun s => (s.pod, s.node, s.partition, s.role)
+          if place s0 != place s1 then return .fail s!"the placement changed in the quiet window: {render s0} -> {render s1}"
+          for (a, b) in s0.zip s1 do
+            if a.state != b.state then
+              if a.state != 0 && b.state == 0 then
+                c.event s!"seat {a.pod} went Prepare → Active in the quiet window (a rebuild finishing, not a move)"
+              else return .fail s!"a seat left Active in the quiet window (a new rebuild): {render s0} -> {render s1}"
           if planStr j1 "state" != "Idle" then return .fail s!"the state is {planStr j1 "state"}"
           return .pass } ] }
 

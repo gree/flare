@@ -725,6 +725,10 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
       Bridge.emitEvent crName ns "FlarePlacementNotSpread"
         s!"copies or masters share a node: {r.message}. Nothing is changed by the operator; see RUNBOOK#placement-spread" true
 
+/-- `pod|uid|reason` of the skips already logged (`runServingLabels`); a pod's
+    entries are dropped once it carries the label, so a later stop logs again. -/
+initialize servingSkipLoggedRef : IO.Ref (List String) ← IO.mkRef []
+
 /-- The serving label of every pod (StateMachine/ServingGate: decided there).
     A pod of the chart's StatefulSet is created without it. It is put on once
     the pod answers (Ready, plus one stats round trip of the operator's own)
@@ -744,6 +748,8 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
   let mut added := 0
   for p in pods do
     let nd := st.lookupNode p.toNodeKey
+    if p.serving then
+      servingSkipLoggedRef.modify (·.filter fun k => !k.startsWith s!"{p.name}|")
     let obs : ServingGate.Obs :=
       { hasLabel := p.serving, terminating := p.terminating, ready := p.ready,
         mapObserved := !st.nodeMap.isEmpty,
@@ -757,7 +763,18 @@ private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareCluste
         | .error _ => pure obs
       else pure obs
     match ServingGate.decide obs with
-    | .keep => pure ()
+    | .keep =>
+      -- a labelless pod the gate leaves without the label: say why, once per
+      -- incarnation and reason (the evidence that the gate judged it)
+      if !removeOnly then
+        match ServingGate.skipReason obs with
+        | some why =>
+          let key := s!"{p.name}|{p.uid}|{why}"
+          let seen ← servingSkipLoggedRef.get
+          if !seen.contains key then
+            servingSkipLoggedRef.modify (key :: ·)
+            IO.eprintln s!"[flare-operator] serving label NOT added to {p.name} (uid {p.uid}): {why}"
+        | none => pure ()
     | .remove =>
       match ← Bridge.setServingLabel p.name ns p.uid false with
       | .ok _ => IO.eprintln s!"[flare-operator] serving label removed from {p.name} (ready {p.ready}, terminating {p.terminating}, Active in the map {obs.mapActive})"

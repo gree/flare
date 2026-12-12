@@ -74,6 +74,36 @@ def decide (o : Obs) : Action :=
   else if candidate o && o.answers then .add
   else .keep
 
+/-- Why a pod WITHOUT the label is left without it by `decide` (the add path
+    is not reached): the first condition that fails, in the order the gate
+    reads them. `none` when the pod is a candidate that answers (the add
+    decision runs) or when the pod is not a labelless pod this gate judges
+    (it has the label, a move owns it, no UID). The operator logs it once per
+    incarnation and reason, so a pod kept off while it is stopping or not yet
+    answering leaves a trace (the only evidence the gate looked at it). -/
+def skipReason (o : Obs) : Option String :=
+  if o.owned || !o.uidKnown || o.hasLabel then none
+  else if o.terminating then some "the pod is terminating"
+  else if o.stopping then some "its flared announced it is stopping (operator memory)"
+  else if !o.ready then some "the pod is not Ready (its flared does not answer the readiness probe)"
+  else if !o.mapObserved then some "the operator has not loaded the node map yet"
+  else if !o.mapActive then some "the node is not Active in the operator's map"
+  else if !o.answers then some "the operator's own stats round trip to the pod did not succeed (not answering)"
+  else none
+
+/-- Did the API REFUSE the add patch (a failed `test` op, i.e. the pod changed
+    after the decision read: the API answers "The request is invalid" for a
+    JSON patch whose test fails), as opposed to some other error (connection,
+    forbidden, not found)? Only the first is the expected, fail-closed
+    outcome of a stop that started after the read. -/
+def patchRefusedByTest (err : String) : Bool :=
+  let e := err.toLower
+  (e.splitOn "the request is invalid").length > 1
+    || (e.splitOn "the server rejected our request").length > 1
+    || (e.splitOn "test failed").length > 1
+    || (e.splitOn "the object has been modified").length > 1
+    || (e.splitOn "conflict").length > 1
+
 /-- The claim of a `serving off <pod> <uid>` line (what a stopping flared's
     preStop sends to the operator's port): the pod name (a DNS label,
     optionally followed by its domain, cut to the label) and the pod UID the

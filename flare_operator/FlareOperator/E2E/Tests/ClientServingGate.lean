@@ -381,6 +381,12 @@ def operatorRestartAct (c : Ctx) (p : Placement) : IO (Except String String) := 
   let announced ← waitForCondition s!"the operator confirmed the label of {pod} off (serving off)" 300 do
     return occurrences (← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000) confirmedMsg > confirmed0
   if !announced then return .error (notSetUp "the operator never confirmed the serving off")
+  -- the operator pods that are killed now; a line of any other operator pod
+  -- is a line of the RESTARTED operator
+  let oldOps : List String ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.name}"] with
+    | .ok o => pure ((o.trim.splitOn " ").filter (· != ""))
+    | .error e => return .error (notSetUp s!"the operator pods could not be listed: {e.take 200}")
+  if oldOps.isEmpty then return .error (notSetUp "no operator pod found before the restart")
   -- the operator restarts NOW (all its pods: the one that holds the lease too)
   match ← kubectl ["delete", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "--wait=false"] with
   | .error e => return .error (notSetUp s!"the operator could not be restarted: {e.take 200}")
@@ -389,14 +395,36 @@ def operatorRestartAct (c : Ctx) (p : Placement) : IO (Except String String) := 
   let mut labelled := 0
   let mut samples := 0
   let mut done := false
+  -- the evidence that the RESTARTED operator judged the stopping incarnation
+  -- while it was stopping: a refusal of the add, or the reason it was not
+  -- even a candidate, in the log of an operator pod that is not one of the
+  -- killed ones, seen at a moment the pod was still not (restarted and Ready)
+  let refusedMsg := s!"serving label ADD refused for {pod}"
+  let skippedMsg := s!"serving label NOT added to {pod} "
+  let mut judged : List String := []
   for _ in [0:150] do
     if done then break
+    -- the log first, then the pod's state: a line found here and a pod still
+    -- not Ready after it were both true before the new flared was Ready
+    let logLines ← do
+      match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.name}"] with
+      | .error _ => pure ([] : List String)
+      | .ok o =>
+        let mut acc : List String := []
+        for op in (o.trim.splitOn " ").filter (fun n => n != "" && !oldOps.contains n) do
+          match ← kubectl ["logs", op, "-n", ns, "--tail=60000"] with
+          | .ok l => acc := acc ++ ((l.splitOn "\n").filter fun ln => containsSubstr ln refusedMsg || containsSubstr ln skippedMsg)
+          | .error _ => pure ()
+        pure acc
     let sv ← servingPods c
     let ready ← podContainerReady c pod
     let restarted := decide ((← podRestartCount c pod).getD 0 > restarts0)
     samples := samples + 1
     let bad := sv.contains pod && !(restarted && ready)
     if bad then labelled := labelled + 1
+    if !(restarted && ready) then
+      for ln in logLines do
+        if !judged.contains ln then judged := judged ++ [ln]
     c.art "window.txt" s!"{← epochNow} {pod} serving={sv.contains pod} restarted={restarted} containerReady={ready}{if bad then " VIOLATION" else ""}"
     if restarted && ready then done := true
     else IO.sleep 1000
@@ -411,17 +439,16 @@ def operatorRestartAct (c : Ctx) (p : Placement) : IO (Except String String) := 
     return (← servingPods c).contains pod
   if !back then return .error s!"{pod} did not get its serving label back after the restart"
   let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 60000
-  let refusedMsg := s!"serving label ADD refused for {pod}"
-  let refused := occurrences opLog refusedMsg
-  if refused == 0 then
-    return .error s!"no ADD decision of the restarted operator for {pod} was logged ('{refusedMsg}'): the add path was not exercised"
+  for ln in judged do c.art "judged.txt" ln
+  if judged.isEmpty then
+    return .error s!"no line of the restarted operator for {pod} was logged before its new flared was Ready ('{refusedMsg}' or '{skippedMsg}...'): the operator's judgement of the stopping incarnation was not observed"
   if !(containsSubstr opLog s!"serving label added to {pod}") then
     return .error s!"the operator did not log the add of the label to {pod} once its new flared was Ready"
   let ann ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.metadata.annotations.flare\\.gree\\.net/serving-stopped}"]
   match ann with
   | .ok a => if !a.trim.isEmpty then return .error s!"{pod} serves again but still carries the stop annotation '{a.trim}'"
   | .error e => return .error (unobservable s!"the annotation of {pod} could not be read: {e.take 200}")
-  return .ok s!"operator restarted right after the serving off of {pod}; the label stayed off in all {samples} samples until the new flared was Ready; the restarted operator's ADD decision ran and refused {refused} time(s), then added with the stale stop annotation cleared"
+  return .ok s!"operator restarted right after the serving off of {pod}; the label stayed off in all {samples} samples until the new flared was Ready; the restarted operator judged the stopping incarnation before its new flared was Ready ({judged.length} distinct line(s), first: {(judged.headD "").take 220}), then added with the stale stop annotation cleared"
 
 /-- (f) a stop that starts BETWEEN the operator's add decision and its add
     patch. The replica's label is taken off by hand, so the operator's next

@@ -1073,7 +1073,10 @@ def addServingLabel (pod ns uid : String) (checkMarker : Bool := true) : IO AddR
         (ServingGate.addPatchOps rv uid clearStale).compress] with
     | .ok _ => return .added clearStale
     | .error e =>
-      IO.eprintln s!"[flare-operator] serving label ADD patch for {pod} was refused by the API (the pod changed after the decision read at resourceVersion {rv}, or an API error): nothing added; {e.trim.take 200}"
+      if ServingGate.patchRefusedByTest e then
+        IO.eprintln s!"[flare-operator] serving label ADD patch for {pod} was refused by the API (the pod changed after the decision read at resourceVersion {rv}; the JSON patch test failed): nothing added; {e.trim.take 200}"
+      else
+        IO.eprintln s!"[flare-operator] serving label ADD patch for {pod} FAILED with an unexpected API error (not a failed test of the decision read at resourceVersion {rv}): nothing added; {e.trim.take 200}"
       return .patchFailed e
 
 /-- The serving label off a pod, only if it is still the pod with `uid`

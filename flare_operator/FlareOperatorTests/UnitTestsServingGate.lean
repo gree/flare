@@ -162,6 +162,26 @@ def results : List (String × Bool) :=
    ("stop patch: the label null and the annotation <uid>:<restarts> in ONE merge patch bound to the UID",
       (stopPatch "u1" 2).compress ==
         "{\"metadata\":{\"uid\":\"u1\",\"labels\":{\"flare.gree.net/serving\":null},\"annotations\":{\"flare.gree.net/serving-stopped\":\"u1:2\"}}}"),
+   ("skip reason: a labelless pod that is stopping, not Ready, off the map, not Active or not answering is named; a candidate that answers, a labelled or owned pod has none",
+      let o : Obs := { hasLabel := false, terminating := false, ready := true, mapObserved := true, mapActive := true, owned := false, uidKnown := true, answers := true }
+      skipReason o == none
+        && (skipReason { o with stopping := true }).isSome && (skipReason { o with terminating := true }).isSome
+        && (skipReason { o with ready := false }).isSome && (skipReason { o with mapObserved := false }).isSome
+        && (skipReason { o with mapActive := false }).isSome && (skipReason { o with answers := false }).isSome
+        && skipReason { o with hasLabel := true, ready := false } == none
+        && skipReason { o with owned := true, ready := false } == none
+        && skipReason { o with uidKnown := false, ready := false } == none),
+   ("skip reason: the stop announcement is named before not-Ready (the reason a reader needs)",
+      skipReason { hasLabel := false, terminating := false, ready := false, mapObserved := true, mapActive := true, owned := false, uidKnown := true, stopping := true }
+        == some "its flared announced it is stopping (operator memory)"),
+   ("skip reason: every skip but a candidate agrees with decide (.keep)",
+      let o : Obs := { hasLabel := false, terminating := false, ready := false, mapObserved := true, mapActive := true, owned := false, uidKnown := true }
+      ServingGate.decide o == .keep && (skipReason o).isSome),
+   ("add patch error: a failed test (The request is invalid) is a refusal; a connection or permission error is not",
+      patchRefusedByTest "kubectl failed (exit 1): The request is invalid: the server rejected our request due to an error in our request" == true
+        && patchRefusedByTest "Error from server (Conflict): the object has been modified" == true
+        && patchRefusedByTest "Unable to connect to the server: dial tcp: connection refused" == false
+        && patchRefusedByTest "Error from server (Forbidden): pods is forbidden" == false),
    ("serving off: the label retries fit far inside the handover wait the preStop's reply allows",
       servingOffLabelAttempts * servingOffLabelRetryMs * 8 <= servingOffHandoverWaitMs)]
 

@@ -496,6 +496,26 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 						_send_stat("left_guard_refused_local_read"  , lg.refused[left_guard::pt_local_read]);
 					}
 				}
+				{
+					// the old master's rejoin (design 5, 6, 8.2): only while there is something to say, so a node that never saw a
+					// window of this kind reports exactly what it reported before
+					const storage_rocksdb::left_rejoin_status lr = rdb->get_left_rejoin_status();
+					if (lr.grant_present || lr.installed_record || !lr.last_kind.empty() || lr.latch_active || lr.confirms_ok != 0
+							|| lr.confirms_refused != 0 || !lr.exit_last.empty()) {
+						ostringstream gs;
+						gs << (lr.grant_present ? lr.grant_hid + " " + lr.grant_id + " " + (lr.grant_consumed ? "consumed" : (lr.grant_revoked ? "revoked" : "live")) : string("-"));
+						_send_stat("left_rejoin_grant"              , gs.str());
+						_send_stat("left_rejoin_grant_expires_ms"   , lr.grant_expires_ms);
+						_send_stat("left_rejoin_last"               , lr.last_kind.empty() ? string("-") : lr.last_kind + ":" + lr.last_reason);
+						_send_stat("left_rejoin_attempts"           , lr.attempts);
+						_send_stat("left_rejoin_installed"          , lr.installed_record ? lr.installed_hid + " " + lr.installed_grant_id + " " + lr.installed_from_epoch + " " + lr.installed_to_epoch + " " + lr.installed_copy_id : string("-"));
+						_send_stat("left_rejoin_latch"              , lr.latch_active ? 1 : 0);
+						_send_stat("left_rejoin_confirms_ok"        , lr.confirms_ok);
+						_send_stat("left_rejoin_confirms_refused"   , lr.confirms_refused);
+						_send_stat("left_rejoin_exit"               , lr.exit_last.empty() ? string("-") : lr.exit_last);
+						_send_stat("left_rejoin_exits_released"     , lr.exits_released);
+					}
+				}
 				// WAL retention across an ordered handover (wal_pin.h)
 				const storage_rocksdb::wal_pin_status w = rdb->get_wal_pin_status();
 				_send_stat("wal_pin_state"                  , w.state);

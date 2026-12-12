@@ -72,6 +72,13 @@ int op_history::_parse_text_server_parameters() {
 	if (op == "left_pending" && n == 13) return 0;
 	if (op == "left_pending_cancel" && n == 3) return 0;
 	if (op == "fence_report" && n == 16 && this->_args[6] == "marked") return 0;
+	// stage 3: the old master's rejoin (design 6, 8.2):
+	//   left_rejoin_grant <hid> <g> <grant_id> <d2> <dg> <expires_ms> <leader_epoch> <map_version> <left_copy_id>
+	//   left_rejoin_revoke <hid> <grant_id>
+	//   left_exit <approval_id> <operation> <pod_uid> <copy_id> <hid|-> <reason> <expires_ms>
+	if (op == "left_rejoin_grant" && n == 10) return 0;
+	if (op == "left_rejoin_revoke" && n == 3) return 0;
+	if (op == "left_exit" && n == 8) return 0;
 	if ((op == "left_fence_release" || op == "left_fence_release_begin" || op == "left_fence_release_commit") && n >= 1) return 0;
 	if (op == "arm" && n == 4) return 0;
 	if (op == "discard" && n == 3) return 0;
@@ -96,6 +103,7 @@ int op_history::_run_server() {
 	}
 	const bool g_form = a[0] == "fence_install" || a[0] == "open" || a[0] == "fence_report" || a[0] == "seal"
 		|| a[0] == "left_pending" || a[0] == "left_pending_cancel"
+		|| a[0] == "left_rejoin_grant" || a[0] == "left_rejoin_revoke" || a[0] == "left_exit"
 		|| (a[0] == "arm" && a.size() == 4) || (a[0] == "discard" && a.size() == 3);
 	if (g_form) {
 		return this->_run_server_window(rdb);
@@ -208,6 +216,27 @@ bool follower_ok(void*) {
 }
 }	// anonymous namespace
 
+/**
+ *	The old master's rejoin driver, run from the op that just made it possible (a grant arrived): the answer lines say what was decided
+ *	and, when the copy was installed, the reconstruction its Slave / Prepare role asked for while it was frozen is dispatched.
+ */
+void op_history::_left_rejoin_attempt(storage_rocksdb* rdb, ostringstream& extra) {
+	cluster::role r = cluster::role_proxy;
+	cluster::state st = cluster::state_prepare;
+	int part = -1;
+	const bool known = this->_cluster != NULL && this->_cluster->get_own_assignment(r, st, part);
+	const bool slave_prepare = known && r == cluster::role_slave && st == cluster::state_prepare && part >= 0;
+	left_peer* peer = new_left_peer_tcp(this->_cluster, part);
+	storage_rocksdb::left_rejoin_result res;
+	rdb->left_rejoin_attempt(*peer, slave_prepare, part, res);
+	delete peer;
+	extra << "STAT left_rejoin_kind " << res.kind << "\r\n"
+		<< "STAT left_rejoin_reason " << (res.reason.empty() ? string("-") : res.reason) << "\r\n";
+	if (res.kind == "installed" && this->_cluster != NULL) {
+		this->_cluster->resume_after_left_guard();
+	}
+}
+
 int op_history::_run_server_window(storage_rocksdb* rdb) {
 	const vector<string>& a = this->_args;
 	string result;
@@ -274,6 +303,9 @@ int op_history::_run_server_window(storage_rocksdb* rdb) {
 		if (rdb->history_seal(s, out, result, follower_ok, NULL) == 0) {
 			put_record(extra, out);
 		}
+	} else if (a[0] == "left_pending" && rdb->left_confirm_latched()) {
+		// a confirmation of an old master's rejoin is in flight on this node: no other handover begins (design 6.2)
+		result = "refused:left_confirm_busy";
 	} else if (a[0] == "left_pending") {
 		storage_rocksdb::left_window_args w;
 		w.hid = a[1];
@@ -293,6 +325,42 @@ int op_history::_run_server_window(storage_rocksdb* rdb) {
 			return this->_send_result(result_client_error, "bad number");
 		}
 		rdb->left_pending_cancel(a[1], g, result);
+	} else if (a[0] == "left_rejoin_grant") {
+		left_rejoin::grant_line gl;
+		gl.hid = a[1];
+		gl.grant_id = a[3];
+		gl.d2 = a[4];
+		gl.dg = a[5];
+		gl.left_copy_id = a[9];
+		if (!u64(a[2], gl.gen) || !u64(a[6], gl.expires_ms) || !u64(a[7], gl.leader_epoch) || !u64(a[8], gl.map_version)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		rdb->left_rejoin_grant(gl, result);
+		if (result == "accepted" || result == "already") {
+			// the grant is the last thing the old master was waiting for: decide now (the successor is asked inside)
+			this->_left_rejoin_attempt(rdb, extra);
+		}
+	} else if (a[0] == "left_rejoin_revoke") {
+		rdb->left_rejoin_revoke(a[1], a[2], result);
+	} else if (a[0] == "left_exit") {
+		left_rejoin::exit_request er;
+		er.approval_id = a[1];
+		er.operation = a[2];
+		er.pod_uid = a[3];
+		er.copy_id = a[4];
+		er.hid = dash(a[5]);
+		er.reason = a[6];
+		if (!u64(a[7], er.expires_ms)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		cluster::role r = cluster::role_proxy;
+		cluster::state st = cluster::state_prepare;
+		int part = -1;
+		const bool known = this->_cluster != NULL && this->_cluster->get_own_assignment(r, st, part);
+		rdb->left_exit_approve(er, known && r == cluster::role_master, known && r == cluster::role_slave && st == cluster::state_active, result);
+		if (result == "released" && this->_cluster != NULL) {
+			this->_cluster->resume_after_left_guard();
+		}
 	} else if (a[0] == "arm") {
 		// arm <hid> <V> <g>
 		uint64_t v = 0;
@@ -342,6 +410,11 @@ int op_history::_fence_report(storage_rocksdb* rdb) {
 		}
 		if (this->_cluster == NULL || stats_object == NULL) {
 			result = "refused:not_supported";
+			break;
+		}
+		if (rdb->left_confirm_latched()) {
+			// an old master's rejoin was confirmed by this node a moment ago: no other handover is fenced meanwhile (design 6.2)
+			result = "refused:left_confirm_busy";
 			break;
 		}
 		if (this->_cluster->get_node_map_version() < v1) {

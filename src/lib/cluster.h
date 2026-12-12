@@ -483,6 +483,10 @@ public:
 	bool apply_source_decision(unsigned long long generation, const string& current, source_decision d, const string& reason);
 	// own (role, state, partition) from the current map
 	bool get_own_assignment(role& r, state& st, int& partition);
+	// The old master's freeze ended (an install of its continuation or a human's approval, docs/design-old-master-continuation.md 4.2.2):
+	// the reconstruction its Slave / Prepare role asked for while it was frozen is dispatched now, the way the role shift does
+	// it (the existing rebuild / the WAL catch-up from S). 0 = nothing to do or dispatched, -1 = no source yet (the boot shift's retry applies).
+	int resume_after_left_guard();
 	// true when this node's copy is being rebuilt, so a forward carrying
 	// another history is expected to be refused: own assignment is a slave in
 	// state_prepare, or (backstop) the storage reports a parked / in-flight

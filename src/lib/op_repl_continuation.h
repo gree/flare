@@ -7,7 +7,9 @@
  *	read lock, writes nothing and does not enter the external follower
  *	registry.
  *
- *	syntax: repl_continuation <from_epoch>
+ *	syntax: repl_continuation <from_epoch> [copy]
+ *	        `copy` (the old master's rejoin, design 6): the reply carries two more lines after EPOCH, `COPY <copy_id>` and
+ *	        `REASON <epoch reason>`; without it the reply is byte for byte what it always was
  *	reply:  EPOCH <epoch> <latest> <incarnation> <master_id>
  *	        CONTINUATION none <why>
  *	      | CONTINUATION v1 <hid> <from_epoch> <to_epoch> <seq> <left_master_id> <left_incarnation>
@@ -30,6 +32,7 @@ class op_repl_continuation : public op {
 protected:
 	storage*	_storage;
 	string		_from_epoch;
+	bool		_with_copy;
 
 public:
 	op_repl_continuation(shared_connection c, storage* st);

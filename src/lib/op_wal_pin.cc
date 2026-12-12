@@ -52,6 +52,10 @@ int op_wal_pin::_parse_text_server_parameters() {
 				return -1;
 			}
 		}
+	} else if (this->_action == "renew") {
+		if (!(in >> this->_owner >> this->_grant_id >> this->_d2) || this->_owner.compare(0, 5, "left:") != 0 || this->_owner.size() <= 5) {
+			return -1;
+		}
 	} else if (this->_action != "release_invalid") {
 		return -1;
 	}
@@ -70,6 +74,8 @@ int op_wal_pin::_run_server() {
 	string result;
 	if (this->_action == "set") {
 		rdb->wal_pin_set(this->_arg, this->_seq, this->_deadline_ms, result);
+	} else if (this->_action == "renew") {
+		rdb->wal_pin_renew_left_granted(this->_arg, this->_owner.substr(5), this->_grant_id, this->_d2, result);
 	} else if (this->_action == "release") {
 		if (this->_owner.empty()) {
 			rdb->wal_pin_release(this->_arg, result);

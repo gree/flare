@@ -68,6 +68,31 @@ void handler_source_validator::_check_once() {
 	cluster::role r;
 	cluster::state st;
 	int partition = -1;
+#ifdef HAVE_LIBROCKSDB
+	{
+		// The old master's rejoin (docs/design-old-master-continuation.md 6): a copy frozen as a FENCED old master is decided every
+		// tick, so that a grant that came while the successor could not be asked is acted on, and a grant that never comes runs out
+		// into a sticky HOLD after left_grant_wait_ms. Nothing else about this copy is looked at here: a copy without that
+		// evidence (every copy of an unmarked window) costs one atomic read.
+		storage_rocksdb* lrdb = dynamic_cast<storage_rocksdb*>(this->_cluster->get_storage());
+		if (lrdb != NULL && lrdb->get_left_guard_state() == left_guard::st_fenced) {
+			cluster::role lr = cluster::role_proxy;
+			cluster::state ls = cluster::state_prepare;
+			int lp = -1;
+			const bool known = this->_cluster->get_own_assignment(lr, ls, lp);
+			const bool slave_prepare = known && lr == cluster::role_slave && ls == cluster::state_prepare && lp >= 0;
+			if (slave_prepare) {
+				left_peer* peer = new_left_peer_tcp(this->_cluster, lp);
+				storage_rocksdb::left_rejoin_result res;
+				lrdb->left_rejoin_attempt(*peer, slave_prepare, lp, res);
+				delete peer;
+				if (res.kind == "installed") {
+					this->_cluster->resume_after_left_guard();
+				}
+			}
+		}
+	}
+#endif
 	if (!this->_cluster->get_own_assignment(r, st, partition) || r != cluster::role_slave || partition < 0) {
 		return;
 	}

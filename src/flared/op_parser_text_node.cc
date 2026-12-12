@@ -42,6 +42,7 @@
 #include "op_wal_pin.h"
 #include "op_history.h"
 #include "op_repl_continuation.h"
+#include "op_repl_left_confirm.h"
 #include "op_repl_snapshot_request.h"
 #include "op_repl_retired_ack.h"
 
@@ -141,6 +142,10 @@ op* op_parser_text_node::_determine_op(const char* first, const char* buf, int& 
 		r = new op_repl_sync_wal(this->_connection, singleton<flared>::instance().get_storage());
 	} else if (strcmp(first, "repl_continuation") == 0) {
 		r = new op_repl_continuation(this->_connection, singleton<flared>::instance().get_storage());
+	} else if (strcmp(first, "repl_left_confirm") == 0) {
+		r = new op_repl_left_confirm(this->_connection, singleton<flared>::instance().get_storage(), singleton<flared>::instance().get_cluster());
+	} else if (strcmp(first, "repl_left_installed") == 0) {
+		r = new op_repl_left_installed(this->_connection, singleton<flared>::instance().get_storage());
 	} else if (strcmp(first, "repl_snapshot_request") == 0) {
 		// only the reverse dial's control connection installs a handler; anywhere else it is refused
 		r = new op_repl_snapshot_request(this->_connection);

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "op.h"
+#include <sstream>
 #include "storage.h"
 #include "cluster.h"
 #ifdef HAVE_LIBROCKSDB
@@ -59,6 +60,7 @@ protected:
 #ifdef HAVE_LIBROCKSDB
 	int _run_server_window(storage_rocksdb* rdb);
 	int _fence_report(storage_rocksdb* rdb);
+	void _left_rejoin_attempt(storage_rocksdb* rdb, ostringstream& extra);
 #endif
 };
 

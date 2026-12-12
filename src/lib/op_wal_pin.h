@@ -31,6 +31,9 @@ protected:
 	string		_arg;
 	// release: the owner when it is the old master's (left:<copy_id>), empty = the follower pin
 	string		_owner;
+	// renew <hid> left:<copy_id> <grant_id> <d2>: the old master's lease, for the grant it was confirmed for (stage 3)
+	string		_grant_id;
+	string		_d2;
 	uint64_t	_seq;
 	uint64_t	_deadline_ms;
 

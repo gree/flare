@@ -77,7 +77,7 @@ libflare_la_SOURCES = \
 	op_backup.h op_copy_discard.h op_rebuild_resume.h op_backup.cc op_copy_discard.cc op_rebuild_resume.cc \
 	op_wal_pin.h op_wal_pin.cc \
 	op_history.h op_history.cc \
-	op_repl_continuation.h op_repl_continuation.cc \
+	op_repl_continuation.h op_repl_continuation.cc op_repl_left_confirm.h op_repl_left_confirm.cc \
 	op_repl_snapshot_request.h op_repl_snapshot_request.cc \
 	op_repl_retired_ack.h op_repl_retired_ack.cc \
 	op_node_add.h op_node_add.cc \
@@ -136,5 +136,5 @@ if ENABLE_KYOTOCABINET
 libflare_la_SOURCES += storage_kch.h storage_kch.cc
 endif
 if ENABLE_ROCKSDB
-libflare_la_SOURCES += storage_rocksdb.h storage_rocksdb.cc storage_rocksdb_handover.cc storage_rocksdb_leftguard.cc left_copy_tail.h left_digest.h left_limits.h left_rejoin.h copy_state.h left_fence_marker.h left_fence_marker.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
+libflare_la_SOURCES += storage_rocksdb.h storage_rocksdb.cc storage_rocksdb_handover.cc storage_rocksdb_leftguard.cc storage_rocksdb_leftrejoin.cc left_rejoin_peer.h left_rejoin_peer.cc left_copy_tail.h left_digest.h left_limits.h left_rejoin.h copy_state.h left_fence_marker.h left_fence_marker.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
 endif

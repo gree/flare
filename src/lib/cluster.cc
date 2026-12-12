@@ -2698,6 +2698,21 @@ bool cluster::get_own_assignment(role& r, state& st, int& partition) {
 	return found;
 }
 
+int cluster::resume_after_left_guard() {
+	int rc = 0;
+	pthread_rwlock_wrlock(&this->_mutex_node_map);
+	pthread_rwlock_wrlock(&this->_mutex_node_partition_map);
+	node_map::iterator me = this->_node_map.find(this->_node_key);
+	if (me != this->_node_map.end() && me->second.node_role == role_slave && me->second.node_state == state_prepare
+			&& me->second.node_partition >= 0) {
+		log_notice("old master guard: the freeze ended — the reconstruction of this Slave / Prepare role is dispatched now (partition %d)", me->second.node_partition);
+		rc = this->_shift_node_role(this->_node_key, role_proxy, -1, role_slave, me->second.node_partition);
+	}
+	pthread_rwlock_unlock(&this->_mutex_node_partition_map);
+	pthread_rwlock_unlock(&this->_mutex_node_map);
+	return rc;
+}
+
 bool cluster::is_rebuild_pending_here(storage* st) {
 	role r;
 	state s;

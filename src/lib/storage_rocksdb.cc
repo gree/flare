@@ -227,6 +227,7 @@ storage_rocksdb::storage_rocksdb(
 	pthread_cond_init(&this->_wg_cond, NULL);
 	pthread_mutex_init(&this->_lg_mutex, NULL);
 	pthread_mutex_init(&this->_cs_mutex, NULL);
+	pthread_mutex_init(&this->_lr_mutex, NULL);
 	pthread_mutex_init(&this->_mutex_switch_unresolved, NULL);
 	pthread_mutex_init(&this->_mutex_user_write_state, NULL);
 	pthread_mutex_init(&this->_mutex_blob_gc_last_error, NULL);
@@ -267,6 +268,7 @@ storage_rocksdb::~storage_rocksdb() {
 	pthread_mutex_destroy(&this->_tomb_count_mutex);
 	pthread_mutex_destroy(&this->_tomb_live_mutex);
 	pthread_mutex_destroy(&this->_mutex_wal_pin);
+	pthread_mutex_destroy(&this->_lr_mutex);
 	pthread_mutex_destroy(&this->_cs_mutex);
 	pthread_mutex_destroy(&this->_lg_mutex);
 	pthread_cond_destroy(&this->_wg_cond);
@@ -2050,6 +2052,8 @@ int storage_rocksdb::open() {
 		this->_lg_set_state_locked(left_guard::st_ok, "staging");
 		pthread_mutex_unlock(&this->_lg_mutex);
 	} else {
+		// an install the process died inside is finished from H5 BEFORE the disk is judged (stage 3)
+		this->_lr_settle_at_open();
 		bool has_record = false;
 		const left_guard::decision d = this->_lg_classify_disk(has_record);
 		pthread_mutex_lock(&this->_lg_mutex);
@@ -4339,6 +4343,8 @@ int storage_rocksdb::continuation_probe(const string& from_epoch, continuation_p
 	out.epoch = epoch0;
 	out.incarnation = inc0;
 	out.master_id = mid0;
+	out.copy_id = this->get_copy_id();
+	out.epoch_reason = this->get_source_epoch_reason();
 	out.latest = this->get_latest_sequence_number();
 	// a durable read of the stored record: never memory or a grace window
 	string raw;
@@ -4903,8 +4909,15 @@ int storage_rocksdb::wal_pin_release_left(const string& hid, const string& left_
 int storage_rocksdb::wal_pin_renew_left(const string& hid, const string& left_copy_id, string& result) {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 	pthread_mutex_lock(&this->_mutex_wal_pin);
+	const int r = this->_wal_pin_renew_left_locked(hid, left_copy_id, wal_pin::now_ms(), result);
+	pthread_mutex_unlock(&this->_mutex_wal_pin);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+// the caller holds the whole-DB lock (shared is enough) and _mutex_wal_pin
+int storage_rocksdb::_wal_pin_renew_left_locked(const string& hid, const string& left_copy_id, uint64_t now, string& result) {
 	int r = -1;
-	const uint64_t now = wal_pin::now_ms();
 	string why;
 	if (!this->_wal_pin_left_present) {
 		result = "refused:no_owner";
@@ -4933,8 +4946,6 @@ int storage_rocksdb::wal_pin_renew_left(const string& hid, const string& left_co
 			r = 0;
 		}
 	}
-	pthread_mutex_unlock(&this->_mutex_wal_pin);
-	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return r;
 }
 

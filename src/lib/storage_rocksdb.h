@@ -37,6 +37,7 @@
 
 #include <cstdio>
 #include <map>
+#include <set>
 #include <vector>
 #include <unordered_map>
 #include <rocksdb/db.h>
@@ -56,6 +57,8 @@
 #include "copy_state.h"
 #include "left_fence_marker.h"
 #include "left_guard.h"
+#include "left_rejoin.h"
+#include "left_rejoin_peer.h"
 #include "copy_discard_grant.h"
 
 using namespace std;
@@ -288,6 +291,51 @@ protected:
 	// the copy state record of the open copy (valid when _cs_present)
 	bool _cs_present = false;
 	copy_state::record _cs;
+	// ---- stage 3: the rejoin (docs/design-old-master-continuation.md 5, 6, 7.3, 8) ---------------------------------------
+	// _lr_mutex is a LEAF (taken last, held for a few instructions): the grant, the confirm latch, the wait clock, the last
+	// answer and the exit approval. Memory only: a restart loses all of it, which only ever means "wait for the operator
+	// again" (a lost approval is asked for again, a lost grant is sent again, a lost latch ends the 30 s window early).
+	pthread_mutex_t _lr_mutex;
+	left_limits::table _left_limits = left_limits::shipped();
+	left_rejoin::grant_line _lr_grant_line;
+	left_rejoin::grant_view _lr_grant;
+	uint64_t _lr_wait_since_ms = 0;			// when the wait for a grant began (0 = not begun)
+	string _lr_last_kind;					// the last decision of the driver: skip | wait | hold | continue
+	string _lr_last_reason;
+	uint64_t _lr_attempts = 0;
+	uint64_t _lr_installed_count = 0;
+	// the successor's side: the confirm latch (monotonic clock) and what the last confirm bound (renewals check it)
+	bool _lr_latch_active = false;
+	string _lr_latch_hid;
+	string _lr_latch_grant_id;
+	string _lr_latch_nonce;
+	uint64_t _lr_latch_deadline_mono_ms = 0;
+	uint64_t _lr_confirms_ok = 0;
+	uint64_t _lr_confirms_refused = 0;
+	string _lr_conf_hid;
+	string _lr_conf_grant_id;
+	string _lr_conf_d2;
+	string _lr_conf_left_copy_id;
+	// the ids of the human's approvals this process used (left_exit): an approval works once
+	std::set<std::string> _lr_exit_spent;
+	string _lr_exit_last;					// the last left_exit answer, for stats
+	uint64_t _lr_exits_released = 0;
+	// the human's approval for this frozen copy was accepted (left_exit): the copy is released to the existing rebuild /
+	// discard-before-copy path, ONCE. The caller holds nothing.
+	int _left_exit_release(const left_rejoin::exit_request& r, string& result);
+	// the guard state, marker and facts of this copy the table reads
+	void _lr_own_view(left_rejoin::own_view& o, left_rejoin::marker_view& m, left_rejoin::guard& g, left_fence::marker& raw);
+	// sticky HOLD: the marker's state becomes hold:<reason> (first reason wins), the guard state hold, nothing in the DB
+	int _left_hold(const string& reason);
+	// D18 under the exclusive lock: the batch, the COPY_ID file, memory, the marker (see the .cc)
+	int _left_install(const left_rejoin::grant_line& g, const string& to_epoch, const string& master_id, uint64_t seq,
+		uint64_t last_lsn, string& result);
+	bool _lr_read_h5(left_rejoin::rejoin_record& out);
+	// the owner's lease renewed: the caller holds the whole-DB lock and _mutex_wal_pin; 0 = renewed or capped
+	int _wal_pin_renew_left_locked(const string& hid, const string& left_copy_id, uint64_t now_ms, string& result);
+	// open: complete an install the process died inside (H5 present, marker / COPY_ID file not yet settled)
+	void _lr_settle_at_open();
+	bool _copy_unhealthy_for_rejoin(string& why);
 	// the one refusal used before anything destructive starts (swap, reset, switch, truncate): true = refuse
 	bool _refuse_if_frozen(const char* who);
 	// the copy state record: build it for the copy as it will be after the batch it joins and add it (n_ops counts
@@ -884,6 +932,9 @@ public:
 		string why;			// when !has_record: absent / unreadable / other_from_epoch / stale / not_completed
 		bool next_known = false;
 		uint64_t next_base = 0;
+		// what `repl_continuation <E> copy` adds (stage 3, the old master's rejoin): the master's copy id and its epoch reason
+		string copy_id;
+		string epoch_reason;
 	};
 	int continuation_probe(const string& from_epoch, continuation_probe_result& out);
 	// the stored record ("" = none), for stats
@@ -1611,6 +1662,70 @@ public:
 	int left_fence_finish(const string& hid, uint64_t gen, uint64_t& last_lsn, string& result);
 	// before the fence only: the record back to serving and the marker gone. Not a Master authority operation.
 	int left_pending_cancel(const string& hid, uint64_t gen, string& result);
+	// ---- stage 3: the rejoin (design 5, 6, 6.2, 7.3, 8). Nothing here runs without a grant from the operator, and the
+	// operator sends none while the constants (left_limits.h) are not approved ----------------------------------------
+	// `history left_rejoin_grant`: the operator's grant (H3) is checked (left_rejoin::check_grant) and kept for this process.
+	// result: accepted | already | refused:<why>
+	int left_rejoin_grant(const left_rejoin::grant_line& g, string& result);
+	// best effort: the operator took the grant back (the next handover's intent). Never a safety argument.
+	int left_rejoin_revoke(const string& hid, const string& grant_id, string& result);
+	struct left_rejoin_result {
+		string kind;		// skip | wait | hold | installed
+		string reason;
+	};
+	// The driver: D0..D18 with the successor asked through `peer`. Reads, decides, asks, decides again inside the exclusive
+	// lock and installs in ONE batch; a HOLD becomes the sticky marker. 0 = answered (any kind), -1 = could not be evaluated.
+	int left_rejoin_attempt(left_peer& peer, bool slave_prepare, int64_t partition, left_rejoin_result& out);
+	// the successor's side (H4): `repl_left_confirm`
+	struct left_confirm_reply {
+		string nonce;
+		uint64_t pin_lease_deadline_ms = 0;
+		uint64_t latch_ttl_ms = 0;
+		uint64_t latest = 0;
+	};
+	// master_partition: the partition this node is the Active master of (-1 = it is not): it must be the record's
+	int left_confirm(const string& hid, const string& grant_id, const string& d2, const string& left_copy_id, uint64_t last_lsn,
+		int64_t master_partition, string& result, left_confirm_reply& out);
+	// `repl_left_installed`: the latch of this grant ends
+	int left_installed(const string& hid, const string& grant_id, string& result);
+	// a confirm latch is held: a new handover's prepare / fence is refused (`left_confirm_busy`, 6.2)
+	bool left_confirm_latched();
+	// `history left_exit`: a human's approval (relayed by the operator) for a frozen copy; flared checks every binding itself.
+	// result: released | refused:<why>. The approval is used ONCE: it ends the freeze (the copy state becomes `replica`, the window's
+	// detail key and the marker go, the guard is ok) and the copy goes through the existing rebuild / discard-before-copy; the
+	// copy is NOT continued and it is not given back any role by this.
+	int left_exit_approve(const left_rejoin::exit_request& r, bool is_master, bool serving_active_slave, string& result);
+	// `wal_pin renew <hid> left:<copy_id> <grant_id> <d2>`: the old master's lease, renewed only for the grant it was confirmed for
+	int wal_pin_renew_left_granted(const string& hid, const string& left_copy_id, const string& grant_id, const string& d2, string& result);
+	struct left_rejoin_status {
+		bool grant_present = false;
+		string grant_hid;
+		string grant_id;
+		uint64_t grant_expires_ms = 0;
+		bool grant_revoked = false;
+		bool grant_consumed = false;
+		string last_kind;
+		string last_reason;
+		uint64_t attempts = 0;
+		uint64_t installed_count = 0;
+		bool installed_record = false;		// H5 on disk
+		string installed_hid;
+		string installed_grant_id;
+		string installed_from_epoch;
+		string installed_to_epoch;
+		string installed_copy_id;
+		bool latch_active = false;
+		uint64_t confirms_ok = 0;
+		uint64_t confirms_refused = 0;
+		string exit_last;
+		uint64_t exits_released = 0;
+	};
+	left_rejoin_status get_left_rejoin_status();
+	void set_left_limits_for_test(const left_limits::table& t) { this->_left_limits = t; }
+	const left_limits::table& get_left_limits() const { return this->_left_limits; }
+	// TEST SEAM: the monotonic clock the latch counts on (ms), 0 = the real one
+	static uint64_t _test_mono_ms;
+	static uint64_t _test_wall_ms;
 	// TEST SEAM (unit tests only): a named point of P0 / the fence / the cancel at which the process "dies": the function
 	// returns `crashed:<point>` leaving the durable state exactly as it is there. Points: p0_after_batch, p0_after_marker,
 	// f1_after_gate, f3_after_read, f4_before_marker, f4_after_marker, cancel_after_batch.

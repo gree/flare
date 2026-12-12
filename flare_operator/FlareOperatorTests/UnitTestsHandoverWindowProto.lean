@@ -306,6 +306,19 @@ def results : List (String × Bool) := Id.run do
               Handover.requestedOldGone { legacyE with phase := .requested } (listedOf legacyE pods1)
                 && !Handover.retryDue ({} : Handover.Config) (some { legacyE with phase := .aborted }) "o:1" "replacement-uid" 1000000
                 && !Handover.retryDue ({} : Handover.Config) (some { legacyE with phase := .aborted }) "o:1" "" 1000000)]
+  -- ── a legacy entry whose old master the takeover proves by the flared boot id
+  let legacyB : Handover.Entry := { legacyE with oldBoot := some 77 }
+  let adopted := legacyB.adoptOldUid "uo" (some 77)
+  r := r ++ [("old identity (process proof): an entry without oldUid takes the pod's UID only when the pod answers with the recorded boot id; then the ordinary comparison holds and the terminating old master is re-handovered, not abandoned",
+              adopted.isSome && (adopted.map (·.oldUid)) == some "uo"
+                && (match adopted with | some a => a.isOldPod "o:1" "uo" && !a.isOldPod "o:1" "replacement-uid" | none => false)
+                && WindowProto.recoverFor (match adopted with | some a => listedOf a [("o:1", "uo")] | none => false) true true true WindowProto.Part.opened true == .reHandover
+                && WindowProto.recoverFor (match adopted with | some a => listedOf a [("o:1", "uo")] | none => false) true true true WindowProto.Part.discarded true == .reHandover)]
+  r := r ++ [("old identity (process proof): another boot id (a replacement), no recorded boot, an unreadable pod, an empty pod UID or a known oldUid prove nothing: the entry stays as it is and the old master is gone (no rollback, the failover rules)",
+              (legacyB.adoptOldUid "uo" (some 78)).isNone && (legacyE.adoptOldUid "uo" (some 77)).isNone
+                && (legacyB.adoptOldUid "uo" none).isNone && (legacyB.adoptOldUid "" (some 77)).isNone
+                && ({ legacyB with oldUid := "other" }.adoptOldUid "uo" (some 77)).isNone
+                && WindowProto.recoverFor (listedOf legacyB [("o:1", "replacement-uid")]) true true true WindowProto.Part.opened true == .oldGone)]
   r := r ++ [("rollback guard: the legacy ordered handover's rollingBack and aborted — terminating: no V1' (a new ordered handover), live: V1'",
               Handover.rollbackDue legacyRb && Handover.rollbackDue legacyAb
                 && guardOf legacyRb true true == .reHandover && guardOf legacyAb true true == .reHandover

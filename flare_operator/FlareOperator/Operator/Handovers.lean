@@ -1074,6 +1074,18 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     let snapOf := fun (k : String) => match rs.lookup k with | some (.installed s) => some s | _ => none
     let oldOut ← podStatsOf e.oldMaster ns
     let oldReadable := oldOut.isSome
+    -- an entry without oldUid (legacy): the pod's UID cannot tell the old
+    -- master from a replacement, but the process can — the boot id the demote
+    -- recorded. Proven: the entry takes that pod's UID (the ordinary checks
+    -- follow); not proven: it is not the same incarnation (no rollback)
+    let e ← match e.oldUid.isEmpty, (pods.find? (·.toNodeKey == e.oldMaster)) with
+      | true, some p =>
+        match e.adoptOldUid p.uid (oldOut.bind (statNat · "reconstruction_boot_id")) with
+        | some e' =>
+          IO.eprintln s!"[flare-operator] {tag}: the entry has no old pod UID; {e.oldMaster} answers with the flared boot id of the demote ({repr e.oldBoot}): the same process, pod uid {p.uid} recorded"
+          pure e'
+        | none => pure e
+      | _, _ => pure e
     let oldAtV1 := match e.v1, oldOut.bind (statNat · "node_map_version") with
       | some v1, some ov => ov ≥ v1
       | _, _ => false

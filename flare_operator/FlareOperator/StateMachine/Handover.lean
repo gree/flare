@@ -759,6 +759,19 @@ def noSuccessorAttempt (e : Entry) (now : Nat) : Entry :=
 def Entry.isOldPod (e : Entry) (key uid : String) : Bool :=
   !e.oldUid.isEmpty && !uid.isEmpty && e.oldMaster == key && e.oldUid == uid
 
+/-- An entry without an old UID, whose old master the taking-over leader can
+    PROVE is the same process: the pod of the old master's name (`podUid`)
+    answers with the flared boot id the demote recorded (`oldBoot`; time, pid
+    and a random part: a replacement is another process and reads another
+    one). The proof is the process's own identity, not the name: the entry
+    then records that pod's UID and every later comparison (`isOldPod`) is the
+    ordinary one. No recorded boot, an unreadable pod or another boot id: the
+    entry stays as it is (not the same incarnation). -/
+def Entry.adoptOldUid (e : Entry) (podUid : String) (bootNow : Option Nat) : Option Entry :=
+  match e.oldBoot, bootNow with
+  | some b0, some b => if e.oldUid.isEmpty && !podUid.isEmpty && b0 == b then some { e with oldUid := podUid } else none
+  | _, _ => none
+
 /-- Some pod of `pods` (key, uid) is the old master's known incarnation. -/
 def Entry.oldPodListed (e : Entry) (pods : List (String × String)) : Bool :=
   pods.any fun (k, u) => e.isOldPod k u

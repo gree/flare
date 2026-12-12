@@ -469,7 +469,9 @@ def legacyOldUidTest (c : Ctx) : IO TestResult := do
     let lines := log.splitOn "\n"
     let rb := lines.filter fun l => containsSubstr l "HANDOVER" && (containsSubstr l "rollingBack map committed" || containsSubstr l "aborted map committed")
     let halted := lines.filter fun l => containsSubstr l "HALTED"
-    let unknownSame := lines.filter fun l => containsSubstr l "same pod=true"
+    -- the UID of an entry without one is taken only on the proof of the flared boot id
+    let proven := lines.filter fun l => containsSubstr l "the same process, pod uid"
+    let unknownSame := if proven.isEmpty then lines.filter fun l => containsSubstr l "same pod=true" else []
     let replaced := ((← c.pods).getD []).any fun p => p.name == oldName.1 && p.uid != oldName.2 && !p.deleting
     c.art "legacy-old-uid.txt" s!"old master {oldName.1} uid {oldName.2} replaced {replaced}; rollback maps committed {rb.length}; same-pod=true lines {unknownSame.length}; halted {halted.length}"
     if !replaced then return .fail s!"the old master {oldName.1} was not replaced by a same-name pod with a new UID: the case was not exercised"

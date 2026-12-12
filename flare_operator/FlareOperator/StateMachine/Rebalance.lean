@@ -572,8 +572,14 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
           if x.role == .slave && x.partition == mv.partition then
             if x.active && o.synced.contains mv.dst then
               let pl' := setStep pl i { st with state := .seated }
-              finish (inPlan r1 pl') (.retire mv.src mv.partition) "Executing"
-                s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.dst} is Active and synced; retiring {mv.src}"
+              -- the old copy goes only while the partition keeps `minCopies` Active
+              -- copies without it (the new copy counted)
+              if activeCopies o.pods mv.partition ≥ c.minCopies + 1 then
+                finish (inPlan r1 pl') (.retire mv.src mv.partition) "Executing"
+                  s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.dst} is Active and synced; retiring {mv.src}"
+              else
+                finish (inPlan r1 pl') .none "Executing"
+                  s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.dst} is Active and synced; {mv.src} stays until the partition has {c.minCopies + 1} Active copies"
             else wait s!"{pl.id} step {i + 1}/{pl.steps.length}: waiting for {mv.dst} to sync"
           else if x.role == .proxy then
             -- the seat was not applied (or lost): ask again, nothing else changed

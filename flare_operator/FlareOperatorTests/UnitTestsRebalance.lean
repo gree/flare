@@ -401,6 +401,28 @@ def results : List (String × Bool) := Id.run do
   let basePlan := plan (cfgOf hardHost) e2eLayout
   let orders := (perms e2eLayout)
   r := r ++ [("planner: all 720 orders of the pods give the same plan", orders.all fun o => plan (cfgOf hardHost) o == basePlan)]
+  -- the old copy is retired only while the partition keeps its Active copies without it
+  let thr : List Pod :=
+    [pod "m" "A" .master 0, pod "s1" "A" .slave 0, pod "s2" "B" .slave 0 (active := false), pod "n" "C" .slave 0]
+  let thrMove : Move := { kind := .seat, partition := 0, src := "s1", dst := "n" }
+  let thrStep : Step := { move := thrMove, state := .started, startedMs := 1000 }
+  let thrPlan : Plan := {
+    id := "plan-1"
+    digest := ""
+    phiBefore := [1, 0]
+    phiTarget := [0, 0]
+    steps := [thrStep]
+    createdMs := 0
+    noticeUntilMs := 0 }
+  let thrC := { simCfg hardHost with minCopies := 3 }
+  let thr1 := step thrC { ({} : Record) with plan := some thrPlan } { nowMs := 2000, pods := thr, synced := ["n"] }
+  r := r ++ [("retire: with a third copy not Active the old copy is NOT retired (Active copies without it would be below minCopies), the step waits",
+              thr1.2 == .none && (thr1.1.plan.bind fun pl => pl.steps.head?.map (·.state)) == some .seated)]
+  let thr2 := step thrC thr1.1 { nowMs := 3000, pods := thr, synced := ["n"] }
+  r := r ++ [("retire: still not while the copy is not Active; no timeout yet",
+              thr2.2 == .none && thr2.1.halted.isNone)]
+  let thr3 := step thrC thr2.1 { nowMs := 4000, pods := thr.map (fun x => if x.key == "s2" then { x with active := true } else x), synced := ["n"] }
+  r := r ++ [("retire: once the third copy is Active the old copy is retired", thr3.2 == .retire "s1" 0)]
   -- JSON round trip of a plan
   let (rec1, _) := step (simCfg hardHost) {} { nowMs := 1000, pods := e2eLayout }
   r := r ++ [("record: JSON round trip keeps the plan, its steps and the counters",

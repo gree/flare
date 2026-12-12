@@ -762,7 +762,38 @@ namespace test_left_window
 			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
 			f.s->apply_wal_batch(f.s->get_source_epoch(), f.s->get_incarnation(), latest + 1, b, ap, sk, why);
 		}
-		// W10 replacement of the copy
+		{
+			// W9 the forwarded change and the push tail's batches
+			storage::entry fe;
+			fe.key = "forwarded";
+			fe.flag = 0; fe.expire = 0; fe.version = 1; fe.size = 1;
+			shared_byte fd(new uint8_t[1]);
+			fd.get()[0] = 'x';
+			fe.data = fd;
+			const storage_rocksdb::apply_outcome fo = f.s->apply_forwarded_change(f.s->get_source_epoch(), f.s->get_incarnation(), latest + 5, fe, false);
+			cppcut_assert_equal(true, fo != storage_rocksdb::apply_applied);
+			rocksdb::WriteBatch pb;
+			pb.Put("pushed", "v");
+			cppcut_assert_operator(f.s->apply_batch(pb), <, 0);
+			cppcut_assert_operator(f.s->apply_batch_with_lsn(pb, latest + 9), <, 0);
+		}
+		// W10 replacement of the copy: a snapshot of another copy, verified and ready, is not swapped in; a reservation is not taken
+		{
+			storage_rocksdb* other = make_db(dir_b);
+			cppcut_assert_equal(0, left_test::set_string(other, "from-the-other-copy", "v"));
+			string cp_path, staging;
+			uint64_t cp_seq = 0;
+			cppcut_assert_equal(0, other->create_snapshot_checkpoint(cp_path, cp_seq));
+			cppcut_assert_equal(0, f.s->prepare_snapshot_staging(staging));
+			cppcut_assert_equal(0, system(("cp -a '" + cp_path + "'/. '" + staging + "'/").c_str()));
+			cppcut_assert_operator(f.s->swap_in_snapshot(staging, cp_seq), <, 0);
+			cppcut_assert_equal(-1, left_test::get_string(f.s, "from-the-other-copy", v));
+			cppcut_assert_equal(f.s->get_copy_id(), copy_before);
+			cppcut_assert_operator(f.s->reserve_restore("a"), !=, 0);
+			f.s->remove_snapshot_staging(staging);
+			other->remove_snapshot_checkpoint(cp_path);
+			destroy(other);
+		}
 		cppcut_assert_equal(-1, f.s->hard_reset());
 		string moved;
 		cppcut_assert_equal(-1, f.s->quarantine_reset(moved));

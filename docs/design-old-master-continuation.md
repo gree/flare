@@ -1,7 +1,16 @@
-# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 4）
+# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 5）
 
 Issue `flare-old-master-discard`（P6）。基準: ブランチ `fix/handover-window-s4-2` HEAD 6fa30a4a（窓プロトコル）。
 このブランチの変更は本書だけで、コードは変えない。
+
+**改訂 5（reviewer の改訂 4 レビューへの対応: P1 の追加 1 点 + open の順序 + E2E）**: 改訂 4 は主要な P1 が解消とされ、承認は保留。次を直した。
+
+| 改訂 4 への指摘 | 本書での扱い |
+|---|---|
+| P1. 後継の記録（G3）を起動時に probe するとき、後継が停止・接続不能・応答不正だと「記録なし」と「証拠を読めない」が区別されない | §4.2: G3 を 3 値（`none` / `named` / `unknown`）にし、**`unknown` は G4 と同じ fail closed**（`left_guard_unknown`）。「記録なし」と言えるのは、認証済みで完全な応答があったときだけ。`unknown` の間は role の Master 適用・map・promotion・client 書き込みを flared が拒否し、解除は「証拠の回復」か「人の承認」だけ（§4.2.2）。**ローカルの永続証拠の案も検討した結果、G1・G2（どちらも P0 で fence の前に durable）が既にそれで、クラッシュ・再起動に対しては完全**。残るのは両方が失われた場合（ディスク・人手の破壊）だけで、そこに限り G3 が必要なので、G3 を併用する理由を §4.2.1 に書いた |
+| open の順序: left_guard が確定する前に内部 DB 書き込みも serve も始めない | §4.2.3（新）: 順序 O0〜O5。確定前は `undecided`（すべての関所が拒否）。listen・role/map の適用・レプリケーション・flared の内部書き込みはすべて確定の後 |
+| E2E | §13.2: `…-left-guard-g3-unobservable`、`…-left-guard-g3-malformed`、`…-left-guard-open-order`、`…-left-guard-unknown-clear` を追加 |
+| Q-B/K/M/N と承認 | 保守的な既定のまま、**ユーザー確認待ち**。**設計の承認・実装の着手・有効化は別々の承認**で、設計の承認は実装の着手も有効化も意味しない（§14 の冒頭に明記） |
 
 **改訂 4（reviewer の改訂 3 レビューへの対応: P1 の 2 点 + 未決 4 点の保守的な既定）**: 改訂 3 は大きく改善とされ、承認は保留。次を直した。
 
@@ -390,11 +399,87 @@ torn write を判別）にする。どちらでも「応答の前に durable」�
 |---|---|---|
 | G1 | `LEFT_FENCE` marker（`pending` / `fenced` / `hold:*` / `released` のどれでも）が存在する | `data_dir`（DB の外） |
 | G2 | DB の予約キー `__flare_repl_left_pending`（P0、§4.1）が存在する | DB（G1 と別の媒体） |
-| G3 | 現 master の probe の記録が、**自分の copy_id を `left_copy_id` として**（E→E'、自分の epoch が E）名指している（後継の記録は §3.4 の永続キー） | 後継の DB（観測） |
-| G4 | 証拠の媒体のどれかが**読めない・破損している**（marker のファイルの I/O エラー・crc 不一致・ディレクトリの不整合、予約キーの読み取りエラー） | — |
+| G3 | 現 master の probe の記録が、**自分の copy_id を `left_copy_id` として**（E→E'、自分の epoch が E）名指している（後継の記録は §3.4 の永続キー）。**3 値**（下記）: `none`（認証済みの完全な応答で、名指しが無いと確認できた）／`named`（名指しあり。証拠 G3 が立つ）／`unknown`（確認できない。**G4 と同じ扱い**） | 後継の DB（観測） |
+| G4 | 証拠の媒体のどれかが**読めない・破損している**（marker のファイルの I/O エラー・crc 不一致・ディレクトリの不整合、予約キーの読み取りエラー）。**G3 が `unknown` のときも G4 に含める**（ただし G1 か G2 が有効に読めて `left_guard` が満たされるなら、`unknown` は無視してよい。§4.2.1） | — |
 
 G4 は「証拠があるかどうか判らない」を「ある」と扱う（fail closed）。証拠が **1 つも無い**（G1〜G4 のどれにも当たらない）コピーは、ふつうのコピー
 として今の規則のまま。disk ごと失って G1・G2 が共に消えたコピーは copy_id も消えており（DB が空か別の copy_id）、別のコピーとして D8 と今の規則で扱う。
+
+#### 4.2.1 G3 の `unknown`（reviewer 指摘: 「記録なし」と「証拠を読めない」の区別）と、ローカル証拠で足りるか
+
+**G3 の 3 値の定義**（flared 自身が判定する。operator や後継の「証拠なし」という申告だけでは `none` にならない）:
+
+| 値 | 条件 |
+|---|---|
+| `named` | 後継（partition の現 master。`hid`・partition・epoch E' ≥ E+1 で認証済み）の継続記録 v2 が自分の copy_id を `left_copy_id` に持つ |
+| `none` | 後継が**認証済みの完全な応答**を返し、(a) 応答のスキーマ版が継続記録を扱える版、(b) 応答の対象が自分の partition・E 以降の記録の全部（記録の保持範囲が E を覆う）、(c) 自分の copy_id を名指す記録が無い、のすべてを満たす |
+| `unknown` | 上記以外すべて: 後継が停止・接続不能・タイムアウト、TLS / 認証の失敗、応答が不正（壊れた・スキーマ違い・partition や hid の不一致・自分の epoch より古い、記録の保持範囲が E を覆わない）、現 master が不明、probe を出す前に落ちた |
+
+「後継が応えない」を `none` として読む経路は無い。**不明を「証拠なし」に読み替えない**のが規則（fail closed）。
+
+**G3 の probe が必要なコピー**（全コピーに課さない）: コピー自身のローカルの記録（persisted な `lastMasterHistory` / 最後の leader_epoch / role の履歴）が
+「このコピーはある epoch の master だった」と示すときだけ。master だった形跡のない slave・新しいコピーは probe せず、G1〜G4 だけで決める
+（後継の停止が普通の slave の起動を止めない）。形跡の読み取り自体が失敗したら G4。この「形跡」の具体的なキーは段 0 の V13 でコードと突き合わせる（規則は変えない）。
+
+**ローカルの永続証拠だけで G3 を不要にできるか（検討の結論）**:
+
+- fence の**前**に DB の予約キー G2（P0、synced）と marker G1 が耐久化される（§4.1）。fence が応答された（＝旧 master になりうる）コピーは、
+  クラッシュ・再起動・電源断・kill のどれでも G1・G2 の**両方**を持つ。したがって、通常の故障モデルでは**ローカル証拠だけで完全**で、
+  G3 は要らない。`left_guard` はこれを第一の根拠にする（後継が止まっていても、G1 か G2 が有効に読めれば判定は完結する）。
+- 完全にはできない部分: **両方の媒体が同時に失われる**場合（`data_dir` と DB の予約キーを人手・ファイルシステムの破損・誤った restore が消す）。
+  ここは同じコピーに独立な第 3 の媒体を足しても（同じ disk・同じ操作者の誤りで一緒に消えうる）完全にはならず、複雑さが増えるだけなので、足さない。
+  **この残りのケースだけ**、DB と copy_id が無事なら G3 が頼りになる。だから G3 を併用し、**読めないときは `unknown`＝fail closed** にする
+  （ローカルが完全でない領域を、外部の観測の不在で「安全」と読まない）。
+- 結論: ローカル証拠（G1/G2）を第一、G3 を第二（残りのケースの検出）、G3 が観測できないときは拒否側。後継の停止中は、両方消えた
+  master 形跡のあるコピーだけが止まる（普通の slave は止まらない）。
+
+**判定表（G1/G2/G3 の組合せ。probe が必要なコピーの場合）**:
+
+| G1/G2 | G3 | 結果 |
+|---|---|---|
+| どちらか有効に読めて `left_guard` が満たされる | 任意（probe は診断のみ） | 満たされる（`fenced` / `hold:*` の扱いは従来どおり、§4.3） |
+| 証拠があるが満たされない（marker 欠落・破損・不一致、G4） | 任意 | `left_guard_broken`（従来どおり） |
+| 両方とも**無い**（読めて、無いと確認できた） | `named` | `left_guard_broken`（G3 のみで立つ。D9 の HOLD） |
+| 両方とも無い | `none` | 証拠なし → ふつうのコピー |
+| 両方とも無い | **`unknown`** | **`left_guard_unknown`**: fail closed（下記）。「証拠なし」ではない |
+| どちらかが読めない（G4） | 任意 | `left_guard_broken`（G3 に関わらない） |
+
+**`left_guard_unknown` のとき**（`broken` と同じ 4 か所、同じ関数 `left_guard_check()`、同じ応答。理由の表示だけ `unknown:<why>` で区別）:
+role の Master / promote の適用拒否（Slave / Proxy / Prepare は受ける）、map で自分を master にしない、client 書き込みは `left_guard_refused`、
+内部の書き込みは保留、install（D18）の前提は HOLD-A `left_evidence_unknown`（旧コピー無変更）。stats `left_guard=unknown:<why>`、alert を出す。
+
+#### 4.2.2 `left_guard_unknown` の解除（これ以外では消えない）
+
+1. **証拠の回復**: flared 自身の再 probe（バックオフつき、外向きの read 要求のみ）が、認証済みの完全な応答で **`none`** を得る（→ ふつうのコピー）か、
+   **`named`** を得る（→ `broken` に変わり、解除は §4.2 の解除 1〜3）。または G1 / G2 が読めるようになる（媒体の復旧）。応答が部分的・不正のままなら
+   `unknown` のまま。回復の判定は flared が自分で行う（operator の「大丈夫」の申告では解けない）。
+2. **人の承認**: 既存の `FlareCopyDiscardApproval` と同じ型（UID 束縛・期限・1 回限り。対象は copy_id と、不明の理由 `why`）の承認で、次の 2 つのどちらか。
+   (a) discard / rebuild（旧コピーを retained にして新しいコピーを作る。§4.2 の解除 2 と同じ。**既定・推奨**）、
+   (b) 「証拠なしと扱う」の承認（`accept_unknown_evidence`）。人が後継の状態を自分で確認した場合の手段で、承認の記録（承認者・期限・copy_id）を
+   DB の予約キーに durable に残し、alert を出す。リスク（旧 master だった証拠を人が見落とすと継続が壊れる）は人の責任として明記する。
+   承認がない限り、時間の経過・再起動・operator の再割り当てでは解除されない。
+
+#### 4.2.3 open の順序（`left_guard` が確定する前に、書き込みも serve もしない）
+
+`left_guard` の状態は `undecided`（起動直後）→ `ok` / `broken` / `unknown` のいずれかに**一度だけ**確定する（その後の変化は §4.2.2 など上の解除だけ）。
+`undecided` では ①〜④ のすべてが `broken` と同じく拒否する（既定で閉）。
+
+```
+O0  プロセス開始: left_guard = undecided。listen しない（client・replication・operator の受付なし）、
+    role / map の適用を受けない、レプリケーションの stream を張らない、flared の内部の書き込み（incarnation、clean-stop の記録、
+    耐久カウンタ、reaper の chunk、copy_id の初期化など予約キーを含む DB 書き込み）を一切しない
+O1  storage を開く。RocksDB の recovery が行うこと（WAL の再生・manifest）以外の書き込みを flared は行わない
+    （recovery は新しい sequence を作らないことを段 0 の V13 で確認。作る経路があれば、その書き込みを証拠の読み取りの後に回す）
+O2  G1（marker）と G2（予約キー）を読む。読めない・crc 不一致は G4
+O3  master の形跡の確認（ローカルの記録）。形跡があって G1/G2 が両方とも無いときだけ、G3 を probe する（外向きの read のみ・
+    期限 `left_probe_deadline`（定数表）。listen はまだしない）。期限内に認証済みの完全な応答が無ければ `unknown`
+O4  §4.2.1 の判定表で `ok` / `broken` / `unknown` を確定し、メモリと stats に出す
+O5  確定の後で初めて listen・role / map の適用・レプリケーション・内部の書き込みを許す。`broken` / `unknown` では
+    ①〜④ の拒否の下で serve（Slave / Proxy として。Master への変更・client 書き込み・内部の書き込みは拒否 / 保留）。
+    保留した内部の書き込み（incarnation 等）は `ok` になった後に行う
+```
+
+O0〜O4 のあいだに flared が DB に書く経路があれば不合格（E2E `…-left-guard-open-order`）。
 
 **`left_guard` が有効（満たされている）条件**: G1 の marker が crc まで有効に読め、`state` が `fenced` / `hold:*` で、marker の `hid`・`copy_id`・E・L が
 G2（があれば）と一致する。**証拠があるのに満たされない**（marker 無し・読めない・crc 不一致・G2 と不一致・`state = pending` のまま窓が終わっている）
@@ -868,6 +953,7 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 - **V9（新）**: fence の F1〜F5（§4.1）の遅延、特に marker の fsync（rename + ディレクトリ、固定領域 + fdatasync の両方）が窓の予算に収まるか。
 - **V10（格下げ）**: §4.2 の INV-LG の網羅の確認。master の役割を受ける・user key を書く経路が `left_guard_check()` の 4 か所（open・role・map・書き込みの関所）以外に無いことの列挙。見つかれば検査を足す（**保護は V10 の結果に依存しない**）。
 - **V12（新）**: `history_commit` の実際の書き込み（master_id・incarnation・copy_id の世代）を、§3.1.2 の許可表と突き合わせる。
+- **V13（新）**: §4.2.1 の「master の形跡」（ローカルの `lastMasterHistory` 等）の具体的なキーと読み取り方、§4.2.3 O1 の RocksDB recovery が新しい sequence を作らないこと、O0〜O4 の間に flared が DB へ書く経路が無いこと。
 - **V11（新）**: `install_margin`（§6.2）の根拠となる fsync の停止の上限、`confirm_ttl`、`left_grant_wait_ms`。
 
 **段 1: flared — 後継の記録 v2、`LEFT_FENCE`、pin の owner（§7.0: 必須の依存。先に入れて検証する）、digest の正準符号化**（外部に見える変更は追加項目のみ）
@@ -921,6 +1007,10 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-left-guard-marker-missing` | marker のファイルを削除（G2 の予約キーは残す）→ 再起動。**operator の割り当てを Master にする・map で自分を master にする・`promote` を要求する・user write を送る**。operator の分類を迂回する seam も使う | **flared が拒否**: role の適用は `left_guard_refused`（role 不変）、map の適用で master にならない、user write は `left_guard_refused`、継続は HOLD。operator 側が何を送っても変わらない |
 | `…-left-guard-marker-corrupt` | marker の crc 破損・torn write・読めない（I/O エラーの seam）・hid / copy_id が G2 と違う・`pending` のまま窓が終わった状態 | G4 / `left_guard_broken`: 書き込み・promotion・継続のすべてを flared が拒否。stats と alert |
 | `…-left-guard-both-lost` | marker と G2 を両方消す／DB ごと別のコピーに差し替える | G3（後継の記録が自分の copy_id を名指す）があれば拒否のまま。copy_id も違えば別のコピーとして D8（同じ sequence の別コピー）と今の規則 |
+| `…-left-guard-g3-unobservable` | G1・G2 を両方消し（DB と copy_id は無事、master の形跡あり）、後継を停止／接続拒否／タイムアウト／TLS 失敗／現 master 不明にして旧 master を起動。**Master の割り当て・map で自分を master・`promote`・client 書き込み**を送る。後継が止まっていない slave（形跡なし）も同時に起動 | `left_guard_unknown`: 旧 master は Master にならず、map で master にならず、promotion・client 書き込みは `left_guard_refused`、内部の書き込みは保留。形跡のない slave は普通に起動する。stats・alert。時間が経っても自動で解けない |
+| `…-left-guard-g3-malformed` | 上と同じ状態で、後継が壊れた応答・別 partition / 別 hid / 古い epoch の応答・記録の保持範囲が E を覆わない応答・スキーマ違い・名指しありの応答を返す | 名指しあり → `broken`（D9 の HOLD）。それ以外の不正はすべて `unknown`（`none` と読まれない）。拒否は上と同じ |
+| `…-left-guard-unknown-clear` | `unknown` の状態から: 後継を復旧して `none` の応答／`named` の応答／operator の「大丈夫」の申告・再割り当て・再起動・時間経過／人の承認（discard / rebuild、`accept_unknown_evidence`）／期限切れ・別 copy_id の承認 | `none` と `named` の応答、および承認（有効なもの）だけで解ける（`named` は `broken` に移る）。申告・再割り当て・再起動・時間経過・無効な承認では解けない。`accept_unknown_evidence` は記録と alert が残る |
+| `…-left-guard-open-order` | open の各点（O0〜O5）に seam: flared の内部の書き込み・listen・role/map の適用・レプリケーションの開始が `undecided` の間に起きるか。G3 の probe の最中に kill、probe の期限切れ | `undecided` の間は DB 書き込み 0・listen なし・適用なし。`latest` は open の前後で不変。probe 中の kill は次の起動で最初から（`undecided` から） |
 | `…-left-guard-clear-paths` | 解除を試す: marker が無いコピーへ `left_fence_release`、HOLD の後の新しい grant、operator の再割り当て、完了した install、人が承認した discard / rebuild | 前 3 つは解除されない。完了した install（H5 と G2 の削除が同じ batch）と承認した discard / rebuild だけが解除する。install の batch と marker の削除の間の kill は H5 で片づく |
 | `…-left-guard-all-gates` | `left_guard_check()` を通らない経路が無いこと: ② role の適用・③ map の適用・④ 書き込みの関所のそれぞれに seam で直接要求（管理用の経路・restore 後を含む） | すべて拒否。1 つでも通れば不合格（V10 の列挙の回帰） |
 | `…-h2-dup-field-differs` | H2 が再掲する束縛項目（`hid`・`partition`・`gen`・`leader_epoch`・`E`・`L`・`left_copy_id`・`left_master_id`・`left_incarnation`）を**1 つずつ** d01 の値と違えて記録に載せる（`d2` は整合するように作り直した版と、しない版の両方） | 旧 master・後継・operator のどれも `h2_field_mismatch:<項目>`（R-D1）。`d2` を作り直しても通らない。seal は rollback、operator は grant を出さない |
@@ -950,7 +1040,7 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 「policy フラグを置かない」規則に従い、on/off の設定も**数値の実行時設定も作らない**（改訂 3 の「operator が数値を記録する」を改めた）。
 
 1. **段 0 の上限は実行時の knob ではない**: `wal_pin_max_ms`、`max_pin_bytes`、admission の入力（測定した `w` の上限、`A_min`）、
-   `left_rejoin_max_ms`、`left_grant_wait_ms`、`confirm_ttl`、`install_margin`、`clock_skew` は、**レビュー済みの定数としてコードに入れて出荷**する
+   `left_rejoin_max_ms`、`left_probe_deadline`（§4.2.3）、`left_grant_wait_ms`、`confirm_ttl`、`install_margin`、`clock_skew` は、**レビュー済みの定数としてコードに入れて出荷**する
    （flared と operator が同じ定数表を持ち、golden で一致を縛る）。段 0 の実測（V8〜V12）が reviewer のレビューを受け、**ユーザーが承認した後の
    リリース**に初めて値が入る。**そのリリースが有効化**で、別の有効化の操作は無い。
 2. それまでの出荷物は定数表が「未承認（`reviewed = false`）」で、**operator は継続の印も grant も出さない**（`continuation` の印は H0 に付かない）。
@@ -965,7 +1055,11 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 
 ## 14. 確認していないこと・未決事項
 
-確認していない（段 0 で確認する）: V1・V2・V5〜V12（§13.1）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
+**承認の区別（明記）**: 本書に対する reviewer の**設計の承認**、**実装の着手**、**有効化**（§13.3: レビュー済み定数のリリース）は
+**それぞれ別の承認**である。設計が承認されても実装は始まらず、実装が済んでも有効化にはならない。Q-B/K/M/N は保守的な既定を置いたまま**ユーザー確認待ち**で、
+確認が済むまで既定を決定として扱わない。
+
+確認していない（段 0 で確認する）: V1・V2・V5〜V13（§13.1。V13 は §4.2.1 の「master の形跡」の具体的なキーと、§4.2.3 の O1 の recovery が sequence を進めないこと）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
 そのコピーを forbidden / unknown と分類する経路（`lastMasterHistory` が E' の master と違うことを理由にしたもの）を全部は辿っていない
 （段 3 の単体で縛る）。
 

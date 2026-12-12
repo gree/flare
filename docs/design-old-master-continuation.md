@@ -1193,6 +1193,8 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 
 **段 0: 前提の確認と実測（挙動は変えない）**
 
+結果（コードで確認できた V1・V3〜V7・V10・V12〜V14・V16・V17 と、実測が要る V8・V9・V11・V18 の計画）: `docs/old-master-continuation-stage0.md`。**V12（許可表の `incarnation'` / `master_id'`）と V7（`wal_pin_max_ms` が 120 秒の定数）は設計の改訂が要る。**
+
 - V1: 旧 master の起動・clean 停止が書くキーの全列挙（予約キー含む）。§4 の write suppression が可能か、保留できない書き込みの一覧。
 - V2: V1（fence）の後の旧 master に入る書き込み（reaper の chunk 等）の頻度。
 - V3: `(L, latest]` を読む関数 `wal_tail_only_reserved(L)`、L が batch の境界かを返す関数（cutter）。

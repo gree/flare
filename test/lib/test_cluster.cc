@@ -211,6 +211,29 @@ namespace test_cluster
 		cut_assert_equal_int(-1, cluster._load());
 	}
 
+	// P7 pre-implementation fact V-T1 (docs/master-term-fence-preimpl.md): the
+	// text node line is read up to thread_type and the rest of the line is not
+	// looked at, so an old flared accepts a line that carries the optional
+	// trailing items of the master term fence (term=, ack=). Pinned so that the
+	// implementation, which adds the items, cannot change what an old reader
+	// sees. NOT a behaviour of the fence itself.
+	void test_node_line_trailing_items_are_not_read() {
+		cluster::node plain;
+		cut_assert_equal_int(0, plain.parse("NODE h.s.ns.svc 12121 1 1 3 100 17\r\n"));
+		cluster::node extended;
+		cut_assert_equal_int(0, extended.parse("NODE h.s.ns.svc 12121 1 1 3 100 17 term=7 ack=00ff00ff00ff00ff00ff00ff00ff00ff\r\n"));
+		cut_assert_equal_string(plain.node_server_name.c_str(), extended.node_server_name.c_str());
+		cut_assert_equal_int(plain.node_server_port, extended.node_server_port);
+		cut_assert_equal_int(plain.node_role, extended.node_role);
+		cut_assert_equal_int(plain.node_state, extended.node_state);
+		cut_assert_equal_int(3, extended.node_partition);
+		cut_assert_equal_int(100, extended.node_balance);
+		cut_assert_equal_int(17, extended.node_thread_type);
+		// a line that stops before thread_type is still refused (the required items are unchanged)
+		cluster::node shortline;
+		cut_assert_equal_int(-1, shortline.parse("NODE h.s.ns.svc 12121 1 1 3 100\r\n"));
+	}
+
 	void test_version_for_index()
 	{
 		// Initialization

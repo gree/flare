@@ -9763,6 +9763,23 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	}
 	// }}}
 
+	// P7 pre-implementation fact V-T2 (docs/master-term-fence-preimpl.md):
+	// is_reserved_key is an exact list, not the "__flare_" prefix. A binary that
+	// does not know a key of this family therefore treats it as a user key (it
+	// is listed, counted, dumped and replicated). The master term record must be
+	// added to the list with its own constant; the downgrade case needs the
+	// handling the design asks for (it cannot rely on the prefix). When the term
+	// key is added, the first assertion is the one that changes.
+	void test_reserved_keys_are_an_exact_list_not_a_prefix()
+	{
+		cut_assert_false(storage_rocksdb::is_reserved_key("__flare_repl_master_term"));
+		cut_assert_false(storage_rocksdb::is_reserved_key("__flare_not_a_known_key"));
+		cut_assert_false(storage_rocksdb::is_reserved_key("__flare_"));
+		// the keys that exist are reserved (and a user key with the same text is not creatable)
+		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kCopyIdKey));
+		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_partition_binding"));
+	}
+
 	void teardown()
 	{
 		delete rocksdb_tester;

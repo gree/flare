@@ -14,7 +14,12 @@
   together (a node outage seen from the operator). The verdict is computed
   here from the pods' own `spec.nodeName` and the operator's map (`node sync`),
   independently of the operator's own detection; the FlareCluster condition
-  PlacementSpread is checked as the second witness. A layout that is not
+  PlacementSpread is checked as the second witness. The second suite
+  (node-ops-placement-domains) checks the DECLARED failure domains on the same
+  3 x 2 layout: status.placementDomains, the conditions PlacementRedundant /
+  PlacementDomainsKnown / PlacementDomainsMismatch, and the per-partition
+  series (3 seats on 3 distinct nodes, none unknown, no zone series for a zone
+  that is off). A layout that is not
   settled (a pod missing or not Ready, a copy still preparing) is waited for,
   never judged.
 
@@ -37,7 +42,10 @@ open FlareOperator.Kubectl
 
 private def cfg : ClusterConfig :=
   { name := "placement", «namespace» := "flare-placement", partitions := 2, replicas := 3,
-    debugPod := "debug-placement", multiNode := true, podsPerWorker := 2 }
+    debugPod := "debug-placement", multiNode := true, podsPerWorker := 2,
+    -- the same declaration the chart renders for hostnameSpread: hard, zoneSpread: ""
+    -- (the E2E pod template has exactly the hostname DoNotSchedule constraint)
+    crPlacement := "      - { key: kubernetes.io/hostname, mode: \"hard\" }\n      - { key: topology.kubernetes.io/zone, mode: \"off\" }" }
 
 private def ctx (test : String) : Ctx := { cfg := cfg, suite := "node-ops-placement-spread", test := test }
 
@@ -234,5 +242,121 @@ def suite : TestSuite :=
         run := deleteReplica },
       { name := "both pods of one worker are deleted together: both are seated again, the rule holds",
         run := deleteWorkerPods } ] }
+
+/-! ## The declared failure domains (design copy placement 2.1, 5) -/
+
+/-- the operator's /metrics lines starting with `prefix` -/
+private def metricLines (prefix_ : String) : IO (List String) := do
+  match (← getPodIps s!"app={cfg.operatorName}" cfg.«namespace»).head? with
+  | none => return []
+  | some ip =>
+    match ← execInDebugPod cfg.debugPod cfg.«namespace»
+        s!"printf 'GET /metrics HTTP/1.0\\r\\nHost: x\\r\\n\\r\\n' | nc -w 3 {ip} 9090" with
+    | .error _ => return []
+    | .ok out => return (out.splitOn "\n").map String.trim |>.filter fun l => l.startsWith prefix_ && !l.startsWith "#"
+
+private def lineValue (l : String) : Option Nat :=
+  ((l.splitOn " ").getLast?.map fun v => ((v.trim.splitOn ".").headD v.trim)).bind String.toNat?
+
+/-- partition `p`'s series `name` of the node domain -/
+private def seriesOf (name : String) (p : Nat) : IO (Option Nat) := do
+  let ls ← metricLines s!"flare_operator_placement_{name}\{"
+  return (ls.find? fun l => containsSubstr l s!"partition=\"{p}\"" && containsSubstr l "domain=\"node\"").bind lineValue
+
+/-- every partition: 3 located seats on 3 distinct nodes, none unknown -/
+private def seriesOk : IO (Except String Unit) := do
+  for p in List.range cfg.partitions do
+    let seats ← seriesOf "partition_seats" p
+    let distinct ← seriesOf "partition_distinct_domains" p
+    let unknown ← seriesOf "partition_unknown_seats" p
+    if seats != some cfg.replicas || distinct != some cfg.replicas || unknown != some 0 then
+      return .error s!"partition {p}: seats {seats}, distinct nodes {distinct}, unknown seats {unknown} (wanted {cfg.replicas}, {cfg.replicas}, 0)"
+  let zoneSeries ← metricLines "flare_operator_placement_partition_seats{"
+  if zoneSeries.any (containsSubstr · "domain=\"zone\"") then
+    return .error "a zone series exists although the zone domain is declared off"
+  let unresolvedLines ← metricLines "flare_operator_placement_unresolved{"
+  if !unresolvedLines.isEmpty then
+    return .error s!"unresolved series exist for a layout with no violation: {unresolvedLines}"
+  return .ok ()
+
+private def waitSeriesOk (what : String) : IO (Except String Unit) := do
+  let ok ← waitForCondition what 150 do return (← seriesOk) matches .ok ()
+  if ok then return .ok ()
+  return (← seriesOk)
+
+private def condition (type f : String) : IO String := do
+  match ← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace»
+      s!"\{.status.conditions[?(@.type==\"{type}\")].{f}}" with
+  | .ok s => return s.trim
+  | .error _ => return ""
+
+private def waitCondition (type status reason : String) : IO (Except String Unit) := do
+  let ok ← waitForCondition s!"condition {type} {status} {reason}" 150 do
+    return (← condition type "status") == status && (← condition type "reason") == reason
+  if ok then return .ok ()
+  return .error s!"condition {type} is {← condition type "status"} {← condition type "reason"} (wanted {status} {reason}): {← condition type "message"}"
+
+def domainsSuite : TestSuite :=
+  { name := "node-ops-placement-domains"
+    setup := do
+      cleanupCluster cfg
+      deployCluster cfg
+      let ok ← waitForStable cfg 120
+      if !ok then throw (IO.userError "the 3 x 2 cluster did not stabilize")
+    teardown := cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    tests := [
+      { name := "precondition: 3 data workers, 6 flared pods, 2 on each worker"
+        run := do
+          match ← workersWith2Pods (ctx "precondition") with
+          | .ok _ => return .pass
+          | .error e => return .fail e },
+      { name := "spread: every worker holds one copy of each partition, no two copies of a partition on one worker",
+        run := do
+          let c := { ctx "domains-spread" with suite := "node-ops-placement-domains" }
+          match ← waitSettled c "the first seating is settled" 420 with
+          | .error e => return .fail e
+          | .ok seats =>
+            let bad := violations seats
+            if !bad.isEmpty then return .fail s!"{bad} ({render seats})"
+            let perWorker := seats.map (·.node) |>.eraseDups
+            if perWorker.length != 3 then return .fail s!"the copies are on {perWorker.length} worker(s): {render seats}"
+            return .pass },
+      { name := "the declaration is in the status: origin declared, hostname hard, zone off",
+        run := do
+          let origin ← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace» "{.status.placementDomains.origin}"
+          let doms ← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace» "{.status.placementDomains.domains}"
+          let ok ← waitForCondition "status.placementDomains is written" 150 do
+            return ((← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace» "{.status.placementDomains.origin}").toOption.map String.trim) == some "declared"
+          if !ok then return .fail s!"status.placementDomains.origin is {origin.toOption}, domains {doms.toOption}"
+          match ← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace» "{.status.placementDomains.domains}" with
+          | .error e => return .fail e
+          | .ok d =>
+            if containsSubstr d "kubernetes.io/hostname" && containsSubstr d "hard" && containsSubstr d "off" then return .pass
+            return .fail s!"status.placementDomains.domains is {d}" },
+      { name := "conditions: PlacementRedundant True, PlacementDomainsKnown True, PlacementDomainsMismatch False (the template carries the declared constraint)",
+        run := do
+          for (t, s, r) in [("PlacementRedundant", "True", "Redundant"), ("PlacementDomainsKnown", "True", "AllLabelled"),
+                            ("PlacementDomainsMismatch", "False", "Matches")] do
+            match ← waitCondition t s r with
+            | .error e => return .fail e
+            | .ok () => pure ()
+          return .pass },
+      { name := "series: every partition has 3 located seats on 3 distinct nodes, no unknown seat, no zone series, nothing unresolved",
+        run := do
+          match ← waitSeriesOk "the placement series show the spread" with
+          | .error e => return .fail e
+          | .ok () => return .pass },
+      { name := "a replica pod is deleted: the layout and the series recover, PlacementRedundant stays True",
+        run := do
+          match ← deleteReplica with
+          | .pass =>
+            match ← waitSeriesOk "the placement series recover" with
+            | .error e => return .fail e
+            | .ok () =>
+              match ← waitCondition "PlacementRedundant" "True" "Redundant" with
+              | .error e => return .fail e
+              | .ok () => return .pass
+          | other => return other } ] }
 
 end FlareOperator.E2E.Tests.NodePlacementSpread

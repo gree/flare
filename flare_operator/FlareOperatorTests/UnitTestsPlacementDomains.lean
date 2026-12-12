@@ -203,6 +203,58 @@ def results : List (String × Bool) := Id.run do
                 && (knownCondition [(zoneKey, 0, [])]).1 == "True")]
   r := r ++ [("unknown pods: scheduled pods with no value for the domain",
               (unknownPods [(key "a1", "A"), (key "a2", "B")] [(key "a1", "z1")]).map (·.1) == [key "a2"])]
+  -- ── the samples the exporter prints ──────────────────────────────────
+  let doms := declared { hostname := .hard, zone := .off }
+  let pstate := withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0), ("b1", .Slave, .Active, 0),
+                           ("b2", .Master, .Active, 1), ("c1", .Slave, .Active, 1), ("c2", .Slave, .Active, 1),
+                           ("d1", .Master, .Active, 2)]
+  let pv : List (String × String) := [(key "a1", "A"), (key "a2", "A"), (key "b1", "B"), (key "b2", "B"),
+                                      (key "c1", "C"), (key "c2", "C"), (key "d1", "A")]
+  let smp := samples doms pstate 4 (fun _ => pv) pv (fun _ _ => true)
+  let find := fun (n l : String) => (smp.find? fun (a, b, _) => a == n && b == l).map (·.2.2)
+  r := r ++ [("samples: per partition seats / distinct / unknown (healthy partition 1 = 3 seats on 2 nodes)",
+              find "partition_seats" "partition=\"1\",domain=\"node\"" == some 3.0
+                && find "partition_distinct_domains" "partition=\"1\",domain=\"node\"" == some 2.0
+                && find "partition_unknown_seats" "partition=\"1\",domain=\"node\"" == some 0.0)]
+  r := r ++ [("samples: partition 3 has no seat, so no series; the single-copy partition 2 has seats 1 / distinct 1",
+              (find "partition_seats" "partition=\"3\",domain=\"node\"").isNone
+                && (find "partition_unknown_seats" "partition=\"3\",domain=\"node\"").isNone
+                && find "partition_seats" "partition=\"2\",domain=\"node\"" == some 1.0)]
+  r := r ++ [("samples: multicopy_min counts only partitions with >= 2 seats (partition 2, a single copy, is not the minimum)",
+              find "multicopy_min_distinct_domains" "domain=\"node\"" == some 2.0)]
+  r := r ++ [("samples: no zone series for a zone that is off; hard hostname with a clash that no layout avoids is unresolved (partition 0 copies on A, A, B)",
+              !(smp.any fun (_, l, _) => (l.splitOn "domain=\"zone\"").length > 1)
+                && (samples doms pstate 4 (fun _ => pv) pv (fun _ _ => false)).any fun (n, l, _) =>
+                  n == "unresolved" && (l.splitOn "partition=\"0\"").length > 1 && (l.splitOn "NoValidPlacement").length > 1)]
+  let onlySingle := withRoles [("a1", .Master, .Active, 0)]
+  r := r ++ [("samples: only single-copy partitions → multicopy_min is absent (not 1)",
+              (samples doms onlySingle 1 (fun _ => pv) pv (fun _ _ => true)).all fun (n, _, _) => n != "multicopy_min_distinct_domains")]
+  let allA := withRoles [("a1", .Master, .Active, 0), ("a2", .Slave, .Active, 0)]
+  let sA := samples doms allA 1 (fun _ => pv) pv (fun _ _ => false)
+  r := r ++ [("samples: all copies on A, impossible: seats 2, distinct 1, unknown 0, unresolved emitted, unavoidable 1",
+              sA.any (fun (n, _, v) => n == "unresolved" && v == 1.0)
+                && sA.any (fun (n, _, v) => n == "unavoidable" && v == 1.0))]
+  let pend := samples doms allA 1 (fun _ => pv.filter fun (k, _) => k != key "a2") pv (fun _ _ => true)
+  r := r ++ [("samples: one of 2 seats unlocated: unknown 1, nothing unresolved (D6)",
+              pend.any (fun (n, _, v) => n == "partition_unknown_seats" && v == 1.0)
+                && !(pend.any fun (n, _, _) => n == "unresolved"))]
+  r := r ++ [("samples: domain_unknown_pods counts scheduled pods without a value",
+              (samples doms allA 1 (fun _ => pv.filter fun (k, _) => k != key "a2") pv (fun _ _ => true)).any
+                fun (n, _, v) => n == "domain_unknown_pods" && v == 1.0)]
+  -- ── template drift ───────────────────────────────────────────────────
+  let hh : PlacementSpec := { hostname := .hard, zone := .off, declared := true }
+  r := r ++ [("template: hostname DoNotSchedule and no zone constraint match [hostname hard, zone off]",
+              (templateMismatches hh [(hostnameKey, "DoNotSchedule")]).isEmpty)]
+  r := r ++ [("template: a zone constraint where zone is declared off is a mismatch",
+              (templateMismatches hh [(hostnameKey, "DoNotSchedule"), (zoneKey, "ScheduleAnyway")]).length == 1)]
+  r := r ++ [("template: zone hard declared but the constraint was removed by hand is a mismatch naming the key",
+              let mm := templateMismatches { hh with zone := .hard } [(hostnameKey, "DoNotSchedule")]
+              mm.length == 1 && ((mm.head!.splitOn zoneKey).length == 2))]
+  r := r ++ [("template: hostname declared hard but the template says ScheduleAnyway is a mismatch",
+              (templateMismatches hh [(hostnameKey, "ScheduleAnyway")]).length == 1)]
+  r := r ++ [("template: soft / soft with both ScheduleAnyway match",
+              (templateMismatches { hostname := .soft, zone := .soft, declared := true }
+                [(hostnameKey, "ScheduleAnyway"), (zoneKey, "ScheduleAnyway")]).isEmpty)]
   return r
 
 end FlareOperator.UnitTestsPlacementDomains

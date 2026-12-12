@@ -115,6 +115,10 @@ structure ClusterConfig where
       spaces, e.g. `    peers: [10.0.0.5]`): the operator writes the
       external-follower-* lines into extra.conf. Empty = no block. -/
   crExternalFollower : String := ""
+  /-- body of `spec.placement.failureDomains` (the lines under it, e.g.
+      `    - { key: kubernetes.io/hostname, mode: hard }`), empty = the field is
+      absent (the chart defaults apply) -/
+  crPlacement : String := ""
   /-- preStop drain window (seconds). >0 adds a `sleep {drainSeconds}` preStop
       hook so flared stays alive+Ready while Terminating — the window the
       operator's graceful drain (demote leaving master to a live proxy, promote
@@ -737,7 +741,8 @@ spec:
        | none => "") ++
       (if cfg.crRocksdbExtra.isEmpty then "" else "\n" ++ cfg.crRocksdbExtra)
    else "") ++
-  (if cfg.crExternalFollower.isEmpty then "" else "\n  externalFollower:\n" ++ cfg.crExternalFollower)
+  (if cfg.crExternalFollower.isEmpty then "" else "\n  externalFollower:\n" ++ cfg.crExternalFollower) ++
+  (if cfg.crPlacement.isEmpty then "" else "\n  placement:\n    failureDomains:\n" ++ cfg.crPlacement)
 
 /-- Generate partition Service YAML for a single partition. -/
 def partitionServiceYaml (cfg : ClusterConfig) (partIdx : Nat) : String :=

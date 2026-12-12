@@ -227,6 +227,9 @@ stored legacy entry refused every write of the adopted one and the fresh window
 was never recorded (E2E 48906377732). Each takeover logs `TAKEOVER-CLASSIFY` with the
 entry's old master / UID / boot id, the pod listed under that name, the stats read
 and the boot id read, and the decision.
+The takeover's result (the adopted UID, the re-handover's next attempt) is written by the CAS
+before the tick goes on: a second re-handover in the same tick (a refused promotion) would
+otherwise propose attempt 3 over the stored attempt 1, which the CAS refuses (E2E 48913416964).
 
 Senders of V1' (all end in that one `.send`):
 

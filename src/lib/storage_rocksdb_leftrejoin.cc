@@ -395,6 +395,9 @@ bool parse_probe(const vector<string>& lines, probed& out) {
 			} else {
 				// the record, as stored: everything after the word
 				const size_t p = lines[i].find("CONTINUATION ");
+				if (p == string::npos) {
+					return false;
+				}
 				const string text = lines[i].substr(p + strlen("CONTINUATION "));
 				storage_rocksdb::continuation_record& cr = out.cr;
 				string t = text;

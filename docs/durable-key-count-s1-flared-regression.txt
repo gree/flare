@@ -1,0 +1,20 @@
+# scripts/durable_count_flared_regression.py, 2026-12-12
+# NEW = flared of ecc685c96e9a2c46acd388462a0f15784a2afbaa (l5vj7bbgrsa4278lxjh7gwwqy9nz50x9-flare-rocksdb); OLD = flared of 59e84e0b0d6a0e47916887cc28fe0515314b0c39 (the base, before the marker handling)
+# OLD refusal line: [ERR][storage_rocksdb.cc:1964-open] RocksDB::Open() failed: Invalid argument: Column families not opened: __flare_count_v1
+PASS 1 NEW flared starts on a fresh data dir
+PASS 1 20 keys written (curr_items=20)
+PASS 1 NEW reports STAT count_cap 1
+PASS 2 flared --count-marker-create exit 0: count-marker-create ok 
+PASS 3 OLD flared refuses the marker DB (exited=True, names the family=True)
+PASS 3 the directory is byte-identical after the refused open (10 files)
+PASS 4 NEW serves the marker DB (curr_items=20, count_cap=1)
+PASS 4 NEW reads a key from the marker DB
+PASS 5 NEW --dump-checkpoint reads the marker DB (exit 0)
+PASS 6 marker recording capability 2 written (exit 0)
+PASS 6 NEW refuses a marker that needs capability 2 (fail closed)
+PASS 6 the directory is unchanged after that refusal
+PASS 6 the read-only probe refuses it too (exit 1)
+PASS 7 purge proof verified (exit 0): count-purge verified deleted=0 sst_merge_operands=0 wal_merge_records=0 counter_keys_visible=0 marker=dropped seq=40 verdict=verified
+PASS 7 COUNT_PURGE_VERIFIED written
+PASS 7 OLD opens the purged DB and serves 20 keys (curr_items=20)
+# verdict: PASS (16 checks)

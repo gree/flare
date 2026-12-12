@@ -41,6 +41,7 @@ libflare_la_SOURCES = \
 	copy_protection.h \
 	copy_switch.h copy_switch_fs.h copy_switch.cc copy_capacity.h copy_discard_grant.h \
 	wal_pin.h wal_pin.cc \
+	count_cap.h \
 	signal_interrupt.h signal_interrupt.cc \
 	htonll.h \
 	key_resolver.h key_resolver.cc \
@@ -135,5 +136,5 @@ if ENABLE_KYOTOCABINET
 libflare_la_SOURCES += storage_kch.h storage_kch.cc
 endif
 if ENABLE_ROCKSDB
-libflare_la_SOURCES += storage_rocksdb.h storage_rocksdb.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
+libflare_la_SOURCES += live_count.h storage_rocksdb.h storage_rocksdb.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
 endif

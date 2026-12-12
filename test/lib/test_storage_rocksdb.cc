@@ -55,6 +55,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <wal_archive.h>
+#include <live_count.h>
 #include <fstream>
 #include <iterator>
 #include <algorithm>
@@ -9161,6 +9162,607 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cppcut_assert_equal(one.items, grp.items);
 		cppcut_assert_equal(one.cursor, all.cursor);
 		cppcut_assert_equal(one.items, all.items);
+	}
+	// }}}
+
+	// {{{ durable live-key count, stage S1 (docs/design-durable-key-count.md rev3)
+	//
+	// Nothing in S1 emits a Merge; these tests prove what has to exist BEFORE one
+	// can be emitted: the operator on every open path, the strip of the counter
+	// namespace on every receive path, the marker family and its purge proof.
+	namespace {
+		const char lc_shard0[] = "__flare_live_count_0";
+		const char lc_shard1[] = "__flare_live_count_1";
+		const char lc_state[] = "__flare_live_count_state";
+		const char lc_raw_dir[] = "tmp_live_count_raw";
+
+		string lc_db_path(const char* data_dir) { return string(data_dir) + "/flare.rocksdb"; }
+
+		vector<string> lc_families(const string& path) {
+			vector<string> n;
+			rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(), path, &n);
+			return n;
+		}
+
+		bool lc_has_family(const string& path, const string& name) {
+			vector<string> n = lc_families(path);
+			return find(n.begin(), n.end(), name) != n.end();
+		}
+
+		string lc_file_hash_dir(const string& dir) {
+			// name + size of every file but the info LOG (a refused open must not change them)
+			string out;
+			DIR* d = opendir(dir.c_str());
+			if (d == NULL) {
+				return "?";
+			}
+			vector<string> names;
+			struct dirent* e;
+			while ((e = readdir(d)) != NULL) {
+				string n = e->d_name;
+				if (n != "." && n != ".." && n.compare(0, 3, "LOG") != 0) {
+					names.push_back(n);
+				}
+			}
+			closedir(d);
+			sort(names.begin(), names.end());
+			for (size_t i = 0; i < names.size(); i++) {
+				struct stat st;
+				stat((dir + "/" + names[i]).c_str(), &st);
+				out += names[i] + ":" + boost::lexical_cast<string>(static_cast<long long>(st.st_size)) + ";";
+			}
+			return out;
+		}
+
+		// open a directory with exactly the named families (raw RocksDB, with the operator)
+		rocksdb::Status lc_raw_open(const string& path, const vector<string>& names, rocksdb::DB** db,
+				vector<rocksdb::ColumnFamilyHandle*>& handles, bool create_missing = false) {
+			rocksdb::Options o;
+			o.create_if_missing = true;
+			o.create_missing_column_families = create_missing;
+			live_count::register_merge_operator(o);
+			vector<rocksdb::ColumnFamilyDescriptor> d;
+			for (size_t i = 0; i < names.size(); i++) {
+				d.push_back(rocksdb::ColumnFamilyDescriptor(names[i], rocksdb::ColumnFamilyOptions(o)));
+			}
+			return rocksdb::DB::Open(rocksdb::DBOptions(o), path, d, &handles, db);
+		}
+
+		void lc_raw_close(rocksdb::DB* db, vector<rocksdb::ColumnFamilyHandle*>& handles) {
+			for (size_t i = 0; i < handles.size(); i++) {
+				db->DestroyColumnFamilyHandle(handles[i]);
+			}
+			handles.clear();
+			delete db;
+		}
+
+		int64_t lc_value(const string& raw, bool& ok) {
+			int64_t v = 0;
+			ok = live_count::get_le64(rocksdb::Slice(raw), &v);
+			return v;
+		}
+
+		// the hostile batches of design 9 ("Receive side"): every one carries a data key too
+		rocksdb::WriteBatch lc_hostile(int which) {
+			rocksdb::WriteBatch b;
+			b.Put("dk", "v");
+			switch (which) {
+			case 1: b.Put(lc_state, "ready:v1:16:foreign"); break;						// (i) only state=ready
+			case 2: b.Put(lc_shard0, "x"); b.Put(lc_state, "ready:v1:16:foreign"); break;	// (ii) a subset plus state
+			case 3:																			// (iii) all shards plus state, a wrong sum
+				for (int i = 0; i < 16; i++) { b.Put("__flare_live_count_" + boost::lexical_cast<string>(i), live_count::delta_operand(1000000)); }
+				b.Put(lc_state, "ready:v1:16:foreign");
+				break;
+			case 4: b.Delete(lc_shard0); break;												// (iv) shard Delete
+			case 5: b.Delete(lc_state); b.SingleDelete(lc_shard1); break;					// (v) state Delete
+			case 6: b.Merge(lc_shard0, live_count::delta_operand(7)); break;				// (vi) a Merge only
+			case 7: b.DeleteRange("__flare_live_count", "__flare_live_county"); break;	// (vii) DeleteRange over the namespace
+			}
+			return b;
+		}
+
+		const int kLcHostile = 7;
+
+		void lc_assert_no_counter(storage_rocksdb* s) {
+			string v;
+			cut_assert_false(s->get_counter_raw_for_test(lc_state, v), cut_message("state written from a received batch"));
+			cut_assert_false(s->get_counter_raw_for_test(lc_shard0, v), cut_message("a shard written from a received batch"));
+			cut_assert_false(s->get_counter_raw_for_test(lc_shard1, v), cut_message("a shard written from a received batch"));
+		}
+
+		static void lc_inject_merge(storage_rocksdb* s) {
+			s->merge_counter_for_test(lc_shard0, 1);
+		}
+	}
+
+	// The operator name and the byte format are a format contract (RocksDB 8.3.2
+	// does not compare the name at open, T0 E5d): pinned here.
+	void test_live_count_operator_name_and_byte_format() {
+		cppcut_assert_equal(string("flare_int64_add"), string(live_count::merge_operator()->Name()));
+		cppcut_assert_equal(string("\x01\0\0\0\0\0\0\0", 8), live_count::delta_operand(1));
+		cppcut_assert_equal(string("\xff\xff\xff\xff\xff\xff\xff\xff", 8), live_count::delta_operand(-1));
+		cppcut_assert_equal(string("\x00\x01\0\0\0\0\0\0", 8), live_count::delta_operand(256));
+		cppcut_assert_equal(1, live_count::kCountCap);
+		cppcut_assert_equal(string("__flare_count_v1"), string(live_count::kMarkerCfName));
+	}
+
+	// The operator is total (T0 E6): a wrong size, an overflow or a foreign existing
+	// value gives the sticky poison, never a false return; partial merges (flush,
+	// compaction) do not change a result.
+	void test_live_count_operator_is_total_and_poison_is_sticky() {
+		cut_remove_path(lc_raw_dir, NULL);
+		rocksdb::DB* db = NULL;
+		vector<rocksdb::ColumnFamilyHandle*> h;
+		vector<string> names; names.push_back("default");
+		cut_assert_true(lc_raw_open(lc_raw_dir, names, &db, h).ok());
+		rocksdb::WriteOptions wo;
+		rocksdb::ColumnFamilyHandle* cf = h[0];
+		// sum, with flushes between so that partial merges run
+		for (int i = 0; i < 6; i++) {
+			cut_assert_true(db->Merge(wo, cf, "sum", live_count::delta_operand(i < 5 ? 1 : -3)).ok());
+			if (i == 2) { cut_assert_true(db->Flush(rocksdb::FlushOptions(), cf).ok()); }
+		}
+		// the three poison sources
+		cut_assert_true(db->Merge(wo, cf, "short", "abc").ok());
+		cut_assert_true(db->Merge(wo, cf, "short", live_count::delta_operand(5)).ok());		// sticky
+		cut_assert_true(db->Put(wo, cf, "over", live_count::delta_operand(INT64_MAX)).ok());
+		cut_assert_true(db->Merge(wo, cf, "over", live_count::delta_operand(1)).ok());
+		cut_assert_true(db->Put(wo, cf, "foreign", "xyz").ok());
+		cut_assert_true(db->Merge(wo, cf, "foreign", live_count::delta_operand(1)).ok());
+		for (int round = 0; round < 2; round++) {
+			string v;
+			bool ok;
+			cut_assert_true(db->Get(rocksdb::ReadOptions(), cf, "sum", &v).ok());
+			cppcut_assert_equal(static_cast<int64_t>(2), lc_value(v, ok));
+			cut_assert_true(ok);
+			const char* poisoned[] = { "short", "over", "foreign" };
+			for (int k = 0; k < 3; k++) {
+				cut_assert_true(db->Get(rocksdb::ReadOptions(), cf, poisoned[k], &v).ok(), cut_message("%s", poisoned[k]));
+				cppcut_assert_equal(live_count::kPoison, lc_value(v, ok));
+				cut_assert_true(ok);
+			}
+			// the second round reads the same after a full compaction
+			rocksdb::CompactRangeOptions co;
+			co.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+			cut_assert_true(db->Flush(rocksdb::FlushOptions(), cf).ok());
+			cut_assert_true(db->CompactRange(co, cf, NULL, NULL).ok());
+		}
+		lc_raw_close(db, h);
+		cut_remove_path(lc_raw_dir, NULL);
+	}
+
+	void test_live_count_counter_namespace_is_reserved() {
+		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_0"));
+		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_15"));
+		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_state"));
+		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count"));
+		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_anything_a_later_format_adds"));
+		cut_assert_false(storage_rocksdb::is_reserved_key("__flare_live_coun"));
+		cut_assert_false(storage_rocksdb::is_reserved_key("my___flare_live_count_0"));
+		cut_assert_false(storage_rocksdb::is_reserved_key("live_count_0"));
+		// the pre-existing reserved keys still are
+		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kCountRecordKey));
+	}
+
+	// R1: the operator is registered on every open path. Without it a Get of a
+	// shard that holds operands fails (T0 E4/E5) and an iterator scan breaks.
+	void test_live_count_main_and_read_only_opens_read_merge_operands() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+		cut_assert_equal_int(0, storage_set_string(s, "b", "2"));
+		cut_assert_equal_int(0, storage_set_string(s, "c", "3"));
+		for (int i = 0; i < 3; i++) {
+			cut_assert_equal_int(0, s->merge_counter_for_test(lc_shard0, 1));
+		}
+		cut_assert_equal_int(0, s->merge_counter_for_test(lc_shard1, 5));
+		string v;
+		bool ok;
+		cut_assert_true(s->get_counter_raw_for_test(lc_shard0, v));
+		cppcut_assert_equal(static_cast<int64_t>(3), lc_value(v, ok));
+		// a checkpoint taken while the operands live in the memtable/WAL, read by the probe paths
+		string cp;
+		cut_assert_equal_int(0, s->create_named_backup("20261212-000001", cp));
+		const string dumped = wa_dump(cp);
+		cut_assert_true(dumped != "dump failed", cut_message("a read-only open of a checkpoint with counter operands failed"));
+		cut_assert_true(dumped.find("__flare_live_count") == string::npos, cut_message("a counter key was dumped as data"));
+		cut_assert_true(dumped.find("a") != string::npos);
+		// operands in SSTs, then a reopen through the main open path (WAL replay + SST read)
+		cut_assert_equal_int(0, s->flush_for_test());
+		cut_assert_equal_int(0, s->merge_counter_for_test(lc_shard0, 2));
+		cut_assert_equal_int(0, s->compact_for_test());
+		drop_rocksdb_noremove(s);
+		s = make_rocksdb(wal_master_dir);
+		cut_assert_true(s->get_counter_raw_for_test(lc_shard0, v));
+		cppcut_assert_equal(static_cast<int64_t>(5), lc_value(v, ok));
+		// the open-time exact scan does not count the counter keys as items
+		cppcut_assert_equal(static_cast<uint32_t>(3), s->count());
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// Receive side: every raw path strips the whole counter namespace, never
+	// writes state, and the receiver's count stays its own (table of design 9).
+	void test_live_count_raw_batches_never_import_counter_state() {
+		for (int path = 0; path < 2; path++) {
+			for (int which = 1; which <= kLcHostile; which++) {
+				storage_rocksdb* s = make_rocksdb(wal_master_dir);
+				cut_assert_equal_int(0, storage_set_string(s, "local-extra", "x"));	// a replica with an extra local key
+				const uint64_t stripped0 = s->count_ops_stripped();
+				rocksdb::WriteBatch b = lc_hostile(which);
+				const int r = path == 0 ? s->apply_batch(b) : s->apply_batch_with_lsn(b, 77);
+				if (which == kLcHostile) {
+					// a DeleteRange is refused whole, nothing of the batch is written
+					cut_assert_equal_int(-1, r, cut_message("path %d: DeleteRange accepted", path));
+					string v;
+					cut_assert_false(s->get_counter_raw_for_test("dk", v), cut_message("the DeleteRange batch was partly written"));
+				} else {
+					cut_assert_equal_int(0, r, cut_message("path %d case %d", path, which));
+					string v;
+					cut_assert_true(s->get_counter_raw_for_test("dk", v), cut_message("path %d case %d: the data key was not written", path, which));
+					cut_assert_true(s->count_ops_stripped() > stripped0, cut_message("path %d case %d: nothing stripped", path, which));
+				}
+				lc_assert_no_counter(s);
+				const uint32_t expect = which == kLcHostile ? 1 : 2;
+				cppcut_assert_equal(expect, s->count(), cut_message("path %d case %d", path, which));
+				drop_rocksdb(s, wal_master_dir);
+			}
+		}
+	}
+
+	// The WAL-follow path (decoded batches): the counter operations consume their
+	// sequence numbers and are dropped; the position moves over them.
+	void test_live_count_wal_follow_strips_counter_operations() {
+		for (int which = 1; which <= kLcHostile; which++) {
+			storage_rocksdb* s = make_rocksdb(wal_master_dir);
+			const string epoch = s->get_source_epoch();
+			const string inc = s->get_incarnation();
+			rocksdb::WriteBatch b = lc_hostile(which);
+			const uint32_t ops = b.Count();
+			uint64_t applied = 0, skipped = 0;
+			storage_rocksdb::apply_outcome refusal;
+			const int r = s->apply_wal_batch(epoch, inc, 1, b, applied, skipped, refusal);
+			if (which == kLcHostile) {
+				cut_assert_equal_int(-1, r, cut_message("DeleteRange accepted by the WAL follower"));
+			} else {
+				cut_assert_equal_int(0, r, cut_message("case %d", which));
+				cppcut_assert_equal(static_cast<uint64_t>(1), applied);
+				string v;
+				cut_assert_true(s->get_counter_raw_for_test("dk", v));
+				// the cursor moved over every operation of the batch, the counter ones included
+				cppcut_assert_equal(static_cast<uint64_t>(ops), s->get_repl_last_lsn());
+			}
+			lc_assert_no_counter(s);
+			cppcut_assert_equal(static_cast<uint32_t>(which == kLcHostile ? 0 : 1), s->count());
+			drop_rocksdb(s, wal_master_dir);
+		}
+	}
+
+	// The strip keeps everything that is not the namespace: the metadata family
+	// rows (tombstone accounting) and the log data.
+	void test_live_count_strip_keeps_the_other_operations() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		rocksdb::WriteBatch b;
+		b.Put(s->debug_meta_cf(), "x", "2:e|5|1");
+		b.Merge(lc_shard0, live_count::delta_operand(1));
+		b.Put("data-key", "v");
+		b.PutLogData("blob");
+		b.Put(lc_state, "ready:v1:16:foreign");
+		cut_assert_equal_int(0, s->apply_batch(b));
+		uint64_t live = 0;
+		cut_assert_true(s->get_repl_tombstones_live(live));
+		cppcut_assert_equal(static_cast<uint64_t>(1), live);
+		string v;
+		cut_assert_true(s->get_counter_raw_for_test("data-key", v));
+		cppcut_assert_equal(static_cast<uint32_t>(1), s->count());
+		lc_assert_no_counter(s);
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// Snapshot tail: the rewrite drops the namespace, refuses any other Merge and
+	// any DeleteRange, and what it returns holds no counter operation.
+	void test_live_count_snapshot_tail_rewrite_strips_the_namespace() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		for (int which = 1; which <= kLcHostile; which++) {
+			rocksdb::WriteBatch in = lc_hostile(which), out;
+			string why;
+			const int r = s->rewrite_snapshot_tail_batch(in, out, why);
+			if (which == kLcHostile) {
+				cut_assert_equal_int(-1, r);
+				continue;
+			}
+			cut_assert_equal_int(0, r, cut_message("case %d: %s", which, why.c_str()));
+			live_count::batch_scan sc;
+			cut_assert_true(live_count::scan_batch(out, &sc).ok());
+			cppcut_assert_equal(static_cast<size_t>(0), sc.counter_ops);
+			cppcut_assert_equal(static_cast<size_t>(0), sc.merges);
+			cppcut_assert_equal(static_cast<uint32_t>(1), out.Count());		// only "dk" survives
+		}
+		rocksdb::WriteBatch other;
+		other.Merge("user-key", "1");
+		rocksdb::WriteBatch out;
+		string why;
+		cut_assert_equal_int(-1, s->rewrite_snapshot_tail_batch(other, out, why));
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// WAL archive: the validator accepts exactly the counter-namespace shape, the
+	// sequence-exact replay reproduces it with the operator registered, and a
+	// replay below the capability a marker records is refused (E10c: the marker
+	// itself does not stop this path).
+	void test_live_count_wal_archive_accepts_the_counter_shape_and_replays_it() {
+		wa_reset_dirs();
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		string cp;
+		cut_assert_equal_int(0, s->create_named_backup("20261212-000002", cp));
+		wal_archive::base b;
+		cut_assert_equal_int(0, wal_archive::read_base_file(cp, b));
+		const wal_archive::identity id = wa_identity_of(s);
+		drop_rocksdb_noremove(s);		// the checkpoint lives under the data dir
+
+		wal_archive::record good;
+		good.lsn = b.seq + 1;
+		rocksdb::WriteBatch wb;
+		wb.Put("rk", "v");
+		wb.Merge(lc_shard0, live_count::delta_operand(1));
+		wb.Put(lc_state, "ready:v1:16:donor");
+		good.count = wb.Count();
+		good.time_us = 1;
+		good.data = wb.Data();
+		wal_archive::record bad = good;
+		rocksdb::WriteBatch wb2;
+		wb2.Merge("user-key", "1");
+		bad.count = wb2.Count();
+		bad.data = wb2.Data();
+		rocksdb::WriteBatch wb3;
+		wb3.DeleteRange("a", "b");
+		wal_archive::record bad_range = good;
+		bad_range.count = wb3.Count();
+		bad_range.data = wb3.Data();
+
+		// the archive's reader is the validator: a segment holding anything but the
+		// counter shape does not read back (the archiver refuses such a batch at ingest)
+		string path, err;
+		wal_archive::identity rid;
+		vector<wal_archive::record> got;
+		vector<wal_archive::record> one(1, bad);
+		cut_assert_equal_int(0, wal_archive::write_segment(wa_seg_dir, id, one, 1, path, err));
+		cut_assert_true(wal_archive::read_segment(path, rid, got, err) != 0, cut_message("a user-key Merge was accepted by the archive validator"));
+		cut_assert_equal_int(0, unlink(path.c_str()));
+		one[0] = bad_range;
+		cut_assert_equal_int(0, wal_archive::write_segment(wa_seg_dir, id, one, 2, path, err));
+		cut_assert_true(wal_archive::read_segment(path, rid, got, err) != 0, cut_message("a DeleteRange was accepted by the archive validator"));
+		cut_assert_equal_int(0, unlink(path.c_str()));
+		one[0] = good;
+		cut_assert_equal_int(0, wal_archive::write_segment(wa_seg_dir, id, one, 3, path, err), cut_message("%s", err.c_str()));
+		got.clear();
+		cut_assert_equal_int(0, wal_archive::read_segment(path, rid, got, err), cut_message("the counter shape was refused: %s", err.c_str()));
+		cppcut_assert_equal(static_cast<size_t>(1), got.size());
+
+		wa_restore_from(cp);
+		string summary;
+		cut_assert_equal_int(0, wa_replay(0, summary), cut_message("%s", summary.c_str()));
+		// read it back through the read-only path WITH the operator (the replayed counter is readable;
+		// wa_seq_of opens without one, which is the pre-S1 open that loses the WAL from the first Merge, E5)
+		{
+			rocksdb::Options o;
+			live_count::register_merge_operator(o);
+			vector<string> n = lc_families(wa_restore_dir);
+			vector<rocksdb::ColumnFamilyDescriptor> d;
+			for (size_t i = 0; i < n.size(); i++) {
+				d.push_back(rocksdb::ColumnFamilyDescriptor(n[i], rocksdb::ColumnFamilyOptions(o)));
+			}
+			rocksdb::DB* db = NULL;
+			vector<rocksdb::ColumnFamilyHandle*> h;
+			cut_assert_true(rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(o), wa_restore_dir, d, &h, &db).ok());
+			cppcut_assert_equal(good.last_lsn(), db->GetLatestSequenceNumber());
+			string v;
+			size_t def = 0;
+			for (size_t i = 0; i < n.size(); i++) {
+				if (n[i] == "default") { def = i; }
+			}
+			cut_assert_true(db->Get(rocksdb::ReadOptions(), h[def], "rk", &v).ok());
+			cut_assert_true(db->Get(rocksdb::ReadOptions(), h[def], lc_shard0, &v).ok());
+			bool ok;
+			cppcut_assert_equal(static_cast<int64_t>(1), lc_value(v, ok));
+			lc_raw_close(db, h);
+		}
+		wa_reset_dirs();
+		cut_remove_path(wal_master_dir, NULL);
+		cut_notify("wal archive counter shape: %s", summary.c_str());
+	}
+
+	void test_live_count_replay_and_probes_refuse_a_marker_that_needs_a_newer_reader() {
+		wa_reset_dirs();
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+		cut_assert_equal_int(0, s->create_count_marker(1));
+		string cp;
+		cut_assert_equal_int(0, s->create_named_backup("20261212-000003", cp));
+		cut_assert_true(lc_has_family(cp, "__flare_count_v1"));
+		wal_archive::base b;
+		cut_assert_equal_int(0, wal_archive::read_base_file(cp, b));
+		const wal_archive::identity id = wa_identity_of(s);
+		drop_rocksdb_noremove(s);		// the checkpoint lives under the data dir
+		// a later release records capability 2 in the checkpoint's marker: raise the row in the copy
+		{
+			rocksdb::DB* db = NULL;
+			vector<rocksdb::ColumnFamilyHandle*> h;
+			vector<string> n = lc_families(cp);
+			cut_assert_true(lc_raw_open(cp, n, &db, h).ok());
+			for (size_t i = 0; i < n.size(); i++) {
+				if (n[i] == "__flare_count_v1") {
+					cut_assert_true(db->Put(rocksdb::WriteOptions(), h[i], live_count::kMarkerCapKey, "2").ok());
+				}
+			}
+			lc_raw_close(db, h);
+		}
+		// the read-only probes (checkpoint dump) refuse
+		cppcut_assert_equal(string("dump failed"), wa_dump(cp));
+		// the replay refuses, before it writes anything
+		rocksdb::WriteBatch wb;
+		wb.Put("rk", "v");
+		wal_archive::record r;
+		r.lsn = b.seq + 1;
+		r.count = wb.Count();
+		r.time_us = 1;
+		r.data = wb.Data();
+		vector<wal_archive::record> rs(1, r);
+		string path, err;
+		cut_assert_equal_int(0, wal_archive::write_segment(wa_seg_dir, id, rs, 1, path, err));
+		wa_restore_from(cp);
+		const string before = lc_file_hash_dir(wa_restore_dir);
+		string summary;
+		cut_assert_equal_int(1, wa_replay(0, summary));
+		cut_assert_true(summary.find("count_cap") != string::npos, cut_message("%s", summary.c_str()));
+		cppcut_assert_equal(before, lc_file_hash_dir(wa_restore_dir), cut_message("the refused replay changed the directory"));
+		wa_reset_dirs();
+		cut_remove_path(wal_master_dir, NULL);
+	}
+
+	// The marker family through the real main open path: created (S2 does it BEFORE
+	// emission), kept across reopen, and the capability it records is enforced.
+	void test_live_count_marker_family_opens_and_enforces_the_capability() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		cut_assert_false(s->has_count_marker());
+		cut_assert_equal_int(-1, s->create_count_marker(0));
+		cut_assert_equal_int(0, s->create_count_marker(1));
+		cut_assert_equal_int(0, s->create_count_marker(1));			// idempotent
+		cut_assert_true(s->has_count_marker());
+		cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+		drop_rocksdb_noremove(s);
+		cut_assert_true(lc_has_family(lc_db_path(wal_master_dir), "__flare_count_v1"));
+		s = make_rocksdb(wal_master_dir);
+		cut_assert_true(s->has_count_marker());
+		string v;
+		cut_assert_equal_int(0, storage_get_string(s, "k", v));
+		// a marker that needs capability 2 is refused by this (capability 1) binary: fail closed
+		cut_assert_equal_int(0, s->create_count_marker(2));
+		drop_rocksdb_noremove(s);
+		const string before = lc_file_hash_dir(lc_db_path(wal_master_dir));
+		storage_rocksdb* refused = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024);
+		cut_assert_equal_int(-1, refused->open());
+		delete refused;
+		cppcut_assert_equal(before, lc_file_hash_dir(lc_db_path(wal_master_dir)));
+		cut_remove_path(wal_master_dir, NULL);
+	}
+
+	// A marker whose row is missing (created, crashed before the row) is any S1
+	// reader's; a row that is not a number, or a family nobody knows, is refused.
+	void test_live_count_open_fail_closed_rules() {
+		struct { const char* family; const char* row; bool opens; } cases[] = {
+			{ "__flare_count_v1", NULL, true },				// the row not written yet: capability 1
+			{ "__flare_count_v1", "1", true },
+			{ "__flare_count_v1", "x", false },				// malformed: fail closed
+			{ "__flare_count_v1", "", false },
+			{ "__flare_count_v1", "3", false },				// a newer reader is needed
+			{ "some_other_family", NULL, false },			// unknown family
+		};
+		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			storage_rocksdb* s = make_rocksdb(wal_master_dir);
+			cut_assert_equal_int(0, storage_set_string(s, "k", "v"));
+			drop_rocksdb_noremove(s);
+			{
+				rocksdb::DB* db = NULL;
+				vector<rocksdb::ColumnFamilyHandle*> h;
+				vector<string> names;
+				names.push_back("default");
+				names.push_back("flare_repl_meta");
+				cut_assert_true(lc_raw_open(lc_db_path(wal_master_dir), names, &db, h).ok());
+				rocksdb::ColumnFamilyHandle* cf = NULL;
+				cut_assert_true(db->CreateColumnFamily(rocksdb::ColumnFamilyOptions(), cases[i].family, &cf).ok());
+				if (cases[i].row != NULL) {
+					cut_assert_true(db->Put(rocksdb::WriteOptions(), cf, live_count::kMarkerCapKey, cases[i].row).ok());
+				}
+				db->DestroyColumnFamilyHandle(cf);
+				lc_raw_close(db, h);
+			}
+			storage_rocksdb* t = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024);
+			const int r = t->open();
+			cut_assert_equal_int(cases[i].opens ? 0 : -1, r, cut_message("case %zu (%s, %s)", i, cases[i].family, cases[i].row ? cases[i].row : "no row"));
+			if (cases[i].opens) {
+				string v;
+				cut_assert_equal_int(0, storage_get_string(t, "k", v));
+			}
+			t->close();
+			delete t;
+			cut_remove_path(wal_master_dir, NULL);
+		}
+	}
+
+	// A whole-copy install (snapshot swap-in) never keeps the SOURCE's counter
+	// namespace: it is dropped in the restore batch, the receiver's count is its own.
+	void test_live_count_swap_in_drops_the_source_counter_namespace() {
+		storage_rocksdb* master = make_rocksdb(wal_master_dir);
+		storage_rocksdb* slave  = make_rocksdb(wal_slave_dir);
+		cut_assert_equal_int(0, storage_set_string(master, "k1", "v1"));
+		cut_assert_equal_int(0, master->merge_counter_for_test(lc_shard0, 7));
+		cut_assert_equal_int(0, master->merge_counter_for_test(lc_shard1, 9));
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		string staging;
+		cut_assert_equal_int(0, slave->prepare_snapshot_staging(staging));
+		cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		cut_assert_equal_int(0, slave->swap_in_snapshot(staging, cp_seq));
+		string out;
+		cut_assert_equal_int(0, storage_get_string(slave, "k1", out));
+		cppcut_assert_equal(static_cast<uint32_t>(1), slave->count());
+		lc_assert_no_counter(slave);
+		// and still after a reopen
+		drop_rocksdb_noremove(slave);
+		slave = make_rocksdb(wal_slave_dir);
+		lc_assert_no_counter(slave);
+		cppcut_assert_equal(static_cast<uint32_t>(1), slave->count());
+		string raw;
+		cut_assert_true(master->get_counter_raw_for_test(lc_shard0, raw));		// the source keeps its own
+		drop_rocksdb(master, wal_master_dir);
+		drop_rocksdb(slave,  wal_slave_dir);
+	}
+
+	// Purge -> proof -> drop (E10, design 5.7.5). The marker goes only after the
+	// proof; a leftover Merge keeps it (dropping it first removes the only guard).
+	void test_live_count_purge_proves_before_it_drops_the_marker() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		for (int i = 0; i < 10; i++) {
+			cut_assert_equal_int(0, storage_set_string(s, "p" + boost::lexical_cast<string>(i), "v"));
+		}
+		cut_assert_equal_int(0, s->create_count_marker(1));
+		for (int i = 0; i < 5; i++) {
+			cut_assert_equal_int(0, s->merge_counter_for_test(lc_shard0, 1));
+			if (i == 2) { cut_assert_equal_int(0, s->flush_for_test()); }
+		}
+		cut_assert_equal_int(0, s->merge_counter_for_test(lc_shard1, 3));
+
+		// a Merge arriving between the compaction and the proof (the injected failure)
+		storage_rocksdb::_test_hook_purge_before_proof = lc_inject_merge;
+		string proof;
+		const int bad = s->purge_count_namespace_and_prove(proof);
+		storage_rocksdb::_test_hook_purge_before_proof = NULL;
+		cut_assert_equal_int(-1, bad, cut_message("%s", proof.c_str()));
+		cut_assert_true(proof.find("not_clean") != string::npos, cut_message("%s", proof.c_str()));
+		cut_assert_true(s->has_count_marker(), cut_message("the marker was dropped without a proof"));
+		struct stat st;
+		const string verified = string(wal_master_dir) + "/" + storage_rocksdb::kCountPurgeVerifiedFile;
+		cut_assert_true(stat(verified.c_str(), &st) != 0, cut_message("verified marker file written without a proof"));
+
+		// the clean run
+		cut_assert_equal_int(0, s->purge_count_namespace_and_prove(proof), cut_message("%s", proof.c_str()));
+		cut_assert_true(proof.find("sst_merge_operands=0") != string::npos, cut_message("%s", proof.c_str()));
+		cut_assert_true(proof.find("marker=dropped") != string::npos, cut_message("%s", proof.c_str()));
+		cut_assert_false(s->has_count_marker());
+		cut_assert_equal_int(0, stat(verified.c_str(), &st));
+		string v;
+		cut_assert_false(s->get_counter_raw_for_test(lc_shard0, v));
+		cut_assert_false(s->get_counter_raw_for_test(lc_shard1, v));
+		cppcut_assert_equal(static_cast<uint32_t>(10), s->count());
+		drop_rocksdb_noremove(s);
+		cut_assert_false(lc_has_family(lc_db_path(wal_master_dir), "__flare_count_v1"));
+		s = make_rocksdb(wal_master_dir);
+		cppcut_assert_equal(static_cast<uint32_t>(10), s->count());
+		// a purge with nothing to purge and no marker is a verified no-op
+		cut_assert_equal_int(0, s->purge_count_namespace_and_prove(proof), cut_message("%s", proof.c_str()));
+		cut_assert_true(proof.find("marker=absent") != string::npos, cut_message("%s", proof.c_str()));
+		drop_rocksdb(s, wal_master_dir);
 	}
 	// }}}
 

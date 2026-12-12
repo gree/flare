@@ -38,6 +38,9 @@ RUN cd /build/flare \
 
 # Stage 2: Minimal runtime image
 FROM --platform=linux/x86_64 ubuntu:noble
+# durable live-key count capability of this image (docs/design-durable-key-count.md 5.7.1):
+# read by the operator gate from the image config, never inferred from the tag
+LABEL flare.io/count-cap="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
 

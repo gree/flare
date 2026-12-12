@@ -356,6 +356,82 @@ spec:
                         rebuild needs the source's copy size plus this free
                         under the data dir (on tmpfs also within the memory
                         limit). flared rocksdb-rebuild-reserve-bytes, dynamic.
+                durableCount:
+                  type: object
+                  description: >-
+                    Durable live-key count (docs/design-durable-key-count.md).
+                    `enabled` is a REQUEST: the operator refuses it while any
+                    reader of the DB or its WAL is unknown or below count_cap 1
+                    (status.countFloor, condition DurableCountGate). This
+                    release (S1) emits nothing whatever the value.
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
+                countGate:
+                  type: object
+                  description: >-
+                    Inputs of the durable-count machine gate (design 5.7): the
+                    digest table of the images (count_cap baked in as the label
+                    flare.io/count-cap), the rollback image, the external WAL
+                    consumer inventory. Presence of this block or of
+                    durableCount makes the operator probe every pod's stats
+                    (STAT count_cap) and record the verified floor.
+                  properties:
+                    rollbackImage:
+                      type: string
+                      description: Digest reference of the image a rollback would start (repo@sha256:...).
+                    images:
+                      type: array
+                      maxItems: 256
+                      description: Image digest -> count_cap (the image label flare.io/count-cap).
+                      items:
+                        type: object
+                        required: [digest, cap]
+                        properties:
+                          digest:
+                            type: string
+                            pattern: '^sha256:[0-9a-f]{64}$'
+                          cap:
+                            type: integer
+                            minimum: 0
+                    consumers:
+                      type: array
+                      maxItems: 256
+                      description: >-
+                        External WAL consumers (standbys, archive readers,
+                        cross-cluster followers, tools): no entry or no evidence
+                        means no emission.
+                      items:
+                        type: object
+                        required: [name]
+                        properties:
+                          name:
+                            type: string
+                          owner:
+                            type: string
+                          how:
+                            type: string
+                          image:
+                            type: string
+                          cap:
+                            type: integer
+                            minimum: 0
+                          evidence:
+                            type: string
+                          toleratesMerge:
+                            type: boolean
+                    inventoryRev:
+                      type: integer
+                      minimum: 0
+                    inventoryAcceptedRev:
+                      type: integer
+                      minimum: 0
+                      description: Set equal to inventoryRev after the consumer inventory was reviewed.
+                    maxAgeSec:
+                      type: integer
+                      minimum: 60
+                      description: How old a pod's stats evidence may be (default 600).
                 circuitBreaker:
                   type: object
                   description: >-
@@ -432,6 +508,17 @@ spec:
                 migrationPhase:
                   type: string
                   enum: [None, Dumping, Forwarding]
+                countFloor:
+                  description: |
+                    Durable live-key count gate (design 5.7.2): verifiedCap (the minimum
+                    count_cap over every reader, 0 while any is unknown), gate
+                    (open|refused), observedAt, observedGeneration, readers[] and
+                    unknown[] ({kind, name, cap, source, why}), inventoryRev and
+                    markerEnforced (which reader paths the marker column family stops:
+                    flared-open yes; readonly-probe and wal-replay no, gate only).
+                    Written by the operator.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
                 handovers:
                   description: |
                     Ordered handovers of planned master switches (flare-lossless-handover):

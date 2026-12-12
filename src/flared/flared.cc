@@ -1311,6 +1311,41 @@ int main(int argc, char **argv) {
 			return 2;
 #endif
 		}
+		// DURABLE COUNT S1 (docs/design-durable-key-count.md 5.7.5), OFFLINE, on a
+		// STOPPED data dir: the marker family is created before the first
+		// emission (S2) and dropped only through the purge proof. Emission is off
+		// in this release; these exist so the procedure is testable against real
+		// binaries (scripts/durable_count_flared_regression.py).
+		//   flared --count-marker-create DATA_DIR REQUIRED_CAP   exit 0 created
+		//   flared --count-purge DATA_DIR                        exit 0 verified (prints the proof)
+		if (strcmp(argv[i], "--count-marker-create") == 0 || strcmp(argv[i], "--count-purge") == 0) {
+#ifdef HAVE_LIBROCKSDB
+			const bool create = strcmp(argv[i], "--count-marker-create") == 0;
+			if (argc - i - 1 < (create ? 2 : 1)) {
+				fprintf(stderr, "usage: flared %s DATA_DIR%s\n", argv[i], create ? " REQUIRED_CAP" : "");
+				return 2;
+			}
+			gree::flare::storage_rocksdb st(argv[i + 1], 32, 0);
+			if (st.open() < 0) {
+				fprintf(stderr, "%s: %s could not be opened\n", argv[i], argv[i + 1]);
+				return 1;
+			}
+			int r;
+			if (create) {
+				r = st.create_count_marker(atoi(argv[i + 2]));
+				printf("count-marker-create %s\n", r == 0 ? "ok" : "failed");
+			} else {
+				std::string proof;
+				r = st.purge_count_namespace_and_prove(proof);
+				printf("count-purge %s %s\n", r == 0 ? "verified" : "FAILED", proof.c_str());
+			}
+			st.close();
+			return r == 0 ? 0 : 1;
+#else
+			fprintf(stderr, "flared built without RocksDB; %s unavailable\n", argv[i]);
+			return 2;
+#endif
+		}
 		if (strcmp(argv[i], "--analyze-checkpoint") == 0) {
 #ifdef HAVE_LIBROCKSDB
 			gree::flare::storage_rocksdb st(argv[i + 1], 1, 0);

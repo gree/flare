@@ -147,8 +147,37 @@ public:
 	// or about to be: never promotable. A crash finishes the wipe at open.
 	static const char* const kDiscardedMarkerFile;
 
-	// Return true if key is a reserved replication metadata key.
+	// Return true if key is a reserved replication metadata key, or any key of
+	// the durable-count counter namespace (live_count.h, prefix test).
 	static bool is_reserved_key(const string& key);
+
+	// {{{ durable live-key count, stage S1 (docs/design-durable-key-count.md)
+	// Nothing here emits a Merge. The marker column family exists only after
+	// create_count_marker() (S2 calls it BEFORE its first emission); S1 opens
+	// it when a directory has it, refuses a marker that needs a newer reader
+	// (fail closed) and drops it only through purge_count_namespace_and_prove().
+	bool has_count_marker();
+	// Create the marker family (idempotent) and record the capability a reader
+	// needs. Durable (MANIFEST edit + synced row) before it returns 0.
+	int create_count_marker(int required_cap);
+	// Purge, then prove, then drop (E10, design 5.7.5): one batch deletes the
+	// whole counter namespace, every memtable is flushed, a forced bottommost
+	// compaction runs, and the proof must show no merge operand in any SST, no
+	// Merge in any live WAL and no counter key. Only then is the marker family
+	// dropped and COUNT_PURGE_VERIFIED written to the data dir. A failed proof
+	// returns -1 and leaves the marker in place (dropping it first removes the
+	// only guard of an old binary, E10f). `proof` is the report either way.
+	int purge_count_namespace_and_prove(string& proof);
+	static const char* const kCountPurgeVerifiedFile;
+	// test seam: a counter Merge as the S2 emitter will write it (no S1 path emits)
+	int merge_counter_for_test(const string& key, int64_t delta);
+	// test seam: the raw value of a counter key ("" + false when absent)
+	bool get_counter_raw_for_test(const string& key, string& value);
+	// test seam: runs inside the purge after the compaction, before the proof
+	static void (*_test_hook_purge_before_proof)(storage_rocksdb*);
+	// counter operations removed from received batches since start
+	uint64_t count_ops_stripped() { return this->_count_ops_stripped.fetch(); }
+	// }}}
 
 	// Orphan-key management support. A scan issues a confirmation
 	// token and remembers just enough context (count, bytes,
@@ -177,6 +206,8 @@ protected:
 	// client writes do not need it, and a demoted master rebuilds anyway.
 	rocksdb::ColumnFamilyHandle* _cf_default;
 	rocksdb::ColumnFamilyHandle* _cf_meta;
+	// durable-count marker family (live_count.h kMarkerCfName), NULL when absent
+	rocksdb::ColumnFamilyHandle* _cf_count_marker;
 	// Serialization between the two delivery paths (design §3.8). The WAL
 	// applier takes this EXCLUSIVELY for decode->decide->write->GC; a
 	// forwarded change takes it SHARED and additionally the key's slot lock.
@@ -184,6 +215,7 @@ protected:
 	// locks in ascending index.
 	pthread_rwlock_t _repl_apply_lock;
 	AtomicCounter _repl_forward_applied;
+	AtomicCounter _count_ops_stripped;	// durable count S1: counter operations stripped from received batches
 	AtomicCounter _repl_forward_skipped;
 	AtomicCounter _repl_wal_applied;
 	AtomicCounter _repl_wal_skipped;
@@ -1070,6 +1102,9 @@ private:
 	bool						_tomb_live_valid;
 	int							_count_get_fail_for_test;
 	rocksdb::Status _count_batch(const rocksdb::WriteBatch& batch, rocksdb::WriteBatch::Handler& h, rocksdb::WriteBatch::Handler& th);
+	// durable count S1: the single strip of the counter namespace for a batch this node did not build
+	rocksdb::Status _strip_received_batch(const rocksdb::WriteBatch& batch, rocksdb::WriteBatch& stripped,
+		const rocksdb::WriteBatch*& use, size_t& counter_ops, string& why);
 	void _tomb_add(int64_t delta, const char* where);
 	bool _tomb_live_known_zero();
 	void _tomb_set(uint64_t n, bool valid, const char* why);

@@ -334,6 +334,29 @@ cluster:
   #       - podName: mycluster-nodes-2
   #       - zone: "250002"
   readBalance: {}
+  # Durable live-key count, stage S1 (docs/design-durable-key-count.md 5.7).
+  # This release EMITS NOTHING. The operator reads these inputs, probes every
+  # pod's `STAT count_cap`, resolves every other reader's image by DIGEST and
+  # records the verified floor in status.countFloor (condition
+  # DurableCountGate). durableCount.enabled is a request that is REFUSED while
+  # any reader is unknown or below count_cap 1; the render fails without the
+  # inputs below. Absent by default: the operator does not even probe.
+  #   countGate:
+  #     rollbackImage: ghcr.io/gree/flare-node-rocksdb@sha256:<digest>   # what a rollback would start
+  #     images:                         # every image that opens the DB or reads its WAL
+  #       - digest: sha256:<64 hex>     # (the label flare.io/count-cap of that image)
+  #         cap: 1
+  #     consumers:                      # external WAL consumers: no entry/evidence = no emission
+  #       - name: wal-standby
+  #         owner: ops
+  #         how: replication stream
+  #         cap: 1
+  #         evidence: "hello count_cap=1, image digest ..."
+  #         toleratesMerge: true
+  #     inventoryRev: 1
+  #     inventoryAcceptedRev: 1         # equal to inventoryRev once the inventory was reviewed
+  #   durableCount:
+  #     enabled: false
   # glibc malloc arena cap for flared (MALLOC_ARENA_MAX). Bounds the per-thread
   # arena bloat that otherwise ratchets RSS to the write-burst high-water mark.
   mallocArenaMax: 2

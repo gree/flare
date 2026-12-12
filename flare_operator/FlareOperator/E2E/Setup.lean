@@ -606,6 +606,10 @@ spec:
             - name: FLARE_POD_UID
               valueFrom:
                 fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
                   fieldPath: metadata.uid{flaredEnvLines}
           ports:
             - containerPort: {cfg.flarePort}

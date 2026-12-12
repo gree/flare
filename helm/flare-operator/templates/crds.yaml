@@ -440,6 +440,20 @@ spec:
                     node map versions of the demote, promote and rollback maps.
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                handoverFence:
+                  description: |
+                    The leader generation of the 100 ms handover window
+                    (docs/design-handover-window-100ms.md P1-1): won by a
+                    compare-and-swap of this object, tested in the same patch
+                    as every window ledger write. Without this field the API
+                    server prunes it and the ledger cannot fence.
+                  type: object
+                  properties:
+                    gen:
+                      type: integer
+                      format: int64
+                    holder:
+                      type: string
                 handoverApprovals:
                   description: |
                     The approval ids of consumed handover-fenced break-glass values,

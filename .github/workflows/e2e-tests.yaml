@@ -124,6 +124,12 @@ jobs:
             {"group":"node-ops-switch-continuation","suites":"node-ops-switch-tmpfs-continuation-delete,node-ops-switch-tmpfs-continuation-cordon-master"},
             {"group":"node-ops-switch-hc-load","suites":"history-continuation-handover-load,history-continuation-handover-load-delayed,history-continuation-handover-load-restart,history-continuation-handover-load-dropped"},
             {"group":"node-ops-switch-hc-load-expired","suites":"history-continuation-handover-load-expired"},
+            {"group":"handover-window-measure","suites":"handover-window-pvc,handover-window-tmpfs"},
+            {"group":"handover-window-stale-a","suites":"handover-window-sf0-before-fence-report,handover-window-sf0-before-seal,handover-window-sf0-before-v2"},
+            {"group":"handover-window-stale-b","suites":"handover-window-sf1-flared,handover-window-sf1b-partial,handover-window-sf1c-sealed"},
+            {"group":"handover-window-stale-c","suites":"handover-window-sf2-map,handover-window-sf3-configmap,handover-window-sf4-ledger"},
+            {"group":"handover-window-own-rollback","suites":"handover-window-sf6-seal-fail,handover-window-sf6-promotion-fail,handover-window-sf7-legacy-old-uid"},
+            {"group":"handover-window-node","suites":"handover-window-sf5-gen-race,handover-window-seal"},
             {"group":"node-ops-switch-tmpfs-c","suites":"node-ops-switch-tmpfs-drain,node-ops-switch-tmpfs-savefail"},
             {"group":"node-ops-cordon","suites":"node-ops-switch-tmpfs-cordon-master,node-ops-switch-tmpfs-cordon-replica,node-ops-switch-tmpfs-cordon-blocked,node-ops-switch-tmpfs-cordon-cancel"},
             {"group":"node-ops-cordon-b","suites":"node-ops-switch-tmpfs-cordon-no-successor,node-ops-switch-tmpfs-cordon-operator-restart,node-ops-switch-tmpfs-cordon-two-nodes,node-ops-switch-tmpfs-cordon-no-operator,node-ops-switch-tmpfs-cordon-restart-quiet"},
@@ -569,12 +575,14 @@ jobs:
           # out on the multinode cluster (40729612644: "failed to create
           # fsnotify watcher: too many open files" cut the S5 log follow)
           sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288
-          case "$SUITE_GROUP" in node-ops*) multi=1 ;; *) multi=0 ;; esac
+          case "$SUITE_GROUP" in node-ops*|handover-window*) multi=1 ;; *) multi=0 ;; esac
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',node-ops-'; then multi=1; fi
           # suites that live in a node-ops group but are not named node-ops-*
           # (one flared pod per worker): alone on one node their pods never schedule
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',history-continuation-handover-load\(-dropped\)\?,'; then multi=1; fi
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then multi=1; fi
+          # the 100 ms window suites (handover-window-*): three copies, one pod per labelled worker
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',handover-window-'; then multi=1; fi
           # the continuation cordon move needs a fourth data worker
           kindcfg=.github/kind/multinode.yaml
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then

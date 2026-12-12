@@ -23,6 +23,8 @@ import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
 import FlareOperator.StateMachine.ServiceSelector
 import FlareOperator.StateMachine.NodeMapRecovery
+import FlareOperator.StateMachine.HandoverWindow
+import FlareOperator.Server.TcpClient
 
 namespace FlareOperator.K8s.Bridge
 
@@ -106,6 +108,14 @@ def parsePodRows (ns output : String) : List PodInfo :=
       row name ip ready hostname subdomain nodeName uid rc ts "" "" ""
     | _ => none
 
+/-- (pod name, IP, mono ms of the pod list that read it): the addresses of the
+    last pod listing, for the direct admin reads (queryPodStats). Replaced as a
+    whole by every successful listing. -/
+initialize podAddrRef : IO.Ref (List (String × String × Nat)) ← IO.mkRef []
+
+/-- the pods of the last successful listing and the mono ms its call started -/
+initialize podsListedRef : IO.Ref (Option (List PodInfo × Nat)) ← IO.mkRef none
+
 /-- List flared pods matching the cluster label selector.
     Returns typed PodInfo list instead of raw tuples.
     Uses retry logic for resilience against transient API failures.
@@ -113,6 +123,7 @@ def parsePodRows (ns output : String) : List PodInfo :=
     kubectl get pods -n <ns> -l app=flare,cluster=<crName>
     -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP} 12121 {.status.conditions[?(.type=="Ready")].status}{\n}{end}' -/
 def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := do
+  let listedAt ← IO.monoMsNow
   -- ONE response for every field (SAF-08, review 2026-10-05): Ready, UID,
   -- container restart count and deletionTimestamp used to come from two
   -- list calls joined by pod name, so a pod replaced under the same name
@@ -125,7 +136,24 @@ def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := 
              "-o", "jsonpath={range .items[*]}{.metadata.name}|{.status.podIP}|{.status.conditions[?(.type==\"Ready\")].status}|{.spec.hostname}|{.spec.subdomain}|{.spec.nodeName}|{.metadata.uid}|{.status.containerStatuses[0].restartCount}|{.metadata.deletionTimestamp}|{.metadata.labels.controller-revision-hash}|{.metadata.labels.flare\\.gree\\.net/serving}|{.status.conditions[?(.type==\"PodScheduled\")].reason}{\"\\n\"}{end}"]
   match result with
   | .error e => return .error e
-  | .ok output => return .ok (parsePodRows ns output)
+  | .ok output =>
+    let pods := parsePodRows ns output
+    -- the addresses of this snapshot, for the direct admin reads
+    -- (HandoverWindow: used only while this listing is recent)
+    podAddrRef.set (pods.filter (fun p => !p.ip.isEmpty) |>.map fun p => (p.name, p.ip, listedAt))
+    podsListedRef.set (some (pods, listedAt))
+    return .ok pods
+
+/-- The pods of the last successful listing, when it is younger than
+    `HandoverWindow.podsListMaxAgeMs`; else a new listing. Used by the map
+    sends of the handover (a pod list taken by the fast loop a moment before
+    serves the send). -/
+def listFlaredPodsRecent (crName ns : String) : IO (Except String (List PodInfo)) := do
+  match ← podsListedRef.get with
+  | some (pods, at_) =>
+    if FlareOperator.HandoverWindow.podsListUsable at_ (← IO.monoMsNow) then return .ok pods
+    else listFlaredPodsE crName ns
+  | none => listFlaredPodsE crName ns
 
 /-- The StatefulSet's update revision (status.updateRevision): the revision
     every pod must be created from. With updateStrategy OnDelete the
@@ -310,12 +338,109 @@ def deleteWithUidPrecondition (resource podName ns expectedUid : String) : IO (E
 def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except String Unit) :=
   deleteWithUidPrecondition "pods" podName ns expectedUid
 
+/-- The ConfigMap fence (design P1-1, the `node-map` row): the generation is
+    installed as an annotation before this leader's first write, and every
+    write is a JSON patch that tests the resourceVersion read (or the one the
+    last own write returned) — a newer leader's annotation or write makes the
+    patch fail, and the next read sees a larger annotation. Zero = fence off
+    (the legacy write). -/
+initialize configMapFenceGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- (configmap, resourceVersion, annotation gen) as this process last wrote or read it -/
+initialize configMapCacheRef : IO.Ref (Option (String × String × Nat)) ← IO.mkRef none
+
+def fenceAnnotation : String := "flare.gree.net/fence-gen"
+
+def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat × Option String)) := do
+  match ← kubectl ["get", "configmap", cmName, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"configmap read failed: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error e => return .error s!"configmap read: JSON did not parse: {e}"
+    | .ok j =>
+      let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+      let ann := ((j.getObjVal? "metadata" >>= (·.getObjVal? "annotations") >>= (·.getObjValAs? String fenceAnnotation))).toOption
+      let data := ((j.getObjVal? "data" >>= (·.getObjValAs? String "nodeMap"))).toOption
+      if rv.isEmpty then return .error "configmap read: no resourceVersion"
+      return .ok (rv, (ann.bind (·.toNat?)).getD 0, data)
+
+/-- A patch with `ops`, answering the new resourceVersion (`-o json`), or the
+    refusal. -/
+def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except String String) := do
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
+    "--type=json", "-o", "json", "-p", (Lean.Json.arr ops.toArray).compress] }
+  if out.exitCode != 0 then return .error s!"configmap patch refused: {out.stderr.trim}"
+  match Lean.Json.parse out.stdout with
+  | .ok j => return .ok (((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD "")
+  | .error _ => return .ok ""
+
+/-- Install `g` on the ConfigMap (before this leader's first write). A larger
+    annotation is `stale`; an equal one is already installed. -/
+def installConfigMapGen (cmName ns : String) (g : Nat) : IO (Except String Bool) := do
+  match ← readConfigMapFence cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, _) =>
+    if ann > g then return .ok false
+    else if ann == g then
+      configMapFenceGenRef.set g
+      configMapCacheRef.set (some (cmName, rv, g))
+      return .ok true
+    else
+      let op := if ann == 0
+        then Lean.Json.mkObj [("op", "add"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
+        else Lean.Json.mkObj [("op", "replace"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
+      match ← patchConfigMap cmName ns [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)], op] with
+      | .ok rv2 =>
+        configMapFenceGenRef.set g
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok true
+      | .error e => return .error e
+
+/-- The fenced write of the node map: a JSON patch of `data.nodeMap` that
+    tests the resourceVersion. With a cached resourceVersion (the last own
+    write / install) it is ONE call; a refusal drops the cache and re-reads
+    once, where a larger annotation stops this leader (`superseded`). -/
+def writeConfigMapFenced (cmName ns data : String) (g : Nat) : IO (Except String Unit) := do
+  let attempt := fun (rv : String) =>
+    patchConfigMap cmName ns [
+      Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+      Lean.Json.mkObj [("op", "replace"), ("path", "/data/nodeMap"), ("value", Lean.Json.str data)]]
+  let cached ← configMapCacheRef.get
+  if let some (c, rv, _) := cached then
+    if c == cmName then
+      match ← attempt rv with
+      | .ok rv2 =>
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok ()
+      | .error _ => configMapCacheRef.set none
+  match ← readConfigMapFence cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, _) =>
+    if ann > g then return .error s!"superseded: the node-map ConfigMap carries fence-gen {ann} > {g}"
+    else if ann < g then return .error s!"the node-map ConfigMap does not carry this leader's generation {g} (installed {ann})"
+    else match ← attempt rv with
+      | .ok rv2 =>
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok ()
+      | .error e => return .error e
+
 /-- Update (or create) a ConfigMap with the current node-map data.
     Used to persist the operator's view of the cluster for observability.
     Uses retry logic for resilience.
 
     kubectl create configmap <name> -n <ns> --from-literal=nodeMap=<data> -o yaml --dry-run=client | kubectl apply -f - -/
 def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Except String Unit) := do
+  -- the 100 ms window's leader (a generation installed on the ConfigMap):
+  -- one fenced patch, never a blind apply; a superseded leader stops here
+  let g ← configMapFenceGenRef.get
+  if g > 0 then
+    match ← writeConfigMapFenced cmName ns nodeMapData g with
+    | .ok () => return .ok ()
+    | .error e =>
+      if e.startsWith "superseded" then
+        configMapFenceGenRef.set 0
+        return .error e
+      -- the ConfigMap object may not exist yet (first build): the legacy create below
+      if (e.splitOn "NotFound").length > 1 then pure () else return .error e
   retry s!"update configmap {cmName}" do
     -- Idempotent create-or-update WITHOUT a shell. `nodeMapData` contains node
     -- names sourced from untrusted TCP `node add` input, so it must never be
@@ -559,6 +684,35 @@ def writeHandovers (crName ns : String) (l : Handover.Ledger) : IO (Except Strin
   | .error e => return .error e
   | .ok _ => return .ok ()
 
+/-- The leader generation of the 100 ms window (design P1-1): the value in
+    `status.handoverFence.gen` of the FlareCluster object, with its holder.
+    Read together with the object's resourceVersion. -/
+def readFenceGen (crName ns : String) : IO (Except String (Nat × String)) := do
+  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"fence generation read failed: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error e => return .error s!"fence generation read: CR JSON did not parse: {e}"
+    | .ok j =>
+      let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+      if rv.isEmpty then return .error "fence generation read: no resourceVersion"
+      let gen := ((j.getObjVal? "status" >>= (·.getObjVal? "handoverFence") >>= (·.getObjValAs? Nat "gen"))).toOption.getD 0
+      return .ok (gen, rv)
+
+/-- One CAS of the generation: the patch tests the object's resourceVersion
+    (what was read) and writes `gen`+holder; any other write to the object in
+    between refuses it. `.ok true` = won, `.ok false` = lost (re-read). -/
+def casFenceGen (crName ns rv : String) (gen : Nat) (holder : String) : IO (Except String Bool) := do
+  let ops := Lean.Json.arr #[
+    Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+    Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverFence"),
+      ("value", Lean.Json.mkObj [("gen", Lean.Json.num gen), ("holder", Lean.Json.str holder)])]]
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "flarecluster", crName, "-n", ns,
+    "--subresource=status", "--type=json", "-p", ops.compress] }
+  if out.exitCode == 0 then return .ok true
+  else if out.exitCode == 124 then return .error "fence generation CAS timed out (outcome unknown; re-read)"
+  else return .ok false
+
 /-- The record this process wrote by its last successful CAS (`ns/cr`, the
     ledger, its JSON): the next CAS tests against it instead of reading the CR
     again (one kubectl process less). The `test` op is what decides: a foreign
@@ -578,7 +732,12 @@ def casHandoversWith (crName ns : String) (x : Handover.Entry) (new : Handover.L
     if spent + 1000 > boundSec * 1000 then
       return .error "handover CAS: no time left after the read; nothing was written"
     let left := (boundSec * 1000 - spent) / 1000
+    -- the 100 ms window: an entry of generation g is written only while the
+    -- ledger's generation (`status.handoverFence.gen`, won by a CAS of the
+    -- object) is still g — in the same patch, so a newer leader's takeover
+    -- between the read and the write refuses it (409-equivalent; S-F4)
     let ops : List Lean.Json :=
+      (if x.gen > 0 then [Lean.Json.mkObj [("op", "test"), ("path", "/status/handoverFence/gen"), ("value", Lean.Json.num x.gen)]] else []) ++
       (match raw with
        | some o => [Lean.Json.mkObj [("op", "test"), ("path", "/status/handovers"), ("value", o)]]
        | none => []) ++
@@ -643,9 +802,41 @@ initialize statsProbeCount : IO.Ref (List (String × Nat)) ← IO.mkRef []
 def probesTo (pod : String) : IO Nat := do
   return ((← statsProbeCount.get).lookup pod).getD 0
 
-/-- Query flared stats via kubectl exec and bash /dev/tcp. -/
+/-- direct admin reads answered / fallen back to the exec (counters for the log) -/
+initialize adminDirectCountRef : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
+
+/-- A flared command line answered directly by the pod's port 12121 (no API
+    server round trip), or none. Only for an address read by a pod list taken
+    less than `HandoverWindow.addrMaxAgeMs` ago, and only an END-terminated
+    reply counts (`HandoverWindow.directAnswer`); every other outcome returns
+    none and the caller uses the exec. `FLARE_OPERATOR_DIRECT_ADMIN=off` turns
+    it off. -/
+def directAdminRead (podName cmd : String) : IO (Option String) := do
+  let enabled := HandoverWindow.directEnabled (← IO.getEnv "FLARE_OPERATOR_DIRECT_ADMIN")
+  if !enabled then return none
+  let now ← IO.monoMsNow
+  match (← podAddrRef.get).find? (·.1 == podName) with
+  | none => return none
+  | some (_, ip, seen) =>
+    if !HandoverWindow.useDirect enabled cmd ip seen now then return none
+    match ← FlareOperator.Server.queryFlaredAdmin ip 12121 cmd 1500 600 with
+    | .ok out =>
+      adminDirectCountRef.modify fun (d, f) => (d + 1, f)
+      return some out
+    | .error why =>
+      let (d, f) ← adminDirectCountRef.modifyGet fun (d, f) => ((d, f + 1), (d, f + 1))
+      -- the first few and then every 50th: a cluster whose pods cannot be
+      -- reached directly falls back every time, quietly
+      if f ≤ 5 || f % 50 == 0 then
+        IO.eprintln s!"[flare-operator] admin read of {podName} ({ip}) fell back to kubectl exec: {why} (direct {d}, fallbacks {f})"
+      return none
+
+/-- Query flared stats (or another flared command line that answers up to
+    END): directly on the pod's port when its address is recent
+    (`directAdminRead`), else via kubectl exec and bash /dev/tcp. -/
 def queryPodStats (podName ns : String) (statsCmd : String) : IO (Except String String) := do
   statsProbeCount.modify fun l => (podName, (l.lookup podName).getD 0 + 1) :: l.filter (·.1 != podName)
+  if let some out ← directAdminRead podName statsCmd then return .ok out
   -- Read until the END line and return at once; the connection would stay
   -- open (memcached protocol), so a plain `cat` always ran into its 3 s
   -- timeout and every stats probe cost ≥3 s of reconcile time. The overall
@@ -1227,6 +1418,36 @@ def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := d
         | .error e => s!"the renew failed after {elapsed}ms ({e})"
       IO.eprintln s!"[flare-operator] LEASE CHECK: authority NOT confirmed — {why}; the gated action is skipped"
     return .ok held
+
+/-- The lease reading that the last status write of the handover confirmed
+    after its CAS (this operator the holder, time left), with the identity it
+    was read for. See `leaseFenceNow`. -/
+initialize leaseConfirmedRef : IO.Ref (Option (String × LeaseInfo)) ← IO.mkRef none
+
+def rememberLease (identity : String) (l : LeaseInfo) : IO Unit :=
+  leaseConfirmedRef.set (some (identity, l))
+
+/-- The remembered lease reading, when it still stands in for a fresh
+    renew-and-read (`HandoverWindow.leaseStands`); none otherwise. Never used
+    while the lease-renew delay seam is active (that seam tests the fence
+    itself). -/
+def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
+  if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
+    if ← System.FilePath.pathExists f then return none
+  match ← leaseConfirmedRef.get with
+  | some (who, l) =>
+    if who == identity && FlareOperator.HandoverWindow.leaseStands identity l.holderIdentity l.expired
+        l.leaseDurationSeconds l.ageSeconds l.startedMs (← IO.monoMsNow) then return some l
+    else return none
+  | none => return none
+
+/-- The lease fence of a map publish, the history write and the prepare: a
+    reading left by the last status write that still stands in
+    (`leaseStandingNow`: this operator the holder, young, time to spare), else
+    the renew-and-read of `holdLeaseNow`. -/
+def leaseFenceNow (leaseName ns identity : String) : IO (Except String Bool) := do
+  if (← leaseStandingNow identity).isSome then return .ok true
+  holdLeaseNow leaseName ns identity
 
 /-- Acquire an expired lease using JSON Patch with test-and-set.
 

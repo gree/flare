@@ -38,6 +38,7 @@ import FlareOperator.E2E.NodeOpsHarness
 import FlareOperator.E2E.LoadWriter
 import FlareOperator.E2E.AbsentWindow
 import FlareOperator.E2E.RestartWindow
+import FlareOperator.StateMachine.HandoverWindow
 import FlareOperator.Kubectl
 import Std.Data.HashMap
 
@@ -254,20 +255,27 @@ def ErrorBound.violation (b : ErrorBound) (svc peer : LoadStats) : Option String
 /-- W: how long flared waits for a master in the map before a write fails. -/
 def writeWaitMs : Nat := 20000
 
-/-- The bound of a planned switch's master-absent window: W/2 = 10 s, and
-    W·0.75 = 15 s with history continuation on. The continuation path adds the
-    continuation prepare and more CR status writes before V2; its length
-    follows the API server's speed: seven runs on 5ee83d56 / 6ed0cb11 measured
-    6967 to 12384 ms, in two groups (fast and slow runners), every one with 0
-    write errors and 0 missing. Reordering the record-then-act steps to
-    shorten it needs the safety argument redone. 15 s keeps 5 s of margin to
-    W (no write error up to W). -/
+/-- The bound of a planned switch's master-absent window: W/2 = 10 s, with
+    or without history continuation. Under continuation it was W·0.75 = 15 s:
+    seven runs on 5ee83d56 / 6ed0cb11 measured 6967 to 12384 ms. The
+    continuation prepare, the promotion gates and the status writes still sit
+    inside the window, but the flared reads go to the pod's own port, the
+    `preparing` write runs beside the prepare's reads and the publishes reuse
+    the lease reading of the write before them
+    (StateMachine/HandoverWindow.lean, docs/handover-window.md): expected
+    4–6 s, so 10 s fails a return to the old sequence and passes a slow
+    runner. The 2 s goal of the issue is not reached (the prepare needs the
+    old master's last sequence, read after V1); lower this to the measured
+    maximum plus margin when the E2E runs are in. -/
 def absentBoundMs (cfg : ClusterConfig) : Nat :=
-  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then writeWaitMs * 3 / 4
+  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HANDOVER_WINDOW", "on") then
+    HandoverWindow.windowBoundMs
+  else if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then
+    HandoverWindow.continuationWindowBoundMs writeWaitMs
   else writeWaitMs / 2
 
 private def boundLabel (boundMs : Nat) : String :=
-  if boundMs == writeWaitMs / 2 then "W/2" else "W·0.75 (history continuation)"
+  if boundMs == writeWaitMs / 2 then "W/2" else s!"{boundMs} ms"
 
 /-- The master-absent windows of an operator log (pairing and measuring:
     FlareOperator/E2E/AbsentWindow.lean), as a report line: every window,
@@ -728,6 +736,31 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                 return containsSubstr (← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 20000) "HANDOVER p0 done"
               let l ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 20000
               for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain" || containsSubstr x "ledger restored") do c.art "operator-handover.txt" x
+              -- observed, not reconstructed (the diagnostics keep only a tail of
+              -- the operator log: 48948502130 / 48948507001 showed no HANDOVER
+              -- line of the takeover): both leaders' whole logs are saved and
+              -- the takeover's lines are printed whatever the result, with
+              -- the new leader's timestamps
+              let lNew ← match ← kubectl ["logs", opPod, "-n", ns, "-c", "flare-operator", "--timestamps", "--tail=-1"] with
+                | .ok o => pure o
+                | .error _ => pure ""
+              let prevAll ← match ← kubectl ["logs", opPod, "-n", ns, "-c", "flare-operator", "--previous", "--timestamps", "--tail=-1"] with
+                | .ok o => pure o
+                | .error _ => pure ""
+              c.art "operator-old-leader-full.txt" prevAll
+              c.art "operator-new-leader-full.txt" lNew
+              let keys := ["handover", "takeover", "ledger", "lease", "r3", "promotion", "failover", "last resort", "withheld", "went away", "halted", "critical", "map committed", "refused", "window"]
+              let seenNew := (lNew.splitOn "\n").filter fun x => keys.any fun k => containsSubstr x.toLower k
+              c.art "operator-new-leader-lines.txt" ("\n".intercalate seenNew)
+              if seenNew.isEmpty then c.art "operator-handover.txt" "(the new leader's log has no handover / takeover / lease / R3 / promotion line)"
+              if !done || checkFail.isSome then
+                c.event s!"the next leader's log: {(lNew.splitOn "\n").length} line(s), {seenNew.length} takeover / handover / lease / R3 / promotion line(s); the old leader's log: {(prevAll.splitOn "\n").length} line(s)"
+                let seenOld := (prevAll.splitOn "\n").filter fun x => keys.any fun k => containsSubstr x.toLower k
+                for x in seenOld.drop (seenOld.length - (min seenOld.length 120)) do c.event s!"old leader: {x.take 600}"
+                for x in seenNew.take 300 do c.event s!"new leader: {x.take 600}"
+                if seenNew.length > 300 then
+                  c.event s!"new leader: ... {seenNew.length - 300} more line(s) in operator-new-leader-lines.txt; the last 100:"
+                  for x in (seenNew.drop (seenNew.length - 100)) do c.event s!"new leader: {x.take 600}"
               if !done then
                 checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ "the next leader did not finish the handover within 240 s (see operator-handover.txt)")
               opDetail := s!"delete accepted; lease taken mid-handover; old leader stopped and exited; handover finished by the next leader={done}"
@@ -816,8 +849,16 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
         checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the final master counted proxy_write_failed={failed} (noreply forwards counted as failed?)")
     let ips := ips0 ++ ips1 ++ ips2
     -- the master-absent window of each handover, from the operators' logs
-    let absent := AbsentWindow.scan (← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000)
+    let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000
+    let absent := AbsentWindow.scan opLog
     c.event (absentSummary absent (absentBoundMs c.cfg))
+    -- a handover that was HALTED (a silent successor, no continuation proof)
+    -- is no ordinary switch: the scenarios that bound the window must show none
+    let halted := (opLog.splitOn "\n").filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
+    c.event s!"HALTED handover lines in the operator log: {halted.length}"
+    if absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss
+        && !halted.isEmpty then
+      checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the handover was HALTED ({halted.length} line(s), first: {(halted.head?.getD "").take 300})")
     let newM := (← c.roles).bind (·.1)
     let ps := (← c.pods).getD []
     let svcRs := svcRes.recs

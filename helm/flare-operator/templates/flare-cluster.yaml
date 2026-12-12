@@ -517,6 +517,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            # The same UID under the name the handover window reads (flared's stats
+            # `pod_uid`; `open`/`seal` are refused when they name another pod,
+            # docs/design-handover-window-100ms.md R5). A pod template change: a rolling update.
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           command:
             - sh
             - -c

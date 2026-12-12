@@ -40,7 +40,8 @@ namespace flare {
 op_node_sync::op_node_sync(shared_connection c, cluster* cl):
 		op(c, "node_sync"),
 		_cluster(cl),
-		_node_map_version(0) {
+		_node_map_version(0),
+		_fence_gen(0) {
 }
 
 /**
@@ -90,6 +91,23 @@ int op_node_sync::_parse_text_server_parameters() {
 			}
 		}
 
+		// leader generation and handover id (optional, together)
+		n += util::next_word(p+n, q, sizeof(q));
+		if (q[0]) {
+			try {
+				this->_fence_gen = boost::lexical_cast<uint64_t>(q);
+			} catch (boost::bad_lexical_cast e) {
+				log_debug("invalid fence generation [%s] -> error", q);
+				throw -1;
+			}
+			n += util::next_word(p+n, q, sizeof(q));
+			if (!q[0]) {
+				log_debug("fence generation without a handover id -> error", 0);
+				throw -1;
+			}
+			this->_fence_hid = (strcmp(q, "-") == 0) ? string("") : string(q);
+		}
+
 		// no more arguments allowed
 		n += util::next_word(p+n, q, sizeof(q));
 		if (q[0]) {
@@ -135,6 +153,14 @@ int op_node_sync::_run_server() {
 		delete[] p;
 	}
 
+	if (this->_fence_gen != 0) {
+		const string refusal = this->_cluster->handover_map_gate(this->_fence_gen, this->_fence_hid, v);
+		if (!refusal.empty()) {
+			log_notice("node sync v%llu refused by the handover gate: %s (gen %llu, hid [%s])", (unsigned long long)this->_node_map_version, refusal.c_str(), (unsigned long long)this->_fence_gen, this->_fence_hid.c_str());
+			this->_send_result(result_server_error, refusal.c_str());
+			return -1;
+		}
+	}
 	if (this->_cluster->reconstruct_node(v, this->_node_map_version) < 0) {
 		this->_send_result(result_server_error, "node sync error");
 		return -1;

@@ -489,6 +489,15 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			{
 				storage_rocksdb::pending_history ph;
 				_send_stat("history_pending"                , rdb->get_pending_history(ph) ? storage_rocksdb::serialize_pending(ph) : string("-"));
+				// the 100 ms window (docs/design-handover-window-100ms.md): the
+				// operations this flared speaks, the leader generation installed
+				// on it, and the pod it runs in (downward API POD_UID; "-" = not set)
+				_send_stat("handover_window_ops"            , static_cast<uint64_t>(1));
+				_send_stat("rocksdb_fence_gen"              , rdb->get_fence_gen());
+				{
+					const string pod_uid = storage_rocksdb::pod_uid();
+					_send_stat("pod_uid"                    , pod_uid.empty() ? string("-") : pod_uid);
+				}
 				// F1: the successor's continuation record (design-wal-standby-chain §5)
 				const string cont = rdb->get_continuation_record();
 				_send_stat("rocksdb_continuation"           , cont.empty() ? string("-") : cont);

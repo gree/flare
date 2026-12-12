@@ -1,7 +1,22 @@
-# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 11）
+# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 12）
 
 Issue `flare-old-master-discard`（P6）。基準: ブランチ `fix/handover-window-s4-2` HEAD 6fa30a4a（窓プロトコル）。
 このブランチの変更は本書だけで、コードは変えない。
+
+**改訂 12（段 0 のコード検証 `docs/old-master-continuation-stage0.md`（基準 399f63a8）が示した、段 1 の前に直すべき事実の反映）**: 改訂 11 の不変条件（fail closed、R-NR、R-FROZEN、INV-LG、時計に頼らない）は**変えない**。変えるのは、設計が前提にしていた「今のコードの事実」が違っていた箇所だけ。
+
+| 段 0 の発見 | 本書での扱い |
+|---|---|
+| V12（大）: `history_commit` は incarnation も copy_id も変えず、`master_id'` は通常 `left_master_id` と等しく、記録 v1 は 14 語で `partition`・`copy_id`・`gen`・時刻を持たない。改訂 11 の許可表（`incarnation' >`、`master_id' ≠ left`）は全ての窓を拒否する | **§3.1.2 の許可表を実際の commit に合わせて書き直し**: `incarnation' == succ_incarnation`、`master_id' == succ_master_id == left_master_id`（等しくない = commit が `cursor > seq` の分岐で再生成した = `h2_field_mismatch:master_id` で継続しない）、`copy_id'` は uuid・世代とも `succ_copy_id` と同じ（+0）。**R-D が全項目を束縛し続けることを再検査**（§3.1.2 末尾の「R-D の再検査」）。§3.4 の記録 v2 に `partition` を追加。§5 D7・D8 と §13.2 の E2E を更新 |
+| V7（大）: `wal_pin_max_ms` は 120 秒の定数で設定の経路が無く、`wal_pin::decide` は 2 倍より先の deadline を信じない。§7.2・§12 の 30 分〜数時間の pin と両立しない | **§7.2 を書き直し**: replica の pin（`v1` marker、120 秒、2 倍の信頼上限）は**1 バイトも変えない**。旧 master の owner だけが、**owner ごとの lease（`left_pin_lease_ms`）と、marker に作成時刻から絶対値で記録する hard cap（`left_pin_hard_cap_ms`）**を持つ。renewal は owner の確認（H4）と grant に束縛された更新だけで、cap を超えない。どちらも §13.3 のレビュー済み定数（実行時の knob なし）。`decide()` の扱いは §7.2 の表。申告された cursor では pin を縮めない（V14） |
+| V10/V17（中）: 書き込みの関所は `pre_proxy_write` では足りない（9 経路が通らない）。map の関所は tag なしの map と V1'（state だけの map。`_shift_node_role` を通らない）に効かない | **§4.2 の 4 か所を書き直し**: 書き込みの関所は **storage 層の 1 つのフラグ + drain**（flush_all・dump・orphan_purge・reaper・lazy expiry・apply・swap を含む W1〜W11）。map の関所は **`_reconstruct_node` の入口と `op_node_sync`**（tag の有無に依らない）。**INV-LG④（local read の拒否）は必須**（lazy expiry の読みが Delete を書く） |
+| V13（中）: snapshot swap・staged switch は source の予約キーを消さない | **§4.2.1a**: 新しい予約キー（`copy_state`・`left_pending`・`left_rejoin`・…）を swap の restore batch と switch の batch で明示的に消す・書き直す。copy_id を変える全経路は `copy_state` の copy_id も同じ batch で書き直す。予約キー全件の棚卸しを cutter で縛る |
+| V6（小）: `_emergency_reopen_empty` が identity を作らない（G1）。WAL apply と merging dump は copy_id を変えない | **§3.3**: G1 は段 1 で閉じる。非回転の例外 2 系統とその守りを明記 |
+| V8/V9/V11/V18（実測が要る） | §13.1 段 0 に、stage-0 文書の「実測が必要なもの（計画）」を**参照**で置いた。結果は §13.3 の定数（新しい pin の 2 定数を含む）の根拠で、有効化の承認の前提 |
+
+Q-B/K/M/N/O/P の状態は**変更なし**（ユーザー確認待ち）。設計の承認・実装の着手・有効化は別々の承認。
+
+**以下の改訂 11 以前の表は履歴。現行の規則は本文が正。**
 
 **改訂 11（reviewer の改訂 10 レビューへの対応: P1。方針の転換: unfence を取り下げ、fail closed）**: 改訂 10 は changes requested。ハイパーバイザーの一時停止で flared の全ての時計が止まると A-CLK が崩れ、`W` の実時間の経過を保証できず、遅延した release の commit が後継の公開後に旧 master を unfence しうる。クラウド VM・Kubernetes node は一時停止・live migration されうるので A-CLK は保証できず、flared の中から検出も測定もできない。**環境の保証を示す案ではなく、fail closed を選んだ**（Q-P の代替）。
 
@@ -296,16 +311,17 @@ H2（後継の記録）は H0・H1 で束縛した値を**もう一度**載せ�
 | `prev_digest` | 束縛の digest | 写しから再計算した `d01` と一致（R-D2） |
 | `E'`（to_epoch） | commit 時 | `E' ≠ E`、後継が名乗る現在の epoch と一致。operator が V2 の commit の引数で渡した値と一致 |
 | `S`、`caught_up`、`completed` | commit 時 | `S > 0`、`caught_up = 真`、`completed = 真`（D7） |
-| `master_id'`、`incarnation'`、`copy_id'`、`map_version_c`、`committed_at_ms` | commit 時 | **後継 binding の許される変化**（下表）と、`committed_at_ms` の範囲 |
+| `master_id'`、`incarnation'`、`copy_id'`（改訂 12: commit が変えないので **`succ_*` の写し**。H0 の `succ_master_id`・`succ_incarnation`・`succ_copy_id` と項目ごとに完全一致） | 束縛項目の写し（R-D1） | 下表（変化なしの 3 行）。`d01` が `succ_*` を含むので R-D2 でも二重に縛られる |
+| `map_version_c`、`committed_at_ms` | commit 時 | 下表の許される変化と、`committed_at_ms` の範囲 |
 | 記録の版 | commit 時 | v2 のみ（v1 は D6 skip、未知の版は `chain_broken`） |
 
 **後継 binding の H0 → commit の間に許される変化（これだけ。表に無い変化は拒否）**。H0 は後継の commit 前の binding（`succ_master_id`、`succ_incarnation`、`succ_copy_id`）、`gen`、`leader_epoch`、`map_version` を束縛する。
 
 | 項目 | 許される変化 | 理由と検査 |
 |---|---|---|
-| master_id | `succ_master_id`（commit 前） → `master_id'` の 1 回の変化だけ。**`master_id' ≠ left_master_id`**、seal の引数の値と一致、operator が H3 の直前に後継の probe で読んだ値と一致 | commit が `master_id := M'` を書く（`history_commit`）。変化は定義の一部だが、値は operator が見た値以外を認めない |
-| incarnation | `incarnation' > succ_incarnation`（厳密に大きい）。operator の probe の値と一致 | commit は新しい履歴の incarnation を名乗る。同じ値・小さい値は後継の巻き戻りか別コピー |
-| copy_id | **uuid は `succ_copy_id` と同じ**（変化は拒否）。世代は `succ_gen ≤ gen' ≤ succ_gen + 1`（commit の batch が世代を進める場合の分だけ） | commit は内容を差し替えない（stage・swap・reset ではない）。uuid が違えば後継が窓の間に入れ替わった。世代の幅は段 0 の V12 で commit の実際の書き込みと突き合わせて確定し、**合わないなら許可表を広げずに設計を直す** |
+| master_id | **変化なし**: `master_id' == succ_master_id`（H0 で束縛した commit 前の値）`== left_master_id`。operator が H3 の直前に後継の probe で読んだ値とも一致 | **段 0 の V12（改訂 12）**: successor は旧 master の WAL を follow する replica で、seal は `get_master_id() == left_master_id` を要求し（`handover.cc:531`）、commit は `master_id := p.master_id`（= seal の時点の `get_master_id()`）を書く。**新しい uuid になるのは `cursor > 自分の sequence` の分岐（`:566-570`、`:3640-3643`）だけ**。したがって通常は等しい。等しくない記録は「commit が master_id を再生成した」異常で、`h2_field_mismatch:master_id`（HOLD-A。継続せず、窓自体は V2 まで進める）。再生成した値を許す枝は設けない |
+| incarnation | **変化なし**: `incarnation' == succ_incarnation`（H0 の値）。operator の probe の値と一致 | **段 0 の V12**: commit は incarnation を書かない。open が `p.incarnation = get_incarnation()` を記録し（`handover.cc:316`）、seal・commit は変わっていれば `refused:incarnation` にする（`:535`、`:3802`）。記録の `incarnation` は現在の値（`:3848`）。窓の間の後継の入れ替わりは、等しい値の検査・copy_id の uuid と世代・pod UID（診断）・既存の `refused:incarnation` で見る。厳密な増加は要求しない（commit では増えない） |
+| copy_id | **uuid・世代とも `succ_copy_id` と同じ**（変化は拒否。世代の +0 だけ許す） | **段 0 の V12**: commit は `kCopyIdKey` にも `COPY_ID` ファイルにも触れない（試験: 不変）。世代 +1 は使われないので許可表から外した（広げない）。uuid・世代が違えば後継が窓の間に入れ替わった |
 | map_version | `map_version_c ≥ H0 の map_version`。operator が自分の台帳の V2 の map version と一致を確かめる | 窓の V1・V2 の map 書き込みで増える。operator の台帳に無い値は拒否 |
 | leader_epoch / gen | **変化なし**（完全一致） | operator の世代が変われば窓は無効 |
 | partition、E、L、left_* | **変化なし**（完全一致） | 束縛項目 |
@@ -313,6 +329,13 @@ H2（後継の記録）は H0・H1 で束縛した値を**もう一度**載せ�
 | `committed_at_ms` | H0 の intent の時刻（operator の台帳）以上、検査者の現在時刻 + `clock_skew`（既定 60 秒、段 0 で確定）以下 | 未来・窓より前の時刻の記録の流用を拒否 |
 
 後継の role は commit 前の replica から master に変わるが、これは窓の定義どおりで、記録の項目ではなく後継自身の確認（H4）で見る。
+
+**R-D の再検査（改訂 12、段 0 の V12 の後。許可表を「後継 binding は変わらない」に直したので、束縛が弱くなっていないことを確かめた）**:
+
+1. **何が後継の入れ替わりを見分けるか**: `master_id'`（= `left_master_id`）は、旧 master と後継が同じ履歴を共有していることを言うだけで、後継の**入れ替わり**の証拠にはならない（等しいことが正常になった）。入れ替わりは `copy_id'`（uuid・世代）、`incarnation'`、窓の間の `refused:incarnation`、H4 の確認（pod UID は診断）が見る。**`master_id'` を独立した束縛として数えない**。
+2. **全項目が R-D のどちらかに分類されたままか**: 記録 v2 の全項目 = {`hid`、`partition`、`gen`、`leader_epoch`、`E`、`L`、`left_copy_id`、`left_master_id`、`left_incarnation`（束縛の写し）、`master_id'`、`incarnation'`、`copy_id'`（`succ_*` の写し）、`prev_digest`（束縛の digest）、`E'`、`S`、`caught_up`、`completed`、`map_version_c`、`committed_at_ms`、記録の版（commit 時）}。**どれも分類され、`d2` の項目と一致**（§3.1.1 の `d2` の項目 = この集合から `d2` 自身を除いたもの。`partition` は v1 に無かったので v2 で足す: §3.4）。
+3. **v1 に無かった項目を v2 が持つこと**（段 0 の V12: v1 は 14 語）: `left_copy_id`、`copy_id'`、`gen`、`partition`、`prev_digest`、`committed_at_ms`（§3.4）。これらが無い記録は v1 で、D6 で skip。v2 の語数・順序・未知の版は cutter（golden ベクトル）で縛る。
+4. **試験**（§13.2 `…-succ-binding-changes`）: 許可表の 3 行（master_id・incarnation・copy_id）は「**変化なし**」だけが通り、`master_id' ≠ succ_master_id`（再生成）・`incarnation'` の増減・`copy_id'` の世代 ±1 や uuid の変化は 3 者のどれでも拒否。この試験は、**実際の `history_commit` の出力**（段 0 の試験 `test_v12_…` と同じ入力）から作った記録が通ることを**肯定の試験**としても縛る（許可表が全窓を拒否する状態の再発防止）。
 
 ### 3.2 何が何を守るか
 
@@ -342,6 +365,10 @@ DB と ファイルの一致は `copy_identity_consistent` で見え、不一致
 3. R-id3: copy_id を回転させる操作は、**内容を別の系列に変えるすべて**: stage・restore・snapshot swap・reset・（新設）
    staged rebuild の切替・reseed。段 0 で `new_copy_identity` / `bump_copy_generation` の呼び出し元を全部列挙し、
    「DB の内容を別の系列に差し替える経路で回転しないもの」が無いことを単体試験で縛る（確認 V6）。
+   **段 0 の V6（改訂 12）の結果**: 回転する経路は上の列挙のとおり試験で確認済み。**回転しない経路は次の 2 系統だけで、どちらも「同じ系列の続き」または別の止め方を持つ**。D8・R-id5 は「同じ copy_id = 同じ内容系列」と**読んではいけない**:
+   - **WAL / forward の apply**（`apply_wal_batches`・`apply_forwarded_change`・`apply_batch`）: 同じ系列の続き。cursor・epoch・master_id・incarnation で守られる。旧 master は R-FROZEN で apply しない。
+   - **merging full dump**（`handler_reconstruction.cc:482-556`。`copy.partial` を書き、key ごとに `set(behavior_dump)`、最後に `set_master_id`）: copy_id は**そのまま**で内容が変わる。止めるのは **D1 の `copy_partial`**（`promotion_forbidden`）と、dump が `latest` を動かすことによる **D12**。`master_id` が peer のものに変わることは**判別に使わない**（改訂 12 の V12 のとおり、peer = 後継の master_id は通常 `left_master_id` と等しいため）。fenced の間は R-FROZEN で dump を受けない。
+   **ギャップ G1（段 0 の V6）を段 1 で閉じる**: `_emergency_reopen_empty`（`storage_rocksdb.cc:5545-5573`）は DB を消して空で開き直すが identity を作らず、`_swap_in_verified` の emergency 分岐（`:4879-4883`）はメモリ上の copy_id を**消えたコピーの id のまま**にして、次の open が mint する（`:2123`）まで続く。段 1 は `_emergency_reopen_empty` の中で `new_copy_identity` を呼び、`copy_state`（§4.2.1a）を `replica` で同じ batch に書く。段 0 の cutter `test_v6_copy_id_rotation_call_sites_are_the_audited_ones` の「`_emergency_reopen_empty` が mint しない」の表を同時に更新する（新しい経路が増えると失敗して判断を強制する、という仕組みはそのまま）。G1 が閉じるまでの安全は D12（空のコピーは `latest ≠ L`）。
 4. R-id4: install の batch が `kCopyIdKey` の世代を 1 つ進める（`:n` → `:n+1`）。その後は同じ H2 / H3 の証拠で
    二度は通らない（冪等は H5 の予約キーで `already`）。DB と ファイルの更新の間で落ちたときは
    `copy_identity_consistent == false` になり、再合流は HOLD（§8）。
@@ -357,6 +384,7 @@ old_last_lsn L, caught_up, leader_epoch, map_version, completed`）に、末尾�
 | `left_copy_id` | 旧コピーの同一性（§3.3） |
 | `copy_id'` | 後継自身のコピー（H4 の確認で後継の入れ替わりを見る） |
 | `gen`（窓の世代。legacy は 0） | 窓の記録だけを初版の対象にする |
+| `partition`（改訂 12。v1 に無い） | D9 の「記録の partition = 割り当ての partition = コピーの binding」と `d2` の項目（§3.1.1）に必要。段 0 の V12: 現在の v1（14 語）は `partition`・`copy_id`・`gen`・時刻を持たない |
 | `prev_digest` | H0・H1 の digest（§3.1） |
 | `committed_at_ms` | 再合流の有効期間の上限（wall clock）。期限切れは `expired` |
 
@@ -418,8 +446,11 @@ marker とは別の媒体に同じ hid・copy_id を持たせる。P0 が済ま�
 
 ```
 F0  印が無い窓は何もしない（今の fence のまま。marker も write suppression も無い）
-F1  書き込み gate を閉じる（メモリ）: ユーザーの書き込みの受付を止める。**内部の書き込み**（incarnation、clean-stop の記録、
-    耐久カウンタ、reaper の chunk など予約キーを含むもの）も保留する。gate の後に DB へ書くものは無い
+F1  書き込み gate を閉じる（メモリ）: **storage 層の 1 つのフラグ**（§4.2 の④。`_db` への全ての書き込みが通る 1 か所で見る）を閉じ、
+    **gate の内側にいる書き込みの drain（カウンタが 0）まで待つ**。ユーザーの書き込みだけでなく、**内部の書き込み**（incarnation、
+    clean-stop の記録 `__flare_count_record`、耐久カウンタ、reaper の chunk、lazy expiry の Delete、flush_all、dump、orphan_purge、
+    世代・identity の Put など予約キーを含むもの）も gate が止める。**whole-lock の排他では足りない**（段 0 の V1: 世代・identity 系は
+    whole-lock を取らない）ので、F3 で L を読む前に drain する。gate の後に DB へ書くものは無い
 F2  in_flight == 0 まで待つ（既存の fenceStable）
 F3  L = latest_sequence_number を二読一致で読む（F1 の後なので、以後 latest は動かない）
 F4  `LEFT_FENCE` marker を durable にする（下記）:
@@ -559,6 +590,10 @@ digest = H("flare/copy_state/v1" ‖ 上の全項目)   （§3.1.1 の符号化�
   digest 不一致・copy_id が `COPY_ID` ファイルと不一致 → `broken`。
 - **記録を DB のレプリケーションに載せない**（予約キーとして stream・snapshot の対象外。snapshot / reseed / DB swap は新しい copy_id と `replica` の記録を**新しいコピー側の batch**で作る。
   master の `serving` が slave に複製されて「ふつうの master」に見える事故を防ぐ。V13 で全経路を確認）。
+- **snapshot swap・staged switch は source / staging の予約キーをそのまま移す（改訂 12、段 0 の V13。上の「複製されない」は stream だけの話）**: stream では replica の `wal_decoder` が予約キーを内容ごと捨てる（`:7139-7152`）が、`_swap_in_verified`（restore batch `:4979-5016`）は `last_lsn`・`source_epoch`・`reason`・`incarnation`・`restore_done`・`rebuilt_from`・`partition_binding`・`restored_unverified` だけを書き直し・消し、`switch_to_staging`（batch `:1189-1191`）は `restored_unverified`・`partition_binding` だけを消す。**他の予約キーは source のものが live になる**。したがって新しい予約キーは**明示的に**扱う:
+  - **swap の restore batch と switch の batch に、`copy_state` の書き直し（新しい copy_id・`replica`・`E`・seq 束縛を、新しいコピーの batch として）と、`left_pending`・`left_rejoin`（および `copy_state` に統合しなかった将来の `left_*` キー）の delete を足す**。同じ synced batch。これが無いと replica が別のコピーの状態記録（`serving` や `left_*`）を持ち込み、§4.2.1a の分類（「`serving` が slave に複製されて「ふつうの master」に見える事故」）が起きる。
+  - **copy_id を変える全経路は、`kCopyIdKey` を書く batch に `copy_state` の copy_id の書き直しを同居させる**（`new_copy_identity`、`bump_copy_generation`（`truncate` の世代 +1）、`_swap_in_verified`、`hard_reset`、`quarantine_reset`、G1 を閉じた `_emergency_reopen_empty`）。`COPY_ID` ファイルとの間の落ち方は R-id4 のまま。これが無いと `copy_state` の copy_id と `COPY_ID` が不一致になり `broken`（§4.2.1a の表）になる。
+  - **予約キーの棚卸しを cutter で縛る**: `is_reserved_key`（`:112-121`）の全キーについて、swap の restore batch と switch の batch が「delete / 書き直し」か「持ち越してよい（理由つきの許可リスト）」のどちらかに分類していること。**新しい予約キーが増えて分類されないと失敗する**。既存の継続関連キー（`continuation`・`pending_history`・`continued`・`handover_done`・`standby_continuation`・`bulk_chain`・`count_record`）は今 swap で消えずに移っている（段 0 の V13）。**この棚卸しは段 1 で一緒に行い、持ち越すのか消すのかを各キーについて決める**（本書は新しいキーの規則だけを決め、既存キーの扱いは変えない）。
 - **破損の検出**: open は RocksDB の `paranoid_checks = true`、記録の読み取りは `verify_checksums = true`。Corruption は G4（`broken`）。
 
 **新しい分類（`unknown` の定義を置き換える）**:
@@ -620,6 +655,7 @@ install（D18）の前提は HOLD-A `left_evidence_unknown`（旧コピー無変
 | Master の role | boot shift（proxy → master）は `_shift_node_role` を通る。ここで flared が自分で見るのは **`promotion_forbidden`（コピーの健全性: discard 済み・switch 未解決・rebuild 中・partial・quarantine・copy identity 不一致）と partition binding だけ**。通れば `history_on_promotion` / `advance_source_epoch("promotion")` で**新しい source epoch を発行**し、state が active なら再構築を飛ばして master になる | `cluster.cc:2958-2979`、`3045-3060`、`3082` |
 | 書き込みの関所 | `pre_proxy_write` / `pre_proxy_read` は、map の partition の master が自分で、`_promotion_refused` でなければ通す。**他のコピー・epoch・term・map の鮮度との照合は無い** | `cluster.cc:2128`、`2286-2300` |
 | slave 側の epoch 検査 | `epoch_mismatch` は slave が**master の WAL を引くときの**検査で、master が自分に role を適用するときの検査ではない | `op_repl_sync_wal.cc:266`、`handler_reconstruction.cc:1211` |
+| **state だけが変わる map（改訂 12、段 0 の V10 M5・V16）** | master/down → master/active（V1'）は role が変わらないので `_shift_node_role` を通らず、`_shift_node_state` は何もしない。flared 側の検査は **tag 付きのときの `history_map_gate` だけ**（tag なしは無検査）。P6 の ③ は `_reconstruct_node` の入口でこれを止める（§4.2.3） | `cluster.cc:1697-1701`、`:2965-2975` |
 | 権限の源 | **index 側だけ**。flarei は down した node の role を proxy にし、master を preserve した node が戻っても別の master がいれば proxy にする（`cluster.cc:886-`、`1038`）。operator は割り当て前に `lastMasterHistory` で旧コピーを分類する（`PromotionEvidence.lean` ほか）。flared 側に独立の鮮度の検査は**無い** | 同左 |
 
 **結論（今の事実）**: 未計画 failover の後に再起動した旧 master は、(a) **index が不通なら今も書き込めない**（起動しない・listen しない）、
@@ -741,8 +777,28 @@ G2（があれば）と一致する。**証拠があるのに満たされない*
 |---|---|---|
 | ① open（起動時、storage を開く前後） | 証拠 G1〜G4 を全部読み、`left_guard` の状態を**メモリと stats に確定**する。読めない媒体は G4。この前に serve を始めない | 状態が `broken` なら、以降の ②③④ が拒否。stats `left_guard=broken:<why>`、alert |
 | ② role の適用（operator の割り当て・`set_role` / partition の割り当てを受ける経路） | Master（および master になる遷移）への変更を、`broken` / `unknown` なら**適用しない**。Slave / Proxy / Prepare も **メモリ上の view としてだけ**受け、永続化しない・replication client / 受信 / apply を起動しない（§4.2.0 の R-FROZEN） | 命令に `left_guard_refused` を返し、role は現状（Proxy）のまま。`master`／`promote` の要求は常に拒否。Slave の割り当ては「受けた」と返すが、何も起動しない（再合流は install の前提 D9 が `broken` / `unknown` を HOLD にする） |
-| ③ map の適用（node map の更新で「自分が master」と読める場合） | `broken` なら自分を master として扱わない（ルーティングも master の処理も立てない） | map の更新自体は受けるが、自分の role は変えず、`left_guard_refused_master_map` を数え alert。operator が map を誤って自分を master にしても、flared は master にならない |
-| ④ 書き込みの関所（user の set / delete / expire 等、storage へ書く唯一の入口。レプリケーションの適用は別経路） | `broken` なら user key の書き込みを**storage に渡さない**。`left_guard` が満たされていても、`fenced` の間は（§4.3）拒否のまま | クライアントに `left_guard_refused`（既存の write 拒否と同じ形のエラー）。内部の書き込みも `broken` では保留（`latest` を動かさない） |
+| ③ map の適用（node map の更新で「自分が master / active」と読める場合。**置き場所は `cluster::_reconstruct_node` の入口と `op_node_sync`。tag（`_fence_gen != 0`）の有無に依らない**。改訂 12） | `broken` / `unknown` / `fence_started` / `fenced` / `hold:*` なら自分を master として扱わない（ルーティングも master の処理も立てない）。判定は `history_map_gate` の `is_master_in_map = role_master && active` と同じ述語を**tag なしの map にも**適用する | map の更新自体は受けるが、自分の entry は変えず（メモリ上の view のまま）、`left_guard_refused_master_map` を数え alert。`op_node_sync` は `left_fenced_refused` を返す。**V1'（master/down → master/active）は role が変わらず `_shift_node_role` を通らない**ので、④ でなく ③ がここで止める。起動時の登録応答（version 0 の map は無条件に受理される M2）も `_reconstruct_node` を通るのでここで止まる。operator が map を誤って自分を master にしても、flared は master にならない |
+| ④ 書き込みの関所（**storage 層の 1 つのフラグ**。`pre_proxy_write` には置かない。改訂 12） | `broken` / `unknown` / `undecided` / `fence_started` / `fenced` / `hold:*` なら、`_db` への**あらゆる書き込み**（user key・予約キー・世代・identity・CF の作成と drop・DB の削除を伴う入れ替え）を storage に渡さない。`left_guard` が満たされていても、`fenced` の間は（§4.3）拒否のまま。**local read も拒否**（INV-LG④の読み側: 下の「必須」） | user の set / delete は `left_guard_refused`（既存の write 拒否と同じ形のエラー）。内部の書き込みは保留・失敗（`latest` を動かさない）。許す書き込みは **gate の許可トークンを持つもの**（install の H5 の batch、`left_pending_cancel` の batch、承認の消費の 1 回の書き込みだけ。R-FROZEN の例外と同じ） |
+
+**④ を storage 層に置く理由と、列挙する経路（改訂 12、段 0 の V10・V4）**: 段 0 は master の役割を受ける経路と user key を書く経路を全部列挙した（`docs/old-master-continuation-stage0.md` の表 V10-1・V10-2）。`pre_proxy_write` を通るのは W1〜W3（set 系・delete・incr/decr）だけで、**次の経路は通らない**ので `pre_proxy_write` の検査では保護できない。`flush_all` は今 replica のときだけ拒否で、master/down・proxy は通る。
+
+| 経路 | 入口 | 今の拒否 | ④ での扱い |
+|---|---|---|---|
+| W4 flush_all（`truncate`） | `op_flush_all.cc:114-147` | replica だけ | gate が止める（`truncate` を含める） |
+| W5 dump（key を書く側）・reconstruction の merging dump | `op_dump.cc:393` | なし | gate |
+| W6 orphan_purge | `op_orphan_purge.cc:122` | partition 無しだけ | gate |
+| W7 reaper | `handler_reaper.cc:109` → `reap_expired` | active な master だけ（chunk ごと） | gate（chunk の途中の競合も drain で閉じる） |
+| W8 get の lazy expiry | `storage_rocksdb.cc:2481-2497`（`get` → `remove`） | `_lazy_expiry_delete`（降格で下りない） | gate が Delete を止め、**local read の拒否（下）が読みを止める** |
+| W9 WAL / forward の apply | `apply_wal_batches`・`apply_forwarded_change`・`apply_batch` | cursor・epoch | gate（R-FROZEN） |
+| W10 snapshot の受け取り・staged switch・`hard_reset` / `quarantine_reset` / `discard_copy` | 各 op | `reserve_restore` 等 | gate（swap の restore batch の書き直しは §4.2.1a） |
+| W11 restore / backup / `copy_discard` / `wal_pin` / `history` | 各 op | op ごと | gate（許可トークンを持つ install・cancel・承認の消費だけ通す） |
+| 世代・identity・open / close（`advance_source_epoch`・`set_master_id`・`_write_count_record` 等） | whole-lock を取らない | なし | gate（**ロックでは作れない**。flag と drain） |
+
+**ゲートの形（段 1。flared の挙動として規則を固定し、実装の細部は段 1）**: `_db->Put/Delete/Write/CreateColumnFamily/DropColumnFamily` を**直接呼ばず**、1 か所の内部関数を通す。その関数が (a) gate が閉じていれば許可トークンの有無を見て拒否、(b) 通すものは `inflight` カウンタを持って実行する。F1 は閉じてから `inflight == 0` を待つ。RocksDB の `StackableDB` ラッパは段 1 で比較する案（未検証）。**直接呼びが残っていないこと**は、`left_copy_tail` / V6 の監査と同じ cutter（`storage_rocksdb*.cc` の `_db->` 書き込み呼び出しの grep と許可リストの照合。**新しい書き込み経路が増えると失敗して判断を強制する**）で縛る。clean 停止の `_write_count_record`（`__flare_count_record` の Put、count が不明なら Delete。段 0 の V1: これが clean 停止が書く唯一の予約キーで `latest` を L+1 にする）も同じ関所で止まる。
+
+**必須: INV-LG④ の読み側（local read の拒否。段 0 の V4）**: 旧 master が master/down に降格しても `_lazy_expiry_delete` は真のまま（role が master のまま）で、**期限切れの key を読むと `get` が user key の Delete を書く**（試験: `latest` が +1、tail は `tail_has_user_ops`）。書き込みの関所だけでは `get` の中の `remove` の**呼び出し元の読み**は返ってしまうので、(i) gate が Delete を止めるだけでなく、(ii) `fence_started` / `fenced` / `broken` / `unknown` の間の local read は拒否し、Proxy として現 master へ転送する（§4.2.0 の表のとおり。旧 master は後継より遅れており古い値も返さない）。(i)(ii) のどちらも要る（(i) は多重防御、(ii) は古い値の拒否）。
+
+**map の関所の置き場所（段 0 の V10 の表 V10-1。M1〜M5）**: `node sync` → `reconstruct_node`（M1。tag があるときだけ `handover_map_gate`）、起動時の登録応答（M2。ゲートを通らない）、boot shift（M3）、`_shift_node_role`（M4。role / partition が変わるときだけ。`promotion_forbidden` と partition binding のみ）、**state だけが変わる map（M5 = V1'。`_shift_node_state` は何もしない）**。role の関所（②）は M4 だけを止め、**M1（tag なし）・M2・M5 は ③ を `_reconstruct_node` の入口に置くことで止める**。operator の通常の map 更新（failover・scale・reconcile）も旧 master を Master に戻しうるが、これは V1' ではなく R-NR4 / `PromotionEvidence` の範囲で、**R-NR2（flared 側の ③）が最後の砦**。
 
 加えて、**install（D18）の前提**にもする: `broken` / `unknown` は D9 `no_left_fence`（marker 無し・読めない）／`left_guard_broken`（G2 との不一致）で HOLD。
 旧 master を「たぶん fence されていた」と推定して続けることはしない。
@@ -765,6 +821,7 @@ G2（があれば）と一致する。**証拠があるのに満たされない*
 
 **V10 の位置づけ**: 段 0 の V10 は、②③④ 以外に master の役割を受ける・user key を書く経路（例: 管理用の直接書き込み、特殊な restore 経路）が
 **無いことの網羅の確認**に格下げする。見つかった経路には `left_guard_check()` を足す（設計の規則は変えない）。
+**段 0 の V10 の結果（改訂 12）**: 列挙の結果、④ を `pre_proxy_write` に置く実装は**誤り**（W4〜W11 が通らない）で、置き場所を storage 層に、③ を `_reconstruct_node` / `op_node_sync` に直した（上の ③④ と表）。保護は V10 の結果に依存しない、という規則は変わらず、**置き場所の誤りを試験で検出する**: E2E `…-left-guard-all-gates` は W1〜W11 と M1〜M5 を seam で直接要求する。
 
 **DB への書き込み**: `broken`（特に marker の無い再起動）では内部の書き込みを保留するが、保留できずに `latest > L` になっても
 継続を損なうだけ（D12 → HOLD）で、データは壊れない。
@@ -772,7 +829,9 @@ G2（があれば）と一致する。**証拠があるのに満たされない*
 ### 4.3 起動後の確認と write suppression
 
 - marker がある間（`fenced`）、flared は open 時と停止時の**予約キーを含む DB への書き込み**（incarnation の更新、clean-stop の
-  記録、耐久カウンタ等）を保留し、必要な記録は marker 側に持つ。保留できない書き込みが段 0 の V1 で見つかった場合は、
+  記録、耐久カウンタ等）を保留し、必要な記録は marker 側に持つ。**具体的には**（段 0 の V1）: 既存コピーの起動は DB に何も書かない（書くのは「その状態が無いとき」だけ）。
+  clean 停止が書くのは `_write_count_record` の **`__flare_count_record` の Put 1 個（count が不明なら Delete）だけで、`latest` が L+1 になる**。これも §4.2 ④ の関所で止める
+  （`_count_record_on_close` を偽にする経路と同じ効果。保留できない書き込みは見つからなかった）。保留は**ロックでは作れない**ので 1 つのフラグで見る（§4.1 F1）。保留できない書き込みが段 0 の V1 で見つかった場合は、
   **その書き込みを F1〜F3 の前（L を決める前）に済ませる**ように fence の順序を直す。**比較の方を緩めない**（§4.A）。
 - 再合流の最初の検査は `latest_sequence_number == L`（等号）と copy_id 一致（`copy_identity_consistent`）。等号を満たせば、
   接尾が空であることが同時に分かるので走査は要らない（走査は診断用に残す）。
@@ -819,7 +878,7 @@ G2（があれば）と一致する。**証拠があるのに満たされない*
 | D4 | master の epoch の reason が `continued` でない | skip | not_continued |
 | D5 | probe の記録が無い・読めない・`from_epoch` が自分の epoch でない・`to_epoch` / master_id / incarnation / copy_id' が現 master と違う（**stale: 後の切替・再構築・再切替**） | HOLD（自分の `LEFT_FENCE` / grant が有って epoch が進んでいる＝再切替）／skip（記録も grant も無い） | re_switched / stale / no_record |
 | D6 | 記録が v1（`left_copy_id`・窓の印なし） | skip | record_v1 |
-| D7 | 記録が `completed` でない、`caught_up` でない、L または S が 0、`to == from`、`prev_digest` が窓の H0・H1 と合わない | HOLD | not_completed / not_caught_up / bad_record / chain_broken |
+| D7 | 記録が `completed` でない、`caught_up` でない、L または S が 0、`to == from`、`prev_digest` が窓の H0・H1 と合わない、**束縛項目・`succ_*` の写しが d01 の生の値と違う（§3.1.2。`master_id' ≠ succ_master_id`＝commit が master_id を再生成した、`incarnation'`・`copy_id'` の変化を含む）** | HOLD | not_completed / not_caught_up / bad_record / chain_broken / h2_field_mismatch:<項目> |
 | D8 | **`left_copy_id` ≠ 自分の copy_id（世代込み）**、`left_master_id` ≠ 自分の master_id、`left_incarnation` ≠ 自分の incarnation | HOLD | identity_mismatch（**同じ sequence の別コピーはここで止まる**） |
 | D9 | 記録の hid・partition ≠ 割り当ての partition ≠ コピーの partition binding、**`LEFT_FENCE` が無い・読めない・crc 不一致、または G2 との不一致＝`left_guard_broken`**（§4.2。INV-LG: 書き込みと promotion も flared が拒否）、`LEFT_FENCE` の hid・E・L・copy_id・`d01` が記録と違う、marker が `hold:*`（sticky） | HOLD | other_partition / other_window / no_left_fence / left_guard_broken / sticky_hold |
 | D10 | grant が無い・期限切れ・`consumed`・`revoked`、または grant の hid・`leaderEpoch`・`map_version`・`d2` / `dg` が記録・現在の operator の世代と違う（operator / API の不通はここに現れる） | `left_grant_wait_ms` まで wait → 超えたら **HOLD（sticky。以後に届いた grant は無視、§8.2）** | no_grant / grant_expired / grant_mismatch |
@@ -836,7 +895,8 @@ G2（があれば）と一致する。**証拠があるのに満たされない*
 retained にして新しいコピーを作る）へ流すと、原因の調査が消える。skip は「この機能の対象でない」だけで、今と同じ。
 
 予約キーの集合は `is_reserved_key` と同じ（§4 の write suppression が効いていれば、接尾に予約キーも出ない）。
-`left_rejoin_max_ms` は記録から再合流までの上限で、pin の `wal_pin_max_ms`（§7）以内にする。
+`left_rejoin_max_ms` は記録から再合流までの上限で、旧 master の owner の hard cap `left_pin_hard_cap_ms`（§7.2、改訂 12）以内にする（定数表の検証で `left_rejoin_max_ms ≤ left_pin_hard_cap_ms` を縛る。replica の pin の `wal_pin_max_ms` = 120 秒とは別の定数）。
+D8 は「`left_master_id` = 旧コピー**自身**の master_id」の検査で、後継の `master_id'` とは無関係（改訂 12: `master_id'` は通常 `left_master_id` と等しい）。D8 の `copy_id` の検査は「同じ copy_id = 同じ内容系列」を意味しない（§3.3 の非回転の 2 系統は D1・D12 が止める）。
 
 ---
 
@@ -977,13 +1037,22 @@ probe の `NEXT base == S+1`（D15）は確認の時点のスナップショッ�
 
 | 拡張 | 内容 |
 |---|---|
-| owner の集合 | marker を `owners: [{owner, seq, lease_expires_ms}]` に拡張。`owner` は replica の `follower:<id>` と旧 master の **`left:<copy_id>`**。保持する下限は全 owner の最小 `seq`。全 owner が release か期限切れで初めて解放 |
-| 取る時点 | 旧 master の owner は **seal / commit の中**（replica の pin と同じ batch の直後）で `left:<copy_id>` を seq = S で取る。これで旧 master が起動する前から S+1 は保持される。`left_copy_id` は seal の引数で既に渡るので、追加の往復は無い |
-| lease | 初期の期限は `committed_at_ms + left_rejoin_max_ms`（上限 `wal_pin_max_ms` 以内）。確認（H4）が lease を `now + pin_lease`（既定 30 分）に延ばして**期限と owner を返す** |
-| 進捗の追従 | install の後、旧 master の `repl_sync_wal` の cursor を source が見て、その owner の `seq` を cursor に進める（pin は追いつく分だけ縮む）。進捗が止まれば lease は延びない |
-| release | owner の cursor が後継の latest の `pin_release_lag`（既定: 1 batch 群）以内になった時点、または旧 master が `caught_up` を報告した時点で release。`op_wal_pin release <hid> <owner>` |
-| 失効 | lease の期限・floor・marker の不整合で owner が消えたら、source は `pin_lost` を stats に出す。旧 master は次の fetch が `lsn_purged` になり HOLD（§8）。**黙って再利用はしない** |
-| 別 owner の影響 | owner の追加は、replica の pin の意味（S を越えたら解放）を変えない。単体で縛る（既存の `wal_pin` 単体が全部通る） |
+| owner の集合 | marker を `v2` に拡張し、owner ごとに `{kind, id, seq, lease_deadline_ms, cap_ms}` を持つ。`owner` は replica の `follower:<id>`（今の `v1` の pin と同じ意味）と旧 master の **`left:<copy_id>`**。**marker は旧 master の owner があるときだけ `v2` で書く**（replica だけの pin・印の無い窓は今の `v1` のまま、バイトも同じ）。**旧形式は 1 owner として読む**。全 owner が release か期限切れで初めて解放。**注意（段 0 の V7）**: 今の `seq` は保持の下限として**使われていない**（pin 中は archive の全ファイルが残る）。保持量は `w × T_pin` に加えて pin 時点で archive にあるもの。`seq` を保持の下限に使う最適化はしない（本設計の必須の依存を増やさない） |
+| 取る時点 | 旧 master の owner は **successor の `history_commit` の中**で、**commit の batch の前**に取る（段 0 の V7: 今の `wal_pin_set` は commit の batch の前で、commit が失敗したら release する `:3746-3787`、`:3909`。設計の「seal の中」ではなく**この位置**に揃える）。`left:<copy_id>` は successor の owner と**同じ marker の書き込み 1 回**で取る（commit の batch の後に別 owner を足すと、その間に落ちたとき保護が無い）。これで旧 master が起動する前から S+1 は保持される。`left_copy_id` は seal の引数で既に渡るので、追加の往復は無い。commit 失敗時は両 owner を一緒に release |
+| lease と hard cap（改訂 12） | **owner ごとに 2 つ**: (1) `lease_deadline_ms`（短い。更新で延びる）、(2) **`cap_ms`（絶対時刻。owner を取った時刻 + `left_pin_hard_cap_ms`。marker に書き、更新で延びない）**。初期の lease は `now + left_pin_lease_ms`、**更新**は「`min(now + left_pin_lease_ms, cap_ms)`」にだけ延ばせる（cap の後は延びない）。**更新できるのは** (a) 確認（H4）= grant（`grant_id`・`d2`・`copy_id` のエコー）に束縛された `repl_left_confirm`、(b) install の後の追いつきの間の `left_pin_renew <hid> <grant_id> <d2> <copy_id>`（旧 master の flared が lease の 1/3 ごとに送る）。**更新で縮められることはない**（lease は短くしない）。`left_pin_lease_ms`・`left_pin_hard_cap_ms` は §13.3 の**レビュー済みの定数**（候補: lease 30 分、hard cap = `left_rejoin_max_ms` の 6 h。V8・V11 の実測で確定。**実行時の knob も ini の経路も作らない**）。replica の pin の `wal_pin_max_ms`（120 秒）は**変えない** |
+| 進捗の追従（**取り下げ**） | 改訂 11 までの「旧 master の cursor を source が見て owner の `seq` を進める」は**採らない**（段 0 の V14: peer protocol に認証が無く、`repl_sync_wal` に要求側の identity が wire に無いので owner を特定できず、偽の申告で pin を縮められる）。申告された cursor で pin を縮めも release もしない。**更新（延長）は偽の申告で受けても cap で止まる**（可用性の費用が disk の保持だけで、安全には効かない） |
+| release | **operator の `wal_pin release <hid> <owner>`**（今と同じ。operator が stats の `caught_up`・全継続 replica が S を越えたことを見て出す）、または期限（lease か cap の早い方）、または free space の floor。flared は follower の進捗を見て release しない（今と同じ） |
+| 失効 | lease の期限・**hard cap**・floor・marker の不整合で owner が消えたら、source は `pin_lost` を stats に出す。旧 master は次の fetch が `lsn_purged` になり HOLD（§8）。**黙って再利用はしない**。floor では**旧 master の owner を先に外す**（replica の pin を守る） |
+| 別 owner の影響 | owner の追加は、replica の pin の意味（S を越えたら解放）を変えない。単体で縛る（既存の `wal_pin` 単体 `test_wal_pin_*` 9 件ほかが**変更なしで**全部通る。旧形式の marker の読み・書きを含む） |
+
+**`wal_pin::decide()` の扱い（改訂 12、段 0 の V7）**: 今の `decide` は deadline が `now + wal_pin_max_ms × 2` より先のとき**信じない**（遠い未来の deadline で WAL を永久に保持する事故を避ける）。この規則は**owner の種類ごとに自分の上限で**適用する:
+
+| owner | `decide` が信じる範囲 | 信じないとき |
+|---|---|---|
+| replica（`follower:*`、`v1`） | **今のまま**: `deadline ≤ now + 2 × wal_pin_max_ms`（= 240 秒） | 今と同じ（期限切れ扱い。`v1` の挙動を一切変えない） |
+| 旧 master（`left:*`、`v2`） | `lease_deadline_ms ≤ now + 2 × left_pin_lease_ms` かつ `cap_ms − created_ms ≤ left_pin_hard_cap_ms`（marker が定数より長い cap を**主張できない**）。有効期限は `min(lease_deadline_ms, cap_ms)` | **その owner だけ**を無効（期限切れ）として扱う（他の owner と marker 全体には影響しない）。marker 全体の parse 失敗は今と同じ `invalid`（全 WAL を保持して開く = fail closed。承認つきの `release_invalid`） |
+
+`decide` は owner ごとの純関数に分け（入力: owner・`now`・定数）、cutter で縛る: replica の既存の全ケースが同じ結果、`left:*` の lease 超過・cap 超過・cap の主張が定数より長い・wall-clock の跳び（`now` が戻る・進む）。**時計の跳びは pin を早く外す方向にも長く保つ方向にも働きうるが、どちらも安全には効かない**（pin が外れれば `lsn_purged` → HOLD、長く保てば disk の費用が cap まで。cap は絶対時刻で、`now` が戻っても `cap_ms − created_ms` の検査が長い主張を拒否する）。**旧 flared が `v2` を読むと `invalid`（全 WAL を保持）**: ロールバック時は承認つきの `release_invalid` が要る（安全側。手順に書く）。
 
 ### 7.3 確認の順序（TOCTOU を閉じる）
 
@@ -996,10 +1065,10 @@ probe の `NEXT base == S+1`（D15）は確認の時点のスナップショッ�
 
 §12 で数値を扱う。規則:
 
-1. 進捗が正（cursor が前進し、推定の完了時刻が pin の上限以内）なら lease を延ばし続ける（`wal_pin_max_ms` の総上限まで）。
+1. 進捗が正（cursor が前進し、推定の完了時刻が pin の上限以内）なら lease を延ばし続ける（§7.2 の更新。**`left_pin_hard_cap_ms` の総上限まで**。replica の `wal_pin_max_ms` ではない）。
 2. 推定が上限を超える、または進捗が無いときは、**install の前なら** confirm を拒否して HOLD（`catchup_infeasible`）。
    install の後なら、追いつけない見込みを alert にして、上限まで続ける。
-3. HOLD になった旧 master の owner は lease の期限まで保たれ、その後に解かれる（HOLD の間 WAL を永久に pin しない。保持量の上限は `wal_pin_max_ms` × w）。上限・floor で pin が失われたら `lsn_purged` → HOLD。旧コピー（E' の途中の位置）は残るが、書き込み可能にはならない。
+3. HOLD になった旧 master の owner は lease の期限まで保たれ、その後に解かれる（HOLD の間 WAL を永久に pin しない。保持量の上限は `left_pin_hard_cap_ms` × w + pin 時点の archive）。上限・floor で pin が失われたら `lsn_purged` → HOLD。旧コピー（E' の途中の位置）は残るが、書き込み可能にはならない。
    後に残る選択肢は今の staged rebuild（§11）か、operator の判断（§8）。
 
 ---
@@ -1168,9 +1237,9 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 ### 12.3 設計への含意
 
 1. **pin の上限と容量**: 保持は WAL の archive に載る（pin 中は上限なし）。必要容量 ≈ w × T_pin。10 倍負荷では
-   数十〜百 GB 級になりうるので、(a) `wal_pin_max_ms` を T_pin の見積りに合わせる（既定のままで足りるかは段 0 で確認）、
+   数十〜百 GB 級になりうるので、(a) **旧 master の owner の `left_pin_hard_cap_ms` と `left_pin_lease_ms`（§7.2。改訂 12）を T_pin の見積りに合わせる**（V8 の実測で確定する §13.3 の定数。**`wal_pin_max_ms` は 120 秒の定数で replica の pin 用のままで、上げない**。上げると全ての pin が長くなり、`decide` の 2 倍の信頼上限も動く）、
    (b) 既存の free space floor（CRITICAL で pin を解放）を**旧 master の owner だけ先に外す**優先度にする
-   （replica の pin を守る）、(c) 開始前の admission: 後継の空き容量が `w × T_pin_est` に足りない、または `w × wal_pin_max_ms` が記録された `max_pin_bytes` を超える、
+   （replica の pin を守る）、(c) 開始前の admission: 後継の空き容量が `w × T_pin_est` に足りない、または `w × left_pin_hard_cap_ms` が記録された `max_pin_bytes` を超える、
    または測定した A が `A_min` 未満なら confirm を拒否して HOLD（`catchup_infeasible`）。これらの数値は §13.3 の上限で、
    **承認済みの定数を含むリリースまで operator は継続の印も grant も出さない**（§13.3）。300 GB・10 倍負荷の保持量は §12.2 の表（仮値）を段 0 の実測で置き換えてから決める。
 2. **pin の間の負荷**: 旧 master が追いつくまで、後継は pin した WAL の読み出しを提供する（追加の read 負荷）。他の replica の
@@ -1194,6 +1263,10 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 **段 0: 前提の確認と実測（挙動は変えない）**
 
 結果（コードで確認できた V1・V3〜V7・V10・V12〜V14・V16・V17 と、実測が要る V8・V9・V11・V18 の計画）: `docs/old-master-continuation-stage0.md`。**V12（許可表の `incarnation'` / `master_id'`）と V7（`wal_pin_max_ms` が 120 秒の定数）は設計の改訂が要る。**
+
+**改訂 12 での反映（段 0 のコード検証の完了）**: V12 → §3.1.2・§3.4・§5 D7。V7 → §7.2・§12.3・§13.3。V10・V17 → §4.1 F1・§4.2.3 の ③④・§4.2.1b.1。V13 → §4.2.1a。V6 → §3.3（G1 は段 1）。V1・V4 → §4.1 F1・§4.3・§4.2.3 の「必須: 読み側」。V3・V5・V14・V16 は設計の変更なし。
+
+**実測が要る V8・V9・V11・V18 は未了で、測定計画は `docs/old-master-continuation-stage0.md` の「実測が必要なもの（計画）」に置いた（本書では繰り返さず参照する）**: V8（mon-prod の WAL 量 r・適用速度 A・T_down。本番で read-only に coder が測る。§12 の表と §13.3 の `max_pin_bytes`・`A_min`・**`left_pin_lease_ms`・`left_pin_hard_cap_ms`** の根拠）、V9（fence の F1〜F5・marker の fsync の遅延。kind と本番相当の PVC。窓の予算に収まるか）、V11（`install_margin`・`confirm_ttl`・`left_grant_wait_ms`。V9 のツールを I/O 遅延の下で回す）、V18（fence 後の abort の可用性の費用 R-NR6。基準値は今の rollback、P6 の guard 込みは段 4 の E2E）。**結果は reviewer のレビューとユーザーの承認の対象で、承認前は §13.3 の定数表が「未承認」のまま = 有効化されない**。段 1 の実装はこれらの実測を待たずに進めてよい（定数は placeholder の `reviewed = false`）。
 
 - V1: 旧 master の起動・clean 停止が書くキーの全列挙（予約キー含む）。§4 の write suppression が可能か、保留できない書き込みの一覧。
 - V2: V1（fence）の後の旧 master に入る書き込み（reaper の chunk 等）の頻度。
@@ -1219,6 +1292,7 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 
 - 記録 v2（§3.4）、seal の引数に `left_copy_id` と H1 の digest、commit の中での `left:<copy_id>` owner。
 - `LEFT_FENCE` marker（fence 応答の前に durable、§4.1）、P0 の予約キー `__flare_repl_left_pending`、**`left_guard`（INV-LG、§4.2: open・role の適用・map の適用・書き込みの関所の 4 か所の `left_guard_check()`）**、その間の DB 書き込みの保留（§4.3）、gate、`left_pending_cancel`（fence 前の取消だけ）、**fence 後の Master 拒否（R-NR2）**。正準符号化と golden ベクトル（§3.1.1）。pin の marker の owners 拡張（互換: 旧形式の marker は 1 owner として読む）。
+- **段 1 で閉じる段 0 の指摘（改訂 12）**: (1) **G1**（`_emergency_reopen_empty` が identity を作らない、§3.3）。(2) **書き込みの関所を storage 層の 1 つのフラグ + drain で作り**（§4.2.3 の ④）、`_db` への直接の書き込み呼び出しが残らないことを cutter で縛る。(3) map の関所を `_reconstruct_node` の入口と `op_node_sync` に置く（tag なし・V1' 型を含む、③）。(4) local read の拒否（lazy expiry）。(5) swap の restore batch・switch の batch の `copy_state` 書き直しと `left_*` の delete、copy_id を変える全経路の `copy_state` 同居、予約キーの棚卸し cutter（§4.2.1a）。(6) pin の owner 拡張（`v2` marker、owner ごとの lease・hard cap、`decide` の owner ごとの分割、§7.2）。(7) 記録 v2 の `partition` ほか（§3.4）と許可表（§3.1.2。**実際の `history_commit` の出力から作った記録が通ることを肯定の試験で縛る**）。
 - cutter: v1・v2 の往復、旧 standby の動作が不変、owner 拡張の既存単体の全通過、`LEFT_FENCE` の書き込み保留、`left_guard` の全組合せ（証拠 G1〜G4 × marker の状態 × 4 か所の検査、§13.2 の `…-left-guard-*`）、R-D（§3.1.2）の項目ごとの不一致。
 
 **段 2: flared — 再合流（フラグなし。印と grant が無ければ今の経路）**
@@ -1257,7 +1331,7 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-l-minus-1` / `…-l-plus-1` | 旧 master の WAL の末尾を 1 つ削る（latest = L−1）／ユーザーキーを 1 つ足す（latest = L+1）／**予約キーを 1 つ足す** | D12: HOLD（L+1 のユーザーキーは CRITICAL）。**予約キー 1 つでも HOLD（例外なし）** |
 | `…-strict-seq-internal-writes` | F1 の gate の後に、内部の書き込み（incarnation、clean-stop、耐久カウンタ、reaper の chunk）を起こす seam／clean 停止・kill -9・電源断相当の後の再起動 | gate の後の書き込みは保留され `latest == L`。seam で gate を迂回させた書き込みは D12 で HOLD |
 | `…-same-seq-other-copy` | 旧 master を、同じ L の sequence を持つ別 copy_id のコピーに差し替える（別 pod のコピー、restore、stage） | D8: HOLD、旧コピーは無変更 |
-| `…-copy-id-rotation` | stage・restore・snapshot swap・reset のあとに copy_id が回転し、process の再起動では変わらない | 回転する／しない |
+| `…-copy-id-rotation` | stage・restore・snapshot swap・reset・**`_emergency_reopen_empty`（G1。段 1 で閉じる）**のあとに copy_id が回転し、process の再起動では変わらない。**回転しない 2 系統**（WAL apply・merging dump）の後に、copy_id は同じで内容が変わること | 回転する／しない。merging dump は D1（`copy_partial`）と D12 で止まる（§3.3） |
 | `…-write-after-fence` | V1 の後、旧 master に user write を送る／DB にユーザーキーを書く seam | 通常の write は拒否、seam の書き込みは D12 で HOLD + CRITICAL |
 | `…-write-refused-after-install` | install の前後、追いつき中に旧 master へ user write | 常に拒否、master にならない |
 | `…-pin-purge` | pin の owner の有無で、後継の WAL を TTL・サイズ・手動・floor で purge する | pin 中は S+1 が残る。確認の前に purge されたら D15 HOLD。pin 失効後は `lsn_purged` → HOLD |
@@ -1281,7 +1355,11 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-left-guard-clear-paths` | 解除を試す: fenced / marker が無いコピーへ release 型の命令（存在しない命令）・V1' 型の map・Master の role、HOLD の後の新しい grant、operator の再割り当て、完了した install、人が承認した discard / rebuild | 前 4 つは解除されない。完了した install（H5 と G2 の削除が同じ batch）と承認した discard / rebuild だけが解除する。install の batch と marker の削除の間の kill は H5 で片づく |
 | `…-left-guard-all-gates` | `left_guard_check()` を通らない経路が無いこと: ② role の適用・③ map の適用・④ 書き込みの関所のそれぞれに seam で直接要求（管理用の経路・restore 後を含む） | すべて拒否。1 つでも通れば不合格（V10 の列挙の回帰） |
 | `…-h2-dup-field-differs` | H2 が再掲する束縛項目（`hid`・`partition`・`gen`・`leader_epoch`・`E`・`L`・`left_copy_id`・`left_master_id`・`left_incarnation`）を**1 つずつ** d01 の値と違えて記録に載せる（`d2` は整合するように作り直した版と、しない版の両方） | 旧 master・後継・operator のどれも `h2_field_mismatch:<項目>`（R-D1）。`d2` を作り直しても通らない。seal は rollback、operator は grant を出さない |
-| `…-succ-binding-changes` | 後継 binding の許可表（§3.1.2）の各行について、許可される変化（master_id の 1 回の変化、incarnation の増加、copy_id の世代の +0 / +1、map_version の増加）を 1 つずつ／**許可されない変化**（copy_id の uuid の変化、世代の +2、incarnation の同値・減少、`master_id' = left_master_id`、`leader_epoch` / `gen` / `partition` の変化、`map_version_c` が減る・台帳に無い値、`committed_at_ms` の範囲外）を 1 つずつ | 許可: 継続が進む。許可外: 3 者のどれでも拒否（seal の rollback / confirm 拒否 / grant 無し） |
+| `…-succ-binding-changes` | 後継 binding の許可表（§3.1.2、改訂 12）。**肯定**: 実際の `history_commit` が書く記録（incarnation 不変・`master_id'` = `left_master_id`・copy_id の世代 +0・`map_version_c` の増加）から作った v2 記録。**許可されない変化**を 1 つずつ: `master_id' ≠ succ_master_id`（`cursor > seq` の再生成）、`incarnation'` の増加・減少、copy_id の uuid の変化・世代の ±1、`leader_epoch` / `gen` / `partition` の変化、`map_version_c` が減る・台帳に無い値、`committed_at_ms` の範囲外 | 肯定: 継続が進む（**許可表が全窓を拒否しない**ことの回帰）。許可外: 3 者のどれでも拒否（seal の rollback は不要で `h2_field_mismatch:<項目>`、confirm 拒否 / grant 無し） |
+| `…-write-gate-all-paths`（改訂 12、段 0 の V10・V4） | fence の後（`fence_started` / `fenced` / 再起動後の `fenced`）に、W1〜W11 を seam で直接要求: set 系・delete・incr/decr・**flush_all**・**dump**・**orphan_purge**・**reaper の chunk（fence の直前から走らせる）**・**期限切れ key の get（lazy expiry）**・WAL / forward の apply・snapshot swap・staged switch・restore / backup・`history` / `wal_pin` / `copy_discard`・世代 / identity の書き込み・**clean 停止（count record）** | **どれも `latest` を動かさず LS 不変**（`latest == L`）。user 書き込みは `left_guard_refused`、読みは Proxy 転送。drain: gate を閉じた時点で gate の内側にいた書き込みは F3 の前に終わる。許可トークンを持つ install・`left_pending_cancel`・承認の消費だけ通る。直接 `_db->` を呼ぶ新しい経路が増えると cutter が失敗 |
+| `…-map-gate-untagged-v1prime`（改訂 12、段 0 の V10 M1〜M5・V17） | fenced（`fence_started` を含む）の旧 master に、(a) **tag なし**の `node sync` で自分を master/active にする map (b) **V1' 型**（master/down → master/active、state だけの変化）の tagged / tag なし (c) 起動時の登録応答（version 0）で自分が master (d) 通常の reconcile 型の map | すべて拒否（`left_fenced_refused` / `left_guard_refused_master_map`）。**role が変わらない V1' も止まる**（`_shift_node_role` を通らないので ② では止まらず、③ が止める）。自分の entry はメモリ上の view のまま、LS 不変 |
+| `…-swap-switch-reserved-keys`（改訂 12、段 0 の V13） | `copy_state`・`left_pending`・`left_rejoin` を持つ source から、snapshot swap・staged switch・`truncate`（flush_all の世代 +1）・`hard_reset`・`quarantine_reset`・`_emergency_reopen_empty` で新しいコピーを作る | 新しいコピーの `copy_state` は `replica`・新しい copy_id（`COPY_ID` と一致）、`left_*` は無い。source の `serving` / `left_*` が持ち込まれない。予約キーの棚卸し cutter が全キーを分類している |
+| `…-pin-hard-cap`（改訂 12、段 0 の V7） | 旧 master の owner の lease を更新し続ける（偽の申告 `left_pin_renew` を含む）／`cap_ms` を超える／marker の cap を定数より長く書き換える／`v2` marker を旧形式の flared が読む／replica だけの pin（`v1`）の `decide` | cap で owner が外れ `pin_lost`（lease を更新し続けても延びない）→ 旧 master は `lsn_purged` で HOLD。cap の主張が長い owner は**その owner だけ**無効。replica の pin は今と同一（`wal_pin_max_ms` = 120 秒、2 倍の信頼上限）。旧 flared の `v2` は `invalid`（keep-all） |
 | `…-restart-after-failover-api-down`（P6 段 1、今の挙動の特性化） | 旧 master を kill → 未計画 failover で別コピーが昇格 → index（operator / flarei）を止めたまま旧コピーを再起動する | 旧コピーは起動せず listen もしない（`startup_node` 失敗）。書き込み 0。継続（P6）は選ばれない。**今の挙動の固定で、回帰したら失敗** |
 | `…-restart-after-failover-correct-map`（P6 段 1） | 同上で、index が正しい map（別コピーが新 epoch の master、旧コピーは proxy / slave）を返す | 旧コピーは書き込み不可で、**新 epoch の Slave としてのみ**再参加（full dump の再同期、または既存の discard / rebuild）。`serving` の記録のコピーに継続の install は走らない |
 | `…-restart-after-failover-stale-map`（**P7 の受け入れ試験**、P6 の範囲外） | 同上で、index に古い map（旧コピーが master、`master_term` が古い）を返させる | P7 のゲートで `authority_refused`、書き込み 0、Slave として再参加。**P7 が無い間は今の挙動のまま書き込み可能になる**（`serving` は権限の証明でない、§4.2.1b）。P6 はこの試験を満たさず、満たすとも言わない |
@@ -1316,9 +1394,9 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 
 「policy フラグを置かない」規則に従い、on/off の設定も**数値の実行時設定も作らない**（改訂 3 の「operator が数値を記録する」を改めた）。
 
-1. **段 0 の上限は実行時の knob ではない**: `wal_pin_max_ms`、`max_pin_bytes`、admission の入力（測定した `w` の上限、`A_min`）、
+1. **段 0 の上限は実行時の knob ではない**: **`left_pin_lease_ms`・`left_pin_hard_cap_ms`（旧 master の owner の lease と hard cap。改訂 12、§7.2）**、`max_pin_bytes`、admission の入力（測定した `w` の上限、`A_min`）、
    `left_rejoin_max_ms`、`left_probe_deadline`（§4.2.1、診断 probe のみ）、`left_grant_wait_ms`、`confirm_ttl`、`install_margin`、`clock_skew` は、**レビュー済みの定数としてコードに入れて出荷**する
-   （flared と operator が同じ定数表を持ち、golden で一致を縛る）。段 0 の実測（V8〜V12）が reviewer のレビューを受け、**ユーザーが承認した後の
+   （flared と operator が同じ定数表を持ち、golden で一致を縛る）。**replica の pin の `wal_pin_max_ms`（120 秒）は今の定数のまま変えず、この表に入れない**（旧 master の owner の 2 定数が別に入る。表の検証で `left_rejoin_max_ms ≤ left_pin_hard_cap_ms`、`left_pin_lease_ms ≤ left_pin_hard_cap_ms` を縛り、満たさない表は「未承認」と同じに扱う）。段 0 の実測（V8〜V12）が reviewer のレビューを受け、**ユーザーが承認した後の
    リリース**に初めて値が入る。**そのリリースが有効化**で、別の有効化の操作は無い。
 2. それまでの出荷物は定数表が「未承認（`reviewed = false`）」で、**operator は継続の印も grant も出さない**（`continuation` の印は H0 に付かない）。
    印の無い窓では、後継の seal は v1 の記録のまま（§3.4）、旧 master の fence は今のまま（F0、P0 も無い）、pin の owner も marker も作らない。
@@ -1348,11 +1426,11 @@ reviewer への確認（質問）:
 - Q-C 初版は窓の記録だけを対象にするか、legacy も同じ検査で許すか。
 - Q-D tmpfs のコンテナ再起動（コピーが残る）も対象に含めるか。
 - Q-E（閉じた案）pin の owner 拡張は**必須の依存**で、先行する別 PR として入れる（§7.0）。レビューの粒度でよいか。
-- **Q-F 追いつけないとき**: pin の総上限（`wal_pin_max_ms`）の既定と、300 GB・10 倍負荷で上限を超える場合の行き先
+- **Q-F 追いつけないとき**: pin の総上限（旧 master の owner の `left_pin_hard_cap_ms`、候補 6 h。改訂 12。`wal_pin_max_ms` は別の定数で変えない）の既定と、300 GB・10 倍負荷で上限を超える場合の行き先
   （HOLD のまま運用で解く / staged rebuild に進む。後者は収束しないおそれ）。ユーザーの実際の書き込み量 r の実測が要る。
 - Q-G（閉じた案）HOLD → 自動 staged rebuild は削除した（§8.2）。HOLD の継続時間の alert の閾値だけ決める。
 - Q-H discard-before-copy を本 Issue で実装するか、別 Issue に分けるか（本書は継続の設計が主）。
-- Q-I `left_rejoin_max_ms`（既定 6 h）と grant の期限（既定 30 分）。
+- Q-I `left_rejoin_max_ms`（既定 6 h）と grant の期限（既定 30 分）。改訂 12: `left_rejoin_max_ms ≤ left_pin_hard_cap_ms`、pin の初期 lease `left_pin_lease_ms`（候補 30 分）も同じ確認の対象。
 - Q-J 複数 hop（再合流の前にもう一度切替）は対象外で良いか（HOLD で止める）。
 - **Q-K（既定を置いた、ユーザー確認待ち）** 段 0 の上限は実行時の knob ではなく、**レビュー済みの定数として出荷**する。段 0 の実測を reviewer がレビューしユーザーが承認した後のリリースが有効化で、それまで operator は継続の印も grant も出さない（§13.3）。
 - **Q-L** `confirm_ttl`（30 秒）、`install_margin`（10 秒）、`left_grant_wait_ms`（10 分）の既定（§6.2、§3.5）。段 0 の V11 の実測で確定する。

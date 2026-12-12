@@ -39,15 +39,23 @@ and a decompress, not a device I/O.
 * **Does not evict**: pages are read only into free memory. Per 256 KB chunk, residency is checked (`mincore` on a
   mapping that is never touched) and resident pages are skipped, so the successor's own hot pages are not re-read
   (this keeps them where they are in the LRU, it does not promote them); before a chunk is read the free memory is
-  checked and the run ends `aborted/memory` rather than push the node into reclaim. Reads use `POSIX_FADV_RANDOM`
+  checked and the run ends `aborted/memory` rather than push the node into reclaim. **Fail closed**: the free memory is
+  observed before every read (chunk), and when it cannot be observed (`MemFree` and the cgroup both unreadable →
+  `system_free_memory() < 0`, or no observer) nothing is read: `prewarm start` is refused (`SERVER_ERROR
+  prewarm_memory_unknown`), and a run whose observation becomes unknown stops `aborted/memory_unknown`. Reads use `POSIX_FADV_RANDOM`
   (no kernel read-ahead past the budget).
 * **Does not block writes or replication apply**: it opens the files read-only on a thread of its own and takes no
   storage lock while reading (only the metadata read of the file list takes the read side of the whole lock, briefly).
   A file compacted away meanwhile is counted (`files_missing`) and skipped.
-* **Time**: `deadline_ms` (0 = none) and `cancel`, both checked per chunk. A run in flight refuses a second `start`
+* **Time**: `deadline_ms` (0 = none) and `cancel`, both checked before every read and after every throttle charge.
+  The run's own throttle sleeps on a condition variable that `cancel` signals, so a cancel does not wait out a sleep.
+  **`prewarm cancel` returns after the worker has stopped** (at most 1.5 s; its reply then says `done`/`aborted`,
+  reason `cancelled`); a reply that still says `running` means the stop is not confirmed yet and `status` is to be polled.
+  The residual I/O of a cancel is the one read already in flight: at most one chunk (256 KB), already issued before the
+  flag was seen; no read starts after `cancel` has returned a stopped state. A run in flight refuses a second `start`
   (`SERVER_ERROR prewarm_running`).
 * **Stats** (`start`, `cancel`, `status` all answer them): `prewarm_state` idle|running|done|aborted,
-  `prewarm_reason` completed|budget (done) or cancelled|deadline|memory|unsupported (aborted), `bytes_read`,
+  `prewarm_reason` completed|budget (done) or cancelled|deadline|memory|memory_unknown|unsupported (aborted), `bytes_read`,
   `bytes_skipped_cached`, `bytes_budget`, `files_total|done|missing`, `rate_kbps`, `elapsed_ms`.
 
 ## operator: before V1 of a planned handover
@@ -59,8 +67,15 @@ R3/binding checks:
 2. while the run is `running`, V1 is **not** sent (the entry stays `requested`, so the old master keeps serving, the fast
    loop keeps ticking and renewing the lease); `prewarm status` is read each tick;
 3. V1 follows when the run is `done`/`aborted`, or when `HandoverDrive.prewarmBoundMs` (60 s) has passed since the
-   start: then `prewarm cancel` is sent first (its reads must not overlap the window) and the handover goes on with the
-   successor as warm as it got. **The window never grows by it**: the wait is entirely before V1.
+   start: then `prewarm cancel` is sent and V1 is held until the stop is **observed** (`done`/`aborted`/`idle` in the
+   cancel reply or in `prewarm status`, polled every 100 ms) — at most `HandoverDrive.prewarmStopBoundMs` (2 s). Normally
+   flared's cancel already returns stopped, so the wait is a few ms. If the stop cannot be confirmed within the 2 s
+   (flared hung or unreadable), V1 goes on anyway (the window is not held for a cache), the operator logs `PREWARM STOP
+   NOT CONFIRMED …` and counts `flare_operator_prewarm_stop_unconfirmed_total`. **Residual I/O bound**: reads of the
+   prewarm overlap the window only in that unconfirmed case, and then by at most the read already in flight (one chunk,
+   ≤ 256 KB) plus, if the worker is wedged inside the kernel, nothing more is started by it: the flag is checked before
+   every read. In the confirmed case no read overlaps the window. **The window never grows by it** beyond that 2 s
+   bound, which is spent before V1 (the old master keeps serving).
 4. A successor that cannot be asked (an older flared answers `ERROR`, the reply is unreadable, `prewarm start` refused)
    does not delay V1 at all.
 
@@ -141,10 +156,13 @@ start extends it.
 
 * `test/lib/test_cache_prewarm.cc` (cutter): reads cold files into the cache and charges every byte; byte budget and file
   order; every charge ≤ one chunk; the real limiter bounds the measured rate (3 MiB at 2048 KB/s ≈ 1.5 s); cancel (and a
-  new run after it); deadline and the refusal of a second start; pages already cached are skipped, not charged and stay
+  new run after it); the free memory unknown at the start (nothing read), becoming unknown mid-run (stops), known above
+  the floor (reads); cancel during a long throttle sleep (returns promptly, nothing read after it returned), cancel
+  while reading, repeated cancel and cancel after done, and a bounded `cancel_and_wait` when a caller's throttle does not
+  return; deadline and the refusal of a second start; pages already cached are skipped, not charged and stay
   cached; the free-memory floor stops the run before it reads; a vanished file is counted.
 * `test/lib/test_storage_rocksdb.cc`: `test_prewarm_lists_ssts_before_blobs_and_reads_them` (file list over a real DB,
-  a run over it).
+  a run over it); `test_prewarm_is_refused_when_the_free_memory_is_unknown`.
 * `FlareOperatorTests/UnitTestsHandover.lean`, `prewarm:` checks: issued before V1, bounded wait (the wait is exactly the
   bound, never longer), skipped when not planned (failover) or when the successor cannot be asked, command lines and
-  reply parsing, the log line.
+  reply parsing, the log line; after a cancel V1 is not sent until the stop is observed, and the 2 s bound gives up (logged, counted).

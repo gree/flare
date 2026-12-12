@@ -15,6 +15,15 @@ used for the pods' topologySpreadConstraints) are passed to the FlareCluster as
 `spec.placement.failureDomains`; cost, assignment, rebalance, metrics, alerts and
 logs consider only declared domains, and `hard` / `soft` decide how strongly
 (2.1, and its effects in 3-5, 8, 9-11).
+Revision 5 (review of rev 4): (D6) a partition with any **unknown** seat in a
+domain has its redundancy condition **Unknown**: the critical alert is
+suppressed and a warning is raised instead, critical only when the *known*
+seats prove all copies are colocated (2.1.3, 5, 8.8); (D4) an actual node-loss
+data-loss configuration (all copies of a multi-copy partition on one value of
+the hostname domain) is **critical regardless of soft/hard**; soft only makes
+"preference not yet resolved" a warning (2.1.4, 5, 8.8, 9; default, pending user
+confirmation); (D5) a compatibility table for CR without the field vs Helm
+explicit `off` vs explicit `soft`/`hard`, with the transitions (2.1.2).
 
 ## 0. Summary
 
@@ -158,11 +167,35 @@ no meaning; rank is fixed by 2.1.4.
 - Upgrade order: CRD (new optional field), operator, then the CR through the
   chart. An old operator ignores the field; a new operator without the field uses
   the defaults above. No pod or data change at upgrade.
+- **Compatibility table (D5).** What the operator does, by how the CR got its
+  declaration (`origin` in `status.placementDomains`):
+
+| Source of the CR | Effective list | Origin | Scheduler (template) | Operator behaviour |
+|---|---|---|---|---|
+| Old CR / hand-made, **no field**, any operator-only upgrade | `[hostname soft, zone soft]` | `defaulted` | whatever the old chart rendered (not read) | as before rev 4: node and zone preferences act, warnings only for avoidable violations; single-AZ noise gone (2.1.5). Critical only for an actual all-copies-on-one-node loss (D4). No `PlacementDomainsMismatch` is raised for a defaulted list (there is no declaration to compare); the status message says "defaulted, upgrade the chart to declare" |
+| Helm upgrade, `zoneSpread: ""`, `hostnameSpread` unset | `[hostname soft, zone off]` | `declared` | hostname `ScheduleAnyway`, no zone constraint | zone invisible everywhere (no zone cost, move, series, log, alert); node as `soft` |
+| Helm upgrade, `zoneSpread: ""`, `hostnameSpread: hard` | `[hostname hard, zone off]` | `declared` | hostname `DoNotSchedule` | node `hard`; zone invisible |
+| Helm upgrade, explicit `zoneSpread: soft` / `hard` | zone `soft` / `hard` | `declared` | zone `ScheduleAnyway` / `DoNotSchedule` | zone is a level (ranked by 2.1.4); `nd = 1` gives no work in a single AZ |
+| Helm upgrade, value other than `""`/`soft`/`hard` (e.g. `Hard`, `none`) | render fails | - | unchanged | nothing applied; upgrade note lists the strict check |
+
+Transitions of one cluster (each is a change of the effective list, observed by the
+operator on its next reconcile; **no change moves a pod or data by itself**):
+
+| From -> to | What happens |
+|---|---|
+| no field (`defaulted` soft/soft) -> chart renders the same values explicitly | effective list equal; `Phi`, plan and metrics unchanged; only `origin` flips to `declared`; drift check starts |
+| `defaulted` or zone `soft` -> zone `off` (`zoneSpread: ""`) | zone level leaves `Phi`; a plan that used a zone swap is discarded by the 8.3.4 validation and recomputed after `stablePasses`; zone series, `FlarePlacementDomainUnknown` and zone warnings disappear at the next reconcile; the zone constraint is removed from the template (chart), which is a StatefulSet rolling update, during which 8.7 pauses the rebalance |
+| zone `off` -> `soft` / `hard` | zone level enters `Phi`; zone-poor layouts become candidates and may be planned after the stable period (never in a single AZ, 2.1.5); the template gains the constraint (rolling update, 8.7) |
+| `soft` -> `hard` (either domain) | level re-ranked above soft levels; the plan is recomputed; the `BoundExceeded` clock for a violation that was only a warning starts **at the change**, not at the earlier violation; a node `hard` template change `ScheduleAnyway -> DoNotSchedule` may leave pods Pending (the chart's trade, 2.1.4) |
+| `hard` -> `soft` | zone: critical alert resolves; node: the data-loss critical stays (D4) while `r = 1` holds; impossible-violation reports go silent; the plan is recomputed |
+| any -> hostname `off` | node level leaves `Phi`, no node series, **no node-loss critical (there is no rule)**; documented as an explicit opt-out, shown in `status.placementDomains` |
+| new operator -> old operator (downgrade) | field ignored; old behaviour (node and zone preference, warning only) |
+
 - **Drift check.** The pod template in the CR carries the rendered
   `topologySpreadConstraints`. If they disagree with the declaration (CR edited
   by hand), the operator follows the **declaration** and sets condition
   `PlacementDomainsMismatch` (warning class, naming the key and the two modes).
-  It never edits the template.
+  It never edits the template. The check runs only for `origin = declared`.
 
 **2.1.3 Missing labels: unknown, never guessed.** For a declared domain with
 mode `soft` or `hard`, a pod whose node lacks the key has an **unknown** value in
@@ -170,8 +203,10 @@ that domain. Unknown is not "its own zone", not `""`, not the node name:
 
 - it adds no cost to `C`, `Z` or `M` of that domain, and its assignment arcs for
   that domain cost 0 (neutral: no preference for or against);
-- a seat with an unknown value is excluded from that domain's metrics (as a
-  Pending seat is today);
+- a seat with an unknown value is excluded from that domain's `seats` and
+  `distinct_domains` series, **but it is counted** in the new
+  `partition_unknown_seats` (5), so no consumer can mistake "known seats are
+  colocated" for "all copies are colocated" (rev 5, D6);
 - **no move is planned on the strength of it**: a chain whose strict decrease of
   `Phi` depends on an unknown-valued pod is not planned, and an unknown-valued
   pod is never the reason a violation is called "avoidable";
@@ -181,9 +216,23 @@ that domain. Unknown is not "its own zone", not `""`, not the node name:
   the warning alert `FlarePlacementDomainUnknown` fires after 15 min. Other
   domains are unaffected: a missing zone label does not stop node-level moves.
 
-A `hard` domain with unknown values stays `hard`, but the operator only reports
-it (condition and warning); it does not escalate to critical, because it cannot
-tell whether the placement is wrong.
+**Unknown-safe rule (rev 5, D6).** For a partition and a declared domain, if **any**
+seat of the partition has an unknown value, the redundancy of that partition in
+that domain is **Unknown**, whatever the mode and whatever the known seats show
+(e.g. two known seats on node A and one unlabelled seat: the third copy may be on
+node B). Then: the `PlacementRedundant` condition is `Unknown` reason
+`SeatsUnlocated` for that partition (message: known / total seats); the operator
+emits **no** `placement_unresolved` series for it; the critical alert cannot fire
+(its expression requires `unknown_seats == 0`, 8.8); a warning
+`FlarePlacementRedundancyUnknown` fires after 15 min (it is what remains of the
+page while the label is missing; the same cause is also listed by
+`FlarePlacementDomainUnknown`). The critical alert fires only when the **known**
+seats prove all copies colocated, that is when there is **no** unknown seat and
+`r_d(p) = 1` with `seats >= 2`. The price is accepted: a permanently unlabelled
+node silences the critical for the partitions that touch it and leaves the
+warning, which is the right alarm for a configuration error. (Chosen over
+reconciling total vs known seats in the expression: one explicit series is easier
+to test and to read in the runbook.)
 
 **2.1.4 What a mode does.**
 
@@ -192,8 +241,8 @@ tell whether the placement is wrong.
 | Scheduler constraint (chart) | none | `ScheduleAnyway` | `DoNotSchedule` |
 | In `Phi` (`C` / `Z` / `M`), seat assignment (4.1) | no (level absent) | yes, ranked after every `hard` level | yes, ranked first |
 | Rebalance (8) acts on it | never | only when a better layout exists (avoidable); never for an impossible one | when a better layout exists; the impossible case is reported |
-| Metrics (5) | no series | series; `unresolved` only for avoidable | series; `unresolved` for avoidable and impossible |
-| Alerts | none | warning `FlarePlacementNotSpread` for avoidable violations only; never critical | critical `FlarePlacementRedundancyLost` when unresolved or impossible |
+| Metrics (5) | no series | series; `unresolved` for avoidable violations, and for hostname also the data-loss configuration even when impossible | series; `unresolved` for avoidable and impossible |
+| Alerts | none | warning `FlarePlacementNotSpread` for avoidable violations only; **critical only for the data-loss configuration of the hostname domain** (all copies of a multi-copy partition on one node, unresolved; D4), never for a zone | critical `FlarePlacementRedundancyLost` when unresolved or impossible (node or zone) |
 | Log "every copy of partition N is in one zone" | none | one INFO line per change, only when avoidable | WARNING, as today |
 
 How `hard` and `soft` differ for the assignment: both are lexicographic levels,
@@ -402,15 +451,17 @@ Surfaced state (all new, all read-only, nothing changes a pod):
 |---|---|
 | `status.conditions[PlacementSpread]` | already exists; add per-partition `r(p)` to the message; evaluated per **declared** domain (`off` domains are not mentioned) |
 | `status.placementDomains`, conditions `PlacementDomainsKnown`, `PlacementDomainsMismatch` (new, 2.1) | effective declaration and origin; unknown values (label missing); template vs declaration drift |
-| `status.conditions[PlacementRedundant]` (new) | `False` reason `NodeLossWouldLoseData` when some partition with >= 2 located seats has `r(p) = 1` (all its seats on one node); `False` reason `NodeLossWouldDegrade` when `2 <= r(p) < seats(p)` |
+| `status.conditions[PlacementRedundant]` (new) | `False` reason `NodeLossWouldLoseData` when some partition with >= 2 located seats, **none unknown**, has `r(p) = 1` (the known seats are all the seats and all on one node); `Unknown` reason `SeatsUnlocated` when some partition has an unknown seat and is not otherwise proven (rev 5, D6); `False` reason `NodeLossWouldDegrade` when `2 <= r(p) < seats(p)` and no unknown seat. Precedence: LoseData > Degrade > Unknown (a partition with a known-and-proven loss elsewhere is still reported) |
+| metric `flare_operator_placement_partition_unknown_seats{cluster,partition,domain}` (rev 5, D6) | number of seats of p (Master/Slave, not Down, `partition >= 0`) whose value of `domain` is **unknown**; emitted (also as 0) for every partition with >= 1 seat of any kind in a declared non-`off` domain. `seats + unknown_seats` is the total |
 | metric `flare_operator_placement_partition_seats{cluster,partition,domain}` | number of **located** seats of p (Master/Slave, not Down, `partition >= 0`, value of `domain` known). Series exist **only for declared domains with mode != off** (`domain` is `node` or `zone`; a single-zone cluster with zone `off` has no zone series at all) |
 | metric `flare_operator_placement_partition_distinct_domains{cluster,partition,domain}` (rev 4: the former `..._distinct_nodes`, now `domain="node"`) | `r_d(p)`; **emitted only for partitions with >= 1 located seat** (no series for an empty partition) |
 | metric `flare_operator_placement_multicopy_min_distinct_domains{cluster,domain}` | min of `r_d(p)` over partitions with **>= 2** located seats; **absent** when no partition has 2 seats. Summary for dashboards only, not used by an alert |
 | metric `flare_operator_placement_unavoidable{cluster,domain}` | 1 when clashes exist and no assignment avoids them (section 4 reports `avoidable=false`) |
 | alert `FlarePlacementNotSpread` | stays warning; **soft** domains: avoidable violations only (an unavoidable soft violation is silent); **hard** domains: also the unavoidable case after 30 min, "wait for a node" in the runbook |
-| metric `flare_operator_placement_unresolved{cluster,partition,domain,mode,reason}` (new, 8.8) | 1 for a partition in raw violation of a declared domain that the automatic rebalance could not resolve (`NoValidPlacement`, `LocalOptimum`, `Halted`, `BoundExceeded`). `mode` is the domain's declared mode. A `soft` domain emits it only for an **avoidable** violation (a soft impossibility is not a violation, 2.1.4) |
+| metric `flare_operator_placement_unresolved{cluster,partition,domain,mode,reason}` (new, 8.8) | 1 for a partition in raw violation of a declared domain that the automatic rebalance could not resolve (`NoValidPlacement`, `LocalOptimum`, `Halted`, `BoundExceeded`). `mode` is the domain's declared mode. **Never emitted for a partition with `unknown_seats > 0` in that domain** (rev 5, D6). A `soft` domain emits it only for an **avoidable** violation (a soft impossibility is not a violation, 2.1.4), with one exception (rev 5, D4): in the **hostname** domain a partition with >= 2 seats **all on one node** is emitted whatever the mode and even when impossible, because that is an actual node-loss data-loss configuration |
+| alert `FlarePlacementRedundancyUnknown` (new, rev 5) | warning, `for: 15m`: `partition_unknown_seats > 0` for a partition that has >= 1 other seat; the redundancy cannot be judged until the label (or the pod's node) is known |
 | metric `flare_operator_placement_domain_unknown_pods{cluster,domain}`, alert `FlarePlacementDomainUnknown` (new, 2.1.3) | pods whose node lacks the declared key; warning after 15 min |
-| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`, **`hard` domains only** (`mode="hard"`): a raw violation (this table) **that the rebalance could not resolve within the bound**, or for which no valid placement exists. Final expression in 8.8; the raw expression below is its conjunct |
+| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`: a raw violation (this table) **that the rebalance could not resolve within the bound**, or for which no valid placement exists, in (a) the **hostname** domain in **any mode** (all copies on one node is the data-loss configuration; D4, default pending user confirmation) or (b) a **`hard`** zone domain; **only for partitions with no unknown seat** (D6). Final expression in 8.8; the raw expression below is its conjunct |
 
 The old single gauge `placement_min_distinct_nodes` (a minimum over *all*
 partitions) is **dropped from this design**: a partition with one seat has
@@ -427,6 +478,8 @@ raw violation, and "fires" means "fires once the rebalance has not resolved it")
 flare_operator_placement_partition_distinct_domains < 2
   and on (cluster, partition, domain)
 flare_operator_placement_partition_seats >= 2
+  and on (cluster, partition, domain)
+flare_operator_placement_partition_unknown_seats == 0
 ```
 
 The series exist only for declared non-`off` domains, so a single-zone cluster
@@ -442,14 +495,17 @@ Pending or just-started pod never produces `r = 1` by itself.
 
 | Case (located seats of p, by node) | seats | `r(p)` | Alert? |
 |---|---|---|---|
-| positive: 2 seats, both on A | 2 | 1 | **fires** |
+| positive: 2 seats, both on A (any hostname mode) | 2 | 1 | **fires** (D4) |
 | positive: 3 seats, all on A (`replicas: 2`) | 3 | 1 | **fires** |
 | positive: 3 seats on A, A, A while another partition is fine | 3 | 1 | **fires** for that partition only (`partition` label) |
 | negative: single-copy partition on A (1 seat) | 1 | 1 | no (`seats >= 2` fails). The removed cluster-wide min would have been 1 here |
 | negative: empty partition (0 seats, e.g. all Down) | 0 | no series | no |
 | negative: single-copy partition on A **and** a healthy 3-copy partition (A, B, C) | 1 / 3 | 1 / 3 | no; with a cluster-wide min the healthy partition is also "1" and a real clash elsewhere would be masked or confused |
 | negative: 3 seats on A, A, B | 3 | 2 | no (critical); `PlacementRedundant=False NodeLossWouldDegrade`, warning class |
-| negative: 2 seats, A and an unlocated (Pending) pod | 1 located | 1 | no (`seats >= 2` over located seats fails) |
+| negative: 2 seats, A and an unlocated (Pending) pod | 1 located, 1 unknown | 1 | no (`seats >= 2` fails; `unknown_seats = 1`); `RedundancyUnknown` warning after 15 min |
+| negative (rev 5, D6): 3 seats, two located on A, A, one unlabelled/unlocated | 2 located, 1 unknown | 1 | **no**: the unknown copy may be on another node; `PlacementRedundant=Unknown SeatsUnlocated`, warning `RedundancyUnknown` after 15 min. Without `unknown_seats == 0` this row would page falsely |
+| positive after the label arrives: the same 3 seats resolve to A, A, A | 3 | 1 | **fires** (no unknown seat; known seats prove it) |
+| negative: same 3 seats resolve to A, A, B | 3 | 2 | no |
 | negative: one of 3 seats Down, the other two on A and B | 2 | 2 | no |
 
 Today `evaluate` reports only *avoidable* clashes (so a 3-copy partition on 2
@@ -780,8 +836,9 @@ The rebalance cannot always converge. The layout is **unresolved** (reason in
 
 - `NoValidPlacement`: no assignment avoids the violation (fewer nodes than
   copies, section 4.2 does not apply; or fewer observed zones than needed);
-  nothing to plan. Raised for `hard` domains only; for `soft` it is not a
-  violation and is silent (2.1.4);
+  nothing to plan. Raised for `hard` domains, and for the hostname domain in any
+  mode when the partition has all its seats on one node (D4); for other `soft`
+  cases it is not a violation and is silent (2.1.4);
 - `LocalOptimum`: the only improving chains are longer than `maxChain` or are
   not cheap (8.1) or are rejected as undo (8.3.1);
 - `Halted`: the plan was discarded more than `maxDiscards` times (inputs keep
@@ -792,13 +849,18 @@ The rebalance cannot always converge. The layout is **unresolved** (reason in
   a ceiling of 6 h), whatever the reason, including `Paused`.
 
 Alert `FlarePlacementRedundancyLost` stays **critical** but its meaning changes
-(D2, rev 4): *a partition with >= 2 located seats all in one value of a **`hard`**
-declared domain that the automatic rebalance could not resolve within the bound,
-or for which no valid placement exists.* A `soft` domain never pages: the
-warning `FlarePlacementNotSpread` covers it. (Consequence worth knowing: the
-chart default for `hostnameSpread` is `soft`, so a default install has no
-critical alert; production sets `hard`, which is already the advice in
-`values.yaml`.) A fixable violation under a running or noticed plan does not page.
+(D2, rev 5): *a partition with >= 2 located seats, **no unknown seat**, all in
+one value of (a) the **hostname** domain in **any mode** (an actual node-loss
+data-loss configuration) or (b) a **`hard`** zone domain, that the automatic
+rebalance could not resolve within the bound, or for which no valid placement
+exists.* `soft` only decides whether "preference not yet resolved" (avoidable
+violation, or `r >= 2` but not ideal) is a warning: `FlarePlacementNotSpread`
+covers it and a `soft` zone never pages. (Consequence worth knowing: with the
+chart default `hostnameSpread: soft` a default install does page when every copy
+of a partition is on one node and the rebalance cannot fix it, which is the
+intent; rev 4 would not have. D4 is a default pending user confirmation.) A
+partition with an unknown seat is judged **Unknown**, never critical (D6, 2.1.3).
+A fixable violation under a running or noticed plan does not page.
 The operator exports a new gauge
 `flare_operator_placement_unresolved{cluster,partition,domain,mode,reason}` (1 for the
 partitions that meet both the raw violation and an unresolved reason; series
@@ -806,16 +868,23 @@ rebuilt every reconcile). Final expression (the rev-2 raw conditions remain
 as conjuncts, so the table of section 5 still holds for the violation part):
 
 ```
-flare_operator_placement_unresolved{mode="hard"} == 1
+(
+    flare_operator_placement_unresolved{domain="node"} == 1
+  or
+    flare_operator_placement_unresolved{domain!="node", mode="hard"} == 1
+)
   and on (cluster, partition, domain) flare_operator_placement_partition_distinct_domains < 2
   and on (cluster, partition, domain) flare_operator_placement_partition_seats >= 2
+  and on (cluster, partition, domain) flare_operator_placement_partition_unknown_seats == 0
 ```
 
 with `for: 5m`. The runbook (placement-rebalance) lists the reason values and
 the action: `NoValidPlacement` add / restore a node; `LocalOptimum` / `Halted`
 read the plan and Events, pause if needed, fix by hand (cordon move);
 `BoundExceeded` + `Paused`: resume. The warning `FlarePlacementNotSpread`
-stays for avoidable clashes still being worked on.
+stays for avoidable clashes still being worked on, and `FlarePlacementRedundancyUnknown`
+points at a missing label or an unlocated pod (fix the label; the critical is
+re-evaluated once every seat is located).
 
 Exports: `flare_operator_placement_rebalance_state{cluster,state}`,
 `..._plan_steps_total`, `..._steps_done_total`, `..._discards_total`.
@@ -839,18 +908,35 @@ is declared by configuration, not inferred from labels (2.1).
 Choices made in rev 4 that the user may overrule (each is a default, cheap to
 change):
 
-- **D4: `soft` never pages; only `hard` raises the critical alert and acts on
-  impossibility.** Reason: a soft domain is by definition a preference that may
-  be unmet, and a single-AZ cluster on the chart defaults (zone `soft`) must
-  stay quiet. Alternative: also page for soft all-on-one-node; rejected because
-  the chart default for hostname is `soft`.
+- **D4 (changed in rev 5 on review; default pending user confirmation): an
+  actual node-loss data-loss configuration is critical regardless of mode.**
+  All copies of a multi-copy partition on one value of the declared hostname
+  domain (and no unknown seat), unresolved after the bound or impossible, pages
+  critical for `soft` and `hard` alike. `soft` only turns the *preference not yet
+  resolved* (avoidable violation, or `r >= 2` but not ideal) into a warning;
+  `hard` additionally pages for a zone and for impossibility of a non-loss
+  violation. Reason: the goal is "do not put copies of a partition on one node"
+  and "a node loss must not lose data"; the chart default for hostname is `soft`,
+  so rev 4's "soft never pages" would leave a default install silent about the
+  very state the feature exists to prevent. A single-AZ cluster on the defaults
+  stays quiet (zone `soft` never pages, `nd = 1` has no shortfall). Alternative
+  A (rev 4): `soft` never pages; requires `hostnameSpread: hard` to be stated as
+  a production requirement and a default change. Alternative B: also page for
+  `soft` zone repeats; rejected (a zone preference is not a data-loss state).
+  Reversible: it is an alert expression and the `unresolved` emission rule, no
+  data or CRD change.
 - **D5: a CR without the field uses the chart defaults (`soft` / `soft`)**, i.e.
-  today's behaviour, instead of `off`. Reason: an upgrade of the operator alone
+  today's behaviour, instead of `off` (compatibility and transitions: table in
+  2.1.2). Reason: an upgrade of the operator alone
   must not silently stop placement work; the single-zone noise is removed by
   counting against observed zones (2.1.5), and an explicit `""` (zone `off`) is
   the real fix.
 - **D6: missing label = unknown, with a condition, not an error and not
-  `hard`-blocking** (2.1.3).
+  `hard`-blocking** (2.1.3). Rev 5: a partition with **any** unknown seat has
+  Unknown redundancy in that domain; critical is suppressed (via
+  `partition_unknown_seats == 0` and no `unresolved` emission) and a warning
+  `FlarePlacementRedundancyUnknown` is raised; critical only when the known
+  seats are all the seats and prove colocation.
 
 Sections 3-7 need no further decision.
 
@@ -873,7 +959,11 @@ Sections 3-7 need no further decision.
   3 seats on A; one bad partition among healthy ones gives the series only for
   that `partition`) and negative (single-copy partition; empty partition has no
   `distinct_domains` series; single-copy + healthy 3-copy; A,A,B; Pending
-  seat excluded; one Down). `multicopy_min_distinct_domains` is absent with only
+  seat excluded; one Down). Rev 5 rows: 2 seats on A + 1 unlocated seat gives
+  `unknown_seats = 1` and **no** firing (promtool, also with the label arriving
+  later: A, A, A fires after `for`, A, A, B does not); `unknown_seats` is 0 for
+  fully located partitions and the alert still fires for them.
+  `multicopy_min_distinct_domains` is absent with only
   single-copy partitions.
 - Alert (8.8), promtool rule test (`promtool test rules`) on
   `placement_unresolved` + the two raw series: fires only when the raw violation
@@ -881,6 +971,19 @@ Sections 3-7 need no further decision.
   raw violation with a running plan (no `unresolved` series), does not fire for
   an unresolved series whose partition is not a violation, and fires for
   `NoValidPlacement` and for `BoundExceeded` while `Paused`.
+- **D4 modes (rev 5).** Hostname `soft`, `hard`: all copies of a 2-copy
+  partition on one node and unresolved: critical fires in both (promtool, `for:
+  5m`), `PlacementRedundant=False NodeLossWouldLoseData`; hostname `soft`, 3 seats
+  on A, A, B: warning only in both modes; hostname `off`: no series, no alert;
+  zone `soft` with all seats in one observed-multi zone: warning, never
+  critical; zone `hard`: critical. A `soft` impossible case with `r >= 2` is
+  silent; with `r = 1` and >= 2 seats it raises `NoValidPlacement` and fires.
+- **D6 unknown seats (rev 5).** Property test over random layouts with random
+  unknown seats: the critical expression fires for a partition only if
+  `unknown_seats = 0`; `PlacementRedundant` is `Unknown SeatsUnlocated` exactly
+  when some partition has an unknown seat and none is proven lost;
+  `RedundancyUnknown` fires after 15 m and clears when the label arrives; no
+  `unresolved` series for a partition with an unknown seat.
 - Lexicographic optimality (brute force over small instances: enumerate all
   assignments of m <= 6 proxies and compare): minimal node clashes, then
   minimal zone repeats, then minimal master clashes, then the smallest
@@ -979,6 +1082,14 @@ Declared domains (2.1, rev 4):
   unknown value fails the render. Drift: a hand-edited template with the zone
   constraint removed but zone `hard` declared yields `PlacementDomainsMismatch`
   and the operator still follows the declaration.
+- **Compatibility and transitions (rev 5, 2.1.2).** One test per row of both
+  tables: no-field CR gives the defaulted list, origin `defaulted`, no mismatch
+  condition; chart zone `""` renders zone `off`; the transitions
+  (`defaulted -> explicit` equal `Phi`; `soft -> off` discards a zone plan and
+  clears zone series; `off -> soft` in a single AZ yields no work; `soft -> hard`
+  restarts the bound clock; `hard -> soft` resolves a zone critical but not a
+  hostname data-loss critical; hostname `-> off` removes the node series), all
+  with no pod or data change by the operator.
 - Existing-cluster compatibility: the pre-rev-4 unit tests (no declaration) pass
   unchanged under the defaults.
 
@@ -1026,7 +1137,11 @@ Declared domains (2.1, rev 4):
     are ignored (a zone-poor but node-clean layout is left alone);
   - missing label: zone declared `soft` and one worker unlabelled:
     `PlacementDomainsKnown=False`, no move based on that worker, nothing else
-    stops.
+    stops; a partition with a copy on that worker is `Unknown` and cannot raise
+    the critical alert (rev 5);
+  - node-loss critical in `soft`: hostname `soft`, force all copies of one
+    partition on one worker with the others unschedulable: the critical alert
+    fires (D4); with `hard` also.
 
 ## 11. Implementation order (after review)
 

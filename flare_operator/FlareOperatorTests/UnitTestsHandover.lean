@@ -268,6 +268,20 @@ private def prewarmResults : List (String × Bool) := Id.run do
                 && HandoverDrive.prewarmFinished (some "done") && HandoverDrive.prewarmFinished (some "aborted")
                 && !HandoverDrive.prewarmFinished (some "running") && !HandoverDrive.prewarmFinished (some "idle")
                 && !HandoverDrive.prewarmFinished none)]
+  -- V1 after a cancel: not before the stop is observed, or the bound passes (then it is logged and counted by the caller)
+  let sbound := HandoverDrive.prewarmStopBoundMs
+  let sstep := fun (st : Option String) (w : Nat) => HandoverDrive.prewarmStopStep st w sbound
+  r := r ++ [("prewarm: after a cancel V1 is NOT sent until the stop is observed — running / idle-not-yet / unreadable reply keep polling inside the bound, done / aborted / idle release it",
+              sstep (some "running") 0 == .poll && sstep (some "running") (sbound - 1) == .poll
+                && sstep none 0 == .poll && sstep none (sbound - 1) == .poll
+                && sstep (some "aborted") 0 == .stopped && sstep (some "done") 500 == .stopped
+                && sstep (some "idle") 0 == .stopped
+                && sstep (some "aborted") (sbound + 1000) == .stopped)]
+  r := r ++ [("prewarm: the stop wait is BOUNDED (2 s, polled every 100 ms): at the bound an unconfirmed stop gives up — V1 goes on and the caller logs and counts it (flare_operator_prewarm_stop_unconfirmed_total)",
+              sbound == 2000 && HandoverDrive.prewarmStopPollMs == 100
+                && sstep (some "running") sbound == .giveUp && sstep none (sbound + 5000) == .giveUp
+                && ((List.range (sbound + 100)).filter fun w => sstep (some "running") w == .poll).length == sbound
+                && sbound < HandoverDrive.prewarmBoundMs)]
   r := r ++ [("prewarm: the log line carries the run's stats (state/reason, bytes read and already cached, budget, files, rate, flared's elapsed time); no reply says so",
               HandoverDrive.prewarmSummary (some doneReply) == "done/budget, read 536870912 B, already cached 4096 B, budget 536870912 B, files 9/12 (1 gone), rate 51200 KB/s, flared elapsed 10500 ms"
                 && HandoverDrive.prewarmSummary none == "no reply")]

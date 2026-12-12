@@ -577,6 +577,27 @@ def prewarmSummary (out : Option String) : String :=
     let g := fun (k : String) => (statLine o s!"prewarm_{k}").getD "?"
     s!"{g "state"}/{g "reason"}, read {g "bytes_read"} B, already cached {g "bytes_skipped_cached"} B, budget {g "bytes_budget"} B, files {g "files_done"}/{g "files_total"} ({g "files_missing"} gone), rate {g "rate_kbps"} KB/s, flared elapsed {g "elapsed_ms"} ms"
 
+/-- Nothing of the run reads any more: it finished, was stopped, or never ran. -/
+def prewarmStopped (state : Option String) : Bool := prewarmFinished state || state == some "idle"
+
+/-- How long, after `prewarm cancel`, the operator waits to observe the stop before V1 goes on anyway, and how
+    often it asks. flared's cancel itself returns once the run has stopped (≤ 1.5 s), so this is the second
+    line; the worker checks the flag before every read and its throttle sleep is cut short by the cancel. -/
+def prewarmStopBoundMs : Nat := 2000
+def prewarmStopPollMs : Nat := 100
+
+inductive PrewarmStopStep
+  | stopped   -- observed done / aborted / idle: V1 may go
+  | poll      -- not observed yet, bound not reached: ask again
+  | giveUp    -- bound passed without observing the stop: V1 goes on, logged and counted
+  deriving Repr, BEq
+
+/-- The decision after a `prewarm cancel`: V1 is not sent until the stop is observed or `boundMs` has passed
+    since the cancel was sent (`waitedMs`). An unreadable reply is "not observed". -/
+def prewarmStopStep (state : Option String) (waitedMs boundMs : Nat) : PrewarmStopStep :=
+  if prewarmStopped state then .stopped
+  else if waitedMs >= boundMs then .giveUp else .poll
+
 inductive PrewarmStep
   | issue     -- send `prewarm start` to the successor now
   | wait      -- running: V1 is not sent yet

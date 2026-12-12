@@ -13,6 +13,11 @@ import FlareOperator.K8s.FlareCluster
 
 namespace FlareOperator.Metrics.Prometheus
 
+/-- Planned handovers that went to V1 although the successor's prewarm stop could not be confirmed within the
+    bound (docs/successor-prewarm.md): at most one chunk of read-ahead may then overlap the window. Process-wide,
+    bumped by the handover step (which has no `OperatorMetrics` at hand). -/
+initialize prewarmStopUnconfirmedRef : IO.Ref Nat ← IO.mkRef 0
+
 open FlareOperator.K8s
 
 /-! ## Metric Types -/
@@ -587,6 +592,9 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ "# HELP flare_operator_replica_repair_voided_total Replica repairs voided because the destination became a master (its missed writes are on a primary)\n"
   output := output ++ "# TYPE flare_operator_replica_repair_voided_total counter\n"
   output := output ++ formatCounter "flare_operator_replica_repair_voided_total" labels (← metrics.replicaRepairVoided.value.get)
+  output := output ++ "# HELP flare_operator_prewarm_stop_unconfirmed_total Successor prewarms whose stop was not confirmed within the bound before V1\n"
+  output := output ++ "# TYPE flare_operator_prewarm_stop_unconfirmed_total counter\n"
+  output := output ++ formatCounter "flare_operator_prewarm_stop_unconfirmed_total" labels (← prewarmStopUnconfirmedRef.get)
   output := output ++ "# HELP flare_operator_replica_repairs_pending Replica repair ledger entries not yet completed\n"
   output := output ++ "# TYPE flare_operator_replica_repairs_pending gauge\n"
   output := output ++ formatGauge "flare_operator_replica_repairs_pending" labels (← metrics.replicaRepairsPending.value.get)

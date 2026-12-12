@@ -929,9 +929,30 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           continue
         | .proceed =>
           if let some t0 := issuedMs then
-            -- timed out: stop the run so its reads do not overlap the window
-            let last ← if finished then pure reply else podCmdOf e.successor ns HandoverDrive.prewarmCancelCmd
+            -- timed out: stop the run, and send V1 only after the stop is OBSERVED (flared's cancel returns once
+            -- the worker has stopped; the status is polled for at most prewarmStopBoundMs). Past the bound V1 goes
+            -- on, logged and counted: at most the one chunk already being read can overlap the window.
+            let mut last := reply
+            let mut stopped := finished
+            let mut waited := 0
+            if !finished then
+              let t1 ← IO.monoMsNow
+              let c ← podCmdOf e.successor ns HandoverDrive.prewarmCancelCmd
+              if c.isSome then last := c
+              let mut step := HandoverDrive.prewarmStopStep (c.bind HandoverDrive.prewarmState) 0 HandoverDrive.prewarmStopBoundMs
+              while step == .poll do
+                IO.sleep HandoverDrive.prewarmStopPollMs.toUInt32
+                waited := (← IO.monoMsNow) - t1
+                let r ← podCmdOf e.successor ns HandoverDrive.prewarmStatusCmd
+                if r.isSome then last := r
+                step := HandoverDrive.prewarmStopStep (r.bind HandoverDrive.prewarmState) waited HandoverDrive.prewarmStopBoundMs
+              stopped := step == .stopped
             IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM {if finished then "finished" else "TIMED OUT (cancelled)"} after {now - t0} ms (since start {now - e.startedMs} ms), V1 follows: {HandoverDrive.prewarmSummary last}"
+            if !stopped then
+              prewarmStopUnconfirmedRef.modify (· + 1)
+              IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM STOP NOT CONFIRMED on {e.successor} within {HandoverDrive.prewarmStopBoundMs} ms (waited {waited} ms); V1 goes on, at most one chunk read (256 KB) can overlap the window"
+            else if !finished then
+              IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM stop confirmed on {e.successor} after {waited} ms"
             setIssued none
       -- V1 observed applied: the drain is read at once on a fresh reading of
       -- the old master, not a whole tick (pods, both execs, sleep) later

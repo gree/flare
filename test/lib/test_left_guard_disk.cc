@@ -754,6 +754,37 @@ namespace test_left_guard_disk
 		cppcut_assert_equal(static_cast<size_t>(10), scopes);
 	}
 
+	// Nothing in flared marks a window: the only callers of the old master's window functions are the op that parses the
+	// operator's line (and the functions themselves). The operator marks windows (stage 3) and does not while the constants table
+	// is not approved (left_limits.h).
+	void test_nothing_in_flared_marks_a_window()
+	{
+		const char* files[] = { "cluster.cc", "handler_reconstruction.cc", "handler_wal_follower.cc", "handler_monitor.cc",
+			"storage_rocksdb.cc", "storage_rocksdb_handover.cc", "op_node_sync.cc", "op_stats.cc", "op_wal_pin.cc" };
+		for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+			string src;
+			if (!read_src(files[i], src)) {
+				cut_omit("src/lib is not reachable from the test directory");
+			}
+			const char* callers[] = { "left_pending(", "left_fence_begin(", "left_fence_finish(", "left_pending_cancel(" };
+			for (size_t j = 0; j < 4; j++) {
+				if (src.find(callers[j]) != string::npos) {
+					cut_fail("%s calls %s: only op_history.cc (the operator's line) may", files[i], callers[j]);
+				}
+			}
+		}
+		string op;
+		cppcut_assert_equal(true, read_src("op_history.cc", op));
+		cppcut_assert_equal(true, op.find("rdb->left_pending(") != string::npos);
+		// the constants table says "not approved", and flared never consults a table to decide to mark
+		string limits;
+		cppcut_assert_equal(true, read_src("left_limits.h", limits));
+		cppcut_assert_equal(true, limits.find("false,					// reviewed: NOT YET APPROVED") != string::npos);
+		string cl;
+		cppcut_assert_equal(true, read_src("cluster.cc", cl));
+		cppcut_assert_equal(true, cl.find("continuation_approved") == string::npos);
+	}
+
 	// every reserved key and what a snapshot swap's restore batch and a staged switch's batch do with it. A NEW reserved key
 	// that is not in this table fails the test: someone has to decide what a swap and a switch do with it (design 4.2.1a).
 	struct key_policy {

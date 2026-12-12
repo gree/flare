@@ -172,6 +172,35 @@ spec:
                         Wait before dialing a standby again after its connection
                         ended; failed dials back off by doubling up to 60 s
                         (external-follower-dial-interval-ms, flared default 5 s)
+                placement:
+                  type: object
+                  description: >-
+                    Which failure domains the operator spreads the copies of a
+                    partition over, and how strongly. Declared, never inferred
+                    from node labels. The chart renders it from
+                    cluster.zoneSpread / cluster.hostnameSpread, the same values
+                    that render the pods' topologySpreadConstraints. Absent =
+                    the chart defaults (hostname soft, zone soft), recorded in
+                    status.placementDomains as origin "defaulted".
+                  properties:
+                    failureDomains:
+                      type: array
+                      x-kubernetes-list-type: map
+                      x-kubernetes-list-map-keys: [key]
+                      items:
+                        type: object
+                        required: [key, mode]
+                        properties:
+                          key:
+                            type: string
+                            enum: [kubernetes.io/hostname, topology.kubernetes.io/zone]
+                          mode:
+                            type: string
+                            description: >-
+                              off: not looked at. soft: a preference, warned
+                              about only when a better layout exists. hard: must
+                              be met when possible, critical when it cannot be.
+                            enum: [off, soft, hard]
                 readBalance:
                   type: object
                   description: >-
@@ -501,10 +530,29 @@ spec:
                     pods when it seats a copy or promotes, and reports a layout
                     that is not spread, but never repairs it. Alert
                     FlarePlacementNotSpread.
+                    PlacementRedundant (True / False / Unknown): whether one node
+                    loss keeps a copy of every partition. False NodeLossWouldLoseData
+                    (a partition with 2 or more seats, none unlocated, all on one
+                    node), False NodeLossWouldDegrade (2 or more nodes but fewer
+                    than seats), Unknown SeatsUnlocated (a seat whose node label is
+                    not known). PlacementDomainsKnown (True / False LabelMissing):
+                    every pod's node has the declared domain labels.
+                    PlacementDomainsMismatch (False when the pod template's
+                    topologySpreadConstraints match spec.placement; True when a
+                    hand-edited template disagrees: the operator follows the
+                    declaration).
                   type: array
                   items:
                     type: object
                     x-kubernetes-preserve-unknown-fields: true
+                placementDomains:
+                  description: |
+                    The failure domains the operator uses (design copy placement
+                    2.1): list (key, mode), origin (declared: from
+                    spec.placement.failureDomains; defaulted: the field is absent,
+                    hostname soft + zone soft) and a message.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
                 migrationPhase:
                   type: string
                   enum: [None, Dumping, Forwarding]

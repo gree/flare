@@ -484,6 +484,12 @@ jobs:
         # runs `aws s3`; nothing renders when it is unset
         run: python3 -m unittest discover -s scripts/tests -p 'test_helm_s3_bandwidth.py' -v
 
+      - name: Test the declared failure domains (chart render)
+        # cluster.zoneSpread / hostnameSpread render the pods' constraints and
+        # spec.placement.failureDomains from one helper; a bad value fails;
+        # minDomains is off by default and needs hostnameSpread: hard
+        run: python3 -m unittest discover -s scripts/tests -p 'test_helm_placement_domains.py' -v
+
       - name: Test the external follower alerts (chart render)
         # the alerts render only with externalFollower.enabled, thresholds from values
         run: python3 -m unittest discover -s scripts/tests -p 'test_helm_external_follower_rules.py' -v

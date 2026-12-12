@@ -8,6 +8,15 @@
 {{- end }}
 {{- $c := .Values.cluster }}
 {{- $ns := .Values.namespace }}
+{{- $domains := include "flare-operator.failureDomains" $c | fromJsonArray }}
+{{- /* minDomains (D3): default off. Kubernetes allows it only with
+       DoNotSchedule, so it needs hostnameSpread: hard; set with anything
+       else it fails the render instead of being ignored. */}}
+{{- $minDomains := 0 }}
+{{- if $c.minDomains }}{{- $minDomains = int $c.minDomains }}{{- end }}
+{{- if and $c.minDomains (or (lt $minDomains 1) (ne ($c.hostnameSpread | default "") "hard")) }}
+{{- fail (printf "cluster.minDomains (%v) needs a positive number and cluster.hostnameSpread: hard (Kubernetes accepts minDomains only with DoNotSchedule); hostnameSpread is %q" $c.minDomains ($c.hostnameSpread | default "")) }}
+{{- end }}
 {{- $memWarn := include "flare-operator.memoryBudgetWarning" . }}
 {{- if $memWarn }}
 # {{ $memWarn | replace "\n" "\n# " }}
@@ -150,6 +159,16 @@ metadata:
 spec:
   partitions: {{ $c.partitions }}
   replicas: {{ $c.replicas }}
+  {{- /* Declared failure domains: what the operator spreads the copies of a
+         partition over, and how strongly (off | soft | hard). The same list
+         renders the pods' topologySpreadConstraints. Design copy placement. */}}
+  placement:
+    failureDomains:
+      {{- range $d := $domains }}
+      - key: {{ $d.key }}
+        # quoted: an unquoted off is the boolean false for kubectl (YAML 1.1)
+        mode: {{ $d.mode | quote }}
+      {{- end }}
   {{- /* RocksDB tuning passthrough. Fields map 1:1 to the CRD's spec.rocksdb
          (walSizeLimitMb, walTtlSeconds, syncWrites, ...); the operator emits
          only the ones set into the cluster ConfigMap. IMPORTANT for tmpfs: WAL
@@ -313,26 +332,31 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- if or $c.zoneSpread $c.hostnameSpread }}
+      {{- /* The constraints and spec.placement.failureDomains come from ONE
+             helper, so the scheduler and the operator agree on what is
+             spread and how strongly. Order kept as before (zone, hostname):
+             a reorder would change the pod template. */}}
+      {{- $spreadDomains := reverse ($domains) }}
+      {{- $anySpread := false }}
+      {{- range $d := $domains }}{{- if ne $d.mode "off" }}{{- $anySpread = true }}{{- end }}{{- end }}
+      {{- if $anySpread }}
       topologySpreadConstraints:
-        {{- if $c.zoneSpread }}
+        {{- range $d := $spreadDomains }}
+        {{- if ne $d.mode "off" }}
+        {{- if eq $d.key "kubernetes.io/hostname" }}
+        # One node must never hold both copies of a partition; see values.
+        {{- end }}
         - maxSkew: 1
-          topologyKey: topology.kubernetes.io/zone
-          whenUnsatisfiable: {{ eq $c.zoneSpread "hard" | ternary "DoNotSchedule" "ScheduleAnyway" }}
+          topologyKey: {{ $d.key }}
+          whenUnsatisfiable: {{ eq $d.mode "hard" | ternary "DoNotSchedule" "ScheduleAnyway" }}
+          {{- if and (eq $d.key "kubernetes.io/hostname") $minDomains }}
+          minDomains: {{ $minDomains }}
+          {{- end }}
           labelSelector:
             matchLabels:
               app: flare
               cluster: {{ $c.name }}
         {{- end }}
-        {{- if $c.hostnameSpread }}
-        # One node must never hold both copies of a partition; see values.
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: {{ eq $c.hostnameSpread "hard" | ternary "DoNotSchedule" "ScheduleAnyway" }}
-          labelSelector:
-            matchLabels:
-              app: flare
-              cluster: {{ $c.name }}
         {{- end }}
       {{- end }}
       # Room for the preStop drain (below) + flared's own graceful shutdown after

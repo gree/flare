@@ -72,6 +72,32 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service }}
 {{- end }}
 
 {{/*
+Declared failure domains (design copy placement 2.1). ONE source for the
+scheduler and the operator: the pods' topologySpreadConstraints and the
+FlareCluster's spec.placement.failureDomains both read this list. Call with
+the cluster values (.Values.cluster). Returns a JSON array
+[{"key":"kubernetes.io/hostname","mode":"hard"},{"key":"topology.kubernetes.io/zone","mode":"off"}]
+(use `include ... | fromJsonArray`). cluster.zoneSpread / cluster.hostnameSpread:
+"" -> off (no constraint), "soft" -> soft (ScheduleAnyway), "hard" -> hard
+(DoNotSchedule). Any other value fails the render (before this, any non-"hard"
+string meant soft).
+*/}}
+{{- define "flare-operator.failureDomains" -}}
+{{- $zone := "" }}
+{{- if .zoneSpread }}{{- $zone = .zoneSpread }}{{- end }}
+{{- $host := "" }}
+{{- if .hostnameSpread }}{{- $host = .hostnameSpread }}{{- end }}
+{{- if not (has (toString $zone) (list "" "soft" "hard")) }}
+{{- fail (printf "cluster.zoneSpread: %q is not valid; use \"\" (off), \"soft\" or \"hard\"" (toString $zone)) }}
+{{- end }}
+{{- if not (has (toString $host) (list "" "soft" "hard")) }}
+{{- fail (printf "cluster.hostnameSpread: %q is not valid; use \"\" (off), \"soft\" or \"hard\"" (toString $host)) }}
+{{- end }}
+{{- $modeOf := dict "" "off" "soft" "soft" "hard" "hard" }}
+{{- list (dict "key" "kubernetes.io/hostname" "mode" (get $modeOf (toString $host))) (dict "key" "topology.kubernetes.io/zone" "mode" (get $modeOf (toString $zone))) | toJson -}}
+{{- end }}
+
+{{/*
 Selector labels
 */}}
 {{- define "flare-operator.selectorLabels" -}}

@@ -356,6 +356,13 @@ cluster:
   # Spread flared pods across zones so one AZ cannot take a whole
   # partition's master AND slave together. "soft" uses ScheduleAnyway
   # (small/dev clusters), "hard" uses DoNotSchedule (production).
+  #
+  # zoneSpread / hostnameSpread are also the operator's DECLARATION of the
+  # failure domains (rendered into the FlareCluster as
+  # spec.placement.failureDomains by the same helper that renders the
+  # constraints): "" = off (not a constraint, and the operator does not look at
+  # that domain at all, whatever labels the nodes carry), "soft", "hard".
+  # Any other value fails the render. A single-AZ cluster sets zoneSpread: "".
   zoneSpread: soft
   # Never stack two flared pods on one K8s node: a single node holding BOTH
   # copies of a partition turns one node failure into a full partition
@@ -369,6 +376,12 @@ cluster:
   # nodes, but per-partition cross-AZ placement additionally needs the
   # topology-aware assignment (planned) or replicas: 3.
   hostnameSpread: soft
+  # minDomains of the hostname constraint (the number of nodes the cluster is
+  # expected to have). Unset = off (default). With hostnameSpread: hard a
+  # cluster with fewer nodes than this leaves the surplus pods Pending instead
+  # of stacking them (4/2): spread over availability. Kubernetes accepts it only
+  # with DoNotSchedule, so any other hostnameSpread fails the render.
+  # minDomains: 3
   # PodDisruptionBudget: maxUnavailable 1 serializes voluntary disruptions
   # (node drains), so rolling node maintenance can never evict a
   # partition's master and slave at the same time.

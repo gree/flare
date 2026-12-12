@@ -165,6 +165,17 @@ string storage_rocksdb::left_guard_check(int point) {
 	return left_guard::refuse(st, fs, "", p);
 }
 
+bool storage_rocksdb::left_guard_continuation_evidence_ok(string& why) {
+	pthread_mutex_lock(&this->_lg_mutex);
+	why = this->_lg_continuation_block;
+	const bool ok = why.empty() && this->_lg_state == left_guard::st_ok && !this->_lg_fence_started;
+	if (!ok && why.empty()) {
+		why = this->_lg_fence_started ? string("fence_started") : string(left_guard::state_name(static_cast<left_guard::state>(this->_lg_state)));
+	}
+	pthread_mutex_unlock(&this->_lg_mutex);
+	return ok;
+}
+
 storage_rocksdb::left_guard_status storage_rocksdb::get_left_guard_status() {
 	left_guard_status r;
 	pthread_mutex_lock(&this->_lg_mutex);
@@ -181,6 +192,7 @@ storage_rocksdb::left_guard_status storage_rocksdb::get_left_guard_status() {
 	r.record_missing_tolerated = this->_lg_record_missing_tolerated;
 	r.foreign_record = this->_lg_foreign_record;
 	r.identity_reason = this->_lg_identity_reason;
+	r.continuation_block = this->_lg_continuation_block;
 	pthread_mutex_unlock(&this->_lg_mutex);
 	copy_state::record cs;
 	r.record_present = this->get_copy_state(cs);
@@ -210,6 +222,7 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 	this->_cs_present = false;
 	this->_lg_foreign_record = false;
 	this->_lg_identity_reason.clear();
+	this->_lg_continuation_block.clear();
 
 	// G1: the marker
 	left_fence::marker m;
@@ -256,7 +269,9 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 	}
 	// The reserved key lives in the same DB as the record and the detail key: with the key present, the identity is proven when the
 	// COPY_ID file agrees with it, or is absent (a restore that left no marker: the copy is reported inconsistent by the open and
-	// is replaced by a verified rebuild, which a frozen copy could not take part in). Everything else on a non-empty DB (the key
+	// is replaced by a verified rebuild, which a frozen copy could not take part in). That is the freeze use only: the key travels with
+// the DB contents, so without the external file it is no independent binding to this physical copy, and nothing of this copy
+// counts as evidence for a P6 continuation (_lg_continuation_block, left_guard_continuation_evidence_ok). Everything else on a non-empty DB (the key
 	// absent or unreadable, the file unreadable, the two disagreeing) leaves the classifier unable to tell whether a record or a
 	// detail key is about this copy: fail closed. Whatever is short of both sources agreeing is reported in stats.
 	const bool both_agree = key_st == id_present && file_st == id_present && own_key_id == own_file_id;
@@ -267,6 +282,7 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 		in.identity_reason = key_st == id_present && file_st == id_present ? string("key_file_disagree")
 			: string("key_") + names[key_st] + ",file_" + names[file_st];
 		this->_lg_identity_reason = in.identity_reason;
+		this->_lg_continuation_block = "own_identity_unprovable:" + in.identity_reason;
 		if (identity_unprovable) {
 			log_warning("old master guard: this copy's own identity is not proven (%s): a copy state record or a detail key found is not taken as evidence about it", in.identity_reason.c_str());
 		}

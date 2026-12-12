@@ -283,6 +283,7 @@ protected:
 	bool _lg_record_missing_tolerated = false;
 	string _lg_identity_reason;				// non-empty: this copy's own identity was not proven at open (a source absent / unreadable / the two disagree)
 	bool _lg_foreign_record = false;		// the record found at open named another copy and was ignored
+	string _lg_continuation_block;			// non-empty: the record / detail key of this copy is not evidence for a P6 continuation (own_identity_unprovable:...)
 	uint64_t _lg_refused[8] = {0, 0, 0, 0, 0, 0, 0, 0};			// per left_guard::point
 	// the copy state record of the open copy (valid when _cs_present)
 	bool _cs_present = false;
@@ -1552,6 +1553,10 @@ public:
 	virtual string left_guard_check(int point);
 	virtual int note_role_serving();
 	virtual int note_role_replica();
+	// P6 continuation evidence: false (with the reason) when this copy's identity is not independently proven (the reserved key and the
+	// COPY_ID file both present and agreeing). Separate from the freeze state: a copy with the key but no file is not frozen (the verified
+	// rebuild / switch_to_staging replaces it) and is still never continued: the caller falls back to the rebuild / discard-before-copy.
+	bool left_guard_continuation_evidence_ok(string& why);
 	left_guard::state get_left_guard_state() const { return static_cast<left_guard::state>(this->_lg_state); }
 	bool left_fence_started() const { return this->_lg_fence_started; }
 	struct left_guard_status {
@@ -1570,6 +1575,7 @@ public:
 		bool record_missing_tolerated = false;
 		bool foreign_record = false;
 		string identity_reason;
+		string continuation_block;	// non-empty: not continuation evidence (own_identity_unprovable:<reason>)
 		bool gate_closed = false;
 		uint64_t gate_refused = 0;
 		uint64_t refused[8] = {0, 0, 0, 0, 0, 0, 0, 0};	// per left_guard::point

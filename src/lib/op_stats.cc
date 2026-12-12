@@ -488,6 +488,7 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 						_send_stat("left_guard_copy_state_missing_tolerated", lg.record_missing_tolerated ? 1 : 0);
 						_send_stat("left_guard_copy_state_foreign", lg.foreign_record ? 1 : 0);
 						_send_stat("left_guard_own_identity_unproven", lg.identity_reason.empty() ? string("-") : lg.identity_reason);
+						_send_stat("left_guard_continuation_evidence", lg.continuation_block.empty() ? string("ok") : lg.continuation_block);
 						_send_stat("left_guard_write_gate_closed"   , lg.gate_closed ? 1 : 0);
 						_send_stat("left_guard_write_gate_refused"  , lg.gate_refused);
 						_send_stat("left_guard_refused_role_master" , lg.refused[left_guard::pt_role_master]);

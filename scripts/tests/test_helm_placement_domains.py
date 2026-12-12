@@ -50,6 +50,15 @@ class PlacementDomainsTest(unittest.TestCase):
                 want = {k: WHEN[m] for k, m in declared.items() if m != "off"}
                 self.assertEqual(got, want)
 
+    def test_crd_mode_enum_is_strings(self):
+        # An unquoted `off` in the CRD is YAML 1.1 boolean false, so the API server
+        # rejected the rendered `mode: "off"` (CI 48992227351).
+        docs = self.docs(self.render("crds.install=true"))
+        crd = next(d for d in docs if d["kind"] == "CustomResourceDefinition" and d["spec"]["names"]["kind"] == "FlareCluster")
+        for ver in crd["spec"]["versions"]:
+            fd = ver["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["placement"]["properties"]["failureDomains"]
+            self.assertEqual(fd["items"]["properties"]["mode"]["enum"], ["off", "soft", "hard"])
+
     def test_defaults_are_soft_soft(self):
         cr, tsc = self.parts(self.render())
         self.assertEqual(

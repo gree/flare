@@ -200,7 +200,7 @@ spec:
                               off: not looked at. soft: a preference, warned
                               about only when a better layout exists. hard: must
                               be met when possible, critical when it cannot be.
-                            enum: [off, soft, hard]
+                            enum: ["off", soft, hard]
                 readBalance:
                   type: object
                   description: >-

@@ -213,6 +213,13 @@ structure OperatorMetrics where
   -- cluster-wide counts. Set from the committed map every reconcile.
   nodeRoles : IO.Ref (List NodeRoleSample)
 
+  -- Declared failure domains (StateMachine/PlacementDomains, design copy
+  -- placement 5): the per-partition series (seats, distinct values, unknown
+  -- seats, unresolved) and the per-domain ones, as (name, labels beyond
+  -- cluster, value). Rebuilt from scratch every pass; printed as
+  -- flare_operator_placement_<name>.
+  placementSamples : IO.Ref (List (String × String × Float))
+
   -- Counter: cluster-replication migrations aborted because a partition master
   -- changed (failover/promotion) mid-migration. The operator NEVER blocks
   -- source-cluster failover; it fail-safe aborts the migration instead (a
@@ -258,6 +265,7 @@ def initMetrics : IO OperatorMetrics := do
   let duplicateMasterClaims ← IO.mkRef 0.0
   let duplicateMasterDown ← IO.mkRef 0.0
   let nodeRoles ← IO.mkRef ([] : List NodeRoleSample)
+  let placementSamples ← IO.mkRef ([] : List (String × String × Float))
   let topologyBehindNodes ← IO.mkRef 0.0
   let topologyAheadNodes ← IO.mkRef 0.0
   let topologyUnknownNodes ← IO.mkRef 0.0
@@ -333,6 +341,7 @@ def initMetrics : IO OperatorMetrics := do
     migrationDesired := { value := migrationDesired }
     migrationAborted := { value := migrationAborted }
     nodeRoles := nodeRoles
+    placementSamples := placementSamples
   }
 
 /-! ## Metric Update Functions -/
@@ -430,6 +439,21 @@ def formatCounter (name : String) (labels : String) (value : Nat) : String :=
 /-- Format gauge in Prometheus text format -/
 def formatGauge (name : String) (labels : String) (value : Float) : String :=
   name ++ "{" ++ labels ++ "} " ++ toString value ++ "\n"
+
+/-- the placement series: HELP / TYPE for every metric, then its samples -/
+def formatPlacementSamples (labels : String) (samples : List (String × String × Float)) : String :=
+  let metrics : List (String × String) := [
+    ("partition_seats", "Seats (Master/Slave, not Down) of the partition whose value of the declared domain is known; series exist only for declared domains that are not off"),
+    ("partition_unknown_seats", "Seats of the partition whose value of the domain is unknown (Pending pod, node without the label); seats + unknown_seats is the total. A partition with an unknown seat is never judged lost"),
+    ("partition_distinct_domains", "Distinct values of the domain among the partition's located seats (only partitions with at least one located seat)"),
+    ("multicopy_min_distinct_domains", "Minimum of distinct_domains over partitions with 2 or more located seats; absent when there is none (summary for dashboards, not used by an alert)"),
+    ("unavoidable", "1 when a partition has a violation of the domain that no layout of the observed nodes avoids"),
+    ("unresolved", "1 for a partition in a raw violation of a declared domain that the operator did not resolve. Until the automatic rebalance exists every raw violation meeting the emission rule is unresolved (reason RawViolation, or NoValidPlacement when no layout avoids it); never emitted for a partition with an unknown seat; soft domains only when avoidable, except all copies on one node (any mode)"),
+    ("domain_unknown_pods", "Scheduled pods whose node lacks the declared domain label")]
+  String.join (metrics.map fun (n, help) =>
+    let full := "flare_operator_placement_" ++ n
+    s!"# HELP {full} {help}\n# TYPE {full} gauge\n"
+      ++ String.join ((samples.filter (·.1 == n)).map fun (_, l, v) => formatGauge full (labels ++ "," ++ l) v))
 
 /-- Format histogram in Prometheus text format -/
 def formatHistogram (name : String) (labels : String) (h : Histogram) : IO String := do
@@ -555,6 +579,9 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ "# HELP flare_operator_node_role Mapped node by pod, partition, role and state in the operator's committed map (1 per node); join with the pod's flared metrics\n"
   output := output ++ "# TYPE flare_operator_node_role gauge\n"
   output := output ++ formatNodeRoles labels (← metrics.nodeRoles.get)
+
+  -- declared failure domains: per-partition placement series
+  output := output ++ formatPlacementSamples labels (← metrics.placementSamples.get)
 
   -- Replica divergence: |master - slave| / master from the last probe (gauge)
   output := output ++ "# HELP flare_operator_replica_key_delta Largest master-to-slave curr_items gap as a fraction of the master's count (coarse divergence signal; equal counts do not prove equal content)\n"

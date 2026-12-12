@@ -46,6 +46,8 @@ import FlareOperatorTests.UnitTestsRestartWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsCountGate
 import FlareOperatorTests.UnitTestsPlacement
+import FlareOperatorTests.UnitTestsAssignSeats
+import FlareOperatorTests.UnitTestsPlacementDomains
 import FlareOperatorTests.UnitTestsFailover
 import FlareOperatorTests.UnitTestsNodeMove
 import FlareOperatorTests.UnitTestsNodeMoveVolume
@@ -3879,6 +3881,10 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsCountGate.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsPlacement.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsAssignSeats.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsPlacementDomains.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsFailover.results do
     check ctx name ok

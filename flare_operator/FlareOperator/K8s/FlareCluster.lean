@@ -448,6 +448,45 @@ structure ReadBalanceSpec where
   standby : List StandbySelector := []
   deriving Repr
 
+/-! ## Declared failure domains (design copy placement 2.1) -/
+
+/-- How strongly a declared failure domain is spread: `off` (not looked at),
+    `soft` (a preference, warned about only when a better layout exists),
+    `hard` (met whenever possible, critical when it cannot be). -/
+inductive DomainMode where
+  | off
+  | soft
+  | hard
+  deriving Repr, BEq, DecidableEq
+
+def DomainMode.toString : DomainMode → String
+  | .off => "off"
+  | .soft => "soft"
+  | .hard => "hard"
+
+def DomainMode.fromString? : String → Option DomainMode
+  | "off" => some .off
+  | "soft" => some .soft
+  | "hard" => some .hard
+  | _ => none
+
+/-- the node label keys the operator can spread over -/
+def hostnameKey : String := "kubernetes.io/hostname"
+def zoneKey : String := "topology.kubernetes.io/zone"
+
+/-- `spec.placement.failureDomains` as the operator uses it. Zone handling is
+    DECLARED, never inferred from node labels. `declared = false`: the CR has no
+    field (an older chart, or by hand) and the chart defaults apply
+    (hostname soft, zone soft: what the operator did before the declaration). -/
+structure PlacementSpec where
+  hostname : DomainMode := .soft
+  zone : DomainMode := .soft
+  declared : Bool := false
+  deriving Repr, BEq
+
+def PlacementSpec.origin (p : PlacementSpec) : String :=
+  if p.declared then "declared" else "defaulted"
+
 structure FlareClusterSpecView where
   partitions : Nat := 1
   replicas : Nat := 1  -- 1 Master + (N-1) Slaves per partition
@@ -455,6 +494,7 @@ structure FlareClusterSpecView where
   circuitBreaker : CircuitBreakerConfig := {}
   rocksdb : RocksdbConfigSpec := {}
   readBalance : ReadBalanceSpec := {}
+  placement : PlacementSpec := {}
   deriving Repr
 
 structure FlareClusterView where

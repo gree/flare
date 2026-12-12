@@ -137,6 +137,28 @@ def kubectlApplyManifest (manifest : String) (verb : String := "apply") : IO (Ex
       (match dial with | some (_ :: _) => some uid | _ => none) }
   if r'.externalFollowerValid then r' else r
 
+/-- `spec.placement` (design copy placement 2.1). Absent field (or no
+    `failureDomains` list) = the chart defaults, origin "defaulted". A declared
+    list gives each listed key its mode; a key that is not listed is `off`
+    (`[hostname hard]` and `[hostname hard, zone off]` are the same
+    declaration). A key listed twice: the first entry wins (the CRD refuses
+    duplicates). A mode the schema would refuse reads as `soft`. -/
+def parsePlacement (obj : Lean.Json) : PlacementSpec :=
+  match obj.getObjValD "failureDomains" |>.getArr?.toOption with
+  | none => {}
+  | some arr =>
+    let entries := arr.toList.filterMap fun j =>
+      match j.getObjValD "key" |>.getStr?.toOption with
+      | none => none
+      | some k =>
+        let mode := match j.getObjValD "mode" |>.getStr?.toOption with
+          | some ms => (DomainMode.fromString? ms).getD DomainMode.soft
+          | none => DomainMode.soft
+        some (k, mode)
+    { hostname := (entries.lookup hostnameKey).getD .off
+      zone := (entries.lookup zoneKey).getD .off
+      declared := true }
+
 /-- Parse a FlareClusterView from a Lean.Json object. -/
 private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     : Except String FlareClusterView := do
@@ -223,7 +245,8 @@ private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     spec := {
       partitions := partitions, replicas := replicas,
       clusterReplication := repl, rocksdb := rocksdb,
-      circuitBreaker := cb, readBalance := rb
+      circuitBreaker := cb, readBalance := rb,
+      placement := parsePlacement (spec.getObjValD "placement")
     }
   }
 

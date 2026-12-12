@@ -6,6 +6,7 @@
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.Flare.Protocol
 import FlareOperator.StateMachine.Placement
+import FlareOperator.StateMachine.AssignSeats
 
 namespace FlareOperator.Reconciler
 
@@ -186,6 +187,42 @@ theorem findPartitionNeedingSlavePlaced_blind (state : FlareClusterState)
   simp [findPartitionNeedingSlavePlaced, findPartitionNeedingSlaveZoneAware,
     Placement.preferNodeFreePartitions_blind]
 
+/-- The partition a joining proxy is seated in as a slave: `assignSeats` over
+    every proxy that is waiting (design copy placement 4.1), only the answer for
+    THIS proxy used — the rest is a plan the next call reproduces (the optimum is
+    unique). The declared domains decide what counts (`decl`; a CR without the
+    field is the chart defaults, hostname soft + zone soft); a domain that is
+    `off`, and a pod whose value is unknown, count for nothing. Held seats are
+    never moved. With every domain off, or no node and no zone known, it is the
+    old first-needing-partition choice. A proxy the optimum leaves without a
+    seat (more proxies than seats, another one fits better) stays a proxy: the
+    seat is taken by the proxy that fits when its turn comes.
+    `others`: the other proxies waiting (key order = map order). -/
+def pickSlavePartition (state : FlareClusterState) (decl : PlacementSpec)
+    (numPartitions maxSlaves : Nat) (zones nodes : List (String × String))
+    (candidateKey : String) (others : List String) : Option Nat :=
+  let needing := partitionsNeedingSlave state numPartitions maxSlaves
+  let hostOn := decl.hostname != .off && !nodes.isEmpty
+  let zoneOn := decl.zone != .off && !zones.isEmpty
+  if needing.isEmpty then none
+  else if !hostOn && !zoneOn then needing.head?
+  else
+    let value := fun (on : Bool) (m : List (String × String)) (k : String) =>
+      if on then m.lookup k else none
+    let mkPod := fun (k : String) =>
+      ({ key := k, node := value hostOn nodes k, zone := value zoneOn zones k } : PlacementAssign.Pod)
+    let pods := (candidateKey :: others.filter (· != candidateKey)).map mkPod
+    let held := state.nodeMap.filterMap fun (k, n) =>
+      if Placement.isSeat n then
+        some ({ partition := n.partition.toNat, node := value hostOn nodes k,
+                zone := value zoneOn zones k } : PlacementAssign.Held)
+      else none
+    let opens := needing.flatMap fun p =>
+      List.replicate (maxSlaves - slaveCountForPartition state p) p
+    let dom : PlacementAssign.Domains := { hostname := if hostOn then decl.hostname else .off,
+                                           zone := if zoneOn then decl.zone else .off }
+    (PlacementAssign.assignSeats dom pods held opens).lookup candidateKey
+
 /-- Standby test for one node key against the readBalance.standby selectors.
     podName matches the key itself or its first DNS label (the STS ordinal
     name); zone matches via the podZones mapping when topology is known
@@ -342,7 +379,10 @@ def autoAssign (state : FlareClusterState) (crd : FlareClusterView) (nodeKey : S
       (newState, newNode)
   | none =>
     -- Try Slave (enters Prepare state — reconstruction needed before Active)
-    match findPartitionNeedingSlavePlaced cleanState numPartitions maxSlaves zones nodes nodeKey with
+    let others := (cleanState.nodeMap.filter fun (k, n) =>
+      n.role == FlareRole.Proxy && n.state != FlareState.Down && k != nodeKey
+        && livePodKeys.contains k && !excludedKeys.contains k).map (·.1)
+    match pickSlavePartition cleanState crd.spec.placement numPartitions maxSlaves zones nodes nodeKey others with
     | some pIdx =>
       let newNode := { node with role := FlareRole.Slave, state := FlareState.Prepare, partition := Int.ofNat pIdx, balance := 0 }
       let part := (cleanState.lookupPartition pIdx).getD {}

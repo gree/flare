@@ -762,6 +762,31 @@ def listNodeZones : IO (List (String × String)) := do
       | [node, zone] => if zone.isEmpty then none else some (node, zone)
       | _ => none
 
+/-- K8s node name → the value of node label `key`, as listed now (design copy
+    placement 2.1: a domain's value is the LABEL, so the operator and the
+    scheduler, which spreads on the same key, agree on what "the same domain"
+    is). Nodes without the label are omitted (unknown, never guessed). An
+    unreadable list is an `.error`, not an empty list. -/
+def listNodeLabel (key : String) : IO (Except String (List (String × String))) := do
+  let path := (key.splitOn ".").foldl (init := "") fun acc part => if acc.isEmpty then part else acc ++ "\\." ++ part
+  let result ← retryConservative s!"list node label {key}" do
+    kubectl ["get", "nodes",
+             "-o", s!"jsonpath=\{range .items[*]}\{.metadata.name} \{.metadata.labels.{path}}\{\"\\n\"}\{end}"]
+  match result with
+  | .error e => return .error s!"list node label {key}: {e}"
+  | .ok output =>
+    return .ok (output.splitOn "\n" |>.filterMap fun line =>
+      match line.trim.splitOn " " with
+      | [node, v] => if v.isEmpty then none else some (node, v)
+      | _ => none)
+
+/-- nodeKey → value of the node label for every pod scheduled on a node that has
+    it (hostname domain: `kubernetes.io/hostname`) -/
+def podLabelValues (pods : List PodInfo) (nodeValues : List (String × String)) : List (String × String) :=
+  pods.filterMap fun p =>
+    if p.nodeName.isEmpty then none
+    else (nodeValues.lookup p.nodeName).map fun v => (p.toNodeKey, v)
+
 /-- nodeKey → zone for every pod scheduled on a zone-labeled node. -/
 def podZones (pods : List PodInfo) (nodeZones : List (String × String))
     : List (String × String) :=

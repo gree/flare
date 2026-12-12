@@ -58,6 +58,7 @@ import FlareOperator.StateMachine.PromotionEvidence
 import FlareOperator.StateMachine.AuthoritativeHistory
 import FlareOperator.StateMachine.MoveReadiness
 import FlareOperator.StateMachine.CountGate
+import FlareOperator.StateMachine.PlacementDomains
 import FlareOperator.K8s.CountGateBridge
 
 namespace FlareOperator
@@ -210,6 +211,10 @@ initialize moveReadinessLastRef : IO.Ref String ← IO.mkRef ""
 initialize placementCheckAtRef : IO.Ref Nat ← IO.mkRef 0
 initialize placementSeenRef : IO.Ref (String × Nat) ← IO.mkRef ("", 0)
 initialize placementLastRef : IO.Ref String ← IO.mkRef ""
+/-- the declared-domain conditions last published (a change is logged), and the
+    last `status.placementDomains` written -/
+initialize placementDomainsLastRef : IO.Ref String ← IO.mkRef ""
+initialize placementDomainsStatusRef : IO.Ref String ← IO.mkRef ""
 
 /-- durable-count gate (StateMachine/CountGate, design 5.7): when it last ran
     (mono ms), the last verdict published, and what the node guard needs between
@@ -673,6 +678,91 @@ private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (l
       Bridge.emitEvent crName ns "FlareNodeReplacementNotReady"
         s!"a cordon move may find no place: {r.message}. Add the capacity before a node is cordoned (RUNBOOK#cordon-move)" true
 
+/-- The declared failure domains (StateMachine/PlacementDomains, design copy
+    placement 2.1 / 5): the per-partition series, the conditions
+    PlacementRedundant / PlacementDomainsKnown / PlacementDomainsMismatch and
+    `status.placementDomains`. READ-ONLY like the rest of this check: nothing
+    here changes a pod, a claim or a role. Only declared domains (mode != off)
+    are looked at; a value that cannot be read is unknown, never guessed.
+    An unreadable node label list leaves the last series and conditions as they
+    are (nothing is invented from an API error). -/
+private def publishPlacementDomains (crName ns : String) (decl : PlacementSpec)
+    (st : FlareClusterState) (partitions : Nat) (pods : List PodInfo)
+    (r : Placement.Spread) (metrics : OperatorMetrics) (leaseHeld : IO Bool) : IO Unit := do
+  let doms := PlacementDomains.declared decl
+  let hostVals ← if decl.hostname == DomainMode.off then pure (some []) else
+    match ← Bridge.listNodeLabel hostnameKey with
+    | .ok l => pure (some (Bridge.podLabelValues pods l))
+    | .error e => do IO.eprintln s!"[flare-operator] placement domains: {e}"; pure none
+  let zoneVals ← if decl.zone == DomainMode.off then pure (some []) else
+    match ← Bridge.listNodeLabel zoneKey with
+    | .ok l => pure (some (Bridge.podLabelValues pods l))
+    | .error e => do IO.eprintln s!"[flare-operator] placement domains: {e}"; pure none
+  let some hv := hostVals | return
+  let some zv := zoneVals | return
+  let scheduled := pods.filterMap fun p => if p.nodeName.isEmpty then none else some (p.toNodeKey, p.nodeName)
+  let valuesOf := fun (d : String) => if d == "node" then hv else zv
+  -- a node-domain violation is avoidable where `evaluate` (the nodes the pods
+  -- could be run on) can give every copy a node of its own; a zone one when
+  -- another zone exists (the series' own shortfall is 0 otherwise)
+  let avoidable := fun (d : String) (p : Nat) =>
+    if d == "node" then r.copies.any (·.1 == p) else true
+  metrics.placementSamples.set (PlacementDomains.samples doms st partitions valuesOf scheduled avoidable)
+  unless (← leaseHeld) do return
+  -- status.placementDomains: the effective list, its origin
+  let statusJson := Lean.Json.mkObj [
+    ("origin", Lean.Json.str decl.origin),
+    ("domains", Lean.Json.arr ((PlacementDomains.effective decl).toArray.map fun (k, m) =>
+      Lean.Json.mkObj [("key", Lean.Json.str k), ("mode", Lean.Json.str m)])),
+    ("message", Lean.Json.str (PlacementDomains.specMessage decl))]
+  let sjs := statusJson.compress
+  if sjs != (← placementDomainsStatusRef.get) then
+    let patch := (Lean.Json.mkObj [("status", Lean.Json.mkObj [("placementDomains", statusJson)])]).compress
+    match ← kubectl ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=merge", "-p", patch] with
+    | .ok _ => placementDomainsStatusRef.set sjs
+    | .error e => IO.eprintln s!"[flare-operator] warning: status.placementDomains is not written: {e}"
+  -- PlacementRedundant: the node domain (a node loss)
+  let (rs, rr, rm) :=
+    if decl.hostname == DomainMode.off then
+      ("True", "NotDeclared", "the hostname domain is off: there is no node-loss rule to judge")
+    else PlacementDomains.redundantCondition (PlacementDomains.series st hv "node" partitions)
+  let _ ← Bridge.setStatusCondition crName ns "PlacementRedundant" rs rr rm
+  -- PlacementDomainsKnown: scheduled pods whose node lacks a declared label
+  let missing := doms.map fun d =>
+    let bad := PlacementDomains.unknownPods scheduled (valuesOf d.name)
+    (d.key, bad.length, (bad.map (·.2)).eraseDups.take 10)
+  let (ks, kr, km) := PlacementDomains.knownCondition missing
+  let _ ← Bridge.setStatusCondition crName ns "PlacementDomainsKnown" ks kr km
+  -- drift between the declaration and the pod template (declared only; the
+  -- operator follows the declaration and never edits the template)
+  if decl.declared then
+    match ← kubectl ["get", "statefulset", s!"{crName}-nodes", "-n", ns, "-o",
+        "jsonpath={.spec.template.spec.topologySpreadConstraints}"] with
+    | .error _ => pure ()
+    | .ok out =>
+      let cons : Option (List (String × String)) :=
+        if out.trim.isEmpty then some []
+        else match Lean.Json.parse out with
+          | .ok (Lean.Json.arr a) => some (a.toList.filterMap fun c =>
+              match (c.getObjValAs? String "topologyKey").toOption, (c.getObjValAs? String "whenUnsatisfiable").toOption with
+              | some k, some w => some (k, w)
+              | _, _ => none)
+          | _ => none
+      match cons with
+      | none => pure ()
+      | some cs =>
+        let mm := PlacementDomains.templateMismatches decl cs
+        let _ ← Bridge.setStatusCondition crName ns "PlacementDomainsMismatch"
+          (if mm.isEmpty then "False" else "True") (if mm.isEmpty then "Matches" else "TemplateDiffers")
+          (if mm.isEmpty then "the pod template's topologySpreadConstraints match spec.placement.failureDomains"
+           else String.intercalate "; " mm ++ " (the operator follows the declaration and does not edit the template)")
+  else
+    Bridge.clearStatusCondition crName ns "PlacementDomainsMismatch"
+  let sig := s!"{rs}|{rr}|{rm}|{ks}|{kr}|{km}"
+  if sig != (← placementDomainsLastRef.get) then
+    placementDomainsLastRef.set sig
+    IO.eprintln s!"[flare-operator] placement domains: PlacementRedundant {rs} {rr}: {rm}; PlacementDomainsKnown {ks} {kr}: {km}"
+
 /-- Is every partition's copies on different nodes and every master on its own
     node (StateMachine/Placement)? READ-ONLY: nothing here changes a pod, a
     claim or a role (user decision 2026-12-09: a broken layout is reported and
@@ -684,7 +774,7 @@ private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (l
     it could be avoided: the nodes the pods are on plus the nodes they could
     be run on (the cordon move's own keep conditions). -/
 private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClusterState)
-    (partitions : Nat) (metrics : OperatorMetrics) (leaseHeld : IO Bool) : IO Unit := do
+    (partitions : Nat) (decl : PlacementSpec) (metrics : OperatorMetrics) (leaseHeld : IO Bool) : IO Unit := do
   let now ← IO.monoMsNow
   let last ← placementCheckAtRef.get
   if last != 0 && now < last + 30000 then return
@@ -693,11 +783,12 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
     | .ok ps => pure ps
     | .error _ => return
   let nodes := Bridge.podNodes pods
+  let st ← stateRef.get
   if nodes.isEmpty then
     metrics.placementCopiesShareNode.set 0.0
     metrics.placementMastersShareNode.set 0.0
+    publishPlacementDomains crName ns decl st partitions pods {} metrics leaseHeld
     return
-  let st ← stateRef.get
   -- "could the clash be avoided": the nodes the pods in a clash could be run
   -- on, by the cordon move's own plan (NodeMove.placeableNodes). Read only for
   -- the pods in a clash; unreadable → the nodes the pods are on only (reports
@@ -720,6 +811,7 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
   let r := Placement.evaluate st nodes partitions reach reachKnown
   metrics.placementCopiesShareNode.set r.copies.length.toFloat
   metrics.placementMastersShareNode.set r.masters.length.toFloat
+  publishPlacementDomains crName ns decl st partitions pods r metrics leaseHeld
   let sig := if r.ok then "" else s!"{r.reason}|{r.message}"
   let (seen, n) ← placementSeenRef.get
   let n := if sig == seen then n + 1 else 1
@@ -2197,7 +2289,7 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
     (unreadyCyclesRef : IO.Ref (List (String × Nat)))
     (podKeysRef : IO.Ref (List String))
     (podAddrsRef : IO.Ref (List (String × String)))
-    (heldKeys : List String)
+    (heldKeys : List String) (placement : PlacementSpec := {})
     : IO K8sReconciler.K8sResponse := do
   match req with
   | .FetchCRD =>
@@ -2278,6 +2370,16 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
 
       -- Topology for zone-aware placement; [] on unlabeled clusters.
       let nodeZones ← Bridge.listNodeZones
+      -- the hostname domain's value of a pod is its node's kubernetes.io/hostname
+      -- LABEL (what the scheduler spreads on), and only when it is declared
+      -- (spec.placement; absent = the chart defaults): `off` is invisible
+      let placementDecl := placement
+      let nodeHosts ← if placementDecl.hostname == DomainMode.off then pure [] else
+        match ← Bridge.listNodeLabel hostnameKey with
+        | .ok l => pure l
+        | .error e =>
+          IO.eprintln s!"[flare-operator] WARNING: could not list node hostname labels ({e}) — node-aware placement disabled this cycle"
+          pure []
       -- Terminating (deletionTimestamp) pods → graceful drain in the FSM.
       -- a master the handover step saw alive this pass is not Terminating to
       -- the FSM until the next pass, when its handover has started
@@ -2585,7 +2687,7 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       pinnedSuccessorRef.set keptPins
       let ranked := pinnedFirst ++ (cls.ranked ++ failoverRanked).filter (!pinnedFirst.contains ·)
       let nPartsHolders ← desiredPartitionsRef.get
-      pure (.PodListResponse podKeys (Bridge.podZones pods nodeZones) (Bridge.podNodes pods) termKeys dataKeys unhealthyKeys heldKeys
+      pure (.PodListResponse podKeys (Bridge.podZones pods nodeZones) (Bridge.podLabelValues pods nodeHosts) termKeys dataKeys unhealthyKeys heldKeys
               (PromotionEvidence.unfitKeys cls.unfit notReadyActive sourceIneligible) cls.unproven ranked knownEmpty
               (PromotionEvidence.blockedKeys (← promotionEvidenceRef.get))
               (match ← historyStoreRef.get with
@@ -3349,6 +3451,7 @@ private partial def runReconcileFSMLoop
     match reqOpt with
     | some req =>
       let resp ← executeK8sRequest req crName ns stateRef unreadyCyclesRef podKeysRef podAddrsRef heldKeys
+        ((newState.cachedCrd.map (·.spec.placement)).getD {})
       let cs2 ← stateRef.get
       let cs2Version := cs2.nodeMapVersion
       let (nextState, nextReqOpt, moreEffects) := K8sReconciler.flareReconcileCore resp newState cs2
@@ -3367,6 +3470,7 @@ private partial def runReconcileFSMLoop
       | some nextReq =>
         -- FSM issued another request - execute it before recursing
         let nextResp ← executeK8sRequest nextReq crName ns stateRef unreadyCyclesRef podKeysRef podAddrsRef heldKeys
+          ((nextState.cachedCrd.map (·.spec.placement)).getD {})
         let cs3 ← stateRef.get
         let cs3Version := cs3.nodeMapVersion
         let (finalState, _, finalEffects) := K8sReconciler.flareReconcileCore nextResp nextState cs3
@@ -3849,7 +3953,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     return
   let heldKeys := heldKeys ++ moveHeld.filter (fun k => !heldKeys.contains k)
   runMoveReadiness crName ns metrics leaseHeldNow
-  runPlacementSpread crName ns stateRef (← crdRef.get).spec.partitions metrics leaseHeldNow
+  runPlacementSpread crName ns stateRef (← crdRef.get).spec.partitions (← crdRef.get).spec.placement metrics leaseHeldNow
   runCountGate crName ns leaseHeldNow
   nodeGuardRepairRef.set ((← ledgerRef.get).entries.filterMap (·.nodeKey))
 

@@ -1354,6 +1354,21 @@ def detectDrainingNodesPure (state : FlareClusterState) (terminatingKeys : List 
     && node.role != FlareRole.Proxy
     && node.state != FlareState.Down) |>.map Prod.fst
 
+/-- The "every copy of partition N is in one zone" log lines, by the DECLARED zone
+    mode (design copy placement 2.1.4): `off` none; `soft` an INFO line, only
+    when another zone exists to spread to; `hard` the WARNING. -/
+def zoneLogLines (zoneMode : DomainMode) (state : FlareClusterState) (numPartitions : Nat)
+    (podZones : List (String × String)) : List String :=
+  let observedZones := (podZones.map (·.2)).eraseDups.length
+  let single :=
+    if zoneMode == DomainMode.off || (zoneMode == DomainMode.soft && observedZones < 2) then []
+    else FlareOperator.Reconciler.partitionsInSingleZone state numPartitions podZones
+  single.map fun p =>
+    if zoneMode == DomainMode.hard then
+      s!"[flare-operator] WARNING: every copy of partition {p} is in one zone — a single-zone outage takes the whole partition"
+    else
+      s!"[flare-operator] INFO: every copy of partition {p} is in one zone while another zone exists (zone spread is soft) — a single-zone outage takes the whole partition"
+
 /-- Pure proxy assignment (Main.lean:323-330).
     Assigns roles to any Proxy nodes using autoAssign.
 
@@ -1923,10 +1938,14 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
       -- Persistent-violation detection: a partition whose copies all sit in
       -- one zone survives spread constraints (they place pods, not roles).
       -- Phase 1 warns; automated repair (slave migration) is future work.
-      let singleZone := FlareOperator.Reconciler.partitionsInSingleZone
-        stateWithMasters crd.spec.partitions s.podZones
-      let warnEffects := singleZone.map (fun p =>
-        FlareEffect.Log s!"[flare-operator] WARNING: every copy of partition {p} is in one zone — a single-zone outage takes the whole partition")
+      -- Zone handling is DECLARED (spec.placement, design copy placement 2.1),
+      -- never inferred from the labels: `off` = no detection, no swap, no log;
+      -- `soft` = an INFO line, and only when another zone exists to spread to
+      -- (a single-AZ cluster that declared a zone is satisfied by the only zone
+      -- there is); `hard` = the WARNING as before.
+      let zoneMode := crd.spec.placement.zone
+      let warnEffects := (zoneLogLines zoneMode stateWithMasters crd.spec.partitions s.podZones).map
+        FlareEffect.Log
       -- NOTE: the stuck-Prepare watchdog lives in the IO shell
       -- (prepareCyclesRef in Main.lean, --prepare-stuck-cycles): FSM state
       -- does not persist across ticks, so a counter here can never fire —
@@ -1936,8 +1955,9 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
       -- ≥2 slaves, donor's partition stays diverse). One swap per tick;
       -- the resulting Prepare pair blocks further repairs until it syncs.
       let (stateFinal, repairEffects) :=
-        match FlareOperator.Reconciler.findZoneRepairSwap stateWithMasters
-            crd.spec.partitions s.podZones with
+        match (if zoneMode == DomainMode.off then none
+               else FlareOperator.Reconciler.findZoneRepairSwap stateWithMasters
+                 crd.spec.partitions s.podZones) with
         | some (sKey, dKey) =>
           (FlareOperator.Reconciler.applyZoneRepairSwap stateWithMasters sKey dKey,
            [FlareEffect.Log s!"[flare-operator] zone repair: swapping slaves {sKey} ↔ {dKey} (cross-zone resync via reconstruction)"])

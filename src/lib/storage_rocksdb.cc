@@ -44,6 +44,7 @@
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include <sstream>
 #include <map>
 #include <vector>
 
@@ -100,6 +101,7 @@ const char* const storage_rocksdb::kBulkPendingKey = "__flare_bulk_pending";
 const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_binding";
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
 const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
+const char* const storage_rocksdb::kCountRecordKey = "__flare_count_record";
 const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
@@ -115,7 +117,7 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
 		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
 		|| key == kReplHandoverDoneKey
-		|| key == kUserWriteStateKey;
+		|| key == kUserWriteStateKey || key == kCountRecordKey;
 }
 // }}}
 
@@ -196,6 +198,7 @@ storage_rocksdb::storage_rocksdb(
 	_rebuild_stale_discarded(0),
 	_corrupted(false),
 	_curr_items(0),
+	_count_exact(false),
 	_resync_failure_count(0),
 	_resync_failure_threshold(0),
 	_wal_max_batch_bytes(0),
@@ -1211,22 +1214,92 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 	return r;
 }
 
-void storage_rocksdb::_seed_curr_items_by_scan(const char* why) {
-	uint64_t exact = 0;
+void storage_rocksdb::_write_count_record() {
+	if (!this->_count_record_on_close || this->_db == NULL || this->_staging) {
+		return;
+	}
+	if (!this->_count_exact) {
+		// the count is not known exact: no record, and none left behind that
+		// a later open could take for one
+		rocksdb::Status ds = this->_db->Delete(rocksdb::WriteOptions(), kCountRecordKey);
+		if (!ds.ok()) {
+			log_warning("count record: stale record not deleted (%s); its sequence no longer matches, the next open scans", ds.ToString().c_str());
+		}
+		return;
+	}
+	// close() runs after the request threads stopped, so nothing writes
+	// between the three steps. The order matters: the sequence is read FIRST,
+	// so a write that slipped in would move the record's own sequence away
+	// from the one it states and the record would never be trusted.
+	const uint64_t seq = this->_db->GetLatestSequenceNumber();
+	const uint64_t count = this->_curr_items.fetch();
+	string copy_id;
+	this->_db->Get(this->_read_options, kCopyIdKey, &copy_id);
+	std::ostringstream v;
+	v << count << " " << (seq + 1) << " " << copy_id;
+	rocksdb::WriteOptions wo;
+	rocksdb::Status s = this->_db->Put(wo, kCountRecordKey, v.str());
+	if (!s.ok()) {
+		log_warning("count record: not written (%s); the next open scans", s.ToString().c_str());
+	}
+}
+
+bool storage_rocksdb::_read_count_record(uint64_t& count) {
+	if (this->_staging) {
+		return false;
+	}
+	string v;
+	if (!this->_db->Get(this->_read_options, kCountRecordKey, &v).ok()) {
+		return false;
+	}
+	std::istringstream in(v);
+	unsigned long long c = 0, seq = 0;
+	if (!(in >> c >> seq) || seq != this->_db->GetLatestSequenceNumber()) {
+		return false;
+	}
+	string copy_id;
+	in >> copy_id;
+	string now_id;
+	this->_db->Get(this->_read_options, kCopyIdKey, &now_id);
+	if (copy_id != now_id) {
+		return false;
+	}
+	count = c;
+	return true;
+}
+
+/**
+ *	Exact number of live (non-reserved) keys of the data family, on one
+ *	snapshot. RocksDB 8.x resolves every blob while an iterator moves (there
+ *	is no key-only iterator for a blob family, no allow_unprepared_value), so
+ *	the cost is one blob read per key. Cutting the key space into ranges read
+ *	by several threads was measured and did not help (device-bound, see
+ *	docs/safety-evidence.json EV-17 note), so this stays one pass. false: a
+ *	read failed.
+ */
+bool storage_rocksdb::_count_live_keys(uint64_t& out) {
+	out = 0;
 	rocksdb::ReadOptions ro = this->_read_options;
 	ro.fill_cache = false;
 	rocksdb::Iterator* it = this->_db->NewIterator(ro);
 	for (it->SeekToFirst(); it->Valid(); it->Next()) {
 		if (!is_reserved_key(it->key().ToString())) {
-			exact++;
+			out++;
 		}
 	}
-	const bool ok = it->status().ok();
+	const bool ok = it->status().ok() && !this->_count_scan_fail_for_test;
 	delete it;
+	return ok;
+}
+
+void storage_rocksdb::_seed_curr_items_by_scan(const char* why) {
+	uint64_t exact = 0;
+	const bool ok = this->_count_live_keys(exact);
 	this->_curr_items.sub(this->_curr_items.fetch());
 	if (ok && exact > 0) {
 		this->_curr_items.add(exact);
 	}
+	this->_count_exact = ok;
 	log_notice("curr_items seeded by an exact scan (%s): %llu live key(s)%s", why, (unsigned long long)exact, ok ? "" : " (scan FAILED -> 0)");
 }
 
@@ -1939,24 +2012,28 @@ int storage_rocksdb::open() {
 	// empty-master guard, the acceptance suite — read it as data loss).
 	// The scan is O(n) at boot only (fill_cache=false), the same routine a
 	// snapshot swap already runs on a full copy; its duration is logged.
-	{
+	// One exception, also exact: a copy that was closed cleanly carries the
+	// count it closed with, valid only while its sequence number is still the
+	// latest (see _write_count_record). Then nothing needs reading: an open of
+	// a large copy no longer scans every value (the iterator resolves each
+	// blob). After a crash the record does not match and the scan below runs.
+	uint64_t recorded = 0;
+	if (this->_read_count_record(recorded)) {
+		this->_curr_items.sub(this->_curr_items.fetch());
+		if (recorded > 0) {
+			this->_curr_items.add(recorded);
+		}
+		this->_count_exact = true;
+		log_notice("curr_items seeded from the clean-shutdown record: %llu live key(s), no scan", (unsigned long long)recorded);
+	} else {
 		struct timeval t0, t1;
 		gettimeofday(&t0, NULL);
 		uint64_t exact = 0;
-		rocksdb::ReadOptions ro = this->_read_options;
-		ro.fill_cache = false;
-		rocksdb::Iterator* it = this->_db->NewIterator(ro);
-		for (it->SeekToFirst(); it->Valid(); it->Next()) {
-			if (!is_reserved_key(it->key().ToString())) {
-				exact++;
-			}
-		}
-		const bool scan_ok = it->status().ok();
-		delete it;
+		const bool scan_ok = this->_count_live_keys(exact);
 		gettimeofday(&t1, NULL);
 		const long ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_usec - t0.tv_usec) / 1000L;
 		if (!scan_ok) {
-			log_warning("curr_items seed: the open-time key scan failed (%s) -> seeding 0; the count is rebuilt by writes only", it == NULL ? "" : "iterator error");
+			log_warning("curr_items seed: the open-time key scan failed -> seeding 0; the count is rebuilt by writes only", 0);
 			exact = 0;
 		} else {
 			log_notice("curr_items seeded by an exact scan: %llu live key(s) in %ld ms", (unsigned long long)exact, ms);
@@ -1965,6 +2042,7 @@ int storage_rocksdb::open() {
 		if (exact > 0) {
 			this->_curr_items.add(exact);
 		}
+		this->_count_exact = scan_ok;
 	}
 
 	// A staging copy made from received checkpoint files: what history do
@@ -2093,6 +2171,7 @@ int storage_rocksdb::close() {
 		this->iter_end();
 	}
 
+	this->_write_count_record();
 	this->_close_db();
 
 	log_debug("storage close", 0);
@@ -2751,6 +2830,8 @@ int storage_rocksdb::truncate(int b) {
 	// drift, but the storage error listener escalates anyway.
 	if (r == 0) {
 		this->_curr_items.sub(this->_curr_items.fetch());
+	} else {
+		this->_count_exact = false;
 	}
 
 	// Advance the epoch BEFORE releasing the whole-lock, so no reader can
@@ -4997,17 +5078,13 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 		// the right trade (and it doubles as a read-through of the fresh DB).
 		{
 			uint64_t exact = 0;
-			rocksdb::ReadOptions ro = this->_read_options;
-			ro.fill_cache = false;
-			rocksdb::Iterator* it = this->_db->NewIterator(ro);
-			for (it->SeekToFirst(); it->Valid(); it->Next()) {
-				if (!is_reserved_key(it->key().ToString())) {
-					exact++;
-				}
-			}
-			delete it;
+			const bool scan_ok = this->_count_live_keys(exact);
 			this->_curr_items.sub(this->_curr_items.fetch());
-			if (exact > 0) this->_curr_items.add(exact);
+			if (scan_ok && exact > 0) this->_curr_items.add(exact);
+			this->_count_exact = scan_ok;
+			if (!scan_ok) {
+				log_warning("snapshot install: the exact key scan failed -> count 0, not exact; no count record at close", 0);
+			}
 		}
 
 		this->_clear_header_cache();
@@ -5488,6 +5565,7 @@ int storage_rocksdb::_emergency_reopen_empty(const char* who) {
 		return -1;
 	}
 	this->_curr_items.sub(this->_curr_items.fetch());
+	this->_count_exact = false;
 	this->_clear_header_cache();
 	this->_corrupted = false;
 	log_err("%s: reopen failed but recovered on an EMPTY DB (local backups pruned to free space); reconstruction must reseed", who);
@@ -5521,6 +5599,7 @@ int storage_rocksdb::hard_reset() {
 		}
 		// Empty DB: reset the live-key counter and clear the corruption latch.
 		this->_curr_items.sub(this->_curr_items.fetch());
+		this->_count_exact = false;
 		this->_clear_header_cache();
 		this->_corrupted = false;
 		this->_hard_reset.incr();
@@ -5613,6 +5692,7 @@ int storage_rocksdb::quarantine_reset(string& moved_to) {
 			}
 		}
 		this->_curr_items.sub(this->_curr_items.fetch());
+		this->_count_exact = false;
 		this->_clear_header_cache();
 		this->_corrupted = false;
 		this->_hard_reset.incr();

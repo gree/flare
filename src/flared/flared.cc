@@ -27,6 +27,9 @@
  *	$Id$
  */
 #include <cstring>
+#include <ctime>
+#include <string>
+#include <pthread.h>
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -235,6 +238,63 @@ flared::~flared() {
 // }}}
 
 // {{{ public methods
+namespace {
+/**
+ *	Refreshes the "alive, still starting" marker while flared opens its
+ *	storage and does not listen yet. Stopped (and the marker removed) by stop()
+ *	or the destructor; gives up refreshing after startup_marker_max_sec.
+ */
+class startup_marker_beat {
+public:
+	static const unsigned startup_marker_max_sec = 3600;
+	explicit startup_marker_beat(const char* path) : _path(path), _stop(false), _started(false) {
+		pthread_mutex_init(&this->_mutex, NULL);
+		pthread_cond_init(&this->_cond, NULL);
+		cluster::write_first_index_marker(this->_path.c_str(), time(NULL));
+		this->_started = (pthread_create(&this->_thread, NULL, &startup_marker_beat::_run, this) == 0);
+		if (!this->_started) {
+			unlink(this->_path.c_str());
+		}
+	}
+	~startup_marker_beat() { this->stop(); }
+	void stop() {
+		if (this->_started) {
+			pthread_mutex_lock(&this->_mutex);
+			this->_stop = true;
+			pthread_cond_signal(&this->_cond);
+			pthread_mutex_unlock(&this->_mutex);
+			pthread_join(this->_thread, NULL);
+			this->_started = false;
+			unlink(this->_path.c_str());
+		}
+	}
+private:
+	static void* _run(void* arg) {
+		startup_marker_beat* self = static_cast<startup_marker_beat*>(arg);
+		const time_t begin = time(NULL);
+		pthread_mutex_lock(&self->_mutex);
+		while (!self->_stop && (unsigned)(time(NULL) - begin) < startup_marker_max_sec) {
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_sec += 5;
+			pthread_cond_timedwait(&self->_cond, &self->_mutex, &ts);
+			if (self->_stop) {
+				break;
+			}
+			cluster::write_first_index_marker(self->_path.c_str(), time(NULL));
+		}
+		pthread_mutex_unlock(&self->_mutex);
+		return NULL;
+	}
+	std::string _path;
+	bool _stop;
+	bool _started;
+	pthread_t _thread;
+	pthread_mutex_t _mutex;
+	pthread_cond_t _cond;
+};
+}
+
 /**
  *	flared application startup procs
  */
@@ -336,8 +396,11 @@ int flared::startup(int argc, char **argv) {
 		// A new cluster's operator that waits for the first-build approval
 		// answers every request with "SERVER_ERROR first_build_approval_pending".
 		// Only that exact answer to the first registration makes flared wait and
-		// retry; a refused or timed-out connection and any other answer exit as
-		// before (an existing cluster, an operator that is merely unreachable).
+		// retry; any other answer exits as before. A connection that cannot be
+		// made (refused, timed out, unreachable: a new pod whose IP the network
+		// policy has not admitted yet, an operator that is restarting) is also
+		// waited out; the wait is bounded absolutely (every connect of it, the
+		// first included, has a deadline), see cluster::first_index_connect_budget_ms.
 		this->_cluster->set_wait_first_index_connect(true);
 		// SIGTERM/SIGINT end the wait at once (the handler only sets the request)
 		this->_cluster->set_first_index_stop(boost::bind(&app::is_shutdown_requested, this));
@@ -345,16 +408,10 @@ int flared::startup(int argc, char **argv) {
 																		 ini_option_object().get_proxy_prior_netmask()) < 0) {
 			return -1;
 		}
-		// Listen only AFTER the registration reply was applied. A node-map
-		// send that reached this process earlier — connected into the listen
-		// backlog while `node add` waited — was applied once the running loop
-		// started, i.e. AFTER the registration reply (held as version 0), so
-		// the older map won (topology-authority test 8, CI 38098999795 with
-		// the operator's PublicationGate). Refused instead, that send stays
-		// unconfirmed and the operator's next pass publishes the live map.
-		if (this->_listen() < 0) {
-			return -1;
-		}
+		// The listening sockets are opened later, AFTER the registration
+		// reply was applied AND the storage is open (see below): neither a
+		// client nor an operator send can then hang in the kernel backlog of
+		// a process that is not serving yet.
 	}
 #else
 	if (this->_cluster->startup_node(ini_option_object().get_index_servers(),
@@ -442,6 +499,27 @@ int flared::startup(int argc, char **argv) {
 		log_err("unknown storage type [%s]", ini_option_object().get_storage_type().c_str());
 		return -1;
 	}
+	// Opening a large copy can take minutes (WAL replay, the count seed), and
+	// nothing listens yet: the marker the chart's liveness probe accepts while
+	// it is fresh says "alive, still starting". It is refreshed by a beat
+	// thread for at most startup_marker_max_sec, so an open that never returns
+	// is still restarted by liveness in the end.
+#ifdef ENABLE_K8S_OPERATOR
+	startup_marker_beat beat(cluster::first_index_wait_marker);
+#endif
+	// TEST SEAM (E2E only): while the file named by FLARE_TEST_STORAGE_OPEN_HOLD_FILE
+	// exists the storage open waits (SIGTERM ends it), the slow open of a large
+	// copy made deterministic: liveness must not kill the pod, nothing listens.
+	{
+		const char* hold = getenv("FLARE_TEST_STORAGE_OPEN_HOLD_FILE");
+		struct stat hsb;
+		if (hold != NULL && hold[0] != '\0' && stat(hold, &hsb) == 0) {
+			log_warning("storage open held by FLARE_TEST_STORAGE_OPEN_HOLD_FILE (test seam)", 0);
+			while (stat(hold, &hsb) == 0 && !this->is_shutdown_requested()) {
+				usleep(100000);
+			}
+		}
+	}
 	if (this->_storage->open() < 0) {
 		return -1;
 	}
@@ -452,6 +530,21 @@ int flared::startup(int argc, char **argv) {
 	// deferred until the storage exists — run it now or the node sits in
 	// prepare forever.
 	this->_cluster->run_boot_shift();
+#ifdef ENABLE_K8S_OPERATOR
+	// Listen only AFTER the registration reply was applied (a node-map send
+	// that reached this process earlier — connected into the listen backlog
+	// while `node add` waited — was applied after the reply, so the older map
+	// won: topology-authority test 8) and AFTER the storage is open (a client
+	// that connected during a long open hung until it finished). Refused
+	// instead, the send stays unconfirmed and the operator's next pass
+	// publishes the live map; a client gets a prompt refusal and retries.
+	if (this->_listen() < 0) {
+		return -1;
+	}
+#endif
+#ifdef ENABLE_K8S_OPERATOR
+	beat.stop();
+#endif
 
 	// creating alarm thread in advance
 	shared_thread th_alarm = this->_other_thread_pool->get(thread_pool::thread_type_alarm);

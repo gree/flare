@@ -567,13 +567,17 @@ spec:
             - name: data
               mountPath: /data
             {{- end }}
-          # Liveness: the port answers, OR flared is waiting for its first
-          # index connection (a new cluster's operator may wait for the
-          # first-build approval without serving its index; flared listens only
-          # after it registered). The marker exists only during that wait and
-          # holds the time of flared's last attempt step: the probe accepts it
-          # only while younger than 60 s, so a stalled attempt (a resolver
-          # that does not answer) does not pass liveness forever.
+          # Liveness: the port answers, OR flared has not started serving yet:
+          # it waits for its first index connection (a new cluster's operator
+          # may wait for the first-build approval without serving its index)
+          # or opens its storage (minutes for a large copy). flared listens
+          # only after both, so the port is refused until then. The marker
+          # exists only during that time and holds the time of flared's last
+          # beat: the probe accepts it only while younger than 60 s, so a
+          # stalled attempt (a resolver that does not answer) does not pass
+          # liveness forever, and flared stops beating after an hour of
+          # opening. Once flared serves the marker is gone and a hung flared
+          # fails the port check as before.
           livenessProbe:
             exec:
               command:

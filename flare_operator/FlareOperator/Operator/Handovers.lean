@@ -1581,7 +1581,36 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- commit, so it is never handed over losslessly (fail closed)
       let succCls ← if e.phase == .requested then handoverSuccessorClass st e.successor succOut
         else pure (PromotionEvidence.Class.unknown "not read after the demote")
-      let succR3 := succCls == .eligible
+      -- a handover started again after its demote (the old master's pod is
+      -- terminating: no V1', V1 stays) has only the old master's Master/Down
+      -- placeholder in the map: no copy can read `eligible` against it. The
+      -- successor is then accepted on the barrier's evidence (its WAL cursor
+      -- is the old master's last sequence, same epoch and master_id, nothing
+      -- in flight) and the handover's own class rule, never on `eligible`
+      let redemoted := e.phase == .requested && e.v1.isSome && e.gen == 0
+      let redemoteWhy : Option String ← if !redemoted || succCls == .eligible then pure none else do
+        let sts := (succOut.map PromotionEvidence.parseStats).getD {}
+        let src : HistoryContinuation.SourceObs := {
+          latestSeq := oldOut.bind (statNat · "rocksdb_latest_sequence_number"),
+          epoch := oldOut.bind (statStr · "rocksdb_source_epoch"),
+          masterId := oldOut.bind (statStr · "rocksdb_master_id"),
+          boot := oldOut.bind (statNat · "reconstruction_boot_id") }
+        let fs := succOut.bind (statStr · "repl_follow_state")
+        let bnd := contBinding pods e.successor succOut
+        let readyK := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
+        let r : HistoryContinuation.ReplicaObs := {
+          key := e.successor, bindingAtStart := bnd, bindingNow := bnd,
+          cursor := succOut.bind (statNat · "rocksdb_repl_last_lsn"), followState := fs,
+          needsRebuild := fs == some "needs_rebuild",
+          epoch := succOut.bind (statStr · "rocksdb_source_epoch"), masterId := succOut.bind (statStr · "rocksdb_master_id"),
+          inFlightFromOld := oldOut.bind (statDest · "proxy_write_in_flight" e.successor),
+          activeSlave := (st.lookupNode e.successor).any fun n =>
+            n.role == FlareRole.Slave && n.partition == Int.ofNat e.partition && n.state == FlareState.Active,
+          ready := readyK.contains e.successor, r3Eligible := PromotionEvidence.handoverCommitAllows succCls,
+          partialCopy := sts.copyPartial == some 1, quarantined := sts.quarantined == some 1,
+          repairPending := repairDests.contains e.successor }
+        pure (HandoverDrive.redemoteWhy e (PromotionEvidence.handoverCommitAllows succCls) src r)
+      let succR3 := succCls == .eligible || (redemoted && redemoteWhy.isNone)
       let succBinding := match succPod, succOut with
         | some sp, some out =>
           let b := PromotionEvidence.bindingOf (some sp.uid) (some out)
@@ -1628,6 +1657,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         -- Active slave) and no other slave accepted (the re-pick above):
         -- logged like the drain's own safe stop (CI 40858711976, copy-identity 13)
         heldMsg := some s!"[flare-operator] CRITICAL: HANDOVER p{e.partition}: draining master {e.oldMaster} has NO promotable successor yet — {e.successor} is not an Active, Ready slave without a pending repair and no other slave is accepted; the master is kept (no demote)"
+      else if redemoted && succEligible && !succR3 then
+        heldMsg := some s!"[flare-operator] HANDOVER p{e.partition}: started again after the demote (old master {e.oldMaster} is terminating, V1 stays, no rollback map): {e.successor} reads {succCls.label} and is not accepted yet: {redemoteWhy.getD "?"}"
       else if e.phase == .requested && succEligible && !succR3 then
         heldMsg := some s!"[flare-operator] CRITICAL: HANDOVER p{e.partition}: draining master {e.oldMaster} has NO promotable successor yet — {e.successor} reads {succCls.label}; the master is kept (no demote) until it reads eligible"
       else if e.phase == .requested && succEligible && succBinding.isNone then

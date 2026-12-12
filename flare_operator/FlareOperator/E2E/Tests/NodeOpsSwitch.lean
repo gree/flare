@@ -736,6 +736,31 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                 return containsSubstr (← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 20000) "HANDOVER p0 done"
               let l ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 20000
               for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain" || containsSubstr x "ledger restored") do c.art "operator-handover.txt" x
+              -- observed, not reconstructed (the diagnostics keep only a tail of
+              -- the operator log: 48948502130 / 48948507001 showed no HANDOVER
+              -- line of the takeover): both leaders' whole logs are saved and
+              -- the takeover's lines are printed whatever the result, with
+              -- the new leader's timestamps
+              let lNew ← match ← kubectl ["logs", opPod, "-n", ns, "-c", "flare-operator", "--timestamps", "--tail=-1"] with
+                | .ok o => pure o
+                | .error _ => pure ""
+              let prevAll ← match ← kubectl ["logs", opPod, "-n", ns, "-c", "flare-operator", "--previous", "--timestamps", "--tail=-1"] with
+                | .ok o => pure o
+                | .error _ => pure ""
+              c.art "operator-old-leader-full.txt" prevAll
+              c.art "operator-new-leader-full.txt" lNew
+              let keys := ["handover", "takeover", "ledger", "lease", "r3", "promotion", "failover", "last resort", "withheld", "went away", "halted", "critical", "map committed", "refused", "window"]
+              let seenNew := (lNew.splitOn "\n").filter fun x => keys.any fun k => containsSubstr x.toLower k
+              c.art "operator-new-leader-lines.txt" ("\n".intercalate seenNew)
+              if seenNew.isEmpty then c.art "operator-handover.txt" "(the new leader's log has no handover / takeover / lease / R3 / promotion line)"
+              if !done || checkFail.isSome then
+                c.event s!"the next leader's log: {(lNew.splitOn "\n").length} line(s), {seenNew.length} takeover / handover / lease / R3 / promotion line(s); the old leader's log: {(prevAll.splitOn "\n").length} line(s)"
+                let seenOld := (prevAll.splitOn "\n").filter fun x => keys.any fun k => containsSubstr x.toLower k
+                for x in seenOld.drop (seenOld.length - (min seenOld.length 120)) do c.event s!"old leader: {x.take 600}"
+                for x in seenNew.take 300 do c.event s!"new leader: {x.take 600}"
+                if seenNew.length > 300 then
+                  c.event s!"new leader: ... {seenNew.length - 300} more line(s) in operator-new-leader-lines.txt; the last 100:"
+                  for x in (seenNew.drop (seenNew.length - 100)) do c.event s!"new leader: {x.take 600}"
               if !done then
                 checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ "the next leader did not finish the handover within 240 s (see operator-handover.txt)")
               opDetail := s!"delete accepted; lease taken mid-handover; old leader stopped and exited; handover finished by the next leader={done}"

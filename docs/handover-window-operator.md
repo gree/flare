@@ -199,6 +199,34 @@ entry's UID that is not terminating gets V1' as before; a **terminating** pod
 not listed under the UID (gone, replaced, unreadable) gets nothing this tick (the
 step's own rule, `noRollback` + the failover rules, applies next tick).
 
+**The legacy handover that starts again after its demote (S10, tmpfs).** The legacy
+ordered handover (generation 0) that is rolled back to a terminating old master
+starts again from `requested` with the next attempt and **V1 kept** (`restartAfterDemote`):
+the old master is already the Master/Down placeholder. The `requested` step demanded
+the successor's R3 reading `eligible` (`handoverSuccessorOk`), and `eligible` needs a
+master in the map (`partitionHasMaster`: an Active one; the placeholder is Down), so
+no copy could ever pass: the entry waited `startMs` (30 s), aborted, was handed over
+again, three times, and left the partition to the failover once the old pod was gone
+(its last resort needs the ex-master read empty or the wait expired). Observed in
+E2E 48948502130 / 48948507001 (S10 on tmpfs: the cut makes the first attempt's drain
+unclean, the old master's pod stays terminating for its whole preStop drain, the next
+leader never reaches "HANDOVER p0 done"); the first attempt's unclean drain is timing
+(the PVC variant and 348760a1 passed with a clean one). For such an entry
+(`requested`, V1 recorded, no generation) the successor is accepted on the evidence
+the history continuation's barrier asks of a replica after V1
+(`HandoverDrive.redemoteWhy`, which reuses `HistoryContinuation.excluded`): the old
+master's last sequence L is read, the successor's WAL follow cursor equals L with the
+same source epoch and master_id, nothing is in flight from the old master to it, no
+partial or quarantined copy, no repair pending, an Active Ready slave, a complete
+binding, and its class passes the handover's own commit rule
+(`PromotionEvidence.handoverCommitAllows`: never forbidden or unknown). A successor
+behind L (a follower cut off before the demote) is not accepted: the entry waits, with
+the reason in the log (`HANDOVER pN: started again after the demote ... not accepted
+yet: why`). The step then demotes again (V1 re-sent, fresh counters) and only a clean
+drain promotes (`drainProven`), unchanged. A first attempt, a window entry and every
+other phase keep the `eligible` rule or their own sequence. Unit tests:
+`UnitTestsHandoverWindowProto` (S10 tmpfs).
+
 **Unknown old UID.** A ledger entry without `oldUid` (legacy / damaged ledger;
 `Entry.fromJson?` yields "") cannot tell a same-name replacement pod from the old
 master. It is never "the same incarnation": every comparison of the old identity

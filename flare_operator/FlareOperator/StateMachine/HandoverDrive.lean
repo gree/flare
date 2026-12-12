@@ -8,8 +8,36 @@
   everything here is a function of its arguments.
 -/
 import FlareOperator.StateMachine.Handover
+import FlareOperator.StateMachine.HistoryContinuation
 
 namespace FlareOperator.HandoverDrive
+
+/-- A legacy ordered handover that STARTED AGAIN after its demote (`restartAfterDemote`:
+    the old master's pod is terminating, so no rollback map V1' — V1 stays). The
+    partition then has only the old master's Master/Down placeholder, and no
+    copy can read R3 `eligible` against it (`eligible` needs a master in the map:
+    the entry waited in `requested` for a reading that cannot come, attempt
+    after attempt, until the old pod was gone and the failover's last resort
+    seated the successor minutes later: E2E 48948502130 / 48948507001, S10 on
+    tmpfs). What the successor needs to show instead is what the history
+    continuation's barrier asks of a replica after V1: the old master (applied
+    V1, writes nothing now) has a last sequence L, and the successor's WAL
+    follow cursor equals L, with the same source epoch and master_id, nothing in
+    flight from the old master to it, no partial or quarantined copy. `classOk`
+    = its promotion class passes the handover's own commit rule
+    (`PromotionEvidence.handoverCommitAllows`: never forbidden / unknown).
+    `none` = accepted; `some why` = not yet (the entry stays in `requested`).
+    Only for an entry with V1 recorded and no generation (the window's re-handover
+    has its own sequence). -/
+def redemoteWhy (e : FlareOperator.Handover.Entry) (classOk : Bool) (src : HistoryContinuation.SourceObs)
+    (r : HistoryContinuation.ReplicaObs) : Option String :=
+  if e.phase != FlareOperator.Handover.Phase.requested || e.v1.isNone || e.gen != 0 then some "not a handover started again after its demote"
+  else if !classOk then some "its promotion class is forbidden or unknown (not accepted by the handover's commit rule)"
+  else HistoryContinuation.excluded src src.latestSeq src.latestSeq r
+
+def redemoteAccepts (e : FlareOperator.Handover.Entry) (classOk : Bool) (src : HistoryContinuation.SourceObs)
+    (r : HistoryContinuation.ReplicaObs) : Bool :=
+  (redemoteWhy e classOk src r).isNone
 
 /-- How long the prepare waits for followers a few sequences behind the old
     master's last sequence L to drain that tail (flared keeps following the

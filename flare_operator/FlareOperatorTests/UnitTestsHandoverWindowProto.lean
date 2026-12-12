@@ -515,6 +515,63 @@ def results : List (String × Bool) := Id.run do
                 && (Handover.Entry.fromJson? ({ e with gen := 0, winDropped0 := none, winFailed0 := none, winL := none, winDiscarded := false } : Handover.Entry).toJson).map (·.gen) == some 0
                 && !(({ partition := 1, oldMaster := "a", successor := "b" } : Handover.Entry).toJson.compress.contains 'g' && false)
                 && (({ partition := 1, oldMaster := "a", successor := "b" } : Handover.Entry).toJson.compress.splitOn "\"gen\"").length == 1)]
+  -- ── S10 on tmpfs (E2E 48948502130 / 48948507001): the legacy handover started again after its demote
+  -- A legacy entry demoted (V1 = 8), the cut made the drain unclean (failed 4 > 1), the old master's pod
+  -- is terminating (no V1'): the next attempt starts from `requested` with V1 in effect. In the map only the
+  -- Master/Down placeholder is left, so no copy reads R3 `eligible` (the step waited its startMs, three
+  -- times, and gave the partition to the failover's last resort once the pod was gone).
+  let cfgL : Handover.Config := {}
+  let dem : Handover.Entry := { base with gen := 0, phase := .demoting, v1 := some 8, attempt := 1, demotedMs := 1000, startedMs := 900,
+                                          oldBoot := some 77, dropped0 := some 0, failed0 := some 1, oldUid := "uo" }
+  let obsD : Handover.Obs := { nowMs := 20000, successorEligible := true, oldMapVersion := some 8, oldBoot := some 77,
+                               inFlightToSuccessor := some 0, droppedToSuccessor := some 0, failedToSuccessor := some 4, successorR3 := false }
+  let (drn, _) := Handover.step cfgL dem obsD
+  let (ab1, act1) := Handover.step cfgL drn obsD
+  let again := Handover.restartAfterDemote ab1 "s:2" 21000
+  let waitObs : Handover.Obs := { obsD with nowMs := 25000, successorR3 := false, successorBinding := some "u|b|c" }
+  let (stuck, stuckAct) := Handover.step cfgL again waitObs
+  let (late, _) := Handover.step cfgL again { waitObs with nowMs := 21000 + cfgL.startMs }
+  r := r ++ [("S10 tmpfs: the unclean drain aborts the first attempt, the terminating old master gets no V1', the next attempt starts from requested with V1 kept; while the successor is not accepted the step only waits and, after startMs, aborts again (the observed loop)",
+              drn.phase == .draining && ab1.phase == .aborted && act1 == .send
+                && Handover.rollbackGuard ab1 true true == .reHandover
+                && again.phase == .requested && again.v1 == some 8 && again.attempt == 2
+                && stuck.phase == .requested && stuckAct == .none
+                && late.phase == .aborted)]
+  let srcL : HistoryContinuation.SourceObs := { latestSeq := some 500, epoch := some "3:e", masterId := some "m", boot := some 77 }
+  let succL : HistoryContinuation.ReplicaObs := { key := "s:2", bindingAtStart := some "u|b|c", bindingNow := some "u|b|c", cursor := some 500,
+                                                  followState := some "following", epoch := some "3:e", masterId := some "m",
+                                                  inFlightFromOld := some 0, activeSlave := true, ready := true, r3Eligible := true }
+  let okRe := HandoverDrive.redemoteAccepts again true srcL succL
+  r := r ++ [("S10 tmpfs: a successor whose WAL cursor is the old master's last sequence (same epoch and master_id, nothing in flight, class passes the handover's commit rule) is accepted after the demote; the step then demotes again (V1 re-sent, fresh counters) and the clean drain promotes it (drainProven)",
+              okRe
+                && (HandoverDrive.redemoteWhy again true srcL succL).isNone
+                && (let (d2, a2) := Handover.step cfgL again { waitObs with successorR3 := okRe, oldBoot := some 77, droppedToSuccessor := some 9, failedToSuccessor := some 12 }
+                    d2.phase == .demoting && a2 == .send && d2.dropped0 == some 9 && d2.failed0 == some 12 && d2.v1 == some 8
+                      && (let d3 := { d2 with v1 := some 9 }
+                          let (dr, _) := Handover.step cfgL d3 { waitObs with nowMs := 26000, oldMapVersion := some 9, oldBoot := some 77, droppedToSuccessor := some 9, failedToSuccessor := some 12, successorR3 := true }
+                          let (pr, pa) := Handover.step cfgL dr { waitObs with nowMs := 26500, oldMapVersion := some 9, oldBoot := some 77, inFlightToSuccessor := some 0, droppedToSuccessor := some 9, failedToSuccessor := some 12, successorR3 := true }
+                          dr.phase == .draining && pr.phase == .promoting && pr.drainProven && pa == .send)))]
+  r := r ++ [("S10 tmpfs: a successor behind the old master's last sequence, on another epoch or master_id, with forwards in flight, not following (needs_rebuild or unreadable), a binding that is unreadable, or a forbidden / unknown class is NOT accepted (the cut-off follower the R3 note warns of): the entry keeps waiting",
+              !HandoverDrive.redemoteAccepts again true srcL { succL with cursor := some 499 }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with cursor := none }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with epoch := some "2:e" }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with masterId := some "other" }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with inFlightFromOld := some 1 }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with inFlightFromOld := none }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with followState := some "needs_rebuild", needsRebuild := true }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with followState := some "disconnected" }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with bindingNow := none }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with partialCopy := true }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with repairPending := true }
+                && !HandoverDrive.redemoteAccepts again true srcL { succL with ready := false }
+                && !HandoverDrive.redemoteAccepts again true { srcL with latestSeq := none } succL
+                && !HandoverDrive.redemoteAccepts again false srcL succL
+                && (HandoverDrive.redemoteWhy again true srcL { succL with cursor := some 499 }).isSome)]
+  r := r ++ [("S10 tmpfs: only a legacy entry with V1 recorded and still requested is judged this way: a first attempt (no V1), a window entry (generation), and any entry past requested keep the R3 `eligible` rule or their own sequence",
+              !HandoverDrive.redemoteAccepts { again with v1 := none } true srcL succL
+                && !HandoverDrive.redemoteAccepts { again with gen := 3 } true srcL succL
+                && !HandoverDrive.redemoteAccepts { again with phase := .demoting } true srcL succL
+                && !HandoverDrive.redemoteAccepts { again with phase := .promoting } true srcL succL)]
   r := r ++ [("window proto: a window entry is written by the guarded CAS even before a hid is set",
               HandoverDrive.guarded true { partition := 1, oldMaster := "a", successor := "b", phase := .requested, gen := 3 }
                 && !HandoverDrive.guarded true { partition := 1, oldMaster := "a", successor := "b", phase := .requested }

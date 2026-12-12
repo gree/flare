@@ -85,6 +85,10 @@ const command_mapping memcached_commands[] = {
 const stat_mapping flared_gauges[] = {
 	{ "node_map_version",   "flared_node_map_version",                 "gauge"   },
 	{ "count_cap",          "flared_count_cap",                        "gauge"   },
+	{ "durable_count_ready",       "flare_node_durable_count_ready",       "gauge"   },
+	{ "curr_items_exact",          "flare_node_curr_items_exact",         "gauge"   },
+	{ "live_count_fault_total",    "flare_node_live_count_fault_total",   "counter" },
+	{ "live_count_emitted_total",  "flare_node_live_count_emitted_total", "counter" },
 	{ "proxy_write_dropped",     "flare_node_proxy_write_dropped",     "counter" },
 	// in-cluster forwards to replicas: queued now (gauge) and answered with a
 	// refusal / with "already newer" (counters); the drain gate reads them

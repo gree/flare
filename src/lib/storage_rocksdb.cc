@@ -120,6 +120,7 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| live_count::is_counter_key(key);
 }
 const char* const storage_rocksdb::kCountPurgeVerifiedFile = "COUNT_PURGE_VERIFIED";
+const char* const storage_rocksdb::kDurableCountArmedFile = "DURABLE_COUNT_ARMED";
 // }}}
 
 // {{{ ctor/dtor
@@ -157,6 +158,12 @@ storage_rocksdb::storage_rocksdb(
 	_generations_broken(false),
 	_repl_forward_applied(0),
 	_count_ops_stripped(0),
+	_dc_on(0),
+	_dc_armed(0),
+	_dc_exact(0),
+	_dc_fault(0),
+	_dc_emitted(0),
+	_dc_scans(0),
 	_repl_forward_skipped(0),
 	_repl_wal_applied(0),
 	_repl_wal_skipped(0),
@@ -989,6 +996,8 @@ int storage_rocksdb::new_copy_identity(const char* why) {
 	if (r == 0) {
 		r = copy_fs::write_file_durable(this->_data_path, copy_fs::kCopyIdFile, id);
 		log_notice("copy identity: %s (%s)", id.c_str(), why);
+		// a different copy: the durable counter names it (the count stays the count of these keys)
+		this->_dc_rebind_identity();
 	}
 	// a DIFFERENT copy is live now (swap, switch, reset): a tail still
 	// awaited, and a partial marker left by a merge, described the copy that
@@ -1116,6 +1125,8 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 				if (!ro.ok()) {
 					this->_db = NULL;
 					this->_mark_switch_unresolved("the restored old copy " + in.old_id + " does not open: " + ro.ToString());
+				} else {
+					this->_dc_reopen_same();		// the same copy: its counter, no scan
 				}
 			} else {
 				this->_db = NULL;
@@ -1156,7 +1167,8 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 			}
 		}
 		this->_tombstone_sweep_cursor.clear();
-		this->_seed_curr_items_by_scan("copy switch");
+		// the staged copy carries the counter its own staging seed wrote: validated, then no scan
+		this->_dc_seed("copy switch", false);
 		this->_quarantined = this->_quarantined_now();
 		{
 			// the verified staged copy replaced the live one: a partial marker
@@ -1280,6 +1292,436 @@ void storage_rocksdb::_seed_curr_items_by_scan(const char* why) {
 	}
 	log_notice("curr_items seeded by an exact scan (%s): %llu live key(s)%s", why, (unsigned long long)exact, ok ? "" : " (scan FAILED -> 0)");
 }
+
+// {{{ durable live-key count, stage S2 (docs/durable-key-count-s2.md)
+string storage_rocksdb::live_count_shard_key(unsigned i) {
+	return string(live_count::kCounterPrefix) + "_" + boost::lexical_cast<string>(i);
+}
+
+namespace {
+// the part of a copy id that names the copy: "<uuid>:<generation>" -> "<uuid>"
+// (a generation bump, truncate for instance, keeps the copy and so its counter)
+string dc_copy_uuid(const string& copy_id) {
+	const string::size_type c = copy_id.rfind(':');
+	return c == string::npos ? copy_id : copy_id.substr(0, c);
+}
+}	// anonymous namespace
+
+string storage_rocksdb::live_count_state_for(const string& copy_id) {
+	return string("ready:v1:") + boost::lexical_cast<string>(kLiveCountShards) + ":" + dc_copy_uuid(copy_id);
+}
+
+bool storage_rocksdb::_dc_merge(rocksdb::WriteBatch& b, int64_t delta, const string& hint) {
+	if (delta == 0 || !this->durable_count_on()) {
+		return true;
+	}
+	// the shard only spreads the memtable hot spot: any shard is correct
+	uint64_t h = 1469598103934665603ULL;
+	for (size_t i = 0; i < hint.size(); i++) {
+		h = (h ^ static_cast<unsigned char>(hint[i])) * 1099511628211ULL;
+	}
+	if (hint.empty()) {
+		h = this->_dc_emitted.fetch();
+	}
+	// the key strings are built once (a lexical_cast per write was a measurable part of the cost)
+	static const std::vector<string> keys = []() {
+		std::vector<string> k;
+		for (int i = 0; i < kLiveCountShards; i++) {
+			k.push_back(live_count_shard_key(i));
+		}
+		return k;
+	}();
+	const rocksdb::Status st = b.Merge(this->_cf_default, keys[h % kLiveCountShards], live_count::delta_operand(delta));
+	if (!st.ok()) {
+		log_err("durable count: the delta %lld could not be staged: %s", (long long)delta, st.ToString().c_str());
+		return false;
+	}
+	this->_dc_emitted.incr();
+	return true;
+}
+
+bool storage_rocksdb::_truncate_flush_chunk(rocksdb::WriteBatch& chunk, int64_t& keys) {
+	// TEST SEAM (FLARE_TEST_TRUNCATE_STOP_AFTER_CHUNKS, unit tests only): truncate stops
+	// before writing the chunk after the N-th, the state a kill between chunks leaves
+	{
+		const char* seam = getenv("FLARE_TEST_TRUNCATE_STOP_AFTER_CHUNKS");
+		if (seam != NULL && seam[0] != '\0' && this->_truncate_chunks_done >= atoi(seam)) {
+			log_warning("truncate stopped after %d chunk(s) (FLARE_TEST_TRUNCATE_STOP_AFTER_CHUNKS test seam)", this->_truncate_chunks_done);
+			return false;
+		}
+	}
+	if (!this->_dc_merge(chunk, -keys, "truncate")) {
+		return false;
+	}
+	this->_truncate_chunks_done++;
+	rocksdb::Status status = this->_db->Write(this->_write_options, &chunk);
+	if (!this->_note_write_status(status, "truncate")) {
+		log_err("RocksDB::Write() failed during truncate: %s", status.ToString().c_str());
+		return false;
+	}
+	chunk.Clear();
+	keys = 0;
+	return true;
+}
+
+/**
+ *	The counter as open reads it (design 5.3). 0: exact, `n` is the live-key count.
+ *	1: no state (an old copy, or a copy that never had a counter). 2: a state that is
+ *	valid in itself but names another copy or another format (a restored backup, a
+ *	copy taken by hand, the source's counter in a checkpoint): not trusted, not a
+ *	fault. 3: malformed, incomplete, poisoned, overflowed, negative or unreadable.
+ *	Nothing here ever reports a count it has not validated.
+ */
+int storage_rocksdb::_dc_read(uint64_t& n) {
+	n = 0;
+	if (this->_db == NULL) {
+		return 3;
+	}
+	string st;
+	rocksdb::Status gs = this->_db->Get(this->_read_options, this->_cf_default, live_count::kCounterStateKey, &st);
+	if (gs.IsNotFound()) {
+		return 1;
+	}
+	if (!gs.ok()) {
+		return 3;
+	}
+	// ready:v1:<S>:<uuid>
+	vector<string> f;
+	{
+		string::size_type at = 0;
+		for (int i = 0; i < 3; i++) {
+			const string::size_type c = st.find(':', at);
+			if (c == string::npos) {
+				return 2;
+			}
+			f.push_back(st.substr(at, c - at));
+			at = c + 1;
+		}
+		f.push_back(st.substr(at));
+	}
+	if (f[0] != "ready" || f[1] != "v1" || f[2] != boost::lexical_cast<string>(kLiveCountShards)) {
+		return 2;		// another stage's state (backfilling, a newer format): scan
+	}
+	const string own = dc_copy_uuid(this->get_copy_id());
+	if (own.empty() || f[3] != own) {
+		return 2;
+	}
+	int64_t sum = 0;
+	for (int i = 0; i < kLiveCountShards; i++) {
+		string v;
+		rocksdb::Status vs = this->_db->Get(this->_read_options, this->_cf_default, live_count_shard_key(i), &v);
+		int64_t x = 0;
+		if (!vs.ok() || !live_count::get_le64(rocksdb::Slice(v), &x) || x == live_count::kPoison) {
+			return 3;
+		}
+		if (__builtin_add_overflow(sum, x, &sum)) {
+			return 3;
+		}
+	}
+	if (sum < 0 || sum > (static_cast<int64_t>(1) << 62)) {
+		return 3;
+	}
+	n = static_cast<uint64_t>(sum);
+	return 0;
+}
+
+int storage_rocksdb::read_live_counter_for_test(uint64_t& n) {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	const int r = this->_dc_read(n);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+void storage_rocksdb::_dc_load_armed_file() {
+	if (this->_staging) {
+		return;
+	}
+	string text;
+	string err;
+	const copy_fs::file_status fs = copy_fs::read_small_file_status(this->_data_dir + "/" + kDurableCountArmedFile, text, &err);
+	__atomic_store_n(&this->_dc_armed, fs == copy_fs::file_present ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+/**
+ *	The invariant "sum(shards) == live keys of THIS copy" is true NOW (the caller
+ *	has `count` from the validated record or a completed scan and nothing writes
+ *	meanwhile: open before serving, or under the whole-lock in write mode). One
+ *	synced batch replaces the whole counter namespace (the shards and the state,
+ *	whatever was there) and only then does this copy emit. The marker family is
+ *	created and made durable BEFORE the batch: an older flared refuses a directory
+ *	with it (E10), so no Merge exists without it.
+ */
+bool storage_rocksdb::_dc_install(uint64_t count, const char* why) {
+	if (this->_db == NULL || count > (static_cast<uint64_t>(1) << 62)) {
+		return false;
+	}
+	const string cid = this->get_copy_id();
+	if (dc_copy_uuid(cid).empty()) {
+		log_warning("durable count: no copy identity yet (%s): the counter is not started", why);
+		return false;
+	}
+	if (this->_dc_create_marker_locked(live_count::kCountCap) != 0) {
+		log_err("durable count: the marker family could not be created (%s): the counter is not started", why);
+		return false;
+	}
+	rocksdb::WriteBatch wb;
+	{
+		rocksdb::ReadOptions ro;
+		ro.fill_cache = false;
+		std::unique_ptr<rocksdb::Iterator> it(this->_db->NewIterator(ro, this->_cf_default));
+		for (it->Seek(live_count::kCounterPrefix); it->Valid() && live_count::is_counter_key(it->key().ToString()); it->Next()) {
+			wb.Delete(this->_cf_default, it->key());
+		}
+		if (!it->status().ok()) {
+			log_err("durable count: the old counter namespace could not be read (%s): %s", why, it->status().ToString().c_str());
+			return false;
+		}
+	}
+	for (int i = 0; i < kLiveCountShards; i++) {
+		string v;
+		live_count::put_le64(i == 0 ? static_cast<int64_t>(count) : 0, &v);
+		wb.Put(this->_cf_default, live_count_shard_key(i), v);
+	}
+	wb.Put(this->_cf_default, live_count::kCounterStateKey, live_count_state_for(cid));
+	rocksdb::WriteOptions wo;
+	wo.sync = true;
+	rocksdb::Status st = this->_db->Write(wo, &wb);
+	if (!st.ok()) {
+		log_err("durable count: the counter could not be written (%s): %s", why, st.ToString().c_str());
+		return false;
+	}
+	__atomic_store_n(&this->_dc_on, 1, __ATOMIC_RELEASE);
+	log_notice("durable count: counter ready on copy %s (%s): %llu live key(s)", cid.c_str(), why, (unsigned long long)count);
+	return true;
+}
+
+// the counter namespace goes (state absent); emission stops. The marker family stays.
+void storage_rocksdb::_dc_drop_namespace(const char* why) {
+	__atomic_store_n(&this->_dc_on, 0, __ATOMIC_RELEASE);
+	if (this->_db == NULL) {
+		return;
+	}
+	rocksdb::WriteBatch wb;
+	{
+		rocksdb::ReadOptions ro;
+		ro.fill_cache = false;
+		std::unique_ptr<rocksdb::Iterator> it(this->_db->NewIterator(ro, this->_cf_default));
+		for (it->Seek(live_count::kCounterPrefix); it->Valid() && live_count::is_counter_key(it->key().ToString()); it->Next()) {
+			wb.Delete(this->_cf_default, it->key());
+		}
+		if (!it->status().ok()) {
+			log_err("durable count: the counter namespace could not be read (%s): %s", why, it->status().ToString().c_str());
+			return;
+		}
+	}
+	if (wb.Count() == 0) {
+		return;
+	}
+	rocksdb::WriteOptions wo;
+	wo.sync = true;
+	rocksdb::Status st = this->_db->Write(wo, &wb);
+	if (!st.ok()) {
+		log_err("durable count: the counter namespace could not be removed (%s): %s", why, st.ToString().c_str());
+		return;
+	}
+	log_notice("durable count: counter namespace removed (%s)", why);
+}
+
+// the copy got a NEW identity (a different copy): the counter state names the copy,
+// so it is rewritten (the count itself stays the count of these keys)
+void storage_rocksdb::_dc_rebind_identity() {
+	if (!this->durable_count_on() || this->_db == NULL) {
+		return;
+	}
+	rocksdb::WriteOptions wo;
+	wo.sync = true;
+	rocksdb::Status st = this->_db->Put(wo, this->_cf_default, live_count::kCounterStateKey, live_count_state_for(this->get_copy_id()));
+	if (!st.ok()) {
+		// the old state names another copy: the next open does not trust it and scans
+		log_err("durable count: the counter state could not follow the new copy identity: %s", st.ToString().c_str());
+		__atomic_store_n(&this->_dc_on, 0, __ATOMIC_RELEASE);
+	}
+}
+
+void storage_rocksdb::_dc_seed(const char* why, bool allow_record) {
+	uint64_t n = 0;
+	const int rs = this->_dc_read(n);
+	if (rs == 0) {
+		this->_curr_items.sub(this->_curr_items.fetch());
+		if (n > 0) {
+			this->_curr_items.add(n);
+		}
+		__atomic_store_n(&this->_dc_on, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+		log_notice("curr_items from the durable counter (%s): %llu live key(s), no scan", why, (unsigned long long)n);
+		return;
+	}
+	__atomic_store_n(&this->_dc_on, 0, __ATOMIC_RELEASE);
+	if (rs == 3) {
+		this->_dc_fault.incr();
+		log_err("durable count: the counter of this copy is malformed, incomplete or poisoned (%s; metric flare_node_live_count_fault_total): falling back to an exact scan; the counter is rewritten", why);
+	} else if (rs == 2) {
+		log_notice("durable count: the counter state names another copy or format (%s): not trusted", why);
+	}
+	const bool armed = this->durable_count_armed();
+	uint64_t count = 0;
+	bool ok = false;
+	if (allow_record && this->_dc_record_ok) {
+		count = this->_dc_record;
+		ok = true;
+		log_notice("curr_items seeded from the clean-shutdown record: %llu live key(s), no scan", (unsigned long long)count);
+	} else {
+		struct timeval t0, t1;
+		gettimeofday(&t0, NULL);
+		this->_dc_scans.incr();
+		ok = this->_count_live_keys(count);
+		gettimeofday(&t1, NULL);
+		const long ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_usec - t0.tv_usec) / 1000L;
+		if (!ok) {
+			log_warning("curr_items seed: the key scan failed -> seeding 0; the count is rebuilt by writes only (%s)", why);
+			count = 0;
+		} else {
+			log_notice("curr_items seeded by an exact scan: %llu live key(s) in %ld ms (%s)", (unsigned long long)count, ms, why);
+		}
+	}
+	this->_curr_items.sub(this->_curr_items.fetch());
+	if (count > 0) {
+		this->_curr_items.add(count);
+	}
+	__atomic_store_n(&this->_dc_exact, ok ? 1 : 0, __ATOMIC_RELEASE);
+	if (!ok) {
+		return;			// a count that was not established is never recorded as exact
+	}
+	if (armed) {
+		this->_dc_install(count, why);	// Stage 1 backfill: blocking, once; a failure leaves the copy without a counter
+	} else if (rs != 1) {
+		this->_dc_drop_namespace(why);	// an unarmed node does not keep a counter it did not build
+	}
+}
+
+void storage_rocksdb::_dc_seed_empty(const char* why) {
+	__atomic_store_n(&this->_dc_on, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+	if (this->durable_count_armed()) {
+		this->_dc_install(0, why);
+	}
+}
+
+void storage_rocksdb::_dc_reopen_same() {
+	uint64_t n = 0;
+	const int rs = this->_dc_read(n);
+	if (rs == 0) {
+		__atomic_store_n(&this->_dc_on, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+	} else if (rs != 1) {
+		// a counter that cannot be validated must not be left `ready` while writes stop
+		// emitting: it is removed, and the next open scans
+		this->_dc_drop_namespace("a counter that could not be validated after a reopen");
+	}
+}
+
+string storage_rocksdb::durable_count_state() {
+	if (this->durable_count_on()) {
+		return "ready";
+	}
+	return this->durable_count_armed() ? "armed" : "off";
+}
+
+int storage_rocksdb::durable_count_arm(const string& token, string& result) {
+	// v1:<floor>:<inventoryRev>:<hash>: the operator's word that the S1 gate passed
+	// (it proves a gate ran, not that the readers are capable: that proof is the CR status)
+	vector<string> f;
+	{
+		string::size_type at = 0;
+		for (int i = 0; i < 3; i++) {
+			const string::size_type c = token.find(':', at);
+			if (c == string::npos) {
+				break;
+			}
+			f.push_back(token.substr(at, c - at));
+			at = c + 1;
+		}
+		f.push_back(token.substr(at));
+	}
+	int floor = -1;
+	if (f.size() == 4 && f[0] == "v1" && !f[1].empty() && f[1].size() <= 4 && !f[2].empty() && !f[3].empty()
+			&& f[1].find_first_not_of("0123456789") == string::npos) {
+		floor = atoi(f[1].c_str());
+	}
+	if (floor < 0) {
+		result = "refused:token";
+		return -1;
+	}
+	if (floor < live_count::kCountCap) {
+		result = "refused:floor";
+		return -1;
+	}
+	if (this->_staging) {
+		result = "refused:staging";
+		return -1;
+	}
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	int r = -1;
+	do {
+		if (this->_db == NULL) {
+			result = "failed";
+			break;
+		}
+		string cur;
+		string cur_err;
+		const copy_fs::file_status fs = copy_fs::read_small_file_status(this->_data_dir + "/" + kDurableCountArmedFile, cur, &cur_err);
+		if (fs == copy_fs::file_present && cur == token && this->durable_count_armed()) {
+			result = "already";
+			r = 0;
+			break;
+		}
+		if (copy_fs::write_file_durable(this->_data_dir, kDurableCountArmedFile, token) < 0) {
+			result = "failed";
+			break;
+		}
+		__atomic_store_n(&this->_dc_armed, 1, __ATOMIC_RELEASE);
+		result = "armed";
+		r = 0;
+		log_notice("durable count: this node is ARMED (token %s): the counter is built at the next open of this copy", token.c_str());
+	} while (false);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+int storage_rocksdb::durable_count_disarm(string& result) {
+	if (this->_staging) {
+		result = "refused:staging";
+		return -1;
+	}
+	pthread_rwlock_wrlock(&this->_mutex_wholelock);
+	int r = -1;
+	do {
+		if (this->_db == NULL) {
+			result = "failed";
+			break;
+		}
+		// the state goes first (an emitting copy never keeps a `ready` counter that stops
+		// being maintained, design 5.5 R3), then the permission
+		this->_dc_drop_namespace("disarm");
+		string st;
+		if (this->_db->Get(this->_read_options, this->_cf_default, live_count::kCounterStateKey, &st).ok()) {
+			result = "failed";
+			break;
+		}
+		const string path = this->_data_dir + "/" + kDurableCountArmedFile;
+		if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+			result = "failed";
+			break;
+		}
+		copy_fs::fsync_dir(this->_data_dir);
+		__atomic_store_n(&this->_dc_armed, 0, __ATOMIC_RELEASE);
+		result = "disarmed";
+		r = 0;
+	} while (false);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+// }}}
 
 void storage_rocksdb::set_rebuild_blocked(const string& why) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
@@ -1444,6 +1886,7 @@ storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool exist
 		this->_wal_ttl_seconds, this->_wal_size_limit_mb, false);
 	s->_staging = true;
 	s->_data_path = path;
+	s->_dc_armed = this->_dc_armed;		// a staging copy gets its own counter, written by its own seed
 	s->set_max_total_wal_size_mb(this->_max_total_wal_size_mb);
 	s->set_blob_gc(this->_blob_gc);
 	if (s->open() < 0) {
@@ -1522,7 +1965,8 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 	} while (false);
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	if (r == 0) {
-		this->_seed_curr_items_by_scan("staging adopted a history");
+		// the staging copy's counter was seeded at its open and describes these keys: no rescan
+		this->_dc_seed("staging adopted a history", false);
 		log_notice("staging copy %s follows master_id %s, source epoch %s from %llu", this->get_copy_id().c_str(),
 			master_id.c_str(), epoch.empty() ? "(none: legacy source; own epoch kept)" : epoch.c_str(), (unsigned long long)cursor);
 	}
@@ -1948,6 +2392,8 @@ void storage_rocksdb::_close_db() {
 	__atomic_store_n(&this->_user_write_known_db, static_cast<rocksdb::DB*>(NULL), __ATOMIC_RELEASE);
 	if (this->_db != NULL) {
 		// the live count describes this copy: unknown until the next seed
+		__atomic_store_n(&this->_dc_on, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&this->_dc_exact, 0, __ATOMIC_RELEASE);
 		this->_tomb_set(0, false, "copy closed");
 		if (this->_cf_count_marker != NULL) {
 			this->_db->DestroyColumnFamilyHandle(this->_cf_count_marker);
@@ -2021,46 +2467,10 @@ int storage_rocksdb::open() {
 		return -1;
 	}
 
-	// Seed the O(1) curr_items counter (see storage_rocksdb.h) with an EXACT
-	// scan of the data family. This used to read rocksdb.estimate-num-keys,
-	// which does not see keys that live only in the WAL: after a crash (or
-	// any reopen with an unflushed tail) the recovered keys were missing from
-	// the count, so curr_items under-reported by exactly the unflushed
-	// writes (observed by the SAF-10d crash test: 52 keys present, not
-	// counted, and every count-based comparison — replica divergence,
-	// empty-master guard, the acceptance suite — read it as data loss).
-	// The scan is O(n) at boot only (fill_cache=false), the same routine a
-	// snapshot swap already runs on a full copy; its duration is logged.
-	// One exception, also exact: a copy that was closed cleanly carries the
-	// count it closed with, valid only while its sequence number is still the
-	// latest (see _write_count_record). Then nothing needs reading: an open of
-	// a large copy no longer scans every value (the iterator resolves each
-	// blob). After a crash the record does not match and the scan below runs.
-	uint64_t recorded = 0;
-	if (this->_read_count_record(recorded)) {
-		this->_curr_items.sub(this->_curr_items.fetch());
-		if (recorded > 0) {
-			this->_curr_items.add(recorded);
-		}
-		log_notice("curr_items seeded from the clean-shutdown record: %llu live key(s), no scan", (unsigned long long)recorded);
-	} else {
-		struct timeval t0, t1;
-		gettimeofday(&t0, NULL);
-		uint64_t exact = 0;
-		const bool scan_ok = this->_count_live_keys(exact);
-		gettimeofday(&t1, NULL);
-		const long ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_usec - t0.tv_usec) / 1000L;
-		if (!scan_ok) {
-			log_warning("curr_items seed: the open-time key scan failed -> seeding 0; the count is rebuilt by writes only", 0);
-			exact = 0;
-		} else {
-			log_notice("curr_items seeded by an exact scan: %llu live key(s) in %ld ms", (unsigned long long)exact, ms);
-		}
-		this->_curr_items.sub(this->_curr_items.fetch());
-		if (exact > 0) {
-			this->_curr_items.add(exact);
-		}
-	}
+	// The clean-shutdown record is only valid while no sequence number was spent
+	// since the close, and the identity writes below spend some: read it HERE, use
+	// it in _dc_seed once the identity is settled.
+	this->_dc_record_ok = !this->_staging && this->_read_count_record(this->_dc_record);
 
 	// A staging copy made from received checkpoint files: what history do
 	// those files carry? Read BEFORE generations are initialised (that would
@@ -2152,6 +2562,14 @@ int storage_rocksdb::open() {
 				has_key ? v.c_str() : "(none)", has_file ? f.c_str() : "(none)");
 		}
 	}
+
+	// curr_items. The copy identity is settled above, which the durable counter
+	// needs (its state names the copy), so the seed runs here. In order: the
+	// validated durable counter (no scan), the clean-shutdown record, one exact
+	// scan; on a node the operator armed the copy then becomes `ready` (the
+	// blocking Stage 1 backfill, once). See _dc_seed and docs/durable-key-count-s2.md.
+	this->_dc_load_armed_file();
+	this->_dc_seed("open", true);
 
 	if (!this->_staging) {
 		this->_quarantined = this->_quarantined_now();
@@ -2358,8 +2776,24 @@ int storage_rocksdb::set(entry& e, result& r, int b) {
 		// Write to RocksDB
 		rocksdb::Slice key_slice(e.key);
 		rocksdb::Slice value_slice(reinterpret_cast<char*>(p), entry::header_size + e.size);
-		rocksdb::Status status = _test_put_fault ? rocksdb::Status::IOError("injected put failure")
-			: this->_db->Put(this->_write_options, key_slice, value_slice);
+		// durable count: a Put that creates the key carries +1 in the SAME batch.
+		// The Merge goes FIRST so the Put keeps the last sequence number of the
+		// batch, which is the ORDER LABEL read below (the WAL decoder of a
+		// follower labels the Put with its own position in the batch).
+		rocksdb::Status status;
+		if (_test_put_fault) {
+			status = rocksdb::Status::IOError("injected put failure");
+		} else if (e_current_exists < 0 && this->durable_count_on()) {
+			rocksdb::WriteBatch wb;
+			if (!this->_dc_merge(wb, 1, e.key)) {
+				status = rocksdb::Status::Corruption("durable count: the delta could not be staged");
+			} else {
+				wb.Put(key_slice, value_slice);
+				status = this->_db->Write(this->_write_options, &wb);
+			}
+		} else {
+			status = this->_db->Put(this->_write_options, key_slice, value_slice);
+		}
 
 		// A write that failed is an error (op_set answers SERVER_ERROR), not
 		// NOT_STORED: NOT_STORED is the answer of the version check and of
@@ -2575,7 +3009,20 @@ int storage_rocksdb::remove(entry& e, result& r, int b) {
 			expired = true;
 		}
 
-		rocksdb::Status status = this->_db->Delete(this->_write_options, e.key);
+		// durable count: the Delete of a present key carries -1 in the SAME batch
+		// (Merge first: the label below is the Delete's own sequence, see set())
+		rocksdb::Status status;
+		if (this->durable_count_on()) {
+			rocksdb::WriteBatch wb;
+			if (!this->_dc_merge(wb, -1, e.key)) {
+				status = rocksdb::Status::Corruption("durable count: the delta could not be staged");
+			} else {
+				wb.Delete(e.key);
+				status = this->_db->Write(this->_write_options, &wb);
+			}
+		} else {
+			status = this->_db->Delete(this->_write_options, e.key);
+		}
 		(void)this->_note_write_status(status, "remove");
 		if (status.ok()) {
 			r = expired ? result_not_found : result_deleted;
@@ -2812,17 +3259,39 @@ int storage_rocksdb::truncate(int b) {
 	// directory.
 	rocksdb::Iterator* it = this->_db->NewIterator(this->_read_options);
 
+	// durable count: the deletes go in chunks, each with ONE Merge(-chunk) in the
+	// same batch, so a crash between chunks leaves an exact counter (every chunk is
+	// atomic and truncate holds every lock). Without the counter it is the plain
+	// per-key Delete it always was.
+	const bool counted = this->durable_count_on();
+	this->_truncate_chunks_done = 0;
+	rocksdb::WriteBatch chunk;
+	int64_t chunk_keys = 0;
 	for (it->SeekToFirst(); it->Valid(); it->Next()) {
 		string k = it->key().ToString();
 		if (is_reserved_key(k)) {
 			continue;
 		}
-		rocksdb::Status status = this->_db->Delete(this->_write_options, k);
-		if (!this->_note_write_status(status, "truncate")) {
-			log_err("RocksDB::Delete() failed during truncate: %s", status.ToString().c_str());
-			r = -1;
-			break;
+		if (!counted) {
+			rocksdb::Status status = this->_db->Delete(this->_write_options, k);
+			if (!this->_note_write_status(status, "truncate")) {
+				log_err("RocksDB::Delete() failed during truncate: %s", status.ToString().c_str());
+				r = -1;
+				break;
+			}
+			continue;
 		}
+		chunk.Delete(k);
+		chunk_keys++;
+		if (chunk_keys >= kTruncateChunkKeys) {
+			if (!this->_truncate_flush_chunk(chunk, chunk_keys)) {
+				r = -1;
+				break;
+			}
+		}
+	}
+	if (r == 0 && counted && chunk_keys > 0 && !this->_truncate_flush_chunk(chunk, chunk_keys)) {
+		r = -1;
 	}
 
 	delete it;
@@ -5063,19 +5532,28 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 		// write-heavy source would seed a large undercount. The swap is a
 		// rare one-time bootstrap, so a single fill_cache=false iteration is
 		// the right trade (and it doubles as a read-through of the fresh DB).
+		// The SOURCE's counter (dropped in the restore batch above) is never
+		// trusted for a checkpoint taken from another node: this copy's own counter
+		// is written from THIS scan once its identity is settled (below).
+		uint64_t swap_exact = 0;
+		bool swap_scanned = false;
 		{
 			uint64_t exact = 0;
 			rocksdb::ReadOptions ro = this->_read_options;
 			ro.fill_cache = false;
 			rocksdb::Iterator* it = this->_db->NewIterator(ro);
+			this->_dc_scans.incr();
 			for (it->SeekToFirst(); it->Valid(); it->Next()) {
 				if (!is_reserved_key(it->key().ToString())) {
 					exact++;
 				}
 			}
+			swap_scanned = it->status().ok();
 			delete it;
 			this->_curr_items.sub(this->_curr_items.fetch());
 			if (exact > 0) this->_curr_items.add(exact);
+			swap_exact = exact;
+			__atomic_store_n(&this->_dc_exact, swap_scanned ? 1 : 0, __ATOMIC_RELEASE);
 		}
 
 		this->_clear_header_cache();
@@ -5102,6 +5580,10 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 			this->_copy_identity_consistent = true;
 			pthread_rwlock_unlock(&this->_mutex_generations);
 			log_notice("copy identity: %s (seed)", seed_succ.c_str());
+		}
+		// the receiver's own counter, from its own scan, now that the copy's identity is settled
+		if (swap_scanned && this->durable_count_armed()) {
+			this->_dc_install(swap_exact, "snapshot swap");
 		}
 		log_notice("snapshot bootstrap complete (seq=%llu, master_id=%s)",
 			(unsigned long long)checkpoint_seq, this->get_master_id().c_str());
@@ -5556,6 +6038,7 @@ int storage_rocksdb::_emergency_reopen_empty(const char* who) {
 		return -1;
 	}
 	this->_curr_items.sub(this->_curr_items.fetch());
+	this->_dc_seed_empty("emergency reopen on an empty copy");
 	this->_clear_header_cache();
 	this->_corrupted = false;
 	log_err("%s: reopen failed but recovered on an EMPTY DB (local backups pruned to free space); reconstruction must reseed", who);
@@ -5593,6 +6076,7 @@ int storage_rocksdb::hard_reset() {
 		this->_corrupted = false;
 		this->_hard_reset.incr();
 		this->new_copy_identity("reset to an empty copy");
+		this->_dc_seed_empty("hard_reset");
 		// The local copy was replaced: deliveries and streams issued against
 		// the previous copy must be refused (design §3.1). hard_reset reopens
 		// the handle directly, so establish the generations here. The DB is
@@ -5667,6 +6151,8 @@ int storage_rocksdb::quarantine_reset(string& moved_to) {
 			if (!reopen.ok()) {
 				log_err("quarantine_reset: reopening the corrupt DB failed too: %s (the node stays unusable; operator action needed)", reopen.ToString().c_str());
 				this->_db = NULL;
+			} else {
+				this->_dc_reopen_same();		// the same copy again: its counter keeps being maintained
 			}
 			moved_to.clear();
 			break;
@@ -5685,6 +6171,7 @@ int storage_rocksdb::quarantine_reset(string& moved_to) {
 		this->_corrupted = false;
 		this->_hard_reset.incr();
 		this->new_copy_identity("reset to an empty copy after quarantine");
+		this->_dc_seed_empty("quarantine_reset");
 		if (this->_load_or_init_generations() < 0) {
 			log_err("quarantine_reset: could not establish replication generations; replication stays UNAVAILABLE on this node", 0);
 		}
@@ -6499,37 +6986,35 @@ bool storage_rocksdb::has_count_marker() {
 	return r;
 }
 
-int storage_rocksdb::create_count_marker(int required_cap) {
-	if (required_cap < 1 || required_cap > 999) {
+int storage_rocksdb::_dc_create_marker_locked(int required_cap) {
+	if (required_cap < 1 || required_cap > 999 || this->_db == NULL) {
 		return -1;
 	}
+	if (this->_cf_count_marker == NULL) {
+		rocksdb::ColumnFamilyHandle* cf = NULL;
+		rocksdb::Status cs = this->_db->CreateColumnFamily(
+			rocksdb::ColumnFamilyOptions(this->_options), live_count::kMarkerCfName, &cf);
+		if (!cs.ok()) {
+			log_err("failed to create the count marker column family: %s", cs.ToString().c_str());
+			return -1;
+		}
+		this->_cf_count_marker = cf;
+	}
+	// the capability a reader needs, durable before the caller may emit
+	rocksdb::WriteOptions wo;
+	wo.sync = true;
+	rocksdb::Status ps = this->_db->Put(wo, this->_cf_count_marker, live_count::kMarkerCapKey,
+		boost::lexical_cast<string>(required_cap));
+	if (!ps.ok()) {
+		log_err("failed to record the count marker capability: %s", ps.ToString().c_str());
+		return -1;
+	}
+	return 0;
+}
+
+int storage_rocksdb::create_count_marker(int required_cap) {
 	pthread_rwlock_wrlock(&this->_mutex_wholelock);
-	int r = -1;
-	do {
-		if (this->_db == NULL) {
-			break;
-		}
-		if (this->_cf_count_marker == NULL) {
-			rocksdb::ColumnFamilyHandle* cf = NULL;
-			rocksdb::Status cs = this->_db->CreateColumnFamily(
-				rocksdb::ColumnFamilyOptions(this->_options), live_count::kMarkerCfName, &cf);
-			if (!cs.ok()) {
-				log_err("failed to create the count marker column family: %s", cs.ToString().c_str());
-				break;
-			}
-			this->_cf_count_marker = cf;
-		}
-		// the capability a reader needs, durable before the caller may emit
-		rocksdb::WriteOptions wo;
-		wo.sync = true;
-		rocksdb::Status ps = this->_db->Put(wo, this->_cf_count_marker, live_count::kMarkerCapKey,
-			boost::lexical_cast<string>(required_cap));
-		if (!ps.ok()) {
-			log_err("failed to record the count marker capability: %s", ps.ToString().c_str());
-			break;
-		}
-		r = 0;
-	} while (false);
+	const int r = this->_dc_create_marker_locked(required_cap);
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return r;
 }
@@ -7119,6 +7604,19 @@ int storage_rocksdb::apply_batch(const rocksdb::WriteBatch& batch_in) {
 	test_apply_pause();
 	// WriteBatch is passed as const reference, but Write() needs non-const pointer
 	rocksdb::WriteBatch* batch_ptr = const_cast<rocksdb::WriteBatch*>(&batch);
+	// durable count: this node's OWN delta (computed from its own probes above) goes
+	// in the same batch; the source's counter operations were stripped
+	rocksdb::WriteBatch counted;
+	if (h.delta != 0 && this->durable_count_on()) {
+		counted = rocksdb::WriteBatch(batch.Data());
+		if (!this->_dc_merge(counted, h.delta, "")) {
+			this->_unlock_batch_slots(slots);
+			pthread_rwlock_unlock(&this->_repl_apply_lock);
+			log_err("replicated batch refused before its write: the counter delta could not be staged", 0);
+			return -1;
+		}
+		batch_ptr = &counted;
+	}
 	rocksdb::Status status = this->_db->Write(this->_write_options, batch_ptr);
 	if (!status.ok()) {
 		this->_unlock_batch_slots(slots);
@@ -7349,6 +7847,12 @@ storage_rocksdb::apply_outcome storage_rocksdb::apply_forwarded_change(const str
 		}
 
 		rocksdb::WriteBatch batch;
+		// durable count: the delta of this change in the same batch (`existed` was
+		// decided above under this key's slot lock)
+		if (!this->_dc_merge(batch, is_delete ? (existed ? -1 : 0) : (existed ? 0 : 1), e.key)) {
+			outcome = apply_error;
+			break;
+		}
 		if (is_delete) {
 			batch.Delete(this->_cf_default, e.key);
 		} else {
@@ -7964,6 +8468,12 @@ int storage_rocksdb::apply_wal_batches(const string& source_epoch, const string&
 			out.Put(this->_cf_default, kReplLastLsnKey, boost::lexical_cast<string>(cursor));
 		}
 
+		// durable count: this node's own delta for the whole group, same batch
+		if (items_delta != 0 && this->durable_count_on() && !this->_dc_merge(out, items_delta, "")) {
+			log_err("WAL batch(es) at %llu.. refused before the commit: the counter delta could not be staged", (unsigned long long)batches[0].first);
+			refusal = apply_error;
+			break;
+		}
 		rocksdb::Status st = this->_db->Write(this->_write_options, &out);
 		if (!this->_note_write_status(st, "apply_wal_batch")) {
 			log_err("WAL batch(es) at %llu.. failed to commit: %s", (unsigned long long)batches[0].first, st.ToString().c_str());
@@ -8066,6 +8576,11 @@ int storage_rocksdb::_apply_batch_with_lsn_locked(const rocksdb::WriteBatch& bat
 	}
 	test_apply_pause();
 
+	// durable count: this node's own delta, same batch (see apply_batch)
+	if (h.delta != 0 && this->durable_count_on() && !this->_dc_merge(merged, h.delta, "")) {
+		log_err("apply_batch_with_lsn refused before its write (lsn=%llu): the counter delta could not be staged", (unsigned long long)master_lsn);
+		return -1;
+	}
 	rocksdb::Status status = this->_db->Write(this->_write_options, &merged);
 	if (!this->_note_write_status(status, "apply_batch_with_lsn")) {
 		log_err("apply_batch_with_lsn Write() failed (lsn=%llu): %s",

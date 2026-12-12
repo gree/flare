@@ -327,13 +327,17 @@ cluster:
   #       - podName: mycluster-nodes-2
   #       - zone: "250002"
   readBalance: {}
-  # Durable live-key count, stage S1 (docs/design-durable-key-count.md 5.7).
-  # This release EMITS NOTHING. The operator reads these inputs, probes every
+  # Durable live-key count (docs/design-durable-key-count.md 5.7, docs/durable-key-count-s2.md).
+  # There is NO on/off switch. The operator reads these inputs, probes every
   # pod's `STAT count_cap`, resolves every other reader's image by DIGEST and
   # records the verified floor in status.countFloor (condition
-  # DurableCountGate). durableCount.enabled is a request that is REFUSED while
-  # any reader is unknown or below count_cap 1; the render fails without the
-  # inputs below. Absent by default: the operator does not even probe.
+  # DurableCountGate). Once EVERY reader is proven capable (count_cap >= 1) the
+  # operator enables the counter by itself, pod by pod, in the safe order
+  # (replicas first, a partition's master last) and the rolling restarts each
+  # armed pod once to build its counter. A cluster that cannot pass the gate
+  # (an unknown reader, a tag-only image, an inventory that was not accepted)
+  # stays without it. Absent by default: the operator does not even probe, and
+  # nothing is ever enabled. durableCount.enabled (S1) is no longer needed.
   #   countGate:
   #     rollbackImage: ghcr.io/gree/flare-node-rocksdb@sha256:<digest>   # what a rollback would start
   #     images:                         # every image that opens the DB or reads its WAL

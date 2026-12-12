@@ -81,8 +81,12 @@ structure Consumer where
 
 /-- `spec.countGate` and the requested flag -/
 structure Spec where
-  /-- `spec.durableCount.enabled`: someone asks for the counter to be on -/
+  /-- `spec.durableCount.enabled` (S1, kept readable: it is no longer needed and is not an
+      operator-facing switch of S2): someone asks for the counter to be on -/
   durableCount : Bool := false
+  /-- `spec.countGate` is present: the cluster configured the gate's inputs, so the operator
+      enables the counter by itself once the gate is open (docs/durable-key-count-s2.md) -/
+  gateConfigured : Bool := false
   rollbackImage : String := ""
   images : List ImageCap := []
   consumers : List Consumer := []
@@ -93,6 +97,9 @@ structure Spec where
       gate says so instead of silently trusting what is left -/
   malformed : Nat := 0
   deriving Repr, BEq
+
+/-- the counter is wanted: configured inputs, or the S1 request -/
+def Spec.requested (s : Spec) : Bool := s.durableCount || s.gateConfigured
 
 structure Input where
   generation : Nat
@@ -328,7 +335,7 @@ def stepPass (pass : Except String (Input × Bool)) (nowMs : Nat) : GateView × 
   match pass with
   | .error e => (.unknown e, some (unknownResult e, emptyInput))
   | .ok (i, false) => (.known false [] nowMs, none)
-  | .ok (i, true) => (.known i.spec.durableCount i.spec.images nowMs, some (evaluate i, i))
+  | .ok (i, true) => (.known i.spec.requested i.spec.images nowMs, some (evaluate i, i))
 
 /-- The view after the pass's task raised an exception (the task's catch): the
     earlier known view is dropped at once, so admission asks the live CR. -/
@@ -444,7 +451,7 @@ def Result.conditionReason (r : Result) (requested : Bool) : String :=
 
 def Result.conditionMessage (r : Result) : String :=
   if r.gateOpen then
-    s!"every reader reports count_cap >= {floorWanted} (floor {r.verifiedCap}, {r.readers.length} reader(s)); the counter can be enabled by a release that emits"
+    s!"every reader reports count_cap >= {floorWanted} (floor {r.verifiedCap}, {r.readers.length} reader(s)); the operator enables the counter pod by pod"
   else
     s!"durable-count is refused: {refusal r}"
 
@@ -601,6 +608,7 @@ def Spec.fromSpecJson (spec : Json) : Spec :=
   let images := (arr "images").toList.filterMap ImageCap.fromJson?
   let consumers := (arr "consumers").toList.filterMap Consumer.fromJson?
   { durableCount := (((spec.getObjValD "durableCount").getObjValAs? Bool "enabled").toOption).getD false,
+    gateConfigured := (spec.getObjVal? "countGate").isOk,
     rollbackImage := optStr gate "rollbackImage",
     images, consumers,
     malformed := ((arr "images").size - images.length) + ((arr "consumers").size - consumers.length),

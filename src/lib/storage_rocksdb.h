@@ -179,6 +179,48 @@ public:
 	uint64_t count_ops_stripped() { return this->_count_ops_stripped.fetch(); }
 	// }}}
 
+	// {{{ durable live-key count, stage S2 (docs/durable-key-count-s2.md)
+	// There is NO on/off switch. A copy emits counter deltas (Merge in the same
+	// WriteBatch as the data change) exactly while its counter state is `ready`,
+	// and a copy becomes `ready` only by a local procedure that established the
+	// invariant itself (empty copy, the blocking scan at open, the scan after a
+	// swap/reset/switch). That procedure runs only on a node the operator ARMED
+	// after the S1 gate proved every reader capable. Arming is a durable
+	// node-level permission (data_dir/DURABLE_COUNT_ARMED); it is never taken from
+	// a received batch and is not an operator-facing policy.
+	static const int kLiveCountShards = 16;
+	static const int64_t kTruncateChunkKeys = 1000;
+	static string live_count_shard_key(unsigned i);
+	static const char* const kDurableCountArmedFile;
+	// the counter state this copy writes: ready:v1:<S>:<copy uuid>
+	static string live_count_state_for(const string& copy_id);
+	// true while every counted write of this copy emits its delta
+	bool durable_count_on() { return __atomic_load_n(&this->_dc_on, __ATOMIC_ACQUIRE) != 0; }
+	// curr_items is exact: from a validated counter, the clean-shutdown record or a
+	// completed scan (false after a scan that failed)
+	bool count_exact() { return __atomic_load_n(&this->_dc_exact, __ATOMIC_ACQUIRE) != 0; }
+	bool durable_count_armed() { return __atomic_load_n(&this->_dc_armed, __ATOMIC_ACQUIRE) != 0; }
+	// `STAT durable_count <state>`: off | armed | ready (what the operator reads)
+	string durable_count_state();
+	// The operator's arm: durable permission; takes effect at the next open (or
+	// swap/reset/switch) of this copy. token = "v1:<floor>:<inventoryRev>:<hash>"
+	// proves only that a gate ran; floor must be >= this binary's count_cap.
+	// result: armed | already | refused:<reason> | failed
+	int durable_count_arm(const string& token, string& result);
+	// Stop emitting now: one batch deletes the counter namespace (state absent), the
+	// permission file goes. The marker family stays until the purge proof (5.7.5).
+	int durable_count_disarm(string& result);
+	uint64_t live_count_faults() { return this->_dc_fault.fetch(); }
+	uint64_t live_count_emitted() { return this->_dc_emitted.fetch(); }
+	// the counter read as open() reads it: 0 exact (n set), 1 no state, 2 another
+	// copy's or another format's state, 3 malformed/incomplete/poisoned
+	int read_live_counter_for_test(uint64_t& n);
+	// test seam: arm without the file (unit tests of the storage alone)
+	void set_durable_count_armed_for_test(bool on) { __atomic_store_n(&this->_dc_armed, on ? 1 : 0, __ATOMIC_RELEASE); }
+	// test seam: the scans an open/switch/swap ran (the count of full scans)
+	uint64_t live_count_scans_for_test() { return this->_dc_scans.fetch(); }
+	// }}}
+
 	// Orphan-key management support. A scan issues a confirmation
 	// token and remembers just enough context (count, bytes,
 	// node_map_version, creation time) that a follow-up purge can
@@ -216,6 +258,13 @@ protected:
 	pthread_rwlock_t _repl_apply_lock;
 	AtomicCounter _repl_forward_applied;
 	AtomicCounter _count_ops_stripped;	// durable count S1: counter operations stripped from received batches
+	// durable count S2
+	int _dc_on;				// atomic: this copy's counter state is `ready`, every counted write emits
+	int _dc_armed;			// atomic: the operator armed this node (file DURABLE_COUNT_ARMED)
+	int _dc_exact;			// atomic: curr_items is exact
+	AtomicCounter _dc_fault;		// malformed/incomplete counters met at open (never a foreign copy)
+	AtomicCounter _dc_emitted;		// deltas emitted (Merges written)
+	AtomicCounter _dc_scans;		// full scans of the data family run by the seeding procedures
 	AtomicCounter _repl_forward_skipped;
 	AtomicCounter _repl_wal_applied;
 	AtomicCounter _repl_wal_skipped;
@@ -530,6 +579,30 @@ protected:
 	// exact count of live (non-reserved) keys -> curr_items; logs `why`
 	void _seed_curr_items_by_scan(const char* why);
 	bool _count_live_keys(uint64_t& out);
+	// durable count S2 (all of them run with the DB handle stable: open before
+	// serving, or under the whole-lock in write mode; _dc_merge under any writer's)
+	// false: the operation could not be staged (the caller must not write the batch)
+	bool _dc_merge(rocksdb::WriteBatch& b, int64_t delta, const string& hint);
+	int _dc_read(uint64_t& n);
+	bool _dc_install(uint64_t count, const char* why);
+	int _dc_create_marker_locked(int required_cap);
+	void _dc_drop_namespace(const char* why);
+	void _dc_rebind_identity();
+	void _dc_load_armed_file();
+	// seeds curr_items for the copy that is open now, from (in order) the validated
+	// counter, the clean-shutdown record, one exact scan; then, on an armed node,
+	// makes the copy `ready` (the blocking Stage 1 backfill). `allow_record`: the
+	// clean-shutdown record may be used (open, not a swap)
+	void _dc_seed(const char* why, bool allow_record);
+	// an EMPTY copy was just created/reopened (reset, quarantine, emergency): exact 0, and ready on an armed node
+	void _dc_seed_empty(const char* why);
+	// the same copy was reopened (a switch that rolled back): the counter it carries, no scan
+	void _dc_reopen_same();
+	// truncate(): write the deletes staged so far with their Merge(-n) (chunks of kTruncateChunkKeys)
+	bool _truncate_flush_chunk(rocksdb::WriteBatch& chunk, int64_t& keys);
+	int _truncate_chunks_done = 0;
+	bool _dc_record_ok = false;
+	uint64_t _dc_record = 0;
 	bool _count_record_on_close = true;
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);

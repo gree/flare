@@ -58,6 +58,7 @@ import FlareOperator.StateMachine.PromotionEvidence
 import FlareOperator.StateMachine.AuthoritativeHistory
 import FlareOperator.StateMachine.MoveReadiness
 import FlareOperator.StateMachine.CountGate
+import FlareOperator.StateMachine.CountEnable
 import FlareOperator.K8s.CountGateBridge
 
 namespace FlareOperator
@@ -71,6 +72,19 @@ open FlareOperator.Server
 open FlareOperator.Metrics.Prometheus
 open FlareOperator.Metrics.HttpServer
 open FlareOperator.Health.HealthCheck
+/-- the last complete pass that found the gate OPEN for a cluster that configured it:
+    (verifiedCap, inventoryRev, rollbackImage, mono ms). None = closed, unknown or failed.
+    The enable (StateMachine/CountEnable) arms pods only on a fresh one. -/
+initialize countGateOpenRef : IO.Ref (Option (Nat × Nat × String × Nat)) ← IO.mkRef none
+/-- pods (name, uid) armed for the durable count that still wait for the restart that builds
+    their counter: rolling candidates -/
+initialize countArmDueRef : IO.Ref (List (String × String)) ← IO.mkRef []
+/-- (pod name, uid) each pod was armed or first seen armed at: a pod seen armed again under
+    ANOTHER uid restarted without building its counter, and is not restarted a second time -/
+initialize countArmedAtRef : IO.Ref (List (String × String)) ← IO.mkRef []
+initialize countEnableAtRef : IO.Ref Nat ← IO.mkRef 0
+initialize countEnableLastRef : IO.Ref String ← IO.mkRef ""
+
 /-- A0: one pass of the operator-driven replacement (StateMachine/Rolling).
     With updateStrategy OnDelete nothing else replaces the pods. Reads the
     StatefulSet's update revision and the pods' revisions; only when a pod
@@ -86,12 +100,13 @@ private def runRolling (crName ns : String) (stateRef : IO.Ref FlareClusterState
   let pods ← match ← Bridge.listFlaredPodsE crName ns with
     | .ok ps => pure ps
     | .error _ => return
+  let armDue ← countArmDueRef.get
   let cands : List Rolling.Candidate := pods.map fun p =>
     { name := p.name, nodeKey := p.toNodeKey, uid := p.uid, revision := p.revision,
-      ready := p.ready, terminating := p.terminating }
+      ready := p.ready, terminating := p.terminating, armDue := armDue.contains (p.name, p.uid) }
   let st ← stateRef.get
   let masterKeys := (st.nodeMap.filter fun kv => kv.2.role == FlareRole.Master).map Prod.fst
-  let old := Rolling.outdated rev cands
+  let old := Rolling.due rev cands
   let mut passes ← rollingStablePassesRef.get
   if old.isEmpty then
     rollingStablePassesRef.set 0
@@ -748,6 +763,12 @@ private def runCountGatePass (crName ns : String) (leaseHeld : IO Bool) (now : N
   -- a failed or unknown pass closes the node guard's view at once
   let (view, step) := CountGate.stepPass pass now
   countGateViewRef.set view
+  -- what the enable may rely on: this pass found the gate open for a cluster that configured it
+  match pass with
+  | .ok (i, true) =>
+    let r := CountGate.evaluate i
+    countGateOpenRef.set (if r.gateOpen && i.spec.requested then some (r.verifiedCap, i.spec.inventoryRev, i.spec.rollbackImage, now) else none)
+  | _ => countGateOpenRef.set none
   match step with
   | none => return
   | some (r, i) =>
@@ -755,7 +776,7 @@ private def runCountGatePass (crName ns : String) (leaseHeld : IO Bool) (now : N
     -- writes nothing there (the guard's view above is already unknown)
     if (match pass with | .error _ => !prev.mentions | .ok _ => false) then return
     let requested := match pass with
-      | .ok _ => i.spec.durableCount
+      | .ok _ => i.spec.requested
       | .error _ => prev.requested
     if !(← leaseHeld) then return
     -- the status is written when its content changed, and refreshed every 10 min
@@ -792,6 +813,85 @@ private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit :=
       -- whatever view stood is no longer evidence: unknown at once
       countGateViewRef.set (CountGate.failedView (toString e))
     countGateRunningRef.set false
+
+/-- The automatic, ordered enable of the durable live-key count (StateMachine/CountEnable;
+    there is no switch): only on a pass whose gate evidence is fresh and OPEN, every 60 s,
+    only by the lease holder. It reads each flared pod's stats (`STAT durable_count`),
+    arms the pods the plan names (non-masters first; a master only when the rest of its
+    partition is ready), and keeps the list of armed pods that still wait for the restart
+    that builds their counter, which the rolling replaces in its usual order. It deletes
+    nothing itself. -/
+private def runCountEnable (crName ns : String) (stateRef : IO.Ref FlareClusterState) (leaseHeld : IO Bool) : IO Unit := do
+  let now ← IO.monoMsNow
+  let open? ← match ← countGateOpenRef.get with
+    | some (_, _, _, at_) => pure (at_ ≤ now && now ≤ at_ + CountGate.viewMaxAgeMs)
+    | none => pure false
+  if !open? then
+    countArmDueRef.set []
+    return
+  let last ← countEnableAtRef.get
+  if last != 0 && now < last + 60000 then return
+  countEnableAtRef.set (if now == 0 then 1 else now)
+  let (cap, rev, rollback) := match ← countGateOpenRef.get with
+    | some (c, r, rb, _) => (c, r, rb)
+    | none => (0, 0, "")
+  -- the gate is open, but a reader below count_cap 2 (an S1 pod, tool or rollback image) would refuse
+  -- the marker of an emitting copy: nothing is armed until every reader is S2
+  if cap < CountEnable.armFloor then
+    countArmDueRef.set []
+    let waiting := s!"waiting: the verified floor is count_cap {cap}, arming needs {CountEnable.armFloor} (every pod, tool and rollback image from this release on)"
+    if waiting != (← countEnableLastRef.get) then
+      countEnableLastRef.set waiting
+      IO.eprintln s!"[flare-operator] DURABLE COUNT: {waiting}"
+    return
+  let pods ← match ← Bridge.listFlaredPodsE crName ns with
+    | .ok ps => pure (ps.filter fun p => !p.terminating)
+    | .error _ => return
+  let st ← stateRef.get
+  let reads ← Parallel.readFresh (pods.map (·.name)) fun name => do
+    match ← Bridge.queryPodStats name ns "stats" with
+    | .ok out => pure (CountEnable.parseStatsDurable out)
+    | .error _ => pure CountEnable.Seen.unread
+  let obs : List CountEnable.PodObs := pods.map fun p =>
+    let seen := ((reads.find? (·.1 == p.name)).map (·.2)).getD CountEnable.Seen.unread
+    match st.lookupNode p.toNodeKey with
+    | some n => { name := p.name, uid := p.uid, partition := n.partition, isMaster := n.role == FlareRole.Master, seen }
+    | none => { name := p.name, uid := p.uid, partition := -1, isMaster := false, seen }
+  let plan := CountEnable.armPlan true cap obs 2
+  let mut armedNow : List (String × String) := []
+  if !plan.isEmpty then
+    if !(← leaseHeld) then return
+    let token := CountEnable.armToken crName cap rev rollback
+    for p in plan do
+      match ← Bridge.queryPodStats p.name ns s!"durable_count arm {token}" with
+      | .ok out =>
+        if CountEnable.armSucceeded out then
+          armedNow := (p.name, p.uid) :: armedNow
+          IO.eprintln s!"[flare-operator] DURABLE COUNT: {p.name} armed ({if p.isMaster then "master, its partition is settled" else "not a master"}); its counter is built at its next start (the rolling restarts it)"
+        else
+          IO.eprintln s!"[flare-operator] DURABLE COUNT: {p.name} did not accept the arm: {(CountEnable.parseArmReply out).getD "no result"}"
+      | .error e => IO.eprintln s!"[flare-operator] DURABLE COUNT: arm of {p.name} not confirmed ({e}); the next pass reads it again"
+  let armedAt ← countArmedAtRef.get
+  let armedObs := obs.filter (CountEnable.armDue true cap)
+  -- a pod that was armed (or first seen armed) under another uid and is armed again restarted
+  -- without building its counter: restarting it again would loop, so it is left alone
+  let failed := armedObs.filter fun o => armedAt.any fun (n, u) => n == o.name && u != o.uid
+  let due := (armedObs.filter fun o => !failed.any (·.name == o.name)).map fun o => (o.name, o.uid)
+  -- a failed pod keeps its OLD record, so it is flagged again by every later pass
+  -- (records of pods that became ready or vanished are dropped)
+  countArmedAtRef.set ((due ++ armedNow) ++ armedAt.filter fun (n, _) => failed.any (·.name == n))
+  for o in failed do
+    IO.eprintln s!"[flare-operator] DURABLE COUNT: {o.name} restarted but did not build its counter (still armed): it is not restarted again; see its log (a failed marker or counter write)"
+  countArmDueRef.set (due ++ armedNow)
+  let nReady := (obs.filter (·.seen == CountEnable.Seen.state CountEnable.DcState.ready)).length
+  let nOff := (obs.filter (·.seen == CountEnable.Seen.state CountEnable.DcState.off)).length - armedNow.length
+  let nAbsent := (obs.filter (·.seen == CountEnable.Seen.absent)).length
+  let summary := s!"{nReady} ready, {due.length + armedNow.length} armed awaiting their restart, {nOff} not armed yet, {nAbsent} cannot be armed (before S2)"
+  if summary != (← countEnableLastRef.get) then
+    countEnableLastRef.set summary
+    IO.eprintln s!"[flare-operator] DURABLE COUNT: {summary}{if CountEnable.complete obs then " — every pod that holds data emits" else ""}"
+    if !armedNow.isEmpty then
+      Bridge.emitEvent crName ns "DurableCountArmed" s!"durable-count: {armedNow.length} pod(s) armed after the gate found every reader capable ({summary})"
 
 /-- The serving label of every pod that can serve and has none (a pod of the
     chart's StatefulSet is created without it: the operator labels it once it
@@ -3863,6 +3963,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     -- any unfinished move, a stuck one too (risk B13: a stuck move lets the
     -- next cordon move start, but rolling stays paused as before)
     || (← nodeMoveLedgerCacheRef.get).moves.any (!·.finished)
+  runCountEnable crName ns stateRef leaseHeldNow
   runRolling crName ns stateRef (← crdRef.get).spec.replicas busyNow leaseHeldNow
   runServingLabels crName ns stateRef
   if ← passLeaseLostRef.get then

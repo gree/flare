@@ -185,14 +185,16 @@ spec:
   readBalance:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- /* Durable live-key count, stage S1 (docs/design-durable-key-count.md 5.7):
-         the machine gate's inputs. NOTHING is emitted by this release; the
-         operator reads these, probes every reader's count_cap and records the
-         verified floor in status.countFloor. `durableCount.enabled` is a request:
-         it is refused (condition DurableCountGate, Event DurableCountRefused)
-         while any reader is unknown or below the floor. Checked here too, so a
-         request without a rollback image, a digest table or an accepted inventory
-         fails the render, not the apply. */}}
+  {{- /* Durable live-key count (docs/design-durable-key-count.md 5.7,
+         docs/durable-key-count-s2.md): the machine gate's inputs. The operator
+         reads these, probes every reader's count_cap and records the verified
+         floor in status.countFloor; when every reader is proven capable it enables
+         the counter by itself (no switch). `durableCount.enabled` (S1) is kept
+         readable and is no longer needed: it is refused (condition
+         DurableCountGate, Event DurableCountRefused) while any reader is unknown
+         or below the floor. Checked here too, so a request without a rollback
+         image, a digest table or an accepted inventory fails the render, not the
+         apply. */}}
   {{- with $c.countGate }}
   {{- range $e := (.images | default list) }}
   {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" (toString $e.digest)) }}

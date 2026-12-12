@@ -359,11 +359,13 @@ spec:
                 durableCount:
                   type: object
                   description: >-
-                    Durable live-key count (docs/design-durable-key-count.md).
-                    `enabled` is a REQUEST: the operator refuses it while any
-                    reader of the DB or its WAL is unknown or below count_cap 1
-                    (status.countFloor, condition DurableCountGate). This
-                    release (S1) emits nothing whatever the value.
+                    Durable live-key count (docs/design-durable-key-count.md,
+                    docs/durable-key-count-s2.md). There is no switch: the
+                    operator enables the counter by itself once the gate
+                    (spec.countGate, status.countFloor, condition
+                    DurableCountGate) proves every reader of the DB or its WAL
+                    capable (count_cap >= 1). `enabled` (S1) is kept readable and
+                    is no longer needed; it never turns anything on by itself.
                   properties:
                     enabled:
                       type: boolean
@@ -376,7 +378,9 @@ spec:
                     flare.io/count-cap), the rollback image, the external WAL
                     consumer inventory. Presence of this block or of
                     durableCount makes the operator probe every pod's stats
-                    (STAT count_cap) and record the verified floor.
+                    (STAT count_cap) and record the verified floor; when the
+                    gate is open it arms the pods for the durable counter in
+                    the safe order (replicas first, masters last).
                   properties:
                     rollbackImage:
                       type: string

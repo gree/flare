@@ -139,6 +139,15 @@ namespace {
 		return s;
 	}
 
+	// opened with the exact key scan failing (a read error): the count is 0 and not exact
+	storage_rocksdb* make_rocksdb_scan_fails(const char* dir) {
+		mkdir(dir, 0700);
+		storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+		s->set_count_scan_fail_for_test(true);
+		s->open();
+		return s;
+	}
+
 	void drop_rocksdb(storage_rocksdb*& s, const char* dir) {
 		if (s) {
 			s->close();
@@ -286,6 +295,251 @@ void test_reopen_counts_wal_only_keys_exactly() {
 	s = make_rocksdb(wal_master_dir);
 	cut_assert_equal_int(57, static_cast<int>(s->count()));
 	drop_rocksdb(s, wal_master_dir);
+}
+
+// ---------------------------------------------------------------------------
+// The open-time count must not read the values: a copy closed cleanly opens
+// from its count record (no scan), and a copy that was NOT closed cleanly
+// (crash, or any write after the record) is counted by the exact scan.
+// ---------------------------------------------------------------------------
+namespace {
+	// bytes this process read through read(2): includes page-cache hits, so it
+	// measures what the open asks of the storage, not what the disk served
+	uint64_t process_rchar() {
+		FILE* f = fopen("/proc/self/io", "r");
+		if (f == NULL) return 0;
+		char line[128];
+		uint64_t v = 0;
+		while (fgets(line, sizeof(line), f)) {
+			unsigned long long x = 0;
+			if (sscanf(line, "rchar: %llu", &x) == 1) { v = x; break; }
+		}
+		fclose(f);
+		return v;
+	}
+
+	// n keys with 16 KB values (blob files), every 7th key overwritten and
+	// every 5th removed -- after a flush, so part of the history is in SSTs
+	// and blob files and the tail (the last 100 operations) only in the WAL
+	int fill_blob_copy(storage_rocksdb* s, int n) {
+		const string big(16384, 'x');
+		int live = 0;
+		for (int i = 0; i < n; i++) {
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_set_string(s, k.str(), big));
+			live++;
+		}
+		cut_assert_equal_int(0, s->flush_for_test());
+		for (int i = 0; i < n; i += 7) {
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_set_string(s, k.str(), big + "y"));
+		}
+		for (int i = 0; i < n; i += 5) {
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_remove_key(s, k.str()));
+			live--;
+		}
+		for (int i = n; i < n + 100; i++) {		// the WAL-only tail
+			std::ostringstream k; k << "key" << i;
+			cut_assert_equal_int(0, storage_set_string(s, k.str(), big));
+			live++;
+		}
+		return live;
+	}
+}
+
+void test_open_count_from_record_reads_no_values_and_equals_the_scan() {
+	const char dir[] = "tmp_rocksdb_count_record";
+	cut_remove_path(dir, NULL);
+	const int n = 3000;
+	storage_rocksdb* s = make_rocksdb(dir);
+	const int live = fill_blob_copy(s, n);
+	cut_assert_equal_int(live, static_cast<int>(s->count()));
+	drop_rocksdb_noremove(s);		// clean close: the record is written
+
+	uint64_t r0 = process_rchar();
+	s = make_rocksdb(dir);
+	uint64_t with_record = process_rchar() - r0;
+	cut_assert_equal_int(live, static_cast<int>(s->count()));
+	// a write after the open: the record is stale from now on
+	cut_assert_equal_int(0, storage_set_string(s, "after-open", "v"));
+	s->set_count_record_on_close_for_test(false);		// "crash": no new record
+	drop_rocksdb_noremove(s);
+
+	r0 = process_rchar();
+	s = make_rocksdb(dir);		// the stale record is not trusted: exact scan
+	uint64_t scanned = process_rchar() - r0;
+	cut_assert_equal_int(live + 1, static_cast<int>(s->count()));
+	fprintf(stderr, "[count-seed] %d keys (16 KB blob values, ~%d MB): open reads %llu bytes with the record, %llu bytes with the scan\n",
+		live, static_cast<int>((uint64_t)live * 16384 / (1024 * 1024)),
+		(unsigned long long)with_record, (unsigned long long)scanned);
+	// the scan resolved every blob (about the data size); the record path did not
+	cut_assert_operator(scanned, >, (uint64_t)live * 16384 / 2);
+	cut_assert_operator(with_record * 5, <, scanned);	// the rest is WAL replay + metadata, not values
+	drop_rocksdb(s, dir);
+}
+
+void test_open_after_a_crash_with_a_wal_tail_counts_exactly_with_blobs() {
+	const char dir[] = "tmp_rocksdb_count_crash";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	const int live = fill_blob_copy(s, 800);
+	s->set_count_record_on_close_for_test(false);		// the crash: no record
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(live, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+void test_count_record_is_not_trusted_for_another_copy_or_an_empty_copy() {
+	const char dir[] = "tmp_rocksdb_count_record_empty";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	drop_rocksdb_noremove(s);		// a record: 1 key
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(1, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_remove_key(s, "a"));
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb_noremove(s);		// a record: 0 keys
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+// A failed open-time scan leaves 0 in the counter, and that 0 is not exact: a
+// clean close must not turn it into a record the next open trusts.
+void test_failed_open_scan_never_becomes_a_clean_count_record() {
+	const char dir[] = "tmp_rocksdb_count_scan_fail";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	cut_assert_equal_int(0, storage_set_string(s, "b", "2"));
+	cut_assert_equal_int(0, storage_set_string(s, "c", "3"));
+	s->set_count_record_on_close_for_test(false);		// the crash: no record, the next open scans
+	drop_rocksdb_noremove(s);
+
+	s = make_rocksdb_scan_fails(dir);
+	cut_assert_equal_int(0, static_cast<int>(s->count()));	// seeded 0 by the failed scan
+	cut_assert_false(s->count_is_exact_for_test());
+	drop_rocksdb_noremove(s);		// clean close: no record may be written
+
+	s = make_rocksdb(dir);		// a full scan again
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(3, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+// A trusted record keeps the count exact; writes keep it exact; the next record is the new count.
+void test_trusted_count_record_then_writes_then_clean_close_reopens_with_the_new_record() {
+	const char dir[] = "tmp_rocksdb_count_trusted_writes";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	cut_assert_equal_int(0, storage_set_string(s, "b", "2"));
+	drop_rocksdb_noremove(s);		// record: 2
+
+	s = make_rocksdb(dir);
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(2, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_set_string(s, "c", "3"));
+	cut_assert_equal_int(0, storage_remove_key(s, "a"));
+	cut_assert_true(s->count_is_exact_for_test());
+	drop_rocksdb_noremove(s);		// record: 2 (b, c)
+
+	// the scan would fail now: only a trusted record gives the count
+	s = make_rocksdb_scan_fails(dir);
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(2, static_cast<int>(s->count()));
+	cut_assert_equal_int(0, storage_set_string(s, "d", "4"));
+	drop_rocksdb_noremove(s);		// record: 3
+
+	s = make_rocksdb_scan_fails(dir);
+	cut_assert_equal_int(3, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+// The flag is cleared by a failed reseed and by a reset, and set again by an exact scan.
+void test_count_exact_flag_is_cleared_by_failures_and_resets() {
+	const char dir[] = "tmp_rocksdb_count_flag_paths";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(0, s->hard_reset());
+	cut_assert_false(s->count_is_exact_for_test());
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb_noremove(s);		// no record from a reset copy; a stale one would not match anyway
+
+	s = make_rocksdb(dir);		// scans (empty): exact again
+	cut_assert_true(s->count_is_exact_for_test());
+	cut_assert_equal_int(0, storage_set_string(s, "x", "1"));
+	cut_assert_equal_int(0, storage_set_string(s, "y", "1"));
+	drop_rocksdb_noremove(s);	// clean close with an exact count: record written
+	s = make_rocksdb(dir);
+	cut_assert_equal_int(2, static_cast<int>(s->count()));
+	drop_rocksdb(s, dir);
+}
+
+// REFUTED (S3, spec 2026-12-11): "live keys = metadata rows - tombstones" is NOT
+// an invariant, so the replication-metadata family cannot be the exact count.
+// A client write (set/remove on the master) writes the data family only; a
+// replicated write leaves a row that a later local remove does not clear.
+void test_metadata_rows_minus_tombstones_is_not_the_live_count() {
+	const char dir[] = "tmp_rocksdb_meta_not_count";
+	cut_remove_path(dir, NULL);
+	storage_rocksdb* s = make_rocksdb(dir);
+	const string e0 = s->get_source_epoch();
+	const string inc = s->get_incarnation();
+	cut_assert_equal_int(0, storage_set_string(s, "a", "1"));		// client writes: no metadata row
+	cut_assert_equal_int(0, storage_set_string(s, "c", "3"));
+	storage::entry fwd;
+	fwd.key = "b";
+	fwd.flag = 0; fwd.expire = 0; fwd.version = 0;
+	fwd.size = 1;
+	fwd.data = shared_byte(new uint8_t[1]);
+	fwd.data.get()[0] = 'x';
+	cut_assert_equal_int(storage_rocksdb::apply_applied, s->apply_forwarded_change(e0, inc, 900000, fwd, false));	// one row, one key
+	cut_assert_equal_int(0, storage_remove_key(s, "b"));		// the key is gone, its row stays
+	storage::entry gone;
+	gone.key = "never-there";
+	cut_assert_equal_int(storage_rocksdb::apply_applied, s->apply_forwarded_change(e0, inc, 900001, gone, true));	// a row (tombstone), no key
+	const int live = static_cast<int>(s->count());		// a, c
+	cut_assert_equal_int(2, live);
+	uint64_t tomb = 0;
+	string why;
+	cut_assert_equal_int(0, s->count_repl_tombstones(tomb, why));
+	cut_assert_equal_int(1, static_cast<int>(tomb));
+	drop_rocksdb_noremove(s);
+
+	const string rdir = string(dir) + "/flare.rocksdb";
+	rocksdb::DB* db = NULL;
+	rocksdb::Options opt;
+	vector<string> names;
+	rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(opt), rdir, &names);
+	vector<rocksdb::ColumnFamilyDescriptor> d;
+	for (size_t i = 0; i < names.size(); i++) {
+		d.push_back(rocksdb::ColumnFamilyDescriptor(names[i], rocksdb::ColumnFamilyOptions(opt)));
+	}
+	vector<rocksdb::ColumnFamilyHandle*> h;
+	cut_assert_true(rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(opt), rdir, d, &h, &db).ok());
+	int meta_rows = -1;
+	for (size_t i = 0; i < names.size(); i++) {
+		if (names[i] == "flare_repl_meta") {
+			meta_rows = 0;
+			rocksdb::Iterator* it = db->NewIterator(rocksdb::ReadOptions(), h[i]);
+			for (it->SeekToFirst(); it->Valid(); it->Next()) meta_rows++;
+			delete it;
+		}
+	}
+	for (size_t i = 0; i < h.size(); i++) db->DestroyColumnFamilyHandle(h[i]);
+	delete db;
+	cut_assert_equal_int(2, meta_rows);		// "b" (removed locally) and the tombstone
+	cut_assert_operator(meta_rows - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
+	cut_remove_path(dir, NULL);
 }
 
 void test_wal_get_updates_since_empty() {

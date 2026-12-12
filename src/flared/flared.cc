@@ -254,6 +254,9 @@ public:
 		pthread_cond_init(&this->_cond, NULL);
 		cluster::write_first_index_marker(this->_path.c_str(), time(NULL));
 		this->_started = (pthread_create(&this->_thread, NULL, &startup_marker_beat::_run, this) == 0);
+		if (!this->_started) {
+			unlink(this->_path.c_str());
+		}
 	}
 	~startup_marker_beat() { this->stop(); }
 	void stop() {
@@ -395,8 +398,11 @@ int flared::startup(int argc, char **argv) {
 		// A new cluster's operator that waits for the first-build approval
 		// answers every request with "SERVER_ERROR first_build_approval_pending".
 		// Only that exact answer to the first registration makes flared wait and
-		// retry; a refused or timed-out connection and any other answer exit as
-		// before (an existing cluster, an operator that is merely unreachable).
+		// retry; any other answer exits as before. A connection that cannot be
+		// made (refused, timed out, unreachable: a new pod whose IP the network
+		// policy has not admitted yet, an operator that is restarting) is also
+		// waited out; the wait is bounded absolutely (every connect of it, the
+		// first included, has a deadline), see cluster::first_index_connect_budget_ms.
 		this->_cluster->set_wait_first_index_connect(true);
 		// SIGTERM/SIGINT end the wait at once (the handler only sets the request)
 		this->_cluster->set_first_index_stop(boost::bind(&app::is_shutdown_requested, this));
@@ -500,7 +506,9 @@ int flared::startup(int argc, char **argv) {
 	// it is fresh says "alive, still starting". It is refreshed by a beat
 	// thread for at most startup_marker_max_sec, so an open that never returns
 	// is still restarted by liveness in the end.
+#ifdef ENABLE_K8S_OPERATOR
 	startup_marker_beat beat(cluster::first_index_wait_marker);
+#endif
 	// TEST SEAM (E2E only, never set in production): when
 	// FLARE_TEST_STORAGE_OPEN_DELAY_FILE names a file that exists, flared
 	// reads a number of milliseconds from it, removes it (so only this one
@@ -522,6 +530,19 @@ int flared::startup(int argc, char **argv) {
 					log_warning("TEST SEAM: opening the storage is delayed by %ld ms (FLARE_TEST_STORAGE_OPEN_DELAY_FILE)", ms);
 					usleep((useconds_t)ms * 1000);
 				}
+			}
+		}
+	}
+	// TEST SEAM (E2E only): while the file named by FLARE_TEST_STORAGE_OPEN_HOLD_FILE
+	// exists the storage open waits (SIGTERM ends it), the slow open of a large
+	// copy made deterministic: liveness must not kill the pod, nothing listens.
+	{
+		const char* hold = getenv("FLARE_TEST_STORAGE_OPEN_HOLD_FILE");
+		struct stat hsb;
+		if (hold != NULL && hold[0] != '\0' && stat(hold, &hsb) == 0) {
+			log_warning("storage open held by FLARE_TEST_STORAGE_OPEN_HOLD_FILE (test seam)", 0);
+			while (stat(hold, &hsb) == 0 && !this->is_shutdown_requested()) {
+				usleep(100000);
 			}
 		}
 	}
@@ -547,7 +568,9 @@ int flared::startup(int argc, char **argv) {
 		return -1;
 	}
 #endif
+#ifdef ENABLE_K8S_OPERATOR
 	beat.stop();
+#endif
 
 	// creating alarm thread in advance
 	shared_thread th_alarm = this->_other_thread_pool->get(thread_pool::thread_type_alarm);

@@ -299,9 +299,15 @@ spec:
               mountPath: /etc/flared
             - name: data
               mountPath: /data
+          # the port answers, or flared has not started serving yet (it opens its
+          # listening sockets after its storage: the marker, fresh while it
+          # beats, says 'alive, still starting'; same rule as the chart)
           livenessProbe:
-            tcpSocket:
-              port: {p.flarePort}
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - 'read -r t < /tmp/flared-waiting-first-index 2>/dev/null && [ $(( EPOCHSECONDS - t )) -lt 60 ] || exec 3<>/dev/tcp/127.0.0.1/{p.flarePort}'
             initialDelaySeconds: 10
             periodSeconds: 5
             failureThreshold: 6

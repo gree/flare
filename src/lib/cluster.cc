@@ -115,7 +115,7 @@ cluster::cluster(thread_pool* req_tp, thread_pool* other_tp, string server_name,
 		_replication_type(replication_async),
 		_proxy_prior_netmask(0), 
 		_wait_first_index_connect(false),
-		_first_index_waiting(false),
+		_first_index_connect_fail_since_ms(0),
 		_max_total_thread_queue(0),
 		_read_unavailable_error(false) {
 	this->_node_key = this->to_node_key(server_name, server_port);
@@ -336,11 +336,12 @@ int cluster::startup_node(const vector<index_server>& index_servers, uint32_t pr
 		// flared listens only after its registration, so the liveness probe
 		// cannot reach its port while it waits here: this marker tells the
 		// probe that the process is alive and waiting (the chart's liveness
-		// accepts it while it is fresh). It exists only during that wait,
-		// never afterwards, and is removed on a shutdown request too.
+		// accepts it while it is fresh). It exists during that wait and is
+		// removed after it (also on a shutdown request); flared writes it again
+		// while it opens its storage, before it listens (flared.cc).
 		first_index_wait_result r = run_first_index_wait(
 				boost::bind(&cluster::_first_index_attempt, this, boost::ref(c), boost::ref(v)),
-				boost::bind(&cluster::_sleep_ms, _1, this->_first_index_stop),
+				boost::bind(&cluster::_first_index_sleep, this, _1),
 				boost::bind(&cluster::_jitter_permille),
 				this->_first_index_stop,
 				boost::bind(&cluster::_first_index_heartbeat));
@@ -436,9 +437,54 @@ bool cluster::is_first_build_pending_line(const char* line) {
 	return strcmp(rest, "") == 0 || strcmp(rest, "\n") == 0 || strcmp(rest, "\r\n") == 0;
 }
 
-cluster::first_index_step cluster::first_index_decide(bool wait_enabled, bool connected, bool added, bool pending_answer) {
+uint32_t cluster::first_index_connect_budget() {
+	// TEST SEAM (never set in production): FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS
+	// shortens the budget so a deadline test does not take 120 s
+	const char* e = getenv("FLARE_TEST_FIRST_INDEX_CONNECT_BUDGET_MS");
+	if (e != NULL) {
+		long v = strtol(e, NULL, 10);
+		if (v > 0 && v < (long)first_index_connect_budget_ms) {
+			return (uint32_t)v;
+		}
+	}
+	return first_index_connect_budget_ms;
+}
+
+bool cluster::first_index_connect_budget_left(uint64_t failing_ms, uint32_t budget_ms) {
+	return failing_ms < budget_ms;
+}
+
+uint32_t cluster::first_index_attempt_deadline(uint64_t failing_ms, uint32_t budget_ms) {
+	if (!first_index_connect_budget_left(failing_ms, budget_ms)) {
+		return 0;
+	}
+	uint64_t left = budget_ms - failing_ms;
+	return left < first_index_attempt_deadline_ms ? (uint32_t)left : first_index_attempt_deadline_ms;
+}
+
+uint64_t cluster::_mono_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1;	// +1: never 0
+}
+
+// the backoff never reaches past the end of the connect-failure budget
+void cluster::_first_index_sleep(uint32_t ms) {
+	if (this->_first_index_connect_fail_since_ms != 0) {
+		uint64_t used = _mono_ms() - this->_first_index_connect_fail_since_ms;
+		uint32_t budget = first_index_connect_budget();
+		uint64_t left = used < budget ? budget - used : 0;
+		if (left < ms) {
+			ms = (uint32_t)left;
+		}
+	}
+	_sleep_ms(ms, this->_first_index_stop);
+}
+
+cluster::first_index_step cluster::first_index_decide(bool wait_enabled, bool connected, bool added, bool pending_answer, bool connect_budget_left) {
 	if (!connected) {
-		return first_index_failed;
+		// refused, timed out, unreachable, resolver: waited out (bounded) only with the wait enabled
+		return (wait_enabled && connect_budget_left) ? first_index_pending : first_index_failed;
 	}
 	if (added) {
 		return first_index_registered;
@@ -449,24 +495,46 @@ cluster::first_index_step cluster::first_index_decide(bool wait_enabled, bool co
 cluster::first_index_step cluster::_first_index_attempt(shared_connection& c, vector<node>& v) {
 	c.reset();
 	v.clear();
-	if (this->_first_index_waiting) {
-		// after the operator said it waits: bounded, stoppable attempts
-		c = open_bounded(boost::bind(&cluster::_open_index_for_wait, this->_index_servers),
-				this->_first_index_stop, first_index_attempt_deadline_ms, first_index_stop_poll_ms);
+	uint32_t budget = first_index_connect_budget();
+	if (this->_wait_first_index_connect) {
+		// Every connect of the wait, the first one included, is bounded by what
+		// is left of the budget (consecutive failures, counted from the start
+		// of the first attempt) and stoppable: flared gives up at
+		// budget + first_index_stop_poll_ms at the latest, never inside a
+		// blocking connect or a resolver.
+		uint64_t start = _mono_ms();
+		if (this->_first_index_connect_fail_since_ms == 0) {
+			this->_first_index_connect_fail_since_ms = start;
+		}
+		uint32_t deadline = first_index_attempt_deadline(start - this->_first_index_connect_fail_since_ms, budget);
+		if (deadline == 0) {
+			log_err("failed to connect to index server (the %u msec budget is used up)", budget);
+			return first_index_decide(true, false, false, false, false);
+		}
+		c = open_bounded(boost::bind(&cluster::_open_index_for_wait, this->_index_servers, (int)deadline),
+				this->_first_index_stop, deadline, first_index_stop_poll_ms);
 	} else {
 		c = this->_open_index();
 	}
 	if (!c) {
-		log_err("failed to connect to index server", 0);
-		return first_index_decide(this->_wait_first_index_connect, false, false, false);
+		uint64_t now_ms = _mono_ms();
+		uint64_t used = this->_wait_first_index_connect ? now_ms - this->_first_index_connect_fail_since_ms : 0;
+		first_index_step r = first_index_decide(this->_wait_first_index_connect, false, false, false,
+				first_index_connect_budget_left(used, budget));
+		if (r == first_index_pending) {
+			log_warning("failed to connect to index server; waiting and retrying (%llu msec of the %u msec budget used)", (unsigned long long)used, (unsigned)budget);
+		} else {
+			log_err("failed to connect to index server", 0);
+		}
+		return r;
 	}
+	this->_first_index_connect_fail_since_ms = 0;	// connected: the failures are not consecutive any more
 	op_node_add* p_na = new op_node_add(c, this);
 	bool added = p_na->run_client(v) >= 0;
 	bool pending = p_na->first_build_pending();
 	delete p_na;
-	first_index_step r = first_index_decide(this->_wait_first_index_connect, true, added, pending);
+	first_index_step r = first_index_decide(this->_wait_first_index_connect, true, added, pending, false);
 	if (r == first_index_pending) {
-		this->_first_index_waiting = true;
 		c.reset();	// the operator serves nothing yet: a new connection per attempt
 	} else if (r == first_index_failed) {
 		log_err("failed to add node to index server", 0);
@@ -496,7 +564,7 @@ cluster::first_index_wait_result cluster::run_first_index_wait(const boost::func
 		uint32_t ms = first_index_backoff_ms(n, jitter_permille());
 		// log on the first answer, then about once a minute at the cap (3 s)
 		if (n == 0 || n % 20 == 0) {
-			log_warning("the operator waits for the first-build approval (answer %u: %s); retrying in %u msec -- flared keeps waiting", n + 1, first_build_pending_answer, ms);
+			log_warning("first registration with the index server is not done yet (try %u; the operator answers %s or is not reachable); retrying in %u msec -- flared keeps waiting", n + 1, first_build_pending_answer, ms);
 		}
 		sleep_ms(ms);
 		if (stop && stop()) {
@@ -3957,10 +4025,11 @@ shared_connection cluster::_open_index_single_server() {
  * one connect of the first-build wait (a helper thread runs it): a deadline per
  * connect and no retry of its own, the wait loop is the retry
  */
-shared_connection cluster::_open_index_for_wait(vector<index_server> servers) {
+shared_connection cluster::_open_index_for_wait(vector<index_server> servers, int deadline_ms) {
+	int timeout_ms = deadline_ms < first_index_connect_timeout_ms ? deadline_ms : first_index_connect_timeout_ms;
 	for (vector<index_server>::iterator it = servers.begin(); it != servers.end(); it++) {
 		shared_connection_tcp ctp(new connection_tcp(it->index_server_name, it->index_server_port));
-		ctp->set_connect_timeout_ms(first_index_connect_timeout_ms);
+		ctp->set_connect_timeout_ms(timeout_ms);
 		ctp->set_connect_retry_limit(0);
 		if (ctp->open() == 0) {
 			return ctp;

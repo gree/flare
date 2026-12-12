@@ -201,8 +201,9 @@ cluster:
   # greater chance of ejecting a briefly-slow pod. See
   # docs/STPA-node-state.md gap G4.
   #
-  # LIVENESS is a plain tcpSocket check and is what restarts a flared whose
-  # port stops accepting; at the defaults that takes ~30s. It deliberately
+  # LIVENESS is a port check (accepts while flared writes its "still starting"
+  # marker, see the chart) and is what restarts a flared whose port stops
+  # accepting; at the defaults that takes ~30s. It deliberately
   # does NOT use the readiness command: a node that is merely out of the
   # topology must not be restart-looped.
   probes: {}

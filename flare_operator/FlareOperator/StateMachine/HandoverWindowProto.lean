@@ -756,4 +756,20 @@ def takeoverResultNeedsWrite (e e' : Entry) : Bool :=
     (`fence_report: stale_leader` — the leader superseded by itself). -/
 def takeoverGoesOn (e' : Entry) (myGen : Nat) : Bool := e'.gen == myGen
 
+/-- The re-handover's ledger entry written AHEAD of the fresh window's open
+    (E2E 48931725721: the window was opened on the nodes, the write then
+    failed, and the next tick lost track of its hid): the next attempt with the
+    hid the open will use (`HistoryContinuation.handoverId` of the attempt and
+    the demote time, so it is derivable from the entry alone). The open fills
+    the rest (E', the opened replicas). -/
+def writeAheadEntry (e' : Entry) (hid : String) : Entry := { e' with hid }
+
+/-- Is `e` the write-ahead entry of a re-handover whose open never completed
+    (a hid, the leader's generation, the demoting phase, and no E' and no
+    opened replica: `afterOpen` fills them)? The records may be open on the
+    nodes under its hid; the next tick discards them by that hid and re-handovers
+    (the next attempt), never trusts them. -/
+def writeAheadOnly (e : Entry) (myGen : Nat) : Bool :=
+  e.gen > 0 && e.gen == myGen && e.phase == .demoting && !e.hid.isEmpty && e.toEpoch.isEmpty && e.prepared.isEmpty
+
 end FlareOperator.WindowProto

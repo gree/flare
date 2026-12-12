@@ -7,6 +7,7 @@
 import FlareOperator.StateMachine.HandoverWindowProto
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
+import FlareOperator.StateMachine.HistoryContinuation
 
 namespace FlareOperator.UnitTestsHandoverWindowProto
 
@@ -413,6 +414,36 @@ def results : List (String × Bool) := Id.run do
                 && (HandoverDrive.casAllowed (stored st1) a2 0).toBool
                 && (HandoverDrive.casAllowed (stored a2) a3 0).toBool
                 && !(HandoverDrive.casAllowed (stored st1) a3 0).toBool)]
+  r := r ++ [("S-F4 sequence (E2E 48931725721): stored a1 (demoting), memory a2 (V1 recorded, never persisted); the takeover starts from the stored entry (attempt 1) so its re-handover is attempt 2, written AHEAD (the new hid, no E', no replica) before any window opens; the open then fills the rest and is written over it; the memory entry as the base would have been attempt 3 (a jump the CAS refuses)",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let st1 := { win with phase := .demoting, attempt := 1, v1 := none, v2 := none, vBack := none, gen := 1, hid := "", toEpoch := "", prepared := [] }
+              let mem2 := { st1 with attempt := 2, v1 := some 8 }
+              let base := HandoverDrive.rebaseOnStored st1 mem2
+              let fromMem := WindowProto.applyRecovery mem2 .reHandover 12 1000 none
+              let a2 := WindowProto.applyRecovery base .reHandover 12 1000 none
+              let hid2 := FlareOperator.HistoryContinuation.handoverId a2.partition a2.attempt a2.demotedMs
+              let wa := WindowProto.writeAheadEntry a2 hid2
+              let opened := WindowProto.afterOpen wa 12 hid2 "E2" [("r:1", "b")] { oldBoot := 1, oldMasterId := "m", oldIncarnation := "i", oldEpoch := "e", dropped := 0, failed := 0 }
+              base.attempt == 1 && base.v1 == some 8 && a2.attempt == 2 && fromMem.attempt == 3
+                && !(HandoverDrive.casAllowed (stored st1) fromMem 0).toBool
+                && wa.hid == hid2 && !hid2.isEmpty && wa.gen == 12 && wa.phase == .demoting
+                && (HandoverDrive.casAllowed (stored st1) wa 0).toBool
+                && WindowProto.takeoverResultNeedsWrite base wa
+                && opened.hid == wa.hid && opened.attempt == wa.attempt && (HandoverDrive.casAllowed (stored wa) opened 12).toBool)]
+  r := r ++ [("S-F4 crash between the write-ahead and the open: the stored entry carries the hid (derivable from attempt and demote time) of records that may be open under this leader's generation; it is recognised as write-ahead only (no E', no replica) and the re-handover from it is the next attempt (a fresh hid, no jump); an opened entry, another generation or another phase is not",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let st1 := { win with phase := .demoting, attempt := 1, v1 := some 8, v2 := none, vBack := none, gen := 12, hid := "", toEpoch := "", prepared := [] }
+              let a2 := WindowProto.applyRecovery st1 .reHandover 12 1000 none
+              let wa := WindowProto.writeAheadEntry a2 (FlareOperator.HistoryContinuation.handoverId a2.partition a2.attempt a2.demotedMs)
+              let a3 := WindowProto.applyRecovery wa .reHandover 12 2000 none
+              let hid3 := FlareOperator.HistoryContinuation.handoverId a3.partition a3.attempt a3.demotedMs
+              WindowProto.writeAheadOnly wa 12 && !WindowProto.writeAheadOnly wa 13
+                && !WindowProto.writeAheadOnly { wa with toEpoch := "E2" } 12
+                && !WindowProto.writeAheadOnly { wa with prepared := [("r:1", "b")] } 12
+                && !WindowProto.writeAheadOnly { wa with phase := .promoting } 12
+                && !WindowProto.writeAheadOnly a2 12
+                && a3.attempt == wa.attempt + 1 && hid3 != wa.hid
+                && (HandoverDrive.casAllowed (stored wa) (WindowProto.writeAheadEntry a3 hid3) 0).toBool)]
   r := r ++ [("S-F4 sequence (E2E 48923547627): the rebase keeps no V1 of another old pod or of a handover whose V2 / V1' was sent, and nothing from a stored entry that is over; a V1 the store holds is never replaced; the fill-in of a missing V1 is the only widening of the re-handover write (another V1 still refused)",
               let st1 := { win with phase := .demoting, attempt := 1, v1 := none, v2 := none, vBack := none, gen := 1 }
               let mem := { st1 with attempt := 2, v1 := some 8 }

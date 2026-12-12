@@ -1009,7 +1009,8 @@ def windowRearm (ns : String) (e : Handover.Entry) (version : Nat) : IO (Option 
     own rollback paths. `e` is the entry as it stands (old hid, its records);
     none = superseded (stop). -/
 def windowReHandover (crName ns identity leaseName tag : String) (e : Handover.Entry) (g now : Nat)
-    (pods : List Bridge.PodInfo) (succ : String) (winCommit : WinCommitReq → IO Bool) : IO (Option Handover.Entry) := do
+    (pods : List Bridge.PodInfo) (succ : String) (winCommit : WinCommitReq → IO Bool)
+    (persist : Handover.Entry → IO Bool) : IO (Option Handover.Entry) := do
   let e' := { WindowProto.applyRecovery e .reHandover g now none with successor := succ }
   let res ← windowDiscard ns e g (e.prepared.map (·.1))
   -- stale_leader: this leader was superseded (a taking-over leader owns the
@@ -1046,6 +1047,14 @@ def windowReHandover (crName ns identity leaseName tag : String) (e : Handover.E
     pure ((contBinding pods succ (statOf succ)).map fun b => { e' with successorBinding := b })
   let some e' := e'
     | return some (Handover.halt e s!"re-handover: the candidate {succ} does not report a complete binding")
+  -- WRITE-AHEAD: the re-handover's entry (the next attempt, the new hid, this
+  -- generation) is in the ledger BEFORE a record is opened on any node; when the
+  -- write fails nothing is opened (E2E 48931725721: a window opened before the
+  -- write was left behind and its hid lost). A crash after the open leaves the
+  -- entry with its hid: the next tick discards the records by it.
+  let wa := WindowProto.writeAheadEntry e' (HistoryContinuation.handoverId e'.partition e'.attempt e'.demotedMs)
+  if !(← persist wa) then
+    return some (Handover.halt e s!"re-handover: the entry of attempt {wa.attempt} was not written; no fresh window is opened")
   match ← windowOpenAll ns identity leaseName e' g pods pre replicas statOf with
   | .ready ew =>
     IO.eprintln s!"[flare-operator] {tag}: re-handover under generation {g}: fresh window {ew.hid} for {succ} (the old master {e.oldMaster} is terminating: no V1')"
@@ -1061,7 +1070,8 @@ def windowReHandover (crName ns identity leaseName tag : String) (e : Handover.E
     reads their snapshots and classifies (`WindowProto.recover`). The entry
     comes back with the decision applied; the ordinary steps then carry it. -/
 def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
-    (pods : List Bridge.PodInfo) (now : Nat) (winCommit : WinCommitReq → IO Bool) : IO (Option Handover.Entry) := do
+    (pods : List Bridge.PodInfo) (now : Nat) (winCommit : WinCommitReq → IO Bool)
+    (persist : Handover.Entry → IO Bool) : IO (Option Handover.Entry) := do
   let tag := s!"WINDOW p{e.partition} {e.hid}"
   match ← Bridge.leaseFenceNow leaseName ns identity with
   | .ok true => pure ()
@@ -1128,7 +1138,7 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     | .reHandover =>
       -- the old master's pod is terminating: no V1'; the old hid's records go,
       -- then a fresh window opens under this generation
-      windowReHandover crName ns identity leaseName tag e g now pods e.successor winCommit
+      windowReHandover crName ns identity leaseName tag e g now pods e.successor winCommit persist
     | .abortBeforeFence | .rollBack | .oldGone =>
       let res ← windowDiscard ns e' g (e'.prepared.map (·.1))
       let ok := WindowProto.mayRollBackMap res false
@@ -1414,8 +1424,56 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- the 100 ms window: a running window handover whose generation this
       -- process did not win is classified by a taking-over leader first
       -- (design §5.2); it waits (kept as it is) until the takeover can run
+      -- the write-ahead entry of a re-handover whose open never completed (a
+      -- crash or a lost write between the entry and the open): the records may be
+      -- open under its hid on the nodes — discarded by that hid, then the next
+      -- attempt (a fresh hid) is written ahead and opened
+      let e ← if contOn && WindowProto.writeAheadOnly e (← windowGenRef.get) && !(← handoverDirtyRef.get) then do
+          IO.eprintln s!"[flare-operator] WINDOW p{e.partition} {e.hid}: the entry was written ahead of a window that never completed; its records are discarded by this hid and the partition is handed over again"
+          let persistWA := fun (x : Handover.Entry) => do
+            let l : Handover.Ledger := { entries := out.entries ++ [x] ++ (led.entries.filter fun y =>
+              y.partition != x.partition && !(out.entries.any (·.partition == y.partition))) }
+            casSave l x
+          match ← windowReHandover crName ns identity leaseName s!"WINDOW p{e.partition} {e.hid}" e e.gen now pods e.successor winCommit persistWA with
+          | some ew => pure ew
+          | none =>
+            out := { entries := out.entries ++ [e] }
+            transit := true
+            continue
+        else pure e
       let e ← if contOn && WindowProto.needsTakeover e (← windowGenRef.get) then do
-          match ← windowTakeover crName ns identity leaseName e pods now winCommit with
+          -- The takeover starts from the STORED entry, never from the
+          -- in-memory one of a superseded attempt (E2E 48931725721: memory
+          -- attempt 2 over the stored attempt 1 made the takeover's attempt 3 a
+          -- jump the CAS refused). The stored ledger is read now; unreadable =
+          -- asked again next tick.
+          let base? ← match ← Bridge.readHandovers crName ns with
+            | .ok (some stored) =>
+              match Handover.find? stored e.partition with
+              | some sx =>
+                let b := HandoverDrive.rebaseOnStored sx e
+                if b.attempt != e.attempt || b.phase != e.phase then
+                  IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the takeover starts from the stored entry (attempt {sx.attempt}, {sx.phase}, generation {sx.gen}), not the one kept in memory (attempt {e.attempt}, {e.phase}, generation {e.gen})"
+                pure (some b)
+              | none => pure (some e)
+            | .ok none => pure (some e)
+            | .error err =>
+              IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the takeover waits (the stored ledger could not be read: {err.take 200})"
+              pure none
+          let some e := base?
+            | out := { entries := out.entries ++ [e] }
+              transit := true
+              continue
+          let persistWA := fun (x : Handover.Entry) => do
+            let l : Handover.Ledger := { entries := out.entries ++ [x] ++ (led.entries.filter fun y =>
+              y.partition != x.partition && !(out.entries.any (·.partition == y.partition))) }
+            casSave l x
+          -- a stored write-ahead entry of this leader's generation (its open never
+          -- completed): no takeover to win, its records go by its hid
+          let res ← if WindowProto.writeAheadOnly e (← windowGenRef.get) then
+              windowReHandover crName ns identity leaseName s!"WINDOW p{e.partition} {e.hid}" e e.gen now pods e.successor winCommit persistWA
+            else windowTakeover crName ns identity leaseName e pods now winCommit persistWA
+          match res with
           | some e' =>
             -- The takeover's result (the adopted old UID, the re-handover's
             -- next attempt) is written BEFORE the tick goes on: the ledger's
@@ -2073,7 +2131,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             act := .none
           | some succ =>
             if e1.gen > 0 then
-              match ← windowReHandover crName ns identity leaseName s!"WINDOW p{e.partition} {e1.hid}" e1 e1.gen now freshPods succ winCommit with
+              match ← windowReHandover crName ns identity leaseName s!"WINDOW p{e.partition} {e1.hid}" e1 e1.gen now freshPods succ winCommit (fun x => durable x) with
               | some ew => e1 := ew
               | none => e1 := e
               act := .none

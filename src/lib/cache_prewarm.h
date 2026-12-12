@@ -85,6 +85,17 @@ public:
 				bytes_skipped_cached(0), bytes_budget(0), rate_kbps(0), elapsed_ms(0) {}
 	};
 
+	// Upper bounds of the arguments of `prewarm start` (op_prewarm rejects above them; start() and
+	// prewarm_start() re-check). Every product below fits uint64 (and the pacing runs in 128 bit anyway).
+	static const uint64_t kMaxBudgetMb = 1ULL << 20;				// 1 TiB
+	static const uint64_t kMaxDeadlineMs = 24ULL * 3600 * 1000;		// 24 h
+	static const uint64_t kMaxRateKbps = 1ULL << 24;				// 16 GiB/s
+
+	// Milliseconds after the start of the run by which `charged` bytes are allowed at rate_kbps KB/s:
+	// charged * 1000 / (rate_kbps * 1024), computed in 128 bit so no input wraps (a wrapped divisor
+	// of 0 would be SIGFPE). rate_kbps 0 = unlimited: 0. The result saturates at UINT64_MAX.
+	static uint64_t pace_due_offset_ms(uint64_t charged, uint64_t rate_kbps);
+
 	// free memory in bytes, < 0 unknown
 	typedef boost::function<int64_t ()> free_memory_fn;
 

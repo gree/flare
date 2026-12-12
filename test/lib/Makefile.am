@@ -60,6 +60,7 @@ noinst_LTLIBRARIES =	\
 	test_copy_switch.la	\
 	test_signal_interrupt.la	\
 	test_op_touch.la	\
+	test_op_prewarm.la	\
 	test_op_verbosity.la	\
 	test_op_version.la	\
 	test_metrics_formatter.la	\
@@ -166,6 +167,7 @@ test_handler_reconstruction_la_SOURCES	= test_handler_reconstruction.cc mock_clu
 test_copy_switch_la_SOURCES	= test_copy_switch.cc
 test_signal_interrupt_la_SOURCES	= test_signal_interrupt.cc
 test_op_touch_la_SOURCES	= test_op_touch.cc connection_iostream.cc
+test_op_prewarm_la_SOURCES	= test_op_prewarm.cc connection_iostream.cc
 test_op_verbosity_la_SOURCES	= test_op_verbosity.cc connection_iostream.cc
 test_op_version_la_SOURCES	= test_op_version.cc connection_iostream.cc
 test_metrics_formatter_la_SOURCES	= test_metrics_formatter.cc

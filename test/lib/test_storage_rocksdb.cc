@@ -3252,6 +3252,42 @@ void test_prewarm_lists_ssts_before_blobs_and_reads_them() {
 static int64_t prewarm_mem_unknown() { return -1; }
 static int64_t prewarm_mem_plenty() { return 1LL << 40; }
 
+// prewarm_start refuses every argument above its bound (the op rejects them first; this is the second
+// line) and never wraps: budget_mb * 1MiB, the deadline and the rate*1024 divisor stay in range.
+void test_prewarm_start_refuses_values_above_the_bounds() {
+	const char* dir = "tmp_rocksdb_prewarm_bounds";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	for (int k = 0; k < 50; k++) {
+		cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(k), string(8192, 'v')));
+	}
+	cut_assert_equal_int(0, s->flush_for_test());
+	s->prewarm_set_free_memory(&prewarm_mem_plenty);
+	const uint64_t bad[] = { 1ULL << 54, 1ULL << 63, UINT64_MAX };
+	string err;
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		cut_assert_equal_int(-1, s->prewarm_start(bad[i], 0, 0, err));
+		cppcut_assert_equal(string("out_of_range"), err);
+		cut_assert_equal_int(-1, s->prewarm_start(0, bad[i], 0, err));
+		cppcut_assert_equal(string("out_of_range"), err);
+		cut_assert_equal_int(-1, s->prewarm_start(0, 0, bad[i], err));
+		cppcut_assert_equal(string("out_of_range"), err);
+	}
+	cut_assert_equal_int(-1, s->prewarm_start(cache_prewarm::kMaxBudgetMb + 1, 0, 0, err));
+	cut_assert_equal_int(-1, s->prewarm_start(0, cache_prewarm::kMaxDeadlineMs + 1, 0, err));
+	cut_assert_equal_int(-1, s->prewarm_start(0, 0, cache_prewarm::kMaxRateKbps + 1, err));
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_idle), static_cast<int>(s->prewarm_stats().state));
+	// the maxima are accepted
+	cut_assert_equal_int(0, s->prewarm_start(cache_prewarm::kMaxBudgetMb, cache_prewarm::kMaxDeadlineMs, cache_prewarm::kMaxRateKbps, err));
+	s->prewarm_wait();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(s->prewarm_stats().state));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // The free memory cannot be observed: a prewarm is refused (fail closed), nothing is read; once it can
 // be observed, and is above the floor, it reads.
 void test_prewarm_is_refused_when_the_free_memory_is_unknown() {

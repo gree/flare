@@ -4,6 +4,10 @@
  *	Page-cache prewarm of the data CF (cache_prewarm.h), asked of the successor
  *	before a planned handover (docs/switch-latency-analysis.md, improvement 2).
  *
+ *	bounds (cache_prewarm::kMax*): budget_mb <= 1048576 (1 TiB), deadline_ms <= 86400000 (24 h),
+ *	rate_kbps <= 16777216 (16 GiB/s); a malformed or larger value (also >= 2^64) is CLIENT_ERROR
+ *	prewarm_out_of_range|prewarm_bad_argument <name>, nothing is clamped.
+ *
  *	syntax: prewarm start <budget_mb> <deadline_ms> [<rate_kbps>]
  *	                                  (budget_mb 0 = the block cache size, capped by free memory;
  *	                                   deadline_ms 0 = none; rate_kbps 0/absent = 51200)
@@ -37,6 +41,7 @@ protected:
 	uint64_t	_budget_mb;
 	uint64_t	_deadline_ms;
 	uint64_t	_rate_kbps;
+	string		_error;		// a bad argument: answered as CLIENT_ERROR by _run_server
 
 public:
 	op_prewarm(shared_connection c, storage* st);

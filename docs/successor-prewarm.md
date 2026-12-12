@@ -33,6 +33,13 @@ and a decompress, not a device I/O.
   `kPrewarmDefaultRateKbps` = 51200 (50 MB/s, about a quarter of a 195 MB/s disk). `rate_kbps` 0/absent = the default.
   The successor serves nothing, so its disk is otherwise idle (apply, compaction); a higher rate is possible if the
   disk has room.
+* **Argument bounds** (nothing is clamped; above a bound the op answers `CLIENT_ERROR prewarm_out_of_range <arg>`, a
+  non-number / sign / empty value `CLIENT_ERROR prewarm_bad_argument <arg>`, checked at parse time before any
+  arithmetic): `budget_mb` ≤ 1048576 (1 TiB), `deadline_ms` ≤ 86400000 (24 h), `rate_kbps` ≤ 16777216 (16 GiB/s);
+  0 keeps its meaning (block-cache budget / no deadline / default rate). Values ≥ 2^64 are out of range, not wrapped.
+  The pacing divisor `rate_kbps * 1024` and `charged * 1000` are computed in 128 bit (`cache_prewarm::pace_due_offset_ms`),
+  so no input yields a zero or wrapped divisor (rate 2^54 used to make it 0: SIGFPE); `start()` and `prewarm_start()`
+  re-check the bounds (`SERVER_ERROR prewarm_out_of_range`), and `budget_mb * 1 MiB` is formed only from a bounded value.
 * **Budget**: `budget_mb` bytes at most (0 = the block cache size), further capped by the node's free memory less a
   256 MB floor (`MemFree`, and the container's `memory.max − memory.current`). Bytes that were already resident are not
   read and are not charged to the budget.
@@ -64,6 +71,12 @@ and a decompress, not a device I/O.
 R3/binding checks:
 
 1. `prewarm start 0 60000` to the successor (budget = flared's default, rate = flared's default, deadline = the bound);
+   Every prewarm RPC (start, the status of the wait, cancel and the stop polls) is one `kubectl exec` with a deadline
+   of its own (`Kubectl.kubectlBounded`: `timeout` around kubectl, the read inside the pod bounded by the same time),
+   never kubectl's usual 30 s wall: `start` and the wait's `status` get min(3 s, time left to the 60 s bound), the cancel
+   and the polls get the time left of the 2 s stop bound. A flared that hangs therefore cannot hold V1 past the 60 s
+   bound (+ the ≤ 2 s stop bound); an RPC with no answer in time counts as no answer, and a reply that arrives after
+   the stop bound is ignored.
 2. while the run is `running`, V1 is **not** sent (the entry stays `requested`, so the old master keeps serving, the fast
    loop keeps ticking and renewing the lease); `prewarm status` is read each tick;
 3. V1 follows when the run is `done`/`aborted`, or when `HandoverDrive.prewarmBoundMs` (60 s) has passed since the
@@ -162,7 +175,12 @@ start extends it.
   return; deadline and the refusal of a second start; pages already cached are skipped, not charged and stay
   cached; the free-memory floor stops the run before it reads; a vanished file is counted.
 * `test/lib/test_storage_rocksdb.cc`: `test_prewarm_lists_ssts_before_blobs_and_reads_them` (file list over a real DB,
-  a run over it); `test_prewarm_is_refused_when_the_free_memory_is_unknown`.
+  a run over it); `test_prewarm_is_refused_when_the_free_memory_is_unknown`;
+  `test_prewarm_start_refuses_values_above_the_bounds`.
+* `test/lib/test_op_prewarm.cc` (cutter): every `prewarm start` argument at 0, the maximum, max + 1, 2^54, 2^63,
+  2^64 - 1, ≥ 2^64 and malformed values; `test_cache_prewarm.cc`: `pace_due_offset_ms` at the extremes and `start()`'s refusal.
 * `FlareOperatorTests/UnitTestsHandover.lean`, `prewarm:` checks: issued before V1, bounded wait (the wait is exactly the
   bound, never longer), skipped when not planned (failover) or when the successor cannot be asked, command lines and
-  reply parsing, the log line; after a cancel V1 is not sent until the stop is observed, and the 2 s bound gives up (logged, counted).
+  reply parsing, the log line; after a cancel V1 is not sent until the stop is observed, and the 2 s bound gives up (logged, counted);
+  `prewarm RPC deadline:` checks on a model with a virtual clock (an RPC that never answers, slow answers, answers that
+  arrive after the bound are ignored, the wait phase cannot stretch the 60 s bound).

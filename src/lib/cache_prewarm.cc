@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <errno.h>
+#include <stdint.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,11 @@ int64_t read_number(const char* path) {
 }
 }
 
+// definitions of the in-class constants (they are bound to references by the tests)
+const uint64_t cache_prewarm::kMaxBudgetMb;
+const uint64_t cache_prewarm::kMaxDeadlineMs;
+const uint64_t cache_prewarm::kMaxRateKbps;
+
 cache_prewarm::cache_prewarm():
 		_joinable(false),
 		_cancel(false),
@@ -84,6 +90,9 @@ cache_prewarm::~cache_prewarm() {
 int cache_prewarm::start(const std::vector<file_item>& files, uint64_t budget_bytes, uint64_t rate_kbps,
 		uint64_t deadline_ms, uint64_t mem_floor_bytes, free_memory_fn free_mem,
 		snapshot_throttle* throttle, size_t chunk) {
+	if (rate_kbps > kMaxRateKbps || deadline_ms > kMaxDeadlineMs) {
+		return -1;
+	}
 	pthread_mutex_lock(&this->_mutex);
 	if (this->_stats.state == state_running) {
 		pthread_mutex_unlock(&this->_mutex);
@@ -148,20 +157,32 @@ bool cache_prewarm::cancel_and_wait(uint64_t timeout_ms) {
 	return stopped;
 }
 
+uint64_t cache_prewarm::pace_due_offset_ms(uint64_t charged, uint64_t rate_kbps) {
+	if (rate_kbps == 0) {
+		return 0;
+	}
+	const unsigned __int128 num = static_cast<unsigned __int128>(charged) * 1000;
+	const unsigned __int128 den = static_cast<unsigned __int128>(rate_kbps) * 1024;		// > 0, cannot wrap in 128 bit
+	const unsigned __int128 q = num / den;
+	return q > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(q);
+}
+
 void cache_prewarm::_pace(uint64_t bytes) {
 	if (this->_rate_kbps == 0) {
 		return;
 	}
 	this->_charged += bytes;
-	// the time by which this many bytes are allowed: bytes / (rate KB/s * 1024)
-	const uint64_t due = this->_pace_start_ms + this->_charged * 1000 / (this->_rate_kbps * 1024);
+	// the time by which this many bytes are allowed: bytes / (rate KB/s * 1024); overflow-safe
+	const uint64_t off = pace_due_offset_ms(this->_charged, this->_rate_kbps);
+	const uint64_t due = off > UINT64_MAX - this->_pace_start_ms ? UINT64_MAX : this->_pace_start_ms + off;
 	struct timespec ts;
 	clock_gettime(CLOCK_REALTIME, &ts);
 	const uint64_t now = now_ms();
 	if (due <= now) {
 		return;
 	}
-	const uint64_t wait = due - now;
+	// a pause is never longer than a day (a legitimate one is at most a chunk's worth at the lowest rate)
+	const uint64_t wait = std::min<uint64_t>(due - now, 24ULL * 3600 * 1000);
 	ts.tv_sec += wait / 1000;
 	ts.tv_nsec += static_cast<long>(wait % 1000) * 1000000L;
 	if (ts.tv_nsec >= 1000000000L) {

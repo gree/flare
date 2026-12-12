@@ -149,6 +149,47 @@ namespace test_cache_prewarm
 		cut_assert_operator(t.max_charge, <=, kChunk);
 	}
 
+	// the pacing arithmetic at the extremes: no input wraps the divisor (rate * 1024 at 2^54 is 0 in uint64: SIGFPE)
+	void test_pace_due_offset_is_overflow_safe()
+	{
+		const uint64_t M = UINT64_MAX;
+		cppcut_assert_equal(static_cast<uint64_t>(0), cache_prewarm::pace_due_offset_ms(123456, 0));		// unlimited
+		cppcut_assert_equal(static_cast<uint64_t>(0), cache_prewarm::pace_due_offset_ms(0, 1));
+		cppcut_assert_equal(static_cast<uint64_t>(1000), cache_prewarm::pace_due_offset_ms(1024, 1));		// 1 KB at 1 KB/s
+		cppcut_assert_equal(static_cast<uint64_t>(1000), cache_prewarm::pace_due_offset_ms(51200ULL * 1024, 51200));
+		cppcut_assert_equal(static_cast<uint64_t>(5000), cache_prewarm::pace_due_offset_ms(5 * kMB, 1024));
+		// the rates that used to wrap the divisor: 2^54 (2^54 * 1024 = 2^64 = 0), 2^63, 2^64 - 1, the bound, bound + 1
+		const uint64_t rates[] = { 1ULL << 54, (1ULL << 54) + 1, 1ULL << 63, M, cache_prewarm::kMaxRateKbps, cache_prewarm::kMaxRateKbps + 1 };
+		const uint64_t charges[] = { 0, 1, 256 * 1024, 1ULL << 40, 1ULL << 63, M };
+		for (size_t r = 0; r < sizeof(rates) / sizeof(rates[0]); r++) {
+			for (size_t c = 0; c < sizeof(charges) / sizeof(charges[0]); c++) {
+				const unsigned __int128 want = static_cast<unsigned __int128>(charges[c]) * 1000 / (static_cast<unsigned __int128>(rates[r]) * 1024);
+				cppcut_assert_equal(static_cast<uint64_t>(want), cache_prewarm::pace_due_offset_ms(charges[c], rates[r]));
+			}
+		}
+		cppcut_assert_equal(static_cast<uint64_t>(0), cache_prewarm::pace_due_offset_ms(1ULL << 40, 1ULL << 54));
+		// the largest charge at the lowest rate: 2^64 * 1000 / 1024 fits; nothing saturates wrongly
+		cppcut_assert_equal(static_cast<uint64_t>((static_cast<unsigned __int128>(M) * 1000) / 1024), cache_prewarm::pace_due_offset_ms(M, 1));
+	}
+
+	// start() refuses a rate or deadline above the bound (defence in depth behind op_prewarm)
+	void test_start_refuses_values_above_the_bounds()
+	{
+		const string a = make_file(kMB);
+		cache_prewarm p;
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, kMB));
+		const uint64_t bad[] = { cache_prewarm::kMaxRateKbps + 1, 1ULL << 54, 1ULL << 63, UINT64_MAX };
+		for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			cut_assert_equal_int(-1, p.start(fs, 1ULL << 30, bad[i], 0, 0, &plenty, NULL, kChunk));
+			cut_assert_equal_int(-1, p.start(fs, 1ULL << 30, 1024, cache_prewarm::kMaxDeadlineMs + 1 + i, 0, &plenty, NULL, kChunk));
+		}
+		cppcut_assert_equal(static_cast<int>(cache_prewarm::state_idle), static_cast<int>(p.get_stats().state));
+		// the largest allowed rate runs (and finishes) without a division fault
+		cut_assert_equal_int(0, p.start(fs, 1ULL << 30, cache_prewarm::kMaxRateKbps, cache_prewarm::kMaxDeadlineMs, 0, &plenty, NULL, kChunk));
+		p.wait();
+		cppcut_assert_equal(string("completed"), p.get_stats().reason);
+	}
+
 	// the real limiter: 3 MiB at 2048 KB/s takes about 1.5 s (sleeps below 0.1 s of backlog are skipped)
 	void test_the_real_limiter_bounds_the_measured_rate()
 	{

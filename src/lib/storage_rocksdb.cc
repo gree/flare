@@ -4379,6 +4379,10 @@ std::vector<cache_prewarm::file_item> storage_rocksdb::prewarm_files() {
 }
 
 int storage_rocksdb::prewarm_start(uint64_t budget_mb, uint64_t deadline_ms, uint64_t rate_kbps, string& err) {
+	if (budget_mb > cache_prewarm::kMaxBudgetMb || deadline_ms > cache_prewarm::kMaxDeadlineMs || rate_kbps > cache_prewarm::kMaxRateKbps) {
+		err = "out_of_range";
+		return -1;
+	}
 	if (this->_prewarm.running()) {
 		err = "running";
 		return -1;
@@ -4388,7 +4392,7 @@ int storage_rocksdb::prewarm_start(uint64_t budget_mb, uint64_t deadline_ms, uin
 		err = "no_files";
 		return -1;
 	}
-	uint64_t budget = (budget_mb > 0 ? budget_mb : this->_block_cache_size_mb) * 1024 * 1024;
+	uint64_t budget = std::min<uint64_t>(budget_mb > 0 ? budget_mb : this->_block_cache_size_mb, cache_prewarm::kMaxBudgetMb) * 1024 * 1024;
 	// never more than the free memory less the floor: filling the rest would evict the node's own pages
 	const cache_prewarm::free_memory_fn mem = this->_prewarm_free_mem ? this->_prewarm_free_mem : cache_prewarm::free_memory_fn(&cache_prewarm::system_free_memory);
 	const int64_t fm = mem();

@@ -5,10 +5,12 @@
  */
 #include "op_prewarm.h"
 #include "app.h"
+#include "cache_prewarm.h"
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
 #endif
 
+#include <stdint.h>
 #include <cstdlib>
 #include <sstream>
 
@@ -28,13 +30,38 @@ op_prewarm::op_prewarm(shared_connection c, storage* st):
 op_prewarm::~op_prewarm() {
 }
 
-static bool parse_u64(const string& s, uint64_t& v) {
-	char* end = NULL;
-	if (s.empty() || s[0] == '-') {
+// digits only (no sign, blank, "0x"; leading zeros are fine): 0 ok, -1 malformed, -2 above 2^64-1
+static int parse_u64(const string& s, uint64_t& v) {
+	if (s.empty()) {
+		return -1;
+	}
+	uint64_t r = 0;
+	for (size_t i = 0; i < s.size(); i++) {
+		if (s[i] < '0' || s[i] > '9') {
+			return -1;
+		}
+		const uint64_t d = static_cast<uint64_t>(s[i] - '0');
+		if (r > (UINT64_MAX - d) / 10) {
+			return -2;
+		}
+		r = r * 10 + d;
+	}
+	v = r;
+	return 0;
+}
+
+// a numeric argument: parsed and within [0, max]; else _error says which and why
+static bool parse_bounded(const char* name, const string& s, uint64_t max, uint64_t& v, string& error) {
+	const int r = parse_u64(s, v);
+	if (r < 0) {
+		error = string(r == -2 ? "prewarm_out_of_range " : "prewarm_bad_argument ") + name;
 		return false;
 	}
-	v = strtoull(s.c_str(), &end, 10);
-	return end != NULL && *end == '\0';
+	if (v > max) {
+		error = string("prewarm_out_of_range ") + name;
+		return false;
+	}
+	return true;
 }
 
 int op_prewarm::_parse_text_server_parameters() {
@@ -48,22 +75,26 @@ int op_prewarm::_parse_text_server_parameters() {
 	in >> this->_action;
 	if (this->_action == "start") {
 		in >> budget >> deadline >> rate;
-		if (!parse_u64(budget, this->_budget_mb) || !parse_u64(deadline, this->_deadline_ms)) {
-			return -1;
-		}
-		if (!rate.empty() && !parse_u64(rate, this->_rate_kbps)) {
-			return -1;
+		// the bounds are checked here, before anything is computed from the values (rate * 1024 ...)
+		if (!parse_bounded("budget_mb", budget, cache_prewarm::kMaxBudgetMb, this->_budget_mb, this->_error)
+				|| !parse_bounded("deadline_ms", deadline, cache_prewarm::kMaxDeadlineMs, this->_deadline_ms, this->_error)
+				|| (!rate.empty() && !parse_bounded("rate_kbps", rate, cache_prewarm::kMaxRateKbps, this->_rate_kbps, this->_error))) {
+			return 0;		// _run_server answers CLIENT_ERROR
 		}
 	} else if (this->_action != "cancel" && this->_action != "status") {
 		return -1;
 	}
 	if (in >> extra) {
+		this->_error.clear();
 		return -1;
 	}
 	return 0;
 }
 
 int op_prewarm::_run_server() {
+	if (!this->_error.empty()) {
+		return this->_send_result(result_client_error, this->_error.c_str());
+	}
 #ifdef HAVE_LIBROCKSDB
 	storage_rocksdb* rdb = this->_storage ? dynamic_cast<storage_rocksdb*>(this->_storage) : NULL;
 	if (rdb == NULL) {

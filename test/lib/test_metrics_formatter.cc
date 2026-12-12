@@ -206,7 +206,10 @@ namespace test_metrics_formatter
 		push("rocksdb_cf_default_stall_stops_total", "3");
 		push("rocksdb_cf_default_l0_files", "36");
 		push("rocksdb_write_stopped", "1");
+		push("rocksdb_live_wal_bytes", "402653184");
 		string out = metrics_formatter::format(stats);
+		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_live_wal_bytes gauge\n"));
+		cut_assert_true(contains(out, "flare_node_rocksdb_live_wal_bytes 402653184\n"));
 		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_write_stall_micros_total counter\n"));
 		cut_assert_true(contains(out, "flare_node_rocksdb_write_stall_micros_total 1500000\n"));
 		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_cf_default_stall_stops_total counter\n"));

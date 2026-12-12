@@ -6261,6 +6261,26 @@ bool storage_rocksdb::blob_file_bytes(uint64_t& total, uint64_t& garbage) {
 	return ok;
 }
 
+// Sum of the live WAL files: *.log directly in the data directory (the archive
+// is a subdirectory). One readdir and a stat per file, no DB mutex. Caller
+// holds _mutex_wholelock (the DB is open).
+bool storage_rocksdb::live_wal_size(uint64_t& bytes, uint64_t& files) const {
+	bytes = files = 0;
+	DIR* d = opendir(this->_data_path.c_str());
+	if (d == NULL) return false;
+	struct dirent* de;
+	while ((de = readdir(d)) != NULL) {
+		const string name = de->d_name;
+		if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".log") != 0) continue;
+		struct stat st;
+		if (stat((this->_data_path + "/" + name).c_str(), &st) != 0) continue;	// switched away meanwhile
+		bytes += st.st_size;
+		files++;
+	}
+	closedir(d);
+	return true;
+}
+
 std::vector<std::pair<std::string, uint64_t> > storage_rocksdb::write_stall_stats() {
 	std::vector<std::pair<std::string, uint64_t> > out;
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
@@ -6282,6 +6302,16 @@ std::vector<std::pair<std::string, uint64_t> > storage_rocksdb::write_stall_stat
 	if (this->_db->GetIntProperty("rocksdb.estimate-pending-compaction-bytes", &v)) out.push_back(make_pair("rocksdb_pending_compaction_bytes", v));
 	if (this->_db->GetIntProperty("rocksdb.num-running-compactions", &v)) out.push_back(make_pair("rocksdb_running_compactions", v));
 	if (this->_db->GetIntProperty("rocksdb.num-running-flushes", &v)) out.push_back(make_pair("rocksdb_running_flushes", v));
+	// the live WAL actually on disk (the *.log files of the DB directory, not
+	// the archive): max_total_wal_size only asks for a flush, so this can be
+	// above it while a flush is slow or a family pins the WAL
+	{
+		uint64_t live_bytes = 0, live_files = 0;
+		if (this->live_wal_size(live_bytes, live_files)) {
+			out.push_back(make_pair("rocksdb_live_wal_bytes", live_bytes));
+			out.push_back(make_pair("rocksdb_live_wal_files", live_files));
+		}
+	}
 	struct cf_ref { const char* name; rocksdb::ColumnFamilyHandle* h; };
 	const cf_ref cfs[] = {
 		{ "default", this->_cf_default != NULL ? this->_cf_default : this->_db->DefaultColumnFamily() },

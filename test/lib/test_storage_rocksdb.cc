@@ -634,10 +634,12 @@ void test_wal_live_size_is_bounded() {
 	cut_remove_path(dir, NULL);
 }
 
-// The default live WAL bound (256 MB) is above 3 memtables of 64 MB, and a
-// follower is still served incrementally across it: with ~3 MB written nothing
-// has switched yet, so every position is read from the live WAL, and a reopen
-// (the WAL replayed, then archived) serves the same positions.
+// The DEFAULT live WAL bound (256 MB) is above 3 memtables of 64 MB. With ~3 MB
+// written nothing reaches the bound or a memtable, so this checks only the
+// default value and that, below it, every position is read from the live WAL
+// and the same positions are served after a reopen (the WAL replayed, then
+// archived). It does not cross a rollover: see
+// test_wal_rollover_serves_a_follower_across_it.
 void test_wal_default_bound_serves_the_live_wal() {
 	const char dir[] = "tmp_rocksdb_wal_default";
 	mkdir(dir, 0700);
@@ -664,6 +666,80 @@ void test_wal_default_bound_serves_the_live_wal() {
 	vector<pair<uint64_t, rocksdb::WriteBatch> > again;
 	cut_assert_equal_int(0, s->get_updates_since(first + 1, again, 0, 0));
 	cut_assert_operator(again.size(), >=, static_cast<size_t>(3000));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// A WAL rollover with a follower reading across it. The default bound (256 MB)
+// is too big to cross in a unit test, so this uses test-sized options: a 2 MB
+// bound and 1 MB memtables, ~8 MB written (several memtable flushes and WAL
+// switches). get_updates_since from before the first switch must return every
+// write of the run as one contiguous run of sequence numbers (archived WALs
+// then the live one), a position inside the live WAL is served, and so is the
+// same position after a reopen. The default value itself is checked separately
+// in test_wal_default_bound_serves_the_live_wal.
+void test_wal_rollover_serves_a_follower_across_it() {
+	const char dir[] = "tmp_rocksdb_wal_rollover";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	s->set_max_total_wal_size_mb(2);
+	cut_assert_equal_int(0, s->open());
+	const uint64_t first = s->get_latest_sequence_number();
+	const string value(1000, 'v');
+	const int n = 8000;
+	for (int i = 0; i < n; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "roll_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	// keep writing while the flush the bound asked for finishes (see
+	// test_wal_live_size_is_bounded), until the live WAL has switched at least once
+	const string db = string(dir) + "/flare.rocksdb";
+	for (int i = 0; i < 100 && live_wal_bytes(db) >= 6 * 1024 * 1024; i++) {
+		usleep(50 * 1000);
+		cut_assert_equal_int(0, storage_set_string(s, "roll_tick", value));
+	}
+	cut_assert_operator(live_wal_bytes(db), <, static_cast<uint64_t>(6 * 1024 * 1024));
+	// the WAL did switch: archived files exist
+	uint64_t archived = 0;
+	{
+		DIR* d = opendir((db + "/archive").c_str());
+		cut_assert_not_null(d);
+		struct dirent* de;
+		while ((de = readdir(d)) != NULL) {
+			const string name = de->d_name;
+			if (name.size() > 4 && name.compare(name.size() - 4, 4, ".log") == 0) archived++;
+		}
+		closedir(d);
+	}
+	cut_assert_operator(archived, >, static_cast<uint64_t>(0));
+	// from before the first switch: all writes, contiguous
+	vector<pair<uint64_t, rocksdb::WriteBatch> > all;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, all, 0, 0));
+	cut_assert_operator(all.size(), >=, static_cast<size_t>(n));
+	cut_assert_operator(all.front().first, <=, first + 1);
+	for (size_t i = 1; i < all.size(); i++) {
+		cut_assert_equal_int(static_cast<int>(all[i - 1].first + all[i - 1].second.Count()), static_cast<int>(all[i].first));
+	}
+	const uint64_t last_seq = all.back().first + all.back().second.Count() - 1;
+	cut_assert_equal_int(static_cast<int>(s->get_latest_sequence_number()), static_cast<int>(last_seq));
+	// from the tail (inside the live WAL)
+	const uint64_t tail_from = last_seq - 10;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	cut_assert_equal_int(0, s->get_updates_since(tail_from, tail, 0, 0));
+	cut_assert_operator(tail.size(), >, static_cast<size_t>(0));
+	cut_assert_operator(tail.front().first, <=, tail_from);
+	// and the same two reads after a reopen
+	s->close();
+	delete s;
+	s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	s->set_max_total_wal_size_mb(2);
+	cut_assert_equal_int(0, s->open());
+	vector<pair<uint64_t, rocksdb::WriteBatch> > again;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, again, 0, 0));
+	cut_assert_operator(again.size(), >=, static_cast<size_t>(n));
+	cut_assert_operator(again.front().first, <=, first + 1);
 	s->close();
 	delete s;
 	cut_remove_path(dir, NULL);
@@ -696,6 +772,7 @@ void test_write_stall_stats_are_exported() {
 	const char* required[] = {
 		"rocksdb_write_stopped", "rocksdb_write_delayed_rate_bytes", "rocksdb_write_stall_micros_total",
 		"rocksdb_pending_compaction_bytes", "rocksdb_running_compactions", "rocksdb_running_flushes",
+		"rocksdb_live_wal_bytes", "rocksdb_live_wal_files",
 		"rocksdb_cf_default_l0_files", "rocksdb_cf_default_stall_delays_total", "rocksdb_cf_default_stall_stops_total",
 		"rocksdb_cf_default_stall_l0_stops_total", "rocksdb_cf_default_stall_memtable_stops_total",
 		"rocksdb_cf_default_stall_compaction_stops_total",
@@ -725,6 +802,17 @@ void test_write_stall_stats_are_exported() {
 		if (stall_stat(s->write_stall_stats(), "rocksdb_cf_default_l0_files", v) && v > max_l0) max_l0 = v;
 	}
 	cut_assert_operator(max_l0, >, static_cast<uint64_t>(0));
+	// the live WAL stat is the *.log files of the data directory
+	uint64_t live_stat = 0, live_files = 0;
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_live_wal_bytes", live_stat));
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_live_wal_files", live_files));
+	cut_assert_operator(live_files, >=, static_cast<uint64_t>(1));
+	cut_assert_operator(live_stat, >, static_cast<uint64_t>(0));
+	{
+		uint64_t b = 0, f = 0;
+		cut_assert_true(s->live_wal_size(b, f));
+		cut_assert_operator(f, >=, static_cast<uint64_t>(1));
+	}
 	// the counts only grow
 	uint64_t a1 = 0, a2 = 0;
 	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_write_stall_micros_total", a1));

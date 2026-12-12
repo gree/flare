@@ -791,6 +791,8 @@ public:
 	// L0 file count and the cumulative delay / stop counts by cause. Reads
 	// DB properties only (no per-write cost); empty if the DB is closed.
 	std::vector<std::pair<std::string, uint64_t> > write_stall_stats();
+	// sum of the live WAL files (bytes, files); false if the directory cannot be read
+	bool live_wal_size(uint64_t& bytes, uint64_t& files) const;
 	// Blob garbage the automatic GC leaves behind. RocksDB forces a
 	// compaction only when the OLDEST batch of blob files is at least
 	// blob_garbage_collection_force_threshold garbage. When that batch holds

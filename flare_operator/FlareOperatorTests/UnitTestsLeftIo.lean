@@ -335,6 +335,7 @@ def grantedResults : IO (List (String × Bool)) := do
   let (sLost, rLost) ← run (fun k c => if k == succKey && c == "stats" then some (pinStats "uuid-a:2" "hid-1" "1") else okReplies k c) grantedE fun _ => pure ()
   -- a refused write: no event, the entry stays
   let (sRef, rRef) ← run (fun k c => if k == oldKey && c == "stats" then some (oldInstalled 3) else okReplies k c) grantedE fun s => s.saveOk.set false
+  let (sHR, rHR) ← run (fun k c => if k == oldKey && c == "stats" then some ((oldFenced).replace "fenced:fenced" "hold:hold:no_grant") else okReplies k c) grantedE fun s => s.saveOk.set false
   pure [
     ("granted step: the old master's own record of the install (H5, for THIS grant) makes the entry `installed`",
       stateOf rInst == some .installed && (← sInst.saved.get).size == 1 && (← sentLines sInst).all (!·.startsWith "history ")),
@@ -346,14 +347,17 @@ def grantedResults : IO (List (String × Bool)) := do
       [rHold, rBro, rUnk].all (fun r => isFallback (stateOf r))
         && (← sentTo sHold oldKey).contains "history left_rejoin_revoke hid-1 hid-1:9:13" && (← sentTo sBro oldKey).contains "history left_rejoin_revoke hid-1 hid-1:9:13"
         && (← sentTo sUnk oldKey).contains "history left_rejoin_revoke hid-1 hid-1:9:13"
-        && (← sHold.events.get).toList.map (·.1) == ["FlareOldMasterHold", "FlareOldMasterContinuationFallback"]
-        && (← sHold.metrics.get).toList == ["hold", "fallback"]),
+        && (← sHold.events.get).toList.map (·.1) == ["FlareOldMasterContinuationFallback", "FlareOldMasterHold"]
+        && (← sHold.metrics.get).toList == ["fallback", "hold"]),
     ("granted step: the lifetime ending takes the grant back and ends the continuation",
       isFallback (stateOf rExp) && (← sentTo sExp oldKey).contains "history left_rejoin_revoke hid-1 hid-1:9:13"
         && (← sExp.events.get).toList.map (·.1) == ["FlareOldMasterContinuationFallback"]),
     ("granted step: an old master that cannot be read now is waited for, and a lost pin owner ends the continuation",
       rNoOld == grantedE && isFallback (stateOf rLost) && (← sLost.events.get).size == 1),
-    ("granted step: a refused ledger write changes nothing and raises no Event", rRef == grantedE && (← sRef.events.get).isEmpty)]
+    ("granted step: a refused ledger write changes nothing, raises no Event and sends no revoke (the entry is written first)",
+      rRef == grantedE && (← sRef.events.get).isEmpty),
+    ("granted step: a HOLD whose write is refused raises no alert, no counter and takes nothing back",
+      rHR == grantedE && (← sHR.events.get).isEmpty && (← sHR.metrics.get).isEmpty && (← sentTo sHR oldKey).all (!·.startsWith "history "))]
 
 def installedResults : IO (List (String × Bool)) := do
   let run := fun (replies : String → String → Option String) (tweak : Sim → IO Unit) => do

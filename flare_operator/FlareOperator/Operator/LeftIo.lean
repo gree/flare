@@ -128,17 +128,23 @@ def grantStep (w : World) (limits : Limits) (e : Entry) (l : LeftCopy) (now : Na
 def grantedStep (w : World) (limits : Limits) (e : Entry) (l : LeftCopy) (now : Nat) : IO Entry := do
   let (old, succ) ← read2 w e
   let endIt := fun (why : String) => do
-    -- the grant is taken back, best effort: flared's latch and guard are the safety, this only tidies
-    let _ ← w.cmd e.oldMaster (revokeCmd l)
-    commit w e (setState e (.fallback why))
+    -- the entry that says the continuation ended is written FIRST; then the grant is taken back, best effort: flared's latch and guard
+    -- are the safety, this only tidies. A refused write sends nothing (the next pass decides again)
+    let e' ← commit w e (setState e (.fallback why))
+    if e' != e then
+      let _ ← w.cmd e.oldMaster (revokeCmd l)
+    pure e'
   match grantedAct l now old succ with
   | .installed => commit w e (setState e .installed)
   | .expired => endIt "the grant ran out before the old master installed"
   | .held why =>
-    if let some (reason, msg, warn) := holdEvent e.partition l.hid ((old.bind (statLine · "left_guard")).getD "hold") then
-      w.event reason msg warn
-      w.metric "hold"
-    endIt why
+    let e' ← endIt why
+    -- the HOLD alert follows the write that records it (a refused write raises nothing, and nothing twice)
+    if e' != e then
+      if let some (reason, msg, warn) := holdEvent e.partition l.hid ((old.bind (statLine · "left_guard")).getD "hold") then
+        w.event reason msg warn
+        w.metric "hold"
+    pure e'
   | .pinLost => endIt "the successor lost the old master's WAL pin owner"
   | .resend =>
     if now ≥ l.grantSentMs + resendEveryMs then
@@ -153,8 +159,10 @@ def installedStep (w : World) (limits : Limits) (e : Entry) (l : LeftCopy) (now 
   let (old, succ) ← read2 w e
   let release := fun (_ : Unit) => w.cmd e.successor (pinReleaseLeftCmd l.hid l.leftCopyId)
   let endIt := fun (why : String) => do
-    let _ ← release ()
-    commit w e (setState e (.fallback why))
+    let e' ← commit w e (setState e (.fallback why))
+    if e' != e then
+      let _ ← release ()
+    pure e'
   match installedAct limits l now old succ with
   | .caughtUp =>
     let r ← release ()

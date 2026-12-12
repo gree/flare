@@ -324,7 +324,8 @@ protected:
 	// discard-before-copy path, ONCE. The caller holds nothing.
 	int _left_exit_release(const left_rejoin::exit_request& r, string& result);
 	// the guard state, marker and facts of this copy the table reads
-	void _lr_own_view(left_rejoin::own_view& o, left_rejoin::marker_view& m, left_rejoin::guard& g, left_fence::marker& raw);
+	// lg_held: the caller holds _lg_mutex already; whole_held: it holds the whole-DB lock exclusively (nothing takes it again)
+	void _lr_own_view(left_rejoin::own_view& o, left_rejoin::marker_view& m, left_rejoin::guard& g, left_fence::marker& raw, bool lg_held = false, bool whole_held = false);
 	// sticky HOLD: the marker's state becomes hold:<reason> (first reason wins), the guard state hold, nothing in the DB
 	int _left_hold(const string& reason);
 	// D18 under the exclusive lock: the batch, the COPY_ID file, memory, the marker (see the .cc)
@@ -1723,6 +1724,9 @@ public:
 	left_rejoin_status get_left_rejoin_status();
 	void set_left_limits_for_test(const left_limits::table& t) { this->_left_limits = t; }
 	const left_limits::table& get_left_limits() const { return this->_left_limits; }
+	// TEST SEAM (unit tests only): this copy follows (master_id, epoch) -- what a replica does by replication, set directly so two
+	// real storages can share the history of one window
+	int set_history_for_test(const string& master_id, const string& epoch);
 	// TEST SEAM: the monotonic clock the latch counts on (ms), 0 = the real one
 	static uint64_t _test_mono_ms;
 	static uint64_t _test_wall_ms;

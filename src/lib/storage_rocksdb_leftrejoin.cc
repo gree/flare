@@ -183,8 +183,10 @@ bool storage_rocksdb::_copy_unhealthy_for_rejoin(string& why) {
 	return true;
 }
 
-void storage_rocksdb::_lr_own_view(left_rejoin::own_view& o, left_rejoin::marker_view& m, left_rejoin::guard& g, left_fence::marker& raw) {
-	pthread_mutex_lock(&this->_lg_mutex);
+void storage_rocksdb::_lr_own_view(left_rejoin::own_view& o, left_rejoin::marker_view& m, left_rejoin::guard& g, left_fence::marker& raw, bool lg_held, bool whole_held) {
+	if (!lg_held) {
+		pthread_mutex_lock(&this->_lg_mutex);
+	}
 	g = guard_of(this->_lg_state);
 	m = left_rejoin::marker_view();
 	raw = left_fence::marker();
@@ -197,15 +199,24 @@ void storage_rocksdb::_lr_own_view(left_rejoin::own_view& o, left_rejoin::marker
 		m.last_lsn = raw.last_lsn;
 		m.copy_id = raw.copy_id;
 	}
-	pthread_mutex_unlock(&this->_lg_mutex);
+	if (!lg_held) {
+		pthread_mutex_unlock(&this->_lg_mutex);
+	}
 	o.copy_id = this->get_copy_id();
 	o.master_id = this->get_master_id();
 	o.incarnation = this->get_incarnation();
 	o.epoch = this->get_source_epoch();
 	o.identity_consistent = this->copy_identity_consistent();
-	string why;
-	o.copy_unhealthy = this->_copy_unhealthy_for_rejoin(why);
-	o.latest = this->get_latest_sequence_number();
+	if (whole_held) {
+		// inside the exclusive lock: the whole-DB lock is not taken again (the health of the copy is the first pass's: D1 is not a row
+		// the lock re-decides)
+		o.copy_unhealthy = false;
+		o.latest = this->_db != NULL ? this->_db->GetLatestSequenceNumber() : 0;
+	} else {
+		string why;
+		o.copy_unhealthy = this->_copy_unhealthy_for_rejoin(why);
+		o.latest = this->get_latest_sequence_number();
+	}
 	o.marker_leader_epoch = raw.leader_epoch;
 }
 // }}}
@@ -563,7 +574,7 @@ int storage_rocksdb::left_rejoin_attempt(left_peer& peer, bool slave_prepare, in
 	do {
 		left_rejoin::inputs in2 = in;
 		left_fence::marker raw2;
-		this->_lr_own_view(in2.own, in2.marker, in2.gd, raw2);
+		this->_lr_own_view(in2.own, in2.marker, in2.gd, raw2, true, true);
 		in2.own.assigned_partition = partition;
 		in2.own.boundary_known = in.own.boundary_known;
 		in2.own.l_is_boundary = in.own.l_is_boundary;
@@ -1032,6 +1043,19 @@ int storage_rocksdb::left_exit_approve(const left_rejoin::exit_request& r, bool 
 	return rc;
 }
 // }}}
+
+int storage_rocksdb::set_history_for_test(const string& master_id, const string& epoch) {
+	if (this->set_master_id(master_id) < 0) {
+		return -1;
+	}
+	pthread_rwlock_wrlock(&this->_mutex_generations);
+	const int r = this->_persist_generation(kReplSourceEpochKey, epoch);
+	if (r == 0) {
+		this->_source_epoch = epoch;
+	}
+	pthread_rwlock_unlock(&this->_mutex_generations);
+	return r;
+}
 
 storage_rocksdb::left_rejoin_status storage_rocksdb::get_left_rejoin_status() {
 	left_rejoin_status s;

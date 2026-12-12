@@ -222,8 +222,8 @@ private def barrierHeldVersion : IO (Option Nat) := do
   | .error _ => return none
   | .ok out => return (out.trim.splitOn "\n").head?.bind (·.trim.toNat?)
 
-/-- Release a pass that is being held, and wait until the operator has
-    consumed the release.
+/- Release a pass that is being held, and wait until the operator has
+    consumed the release (releaseAndConfirm below).
 
     Releasing and clearing in one step is a race the operator loses: it
     polls for `release`, and if the file is removed again before its next

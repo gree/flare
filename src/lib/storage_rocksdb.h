@@ -453,6 +453,12 @@ protected:
 	// (± compaction-pending garbage + ≤2 reserved keys) after reopening an
 	// existing directory — documented tradeoff, drift does not accumulate.
 	AtomicCounter _curr_items;
+	// True only while _curr_items is KNOWN exact: it came from a successful
+	// exact scan or a trusted count record and has been maintained exactly
+	// since. Every failure path, reset and approximate reseed clears it;
+	// close() writes the count record only while it is set (a 0 left by a
+	// failed scan must never become a trusted record).
+	volatile bool _count_exact;
 
 	// Consecutive resync failure streak. Reset to 0 on success, so it
 	// needs a non-monotonic reset operation — AtomicCounter only
@@ -531,6 +537,7 @@ protected:
 	void _seed_curr_items_by_scan(const char* why);
 	bool _count_live_keys(uint64_t& out);
 	bool _count_record_on_close = true;
+	bool _count_scan_fail_for_test = false;
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);
 	int _persist_generation(const char* key, const string& value);
@@ -858,6 +865,9 @@ public:
 	// effect at the next open
 	// test only: close() leaves no count record (the state a crash leaves)
 	void set_count_record_on_close_for_test(bool on) { this->_count_record_on_close = on; }
+	/** test seams: the exact key scan fails (IOError); whether the count is known exact */
+	void set_count_scan_fail_for_test(bool on) { this->_count_scan_fail_for_test = on; }
+	bool count_is_exact_for_test() const { return this->_count_exact; }
 	void set_blob_gc(bool on) { this->_blob_gc = on; this->_options.enable_blob_garbage_collection = on; }
 	bool get_blob_gc() const { return this->_blob_gc; }
 	// Slave side: replace the live DB with the received checkpoint (staging

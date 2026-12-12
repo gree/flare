@@ -4390,13 +4390,17 @@ int storage_rocksdb::prewarm_start(uint64_t budget_mb, uint64_t deadline_ms, uin
 	}
 	uint64_t budget = (budget_mb > 0 ? budget_mb : this->_block_cache_size_mb) * 1024 * 1024;
 	// never more than the free memory less the floor: filling the rest would evict the node's own pages
-	const int64_t fm = cache_prewarm::system_free_memory();
-	if (fm >= 0) {
-		const uint64_t room = static_cast<uint64_t>(fm) > kPrewarmMemFloorBytes ? static_cast<uint64_t>(fm) - kPrewarmMemFloorBytes : 0;
-		budget = std::min(budget, room);
+	const cache_prewarm::free_memory_fn mem = this->_prewarm_free_mem ? this->_prewarm_free_mem : cache_prewarm::free_memory_fn(&cache_prewarm::system_free_memory);
+	const int64_t fm = mem();
+	if (fm < 0) {
+		// the memory cannot be observed (no /proc/meminfo, cgroup unreadable): fail closed
+		err = "memory_unknown";
+		return -1;
 	}
+	const uint64_t room = static_cast<uint64_t>(fm) > kPrewarmMemFloorBytes ? static_cast<uint64_t>(fm) - kPrewarmMemFloorBytes : 0;
+	budget = std::min(budget, room);
 	if (this->_prewarm.start(files, budget, rate_kbps > 0 ? rate_kbps : kPrewarmDefaultRateKbps, deadline_ms,
-			kPrewarmMemFloorBytes, &cache_prewarm::system_free_memory) < 0) {
+			kPrewarmMemFloorBytes, mem) < 0) {
 		err = "running";
 		return -1;
 	}

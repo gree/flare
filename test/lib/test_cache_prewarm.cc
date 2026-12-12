@@ -264,6 +264,171 @@ namespace test_cache_prewarm
 		cppcut_assert_equal(string("completed"), s.reason);
 	}
 
+	// ---- the free memory cannot be observed: fail closed ----
+
+	static int64_t mem_unknown() { return -1; }
+	static int64_t& mem_value() { static int64_t v = 0; return v; }
+	static int64_t mem_var() { return mem_value(); }
+	static int& mem_calls() { static int c = 0; return c; }
+	// known for the first calls, then unknown
+	static int64_t mem_lost_after_two() { return ++mem_calls() <= 2 ? (1LL << 40) : -1; }
+
+	// unknown at start: nothing is read, whatever the floor (0 included), and the reason says why
+	void test_unknown_free_memory_at_start_reads_nothing()
+	{
+		const string a = make_file(2 * kMB);
+		require_cache(a);
+		fake_throttle t;
+		cache_prewarm p;
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, 2 * kMB));
+		cache_prewarm::stats_t s = run(p, fs, 1ULL << 30, &t, 0, &mem_unknown, 0);
+		cppcut_assert_equal(static_cast<int>(cache_prewarm::state_aborted), static_cast<int>(s.state));
+		cppcut_assert_equal(string("memory_unknown"), s.reason);
+		cppcut_assert_equal(static_cast<uint64_t>(0), s.bytes_read);
+		cppcut_assert_equal(static_cast<uint64_t>(0), t.total);
+		cut_assert_true(cold(a, 0));
+		// no observer at all is the same: unknown
+		cache_prewarm p2;
+		s = run(p2, fs, 1ULL << 30, &t, 0, cache_prewarm::free_memory_fn(), 0);
+		cppcut_assert_equal(string("memory_unknown"), s.reason);
+		cppcut_assert_equal(static_cast<uint64_t>(0), s.bytes_read);
+	}
+
+	// known at the start, unknown later: the run stops at that chunk (the floor is checked on every chunk)
+	void test_free_memory_becoming_unknown_mid_run_stops_the_run()
+	{
+		const string a = make_file(8 * kMB);
+		require_cache(a);
+		fake_throttle t;
+		cache_prewarm p;
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, 8 * kMB));
+		mem_calls() = 0;
+		cache_prewarm::stats_t s = run(p, fs, 1ULL << 30, &t, 0, &mem_lost_after_two, 0);
+		cppcut_assert_equal(static_cast<int>(cache_prewarm::state_aborted), static_cast<int>(s.state));
+		cppcut_assert_equal(string("memory_unknown"), s.reason);
+		cppcut_assert_equal(static_cast<uint64_t>(2 * kChunk), s.bytes_read);
+		cut_assert_true(cold(a, 7 * kMB));
+	}
+
+	// known and above the floor: it reads; the floor is re-read per chunk (a value that drops below it stops the run)
+	void test_known_free_memory_above_the_floor_reads()
+	{
+		const string a = make_file(2 * kMB);
+		require_cache(a);
+		fake_throttle t;
+		cache_prewarm p;
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, 2 * kMB));
+		mem_value() = 1LL << 30;
+		cache_prewarm::stats_t s = run(p, fs, 1ULL << 30, &t, 0, &mem_var, 256 * kMB);
+		cppcut_assert_equal(string("completed"), s.reason);
+		cppcut_assert_equal(static_cast<uint64_t>(2 * kMB), s.bytes_read);
+		cppcut_assert_equal(1, cache_prewarm::page_resident(a, 2 * kMB - 1));
+	}
+
+	// ---- cancel is confirmable: it returns after the worker has stopped ----
+
+	static double secs_since(const struct timespec& t0) {
+		struct timespec t1;
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		return (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+	}
+
+	// the own limiter at 256 KB/s with 256 KB chunks sleeps ~1 s per chunk: a cancel in the middle of a
+	// sleep returns promptly (the sleep is cut short), and no read happens after it returned
+	void test_cancel_during_a_long_throttle_sleep_returns_promptly_and_nothing_is_read_after()
+	{
+		const string a = make_file(8 * kMB);
+		require_cache(a);
+		cache_prewarm p;
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, 8 * kMB));
+		cut_assert_equal_int(0, p.start(fs, 1ULL << 30, 256, 0, 0, &plenty, NULL, kChunk));
+		usleep(300 * 1000);			// the first chunk is read, the run sleeps for its charge
+		struct timespec t0;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		cut_assert_true(p.cancel_and_wait(5000));
+		cut_assert_operator(secs_since(t0), <, 0.5);		// not the ~1 s of the sleep
+		cache_prewarm::stats_t s = p.get_stats();
+		cppcut_assert_equal(static_cast<int>(cache_prewarm::state_aborted), static_cast<int>(s.state));
+		cppcut_assert_equal(string("cancelled"), s.reason);
+		cppcut_assert_equal(static_cast<uint64_t>(kChunk), s.bytes_read);
+		usleep(1500 * 1000);
+		cppcut_assert_equal(s.bytes_read, p.get_stats().bytes_read);		// nothing read after cancel returned
+		cut_assert_true(cold(a, 7 * kMB));
+	}
+
+	// cancel while the run is reading (a throttle that takes 30 ms per chunk keeps it busy): when cancel
+	// returns the state is stopped and the bytes read do not move any more
+	void test_cancel_during_reads_stops_before_it_returns()
+	{
+		const string a = make_file(16 * kMB);
+		require_cache(a);
+		fake_throttle t;
+		t.sleep_us = 30000;
+		cache_prewarm p;
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, 16 * kMB));
+		cut_assert_equal_int(0, p.start(fs, 1ULL << 30, 0, 0, 0, &plenty, &t, kChunk));
+		usleep(200 * 1000);
+		cut_assert_true(p.running());
+		cut_assert_true(p.cancel_and_wait(5000));
+		cut_assert_false(p.running());
+		cache_prewarm::stats_t s = p.get_stats();
+		cppcut_assert_equal(string("cancelled"), s.reason);
+		cut_assert_operator(s.bytes_read, <, 16 * kMB);
+		usleep(300 * 1000);
+		cppcut_assert_equal(s.bytes_read, p.get_stats().bytes_read);
+		cppcut_assert_equal(t.total, s.bytes_read);
+	}
+
+	// repeated cancel, cancel on an idle run, cancel after done: all return true at once and change nothing
+	void test_repeated_cancel_and_cancel_after_done()
+	{
+		const string a = make_file(2 * kMB);
+		cache_prewarm p;
+		cut_assert_true(p.cancel_and_wait(100));		// never started
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, 2 * kMB));
+		fake_throttle t;
+		cache_prewarm::stats_t s = run(p, fs, 1ULL << 30, &t);
+		cppcut_assert_equal(string("completed"), s.reason);
+		cut_assert_true(p.cancel_and_wait(100));
+		cut_assert_true(p.cancel_and_wait(100));
+		cache_prewarm::stats_t s2 = p.get_stats();
+		cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(s2.state));
+		cppcut_assert_equal(string("completed"), s2.reason);
+		cppcut_assert_equal(s.bytes_read, s2.bytes_read);
+
+		// repeated cancel of a running one; a new run can follow (the flag is per run)
+		const string b = make_file(8 * kMB);
+		fake_throttle slow;
+		slow.sleep_us = 20000;
+		vector<cache_prewarm::file_item> fb(1, cache_prewarm::file_item(b, 8 * kMB));
+		cut_assert_equal_int(0, p.start(fb, 1ULL << 30, 0, 0, 0, &plenty, &slow, kChunk));
+		cut_assert_true(p.cancel_and_wait(5000));
+		cut_assert_true(p.cancel_and_wait(5000));
+		p.cancel();
+		cppcut_assert_equal(string("cancelled"), p.get_stats().reason);
+		fake_throttle t3;
+		s = run(p, fb, 1ULL << 30, &t3);
+		cppcut_assert_equal(string("completed"), s.reason);
+	}
+
+	// a throttle that is not ours and does not return: cancel_and_wait gives up at its bound (false) and says so
+	void test_cancel_and_wait_is_bounded_when_the_run_does_not_stop()
+	{
+		const string a = make_file(2 * kMB);
+		fake_throttle t;
+		t.sleep_us = 800000;			// a caller's throttle: its sleep is not interruptible
+		cache_prewarm p;
+		vector<cache_prewarm::file_item> fs(1, cache_prewarm::file_item(a, 2 * kMB));
+		cut_assert_equal_int(0, p.start(fs, 1ULL << 30, 0, 0, 0, &plenty, &t, kChunk));
+		usleep(100 * 1000);
+		struct timespec t0;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		cut_assert_false(p.cancel_and_wait(200));
+		cut_assert_operator(secs_since(t0), <, 0.6);
+		cut_assert_true(p.cancel_and_wait(5000));		// and the stop is then confirmed
+		cppcut_assert_equal(string("cancelled"), p.get_stats().reason);
+	}
+
 	void test_system_free_memory_is_known_on_linux()
 	{
 		cut_assert_operator(cache_prewarm::system_free_memory(), >=, 0);

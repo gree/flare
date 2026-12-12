@@ -66,13 +66,18 @@ cache_prewarm::cache_prewarm():
 		_mem_floor(0),
 		_throttle(NULL),
 		_chunk(256 * 1024),
-		_own_throttle(_bw) {
+		_rate_kbps(0),
+		_charged(0),
+		_pace_start_ms(0),
+		_own_throttle(this) {
 	pthread_mutex_init(&this->_mutex, NULL);
+	pthread_cond_init(&this->_cond, NULL);
 }
 
 cache_prewarm::~cache_prewarm() {
 	this->cancel();
 	this->wait();
+	pthread_cond_destroy(&this->_cond);
 	pthread_mutex_destroy(&this->_mutex);
 }
 
@@ -93,7 +98,9 @@ int cache_prewarm::start(const std::vector<file_item>& files, uint64_t budget_by
 	// whole pages per chunk: residency and reads are page-granular
 	const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 	this->_chunk = std::max<size_t>(ps, (chunk / ps) * ps);
-	this->_bw.set_bwlimit(rate_kbps);
+	this->_rate_kbps = rate_kbps;
+	this->_charged = 0;
+	this->_pace_start_ms = now_ms();
 	this->_throttle = throttle != NULL ? throttle : &this->_own_throttle;
 	this->_stats = stats_t();
 	this->_stats.state = state_running;
@@ -115,7 +122,70 @@ int cache_prewarm::start(const std::vector<file_item>& files, uint64_t budget_by
 void cache_prewarm::cancel() {
 	pthread_mutex_lock(&this->_mutex);
 	this->_cancel = true;
+	pthread_cond_broadcast(&this->_cond);
 	pthread_mutex_unlock(&this->_mutex);
+}
+
+bool cache_prewarm::cancel_and_wait(uint64_t timeout_ms) {
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += timeout_ms / 1000;
+	ts.tv_nsec += static_cast<long>(timeout_ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&this->_mutex);
+	this->_cancel = true;
+	pthread_cond_broadcast(&this->_cond);
+	while (this->_stats.state == state_running) {
+		if (pthread_cond_timedwait(&this->_cond, &this->_mutex, &ts) == ETIMEDOUT) {
+			break;
+		}
+	}
+	const bool stopped = this->_stats.state != state_running;
+	pthread_mutex_unlock(&this->_mutex);
+	return stopped;
+}
+
+void cache_prewarm::_pace(uint64_t bytes) {
+	if (this->_rate_kbps == 0) {
+		return;
+	}
+	this->_charged += bytes;
+	// the time by which this many bytes are allowed: bytes / (rate KB/s * 1024)
+	const uint64_t due = this->_pace_start_ms + this->_charged * 1000 / (this->_rate_kbps * 1024);
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	const uint64_t now = now_ms();
+	if (due <= now) {
+		return;
+	}
+	const uint64_t wait = due - now;
+	ts.tv_sec += wait / 1000;
+	ts.tv_nsec += static_cast<long>(wait % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&this->_mutex);
+	while (!this->_cancel) {
+		if (pthread_cond_timedwait(&this->_cond, &this->_mutex, &ts) == ETIMEDOUT) {
+			break;
+		}
+	}
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+const char* cache_prewarm::_memory_blocks(uint64_t len) {
+	const int64_t fm = this->_free_mem ? this->_free_mem() : -1;
+	if (fm < 0) {
+		return "memory_unknown";
+	}
+	if (static_cast<uint64_t>(fm) < this->_mem_floor + len) {
+		return "memory";
+	}
+	return NULL;
 }
 
 void cache_prewarm::_join_locked() {
@@ -158,6 +228,7 @@ void cache_prewarm::_finish(state_t s, const char* reason) {
 	this->_stats.state = s;
 	this->_stats.reason = reason;
 	this->_stats.elapsed_ms = now_ms() - this->_start_ms;
+	pthread_cond_broadcast(&this->_cond);
 	pthread_mutex_unlock(&this->_mutex);
 }
 
@@ -253,25 +324,18 @@ void cache_prewarm::_run() {
 						return;
 					}
 				}
-				if (this->_stop_requested(why)) {
-					munmap(m, static_cast<size_t>(size));
-					::close(fd);
-					this->_finish(state_aborted, why);
-					return;
-				}
-				if (this->_free_mem) {
-					const int64_t fm = this->_free_mem();
-					if (fm >= 0 && static_cast<uint64_t>(fm) < this->_mem_floor + len) {
-						munmap(m, static_cast<size_t>(size));
-						::close(fd);
-						this->_finish(state_aborted, "memory");
-						return;
-					}
-				}
 				uint64_t have = 0;
 				while (have < len) {
-					ssize_t r = pread(fd, &buf[0], static_cast<size_t>(std::min<uint64_t>(len - have, buf.size())),
-							static_cast<off_t>(from + have));
+					const uint64_t want = std::min<uint64_t>(len - have, buf.size());
+					// before every read: cancel / deadline, and the free memory (unknown = no read)
+					const char* mem = NULL;
+					if (this->_stop_requested(why) || (mem = this->_memory_blocks(want)) != NULL) {
+						munmap(m, static_cast<size_t>(size));
+						::close(fd);
+						this->_finish(state_aborted, mem != NULL ? mem : why);
+						return;
+					}
+					ssize_t r = pread(fd, &buf[0], static_cast<size_t>(want), static_cast<off_t>(from + have));
 					if (r < 0 && errno == EINTR) {
 						continue;
 					}

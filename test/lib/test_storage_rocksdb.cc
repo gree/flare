@@ -3249,6 +3249,38 @@ void test_prewarm_lists_ssts_before_blobs_and_reads_them() {
 	cut_remove_path(dir, NULL);
 }
 
+static int64_t prewarm_mem_unknown() { return -1; }
+static int64_t prewarm_mem_plenty() { return 1LL << 40; }
+
+// The free memory cannot be observed: a prewarm is refused (fail closed), nothing is read; once it can
+// be observed, and is above the floor, it reads.
+void test_prewarm_is_refused_when_the_free_memory_is_unknown() {
+	const char* dir = "tmp_rocksdb_prewarm_mem";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	for (int k = 0; k < 50; k++) {
+		cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(k), string(8192, 'v')));
+	}
+	cut_assert_equal_int(0, s->flush_for_test());
+	string err;
+	s->prewarm_set_free_memory(&prewarm_mem_unknown);
+	cut_assert_equal_int(-1, s->prewarm_start(64, 0, 0, err));
+	cppcut_assert_equal(string("memory_unknown"), err);
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_idle), static_cast<int>(s->prewarm_stats().state));
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->prewarm_stats().bytes_read);
+	s->prewarm_set_free_memory(&prewarm_mem_plenty);
+	cut_assert_equal_int(0, s->prewarm_start(64, 0, 0, err));
+	s->prewarm_wait();
+	cache_prewarm::stats_t st = s->prewarm_stats();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(st.state));
+	cut_assert_operator(st.bytes_read + st.bytes_skipped_cached, >, 0);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // Blob garbage the automatic GC leaves behind (seen live on a copy whose
 // garbage built up before GC was on: 2.37 GB of 2.86 GB garbage, and
 // RocksDB forced one GC in 22 h). RocksDB forces a compaction only when the

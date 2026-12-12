@@ -15,6 +15,8 @@
 namespace gree {
 namespace flare {
 
+static const uint64_t kCancelWaitMs = 1500;
+
 op_prewarm::op_prewarm(shared_connection c, storage* st):
 		op(c, "prewarm"),
 		_storage(st),
@@ -73,7 +75,9 @@ int op_prewarm::_run_server() {
 			return this->_send_result(result_server_error, ("prewarm_" + err).c_str());
 		}
 	} else if (this->_action == "cancel") {
-		rdb->prewarm_cancel();
+		// returns once the run has stopped (the reply's state is then done/aborted); if it did not stop within
+		// the bound the reply says `running` and the caller keeps polling `status`
+		rdb->prewarm_cancel_wait(kCancelWaitMs);
 	}
 	const cache_prewarm::stats_t s = rdb->prewarm_stats();
 	static const char* names[] = { "idle", "running", "done", "aborted" };

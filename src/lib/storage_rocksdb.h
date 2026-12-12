@@ -297,6 +297,7 @@ protected:
 	// _mutex_wal_pin.
 	pthread_mutex_t _mutex_wal_pin;
 	cache_prewarm _prewarm;
+	cache_prewarm::free_memory_fn _prewarm_free_mem;		// empty: cache_prewarm::system_free_memory
 	wal_pin::state _wal_pin_state = wal_pin::state_absent;
 	wal_pin::pin _wal_pin;
 	string _wal_pin_reason;
@@ -760,7 +761,11 @@ public:
 	static const uint64_t kPrewarmMemFloorBytes = 256ULL << 20;		// free memory kept untouched
 	int prewarm_start(uint64_t budget_mb, uint64_t deadline_ms, uint64_t rate_kbps, string& err);
 	void prewarm_cancel() { this->_prewarm.cancel(); }
+	// cancel, then wait (bounded) until the run has stopped: true = no read in flight any more
+	bool prewarm_cancel_wait(uint64_t timeout_ms) { return this->_prewarm.cancel_and_wait(timeout_ms); }
 	cache_prewarm::stats_t prewarm_stats() { return this->_prewarm.get_stats(); }
+	// test hook: where the free memory is observed (default: cache_prewarm::system_free_memory)
+	void prewarm_set_free_memory(cache_prewarm::free_memory_fn f) { this->_prewarm_free_mem = f; }
 	void prewarm_wait() { this->_prewarm.wait(); }
 	std::vector<cache_prewarm::file_item> prewarm_files();
 	enum pending_read { pending_absent = 0, pending_present, pending_error };

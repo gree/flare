@@ -7,16 +7,17 @@
  *	syntax: prewarm start <budget_mb> <deadline_ms> [<rate_kbps>]
  *	                                  (budget_mb 0 = the block cache size, capped by free memory;
  *	                                   deadline_ms 0 = none; rate_kbps 0/absent = 51200)
- *	        prewarm cancel
+ *	        prewarm cancel                (returns after the run has stopped, at most 1.5 s; the reply state is
+ *	                                       then done/aborted — `running` means it had not stopped yet: poll status)
  *	        prewarm status
  *	reply:  STAT prewarm_state <idle|running|done|aborted>
- *	        STAT prewarm_reason <completed|budget|cancelled|deadline|memory|...|none>
+ *	        STAT prewarm_reason <completed|budget|cancelled|deadline|memory|memory_unknown|...|none>
  *	        STAT prewarm_bytes_read / prewarm_bytes_skipped_cached / prewarm_bytes_budget
  *	        STAT prewarm_files_total / prewarm_files_done / prewarm_files_missing
  *	        STAT prewarm_rate_kbps / prewarm_elapsed_ms
  *	        END
  *	`start` returns at once (the run is on its own thread); poll `status`.
- *	SERVER_ERROR prewarm_running | prewarm_no_files | not_supported
+ *	SERVER_ERROR prewarm_running | prewarm_no_files | prewarm_memory_unknown | not_supported
  */
 #ifndef	OP_PREWARM_H
 #define	OP_PREWARM_H

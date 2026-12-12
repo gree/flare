@@ -355,3 +355,13 @@ commit` as a step.
 ### The takeover's early write only carries the won generation
 
 The takeover's result (the re-handover's next attempt, the adopted old UID) is written by the ledger's CAS before the tick goes on, but only when it carries the generation the takeover won (`WindowProto.takeoverResultNeedsWrite`). A result that kept the entry's own, older generation (a halt: asked again next tick) is not written: the generation test would refuse it, and the refusal's re-read (`fencedBy`) would take the taking-over leader itself for a superseded one and drop the generation it just won. S-F4 keeps both rules: A's late write is refused by the generation test, A re-reads once and stops; the takeover's own write carries the larger generation and goes through.
+
+### The takeover converges: the entry follows the stored ledger
+
+E2E 48923547627 (S-F4): A's re-handover (attempt 2) was refused by the generation test (the seam had bumped the ledger's generation), but the in-memory ledger kept it. The stored entry stayed at attempt 1 `demoting` without V1 (V1 is published before the tick's write), every later write proposed attempt 2 (`draining`) or 3 over it and `casAllowed` refused "may not follow", and each tick won a new generation that the stale entry's own refused write then superseded (`fence_report: stale_leader`, generations 12..22).
+
+- A write refused as stale (`HandoverDrive.refusalMeansStale`: the check's refusal, or a failed `test` op of the patch; never a timeout or an unreachable API) re-reads the stored ledger; the tick ends with the stored entry of that partition (`HandoverDrive.rebaseOnStored`). Only the V1 the store never recorded is kept (same old pod, no V2 / V1' sent), because the takeover's classification needs it.
+- `reHandoverAfter` lets the next attempt fill a V1 the stored entry lacks; the attempt is still the stored one plus one, another V1 is refused, no other jump is admitted.
+- A refusal under the ledger's generation of this very leader is not a supersede (`WindowProto.fencedByOwn`); a larger one still is. S-F4's rule stays: A re-reads once and stops.
+- A takeover result that kept the entry's older generation (a halt) ends the tick for that entry (`WindowProto.takeoverGoesOn`): no window operation is sent under a generation the nodes have left. The takeover is asked again next tick under the generation already won. The fence generation is persisted in the ledger before it is installed on any node, so an installed generation is never above the stored one.
+- The successor may still hold the orphan record of the fresh window A opened (another hid): the takeover's discard of the stored entry's hid is refused as `other_handover` until that record expires (`windowOpenTtlMs`, 30 s), then confirmed.

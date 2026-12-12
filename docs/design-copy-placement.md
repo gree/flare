@@ -53,7 +53,7 @@ explicit `off` vs explicit `soft`/`hard`, with the transitions (2.1.2).
   `spec.placement.failureDomains`, rendered from the same chart values as the
   pods' topologySpreadConstraints (2.1). A domain with mode `off` (e.g. zone in a
   single-AZ cluster) is invisible to cost, rebalance, metrics, alerts and logs;
-  `soft` is a preference that is acted on only when avoidable and never pages;
+  `soft` is a preference that is acted on only when avoidable and only warns (the one exception: all copies of a partition on one node pages in any hostname mode, D4);
   `hard` must be met when possible and pages (critical) when it cannot be.
 - **Safety is never traded for placement** (section 7): placement only orders or
   narrows candidates the existing gates (R3 eligibility, lossless handover,

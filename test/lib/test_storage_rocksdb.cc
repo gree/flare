@@ -634,6 +634,72 @@ void test_wal_live_size_is_bounded() {
 	cut_remove_path(dir, NULL);
 }
 
+// The write-stall state is exported (write_stall_stats): the stopped / delayed
+// flags, the cumulative stall micros, and per family the L0 file count and the
+// cumulative delay / stop counts by cause. Read from DB properties, so the
+// values are plain numbers and a quiet DB shows zeros.
+namespace {
+	bool stall_stat(const vector<pair<string, uint64_t> >& v, const string& name, uint64_t& out) {
+		for (size_t i = 0; i < v.size(); i++) {
+			if (v[i].first == name) {
+				out = v[i].second;
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+void test_write_stall_stats_are_exported() {
+	const char dir[] = "tmp_rocksdb_write_stall_stats";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	cut_assert_equal_int(0, static_cast<int>(s->write_stall_stats().size()));	// closed: nothing
+	cut_assert_equal_int(0, s->open());
+	uint64_t v = 99;
+	vector<pair<string, uint64_t> > st = s->write_stall_stats();
+	const char* required[] = {
+		"rocksdb_write_stopped", "rocksdb_write_delayed_rate_bytes", "rocksdb_write_stall_micros_total",
+		"rocksdb_pending_compaction_bytes", "rocksdb_running_compactions", "rocksdb_running_flushes",
+		"rocksdb_cf_default_l0_files", "rocksdb_cf_default_stall_delays_total", "rocksdb_cf_default_stall_stops_total",
+		"rocksdb_cf_default_stall_l0_stops_total", "rocksdb_cf_default_stall_memtable_stops_total",
+		"rocksdb_cf_default_stall_compaction_stops_total",
+	};
+	for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+		cut_assert_true(stall_stat(st, required[i], v), cut_message("%s missing", required[i]));
+	}
+	// quiet DB: not stopped, not delayed, no stall counted
+	cut_assert_true(stall_stat(st, "rocksdb_write_stopped", v));
+	cut_assert_equal_int(0, static_cast<int>(v));
+	cut_assert_true(stall_stat(st, "rocksdb_cf_default_stall_stops_total", v));
+	cut_assert_equal_int(0, static_cast<int>(v));
+	// ~3 MB through a 1 MB memtable: flushes make L0 files (compaction may
+	// merge some, so only that the count is read and a file was seen)
+	const string value(1000, 'v');
+	uint64_t max_l0 = 0;
+	for (int i = 0; i < 3000; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "stall_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+		if (i % 100 == 0) {
+			if (stall_stat(s->write_stall_stats(), "rocksdb_cf_default_l0_files", v) && v > max_l0) max_l0 = v;
+		}
+	}
+	for (int i = 0; i < 50 && max_l0 == 0; i++) {
+		usleep(100 * 1000);
+		if (stall_stat(s->write_stall_stats(), "rocksdb_cf_default_l0_files", v) && v > max_l0) max_l0 = v;
+	}
+	cut_assert_operator(max_l0, >, static_cast<uint64_t>(0));
+	// the counts only grow
+	uint64_t a1 = 0, a2 = 0;
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_write_stall_micros_total", a1));
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_write_stall_micros_total", a2));
+	cut_assert_operator(a2, >=, a1);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // WAL retention across an ordered handover (wal_pin.h, design 6th rev.):
 // a marker outside the DB is read before DB::Open. With small WAL TTL /
 // size caps and the WAL older than the TTL, a normal reopen purges the

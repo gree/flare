@@ -785,6 +785,12 @@ public:
 	// them already known to be garbage (RocksDB's own accounting, updated by
 	// compactions). false when the DB is closed or a property is unknown.
 	bool blob_file_bytes(uint64_t& total, uint64_t& garbage);
+	// RocksDB write-stall state, as (stat name, value) pairs for the stats
+	// output (rocksdb_write_*, rocksdb_cf_<cf>_*): whether writes are stopped
+	// or delayed right now, the cumulative stall time, per column family the
+	// L0 file count and the cumulative delay / stop counts by cause. Reads
+	// DB properties only (no per-write cost); empty if the DB is closed.
+	std::vector<std::pair<std::string, uint64_t> > write_stall_stats();
 	// Blob garbage the automatic GC leaves behind. RocksDB forces a
 	// compaction only when the OLDEST batch of blob files is at least
 	// blob_garbage_collection_force_threshold garbage. When that batch holds

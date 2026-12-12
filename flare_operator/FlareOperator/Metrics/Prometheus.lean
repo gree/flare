@@ -448,12 +448,20 @@ def formatPlacementSamples (labels : String) (samples : List (String × String �
     ("partition_distinct_domains", "Distinct values of the domain among the partition's located seats (only partitions with at least one located seat)"),
     ("multicopy_min_distinct_domains", "Minimum of distinct_domains over partitions with 2 or more located seats; absent when there is none (summary for dashboards, not used by an alert)"),
     ("unavoidable", "1 when a partition has a violation of the domain that no layout of the observed nodes avoids"),
-    ("unresolved", "1 for a partition in a raw violation of a declared domain that the operator did not resolve. Until the automatic rebalance exists every raw violation meeting the emission rule is unresolved (reason RawViolation, or NoValidPlacement when no layout avoids it); never emitted for a partition with an unknown seat; soft domains only when avoidable, except all copies on one node (any mode)"),
-    ("domain_unknown_pods", "Scheduled pods whose node lacks the declared domain label")]
+    ("unresolved", "1 for a partition in a raw violation of a declared domain that the operator did not resolve. The reason is NoValidPlacement when no layout avoids the violation, else the automatic rebalance's: LocalOptimum, Halted or BoundExceeded (nothing while a plan is noticed, running or waiting inside its bound); never emitted for a partition with an unknown seat; soft domains only when avoidable, except all copies on one node (any mode)"),
+    ("domain_unknown_pods", "Scheduled pods whose node lacks the declared domain label"),
+    ("rebalance_state", "1 for the state of the automatic placement rebalance (status.placementPlan): Idle, Planned, Executing, Waiting, Paused, Unresolved"),
+    ("rebalance_plan_steps", "Moves in the current rebalance plan (0 = none)"),
+    ("rebalance_phi", "The potential of the layout, one series per level in the declared rank (node clashes, zone shortfall, master clashes); all 0 = nothing to rebalance"),
+    ("rebalance_steps_done_total", "Rebalance moves completed (from status.placementPlan; kept across an operator restart)"),
+    ("rebalance_plans_total", "Rebalance plans made"),
+    ("rebalance_discards_total", "Rebalance plans abandoned because the observed layout no longer matched them")]
   String.join (metrics.map fun (n, help) =>
     let full := "flare_operator_placement_" ++ n
-    s!"# HELP {full} {help}\n# TYPE {full} gauge\n"
-      ++ String.join ((samples.filter (·.1 == n)).map fun (_, l, v) => formatGauge full (labels ++ "," ++ l) v))
+    let kind := if n.endsWith "_total" then "counter" else "gauge"
+    s!"# HELP {full} {help}\n# TYPE {full} {kind}\n"
+      ++ String.join ((samples.filter (·.1 == n)).map fun (_, l, v) =>
+          formatGauge full (if l.isEmpty then labels else labels ++ "," ++ l) v))
 
 /-- Format histogram in Prometheus text format -/
 def formatHistogram (name : String) (labels : String) (h : Histogram) : IO String := do

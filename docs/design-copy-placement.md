@@ -889,6 +889,56 @@ re-evaluated once every seat is located).
 Exports: `flare_operator_placement_rebalance_state{cluster,state}`,
 `..._plan_steps_total`, `..._steps_done_total`, `..._discards_total`.
 
+### 8.9 Implementation notes (part 2: the rebalance, as built)
+
+The rebalance is `StateMachine/Rebalance.lean` (pure) wired in `Main.lean`
+(`runPlacementRebalance`). Where it is narrower than 8.1-8.8, deliberately:
+
+- **A move is a chain of length 1 of two kinds**: *seat* (a spare proxy on a
+  better node is seated as one more slave; once Active and verified in sync the
+  colocated slave is demoted to a proxy: c + 1 copies in between, never below c,
+  no data thrown away before the new copy is in) and *handover* (the existing
+  ordered lossless handover). The two-rebuild *swap* of 8.0(b) is not used: it
+  takes a copy of two partitions below their count while they rebuild. The price
+  is that a slave move needs a **spare proxy** on the better node (a pod beyond
+  partitions x replicas); without one the layout is a `LocalOptimum`. Rotations
+  (`maxChain` > 1) are not built; Theorem 2's "reaches Phi_min" holds for what
+  single moves reach, and the rest is reported as `LocalOptimum`, never forced.
+- **Φ** is exactly 8.2 in the declared rank (a list: the declared domains, hard
+  above soft, hostname above zone, then M when the hostname domain is declared).
+  The planner takes the best strictly improving move (lowest Φ after, ties by the
+  move's key), so it does not depend on the order of the pods.
+  `UnitTestsRebalance` proves, over every layout of 3 nodes x 2 pods with 2
+  partitions (2,815 layouts x 4 declarations) and 300 seeded 4 x 2 x 3 layouts,
+  that Φ strictly decreases at every move, that no layout repeats, that every
+  partition keeps its copies before, during and after a move, that a run ends at a
+  fixpoint, and that the plan is independent of the order of the pods.
+- **The record** is `status.placementPlan` (JSON, written by compare-and-swap
+  BEFORE the action; the action is idempotent on the observed layout). Each pass
+  reads it with the layout: a step is `pending` (before: start it), `started` /
+  `seated` (in flight: wait, or ask again if the layout shows the request was
+  lost), or the layout shows its "after" (done); anything else abandons the plan
+  (`discards`). More than `maxDiscards` an hour, a move past `moveTimeoutSeconds`
+  halt it for `haltBackoffSeconds`. The undo check keeps the layouts that
+  executed moves left (`history`) and cuts a plan before a move that would return
+  to one.
+- **Gates (8.7)** are computed by the operator each pass: a cordoned node with a
+  flared pod, an unfinished cordon move, a rolling update (pods off the update
+  revision), the circuit breaker, an unloaded handover ledger, any handover /
+  replica repair / held pod, and, in the planner itself, any copy that is not
+  Active. The stability of the input (`stablePasses`, `stableSeconds`) and the
+  notice period are applied before a plan is made and before the first move.
+- **Not built**: `rebalanceMaxBytes` (a slave move is a rebuild of one copy while
+  the old one still serves; the cost cap is the one rebuild in flight and the
+  move timeout), `placement.window`, exponential per-step backoff (a refusal is
+  asked again on the next pass; the move timeout bounds it).
+- **Unresolved reasons**: `NoValidPlacement` (nothing to plan) is decided where it
+  was; `LocalOptimum`, `Halted`, `BoundExceeded` come from the record. A
+  violation under a noticed, running or waiting plan inside its bound has no
+  `unresolved` series, so it does not page. The warning
+  `FlarePlacementRebalanceUnresolved` (30 min) shows a stop without paging; the
+  critical stays D4's.
+
 ## 9. Decisions
 
 Recorded by the user on 2026-12-12:

@@ -2205,9 +2205,12 @@ more copies whose copies are **all on one value** of a declared domain, that the
 operator did not resolve: the hostname domain in **any mode** (soft or hard; one
 node's loss takes the whole partition), or a **hard** zone domain. A soft zone
 never pages. It is never raised for a partition with an unknown copy (below).
-Until the automatic rebalance exists, "not resolved" means the raw violation:
-`flare_operator_placement_unresolved{reason}` is `RawViolation` (a layout that
-avoids it exists) or `NoValidPlacement` (fewer nodes or zones than copies).
+"Not resolved" means the automatic rebalance
+([RUNBOOK#placement-rebalance](#placement-rebalance)) has stopped on it:
+`flare_operator_placement_unresolved{reason}` is `NoValidPlacement` (fewer nodes
+or zones than copies: nothing to plan), `LocalOptimum` (no move that strictly
+lowers the potential exists), `Halted` or `BoundExceeded`. A violation under a
+noticed or running plan has no series and does not page.
 Condition `PlacementRedundant` is `False NodeLossWouldLoseData`.
 
 ```bash
@@ -2216,9 +2219,8 @@ kubectl get flarecluster <name> -o jsonpath='{.status.placementDomains}'
 ```
 
 Act: `NoValidPlacement`: add or restore a node (or a zone, for a zone
-declaration). `RawViolation`: the layout can be fixed by a cordon move of the
-pod that sits beside another copy of the partition
-([RUNBOOK#cordon-move](#cordon-move)); see also
+declaration). `LocalOptimum` / `Halted` / `BoundExceeded`: follow
+[RUNBOOK#placement-rebalance](#placement-rebalance); see also
 [FlarePlacementNotSpread](#placement-spread).
 
 **FlarePlacementRedundancyUnknown (warning, `for: 15m`).** A copy of the partition
@@ -2234,6 +2236,74 @@ a label of a declared domain (condition `PlacementDomainsKnown` is `False
 LabelMissing`, naming the nodes). No placement decision uses such a pod for that
 domain. If the domain is not meant to be spread over, set `zoneSpread: ""` (off)
 instead of labelling.
+
+## The automatic placement rebalance {#placement-rebalance}
+
+Design: `docs/design-copy-placement.md` section 8. Chart values: `placement.*`
+(the caps), the stop switch below. There is no on/off flag.
+
+**What it does.** When a partition's copies share a node (or a zone, as declared)
+and a better layout exists, the operator plans the fix and does it **one move at
+a time**, each with an operation it already has:
+
+- *seat*: a **spare proxy** (a flared pod beyond partitions x replicas) on a
+  better node is seated as one more slave of the partition; when it is Active and
+  verified in sync (`repl_read_source_eligible`), the colocated slave is demoted
+  to a proxy. The partition has c + 1 copies in between, never fewer than c.
+- *handover*: a master moves to its Active slave through the ordered lossless
+  handover; no data moves.
+
+Every move strictly lowers the potential Φ = (node clashes C, zone shortfall Z,
+master clashes M) in the declared rank, so it converges and cannot oscillate; a
+layout an earlier move left is never returned to. A slave move needs a spare
+proxy on the better node: with exactly partitions x replicas pods there is none
+and the reason is `LocalOptimum` (add a pod, or a node).
+
+```bash
+kubectl get flarecluster <name> -o jsonpath='{.status.placementPlan}' | jq .
+kubectl get flarecluster <name> -o jsonpath='{.status.conditions[?(@.type=="PlacementRebalance")]}'
+kubectl describe flarecluster <name>      # Events PlacementPlanComputed / StepStarted / StepCompleted / PlanDiscarded / PlanPaused / RebalanceHalted
+```
+
+`status.placementPlan.state` is `Idle`, `Planned` (shown, in its notice period:
+no move starts for `placement.planNoticeSeconds` after the plan is made),
+`Executing`, `Waiting` (its reason: the layout is not yet stable, a drain, cordon
+move, rolling update, handover, repair, a copy that is not Active, the cool-down),
+`Paused` or `Unresolved`. `plan.steps[]` has each move and its state
+(`pending`, `started`, `seated`, `done`). The plan is written **before** the
+operator acts; a restarted operator or a new leader reads it and the observed
+layout and resumes it (the seat is asked again, never made twice) or abandons it
+when the layout is none of before / in flight / after (`PlacementPlanDiscarded`).
+
+**Stop switch.**
+
+```bash
+kubectl annotate flarecluster <name> flare.gree.net/placement-rebalance-paused=maintenance
+kubectl annotate flarecluster <name> flare.gree.net/placement-rebalance-paused-   # resume
+```
+
+While it is set no new move starts and the plan stays visible (`Paused`); a move
+that already started (its copy is mid-rebuild) is carried through. The alert
+below is not silenced by a pause.
+
+**The reasons it stops** (`status.placementPlan.unresolved`, the series
+`flare_operator_placement_unresolved{reason}`, the warning
+`FlarePlacementRebalanceUnresolved` after 30 minutes; only the data-loss shapes
+of [D4](#placement-redundancy) page):
+
+| reason | meaning | act |
+|---|---|---|
+| `NoValidPlacement` | fewer nodes (or zones) than copies: nothing to plan | add or restore a node |
+| `LocalOptimum` | no move strictly lowers the potential: no spare proxy on a better node, or the only moves would return to an earlier layout | add a pod / node; a cordon move by hand ([cordon-move](#cordon-move)) |
+| `Halted` | a move did not finish within `placement.moveTimeoutSeconds` (the new copy never became Active and synced, or the old one was not retired), or more than `placement.maxDiscards` plans were abandoned within an hour (the layout keeps changing under them) | read the plan, the Events and the operator log (`placement rebalance:`); fix the cause. It resumes by itself after `placement.haltBackoffSeconds`, judging the layout afresh. A seat that was made and never synced leaves one extra slave: demote it or wait for it to sync |
+| `BoundExceeded` | the violation has stayed open for `placement.resolveBoundSeconds` while the cluster was allowed to act (the clock stops during a drain, cordon move or rolling update; it keeps running while paused) | if paused, resume; otherwise as `LocalOptimum` |
+
+Bounds in one place: at most `placement.maxMoves` moves per plan (a longer
+improvement is made in the next plan, each strictly lower), one move at most
+`moveTimeoutSeconds`, at most one rebuild in flight in the whole cluster, a
+cool-down `cooldownSeconds` between moves, the layout unchanged for
+`stablePasses` passes and `stableSeconds` before a plan or a move (a flapping pod
+or node resets it: nothing is chased).
 
 ## FlarePlacementNotSpread (warning, ticket) {#placement-spread}
 

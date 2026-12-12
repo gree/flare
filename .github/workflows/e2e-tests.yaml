@@ -133,6 +133,7 @@ jobs:
             {"group":"node-ops-apiserver-outage","suites":"node-ops-apiserver-outage"},
             {"group":"node-ops-placement-spread","suites":"node-ops-placement-spread"},
             {"group":"node-ops-placement-domains","suites":"node-ops-placement-domains"},
+            {"group":"node-ops-placement-rebalance","suites":"node-ops-placement-rebalance"},
             {"group":"stats-cost","suites":"stats-cost"},
             {"group":"wal-archive","suites":"wal-archive"},
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-restore"},

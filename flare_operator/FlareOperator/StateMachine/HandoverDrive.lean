@@ -129,8 +129,43 @@ def adoptsOldUid (s x : Entry) : Bool :=
     or equal attempt, a sent V2 / V1', or another V1 is still a stale writer. -/
 def reHandoverAfter (s x : Entry) : Bool :=
   (s.oldUid == x.oldUid || adoptsOldUid s x) && x.attempt == s.attempt + 1 && s.phase != .done
-    && s.v1.isSome && x.v1 == s.v1 && s.v2.isNone && x.v2.isNone && s.vBack.isNone && x.vBack.isNone
+    && (s.v1.isNone || x.v1 == s.v1) && s.v2.isNone && x.v2.isNone && s.vBack.isNone && x.vBack.isNone
     && (x.phase == .requested || x.phase == .demoting)
+
+/-- The entry a leader goes on from after its write of `mem` was refused: the
+    STORED entry `s` of the partition (a refused write means the in-memory
+    entry is not what the ledger holds; attempt numbering and phase follow the
+    stored one, E2E 48923547627: memory attempt 2, stored attempt 1, every
+    later write refused "may not follow"). One fact of `mem` is kept: the V1
+    its process published and the stored entry never recorded (V1 is sent
+    before the tick's write; a stored `demoting` entry has none), for the same
+    old master pod only — the takeover's classification (`oldAtV1`) needs it,
+    and `reHandoverAfter` lets the next attempt fill it in. -/
+def rebaseOnStored (s mem : Entry) : Entry :=
+  if s.v1.isNone && mem.v1.isSome && s.oldMaster == mem.oldMaster && (s.oldUid == mem.oldUid || adoptsOldUid s mem)
+      && s.v2.isNone && s.vBack.isNone && s.phase != .done && s.phase != .aborted then
+    { s with v1 := mem.v1 }
+  else s
+
+/-- Does a failed CAS say that the stored ledger is not what the in-memory
+    entry was derived from? The check refused the entry (`casAllowed`: "the
+    stored entry ..." / "the stored phase ..."), or the patch's `test` ops
+    failed (the object's generation or its `status.handovers` moved on: the
+    API answers "the request is invalid"). A timeout, an unreachable API or
+    any other failure says nothing about the stored ledger: the entry stays as
+    it is and the write is retried. -/
+def refusalMeansStale (err : String) : Bool :=
+  err.startsWith "handover CAS refused" &&
+    ((err.splitOn "the stored ").length > 1 || (err.splitOn "request is invalid").length > 1
+      || (err.splitOn "rejected our request").length > 1)
+
+/-- The ledger `mem` (in memory) becomes after a refused write of `x`: the
+    stored entry of `x`'s partition (rebased) replaces the in-memory one; a
+    partition the ledger does not hold keeps its entry. -/
+def rebaseLedger (stored mem : Ledger) (x : Entry) : Ledger :=
+  match Handover.find? stored x.partition with
+  | none => mem
+  | some s => Handover.upsert mem (rebaseOnStored s x)
 
 /-- May `x` (written by the leader of `epoch`) replace what is stored? A
     stored entry written by a newer leader refuses, whichever handover it

@@ -274,6 +274,15 @@ def fencedBy (entryGen stored : Nat) : Fenced :=
   else if stored > entryGen then .superseded stored
   else .notPersisted stored
 
+/-- `fencedBy` for the leader that holds generation `mine` (0 = none): a ledger
+    generation that is this leader's OWN is no newer leader — the entry the
+    write carried is older (a takeover result not written yet), and the
+    leader must not take itself for superseded and drop the generation it won
+    (E2E 48923547627: a new generation every tick, each superseded at once by
+    the stale entry's refused write). -/
+def fencedByOwn (entryGen stored mine : Nat) : Fenced :=
+  if mine > 0 && stored == mine && stored > entryGen then .mine else fencedBy entryGen stored
+
 /-- What a read-back after the generation CAS says. The CAS tested the
     resourceVersion and wrote `want`; the stored value must be `want`
     (a larger one: a newer leader already took over, retry next tick;
@@ -739,5 +748,12 @@ def needsTakeover (e : Entry) (myGen : Nat) : Bool :=
 def takeoverResultNeedsWrite (e e' : Entry) : Bool :=
   e'.gen > 0 && e'.gen != e.gen && (e'.attempt != e.attempt || e'.oldUid != e.oldUid)
     && e'.phase != .aborted
+
+/-- Does the tick go on with the takeover's result `e'`? Only an entry that
+    carries the generation this leader holds: a result that kept the entry's
+    older generation (a halt: asked again next tick) would send window
+    operations under that generation to nodes that hold the leader's own
+    (`fence_report: stale_leader` — the leader superseded by itself). -/
+def takeoverGoesOn (e' : Entry) (myGen : Nat) : Bool := e'.gen == myGen
 
 end FlareOperator.WindowProto

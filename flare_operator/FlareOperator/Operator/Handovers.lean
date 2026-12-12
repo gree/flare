@@ -1300,6 +1300,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   -- the next tick reads the status again (the CAS is idempotent).
   let epochRef ← IO.mkRef (0 : Nat)
   let leaseSeenRef ← IO.mkRef (none : Option Bridge.LeaseInfo)
+  -- the ledger as the stored one says after a refused write (see casSave)
+  let rebaseRef ← IO.mkRef (none : Option Handover.Ledger)
   let casSave : Handover.Ledger → Handover.Entry → IO Bool := fun l x => do
     let no := fun (why : String) => do
       IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: {why}; the {x.phase} step is NOT taken this tick"
@@ -1334,7 +1336,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             if x.gen > 0 then
               match ← Bridge.readFenceGen crName ns with
               | .ok (stored, _) =>
-                match WindowProto.fencedBy x.gen stored with
+                match WindowProto.fencedByOwn x.gen stored (← windowGenRef.get) with
                 | .mine => pure ()
                 | .superseded _ =>
                   windowSuperseded s!"the ledger's generation is {stored}, this entry's {x.gen}"
@@ -1346,6 +1348,16 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                   Bridge.configMapFenceGenRef.set 0
                   IO.eprintln s!"[flare-operator] CRITICAL: WINDOW: {why}; the window is NOT used by this process"
               | .error _ => pure ()
+            -- a refused write: the in-memory entry is not what the ledger
+            -- holds. The stored ledger is read again and the tick ends with
+            -- the stored entry (attempt numbering and phase follow it), not
+            -- with the entry this process kept (E2E 48923547627)
+            if HandoverDrive.refusalMeansStale err then
+              match ← Bridge.readHandovers crName ns with
+              | .ok (some stored) =>
+                rebaseRef.modify fun r => some (HandoverDrive.rebaseLedger stored (r.getD l) x)
+                IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: the write was refused; the entry is taken from the stored ledger (stored: {(Handover.find? stored x.partition).map fun s => s!"attempt {s.attempt}, {s.phase}, generation {s.gen}"}; kept in memory: attempt {x.attempt}, {x.phase}, generation {x.gen})"
+              | _ => pure ()
             no s!"the status was not written ({err})"
           | .ok _ =>
             match ← Bridge.getLease leaseName ns with
@@ -1421,7 +1433,15 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 out := { entries := out.entries ++ [e] }
                 transit := true
                 continue
-            else pure e'
+            else if WindowProto.takeoverGoesOn e' (← windowGenRef.get) then pure e'
+            else
+              -- a result that kept the entry's older generation (a halt): the
+              -- ordinary steps would send window operations under it to nodes
+              -- that hold this leader's own — asked again next tick
+              IO.eprintln s!"[flare-operator] WINDOW p{e.partition}: the takeover is not decided this tick ({e'.reason}); the entry stays as stored"
+              out := { entries := out.entries ++ [e] }
+              transit := true
+              continue
           | none =>
             out := { entries := out.entries ++ [e] }
             transit := true
@@ -2203,6 +2223,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let ep ← epochRef.get
       let e2 := if ep > 0 && HandoverDrive.guarded contOn e2 then { e2 with leaderEpoch := ep } else e2
       out := { entries := out.entries ++ [e2] }
+    -- a refused write of this tick: the entry is the stored one (casSave),
+    -- and nothing of this tick is written over it
+    let rebased ← rebaseRef.modifyGet fun r => (r, none)
+    if let some rb := rebased then
+      out := rb
+      handoverDirtyRef.set false
     led := out
     -- the node guard reads the ledger between ticks (a promote map committed
     -- here shows the old master as a proxy before the handover is done)
@@ -2234,7 +2260,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- a window's V2 is written AFTER it is published (the node-side records and the
     -- intent decided before the window carry a restart in between)
     let winV2 := v2Sent.any fun (p, _) => out.entries.any fun x => x.partition == p && x.gen > 0
-    if !winV2 && (out != before || (← handoverDirtyRef.get)) then
+    if !winV2 && rebased.isNone && (out != before || (← handoverDirtyRef.get)) then
       let _ ← persist out
     if sent then
       -- the master-absent window (E2E NodeOpsSwitch reads these lines: E2E/AbsentWindow.lean):

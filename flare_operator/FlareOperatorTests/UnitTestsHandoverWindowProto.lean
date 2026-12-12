@@ -389,6 +389,47 @@ def results : List (String × Bool) := Id.run do
                 && !WindowProto.takeoverResultNeedsWrite { sa with oldUid := "" } halted
                 && !WindowProto.takeoverResultNeedsWrite sa (WindowProto.applyRecovery sa .goOn won 1000 none)
                 && !WindowProto.takeoverResultNeedsWrite sa { re with phase := .aborted })]
+  r := r ++ [("S-F4 sequence (E2E 48923547627): A's refused re-handover leaves memory at attempt 2 (V1 recorded) over the stored attempt 1 (demoting, no V1): every later write is refused (the takeover's attempt 3, A's draining); the stale refusals are told from a timeout; the rebase takes the stored entry and keeps only the V1; the takeover's re-handover from it is attempt 2 and is written, then attempt 3 follows",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let st1 := { win with phase := .demoting, attempt := 1, v1 := none, v2 := none, vBack := none, gen := 1 }
+              let mem2 := { st1 with attempt := 2, v1 := some 8, gen := 1 }
+              let mem3 := WindowProto.applyRecovery mem2 .reHandover 12 1000 none
+              let memDrain := { mem2 with phase := .draining }
+              let rb := HandoverDrive.rebaseOnStored st1 memDrain
+              let a2 := WindowProto.applyRecovery rb .reHandover 12 1000 none
+              let a3 := WindowProto.applyRecovery a2 .reHandover 12 2000 none
+              let refusal := fun (x : Handover.Entry) => match HandoverDrive.casAllowed (stored st1) x 0 with
+                | .error e => s!"handover CAS refused: {e}" | .ok _ => ""
+              !(HandoverDrive.casAllowed (stored st1) mem3 0).toBool
+                && !(HandoverDrive.casAllowed (stored st1) memDrain 0).toBool
+                && HandoverDrive.refusalMeansStale (refusal mem3) && HandoverDrive.refusalMeansStale (refusal memDrain)
+                && HandoverDrive.refusalMeansStale "handover CAS refused: The request is invalid: the server rejected our request due to an error in our request"
+                && !HandoverDrive.refusalMeansStale "handover CAS timed out after 4s (outcome unknown; re-read)"
+                && !HandoverDrive.refusalMeansStale "handover CAS refused: Unable to connect to the server"
+                && rb.attempt == 1 && rb.phase == .demoting && rb.v1 == some 8 && rb.gen == 1
+                && (HandoverDrive.rebaseLedger (stored st1) (stored memDrain) memDrain).entries == [rb]
+                && a2.attempt == 2 && a2.gen == 12 && a2.v1 == some 8
+                && WindowProto.needsTakeover rb 12 && WindowProto.takeoverResultNeedsWrite rb a2
+                && (HandoverDrive.casAllowed (stored st1) a2 0).toBool
+                && (HandoverDrive.casAllowed (stored a2) a3 0).toBool
+                && !(HandoverDrive.casAllowed (stored st1) a3 0).toBool)]
+  r := r ++ [("S-F4 sequence (E2E 48923547627): the rebase keeps no V1 of another old pod or of a handover whose V2 / V1' was sent, and nothing from a stored entry that is over; a V1 the store holds is never replaced; the fill-in of a missing V1 is the only widening of the re-handover write (another V1 still refused)",
+              let st1 := { win with phase := .demoting, attempt := 1, v1 := none, v2 := none, vBack := none, gen := 1 }
+              let mem := { st1 with attempt := 2, v1 := some 8 }
+              HandoverDrive.rebaseOnStored st1 { mem with oldUid := "other" } == st1
+                && HandoverDrive.rebaseOnStored st1 { mem with oldMaster := "x:1" } == st1
+                && HandoverDrive.rebaseOnStored { st1 with v2 := some 9 } mem == { st1 with v2 := some 9 }
+                && HandoverDrive.rebaseOnStored { st1 with phase := .aborted } mem == { st1 with phase := .aborted }
+                && HandoverDrive.rebaseOnStored { st1 with v1 := some 7 } mem == { st1 with v1 := some 7 }
+                && !(HandoverDrive.casAllowed ({ entries := [{ st1 with v1 := some 7 }] } : Handover.Ledger) { st1 with attempt := 2, v1 := some 8 } 0).toBool
+                && (HandoverDrive.casAllowed ({ entries := [st1] } : Handover.Ledger) { st1 with attempt := 2, v1 := some 8 } 0).toBool
+                && (HandoverDrive.casAllowed ({ entries := [st1] } : Handover.Ledger) { st1 with attempt := 2 } 0).toBool)]
+  r := r ++ [("S-F4 sequence (E2E 48923547627): the generation the leader won is its own: a refused write of an older entry under the ledger's generation of THIS leader is no supersede; a larger one is; the takeover goes on only with an entry of the leader's generation (a halt keeps the older one and is asked again)",
+              WindowProto.fencedByOwn 1 12 12 == .mine && WindowProto.fencedByOwn 1 13 12 == .superseded 13
+                && WindowProto.fencedByOwn 1 11 0 == .superseded 11 && WindowProto.fencedByOwn 12 12 12 == .mine
+                && WindowProto.fencedByOwn 1 11 1 == .superseded 11
+                && WindowProto.takeoverGoesOn { win with gen := 12 } 12
+                && !WindowProto.takeoverGoesOn (Handover.halt { win with gen := 1 } "discard not confirmed") 12)]
   r := r ++ [("re-handover discard: stale_leader = this leader was superseded (stop quietly, never a HALT of the entry); discarded/already = confirmed; any other answer = unconfirmed",
               discardStep .stale == .superseded && discardStep (.ok "discarded") == .confirmed && discardStep (.ok "already") == .confirmed
                 && discardStep .unreadable == .unconfirmed && discardStep (.ok "none") == .unconfirmed)]

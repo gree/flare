@@ -288,6 +288,15 @@ namespace test_left_guard_disk
 		t.replace(at, 7, "p0-zz-9");
 		r.put(K_DETAIL, t);
 	}
+	void detail_other_copy(const char* dir) {
+		raw_db r(dir);
+		string t = r.get(K_DETAIL);
+		// v1 <hid> <copy_id> ...: the copy id is the third word
+		const size_t a = t.find(' ', t.find(' ') + 1);
+		const size_t b = t.find(' ', a + 1);
+		t.replace(a + 1, b - a - 1, "another-copy:4");
+		r.put(K_DETAIL, t);
+	}
 	void detail_garbage(const char* dir) { raw_db r(dir); r.put(K_DETAIL, "garbage"); }
 	void marker_and_record_deleted(const char* dir) { marker_deleted(dir); record_deleted(dir); }
 	void marker_record_and_detail_deleted(const char* dir) { marker_deleted(dir); record_deleted(dir); detail_deleted(dir); }
@@ -309,11 +318,12 @@ namespace test_left_guard_disk
 		{ "G2 record rewritten as serving, marker present", "broken", "marker_with_serving",         record_serving },
 		{ "G2 record rewritten as replica, marker present", "broken", "marker_with_replica",         record_replica },
 		{ "G4 record digest wrong",                       "broken",  "copy_state_invalid",           record_digest_wrong },
-		{ "G4 record names another copy",                 "broken",  "copy_state_invalid",           record_other_copy },
+		{ "record of another copy (marker and detail remain)", "broken", "marker_without_copy_state", record_other_copy },
 		{ "G4 record ahead of the DB (rolled back)",      "broken",  "copy_state_invalid",           record_rolled_back },
 		{ "G4 record garbage",                            "broken",  "copy_state_invalid",           record_garbage },
 		{ "detail key deleted",                           "broken",  "left_record_without_detail",   detail_deleted },
-		{ "detail key of another window",                 "broken",  "left_evidence_mismatch",       detail_other_hid },
+		{ "detail key of another window (same copy)",     "broken",  "left_evidence_mismatch",       detail_other_hid },
+		{ "detail key of another copy (marker, record remain)", "broken", "left_record_without_detail", detail_other_copy },
 		{ "G4 detail key garbage",                        "broken",  "left_pending_invalid",         detail_garbage },
 		{ "marker and record both lost (detail remains)", "broken",  "left_pending_key_without_copy_state", marker_and_record_deleted },
 		{ "serving record, the marker still there",       "broken",  "marker_with_serving",          serving_with_a_stray_marker },
@@ -404,6 +414,54 @@ namespace test_left_guard_disk
 		in.copy_id_file_present = true;
 		in.enforce_missing_record = true;
 		cppcut_assert_equal(static_cast<int>(lg::st_unknown), static_cast<int>(lg::classify(in).st));
+	}
+
+	void test_another_copys_record_applied_as_an_ordinary_key_is_not_evidence_about_this_copy()
+	{
+		// a rolling upgrade: a replica that still runs a binary which does not know the key applies the master's copy state
+		// record from its stream as a user key. When it is upgraded the record it finds names the MASTER's copy. That is not a
+		// copy that was an old master and must not freeze it.
+		storage_rocksdb* master = open_db(dir_a, true);
+		cppcut_assert_equal(0, master->note_role_serving());
+		storage_rocksdb* replica = open_db(dir_b, true);
+		for (int i = 0; i < 5; i++) {
+			char k[32];
+			snprintf(k, sizeof(k), "key%03d", i);
+			cppcut_assert_equal(0, left_test::set_string(replica, k, "v"));
+		}
+		const string master_record = master->get_copy_state_text();
+		cppcut_assert_equal(false, master_record.empty());
+		cppcut_assert_equal(0, replica->write_reserved_for_test(storage_rocksdb::kCopyStateKey, master_record));
+		destroy(replica);
+		replica = open_db(dir_b);
+		cppcut_assert_equal(string("ok"), string(replica->get_left_guard_status().state));
+		cppcut_assert_equal(true, replica->get_left_guard_status().foreign_record);
+		cppcut_assert_equal(true, replica->get_left_guard_status().record_missing_tolerated);
+		check_nothing_refuses(replica, "replica with the master's record");
+		// the same for the detail key a master leaves for its window
+		destroy(replica);
+		replica = open_db(dir_b);
+		cppcut_assert_equal(0, replica->write_reserved_for_test(storage_rocksdb::kLeftPendingKey, "v1 p0-a1-9 the-masters-copy:1 E m i 5 0"));
+		destroy(replica);
+		replica = open_db(dir_b);
+		cppcut_assert_equal(string("ok"), string(replica->get_left_guard_status().state));
+		cppcut_assert_equal(true, replica->get_left_guard_status().foreign_record);
+		check_nothing_refuses(replica, "replica with the master's window key");
+		// its next role gives it its own record
+		cs::record r;
+		cppcut_assert_equal(false, replica->get_copy_state(r));
+		cppcut_assert_equal(0, replica->note_role_replica());
+		cppcut_assert_equal(true, replica->get_copy_state(r));
+		cppcut_assert_equal(string("replica"), r.kind);
+		cppcut_assert_equal(replica->get_copy_id(), r.copy_id);
+		destroy(replica);
+		replica = open_db(dir_b);
+		// its own record is there now; the master's window key (still an ordinary key in this copy) is still ignored
+		cppcut_assert_equal(true, replica->get_left_guard_status().foreign_record);
+		cppcut_assert_equal(false, replica->get_left_guard_status().record_missing_tolerated);
+		cppcut_assert_equal(string("ok"), string(replica->get_left_guard_status().state));
+		destroy(replica);
+		destroy(master);
 	}
 
 	void test_a_healthy_serving_and_replica_copy_refuse_nothing()

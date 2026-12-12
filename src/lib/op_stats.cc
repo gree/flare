@@ -480,12 +480,13 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 				{
 					const storage_rocksdb::left_guard_status lg = rdb->get_left_guard_status();
 					_send_stat("left_guard"                     , lg.state == "ok" || lg.why.empty() ? lg.state : lg.state + ":" + lg.why);
-					if (lg.state != "ok" || lg.fence_started || lg.marker_present || lg.gate_refused != 0 || lg.record_missing_tolerated) {
+					if (lg.state != "ok" || lg.fence_started || lg.marker_present || lg.gate_refused != 0 || lg.record_missing_tolerated || lg.foreign_record) {
 						_send_stat("left_guard_fence_started"       , lg.fence_started ? 1 : 0);
 						_send_stat("left_guard_marker"              , lg.marker_present ? lg.marker_state + " " + lg.marker_hid : string("-"));
 						_send_stat("left_guard_marker_last_lsn"     , lg.marker_last_lsn);
 						_send_stat("left_guard_copy_state"          , lg.record_present ? lg.record_kind : string("-"));
 						_send_stat("left_guard_copy_state_missing_tolerated", lg.record_missing_tolerated ? 1 : 0);
+						_send_stat("left_guard_copy_state_foreign", lg.foreign_record ? 1 : 0);
 						_send_stat("left_guard_write_gate_closed"   , lg.gate_closed ? 1 : 0);
 						_send_stat("left_guard_write_gate_refused"  , lg.gate_refused);
 						_send_stat("left_guard_refused_role_master" , lg.refused[left_guard::pt_role_master]);

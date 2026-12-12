@@ -179,6 +179,7 @@ storage_rocksdb::left_guard_status storage_rocksdb::get_left_guard_status() {
 		r.marker_last_lsn = this->_lg_marker.last_lsn;
 	}
 	r.record_missing_tolerated = this->_lg_record_missing_tolerated;
+	r.foreign_record = this->_lg_foreign_record;
 	pthread_mutex_unlock(&this->_lg_mutex);
 	copy_state::record cs;
 	r.record_present = this->get_copy_state(cs);
@@ -206,6 +207,7 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 	has_record = false;
 	this->_lg_marker_present = false;
 	this->_cs_present = false;
+	this->_lg_foreign_record = false;
 
 	// G1: the marker
 	left_fence::marker m;
@@ -226,6 +228,11 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 		detail = "marker: " + mwhy;
 	}
 
+	// this copy's own identity (the reserved key and the COPY_ID file): what a record or a detail key must name to be about it
+	string own_key_id, own_file_id;
+	const bool own_key_ok = this->_db->Get(this->_read_options, kCopyIdKey, &own_key_id).ok();
+	copy_fs::read_small_file_status(this->_data_path + "/" + copy_fs::kCopyIdFile, own_file_id, NULL);
+
 	// G2: the copy state record, and what it must agree with
 	string raw;
 	rocksdb::Status gs = this->_db->Get(this->_read_options, kCopyStateKey, &raw);
@@ -242,16 +249,19 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 			detail = "copy state: " + cwhy;
 		} else {
 			// the record names THIS copy and does not claim more writes than the DB has seen
-			string key_id, file_id;
-			rocksdb::Status ks = this->_db->Get(this->_read_options, kCopyIdKey, &key_id);
-			copy_fs::read_small_file_status(this->_data_path + "/" + copy_fs::kCopyIdFile, file_id, NULL);
+			const string& key_id = own_key_id;
+			const string& file_id = own_file_id;
+			const bool ks_ok = own_key_ok;
 			const uint64_t latest = this->_db->GetLatestSequenceNumber();
-			if (ks.ok() && cr.copy_id != key_id) {
-				in.record.st = left_guard::ev_invalid;
-				detail = "copy state: it names copy " + cr.copy_id + ", this copy is " + key_id;
-			} else if (!file_id.empty() && cr.copy_id != file_id) {
-				in.record.st = left_guard::ev_invalid;
-				detail = "copy state: it names copy " + cr.copy_id + ", COPY_ID says " + file_id;
+			if ((ks_ok && cr.copy_id != key_id) || (!file_id.empty() && cr.copy_id != file_id)) {
+				// A record of ANOTHER copy: it got here as an ordinary key (a binary that did not know the key applied a
+				// master's record from its stream, or a source's key came with files) and says nothing about this copy: a
+				// record names the copy it describes. It is not evidence, and is not trusted either: this copy is judged as
+				// one without a record (it is given its own at the next role / identity transition). The marker and the detail
+				// key still count (they name this copy or they are broken evidence).
+				in.record.st = left_guard::ev_absent;
+				this->_lg_foreign_record = true;
+				log_warning("old master guard: the copy state record names copy %s, this copy is %s: ignored as another copy's", cr.copy_id.c_str(), ks_ok ? key_id.c_str() : file_id.c_str());
 			} else if (latest < cr.seq_before + cr.n_ops) {
 				in.record.st = left_guard::ev_invalid;
 				detail = "copy state: the DB is at sequence " + boost::lexical_cast<string>(latest) + ", before the record (" + boost::lexical_cast<string>(cr.seq_before + cr.n_ops) + "): rolled back";
@@ -284,6 +294,11 @@ left_guard::decision storage_rocksdb::_lg_classify_disk(bool& has_record) {
 		if (is.fail() || (is >> extra) || ver != "v1" || hid.empty() || copy.empty()) {
 			in.pending.st = left_guard::ev_invalid;
 			detail = "left_pending: malformed";
+		} else if ((own_key_ok && copy != own_key_id) || (!own_file_id.empty() && copy != own_file_id)) {
+			// another copy's detail key (applied as an ordinary key by a binary that did not know it): not about this copy
+			in.pending.st = left_guard::ev_absent;
+			this->_lg_foreign_record = true;
+			log_warning("old master guard: the left_pending key names copy %s, this copy is %s: ignored as another copy's", copy.c_str(), own_key_ok ? own_key_id.c_str() : own_file_id.c_str());
 		} else {
 			in.pending.st = left_guard::ev_valid;
 			in.pending.hid = hid;

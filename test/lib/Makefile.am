@@ -68,7 +68,8 @@ noinst_LTLIBRARIES =	\
 	test_util.la	\
 	test_file_coordinator.la \
 	test_time_watcher.la	\
-	test_snapshot_reader.la
+	test_snapshot_reader.la \
+	test_cache_prewarm.la
 if ENABLE_KYOTOCABINET
 noinst_LTLIBRARIES += test_storage_kch.la
 endif
@@ -160,6 +161,7 @@ test_standby_retire_la_SOURCES	= test_standby_retire.cc
 test_standby_hold_la_SOURCES	= test_standby_hold.cc
 test_copy_protection_la_SOURCES	= test_copy_protection.cc
 test_snapshot_reader_la_SOURCES	= test_snapshot_reader.cc
+test_cache_prewarm_la_SOURCES	= test_cache_prewarm.cc
 test_handler_reconstruction_la_SOURCES	= test_handler_reconstruction.cc mock_cluster.cc
 test_copy_switch_la_SOURCES	= test_copy_switch.cc
 test_signal_interrupt_la_SOURCES	= test_signal_interrupt.cc

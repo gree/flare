@@ -73,12 +73,15 @@ def isHeldFenceLine (l : String) (held : Nat) : Bool :=
 def heldPassFenced (log : String) (held : Nat) : Bool :=
   (log.splitOn "\n").any (isHeldFenceLine · held)
 
-/-- In the time-ordered operator stream: is the held pass's fence line at or
-    after its release? `none` when the release line was not captured. -/
+/-- In the time-ordered operator stream: is the held pass's fence line
+    strictly after its release? The stamps are `parseTs`'s normalised RFC 3339
+    with nine fractional digits, compared as strings (nanosecond order, not
+    `toMs`); an equal stamp cannot show the order and does not count. `none`
+    when the release line was not captured. -/
 def fenceAfterRelease (operatorLines : List (String × String)) (held : Nat) : Option Bool :=
   match (operatorLines.find? fun (_, l) => has l s!"TEST BARRIER: released (v{held})").map (·.1) with
   | none => none
-  | some r => some (operatorLines.any fun (ts, l) => isHeldFenceLine l held && r ≤ ts)
+  | some r => some (operatorLines.any fun (ts, l) => isHeldFenceLine l held && r < ts)
 
 /-- What the operator's own stream says about the held pass `held`.
     `operatorLines` are the merged lines of the operator container(s) only. -/

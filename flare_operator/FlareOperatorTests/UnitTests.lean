@@ -3464,6 +3464,14 @@ private def checkPromotionEvidence (ctx : Ctx) : IO Unit := do
     (far [relLine, fenceLine] == some true
       && far ["2026-12-12T10:00:04.000Z [flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v7)", relLine] == some false
       && far [fenceLine] == none)
+  let fenceAt := fun (t : String) => s!"2026-12-12T10:00:05.{t}Z [flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v7); held for retry"
+  let relAt := fun (t : String) => s!"2026-12-12T10:00:05.{t}Z [flare-operator] TEST BARRIER: released (v7)"
+  check ctx "authority check: within one millisecond, a fence BEFORE the release (by nanoseconds) is rejected"
+    (far [fenceAt "000100200", relAt "000100900"] == some false)
+  check ctx "authority check: within one millisecond, a fence AFTER the release (by nanoseconds) is accepted"
+    (far [relAt "000100200", fenceAt "000100900"] == some true)
+  check ctx "authority check: a fence with the same stamp as the release does not show the order and is rejected"
+    (far [relAt "000100500", fenceAt "000100500"] == some false)
   check ctx "authority verdict: a fence for the held version is reported as logged"
     (has (vd [relLine, fenceLine]) "fence for v7 logged")
   check ctx "authority verdict: LOST LEASE before the release names the keeper race, not a pass that failed to fence"

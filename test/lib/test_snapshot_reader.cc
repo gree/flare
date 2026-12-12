@@ -188,6 +188,9 @@ namespace test_snapshot_reader
 		vector<char> buf(kChunk);
 		uint32_t crc;
 		cut_assert_equal_int(0, r.crc(crc, &buf[0]));
+		for (int i = 0; i < 4; i++) {		// still cached after the CRC pass alone
+			cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, i * kChunk + 77));
+		}
 		stream_all(r);
 		r.close();
 		for (int i = 0; i < 4; i++) {
@@ -195,7 +198,9 @@ namespace test_snapshot_reader
 		}
 	}
 
-	// pages this reader brought in are dropped once sent (and still there for the stream pass)
+	// pages this reader brought in are dropped already after the CRC pass, and stay dropped after
+	// the stream pass (the old expectation, "cached after the CRC pass", pinned the defect that the
+	// CRC pass alone evicted the node's hot pages)
 	void test_pages_it_brought_in_are_dropped_after_sending()
 	{
 		g_path = make_file(4 * kChunk, NULL);
@@ -214,9 +219,10 @@ namespace test_snapshot_reader
 		vector<char> buf(kChunk);
 		uint32_t crc;
 		cut_assert_equal_int(0, r.crc(crc, &buf[0]));
-		// after the CRC pass the pages are there: the stream pass reads them from the cache
-		cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, 0));
-		cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, 4 * kChunk - 1));
+		for (int i = 0; i < 4; i++) {
+			cppcut_assert_equal(0, snapshot_reader::page_resident(g_path, i * kChunk + 77));
+			cppcut_assert_equal(0, snapshot_reader::page_resident(g_path, (i + 1) * kChunk - 1));
+		}
 		stream_all(r);
 		for (int i = 0; i < 4; i++) {
 			cppcut_assert_equal(0, snapshot_reader::page_resident(g_path, i * kChunk + 77));
@@ -246,6 +252,11 @@ namespace test_snapshot_reader
 		vector<char> buf(kChunk);
 		uint32_t crc;
 		cut_assert_equal_int(0, r.crc(crc, &buf[0]));
+		// after the CRC pass alone: the cached half is kept, the cold half is not cached
+		cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, 100));
+		cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, kChunk + 100));
+		cppcut_assert_equal(0, snapshot_reader::page_resident(g_path, 2 * kChunk + 100));
+		cppcut_assert_equal(0, snapshot_reader::page_resident(g_path, 3 * kChunk + 100));
 		stream_all(r);
 		cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, 100));
 		cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, kChunk + 100));

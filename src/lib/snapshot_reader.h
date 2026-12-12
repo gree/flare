@@ -26,9 +26,12 @@
  *	 - every byte read in either pass is charged to the same throttle, so the
  *	   snapshot-bwlimit bounds the disk read rate, not only the network rate;
  *	 - the file is read with POSIX_FADV_SEQUENTIAL, and the pages THIS reader
- *	   brought into the page cache are dropped (POSIX_FADV_DONTNEED) once the
- *	   stream pass has sent them. Page residency is recorded (mincore) before
- *	   the first read: a page that was cached before is never dropped, so a
+ *	   brought into the page cache are dropped (POSIX_FADV_DONTNEED) chunk by
+ *	   chunk in BOTH passes (the CRC pass drops as it reads, the stream pass
+ *	   as it sends). The stream pass therefore re-reads every non-resident
+ *	   byte from disk (bounded by the same limiter; already in the 2x time).
+ *	   Page residency is recorded (mincore) once, before the first read (the
+ *	   CRC pass): a page that was cached before is never dropped, so a
  *	   snapshot serve does not evict the serving node's hot pages. (A page that
  *	   another reader faults in between the residency check and our read is
  *	   dropped too — it is then re-read on its next use, a bounded loss.)
@@ -77,6 +80,7 @@ private:
 
 	void _charge(uint64_t n) { if (this->_throttle != NULL && n > 0) this->_throttle->charge(n); }
 	void _drop_range(uint64_t from, uint64_t to);
+	void _release_to(uint64_t& released, uint64_t pos);
 
 public:
 	// chunk: the read size of both passes (the throttle is charged per chunk)

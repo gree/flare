@@ -18,6 +18,7 @@ libflare_la_SOURCES = \
 	binary_request_header.h \
 	binary_response_header.h \
 	bwlimitter.cc \
+	snapshot_reader.h snapshot_reader.cc \
 	client.h client.cc \
 	cluster.h cluster.cc \
 	cluster_replication.h cluster_replication.cc \

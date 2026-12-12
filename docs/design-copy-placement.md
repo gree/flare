@@ -858,7 +858,7 @@ violation, or `r >= 2` but not ideal) is a warning: `FlarePlacementNotSpread`
 covers it and a `soft` zone never pages. (Consequence worth knowing: with the
 chart default `hostnameSpread: soft` a default install does page when every copy
 of a partition is on one node and the rebalance cannot fix it, which is the
-intent; rev 4 would not have. D4 is a default pending user confirmation.) A
+intent; rev 4 would not have. D4 was decided by the user on 2026-12-12.) A
 partition with an unknown seat is judged **Unknown**, never critical (D6, 2.1.3).
 A fixable violation under a running or noticed plan does not page.
 The operator exports a new gauge
@@ -905,10 +905,10 @@ Recorded by the user on 2026-12-12:
 Requirement of 2026-12-12 (rev 4, not a choice among options): zone handling
 is declared by configuration, not inferred from labels (2.1).
 
-Choices made in rev 4 that the user may overrule (each is a default, cheap to
-change):
+Choices made in rev 4 and rev 5, all decided by the user on 2026-12-12
+(each stays cheap to change):
 
-- **D4 (changed in rev 5 on review; default pending user confirmation): an
+- **D4 (changed in rev 5 on review; decided by the user on 2026-12-12): an
   actual node-loss data-loss configuration is critical regardless of mode.**
   All copies of a multi-copy partition on one value of the declared hostname
   domain (and no unknown seat), unresolved after the bound or impossible, pages
@@ -925,13 +925,13 @@ change):
   `soft` zone repeats; rejected (a zone preference is not a data-loss state).
   Reversible: it is an alert expression and the `unresolved` emission rule, no
   data or CRD change.
-- **D5: a CR without the field uses the chart defaults (`soft` / `soft`)**, i.e.
+- **D5 (decided by the user on 2026-12-12): a CR without the field uses the chart defaults (`soft` / `soft`)**, i.e.
   today's behaviour, instead of `off` (compatibility and transitions: table in
   2.1.2). Reason: an upgrade of the operator alone
   must not silently stop placement work; the single-zone noise is removed by
   counting against observed zones (2.1.5), and an explicit `""` (zone `off`) is
   the real fix.
-- **D6: missing label = unknown, with a condition, not an error and not
+- **D6 (decided by the user on 2026-12-12): missing label = unknown, with a condition, not an error and not
   `hard`-blocking** (2.1.3). Rev 5: a partition with **any** unknown seat has
   Unknown redundancy in that domain; critical is suppressed (via
   `partition_unknown_seats == 0` and no `unresolved` emission) and a warning

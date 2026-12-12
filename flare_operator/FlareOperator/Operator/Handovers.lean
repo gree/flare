@@ -1474,7 +1474,14 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               windowReHandover crName ns identity leaseName s!"WINDOW p{e.partition} {e.hid}" e e.gen now pods e.successor winCommit persistWA
             else windowTakeover crName ns identity leaseName e pods now winCommit persistWA
           match res with
-          | some e' =>
+          | some e0' =>
+            -- the V2 a superseded attempt committed to the live map (its write
+            -- was refused: the stored entry is still demoting) is this entry's V2
+            let stNow ← stateRef.get
+            let e' := WindowProto.adoptLiveV2 e0' stNow.nodeMapVersion
+              ((stNow.lookupNode e0'.successor).any (·.role == FlareRole.Master))
+            if e'.v2 != e0'.v2 then
+              IO.eprintln s!"[flare-operator] WINDOW p{e.partition} {e.hid}: the live map v{stNow.nodeMapVersion} already promotes {e'.successor} (the V2 of the superseded attempt): the takeover goes on with the sealed record and records it as V2; no new window, no abort"
             -- The takeover's result (the adopted old UID, the re-handover's
             -- next attempt) is written BEFORE the tick goes on: the ledger's
             -- CAS follows the stored entry one step at a time, and the tick
@@ -1482,7 +1489,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             -- before its first write (E2E 48913416964: stored attempt 1,
             -- proposed attempt 3). Not written: the entry stays as stored,
             -- the takeover is asked again next tick.
-            if WindowProto.takeoverResultNeedsWrite e e' then
+            if WindowProto.takeoverResultNeedsWrite e e' || WindowProto.takeoverGoOnNeedsWrite e e' then
               let l : Handover.Ledger := { entries := out.entries ++ [e'] ++ (led.entries.filter fun y =>
                 y.partition != e'.partition && !(out.entries.any (·.partition == y.partition))) }
               if ← casSave l e' then pure e'

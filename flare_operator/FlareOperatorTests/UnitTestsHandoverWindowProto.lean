@@ -451,6 +451,33 @@ def results : List (String × Bool) := Id.run do
                 let x := { leg with phase := ph }
                 [0, 1, 12].all fun g =>
                   !WindowProto.needsTakeover x g && !WindowProto.writeAheadOnly x g)]
+  r := r ++ [("S-F1c sequence (E2E 48936537179): A committed V2 (v9) to the live map, its promoting write was refused (stored: attempt 1, demoting, generation 1; memory: promoting); the takeover (generation 12) classifies the sealed record -> goOn from the STORED entry, adopts the live V2 (the successor is the live master above V1) and the promoting step is written by CAS (stored demoting -> promoting, same attempt, higher generation) without a new window: same attempt, same hid, the sealed facts kept; no re-handover is chosen",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let st1 := { win with phase := .demoting, attempt := 1, v1 := none, v2 := none, vBack := none, gen := 1 }
+              let mem := { st1 with phase := .promoting, v1 := some 8, v2 := some 9 }
+              let base := HandoverDrive.rebaseOnStored st1 mem
+              let snap : WindowProto.Snap := { seq := 23243, masterId := "m'", toEpoch := "E'" }
+              let g := WindowProto.applyRecovery base .goOn 12 1000 (some snap)
+              let a := WindowProto.adoptLiveV2 g 9 true
+              base.phase == .demoting && base.v1 == some 8 && g.phase == .promoting && g.v2.isNone
+                && a.v2 == some 9 && a.attempt == 1 && a.hid == st1.hid && a.gen == 12 && a.phase == .promoting
+                && a.contSeq == some 23243 && a.toEpoch == "E'" && !a.winDiscarded
+                && WindowProto.takeoverGoOnNeedsWrite base a && !WindowProto.takeoverResultNeedsWrite base a
+                && (HandoverDrive.casAllowed (stored st1) a 0).toBool
+                && !WindowProto.writeAheadOnly a 12 && !WindowProto.needsTakeover a 12
+                && (HandoverDrive.casAllowed (stored a) { a with phase := .done } 0).toBool)]
+  r := r ++ [("sf0-before-v2 sequence (E2E 48936532790): the seam stopped A after the seal before V2 and another generation took over; the live map does not promote the successor (V2 was not committed) -> the adoption leaves the entry as it is (promoting, no V2: the ordinary step commits V2 once); a live map at or below V1, a successor that is not the master, an entry that is not promoting, a legacy entry and an entry with a V2 are never changed",
+              let st1 := { win with phase := .promoting, attempt := 1, v1 := some 8, v2 := none, vBack := none, gen := 12 }
+              WindowProto.adoptLiveV2 st1 8 false == st1
+                && WindowProto.adoptLiveV2 st1 8 true == st1
+                && WindowProto.adoptLiveV2 st1 7 true == st1
+                && WindowProto.adoptLiveV2 { st1 with phase := .demoting } 9 true == { st1 with phase := .demoting }
+                && WindowProto.adoptLiveV2 { st1 with gen := 0 } 9 true == { st1 with gen := 0 }
+                && WindowProto.adoptLiveV2 { st1 with v2 := some 9 } 10 true == { st1 with v2 := some 9 }
+                && (WindowProto.adoptLiveV2 st1 9 true).v2 == some 9
+                && WindowProto.takeoverGoOnNeedsWrite { st1 with phase := .demoting, gen := 1 } st1
+                && !WindowProto.takeoverGoOnNeedsWrite st1 { st1 with gen := 13 }
+                && !WindowProto.takeoverGoOnNeedsWrite { st1 with phase := .demoting, gen := 1 } (Handover.halt { st1 with phase := .demoting, gen := 1 } "x"))]
   r := r ++ [("S-F4 sequence (E2E 48923547627): the rebase keeps no V1 of another old pod or of a handover whose V2 / V1' was sent, and nothing from a stored entry that is over; a V1 the store holds is never replaced; the fill-in of a missing V1 is the only widening of the re-handover write (another V1 still refused)",
               let st1 := { win with phase := .demoting, attempt := 1, v1 := none, v2 := none, vBack := none, gen := 1 }
               let mem := { st1 with attempt := 2, v1 := some 8 }

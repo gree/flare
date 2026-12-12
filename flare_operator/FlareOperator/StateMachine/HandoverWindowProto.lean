@@ -749,6 +749,27 @@ def takeoverResultNeedsWrite (e e' : Entry) : Bool :=
   e'.gen > 0 && e'.gen != e.gen && (e'.attempt != e.attempt || e'.oldUid != e.oldUid)
     && e'.phase != .aborted
 
+/-- The takeover that goes on with a sealed record (or forward) moves the stored
+    entry from demoting to promoting under the generation it won: that step is
+    written by the CAS before the tick goes on (the stored demoting -> promoting
+    of the same attempt is allowed; no window is opened). -/
+def takeoverGoOnNeedsWrite (e e' : Entry) : Bool :=
+  e'.gen > 0 && e'.gen != e.gen && e'.attempt == e.attempt && e'.phase == .promoting && e.phase != .promoting
+
+/-- A takeover that goes on with a SEALED record (or forward) starts from the
+    stored entry (demoting): the V2 a superseded attempt committed to the live
+    map before its write was refused (E2E 48936537179: S-F1c, S-F2, S-F3,
+    sf0-before-v2) is in no stored entry. The live map already promotes the
+    successor (a version above V1): that version is the entry's V2 — the
+    ordinary promoting commit would find nothing to change ("refused"), abort
+    and re-handover every tick. A live map that does not promote the successor
+    leaves the entry as it is (V2 is committed by the ordinary step). -/
+def adoptLiveV2 (e : Entry) (liveVersion : Nat) (succIsMaster : Bool) : Entry :=
+  if e.gen > 0 && e.phase == .promoting && e.v2.isNone && succIsMaster
+      && (match e.v1 with | some v1 => v1 < liveVersion | none => true) then
+    { e with v2 := some liveVersion }
+  else e
+
 /-- Does the tick go on with the takeover's result `e'`? Only an entry that
     carries the generation this leader holds: a result that kept the entry's
     older generation (a halt: asked again next tick) would send window

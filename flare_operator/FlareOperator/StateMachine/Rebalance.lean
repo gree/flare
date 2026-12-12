@@ -114,6 +114,14 @@ def digest (pods : List Pod) : String :=
     s!"{p.key}:{match p.role with | .master => "M" | .slave => "S" | .proxy => "P"}{p.partition}:{p.active}:{p.node.getD "-"}:{p.zone.getD "-"}"
   String.intercalate "," (rows.toArray.qsort (· < ·)).toList
 
+/-- a short stable name of a layout (FNV-1a 64 over its digest, in hex): what the
+    record keeps instead of the whole digest -/
+def digestId (pods : List Pod) : String :=
+  let h := (digest pods).foldl (init := (14695981039346656037 : UInt64)) fun acc ch =>
+    (acc ^^^ (UInt64.ofNat ch.toNat)) * 1099511628211
+  let digits := "0123456789abcdef".toList
+  String.mk ((List.range 16).reverse.map fun i => digits.getD ((h.toNat >>> (4 * i)) % 16) '0')
+
 /-! ## Moves -/
 
 inductive Kind where
@@ -506,7 +514,7 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
         -- ones before it lead to, so what remains is still a consistent plan)
         let moves := (moves.foldl (init := (o.pods, ([] : List Move), false)) fun (cur, acc, stop) m =>
           let nxt := apply cur m
-          if stop || r.history.contains (digest nxt) then (cur, acc, true) else (nxt, acc ++ [m], false)).2.1
+          if stop || r.history.contains (digestId nxt) then (cur, acc, true) else (nxt, acc ++ [m], false)).2.1
         match moves with
         | [] =>
           let why := "no move that strictly lowers the potential is possible (not enough spare proxies, a longer chain would be needed, or the move would undo an earlier one)"
@@ -516,7 +524,7 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
           let final := moves.foldl apply o.pods
           let seq := r.seq + 1
           let pl : Plan :=
-            { id := s!"plan-{seq}", digest := digest o.pods, phiBefore := phiNow, phiTarget := phi c.d final,
+            { id := s!"plan-{seq}", digest := digestId o.pods, phiBefore := phiNow, phiTarget := phi c.d final,
               steps := moves.map (fun m => ({ move := m } : Step)), createdMs := now,
               noticeUntilMs := now + c.noticeMs, truncated := trunc }
           finish { r with plan := some pl, seq, plansTotal := r.plansTotal + 1, unresolved := none }
@@ -561,7 +569,7 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
         finish (inPlan r1 pl) .none "Waiting" "cool-down after the last move"
       else
         let pl' := setStep pl i { st with state := .started, startedMs := now }
-        finish (inPlan { r1 with history := (digest o.pods :: r1.history).take c.historyDepth } pl')
+        finish (inPlan { r1 with history := (digestId o.pods :: r1.history).take c.historyDepth } pl')
           (.seat mv.dst mv.partition) "Executing" s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.label}"
     -- ── seat: the new slave was asked for ────────────────────────────────
     | .seat, .started =>
@@ -623,7 +631,7 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
         finish (inPlan r1 pl) .none "Waiting" "cool-down after the last move"
       else
         let pl' := setStep pl i { st with state := .started, startedMs := now }
-        finish (inPlan { r1 with history := (digest o.pods :: r1.history).take c.historyDepth } pl')
+        finish (inPlan { r1 with history := (digestId o.pods :: r1.history).take c.historyDepth } pl')
           (.handover mv.partition mv.src mv.dst) "Executing" s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.label}"
     | .handover, _ =>
       if (dstNow.any fun x => x.role == .master && x.partition == mv.partition) && o.handover != .running then

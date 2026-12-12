@@ -387,15 +387,15 @@ def results : List (String × Bool) := Id.run do
   -- the undo check: a move that returns to a layout left earlier is refused
   let after1 := apply e2eLayout (plan (cfgOf hardHost) e2eLayout).1.head!
   let undo := step { (cfgOf hardHost) with stablePasses := 1, stableMs := 0 }
-    { ({} : Record) with history := [digest after1] } { nowMs := 5000, pods := e2eLayout }
+    { ({} : Record) with history := [digestId after1] } { nowMs := 5000, pods := e2eLayout }
   r := r ++ [("undo: a plan whose first move leads back to a layout left earlier is refused (LocalOptimum), not planned",
               undo.1.plan.isNone && (undo.1.unresolved.map (·.1)) == some "LocalOptimum")]
   let after2 := apply after1 (plan (cfgOf hardHost) after1).1.head!
   let undo2 := step { (cfgOf hardHost) with stablePasses := 1, stableMs := 0 }
-    { ({} : Record) with history := [digest after2] } { nowMs := 5000, pods := e2eLayout }
+    { ({} : Record) with history := [digestId after2] } { nowMs := 5000, pods := e2eLayout }
   r := r ++ [("undo: a plan is cut before the first move that would lead back, and what remains is one consistent plan",
               (match undo2.1.plan with
-               | some pl => pl.steps.length == 1 && pl.steps.all (fun s => !(digest (apply after1 s.move) == digest after2))
+               | some pl => pl.steps.length == 1 && pl.steps.all (fun s => !(digestId (apply after1 s.move) == digestId after2))
                | none => false))]
   -- all arrival orders of the E2E layout give one plan
   let basePlan := plan (cfgOf hardHost) e2eLayout

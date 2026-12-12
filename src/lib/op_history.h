@@ -12,6 +12,16 @@
  *	        history prepare <hid> <partition> <successor> <from_epoch> <to_epoch> <seq> <master_id> <deadline_ms> <incarnation>
  *	        history arm <hid> <map_version>     (bind to the exact V2 map)
  *	        history discard <hid>
+ *	        (the 100 ms window's lines carry the leader generation g; see op_history.cc)
+ *	        history seal <hid> <g> <L> <left_master_id> <left_incarnation> <wait_ms> <commit_deadline> <arm_version> <S|-> <master_id'|-> <pod_uid|->
+ *	            [<left_copy_id> <d01_map_version> <d01>]          (a continuation-marked window: successor only, all three or none)
+ *	        The old master's side of a continuation-marked window (docs/design-old-master-continuation.md 4.1):
+ *	        history left_pending <hid> <g> <part> <leader_epoch> <map_version> <E> <left_copy_id> <left_master_id>
+ *	            <left_incarnation> <succ_master_id> <succ_incarnation> <succ_copy_id>         (P0)
+ *	        history fence_report <hid> <g> <part> <V1> <wait_ms> marked <leader_epoch> <map_version> <E> <left_copy_id>
+ *	            <left_master_id> <left_incarnation> <succ_master_id> <succ_incarnation> <succ_copy_id>    (F1..F5)
+ *	        history left_pending_cancel <hid> <g>              (before the fence only)
+ *	        history left_fence_release | left_fence_release_begin | left_fence_release_commit ...   (do not exist: refused:release_unsupported)
  *	reply:  STAT history_result <prepared|already|discarded|refused:...|failed:...>
  *	        [STAT history_to_epoch / history_seq / history_master_id] (promote_prepare)
  *	        END

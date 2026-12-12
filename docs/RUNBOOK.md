@@ -894,6 +894,29 @@ to the old history therefore rebuilds from the master once.
 - **Avoid it**: restart flared pods through the node guard
   ([#node-guard](#node-guard)), which hands the master over first.
 
+## A rebuild slows the new master's reads: the snapshot read limit {#snapshot-read-limit}
+
+The source of a rebuild is the master. The sender reads every checkpoint file twice (a CRC-32 pass that is announced in
+the file header, then the stream). Since `flare-switch-web-latency` **both reads are charged to the same limiter**,
+`rocksdb-snapshot-bwlimit` (KB/s, chart/CR `snapshotBwlimit`), so the limit now bounds the **disk read rate** of the
+sender, and the stream (a second, mostly cache-hit read) runs at the same rate: **a rebuild takes about
+`2 × copy size ÷ limit`**. (Before, only the stream was limited: a rebuild took about `copy size ÷ limit`, with the CRC pass at full disk speed
+on top. The rebuild is therefore about twice as slow at an unchanged setting; that is the price of the disk bound.)
+The sender also reads with
+`POSIX_FADV_SEQUENTIAL` and drops (`POSIX_FADV_DONTNEED`) only the pages its own read brought in, so the hot pages of
+the serving master stay cached (Linux only; residency is recorded with `mincore` before the first read of a file).
+The integrity check is unchanged: the receiver verifies each file's CRC before it installs anything, a mismatch aborts.
+
+* **Default: 32768 KB/s (32 MB/s)** — kept. That is already about 15–30 % of a typical 100–200 MB/s volume, so the
+  rule "about 25–30 % of the disk" needs no new default; no new setting exists. Set it explicitly only to move it.
+* **What to set**: about 25–30 % of the volume's measured sequential read rate (50 MB/s = 51200 for a 195 MB/s disk).
+  A value above the disk's rate (the 2 Gbps = 262144 KB/s deployment value) limits nothing: the rebuild then takes the
+  whole disk of the new master for its duration. The external-follower cap and the receiver's request still apply as a minimum.
+* **Rebuild time at 32768 / 51200 KB/s** (`2 × size ÷ limit`, one copy): 47 GB ≈ 47 min / 30 min; 300 GB ≈ 5.0 h / 3.2 h.
+  The old master has no second copy that long (availability of the copy, not request latency). Raise the limit only if the
+  disk has room; `rocksdb_snapshot_bwlimit` in `stats` shows the value in force.
+* The same limiter now also governs the snapshot-push sender (cross-cluster seed).
+
 ## A replica's rebuild parked on `no_space` (tmpfs) {#rebuild-no-space}
 
 **What you see.** The operator now handles the usual case itself. You see:

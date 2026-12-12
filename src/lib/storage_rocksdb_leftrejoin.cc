@@ -1071,6 +1071,50 @@ int storage_rocksdb::set_history_for_test(const string& master_id, const string&
 	return r;
 }
 
+vector<pair<string, string> > storage_rocksdb::left_stats_pairs() {
+	vector<pair<string, string> > out;
+	auto add = [&out](const string& k, const string& v) { out.push_back(make_pair(k, v)); };
+	auto num = [](uint64_t n) { return boost::lexical_cast<string>(n); };
+	// the guard: the state, always; the rest only while there is something to say (a frozen copy, a window in flight, a refusal)
+	{
+		const left_guard_status lg = this->get_left_guard_status();
+		add("left_guard", lg.state == "ok" || lg.why.empty() ? lg.state : lg.state + ":" + lg.why);
+		if (lg.state != "ok" || lg.fence_started || lg.marker_present || lg.gate_refused != 0 || lg.record_missing_tolerated || lg.foreign_record || !lg.identity_reason.empty()) {
+			add("left_guard_fence_started", lg.fence_started ? "1" : "0");
+			add("left_guard_marker", lg.marker_present ? lg.marker_state + " " + lg.marker_hid : string("-"));
+			add("left_guard_marker_last_lsn", num(lg.marker_last_lsn));
+			add("left_guard_copy_state", lg.record_present ? lg.record_kind : string("-"));
+			add("left_guard_copy_state_missing_tolerated", lg.record_missing_tolerated ? "1" : "0");
+			add("left_guard_copy_state_foreign", lg.foreign_record ? "1" : "0");
+			add("left_guard_own_identity_unproven", lg.identity_reason.empty() ? string("-") : lg.identity_reason);
+			add("left_guard_continuation_evidence", lg.continuation_block.empty() ? string("ok") : lg.continuation_block);
+			add("left_guard_write_gate_closed", lg.gate_closed ? "1" : "0");
+			add("left_guard_write_gate_refused", num(lg.gate_refused));
+			add("left_guard_refused_role_master", num(lg.refused[left_guard::pt_role_master]));
+			add("left_guard_refused_map", num(lg.refused[left_guard::pt_map_self_master]));
+			add("left_guard_refused_local_read", num(lg.refused[left_guard::pt_local_read]));
+		}
+	}
+	// the rejoin: only while there is something to say, so a node that never saw a window of this kind reports what it always did
+	{
+		const left_rejoin_status lr = this->get_left_rejoin_status();
+		if (lr.grant_present || lr.installed_record || !lr.last_kind.empty() || lr.latch_active || lr.confirms_ok != 0
+				|| lr.confirms_refused != 0 || !lr.exit_last.empty()) {
+			add("left_rejoin_grant", lr.grant_present ? lr.grant_hid + " " + lr.grant_id + " " + (lr.grant_consumed ? "consumed" : (lr.grant_revoked ? "revoked" : "live")) : string("-"));
+			add("left_rejoin_grant_expires_ms", num(lr.grant_expires_ms));
+			add("left_rejoin_last", lr.last_kind.empty() ? string("-") : lr.last_kind + ":" + lr.last_reason);
+			add("left_rejoin_attempts", num(lr.attempts));
+			add("left_rejoin_installed", lr.installed_record ? lr.installed_hid + " " + lr.installed_grant_id + " " + lr.installed_from_epoch + " " + lr.installed_to_epoch + " " + lr.installed_copy_id : string("-"));
+			add("left_rejoin_latch", lr.latch_active ? "1" : "0");
+			add("left_rejoin_confirms_ok", num(lr.confirms_ok));
+			add("left_rejoin_confirms_refused", num(lr.confirms_refused));
+			add("left_rejoin_exit", lr.exit_last.empty() ? string("-") : lr.exit_last);
+			add("left_rejoin_exits_released", num(lr.exits_released));
+		}
+	}
+	return out;
+}
+
 storage_rocksdb::left_rejoin_status storage_rocksdb::get_left_rejoin_status() {
 	left_rejoin_status s;
 	pthread_mutex_lock(&this->_lr_mutex);

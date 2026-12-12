@@ -284,11 +284,16 @@ def leftFencedKeys (l : Handover.Ledger) : List String :=
       | some lc => lc.hid == e.hid && (lc.state == .abortedAfterFence || (lc.fenceIntent && (match lc.state with | .fallback _ => true | _ => false)))
       | none => false).map (·.oldMaster)
 
+/-- The state word of a `left_guard` stat. flared prints `<state>` alone for a copy that is ok and `<state>:<why>` for the rest
+    (`fenced:fenced`, `hold:hold:no_grant`, `broken:<why>`): the state is what stands before the first colon. -/
+def guardWord (guardStat : String) : String := (guardStat.splitOn ":").headD guardStat
+
 /-- The old master's `left_guard` states that say it is (being) fenced or broken: it is not a
-    promotion candidate, whatever the ledger says (the flared side refuses it too). -/
+    promotion candidate, whatever the ledger says (the flared side refuses it too). The word is compared, not the whole
+    string: a real flared reports `fenced:fenced`, and a test against the bare word alone would let a fenced old master through. -/
 def leftGuardForbids (guardStat : String) : Bool :=
-  guardStat == "fenced" || guardStat == "undecided" || guardStat.startsWith "hold" || guardStat.startsWith "broken"
-    || guardStat.startsWith "unknown"
+  let w := guardWord guardStat
+  w == "fenced" || w == "undecided" || w == "hold" || w == "broken" || w == "unknown"
 
 /-- `PromotionEvidence.classify`, then the old master guard: a copy that reports it is fenced is
     forbidden as a promotion candidate (R-NR on the operator's side). A reply without the key (an
@@ -508,7 +513,7 @@ def afterRecorded (e : Entry) (r : Rec) : Entry :=
                                        committedAtMs := r.committedAtMs, mapVersionC := r.mapVersion } }
   | none => e
 
-/-- The old master's own reading, once it was re-created: what it says of itself. -/
+/-- The old master's own reading, once it was re-created: what it says of itself. `guard` is the state WORD (`guardWord`). -/
 structure OldObs where
   copyId : Option String
   copyConsistent : Option Bool
@@ -658,11 +663,238 @@ def resume (l : LeftCopy) (o : ResumeObs) : Resume :=
       | some c => if c != l.leftCopyId then .fallback "the old master's copy id is not the bound one" else .keepFenced
       | none => .keepFenced
 
-/-- A ledger entry that has ended (`done`) is kept while its continuation goes on (the grant and the
-    follower's catch-up live in it); every other ended entry is dropped as before. -/
+/-- A ledger entry that has ended (`done`) is kept while its continuation goes on: the record is still to be read back
+    (`sealed`), then the grant and the follower's catch-up live in it (`recorded` / `granted` / `installed`); every other ended
+    entry is dropped as before. -/
 def keepAfterDone (e : Entry) : Bool :=
   match e.leftCopy with
-  | some l => e.phase == .done && l.hid == e.hid && (l.state == .recorded || l.state == .granted || l.state == .installed)
+  | some l => e.phase == .done && l.hid == e.hid
+      && (l.state == .sealed || l.state == .recorded || l.state == .granted || l.state == .installed)
   | none => false
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- 7. stage 3: the decisions of the I/O steps (Operator/LeftIo.lean sends, reads and writes the ledger)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- The successor's probe (design 6): its identity, the record it committed for the window and the first batch above S.
+    `copy` asks flared for the two extra lines (`COPY`, `REASON`). -/
+def probeCmd (fromEpoch : String) : String := s!"repl_continuation {fromEpoch} copy"
+
+structure Probe where
+  epoch : String
+  latest : Nat
+  incarnation : String
+  masterId : String
+  copyId : String
+  /-- `continued` only after a continuation commit -/
+  reason : String
+  /-- the v2 record, when the reply carried one that parses -/
+  record : Option Rec
+  /-- when there is none: what the reply said (`absent`, `stale`, `other_from_epoch`, `unreadable`, `v1`) -/
+  recordWhy : String
+  nextBase : Option Nat
+  deriving Repr, BEq
+
+private def cleanLines (reply : String) : List String :=
+  (reply.splitOn "\n").map (fun l => (l.replace "\r" "").trim) |>.filter (· != "")
+
+/-- A whole probe reply: EPOCH, COPY, REASON and CONTINUATION are all required (a reply from a flared that does not know `copy` has no
+    COPY / REASON line and is not taken: the old master is then not continued). -/
+def parseProbe (reply : String) : Option Probe := do
+  let ls := cleanLines reply
+  let epochL ← ls.find? (·.startsWith "EPOCH ")
+  let copyL ← ls.find? (·.startsWith "COPY ")
+  let reasonL ← ls.find? (·.startsWith "REASON ")
+  let contL ← ls.find? (·.startsWith "CONTINUATION ")
+  match epochL.splitOn " ", copyL.splitOn " ", reasonL.splitOn " " with
+  | ["EPOCH", e, lat, inc, mid], ["COPY", c], ["REASON", r] =>
+    let latest ← lat.toNat?
+    let text := contL.drop "CONTINUATION ".length
+    let (record, why) : Option Rec × String :=
+      if text.startsWith "none" then (none, ((text.splitOn " ").getD 1 "absent"))
+      else match parseRecord text with
+        | some rc => (some rc, "")
+        | none => (none, if text.startsWith "v1 " && !(text.splitOn " ").contains "v2" then "v1" else "unreadable")
+    let next := (ls.find? (·.startsWith "NEXT ")).bind fun l => (l.drop 5).trim.toNat?
+    pure { epoch := e, latest, incarnation := inc, masterId := mid, copyId := c, reason := r, record, recordWhy := why, nextBase := next }
+  | _, _, _ => none
+
+/-- What the record step decides after it read the successor. -/
+inductive RecordRes where
+  /-- the record held up (R-D1..R-D4) and the pin owner is taken: the entry is `recorded` -/
+  | recorded (r : Rec)
+  /-- nothing decided (not readable yet, or the record is not there yet): asked again -/
+  | wait (why : String)
+  /-- the continuation ends here; the existing rebuild applies -/
+  | fallback (why : String)
+  deriving Repr, BEq
+
+/-- THE RECORD STEP (design 3.1.2, R-D1..R-D4 on the operator's side, and 7.2's pin owner). `toEpoch` is the E' the seal returned (the
+    entry's). Anything that is not exactly the window's own record, from exactly the successor the window bound, ends the continuation. -/
+def recordDecision (limits : Limits) (l : LeftCopy) (toEpoch : String) (liveVersion notBeforeMs nowMs : Nat)
+    (succStats : Option String) (probe : Option Probe) : RecordRes :=
+  match probe with
+  | none => .wait "the successor's probe is not readable"
+  | some p =>
+    if p.epoch != toEpoch then .fallback s!"the successor is at {p.epoch}, not at E' {toEpoch}"
+    else if p.masterId != l.succMasterId || p.incarnation != l.succIncarnation || p.copyId != l.succCopyId then
+      .fallback "the successor's master_id, incarnation or copy id is not the one the window bound"
+    else if p.reason != "continued" then .fallback s!"the successor's epoch did not come from a continuation ({p.reason})"
+    else match p.record with
+      | none => if p.recordWhy == "absent" || p.recordWhy == "unreadable" then .wait s!"the successor has no readable record ({p.recordWhy})"
+                else .fallback s!"the successor's record is not this window's v2 record ({p.recordWhy})"
+      | some r =>
+        match checkRecord l limits liveVersion notBeforeMs nowMs r with
+        | .error why => .fallback why
+        | .ok _ => if !pinOwnerTaken l succStats then .fallback "the successor does not hold the old master's WAL pin owner" else .recorded r
+
+/-- The old master's reading for the grant decision, from its `stats`. A `none` stats is an old master that is not readable yet. -/
+def oldObsOf (stats : Option String) (assignedMaster : Bool) : OldObs :=
+  { copyId := stats.bind (statLine · "rocksdb_copy_id"),
+    copyConsistent := (stats.bind (statLine · "rocksdb_copy_identity_consistent")).map (· == "1"),
+    guard := (stats.bind (statLine · "left_guard")).map guardWord,
+    marker := stats.bind (statLine · "left_guard_marker"),
+    latest := (stats.bind (statLine · "rocksdb_latest_sequence_number")).bind (·.toNat?),
+    assignedMaster }
+
+/-- The grant decision's inputs from this tick's reads. `succ` is the successor's probe (its identity now), `succStats` its stats. -/
+def grantInputsOf (nowMs leaderEpoch mapVersion : Nat) (succ : Option Probe) (succStats : Option String) (old : OldObs) : GrantInputs :=
+  { nowMs, leaderEpoch, mapVersion, succEpoch := succ.map (·.epoch), succMasterId := succ.map (·.masterId),
+    succIncarnation := succ.map (·.incarnation), succCopyId := succ.map (·.copyId), succStats, old }
+
+/-- The grant line to the old master: the entry's own, sent after the entry that says `granted` was written. -/
+def sendGrantCmd (l : LeftCopy) : String := leftRejoinGrantCmd l
+
+/-- Takes the grant back (best effort: it does not reach every old master and is never the safety argument; flared's confirm latch and the
+    guard are). -/
+def revokeCmd (l : LeftCopy) : String := s!"history left_rejoin_revoke {l.hid} {l.grantId}"
+
+/-- Renews the old master's pin owner for the grant it was confirmed for. -/
+def pinRenewCmd (l : LeftCopy) : String := s!"wal_pin renew {l.hid} left:{l.leftCopyId} {l.grantId} {l.d2}"
+
+/-- What the old master says of its install: `left_rejoin_installed <hid> <grant_id> <E> <E'> <copy_id>` (H5), `-` when none. -/
+structure InstalledRec where
+  hid : String
+  grantId : String
+  fromEpoch : String
+  toEpoch : String
+  copyId : String
+  deriving Repr, BEq
+
+def installedOf (stats : Option String) : Option InstalledRec :=
+  match (stats.bind (statLine · "left_rejoin_installed")).map (·.splitOn " ") with
+  | some [h, g, f, t, c] => some { hid := h, grantId := g, fromEpoch := f, toEpoch := t, copyId := c }
+  | _ => none
+
+/-- The grant the old master holds: `left_rejoin_grant <hid> <grant_id> live|consumed|revoked`, `-` when none. -/
+def heldGrantOf (stats : Option String) : Option (String × String × String) :=
+  match (stats.bind (statLine · "left_rejoin_grant")).map (·.splitOn " ") with
+  | some [h, g, st] => some (h, g, st)
+  | _ => none
+
+inductive GrantedAct where
+  /-- the old master reports the install of THIS grant: `installed` -/
+  | installed
+  /-- the lifetime ended without an install: the grant is taken back and the continuation ends -/
+  | expired
+  /-- the old master reports a HOLD / broken / unknown guard: it is frozen for good, the continuation ends (a human's approval is the exit) -/
+  | held (why : String)
+  | pinLost
+  /-- the old master does not hold this grant (it restarted, or never got it): send it again -/
+  | resend
+  | wait
+  deriving Repr, BEq
+
+/-- THE GRANTED STEP's decision from the two readings (`none` = not readable now). Never a decision on an unreadable reading: it waits. -/
+def grantedAct (l : LeftCopy) (nowMs : Nat) (old succ : Option String) : GrantedAct :=
+  if (installedOf old).any (fun i => i.hid == l.hid && i.grantId == l.grantId) then .installed
+  else if (succ.bind (statLine · "wal_pin_left_lost")).any (· != "0") then .pinLost
+  else match (old.bind (statLine · "left_guard")).map guardWord with
+    | some "hold" => .held "the old master reports HOLD"
+    | some "broken" => .held "the old master reports its evidence broken"
+    | some "unknown" => .held "the old master reports no record of what it is"
+    | _ =>
+      if nowMs ≥ l.grantExpiresMs then .expired
+      else if old.isNone then .wait
+      else match heldGrantOf old with
+        | some (h, g, st) => if h == l.hid && g == l.grantId && st == "live" then .wait else .resend
+        | none => .resend
+
+inductive InstalledAct where
+  /-- the old master's cursor is past S, its guard is ok and it is at E': the pin owner is released and the record is `caughtUp` -/
+  | caughtUp
+  /-- the old master left E' (another switch) or its guard is not ok: the continuation ends, the existing path applies -/
+  | reswitched (why : String)
+  | pinLost
+  | timedOut
+  | wait
+  deriving Repr, BEq
+
+/-- THE INSTALLED STEP's decision: monitoring until the old master has passed S (the same "past S" the replicas' pin release uses). -/
+def installedAct (limits : Limits) (l : LeftCopy) (nowMs : Nat) (old succ : Option String) : InstalledAct :=
+  if nowMs > l.committedAtMs + limits.leftRejoinMaxMs then .timedOut
+  else if (succ.bind (statLine · "wal_pin_left_lost")).any (· != "0") then .pinLost
+  else match old with
+    | none => .wait
+    | some o =>
+      let guard := ((statLine o "left_guard").map guardWord).getD ""
+      if guard != "ok" then .reswitched s!"the old master's guard is {if guard.isEmpty then "unreadable" else guard}"
+      else if statLine o "rocksdb_source_epoch" != some l.toEpoch then .reswitched "the old master is no longer at E'"
+      else match (statLine o "rocksdb_repl_last_lsn").bind (·.toNat?), l.seq with
+        | some cursor, some s => if cursor > s then .caughtUp else .wait
+        | _, _ => .wait
+
+/-- Releases nothing it does not own: the old master's owner on the successor, once the old master is past S. -/
+def releaseOk (reply : Option String) : Bool :=
+  match reply.bind (statLine · "wal_pin_result") with
+  | some "released" | some "already" => true
+  | _ => false
+
+/-- THE NEXT HANDOVER WAITS (design 3.5): while this entry is kept for a grant that is not used yet, a new handover of the same partition is
+    not started, up to `leftGrantWaitMs` from when the record began to be kept. After that it starts and the grant is taken back
+    (`revokeOnNext`). `installed` does not hold a handover (the old master is a Prepare replica then, never a successor candidate). -/
+def deferNext (limits : Limits) (e : Entry) (nowMs : Nat) : Bool :=
+  match e.leftCopy with
+  | some l => e.phase == .done && l.hid == e.hid && (l.state == .sealed || l.state == .recorded || l.state == .granted)
+      && l.keptSinceMs != 0 && nowMs < l.keptSinceMs + limits.leftGrantWaitMs
+  | none => false
+
+/-- The command that takes a grant back when the next handover starts over a kept entry: only for a grant that was issued. -/
+def revokeOnNext (e : Entry) : Option String :=
+  match e.leftCopy with
+  | some l => if e.phase == .done && l.hid == e.hid && l.state == .granted && !l.grantId.isEmpty then some (revokeCmd l) else none
+  | none => none
+
+/-- The continued history of an old master that was installed (E' at S): the (node key, master_id, E') the promotion evidence reads as
+    `continuedFor` (a proven handover's commit may name it). Only while the catch-up goes on. -/
+def leftContinuedHistory (l : Handover.Ledger) : List (String × String × String) :=
+  l.entries.filterMap fun e => match e.leftCopy with
+    | some lc => if e.phase == .done && lc.hid == e.hid && lc.state == .installed && !e.contMasterId.isEmpty && !lc.toEpoch.isEmpty
+        then some (e.oldMaster, e.contMasterId, lc.toEpoch) else none
+    | none => none
+
+/-- The entry starts to be kept: the clock of every wait of the I/O steps. -/
+def startKeeping (e : Entry) (nowMs : Nat) : Entry :=
+  match e.leftCopy with
+  | some l => if l.keptSinceMs == 0 then { e with leftCopy := some { l with keptSinceMs := nowMs } } else e
+  | none => e
+
+/-- The record is in a state the I/O steps have nothing more to do with (ended: `caughtUp`, fallback, cancelled, aborted after the fence). -/
+def ended (l : LeftCopy) : Bool := !l.state.live
+
+/-- An Event / alert for a change of the record's state: (reason, message, warning). `none` = nothing to say. -/
+def transitionEvent (partition : Nat) (before after : State) : Option (String × String × Bool) :=
+  if before == after then none
+  else match after with
+    | .caughtUp => some ("FlareOldMasterContinued", s!"p{partition}: the old master was continued (installed as a replica of the new history, no rebuild)", false)
+    | .fallback why => some ("FlareOldMasterContinuationFallback", s!"p{partition}: the old master is NOT continued ({why}); the existing rebuild / discard-before-copy applies, a fenced copy only on a human's approval", true)
+    | .abortedAfterFence => some ("FlareOldMasterAbortedAfterFence", s!"p{partition}: the window ended after the old master was fenced; it stays fenced, no release is sent (a fresh window or a failover decides the master)", true)
+    | _ => none
+
+/-- A HOLD of the old master (its own sticky freeze, from its stats): the alert text. `write_after_fence` is CRITICAL. -/
+def holdEvent (partition : Nat) (hid guard : String) : Option (String × String × Bool) :=
+  if guardWord guard == "hold" then
+    some ("FlareOldMasterHold", s!"p{partition} window {hid}: the old master is on HOLD ({guard}); it stays frozen, nothing continues or discards it without a human's approval", true)
+  else none
 
 end FlareOperator.LeftContinuation

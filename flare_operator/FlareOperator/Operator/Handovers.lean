@@ -7,6 +7,7 @@ import FlareOperator.Operator.Base
 import FlareOperator.Operator.Fence
 import FlareOperator.StateMachine.HandoverWindowProto
 import FlareOperator.StateMachine.OldMasterContinuation
+import FlareOperator.Operator.LeftIo
 
 namespace FlareOperator
 
@@ -835,7 +836,7 @@ def windowLeftMark (ns : String) (e : Handover.Entry) (g mapVersion leaderEpoch 
     succCopyId := succ.bind (statStr · "rocksdb_copy_id"),
     succPinState := succ.bind (statStr · "wal_pin_state"),
     succBindingHolds := !e.successorBinding.isEmpty && contBinding pods e.successor succ == some e.successorBinding }
-  match LeftContinuation.markDecision LeftCopy.Limits.shipped inputs with
+  match LeftContinuation.markDecision (← LeftCopy.Limits.current) inputs with
   | .error (.limitsNotApproved _) => pure e
   | .error why =>
     IO.eprintln s!"[flare-operator] {tag}: not marked for the old master continuation: {why.label}"
@@ -852,6 +853,33 @@ def windowLeftMark (ns : String) (e : Handover.Entry) (g mapVersion leaderEpoch 
       IO.eprintln s!"[flare-operator] {tag}: the old master did not confirm P0; the window runs unmarked (the old master takes the existing path)"
       let _ ← podCmdOf e.oldMaster ns (LeftContinuation.cancelFor l)
       pure e
+
+/-- OLD MASTER CONTINUATION, the world the I/O steps of a kept entry run in (Operator/LeftIo.lean): one command to a pod's flared, the
+    clocks, the live map, the lease's generation, the ledger write (the guarded CAS of the caller), Events and the counters. -/
+def leftWorld (crName ns identity leaseName : String) (stateRef : IO.Ref FlareClusterState) (save : Handover.Entry → IO Bool) : LeftIo.World :=
+  { cmd := fun k c => podCmdOf k ns c
+    wallMs := Bridge.wallMs
+    liveMapVersion := do pure (← stateRef.get).nodeMapVersion
+    leaderEpoch := do
+      match ← Bridge.leaseStandingNow identity with
+      | some l => pure l.transitions
+      | none =>
+        match ← Bridge.getLease leaseName ns with
+        | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
+        | .error _ => pure 0
+    assignedMaster := fun k part => do
+      pure ((← stateRef.get).nodeMap.any fun kv => kv.1 == k && kv.2.role == FlareRole.Master && kv.2.partition == Int.ofNat part)
+    save
+    event := fun reason msg warn => Bridge.emitEvent crName ns reason msg warn
+    log := fun m => IO.eprintln s!"[flare-operator] {m}"
+    metric := fun k => leftCopyMetricBump k
+    held := do
+      match ← IO.getEnv "FLARE_TEST_LEFT_HOLD_FILE" with
+      | some f => System.FilePath.pathExists f
+      | none => pure false }
+
+/-- how often the I/O step of a kept entry runs (it reads two pods and may write the ledger) -/
+def leftIoEveryMs : Nat := 2000
 
 /-- THE PRE-WINDOW STEPS (before V1 is sent; time does not matter here). -/
 def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (e : Handover.Entry)
@@ -1326,7 +1354,21 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         -- the lossless handover is tried again before the one-map drain
         let prev := (Handover.find? led pIdx).filter (·.phase != .done)
         let retry := Handover.retryDue cfg prev k p.uid now
-        if prev.isNone || retry then
+        -- OLD MASTER CONTINUATION (design 3.5): an entry kept for a grant that is not used yet holds the next handover of its partition,
+        -- up to the bound; after it the handover starts and the grant is taken back (best effort: the confirm latch and the guard are the safety)
+        let keptHere := (Handover.find? led pIdx).filter LeftContinuation.keepAfterDone
+        let heldByKept ← match keptHere with
+          | some x => do pure (LeftContinuation.deferNext (← LeftCopy.Limits.current) x (← Bridge.wallMs))
+          | none => pure false
+        if heldByKept && (prev.isNone || retry) then
+          IO.eprintln s!"[flare-operator] HANDOVER p{pIdx}: the next handover waits: the old master of the last one is still being continued (grant / catch-up)"
+        if !heldByKept && (prev.isNone || retry) then
+          if let some x := keptHere then
+            if let some line := LeftContinuation.revokeOnNext x then
+              let _ ← podCmdOf x.oldMaster ns line
+              IO.eprintln s!"[flare-operator] HANDOVER p{pIdx}: the next handover starts; the grant of the old master {x.oldMaster} is taken back"
+              Bridge.emitEvent crName ns "FlareOldMasterContinuationFallback" s!"p{pIdx}: the next handover started before the old master installed; its grant was taken back, it is not continued" true
+              leftCopyMetricBump "fallback"
           match state0.partitionMap.find? (fun (i, _) => i == pIdx) with
           | some (_, part) =>
             let succ? ← pickHandoverSuccessor state0 part n.partition k pods repairDests0 ns
@@ -1456,6 +1498,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 handoverDirtyRef.set false
                 pure true
               else no "the lease or the leader epoch changed while the status was written"
+  -- the last run of the I/O step of a kept old master continuation entry (monotonic ms)
+  let leftIoLastRef ← IO.mkRef (0 : Nat)
   repeat
     if !first && immediate then
       immediate := false
@@ -1497,7 +1541,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- a finished handover kept only for its old master continuation (grant / catch-up, stage 3) takes no
       -- step of the handover; no entry is ever in this state while the constants are not approved
       if e.phase == .done && LeftContinuation.keepAfterDone e then
-        out := { entries := out.entries ++ [e] }
+        -- the grant / catch-up I/O of the old master continuation, rate limited, written by the same guarded CAS as every window entry
+        let nowMonoKept ← IO.monoMsNow
+        let e' ← if nowMonoKept ≥ (← leftIoLastRef.get) + leftIoEveryMs then do
+            leftIoLastRef.set nowMonoKept
+            let save := fun (x : Handover.Entry) => do
+              let l : Handover.Ledger := { entries := out.entries ++ [x] ++ (led.entries.filter fun y =>
+                y.partition != x.partition && !(out.entries.any (·.partition == y.partition))) }
+              casSave l x
+            LeftIo.stepKept (leftWorld crName ns identity leaseName stateRef save) (← LeftCopy.Limits.current) e
+          else pure e
+        out := { entries := out.entries ++ [e'] }
         continue
       -- the 100 ms window: a running window handover whose generation this
       -- process did not win is classified by a taking-over leader first
@@ -2392,9 +2446,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               let due : HandoverDrive.ReleaseDue :=
                 { hid := e2.hid, master := e2.successor, seq := sq, prepared := keysDue, untilMs := now + 300000 }
               releaseDueRef.modify (· ++ [due])
-          -- an old master continuation that goes on (recorded / granted / installed) keeps its entry
+          -- an old master continuation that goes on (sealed: the record is still to be read back; recorded / granted / installed)
+          -- keeps its entry; the clock of its waits starts here
           if LeftContinuation.keepAfterDone e2 then
-            out := { entries := out.entries ++ [e2] }
+            out := { entries := out.entries ++ [LeftContinuation.startKeeping e2 (← Bridge.wallMs)] }
           continue
         -- a planned handover (the pod not Terminating) that gave up: the old
         -- master keeps serving; its delete stays refused (no marker kept)

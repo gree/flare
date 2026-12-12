@@ -3064,7 +3064,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         let nPartsB ← desiredPartitionsRef.get
         let proven := (← handoverProvenRef.get).contains k
           && (← handoverBindingHolds k (PromotionEvidence.bindingOf (podNow.map (·.1)) replyNow))
-        let contHistC ← handoverContinuedHistoryRef.get
+        let contHistC := (← handoverContinuedHistoryRef.get) ++ LeftContinuation.leftContinuedHistory (← handoverRef.get)
         let obs : PromotionEvidence.Observed := {
           mapPrepare := (n?.map (·.state)) == some FlareState.Prepare
           mapActive := (n?.map (·.state)) == some FlareState.Active
@@ -3278,7 +3278,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
           let obsK0 := (← promotionObservedRef.get).lookup k
           let obsK := if proven then none else obsK0
           let n? := cur.lookupNode k
-          let contHistI ← handoverContinuedHistoryRef.get
+          let contHistI := (← handoverContinuedHistoryRef.get) ++ LeftContinuation.leftContinuedHistory (← handoverRef.get)
           let obsNow : PromotionEvidence.Observed := { obsK.getD {
             mapPrepare := (n?.map (·.state)) == some FlareState.Prepare, mapActive := (n?.map (·.state)) == some FlareState.Active,
             podReady := true, partitionHasMaster := false, lastMasterHistory := some (rec.hist.masterId, rec.hist.epoch) } with

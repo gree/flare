@@ -1722,6 +1722,9 @@ public:
 		uint64_t exits_released = 0;
 	};
 	left_rejoin_status get_left_rejoin_status();
+	// the `stats` lines of the old master guard (always `left_guard`; the rest only while there is something to say) and of the rejoin (only
+	// then), as (name, value): the wire format the operator parses (OldMasterContinuation.lean `oldObsOf`, `installedOf`, `heldGrantOf`)
+	vector<pair<string, string> > left_stats_pairs();
 	void set_left_limits_for_test(const left_limits::table& t) { this->_left_limits = t; }
 	const left_limits::table& get_left_limits() const { return this->_left_limits; }
 	// TEST SEAM (unit tests only): this copy follows (master_id, epoch) -- what a replica does by replication, set directly so two

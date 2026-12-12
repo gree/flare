@@ -423,6 +423,16 @@ def updateMigrationMetrics (metrics : OperatorMetrics) (phaseNum desiredNum : Fl
 
 /-! ## Prometheus Text Format Export -/
 
+/-- Old master continuation (P6 stage 3), process-wide, so the handover loop counts without the metrics record being threaded through it:
+    continued (installed, caught up, pin owner released), fallback (the continuation ended; the existing rebuild applies), hold (the old
+    master reported its own sticky HOLD). -/
+initialize leftCopyMetricsRef : IO.Ref (Nat × Nat × Nat) ← IO.mkRef (0, 0, 0)
+
+/-- one tick of `continued` / `fallback` / `hold` (anything else is ignored) -/
+def leftCopyMetricBump (k : String) : IO Unit :=
+  leftCopyMetricsRef.modify fun (c, f, h) =>
+    if k == "continued" then (c + 1, f, h) else if k == "fallback" then (c, f + 1, h) else if k == "hold" then (c, f, h + 1) else (c, f, h)
+
 /-- Format counter in Prometheus text format -/
 def formatCounter (name : String) (labels : String) (value : Nat) : String :=
   name ++ "{" ++ labels ++ "} " ++ toString value ++ "\n"
@@ -629,6 +639,18 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ "# HELP flare_operator_placement_masters_share_node Kubernetes nodes holding two or more masters (condition PlacementSpread False; read-only detection)\n"
   output := output ++ "# TYPE flare_operator_placement_masters_share_node gauge\n"
   output := output ++ formatGauge "flare_operator_placement_masters_share_node" labels (← metrics.placementMastersShareNode.value.get)
+
+  -- Old master continuation (P6 stage 3): zero while the constants are not approved
+  let (lcCont, lcFall, lcHold) ← leftCopyMetricsRef.get
+  output := output ++ "# HELP flare_operator_left_copy_continued_total Old masters continued after a planned switch (installed as a replica of the new history, caught up; no rebuild)\n"
+  output := output ++ "# TYPE flare_operator_left_copy_continued_total counter\n"
+  output := output ++ formatCounter "flare_operator_left_copy_continued_total" labels lcCont
+  output := output ++ "# HELP flare_operator_left_copy_fallback_total Old master continuations that ended in the existing rebuild / discard-before-copy (a fenced copy only on a human's approval)\n"
+  output := output ++ "# TYPE flare_operator_left_copy_fallback_total counter\n"
+  output := output ++ formatCounter "flare_operator_left_copy_fallback_total" labels lcFall
+  output := output ++ "# HELP flare_operator_left_copy_hold_total Old masters that reported their own sticky HOLD (frozen: nothing continues or discards them without a human's approval)\n"
+  output := output ++ "# TYPE flare_operator_left_copy_hold_total counter\n"
+  output := output ++ formatCounter "flare_operator_left_copy_hold_total" labels lcHold
 
   -- Circuit breaker state (gauge)
   output := output ++ "# HELP flare_operator_circuit_breaker_tripped 1 while failover is paused by the blast-radius breaker\n"

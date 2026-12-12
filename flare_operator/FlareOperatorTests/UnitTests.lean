@@ -45,6 +45,7 @@ import FlareOperatorTests.UnitTestsAbsentWindow
 import FlareOperatorTests.UnitTestsHandoverWindow
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsLeftCopy
+import FlareOperatorTests.UnitTestsLeftIo
 import FlareOperatorTests.UnitTestsRestartWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsPlacement
@@ -3896,6 +3897,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsLeftCopy.results do
+    check ctx name ok
+  for (name, ok) in (← FlareOperator.UnitTestsLeftIo.results) do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRestartWindow.results do
     check ctx name ok

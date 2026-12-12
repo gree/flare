@@ -73,6 +73,52 @@ def Limits.valid (t : Limits) : Bool := t.invalidWhy.isNone
 /-- true only when the shipped table is reviewed and valid. It is not. -/
 def continuationApproved : Bool := Limits.shipped.valid
 
+/-- THE TEST-ONLY SEAM (stage 3, for the E2E suites of design 13.2, which need the continuation to RUN before the
+    constants are approved): the shipped table with `reviewed := true` and the two admission limits the placeholders leave unset
+    given values. It is NEVER what production uses: `Limits.current` returns it only when the process environment carries
+    `FLARE_OPERATOR_TEST_APPROVE_LEFT_LIMITS=1`, a variable that no manifest, chart or default sets. It is a seam for the tests of the
+    feature, not an approval: approving the constants is a code change (`Limits.shipped`) that goes through the review and the user. -/
+def Limits.testApproved : Limits :=
+  { Limits.shipped with reviewed := true, maxPinBytes := 1000000000, aMinBytesPerSec := 1000000 }
+
+/-- the environment variable of the test-only seam (unset in production) -/
+def testApproveEnv : String := "FLARE_OPERATOR_TEST_APPROVE_LEFT_LIMITS"
+
+/-- The test-only overrides of the E2E suites (`FLARE_TEST_LEFT_LIMITS`, the same variable flared's `left_limits.h` reads): `key=value` pairs,
+    comma separated. Keys: pin_lease_ms, pin_hard_cap_ms, rejoin_max_ms, grant_wait_ms, confirm_ttl_ms, install_margin_ms, clock_skew_ms,
+    grant_ttl_ms. Applied whole or not at all, and the result must still be a valid table (the orderings hold): anything else gives `none`. -/
+def Limits.withOverrides (t : Limits) (spec : String) : Option Limits := do
+  let items := (spec.splitOn ",").filter (· != "")
+  let r ← items.foldlM (init := t) fun acc item =>
+    match item.splitOn "=" with
+    | [k, v] =>
+      match v.toNat? with
+      | some n =>
+        if n == 0 then none
+        else match k with
+          | "pin_lease_ms" => some { acc with leftPinLeaseMs := n }
+          | "pin_hard_cap_ms" => some { acc with leftPinHardCapMs := n }
+          | "rejoin_max_ms" => some { acc with leftRejoinMaxMs := n }
+          | "grant_wait_ms" => some { acc with leftGrantWaitMs := n }
+          | "confirm_ttl_ms" => some { acc with confirmTtlMs := n }
+          | "install_margin_ms" => some { acc with installMarginMs := n }
+          | "clock_skew_ms" => some { acc with clockSkewMs := n }
+          | "grant_ttl_ms" => some { acc with grantTtlMs := n }
+          | _ => none
+      | none => none
+    | _ => none
+  if r.valid then some r else none
+
+/-- Which table the decisions of THIS process use: the shipped one, unless the test seam is switched on (and then, optionally, with the
+    shorter waits of `FLARE_TEST_LEFT_LIMITS`: they change nothing while the seam is off). -/
+def Limits.current : IO Limits := do
+  match ← IO.getEnv testApproveEnv with
+  | some "1" =>
+    match ← IO.getEnv "FLARE_TEST_LEFT_LIMITS" with
+    | some spec => pure ((Limits.testApproved.withOverrides spec).getD Limits.testApproved)
+    | none => pure Limits.testApproved
+  | _ => pure Limits.shipped
+
 -- ═══════════════════════════════════════════════════════════════════════
 -- the ledger record
 -- ═══════════════════════════════════════════════════════════════════════
@@ -158,6 +204,11 @@ structure LeftCopy where
   /-- the live map version the grant was issued under (dg binds it) -/
   grantMapVersion : Nat := 0
   dg : String := ""
+  /-- the operator's wall clock when the handover ended and this record began to be kept for the grant / the catch-up (0 = not kept yet);
+      every wait of the I/O steps counts from it, so a restart of the operator does not restart a wait -/
+  keptSinceMs : Nat := 0
+  /-- the wall clock of the last grant send, so a grant that did not arrive is sent again at a bounded rate -/
+  grantSentMs : Nat := 0
   deriving Repr, BEq, Inhabited
 
 open Lean in
@@ -181,6 +232,8 @@ def LeftCopy.toJson (l : LeftCopy) : Json :=
     ++ (if l.grantId.isEmpty then [] else
         [("grantId", Json.str l.grantId), ("grantExpiresMs", Json.num l.grantExpiresMs),
          ("grantMapVersion", Json.num l.grantMapVersion), ("dg", Json.str l.dg)])
+    ++ (if l.keptSinceMs == 0 then [] else [("keptSinceMs", Json.num l.keptSinceMs)])
+    ++ (if l.grantSentMs == 0 then [] else [("grantSentMs", Json.num l.grantSentMs)])
 
 open Lean in
 def LeftCopy.fromJson? (j : Json) : Option LeftCopy := do
@@ -196,6 +249,7 @@ def LeftCopy.fromJson? (j : Json) : Option LeftCopy := do
          seq := n "seq", d2 := (s "d2").getD "", committedAtMs := (n "committedAtMs").getD 0,
          mapVersionC := (n "mapVersionC").getD 0, grantId := (s "grantId").getD "",
          grantExpiresMs := (n "grantExpiresMs").getD 0,
-         grantMapVersion := (n "grantMapVersion").getD 0, dg := (s "dg").getD "" }
+         grantMapVersion := (n "grantMapVersion").getD 0, dg := (s "dg").getD "",
+         keptSinceMs := (n "keptSinceMs").getD 0, grantSentMs := (n "grantSentMs").getD 0 }
 
 end FlareOperator.LeftCopy

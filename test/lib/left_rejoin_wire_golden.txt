@@ -1,0 +1,91 @@
+# the flared <-> operator wire of a marked window (test_left_rejoin_wire.cc writes it; the operator's unit checks parse it)
+== old_stats_after_p0
+STAT left_guard ok
+STAT left_guard_fence_started 0
+STAT left_guard_marker pending w1
+STAT left_guard_marker_last_lsn 0
+STAT left_guard_copy_state left_pending
+STAT left_guard_copy_state_missing_tolerated 0
+STAT left_guard_copy_state_foreign 0
+STAT left_guard_own_identity_unproven -
+STAT left_guard_continuation_evidence ok
+STAT left_guard_write_gate_closed 0
+STAT left_guard_write_gate_refused 0
+STAT left_guard_refused_role_master 0
+STAT left_guard_refused_map 0
+STAT left_guard_refused_local_read 0
+== old_stats_fenced
+STAT left_guard fenced:fenced
+STAT left_guard_fence_started 1
+STAT left_guard_marker fenced w1
+STAT left_guard_marker_last_lsn 33
+STAT left_guard_copy_state left_pending
+STAT left_guard_copy_state_missing_tolerated 0
+STAT left_guard_copy_state_foreign 0
+STAT left_guard_own_identity_unproven -
+STAT left_guard_continuation_evidence ok
+STAT left_guard_write_gate_closed 1
+STAT left_guard_write_gate_refused 0
+STAT left_guard_refused_role_master 0
+STAT left_guard_refused_map 0
+STAT left_guard_refused_local_read 0
+== successor_probe
+EPOCH E2 143 SUCCINC MID-1
+COPY SUCCUUID:1
+REASON continued
+CONTINUATION v1 w1 E1 E2 132 MID-1 OLDINC MID-1 SUCCINC 33 1 7 13 completed v2 0 5 OLDUUID:1 SUCCUUID:1 1700000000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+NEXT 133
+END
+== successor_pin
+STAT wal_pin_state active
+STAT wal_pin_left_owner OLDUUID:1
+STAT wal_pin_left_hid w1
+== grant_reply
+STAT history_result accepted
+STAT left_rejoin_kind wait
+STAT left_rejoin_reason unobservable
+END
+== old_stats_granted
+STAT left_guard fenced:fenced
+STAT left_guard_fence_started 1
+STAT left_guard_marker fenced w1
+STAT left_guard_marker_last_lsn 33
+STAT left_guard_copy_state left_pending
+STAT left_guard_copy_state_missing_tolerated 0
+STAT left_guard_copy_state_foreign 0
+STAT left_guard_own_identity_unproven -
+STAT left_guard_continuation_evidence ok
+STAT left_guard_write_gate_closed 1
+STAT left_guard_write_gate_refused 0
+STAT left_guard_refused_role_master 0
+STAT left_guard_refused_map 0
+STAT left_guard_refused_local_read 0
+STAT left_rejoin_grant w1 g1 live
+STAT left_rejoin_grant_expires_ms 1700000000000
+STAT left_rejoin_last wait:unobservable
+STAT left_rejoin_attempts 1
+STAT left_rejoin_installed -
+STAT left_rejoin_latch 0
+STAT left_rejoin_confirms_ok 0
+STAT left_rejoin_confirms_refused 0
+STAT left_rejoin_exit -
+STAT left_rejoin_exits_released 0
+== confirm_reply
+STAT left_confirm_result ok
+STAT left_confirm_nonce NONCE
+STAT left_confirm_pin_lease_deadline_ms 1700000000000
+STAT left_confirm_latch_ttl_ms 30000
+STAT left_confirm_latest 143
+END
+== old_stats_installed
+STAT left_guard ok
+STAT left_rejoin_grant w1 g1 consumed
+STAT left_rejoin_grant_expires_ms 1700000000000
+STAT left_rejoin_last installed:continued
+STAT left_rejoin_attempts 2
+STAT left_rejoin_installed w1 g1 E1 E2 OLDUUID:2
+STAT left_rejoin_latch 0
+STAT left_rejoin_confirms_ok 0
+STAT left_rejoin_confirms_refused 0
+STAT left_rejoin_exit -
+STAT left_rejoin_exits_released 0

@@ -201,7 +201,8 @@ inline storage_rocksdb::left_window_args window_of(const world& w) {
  *	Build the world: an old master with data, P0 and the fence (L); a successor that follows the same history, reached L, and went
  *	through the marked window's open / seal / arm / commit (the v2 record and the old master's pin owner).
  */
-inline void build(world& w, const string& dir_old, const string& dir_succ, std::set<storage_rocksdb*>* live, int keys = 20) {
+inline void build(world& w, const string& dir_old, const string& dir_succ, std::set<storage_rocksdb*>* live, int keys = 20,
+		const std::function<void(const char*)>& at = std::function<void(const char*)>()) {
 	w.dir_old = dir_old;
 	w.dir_succ = dir_succ;
 	w.live = live;
@@ -240,11 +241,13 @@ inline void build(world& w, const string& dir_old, const string& dir_succ, std::
 	const storage_rocksdb::left_window_args a = window_of(w);
 	cppcut_assert_equal(0, w.old_s->left_pending(a, res));
 	cppcut_assert_equal(string("pending"), res);
+	if (at) at("after_p0");
 	cppcut_assert_equal(0, w.old_s->left_fence_begin(a, res));
 	uint64_t l = 0;
 	cppcut_assert_equal(0, w.old_s->left_fence_finish(a.hid, a.gen, l, res));
 	cppcut_assert_equal(string("fenced"), res);
 	w.L = l;
+	if (at) at("after_fence");
 
 	// the successor reached L; the window's open / seal / arm / commit
 	cppcut_assert_equal(0, w.succ_s->set_repl_last_lsn(w.L));

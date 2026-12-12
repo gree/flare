@@ -16,6 +16,7 @@ endif
 
 EXTRA_DIST =		\
 	lib/left_digest_golden.txt	\
+	lib/left_rejoin_wire_golden.txt	\
 	lib/gen_left_digest_golden.py	\
 	run-tests.sh	\
 	run-memory-tests.sh

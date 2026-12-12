@@ -438,6 +438,18 @@ spec:
                     per partition, the old master, the successor, the phase
                     (requested / demoting / draining / promoting / done / aborted) and the
                     node map versions of the demote, promote and rollback maps.
+                    An entry of a window marked for the OLD MASTER CONTINUATION
+                    (docs/design-old-master-continuation.md, P6; only with approved
+                    constants) carries `leftCopy`: {hid, partition, gen, leaderEpoch, mapVersion,
+                    fromEpoch, leftCopyId, leftMasterId, leftIncarnation, succMasterId,
+                    succIncarnation, succCopyId, state, fenceIntent, lastLsn, d01, toEpoch, seq,
+                    d2, committedAtMs, mapVersionC, grantId, grantExpiresMs, grantMapVersion, dg,
+                    keptSinceMs, grantSentMs}. `state` is eligible, p0, fenced, sealed, recorded,
+                    granted, installed, caughtUp, cancelled, abortedAfterFence or fallback:<why>.
+                    An entry that finished its handover is kept while the record is read back,
+                    the grant is issued and the old master catches up. `leftCopy` is NOT
+                    pruned (x-kubernetes-preserve-unknown-fields), and the E2E suites read it
+                    back (E2E/Tests/OldMasterContinuation.lean).
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                 handoverFence:

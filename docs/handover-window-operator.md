@@ -219,6 +219,14 @@ old master is gone (`oldGone`, design 5.2 "old master lost, before the seal": no
 promotion by the handover, no L to seal against, the failover rules decide and
 alert NOT LOSS-FREE). In S-F7 the replaced pod is still the terminating original
 when the next leader takes over, so the proof holds and the window re-opens.
+The adopted entry is written by the ledger's CAS as the same handover: a stored
+entry without `oldUid` and the same old master with the proven UID (`adoptsOldUid`,
+only while the stored entry is not over; the same attempt's step, or the next
+attempt's re-handover under the unchanged V1 with no V2 / V1' sent). Without this the
+stored legacy entry refused every write of the adopted one and the fresh window
+was never recorded (E2E 48906377732). Each takeover logs `TAKEOVER-CLASSIFY` with the
+entry's old master / UID / boot id, the pod listed under that name, the stats read
+and the boot id read, and the decision.
 
 Senders of V1' (all end in that one `.send`):
 

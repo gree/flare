@@ -103,6 +103,9 @@ const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_bin
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
 const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
 const char* const storage_rocksdb::kCountRecordKey = "__flare_count_record";
+const char* const storage_rocksdb::kCopyStateKey = "__flare_repl_copy_state";
+const char* const storage_rocksdb::kLeftPendingKey = "__flare_repl_left_pending";
+const char* const storage_rocksdb::kLeftRejoinKey = "__flare_repl_left_rejoin";
 const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
@@ -118,7 +121,8 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
 		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
 		|| key == kReplHandoverDoneKey
-		|| key == kUserWriteStateKey || key == kCountRecordKey;
+		|| key == kUserWriteStateKey || key == kCountRecordKey
+		|| key == kCopyStateKey || key == kLeftPendingKey || key == kLeftRejoinKey;
 }
 // }}}
 
@@ -219,6 +223,10 @@ storage_rocksdb::storage_rocksdb(
 	pthread_rwlock_init(&this->_mutex_master_id, NULL);
 	pthread_mutex_init(&this->_mutex_rebuild_status, NULL);
 	pthread_mutex_init(&this->_mutex_wal_pin, NULL);
+	pthread_mutex_init(&this->_wg_mutex, NULL);
+	pthread_cond_init(&this->_wg_cond, NULL);
+	pthread_mutex_init(&this->_lg_mutex, NULL);
+	pthread_mutex_init(&this->_cs_mutex, NULL);
 	pthread_mutex_init(&this->_mutex_switch_unresolved, NULL);
 	pthread_mutex_init(&this->_mutex_user_write_state, NULL);
 	pthread_mutex_init(&this->_mutex_blob_gc_last_error, NULL);
@@ -259,6 +267,10 @@ storage_rocksdb::~storage_rocksdb() {
 	pthread_mutex_destroy(&this->_tomb_count_mutex);
 	pthread_mutex_destroy(&this->_tomb_live_mutex);
 	pthread_mutex_destroy(&this->_mutex_wal_pin);
+	pthread_mutex_destroy(&this->_cs_mutex);
+	pthread_mutex_destroy(&this->_lg_mutex);
+	pthread_cond_destroy(&this->_wg_cond);
+	pthread_mutex_destroy(&this->_wg_mutex);
 	pthread_mutex_destroy(&this->_resync_failure_mutex);
 	pthread_mutex_destroy(&this->_mutex_blob_gc_last_error);
 	pthread_mutex_destroy(&this->_orphan_scan_mutex);
@@ -393,7 +405,7 @@ int storage_rocksdb::_load_or_generate_master_id() {
 	rocksdb::WriteOptions wo;
 	wo.sync = true;  // first-time token creation IS durable
 	wo.disableWAL = false;
-	status = this->_db->Put(wo, kReplMasterIdKey, new_id);
+	status = this->_w_put(wo, kReplMasterIdKey, new_id);
 	if (!status.ok()) {
 		log_err("failed to persist master id: %s", status.ToString().c_str());
 		return -1;
@@ -590,7 +602,7 @@ int storage_rocksdb::set_master_id(const string& id) {
 	rocksdb::WriteOptions wo;
 	wo.sync = true;
 	wo.disableWAL = false;
-	rocksdb::Status status = this->_db->Put(wo, kReplMasterIdKey, id);
+	rocksdb::Status status = this->_w_put(wo, kReplMasterIdKey, id);
 	if (!status.ok()) {
 		log_err("failed to persist master id: %s", status.ToString().c_str());
 		return -1;
@@ -662,7 +674,7 @@ int storage_rocksdb::_finalize_bulk_receipt(const string& pred, const string& su
 	batch.Delete(kBulkPendingKey);
 	rocksdb::WriteOptions wo;
 	wo.sync = true;
-	rocksdb::Status st = this->_db->Write(wo, &batch);
+	rocksdb::Status st = this->_w_write(wo, &batch);
 	if (!st.ok()) {
 		log_err("bulk receipt %s -> %s could not be persisted: %s (finalised at the next open)", pred.c_str(), succ.c_str(), st.ToString().c_str());
 		return -1;
@@ -720,7 +732,7 @@ int storage_rocksdb::_persist_generation(const char* key, const string& value) {
 	rocksdb::WriteOptions wo;
 	wo.sync = true;			// a generation must never be lost by a crash
 	wo.disableWAL = false;
-	rocksdb::Status st = this->_db->Put(wo, key, value);
+	rocksdb::Status st = this->_w_put(wo, key, value);
 	if (!st.ok()) {
 		log_err("failed to persist %s: %s", key, st.ToString().c_str());
 		return -1;
@@ -957,7 +969,7 @@ int storage_rocksdb::_clear_rebuilt_from_locked() {
 	rocksdb::WriteBatch wb;
 	wb.Delete(kReplRebuiltFromKey);
 	wb.Delete(kReplRebuiltFromSuspendedKey);
-	rocksdb::Status st = this->_db->Write(wo, &wb);
+	rocksdb::Status st = this->_w_write(wo, &wb);
 	if (!st.ok()) {
 		log_err("failed to clear the rebuild evidence: %s", st.ToString().c_str());
 		return -1;
@@ -994,7 +1006,8 @@ int storage_rocksdb::new_copy_identity(const char* why) {
 	uuid_unparse_lower(uuid, buf);
 	const string id = string(buf) + ":1";
 	pthread_rwlock_wrlock(&this->_mutex_generations);
-	int r = this->_persist_generation(kCopyIdKey, id);
+	// the identity and the copy state record (a different copy is a replica until a role says otherwise) in ONE batch
+	int r = this->_persist_copy_id(id, false);
 	if (r == 0) {
 		this->_copy_id = id;
 	}
@@ -1034,7 +1047,8 @@ int storage_rocksdb::bump_copy_generation(const char* why) {
 		g = strtoull(id.c_str() + c + 1, NULL, 10);
 	}
 	const string next = (c == string::npos ? id : id.substr(0, c)) + ":" + boost::lexical_cast<string>(g + 1);
-	int r = id.empty() ? -1 : this->_persist_generation(kCopyIdKey, next);
+	// the same copy, its next generation: the copy state record follows it in the same batch and keeps its kind
+	int r = id.empty() ? -1 : this->_persist_copy_id(next, true);
 	if (r == 0) {
 		this->_copy_id = next;
 	}
@@ -1082,7 +1096,7 @@ bool storage_rocksdb::_refuse_if_switch_unresolved(const char* who) {
 }
 
 int storage_rocksdb::switch_to_staging(const string& attempt, const string& expected_new_id) {
-	if (this->_refuse_if_switch_unresolved("switch_to_staging")) {
+	if (this->_refuse_if_switch_unresolved("switch_to_staging") || this->_refuse_if_frozen("switch_to_staging")) {
 		return -1;
 	}
 	const string staging = this->_data_dir + "/" + copy_fs::kStagingPrefix + attempt;
@@ -1189,9 +1203,17 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 			rocksdb::WriteBatch bb;
 			bb.Delete(kRestoredUnverifiedKey);
 			bb.Delete(kPartitionBindingKey);
-			rocksdb::Status bs = this->_db->Write(bwo, &bb);
+			// nor does the source's old master evidence (a staging copy can carry what its source held): the new copy is a
+			// replica of the id it has, and the detail keys of a window are deleted, in the same synced batch
+			bb.Delete(kLeftPendingKey);
+			bb.Delete(kLeftRejoinKey);
+			copy_state::record sw_rec;
+			this->_cs_add(bb, v, copy_state::kKindReplica, "", this->get_source_epoch(), sw_rec);
+			rocksdb::Status bs = this->_w_write(bwo, &bb);
 			if (!bs.ok()) {
-				log_err("copy switch: the source's partition binding / restored flag could not be cleared: %s", bs.ToString().c_str());
+				log_err("copy switch: the source's partition binding / restored flag / copy state could not be rewritten: %s", bs.ToString().c_str());
+			} else {
+				this->_cs_adopt(sw_rec);
 			}
 		}
 		if (copy_fs::remove_intent(this->_data_dir) < 0) {
@@ -1222,7 +1244,7 @@ void storage_rocksdb::_write_count_record() {
 	if (!this->_count_exact) {
 		// the count is not known exact: no record, and none left behind that
 		// a later open could take for one
-		rocksdb::Status ds = this->_db->Delete(rocksdb::WriteOptions(), kCountRecordKey);
+		rocksdb::Status ds = this->_w_delete(rocksdb::WriteOptions(), kCountRecordKey);
 		if (!ds.ok()) {
 			log_warning("count record: stale record not deleted (%s); its sequence no longer matches, the next open scans", ds.ToString().c_str());
 		}
@@ -1239,7 +1261,7 @@ void storage_rocksdb::_write_count_record() {
 	std::ostringstream v;
 	v << count << " " << (seq + 1) << " " << copy_id;
 	rocksdb::WriteOptions wo;
-	rocksdb::Status s = this->_db->Put(wo, kCountRecordKey, v.str());
+	rocksdb::Status s = this->_w_put(wo, kCountRecordKey, v.str());
 	if (!s.ok()) {
 		log_warning("count record: not written (%s); the next open scans", s.ToString().c_str());
 	}
@@ -1494,7 +1516,7 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 		// is expressed in another sequence space: start from an empty family
 		if (this->_cf_meta != NULL) {
 			this->_tomb_set(0, false, "metadata family being dropped (history adopted)");
-			rocksdb::Status ds = this->_db->DropColumnFamily(this->_cf_meta);
+			rocksdb::Status ds = this->_w_drop_cf(this->_cf_meta);
 			this->_db->DestroyColumnFamilyHandle(this->_cf_meta);
 			this->_cf_meta = NULL;
 			if (!ds.ok()) {
@@ -1503,7 +1525,7 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 			}
 		}
 		rocksdb::ColumnFamilyHandle* fresh = NULL;
-		rocksdb::Status cs = this->_db->CreateColumnFamily(rocksdb::ColumnFamilyOptions(this->_options), kReplMetaCfName, &fresh);
+		rocksdb::Status cs = this->_w_create_cf(rocksdb::ColumnFamilyOptions(this->_options), kReplMetaCfName, &fresh);
 		if (!cs.ok()) {
 			log_err("staging: could not recreate the replication metadata family: %s", cs.ToString().c_str());
 			break;
@@ -1523,7 +1545,7 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 		b.Delete(kReplRestoreDoneKey);
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		rocksdb::Status st = this->_db->Write(wo, &b);
+		rocksdb::Status st = this->_w_write(wo, &b);
 		if (!st.ok()) {
 			log_err("staging: could not record the adopted history: %s", st.ToString().c_str());
 			break;
@@ -1558,9 +1580,9 @@ int storage_rocksdb::seal() {
 	}
 	rocksdb::FlushOptions fo;
 	fo.wait = true;
-	rocksdb::Status f1 = this->_db->Flush(fo, this->_cf_default);
-	rocksdb::Status f2 = this->_cf_meta != NULL ? this->_db->Flush(fo, this->_cf_meta) : rocksdb::Status::OK();
-	rocksdb::Status w = this->_db->FlushWAL(true);
+	rocksdb::Status f1 = this->_w_flush(fo, this->_cf_default);
+	rocksdb::Status f2 = this->_cf_meta != NULL ? this->_w_flush(fo, this->_cf_meta) : rocksdb::Status::OK();
+	rocksdb::Status w = this->_w_flush_wal(true);
 	if (!f1.ok() || !f2.ok() || !w.ok()) {
 		log_err("staging: the copy could not be made durable (flush %s / %s, wal %s)", f1.ToString().c_str(),
 			f2.ToString().c_str(), w.ToString().c_str());
@@ -1682,7 +1704,7 @@ int storage_rocksdb::suspend_rebuilt_from() {
 			// atomically: advertised -> suspended (same format and binding)
 			wb.Put(kReplRebuiltFromSuspendedKey, mid + " " + ep + " " + this->_source_epoch);
 		}
-		rocksdb::Status st = this->_db->Write(wo, &wb);
+		rocksdb::Status st = this->_w_write(wo, &wb);
 		if (!st.ok()) {
 			log_err("failed to suspend the rebuild evidence: %s", st.ToString().c_str());
 			r = -1;
@@ -1705,7 +1727,7 @@ int storage_rocksdb::clear_suspended_rebuilt_from() {
 	if (this->_db != NULL) {
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		rocksdb::Status st = this->_db->Delete(wo, kReplRebuiltFromSuspendedKey);
+		rocksdb::Status st = this->_w_delete(wo, kReplRebuiltFromSuspendedKey);
 		r = st.ok() ? 0 : -1;
 		if (!st.ok()) log_err("failed to clear the suspended rebuild evidence: %s", st.ToString().c_str());
 	}
@@ -1749,7 +1771,7 @@ int storage_rocksdb::set_rebuilt_from(const string& master_id, const string& epo
 			// a rebuilt copy holds the SOURCE's data: re-bound at activation
 			wb.Delete(kPartitionBindingKey);
 			wb.Delete(kRestoredUnverifiedKey);
-			this->_db->Write(wo, &wb);
+			this->_w_write(wo, &wb);
 		}
 	}
 	pthread_rwlock_unlock(&this->_mutex_generations);
@@ -1916,7 +1938,8 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 		this->_cf_meta = handles[1];
 	} else {
 		rocksdb::ColumnFamilyHandle* cf = NULL;
-		rocksdb::Status cs = this->_db->CreateColumnFamily(
+		gate_allow open_structure;		// part of the open (a missing family of an old DB): not a data write, no sequence
+		rocksdb::Status cs = this->_w_create_cf(
 			rocksdb::ColumnFamilyOptions(this->_options), kReplMetaCfName, &cf);
 		if (!cs.ok()) {
 			log_err("failed to create the replication metadata column family: %s", cs.ToString().c_str());
@@ -1953,6 +1976,21 @@ int storage_rocksdb::open() {
 		log_warning("storage has been already opened", 0);
 		return -1;
 	}
+
+	// INV-LG, O0 (docs/design-old-master-continuation.md 4.2.3): until the open has read what the disk says, the
+	// guard is undecided and the write gate is closed; a process that comes back starts from nothing but the disk
+	pthread_mutex_lock(&this->_lg_mutex);
+	this->_lg_fence_started = false;
+	this->_lg_fence_hid.clear();
+	this->_lg_marker_present = false;
+	this->_lg_record_missing_tolerated = false;
+	this->_lg_why = "undecided";
+	__atomic_store_n(&this->_lg_state, static_cast<int>(left_guard::st_undecided), __ATOMIC_SEQ_CST);
+	__atomic_store_n(&this->_wg_closed, true, __ATOMIC_SEQ_CST);
+	pthread_mutex_unlock(&this->_lg_mutex);
+	pthread_mutex_lock(&this->_cs_mutex);
+	this->_cs_present = false;
+	pthread_mutex_unlock(&this->_cs_mutex);
 
 	// Copy retention (design §4.2): resolve an interrupted switch from what
 	// exists on disk BEFORE the live DB is opened; only then remove the
@@ -2002,6 +2040,30 @@ int storage_rocksdb::open() {
 		this->_close_db();
 		return -1;
 	}
+
+	// INV-LG, O2..O4: what the disk says, decided ONCE, before anything else of flared's writes. The reads here are
+	// the only thing the open does to the copy until the decision is made.
+	if (this->_staging) {
+		pthread_mutex_lock(&this->_lg_mutex);
+		this->_lg_set_state_locked(left_guard::st_ok, "staging");
+		pthread_mutex_unlock(&this->_lg_mutex);
+	} else {
+		bool has_record = false;
+		const left_guard::decision d = this->_lg_classify_disk(has_record);
+		pthread_mutex_lock(&this->_lg_mutex);
+		this->_lg_record_missing_tolerated = d.record_missing_tolerated;
+		this->_lg_set_state_locked(d.st, d.why);
+		pthread_mutex_unlock(&this->_lg_mutex);
+		if (d.st != left_guard::st_ok) {
+			log_err("CRITICAL: old master guard: this copy is %s (%s): it takes no write, no Master role, no self-master map and serves no local read until a completed install or an approved discard / rebuild",
+				left_guard::state_name(d.st), d.why.c_str());
+		} else if (d.record_missing_tolerated) {
+			log_warning("old master guard: this copy has no copy state record yet (writer stage): it gets one at its next role or identity transition", 0);
+		}
+	}
+	// a frozen copy is opened to be seen and to be refused, not changed: the identity steps below that would have to
+	// write are skipped and reported (the keys are all there in a copy that was ever served)
+	const bool frozen_open = !this->_staging && this->_lg_state != left_guard::st_ok;
 
 	// Seed the O(1) curr_items counter (see storage_rocksdb.h) with an EXACT
 	// scan of the data family. This used to read rocksdb.estimate-num-keys,
@@ -2059,17 +2121,26 @@ int storage_rocksdb::open() {
 	// the WAL replication subsystem cannot detect cross-lineage sync
 	// attempts, so we fail closed.
 	if (this->_load_or_generate_master_id() < 0) {
-		this->_close_db();
-		return -1;
+		if (!frozen_open) {
+			this->_close_db();
+			return -1;
+		}
+		log_err("old master guard: the master identity of a frozen copy could not be established (nothing was written)", 0);
 	}
 	if (!this->_staging && this->_recover_restore_reservation() < 0) {
-		log_err("failed to resolve a restore reservation left at the last stop", 0);
-		this->_close_db();
-		return -1;
+		if (!frozen_open) {
+			log_err("failed to resolve a restore reservation left at the last stop", 0);
+			this->_close_db();
+			return -1;
+		}
+		log_err("old master guard: a restore reservation of a frozen copy was left as it is", 0);
 	}
 	if (this->_load_or_init_generations() < 0) {
-		log_err("failed to initialise replication generations", 0);
-		return -1;
+		if (!frozen_open) {
+			log_err("failed to initialise replication generations", 0);
+			return -1;
+		}
+		log_err("old master guard: the generations of a frozen copy could not be initialised (nothing was written)", 0);
 	}
 	{
 		// the copy identity: load, or mint for a copy that has none yet
@@ -2108,14 +2179,18 @@ int storage_rocksdb::open() {
 			// identity, then the marker goes (a crash in between mints again)
 			if (this->new_copy_identity("restored copy (RESTORED marker)") < 0) {
 				log_err("failed to give the restored copy an identity", 0);
-				return -1;
+				if (!frozen_open) {
+					return -1;
+				}
 			}
 			// restore provenance: until a map makes it the master of the
 			// partition (and routing layout) its binding names, it is not
 			// verified — durably, BEFORE the marker goes
 			if (this->_persist_generation(kRestoredUnverifiedKey, "1") < 0) {
 				log_err("failed to record the restored copy as unverified", 0);
-				return -1;
+				if (!frozen_open) {
+					return -1;
+				}
 			}
 			log_notice("restored copy: partition binding [%s] — it serves as a master only of that partition under that routing layout", this->get_partition_binding().c_str());
 			unlink(restored_marker.c_str());
@@ -2123,9 +2198,11 @@ int storage_rocksdb::open() {
 		} else if (!has_key && !has_file) {
 			if (this->new_copy_identity("first open of a copy without an identity") < 0) {
 				log_err("failed to initialise the copy identity", 0);
-				return -1;
+				if (!frozen_open) {
+					return -1;
+				}
 			}
-			this->_copy_identity_consistent = true;
+			this->_copy_identity_consistent = !frozen_open;
 		} else if (has_key && has_file && v == f) {
 			this->_copy_id = v;
 			this->_copy_identity_consistent = true;
@@ -2177,6 +2254,9 @@ int storage_rocksdb::close() {
 
 	log_debug("storage close", 0);
 	this->_open = false;
+	// closed: nothing is decided about a copy that is not open (the next open starts from the disk)
+	__atomic_store_n(&this->_lg_state, static_cast<int>(left_guard::st_undecided), __ATOMIC_SEQ_CST);
+	__atomic_store_n(&this->_wg_closed, true, __ATOMIC_SEQ_CST);
 
 	return 0;
 }
@@ -2343,7 +2423,7 @@ int storage_rocksdb::set(entry& e, result& r, int b) {
 		rocksdb::Slice key_slice(e.key);
 		rocksdb::Slice value_slice(reinterpret_cast<char*>(p), entry::header_size + e.size);
 		rocksdb::Status status = _test_put_fault ? rocksdb::Status::IOError("injected put failure")
-			: this->_db->Put(this->_write_options, key_slice, value_slice);
+			: this->_w_put(this->_write_options, key_slice, value_slice);
 
 		// A write that failed is an error (op_set answers SERVER_ERROR), not
 		// NOT_STORED: NOT_STORED is the answer of the version check and of
@@ -2398,6 +2478,15 @@ int storage_rocksdb::get(entry& e, result& r, int b) {
 	if (is_reserved_key(e.key)) {
 		r = result_not_found;
 		return 0;
+	}
+
+	// INV-LG, the read side of point 4: a copy that carries the evidence of an old master serves no local read. It
+	// is behind its successor (it would answer with old values) and a read of an expired key deletes it (stage 0, V4).
+	// The cluster sends such a read to the current master; this is the line behind that.
+	if (this->_lg_state != left_guard::st_ok || this->_lg_fence_started) {
+		this->left_guard_check(left_guard::pt_local_read);
+		r = result_none;
+		return -1;
 	}
 
 	int mutex_index = 0;
@@ -2559,7 +2648,7 @@ int storage_rocksdb::remove(entry& e, result& r, int b) {
 			expired = true;
 		}
 
-		rocksdb::Status status = this->_db->Delete(this->_write_options, e.key);
+		rocksdb::Status status = this->_w_delete(this->_write_options, e.key);
 		(void)this->_note_write_status(status, "remove");
 		if (status.ok()) {
 			r = expired ? result_not_found : result_deleted;
@@ -2714,6 +2803,10 @@ r = result_stored;
 }
 
 int storage_rocksdb::truncate(int b) {
+	// flush_all of a frozen copy (W4: the old check refused only a replica): not a single key is deleted
+	if (this->_refuse_if_frozen("flush_all")) {
+		return -1;
+	}
 	log_notice("truncating storage (this may take a while)", 0);
 	// BULK OPERATION (design §3.9(B)): truncate / flush_all replace the
 	// history rather than edit keys inside it, so no per-key order label is
@@ -2801,7 +2894,7 @@ int storage_rocksdb::truncate(int b) {
 		if (is_reserved_key(k)) {
 			continue;
 		}
-		rocksdb::Status status = this->_db->Delete(this->_write_options, k);
+		rocksdb::Status status = this->_w_delete(this->_write_options, k);
 		if (!this->_note_write_status(status, "truncate")) {
 			log_err("RocksDB::Delete() failed during truncate: %s", status.ToString().c_str());
 			r = -1;
@@ -2820,7 +2913,7 @@ int storage_rocksdb::truncate(int b) {
 		rocksdb::WriteOptions wo;
 		wo.sync = this->_sync_writes;
 		wo.disableWAL = false;
-		this->_db->Delete(wo, kReplLastLsnKey);
+		this->_w_delete(wo, kReplLastLsnKey);
 	}
 
 	this->_clear_header_cache();
@@ -2862,6 +2955,11 @@ int storage_rocksdb::truncate(int b) {
 
 int storage_rocksdb::iter_begin() {
 	log_debug("iter_begin()", 0);
+
+	if (this->_lg_state != left_guard::st_ok || this->_lg_fence_started) {
+		this->left_guard_check(left_guard::pt_local_read);
+		return -1;
+	}
 
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 
@@ -3374,7 +3472,7 @@ int storage_rocksdb::sync_wal_now() {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 	int r = -1;
 	if (this->_db != NULL) {
-		const rocksdb::Status s = this->_db->FlushWAL(true);
+		const rocksdb::Status s = this->_w_flush_wal(true);
 		if (s.ok()) {
 			r = 0;
 		} else {
@@ -4023,7 +4121,7 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		}
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		rocksdb::Status st = this->_db->Write(wo, &b);
+		rocksdb::Status st = this->_w_write(wo, &b);
 		if (!st.ok()) {
 			log_err("history continuation: commit of %s failed: %s (nothing changed)", hid.c_str(), st.ToString().c_str());
 			result = "failed:write";
@@ -4131,7 +4229,7 @@ void storage_rocksdb::continuation_observe_source_epoch(const string& server_epo
 		}
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		rocksdb::Status st = this->_db->Delete(wo, kReplContinuedKey);
+		rocksdb::Status st = this->_w_delete(wo, kReplContinuedKey);
 		if (st.ok()) {
 			this->_continued_deadline_ms = 0;
 			this->_superseded_master_id.clear();
@@ -4169,7 +4267,7 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 		p.armed_version = map_version;
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		rocksdb::Status st = this->_db->Put(wo, kReplPendingHistoryKey, serialize_pending(p));
+		rocksdb::Status st = this->_w_put(wo, kReplPendingHistoryKey, serialize_pending(p));
 		if (st.ok()) {
 			if (previous != 0) {
 				log_notice("history continuation: pending handover %s re-armed for map v%llu (was v%llu, never delivered)", hid.c_str(), (unsigned long long)map_version, (unsigned long long)previous);
@@ -4316,7 +4414,7 @@ int storage_rocksdb::standby_continue_chain(const standby_chain_expect& e, const
 		b.Put(kStandbyContinuationKey, serialize_continuation(own, true));
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		rocksdb::Status st = this->_db->Write(wo, &b);
+		rocksdb::Status st = this->_w_write(wo, &b);
 		if (!st.ok()) {
 			log_err("standby continuation to %s failed: %s (nothing changed)", rec.to_epoch.c_str(), st.ToString().c_str());
 			result = "failed:write";
@@ -4423,9 +4521,9 @@ int storage_rocksdb::history_discard(const string& hid, const string& why, strin
 			rocksdb::WriteBatch db_;
 			db_.Delete(kReplPendingHistoryKey);
 			db_.Put(kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
-			st = this->_db->Write(wo, &db_);
+			st = this->_w_write(wo, &db_);
 		} else {
-			st = this->_db->Delete(wo, kReplPendingHistoryKey);
+			st = this->_w_delete(wo, kReplPendingHistoryKey);
 		}
 		if (st.ok()) {
 			this->_follow_paused = false;
@@ -5217,6 +5315,10 @@ int storage_rocksdb::commit_staged_snapshot(const string& staging_dir, uint64_t 
 }
 
 int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
+	// a frozen copy (the old master guard) is not replaced from outside: nothing of it is torn down
+	if (this->_refuse_if_frozen("snapshot swap")) {
+		return -1;
+	}
 	// Exclusive access for the whole swap: writers/readers take the
 	// wholelock in read mode, so a write lock parks every op while the DB
 	// handle is torn down and rebuilt. The node is a Prepare slave during
@@ -5362,7 +5464,7 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 				this->_inherited_meta_cf_id = static_cast<int64_t>(this->_cf_meta->GetID());
 				pthread_rwlock_unlock(&this->_mutex_generations);
 				this->_tomb_set(0, false, "metadata family being dropped (snapshot swap)");
-				rocksdb::Status ds = this->_db->DropColumnFamily(this->_cf_meta);
+				rocksdb::Status ds = this->_w_drop_cf(this->_cf_meta);
 				this->_db->DestroyColumnFamilyHandle(this->_cf_meta);
 				this->_cf_meta = NULL;
 				if (!ds.ok()) {
@@ -5370,7 +5472,7 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 					break;
 				}
 				rocksdb::ColumnFamilyHandle* fresh = NULL;
-				rocksdb::Status cs = this->_db->CreateColumnFamily(
+				rocksdb::Status cs = this->_w_create_cf(
 					rocksdb::ColumnFamilyOptions(this->_options), kReplMetaCfName, &fresh);
 				if (!cs.ok()) {
 					log_err("swap_in_snapshot: could not recreate the replication metadata family: %s", cs.ToString().c_str());
@@ -5437,10 +5539,29 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 					restore.Put(kUserWriteStateKey, "written");
 				}
 			}
-			rocksdb::Status st = this->_db->Write(wo, &restore);
+			// the checkpoint carries the SOURCE's copy state record and any trace of a window it was prepared for: they are
+			// not this copy's. The new copy is a replica of the id it has now (a non-seed swap mints its own id right after,
+			// and that batch rewrites the record again); the detail keys of a window go. All in this synced batch.
+			restore.Delete(kLeftPendingKey);
+			restore.Delete(kLeftRejoinKey);
+			copy_state::record swap_rec;
+			bool have_swap_rec = false;
+			{
+				string ckpt_id;
+				const string new_id = seed ? seed_succ
+					: (this->_db->Get(this->_read_options, kCopyIdKey, &ckpt_id).ok() ? ckpt_id : string(""));
+				if (!new_id.empty()) {
+					this->_cs_add(restore, new_id, copy_state::kKindReplica, "", inherited_epoch, swap_rec);
+					have_swap_rec = true;
+				}
+			}
+			rocksdb::Status st = this->_w_write(wo, &restore);
 			if (!st.ok()) {
 				log_err("swap_in_snapshot: failed to complete the restore batch: %s", st.ToString().c_str());
 				break;
+			}
+			if (have_swap_rec) {
+				this->_cs_adopt(swap_rec);
 			}
 			pthread_rwlock_wrlock(&this->_mutex_generations);
 			this->_source_epoch = inherited_epoch;
@@ -5675,7 +5796,7 @@ int storage_rocksdb::check_partition_binding(const string& want, bool as_master,
 			rocksdb::WriteBatch vb;
 			vb.Delete(kRestoredUnverifiedKey);
 			vb.Put(kPartitionBindingKey, want);
-			rocksdb::Status ds = this->_db->Write(wo, &vb);
+			rocksdb::Status ds = this->_w_write(wo, &vb);
 			if (!ds.ok()) {
 				why = "the restored-copy flag could not be cleared: " + ds.ToString();
 				r = -1;
@@ -5992,12 +6113,17 @@ int storage_rocksdb::_emergency_reopen_empty(const char* who) {
 	this->_count_exact = false;
 	this->_clear_header_cache();
 	this->_corrupted = false;
+	// G1 (stage 0, V6): a DIFFERENT copy is live now (an empty one). It gets its identity here, in the same batch as its
+	// copy state record, instead of keeping the id of the copy that is gone until the next open mints one
+	if (this->new_copy_identity("emergency empty reopen") < 0) {
+		log_err("%s: the empty copy could not be given an identity", who);
+	}
 	log_err("%s: reopen failed but recovered on an EMPTY DB (local backups pruned to free space); reconstruction must reseed", who);
 	return 0;
 }
 
 int storage_rocksdb::hard_reset() {
-	if (this->_refuse_if_switch_unresolved("hard_reset")) {
+	if (this->_refuse_if_switch_unresolved("hard_reset") || this->_refuse_if_frozen("hard_reset")) {
 		return -1;
 	}
 	// In-process Case-A: discard the (corrupt) local DB entirely and reopen
@@ -6049,7 +6175,7 @@ int storage_rocksdb::hard_reset() {
 
 int storage_rocksdb::quarantine_reset(string& moved_to) {
 	moved_to.clear();
-	if (this->_refuse_if_switch_unresolved("quarantine_reset")) {
+	if (this->_refuse_if_switch_unresolved("quarantine_reset") || this->_refuse_if_frozen("quarantine_reset")) {
 		return -1;
 	}
 	// design §6: ONE generation. Another quarantine already here: stop and
@@ -6462,6 +6588,13 @@ int storage_rocksdb::_finish_interrupted_discard() {
 
 bool storage_rocksdb::promotion_forbidden(string& why) {
 	string sw;
+	// INV-LG: a copy that carries the evidence of an old master takes no Master role (the last line: the operator's
+	// classification, the map and the successor are all above this and none of them is trusted for it)
+	const string lg = this->left_guard_check(left_guard::pt_role_master);
+	if (!lg.empty()) {
+		why = "old master guard: " + lg;
+		return true;
+	}
 	if (this->is_copy_discarded()) {
 		why = "the copy was discarded and no verified copy has replaced it yet (copy.discarded)";
 	} else if (this->switch_unresolved_snapshot(sw)) {
@@ -6736,7 +6869,7 @@ int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage
 	// and compact them alongside, so the force threshold is 1.0 (off) for the
 	// same call; an automatic compaction that starts meanwhile relocates all
 	// its blobs, which costs work, not data. Both go back afterwards.
-	rocksdb::Status st = this->_db->SetOptions(this->_cf_default,
+	rocksdb::Status st = this->_w_set_options(this->_cf_default,
 		{{"blob_garbage_collection_force_threshold", "1.0"},
 		 {"blob_garbage_collection_age_cutoff", "1.0"}});
 	bool restored = true;
@@ -6749,12 +6882,12 @@ int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage
 				? rocksdb::Status::IOError("test: compaction failed")
 				: rocksdb::Status::Aborted("test: another compaction in the way");
 		} else {
-			st = this->_db->CompactFiles(co, this->_cf_default, {pick_name}, pick_level);
+			st = this->_w_compact_files(co, this->_cf_default, {pick_name}, pick_level);
 		}
 		char cutoff[32], force[32];
 		snprintf(cutoff, sizeof(cutoff), "%g", this->_options.blob_garbage_collection_age_cutoff);
 		snprintf(force, sizeof(force), "%g", this->_options.blob_garbage_collection_force_threshold);
-		rocksdb::Status rs = this->_db->SetOptions(this->_cf_default,
+		rocksdb::Status rs = this->_w_set_options(this->_cf_default,
 			{{"blob_garbage_collection_age_cutoff", cutoff},
 			 {"blob_garbage_collection_force_threshold", force}});
 		if (!rs.ok()) {
@@ -6899,8 +7032,8 @@ int storage_rocksdb::compact_for_test() {
 	if (this->_db != NULL) {
 		rocksdb::CompactRangeOptions o;
 		o.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
-		r = (this->_db->Flush(rocksdb::FlushOptions()).ok()
-			&& this->_db->CompactRange(o, NULL, NULL).ok()) ? 0 : -1;
+		r = (this->_w_flush(rocksdb::FlushOptions()).ok()
+			&& this->_w_compact_range(o, NULL, NULL).ok()) ? 0 : -1;
 	}
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return r;
@@ -6908,7 +7041,7 @@ int storage_rocksdb::compact_for_test() {
 
 int storage_rocksdb::flush_for_test() {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
-	const int r = (this->_db != NULL && this->_db->Flush(rocksdb::FlushOptions()).ok()) ? 0 : -1;
+	const int r = (this->_db != NULL && this->_w_flush(rocksdb::FlushOptions()).ok()) ? 0 : -1;
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return r;
 }
@@ -7250,7 +7383,7 @@ int storage_rocksdb::apply_batch(const rocksdb::WriteBatch& batch) {
 	test_apply_pause();
 	// WriteBatch is passed as const reference, but Write() needs non-const pointer
 	rocksdb::WriteBatch* batch_ptr = const_cast<rocksdb::WriteBatch*>(&batch);
-	rocksdb::Status status = this->_db->Write(this->_write_options, batch_ptr);
+	rocksdb::Status status = this->_w_write(this->_write_options, batch_ptr);
 	if (!status.ok()) {
 		this->_unlock_batch_slots(slots);
 		pthread_rwlock_unlock(&this->_repl_apply_lock);
@@ -7498,7 +7631,7 @@ storage_rocksdb::apply_outcome storage_rocksdb::apply_forwarded_change(const str
 		this->_stage_repl_meta(batch, e.key, source_epoch, label, is_delete);
 
 		// Data and metadata in ONE write: they can never disagree.
-		rocksdb::Status st = this->_db->Write(this->_write_options, &batch);
+		rocksdb::Status st = this->_w_write(this->_write_options, &batch);
 		if (!this->_note_write_status(st, "apply_forwarded_change")) {
 			log_err("forwarded apply failed (key=%s, label=%llu): %s",
 				e.key.c_str(), (unsigned long long)label, st.ToString().c_str());
@@ -7673,7 +7806,7 @@ uint64_t storage_rocksdb::_collect_tombstones_locked(uint64_t budget) {
 	delete it;
 
 	if (dropped > 0) {
-		rocksdb::Status st = this->_db->Write(this->_write_options, &batch);
+		rocksdb::Status st = this->_w_write(this->_write_options, &batch);
 		if (!st.ok()) {
 			log_warning("tombstone collection failed to commit: %s", st.ToString().c_str());
 			return 0;
@@ -8098,7 +8231,7 @@ int storage_rocksdb::apply_wal_batches(const string& source_epoch, const string&
 			out.Put(this->_cf_default, kReplLastLsnKey, boost::lexical_cast<string>(cursor));
 		}
 
-		rocksdb::Status st = this->_db->Write(this->_write_options, &out);
+		rocksdb::Status st = this->_w_write(this->_write_options, &out);
 		if (!this->_note_write_status(st, "apply_wal_batch")) {
 			log_err("WAL batch(es) at %llu.. failed to commit: %s", (unsigned long long)batches[0].first, st.ToString().c_str());
 			refusal = apply_error;
@@ -8186,7 +8319,7 @@ int storage_rocksdb::_apply_batch_with_lsn_locked(const rocksdb::WriteBatch& bat
 	}
 	test_apply_pause();
 
-	rocksdb::Status status = this->_db->Write(this->_write_options, &merged);
+	rocksdb::Status status = this->_w_write(this->_write_options, &merged);
 	if (!this->_note_write_status(status, "apply_batch_with_lsn")) {
 		log_err("apply_batch_with_lsn Write() failed (lsn=%llu): %s",
 			(unsigned long long)master_lsn, status.ToString().c_str());
@@ -8255,7 +8388,7 @@ int storage_rocksdb::set_repl_last_lsn(uint64_t lsn) {
 	rocksdb::WriteOptions wo;
 	wo.sync = this->_sync_writes;
 	wo.disableWAL = false;
-	rocksdb::Status status = this->_db->Put(wo, kReplLastLsnKey, lsn_value);
+	rocksdb::Status status = this->_w_put(wo, kReplLastLsnKey, lsn_value);
 	if (!status.ok()) {
 		log_err("set_repl_last_lsn Put() failed (lsn=%llu): %s",
 			(unsigned long long)lsn, status.ToString().c_str());

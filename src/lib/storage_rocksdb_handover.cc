@@ -746,7 +746,7 @@ int storage_rocksdb::history_discard_g(const string& hid, uint64_t gen, const st
 		b.Put(kReplHandoverDoneKey, "v1 " + gone + " " + boost::lexical_cast<string>(gen) + " discarded -");
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
-		const rocksdb::Status st = this->_db->Write(wo, &b);
+		const rocksdb::Status st = this->_w_write(wo, &b);
 		if (!st.ok()) {
 			log_err("handover window: discard of %s failed: %s", gone.c_str(), st.ToString().c_str());
 			result = "failed:write";

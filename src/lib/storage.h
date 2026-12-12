@@ -379,6 +379,14 @@ public:
 	// serve as a master — being rebuilt, left part-way, quarantined, copy
 	// identity records disagree. Non-RocksDB backends never refuse.
 	virtual bool promotion_forbidden(std::string& why) { (void)why; return false; }
+	// INV-LG (docs/design-old-master-continuation.md 4.2): the refusal of `point` (a left_guard::point:
+	// a Master role, a promotion, a self-master map, a client write, a flared write, a local read) by a copy
+	// that carries the evidence of an old master, "" = allowed. Backends without copy evidence never refuse.
+	virtual string left_guard_check(int point) { (void)point; return ""; }
+	// Writer side of the copy state record (4.2.1a): the role is recorded durably BEFORE it takes effect.
+	// 0 = recorded (or nothing to record), -1 = could not be written, 1 = refused by the guard.
+	virtual int note_role_serving() { return 0; }
+	virtual int note_role_replica() { return 0; }
 	// Partition binding (restore provenance): which partition, under which
 	// routing layout, this copy's data belongs to. `want` is the binding the
 	// accepted node map gives it. Returns 0 (allowed / recorded), 1 (refused:

@@ -216,6 +216,10 @@ protected:
 	// that master (fail closed) until the map takes the role away
 	volatile bool					_promotion_refused = false;
 	string								_promotion_refused_why;
+	// INV-LG (docs/design-old-master-continuation.md 4.2, point 3): the last map that tried to make this node a master
+	// of its partition while the old master guard refuses it ("" = none since it was taken), and how many did
+	string								_map_refusal;
+	uint64_t							_map_refusals = 0;
 	string								_server_name;
 	int										_server_port;
 
@@ -454,6 +458,15 @@ public:
 	// installed, or no sealed record for a map that makes this node the master)
 	string handover_map_gate(uint64_t gen, const string& hid, const vector<node>& v);
 	bool is_promotion_refused() { return this->_promotion_refused; }
+	// the refusal the last applied map met at the old master guard, cleared by the call; "" = none
+	string take_map_refusal() {
+		string r;
+		pthread_rwlock_wrlock(&this->_mutex_node_map);
+		r.swap(this->_map_refusal);
+		pthread_rwlock_unlock(&this->_mutex_node_map);
+		return r;
+	}
+	uint64_t get_map_refusals() const { return this->_map_refusals; }
 	string get_promotion_refused_why() { return this->_promotion_refused ? this->_promotion_refused_why : string(""); }
 	// ---- R3: source eligibility of this node's copy ----------------------
 	source_binding get_read_source();

@@ -33,6 +33,7 @@
 #include "binary_response_header.h"
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
+#include "left_guard.h"
 #endif
 #include <malloc.h>
 #include <sstream>
@@ -474,6 +475,24 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			_send_stat("rocksdb_incarnation"                , rdb->get_incarnation());
 			_send_stat("rocksdb_generations_broken"         , rdb->generations_broken() ? 1 : 0);
 			{
+				// the old master guard (docs/design-old-master-continuation.md 4.2): the state, always; the rest only
+				// while there is something to say (a frozen copy, a window in flight, a refusal)
+				{
+					const storage_rocksdb::left_guard_status lg = rdb->get_left_guard_status();
+					_send_stat("left_guard"                     , lg.state == "ok" || lg.why.empty() ? lg.state : lg.state + ":" + lg.why);
+					if (lg.state != "ok" || lg.fence_started || lg.marker_present || lg.gate_refused != 0 || lg.record_missing_tolerated) {
+						_send_stat("left_guard_fence_started"       , lg.fence_started ? 1 : 0);
+						_send_stat("left_guard_marker"              , lg.marker_present ? lg.marker_state + " " + lg.marker_hid : string("-"));
+						_send_stat("left_guard_marker_last_lsn"     , lg.marker_last_lsn);
+						_send_stat("left_guard_copy_state"          , lg.record_present ? lg.record_kind : string("-"));
+						_send_stat("left_guard_copy_state_missing_tolerated", lg.record_missing_tolerated ? 1 : 0);
+						_send_stat("left_guard_write_gate_closed"   , lg.gate_closed ? 1 : 0);
+						_send_stat("left_guard_write_gate_refused"  , lg.gate_refused);
+						_send_stat("left_guard_refused_role_master" , lg.refused[left_guard::pt_role_master]);
+						_send_stat("left_guard_refused_map"         , lg.refused[left_guard::pt_map_self_master]);
+						_send_stat("left_guard_refused_local_read"  , lg.refused[left_guard::pt_local_read]);
+					}
+				}
 				// WAL retention across an ordered handover (wal_pin.h)
 				const storage_rocksdb::wal_pin_status w = rdb->get_wal_pin_status();
 				_send_stat("wal_pin_state"                  , w.state);

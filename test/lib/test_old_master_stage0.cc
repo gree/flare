@@ -677,6 +677,7 @@ namespace test_old_master_stage0
 		want_mint["_swap_in_verified"] = 1;			// snapshot swap (a seed writes the id in its restore batch instead)
 		want_mint["hard_reset"] = 1;
 		want_mint["quarantine_reset"] = 1;
+		want_mint["_emergency_reopen_empty"] = 1;	// G1, closed in stage 1: the emptied copy gets its identity (and copy state record) there
 		map<string, int> want_bump;
 		want_bump["truncate"] = 1;
 		if (mint != want_mint || bump != want_bump) {
@@ -689,7 +690,7 @@ namespace test_old_master_stage0
 		// who deletes the live DB directory or puts another one in its place
 		map<string, int> wipe = count_in_functions(src, "remove_tree(this->_data_path)");
 		map<string, int> want_wipe;
-		want_wipe["_emergency_reopen_empty"] = 1;	// KNOWN GAP G1 below
+		want_wipe["_emergency_reopen_empty"] = 1;	// G1 (closed in stage 1: see the end of this test)
 		want_wipe["hard_reset"] = 1;
 		want_wipe["_swap_in_verified"] = 1;
 		want_wipe["_discard_incomplete_restore"] = 1;	// at open: the identity is minted by the same open
@@ -700,12 +701,10 @@ namespace test_old_master_stage0
 				show(wipe).c_str());
 		}
 
-		// KNOWN GAP G1 (stage 0, V6): _emergency_reopen_empty empties the copy and reopens it WITHOUT minting a new
-		// identity. hard_reset and quarantine_reset mint right after it; _swap_in_verified's emergency branch
-		// `break`s without one, so the in-memory copy_id keeps naming the emptied copy until the next open
-		// finds neither key nor COPY_ID file and mints. When stage 1 closes the gap (mint inside
-		// _emergency_reopen_empty), this check fails: move the function to the minting list above.
+		// G1 (stage 0, V6), CLOSED in stage 1: _emergency_reopen_empty empties the copy and reopens it, and now mints a
+		// new identity itself (together with the copy state record, in one batch) instead of leaving the in-memory
+		// copy_id naming the emptied copy until the next open. The test is turned around: it fails if the mint goes.
 		const map<string, int> in_emergency = count_in_functions(src, "new_copy_identity(");
-		cut_assert_true(in_emergency.find("_emergency_reopen_empty") == in_emergency.end());
+		cut_assert_true(in_emergency.find("_emergency_reopen_empty") != in_emergency.end());
 	}
 }

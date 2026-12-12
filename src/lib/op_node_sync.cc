@@ -165,6 +165,14 @@ int op_node_sync::_run_server() {
 		this->_send_result(result_server_error, "node sync error");
 		return -1;
 	}
+	{
+		// INV-LG point 3: the map was taken, and what it wanted of THIS node was refused by the old master guard
+		const string refusal = this->_cluster->take_map_refusal();
+		if (!refusal.empty()) {
+			this->_send_result(result_server_error, refusal.c_str());
+			return -1;
+		}
+	}
 
 	return this->_send_result(result_ok);
 }

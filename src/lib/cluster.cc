@@ -27,6 +27,7 @@
  *	$Id$
  */
 #include "cluster.h"
+#include "left_guard.h"
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
 #endif
@@ -1632,6 +1633,32 @@ int cluster::_reconstruct_node(vector<node> v, uint64_t node_map_version) {
 		string node_key = this->to_node_key(it->node_server_name, it->node_server_port);
 		log_debug("node_key: %s%s", node_key.c_str(), node_key == this->_node_key ? " (myself)" : "");
 
+		if (this->_type == type_node && node_key == this->_node_key && this->_storage != NULL && it->node_role == role_master) {
+			// INV-LG, point 3 / R-NR2 (b): a map that makes THIS node the master of its partition is not applied to
+			// this node while the copy carries the evidence of an old master, whatever tag, generation or version the
+			// map has and whether or not a role changes with it (stage 0, V10: the state-only V1' map and a map without a
+			// tag pass no other check). The map is taken for everyone else; this node's own entry stays what it was.
+			node_map::iterator prev = this->_node_map.find(node_key);
+			const bool local_master = prev != this->_node_map.end() && prev->second.node_role == role_master;
+			if (it->node_state == state_active || !local_master) {
+				const string refusal = this->_storage->left_guard_check(left_guard::pt_map_self_master);
+				if (!refusal.empty()) {
+					log_err("CRITICAL: node map v%llu makes this node a master of partition %d: refused (%s) — its own entry stays as it was", (unsigned long long)node_map_version, it->node_partition, refusal.c_str());
+					if (prev != this->_node_map.end()) {
+						it->node_role = prev->second.node_role;
+						it->node_partition = prev->second.node_partition;
+						it->node_state = prev->second.node_state;
+					} else {
+						it->node_role = role_proxy;
+						it->node_partition = -1;
+						it->node_state = state_active;
+					}
+					this->_map_refusal = refusal;
+					this->_map_refusals++;
+				}
+			}
+		}
+
 		if (this->_type == type_node) {
 			if (this->_node_map.count(node_key) == 0) {
 				// in this case, logically we do not have to handle anything
@@ -3135,6 +3162,20 @@ int cluster::_shift_node_role(string node_key, role old_role, int old_partition,
 			this->_storage->regenerate_master_id();
 			this->_storage->set_repl_last_lsn(seq);
 		}
+		// the copy state record (design 4.2.1a): `serving`, durable, BEFORE this role is served from. The epoch is the new
+		// one. A record that cannot be written means no role: the node refuses like any other promotion it must not serve.
+		const int noted = this->_storage->note_role_serving();
+		if (noted != 0) {
+			this->_promotion_refused_why = noted > 0 ? string("the old master guard refuses this copy a Master role")
+				: string("the copy state record (serving) could not be written");
+			this->_promotion_refused = true;
+			log_err("CRITICAL: PROMOTION REFUSED by this node: %s — it serves no reads or writes as master until the map takes the role away", this->_promotion_refused_why.c_str());
+			return 0;
+		}
+	}
+	if (new_role == role_slave && this->_storage != NULL) {
+		// a copy that has no copy state record yet (the writer stage) gets its `replica` one with its role
+		this->_storage->note_role_replica();
 	}
 
 	// Active means the operator has declared this node's local data

@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <map>
 #include <vector>
+#include <unordered_map>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <rocksdb/table.h>
@@ -52,6 +53,9 @@
 #include "util.h"
 #include "wal_pin.h"
 #include "left_limits.h"
+#include "copy_state.h"
+#include "left_fence_marker.h"
+#include "left_guard.h"
 #include "copy_discard_grant.h"
 
 using namespace std;
@@ -146,6 +150,13 @@ public:
 	// content in place (truncate) bumps the generation. Mirrored in the copy's
 	// directory as COPY_ID (read by the switch recovery before the DB opens).
 	static const char* const kCopyIdKey;
+	// The copy state record (docs/design-old-master-continuation.md 4.2.1a, copy_state.h): what this copy
+	// is, written in the SAME synced batch as every role / identity / fence transition
+	static const char* const kCopyStateKey;
+	// P0's detail: "v1 <hid> <copy_id> <E> <master_id> <incarnation> <gen> <partition>", the second medium of the
+	// old master evidence (next to the LEFT_FENCE marker file); reserved for stage 2: the rejoin record
+	static const char* const kLeftPendingKey;
+	static const char* const kLeftRejoinKey;
 	// design §6: in data_dir, written BEFORE a corrupt copy is moved aside
 	static const char* const kQuarantineMarkerFile;
 	// data_dir/copy.discarded ("old=<copy id>"): written durably BEFORE the live
@@ -175,6 +186,122 @@ protected:
 	static const type _type = storage::type_rocksdb;
 
 	rocksdb::DB* _db;
+
+	// ---- the write gate (docs/design-old-master-continuation.md 4.1 F1, 4.2 point 4) -----------------------------
+	// EVERY write, flush, compaction, option change and column family change flared makes to the DB goes
+	// through the _w_* wrappers below, which pass the one flag here: closed, nothing gets in, and closing it
+	// waits until everything already inside has come out (drain), so no write is half way when F3 reads L.
+	// Not a lock: about 45 write sites, most of them without the whole-DB lock (stage 0, V1). Closed from the
+	// constructor until open() has decided what the disk says (undecided refuses everything); the
+	// RocksDB-internal background work is not flared's and is not stopped (R-FROZEN keeps the LOGICAL
+	// state, section 4.2.0). A thread that holds a gate_allow may pass a closed gate (the install's batch,
+	// the cancel's batch, the consumption of an approval: stage 2); nothing else does.
+	pthread_mutex_t _wg_mutex;
+	pthread_cond_t _wg_cond;
+	volatile bool _wg_closed = true;
+	volatile int64_t _wg_inflight = 0;
+	uint64_t _wg_refused = 0;		// writes / maintenance refused by the gate (stats)
+	bool _wg_enter();
+	void _wg_leave();
+	void _wg_close_and_drain();
+	void _wg_open();
+	class gate_scope {
+	public:
+		explicit gate_scope(storage_rocksdb* s): _s(s), _ok(s->_wg_enter()) {}
+		~gate_scope() { if (this->_ok) this->_s->_wg_leave(); }
+		bool ok() const { return this->_ok; }
+	private:
+		storage_rocksdb* _s;
+		bool _ok;
+		gate_scope(const gate_scope&);
+		gate_scope& operator=(const gate_scope&);
+	};
+	template<typename... A> rocksdb::Status _w_put(A&&... a) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->Put(std::forward<A>(a)...);
+	}
+	template<typename... A> rocksdb::Status _w_delete(A&&... a) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->Delete(std::forward<A>(a)...);
+	}
+	template<typename... A> rocksdb::Status _w_write(A&&... a) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->Write(std::forward<A>(a)...);
+	}
+	template<typename... A> rocksdb::Status _w_flush(A&&... a) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->Flush(std::forward<A>(a)...);
+	}
+	template<typename... A> rocksdb::Status _w_flush_wal(A&&... a) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->FlushWAL(std::forward<A>(a)...);
+	}
+	// not templates: a brace-enclosed list or a NULL does not deduce through a forwarding template
+	rocksdb::Status _w_compact_range(const rocksdb::CompactRangeOptions& o, const rocksdb::Slice* begin, const rocksdb::Slice* end) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->CompactRange(o, begin, end);
+	}
+	rocksdb::Status _w_compact_files(const rocksdb::CompactionOptions& o, rocksdb::ColumnFamilyHandle* cf,
+			const std::vector<std::string>& files, int level) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->CompactFiles(o, cf, files, level);
+	}
+	rocksdb::Status _w_set_options(rocksdb::ColumnFamilyHandle* cf, const std::unordered_map<std::string, std::string>& opts) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->SetOptions(cf, opts);
+	}
+	template<typename... A> rocksdb::Status _w_create_cf(A&&... a) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->CreateColumnFamily(std::forward<A>(a)...);
+	}
+	template<typename... A> rocksdb::Status _w_drop_cf(A&&... a) {
+		gate_scope g(this);
+		if (!g.ok()) return rocksdb::Status::Aborted("left_guard_refused");
+		return this->_db->DropColumnFamily(std::forward<A>(a)...);
+	}
+
+	// ---- INV-LG, the guard state (design 4.2): decided ONCE at open from what the disk holds ----------------------
+	// _lg_mutex serializes P0 / the fence / the cancel and guards the strings and the marker copy; the two
+	// scalars the checks read on the hot path are read with atomic loads.
+	pthread_mutex_t _lg_mutex;
+	pthread_mutex_t _cs_mutex;			// a leaf: the in-memory copy state record
+	volatile int _lg_state = left_guard::st_undecided;	// left_guard::state
+	volatile bool _lg_fence_started = false;	// F1 ran in THIS process (memory only; R-NR2)
+	string _lg_why;
+	string _lg_fence_hid;
+	bool _lg_marker_present = false;
+	left_fence::marker _lg_marker;
+	bool _lg_record_missing_tolerated = false;
+	uint64_t _lg_refused[8] = {0, 0, 0, 0, 0, 0, 0, 0};			// per left_guard::point
+	// the copy state record of the open copy (valid when _cs_present)
+	bool _cs_present = false;
+	copy_state::record _cs;
+	// the one refusal used before anything destructive starts (swap, reset, switch, truncate): true = refuse
+	bool _refuse_if_frozen(const char* who);
+	// the copy state record: build it for the copy as it will be after the batch it joins and add it (n_ops counts
+	// the record itself). `epoch` and `copy_id` are explicit because the identity may change in this very batch and
+	// the caller may hold _mutex_generations. _cs_adopt() makes it the in-memory copy after the batch is durable.
+	void _cs_add(rocksdb::WriteBatch& b, const string& copy_id, const string& kind, const string& hid, const string& epoch,
+		copy_state::record& out);
+	void _cs_adopt(const copy_state::record& r);
+	int _cs_transition(const string& kind, const string& hid, rocksdb::WriteBatch* extra, bool only_if_absent);
+	// the copy id and the copy state record, in ONE synced batch (4.2.1a: every path that changes the copy id
+	// rewrites the record for it). The caller holds _mutex_generations for writing. `keep_kind`: the same copy
+	// moves to its next generation (truncate), it does not become another one; otherwise the copy is a replica.
+	int _persist_copy_id(const string& id, bool keep_kind);
+	void _lg_set_state_locked(left_guard::state st, const string& why);
+	void _lg_apply_gate_locked();
+	// read the evidence from the disk and decide (open, O2..O4); data_dir and the DB are open
+	left_guard::decision _lg_classify_disk(bool& has_record);
 	// REPLICATION METADATA column family (design §3.7): one row per key that
 	// a delivery has been applied to, holding the source epoch, the order
 	// label and whether that label was a delete (a tombstone). Kept out of
@@ -1408,6 +1535,80 @@ public:
 	int recover_bulk_pending();
 	bool has_bulk_pending();
 	bool promotion_forbidden(std::string& why);
+
+	// ---- INV-LG and the old master's window (docs/design-old-master-continuation.md 4.1, 4.2) ------------------------
+	// A thread that holds a gate_allow may pass a closed write gate: only the operations the design lets through a
+	// frozen copy (the left_pending cancel's own batch; stage 2: the install's batch, the consumption of an approval).
+	class gate_allow {
+	public:
+		gate_allow();
+		~gate_allow();
+	private:
+		gate_allow(const gate_allow&);
+		gate_allow& operator=(const gate_allow&);
+	};
+	virtual string left_guard_check(int point);
+	virtual int note_role_serving();
+	virtual int note_role_replica();
+	left_guard::state get_left_guard_state() const { return static_cast<left_guard::state>(this->_lg_state); }
+	bool left_fence_started() const { return this->_lg_fence_started; }
+	struct left_guard_status {
+		string state;			// left_guard::state_name
+		string why;
+		bool fence_started = false;
+		string fence_hid;
+		bool marker_present = false;
+		string marker_state;
+		string marker_hid;
+		uint64_t marker_last_lsn = 0;
+		bool record_present = false;
+		string record_kind;
+		string record_hid;
+		uint64_t record_gen = 0;
+		bool record_missing_tolerated = false;
+		bool gate_closed = false;
+		uint64_t gate_refused = 0;
+		uint64_t refused[8] = {0, 0, 0, 0, 0, 0, 0, 0};	// per left_guard::point
+	};
+	left_guard_status get_left_guard_status();
+	// the copy state record as stored ("" = none)
+	string get_copy_state_text();
+	bool get_copy_state(copy_state::record& out);
+	// What the operator binds for a window it marks (H0) and what the old master holds (design 3.1.1): the same
+	// items P0, the fence and the cancel carry. Everything is checked against the copy's own state under the lock.
+	struct left_window_args {
+		string hid;
+		uint64_t gen = 0;				// the leader generation (fence_install)
+		uint64_t partition = 0;
+		uint64_t leader_epoch = 0;
+		uint64_t map_version = 0;		// H0's
+		string from_epoch;				// E
+		string left_copy_id;
+		string left_master_id;
+		string left_incarnation;
+		string succ_master_id;
+		string succ_incarnation;
+		string succ_copy_id;
+	};
+	// P0 (V0, before the window; L is not decided yet): serving -> left_pending in ONE synced batch (the copy state record and
+	// __flare_repl_left_pending), then the marker `pending`. Idempotent for the same window.
+	int left_pending(const left_window_args& a, string& result);
+	// F1 .. F5 split in two so the caller can do F2 (wait for the forwards in flight) between them: begin closes the
+	// write gate and waits for the writes already inside; finish reads L twice, makes the marker `fenced` durable and
+	// returns L. The answer to the operator is sent only after finish returned 0. An early crash leaves a marker that
+	// says what it was (pending: the next open is broken; fenced: the copy stays fenced).
+	int left_fence_begin(const left_window_args& a, string& result);
+	int left_fence_finish(const string& hid, uint64_t gen, uint64_t& last_lsn, string& result);
+	// before the fence only: the record back to serving and the marker gone. Not a Master authority operation.
+	int left_pending_cancel(const string& hid, uint64_t gen, string& result);
+	// TEST SEAM (unit tests only): a named point of P0 / the fence / the cancel at which the process "dies": the function
+	// returns `crashed:<point>` leaving the durable state exactly as it is there. Points: p0_after_batch, p0_after_marker,
+	// f1_after_gate, f3_after_read, f4_before_marker, f4_after_marker, cancel_after_batch.
+	static const char* _test_left_crash_point;
+	// TEST SEAM: what RocksDB would do by itself while the copy is frozen (an automatic compaction / flush), bypassing the gate
+	int force_background_work_for_test();
+	// the writes the gate itself refused, for the tests
+	uint64_t gate_refused_count() const { return this->_wg_refused; }
 	int check_partition_binding(const std::string& want, bool as_master, std::string& why);
 	// "" = no binding recorded (or unreadable: see the -1 of the check)
 	string get_partition_binding();

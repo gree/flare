@@ -62,6 +62,17 @@ int op_history::_parse_text_server_parameters() {
 	if (op == "fence_report" && n == 6) return 0;
 	// 12 items, or 15 for a continuation-marked window: + <left_copy_id> <d01_map_version> <d01>
 	if (op == "seal" && (n == 12 || n == 15)) return 0;
+	// the old master's side of a continuation-marked window (docs/design-old-master-continuation.md 4.1):
+	//   left_pending <hid> <g> <part> <leader_epoch> <map_version> <E> <left_copy_id> <left_master_id> <left_incarnation>
+	//     <succ_master_id> <succ_incarnation> <succ_copy_id>
+	//   left_pending_cancel <hid> <g>
+	//   fence_report ... marked <leader_epoch> <map_version> <E> <left_copy_id> <left_master_id> <left_incarnation>
+	//     <succ_master_id> <succ_incarnation> <succ_copy_id>     (the same fence_report with the window's binding)
+	// and the commands that were designed and withdrawn (an unfence after a fence), answered as unsupported
+	if (op == "left_pending" && n == 13) return 0;
+	if (op == "left_pending_cancel" && n == 3) return 0;
+	if (op == "fence_report" && n == 16 && this->_args[6] == "marked") return 0;
+	if ((op == "left_fence_release" || op == "left_fence_release_begin" || op == "left_fence_release_commit") && n >= 1) return 0;
 	if (op == "arm" && n == 4) return 0;
 	if (op == "discard" && n == 3) return 0;
 	return -1;
@@ -76,7 +87,15 @@ int op_history::_run_server() {
 	const vector<string>& a = this->_args;
 	string result;
 	ostringstream extra;
+	if (a[0] == "left_fence_release" || a[0] == "left_fence_release_begin" || a[0] == "left_fence_release_commit") {
+		// R-NR: after a fence nothing gives the Master authority back by a message (no clock, no nonce, no generation):
+		// these commands do not exist, whoever sends them and whenever they arrive
+		string line = "STAT history_result refused:release_unsupported\r\n";
+		this->_connection->write(line.c_str(), line.size());
+		return this->_send_result(result_end);
+	}
 	const bool g_form = a[0] == "fence_install" || a[0] == "open" || a[0] == "fence_report" || a[0] == "seal"
+		|| a[0] == "left_pending" || a[0] == "left_pending_cancel"
 		|| (a[0] == "arm" && a.size() == 4) || (a[0] == "discard" && a.size() == 3);
 	if (g_form) {
 		return this->_run_server_window(rdb);
@@ -255,6 +274,25 @@ int op_history::_run_server_window(storage_rocksdb* rdb) {
 		if (rdb->history_seal(s, out, result, follower_ok, NULL) == 0) {
 			put_record(extra, out);
 		}
+	} else if (a[0] == "left_pending") {
+		storage_rocksdb::left_window_args w;
+		w.hid = a[1];
+		if (!u64(a[2], w.gen) || !u64(a[3], w.partition) || !u64(a[4], w.leader_epoch) || !u64(a[5], w.map_version)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		w.from_epoch = a[6];
+		w.left_copy_id = a[7];
+		w.left_master_id = a[8];
+		w.left_incarnation = a[9];
+		w.succ_master_id = a[10];
+		w.succ_incarnation = a[11];
+		w.succ_copy_id = a[12];
+		rdb->left_pending(w, result);
+	} else if (a[0] == "left_pending_cancel") {
+		if (!u64(a[2], g)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		rdb->left_pending_cancel(a[1], g, result);
 	} else if (a[0] == "arm") {
 		// arm <hid> <V> <g>
 		uint64_t v = 0;
@@ -318,6 +356,30 @@ int op_history::_fence_report(storage_rocksdb* rdb) {
 			result = "not_fenced:still_master";
 			break;
 		}
+		// a continuation-marked window (design 4.1): F1, the write gate closed and drained, BEFORE anything of L is read
+		const bool marked = a.size() == 16;
+		storage_rocksdb::left_window_args win;
+		if (marked) {
+			win.hid = a[1];
+			win.gen = g;
+			win.partition = partition;
+			if (!u64(a[7], win.leader_epoch) || !u64(a[8], win.map_version)) {
+				result = "refused:bad_args";
+				break;
+			}
+			win.from_epoch = a[9];
+			win.left_copy_id = a[10];
+			win.left_master_id = a[11];
+			win.left_incarnation = a[12];
+			win.succ_master_id = a[13];
+			win.succ_incarnation = a[14];
+			win.succ_copy_id = a[15];
+			string fr;
+			if (rdb->left_fence_begin(win, fr) != 0) {
+				result = fr;
+				break;
+			}
+		}
 		// the forwards (to the replicas, cross-cluster) this master queued are
 		// part of what L covers: wait until none is in flight
 		uint64_t forwarded = 0, crepl_in_flight = 0;
@@ -346,6 +408,17 @@ int op_history::_fence_report(storage_rocksdb* rdb) {
 		}
 		uint64_t failed = 0;
 		stats_object->get_proxy_write_failed(failed);
+		if (marked && drained) {
+			// F3, F4: L read twice, the marker durable; only then is anything answered (F5)
+			uint64_t last_lsn = 0;
+			string fr;
+			if (rdb->left_fence_finish(a[1], g, last_lsn, fr) != 0) {
+				result = fr;
+				break;
+			}
+			snap.latest_seq = last_lsn;
+			extra << "STAT fence_marker_durable 1\r\n";
+		}
 		extra << "STAT fence_latest_seq " << snap.latest_seq << "\r\n"
 			<< "STAT fence_epoch " << (snap.epoch.empty() ? string("-") : snap.epoch) << "\r\n"
 			<< "STAT fence_master_id_now " << (snap.master_id_now.empty() ? string("-") : snap.master_id_now) << "\r\n"

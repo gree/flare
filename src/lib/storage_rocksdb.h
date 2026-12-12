@@ -51,6 +51,7 @@
 #include "storage.h"
 #include "util.h"
 #include "wal_pin.h"
+#include "cache_prewarm.h"
 #include "copy_discard_grant.h"
 
 using namespace std;
@@ -295,6 +296,7 @@ protected:
 	// disk is the truth; these describe this DB handle. Guarded by
 	// _mutex_wal_pin.
 	pthread_mutex_t _mutex_wal_pin;
+	cache_prewarm _prewarm;
 	wal_pin::state _wal_pin_state = wal_pin::state_absent;
 	wal_pin::pin _wal_pin;
 	string _wal_pin_reason;
@@ -750,6 +752,17 @@ public:
 	virtual int history_on_map(int partition, const string& master_key, const string& own_key, uint64_t map_version);
 	virtual int history_on_promotion(int partition, const string& own_key, uint64_t map_version);
 	int wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result);
+	// Page-cache prewarm of the data CF (cache_prewarm.h): the SST files level by level (L0 newest
+	// first), then the blob files newest first. budget_mb 0 = the block cache size; the budget is
+	// capped by the node's free memory less a floor. rate_kbps 0 = kPrewarmDefaultRateKbps.
+	// 0 started, -1 one is running / no DB (err says which)
+	static const uint64_t kPrewarmDefaultRateKbps = 51200;			// 50 MB/s
+	static const uint64_t kPrewarmMemFloorBytes = 256ULL << 20;		// free memory kept untouched
+	int prewarm_start(uint64_t budget_mb, uint64_t deadline_ms, uint64_t rate_kbps, string& err);
+	void prewarm_cancel() { this->_prewarm.cancel(); }
+	cache_prewarm::stats_t prewarm_stats() { return this->_prewarm.get_stats(); }
+	void prewarm_wait() { this->_prewarm.wait(); }
+	std::vector<cache_prewarm::file_item> prewarm_files();
 	enum pending_read { pending_absent = 0, pending_present, pending_error };
 	pending_read _read_pending_locked(pending_history& out);
 	// TEST SEAM (unit tests only): the pending record reads as an error

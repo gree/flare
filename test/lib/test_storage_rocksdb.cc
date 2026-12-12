@@ -3201,6 +3201,54 @@ void test_blob_gc_reclaims_overwritten_values() {
 	cut_assert_operator(on.total, <, 2 * live);
 }
 
+// The prewarm's file list and a run over a real DB: the SST files level by level, then the blob
+// files newest first; every listed file exists; a run reads (or finds resident) all of their bytes.
+void test_prewarm_lists_ssts_before_blobs_and_reads_them() {
+	const char* dir = "tmp_rocksdb_prewarm";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	const string big(8192, 'b');		// >= 4096: a blob file
+	for (int round = 0; round < 3; round++) {
+		for (int k = 0; k < 50; k++) {
+			cut_assert_equal_int(0, storage_set_string(s, "s" + std::to_string(round) + "_" + std::to_string(k), "small" + std::to_string(k)));
+			cut_assert_equal_int(0, storage_set_string(s, "b" + std::to_string(round) + "_" + std::to_string(k), big));
+		}
+		cut_assert_equal_int(0, s->flush_for_test());
+	}
+	std::vector<cache_prewarm::file_item> files = s->prewarm_files();
+	cut_assert_operator(files.size(), >=, 6);			// 3 SSTs and 3 blob files
+	bool seen_blob = false;
+	uint64_t total = 0;
+	for (size_t i = 0; i < files.size(); i++) {
+		struct stat st;
+		cut_assert_equal_int(0, stat(files[i].path.c_str(), &st), cut_message("%s", files[i].path.c_str()));
+		cppcut_assert_equal(static_cast<uint64_t>(st.st_size), files[i].size);
+		total += files[i].size;
+		const bool blob = files[i].path.size() > 5 && files[i].path.substr(files[i].path.size() - 5) == ".blob";
+		if (blob) seen_blob = true;
+		cut_assert_false(seen_blob && !blob, cut_message("an SST is listed after a blob file: %s", files[i].path.c_str()));
+	}
+	cut_assert_true(seen_blob);
+
+	string err;
+	cut_assert_equal_int(0, s->prewarm_start(64, 0, 0, err));
+	s->prewarm_wait();
+	cache_prewarm::stats_t st = s->prewarm_stats();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(st.state));
+	cppcut_assert_equal(total, st.bytes_read + st.bytes_skipped_cached);
+	cppcut_assert_equal(static_cast<uint64_t>(files.size()), st.files_done);
+	cppcut_assert_equal(static_cast<uint64_t>(storage_rocksdb::kPrewarmDefaultRateKbps), st.rate_kbps);
+	// the data is intact
+	string out;
+	cut_assert_equal_int(0, storage_get_string(s, "b2_7", out));
+	cppcut_assert_equal(big, out);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // Blob garbage the automatic GC leaves behind (seen live on a copy whose
 // garbage built up before GC was on: 2.37 GB of 2.86 GB garbage, and
 // RocksDB forced one GC in 22 h). RocksDB forces a compaction only when the

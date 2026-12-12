@@ -89,6 +89,9 @@ decision classify(const inputs& in) {
 	// 4. no record
 	if (has_marker) return make(st_broken, "marker_without_copy_state");
 	if (has_pending) return make(st_broken, "left_pending_key_without_copy_state");
+	if (in.identity_unprovable_evidence && !in.restored_copy) {
+		return make(st_unknown, "own_identity_unprovable:" + in.identity_reason);
+	}
 	if (in.db_empty && !in.copy_id_file_present) {
 		return make(st_ok, "new_copy");
 	}

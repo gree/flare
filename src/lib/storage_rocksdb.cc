@@ -2157,6 +2157,9 @@ int storage_rocksdb::open() {
 		const copy_fs::file_status fs = copy_fs::read_small_file_status(this->_data_path + "/" + copy_fs::kCopyIdFile, f, &ferr);
 		const bool file_unreadable = fs == copy_fs::file_error;
 		const bool has_file = fs == copy_fs::file_present && !f.empty();
+		// the key is present(value) / absent (NotFound) / unreadable (any other error, an empty value): an identity that could not be
+		// read is never "no identity" (a new one would be minted over it)
+		const bool key_unreadable = !cs.IsNotFound() && (!cs.ok() || v.empty());
 		const bool has_key = cs.ok() && !v.empty();
 		const string restored_marker = this->_data_path + "/RESTORED";
 		struct stat rst;
@@ -2168,12 +2171,15 @@ int storage_rocksdb::open() {
 				log_err("failed to give the staging copy an identity", 0);
 				return -1;
 			}
-		} else if (file_unreadable) {
-			// the COPY_ID file exists but cannot be read (review P1): never
+		} else if (file_unreadable || key_unreadable) {
+			// the COPY_ID file or the reserved key exists but cannot be read (review P1): never
 			// minted over, never assumed absent — not a healthy copy
 			this->_copy_id = has_key ? v : string("");
 			this->_copy_identity_consistent = false;
-			log_err("CRITICAL: the COPY_ID file could not be read (%s): this copy is not treated as a healthy copy (no approvals, no read binding, not promotable, not a repair source); no new identity is minted", ferr.c_str());
+			if (key_unreadable) {
+				ferr = "the reserved copy id key: " + (cs.ok() ? string("empty value") : cs.ToString()) + (file_unreadable ? "; " + ferr : string(""));
+			}
+			log_err("CRITICAL: the copy identity could not be read (%s): this copy is not treated as a healthy copy (no approvals, no read binding, not promotable, not a repair source); no new identity is minted", ferr.c_str());
 		} else if (restored) {
 			// put in place by a restore (backup bootstrap, restore hook): a
 			// checkpoint carries the reserved key of the copy it was taken

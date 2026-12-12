@@ -281,6 +281,7 @@ protected:
 	bool _lg_marker_present = false;
 	left_fence::marker _lg_marker;
 	bool _lg_record_missing_tolerated = false;
+	string _lg_identity_reason;				// non-empty: this copy's own identity was not proven at open (a source absent / unreadable / the two disagree)
 	bool _lg_foreign_record = false;		// the record found at open named another copy and was ignored
 	uint64_t _lg_refused[8] = {0, 0, 0, 0, 0, 0, 0, 0};			// per left_guard::point
 	// the copy state record of the open copy (valid when _cs_present)
@@ -1568,6 +1569,7 @@ public:
 		uint64_t record_gen = 0;
 		bool record_missing_tolerated = false;
 		bool foreign_record = false;
+		string identity_reason;
 		bool gate_closed = false;
 		uint64_t gate_refused = 0;
 		uint64_t refused[8] = {0, 0, 0, 0, 0, 0, 0, 0};	// per left_guard::point

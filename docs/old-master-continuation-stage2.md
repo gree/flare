@@ -21,7 +21,7 @@ Issue `flare-old-master-discard`（P6）。設計: `docs/design-old-master-conti
 | **fence 点の前の cancel**: fence 点が記録されなかった（write の失敗）窓の P0 は `left_pending_cancel` で戻す。fence が始まっていたと答えられたら `abortedAfterFence`（何も戻さない） | `cancelDue`、`afterCancel`、`Handovers.lean` | 全状態 × 全 phase で fence 点の後に cancel は出ない |
 | **後継の記録 v2 の読み戻しと再検査**（R-D1〜R-D4）: 記録の束縛項目を台帳と項目ごとに比べ、d01 と d2 を生の項目から再計算し、許可表（completed・caught_up・S/L>0・E'≠E・map_version_c の範囲・committed_at の範囲）を見る。`h2_field_mismatch:<項目>` | `parseRecord`、`checkRecord` | 肯定（flared の記録の形）＋ 17 項目を d2 を作り直しても拒否 |
 | pin owner の確認（後継の stats: `wal_pin_left_owner` = copy_id、`wal_pin_left_hid` = hid、loss なし） | `pinOwnerTaken` | 各欠け |
-| **grant（H3）の判定**: 記録の検証済み・lease 世代と map version の不変・後継が E' で同じ master_id / incarnation / copy_id・pin owner・旧 master の copy_id（世代込み）が束縛したもの・旧 master が `fenced` を報告・Master に割り当てられていない・`latest == L`・再合流の上限内。**どれか 1 つでも崩れれば fallback（既存の rebuild / discard-before-copy）**、旧 master がまだ読めないときだけ wait。1 回限りの id と `dg`（golden と同じ構成）、期限は再合流の上限以内 | `grantDecision`、`afterGrant`、`leftRejoinGrantCmd` | 12 の fallback の理由、wait、全状態 |
+| **grant（H3）の判定**: 記録の検証済み・lease 世代と map version の不変・後継が E' で同じ master_id / incarnation / copy_id・pin owner・旧 master の copy_id（世代込み）が束縛したもの・旧 master が `fenced` を報告・Master に割り当てられていない・`latest == L`・再合流の上限内。**どれか 1 つでも崩れれば fallback（既存の rebuild / discard-before-copy）**、旧 master がまだ読めないときだけ wait。1 回限りの id と `dg`（golden と同じ構成）、期限は再合流の上限以内 | `grantDecision`、`afterGrant`、`leftRejoinGrantCmd` | 10 の fallback の理由、wait、全状態 |
 | **operator の再起動**（`resume`）: 各状態で旧 master の読みに応じて proceed / cancel P0（fence 点の前だけ）/ keep fenced / fallback / done。**どの状態の結果も旧 master を戻さない** | `resume`、`keepAfterDone` | 全状態 × 意図 × 読みの組合せ、JSON の往復で同じ判断 |
 
 ## 設計の文面を実装で決めた点

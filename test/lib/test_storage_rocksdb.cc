@@ -4915,6 +4915,38 @@ void test_restored_copy_and_switch_over_an_inconsistent_live() {
 	drop_rocksdb(s, wal_slave_dir);
 }
 
+// P6 continuation evidence (review of 0ebf2f00): the reserved key present and the COPY_ID file absent is not an independent binding to this
+// physical copy (the key travels with the DB contents): it is no evidence for a continuation, with the reason reported, and the copy is
+// not frozen by it, so the verified rebuild / switch_to_staging still replaces it.
+void test_key_present_file_absent_is_no_continuation_evidence_and_the_verified_switch_still_works() {
+	const string d = wal_slave_dir;
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	storage_set_string(s, "k", "v");
+	cut_assert_equal_int(0, s->note_role_serving());
+	string why;
+	cut_assert_true(s->left_guard_continuation_evidence_ok(why));
+	const string id1 = s->get_copy_id();
+	drop_rocksdb_noremove(s);
+	unlink((d + "/flare.rocksdb/COPY_ID").c_str());
+	s = make_rocksdb(wal_slave_dir);
+	cut_assert_false(s->copy_identity_consistent());
+	cut_assert_equal_int(static_cast<int>(left_guard::st_ok), static_cast<int>(s->get_left_guard_state()));
+	cut_assert_false(s->left_guard_continuation_evidence_ok(why));
+	cut_assert_equal_string("own_identity_unprovable:key_present,file_absent", why.c_str());
+	storage_rocksdb* stg = s->open_staging("i1", false);
+	cut_assert_not_null(stg);
+	storage_set_string(stg, "k", "rebuilt");
+	cut_assert_equal_int(0, stg->adopt_history("M", "E", 1));
+	const string nid = stg->get_copy_id();
+	cut_assert_equal_int(0, stg->seal());
+	delete stg;
+	cut_assert_equal_int(0, s->switch_to_staging("i1", nid));
+	cut_assert_true(s->copy_identity_consistent());
+	cut_assert_equal_string(id1.c_str(), read_file_s(d + "/retained-i1/COPY_ID").c_str());
+	cut_assert_equal_string("rebuilt", get_value(s, "k").c_str());
+	drop_rocksdb(s, wal_slave_dir);
+}
+
 // Design §10 (decision 2026-10-07, item 3): a blocked rebuild is parked until
 // the operator resumes it; in_flight marks a running copy/switch; the bytes
 // the kept copies take are reported.

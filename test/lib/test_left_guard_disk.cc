@@ -999,6 +999,14 @@ namespace test_left_guard_disk
 				copy_fs::clear_read_faults_for_test();
 				const storage_rocksdb::left_guard_status st = s->get_left_guard_status();
 				const bool evidence = w != 4;
+				{
+					// continuation evidence needs the key AND the file agreeing: key-only is not frozen, and is still no evidence
+					string cwhy;
+					const bool agree = d == 0;
+					if (s->left_guard_continuation_evidence_ok(cwhy) != (agree && st.state == "ok")) cut_fail("%s: continuation evidence is %s [%s]", what.c_str(), agree ? "refused" : "allowed", cwhy.c_str());
+					if (!agree && cwhy != string("own_identity_unprovable:") + damages[d].want_reason) cut_fail("%s: the continuation reason is [%s]", what.c_str(), cwhy.c_str());
+					if (st.continuation_block != (agree ? string("") : cwhy)) cut_fail("%s: status continuation_block [%s]", what.c_str(), st.continuation_block.c_str());
+				}
 				if (damages[d].proven) {
 					// the control: with the identity proven, this copy's evidence counts and another copy's is ignored
 					if (st.identity_reason != damages[d].want_reason) cut_fail("%s: the reason is [%s], expected [%s]", what.c_str(), st.identity_reason.c_str(), damages[d].want_reason);

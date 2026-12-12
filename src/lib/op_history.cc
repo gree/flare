@@ -60,7 +60,8 @@ int op_history::_parse_text_server_parameters() {
 	if (op == "fence_install" && n == 2) return 0;
 	if (op == "open" && n == 14) return 0;
 	if (op == "fence_report" && n == 6) return 0;
-	if (op == "seal" && n == 12) return 0;
+	// 12 items, or 15 for a continuation-marked window: + <left_copy_id> <d01_map_version> <d01>
+	if (op == "seal" && (n == 12 || n == 15)) return 0;
 	if (op == "arm" && n == 4) return 0;
 	if (op == "discard" && n == 3) return 0;
 	return -1;
@@ -226,7 +227,7 @@ int op_history::_run_server_window(storage_rocksdb* rdb) {
 		}
 	} else if (a[0] == "seal") {
 		// seal <hid> <g> <L> <left_master_id> <left_incarnation> <wait_ms> <commit_deadline>
-		//   <arm_version> <S|-> <master_id'|-> <pod_uid|->
+		//   <arm_version> <S|-> <master_id'|-> <pod_uid|-> [<left_copy_id> <d01_map_version> <d01>]
 		storage_rocksdb::seal_args s;
 		s.hid = a[1];
 		if (!u64(a[2], s.gen) || !u64(a[3], s.last_lsn) || !u64(a[6], s.wait_ms) || !u64(a[7], s.commit_deadline_ms)
@@ -243,6 +244,13 @@ int op_history::_run_server_window(storage_rocksdb* rdb) {
 			s.master_id = dash(a[10]);
 		}
 		s.pod_uid = dash(a[11]);
+		if (a.size() == 15) {
+			s.left_copy_id = a[12];
+			s.d01 = a[14];
+			if (!u64(a[13], s.d01_map_version)) {
+				return this->_send_result(result_client_error, "bad number");
+			}
+		}
 		storage_rocksdb::pending_history out;
 		if (rdb->history_seal(s, out, result, follower_ok, NULL) == 0) {
 			put_record(extra, out);

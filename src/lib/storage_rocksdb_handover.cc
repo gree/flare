@@ -41,6 +41,7 @@
  */
 #include "app.h"
 #include "storage_rocksdb.h"
+#include "left_digest.h"
 #include "copy_switch_fs.h"
 #include <time.h>
 #include <pthread.h>
@@ -412,6 +413,18 @@ int storage_rocksdb::history_seal(const seal_args& a, pending_history& out, stri
 		result = "refused:bad_args";
 		return -1;
 	}
+	if (!a.left_copy_id.empty()) {
+		// the continuation mark: successor only, all of it (the old master's copy id, the map version H0
+		// bound, the operator's d01 as 64 lower case hex digits)
+		if (a.has_seq || a.d01_map_version == 0 || a.d01.size() != 64
+				|| a.d01.find_first_not_of("0123456789abcdef") != string::npos) {
+			result = "refused:bad_args";
+			return -1;
+		}
+	} else if (a.d01_map_version != 0 || !a.d01.empty()) {
+		result = "refused:bad_args";
+		return -1;
+	}
 	if (!a.pod_uid.empty() && a.pod_uid != pod_uid()) {
 		result = "refused:pod_uid";
 		return -1;
@@ -507,7 +520,8 @@ int storage_rocksdb::history_seal(const seal_args& a, pending_history& out, stri
 			if (cur.phase == "sealed") {
 				const bool same = successor
 					? (cur.old_last_lsn == a.last_lsn && cur.left_master_id == a.left_master_id
-						&& cur.left_incarnation == a.left_incarnation)
+						&& cur.left_incarnation == a.left_incarnation && cur.left_copy_id == a.left_copy_id
+						&& cur.d01_map_version == a.d01_map_version && cur.d01 == a.d01)
 					: (cur.seq == a.seq && cur.master_id == a.master_id);
 				if (same && (a.arm_version == 0 || cur.armed_version == a.arm_version)) {
 					out = cur;
@@ -538,6 +552,36 @@ int storage_rocksdb::history_seal(const seal_args& a, pending_history& out, stri
 			if (successor && (cur.left_master_id != a.left_master_id || cur.left_incarnation != a.left_incarnation)) {
 				result = "refused:left_identity";
 				break;
+			}
+			if (successor && !a.left_copy_id.empty()) {
+				// d01 is recomputed from the raw items this side holds, never taken from the operator's word
+				// (design 3.1.1): the successor's own binding is what H0 bound for it
+				if (!this->copy_identity_consistent() || this->get_copy_id().empty()) {
+					result = "refused:copy_identity";
+					break;
+				}
+				if (a.left_copy_id == this->get_copy_id()) {
+					result = "refused:left_copy_is_own";
+					break;
+				}
+				left_digest::d01_input di;
+				di.hid = a.hid;
+				di.partition = cur.partition;
+				di.gen = a.gen;
+				di.leader_epoch = cur.leader_epoch;
+				di.map_version = a.d01_map_version;
+				di.from_epoch = cur.from_epoch;
+				di.last_lsn = a.last_lsn;
+				di.left_copy_id = a.left_copy_id;
+				di.left_master_id = a.left_master_id;
+				di.left_incarnation = a.left_incarnation;
+				di.succ_master_id = this->get_master_id();
+				di.succ_incarnation = cur.incarnation;
+				di.succ_copy_id = this->get_copy_id();
+				if (left_digest::to_hex(left_digest::d01(di)) != a.d01) {
+					result = "refused:d01_mismatch";
+					break;
+				}
 			}
 			const uint64_t cursor = this->_get_repl_last_lsn_locked();
 			if (cursor > a.last_lsn) {
@@ -574,6 +618,10 @@ int storage_rocksdb::history_seal(const seal_args& a, pending_history& out, stri
 				p.has_continuation = true;
 				p.old_last_lsn = a.last_lsn;
 				p.caught_up_at_prepare = true;	// cursor == L and master_id == the old master's, just checked
+				p.left_copy_id = a.left_copy_id;
+				p.d01_map_version = a.d01_map_version;
+				p.d01 = a.d01;
+				p.succ_copy_id = a.left_copy_id.empty() ? string("") : this->get_copy_id();
 			} else {
 				p.seq = a.seq;
 				p.master_id = a.master_id;

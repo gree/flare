@@ -559,7 +559,10 @@ inline bool parse_probe_reply(const std::vector<std::string>& lines, probe_reply
 		out = r;
 		return true;
 	}
-	if (c.size() != 15 || c[1] != "v1" || c[14] != "completed" || lines.size() != 3) {
+	// a record v2 (docs/design-old-master-continuation.md 3.4) keeps these 15 words where they were and adds
+	// "v2 <7 items>" after them: the follower reads it as the v1 record it contains
+	const bool v2_tail = c.size() == 15 + 8 && c[15] == "v2";
+	if ((c.size() != 15 && !v2_tail) || c[1] != "v1" || c[14] != "completed" || lines.size() != 3) {
 		return false;
 	}
 	uint64_t caught = 0;

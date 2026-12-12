@@ -663,6 +663,14 @@ public:
 		string left_incarnation;
 		uint64_t leader_epoch = 0;
 		bool caught_up_at_prepare = false;
+		// Continuation mark (docs/design-old-master-continuation.md 3.1.1, stage 1; set by the seal of a
+		// window the operator marked; "" = an unmarked window, which is every window until the operator
+		// marks them): the old master's copy id, the map version H0 bound, d01 (hex) over the raw items of
+		// H0 and H1, and this successor's own copy id at the seal
+		string left_copy_id;
+		uint64_t d01_map_version = 0;
+		string d01;
+		string succ_copy_id;
 		// The 100 ms window (design §3.1): "open" = recorded before the fence (no
 		// S, no L; cannot be armed or committed), "sealed" = what the legacy
 		// prepare recorded. gen = the leader generation that opened it (0 = the
@@ -693,7 +701,46 @@ public:
 		uint64_t leader_epoch = 0;
 		uint64_t map_version = 0;
 		string follower_incarnation;
+		// Record v2 (docs/design-old-master-continuation.md 3.4): the v1 words stay where they were and
+		// "v2 <partition> <gen> <left_copy_id> <copy_id'> <committed_at_ms> <prev_digest> <d2>" follows
+		// "completed" (and the follower pair). Only a continuation-marked window writes it; a v1 record is
+		// byte for byte what it was. `map_version` is map_version_c; `old_last_lsn` is L; `incarnation` is incarnation'.
+		bool v2 = false;
+		uint64_t partition = 0;
+		uint64_t gen = 0;
+		string left_copy_id;
+		string copy_id;
+		uint64_t committed_at_ms = 0;
+		string prev_digest;		// d01, 64 hex digits
+		string d2;				// 64 hex digits, over every item of the record
 	};
+	// d2 recomputed from the record's own items (v2 only; "" for a v1 record)
+	static string continuation_d2_hex(const continuation_record& r);
+	// a v2 record whose d2 is the digest of its own items (the record is not self-contradictory)
+	static bool continuation_v2_consistent(const continuation_record& r, string& why);
+	// What a party holds of H0 and H1 (the raw items), against which it compares the record's copies of them
+	// item by item (rule R-D, design 3.1.2). `succ_*` is the successor's binding H0 bound: commit changes none
+	// of it (master_id' == succ_master_id == left_master_id, incarnation' and copy_id' as bound).
+	struct record_binding {
+		string hid;
+		uint64_t partition = 0;
+		uint64_t gen = 0;
+		uint64_t leader_epoch = 0;
+		uint64_t map_version = 0;		// H0's
+		string from_epoch;				// E
+		uint64_t last_lsn = 0;			// L
+		string left_copy_id;
+		string left_master_id;
+		string left_incarnation;
+		string succ_master_id;
+		string succ_incarnation;
+		string succ_copy_id;
+		uint64_t h0_time_ms = 0;		// when H0 was recorded (0 = not checked)
+		uint64_t now_ms = 0;			// the checker's wall clock (0 = not checked)
+		uint64_t clock_skew_ms = 0;
+	};
+	// "" = the record is allowed; otherwise h2_field_mismatch:<item> (or record_v1 / chain_broken)
+	static string check_record_binding(const continuation_record& r, const record_binding& b);
 	static string serialize_continuation(const continuation_record& r, bool with_follower = false);
 	static bool parse_continuation(const string& text, continuation_record& r, bool with_follower = false);
 	// What `repl_continuation <from_epoch>` answers (design §4)
@@ -810,6 +857,12 @@ public:
 		string master_id;
 		uint64_t arm_version = 0;	// 0 = not armed here
 		string pod_uid;
+		// A continuation-marked window (successor only; "" = unmarked, every window until the operator marks
+		// them): the old master's copy id, the map version H0 bound and the operator's d01 (hex). The
+		// successor recomputes d01 from the raw items and refuses on a mismatch (design 3.1.1)
+		string left_copy_id;
+		uint64_t d01_map_version = 0;
+		string d01;
 	};
 	typedef bool (*follow_ok_fn)(void*);
 	// this pod's UID (downward API: POD_UID, or FLARE_POD_UID the chart has long set); "" = not set

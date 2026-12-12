@@ -30,6 +30,7 @@
 #include "storage_rocksdb.h"
 #include "copy_switch_fs.h"
 #include "wal_archive.h"
+#include "left_digest.h"
 #include <time.h>
 
 #include <rocksdb/utilities/checkpoint.h>
@@ -3420,6 +3421,10 @@ string storage_rocksdb::serialize_pending(const pending_history& p) {
 		// F1: the old master's fence evidence (absent = the 12-item form)
 		o << " " << p.old_last_lsn << " " << p.left_master_id << " " << p.left_incarnation
 			<< " " << p.leader_epoch << " " << (p.caught_up_at_prepare ? 1 : 0);
+		if (!p.left_copy_id.empty()) {
+			// a continuation-marked window (the old master's copy id and the H0 / H1 digest)
+			o << " " << p.left_copy_id << " " << p.d01_map_version << " " << p.d01 << " " << p.succ_copy_id;
+		}
 	}
 	return o.str();
 }
@@ -3449,8 +3454,21 @@ bool storage_rocksdb::parse_pending(const string& text, pending_history& p) {
 			return false;
 		}
 		in >> r.left_master_id >> r.left_incarnation >> r.leader_epoch >> caught;
-		if (in.fail() || (in >> extra) || caught > 1 || r.left_master_id.empty() || r.left_incarnation.empty()
+		if (in.fail() || caught > 1 || r.left_master_id.empty() || r.left_incarnation.empty()
 				|| r.leader_epoch == 0) {
+			return false;
+		}
+		// the continuation mark (docs/design-old-master-continuation.md 3.1.1): all four or none
+		string mark;
+		if (in >> mark) {
+			r.left_copy_id = mark;
+			in >> r.d01_map_version >> r.d01 >> r.succ_copy_id;
+			if (in.fail() || r.left_copy_id.empty() || r.d01_map_version == 0 || r.d01.size() != 64
+					|| r.d01.find_first_not_of("0123456789abcdef") != string::npos || r.succ_copy_id.empty()) {
+				return false;
+			}
+		}
+		if (in >> extra) {
 			return false;
 		}
 		r.has_continuation = true;
@@ -3490,7 +3508,114 @@ string storage_rocksdb::serialize_continuation(const continuation_record& r, boo
 	if (with_follower) {
 		o << " follower " << r.follower_incarnation;
 	}
+	if (r.v2) {
+		o << " v2 " << r.partition << " " << r.gen << " " << r.left_copy_id << " " << r.copy_id << " "
+			<< r.committed_at_ms << " " << r.prev_digest << " " << r.d2;
+	}
 	return o.str();
+}
+
+namespace {
+bool hex64(const string& s) {
+	return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == string::npos;
+}
+string raw32(const string& hex) {
+	string out;
+	for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+		out += static_cast<char>(strtol(hex.substr(i, 2).c_str(), NULL, 16));
+	}
+	return out;
+}
+}	// anonymous namespace
+
+string storage_rocksdb::continuation_d2_hex(const continuation_record& r) {
+	if (!r.v2) {
+		return "";
+	}
+	left_digest::d2_input in;
+	in.d01 = raw32(r.prev_digest);
+	in.record_version = 2;
+	in.hid = r.hid;
+	in.partition = r.partition;
+	in.gen = r.gen;
+	in.leader_epoch = r.leader_epoch;
+	in.from_epoch = r.from_epoch;
+	in.last_lsn = r.old_last_lsn;
+	in.left_copy_id = r.left_copy_id;
+	in.left_master_id = r.left_master_id;
+	in.left_incarnation = r.left_incarnation;
+	in.to_epoch = r.to_epoch;
+	in.seq = r.seq;
+	in.caught_up = r.caught_up;
+	in.completed = true;
+	in.master_id = r.master_id;
+	in.incarnation = r.incarnation;
+	in.copy_id = r.copy_id;
+	in.map_version_c = r.map_version;
+	in.committed_at_ms = r.committed_at_ms;
+	return left_digest::to_hex(left_digest::d2(in));
+}
+
+bool storage_rocksdb::continuation_v2_consistent(const continuation_record& r, string& why) {
+	if (!r.v2) {
+		why = "record_v1";
+		return false;
+	}
+	if (!hex64(r.prev_digest) || !hex64(r.d2)) {
+		why = "bad_digest_form";
+		return false;
+	}
+	if (continuation_d2_hex(r) != r.d2) {
+		why = "d2_mismatch";
+		return false;
+	}
+	return true;
+}
+
+string storage_rocksdb::check_record_binding(const continuation_record& r, const record_binding& b) {
+	if (!r.v2) {
+		return "record_v1";
+	}
+	// every copy of a bound item is compared with the raw value this party holds (R-D1)
+	if (r.hid != b.hid) return "h2_field_mismatch:hid";
+	if (r.partition != b.partition) return "h2_field_mismatch:partition";
+	if (r.gen != b.gen) return "h2_field_mismatch:gen";
+	if (r.leader_epoch != b.leader_epoch) return "h2_field_mismatch:leader_epoch";
+	if (r.from_epoch != b.from_epoch) return "h2_field_mismatch:E";
+	if (r.old_last_lsn != b.last_lsn) return "h2_field_mismatch:L";
+	if (r.left_copy_id != b.left_copy_id) return "h2_field_mismatch:left_copy_id";
+	if (r.left_master_id != b.left_master_id) return "h2_field_mismatch:left_master_id";
+	if (r.left_incarnation != b.left_incarnation) return "h2_field_mismatch:left_incarnation";
+	// the successor's binding does not change at commit (stage 0, V12)
+	if (r.master_id != b.succ_master_id || r.master_id != r.left_master_id) return "h2_field_mismatch:master_id";
+	if (r.incarnation != b.succ_incarnation) return "h2_field_mismatch:incarnation";
+	if (r.copy_id != b.succ_copy_id) return "h2_field_mismatch:copy_id";
+	// the chain: d01 recomputed from the raw items, then d2 over every item of the record (R-D2, R-D4)
+	left_digest::d01_input di;
+	di.hid = b.hid;
+	di.partition = b.partition;
+	di.gen = b.gen;
+	di.leader_epoch = b.leader_epoch;
+	di.map_version = b.map_version;
+	di.from_epoch = b.from_epoch;
+	di.last_lsn = b.last_lsn;
+	di.left_copy_id = b.left_copy_id;
+	di.left_master_id = b.left_master_id;
+	di.left_incarnation = b.left_incarnation;
+	di.succ_master_id = b.succ_master_id;
+	di.succ_incarnation = b.succ_incarnation;
+	di.succ_copy_id = b.succ_copy_id;
+	if (r.prev_digest != left_digest::to_hex(left_digest::d01(di))) return "h2_field_mismatch:prev_digest";
+	string why;
+	if (!continuation_v2_consistent(r, why)) return "h2_field_mismatch:d2";
+	// the items commit decides (R-D3)
+	if (r.to_epoch == r.from_epoch) return "h2_field_mismatch:E_prime";
+	if (r.seq == 0) return "h2_field_mismatch:S";
+	if (!r.caught_up) return "h2_field_mismatch:caught_up";
+	if (r.map_version < b.map_version) return "h2_field_mismatch:map_version";
+	if (b.h0_time_ms != 0 && r.committed_at_ms < b.h0_time_ms) return "h2_field_mismatch:committed_at_ms";
+	if (b.now_ms != 0 && r.committed_at_ms > b.now_ms + b.clock_skew_ms) return "h2_field_mismatch:committed_at_ms";
+	return "";
 }
 
 bool storage_rocksdb::parse_continuation(const string& text, continuation_record& out, bool with_follower) {
@@ -3508,6 +3633,19 @@ bool storage_rocksdb::parse_continuation(const string& text, continuation_record
 		if (in.fail() || fw != "follower" || r.follower_incarnation.empty()) {
 			return false;
 		}
+	}
+	string tag;
+	if (in >> tag) {
+		// the v2 tail: all seven items, nothing after
+		if (tag != "v2") {
+			return false;
+		}
+		in >> r.partition >> r.gen >> r.left_copy_id >> r.copy_id >> r.committed_at_ms >> r.prev_digest >> r.d2;
+		if (in.fail() || r.left_copy_id.empty() || r.copy_id.empty() || !hex64(r.prev_digest) || !hex64(r.d2)
+				|| r.committed_at_ms == 0) {
+			return false;
+		}
+		r.v2 = true;
 	}
 	if (in >> extra) {
 		return false;
@@ -3763,17 +3901,23 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		// replicas are past it (WAL_PIN), written BEFORE the history is
 		// committed so a crash in between still protects S+1 on
 		string pr;
-		if (this->wal_pin_set(p.hid, p.seq, p.deadline_ms + this->_wal_pin_max_ms, pr) < 0) {
+		// a continuation-marked window takes the old master's owner left:<copy_id> in the SAME marker write
+		// (design 7.2): the old master's copy starts later, S+1 is held from before it starts
+		if (this->wal_pin_set(p.hid, p.seq, p.deadline_ms + this->_wal_pin_max_ms, pr, p.left_copy_id) < 0) {
 			result = "failed:wal_pin:" + pr;
 			return -1;
 		}
 		pinned_here = (pr == "pinned");
 		// the range retained must be exactly this history's S
 		const wal_pin_status w = this->get_wal_pin_status();
-		if (w.state != "active" || w.hid != p.hid || w.seq != p.seq) {
+		if (w.state != "active" || w.hid != p.hid || w.seq != p.seq
+				|| (!p.left_copy_id.empty() && !(w.left_present && w.left_copy_id == p.left_copy_id && w.left_hid == p.hid && w.left_seq == p.seq))) {
 			if (pinned_here) {
 				string rr;
 				this->wal_pin_release(p.hid, rr);
+				if (!p.left_copy_id.empty()) {
+					this->wal_pin_release_left(p.hid, p.left_copy_id, rr);
+				}
 			}
 			result = "refused:pin_mismatch";
 			return -1;
@@ -3800,6 +3944,12 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		}
 		if (this->get_incarnation() != p.incarnation) {
 			result = "refused:incarnation";
+			break;
+		}
+		if (p.role == "successor" && !p.left_copy_id.empty()
+				&& (this->get_copy_id() != p.succ_copy_id || !this->copy_identity_consistent())) {
+			// the successor's own copy is not the one the seal bound (d01 carries its copy id)
+			result = "refused:copy_id";
 			break;
 		}
 		rocksdb::WriteBatch b;
@@ -3851,6 +4001,19 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 					&& this->get_master_id() == p.left_master_id;
 				cr.leader_epoch = p.leader_epoch;
 				cr.map_version = p.armed_version;
+				if (!p.left_copy_id.empty()) {
+					// a continuation-marked window writes the v2 record: the same words plus the partition, the
+					// window generation, both copy ids, the commit time and the digest chain (d01 from the seal,
+					// d2 over every item of this record)
+					cr.v2 = true;
+					cr.partition = p.partition;
+					cr.gen = p.gen;
+					cr.left_copy_id = p.left_copy_id;
+					cr.copy_id = this->get_copy_id();
+					cr.committed_at_ms = now_ms;
+					cr.prev_digest = p.d01;
+					cr.d2 = continuation_d2_hex(cr);
+				}
 				b.Put(kReplContinuationKey, serialize_continuation(cr));
 			}
 		}
@@ -3904,9 +4067,12 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 	} while (0);
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	if (r != 0 && pinned_here) {
-		// not committed: the pin taken for it goes too
+		// not committed: the pin taken for it goes too (both owners together)
 		string pr;
 		this->wal_pin_release(hid, pr);
+		if (!p.left_copy_id.empty()) {
+			this->wal_pin_release_left(hid, p.left_copy_id, pr);
+		}
 	}
 	return r;
 }

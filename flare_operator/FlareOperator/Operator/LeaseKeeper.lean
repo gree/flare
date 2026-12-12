@@ -82,4 +82,27 @@ partial def run (renew : IO Renewal) (now : IO Nat) (passStart : IO (Option Nat)
   | .keep => run renew now passStart sleep done onLost leaseMs periodMs passDeadlineMs lastOk
   | .lost why => onLost why
 
+/-- The operator pods of one Deployment are named `<deployment>-<hash>-<suffix>`
+    (the identity is the pod's hostname). A lease holder is "of this
+    deployment" only when it has that shape and the same `<deployment>` part
+    as this pod: a foreign identity (anything else that wrote the lease) is
+    never taken for a pod that is gone. -/
+def sameDeployment (own holder : String) : Bool :=
+  let o := own.splitOn "-"
+  let h := holder.splitOn "-"
+  o.length ≥ 3 && h.length == o.length && own != holder
+    && o.take (o.length - 2) == h.take (h.length - 2)
+    && (h.getLast?.getD "") != "" && (h.dropLast.getLast?.getD "") != ""
+
+/-- The lease of a holder that is certainly not running any more may be taken
+    before it expires: the holder is an operator pod of this deployment and
+    the API answered NotFound for its pod (a pod object is deleted only after
+    its containers ended; pod names are never reused). Any other answer
+    (error, timeout, the pod listed, even terminating) is "not gone": the
+    lease runs out as before. The takeover itself stays the resourceVersion
+    test-and-set, and the nodes' generation fence still refuses a leader that
+    were somehow alive. -/
+def takeableWhileHolderGone (own holder : String) (podReadNotFound : Bool) : Bool :=
+  podReadNotFound && sameDeployment own holder
+
 end FlareOperator.LeaseKeeper

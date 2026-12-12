@@ -184,6 +184,19 @@ def results : IO (List (String × Bool)) := do
   r := r ++ [("lease: decide — renewed keeps; failed keeps until the lease age; other holder loses",
               decide .renewed 0 lease 0 0 == .keep && decide .failed 14999 lease 0 0 == .keep
                 && decide .failed 15000 lease 0 0 != .keep && decide .otherHolder 0 lease 0 0 != .keep)]
+  let own := "flare-operator-77567ddf47-wqjzc"
+  r := r ++ [("lease: a holder pod of the same deployment that the API reports NotFound is taken at once (E2E 48928102205 sf7)",
+              takeableWhileHolderGone own "flare-operator-77567ddf47-abcde" true
+                && takeableWhileHolderGone own "flare-operator-5f6b7c8d9-xyz12" true)]
+  r := r ++ [("lease: a holder whose pod is listed (terminating too) or whose read failed is not taken before expiry (fail closed)",
+              !takeableWhileHolderGone own "flare-operator-77567ddf47-abcde" false)]
+  r := r ++ [("lease: a foreign identity, another deployment's pod or oneself is never taken as gone",
+              !takeableWhileHolderGone own "e2e-foreign-holder" true
+                && !takeableWhileHolderGone own "other-operator-77567ddf47-abcde" true
+                && !takeableWhileHolderGone own own true
+                && !takeableWhileHolderGone own "flare-operator-77567ddf47-" true
+                && !takeableWhileHolderGone own "flare-operator" true
+                && !takeableWhileHolderGone own "" true)]
   -- first-build wait: handoff of the Lease to the normal loop
   let (hl1, hg1) ← simulateHandoff 40000 5000 lease true fun _ => .renewed
   r := r ++ [(s!"lease handoff: a 40 s initialisation after the wait is covered by the wait keeper until the loop's first accepted renew (longest gap {hg1} ms of {lease} ms)",

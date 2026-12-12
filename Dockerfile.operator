@@ -43,6 +43,7 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \
     openssl \
+    tini \
     && rm -rf /var/lib/apt/lists/*
 
 # Install kubectl
@@ -57,4 +58,8 @@ COPY --from=builder /build/flare_operator/.lake/build/bin/flare_operator /usr/lo
 RUN useradd -r -s /bin/false flare-operator
 USER flare-operator
 
-ENTRYPOINT ["/usr/local/bin/flare_operator"]
+# tini is PID 1 so that SIGTERM reaches the operator: a process that is PID 1
+# gets no default signal action, ignores SIGTERM, and would go on acting and
+# renewing the leader lease until the SIGKILL at the end of the grace period
+# (30 s), and the next leader would wait for that and then for the lease.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/flare_operator"]

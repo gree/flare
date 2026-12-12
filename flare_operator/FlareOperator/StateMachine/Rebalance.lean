@@ -14,7 +14,13 @@
               slave `src` is demoted to a proxy (back to c). No data is thrown
               away before the new copy is Active and synced.
     handover  a master `src` hands over to its Active slave `dst` through the
-              ordered lossless handover (Handover.lean); no data moves.
+              ordered lossless handover (Handover.lean); no data moves. The
+              handover leaves the old master a PROXY (not a slave), so a handover
+              alone takes a copy away until a repair rebuilds one (CI 49005486721:
+              a partition had one seat for 33 s). The move therefore seats a spare
+              proxy `extra` as one more slave first (the copies are c+1), waits
+              until it is Active and synced, and only then asks the handover
+              (c copies again, the old master the new spare).
 
   The potential Φ = (C, Z, M) of 8.2, in the rank of the declaration (hard above
   soft, hostname above zone inside a mode, M last):
@@ -135,15 +141,26 @@ structure Move where
   src : String
   /-- seat: the spare proxy that is seated; handover: the successor slave -/
   dst : String
+  /-- handover: the spare proxy seated as one more slave BEFORE the handover (the
+      old master becomes a proxy, so without it the partition would lose a copy);
+      seat: unused -/
+  extra : String := ""
   deriving Repr, BEq, Inhabited
 
 def Move.key (m : Move) : String :=
-  s!"{match m.kind with | .seat => "seat" | .handover => "handover"}|{m.partition}|{m.src}|{m.dst}"
+  s!"{match m.kind with | .seat => "seat" | .handover => "handover"}|{m.partition}|{m.src}|{m.dst}|{m.extra}"
+
+/-- seats before handovers when the Φ they lead to is equal: fewer master moves -/
+def Move.rank (m : Move) : Nat := match m.kind with | .seat => 0 | .handover => 1
+
+/-- the proxy the move seats as a slave first -/
+def Move.seatKey (m : Move) : String := match m.kind with | .seat => m.dst | .handover => m.extra
 
 def Move.label (m : Move) : String :=
   match m.kind with
   | .seat => s!"partition {m.partition}: seat {m.dst} as a slave, then retire {m.src}"
-  | .handover => s!"partition {m.partition}: hand the master over from {m.src} to {m.dst}"
+  | .handover =>
+    s!"partition {m.partition}: seat {m.extra} as one more slave, then hand the master over from {m.src} to {m.dst}"
 
 /-- the layout when the move is complete -/
 def apply (pods : List Pod) (m : Move) : List Pod :=
@@ -155,14 +172,15 @@ def apply (pods : List Pod) (m : Move) : List Pod :=
       else x
     | .handover =>
       if x.key == m.dst then { x with role := .master }
-      else if x.key == m.src then { x with role := .slave }
+      else if x.key == m.src then { x with role := .proxy, partition := 0, active := true }
+      else if x.key == m.extra then { x with role := .slave, partition := m.partition, active := true }
       else x
 
-/-- the layout while a seat move is in flight: the new copy exists, the old one
-    is not yet retired (c + 1 copies) -/
+/-- the layout while a move is in flight: the new copy exists, the old one is
+    not yet retired / not yet handed over (c + 1 copies) -/
 def applyAdd (pods : List Pod) (m : Move) (active : Bool) : List Pod :=
   pods.map fun x =>
-    if x.key == m.dst then { x with role := .slave, partition := m.partition, active } else x
+    if x.key == m.seatKey then { x with role := .slave, partition := m.partition, active } else x
 
 private def find (pods : List Pod) (k : String) : Option Pod := pods.find? (·.key == k)
 
@@ -187,6 +205,8 @@ def eligible (minCopies : Nat) (pods : List Pod) (m : Move) : Bool :=
   | .handover =>
     (find pods m.src).any (fun x => x.role == .master && x.active && x.partition == m.partition)
     && (find pods m.dst).any (fun x => x.role == .slave && x.active && x.partition == m.partition)
+    && m.extra != m.src && m.extra != m.dst
+    && (find pods m.extra).any (fun x => x.role == .proxy && x.active && x.node.isSome)
 
 structure Config where
   d : Domains := {}
@@ -217,8 +237,9 @@ def candidates (c : Config) (pods : List Pod) : List (Move × Phi) :=
   let seatMoves := (seats.filter (·.role == .slave)).flatMap fun s =>
     spares.map fun q => ({ kind := .seat, partition := s.partition, src := s.key, dst := q.key } : Move)
   let hoMoves := (seats.filter (·.role == .master)).flatMap fun m =>
-    (seats.filter fun s => s.role == .slave && s.partition == m.partition).map fun s =>
-      ({ kind := .handover, partition := m.partition, src := m.key, dst := s.key } : Move)
+    (seats.filter fun s => s.role == .slave && s.partition == m.partition).flatMap fun s =>
+      spares.map fun q =>
+        ({ kind := .handover, partition := m.partition, src := m.key, dst := s.key, extra := q.key } : Move)
   (seatMoves ++ hoMoves).filterMap fun mv =>
     if !eligible c.minCopies pods mv then none
     else
@@ -233,7 +254,10 @@ def nextMove (c : Config) (pods : List Pod) : Option (Move × Phi) :=
     match acc with
     | none => some cand
     | some best =>
-      if lexLt cand.2 best.2 || (cand.2 == best.2 && cand.1.key < best.1.key) then some cand else some best
+      let better :=
+        lexLt cand.2 best.2 ||
+        (cand.2 == best.2 && (cand.1.rank < best.1.rank || (cand.1.rank == best.1.rank && cand.1.key < best.1.key)))
+      if better then some cand else some best
 
 /-- The plan from `pods`: the moves in order (each planned on the layout the
     previous ones lead to), at most `maxMoves`; `true` = it was cut there while
@@ -320,7 +344,8 @@ open Lean (Json)
 
 def Move.toJson (m : Move) : Json :=
   Json.mkObj [("kind", Json.str (match m.kind with | .seat => "seat" | .handover => "handover")),
-    ("partition", Json.num m.partition), ("src", Json.str m.src), ("dst", Json.str m.dst)]
+    ("partition", Json.num m.partition), ("src", Json.str m.src), ("dst", Json.str m.dst),
+    ("extra", Json.str m.extra)]
 
 def Move.ofJson? (j : Json) : Option Move := do
   let k ← (j.getObjValAs? String "kind").toOption
@@ -328,7 +353,9 @@ def Move.ofJson? (j : Json) : Option Move := do
   let partition ← (j.getObjValAs? Nat "partition").toOption
   let src ← (j.getObjValAs? String "src").toOption
   let dst ← (j.getObjValAs? String "dst").toOption
-  some { kind, partition, src, dst }
+  -- a plan of an older release has no `extra`: its handover is not asked (see the executor)
+  let extra := (j.getObjValAs? String "extra").toOption.getD ""
+  some { kind, partition, src, dst, extra }
 
 private def natsJson (l : List Nat) : Json := Json.arr (l.toArray.map (fun (n : Nat) => (Json.num n : Json)))
 
@@ -466,6 +493,16 @@ private def haltRec (c : Config) (r : Record) (now : Nat) (why : String) : Recor
 
 private def setStep (pl : Plan) (i : Nat) (s : Step) : Plan :=
   { pl with steps := (indexed pl.steps).map fun (j, x) => if j == i then s else x }
+
+/-- The ordered handover may be asked: the master and the successor are Active,
+    and the extra copy is an Active slave of the partition, so the partition has
+    `minCopies + 1` Active copies and has `minCopies` again once the old master is
+    a proxy. -/
+def handoverGate (c : Config) (pods : List Pod) (m : Move) : Bool :=
+  (find pods m.src).any (fun x => x.role == .master && x.active && x.partition == m.partition)
+  && (find pods m.dst).any (fun x => x.role == .slave && x.active && x.partition == m.partition)
+  && (find pods m.extra).any (fun x => x.role == .slave && x.active && x.partition == m.partition)
+  && activeCopies pods m.partition ≥ c.minCopies + 1
 
 /-- the persisted record after a pass and the single action it asks for -/
 def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
@@ -612,11 +649,17 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
         finish (discardRec c r1 now s!"{mv.src} or {mv.dst} changed during the retire") .none "Waiting" "plan discarded"
       else wait "waiting for the new copy to be Active"
     -- ── handover ─────────────────────────────────────────────────────────
+    -- The ordered handover leaves the old master a proxy, so the move first seats
+    -- `extra` as one more slave (state started), and asks the handover only when
+    -- it is Active and synced (state seated): the copies are c+1 before and c after.
     | .handover, .pending =>
       if (dstNow.any fun x => x.role == .master && x.partition == mv.partition && x.active) then
         let pl' := setStep pl i { st with state := .done }
         finish (inPlan { r1 with stepsDone := r1.stepsDone + 1, lastDoneMs := now, clockMs := 0 } pl') .none "Executing"
           s!"{mv.label} was already done"
+      else if mv.extra.isEmpty then
+        -- a plan of an older release: its handover would leave the partition a copy short
+        finish (discardRec c r1 now s!"the handover has no spare to seat first ({mv.label})") .none "Waiting" "plan discarded: no spare for the extra copy"
       else if !eligible c.minCopies o.pods mv then
         if o.closed.isSome || !(steady o.pods) then
           finish (inPlan r1 pl) .none "Waiting" (o.closed.getD "a copy is not Active")
@@ -632,7 +675,32 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
       else
         let pl' := setStep pl i { st with state := .started, startedMs := now }
         finish (inPlan { r1 with history := (digestId o.pods :: r1.history).take c.historyDepth } pl')
-          (.handover mv.partition mv.src mv.dst) "Executing" s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.label}"
+          (.seat mv.extra mv.partition) "Executing" s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.label}"
+    | .handover, .started =>
+      if (dstNow.any fun x => x.role == .master && x.partition == mv.partition) && o.handover != .running then
+        let pl' := setStep pl i { st with state := .done }
+        finish (inPlan { r1 with stepsDone := r1.stepsDone + 1, lastDoneMs := now, clockMs := 0 } pl') .none "Executing"
+          s!"{pl.id} step {i + 1}/{pl.steps.length} done: {mv.label}"
+      else if timedOut then
+        finish (haltRec c (inPlan r1 pl) now s!"{mv.label}: the extra copy was not Active and synced within {c.moveTimeoutMs / 1000} s") .none "Unresolved" "move timeout"
+      else match find o.pods mv.extra with
+        | some x =>
+          if x.role == .slave && x.partition == mv.partition then
+            if x.active && o.synced.contains mv.extra then
+              let pl' := setStep pl i { st with state := .seated }
+              if handoverGate c o.pods mv && o.closed.isNone then
+                finish (inPlan r1 pl') (.handover mv.partition mv.src mv.dst) "Executing"
+                  s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.extra} is Active and synced; handing the master over"
+              else
+                finish (inPlan r1 pl') .none "Executing"
+                  s!"{pl.id} step {i + 1}/{pl.steps.length}: {mv.extra} is Active and synced; the handover waits for its gates"
+            else wait s!"{pl.id} step {i + 1}/{pl.steps.length}: waiting for {mv.extra} to sync"
+          else if x.role == .proxy then
+            if x.active && x.node.isSome && (srcNow.any fun s => s.role == .master && s.partition == mv.partition) && steady o.pods then
+              finish (inPlan r1 pl) (.seat mv.extra mv.partition) "Executing" s!"{pl.id} step {i + 1}/{pl.steps.length}: seat asked again"
+            else wait "waiting for the target proxy to be Active"
+          else finish (discardRec c r1 now s!"{mv.extra} took another role") .none "Waiting" "plan discarded"
+        | none => finish (discardRec c r1 now s!"{mv.extra} is gone") .none "Waiting" "plan discarded"
     | .handover, _ =>
       if (dstNow.any fun x => x.role == .master && x.partition == mv.partition) && o.handover != .running then
         let pl' := setStep pl i { st with state := .done }
@@ -645,9 +713,9 @@ def step (c : Config) (r0 : Record) (o : Obs) : Record × Action :=
         | .aborted => finish (discardRec c r1 now "the ordered handover was aborted (it left the master where it was)") .none "Waiting" "plan discarded"
         | .done => finish (discardRec c r1 now "the handover finished but the successor is not the master") .none "Waiting" "plan discarded"
         | .none =>
-          -- the request was not recorded as an entry (not started, or lost): ask again
-          if (srcNow.any fun x => x.role == .master && x.partition == mv.partition && x.active)
-              && (dstNow.any fun x => x.role == .slave && x.partition == mv.partition && x.active) && o.closed.isNone then
+          -- the request was not recorded as an entry (not started, or lost): ask again,
+          -- but only while the partition has the extra copy Active (c+1 copies)
+          if handoverGate c o.pods mv && o.closed.isNone then
             finish (inPlan r1 pl) (.handover mv.partition mv.src mv.dst) "Executing" s!"{pl.id} step {i + 1}/{pl.steps.length}: handover asked again"
           else wait "waiting for the handover's gates"
     | _, _ => finish (inPlan r1 pl) .none "Executing" ""

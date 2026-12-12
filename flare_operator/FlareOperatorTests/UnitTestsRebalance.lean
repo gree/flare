@@ -78,7 +78,7 @@ private def runPlanner (c : Config) (pods : List Pod) : Run := Id.run do
     | none => fix := true; break
     | some (m, after) =>
       -- the copies while the move is in flight: the new copy exists before the old one goes
-      let mid := match m.kind with | .seat => applyAdd cur m false | .handover => cur
+      let mid := applyAdd cur m false
       if parts.any fun p => seatCount mid p < seatCount pods p then kept := false
       let next := apply cur m
       if parts.any fun p => seatCount next p != seatCount pods p then kept := false
@@ -151,7 +151,9 @@ private def pass (c : Config) (s : Sim) (restart : Bool) (closed : Option String
   let parts := partitionsOf initial
   let floorOk := s.floorOk && parts.all fun p => activeCopies pods' p ≥ activeCopies initial p
   let phiNow := phi c.d pods'
-  let dec := s.decreasing && (match s.lastPhi with | some l => !lexLt l phiNow | none => true)
+  -- Φ never rises between two settled layouts; while a copy is being seated a node may be
+  -- shared for a moment (the extra copy of a handover goes to a spare on a node of the partition)
+  let dec := s.decreasing && (inFlight > 0 || match s.lastPhi with | some l => !lexLt l phiNow | none => true)
   let inFlightMax := Nat.max s.maxInFlight inFlight
   return { s with
     pods := pods'
@@ -162,7 +164,7 @@ private def pass (c : Config) (s : Sim) (restart : Bool) (closed : Option String
     maxInFlight := inFlightMax
     floorOk := floorOk
     decreasing := dec
-    lastPhi := some phiNow }
+    lastPhi := if inFlight > 0 then s.lastPhi else some phiNow }
 
 private def runPasses (c : Config) (initial : List Pod) (n : Nat) (restart : Bool)
     (every : Nat → Sim → Sim := fun _ s => s) : Sim := Id.run do
@@ -275,8 +277,8 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("executor: converges to Φ = (0, 0) with the moves done one at a time",
               phi hardHost sim.pods == [0, 0] && decide (sim.maxInFlight ≤ 1) && sim.st.stepsDone == 3)]
   r := r ++ [("executor: Φ never rises and no partition is below its Active copies at any pass", sim.decreasing && sim.floorOk)]
-  r := r ++ [("executor: exactly 2 seats, 2 retires, 1 handover were issued, in plan order",
-              (sim.actions.filter fun a => match a with | .seat .. => true | _ => false).length == 2
+  r := r ++ [("executor: 3 seats (two moves and the handover's extra copy), 2 retires, 1 handover were issued",
+              (sim.actions.filter fun a => match a with | .seat .. => true | _ => false).length == 3
               && (sim.actions.filter fun a => match a with | .retire .. => true | _ => false).length == 2
               && (sim.actions.filter fun a => match a with | .handover .. => true | _ => false).length == 1)]
   r := r ++ [("executor: no first move before the notice period", match runPasses c e2eLayout 1 false with
@@ -440,16 +442,23 @@ def results : List (String × Bool) := Id.run do
       rc := r'
       actH := a
       nowH := nowH + 1000
-  r := r ++ [("handover abort: Φ is [0, 1] and the plan's move is the ordered handover",
-              phi hardHost hoLayout == [0, 1] && (match actH with | .handover .. => true | _ => false))]
-  let (rcAb, actAb) := step hc rc { nowMs := nowH, pods := hoLayout, handover := .aborted }
+  -- the master move first seats a spare as one more slave (the old master becomes a proxy)
+  let extraKey := match actH with | .seat k _ => k | _ => ""
+  r := r ++ [("handover abort: Φ is [0, 1] and the plan's move seats a spare first (the handover leaves the old master a proxy)",
+              phi hardHost hoLayout == [0, 1] && (match actH with | .seat .. => true | _ => false) && extraKey != "")]
+  let hoSeated := hoLayout.map fun x => if x.key == extraKey then { x with role := .slave, partition := 0 } else x
+  let (rcAsk, actAsk) := step hc rc { nowMs := nowH, pods := hoSeated, synced := [extraKey] }
+  r := r ++ [("handover abort: once the extra copy is Active and synced the ordered handover is asked",
+              (match actAsk with | .handover .. => true | _ => false) && rcAsk.stepsDone == 0)]
+  nowH := nowH + 1000
+  let (rcAb, actAb) := step hc rcAsk { nowMs := nowH, pods := hoSeated, handover := .aborted }
   r := r ++ [("handover abort: an aborted handover discards the plan and asks nothing",
               actAb == .none && rcAb.plan.isNone && rcAb.discardsTotal == 1)]
   let mut rcW := rcAb
   let mut waitOk := true
   for _ in List.range 30 do
     nowH := nowH + 1000
-    let (r', a) := step hc rcW { nowMs := nowH, pods := hoLayout, closed := some "a handover, a replica repair or a held pod is in progress" }
+    let (r', a) := step hc rcW { nowMs := nowH, pods := hoSeated, closed := some "a handover, a replica repair or a held pod is in progress" }
     rcW := r'
     if a != .none || r'.state != "Waiting" || r'.plan.isSome then waitOk := false
   r := r ++ [("handover abort: while the gate stays closed the record stays Waiting, no plan, no move (the observed end state)",
@@ -458,11 +467,59 @@ def results : List (String × Bool) := Id.run do
   let mut againAct := false
   for _ in List.range 30 do
     nowH := nowH + 1000
-    let (r', a) := step hc rcF { nowMs := nowH, pods := hoLayout }
+    let (r', a) := step hc rcF { nowMs := nowH, pods := hoSeated }
     rcF := r'
-    if (match a with | .handover .. => true | _ => false) then againAct := true
-  r := r ++ [("handover abort: once the gate is open the rebalance plans again and asks the handover again",
+    if a != .none then againAct := true
+  r := r ++ [("handover abort: once the gate is open the rebalance plans again and acts again",
               againAct)]
+  -- CI 49005486721 (node-ops-placement-rebalance, test 16): the move "hand the master over from
+  -- m0 to its slave" was asked on a partition with exactly its two copies. The ordered handover
+  -- leaves the old master a PROXY, so the partition went to ONE seat (located seats 1 < 2 for
+  -- 33 s, until a replica repair rebuilt a slave). After the two seat moves of the E2E plan the
+  -- layout was:
+  let afterSeats := [pod "m0" "A" .master 0, pod "n4" "B" .slave 0, pod "m1" "A" .master 1, pod "n5" "C" .slave 1,
+                     pod "o2" "A" .proxy 0, pod "o3" "A" .proxy 0]
+  let hoStep : Step := { move := { kind := .handover, partition := 0, src := "m0", dst := "n4", extra := "o3" }, state := .pending }
+  let hoPlan : Plan := { id := "plan-1", digest := "", phiBefore := [0, 1], phiTarget := [0, 0], steps := [hoStep],
+                         createdMs := 0, noticeUntilMs := 0 }
+  let hoMove := hoStep.move
+  -- the model of a handover is the real one: the successor is master, the old master a proxy
+  r := r ++ [("handover: the old master is a proxy after it (the layout model says so), so a handover alone costs a copy",
+              seatCount (apply afterSeats { hoMove with extra := "" }) 0 == 1
+              && seatCount (apply afterSeats hoMove) 0 == 2)]
+  -- the plan of an older release (no extra copy) is not carried out: no handover is asked
+  let oldPlan : Plan := { hoPlan with steps := [{ hoStep with move := { hoMove with extra := "" } }] }
+  let (rcOld, actOld) := step hc { ({} : Record) with plan := some oldPlan } { nowMs := 5000, pods := afterSeats }
+  r := r ++ [("handover: a plan whose handover has no spare to seat first is discarded and asks nothing",
+              actOld == .none && rcOld.plan.isNone && rcOld.discardsTotal == 1)]
+  -- the first action of the step is the seat of the extra copy, never the handover
+  let (rcS, actS) := step hc { ({} : Record) with plan := some hoPlan } { nowMs := 5000, pods := afterSeats }
+  r := r ++ [("handover: the step starts by seating the extra copy (3 copies), not by the handover", actS == .seat "o3" 0)]
+  -- while the extra copy is not Active and synced: nothing more is asked
+  let seatedNotActive := afterSeats.map fun x => if x.key == "o3" then { x with role := .slave, partition := 0, active := false } else x
+  let (_, actW1) := step hc rcS { nowMs := 6000, pods := seatedNotActive }
+  let seatedActive := afterSeats.map fun x => if x.key == "o3" then { x with role := .slave, partition := 0 } else x
+  let (_, actW2) := step hc rcS { nowMs := 6000, pods := seatedActive }
+  r := r ++ [("handover: no handover while the extra copy is in Prepare, or Active but not yet verified in sync",
+              actW1 == .none && actW2 == .none)]
+  let (rcH, actH1) := step hc rcS { nowMs := 6000, pods := seatedActive, synced := ["o3"] }
+  r := r ++ [("handover: the handover is asked when the extra copy is Active and synced (3 Active copies)",
+              actH1 == .handover 0 "m0" "n4" && (rcH.plan.bind fun pl => pl.steps.head?.map (·.state)) == some .seated)]
+  -- the gate holds again at the next pass if the request was lost: the extra copy must still be there
+  let (_, actLost) := step hc rcH { nowMs := 7000, pods := afterSeats }
+  r := r ++ [("handover: a lost request is asked again only while the extra copy is an Active slave",
+              actLost == .none)]
+  let (_, actAgain) := step hc rcH { nowMs := 7000, pods := seatedActive }
+  r := r ++ [("handover: a lost request is asked again while it is (the restarted operator resumes in the seated phase)",
+              actAgain == .handover 0 "m0" "n4")]
+  -- the operator restarted after the seat: the record (through JSON) resumes, the seat is not asked twice
+  let (rcR, actR) := step hc ((Record.ofJson? rcS.toJson).getD {}) { nowMs := 6000, pods := seatedNotActive }
+  r := r ++ [("handover: a restart while the extra copy syncs resumes the same step and does not seat again",
+              actR == .none && rcR.plan.isSome && rcR.discardsTotal == 0)]
+  -- the whole E2E sequence with a handover that really demotes the old master: no pass below the copies
+  let real := runPasses hc e2eLayout 80 true
+  r := r ++ [("handover: the E2E sequence with the real handover keeps every partition at 2 Active copies at every pass",
+              real.floorOk && phi hardHost real.pods == [0, 0] && real.st.stepsDone == 3)]
   -- JSON round trip of a plan
   let (rec1, _) := step (simCfg hardHost) {} { nowMs := 1000, pods := e2eLayout }
   r := r ++ [("record: JSON round trip keeps the plan, its steps and the counters",

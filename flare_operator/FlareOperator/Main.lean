@@ -715,8 +715,7 @@ private def publishPlacementDomains (crName ns : String) (decl : PlacementSpec)
   let avoidable := fun (d : String) (p : Nat) =>
     if d == "node" then r.copies.any (·.1 == p) else true
   let rebRec ← rebalanceRecordRef.get
-  metrics.placementSamples.set (PlacementDomains.samples doms st partitions valuesOf scheduled avoidable rebRec.reasonForSeries
-    ++ PlacementDomains.rebalanceSamples rebRec (← rebalancePhiRef.get))
+  metrics.placementSamples.set (PlacementDomains.samples doms st partitions valuesOf scheduled avoidable rebRec.reasonForSeries)
   unless (← leaseHeld) do return
   -- status.placementDomains: the effective list, its origin
   let statusJson := Lean.Json.mkObj [
@@ -846,7 +845,7 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
     record and the observed layout and resumes or abandons the plan. Reads every
     pass it runs; nothing is changed unless the plan says so. -/
 private def runPlacementRebalance (crName ns : String) (stateRef : IO.Ref FlareClusterState)
-    (decl : PlacementSpec) (leaseHeld : IO Bool) (busy tripped : Bool) : IO Unit := do
+    (decl : PlacementSpec) (metrics : OperatorMetrics) (leaseHeld : IO Bool) (busy tripped : Bool) : IO Unit := do
   let now ← IO.monoMsNow
   let every := (← envNat "FLARE_PLACEMENT_REBALANCE_INTERVAL_SECONDS" 5) * 1000
   let last ← rebalanceAtRef.get
@@ -855,6 +854,7 @@ private def runPlacementRebalance (crName ns : String) (stateRef : IO.Ref FlareC
   if decl.hostname == DomainMode.off && decl.zone == DomainMode.off then
     rebalanceRecordRef.set {}
     rebalancePhiRef.set []
+    metrics.rebalanceSamples.set (PlacementDomains.rebalanceSamples {} [])
     return
   let cfg : Rebalance.Config :=
     { d := { hostname := decl.hostname, zone := decl.zone },
@@ -950,9 +950,12 @@ private def runPlacementRebalance (crName ns : String) (stateRef : IO.Ref FlareC
     | none => Rebalance.HO.none
   let mut synced : List String := []
   if let some (_, s) := cursor then
-    if s.move.kind == Rebalance.Kind.seat && s.state != Rebalance.StepState.pending then
-      if let some out ← podStatsOf s.move.dst ns then
-        if statNat out "repl_read_source_eligible" == some 1 then synced := [s.move.dst]
+    -- the copy being seated: a seat move's `dst`, a handover move's `extra`
+    let seating := s.move.kind == Rebalance.Kind.seat && s.state != Rebalance.StepState.pending
+      || s.move.kind == Rebalance.Kind.handover && s.state == Rebalance.StepState.started
+    if seating then
+      if let some out ← podStatsOf s.move.seatKey ns then
+        if statNat out "repl_read_source_eligible" == some 1 then synced := [s.move.seatKey]
   let obs : Rebalance.Obs :=
     { nowMs := wall, pods := layout, closed, paused,
       stable := stab.stable cfg now, handover := hoObs, synced }
@@ -961,6 +964,10 @@ private def runPlacementRebalance (crName ns : String) (stateRef : IO.Ref FlareC
   -- a pass that is not the lease holder's reports what the record says and does nothing
   rebalanceRecordRef.set (if leader then rec' else persisted)
   rebalancePhiRef.set phiNow
+  -- the series are written here, with the pass that decided them: the domains check
+  -- runs only every 30 s and would show the layout of an earlier pass (CI 49005486721:
+  -- Φ = [0, 1] was read 36 s after the handover had made it [0, 0])
+  metrics.rebalanceSamples.set (PlacementDomains.rebalanceSamples (if leader then rec' else persisted) phiNow)
   unless leader do return
   -- persist BEFORE acting (every step is idempotent on the observed layout, so a
   -- crash between the two is a repeat, never a second move)
@@ -1031,7 +1038,10 @@ private def runPlacementRebalance (crName ns : String) (stateRef : IO.Ref FlareC
                     && (e.v1.isNone || e.vBack.isSome || e.noRollback)
     let okMaster := (st.lookupNode src).any fun n => n.role == FlareRole.Master && n.state == FlareState.Active && n.partition == Int.ofNat p
     let succOk := (st.lookupNode dst).any fun n => n.role == FlareRole.Slave && n.state == FlareState.Active && n.partition == Int.ofNat p
-    if handoverLoaded && free && okMaster && succOk then
+    -- the old master becomes a proxy: the partition needs minCopies + 1 Active copies now
+    -- (the successor, the old master and the extra slave the step seated first)
+    let copiesOk := decide (Rebalance.activeCopies layout p ≥ cfg.minCopies + 1)
+    if handoverLoaded && free && okMaster && succOk && copiesOk then
       let t ← IO.monoMsNow
       let uid := ((pods.find? fun q => q.toNodeKey == src).map (·.uid)).getD ""
       let entry : Handover.Entry :=
@@ -1041,7 +1051,7 @@ private def runPlacementRebalance (crName ns : String) (stateRef : IO.Ref FlareC
       IO.eprintln s!"[flare-operator] placement rebalance: ordered handover requested, partition {p} {src} -> {dst}"
       Bridge.emitEvent crName ns "PlacementStepStarted" s!"{rec'.reason}" false
     else
-      IO.eprintln s!"[flare-operator] placement rebalance: the handover of partition {p} ({src} -> {dst}) cannot be requested now (ledger loaded {handoverLoaded}, free {free}, master Active {okMaster}, successor Active {succOk}); asked again next pass"
+      IO.eprintln s!"[flare-operator] placement rebalance: the handover of partition {p} ({src} -> {dst}) cannot be requested now (ledger loaded {handoverLoaded}, free {free}, master Active {okMaster}, successor Active {succOk}, {cfg.minCopies + 1} Active copies {copiesOk}); asked again next pass"
 
 /-- The durable-count gate (S1: no emission): every 60 s, read the readers'
     evidence (pod stats `count_cap`, the digest table, the template / rollback /
@@ -4172,7 +4182,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   let heldKeys := heldKeys ++ moveHeld.filter (fun k => !heldKeys.contains k)
   runMoveReadiness crName ns metrics leaseHeldNow
   runPlacementSpread crName ns stateRef (← crdRef.get).spec.partitions (← crdRef.get).spec.placement metrics leaseHeldNow
-  runPlacementRebalance crName ns stateRef (← crdRef.get).spec.placement leaseHeldNow
+  runPlacementRebalance crName ns stateRef (← crdRef.get).spec.placement metrics leaseHeldNow
     (!(← ledgerRef.get).entries.isEmpty || (← handoverActiveRef.get) || !heldKeys.isEmpty) (← trippedRef.get)
   runCountGate crName ns leaseHeldNow
   nodeGuardRepairRef.set ((← ledgerRef.get).entries.filterMap (·.nodeKey))

@@ -220,6 +220,10 @@ structure OperatorMetrics where
   -- flare_operator_placement_<name>.
   placementSamples : IO.Ref (List (String × String × Float))
 
+  -- The placement rebalance's own series (state, plan size, steps, Φ), written by
+  -- the rebalance pass itself so they are never older than its last decision.
+  rebalanceSamples : IO.Ref (List (String × String × Float))
+
   -- Counter: cluster-replication migrations aborted because a partition master
   -- changed (failover/promotion) mid-migration. The operator NEVER blocks
   -- source-cluster failover; it fail-safe aborts the migration instead (a
@@ -266,6 +270,7 @@ def initMetrics : IO OperatorMetrics := do
   let duplicateMasterDown ← IO.mkRef 0.0
   let nodeRoles ← IO.mkRef ([] : List NodeRoleSample)
   let placementSamples ← IO.mkRef ([] : List (String × String × Float))
+  let rebalanceSamples ← IO.mkRef ([] : List (String × String × Float))
   let topologyBehindNodes ← IO.mkRef 0.0
   let topologyAheadNodes ← IO.mkRef 0.0
   let topologyUnknownNodes ← IO.mkRef 0.0
@@ -342,6 +347,7 @@ def initMetrics : IO OperatorMetrics := do
     migrationAborted := { value := migrationAborted }
     nodeRoles := nodeRoles
     placementSamples := placementSamples
+    rebalanceSamples := rebalanceSamples
   }
 
 /-! ## Metric Update Functions -/
@@ -589,7 +595,7 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ formatNodeRoles labels (← metrics.nodeRoles.get)
 
   -- declared failure domains: per-partition placement series
-  output := output ++ formatPlacementSamples labels (← metrics.placementSamples.get)
+  output := output ++ formatPlacementSamples labels ((← metrics.placementSamples.get) ++ (← metrics.rebalanceSamples.get))
 
   -- Replica divergence: |master - slave| / master from the last probe (gauge)
   output := output ++ "# HELP flare_operator_replica_key_delta Largest master-to-slave curr_items gap as a fraction of the master's count (coarse divergence signal; equal counts do not prove equal content)\n"

@@ -58,6 +58,7 @@
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
+import FlareOperator.E2E.LogCapture
 import FlareOperator.E2E.Setup
 import FlareOperator.E2E.WithheldRetry
 
@@ -65,6 +66,7 @@ namespace FlareOperator.E2E.Tests.TopologyAuthority
 
 open FlareOperator.E2E
 open FlareOperator.E2E.Helpers
+open FlareOperator.E2E.LogCapture
 open FlareOperator.E2E.Setup
 open FlareOperator.Kubectl
 open FlareOperator.K8s
@@ -153,11 +155,15 @@ private def operatorRestarts : IO (Option Nat) := do
     from the release, reading the previous container's log as well once the
     restart count moved, until the fence for the held version is seen or the
     window closes. -/
-private def fenceEvidence (held restarts0 : Nat) (windowSec : Nat := 60) : IO String := do
+private def fenceEvidence (cap : Capture) (held restarts0 : Nat) (windowSec : Nat := 60) : IO String := do
   let label := s!"app={cfg.operatorName}"
   let mut acc := ""
   let mut elapsed := 0
   while elapsed < windowSec do
+    -- The captured stream is the whole operator log of every container
+    -- generation since the test began (no 400-line tail); the live reads
+    -- stay as a second source in case the capture itself broke.
+    let streamed ← cap.operatorText
     let cur ← kubectlLogsLabel label cfg.«namespace» 400
     let prev ← do
       if ((← operatorRestarts).getD 0) > restarts0 then
@@ -165,7 +171,7 @@ private def fenceEvidence (held restarts0 : Nat) (windowSec : Nat := 60) : IO St
         | .ok out => pure out
         | .error _ => pure ""
       else pure ""
-    acc := acc ++ "\n" ++ prev ++ "\n" ++ cur
+    acc := acc ++ "\n" ++ streamed ++ "\n" ++ prev ++ "\n" ++ cur
     if containsSubstr acc s!"→ v{held})" then break
     IO.sleep 2000
     elapsed := elapsed + 2
@@ -223,8 +229,14 @@ private def barrierHeldVersion : IO (Option Nat) := do
     polls for `release`, and if the file is removed again before its next
     poll it waits out the full 120s ceiling. The operator deletes `reached`
     on its way out, so that file disappearing is the confirmation. -/
-private def releaseAndWait : IO Unit := do
-  discard <| opExec s!"touch {barrierDir}/release"
+private def releaseAndWait (pod : Option String := none) : IO Unit := do
+  -- With the pod already resolved the release is ONE kubectl call: the
+  -- lease keeper may end the process on seeing a foreign holder (at most
+  -- 5 s after the takeover), and a release that lost that race cannot
+  -- produce the fence line it is waiting for.
+  match pod with
+  | some p => discard <| kubectl ["exec", "-n", cfg.«namespace», p, "--", "sh", "-c", s!"touch {barrierDir}/release"]
+  | none => discard <| opExec s!"touch {barrierDir}/release"
   for _ in [0:60] do
     match ← opExec s!"test -f {barrierDir}/reached && echo held || echo free" with
     | .ok out => if containsSubstr out "free" then break
@@ -596,97 +608,115 @@ def suite : TestSuite := {
 
     { name := "lease taken by another identity: the pass fences, the process exits, and the restarted leader re-applies the topology"
       run := do
-        match ← survivorAndVictim with
-        | none => return .fail "need two flared pods"
-        | some (survivor, _) =>
-        match ← getPodIp survivor cfg.«namespace» with
-        | none => return .fail s!"no IP for {survivor}"
-        | some survivorIp =>
-          match ← flaredStat survivorIp "node_map_version" with
-          | none => return .fail "could not read the survivor's node_map_version"
-          | some v0 =>
-            match ← stopOnePassBeforeLeaseCheck 60 with
-            | .error e => ensureBarrierClear; return .fail e
-            | .ok held =>
-              IO.eprintln s!"# pass held at the pre-send point with version {held}; taking the lease away now"
-              let patch := "{\"spec\":{\"holderIdentity\":\"e2e-foreign-holder\",\"leaseDurationSeconds\":600,\"renewTime\":\"2999-01-01T00:00:00.000000Z\"}}"
-              match ← kubectlPatch "lease" leaseName cfg.«namespace» patch with
-              | .error e => ensureBarrierClear; return .fail s!"could not take the lease: {e}"
-              | .ok _ =>
+        -- Every pod's log is followed with timestamps from here on (and the lease
+        -- and restart count are sampled), so a miss of the fence line can be told
+        -- from a pass that did not fence (CI 48990037068).
+        let cap ← LogCapture.start cfg.«namespace» leaseName cfg.operatorName "takeover-test8"
+        try
+          match ← survivorAndVictim with
+          | none => return .fail "need two flared pods"
+          | some (survivor, _) =>
+          match ← getPodIp survivor cfg.«namespace» with
+          | none => return .fail s!"no IP for {survivor}"
+          | some survivorIp =>
+            match ← flaredStat survivorIp "node_map_version" with
+            | none => return .fail "could not read the survivor's node_map_version"
+            | some v0 =>
+              match ← stopOnePassBeforeLeaseCheck 60 with
+              | .error e => ensureBarrierClear; return .fail e
+              | .ok held =>
+                IO.eprintln s!"# pass held at the pre-send point with version {held}; taking the lease away now"
+                cap.mark s!"pass held at the barrier (v{held})"
+                cap.snapshot "before-takeover"
+                -- everything the release needs is read BEFORE the lease changes
                 let restarts0 := (← operatorRestarts).getD 0
-                releaseAndWait
-                -- The fence line may be in the container this pass ran in,
-                -- which the designed exit replaces; read across the restart.
-                let log ← fenceEvidence held restarts0
-                let v1 ← flaredStat survivorIp "node_map_version"
-                ensureBarrierClear
-                -- Authority goes back (this harness runs one operator
-                -- replica) on EVERY path below, so a failed assertion never
-                -- leaves a cluster nobody owns — but only after the exit has
-                -- been observed or ruled out: the process notices the foreign
-                -- holder at its next lease check, and deleting the lease
-                -- before that turns "lost to another identity" into
-                -- "unreadable", which is the read-failure branch (test 4),
-                -- not an exit. The first cut deleted it right after a fixed
-                -- 8s sleep and only passed because 8s outlasted the tick.
-                let restoreAuthority : IO Unit := do
-                  match ← kubectl ["delete", "lease", leaseName, "-n", cfg.«namespace»] with
-                  | .error e => IO.eprintln s!"# WARNING: could not delete the lease to restore authority: {e}"
-                  | .ok out => IO.eprintln s!"# lease deleted to restore authority: {out.trim}"
-                if !containsSubstr log s!"LEASE FENCE" then
+                let opPod := (← getPodNames s!"app={cfg.operatorName}" cfg.«namespace»).head?
+                let patch := "{\"spec\":{\"holderIdentity\":\"e2e-foreign-holder\",\"leaseDurationSeconds\":600,\"renewTime\":\"2999-01-01T00:00:00.000000Z\"}}"
+                cap.mark "patching the lease to e2e-foreign-holder"
+                match ← kubectlPatch "lease" leaseName cfg.«namespace» patch with
+                | .error e => ensureBarrierClear; return .fail s!"could not take the lease: {e}"
+                | .ok _ =>
+                  cap.mark "lease patched; releasing the held pass"
+                  let releaseAt ← nowStamp
+                  releaseAndWait opPod
+                  cap.mark "release confirmed (barrier file gone)"
+                  cap.snapshot "after-release"
+                  -- The fence line may be in the container this pass ran in,
+                  -- which the designed exit replaces; read across the restart.
+                  let log ← fenceEvidence cap held restarts0
+                  cap.snapshot "after-evidence-window"
+                  let v1 ← flaredStat survivorIp "node_map_version"
+                  ensureBarrierClear
+                  -- Authority goes back (this harness runs one operator
+                  -- replica) on EVERY path below, so a failed assertion never
+                  -- leaves a cluster nobody owns — but only after the exit has
+                  -- been observed or ruled out: the process notices the foreign
+                  -- holder at its next lease check, and deleting the lease
+                  -- before that turns "lost to another identity" into
+                  -- "unreadable", which is the read-failure branch (test 4),
+                  -- not an exit. The first cut deleted it right after a fixed
+                  -- 8s sleep and only passed because 8s outlasted the tick.
+                  let restoreAuthority : IO Unit := do
+                    match ← kubectl ["delete", "lease", leaseName, "-n", cfg.«namespace»] with
+                    | .error e => IO.eprintln s!"# WARNING: could not delete the lease to restore authority: {e}"
+                    | .ok out => IO.eprintln s!"# lease deleted to restore authority: {out.trim}"
+                  if !containsSubstr log s!"LEASE FENCE" || !containsSubstr log s!"→ v{held})" then
+                    cap.printExcerpt releaseAt 20
+                    let why ← cap.verdict held
+                    IO.eprintln s!"# timeline verdict: {why}"
+                    restoreAuthority
+                    if !containsSubstr log s!"LEASE FENCE" then
+                      return .fail s!"the resumed pass never reported the fence for v{held}; it may have crashed, timed out or exited before the check — no suppression is proved ({why})"
+                    return .fail s!"a fence line exists but not for the pass that was held (v{held}) ({why})"
+                  if heldPassBroadcast log held then
+                    restoreAuthority
+                    return .fail s!"the pass both fenced and broadcast v{held}"
+                  if v1 != some v0 then
+                    restoreAuthority
+                    return .fail s!"survivor's version moved while the lease was foreign: {v0} -> {v1}"
+                  -- Losing the lease ENDS the process ("LOST LEASE -- exiting"),
+                  -- so nothing in that operator's memory can retry: the
+                  -- requirement here is that the exit really happens (kubelet
+                  -- restarts the container) and that authority returning
+                  -- restores a correctly applied topology, whoever publishes
+                  -- it. The in-process retry is asserted in the read-failure
+                  -- test below, where the process survives.
+                  let exited ← waitForCondition "operator container restarted after losing the lease" 180 do
+                    return ((← operatorRestarts).getD 0) > restarts0
+                  if !exited then
+                    match ← kubectl ["get", "pods", "-n", cfg.«namespace», "-o", "wide"] with
+                    | .ok out => IO.eprintln s!"# pods at failure:\n{out}"
+                    | .error _ => pure ()
+                    match ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 15 with
+                    | out => IO.eprintln s!"# operator tail at failure:\n{out}"
+                    restoreAuthority
+                    return .fail s!"the operator logged the fence but did not exit: restartCount stayed at {restarts0} for 180s (a process that neither leads nor exits leaves the cluster unowned)"
+                  -- The exit is observed; the restarted process is waiting in
+                  -- phase 1 on a lease that never expires. Give it back.
                   restoreAuthority
-                  return .fail s!"the resumed pass never reported the fence for v{held}; it may have crashed, timed out or exited before the check — no suppression is proved"
-                if !containsSubstr log s!"→ v{held})" then
-                  restoreAuthority
-                  return .fail s!"a fence line exists but not for the pass that was held (v{held})"
-                if heldPassBroadcast log held then
-                  restoreAuthority
-                  return .fail s!"the pass both fenced and broadcast v{held}"
-                if v1 != some v0 then
-                  restoreAuthority
-                  return .fail s!"survivor's version moved while the lease was foreign: {v0} -> {v1}"
-                -- Losing the lease ENDS the process ("LOST LEASE -- exiting"),
-                -- so nothing in that operator's memory can retry: the
-                -- requirement here is that the exit really happens (kubelet
-                -- restarts the container) and that authority returning
-                -- restores a correctly applied topology, whoever publishes
-                -- it. The in-process retry is asserted in the read-failure
-                -- test below, where the process survives.
-                let exited ← waitForCondition "operator container restarted after losing the lease" 180 do
-                  return ((← operatorRestarts).getD 0) > restarts0
-                if !exited then
-                  match ← kubectl ["get", "pods", "-n", cfg.«namespace», "-o", "wide"] with
-                  | .ok out => IO.eprintln s!"# pods at failure:\n{out}"
-                  | .error _ => pure ()
-                  match ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 15 with
-                  | out => IO.eprintln s!"# operator tail at failure:\n{out}"
-                  restoreAuthority
-                  return .fail s!"the operator logged the fence but did not exit: restartCount stayed at {restarts0} for 180s (a process that neither leads nor exits leaves the cluster unowned)"
-                -- The exit is observed; the restarted process is waiting in
-                -- phase 1 on a lease that never expires. Give it back.
-                restoreAuthority
-                let relead ← waitForCondition "restarted operator acquired the lease" 120 do
-                  let fresh ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 400
-                  return containsSubstr fresh "phase 2: acquired lease"
-                if !relead then
-                  return .fail "the restarted operator did not report acquiring the lease within 120s"
-                let back ← waitForCondition "topology re-applied after leadership is restored" 240 do
-                  return (← topologyApplied).toOption.isSome
-                if !back then
-                  -- Say WHY, with the state that decides it: guessing at this
-                  -- from a bare assertion cost two runs already.
-                  match ← kubectl ["get", "pods", "-n", cfg.«namespace», "-o", "wide"] with
-                  | .ok out => IO.eprintln s!"# pods at failure:\n{out}"
-                  | .error _ => pure ()
-                  match ← kubectl ["get", "lease", leaseName, "-n", cfg.«namespace», "-o", "yaml"] with
-                  | .ok out => IO.eprintln s!"# lease at failure:\n{out}"
-                  | .error e => IO.eprintln s!"# lease at failure: absent ({e})"
-                  match ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 40 with
-                  | out => IO.eprintln s!"# operator tail at failure:\n{out}"
-                  match ← topologyApplied with
-                  | .error why => return .fail s!"topology was not re-applied after restoring leadership: {why}"
-                  | .ok _ => return .fail "topology check flapped"
-                return .pass },
+                  let relead ← waitForCondition "restarted operator acquired the lease" 120 do
+                    let fresh ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 400
+                    return containsSubstr fresh "phase 2: acquired lease"
+                  if !relead then
+                    return .fail "the restarted operator did not report acquiring the lease within 120s"
+                  let back ← waitForCondition "topology re-applied after leadership is restored" 240 do
+                    return (← topologyApplied).toOption.isSome
+                  if !back then
+                    -- Say WHY, with the state that decides it: guessing at this
+                    -- from a bare assertion cost two runs already.
+                    match ← kubectl ["get", "pods", "-n", cfg.«namespace», "-o", "wide"] with
+                    | .ok out => IO.eprintln s!"# pods at failure:\n{out}"
+                    | .error _ => pure ()
+                    match ← kubectl ["get", "lease", leaseName, "-n", cfg.«namespace», "-o", "yaml"] with
+                    | .ok out => IO.eprintln s!"# lease at failure:\n{out}"
+                    | .error e => IO.eprintln s!"# lease at failure: absent ({e})"
+                    match ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 40 with
+                    | out => IO.eprintln s!"# operator tail at failure:\n{out}"
+                    match ← topologyApplied with
+                    | .error why => return .fail s!"topology was not re-applied after restoring leadership: {why}"
+                    | .ok _ => return .fail "topology check flapped"
+                  return .pass
+        finally cap.finish },
 
     { name := "lease unreadable: the stopped pass fails closed and does not send"
       run := do

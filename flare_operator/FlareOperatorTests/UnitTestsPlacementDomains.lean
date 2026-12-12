@@ -168,8 +168,16 @@ def results : List (String × Bool) := Id.run do
               unresolved nodeSoft [ser 2 0 1] 2 none_ == [{ partition := 0, domain := "node", mode := "soft", reason := "NoValidPlacement" }])]
   r := r ++ [("unresolved (D4): hostname hard, the same → emitted",
               (unresolved nodeHard [ser 2 0 1] 2 none_).length == 1)]
-  r := r ++ [("unresolved: hostname soft, 3 seats A, A, B, avoidable → emitted as RawViolation (the alert needs distinct < 2, so it is a warning)",
-              unresolved nodeSoft [ser 3 0 2] 2 all_ == [{ partition := 0, domain := "node", mode := "soft", reason := "RawViolation" }])]
+  r := r ++ [("unresolved: hostname soft, 3 seats A, A, B, avoidable and the rebalance has no move → emitted as LocalOptimum (the alert needs distinct < 2, so it is a warning)",
+              unresolved nodeSoft [ser 3 0 2] 2 all_ == [{ partition := 0, domain := "node", mode := "soft", reason := "LocalOptimum" }])]
+  r := r ++ [("unresolved: the rebalance's own reasons are the series' reasons (Halted, BoundExceeded)",
+              (unresolved nodeHard [ser 2 0 1] 2 all_ (some "Halted")).map (·.reason) == ["Halted"]
+              && (unresolved nodeHard [ser 2 0 1] 2 all_ (some "BoundExceeded")).map (·.reason) == ["BoundExceeded"])]
+  r := r ++ [("unresolved: a fixable violation under a noticed / running plan (no reason) is not emitted, hard or soft, all on one node or not",
+              (unresolved nodeHard [ser 2 0 1] 2 all_ none).isEmpty && (unresolved nodeSoft [ser 3 0 2] 2 all_ none).isEmpty
+              && (unresolved nodeSoft [ser 2 0 1] 2 all_ none).isEmpty)]
+  r := r ++ [("unresolved: NoValidPlacement is emitted whatever the rebalance says (nothing to plan)",
+              (unresolved nodeHard [ser 2 0 1] 2 none_ none).map (·.reason) == ["NoValidPlacement"])]
   r := r ++ [("unresolved: hostname soft, 3 seats A, A, B, impossible (r >= 2) → silent",
               (unresolved nodeSoft [ser 3 0 2] 2 none_).isEmpty)]
   r := r ++ [("unresolved: hostname hard, 3 seats A, A, B, impossible → emitted",

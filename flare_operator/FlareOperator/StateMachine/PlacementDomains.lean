@@ -11,15 +11,17 @@
   `unknown_seats`, so a consumer can never take "the known seats are colocated"
   for "all copies are colocated" (D6).
 
-  `unresolved` is, for now, the RAW violation: the automatic rebalance that
-  would resolve a violation is not in yet, so every raw violation that meets the
-  emission rule below is "unresolved" with the reason `RawViolation` (or
-  `NoValidPlacement` when no layout of the observed nodes avoids it). When the
-  rebalance lands the reasons become LocalOptimum / Halted / BoundExceeded and a
-  violation under a running plan stops being emitted.
+  `unresolved` is a raw violation that the automatic rebalance (Rebalance.lean)
+  does not resolve: `NoValidPlacement` when no layout of the observed nodes
+  avoids it, else the rebalance's own reason: LocalOptimum (no move that
+  strictly lowers the potential exists), Halted (a plan was discarded too often
+  or a move timed out) or BoundExceeded (the violation outlived
+  resolveBoundSeconds). While a plan is noticed, running or waiting inside its
+  bound there is no reason, and a fixable violation under it is not emitted.
 -/
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.StateMachine.Placement
+import FlareOperator.StateMachine.Rebalance
 
 namespace FlareOperator.PlacementDomains
 
@@ -104,8 +106,10 @@ structure Unresolved where
     even when no layout avoids it (D4). `avoidable p`: some assignment of the
     observed nodes avoids p's violation (`Placement.evaluate`; for a zone, more
     than one zone exists). The reason is `NoValidPlacement` when it is not
-    avoidable, else `RawViolation` (the rebalance is not in yet). -/
-def unresolved (d : Domain) (ss : List Series) (nd : Nat) (avoidable : Nat → Bool) : List Unresolved :=
+    avoidable, else `rebal` (the rebalance's reason; `none` = a plan is under
+    way and the violation is not emitted). -/
+def unresolved (d : Domain) (ss : List Series) (nd : Nat) (avoidable : Nat → Bool)
+    (rebal : Option String := some "LocalOptimum") : List Unresolved :=
   ss.filterMap fun s =>
     if s.unknown > 0 || s.shortfall nd == 0 then none
     else
@@ -115,10 +119,14 @@ def unresolved (d : Domain) (ss : List Series) (nd : Nat) (avoidable : Nat → B
         | .hard => true
         | .soft => avoid || (d.name == "node" && s.allOnOne)
         | .off => false
-      if emit then
-        some { partition := s.partition, domain := d.name, mode := d.mode.toString,
-               reason := if avoid then "RawViolation" else "NoValidPlacement" }
-      else none
+      -- a violation that a plan can fix is not unresolved until the plan gives up
+      let reason := if avoid then rebal else some "NoValidPlacement"
+      match reason with
+      | some why =>
+        if emit then
+          some { partition := s.partition, domain := d.name, mode := d.mode.toString, reason := why }
+        else none
+      | none => none
 
 /-! ## Conditions -/
 
@@ -175,18 +183,18 @@ private def lbl (p : Nat) (d : String) : String := s!"partition=\"{p}\",domain=\
       seats; ABSENT when there is none (a single-copy partition has r = 1 by
       definition and would pin the minimum at 1);
     - `unavoidable`: 1 when some partition has a violation no layout avoids;
-    - `unresolved`: the rule of `unresolved` (raw violation for now);
+    - `unresolved`: the rule of `unresolved` (reason: NoValidPlacement or the rebalance's);
     - `domain_unknown_pods`: scheduled pods whose node lacks the label. -/
 def samples (doms : List Domain) (state : FlareClusterState) (numPartitions : Nat)
     (values : String → List (String × String)) (scheduled : List (String × String))
-    (avoidable : String → Nat → Bool) : List Sample :=
+    (avoidable : String → Nat → Bool) (rebal : Option String := some "LocalOptimum") : List Sample :=
   doms.flatMap fun d =>
     let vs := values d.name
     let ss := series state vs d.name numPartitions
     let nd := observedValues vs
     let located := ss.filter (·.seats ≥ 1)
     let multi := (ss.filter fun s => s.seats ≥ 2).map (·.distinct)
-    let unres := unresolved d ss nd (avoidable d.name)
+    let unres := unresolved d ss nd (avoidable d.name) rebal
     located.flatMap (fun s => [
       ("partition_seats", lbl s.partition d.name, s.seats.toFloat),
       ("partition_distinct_domains", lbl s.partition d.name, s.distinct.toFloat)])
@@ -199,6 +207,18 @@ def samples (doms : List Domain) (state : FlareClusterState) (numPartitions : Na
     ++ unres.map (fun u => ("unresolved",
          s!"partition=\"{u.partition}\",domain=\"{u.domain}\",mode=\"{u.mode}\",reason=\"{u.reason}\"", 1.0))
     ++ [("domain_unknown_pods", s!"domain=\"{d.name}\"", (unknownPods scheduled vs).length.toFloat)]
+
+/-- The rebalance's own series (design 8.8): the state as a one-hot gauge, the
+    plan's size, the steps done, the plans discarded (cumulative, from the
+    persisted record so a restart does not reset them) and the potential. -/
+def rebalanceSamples (r : Rebalance.Record) (phiNow : List Nat) : List Sample :=
+  let states := ["Idle", "Planned", "Executing", "Waiting", "Paused", "Unresolved"]
+  states.map (fun st => ("rebalance_state", s!"state=\"{st}\"", if r.state == st then 1.0 else 0.0))
+  ++ [("rebalance_plan_steps", "", ((r.plan.map fun (pl : Rebalance.Plan) => pl.steps.length).getD 0).toFloat),
+      ("rebalance_steps_done_total", "", r.stepsDone.toFloat),
+      ("rebalance_plans_total", "", r.plansTotal.toFloat),
+      ("rebalance_discards_total", "", r.discardsTotal.toFloat)]
+  ++ (phiNow.zipIdx.map fun (v, i) => ("rebalance_phi", s!"level=\"{i}\"", v.toFloat))
 
 /-! ## Template drift (2.1.2) -/
 

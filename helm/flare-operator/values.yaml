@@ -248,11 +248,16 @@ cluster:
   # stays free; the pass resumes at a later check. Dynamic (SIGHUP), e.g.
   # {blobCompactPercent: 30, blobCompactMinMb: 256}.
   # The live WAL (flared rocksdb-max-total-wal-size-mb, default 256, not a chart
-  # key): the unflushed WAL. Past it every column family is flushed. It is
+  # key): the unflushed WAL. Past it a flush of every column family is
+  # scheduled; it is a soft threshold, not a cap: while the flush is slow the
+  # live WAL grows past it (measured 1.01x when the flush keeps up, up to 1.66x
+  # = 425 MB with every flush slowed by 20 s; plan for bound + maxWriteBufferNumber
+  # x writeBufferSizeMb = 448 MiB at the defaults, flare_node_rocksdb_live_wal_bytes
+  # shows it). It is
   # above 3 memtables of 64 MB so the memtable decides when to flush; a 16 MB
   # bound (the default before) made 16 MB L0 files and L0 reached the 36 files
-  # that stop writes. On tmpfs the live WAL is RAM, up to 256 MiB on top of the
-  # memtables. If you raise writeBufferSizeMb or maxWriteBufferNumber the
+  # that stop writes. On tmpfs the live WAL is RAM, about 448 MiB at the peak (not
+  # 256) on top of the memtables. If you raise writeBufferSizeMb or maxWriteBufferNumber the
   # product is what the bound should stay above. Write stalls are exported as
   # flare_node_rocksdb_write_stopped / _write_stall_micros_total /
   # _cf_default_l0_files / _cf_default_stall_stops_total (docs/RUNBOOK.md,

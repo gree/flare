@@ -1497,16 +1497,26 @@ its partition), so act before it: size the limit by the rule above (raise
 lower the cache sizes.
 
 **Live WAL (`rocksdb-max-total-wal-size-mb`, flared default 256).** The WAL
-that has not been flushed yet. Past this size flared's RocksDB flushes every
-column family and starts a new WAL file; a `kill -9` replays at most this
-much. Since 256 is above 3 memtables of 64 MB the memtable, not this bound,
+that has not been flushed yet. Past this size flared's RocksDB *schedules a
+flush* of every column family and starts a new WAL file. **It is a soft
+threshold, not a cap**: while that flush is slow or cannot run (disk slow, flush
+slot busy, memtables full) the live WAL keeps growing, up to the memtable limit
+where writes stop. Measured (`docs/rocksdb-write-stall.md`): 1.01 x the bound when
+the flush keeps up (10x load for 15 min, saturating load), up to **425 MB (1.66 x)**
+with every flush slowed by 20 s, and 270-420 MB even with a 16-64 MB bound. Size the
+live WAL as `bound + maxWriteBufferNumber x writeBufferSizeMb` (448 MiB at the
+defaults, **1.75 x the bound**), and a `kill -9` replays that peak, not the
+bound. Since 256 is above 3 memtables of 64 MB the memtable, not this bound,
 decides when to flush: L0 files are full memtables. Before 2026-12 the default
 was 16 MB, every flush was 16 MB and L0 grew four times as fast (22-26k sets/s
 of 650 B: 35 of the 36 files that stop writes, against 13 at 128 MB and up).
 Keep it at or above `maxWriteBufferNumber × writeBufferSizeMb` when those are
-raised. What it costs: disk, **on tmpfs RAM** (add it to the floor above, at
-most 256 MiB), and replay time after a kill -9 (about 5 s per GB measured with
-64 MB memtables). A follower's poll reads one WAL file, which ends with its
+raised. What it costs: disk, **on tmpfs RAM** (add the peak above, 448 MiB at the
+defaults, to the floor above; not 256), and replay time after a kill -9 (about
+5 s per GB of the peak, measured with 64 MB memtables). `flare_node_rocksdb_live_wal_bytes`
+is the live WAL on disk (gauge; a peak between two scrapes is missed): alert when it
+stays above 1.75 x the bound, the flush is stuck (see `rocksdb_running_flushes`,
+`rocksdb_write_stopped`). A follower's poll reads one WAL file, which ends with its
 memtable, so a bigger bound does not slow it further (about 55 ms against 20
 ms at 16 MB, 5k sets/s). The archive above is separate and unchanged: archived
 files are purged by `walSizeLimitMb` / `walTtlSeconds` when a flush runs, and a
@@ -1528,6 +1538,7 @@ is large. The stats, read from DB properties (no cost per write):
 | `rocksdb_cf_<cf>_stall_{delays,stops}_total` | slowdowns / stops since start, all causes |
 | `rocksdb_cf_<cf>_stall_{l0,memtable,compaction}_{delays,stops}_total` | the same by cause: L0 file count, memtables full (the flush is behind: disk), pending compaction bytes |
 | `rocksdb_pending_compaction_bytes`, `rocksdb_running_compactions`, `rocksdb_running_flushes` | what the stall waits on |
+| `rocksdb_live_wal_bytes`, `rocksdb_live_wal_files` | the live WAL on disk (the bound is a soft threshold; this is what tmpfs holds and a kill -9 replays) |
 
 `increase(flare_node_rocksdb_cf_default_stall_stops_total[1h]) > 0` is a write
 that stopped; `l0_files` approaching 36 is the warning before it. Stops by

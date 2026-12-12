@@ -1449,9 +1449,15 @@ public:
 	// flushed otherwise (the replication meta family keeps the WAL alive).
 	// The poll re-reads one WAL file, and a file ends with its memtable: a
 	// bound of 256 MB or 1 GB costs a poll no more than 64 MB does (about
-	// 55 ms against 20 ms at 16 MB, a follower, 5k sets/s). A kill -9 replays
-	// at most this much WAL (about 5 s per GB at 64 MB memtables; 20 s per GB
-	// with one huge memtable); on tmpfs it is memory. Before open(); 0 =
+	// 55 ms against 20 ms at 16 MB, a follower, 5k sets/s). The bound is
+	// a SOFT threshold: passing it only schedules a flush, and while the flush
+	// is slow the live WAL keeps growing until the memtable limit stops writes
+	// (measured: 1.01 x the bound with a flush that keeps up, up to 1.66 x =
+	// 425 MB with every flush 20 s slower; budget bound + maxWriteBufferNumber
+	// x write buffer, 448 MB at the defaults; write_stall_stats() has the live
+	// size). A kill -9 replays the live WAL of that moment (about 5 s per GB at
+	// 64 MB memtables; 20 s per GB with one huge memtable); on tmpfs it is
+	// memory. Before open(); 0 =
 	// RocksDB's own default. Archived WALs (TTL / size limit) are unaffected.
 	void set_max_total_wal_size_mb(uint64_t mb) {
 		this->_max_total_wal_size_mb = mb;

@@ -9,6 +9,12 @@ planned, convergent process (8: potential function, termination and target
 proofs, no-undo, hysteresis, one step at a time, plan in CR status, pause);
 the CRITICAL alert repositioned as "not resolved by the rebalance" (5, 8.8);
 `minDomains` added, default off (6).
+Revision 4 (user requirement, 2026-12-12): zone handling is **declared, never
+inferred from node labels**. The chart's `zoneSpread` / `hostnameSpread` (already
+used for the pods' topologySpreadConstraints) are passed to the FlareCluster as
+`spec.placement.failureDomains`; cost, assignment, rebalance, metrics, alerts and
+logs consider only declared domains, and `hard` / `soft` decide how strongly
+(2.1, and its effects in 3-5, 8, 9-11).
 
 ## 0. Summary
 
@@ -34,6 +40,12 @@ the CRITICAL alert repositioned as "not resolved by the rebalance" (5, 8.8);
      planned, and converges). Section 8: it executes only moves that strictly
      decrease a lexicographic potential, one step at a time, from a plan
      recorded in the CR status.
+- **Declared failure domains (rev 4).** What to spread over is configuration:
+  `spec.placement.failureDomains`, rendered from the same chart values as the
+  pods' topologySpreadConstraints (2.1). A domain with mode `off` (e.g. zone in a
+  single-AZ cluster) is invisible to cost, rebalance, metrics, alerts and logs;
+  `soft` is a preference that is acted on only when avoidable and never pages;
+  `hard` must be met when possible and pages (critical) when it cannot be.
 - **Safety is never traded for placement** (section 7): placement only orders or
   narrows candidates the existing gates (R3 eligibility, lossless handover,
   `minCopies`, promotion evidence) already accept.
@@ -60,21 +72,151 @@ partitions x 3 copies = 60 pods on 6 nodes, 10 pods per node).
 
 - A **seat** is a Master or Slave entry of the node map that is not Down and has
   `partition >= 0` (`Placement.isSeat`). A Proxy holds no copy.
-- `node(pod)` is `spec.nodeName` (`Bridge.podNodes`); `zone(node)` is the
-  `topology.kubernetes.io/zone` label (`Bridge.podZones`). Unknown node
-  (Pending pod, tests, kind without info) means no preference, as today.
+- A **failure domain** is a node label key with a declared mode (2.1). The value
+  of domain `d` for a pod is the label `d.key` of the node the pod runs on
+  (`Bridge.podNodes` gives the node; `Bridge.podZones` generalises to
+  `podDomainValue key`). For `kubernetes.io/hostname` this is the label value, not
+  `spec.nodeName`, so the operator and the scheduler (which spreads on the same
+  key) agree on what "the same domain" means. Unknown value (Pending pod, node
+  without the label, tests, kind without labels) means **unknown**: no
+  preference and no cost in that domain (2.1.3), as today for an unknown node.
 - **Durability rule (hard goal).** For every partition p, the seats of p are on
   pairwise different nodes. Redundancy of p is
   `r(p) = number of distinct nodes among p's seats` (and `rz(p)` for zones). A
   single node failure leaves `copies(p) - (copies of p on that node)` copies.
+  The rule exists for each declared domain `d` with `mode != off`: `r_d(p)` is
+  the number of distinct values of `d` among p's seats (`r(p)` is the hostname
+  one). A domain that is not declared, or is `off`, has no rule.
 - **Master spread (soft goal).** Masters of different partitions on different
-  nodes. This is load and blast radius (one node failure fails over as few
+  nodes (hostname domain; absent when hostname is `off`). This is load and blast radius (one node failure fails over as few
   partitions as possible), not durability.
 - Key observation: **promotion does not change which nodes a partition's copies
   are on.** It only changes which seat is the master. So durability is decided
   only by *seat-to-pod assignment* (initial, slave seating, rebuild/replacement
   seating, moves). Failover and handover successor choice affect only master
   spread.
+
+### 2.1 Declared failure domains (rev 4)
+
+Zone handling is **not inferred**. The operator never decides "this cluster is
+multi-zone" from the presence of `topology.kubernetes.io/zone` on nodes, and it
+never decides "single-zone" from its absence. The cluster's configuration says
+which failure domains to spread over, and the operator follows it. Labels only
+supply the *values* of a domain that was declared.
+
+**2.1.1 The declaration (one source).** The chart already has two values that
+render the pods' `topologySpreadConstraints` (`helm/flare-operator/templates/
+flare-cluster.yaml`, ~281): `cluster.zoneSpread` and `cluster.hostnameSpread`,
+each `""` / `soft` / `hard`. They are reused as they are and passed into the
+FlareCluster spec:
+
+```yaml
+spec:
+  placement:
+    failureDomains:
+      - { key: kubernetes.io/hostname,      mode: hard }   # off | soft | hard
+      - { key: topology.kubernetes.io/zone, mode: off  }
+```
+
+A chart helper `flare-operator.failureDomains` maps the cluster values to this
+list (`""` -> `off`, `soft` -> `soft`, `hard` -> `hard`) and is used by **both**
+the `topologySpreadConstraints` block and `spec.placement.failureDomains`, so
+the scheduler and the operator read one source: a domain is spread by the
+scheduler (a constraint exists) exactly when its mode is not `off`, with
+`whenUnsatisfiable` `DoNotSchedule` for `hard` and `ScheduleAnyway` for `soft`.
+Any other value of the two chart values fails the render (today any non-`hard`
+string means soft; this strict check is the only behaviour change of the chart
+values and goes in the upgrade note).
+
+Single-zone / multi-zone / hostname, in these terms:
+
+| Cluster | `zoneSpread` | `hostnameSpread` | Meaning |
+|---|---|---|---|
+| single AZ (all nodes in one zone) | `""` | `hard` or `soft` | spread over nodes only; zone is never a cost |
+| multi-AZ | `soft` or `hard` | `hard` or `soft` | spread over nodes and zones |
+| hostname-only, no zone concept | `""` | `soft` / `hard` | same as single AZ |
+| nothing declared | `""` | `""` | no placement rule at all (the operator does not look at nodes) |
+
+Schema: the CRD `key` is an enum of the two supported keys
+(`kubernetes.io/hostname`, `topology.kubernetes.io/zone`; extendable), `mode` an
+enum; duplicate keys are rejected by the CRD validation / webhook. List order has
+no meaning; rank is fixed by 2.1.4.
+
+**2.1.2 Defaults and existing clusters.**
+
+- A FlareCluster **without** `spec.placement.failureDomains` (created by an older
+  chart or by hand) is treated as the chart defaults:
+  `[{hostname, soft}, {zone, soft}]`. That is what the operator does today (node
+  preference always, zone preference whenever zone values are known), so
+  upgrading the operator alone changes no placement behaviour; only the
+  single-zone noise goes (2.1.5). The effective list and its origin
+  (`declared` / `defaulted`) are published in `status.placementDomains`.
+- A Helm upgrade renders the list from the values the release already has: a
+  release with `zoneSpread: ""` becomes zone `off` (the intent that value always
+  had for the scheduler), a release on the defaults becomes `soft` / `soft`,
+  `hostnameSpread: hard` stays `hard`.
+- Upgrade order: CRD (new optional field), operator, then the CR through the
+  chart. An old operator ignores the field; a new operator without the field uses
+  the defaults above. No pod or data change at upgrade.
+- **Drift check.** The pod template in the CR carries the rendered
+  `topologySpreadConstraints`. If they disagree with the declaration (CR edited
+  by hand), the operator follows the **declaration** and sets condition
+  `PlacementDomainsMismatch` (warning class, naming the key and the two modes).
+  It never edits the template.
+
+**2.1.3 Missing labels: unknown, never guessed.** For a declared domain with
+mode `soft` or `hard`, a pod whose node lacks the key has an **unknown** value in
+that domain. Unknown is not "its own zone", not `""`, not the node name:
+
+- it adds no cost to `C`, `Z` or `M` of that domain, and its assignment arcs for
+  that domain cost 0 (neutral: no preference for or against);
+- a seat with an unknown value is excluded from that domain's metrics (as a
+  Pending seat is today);
+- **no move is planned on the strength of it**: a chain whose strict decrease of
+  `Phi` depends on an unknown-valued pod is not planned, and an unknown-valued
+  pod is never the reason a violation is called "avoidable";
+- the condition `PlacementDomainsKnown` is `False` with reason `LabelMissing`
+  naming the domain key and the nodes (cut to 10), the gauge
+  `flare_operator_placement_domain_unknown_pods{cluster,domain}` is non-zero, and
+  the warning alert `FlarePlacementDomainUnknown` fires after 15 min. Other
+  domains are unaffected: a missing zone label does not stop node-level moves.
+
+A `hard` domain with unknown values stays `hard`, but the operator only reports
+it (condition and warning); it does not escalate to critical, because it cannot
+tell whether the placement is wrong.
+
+**2.1.4 What a mode does.**
+
+| | `off` | `soft` | `hard` |
+|---|---|---|---|
+| Scheduler constraint (chart) | none | `ScheduleAnyway` | `DoNotSchedule` |
+| In `Phi` (`C` / `Z` / `M`), seat assignment (4.1) | no (level absent) | yes, ranked after every `hard` level | yes, ranked first |
+| Rebalance (8) acts on it | never | only when a better layout exists (avoidable); never for an impossible one | when a better layout exists; the impossible case is reported |
+| Metrics (5) | no series | series; `unresolved` only for avoidable | series; `unresolved` for avoidable and impossible |
+| Alerts | none | warning `FlarePlacementNotSpread` for avoidable violations only; never critical | critical `FlarePlacementRedundancyLost` when unresolved or impossible |
+| Log "every copy of partition N is in one zone" | none | one INFO line per change, only when avoidable | WARNING, as today |
+
+How `hard` and `soft` differ for the assignment: both are lexicographic levels,
+**hard-mode levels rank above soft-mode levels**, and inside a mode the fixed
+order is hostname above zone (a node's durability before an AZ's). The seating
+step still **never blocks** on either: a pod with no clean seat is seated anyway
+(section 5, availability first). So `hard` means: must be met whenever a placement
+that meets it exists (it dominates every soft goal and the rebalance works to
+restore it), and impossible-or-unresolved is an alarm. `soft` means a preference
+that gives way to any hard level and to feasibility, and is reported only if a
+better layout was reachable. (The scheduler's `DoNotSchedule` may keep pods
+Pending: that trade is the chart's, made when `hard` was chosen.)
+
+**2.1.5 Repeats are counted against what exists.** For a declared domain the
+repeat count of a partition is the *shortfall* `min(seats(p), nd) - distinct_d(p)`,
+where `nd` is the number of distinct known values of the domain among the nodes
+that host the cluster's pods. With one observed zone (a single-AZ cluster that
+nevertheless declared zone `soft`, e.g. the defaults) `nd = 1` and the shortfall
+is 0 for every partition: no cost, no move, no alert, no "one zone" log. This is
+not inference: the declaration is honoured and found satisfied by the only zone
+there is. Rev 3's `seats - distinct` differs by a constant for a fixed `nd`, so
+the optimum of 4.1 is unchanged. (Node repeats keep rev 3's raw definition: fewer
+nodes than copies is the `NoValidPlacement` case of 8.8.)
 
 ## 3. Where the operator must take node and zone into account
 
@@ -87,7 +229,8 @@ partitions x 3 copies = 60 pods on 6 nodes, 10 pods per node).
 | Rebuild / replacement target | `ReplicaRepair` rebuilds the follower **in place** (same pod, no target choice). A lost pod comes back through the StatefulSet scheduler, then is seated as in the slave row | none beyond slave seating | the new pod is a proxy and goes through `assignSeats`; no separate code |
 | Node move (cordon) | `NodeMove.placeableNodes` / `startBlock`: node chosen by the scheduler under filters; `Placement.evaluate` reuses `placeableNodes` as "reach" | does not forbid landing on a node that holds another copy of the same partition | add the partition's other copies' nodes as a **preference** to the move's re-creation check and to the "can be avoided" computation; never a new block (section 6.3) |
 | Detection | `Placement.evaluate`, condition `PlacementSpread`, warning alert after 30 min | copies / masters sharing a node, only where avoidable | add redundancy figure and CRITICAL class (section 5) |
-| Zones | `partitionsInSingleZone`, `findZoneRepairSwap` (slave swap, steady state, >= 2 slaves) | already a repair swap for zones | reuse as the model for the planned node swap (section 8) |
+| Zones | `partitionsInSingleZone`, `findZoneRepairSwap` (slave swap, steady state, >= 2 slaves), the log "every copy of partition N is in one zone" (K8sReconciler ~1929) | always on when zone labels exist | gate all three on the **declared** zone mode (2.1): `off` disables detection, swap and log; `soft` logs at INFO and only when avoidable; `hard` keeps the WARNING. The swap is the model for, and is subsumed by, the planned swap (section 8) |
+| Declared domains | none: node and zone were always assumed | n/a | `spec.placement.failureDomains` (2.1) decides which of these rows apply at all |
 
 ## 4. The assignment function
 
@@ -101,13 +244,15 @@ on its node.
 
 ```
 assignSeats
-  (pods     : List (PodKey x Node x Zone?))      -- live proxies and seats, with locations
+  (domains  : List (Key x Mode))                  -- declared failure domains (2.1); off = absent
+  (pods     : List (PodKey x Node x (Key -> Value?)))  -- live proxies and seats; unknown value = none
   (seats    : List (PartitionId x CopyIndex))    -- open seats: partitions short of a copy
   (current  : List (PodKey x PartitionId))       -- fixed seats (masters, Active slaves, Prepare slaves)
   : List (PodKey x PartitionId)                   -- new seats only
 ```
 
-Pure, total, deterministic. It never moves a `current` seat. It is an
+Pure, total, deterministic. The declaration is an input; the function never
+reads node labels to decide what to spread over. It never moves a `current` seat. It is an
 assignment of the proxies to be seated (m of them) to the open seats, solved as
 **one min-cost flow** whose cost encodes the objectives lexicographically.
 (Kuhn's matching alone maximises only the *number* of clean edges; it gives no
@@ -129,16 +274,24 @@ Network (all capacities integer, all costs natural numbers):
 - zone gadget `(z, p)` -> partition sink `t_p`: the j-th unit (counting the seats
   of p already in z in `current`) costs `B2 * (j - 1)`. Total over p is
   `copies - distinct zones`, so minimising it maximises distinct zones over
-  **all** copies of p, not only against the master. With no zone info
-  (`Zone? = none`) all arcs cost 0;
+  **all** copies of p, not only against the master. With the zone domain `off`, or
+  no known zone value (`Zone? = none`), all arcs cost 0; units beyond the number
+  of observed zones cost 0 (the shortfall of 2.1.5);
 - master spread (only seats created by the masterless refill): the arc into a
   master seat costs `B1` when the node already hosts another partition's
   master (current, or assigned earlier in the same flow through a node-level
   convex gadget as above);
 - `t_p` -> sink: cap = number of open seats of p, cost 0.
 
-Costs are lexicographic **levels**: `B3` node clash, `B2` zone, `B1` master
-spread, and a level 0 tie-break `sum_i seatRank(sigma(x_i)) * R^(m-i)` over the
+Costs are lexicographic **levels**, one per *declared* domain with
+`mode != off`, ranked by 2.1.4 (every `hard` domain first, then the `soft` ones;
+hostname before zone inside a mode), plus master spread (only when the hostname
+domain is declared) and a level 0 tie-break. The text below names them `B3` node
+clash, `B2` zone, `B1` master spread, the ranking for hostname `hard` / `soft`
+with zone `soft`; with another declaration the same construction applies with the
+levels re-ranked, and a level whose domain is `off` is not built (its arcs cost
+0, the `Zone? = none` case). A pod whose value for a domain is unknown has all
+arcs of that domain at cost 0 (2.1.3). The tie-break is `sum_i seatRank(sigma(x_i)) * R^(m-i)` over the
 proxies in map order (`R` = number of open seats + 1, `x_i` the i-th proxy).
 Each weight is chosen larger than the largest possible total of all lower
 levels (`B1 > R^(m+1)`, `B2 > ` max level-1 total, `B3 > ` max level-2 total;
@@ -247,15 +400,17 @@ Surfaced state (all new, all read-only, nothing changes a pod):
 
 | Signal | Value |
 |---|---|
-| `status.conditions[PlacementSpread]` | already exists; add per-partition `r(p)` to the message |
+| `status.conditions[PlacementSpread]` | already exists; add per-partition `r(p)` to the message; evaluated per **declared** domain (`off` domains are not mentioned) |
+| `status.placementDomains`, conditions `PlacementDomainsKnown`, `PlacementDomainsMismatch` (new, 2.1) | effective declaration and origin; unknown values (label missing); template vs declaration drift |
 | `status.conditions[PlacementRedundant]` (new) | `False` reason `NodeLossWouldLoseData` when some partition with >= 2 located seats has `r(p) = 1` (all its seats on one node); `False` reason `NodeLossWouldDegrade` when `2 <= r(p) < seats(p)` |
-| metric `flare_operator_placement_partition_seats{cluster,partition}` | number of **located** seats of p (Master/Slave, not Down, `partition >= 0`, node known) |
-| metric `flare_operator_placement_partition_distinct_nodes{cluster,partition}` | `r(p)`; **emitted only for partitions with >= 1 located seat** (no series for an empty partition) |
-| metric `flare_operator_placement_multicopy_min_distinct_nodes{cluster}` | min of `r(p)` over partitions with **>= 2** located seats; **absent** when no partition has 2 seats. Summary for dashboards only, not used by an alert |
-| metric `flare_operator_placement_unavoidable{cluster}` | 1 when clashes exist and no assignment avoids them (section 4 reports `avoidable=false`) |
-| alert `FlarePlacementNotSpread` | stays warning; also fires for the unavoidable case after 30 min, "wait for a node" in the runbook |
-| metric `flare_operator_placement_unresolved{cluster,partition,reason}` (new, 8.8) | 1 for a partition in raw violation that the automatic rebalance could not resolve (`NoValidPlacement`, `LocalOptimum`, `Halted`, `BoundExceeded`) |
-| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`: a raw violation (this table) **that the rebalance could not resolve within the bound**, or for which no valid placement exists. Final expression in 8.8; the raw expression below is its conjunct |
+| metric `flare_operator_placement_partition_seats{cluster,partition,domain}` | number of **located** seats of p (Master/Slave, not Down, `partition >= 0`, value of `domain` known). Series exist **only for declared domains with mode != off** (`domain` is `node` or `zone`; a single-zone cluster with zone `off` has no zone series at all) |
+| metric `flare_operator_placement_partition_distinct_domains{cluster,partition,domain}` (rev 4: the former `..._distinct_nodes`, now `domain="node"`) | `r_d(p)`; **emitted only for partitions with >= 1 located seat** (no series for an empty partition) |
+| metric `flare_operator_placement_multicopy_min_distinct_domains{cluster,domain}` | min of `r_d(p)` over partitions with **>= 2** located seats; **absent** when no partition has 2 seats. Summary for dashboards only, not used by an alert |
+| metric `flare_operator_placement_unavoidable{cluster,domain}` | 1 when clashes exist and no assignment avoids them (section 4 reports `avoidable=false`) |
+| alert `FlarePlacementNotSpread` | stays warning; **soft** domains: avoidable violations only (an unavoidable soft violation is silent); **hard** domains: also the unavoidable case after 30 min, "wait for a node" in the runbook |
+| metric `flare_operator_placement_unresolved{cluster,partition,domain,mode,reason}` (new, 8.8) | 1 for a partition in raw violation of a declared domain that the automatic rebalance could not resolve (`NoValidPlacement`, `LocalOptimum`, `Halted`, `BoundExceeded`). `mode` is the domain's declared mode. A `soft` domain emits it only for an **avoidable** violation (a soft impossibility is not a violation, 2.1.4) |
+| metric `flare_operator_placement_domain_unknown_pods{cluster,domain}`, alert `FlarePlacementDomainUnknown` (new, 2.1.3) | pods whose node lacks the declared key; warning after 15 min |
+| alert `FlarePlacementRedundancyLost` (new) | **critical**, `for: 5m`, **`hard` domains only** (`mode="hard"`): a raw violation (this table) **that the rebalance could not resolve within the bound**, or for which no valid placement exists. Final expression in 8.8; the raw expression below is its conjunct |
 
 The old single gauge `placement_min_distinct_nodes` (a minimum over *all*
 partitions) is **dropped from this design**: a partition with one seat has
@@ -269,10 +424,16 @@ adds `flare_operator_placement_unresolved == 1`; the table below classifies the
 raw violation, and "fires" means "fires once the rebalance has not resolved it"):
 
 ```
-flare_operator_placement_partition_distinct_nodes < 2
-  and on (cluster, partition)
+flare_operator_placement_partition_distinct_domains < 2
+  and on (cluster, partition, domain)
 flare_operator_placement_partition_seats >= 2
 ```
+
+The series exist only for declared non-`off` domains, so a single-zone cluster
+with zone `off` cannot produce a zone violation: there is nothing to evaluate.
+Rows of the table below are for `domain="node"`; the zone rows are the same
+with `domain="zone"`, plus: **a zone with one observed value is no violation**
+(`nd = 1`, 2.1.5: the operator then emits no `unresolved` series for it).
 
 (`for: 5m` applies to the alert of 8.8.) The operator rebuilds both gauge families from scratch each
 reconcile (a partition that disappears loses its series; no stale value keeps an
@@ -358,8 +519,8 @@ evidence and ranked follower order, `minCopies`, the node guard, PDB, the
 - `assignSeats` must keep that shape: its output is a seat choice among those
   the current seating step already allows (a proxy may be seated into any
   needing partition today), and with no location known it is the identity
-  (`assignSeats ... [] = current behaviour`, to be proved like
-  `preferNodeFreePartitions_blind`).
+  (`assignSeats ... [] = current behaviour`, and the same with every domain
+  `off`, to be proved like `preferNodeFreePartitions_blind`).
 - A promotion is never changed to satisfy placement: a failover successor that
   is less spread but the only one eligible is taken; a handover waits for its
   accepted successor rather than a spread one.
@@ -369,6 +530,12 @@ evidence and ranked follower order, `minCopies`, the node guard, PDB, the
   skipped, never forced, while any gate is closed.
 
 ## 8. Automatic rebalance (rev 3)
+
+Everything in this section acts on **declared** domains only (2.1): `Phi` has a
+component for a domain exactly when its mode is not `off`, with the ranking of
+2.1.4; a `soft` domain is rebalanced only when a strictly better layout exists
+(avoidable), a `hard` one likewise and is additionally alarmed when it cannot be
+(8.8).
 
 A layout that arises from failures (node loss then return) is not fixed by the
 preference alone: copies stay where they are. User decision D1 (2026-12-12):
@@ -411,9 +578,17 @@ zones. Define
 ```
 Phi(S) = ( C(S), Z(S), M(S) )        -- compared lexicographically, each in Nat
 C = sum_p ( seats(p) - distinct_nodes(p) )        node clashes (durability)
-Z = sum_p ( seats(p) - distinct_zones(p) )        zone repeats
+Z = sum_p ( min(seats(p), nz) - distinct_zones(p) )   zone shortfall (2.1.5)
 M = (#partitions with a located master) - (distinct nodes holding a master)
 ```
+
+(Rev 4: `Phi` is built from the declared domains only, in the rank of 2.1.4. The
+display order `(C, Z, M)` is the common case hostname > zone. A component of an
+`off` domain is the constant 0 and is not computed; with every domain `off`,
+`Phi = (0)` and the plan is empty. Locations unknown for a domain contribute 0
+to its component (2.1.3). Each of the proofs below holds componentwise for any
+fixed ranking, because they use only that the order is a finite lexicographic
+one.)
 
 (`C`, `Z`, `M` are exactly the three cost levels of 4.1, evaluated on the whole
 state; the min-cost flow of 4.1 on all seats gives `Phi_min`.) `Phi` is
@@ -603,8 +778,10 @@ the return produced, once stable.
 The rebalance cannot always converge. The layout is **unresolved** (reason in
 `status.placementPlan.unresolved`) when:
 
-- `NoValidPlacement`: no assignment avoids the clash (fewer nodes than copies,
-  section 4.2 does not apply); nothing to plan;
+- `NoValidPlacement`: no assignment avoids the violation (fewer nodes than
+  copies, section 4.2 does not apply; or fewer observed zones than needed);
+  nothing to plan. Raised for `hard` domains only; for `soft` it is not a
+  violation and is silent (2.1.4);
 - `LocalOptimum`: the only improving chains are longer than `maxChain` or are
   not cheap (8.1) or are rejected as undo (8.3.1);
 - `Halted`: the plan was discarded more than `maxDiscards` times (inputs keep
@@ -615,19 +792,23 @@ The rebalance cannot always converge. The layout is **unresolved** (reason in
   a ceiling of 6 h), whatever the reason, including `Paused`.
 
 Alert `FlarePlacementRedundancyLost` stays **critical** but its meaning changes
-(D2): *a partition with >= 2 located seats all on one node that the automatic
-rebalance could not resolve within the bound, or for which no valid placement
-exists.* A fixable violation under a running or noticed plan does not page.
+(D2, rev 4): *a partition with >= 2 located seats all in one value of a **`hard`**
+declared domain that the automatic rebalance could not resolve within the bound,
+or for which no valid placement exists.* A `soft` domain never pages: the
+warning `FlarePlacementNotSpread` covers it. (Consequence worth knowing: the
+chart default for `hostnameSpread` is `soft`, so a default install has no
+critical alert; production sets `hard`, which is already the advice in
+`values.yaml`.) A fixable violation under a running or noticed plan does not page.
 The operator exports a new gauge
-`flare_operator_placement_unresolved{cluster,partition,reason}` (1 for the
+`flare_operator_placement_unresolved{cluster,partition,domain,mode,reason}` (1 for the
 partitions that meet both the raw violation and an unresolved reason; series
 rebuilt every reconcile). Final expression (the rev-2 raw conditions remain
 as conjuncts, so the table of section 5 still holds for the violation part):
 
 ```
-flare_operator_placement_unresolved == 1
-  and on (cluster, partition) flare_operator_placement_partition_distinct_nodes < 2
-  and on (cluster, partition) flare_operator_placement_partition_seats >= 2
+flare_operator_placement_unresolved{mode="hard"} == 1
+  and on (cluster, partition, domain) flare_operator_placement_partition_distinct_domains < 2
+  and on (cluster, partition, domain) flare_operator_placement_partition_seats >= 2
 ```
 
 with `for: 5m`. The runbook (placement-rebalance) lists the reason values and
@@ -652,7 +833,26 @@ Recorded by the user on 2026-12-12:
   placement exists" (8.8).
 - **D3: decided.** Add chart value `minDomains`, default off (section 6).
 
-Sections 3-7 need no decision.
+Requirement of 2026-12-12 (rev 4, not a choice among options): zone handling
+is declared by configuration, not inferred from labels (2.1).
+
+Choices made in rev 4 that the user may overrule (each is a default, cheap to
+change):
+
+- **D4: `soft` never pages; only `hard` raises the critical alert and acts on
+  impossibility.** Reason: a soft domain is by definition a preference that may
+  be unmet, and a single-AZ cluster on the chart defaults (zone `soft`) must
+  stay quiet. Alternative: also page for soft all-on-one-node; rejected because
+  the chart default for hostname is `soft`.
+- **D5: a CR without the field uses the chart defaults (`soft` / `soft`)**, i.e.
+  today's behaviour, instead of `off`. Reason: an upgrade of the operator alone
+  must not silently stop placement work; the single-zone noise is removed by
+  counting against observed zones (2.1.5), and an explicit `""` (zone `off`) is
+  the real fix.
+- **D6: missing label = unknown, with a condition, not an error and not
+  `hard`-blocking** (2.1.3).
+
+Sections 3-7 need no further decision.
 
 ## 10. Tests
 
@@ -668,12 +868,12 @@ Sections 3-7 need no decision.
   `Placement.evaluate` ok.
 - Unavoidable: 2 nodes, c=3: all pods are seated (assign anyway), the clash
   count is the minimum (each partition on 2 distinct nodes), `evaluate`
-  reports it, each `partition_distinct_nodes` series is 2 and the critical alert does not fire.
+  reports it, each `partition_distinct_domains{domain="node"}` series is 2 and the critical alert does not fire.
 - Alert metrics (section 5 table, one test per row): positive (2 seats on A;
   3 seats on A; one bad partition among healthy ones gives the series only for
   that `partition`) and negative (single-copy partition; empty partition has no
-  `distinct_nodes` series; single-copy + healthy 3-copy; A,A,B; Pending
-  seat excluded; one Down). `multicopy_min_distinct_nodes` is absent with only
+  `distinct_domains` series; single-copy + healthy 3-copy; A,A,B; Pending
+  seat excluded; one Down). `multicopy_min_distinct_domains` is absent with only
   single-copy partitions.
 - Alert (8.8), promtool rule test (`promtool test rules`) on
   `placement_unresolved` + the two raw series: fires only when the raw violation
@@ -734,6 +934,54 @@ Rebalance planner (8):
 - **Rate limit.** At most one rebuild in flight; cool-down respected between
   chains.
 
+Declared domains (2.1, rev 4):
+- **Single-zone config produces no zone work.** Declaration `[hostname hard,
+  zone off]` with nodes labelled `zone=a` / `zone=b` / `zone=c` (labels exist,
+  but are not declared): the assignment, `Phi`, the plan and the metrics are
+  identical to those of a zone-less cluster; no zone series, no
+  `FlarePlacementNotSpread` / `RedundancyLost` for zones, no
+  `PlacementDomainsMismatch`; the log "every copy of partition N is in one
+  zone" is not emitted even when every copy of a partition is in one zone
+  (property test over random layouts: output equals that of the same layout with
+  zone labels removed). A single-zone cluster on the defaults (`zone soft`, all
+  nodes `zone=a`): `nd = 1`, shortfall 0, no move, no alert, no WARNING.
+- **Multi-zone config spreads.** `[hostname hard, zone soft]` and `[hostname
+  soft, zone hard]`, 2 zones: `assignSeats` spreads copies over all zones where a
+  node-clean layout allows (the zone-diverse maximum-matching case of the
+  lexicographic test), the rebalance plans a zone swap for a layout with
+  a zone repeat that a cycle fixes, and reaches `Phi_min`; with zone `hard` the
+  critical alert fires for "all seats of partition 0 in one zone" only when no
+  fixing plan exists or after the bound, with zone `soft` only the warning.
+- **Declared hostname-only.** `[hostname hard]` with no zone entry and with
+  `[hostname hard, zone off]` are the same declaration: no zone component in
+  `Phi`, no zone series. `[hostname off, zone soft]`: no node level, no `M`, no
+  node series.
+- **Ranking.** `[hostname soft, zone hard]`: a zone-diverse layout with one node
+  clash beats a zone-poor layout with none (hard above soft); with the modes
+  swapped the result inverts. Equal modes: hostname above zone.
+- **hard vs soft.** An impossible violation (1 node, c = 2; 1 zone with
+  zone `hard`) raises `NoValidPlacement` and the critical alert for `hard` and is
+  silent for `soft`; an avoidable violation is planned for both; a `soft`
+  violation never raises the critical alert even when unresolved (promtool).
+  The seating step still seats (never blocks) in every mode.
+- **Missing labels.** A declared zone with a subset of nodes lacking the label:
+  those pods are neutral (arcs 0, excluded from series, no chain relies on them),
+  `PlacementDomainsKnown=False LabelMissing`, `domain_unknown_pods > 0`, the
+  warning after 15 min; node-level moves for the same cluster are still planned.
+  All nodes lacking the label: no zone move at all, same condition. Compare with
+  the zone domain `off`: no condition (nothing was declared).
+- **Defaults and mapping.** Absent `placement` = `[hostname soft, zone soft]` with
+  origin `defaulted`; `Phi` and the plan equal those of the explicit equivalent.
+  Chart render tests for the 3 x 3 matrix of `zoneSpread` x `hostnameSpread`
+  (`""`, `soft`, `hard`): a topology constraint exists iff the mode is not `off`,
+  its `whenUnsatisfiable` is `DoNotSchedule` iff `hard`, and the rendered
+  `failureDomains` equals the same values (the two come from one helper); an
+  unknown value fails the render. Drift: a hand-edited template with the zone
+  constraint removed but zone `hard` declared yields `PlacementDomainsMismatch`
+  and the operator still follows the declaration.
+- Existing-cluster compatibility: the pre-rev-4 unit tests (no declaration) pass
+  unchanged under the defaults.
+
 ### kind E2E (extends `E2E/Tests/NodePlacementSpread.lean`, 3 workers x 2 pods)
 
 - **Assignment:** at first seating and after each event, every node holds one
@@ -766,11 +1014,29 @@ Rebalance planner (8):
   repeating or skipping a step.
 - A rebalance never runs while a handover/move is in flight or a copy is
   Prepare.
+- **Declared domains** (workers are labelled `topology.kubernetes.io/zone`
+  by the test, since kind has none):
+  - single zone: all 3 workers `zone=a`, chart `zoneSpread: ""`: forced clashes
+    are fixed over nodes only; no zone plan, series or alert; the operator log
+    has no "every copy ... in one zone" line;
+  - multi-zone: workers in zones `a`, `a`, `b`, `zoneSpread: soft` / `hard`:
+    copies end spread over both zones where nodes allow, `Phi` reaches its
+    minimum, no loop (10 x `stableSeconds` quiet);
+  - hostname-only: `zoneSpread: ""` with zone labels present: zone differences
+    are ignored (a zone-poor but node-clean layout is left alone);
+  - missing label: zone declared `soft` and one worker unlabelled:
+    `PlacementDomainsKnown=False`, no move based on that worker, nothing else
+    stops.
 
 ## 11. Implementation order (after review)
 
 1. `assignSeats` (pure) + unit tests + blindness theorem; wire into seating
    behind the existing behaviour for `nodes = []`.
+1b. Declared domains (2.1): CRD field `placement.failureDomains`, chart helper
+   and its render tests, the operator reading the declaration, the defaulting
+   rule, the zone gate on `partitionsInSingleZone` / `findZoneRepairSwap` / the
+   log. Small and independent; it can ship before `assignSeats` and already
+   removes the single-zone log noise.
 2. `PlacementRedundant` condition, per-partition metrics, `placement_unresolved`
    and the alert (D2, 8.8).
 3. kind E2E additions for assignment and drain.

@@ -341,7 +341,13 @@ structure LoadStats where
   firstErrorUs : Option Nat
   lastErrorUs : Option Nat
   p50Us : Nat
+  p95Us : Nat
   p99Us : Nat
+  /-- requests that waited longer than 100 ms (the target per request) and
+      longer than 2 s (the failure threshold), every request counted:
+      an acknowledged one and an error alike -/
+  over100Ms : Nat
+  over2s : Nat
   maxUs : Nat
   maxStallUs : Nat
   sendRate : Nat
@@ -378,7 +384,8 @@ def loadStats (res : LoadResult) : LoadStats := Id.run do
   let errT := errs.map (·.t0)
   return { total := rs.length, acked := (rs.filter (·.ack)).length, errors := errs.length, errorKinds := kinds,
            firstErrorUs := errT.min?, lastErrorUs := errT.max?,
-           p50Us := percentileUs lat 50, p99Us := percentileUs lat 99, maxUs := lat.max?.getD 0, maxStallUs := stall,
+           p50Us := percentileUs lat 50, p95Us := percentileUs lat 95, p99Us := percentileUs lat 99,
+           over100Ms := (lat.filter (· > 100000)).length, over2s := (lat.filter (· > 2000000)).length, maxUs := lat.max?.getD 0, maxStallUs := stall,
            sendRate := rate rs.length, throughput := rate (rs.filter (·.ack)).length, minPerSecond := perSec.min?.getD 0 }
 
 def LoadStats.summary (name : String) (s : LoadStats) : String :=
@@ -386,6 +393,29 @@ def LoadStats.summary (name : String) (s : LoadStats) : String :=
   let win := match s.firstErrorUs, s.lastErrorUs with
     | some a, some b => s!" over {ms (b - a)} ({a / 1000}..{b / 1000} ms epoch)"
     | _, _ => ""
-  s!"load {name}: {s.total} requests (sent {s.sendRate}/s, acknowledged {s.throughput}/s, fewest sent in one second {s.minPerSecond}), {s.acked} acknowledged, {s.errors} errors {s.errorKinds}{win}; latency p50 {ms s.p50Us}, p99 {ms s.p99Us}, max {ms s.maxUs}; longest time without an ack (window start to end) {ms s.maxStallUs}"
+  s!"load {name}: {s.total} requests (sent {s.sendRate}/s, acknowledged {s.throughput}/s, fewest sent in one second {s.minPerSecond}), {s.acked} acknowledged, {s.errors} errors {s.errorKinds}{win}; latency p50 {ms s.p50Us}, p95 {ms s.p95Us}, p99 {ms s.p99Us}, max {ms s.maxUs}, over 100 ms {s.over100Ms}, over 2 s {s.over2s}; longest time without an ack (window start to end) {ms s.maxStallUs}"
+
+/-- The client-latency verdict (decision 2026-12-11, S1): a request that waited
+    longer than `limitUs` (2 s) fails the test, whatever it was waiting for;
+    the 100 ms target is reported (count, p95, p99, max), not failed. -/
+def LoadStats.latencyViolation (s : LoadStats) (name : String) (limitUs : Nat := 2000000) : Option String :=
+  if s.maxUs > limitUs then
+    some s!"{name}: a request waited {s.maxUs / 1000} ms (limit {limitUs / 1000} ms; {s.over2s} request(s) over 2 s)"
+  else none
+
+/-- A request that was in flight while a master-absent window of a handover
+    was open (wall clock µs; `marginUs` widens each span for the clocks of the
+    operator, the load pod and the host). -/
+def LoadRec.inWindow (r : LoadRec) (spans : List (Nat × Nat)) (marginUs : Nat) : Bool :=
+  spans.any fun (a, b) => r.t0 ≤ b + marginUs && r.t1 + marginUs ≥ a
+
+/-- The requests apart: `(outside every window, in a window)`. The window's
+    wait is the handover-window issue's; everything outside it is this
+    issue's, and the two are judged and reported separately. -/
+def splitByWindows (res : LoadResult) (spans : List (Nat × Nat)) (marginUs : Nat := 1000000) :
+    LoadResult × LoadResult :=
+  let inW := res.recs.filter (·.inWindow spans marginUs)
+  let out := res.recs.filter (fun r => !r.inWindow spans marginUs)
+  ({ res with recs := out }, { res with recs := inW })
 
 end FlareOperator.E2E.NodeOps

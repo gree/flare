@@ -26,6 +26,8 @@
  *
  *	$Id$
  */
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -507,6 +509,30 @@ int flared::startup(int argc, char **argv) {
 #ifdef ENABLE_K8S_OPERATOR
 	startup_marker_beat beat(cluster::first_index_wait_marker);
 #endif
+	// TEST SEAM (E2E only, never set in production): when
+	// FLARE_TEST_STORAGE_OPEN_DELAY_FILE names a file that exists, flared
+	// reads a number of milliseconds from it, removes it (so only this one
+	// start is slow) and waits that long before it opens the storage: a large
+	// copy opening for a long time (a liveness-kill restart). Nothing listens
+	// yet in the K8s build, so a client is refused, never left waiting.
+	{
+		const char* f = getenv("FLARE_TEST_STORAGE_OPEN_DELAY_FILE");
+		if (f != NULL && *f != '\0') {
+			FILE* fp = fopen(f, "r");
+			if (fp != NULL) {
+				long ms = 0;
+				if (fscanf(fp, "%ld", &ms) != 1) {
+					ms = 0;
+				}
+				fclose(fp);
+				unlink(f);
+				if (ms > 0) {
+					log_warning("TEST SEAM: opening the storage is delayed by %ld ms (FLARE_TEST_STORAGE_OPEN_DELAY_FILE)", ms);
+					usleep((useconds_t)ms * 1000);
+				}
+			}
+		}
+	}
 	// TEST SEAM (E2E only): while the file named by FLARE_TEST_STORAGE_OPEN_HOLD_FILE
 	// exists the storage open waits (SIGTERM ends it), the slow open of a large
 	// copy made deterministic: liveness must not kill the pod, nothing listens.
@@ -659,6 +685,20 @@ int flared::run() {
 		}
 
 		vector<shared_connection_tcp> connection_list = this->_server->wait();
+
+		// TEST SEAM (E2E only, never set in production): a hard crash on
+		// demand. pid 1 of a container cannot be killed from inside it, so
+		// while FLARE_TEST_CRASH_FILE names a file that exists flared aborts
+		// (SIGABRT: no preStop, no goodbye to the index) at the next
+		// connection. Put the file on the container's own file system, not
+		// on the data volume: the restarted process must not find it.
+		{
+			static const char* crash_file = getenv("FLARE_TEST_CRASH_FILE");
+			if (crash_file != NULL && *crash_file != '\0' && access(crash_file, F_OK) == 0) {
+				log_err("TEST SEAM: crashing now (FLARE_TEST_CRASH_FILE %s exists)", crash_file);
+				abort();
+			}
+		}
 
 		if (reload_request) {
 			log_notice("received signal [SIGHUP] -> reloading", 0);

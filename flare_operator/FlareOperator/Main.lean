@@ -5007,26 +5007,13 @@ private def tryAcquireOrRenew (leaseName ns identity : String) : IO Bool := do
       match ← renewLease leaseName ns identity with
       | .ok () => return true
       | .error _ => return false
-    else if lease.expired then
+    else if LeaseKeeper.mayTakeOver identity lease.holderIdentity lease.expired then
       -- Expired, try to take over
       match ← acquireLease leaseName ns identity lease.holderIdentity lease.resourceVersion leaseDurationSeconds (lease.transitions + 1) with
       | .ok () => return true
       | .error _ => return false
     else
-      -- another pod holds a lease that has not run out: it is taken at once
-      -- only when that holder is an operator pod of this deployment whose
-      -- pod the API reports as NotFound (LeaseKeeper.takeableWhileHolderGone);
-      -- any other answer leaves the lease to expire
-      if !(LeaseKeeper.sameDeployment identity lease.holderIdentity) then return false
-      let gone ← match ← Kubectl.kubectl ["get", "pod", lease.holderIdentity, "-n", ns, "-o", "name"] with
-        | .error e => pure (decide ((e.splitOn "(NotFound)").length > 1))
-        | .ok _ => pure false
-      if LeaseKeeper.takeableWhileHolderGone identity lease.holderIdentity gone then
-        IO.eprintln s!"[flare-operator] lease holder {lease.holderIdentity} is gone (pod NotFound), {lease.ageSeconds}s since its last renewal: taking the lease before it expires"
-        match ← acquireLease leaseName ns identity lease.holderIdentity lease.resourceVersion leaseDurationSeconds (lease.transitions + 1) with
-        | .ok () => return true
-        | .error _ => return false
-      return false
+      return false  -- another pod holds a valid lease: only its expiry hands it over
 
 /-- One renew attempt as the keeper sees it (LeaseKeeper.Renewal): renew only
     while this identity is the holder; never acquire. -/

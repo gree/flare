@@ -55,6 +55,7 @@ import FlareOperatorTests.UnitTestsFence
 import FlareOperatorTests.UnitTestsMasterTermPreimpl
 import FlareOperatorTests.UnitTestsMasterTermVU
 import FlareOperatorTests.UnitTestsMasterTermHB
+import FlareOperatorTests.UnitTestsMasterTermRace
 import FlareOperatorTests.UnitTestsPass
 
 open FlareOperator.K8s
@@ -3920,6 +3921,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsMasterTermVU.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsMasterTermHB.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsMasterTermRace.results do
     check ctx name ok
   for (name, ok) in (← FlareOperator.UnitTestsPass.results) do
     check ctx name ok

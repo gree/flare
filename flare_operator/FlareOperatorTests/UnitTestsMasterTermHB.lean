@@ -1,6 +1,6 @@
 /-
   UnitTestsMasterTermHB.lean — pinning model for the master term fence (P7,
-  docs/design-master-term-fence.md rev 8) §I-3 O3.1 / O4.2 and §I-2.7: what
+  docs/design-master-term-fence.md rev 9) §I-3 O3.1 / O4.2 and §I-2.7: what
   counts as operator-reachability evidence for the settle and the resume
   check. NOTHING here is wired into the operator or flared: the types below
   are a pure model of the decision the design specifies, so the design's
@@ -21,7 +21,9 @@ inductive Cap | capable | legacy | unknown
 
 /-- the reply to one RPC the operator sent (a heartbeat or a `version` probe) -/
 inductive Reply
-  /-- `HB <epoch> <seq> <applied_map_version> <operator_seen_age_ms|-> ...` -/
+  /-- `HB <seen_epoch> <seen_seq> <applied_map_version> <operator_seen_age_ms|-> ...`
+      (rev 9, P2): `epoch`/`seq` are the node's STORED last-seen key (read from
+      the store after the update), NOT an echo of the request -/
   | hb (epoch seq : Nat) (ageMs : Option Nat)
   | opError
   | version
@@ -32,10 +34,18 @@ inductive Reply
 /-- the operator's RPC deadline (ms): the same 1 s as the probe -/
 def rpcMs : Nat := FlareOperator.UnreachableNode.monitorReadTimeoutMs
 
-/-- §I-3 O3.1: a valid HB echoes the epoch and seq that were sent and carries an
-    `operator_seen_age_ms` measured AFTER the update (<= the RPC deadline) -/
+/-- §I-3 O3.1 (rev 9): a valid HB carries the node's STORED last-seen key and
+    it equals (this epoch, this seq), and an `operator_seen_age_ms` measured in the
+    same snapshot (<= the RPC deadline) -/
 def validHb (epoch seq : Nat) : Reply → Bool
   | .hb e q (some age) => e == epoch && q == seq && age ≤ rpcMs
+  | _ => false
+
+/-- rev 8's check, kept only to show the hole: it accepted the request's own
+    (epoch, seq) echoed back plus age <= 1 s, which a node that replies BEFORE
+    updating passes whenever the previous HB was <= 1 s ago -/
+def validHbRev8Echo (epoch seq : Nat) (requestEcho : Nat × Nat) : Reply → Bool
+  | .hb _ _ (some age) => requestEcho == (epoch, seq) && age ≤ rpcMs
   | _ => false
 
 /-- liveness for the unreachable-node streak (§I-3 O3 "reached"): unchanged from
@@ -74,8 +84,13 @@ def settleRequired (cap : Cap) (_gateOpen : Bool) : Bool :=
   | .unknown => true
   | .legacy => false
 
+/-- rev 9: besides W of continuous valid HB, the LAST valid HB must be recent
+    (`now - lastOk < S - RPC`). Found by the explicit-interleaving model
+    (`UnitTestsMasterTermRace` RC-4): without it a node whose HBs stopped long
+    ago still passes with an old `since`. -/
 def settleOk (cap : Cap) (gateOpen : Bool) (h : Hb) (now : Nat) : Bool :=
-  !settleRequired cap gateOpen || (now - h.since ≥ wMs && h.lastOk.isSome)
+  !settleRequired cap gateOpen
+    || (now - h.since ≥ wMs && match h.lastOk with | some t => now - t < sMs - rpcMs | none => false)
 
 /-- reply of the old master M's `repl_lease_query` poll for one member (§I-3 O4.2) -/
 inductive Q
@@ -92,31 +107,67 @@ def resumeOk (members : List Q) : Bool :=
     | .ok (some a) => a ≥ sMs
     | _ => false
 
-/-- the flared side of §I-3 O3.1 as an order of events. `replyFirst` is the bug
-    the reviewer feared: the age in the reply is read before the update. -/
+/-- the flared side of §I-3 O3.1 as an order of events. The node keeps ONE
+    struct {key = (epoch, seq), at} written together by the update (a mutex /
+    seqlock in C++: key and `at` are never seen torn). `key` only grows
+    (lexicographic max) so concurrent HBs and a late older-seq HB cannot move
+    it backwards; `at` is the arrival time of the latest HB of any seq (a late
+    older-seq HB is still real contact from an operator = safe side). -/
 structure NodeModel where
-  seenAtMs : Option Nat   -- operator_seen_at in the node's boottime ms
+  seenAtMs : Option Nat            -- operator_seen_at in the node's boottime ms
+  key : Option (Nat × Nat)         -- stored last-seen (epoch, seq)
   deriving BEq, Repr
 
-/-- validate -> update -> reply (the contract): the reply's age is measured after the store -/
+def keyMax (a : Option (Nat × Nat)) (b : Nat × Nat) : Nat × Nat :=
+  match a with
+  | none => b
+  | some (e, q) => if e > b.1 || (e == b.1 && q ≥ b.2) then (e, q) else b
+
+/-- the reply is built from the STORED values, in one snapshot after the update -/
+def snapshotReply (n : NodeModel) (now : Nat) : Reply :=
+  match n.key, n.seenAtMs with
+  | some (e, q), some t => .hb e q (some (now - t))
+  | _, _ => .malformed
+
+/-- validate -> update (store key = max, at = now) -> reply from the store (the contract) -/
 def handleHb (n : NodeModel) (now : Nat) (argsOk : Bool) (epoch seq : Nat) : NodeModel × Reply :=
   if !argsOk then (n, .opError)
-  else let n' : NodeModel := { seenAtMs := some now }
-       (n', .hb epoch seq (some (now - (n'.seenAtMs.getD now))))
+  else let n' : NodeModel := { seenAtMs := some now, key := some (keyMax n.key (epoch, seq)) }
+       (n', snapshotReply n' now)
 
-/-- reply -> update (violates the contract): the age is that of the PREVIOUS update -/
+/-- reply -> update (violates the contract): the reply is built from the store as
+    it was BEFORE this request (its key and age are those of an earlier HB) -/
 def handleHbReplyFirst (n : NodeModel) (now : Nat) (epoch seq : Nat) : NodeModel × Reply :=
-  let age := match n.seenAtMs with | some t => some (now - t) | none => none
-  ({ seenAtMs := some now }, .hb epoch seq age)
+  let n' : NodeModel := { seenAtMs := some now, key := some (keyMax n.key (epoch, seq)) }
+  (n', snapshotReply n now)
 
 def sendCap (cap : Cap) : String := match cap with | .legacy => "version" | _ => "hb"
 
-/-- candidate's cap classification from a stats read (§I-3 O3.1) -/
-def classify (statsRead : Bool) (leaseCap : Option Nat) : Cap :=
-  if !statsRead then .unknown
-  else match leaseCap with
-    | some n => if n ≥ 1 then .capable else .legacy
-    | none => .legacy
+/-- what the operator read from `stats` of a node (rev 9, P1-b). A flared that
+    returns `ERROR` for an unknown opcode CANNOT be told from one that returns
+    `ERROR` for bad arguments (src/lib/op.cc:73 and op_error.cc:67 both send
+    `result_error` = "ERROR", op.h:169), so legacy is identified by `stats` only:
+    the `version` line (op_stats.cc:154) predates `lease_cap`. -/
+inductive Stats
+  | failed                              -- connect / timeout / no END
+  | noVersion                           -- read, but no `version` line (truncated / not flared stats)
+  | ok (leaseCap : Option Nat)          -- read with the `version` line
+  deriving BEq, Repr
+
+/-- classification from one stats read; `ageMs` = how old the read is -/
+def classify (st : Stats) (ageMs : Nat := 0) (maxAgeMs : Nat := 10000) : Cap :=
+  if ageMs > maxAgeMs then .unknown
+  else match st with
+    | .failed => .unknown
+    | .noVersion => .unknown
+    | .ok (some n) => if n ≥ 1 then .capable else .legacy
+    | .ok none => .legacy
+
+/-- what a reply to an HB we sent does to the classification. ONLY a valid HB
+    (positive proof: only an implementation of the contract can produce the stored
+    key) upgrades. `ERROR` / `version` / malformed / timeout never change it. -/
+def reclassify (cap : Cap) (epoch seq : Nat) (r : Reply) : Cap :=
+  if validHb epoch seq r then .capable else cap
 
 def results : List (String × Bool) := Id.run do
   let mut r : List (String × Bool) := []
@@ -154,23 +205,58 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("HB-2: an HB echoing another epoch or another seq (a late reply of an earlier round) does not count (HB-7)",
     !(freshEvidence e q (.hb (e + 1) q (some 0))) && !(freshEvidence e q (.hb e (q + 1) (some 0))))]
 
-  -- (HB-3) update-before-response ordering (flared contract, modelled)
-  let n0 : NodeModel := { seenAtMs := some 1000 }   -- last update 20 s ago
+  -- (HB-3) update-before-response ordering (flared contract, modelled). The node
+  -- replies with its STORED (epoch, seq) and the age of the same snapshot.
+  let n0 : NodeModel := { seenAtMs := some 1000, key := some (e, q - 1) }   -- last update 20 s ago, seq q-1
   let (n1, ok) := handleHb n0 21000 true e q
-  r := r ++ [("HB-3: validate -> update -> reply: the reply is valid, carries age 0 and operator_seen_at is updated",
-    freshEvidence e q ok && n1.seenAtMs == some 21000 && ok == .hb e q (some 0))]
+  r := r ++ [("HB-3: validate -> update -> reply from the store: the reply is valid, carries the stored key (e, q) and age 0, operator_seen_at is updated",
+    freshEvidence e q ok && n1.seenAtMs == some 21000 && n1.key == some (e, q) && ok == .hb e q (some 0))]
   let (_, bad) := handleHbReplyFirst n0 21000 e q
-  r := r ++ [("HB-3: a node that replies BEFORE updating reports the OLD age (20 s): the operator rejects it",
-    bad == .hb e q (some 20000) && !(freshEvidence e q bad))]
-  let (_, badNever) := handleHbReplyFirst { seenAtMs := none } 21000 e q
-  r := r ++ [("HB-3: a node that replies before the FIRST update reports no age: rejected",
-    badNever == .hb e q none && !(freshEvidence e q badNever))]
+  r := r ++ [("HB-3: a node that replies BEFORE updating reports the OLD stored key (e, q-1) and the OLD age (20 s): rejected",
+    bad == .hb e (q - 1) (some 20000) && !(freshEvidence e q bad))]
+  let (_, badNever) := handleHbReplyFirst { seenAtMs := none, key := none } 21000 e q
+  r := r ++ [("HB-3: a node that replies before the FIRST update has no stored key: rejected",
+    badNever == .malformed && !(freshEvidence e q badNever))]
   let (n2, err) := handleHb n0 21000 false e q
-  r := r ++ [("HB-3: bad arguments -> op_error and operator_seen_at is NOT updated (the case the reviewer named)",
+  r := r ++ [("HB-3: bad arguments -> op_error and operator_seen_at / the stored key are NOT updated (the case the reviewer named)",
     err == .opError && n2 == n0 && !(freshEvidence e q err))]
   r := r ++ [("HB-3: after a valid HB, a poll by M (age since the update) is fresh: age 3 s < S; after 8 s of silence the same node reads stale",
     let a := 24000 - 21000; let b := 30000 - 21000
     a < sMs && b ≥ sMs)]
+
+  -- (HB-3b, rev 9 P2) THIS request updated it: stored == (this epoch, this seq)
+  let nPrev : NodeModel := { seenAtMs := some 20500, key := some (e, q - 1) }   -- a previous HB 0.5 s ago
+  let (_, badPrev) := handleHbReplyFirst nPrev 21000 e q
+  r := r ++ [("HB-3b: THE REVIEWER'S CASE: the previous HB was 0.5 s ago (age <= 1 s); a node that replies before updating passes rev 8's echo+age check but is REJECTED by the stored-key check",
+    validHbRev8Echo e q (e, q) badPrev && !(freshEvidence e q badPrev) && badPrev == .hb e (q - 1) (some 500))]
+  let (nU, goodPrev) := handleHb nPrev 21000 true e q
+  r := r ++ [("HB-3b: the same node with the contract order: key (e, q), age 0: accepted, and the previous HB's seq no longer matches",
+    freshEvidence e q goodPrev && nU.key == some (e, q) && !(freshEvidence e (q - 1) goodPrev))]
+  -- a node that never updates the key (update skipped / a stub) never matches a NEW seq
+  r := r ++ [("HB-3b: a stale seen state (older key, any age) never matches a new seq: every seq below q is rejected for q",
+    [0, 1, q - 1].all fun k => !(freshEvidence e q (.hb e k (some 0))))]
+  r := r ++ [("HB-3b: an older EPOCH's stored key never matches (a restarted operator's seq counter cannot collide with an old epoch's)",
+    !(freshEvidence e q (.hb (e - 1) q (some 0))) && !(freshEvidence e q (.hb (e + 1) q (some 0))))]
+  -- concurrent HBs of the same epoch: A = seq 5, B = seq 6, both updated before either reply is built
+  let nc : NodeModel := { seenAtMs := none, key := none }
+  let (nA, _) := handleHb nc 1000 true e 5
+  let (nB, replyB) := handleHb nA 1000 true e 6
+  let replyA_late := snapshotReply nB 1000        -- A's reply built after B's update
+  r := r ++ [("HB-3b: CONCURRENT HBs (seq 5, 6 interleaved): the node stores the MAX key (6); A's late reply carries 6 -> rejected for seq 5 (conservative: A retries with a new seq), B's reply is accepted for seq 6",
+    nB.key == some (e, 6) && !(freshEvidence e 5 replyA_late) && freshEvidence e 6 replyB && freshEvidence e 6 replyA_late)]
+  -- the other order: A's reply is built BEFORE B's update
+  let (nA2, replyA) := handleHb nc 1000 true e 5
+  let (nB2, replyB2) := handleHb nA2 1000 true e 6
+  r := r ++ [("HB-3b: CONCURRENT, other interleaving (A replied before B updated): A accepted for 5, B for 6; the key never moves back",
+    freshEvidence e 5 replyA && freshEvidence e 6 replyB2 && nB2.key == some (e, 6))]
+  -- a LATE older-seq HB: the key does not move backwards, `at` is still contact
+  let (nL, replyL) := handleHb nB2 1500 true e 3
+  r := r ++ [("HB-3b: a LATE older-seq HB (seq 3 after 6) refreshes `at` (real contact: safe side) but the key stays (e, 6): its reply is rejected for seq 3",
+    nL.key == some (e, 6) && nL.seenAtMs == some 1500 && !(freshEvidence e 3 replyL))]
+  -- another epoch (a new leader) takes over the key: lexicographic max
+  let (nE, _) := handleHb nB2 2000 true (e + 1) 1
+  r := r ++ [("HB-3b: a NEWER epoch's first HB (e+1, seq 1) replaces the key (lexicographic max); the older epoch's late HB then no longer matches and does not move it",
+    nE.key == some (e + 1, 1) && (handleHb nE 2100 true e 99).1.key == some (e + 1, 1))]
 
   -- (HB-4) a legacy member blocks resume
   r := r ++ [("HB-4: all members answer a valid stale OPSEEN -> resume",
@@ -212,12 +298,34 @@ def results : List (String × Bool) := Id.run do
     let h1 := stepHb { since := 0, lastOk := some 0 } 7000 true
     h1.since == 7000)]
 
-  -- (HB-6) capability classification and what is sent
-  r := r ++ [("HB-6: stats read with lease_cap >= 1 -> capable; read without lease_cap (or 0) -> legacy; stats not read -> unknown",
-    classify true (some 1) == .capable && classify true (some 0) == .legacy
-      && classify true none == .legacy && classify false none == .unknown && classify false (some 1) == .unknown)]
-  r := r ++ [("HB-6: the heartbeat is sent to capable and unknown nodes, the old `version` probe to legacy nodes (no op_error is provoked)",
+  -- (HB-6) capability classification (rev 9, P1-b: ONLY stats identifies legacy) and what is sent
+  r := r ++ [("HB-6: stats read WITH `version` and lease_cap >= 1 -> capable; with `version` and no (or 0) lease_cap -> legacy",
+    classify (.ok (some 1)) == .capable && classify (.ok (some 0)) == .legacy && classify (.ok none) == .legacy)]
+  r := r ++ [("HB-6: stats failed, or read WITHOUT the `version` line (partial / not flared stats) -> unknown, never legacy",
+    classify .failed == .unknown && classify .noVersion == .unknown)]
+  r := r ++ [("HB-6: a stats read older than the freshness bound (10 s) is unknown whatever it said",
+    classify (.ok none) 10001 == .unknown && classify (.ok (some 1)) 10001 == .unknown
+      && classify (.ok none) 10000 == .legacy)]
+  r := r ++ [("HB-6: the heartbeat is sent to capable and unknown nodes, the old `version` probe to legacy nodes (no ERROR is provoked)",
     sendCap .capable == "hb" && sendCap .unknown == "hb" && sendCap .legacy == "version")]
+  -- the reviewer's P1-b: an ERROR never classifies
+  r := r ++ [("HB-6: an `ERROR` (op_error) reply to an HB NEVER changes the classification: an unknown node stays unknown (the bad-argument ERROR is the same bytes as the unknown-opcode ERROR)",
+    reclassify .unknown e q .opError == .unknown && reclassify .capable e q .opError == .capable
+      && reclassify .legacy e q .opError == .legacy)]
+  r := r ++ [("HB-6: malformed / timeout / VERSION replies never classify either; only a VALID HB (stored key == (epoch, seq)) upgrades unknown to capable",
+    [Reply.malformed, .timeout, .version, .opError].all (fun x => reclassify .unknown e q x == .unknown)
+      && reclassify .unknown e q (.hb e q (some 0)) == .capable
+      && reclassify .unknown e q (.hb e (q + 1) (some 0)) == .unknown)]
+  r := r ++ [("HB-6: a node whose stats say `lease_cap >= 1` but answers ERROR to a well-formed HB stays capable-by-stats and is a CONTRACT VIOLATION: not reached, not fresh, never legacy",
+    reclassify (classify (.ok (some 1))) e q .opError == .capable
+      && !(reached .capable e q .opError) && !(freshEvidence e q .opError))]
+  r := r ++ [("HB-6: an unknown node is never a settle-free candidate: ERROR rounds keep it blocked at any time",
+    let h : Hb := stepHb { since := 0, lastOk := none } 30000 (freshEvidence e q .opError)
+    settleRequired (reclassify .unknown e q .opError) true && !(settleOk (reclassify .unknown e q .opError) true h 99000))]
+  -- the recency of the settle (race model RC-4): W of HB are not enough if the last one is old
+  r := r ++ [("HB-6b: settle needs the LAST valid HB to be recent (< S - RPC): since 0, last 10 s ago -> not ok at 10 s even though now - since >= W",
+    !(settleOk .capable true { since := 0, lastOk := some 0 } 10000)
+      && settleOk .capable true { since := 0, lastOk := some 4000 } 10000)]
 
   -- (HB-7) the streak input is unchanged: legacy liveness feeds UnreachableNode.step exactly as today
   r := r ++ [("HB-7: the (key, reached) pairs given to UnreachableNode.step for a legacy node equal today's probe verdicts (VERSION / op_error = reached, anything else = not)",

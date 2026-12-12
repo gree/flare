@@ -10015,6 +10015,9 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		string pres;
 		f.s->wal_pin_release("w-succ", pres);
 		win_close(f);
+	}
+	// }}}
+
 	// {{{ durable live-key count, stage S1 (docs/design-durable-key-count.md rev3)
 	//
 	// Nothing in S1 emits a Merge; these tests prove what has to exist BEFORE one

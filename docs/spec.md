@@ -190,7 +190,8 @@ SAFETY-TODO.md.
   taken. A layout that breaks the rule (two copies of a partition on one node,
   two masters on one node, where it could be avoided: the partition's own copies (resp. the masters) can be given nodes that are all different, each out of the node it is on and the nodes it could be run on by the cordon move's own placement check; for a master also the nodes of its partition's Active slaves) is reported by the
   FlareCluster condition `PlacementSpread`, an Event and the alert
-  `FlarePlacementNotSpread`; the operator never repairs it by itself. See
+  `FlarePlacementNotSpread`. The operator repairs it by itself only through the
+  automatic rebalance below, never by any other path. See
   [RUNBOOK.md#placement-spread](RUNBOOK.md#placement-spread).
   **Declared failure domains** (design copy placement, 2026-12-12): what is spread
   over is declared by `spec.placement.failureDomains` (the chart renders it from
@@ -206,6 +207,30 @@ SAFETY-TODO.md.
   any mode, or one zone of a hard zone domain; never with an unknown copy),
   `FlarePlacementRedundancyUnknown`, `FlarePlacementDomainUnknown` report it. See
   [RUNBOOK.md#placement-redundancy](RUNBOOK.md#placement-redundancy).
+  **Automatic rebalance** (user decisions D1 / D2, 2026-12-12; design copy
+  placement 8). A layout with a declared-domain clash that a better layout
+  avoids is fixed by the operator itself, **one planned move at a time**, with
+  the operations it already has: (a) a spare proxy on a better node is seated as
+  one more slave of the partition and, only when it is Active and verified in
+  sync, the colocated slave is demoted to a proxy (a partition's copies never fall
+  below their number); (b) a master moves only through the ordered lossless
+  handover. Every move strictly lowers the potential Φ = (node clashes, zone
+  shortfall, master clashes) in the declared rank, so the rebalance converges and
+  can never loop; a move that would return to a layout an earlier move left is
+  refused. The plan (`status.placementPlan`: id, the steps, the cursor, the
+  bounds) is written before the operator acts and shown by the condition
+  `PlacementRebalance` and Events before and during; a restarted operator or a
+  new leader resumes or abandons it from the observed layout, never two moves at
+  once. It starts nothing while a drain, cordon move, rolling update, handover,
+  repair or a copy that is not Active is in the way, nor until the layout has been
+  unchanged for `placement.stablePasses` / `stableSeconds`. Bounds: a plan has at
+  most `placement.maxMoves` moves, a move at most `moveTimeoutSeconds`, more than
+  `maxDiscards` abandoned plans an hour halt it, and a violation open past
+  `resolveBoundSeconds` is reported; the stop reasons are `LocalOptimum`,
+  `Halted` and `BoundExceeded` (`status.placementPlan.unresolved`, the series
+  `flare_operator_placement_unresolved`; only the data-loss shapes of D4 page).
+  Stop switch: the annotation `flare.gree.net/placement-rebalance-paused`. See
+  [RUNBOOK.md#placement-rebalance](RUNBOOK.md#placement-rebalance).
 - **Connections are of three kinds, with different time limits** (user
   decision, 2026-11-13). A Pod's connection count (`curr_connections`)
   includes all accepted connections, so the cordon move above waits for

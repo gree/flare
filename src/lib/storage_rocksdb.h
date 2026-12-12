@@ -296,6 +296,7 @@ protected:
 	// answer and the exit approval. Memory only: a restart loses all of it, which only ever means "wait for the operator
 	// again" (a lost approval is asked for again, a lost grant is sent again, a lost latch ends the 30 s window early).
 	pthread_mutex_t _lr_mutex;
+	pthread_mutex_t _lr_attempt_mutex;		// one rejoin attempt at a time (the grant op and the validator's tick both run the driver); held across the network
 	left_limits::table _left_limits = left_limits::shipped();
 	left_rejoin::grant_line _lr_grant_line;
 	left_rejoin::grant_view _lr_grant;
@@ -1677,6 +1678,8 @@ public:
 	// The driver: D0..D18 with the successor asked through `peer`. Reads, decides, asks, decides again inside the exclusive
 	// lock and installs in ONE batch; a HOLD becomes the sticky marker. 0 = answered (any kind), -1 = could not be evaluated.
 	int left_rejoin_attempt(left_peer& peer, bool slave_prepare, int64_t partition, left_rejoin_result& out);
+	// (the body of the attempt, under _lr_attempt_mutex: not for callers)
+	int _left_rejoin_attempt_locked(left_peer& peer, bool slave_prepare, int64_t partition, left_rejoin_result& out);
 	// the successor's side (H4): `repl_left_confirm`
 	struct left_confirm_reply {
 		string nonce;

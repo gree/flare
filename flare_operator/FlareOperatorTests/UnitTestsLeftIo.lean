@@ -44,7 +44,7 @@ def mkSim (replies : String → String → Option String) : IO Sim := do
 def Sim.world (s : Sim) : World :=
   { cmd := fun k c => do
       s.sent.modify (·.push (k, c, (← s.saved.get).size))
-      (← s.replies.get) k c
+      pure ((← s.replies.get) k c)
     wallMs := s.wall.get
     liveMapVersion := pure 13
     leaderEpoch := s.leader.get

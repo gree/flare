@@ -144,7 +144,7 @@ def pvcTest (c : Ctx) : IO TestResult := do
   | .pass => pure ()
   | other => return other
   if !(← waitInstalled c 420) then
-    return .fail s!"the switch was clean but no old master reported the install of its continuation within 420 s (operator log: {(← operatorLogSince c t0).splitOn "\n" |>.filter (·.contains "old master continuation") |>.take 12})"
+    return .fail s!"the switch was clean but no old master reported the install of its continuation within 420 s (operator log: {(← operatorLogSince c t0).splitOn "\n" |>.filter (fun l => containsSubstr l "old master continuation") |>.take 12})"
   let some (pod, inst) := (← installedPods c).head? | return .fail "the install disappeared"
   IO.eprintln s!"# [{c.test}] {pod} installed: {inst}"
   let all ← allStats c
@@ -166,7 +166,7 @@ def limitsMissingOffTest (c : Ctx) : IO TestResult := do
   | .pass => pure ()
   | other => return other
   let log ← operatorLogSince c t0
-  if log.contains "marked for the old master continuation" then return .fail "a window was marked while the constants are not approved"
+  if containsSubstr log "marked for the old master continuation" then return .fail "a window was marked while the constants are not approved"
   let all ← allStats c
   if let some why := noLeftStats all then return .fail why
   if sumStat all "rocksdb_staged_switched" == 0 then
@@ -181,9 +181,9 @@ def unmarkedRollbackTest (c : Ctx) : IO TestResult := do
   | .pass => pure ()
   | other => return other
   let led ← ledgerJson c
-  if led.contains "leftCopy" then return .fail "the ledger carries a leftCopy record although no window was marked"
+  if containsSubstr led "leftCopy" then return .fail "the ledger carries a leftCopy record although no window was marked"
   let log ← operatorLogSince c t0
-  if log.contains "aborted after the fence point" then return .fail "an unmarked window was treated as marked (aborted after the fence point)"
+  if containsSubstr log "aborted after the fence point" then return .fail "an unmarked window was treated as marked (aborted after the fence point)"
   if let some why := noLeftStats (← allStats c) then return .fail why
   pure .pass
 
@@ -195,7 +195,7 @@ def abortAfterFenceTest (c : Ctx) : IO TestResult := do
   | .pass => pure ()
   | other => return other
   let log ← operatorLogSince c t0
-  if !log.contains "old master continuation: aborted after the fence point, no V1'" then
+  if !containsSubstr log "old master continuation: aborted after the fence point, no V1'" then
     return .fail "the window did not abort after its fence point (the cut did not hit the window): the scenario did not happen"
   let led ← ledgerJson c
   IO.eprintln s!"# [{c.test}] ledger: {led.take 600}"

@@ -437,6 +437,15 @@ bool parse_probe(const vector<string>& lines, probed& out) {
 }	// anonymous namespace
 
 int storage_rocksdb::left_rejoin_attempt(left_peer& peer, bool slave_prepare, int64_t partition, left_rejoin_result& out) {
+	// one attempt at a time: the grant op and the validator's tick both call the driver, and a second attempt over a first one that
+	// installed would only report a change under the lock
+	pthread_mutex_lock(&this->_lr_attempt_mutex);
+	const int rc = this->_left_rejoin_attempt_locked(peer, slave_prepare, partition, out);
+	pthread_mutex_unlock(&this->_lr_attempt_mutex);
+	return rc;
+}
+
+int storage_rocksdb::_left_rejoin_attempt_locked(left_peer& peer, bool slave_prepare, int64_t partition, left_rejoin_result& out) {
 	out.kind = "skip";
 	out.reason = "not_eligible";
 	if (this->_staging) {

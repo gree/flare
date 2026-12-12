@@ -228,6 +228,7 @@ storage_rocksdb::storage_rocksdb(
 	pthread_mutex_init(&this->_lg_mutex, NULL);
 	pthread_mutex_init(&this->_cs_mutex, NULL);
 	pthread_mutex_init(&this->_lr_mutex, NULL);
+	pthread_mutex_init(&this->_lr_attempt_mutex, NULL);
 	pthread_mutex_init(&this->_mutex_switch_unresolved, NULL);
 	pthread_mutex_init(&this->_mutex_user_write_state, NULL);
 	pthread_mutex_init(&this->_mutex_blob_gc_last_error, NULL);
@@ -268,6 +269,7 @@ storage_rocksdb::~storage_rocksdb() {
 	pthread_mutex_destroy(&this->_tomb_count_mutex);
 	pthread_mutex_destroy(&this->_tomb_live_mutex);
 	pthread_mutex_destroy(&this->_mutex_wal_pin);
+	pthread_mutex_destroy(&this->_lr_attempt_mutex);
 	pthread_mutex_destroy(&this->_lr_mutex);
 	pthread_mutex_destroy(&this->_cs_mutex);
 	pthread_mutex_destroy(&this->_lg_mutex);

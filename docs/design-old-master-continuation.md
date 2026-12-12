@@ -1,7 +1,15 @@
-# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 6）
+# 計画的な切替の旧 master を作り直さず、新しい履歴の続きとして使う設計（P6、設計のみ・改訂 7）
 
 Issue `flare-old-master-discard`（P6）。基準: ブランチ `fix/handover-window-s4-2` HEAD 6fa30a4a（窓プロトコル）。
 このブランチの変更は本書だけで、コードは変えない。
+
+**改訂 7（reviewer の改訂 6 レビューへの対応: P1 / P2）**: 改訂 6 は changes requested。次を直した。
+
+| 改訂 6 への指摘 | 本書での扱い |
+|---|---|
+| P1. P-OR は健全でない（G1/G2 を失い降格記録の無い旧 master は、persisted Master + 一致する epoch + 後の切替記録なし、という点で ordinary と区別できない）。(a) 独立した権威のある現在の証明が無ければ unknown、(b) 区別不能な旧 master を作れない永続記録、のどちらか。API 不通・古い map・同名再作成でも fail closed | **(b) を採用、P-OR は廃止**（§4.2.1a）。全コピーが肯定の状態記録 `__flare_repl_copy_state`（kind = replica / serving / left_*、digest、seq_before・n_ops の seq 束縛、copy_id）を DB の予約キーに持ち、**role / fence の遷移と同じ synced WriteBatch**で更新（P0 は `serving → left_pending`）。分類は不在でなく肯定の記録から: `serving`+整合 = ふつうの master 再起動、`left_*` = 従来、**非空 DB で記録が無い（DB は読める）= `left_guard_unknown`**。ふつうの master の crash は遷移が無く記録が書き換わらないので P-OR を要しない。破損は paranoid_checks / verify_checksums で `broken`。残る限界（DB 全体の巻き戻し・failover は現行と同じ）を明記。**(a) は採れない**: node map は署名なし、flared は K8s API に接続せず、peer protocol に認証が無いため。外部入力（map・operator・後継・API）は権限を減らす向きにだけ効き分類に使わない。移行は writer 版 → V15（全コピーに記録）→ reader 版・有効化の 2 段 |
+| P2. R-FROZEN が data_dir 全ファイルのバイト不変を主張するが、RocksDB の自動 compaction は SST を書き換える。論理不変とバイト不変を分け、どちらか 1 つを選ぶ | **論理不変を選択**（§4.2.0）。バイト不変は `DB::Open` 自体が MANIFEST / OPTIONS / WAL を作るので disable_auto_compactions でも成立せず、不変条件にしない。LS = `latest_sequence_number`、全 CF の全キー・全値、`COPY_ID` と marker のバイト列、状態記録。flared 起点の書き込み・flush・CompactRange・SetOptions は止め、RocksDB 内部の自動保守は許す（戻す手順は不要）。E2E `…-left-guard-frozen-db` を LS 比較に合わせ、他の「1 byte も変わらない」記述も論理状態に直した |
+| Q-B/K/M/N と承認 | 変更なし。**ユーザー確認待ち**。設計の承認・実装の着手・有効化は別々の承認（§14） |
 
 **改訂 6（reviewer の改訂 5 レビューへの対応: P1 の 2 点）**: 改訂 5 は changes requested。次を直した。
 
@@ -406,9 +414,9 @@ torn write を判別）にする。どちらでも「応答の前に durable」�
 | # | 証拠 | 媒体 |
 |---|---|---|
 | G1 | `LEFT_FENCE` marker（`pending` / `fenced` / `hold:*` / `released` のどれでも）が存在する | `data_dir`（DB の外） |
-| G2 | DB の予約キー `__flare_repl_left_pending`（P0、§4.1）が存在する | DB（G1 と別の媒体） |
+| G2 | DB の状態記録 `__flare_repl_copy_state` の `kind = left_*`（P0、§4.1、§4.2.1a。**遷移と同じ batch で書く肯定の記録**。記録が無いことは証拠なしではなく、§4.2.1a の表で扱う） | DB（G1 と別の媒体） |
 | G3 | **診断だけ**（改訂 6）。現 master の継続記録が自分の copy_id を `left_copy_id` として名指しているかを、起動後に 1 回 probe できる。**peer protocol に認証が無いので、結果は `left_guard` の状態に使わない**（解除にも立てるのにも使わない。stats と alert の文面だけ。§4.2.1） | 後継の DB（未認証の観測） |
-| G4 | 証拠の媒体のどれかが**読めない・破損している**（marker のファイルの I/O エラー・crc 不一致・ディレクトリの不整合、予約キーの読み取りエラー、master の形跡や P-OR の記録の読み取りエラー） | — |
+| G4 | 証拠の媒体のどれかが**読めない・破損している**（marker のファイルの I/O エラー・crc 不一致・ディレクトリの不整合、状態記録 `__flare_repl_copy_state` の読み取りエラー・checksum / digest 不一致） | — |
 
 G4 は「証拠があるかどうか判らない」を「ある」と扱う（fail closed）。証拠が **1 つも無い**（G1〜G4 のどれにも当たらない）コピーは、ふつうのコピー
 として今の規則のまま。disk ごと失って G1・G2 が共に消えたコピーは copy_id も消えており（DB が空か別の copy_id）、別のコピーとして D8 と今の規則で扱う。
@@ -434,8 +442,22 @@ R-FROZEN の個別の帰結（表は実装の検査項目で、規則は上の 1
 | map の適用 | map の受け取りと、自分が master でないという解釈だけ（メモリ）。map のキャッシュや version を `data_dir` に書く経路は `ok` まで保留 |
 | client の user 書き込み | `left_guard_refused`（④） |
 | **local read** | しない。旧 master のコピーは後継より遅れており（L < S）、古い値を返さない。client 要求は Proxy として現 master へ転送するか、転送できなければエラー |
-| flared の内部の書き込み・background（incarnation、clean-stop、耐久カウンタ、reaper、expire、compaction の発行を含む flared 起点の書き込み） | 保留・停止。RocksDB 自身の compaction / flush が SST を書き換える点は「データの意味を変えない」が、**ファイル単位の不変を求める検査**（E2E `…-left-guard-frozen-db`）では、`fenced` / HOLD の間は manual compaction を止め、自動 compaction の扱いを段 0 の V13 で確認する（意味が変わらない書き換えと、ハッシュ比較の関係を整理し、不可なら検査は `latest`・全キーの内容の同一性に緩める。**書き込みシーケンスを進めない**ことは必須） |
+| flared の内部の書き込み・background（incarnation、clean-stop、耐久カウンタ、reaper、expire、**flared 起点の** flush / manual compaction の発行を含む flared 起点の書き込みと保守） | 保留・停止。**RocksDB 自身の自動 flush / compaction は止めない**（論理不変の下で許す。次の「論理不変と物理不変」） |
 | 診断・通知（stats・alert・外向きの read） | してよい（旧コピーの永続状態に触れない） |
+
+**論理不変と物理不変（改訂 7、reviewer 指摘 P2。選択: 論理不変だけを保証し、物理（ファイルのバイト）の不変は保証しない）**:
+
+- 改訂 6 の「`data_dir` の全ファイルがビット単位で不変」は**取り下げる**。RocksDB の自動 compaction は SST を書き換える。さらに `DB::Open` 自体が新しい MANIFEST / OPTIONS /
+  WAL / LOG を作る（recovery の再生・flush も）ので、`disable_auto_compactions`（open 時に CF option で指定しても、`SetOptions` で後から止めても）でも物理の不変にはならない。
+  止められないものを不変条件にしない。
+- **採る不変（論理状態 LS）**: (1) `latest_sequence_number`（flush / compaction は sequence を割り当てない。V13 で実測確認）、(2) 全 CF の**全キー・全値**（予約キーを含む。snapshot の順序つき走査の
+  digest）、(3) `COPY_ID` ファイルと `LEFT_FENCE` marker の**バイト列**（flared 自身が所有するファイルで、flared が書かなければ不変。RocksDB は触らない）、(4) 状態記録の値。
+  frozen の間 LS は変わってはならない。比べるのは LS だけで、SST / WAL / MANIFEST / OPTIONS / LOG のバイト・ファイル数・サイズは**比べない**（変わってよい）。
+- **何を止めるか**: **flared 起点**の書き込み・flush・manual compaction（`CompactRange`）・`SetOptions` による設定変更・`DeleteFile` 等はすべて止める（R-FROZEN）。RocksDB 内部の
+  自動 flush / compaction（バックグラウンド）は止めず、`disable_auto_compactions` を frozen の仕組みに使わない（したがって「解除時に元へ戻す」手順も要らない）。
+  意味を変えない書き換えなので LS は不変。
+- 帰結: frozen の間に起きる物理の書き換えは、LS の検査（E2E `…-left-guard-frozen-db`）で**同じ LS**と確認される。install の前提 D12（`latest == L`）・D8（同じ sequence の別コピーの
+  検出）は LS の (1)(4) で判定し、ファイルのバイトには依存しない。
 
 HOLD-A（旧コピーを無変更のまま、人の判断を待つ）の意味はこの規則で定義する。HOLD-B（install 後の崩れ）は旧コピーが既に変わっているので別（§8.1）。
 
@@ -457,36 +479,87 @@ peer・partition・epoch・保持範囲を束縛し、否定試験を持つ）�
 
 **改訂 6 の規則（G3 を判定の根拠にしない）**:
 
-- **判定に使う入力は、ローカルの永続証拠だけ**: G1（marker）、G2（予約キー）、G4（読めない）、master の形跡、ordinary-restart 述語。
-- **G1 と G2 の両方が失われた（読めて、無いと確認できた）master 形跡のコピー**は、後継が何と答えても、**`left_guard_unknown` で fail closed**。解除は人の承認か rebuild のみ（§4.2.2）。
+- **判定に使う入力は、ローカルの永続証拠だけ**: G1（marker）、状態記録 `__flare_repl_copy_state`（G2。**肯定の記録**）、G4（読めない）。master の形跡・ordinary-restart 述語は**使わない**（改訂 7、§4.2.1a）。
+- **状態記録が欠けた（DB は読めるが `__flare_repl_copy_state` が無い非空のコピー）**は、後継が何と答えても、**`left_guard_unknown` で fail closed**（§4.2.1a の表）。解除は人の承認か rebuild のみ（§4.2.2）。
 - **G3（後継の継続記録が自分の copy_id を名指すか）は診断だけ**: 起動後に 1 回、外向きの read として probe してよい（期限 `left_probe_deadline`、非同期、O5 の後）。
   結果は stats と alert の**文面**に出す（「名指しあり（未認証の観測）」→ alert の重大度を上げて人に急いで知らせる。「なし」・不通・不正は何もしない）。
   **どの結果も `left_guard` の状態を変えず、解除にもならない**（`none` は信頼されない。`named` でも状態は同じ）。偽の応答で変えられるのは alert の文面だけ。
 
-**master の形跡**: コピー自身のローカルの記録（persisted な `lastMasterHistory` / 最後の leader_epoch / role の履歴）が「このコピーはある epoch の master だった」と示すこと。
-形跡の読み取り自体が失敗したら G4（`broken`）。
+**改訂 7: ordinary-restart 述語 P-OR は廃止する**（reviewer 指摘 P1）。「persisted な role が Master・epoch 一致・後の交代記録なし」は、
+G1・G2 を失った旧 master も同じ形になり（交代記録を後から書く媒体が無い）、**不在から「ふつう」を導く**述語だった。ローカルの値が読めること（V13）は
+鮮度・完全性・取り違えを保証しない。そこで次の (b) を採る。
 
-**ordinary-restart 述語（ふつうの master の再起動を止めないための、ローカルの条件）**: 形跡があって G1・G2 が無いコピーには、2 つの場合がある:
-(i) 切替を一度も経験していない、**今も master として動いていたコピー**の再起動（G1・G2 が無いのが普通）、(ii) 切替で fence された旧 master が G1・G2 を失った。
-両者は G1・G2 だけでは区別できない。述語 P-OR = 「**最後に永続化された role が Master で、そのコピーの source_epoch が自分の最後の leader_epoch と一致し、
-その後に別の master への交代を示す記録が無い**」。P-OR が真なら (i) としてふつうに起動する。偽（Proxy / Slave として止まった・epoch が一致しない・読めない）なら `unknown`。
-P-OR の具体的なキーと、「fence 後の旧 master の role は何として永続化されるか」は**段 0 の V13 で確認する**。V13 で P-OR をローカルの記録から計算できないと分かったら、
-**この設計は出荷しない**（G1・G2 を失った master 形跡のコピーの全てを止めると ordinary な master の再起動を止め、止めなければ fail closed でなくなるため。その場合は別の設計に戻す）。
+#### 4.2.1a 選択: (b) 状態記録を role / fence の変更と同じ batch に置く（(a) は採らない）
 
-**残る限界（明記）**: G1・G2 が両方失われ、かつ P-OR が真になるコピー（= ローカルの記録が「今も master だった」と読める）は、flared からは (i) と区別できない。
-これは control plane（flarei の map・operator の割り当て・既存の epoch の検査）が正しく 1 つの master だけを指すことに依存する領域で、INV-LG の保証の外。
-G3 の診断 probe の「名指しあり」の alert が、人がそれを見つける手段になる。認証を足さずにこの限界を消す手段は無い。
+**(a) を採らない理由**（reviewer の問いへの答え）: (a) は「独立した権威のある現在の map / grant による新しい証明」を要する。**今は無い**:
+node map は flarei から来る署名なしの値（§4.2.1 前半）、grant は operator が K8s API 経由で書く status で、**flared は K8s API に接続しない**（grant は operator → 後継 /
+旧 master への命令に載って届き、flared が API を引いて検証する経路は無い）、peer protocol に認証が無い。したがって (a) は v1 では成り立たない
+（認証つきの経路を足すのは別の設計）。**そのため、ordinary / unknown の分類に外部の入力を一切使わない**: map・operator・後継・API は、権限を**減らす**方向
+（拒否・HOLD）にだけ効き、`unknown` を解くことも「ふつう」と判定することもできない。API の不通・古い map・同名の再作成は、この規則の下では分類を変えない
+（下記「境界」）。
 
-**判定表（G1/G2/形跡/P-OR の組合せ）**:
+**(b) 状態記録 `__flare_repl_copy_state`（DB の予約キー、`is_reserved_key` に加える）**: 全コピーが**常に 1 つだけ**持つ**肯定の記録**。不在を「ふつう」の根拠にしない。
 
-| G1/G2 | 形跡 / P-OR | 結果 |
+```
+v1 <copy_id> <kind> <E> <gen> <hid|-> <seq_before> <n_ops> <digest>
+kind ∈ { replica | serving | left_pending }   （fenced / hold の別は marker が持つ。DB の記録は P0 の値のまま）
+digest = H("flare/copy_state/v1" ‖ 上の全項目)   （§3.1.1 の符号化と同じ。各者が生の項目から再計算）
+```
+
+- **すべての role / fence の遷移は、この記録の更新と同じ `WriteBatch`（synced）で行う**。記録の更新が durable になる前に、その遷移の効果（Master として serve・fence の応答・
+  Slave として apply）を外へ出さない。
+  - Master の割り当て（`serving`, E）: 記録の put が durable → その後で role を有効にする（Master になる前の副作用は無い）。role を DB の外のファイルにも
+    持つ経路があっても、**分類に使うのはこの記録だけ**（外のファイルは信頼しない。V13 が列挙し、記録の後に書く）。
+  - 継続の印のある `prepare`（P0、§4.1）: `serving → left_pending` を、marker `pending` の前に **1 つの synced batch**で書く（§4.1 の `__flare_repl_left_pending` はこの記録の
+    `kind = left_pending`・`hid` に統合し、別キーは持たない。以後 G2 = この記録の `left_*`）。P0 は窓の前・L を決める前で `latest == L` を損なわない。
+    F4 の marker は `fenced`（hid・copy_id・E・L・digest）。DB の記録は `left_pending` のまま（fence 後に DB へ書かない）。
+    「DB の `left_pending` + 有効な marker `fenced`」が満たされた状態。
+  - install（H5）: `left_* → replica`（新しい copy_id・gen+1）を H5 の 1 batch に含める。unfence（V1'）: `left_pending → serving`（同じ E、gen+1）を marker の解除の順序の中で。
+  - ふつうの master の crash・再起動: 記録は `serving`（E）のまま。**遷移が起きていないので、書き換えも不在もない**。
+- **seq 束縛**: `seq_before` は記録を書く batch の直前の `latest_sequence_number`、`n_ops` はその batch の操作数。遷移は書き込み gate の内側（または Master になる前で他の書き込みが
+  無い時）で行うので `seq_before` は確定する。open の検査: `latest >= seq_before + n_ops`（満たさない = 記録より古い状態に巻き戻っている疑い → `broken`）、
+  digest 不一致・copy_id が `COPY_ID` ファイルと不一致 → `broken`。
+- **記録を DB のレプリケーションに載せない**（予約キーとして stream・snapshot の対象外。snapshot / reseed / DB swap は新しい copy_id と `replica` の記録を**新しいコピー側の batch**で作る。
+  master の `serving` が slave に複製されて「ふつうの master」に見える事故を防ぐ。V13 で全経路を確認）。
+- **破損の検出**: open は RocksDB の `paranoid_checks = true`、記録の読み取りは `verify_checksums = true`。Corruption は G4（`broken`）。
+
+**新しい分類（`unknown` の定義を置き換える）**:
+
+| 記録 | G1（marker） | 結果 |
 |---|---|---|
-| どちらか有効に読めて `left_guard` が満たされる | 任意 | 満たされる（`fenced` / `hold:*` の扱いは従来どおり、§4.3） |
-| 証拠があるが満たされない（marker 欠落・破損・不一致、G4） | 任意 | `left_guard_broken` |
-| どちらかが読めない（G4） | 任意 | `left_guard_broken` |
-| 両方とも**無い**（読めて、無いと確認できた） | 形跡なし | 証拠なし → ふつうのコピー（probe もしない） |
-| 両方とも無い | 形跡あり・P-OR 真 | ふつうの master の再起動（上の限界を除く） |
-| 両方とも無い | 形跡あり・**P-OR 偽（または読めない）** | **`left_guard_unknown`**: fail closed。後継の応答に依存しない |
+| `serving`（digest・copy_id・seq 束縛が整合）・E が自分の最後の leader_epoch と一致 | 無い | **ふつうの master の再起動**（P-OR は使わない。肯定の記録が根拠） |
+| `serving` | **有る** | `broken`（不一致） |
+| `left_pending`（整合）| marker 有効（`fenced` / `hold:*`）| `left_guard` 満たされる（従来、§4.3） |
+| `left_*` | 無い・読めない・不一致 | `broken`（従来） |
+| `replica`（整合） | 無い | ふつうのコピー（G1 が有れば `broken`） |
+| 記録が**無い** | DB が空で `COPY_ID` も無い（新しいコピー） | 新規。最初の遷移の batch で記録を作る |
+| 記録が**無い** | DB が空でない、または `COPY_ID` が有る | **`left_guard_unknown`**（「DB は読めるが記録が欠けた」。後継の応答に**関わらず**） |
+| 記録が読めない・digest / copy_id / seq 束縛が不整合 | 任意 | `broken` |
+
+「G2 が欠けた」は、(b) では**キーの削除か巻き戻しでしか起きない**: 予約キーはユーザー命令・`flush_all` 等で消せない（V13 で DB を消す経路を全部列挙し、
+`left_guard` / 記録の保護を足す）。残る経路は (1) 媒体の破損（paranoid / checksum で `broken`）、(2) 手作業の改ざん・別コピーへの DB 差し替え（copy_id が `COPY_ID` と不一致 →
+`broken`、`COPY_ID` も無ければ新コピー）、(3) 古い一貫した DB への巻き戻し（下記の限界）。
+
+**ふつうの master の crash が P-OR を要しないこと**: crash した master の DB は `serving` の記録を持ち、`left_pending` への遷移が無かったので記録は書き換わっていない。
+digest・copy_id・seq 束縛は crash の前後で整合する（記録の batch は synced で、crash は後続の batch の末尾だけを失いうる = `latest >= seq_before + n_ops` は保たれる）。
+よって (i)「今も master」は記録の**肯定**で確定し、(ii) 切替で fence された旧 master は記録が `left_*`（または `replica`）なので `serving` に見えることは**作れない**。
+
+**境界（保証すること・しないこと）**:
+
+- **保証**: 継続の印のある窓に参加した（P0 が成功した）旧 master が、`left_*` の記録・marker・`COPY_ID` のうち、`serving` に見える・「ふつう」に見える状態になる経路は、
+  **DB 全体の巻き戻し**以外に無い。
+- **しない（限界）**: DB 全体を、P0 より前の一貫した状態（同じ copy_id・同じファイル群）へ戻された場合は、局所の値だけでは検出できない。守りは (a) snapshot / restore / DB swap 経路が必ず
+  copy_id を回転する（V13 で全経路を確認）、(b) install は `latest == L`・H2 との copy_id 一致を要し、巻き戻したコピーは L に届かず D12 で HOLD、(c) 既存の epoch の検査と control plane。
+- **failover（旧 master が応答しない）**: 旧 master が停止して別が master になった場合、旧コピーは `serving` の記録のままで、局所には区別が無い。これは**現行と同じ**
+  （既存の `epoch_mismatch` の rebuild / discard 経路が受け持つ。継続の対象外で、本書は悪化させない: 継続の install は grant・G1・`left_*` の記録を要するので、`serving` のコピーは継続されない）。
+- **API の不通・古い map・同名の再作成**: 分類に使わない（上記 (a) の理由）。API 不通は §8.2 の sticky HOLD。古い map は、自分を master にしない方向にだけ効く（②③）。
+  同名の再作成された pod / PVC は別の copy_id（空 DB なら「新規」、DB が有って `COPY_ID` / 記録が合わなければ `broken` / `unknown`）で、grant は copy_id・UID に束縛されて効かない。
+
+**移行（記録が無い既存の DB）**: 記録を書かない既存のコピーは、強制を入れた版で一律 `unknown` になってしまう。そこで **2 段のロールアウト**にする（§13.3）:
+(1) **writer 版**: 記録を書くだけ（強制なし）。起動時に記録が無い非空のコピーへは、**role を operator から受けた後に**（Master の割り当ては既存の epoch の検査を通ったもの）
+`serving` / `replica` を書く。この版では `left_guard` は動かず、継続の印も出ない。(2) **有効化の前提 V15**: 全 partition の全コピーに有効な記録が有ることを operator が一覧で確認してから
+reader（強制）版・有効化に進む。記録が無いコピーが残っていれば有効化しない。これは有効化の承認（別の承認）の前提で、実行時の knob ではない。
+
 
 **`left_guard_unknown` のとき**（`broken` と同じ 4 か所、同じ関数 `left_guard_check()`、同じ応答。理由の表示だけ `unknown:<why>` で区別）:
 role の Master / promote の適用拒否、map で自分を master にしない、client 書き込みと local read は `left_guard_refused`、内部の書き込みと replication は R-FROZEN で停止、
@@ -501,12 +574,12 @@ install（D18）の前提は HOLD-A `left_evidence_unknown`（旧コピー無変
    リスク（旧 master だった証拠を人が見落とすと継続が壊れる）は人の責任として明記する。
    承認がない限り、時間の経過・再起動・operator の再割り当て・後継の応答（G3）では解除されない。
 2. **媒体の復旧（G4 の `broken` のみ）**: G1 / G2 が読めなくなっていた原因（I/O エラー）が直り、有効に読めるようになった場合。
-   `unknown`（両方が「無い」）は復旧する証拠が無いので、この経路では解けない。flared 自身の再 open の判定で決める（operator の申告では解けない）。
+   `unknown`（記録が欠けた）は復旧する証拠が無いので、この経路では解けない。flared 自身の再 open の判定で決める（operator の申告では解けない）。
 
 #### 4.2.3 open の順序（`left_guard` が確定する前に、書き込みも serve もしない）
 
 `left_guard` の状態は `undecided`（起動直後）→ `ok` / `broken` / `unknown` のいずれかに**一度だけ**確定する（その後の変化は §4.2.2 など上の解除だけ）。
-`undecided` では ①〜④ のすべてが `broken` と同じく拒否する（既定で閉）。判定の入力は**ローカルの証拠（G1・G2・G4・master の形跡・ordinary-restart 述語）だけ**で、
+`undecided` では ①〜④ のすべてが `broken` と同じく拒否する（既定で閉）。判定の入力は**ローカルの証拠（G1・状態記録・G4）だけ**で、
 外部への問い合わせは入らない（期限待ちも無い）。
 
 ```
@@ -516,7 +589,7 @@ O0  プロセス開始: left_guard = undecided。R-FROZEN（§4.2.0）がその�
 O1  storage を開く。RocksDB の recovery が行うこと（WAL の再生・manifest）以外の書き込みを flared は行わない
     （recovery は新しい sequence を作らないことを段 0 の V13 で確認。作る経路があれば、その書き込みを証拠の読み取りの後に回す）
 O2  G1（marker）と G2（予約キー）を読む。読めない・crc 不一致は G4
-O3  master の形跡と ordinary-restart 述語（§4.2.1）をローカルの記録から読む。読めなければ G4
+O3  状態記録の digest・copy_id・seq 束縛を検証する（§4.2.1a）。paranoid_checks / verify_checksums の Corruption は G4
 O4  §4.2.1 の判定表で `ok` / `broken` / `unknown` を確定し、メモリと stats に出す
 O5  確定の後で初めて listen と、状態に応じた serve を許す:
     - `ok`: 通常。保留した内部の書き込み（incarnation 等）をここで行う
@@ -627,7 +700,7 @@ G2（があれば）と一致する。**証拠があるのに満たされない*
 | D17 | 排他ロックの中で D2・D8・D12 をもう一度確かめて 1 つでも変わっている、または確認 latch の期限（§6.2 の install 期限）を過ぎている | HOLD（install 前なので旧コピー無変更） | changed_under_lock / confirm_expired |
 | D18 | すべて満たす | **continue**（§6） | continued |
 
-改訂 1 の「rebuild」は、**証拠が崩れた行では HOLD** に変えた（HOLD の意味は §8.1: install の前は旧コピーを 1 byte も変えない）。理由: 証拠が崩れた旧コピーを無言で作り直し（= 旧コピーを
+改訂 1 の「rebuild」は、**証拠が崩れた行では HOLD** に変えた（HOLD の意味は §8.1: install の前は旧コピーの論理状態（§4.2.0 の LS）を変えない）。理由: 証拠が崩れた旧コピーを無言で作り直し（= 旧コピーを
 retained にして新しいコピーを作る）へ流すと、原因の調査が消える。skip は「この機能の対象でない」だけで、今と同じ。
 
 予約キーの集合は `is_reserved_key` と同じ（§4 の write suppression が効いていれば、接尾に予約キーも出ない）。
@@ -726,7 +799,7 @@ E' の履歴が E'' で切り詰められても、コピーが「E'の S 以降�
 
 | 項目 | 状態 |
 |---|---|
-| コピーの内容 | ユーザーデータは install で**1 byte も変わっていない**。変わったのは H5 の batch が書く metadata（`source_epoch := E'`、`reason := continued`、`master_id := M'`、`repl_last_lsn := S`、`rebuilt_from`、H5 の予約キー、copy_id の世代 +1）だけ。その後に追いつきで適用した E' の WAL があれば、それは E' の履歴の接頭辞（正しい） |
+| コピーの内容 | ユーザーデータは install で**論理的に変わっていない**（物理ファイルは RocksDB の保守で書き換わりうる、§4.2.0）。変わったのは H5 の batch が書く metadata（`source_epoch := E'`、`reason := continued`、`master_id := M'`、`repl_last_lsn := S`、`rebuilt_from`、H5 の予約キー、copy_id の世代 +1）だけ。その後に追いつきで適用した E' の WAL があれば、それは E' の履歴の接頭辞（正しい） |
 | コピーの意味 | **E' の履歴の位置 c にある、遅れた follower**（通常の replica が failover で取り残されたものと同じ）。E'' の履歴の位置は主張しない |
 | 書き込み・master | 不可。role は Slave/Proxy のまま、promotion の候補にならない（epoch が現 master と違う）。HOLD の marker（`LEFT_FENCE` の `state = hold:reswitch_after_install`、DB の外）が残る |
 | 以後 | 自動の継続・rebuild・discard はしない（§8.2）。E'' が E' の計画的な継続なら、通常の replica と同様に `prepare` されていない copy は継続の対象でなく、続けるには staged rebuild（人の承認、§8.2）か discard-before-copy（§11）。**E'' への再継続は初版の対象外**（Q-J）。**HOLD-B からの再継続は v1 では行わない**（Q-N の既定、ユーザー確認待ち）: 人が承認した rebuild（§8.2 (a)(b)）だけ |
@@ -809,7 +882,7 @@ HOLD は再合流を中止し、旧 master を **master / 書き込み可能に�
 
 | 種類 | いつ | コピーの状態 |
 |---|---|---|
-| **HOLD-A（install 前）** | 決定表 D1〜D17 の HOLD、確認の拒否、期限切れ、no_grant | **旧コピー全体が 1 byte も変わらない**（内容・label・epoch・cursor・copy_id）。DB への書き込みもゼロ（§4 の write suppression） |
+| **HOLD-A（install 前）** | 決定表 D1〜D17 の HOLD、確認の拒否、期限切れ、no_grant | **旧コピー全体の**論理状態が変わらない**（内容・label・epoch・cursor・copy_id。§4.2.0 の LS。RocksDB 内部の物理の書き換えは除く）。flared 起点の DB への書き込みはゼロ（§4 の write suppression） |
 | **HOLD-B（install 後）** | `reswitch_after_install`、`pin_lost` / `lsn_purged`（install 後の追いつき中） | **ユーザーデータは HOLD で変わらない**。コピーは H5 の batch が作った **E' の遅れた follower** の状態（metadata は H5 が書いたもの、追いつきで適用した E' の WAL があればそれも）。HOLD はそれ以上書かない。E'' の位置は主張しない（§6.2） |
 
 どちらも、master にならず、書き込めず、自動で捨てられない。不可逆点は install の batch だけ。
@@ -999,8 +1072,9 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 - **V9（新）**: fence の F1〜F5（§4.1）の遅延、特に marker の fsync（rename + ディレクトリ、固定領域 + fdatasync の両方）が窓の予算に収まるか。
 - **V10（格下げ）**: §4.2 の INV-LG の網羅の確認。master の役割を受ける・user key を書く経路が `left_guard_check()` の 4 か所（open・role・map・書き込みの関所）以外に無いことの列挙。見つかれば検査を足す（**保護は V10 の結果に依存しない**）。
 - **V12（新）**: `history_commit` の実際の書き込み（master_id・incarnation・copy_id の世代）を、§3.1.2 の許可表と突き合わせる。
-- **V13（新）**: §4.2.1 の「master の形跡」（ローカルの `lastMasterHistory` 等）の具体的なキーと読み取り方、§4.2.3 O1 の RocksDB recovery が新しい sequence を作らないこと、O0〜O4 の間に flared が DB へ書く経路が無いこと、**P-OR（ordinary-restart 述語）をローカルの記録から計算できること（できなければ出荷しない、§4.2.1）**、role / map の適用が書く永続状態の全列挙（§4.2.0）、manual / 自動 compaction とファイル単位の不変の関係。
+- **V13（新）**: (1) `__flare_repl_copy_state` の書き方（role / fence / install / unfence の**全遷移が同じ batch**であること、role を DB の外にも持つ経路の列挙と、記録の後に書く順序、`is_reserved_key` への追加、stream / snapshot の対象外）、(2) **予約キー・DB を消せる経路の全列挙**（`flush_all`、DeleteRange、CF の drop、restore、snapshot / reseed / DB swap）と、各経路が記録を保護する・copy_id を回転すること、(3) `paranoid_checks` / `verify_checksums` で破損が Corruption になること、(4) §4.2.3 O1 の RocksDB recovery と**自動 flush / compaction が sequence を進めない**こと（§4.2.0 の LS の前提）、O0〜O4 の間に flared が DB へ書く経路が無いこと、(5) role / map の適用が書く永続状態の全列挙（§4.2.0）、(6) `seq_before` / `n_ops` が gate の内側で確定すること。**記録を遷移と同じ batch に置けない遷移が見つかったら出荷しない**（§4.2.1a）。
 - **V14（新）**: peer protocol に認証が無いことの最終確認（`repl_continuation` / `repl_sync_wal` / snapshot の各経路。§4.2.1 の根拠のファイルを実装の時点で再確認する）。認証が見つかった場合も G3 は判定に使わず、別の改訂で扱う。
+- **V15（新）**: 有効化の前（reader 版の前）に、operator が全 partition の全コピーについて、有効な `__flare_repl_copy_state`（digest・copy_id・seq 束縛が整合）を持つことを一覧で確認できること。記録の無いコピーが 1 つでも残れば有効化しない（§4.2.1a の移行）。
 - **V11（新）**: `install_margin`（§6.2）の根拠となる fsync の停止の上限、`confirm_ttl`、`left_grant_wait_ms`。
 
 **段 1: flared — 後継の記録 v2、`LEFT_FENCE`、pin の owner（§7.0: 必須の依存。先に入れて検証する）、digest の正準符号化**（外部に見える変更は追加項目のみ）
@@ -1027,6 +1101,7 @@ A = 150 MB/s なら backlog 30 GB、T_catch = 5 分、T_pin ≒ 20 分。A = 60 
 **段 5: 有効化と運用**
 
 - 定数（§13.3）を承認・出荷する前に段 4 を全部通し、本番相当の負荷（10 倍相当を含む）で `hold` / `skip` の割合・T_pin・保持量を測る。
+- **状態記録の 2 段（§4.2.1a の移行）**: writer 版（記録を書くだけ・強制なし）を先に出し、V15（全 partition の全コピーが有効な記録を持つ一覧確認）が通るまで reader（強制）版と有効化に進まない。
 - ロールアウト順: flared 先行（v2 の追加と pin の owner は無害）→ operator → 承認済みの定数を含むリリース（= 有効化）。混在の期間も、印の無い窓（v1）は skip で安全。
 - alert: `write_after_fence`（即時）、HOLD の継続、`catchup_infeasible`、pin の保持量。
 
@@ -1053,11 +1128,16 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-no-marker-restart` | marker を消して旧 master を再起動（継続・書き込み・promotion の各経路） | D9 `no_left_fence` HOLD、user write 拒否、master にならない |
 | `…-left-guard-marker-missing` | marker のファイルを削除（G2 の予約キーは残す）→ 再起動。**operator の割り当てを Master にする・map で自分を master にする・`promote` を要求する・user write を送る**。operator の分類を迂回する seam も使う | **flared が拒否**: role の適用は `left_guard_refused`（role 不変）、map の適用で master にならない、user write は `left_guard_refused`、継続は HOLD。operator 側が何を送っても変わらない |
 | `…-left-guard-marker-corrupt` | marker の crc 破損・torn write・読めない（I/O エラーの seam）・hid / copy_id が G2 と違う・`pending` のまま窓が終わった状態 | G4 / `left_guard_broken`: 書き込み・promotion・継続のすべてを flared が拒否。stats と alert |
-| `…-left-guard-both-lost` | marker と G2 を両方消す（master の形跡と ordinary-restart 述語が偽のコピー）／DB ごと別のコピーに差し替える | 形跡ありで G1・G2 が両方ない → `left_guard_unknown`（後継の応答に**関わらず**）。copy_id も違う別のコピーは D8（同じ sequence の別コピー）と今の規則 |
-| `…-left-guard-unknown-fail-closed` | G1・G2 を両方消し（DB と copy_id は無事、形跡あり・述語は偽）、後継を (a) 停止 (b) 「記録なし」を返す偽の応答 (c) 自分を名指す偽の応答 (d) 別 partition / 古い epoch / 壊れた応答 にして起動。Master の割り当て・map で自分を master・`promote`・client 書き込み・local read・レプリケーションの開始を送る | **(a)〜(d) のどれでも同じ結果**: `left_guard_unknown`、Master にならない・書き込み拒否・local read 拒否・apply なし・DB 不変（§4.2.0 の R-FROZEN）。G3 の応答は stats / alert の文面にだけ現れ、状態は変わらない。形跡のない slave と ordinary-restart の master は普通に起動する |
+| `…-left-guard-both-lost` | marker を消す＋状態記録のキーを消す（DB は読める）／状態記録だけ消す／DB ごと別のコピーに差し替える | 非空の DB で記録が無い → `left_guard_unknown`（後継の応答に**関わらず**、master の形跡の有無にも関わらない）。`COPY_ID` と copy_id が違う別のコピーは `broken`、`COPY_ID` も無い空 DB は新規、同じ sequence の別コピーは D8 と今の規則 |
+| `…-left-guard-unknown-fail-closed` | marker と状態記録を消し（DB と copy_id は無事）、後継を (a) 停止 (b) 「記録なし」を返す偽の応答 (c) 自分を名指す偽の応答 (d) 別 partition / 古い epoch / 壊れた応答 にして起動。Master の割り当て・map で自分を master・`promote`・client 書き込み・local read・レプリケーションの開始を送る | **(a)〜(d) のどれでも同じ結果**: `left_guard_unknown`、Master にならない・書き込み拒否・local read 拒否・apply なし・DB 不変（§4.2.0 の R-FROZEN）。G3 の応答は stats / alert の文面にだけ現れ、状態は変わらない。形跡のない slave と ordinary-restart の master は普通に起動する |
 | `…-left-guard-g3-forged` | 認証のない peer が (a) 偽の `none` で解除を試す (b) 偽の `named` で ordinary なコピーの状態を変えようとする (c) 古い正規の応答を再送する | どれも `left_guard` の状態を変えない（診断のみ）。解除できない。alert の文面にだけ「未認証の観測」と付く |
 | `…-left-guard-unknown-clear` | `unknown` の状態から: 後継の復旧と「記録なし」の応答／operator の「大丈夫」の申告・再割り当て・再起動・時間経過／人の承認（discard / rebuild、`accept_unknown_evidence`）／期限切れ・別 copy_id の承認 | **有効な人の承認だけ**で解ける。応答・申告・再割り当て・再起動・時間経過・無効な承認では解けない。`accept_unknown_evidence` は記録と alert が残る |
-| `…-left-guard-frozen-db` | `undecided` / `broken` / `unknown` / `fenced` の各状態で: 後継の WAL の pull・apply・snapshot の受信・staging・role / map の更新・Slave の割り当て・reaper / expire・内部の書き込みを試す。人が承認した rebuild も | DB の `latest`・全 SST / WAL・`data_dir` のファイル（marker 含む）が**ビット単位で不変**（ハッシュ比較）。role / map はメモリだけ。rebuild は別の data_dir・別の copy_id で、旧コピーのファイルに触れない（§4.2.0） |
+| `…-left-guard-frozen-db` | `undecided` / `broken` / `unknown` / `fenced` の各状態で: 後継の WAL の pull・apply・snapshot の受信・staging・role / map の更新・Slave の割り当て・reaper / expire・flared 起点の内部書き込み・manual compaction / flush を試す。RocksDB の自動 compaction を強制的に走らせる（小さい write buffer・L0 trigger）。人が承認した rebuild も | **論理状態 LS が不変**（§4.2.0）: `latest_sequence_number` と全 CF・全キー・全値の digest（予約キー含む）、`COPY_ID` と marker の**バイト列**、状態記録の値。SST / WAL / MANIFEST / OPTIONS / LOG の**バイトは比べない**（自動 compaction で変わってよい）。flared 起点の書き込み・`CompactRange`・`SetOptions` の呼び出し数は 0（seam で数える）。role / map はメモリだけ。rebuild は別の data_dir・別の copy_id で、旧コピーの LS に触れない |
+| `…-copy-state-same-batch` | role の割り当て・P0・install・unfence の各遷移の batch の前後・途中に crash を注入し（kill -9、電源断相当の WAL 末尾切り捨て）、再起動する | 記録と遷移の効果が**一緒に**現れるか一緒に無い。記録が `left_pending` になる前に fence の応答・Master としての serve が出ない。`serving` と `left_*` が同時に見える状態は作れない |
+| `…-ordinary-master-crash` | 切替を一度も経験していない master を kill -9 / 電源断し、再起動（marker も G2 も無い） | 記録が `serving`・整合で、**P-OR 無しで**ふつうに起動する。`unknown` にならない。書き込みも普通に通る |
+| `…-copy-state-missing-readable` | fence 済みの旧 master で (a) 記録のキーだけ消す (b) 記録と marker を消す (c) 記録を `serving` の値に書き換える（digest を直さない／直す） (d) SST を 1 block 壊す (e) 古い一貫した DB へ巻き戻す | (a)(b) `unknown`、(c) digest 不一致または G1 との不一致で `broken`、(d) Corruption で `broken`、いずれも Master にならない・書き込み拒否。(e) は検出できない限界で、install の D12（`latest < L`）で HOLD になることを確認（限界の記述を試験で固定） |
+| `…-copy-state-migration` | writer 版で起動した既存 DB（記録なし）、記録が無いコピーが残る状態で V15 を実行、reader 版へ進める | writer 版は強制しない・記録を書く。V15 は記録の無いコピーを列挙して有効化を拒否。全コピーに記録が揃うまで reader 版は有効化されない |
+| `…-state-record-not-replicated` | master の `serving` 記録を持つ DB から snapshot / reseed / 通常の stream で slave を作る | slave の記録は `replica`・新しい copy_id（master の記録は複製されない）。slave を master に昇格するとき記録が `serving`（E+1 以降）に遷移する |
 | `…-left-guard-open-order` | open の各点（O0〜O5）に seam: flared の内部の書き込み・listen・role/map の適用・レプリケーションの開始が `undecided` の間に起きるか。G3 の診断 probe は O5 の後に送られ、probe の最中の kill・期限切れ・応答の内容が判定に影響しないこと | `undecided` の間は DB 書き込み 0・listen なし・適用なし。`latest` は open の前後で不変。判定は G1・G2・形跡・述語だけで決まり、probe は判定に入らない |
 | `…-left-guard-clear-paths` | 解除を試す: marker が無いコピーへ `left_fence_release`、HOLD の後の新しい grant、operator の再割り当て、完了した install、人が承認した discard / rebuild | 前 3 つは解除されない。完了した install（H5 と G2 の削除が同じ batch）と承認した discard / rebuild だけが解除する。install の batch と marker の削除の間の kill は H5 で片づく |
 | `…-left-guard-all-gates` | `left_guard_check()` を通らない経路が無いこと: ② role の適用・③ map の適用・④ 書き込みの関所のそれぞれに seam で直接要求（管理用の経路・restore 後を含む） | すべて拒否。1 つでも通れば不合格（V10 の列挙の回帰） |
@@ -1065,7 +1145,7 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 | `…-succ-binding-changes` | 後継 binding の許可表（§3.1.2）の各行について、許可される変化（master_id の 1 回の変化、incarnation の増加、copy_id の世代の +0 / +1、map_version の増加）を 1 つずつ／**許可されない変化**（copy_id の uuid の変化、世代の +2、incarnation の同値・減少、`master_id' = left_master_id`、`leader_epoch` / `gen` / `partition` の変化、`map_version_c` が減る・台帳に無い値、`committed_at_ms` の範囲外）を 1 つずつ | 許可: 継続が進む。許可外: 3 者のどれでも拒否（seal の rollback / confirm 拒否 / grant 無し） |
 | `…-unfence-order` | rollback（V1'）で marker 削除と gate 開放の間の kill | marker が残れば書き込み不可、削除後なら通常の master |
 | `…-kill-each-phase` | 判定中・grant の CAS の前後・confirm・install の batch の前後・DB とファイルの間・追いつき中に、旧 master / 後継 / operator を kill | §6.1 の表のとおり。中間状態なし |
-| `…-api-outage-each-phase` | 同じ各 phase で K8s API（operator の status 書き込み、grant）を不通にする | grant 無しで wait → HOLD-A `no_grant`、旧コピー**無変更（byte 比較）**。**復旧後に届いた grant は無視（sticky）、自動の再合流・rebuild・discard なし**。再開は人の承認だけ |
+| `…-api-outage-each-phase` | 同じ各 phase で K8s API（operator の status 書き込み、grant）を不通にする | grant 無しで wait → HOLD-A `no_grant`、旧コピー**論理状態が不変（LS の比較、§4.2.0）**。**復旧後に届いた grant は無視（sticky）、自動の再合流・rebuild・discard なし**。再開は人の承認だけ |
 | `…-operator-down-hold-sticky` | operator を停止し `left_grant_wait_ms` を超える、その後に再起動して grant を出させる | HOLD が解けない。自動の staged rebuild・discard が起きない。alert が続く |
 | `…-reswitch-while-starting` | 旧 master の起動中・grant 後・confirm 後・install 後に同じ partition でもう一度切替 | D5 / `reswitch_after_install`: HOLD + alert、grant は `revoked`、旧 master は書き込み不可。operator の待機で防止も確認 |
 | `…-reswitch-confirm-latch` | confirm の後・install の前に、同じ partition の計画的な再切替の intent を出す。逆に、再切替の `prepare` / `fence` の途中で confirm を要求する | 前者: 後継が `left_confirm_busy` で fence を拒否、install 後に latch が解けてから再切替。後者: 確認拒否（D16）。**全順序**。master は常に 1 つ以下 |
@@ -1107,7 +1187,7 @@ HOLD の suite は旧コピーが無変更（内容・copy_id）で書き込み�
 **それぞれ別の承認**である。設計が承認されても実装は始まらず、実装が済んでも有効化にはならない。Q-B/K/M/N は保守的な既定を置いたまま**ユーザー確認待ち**で、
 確認が済むまで既定を決定として扱わない。
 
-確認していない（段 0 で確認する）: V1・V2・V5〜V14（§13.1。V14 は peer protocol に認証が無いことの最終確認。V13 は §4.2.1 の「master の形跡」の具体的なキーと、§4.2.3 の O1 の recovery が sequence を進めないこと）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
+確認していない（段 0 で確認する）: V1・V2・V5〜V15（§13.1。V14 は peer protocol に認証が無いことの最終確認。V13 は §4.2.1a の状態記録の全遷移の同一 batch・DB を消す経路・自動 compaction が sequence を進めないこと。V15 は有効化の前に全コピーが状態記録を持つことの一覧確認）。§4.2 の `left_guard_check()` を置く 4 か所の具体的な関数名・§3.1.2 の許可表の世代の幅（V12）は実装時にコードと突き合わせる（規則は変えない）。数値（§12、§6.2 の TTL）はすべて未実測。operator の割り当て（`Main.lean`）が Proxy の旧 master を座らせる前に
 そのコピーを forbidden / unknown と分類する経路（`lastMasterHistory` が E' の master と違うことを理由にしたもの）を全部は辿っていない
 （段 3 の単体で縛る）。
 

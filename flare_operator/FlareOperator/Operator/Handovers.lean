@@ -1398,7 +1398,23 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- (design §5.2); it waits (kept as it is) until the takeover can run
       let e ← if contOn && WindowProto.needsTakeover e (← windowGenRef.get) then do
           match ← windowTakeover crName ns identity leaseName e pods now winCommit with
-          | some e' => pure e'
+          | some e' =>
+            -- The takeover's result (the adopted old UID, the re-handover's
+            -- next attempt) is written BEFORE the tick goes on: the ledger's
+            -- CAS follows the stored entry one step at a time, and the tick
+            -- can take a second step (a refused promotion re-handovers again)
+            -- before its first write (E2E 48913416964: stored attempt 1,
+            -- proposed attempt 3). Not written: the entry stays as stored,
+            -- the takeover is asked again next tick.
+            if e'.gen > 0 && (e'.attempt != e.attempt || e'.oldUid != e.oldUid) && e'.phase != .aborted then
+              let l : Handover.Ledger := { entries := out.entries ++ [e'] ++ (led.entries.filter fun y =>
+                y.partition != e'.partition && !(out.entries.any (·.partition == y.partition))) }
+              if ← casSave l e' then pure e'
+              else
+                out := { entries := out.entries ++ [e] }
+                transit := true
+                continue
+            else pure e'
           | none =>
             out := { entries := out.entries ++ [e] }
             transit := true

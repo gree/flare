@@ -363,6 +363,18 @@ def results : List (String × Bool) := Id.run do
                 && !(HandoverDrive.casAllowed (stored sl) { ad with attempt := ad.attempt + 2, phase := .requested } 0).toBool
                 && !(HandoverDrive.casAllowed (stored sl) { ad with attempt := ad.attempt + 1, phase := .requested, v1 := some 99 } 0).toBool
                 && !(HandoverDrive.casAllowed (stored { sl with oldUid := "u1" }) { ad with attempt := ad.attempt + 1, phase := .requested } 0).toBool)]
+  r := r ++ [("old identity (E2E 48913416964 sequence): stored legacy attempt 1 demoting → the takeover's adopted re-handover (attempt 2) is accepted and, once written, a second re-handover in the same tick (attempt 3) follows it; written from the stored attempt 1 straight to attempt 3 (the tick's first write was the second step) it is refused, as is another old master or a changed V1",
+              let stored := fun (x : Handover.Entry) => ({ entries := [x] } : Handover.Ledger)
+              let sl := { win with oldUid := "", phase := .demoting, attempt := 1 }
+              let ad := { sl with oldUid := "uo" }
+              let a2 := WindowProto.applyRecovery ad .reHandover (win.gen + 1) 1000 none
+              let a3 := WindowProto.applyRecovery a2 .reHandover (win.gen + 1) 2000 none
+              a2.attempt == 2 && a3.attempt == 3 && a2.oldUid == "uo"
+                && (HandoverDrive.casAllowed (stored sl) a2 0).toBool
+                && (HandoverDrive.casAllowed (stored a2) a3 0).toBool
+                && !(HandoverDrive.casAllowed (stored sl) a3 0).toBool
+                && !(HandoverDrive.casAllowed (stored sl) { a2 with oldMaster := "other:1" } 0).toBool
+                && !(HandoverDrive.casAllowed (stored sl) { a2 with v1 := some 99 } 0).toBool)]
   r := r ++ [("re-handover discard: stale_leader = this leader was superseded (stop quietly, never a HALT of the entry); discarded/already = confirmed; any other answer = unconfirmed",
               discardStep .stale == .superseded && discardStep (.ok "discarded") == .confirmed && discardStep (.ok "already") == .confirmed
                 && discardStep .unreadable == .unconfirmed && discardStep (.ok "none") == .unconfirmed)]

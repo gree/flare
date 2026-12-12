@@ -351,3 +351,7 @@ commit` as a step.
   only a window send and only a pod it does not require): the handover-window
   measurement suites delay the old master's V2 by 4 s in every second round and fail
   unless the window stays inside the 2 s bound and the send left that pod to the retry.
+
+### The takeover's early write only carries the won generation
+
+The takeover's result (the re-handover's next attempt, the adopted old UID) is written by the ledger's CAS before the tick goes on, but only when it carries the generation the takeover won (`WindowProto.takeoverResultNeedsWrite`). A result that kept the entry's own, older generation (a halt: asked again next tick) is not written: the generation test would refuse it, and the refusal's re-read (`fencedBy`) would take the taking-over leader itself for a superseded one and drop the generation it just won. S-F4 keeps both rules: A's late write is refused by the generation test, A re-reads once and stops; the takeover's own write carries the larger generation and goes through.

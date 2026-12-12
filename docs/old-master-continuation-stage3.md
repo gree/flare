@@ -81,6 +81,7 @@ Issue `flare-old-master-discard`（P6）。設計: `docs/design-old-master-conti
 
 ## 検証の範囲
 
-- `nix build .#test-flare-rocksdb` 相当（out-of-tree の全 cutter）: 後述の報告に結果。
-- `kjob lake build FlareOperator flare_operator flare_e2e flare_unit` と `kjob lake exe flare_unit`。
-- 実行していないもの: kind 上の E2E（段 4）、flared と実 operator の往復（cutter の peer は後継の実 op を呼ぶが、tcp は canned server まで）、実機の fsync・書き込み量。
+- out-of-tree の全 cutter（`/build` に `git archive` で展開、`./configure --with-rocksdb`、`make -C src` と `make -C test/lib`、`run-tests.sh`）: **6161 test、4,548,537 assertion、failure 0、error 0**（omission 2 は `FLARE_BLOB_GC_SOAK_DIR` が無いときの測定専用の既存の試験）。段 3 の新規は `test_left_rejoin` 29、`test_left_rejoin_disk` 33、`test_left_rejoin_op` 17、`test_left_rejoin_wire` 1。既存の suite は変更なしで通る。RocksDB なしの版の `make -C src` も通る。
+- `kjob lake build FlareOperator flare_operator flare_e2e flare_unit` は成功。`kjob lake exe flare_unit`: **1703 checks passed**（既存の checks は変更なしで通り、段 3 は `UnitTestsLeftIo` と `UnitTestsLeftWire` を足した）。
+- `scripts/check_safety_evidence.py --base origin/feature/lossless-switch` は通る。`scripts/check_left_golden_copy.sh` も通る（2 つの golden の複製が同一）。
+- 実行していないもの: kind 上の E2E（段 4）、flared と実 operator の往復（cutter の peer は後継の実 op を呼ぶが、tcp は canned server まで）、実機の fsync・書き込み量・abort の費用（V8 / V9 / V11 / V18）、`nix build .#test-flare-rocksdb`（同じ cutter を out-of-tree で全部回した）。

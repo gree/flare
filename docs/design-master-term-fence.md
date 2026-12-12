@@ -1,14 +1,15 @@
-# flared の master 権限の鮮度ゲート: partition ごとの master term と、operator から確認できない旧 master の自己降格（P7、設計のみ・改訂 6＝再開の根拠を「operator に到達されているか」へ）
+# flared の master 権限の鮮度ゲート: partition ごとの master term と、operator から確認できない旧 master の自己降格（P7、設計のみ・改訂 7＝V-U5〜V-U7 の検証結果の反映: 昇格 member ゲート、settle の関所、heartbeat の対象と周期）
 
 > **状態**: 設計のみ。コードは変えない。設計の承認・実装の開始・有効化は**別々の承認**（P6 と同じ）。
 > **基準**: `design/old-master-continuation` の HEAD `2c18edf8` の §4.2.1b（今の flared の挙動のコード確認）と §4.2.1b.4（P7 のスケッチ）。
 > **関連**: `design-old-master-continuation.md`（P6。`__flare_repl_copy_state`、`left_guard`、R-FROZEN）、`design-handover-window-100ms.md`、`design-authoritative-history.md`、`design-durable-key-count.md`（予約キー、`count_cap` ゲート）、`master-term-fence-preimpl.md`（実装前の検証 V-T1〜V-T13）、`spec.md` 規則 12・13 と「C′」の節。
 > **起票**: P6 §4.2.1b.3 の Q-O。
 
-# 第 I 部 改訂 5〜6: 範囲訂正と、lease 失効後の再開規則（この部が有効な設計。第 II 部は改訂 4 の本文で、各節に有効／撤回の印を付けた）
+# 第 I 部 改訂 5〜7: 範囲訂正と、lease 失効後の再開規則（この部が有効な設計。第 II 部は改訂 4 の本文で、各節に有効／撤回の印を付けた）
 
 > **改訂 6 の要点（reviewer 指摘への対応）**: 改訂 5 の O4「lease 失効後、到達した peer の lease が全て stale なら再開」は、operator が**旧 master にだけ届かず、failover を検出している最中**（t0+12〜15 s）にも成り立つ。現 map はまだ旧 master を Master とするので peer は master lease を受けず stale のままで、旧 master が再開し、規則 12 の昇格（約 t0+15 s）まで split-brain の書込窓が開く。
 > **改訂 6 の答え**: peer の鮮度を「peer が master lease を持つか」でなく **「operator がその node に到達しているか」** と定義し直す。operator は毎 tick **全 node** に heartbeat を送り（§I-3 O3）、各 node は `operator_seen_age` を持つ。旧 master の再開は「partition の全 member が答え、全員が operator 未接触（age ≥ S）」のときだけ（§I-3 O4）。operator 側には**昇格の前提として、昇格させる slave への heartbeat が W 秒連続していること**を足す（§I-2.7。通常の昇格は遅れない）。これで O4 の順序が定理になる（§I-4.2.1）。安全にできるので案 A（lease 失効で常に停止）は**退け**、A と改訂 6 の選択はユーザー判断として残す（Q-U1）。
+> **改訂 7 の要点（V-U5〜V-U7 の検証。証拠は `master-term-fence-vu567.md`、試験は `UnitTestsMasterTermVU.lean`）**: ① **V-U5 は成り立たない**: 昇格候補（operator の現 map の Active slave、補充の最後の手段の ex-master・Prepare）は M の member 集合（M の map ∪ 複製の相手）に入らないことがある。`lastMasterOf` は配信されず、flared には cluster 内の複製の相手の台帳が無い。→ **operator 側の昇格 member ゲート**（§I-2.8）を足し、O4.2 の member 集合から「複製の相手」を削る。② **V-U6**: 昇格の commit は `commitChecked`（と窓の `windowFastCommit`）の**1 つの関所**を通るので settle はそこに入れる。**masterless 補充にも settle が要る**（改訂 6 は対象外としていた）。TCP の登録は旧 master の居ない p0 だけ。③ **V-U7**: 今の probe は Ready・非 Terminating だけを pass ごと（≥ 5 s ＋ pass の所要）に送る。heartbeat は**全 pod**（NotReady・Terminating を含む）に**専用の 5 s 周期**で送り、`UnreachableNode.step` に渡す集合は今のまま（Ready のみ）にする。
 
 ## I-0 範囲訂正（ユーザー確認 2026-12-13）と、撤回するもの
 
@@ -56,10 +57,13 @@ operator から疎通できない node は down にし、master なら**疎通�
 5. **観測値**: operator が既に定期的に読む stats に `STAT master_term_seen_<p>`（F の最大）を足し、到達できた copy の最大が map の term より大きければ発行の基礎にする（`R` の `max`）。**台帳が戻ったと判断して halt する規則（旧 §5.2 / Q-T10）は不要**（term は max で単調にする）。
 6. **ゲート（`count_cap` 型）**: 旧 §6.2 の S1 のとおり、全 pod が `term_cap`（と `lease_cap`）を報告するまで term と lease を出さない。実行時フラグは作らない。ratchet（§6.1）は維持する。
 
-7. **昇格前の settle（改訂 6。証拠ゲートではない）**: operator は node ごとに `hb_since`（その node への heartbeat（§I-3 O3）が**連続して成功し、連続する 2 回の送信間隔が `S − RPC 打切り` 未満**である最初の時刻。1 回でも失敗・間隔超過で `now` に戻る）を持つ。**未計画の failover で既存 master の node を down にして slave を昇格する**（P-1・P-7。master の行が残る場合）とき、昇格させる slave の `now − hb_since ≥ W`（既定 **W = 3 s** ＝ resume lease の長さ V＋余裕。§I-4.2.1）を要求する。満たさない slave は昇格の候補にしない（次の tick に再評価）。
+7. **昇格前の settle（改訂 6。証拠ゲートではない）**: operator は node ごとに `hb_since`（その node への heartbeat（§I-3 O3）が**連続して成功し、連続する 2 回の送信間隔が `S − RPC 打切り` 未満**である最初の時刻。1 回でも失敗・間隔超過で `now` に戻る）を持つ。**既存 copy の昇格**（未計画の failover P-1・P-7、masterless の補充 P-2・RecoveryRefill。V-U6）とき、昇格させる node の `now − hb_since ≥ W`（既定 **W = 3 s** ＝ resume lease の長さ V＋余裕。§I-4.2.1）を要求する。満たさない slave は昇格の候補にしない（次の tick に再評価）。
    - **通常の昇格は遅れない**: master の失敗の連続 3 tick（約 10〜15 s）の間 slave が継続して届いていれば `hb_since` は十分古い。遅れるのは「slave が直前まで operator に届いていなかった・heartbeat が途切れた」ときだけで、最大 W（約 1 tick）。
-   - これは**証拠の待ちでなく「旧 master が peer の鮮度を観測する時間」の確保**。規則 12（届く slave を昇格）の意味は変えない。計画的な交代（P-4・P-5。旧 master に届き降格が先に届く）と masterless の補充（P-2。旧 master が無い）は対象外。
-   - operator 再起動・leader 交代で `hb_since` は失われる（再び W 待つ）。この間に昇格が遅れるのは operator の再起動と master の故障が重なったときだけ。
+   - これは**証拠の待ちでなく「旧 master が peer の鮮度を観測する時間」の確保**。規則 12（届く slave を昇格）の意味は変えない。対象外は **計画的な交代（`drainProven` の handover。P-5。旧 master は降格 map を適用・確認済み）と、新 partition の最初の master（旧 master が無い。`firstMasterOfNewPartition`）だけ**。masterless の補充は対象に**含める**（V-U6: master 行は先の failover で外れているが、pod が不在でも process が生きている M があり得る）。graceful drain（P-4）は未計画と同じ関所を通る。
+   - **挿入点（V-U6）**: 昇格の commit の関所 `commitChecked`（`Main.lean:2960`）の `promoted` 算出（`:2975`）の直後。違反は既存の `refusePromotion`＋`promotionAbortedRef`（pass 全体を commit しない。降格だけが入って masterless になることは無い）。窓の `windowFastCommit`（`:2924`）は precompute の判定を使い、in-memory の `hb_since` を再確認する。handover の retry commit（`Handovers.lean:1990`・`:2432`）は非 proven のときだけ再確認。TCP の登録（`Reconciler.lean:538-560`）は p0 の最初の master だけなので不要（既存 copy を昇格しないことを試験で固定）。
+   - operator 再起動・leader 交代で `hb_since` は失われる（再び W 待つ。W は 1 round 後に満たされるので最大 約 1 interval の遅れ）。pod 一覧の取得失敗の round は `hb_since` を捨てる（fail closed）。この間に昇格が遅れるのは operator の再起動と master の故障が重なったときだけ。
+
+8. **昇格 member ゲート（改訂 7。V-U5）**: partition p の旧 master M の行を置き換える昇格（failover・drain・補充）では、候補 X が `Mem(p, acked_version[M])`（M が**最後に ack した map** の p の master と slave）に入るときだけ候補にする。`acked_version[node]` は heartbeat の応答の適用済み map version（§I-3 O3）。operator は p の member の変更履歴（version, key の一覧。変更時だけ追記、in-memory）を持つ。**例外**: X が `Mem` の外（補充の最後の手段の ex-master。M の ack の後に追加された slave）でも、`Mem(p, acked_version[M]) \ {M}` の**全員が dead（pod 不在または dead key）**なら許す（その場合 M の resume check は「全 member が応答」を満たせず再開しない）。M が未 ack（operator 再起動直後）の間は settle の後に現 map の member で判定する。候補が無いときは failover は今の keep 規則（`unhealthyMastersKept`）で M を master のままにし、補充は masterless のまま CRITICAL を出す。**代償**: M が operator から切れている間に追加・Active になった slave は昇格できない（M が最後の heartbeat の直前まで健全なら窓は約 1 tick）。昇格の関所は §I-2.7 と同じ `commitChecked`。
 
 ## I-3 flared の規則（旧 master 側。P7 の核）
 
@@ -75,7 +79,8 @@ operator から疎通できない node は down にし、master なら**疎通�
 - 通ったら `F = T` と `floor_holder` を**role の遷移と同じ synced batch**で永続してから有効にする（旧 §3.4）。**peer の応答は条件にしない。**
 - **legacy の初回採用**（F=0 で term を知らずに serve 中の Master が、自分を Master とする T≥1 ＋ lease を初めて受ける）: serve を止めずに `serving_term = T`、F = T を永続する（旧 R3 の例外。保持者が変わらない）。
 
-**(O3) operator heartbeat と lease**（改訂 6: heartbeat を**全 node** に送る）: operator は**毎 tick、probe と同じ tick・同じ接続で、cluster の全 node に** `repl_operator_heartbeat <leader_epoch> <map_version> [<p> <term> <lease_ms> ...]`（新しい text op。旧 flared は `op_error`）を送る。末尾の `<p> <term> <lease_ms>` の組は、**その node が今の map で Master である partition** にだけ付く（＝従来の `repl_master_lease`。Master でない node・down・proxy には付けない）。応答は `HB <leader_epoch> <serving_term_p...> <authority_state_p...> <boot_nonce>`。
+**(O3) operator heartbeat と lease**（改訂 6: heartbeat を**全 node** に送る）: operator は**専用の 5 s 周期（pass の所要に依らない。V-U7）で、IP のある cluster の全 pod（Ready・NotReady・Terminating を含む）に** `repl_operator_heartbeat <leader_epoch> <map_version> [<p> <term> <lease_ms> ...]`（新しい text op。旧 flared は `op_error`）を送る。末尾の `<p> <term> <lease_ms>` の組は、**その node が今の map で Master である partition** にだけ付く（＝従来の `repl_master_lease`。Master でない node・down・proxy には付けない）。応答は `HB <leader_epoch> <applied_map_version> <serving_term_p...> <authority_state_p...> <boot_nonce>`（`applied_map_version` は昇格 member ゲートの `acked_version`。§I-2.8）。
+- **heartbeat と probe の関係（V-U7）**: 今の probe（`probeNodeReachable`、`version` を送り `VERSION ` を受ける。1000 ms の deadline。Ready・非 Terminating の pod だけ、5 s ＋ pass の所要ごと）を heartbeat に置き換えるが、**`UnreachableNode.step` に渡す集合は今のまま（Ready かつ非 Terminating）**にし、`step` は heartbeat の round ごとに 1 回呼ぶ（意味は「連続 3 round の失敗」のまま）。NotReady・Terminating の結果は `hb_since`・`acked_version` だけに使う（広げた集合を `step` に渡すとガードの判定が変わる。試験で固定）。成功は有効な `HB` 行または旧 flared の `op_error`（flared が答えた）。pass の所要が長い（> 約 1 s）と今の周期では `gap < S − 1` が崩れ昇格が settle を満たし続けられないので、heartbeat は pass から切り離す。Terminating の master にも送る（送らないと drain guard が残した master が lease 失効で止まる）。
 - **heartbeat の成功が operator の「到達」の定義**: operator は heartbeat の応答を受けたとき、その node に「到達した」とする。**probe（monitorReadTimeoutMs = 1000 ms）と heartbeat は同一の RPC**（probe を heartbeat に置き換える。別 RPC にしない）。したがって「operator が到達した」と数える事象（`unreachCyclesRef` の連続失敗の判定、deferMasterDown の slave の streak 0、§I-2.7 の `hb_since`）と「node が `operator_seen_at` を更新する」事象が**一致する**（応答が落ちて operator は失敗と数えるが node は fresh になる、は安全側。逆は起きない）。
 - 各 node は heartbeat を受けるたびに `operator_seen_at = now_boottime`（`CLOCK_BOOTTIME`、時計の同期は要らない）を更新する。**どの leader（古い leader を含む）の heartbeat も fresh とする**（止まる側＝安全側）。`operator_seen_age = now − operator_seen_at`。受信のたびの永続化は無い（メモリのみ。再起動直後は「一度も受けていない」＝`age = ∞`＝stale だが、旧 master の再起動は O2 が別に止める）。
 - lease の更新（下記）は、この heartbeat の Master 向けの組。
@@ -87,7 +92,7 @@ operator から疎通できない node は down にし、master なら**疎通�
 
 **(O4) lease が切れたとき**（`now >= lease_deadline`。改訂 6 で全面改訂）:
 1. **止まる**: 書き込みの受け付けを止める（`authority_state = lease_lost`。write は `proxy_request_error_partition`。map が自分に新しい Master を示していればそこへ forward、未取得なら拒否）。**この状態が既定で、自動では解けない**（下の 3 つだけが解く）。
-2. **再開の条件（resume check）**: 旧 master M は 1 s ごと（P = 1 s、各 RPC の打切り 1 s）に partition p の **member 全員**へ `repl_lease_query <p>`（新しい text op。応答 `OPSEEN <age_ms|-> <seen_term> <seen_map_version>`、既存の peer 接続）を投げる。**member 集合 = M が持つ最新の map の p の全 copy ∪ M の複製の相手（現在つながっている・直近 2T 以内につながっていた slave。M の map が古くても、Active になれる slave は必ず M に同期した copy なので集合に入る。V-U5）**。p 以外の node（他 partition・proxy）には問い合わせず、判定にも使わない（昇格の候補になれず、答えが安全を増やさない。unknown が増えて止まる回数が増えるだけ）。
+2. **再開の条件（resume check）**: 旧 master M は 1 s ごと（P = 1 s、各 RPC の打切り 1 s）に partition p の **member 全員**へ `repl_lease_query <p>`（新しい text op。応答 `OPSEEN <age_ms|-> <seen_term> <seen_map_version>`、既存の peer 接続）を投げる。**member 集合 = M が持つ最新の map の p の master と slave（状態を問わない。自分を除く）**。**V-U5 の結論**: 昇格候補が必ずこの集合に入るとは言えない（M の map が古い・`lastMasterOf` の ex-master・Prepare の slave。`lastMasterOf` は配信されず、flared に cluster 内の複製の相手の台帳は無い）ので、「M の複製の相手」の句は**削除**した。代わりに **operator が昇格の候補をこの集合に限る**（§I-2.8 の昇格 member ゲート）。p 以外の node（他 partition・proxy）には問い合わせず、判定にも使わない（昇格の候補になれず、答えが安全を増やさない。unknown が増えて止まる回数が増えるだけ）。
    **再開してよい**のは、**1 回の poll で次の全部が成り立つとき**（`resume ok`）:
    - (a) member の**全員**が応答した（自分を除く。1 つでも未応答・打切り・接続不可 = **unknown = 再開しない**）
    - (b) 全員の `age_ms ≥ S`（S = 8 s。operator に S 以内に接触されていない。`age = ∞`（一度も無い）も stale）。age は各 node が自分の `CLOCK_BOOTTIME` で測った**期間**で返すので時計の同期は要らない。応答の RTT 分、実際の age は報告より大きいだけなので**観測は保守側**
@@ -151,7 +156,7 @@ operator が M に届かなくなった最後の成功を `t0`（lease 更新も
 | **M が poll に遅れる**（thread 停止・GC） | `resume_deadline`（poll 開始 + 2 s）で自動停止 | fail closed |
 | **leader の交代・古い leader** | どの leader の heartbeat も fresh にする | 止まる側のみ（古い leader が slave に届くだけで M は止まる。可用性の側の代償） |
 
-**前提（崩れたら論証が崩れる）**: (i) 昇格の経路が「heartbeat（＝probe）に成功した slave」だけを候補にする（§I-2.7 を全経路に入れる。V-U6）。(ii) member 集合が昇格の候補を含む（V-U5）。(iii) heartbeat が各 node の `operator_seen_at` を更新する順序が、応答より前（node は更新してから応答する）。(iv) RPC 打切り 1 s・P・V は実測で守られる（E2E）。(v) 脅威モデル（非悪意の障害）。
+**前提（崩れたら論証が崩れる）**: (i) 既存 copy を昇格する全経路が「heartbeat に W 連続で成功した node」だけを候補にする（§I-2.7。`commitChecked` の 1 か所＋窓。V-U6）。(ii) 昇格の候補が M の member 集合に入る（**operator の昇格 member ゲート**で保証する。§I-2.8。V-U5）。(vi) heartbeat の周期が pass の所要に依らない（専用 5 s 周期。V-U7）。(iii) heartbeat が各 node の `operator_seen_at` を更新する順序が、応答より前（node は更新してから応答する）。(iv) RPC 打切り 1 s・P・V は実測で守られる（E2E）。(v) 脅威モデル（非悪意の障害）。
 
 ### I-4.3 残る窓（正直に）
 
@@ -214,9 +219,9 @@ spec 規則 13: 自称 master が distributed map の master でなければ、*
 | 新 V-U2 | **要** | 書込関所の `clock_gettime(CLOCK_BOOTTIME)` の費用（vDSO。write のレイテンシと throughput への影響）。timer thread 案との比較 |
 | 新 V-U3 | **要（E2E）** | T = 12 s と昇格（約 15 s）の順序、tick の間延び、更新 1 回の欠落での誤降格がないこと |
 | 新 V-U4 | **要** | down の master の serving label 除去（K8s API）が LB を外すこと。今のコードで除去する経路の有無 |
-| 新 V-U5（改訂 6） | **要** | 昇格の候補（Active な slave）は必ず M の map の p の member か M の複製の相手に含まれること（M の map が古い・slave を追加した後に M が operator から切れた場合）。`flare_repl_copy_state`・複製の相手の列挙（M 側で取れる情報）を確認。崩れるなら member 集合の定義を広げる |
-| 新 V-U6（改訂 6） | **要** | 既存 master の node を down にして slave を昇格する**全経路**（P-1・P-7・NotReady 経路・`handleFailover` 系）の洗い出しと、§I-2.7 の settle（`hb_since ≥ W`）を入れられること。NotReady（kubelet）経由で probe 無しに昇格する経路があれば、heartbeat を別途要求する |
-| 新 V-U7（改訂 6） | **要（E2E で測る）** | probe を heartbeat に置き換えても `UnreachableNode.step`（streak・ガード）の意味が変わらないこと。heartbeat の RPC 時間（1 s 打切り）、node の `operator_seen_at` 更新が応答より前であること。poll の P・RPC・V の実測 |
+| 新 V-U5（改訂 6） | **検証済み（改訂 7）: 成り立たない → 設計変更** | 昇格候補は M の member 集合に入らないことがある（M の map が古い、補充の最後の手段の ex-master `lastMasterOf` と Prepare の slave。`lastMasterOf` は配信されない。flared に cluster 内の複製の相手の台帳は無い）。→ operator 側の昇格 member ゲート（§I-2.8）、O4.2 の「複製の相手」を削除。証拠: `master-term-fence-vu567.md` |
+| 新 V-U6（改訂 6） | **検証済み（改訂 7）: 変更つきで成り立つ** | 昇格 commit は `commitChecked`（と `windowFastCommit`）の 1 つの関所。settle はそこに入れる。補充にも要る。TCP の登録は p0 の最初の master だけ。昇格される側は probe される（Ready）が、補充の候補は非 Ready があるので heartbeat の対象を全 pod に広げる。全経路の表は `master-term-fence-vu567.md` |
+| 新 V-U7（改訂 6） | **検証済み（改訂 7）: 変更つきで成り立つ（RPC の時間は E2E で測る）** | `step` の意味は入力が同じなら変わらない（試験で固定）。今の probe は Ready・非 Terminating のみ、pass ごと（5 s ＋ pass の所要）なので、heartbeat は全 pod・専用 5 s 周期にし、`step` には Ready の結果だけを渡す。`operator_seen_at` に使える既存の信号は無い（`node_map_version` は変更時のみ）。RPC の予算は `master-term-fence-vu567.md` |
 
 **D1〜D9**（preimpl §8）: D1（置き場所）**有効**、D2（nonce は stats のみ）**有効**、D3（map ごとの再評価）**有効**、D4（prepare 側 master）**有効**、**D5（窓の CAS#2）消滅**、D6（hint/handshake は初期に実装しない）**有効（lease_query は S3）**、D7・D8・D9（E3・E2・leader 世代）**不要**。
 
@@ -275,7 +280,8 @@ spec 規則 13: 自称 master が distributed map の master でなければ、*
 | **Q-U1（ユーザー判断。下の判断項目）** | lease 失効後の旧 master の扱い。**案 A（厳密）**: 失効で常に停止（operator が T=12 s を超えて落ちると全 master の書込が止まる）。**案 B′（改訂 6）**: operator が全 node に heartbeat、旧 master は partition の全 member が答え全員 operator 未接触のときだけ短い resume lease で再開 | **推奨 B′**（§I-4.2.1 で窓 0 を示した。代償は二重故障と circuit breaker のときの停止、§I-4.4）。A は最も単純で窓が無いが規則 12（全不達なら何もしない）と矛盾 | A: operator 障害 >12 s で全書込停止。B′: 実装が大きい（heartbeat、poll、settle） |
 | Q-U10（改訂 6） | §I-2.7 の settle（昇格に slave の heartbeat の連続 W = 3 s を要求）を入れるか。入れなければ B′ の窓は 0 でなく最大 約 2 s（V） | **入れる**（通常の昇格は遅れない。遅れるのは slave が直前まで届かなかったときの最大 3 s） | 規則 12 の昇格の経路に 1 つ条件が増える（証拠ゲートではない）。V-U6 の洗い出しが要る |
 | Q-U11（改訂 6） | S・V・W・P の値（S = 8 s、V = 2 s、W = 3 s、P = 1 s） | 式（§I-4.2.1）で固定、E2E で実測 | S を小さくすると tick 合間に slave が stale に見え誤再開、大きくすると T を超えて再開が遅れる |
-| Q-U12（改訂 6） | 旧 master 再開の member 集合に p 以外の node を含めるか | **含めない**（昇格の候補にならず、含めると unknown が増えて止まるだけ） | 含めると停止が増える。V-U5 が崩れたら再検討 |
+| Q-U12（改訂 6） | 旧 master 再開の member 集合に p 以外の node を含めるか | **含めない**（含めると unknown が増えて止まるだけ）。V-U5 は崩れたので、**operator 側で昇格の候補を M の member に限る**（§I-2.8） | 含めると停止が増える |
+| Q-U13（改訂 7） | 昇格 member ゲートの代償（M が operator から切れている間に追加・Active になった slave は昇格できない。Mem の外の候補は Mem の他の全員が dead のときだけ） | **この形で入れる**。窓は約 1 tick で、M が長く切れている間の slave 追加は稀 | 候補が無いと failover は M を master のまま保つ（今の keep 規則）、補充は masterless で待つ。人の介入が要る局面が増える |
 | Q-U2 | lease 失効中の**読み**を許すか | **許す**（今と同じ。stale になりうる。higher term の map を見たら forward） | 拒否すると stale read は無いが可用性が下がる |
 | Q-U3 | 再起動した master に `T > F`（term +1）を要求する（ユーザー指定）か、`T == F` ＋再起動後の live lease で足りるとするか | **ユーザー指定どおり +1**。代案は operator の費用が少ないが「再主張しない」の説明が弱い | 再起動後の再開が最大 約 5 s 遅れる |
 | Q-U4 | 台帳 CAS を落とす（§I-2.3）判断 | **落とす**（待たないので排他の点が不要） | 同じ term が 2 node に出うる（昇格に影響しない。rule 13 が検出） |

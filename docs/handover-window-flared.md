@@ -72,7 +72,7 @@ installed generation retires every operator without `g`).
 | `fence_report <hid> <g> <part> <V1> <wait_ms>` (old master) | `fenced` / `not_drained` (+ `fence_latest_seq` = L, `fence_epoch`, `fence_master_id_now`, `fence_incarnation`, `fence_boot`, `fence_drained`, `fence_in_flight`, `fence_crepl_in_flight`, `fence_proxy_write_dropped`, `fence_proxy_write_failed`, `fence_node_map_version`) / `not_fenced:map_version` / `not_fenced:still_master` / `refused:{stale_leader,not_installed}`. Waits on this side (≤ `wait_ms`, 0.5 ms steps) for the forwards in flight; no operator polling. |
 | `seal <hid> <g> <L> <left_master_id> <left_incarnation> <wait_ms> <commit_deadline_ms> <arm_version> <S\|-> <master_id'\|-> <pod_uid\|->` | `sealed` / `already` (+ record) / `refused:tail_behind` (open stays) / `refused:cursor_ahead` / `refused:follower_not_following` / `refused:{stale_leader,not_installed,no_open,other_handover,epoch,master_id,incarnation,left_identity,deadline,different_tuple,bad_args,pod_uid}`. Successor: `S=-`, decides S and master_id'. Replica: `S`, `master_id'` from the successor's answer. `arm_version` arms the sealed record for V2 in the same write (0 = not armed). |
 | `arm <hid> <V> <g>` | `armed` / `already` / `refused:{not_sealed,stale_leader,…}` |
-| `discard <hid> <g>` | `discarded` / `already` / `refused:{stale_leader,other_handover,…}`; records `discarded` |
+| `discard <hid> <g>` | `discarded` / `already` / `refused:{stale_leader,other_handover,…}`; records `discarded`. A record of another hid is `other_handover`, except an **open** record opened under a generation below `g` (and not legacy, `gen != 0`): it is cleared (`discarded`, the `done` record names the cleared hid). See *An open record of a lower generation is cleared*. |
 
 Maps: `node sync <version> [<g> <hid|->]`. A map with `g` is refused (`SERVER_ERROR stale_leader`) when
 `g < stored_gen`; when it makes this node the active master it also needs `g == stored_gen` and a sealed
@@ -104,3 +104,11 @@ sealed record. A window record (`gen != 0`) is now ended only by the operator's 
 the commit, or the deadline; a legacy record (`gen == 0`) keeps the old rule. Unit test
 `test_window_sealed_record_survives_a_restart_and_the_old_master_map` (the record is also reread from the
 reopened DB: it is written by one synced `_persist_generation`).
+
+## An open record of a lower generation is cleared by `discard` (E2E 48928106816, S-F4)
+
+A superseded leader's attempt can leave an open record under a hid the ledger never recorded (a2); the taking-over leader (generation G) asks to discard the stored entry's hid (a1) and used to get `refused:other_handover` until the record's 30 s TTL, by which time the old master was gone.
+
+Rule: `discard <hid> <g>` (after the generation check `g == stored_gen`) on a record of another hid clears it when it is **open**, `gen != 0` and `gen < g`. The leader that opened it is fenced on this node (`fence_install` made its generation stale), it can neither seal nor arm it, and nothing was promised on an open record (no S, no L). The answer is `discarded`; the `done` record names the cleared hid; the log line says the open record was cleared.
+
+Rule kept for the other records (design: a sealed successor holds every acknowledged write and the takeover goes on with it): a **sealed** record of another hid, whatever its generation, a record of the leader's own generation, and a legacy record (`gen == 0`) are still `refused:other_handover`. `other_handover` is never a success. Tests: `test_window_discard_clears_an_open_record_of_a_lower_generation`, `test_window_discard_keeps_a_sealed_record_of_a_lower_generation`.

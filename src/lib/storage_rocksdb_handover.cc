@@ -678,23 +678,39 @@ int storage_rocksdb::history_discard_g(const string& hid, uint64_t gen, const st
 			r = 0;
 			break;
 		}
-		if (cur.hid != hid) {
+		// The record held is another hid's. A leader at generation `gen` (the
+		// installed one: gen_refusal above) may clear an OPEN record that a
+		// lower generation opened: that leader is fenced on this node, it can no
+		// longer seal or arm it, and nothing was promised on its basis (an open
+		// record has no S, no L, cannot be armed or committed). This is the orphan
+		// a superseded attempt leaves under a hid the ledger never recorded
+		// (S-F4, E2E 48928106816). A sealed record (the successor holds every
+		// acknowledged write and the takeover goes on with it), a legacy record
+		// (gen 0), and a record of this very generation stay another handover's.
+		const bool orphan = cur.hid != hid && cur.phase == "open" && cur.gen != 0 && cur.gen < gen;
+		if (cur.hid != hid && !orphan) {
 			result = "refused:other_handover";
 			break;
 		}
+		const string& gone = orphan ? cur.hid : hid;
 		rocksdb::WriteBatch b;
 		b.Delete(kReplPendingHistoryKey);
-		b.Put(kReplHandoverDoneKey, "v1 " + hid + " " + boost::lexical_cast<string>(gen) + " discarded -");
+		b.Put(kReplHandoverDoneKey, "v1 " + gone + " " + boost::lexical_cast<string>(gen) + " discarded -");
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
 		const rocksdb::Status st = this->_db->Write(wo, &b);
 		if (!st.ok()) {
-			log_err("handover window: discard of %s failed: %s", hid.c_str(), st.ToString().c_str());
+			log_err("handover window: discard of %s failed: %s", gone.c_str(), st.ToString().c_str());
 			result = "failed:write";
 			break;
 		}
 		this->_follow_paused = false;
-		log_notice("handover window: handover %s discarded by gen %llu (%s)", hid.c_str(), (unsigned long long)gen, why.c_str());
+		if (orphan) {
+			log_notice("handover window: open record %s of generation %llu cleared by gen %llu asked to discard %s (%s)", gone.c_str(),
+				(unsigned long long)cur.gen, (unsigned long long)gen, hid.c_str(), why.c_str());
+		} else {
+			log_notice("handover window: handover %s discarded by gen %llu (%s)", hid.c_str(), (unsigned long long)gen, why.c_str());
+		}
 		result = "discarded";
 		r = 0;
 	} while (0);

@@ -9409,6 +9409,68 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		win_close(f);
 	}
 
+	// S-F4 (E2E 48928106816): a superseded attempt (generation 1) left an open
+	// record under a hid the ledger never recorded (a2). The takeover under
+	// generation 12 asks to discard the stored entry's hid (a1): the node holds
+	// another hid's record, opened under a LOWER generation, still open. That
+	// record is cleared at once (the leader that opened it is fenced and
+	// promised nothing on it) instead of refusing other_handover until its TTL.
+	// A sealed record of a lower generation, a record of the leader's own
+	// generation and a legacy record are not cleared.
+	void test_window_discard_clears_an_open_record_of_a_lower_generation() {
+		win_fixture f;
+		win_open(f, 20, 1);
+		string res;
+		storage_rocksdb::pending_history out, now_p;
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_open(win_successor_open(f, "p0-a2", 1), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_install(12, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		// the superseded leader is stale; the takeover's discard of a1 clears a2
+		cut_assert_equal_int(-1, f.s->history_discard_g("p0-a2", 1, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(0, f.s->history_discard_g("p0-a1", 12, "takeover", res));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_false(f.s->get_pending_history(now_p));
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("p0-a2", snap.done_hid.c_str());
+		cut_assert_equal_string("discarded", snap.done_state.c_str());
+		// nothing held: a second discard is "already"
+		cut_assert_equal_int(0, f.s->history_discard_g("p0-a1", 12, "takeover", res));
+		cut_assert_equal_string("already", res.c_str());
+		// the fresh window of the takeover opens on the cleared node
+		cut_assert_equal_int(0, f.s->history_open(win_successor_open(f, "p0-a3", 12), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		// a record of the leader's own generation is another handover's
+		cut_assert_equal_int(-1, f.s->history_discard_g("p0-a1", 12, "takeover", res));
+		cut_assert_equal_string("refused:other_handover", res.c_str());
+		cut_assert_true(f.s->get_pending_history(now_p));
+		cut_assert_equal_string("p0-a3", now_p.hid.c_str());
+		win_close(f);
+	}
+
+	// the sealed rule: a sealed record keeps its protection whatever its
+	// generation (design: a sealed successor holds every acknowledged write and
+	// the takeover goes on with it); only the hid it holds may discard it
+	void test_window_discard_keeps_a_sealed_record_of_a_lower_generation() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, now_p;
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-s", 5), out, res));
+		cut_assert_equal_int(0, f.s->history_seal(win_replica_seal(f, "w-s", 5, 20, 2000), out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_install(6, snap, res));
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-other", 6, "takeover", res));
+		cut_assert_equal_string("refused:other_handover", res.c_str());
+		cut_assert_true(f.s->get_pending_history(now_p));
+		cut_assert_equal_string("w-s", now_p.hid.c_str());
+		cut_assert_equal_string("sealed", now_p.phase.c_str());
+		win_close(f);
+	}
+
 	// A pod recreated on an empty volume holds generation 0 until it is made a
 	// participant (the operator installs the ledger's generation when the node
 	// registers). Before that it takes no operation of any leader (all

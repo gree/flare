@@ -615,9 +615,10 @@ spec:
           volumeMounts:
             - name: flared-config
               mountPath: /etc/flared{pvcMount}
-          # mirrors the helm chart: the port answers, or flared waits for its
-          # first index connection (marker present only during that wait, holding the
-          # time of the last attempt step; accepted while younger than 60 s)
+          # mirrors the helm chart: the port answers, or flared is not serving
+          # yet (waits for its first index connection, or opens its storage:
+          # marker present only then, holding the time of the last beat;
+          # accepted while younger than 60 s)
           livenessProbe:
             exec:
               command:

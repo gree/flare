@@ -184,4 +184,13 @@ def Capture.verdict (c : Capture) (held : Nat) : IO String := do
   let op := AuthorityTimeline.merge (srcs.filter fun (t, _) => t.startsWith c.operatorName)
   return AuthorityTimeline.verdict op held
 
+
+/-- The held pass's fence line is at or after its release in the captured
+    operator stream (`none`: the release line was not captured). -/
+def Capture.fenceAfterRelease (c : Capture) (held : Nat) : IO (Option Bool) := do
+  let srcs ← c.sources
+  let op := AuthorityTimeline.merge (srcs.filter fun (t, _) => t.startsWith c.operatorName)
+  return AuthorityTimeline.fenceAfterRelease op held
+
+
 end FlareOperator.E2E.LogCapture

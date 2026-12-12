@@ -3450,6 +3450,20 @@ private def checkPromotionEvidence (ctx : Ctx) : IO Unit := do
   let lostLine := fun (t : String) => s!"2026-12-12T10:00:{t}Z [flare-operator] LOST LEASE -- exiting (another holder has the lease)"
   let vd := fun (xs : List String) => FlareOperator.E2E.AuthorityTimeline.verdict (ops xs) 7
   let has := fun (hay n : String) => (hay.splitOn n).length > 1
+  let AT := fun (log : String) => FlareOperator.E2E.AuthorityTimeline.heldPassFenced log 7
+  check ctx "authority check: the fence and the held version on ONE line pass"
+    (AT "x\n[flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v7); held for retry\ny")
+  check ctx "authority check: the fence and the held version on SEPARATE lines are rejected (review of 8773f6ae)"
+    (!AT "[flare-operator] LEASE FENCE: suppressing topology broadcast (v5 → v6)\n[flare-operator] topology changed (v6 → v7), broadcasting")
+  check ctx "authority check: a re-send of the committed map (v7 → v7) is not the held pass's fence"
+    (!AT "[flare-operator] LEASE FENCE: suppressing topology broadcast (v7 → v7)")
+  check ctx "authority check: a fence of another version is rejected"
+    (!AT "[flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v70)")
+  let far := fun (xs : List String) => FlareOperator.E2E.AuthorityTimeline.fenceAfterRelease (ops xs) 7
+  check ctx "authority check: the held pass's fence after its release is accepted; before it, rejected; no release, unknown"
+    (far [relLine, fenceLine] == some true
+      && far ["2026-12-12T10:00:04.000Z [flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v7)", relLine] == some false
+      && far [fenceLine] == none)
   check ctx "authority verdict: a fence for the held version is reported as logged"
     (has (vd [relLine, fenceLine]) "fence for v7 logged")
   check ctx "authority verdict: LOST LEASE before the release names the keeper race, not a pass that failed to fence"

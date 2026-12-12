@@ -62,12 +62,30 @@ def excerpt (merged : List (String × String)) (pivot : String) (secs : Nat) (ca
         | some t => lo ≤ t && t ≤ hi
         | none => false).take cap).map fun (ts, l) => s!"{ts} {l}"
 
+/-- The held pass's own fence line: `LEASE FENCE` and `→ v{held})` on ONE
+    line, and not `(v{held} → v{held})` (a later pass re-sending the committed
+    map). Two separate lines (a fence of another pass and any mention of the
+    held version) are not this pass's fence. -/
+def isHeldFenceLine (l : String) (held : Nat) : Bool :=
+  has l "LEASE FENCE" && has l s!"→ v{held})" && !has l s!"(v{held} → v{held})"
+
+/-- Some line of `log` is the held pass's own fence line. -/
+def heldPassFenced (log : String) (held : Nat) : Bool :=
+  (log.splitOn "\n").any (isHeldFenceLine · held)
+
+/-- In the time-ordered operator stream: is the held pass's fence line at or
+    after its release? `none` when the release line was not captured. -/
+def fenceAfterRelease (operatorLines : List (String × String)) (held : Nat) : Option Bool :=
+  match (operatorLines.find? fun (_, l) => has l s!"TEST BARRIER: released (v{held})").map (·.1) with
+  | none => none
+  | some r => some (operatorLines.any fun (ts, l) => isHeldFenceLine l held && r ≤ ts)
+
 /-- What the operator's own stream says about the held pass `held`.
     `operatorLines` are the merged lines of the operator container(s) only. -/
 def verdict (operatorLines : List (String × String)) (held : Nat) : String :=
   let first := fun (p : String → Bool) => (operatorLines.find? fun (_, l) => p l).map (·.1)
   let released := first fun l => has l s!"TEST BARRIER: released (v{held})"
-  let fence := first fun l => has l "LEASE FENCE" && has l s!"→ v{held})"
+  let fence := first fun l => isHeldFenceLine l held
   let lost := first fun l => has l "LOST LEASE"
   match fence, lost, released with
   | some f, _, some r => s!"fence for v{held} logged at {f}, release logged at {r}"

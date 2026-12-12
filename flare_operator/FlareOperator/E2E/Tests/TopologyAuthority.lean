@@ -660,7 +660,8 @@ def suite : TestSuite := {
                     match ← kubectl ["delete", "lease", leaseName, "-n", cfg.«namespace»] with
                     | .error e => IO.eprintln s!"# WARNING: could not delete the lease to restore authority: {e}"
                     | .ok out => IO.eprintln s!"# lease deleted to restore authority: {out.trim}"
-                  if !containsSubstr log s!"LEASE FENCE" || !containsSubstr log s!"→ v{held})" then
+                  let fenced := FlareOperator.E2E.AuthorityTimeline.heldPassFenced log held
+                  if !fenced then
                     cap.printExcerpt releaseAt 20
                     let why ← cap.verdict held
                     IO.eprintln s!"# timeline verdict: {why}"
@@ -668,6 +669,11 @@ def suite : TestSuite := {
                     if !containsSubstr log s!"LEASE FENCE" then
                       return .fail s!"the resumed pass never reported the fence for v{held}; it may have crashed, timed out or exited before the check — no suppression is proved ({why})"
                     return .fail s!"a fence line exists but not for the pass that was held (v{held}) ({why})"
+                  -- the fence line must be this pass's, logged after its release
+                  if (← cap.fenceAfterRelease held) == some false then
+                    cap.printExcerpt releaseAt 20
+                    restoreAuthority
+                    return .fail s!"the fence line for v{held} is not after the held pass's release in the captured stream"
                   if heldPassBroadcast log held then
                     restoreAuthority
                     return .fail s!"the pass both fenced and broadcast v{held}"

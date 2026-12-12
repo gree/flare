@@ -230,6 +230,14 @@ and the boot id read, and the decision.
 The takeover's result (the adopted UID, the re-handover's next attempt) is written by the CAS
 before the tick goes on: a second re-handover in the same tick (a refused promotion) would
 otherwise propose attempt 3 over the stored attempt 1, which the CAS refuses (E2E 48913416964).
+A re-handover (`windowReHandover`) drops, once the successor's discard is confirmed, the history
+intent the discarded window's precomputation persisted (`WinCommitReq.drop`, ids from
+`AuthoritativeHistory.windowIntentIds`: that partition and that successor only). The old leader
+wrote it; left pending it makes `beginIntent` refuse the fresh window's promotion ("partition
+already has a pending history intent", E2E 48917523394). The gates are unchanged. Every refusal
+of the promotion gates, the rebuild gate or the merge onto the live map logs the gate and its
+inputs (`refusePromotion`, `PROMOTION REFUSED (gate: ...)`), and the handover's REFUSED line
+carries that text with the attempt, hid, generation and live map version.
 
 Senders of V1' (all end in that one `.send`):
 

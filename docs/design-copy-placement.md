@@ -214,7 +214,7 @@ that is what the min-cost assignment (4.1, which minimises clashes) and, if it s
 
 Cases: fewer nodes than copies (a node was lost and its pods cannot be
 rescheduled elsewhere, or 2 nodes for 3 copies), or an unlucky leftover that
-the matching cannot fix (section 4.2).
+the assignment cannot fix (section 4.2).
 
 **Decision: assign anyway, report loudly.** Argument:
 

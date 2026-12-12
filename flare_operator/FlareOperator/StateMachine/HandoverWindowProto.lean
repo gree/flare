@@ -88,15 +88,20 @@ structure SealArgs where
   seq : Option Nat := none
   masterId : String := ""
   podUid : String := ""
+  /-- a continuation-marked window's successor seal (old master continuation, design 3.1.1): the old
+      master's copy id (with its generation), the map version d01 binds, and d01 as hex. Successor
+      only; none = the line is exactly the unmarked one. -/
+  left : Option (String × Nat × String) := none
   deriving Repr, BEq
 
 def SealArgs.safe (a : SealArgs) : Bool :=
   safeArg a.hid && safeArg a.leftMasterId && safeArg a.leftIncarnation
     && (a.masterId.isEmpty || safeArg a.masterId) && (a.podUid.isEmpty || safeArg a.podUid)
     && (a.seq.isSome == !a.masterId.isEmpty)
+    && (match a.left with | some (c, _, d) => safeArg c && safeArg d && a.seq.isNone | none => true)
 
 def sealCmd (a : SealArgs) : String :=
-  s!"history seal {a.hid} {a.gen} {a.lastLsn} {a.leftMasterId} {a.leftIncarnation} {a.waitMs} {a.commitDeadlineMs} {a.armVersion} {match a.seq with | some s => toString s | none => "-"} {dash a.masterId} {dash a.podUid}"
+  s!"history seal {a.hid} {a.gen} {a.lastLsn} {a.leftMasterId} {a.leftIncarnation} {a.waitMs} {a.commitDeadlineMs} {a.armVersion} {match a.seq with | some s => toString s | none => "-"} {dash a.masterId} {dash a.podUid}{match a.left with | some (c, v, d) => s!" {c} {v} {d}" | none => ""}"
 
 def armCmdG (hid : String) (version g : Nat) : String := s!"history arm {hid} {version} {g}"
 def discardCmdG (hid : String) (g : Nat) : String := s!"history discard {hid} {g}"

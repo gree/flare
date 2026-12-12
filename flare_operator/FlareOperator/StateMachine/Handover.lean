@@ -35,6 +35,7 @@
 import Lean.Data.Json
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.StateMachine.HandoverFence
+import FlareOperator.StateMachine.LeftCopy
 
 namespace FlareOperator.Handover
 
@@ -184,6 +185,10 @@ structure Entry where
       opened, and the map version the sealed records are armed for -/
   winOld : String := ""
   winArm : Nat := 0
+  /-- old master continuation (docs/design-old-master-continuation.md, stage 2): the window's
+      continuation mark and its ledger. `none` = an unmarked window (every window today: the
+      constants are not approved), which behaves and serializes exactly as before. -/
+  leftCopy : Option FlareOperator.LeftCopy.LeftCopy := none
   deriving Repr, Inhabited, BEq
 
 structure Ledger where
@@ -930,6 +935,7 @@ def Entry.toJson (e : Entry) : Json :=
     ++ (if e.winDiscarded then [("winDiscarded", Json.bool true)] else [])
     ++ (if e.winOld.isEmpty then [] else [("winOld", Json.str e.winOld)])
     ++ (if e.winArm == 0 then [] else [("winArm", Json.num e.winArm)])
+    ++ (match e.leftCopy with | some l => [("leftCopy", l.toJson)] | none => [])
 
 open Lean in
 def Entry.fromJson? (j : Json) : Option Entry := do
@@ -938,7 +944,11 @@ def Entry.fromJson? (j : Json) : Option Entry := do
   let successor ← (j.getObjValAs? String "successor").toOption
   let phase ← (j.getObjValAs? String "phase").toOption >>= Phase.fromString?
   let o := fun (k : String) => (j.getObjValAs? Nat k).toOption
-  pure { partition, oldMaster, successor, phase,
+  -- a leftCopy that is present but unreadable fails the entry (strict, like the rest of the ledger)
+  let leftCopy ← match j.getObjVal? "leftCopy" with
+    | .ok lj => (FlareOperator.LeftCopy.LeftCopy.fromJson? lj).map some
+    | .error _ => some none
+  pure { partition, oldMaster, successor, phase, leftCopy,
          oldUid := (j.getObjValAs? String "oldUid").toOption.getD "",
          noRollback := (j.getObjValAs? Bool "noRollback").toOption.getD false,
          drainProven := (j.getObjValAs? Bool "drainProven").toOption.getD false,

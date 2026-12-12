@@ -6,6 +6,7 @@
 import FlareOperator.Operator.Base
 import FlareOperator.Operator.Fence
 import FlareOperator.StateMachine.HandoverWindowProto
+import FlareOperator.StateMachine.OldMasterContinuation
 
 namespace FlareOperator
 
@@ -70,7 +71,7 @@ def handoverSuccessorClass (cs : FlareClusterState) (k : String) (reply : Option
       expectedBinding := if part ≥ 0 then some (PromotionEvidence.bindingFor part.toNat nPartsB cs.partitionSize) else none
       untrackedLastMaster := ← untrackedLastMaster cs part
       attributedRejoin := PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf }
-    pure (PromotionEvidence.classify reply obs)
+    pure (LeftContinuation.classifyGuarded reply obs)
 
 def handoverSuccessorOk (cs : FlareClusterState) (k podUid : String) (reply : Option String) : IO Bool := do
   let cls ← handoverSuccessorClass cs k reply
@@ -808,6 +809,50 @@ def windowOpenAll (ns identity leaseName : String) (e : Handover.Entry) (g : Nat
   return .ready (WindowProto.afterOpen { e with successorBinding := e.successorBinding } g hid srec.toEpoch openedOk pre)
 
 
+/-- OLD MASTER CONTINUATION, the mark (design 13.3 / 3.5; stage 2). After the window's records are opened
+    and before V1 can leave, decide whether this window carries the continuation mark. EVERY
+    precondition is `LeftContinuation.markDecision`'s; the constants table this operator ships is not
+    approved, so the answer in production is always "no" and the entry comes back unchanged (nothing is
+    sent, nothing is logged). Only with an approved table: P0 goes to the old master and is CONFIRMED by
+    its own stats before the record is attached; a P0 that did not hold is taken back and the window runs
+    unmarked (the existing path). -/
+def windowLeftMark (ns : String) (e : Handover.Entry) (g mapVersion leaderEpoch : Nat) (pods : List Bridge.PodInfo)
+    (statOf : String → Option String) : IO Handover.Entry := do
+  let tag := s!"WINDOW p{e.partition} {e.hid}"
+  let old := statOf e.oldMaster
+  let succ := statOf e.successor
+  let inputs : LeftContinuation.MarkInputs := {
+    windowOn := true, gen := g, leaderEpoch, mapVersion, hid := e.hid, partition := e.partition,
+    oldMasterId := (old.bind (statStr · "rocksdb_master_id")).getD "",
+    oldIncarnation := (old.bind (statStr · "rocksdb_incarnation")).getD "",
+    oldEpoch := (old.bind (statStr · "rocksdb_source_epoch")).getD "",
+    oldGuard := old.bind (statStr · "left_guard"),
+    oldCopyId := old.bind (statStr · "rocksdb_copy_id"),
+    oldCopyConsistent := (old.bind (statNat · "rocksdb_copy_identity_consistent")).map (· == 1),
+    succGuard := succ.bind (statStr · "left_guard"),
+    succMasterId := succ.bind (statStr · "rocksdb_master_id"),
+    succIncarnation := succ.bind (statStr · "rocksdb_incarnation"),
+    succCopyId := succ.bind (statStr · "rocksdb_copy_id"),
+    succPinState := succ.bind (statStr · "wal_pin_state"),
+    succBindingHolds := !e.successorBinding.isEmpty && contBinding pods e.successor succ == some e.successorBinding }
+  match LeftContinuation.markDecision LeftCopy.Limits.shipped inputs with
+  | .error (.limitsNotApproved _) => pure e
+  | .error why =>
+    IO.eprintln s!"[flare-operator] {tag}: not marked for the old master continuation: {why.label}"
+    pure e
+  | .ok l =>
+    let r ← podCmdOf e.oldMaster ns (LeftContinuation.leftPendingCmd l)
+    let confirmed ← match LeftContinuation.p0Res r with
+      | .ok => do pure (LeftContinuation.p0Confirmed l (← podCmdOf e.oldMaster ns "stats"))
+      | _ => pure false
+    if confirmed then
+      IO.eprintln s!"[flare-operator] {tag}: marked for the old master continuation (P0 confirmed on {e.oldMaster}, copy {l.leftCopyId})"
+      pure (LeftContinuation.withP0 e l)
+    else
+      IO.eprintln s!"[flare-operator] {tag}: the old master did not confirm P0; the window runs unmarked (the old master takes the existing path)"
+      let _ ← podCmdOf e.oldMaster ns (LeftContinuation.cancelFor l)
+      pure e
+
 /-- THE PRE-WINDOW STEPS (before V1 is sent; time does not matter here). -/
 def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (e : Handover.Entry)
     (pods : List Bridge.PodInfo) (repairDests : List String) : IO WindowPre := do
@@ -866,7 +911,20 @@ def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (
   | .proceed dropped =>
     let replicas := replicas.filter fun k => !dropped.contains k
     if !dropped.isEmpty then IO.eprintln s!"[flare-operator] {tag}: {dropped} did not answer fence_install; they rebuild (left out of the continuation)"
-    return ← windowOpenAll ns identity leaseName e g pods pre replicas statOf
+    -- a P0 marker no ledger entry names (a window that died between P0 and its fence point) is taken back
+    if let some orphan := LeftContinuation.orphanP0 (statOf e.oldMaster) [] then
+      IO.eprintln s!"[flare-operator] {tag}: the old master {e.oldMaster} holds a P0 marker of {orphan} that no ledger entry names; it is taken back"
+      let _ ← podCmdOf e.oldMaster ns (LeftContinuation.leftPendingCancelCmd orphan g)
+    match ← windowOpenAll ns identity leaseName e g pods pre replicas statOf with
+    | .ready ew =>
+      let leaderEpoch ← match ← Bridge.leaseStandingNow identity with
+        | some l => pure l.transitions
+        | none =>
+          match ← Bridge.getLease leaseName ns with
+          | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
+          | .error _ => pure 0
+      return .ready (← windowLeftMark ns ew g st.nodeMapVersion leaderEpoch pods statOf)
+    | other => return other
 
 /-- The in-window result. -/
 inductive WindowSeq where
@@ -898,9 +956,17 @@ def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (l
   let mut spins := 0
   while repM.isNone && verdictAbort.isNone && spins < 400 do
     spins := spins + 1
-    let r ← podCmdOf e.oldMaster ns (WindowProto.fenceReportCmd e.hid g e.partition v1 WindowProto.fenceWaitMs)
+    -- a continuation-marked window sends the marked report (F1..F5: the gate, L, the durable marker)
+    let reportCmd := match e.leftCopy with
+      | some l => if LeftContinuation.marked e then LeftContinuation.fenceReportMarkedCmd l v1 WindowProto.fenceWaitMs
+                  else WindowProto.fenceReportCmd e.hid g e.partition v1 WindowProto.fenceWaitMs
+      | none => WindowProto.fenceReportCmd e.hid g e.partition v1 WindowProto.fenceWaitMs
+    let r ← podCmdOf e.oldMaster ns reportCmd
     match WindowProto.fenceVerdict r with
-    | .ready x => repM := some x
+    | .ready x =>
+      if LeftContinuation.marked e && !((r.map LeftContinuation.markerDurable).getD false) then
+        verdictAbort := some "the marked fence report does not say the marker is durable"
+      else repM := some x
     | .retry =>
       if (← IO.monoMsNow) - t0 > 4000 then verdictAbort := some "the old master was not fenced and drained within 4 s"
       else IO.sleep 2
@@ -916,7 +982,11 @@ def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (l
   if binds.isEmpty || (binds.lookup e.successor).bind id != some e.successorBinding then
     return .rollBack (WindowProto.toRollBack e now "re-validation: the successor's pod, process or copy changed (or is unreadable)")
   let changed := e.prepared.filter fun (k, b) => (binds.lookup k).bind id != some b
-  let mut cur := e
+  -- the continuation: d01 is recomputed from the operator's own reads (the ledger's H0 binding and L);
+  -- a plan that cannot be made turns the record into a fallback (the old master is not continued)
+  -- (a marked report that did not say the marker is durable was turned into an abort above)
+  let leftPlan := if LeftContinuation.marked e then LeftContinuation.sealPlan e rep true else .unmarked "no mark"
+  let mut cur := if LeftContinuation.marked e then LeftContinuation.afterFenceReport e rep leftPlan else e
   for (k, _) in changed do
     IO.eprintln s!"[flare-operator] {tag}: replica {k} changed (or is unreadable) since it opened; it leaves the continuation"
     cur := WindowProto.dropReplica cur k
@@ -933,7 +1003,8 @@ def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (l
   let sa : WindowProto.SealArgs := {
       hid := e.hid, gen := g, lastLsn := rep.latestSeq, leftMasterId := rep.masterId,
       leftIncarnation := rep.incarnation, waitMs := WindowProto.sealWaitMs, commitDeadlineMs := commitDeadline,
-      armVersion := armV, podUid := succUid }
+      armVersion := armV, podUid := succUid,
+      left := match leftPlan with | .marked c v d => some (c, v, d) | .unmarked _ => none }
   if !sa.safe then return .rollBack (WindowProto.toRollBack cur now "an identifier of the seal line is not safe to send")
   let mut sealedRec : Option WindowProto.Rec := none
   let mut failure : Option String := none
@@ -953,7 +1024,7 @@ def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (l
     | return .rollBack (WindowProto.toRollBack cur now (failure.getD "the successor was not sealed"))
   IO.eprintln s!"[flare-operator] {tag}: successor sealed (S={rc.seq}, master_id'={rc.masterId}, E'={rc.toEpoch}) {(← IO.monoMsNow) - t0} ms after the fence"
   -- the replicas, in parallel; each retries inside the budget
-  let ra := { sa with seq := some rc.seq, masterId := rc.masterId }
+  let ra := { sa with seq := some rc.seq, masterId := rc.masterId, left := none }
   let results ← parMap (cur.prepared.map (·.1)) fun k => do
     let uid := ((pods.find? (·.toNodeKey == k)).map (·.uid)).getD ""
     let mut out : Option WindowProto.ReplSeal := none
@@ -981,7 +1052,7 @@ def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (l
   let sealed := cur.prepared.filter fun (k, _) => sealedKeys.contains k
   IO.eprintln s!"[flare-operator] {tag}: sealed {sealedKeys}; the window's sealing took {(← IO.monoMsNow) - t0} ms; V2 (v{armV}) follows"
   windowSeam "before-v2"
-  return .sealed (WindowProto.afterSealed cur now rep.latestSeq rc.seq rc.toEpoch rc.masterId sealed armV)
+  return .sealed (LeftContinuation.afterSealed (WindowProto.afterSealed cur now rep.latestSeq rc.seq rc.toEpoch rc.masterId sealed armV))
 
 /-- Arm the successor and the sealed replicas again for `version` (the live
     map moved between the seal and the V2 commit). The successor must take
@@ -1216,7 +1287,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     | .ok ps => pure ps
     | .error e =>
       IO.eprintln s!"[flare-operator] handover: pods unreadable ({e}); handovers held this pass"
-      return Handover.blockedKeys led0 ++ Handover.drainHeldKeys led0 cfg ++ (← frozen led0)
+      return Handover.blockedKeys led0 ++ Handover.drainHeldKeys led0 cfg ++ (← frozen led0) ++ LeftContinuation.leftFencedKeys led0
   let now ← IO.monoMsNow
   let state0 ← stateRef.get
   let mut led := led0
@@ -1251,7 +1322,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         -- a new handover, or the retry of one that aborted and rolled back
         -- (same old master pod, after the retry delay, attempts left): L7 —
         -- the lossless handover is tried again before the one-map drain
-        let prev := Handover.find? led pIdx
+        let prev := (Handover.find? led pIdx).filter (·.phase != .done)
         let retry := Handover.retryDue cfg prev k p.uid now
         if prev.isNone || retry then
           match state0.partitionMap.find? (fun (i, _) => i == pIdx) with
@@ -1421,6 +1492,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let mut transit := false
     for e in led.entries do
       let st ← stateRef.get
+      -- a finished handover kept only for its old master continuation (grant / catch-up, stage 3) takes no
+      -- step of the handover; no entry is ever in this state while the constants are not approved
+      if e.phase == .done && LeftContinuation.keepAfterDone e then
+        out := { entries := out.entries ++ [e] }
+        continue
       -- the 100 ms window: a running window handover whose generation this
       -- process did not win is classified by a taking-over leader first
       -- (design §5.2); it waits (kept as it is) until the takeover can run
@@ -1740,7 +1816,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if winOn && e.phase == .requested && e1.phase == .demoting && act == .send && e1.gen == 0 then
         match ← stepTimed s!"HANDOVER p{e.partition}" "window pre-steps" <| windowPre crName ns identity leaseName st e1 pods repairDests with
         | .ready ew =>
-          e1 := ew
+          -- the fence point of a marked window: the demoting entry's write records it (R-NR1), before V1 can leave
+          e1 := LeftContinuation.atFencePoint ew
+          let ew := e1
           -- the promotion gates of V2 are decided now, against the state V1 will
           -- leave, so that nothing but a cheap re-validation is left for the
           -- window (a decision that does not stand later is dropped and the
@@ -2144,12 +2222,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           | .ok ps => (ps.any (fun p => e1.isOldPod p.toNodeKey p.uid),
                        ps.any (fun p => p.toNodeKey == e1.oldMaster && p.terminating), ps)
           | .error _ => (false, false, pods)
-        match Handover.rollbackGuard e1 listed term with
+        match LeftContinuation.guardRollback e1 listed term with
         | .send => pure ()
         | .hold =>
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: no rollback map V1' this tick: the old master {e1.oldMaster}'s pod is not listed under its UID (gone, replaced or unreadable); the entry's own rules apply next tick"
           act := .none
         | .reHandover =>
+          -- a continuation-marked window past its fence point (R-NR): V1' is never sent, whatever the old
+          -- master's pod is doing; the record ends as abortedAfterFence and the old master stays fenced
+          if LeftContinuation.noRelease e1 then
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the window of the old master continuation aborted after its fence point: no rollback map V1' (R-NR); {e1.oldMaster} stays fenced (it is rebuilt on approval, or continued if a later window's record names it)"
+            e1 := LeftContinuation.afterFenceAbort e1 "old master continuation: aborted after the fence point, no V1'"
           -- the next live, caught-up candidate: the entry's own successor while
           -- its pod is ready, else the pick of a new handover
           let succ? ← do
@@ -2190,6 +2273,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           -- they are discarded now (else the next tick's hid meets another_pending)
           if e1.gen > 0 && e.gen == 0 then
             let _ ← windowDiscard ns e1 e1.gen (e1.prepared.map (·.1))
+            -- the write that would have recorded the fence point failed, so V1 never left: P0 is taken back
+            if let some l := e1.leftCopy then
+              let _ ← podCmdOf e1.oldMaster ns (LeftContinuation.cancelFor l)
           e1 := e
           act := .none
       -- the 100 ms window: V1' goes only after the successor's `discard`
@@ -2304,6 +2390,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               let due : HandoverDrive.ReleaseDue :=
                 { hid := e2.hid, master := e2.successor, seq := sq, prepared := keysDue, untilMs := now + 300000 }
               releaseDueRef.modify (· ++ [due])
+          -- an old master continuation that goes on (recorded / granted / installed) keeps its entry
+          if LeftContinuation.keepAfterDone e2 then
+            out := { entries := out.entries ++ [e2] }
           continue
         -- a planned handover (the pod not Terminating) that gave up: the old
         -- master keeps serving; its delete stays refused (no marker kept)
@@ -2533,7 +2622,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             IO.FS.removeFile f
             IO.eprintln s!"[flare-operator] HANDOVER: TEST SEAM: pass ended after the rollback map was published (FLARE_TEST_HANDOVER_RB_EXIT_FILE); the window's close is left to the next pass"
             handoverRef.set out
-            return Handover.blockedKeys out ++ Handover.drainHeldKeys out cfg ++ (← frozen out)
+            return Handover.blockedKeys out ++ Handover.drainHeldKeys out cfg ++ (← frozen out) ++ LeftContinuation.leftFencedKeys out
       if confirmed && !vbSent.isEmpty then
         -- the rollback map was confirmed in its own tick: close the window,
         -- recorded in the ledger first (the line follows the save)
@@ -2556,7 +2645,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     if !transit || now >= bound then break
   handoverRef.set out
   handoverActiveRef.set (out.entries.any fun e => e.phase != .aborted)
-  return Handover.blockedKeys out ++ Handover.drainHeldKeys out cfg ++ (← frozen out)
+  return Handover.blockedKeys out ++ Handover.drainHeldKeys out cfg ++ (← frozen out) ++ LeftContinuation.leftFencedKeys out
 
 initialize rollingStablePassesRef : IO.Ref Nat ← IO.mkRef 0
 initialize rollingLastRef : IO.Ref String ← IO.mkRef ""

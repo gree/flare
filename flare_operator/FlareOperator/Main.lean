@@ -2452,7 +2452,7 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
                   | none => false
                 attributedRejoin := PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf
                 masterDead := part ≥ 0 && deadMasterParts.contains part }
-              let cls := PromotionEvidence.classify reply obs
+              let cls := LeftContinuation.classifyGuarded reply obs
               if cls == .lagging && ((reply.map PromotionEvidence.parseStats).getD {}).deadMasterRelease obs then
                 deadMasterReleased := deadMasterReleased ++ [key]
                 IO.eprintln s!"[flare-operator] PROMOTION NOT LOSS-FREE (pending): partition {part}'s master is CONFIRMED DEAD (pod gone, replaced or re-registered, or Down) and {key} is its re-validating copy with data: it is a candidate of the refill without waiting for the ex-master (the PROMOTION NOT LOSS-FREE line and the Event FlareDeadMasterPromotion follow only if it is seated). A write the old master acknowledged but had not yet forwarded is lost if it is."
@@ -3079,7 +3079,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
           expectedBinding := if part ≥ 0 then some (PromotionEvidence.bindingFor part.toNat nPartsB cur.partitionSize) else none
           untrackedLastMaster := ← untrackedLastMaster cur part
           attributedRejoin := (n?.map fun n => PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf).getD false }
-        let cls := PromotionEvidence.classify replyNow obs
+        let cls := LeftContinuation.classifyGuarded replyNow obs
         IO.eprintln s!"[flare-operator] PROMOTION EVIDENCE (read at commit, a pass that did not read the candidates): {k}={cls.label} [boot {(PromotionEvidence.bindingOf none replyNow).bootId.getD "?"}]"
         -- A3b: a committed replica replacing a stopped successor holds the
         -- handover's continued history (master_id, E'), not the recorded E:
@@ -3113,7 +3113,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
       -- copy may have started a rebuild or a re-validation since it was read
       match entry, (← promotionObservedRef.get).lookup k with
       | some (_, passCls, _), some obs =>
-        let (ok2, why2) := PromotionEvidence.reclassifyAllows passCls (PromotionEvidence.classify replyNow obs)
+        let (ok2, why2) := PromotionEvidence.reclassifyAllows passCls (LeftContinuation.classifyGuarded replyNow obs)
         if !ok2 then
           refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why2} — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
@@ -3254,7 +3254,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             let obsC : PromotionEvidence.Observed := ((← promotionObservedRef.get).lookup c).getD {
               mapPrepare := (nc?.map (·.state)) == some FlareState.Prepare, mapActive := (nc?.map (·.state)) == some FlareState.Active,
               podReady := true, partitionHasMaster := false, lastMasterHistory := none }
-            freshAll := freshAll ++ [(c, PromotionEvidence.classify (fr.map (·.2)) obsC, PromotionEvidence.bindingOf (fr.map (·.1)) (fr.map (·.2)))]
+            freshAll := freshAll ++ [(c, LeftContinuation.classifyGuarded (fr.map (·.2)) obsC, PromotionEvidence.bindingOf (fr.map (·.1)) (fr.map (·.2)))]
           if AuthoritativeHistory.firstBuildUnrecordedEmpty st p.toNat copiesP passEvAll freshAll then
             IO.eprintln s!"[flare-operator] promotion of {k}: partition {p} of this first build has no recorded history and every copy reads empty this pass and again at the commit with the same pod, boot and copy ({copiesP}) — seated as a first build's master; its history is recorded from it"
             continue
@@ -3283,7 +3283,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             mapPrepare := (n?.map (·.state)) == some FlareState.Prepare, mapActive := (n?.map (·.state)) == some FlareState.Active,
             podReady := true, partitionHasMaster := false, lastMasterHistory := some (rec.hist.masterId, rec.hist.epoch) } with
             continuedHistory := if proven then PromotionEvidence.continuedFor k contHistI else none }
-          let freshCls := PromotionEvidence.classify (fresh.map (·.2)) obsNow
+          let freshCls := LeftContinuation.classifyGuarded (fresh.map (·.2)) obsNow
           let consistent := match passEv with
             | some (_, passCls, b0) =>
               (PromotionEvidence.reclassifyAllows passCls freshCls).1

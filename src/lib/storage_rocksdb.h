@@ -611,6 +611,7 @@ protected:
 	uint64_t _dc_record = 0;
 	bool _count_record_on_close = true;
 	bool _count_scan_fail_for_test = false;
+	bool _staging_open_scan_fail_for_test = false;	// the next staging copy's open scan fails (see open_staging)
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);
 	int _persist_generation(const char* key, const string& value);
@@ -940,6 +941,8 @@ public:
 	void set_count_record_on_close_for_test(bool on) { this->_count_record_on_close = on; }
 	/** test seams: the exact key scan fails (IOError); whether the count is known exact */
 	void set_count_scan_fail_for_test(bool on) { this->_count_scan_fail_for_test = on; }
+	// test seam: the key scan of the staging copy's open (called on the live copy) fails once
+	void set_staging_open_scan_fail_for_test(bool on) { this->_staging_open_scan_fail_for_test = on; }
 	bool count_is_exact_for_test() const { return this->_count_exact; }
 	void set_blob_gc(bool on) { this->_blob_gc = on; this->_options.enable_blob_garbage_collection = on; }
 	bool get_blob_gc() const { return this->_blob_gc; }

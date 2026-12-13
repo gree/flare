@@ -89,6 +89,8 @@ stdenv.mkDerivation {
     grep -E 'test_effective_read_timeout_is_the_same_rule_at_startup_and_reload|test_accepted_connections_use_net_read_timeout_in_every_build' test/run-tests.sh.log || echo "read timeout tests NOT found in the cutter log"
     # a forwarding connection the sender has not used for proxy_idle_close_sec is closed by the sender and reopened on the next forward
     grep -E 'test_idle_forwarding_connection_is_closed_by_the_sender_and_reopened' test/run-tests.sh.log || echo "sender idle close test NOT found in the cutter log"
+    # staged rebuild key scans: one when the scan succeeds; at most three after failed scans
+    grep -E 'test_staged_rebuild_without_durable_counter_scans_once_when_the_scan_succeeds|test_staged_rebuild_without_a_seal_record_scans_at_the_switch|test_staged_rebuild_scan_failure_at_the_staging_open_only_scans_twice_and_stays_exact|test_staged_rebuild_scan_failure_at_open_and_adoption_scans_three_times_and_stays_exact|test_staged_rebuild_scan_failure_at_all_three_scans_switches_with_an_inexact_count' test/run-tests.sh.log || echo "staged rebuild key scan tests NOT found in the cutter log"
     # CI 37852139711: the RocksDB and the legacy builds reported the SAME
     # totals, so the RocksDB storage module was built but not run. Show what
     # cutter loaded and why a module was not, and FAIL a RocksDB build whose

@@ -1172,7 +1172,8 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 		}
 		this->_tombstone_sweep_cursor.clear();
 		// the staged copy carries the counter its own staging seed wrote (validated), or, on a node
-		// that keeps none, the record its seal wrote: no scan. Only a copy with neither is scanned.
+		// that keeps none, the record its seal wrote: no scan. Only a copy with neither (its scans
+		// failed, so the seal wrote no record) is scanned; see docs/design-rebuild-key-scans.md.
 		this->_dc_seed("copy switch", true);
 		this->_quarantined = this->_quarantined_now();
 		{
@@ -1908,7 +1909,11 @@ storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool exist
 	s->_dc_armed = this->_dc_armed;		// a staging copy gets its own counter, written by its own seed
 	s->set_max_total_wal_size_mb(this->_max_total_wal_size_mb);
 	s->set_blob_gc(this->_blob_gc);
-	if (s->open() < 0) {
+	s->_count_scan_fail_for_test = this->_staging_open_scan_fail_for_test;
+	this->_staging_open_scan_fail_for_test = false;
+	const int opened = s->open();
+	s->_count_scan_fail_for_test = false;
+	if (opened < 0) {
 		log_err("staging: the copy at [%s] does not open", path.c_str());
 		delete s;
 		return NULL;
@@ -1986,7 +1991,9 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 	if (r == 0) {
 		// adopting a history writes reserved keys and recreates the metadata family only: the live
 		// keys are those of the open (or of the dump), so the count stays. Only a staging copy whose
-		// count was never established is scanned here.
+		// count was never established (the open's scan failed) is scanned here: a rebuild whose scan
+		// succeeds scans at most once; after a failed scan each later step (this one, the copy switch)
+		// may scan again, at most 3 scans in one attempt, and the copy is never counted by guess.
 		if (!this->_count_exact) {
 			this->_dc_seed("staging adopted a history", false);
 		}

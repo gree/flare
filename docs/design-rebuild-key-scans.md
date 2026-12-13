@@ -1,4 +1,8 @@
-# Design: at most one full key scan in a staged rebuild
+# Design: at most one full key scan in a staged rebuild whose scan succeeds
+
+The bound, stated exactly: **a rebuild whose scan succeeds scans at most once. After a failed scan,
+each later step may scan again, at most 3 scans in one attempt.** A failed scan never aborts the
+attempt and never produces a guessed count (§2a).
 
 Base: `feat/durable-key-count-s2` (the durable key counter, S2). Evidence: the rebuild-at-scale
 report (§1 steps 5 and 7, §4 item 4). Read with `docs/design-durable-key-count.md` and
@@ -50,7 +54,28 @@ new mechanism.
 produce (the checkpoint's counter is the source's; the design rejects trusting it without an end-to-end
 proof, `design-durable-key-count.md` §5.2 REV2 and Q9) or counting while the catch-up applies
 (Stage 2 backfill, §6.2 of the same design). Both need the S3 audit to be safe. Result: **at most one
-scan** (down from three) on every node, armed or not.
+scan** (down from three) on every node, armed or not, when that scan succeeds; the failure case is §2a.
+
+## 2a. When a scan fails
+
+`_dc_seed` on a failed scan seeds 0 and marks the count not exact (`_count_exact == false`); the open
+proceeds, the dump and catch-up run, and no count is trusted. Each later step then re-establishes it:
+
+| failed scans | what runs next | scans in the attempt | count after the switch |
+|---|---|---|---|
+| none | adoption and the switch read the in-memory count / the seal record | 1 | exact |
+| #1 (staging open) only | adoption sees `_count_exact == false` and scans; it succeeds, so the seal writes the record and the switch reads it | 2 | exact |
+| #1 and the adoption scan | the seal writes no record (count not exact); the switch scans | 3 | exact (the switch scan succeeded) |
+| all three | the switch happens with count 0, marked not exact, no record at close | 3 | not exact; the next open scans (before serving) and fixes it |
+
+**Choice: keep the retry; do not abort the attempt on the first failed scan.** A scan failure is a read
+error on a copy that has just been received over a long transfer; aborting discards that transfer and
+restarts the attempt, during which the sender's WAL keeps accumulating, whereas the retry costs at most
+2 extra scans (up to ~2 x T_scan) and only on a failure. Correctness is the same either way: a count is
+exact only when a scan or a valid record established it. The alternative (abandon at the first failed
+scan) gives the strict bound of 1 scan per attempt at the price of one full rebuild per failure; it can be
+added later without changing the normal path. A rebuild is therefore bounded by 3 scans per attempt, and
+by 1 whenever its scan succeeds.
 
 ### Next step (not implemented): take scan #1 off the window
 
@@ -96,13 +121,23 @@ staged copy's own identity, which is minted at the staging open.
 
 ## 6. Tests
 
+Scan counts are read from `live_count_scans_for_test()`; failures are injected with
+`set_staging_open_scan_fail_for_test` (the staging open's scan) and `set_count_scan_fail_for_test` (the
+adoption's scan on the staging object, the switch's scan on the live object).
+
 `test/lib/test_storage_rocksdb.cc`:
 
-* `test_staged_rebuild_without_durable_counter_scans_once`: a node that is not armed; staging scan
+* `test_staged_rebuild_without_durable_counter_scans_once_when_the_scan_succeeds`: a node that is not armed; staging scan
   counter is 1 after open, still 1 after `adopt_history`, dump and catch-up; the switch adds 0 scans; the
   count is 60 and equals a full scan after a reopen that cannot use a record.
 * `test_staged_rebuild_without_a_seal_record_scans_at_the_switch`: the same flow with the record
   suppressed at the seal: the switch scans exactly once and the count is the same (the fallback path).
+* `test_staged_rebuild_scan_failure_at_the_staging_open_only_scans_twice_and_stays_exact`: 2 scans, the
+  switch happens, the count is 60 and exact.
+* `test_staged_rebuild_scan_failure_at_open_and_adoption_scans_three_times_and_stays_exact`: 3 scans, the
+  switch happens, the count is 60 and exact.
+* `test_staged_rebuild_scan_failure_at_all_three_scans_switches_with_an_inexact_count`: 3 scans, the switch
+  happens, the count is marked not exact, and a reopen scans to the exact 60.
 * `test_durable_count_switch_skips_the_scan_for_a_staged_copy_with_its_own_counter` (existing) covers
   the armed node.
 

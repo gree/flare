@@ -10062,6 +10062,15 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cut_assert_equal_int(0, storage_set_string(m, "tail", "t"));
 		const uint64_t bound = 250 * 1024;
 
+		// the reference: every batch of the range in one unbounded read (the eight
+		// writes and whatever metadata batches the storage wrote with them)
+		vector<pair<uint64_t, rocksdb::WriteBatch> > all;
+		bool all_more = false;
+		cut_assert_equal_int(0, m->get_updates_since(l0, all, 0, 0, &all_more, l0));
+		cut_assert_false(all_more);
+		cut_assert_operator(all.size(), >=, (size_t)8);
+		vector<uint64_t> seen;
+
 		size_t max_multi = 0, huge_alone = 0, rounds = 0, total = 0;
 		uint64_t cursor = l0;
 		bool last_more = true;
@@ -10073,6 +10082,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 			size_t bytes = 0;
 			for (size_t i = 0; i < updates.size(); i++) {
 				bytes += updates[i].second.Data().size();
+				seen.push_back(updates[i].first);
 			}
 			if (updates.size() > 1) {
 				max_multi = std::max(max_multi, bytes);
@@ -10086,7 +10096,11 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		}
 		drop_rocksdb(m, wal_master_dir);
 		cut_assert_false(last_more);
-		cut_assert_operator(total, >=, (size_t)8);	// the eight writes (plus any metadata batch)
+		// the slices together deliver exactly the reference batches, in order
+		cut_assert_equal_int((int)all.size(), (int)total);
+		for (size_t i = 0; i < all.size(); i++) {
+			cut_assert_equal_int((int)all[i].first, (int)seen[i], cut_message("batch %d", (int)i));
+		}
 		// every slice of several batches is within the bound itself
 		cut_assert_operator(max_multi, <=, (size_t)bound);
 		cut_assert_equal_int(1, (int)huge_alone);
@@ -10104,6 +10118,10 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		const string big(200 * 1024, 'b');
 		cut_assert_equal_int(0, storage_set_string(m, "big", big));
 		const uint64_t l1 = m->get_latest_sequence_number();
+		vector<pair<uint64_t, rocksdb::WriteBatch> > all;
+		bool all_more = false;
+		cut_assert_equal_int(0, m->get_updates_since(l0, all, 0, 0, &all_more, l0));
+		cut_assert_operator(all.size(), >=, (size_t)2);
 
 		string outs[3];
 		const uint64_t ceilings[3] = { 100 * 1024, 0, 1024 * 1024 };
@@ -10126,7 +10144,8 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		// no ceiling set, and one far above the batch: both serve it
 		for (int k = 1; k < 3; k++) {
 			cut_assert_true(outs[k].find("batch_too_large") == string::npos, cut_message("case %d", k));
-			cut_assert_operator(served_lsns(outs[k]).size(), >=, (size_t)2);
+			// exactly the batches of the range (the two writes and any metadata batch)
+			cut_assert_equal_int((int)all.size(), (int)served_lsns(outs[k]).size(), cut_message("case %d", k));
 		}
 	}
 

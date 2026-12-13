@@ -967,7 +967,7 @@ inductive WindowSeq where
     reads are the participants' answers. `liveV` is the live map's version
     (the records are armed for liveV + 1: V2). The caller commits and sends
     V2 on `.sealed`, and discards then sends V1' on `.rollBack`. -/
-def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (liveV : IO Nat)
+def windowSeqRun (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (liveV : IO Nat)
     (now : Nat) : IO WindowSeq := do
   let tag := s!"WINDOW p{e.partition} {e.hid}"
   let g := e.gen
@@ -1095,6 +1095,18 @@ def windowRearm (ns : String) (e : Handover.Entry) (version : Nat) : IO (Option 
   if !bad.isEmpty then
     let _ ← parMap bad fun k => podCmdOf k ns (WindowProto.discardLine e.gen e.hid)
   pure (some { e' with winArm := version })
+
+/-- `windowSeqRun`, with the reason and the time of a failed window said (the
+    entry's own reason is only shown by the next tick's phase line, after the
+    re-handover has replaced it: E2E 49164097641 could not tell a fence that
+    did not drain within 4 s from a Th abort). -/
+def windowSeq (ns : String) (e : Handover.Entry) (pods : List Bridge.PodInfo) (liveV : IO Nat)
+    (now : Nat) : IO WindowSeq := do
+  let t0 ← IO.monoMsNow
+  let r ← windowSeqRun ns e pods liveV now
+  if let .rollBack e' := r then
+    IO.eprintln s!"[flare-operator] WINDOW p{e.partition} {e.hid}: the in-window sequence failed after {(← IO.monoMsNow) - t0} ms (attempt {e.attempt}, {(← IO.monoMsNow) - e.startedMs} ms since the handover started): {e'.reason}"
+  pure r
 
 /-- RE-HANDOVER: the old master's pod is terminating (deletionTimestamp), so
     the rollback map V1' is never sent to it (a rollback to it re-creates the

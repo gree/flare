@@ -4441,7 +4441,10 @@ def scaleSuite : TestSuite := {
                 s!"\{\"spec\":\{\"rocksdb\":\{\"maxTotalThreadQueue\":{cap},\"replIdentityForward\":true,\"replFollowEnabled\":true,\"replFollowPollIntervalUsec\":200000,\"blockCacheSizeMb\":64}}}"
               let applied ← waitForCondition s!"the master reloads max-total-thread-queue = {cap}" 240 do
                 match ← hostCmd "kubectl" ["logs", "-n", scaleCfg.«namespace», mPod, "--tail=2000"] with
-                | .ok o => return containsSubstr o s!"max_total_thread_queue: 0 -> {cap}"
+                -- flared's own default is 200000 now (it was 0): the reload line
+                -- names the value it replaced, and a cap equal to the default
+                -- reloads nothing (it was in force already)
+                | .ok o => return cap == 200000 || (containsSubstr o "max_total_thread_queue: " && containsSubstr o s!" -> {cap}\n")
                 | .error _ => return false
               if !applied then return .fail s!"the master never reloaded max-total-thread-queue = {cap}"
             let chunk := 20000

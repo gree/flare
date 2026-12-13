@@ -82,4 +82,13 @@ partial def run (renew : IO Renewal) (now : IO Nat) (passStart : IO (Option Nat)
   | .keep => run renew now passStart sleep done onLost leaseMs periodMs passDeadlineMs lastOk
   | .lost why => onLost why
 
+/-- A lease changes hands only when it has run out. The holder's pod object
+    being NotFound does not prove its process stopped (force delete, node
+    partition), and the old leader keeps acting while its last confirmed lease
+    has time left, so no pod-state shortcut may start a new leader earlier:
+    after the expiry the old leader has stopped acting (leaseStandingNow) and
+    the nodes' generation fence refuses it besides. -/
+def mayTakeOver (own holder : String) (expired : Bool) : Bool :=
+  expired && own != holder
+
 end FlareOperator.LeaseKeeper

@@ -184,6 +184,13 @@ def results : IO (List (String × Bool)) := do
   r := r ++ [("lease: decide — renewed keeps; failed keeps until the lease age; other holder loses",
               decide .renewed 0 lease 0 0 == .keep && decide .failed 14999 lease 0 0 == .keep
                 && decide .failed 15000 lease 0 0 != .keep && decide .otherHolder 0 lease 0 0 != .keep)]
+  let own := "flare-operator-77567ddf47-wqjzc"
+  r := r ++ [("lease: a lease that has not run out is never taken, whatever the holder's pod state (a NotFound pod can still run); an expired one is taken",
+              !mayTakeOver own "flare-operator-77567ddf47-abcde" false
+                && !mayTakeOver own "e2e-foreign-holder" false
+                && mayTakeOver own "flare-operator-77567ddf47-abcde" true
+                && mayTakeOver own "e2e-foreign-holder" true
+                && !mayTakeOver own own true)]
   -- first-build wait: handoff of the Lease to the normal loop
   let (hl1, hg1) ← simulateHandoff 40000 5000 lease true fun _ => .renewed
   r := r ++ [(s!"lease handoff: a 40 s initialisation after the wait is covered by the wait keeper until the loop's first accepted renew (longest gap {hg1} ms of {lease} ms)",

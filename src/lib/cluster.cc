@@ -2850,6 +2850,21 @@ int cluster::stop_wal_follower() {
 	return 0;
 }
 
+string cluster::handover_map_gate(uint64_t gen, const string& hid, const vector<node>& v) {
+	if (this->_storage == NULL) {
+		return "";
+	}
+	bool is_master = false;
+	for (vector<node>::const_iterator it = v.begin(); it != v.end(); it++) {
+		if (this->to_node_key(it->node_server_name, it->node_server_port) == this->_node_key
+				&& it->node_role == role_master && it->node_state == state_active) {
+			is_master = true;
+			break;
+		}
+	}
+	return this->_storage->history_map_gate(gen, hid, is_master);
+}
+
 /**
  *	Decide from the CURRENT maps whether this node follows, and whom:
  *	an active slave on a WAL-capable backend follows its partition's master.
@@ -2917,7 +2932,7 @@ int cluster::_reconcile_wal_follower_locked() {
 		return 0;
 	}
 
-	if (this->_storage->history_replica_pending()) {
+	if (this->_storage->history_follow_blocked(source_key)) {
 		// A prepared history continuation of this replica is undecided: the
 		// epoch, master_id and cursor a follower of the new master must
 		// start from are the COMMIT's. One started now would ask the new

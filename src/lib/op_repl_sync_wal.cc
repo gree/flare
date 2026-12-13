@@ -301,7 +301,7 @@ int op_repl_sync_wal::_run_server() {
 	int result = 0;
 	if (this->_lsn < server_latest) {
 		result = rocksdb->get_updates_since(this->_lsn, updates,
-			this->_max_batches, this->_max_response_bytes, &more, this->_lsn);
+			this->_max_batches, this->_max_response_bytes, &more, this->_lsn, kMaxWireBatchBytes);
 	}
 
 	// retiring: not a batch past S goes on the wire, and the slice reaches S when a batch past it exists
@@ -317,6 +317,19 @@ int op_repl_sync_wal::_run_server() {
 		}
 	}
 
+	if (result == storage_rocksdb::ERR_BATCH_TOO_LARGE) {
+		// A single batch over the receiver's own wire limit: refused by the
+		// reader before it was kept (so nothing of it is buffered here), and
+		// answered before any batch is written. The receiver treats it as a
+		// failed slice and its rebuild falls back to the key-by-key copy. A
+		// batch below the wire limit is served whole, whatever
+		// rocksdb_wal_max_batch_bytes says: refusing a batch the master itself
+		// accepted would turn every large value into a full rebuild.
+		log_warning("WAL batch from LSN %llu exceeds the wire limit %zu -> batch_too_large",
+			(unsigned long long)this->_lsn, kMaxWireBatchBytes);
+		rocksdb->incr_wal_sync_other_error();
+		return this->_send_result(result_server_error, "batch_too_large");
+	}
 	if (result == storage_rocksdb::ERR_LSN_PURGED) {
 		log_notice("LSN %llu purged from WAL, slave needs full sync", this->_lsn);
 		rocksdb->incr_wal_sync_lsn_purged();
@@ -366,7 +379,7 @@ int op_repl_sync_wal::_run_server() {
 	for (size_t i = 0; i < updates.size(); i++) {
 		uint64_t seq = updates[i].first;
 		rocksdb::WriteBatch& batch = updates[i].second;
-		string batch_data = batch.Data();
+		const string& batch_data = batch.Data();
 
 		// Do not put a structurally corrupt batch on the wire: it would
 		// CRC-match in transit and poison the slave at Write(). A bad read
@@ -376,24 +389,6 @@ int op_repl_sync_wal::_run_server() {
 				(unsigned long long)seq);
 			rocksdb->incr_wal_sync_other_error();
 			return this->_send_result(result_server_error, "wal_read_error");
-		}
-
-		// Enforce the configured batch-size ceiling. A single huge
-		// WriteBatch (multi-megabyte append, or a burst bulk write)
-		// can outgrow the slave's receive buffer or the message-
-		// framing assumptions in this protocol. Rather than try to
-		// chunk — which would break WriteBatch atomicity — we abort
-		// WAL sync and let the caller fall through to the non-
-		// destructive full-dump path. Counter is incremented on the
-		// server side so operators see it in their own stats.
-		if (this->_max_batch_bytes > 0 && batch_data.size() > this->_max_batch_bytes) {
-			log_warning("WAL batch at LSN %llu exceeds limit (size=%zu limit=%llu) -> batch_too_large",
-				(unsigned long long)seq, batch_data.size(),
-				(unsigned long long)this->_max_batch_bytes);
-			rocksdb->incr_wal_sync_other_error();
-			char msg[BUFSIZ];
-			snprintf(msg, sizeof(msg), "batch_too_large %zu", batch_data.size());
-			return this->_send_result(result_server_error, msg);
 		}
 
 		// Send LSN marker
@@ -561,10 +556,11 @@ int op_repl_sync_wal::_parse_text_client_parameters() {
 #endif
 }
 
-#ifdef HAVE_LIBROCKSDB
+// defined in every build: run_client_reconstruct uses kCatchUpSliceBytes without RocksDB too
 const uint64_t op_repl_sync_wal::kServerMaxSliceBytes = 256ULL * 1024 * 1024;
 const uint64_t op_repl_sync_wal::kCatchUpSliceBytes = 64ULL * 1024 * 1024;
 
+#ifdef HAVE_LIBROCKSDB
 static volatile uint64_t g_server_max_slice_bytes = 0;	// 0 = kServerMaxSliceBytes
 
 void op_repl_sync_wal::set_server_max_slice_bytes_for_test(uint64_t bytes) {

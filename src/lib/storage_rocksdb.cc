@@ -6780,7 +6780,8 @@ uint64_t storage_rocksdb::get_latest_sequence_number() {
 }
 
 int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
-		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through) {
+		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through,
+		uint64_t max_batch_bytes, wal_read_stats* stats) {
 	if (more != NULL) {
 		*more = false;
 	}
@@ -6846,9 +6847,19 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 			}
 			break;
 		}
+		if (stats != NULL && bytes + batch_bytes > stats->peak_held_bytes) {
+			stats->peak_held_bytes = bytes + batch_bytes;
+		}
+		if (max_batch_bytes > 0 && batch_bytes > max_batch_bytes) {
+			log_warning("WAL batch at %llu is %llu bytes, over the ceiling %llu", (unsigned long long)batch.sequence,
+				(unsigned long long)batch_bytes, (unsigned long long)max_batch_bytes);
+			updates.clear();
+			return ERR_BATCH_TOO_LARGE;
+		}
 		bytes += batch_bytes;
-		// Copy the WriteBatch contents since writeBatchPtr is a unique_ptr
-		updates.push_back(std::make_pair(batch.sequence, *batch.writeBatchPtr));
+		// Take the batch the iterator materialised by move (it is ours: GetBatch
+		// hands over its unique_ptr), so no second copy of it is made.
+		updates.push_back(std::make_pair(batch.sequence, std::move(*batch.writeBatchPtr)));
 		iter->Next();
 	}
 
@@ -6866,6 +6877,9 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 		const rocksdb::Status end = iter->status();
 		if (!end.ok()) {
 			updates.clear();
+			if (stats != NULL) {
+				stats->kept_bytes = 0;
+			}
 			if (end.IsNotFound()) {
 				log_warning("WAL read from %llu hit a gap (%s): the range is purged", seq_number, end.ToString().c_str());
 				return ERR_LSN_PURGED;
@@ -6875,6 +6889,9 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 		}
 	}
 
+	if (stats != NULL) {
+		stats->kept_bytes = bytes;
+	}
 	return 0;
 }
 

@@ -6840,6 +6840,29 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 		iter->Next();
 	}
 
+	// The loop also ends when the iterator cannot go on: a hole in the
+	// retained WAL (a middle file purged) leaves it invalid with a status of
+	// NotFound ("Gap in sequence numbers"), not at the end of the log. Reading
+	// that as the end answered "nothing new, success" and the reader gave up
+	// without knowing the range was lost. A lost range is a purged position,
+	// at the start of the read and in the middle of it alike. In the middle
+	// the slice is failed whole instead of returned short: the reader's next
+	// request would only run into the same hole, and a caller that passes no
+	// `more` (the snapshot push tail) could not tell a short slice from the
+	// complete one. Nothing read is kept on this return path.
+	if (!iter->Valid()) {
+		const rocksdb::Status end = iter->status();
+		if (!end.ok()) {
+			updates.clear();
+			if (end.IsNotFound()) {
+				log_warning("WAL read from %llu hit a gap (%s): the range is purged", seq_number, end.ToString().c_str());
+				return ERR_LSN_PURGED;
+			}
+			log_err("WAL read from %llu failed: %s", seq_number, end.ToString().c_str());
+			return ERR_LSN_INVALID;
+		}
+	}
+
 	return 0;
 }
 

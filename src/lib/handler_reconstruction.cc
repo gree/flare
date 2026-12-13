@@ -1184,10 +1184,12 @@ namespace {
 
 	// Bring `target` from its cursor to at least `l1`, applying ONLY history
 	// `epoch` (refused otherwise), contiguous and in order (a gap is refused
-	// by the apply rule). Bounded: a slice that makes no progress fails.
+	// by the apply rule). Each request is one bounded slice (the source's memory
+	// does not grow with the backlog); the loop ends at the target, and a slice
+	// that makes no progress fails, so it cannot spin.
 	bool catch_up_to(const string& host, int port, storage_rocksdb* target, storage_rocksdb* settings,
 			const string& master_id, const string& epoch, uint64_t l1, int bwlimit, int interval, string& why) {
-		for (int round = 0; round < 1000; round++) {
+		for (;;) {
 			const uint64_t from = target->get_repl_last_lsn();
 			if (from >= l1) {
 				return true;
@@ -1219,8 +1221,6 @@ namespace {
 				return false;
 			}
 		}
-		why = "the catch-up did not reach its target in 1000 slices";
-		return false;
 	}
 }
 #endif
@@ -1804,7 +1804,35 @@ bool handler_reconstruction::_try_wal_reconstruction(shared_connection c,
 	}
 	int wal_result = wal_op->run_client_reconstruct(last_lsn, local_master_id, copy_epoch);
 	op_repl_sync_wal::client_result rc = wal_op->get_client_result();
+	// The source answers one bounded slice per request and says MORE when the
+	// backlog goes on: ask again from where this copy got to, on a new
+	// connection, until the source has nothing more. A slice that moves
+	// nothing ends the loop (it fails below like a stalled single request).
+	bool more = wal_op->get_more_available();
 	delete wal_op;
+	uint64_t cursor = last_lsn;
+	while (wal_result == 0 && rc == op_repl_sync_wal::client_success && more) {
+		const uint64_t reached = rdb->get_repl_last_lsn();
+		if (reached <= cursor) {
+			log_notice("WAL incremental sync made no progress at %llu with more waiting", (unsigned long long)cursor);
+			wal_result = -1;
+			break;
+		}
+		cursor = reached;
+		shared_connection next(bounded_connection(this->_node_server_name, this->_node_server_port));
+		if (next->open() < 0) {
+			wal_result = -1;
+			break;
+		}
+		op_repl_sync_wal* slice = new op_repl_sync_wal(next, this->_storage);
+		slice->set_max_batch_bytes(rdb->get_wal_max_batch_bytes());
+		slice->set_wal_sync_bwlimit(wal_bwlimit);
+		slice->set_wal_sync_interval(wal_interval);
+		wal_result = slice->run_client_reconstruct(cursor, local_master_id, copy_epoch);
+		rc = slice->get_client_result();
+		more = slice->get_more_available();
+		delete slice;
+	}
 
 	if (wal_result == 0 && rc == op_repl_sync_wal::client_success) {
 		log_notice("reconstruction via WAL incremental sync completed (master=%s:%d, from_lsn=%llu, now_lsn=%llu)",

@@ -159,6 +159,17 @@ public:
 #endif
 	static const size_t kMinWireBatchBytes;
 	static const size_t kMaxWireBatchBytes;
+	// Slice bounds of the catch-up. The server never builds more than
+	// kServerMaxSliceBytes of WAL for one request, whatever the client asks
+	// (an unbounded request, 0, included); the catch-up asks for
+	// kCatchUpSliceBytes. A batch is never split, so one slice can exceed the
+	// bound by its last batch.
+	static const uint64_t kServerMaxSliceBytes;
+	static const uint64_t kCatchUpSliceBytes;
+	// the byte bound the server applies to a request for `requested` (0 = unbounded)
+	static uint64_t clamp_slice_bytes(uint64_t requested);
+	// a test lowers the cap to see it applied without writing 256 MB; 0 restores the default
+	static void set_server_max_slice_bytes_for_test(uint64_t bytes);
 	static const size_t kApplyGroupBatches;
 	static const size_t kApplyGroupBytes;
 	op_repl_sync_wal(shared_connection c, storage* st);

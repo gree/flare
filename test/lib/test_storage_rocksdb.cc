@@ -9766,6 +9766,285 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	}
 	// }}}
 
+
+	// ---- rebuild catch-up: a lost WAL range is reported, a slice is bounded ----
+	// {{{
+	namespace {
+		// A source whose WAL spans several archived files (a 1 MB total-WAL cap
+		// makes the live file switch), `n` single-key batches of ~1 KB.
+		storage_rocksdb* make_archiving_source(const char* dir, int n, vector<uint64_t>& seqs) {
+			mkdir(dir, 0700);
+			storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 10240);
+			s->set_max_total_wal_size_mb(1);
+			cut_assert_equal_int(0, s->open());
+			const string value(1000, 'g');
+			for (int i = 0; i < n; i++) {
+				char k[32];
+				snprintf(k, sizeof(k), "gap-%08d", i);
+				cut_assert_equal_int(0, storage_set_string(s, k, value));
+				seqs.push_back(s->get_latest_sequence_number());
+			}
+			usleep(500 * 1000);
+			return s;
+		}
+
+		vector<string> archived_wal_files(const char* dir) {
+			vector<string> files;
+			const string a = string(dir) + "/flare.rocksdb/archive";
+			DIR* d = opendir(a.c_str());
+			if (d == NULL) {
+				return files;
+			}
+			struct dirent* e;
+			while ((e = readdir(d)) != NULL) {
+				const string name = e->d_name;
+				if (name.size() > 4 && name.substr(name.size() - 4) == ".log") {
+					files.push_back(a + "/" + name);
+				}
+			}
+			closedir(d);
+			sort(files.begin(), files.end());
+			return files;
+		}
+	}
+
+	// A hole in the retained WAL (a middle file purged) is a lost range. The
+	// read used to end at the hole and answer success with nothing, so the
+	// receiver reported "no progress" and took a fresh snapshot again. Now
+	// the read says purged: from a position before the hole (the hole is
+	// reached mid-read, the slice fails whole) and from the last batch before
+	// it (the hole is reached at once, nothing new at all).
+	void test_wal_gap_is_reported_at_the_start_and_mid_range()
+	{
+		vector<uint64_t> seqs;
+		storage_rocksdb* s = make_archiving_source(wal_master_dir, 12000, seqs);
+		const vector<string> files = archived_wal_files(wal_master_dir);
+		cut_assert_operator(files.size(), >=, (size_t)3, cut_message("%zu archived WAL files", files.size()));
+		// control: the whole range reads before the hole is made
+		vector<pair<uint64_t, rocksdb::WriteBatch> > all;
+		cut_assert_equal_int(0, s->get_updates_since(seqs.front(), all, 0, 0, NULL, seqs.front()));
+		cut_assert_equal_int((int)seqs.size() - 1, (int)all.size());
+		// remove one archived file in the middle
+		cut_assert_equal_int(0, unlink(files[files.size() / 2].c_str()));
+
+		// mid-range: a read from before the hole fails whole, bounded or not
+		vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+		bool more = false;
+		const int mid_rc = s->get_updates_since(seqs.front(), u, 0, 0, &more, seqs.front());
+		const size_t mid_kept = u.size();
+		u.clear();
+		const int mid_nomore_rc = s->get_updates_since(seqs.front(), u, 0, 0, NULL, seqs.front());
+		u.clear();
+		// the last batch before the hole: the first position that is purged from
+		// the other side is found by bisection (purged for every position up to
+		// the hole, served for every position after it)
+		size_t lo = 0, hi = seqs.size() - 1;		// seqs[lo] purged, seqs[hi] served
+		cut_assert_equal_int(storage_rocksdb::ERR_LSN_PURGED, s->get_updates_since(seqs[lo], u, 0, 0, NULL, seqs[lo]));
+		u.clear();
+		const int tail_rc = s->get_updates_since(seqs[hi - 1], u, 0, 0, NULL, seqs[hi - 1]);
+		u.clear();
+		while (hi - lo > 1) {
+			const size_t m = lo + (hi - lo) / 2;
+			const int rc = s->get_updates_since(seqs[m], u, 0, 0, NULL, seqs[m]);
+			u.clear();
+			if (rc == storage_rocksdb::ERR_LSN_PURGED) {
+				lo = m;
+			} else {
+				hi = m;
+			}
+		}
+		// seqs[lo] is the last batch before the hole: nothing is held after it
+		const int start_rc = s->get_updates_since(seqs[lo], u, 0, 0, &more, seqs[lo]);
+		const size_t start_kept = u.size();
+		u.clear();
+		// a bounded read that stops before the hole is not an error (control)
+		const int bounded_rc = s->get_updates_since(seqs.front(), u, 4, 0, &more, seqs.front());
+		const size_t bounded_n = u.size();
+		const bool bounded_more = more;
+		drop_rocksdb(s, wal_master_dir);
+
+		cut_assert_equal_int(storage_rocksdb::ERR_LSN_PURGED, mid_rc);
+		cut_assert_equal_int(0, (int)mid_kept);
+		cut_assert_equal_int(storage_rocksdb::ERR_LSN_PURGED, mid_nomore_rc);
+		cut_assert_equal_int(0, tail_rc);
+		cut_assert_operator(lo, >, (size_t)0);
+		cut_assert_operator(hi - lo, ==, (size_t)1);
+		cut_assert_equal_int(storage_rocksdb::ERR_LSN_PURGED, start_rc);
+		cut_assert_equal_int(0, (int)start_kept);
+		cut_assert_equal_int(0, bounded_rc);
+		cut_assert_equal_int(4, (int)bounded_n);
+		cut_assert_true(bounded_more);
+	}
+
+	// The same hole through the serving side: the answer is lsn_purged (the
+	// metric true), never END with nothing, for a reader at the last batch
+	// before the hole (the R2 case) and for one far behind it.
+	void test_wal_gap_is_answered_lsn_purged_by_the_server()
+	{
+		vector<uint64_t> seqs;
+		storage_rocksdb* s = make_archiving_source(wal_master_dir, 12000, seqs);
+		const vector<string> files = archived_wal_files(wal_master_dir);
+		cut_assert_operator(files.size(), >=, (size_t)3, cut_message("%zu archived WAL files", files.size()));
+		cut_assert_equal_int(0, unlink(files[files.size() / 2].c_str()));
+		const uint64_t purged_before = s->get_wal_sync_lsn_purged();
+
+		string outs[2];
+		for (int k = 0; k < 2; k++) {
+			// k=0: far behind the hole; k=1: the last batch before it, found by bisection
+			uint64_t from = seqs.front();
+			if (k == 1) {
+				size_t lo = 0, hi = seqs.size() - 1;
+				while (hi - lo > 1) {
+					const size_t m = lo + (hi - lo) / 2;
+					vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+					const int rc = s->get_updates_since(seqs[m], u, 0, 0, NULL, seqs[m]);
+					if (rc == storage_rocksdb::ERR_LSN_PURGED) {
+						lo = m;
+					} else {
+						hi = m;
+					}
+				}
+				from = seqs[lo];
+			}
+			char request[BUFSIZ];
+			snprintf(request, sizeof(request), " %llu - - 0 0\r\n", (unsigned long long)from);
+			shared_connection c(new connection_sstream(request));
+			serving_sync_wal op(c, s);
+			cut_assert_equal_int(0, op._parse_text_server_parameters());
+			op._run_server();
+			outs[k] = static_cast<connection_sstream*>(c.get())->get_output();
+		}
+		const uint64_t purged_after = s->get_wal_sync_lsn_purged();
+		drop_rocksdb(s, wal_master_dir);
+
+		for (int k = 0; k < 2; k++) {
+			cut_assert_true(outs[k].find("lsn_purged") != string::npos, cut_message("%s", outs[k].c_str()));
+			cut_assert_true(outs[k].find("END") == string::npos, cut_message("%s", outs[k].c_str()));
+		}
+		cut_assert_equal_int(2, (int)(purged_after - purged_before));
+	}
+
+	// The reconstruction asked for an unbounded slice, which built the whole
+	// backlog in the source's memory (8.0 GB for a 9.4 GB backlog). A request
+	// with no bound (a receiver older than the bounded catch-up), or with one
+	// above the server's cap, is cut to the cap: the reply carries at most the
+	// cap (plus the one batch that crosses it) and MORE.
+	void test_unbounded_and_oversized_requests_are_capped_by_the_server()
+	{
+		cut_assert_equal_int((int)op_repl_sync_wal::kServerMaxSliceBytes, (int)op_repl_sync_wal::clamp_slice_bytes(0));
+		cut_assert_equal_int((int)op_repl_sync_wal::kServerMaxSliceBytes, (int)op_repl_sync_wal::clamp_slice_bytes(op_repl_sync_wal::kServerMaxSliceBytes + 1));
+		cut_assert_equal_int((int)op_repl_sync_wal::kServerMaxSliceBytes, (int)op_repl_sync_wal::clamp_slice_bytes(~(uint64_t)0));
+		cut_assert_equal_int(4096, (int)op_repl_sync_wal::clamp_slice_bytes(4096));
+		cut_assert_operator(op_repl_sync_wal::kCatchUpSliceBytes, <=, op_repl_sync_wal::kServerMaxSliceBytes);
+
+		const uint64_t cap = 256 * 1024;
+		op_repl_sync_wal::set_server_max_slice_bytes_for_test(cap);
+		storage_rocksdb* m = make_rocksdb(wal_master_dir);
+		const uint64_t l0 = m->get_latest_sequence_number();
+		const string value(1000, 'c');
+		for (int i = 0; i < 2000; i++) {
+			char k[32];
+			snprintf(k, sizeof(k), "cap-%08d", i);
+			cut_assert_equal_int(0, storage_set_string(m, k, value));
+		}
+		const char* requests[3] = {
+			" %llu -\r\n",					// a receiver that predates the bounds
+			" %llu - - 0 0\r\n",			// explicitly unbounded
+			" %llu - - 0 1073741824\r\n",	// a bound far above the cap
+		};
+		string outs[3];
+		for (int k = 0; k < 3; k++) {
+			char request[BUFSIZ];
+			snprintf(request, sizeof(request), requests[k], (unsigned long long)l0);
+			shared_connection c(new connection_sstream(request));
+			serving_sync_wal op(c, m);
+			cut_assert_equal_int(0, op._parse_text_server_parameters());
+			op._run_server();
+			outs[k] = static_cast<connection_sstream*>(c.get())->get_output();
+		}
+		op_repl_sync_wal::set_server_max_slice_bytes_for_test(0);
+		drop_rocksdb(m, wal_master_dir);
+
+		for (int k = 0; k < 3; k++) {
+			const vector<uint64_t> lsns = served_lsns(outs[k]);
+			cut_assert_false(lsns.empty());
+			// the reply holds the cap and the batch that crossed it, not the backlog
+			cut_assert_operator(lsns.size(), <, (size_t)400);
+			cut_assert_operator(outs[k].size(), <, (size_t)(cap + cap / 4));
+			cut_assert_true(outs[k].find("\r\nMORE\r\n") != string::npos, cut_message("request %d", k));
+		}
+	}
+
+	// A large backlog is served in bounded slices and a reader following them
+	// reaches the exact target: every slice stays within its bound (plus the
+	// batch that crosses it), the batches are contiguous across slices, the
+	// last slice says there is no more, and the staged copy ends at the
+	// source's position with every key.
+	void test_catch_up_over_many_bounded_slices_reaches_the_exact_target()
+	{
+		const int n = 6000;
+		const uint64_t bound = 256 * 1024;
+		storage_rocksdb* src = make_rocksdb(wal_master_dir);
+		storage_rocksdb* live = make_rocksdb(wal_slave_dir);
+		storage_set_string(src, "seed", "x");
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		storage_rocksdb* stg = live->open_staging("slices", false);
+		cut_assert_not_null(stg);
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+		const string value(1000, 's');
+		for (int i = 0; i < n; i++) {
+			char k[32];
+			snprintf(k, sizeof(k), "slice-%08d", i);
+			cut_assert_equal_int(0, storage_set_string(src, k, value));
+		}
+		const uint64_t target = src->get_latest_sequence_number();
+
+		size_t slices = 0, max_slice_bytes = 0, max_slice_batches = 0, total = 0;
+		bool contiguous = true, ended_without_more = false;
+		uint64_t cursor = l0;
+		while (cursor < target) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+			bool more = false;
+			cut_assert_equal_int(0, src->get_updates_since(cursor, updates, 0, bound, &more, cursor));
+			cut_assert_false(updates.empty());
+			size_t bytes = 0;
+			uint64_t expect = cursor + 1;
+			for (size_t i = 0; i < updates.size(); i++) {
+				bytes += updates[i].second.Data().size();
+				contiguous = contiguous && updates[i].first == expect;
+				expect = updates[i].first + updates[i].second.Count();
+			}
+			max_slice_bytes = std::max(max_slice_bytes, bytes);
+			max_slice_batches = std::max(max_slice_batches, updates.size());
+			total += updates.size();
+			uint64_t ap = 0, sk = 0;
+			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+			cut_assert_equal_int(0, stg->apply_wal_batches(epoch, "", updates, ap, sk, why));
+			const uint64_t reached = stg->get_repl_last_lsn();
+			cut_assert_operator(reached, >, cursor);
+			cursor = reached;
+			slices++;
+			ended_without_more = !more;
+		}
+		const uint32_t items = stg->count();
+		const uint64_t final_cursor = stg->get_repl_last_lsn();
+		drop_rocksdb(src, wal_master_dir);
+		drop_rocksdb(live, wal_slave_dir);
+
+		cut_assert_true(contiguous);
+		cut_assert_true(ended_without_more);
+		cut_assert_operator(slices, >=, (size_t)20);
+		// the bound is checked before each batch: at most the bound plus one batch
+		cut_assert_operator(max_slice_bytes, <=, bound + 2 * 1024);
+		cut_assert_operator(max_slice_batches, <, (size_t)n / 10);
+		cut_assert_equal_int(n, (int)total);
+		cut_assert_equal_int((int)target, (int)final_cursor);
+		cut_assert_equal_int(n, (int)items);
+	}
+	// }}}
+
 	void teardown()
 	{
 		delete rocksdb_tester;

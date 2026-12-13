@@ -283,8 +283,13 @@ int op_repl_sync_wal::_run_server() {
 		this->_connection->write(line, strlen(line));
 	}
 
-	// Get updates since requested LSN, bounded when the caller asked for a
-	// slice (follow mode) and unbounded for the reconstruction path.
+	// Get updates since requested LSN. The slice is always bounded: a client
+	// that asks for none (a receiver older than the bounded catch-up) or for
+	// more than the server's cap gets the cap, and the MORE line below tells
+	// it to ask again from where it got to. Older receivers already loop on
+	// progress, so they converge in more rounds; nothing builds the whole
+	// backlog in this process.
+	this->_max_response_bytes = clamp_slice_bytes(this->_max_response_bytes);
 	vector<pair<uint64_t, rocksdb::WriteBatch>> updates;
 	bool more = false;
 	// The requested LSN is the client's APPLIED position (follower and
@@ -469,6 +474,9 @@ int op_repl_sync_wal::_run_server() {
 int op_repl_sync_wal::run_client_reconstruct(uint64_t lsn, const string& master_id, const string& expected_epoch) {
 	this->_client_epoch = expected_epoch;
 	this->_follow_mode = false;
+	// one bounded slice per request: the source never holds the whole backlog
+	// (the caller loops while get_more_available() / until its target)
+	this->_max_response_bytes = kCatchUpSliceBytes;
 	this->_server_epoch.clear();
 	return this->run_client(lsn, master_id);
 }
@@ -554,6 +562,20 @@ int op_repl_sync_wal::_parse_text_client_parameters() {
 }
 
 #ifdef HAVE_LIBROCKSDB
+const uint64_t op_repl_sync_wal::kServerMaxSliceBytes = 256ULL * 1024 * 1024;
+const uint64_t op_repl_sync_wal::kCatchUpSliceBytes = 64ULL * 1024 * 1024;
+
+static volatile uint64_t g_server_max_slice_bytes = 0;	// 0 = kServerMaxSliceBytes
+
+void op_repl_sync_wal::set_server_max_slice_bytes_for_test(uint64_t bytes) {
+	g_server_max_slice_bytes = bytes;
+}
+
+uint64_t op_repl_sync_wal::clamp_slice_bytes(uint64_t requested) {
+	const uint64_t cap = g_server_max_slice_bytes != 0 ? g_server_max_slice_bytes : kServerMaxSliceBytes;
+	return (requested == 0 || requested > cap) ? cap : requested;
+}
+
 const size_t op_repl_sync_wal::kApplyGroupBatches = 128;
 const size_t op_repl_sync_wal::kApplyGroupBytes = 1024 * 1024;
 

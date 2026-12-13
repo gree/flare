@@ -561,10 +561,11 @@ int op_repl_sync_wal::_parse_text_client_parameters() {
 #endif
 }
 
-#ifdef HAVE_LIBROCKSDB
+// defined in every build: run_client_reconstruct uses kCatchUpSliceBytes without RocksDB too
 const uint64_t op_repl_sync_wal::kServerMaxSliceBytes = 256ULL * 1024 * 1024;
 const uint64_t op_repl_sync_wal::kCatchUpSliceBytes = 64ULL * 1024 * 1024;
 
+#ifdef HAVE_LIBROCKSDB
 static volatile uint64_t g_server_max_slice_bytes = 0;	// 0 = kServerMaxSliceBytes
 
 void op_repl_sync_wal::set_server_max_slice_bytes_for_test(uint64_t bytes) {

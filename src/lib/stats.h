@@ -193,6 +193,7 @@ protected:
 	AtomicCounter _bytes_read;
 	AtomicCounter _bytes_written;
 	AtomicCounter _total_thread_queue;
+	AtomicCounter _total_thread_queue_peak;
 
 public:
 	stats();
@@ -331,6 +332,13 @@ public:
 	inline int add_bytes_written(uint64_t n)     { this->_bytes_written.add(n);return 0; };
 	inline int increment_total_thread_queue()    { this->_total_thread_queue.incr();return 0; };
 	inline int decrement_total_thread_queue()    { this->_total_thread_queue.add(-1);return 0; };
+	// Take one slot of the total thread queue only while fewer than `max`
+	// are taken (one compare-and-swap loop: concurrent callers cannot
+	// admit past `max`). The slot is released by decrement_total_thread_queue().
+	bool reserve_total_thread_queue(uint32_t max);
+	// highest total thread queue a reservation produced (since the last reset)
+	uint32_t get_total_thread_queue_peak();
+	void reset_total_thread_queue_peak();
 
 	pid_t get_pid();
 	time_t get_uptime();

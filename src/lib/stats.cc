@@ -82,7 +82,8 @@ stats::stats():
 		_touch_misses(0),
 		_bytes_read(0),
 		_bytes_written(0),
-		_total_thread_queue(0) {
+		_total_thread_queue(0),
+		_total_thread_queue_peak(0) {
 	pthread_mutex_init(&this->_mutex_proxy_write_dropped_by_dest, NULL);
 	pthread_mutex_init(&this->_mutex_diag, NULL);
 	pthread_mutex_init(&this->_mutex_crepl, NULL);
@@ -563,6 +564,35 @@ uint64_t stats::get_bytes_read()										{ return this->_bytes_read.fetch();}
 uint64_t stats::get_bytes_written()								{ return this->_bytes_written.fetch();}
 
 uint32_t stats::get_total_thread_queue()						{ return this->_total_thread_queue.fetch();}
+uint32_t stats::get_total_thread_queue_peak()				{ return this->_total_thread_queue_peak.fetch();}
+
+void stats::reset_total_thread_queue_peak() {
+	for (;;) {
+		uint64_t p = this->_total_thread_queue_peak.fetch();
+		if (p == 0 || this->_total_thread_queue_peak.compare_and_swap(p, 0)) {
+			return;
+		}
+	}
+}
+
+bool stats::reserve_total_thread_queue(uint32_t max) {
+	uint64_t cur;
+	do {
+		cur = this->_total_thread_queue.fetch();
+		if (cur >= max) {
+			return false;
+		}
+	} while (!this->_total_thread_queue.compare_and_swap(cur, cur + 1));
+	// high-water mark: raised only to what this reservation produced
+	const uint64_t now = cur + 1;
+	for (;;) {
+		uint64_t p = this->_total_thread_queue_peak.fetch();
+		if (p >= now || this->_total_thread_queue_peak.compare_and_swap(p, now)) {
+			break;
+		}
+	}
+	return true;
+}
 uint32_t stats::get_limit_maxbytes()								{ return 0; }
 uint32_t stats::get_threads(thread_pool* req_th, thread_pool* other_th)				{ return req_th->get_thread_size() + other_th->get_thread_size(); }
 uint32_t stats::get_pool_threads(thread_pool* req_th, thread_pool* other_th)	{ return req_th->get_pool_size(); }

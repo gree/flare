@@ -1054,6 +1054,251 @@ namespace test_handler_proxy {
 		}
 	}
 
+	// Producers of the concurrent admission tests: each writes `per_producer`
+	// post-proxy forwards, round-robin over the destinations, and drops the
+	// refused ones as the cluster does.
+	struct producer_args {
+		pool_cluster* pc;
+		vector<string> keys;			// destination of items[i]
+		vector<shared_queue_proxy_write> items;
+		AtomicCounter* accepted;
+		AtomicCounter* refused;
+		pthread_barrier_t* start;
+	};
+
+	static void* produce(void* arg) {
+		producer_args* a = static_cast<producer_args*>(arg);
+		pthread_barrier_wait(a->start);
+		for (size_t i = 0; i < a->items.size(); i++) {
+			shared_thread_queue tq = a->items[i];
+			if (a->pc->enqueue_node(tq, a->keys[i], 7) < 0) {
+				a->pc->forward_dropped(a->items[i], a->keys[i]);
+				a->refused->incr();
+			} else {
+				a->accepted->incr();
+			}
+		}
+		return NULL;
+	}
+
+	// the items are built before the start: queue_proxy_write is made on the
+	// test's own thread
+	void make_producers(pool_cluster& pc, const vector<string>& keys, int producers, int per_producer,
+			vector<producer_args>& out, AtomicCounter& accepted, AtomicCounter& refused, pthread_barrier_t& start) {
+		for (int p = 0; p < producers; p++) {
+			producer_args a;
+			a.pc = &pc;
+			a.accepted = &accepted;
+			a.refused = &refused;
+			a.start = &start;
+			for (int i = 0; i < per_producer; i++) {
+				const string& key = keys[(p + i) % keys.size()];
+				shared_queue_proxy_write q = get_proxy_queue_write();
+				q->set_post_proxy(true);
+				q->track_repl_in_flight(key);
+				a.keys.push_back(key);
+				a.items.push_back(q);
+			}
+			out.push_back(a);
+		}
+	}
+
+	struct sampler_args {
+		volatile bool stop;
+		uint32_t cap;
+		uint32_t max_seen;
+	};
+
+	static void* sample(void* arg) {
+		sampler_args* a = static_cast<sampler_args*>(arg);
+		while (!a->stop) {
+			const uint32_t n = stats_object->get_total_thread_queue();
+			if (n > a->max_seen) {
+				a->max_seen = n;
+			}
+			usleep(50);
+		}
+		return NULL;
+	}
+
+	// Concurrent admission (review of 4c919d00): producers that enqueue to
+	// DIFFERENT destination threads at once share one cap. The check and the
+	// slot are one step, so the queue never holds more than the cap: not when
+	// sampled, not at the reservation's own high-water mark; every refusal is
+	// a counted drop; and nothing is left counted once the queues drain.
+	void test_concurrent_enqueues_to_several_threads_never_pass_the_cap() {
+		const int cap = 20;
+		const int dests = 4;
+		const int producers = 8;
+		const int per_producer = 3000;
+		pool_cluster pc("localhost", port, tp);
+		pc.set_max_total_thread_queue(cap);
+		vector<string> keys;
+		vector<shared_thread> threads;
+		for (int d = 0; d < dests; d++) {
+			cluster::node n = pc.set_node("localhost", port + 1 + d, cluster::role_master, cluster::state_active);
+			keys.push_back(pc.to_node_key("localhost", port + 1 + d));
+			shared_thread t = tp->get(n.node_thread_type);
+			t->trigger(new idle_handler(t), true, false);
+			threads.push_back(t);
+		}
+		for (int d = 0; d < dests; d++) {
+			for (int i = 0; i < 50 && !threads[d]->is_running(); i++) {
+				usleep(100 * 1000);
+			}
+			cut_assert(threads[d]->is_running());
+		}
+
+		stats_object->reset_total_thread_queue_peak();
+		const uint64_t dropped0 = stats_object->get_proxy_write_dropped();
+		AtomicCounter accepted(0), refused(0);
+		pthread_barrier_t start;
+		pthread_barrier_init(&start, NULL, producers + 1);
+		vector<producer_args> args;
+		make_producers(pc, keys, producers, per_producer, args, accepted, refused, start);
+		pthread_t pt[producers];
+		for (int i = 0; i < producers; i++) {
+			pthread_create(&pt[i], NULL, produce, &args[i]);
+		}
+		sampler_args sa = { false, (uint32_t)cap, 0 };
+		pthread_t st;
+		pthread_create(&st, NULL, sample, &sa);
+		pthread_barrier_wait(&start);
+		for (int i = 0; i < producers; i++) {
+			pthread_join(pt[i], NULL);
+		}
+		sa.stop = true;
+		pthread_join(st, NULL);
+		pthread_barrier_destroy(&start);
+
+		cut_assert((int)sa.max_seen <= cap, cut_message("a sample saw the queue past the cap: %d > %d", (int)sa.max_seen, cap));
+		cut_assert((int)stats_object->get_total_thread_queue_peak() <= cap,
+			cut_message("a reservation raised the queue past the cap: %d > %d", (int)stats_object->get_total_thread_queue_peak(), cap));
+		// nothing drained, so exactly the cap was admitted and the rest refused
+		cut_assert_equal_int(cap, (int)accepted.fetch());
+		cut_assert_equal_int(producers * per_producer - cap, (int)refused.fetch());
+		cut_assert_equal_int(cap, (int)stats_object->get_total_thread_queue());
+		cut_assert_equal_int((int)refused.fetch(), (int)(stats_object->get_proxy_write_dropped() - dropped0));
+
+		// drain: the count returns to 0 and no slot is left behind
+		int drained = 0;
+		for (int d = 0; d < dests; d++) {
+			shared_thread_queue taken;
+			while (threads[d]->get_thread_info().queue_size > 0 && threads[d]->dequeue(taken, 1) == 0) {
+				drained++;
+			}
+		}
+		cut_assert_equal_int(cap, drained);
+		cut_assert_equal_int(0, (int)stats_object->get_total_thread_queue());
+		for (int d = 0; d < dests; d++) {
+			threads[d]->shutdown(true, false);
+		}
+		for (int d = 0; d < dests; d++) {
+			for (int i = 0; i < 50 && threads[d]->is_running(); i++) {
+				usleep(100 * 1000);
+			}
+		}
+	}
+
+	struct consumer_args {
+		vector<shared_thread>* threads;
+		volatile bool stop;
+		AtomicCounter* taken;
+	};
+
+	static void* consume(void* arg) {
+		consumer_args* a = static_cast<consumer_args*>(arg);
+		while (!a->stop) {
+			bool any = false;
+			for (size_t d = 0; d < a->threads->size(); d++) {
+				shared_thread_queue q;
+				if ((*a->threads)[d]->get_thread_info().queue_size > 0 && (*a->threads)[d]->dequeue(q, 1) == 0) {
+					a->taken->incr();
+					any = true;
+				}
+			}
+			if (!any) {
+				usleep(20);
+			}
+		}
+		return NULL;
+	}
+
+	// The same with a consumer taking items while the producers push: slots
+	// are given back on dequeue, so admission continues past the cap in total
+	// (never over it at once); admitted = taken + still queued, refused =
+	// counted drops, and the count ends at 0.
+	void test_concurrent_enqueues_with_a_draining_consumer_keep_the_count_exact() {
+		const int cap = 10;
+		const int dests = 3;
+		const int producers = 6;
+		const int per_producer = 3000;
+		pool_cluster pc("localhost", port, tp);
+		pc.set_max_total_thread_queue(cap);
+		vector<string> keys;
+		vector<shared_thread> threads;
+		for (int d = 0; d < dests; d++) {
+			cluster::node n = pc.set_node("localhost", port + 1 + d, cluster::role_master, cluster::state_active);
+			keys.push_back(pc.to_node_key("localhost", port + 1 + d));
+			shared_thread t = tp->get(n.node_thread_type);
+			t->trigger(new idle_handler(t), true, false);
+			threads.push_back(t);
+		}
+		for (int d = 0; d < dests; d++) {
+			for (int i = 0; i < 50 && !threads[d]->is_running(); i++) {
+				usleep(100 * 1000);
+			}
+			cut_assert(threads[d]->is_running());
+		}
+
+		stats_object->reset_total_thread_queue_peak();
+		const uint64_t dropped0 = stats_object->get_proxy_write_dropped();
+		AtomicCounter accepted(0), refused(0), taken(0);
+		pthread_barrier_t start;
+		pthread_barrier_init(&start, NULL, producers + 1);
+		vector<producer_args> args;
+		make_producers(pc, keys, producers, per_producer, args, accepted, refused, start);
+		pthread_t pt[producers];
+		for (int i = 0; i < producers; i++) {
+			pthread_create(&pt[i], NULL, produce, &args[i]);
+		}
+		consumer_args ca = { &threads, false, &taken };
+		pthread_t ct;
+		pthread_create(&ct, NULL, consume, &ca);
+		sampler_args sa = { false, (uint32_t)cap, 0 };
+		pthread_t st;
+		pthread_create(&st, NULL, sample, &sa);
+		pthread_barrier_wait(&start);
+		for (int i = 0; i < producers; i++) {
+			pthread_join(pt[i], NULL);
+		}
+		// let the consumer empty what is left, then stop it
+		for (int i = 0; i < 100 && stats_object->get_total_thread_queue() > 0; i++) {
+			usleep(10 * 1000);
+		}
+		ca.stop = true;
+		pthread_join(ct, NULL);
+		sa.stop = true;
+		pthread_join(st, NULL);
+		pthread_barrier_destroy(&start);
+
+		cut_assert((int)sa.max_seen <= cap, cut_message("a sample saw the queue past the cap: %d > %d", (int)sa.max_seen, cap));
+		cut_assert((int)stats_object->get_total_thread_queue_peak() <= cap,
+			cut_message("a reservation raised the queue past the cap: %d > %d", (int)stats_object->get_total_thread_queue_peak(), cap));
+		cut_assert_equal_int(producers * per_producer, (int)(accepted.fetch() + refused.fetch()));
+		cut_assert_equal_int((int)accepted.fetch(), (int)taken.fetch());
+		cut_assert_equal_int((int)refused.fetch(), (int)(stats_object->get_proxy_write_dropped() - dropped0));
+		cut_assert_equal_int(0, (int)stats_object->get_total_thread_queue());
+		for (int d = 0; d < dests; d++) {
+			threads[d]->shutdown(true, false);
+		}
+		for (int d = 0; d < dests; d++) {
+			for (int i = 0; i < 50 && threads[d]->is_running(); i++) {
+				usleep(100 * 1000);
+			}
+		}
+	}
+
 	void test_typed_enqueue_is_not_handed_to_a_reused_thread() {
 		pool_cluster pc("localhost", port, tp);
 		shared_queue_proxy_write q = get_proxy_queue_write();

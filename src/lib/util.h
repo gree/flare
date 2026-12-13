@@ -129,6 +129,17 @@ public:
 	inline uint64_t decr(){
 		return this->sub(1);
 	}
+
+	// Set the value to `desired` only if it still equals `expected`;
+	// true when it did. The building block for a bounded reservation
+	// (read, check, then publish in one step).
+	inline bool compare_and_swap(uint64_t expected, uint64_t desired){
+#if defined(HAVE_LIBBOOST_ATOMIC)
+		return val.compare_exchange_strong(expected, desired);
+#else
+		return __sync_bool_compare_and_swap(&val, expected, desired);
+#endif
+	}
 };
 
 

@@ -468,7 +468,6 @@ int thread::dequeue(shared_thread_queue& q, int timeout) {
  *	enqueue to current thread queue
  */
 int thread::enqueue(shared_thread_queue& q, const uint32_t max_total_thread_queue, const unsigned int expected_id) {
-	uint32_t size = 0;
 	if (thread::enqueue_before_lock_hook != NULL) {
 		thread::enqueue_before_lock_hook(this);
 	}
@@ -493,21 +492,25 @@ int thread::enqueue(shared_thread_queue& q, const uint32_t max_total_thread_queu
 		// same kind may take it (-1 below: the total queue limit refused it)
 		return -2;
 	}
+	// Admission is one atomic step on the shared count: a slot is reserved
+	// only while fewer than the cap are taken, so producers enqueueing to
+	// different threads at once cannot all see the same room. Nothing is
+	// counted for an item that is not pushed (refused here, or -2 above); the
+	// slot is released on dequeue and on thread clean-up.
 	if (max_total_thread_queue > 0) {
-		size = static_cast<uint32_t>(stats_object->get_total_thread_queue());
-	}
-	if (max_total_thread_queue == 0 || size < max_total_thread_queue) {
-		this->_thread_queue.push(q);
+		if (!stats_object->reserve_total_thread_queue(max_total_thread_queue)) {
+			pthread_mutex_unlock(&this->_mutex_queue);
+			static AtomicCounter rejected(0);
+			if (rejected.incr() % 1000 == 1) {
+				log_err("too many thread queues [%u] (max-total-thread-queue reached; logged every 1000th rejection)", max_total_thread_queue);
+			}
+			return -1;
+		}
+	} else {
 		stats_object->increment_total_thread_queue();
 	}
+	this->_thread_queue.push(q);
 	pthread_mutex_unlock(&this->_mutex_queue);
-	if (max_total_thread_queue > 0 && size >= max_total_thread_queue) {
-		static AtomicCounter rejected(0);
-		if (rejected.incr() % 1000 == 1) {
-			log_err("too many thread queues [%u] (max-total-thread-queue reached; logged every 1000th rejection)", size);
-		}
-		return -1;
-	}
 	pthread_cond_signal(&this->_cond_queue);
 	log_debug("pushed queue and signal sent (ident=%s)", q->get_ident().c_str());
 

@@ -1522,8 +1522,14 @@ takes about 2000 writes/s. Leave `noreplyWindowLimit` unset: it gave no gain
 rate before relying on reads from followers.
 
 **Forward queue.** `maxTotalThreadQueue` defaults to 200000 in flared and in
-the chart (about 1.8 KB per queued forward at a ~650 B value, so about
-360 MB; larger values cost more). Do not set it to 0: a master whose
+the chart. It is a count of queued forwards, not bytes, shared by all
+destinations of the pod; admission is exact (concurrent writers cannot pass
+it). Each queued forward holds its value, so the memory is the count times
+(value size + about 1.1 KB): about 1.8 KB per item at a ~650 B value (200000
+is about 360 MB), about 2 GB at a 10 KB value, and hundreds of GB at a 1 MB
+value. Size it for the largest values the workload writes:
+`maxTotalThreadQueue` = memory you can give the queue / (value size + 1.1 KB),
+and watch `flared_thread_queue_total`. Do not set it to 0: a master whose
 follower falls behind then buffers every pending forward until it is
 OOM-killed (5.2 GB at 2.4M forwards). At the bound, forwards are dropped and counted in `proxy_write_dropped`, and
 the follower repairs them from the WAL. That repair needs WAL retention, so

@@ -72,7 +72,7 @@ stdenv.mkDerivation {
     # per-key-only migration: the destination refuses a snapshot push with the switch off
     grep -E 'test_switch_off_refuses_an_incoming_push_before_anything_else|test_switch_on_does_not_refuse_by_the_switch' test/run-tests.sh.log || echo "snapshot push switch tests NOT found in the cutter log"
     # the forward queue is bounded by default; over the bound a forward is a counted drop
-    grep -E 'test_max_total_thread_queue_is_bounded_by_default|test_forward_over_the_queue_bound_is_a_counted_drop_and_the_queue_stays_bounded' test/run-tests.sh.log || echo "queue bound tests NOT found in the cutter log"
+    grep -E 'test_max_total_thread_queue_is_bounded_by_default|test_forward_over_the_queue_bound_is_a_counted_drop_and_the_queue_stays_bounded|test_concurrent_enqueues_to_several_threads_never_pass_the_cap|test_concurrent_enqueues_with_a_draining_consumer_keep_the_count_exact' test/run-tests.sh.log || echo "queue bound tests NOT found in the cutter log"
     grep -E 'test_proxy_enqueue_is_not_handed_to_a_reused_thread|test_noreply_client_write_skipped_to_a_proxy_goes_to_the_master_in_force|test_typed_enqueue_is_not_handed_to_a_reused_thread|test_broadcast_is_not_handed_to_a_reused_thread|test_broadcast_to_a_prior_node_is_not_handed_to_a_reused_thread' test/run-tests.sh.log || echo "in-cluster reuse tests NOT found in the cutter log"
     # T24: the identity/size probe retries with a fresh lookup (round 8)
     grep -E 'test_probe_reaches_a_source_that_answers_only_on_a_later_attempt|test_probe_of_an_unreachable_source_is_unanswered_and_bounded' test/run-tests.sh.log || echo "probe retry tests NOT found in the cutter log"

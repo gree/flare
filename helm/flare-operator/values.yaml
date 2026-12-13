@@ -263,8 +263,14 @@ cluster:
   # means unbounded. At the bound a forward is dropped and counted
   # (proxy_write_dropped). With continuous replication the follower then
   # fills it from the WAL; without it, the repair path rebuilds the replica.
-  # 200000 is about 360 MB at a ~650 B value (the memory grows with the value
-  # size), and about 27 s of a 7500 writes/s stream for one slow replica.
+  # 200000 is a COUNT of queued forwards, not bytes. Each queued forward holds
+  # its value: about 1.8 KB per item at a ~650 B value, so about 360 MB; at a
+  # 10 KB value about 2 GB; at a 1 MB value one cap's worth is hundreds of GB,
+  # far past any pod. Size it as (memory you can give the queue) / (average
+  # item size: value + about 1.1 KB), for the largest values the workload
+  # writes, and set it lower for large values. The cap is shared by every
+  # destination of the pod (admission is exact: it never admits past it). It
+  # is also about 27 s of a 7500 writes/s stream for one slow replica.
   # Production policy (2026-10-06): set readUnavailableError: true, so a get
   # that cannot be served (forward to the master failed, no partition,
   # enqueue or storage error) answers SERVER_ERROR instead of END ("key

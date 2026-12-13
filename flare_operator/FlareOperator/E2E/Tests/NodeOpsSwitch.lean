@@ -625,6 +625,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
       | .error (why, part) => removeCuts part; opOk := false; opDetail := s!"could not cut master <-> replica: {why}"
       | .ok installed =>
         c.event s!"cut {p.master.ip} <-> {p.replica.ip}; deleting the master {p.master.name}"
+        let tCut ← IO.monoMsNow
         match ← kubectlLong 180 ["delete", "pod", p.master.name, "-n", ns, "--wait=false"] with
         | .error e => removeCuts installed; opOk := false; opDetail := s!"delete failed: {e.take 200}"
         | .ok _ =>
@@ -640,7 +641,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
           -- committed. Either is accepted; which one happened is read from the operator's log and decides the error bound.
           let eitherAbort := op == .deleteMasterAbortRetry
           let refusedV1 := fun (l : String) => containsSubstr l "is TERMINATING: no rollback map V1'"
-          let aborted ← waitForCondition "the first handover aborted from draining on Th, and its rollback map was committed or refused to the terminating old master" 90 do
+          let aborted ← waitForCondition "the first handover aborted from draining on Th, and its rollback map was committed or refused to the terminating old master" 90 (pollMs := 1000) do
             let l ← opLogs ()
             return containsSubstr l "demoting map committed as v" && containsSubstr l "draining -> aborted"
               && containsSubstr l "not drained within"
@@ -656,15 +657,31 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                 let a ← ver p.master.ip
                 let b ← ver p.replica.ip
                 return a.any (· >= v) && b.any (· >= v)
+          -- the cut is the length of the master-absent window the writers see: with the old master's pod terminating no V1' goes
+          -- back to it and the partition gets a master again only once the cut is gone and a new handover has drained (49157361011:
+          -- the cut stayed 33 s and the window was 37 s). It is held only until the abort on Th is seen (polled every second).
+          let tAborted ← IO.monoMsNow
           removeCuts installed
-          c.event s!"first handover aborted on Th={aborted}; rollback map {vBack} applied by both={applied}; cut removed"
+          let tHealed ← IO.monoMsNow
+          -- how many drains ran into Th while the cut was held (more than one: the harness saw the first abort late, and the
+          -- operator handed over again under the same cut)
+          let abortsUnderCut := ((← opLogs ()).splitOn "not drained within").length - 1
+          c.event s!"{abortsUnderCut} drain(s) ran into Th while the cut was held; first handover aborted on Th={aborted} {(tAborted - tCut) / 1000} s after the cut; rollback map {vBack} applied by both={applied}; cut removed ({(tHealed - tCut) / 1000} s after it was installed; the master-absent window cannot be shorter than that cut plus a new handover)"
           if !aborted || !applied then
             opOk := false; opDetail := s!"the forced abort was not produced as intended (aborted from draining on Th={aborted}, rollback v{vBack} applied by both={applied})"
           else
+            -- the new handover's lines (a window's `fresh window under generation`, the legacy sequence's `new ordered handover,
+            -- attempt 2 of` after the refusal, `(attempt 2 of` after a rolled-back abort) and its `HANDOVER p0 done` AFTER the last
+            -- abort. 49157361011 S8: the operator printed `(new ordered handover, attempt 2 of 3)`, the harness looked for `(attempt 2 of`
+            -- and waited 180 s for a handover that had completed; and the `&&` sat inside the last `else`, so a completed handover
+            -- was required only there.
             let retried ← waitForCondition (if noV1 then "the handover is made again (a fresh window or attempt 2) and completes" else "the handover is retried (attempt 2) and completes") (if noV1 then 180 else 120) do
               let l ← opLogs ()
-              return (if noV1 then containsSubstr l "fresh window under generation" || containsSubstr l "(attempt 2 of"
-                else containsSubstr l "(attempt 2 of") && containsSubstr l "HANDOVER p0 done"
+              let afterAbort := ((l.splitOn "not drained within").getLast?).getD ""
+              let again :=
+                if noV1 then containsSubstr l "fresh window under generation" || containsSubstr l "(new ordered handover, attempt 2 of" || containsSubstr l "(attempt 2 of"
+                else containsSubstr l "(attempt 2 of"
+              return again && containsSubstr afterAbort "HANDOVER p0 done"
             let l ← opLogs ()
             for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain") do c.art "operator-handover.txt" x
             if noV1 && containsSubstr l "aborted map committed as v" then

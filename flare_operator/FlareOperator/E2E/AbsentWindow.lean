@@ -17,6 +17,13 @@
   Every open is paired with the next close of the same partition; a phase
   line (`-> aborted`, `-> rollingBack`) never closes or drops a window: the
   rollback map is published, and confirmed by every pod, only after it.
+  An abort whose rollback map V1' the operator refused (the old master's pod is
+  terminating, d32a0896: "HANDOVER p<p>: the old master ... is TERMINATING: no
+  rollback map V1'") leaves the partition without a master: the next open of
+  that partition, in the same handover (its `since start` does not go back), is
+  the same absence continuing, not a window that never closed. The window then
+  runs from the first V1 to the V2 that ends it (49157361011 S8: 4313 ms for the
+  second open, 17136 ms for the absence the writers saw).
 -/
 import FlareOperator.E2E.Helpers
 
@@ -71,11 +78,14 @@ def closeKindOf (l : String) : Option CloseKind :=
 /-- The windows of an operator log. -/
 def scan (log : String) : Scan := Id.run do
   let mut starts : List (String × Nat) := []
+  let mut refused : List String := []
   let mut r : Scan := {}
   for l in log.splitOn "\n" do
     match partOf l, sinceOf l with
     | some p, none =>
-      if containsSubstr l "master-absent window closes: rollback published and confirmed (resumed" then
+      if containsSubstr l "is TERMINATING: no rollback map V1'" then
+        refused := (p.takeWhile Char.isDigit) :: refused
+      else if containsSubstr l "master-absent window closes: rollback published and confirmed (resumed" then
         match starts.lookup p with
         | some _ =>
           r := { r with windows := r.windows ++ [{ partition := p, ms := 0, kind := .rollbackResumed }] }
@@ -83,12 +93,19 @@ def scan (log : String) : Scan := Id.run do
         | none => r := { r with strayCloses := r.strayCloses + 1 }
     | some p, some t =>
       if containsSubstr l "master-absent window opens: V1 publish begins" then
-        -- an open while one is still open: the earlier one never closed
+        -- an open while one is still open: the earlier one never closed, unless the operator refused V1' in between (the
+        -- partition had no master all the time: one window, from the first V1)
         match starts.lookup p with
-        | some t0 => r := { r with unclosed := r.unclosed ++ [(p, t0)] }
-        | none => pure ()
-        starts := (p, t) :: starts.filter (·.1 != p)
-        r := { r with opened := r.opened + 1 }
+        | some t0 =>
+          if refused.contains p && t >= t0 then
+            starts := (p, t0) :: starts.filter (·.1 != p)
+          else
+            r := { r with unclosed := r.unclosed ++ [(p, t0)], opened := r.opened + 1 }
+            starts := (p, t) :: starts.filter (·.1 != p)
+        | none =>
+          starts := (p, t) :: starts.filter (·.1 != p)
+          r := { r with opened := r.opened + 1 }
+        refused := refused.filter (· != p)
       else
         match closeKindOf l with
         | some k =>
@@ -96,6 +113,7 @@ def scan (log : String) : Scan := Id.run do
           | some t0 =>
             r := { r with windows := r.windows ++ [{ partition := p, ms := t - t0, kind := k }] }
             starts := starts.filter (·.1 != p)
+            refused := refused.filter (· != p)
           | none =>
             -- the `promoting -> done` line after an explicit V2 close is no stray
             if k != .done then r := { r with strayCloses := r.strayCloses + 1 }

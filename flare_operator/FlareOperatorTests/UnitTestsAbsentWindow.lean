@@ -20,6 +20,8 @@ private def phase (p : Nat) (t : Nat) (a b : String) : String :=
   s!"[flare-operator] HANDOVER p{p} m-0 -> m-1: {a} -> {b} after 10 ms (since start {t} ms)"
 private def rbResumed (p : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (resumed: the window was opened by an earlier pass of another process or leader term; its duration is not measured here)"
+private def refusedV1 (p : Nat) : String :=
+  s!"[flare-operator] HANDOVER p{p}: the old master m-0 is TERMINATING: no rollback map V1' (it would lose the acknowledged writes the pod's exit takes); handing over again to m-1 (new ordered handover, attempt 2 of 3)"
 private def lines (ls : List String) : String := "\n".intercalate ls
 
 private def bound : Nat := 10000
@@ -62,6 +64,14 @@ def results : List (String × Bool) := Id.run do
   let u3 := scan (lines [opens 0 100, opens 0 900, v2 0 1200])
   r := r ++ [("absent window: an open over an open window leaves the first UNCLOSED",
               u3.unclosed == [("0", 100)] && u3.windows.length == 1 && u3.opened == 2 && (verdict u3).isSome)]
+  -- V1' refused to a terminating old master, the handover made again: one absence from the first V1 to the V2 (49157361011 S8)
+  let rf := scan (lines [opens 0 391, phase 0 10400 "draining" "aborted", refusedV1 0, opens 0 13214, v2 0 17527, phase 0 18516 "promoting" "done"])
+  r := r ++ [("absent window: a re-open after the refusal of V1' is the same absence, measured from the first V1",
+              rf.windows == [{ partition := "0", ms := 17136, kind := .v2 }] && rf.unclosed.isEmpty && rf.opened == 1 && (verdict rf).any (·.startsWith "a window exceeds"))]
+  -- a re-open without the refusal, or one whose clock went back (another handover), is still the first's UNCLOSED
+  let rf2 := scan (lines [opens 0 391, refusedV1 0, opens 0 100, v2 0 400])
+  r := r ++ [("absent window: a re-open whose since-start went back after a refusal leaves the first UNCLOSED",
+              rf2.unclosed == [("0", 391)] && rf2.opened == 2)]
   -- close without open
   let c := scan (lines [v2 0 400])
   r := r ++ [("absent window: a close without an open is counted and fails the pairing",

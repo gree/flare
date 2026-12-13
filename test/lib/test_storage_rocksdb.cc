@@ -10200,6 +10200,263 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	}
 	// }}}
 
+	// {{{ U1b (design-rebuild-snapshot-pin): the same premise while a compaction storm runs
+	// A thread overwrites keys, another loops full-range compactions, file
+	// deletions stay enabled. Each iteration takes a checkpoint during the storm,
+	// keeps the storm running, then re-reads every checkpoint file and the
+	// checkpoint as a DB. The expected content is the live DB's state at the
+	// checkpoint's sequence, replayed from the single writer's own history.
+	namespace {
+		uint32_t u1b_crc(const string& path, off_t* size_out) {
+			static uint32_t table[256];
+			static bool init = false;
+			if (!init) {
+				for (uint32_t i = 0; i < 256; i++) {
+					uint32_t c = i;
+					for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+					table[i] = c;
+				}
+				init = true;
+			}
+			uint32_t crc = 0xFFFFFFFFu;
+			off_t total = 0;
+			int fd = open(path.c_str(), O_RDONLY);
+			if (fd < 0) { *size_out = -1; return 0; }
+			char buf[16384];
+			ssize_t r;
+			while ((r = read(fd, buf, sizeof(buf))) > 0) {
+				for (ssize_t i = 0; i < r; i++) crc = table[(crc ^ (unsigned char)buf[i]) & 0xFF] ^ (crc >> 8);
+				total += r;
+			}
+			close(fd);
+			*size_out = (r < 0) ? -1 : total;
+			return crc ^ 0xFFFFFFFFu;
+		}
+
+		struct u1b_rec { rocksdb::SequenceNumber seq; int key; unsigned long n; };
+		struct u1b_sst { string name; ino_t ino; off_t size; uint32_t crc; };
+
+		string u1b_key(int k) { char b[32]; snprintf(b, sizeof(b), "u1b-%05d", k); return b; }
+		string u1b_val(unsigned long n) { char b[32]; snprintf(b, sizeof(b), "%lu", n); return string(200, 'a' + (int)(n % 26)) + b; }
+
+		struct u1b_storm {
+			rocksdb::DB* db;
+			int nkeys;
+			std::atomic<bool> stop;
+			std::atomic<unsigned long> compactions;
+			std::atomic<unsigned long> writes_failed;
+			std::atomic<unsigned long> compact_failed;
+			pthread_mutex_t mu;
+			vector<u1b_rec> hist;
+			unsigned long counter;
+			u1b_storm() : db(NULL), nkeys(0), stop(false), compactions(0), writes_failed(0), compact_failed(0), counter(0) {
+				pthread_mutex_init(&mu, NULL);
+			}
+			~u1b_storm() { pthread_mutex_destroy(&mu); }
+			// only ever called from one thread at a time (setup, then the writer thread)
+			bool put_one() {
+				int k = (int)(counter * 7919 % nkeys);
+				unsigned long n = ++counter;
+				if (!db->Put(rocksdb::WriteOptions(), u1b_key(k), u1b_val(n)).ok()) return false;
+				u1b_rec r = { db->GetLatestSequenceNumber(), k, n };
+				pthread_mutex_lock(&mu);
+				hist.push_back(r);
+				pthread_mutex_unlock(&mu);
+				return true;
+			}
+			rocksdb::SequenceNumber last_seq() {
+				pthread_mutex_lock(&mu);
+				rocksdb::SequenceNumber s = hist.empty() ? 0 : hist.back().seq;
+				pthread_mutex_unlock(&mu);
+				return s;
+			}
+		};
+
+		void* u1b_writer(void* p) {
+			u1b_storm* s = (u1b_storm*)p;
+			while (!s->stop.load()) {
+				if (!s->put_one()) s->writes_failed++;
+				usleep(50);
+			}
+			return NULL;
+		}
+
+		void* u1b_compactor(void* p) {
+			u1b_storm* s = (u1b_storm*)p;
+			rocksdb::CompactRangeOptions co;
+			co.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+			while (!s->stop.load()) {
+				s->db->Flush(rocksdb::FlushOptions());
+				if (s->db->CompactRange(co, NULL, NULL).ok()) s->compactions++; else s->compact_failed++;
+			}
+			return NULL;
+		}
+
+		vector<u1b_sst> u1b_record(const string& dir) {
+			vector<u1_file> files = u1_ssts(dir);
+			vector<u1b_sst> out;
+			for (size_t i = 0; i < files.size(); i++) {
+				u1b_sst f;
+				f.name = files[i].name; f.ino = files[i].ino; f.size = files[i].size;
+				off_t sz;
+				f.crc = u1b_crc(dir + "/" + f.name, &sz);
+				out.push_back(f);
+			}
+			return out;
+		}
+
+		// stat + CRC pass; returns the number of files that differ from the record
+		int u1b_mismatches(const string& dir, const vector<u1b_sst>& rec) {
+			int bad = 0;
+			for (size_t i = 0; i < rec.size(); i++) {
+				struct stat st;
+				if (stat((dir + "/" + rec[i].name).c_str(), &st) != 0) { bad++; continue; }
+				if (st.st_ino != rec[i].ino || st.st_size != rec[i].size) { bad++; continue; }
+				off_t sz;
+				uint32_t c = u1b_crc(dir + "/" + rec[i].name, &sz);
+				if (sz != rec[i].size || c != rec[i].crc) bad++;
+			}
+			return bad;
+		}
+	}
+
+	void test_u1b_checkpoint_during_compaction_storm() {
+		const string live = "tmp_u1b_live", cp = "tmp_u1b_cp";
+		const int iterations = 200;
+		const int nkeys = 1000;
+		cut_remove_path(live.c_str(), NULL);
+		cut_remove_path(cp.c_str(), NULL);
+		printf("U1b rocksdb version %d.%d.%d\n", ROCKSDB_MAJOR, ROCKSDB_MINOR, ROCKSDB_PATCH);
+
+		rocksdb::Options o;
+		o.create_if_missing = true;
+		o.paranoid_checks = true;
+		o.write_buffer_size = 64 * 1024;
+		o.target_file_size_base = 32 * 1024;
+		o.max_bytes_for_level_base = 128 * 1024;
+		o.level0_file_num_compaction_trigger = 1000; // compaction only from the compactor thread
+		o.disable_auto_compactions = true;
+		rocksdb::DB* db = NULL;
+		cut_assert_true(rocksdb::DB::Open(o, live, &db).ok());
+
+		u1b_storm storm;
+		storm.db = db;
+		storm.nkeys = nkeys;
+		for (int i = 0; i < nkeys * 3; i++) cut_assert_true(storm.put_one());
+		cut_assert_true(db->Flush(rocksdb::FlushOptions()).ok());
+
+		pthread_t wt, ct;
+		cut_assert_equal_int(0, pthread_create(&wt, NULL, u1b_writer, &storm));
+		cut_assert_equal_int(0, pthread_create(&ct, NULL, u1b_compactor, &storm));
+
+		size_t total_ssts = 0, total_originals_gone = 0, total_cf_ok = 0, total_cf_tried = 0;
+		int fail_missing_or_changed = 0, fail_content = 0, fail_status = 0;
+		time_t t0 = time(NULL);
+		for (int it = 0; it < iterations; it++) {
+			rocksdb::Checkpoint* ck = NULL;
+			cut_assert_true(rocksdb::Checkpoint::Create(db, &ck).ok());
+			rocksdb::Status cs = ck->CreateCheckpoint(cp);
+			delete ck;
+			cut_assert_true(cs.ok());
+
+			vector<u1b_sst> rec = u1b_record(cp);
+			cut_assert_operator(rec.size(), >=, (size_t)1);
+			total_ssts += rec.size();
+
+			// keep the storm running: wait for two more full compactions
+			unsigned long c0 = storm.compactions.load();
+			for (int t = 0; t < 400 && storm.compactions.load() < c0 + 2; t++) usleep(5 * 1000);
+
+			// serve read pattern: stat + CRC pass, forced compaction of every level, send pass (full read)
+			fail_missing_or_changed += u1b_mismatches(cp, rec);
+			rocksdb::ColumnFamilyMetaData md;
+			db->GetColumnFamilyMetaData(&md);
+			for (size_t lv = 0; lv < md.levels.size(); lv++) {
+				vector<string> names;
+				for (size_t f = 0; f < md.levels[lv].files.size(); f++) names.push_back(md.levels[lv].files[f].name);
+				if (names.empty()) continue;
+				total_cf_tried++;
+				int out = (int)lv + 1 < (int)md.levels.size() ? (int)lv + 1 : (int)lv;
+				// may lose a race with the compactor thread (files already being compacted)
+				if (db->CompactFiles(rocksdb::CompactionOptions(), names, out).ok()) total_cf_ok++;
+			}
+			for (int t = 0; t < 40; t++) { // let the obsolete originals be unlinked
+				size_t gone = 0;
+				for (size_t i = 0; i < rec.size(); i++) {
+					struct stat st;
+					if (stat((live + "/" + rec[i].name).c_str(), &st) != 0) gone++;
+				}
+				if (gone == rec.size()) break;
+				usleep(5 * 1000);
+			}
+			fail_missing_or_changed += u1b_mismatches(cp, rec);
+			for (size_t i = 0; i < rec.size(); i++) {
+				struct stat st;
+				if (stat((live + "/" + rec[i].name).c_str(), &st) != 0) total_originals_gone++;
+			}
+
+			// the checkpoint as a DB equals the live state at its sequence
+			rocksdb::Options ro;
+			ro.paranoid_checks = true;
+			rocksdb::DB* cdb = NULL;
+			rocksdb::Status os = rocksdb::DB::OpenForReadOnly(ro, cp, &cdb);
+			if (!os.ok()) { fail_status++; printf("U1b iter %d open: %s\n", it, os.ToString().c_str()); cut_assert_true(os.ok()); }
+			if (!cdb->VerifyChecksum().ok()) fail_status++;
+			rocksdb::SequenceNumber cp_seq = cdb->GetLatestSequenceNumber();
+			for (int t = 0; t < 2000 && storm.last_seq() < cp_seq; t++) usleep(1000);
+			cut_assert_operator(storm.last_seq(), >=, cp_seq);
+			vector<u1b_rec> h;
+			pthread_mutex_lock(&storm.mu);
+			h = storm.hist;
+			pthread_mutex_unlock(&storm.mu);
+			map<string, string> expect;
+			for (size_t i = 0; i < h.size() && h[i].seq <= cp_seq; i++) expect[u1b_key(h[i].key)] = u1b_val(h[i].n);
+			rocksdb::ReadOptions rd;
+			rd.verify_checksums = true;
+			size_t n = 0;
+			bool same = true;
+			rocksdb::Iterator* iter = cdb->NewIterator(rd);
+			for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+				map<string, string>::const_iterator f = expect.find(iter->key().ToString());
+				if (f == expect.end() || f->second != iter->value().ToString()) same = false;
+				n++;
+			}
+			if (!iter->status().ok()) fail_status++;
+			delete iter;
+			if (n != expect.size()) same = false;
+			for (map<string, string>::const_iterator i = expect.begin(); i != expect.end() && same; ++i) {
+				string v;
+				if (!cdb->Get(rd, i->first, &v).ok() || v != i->second) same = false;
+			}
+			if (!same) { fail_content++; printf("U1b iter %d content differs at cp_seq %llu (%zu keys read, %zu expected)\n", it, (unsigned long long)cp_seq, n, expect.size()); }
+			delete cdb;
+
+			// still intact after the whole iteration, then removed
+			fail_missing_or_changed += u1b_mismatches(cp, rec);
+			cut_remove_path(cp.c_str(), NULL);
+			if (fail_missing_or_changed || fail_content || fail_status) break;
+		}
+		storm.stop.store(true);
+		pthread_join(wt, NULL);
+		pthread_join(ct, NULL);
+		long secs = (long)(time(NULL) - t0);
+		printf("U1b iterations=%d checkpoint_ssts=%zu originals_gone_from_live=%zu compactions=%lu compact_failed=%lu writes=%zu writes_failed=%lu compact_files_ok=%zu/%zu wall=%lds\n",
+		       iterations, total_ssts, total_originals_gone, storm.compactions.load(), storm.compact_failed.load(), storm.hist.size(), storm.writes_failed.load(), total_cf_ok, total_cf_tried, secs);
+		cut_assert_equal_int(0, fail_missing_or_changed);
+		cut_assert_equal_int(0, fail_content);
+		cut_assert_equal_int(0, fail_status);
+		cut_assert_equal_int(0, (int)storm.writes_failed.load());
+		// the storm really deleted live files that the checkpoints still held
+		cut_assert_operator(total_originals_gone, >, (size_t)0);
+		cut_assert_operator(storm.compactions.load(), >=, (unsigned long)iterations);
+		cut_notify("U1b checkpoint during compaction storm: rocksdb %d.%d.%d, %d iterations, %zu checkpoint ssts, %zu originals gone from live, all files same inode/size/CRC, checkpoint equals live state at its sequence, %lds",
+		           ROCKSDB_MAJOR, ROCKSDB_MINOR, ROCKSDB_PATCH, iterations, total_ssts, total_originals_gone, secs);
+		delete db;
+		cut_remove_path(live.c_str(), NULL);
+		cut_remove_path(cp.c_str(), NULL);
+	}
+	// }}}
+
 	void teardown()
 	{
 		delete rocksdb_tester;

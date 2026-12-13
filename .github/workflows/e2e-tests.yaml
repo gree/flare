@@ -588,6 +588,8 @@ jobs:
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then multi=1; fi
           # the 100 ms window suites (handover-window-*): three copies, one pod per labelled worker
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',handover-window-'; then multi=1; fi
+          # the old-master continuation suites (group node-ops-left-copy-*): three copies, one pod per labelled worker
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',old-master-continuation-'; then multi=1; fi
           # the continuation cordon move needs a fourth data worker
           kindcfg=.github/kind/multinode.yaml
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then

@@ -24,6 +24,8 @@
                                                      open settles, or the grant sent again; never a second master, nothing lost
     old-master-continuation-operator-down-hold-sticky  the operator's grant never comes (test seam): the old master is on HOLD after the wait
                                                      and stays there when the operator is back; nothing rebuilds or discards it by itself
+    old-master-continuation-hold-approved-exit       the same HOLD, then a human approval (FlareCopyDiscardApproval left-rebuild): flared accepts it
+                                                     once, the freeze ends, the copy is rebuilt the way it is today and never continued
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -187,23 +189,47 @@ def unmarkedRollbackTest (c : Ctx) : IO TestResult := do
   if let some why := noLeftStats (← allStats c) then return .fail why
   pure .pass
 
-/-- old-master-continuation-abort-after-fence-no-release: the abort after the fence point sends no V1' and ends `abortedAfterFence`. -/
+/-- old-master-continuation-abort-after-fence-no-release: the abort after the fence point sends no V1' and ends `abortedAfterFence`; the old master
+    stays fenced (never the master again) and the handover is made again, so the switch only delays. -/
 def abortAfterFenceTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
-  -- the verdict of the switch (one master at a time, 0 acknowledged writes missing) holds whatever the window did
-  match ← switchTest c .deleteMasterAbortRetry with
+  -- the verdict of the switch (one master at a time, 0 acknowledged writes missing) holds whatever the window did; the scenario waits for
+  -- the abort past the fence point, then removes the cut and waits for the handover to be made again
+  match ← switchTest c .deleteMasterAbortAfterFence with
   | .pass => pure ()
   | other => return other
   let log ← operatorLogSince c t0
-  if !containsSubstr log "old master continuation: aborted after the fence point, no V1'" then
-    return .fail "the window did not abort after its fence point (the cut did not hit the window): the scenario did not happen"
+  if !containsSubstr log "aborted after its fence point: no rollback map V1'" then
+    return .fail "the window did not abort after its fence point: the scenario did not happen"
+  -- R-NR3: no rollback map V1' was committed for this window
+  if containsSubstr log "aborted map committed as v" then
+    return .fail "a rollback map V1' was committed for a window aborted after its fence point"
   let led ← ledgerJson c
   IO.eprintln s!"# [{c.test}] ledger: {led.take 600}"
   pure .pass
 
+/-- What the injected crash of the OLD MASTER's process is allowed to do to the writers, stated and bounded (never the general rule).
+    After the install the old master's pod is a Ready replica of the new history, in the clients' all-pods Service; the test seam
+    kills its flared process there. Until the container is back the pod's listener is gone while it is still Ready (the readiness
+    probe ejects it after period 5 s x failureThreshold 3), so a connection the Service sends to it is refused: CONNERR, no reply,
+    on the all-pods ("peer") path only. This is the same effect RestartWindow.lean explains for a flared restart ("the restart
+    itself, not a fault of the switch"; 49120713968: 18 and 19 refusals in 326 / 361 ms, 0 on the client path, in the two suites
+    whose crash point is after the install's batch). Allowed: kind CONNERR only, the client path at 0, no more than the writers
+    can produce in 20 s (2 writers, one refusal per 20 ms each: RestartWindow.refusalSpacingUs), all within 20 s (the ejection
+    plus the restart). The suite also requires that the crash FIRED (a restart of the old master's flared container), so this
+    allowance is never used when there was no crash. A planned switch without a crash keeps the rule: 0 errors. -/
+def killErrorBound : ErrorBound :=
+  { kinds := ["CONNERR"], maxCount := 2 * ((20000000 + 20000 - 1) / 20000 + 1), maxWindowUs := 20000000, peerOnly := true }
+
+/-- the restart count of the flared container of a pod -/
+private def flaredRestarts (c : Ctx) (pod : String) : IO Nat := do
+  match ← kubectl ["get", "pod", pod, "-n", c.cfg.«namespace», "-o", "jsonpath={.status.containerStatuses[?(@.name==\"flared\")].restartCount}"] with
+  | .ok o => pure (o.trim.toNat?.getD 0)
+  | .error _ => pure 0
+
 /-- old-master-continuation-kill-<point>: the old master's process dies once at a named point of the install. -/
 def killTest (point : String) (c : Ctx) : IO TestResult := do
-  match ← switchTest c .deleteMaster with
+  match ← switchTest c .deleteMaster (errorBound := some killErrorBound) with
   | .pass => pure ()
   | other => return other
   -- the process died at the point (once), was restarted by the kubelet and the install was settled or granted again: it ends installed
@@ -214,10 +240,73 @@ def killTest (point : String) (c : Ctx) : IO TestResult := do
   let some st := all.lookup pod | return .fail s!"{pod} does not answer stats"
   let guard := ((statVal st "left_guard").getD "").splitOn ":" |>.headD ""
   if guard != "ok" then return .fail s!"{pod}: left_guard {guard} after the install that died at {point}"
+  -- the crash fired (the refusals the bound allows are only explained by it)
+  if (← flaredRestarts c pod) == 0 then
+    return .fail (notSetUp s!"{pod} reports the install but its flared never restarted: the crash seam at {point} did not fire")
+  pure .pass
+
+/-- The human-approved exit of the HOLD (design section 8.2, `FlareCopyDiscardApproval` `left-rebuild`): the operator relays `history left_exit`, flared
+    checks the pod, the copy, the window and the frozen state itself and accepts the id once. The freeze ends and the copy takes TODAY's path (a staged
+    rebuild), never a continuation. -/
+def approvedExit (c : Ctx) (pod : String) (st : String) : IO TestResult := do
+  let ns := c.cfg.«namespace»
+  let clusterUid := match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", ns, "-o", "jsonpath={.metadata.uid}"] with
+    | .ok u => u.trim
+    | .error _ => ""
+  let podUid := match ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.metadata.uid}"] with
+    | .ok u => u.trim
+    | .error _ => ""
+  let copy := (statVal st "rocksdb_copy_id").getD ""
+  -- stats `left_guard_marker`: "<state> <hid>" ("-" when none)
+  let marker := ((statVal st "left_guard_marker").getD "-").splitOn " "
+  let hid := match marker with
+    | _ :: h :: _ => h
+    | _ => ""
+  let guardWord := ((statVal st "left_guard").getD "").splitOn ":" |>.headD ""
+  if clusterUid.isEmpty || podUid.isEmpty || copy.isEmpty || guardWord.isEmpty then
+    return .fail (notSetUp s!"the approval's bindings could not be read (cluster {clusterUid}, pod {podUid}, copy {copy}, guard {guardWord})")
+  let expires := (← IO.Process.output { cmd := "date", args := #["-u", "-d", "+1 hour", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+  let apply := fun (nm req : String) => do
+    let hidLine := if hid.isEmpty || hid == "-" then "" else s!"\n  leftHid: {hid}"
+    discard <| kubectlApplyStdin s!"apiVersion: flare.gree.net/v1alpha1\nkind: FlareCopyDiscardApproval\nmetadata:\n  name: {nm}\n  namespace: {ns}\nspec:\n  clusterUID: {clusterUid}\n  podUID: {podUid}\n  copyId: \"{copy}\"\n  requestId: {req}\n  operation: left-rebuild\n  leftReason: {guardWord}{hidLine}\n  expiresAt: \"{expires}\""
+  let phaseOf := fun (nm : String) => do
+    match ← kubectl ["get", "flarecopydiscardapproval", nm, "-n", ns, "-o", "jsonpath={.status.phase}|{.status.reason}"] with
+    | .ok o => pure o.trim
+    | .error _ => pure ""
+  let staged0 := nat (statVal st "rocksdb_staged_switched")
+  apply "exit-1" "omc-exit-req-1"
+  let applied ← waitForCondition "the left-rebuild approval is Applied (flared answered released)" 120 do
+    pure ((← phaseOf "exit-1").startsWith "Applied|")
+  if !applied then return .fail s!"the approval for the HOLD was not applied: {← phaseOf "exit-1"}"
+  -- the freeze ended: the guard is ok again, and the copy takes today's path (a staged rebuild), not a continuation
+  let ok ← waitForCondition "the old master's guard is ok again" 120 do
+    pure ((← allStats c).any fun (p, s) => p == pod && (((statVal s "left_guard").getD "").splitOn ":").headD "" == "ok")
+  if !ok then return .fail s!"{pod}: left_guard is not ok after the approved exit"
+  let rebuilt ← waitForCondition "the old master was rebuilt (a staged rebuild switched in) and its pod is Ready" 900 do
+    let all ← allStats c
+    let ready := match ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"] with
+      | .ok o => o.trim == "True"
+      | .error _ => false
+    let switched := match all.lookup pod with
+      | some s => nat (statVal s "rocksdb_staged_switched") > staged0
+      | none => false
+    pure (ready && switched)
+  if !rebuilt then return .fail s!"{pod}: after the approved exit no staged rebuild completed"
+  let some stEnd := (← allStats c).lookup pod | return .fail s!"{pod} does not answer stats"
+  if (statVal stEnd "left_rejoin_installed").any (fun v => v != "-") then return .fail s!"{pod}: the approved exit installed a continuation (it must never continue)"
+  if (statVal stEnd "rocksdb_copy_id") == some copy then return .fail s!"{pod}: the copy is the one the approval named: it was not rebuilt"
+  -- the id is accepted once: another object with the same request id is refused as already used (Unknown: the operator does not know whether the first was recorded)
+  apply "exit-1-again" "omc-exit-req-1"
+  let again ← waitForCondition "a repeat of the request id is not applied again" 120 do
+    let ph ← phaseOf "exit-1-again"
+    pure (ph.startsWith "Unknown|" || ph.startsWith "Refused|")
+  if !again then return .fail s!"a repeat of the request id was not refused: {← phaseOf "exit-1-again"}"
+  for nm in ["exit-1", "exit-1-again"] do
+    discard <| kubectl ["delete", "flarecopydiscardapproval", nm, "-n", ns, "--ignore-not-found"]
   pure .pass
 
 /-- old-master-continuation-operator-down-hold-sticky: the grant never comes → HOLD after the wait; the operator coming back changes nothing. -/
-def operatorDownHoldTest (c : Ctx) : IO TestResult := do
+def operatorDownHoldTest (c : Ctx) (approveExit : Bool := false) : IO TestResult := do
   -- the operator's grant steps are held (test seam), as if the operator or the API were down, before anything is switched
   let hold := fun (on : Bool) => do
     let script := if on then s!"touch {holdFile}" else s!"rm -f {holdFile}"
@@ -225,7 +314,8 @@ def operatorDownHoldTest (c : Ctx) : IO TestResult := do
     | .ok _ => pure true
     | .error _ => pure false
   if !(← hold true) then return .fail "the test seam (the grant hold file) could not be set in the operator"
-  match ← switchTest c .deleteMaster with
+  -- the recreated old master is frozen (HOLD) and so never Ready: that is what this suite checks, not a failure of the switch
+  match ← switchTest c .deleteMaster (oldMasterMayStayUnready := true) with
   | .pass => pure ()
   | other => return other
   -- the old master reaches HOLD (no_grant) after the grant wait
@@ -244,6 +334,7 @@ def operatorDownHoldTest (c : Ctx) : IO TestResult := do
   if statVal st1 "rocksdb_latest_sequence_number" != seq0 then return .fail s!"{pod}: the held copy changed while it was on HOLD"
   if nat (statVal st1 "rocksdb_staged_switched") != nat (statVal st0 "rocksdb_staged_switched") then return .fail s!"{pod}: a rebuild switched in by itself"
   if (statVal st1 "left_rejoin_installed").any (fun v => v != "-") then return .fail s!"{pod}: a continuation was installed after the HOLD"
+  if approveExit then return ← approvedExit c pod st1
   pure .pass
 
 -- ═══════════════════════════════════════════════════════════════════════
@@ -284,7 +375,10 @@ def suites : List TestSuite :=
       "the abort after the fence point: no V1', abortedAfterFence, one master at a time",
     suiteOf "old-master-continuation-operator-down-hold-sticky"
       (cfgLeft "omc-hold" (runEnv [("FLARE_TEST_LEFT_HOLD_FILE", holdFile)]) [("FLARE_TEST_LEFT_LIMITS", testLimits)]) operatorDownHoldTest
-      "the operator's grant never comes: HOLD after the wait, sticky, nothing rebuilds or discards the copy by itself" ]
+      "the operator's grant never comes: HOLD after the wait, sticky, nothing rebuilds or discards the copy by itself",
+    suiteOf "old-master-continuation-hold-approved-exit"
+      (cfgLeft "omc-exit" (runEnv [("FLARE_TEST_LEFT_HOLD_FILE", holdFile)]) [("FLARE_TEST_LEFT_LIMITS", testLimits)]) (fun c => operatorDownHoldTest c (approveExit := true))
+      "a HOLD ends only by a human approval (FlareCopyDiscardApproval left-rebuild): the freeze ends, the copy is rebuilt the way it is today, never continued, the id is used once" ]
   ++ killPoints.map fun p =>
     suiteOf s!"old-master-continuation-kill-{p}"
       (cfgLeft s!"omc-k-{shortOf p}" (runEnv)

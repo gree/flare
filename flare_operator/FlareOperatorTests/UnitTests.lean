@@ -3005,6 +3005,33 @@ private def checkCopyDiscardApproval (ctx : Ctx) : IO Unit := do
     (CopyDiscardApproval.parseReply "STAT copy_discard_result applied\r\nEND\r\n" == some "applied"
       && CopyDiscardApproval.parseReply "STAT copy_discard_result applied\r\n" == none)
 
+  -- the human-approved exit of a frozen old master (design section 8.2): the same approval type, relayed as `history left_exit`
+  let l : Approval := { a with operation := "left-rebuild", leftHid := "p0-a1-1", leftReason := "fenced" }
+  check ctx "left approval: a valid left-rebuild / left-discard is sent to that pod; the reason is required, the hid is optional"
+    (CopyDiscardApproval.decide l "C" now pods == .send "nodes-1"
+      && CopyDiscardApproval.decide { l with operation := "left-discard", leftHid := "" } "C" now pods == .send "nodes-1"
+      && (match CopyDiscardApproval.decide { l with leftReason := "" } "C" now pods with | .refuse _ => true | _ => false)
+      && (match CopyDiscardApproval.decide { l with leftHid := "p0; rm" } "C" now pods with | .refuse _ => true | _ => false)
+      && (match CopyDiscardApproval.decide { a with leftReason := "fenced" } "C" now pods with | .refuse _ => true | _ => false))
+  check ctx "left approval: the line is `history left_exit <id> <rebuild|discard> <pod_uid> <copy_id> <hid|-> <reason> <expires_ms>`"
+    (CopyDiscardApproval.leftExitLine l 1791417600000 == "history left_exit r1 rebuild P1 u:2 p0-a1-1 fenced 1791417600000"
+      && CopyDiscardApproval.leftExitLine { l with operation := "left-discard", leftHid := "" } 5 == "history left_exit r1 discard P1 u:2 - fenced 5")
+  check ctx "left approval: expiresAt is read as epoch milliseconds, UTC; anything else is refused"
+    (CopyDiscardApproval.expiresMs "2026-10-08T00:00:00Z" == some 1791417600000
+      && CopyDiscardApproval.expiresMs "1970-01-01T00:00:00Z" == some 0
+      && CopyDiscardApproval.expiresMs "2000-03-01T12:34:56Z" == some 951914096000
+      && CopyDiscardApproval.expiresMs "2024-02-29T23:59:59Z" == some 1709251199000
+      && CopyDiscardApproval.expiresMs "2026-10-08" == none && CopyDiscardApproval.expiresMs "2026-10-08T00:00:00+09:00" == none
+      && CopyDiscardApproval.expiresMs "2026-13-08T00:00:00Z" == none && CopyDiscardApproval.expiresMs "2026-10-08x00:00:00Z" == none)
+  check ctx "left approval: flared's answer classifies; a used id is Unknown, not retried; no complete answer stays Pending"
+    (CopyDiscardApproval.classifyLeft (some "released") == ("Applied", "released")
+      && (CopyDiscardApproval.classifyLeft (some "refused:expired")).1 == "Refused"
+      && (CopyDiscardApproval.classifyLeft (some "refused:spent")).1 == "Unknown"
+      && (CopyDiscardApproval.classifyLeft (some "refused:pod_changed")).1 == "Refused"
+      && (CopyDiscardApproval.classifyLeft (some "weird")).1 == "Failed" && (CopyDiscardApproval.classifyLeft none).1 == "Pending"
+      && CopyDiscardApproval.parseHistoryReply "STAT history_result released\r\nEND\r\n" == some "released"
+      && CopyDiscardApproval.parseHistoryReply "STAT history_result released\r\n" == none)
+
 -- ─── history-tracking 10: a stale R3 binding through every refill tier ────
 
 /-- The masterless refill driven by the REAL classifier, the way Main feeds

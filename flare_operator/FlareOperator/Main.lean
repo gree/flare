@@ -996,6 +996,7 @@ private def processCopyDiscardApprovals (crName ns : String) : IO Unit := do
         if nm.isEmpty then none else some {
           name := nm, clusterUID := str sp "clusterUID", podUID := str sp "podUID", copyId := str sp "copyId"
           requestId := str sp "requestId", operation := str sp "operation", expiresAt := str sp "expiresAt"
+          leftHid := str sp "leftHid", leftReason := str sp "leftReason"
           phase := str st "phase", attempt := (st.getObjValD "attempt").getNat?.toOption.getD 0 }
       let open_ := approvals.filter fun a => a.phase == "" || a.phase == "Pending"
       if open_.isEmpty then return
@@ -1027,11 +1028,25 @@ private def processCopyDiscardApprovals (crName ns : String) : IO Unit := do
           IO.eprintln s!"[flare-operator] COPY DISCARD APPROVAL {a.name}: Refused — {why}; nothing sent"
           record "Refused" why a.attempt
         | .send pod =>
-          let out ← Bridge.queryPodStats pod ns s!"copy_discard {a.requestId} {a.operation} {a.copyId}"
-          let reply := match out with
-            | .ok o => CopyDiscardApproval.parseReply o
-            | .error _ => none
-          let (phase, reason) := CopyDiscardApproval.classify reply
+          -- a left-* approval (the human-approved exit of a frozen old master) goes out as `history left_exit`, which flared
+          -- checks against its own evidence and accepts once; the others are the copy retention's `copy_discard`
+          let (reply, classified) ← if CopyDiscardApproval.isLeftOperation a.operation then
+              match CopyDiscardApproval.expiresMs a.expiresAt with
+              | none => pure (none, ("Refused", s!"expiresAt {a.expiresAt} is not YYYY-MM-DDTHH:MM:SSZ"))
+              | some ms =>
+                let out ← Bridge.queryPodStats pod ns (CopyDiscardApproval.leftExitLine a ms)
+                let r := match out with
+                  | .ok o => CopyDiscardApproval.parseHistoryReply o
+                  | .error _ => none
+                pure (r, CopyDiscardApproval.classifyLeft r)
+            else
+              let out ← Bridge.queryPodStats pod ns s!"copy_discard {a.requestId} {a.operation} {a.copyId}"
+              let r := match out with
+                | .ok o => CopyDiscardApproval.parseReply o
+                | .error _ => none
+              pure (r, CopyDiscardApproval.classify r)
+          let _ := reply
+          let (phase, reason) := classified
           IO.eprintln s!"[flare-operator] COPY DISCARD APPROVAL {a.name} ({a.operation} of copy {a.copyId} on {pod}, request {a.requestId}): {phase} — {reason}"
           record phase reason (a.attempt + 1)
 

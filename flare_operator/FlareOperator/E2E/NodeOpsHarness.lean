@@ -180,6 +180,10 @@ structure Placement where
   master : PodRow
   replica : PodRow
   spare : List String
+  /-- the addresses of every other pod of the cluster (the master's possible successors included): with three copies the
+      operator may pick a slave other than `replica` (map order, spread, precheck), so a cut that must hit the successor
+      cuts the master from all of them -/
+  others : List String := []
   deriving Repr
 
 def placementVerdict (masterPod : Option String) (replicas : List String) (pods : List PodRow) (workers : List String) :
@@ -200,7 +204,7 @@ def placementVerdict (masterPod : Option String) (replicas : List String) (pods 
         else
           let spare := workers.filter fun w => w != m.node && w != r.node
           if spare.isEmpty then .error (notSetUp "no spare data worker to relocate to")
-          else .ok { master := m, replica := r, spare }
+          else .ok { master := m, replica := r, spare, others := ((pods.filter (·.name != m.name)).map (·.ip)).filter (!·.isEmpty) }
 
 /-- With the write authority ON: the master holds a REPLICATED grant (its
     successor's promise), not the solo grant it holds until the replica is

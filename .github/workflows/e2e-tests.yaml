@@ -136,6 +136,7 @@ jobs:
             {"group":"node-ops-left-copy-c","suites":"old-master-continuation-kill-before-write,old-master-continuation-kill-between-db-and-file"},
             {"group":"node-ops-left-copy-d","suites":"old-master-continuation-kill-after-write,old-master-continuation-kill-after-memory"},
             {"group":"node-ops-left-copy-e","suites":"old-master-continuation-operator-down-hold-sticky"},
+            {"group":"node-ops-left-copy-f","suites":"old-master-continuation-hold-approved-exit"},
             {"group":"node-ops-cordon","suites":"node-ops-switch-tmpfs-cordon-master,node-ops-switch-tmpfs-cordon-replica,node-ops-switch-tmpfs-cordon-blocked,node-ops-switch-tmpfs-cordon-cancel"},
             {"group":"node-ops-cordon-b","suites":"node-ops-switch-tmpfs-cordon-no-successor,node-ops-switch-tmpfs-cordon-operator-restart,node-ops-switch-tmpfs-cordon-two-nodes,node-ops-switch-tmpfs-cordon-no-operator,node-ops-switch-tmpfs-cordon-restart-quiet"},
             {"group":"node-ops-cordon-c","suites":"node-ops-switch-tmpfs-cordon-stuck,node-ops-switch-tmpfs-cordon-master-noreply"},

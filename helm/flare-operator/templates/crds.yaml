@@ -786,7 +786,21 @@ spec:
                   description: Unique per approval; a repeat is answered from flared's record.
                 operation:
                   type: string
-                  enum: ["discard-retained", "discard-quarantine", "discard-before-copy"]
+                  enum: ["discard-retained", "discard-quarantine", "discard-before-copy", "left-rebuild", "left-discard"]
+                  description: >
+                    left-rebuild / left-discard are the human-approved exit of an
+                    old master the continuation froze (docs/design-old-master-continuation.md
+                    section 8.2): the operator relays `history left_exit` and flared checks
+                    the pod, the copy, the window and the frozen state itself. The copy
+                    then takes today's rebuild / discard-before-copy path; it is never continued.
+                leftHid:
+                  type: string
+                  description: left-* only: the window the frozen copy's evidence names (omit for a copy with no window, e.g. a broken one).
+                leftReason:
+                  type: string
+                  description: >
+                    left-* only (required): the guard / marker state the approval is given
+                    for, as stats left_guard reports it (the word before the first ':').
                 expiresAt:
                   type: string
                   format: date-time

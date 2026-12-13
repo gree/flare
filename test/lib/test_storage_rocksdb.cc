@@ -7963,6 +7963,146 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
+// ---------------------------------------------------------------------------
+// The sender reads every file twice (CRC pass, stream pass) through
+// snapshot_reader (throttled, fadvise). End to end over a real socket: what
+// the receiver gets is verified against the CRC announced in the FILE header,
+// and a corrupted stream is refused (the staged copy is discarded).
+// ---------------------------------------------------------------------------
+namespace {
+	struct recv_op : public op_repl_snapshot {
+		recv_op(shared_connection c, storage* st) : op_repl_snapshot(c, st) {}
+		using op_repl_snapshot::_run_client;
+	};
+
+	struct feed {
+		int fd;
+		string data;
+		pthread_t th;
+		static void* run(void* a) {
+			feed* f = static_cast<feed*>(a);
+			size_t off = 0;
+			while (off < f->data.size()) {
+				ssize_t w = ::write(f->fd, f->data.data() + off, f->data.size() - off);
+				if (w <= 0) break;
+				off += w;
+			}
+			return NULL;
+		}
+	};
+
+	// the whole stream a serve sends for the checkpoint of `m`
+	string serve_whole_stream(storage_rocksdb* m, int* result) {
+		serve_pair sp;
+		connection_tcp* t = new connection_tcp(sp.afd, sp.addr);
+		shared_connection c(t);
+		serve_op* op = new serve_op(c, m);
+		serve_run sr;
+		sr.op = op;
+		sr.done = false;
+		sr.result = 0;
+		pthread_create(&sr.th, NULL, &serve_run::run, &sr);
+		string all;
+		char b[65536];
+		const uint64_t t0 = serve_mono_ms();
+		while (serve_mono_ms() - t0 < 60000) {
+			ssize_t r = ::read(sp.cfd, b, sizeof(b));
+			if (r <= 0) break;
+			all.append(b, r);
+			if (all.size() >= 5 && all.compare(all.size() - 5, 5, "END\r\n") == 0) break;
+		}
+		sp.close_peer();
+		pthread_join(sr.th, NULL);
+		delete op;
+		*result = sr.result;
+		return all;
+	}
+
+	// run the receiver on `stream`, staged into a fresh directory; returns run_client's result
+	int receive_stream(storage_rocksdb* slave, const string& stream, string& staging) {
+		char tmpl[] = "tmp_rocksdb_snap_recv_XXXXXX";
+		staging = mkdtemp(tmpl);
+		serve_pair sp;
+		feed f;
+		f.fd = sp.afd;
+		fcntl(sp.afd, F_SETFL, fcntl(sp.afd, F_GETFL, 0) & ~O_NONBLOCK);
+		f.data = stream;
+		pthread_create(&f.th, NULL, &feed::run, &f);
+		connection_tcp* t = new connection_tcp(sp.cfd, sp.addr);
+		shared_connection c(t);
+		recv_op* op = new recv_op(c, slave);
+		op->set_receive_dir(staging);
+		int r = op->_run_client();
+		sp.close_peer();
+		pthread_join(f.th, NULL);
+		delete op;
+		return r;
+	}
+
+	int count_files(const string& dir) {
+		int n = 0;
+		DIR* d = opendir(dir.c_str());
+		if (d == NULL) return -1;
+		struct dirent* ent;
+		while ((ent = readdir(d)) != NULL) {
+			if (ent->d_name[0] != '.') n++;
+		}
+		closedir(d);
+		return n;
+	}
+
+	void rm_dir_flat(const string& dir) {
+		DIR* d = opendir(dir.c_str());
+		if (d != NULL) {
+			struct dirent* ent;
+			while ((ent = readdir(d)) != NULL) {
+				if (ent->d_name[0] != '.') unlink((dir + "/" + ent->d_name).c_str());
+			}
+			closedir(d);
+		}
+		rmdir(dir.c_str());
+	}
+}
+
+void test_snapshot_stream_is_accepted_by_the_receiver_with_fadvise_reads() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 3);
+	int sres = -9;
+	const string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	string staging;
+	cut_assert_equal_int(0, receive_stream(slave, stream, staging));		// every FILE's CRC matched the received bytes
+	cut_assert_operator(count_files(staging), >, 0);
+	rm_dir_flat(staging);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 3);
+	int sres = -9;
+	string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	// flip one byte inside a file body (past the first FILE header line)
+	const size_t at = stream.find("FILE ");
+	cut_assert_operator(at, !=, string::npos);
+	const size_t body = stream.find("\r\n", at) + 2 + 4096;
+	cut_assert_operator(body, <, stream.size() - 8);
+	stream[body] = static_cast<char>(stream[body] ^ 0x5a);
+	string staging;
+	const uint64_t before = slave->get_repl_last_lsn();
+	cut_assert_equal_int(-1, receive_stream(slave, stream, staging));		// the checksum mismatch aborts
+	cppcut_assert_equal(before, slave->get_repl_last_lsn());		// nothing was installed
+	rm_dir_flat(staging);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
 	// {{{ WAL archive (wal_archive.h)
 	const char wa_restore_dir[] = "tmp_rocksdb_wa_restore";
 	const char wa_seg_dir[] = "tmp_rocksdb_wa_segments";

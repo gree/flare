@@ -261,7 +261,15 @@ private def ensureBarrierClear : IO Unit := do
   match ← opExec s!"test -f {barrierDir}/reached && echo held || echo free" with
   | .ok out => if containsSubstr out "held" then releaseAndWait
   | .error _ => pure ()
-  discard <| opExec s!"rm -f {barrierDir}/arm {barrierDir}/release {barrierDir}/reached"
+  discard <| opExec s!"rm -f {barrierDir}/arm {barrierDir}/release {barrierDir}/reached {barrierDir}/keeper-hold"
+
+/-- Pause (or resume) the lease keeper's renewal check in the operator
+    (`keeper-hold`, see keeperTickRenew in Main.lean). While paused, a lease
+    changed under a held pass is first seen by the pass itself, never by the
+    keeper ending the process (the race of CI 49138743894). -/
+private def holdKeeper (on_ : Bool) : IO (Except String String) :=
+  if on_ then opExec s!"mkdir -p {barrierDir} && touch {barrierDir}/keeper-hold"
+  else opExec s!"rm -f {barrierDir}/keeper-hold"
 
 private def leaseName : String := s!"{cfg.name}-operator-lease"
 
@@ -643,7 +651,14 @@ def suite : TestSuite := {
                 let restarts0 := (← operatorRestarts).getD 0
                 let opPod := (← getPodNames s!"app={cfg.operatorName}" cfg.«namespace»).head?
                 let patch := "{\"spec\":{\"holderIdentity\":\"e2e-foreign-holder\",\"leaseDurationSeconds\":600,\"renewTime\":\"2999-01-01T00:00:00.000000Z\"}}"
-                cap.mark "patching the lease to e2e-foreign-holder"
+                -- The keeper must not see the foreign holder before the resumed
+                -- pass does: pause its check first, resume it after the fence
+                -- evidence. Without the pause the keeper ends the process while
+                -- the pass is still held (a race of the test).
+                match ← holdKeeper true with
+                | .error e => ensureBarrierClear; return .fail s!"could not pause the lease keeper: {e}"
+                | .ok _ => pure ()
+                cap.mark "patching the lease to e2e-foreign-holder (lease keeper paused)"
                 match ← kubectlPatch "lease" leaseName cfg.«namespace» patch with
                 | .error e => ensureBarrierClear; return .fail s!"could not take the lease: {e}"
                 | .ok _ =>
@@ -656,6 +671,9 @@ def suite : TestSuite := {
                   -- which the designed exit replaces; read across the restart.
                   let log ← fenceEvidence cap held restarts0
                   cap.snapshot "after-evidence-window"
+                  -- the fence is (or is not) logged: the keeper may act now, so
+                  -- the process can end as the rest of the test requires
+                  discard <| holdKeeper false
                   let v1 ← flaredStat survivorIp "node_map_version"
                   ensureBarrierClear
                   -- Authority goes back (this harness runs one operator

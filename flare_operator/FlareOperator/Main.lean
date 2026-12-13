@@ -5884,9 +5884,21 @@ def main (args : List String) : IO Unit := do
     let r ← renewOutcome leaseName ns identity
     if r == .renewed then lastRenewOkRef.set (← IO.monoMsNow)
     pure r
+  -- TEST SEAM (FLARE_TEST_PRESEND_BARRIER dir, file `keeper-hold`; unset in
+  -- production: one getEnv per tick): while the file exists the KEEPER's
+  -- renewal check is skipped (reported as renewed, no API call), so a test
+  -- that changes the lease while a pass is held at the pre-send barrier lets
+  -- the resumed pass be the first to see it. The reconcile loop's own check
+  -- is untouched.
+  let keeperHeld : IO Bool := do
+    match ← IO.getEnv "FLARE_TEST_PRESEND_BARRIER" with
+    | none => pure false
+    | some dir => (System.FilePath.mk dir / "keeper-hold").pathExists
+  let keeperTickRenew : IO LeaseKeeper.Renewal := do
+    if ← keeperHeld then pure .renewed else keeperRenew
   let _ ← IO.asTask (prio := .dedicated) do
     try
-      LeaseKeeper.run keeperRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
+      LeaseKeeper.run keeperTickRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
         (pure false) stepDownAndExit leaseMs (leaseMs / 3) passDeadlineMs (← lastRenewOkRef.get)
     catch e =>
       IO.eprintln s!"[flare-operator] lease keeper error: {e}"

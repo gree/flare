@@ -795,7 +795,9 @@ spec:
                     then takes today's rebuild / discard-before-copy path; it is never continued.
                 leftHid:
                   type: string
-                  description: left-* only: the window the frozen copy's evidence names (omit for a copy with no window, e.g. a broken one).
+                  description: >
+                    left-* only: the window the frozen copy's evidence names
+                    (omit for a copy with no window, e.g. a broken one).
                 leftReason:
                   type: string
                   description: >

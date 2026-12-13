@@ -28,6 +28,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -41,11 +42,42 @@ class UnsafeDirectory(Exception):
     pass
 
 
+def marker_text(real):
+    return "rebuild_converge_local.py work directory v1\npath=%s\n" % real
+
+
+def marker_mismatch(real):
+    """None when REAL holds this harness's marker for REAL, else the reason."""
+    m = os.path.join(real, SENTINEL)
+    try:
+        st = os.lstat(m)
+    except FileNotFoundError:
+        return "no %s" % SENTINEL
+    except OSError as e:
+        return "%s cannot be read: %s" % (SENTINEL, e)
+    if not stat.S_ISREG(st.st_mode):
+        return "%s is not a regular file" % SENTINEL
+    want = marker_text(real)
+    if st.st_size != len(want.encode()):
+        return "%s has another content" % SENTINEL
+    try:
+        fd = os.open(m, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            got = f.read(len(want.encode()) + 1)
+    except OSError as e:
+        return "%s cannot be read: %s" % (SENTINEL, e)
+    if got != want.encode():
+        return "%s has another content" % SENTINEL
+    return None
+
+
 def reset_owned_dir(path, what):
     """Empty PATH for this harness and mark it as ours; return its real path.
 
-    PATH is only deleted when it is a directory this harness made (it holds
-    SENTINEL) or an empty one. A symlink, a file, a non-empty foreign
+    PATH is only deleted when it is an empty directory or one this harness
+    made: it holds SENTINEL as a regular file (not a symlink) whose content is
+    exactly marker_text(real path of PATH). A marker of any other form, a copy
+    moved from another path, or one that cannot be read is refused. A symlink, a file, a non-empty foreign
     directory, the root, the home directory, or a directory that contains the
     current directory or this script is refused, so a mistyped --work or
     --keep-base cannot remove /build or someone's data.
@@ -62,13 +94,15 @@ def reset_owned_dir(path, what):
     if os.path.lexists(real):
         if not os.path.isdir(real):
             raise UnsafeDirectory("%s %s is not a directory" % (what, path))
-        if os.listdir(real) and not os.path.isfile(os.path.join(real, SENTINEL)):
-            raise UnsafeDirectory("%s %s is not empty and was not made by this harness (no %s); "
-                                  "remove it yourself or choose a new directory" % (what, path, SENTINEL))
+        if os.listdir(real):
+            why = marker_mismatch(real)
+            if why:
+                raise UnsafeDirectory("%s %s is not empty and was not made by this harness (%s); "
+                                      "remove it yourself or choose a new directory" % (what, path, why))
         shutil.rmtree(real)
     os.makedirs(real)
     with open(os.path.join(real, SENTINEL), "w") as f:
-        f.write("made by rebuild_converge_local.py; deleted by its next run with this directory\n")
+        f.write(marker_text(real))
     return real
 
 

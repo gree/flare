@@ -141,5 +141,91 @@ class CommandLine(unittest.TestCase):
         self.assertIn("overlap", r.stderr)
 
 
+class ForgedMarker(unittest.TestCase):
+    """A marker that is not this harness's marker for this directory never makes a directory deletable,
+    through either path (--work and --keep-base), and the directory is left as it was."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.tmp.name)
+
+    def tearDown(self):
+        for dirpath, dirnames, _ in os.walk(self.root):
+            for d in dirnames:
+                os.chmod(os.path.join(dirpath, d), 0o755)
+        self.tmp.cleanup()
+
+    def victim(self, name):
+        d = os.path.join(self.root, name)
+        os.makedirs(d)
+        with open(os.path.join(d, "data"), "w") as f:
+            f.write("keep me")
+        return d
+
+    def forge_any_content(self, d):
+        with open(os.path.join(d, h.SENTINEL), "w") as f:
+            f.write("anything\n")
+
+    def forge_other_path(self, d):
+        # a genuine marker made for another directory (e.g. copied with cp -a)
+        with open(os.path.join(d, h.SENTINEL), "w") as f:
+            f.write(h.marker_text(os.path.join(self.root, "elsewhere")))
+
+    def forge_longer(self, d):
+        with open(os.path.join(d, h.SENTINEL), "w") as f:
+            f.write(h.marker_text(d) + "x")
+
+    def forge_symlink(self, d):
+        real = os.path.join(self.root, "real-marker")
+        with open(real, "w") as f:
+            f.write(h.marker_text(d))
+        os.symlink(real, os.path.join(d, h.SENTINEL))
+
+    def forge_directory(self, d):
+        os.makedirs(os.path.join(d, h.SENTINEL))
+
+    def forge_unreadable(self, d):
+        m = os.path.join(d, h.SENTINEL)
+        with open(m, "w") as f:
+            f.write(h.marker_text(d))
+        os.chmod(m, 0)
+
+    FORGERIES = ("forge_any_content", "forge_other_path", "forge_longer", "forge_symlink",
+                 "forge_directory", "forge_unreadable")
+
+    def check(self, flag):
+        for name in self.FORGERIES:
+            with self.subTest(forgery=name, flag=flag):
+                if name == "forge_unreadable" and os.geteuid() == 0:
+                    continue  # root reads a mode-0 file
+                d = self.victim("%s-%s" % (flag.strip("-"), name))
+                getattr(self, name)(d)
+                with self.assertRaises(h.UnsafeDirectory):
+                    h.reset_owned_dir(d, flag)
+                if flag == "--work":
+                    r = run("--work", d, cwd=self.root)
+                else:
+                    r = run("--work", os.path.join(self.root, "w-" + name), "--keep-base", d, cwd=self.root)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("refusing to delete", r.stderr)
+                self.assertTrue(os.path.isfile(os.path.join(d, "data")))
+
+    def test_work_rejects_forged_markers(self):
+        self.check("--work")
+
+    def test_keep_base_rejects_forged_markers(self):
+        self.check("--keep-base")
+
+    def test_own_marker_is_accepted_and_rewritten(self):
+        d = os.path.join(self.root, "own")
+        h.reset_owned_dir(d, "--keep-base")
+        with open(os.path.join(d, h.SENTINEL)) as f:
+            self.assertEqual(f.read(), h.marker_text(d))
+        with open(os.path.join(d, "x"), "w") as f:
+            f.write("x")
+        h.reset_owned_dir(d, "--keep-base")
+        self.assertEqual(os.listdir(d), [h.SENTINEL])
+
+
 if __name__ == "__main__":
     unittest.main()

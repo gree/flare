@@ -68,7 +68,7 @@ Issue `flare-old-master-discard`（P6）。基準: `5daf3449`（段 3 + CI の k
 - `kjob lake build FlareOperator flare_operator flare_e2e flare_unit` は成功。`kjob lake exe flare_unit`: **1707 checks passed**（段 3 の 1703 + 承認の出口 4）。
 - 実行していないもの: **kind の E2E 全て**（修正の確認は GitHub の dispatch が要る。上の 6.）、`nix build .#test-flare-rocksdb` / `test-flare`（C++ は変更していないので再実行していない。段 3 の全 cutter の結果が基準）、V8、本番相当の V9。
 
-## 7. 2 回目の E2E（49136553341、55d36b5f）の結果と修正
+## 8. 2 回目の E2E（49136553341、55d36b5f）の結果と修正
 
 成功 6: `-pvc`・`-limits-missing-off`・4 つの `-kill-*`。失敗 4 の判定（log の行つき）:
 

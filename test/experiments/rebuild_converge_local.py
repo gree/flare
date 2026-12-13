@@ -34,6 +34,44 @@ import threading
 import time
 
 
+SENTINEL = ".rebuild_converge_local"
+
+
+class UnsafeDirectory(Exception):
+    pass
+
+
+def reset_owned_dir(path, what):
+    """Empty PATH for this harness and mark it as ours; return its real path.
+
+    PATH is only deleted when it is a directory this harness made (it holds
+    SENTINEL) or an empty one. A symlink, a file, a non-empty foreign
+    directory, the root, the home directory, or a directory that contains the
+    current directory or this script is refused, so a mistyped --work or
+    --keep-base cannot remove /build or someone's data.
+    """
+    if os.path.islink(path):
+        raise UnsafeDirectory("%s %s is a symlink; give the real directory" % (what, path))
+    real = os.path.realpath(path)
+    protected = {"/", os.path.realpath(os.path.expanduser("~"))}
+    if real in protected:
+        raise UnsafeDirectory("%s %s is %s" % (what, path, real))
+    for inside in (os.getcwd(), os.path.dirname(os.path.realpath(__file__))):
+        if inside == real or inside.startswith(real.rstrip("/") + "/"):
+            raise UnsafeDirectory("%s %s contains %s" % (what, path, inside))
+    if os.path.lexists(real):
+        if not os.path.isdir(real):
+            raise UnsafeDirectory("%s %s is not a directory" % (what, path))
+        if os.listdir(real) and not os.path.isfile(os.path.join(real, SENTINEL)):
+            raise UnsafeDirectory("%s %s is not empty and was not made by this harness (no %s); "
+                                  "remove it yourself or choose a new directory" % (what, path, SENTINEL))
+        shutil.rmtree(real)
+    os.makedirs(real)
+    with open(os.path.join(real, SENTINEL), "w") as f:
+        f.write("made by rebuild_converge_local.py; deleted by its next run with this directory\n")
+    return real
+
+
 def rpc(port, cmd, until=("END\r\n", "OK\r\n", "ERROR", "STORED\r\n"), timeout=5.0):
     s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     s.sendall((cmd + "\r\n").encode())
@@ -179,12 +217,18 @@ def main():
     ap.add_argument("--sample", type=int, default=10)
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--extra", action="append", default=[])
-    ap.add_argument("--keep-base", default="", help="after the fill, keep a copy of the master directory here")
+    ap.add_argument("--keep-base", default="", help="after the fill, keep a copy of the master directory in DIR/master (reuse it with --base DIR/master); DIR must be new, empty, or made by this harness, and apart from --work")
     a = ap.parse_args()
 
-    work = os.path.abspath(a.work)
-    shutil.rmtree(work, ignore_errors=True)
-    os.makedirs(work)
+    try:
+        work = reset_owned_dir(a.work, "--work")
+        if a.keep_base:
+            kb = os.path.realpath(a.keep_base)
+            if kb == work or kb.startswith(work + "/") or work.startswith(kb + "/"):
+                raise UnsafeDirectory("--keep-base %s and --work %s overlap" % (a.keep_base, a.work))
+            keep_base = reset_owned_dir(a.keep_base, "--keep-base")
+    except UnsafeDirectory as e:
+        sys.exit("refusing to delete: %s" % e)
     ip, mp, sp = a.base_port, a.base_port + 1, a.base_port + 2
     procs = {}
 
@@ -279,8 +323,10 @@ thread-pool-size = 8
             if a.keep_base:
                 # a clean stop makes the copy reusable (--base) with no WAL tail
                 stop("master")
-                shutil.rmtree(a.keep_base, ignore_errors=True)
-                subprocess.check_call(["cp", "-a", "--reflink=auto", mdir, a.keep_base])
+                # keep_base is ours (checked before the fill); the copy goes inside it
+                kdir = os.path.join(keep_base, "master")
+                subprocess.check_call(["cp", "-a", "--reflink=auto", mdir, kdir])
+                print("# master directory kept at %s (pass it as --base)" % kdir, flush=True)
                 start("master", os.path.join(a.bin, "flared/flared"), node_conf(mp))
                 wait_for(lambda: stats(mp), "master restart", timeout=3600)
                 rpc(ip, f"node role 127.0.0.1 {mp} master 1 0", until=("OK\r\n", "ERROR"))

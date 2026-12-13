@@ -44,7 +44,7 @@ def specMentionsGate (spec : Lean.Json) : Bool :=
 def readDurableRequested (crName ns : String) : IO (Option Bool) := do
   match ← readSpec crName ns with
   | .error _ => return none
-  | .ok (spec, _) => return some (specMentionsGate spec && (Spec.fromSpecJson spec).durableCount)
+  | .ok (spec, _) => return some (specMentionsGate spec && (Spec.fromSpecJson spec).requested)
 
 private def listJson (resources : String) (ns selector : String) : IO (Except String Lean.Json) := do
   match ← kubectl ["get", resources, "-n", ns, "-l", selector, "-o", "json"] with

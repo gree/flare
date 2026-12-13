@@ -377,6 +377,15 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			// docs/spec.md "redundant copy": copy.discarded exists (wiped on the
 			// operator's word / an approval, no verified copy switched in yet)
 			_send_stat("rocksdb_copy_discarded"             , rdb->is_copy_discarded() ? 1 : 0);
+			// durable live-key count (docs/durable-key-count-s2.md): off | armed | ready.
+			// An S1 binary prints none of these lines (the operator reads "absent" as
+			// "cannot be armed"). curr_items_exact: curr_items was established by a
+			// validated counter, the clean-shutdown record or a completed scan.
+			_send_stat("durable_count"                      , rdb->durable_count_state());
+			_send_stat("durable_count_ready"                , rdb->durable_count_on() ? 1 : 0);
+			_send_stat("curr_items_exact"                   , rdb->count_exact() ? 1 : 0);
+			_send_stat("live_count_fault_total"             , static_cast<long long>(rdb->live_count_faults()));
+			_send_stat("live_count_emitted_total"           , static_cast<long long>(rdb->live_count_emitted()));
 			_send_stat("rebuild_redundant_discards"         , static_cast<long long>(rdb->get_redundant_discards()));
 			// restore provenance: the partition / routing layout this copy's
 			// data belongs to ("-" = not bound yet) and whether it is a

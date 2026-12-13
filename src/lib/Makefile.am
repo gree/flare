@@ -74,7 +74,7 @@ libflare_la_SOURCES = \
 	op_repl_snapshot_push.h op_repl_snapshot_push.cc \
 	op_orphan_scan.h op_orphan_scan.cc \
 	op_orphan_purge.h op_orphan_purge.cc \
-	op_backup.h op_copy_discard.h op_rebuild_resume.h op_backup.cc op_copy_discard.cc op_rebuild_resume.cc \
+	op_backup.h op_copy_discard.h op_durable_count.h op_rebuild_resume.h op_backup.cc op_copy_discard.cc op_durable_count.cc op_rebuild_resume.cc \
 	op_wal_pin.h op_wal_pin.cc \
 	op_history.h op_history.cc \
 	op_repl_continuation.h op_repl_continuation.cc \

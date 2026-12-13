@@ -18,9 +18,9 @@ accepted: pass the directory with the two executables). Steps:
   2  `flared --count-marker-create DIR 1`  (offline, the S2 procedure's first step)
   3  OLD starts on the marker DB -> REFUSES (`Column families not opened`), the
      directory is byte-identical afterwards (every non-LOG file, name and hash)
-  4  NEW starts on it -> serves all 20 keys, `STAT count_cap 1`, curr_items 20
+  4  NEW starts on it -> serves all 20 keys, `STAT count_cap 2`, curr_items 20
   5  NEW's read-only probe (`--dump-checkpoint`) of the marker DB works
-  6  a marker that records capability 2: NEW REFUSES to start (fail closed) and
+  6  a marker that records capability 3 (above NEW's 2): NEW REFUSES to start (fail closed) and
      its read-only probe refuses; the directory is unchanged
   7  `flared --count-purge DIR` on a cap-1 marker: verified, marker dropped,
      COUNT_PURGE_VERIFIED written; OLD now starts and serves all 20 keys
@@ -216,7 +216,7 @@ def main():
                 break
         st = stats(h.mp)
         h.say(st.get("curr_items") == "20", f"1 20 keys written (curr_items={st.get('curr_items')})")
-        h.say(st.get("count_cap") == "1", f"1 NEW reports STAT count_cap {st.get('count_cap')}")
+        h.say(st.get("count_cap") == "2", f"1 NEW reports STAT count_cap {st.get('count_cap')}")
         h.stop(p)
         # 2: the marker
         rc, out, err = h.offline(a.new, "--count-marker-create", data, "1")
@@ -235,7 +235,7 @@ def main():
         pn, ln = h.serve(a.new, "node", "new2")
         ok = pn.poll() is None
         st = stats(h.mp) if ok else {}
-        h.say(ok and st.get("curr_items") == "20" and st.get("count_cap") == "1",
+        h.say(ok and st.get("curr_items") == "20" and st.get("count_cap") == "2",
               f"4 NEW serves the marker DB (curr_items={st.get('curr_items')}, count_cap={st.get('count_cap')})")
         got = rpc(h.mp, "get key7", until=("END\r\n",)) if ok else ""
         h.say("value" in got, "4 NEW reads a key from the marker DB")
@@ -243,16 +243,16 @@ def main():
         # 5: read-only probe of NEW
         rc, out, err = h.offline(a.new, "--dump-checkpoint", db)
         h.say(rc == 0 and "key7" in out, f"5 NEW --dump-checkpoint reads the marker DB (exit {rc})")
-        # 6: capability 2 marker
+        # 6: a marker above NEW's capability (3)
         shutil.rmtree(db + ".cap2", ignore_errors=True)
         shutil.copytree(db, db + ".cap2")
         # raise the recorded capability through the offline tool (re-creates the row)
-        rc, out, err = h.offline(a.new, "--count-marker-create", data, "2")
-        h.say(rc == 0, f"6 marker recording capability 2 written (exit {rc})")
+        rc, out, err = h.offline(a.new, "--count-marker-create", data, "3")
+        h.say(rc == 0, f"6 marker recording capability 3 written (exit {rc})")
         before2 = dir_digest(db)
         p2, l2 = h.serve(a.new, "node", "new3")
-        h.say(p2.poll() is not None and "requires count_cap 2" in h.log(l2),
-              "6 NEW refuses a marker that needs capability 2 (fail closed)")
+        h.say(p2.poll() is not None and "requires count_cap 3" in h.log(l2),
+              "6 NEW refuses a marker that needs capability 3 (fail closed)")
         h.stop(p2)
         h.say(before2 == dir_digest(db), "6 the directory is unchanged after that refusal")
         rc, out, err = h.offline(a.new, "--dump-checkpoint", db)

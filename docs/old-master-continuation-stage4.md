@@ -67,3 +67,21 @@ Issue `flare-old-master-discard`（P6）。基準: `5daf3449`（段 3 + CI の k
 
 - `kjob lake build FlareOperator flare_operator flare_e2e flare_unit` は成功。`kjob lake exe flare_unit`: **1707 checks passed**（段 3 の 1703 + 承認の出口 4）。
 - 実行していないもの: **kind の E2E 全て**（修正の確認は GitHub の dispatch が要る。上の 6.）、`nix build .#test-flare-rocksdb` / `test-flare`（C++ は変更していないので再実行していない。段 3 の全 cutter の結果が基準）、V8、本番相当の V9。
+
+## 7. 2 回目の E2E（49136553341、55d36b5f）の結果と修正
+
+成功 6: `-pvc`・`-limits-missing-off`・4 つの `-kill-*`。失敗 4 の判定（log の行つき）:
+
+| suite | 判定 | 根拠 | 対応 |
+|---|---|---|---|
+| `-unmarked-rollback-unchanged` | **harness**（製品は設計どおり） | operator の HANDOVER 行が全て `the old master omc-unm-nodes-0… is TERMINATING: no rollback map V1' (it would lose the acknowledged writes the pod's exit takes); handing over again to omc-unm-nodes-2…`。切断は効いた（Th で abort 済みで、この行は abort 後の rollback 判定の行）。`kubectl delete pod` した旧 master は Terminating で、`Handover.rollbackGuard`（d32a0896）は Terminating の旧 master に V1' を送らず次の候補へ再 handover する。S8 の待つ「aborted map committed as v<N>」は今の operator では書かれない | 新しい op `deleteMasterAbortTerminating`: abort（`draining -> aborted`・`not drained within`）と上の拒否の行を待ち、V1' が**無い**ことと、切断を外した後の再 handover の完了（`fresh window` か `attempt 2`）を確かめる。印の無い窓の「今の動作」を同じ強さで検査している（弱めていない）。`node-ops-switch-abortretry`（S8 本体）は触っていない |
+| `-abort-after-fence-no-release` | **harness** | abort は意図どおり起きた（`aborted on Th=true; rollback map none applied by both=true`、再 handover 完了 10 s、最終 master は -2）。`moved=false` は harness の判定: 作り直された -0（uid が変わった: 689e9438… → 7b9ed471…）は fence 後の abort で凍結のまま（設計上 Ready にならない）なのに、`oldMasterMayStayUnready` を付けていなかった | この suite に `oldMasterMayStayUnready := true`。**製品の欠陥ではない**: 前回の 397 s の `no_partition_available` は abort が起きていない run のもので、今回は master 不在 25.7 s（切断中の V2 の窓）の後に -2 が master、エラーは 4 件（3 ms） |
+| `-operator-down-hold-sticky` / `-hold-approved-exit` | **未確定**（harness か製品か、このログからは言えない） | 切替は完了（master -> -2、旧 master の uid は変わり 10 s で `all pods` の判定を通過（HOLD 許容の判定では Ready 不要））。その後 420 s 待っても `left_guard` が `hold…` にならない。保存された log は operator と flared の末尾 80〜200 行だけ（reconstruct の行）で、旧 master の guard の状態・窓が印付きだったか・record の有無が残っていない | 診断を足した: HOLD を待つ間、全 pod の `left_guard / left_rejoin_last` の変化を時系列で出し、HOLD に達しなければ全 pod の `left_*`・copy・role stats、operator の mark / grant / window / replica の行（全 log から）、各 pod の flared の rejoin・guard・rebuild の行を出す。**疑っていること（未証明）**: (a) 窓が印付きにならず今の rebuild の経路を通った、(b) 旧 master が D3（master を観測できない）/ D5（record 無し・grant 無しは skip）で待ち続け、D10 の HOLD に達しない（`left_rejoin.h`、D5 は grant が無いと `skip`）。次の run の `guard words:` と `no HOLD` の行で決まる |
+
+### 再実行する suite（全て multinode kind、`E2E/Tests/OldMasterContinuation.lean` の `suiteOf` と同名）
+
+`old-master-continuation-unmarked-rollback-unchanged`, `old-master-continuation-abort-after-fence-no-release`, `old-master-continuation-operator-down-hold-sticky`, `old-master-continuation-hold-approved-exit`（残りの 6 は変更なし）。
+
+### 未証明
+- HOLD の 2 suite の原因（上）。
+- `node-ops-switch-abortretry`（S8 本体）も同じ理由（Terminating への V1' 拒否）で、この branch では待つ文字列が出ないはず。master には d32a0896 が無いので S8 は master では通る。この branch で S8 を流して確かめる必要がある（流していない）。

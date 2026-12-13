@@ -135,6 +135,26 @@ private def noLeftStats (all : List (String × String)) : Option String :=
     else if guard != "ok" && guard != "" then some s!"{p} reports left_guard {guard}"
     else none
 
+/-- The state that decides what became of the old master's copy, printed when a suite waits for a state that does not come (49136553341: the two
+    HOLD suites saw "no pod reached HOLD" and the saved logs only had the tail of the operator and of flared): every pod's `left_*` /
+    copy / role stats, the operator's lines about the mark, the window, the grant and the replicas since `since`, and the recreated master's flared
+    lines about the rejoin, the guard and the rebuild. -/
+private def stateDiagnostics (c : Ctx) (since what : String) : IO Unit := do
+  for (p, s) in ← allStats c do
+    let keep := ((s.splitOn "\n").map (fun l => (l.replace "\r" "").trim)).filter fun l =>
+      ["left_", "rocksdb_copy_id", "rocksdb_staged", "rocksdb_latest_sequence_number", "own_role", "own_state", "own_partition", "node_map_version", "epoch", "history"].any fun k =>
+        l.startsWith ("STAT " ++ k)
+    c.event s!"[{what}] {p}: {String.intercalate "; " keep}"
+  let log ← operatorLogSince c since
+  let marks := ["marked for the old master", "not marked", "continuation", "grant", "REPLICA REPAIR", "fence point", "HANDOVER", "WINDOW p", "FlareOldMaster", "left_", "staged"]
+  let ls := ((log.splitOn "\n").filter fun x => !containsSubstr x "WINDOW TIMING" && !containsSubstr x "DEBUG" && !containsSubstr x "CONTINUOUS REPLICATION" && marks.any (containsSubstr x ·))
+  for x in ls.drop (ls.length - 80) do c.event s!"[{what}] operator: {x.take 360}"
+  for pod in ← flaredPods c do
+    if let .ok o := (← kubectl ["logs", pod, "-n", c.cfg.«namespace», "-c", "flared", "--tail=-1"]) then
+      let fl := (o.splitOn "\n").filter fun x =>
+        ["left_", "left-", "rejoin", "left guard", "fence", "staged", "rebuild", "demot", "hold"].any (containsSubstr x ·)
+      for x in fl.drop (fl.length - 40) do c.event s!"[{what}] {pod} flared: {x.take 300}"
+
 -- ═══════════════════════════════════════════════════════════════════════
 -- the suites' tests
 -- ═══════════════════════════════════════════════════════════════════════
@@ -176,10 +196,13 @@ def limitsMissingOffTest (c : Ctx) : IO TestResult := do
   if (← eventCount c "FlareOldMasterContinued") != 0 then return .fail "a continuation completed with the constants not approved"
   pure .pass
 
-/-- old-master-continuation-unmarked-rollback-unchanged: no seam, the abort / retry switch: today's rollback, no record of a continuation in the ledger. -/
+/-- old-master-continuation-unmarked-rollback-unchanged: no seam, the abort switch: today's abort, no record of a continuation in the ledger.
+    Today's abort of a window whose old master's pod is DELETED is not a rollback: the operator never sends V1' to a terminating old master
+    (d32a0896, "is TERMINATING: no rollback map V1'") and hands over again. 49136553341 shows exactly that line for this suite and no V1', so the
+    scenario (`deleteMasterAbortTerminating`) states that instead of waiting for a "rollback map committed" that today's operator never writes. -/
 def unmarkedRollbackTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
-  match ← switchTest c .deleteMasterAbortRetry with
+  match ← switchTest c .deleteMasterAbortTerminating with
   | .pass => pure ()
   | other => return other
   let led ← ledgerJson c
@@ -195,7 +218,8 @@ def abortAfterFenceTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
   -- the verdict of the switch (one master at a time, 0 acknowledged writes missing) holds whatever the window did; the scenario waits for
   -- the abort past the fence point, then removes the cut and waits for the handover to be made again
-  match ← switchTest c .deleteMasterAbortAfterFence with
+  -- the recreated old master stays fenced (never the master again, rebuilt only on approval): it is not Ready by design
+  match ← switchTest c .deleteMasterAbortAfterFence (oldMasterMayStayUnready := true) with
   | .pass => pure ()
   | other => return other
   let log ← operatorLogSince c t0
@@ -314,14 +338,24 @@ def operatorDownHoldTest (c : Ctx) (approveExit : Bool := false) : IO TestResult
     | .ok _ => pure true
     | .error _ => pure false
   if !(← hold true) then return .fail "the test seam (the grant hold file) could not be set in the operator"
+  let t0 ← nowIso
   -- the recreated old master is frozen (HOLD) and so never Ready: that is what this suite checks, not a failure of the switch
   match ← switchTest c .deleteMaster (oldMasterMayStayUnready := true) with
   | .pass => pure ()
   | other => return other
   -- the old master reaches HOLD (no_grant) after the grant wait
+  -- the guard word of every pod is logged when it changes: the timeline says what the old master did instead of reaching HOLD
+  let seen ← IO.mkRef ([] : List (String × String))
   let held ← waitForCondition "the old master is on HOLD (left_guard hold, no grant)" 420 do
-    pure ((← allStats c).any fun (_, s) => ((statVal s "left_guard").getD "").startsWith "hold")
-  if !held then return .fail "no pod reached HOLD while the grant was held back"
+    let all ← allStats c
+    let words := all.map fun (p, s) => (p, (statVal s "left_guard").getD "?" ++ " / " ++ (statVal s "left_rejoin_last").getD "-")
+    if words != (← seen.get) then
+      seen.set words
+      c.event s!"guard words: {words}"
+    pure (all.any fun (_, s) => ((statVal s "left_guard").getD "").startsWith "hold")
+  if !held then
+    stateDiagnostics c t0 "no HOLD"
+    return .fail "no pod reached HOLD while the grant was held back"
   let before ← allStats c
   let some (pod, st0) := before.find? (fun (_, s) => ((statVal s "left_guard").getD "").startsWith "hold") | return .fail "the HOLD vanished"
   let seq0 := statVal st0 "rocksdb_latest_sequence_number"
@@ -370,7 +404,7 @@ def suites : List TestSuite :=
     suiteOf "old-master-continuation-limits-missing-off" (cfgLeft "omc-off" offEnv) limitsMissingOffTest
       "constants not approved: no window is marked, the old master takes today's path, no continuation evidence anywhere",
     suiteOf "old-master-continuation-unmarked-rollback-unchanged" (cfgLeft "omc-unm" offEnv) unmarkedRollbackTest
-      "an unmarked window's rollback is today's (V1'), no leftCopy in the ledger",
+      "an unmarked window's abort is today's (no V1' to the terminating old master, a new handover), no leftCopy in the ledger",
     suiteOf "old-master-continuation-abort-after-fence-no-release" (cfgLeft "omc-abort" (runEnv) [("FLARE_TEST_LEFT_LIMITS", testLimits)]) abortAfterFenceTest
       "the abort after the fence point: no V1', abortedAfterFence, one master at a time",
     suiteOf "old-master-continuation-operator-down-hold-sticky"

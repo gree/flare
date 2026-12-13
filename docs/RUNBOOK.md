@@ -1829,6 +1829,193 @@ as `helm` mode's: switching from `helm` under ArgoCD with prune may delete
 the Secret cert-manager just wrote; cert-manager issues it again and the
 cainjector follows, with refusals until the sidecar reloads.
 
+## Client LoadBalancer and the serving label {#client-serving}
+
+Clients enter through `<cluster>-nodes-external`. Its selector includes
+`flare.gree.net/serving: "true"` (with `nodeReplacement.enabled`, the
+default). A client request must never reach a flared that cannot answer it:
+a flared that restarted in its pod used to listen (right after it registered)
+while it still opened its storage, which takes minutes on a large copy, and
+answered nothing (it now listens only after the storage is open). A client sent there waits until its own timeout
+(about 82 s in the incident of 2026-12-11).
+
+### When a pod carries the label
+
+A new pod never starts with it (the StatefulSet does not set it); the
+operator owns it:
+
+| state of the pod | serving label |
+|---|---|
+| new pod, or flared (re)started in the pod: it registers with the operator | off (cleared by the operator when the registration arrives, before flared listens) |
+| flared still opens its storage, or not Ready (the readiness probe is a real `stats nodes` round trip) | off |
+| Ready, but the node is not Active in the operator's map (preparing, rebuilding, Down) | off |
+| Ready, Active in the map, and one stats round trip of the operator's own answered | **on** |
+| flared stops answering, the node leaves Active | off (the operator, at the start of its next pass) |
+| the operator deletes the pod (rolling, stuck-down restart, empty-master self-heal) | off first, then the delete (a label that cannot be taken off holds a rolling or self-heal delete for the next pass) |
+| flared's `preStop` ran (any planned stop, also a container restart inside the pod) | off at once (the `preStop` tells the operator and waits for its reply), and not put back while flared still answers |
+| the pod is Terminating (any delete, a drain) | off (the operator, next pass); the `preStop` then waits at least `cluster.servingOffWaitSeconds` (default 10) and for 3 s without a new client connection before it drains the forwards |
+| a cordon move owns the pod | left to the [move](#cordon-move) |
+
+The operator never takes a label off because its own map is not loaded yet
+(an operator restart); the pod list (Ready, Terminating) is evidence on its
+own. Internal traffic (replication, the operator's admin and topology
+connections, peers) is not touched by any of this: only the Service the
+clients use is.
+
+### What the chart cannot do: the load balancer's own health check
+
+The chart controls the Service selector and the pod's readiness. A client
+load balancer that forwards **to pod IPs directly** and decides health by a
+**TCP connect only** (the SYN-ACK comes from the kernel, whatever flared
+does) ignores both for a pod it still lists. That is the environment's to
+configure, outside the chart:
+
+* the load balancer's backends must follow the Service's endpoints (the
+  EndpointSlices of `<cluster>-nodes-external`: Ready **and** selected by the
+  serving label), not its own list; or
+* its health check must be a request flared answers (`stats` on the flare
+  port; a TCP connect is not enough), and a removed endpoint must stop
+  receiving **new** connections within a few seconds (connection draining on).
+
+Verify (any pod, any time; a rolling restart is the real test):
+
+```bash
+# 1. the label is on exactly the pods that answer
+kubectl get pods -l app=flare,cluster=<cluster> -L flare.gree.net/serving
+# 2. the Service lists only those (a pod without the label is absent)
+kubectl get endpointslices -l kubernetes.io/service-name=<cluster>-nodes-external \
+  -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\t"}{.conditions.ready}{"\n"}{end}'
+# 3. the load balancer's backends equal that list (its own console/CLI)
+# 4. during a restart of one pod, watch client latency from the load balancer's
+#    side: no request should wait more than 2 s, and none on the starting pod
+kubectl delete pod <cluster>-nodes-<n>   # then step 1-3 again every few seconds
+```
+
+A starting pod that the load balancer still lists after step 2 shows it:
+the pod's serving label is gone but its address is still a backend.
+
+### flared does not accept clients it cannot answer
+
+In the K8s build flared opens its listening sockets only after the registration
+reply was applied **and** its storage is open (`flared::startup`). Until then
+the port is refused (ECONNREFUSED, at once): a connection is never accepted
+and left unanswered, so no client can hang on a starting flared, whatever the
+load balancer or the Service endpoints say. While it opens, a beat thread keeps
+the liveness marker fresh (at most one hour), so the kubelet does not kill a
+flared that is still opening.
+
+Who connects to flared during that time and what happens to it: the operator's
+node-map send and `stats` probes (refused: the send stays unconfirmed and the
+next pass publishes the live map; the serving gate sees no answer and keeps the
+label off), a peer's replication connection (refused like any unreachable
+node), the kubelet's readiness probe (NotReady). flared's own connections out
+(the registration with the operator, its replication from the master) are not
+affected. A client gets a prompt refusal, not a wait; the serving label and the
+load balancer following the Service endpoints keep clients from being sent
+there at all.
+
+### A planned stop leaves client traffic first
+
+Whatever makes the kubelet stop the flared container — a rolling delete, a
+node drain, a liveness failure that restarts only the container (the pod is
+then **not** Terminating, so the operator would see nothing) — the `preStop`
+runs first and does, in this order:
+
+1. writes its own UID (downward API `FLARE_POD_UID`) to
+   `/tmp/flare-serving-off`, sends `serving off <pod> <uid>` to the operator's
+   port (the port flared registers on; the pod needs no Kubernetes API right)
+   and waits for its `OK`. The port is open to every workload that reaches
+   the Service, so the operator checks the claim against the API and refuses
+   (fail closed, logged `serving off <pod> refused (...)`, nothing changed,
+   reply `SERVER_ERROR`) unless all hold: the pod exists with that UID (a pod
+   re-created under the name is another incarnation: the old one's request is
+   void); the connection's source address is one of the pod's `status.podIPs`
+   (another pod cannot announce for a victim); and the pod is stopping: it is
+   Terminating (`deletionTimestamp`), or, for a stop that restarts only the
+   container, the operator reads `/tmp/flare-serving-off` in that pod (an
+   exec) and it holds the UID: a file only that container can create, gone
+   with the container. The label is then removed with a JSON patch that tests
+   `metadata.uid`, and the announcement is remembered by (name, UID). No
+   shared token: one readable by any pod would let that pod announce for all
+   of them; the per-pod API facts bind each request to its own pod. The
+   operator remembers the announcement, takes the pod's serving label off,
+   points the partition Service at the current master and answers. For a
+   master that is Terminating the reply is held (up to 40 s; the preStop waits
+   45 s) until its ordered handover has moved the master, because that master
+   is the one its partition Service names until then; the label is not put back
+   while the announcement holds (it ends when the restarted flared registers,
+   or the pod is replaced). The reply means "the label is off and the
+   partition Service names the current master": **OK only when the removal is
+   confirmed**, i.e. the JSON patch went through (up to 3 tries, 0.5 s apart)
+   AND a read back shows the pod with that UID without the label. If it is not
+   confirmed (the API refused the patch or could not be read) the operator logs
+   `serving label of <pod> NOT confirmed off`, still waits for a Terminating
+   master's handover and re-points the partition Service (that does not depend
+   on the label), and replies `SERVER_ERROR` (fail closed). The preStop then
+   does not report success: it logs `the operator did not confirm that the
+   serving label is off`, fails readiness at once and goes on with the same
+   drain. It does not retry itself: the operator already retried, and a longer
+   wait here would only keep the pod Ready and labelled while the label cannot
+   be removed. This is the safe choice because the pod is stopping anyway
+   (the announcement is remembered, so the next operator pass removes the
+   label; readiness has failed, so a client LoadBalancer that follows the
+   endpoints drops the pod), and flared keeps answering for at least
+   `cluster.servingOffWaitSeconds` after readiness failed. A client therefore
+   sees no error and no wait beyond the usual bound; the only difference is
+   that the label can stay for up to one operator pass longer than readiness
+   (E2E `client-serving-gate` G9, seam `FLARE_TEST_SERVING_LABEL_FAIL_FILE`);
+   **Stop and add are one consistent state in the API object.** The label is
+   taken off by ONE merge patch that also sets the annotation
+   `flare.gree.net/serving-stopped=<pod UID>:<restart count of the flared
+   container>` (bound to the UID). The ADD is decided on ONE read of the pod
+   (same UID, no `deletionTimestamp`, no current serving-stopped annotation,
+   and the pod's own stop marker absent; an unreadable marker is no add) and
+   done by ONE JSON patch that tests `metadata.resourceVersion` of that read
+   (and the UID): a stop or deletion that starts after the read changes the
+   version, the API refuses the patch and nothing is added (log: `serving label
+   ADD patch for <pod> was refused by the API`; decisions are logged as
+   `serving label ADD decided for <pod>` / `serving label ADD refused for
+   <pod>: <why>`). The annotation is stale once the container has restarted
+   (its restart count is larger) or the pod is another incarnation; the add
+   that follows the new flared's readiness removes it in the same patch. The
+   marker is still written BEFORE the announcement (the operator reads it as
+   the proof for a container-only stop that is not Terminating), so an
+   announcement that is processed only after an add is not prevented by the
+   marker order but undone at once: the label is off before the reply, which
+   the preStop waits for before it fails readiness (E2E G10, G11; seams
+   `FLARE_TEST_SERVING_ADD_DELAY_FILE`);
+2. creates `/tmp/flare-stopping`: the readiness probe fails from then on. It
+   comes after the reply on purpose: with readiness failing first, the
+   partition Service that still named the master being handed over had no
+   endpoint, and clients that connected between the end of the master-absent
+   window and the Service's re-pointing were refused (CONNERR, 11 errors over
+   3.1 s in the delete-master E2E);
+3. waits at least `cluster.servingOffWaitSeconds` (default 10) so a load
+   balancer that follows the endpoints stops sending new connections;
+4. only then the existing drain (proxy, forwards delivered, quiet).
+
+flared keeps answering throughout, so a request already on the pod finishes.
+If the operator cannot be reached (down, not the leader) the `preStop` goes on
+(its log says so): readiness fails by itself within the probe's failure window
+and the operator removes the label at its next pass, but a load balancer may
+still send for that long. Why not a narrow self-patch of the label by the pod:
+it needs `patch` on pods for the flared service account (every flared pod could
+relabel any other pod of the namespace; RBAC cannot restrict by label) and a
+TLS client in the flared image; the operator-port announcement needs neither
+and can do no more than take a label off.
+
+### A hard crash cannot be announced: the bound
+
+SIGKILL, a segfault, an OOM kill, a lost node: no `preStop` runs. The bound
+that holds, and the test that checks it (`client-serving-gate` G5): the dead
+flared's connections end at once, a new connection to the pod is refused or
+reset at once while the process is down, and the new process listens only after
+its storage is open. So a client **fails fast, never hangs**: requests sent to
+that pod fail (errors are possible, until the operator takes the label off at
+the new flared's registration, seconds) and none waits more than 2 s. A client
+should retry on another connection. Nothing in the chart can avoid these
+errors: the pod's death is not known beforehand.
+
 ## Cordon (`kubectl cordon` / `drain`) moves the pods off a node {#cordon-move}
 
 Design: `flare-ci-inputs/decisions/NODE-OPS-NOSTOP-IMPLEMENTATION-PLAN-2026-10-26.md`

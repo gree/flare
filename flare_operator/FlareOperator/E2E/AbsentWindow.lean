@@ -57,7 +57,7 @@ private def sinceOf (l : String) : Option Nat :=
   | _ :: r :: _ => (r.splitOn " ms").head?.bind String.toNat?
   | _ => none
 
-private def partOf (l : String) : Option String :=
+def partOf (l : String) : Option String :=
   match l.splitOn "HANDOVER p" with
   | _ :: r :: _ => (r.splitOn " ").head?
   | _ => none
@@ -102,6 +102,36 @@ def scan (log : String) : Scan := Id.run do
         | none => pure ()
     | _, _ => pure ()
   return { r with unclosed := r.unclosed ++ starts.reverse }
+
+/-- The wall-clock span of each window, from a log read with timestamps
+    (`kubectl logs --timestamps`: every line starts with an RFC 3339 stamp).
+    `(open stamp, close stamp)`; a window that never closed has `none` (it
+    lasts to the end of the log). Same pairing as `scan`: an open is closed
+    by the next close line (V2, rollback, or the `promoting -> done` line) of
+    its partition; a resumed rollback close counts as a close too. -/
+def stampSpans (log : String) : List (String × Option String) := Id.run do
+  let mut starts : List (String × String) := []
+  let mut out : List (String × Option String) := []
+  for raw in log.splitOn "\n" do
+    let ws := raw.splitOn " "
+    let stamp := ws.headD ""
+    let l := " ".intercalate ws.tail
+    match partOf l with
+    | none => pure ()
+    | some p =>
+      if containsSubstr l "master-absent window opens: V1 publish begins" then
+        match starts.lookup p with
+        | some t0 => out := out ++ [(t0, none)]
+        | none => pure ()
+        starts := (p, stamp) :: starts.filter (·.1 != p)
+      else if (closeKindOf l).isSome
+          || containsSubstr l "master-absent window closes: rollback published and confirmed (resumed" then
+        match starts.lookup p with
+        | some t0 =>
+          out := out ++ [(t0, some stamp)]
+          starts := starts.filter (·.1 != p)
+        | none => pure ()
+  return out ++ (starts.reverse.map fun (_, t) => (t, none))
 
 /-- Every window as a report line part. -/
 def Scan.describe (s : Scan) : String :=

@@ -21,6 +21,7 @@ import FlareOperator.K8s.FlareCluster
 import FlareOperator.Flare.Protocol
 import FlareOperator.StateMachine.Reconciler
 import FlareOperator.Server.PublicationGate
+import FlareOperator.StateMachine.ServingGate
 
 namespace FlareOperator.Server
 
@@ -57,6 +58,37 @@ initialize leftActiveRef : IO.Ref (List String) ← IO.mkRef []
     up on its registration and restarts, as when it read nothing within 1 s
     (41211110343). Once per process. -/
 initialize firstNodeAddDroppedRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Run for every `node add` (a flared process that is starting; it registers
+    BEFORE it listens or opens its storage) with the registering server name,
+    concurrently with the registration. Main sets it to take the pod's serving
+    label off: the pod answers nothing until it is Active again. The reply
+    waits for it only briefly (`hookWaitMs`): flared gives up on a
+    registration it reads nothing for within 1 s. -/
+initialize registrationHookRef : IO.Ref (String → IO Unit) ← IO.mkRef (fun _ => pure ())
+
+/-- Run for every `serving off <pod> <uid>` line (the preStop of a flared that
+    is about to stop, planned: a liveness kill, a rolling delete) with the pod,
+    the UID it claims and the connection's source address. Main verifies the
+    claim against the API (ServingGate.authorizeServingOff); only a verified
+    stop is remembered and takes the pod's serving label off, and only then
+    is the reply `OK` sent (after the label is off, so the preStop that waits
+    for it knows). It returns false for a claim it refused: nothing was
+    changed, and the reply is an error. -/
+initialize servingOffHookRef : IO.Ref (String → String → Option String → IO Bool) ←
+  IO.mkRef (fun _ _ _ => pure false)
+
+/-- Pods (name, UID) whose flared announced it is stopping (`serving off`,
+    verified) and has not registered since: the serving label is not put back
+    on them (StateMachine/ServingGate `stopping`). Keyed by UID too: a pod
+    re-created under the name is not the one that announced. Cleared when that
+    pod's flared registers again (the restarted process). In memory: an operator restart
+    forgets it, so the operator also reads the pod's own stop marker before
+    every label add (`ServingGate.addAllowed`; unreadable = no add). -/
+initialize stoppingPodsRef : IO.Ref (List (String × String)) ← IO.mkRef []
+
+/-- the longest a registration reply waits for `registrationHookRef` -/
+def hookWaitMs : Nat := 400
 
 /-- Encapsulates the shared mutable state for the TCP server.
     All fields are IO.Ref for thread-safe access from concurrent handlers.
@@ -155,7 +187,25 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
     | none =>
       running := false
     | some line =>
-     if (← firstBuildPendingRef.get) then
+     if line.trim.startsWith "serving off" then
+      -- a stopping flared's preStop: the claim is verified against the API
+      -- and the connection's source; label off, then the reply. A line that
+      -- is not a well-formed claim, or a claim that does not hold, changes
+      -- nothing.
+      let src ← try
+          pure (some (toString (← sock.getPeerName).ipAddr))
+        catch _ => pure none
+      let ok ← match FlareOperator.ServingGate.parseServingOff line with
+        | some (pod, uid) =>
+          let hook ← servingOffHookRef.get
+          try hook pod uid src catch e =>
+            IO.eprintln s!"[flare-operator] serving off {pod}: {e}"
+            pure false
+        | none =>
+          IO.eprintln s!"[flare-operator] serving off refused: not a well-formed `serving off <pod> <uid>` (from {src.getD "?"})"
+          pure false
+      sendResponse sock (serializeResponse (if ok then FlareResponse.OK else FlareResponse.ServerError "serving off refused"))
+     else if (← firstBuildPendingRef.get) then
       sendResponse sock (serializeResponse firstBuildPendingResponse)
      else
       -- Parse: pure (String → FlareEvent)
@@ -167,6 +217,11 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
         IO.eprintln s!"[TcpServer] node add read {(← IO.monoMsNow) - acceptedAtMs} ms after its connection was accepted"
       first := false
       let event := parseFlareCommand line
+      let hookTask ← match event with
+        | .NodeAdd n _ =>
+          let hook ← registrationHookRef.get
+          some <$> IO.asTask (prio := .dedicated) (try hook n catch _ => pure ())
+        | _ => pure none
       IO.eprintln s!"[DEBUG] Parsed to: {toString (repr event) |>.take 150}"
       -- Atomic read-modify-write: modifyGet uses Ref.take (destructive read)
       -- to prevent lost updates from concurrent handlers.
@@ -276,6 +331,13 @@ def handleConnection (sock : Socket) (state : ServerState) (acceptedAtMs : Nat :
         IO.eprintln "[flare-operator] TEST SEAM: the first node add was applied and its connection closed unanswered (FLARE_TEST_DROP_FIRST_NODE_ADD)"
         running := false
       else
+        -- the registering pod's serving label is off before flared (which
+        -- listens as soon as this reply is applied) can be sent a client
+        if let some t := hookTask then
+          let mut waited := 0
+          while waited < hookWaitMs && !(← IO.hasFinished t) do
+            IO.sleep 10
+            waited := waited + 10
         match response with
         | .CloseConnection =>
           running := false

@@ -121,6 +121,10 @@ structure ClusterConfig where
       a replacement) needs to be observable. 0 = no hook (fast pod deletes, the
       default for most suites). Mirrors the chart's cluster.drainSeconds. -/
   drainSeconds : Nat := 0
+  /-- the chart's cluster.servingOffWaitSeconds: the least time after the
+      stop began before the preStop's quiet reading may end the wait (the
+      serving label comes off, the client LoadBalancer follows). 0 = none. -/
+  servingOffWaitSeconds : Nat := 0
   /-- terminationGracePeriodSeconds of the flared StatefulSet; 0 = the suite
       default (5, or the drain window + 75). A suite that must tell a prompt
       exit from a SIGKILL at the grace period sets it long. -/
@@ -468,7 +472,15 @@ def statefulSetYaml (cfg : ClusterConfig) : String :=
                   - /bin/bash
                   - -c
                   - |
-                    end=$(( $(date +%s) + {cfg.drainSeconds} ))
+                    t0=$(date +%s); end=$(( t0 + {cfg.drainSeconds} ))
+                    printf '%s' \"$FLARE_POD_UID\" > /tmp/flare-serving-off
+                    if timeout 45 bash -c 'exec 4<>/dev/tcp/{operatorSvc}/{cfg.operatorPort} && printf \"serving off %s %s\\r\\n\" \"$(hostname)\" \"$FLARE_POD_UID\" >&4 && read -r r <&4 && case \"$r\" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
+                      echo \"flare preStop: serving label taken off by the operator; waiting for the client LoadBalancer\" > /proc/1/fd/1
+                    else
+                      echo \"flare preStop: the operator did not confirm that the serving label is off (readiness fails now and the drain goes on; the operator removes the label at its next pass)\" > /proc/1/fd/1
+                    fi
+                    : > /tmp/flare-stopping
+                    while [ \"$(date +%s)\" -lt $(( t0 + {cfg.servingOffWaitSeconds} )) ] && [ \"$(date +%s)\" -lt \"$end\" ]; do sleep 0.2; done
                     rd() \{ \{ exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort} && printf 'stats\\r\\nquit\\r\\n' >&3 && timeout 5 tr -d '\\r' <&3; } 2>/dev/null; }
                     st() \{ printf '%s\\n' \"$1\" | sed -n \"s/^STAT $2 //p\"; }
                     out=$(rd); d0=$(st \"$out\" proxy_write_dropped); f0=$(st \"$out\" proxy_write_failed)
@@ -618,13 +630,17 @@ spec:
           # mirrors the helm chart: the port answers, or flared is not serving
           # yet (waits for its first index connection, or opens its storage:
           # marker present only then, holding the time of the last beat;
-          # accepted while younger than 60 s)
+          # accepted while younger than 60 s). TEST SEAM (this E2E StatefulSet
+          # only, not the chart): a file /tmp/flare-test-liveness-fail makes the
+          # probe fail, so the kubelet stops the container the way it does for
+          # a real liveness failure (preStop first, then SIGTERM; the pod is
+          # not Terminating)
           livenessProbe:
             exec:
               command:
                 - /bin/bash
                 - -c
-                - 'read -r t < /tmp/flared-waiting-first-index 2>/dev/null && [ $(( EPOCHSECONDS - t )) -lt 60 ] || exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort}'
+                - '[ ! -e /tmp/flare-test-liveness-fail ] && ( read -r t < /tmp/flared-waiting-first-index 2>/dev/null && [ $(( EPOCHSECONDS - t )) -lt 60 ] || exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort} )'
             initialDelaySeconds: 10
             periodSeconds: 5
             failureThreshold: 6
@@ -638,6 +654,7 @@ spec:
                 - /bin/bash
                 - -c
                 - |
+                  [ ! -e /tmp/flare-stopping ] || exit 1
                   exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort} || exit 1
                   printf 'stats nodes\\r\\nquit\\r\\n' >&3
                   out=$(tr -d '\\r' <&3)

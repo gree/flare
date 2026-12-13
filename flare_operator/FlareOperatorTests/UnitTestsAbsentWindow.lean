@@ -3,12 +3,14 @@
   master-absent windows (E2E/AbsentWindow.lean). Called from UnitTests.run.
 -/
 import FlareOperator.E2E.AbsentWindow
+import FlareOperator.E2E.LoadWriter
 import FlareOperator.StateMachine.Handover
 
 namespace FlareOperator.UnitTestsAbsentWindow
 
 open FlareOperator.E2E.AbsentWindow
 open FlareOperator.Handover
+open FlareOperator.E2E.NodeOps
 
 private def opens (p : Nat) (t : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {t} ms)"
@@ -134,6 +136,31 @@ def results : List (String × Bool) := Id.run do
               retryDue cfgR (some (resume eCl)) "m" "" tLate
                 && (eRetry.map (·.attempt)) == some 2 && eRetry.all (fun x => !rbCloseDue x)
                 && !retryDue cfgR (some (resume { eAb with rbWindowClosed := true })) "m" "" 0)]
+  -- wall-clock spans of the windows (a log read with timestamps)
+  let ts := fun (t : String) (l : String) => t ++ " " ++ l
+  let sp := stampSpans (lines [ts "2026-12-11T10:00:00.100000000Z" (opens 0 100), ts "2026-12-11T10:00:00.200000000Z" (phase 0 150 "draining" "promoting"),
+                               ts "2026-12-11T10:00:05.000000000Z" (v2 0 400), ts "2026-12-11T10:00:05.100000000Z" (phase 0 500 "promoting" "done"),
+                               ts "2026-12-11T10:01:00.000000000Z" (opens 1 900), ts "2026-12-11T10:01:08.000000000Z" (rb 1 1000)])
+  r := r ++ [("window spans: each open pairs with its close line's stamp; the later done line is no second close",
+              sp == [("2026-12-11T10:00:00.100000000Z", some "2026-12-11T10:00:05.000000000Z"),
+                     ("2026-12-11T10:01:00.000000000Z", some "2026-12-11T10:01:08.000000000Z")])]
+  let sp2 := stampSpans (lines [ts "2026-12-11T10:00:00.000000000Z" (opens 0 100), ts "2026-12-11T10:00:09.000000000Z" (opens 1 200),
+                                ts "2026-12-11T10:00:10.000000000Z" (v2 1 900)])
+  r := r ++ [("window spans: a window that never closed has no close stamp (it lasts to the end of the log), the other partition's close is its own",
+              sp2 == [("2026-12-11T10:00:09.000000000Z", some "2026-12-11T10:00:10.000000000Z"),
+                      ("2026-12-11T10:00:00.000000000Z", none)])]
+  r := r ++ [("window spans: a log without window lines has none", (stampSpans (lines ["2026-12-11T10:00:00Z [flare-operator] nothing"])).isEmpty)]
+  -- the requests of a load apart by the windows (wall µs)
+  let mkRec := fun (t0 t1 : Nat) =>
+    ({ w := 0, n := 0, key := "k", value := "v", reply := "STORED", t0, t1, peer := "p", m0 := t0, m1 := t1 } : LoadRec)
+  let res : LoadResult := { recs := [mkRec 1000000 1050000, mkRec 10000000 15500000, mkRec 14000000 14050000, mkRec 30000000 30050000], windows := [] }
+  let (out, inW) := splitByWindows res [(10000000, 15000000)] 1000000
+  r := r ++ [("load split: a request in flight during a window (even one that ended after it closed) is in the window; the others are outside",
+              out.recs.map (·.t0) == [1000000, 30000000] && inW.recs.map (·.t0) == [10000000, 14000000])]
+  let (out2, in2) := splitByWindows res [(10000000, 15000000)] 0
+  r := r ++ [("load split: a request that ended before the window opened or began after it closed is outside (margin 0)",
+              out2.recs.length == 2 && in2.recs.length == 2
+                && (splitByWindows res [(16000000, 17000000)] 0).2.recs.isEmpty)]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

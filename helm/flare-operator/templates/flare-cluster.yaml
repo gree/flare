@@ -18,6 +18,14 @@
        from a release predating this key) falls back to 60. */}}
 {{- $drain := 60 }}
 {{- if hasKey $c "drainSeconds" }}{{- $drain = $c.drainSeconds }}{{- end }}
+{{- /* servingOffWaitSeconds: the least time the preStop gives the operator to
+       take this pod's serving label off (it does so within one pass of
+       seeing the pod Terminating) and the client LoadBalancer to stop
+       sending, before the "no new client connection" check can end the
+       wait. hasKey, like drainSeconds: 0 is a value. The preStop tells the
+       operator first (`serving off`), so the wait only covers the LB. */}}
+{{- $servingOff := 10 }}
+{{- if hasKey $c "servingOffWaitSeconds" }}{{- $servingOff = $c.servingOffWaitSeconds }}{{- end }}
 {{- /* drainSeconds 0 = no preStop: a Terminating master is stopped before
        the ordered handover can move it, so a planned switch of it is NOT
        lossless. Allowed only with the explicit allowAbruptStop (review of
@@ -632,6 +640,8 @@ spec:
                 - /bin/bash
                 - -c
                 - |
+                  # the preStop of a stopping flared: not Ready from now on
+                  [ ! -e /tmp/flare-stopping ] || exit 1
                   exec 3<>/dev/tcp/127.0.0.1/{{ $c.flarePort }} || exit 1
                   printf 'stats nodes\r\nquit\r\n' >&3
                   out=$(tr -d '\r' <&3)
@@ -678,7 +688,44 @@ spec:
                   - /bin/bash
                   - -c
                   - |
-                    end=$(( $(date +%s) + {{ int $drain }} ))
+                    t0=$(date +%s); end=$(( t0 + {{ int $drain }} ))
+                    # Out of client traffic FIRST, whatever stops this flared
+                    # (a rolling delete, a liveness kill that restarts only
+                    # the container: the pod is not Terminating then and the
+                    # operator would not notice): the operator is told on its
+                    # own port (the way flared registers; no API right for the
+                    # pod) to take the serving label off and not put it back,
+                    # and to point the partition Service at the current master.
+                    # A master that is Terminating is named by its partition
+                    # Service until its ordered handover has moved the master,
+                    # so the operator holds the reply for that handover (up to
+                    # 40 s, the wait here is 45 s) and answers OK after the
+                    # Service names the new master. Only then does readiness
+                    # fail: failing it earlier left that Service with no
+                    # endpoint from the start of the handover until the
+                    # Service was re-pointed, and clients connecting then
+                    # were refused. Then at least
+                    # servingOffWaitSeconds pass so a client LoadBalancer that
+                    # forwards to pod IPs stops sending before this flared
+                    # stops accepting.
+                    # The announcement carries the pod's own UID (downward API)
+                    # and the operator checks it against the API: the pod
+                    # exists with that UID, the connection comes from its
+                    # address, and it is Terminating, or (a stop that restarts
+                    # only the container) this marker, written here before the
+                    # announcement, holds the UID: a file only this container
+                    # can create (a restarted container starts without it).
+                    # No shared token: any pod that could read one could use
+                    # it for every pod; the API facts bind each request to
+                    # its own pod.
+                    printf '%s' "$FLARE_POD_UID" > /tmp/flare-serving-off
+                    if timeout 45 bash -c 'exec 4<>/dev/tcp/{{ include "flare-operator.fullname" . }}.{{ $ns }}.svc.cluster.local/{{ .Values.service.port }} && printf "serving off %s %s\r\n" "$(hostname)" "$FLARE_POD_UID" >&4 && read -r r <&4 && case "$r" in OK*) exit 0;; *) exit 1;; esac' 2>/dev/null; then
+                      echo "flare preStop: serving label taken off by the operator; waiting for the client LoadBalancer" > /proc/1/fd/1
+                    else
+                      echo "flare preStop: the operator did not confirm that the serving label is off (readiness fails now and the drain goes on; the operator removes the label at its next pass)" > /proc/1/fd/1
+                    fi
+                    : > /tmp/flare-stopping
+                    while [ "$(date +%s)" -lt $(( t0 + {{ int $servingOff }} )) ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.2; done
                     rd() { { exec 3<>/dev/tcp/127.0.0.1/{{ $c.flarePort }} && printf 'stats\r\nquit\r\n' >&3 && timeout 5 tr -d '\r' <&3; } 2>/dev/null; }
                     st() { printf '%s\n' "$1" | sed -n "s/^STAT $2 //p"; }
                     out=$(rd); d0=$(st "$out" proxy_write_dropped); f0=$(st "$out" proxy_write_failed)
@@ -794,8 +841,14 @@ spec:
     app: flare
     cluster: {{ $c.name }}
     {{- if .Values.nodeReplacement.enabled }}
-    # the operator puts this label on a pod that can serve and takes it off
-    # before a cordon move empties the pod (nodeReplacement)
+    # The operator puts this label on a pod only once flared answers a real
+    # request (Ready + the operator's own stats round trip) and the node is
+    # Active in its map, and takes it off when that stops holding (a flared
+    # restarted in its container), before it deletes the pod itself
+    # (rolling, cordon move) and when the pod is Terminating. A new pod never
+    # starts with it. A client LoadBalancer that health-checks by TCP only
+    # (a kernel answers the SYN while flared still opens its storage) must be
+    # set to follow this Service's endpoints: docs/RUNBOOK.md.
     flare.gree.net/serving: "true"
     {{- end }}
   ports:

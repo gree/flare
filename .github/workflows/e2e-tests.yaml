@@ -109,6 +109,7 @@ jobs:
             {"group":"repair","suites":"replica-repair,prepare-evidence,native-metrics,continuous-replication-upgrade,continuous-replication-lag-hold-unreadable"},
             {"group":"node-ops-switch-a","suites":"node-ops-switch-delete,node-ops-switch-rolling"},
             {"group":"node-ops-switch-b","suites":"node-ops-switch-rollboth,node-ops-switch-gate"},
+            {"group":"client-serving-gate","suites":"client-serving-gate-pvc,client-serving-gate-tmpfs"},
             {"group":"node-ops-switch-c","suites":"node-ops-switch-drain,node-ops-switch-savefail"},
             {"group":"node-ops-switch-d","suites":"node-ops-switch-sigterm-hold,node-ops-switch-tmpfs-sigterm-hold"},
             {"group":"node-ops-switch-e","suites":"node-ops-switch-abortretry,node-ops-switch-tmpfs-abortretry"},
@@ -569,12 +570,14 @@ jobs:
           # out on the multinode cluster (40729612644: "failed to create
           # fsnotify watcher: too many open files" cut the S5 log follow)
           sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288
-          case "$SUITE_GROUP" in node-ops*) multi=1 ;; *) multi=0 ;; esac
+          case "$SUITE_GROUP" in node-ops*|client-serving-gate*) multi=1 ;; *) multi=0 ;; esac
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',node-ops-'; then multi=1; fi
           # suites that live in a node-ops group but are not named node-ops-*
           # (one flared pod per worker): alone on one node their pods never schedule
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',history-continuation-handover-load\(-dropped\)\?,'; then multi=1; fi
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then multi=1; fi
+          # the client serving-gate suites (client-serving-gate-*): one flared pod per labelled worker
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',client-serving-gate-'; then multi=1; fi
           # the continuation cordon move needs a fourth data worker
           kindcfg=.github/kind/multinode.yaml
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then

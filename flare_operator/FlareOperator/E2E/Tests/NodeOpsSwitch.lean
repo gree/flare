@@ -57,7 +57,7 @@ def cfgOf (name : String) (tmpfs pvc : Bool) : ClusterConfig :=
     debugPod := s!"debug-{name}", storageBackend := "rocksdb", useTmpfs := tmpfs, usePvc := pvc,
     drainSeconds := 60, pdbMaxUnavailable := some 1, multiNode := true }
 
-private def svcHost (c : Ctx) : String := s!"{c.cfg.name}-0.{c.cfg.«namespace»}.svc.cluster.local"
+def svcHost (c : Ctx) : String := s!"{c.cfg.name}-0.{c.cfg.«namespace»}.svc.cluster.local"
 private def podHost (c : Ctx) (pod : String) : String := s!"{pod}.{c.cfg.name}-nodes.{c.cfg.«namespace»}.svc.cluster.local"
 
 /-- Redundancy restored: a master and an ACTIVE replica of partition 0, both
@@ -66,7 +66,7 @@ private def podHost (c : Ctx) (pod : String) : String := s!"{pod}.{c.cfg.name}-n
     `rocksdb_source_epoch` equals the master's and `repl_read_source_eligible`
     is 1): a replica left on an older history after a re-promotion under the
     same pod name is not redundancy (baseline 40341355474, S3 -> S4). -/
-private def redundant (c : Ctx) (avoid : Option String) : IO Bool := do
+def redundant (c : Ctx) (avoid : Option String) : IO Bool := do
   let some ps ← c.pods | return false
   let some (some m, rs) ← c.roles | return false
   let v ← c.nodeView
@@ -90,7 +90,7 @@ private def redundant (c : Ctx) (avoid : Option String) : IO Bool := do
 
 /-- One timeline row: the operator's map, each pod's own view and copy, and
     the CR's replica-repair status. Returns pod ip -> name for attribution. -/
-private def switchSample (c : Ctx) : IO (List (String × String)) := do
+def switchSample (c : Ctx) : IO (List (String × String)) := do
   let t ← epochNow
   let roles ← c.roles
   let pods := (← c.pods).getD []
@@ -112,7 +112,7 @@ private def switchSample (c : Ctx) : IO (List (String × String)) := do
   return pods.filterMap fun p => if p.ip.isEmpty then none else some (p.ip, p.name)
 
 /-- Sample every ~2 s until `done` or `secs` elapse; the ip -> pod table seen. -/
-private partial def observe (c : Ctx) (secs : Nat) (done : IO Bool) : IO (List (String × String) × Bool) := do
+partial def observe (c : Ctx) (secs : Nat) (done : IO Bool) : IO (List (String × String) × Bool) := do
   let deadline := (← nowSec) + secs
   let mut ips : List (String × String) := []
   repeat
@@ -127,12 +127,12 @@ private partial def observe (c : Ctx) (secs : Nat) (done : IO Bool) : IO (List (
     active): every scenario assumes a settled operator. CI 40653574118 sent
     S6's SIGTERM ~60 s before the grace ended (the setup is slower there), and
     the restarted master was handled as a grace-period rejoin. -/
-private def operatorSettled (c : Ctx) : IO Bool :=
+def operatorSettled (c : Ctx) : IO Bool :=
   waitForCondition "the operator's startup grace period is over" 300 do
     return containsSubstr (← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 5000) "grace period over"
 
 /-- Final copies: (pod, own copy); an unreadable copy is `none`, never empty. -/
-private def finalCopies (c : Ctx) (tag : String) : IO (List (String × Option (List (String × String)))) := do
+def finalCopies (c : Ctx) (tag : String) : IO (List (String × Option (List (String × String)))) := do
   let ps := (← c.pods).getD []
   let mut out := []
   for p in ps do
@@ -141,7 +141,7 @@ private def finalCopies (c : Ctx) (tag : String) : IO (List (String × Option (L
     out := out ++ [(p.name, cp)]
   return out
 
-private def recordMissing (c : Ctx) (who : String) (ws : List WriteRec) (copy : List (String × String)) : IO Nat := do
+def recordMissing (c : Ctx) (who : String) (ws : List WriteRec) (copy : List (String × String)) : IO Nat := do
   let miss := missingAcks ws copy
   for w in miss.take 2000 do c.art "missing.txt" s!"{who} {w.key}={w.value} acked t={w.t} via {w.ip} -> {(copy.lookup w.key).getD "(absent)"}"
   return miss.length
@@ -1531,13 +1531,13 @@ def cordonTwoNodesTest (c : Ctx) : IO TestResult := do
     return if fails.isEmpty then .pass else .fail (String.intercalate "; " fails)
 
 /-- the restart count of the pod's flared container -/
-private def podRestartCount (c : Ctx) (pod : String) : IO (Option Nat) := do
+def podRestartCount (c : Ctx) (pod : String) : IO (Option Nat) := do
   match ← kubectl ["get", "pod", pod, "-n", c.cfg.«namespace», "-o", "jsonpath={.status.containerStatuses[0].restartCount}"] with
   | .ok o => return o.trim.toNat?
   | .error _ => return none
 
 /-- the pod's flared container is ready -/
-private def podContainerReady (c : Ctx) (pod : String) : IO Bool := do
+def podContainerReady (c : Ctx) (pod : String) : IO Bool := do
   match ← kubectl ["get", "pod", pod, "-n", c.cfg.«namespace», "-o", "jsonpath={.status.containerStatuses[0].ready}"] with
   | .ok o => return o.trim == "true"
   | .error _ => return false

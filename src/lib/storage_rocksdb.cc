@@ -1175,6 +1175,9 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 			string f;
 			this->_copy_identity_consistent = copy_fs::read_small_file(this->_data_path + "/" + copy_fs::kCopyIdFile, f) == 0 && f == v;
 		}
+		// the sealed staging copy left a clean-shutdown record (its exact count); valid only while
+		// no sequence number was spent since, so it is read before anything below writes
+		this->_dc_record_ok = this->_read_count_record(this->_dc_record);
 		this->_clear_header_cache();
 		if (this->_load_or_init_generations() < 0) {
 			log_err("copy switch: generations of the new live copy could not be loaded", 0);
@@ -1188,8 +1191,10 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 			}
 		}
 		this->_tombstone_sweep_cursor.clear();
-		// the staged copy carries the counter its own staging seed wrote: validated, then no scan
-		this->_dc_seed("copy switch", false);
+		// the staged copy carries the counter its own staging seed wrote (validated), or, on a node
+		// that keeps none, the record its seal wrote: no scan. Only a copy with neither (its scans
+		// failed, so the seal wrote no record) is scanned; see docs/design-rebuild-key-scans.md.
+		this->_dc_seed("copy switch", true);
 		this->_quarantined = this->_quarantined_now();
 		{
 			// the verified staged copy replaced the live one: a partial marker
@@ -1236,7 +1241,9 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 }
 
 void storage_rocksdb::_write_count_record() {
-	if (!this->_count_record_on_close || this->_db == NULL || this->_staging) {
+	// a sealed staging copy writes it too: the copy switch reads it (switch_to_staging), so the
+	// whole-copy scan there is not needed; the record is bound to the sequence and the copy id
+	if (!this->_count_record_on_close || this->_db == NULL) {
 		return;
 	}
 	if (!this->_count_exact) {
@@ -1922,7 +1929,11 @@ storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool exist
 	s->_dc_armed = this->_dc_armed;		// a staging copy gets its own counter, written by its own seed
 	s->set_max_total_wal_size_mb(this->_max_total_wal_size_mb);
 	s->set_blob_gc(this->_blob_gc);
-	if (s->open() < 0) {
+	s->_count_scan_fail_for_test = this->_staging_open_scan_fail_for_test;
+	this->_staging_open_scan_fail_for_test = false;
+	const int opened = s->open();
+	s->_count_scan_fail_for_test = false;
+	if (opened < 0) {
 		log_err("staging: the copy at [%s] does not open", path.c_str());
 		delete s;
 		return NULL;
@@ -1998,8 +2009,15 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 	} while (false);
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	if (r == 0) {
-		// the staging copy's counter was seeded at its open and describes these keys: no rescan
-		this->_dc_seed("staging adopted a history", false);
+		// adopting a history writes reserved keys and recreates the metadata family only: the live
+		// keys are those of the open (or of the dump), so the count stays. Only a staging copy whose
+		// count was never established (the open's scan failed) is scanned here. A rebuild scans once when
+		// its scan succeeds and the seal record is valid at the switch, twice when the record is missing
+		// or stale (the switch scans); after a failed scan each later step (this one, the copy switch)
+		// may scan again. At most 3 scans in one attempt, and the copy is never counted by guess.
+		if (!this->_count_exact) {
+			this->_dc_seed("staging adopted a history", false);
+		}
 		log_notice("staging copy %s follows master_id %s, source epoch %s from %llu", this->get_copy_id().c_str(),
 			master_id.c_str(), epoch.empty() ? "(none: legacy source; own epoch kept)" : epoch.c_str(), (unsigned long long)cursor);
 	}

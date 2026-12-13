@@ -806,6 +806,11 @@ namespace test_left_rejoin
 		cppcut_assert_equal(static_cast<uint64_t>(20000), t.left_grant_wait_ms);
 		cppcut_assert_equal(static_cast<uint64_t>(5000), t.confirm_ttl_ms);
 		cppcut_assert_equal(static_cast<uint64_t>(1000), t.install_margin_ms);
+		// the string of the suites also carries the operator's grant_ttl_ms: flared ignores it, the rest still applies
+		left_limits::table g = left_limits::shipped();
+		cppcut_assert_equal(2, left_limits::apply_test_overrides(g, "grant_wait_ms=60000,grant_ttl_ms=600000,confirm_ttl_ms=30000"));
+		cppcut_assert_equal(static_cast<uint64_t>(60000), g.left_grant_wait_ms);
+		cppcut_assert_equal(0, left_limits::apply_test_overrides(g, "grant_ttl_ms=0"));
 		// the seam is not an approval: the table is still not reviewed and does not become valid
 		cppcut_assert_equal(false, t.reviewed);
 		string why;

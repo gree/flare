@@ -100,7 +100,7 @@ inline bool valid(const table& t, string& why) {
 /**
  *	THE TEST-ONLY SEAM (stage 3, for the E2E suites of design 13.2, whose waits cannot be the production ones): the process
  *	environment variable FLARE_TEST_LEFT_LIMITS, `key=value` pairs separated by commas, overrides the named limits of THIS process's table.
- *	Keys: pin_lease_ms, pin_hard_cap_ms, rejoin_max_ms, grant_wait_ms, confirm_ttl_ms, install_margin_ms, clock_skew_ms. It is not an
+ *	Keys: pin_lease_ms, pin_hard_cap_ms, rejoin_max_ms, grant_wait_ms, confirm_ttl_ms, install_margin_ms, clock_skew_ms (and the operator's grant_ttl_ms, read and ignored). It is not an
  *	approval (`reviewed` is untouched, and flared never decides to mark a window on it) and it is NEVER set in production: no manifest, chart
  *	or default carries it. Anything it cannot read (an unknown key, a non-number, a table that no longer holds its orderings) leaves the
  *	table exactly as it was: a seam is applied whole or not at all. Returns the number of limits it changed.
@@ -135,6 +135,15 @@ inline int apply_test_overrides(table& t, const char* spec) {
 		else if (key == "confirm_ttl_ms") f = &n.confirm_ttl_ms;
 		else if (key == "install_margin_ms") f = &n.install_margin_ms;
 		else if (key == "clock_skew_ms") f = &n.clock_skew_ms;
+		else if (key == "grant_ttl_ms") {
+			// the OPERATOR's limit (a grant's lifetime, LeftCopy.Limits): the suites hand ONE string to the operator and to every flared, so
+			// flared reads the key as well-formed and ignores it. Rejecting it dropped the whole table (49146480828: the HOLD suites' 60 s grant
+			// wait stayed at 10 min and no pod reached HOLD in 420 s)
+			if (v == 0) {
+				return 0;
+			}
+			continue;
+		}
 		if (f == NULL || v == 0) {
 			return 0;
 		}

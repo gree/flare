@@ -85,3 +85,25 @@ Issue `flare-old-master-discard`（P6）。基準: `5daf3449`（段 3 + CI の k
 ### 未証明
 - HOLD の 2 suite の原因（上）。
 - `node-ops-switch-abortretry`（S8 本体）も同じ理由（Terminating への V1' 拒否）で、この branch では待つ文字列が出ないはず。master には d32a0896 が無いので S8 は master では通る。この branch で S8 を流して確かめる必要がある（流していない）。
+
+## 9. 3 回目の E2E（49146480828、7f07b070）の結果と修正
+
+10 suite 中 5 成功（`-pvc`・`-limits-missing-off`・3 つの `-kill-*`）。leg は 124 で timeout（残りの suite は走っていない）。
+
+| suite | 判定 | 根拠 | 対応 |
+|---|---|---|---|
+| `-unmarked-rollback-unchanged` | **製品の欠陥ではない**（d32a0896 の設計どおりの結果）。suite の誤差の規則が無かった | operator: V1 公開（master 不在の窓が開く）→ 10 s の drain が Th で abort → `is TERMINATING: no rollback map V1'` → 再 handover（a2）→ また Th で abort → 再々 handover（a3）が cut 解除後に V2。窓は V1 から V2 まで **26.7 s**（`absentSummary`）。この間 partition に master が無く、client 経路 4 / proxy 経路 2 の `no_partition_available`（1200 req/s のうち 6 件: 他は hold で遅れただけ）。master の pod は削除済みで、cut で全 pod から切られているので drain の証明が取れず、V1' を送れば pod の終了で ack 済みの write を失う（d32a0896 の理由）。**d32a0896 の前は V1' で master を戻していた**（Terminating の pod へ）ので、その代わりに「可用性」を捨てて「ack 済み write の保全」を取った変更の、意図した帰結 | `NodeOpsSwitch.abortNoV1Bound`（kind は `no_partition_available` のみ・40 件・40 s。`HandoverWindowE2E` S-F6、つまり d32a0896 自身の E2E と同じ上限を 1 つの kind に絞った）。**operator のログに V1' の拒否の行があったときだけ**使う（`v1Refused`）。V1' を送った run は 0 件のまま。通常の切替の「エラー 0」は変えない |
+| `node-ops-switch-abortretry`（S8） | 同上（待つ文字列が古い） | 同じ HANDOVER の行（`is TERMINATING: no rollback map V1'`・`aborted -> requested`）。S8 も master の pod を削除する | abort の待ちを「V1' が commit された」**または**「V1' の拒否の行」の両方を受ける（d32a0896 の無い master でも通る）。どちらだったかをログから読み、拒否のときだけ上の上限、V1' のときは 0 件 |
+| `-abort-after-fence-no-release` | **harness** | 切替は成功（master -2、エラー 4 件）。最終 map: -2 が master、-0（作り直された旧 master）が slave（`prepare`・Ready でない・凍結）、**-1 は proxy**（`own role=proxy partition=-1`）。harness は replica を map の slave から選ぶので -0 を読もうとして読めず UNOBSERVABLE。`redundant` も 600 s 待って false | `oldMasterMayStayUnready` の suite だけ: redundancy は要求せず（60 s だけ待つ）master が Ready であることを要求、凍結した旧 master のコピーは読まない（event に書く）。master の ack 済み write の欠落 0 は今までどおり検査する。**未確定**: 「-1 が proxy になって凍結した -0 が slave になる」のは operator の設計どおりか（replicas=2 per partition で、旧 master のコピーを第 2 のコピーとして残すため、と読んだが未確認）。次の run の最終 map と `own_role` で見る |
+| `-operator-down-hold-sticky` / `-hold-approved-exit` | **試験の設定の欠陥**（harness と flared の seam の不一致） | 旧 master の `guard words: fenced:fenced / wait:no_grant`（19:08:59）が 424 s 変わらず、HOLD にならなかった（D5 / D3 ではなく、D10 の**待ち**の途中）。`testLimits` の `grant_wait_ms=60000` は効いていない: 同じ文字列に operator だけの `grant_ttl_ms` があり、`left_limits.h apply_test_overrides` は**未知の key で表全体を捨てる**（仕様）ので、flared は既定の 10 min（`left_grant_wait_ms`）のままだった。窓は印付き（`marked for the old master continuation`）で、D3/D5 の skip ではない | `apply_test_overrides` は `grant_ttl_ms` を（operator の key として）読んで無視する（`flare_unit` ではなく `test_left_rejoin.cc` に 1 件）。**他の suite の flared も、今度は本当に短い limits（confirm 30 s / margin 5 s / rejoin 30 min / pin）で動く**ので、`-pvc` と `-kill-*` を回帰として再実行する |
+
+### 再実行する suite（全て multinode kind、1 run 最大 3）
+
+1. `node-ops-switch-abortretry`、`old-master-continuation-unmarked-rollback-unchanged`、`old-master-continuation-abort-after-fence-no-release`
+2. `old-master-continuation-operator-down-hold-sticky`、`old-master-continuation-hold-approved-exit`、`old-master-continuation-pvc`（flared の C++ が変わる）
+3. `old-master-continuation-limits-missing-off`、`old-master-continuation-kill-before-write`、`old-master-continuation-kill-between-db-and-file`
+4. `old-master-continuation-kill-after-write`、`old-master-continuation-kill-after-memory`（flared の limits が変わるので回帰）
+
+### 検証・未証明
+- `kjob lake build FlareOperator flare_operator flare_e2e flare_unit` 成功、`flare_unit` 1707 checks passed。`left_limits.h` の新しい分岐は単体の g++ でだけ確かめた（`apply_test_overrides` が 2 件・`grant_ttl_ms=0` は 0）。`nix build .#test-flare` / `test-flare-rocksdb` は**この run では流していない**。
+- **未証明**: (1) 製品側で「terminating な master の abort 後の master 不在をもっと短くできるか」は調べていない（drain 10 s × 2 + cut の長さ。短縮は V1' の安全性と引き換えで、設計判断）。(2) 上の abort suite の -1 が proxy になる件。(3) HOLD の 2 suite が実際に 60 s で HOLD になるか（次の run）。

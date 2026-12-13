@@ -6834,7 +6834,19 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 			iter->Next();
 			continue;
 		}
-		bytes += batch.writeBatchPtr->Data().size();
+		// A batch that would carry the slice past max_bytes is left for the
+		// next slice (MORE), unless the slice is empty: then it is sent alone,
+		// whole, because a batch is never split and a reader could not pass
+		// it otherwise. So a slice is at most max(max_bytes, one batch), not
+		// max_bytes plus a batch.
+		const uint64_t batch_bytes = batch.writeBatchPtr->Data().size();
+		if (max_bytes > 0 && !updates.empty() && bytes + batch_bytes > max_bytes) {
+			if (more != NULL) {
+				*more = true;
+			}
+			break;
+		}
+		bytes += batch_bytes;
 		// Copy the WriteBatch contents since writeBatchPtr is a unique_ptr
 		updates.push_back(std::make_pair(batch.sequence, *batch.writeBatchPtr));
 		iter->Next();

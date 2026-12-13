@@ -362,6 +362,34 @@ int op_repl_sync_wal::_run_server() {
 		throttler.set_bwlimit(static_cast<uint64_t>(this->_bwlimit_kbps));
 	}
 
+	// The ceiling on ONE batch. The slice bound above cannot split a batch, so
+	// without this a single huge WriteBatch is still read whole into this
+	// process (a value near the 2 GB item limit makes a batch of that size). The
+	// configured rocksdb_wal_max_batch_bytes applies on the serving side too
+	// (it was only set on client-side ops before); unset, the receiver's own
+	// wire limit is the ceiling, since a larger batch is refused there anyway.
+	// An oversized batch is answered with batch_too_large BEFORE any batch of
+	// the reply is written: the receiver treats it as a failed slice (never a
+	// success, never an empty END) and its rebuild falls back to the key-by-key
+	// copy, which is not subject to the ceiling.
+	{
+		uint64_t ceiling = this->_max_batch_bytes != 0 ? this->_max_batch_bytes : rocksdb->get_wal_max_batch_bytes();
+		if (ceiling == 0 || ceiling > kMaxWireBatchBytes) {
+			ceiling = kMaxWireBatchBytes;
+		}
+		for (size_t i = 0; i < updates.size(); i++) {
+			const size_t sz = updates[i].second.Data().size();
+			if (sz > ceiling) {
+				log_warning("WAL batch at LSN %llu exceeds limit (size=%zu limit=%llu) -> batch_too_large",
+					(unsigned long long)updates[i].first, sz, (unsigned long long)ceiling);
+				rocksdb->incr_wal_sync_other_error();
+				char msg[BUFSIZ];
+				snprintf(msg, sizeof(msg), "batch_too_large %zu", sz);
+				return this->_send_result(result_server_error, msg);
+			}
+		}
+	}
+
 	// Stream updates to client
 	for (size_t i = 0; i < updates.size(); i++) {
 		uint64_t seq = updates[i].first;
@@ -376,24 +404,6 @@ int op_repl_sync_wal::_run_server() {
 				(unsigned long long)seq);
 			rocksdb->incr_wal_sync_other_error();
 			return this->_send_result(result_server_error, "wal_read_error");
-		}
-
-		// Enforce the configured batch-size ceiling. A single huge
-		// WriteBatch (multi-megabyte append, or a burst bulk write)
-		// can outgrow the slave's receive buffer or the message-
-		// framing assumptions in this protocol. Rather than try to
-		// chunk — which would break WriteBatch atomicity — we abort
-		// WAL sync and let the caller fall through to the non-
-		// destructive full-dump path. Counter is incremented on the
-		// server side so operators see it in their own stats.
-		if (this->_max_batch_bytes > 0 && batch_data.size() > this->_max_batch_bytes) {
-			log_warning("WAL batch at LSN %llu exceeds limit (size=%zu limit=%llu) -> batch_too_large",
-				(unsigned long long)seq, batch_data.size(),
-				(unsigned long long)this->_max_batch_bytes);
-			rocksdb->incr_wal_sync_other_error();
-			char msg[BUFSIZ];
-			snprintf(msg, sizeof(msg), "batch_too_large %zu", batch_data.size());
-			return this->_send_result(result_server_error, msg);
 		}
 
 		// Send LSN marker

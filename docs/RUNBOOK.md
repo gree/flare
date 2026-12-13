@@ -1521,10 +1521,11 @@ takes about 2000 writes/s. Leave `noreplyWindowLimit` unset: it gave no gain
 (run 37007523321). Measure on production-like hardware against the real write
 rate before relying on reads from followers.
 
-**Forward queue.** Keep `maxTotalThreadQueue` set (chart default 200000,
-about 600 B per queued forward, so about 120 MB). Without it, a master whose
-follower falls behind buffers every pending forward until it is OOM-killed.
-At the bound, forwards are dropped and counted in `proxy_write_dropped`, and
+**Forward queue.** `maxTotalThreadQueue` defaults to 200000 in flared and in
+the chart (about 1.8 KB per queued forward at a ~650 B value, so about
+360 MB; larger values cost more). Do not set it to 0: a master whose
+follower falls behind then buffers every pending forward until it is
+OOM-killed (5.2 GB at 2.4M forwards). At the bound, forwards are dropped and counted in `proxy_write_dropped`, and
 the follower repairs them from the WAL. That repair needs WAL retention, so
 `walSizeLimitMb` must cover the backlog.
 

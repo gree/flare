@@ -299,9 +299,11 @@ spec:
                       minimum: 0
                       description: >-
                         Upper bound on queued proxy requests (forwards to
-                        replicas included); 0 = unbounded. At the bound a
-                        forward is dropped and counted, and the follower
-                        fills it from the WAL (flared max-total-thread-queue)
+                        replicas included); 0 = unbounded. Unset = flared's
+                        default 200000 (about 360 MB at a ~650 B value). At
+                        the bound a forward is dropped and counted, and the
+                        follower fills it from the WAL (flared
+                        max-total-thread-queue)
                     noreplyWindowLimit:
                       type: integer
                       minimum: 0

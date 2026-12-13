@@ -828,6 +828,7 @@ namespace test_handler_proxy {
 		int enqueue_node(shared_thread_queue q, string node_key, int key_hash) { return this->_enqueue(q, node_key, key_hash, false); }
 		int enqueue_type(shared_thread_queue q, thread_pool::thread_type type) { return this->_enqueue(q, type, false); }
 		int broadcast(shared_thread_queue q, vector<string> prior) { return this->_broadcast(q, false, prior); }
+		void forward_dropped(shared_queue_proxy_write q, string node_key) { this->_forward_dropped(q, node_key); }
 	};
 
 	// review of 93f5cc3: a NOREPLY client write on its way to a master that
@@ -973,6 +974,82 @@ namespace test_handler_proxy {
 		shared_thread fresh = m.begin()->second;
 		fresh->shutdown(true, false);
 		for (int i = 0; i < 50 && fresh->is_running(); i++) {
+			usleep(100 * 1000);
+		}
+	}
+
+	// The forward queue to a slow replica is bounded by default (the master's
+	// memory: 2.4M queued forwards were 5.2 GB): a fresh cluster, and the flared
+	// option, start with a bound; 0 (unlimited) is only what an operator sets.
+	void test_max_total_thread_queue_is_bounded_by_default() {
+		pool_cluster pc("localhost", port, tp);
+		cut_assert(cluster::default_max_total_thread_queue > 0);
+		// a few hundred MB at ~1.8 KB an item, and well above a normal burst
+		cut_assert(cluster::default_max_total_thread_queue >= 100000);
+		cut_assert(cluster::default_max_total_thread_queue <= 400000);
+		cut_assert_equal_int((int)cluster::default_max_total_thread_queue, (int)pc.get_max_total_thread_queue());
+	}
+
+	// Over the bound a post-proxy forward is not queued: the queue length stays
+	// at the bound however many writes come (the master's memory is bounded),
+	// each refused forward is counted in proxy_write_dropped[dest] and is no
+	// longer in flight toward dest (a handover's drain must not wait on it),
+	// the ones queued stay queued, and room freed by the handler takes forwards
+	// again.
+	void test_forward_over_the_queue_bound_is_a_counted_drop_and_the_queue_stays_bounded() {
+		const int cap = 5;
+		const int writes = 40;
+		pool_cluster pc("localhost", port, tp);
+		pc.set_max_total_thread_queue(cap);
+		cluster::node n = pc.set_node("localhost", port, cluster::role_master, cluster::state_active);
+		const string node_key = pc.to_node_key("localhost", port);
+		shared_thread t = tp->get(n.node_thread_type);
+		t->trigger(new idle_handler(t), true, false);		// never takes an item: a replica that does not keep up
+		for (int i = 0; i < 50 && !t->is_running(); i++) {
+			usleep(100 * 1000);
+		}
+		cut_assert(t->is_running());
+
+		const uint64_t dropped0 = stats_object->get_proxy_write_dropped();
+		vector<shared_queue_proxy_write> items;
+		int queued = 0, refused = 0;
+		for (int k = 0; k < writes; k++) {
+			shared_queue_proxy_write q = get_proxy_queue_write();
+			q->set_post_proxy(true);
+			q->track_repl_in_flight(node_key);
+			shared_thread_queue tq = q;
+			if (pc.enqueue_node(tq, node_key, 7) < 0) {
+				pc.forward_dropped(q, node_key);
+				refused++;
+			} else {
+				queued++;
+			}
+			items.push_back(q);
+			cut_assert((int)stats_object->get_total_thread_queue() <= cap,
+				cut_message("the queue grew past the bound: %d > %d after write %d", (int)stats_object->get_total_thread_queue(), cap, k));
+		}
+		cut_assert_equal_int(cap, queued);
+		cut_assert_equal_int(writes - cap, refused);
+		cut_assert_equal_int(cap, (int)stats_object->get_total_thread_queue());
+		cut_assert_equal_int(writes - cap, (int)(stats_object->get_proxy_write_dropped() - dropped0));
+		// only the queued ones are in flight toward the replica
+		uint64_t total = 0;
+		map<string, uint64_t> in_flight = stats_object->get_repl_in_flight(total);
+		cut_assert_equal_int(cap, (int)in_flight[node_key]);
+		cut_assert_equal_int(cap, (int)total);
+
+		// the handler takes one: its slot is free again
+		shared_thread_queue taken;
+		cut_assert_equal_int(0, t->dequeue(taken, 1));
+		cut_assert_equal_int(cap - 1, (int)stats_object->get_total_thread_queue());
+		shared_queue_proxy_write again = get_proxy_queue_write();
+		again->set_post_proxy(true);
+		shared_thread_queue tq_again = again;
+		cut_assert_equal_int(0, pc.enqueue_node(tq_again, node_key, 7));
+		cut_assert_equal_int(cap, (int)stats_object->get_total_thread_queue());
+
+		t->shutdown(true, false);
+		for (int i = 0; i < 50 && t->is_running(); i++) {
 			usleep(100 * 1000);
 		}
 	}

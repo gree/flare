@@ -252,7 +252,7 @@ public:
 	static const int      default_rocksdb_blob_compact_min_free_percent = 25; // of the data dir, left after a step's largest output; 0 = no check
 	static const int default_thread_pool_size = 5;
 	static const uint32_t default_proxy_prior_netmask = 0x00;
-	static const uint32_t default_max_total_thread_queue = 0;				// unlimited
+	static const uint32_t default_max_total_thread_queue = cluster::default_max_total_thread_queue;	// bounded; 0 = unlimited
 	static const bool default_read_unavailable_error = false;
 	static const uint32_t default_time_watcher_polling_interval_msec = 0; // disabled
 	static const uint32_t default_cluster_replication_concurrency = 1;

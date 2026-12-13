@@ -414,6 +414,14 @@ public:
 	// how long a forward is offered again when the forwarding thread found
 	// for its destination was ending or reused (_enqueue); a test seam
 	static int enqueue_retry_ms;
+	// Default of max-total-thread-queue: the most items all thread queues hold
+	// together. Forwards to a replica that is slow or gone queue in the master's
+	// memory (about 1.8 KB each at a ~650 B value: 2.4M of them were 5.2 GB),
+	// so the default is bounded: 200000 is ~360 MB, and ~27 s of a 7500 writes/s
+	// stream. A forward over the bound is dropped, counted in
+	// proxy_write_dropped[dest], and the replica fills it from the WAL. 0 =
+	// unlimited (settable, not the default).
+	static const uint32_t default_max_total_thread_queue = 200000;
 	// TEST SEAM (FLARE_TEST_READ_TRACE_PREFIX): is `key` traced, and log the
 	// ANSWER a traced read got (hit / miss / unavailable + why), on the same
 	// connection identity as the decision line.
@@ -626,6 +634,10 @@ public:
 	}
 
 protected:
+	// A post-proxy forward to `node_key` was not queued (the total queue bound,
+	// or its thread is ending): count it as dropped for that replica and release
+	// its in-flight mark (the item may live on for another replica's queue).
+	void _forward_dropped(shared_queue_proxy_write q, const string& node_key);
 	int _shift_node_state(string node_key, state old_state, state new_state);
 	int _shift_node_role(string node_key, role old_role, int old_partition, role new_role, int new_partition);
 	// restore provenance: the binding the accepted map gives this node in

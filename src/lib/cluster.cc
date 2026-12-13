@@ -116,7 +116,7 @@ cluster::cluster(thread_pool* req_tp, thread_pool* other_tp, string server_name,
 		_proxy_prior_netmask(0), 
 		_wait_first_index_connect(false),
 		_first_index_connect_fail_since_ms(0),
-		_max_total_thread_queue(0),
+		_max_total_thread_queue(default_max_total_thread_queue),
 		_read_unavailable_error(false) {
 	this->_node_key = this->to_node_key(server_name, server_port);
 	pthread_mutex_init(&this->_mutex_serialization, NULL);
@@ -2506,11 +2506,7 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 			// it as a dropped forward to that replica so the repair path sees it
 			// (with continuous replication the follower fills it from the WAL).
 			// Rate-limited: at the cap this fires for every write.
-			stats_object->increment_proxy_write_dropped(it->node_key);
-			static AtomicCounter dropped_logged(0);
-			if (dropped_logged.incr() % 1000 == 1) {
-				log_warning("enqueue failed (node_key=%s) -> forward dropped (logged every 1000th)", it->node_key.c_str());
-			}
+			this->_forward_dropped(q, it->node_key);
 			continue;
 		}
 		if (stats_object->diag_enabled()) {
@@ -3301,6 +3297,18 @@ int cluster::reroute_skipped_noreply_write(shared_queue_proxy_write q) {
 			log_err("noreply write LOST: no master for its partition within %d msec (key=%s)", this->_master_wait_ms, e.key.c_str());
 			return -1;
 		}
+	}
+}
+
+void cluster::_forward_dropped(shared_queue_proxy_write q, const string& node_key) {
+	stats_object->increment_proxy_write_dropped(node_key);
+	// not in flight toward this replica any more: a handover's drain must not
+	// wait on a forward that was never queued (the item may stay alive in
+	// another replica's queue)
+	q->release_repl_in_flight(node_key);
+	static AtomicCounter dropped_logged(0);
+	if (dropped_logged.incr() % 1000 == 1) {
+		log_warning("enqueue failed (node_key=%s) -> forward dropped (logged every 1000th)", node_key.c_str());
 	}
 }
 

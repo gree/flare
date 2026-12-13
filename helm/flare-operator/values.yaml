@@ -254,13 +254,17 @@ cluster:
   # wait for extra.conf propagation, then use a planned safe restart/migration.
   # The operator does not automatically delete/restart data pods for this change.
   # maxTotalThreadQueue bounds the proxy requests flared buffers, forwards to
-  # replicas included. Unbounded (flared's own default 0), a master whose
-  # follower is slower than the write rate buffered every pending forward,
-  # about 600 B each. That was 1.7 GB at 6M keys in the scale evaluation
-  # (2026-10-02), until the pod was OOM-killed. At the bound a forward is
-  # dropped and counted (proxy_write_dropped). With continuous replication
-  # the follower then fills it from the WAL; without it, the repair path
-  # rebuilds the replica. 200000 is about 120 MB.
+  # replicas included. Unbounded (0), a master whose follower is slower than
+  # the write rate buffered every pending forward: 1.7 GB at 6M keys in the
+  # scale evaluation (2026-10-02) until the pod was OOM-killed, and 5.2 GB
+  # with 2.4M forwards queued behind a slow follower (about 1.8 KB each at a
+  # ~650 B value). flared's own default is now the same 200000 (it was 0), so
+  # a cluster that does not set it is bounded too; 0 is still accepted and
+  # means unbounded. At the bound a forward is dropped and counted
+  # (proxy_write_dropped). With continuous replication the follower then
+  # fills it from the WAL; without it, the repair path rebuilds the replica.
+  # 200000 is about 360 MB at a ~650 B value (the memory grows with the value
+  # size), and about 27 s of a 7500 writes/s stream for one slow replica.
   # Production policy (2026-10-06): set readUnavailableError: true, so a get
   # that cannot be served (forward to the master failed, no partition,
   # enqueue or storage error) answers SERVER_ERROR instead of END ("key

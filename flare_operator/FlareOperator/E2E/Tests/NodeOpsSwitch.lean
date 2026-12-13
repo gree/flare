@@ -239,6 +239,14 @@ structure ErrorBound where
   maxCount : Nat
   maxWindowUs : Nat
 
+/-- What S8 (`deleteMasterAbortRetry`) is allowed to do to the writers when its abort refused the rollback map V1' to the terminating
+    old master: the operator sends no V1' (d32a0896: the pod's exit would lose the acknowledged writes it took) and hands over again,
+    so the partition has no master from V1 until the second handover's V2. The bound is the one of `HandoverWindowE2E` S-F6, the E2E
+    of the same commit (kinds, 40 errors, 40 s), narrowed to the one kind seen. It is used only when the scenario observed the
+    refusal of V1' in the operator's log; a run whose abort committed V1' keeps 0 errors. -/
+def abortNoV1Bound : ErrorBound :=
+  { kinds := ["no_partition_available"], maxCount := 40, maxWindowUs := 40000000 }
+
 /-- The errors of both loads against a bound: none when within it, else why not. -/
 def ErrorBound.violation (b : ErrorBound) (svc peer : LoadStats) : Option String :=
   let kinds := svc.errorKinds ++ peer.errorKinds
@@ -414,6 +422,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let mut opDetail := ""
     let mut drained : Option String := none
     let mut checkFail : Option String := none
+    -- an abort whose operator refused V1' (terminating old master): the writers' bound is `abortNoV1Bound`
+    let mut v1Refused := false
     match op with
     | .deleteMaster =>
       match ← kubectlLong 180 ["delete", "pod", p.master.name, "-n", ns, "--wait=false"] with
@@ -626,12 +636,19 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
           let rollbackVersion := fun (l : String) =>
             ((l.splitOn "aborted map committed as v").drop 1).head?.bind fun rest =>
               (rest.takeWhile Char.isDigit).toNat?
-          let aborted ← waitForCondition "the first handover aborted from draining on Th, and its rollback map was committed" 90 do
+          -- S8 deletes the old master's pod: since d32a0896 it ends as the terminating case (no V1'), before it with V1'
+          -- committed. Either is accepted; which one happened is read from the operator's log and decides the error bound.
+          let eitherAbort := op == .deleteMasterAbortRetry
+          let refusedV1 := fun (l : String) => containsSubstr l "is TERMINATING: no rollback map V1'"
+          let aborted ← waitForCondition "the first handover aborted from draining on Th, and its rollback map was committed or refused to the terminating old master" 90 do
             let l ← opLogs ()
             return containsSubstr l "demoting map committed as v" && containsSubstr l "draining -> aborted"
-              && containsSubstr l "not drained within" && (rollbackVersion l).isSome
+              && containsSubstr l "not drained within"
+              && (if eitherAbort then (refusedV1 l || (rollbackVersion l).isSome) else (rollbackVersion l).isSome)
           let vBack := rollbackVersion (← opLogs ())
-          let applied ← match vBack with
+          let noV1 := eitherAbort && vBack.isNone
+          v1Refused := noV1
+          let applied ← if noV1 then pure true else match vBack with
             | none => pure false
             | some v => waitForCondition s!"the rollback map v{v} is applied by the old master and the successor" 60 do
                 let ver := fun (ip : String) => do
@@ -644,11 +661,14 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
           if !aborted || !applied then
             opOk := false; opDetail := s!"the forced abort was not produced as intended (aborted from draining on Th={aborted}, rollback v{vBack} applied by both={applied})"
           else
-            let retried ← waitForCondition "the handover is retried (attempt 2) and completes" 120 do
+            let retried ← waitForCondition (if noV1 then "the handover is made again (a fresh window or attempt 2) and completes" else "the handover is retried (attempt 2) and completes") (if noV1 then 180 else 120) do
               let l ← opLogs ()
-              return containsSubstr l "(attempt 2 of" && containsSubstr l "HANDOVER p0 done"
+              return (if noV1 then containsSubstr l "fresh window under generation" || containsSubstr l "(attempt 2 of"
+                else containsSubstr l "(attempt 2 of") && containsSubstr l "HANDOVER p0 done"
             let l ← opLogs ()
             for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain") do c.art "operator-handover.txt" x
+            if noV1 && containsSubstr l "aborted map committed as v" then
+              checkFail := some "a rollback map V1' was committed in a window whose old master's pod was deleted"
             if containsSubstr l s!"graceful drain: demoting Terminating node(s) to live proxy + promoting replacement(s): [{p.master.name}" then
               checkFail := some "the one-map drain took the master while its handover could still be retried (see operator-handover.txt)"
             if !retried then
@@ -912,7 +932,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                            svcByPod := errorsByPod ips svcRs, peerByPod := errorsByPod ips peerRs,
                            missingMaster := mm, missingReplica := mr, missingReplicaLater := mrLater,
                            redundant := red, newMaster := newM, checkFail,
-                           errorsAllowed := op == SwitchOp.deleteMasterLeaseTakeover, errorBound,
+                           errorsAllowed := op == SwitchOp.deleteMasterLeaseTakeover,
+                           errorBound := if errorBound.isNone && v1Refused then some abortNoV1Bound else errorBound,
                            absent, absentRequired := op == .deleteMaster || op == .rollingRestart || op == .drainMaster,
                            absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss,
                            absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover,
@@ -2073,7 +2094,7 @@ def Scenario.title : Scenario → String
   | .op .rollingRestart => "(S2) rolling restart of the StatefulSet under a client-like load: every pod is replaced; 0 write errors, 0 missing"
   | .op .rollBoth => "(S3) operator Deployment + StatefulSet rollout restart together (helm-upgrade-like, not a helm upgrade) under a client-like load: 0 write errors, 0 missing"
   | .op .drainMaster => "(S4) kubectl drain of the MASTER's worker (no eviction guard) under a client-like load: the drain completes and no flared pod is left there; 0 write errors, 0 missing"
-  | .op .deleteMasterAbortRetry => "(S8) kubectl delete pod of the MASTER while it is cut from its successor, under a client-like load: the first handover aborts and rolls back, the cut is removed, the retry (attempt 2) completes; the one-map drain never takes the master; 0 write errors, 0 missing"
+  | .op .deleteMasterAbortRetry => "(S8) kubectl delete pod of the MASTER while it is cut from its successor, under a client-like load: the first handover aborts and either rolls back (V1' committed) or, with the pod terminating (d32a0896), is made again without V1'; the cut is removed, the retry completes; the one-map drain never takes the master; 0 write errors with V1' (bounded no_partition_available only when the operator refused V1': abortNoV1Bound), 0 missing"
   | .op .deleteMasterRollbackLoss => "(S8b) S8 with the operator's pass ended right after the rollback map V1′ is published (a lost lease or failed API call there, test seam), under a client-like load: the rollback still completes and the retry finishes the switch; the master-absent window of the rollback is closed once by the resuming pass (one open, one close, 0 unclosed, below W); 0 write errors, 0 missing"
   | .op .deleteMasterSaveFail => "(S7) kubectl delete pod of the MASTER while the operator cannot save its handover ledger, then an operator restart, under a client-like load: no handover map before its phase is saved; the new operator completes the switch; 0 write errors, 0 missing"
   | .op .deleteMasterObserveFail => "(S11) kubectl delete pod of the MASTER while the operator's handover step cannot read the pods (the FSM can), under a client-like load: the one-map drain does not take the master and nothing is promoted while it lasts; once readable, the ordered handover completes the switch; 0 write errors, 0 missing"

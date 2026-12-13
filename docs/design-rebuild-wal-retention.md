@@ -142,7 +142,7 @@ K = 1.5                                   (hold_margin, a plain numeric limit, n
 H            = rate_wal_bytes_per_s x window            (predicted WAL while the hold lives)
 window       = T_serve + 2 x T_scan                      T_serve = S / bwlimit, T_scan = S x 12.1 s/GB (cold)
 need(H)      = K x H                                     (what a hold is granted and refused against)
-M_sst        = min(S, W x rate_wal_bytes_per_s x T_serve) (obsolete SSTs the checkpoint keeps while it is served; W = 5 is an explicit placeholder, not a measurement)
+M_sst        = W x rate_wal_bytes_per_s x T_serve        (obsolete SSTs the checkpoint keeps while it is served; W = 12, measured 1.8-10.8, see 2.1a; not capped at S)
 available    = free_bytes_now - floor - M_sst - sum(granted_bytes of the other live holds)
 admit        iff need(H) <= available                    (refused otherwise: hold_budget)
 granted_bytes = need(H)                                  (a hold is dropped when its held bytes exceed it)
@@ -161,23 +161,42 @@ Needed grant (model, one partition carrying the whole load, cold scans; WAL 715 
 | 300 GB | 51200 | 5.20 h | 10.0 GB | 100 GB | 15 GB | **150 GB** |
 | 300 GB | 262144 | 2.64 h | 5.1 GB | 51 GB | 7.7 GB | **76 GB** |
 
-All figures here are **WAL only**. They do not include the obsolete SSTs the sender keeps while the checkpoint is served (compaction inputs held by the checkpoint's hard links, which is the inherent cost of the transfer, bounded by `T_serve`, not by the scans). That volume is **not measured**; `M_sst` is an explicit placeholder until the harness column (§5) measures write amplification during a served checkpoint.
+All figures here are **WAL only**. They do not include the obsolete SSTs the sender keeps while the checkpoint is served (compaction inputs held by the checkpoint's hard links, which is the inherent cost of the transfer, bounded by `T_serve`, not by the scans). That volume is measured in §2.1a (`W` = obsolete SST bytes per WAL byte written while the checkpoint is served).
+
+### 2.1a Measured obsolete SSTs on the sender (flare-rebuild-sst-margin)
+
+Method: `test/experiments/rebuild_converge_local.py` on local NVMe, two flared + flarei, 20 GB fill (650 B values), writers alone for 900 s first (`--settle`, so the fill's compaction debt is not charged to the rebuild), `rocksdb-snapshot-bwlimit` 25600 KB/s, WAL cap 10240 MB, sampled every 5 s. Obsolete SST bytes = `*.sst` on disk (a hard-linked file counted once) minus the live SST size from flared stats; no obsolete bytes existed at pin start in any run. `W = obsolete SST bytes at the end of the pinned window / WAL bytes written in that window`. The obsolete bytes only grow while the sender is pinned, so the end value is the peak.
+
+| run | writes | observed rate | pinned window | WAL written | obsolete SST peak | W | live SST start -> end | sender data dir peak | outcome |
+|---|---|---|---|---|---|---|---|---|---|
+| A | new keys | 1265/s | 1209 s | 647 MB | 1188 MB | 1.84 | 20.7 -> 21.3 GB | 30.3 GB | Active |
+| B | new keys | 11263/s | 1459 s | 7815 MB | 21827 MB | 2.79 | 25.0 -> 32.5 GB | 72.0 GB | Active |
+| C | overwrite | 1217/s | 1210 s | 648 MB | 2450 MB | 3.78 | 20.7 -> 21.3 GB | 31.6 GB | Active |
+| D | overwrite | 10949/s | 1352 s | 7240 MB | 77872 MB | 10.76 | 23.1 -> 23.2 GB | 118.1 GB | failed (WAL purged after unpin, the retention gap this design addresses) |
+
+(The harness pacing ran 1.5x the nominal 750/s and 1.5x the nominal 7500/s; `W` is per WAL byte so it does not depend on that.) Findings:
+- `W` ranges 1.8-10.8 and rises with both the write rate and with overwrites: the obsolete bytes are compaction output churn (write amplification) held by the checkpoint, not the size of the data. Run D's obsolete bytes (78 GB) are 3.4x the live data (23 GB), so **the old cap `min(S, ...)` is wrong** and is removed.
+- Proposed `W = 12` (worst case seen, 10.8, plus about 10%). A per-class value (new keys 3, overwrite 12) would need a way for the sender to know the class; not proposed.
+- The sender's data dir peaks at live + obsolete + WAL: 118 GB for a 23 GB copy in run D.
+- Run D failed only after the pinned window (the WAL range was purged), consistent with §1; its pinned-window samples are complete.
+- Limits: one 20 GB copy, scaled bwlimit, uniform random overwrite of the whole key space, local disk with hot page cache. A 300 GB copy has more LSM levels and may have higher write amplification; `W` for it is extrapolated, so the 300 GB numbers in §2.2 are a margin until a run at scale. Raw: summary.json and samples.csv per run.
 
 ### 2.2 Disk headroom this implies
 
-- **Sender** must have `floor + sum(grants) + M_sst`. With the placeholder `W = 5` (capped at `S`):
+- **Sender** must have `floor + sum(grants) + M_sst`. With the measured `W` (§2.1a), proposed value 12, no cap at `S`:
 
-| copy | bwlimit | rate | grant (WAL) | `M_sst` placeholder | sender free needed (+ floor) |
+| copy | bwlimit | rate | grant (WAL) | `M_sst` (W = 12) | sender free needed (+ floor) |
 |---|---|---|---|---|---|
-| 47 GB | 51200 | 750 | 2.4 GB | 2.5 GB | 4.9 GB |
-| 47 GB | 51200 | 7500 | 23.6 GB | 24.6 GB | 48 GB |
-| 47 GB | 262144 | 7500 | 12.0 GB | 4.7 GB | 17 GB |
-| 300 GB | 51200 | 750 | 15 GB | 15.7 GB | 31 GB |
-| 300 GB | 51200 | 7500 | 150 GB | 157 GB | **307 GB** |
-| 300 GB | 262144 | 750 | 7.7 GB | 3.1 GB | 11 GB |
-| 300 GB | 262144 | 7500 | 76 GB | 31 GB | 107 GB |
+| 47 GB | 51200 | 750 | 2.4 GB | 6 GB | 8 GB |
+| 47 GB | 51200 | 7500 | 23.6 GB | 59 GB | 83 GB |
+| 47 GB | 262144 | 7500 | 12.0 GB | 12 GB | 24 GB |
+| 300 GB | 51200 | 750 | 15 GB | 73 GB | 88 GB |
+| 300 GB | 51200 | 7500 | 150 GB | 735 GB | **885 GB** |
+| 300 GB | 262144 | 750 | 7.7 GB | 14 GB | 22 GB |
+| 300 GB | 262144 | 7500 | 76 GB | 143 GB | 219 GB |
 
-  The `M_sst` column is a margin, not a result: until measured the admission uses it as the conservative stand-in and the stats publish it (`wal_hold_sst_margin_bytes`) so it can be compared with the measured obsolete-SST bytes and `W` can be set from data. The runtime drop rule (`free < floor`) is the backstop for a margin that is too small; the start refusal is what makes it rare.
+  (`M_sst` = 12 x rate x 715 B x T_serve, T_serve = 2S/bw as in §2.1; this is the worst case seen, a full-keyspace random overwrite. With new keys only, W is 1.8-2.8 and the 300 GB / 51200 / 7500 cell is ~170 GB instead of 735 GB.)
+  The `M_sst` column is the measured worst-case `W` times the model's WAL volume; it is extrapolated from a 20 GB copy (see the limits in §2.1a), and the stats publish it (`wal_hold_sst_margin_bytes`) so it can be compared with the sender's real obsolete-SST bytes. The runtime drop rule (`free < floor`) is the backstop for a margin that is too small; the start refusal is what makes it rare.
 - **Receiver**: copy `S` + `K` x backlog (staging applies the backlog through its own WAL and memtable: 46.8 GB for a 30.4 GB copy in R3) + reserve = `S + K x H + 2.25 GiB` (same `K`).
 - **Operator precheck (receiver side)** today: `free < 1.25 x copy_bytes + 2.25 GiB` leaves `0.25 S + 2.25 GiB` for the backlog.
 
@@ -289,7 +308,7 @@ Alerts (names in the style of the existing runbook): `FlareWalHoldNearBudget` (h
 **Harness (`test/experiments/rebuild_converge_local.py`)** with forced purge pressure: small fill (1-2 GB), `--wal-size-mb 64` (a cap far below the need), `--snapshot-bwlimit` low enough for a long window, writers at a rate that makes the window's WAL several times the cap; plus new sampled columns for the sender's obsolete-SST bytes during the transfer and `wal_hold_*` stats.
 - Positive: with the hold it ends Active with the same flags that fail on the base (the R2 shape at small scale), source WAL peak `<= granted_bytes`.
 - Negative: budget below the need: refused at start (`hold_budget`), or dropped in the run (`hold_lost`) and parked; no loop.
-- Measure (replaces the placeholder): obsolete-SST bytes while the checkpoint is served (to set `W` in `M_sst`), and with the hold during the scans (expected ~0) vs the old pin path (to put a number on §1.1).
+- Measured at 20 GB (§2.1a, `W` = 12); still to measure at scale. Also:  with the hold during the scans (expected ~0) vs the old pin path (to put a number on §1.1).
 - Restarts: kill/restart the source after the stream; the rebuild still ends Active. Kill the receiver: the hold disappears within the TTL (set short in the test).
 - Attempt replacement: force an abort and an immediate new attempt; both holds counted; the old one gone by release or TTL.
 
@@ -299,7 +318,7 @@ Alerts (names in the style of the existing runbook): `FlareWalHoldNearBudget` (h
 
 The hold removes the retention cause for the **WAL**: the range cannot be purged while the hold lives, and the slice memory is already bounded by the base. What remains is what it costs:
 
-| other Issues landed | window `T_serve + 2 T_scan` (cold) | H at 7500/s | grant `K x H` | `M_sst` (placeholder) |
+| other Issues landed | window `T_serve + 2 T_scan` (cold) | H at 7500/s | grant `K x H` | `M_sst` (W = 12) |
 |---|---|---|---|---|
 | none, 51200 | 5.20 h | 100 GB | 150 GB | 157 GB |
 | none, 262144 | 2.64 h | 51 GB | 76 GB | 31 GB |
@@ -308,7 +327,7 @@ The hold removes the retention cause for the **WAL**: the range cannot be purged
 | both, 51200 | 1.59 h | 31 GB | 46 GB | 157 GB |
 | both, 262144 | 0.31 h | 6 GB | 9 GB | 31 GB |
 
-**What this supports.** The rebuild converges at 300 GB / 7500 per s **if the sender has the capacity**: the WAL grant above, plus the obsolete SSTs kept while the checkpoint is served, plus the floor, and the receiver has `S + K x H` (450 GB at 51200 with no other change; the old precheck 377 GB does not cover it). The WAL figures (150/76 GB) are measured by the model; the SST term is **not measured** and the `M_sst` column is a placeholder, so the total sender capacity (307 GB at 51200, 107 GB at 262144, including the placeholder) is a margin, not a result. Admission (§2.1) refuses the rebuild at start when that capacity is not there, rather than discovering it mid-way. With the hold the failure at 10x changes from a silent range loss after hours into either a refusal at start or a long rebuild that has what it needs.
+**What this supports.** The rebuild converges at 300 GB / 7500 per s **if the sender has the capacity**: the WAL grant above, plus the obsolete SSTs kept while the checkpoint is served, plus the floor, and the receiver has `S + K x H` (450 GB at 51200 with no other change; the old precheck 377 GB does not cover it). The WAL figures (150/76 GB) are measured by the model; the SST term is measured at 20 GB only (§2.1a, `W` = 12, extrapolated), so the total sender capacity (885 GB at 51200 and 219 GB at 262144 at the worst-case `W`; about 320 GB and 100 GB with new-key writes) is a margin, not a result. Admission (§2.1) refuses the rebuild at start when that capacity is not there, rather than discovering it mid-way. With the hold the failure at 10x changes from a silent range loss after hours into either a refusal at start or a long rebuild that has what it needs.
 
 The hold is necessary (nothing else bounds the retention) but not sufficient for a **short** rebuild: it does not reduce the two transfers or the three scans (other Issues). Catch-up speed (63k/s against 7500/s) and slice memory are not limits, as in the report. A claim that it converges "at 10x" without qualification needs the harness's measured `W` and the capacity above.
 
@@ -322,7 +341,7 @@ The hold is necessary (nothing else bounds the retention) but not sufficient for
 
 **D2. What happens when the bound is hit (the one rule of §2.3).** Options: (a) park the rebuild, for refusal at start and for loss at run time alike (operator resumes with `rebuild_resume` after changing budget/bwlimit); (b) drop and rebuild again automatically; (c) never drop, fail the receiver instead. Recommendation (a) plus refuse-at-start: (b) repeats a multi-hour loss under the same load; (c) can fill the sender's disk, which is the master's. Impact of (a): a missing copy stays missing until the operator acts (alert `FlareRebuildParkedHold`); no data loss. Reversible.
 
-**D3. Budget default and the SST margin.** Options: (a) free-space-based `available` (§2.1) with an optional numeric ceiling `rocksdb-wal-hold-max-mb`, and `M_sst` with the placeholder `W = 5` until measured; (b) a fixed default (e.g. 100 GiB), which would not cover the 150 GB case nor fit a small disk. Recommendation (a): disks differ. Impact of a too-small `W`: a hold can be admitted and dropped at run time by the disk rule (parked, no data loss); of a too-large `W`: a rebuild is refused that would have worked (operator lowers the load or raises bwlimit). Reversible; `W` is replaced by the measured value after the harness run.
+**D3. Budget default and the SST margin.** Options: (a) free-space-based `available` (§2.1) with an optional numeric ceiling `rocksdb-wal-hold-max-mb`, and `M_sst` with the measured `W = 12` (§2.1a); (b) a fixed default (e.g. 100 GiB), which would not cover the 150 GB case nor fit a small disk. Recommendation (a): disks differ. Impact of a too-small `W`: a hold can be admitted and dropped at run time by the disk rule (parked, no data loss); of a too-large `W`: a rebuild is refused that would have worked (operator lowers the load or raises bwlimit). Reversible; `W` was set from the harness run (§2.1a).
 
 **D4 (operator side, outside this repository).** Change the precheck from `1.25 S + 2.25 GiB` to `S + K x H_pred + 2.25 GiB` using the number the sender publishes (the same `K`). Without it the receiver fails midway at 10x load, after hours.
 
@@ -335,6 +354,6 @@ The hold is necessary (nothing else bounds the retention) but not sufficient for
 ## 8. Non-goals / open
 
 - Reducing the transfers and scans (other Issues); the throttle of writes.
-- Measured sender obsolete-SST volume at scale: the harness column in §5 will give it; until then `M_sst` is a placeholder (`W = 5`, capped at `S`) and every statement about total sender capacity is a margin.
+- Measured sender obsolete-SST volume at scale: measured at 20 GB (§2.1a: W 1.8-10.8, proposed 12, no cap at `S`); a run at 300 GB is still open and the capacity statements stay a margin.
 - That `set_repl_last_lsn`'s cursor is durable in the sense of IB (test `T-A1`, a shipping gate for the floor advance), and whether a restarted receiver resumes its staging (D5), are to be confirmed in code at implementation.
 - The wire names (`hold`, `repl_hold`) are proposals.

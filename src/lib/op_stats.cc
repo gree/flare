@@ -399,6 +399,14 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			// replica staging a copy of THIS node needs), the reserve, why the
 			// last staged rebuild stopped ("" = not blocked), retained copies
 			_send_stat("rocksdb_copy_bytes"                 , rdb->local_copy_bytes());
+			// write stall state (stopped / delayed now, stall time, per-CF L0
+			// files and stall counts): is the L0 pile-up stopping writes?
+			{
+				const std::vector<std::pair<std::string, uint64_t> > ws = rdb->write_stall_stats();
+				for (size_t i = 0; i < ws.size(); i++) {
+					_send_stat(ws[i].first.c_str(), static_cast<long long>(ws[i].second));
+				}
+			}
 			// blob files and the garbage RocksDB has found in them (blob GC)
 			{
 				uint64_t blob_total = 0, blob_garbage = 0;

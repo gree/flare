@@ -6841,6 +6841,91 @@ bool storage_rocksdb::blob_file_bytes(uint64_t& total, uint64_t& garbage) {
 	return ok;
 }
 
+// Sum of the live WAL files: *.log directly in the data directory (the archive
+// is a subdirectory). One readdir and a stat per file, no DB mutex. Caller
+// holds _mutex_wholelock (the DB is open).
+bool storage_rocksdb::live_wal_size(uint64_t& bytes, uint64_t& files) const {
+	bytes = files = 0;
+	DIR* d = opendir(this->_data_path.c_str());
+	if (d == NULL) return false;
+	struct dirent* de;
+	while ((de = readdir(d)) != NULL) {
+		const string name = de->d_name;
+		if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".log") != 0) continue;
+		struct stat st;
+		if (stat((this->_data_path + "/" + name).c_str(), &st) != 0) continue;	// switched away meanwhile
+		bytes += st.st_size;
+		files++;
+	}
+	closedir(d);
+	return true;
+}
+
+std::vector<std::pair<std::string, uint64_t> > storage_rocksdb::write_stall_stats() {
+	std::vector<std::pair<std::string, uint64_t> > out;
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	if (this->_db == NULL) {
+		pthread_rwlock_unlock(&this->_mutex_wholelock);
+		return out;
+	}
+	uint64_t v = 0;
+	// DB-wide: stalled now, the rate writes are slowed to (0 = not delayed),
+	// the time writers have spent stalled since open, and what the stall
+	// waits on (compaction debt, running flushes / compactions)
+	if (this->_db->GetIntProperty("rocksdb.is-write-stopped", &v)) out.push_back(make_pair("rocksdb_write_stopped", v));
+	if (this->_db->GetIntProperty("rocksdb.actual-delayed-write-rate", &v)) out.push_back(make_pair("rocksdb_write_delayed_rate_bytes", v));
+	std::map<std::string, std::string> m;
+	if (this->_db->GetMapProperty("rocksdb.dbstats", &m)) {
+		std::map<std::string, std::string>::const_iterator it = m.find("db.user_write_stall_micros");
+		if (it != m.end()) out.push_back(make_pair("rocksdb_write_stall_micros_total", strtoull(it->second.c_str(), NULL, 10)));
+	}
+	if (this->_db->GetIntProperty("rocksdb.estimate-pending-compaction-bytes", &v)) out.push_back(make_pair("rocksdb_pending_compaction_bytes", v));
+	if (this->_db->GetIntProperty("rocksdb.num-running-compactions", &v)) out.push_back(make_pair("rocksdb_running_compactions", v));
+	if (this->_db->GetIntProperty("rocksdb.num-running-flushes", &v)) out.push_back(make_pair("rocksdb_running_flushes", v));
+	// the live WAL actually on disk (the *.log files of the DB directory, not
+	// the archive): max_total_wal_size only asks for a flush, so this can be
+	// above it while a flush is slow or a family pins the WAL
+	{
+		uint64_t live_bytes = 0, live_files = 0;
+		if (this->live_wal_size(live_bytes, live_files)) {
+			out.push_back(make_pair("rocksdb_live_wal_bytes", live_bytes));
+			out.push_back(make_pair("rocksdb_live_wal_files", live_files));
+		}
+	}
+	struct cf_ref { const char* name; rocksdb::ColumnFamilyHandle* h; };
+	const cf_ref cfs[] = {
+		{ "default", this->_cf_default != NULL ? this->_cf_default : this->_db->DefaultColumnFamily() },
+		{ "meta", this->_cf_meta },
+		{ "count_marker", this->_cf_count_marker },
+	};
+	static const struct { const char* key; const char* stat; } causes[] = {
+		{ "total-delays", "stall_delays_total" },
+		{ "total-stops", "stall_stops_total" },
+		{ "l0-file-count-limit-delays", "stall_l0_delays_total" },
+		{ "l0-file-count-limit-stops", "stall_l0_stops_total" },
+		{ "memtable-limit-delays", "stall_memtable_delays_total" },
+		{ "memtable-limit-stops", "stall_memtable_stops_total" },
+		{ "pending-compaction-bytes-delays", "stall_compaction_delays_total" },
+		{ "pending-compaction-bytes-stops", "stall_compaction_stops_total" },
+	};
+	for (size_t i = 0; i < sizeof(cfs) / sizeof(cfs[0]); i++) {
+		rocksdb::ColumnFamilyHandle* h = cfs[i].h;
+		if (h == NULL) continue;
+		const string pre = string("rocksdb_cf_") + cfs[i].name + "_";
+		std::string l0;	// a string property (the level is a suffix), not an integer one
+		if (this->_db->GetProperty(h, "rocksdb.num-files-at-level0", &l0)) out.push_back(make_pair(pre + "l0_files", strtoull(l0.c_str(), NULL, 10)));
+		std::map<std::string, std::string> sm;
+		if (this->_db->GetMapProperty(h, "rocksdb.cf-write-stall-stats", &sm)) {
+			for (size_t c = 0; c < sizeof(causes) / sizeof(causes[0]); c++) {
+				std::map<std::string, std::string>::const_iterator it = sm.find(causes[c].key);
+				if (it != sm.end()) out.push_back(make_pair(pre + causes[c].stat, strtoull(it->second.c_str(), NULL, 10)));
+			}
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return out;
+}
+
 int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage_bytes, int min_free_percent) {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 	if (this->_db == NULL || this->_corrupted || !this->_blob_gc) {

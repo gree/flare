@@ -301,7 +301,7 @@ protected:
 	int _max_write_buffer_number;
 	uint64_t _wal_ttl_seconds;
 	uint64_t _wal_size_limit_mb;
-	uint64_t _max_total_wal_size_mb = 16;
+	uint64_t _max_total_wal_size_mb = 256;
 	bool _blob_gc = true;
 	bool     _sync_writes;
 
@@ -976,6 +976,14 @@ public:
 	// them already known to be garbage (RocksDB's own accounting, updated by
 	// compactions). false when the DB is closed or a property is unknown.
 	bool blob_file_bytes(uint64_t& total, uint64_t& garbage);
+	// RocksDB write-stall state, as (stat name, value) pairs for the stats
+	// output (rocksdb_write_*, rocksdb_cf_<cf>_*): whether writes are stopped
+	// or delayed right now, the cumulative stall time, per column family the
+	// L0 file count and the cumulative delay / stop counts by cause. Reads
+	// DB properties only (no per-write cost); empty if the DB is closed.
+	std::vector<std::pair<std::string, uint64_t> > write_stall_stats();
+	// sum of the live WAL files (bytes, files); false if the directory cannot be read
+	bool live_wal_size(uint64_t& bytes, uint64_t& files) const;
 	// Blob garbage the automatic GC leaves behind. RocksDB forces a
 	// compaction only when the OLDEST batch of blob files is at least
 	// blob_garbage_collection_force_threshold garbage. When that batch holds
@@ -1042,10 +1050,19 @@ public:
 	// of the estimate from the pick (-1: back to the estimate)
 	void set_blob_gc_step_need_for_test(int64_t need) { this->_blob_gc_step_need_for_test = need; }
 	std::vector<std::string> sst_files_for_test();
+	// the RocksDB options the next open() uses, for measurement programs that
+	// try a setting before it becomes a default (test/experiments only)
+	rocksdb::Options& options_for_experiment() { return this->_options; }
 	// a RocksDB integer property of the default family (unit tests only)
 	uint64_t int_property_for_test(const char* name) {
 		uint64_t v = 0;
 		return this->_db != NULL && this->_db->GetIntProperty(name, &v) ? v : UINT64_MAX;
+	}
+	// write one record into the replication meta family (measurement programs:
+	// an unflushed record there keeps every WAL since it was written alive until
+	// max_total_wal_size flushes the family)
+	int put_meta_raw_for_test(const std::string& key, const std::string& value) {
+		return this->_db != NULL && this->_cf_meta != NULL && this->_db->Put(this->_write_options, this->_cf_meta, key, value).ok() ? 0 : -1;
 	}
 	// write a raw default-family record (unit tests only: a record get()
 	// cannot decode)
@@ -1608,12 +1625,31 @@ public:
 	// and read by op_repl_sync_wal configured via handler_dump_replication.
 	void set_wal_max_batch_bytes(uint64_t n) { this->_wal_max_batch_bytes = n; }
 	// Bound on the LIVE WAL (RocksDB max_total_wal_size): past it the
-	// memtables are flushed and the WAL switches files. A follower's poll
-	// is served by GetUpdatesSince, which reads the WAL file holding the
-	// requested position from its start, so an unbounded live WAL (one
-	// 64 MB memtable never flushed) made every poll re-read tens of MB.
-	// Before open(); 0 = RocksDB's own default. Archived WALs (TTL / size
-	// limit) are unaffected.
+	// memtables are flushed and the WAL switches files. Two costs pull on it.
+	// A follower's poll is served by GetUpdatesSince, which reads the WAL file
+	// holding the requested position from its start, so one memtable that never
+	// flushed made every poll re-read tens of MB. And every flush the bound
+	// causes writes an L0 file of whatever the memtables hold by then: with the
+	// bound at 16 MB each flush was 16 MB, so L0 grew four times as fast as
+	// with full 64 MB memtables, to 28-35 files of the 36 that stop writes
+	// (kjob flare-rocksdb-write-stall: 22-26k sets/s of 650 B), while a bound
+	// of at least 128 MB left the flush to the memtable (L0 at most 13).
+	// The default, 256 MB, is above maxWriteBufferNumber x write buffer
+	// (3 x 64 MB), the live WAL of a full set of memtables, so the memtable
+	// decides when to flush and the bound only caps a family that is never
+	// flushed otherwise (the replication meta family keeps the WAL alive).
+	// The poll re-reads one WAL file, and a file ends with its memtable: a
+	// bound of 256 MB or 1 GB costs a poll no more than 64 MB does (about
+	// 55 ms against 20 ms at 16 MB, a follower, 5k sets/s). The bound is
+	// a SOFT threshold: passing it only schedules a flush, and while the flush
+	// is slow the live WAL keeps growing until the memtable limit stops writes
+	// (measured: 1.01 x the bound with a flush that keeps up, up to 1.66 x =
+	// 425 MB with every flush 20 s slower; budget bound + maxWriteBufferNumber
+	// x write buffer, 448 MB at the defaults; write_stall_stats() has the live
+	// size). A kill -9 replays the live WAL of that moment (about 5 s per GB at
+	// 64 MB memtables; 20 s per GB with one huge memtable); on tmpfs it is
+	// memory. Before open(); 0 =
+	// RocksDB's own default. Archived WALs (TTL / size limit) are unaffected.
 	void set_max_total_wal_size_mb(uint64_t mb) {
 		this->_max_total_wal_size_mb = mb;
 		this->_options.max_total_wal_size = mb * 1024 * 1024;

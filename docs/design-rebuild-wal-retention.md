@@ -47,52 +47,122 @@ over-budget: see §2 (a hold that exceeds its budget is dropped first, then the 
 Without a hold behaviour is today's (TTL 24 h, 10 GB cap), with the tick's granularity (default 10 s) instead of RocksDB's. Obsolete SSTs are untouched (no pin).
 `DisableFileDeletions` stays only where it is needed for exactness: nothing in a rebuild needs it once the checkpoint exists (its hard links keep its own SSTs).
 
-The serve-time pin in `op_repl_snapshot::_run_server` is **replaced by the hold**: the hold is taken (floor = current last sequence, then moved to `cp_seq`) before
+The serve-time pin in `op_repl_snapshot::_run_server` is **replaced by the hold**: the hold is taken (floor = current last sequence, which is `<= cp_seq`; it moves up only from the receiver's durable cursor, §1.3) before
 `CreateCheckpoint`, and `enable_file_deletions` on exit goes away for this path. The SSTs compacted away while the stream runs are still kept by the checkpoint's hard links until step 4 removes the checkpoint — that
 cost is inherent in serving a consistent copy and is bounded by the transfer time, not by the scans and catch-up.
 
 ### 1.3 Lease protocol
 
-A hold is owned by one rebuild: key = `(receiver address, rebuild attempt id)`; one live hold per receiver (a new request from the same receiver replaces its old hold).
+#### Identity of a hold
 
-State on the sender, persisted as one small file per hold in `data_dir/WAL_HOLD/<id>` (tmp + fsync + rename + fsync dir, same helpers as `wal_pin`): `id`, `owner`, `floor_seq`,
-`created_ms`, `max_age_ms`, `budget_bytes`, `last_renew_ms` (not persisted on every renew; reset at load, §3). It must be readable before `DB::Open` only for the keep-all decision, which is now unconditional, so a marker file is only about re-loading holds after a restart.
+A hold is bound to the rebuild it serves by a tuple, all four parts fixed at acquire and checked on every later message:
 
-Wire (text protocol, forward compatible like the existing tokens):
+- `owner`: the receiver's address;
+- `copy_id`: the identity of the **staging copy** the receiver is building (`stg->get_copy_id()`; the copy that later becomes live keeps it);
+- `attempt`: the rebuild attempt id (`storage_rocksdb::new_attempt_id()`, the staging directory name);
+- `epoch` (with `master_id`): the history the receiver probed before the copy (`epoch` in `_staged_rebuild`); it is the history the checkpoint carries.
 
-- **Acquire**: a trailing token on the `repl_snapshot` request (`hold <attempt id>`, after the existing optional `capture`). A sender that does not know it ignores it (the parser already ignores unknown trailing tokens); the receiver learns the sender's capability from the result line: the sender answers `STAT hold <id> <floor_seq> <budget_bytes> <max_age_s>` before the file list; absent = old sender.
-- **Renew / advance**: a new command `repl_hold renew <id> <applied_seq> <phase>` (phase: `transfer|scan1|adopt|catchup1|switch|catchup2`), reply `STAT hold_result <ok|dropped:<reason>|unknown>`. `applied_seq` moves the floor up (the receiver has applied everything below it) so the held bytes shrink as catch-up proceeds. Sent every 30 s by a **separate thread of the receiver's rebuild handler**, because the scans block the handler thread.
-  Every catch-up slice request (`repl_sync_wal`) also carries the hold id as a trailing token and counts as a renew.
-- **Release**: `repl_hold release <id>`: on Active (after catch-up #2), on every abort path of `_staged_rebuild` (the same exits that call the staging cleanup), and by the sender at expiry. Idempotent.
-- The renew reply is also the early warning: `dropped:over_budget|max_age|liveness|disk` tells the receiver (hours earlier than the first catch-up) that the range is lost; it stops with reason `hold_lost` instead of spending 2 scans first.
+`hold id` = an opaque token the sender returns at acquire; it is only a handle. A message is accepted only if the tuple it carries equals the tuple stored with that id.
+The receiver knows `copy_id` only after `open_staging`, which is after the stream; at acquire it sends `copy_id = -` and `attempt`, and binds the `copy_id` with its first renew (`bind`, once; a second bind with another value is refused). Until bound, the floor cannot move (it stays at the acquire floor), so the unbound window costs nothing in safety.
 
-Hold lifetime on the sender: alive while `now - last_renew < liveness_ttl` (default 10 min = 20 missed heartbeats) **and** `now - created < max_age` **and** held bytes <= budget **and** free space above the floor (the existing `_wal_pin_floor_bytes` rule, `free < floor` drops the hold, as it does for the handover pin). Whichever hits first drops it.
+#### State on the sender
+
+One small file per hold in `data_dir/WAL_HOLD/<id>` (tmp + fsync + rename + fsync dir, same helpers as `wal_pin`): `id`, tuple, `floor_seq`, `created_ms`, `granted_bytes`, `max_age_ms`, `phase`, `boot_nonce` of the receiver. `last_renew_ms` is not persisted per renew; it is reset to the load time at restart (§3). The file is written **before** the reply that grants or moves the floor (an `fsync`ed floor is never lower than what the receiver was told).
+
+#### Wire (text protocol, forward compatible like the existing tokens)
+
+- **Acquire**: a trailing token on the `repl_snapshot` request (`hold <attempt> <epoch> <boot_nonce>`, after the existing optional `capture`). A sender that does not know it ignores it (the parser ignores unknown trailing tokens). The sender answers `STAT hold <id> <floor_seq> <granted_bytes> <max_age_s> <predicted_bytes>` before the file list; absent = old sender. A repeated acquire with the **same** tuple returns the same hold (idempotent: a retried request never makes a second hold).
+- **Renew / advance**: `repl_hold renew <id> <copy_id> <attempt> <epoch> <applied_seq> <phase>` (phase: `transfer|scan1|adopt|catchup1|switch|catchup2`). Reply `STAT hold_result <ok|dropped:<reason>|refused:<identity|regress|unbound>|unknown>`.
+  Sent every 30 s by a **separate thread of the receiver's rebuild handler** (the scans block the handler thread). Every `repl_sync_wal` slice request also carries `<id> <copy_id> <attempt>` and counts as a renew with the slice's start sequence as `applied_seq` **only if** that sequence is at or below the receiver's durable cursor (it always is: a slice asks for what the cursor still lacks).
+- **Release**: `repl_hold release <id> <copy_id> <attempt> <epoch>`: on Active (after catch-up #2) and on every abort path of `_staged_rebuild` (the same exits that call `abandon::now` / the staging cleanup). Idempotent. A release whose tuple does not match is refused and changes nothing.
+- The renew reply is also the early warning: `dropped:over_budget|max_age|liveness|disk` tells the receiver (hours before the first catch-up) that the range is lost; it stops with reason `hold_lost`.
+
+#### `applied_seq`: the only thing that moves the floor
+
+`applied_seq` is **not** the receiver's in-memory progress. It is read by the receiver's renew thread from the **durable cursor of the staging copy** (`get_repl_last_lsn()` of the staged/adopted copy, the cursor that `catch_up_to` advances through `set_repl_last_lsn`), and only after the write that advanced it has been made durable (the staging DB's WAL synced, i.e. the same condition under which the cursor survives a receiver crash; to be confirmed against `set_repl_last_lsn` at implementation, T-A1 below fails if the cursor can be ahead of the data). Rules on the sender:
+
+1. **Binding**: `copy_id`, `attempt`, `epoch` must equal the stored tuple; else `refused:identity`, floor unchanged, counted `wal_hold_refused_identity`. A renew carrying another copy, another attempt (a stale thread of an older rebuild) or another epoch (the history moved; §3 master switch) never moves anything.
+2. **Monotone**: `applied_seq` below the stored value is `refused:regress`, no change (a duplicate or reordered renew is harmless; a durable cursor that went backwards means the receiver's copy was replaced or its disk lost: the hold stays where it is and the receiver is told `refused:regress`, it must stop with `hold_lost` and rebuild).
+3. **Bounded**: the new floor is `min(applied_seq + 1, last_seq_of_sender)`; the floor never exceeds what the receiver proved durable, and during `transfer`, `scan1`, `adopt` (no cursor progress) it stays at the acquire floor `<= cp_seq`.
+4. **After any restart the value is re-checked**: a receiver that restarts re-reads its cursor from disk before its first renew (the renew thread is created after the cursor is loaded); it never sends a value remembered from before the crash. A cursor lower than the sender's stored floor is the regress case above (the stored floor was derived from an earlier durable cursor, so this only happens if the copy was swapped).
+
+Invariant that carries the safety argument: **I1** `floor_seq <= durable_cursor(copy_id) + 1` at all times, because the floor is only ever set from a durable cursor of the bound copy, and the file is persisted before the reply. **I2**: WAL at or above `floor_seq` is not purged while the hold is alive (§1.2). **I3**: a hold ends only by release (receiver done), a drop that is reported to the receiver (renew reply or `lsn_purged`), or fencing (below); never silently.
+
+#### One live hold per receiver, and attempt replacement
+
+A new attempt from the same receiver **does not replace** the old hold. The old attempt may still be running (a late catch-up slice, a switch in flight) and may still need its WAL. A hold is released only by one of:
+
+1. **Explicit release by the old attempt** (tuple matches): the normal path; `_staged_rebuild` releases on abandon before it starts the next attempt (the next attempt id is made after `abandon::now`).
+2. **Expiry**: liveness TTL, max age, budget, disk (§1.3 lifetime rule).
+3. **Fencing**: the new acquire carries a `boot_nonce` greater than the old hold's, and states that the receiver process has started anew. A restarted receiver process cannot be running the old attempt (one flared process per address: the old process is dead, its in-flight slice requests are on closed connections), so the old attempt is proven dead **provided the restarted receiver does not resume the old staging directory**. That last condition is not verified today (open question in §8, decision D5). **Until D5 is settled the rule is disabled and only (1) and (2) apply**: after a receiver restart the old hold lives at most one liveness TTL.
+
+Until one of the three happens the old and the new hold **coexist**, both counted in the aggregate budget (§2.1); the new acquire is refused `hold_budget` (with `retry_after`) if the aggregate cannot hold both. The receiver parks as for any refusal at start and retries on its normal schedule.
+
+Handling of the odd cases (each has a test, §5):
+
+- **Duplicate acquire, same tuple**: idempotent, same hold, no second charge.
+- **Second acquire, same owner, other attempt, old hold alive**: coexistence as above; at most 2 holds per owner (a third is refused `hold_budget`) so a loop of failing attempts cannot multiply holds.
+- **Stale renew** (old attempt's tuple after its hold was released, expired or fenced): `unknown` or `dropped:superseded`; no effect on the new hold. A renew bearing the new attempt but the old `copy_id`: `refused:identity`.
+- **Stale release** (old tuple, hold already gone): `unknown`, no effect; a release can never release another attempt's hold because the tuple is checked.
+- **Late renew after drop**: `dropped:<reason>` again (the reason is remembered until the hold's file is garbage-collected after one liveness TTL), so a receiver that missed the first reply still learns.
+
+#### Hold lifetime on the sender
+
+Alive while `now - last_renew < liveness_ttl` (default 10 min = 20 missed heartbeats) **and** `now - created < max_age` **and** held bytes `<= granted_bytes` **and** free space above the floor (the existing `_wal_pin_floor_bytes` rule: `free < floor` drops the hold, as it does for the handover pin). Whichever hits first drops it. Only an **accepted** renew extends the lease; a refused one (identity, regress, unbound) does not.
 
 Interaction with the handover `WAL_PIN`: unchanged protocol; its seq is one more input to the same F. Its keep-all open is now the normal open.
 
 ## 2. Bounds and failure
 
-### 2.1 Budget
+### 2.1 One definition of the margin and the budget
 
-`hold_budget_bytes` (per node, shared by all holds) = `min(configured max, free_bytes_now - floor)` where `floor` is the existing `rocksdb-rebuild-reserve-bytes / 2`.
-The configured maximum is a plain numeric limit (`rocksdb-wal-hold-max-mb`), not a switch; unset = only the free-space term applies. A hold also has `max_age` (default 12 h: 2x the 300 GB / 51200 cold window of 5.2 h).
+One constant, used at admission, at grant and in the receiver's precheck:
 
-Needed budget (model, one partition carrying the whole load, cold scans, x1.5 margin; WAL 715 B per write):
+```
+K = 1.5                                   (hold_margin, a plain numeric limit, not a switch)
+H            = rate_wal_bytes_per_s x window            (predicted WAL while the hold lives)
+window       = T_serve + 2 x T_scan                      T_serve = S / bwlimit, T_scan = S x 12.1 s/GB (cold)
+need(H)      = K x H                                     (what a hold is granted and refused against)
+M_sst        = min(S, W x rate_wal_bytes_per_s x T_serve) (obsolete SSTs the checkpoint keeps while it is served; W = 5 is an explicit placeholder, not a measurement)
+available    = free_bytes_now - floor - M_sst - sum(granted_bytes of the other live holds)
+admit        iff need(H) <= available                    (refused otherwise: hold_budget)
+granted_bytes = need(H)                                  (a hold is dropped when its held bytes exceed it)
+```
 
-| copy | bwlimit KB/s | window | H at 750/s | H at 7500/s | budget at 750/s (x1.5) | budget at 7500/s (x1.5) |
+The previous text refused at `1.25 x H > budget` while sizing the budget with `1.5 x H`; both now use `need(H) = K x H`. `rocksdb-wal-hold-max-mb` (optional numeric ceiling on `granted_bytes` of one hold) is the only other term; unset = only `available` limits. `floor` is the existing `rocksdb-rebuild-reserve-bytes / 2`.
+
+**Aggregate budget over all holds on a sender**: `sum(granted_bytes) + M_sst of every hold still in `transfer`` is charged against `free_bytes - floor`; the admission term above subtracts the other holds' grants, so a second or third hold (another receiver, or the coexisting old attempt) is refused when the node cannot carry both. `wal_hold_bytes` (actual) is checked against the aggregate too: if the **sum of held bytes** exceeds `free - floor` (disk fell, grants over-committed by growth of other data) the **youngest** hold is dropped first (it has the least sunk work), with reason `disk`.
+
+Needed grant (model, one partition carrying the whole load, cold scans; WAL 715 B per write); `granted = K x H`:
+
+| copy | bwlimit KB/s | window | H at 750/s | H at 7500/s | grant at 750/s | grant at 7500/s |
 |---|---|---|---|---|---|---|
 | 47 GB | 51200 | 0.81 h | 1.6 GB | 15.7 GB | 2.4 GB | 23.6 GB |
 | 47 GB | 262144 | 0.41 h | 0.8 GB | 8.0 GB | 1.2 GB | 12.0 GB |
 | 300 GB | 51200 | 5.20 h | 10.0 GB | 100 GB | 15 GB | **150 GB** |
 | 300 GB | 262144 | 2.64 h | 5.1 GB | 51 GB | 7.7 GB | **76 GB** |
 
+All figures here are **WAL only**. They do not include the obsolete SSTs the sender keeps while the checkpoint is served (compaction inputs held by the checkpoint's hard links, which is the inherent cost of the transfer, bounded by `T_serve`, not by the scans). That volume is **not measured**; `M_sst` is an explicit placeholder until the harness column (§5) measures write amplification during a served checkpoint.
+
 ### 2.2 Disk headroom this implies
 
-- **Sender**: free space must cover `budget + floor`, plus the SSTs the checkpoint keeps during the transfer (not measured; scale with write-amplification x ingest x `T_serve`; to be measured by the harness, §5). At 300 GB / 7500 per s / 51200 that is about 150 GB + floor; at 750/s 15 GB.
-- **Receiver**: copy `S` + 1.5 x backlog (staging applies the backlog through its own WAL and memtable: 46.8 GB for a 30.4 GB copy in R3) + reserve.
-- **Operator precheck** `free < 1.25 x copy_bytes + 2.25 GiB` (checked on the receiver): it leaves `0.25 S + 2.25 GiB` for the backlog.
+- **Sender** must have `floor + sum(grants) + M_sst`. With the placeholder `W = 5` (capped at `S`):
 
-| copy | bwlimit | rate | receiver need `S + 1.5 H` | precheck passes at | covered? |
+| copy | bwlimit | rate | grant (WAL) | `M_sst` placeholder | sender free needed (+ floor) |
+|---|---|---|---|---|---|
+| 47 GB | 51200 | 750 | 2.4 GB | 2.5 GB | 4.9 GB |
+| 47 GB | 51200 | 7500 | 23.6 GB | 24.6 GB | 48 GB |
+| 47 GB | 262144 | 7500 | 12.0 GB | 4.7 GB | 17 GB |
+| 300 GB | 51200 | 750 | 15 GB | 15.7 GB | 31 GB |
+| 300 GB | 51200 | 7500 | 150 GB | 157 GB | **307 GB** |
+| 300 GB | 262144 | 750 | 7.7 GB | 3.1 GB | 11 GB |
+| 300 GB | 262144 | 7500 | 76 GB | 31 GB | 107 GB |
+
+  The `M_sst` column is a margin, not a result: until measured the admission uses it as the conservative stand-in and the stats publish it (`wal_hold_sst_margin_bytes`) so it can be compared with the measured obsolete-SST bytes and `W` can be set from data. The runtime drop rule (`free < floor`) is the backstop for a margin that is too small; the start refusal is what makes it rare.
+- **Receiver**: copy `S` + `K` x backlog (staging applies the backlog through its own WAL and memtable: 46.8 GB for a 30.4 GB copy in R3) + reserve = `S + K x H + 2.25 GiB` (same `K`).
+- **Operator precheck (receiver side)** today: `free < 1.25 x copy_bytes + 2.25 GiB` leaves `0.25 S + 2.25 GiB` for the backlog.
+
+| copy | bwlimit | rate | receiver need `S + K x H` | precheck passes at | covered? |
 |---|---|---|---|---|---|
 | 47 GB | 51200 | 750 | 49.4 GB | 61.2 GB | yes |
 | 47 GB | 51200 | 7500 | 70.6 GB | 61.2 GB | **no** |
@@ -101,38 +171,55 @@ Needed budget (model, one partition carrying the whole load, cold scans, x1.5 ma
 | 300 GB | 51200 | 7500 | 450 GB | 377 GB | **no** |
 | 300 GB | 262144 | 7500 | 377 GB | 377 GB | no margin |
 
-So the precheck is right for today's 750/s and wrong at 10x. The sender should publish the number the operator needs: in the `repl_snapshot` answer (`STAT hold ... predicted_bytes`) and in stats, so the precheck can use `free >= S + 1.5 x predicted_H + 2.25 GiB` instead of `1.25 S + 2.25 GiB` (change in the operator, not here). Nothing in this design changes the receiver's own space watch.
+The precheck is right for today's 750/s and wrong at 10x. The sender publishes the number the operator needs in the `repl_snapshot` answer (`STAT hold ... predicted_bytes`, which is `H`) and in stats; the precheck becomes `free >= S + K x H_pred + 2.25 GiB` and, on the sender side, `free >= floor + sum(grants) + M_sst` is the **same** admission as §2.1 (not a second formula). Nothing here changes the receiver's own space watch.
 
 ### 2.3 When the bound is hit
 
 Two layers, so a stuck or dead receiver cannot fill the sender's disk and a hopeless rebuild does not start:
 
-1. **Refuse at start (prediction)**: the sender estimates `rate` from the sequence advance over the last 10 min (`WAL bytes/s` is directly measurable: bytes of WAL written), `window = 2 S/bw + 2 S x t_scan` (`t_scan` default 12.1 s/GB, the cold measurement) and answers `hold_budget` (with the predicted and the available bytes) if `1.25 x rate x window > budget`. The receiver treats it like `source_unverifiable`: **parked** (`rebuild_blocked=hold_budget`, `rebuild_parked`), nothing transferred, live copy kept. The message says what to change: bwlimit (shortens `T_serve`), budget, or load.
-2. **Drop at run time (backstop)**: over budget, over `max_age`, liveness expired, or disk below the floor: the hold is dropped, logged `CRITICAL`, counted by reason, and the sender's purge proceeds. The receiver learns it from the next renew (`dropped:<reason>`) or from `lsn_purged` (now truthful) and stops with `hold_lost`.
+1. **Refuse at start (admission, §2.1)**: the sender estimates `rate` from the WAL bytes written over the last 10 min and answers `hold_budget` (with `predicted`, `need`, `available`, `M_sst`) if `need(H) > available`. The receiver treats it like `source_unverifiable`: **parked** (`rebuild_blocked=hold_budget`, `rebuild_parked`), nothing transferred, live copy kept. The message says what to change: bwlimit (shortens `T_serve`), budget, or load.
+2. **Drop at run time (backstop)**: over `granted_bytes`, over `max_age` (default 12 h: 2x the 300 GB / 51200 cold window of 5.2 h), liveness expired, or disk below the floor: the hold is dropped, logged `CRITICAL`, counted by reason, and the sender's purge proceeds. The receiver learns it from the next renew (`dropped:<reason>`) or from `lsn_purged` (now truthful) and stops with `hold_lost`.
    **Not an automatic rebuild again**: the same load and budget would repeat the same loss for hours. After a drop the rebuild is parked like `blocker::stop` does; the operator resumes it with `rebuild_resume` after changing the cause. Decision D2 below.
 
 The live copy of the receiver and the data of the sender are never touched by a drop: a drop only releases WAL retention.
 
-## 3. Restarts and mixes
+## 3. Restarts, crash boundaries and mixes
+
+### 3.1 Crash boundaries
+
+Rebuild timeline (names from `_staged_rebuild`): **B1** acquire done, checkpoint not yet created; **B2** checkpoint exists, files streaming (`transfer`); **B3** stream done, receiver opens staging and verifies (`open_staging`); **B4** `adopt_history` scan #2 and key scan #1 (`scan1`/`adopt`); **B5** catch-up #1 slices (`catchup1`); **B6** L1 probe and final verify; **B7** copy switch in progress (`copy_switch`, journalled); **B8** scan #3 and catch-up #2 on the switched copy (`switch`/`catchup2`); **B9** activate and release.
+
+Hold state at each boundary (the floor is derived only from the durable cursor, I1):
+
+| | hold's `floor_seq` | sender crash | receiver crash | operator restart (either pod or both) | why no needed WAL is released |
+|---|---|---|---|---|---|
+| B1 | `last_seq` at acquire (`<= cp_seq`, taken before the checkpoint) | hold file may exist or not; if not, no checkpoint was served: receiver sees the stream fail, retries. If it exists it reloads (liveness reset) | receiver never got a `STAT hold` or got it and died: hold expires at the liveness TTL (or release on the next abort path) | as the crashed pod | floor is below `cp_seq` before the checkpoint is created, so `cp_seq` and everything after it is covered |
+| B2 | acquire floor (`<= cp_seq`), unchanged | stream cut; receiver discards staging and releases (its next attempt: coexistence rule). Reloaded hold covers `cp_seq..` until release/TTL | heartbeats stop: expiry <= TTL; the staging dir is garbage (discarded) | pod restarts: same as the crashed pod; a persistent data dir is required | no cursor progress is claimed, so the floor cannot rise |
+| B3 | acquire floor | as B2 | as B2; if the staging is **resumed** (D5) it re-reads its cursor from disk and renews with the same tuple; a discarded staging means the attempt is dead and the old hold is released/expired | as B2 | floor still `<= cp_seq`; the copy has no cursor beyond `cp_seq` |
+| B4 | acquire floor (no catch-up yet) | reload; the receiver's renews resume after retry; a lost marker -> `unknown` -> `hold_lost`, the receiver aborts (nothing lost: nothing was switched) | the scans are discarded with the attempt; hold expires or is released by the next attempt's abort path | as B2 | the scans read only the copy; the sender's WAL is not consulted until catch-up, and the floor is still `<= cp_seq` |
+| B5 | `applied_seq + 1` where `applied_seq` is the last **durable** cursor the receiver reported (<= its current cursor) | reload keeps that floor; `GetUpdatesSince` continues across the restart (RocksDB replays/archives the WAL); slices retry | receiver restarts with its durable cursor C; the hold's floor is `<= C + 1` by I1, so the retry from C reads from retained WAL; a cursor `< floor` -> `refused:regress`, receiver stops `hold_lost` | as B5 sender/receiver; no value from before the crash is reused | the floor never exceeds the durable cursor, so a crash that loses non-durable progress cannot leave the receiver behind the floor |
+| B6 | as B5 | as B5 | as B5 | as B5 | unchanged: the target L1 is not an input to the floor |
+| B7 | as B5 (frozen at the last durable cursor; the switch changes no cursor) | reload; receiver resumes its journalled switch (`copy_switch` recovery) | `copy_switch` recovery completes or rolls back; the copy that results keeps its `copy_id`; the renew thread, restarted, uses the cursor of whichever copy is live and the tuple's `copy_id` (equal for the new copy) | as B7 | the floor stays at the old durable cursor throughout; after a rollback the cursor of the surviving copy is used (a lower cursor than the floor would be `refused:regress`: possible only if the receiver rolled back to the **old** copy, whose `copy_id` differs from the tuple, so the renew is `refused:identity`, the floor stays, the receiver rebuilds) |
+| B8 | `applied_seq + 1` of the switched copy | as B5 | as B5 (the tuple matches: same `copy_id`) | as B5 | as B5; the scan #3 reads the copy only |
+| B9 | released | the release was lost: expiry at the liveness TTL (no further need) | the receiver died after Active but before the release: expiry | as the crashed pod | the receiver is Active and needs no more WAL from the sender (it follows by normal replication); late holds only cost disk until the TTL |
+
+### 3.2 Role and version cases
 
 | event | behaviour |
 |---|---|
-| sender restarts during the stream | the stream is cut, the receiver discards its staging; the hold is reloaded from `WAL_HOLD/`, gets `last_renew = load time`, and expires after the liveness TTL (the receiver releases it earlier on its abort path). Checkpoint directories `snapshot.serve.*` are cleaned at start as today. |
-| sender restarts after the stream (scans / catch-up) | keep-all open keeps the archive; holds reload with a fresh liveness window; the receiver's heartbeats resume (it retries; a failed renew is not fatal until the TTL). WAL from before the restart is replayed/archived by RocksDB, `GetUpdatesSince` continues across it as it does for any follower. If the marker is lost (disk replaced): renew answers `unknown`, receiver stops with `hold_lost`. |
-| receiver restarts | heartbeats stop, the hold expires in <= 10 min; the new attempt takes a new hold (replaces the old one: same owner). Whether a restarted receiver resumes a staging dir or discards it is an implementation check in `_staged_rebuild` (not verified here); either way the hold follows the receiver's liveness. |
-| operator restart (rolling restart of either pod) | same as the pod's own restart; the data dir must be persistent. On a node with a non-persistent data dir the WAL itself is gone and the hold is `unknown` after restart: rebuild again (this is why tmpfs-backed nodes are excluded). |
-| master switch of the sender's partition during the hold | **the hold is on a node, not on the role.** The old master keeps the hold (its WAL is its own physical log) until the receiver releases it or it expires. The receiver's catch-up is epoch-bound: after a promotion the history epoch moves and the catch-up is refused (`another history`), so the receiver aborts, releases, and starts again against the new master (a new hold there). The two holds can coexist for at most the liveness TTL. Holds are never copied or moved between nodes. |
-| new sender, old receiver | the receiver never renews: the hold lasts the stream plus one liveness TTL (10 min) — never worse than today (today: nothing after the stream). The sender logs `hold_no_renew`. |
-| old sender, new receiver | no `STAT hold` in the reply: the receiver continues exactly as today, logs a warning and counts `rebuild_hold_unsupported`; it does not start the heartbeat thread. |
+| master switch of the sender's partition during the hold | **the hold is on a node, not on the role.** The old master keeps the hold (its WAL is its own physical log) until the receiver releases it or it expires. The receiver's catch-up is epoch-bound: after a promotion the history epoch moves and the catch-up is refused (`another history`); any renew carrying the old epoch is `refused:identity`; the receiver aborts, releases, and starts again against the new master (a new hold there). The two holds can coexist for at most the liveness TTL. Holds are never copied or moved between nodes. A promotion on the old master's own node also does not move the floor (floor is not role state). |
+| new sender, old receiver | the receiver never renews: the hold lasts the stream plus one liveness TTL (10 min), never worse than today. The sender logs `hold_no_renew`. |
+| old sender, new receiver | no `STAT hold` in the reply: the receiver continues exactly as today, logs a warning and counts `rebuild_hold_unsupported`; it does not start the renew thread. |
 | mixed versions in one rolling upgrade | each pair behaves as one of the two rows above. The keep-all open is local to a node and invisible on the wire. |
 | first start of the new version on an existing node | opens keep-all; its existing archive is subject to the tick's TTL / cap at the first tick (same policy as RocksDB's own, a little later). |
+| non-persistent data dir | the WAL itself is gone after a restart and the hold is `unknown`: rebuild again (tmpfs-backed nodes are excluded). |
 
 ## 4. Observability
 
 Stats on the sender (next to `wal_pin_*` in `op_stats.cc`):
 
-- `wal_hold_active` (count), `wal_hold_bytes` (WAL bytes at or after the lowest floor, i.e. kept only because of holds), `wal_hold_budget_bytes`, `wal_hold_oldest_age_seconds`, `wal_hold_floor_seq`, `wal_hold_predicted_bytes` (last accepted/refused prediction).
-- Counters: `wal_hold_taken`, `wal_hold_released`, `wal_hold_dropped_over_budget`, `..._max_age`, `..._liveness`, `..._disk`, `wal_hold_refused_budget`.
+- `wal_hold_active` (count), `wal_hold_bytes` (WAL bytes at or after the lowest floor, i.e. kept only because of holds), `wal_hold_budget_bytes`, `wal_hold_oldest_age_seconds`, `wal_hold_floor_seq`, `wal_hold_predicted_bytes` (last accepted/refused prediction), `wal_hold_sst_margin_bytes` (`M_sst` in use), `wal_hold_granted_bytes` (sum of grants).
+- Counters: `wal_hold_taken`, `wal_hold_released`, `wal_hold_dropped_over_budget`, `..._max_age`, `..._liveness`, `..._disk`, `wal_hold_refused_budget`, `wal_hold_refused_identity`, `wal_hold_refused_regress`, `wal_hold_stale_renew`, `wal_hold_stale_release`.
 
 Stats on the receiver: `rebuild_hold_state` (`none|unsupported|held|lost`), `rebuild_hold_last_renew_age_seconds`, and `rebuild_blocked=hold_budget|hold_lost`.
 
@@ -140,39 +227,57 @@ Alerts (names in the style of the existing runbook): `FlareWalHoldNearBudget` (h
 
 ## 5. Tests
 
-**Unit (`test/lib`, storage_rocksdb)**
-1. floor rule: three archived files, a hold at a sequence in file 2: files 1 stays/2 and 3 survive TTL and size pressure; files wholly below F are deleted by policy; a gap never appears for a reader starting at F.
-2. WAL-only: with a hold alive and a compaction run, the obsolete SSTs are deleted (compare live files vs directory), the pin-based path of option A would keep them.
-3. budget: over budget the hold is dropped, reason counted, the following `get_updates_since(F)` returns `ERR_LSN_PURGED` (not a short success).
-4. liveness and max age with an injected clock; renew moves the floor up and frees bytes.
-5. persistence: write markers, reopen, the hold is reloaded with a fresh liveness window; a corrupt marker fails closed like `WAL_PIN`; two holds + `WAL_PIN` take the minimum.
+**Unit (`test/lib`, storage_rocksdb and the hold registry)**
+1. floor rule: three archived files, a hold at a sequence in file 2: file 1 may go, files 2 and 3 survive TTL and size pressure; files wholly below F are deleted by policy; a gap never appears for a reader starting at F.
+2. WAL-only: with a hold alive and a compaction run, the obsolete SSTs are deleted (compare live files vs directory); the pin-based path of option A would keep them.
+3. budget: over `granted_bytes` the hold is dropped, reason counted, the following `get_updates_since(F)` returns `ERR_LSN_PURGED` (not a short success).
+4. liveness and max age with an injected clock; an accepted renew moves the floor up and frees bytes; a refused renew does not extend the lease.
+5. persistence: write markers, reopen, the hold is reloaded with a fresh liveness window; a corrupt marker fails closed like `WAL_PIN`; two holds + `WAL_PIN` take the minimum; the floor file is persisted before the reply (fault-injected crash between persist and reply leaves a floor not above the one the receiver was told).
 6. keep-all open for every copy: a copy without holds purges by TTL and cap through the tick as before; `recycle_log_file_num = 0`.
 7. protocol: parser of the `hold` token, old line without it, `repl_hold` renew/release replies, `unknown` after marker loss.
+8. identity (P1 applied_seq): renew with another `copy_id`, another `attempt`, another `epoch`, a not-yet-bound `copy_id` moving the floor: each refused, floor unchanged; `bind` twice with different values refused; regress refused; a duplicate renew harmless.
+9. `T-A1` cursor durability: the value the receiver reports is the staging copy's durable cursor; after a simulated crash (drop un-synced writes) the reloaded cursor is `>=` every value ever reported (I1).
+10. attempt replacement: a second acquire from the same owner with another attempt does not drop the first hold; both counted in the aggregate; a third acquire refused `hold_budget`; release by the old tuple drops only the old hold; a stale release/renew after the old hold's release is `unknown` and affects nothing; a duplicate acquire (same tuple) returns the same hold; a hold expires by TTL and frees its grant; fencing (boot nonce) is a no-op while D5 is undecided (test asserts the old hold survives).
+11. admission and aggregate: one `need(H) = K x H` for refusal and grant (a table-driven test over §2.1's rows, asserting the refusal and grant use the same function); `available` subtracts other grants and `M_sst`; the youngest hold is dropped first when the sum of held bytes exceeds `free - floor`.
 
-**Harness (`test/experiments/rebuild_converge_local.py`)** with forced purge pressure: small fill (1-2 GB), `--wal-size-mb 64` (a cap far below the need), `--snapshot-bwlimit` low enough for a long window, writers at a rate that makes the window's WAL several times the cap; plus a new sampled column for the sender's obsolete-SST bytes and `wal_hold_*` stats.
-- Positive: with the hold it ends Active with the same flags that fail on the base (the R2 shape at small scale), source WAL peak <= budget.
+**Per-boundary tests (§3.1; fault injection points in the sender, the receiver and the copy switch)**
+- `T-B1` sender killed between acquire and checkpoint: reload; no WAL below `cp_seq` is purged; the receiver retries.
+- `T-B2` sender/receiver killed mid-stream: staging discarded; hold released or expired; the next attempt's hold coexists then the old one is gone.
+- `T-B3` receiver killed after the stream before adoption; both a resume and a discard variant (D5); the hold ends as per rule (1)/(2).
+- `T-B4` sender restarted during scans: renews resume; with marker deleted -> `unknown` -> `hold_lost`, no switch.
+- `T-B5` receiver killed mid catch-up with an artificially lagging flush: after restart the cursor C satisfies `floor <= C + 1`; the retry reads from retained WAL (no `lsn_purged`) with purge pressure applied while it was down.
+- `T-B6` kill between L1 probe and verify: same as B5.
+- `T-B7` kill during `copy_switch` at each journal step: recovery completes or rolls back; if it rolls back to the old copy the renew is `refused:identity` and the floor does not move; the receiver rebuilds, no WAL needed by the surviving copy is released.
+- `T-B8` kill during scan #3/catch-up #2: as B5 with the switched copy's tuple.
+- `T-B9` kill after Active before release: the hold expires; with a sender kill the file is reloaded and expires.
+- `T-OP` operator restart of both pods at each boundary, using the harness with both processes restarted; asserts the final state is Active or parked, never a silent lost range.
+- `T-MS` master switch of the source partition at B5: old-epoch renew refused, receiver aborts and releases, new hold at the new master, old hold gone within the TTL.
+
+**Harness (`test/experiments/rebuild_converge_local.py`)** with forced purge pressure: small fill (1-2 GB), `--wal-size-mb 64` (a cap far below the need), `--snapshot-bwlimit` low enough for a long window, writers at a rate that makes the window's WAL several times the cap; plus new sampled columns for the sender's obsolete-SST bytes during the transfer and `wal_hold_*` stats.
+- Positive: with the hold it ends Active with the same flags that fail on the base (the R2 shape at small scale), source WAL peak `<= granted_bytes`.
 - Negative: budget below the need: refused at start (`hold_budget`), or dropped in the run (`hold_lost`) and parked; no loop.
-- Measure: obsolete-SST bytes during the scans with the hold (expected ~0) vs the old pin path (to put a number on §1.1).
+- Measure (replaces the placeholder): obsolete-SST bytes while the checkpoint is served (to set `W` in `M_sst`), and with the hold during the scans (expected ~0) vs the old pin path (to put a number on §1.1).
 - Restarts: kill/restart the source after the stream; the rebuild still ends Active. Kill the receiver: the hold disappears within the TTL (set short in the test).
+- Attempt replacement: force an abort and an immediate new attempt; both holds counted; the old one gone by release or TTL.
 
-**E2E (cluster matrix)**: rebuild under write load with a small cap on every node; sender restart, receiver restart, master switch on the source partition mid-hold; old-sender/new-receiver and new-sender/old-receiver pairs; verify the alert metrics move.
+**E2E (cluster matrix)**: rebuild under write load with a small cap on every node; sender restart, receiver restart, operator restart, master switch on the source partition mid-hold; old-sender/new-receiver and new-sender/old-receiver pairs; verify the alert metrics move.
 
 ## 6. Effect at 10x (300 GB, 7500 writes/s)
 
-The hold removes the retention cause: the range cannot be purged while the hold lives, and the slice memory is already bounded by the base. What remains is what it costs:
+The hold removes the retention cause for the **WAL**: the range cannot be purged while the hold lives, and the slice memory is already bounded by the base. What remains is what it costs:
 
-| other Issues landed | window `T_serve + 2 T_scan` (cold) | H at 7500/s | sender budget (x1.5) |
-|---|---|---|---|
-| none, 51200 | 5.20 h | 100 GB | 150 GB |
-| none, 262144 | 2.64 h | 51 GB | 76 GB |
-| CRC pass out of the limiter, 51200 | T_serve 1.59 h + 2 scans 2.0 h = 3.6 h | 69 GB | 103 GB |
-| key scans #1/#2 removed, 51200 | 3.18 h | 61 GB | 92 GB |
-| both, 51200 | 1.59 h | 31 GB | 46 GB |
-| both, 262144 | 0.31 h | 6 GB | 9 GB |
+| other Issues landed | window `T_serve + 2 T_scan` (cold) | H at 7500/s | grant `K x H` | `M_sst` (placeholder) |
+|---|---|---|---|---|
+| none, 51200 | 5.20 h | 100 GB | 150 GB | 157 GB |
+| none, 262144 | 2.64 h | 51 GB | 76 GB | 31 GB |
+| CRC pass out of the limiter, 51200 | T_serve 1.59 h + 2 scans 2.0 h = 3.6 h | 69 GB | 103 GB | 157 GB |
+| key scans #1/#2 removed, 51200 | 3.18 h | 61 GB | 92 GB | 157 GB |
+| both, 51200 | 1.59 h | 31 GB | 46 GB | 157 GB |
+| both, 262144 | 0.31 h | 6 GB | 9 GB | 31 GB |
 
-So **yes, it converges at 300 GB / 7500 per s provided the sender can spend 100-150 GB (51200, no other change)**, and the receiver has `S + 1.5 H` = 450 GB (the precheck at 1.25 S + 2.25 GiB = 377 GB does not cover it). Without
-the other Issues the hold turns a silent failure into a 5 h rebuild that needs 150 GB; with scan removal and the CRC change it needs about 46 GB. The hold is necessary (nothing else bounds the retention) but not sufficient for a short rebuild: it does not reduce the two transfers or the three scans.
-Catch-up speed (63k/s against 7500/s) and slice memory are not limits, as in the report.
+**What this supports.** The rebuild converges at 300 GB / 7500 per s **if the sender has the capacity**: the WAL grant above, plus the obsolete SSTs kept while the checkpoint is served, plus the floor, and the receiver has `S + K x H` (450 GB at 51200 with no other change; the old precheck 377 GB does not cover it). The WAL figures (150/76 GB) are measured by the model; the SST term is **not measured** and the `M_sst` column is a placeholder, so the total sender capacity (307 GB at 51200, 107 GB at 262144, including the placeholder) is a margin, not a result. Admission (§2.1) refuses the rebuild at start when that capacity is not there, rather than discovering it mid-way. With the hold the failure at 10x changes from a silent range loss after hours into either a refusal at start or a long rebuild that has what it needs.
+
+The hold is necessary (nothing else bounds the retention) but not sufficient for a **short** rebuild: it does not reduce the two transfers or the three scans (other Issues). Catch-up speed (63k/s against 7500/s) and slice memory are not limits, as in the report. A claim that it converges "at 10x" without qualification needs the harness's measured `W` and the capacity above.
 
 ## 7. Decisions for the user
 
@@ -184,12 +289,19 @@ Catch-up speed (63k/s against 7500/s) and slice memory are not limits, as in the
 
 **D2. What happens when the bound is hit.** Options: (a) drop and park the rebuild (operator resumes after changing budget/bwlimit); (b) drop and rebuild again automatically; (c) never drop, fail the receiver instead. Recommendation (a) plus refuse-at-start: (b) repeats a multi-hour loss under the same load; (c) can fill the sender's disk, which is the master's. Impact of (a): a missing copy stays missing until the operator acts (alert `FlareRebuildParkedHold`); no data loss. Reversible.
 
-**D3. Budget default.** Options: (a) free-space-based (`free - floor`) with an optional numeric ceiling `rocksdb-wal-hold-max-mb`; (b) a fixed default (e.g. 100 GiB). Recommendation (a): disks differ, and 100 GiB would not cover the 150 GB case nor fit a small disk. Reversible.
+**D3. Budget default and the SST margin.** Options: (a) free-space-based `available` (§2.1) with an optional numeric ceiling `rocksdb-wal-hold-max-mb`, and `M_sst` with the placeholder `W = 5` until measured; (b) a fixed default (e.g. 100 GiB), which would not cover the 150 GB case nor fit a small disk. Recommendation (a): disks differ. Impact of a too-small `W`: a hold can be admitted and dropped at run time by the disk rule (parked, no data loss); of a too-large `W`: a rebuild is refused that would have worked (operator lowers the load or raises bwlimit). Reversible; `W` is replaced by the measured value after the harness run.
 
-**D4 (for the operator side, outside this repository).** Change the precheck from `1.25 S + 2.25 GiB` to `S + 1.5 H_pred + 2.25 GiB` using the number the sender publishes. Without it the receiver fails midway at 10x load, after hours.
+**D4 (operator side, outside this repository).** Change the precheck from `1.25 S + 2.25 GiB` to `S + K x H_pred + 2.25 GiB` using the number the sender publishes (the same `K`). Without it the receiver fails midway at 10x load, after hours.
+
+**D5. May a restarted receiver's new attempt fence (replace) the old hold at once?**
+- Fact needed: whether `_staged_rebuild` / startup ever resumes an old staging directory (not verified here).
+- Options: (a) no fast fencing; the old hold lives until release or the liveness TTL (10 min), and the new acquire needs budget for both; (b) fence by `boot_nonce` once it is verified that a restart never resumes an old staging; (c) fence by `boot_nonce` regardless.
+- Impact: (a) costs up to 10 minutes of a second hold's disk after a receiver restart; (b) frees it at once; (c) risks releasing WAL an old attempt still needs if staging **is** resumed (a lost range). 
+- Recommendation: (a) now, move to (b) after the check. Reversible (a code constant). If not decided: (a) applies.
 
 ## 8. Non-goals / open
 
 - Reducing the transfers and scans (other Issues); the throttle of writes.
-- Measured sender obsolete-SST volume at scale: the harness column in §5 will give it; §2.2's sender headroom excludes it until then.
-- The wire names (`hold`, `repl_hold`) are proposals; the staging-resume behaviour on receiver restart must be confirmed in `_staged_rebuild`.
+- Measured sender obsolete-SST volume at scale: the harness column in §5 will give it; until then `M_sst` is a placeholder (`W = 5`, capped at `S`) and every statement about total sender capacity is a margin.
+- That `set_repl_last_lsn`'s cursor is durable in the sense of I1 (test `T-A1`), and whether a restarted receiver resumes its staging (D5), are to be confirmed in code at implementation.
+- The wire names (`hold`, `repl_hold`) are proposals.

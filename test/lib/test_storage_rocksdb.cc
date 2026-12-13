@@ -54,11 +54,16 @@
 #include <copy_switch_fs.h>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
+#include <rocksdb/utilities/checkpoint.h>
+#include <rocksdb/version.h>
 #include <wal_archive.h>
 #include <live_count.h>
 #include <fstream>
 #include <iterator>
 #include <algorithm>
+#include <map>
+#include <vector>
+#include <string>
 
 using namespace std;
 
@@ -10042,6 +10047,156 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cut_assert_equal_int(n, (int)total);
 		cut_assert_equal_int((int)target, (int)final_cursor);
 		cut_assert_equal_int(n, (int)items);
+	}
+	// }}}
+
+	// {{{ U1 (design-rebuild-snapshot-pin): a checkpoint's hard links keep its SSTs alive
+	// After CreateCheckpoint, with file deletions ENABLED, compaction makes the
+	// original SSTs obsolete and RocksDB unlinks them from the live directory.
+	// The checkpoint's links must still be readable and complete.
+	namespace {
+		struct u1_file { string name; ino_t ino; off_t size; nlink_t nlink; };
+
+		vector<u1_file> u1_ssts(const string& dir) {
+			vector<u1_file> out;
+			DIR* d = opendir(dir.c_str());
+			if (d == NULL) return out;
+			struct dirent* e;
+			while ((e = readdir(d)) != NULL) {
+				string n = e->d_name;
+				if (n.size() < 4 || n.compare(n.size() - 4, 4, ".sst") != 0) continue;
+				struct stat st;
+				if (stat((dir + "/" + n).c_str(), &st) != 0) continue;
+				u1_file f = { n, st.st_ino, st.st_size, st.st_nlink };
+				out.push_back(f);
+			}
+			closedir(d);
+			return out;
+		}
+	}
+
+	void test_u1_checkpoint_survives_obsolete_original_ssts() {
+		const string live = "tmp_u1_live", cp = "tmp_u1_cp";
+		cut_remove_path(live.c_str(), NULL);
+		cut_remove_path(cp.c_str(), NULL);
+		printf("U1 rocksdb version %d.%d.%d\n", ROCKSDB_MAJOR, ROCKSDB_MINOR, ROCKSDB_PATCH);
+		cut_assert_equal_int(8, ROCKSDB_MAJOR);
+		cut_assert_equal_int(3, ROCKSDB_MINOR);
+		cut_assert_equal_int(2, ROCKSDB_PATCH);
+
+		rocksdb::Options o;
+		o.create_if_missing = true;
+		o.paranoid_checks = true;
+		o.write_buffer_size = 64 * 1024;
+		o.target_file_size_base = 64 * 1024;
+		o.level0_file_num_compaction_trigger = 1000; // only manual compaction
+		o.disable_auto_compactions = true;
+		rocksdb::DB* db = NULL;
+		cut_assert_true(rocksdb::DB::Open(o, live, &db).ok());
+
+		map<string, string> expect;
+		rocksdb::WriteOptions wo;
+		for (int round = 0; round < 6; round++) {
+			for (int i = 0; i < 400; i++) {
+				char k[32];
+				snprintf(k, sizeof(k), "u1-%06d", round * 400 + i);
+				string v = string(200, 'a' + round) + k;
+				cut_assert_true(db->Put(wo, k, v).ok());
+				expect[k] = v;
+			}
+			cut_assert_true(db->Flush(rocksdb::FlushOptions()).ok());
+		}
+
+		// file deletions are ENABLED (the default); nothing pins the live files
+		rocksdb::Checkpoint* ck = NULL;
+		cut_assert_true(rocksdb::Checkpoint::Create(db, &ck).ok());
+		rocksdb::Status cs = ck->CreateCheckpoint(cp);
+		delete ck;
+		cut_assert_true(cs.ok());
+
+		vector<u1_file> before = u1_ssts(cp);
+		cut_assert_operator(before.size(), >=, (size_t)4);
+		size_t cp_bytes = 0;
+		for (size_t i = 0; i < before.size(); i++) {
+			// hard links, not copies: live name + checkpoint name
+			cut_assert_equal_int(2, (int)before[i].nlink);
+			cp_bytes += before[i].size;
+			struct stat st;
+			cut_assert_equal_int(0, stat((live + "/" + before[i].name).c_str(), &st));
+			cut_assert_equal_int((int)before[i].ino, (int)st.st_ino);
+		}
+		printf("U1 checkpoint ssts=%zu bytes=%zu nlink=2 on all (hard links)\n", before.size(), cp_bytes);
+
+		// overwrite everything and compact: every original SST becomes obsolete
+		for (int pass = 0; pass < 2; pass++) {
+			for (int i = 0; i < 2400; i++) {
+				char k[32];
+				snprintf(k, sizeof(k), "u1-%06d", i);
+				cut_assert_true(db->Put(wo, k, string(200, 'z') + "new").ok());
+			}
+			cut_assert_true(db->Flush(rocksdb::FlushOptions()).ok());
+			cut_assert_true(db->CompactRange(rocksdb::CompactRangeOptions(), NULL, NULL).ok());
+		}
+
+		// wait until the live directory no longer has any original SST
+		bool all_gone = false;
+		for (int t = 0; t < 300 && !all_gone; t++) {
+			all_gone = true;
+			for (size_t i = 0; i < before.size(); i++) {
+				struct stat st;
+				if (stat((live + "/" + before[i].name).c_str(), &st) == 0) { all_gone = false; break; }
+			}
+			if (!all_gone) usleep(100 * 1000);
+		}
+		cut_assert_true(all_gone);
+		printf("U1 all %zu original ssts are gone from the live directory\n", before.size());
+
+		// every checkpoint SST: same inode and size, link count dropped to 1
+		for (size_t i = 0; i < before.size(); i++) {
+			struct stat st;
+			cut_assert_equal_int(0, stat((cp + "/" + before[i].name).c_str(), &st));
+			cut_assert_equal_int((int)before[i].ino, (int)st.st_ino);
+			cut_assert_equal_int((int)before[i].size, (int)st.st_size);
+			cut_assert_equal_int(1, (int)st.st_nlink);
+		}
+		printf("U1 checkpoint ssts keep inode and size, nlink 2 -> 1\n");
+
+		// the checkpoint opens read-only and returns exactly what was written before it
+		rocksdb::Options ro;
+		ro.paranoid_checks = true;
+		rocksdb::DB* cdb = NULL;
+		cut_assert_true(rocksdb::DB::OpenForReadOnly(ro, cp, &cdb).ok());
+		cut_assert_true(cdb->VerifyChecksum().ok());
+		rocksdb::ReadOptions rd;
+		rd.verify_checksums = true;
+		size_t n = 0;
+		rocksdb::Iterator* it = cdb->NewIterator(rd);
+		for (it->SeekToFirst(); it->Valid(); it->Next()) {
+			map<string, string>::const_iterator f = expect.find(it->key().ToString());
+			cut_assert_true(f != expect.end());
+			cut_assert_equal_string(f->second.c_str(), it->value().ToString().c_str());
+			n++;
+		}
+		cut_assert_true(it->status().ok());
+		delete it;
+		cut_assert_equal_int((int)expect.size(), (int)n);
+		for (map<string, string>::const_iterator i = expect.begin(); i != expect.end(); ++i) {
+			string v;
+			cut_assert_true(cdb->Get(rd, i->first, &v).ok());
+			cut_assert_equal_string(i->second.c_str(), v.c_str());
+		}
+		printf("U1 checkpoint read-only: %zu keys, all values equal, VerifyChecksum ok\n", n);
+		delete cdb;
+		cut_notify("U1 checkpoint survives obsolete originals: rocksdb %d.%d.%d, %zu ssts (%zu bytes) hard-linked nlink 2 -> 1 after the originals were deleted, %zu keys read back with VerifyChecksum",
+		           ROCKSDB_MAJOR, ROCKSDB_MINOR, ROCKSDB_PATCH, before.size(), cp_bytes, n);
+
+		// the live DB holds the new values (the compaction really replaced the data)
+		string lv;
+		cut_assert_true(db->Get(rd, "u1-000000", &lv).ok());
+		cut_assert_equal_string((string(200, 'z') + "new").c_str(), lv.c_str());
+		delete db;
+		cut_remove_path(live.c_str(), NULL);
+		cut_remove_path(cp.c_str(), NULL);
 	}
 	// }}}
 

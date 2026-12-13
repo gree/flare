@@ -10435,8 +10435,9 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	}
 
 	// Fault injection on the key scans of one staged rebuild attempt: the scan fails at the chosen steps (the staging
-	// open, the history adoption, the copy switch). A rebuild whose scan succeeds scans at most once; after a failed
-	// scan each later step may scan again, at most 3 in one attempt. The switch still happens; the count after it is
+	// open, the history adoption, the copy switch). A rebuild scans once when its scan succeeds and the seal record is
+	// valid, twice when the record is missing (test_staged_rebuild_without_a_seal_record_scans_at_the_switch);
+	// after a failed scan each later step may scan again, at most 3 in one attempt. The switch still happens; the count after it is
 	// exact, or marked not exact (and fixed by the next scan, here a reopen).
 	void staged_scan_failure_flow(bool fail_open, bool fail_adopt, bool fail_switch, uint64_t expect_scans, bool expect_exact) {
 		storage_rocksdb* src = make_rocksdb(dc_src_dir);

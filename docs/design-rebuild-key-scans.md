@@ -1,7 +1,9 @@
-# Design: at most one full key scan in a staged rebuild whose scan succeeds
+# Design: one full key scan in a staged rebuild whose scan succeeds and whose seal record is valid
 
-The bound, stated exactly: **a rebuild whose scan succeeds scans at most once. After a failed scan,
-each later step may scan again, at most 3 scans in one attempt.** A failed scan never aborts the
+The bound, stated exactly: **a rebuild scans once when its scan succeeds and the sealed staging copy's
+count record is written and valid at the switch. If that record is missing or does not match (its write
+failed, or its sequence / copy id differ), the switch scans: 2 scans. After a failed scan, each later
+step may scan again. In every case, at most 3 scans in one attempt.** A failed scan never aborts the
 attempt and never produces a guessed count (§2a).
 
 Base: `feat/durable-key-count-s2` (the durable key counter, S2). Evidence: the rebuild-at-scale
@@ -53,8 +55,9 @@ new mechanism.
 **#1 the staging open: kept in this change.** Removing it means trusting a count the receiver did not
 produce (the checkpoint's counter is the source's; the design rejects trusting it without an end-to-end
 proof, `design-durable-key-count.md` §5.2 REV2 and Q9) or counting while the catch-up applies
-(Stage 2 backfill, §6.2 of the same design). Both need the S3 audit to be safe. Result: **at most one
-scan** (down from three) on every node, armed or not, when that scan succeeds; the failure case is §2a.
+(Stage 2 backfill, §6.2 of the same design). Both need the S3 audit to be safe. Result: **one scan**
+(down from three) on every node, armed or not, when that scan succeeds and the seal record is valid at
+the switch; a missing or stale record and the failure cases are §2a.
 
 ## 2a. When a scan fails
 
@@ -64,6 +67,7 @@ proceeds, the dump and catch-up run, and no count is trusted. Each later step th
 | failed scans | what runs next | scans in the attempt | count after the switch |
 |---|---|---|---|
 | none | adoption and the switch read the in-memory count / the seal record | 1 | exact |
+| none, but the seal record is missing or stale (its write failed, sequence / copy id differ) | adoption reads the in-memory count; the switch finds no valid record and scans | 2 | exact |
 | #1 (staging open) only | adoption sees `_count_exact == false` and scans; it succeeds, so the seal writes the record and the switch reads it | 2 | exact |
 | #1 and the adoption scan | the seal writes no record (count not exact); the switch scans | 3 | exact (the switch scan succeeded) |
 | all three | the switch happens with count 0, marked not exact, no record at close | 3 | not exact; the next open scans (before serving) and fixes it |
@@ -74,8 +78,9 @@ restarts the attempt, during which the sender's WAL keeps accumulating, whereas 
 2 extra scans (up to ~2 x T_scan) and only on a failure. Correctness is the same either way: a count is
 exact only when a scan or a valid record established it. The alternative (abandon at the first failed
 scan) gives the strict bound of 1 scan per attempt at the price of one full rebuild per failure; it can be
-added later without changing the normal path. A rebuild is therefore bounded by 3 scans per attempt, and
-by 1 whenever its scan succeeds.
+added later without changing the normal path. A rebuild is therefore bounded by 3 scans per attempt; it
+is 1 when its scan succeeds and the seal record is valid, and 2 when the scan succeeds but the record is
+missing or stale (`test_staged_rebuild_without_a_seal_record_scans_at_the_switch`).
 
 ### Next step (not implemented): take scan #1 off the window
 

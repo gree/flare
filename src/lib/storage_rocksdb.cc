@@ -1991,9 +1991,10 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 	if (r == 0) {
 		// adopting a history writes reserved keys and recreates the metadata family only: the live
 		// keys are those of the open (or of the dump), so the count stays. Only a staging copy whose
-		// count was never established (the open's scan failed) is scanned here: a rebuild whose scan
-		// succeeds scans at most once; after a failed scan each later step (this one, the copy switch)
-		// may scan again, at most 3 scans in one attempt, and the copy is never counted by guess.
+		// count was never established (the open's scan failed) is scanned here. A rebuild scans once when
+		// its scan succeeds and the seal record is valid at the switch, twice when the record is missing
+		// or stale (the switch scans); after a failed scan each later step (this one, the copy switch)
+		// may scan again. At most 3 scans in one attempt, and the copy is never counted by guess.
 		if (!this->_count_exact) {
 			this->_dc_seed("staging adopted a history", false);
 		}

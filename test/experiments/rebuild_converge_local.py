@@ -20,6 +20,7 @@ slave became Active without a purged-history failure.
 """
 import argparse
 import csv
+import fcntl
 import glob
 import json
 import multiprocessing
@@ -71,16 +72,17 @@ def marker_mismatch(real):
     return None
 
 
-def reset_owned_dir(path, what):
-    """Empty PATH for this harness and mark it as ours; return its real path.
+def check_owned_dir(path, what):
+    """Return the real path of PATH if this harness may empty it; raise UnsafeDirectory otherwise.
 
-    PATH is only deleted when it is an empty directory or one this harness
-    made: it holds SENTINEL as a regular file (not a symlink) whose content is
-    exactly marker_text(real path of PATH). A marker of any other form, a copy
-    moved from another path, or one that cannot be read is refused. A symlink, a file, a non-empty foreign
-    directory, the root, the home directory, or a directory that contains the
-    current directory or this script is refused, so a mistyped --work or
-    --keep-base cannot remove /build or someone's data.
+    No side effect. PATH may be emptied only when it does not exist, is an empty
+    directory, or is one this harness made: it holds SENTINEL as a regular file
+    (not a symlink) whose content is exactly marker_text(real path of PATH). A
+    marker of any other form, a copy moved from another path, or one that cannot
+    be read is refused. A symlink, a file, a non-empty foreign directory, the
+    root, the home directory, or a directory that contains the current
+    directory or this script is refused, so a mistyped --work or --keep-base
+    cannot remove /build or someone's data.
     """
     if os.path.islink(path):
         raise UnsafeDirectory("%s %s is a symlink; give the real directory" % (what, path))
@@ -99,11 +101,65 @@ def reset_owned_dir(path, what):
             if why:
                 raise UnsafeDirectory("%s %s is not empty and was not made by this harness (%s); "
                                       "remove it yourself or choose a new directory" % (what, path, why))
+    return real
+
+
+def lock_path(real):
+    parent, base = os.path.split(real.rstrip("/"))
+    return os.path.join(parent, ".%s%s.lock" % (base, SENTINEL))
+
+
+def lock_owned_dir(real, what):
+    """Take an exclusive lock for REAL for the life of this process (a sibling lock
+    file, since REAL itself is deleted and remade); refuse if another run holds it."""
+    fd = os.open(lock_path(real), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise UnsafeDirectory("%s %s is in use by another run (lock %s)" % (what, real, lock_path(real)))
+    return fd
+
+
+def empty_owned_dir(real, what):
+    """Empty REAL (already checked and locked) and mark it as ours. Re-checks under the lock."""
+    check_owned_dir(real, what)
+    if os.path.lexists(real):
         shutil.rmtree(real)
     os.makedirs(real)
     with open(os.path.join(real, SENTINEL), "w") as f:
         f.write(marker_text(real))
     return real
+
+
+def claim_dirs(dirs):
+    """DIRS = [(path, what), ...]. Check every path and their overlap before any side
+    effect, lock them all, then empty them. Returns (real paths, lock fds)."""
+    reals = [check_owned_dir(p, w) for p, w in dirs]
+    for x in range(len(reals)):
+        for y in range(x + 1, len(reals)):
+            a, b = reals[x], reals[y]
+            if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+                raise UnsafeDirectory("%s %s and %s %s overlap" % (dirs[x][1], dirs[x][0], dirs[y][1], dirs[y][0]))
+    fds = []
+    try:
+        for r, (_, w) in zip(reals, dirs):
+            fds.append(lock_owned_dir(r, w))
+        for r, (_, w) in zip(reals, dirs):
+            empty_owned_dir(r, w)
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    return reals, fds
+
+
+def reset_owned_dir(path, what):
+    """Check, lock and empty one directory (kept for callers of a single path); the lock is released on return."""
+    reals, fds = claim_dirs([(path, what)])
+    for fd in fds:
+        os.close(fd)
+    return reals[0]
 
 
 def rpc(port, cmd, until=("END\r\n", "OK\r\n", "ERROR", "STORED\r\n"), timeout=5.0):
@@ -255,12 +311,11 @@ def main():
     a = ap.parse_args()
 
     try:
-        work = reset_owned_dir(a.work, "--work")
+        dirs = [(a.work, "--work")] + ([(a.keep_base, "--keep-base")] if a.keep_base else [])
+        reals, _locks = claim_dirs(dirs)  # held until exit
+        work = reals[0]
         if a.keep_base:
-            kb = os.path.realpath(a.keep_base)
-            if kb == work or kb.startswith(work + "/") or work.startswith(kb + "/"):
-                raise UnsafeDirectory("--keep-base %s and --work %s overlap" % (a.keep_base, a.work))
-            keep_base = reset_owned_dir(a.keep_base, "--keep-base")
+            keep_base = reals[1]
     except UnsafeDirectory as e:
         sys.exit("refusing to delete: %s" % e)
     ip, mp, sp = a.base_port, a.base_port + 1, a.base_port + 2

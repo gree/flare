@@ -227,5 +227,85 @@ class ForgedMarker(unittest.TestCase):
         self.assertEqual(os.listdir(d), [h.SENTINEL])
 
 
+class NoSideEffectBeforeChecks(unittest.TestCase):
+    """A refused run deletes nothing: both paths and their overlap are checked before either is emptied,
+    and a directory in use by another run (locked) is refused."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def owned_with_data(self, name):
+        d = os.path.join(self.root, name)
+        h.reset_owned_dir(d, "--work")
+        with open(os.path.join(d, "result.csv"), "w") as f:
+            f.write("an earlier run's data")
+        return d
+
+    def assert_kept(self, d):
+        self.assertTrue(os.path.isfile(os.path.join(d, "result.csv")))
+
+    def test_foreign_keep_base_leaves_owned_work_intact(self):
+        w = self.owned_with_data("w")
+        kb = os.path.join(self.root, "kb")
+        os.makedirs(kb)
+        with open(os.path.join(kb, "data"), "w") as f:
+            f.write("keep me")
+        r = run("--work", w, "--keep-base", kb, cwd=self.root)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing to delete", r.stderr)
+        self.assert_kept(w)
+        self.assertTrue(os.path.isfile(os.path.join(kb, "data")))
+
+    def test_overlap_leaves_owned_work_intact(self):
+        w = self.owned_with_data("w")
+        r = run("--work", w, "--keep-base", os.path.join(w, "kb"), cwd=self.root)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("overlap", r.stderr)
+        self.assert_kept(w)
+
+    def test_keep_base_as_parent_of_work_is_refused_and_kept(self):
+        w = self.owned_with_data("w")
+        open(os.path.join(self.root, h.SENTINEL), "w").close()
+        r = run("--work", w, "--keep-base", self.root, cwd=self.root)
+        self.assertNotEqual(r.returncode, 0)
+        self.assert_kept(w)
+
+    def test_symlinked_keep_base_leaves_owned_work_intact(self):
+        w = self.owned_with_data("w")
+        target = self.owned_with_data("target")
+        link = os.path.join(self.root, "link")
+        os.symlink(target, link)
+        r = run("--work", w, "--keep-base", link, cwd=self.root)
+        self.assertNotEqual(r.returncode, 0)
+        self.assert_kept(w)
+        self.assert_kept(target)
+
+    def test_directory_in_use_is_refused_and_kept(self):
+        w = self.owned_with_data("w")
+        fd = h.lock_owned_dir(os.path.realpath(w), "--work")  # stands for a running harness
+        try:
+            r = run("--work", w, cwd=self.root)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("in use", r.stderr)
+            self.assert_kept(w)
+            r = run("--work", os.path.join(self.root, "other"), "--keep-base", w, cwd=self.root)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("in use", r.stderr)
+            self.assert_kept(w)
+        finally:
+            os.close(fd)
+
+    def test_lock_is_released_when_the_holder_ends(self):
+        w = self.owned_with_data("w")
+        h.reset_owned_dir(w, "--work")  # takes and releases the lock
+        fd = h.lock_owned_dir(os.path.realpath(w), "--work")
+        os.close(fd)
+        self.assertEqual(h.reset_owned_dir(w, "--work"), os.path.realpath(w))
+
+
 if __name__ == "__main__":
     unittest.main()

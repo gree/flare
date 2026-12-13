@@ -10381,6 +10381,58 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		drop_rocksdb(src, dc_src_dir);
 	}
 
+	// A node that keeps no durable counter: the staging copy is scanned once (its open), the history adoption
+	// and the copy switch run no scan. The count carried is the staging copy's in-memory count at the seal
+	// (clean-shutdown record); without that record the switch scans, so a count is never guessed.
+	void staged_unarmed_flow(bool record_at_seal, uint64_t expect_switch_scans) {
+		storage_rocksdb* src = make_rocksdb(dc_src_dir);
+		storage_rocksdb* live = make_rocksdb(wal_slave_dir);
+		cut_assert_false(live->durable_count_armed());
+		for (int i = 0; i < 60; i++) { cut_assert_equal_int(0, dc_set(src, dc_k(i), "v0")); }
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		storage_rocksdb* stg = live->open_staging("k1", false);
+		cut_assert_not_null(stg);
+		cppcut_assert_equal(static_cast<uint64_t>(1), stg->live_count_scans_for_test());
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+		cppcut_assert_equal(static_cast<uint64_t>(1), stg->live_count_scans_for_test(), cut_message("the adoption scanned"));
+		for (int i = 0; i < 60; i++) { dump_one(src, stg, dc_k(i)); }
+		cut_assert_equal_int(0, storage_remove_key(src, dc_k(5)));
+		cut_assert_equal_int(0, dc_set(src, dc_k(100), "new"));
+		vector<pair<uint64_t, rocksdb::WriteBatch> > ups = dc_updates(src, l0);
+		for (size_t i = 0; i < ups.size(); i++) {
+			uint64_t a = 0, k = 0;
+			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+			cut_assert_equal_int(0, stg->apply_wal_batch(epoch, "", ups[i].first, ups[i].second, a, k, why));
+		}
+		cppcut_assert_equal(static_cast<uint32_t>(60), stg->count());
+		const string new_id = stg->get_copy_id();
+		stg->set_count_record_on_close_for_test(record_at_seal);
+		cut_assert_equal_int(0, stg->seal());
+		delete stg;
+		const uint64_t scans0 = live->live_count_scans_for_test();
+		cut_assert_equal_int(0, live->switch_to_staging("k1", new_id));
+		cppcut_assert_equal(scans0 + expect_switch_scans, live->live_count_scans_for_test());
+		cppcut_assert_equal(static_cast<uint32_t>(60), live->count());
+		cut_assert_true(live->count_is_exact_for_test());
+		// the carried count equals a full scan (a reopen that cannot use a record)
+		live->set_count_record_on_close_for_test(false);
+		drop_rocksdb_noremove(live);
+		live = make_rocksdb(wal_slave_dir);
+		cppcut_assert_equal(static_cast<uint32_t>(60), live->count());
+		drop_rocksdb(live, wal_slave_dir);
+		drop_rocksdb(src, dc_src_dir);
+	}
+
+	void test_staged_rebuild_without_durable_counter_scans_once() {
+		staged_unarmed_flow(true, 0);
+	}
+
+	void test_staged_rebuild_without_a_seal_record_scans_at_the_switch() {
+		staged_unarmed_flow(false, 1);
+	}
+
 	// Resets to an empty copy (the counter is exact 0 and ready on an armed node); a restored copy (a new
 	// identity over a counter that names the old one) scans once and then reads its own.
 	void test_durable_count_resets_and_a_restored_copy() {

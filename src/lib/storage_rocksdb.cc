@@ -1155,6 +1155,9 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 			string f;
 			this->_copy_identity_consistent = copy_fs::read_small_file(this->_data_path + "/" + copy_fs::kCopyIdFile, f) == 0 && f == v;
 		}
+		// the sealed staging copy left a clean-shutdown record (its exact count); valid only while
+		// no sequence number was spent since, so it is read before anything below writes
+		this->_dc_record_ok = this->_read_count_record(this->_dc_record);
 		this->_clear_header_cache();
 		if (this->_load_or_init_generations() < 0) {
 			log_err("copy switch: generations of the new live copy could not be loaded", 0);
@@ -1168,8 +1171,9 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 			}
 		}
 		this->_tombstone_sweep_cursor.clear();
-		// the staged copy carries the counter its own staging seed wrote: validated, then no scan
-		this->_dc_seed("copy switch", false);
+		// the staged copy carries the counter its own staging seed wrote (validated), or, on a node
+		// that keeps none, the record its seal wrote: no scan. Only a copy with neither is scanned.
+		this->_dc_seed("copy switch", true);
 		this->_quarantined = this->_quarantined_now();
 		{
 			// the verified staged copy replaced the live one: a partial marker
@@ -1216,7 +1220,9 @@ int storage_rocksdb::switch_to_staging(const string& attempt, const string& expe
 }
 
 void storage_rocksdb::_write_count_record() {
-	if (!this->_count_record_on_close || this->_db == NULL || this->_staging) {
+	// a sealed staging copy writes it too: the copy switch reads it (switch_to_staging), so the
+	// whole-copy scan there is not needed; the record is bound to the sequence and the copy id
+	if (!this->_count_record_on_close || this->_db == NULL) {
 		return;
 	}
 	if (!this->_count_exact) {
@@ -1978,8 +1984,12 @@ int storage_rocksdb::adopt_history(const string& master_id, const string& epoch,
 	} while (false);
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	if (r == 0) {
-		// the staging copy's counter was seeded at its open and describes these keys: no rescan
-		this->_dc_seed("staging adopted a history", false);
+		// adopting a history writes reserved keys and recreates the metadata family only: the live
+		// keys are those of the open (or of the dump), so the count stays. Only a staging copy whose
+		// count was never established is scanned here.
+		if (!this->_count_exact) {
+			this->_dc_seed("staging adopted a history", false);
+		}
 		log_notice("staging copy %s follows master_id %s, source epoch %s from %llu", this->get_copy_id().c_str(),
 			master_id.c_str(), epoch.empty() ? "(none: legacy source; own epoch kept)" : epoch.c_str(), (unsigned long long)cursor);
 	}

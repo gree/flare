@@ -69,6 +69,7 @@ COMMON_STORAGE_TEST(tcb_tester, set_key_too_long_for_memcached);
 COMMON_STORAGE_TEST(tcb_tester, set_enormous_value);
 COMMON_STORAGE_TEST(tcb_tester, append_keep_flag);
 COMMON_STORAGE_TEST(tcb_tester, prepend_keep_flag);
+COMMON_STORAGE_TEST(tcb_tester, value_cap_refusals);
 COMMON_STORAGE_TEST(tcb_tester, remove_not_found);
 COMMON_STORAGE_TEST(tcb_tester, remove_basic);
 COMMON_STORAGE_TEST(tcb_tester, multiple_iter_begin);

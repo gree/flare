@@ -35,6 +35,7 @@
 #include "mock_cluster.h"
 #include <binary_request_header.h>
 
+#include <boost/lexical_cast.hpp>
 #include <boost/predef/other/endian.h>
 
 using namespace gree::flare;
@@ -44,7 +45,70 @@ namespace test_op_set
 	TEST_OP_CLASS_BEGIN(op_set, NULL, NULL)
 		EXPOSE(op, _parse_binary_server_parameters);
 		EXPOSE(op_set, _entry);
+		EXPOSE(op_set, _too_large);
+		EXPOSE(op, set_proxy);
 	TEST_OP_CLASS_END;
+
+	// A request line, then a data block of `size` zero bytes and "\r\n" that is
+	// handed out without being held in memory, then a next command line. It
+	// records how much of the block was read, so a test sees whether the
+	// connection stays in step with the next command.
+	class block_connection : public connection {
+	public:
+		block_connection(const string& request, uint64_t size, const string& next):
+				_request(request), _next(next), _block_left(size + 2), _block_read(0), _lines(0), _desync(false), _out() { }
+		virtual int open() { return 0; }
+		virtual int close() { return 0; }
+		virtual bool is_available() const { return true; }
+		virtual int read(char**, int, bool, bool&) { return -1; }
+		virtual int readline(char** p) {
+			const string* line = NULL;
+			if (_lines == 0) {
+				line = &_request;
+			} else if (_block_left == 0 && _lines == 1) {
+				line = &_next;
+			} else {
+				// a line asked for while the data block is not read off yet
+				_desync = true;
+				return -1;
+			}
+			_lines++;
+			*p = new char[line->size() + 1];
+			memcpy(*p, line->c_str(), line->size() + 1);
+			return line->size();
+		}
+		virtual int readsize(int n, char** p) {
+			if (static_cast<uint64_t>(n) > _block_left) {
+				_desync = true;
+				return -1;
+			}
+			*p = new char[n];
+			memset(*p, 'z', n);
+			_block_left -= n;
+			_block_read += n;
+			return n;
+		}
+		virtual int push_back(const char*, int) { return 0; }
+		virtual int write(const char* p, int n, bool) { _out.append(p, n); return n; }
+		virtual int writeline(const char* p) { _out.append(p); _out.append("\r\n"); return 0; }
+		uint64_t block_left() const { return _block_left; }
+		uint64_t block_read() const { return _block_read; }
+		bool desync() const { return _desync; }
+		const string& output() const { return _out; }
+	private:
+		string _request;
+		string _next;
+		uint64_t _block_left;
+		uint64_t _block_read;
+		int _lines;
+		bool _desync;
+		string _out;
+	};
+
+	static string set_line(uint64_t size, const char* tail = "")
+	{
+		return " key 0 0 " + boost::lexical_cast<string>(size) + tail;
+	}
 
 	void setup()
 	{
@@ -106,6 +170,91 @@ namespace test_op_set
 		test_op_set op(c);
 		cut_assert_equal_int(0, op._parse_text_server_parameters());
 		cut_assert_equal_string("", op._entry.repl_tag.c_str());
+	}
+
+	// A client's value over 256 MiB is refused before anything is stored or
+	// forwarded; its bytes are read off the connection so the next command on
+	// the same connection is read from its own line.
+	void test_client_value_over_the_cap_is_refused_and_the_connection_stays_in_step()
+	{
+		const uint64_t size = storage::entry::max_client_data_size + 1;
+		block_connection* bc = new block_connection(set_line(size), size, "get next");
+		shared_connection c(bc);
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_boolean(false, op._entry.is_data_available());
+		cut_assert_equal_int(0, (int)bc->block_left());
+		cut_assert_equal_int(0, op._run_server());
+		cut_assert_equal_string("SERVER_ERROR object too large for cache\r\n", bc->output().c_str());
+		char* next = NULL;
+		cut_assert_equal_int(8, c->readline(&next));
+		cut_assert_equal_string("get next", next);
+		delete[] next;
+		cut_assert_equal_boolean(false, bc->desync());
+	}
+
+	// noreply: nothing is answered, the data is still read off.
+	void test_client_value_over_the_cap_with_noreply_is_silent()
+	{
+		const uint64_t size = storage::entry::max_client_data_size + 1;
+		block_connection* bc = new block_connection(set_line(size, " noreply"), size, "get next");
+		shared_connection c(bc);
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_int(0, (int)bc->block_left());
+		cut_assert_equal_int(0, op._run_server());
+		cut_assert_equal_string("", bc->output().c_str());
+		cut_assert_equal_boolean(false, bc->desync());
+	}
+
+	// A size over the 2 GiB protocol limit used to fail the parse and leave the
+	// data block in the stream (the next command read garbage); it is read off
+	// and answered the same way.
+	void test_value_over_the_protocol_limit_is_read_off_and_refused()
+	{
+		const uint64_t size = storage::entry::max_data_size + 1;
+		block_connection* bc = new block_connection(set_line(size), size, "get next");
+		shared_connection c(bc);
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_boolean(true, op._too_large);
+		cut_assert_equal_int(0, (int)bc->block_left());
+		cut_assert_equal_int(0, op._run_server());
+		cut_assert_equal_string("SERVER_ERROR object too large for cache\r\n", bc->output().c_str());
+		cut_assert_equal_boolean(false, bc->desync());
+	}
+
+	// Exactly 256 MiB is read whole and is not refused by the client limit.
+	void test_client_value_of_exactly_the_cap_is_read_whole()
+	{
+		const uint64_t size = storage::entry::max_client_data_size;
+		block_connection* bc = new block_connection(set_line(size), size, "get next");
+		shared_connection c(bc);
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_boolean(true, op._entry.is_data_available());
+		cut_assert_equal_int((int)size, (int)op._entry.size);
+		cut_assert_equal_boolean(false, op._too_large);
+		cut_assert_equal_int(0, (int)bc->block_left());
+		cut_assert_equal_boolean(false, bc->desync());
+	}
+
+	// A request marked as proxied (a replica's forward of what its master
+	// accepted, another cluster's replication) over the client limit is read
+	// and kept: the old 2 GiB protocol limit holds for it, so a replica never
+	// diverges from an older master that accepted the value.
+	void test_proxied_value_over_the_cap_is_still_read_and_kept()
+	{
+		const uint64_t size = storage::entry::max_client_data_size + 1;
+		block_connection* bc = new block_connection(set_line(size), size, "get next");
+		shared_connection c(bc);
+		test_op_set op(c);
+		op.set_proxy(string("other:12121"));
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_boolean(true, op._entry.is_data_available());
+		cut_assert_equal_int((int)size, (int)op._entry.size);
+		cut_assert_equal_boolean(false, op._too_large);
+		cut_assert_equal_boolean(false, bc->desync());
 	}
 
 	void test_parse_binary_server_parameters_empty()

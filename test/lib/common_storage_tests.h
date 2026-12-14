@@ -227,6 +227,7 @@ class storage_tester
 		void count();
 		void append_keep_flag();
 		void prepend_keep_flag();
+		void value_cap_refusals();
 
 		void set_check(entry_type type, version_type version, bool noreply, int behaviors);
 		void incr_check(bool is_incr, entry_type type, version_type version, bool noreply, int behaviors);

@@ -37,6 +37,7 @@ namespace flare {
 
 const int storage::_entry::header_size;
 const uint64_t storage::_entry::max_data_size;
+const uint64_t storage::_entry::max_client_data_size;
 
 // {{{ ctor/dtor
 /**
@@ -145,6 +146,9 @@ int storage::entry::parse(const char*p, parse_type t) {
 			}
 			this->size = boost::lexical_cast<uint64_t>(q);
 			if (this->size > storage::entry::max_data_size) {
+				// this->size stays set: a caller that sees the failure with a size
+				// over the limit can swallow the data block and keep the
+				// connection in step
 				log_debug("exceed maximum data size [%llu]", this->size);
 				return -1;
 			}

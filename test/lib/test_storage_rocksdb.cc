@@ -47,6 +47,9 @@
 #include <atomic>
 #include <thread>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <malloc.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <dirent.h>
@@ -93,6 +96,7 @@ COMMON_STORAGE_TEST(rocksdb_tester, set_space_key);
 COMMON_STORAGE_TEST(rocksdb_tester, set_multiline_key);
 COMMON_STORAGE_TEST(rocksdb_tester, set_key_too_long_for_memcached);
 COMMON_STORAGE_TEST(rocksdb_tester, set_enormous_value);
+COMMON_STORAGE_TEST(rocksdb_tester, value_cap_refusals);
 COMMON_STORAGE_TEST(rocksdb_tester, remove_not_found);
 COMMON_STORAGE_TEST(rocksdb_tester, remove_basic);
 COMMON_STORAGE_TEST(rocksdb_tester, multiple_iter_begin);
@@ -10228,6 +10232,197 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 			mismatch_result_for_test(s, "SERVER_ERROR batch_too_large 268435456\r\n"));
 		cut_assert_equal_int((int)before, (int)s->get_repl_last_lsn());
 		drop_rocksdb(s, wal_master_dir);
+	}
+	// }}}
+
+	// {{{ the value cap (storage::entry::max_client_data_size, 256 MiB)
+	namespace {
+		storage::result cap_write(storage* s, const string& key, const string& value, int behavior) {
+			storage::entry e;
+			e.key = key;
+			e.size = value.size();
+			shared_byte data(new uint8_t[value.size()]);
+			memcpy(data.get(), value.data(), value.size());
+			e.data = data;
+			storage::result r = storage::result_none;
+			cut_assert_equal_int(0, s->set(e, r, behavior));
+			return r;
+		}
+		// the stored size of a key (not found: -1), without copying the value out
+		int64_t cap_stored_size(storage* s, const string& key) {
+			storage::entry e;
+			e.key = key;
+			storage::result r;
+			if (s->get(e, r, 0) < 0 || r == storage::result_not_found) {
+				return -1;
+			}
+			return static_cast<int64_t>(e.size);
+		}
+	}
+
+	// A value of exactly the cap is stored; one byte more is refused and
+	// nothing is written for it.
+	void test_value_cap_exactly_the_cap_is_stored_one_more_is_refused()
+	{
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		const uint64_t cap = storage::entry::max_client_data_size;
+		cut_assert_equal_int(268435456, (int)cap);
+		{
+			const string exact(cap, 'e');
+			cut_assert_equal_int(storage::result_stored, cap_write(s, "exact", exact, storage::behavior_cap_value));
+		}
+		cut_assert_equal_int((int)cap, (int)cap_stored_size(s, "exact"));
+		{
+			const string over(cap + 1, 'o');
+			cut_assert_equal_int(storage::result_too_large, cap_write(s, "over", over, storage::behavior_cap_value));
+			cut_assert_equal_int(-1, (int)cap_stored_size(s, "over"));
+			// the same bytes applied WITHOUT the cap (a replica's apply of what its
+			// master accepted, an older master's 2 GiB protocol limit) are kept
+			cut_assert_equal_int(storage::result_stored, cap_write(s, "over", over, 0));
+		}
+		cut_assert_equal_int((int)(cap + 1), (int)cap_stored_size(s, "over"));
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// The merged result of an append/prepend counts: one that would pass the
+	// cap is refused and the old value is unchanged; one that lands exactly on
+	// the cap is stored. A replica's apply of the same append has no cap.
+	void test_value_cap_append_and_prepend_count_the_merged_value()
+	{
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		const uint64_t cap = storage::entry::max_client_data_size;
+		{
+			const string base(cap - 10, 'b');
+			cut_assert_equal_int(storage::result_stored, cap_write(s, "k", base, storage::behavior_cap_value));
+		}
+		const int cap_append = storage::behavior_cap_value | storage::behavior_append;
+		const int cap_prepend = storage::behavior_cap_value | storage::behavior_prepend;
+		cut_assert_equal_int(storage::result_too_large, cap_write(s, "k", string(11, 'x'), cap_append));
+		cut_assert_equal_int(storage::result_too_large, cap_write(s, "k", string(11, 'x'), cap_prepend));
+		cut_assert_equal_int((int)(cap - 10), (int)cap_stored_size(s, "k"));
+		cut_assert_equal_int(storage::result_stored, cap_write(s, "k", string(10, 'x'), cap_append));
+		cut_assert_equal_int((int)cap, (int)cap_stored_size(s, "k"));
+		{
+			storage::entry e;
+			e.key = "k";
+			storage::result r;
+			cut_assert_equal_int(0, s->get(e, r, 0));
+			cut_assert_equal_int('b', e.data.get()[0]);
+			cut_assert_equal_int('b', e.data.get()[cap - 11]);
+			cut_assert_equal_int('x', e.data.get()[cap - 10]);
+			cut_assert_equal_int('x', e.data.get()[cap - 1]);
+		}
+		cut_assert_equal_int(storage::result_too_large, cap_write(s, "k", "y", cap_prepend));
+		cut_assert_equal_int(storage::result_too_large, cap_write(s, "k", "y", cap_append));
+		cut_assert_equal_int((int)cap, (int)cap_stored_size(s, "k"));
+		// a replica applying an append its master accepted
+		cut_assert_equal_int(storage::result_stored, cap_write(s, "k", "y", storage::behavior_append));
+		cut_assert_equal_int((int)(cap + 1), (int)cap_stored_size(s, "k"));
+		drop_rocksdb(s, wal_master_dir);
+	}
+	// }}}
+
+	// {{{ the sender's resident memory with the largest allowed write (measurement)
+	namespace {
+		// "VmRSS:" or "VmHWM:" of this process, in bytes (0 when unreadable)
+		uint64_t proc_status_bytes(const char* field) {
+			FILE* f = fopen("/proc/self/status", "r");
+			if (f == NULL) {
+				return 0;
+			}
+			char line[256];
+			uint64_t kb = 0;
+			const size_t n = strlen(field);
+			while (fgets(line, sizeof(line), f) != NULL) {
+				if (strncmp(line, field, n) == 0) {
+					kb = strtoull(line + n, NULL, 10);
+					break;
+				}
+			}
+			fclose(f);
+			return kb * 1024;
+		}
+		bool reset_peak_rss() {
+			FILE* f = fopen("/proc/self/clear_refs", "w");
+			if (f == NULL) {
+				return false;
+			}
+			const bool ok = fputs("5", f) >= 0;
+			return (fclose(f) == 0) && ok;
+		}
+	}
+
+	// A MEASUREMENT, not a regression test: it runs only with
+	// FLARE_RSS_MEASURE=1 (it writes ~512 MiB). The WAL behind a catch-up holds
+	// 256 MiB of small writes, then the largest write a master accepts (a
+	// 256 MiB value), then more small writes. The database is closed and
+	// reopened (the writing side's memtable and buffers are gone), then the
+	// catch-up's slices are read with the server's slice bound; the peak
+	// resident set above the level before the first slice is printed and held
+	// to slice + one write + iterator buffers (a margin of 128 MiB).
+	void test_sender_peak_rss_with_the_largest_allowed_write()
+	{
+		if (getenv("FLARE_RSS_MEASURE") == NULL) {
+			cut_omit("measurement: set FLARE_RSS_MEASURE=1");
+		}
+		const uint64_t cap = storage::entry::max_client_data_size;
+		const uint64_t bound = op_repl_sync_wal::kServerMaxSliceBytes;
+		storage_rocksdb* m = make_rocksdb(wal_master_dir);
+		const uint64_t l0 = m->get_latest_sequence_number();
+		{
+			const string small(64 * 1024, 's');
+			for (int i = 0; i < 4096; i++) {
+				char k[16];
+				snprintf(k, sizeof(k), "s-%d", i);
+				cut_assert_equal_int(0, storage_set_string(m, k, small));
+			}
+		}
+		{
+			const string big(cap, 'B');
+			cut_assert_equal_int(storage::result_stored, cap_write(m, "big", big, storage::behavior_cap_value));
+		}
+		for (int i = 0; i < 16; i++) {
+			char k[16];
+			snprintf(k, sizeof(k), "t-%d", i);
+			cut_assert_equal_int(0, storage_set_string(m, k, string(64 * 1024, 't')));
+		}
+		drop_rocksdb_noremove(m);
+		m = make_rocksdb(wal_master_dir);
+		malloc_trim(0);
+
+		const bool can_reset = reset_peak_rss();
+		const uint64_t base_rss = proc_status_bytes("VmRSS:");
+		uint64_t cursor = l0, max_kept = 0, max_peak = 0, largest = 0;
+		size_t rounds = 0, batches = 0;
+		bool more = true;
+		while (more && rounds < 1000) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+			storage_rocksdb::wal_read_stats st;
+			cut_assert_equal_int(0, m->get_updates_since(cursor, updates, 0, bound, &more, cursor, 0, &st));
+			cut_assert_false(updates.empty());
+			for (size_t i = 0; i < updates.size(); i++) {
+				largest = std::max<uint64_t>(largest, updates[i].second.Data().size());
+			}
+			max_kept = std::max(max_kept, st.kept_bytes);
+			max_peak = std::max(max_peak, st.peak_held_bytes);
+			batches += updates.size();
+			cursor = updates.back().first + updates.back().second.Count() - 1;
+			rounds++;
+		}
+		const uint64_t hwm = proc_status_bytes("VmHWM:");
+		const uint64_t rss_peak_over_base = hwm > base_rss ? hwm - base_rss : 0;
+		fprintf(stderr, "RSS-MEASURE: slice_bound=%llu largest_batch=%llu rounds=%zu batches=%zu max_kept=%llu max_peak_held=%llu "
+			"base_rss=%llu hwm=%llu peak_rss_over_base=%llu peak_reset=%d\n",
+			(unsigned long long)bound, (unsigned long long)largest, rounds, batches, (unsigned long long)max_kept,
+			(unsigned long long)max_peak, (unsigned long long)base_rss, (unsigned long long)hwm,
+			(unsigned long long)rss_peak_over_base, can_reset ? 1 : 0);
+		drop_rocksdb(m, wal_master_dir);
+		cut_assert_false(more);
+		cut_assert_operator(largest, >, cap);
+		cut_assert_operator(max_peak, <=, bound + largest);
+		if (can_reset) {
+			cut_assert_operator(rss_peak_over_base, <=, bound + largest + (uint64_t)128 * 1024 * 1024);
+		}
 	}
 	// }}}
 

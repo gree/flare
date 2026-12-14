@@ -1054,8 +1054,9 @@ def placedPodsPath (cont : String) : String :=
     of other workloads' pods, only with the page. Finished pods are left out.
     Their scheduling constraints are NOT read here (see `readPodFact` /
     `readFlaredPodFacts` for the pods whose constraints are needed). A page
-    that fails or is malformed (not a PodList, no items array, no metadata
-    object, a continue that is not a string, a pod that is not an object), or
+    that fails or is malformed (not a PodList v1, no items array, no metadata
+    object, a continue that is not a string, a pod missing a required field or
+    with a mistyped one), or
     a listing that does not end, is an error, never a partial list. -/
 def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
   let mut acc : Array NodeMove.PodFact := #[]
@@ -1095,7 +1096,10 @@ def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do
   | .ok out =>
     match Lean.Json.parse out with
     | .error _ => return .error s!"pod {pod} did not parse"
-    | .ok j => return .ok (NodeMove.PodFact.ofJson j)
+    | .ok j =>
+      match NodeMove.PodFact.ofJsonChecked j with
+      | .error e => return .error s!"pod {pod} is malformed: {e}"
+      | .ok f => return .ok f
 
 /-- A claim read NOW: outer none = unreadable, inner none = not found. -/
 def readClaimView (claim ns : String) : IO (Option (Option NodeMove.ClaimView)) := do

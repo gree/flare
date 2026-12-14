@@ -1133,19 +1133,178 @@ def PodFact.ofJson (j : Json) : PodFact :=
         topologyKey := jstr t ["topologyKey"], namespaces := jstrs (jat t ["namespaces"]) } }
 
 open Lean in
+private def vErr (p msg : String) : Except String Unit := throw s!"{p}: {msg}"
+
+open Lean in
+/-- `j` is an object -/
+private def vObj (p : String) (j : Json) : Except String Unit :=
+  match j with | Json.obj _ => pure () | _ => vErr p "is not an object"
+
+open Lean in
+/-- an optional member: absent (or null) is fine, present is checked by `f` -/
+private def vOpt (j : Json) (p k : String) (f : String → Json → Except String Unit) : Except String Unit :=
+  match jat j [k] with
+  | Json.null => pure ()
+  | v => f s!"{p}.{k}" v
+
+open Lean in
+/-- a required member: absent is an error, present is checked by `f` -/
+private def vReq (j : Json) (p k : String) (f : String → Json → Except String Unit) : Except String Unit :=
+  match jat j [k] with
+  | Json.null => vErr s!"{p}.{k}" "is missing"
+  | v => f s!"{p}.{k}" v
+
+open Lean in
+private def vStr (p : String) (j : Json) : Except String Unit :=
+  match j with | Json.str _ => pure () | _ => vErr p "is not a string"
+
+open Lean in
+/-- an object whose values are all strings (labels, nodeSelector, quantities) -/
+private def vStrMap (p : String) (j : Json) : Except String Unit := do
+  let Json.obj kvs := j | vErr p "is not an object"
+  kvs.fold (fun acc k v => do
+    acc
+    match v with
+    | Json.str _ => pure ()
+    | _ => vErr s!"{p}.{k}" "is not a string") (pure ())
+
+open Lean in
+/-- an array, each element checked by `f` -/
+private def vArr (p : String) (j : Json) (f : String → Json → Except String Unit) : Except String Unit := do
+  let Json.arr a := j | vErr p "is not an array"
+  let mut i := 0
+  for x in a do
+    f s!"{p}[{i}]" x
+    i := i + 1
+
+open Lean in
+/-- an object of quantities: every value a string; cpu and memory (what the plan
+    reads) must also parse -/
+private def vQuantities (p : String) (j : Json) : Except String Unit := do
+  vStrMap p j
+  for (k, scale) in [("cpu", 1000), ("memory", 1)] do
+    match jat j [k] with
+    | Json.str q => if (parseQty q scale).isNone then vErr s!"{p}.{k}" s!"{q} is not a valid quantity"
+    | _ => pure ()
+
+open Lean in
+/-- {key string, operator string, values string array (optional)} -/
+private def vReqJson (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vReq j p "key" vStr
+  vReq j p "operator" vStr
+  vOpt j p "values" fun q v => vArr q v (fun q' x => vStr q' x)
+
+open Lean in
+/-- a label selector: matchLabels a string map, matchExpressions requirements -/
+private def vSelector (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vOpt j p "matchLabels" vStrMap
+  vOpt j p "matchExpressions" fun q v => vArr q v vReqJson
+
+open Lean in
+private def vContainer (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vReq j p "name" vStr
+  vOpt j p "restartPolicy" vStr
+  vOpt j p "resources" fun q r => do
+    vObj q r
+    vOpt r q "requests" vQuantities
+    vOpt r q "limits" vStrMap
+
+open Lean in
+private def vToleration (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  for k in ["key", "operator", "value", "effect"] do
+    vOpt j p k vStr
+
+open Lean in
+private def vAntiTerm (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vOpt j p "labelSelector" vSelector
+  vReq j p "topologyKey" vStr
+  vOpt j p "namespaces" fun q v => vArr q v (fun q' x => vStr q' x)
+
+open Lean in
+private def vNodeTerm (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vOpt j p "matchExpressions" fun q v => vArr q v vReqJson
+  vOpt j p "matchFields" fun q v => vArr q v vReqJson
+
+open Lean in
+/-- One pod item of a list (or a `kubectl get pod -o json`), checked before it
+    becomes a `PodFact`: what Kubernetes always sends must be there (metadata
+    name and namespace, spec.containers, status.phase), what it legitimately
+    omits (nodeName of an unscheduled pod, resources, initContainers, overhead,
+    affinity, tolerations, nodeSelector, labels) may be absent, and what is
+    present must have the type the plan reads it as, down to the quantities and
+    the selectors. `PodFact.ofJson` alone turns a missing or mistyped field into
+    an empty value (no requests, no anti-affinity): that must not reach a plan.
+    The error names the field path. -/
+def PodFact.validate (j : Json) : Except String Unit := do
+  vObj "pod" j
+  vReq j "pod" "metadata" fun p m => do
+    vObj p m
+    vReq m p "name" vStr
+    vReq m p "namespace" vStr
+    vOpt m p "labels" vStrMap
+  vReq j "pod" "spec" fun p sp => do
+    vObj p sp
+    vReq sp p "containers" fun q cs => do
+      match cs with
+      | Json.arr a => if a.isEmpty then vErr q "is empty"
+      | _ => pure ()
+      vArr q cs vContainer
+    vOpt sp p "nodeName" vStr
+    vOpt sp p "initContainers" fun q cs => vArr q cs vContainer
+    vOpt sp p "overhead" vQuantities
+    vOpt sp p "nodeSelector" vStrMap
+    vOpt sp p "tolerations" fun q ts => vArr q ts vToleration
+    vOpt sp p "affinity" fun q a => do
+      vObj q a
+      vOpt a q "nodeAffinity" fun q2 na => do
+        vObj q2 na
+        vOpt na q2 "requiredDuringSchedulingIgnoredDuringExecution" fun q3 r => do
+          vObj q3 r
+          vOpt r q3 "nodeSelectorTerms" fun q4 ts => vArr q4 ts vNodeTerm
+      vOpt a q "podAntiAffinity" fun q2 pa => do
+        vObj q2 pa
+        vOpt pa q2 "requiredDuringSchedulingIgnoredDuringExecution" fun q3 ts => vArr q3 ts vAntiTerm
+  vReq j "pod" "status" fun p st => do
+    vObj p st
+    vReq st p "phase" vStr
+
+open Lean in
+/-- A pod, validated first: an error (never a pod with defaulted fields) when
+    the JSON is not a complete, well-typed pod. -/
+def PodFact.ofJsonChecked (j : Json) : Except String PodFact := do
+  PodFact.validate j
+  return PodFact.ofJson j
+
+open Lean in
 /-- One page of a pod list (`kubectl get --raw /api/v1/pods?limit=..`): the
     pods of the page and the continue token ("" = the last page). Each page is
     turned into facts and dropped, so the memory of a listing is one page, not
-    every pod of the cluster. -/
+    every pod of the cluster. A PodList is recognised by `kind == "PodList"`
+    and `apiVersion == "v1"`: the API server's list response always carries
+    both, so a body without them (a Status error object, a proxy's reply, a
+    truncated body) is not a list, and is never taken for an empty one. Every
+    item is validated (`PodFact.validate`); the first violation rejects the
+    whole page, naming the item index and the field path. -/
 def PodFact.pageOfJson (j : Json) : Except String (List PodFact × String) := do
   let Json.obj _ := j | throw "the page is not a JSON object"
   match jat j ["kind"] with
-  | Json.null => pure ()
   | Json.str "PodList" => pure ()
   | Json.str k => throw s!"the page is a {k}, not a PodList"
+  | Json.null => throw "the page has no kind (not a PodList)"
   | _ => throw "the page's kind is not a string"
+  match jat j ["apiVersion"] with
+  | Json.str "v1" => pure ()
+  | Json.str v => throw s!"the page's apiVersion is {v}, not v1"
+  | Json.null => throw "the page has no apiVersion"
+  | _ => throw "the page's apiVersion is not a string"
   let items ← match jat j ["items"] with
-    | Json.arr a => pure a.toList
+    | Json.arr a => pure a
     | _ => throw "the page has no items array"
   let cont ← match jat j ["metadata"] with
     | Json.obj _ =>
@@ -1154,9 +1313,14 @@ def PodFact.pageOfJson (j : Json) : Except String (List PodFact × String) := do
       | Json.str c => pure c
       | _ => throw "the page's metadata.continue is not a string"
     | _ => throw "the page has no metadata object"
+  let mut facts : Array PodFact := #[]
+  let mut i := 0
   for it in items do
-    let Json.obj _ := it | throw "a pod of the page is not a JSON object"
-  return (items.map PodFact.ofJson, cont)
+    match PodFact.ofJsonChecked it with
+    | .ok f => facts := facts.push f
+    | .error e => throw s!"item {i}: {e}"
+    i := i + 1
+  return (facts.toList, cont)
 
 /-- A node as the plan needs it -/
 structure NodeFact where

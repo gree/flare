@@ -37,7 +37,7 @@ private def pod (ns name node phase : String) (cs ics : List Json) (labels : Lis
       ("status", Json.mkObj [("phase", Json.str phase)]) ]
 
 private def page (items : List Json) (cont : String) : Json :=
-  Json.mkObj [("items", Json.arr items.toArray),
+  Json.mkObj [("kind", Json.str "PodList"), ("apiVersion", Json.str "v1"), ("items", Json.arr items.toArray),
     ("metadata", Json.mkObj (if cont.isEmpty then [] else [("continue", Json.str cont)]))]
 
 /-- a page read as `readPlacedPods` reads it: facts and the continue token, or an error -/
@@ -126,7 +126,7 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("placed pods: a pod that is not an object is rejected, not skipped",
               rejected (page (pods.take 2 ++ [Json.str "x"]) ""))]
   r := r ++ [("placed pods: a PodList page with kind, an empty continue and no items is a valid empty last page",
-              parsePage (obj [("kind", Json.str "PodList"), ("items", Json.arr #[]),
+              parsePage (obj [("kind", Json.str "PodList"), ("apiVersion", Json.str "v1"), ("items", Json.arr #[]),
                               ("metadata", obj [("continue", Json.str "")])]) == ([], ""))]
   -- a malformed page in the middle of a valid sequence: an error, no partial list
   let good1 := page (pods.take 2) "tok-1"
@@ -136,6 +136,131 @@ def results : List (String × Bool) := Id.run do
               match mid with
               | .error e => mentions e "page 1"
               | .ok _ => false)]
+  -- the items are validated, not only checked to be objects: a missing or mistyped
+  -- field must not become an empty value (no requests, no anti-affinity)
+  let w1 := pods.head!
+  let set (j : Json) (path : List String) (v : Json) : Json :=
+    let rec go (j : Json) : List String → Json
+      | [] => v
+      | k :: rest => match j with
+        | Json.obj _ => j.setObjVal! k (go ((j.getObjVal? k).toOption.getD (Json.mkObj [])) rest)
+        | _ => j
+    go j path
+  let drop (j : Json) (path : List String) : Json :=
+    match path.getLast? with
+    | none => j
+    | some last =>
+      let parent := path.dropLast
+      let rec get (j : Json) : List String → Json
+        | [] => j
+        | k :: rest => get ((j.getObjVal? k).toOption.getD Json.null) rest
+      match get j parent with
+      | Json.obj kvs => set j parent (Json.obj (kvs.erase compare last))
+      | _ => j
+  let bad (item : Json) (field : String) : Bool :=
+    match PodFact.pageOfJson (page [w1, item] "") with
+    | .error e => mentions e "item 1" && mentions e field
+    | .ok _ => false
+  let badCtr (c : Json) (field : String) : Bool :=
+    bad (set w1 ["spec", "containers"] (Json.arr #[c])) field
+  r := r ++ [("placed pods: items:[{}] is rejected", rejected (page [obj []] ""))]
+  r := r ++ [("placed pods: a pod without metadata.name is rejected, naming the path",
+              bad (drop w1 ["metadata", "name"]) "pod.metadata.name")]
+  r := r ++ [("placed pods: a pod without metadata.namespace is rejected",
+              bad (drop w1 ["metadata", "namespace"]) "pod.metadata.namespace")]
+  r := r ++ [("placed pods: a pod without spec is rejected", bad (drop w1 ["spec"]) "pod.spec")]
+  r := r ++ [("placed pods: a pod without status.phase is rejected",
+              bad (drop w1 ["status", "phase"]) "pod.status.phase")]
+  r := r ++ [("placed pods: spec.containers missing is rejected",
+              bad (drop w1 ["spec", "containers"]) "pod.spec.containers")]
+  r := r ++ [("placed pods: spec.containers empty is rejected",
+              bad (set w1 ["spec", "containers"] (Json.arr #[])) "pod.spec.containers")]
+  r := r ++ [("placed pods: spec.containers not an array is rejected",
+              bad (set w1 ["spec", "containers"] (Json.str "x")) "pod.spec.containers")]
+  r := r ++ [("placed pods: a container that is not an object is rejected",
+              badCtr (Json.str "x") "pod.spec.containers[0]")]
+  r := r ++ [("placed pods: a container without a name is rejected",
+              badCtr (obj []) "pod.spec.containers[0].name")]
+  r := r ++ [("placed pods: a numeric requests.cpu (hides the request) is rejected",
+              badCtr (obj [("name", Json.str "c"),
+                           ("resources", obj [("requests", obj [("cpu", Json.num 2)])])])
+                "pod.spec.containers[0].resources.requests.cpu")]
+  r := r ++ [("placed pods: a requests.memory that is not a quantity is rejected",
+              badCtr (obj [("name", Json.str "c"),
+                           ("resources", obj [("requests", obj [("memory", Json.str "lots")])])])
+                "pod.spec.containers[0].resources.requests.memory")]
+  r := r ++ [("placed pods: resources that is not an object is rejected",
+              badCtr (obj [("name", Json.str "c"), ("resources", Json.str "x")])
+                "pod.spec.containers[0].resources")]
+  r := r ++ [("placed pods: an init container with a numeric request is rejected",
+              bad (set w1 ["spec", "initContainers"]
+                    (Json.arr #[obj [("name", Json.str "i"),
+                      ("resources", obj [("requests", obj [("cpu", Json.num 1)])])]]))
+                "pod.spec.initContainers[0]")]
+  r := r ++ [("placed pods: a numeric spec.overhead value is rejected",
+              bad (set w1 ["spec", "overhead"] (obj [("cpu", Json.num 1)])) "pod.spec.overhead.cpu")]
+  r := r ++ [("placed pods: spec.nodeName of the wrong type is rejected",
+              bad (set w1 ["spec", "nodeName"] (Json.num 3)) "pod.spec.nodeName")]
+  r := r ++ [("placed pods: labels of the wrong type are rejected",
+              bad (set w1 ["metadata", "labels"] (obj [("app", Json.num 1)])) "pod.metadata.labels.app")]
+  r := r ++ [("placed pods: a nodeSelector that is not a string map is rejected",
+              bad (set w1 ["spec", "nodeSelector"] (obj [("disk", Json.bool true)])) "pod.spec.nodeSelector.disk")]
+  r := r ++ [("placed pods: tolerations that are not objects are rejected",
+              bad (set w1 ["spec", "tolerations"] (Json.arr #[Json.str "x"])) "pod.spec.tolerations[0]")]
+  let anti (sel : Json) (tk : Option Json := some (Json.str "kubernetes.io/hostname")) : Json :=
+    set w1 ["spec", "affinity"]
+      (obj [("podAntiAffinity", obj [("requiredDuringSchedulingIgnoredDuringExecution",
+        Json.arr #[obj ([("labelSelector", sel)] ++ (tk.map fun t => [("topologyKey", t)]).getD [])])])])
+  let apath := "pod.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0]"
+  r := r ++ [("placed pods: anti-affinity matchExpressions that is not an array is rejected",
+              bad (anti (obj [("matchExpressions", Json.str "x")])) (apath ++ ".labelSelector.matchExpressions"))]
+  r := r ++ [("placed pods: anti-affinity expression values that are not strings are rejected",
+              bad (anti (obj [("matchExpressions", Json.arr #[obj [("key", Json.str "app"),
+                    ("operator", Json.str "In"), ("values", Json.arr #[Json.num 1])]])]))
+                (apath ++ ".labelSelector.matchExpressions[0].values[0]"))]
+  r := r ++ [("placed pods: anti-affinity matchLabels that is not a string map is rejected",
+              bad (anti (obj [("matchLabels", obj [("app", Json.num 1)])])) (apath ++ ".labelSelector.matchLabels.app"))]
+  r := r ++ [("placed pods: an anti-affinity labelSelector that is not an object is rejected",
+              bad (anti (Json.str "x")) (apath ++ ".labelSelector"))]
+  r := r ++ [("placed pods: an anti-affinity term without topologyKey is rejected",
+              bad (anti (obj [("matchLabels", obj [("app", Json.str "web")])]) none) (apath ++ ".topologyKey"))]
+  r := r ++ [("placed pods: a node affinity term whose matchExpressions is not an array is rejected",
+              bad (set w1 ["spec", "affinity"]
+                    (obj [("nodeAffinity", obj [("requiredDuringSchedulingIgnoredDuringExecution",
+                      obj [("nodeSelectorTerms", Json.arr #[obj [("matchExpressions", Json.str "x")]])])])]))
+                "nodeSelectorTerms[0].matchExpressions")]
+  -- well-formed optional fields are accepted and read as before
+  let okAnti := anti (obj [("matchLabels", obj [("app", Json.str "web")]),
+                           ("matchExpressions", Json.arr #[obj [("key", Json.str "tier"),
+                             ("operator", Json.str "In"), ("values", Json.arr #[Json.str "front"])]])])
+  r := r ++ [("placed pods: a well-formed anti-affinity pod is accepted with its selector",
+              match PodFact.pageOfJson (page [okAnti] "") with
+              | .ok ([f], _) => f.anti.length == 1 && f.anti.head!.topologyKey == "kubernetes.io/hostname"
+                                && f.anti.head!.selector.map List.length == some 2
+              | _ => false)]
+  r := r ++ [("placed pods: a pod without any optional field is accepted",
+              match PodFact.pageOfJson (page [pod "a" "p" "" "Pending" [ctr none none] [] []] "") with
+              | .ok ([f], _) => f.node == "" && f.labels == [] && f.anti.isEmpty && f.tolerations.isEmpty
+              | _ => false)]
+  -- how a PodList is recognised: kind and apiVersion
+  let valid := page [w1] ""
+  r := r ++ [("placed pods: a page without kind is rejected", rejected (match valid with | Json.obj kvs => Json.obj (kvs.erase compare "kind") | j => j))]
+  r := r ++ [("placed pods: a page of kind Status is rejected, naming the kind",
+              match PodFact.pageOfJson (valid.setObjVal! "kind" (Json.str "Status")) with
+              | .error e => mentions e "Status" | .ok _ => false)]
+  r := r ++ [("placed pods: a page without apiVersion is rejected",
+              rejected (match valid with | Json.obj kvs => Json.obj (kvs.erase compare "apiVersion") | j => j))]
+  r := r ++ [("placed pods: a page of another apiVersion is rejected",
+              rejected (valid.setObjVal! "apiVersion" (Json.str "v2"))) ]
+  -- a malformed item in the middle page of a valid sequence: an error, no partial list
+  let badItem := drop (pods[2]!) ["metadata", "name"]
+  let midBad := joinPages [good1, page [pods[2]!, badItem] "tok-2", good3]
+  r := r ++ [("placed pods: a malformed item in the middle page is an error naming page and item, no partial list",
+              match midBad with
+              | .error e => mentions e "page 1" && mentions e "item 1" && mentions e "metadata.name"
+              | .ok _ => false)]
+  r := r ++ [("placed pods: a malformed single pod (readPodFact) is rejected",
+              (PodFact.ofJsonChecked (obj [])).toBool == false && (PodFact.ofJsonChecked w1).toBool)]
   r := r ++ [("placed pods: the same pages, valid, join to the whole list",
               match joinPages [good1, page (pods.drop 2 |>.take 2) "tok-2", page (pods.drop 4) ""] with
               | .ok l => l == whole

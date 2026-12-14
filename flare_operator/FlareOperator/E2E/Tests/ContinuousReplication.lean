@@ -54,7 +54,9 @@ private def cfg : ClusterConfig := {
   -- common rule, which is why identity forwarding must be on as well.
   extraFlaredConf := "repl-identity-forward = true\nrepl-follow-enabled = true\nrepl-follow-poll-interval-usec = 200000"
   -- A repair must be watchable within a test.
-  operatorEnv := [("FLARE_STATS_PROBE_INTERVAL_MS", "15000")]
+  -- Direct admin reads (7cddeb78) answer stats on the pod's own port, so the tests that revoke pods/exec would no longer
+  -- blind the operator: the existing switch turns them off for this suite and the stats reads use the exec they revoke.
+  operatorEnv := [("FLARE_STATS_PROBE_INTERVAL_MS", "15000"), ("FLARE_OPERATOR_DIRECT_ADMIN", "off")]
   -- the acceptance's final copy check attributes each replica answer to
   -- its own copy (review 2026-10-13 finding 3)
   flaredEnv := [("FLARE_TEST_READ_TRACE_PREFIX", "acc")]

@@ -374,6 +374,19 @@ def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except Stri
   | .ok j => return .ok (((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD "")
   | .error _ => return .ok ""
 
+/-- The node-map ConfigMap's data in ONE request: a merge patch of `data.nodeMap`.
+    `kubectl apply -f` first reads the object (and validates the manifest
+    against the server's schema) before it patches, which cost the persisted
+    write of a map inside the master-absent window about half of its
+    ~0.5 s. A merge patch writes the same value; an object that does not exist
+    yet (or any refusal) is the caller's to meet with the apply. -/
+def mergePatchConfigMapData (cmName ns data : String) : IO (Except String Unit) := do
+  let patch := (Lean.Json.mkObj [("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str data)])]).compress
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
+    "--type=merge", "-p", patch] }
+  if out.exitCode != 0 then return .error s!"configmap merge patch refused: {out.stderr.trim}"
+  return .ok ()
+
 /-- Install `g` on the ConfigMap (before this leader's first write). A larger
     annotation is `stale`; an equal one is already installed. -/
 def installConfigMapGen (cmName ns : String) (g : Nat) : IO (Except String Bool) := do
@@ -442,6 +455,12 @@ def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Exce
         return .error e
       -- the ConfigMap object may not exist yet (first build): the legacy create below
       if (e.splitOn "NotFound").length > 1 then pure () else return .error e
+  -- the object exists in every cluster that has published a map: one patch
+  -- request; the apply below creates it when it does not, and meets any
+  -- refusal with its own retries
+  match ← mergePatchConfigMapData cmName ns nodeMapData with
+  | .ok () => return .ok ()
+  | .error _ => pure ()
   retry s!"update configmap {cmName}" do
     -- Idempotent create-or-update WITHOUT a shell. `nodeMapData` contains node
     -- names sourced from untrusted TCP `node add` input, so it must never be

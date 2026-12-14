@@ -439,14 +439,32 @@ def splitLatencyExempt (res : LoadResult) (ex : Option LatencyExemption) : LoadR
   | none => (res, [])
   | some e => ({ res with recs := res.recs.filter (!e.covers ·) }, res.recs.filter e.covers)
 
+/-- The time of day (UTC, `HH:MM:SS.mmm`) of a wall-clock time in µs since the
+    epoch: the writers' send times line up with the operator's logged lines. -/
+def wallClockUtc (us : Nat) : String :=
+  let pad := fun (w n : Nat) => let t := toString n; "".pushn '0' (w - t.length) ++ t
+  let secs := us / 1000000
+  s!"{pad 2 (secs / 3600 % 24)}:{pad 2 (secs / 60 % 60)}:{pad 2 (secs % 60)}.{pad 3 (us % 1000000 / 1000)}"
+
+/-- The (up to) three slowest requests of `rs` when any waited over 100 ms,
+    slowest first: what the next run needs to place a long wait on the
+    timeline (outside or inside a master-absent window). -/
+def slowestRecs (rs : List LoadRec) : List LoadRec :=
+  if rs.any (fun r => r.m1 - r.m0 > 100000) then
+    ((rs.toArray.qsort fun a b => a.m1 - a.m0 > b.m1 - b.m0).toList).take 3
+  else []
+
 /-- One report line of a load's latency: the 100 ms target (count), p95, p99,
     max and the 2 s ceiling (count), and the requests left out by an
     approved exemption (count, longest wait). -/
-def LoadStats.latencyLine (name : String) (s : LoadStats) (exempt : List LoadRec := []) (why : String := "") : String :=
+def LoadStats.latencyLine (name : String) (s : LoadStats) (exempt : List LoadRec := []) (why : String := "")
+    (slow : List LoadRec := []) : String :=
   let ms := fun (us : Nat) => s!"{us / 1000}.{(us % 1000) / 100} ms"
   let ex := if exempt.isEmpty then "" else
     s!"; left out as {why}: {exempt.length} error request(s), longest {ms ((exempt.map fun r => r.m1 - r.m0).foldl max 0)}"
-  s!"latency {name}: {s.total} requests, over 100 ms {s.over100Ms}, p95 {ms s.p95Us}, p99 {ms s.p99Us}, max {ms s.maxUs}, over 2 s {s.over2s}{ex}"
+  let sl := if slow.isEmpty then "" else
+    s!"; slowest [{String.intercalate ", " (slow.map fun r => s!"{ms (r.m1 - r.m0)} sent {wallClockUtc r.t0} UTC w{r.w} -> {r.peer} {r.reply}")}]"
+  s!"latency {name}: {s.total} requests, over 100 ms {s.over100Ms}, p95 {ms s.p95Us}, p99 {ms s.p99Us}, max {ms s.maxUs}, over 2 s {s.over2s}{ex}{sl}"
 
 /-- Signed difference `a - b` in ms with one decimal. -/
 def signedMs (a b : Nat) : String :=
@@ -468,7 +486,7 @@ def latencyJudge (name : String) (res : LoadResult) (ex : Option LatencyExemptio
     LoadStats × String × Option String :=
   let (held, exempt) := splitLatencyExempt res ex
   let st := loadStats held
-  (st, st.latencyLine name exempt (ex.map (·.label) |>.getD ""), st.latencyViolation name)
+  (st, st.latencyLine name exempt (ex.map (·.label) |>.getD "") (slowestRecs held.recs), st.latencyViolation name)
 
 /-- Steady-state control (decision 2026-12-11): the same writers, the same
     hosts, for `secs` seconds with no operation. Reported, never gated — but a

@@ -6,6 +6,7 @@
 import Lean.Data.Json
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
+import FlareOperator.StateMachine.HandoverWindow
 import FlareOperator.StateMachine.HistoryContinuation
 import FlareOperator.StateMachine.K8sReconciler
 import FlareOperator.StateMachine.PromotionEvidence
@@ -331,6 +332,16 @@ def results : List (String × Bool) := Id.run do
               roleOf s2 "s:12121" == some (.Master, .Active) && roleOf s2 "m:12121" == some (.Proxy, .Active)
                 && (s2.partitionMap.find? (·.1 == 0)).map (·.2.master) == some (some "s:12121")
                 && blockedKeys { entries := [e6s] } == [])]
+  -- the decision made before V1 is checked against the LIVE map's version: `apply`
+  -- bumps the version of the state it returns once per node it sets
+  -- (E2E 49236305457: "decided for v306, V2 would be v308")
+  let live1 : FlareClusterState := { pair with nodeMapVersion := 11 }
+  r := r ++ [("handover: apply bumps the applied state's version per node, the commit base is the live map's own — a decision for live+1 stands when nothing moved, and not when the live map moved",
+              (apply live1 e6s).nodeMapVersion != live1.nodeMapVersion
+                && commitBaseVersion live1 == 11
+                && (HandoverWindow.legacyDecisionStands 12 (commitBaseVersion live1) true true).isNone
+                && (HandoverWindow.legacyDecisionStands 12 (apply live1 e6s).nodeMapVersion true true).isSome
+                && (HandoverWindow.legacyDecisionStands 12 (commitBaseVersion { live1 with nodeMapVersion := 12 }) true true).isSome)]
   -- promoting → done only when every entry pod has V2 and the successor says master
   let (e7, a7) := step cfg e6s { okObs 1400 with entryVersions := [("m:12121", some 43), ("s:12121", some 42)], successorOwnRole := some "master" }
   r := r ++ [("handover: a pod still below V2 keeps it promoting", e7.phase == .promoting && a7 == .none)]

@@ -1570,6 +1570,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let oldOut ← match oldTask.get with
         | .ok o => pure o
         | .error _ => pure none
+      if e.phase == .demoting && e.gen == 0 then
+        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} step tick head reads (old master and successor stats, side by side; the first tick after V1): {(← IO.monoMsNow) - tHead0} ms"
       if let some lt := leaseTask then
         if let .ok (.ok li) := lt.get then leaseSeenRef.set (some li)
       let mut versions : List (String × Option Nat) := []
@@ -1738,7 +1740,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- the old master, not a whole tick (pods, both execs, sleep) later
       let (e1, act, mid) ← Handover.stepChain cfg e obs fun eMid => do
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
-        let o2 ← podStatsOf e.oldMaster ns
+        let o2 ← stepTimed s!"HANDOVER p{e.partition}" "drain read (old master's stats)" (podStatsOf e.oldMaster ns)
         pure { obs with
           nowMs := ← IO.monoMsNow,
           oldMapVersion := o2.bind (statNat · "node_map_version"),
@@ -2111,8 +2113,16 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before the window)" <|
               winCommit (.fast (Handover.apply before e1))
           else if e1.gen == 0 && !contOn && e1.drainProven && e1.fencedOut.isEmpty then
-            stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before V1, successor re-read)" <|
+            -- the lease is read beside the successor's re-read, not after it
+            -- in the publish: the reading stands in for the publish's own
+            -- renew-and-read while it is younger than `leaseReuseMs`
+            -- (`leaseStandingNow`: this operator the holder, not expired, time
+            -- to spare — nobody else can take the lease before it expires)
+            let leaseTask ← IO.asTask (prio := .dedicated) (Bridge.getLease leaseName ns)
+            let done ← stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before V1, successor re-read)" <|
               winCommit (.fastReread (Handover.apply before e1))
+            if let .ok (.ok li) := leaseTask.get then Bridge.rememberLease identity li
+            pure done
           else pure false
         let ok ← if seamRefuse then pure false else if fastDone then pure true else
           stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
@@ -2428,6 +2438,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if !v1Sent.isEmpty then
         v1PubMs := pubEnd - pubStart
         IO.eprintln s!"[flare-operator] WINDOW TIMING: V1 publish took {v1PubMs} ms (confirmed={confirmed})"
+        -- the ordinary sequence: V1 reached every pod (the old master's reply
+        -- included); the drain is read at once, not after the loop's sleep and
+        -- a new pod list (the pass's list stands, as in the window's own steps)
+        if confirmed && !winOn && !contOn
+            && v1Sent.any fun (p, _) => out.entries.any fun x => x.partition == p && x.gen == 0 && x.phase == .demoting then
+          immediate := true
       -- an armed version that was never delivered to the successor is not a
       -- sent map: it commits only on that exact version, and nothing else
       -- would arm it again. Two cases: the publish never started (SKIPPED

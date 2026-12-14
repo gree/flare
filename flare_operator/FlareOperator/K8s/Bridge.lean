@@ -26,6 +26,8 @@ import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.StateMachine.ServingGate
 import FlareOperator.StateMachine.HandoverWindow
 import FlareOperator.Server.TcpClient
+import FlareOperator.Operator.LeaseKeeper
+import FlareOperator.Operator.Sigterm
 
 namespace FlareOperator.K8s.Bridge
 
@@ -1049,14 +1051,75 @@ def readNodeFacts : IO (Except String (List NodeMove.NodeFact)) := do
     | .error _ => return .error "the node list did not parse"
     | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.NodeFact.ofJson)
 
-/-- Every pod of the cluster (requests, labels, node): what is already placed. -/
+/-- Percent-encode everything but the RFC 3986 unreserved characters. -/
+def urlEncode (s : String) : String :=
+  String.join (s.toList.map fun c =>
+    if c.isAlphanum && c.toNat < 128 || c == '-' || c == '_' || c == '.' || c == '~' then c.toString
+    else String.join ((c.toString.toUTF8.toList).map fun b =>
+      let h := Nat.toDigits 16 b.toNat
+      "%" ++ (String.mk (if h.length < 2 then '0' :: h else h)).toUpper))
+
+/-- Pods per page of `readPlacedPods`: a page of other workloads' pods (some
+    tens of KB each) is what the operator holds at once. -/
+def placedPodPageSize : Nat := 50
+
+/-- The request path of one page: pods that hold something (not Succeeded or
+    Failed: `nodeReject` and the anti-affinity check skip those anyway). -/
+def placedPodsPath (cont : String) : String :=
+  s!"/api/v1/pods?limit={placedPodPageSize}&fieldSelector=" ++
+    urlEncode "status.phase!=Succeeded,status.phase!=Failed" ++
+    (if cont.isEmpty then "" else "&continue=" ++ urlEncode cont)
+
+/-- The pods that are placed on a node (requests, labels, node, namespace,
+    name) across the cluster, read a page at a time (apiserver `limit` /
+    `continue`): the operator's memory does not grow with the number or size
+    of other workloads' pods, only with the page. Finished pods are left out.
+    Their scheduling constraints are NOT read here (see `readPodFact` /
+    `readFlaredPodFacts` for the pods whose constraints are needed). A page
+    that fails or is malformed (not a PodList v1, no items array, no metadata
+    object, a continue that is not a string, a pod missing a required field or
+    with a mistyped one), or
+    a listing that does not end, is an error, never a partial list. -/
 def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
-  match ← kubectl ["get", "pods", "-A", "-o", "json"] with
-  | .error e => return .error s!"pods unreadable: {e}"
+  let mut acc : Array NodeMove.PodFact := #[]
+  let mut cont := ""
+  for idx in List.range 100000 do
+    match ← kubectl ["get", "--raw", placedPodsPath cont] with
+    | .error e => return .error s!"pods unreadable: {e}"
+    | .ok out =>
+      match Lean.Json.parse out with
+      | .error _ => return .error "the pod list did not parse"
+      | .ok j =>
+        match NodeMove.PodFact.pageOfJson j with
+        | .error e => return .error s!"the pod list's page {idx} is malformed: {e}"
+        | .ok (ps, next) =>
+          acc := acc ++ ps.toArray
+          if next.isEmpty then return .ok acc.toList
+          cont := next
+  return .error "the pod list did not end"
+
+/-- The request path of this cluster's own pods: read through the API (`--raw`),
+    so the answer is a `PodList` like every other page (`kubectl get -o json`
+    wraps a listing in a client-side `List`, which `pageOfJson` refuses).
+    No `limit`: bounded by the cluster's own size. -/
+def flaredPodsPath (crName ns : String) : String :=
+  s!"/api/v1/namespaces/{urlEncode ns}/pods?labelSelector=" ++ urlEncode s!"app=flare,cluster={crName}"
+
+/-- The full facts (constraints included) of this cluster's own pods,
+    finished ones too. Bounded by the cluster's own size. A malformed answer,
+    or one that says more pages follow (none were asked for), is an error. -/
+def readFlaredPodFacts (crName ns : String) : IO (Except String (List NodeMove.PodFact)) := do
+  match ← kubectl ["get", "--raw", flaredPodsPath crName ns] with
+  | .error e => return .error s!"flared pods unreadable: {e}"
   | .ok out =>
     match Lean.Json.parse out with
-    | .error _ => return .error "the pod list did not parse"
-    | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.PodFact.ofJson)
+    | .error _ => return .error "the flared pod list did not parse"
+    | .ok j =>
+      match NodeMove.PodFact.pageOfJson j with
+      | .error e => return .error s!"the flared pod list is malformed: {e}"
+      | .ok (ps, next) =>
+        if next.isEmpty then return .ok ps
+        else return .error "the flared pod list says more pages follow, but none were asked for"
 
 /-- One pod with its scheduling constraints. -/
 def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do
@@ -1065,7 +1128,10 @@ def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do
   | .ok out =>
     match Lean.Json.parse out with
     | .error _ => return .error s!"pod {pod} did not parse"
-    | .ok j => return .ok (NodeMove.PodFact.ofJson j)
+    | .ok j =>
+      match NodeMove.PodFact.ofJsonChecked j with
+      | .error e => return .error s!"pod {pod} is malformed: {e}"
+      | .ok f => return .ok f
 
 /-- A claim read NOW: outer none = unreadable, inner none = not found. -/
 def readClaimView (claim ns : String) : IO (Option (Option NodeMove.ClaimView)) := do
@@ -1568,6 +1634,9 @@ def renewLease (leaseName ns identity : String) : IO (Except String Unit) := do
     while the named file exists, the renew is sent after the number of ms it
     holds (an API answering late). -/
 def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := do
+  -- a clean SIGTERM was seen: this leader no longer starts a gated action
+  -- (LeaseKeeper.mayAct); it releases its lease at the next boundary
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
   match ← getLease leaseName ns with
   | .error e => return .error e
   | .ok lease =>
@@ -1604,6 +1673,9 @@ def rememberLease (identity : String) (l : LeaseInfo) : IO Unit :=
     while the lease-renew delay seam is active (that seam tests the fence
     itself). -/
 def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
+  -- the remembered reading must not outlive the SIGTERM: the lease may be
+  -- released (and taken) while it still "has time left"
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return none
   if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
     if ← System.FilePath.pathExists f then return none
   match ← leaseConfirmedRef.get with
@@ -1620,6 +1692,31 @@ def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
 def leaseFenceNow (leaseName ns identity : String) : IO (Except String Bool) := do
   if (← leaseStandingNow identity).isSome then return .ok true
   holdLeaseNow leaseName ns identity
+
+/-- Give the lease up on a clean SIGTERM (standard release-on-cancel): clear
+    the holder and date the renewal in the past so a standby takes it at
+    once. Tests the resourceVersion of a reading taken just before AND the
+    holder, so it cannot clear a lease a standby already took; leaseTransitions
+    is untouched. Retried on a conflict with a concurrent renewal (the keeper);
+    after the attempts the lease simply expires (`false`). Call only from the
+    thread that has stopped acting (LeaseKeeper, "Clean shutdown"). -/
+def releaseLease (leaseName ns identity : String) (attempts : Nat := 3) : IO Bool := do
+  for i in [0:attempts] do
+    match ← getLease leaseName ns with
+    | .error e => IO.eprintln s!"[flare-operator] lease release: read failed ({e}) (attempt {i + 1}/{attempts})"
+    | .ok l =>
+      if !LeaseKeeper.mayRelease identity l.holderIdentity then
+        IO.eprintln s!"[flare-operator] lease release: the holder is '{l.holderIdentity}', not this pod; nothing to release"
+        return false
+      try
+        let past ← IO.Process.output { cmd := "date", args := #["-u", "-d", "-1 hour", "+%Y-%m-%dT%H:%M:%S.000000Z"] }
+        let patch := LeaseKeeper.releasePatch identity l.resourceVersion past.stdout.trim
+        match ← kubectl ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch] with
+        | .ok _ => return true
+        | .error e => IO.eprintln s!"[flare-operator] lease release: patch failed ({e}) (attempt {i + 1}/{attempts})"
+      catch e =>
+        IO.eprintln s!"[flare-operator] lease release: error ({e}) (attempt {i + 1}/{attempts})"
+  return false
 
 /-- Acquire an expired lease using JSON Patch with test-and-set.
 

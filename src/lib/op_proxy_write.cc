@@ -39,7 +39,8 @@ op_proxy_write::op_proxy_write(shared_connection c, string ident, binary_header:
 		op(c, ident, opcode),
 		_cluster(cl),
 		_storage(st),
-		_in_write_section(false) {
+		_in_write_section(false),
+		_decides_write(false) {
 }
 
 /**

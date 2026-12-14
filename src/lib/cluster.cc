@@ -2365,6 +2365,10 @@ reroute:
 			stats_object->master_wait_end(true);
 		}
 		op->set_in_write_section(true);
+		// the deciding node: a client's write (direct, or proxied by a replica of
+		// this cluster) is held to the accepted maximum here; a request marked by
+		// another cluster is a replicated change and is not
+		op->set_decides_write(!op->is_proxy_request() || local_proxy_request);
 		return proxy_request_continue;
 	}
 
@@ -2494,6 +2498,20 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 	proxy.push_back(this->_node_key);
 	shared_queue_proxy_write q(new queue_proxy_write(this, this->_storage, proxy, e, op->get_ident()));
 	q->set_post_proxy(true);
+	// who wrote it, for the line logged when a forward is dropped
+	{
+		string origin;
+		const connection_tcp* octp = dynamic_cast<const connection_tcp*>(op->get_connection().get());
+		const string peer = octp ? octp->get_peer() : string("");
+		if (peer.empty()) {
+			origin = "internal: no accepted tcp peer (op=" + op->get_ident() + ")";
+		} else if (op->is_proxy_request()) {
+			origin = "proxied by another node of the cluster, peer=" + peer + ", via=" + util::vector_join<string>(op->get_proxy(), ",");
+		} else {
+			origin = "client peer=" + peer;
+		}
+		q->set_origin(origin, sync);
+	}
 
 	partition& p_tmp = (is_prepare && p_prepare.master.node_key == this->_node_key) ? p_prepare : p;
 	for (vector<partition_node>::iterator it = p_tmp.slave.begin(); it != p_tmp.slave.end(); it++) {
@@ -2507,6 +2525,7 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 			// (with continuous replication the follower fills it from the WAL).
 			// Rate-limited: at the cap this fires for every write.
 			stats_object->increment_proxy_write_dropped(it->node_key);
+			q->log_drop("enqueue-failed", it->node_key, NULL, "the forward was not queued (thread exiting/reused or queue limit)");
 			static AtomicCounter dropped_logged(0);
 			if (dropped_logged.incr() % 1000 == 1) {
 				log_warning("enqueue failed (node_key=%s) -> forward dropped (logged every 1000th)", it->node_key.c_str());

@@ -26,6 +26,7 @@
  *
  *	$Id$
  */
+#include <sstream>
 #include <boost/lexical_cast.hpp>
 #include "app.h"
 #include "op_set.h"
@@ -41,7 +42,8 @@ namespace flare {
  *	ctor for op_set
  */
 op_set::op_set(shared_connection c, cluster* cl, storage* st):
-		op_proxy_write(c, "set", binary_header::opcode_set, cl, st) {
+		op_proxy_write(c, "set", binary_header::opcode_set, cl, st),
+		_too_large(false) {
 	this->_behavior = 0;
 }
 
@@ -49,7 +51,8 @@ op_set::op_set(shared_connection c, cluster* cl, storage* st):
  *	ctor for op_set
  */
 op_set::op_set(shared_connection c, string ident, binary_header::opcode opcode, cluster* cl, storage* st):
-		op_proxy_write(c, ident, opcode, cl, st) {
+		op_proxy_write(c, ident, opcode, cl, st),
+		_too_large(false) {
 	this->_behavior = 0;
 }
 
@@ -76,11 +79,32 @@ int op_set::_parse_text_server_parameters() {
 		return -1;
 	}
 
-	if (this->_entry.parse(p, this->get_ident() == "cas" ? storage::parse_type_cas : storage::parse_type_set) < 0) {
-		delete[] p;
-		return -1;
+	const int parsed = this->_entry.parse(p, this->get_ident() == "cas" ? storage::parse_type_cas : storage::parse_type_set);
+	const bool over_protocol = parsed < 0 && this->_entry.size > storage::entry::max_data_size;
+	if (over_protocol) {
+		// the options were not parsed: look for noreply in the line
+		istringstream line(p);
+		string word;
+		for (int i = 0; line >> word; i++) {
+			if (i >= 4 && word == "noreply") {
+				this->_entry.option |= storage::option_noreply;
+			}
+		}
 	}
 	delete[] p;
+	if (over_protocol || (parsed == 0 && this->_is_over_client_limit())) {
+		// A value over the limit (over the protocol limit for every sender,
+		// over the client limit for a request that is not marked as proxied,
+		// see _is_over_client_limit): the data is not read, not even to read
+		// it off, so a huge or invalid length holds no worker. It is answered
+		// from _run_server and the connection is closed after the answer.
+		this->_too_large = true;
+		this->_shutdown_request = true;
+		return 0;
+	}
+	if (parsed < 0) {
+		return -1;
+	}
 
 	// data (+2 -> "\r\n")
 	if (this->_connection->readsize(this->_entry.size + 2, &p) < 0) {
@@ -111,8 +135,38 @@ int op_set::_parse_binary_request(const binary_request_header& header, const cha
 	return -1;
 }
 
+bool op_set::_is_over_client_limit() {
+	// A request marked as proxied comes from another node: a replica's forward
+	// of a change its master accepted, a replica's relay of a client write, or
+	// another cluster's replication. The old protocol limit holds for it here;
+	// the master that DECIDES the write holds it to the client limit at
+	// storage (behavior_cap_value, see _run_server), where an append's merged
+	// size is known.
+	return !this->is_proxy_request() && this->_entry.size > storage::entry::max_client_data_size;
+}
+
+bool op_set::_refuse_binary_body(const binary_request_header& header) {
+	// the value is what the body holds besides the extras and the key; a
+	// binary request is never marked as proxied
+	const uint64_t body = header.get_total_body_length();
+	const uint64_t other = static_cast<uint64_t>(header.get_extras_length()) + header.get_key_length();
+	if (body > other && body - other > storage::entry::max_client_data_size) {
+		this->_too_large = true;
+		return true;
+	}
+	return false;
+}
+
 int op_set::_run_server() {
 	stats_object->increment_cmd_set();
+
+	if (this->_too_large || this->_is_over_client_limit()) {
+		// before anything is stored or forwarded
+		if (this->_entry.option & storage::option_noreply) {
+			return 0;
+		}
+		return this->_send_result(result_server_error, "object too large for cache");
+	}
 
 	// pre-proxy (proxy if node is not master in request-partition)
 	shared_queue_proxy_write q;
@@ -179,7 +233,13 @@ int op_set::_run_server() {
 	{
 		storage_access_info info = { this->_thread };
 		time_watcher_scoped_observer ob(info);
-		retcode = this->_storage->set(this->_entry, r_storage, this->_behavior);
+		// the deciding master holds the write to the client limit; a replica's
+		// apply (a forward from its master) does not
+		int behavior = this->_behavior;
+		if (this->decides_write()) {
+			behavior |= storage::behavior_cap_value;
+		}
+		retcode = this->_storage->set(this->_entry, r_storage, behavior);
 	}
 	if (stats_object->diag_enabled() && this->is_proxy_request()) {
 		stats_object->diag_incr("recv_proxied_set:local rc=" + boost::lexical_cast<string>(retcode)
@@ -187,6 +247,14 @@ int op_set::_run_server() {
 	}
 	if (retcode < 0) {
 		return this->_send_result(result_server_error, this->_storage->is_restore_reserved() ? "restore_in_progress" : "i/o error");
+	}
+	if (r_storage == storage::result_too_large) {
+		// an append/prepend whose merged value would be over the limit (or a
+		// proxied set over it): the stored value is unchanged
+		if (this->_entry.option & storage::option_noreply) {
+			return 0;
+		}
+		return this->_send_result(result_server_error, "object too large for cache");
 	}
 	if (r_storage == storage::result_stored) {
 		stats_object->increment_total_items();

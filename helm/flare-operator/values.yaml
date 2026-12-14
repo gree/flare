@@ -91,6 +91,12 @@ metricsPort: 9090
 # Health check port
 healthPort: 8080
 
+# The operator lists other workloads' pods a page at a time, so its memory does
+# not grow with the number or size of the pods in the cluster (before that it
+# parsed every pod of the cluster as one JSON tree: ~320 MB of Json for 1000
+# pods of ~60 KB). Measure with scripts/measure-operator-pod-list.sh. This
+# limit is kept: no in-cluster measurement of the operator's own baseline
+# supports lowering it.
 resources:
   limits:
     cpu: 500m

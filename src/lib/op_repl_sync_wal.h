@@ -157,8 +157,31 @@ public:
 	// A group is one exclusive window of the apply lock.
 	void set_apply_group(size_t batches, size_t bytes) { this->_group_batches = batches; this->_group_bytes = bytes; }
 #endif
-	static const size_t kMinWireBatchBytes;
-	static const size_t kMaxWireBatchBytes;
+	static const size_t kMinWireBatchBytes = 12;
+	static const size_t kMaxWireBatchBytes = static_cast<size_t>(1) << 30;
+	// Slice bounds of the catch-up. The server never builds more than
+	// kServerMaxSliceBytes of WAL for one request, whatever the client asks
+	// (an unbounded request, 0, included); the catch-up asks for
+	// kCatchUpSliceBytes. A batch is never split, so one slice can exceed the
+	// bound by its last batch.
+	//
+	// THE BOUND (hard): the sender holds at most one slice plus ONE write.
+	// One write is at most storage::entry::max_client_data_size (256 MiB, the
+	// value a master accepts from a client, an append/prepend result included)
+	// plus its metadata (key, header, RocksDB's write-group merge, default
+	// max_write_batch_group_size_bytes ~1 MiB). So the sender holds at most
+	// kServerMaxSliceBytes + 256 MiB + metadata, which is below the receiver's
+	// kMaxWireBatchBytes wire limit: a batch the sender keeps is never one the
+	// receiver refuses (no full re-copy because of a too-large batch). A write
+	// applied by a replica, dump or WAL path is not held to the 256 MiB (a
+	// replica keeps what an older master accepted, up to the 2 GiB protocol
+	// limit); such a batch is served by WAL when it is under the wire limit.
+	static const uint64_t kServerMaxSliceBytes = 256ULL * 1024 * 1024;
+	static const uint64_t kCatchUpSliceBytes;
+	// the byte bound the server applies to a request for `requested` (0 = unbounded)
+	static uint64_t clamp_slice_bytes(uint64_t requested);
+	// a test lowers the cap to see it applied without writing 256 MB; 0 restores the default
+	static void set_server_max_slice_bytes_for_test(uint64_t bytes);
 	static const size_t kApplyGroupBatches;
 	static const size_t kApplyGroupBytes;
 	op_repl_sync_wal(shared_connection c, storage* st);

@@ -35,6 +35,27 @@ def redemoteWhy (e : FlareOperator.Handover.Entry) (classOk : Bool) (src : Histo
   else if !classOk then some "its promotion class is forbidden or unknown (not accepted by the handover's commit rule)"
   else HistoryContinuation.excluded src src.latestSeq src.latestSeq r
 
+/-- The one-map drain of an old master that is terminating and still
+    reachable while the partition has only its Master/Down placeholder (an
+    ordered handover that used up its attempts: no V1' goes to a terminating
+    master, d32a0896, so the placeholder stays). The replica cannot read R3
+    `eligible` against it (the map names no master), so the drain takes the
+    replica only on the evidence the handover's own re-demote asks of it
+    (`redemoteWhy`): the old master answers and is not the master any more
+    (`oldRole`: V1 applied, it writes nothing), its last sequence L is the
+    replica's WAL cursor, same source epoch and master_id, nothing in flight
+    from it, an Active Ready slave with a complete binding, and a promotion
+    class the handover's commit rule accepts (`classOk`: never forbidden or
+    unknown; the history is the recorded last master's). `none` = accepted. -/
+def placeholderDrainWhy (oldRole : Option String) (classOk : Bool) (src : HistoryContinuation.SourceObs)
+    (r : HistoryContinuation.ReplicaObs) : Option String :=
+  match oldRole with
+  | none => some "the old master's own role is unreadable"
+  | some "master" => some "the old master still reports itself the master (the demote map is not applied on it)"
+  | some _ =>
+    if !classOk then some "its promotion class is forbidden or unknown (not accepted by the handover's commit rule)"
+    else HistoryContinuation.excluded src src.latestSeq src.latestSeq r
+
 def redemoteAccepts (e : FlareOperator.Handover.Entry) (classOk : Bool) (src : HistoryContinuation.SourceObs)
     (r : HistoryContinuation.ReplicaObs) : Bool :=
   (redemoteWhy e classOk src r).isNone

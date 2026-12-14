@@ -7,6 +7,20 @@ package flare_operator where
     ⟨`autoImplicit, false⟩
   ]
 
+/-- The SIGTERM flag of the leader (c/sigterm.c, Operator/Sigterm.lean): the
+    handler only sets a flag, the leader loop releases its lease at a safe
+    boundary. Linked into every executable of the package. -/
+target sigterm.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "sigterm.o"
+  let srcJob ← inputTextFile <| pkg.dir / "c" / "sigterm.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  buildO oFile srcJob weakArgs #["-fPIC"] "cc" getLeanTrace
+
+extern_lib libflaresigterm pkg := do
+  let ffiO ← sigterm.o.fetch
+  let name := nameToStaticLib "flaresigterm"
+  buildStaticLib (pkg.nativeLibDir / name) #[ffiO]
+
 /-- The operator: every module but the E2E harness (FlareOperator.E2E is
     its own library below) and FlareOperator.Main, the root of the executable
     flare_operator. Main is not in this library: as a library module and as an
@@ -57,6 +71,12 @@ lean_lib FlareOperatorTests where
 /-- Executable unit checks for the pure decision code (see UnitTests.lean). -/
 lean_exe flare_unit where
   root := `FlareOperatorTests.UnitTests
+  moreLeancArgs := #["-O0"]
+
+/-- Peak memory of the operator's pod listing against a fake kubectl
+    (scripts/measure-operator-pod-list.sh). Prints; asserts nothing. -/
+lean_exe flare_podlist_probe where
+  root := `FlareOperatorTests.PodListProbe
   moreLeancArgs := #["-O0"]
 
 /-- history-tracking 10: deterministic replay of the promotion decision

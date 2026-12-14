@@ -551,6 +551,11 @@ structure WindowPrecommit where
 
 initialize windowPrecommitRef : IO.Ref (List WindowPrecommit) ← IO.mkRef []
 
+/-- The successor a replacement commit replaces (`Entry.fencedOut`: its stop is
+    proven or declared): not a present master for the R3 markers of the
+    replacement's commit-time read (PromotionEvidence.presentMasterAtCommit).
+    Set right before commitPromote, empty for any other commit. -/
+initialize handoverFencedOutRef : IO.Ref (List String) ← IO.mkRef []
 /-- A3b: the replacement of a stopped successor promotes a replica that
     COMMITTED the continued history (key, master_id, E'): the authoritative
     history still names E, so the commit-time reading says "rejoining"; this

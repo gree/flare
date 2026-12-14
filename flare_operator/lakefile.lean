@@ -73,6 +73,12 @@ lean_exe flare_unit where
   root := `FlareOperatorTests.UnitTests
   moreLeancArgs := #["-O0"]
 
+/-- Peak memory of the operator's pod listing against a fake kubectl
+    (scripts/measure-operator-pod-list.sh). Prints; asserts nothing. -/
+lean_exe flare_podlist_probe where
+  root := `FlareOperatorTests.PodListProbe
+  moreLeancArgs := #["-O0"]
+
 /-- history-tracking 10: deterministic replay of the promotion decision
     (docs/analysis-rc67-matrix-failures-2026-10-15.md). Prints; asserts nothing. -/
 lean_exe ht10_replay where

@@ -191,6 +191,10 @@ structure ClusterConfig where
   /-- nodeReplacement.unschedulableSwitchSeconds (keep → reseed after this) -/
   nodeReplacementSwitchSeconds : Nat := 60
   tlsSidecarImage : String := "alpine/socat:1.8.0.0"
+  /-- The operator container's memory limit. The default is a ceiling the
+      suites never reach (see `operatorDeploymentYaml`); a suite that measures
+      the operator's memory sets the chart's own default instead. -/
+  operatorMemoryLimit : String := "1Gi"
   deriving Repr
 
 /-- Image tag used for the flared container in this cluster. -/
@@ -412,7 +416,7 @@ spec:
             limits:
               cpu: 500m
               # ceiling, not a reservation - see operatorDeploymentYaml
-              memory: 1Gi{guardSidecar}
+              memory: {cfg.operatorMemoryLimit}{guardSidecar}
 ---
 apiVersion: v1
 kind: Service

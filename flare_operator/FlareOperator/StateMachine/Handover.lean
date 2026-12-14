@@ -604,6 +604,55 @@ def drainPending (e : Entry) (o : Obs) : String :=
   if parts.isEmpty then "" else
     s!"{String.intercalate ", " parts}; map version applied {num o.oldMapVersion} (V1 {num e.v1})"
 
+/-- The backlog of forwards to the successor (the old master's
+    `proxy_write_in_flight[successor]`) below which V1 may start. The window's
+    own drain waits for whatever is queued at V1; the backlog of a successor
+    that was just recreated and is catching up drained at ~7500/s in the
+    observed run, so 1000 forwards cost the window ~130 ms at most and a
+    steady-state queue of a loaded master stays below it. -/
+def preDrainThreshold : Nat := 1000
+
+/-- The bound (ms) of the wait for that backlog before V1. -/
+def preDrainBoundMs : Nat := 30000
+
+/-- What the pre-V1 drain decides on one reading. -/
+inductive PreDrain where
+  | proceed  -- the backlog is small (or unreadable: the window's drain decides): start V1
+  | wait     -- above the threshold and the bound has not passed: the old master keeps serving, read again
+  | bound    -- still above it at the bound: go on as without a pre-drain (V1 + the window's drain, Th unchanged)
+  deriving BEq, Repr
+
+/-- The pre-drain's decision. A precondition for starting V1 later only: it
+    changes neither the drain proof, Th nor the promotion gates. -/
+def preDrain (inFlight : Option Nat) (waitedMs : Nat) : PreDrain :=
+  match inFlight with
+  | none => .proceed
+  | some n =>
+    if n <= preDrainThreshold then .proceed
+    else if waitedMs >= preDrainBoundMs then .bound
+    else .wait
+
+/-- Read the backlog again every `drainRereadMs` while the decision is `wait`
+    (`more` ends the reads for this tick, its own budget; the count is capped
+    by the bound / interval). Returns the decision, the last reading and the
+    number of fresh readings taken; a caller that took any must decide again
+    on a fresh pass (everything else it read before the wait is stale). -/
+def preDrainReads {m : Type → Type} [Monad m] (first : Option Nat) (startMs : Nat)
+    (now : m Nat) (fresh : m (Option Nat)) (pause : m Unit) (more : m Bool) :
+    m (PreDrain × Option Nat × Nat) := do
+  let mut cur := first
+  let mut reads := 0
+  let mut fuel := preDrainBoundMs / drainRereadMs + 1
+  let mut d := preDrain cur ((← now) - startMs)
+  while d == .wait && fuel > 0 do
+    fuel := fuel - 1
+    if !(← more) then break
+    pause
+    cur ← fresh
+    reads := reads + 1
+    d := preDrain cur ((← now) - startMs)
+  return (d, cur, reads)
+
 /-- `stepChain`, and while the entry stays draining with nothing to send (the
     drain not proven on the reading) the old master is read again after
     `pause` (a short interval) instead of waiting for the next tick: each

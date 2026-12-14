@@ -152,6 +152,59 @@ private def rereadResults : List (String × Bool) := Id.run do
                 && has "map version applied 0 (V1 42)" && (drainPending draining (okObs 1300)) == "")]
   return r
 
+/-- The pre-V1 drain (flare-handover-window-2s): V1 waits, outside the window,
+    for the backlog of forwards to the successor to fall; it only delays V1. -/
+private def preDrainResults : List (String × Bool) := Id.run do
+  let thr := preDrainThreshold
+  -- a scripted old master: the readings, a clock that moves 100 ms per pause, a budget of reads
+  let run := fun (first : Option Nat) (script : List (Option Nat)) (budget : Nat) (start : Nat) =>
+    let st : StateM (List (Option Nat) × Nat × Nat) _ :=
+      preDrainReads first start
+        (do let (_, t, _) ← get; pure t)
+        (do
+          let (l, t, m) ← get
+          match l with
+          | x :: rest => set (rest, t, m); pure x
+          | [] => pure (match script.getLast? with | some x => x | none => first))
+        (modify fun (l, t, m) => (l, t + drainRereadMs, m))
+        (do let (l, t, m) ← get; set (l, t, m + 1); pure (m < budget))
+    st.run (script, start, 0)
+  let mut r : List (String × Bool) := []
+  -- the decision
+  r := r ++ [("pre-drain: at or below the threshold, or unreadable, V1 starts; above it waits; at the bound goes on",
+              preDrain (some 0) 0 == .proceed && preDrain (some thr) 0 == .proceed && preDrain none 0 == .proceed
+                && preDrain (some (thr + 1)) 0 == .wait && preDrain (some 11709) (preDrainBoundMs - 1) == .wait
+                && preDrain (some 11709) preDrainBoundMs == .bound && preDrain (some 5) preDrainBoundMs == .proceed)]
+  -- already small: no read, no pause
+  let ((d1, l1, n1), (_, t1, _)) := run (some 20) [some 0] 100 5000
+  r := r ++ [("pre-drain: a small backlog at the first reading starts V1 at once (no re-read, no pause)",
+              d1 == .proceed && l1 == some 20 && n1 == 0 && t1 == 5000)]
+  -- waits while above, proceeds when below (the observed fall 11709 -> 2519 -> small)
+  let ((d2, l2, n2), (_, t2, _)) := run (some 11709) [some 8000, some 2519, some 900] 100 5000
+  r := r ++ [("pre-drain: waits (re-reading every 100 ms) while above the threshold and proceeds at the first reading below it",
+              d2 == .proceed && l2 == some 900 && n2 == 3 && t2 == 5000 + 3 * drainRereadMs)]
+  -- the bound
+  let ((d3, l3, n3), _) := run (some 11709) [some 11000] 100000 5000
+  r := r ++ [("pre-drain: still above at the bound → the bound decision (V1 goes on as today); the reads stop at the bound",
+              d3 == .bound && l3 == some 11000 && n3 == preDrainBoundMs / drainRereadMs)]
+  -- the caller's per-tick budget ends the reads: still waiting, nothing decided
+  let ((d4, _, n4), _) := run (some 11709) [some 9000] 2 5000
+  r := r ++ [("pre-drain: the per-tick budget ends the reads with the wait undecided (the next tick reads everything afresh)",
+              d4 == .wait && n4 == 2)]
+  -- an unreadable fresh reading does not hold V1
+  let ((d5, _, n5), _) := run (some 5000) [none] 100 5000
+  r := r ++ [("pre-drain: an unreadable reading starts V1 (the drain in the window decides, as before)", d5 == .proceed && n5 == 1)]
+  -- the pre-drain changes nothing of the proof: the step that sends V1 and the drain conditions are the same
+  let o : Obs := { okObs 1200 with inFlightToSuccessor := some 11709 }
+  let (e6, a6) := step {} fresh o
+  let (e7, a7) := step {} fresh { o with inFlightToSuccessor := some 0 }
+  let drainE := { e6 with phase := .draining, v1 := some 42 }
+  r := r ++ [("pre-drain: step's V1 decision does not depend on the backlog; the drain proof still requires it to be 0 (Th unchanged)",
+              e6.phase == .demoting && a6 == .send && e7.phase == .demoting && a7 == .send
+                && drainPending drainE { o with oldMapVersion := some 42 } != ""
+                && drainPending drainE { okObs 1200 with oldMapVersion := some 42, inFlightToSuccessor := some 0, oldBoot := some 7 } == "")]
+  return r
+
 /-- A3b (addendum 2 §3, 4, 5): recovery from a partial commit, a stopped
     successor and an unknown outcome. -/
 private def recoveryResults : List (String × Bool) := Id.run do
@@ -933,6 +986,7 @@ def results : List (String × Bool) := Id.run do
   r := r ++ recoveryResults
   r := r ++ chainResults
   r := r ++ rereadResults
+  r := r ++ preDrainResults
   return r
 
 end FlareOperator.UnitTestsHandover

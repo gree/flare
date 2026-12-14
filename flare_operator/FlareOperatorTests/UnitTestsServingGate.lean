@@ -3,6 +3,7 @@
   (StateMachine/ServingGate.lean). Called from UnitTests.run.
 -/
 import FlareOperator.StateMachine.ServingGate
+import FlareOperator.E2E.Setup
 
 namespace FlareOperator.UnitTestsServingGate
 
@@ -182,6 +183,11 @@ def results : List (String × Bool) :=
         && patchRefusedByTest "Error from server (Conflict): the object has been modified" == true
         && patchRefusedByTest "Unable to connect to the server: dial tcp: connection refused" == false
         && patchRefusedByTest "Error from server (Forbidden): pods is forbidden" == false),
+   ("partition Service (harness, as the chart): the master's pod stays an endpoint while not Ready, and only the pod-name selector picks it (no serving label)",
+      let y := FlareOperator.E2E.Setup.partitionServiceYaml { name := "c" } 0
+      (y.splitOn "publishNotReadyAddresses: true").length == 2
+        && (y.splitOn "statefulset.kubernetes.io/pod-name: c-nodes-0").length == 2
+        && (y.splitOn "serving").length == 1),
    ("serving off: the label retries fit far inside the handover wait the preStop's reply allows",
       servingOffLabelAttempts * servingOffLabelRetryMs * 8 <= servingOffHandoverWaitMs)]
 

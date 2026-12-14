@@ -768,6 +768,10 @@ metadata:
   name: {cfg.name}-{partIdx}
   namespace: {cfg.«namespace»}
 spec:
+  # as the chart's <cluster>-<p>: the master's pod stays an endpoint while it
+  # is not Ready (a preStop that could not reach the operator fails readiness
+  # at once; nobody can re-point the Service until a leader is back)
+  publishNotReadyAddresses: true
   selector:
     statefulset.kubernetes.io/pod-name: {cfg.name}-nodes-0
   ports:

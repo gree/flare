@@ -8,17 +8,24 @@ package flare_operator where
   ]
 
 /-- The operator: every module but the E2E harness (FlareOperator.E2E is
-    its own library below). A new top-level directory under FlareOperator/
-    is listed here. -/
+    its own library below) and FlareOperator.Main, the root of the executable
+    flare_operator. Main is not in this library: as a library module and as an
+    executable root it was elaborated twice in one build ("Built
+    FlareOperator.Main" twice), the library's Main:c.o has no `main`, and a
+    compiler cache could store an object of a Main.c read while it was being
+    rewritten (an empty object under the full file's key: `undefined reference
+    to main` at link). Nothing imports Main. A new top-level directory under
+    FlareOperator/ is listed here. -/
 @[default_target]
 lean_lib FlareOperator where
-  globs := #[.one `FlareOperator.Main, .one `FlareOperator.Kubectl, .one `FlareOperator.TcpServer,
+  globs := #[.one `FlareOperator.Kubectl, .one `FlareOperator.TcpServer,
     .submodules `FlareOperator.Crypto, .submodules `FlareOperator.Flare,
     .submodules `FlareOperator.Health, .submodules `FlareOperator.K8s,
     .submodules `FlareOperator.Metrics, .submodules `FlareOperator.Migration,
     .submodules `FlareOperator.Operator, .submodules `FlareOperator.Repro,
     .submodules `FlareOperator.Server, .submodules `FlareOperator.StateMachine]
 
+@[default_target]
 lean_exe flare_operator where
   root := `FlareOperator.Main
 

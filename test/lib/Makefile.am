@@ -67,12 +67,13 @@ noinst_LTLIBRARIES =	\
 	test_time_util.la \
 	test_util.la	\
 	test_file_coordinator.la \
-	test_time_watcher.la
+	test_time_watcher.la	\
+	test_snapshot_reader.la
 if ENABLE_KYOTOCABINET
 noinst_LTLIBRARIES += test_storage_kch.la
 endif
 if ENABLE_ROCKSDB
-noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la
+noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la
 endif
 if ENABLE_ZOOKEEPER
 noinst_LTLIBRARIES += test_zookeeper_coordinator.la test_zookeeper_lock.la
@@ -112,6 +113,7 @@ endif
 if ENABLE_ROCKSDB
 test_storage_rocksdb_la_SOURCES	= test_storage_rocksdb.cc common_storage_tests.cc connection_iostream.cc mock_storage.cc
 test_wal_standby_la_SOURCES	= test_wal_standby.cc connection_iostream.cc
+test_op_history_la_SOURCES	= test_op_history.cc connection_iostream.cc mock_cluster.cc
 endif
 test_key_resolver_modular_la_SOURCES	= test_key_resolver_modular.cc
 test_op_la_SOURCES	= test_op.cc connection_iostream.cc
@@ -158,6 +160,7 @@ test_standby_dial_la_SOURCES	= test_standby_dial.cc
 test_standby_retire_la_SOURCES	= test_standby_retire.cc
 test_standby_hold_la_SOURCES	= test_standby_hold.cc
 test_copy_protection_la_SOURCES	= test_copy_protection.cc
+test_snapshot_reader_la_SOURCES	= test_snapshot_reader.cc
 test_handler_reconstruction_la_SOURCES	= test_handler_reconstruction.cc mock_cluster.cc
 test_copy_switch_la_SOURCES	= test_copy_switch.cc
 test_signal_interrupt_la_SOURCES	= test_signal_interrupt.cc

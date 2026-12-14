@@ -33,6 +33,10 @@ structure Candidate where
   revision : String
   ready : Bool
   terminating : Bool
+  /-- armed for the durable live-key count but not yet `ready`: it needs ONE restart to
+      build its counter (StateMachine/CountEnable). Replaced exactly like an outdated
+      pod: non-masters first, a master last through the ordered handover. -/
+  armDue : Bool := false
   deriving Repr, BEq, Inhabited
 
 inductive Decision where
@@ -52,6 +56,11 @@ def Decision.label : Decision → String
 /-- The pods created from another revision than `updateRev`. -/
 def outdated (updateRev : String) (pods : List Candidate) : List Candidate :=
   pods.filter fun p => !p.revision.isEmpty && p.revision != updateRev
+
+/-- The pods to replace: not on the update revision, or armed and waiting for the
+    restart that builds the durable counter. -/
+def due (updateRev : String) (pods : List Candidate) : List Candidate :=
+  pods.filter fun p => (!updateRev.isEmpty && !p.revision.isEmpty && p.revision != updateRev) || p.armDue
 
 /-- The pods whose revision is not known (no controller-revision-hash label):
     never deleted, and the rollout does not call itself done while any is
@@ -98,12 +107,12 @@ def handOverFirst (d : Decision) (masterKeys : List String) : Decision × Option
     replacement's replica settles first). -/
 def decide (updateRev : String) (pods : List Candidate) (masterKeys : List String)
     (stablePasses needPasses : Nat) : Decision :=
-  let old := outdated updateRev pods
+  let old := due updateRev pods
   let unknown := unknownRevision pods
-  if updateRev.isEmpty then .idle "the StatefulSet has no update revision"
+  if updateRev.isEmpty && !pods.any (·.armDue) then .idle "the StatefulSet has no update revision"
   else if !unknown.isEmpty then
     .wait s!"the revision of {unknown.map (·.name)} is not known (no controller-revision-hash): nothing is replaced and the rollout is not done until it is"
-  else if old.isEmpty then .idle "every pod is on the update revision"
+  else if old.isEmpty then .idle "every pod is on the update revision and none waits to build its counter"
   else if pods.any (·.terminating) then .wait "a pod is terminating"
   else if stablePasses < needPasses then .wait s!"the cluster has been stable for {stablePasses} of {needPasses} pass(es)"
   else
@@ -116,7 +125,7 @@ def decide (updateRev : String) (pods : List Candidate) (masterKeys : List Strin
       | none, some _ => false
       | none, none => a.name > b.name)).toList
     match byName (old.filter fun p => !masterKeys.contains p.nodeKey) with
-    | c :: _ => .delete c s!"{old.length} pod(s) not on revision {updateRev}; not a master first"
+    | c :: _ => .delete c s!"{old.length} pod(s) not on revision {updateRev} or armed for the durable count; not a master first"
     | [] =>
       match byName old with
       | c :: _ => .delete c s!"only master(s) left to replace; the ordered handover moves its partition"

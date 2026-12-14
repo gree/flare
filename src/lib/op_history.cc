@@ -3,20 +3,23 @@
  *
  *	implementation of gree::flare::op_history (see the header)
  */
+#include "app.h"
 #include "op_history.h"
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
 #endif
 
 #include <cstdlib>
+#include <unistd.h>
 #include <sstream>
 
 namespace gree {
 namespace flare {
 
-op_history::op_history(shared_connection c, storage* st):
+op_history::op_history(shared_connection c, storage* st, cluster* cl):
 		op(c, "history"),
-		_storage(st) {
+		_storage(st),
+		_cluster(cl) {
 }
 
 op_history::~op_history() {
@@ -52,6 +55,14 @@ int op_history::_parse_text_server_parameters() {
 	if (op == "prepare" && n == 10) return 0;
 	if (op == "discard" && n == 2) return 0;
 	if (op == "arm" && n == 3) return 0;
+	// the 100 ms window (docs/design-handover-window-100ms.md): every one carries
+	// the leader generation g
+	if (op == "fence_install" && n == 2) return 0;
+	if (op == "open" && n == 14) return 0;
+	if (op == "fence_report" && n == 6) return 0;
+	if (op == "seal" && n == 12) return 0;
+	if (op == "arm" && n == 4) return 0;
+	if (op == "discard" && n == 3) return 0;
 	return -1;
 }
 
@@ -64,6 +75,18 @@ int op_history::_run_server() {
 	const vector<string>& a = this->_args;
 	string result;
 	ostringstream extra;
+	const bool g_form = a[0] == "fence_install" || a[0] == "open" || a[0] == "fence_report" || a[0] == "seal"
+		|| (a[0] == "arm" && a.size() == 4) || (a[0] == "discard" && a.size() == 3);
+	if (g_form) {
+		return this->_run_server_window(rdb);
+	}
+	if (rdb->get_fence_gen() > 0) {
+		// a leader generation is installed: an operation without one is a stale
+		// (or old) operator's, whatever it asks
+		string line = "STAT history_result refused:gen_required\r\n";
+		this->_connection->write(line.c_str(), line.size());
+		return this->_send_result(result_end);
+	}
 	if (a[0] == "promote_prepare") {
 		uint64_t partition = 0, deadline = 0;
 		if (!u64(a[2], partition) || !u64(a[4], deadline)) {
@@ -115,6 +138,224 @@ int op_history::_run_server() {
 	return this->_send_result(result_server_error, "not_compiled");
 #endif
 }
+
+#ifdef HAVE_LIBROCKSDB
+namespace {
+string dash(const string& s) {
+	return s == "-" ? string("") : s;
+}
+
+void put_record(ostringstream& o, const storage_rocksdb::pending_history& p) {
+	o << "STAT history_phase " << p.phase << "\r\n"
+		<< "STAT history_gen " << p.gen << "\r\n"
+		<< "STAT history_from_epoch " << p.from_epoch << "\r\n"
+		<< "STAT history_to_epoch " << p.to_epoch << "\r\n"
+		<< "STAT history_seq " << p.seq << "\r\n"
+		<< "STAT history_master_id " << (p.master_id.empty() ? string("-") : p.master_id) << "\r\n"
+		<< "STAT history_armed " << p.armed_version << "\r\n";
+}
+
+void put_snapshot(ostringstream& o, const storage_rocksdb::fence_snapshot& f) {
+	o << "STAT fence_stored_gen " << f.stored_gen << "\r\n"
+		<< "STAT fence_phase " << f.phase << "\r\n"
+		<< "STAT fence_hid " << (f.hid.empty() ? string("-") : f.hid) << "\r\n"
+		<< "STAT fence_role " << (f.role.empty() ? string("-") : f.role) << "\r\n"
+		<< "STAT fence_record_gen " << f.record_gen << "\r\n"
+		<< "STAT fence_armed " << f.armed_version << "\r\n"
+		<< "STAT fence_seq " << f.seq << "\r\n"
+		<< "STAT fence_master_id " << (f.master_id.empty() ? string("-") : f.master_id) << "\r\n"
+		<< "STAT fence_from_epoch " << (f.from_epoch.empty() ? string("-") : f.from_epoch) << "\r\n"
+		<< "STAT fence_to_epoch " << (f.to_epoch.empty() ? string("-") : f.to_epoch) << "\r\n"
+		<< "STAT fence_epoch " << (f.epoch.empty() ? string("-") : f.epoch) << "\r\n"
+		<< "STAT fence_cursor " << f.cursor << "\r\n"
+		<< "STAT fence_latest_seq " << f.latest_seq << "\r\n"
+		<< "STAT fence_master_id_now " << (f.master_id_now.empty() ? string("-") : f.master_id_now) << "\r\n"
+		<< "STAT fence_incarnation " << (f.incarnation.empty() ? string("-") : f.incarnation) << "\r\n"
+		<< "STAT fence_done_hid " << (f.done_hid.empty() ? string("-") : f.done_hid) << "\r\n"
+		<< "STAT fence_done_gen " << f.done_gen << "\r\n"
+		<< "STAT fence_done_state " << (f.done_state.empty() ? string("-") : f.done_state) << "\r\n"
+		<< "STAT fence_done_epoch " << (f.done_epoch.empty() ? string("-") : f.done_epoch) << "\r\n";
+}
+
+// asked INSIDE the seal's exclusive section: the follower is connected and
+// applying, or has nothing to apply, and is not flagged for a rebuild
+bool follower_ok(void*) {
+	if (stats_object == NULL) {
+		return true;
+	}
+	const string st = stats_object->get_follow_record().state;
+	return st != "needs_rebuild" && st != "error";
+}
+}	// anonymous namespace
+
+int op_history::_run_server_window(storage_rocksdb* rdb) {
+	const vector<string>& a = this->_args;
+	string result;
+	ostringstream extra;
+	uint64_t g = 0;
+	if (a[0] == "fence_install") {
+		if (!u64(a[1], g)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		storage_rocksdb::fence_snapshot snap;
+		rdb->history_fence_install(g, snap, result);
+		if (result == "installed" || result == "already") {
+			put_snapshot(extra, snap);
+		} else {
+			extra << "STAT fence_stored_gen " << snap.stored_gen << "\r\n";
+		}
+	} else if (a[0] == "open") {
+		// open <role> <hid> <g> <part> <successor> <deadline> <left_master_id> <left_incarnation>
+		//   <leader_epoch> <from_epoch|-> <to_epoch|-> <expected_incarnation|-> <pod_uid|->
+		storage_rocksdb::open_args o;
+		o.role = a[1];
+		o.hid = a[2];
+		if (!u64(a[3], o.gen) || !u64(a[4], o.partition) || !u64(a[6], o.deadline_ms) || !u64(a[9], o.leader_epoch)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		o.successor = a[5];
+		o.left_master_id = a[7];
+		o.left_incarnation = a[8];
+		o.from_epoch = dash(a[10]);
+		o.to_epoch = dash(a[11]);
+		o.expected_incarnation = dash(a[12]);
+		o.pod_uid = dash(a[13]);
+		storage_rocksdb::pending_history out;
+		if (rdb->history_open(o, out, result) == 0) {
+			put_record(extra, out);
+		}
+	} else if (a[0] == "seal") {
+		// seal <hid> <g> <L> <left_master_id> <left_incarnation> <wait_ms> <commit_deadline>
+		//   <arm_version> <S|-> <master_id'|-> <pod_uid|->
+		storage_rocksdb::seal_args s;
+		s.hid = a[1];
+		if (!u64(a[2], s.gen) || !u64(a[3], s.last_lsn) || !u64(a[6], s.wait_ms) || !u64(a[7], s.commit_deadline_ms)
+				|| !u64(a[8], s.arm_version)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		s.left_master_id = a[4];
+		s.left_incarnation = a[5];
+		if (a[9] != "-") {
+			s.has_seq = true;
+			if (!u64(a[9], s.seq)) {
+				return this->_send_result(result_client_error, "bad number");
+			}
+			s.master_id = dash(a[10]);
+		}
+		s.pod_uid = dash(a[11]);
+		storage_rocksdb::pending_history out;
+		if (rdb->history_seal(s, out, result, follower_ok, NULL) == 0) {
+			put_record(extra, out);
+		}
+	} else if (a[0] == "arm") {
+		// arm <hid> <V> <g>
+		uint64_t v = 0;
+		if (!u64(a[2], v) || !u64(a[3], g)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		rdb->history_arm_g(a[1], g, v, result);
+	} else if (a[0] == "discard") {
+		// discard <hid> <g>
+		if (!u64(a[2], g)) {
+			return this->_send_result(result_client_error, "bad number");
+		}
+		rdb->history_discard_g(a[1], g, "discarded by the operator", result);
+	} else {
+		return this->_fence_report(rdb);
+	}
+	string line = "STAT history_result " + result + "\r\n" + extra.str();
+	this->_connection->write(line.c_str(), line.size());
+	return this->_send_result(result_end);
+}
+
+/**
+ *	fence_report <hid> <g> <part> <V1> <wait_ms>
+ *
+ *	Sent to the OLD master right after V1. In one answer: V1 is applied and this
+ *	node is no longer the partition's active master, what the forwards to the
+ *	replicas have done (waited for, on this side, up to wait_ms: no polling by
+ *	the operator), and the position L the successor and the replicas must reach.
+ */
+int op_history::_fence_report(storage_rocksdb* rdb) {
+	const vector<string>& a = this->_args;
+	uint64_t g = 0, partition = 0, v1 = 0, wait_ms = 0;
+	if (!u64(a[2], g) || !u64(a[3], partition) || !u64(a[4], v1) || !u64(a[5], wait_ms)) {
+		return this->_send_result(result_client_error, "bad number");
+	}
+	string result;
+	ostringstream extra;
+	do {
+		const uint64_t stored = rdb->get_fence_gen();
+		if (g == 0 || g < stored) {
+			result = "refused:stale_leader";
+			break;
+		}
+		if (g > stored) {
+			result = "refused:not_installed";
+			break;
+		}
+		if (this->_cluster == NULL || stats_object == NULL) {
+			result = "refused:not_supported";
+			break;
+		}
+		if (this->_cluster->get_node_map_version() < v1) {
+			result = "not_fenced:map_version";
+			break;
+		}
+		cluster::role r = cluster::role_proxy;
+		cluster::state st = cluster::state_active;
+		int own_partition = -1;
+		const bool known = this->_cluster->get_own_assignment(r, st, own_partition);
+		if (known && r == cluster::role_master && st == cluster::state_active && own_partition == (int)partition) {
+			result = "not_fenced:still_master";
+			break;
+		}
+		// the forwards (to the replicas, cross-cluster) this master queued are
+		// part of what L covers: wait until none is in flight
+		uint64_t forwarded = 0, crepl_in_flight = 0;
+		const uint64_t now0 = wal_pin::now_ms();
+		const uint64_t until = now0 + wait_ms;
+		bool drained = false;
+		for (;;) {
+			stats_object->get_repl_in_flight(forwarded);
+			stats_object->get_crepl_snapshot(crepl_in_flight);
+			if (forwarded == 0 && crepl_in_flight == 0) {
+				drained = true;
+				break;
+			}
+			const uint64_t now = wal_pin::now_ms();
+			if (now == 0 || now >= until) {
+				break;
+			}
+			usleep(500);
+		}
+		storage_rocksdb::fence_snapshot snap;
+		rdb->history_fence_snapshot(snap);
+		// the generation can have moved while this waited
+		if (!rdb->history_gen_is(g)) {
+			result = "refused:stale_leader";
+			break;
+		}
+		uint64_t failed = 0;
+		stats_object->get_proxy_write_failed(failed);
+		extra << "STAT fence_latest_seq " << snap.latest_seq << "\r\n"
+			<< "STAT fence_epoch " << (snap.epoch.empty() ? string("-") : snap.epoch) << "\r\n"
+			<< "STAT fence_master_id_now " << (snap.master_id_now.empty() ? string("-") : snap.master_id_now) << "\r\n"
+			<< "STAT fence_incarnation " << (snap.incarnation.empty() ? string("-") : snap.incarnation) << "\r\n"
+			<< "STAT fence_boot " << stats_object->get_reconstruction_record().boot_id << "\r\n"
+			<< "STAT fence_drained " << (drained ? 1 : 0) << "\r\n"
+			<< "STAT fence_in_flight " << forwarded << "\r\n"
+			<< "STAT fence_crepl_in_flight " << crepl_in_flight << "\r\n"
+			<< "STAT fence_proxy_write_dropped " << stats_object->get_proxy_write_dropped() << "\r\n"
+			<< "STAT fence_proxy_write_failed " << failed << "\r\n"
+			<< "STAT fence_node_map_version " << this->_cluster->get_node_map_version() << "\r\n";
+		result = drained ? "fenced" : "not_drained";
+	} while (0);
+	string line = "STAT history_result " + result + "\r\n" + extra.str();
+	this->_connection->write(line.c_str(), line.size());
+	return this->_send_result(result_end);
+}
+#endif	// HAVE_LIBROCKSDB
 
 }	// namespace flare
 }	// namespace gree

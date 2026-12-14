@@ -32,6 +32,7 @@ import FlareOperator.E2E.WithheldRetry
 import FlareOperator.E2E.Helpers
 import FlareOperator.Flare.Protocol
 import FlareOperator.E2E.PromotionTimeline
+import FlareOperator.E2E.AuthorityTimeline
 import FlareOperator.StateMachine.SourceEligibility
 import FlareOperator.StateMachine.RebuildConcurrency
 import FlareOperator.StateMachine.RedundantCopy
@@ -42,14 +43,18 @@ import FlareOperator.StateMachine.PromotionEvidence
 import FlareOperatorTests.UnitTestsHandover
 import FlareOperatorTests.UnitTestsRolling
 import FlareOperatorTests.UnitTestsAbsentWindow
+import FlareOperatorTests.UnitTestsHandoverWindow
+import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsRestartWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsCountGate
+import FlareOperatorTests.UnitTestsCountEnable
 import FlareOperatorTests.UnitTestsPlacement
 import FlareOperatorTests.UnitTestsFailover
 import FlareOperatorTests.UnitTestsNodeMove
 import FlareOperatorTests.UnitTestsNodeMoveVolume
 import FlareOperatorTests.UnitTestsMoveReadiness
+import FlareOperatorTests.UnitTestsServingGate
 import FlareOperatorTests.UnitTestsFence
 import FlareOperatorTests.UnitTestsPass
 
@@ -2623,6 +2628,23 @@ private def checkAuthoritativeHistory (ctx : Ctx) : IO Unit := do
   check ctx "history (supplement): an intent whose fromGen / fromHist is not the CURRENT record is refused; a record changed under a pending intent = HOLD at resolution"
     ((beginIntent st { i with fromGen := 2 }).isNone && (beginIntent st { i with fromHist := ⟨"M", "1:old"⟩ }).isNone
       && (match resolveIntent (withI.setPart 0 (.known { rec0 with gen := 9 } none)) i 12 ["t-11"] true (modern bS ⟨"M", "4:p"⟩ false) "t" with | (_, .held 0 _) => true | _ => false))
+  -- a legacy entry's re-handover after a takeover: the old leader's precomputation
+  -- left its intent pending; the fresh window's gates (the SAME gates) refuse
+  -- until that intent is dropped with the discarded old hid, then pass
+  let stale : Intent := { i with id := "t4294967305-p0-648038" }
+  let some withStale := beginIntent st stale | check ctx "history (re-handover): the old leader's intent is begun" false
+  let staleIds := windowIntentIds withStale 0 "s"
+  let afterDrop : Store := { withStale with intents := withStale.intents.filter fun x => !staleIds.contains x.id }
+  check ctx "history (re-handover after a takeover): the fresh window's intent is refused while the old leader's is pending, and begins once the discarded hid's intent is dropped"
+    (staleIds == ["t4294967305-p0-648038"]
+      && (beginIntent withStale { i with id := "t8589934596-p0-130359" }).isNone
+      && (beginIntent afterDrop { i with id := "t8589934596-p0-130359" }).isSome)
+  check ctx "history (re-handover after a takeover): the drop names only that partition's and that successor's intents; a real gate failure (a changed record, an unknown partition) still refuses the fresh intent"
+    (windowIntentIds withStale 1 "s" == [] && windowIntentIds withStale 0 "m" == []
+      && (beginIntent afterDrop { i with id := "t-n", fromGen := 2 }).isNone
+      && (beginIntent afterDrop { i with id := "t-n", fromHist := ⟨"M", "1:old"⟩ }).isNone
+      && (beginIntent (afterDrop.setPart 0 (.known { rec0 with gen := 9 } none)) { i with id := "t-n" }).isNone
+      && (beginIntent absent { i with id := "t-n" }).isNone)
   check ctx "history (supplement): a pending intent's id is NEVER dropped from the committed map (the last 16 otherwise)"
     (let many := (List.range 30).map (s!"t{·}")
      keepTransitions many ["t3"] == ["t3"] ++ (many.drop 14) && (keepTransitions many []).length == 16)
@@ -3429,6 +3451,60 @@ private def checkPromotionEvidence (ctx : Ctx) : IO Unit := do
     (FlareOperator.E2E.PromotionTimeline.parseTs "2026-10-08T04:31:08.5Z x" == some ("2026-10-08T04:31:08.500000000", "x")
       && FlareOperator.E2E.PromotionTimeline.parseTs "[flare-operator] x" == none
       && FlareOperator.E2E.PromotionTimeline.parseTs "2026-10-08T04:31:08Z x" == some ("2026-10-08T04:31:08.000000000", "x"))
+  -- topology-authority test 8 (CI 48990037068): the merged timeline and its verdict
+  check ctx "authority timeline: epoch milliseconds, across a day and a leap-year boundary"
+    (FlareOperator.E2E.AuthorityTimeline.toMs "1970-01-01T00:00:01.500000000" == some 1500
+      && (FlareOperator.E2E.AuthorityTimeline.toMs "2026-12-13T00:00:00.100000000").bind (fun b => (FlareOperator.E2E.AuthorityTimeline.toMs "2026-12-12T23:59:59.900000000").map (b - ·)) == some 200
+      && (FlareOperator.E2E.AuthorityTimeline.toMs "2024-03-01T00:00:00.000000000").bind (fun b => (FlareOperator.E2E.AuthorityTimeline.toMs "2024-02-28T00:00:00.000000000").map (b - ·)) == some (2 * 86400000))
+  let opS := "2026-12-12T10:00:05.000000000Z [flare-operator] TEST BARRIER: released (v7)\n2026-12-12T10:00:00.000000000Z [flare-operator] TEST BARRIER: holding (v7)\nno stamp here\n"
+  let mg := FlareOperator.E2E.AuthorityTimeline.merge [("op", opS), ("pod", "2026-12-12T10:00:03.500Z [NTC] x\n")]
+  check ctx "authority timeline: streams merge in time order and unstamped lines are dropped"
+    (mg.map (·.1) == ["2026-12-12T10:00:00.000000000", "2026-12-12T10:00:03.500000000", "2026-12-12T10:00:05.000000000"]
+      && mg.length == 3)
+  check ctx "authority timeline: the excerpt keeps only lines within the window of the pivot"
+    ((FlareOperator.E2E.AuthorityTimeline.excerpt mg "2026-12-12T10:00:04.000000000" 1).length == 2
+      && (FlareOperator.E2E.AuthorityTimeline.excerpt mg "2026-12-12T10:00:04.000000000" 5).length == 3
+      && (FlareOperator.E2E.AuthorityTimeline.excerpt mg "not a timestamp" 5).isEmpty)
+  let ops := fun (xs : List String) => (FlareOperator.E2E.AuthorityTimeline.merge [("op", String.intercalate "\n" xs)])
+  let fenceLine := "2026-12-12T10:00:05.100Z [flare-operator] LEASE FENCE: the lease was not confirmed — suppressing topology broadcast (v6 → v7); held for retry"
+  let relLine := "2026-12-12T10:00:05.000Z [flare-operator] TEST BARRIER: released (v7)"
+  let lostLine := fun (t : String) => s!"2026-12-12T10:00:{t}Z [flare-operator] LOST LEASE -- exiting (another holder has the lease)"
+  let vd := fun (xs : List String) => FlareOperator.E2E.AuthorityTimeline.verdict (ops xs) 7
+  let has := fun (hay n : String) => (hay.splitOn n).length > 1
+  let AT := fun (log : String) => FlareOperator.E2E.AuthorityTimeline.heldPassFenced log 7
+  check ctx "authority check: the fence and the held version on ONE line pass"
+    (AT "x\n[flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v7); held for retry\ny")
+  check ctx "authority check: the fence and the held version on SEPARATE lines are rejected (review of 8773f6ae)"
+    (!AT "[flare-operator] LEASE FENCE: suppressing topology broadcast (v5 → v6)\n[flare-operator] topology changed (v6 → v7), broadcasting")
+  check ctx "authority check: a re-send of the committed map (v7 → v7) is not the held pass's fence"
+    (!AT "[flare-operator] LEASE FENCE: suppressing topology broadcast (v7 → v7)")
+  check ctx "authority check: a fence of another version is rejected"
+    (!AT "[flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v70)")
+  let far := fun (xs : List String) => FlareOperator.E2E.AuthorityTimeline.fenceAfterRelease (ops xs) 7
+  check ctx "authority check: the held pass's fence after its release is accepted; before it, rejected; no release, unknown"
+    (far [relLine, fenceLine] == some true
+      && far ["2026-12-12T10:00:04.000Z [flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v7)", relLine] == some false
+      && far [fenceLine] == none)
+  let fenceAt := fun (t : String) => s!"2026-12-12T10:00:05.{t}Z [flare-operator] LEASE FENCE: suppressing topology broadcast (v6 → v7); held for retry"
+  let relAt := fun (t : String) => s!"2026-12-12T10:00:05.{t}Z [flare-operator] TEST BARRIER: released (v7)"
+  check ctx "authority check: within one millisecond, a fence BEFORE the release (by nanoseconds) is rejected"
+    (far [fenceAt "000100200", relAt "000100900"] == some false)
+  check ctx "authority check: within one millisecond, a fence AFTER the release (by nanoseconds) is accepted"
+    (far [relAt "000100200", fenceAt "000100900"] == some true)
+  check ctx "authority check: a fence with the same stamp as the release does not show the order and is rejected"
+    (far [relAt "000100500", fenceAt "000100500"] == some false)
+  check ctx "authority verdict: a fence for the held version is reported as logged"
+    (has (vd [relLine, fenceLine]) "fence for v7 logged")
+  check ctx "authority verdict: LOST LEASE before the release names the keeper race, not a pass that failed to fence"
+    (has (vd [lostLine "04.000", relLine]) "BEFORE the release")
+  check ctx "authority verdict: released and no fence, no loss: the pass did not fence"
+    (has (vd [relLine]) "the pass did not fence")
+  check ctx "authority verdict: released, then lost the lease, still no fence line: reported as a missing fence line"
+    (has (vd [relLine, lostLine "06.000"]) "did not log the fence")
+  check ctx "authority verdict: a fence for another version is not accepted"
+    (has (FlareOperator.E2E.AuthorityTimeline.verdict (ops [relLine, fenceLine.replace "v7" "v9"]) 7) "the pass did not fence")
+  check ctx "authority verdict: an empty stream says so"
+    (has (vd []) "missing")
   let idle := PromotionEvidence.successorIdle
   check ctx "rolling / node guard (review of ba85535): a caught-up successor is idle by its own markers and R3 eligible, or a pre-R3 flared holding data"
     (idle (some "STAT repl_read_source_eligible 1\r\nSTAT curr_items 5\r\nEND\r\n")
@@ -3872,11 +3948,17 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsAbsentWindow.results do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsHandoverWindow.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRestartWindow.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNodeGuard.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsCountGate.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsCountEnable.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsPlacement.results do
     check ctx name ok
@@ -3889,6 +3971,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsNodeMoveVolume.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsMoveReadiness.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsServingGate.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsFence.results do
     check ctx name ok

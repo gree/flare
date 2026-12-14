@@ -25,6 +25,7 @@
  */
 #include "op_repl_snapshot_push.h"
 #include "bwlimitter.h"
+#include "snapshot_reader.h"
 #include "connection_tcp.h"
 #include "util.h"
 #include <boost/lexical_cast.hpp>
@@ -856,24 +857,19 @@ int op_repl_snapshot_push::_run_client(int partition, int partition_size) {
 		bwlimitter bw;
 		bw.set_bwlimit(static_cast<uint64_t>(rdb->get_snapshot_bwlimit() < 0 ? 0 : rdb->get_snapshot_bwlimit()));
 
+		bwlimit_throttle throttle(bw);
+		snapshot_reader reader(&throttle, kPushChunkBytes);
 		char* buf = new char[kPushChunkBytes];
 		for (size_t i = 0; i < files.size() && r == 0; i++) {
 			const string& name = files[i].first;
 			uint64_t size = files[i].second;
 			string child = cp_path + "/" + name;
 
+			// both reads (CRC pass and stream) are charged to the same limiter
 			uint32_t crc = 0;
-			{
-				FILE* cf = fopen(child.c_str(), "rb");
-				if (cf == NULL) {
-					r = -1;
-					break;
-				}
-				size_t got;
-				while ((got = fread(buf, 1, kPushChunkBytes, cf)) > 0) {
-					crc = util::crc32(crc, reinterpret_cast<const uint8_t*>(buf), got);
-				}
-				fclose(cf);
+			if (reader.open(child) < 0 || reader.crc(crc, buf) < 0) {
+				r = -1;
+				break;
 			}
 
 			snprintf(line, sizeof(line), "FILE %s %llu %u\r\n", name.c_str(), (unsigned long long)size, crc);
@@ -881,16 +877,11 @@ int op_repl_snapshot_push::_run_client(int partition, int partition_size) {
 				r = -1;
 				break;
 			}
-			FILE* fp = fopen(child.c_str(), "rb");
-			if (fp == NULL) {
-				r = -1;
-				break;
-			}
 			uint64_t sent = 0;
 			while (sent < size) {
 				size_t want = static_cast<size_t>(min<uint64_t>(kPushChunkBytes, size - sent));
-				size_t got = fread(buf, 1, want, fp);
-				if (got == 0) {
+				ssize_t got = reader.read(buf, want);
+				if (got <= 0) {
 					r = -1;
 					break;
 				}
@@ -899,12 +890,9 @@ int op_repl_snapshot_push::_run_client(int partition, int partition_size) {
 					break;
 				}
 				sent += got;
-				long sleep_usec = bw.sleep_for_bwlimit(got);
-				if (sleep_usec > 0) {
-					usleep(sleep_usec);
-				}
+				reader.release_sent();
 			}
-			fclose(fp);
+			reader.close();
 		}
 		delete[] buf;
 		if (r < 0) {

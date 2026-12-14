@@ -168,6 +168,13 @@ cluster:
   # so a planned switch is NOT lossless — the chart refuses 0 unless
   # allowAbruptStop: true is set as well.
   drainSeconds: 60
+  # The least time (seconds, within drainSeconds) the preStop waits, after it
+  # told the operator `serving off` (the operator took the pod's serving label
+  # off and answered), before the drain goes on: a client LoadBalancer that
+  # forwards to pod IPs must stop sending first (it must follow the Service
+  # endpoints: docs/RUNBOOK.md "Client LoadBalancer and the serving label").
+  # Applies to every stop the kubelet makes, a container restart too.
+  servingOffWaitSeconds: 10
   # allowAbruptStop: false
   persistence:
     # PVC-backed data dirs: REQUIRED for production. Survives pod loss and
@@ -247,6 +254,21 @@ cluster:
   # blobCompactMinFreePercent (default 25, 0 = no check) of the data dir
   # stays free; the pass resumes at a later check. Dynamic (SIGHUP), e.g.
   # {blobCompactPercent: 30, blobCompactMinMb: 256}.
+  # The live WAL (flared rocksdb-max-total-wal-size-mb, default 256, not a chart
+  # key): the unflushed WAL. Past it a flush of every column family is
+  # scheduled; it is a soft threshold, not a cap: while the flush is slow the
+  # live WAL grows past it (measured 1.01x when the flush keeps up, up to 1.66x
+  # = 425 MB with every flush slowed by 20 s; plan for bound + maxWriteBufferNumber
+  # x writeBufferSizeMb = 448 MiB at the defaults, flare_node_rocksdb_live_wal_bytes
+  # shows it). It is
+  # above 3 memtables of 64 MB so the memtable decides when to flush; a 16 MB
+  # bound (the default before) made 16 MB L0 files and L0 reached the 36 files
+  # that stop writes. On tmpfs the live WAL is RAM, about 448 MiB at the peak (not
+  # 256) on top of the memtables. If you raise writeBufferSizeMb or maxWriteBufferNumber the
+  # product is what the bound should stay above. Write stalls are exported as
+  # flare_node_rocksdb_write_stopped / _write_stall_micros_total /
+  # _cf_default_l0_files / _cf_default_stall_stops_total (docs/RUNBOOK.md,
+  # "Sizing flared memory and storage").
   # Startup-only memory knobs, for example:
   # rocksdb: {blockCacheSizeMb: 64, writeBufferSizeMb: 16, maxWriteBufferNumber: 3}
   # These are NOT an RSS cap: allow for all column families, compaction,
@@ -327,13 +349,17 @@ cluster:
   #       - podName: mycluster-nodes-2
   #       - zone: "250002"
   readBalance: {}
-  # Durable live-key count, stage S1 (docs/design-durable-key-count.md 5.7).
-  # This release EMITS NOTHING. The operator reads these inputs, probes every
+  # Durable live-key count (docs/design-durable-key-count.md 5.7, docs/durable-key-count-s2.md).
+  # There is NO on/off switch. The operator reads these inputs, probes every
   # pod's `STAT count_cap`, resolves every other reader's image by DIGEST and
   # records the verified floor in status.countFloor (condition
-  # DurableCountGate). durableCount.enabled is a request that is REFUSED while
-  # any reader is unknown or below count_cap 1; the render fails without the
-  # inputs below. Absent by default: the operator does not even probe.
+  # DurableCountGate). Once EVERY reader is proven capable (count_cap >= 1) the
+  # operator enables the counter by itself, pod by pod, in the safe order
+  # (replicas first, a partition's master last) and the rolling restarts each
+  # armed pod once to build its counter. A cluster that cannot pass the gate
+  # (an unknown reader, a tag-only image, an inventory that was not accepted)
+  # stays without it. Absent by default: the operator does not even probe, and
+  # nothing is ever enabled. durableCount.enabled (S1) is no longer needed.
   #   countGate:
   #     rollbackImage: ghcr.io/gree/flare-node-rocksdb@sha256:<digest>   # what a rollback would start
   #     images:                         # every image that opens the DB or reads its WAL

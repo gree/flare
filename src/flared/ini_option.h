@@ -221,9 +221,10 @@ public:
 	static const int      default_rocksdb_max_write_buffer_number  = 3;
 	static const uint64_t default_rocksdb_wal_ttl_seconds          = 86400;
 	static const uint64_t default_rocksdb_wal_size_limit_mb        = 10240;
-	// live WAL bound: a follower poll re-reads the live WAL file from its
-	// start (GetUpdatesSince), so it is kept small; see storage_rocksdb
-	static const uint64_t default_rocksdb_max_total_wal_size_mb    = 16;
+	// live WAL bound: above 3 memtables of 64 MB so the memtable decides when
+	// to flush (a 16 MB bound flushed every 16 MB and L0 reached the stop
+	// trigger); see storage_rocksdb::set_max_total_wal_size_mb
+	static const uint64_t default_rocksdb_max_total_wal_size_mb    = 256;
 	static const int      default_rocksdb_resync_failure_threshold = 3;
 	static const uint64_t default_rocksdb_wal_max_batch_bytes      = 16 * 1024 * 1024;  // 16 MB
 	static const int      default_rocksdb_wal_sync_bwlimit         = 0;  // inherit

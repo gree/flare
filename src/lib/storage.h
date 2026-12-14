@@ -365,6 +365,14 @@ public:
 	// not be started toward another source meanwhile (the commit decides the
 	// epoch, master_id and cursor the new follower starts from)
 	virtual bool history_replica_pending() { return false; }
+	// the same question for a follower about to start toward `source_key`: an
+	// open (not yet sealed) record of the 100 ms window forbids only the
+	// successor as a source (the old master's history is still the one followed)
+	// the 100 ms window's map gate (see storage_rocksdb): "" = admit
+	virtual string history_map_gate(uint64_t gen, const string& hid, bool is_master_in_map) {
+		(void)gen; (void)hid; (void)is_master_in_map; return "";
+	}
+	virtual bool history_follow_blocked(const string& source_key) { (void)source_key; return this->history_replica_pending(); }
 	virtual int advance_incarnation() { return 0; }
 	virtual int regenerate_master_id() { return 0; }
 	// decision 2026-10-08 (flared's own refusal): true when this copy must not

@@ -10,7 +10,7 @@
   request and records, per request: worker, sequence, key, value, reply,
   send and reply time in MICROseconds (the pod's wall clock) and the peer
   address. A request that fails on the connection (timeout, reset, EOF,
-  resolve failure) is recorded as an error and the worker reconnects.
+  connect failure) is recorded as an error and the worker reconnects.
   Nothing is retried: every failure the client would see is in the log.
 
   Each worker writes its own file and ends it with `END <n>` after its last
@@ -75,7 +75,7 @@ def latencyControlSecs : Nat := 120
     Output: /tmp/lw-<name>-<w>.log, one line per request:
     `START wallus monous` first, then `w n key value reply t0us t1us peer m0us m1us rdus cdus lport` (t = wall
     clock for alignment with the timeline, m = monotonic for latency and stalls; rd = the name lookup's
-    duration, cd = the TCP connect's duration, lport = the local port, 0 when no connection was made: where
+    duration (0: the request never looks a name up), cd = the TCP connect's duration, lport = the local port, 0 when no connection was made: where
     a slow request's wait went, the connect or the reply), then `END n wallus monous`. -/
 def loadWriterScript : String := "import os, socket, sys, threading, time
 name, host, port, workers, prefix, rate = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], float(sys.argv[6])
@@ -97,36 +97,59 @@ def us():
 def mus():
     return time.monotonic_ns() // 1000
 
-def resolve(h, limit):
-    # name resolution inside the request's Tc deadline (gethostbyname has no
-    # timeout of its own): a lookup still running at the deadline is TIMEOUT
-    box = {}
-    def run():
-        # a failed lookup is asked again until the deadline, as a client's
-        # resolver does: the cluster's DNS can lose a query when a node
-        # drain evicts one of its replicas (a service name, not a flared
-        # pod), which is a delay for a client, not a write error
-        end = time.monotonic() + limit
-        while True:
-            try:
-                box['ip'] = socket.gethostbyname(h)
-                return
-            except socket.gaierror as e:
-                box['err'] = e
-                if time.monotonic() + 0.3 >= end:
-                    return
-                time.sleep(0.3)
-            except Exception as e:
-                box['err'] = e
-                return
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(limit)
-    if t.is_alive():
-        raise socket.timeout('resolve')
-    if 'err' in box:
-        raise box['err']
-    return box['ip']
+# Name resolution like a client resolver cache: the writer resolves its target
+# in the BACKGROUND every RESOLVE_EVERY seconds and, at once (at most every
+# RESOLVE_GAP seconds), after any request that failed on the connection; a
+# request connects to the LAST GOOD address and never waits on a lookup. The
+# first address is resolved before any request (no address: the writer exits and
+# says so in the address file). Every change of the address is counted and kept.
+RESOLVE_EVERY = 2.0
+RESOLVE_GAP = 0.25
+addr_file = '/tmp/lw-%s-addr-%d.txt' % (name, wbase)
+rs_lock = threading.Lock()
+rs_kick = threading.Event()
+rs = {'ip': None, 'first': None, 'changes': 0, 'lookups': 0, 'failed': 0, 'hist': [], 'last_err': ''}
+
+def save_addr():
+    with rs_lock:
+        lines = ['ADDR host=%s first=%s last=%s changes=%d lookups=%d failed=%d%s' % (host, rs['first'], rs['ip'], rs['changes'], rs['lookups'], rs['failed'], (' last_error=' + rs['last_err']) if rs['last_err'] else '')]
+        lines += rs['hist']
+    with open(addr_file + '.tmp', 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.replace(addr_file + '.tmp', addr_file)
+
+def lookup():
+    try:
+        ip = socket.gethostbyname(host)
+    except Exception as e:
+        with rs_lock:
+            rs['lookups'] += 1
+            rs['failed'] += 1
+            rs['last_err'] = type(e).__name__
+        return False
+    with rs_lock:
+        rs['lookups'] += 1
+        if rs['ip'] != ip:
+            if rs['ip'] is not None:
+                rs['changes'] += 1
+            else:
+                rs['first'] = ip
+            rs['hist'].append('%d %s' % (us(), ip))
+            rs['ip'] = ip
+    save_addr()
+    return True
+
+def resolver():
+    while not os.path.exists(stop):
+        rs_kick.wait(RESOLVE_EVERY)
+        rs_kick.clear()
+        lookup()
+        time.sleep(RESOLVE_GAP)
+    save_addr()
+
+def current_ip():
+    with rs_lock:
+        return rs['ip']
 
 def worker(w):
     out = open('/tmp/lw-%s-%d.log' % (name, w), 'w', buffering=1 << 16)
@@ -158,11 +181,7 @@ def worker(w):
             return d
         try:
             if s is None:
-                r0 = mus()
-                try:
-                    ip = resolve(host, left())
-                finally:
-                    rd = mus() - r0
+                ip = current_ip()
                 c0 = mus()
                 try:
                     s = socket.create_connection((ip, port), timeout=left())
@@ -183,9 +202,6 @@ def worker(w):
             reply = line.decode(errors='replace').strip().replace(' ', '_') or 'EMPTY'
             if noreply_delete and reply == 'STORED':
                 s.sendall(('delete %s noreply\\r\\n' % k).encode())
-        except socket.gaierror:
-            reply = 'NORESOLVE'
-            broken = True
         except socket.timeout:
             reply = 'TIMEOUT'
             broken = True
@@ -195,6 +211,10 @@ def worker(w):
         t1 = us()
         m1 = mus()
         out.write('%d %d %s %s %s %d %d %s %d %d %d %d %d\\n' % (w, n, k, v, reply, t0, t1, peer, m0, m1, rd, cd, lport))
+        if broken:
+            # a failed request: look the name up again at once (rate-limited), the next
+            # request still connects to the last good address
+            rs_kick.set()
         if broken or per_request:
             if s is not None:
                 try:
@@ -227,11 +247,20 @@ def worker(w):
     out.write('END %d %d %d\\n' % (n, us(), mus()))
     out.close()
 
+for _ in range(10):
+    if lookup():
+        break
+    time.sleep(1)
+if current_ip() is None:
+    save_addr()
+    sys.exit('the name %s did not resolve' % host)
+threading.Thread(target=resolver, daemon=True).start()
 ts = [threading.Thread(target=worker, args=(w,)) for w in range(wbase, wbase + workers)]
 for t in ts:
     t.start()
 for t in ts:
     t.join()
+save_addr()
 "
 
 /-- Create the load-writer pod (placed like the debug pod: the control-plane
@@ -269,8 +298,8 @@ def Ctx.ensureLoadWriter (c : Ctx) (pods : Nat := 1) : IO (Except String Unit) :
     | .ok () => pure ()
   return .ok ()
 
-/-- The address of `host` as seen from writer pod `pod` (an IP literal is itself), looked up with a few
-    tries: the writer then connects to this address. -/
+/-- Whether `host` resolves from writer pod `pod` (an IP literal does), looked up with a few tries: a load
+    whose target does not resolve fails its setup (the writer resolves it again itself, in the background). -/
 def Ctx.resolveForWriter (c : Ctx) (pod host : String) : IO (Except String String) := do
   let mut last := "no answer"
   for _ in [0:5] do
@@ -284,8 +313,8 @@ def Ctx.resolveForWriter (c : Ctx) (pod host : String) : IO (Except String Strin
     IO.sleep 1000
   return .error last
 
-/-- Start `workers` writers against `host` (a DNS name, looked up once per
-    writer when it starts; an IP) at `rate` requests/s each. `perRequest` (default): a new
+/-- Start `workers` writers against `host` (a DNS name, which each writer looks up in the background every
+    2 s and after a failed connect, connecting to the last good address; an IP) at `rate` requests/s each. `perRequest` (default): a new
     connection per request, closed after its reply (the clients' model, user
     decision 2026-10-28); false: one kept-open connection per writer.
     `noreplyDelete`: per-request, and each STORED key is then deleted with
@@ -300,18 +329,19 @@ def Ctx.startLoad (c : Ctx) (name host : String) (workers : Nat) (rate : Nat) (p
   let groups : List (Nat × Nat × Nat) :=
     if spread then (loadPlacement name workers true).map fun (w, i) => (i, w, 1) else [(0, 0, workers)]
   for (i, wbase, n) in groups do
-    -- the name is looked up ONCE per writer, here, and the writer connects to that address for every request
-    -- (the clients reach flare by a fixed load-balancer address; a per-request lookup measured the cluster
-    -- DNS's UDP retries, 2.5 s / 5 s, not the switch). A name that does not resolve fails the setup.
-    let ip ← match ← c.resolveForWriter (loadWriterPodN c i) host with
-      | .ok ip => pure ip
+    -- a name that does not resolve fails the setup; the writer then keeps resolving it in the background
+    -- like a client's resolver cache (every 2 s and after a failed connect) and connects to the last good
+    -- address, so a request never waits on a lookup (a per-request lookup measured the cluster DNS's UDP
+    -- retries, 2.5 s / 5 s, not the switch) and an address that goes away is replaced
+    match ← c.resolveForWriter (loadWriterPodN c i) host with
+      | .ok _ => pure ()
       | .error e => c.event s!"load {name} could not start in pod {loadWriterPodN c i}: {host} did not resolve ({e.take 200})"; return false
-    let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-{wbase}.log; nohup python3 /tmp/lw.py {name} {ip} {c.cfg.flarePort} {n} {pfx} {rate} {mode} {wbase} >/tmp/lw-{name}-{wbase}.out 2>&1 &"
-    let cmd := if spread then cmd else s!"rm -f /tmp/lw-{name}-*.log; " ++ cmd
+    let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-{wbase}.log /tmp/lw-{name}-addr-{wbase}.txt; nohup python3 /tmp/lw.py {name} {host} {c.cfg.flarePort} {n} {pfx} {rate} {mode} {wbase} >/tmp/lw-{name}-{wbase}.out 2>&1 &"
+    let cmd := if spread then cmd else s!"rm -f /tmp/lw-{name}-*.log /tmp/lw-{name}-addr-*.txt; " ++ cmd
     match ← kubectl ["exec", loadWriterPodN c i, "-n", c.cfg.«namespace», "--", "sh", "-c", cmd] with
     | .ok _ => pure ()
     | .error e => c.event s!"load {name} could not start in pod {loadWriterPodN c i}: {e.take 200}"; return false
-  c.event s!"load {name}: {workers} writer(s) x {rate}/s against {host} (resolved once per writer), {mode} connections (keys {pfx}_<w>_<n>){if spread then s!"; spread over {groups.length} writer pod(s), one writer each" else ""}"
+  c.event s!"load {name}: {workers} writer(s) x {rate}/s against {host} (resolved in the background, last good address used), {mode} connections (keys {pfx}_<w>_<n>){if spread then s!"; spread over {groups.length} writer pod(s), one writer each" else ""}"
   return true
 
 /-- The kernel's TCP counters that tell a dropped SYN from a slow server (the pod's own network
@@ -499,6 +529,14 @@ def Ctx.stopLoad (c : Ctx) (name : String) (workers : Nat) (spread : Bool := fal
         if let some d ← c.dir then IO.FS.writeFile s!"{d}/load-{name}-{w}.txt" out
         all := all ++ rs
         wins := wins ++ [win]
+  for i in podIdx do
+    -- the writer's address history: how often the name's address changed during the load
+    match ← kubectl ["exec", loadWriterPodN c i, "-n", ns, "--", "sh", "-c", s!"for f in /tmp/lw-{name}-addr-*.txt; do cat $f; done"] with
+    | .ok o =>
+      if let some d ← c.dir then IO.FS.writeFile s!"{d}/addr-{name}-pod{i}.txt" o
+      for l in (o.splitOn "\n").filter (·.startsWith "ADDR ") do
+        c.event s!"load {name} writer pod {loadWriterPodN c i}: address changes: {l.drop 5}"
+    | .error e => c.event s!"load {name} writer pod {loadWriterPodN c i}: the address history cannot be read ({e.take 120})"
   for i in podIdx do
     let ws := (place.filter (·.2 == i)).map (·.1)
     let rs := all.filter (ws.contains ·.w)

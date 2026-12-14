@@ -582,6 +582,12 @@ int op_repl_sync_wal::_flush_pending() {
 	this->_applied += applied;
 	this->_skipped += skipped;
 	if (result < 0) {
+		if (refusal == storage_rocksdb::apply_refused_paused) {
+			// a sealed handover record fixes this copy's cursor: not a failure
+			log_notice("follow group at LSN %llu dropped: a sealed handover holds the cursor", (unsigned long long)first_lsn);
+			this->_client_result = client_apply_error;
+			return -1;
+		}
 		if (refusal == storage_rocksdb::apply_refused_stale_follower) {
 			// a follower of a history this copy has left (stopped, or the
 			// history continued): its late group is dropped, nothing about

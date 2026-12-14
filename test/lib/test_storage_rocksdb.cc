@@ -36,6 +36,8 @@
 #include <stdint.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <time.h>
 #include "mock_storage.h"
 #include "connection_iostream.h"
@@ -629,6 +631,195 @@ void test_wal_live_size_is_bounded() {
 	cut_assert_equal_int(0, s->get_updates_since(first, updates, 16, 1024 * 1024));
 	cut_assert_operator(updates.size(), >, static_cast<size_t>(0));
 	cut_assert_operator(updates.front().first, <=, first + 1);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// The DEFAULT live WAL bound (256 MB) is above 3 memtables of 64 MB. With ~3 MB
+// written nothing reaches the bound or a memtable, so this checks only the
+// default value and that, below it, every position is read from the live WAL
+// and the same positions are served after a reopen (the WAL replayed, then
+// archived). It does not cross a rollover: see
+// test_wal_rollover_serves_a_follower_across_it.
+void test_wal_default_bound_serves_the_live_wal() {
+	const char dir[] = "tmp_rocksdb_wal_default";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(256, static_cast<int>(s->get_max_total_wal_size_mb()));
+	cut_assert_operator(s->get_max_total_wal_size_mb(), >=, static_cast<uint64_t>(3 * 64));
+	cut_assert_equal_int(0, s->open());
+	const uint64_t first = s->get_latest_sequence_number();
+	const string value(1000, 'v');
+	for (int i = 0; i < 3000; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "dflt_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	vector<pair<uint64_t, rocksdb::WriteBatch> > updates;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, updates, 0, 0));
+	cut_assert_operator(updates.size(), >=, static_cast<size_t>(3000));
+	cut_assert_operator(updates.front().first, <=, first + 1);
+	// the same position after a reopen
+	s->close();
+	delete s;
+	s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	vector<pair<uint64_t, rocksdb::WriteBatch> > again;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, again, 0, 0));
+	cut_assert_operator(again.size(), >=, static_cast<size_t>(3000));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// A WAL rollover with a follower reading across it. The default bound (256 MB)
+// is too big to cross in a unit test, so this uses test-sized options: a 2 MB
+// bound and 1 MB memtables, ~8 MB written (several memtable flushes and WAL
+// switches). get_updates_since from before the first switch must return every
+// write of the run as one contiguous run of sequence numbers (archived WALs
+// then the live one), a position inside the live WAL is served, and so is the
+// same position after a reopen. The default value itself is checked separately
+// in test_wal_default_bound_serves_the_live_wal.
+void test_wal_rollover_serves_a_follower_across_it() {
+	const char dir[] = "tmp_rocksdb_wal_rollover";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	s->set_max_total_wal_size_mb(2);
+	cut_assert_equal_int(0, s->open());
+	const uint64_t first = s->get_latest_sequence_number();
+	const string value(1000, 'v');
+	const int n = 8000;
+	for (int i = 0; i < n; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "roll_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	// keep writing while the flush the bound asked for finishes (see
+	// test_wal_live_size_is_bounded), until the live WAL has switched at least once
+	const string db = string(dir) + "/flare.rocksdb";
+	for (int i = 0; i < 100 && live_wal_bytes(db) >= 6 * 1024 * 1024; i++) {
+		usleep(50 * 1000);
+		cut_assert_equal_int(0, storage_set_string(s, "roll_tick", value));
+	}
+	cut_assert_operator(live_wal_bytes(db), <, static_cast<uint64_t>(6 * 1024 * 1024));
+	// the WAL did switch: archived files exist
+	uint64_t archived = 0;
+	{
+		DIR* d = opendir((db + "/archive").c_str());
+		cut_assert_not_null(d);
+		struct dirent* de;
+		while ((de = readdir(d)) != NULL) {
+			const string name = de->d_name;
+			if (name.size() > 4 && name.compare(name.size() - 4, 4, ".log") == 0) archived++;
+		}
+		closedir(d);
+	}
+	cut_assert_operator(archived, >, static_cast<uint64_t>(0));
+	// from before the first switch: all writes, contiguous
+	vector<pair<uint64_t, rocksdb::WriteBatch> > all;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, all, 0, 0));
+	cut_assert_operator(all.size(), >=, static_cast<size_t>(n));
+	cut_assert_operator(all.front().first, <=, first + 1);
+	for (size_t i = 1; i < all.size(); i++) {
+		cut_assert_equal_int(static_cast<int>(all[i - 1].first + all[i - 1].second.Count()), static_cast<int>(all[i].first));
+	}
+	const uint64_t last_seq = all.back().first + all.back().second.Count() - 1;
+	cut_assert_equal_int(static_cast<int>(s->get_latest_sequence_number()), static_cast<int>(last_seq));
+	// from the tail (inside the live WAL)
+	const uint64_t tail_from = last_seq - 10;
+	vector<pair<uint64_t, rocksdb::WriteBatch> > tail;
+	cut_assert_equal_int(0, s->get_updates_since(tail_from, tail, 0, 0));
+	cut_assert_operator(tail.size(), >, static_cast<size_t>(0));
+	cut_assert_operator(tail.front().first, <=, tail_from);
+	// and the same two reads after a reopen
+	s->close();
+	delete s;
+	s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	s->set_max_total_wal_size_mb(2);
+	cut_assert_equal_int(0, s->open());
+	vector<pair<uint64_t, rocksdb::WriteBatch> > again;
+	cut_assert_equal_int(0, s->get_updates_since(first + 1, again, 0, 0));
+	cut_assert_operator(again.size(), >=, static_cast<size_t>(n));
+	cut_assert_operator(again.front().first, <=, first + 1);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// The write-stall state is exported (write_stall_stats): the stopped / delayed
+// flags, the cumulative stall micros, and per family the L0 file count and the
+// cumulative delay / stop counts by cause. Read from DB properties, so the
+// values are plain numbers and a quiet DB shows zeros.
+namespace {
+	bool stall_stat(const vector<pair<string, uint64_t> >& v, const string& name, uint64_t& out) {
+		for (size_t i = 0; i < v.size(); i++) {
+			if (v[i].first == name) {
+				out = v[i].second;
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+void test_write_stall_stats_are_exported() {
+	const char dir[] = "tmp_rocksdb_write_stall_stats";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	cut_assert_equal_int(0, static_cast<int>(s->write_stall_stats().size()));	// closed: nothing
+	cut_assert_equal_int(0, s->open());
+	uint64_t v = 99;
+	vector<pair<string, uint64_t> > st = s->write_stall_stats();
+	const char* required[] = {
+		"rocksdb_write_stopped", "rocksdb_write_delayed_rate_bytes", "rocksdb_write_stall_micros_total",
+		"rocksdb_pending_compaction_bytes", "rocksdb_running_compactions", "rocksdb_running_flushes",
+		"rocksdb_live_wal_bytes", "rocksdb_live_wal_files",
+		"rocksdb_cf_default_l0_files", "rocksdb_cf_default_stall_delays_total", "rocksdb_cf_default_stall_stops_total",
+		"rocksdb_cf_default_stall_l0_stops_total", "rocksdb_cf_default_stall_memtable_stops_total",
+		"rocksdb_cf_default_stall_compaction_stops_total",
+	};
+	for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+		cut_assert_true(stall_stat(st, required[i], v), cut_message("%s missing", required[i]));
+	}
+	// quiet DB: not stopped, not delayed, no stall counted
+	cut_assert_true(stall_stat(st, "rocksdb_write_stopped", v));
+	cut_assert_equal_int(0, static_cast<int>(v));
+	cut_assert_true(stall_stat(st, "rocksdb_cf_default_stall_stops_total", v));
+	cut_assert_equal_int(0, static_cast<int>(v));
+	// ~3 MB through a 1 MB memtable: flushes make L0 files (compaction may
+	// merge some, so only that the count is read and a file was seen)
+	const string value(1000, 'v');
+	uint64_t max_l0 = 0;
+	for (int i = 0; i < 3000; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "stall_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+		if (i % 100 == 0) {
+			if (stall_stat(s->write_stall_stats(), "rocksdb_cf_default_l0_files", v) && v > max_l0) max_l0 = v;
+		}
+	}
+	for (int i = 0; i < 50 && max_l0 == 0; i++) {
+		usleep(100 * 1000);
+		if (stall_stat(s->write_stall_stats(), "rocksdb_cf_default_l0_files", v) && v > max_l0) max_l0 = v;
+	}
+	cut_assert_operator(max_l0, >, static_cast<uint64_t>(0));
+	// the live WAL stat is the *.log files of the data directory
+	uint64_t live_stat = 0, live_files = 0;
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_live_wal_bytes", live_stat));
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_live_wal_files", live_files));
+	cut_assert_operator(live_files, >=, static_cast<uint64_t>(1));
+	cut_assert_operator(live_stat, >, static_cast<uint64_t>(0));
+	{
+		uint64_t b = 0, f = 0;
+		cut_assert_true(s->live_wal_size(b, f));
+		cut_assert_operator(f, >=, static_cast<uint64_t>(1));
+	}
+	// the counts only grow
+	uint64_t a1 = 0, a2 = 0;
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_write_stall_micros_total", a1));
+	cut_assert_true(stall_stat(s->write_stall_stats(), "rocksdb_write_stall_micros_total", a2));
+	cut_assert_operator(a2, >=, a1);
 	s->close();
 	delete s;
 	cut_remove_path(dir, NULL);
@@ -7961,6 +8152,146 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
+// ---------------------------------------------------------------------------
+// The sender reads every file twice (CRC pass, stream pass) through
+// snapshot_reader (throttled, fadvise). End to end over a real socket: what
+// the receiver gets is verified against the CRC announced in the FILE header,
+// and a corrupted stream is refused (the staged copy is discarded).
+// ---------------------------------------------------------------------------
+namespace {
+	struct recv_op : public op_repl_snapshot {
+		recv_op(shared_connection c, storage* st) : op_repl_snapshot(c, st) {}
+		using op_repl_snapshot::_run_client;
+	};
+
+	struct feed {
+		int fd;
+		string data;
+		pthread_t th;
+		static void* run(void* a) {
+			feed* f = static_cast<feed*>(a);
+			size_t off = 0;
+			while (off < f->data.size()) {
+				ssize_t w = ::write(f->fd, f->data.data() + off, f->data.size() - off);
+				if (w <= 0) break;
+				off += w;
+			}
+			return NULL;
+		}
+	};
+
+	// the whole stream a serve sends for the checkpoint of `m`
+	string serve_whole_stream(storage_rocksdb* m, int* result) {
+		serve_pair sp;
+		connection_tcp* t = new connection_tcp(sp.afd, sp.addr);
+		shared_connection c(t);
+		serve_op* op = new serve_op(c, m);
+		serve_run sr;
+		sr.op = op;
+		sr.done = false;
+		sr.result = 0;
+		pthread_create(&sr.th, NULL, &serve_run::run, &sr);
+		string all;
+		char b[65536];
+		const uint64_t t0 = serve_mono_ms();
+		while (serve_mono_ms() - t0 < 60000) {
+			ssize_t r = ::read(sp.cfd, b, sizeof(b));
+			if (r <= 0) break;
+			all.append(b, r);
+			if (all.size() >= 5 && all.compare(all.size() - 5, 5, "END\r\n") == 0) break;
+		}
+		sp.close_peer();
+		pthread_join(sr.th, NULL);
+		delete op;
+		*result = sr.result;
+		return all;
+	}
+
+	// run the receiver on `stream`, staged into a fresh directory; returns run_client's result
+	int receive_stream(storage_rocksdb* slave, const string& stream, string& staging) {
+		char tmpl[] = "tmp_rocksdb_snap_recv_XXXXXX";
+		staging = mkdtemp(tmpl);
+		serve_pair sp;
+		feed f;
+		f.fd = sp.afd;
+		fcntl(sp.afd, F_SETFL, fcntl(sp.afd, F_GETFL, 0) & ~O_NONBLOCK);
+		f.data = stream;
+		pthread_create(&f.th, NULL, &feed::run, &f);
+		connection_tcp* t = new connection_tcp(sp.cfd, sp.addr);
+		shared_connection c(t);
+		recv_op* op = new recv_op(c, slave);
+		op->set_receive_dir(staging);
+		int r = op->_run_client();
+		sp.close_peer();
+		pthread_join(f.th, NULL);
+		delete op;
+		return r;
+	}
+
+	int count_files(const string& dir) {
+		int n = 0;
+		DIR* d = opendir(dir.c_str());
+		if (d == NULL) return -1;
+		struct dirent* ent;
+		while ((ent = readdir(d)) != NULL) {
+			if (ent->d_name[0] != '.') n++;
+		}
+		closedir(d);
+		return n;
+	}
+
+	void rm_dir_flat(const string& dir) {
+		DIR* d = opendir(dir.c_str());
+		if (d != NULL) {
+			struct dirent* ent;
+			while ((ent = readdir(d)) != NULL) {
+				if (ent->d_name[0] != '.') unlink((dir + "/" + ent->d_name).c_str());
+			}
+			closedir(d);
+		}
+		rmdir(dir.c_str());
+	}
+}
+
+void test_snapshot_stream_is_accepted_by_the_receiver_with_fadvise_reads() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 3);
+	int sres = -9;
+	const string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	string staging;
+	cut_assert_equal_int(0, receive_stream(slave, stream, staging));		// every FILE's CRC matched the received bytes
+	cut_assert_operator(count_files(staging), >, 0);
+	rm_dir_flat(staging);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 3);
+	int sres = -9;
+	string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	// flip one byte inside a file body (past the first FILE header line)
+	const size_t at = stream.find("FILE ");
+	cut_assert_operator(at, !=, string::npos);
+	const size_t body = stream.find("\r\n", at) + 2 + 4096;
+	cut_assert_operator(body, <, stream.size() - 8);
+	stream[body] = static_cast<char>(stream[body] ^ 0x5a);
+	string staging;
+	const uint64_t before = slave->get_repl_last_lsn();
+	cut_assert_equal_int(-1, receive_stream(slave, stream, staging));		// the checksum mismatch aborts
+	cppcut_assert_equal(before, slave->get_repl_last_lsn());		// nothing was installed
+	rm_dir_flat(staging);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
 	// {{{ WAL archive (wal_archive.h)
 	const char wa_restore_dir[] = "tmp_rocksdb_wa_restore";
 	const char wa_seg_dir[] = "tmp_rocksdb_wa_segments";
@@ -9165,6 +9496,859 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 	}
 	// }}}
 
+
+	// {{{ the 100 ms window: the lock interference (step 0) and the flared operations
+	// (docs/design-handover-window-100ms.md, S4-2). What the review asked to be
+	// confirmed in code and pinned: the follower applies under _repl_apply_lock
+	// (exclusive) and then the whole-DB lock (shared); every history operation
+	// holds the whole-DB lock EXCLUSIVELY. So a seal that waited for the follower
+	// inside its section would stall it; the seal waits outside, re-checks,
+	// pauses and persists inside, in one section, and nothing here can deadlock
+	// with the follower, the forward path or the (cluster-level) write section.
+	namespace {
+		const char win_dir[] = "tmp_rocksdb_window";
+		const char win_scratch_dir[] = "tmp_rocksdb_window_scratch";
+
+		struct win_fixture {
+			storage_rocksdb* s;
+			storage_rocksdb* scratch;
+			string e0, inc, mid;
+			uint64_t gen;
+			win_fixture(): s(NULL), scratch(NULL), gen(0) {}
+		};
+
+		uint64_t win_now_us() {
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			return static_cast<uint64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+		}
+
+		void win_open(win_fixture& f, uint64_t cursor, uint64_t gen) {
+			f.s = make_rocksdb(win_dir);
+			f.scratch = make_rocksdb(win_scratch_dir);
+			f.e0 = f.s->get_source_epoch();
+			f.inc = f.s->get_incarnation();
+			f.mid = f.s->get_master_id();
+			cut_assert_equal_int(0, f.s->set_repl_last_lsn(cursor));
+			f.gen = gen;
+			if (gen != 0) {
+				storage_rocksdb::fence_snapshot snap;
+				string res;
+				cut_assert_equal_int(0, f.s->history_fence_install(gen, snap, res));
+			}
+		}
+
+		void win_close(win_fixture& f) {
+			storage_rocksdb::_test_hook_seal_after_wait = NULL;
+			storage_rocksdb::_test_hook_seal_in_lock = NULL;
+			drop_rocksdb(f.scratch, win_scratch_dir);
+			drop_rocksdb(f.s, win_dir);
+		}
+
+		// the WAL group the follower would apply: one change at sequence `seq`
+		int win_apply(win_fixture& f, uint64_t seq, storage_rocksdb::apply_outcome& why) {
+			char key[64];
+			snprintf(key, sizeof(key), "w%llu", (unsigned long long)seq);
+			rocksdb::WriteBatch b;
+			b.Put(rocksdb::Slice(key), rocksdb::Slice(serialized_entry(f.scratch, key, "v")));
+			uint64_t ap = 0, sk = 0;
+			return f.s->apply_wal_batch(f.e0, f.inc, seq, b, ap, sk, why);
+		}
+
+		storage_rocksdb::open_args win_replica_open(const win_fixture& f, const char* hid, uint64_t gen) {
+			storage_rocksdb::open_args o;
+			o.hid = hid;
+			o.gen = gen;
+			o.role = "replica";
+			o.partition = 0;
+			o.successor = "succ:12121";
+			o.from_epoch = f.e0;
+			o.to_epoch = "99:window";
+			o.deadline_ms = wal_pin::now_ms() + 60000;
+			o.left_master_id = f.mid;
+			o.left_incarnation = "old-incarnation";
+			o.expected_incarnation = f.inc;
+			return o;
+		}
+
+		storage_rocksdb::open_args win_successor_open(const win_fixture& f, const char* hid, uint64_t gen) {
+			storage_rocksdb::open_args o = win_replica_open(f, hid, gen);
+			o.role = "successor";
+			o.from_epoch.clear();
+			o.to_epoch.clear();
+			o.expected_incarnation.clear();
+			o.leader_epoch = 7;
+			return o;
+		}
+
+		storage_rocksdb::seal_args win_replica_seal(const win_fixture& f, const char* hid, uint64_t gen, uint64_t L, uint64_t wait_ms) {
+			storage_rocksdb::seal_args a;
+			a.hid = hid;
+			a.gen = gen;
+			a.last_lsn = L;
+			a.left_master_id = f.mid;
+			a.left_incarnation = "old-incarnation";
+			a.wait_ms = wait_ms;
+			a.commit_deadline_ms = wal_pin::now_ms() + 60000;
+			a.has_seq = true;
+			a.seq = 500;
+			a.master_id = "new-master-id";
+			return a;
+		}
+
+		struct win_seal_run {
+			storage_rocksdb* s;
+			storage_rocksdb::seal_args a;
+			storage_rocksdb::pending_history out;
+			string res;
+			int rc;
+			volatile bool done;
+			uint64_t took_us;
+		};
+		void* win_run_seal(void* p) {
+			win_seal_run* r = static_cast<win_seal_run*>(p);
+			const uint64_t t0 = win_now_us();
+			r->rc = r->s->history_seal(r->a, r->out, r->res);
+			r->took_us = win_now_us() - t0;
+			r->done = true;
+			return NULL;
+		}
+
+		volatile int win_hook_in_lock = 0;
+		void win_hook_hold_lock(storage_rocksdb*) {
+			win_hook_in_lock = 1;
+			usleep(400000);
+		}
+		volatile int win_hook_calls = 0;
+		volatile int win_hook_moved = 0;
+		void win_hook_move_cursor_once(storage_rocksdb* s) {
+			if (win_hook_calls++ == 0) {
+				// the follower re-connected / a rebuild moved the cursor between the wait and the lock
+				s->set_repl_last_lsn(19);
+				win_hook_moved = 1;
+			}
+		}
+	}
+
+	// STEP 0 (the premise): a section that holds the whole-DB lock exclusively
+	// stalls the follower for as long as it is held — the follower's apply needs
+	// that lock shared. And the re-check + pause + seal is ONE section: the apply
+	// that was waiting is refused afterwards (paused), never applied in between.
+	void test_window_exclusive_section_stalls_the_follower_and_seal_is_atomic() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-lock", 5), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		win_hook_in_lock = 0;
+		storage_rocksdb::_test_hook_seal_in_lock = win_hook_hold_lock;
+		win_seal_run r;
+		r.s = f.s;
+		r.a = win_replica_seal(f, "w-lock", 5, 20, 5000);
+		r.rc = -2;
+		r.done = false;
+		r.took_us = 0;
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, win_run_seal, &r));
+		for (int i = 0; i < 500 && !win_hook_in_lock; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(win_hook_in_lock != 0);
+		// the follower's next group arrives while the seal is inside its section
+		storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+		const uint64_t t0 = win_now_us();
+		const int arc = win_apply(f, 21, why);
+		const uint64_t waited = win_now_us() - t0;
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, r.rc);
+		cut_assert_equal_string("sealed", r.res.c_str());
+		// it waited for the section (the hook holds it 400 ms) ...
+		cut_assert_true(waited > 250000);
+		// ... and was then refused by the hold the seal set in the SAME section:
+		// not applied before the seal, not applied after it
+		cut_assert_equal_int(-1, arc);
+		cppcut_assert_equal(static_cast<int>(storage_rocksdb::apply_refused_paused), static_cast<int>(why));
+		cppcut_assert_equal(static_cast<uint64_t>(20), f.s->get_repl_last_lsn());
+		storage_rocksdb::pending_history p;
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cut_assert_true(f.s->follow_paused());
+		win_close(f);
+	}
+
+	// STEP 0 (the design's assumption): while a seal WAITS for the cursor it holds
+	// no lock, so the follower keeps advancing, the other admin operations are not
+	// held up, and the seal completes right after the cursor reaches L.
+	void test_window_seal_waits_outside_the_lock_and_the_follower_keeps_advancing() {
+		win_fixture f;
+		win_open(f, 9, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-wait", 5), out, res));
+		win_seal_run r;
+		r.s = f.s;
+		r.a = win_replica_seal(f, "w-wait", 5, 20, 20000);
+		r.rc = -2;
+		r.done = false;
+		r.took_us = 0;
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, win_run_seal, &r));
+		uint64_t worst_apply_us = 0, worst_admin_us = 0;
+		for (uint64_t seq = 10; seq <= 20; seq++) {
+			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+			const uint64_t a0 = win_now_us();
+			const int arc = win_apply(f, seq, why);
+			worst_apply_us = std::max(worst_apply_us, win_now_us() - a0);
+			cut_assert_equal_int(0, arc);
+			if (seq < 20) {
+				// other admin operations are served while the seal waits
+				const uint64_t b0 = win_now_us();
+				storage_rocksdb::fence_snapshot snap;
+				cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+				storage_rocksdb::pending_history p;
+				cut_assert_true(f.s->get_pending_history(p));
+				cut_assert_equal_string("open", p.phase.c_str());
+				string dres;
+				cut_assert_equal_int(-1, f.s->history_discard_g("another-hid", 5, "probe", dres));
+				worst_admin_us = std::max(worst_admin_us, win_now_us() - b0);
+				cut_assert_false(r.done);
+				usleep(15000);
+			}
+		}
+		for (int i = 0; i < 1000 && !r.done; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(r.done);
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, r.rc);
+		cut_assert_equal_string("sealed", r.res.c_str());
+		// no apply and no admin call waited for the seal's wait (generous bounds:
+		// they would be the whole deadline if the wait held the lock)
+		cut_assert_true(worst_apply_us < 1000000);
+		cut_assert_true(worst_admin_us < 1000000);
+		// the seal woke on the cursor, it did not sleep a poll interval
+		cut_assert_true(r.took_us < 1500000);
+		cppcut_assert_equal(static_cast<uint64_t>(20), f.s->get_repl_last_lsn());
+		cut_assert_equal_int(500, static_cast<int>(r.out.seq));
+		cut_assert_equal_string("new-master-id", r.out.master_id.c_str());
+		win_close(f);
+	}
+
+	// A re-check that fails (the cursor moved between the wait and the lock: a
+	// re-connect, a rebuild) leaves the lock, changes nothing and waits again
+	// within the deadline; a seal that never reaches L ends as tail_behind with the
+	// open record untouched and the follower not held.
+	void test_window_seal_recheck_failure_retries_and_the_deadline_is_tail_behind() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-retry", 5), out, res));
+		win_hook_calls = 0;
+		win_hook_moved = 0;
+		storage_rocksdb::_test_hook_seal_after_wait = win_hook_move_cursor_once;
+		win_seal_run r;
+		r.s = f.s;
+		r.a = win_replica_seal(f, "w-retry", 5, 20, 20000);
+		r.rc = -2;
+		r.done = false;
+		r.took_us = 0;
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, win_run_seal, &r));
+		for (int i = 0; i < 500 && !win_hook_moved; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(win_hook_moved != 0);
+		// (c) the failed re-check changed nothing: the record is still open, the follower is free
+		usleep(30000);
+		cut_assert_false(r.done);
+		storage_rocksdb::pending_history p;
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("open", p.phase.c_str());
+		cut_assert_false(f.s->follow_paused());
+		// the follower catches up again
+		storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+		cut_assert_equal_int(0, win_apply(f, 20, why));
+		for (int i = 0; i < 1000 && !r.done; i++) {
+			usleep(2000);
+		}
+		cut_assert_true(r.done);
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, r.rc);
+		cut_assert_equal_string("sealed", r.res.c_str());
+		cut_assert_true(win_hook_calls >= 2);
+		cut_assert_true(f.s->follow_paused());
+		win_close(f);
+
+		// the deadline
+		win_fixture g;
+		win_open(g, 10, 5);
+		cut_assert_equal_int(0, g.s->history_open(win_replica_open(g, "w-late", 5), out, res));
+		win_seal_run late;
+		late.s = g.s;
+		late.a = win_replica_seal(g, "w-late", 5, 20, 120);
+		late.rc = -2;
+		late.done = false;
+		late.took_us = 0;
+		win_run_seal(&late);
+		cut_assert_equal_int(-1, late.rc);
+		cut_assert_equal_string("refused:tail_behind", late.res.c_str());
+		cut_assert_true(late.took_us >= 100000);
+		cut_assert_true(late.took_us < 3000000);
+		cut_assert_true(g.s->get_pending_history(p));
+		cut_assert_equal_string("open", p.phase.c_str());
+		cut_assert_false(g.s->follow_paused());
+		// and a cursor already past L is not waited for
+		cut_assert_equal_int(0, g.s->set_repl_last_lsn(25));
+		cut_assert_equal_int(-1, g.s->history_seal(late.a, out, res));
+		cut_assert_equal_string("refused:cursor_ahead", res.c_str());
+		win_close(g);
+	}
+
+	namespace {
+		struct win_stress {
+			win_fixture* f;
+			volatile bool stop;
+			volatile int follower_done, forward_done, ops_done;
+			volatile int follower_applied, forwards_applied, op_cycles;
+			volatile int follower_failures;
+		};
+		void* win_stress_follower(void* p) {
+			win_stress* x = static_cast<win_stress*>(p);
+			uint64_t seq = x->f->s->get_repl_last_lsn() + 1;
+			while (!x->stop) {
+				// an empty group still takes the apply lock and the whole-DB lock
+				// exactly as a real one does (the cursor-only path)
+				storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+				rocksdb::WriteBatch empty;
+				uint64_t ap = 0, sk = 0;
+				const int rc = x->f->s->apply_wal_batch(x->f->e0, x->f->inc, seq, empty, ap, sk, why);
+				if (rc == 0) {
+					x->follower_applied++;
+				} else if (why != storage_rocksdb::apply_refused_paused) {
+					x->follower_failures++;
+				}
+				usleep(200);
+			}
+			x->follower_done = 1;
+			return NULL;
+		}
+		void* win_stress_forward(void* p) {
+			win_stress* x = static_cast<win_stress*>(p);
+			int i = 0;
+			while (!x->stop) {
+				char key[64];
+				snprintf(key, sizeof(key), "fw%d", i);
+				storage::entry e = val_entry(key, "v", 1);
+				x->f->s->apply_forwarded_change(x->f->e0, x->f->inc, 900000 + i, e, false);
+				x->forwards_applied++;
+				i++;
+				usleep(100);
+			}
+			x->forward_done = 1;
+			return NULL;
+		}
+		void* win_stress_ops(void* p) {
+			win_stress* x = static_cast<win_stress*>(p);
+			int i = 0;
+			while (!x->stop) {
+				char hid[32];
+				snprintf(hid, sizeof(hid), "w-stress-%d", i);
+				storage_rocksdb::open_args o = win_replica_open(*x->f, hid, x->f->gen);
+				storage_rocksdb::pending_history out;
+				string res;
+				x->f->s->history_open(o, out, res);
+				storage_rocksdb::fence_snapshot snap;
+				x->f->s->history_fence_snapshot(snap);
+				// a seal that cannot be satisfied: waits outside the lock, then gives up
+				storage_rocksdb::seal_args a = win_replica_seal(*x->f, hid, x->f->gen, 1, 5);
+				x->f->s->history_seal(a, out, res);
+				x->f->s->history_discard_g(hid, x->f->gen, "stress", res);
+				x->op_cycles++;
+				i++;
+			}
+			x->ops_done = 1;
+			return NULL;
+		}
+	}
+
+	// No deadlock between the follower, the forward path and the window's
+	// operations (open, seal, discard, snapshot, install) running together; the
+	// cluster's write section is never taken under the whole-DB lock, and
+	// nothing here takes _repl_apply_lock under it (lock order unchanged).
+	void test_window_operations_do_not_deadlock_with_the_follower_and_the_forward_path() {
+		win_fixture f;
+		win_open(f, 100, 5);
+		win_stress st;
+		st.f = &f;
+		st.stop = false;
+		st.follower_done = st.forward_done = st.ops_done = 0;
+		st.follower_applied = st.forwards_applied = st.op_cycles = 0;
+		st.follower_failures = 0;
+		pthread_t tf, tw, to;
+		cut_assert_equal_int(0, pthread_create(&tf, NULL, win_stress_follower, &st));
+		cut_assert_equal_int(0, pthread_create(&tw, NULL, win_stress_forward, &st));
+		cut_assert_equal_int(0, pthread_create(&to, NULL, win_stress_ops, &st));
+		usleep(1500000);
+		st.stop = true;
+		for (int i = 0; i < 1500 && !(st.follower_done && st.forward_done && st.ops_done); i++) {
+			usleep(10000);
+		}
+		cut_assert_true(st.follower_done && st.forward_done && st.ops_done);
+		pthread_join(tf, NULL);
+		pthread_join(tw, NULL);
+		pthread_join(to, NULL);
+		// all three made progress (none starved by the others)
+		cut_assert_true(st.follower_applied > 10);
+		cut_assert_true(st.forwards_applied > 10);
+		cut_assert_true(st.op_cycles > 5);
+		cut_assert_equal_int(0, st.follower_failures);
+		win_close(f);
+	}
+
+	// install: durable, monotonic, idempotent; a stale leader is refused and never
+	// retried; the generation survives a restart AND a copy-independent reopen.
+	void test_window_fence_install_is_monotonic_and_survives_restart() {
+		win_fixture f;
+		win_open(f, 5, 0);
+		storage_rocksdb::fence_snapshot snap;
+		string res;
+		cppcut_assert_equal(static_cast<uint64_t>(0), f.s->get_fence_gen());
+		cut_assert_equal_int(-1, f.s->history_fence_install(0, snap, res));
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(7), snap.stored_gen);
+		cut_assert_equal_string("none", snap.phase.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		cut_assert_equal_string("already", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_fence_install(6, snap, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(7), f.s->get_fence_gen());
+		cut_assert_equal_int(0, f.s->history_fence_install(9, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		// restart: the generation is read back (a file outside the DB)
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cppcut_assert_equal(static_cast<uint64_t>(9), f.s->get_fence_gen());
+		cut_assert_equal_int(-1, f.s->history_fence_install(8, snap, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		drop_rocksdb(f.s, win_dir);
+	}
+
+	// Every state-changing operation checks `op.g == stored_gen` in its own
+	// exclusive section: older = stale_leader, newer = not_installed, and the
+	// state does not change. The newer leader then takes over the record.
+	void test_window_stale_generation_is_refused_by_every_operation() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, now_p;
+		// not installed yet
+		cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-a", 6), out, res));
+		cut_assert_equal_string("refused:not_installed", res.c_str());
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-a", 5), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		// leader B (gen 6) installs: A (gen 5) is now stale for everything
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_fence_install(6, snap, res));
+		cut_assert_equal_string("open", snap.phase.c_str());
+		cut_assert_equal_string("w-a", snap.hid.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(5), snap.record_gen);
+		cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-a2", 5), out, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		storage_rocksdb::seal_args sa = win_replica_seal(f, "w-a", 5, 20, 50);
+		cut_assert_equal_int(-1, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-a", 5, 77, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-a", 5, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_true(f.s->get_pending_history(now_p));
+		cut_assert_equal_string("open", now_p.phase.c_str());
+		cut_assert_false(f.s->follow_paused());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "w-a", true).c_str());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "", false).c_str());
+		// B seals A's open record (it is the same handover) and later discards it
+		sa = win_replica_seal(f, "w-a", 6, 20, 2000);
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(6), out.gen);
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-a", 5, 77, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(0, f.s->history_arm_g("w-a", 6, 77, res));
+		cut_assert_equal_string("armed", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-a", 5, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(0, f.s->history_discard_g("w-a", 6, "rollback", res));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_false(f.s->get_pending_history(now_p));
+		cut_assert_false(f.s->follow_paused());
+		// the discard is remembered: a V2 for that hid is refused by the gate
+		cut_assert_equal_string("no_sealed_record", f.s->history_map_gate(6, "w-a", true).c_str());
+		cut_assert_equal_string("", f.s->history_map_gate(6, "w-a", false).c_str());
+		cut_assert_equal_string("not_installed", f.s->history_map_gate(7, "w-a", true).c_str());
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		cut_assert_equal_string("discarded", snap.done_state.c_str());
+		win_close(f);
+	}
+
+	// S-F4 (E2E 48928106816): a superseded attempt (generation 1) left an open
+	// record under a hid the ledger never recorded (a2). The takeover under
+	// generation 12 asks to discard the stored entry's hid (a1): the node holds
+	// another hid's record, opened under a LOWER generation, still open. That
+	// record is cleared at once (the leader that opened it is fenced and
+	// promised nothing on it) instead of refusing other_handover until its TTL.
+	// A sealed record of a lower generation, a record of the leader's own
+	// generation and a legacy record are not cleared.
+	void test_window_discard_clears_an_open_record_of_a_lower_generation() {
+		win_fixture f;
+		win_open(f, 20, 1);
+		string res;
+		storage_rocksdb::pending_history out, now_p;
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_open(win_successor_open(f, "p0-a2", 1), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_install(12, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		// the superseded leader is stale; the takeover's discard of a1 clears a2
+		cut_assert_equal_int(-1, f.s->history_discard_g("p0-a2", 1, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(0, f.s->history_discard_g("p0-a1", 12, "takeover", res));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_false(f.s->get_pending_history(now_p));
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("p0-a2", snap.done_hid.c_str());
+		cut_assert_equal_string("discarded", snap.done_state.c_str());
+		// nothing held: a second discard is "already"
+		cut_assert_equal_int(0, f.s->history_discard_g("p0-a1", 12, "takeover", res));
+		cut_assert_equal_string("already", res.c_str());
+		// the fresh window of the takeover opens on the cleared node
+		cut_assert_equal_int(0, f.s->history_open(win_successor_open(f, "p0-a3", 12), out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		// a record of the leader's own generation is another handover's
+		cut_assert_equal_int(-1, f.s->history_discard_g("p0-a1", 12, "takeover", res));
+		cut_assert_equal_string("refused:other_handover", res.c_str());
+		cut_assert_true(f.s->get_pending_history(now_p));
+		cut_assert_equal_string("p0-a3", now_p.hid.c_str());
+		win_close(f);
+	}
+
+	// the sealed rule: a sealed record keeps its protection whatever its
+	// generation (design: a sealed successor holds every acknowledged write and
+	// the takeover goes on with it); only the hid it holds may discard it
+	void test_window_discard_keeps_a_sealed_record_of_a_lower_generation() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, now_p;
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-s", 5), out, res));
+		cut_assert_equal_int(0, f.s->history_seal(win_replica_seal(f, "w-s", 5, 20, 2000), out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_install(6, snap, res));
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-other", 6, "takeover", res));
+		cut_assert_equal_string("refused:other_handover", res.c_str());
+		cut_assert_true(f.s->get_pending_history(now_p));
+		cut_assert_equal_string("w-s", now_p.hid.c_str());
+		cut_assert_equal_string("sealed", now_p.phase.c_str());
+		win_close(f);
+	}
+
+	// A pod recreated on an empty volume holds generation 0 until it is made a
+	// participant (the operator installs the ledger's generation when the node
+	// registers). Before that it takes no operation of any leader (all
+	// not_installed), and a map that would make it master is refused; after the
+	// install it is at the current generation and an older leader is stale on
+	// every operation (docs: S-F1, the recreated master pod).
+	void test_window_pod_without_generation_takes_no_leader_operation_until_installed() {
+		win_fixture f;
+		win_open(f, 20, 0);
+		string res;
+		storage_rocksdb::pending_history out;
+		storage_rocksdb::fence_snapshot snap;
+		cppcut_assert_equal(static_cast<uint64_t>(0), f.s->get_fence_gen());
+		// an old leader (generation 5) and the current one (7): neither is accepted
+		for (uint64_t g = 5; g <= 7; g += 2) {
+			cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-new", g), out, res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			storage_rocksdb::seal_args sa = win_replica_seal(f, "w-new", g, 20, 50);
+			cut_assert_equal_int(-1, f.s->history_seal(sa, out, res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			cut_assert_equal_int(-1, f.s->history_arm_g("w-new", g, 77, res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			cut_assert_equal_int(-1, f.s->history_discard_g("w-new", g, "late", res));
+			cut_assert_equal_string("refused:not_installed", res.c_str());
+			// a node map that makes this node the master is not taken under a generation it does not hold
+			cut_assert_equal_string("not_installed", f.s->history_map_gate(g, "w-new", true).c_str());
+		}
+		storage_rocksdb::pending_history now_p;
+		cut_assert_false(f.s->get_pending_history(now_p));
+		// the register-time install brings it to the current generation
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		cut_assert_equal_string("installed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(7), f.s->get_fence_gen());
+		// the old leader is now stale on everything, the map included
+		cut_assert_equal_int(-1, f.s->history_open(win_replica_open(f, "w-old", 5), out, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-old", 5, 77, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_discard_g("w-old", 5, "late", res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_fence_install(5, snap, res));
+		cut_assert_equal_string("refused:stale_leader", res.c_str());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "w-old", true).c_str());
+		cut_assert_equal_string("stale_leader", f.s->history_map_gate(5, "", false).c_str());
+		cut_assert_false(f.s->get_pending_history(now_p));
+		win_close(f);
+	}
+
+	// open: idempotent for the same request, refused for another while one is
+	// pending, mints E' on the successor, checks the epoch / incarnation / pod uid
+	// of a replica; an open record can be neither armed nor committed.
+	void test_window_open_states_cannot_be_armed_or_committed() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, again;
+		storage_rocksdb::open_args o = win_successor_open(f, "w-open", 5);
+		cut_assert_equal_int(0, f.s->history_open(o, out, res));
+		cut_assert_equal_string("opened", res.c_str());
+		cut_assert_equal_string("open", out.phase.c_str());
+		cut_assert_equal_string(f.e0.c_str(), out.from_epoch.c_str());
+		cut_assert_true(out.to_epoch != f.e0 && !out.to_epoch.empty());
+		cppcut_assert_equal(static_cast<uint64_t>(0), out.seq);
+		cut_assert_true(out.master_id.empty());
+		cut_assert_equal_int(0, f.s->history_open(o, again, res));
+		cut_assert_equal_string("already", res.c_str());
+		cut_assert_equal_string(out.to_epoch.c_str(), again.to_epoch.c_str());
+		cut_assert_equal_int(-1, f.s->history_open(win_successor_open(f, "w-other", 5), again, res));
+		cut_assert_equal_string("refused:another_pending", res.c_str());
+		storage_rocksdb::open_args diff = o;
+		diff.deadline_ms += 1;
+		cut_assert_equal_int(-1, f.s->history_open(diff, again, res));
+		cut_assert_equal_string("refused:different_tuple", res.c_str());
+		// not armable, not committable, a map does not discard it
+		cut_assert_equal_int(-1, f.s->history_arm("w-open", 41, res));
+		cut_assert_equal_string("refused:not_sealed", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_arm_g("w-open", 5, 41, res));
+		cut_assert_equal_string("refused:not_sealed", res.c_str());
+		cut_assert_equal_int(-1, f.s->history_commit("w-open", res));
+		cut_assert_equal_string("refused:not_sealed", res.c_str());
+		cut_assert_equal_int(0, f.s->history_on_map(0, "old:12121", "me:12121", 3));
+		cut_assert_true(f.s->get_pending_history(again));
+		cut_assert_equal_string("open", again.phase.c_str());
+		// promoted with no sealed record: the open record goes
+		cut_assert_equal_int(0, f.s->history_on_promotion(0, "succ:12121", 9));
+		cut_assert_false(f.s->get_pending_history(again));
+		// a replica: epoch, incarnation and the pod it is addressed to are checked
+		storage_rocksdb::open_args ro = win_replica_open(f, "w-rep", 5);
+		storage_rocksdb::open_args bad = ro;
+		bad.from_epoch = "1:other";
+		cut_assert_equal_int(-1, f.s->history_open(bad, again, res));
+		cut_assert_equal_string("refused:epoch", res.c_str());
+		bad = ro;
+		bad.expected_incarnation = "other-incarnation";
+		cut_assert_equal_int(-1, f.s->history_open(bad, again, res));
+		cut_assert_equal_string("refused:incarnation", res.c_str());
+		bad = ro;
+		bad.pod_uid = "uid-of-another-pod";
+		cut_assert_equal_int(-1, f.s->history_open(bad, again, res));
+		cut_assert_equal_string("refused:pod_uid", res.c_str());
+		cut_assert_equal_int(0, f.s->history_open(ro, again, res));
+		cut_assert_equal_string("opened", res.c_str());
+		// open does not hold the follower toward the old master; it does toward the successor
+		cut_assert_false(f.s->history_follow_blocked("old:12121"));
+		cut_assert_true(f.s->history_follow_blocked("succ:12121"));
+		cut_assert_false(f.s->follow_paused());
+		win_close(f);
+	}
+
+	// Each pending state across a restart (crash): open and sealed are durable, a
+	// sealed record holds the follower again after the reopen, committed and
+	// discarded leave their trace, and v1 records keep their exact legacy form.
+	void test_window_pending_states_survive_a_restart() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, p;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-crash", 5), out, res));
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("open", p.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(5), p.gen);
+		cut_assert_false(f.s->follow_paused());
+		cppcut_assert_equal(static_cast<uint64_t>(5), f.s->get_fence_gen());
+		storage_rocksdb::seal_args sa = win_replica_seal(f, "w-crash", 5, 20, 2000);
+		sa.arm_version = 77;
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(77), out.armed_version);
+		// the same seal again is idempotent (a lost reply)
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("already", res.c_str());
+		storage_rocksdb::seal_args other = sa;
+		other.seq = 501;
+		cut_assert_equal_int(-1, f.s->history_seal(other, out, res));
+		cut_assert_equal_string("refused:different_tuple", res.c_str());
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(500), p.seq);
+		cppcut_assert_equal(static_cast<uint64_t>(77), p.armed_version);
+		cut_assert_true(f.s->follow_paused());
+		// and the follower stays refused after the restart too
+		storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+		f.scratch = make_rocksdb(win_scratch_dir);
+		cut_assert_equal_int(-1, win_apply(f, 21, why));
+		cppcut_assert_equal(static_cast<int>(storage_rocksdb::apply_refused_paused), static_cast<int>(why));
+		// committed: the V2 that was armed for
+		cut_assert_equal_string("", f.s->history_map_gate(5, "w-crash", true).c_str());
+		cut_assert_equal_int(1, f.s->history_on_map(0, "succ:12121", "me:12121", 77));
+		cut_assert_false(f.s->follow_paused());
+		cut_assert_equal_string("99:window", f.s->get_source_epoch().c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(500), f.s->get_repl_last_lsn());
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("none", snap.phase.c_str());
+		cut_assert_equal_string("w-crash", snap.done_hid.c_str());
+		cut_assert_equal_string("committed", snap.done_state.c_str());
+		cut_assert_equal_string("99:window", snap.done_epoch.c_str());
+		// a resent V2 of a committed handover passes the gate; another hid does not
+		cut_assert_equal_string("", f.s->history_map_gate(5, "w-crash", true).c_str());
+		cut_assert_equal_string("no_sealed_record", f.s->history_map_gate(5, "w-x", true).c_str());
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("committed", snap.done_state.c_str());
+		cut_assert_false(f.s->follow_paused());
+		drop_rocksdb(f.s, win_dir);
+
+		// the record forms: a legacy prepare is still "v1", the window's is "v2"
+		storage_rocksdb::pending_history legacy;
+		legacy.role = "replica";
+		legacy.hid = "h";
+		legacy.successor = "s:1";
+		legacy.from_epoch = "e1";
+		legacy.to_epoch = "e2";
+		legacy.seq = 4;
+		legacy.master_id = "m";
+		legacy.deadline_ms = 9;
+		legacy.incarnation = "i";
+		cut_assert_equal_string("v1 replica h 0 s:1 e1 e2 4 m 9 i 0", storage_rocksdb::serialize_pending(legacy).c_str());
+		storage_rocksdb::pending_history parsed;
+		cut_assert_true(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(legacy), parsed));
+		cut_assert_equal_string("sealed", parsed.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(0), parsed.gen);
+		storage_rocksdb::pending_history op = legacy;
+		op.phase = "open";
+		op.gen = 3;
+		op.seq = 0;
+		op.master_id.clear();
+		cut_assert_equal_string("v2 open 3 replica h 0 s:1 e1 e2 0 - 9 i 0", storage_rocksdb::serialize_pending(op).c_str());
+		cut_assert_true(storage_rocksdb::parse_pending(storage_rocksdb::serialize_pending(op), parsed));
+		cut_assert_equal_string("open", parsed.phase.c_str());
+		cut_assert_true(parsed.master_id.empty());
+		cut_assert_false(storage_rocksdb::parse_pending("v1 replica h 0 s:1 e1 e2 4 - 9 i 0", parsed));
+		cut_assert_false(storage_rocksdb::parse_pending("v2 open 0 replica h 0 s:1 e1 e2 0 - 9 i 0", parsed));
+		cut_assert_false(storage_rocksdb::parse_pending("v2 open 3 replica h 0 s:1 e1 e2 5 - 9 i 0", parsed));
+	}
+
+	// (d) of the first measurement: a sealed record survives a restart AND the map
+	// a restarted pod is handed (it still names the old master) does not discard
+	// it; only the operator's discard by generation (or the deadline) ends it.
+	void test_window_sealed_record_survives_a_restart_and_the_old_master_map() {
+		win_fixture f;
+		win_open(f, 20, 6);
+		string res;
+		storage_rocksdb::pending_history out, p;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-seal-d", 6), out, res));
+		storage_rocksdb::seal_args sa = win_replica_seal(f, "w-seal-d", 6, 20, 2000);
+		cut_assert_equal_int(0, f.s->history_seal(sa, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(500), p.seq);
+		cut_assert_true(f.s->follow_paused());
+		// the map at the restart names the old master
+		cut_assert_equal_int(0, f.s->history_on_map(0, "old:12121", "me:12121", 5));
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		cut_assert_true(f.s->follow_paused());
+		drop_rocksdb_noremove(f.s);
+		f.s = make_rocksdb(win_dir);
+		cut_assert_true(f.s->get_pending_history(p));
+		cut_assert_equal_string("sealed", p.phase.c_str());
+		drop_rocksdb(f.s, win_dir);
+	}
+
+	// The successor: seal decides S and master_id' from its own cursor under the
+	// lock, records the old master's L and the fence evidence, and the commit at
+	// V2 writes the continuation record with caught_up (cursor == L).
+	void test_window_successor_seal_and_commit() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out, p;
+		cut_assert_equal_int(0, f.s->history_open(win_successor_open(f, "w-succ", 5), out, res));
+		const string to_epoch = out.to_epoch;
+		storage_rocksdb::seal_args a;
+		a.hid = "w-succ";
+		a.gen = 5;
+		a.last_lsn = 20;
+		a.left_master_id = f.mid;
+		a.left_incarnation = "old-incarnation";
+		a.wait_ms = 500;
+		a.commit_deadline_ms = wal_pin::now_ms() + 60000;
+		a.arm_version = 41;
+		// a replica's S is refused for a successor, and a wrong L is a tail_behind/ahead
+		storage_rocksdb::seal_args bad = a;
+		bad.has_seq = true;
+		bad.seq = 4;
+		bad.master_id = "x";
+		cut_assert_equal_int(-1, f.s->history_seal(bad, out, res));
+		cut_assert_equal_string("refused:bad_args", res.c_str());
+		bad = a;
+		bad.left_master_id = "another-master";
+		cut_assert_equal_int(-1, f.s->history_seal(bad, out, res));
+		cut_assert_equal_string("refused:master_id", res.c_str());
+		cut_assert_equal_int(0, f.s->history_seal(a, out, res));
+		cut_assert_equal_string("sealed", res.c_str());
+		cut_assert_equal_string("sealed", out.phase.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(20), out.old_last_lsn);
+		cut_assert_true(out.caught_up_at_prepare);
+		cut_assert_equal_string(to_epoch.c_str(), out.to_epoch.c_str());
+		// the cursor (20) is above the successor's own sequence: a new master_id
+		cut_assert_true(out.master_id != f.mid && !out.master_id.empty());
+		cppcut_assert_equal(static_cast<uint64_t>(41), out.armed_version);
+		// V2 for another version does not commit; the armed one does
+		cut_assert_equal_int(0, f.s->history_on_promotion(0, "succ:12121", 40));
+		cut_assert_equal_int(0, f.s->history_on_promotion(0, "other:12121", 41));
+		cut_assert_equal_int(1, f.s->history_on_promotion(0, "succ:12121", 41));
+		cut_assert_equal_string(to_epoch.c_str(), f.s->get_source_epoch().c_str());
+		cut_assert_false(f.s->get_pending_history(p));
+		cut_assert_false(f.s->follow_paused());
+		const string cont = f.s->get_continuation_record();
+		storage_rocksdb::continuation_record cr;
+		cut_assert_true(storage_rocksdb::parse_continuation(cont, cr));
+		cut_assert_equal_string("w-succ", cr.hid.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(20), cr.old_last_lsn);
+		cut_assert_true(cr.caught_up);
+		string pres;
+		f.s->wal_pin_release("w-succ", pres);
+		win_close(f);
+	}
+	// }}}
+
 	// {{{ durable live-key count, stage S1 (docs/design-durable-key-count.md rev3)
 	//
 	// Nothing in S1 emits a Merge; these tests prove what has to exist BEFORE one
@@ -9282,7 +10466,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cppcut_assert_equal(string("\x01\0\0\0\0\0\0\0", 8), live_count::delta_operand(1));
 		cppcut_assert_equal(string("\xff\xff\xff\xff\xff\xff\xff\xff", 8), live_count::delta_operand(-1));
 		cppcut_assert_equal(string("\x00\x01\0\0\0\0\0\0", 8), live_count::delta_operand(256));
-		cppcut_assert_equal(1, live_count::kCountCap);
+		cppcut_assert_equal(2, live_count::kCountCap);
 		cppcut_assert_equal(string("__flare_count_v1"), string(live_count::kMarkerCfName));
 	}
 
@@ -9582,7 +10766,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cut_assert_equal_int(0, wal_archive::read_base_file(cp, b));
 		const wal_archive::identity id = wa_identity_of(s);
 		drop_rocksdb_noremove(s);		// the checkpoint lives under the data dir
-		// a later release records capability 2 in the checkpoint's marker: raise the row in the copy
+		// a later release records a capability above this binary's in the checkpoint's marker: raise the row in the copy
 		{
 			rocksdb::DB* db = NULL;
 			vector<rocksdb::ColumnFamilyHandle*> h;
@@ -9590,7 +10774,7 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 			cut_assert_true(lc_raw_open(cp, n, &db, h).ok());
 			for (size_t i = 0; i < n.size(); i++) {
 				if (n[i] == "__flare_count_v1") {
-					cut_assert_true(db->Put(rocksdb::WriteOptions(), h[i], live_count::kMarkerCapKey, "2").ok());
+					cut_assert_true(db->Put(rocksdb::WriteOptions(), h[i], live_count::kMarkerCapKey, boost::lexical_cast<string>(live_count::kCountCap + 1)).ok());
 				}
 			}
 			lc_raw_close(db, h);
@@ -9634,8 +10818,8 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cut_assert_true(s->has_count_marker());
 		string v;
 		cut_assert_equal_int(0, storage_get_string(s, "k", v));
-		// a marker that needs capability 2 is refused by this (capability 1) binary: fail closed
-		cut_assert_equal_int(0, s->create_count_marker(2));
+		// a marker that needs a capability above this binary's is refused: fail closed
+		cut_assert_equal_int(0, s->create_count_marker(live_count::kCountCap + 1));
 		drop_rocksdb_noremove(s);
 		const string before = lc_file_hash_dir(lc_db_path(wal_master_dir));
 		storage_rocksdb* refused = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024);
@@ -9763,6 +10947,919 @@ void test_reseed_serve_to_a_slow_reader_completes_past_several_windows() {
 		cut_assert_equal_int(0, s->purge_count_namespace_and_prove(proof), cut_message("%s", proof.c_str()));
 		cut_assert_true(proof.find("marker=absent") != string::npos, cut_message("%s", proof.c_str()));
 		drop_rocksdb(s, wal_master_dir);
+	}
+	// }}}
+
+	// {{{ durable live-key count, stage S2 (docs/durable-key-count-s2.md)
+	//
+	// There is no on/off flag: a node the operator ARMED builds its counter at the next
+	// open (the blocking Stage 1 backfill) and from then on every counted write emits
+	// its delta in the same WriteBatch. "kill" in these tests = the storage handle
+	// dropped without the clean-shutdown record, so the next open cannot use the record
+	// and the only exact source besides a scan is the counter.
+	namespace {
+		const char* const dc_token = "v1:2:7:abc123";
+		const char dc_src_dir[] = "tmp_dc_src";
+
+		void dc_kill(storage_rocksdb*& s) {
+			s->set_count_record_on_close_for_test(false);
+			drop_rocksdb_noremove(s);
+		}
+
+		// the number of live keys by a full iteration: the audit every test compares with
+		uint64_t dc_scan(storage_rocksdb* s) {
+			uint64_t n = 0;
+			string k;
+			s->iter_begin();
+			while (s->iter_next(k) == storage::iteration_continue) {
+				n++;
+			}
+			s->iter_end();
+			return n;
+		}
+
+		// counter == scan == count(), and the counter state is the one this copy wrote
+		void dc_assert_exact(storage_rocksdb* s, const string& what) {
+			uint64_t n = 0;
+			cut_assert_equal_int(0, s->read_live_counter_for_test(n), cut_message("%s: the counter is not exact", what.c_str()));
+			cppcut_assert_equal(dc_scan(s), n, cut_message("%s: counter != scan", what.c_str()));
+			cppcut_assert_equal(static_cast<uint32_t>(n), s->count(), cut_message("%s: count() != counter", what.c_str()));
+		}
+
+		void dc_arm(storage_rocksdb* s) {
+			string r;
+			cut_assert_equal_int(0, s->durable_count_arm(dc_token, r));
+			cut_assert_equal_string("armed", r.c_str());
+		}
+
+		// an armed, ready, EMPTY copy: open, arm, reopen (the seed makes it ready)
+		storage_rocksdb* dc_ready(const char* dir) {
+			storage_rocksdb* s = make_rocksdb(dir);
+			if (!s->durable_count_armed()) {
+				dc_arm(s);
+				cut_assert_false(s->durable_count_on());
+				drop_rocksdb_noremove(s);
+				s = make_rocksdb(dir);
+			}
+			cut_assert_true(s->durable_count_on());
+			return s;
+		}
+
+		// kill, reopen: the reopen must read the counter (no scan) and the counter must be exact
+		storage_rocksdb* dc_kill_reopen_exact(storage_rocksdb*& s, const char* dir, const string& what) {
+			dc_kill(s);
+			s = make_rocksdb(dir);
+			cut_assert_true(s->durable_count_on(), cut_message("%s: not ready after the reopen", what.c_str()));
+			cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_scans_for_test(), cut_message("%s: the open scanned", what.c_str()));
+			dc_assert_exact(s, what);
+			return s;
+		}
+
+		int dc_set(storage* s, const string& key, const string& value, int behavior = 0, time_t expire = 0, uint64_t version = 0) {
+			storage::entry e;
+			e.key = key;
+			e.flag = 0;
+			e.expire = expire;
+			e.version = version;
+			e.size = value.size();
+			shared_byte data(new uint8_t[value.size()]);
+			memcpy(data.get(), value.data(), value.size());
+			e.data = data;
+			storage::result r;
+			return s->set(e, r, behavior);
+		}
+
+		storage::result dc_set_r(storage* s, const string& key, const string& value, int behavior, uint64_t version = 0) {
+			storage::entry e;
+			e.key = key;
+			e.flag = 0;
+			e.expire = 0;
+			e.version = version;
+			e.size = value.size();
+			shared_byte data(new uint8_t[value.size()]);
+			memcpy(data.get(), value.data(), value.size());
+			e.data = data;
+			storage::result r = storage::result_none;
+			s->set(e, r, behavior);
+			return r;
+		}
+
+		string dc_k(int i) { return "dk" + boost::lexical_cast<string>(i); }
+
+		// the changes a source made since `from`, as the follower fetches them
+		vector<pair<uint64_t, rocksdb::WriteBatch> > dc_updates(storage_rocksdb* src, uint64_t from) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+			cut_assert_equal_int(0, src->get_updates_since(from + 1, u));
+			vector<pair<uint64_t, rocksdb::WriteBatch> > out;
+			for (size_t i = 0; i < u.size(); i++) {
+				if (u[i].first > from) {
+					out.push_back(u[i]);
+				}
+			}
+			return out;
+		}
+
+		// a source with `n` keys and counters on (armed, ready), its changes since the start returned
+		uint64_t dc_workload(storage_rocksdb* src, int n) {
+			const uint64_t from = src->get_latest_sequence_number();
+			for (int i = 0; i < n; i++) {
+				cut_assert_equal_int(0, dc_set(src, dc_k(i), "v"));
+			}
+			for (int i = 0; i < n; i += 3) {
+				cut_assert_equal_int(0, storage_remove_key(src, dc_k(i)));
+			}
+			for (int i = 1; i < n; i += 5) {
+				cut_assert_equal_int(0, dc_set(src, dc_k(i), "w"));		// overwrite: no delta
+			}
+			return from;
+		}
+	}
+
+	// Stage 1 (the blocking backfill, once): an old copy (no counter) on an armed node is
+	// scanned at the open, becomes ready, and every later open — also after a kill — reads the counter.
+	void test_durable_count_stage1_backfill_then_a_kill_reads_the_counter() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);			// an old copy: keys, no counter
+		for (int i = 0; i < 400; i++) {
+			cut_assert_equal_int(0, dc_set(s, dc_k(i), "v"));
+		}
+		for (int i = 0; i < 400; i += 4) {
+			cut_assert_equal_int(0, storage_remove_key(s, dc_k(i)));
+		}
+		cut_assert_false(s->durable_count_on());
+		cppcut_assert_equal(string("off"), s->durable_count_state());
+		uint64_t n = 0;
+		cut_assert_equal_int(1, s->read_live_counter_for_test(n));	// no state
+		dc_arm(s);
+		cppcut_assert_equal(string("armed"), s->durable_count_state());
+		dc_kill(s);
+
+		s = make_rocksdb(wal_master_dir);								// the backfill: one scan, then ready
+		cppcut_assert_equal(static_cast<uint64_t>(1), s->live_count_scans_for_test());
+		cut_assert_true(s->durable_count_on());
+		cut_assert_true(s->count_exact());
+		cppcut_assert_equal(string("ready"), s->durable_count_state());
+		cut_assert_true(s->has_count_marker(), cut_message("the marker family must exist before the first emission"));
+		cppcut_assert_equal(static_cast<uint32_t>(300), s->count());
+		dc_assert_exact(s, "after the backfill");
+
+		// writes after the backfill carry their delta; kill; the open reads the counter
+		for (int i = 400; i < 450; i++) {
+			cut_assert_equal_int(0, dc_set(s, dc_k(i), "v"));
+		}
+		cut_assert_equal_int(0, storage_remove_key(s, dc_k(1)));
+		cppcut_assert_equal(static_cast<uint64_t>(51), s->live_count_emitted());
+		dc_kill_reopen_exact(s, wal_master_dir, "kill after the backfill");
+		cppcut_assert_equal(static_cast<uint32_t>(349), s->count());
+		// the marker survives and a later clean reopen keeps it
+		cut_assert_true(s->has_count_marker());
+		drop_rocksdb_noremove(s);
+		cut_assert_true(lc_has_family(lc_db_path(wal_master_dir), "__flare_count_v1"));
+		{
+			// an emitting copy requires count_cap 2 of whatever opens it: an S1 binary (cap 1) refuses it
+			// instead of writing counted keys without their deltas
+			rocksdb::DB* db = NULL;
+			vector<rocksdb::ColumnFamilyHandle*> h;
+			vector<string> names = lc_families(lc_db_path(wal_master_dir));
+			cut_assert_true(lc_raw_open(lc_db_path(wal_master_dir), names, &db, h).ok());
+			string row;
+			for (size_t i = 0; i < names.size(); i++) {
+				if (names[i] == "__flare_count_v1") {
+					cut_assert_true(db->Get(rocksdb::ReadOptions(), h[i], "required_cap", &row).ok());
+				}
+			}
+			lc_raw_close(db, h);
+			cppcut_assert_equal(string("2"), row);
+			cut_assert_false(live_count::reader_may_open(1, 2));
+			cut_assert_true(live_count::reader_may_open(live_count::kCountCap, 2));
+		}
+		s = make_rocksdb(wal_master_dir);
+		cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_scans_for_test());
+		dc_assert_exact(s, "clean reopen");
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	void test_durable_count_empty_armed_copy_is_ready_without_a_scan_of_data() {
+		storage_rocksdb* s = dc_ready(wal_master_dir);
+		cppcut_assert_equal(static_cast<uint32_t>(0), s->count());
+		dc_assert_exact(s, "empty");
+		cut_assert_true(s->count_exact());
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// Every local write path of design 5.2, each followed by a kill and a reopen that must read an exact counter.
+	void test_durable_count_every_local_write_path_is_exact_after_a_kill() {
+		storage_rocksdb* s = dc_ready(wal_master_dir);
+		s->set_lazy_expiry_delete(true);
+		const char* const d = wal_master_dir;
+		uint64_t emitted = s->live_count_emitted();
+		const time_t now = stats_object->get_timestamp();
+
+		// set creating and overwriting
+		for (int i = 0; i < 60; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		cppcut_assert_equal(emitted + 60, s->live_count_emitted(), cut_message("a creating set must emit"));
+		emitted = s->live_count_emitted();
+		for (int i = 0; i < 20; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "w")); }
+		cppcut_assert_equal(emitted, s->live_count_emitted(), cut_message("an overwrite must emit nothing"));
+		dc_kill_reopen_exact(s, d, "set/overwrite");
+		s->set_lazy_expiry_delete(true);
+		cppcut_assert_equal(static_cast<uint32_t>(60), s->count());
+
+		// add (new, existing), replace (existing, absent), cas, append, prepend, touch, incr, decr
+		cut_assert_equal_int(storage::result_stored, dc_set_r(s, "add-new", "1", storage::behavior_add));
+		cut_assert_equal_int(storage::result_not_stored, dc_set_r(s, "add-new", "2", storage::behavior_add));
+		cut_assert_equal_int(storage::result_stored, dc_set_r(s, "add-new", "3", storage::behavior_replace));
+		cut_assert_equal_int(storage::result_not_stored, dc_set_r(s, "replace-absent", "3", storage::behavior_replace));
+		cut_assert_equal_int(storage::result_stored, dc_set_r(s, "add-new", "ab", storage::behavior_append));
+		cut_assert_equal_int(storage::result_stored, dc_set_r(s, "add-new", "pre", storage::behavior_prepend));
+		cut_assert_equal_int(storage::result_touched, dc_set_r(s, "add-new", "", storage::behavior_touch));
+		{
+			storage::entry e; e.key = "add-new"; storage::result r;
+			cut_assert_equal_int(0, s->get(e, r, 0));
+			cut_assert_equal_int(storage::result_stored, dc_set_r(s, "add-new", "cas", storage::behavior_cas, e.version));
+		}
+		cut_assert_equal_int(0, dc_set(s, "counter", "10"));
+		{
+			storage::entry e; e.key = "counter"; storage::result r;
+			cut_assert_equal_int(0, s->incr(e, 5, r, true, 0));
+			cut_assert_equal_int(0, s->incr(e, 2, r, false, 0));
+		}
+		dc_kill_reopen_exact(s, d, "add/replace/cas/append/prepend/touch/incr");
+		s->set_lazy_expiry_delete(true);
+		cppcut_assert_equal(static_cast<uint32_t>(62), s->count());
+
+		// remove (present, absent)
+		for (int i = 0; i < 10; i++) { cut_assert_equal_int(0, storage_remove_key(s, dc_k(i))); }
+		emitted = s->live_count_emitted();
+		cut_assert_equal_int(0, storage_remove_key(s, "never-there"));
+		cppcut_assert_equal(emitted, s->live_count_emitted(), cut_message("removing an absent key must emit nothing"));
+		dc_kill_reopen_exact(s, d, "remove");
+		s->set_lazy_expiry_delete(true);
+		cppcut_assert_equal(static_cast<uint32_t>(52), s->count());
+
+		// expiry on get (lazy delete) and the reaper
+		cut_assert_equal_int(0, dc_set(s, "exp-get", "v", 0, 1));
+		cut_assert_equal_int(0, dc_set(s, "exp-reap1", "v", 0, now - 10));
+		cut_assert_equal_int(0, dc_set(s, "exp-reap2", "v", 0, now - 10));
+		cut_assert_equal_int(0, dc_set(s, "exp-future", "v", 0, now + 1000));
+		string out;
+		cut_assert_equal_int(-1, storage_get_string(s, "exp-get", out));		// removes it
+		uint32_t scanned = 0, reaped = 0;
+		bool more = true;
+		string last;
+		cut_assert_equal_int(0, s->reap_expired(now, 1000, "", last, more, scanned, reaped));
+		cppcut_assert_equal(static_cast<uint32_t>(2), reaped);
+		dc_kill_reopen_exact(s, d, "expiry on get and the reaper");
+		s->set_lazy_expiry_delete(true);
+		cppcut_assert_equal(static_cast<uint32_t>(53), s->count());
+
+		// truncate (flush_all): chunked deletes with their Merge(-n)
+		for (int i = 100; i < 2500; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		cut_assert_equal_int(0, s->truncate(0));
+		dc_assert_exact(s, "after truncate");
+		cppcut_assert_equal(static_cast<uint32_t>(0), s->count());
+		dc_kill_reopen_exact(s, d, "truncate");
+		cppcut_assert_equal(static_cast<uint32_t>(0), s->count());
+		drop_rocksdb(s, d);
+	}
+
+	// A kill between the chunks of a truncate leaves an exact counter (each chunk is atomic with its Merge).
+	void test_durable_count_truncate_killed_between_chunks() {
+		storage_rocksdb* s = dc_ready(wal_master_dir);
+		for (int i = 0; i < 3500; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		setenv("FLARE_TEST_TRUNCATE_STOP_AFTER_CHUNKS", "2", 1);
+		const int r = s->truncate(0);
+		unsetenv("FLARE_TEST_TRUNCATE_STOP_AFTER_CHUNKS");
+		cut_assert_equal_int(-1, r);
+		// two chunks of 1000 went; the rest is still there
+		uint64_t n = 0;
+		cut_assert_equal_int(0, s->read_live_counter_for_test(n));
+		cppcut_assert_equal(dc_scan(s), n);
+		cut_assert_true(n > 0 && n < 3500, cut_message("n=%llu", (unsigned long long)n));
+		dc_kill_reopen_exact(s, wal_master_dir, "truncate killed between chunks");
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// The forwarded and replicated paths of a node whose counter is on: the source's deltas
+	// are not trusted (they are stripped), this node adds its own, and the counter is exact after a kill.
+	void test_durable_count_replicated_paths_are_exact_after_a_kill() {
+		for (int path = 0; path < 5; path++) {
+			storage_rocksdb* src = dc_ready(dc_src_dir);
+			const string epoch = src->get_source_epoch();
+			const uint64_t from = dc_workload(src, 90);
+			vector<pair<uint64_t, rocksdb::WriteBatch> > ups = dc_updates(src, from);
+			cut_assert_true(!ups.empty());
+
+			storage_rocksdb* r = dc_ready(wal_slave_dir);
+			cut_assert_equal_int(0, dc_set(r, "local-extra", "x"));		// a replica with a key the source never had
+			cut_assert_equal_int(0, dc_set(r, dc_k(3), "pre"));			// and one the source also writes
+			const string inc = r->get_incarnation();
+			const string repoch = r->get_source_epoch();
+			const uint64_t em0 = r->live_count_emitted();
+			uint64_t cursor = 0;
+			if (path == 2 || path == 3) {
+				cut_assert_equal_int(0, r->set_repl_last_lsn(from));		// the follower continues where it stopped
+			}
+			for (size_t i = 0; i < ups.size(); i++) {
+				uint64_t a = 0, k = 0;
+				storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+				switch (path) {
+				case 0: cut_assert_equal_int(0, r->apply_batch(ups[i].second)); break;
+				case 1: cut_assert_equal_int(0, r->apply_batch_with_lsn(ups[i].second, ups[i].first)); break;
+				case 2: cut_assert_equal_int(0, r->apply_wal_batch(repoch, inc, ups[i].first, ups[i].second, a, k, why)); break;
+				case 3: {
+					vector<pair<uint64_t, rocksdb::WriteBatch> > one;
+					one.push_back(ups[i]);
+					cut_assert_equal_int(0, r->apply_wal_batches(repoch, inc, one, a, k, why));
+					break;
+				}
+				case 4: {
+					// the snapshot tail: rewritten (the source's counter and metadata dropped), then applied
+					rocksdb::WriteBatch rewritten;
+					string w;
+					cut_assert_equal_int(0, r->rewrite_snapshot_tail_batch(ups[i].second, rewritten, w), cut_message("%s", w.c_str()));
+					cut_assert_equal_int(0, r->apply_batch_with_lsn(rewritten, ups[i].first));
+					break;
+				}
+				}
+				cursor = ups[i].first;
+			}
+			(void)cursor;
+			(void)epoch;
+			cut_assert_true(r->live_count_emitted() > em0, cut_message("path %d: the receiver emitted nothing", path));
+			// the receiver's counter is its own: it counts local-extra, which the source never had
+			uint64_t n = 0;
+			cut_assert_equal_int(0, r->read_live_counter_for_test(n));
+			cppcut_assert_equal(dc_scan(r), n, cut_message("path %d: counter != scan", path));
+			cut_assert_true(n != dc_scan(src), cut_message("path %d: the receiver's key set must differ from the source's", path));
+			dc_kill_reopen_exact(r, wal_slave_dir, "replicated path " + boost::lexical_cast<string>(path));
+			cut_assert_equal_int(0, dc_set(r, "after", "y"));
+			dc_kill_reopen_exact(r, wal_slave_dir, "replicated path then a local write " + boost::lexical_cast<string>(path));
+			drop_rocksdb(r, wal_slave_dir);
+			drop_rocksdb(src, dc_src_dir);
+		}
+	}
+
+	// A forwarded change (create, overwrite, delete of a present key, delete of an absent one).
+	void test_durable_count_forwarded_changes_are_exact_after_a_kill() {
+		storage_rocksdb* s = dc_ready(wal_master_dir);
+		const string e0 = s->get_source_epoch();
+		const string inc = s->get_incarnation();
+		uint64_t label = 900000;
+		for (int i = 0; i < 40; i++) {
+			storage::entry e;
+			e.key = dc_k(i); e.flag = 0; e.expire = 0; e.version = 0; e.size = 1;
+			shared_byte data(new uint8_t[1]); data.get()[0] = 'v'; e.data = data;
+			cut_assert_equal_int(storage_rocksdb::apply_applied, s->apply_forwarded_change(e0, inc, label++, e, false));
+		}
+		for (int i = 0; i < 40; i += 2) {
+			storage::entry e;
+			e.key = dc_k(i); e.flag = 0; e.expire = 0; e.version = 0; e.size = 1;
+			shared_byte data(new uint8_t[1]); data.get()[0] = 'w'; e.data = data;
+			cut_assert_equal_int(storage_rocksdb::apply_applied, s->apply_forwarded_change(e0, inc, label++, e, false));	// overwrite
+		}
+		for (int i = 0; i < 40; i += 4) {
+			storage::entry e; e.key = dc_k(i); e.version = 0;
+			cut_assert_equal_int(storage_rocksdb::apply_applied, s->apply_forwarded_change(e0, inc, label++, e, true));
+		}
+		{
+			storage::entry e; e.key = "absent"; e.version = 0;
+			s->apply_forwarded_change(e0, inc, label++, e, true);		// a tombstone of a key that was never there
+		}
+		cppcut_assert_equal(static_cast<uint32_t>(30), s->count());
+		dc_kill_reopen_exact(s, wal_master_dir, "forwarded changes");
+		cppcut_assert_equal(static_cast<uint32_t>(30), s->count());
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// A raw batch from an emitting source into a node with NO counter (S1 behaviour on
+	// the receive side: strip, never emit) and into a ready node: neither takes the source's counter.
+	void test_durable_count_receiver_never_imports_the_source_counter() {
+		for (int armed = 0; armed < 2; armed++) {
+			storage_rocksdb* src = dc_ready(dc_src_dir);
+			cut_assert_equal_int(0, src->merge_counter_for_test("__flare_live_count_3", 5000));		// a counter that is plainly wrong
+			const uint64_t from = dc_workload(src, 50);
+			vector<pair<uint64_t, rocksdb::WriteBatch> > ups = dc_updates(src, from);
+			storage_rocksdb* r = armed ? dc_ready(wal_slave_dir) : make_rocksdb(wal_slave_dir);
+			for (size_t i = 0; i < ups.size(); i++) {
+				cut_assert_equal_int(0, r->apply_batch_with_lsn(ups[i].second, ups[i].first));
+			}
+			cppcut_assert_equal(static_cast<uint32_t>(dc_scan(src)), r->count());
+			if (armed) {
+				dc_assert_exact(r, "armed receiver");
+				cut_assert_true(r->count_ops_stripped() > 0);
+			} else {
+				uint64_t n = 0;
+				cut_assert_equal_int(1, r->read_live_counter_for_test(n), cut_message("an unarmed receiver took a counter from a batch"));
+				cut_assert_false(r->durable_count_on());
+				cppcut_assert_equal(static_cast<uint64_t>(0), r->live_count_emitted());
+			}
+			drop_rocksdb(r, wal_slave_dir);
+			drop_rocksdb(src, dc_src_dir);
+		}
+	}
+
+	// Rolling skew: an S1-style reader (never armed: it strips, it does not emit) follows an
+	// emitting master through the WAL follower and stays exact; so does it after a kill.
+	void test_durable_count_rolling_skew_unarmed_follower_of_an_emitting_master() {
+		storage_rocksdb* master = dc_ready(wal_master_dir);
+		storage_rocksdb* rep = make_rocksdb(wal_slave_dir);
+		const string epoch = rep->get_source_epoch();
+		const string inc = rep->get_incarnation();
+		const uint64_t from = dc_workload(master, 120);
+		vector<pair<uint64_t, rocksdb::WriteBatch> > ups = dc_updates(master, from);
+		cut_assert_equal_int(0, rep->set_repl_last_lsn(from));
+		uint64_t a = 0, k = 0;
+		storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+		cut_assert_equal_int(0, rep->apply_wal_batches(epoch, inc, ups, a, k, why));
+		cppcut_assert_equal(static_cast<uint32_t>(dc_scan(master)), rep->count());
+		cppcut_assert_equal(static_cast<uint64_t>(0), rep->live_count_emitted());
+		dc_kill(rep);
+		rep = make_rocksdb(wal_slave_dir);
+		cppcut_assert_equal(static_cast<uint32_t>(dc_scan(master)), rep->count());
+		cppcut_assert_equal(dc_scan(rep), static_cast<uint64_t>(rep->count()));
+		drop_rocksdb(rep, wal_slave_dir);
+		drop_rocksdb(master, wal_master_dir);
+	}
+
+	// The open fault matrix (design 5.3): a counter that is malformed, incomplete, poisoned, overflowed,
+	// negative or that names another copy/format is never reported as the count; the open scans and repairs it.
+	void test_durable_count_open_fault_matrix() {
+		struct fault { const char* name; bool is_fault; };
+		const fault cases[] = {
+			{"shard of 3 bytes", true}, {"missing shard", true}, {"poisoned shard", true},
+			{"overflowed total", true}, {"negative total", true},
+			{"state of another copy", false}, {"state with another shard count", false}, {"state backfilling", false},
+		};
+		for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+			storage_rocksdb* s = dc_ready(wal_master_dir);
+			for (int i = 0; i < 70; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+			const string own_state = storage_rocksdb::live_count_state_for(s->get_copy_id());
+			dc_kill(s);
+			{
+				rocksdb::DB* db = NULL;
+				vector<rocksdb::ColumnFamilyHandle*> h;
+				vector<string> names = lc_families(lc_db_path(wal_master_dir));
+				cut_assert_equal_int(0, lc_raw_open(lc_db_path(wal_master_dir), names, &db, h).ok() ? 0 : 1);
+				rocksdb::WriteOptions wo;
+				wo.sync = true;
+				size_t def = 0;
+				for (size_t i = 0; i < names.size(); i++) { if (names[i] == "default") def = i; }
+				rocksdb::ColumnFamilyHandle* d = h[def];
+				string v;
+				switch (c) {
+				case 0: db->Put(wo, d, "__flare_live_count_3", "abc"); break;
+				case 1: db->Delete(wo, d, "__flare_live_count_5"); break;
+				case 2: live_count::put_le64(live_count::kPoison, &v); db->Put(wo, d, "__flare_live_count_2", v); break;
+				case 3: live_count::put_le64(static_cast<int64_t>(1) << 62, &v); db->Put(wo, d, "__flare_live_count_0", v); db->Put(wo, d, "__flare_live_count_1", v); break;
+				case 4: live_count::put_le64(-1000, &v); db->Put(wo, d, "__flare_live_count_0", v); break;
+				case 5: db->Put(wo, d, lc_state, "ready:v1:16:another-copy"); break;
+				case 6: db->Put(wo, d, lc_state, "ready:v1:8:" + own_state.substr(string("ready:v1:16:").size())); break;
+				case 7: db->Put(wo, d, lc_state, "backfilling:v1:16:x:0"); break;
+				}
+				lc_raw_close(db, h);
+			}
+			s = make_rocksdb(wal_master_dir);
+			cppcut_assert_equal(static_cast<uint64_t>(1), s->live_count_scans_for_test(), cut_message("%s: no scan", cases[c].name));
+			cppcut_assert_equal(static_cast<uint64_t>(cases[c].is_fault ? 1 : 0), s->live_count_faults(), cut_message("%s: fault count", cases[c].name));
+			cppcut_assert_equal(static_cast<uint32_t>(70), s->count(), cut_message("%s: the corrupt value was reported", cases[c].name));
+			cut_assert_true(s->count_exact());
+			cut_assert_true(s->durable_count_on(), cut_message("%s: the counter was not rewritten", cases[c].name));
+			dc_assert_exact(s, cases[c].name);
+			// repaired: the next open (after a kill) reads it
+			dc_kill_reopen_exact(s, wal_master_dir, string(cases[c].name) + " repaired");
+			cppcut_assert_equal(static_cast<uint32_t>(70), s->count());
+			drop_rocksdb(s, wal_master_dir);
+		}
+	}
+
+	// A node nobody armed has no counter and emits nothing; a counter it finds that it did not build is removed.
+	void test_durable_count_unarmed_node_does_not_keep_or_emit_a_counter() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		for (int i = 0; i < 30; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_emitted());
+		cut_assert_false(s->has_count_marker());
+		cut_assert_equal_int(0, s->merge_counter_for_test(lc_shard0, 7));
+		cut_assert_equal_int(0, s->put_raw_for_test(lc_state, "ready:v1:16:someone-else"));
+		dc_kill(s);
+		s = make_rocksdb(wal_master_dir);			// a foreign state, not armed: scan, then the namespace goes
+		cppcut_assert_equal(static_cast<uint32_t>(30), s->count());
+		string raw;
+		cut_assert_false(s->get_counter_raw_for_test(lc_state, raw));
+		cut_assert_false(s->get_counter_raw_for_test(lc_shard0, raw));
+		cut_assert_false(s->durable_count_on());
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// The gate side of the node: a token below this binary's floor, a malformed token or a staging copy
+	// never arms; disarm stops emission at once (state absent) and the next open scans.
+	void test_durable_count_arm_needs_a_token_and_disarm_stops_emission() {
+		storage_rocksdb* s = make_rocksdb(wal_master_dir);
+		string r;
+		cut_assert_equal_int(-1, s->durable_count_arm("", r));
+		cppcut_assert_equal(string("refused:token"), r);
+		cut_assert_equal_int(-1, s->durable_count_arm("v2:1:1:x", r));
+		cppcut_assert_equal(string("refused:token"), r);
+		cut_assert_equal_int(-1, s->durable_count_arm("v1:0:1:x", r));
+		cppcut_assert_equal(string("refused:floor"), r);
+		cut_assert_equal_int(-1, s->durable_count_arm("v1:1:1:x", r));		// an S1 floor: S1 readers cannot open an emitting copy
+		cppcut_assert_equal(string("refused:floor"), r);
+		cut_assert_false(s->durable_count_armed());
+		cut_assert_equal_int(0, s->durable_count_arm(dc_token, r));
+		cppcut_assert_equal(string("armed"), r);
+		cut_assert_equal_int(0, s->durable_count_arm(dc_token, r));
+		cppcut_assert_equal(string("already"), r);
+		cut_assert_true(s->durable_count_armed());
+		// the permission survives a restart
+		drop_rocksdb_noremove(s);
+		s = make_rocksdb(wal_master_dir);
+		cut_assert_true(s->durable_count_armed());
+		cut_assert_true(s->durable_count_on());			// armed, empty: ready at once
+		for (int i = 0; i < 25; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		cut_assert_equal_int(0, s->durable_count_disarm(r));
+		cppcut_assert_equal(string("disarmed"), r);
+		cut_assert_false(s->durable_count_on());
+		cppcut_assert_equal(string("off"), s->durable_count_state());
+		string raw;
+		cut_assert_false(s->get_counter_raw_for_test(lc_state, raw));
+		cut_assert_false(s->get_counter_raw_for_test(lc_shard0, raw));
+		const uint64_t em = s->live_count_emitted();
+		cut_assert_equal_int(0, dc_set(s, "after-disarm", "v"));
+		cppcut_assert_equal(em, s->live_count_emitted());
+		dc_kill(s);
+		s = make_rocksdb(wal_master_dir);
+		cut_assert_false(s->durable_count_armed());
+		cut_assert_false(s->durable_count_on());
+		cppcut_assert_equal(static_cast<uint32_t>(26), s->count());		// scanned (no counter, no record)
+		cut_assert_true(s->has_count_marker());						// the marker stays until the purge proof
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// A checkpoint of an emitting node into an armed node: the receiver's counter is its own, built from
+	// its own scan, not the source's (which is made wrong on purpose). An unarmed receiver keeps none.
+	void test_durable_count_swap_in_writes_the_receivers_own_counter() {
+		for (int armed = 0; armed < 2; armed++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 80; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			cut_assert_equal_int(0, master->merge_counter_for_test(lc_shard1, 12345));		// the source's counter is wrong
+			storage_rocksdb* slave = armed ? dc_ready(wal_slave_dir) : make_rocksdb(wal_slave_dir);
+			cut_assert_equal_int(0, dc_set(slave, "old-local", "x"));
+			string cp_path;
+			uint64_t cp_seq = 0;
+			cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+			string staging;
+			cut_assert_equal_int(0, slave->prepare_snapshot_staging(staging));
+			cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+			cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+			cut_assert_equal_int(0, slave->swap_in_snapshot(staging, cp_seq));
+			cppcut_assert_equal(static_cast<uint32_t>(80), slave->count());
+			if (armed) {
+				cut_assert_true(slave->durable_count_on());
+				dc_assert_exact(slave, "swap-in");			// 80, not 80 + 12345
+				dc_kill_reopen_exact(slave, wal_slave_dir, "swap-in then kill");
+			} else {
+				cut_assert_false(slave->durable_count_on());
+				lc_assert_no_counter(slave);
+			}
+			cppcut_assert_equal(static_cast<uint32_t>(80), slave->count());
+			drop_rocksdb(slave, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
+	// The copy switch: a staging copy of an armed node carries its own counter (written by its own seed), so the
+	// switch reads it and runs no scan; a counter that does not name the staged copy is scanned.
+	void test_durable_count_switch_skips_the_scan_for_a_staged_copy_with_its_own_counter() {
+		storage_rocksdb* src = make_rocksdb(dc_src_dir);
+		storage_rocksdb* live = dc_ready(wal_slave_dir);
+		for (int i = 0; i < 60; i++) { cut_assert_equal_int(0, dc_set(src, dc_k(i), "v0")); }
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		storage_rocksdb* stg = live->open_staging("d1", false);
+		cut_assert_not_null(stg);
+		cut_assert_true(stg->durable_count_on(), cut_message("the staging copy of an armed node builds its own counter"));
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+		for (int i = 0; i < 60; i++) { dump_one(src, stg, dc_k(i)); }
+		cut_assert_equal_int(0, storage_remove_key(src, dc_k(5)));
+		vector<pair<uint64_t, rocksdb::WriteBatch> > ups = dc_updates(src, l0);
+		for (size_t i = 0; i < ups.size(); i++) {
+			uint64_t a = 0, k = 0;
+			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+			cut_assert_equal_int(0, stg->apply_wal_batch(epoch, "", ups[i].first, ups[i].second, a, k, why));
+		}
+		dc_assert_exact(stg, "staging copy");
+		const string new_id = stg->get_copy_id();
+		cut_assert_equal_int(0, stg->seal());
+		delete stg;
+		const uint64_t scans0 = live->live_count_scans_for_test();
+		cut_assert_equal_int(0, live->switch_to_staging("d1", new_id));
+		cppcut_assert_equal(scans0, live->live_count_scans_for_test(), cut_message("the switch scanned a copy whose own counter was valid"));
+		cut_assert_true(live->durable_count_on());
+		cppcut_assert_equal(static_cast<uint32_t>(59), live->count());
+		dc_assert_exact(live, "after the switch");
+		dc_kill_reopen_exact(live, wal_slave_dir, "switch then kill");
+		cppcut_assert_equal(static_cast<uint32_t>(59), live->count());
+		drop_rocksdb(live, wal_slave_dir);
+		drop_rocksdb(src, dc_src_dir);
+	}
+
+	// A node that keeps no durable counter, scan succeeding: the staging copy is scanned once (its open), the history adoption
+	// and the copy switch run no scan. The count carried is the staging copy's in-memory count at the seal
+	// (clean-shutdown record); without that record the switch scans, so a count is never guessed.
+	void staged_unarmed_flow(bool record_at_seal, uint64_t expect_switch_scans) {
+		storage_rocksdb* src = make_rocksdb(dc_src_dir);
+		storage_rocksdb* live = make_rocksdb(wal_slave_dir);
+		cut_assert_false(live->durable_count_armed());
+		for (int i = 0; i < 60; i++) { cut_assert_equal_int(0, dc_set(src, dc_k(i), "v0")); }
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		storage_rocksdb* stg = live->open_staging("k1", false);
+		cut_assert_not_null(stg);
+		cppcut_assert_equal(static_cast<uint64_t>(1), stg->live_count_scans_for_test());
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+		cppcut_assert_equal(static_cast<uint64_t>(1), stg->live_count_scans_for_test(), cut_message("the adoption scanned"));
+		for (int i = 0; i < 60; i++) { dump_one(src, stg, dc_k(i)); }
+		cut_assert_equal_int(0, storage_remove_key(src, dc_k(5)));
+		cut_assert_equal_int(0, dc_set(src, dc_k(100), "new"));
+		vector<pair<uint64_t, rocksdb::WriteBatch> > ups = dc_updates(src, l0);
+		for (size_t i = 0; i < ups.size(); i++) {
+			uint64_t a = 0, k = 0;
+			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+			cut_assert_equal_int(0, stg->apply_wal_batch(epoch, "", ups[i].first, ups[i].second, a, k, why));
+		}
+		cppcut_assert_equal(static_cast<uint32_t>(60), stg->count());
+		const string new_id = stg->get_copy_id();
+		stg->set_count_record_on_close_for_test(record_at_seal);
+		cut_assert_equal_int(0, stg->seal());
+		delete stg;
+		const uint64_t scans0 = live->live_count_scans_for_test();
+		cut_assert_equal_int(0, live->switch_to_staging("k1", new_id));
+		cppcut_assert_equal(scans0 + expect_switch_scans, live->live_count_scans_for_test());
+		cut_notify("staged rebuild, scan succeeding (seal record %d): the switch ran %llu scan(s)", static_cast<int>(record_at_seal), (unsigned long long)(live->live_count_scans_for_test() - scans0));
+		cppcut_assert_equal(static_cast<uint32_t>(60), live->count());
+		cut_assert_true(live->count_is_exact_for_test());
+		// the carried count equals a full scan (a reopen that cannot use a record)
+		live->set_count_record_on_close_for_test(false);
+		drop_rocksdb_noremove(live);
+		live = make_rocksdb(wal_slave_dir);
+		cppcut_assert_equal(static_cast<uint32_t>(60), live->count());
+		drop_rocksdb(live, wal_slave_dir);
+		drop_rocksdb(src, dc_src_dir);
+	}
+
+	void test_staged_rebuild_without_durable_counter_scans_once_when_the_scan_succeeds() {
+		staged_unarmed_flow(true, 0);
+	}
+
+	void test_staged_rebuild_without_a_seal_record_scans_at_the_switch() {
+		staged_unarmed_flow(false, 1);
+	}
+
+	// Fault injection on the key scans of one staged rebuild attempt: the scan fails at the chosen steps (the staging
+	// open, the history adoption, the copy switch). A rebuild scans once when its scan succeeds and the seal record is
+	// valid, twice when the record is missing (test_staged_rebuild_without_a_seal_record_scans_at_the_switch);
+	// after a failed scan each later step may scan again, at most 3 in one attempt. The switch still happens; the count after it is
+	// exact, or marked not exact (and fixed by the next scan, here a reopen).
+	void staged_scan_failure_flow(bool fail_open, bool fail_adopt, bool fail_switch, uint64_t expect_scans, bool expect_exact) {
+		storage_rocksdb* src = make_rocksdb(dc_src_dir);
+		storage_rocksdb* live = make_rocksdb(wal_slave_dir);
+		cut_assert_false(live->durable_count_armed());
+		for (int i = 0; i < 60; i++) { cut_assert_equal_int(0, dc_set(src, dc_k(i), "v0")); }
+		const uint64_t l0 = src->get_latest_sequence_number();
+		const string epoch = src->get_source_epoch();
+		const string mid = src->get_master_id();
+		live->set_staging_open_scan_fail_for_test(fail_open);
+		storage_rocksdb* stg = live->open_staging("k1", false);
+		cut_assert_not_null(stg);
+		cppcut_assert_equal(fail_open, !stg->count_is_exact_for_test());
+		stg->set_count_scan_fail_for_test(fail_adopt);
+		cut_assert_equal_int(0, stg->adopt_history(mid, epoch, l0));
+		stg->set_count_scan_fail_for_test(false);
+		for (int i = 0; i < 60; i++) { dump_one(src, stg, dc_k(i)); }
+		cut_assert_equal_int(0, storage_remove_key(src, dc_k(5)));
+		cut_assert_equal_int(0, dc_set(src, dc_k(100), "new"));
+		vector<pair<uint64_t, rocksdb::WriteBatch> > ups = dc_updates(src, l0);
+		for (size_t i = 0; i < ups.size(); i++) {
+			uint64_t a = 0, k = 0;
+			storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+			cut_assert_equal_int(0, stg->apply_wal_batch(epoch, "", ups[i].first, ups[i].second, a, k, why));
+		}
+		// the staging copy's count is exact only when a scan of its own succeeded (open or adoption)
+		cppcut_assert_equal(!(fail_open && fail_adopt), stg->count_is_exact_for_test());
+		const string new_id = stg->get_copy_id();
+		const uint64_t stg_scans = stg->live_count_scans_for_test();
+		cppcut_assert_equal(static_cast<uint64_t>(fail_open ? 2 : 1), stg_scans);
+		cut_assert_equal_int(0, stg->seal());
+		delete stg;
+		const uint64_t scans0 = live->live_count_scans_for_test();
+		live->set_count_scan_fail_for_test(fail_switch);
+		cut_assert_equal_int(0, live->switch_to_staging("k1", new_id));	// the switch happens whatever the scans did
+		live->set_count_scan_fail_for_test(false);
+		cppcut_assert_equal(expect_scans, stg_scans + (live->live_count_scans_for_test() - scans0));
+		cppcut_assert_equal(expect_exact, live->count_is_exact_for_test());
+		cut_notify("staged rebuild scan failures (open %d, adoption %d, switch %d): %llu scan(s), count exact after the switch %d", static_cast<int>(fail_open), static_cast<int>(fail_adopt), static_cast<int>(fail_switch), (unsigned long long)(stg_scans + (live->live_count_scans_for_test() - scans0)), static_cast<int>(live->count_is_exact_for_test()));
+		if (expect_exact) {
+			cppcut_assert_equal(static_cast<uint32_t>(60), live->count());
+		}
+		// the next scan (a reopen that cannot use a record) gives the exact count in every case
+		live->set_count_record_on_close_for_test(false);
+		drop_rocksdb_noremove(live);
+		live = make_rocksdb(wal_slave_dir);
+		cppcut_assert_equal(static_cast<uint32_t>(60), live->count());
+		cut_assert_true(live->count_is_exact_for_test());
+		drop_rocksdb(live, wal_slave_dir);
+		drop_rocksdb(src, dc_src_dir);
+	}
+
+	void test_staged_rebuild_scan_failure_at_the_staging_open_only_scans_twice_and_stays_exact() {
+		staged_scan_failure_flow(true, false, false, 2, true);
+	}
+
+	void test_staged_rebuild_scan_failure_at_open_and_adoption_scans_three_times_and_stays_exact() {
+		staged_scan_failure_flow(true, true, false, 3, true);
+	}
+
+	void test_staged_rebuild_scan_failure_at_all_three_scans_switches_with_an_inexact_count() {
+		staged_scan_failure_flow(true, true, true, 3, false);
+	}
+
+	// Resets to an empty copy (the counter is exact 0 and ready on an armed node); a restored copy (a new
+	// identity over a counter that names the old one) scans once and then reads its own.
+	void test_durable_count_resets_and_a_restored_copy() {
+		storage_rocksdb* s = dc_ready(wal_master_dir);
+		for (int i = 0; i < 40; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		cut_assert_equal_int(0, s->hard_reset());
+		cut_assert_true(s->durable_count_on());
+		cppcut_assert_equal(static_cast<uint32_t>(0), s->count());
+		dc_assert_exact(s, "hard_reset");
+		for (int i = 0; i < 7; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		dc_kill_reopen_exact(s, wal_master_dir, "after hard_reset");
+		cppcut_assert_equal(static_cast<uint32_t>(7), s->count());
+		string moved;
+		cut_assert_equal_int(0, s->quarantine_reset(moved));
+		cut_assert_true(s->durable_count_on());
+		dc_assert_exact(s, "quarantine_reset");
+		for (int i = 0; i < 9; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		dc_kill(s);
+		// a copy put in place by a restore: its counter names the copy it came from
+		{
+			FILE* f = fopen((lc_db_path(wal_master_dir) + "/RESTORED").c_str(), "w");
+			cut_assert_not_null(f);
+			fclose(f);
+		}
+		s = make_rocksdb(wal_master_dir);
+		cppcut_assert_equal(static_cast<uint64_t>(1), s->live_count_scans_for_test(), cut_message("a restored copy must scan once"));
+		cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_faults(), cut_message("a restored copy is foreign, not faulty"));
+		cppcut_assert_equal(static_cast<uint32_t>(9), s->count());
+		dc_kill_reopen_exact(s, wal_master_dir, "restored then kill");
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	// A torn WAL tail (the process died in the middle of a record): RocksDB's recovery keeps a prefix of
+	// whole batches, and because the delta is in the same batch as its data the counter equals a scan.
+	void test_durable_count_torn_wal_tail_keeps_the_counter_exact() {
+		const int cuts[] = { 1, 5, 17, 40, 120, 333, 900 };
+		for (size_t c = 0; c < sizeof(cuts) / sizeof(cuts[0]); c++) {
+			cut_remove_path(wal_master_dir, NULL);
+			storage_rocksdb* s = dc_ready(wal_master_dir);
+			for (int i = 0; i < 250; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+			for (int i = 0; i < 250; i += 3) { cut_assert_equal_int(0, storage_remove_key(s, dc_k(i))); }
+			cut_assert_equal_int(0, dc_set(s, "multi", string(300, 'm')));
+			dc_kill(s);
+			// the newest WAL file of the copy loses its last bytes
+			string newest;
+			time_t newest_mtime = 0;
+			DIR* d = opendir(lc_db_path(wal_master_dir).c_str());
+			cut_assert_not_null(d);
+			struct dirent* e;
+			while ((e = readdir(d)) != NULL) {
+				const string n = e->d_name;
+				if (n.size() > 4 && n.substr(n.size() - 4) == ".log" && n != "LOG") {
+					struct stat st;
+					const string p = lc_db_path(wal_master_dir) + "/" + n;
+					if (stat(p.c_str(), &st) == 0 && st.st_size > 0 && (newest.empty() || n > newest)) {
+						newest = p;
+						newest_mtime = st.st_mtime;
+					}
+				}
+			}
+			closedir(d);
+			(void)newest_mtime;
+			cut_assert_true(!newest.empty(), cut_message("no WAL file to tear"));
+			struct stat st;
+			cut_assert_equal_int(0, stat(newest.c_str(), &st));
+			cut_assert_operator(static_cast<int64_t>(st.st_size), >, static_cast<int64_t>(cuts[c]));
+			cut_assert_equal_int(0, truncate(newest.c_str(), st.st_size - cuts[c]));
+			storage_rocksdb* r = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024);
+			if (r->open() < 0) {
+				// a recovery mode that refuses a torn tail is also exact: nothing was opened with a wrong count
+				delete r;
+				continue;
+			}
+			cut_assert_true(r->durable_count_on(), cut_message("cut %d: not ready", cuts[c]));
+			cppcut_assert_equal(static_cast<uint64_t>(0), r->live_count_scans_for_test());
+			dc_assert_exact(r, "torn WAL tail, cut " + boost::lexical_cast<string>(cuts[c]));
+			// the lost tail is the last batch(es): a prefix of the history, never more keys than were ever written
+			cut_assert_operator(static_cast<int>(r->count()), <=, 251);
+			drop_rocksdb(r, wal_master_dir);
+		}
+	}
+
+	// A checkpoint of an emitting copy carries its counter at its own sequence: opened read-only with the
+	// operator, sum(shards) equals the number of keys in that checkpoint (design 9, checkpoint round trips).
+	void test_durable_count_checkpoint_counter_equals_its_own_scan() {
+		storage_rocksdb* s = dc_ready(wal_master_dir);
+		for (int i = 0; i < 300; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "v")); }
+		for (int i = 0; i < 300; i += 4) { cut_assert_equal_int(0, storage_remove_key(s, dc_k(i))); }
+		string cp;
+		uint64_t seq = 0;
+		cut_assert_equal_int(0, s->create_snapshot_checkpoint(cp, seq));
+		for (int i = 300; i < 340; i++) { cut_assert_equal_int(0, dc_set(s, dc_k(i), "after")); }		// after the checkpoint
+		rocksdb::DB* db = NULL;
+		vector<rocksdb::ColumnFamilyHandle*> h;
+		vector<string> names = lc_families(cp);
+		cut_assert_true(lc_raw_open(cp, names, &db, h).ok());
+		size_t def = 0;
+		for (size_t i = 0; i < names.size(); i++) { if (names[i] == "default") def = i; }
+		int64_t sum = 0;
+		for (int i = 0; i < 16; i++) {
+			string v;
+			cut_assert_true(db->Get(rocksdb::ReadOptions(), h[def], "__flare_live_count_" + boost::lexical_cast<string>(i), &v).ok());
+			bool ok = false;
+			sum += lc_value(v, ok);
+			cut_assert_true(ok);
+		}
+		int64_t scan = 0;
+		rocksdb::Iterator* it = db->NewIterator(rocksdb::ReadOptions(), h[def]);
+		for (it->SeekToFirst(); it->Valid(); it->Next()) {
+			if (!storage_rocksdb::is_reserved_key(it->key().ToString())) scan++;
+		}
+		delete it;
+		lc_raw_close(db, h);
+		cppcut_assert_equal(static_cast<int64_t>(225), sum);
+		cppcut_assert_equal(scan, sum);
+		cut_assert_equal_int(0, s->remove_snapshot_checkpoint(cp));
+		dc_kill_reopen_exact(s, wal_master_dir, "after a checkpoint");
+		cppcut_assert_equal(static_cast<uint32_t>(265), s->count());
+		drop_rocksdb(s, wal_master_dir);
+	}
+
+	namespace {
+		struct dc_writer_arg {
+			storage_rocksdb* s;
+			int id;
+		};
+		void* dc_writer_main(void* p) {
+			dc_writer_arg* a = static_cast<dc_writer_arg*>(p);
+			unsigned seed = 1234u + a->id;
+			for (;;) {
+				const int k = rand_r(&seed) % 4000;
+				const string key = "w" + boost::lexical_cast<string>(a->id) + "-" + boost::lexical_cast<string>(k);
+				if (rand_r(&seed) % 3 == 0) {
+					storage_remove_key(a->s, key);
+				} else {
+					dc_set(a->s, key, "value");
+				}
+			}
+			return NULL;
+		}
+	}
+
+	// A real kill: a child process writes from four threads and is SIGKILLed; the parent's open reads the
+	// counter (no scan) and it equals a full scan. Repeated at different moments; sync writes on and off.
+	void test_durable_count_sigkill_under_concurrent_writers() {
+		for (int round = 0; round < 6; round++) {
+			storage_rocksdb* s = dc_ready(wal_master_dir);
+			drop_rocksdb_noremove(s);
+			const pid_t pid = fork();
+			cut_assert_operator(pid, >=, 0);
+			if (pid == 0) {
+				storage_rocksdb* c = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024, round % 2 == 1);
+				if (c->open() < 0) {
+					_exit(3);
+				}
+				pthread_t th[4];
+				dc_writer_arg a[4];
+				for (int i = 0; i < 4; i++) {
+					a[i].s = c;
+					a[i].id = i;
+					pthread_create(&th[i], NULL, dc_writer_main, &a[i]);
+				}
+				for (;;) { sleep(1); }
+			}
+			usleep(150000 + round * 120000);
+			kill(pid, SIGKILL);
+			int status = 0;
+			waitpid(pid, &status, 0);
+			s = make_rocksdb(wal_master_dir);
+			cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_scans_for_test(), cut_message("round %d: scanned", round));
+			cut_assert_true(s->durable_count_on());
+			dc_assert_exact(s, "SIGKILL round " + boost::lexical_cast<string>(round));
+			cut_assert_true(s->count() > 0, cut_message("round %d wrote nothing", round));
+			drop_rocksdb_noremove(s);
+		}
+		cut_remove_path(wal_master_dir, NULL);
 	}
 	// }}}
 

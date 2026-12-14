@@ -391,6 +391,11 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("handover: the old master pod gone mid-way, no eligible successor → aborted WITHOUT a rollback map",
               eh.phase == .aborted && ah == .finish && eh.noRollback && ehs.vBack.isNone
                 && roleOf (apply pair ehs) "m:12121" == some (.Master, .Active))]
+  -- a rollback (V1') is never sent to a pod replaced under the old master's name
+  let (ej, aj) := step cfg { e3 with phase := .rollingBack } { okObs 1300 with oldSameProcess := false }
+  let (ek, ak) := step cfg { e3 with phase := .rollingBack } (okObs 1300)
+  r := r ++ [("handover: rollingBack with the old master pod replaced → aborted WITHOUT V1' (no master map for the new process); with the same pod → V1' is sent",
+              ej.phase == .aborted && aj == .finish && ej.noRollback && ak == .send && ek.phase == .rollingBack)]
   let (ei, ai) := step cfg fresh { okObs 1100 with oldSameProcess := false }
   r := r ++ [("handover: the old master pod gone before it started → aborted unsent", ei.phase == .aborted && ai == .finish && ei.v1.isNone)]
   -- the breaker does not count a handover's placeholder (Master/Down, pod

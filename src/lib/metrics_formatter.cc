@@ -85,6 +85,10 @@ const command_mapping memcached_commands[] = {
 const stat_mapping flared_gauges[] = {
 	{ "node_map_version",   "flared_node_map_version",                 "gauge"   },
 	{ "count_cap",          "flared_count_cap",                        "gauge"   },
+	{ "durable_count_ready",       "flare_node_durable_count_ready",       "gauge"   },
+	{ "curr_items_exact",          "flare_node_curr_items_exact",         "gauge"   },
+	{ "live_count_fault_total",    "flare_node_live_count_fault_total",   "counter" },
+	{ "live_count_emitted_total",  "flare_node_live_count_emitted_total", "counter" },
 	{ "proxy_write_dropped",     "flare_node_proxy_write_dropped",     "counter" },
 	// in-cluster forwards to replicas: queued now (gauge) and answered with a
 	// refusal / with "already newer" (counters); the drain gate reads them
@@ -283,7 +287,11 @@ string metrics_formatter::format(const stats_list& stats) {
 	for (stats_list::const_iterator it = stats.begin(); it != stats.end(); it++) {
 		if (it->first.compare(0, 8, "rocksdb_") == 0 && is_numeric(it->second)) {
 			string name = "flare_node_" + it->first;
-			append_header(out, name, "gauge");
+			// a stat named *_total only ever grows (write stall counts and
+			// micros): a counter, so rate() / increase() read it right
+			const size_t n = it->first.size();
+			const bool cumulative = n > 6 && it->first.compare(n - 6, 6, "_total") == 0;
+			append_header(out, name, cumulative ? "counter" : "gauge");
 			_append_sample(out, name, "", it->second);
 		}
 	}

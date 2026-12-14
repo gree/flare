@@ -147,7 +147,7 @@ def waitStep (ok : Bool) (ended deadline : Nat) : WaitStep :=
     10 s, and on a timeout the last kubectl failure seen during the wait, are
     logged — to tell "the condition never held" from "it could not be
     observed". -/
-def waitForCondition (desc : String) (timeoutSec : Nat) (check : IO Bool) : IO Bool := do
+def waitForCondition (desc : String) (timeoutSec : Nat) (check : IO Bool) (pollMs : Nat := 5000) : IO Bool := do
   IO.eprintln s!"# Waiting for: {desc} (timeout: {timeoutSec}s)"
   let start ← IO.monoMsNow
   let deadline := start + timeoutSec * 1000
@@ -180,7 +180,7 @@ def waitForCondition (desc : String) (timeoutSec : Nat) (check : IO Bool) : IO B
     | .timeout =>
       timeoutLine t1 checks slowest ""
       return false
-    | .again => IO.sleep 5000
+    | .again => IO.sleep pollMs.toUInt32
   return false
 
 -- ===========================================================================

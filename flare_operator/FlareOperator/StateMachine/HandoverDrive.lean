@@ -8,8 +8,36 @@
   everything here is a function of its arguments.
 -/
 import FlareOperator.StateMachine.Handover
+import FlareOperator.StateMachine.HistoryContinuation
 
 namespace FlareOperator.HandoverDrive
+
+/-- A legacy ordered handover that STARTED AGAIN after its demote (`restartAfterDemote`:
+    the old master's pod is terminating, so no rollback map V1' — V1 stays). The
+    partition then has only the old master's Master/Down placeholder, and no
+    copy can read R3 `eligible` against it (`eligible` needs a master in the map:
+    the entry waited in `requested` for a reading that cannot come, attempt
+    after attempt, until the old pod was gone and the failover's last resort
+    seated the successor minutes later: E2E 48948502130 / 48948507001, S10 on
+    tmpfs). What the successor needs to show instead is what the history
+    continuation's barrier asks of a replica after V1: the old master (applied
+    V1, writes nothing now) has a last sequence L, and the successor's WAL
+    follow cursor equals L, with the same source epoch and master_id, nothing in
+    flight from the old master to it, no partial or quarantined copy. `classOk`
+    = its promotion class passes the handover's own commit rule
+    (`PromotionEvidence.handoverCommitAllows`: never forbidden / unknown).
+    `none` = accepted; `some why` = not yet (the entry stays in `requested`).
+    Only for an entry with V1 recorded and no generation (the window's re-handover
+    has its own sequence). -/
+def redemoteWhy (e : FlareOperator.Handover.Entry) (classOk : Bool) (src : HistoryContinuation.SourceObs)
+    (r : HistoryContinuation.ReplicaObs) : Option String :=
+  if e.phase != FlareOperator.Handover.Phase.requested || e.v1.isNone || e.gen != 0 then some "not a handover started again after its demote"
+  else if !classOk then some "its promotion class is forbidden or unknown (not accepted by the handover's commit rule)"
+  else HistoryContinuation.excluded src src.latestSeq src.latestSeq r
+
+def redemoteAccepts (e : FlareOperator.Handover.Entry) (classOk : Bool) (src : HistoryContinuation.SourceObs)
+    (r : HistoryContinuation.ReplicaObs) : Bool :=
+  (redemoteWhy e classOk src r).isNone
 
 /-- How long the prepare waits for followers a few sequences behind the old
     master's last sequence L to drain that tail (flared keeps following the
@@ -81,7 +109,7 @@ def leasePrefetch (on : Bool) (x : Entry) : Bool :=
     guarded: the plain write of the one-map handover is unchanged. -/
 def guarded (on : Bool) (x : Entry) : Bool :=
   on && (x.phase == .preparing || x.phase == .committingReplicas || x.phase == .rollingBack
-    || !x.hid.isEmpty || x.contSeq.isSome)
+    || !x.hid.isEmpty || x.contSeq.isSome || x.gen > 0)
 
 /-- The phases only go one way (`preparing → committingReplicas → promoting →
     done`; `rollingBack → aborted`). A stored phase ahead of the one being
@@ -108,6 +136,65 @@ def startsAfter (s x : Entry) : Bool :=
     && (if s.oldUid != x.oldUid then true
         else s.phase == .aborted && x.attempt == s.attempt + 1)
 
+/-- `x` is the stored entry `s` with the old pod's UID recorded: `s` has none
+    (a legacy ledger entry) and `x` is the same old master with the UID the
+    taking-over leader proved by the flared boot id (`Entry.adoptOldUid`). The
+    adoption is the same handover's identity being filled in, not another
+    handover (a stored entry that is over is followed by another handover as
+    before, `startsAfter`): without this a stored entry without UID refused every write of
+    the adopted entry (E2E 48906377732: "the stored entry is another handover
+    (old pod , attempt 1, demoting) that <uid>/attempt 3 may not follow"), so
+    the fresh window after the adoption was never written. -/
+def adoptsOldUid (s x : Entry) : Bool :=
+  s.oldUid.isEmpty && !x.oldUid.isEmpty && s.oldMaster == x.oldMaster && s.phase != .done && s.phase != .aborted
+
+/-- A handover of the same old master pod that never rolled back (no V2, no
+    V1' sent) may be followed by its re-handover (next attempt, V1 unchanged,
+    back in `requested` / `demoting`) whatever phase is stored: the old
+    master's pod is terminating, so the rollback the stored phase asks for
+    (`rollingBack`, `aborted`) is never sent, and the phases only moving
+    forward (`canAdvance`) must not keep the partition from a master. A lower
+    or equal attempt, a sent V2 / V1', or another V1 is still a stale writer. -/
+def reHandoverAfter (s x : Entry) : Bool :=
+  (s.oldUid == x.oldUid || adoptsOldUid s x) && x.attempt == s.attempt + 1 && s.phase != .done
+    && (s.v1.isNone || x.v1 == s.v1) && s.v2.isNone && x.v2.isNone && s.vBack.isNone && x.vBack.isNone
+    && (x.phase == .requested || x.phase == .demoting)
+
+/-- The entry a leader goes on from after its write of `mem` was refused: the
+    STORED entry `s` of the partition (a refused write means the in-memory
+    entry is not what the ledger holds; attempt numbering and phase follow the
+    stored one, E2E 48923547627: memory attempt 2, stored attempt 1, every
+    later write refused "may not follow"). One fact of `mem` is kept: the V1
+    its process published and the stored entry never recorded (V1 is sent
+    before the tick's write; a stored `demoting` entry has none), for the same
+    old master pod only — the takeover's classification (`oldAtV1`) needs it,
+    and `reHandoverAfter` lets the next attempt fill it in. -/
+def rebaseOnStored (s mem : Entry) : Entry :=
+  if s.v1.isNone && mem.v1.isSome && s.oldMaster == mem.oldMaster && (s.oldUid == mem.oldUid || adoptsOldUid s mem)
+      && s.v2.isNone && s.vBack.isNone && s.phase != .done && s.phase != .aborted then
+    { s with v1 := mem.v1 }
+  else s
+
+/-- Does a failed CAS say that the stored ledger is not what the in-memory
+    entry was derived from? The check refused the entry (`casAllowed`: "the
+    stored entry ..." / "the stored phase ..."), or the patch's `test` ops
+    failed (the object's generation or its `status.handovers` moved on: the
+    API answers "the request is invalid"). A timeout, an unreachable API or
+    any other failure says nothing about the stored ledger: the entry stays as
+    it is and the write is retried. -/
+def refusalMeansStale (err : String) : Bool :=
+  err.startsWith "handover CAS refused" &&
+    ((err.splitOn "the stored ").length > 1 || (err.splitOn "request is invalid").length > 1
+      || (err.splitOn "rejected our request").length > 1)
+
+/-- The ledger `mem` (in memory) becomes after a refused write of `x`: the
+    stored entry of `x`'s partition (rebased) replaces the in-memory one; a
+    partition the ledger does not hold keeps its entry. -/
+def rebaseLedger (stored mem : Ledger) (x : Entry) : Ledger :=
+  match Handover.find? stored x.partition with
+  | none => mem
+  | some s => Handover.upsert mem (rebaseOnStored s x)
+
 /-- May `x` (written by the leader of `epoch`) replace what is stored? A
     stored entry written by a newer leader refuses, whichever handover it
     is. The same handover (old pod and attempt) may only move its phase
@@ -119,8 +206,13 @@ def casAllowed (stored : Ledger) (x : Entry) (epoch : Nat) : Except String Unit 
   | some s =>
     if s.leaderEpoch > epoch then
       .error s!"the stored entry was written by a newer leader (epoch {s.leaderEpoch} > {epoch})"
-    else if s.oldUid != x.oldUid || s.attempt != x.attempt then
-      if startsAfter s x then .ok ()
+    else if s.gen > x.gen then
+      -- the window protocol's generation (docs/design-handover-window-100ms.md,
+      -- P1-1): a stored entry of a newer generation is never overwritten by an
+      -- older one, whatever the lease says
+      .error s!"the stored entry runs under a newer leader generation ({s.gen} > {x.gen})"
+    else if (s.oldUid != x.oldUid && !adoptsOldUid s x) || s.attempt != x.attempt then
+      if startsAfter s x || reHandoverAfter s x then .ok ()
       else .error s!"the stored entry is another handover (old pod {s.oldUid}, attempt {s.attempt}, {s.phase}) that {x.oldUid}/attempt {x.attempt} may not follow"
     else if !canAdvance s.phase x.phase then
       .error s!"the stored phase {s.phase} is ahead of {x.phase}"

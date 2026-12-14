@@ -3,12 +3,14 @@
   master-absent windows (E2E/AbsentWindow.lean). Called from UnitTests.run.
 -/
 import FlareOperator.E2E.AbsentWindow
+import FlareOperator.E2E.LoadWriter
 import FlareOperator.StateMachine.Handover
 
 namespace FlareOperator.UnitTestsAbsentWindow
 
 open FlareOperator.E2E.AbsentWindow
 open FlareOperator.Handover
+open FlareOperator.E2E.NodeOps
 
 private def opens (p : Nat) (t : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {t} ms)"
@@ -20,6 +22,8 @@ private def phase (p : Nat) (t : Nat) (a b : String) : String :=
   s!"[flare-operator] HANDOVER p{p} m-0 -> m-1: {a} -> {b} after 10 ms (since start {t} ms)"
 private def rbResumed (p : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (resumed: the window was opened by an earlier pass of another process or leader term; its duration is not measured here)"
+private def refusedV1 (p : Nat) : String :=
+  s!"[flare-operator] HANDOVER p{p}: the old master m-0 is TERMINATING: no rollback map V1' (it would lose the acknowledged writes the pod's exit takes); handing over again to m-1 (new ordered handover, attempt 2 of 3)"
 private def lines (ls : List String) : String := "\n".intercalate ls
 
 private def bound : Nat := 10000
@@ -62,6 +66,14 @@ def results : List (String × Bool) := Id.run do
   let u3 := scan (lines [opens 0 100, opens 0 900, v2 0 1200])
   r := r ++ [("absent window: an open over an open window leaves the first UNCLOSED",
               u3.unclosed == [("0", 100)] && u3.windows.length == 1 && u3.opened == 2 && (verdict u3).isSome)]
+  -- V1' refused to a terminating old master, the handover made again: one absence from the first V1 to the V2 (49157361011 S8)
+  let rf := scan (lines [opens 0 391, phase 0 10400 "draining" "aborted", refusedV1 0, opens 0 13214, v2 0 17527, phase 0 18516 "promoting" "done"])
+  r := r ++ [("absent window: a re-open after the refusal of V1' is the same absence, measured from the first V1",
+              rf.windows == [{ partition := "0", ms := 17136, kind := .v2 }] && rf.unclosed.isEmpty && rf.opened == 1 && (verdict rf).any (·.startsWith "a window exceeds"))]
+  -- a re-open without the refusal, or one whose clock went back (another handover), is still the first's UNCLOSED
+  let rf2 := scan (lines [opens 0 391, refusedV1 0, opens 0 100, v2 0 400])
+  r := r ++ [("absent window: a re-open whose since-start went back after a refusal leaves the first UNCLOSED",
+              rf2.unclosed == [("0", 391)] && rf2.opened == 2)]
   -- close without open
   let c := scan (lines [v2 0 400])
   r := r ++ [("absent window: a close without an open is counted and fails the pairing",
@@ -100,7 +112,7 @@ def results : List (String × Bool) := Id.run do
               (violation w bound false true false (some 20000)).any (·.startsWith "a window reaches W")
                 && (violation (scan (lines [opens 0 100, rb 0 11300])) bound false true false (some 20000)).isNone)]
   -- the ledger: the open/close state of the rollback window survives an interruption
-  let eRb : Entry := { partition := 0, oldMaster := "m", successor := "s", phase := .rollingBack, v1 := some 43, vBack := some 44 }
+  let eRb : Entry := { partition := 0, oldMaster := "m", oldUid := "um", successor := "s", phase := .rollingBack, v1 := some 43, vBack := some 44 }
   let resume := fun (e : Entry) => (Entry.fromJson? e.toJson).getD default
   r := r ++ [("rollback window: V1' published (vBack set, not closed) is open, and still open after the ledger is saved and read by another pass",
               rbCloseDue eRb && rbCloseDue (resume eRb) && !eRb.rbWindowClosed)]
@@ -127,13 +139,38 @@ def results : List (String × Bool) := Id.run do
   let tLate := 1000 + cfgR.retryDelayMs + 3000
   let eRs := resume eAb
   r := r ++ [("rollback window: an aborted attempt whose rollback window is still open is not retried, even when the retry delay has passed (the retry would replace the entry and lose the close)",
-              retryable cfgR eRs && !retryDue cfgR (some eRs) "m" "" tLate && (retryDecision cfgR (some eRs) "m" "" tLate 0 (some "s")).isNone)]
+              retryable cfgR eRs && !retryDue cfgR (some eRs) "m" "um" tLate && (retryDecision cfgR (some eRs) "m" "um" tLate 0 (some "s")).isNone)]
   let eCl := markRbClosed eRs
-  let eRetry := retryDecision cfgR (some (resume eCl)) "m" "" tLate 0 (some "s")
+  let eRetry := retryDecision cfgR (some (resume eCl)) "m" "um" tLate 0 (some "s")
   r := r ++ [("rollback window: after the resuming pass closed it (one close), the retry starts: attempt 2 replaces the entry, whose window is not open",
-              retryDue cfgR (some (resume eCl)) "m" "" tLate
+              retryDue cfgR (some (resume eCl)) "m" "um" tLate
                 && (eRetry.map (·.attempt)) == some 2 && eRetry.all (fun x => !rbCloseDue x)
                 && !retryDue cfgR (some (resume { eAb with rbWindowClosed := true })) "m" "" 0)]
+  -- wall-clock spans of the windows (a log read with timestamps)
+  let ts := fun (t : String) (l : String) => t ++ " " ++ l
+  let sp := stampSpans (lines [ts "2026-12-11T10:00:00.100000000Z" (opens 0 100), ts "2026-12-11T10:00:00.200000000Z" (phase 0 150 "draining" "promoting"),
+                               ts "2026-12-11T10:00:05.000000000Z" (v2 0 400), ts "2026-12-11T10:00:05.100000000Z" (phase 0 500 "promoting" "done"),
+                               ts "2026-12-11T10:01:00.000000000Z" (opens 1 900), ts "2026-12-11T10:01:08.000000000Z" (rb 1 1000)])
+  r := r ++ [("window spans: each open pairs with its close line's stamp; the later done line is no second close",
+              sp == [("2026-12-11T10:00:00.100000000Z", some "2026-12-11T10:00:05.000000000Z"),
+                     ("2026-12-11T10:01:00.000000000Z", some "2026-12-11T10:01:08.000000000Z")])]
+  let sp2 := stampSpans (lines [ts "2026-12-11T10:00:00.000000000Z" (opens 0 100), ts "2026-12-11T10:00:09.000000000Z" (opens 1 200),
+                                ts "2026-12-11T10:00:10.000000000Z" (v2 1 900)])
+  r := r ++ [("window spans: a window that never closed has no close stamp (it lasts to the end of the log), the other partition's close is its own",
+              sp2 == [("2026-12-11T10:00:09.000000000Z", some "2026-12-11T10:00:10.000000000Z"),
+                      ("2026-12-11T10:00:00.000000000Z", none)])]
+  r := r ++ [("window spans: a log without window lines has none", (stampSpans (lines ["2026-12-11T10:00:00Z [flare-operator] nothing"])).isEmpty)]
+  -- the requests of a load apart by the windows (wall µs)
+  let mkRec := fun (t0 t1 : Nat) =>
+    ({ w := 0, n := 0, key := "k", value := "v", reply := "STORED", t0, t1, peer := "p", m0 := t0, m1 := t1 } : LoadRec)
+  let res : LoadResult := { recs := [mkRec 1000000 1050000, mkRec 10000000 15500000, mkRec 14000000 14050000, mkRec 30000000 30050000], windows := [] }
+  let (out, inW) := splitByWindows res [(10000000, 15000000)] 1000000
+  r := r ++ [("load split: a request in flight during a window (even one that ended after it closed) is in the window; the others are outside",
+              out.recs.map (·.t0) == [1000000, 30000000] && inW.recs.map (·.t0) == [10000000, 14000000])]
+  let (out2, in2) := splitByWindows res [(10000000, 15000000)] 0
+  r := r ++ [("load split: a request that ended before the window opened or began after it closed is outside (margin 0)",
+              out2.recs.length == 2 && in2.recs.length == 2
+                && (splitByWindows res [(16000000, 17000000)] 0).2.recs.isEmpty)]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

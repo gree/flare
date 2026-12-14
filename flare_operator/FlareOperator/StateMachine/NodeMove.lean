@@ -1132,6 +1132,14 @@ def PodFact.ofJson (j : Json) : PodFact :=
                      ++ (jlist (jat sel ["matchExpressions"])).map (Req.ofJson false)),
         topologyKey := jstr t ["topologyKey"], namespaces := jstrs (jat t ["namespaces"]) } }
 
+open Lean in
+/-- One page of a pod list (`kubectl get --raw /api/v1/pods?limit=..`): the
+    pods of the page and the continue token ("" = the last page). Each page is
+    turned into facts and dropped, so the memory of a listing is one page, not
+    every pod of the cluster. -/
+def PodFact.pageOfJson (j : Json) : List PodFact × String :=
+  ((jlist (jat j ["items"])).map PodFact.ofJson, jstr j ["metadata", "continue"])
+
 /-- A node as the plan needs it -/
 structure NodeFact where
   name : String

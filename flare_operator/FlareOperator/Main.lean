@@ -674,7 +674,9 @@ private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (l
     | .ok p => pure p
     | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
   let names := pods.map (·.name)
-  let flared := placed.filter fun p => p.«namespace» == ns && names.contains p.name
+  let flared ← match ← Bridge.readFlaredPodFacts crName ns with
+    | .ok fs => pure (fs.filter fun p => names.contains p.name)
+    | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
   let mut vols : List (String × Except String (List NodeMove.VolRead)) := []
   for p in flared do
     vols := vols ++ [(p.name, ← Bridge.readPodVolumes p.name ns)]
@@ -727,9 +729,9 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
     | .ok nfs, .ok placed =>
       for p in pods do
         if !clash.contains p.toNodeKey then continue
-        match placed.find? (fun f => f.name == p.name && f.«namespace» == ns) with
-        | none => reachKnown := false
-        | some f =>
+        match ← Bridge.readPodFact p.name ns with
+        | .error _ => reachKnown := false
+        | .ok f =>
           let vols ← Bridge.readPodVolumes p.name ns
           if let .error _ := vols then reachKnown := false
           reach := reach ++ [(p.toNodeKey, NodeMove.placeableNodes nfs f placed vols)]

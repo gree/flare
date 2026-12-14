@@ -1029,14 +1029,58 @@ def readNodeFacts : IO (Except String (List NodeMove.NodeFact)) := do
     | .error _ => return .error "the node list did not parse"
     | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.NodeFact.ofJson)
 
-/-- Every pod of the cluster (requests, labels, node): what is already placed. -/
+/-- Percent-encode everything but the RFC 3986 unreserved characters. -/
+def urlEncode (s : String) : String :=
+  String.join (s.toList.map fun c =>
+    if c.isAlphanum && c.toNat < 128 || c == '-' || c == '_' || c == '.' || c == '~' then c.toString
+    else String.join ((c.toString.toUTF8.toList).map fun b =>
+      let h := Nat.toDigits 16 b.toNat
+      "%" ++ (String.mk (if h.length < 2 then '0' :: h else h)).toUpper))
+
+/-- Pods per page of `readPlacedPods`: a page of other workloads' pods (some
+    tens of KB each) is what the operator holds at once. -/
+def placedPodPageSize : Nat := 50
+
+/-- The request path of one page: pods that hold something (not Succeeded or
+    Failed: `nodeReject` and the anti-affinity check skip those anyway). -/
+def placedPodsPath (cont : String) : String :=
+  s!"/api/v1/pods?limit={placedPodPageSize}&fieldSelector=" ++
+    urlEncode "status.phase!=Succeeded,status.phase!=Failed" ++
+    (if cont.isEmpty then "" else "&continue=" ++ urlEncode cont)
+
+/-- The pods that are placed on a node (requests, labels, node, namespace,
+    name) across the cluster, read a page at a time (apiserver `limit` /
+    `continue`): the operator's memory does not grow with the number or size
+    of other workloads' pods, only with the page. Finished pods are left out.
+    Their scheduling constraints are NOT read here (see `readPodFact` /
+    `readFlaredPodFacts` for the pods whose constraints are needed). A page
+    that fails, or a listing that does not end, is an error, never a partial
+    list. -/
 def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
-  match ← kubectl ["get", "pods", "-A", "-o", "json"] with
-  | .error e => return .error s!"pods unreadable: {e}"
+  let mut acc : Array NodeMove.PodFact := #[]
+  let mut cont := ""
+  for _ in List.range 100000 do
+    match ← kubectl ["get", "--raw", placedPodsPath cont] with
+    | .error e => return .error s!"pods unreadable: {e}"
+    | .ok out =>
+      match Lean.Json.parse out with
+      | .error _ => return .error "the pod list did not parse"
+      | .ok j =>
+        let (ps, next) := NodeMove.PodFact.pageOfJson j
+        acc := acc ++ ps.toArray
+        if next.isEmpty then return .ok acc.toList
+        cont := next
+  return .error "the pod list did not end"
+
+/-- The full facts (constraints included) of this cluster's own pods,
+    finished ones too. Bounded by the cluster's own size. -/
+def readFlaredPodFacts (crName ns : String) : IO (Except String (List NodeMove.PodFact)) := do
+  match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app=flare,cluster={crName}", "-o", "json"] with
+  | .error e => return .error s!"flared pods unreadable: {e}"
   | .ok out =>
     match Lean.Json.parse out with
-    | .error _ => return .error "the pod list did not parse"
-    | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.PodFact.ofJson)
+    | .error _ => return .error "the flared pod list did not parse"
+    | .ok j => return .ok (NodeMove.PodFact.pageOfJson j).1
 
 /-- One pod with its scheduling constraints. -/
 def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do

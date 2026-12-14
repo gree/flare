@@ -491,6 +491,18 @@ private def awaitAdoptedCompletion (mIp sIp : String) : IO TestResult := do
     stamp "the recreated pod's boot reconstruction finished between two passes and closed the request directly (no Prepare seen)"
   return .pass
 
+/-- The ledger still lists a request after the adopted completion: print what
+    decides whether it is the held request that was not removed or a NEW one
+    (the persisted ledger with its drops and counters; the master's drop total
+    against the settled one; the operator's lines about the ledger). -/
+private def ledgerStuckDiagnostics (mIp sIp : String) (dSettled : Nat) : IO Unit := do
+  IO.eprintln s!"# persisted ledger: {(← ledgerRawJson).getD "(unreadable)"}"
+  IO.eprintln s!"# master dropped total: settled before the pod was recreated {dSettled}, now {← droppedByMaster mIp}"
+  let lines := ((← opLog 200000).splitOn "\n").filter fun l =>
+    containsSubstr l "REPLICA REPAIR" || containsSubstr l "replica repair ledger"
+  IO.eprintln s!"# operator ledger/repair lines:\n{String.intercalate "\n" lines}"
+  diagnostics mIp sIp
+
 /-- After the adopted completion: ledger empty, the recreated replica holds
     every acknowledged write locally (curr_items reaches the master's — a
     proxied get alone proves nothing) and serves each acknowledged key, and
@@ -498,7 +510,9 @@ private def awaitAdoptedCompletion (mIp sIp : String) : IO TestResult := do
 private def verifyAdoptedRecovery (mIp sIp : String) (acked : List String) (dSettled : Nat) : IO TestResult := do
   let emptied ← waitForCondition "ledger persisted as empty" 60 do
     return (← ledgerDests).isEmpty
-  if !emptied then return .fail s!"the ledger still lists {← ledgerDests} after the adopted completion"
+  if !emptied then
+    ledgerStuckDiagnostics mIp sIp dSettled
+    return .fail s!"the ledger still lists {← ledgerDests} after the adopted completion"
   let caught ← waitForCondition "recreated replica's local items reach the master's" 120 do
     let m ← currItems mIp
     let sv ← currItems sIp
@@ -614,7 +628,9 @@ private def gateOpenScenario (mIp sIp sPod : String) (opened : IO.Ref Bool) : IO
       | .pass =>
         let emptied ← waitForCondition "ledger persisted as empty" 60 do
           return (← ledgerDests).isEmpty
-        if !emptied then return .fail s!"the ledger still lists {← ledgerDests} after the adopted completion"
+        if !emptied then
+          ledgerStuckDiagnostics mIp sIp2 dSettled
+          return .fail s!"the ledger still lists {← ledgerDests} after the adopted completion"
         gateOpenAlreadyActive mIp sIp2 saved acked dSettled opened
       | r => return r
 

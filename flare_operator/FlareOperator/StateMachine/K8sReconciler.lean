@@ -1346,13 +1346,22 @@ def unreadyStreaks (prev : List (String × Nat)) (notReady : List String)
     fires while the pod is alive (inside the preStop window) so the operator can
     hand off gracefully — promote a replacement and demote this node to a live
     proxy — BEFORE flared exits, instead of only reacting once the pod vanishes.
-    Already-Proxy or Down nodes are skipped (nothing to drain / idempotent). -/
+    Already-Proxy or Down nodes are skipped (nothing to drain / idempotent),
+    except a Master/Down node: that is the old master's PLACEHOLDER of an
+    ordered handover that sent V1 and ended without V1' (the pod is terminating,
+    so no rollback map, d32a0896). Nothing else leaves a Master in Down (the
+    failover and the dead-node paths demote it to a Proxy), and without this the
+    partition stays master-less for the pod's whole grace period even when the
+    old master is reachable and a replica is proven against it
+    (`HandoverDrive.placeholderDrainWhy`). The drain's own guard still decides:
+    with no promotable successor the placeholder is kept. A node held by a
+    handover ledger is not in `terminatingKeys` here (the caller removes it). -/
 def detectDrainingNodesPure (state : FlareClusterState) (terminatingKeys : List String)
     : List String :=
   state.nodeMap.filter (fun (key, node) =>
     terminatingKeys.contains key
     && node.role != FlareRole.Proxy
-    && node.state != FlareState.Down) |>.map Prod.fst
+    && (node.state != FlareState.Down || node.role == FlareRole.Master)) |>.map Prod.fst
 
 /-- Pure proxy assignment (Main.lean:323-330).
     Assigns roles to any Proxy nodes using autoAssign.

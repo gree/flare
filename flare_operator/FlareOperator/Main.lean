@@ -2634,6 +2634,10 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       -- a copy whose source changed is not promotable until re-validated.
       let masterKeysNow := (cs.nodeMap.filter fun kv => kv.2.role == FlareRole.Master).map Prod.fst
       let mut sourceIneligible : List String := []
+      -- candidates the one-map drain may take against a terminating, reachable
+      -- old master's Master/Down placeholder (`placeholderDrainReadings`), judged
+      -- `eligible` this pass: out of the unfit / unproven / R3-withheld lists
+      let mut drainOk : List String := []
       -- spec 4/12 (FailoverOrder): the copies of the last master's history,
       -- largest applied position first, per partition read on this pass
       let mut failoverRanked : List String := []
@@ -2647,6 +2651,11 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
         let mut heldDetail : List String := []
         let mut observedFor : List (String × PromotionEvidence.Observed) := []
         let mut orderCopies : List (Int × FailoverOrder.Copy) := []
+        -- the partition's master is only a terminating old master's Master/Down
+        -- placeholder (an ordered handover ended without V1', d32a0896): the
+        -- one-map drain takes a replica proven against it, never an unproven one
+        let drainProof := (← placeholderDrainReadings cs pods ns heldKeys).filterMap fun (k, why) =>
+          if why.isNone then some k else none
         -- decision 2026-10-08: EVERY live non-master candidate is read and
         -- classified by reason (Prepare and NotReady ones included: a last
         -- resort must not reach a copy nobody looked at)
@@ -2667,7 +2676,10 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
                 if n.role == FlareRole.Slave && n.state == FlareState.Active then
                   orderCopies := orderCopies ++ [(part, { key, epoch := statStr out "repl_follow_source_epoch",
                                                           applied := statNat out "repl_applied_lsn" })]
+              let proofK := drainProof.contains key
+              -- a copy proven against the placeholder reads the partition as it is: no Active master
               let hasMaster := cs.nodeMap.any fun kv => kv.2.role == FlareRole.Master && kv.2.partition == part
+                && (!proofK || kv.2.state == FlareState.Active)
               let nPartsB ← desiredPartitionsRef.get
               let obs : PromotionEvidence.Observed := {
                 mapPrepare := n.state == FlareState.Prepare
@@ -2682,8 +2694,9 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
                   | some lm => knownEmpty.contains lm
                   | none => false
                 attributedRejoin := PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf
-                masterDead := part ≥ 0 && deadMasterParts.contains part }
-              let cls := PromotionEvidence.classify reply obs
+                masterDead := part ≥ 0 && deadMasterParts.contains part
+                drainProven := proofK }
+              let cls := PromotionEvidence.classifyWithDrain reply obs
               if cls == .lagging && ((reply.map PromotionEvidence.parseStats).getD {}).deadMasterRelease obs then
                 deadMasterReleased := deadMasterReleased ++ [key]
                 IO.eprintln s!"[flare-operator] PROMOTION NOT LOSS-FREE (pending): partition {part}'s master is CONFIRMED DEAD (pod gone, replaced or re-registered, or Down) and {key} is its re-validating copy with data: it is a candidate of the refill without waiting for the ex-master (the PROMOTION NOT LOSS-FREE line and the Event FlareDeadMasterPromotion follow only if it is seated). A write the old master acknowledged but had not yet forwarded is lost if it is."
@@ -2719,6 +2732,11 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
         -- empty is out of the normal paths (the refill's last resort may still
         -- choose a lagging copy; the commit decides by reason)
         sourceIneligible := PromotionEvidence.withheldKeys sourceIneligible evidence
+        -- a copy the drain's proof made `eligible` is not R3-withheld for reading
+        -- eligible=0 against a map that names no master (there is none to read
+        -- eligible against); one that is still forbidden / unknown stays withheld
+        drainOk := evidence.filterMap fun (k, c, _) => if drainProof.contains k && c == .eligible then some k else none
+        sourceIneligible := sourceIneligible.filter (!drainOk.contains ·)
         -- every reading this pass, unreadable ones included: which evidence
         -- a promotion on this pass could stand on (copy-identity 11)
         let shown := readings.map fun (k, e) => s!"{k}={SourceEligibility.readingLabel e}"
@@ -2743,7 +2761,8 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       let ranked := pinnedFirst ++ (cls.ranked ++ failoverRanked).filter (!pinnedFirst.contains ·)
       let nPartsHolders ← desiredPartitionsRef.get
       pure (.PodListResponse podKeys (Bridge.podZones pods nodeZones) (Bridge.podNodes pods) termKeys dataKeys unhealthyKeys heldKeys
-              (PromotionEvidence.unfitKeys cls.unfit notReadyActive sourceIneligible) cls.unproven ranked knownEmpty
+              (PromotionEvidence.unfitKeys (cls.unfit.filter (!drainOk.contains ·)) notReadyActive sourceIneligible)
+              (cls.unproven.filter (!drainOk.contains ·)) ranked knownEmpty
               (PromotionEvidence.blockedKeys (← promotionEvidenceRef.get))
               (match ← historyStoreRef.get with
                 | some st => (List.range nPartsHolders).filterMap fun p =>
@@ -3349,7 +3368,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
       -- copy may have started a rebuild or a re-validation since it was read
       match entry, (← promotionObservedRef.get).lookup k with
       | some (_, passCls, _), some obs =>
-        let (ok2, why2) := PromotionEvidence.reclassifyAllows passCls (PromotionEvidence.classify replyNow obs)
+        let (ok2, why2) := PromotionEvidence.reclassifyAllows passCls (PromotionEvidence.classifyWithDrain replyNow obs)
         if !ok2 then
           refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why2} — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
@@ -3519,7 +3538,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             mapPrepare := (n?.map (·.state)) == some FlareState.Prepare, mapActive := (n?.map (·.state)) == some FlareState.Active,
             podReady := true, partitionHasMaster := false, lastMasterHistory := some (rec.hist.masterId, rec.hist.epoch) } with
             continuedHistory := if proven then PromotionEvidence.continuedFor k contHistI else none }
-          let freshCls := PromotionEvidence.classify (fresh.map (·.2)) obsNow
+          let freshCls := PromotionEvidence.classifyWithDrain (fresh.map (·.2)) obsNow
           let consistent := match passEv with
             | some (_, passCls, b0) =>
               (PromotionEvidence.reclassifyAllows passCls freshCls).1

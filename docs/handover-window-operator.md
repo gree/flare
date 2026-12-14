@@ -227,6 +227,45 @@ drain promotes (`drainProven`), unchanged. A first attempt, a window entry and e
 other phase keep the `eligible` rule or their own sequence. Unit tests:
 `UnitTestsHandoverWindowProto` (S10 tmpfs).
 
+**Attempts used up against a terminating, reachable old master (S9).** When every
+attempt of an ordered handover aborted (the cut kept the replica from the old master's
+last sequence) and the old master's pod is terminating, no V1' is sent, so the map keeps
+only its Master/Down placeholder. The replica reads R3 `revalidating` (flared's map names
+no master) and has no master to re-validate against, the one-map drain skipped the Down
+node, and the partition stayed master-less for the pod's whole grace period even after
+the cut was gone (E2E 49255965453, `node-ops-switch-abortexhaust` and `-tmpfs-`: three
+aborts, then 90+ s of "history being re-validated against the present master" and
+`partitions_masterless`). Now:
+
+* `detectDrainingNodesPure` takes a terminating **Master/Down** node as a drain key
+  (nothing else leaves a Master in Down: failover and the dead-node path demote it to a
+  Proxy; a node held by a ledger is still left to the ledger, `drainHeldKeys`, and an
+  aborted entry that can still be retried holds it).
+* Each pass, for a listed, terminating placeholder, `placeholderDrainReadings` reads the
+  old master and every Active slave of its partition and asks
+  `HandoverDrive.placeholderDrainWhy`: the old master answers and its own role is no
+  longer `master` (V1 applied, it writes nothing), the replica's WAL cursor is the old
+  master's last sequence (same source epoch and master_id, nothing in flight, Active
+  Ready slave, complete binding, no partial / quarantined copy, no repair pending), and
+  its class passes the handover's commit rule (never forbidden or unknown: its history
+  is the recorded last master's, else it is refused as `rejoining` / `unknown`).
+* A replica so proven is judged with the placeholder not counting as the present master
+  (`Observed.drainProven`; `classifyWithDrain` lifts only `lagging` to `eligible`) and is
+  taken out of the R3-withheld / follow-unfit / follow-unproven lists of that pass. The
+  commit reads it again as for any promotion (class, pod UID / boot id / copy id, the
+  history intent). Nothing proven, nothing promoted: the placeholder is kept (the drain
+  guard's CRITICAL "no promotable successor") and the partition stays as it was.
+* The old master is demoted to a live proxy in the same map that promotes the replica
+  (`handleDrainWithPromotion`): never two masters.
+
+If the old master's pod is gone instead, nothing here applies (it is no drain key and the
+Down placeholder is not dead-detected): the existing rules decide once the pod registers
+again as a slave of its partition. The partition then has no master in the map, the
+revalidating replica reads `lagging` (the recorded history), and the masterless refill
+seats at most one master, holding the lagging copy while the ex-master may return and
+logging NOT LOSS-FREE when it is seated after the hold. Unit tests:
+`UnitTestsPlaceholderDrain`.
+
 **Unknown old UID.** A ledger entry without `oldUid` (legacy / damaged ledger;
 `Entry.fromJson?` yields "") cannot tell a same-name replacement pod from the old
 master. It is never "the same incarnation": every comparison of the old identity

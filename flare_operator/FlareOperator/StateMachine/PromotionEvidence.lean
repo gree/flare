@@ -260,6 +260,15 @@ structure Observed where
       Down. A transient unreachability is never this. Set by Main for the
       partition of the candidate; false = alive, never seen, or not checked. -/
   masterDead : Bool := false
+  /-- the partition has only an old master's Master/Down placeholder (an
+      ordered handover that sent V1 and then ended without V1' because the
+      old master's pod is terminating), and `HandoverDrive.placeholderDrainWhy`
+      accepted THIS copy against it on this pass: the old master is reachable
+      and no longer the master, and the copy's WAL cursor is its last sequence
+      (same source epoch and master_id, nothing in flight). The one-map drain
+      then takes it: `lagging` (its history is the recorded last master's)
+      reads `eligible` (`classifyWithDrain`). Never set by anything else. -/
+  drainProven : Bool := false
 
 /-- An UNTRACKED partition with no master (user decision 2026-10-16, upgrade
     from rc56 on tmpfs, CI 38714646714): a copy whose R3 validation was against
@@ -583,6 +592,18 @@ def classify (reply : Option String) (o : Observed) : Class :=
     | some why => .forbidden s!"restore provenance: {why}"
     | none =>
     classifyContinued s o
+
+/-- `classify`, with the one-map drain's proof (`Observed.drainProven`): a
+    copy proven against a terminating old master's Master/Down placeholder is
+    judged against the RECORDED last master's history like any other, and one
+    that is the same history as that master's (`lagging`: current by the proof,
+    behind by R3's own reading, which has no master to validate against) is the
+    normal candidate the drain takes (`eligible`). `forbidden` / `unknown` stay
+    so: the proof never lifts a history that is not the last master's. -/
+def classifyWithDrain (reply : Option String) (o : Observed) : Class :=
+  match classify reply o with
+  | .lagging => if o.drainProven then .eligible else .lagging
+  | c => c
 
 /-- At commit the candidate is CLASSIFIED AGAIN from a fresh read: the same
     process and copy can still start a rebuild or a re-validation after the

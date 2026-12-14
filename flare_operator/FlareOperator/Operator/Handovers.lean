@@ -184,6 +184,67 @@ def contReading (pods : List Bridge.PodInfo) (k ns : String) : IO HandoverDrive.
          masterId := out.bind (statStr · "rocksdb_master_id"),
          version := out.bind (statNat · "node_map_version") }
 
+/-- The last reason logged per partition for the placeholder drain (a line only
+    when it changes). -/
+initialize placeholderDrainLogRef : IO.Ref (List (Nat × String)) ← IO.mkRef []
+
+/-- The one-map drain of a terminating, still reachable old master that is only
+    the partition's Master/Down placeholder (`HandoverDrive.placeholderDrainWhy`):
+    for every Active slave of such a partition, `none` = proven against the old
+    master on this read, `some why` = not (yet). The old master's own `stats`
+    and the replica's are read here; the candidate's class is judged with the
+    placeholder not counting as a master (`handoverSuccessorClass`, as the
+    handover's own precheck). Nothing here promotes: the proof is only the
+    reason the drain may take the replica, which the commit then reads again
+    (the class, the binding, the history intent). `held` = nodes under a
+    ledger's hold (a replica repair pending is not accepted). -/
+def placeholderDrainReadings (cs : FlareClusterState) (pods : List Bridge.PodInfo) (ns : String)
+    (held : List String) : IO (List (String × Option String)) := do
+  let mut out : List (String × Option String) := []
+  for (ok, old) in cs.nodeMap do
+    if old.role != FlareRole.Master || old.state != FlareState.Down || old.partition < 0 then continue
+    -- the old master's pod is listed and terminating (alive inside its preStop
+    -- window): any other placeholder is the failover's, never this drain's
+    match pods.find? (·.toNodeKey == ok) with
+    | none => continue
+    | some op =>
+      if !op.terminating then continue
+      let oldOut ← podStatsOf ok ns
+      let src : HistoryContinuation.SourceObs := {
+        latestSeq := oldOut.bind (statNat · "rocksdb_latest_sequence_number"),
+        epoch := oldOut.bind (statStr · "rocksdb_source_epoch"),
+        masterId := oldOut.bind (statStr · "rocksdb_master_id"),
+        boot := oldOut.bind (statNat · "reconstruction_boot_id") }
+      let oldRole := oldOut.bind (statStr · "own_role")
+      let readyK := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
+      for (k, n) in cs.nodeMap do
+        if n.role != FlareRole.Slave || n.state != FlareState.Active || n.partition != old.partition then continue
+        let succOut ← podStatsOf k ns
+        let cls ← handoverSuccessorClass cs k succOut
+        let classOk := PromotionEvidence.handoverCommitAllows cls
+        let sts := (succOut.map PromotionEvidence.parseStats).getD {}
+        let fs := succOut.bind (statStr · "repl_follow_state")
+        let bnd := contBinding pods k succOut
+        let r : HistoryContinuation.ReplicaObs := {
+          key := k, bindingAtStart := bnd, bindingNow := bnd,
+          cursor := succOut.bind (statNat · "rocksdb_repl_last_lsn"), followState := fs,
+          needsRebuild := fs == some "needs_rebuild",
+          epoch := succOut.bind (statStr · "rocksdb_source_epoch"), masterId := succOut.bind (statStr · "rocksdb_master_id"),
+          inFlightFromOld := oldOut.bind (statDest · "proxy_write_in_flight" k),
+          activeSlave := true, ready := readyK.contains k, r3Eligible := classOk,
+          partialCopy := sts.copyPartial == some 1, quarantined := sts.quarantined == some 1,
+          repairPending := held.contains k }
+        let why := HandoverDrive.placeholderDrainWhy oldRole classOk src r
+        let line := match why with
+          | none => s!"[flare-operator] PLACEHOLDER DRAIN p{old.partition}: {k} ({cls.label}) is proven against the terminating old master {ok} (not the master any more, its last sequence is the copy's cursor, same epoch and master_id, nothing in flight): the one-map drain may take it"
+          | some w => s!"[flare-operator] PLACEHOLDER DRAIN p{old.partition}: {k} ({cls.label}) is not accepted against the terminating old master {ok} yet: {w}"
+        let prev := (← placeholderDrainLogRef.get).lookup old.partition.toNat
+        if prev != some line then
+          IO.eprintln line
+          placeholderDrainLogRef.modify fun l => (old.partition.toNat, line) :: l.filter (·.1 != old.partition.toNat)
+        out := out ++ [(k, why)]
+  return out
+
 /-- Did the promoting map the successor was armed for (`av`) reach it? The
     broadcast of a version is recorded when it STARTS; the versions every pod
     confirmed are recorded apart. A version that started but was not confirmed

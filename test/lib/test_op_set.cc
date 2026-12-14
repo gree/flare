@@ -35,6 +35,7 @@
 #include "mock_cluster.h"
 #include <binary_request_header.h>
 
+#include <limits>
 #include <boost/lexical_cast.hpp>
 #include <boost/predef/other/endian.h>
 
@@ -173,9 +174,11 @@ namespace test_op_set
 	}
 
 	// A client's value over 256 MiB is refused before anything is stored or
-	// forwarded; its bytes are read off the connection so the next command on
-	// the same connection is read from its own line.
-	void test_client_value_over_the_cap_is_refused_and_the_connection_stays_in_step()
+	// forwarded, and the connection is closed after the answer: the data block
+	// is not read at all (no body is waited for, nothing is drained). This
+	// replaces the earlier expectation that the next command on the same
+	// connection could be read (review of bbe035c1).
+	void test_client_value_over_the_cap_is_refused_and_the_connection_is_closed()
 	{
 		const uint64_t size = storage::entry::max_client_data_size + 1;
 		block_connection* bc = new block_connection(set_line(size), size, "get next");
@@ -183,34 +186,32 @@ namespace test_op_set
 		test_op_set op(c);
 		cut_assert_equal_int(0, op._parse_text_server_parameters());
 		cut_assert_equal_boolean(false, op._entry.is_data_available());
-		cut_assert_equal_int(0, (int)bc->block_left());
+		cut_assert_equal_int(0, (int)bc->block_read());
+		cut_assert_equal_int((int)(size + 2), (int)bc->block_left());
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
 		cut_assert_equal_int(0, op._run_server());
 		cut_assert_equal_string("SERVER_ERROR object too large for cache\r\n", bc->output().c_str());
-		char* next = NULL;
-		cut_assert_equal_int(8, c->readline(&next));
-		cut_assert_equal_string("get next", next);
-		delete[] next;
-		cut_assert_equal_boolean(false, bc->desync());
+		cut_assert_equal_int(0, (int)bc->block_read());
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
 	}
 
-	// noreply: nothing is answered, the data is still read off.
-	void test_client_value_over_the_cap_with_noreply_is_silent()
+	// noreply: nothing is answered, nothing is read, the connection is closed.
+	void test_client_value_over_the_cap_with_noreply_is_silent_and_closed()
 	{
 		const uint64_t size = storage::entry::max_client_data_size + 1;
 		block_connection* bc = new block_connection(set_line(size, " noreply"), size, "get next");
 		shared_connection c(bc);
 		test_op_set op(c);
 		cut_assert_equal_int(0, op._parse_text_server_parameters());
-		cut_assert_equal_int(0, (int)bc->block_left());
+		cut_assert_equal_int(0, (int)bc->block_read());
 		cut_assert_equal_int(0, op._run_server());
 		cut_assert_equal_string("", bc->output().c_str());
-		cut_assert_equal_boolean(false, bc->desync());
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
 	}
 
-	// A size over the 2 GiB protocol limit used to fail the parse and leave the
-	// data block in the stream (the next command read garbage); it is read off
-	// and answered the same way.
-	void test_value_over_the_protocol_limit_is_read_off_and_refused()
+	// A size over the 2 GiB protocol limit is refused the same way: no data
+	// read, answered, closed.
+	void test_value_over_the_protocol_limit_is_refused_and_the_connection_is_closed()
 	{
 		const uint64_t size = storage::entry::max_data_size + 1;
 		block_connection* bc = new block_connection(set_line(size), size, "get next");
@@ -218,10 +219,101 @@ namespace test_op_set
 		test_op_set op(c);
 		cut_assert_equal_int(0, op._parse_text_server_parameters());
 		cut_assert_equal_boolean(true, op._too_large);
-		cut_assert_equal_int(0, (int)bc->block_left());
+		cut_assert_equal_int(0, (int)bc->block_read());
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
 		cut_assert_equal_int(0, op._run_server());
 		cut_assert_equal_string("SERVER_ERROR object too large for cache\r\n", bc->output().c_str());
-		cut_assert_equal_boolean(false, bc->desync());
+		cut_assert_equal_int(0, (int)bc->block_read());
+	}
+
+	// The same over the protocol limit with noreply (the options are not
+	// parsed past the failed size): silent, closed.
+	void test_value_over_the_protocol_limit_with_noreply_is_silent_and_closed()
+	{
+		const uint64_t size = storage::entry::max_data_size + 1;
+		block_connection* bc = new block_connection(set_line(size, " noreply"), size, "get next");
+		shared_connection c(bc);
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_int(0, op._run_server());
+		cut_assert_equal_string("", bc->output().c_str());
+		cut_assert_equal_int(0, (int)bc->block_read());
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
+	}
+
+	// A length at the top of the 64-bit range (where size + 2 wraps), and one
+	// that does not fit 64 bits at all, are refused and closed: nothing is read,
+	// nothing wraps, nothing throws.
+	void refuse_and_close(const string& size_text)
+	{
+		block_connection* bc = new block_connection(" key 0 0 " + size_text, 0, "get next");
+		shared_connection c(bc);
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_boolean(true, op._too_large);
+		cut_assert_equal_boolean(false, op._entry.is_data_available());
+		cut_assert_equal_int(0, (int)bc->block_read());
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
+		cut_assert_equal_int(0, op._run_server());
+		cut_assert_equal_string("SERVER_ERROR object too large for cache\r\n", bc->output().c_str());
+	}
+
+	void test_value_of_uint64_max_is_refused_and_the_connection_is_closed()
+	{
+		refuse_and_close(boost::lexical_cast<string>(std::numeric_limits<uint64_t>::max()));
+	}
+
+	void test_value_of_uint64_max_minus_one_is_refused_and_the_connection_is_closed()
+	{
+		refuse_and_close(boost::lexical_cast<string>(std::numeric_limits<uint64_t>::max() - 1));
+	}
+
+	void test_value_of_a_25_digit_size_is_refused_and_the_connection_is_closed()
+	{
+		refuse_and_close("1234567890123456789012345");
+		refuse_and_close("18446744073709551616");	// UINT64_MAX + 1
+	}
+
+	// A body shorter than its size, with nothing more coming (the stream ends
+	// here), ends the request with a read error and does not wait or loop. The
+	// read timeout that bounds a silent peer is
+	// test_connection_tcp::test_connection_tcp_read_timeout_bounds_a_silent_peer.
+	void test_incomplete_body_under_the_cap_fails_without_waiting()
+	{
+		shared_connection c(new connection_sstream(" key 0 0 100\r\n0123456789"));
+		test_op_set op(c);
+		cut_assert_equal_int(-1, op._parse_text_server_parameters());
+		cut_assert_equal_boolean(false, op.is_shutdown_request());
+	}
+
+	// A binary request whose value is over 256 MiB is refused and closed
+	// without its body being read (the header alone is on the connection).
+	void test_binary_value_over_the_cap_is_refused_and_the_connection_is_closed()
+	{
+		binary_request_header header(binary_header::opcode_set);
+		header.set_key_length(3);
+		header.set_extras_length(8);
+		header.set_total_body_length(static_cast<uint32_t>(storage::entry::max_client_data_size + 3 + 8 + 1));
+		shared_connection c(new connection_sstream(header, NULL));
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_binary_server_parameters());
+		cut_assert_equal_boolean(true, op._too_large);
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
+		cut_assert_equal_boolean(false, op._entry.is_data_available());
+	}
+
+	// A body length near UINT32_MAX does not wrap or wait either.
+	void test_binary_body_length_at_the_top_is_refused_and_the_connection_is_closed()
+	{
+		binary_request_header header(binary_header::opcode_set);
+		header.set_key_length(3);
+		header.set_extras_length(8);
+		header.set_total_body_length(0xFFFFFFFFu);
+		shared_connection c(new connection_sstream(header, NULL));
+		test_op_set op(c);
+		cut_assert_equal_int(0, op._parse_binary_server_parameters());
+		cut_assert_equal_boolean(true, op._too_large);
+		cut_assert_equal_boolean(true, op.is_shutdown_request());
 	}
 
 	// Exactly 256 MiB is read whole and is not refused by the client limit.

@@ -40,8 +40,8 @@ namespace flare {
 class op_set : public op_proxy_write {
 protected:
 	int			_behavior;
-	// the request's size was over the protocol limit and its data was read off
-	// the connection unread: answer "too large", store nothing
+	// the request's size was over a limit and its data was not read: answer
+	// "too large", store nothing, and close the connection
 	bool		_too_large;
 
 public:
@@ -56,7 +56,7 @@ protected:
 	virtual int _run_client(storage::entry& e);
 	virtual int _parse_text_client_parameters(storage::entry& e);
 	bool _is_over_client_limit();
-	int _swallow(uint64_t n);
+	virtual bool _refuse_binary_body(const binary_request_header& header);
 
 private:
 	static const uint8_t _binary_request_required_extras_length = 8;

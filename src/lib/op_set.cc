@@ -26,6 +26,7 @@
  *
  *	$Id$
  */
+#include <sstream>
 #include <boost/lexical_cast.hpp>
 #include "app.h"
 #include "op_set.h"
@@ -79,19 +80,26 @@ int op_set::_parse_text_server_parameters() {
 	}
 
 	const int parsed = this->_entry.parse(p, this->get_ident() == "cas" ? storage::parse_type_cas : storage::parse_type_set);
-	delete[] p;
 	const bool over_protocol = parsed < 0 && this->_entry.size > storage::entry::max_data_size;
-	if (over_protocol || (parsed == 0 && this->_is_over_client_limit())) {
-		// A value over the limit: the <size> bytes and the "\r\n" that follow
-		// are still on the connection. Read them off without keeping them, so
-		// the next command on this connection is parsed from its own line, and
-		// answer from _run_server. Over the protocol limit (over_protocol) it
-		// is refused for every sender; over the client limit only for a
-		// request that is not marked as proxied (see _is_over_client_limit).
-		if (this->_swallow(this->_entry.size + 2) < 0) {
-			return -1;
+	if (over_protocol) {
+		// the options were not parsed: look for noreply in the line
+		istringstream line(p);
+		string word;
+		for (int i = 0; line >> word; i++) {
+			if (i >= 4 && word == "noreply") {
+				this->_entry.option |= storage::option_noreply;
+			}
 		}
-		this->_too_large = over_protocol;
+	}
+	delete[] p;
+	if (over_protocol || (parsed == 0 && this->_is_over_client_limit())) {
+		// A value over the limit (over the protocol limit for every sender,
+		// over the client limit for a request that is not marked as proxied,
+		// see _is_over_client_limit): the data is not read, not even to read
+		// it off, so a huge or invalid length holds no worker. It is answered
+		// from _run_server and the connection is closed after the answer.
+		this->_too_large = true;
+		this->_shutdown_request = true;
 		return 0;
 	}
 	if (parsed < 0) {
@@ -137,18 +145,16 @@ bool op_set::_is_over_client_limit() {
 	return !this->is_proxy_request() && this->_entry.size > storage::entry::max_client_data_size;
 }
 
-int op_set::_swallow(uint64_t n) {
-	static const uint64_t chunk = 1024 * 1024;
-	while (n > 0) {
-		const int len = static_cast<int>(n < chunk ? n : chunk);
-		char* p = NULL;
-		if (this->_connection->readsize(len, &p) < 0) {
-			return -1;
-		}
-		delete[] p;
-		n -= len;
+bool op_set::_refuse_binary_body(const binary_request_header& header) {
+	// the value is what the body holds besides the extras and the key; a
+	// binary request is never marked as proxied
+	const uint64_t body = header.get_total_body_length();
+	const uint64_t other = static_cast<uint64_t>(header.get_extras_length()) + header.get_key_length();
+	if (body > other && body - other > storage::entry::max_client_data_size) {
+		this->_too_large = true;
+		return true;
 	}
-	return 0;
+	return false;
 }
 
 int op_set::_run_server() {

@@ -29,6 +29,7 @@
 #include "app.h"
 #include <sys/statvfs.h>
 #include "storage.h"
+#include <limits>
 #include "binary_request_header.h"
 #include "binary_response_header.h"
 
@@ -144,11 +145,16 @@ int storage::entry::parse(const char*p, parse_type t) {
 				log_debug("invalid size [%s]", q);
 				return -1;
 			}
-			this->size = boost::lexical_cast<uint64_t>(q);
+			try {
+				this->size = boost::lexical_cast<uint64_t>(q);
+			} catch (const boost::bad_lexical_cast&) {
+				// more than UINT64_MAX: over every limit
+				this->size = std::numeric_limits<uint64_t>::max();
+			}
 			if (this->size > storage::entry::max_data_size) {
 				// this->size stays set: a caller that sees the failure with a size
-				// over the limit can swallow the data block and keep the
-				// connection in step
+				// over the limit refuses the request without reading the data
+				// block (it never computes with the size)
 				log_debug("exceed maximum data size [%llu]", this->size);
 				return -1;
 			}

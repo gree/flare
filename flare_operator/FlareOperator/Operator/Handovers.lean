@@ -1738,16 +1738,30 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         fenceFinishedRef.modify (e.hid :: ·)
       -- V1 observed applied: the drain is read at once on a fresh reading of
       -- the old master, not a whole tick (pods, both execs, sleep) later
-      let (e1, act, mid) ← Handover.stepChain cfg e obs fun eMid => do
-        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
+      -- while the drain is not proven the old master is read again every
+      -- 100 ms (one exec, no pods list) for up to 1.5 s of this tick, then the
+      -- tick goes on (lease renewal, the other partitions) and re-enters
+      let rereadStart ← IO.monoMsNow
+      let rereadFirst ← IO.mkRef true
+      let lastPending ← IO.mkRef ""
+      let (e1, act, mid) ← Handover.stepRereads cfg e obs (fun eMid => do
+        if eMid.phase != e.phase && (← rereadFirst.get) then
+          IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
+        rereadFirst.set false
         let o2 ← stepTimed s!"HANDOVER p{e.partition}" "drain read (old master's stats)" (podStatsOf e.oldMaster ns)
-        pure { obs with
+        let obs2 : Handover.Obs := { obs with
           nowMs := ← IO.monoMsNow,
           oldMapVersion := o2.bind (statNat · "node_map_version"),
           oldBoot := o2.bind (statNat · "reconstruction_boot_id"),
           inFlightToSuccessor := o2.bind (statDest · "proxy_write_in_flight" e.successor),
           droppedToSuccessor := o2.bind (statDest · "proxy_write_dropped" e.successor),
           failedToSuccessor := o2.bind (statDest · "proxy_write_failed" e.successor) }
+        -- not proven on this reading: why, with the numbers, once per change
+        let why := Handover.drainPending eMid obs2
+        if !why.isEmpty && why != (← lastPending.get) then
+          lastPending.set why
+          IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: drain not proven at {obs2.nowMs - eMid.demotedMs} ms after the demote (re-read every {Handover.drainRereadMs} ms, bound {cfg.handoverMs} ms): {why}"
+        pure obs2) (IO.sleep Handover.drainRereadMs.toUInt32) (do pure ((← IO.monoMsNow) < rereadStart + 1500))
       let mut e := match mid with | some m => m | none => e
       -- the 100 ms window's pre-window steps, before V1 goes out: lease,
       -- generation, ConfigMap fence, barrier, open. A participant that does

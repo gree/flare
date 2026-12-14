@@ -577,6 +577,57 @@ def stepChain {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs)
   else
     return (e1, a1, none)
 
+/-- The interval (ms) at which a draining entry's drain evidence is read
+    again while it is not proven (the handover fast loop's cadence). -/
+def drainRereadMs : Nat := 100
+
+/-- What the drain proof still lacks on this reading (empty = nothing: the
+    same conditions as `step`'s drain check, which is what decides). The
+    numbers are the old master's `proxy_write_in_flight[successor]`, the
+    map version it applies (V1 recorded) and its dropped / failed counters
+    against the baseline taken at the demote. -/
+def drainPending (e : Entry) (o : Obs) : String :=
+  let num := fun (x : Option Nat) => match x with | some n => toString n | none => "unreadable"
+  let parts : List String :=
+    (match o.inFlightToSuccessor with
+      | some 0 => []
+      | x => [s!"proxy_write_in_flight[{e.successor}]={num x}"]) ++
+    (match e.dropped0, o.droppedToSuccessor with
+      | some d0, some d => if d <= d0 then [] else [s!"proxy_write_dropped grew {d0} -> {d}"]
+      | _, _ => ["proxy_write_dropped unreadable"]) ++
+    (match e.failed0, o.failedToSuccessor with
+      | some f0, some f => if f <= f0 then [] else [s!"proxy_write_failed grew {f0} -> {f}"]
+      | _, _ => ["proxy_write_failed unreadable"]) ++
+    (match e.oldBoot, o.oldBoot with
+      | some b0, some b => if b0 == b then [] else [s!"boot id {b0} -> {b}"]
+      | _, _ => ["boot id unreadable"])
+  if parts.isEmpty then "" else
+    s!"{String.intercalate ", " parts}; map version applied {num o.oldMapVersion} (V1 {num e.v1})"
+
+/-- `stepChain`, and while the entry stays draining with nothing to send (the
+    drain not proven on the reading) the old master is read again after
+    `pause` (a short interval) instead of waiting for the next tick: each
+    re-read is `fresh` and one `step` — the same reads, the same conditions,
+    the same bound (Th: `step` aborts past it) and no state change of its own.
+    `more` lets the caller end the re-reads (its own time budget; the next
+    tick resumes them); the count is also capped by Th / `drainRereadMs`. -/
+def stepRereads {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs)
+    (fresh : Entry → m Obs) (pause : m Unit) (more : m Bool) :
+    m (Entry × Action × Option Entry) := do
+  let (e1, a1, mid) ← stepChain cfg e o fresh
+  let mut cur := e1
+  let mut act := a1
+  let mut fuel := cfg.handoverMs / drainRereadMs + 1
+  while cur.phase == .draining && act == .none && fuel > 0 do
+    fuel := fuel - 1
+    if !(← more) then break
+    pause
+    let o2 ← fresh cur
+    let (e2, a2) := step cfg cur o2
+    cur := e2
+    act := a2
+  return (cur, act, mid)
+
 /-- Record the version a `.send` was published with. -/
 def recordSent (e : Entry) (version : Nat) : Entry :=
   match e.phase with

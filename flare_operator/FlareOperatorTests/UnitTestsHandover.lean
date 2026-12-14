@@ -90,6 +90,68 @@ private def chainResults : List (String × Bool) := Id.run do
               c1.phase == .committingReplicas && ca1 == .sendTargeted && c2.phase == .committingReplicas && ca2 == .sendTargeted)]
   return r
 
+/-- A draining entry whose drain is not proven at the first read is read again
+    after a short pause, not a tick later (flare-handover-window-2s): same
+    reads, same conditions, same bound, no extra state transition. -/
+private def rereadResults : List (String × Bool) := Id.run do
+  let cfg : Config := {}
+  let demoting : Entry :=
+    { fresh with phase := .demoting, demotedMs := 1100, phaseMs := 1100, v1 := some 42, oldBoot := some 7,
+                 dropped0 := some 3, failed0 := some 0, successorBinding := "u1|b1|c1" }
+  let draining := { demoting with phase := .draining }
+  let v1ok := { okObs 1200 with oldMapVersion := some 42 }
+  -- the fresh readings come from a script; a pause counts; `more` is `budget` re-reads
+  let run := fun (e : Entry) (o : Obs) (script : List Obs) (budget : Nat) =>
+    let st : StateM (List Obs × Nat × Nat) _ :=
+      stepRereads cfg e o
+        (fun _ => do
+          let (l, p, m) ← get
+          match l with
+          | x :: rest => set (rest, p, m); pure x
+          | [] => pure (match script.getLast? with | some x => x | none => o))
+        (modify fun (l, p, m) => (l, p + 1, m))
+        (do let (l, p, m) ← get; set (l, p, m + 1); pure (m < budget))
+    (st.run (script, 0, 0))
+  let inflight := fun (t n : Nat) => { okObs t with inFlightToSuccessor := some n }
+  let mut r : List (String × Bool) := []
+  -- proven after N short re-reads: 2 still in flight, then clean → promoting + send, 2 pauses
+  let ((e1, a1, mid1), (_, p1, _)) := run demoting v1ok [inflight 1210 2, inflight 1320 1, inflight 1430 0] 50
+  r := r ++ [("reread: forwards still in flight at the first read and the next — proven at the third read (after 2 short pauses) → promoting + send, drainProven",
+              e1.phase == .promoting && a1 == .send && e1.drainProven && p1 == 2 && mid1.any (·.phase == .draining))]
+  -- a draining entry (a later tick) re-reads the same way
+  let ((e2, a2, mid2), (_, p2, _)) := run draining (inflight 1300 3) [inflight 1400 0] 50
+  r := r ++ [("reread: a draining entry not proven at the tick's reading is read again after one pause and promoted (no chain intermediate)",
+              e2.phase == .promoting && a2 == .send && p2 == 1 && mid2.isNone)]
+  -- already proven: no pause at all
+  let ((e3, _, _), (_, p3, _)) := run draining (okObs 1300) [okObs 1310] 50
+  r := r ++ [("reread: a proven drain is taken on the first reading, no pause", e3.phase == .promoting && p3 == 0)]
+  -- the conditions are the step's: a drop / a failure / unreadable counters keep re-reading; Th aborts
+  let ((e4, a4, _), (_, p4, _)) := run draining (inflight 1300 1)
+      [{ okObs 1400 with droppedToSuccessor := some 4 }, { okObs 1500 with failedToSuccessor := some 1 },
+       { okObs 1600 with inFlightToSuccessor := none }, { okObs 1700 with oldBoot := some 8 }] 50
+  r := r ++ [("reread: a drop, a failure, an unreadable counter keep it draining and re-reading (same conditions as step); a restarted old master aborts with the rollback map",
+              e4.phase == .aborted && a4 == .send && p4 == 4)]
+  let ((e5, a5, _), _) := run draining (inflight 1300 1) [inflight 1400 1, inflight (1100 + 10000 + 50) 1] 50
+  r := r ++ [("reread: past Th without a proven drain aborts with the rollback map (Th is not shortened or extended)",
+              e5.phase == .aborted && a5 == .send)]
+  let ((e6, _, _), _) := run draining (inflight 1300 1) [inflight 1400 1, { okObs (1100 + 10050) with oldMapVersion := some 42 }] 50
+  r := r ++ [("reread: a drain read clean past Th is taken (as step does)", e6.phase == .promoting)]
+  -- the caller's budget ends the re-reads: still draining, nothing sent, no transition (the next tick resumes)
+  let ((e7, a7, _), (_, p7, _)) := run draining (inflight 1300 1) [inflight 1400 1] 3
+  r := r ++ [("reread: the caller's budget ends the re-reads; the entry stays draining with no action",
+              e7.phase == .draining && a7 == .none && p7 == 3)]
+  -- the re-reads are capped by Th / interval even when the clock never advances
+  let ((e8, a8, _), (_, p8, _)) := run draining (inflight 1300 1) [inflight 1300 1] 100000
+  r := r ++ [("reread: the count is capped (Th / 100 ms + 1) when the readings never advance",
+              e8.phase == .draining && a8 == .none && p8 == 10000 / drainRereadMs + 1)]
+  -- the log line's reason
+  let why := drainPending draining { okObs 1300 with inFlightToSuccessor := some 2, failedToSuccessor := some 1 }
+  let has := fun (sub : String) => (why.splitOn sub).length > 1
+  r := r ++ [("reread: the pending reason carries the in-flight count, the failed counter vs baseline and the applied version",
+              has "proxy_write_in_flight[s:12121]=2" && has "proxy_write_failed grew 0 -> 1"
+                && has "map version applied 0 (V1 42)" && (drainPending draining (okObs 1300)) == "")]
+  return r
+
 /-- A3b (addendum 2 §3, 4, 5): recovery from a partial commit, a stopped
     successor and an unknown outcome. -/
 private def recoveryResults : List (String × Bool) := Id.run do
@@ -870,6 +932,7 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.heldSuccessors ccfg hNow [{ armedSent with fullSent := true, successorArmed := false }] [] [] 41 == [])]
   r := r ++ recoveryResults
   r := r ++ chainResults
+  r := r ++ rereadResults
   return r
 
 end FlareOperator.UnitTestsHandover

@@ -2790,6 +2790,21 @@ int storage_rocksdb::set(entry& e, result& r, int b) {
 			log_debug("updating version (version=%llu)", e.version);
 		}
 
+		// the largest value this node accepts as the deciding master (append and
+		// prepend: the merged result); checked under the key's lock, before the
+		// merged buffer is built
+		if (b & behavior_cap_value) {
+			uint64_t result_size = e.size;
+			if ((b & (behavior_append | behavior_prepend)) && e_current_st == st_alive) {
+				result_size += e_current.size;
+			}
+			if (result_size > entry::max_client_data_size) {
+				log_info("value over the accepted maximum -> skip setting (key=%s, size=%llu)", e.key.c_str(), static_cast<unsigned long long>(result_size));
+				r = result_too_large;
+				throw 0;
+			}
+		}
+
 		// prepare data for storage
 		if (b & (behavior_append | behavior_prepend)) {
 			if (e_current_st != st_alive) {

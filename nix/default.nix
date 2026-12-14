@@ -77,6 +77,8 @@ stdenv.mkDerivation {
     # a slave that is a proxy in its own map: reconstruction abandoned (aborted), no source attempt
     grep -E 'test_reconstruction_of_a_slave_that_is_a_proxy_in_its_map_is_abandoned_before_any_source_attempt|test_reconstruction_of_a_slave_demoted_to_a_proxy_while_retrying_ends_at_the_next_attempt|test_reconstruction_of_a_slave_of_the_partition_is_not_abandoned_and_retries|test_reconstruction_of_a_parked_slave_demoted_to_a_proxy_leaves_the_parked_wait|test_reconstruction_of_a_parked_slave_of_the_partition_keeps_waiting_until_resumed' test/run-tests.sh.log || echo "reconstruction proxy abandon tests NOT found in the cutter log"
     grep -E 'test_write_progress_timeout_ends_a_write_to_a_peer_that_stopped_reading|test_write_deadline_ends_a_write_even_with_a_longer_progress_timeout|test_write_bounds_do_not_end_a_write_the_peer_reads|test_capture_capacity_refuses_unknowns_and_short_space' test/run-tests.sh.log || echo "capture guard tests NOT found in the cutter log"
+    # the 256 MiB value cap: refused with the connection in step, merged append/prepend counted, replicated/proxied apply not capped
+    grep -E 'test_client_value_over_the_cap_is_refused_and_the_connection_stays_in_step|test_client_value_over_the_cap_with_noreply_is_silent|test_value_over_the_protocol_limit_is_read_off_and_refused|test_client_value_of_exactly_the_cap_is_read_whole|test_proxied_value_over_the_cap_is_still_read_and_kept|test_value_cap_refusals' test/run-tests.sh.log || echo "value cap tests NOT found in the cutter log"
     # blob garbage collection: overwritten values are reclaimed (GC off is the control)
     grep -E 'test_blob_gc_reclaims_overwritten_values' test/run-tests.sh.log || echo "blob GC test NOT found in the cutter log"
     # blob garbage the automatic GC leaves: reclaimed one SST at a time
@@ -107,6 +109,7 @@ stdenv.mkDerivation {
         ldd test/lib/.libs/test_storage_rocksdb.so 2>&1 | grep -i 'not found' || true
         exit 1
       fi
+      grep -E 'test_value_cap_exactly_the_cap_is_stored_one_more_is_refused|test_value_cap_append_and_prepend_count_the_merged_value' test/run-tests.sh.log || { echo "RocksDB value cap tests NOT found in the cutter log"; exit 1; }
     '' else ""}
   '';
   installPhase = ''

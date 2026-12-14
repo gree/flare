@@ -39,8 +39,13 @@ namespace flare {
 // D3: bounds for a batch announced on the wire. A WriteBatch has a 12-byte
 // header; 1 GiB is far above any batch flared writes and keeps the size
 // within readsize()'s int.
-const size_t op_repl_sync_wal::kMinWireBatchBytes = 12;
-const size_t op_repl_sync_wal::kMaxWireBatchBytes = static_cast<size_t>(1) << 30;
+const size_t op_repl_sync_wal::kMinWireBatchBytes;
+const size_t op_repl_sync_wal::kMaxWireBatchBytes;
+
+// the sender's bound (see the header): slice + one client-accepted write + 4 MiB
+// of metadata and write-group merge stays under the receiver's wire limit
+static_assert(op_repl_sync_wal::kServerMaxSliceBytes + storage::entry::max_client_data_size + 4ULL * 1024 * 1024
+		< op_repl_sync_wal::kMaxWireBatchBytes, "slice + one write must stay under the wire limit");
 
 op_repl_sync_wal::op_repl_sync_wal(shared_connection c, storage* st):
 		op(c, "repl_sync_wal"),
@@ -557,7 +562,7 @@ int op_repl_sync_wal::_parse_text_client_parameters() {
 }
 
 // defined in every build: run_client_reconstruct uses kCatchUpSliceBytes without RocksDB too
-const uint64_t op_repl_sync_wal::kServerMaxSliceBytes = 256ULL * 1024 * 1024;
+const uint64_t op_repl_sync_wal::kServerMaxSliceBytes;
 const uint64_t op_repl_sync_wal::kCatchUpSliceBytes = 64ULL * 1024 * 1024;
 
 #ifdef HAVE_LIBROCKSDB

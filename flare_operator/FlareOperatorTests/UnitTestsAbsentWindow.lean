@@ -11,6 +11,7 @@ namespace FlareOperator.UnitTestsAbsentWindow
 open FlareOperator.E2E.AbsentWindow
 open FlareOperator.Handover
 open FlareOperator.E2E.NodeOps
+open FlareOperator.E2E.Helpers
 
 private def opens (p : Nat) (t : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {t} ms)"
@@ -171,6 +172,30 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("load split: a request that ended before the window opened or began after it closed is outside (margin 0)",
               out2.recs.length == 2 && in2.recs.length == 2
                 && (splitByWindows res [(16000000, 17000000)] 0).2.recs.isEmpty)]
+  -- the client-latency verdict and its approved exemption
+  let mkLat := fun (reply : String) (dur : Nat) =>
+    ({ w := 0, n := 0, key := "k", value := "v", reply, t0 := 0, t1 := dur, peer := "p", m0 := 0, m1 := dur } : LoadRec)
+  let lres : LoadResult := { recs := [mkLat "STORED" 50000, mkLat "STORED" 150000, mkLat "no_partition_available" 20000000], windows := [] }
+  let (_, _, v0) := latencyJudge "svc" lres
+  r := r ++ [("latency: no exemption, a request over 2 s fails, with the count over 100 ms and the max reported",
+              (v0.any (containsSubstr · "waited 20000 ms")) && (loadStats lres).over100Ms == 2)]
+  let exNp : LatencyExemption := { label := "bound", kinds := ["no_partition_available"] }
+  let (st1, line1, v1) := latencyJudge "svc" lres (some exNp)
+  r := r ++ [("latency: an error of the exempt kind is left out of the 2 s ceiling and reported (count, longest)",
+              v1.isNone && st1.total == 2 && st1.over100Ms == 1 && containsSubstr line1 "1 error request(s), longest 20000.0 ms")]
+  let lres2 : LoadResult := { recs := [mkLat "STORED" 3000000, mkLat "no_partition_available" 20000000], windows := [] }
+  r := r ++ [("latency: an ACKNOWLEDGED request over 2 s is never exempt, whatever the exemption",
+              (latencyJudge "svc" lres2 (some exNp)).2.2.isSome
+                && (latencyJudge "svc" lres2 (some { label := "any", anyError := true })).2.2.isSome)]
+  let lres3 : LoadResult := { recs := [mkLat "SERVER_ERROR x" 20000000], windows := [] }
+  r := r ++ [("latency: an error of another kind is not exempt; anyError exempts every error kind",
+              (latencyJudge "svc" lres3 (some exNp)).2.2.isSome && (latencyJudge "svc" lres3 (some { label := "any", anyError := true })).2.2.isNone)]
+  r := r ++ [("latency: the exactly 2 s request passes, 2 s + 1 µs fails",
+              (latencyJudge "svc" { recs := [mkLat "STORED" 2000000], windows := [] }).2.2.isNone
+                && (latencyJudge "svc" { recs := [mkLat "STORED" 2000001], windows := [] }).2.2.isSome)]
+  r := r ++ [("latency: the increment is signed (operation minus control) and shares are per mille",
+              signedMs 5000 2500 == "+2.5 ms" && signedMs 1000 1500 == "-0.5 ms"
+                && over100PerMille (loadStats lres) == 666)]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

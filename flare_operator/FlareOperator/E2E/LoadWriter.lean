@@ -418,4 +418,77 @@ def splitByWindows (res : LoadResult) (spans : List (Nat × Nat)) (marginUs : Na
   let out := res.recs.filter (fun r => !r.inWindow spans marginUs)
   ({ res with recs := out }, { res with recs := inW })
 
+/-- The one approved class of requests whose wait is not held to the 2 s
+    ceiling, because the scenario already has an explicit, bounded
+    allowance for the error itself: an ERROR reply of a named kind (the same
+    kinds the scenario's `ErrorBound` tolerates, or any kind for the lease
+    takeover whose operator is away on purpose). An acknowledged request is
+    never exempt, whatever it waited for. The exemption is named by the
+    caller (`label`) and reported with the count and the longest wait. -/
+structure LatencyExemption where
+  label : String
+  kinds : List String := []
+  anyError : Bool := false
+
+def LatencyExemption.covers (e : LatencyExemption) (r : LoadRec) : Bool :=
+  !r.ack && (e.anyError || e.kinds.any fun k => containsSubstr ((r.reply.splitOn ":").headD r.reply) k)
+
+/-- The requests apart: `(held to the ceiling, exempt errors)`. -/
+def splitLatencyExempt (res : LoadResult) (ex : Option LatencyExemption) : LoadResult × List LoadRec :=
+  match ex with
+  | none => (res, [])
+  | some e => ({ res with recs := res.recs.filter (!e.covers ·) }, res.recs.filter e.covers)
+
+/-- One report line of a load's latency: the 100 ms target (count), p95, p99,
+    max and the 2 s ceiling (count), and the requests left out by an
+    approved exemption (count, longest wait). -/
+def LoadStats.latencyLine (name : String) (s : LoadStats) (exempt : List LoadRec := []) (why : String := "") : String :=
+  let ms := fun (us : Nat) => s!"{us / 1000}.{(us % 1000) / 100} ms"
+  let ex := if exempt.isEmpty then "" else
+    s!"; left out as {why}: {exempt.length} error request(s), longest {ms ((exempt.map fun r => r.m1 - r.m0).foldl max 0)}"
+  s!"latency {name}: {s.total} requests, over 100 ms {s.over100Ms}, p95 {ms s.p95Us}, p99 {ms s.p99Us}, max {ms s.maxUs}, over 2 s {s.over2s}{ex}"
+
+/-- Signed difference `a - b` in ms with one decimal. -/
+def signedMs (a b : Nat) : String :=
+  let d : Int := (a : Int) - (b : Int)
+  let m := d.natAbs
+  s!"{if d < 0 then "-" else "+"}{m / 1000}.{(m % 1000) / 100} ms"
+
+/-- Share of requests over 100 ms, in tenths of a percent (the two runs differ in length). -/
+def over100PerMille (s : LoadStats) : Nat := if s.total == 0 then 0 else s.over100Ms * 1000 / s.total
+
+/-- The operation minus the steady-state control of the same writers. -/
+def latencyIncrement (name : String) (op ctl : LoadStats) : String :=
+  let pm := fun (n : Nat) => s!"{n / 10}.{n % 10}%"
+  s!"latency increment {name} (operation minus control): p95 {signedMs op.p95Us ctl.p95Us}, p99 {signedMs op.p99Us ctl.p99Us}, max {signedMs op.maxUs ctl.maxUs}; share over 100 ms {pm (over100PerMille op)} vs {pm (over100PerMille ctl)} (control {ctl.total} requests, max {ctl.maxUs / 1000} ms)"
+
+/-- The latency verdict of one load: its stats over the requests held to the
+    ceiling, the report line, and the 2 s violation if any. -/
+def latencyJudge (name : String) (res : LoadResult) (ex : Option LatencyExemption := none) :
+    LoadStats × String × Option String :=
+  let (held, exempt) := splitLatencyExempt res ex
+  let st := loadStats held
+  (st, st.latencyLine name exempt (ex.map (·.label) |>.getD ""), st.latencyViolation name)
+
+/-- Steady-state control (decision 2026-12-11): the same writers, the same
+    hosts, for `secs` seconds with no operation. Reported, never gated — but a
+    control over the 2 s ceiling is an environment problem, said as such. -/
+def Ctx.latencyControl (c : Ctx) (loads : List (String × String × Nat × Nat)) (secs : Nat) :
+    IO (Except String (List (String × LoadStats))) := do
+  for (name, host, workers, rate) in loads do
+    if !(← c.startLoad s!"ctl-{name}" host workers rate) then
+      return .error s!"the control load {name} did not start"
+  IO.sleep (secs * 1000).toUInt32
+  let mut out : List (String × LoadStats) := []
+  for (name, _, workers, _) in loads do
+    match ← c.stopLoad s!"ctl-{name}" workers with
+    | none => return .error s!"the control load {name} could not be read or failed its integrity check"
+    | some res => out := out ++ [(name, loadStats res)]
+  for (name, st) in out do
+    c.event s!"control (no operation, {secs} s): {st.summary name}"
+    c.art "latency.txt" s!"control {st.latencyLine name}"
+    if let some v := st.latencyViolation s!"control {name} (steady state, no operation)" then
+      return .error s!"{v}: the load itself is over the ceiling without any operation (environment, not a verdict)"
+  return .ok out
+
 end FlareOperator.E2E.NodeOps

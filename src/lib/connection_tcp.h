@@ -182,6 +182,9 @@ public:
 	// "ip:port" of the peer of an ACCEPTED inet connection ("" otherwise):
 	// identifies one client connection in diagnostics
 	string get_peer() const;
+	// "ip:port" the last open() resolved the dial name to ("" before any open
+	// or for a unix socket): which pod a forward was really sent to
+	string get_resolved() const;
 	string get_path() const;
 	
 	virtual int get_read_timeout() const { return this->_read_timeout; };

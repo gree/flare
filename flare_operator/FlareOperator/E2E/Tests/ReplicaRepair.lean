@@ -370,6 +370,7 @@ private def patchLedgerRaw (raw : String) : IO (Except String String) :=
 private def rolloutSettled (action : IO (Except String String)) : IO (Except String Unit) := do
   let label := s!"app={cfg.operatorName}"
   let before ← getPodNames label cfg.«namespace»
+  saveFullLogs cfg.«namespace» s!"before-rollout-{← IO.monoMsNow}"
   match ← action with
   | .error e => return .error e
   | .ok _ =>
@@ -397,6 +398,75 @@ private def utcNow : IO String := do
 private def stamp (msg : String) : IO Unit := do
   IO.eprintln s!"# [{← utcNow}] {msg}"
 
+/-- A node's LOCAL (key, value) pairs from `dump`. A `get` on a replica proxies
+    a miss to the master (queue_proxy_read) and hides a gap in the local copy;
+    a dump reads only the node's own storage. `VALUE <key> <flag> <len> ...`
+    is followed by the data line. -/
+private def parseDump : List String → List (String × String) → List (String × String)
+  | l :: d :: rest, acc =>
+    if l.startsWith "VALUE " then parseDump rest (acc ++ [(((l.splitOn " ").getD 1 ""), d)])
+    else parseDump (d :: rest) acc
+  | _, acc => acc
+
+private def localItems (ip : String) : IO (Option (List (String × String))) := do
+  match ← execInDebugPod cfg.debugPod cfg.«namespace» s!"printf 'dump\\r\\n' | nc -w 5 {ip} {cfg.flarePort}" with
+  | .error _ => return none
+  | .ok out =>
+    let ls := (out.splitOn "\n").map (·.replace "\r" "")
+    return some (parseDump ls [])
+
+/-- Compare the master's and the replica's LOCAL copies for the scenario's
+    keys and print every key missing or different on the replica (and how the
+    two copies differ overall). Returns the scenario keys that are missing or
+    different on the replica; a copy that cannot be read counts as one. -/
+private def compareCopies (label mIp sIp : String) (keys : List String) : IO (List String) := do
+  match ← localItems mIp, ← localItems sIp with
+  | some m, some r =>
+    let mut bad : List String := []
+    for k in keys do
+      let mv := m.lookup k
+      let rv := r.lookup k
+      if mv != rv then
+        bad := bad ++ [s!"{k}: master={mv.getD "(absent)"} replica={rv.getD "(absent)"}"]
+    let onlyMaster := (m.filter fun (k, v) => r.lookup k != some v).map (·.1)
+    let onlyReplica := (r.filter fun (k, _) => m.lookup k == none).map (·.1)
+    IO.eprintln s!"# [{label}] copy comparison master {mIp} ({m.length} keys) vs replica {sIp} ({r.length} keys): {bad.length}/{keys.length} scenario key(s) missing or different on the replica; {onlyMaster.length} master key(s) missing/different there (any key), {onlyReplica.length} key(s) only on the replica"
+    for b in bad do IO.eprintln s!"#   scenario key {b}"
+    for k in onlyMaster.take 20 do IO.eprintln s!"#   master key not identical on the replica: {k}"
+    return bad
+  | _, _ =>
+    IO.eprintln s!"# [{label}] copy comparison: could not read both copies with dump (master {mIp}, replica {sIp})"
+    return ["(a copy could not be read)"]
+
+/-- The `forward DROPPED` notice lines (one per forward counted as dropped)
+    of every flared pod's full log, printed and, with FLARE_E2E_LOG_DIR set,
+    saved next to the pod logs. -/
+private def printForwardDrops (label : String) : IO Unit := do
+  let pods ← getPodNames "app=flare" cfg.«namespace»
+  let mut all : List String := []
+  for pod in pods do
+    match ← kubectl ["logs", "-n", cfg.«namespace», pod, "--all-containers", "--timestamps", "--tail=-1"] with
+    | .error _ => pure ()
+    | .ok out =>
+      for l in out.splitOn "\n" do
+        if containsSubstr l "forward DROPPED" then all := all ++ [s!"{pod} {l}"]
+  IO.eprintln s!"# [{label}] forward DROPPED lines of the flared pods ({all.length}):"
+  for l in all do IO.eprintln s!"#   {l}"
+  if let some root ← IO.getEnv "FLARE_E2E_LOG_DIR" then
+    let dir := s!"{root}/{cfg.«namespace»}/{label}"
+    discard <| IO.Process.output { cmd := "mkdir", args := #["-p", dir] }
+    IO.FS.writeFile s!"{dir}/forward-dropped.log" (String.intercalate "\n" all ++ "\n")
+
+/-- Everything needed to tell, after the fact, which write was dropped and
+    whether the replica's copy lacks it: the copy comparison, the flared drop
+    lines and every pod's full log (the operator pods included: a rollout
+    deletes the old operator and its log with it). -/
+private def captureEvidence (label mIp sIp : String) (keys : List String) : IO (List String) := do
+  let bad ← compareCopies label mIp sIp keys
+  printForwardDrops label
+  saveFullLogs cfg.«namespace» label
+  return bad
+
 /-- `status.replicaRepairs.entries[*].adoptable` as printed by jsonpath. -/
 private def ledgerAdoptable : IO String := do
   match ← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace» "{.status.replicaRepairs.entries[*].adoptable}" with
@@ -411,7 +481,7 @@ private def podUidOf (pod : String) : IO (Option String) := do
 /-- Write `count` keys to the master with the master→slave link cut; returns
     the keys the master ACKNOWLEDGED (STORED) once it has counted drops. The
     caller heals the link on every path. -/
-private def ackedUnderCut (mIp sIp keyPrefix : String) (count : Nat) : IO (Except String (List String)) := do
+private def ackedUnderCut (mIp sIp keyPrefix : String) (count : Nat) (valueTag : String := "") : IO (Except String (List String)) := do
   let d0 ← droppedByMaster mIp
   match ← cutMasterToSlave mIp sIp with
   | .error e => return .error s!"could not inject the fault: {e}"
@@ -420,7 +490,7 @@ private def ackedUnderCut (mIp sIp keyPrefix : String) (count : Nat) : IO (Excep
   let mut acked : List String := []
   for i in List.range count do
     let k := s!"{keyPrefix}_{i}"
-    if (← memcachedSet cfg.debugPod cfg.«namespace» mIp cfg.flarePort k s!"val_{i}") then
+    if (← memcachedSet cfg.debugPod cfg.«namespace» mIp cfg.flarePort k s!"val{valueTag}_{i}") then
       acked := acked ++ [k]
   let dropped ← waitForCondition s!"master counts dropped writes to the slave (was {d0})" 120 do
     return (← droppedByMaster mIp) > d0
@@ -512,21 +582,26 @@ private def ledgerStuckDiagnostics (mIp sIp : String) (dSettled : Nat) : IO Unit
     master's drop total meanwhile: a request that outlives the completion is a
     NEW drop (the total moved past the settled one) or the held entry that was
     not removed (it did not), and when the moves happened tells which write. -/
-private def awaitLedgerEmptyWatching (mIp : String) (dSettled : Nat) : IO Bool := do
+private def awaitLedgerEmptyWatching (mIp sIp : String) (acked : List String) (dSettled : Nat) : IO Bool := do
   let last ← IO.mkRef dSettled
-  waitForCondition "ledger persisted as empty" 60 do
+  let emptied ← waitForCondition "ledger persisted as empty" 60 do
     let n ← droppedByMaster mIp
     if n != (← last.get) then
       stamp s!"master dropped total moved {← last.get} → {n} (settled before the pod was recreated: {dSettled})"
       last.set n
     return (← ledgerDests).isEmpty
+  -- on success AND on failure: the replica's copy against the master's, the
+  -- drop lines (which write, which path, was the client answered) and the
+  -- full logs (replica-repair #10: 6 drops after the completion, writer unknown)
+  discard <| captureEvidence s!"after-ledger-wait-{if emptied then "ok" else "stuck"}-{← IO.monoMsNow}" mIp sIp acked
+  return emptied
 
 /-- After the adopted completion: ledger empty, the recreated replica holds
     every acknowledged write locally (curr_items reaches the master's — a
     proxied get alone proves nothing) and serves each acknowledged key, and
     the repair cost no further drop. -/
 private def verifyAdoptedRecovery (mIp sIp : String) (acked : List String) (dSettled : Nat) : IO TestResult := do
-  let emptied ← awaitLedgerEmptyWatching mIp dSettled
+  let emptied ← awaitLedgerEmptyWatching mIp sIp acked dSettled
   if !emptied then
     ledgerStuckDiagnostics mIp sIp dSettled
     return .fail s!"the ledger still lists {← ledgerDests} after the adopted completion"
@@ -535,7 +610,13 @@ private def verifyAdoptedRecovery (mIp sIp : String) (acked : List String) (dSet
     let sv ← currItems sIp
     return m > 0 && sv ≥ m
   if !caught then
+    discard <| compareCopies "caught-up-timeout" mIp sIp acked
     return .fail s!"the recreated replica's local curr_items ({← currItems sIp}) did not reach the master's ({← currItems mIp})"
+  -- the replica's OWN copy (a get proxies a miss to the master): every
+  -- acknowledged key is there with the master's value
+  let bad ← compareCopies "final" mIp sIp acked
+  if !bad.isEmpty then
+    return .fail s!"{bad.length}/{acked.length} acknowledged key(s) missing or different in the recreated replica's own copy: {bad.take 5}"
   let mut missing : List String := []
   for k in acked do
     if (← memcachedGet cfg.debugPod cfg.«namespace» sIp cfg.flarePort k).isNone then
@@ -564,8 +645,8 @@ private def gateOpenedQuiet : IO TestResult := do
 
 /-- Test 9, after the precondition: drops under the cut, held, the slave pod
     recreated, adopted and closed with the gate still closed. -/
-private def adoptionScenario (mIp sIp sPod : String) : IO TestResult := do
-  match ← ackedUnderCut mIp sIp "adopt" 30 with
+private def adoptionScenario (mIp sIp sPod : String) (keyPrefix : String := "adopt") (valueTag : String := "") : IO TestResult := do
+  match ← ackedUnderCut mIp sIp keyPrefix 30 valueTag with
   | .error e =>
     heal mIp sIp
     return .fail e
@@ -643,7 +724,7 @@ private def gateOpenScenario (mIp sIp sPod : String) (opened : IO.Ref Bool) : IO
     | .ok sIp2 =>
       match ← awaitAdoptedCompletion mIp sIp2 with
       | .pass =>
-        let emptied ← awaitLedgerEmptyWatching mIp dSettled
+        let emptied ← awaitLedgerEmptyWatching mIp sIp2 acked dSettled
         if !emptied then
           ledgerStuckDiagnostics mIp sIp2 dSettled
           return .fail s!"the ledger still lists {← ledgerDests} after the adopted completion"
@@ -1095,6 +1176,72 @@ def suite : TestSuite := {
             heal mIp sIp
             if !(← opened.get) then discard <| setGate false }
   ]
+}
+
+/-- How many times `replica-repair-recreate-stress` repeats the pod-recreation
+    step in one cluster. -/
+def recreateRounds : Nat := 10
+
+/-- The control test of `suite`, reused: live replication works before any
+    fault is injected. -/
+private def controlTests : List TestCase := suite.tests.take 1
+
+/-- One round of `recreateStressSuite`. -/
+private def stressRound (i : Nat) : TestCase :=
+  { name := s!"round {i + 1}/{recreateRounds}: drops held under the cut, the slave pod recreated, adopted and closed, the replica's own copy equals the master's"
+    run := do
+      if !(← ledgerDests).isEmpty then
+        return .fail s!"precondition: the ledger is not empty ({← ledgerDests})"
+      match ← pair with
+      | .error e => return .fail e
+      | .ok (_, mIp, sPod, sIp) =>
+        stamp s!"round {i + 1}/{recreateRounds}: master {mIp}, slave {sPod} at {sIp}"
+        try
+          adoptionScenario mIp sIp sPod "stress" s!"r{i + 1}"
+        finally
+          heal mIp sIp }
+
+/-- `replica-repair-recreate-stress`: test 9's and test 10's pod-recreation
+    step repeated `recreateRounds` times in ONE cluster (replica-repair #10
+    failed 1 run in 18 and the 6 drops after the adopted completion have no
+    identified writer: this raises the hit rate). Each round is test 9's
+    scenario with the gate closed: 30 writes acknowledged under the cut
+    (the SAME keys every round, a new value each round, so a lost UPDATE shows
+    as a different value on the replica), drops counted and held, the slave's
+    pod deleted and recreated (the old pod IP is refused and its name can
+    resolve to it for a while, as in test 10), the boot reconstruction
+    adopted, the ledger empty, the master's drop total unchanged, and — new —
+    the recreated replica's OWN copy (dump, not a proxied get) identical to the
+    master's for those keys. The last test is test 10 itself (gate opened with
+    the held request restored). After every wait for the ledger, and before
+    every operator rollout, the copy comparison, the flared `forward DROPPED`
+    lines and every pod's full log are printed and saved. -/
+def recreateStressSuite : TestSuite := {
+  name := "replica-repair-recreate-stress"
+  setup := suite.setup
+  teardown := suite.teardown
+  onFailure := suite.onFailure
+  tests :=
+    controlTests ++
+    [ { name := "close the resync gate for the recreation rounds"
+        run := do
+          match ← setGate true with
+          | .error e => return .fail s!"could not close the gate: {e}"
+          | .ok _ => return .pass } ]
+    ++ (List.range recreateRounds).map stressRound
+    ++ [ { name := "last round is test 10: the held request restored, the gate opened, closed before the demotion plan, the replica's own copy equals the master's"
+           run := do
+             if !(← ledgerDests).isEmpty then
+               return .fail s!"precondition: the ledger is not empty ({← ledgerDests})"
+             match ← pair with
+             | .error e => return .fail e
+             | .ok (_, mIp, sPod, sIp) =>
+               let opened ← IO.mkRef false
+               try
+                 gateOpenScenario mIp sIp sPod opened
+               finally
+                 heal mIp sIp
+                 if !(← opened.get) then discard <| setGate false } ]
 }
 
 end FlareOperator.E2E.Tests.ReplicaRepair

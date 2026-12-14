@@ -107,6 +107,7 @@ jobs:
             {"group":"authority","unit":true,"suites":"topology-authority,resync-failure-self-demote,snapshot-push-seed,snapshot-push-tail-failclosed"},
             {"group":"cluster-init","suites":"partition-reduction,continuous-replication-lag-hold,cluster-init"},
             {"group":"repair","suites":"replica-repair,prepare-evidence,native-metrics,continuous-replication-upgrade,continuous-replication-lag-hold-unreadable"},
+            {"group":"repair-recreate-stress","suites":"replica-repair-recreate-stress"},
             {"group":"node-ops-switch-a","suites":"node-ops-switch-delete,node-ops-switch-rolling"},
             {"group":"node-ops-switch-b","suites":"node-ops-switch-rollboth,node-ops-switch-gate"},
             {"group":"client-serving-gate","suites":"client-serving-gate-pvc,client-serving-gate-tmpfs"},
@@ -910,6 +911,9 @@ jobs:
           # empty-source: 8 tests, each with throttled full dumps (~25 s) and
           # failovers; it alone needs more than the sharded-leg budget.
           if [ "$SUITE_GROUP" = empty-source ]; then limit=7000; fi
+          # replica-repair-recreate-stress: 10 pod-recreation rounds of ~5-7 min
+          if [ "$SUITE_GROUP" = repair-recreate-stress ]; then limit=7000; fi
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',replica-repair-recreate-stress,'; then limit=7000; fi
           # a manual single-suite run that includes empty-source gets its budget
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',empty-source,'; then limit=7000; fi
           # A single-suite manual run (group "single-suite") takes the profile too;

@@ -401,7 +401,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
       return .error (notSetUp "the cluster did not start this test with a master and a replica on its history (left by the previous test?)")
     c.conditions [s!"scenario: {op.label} under a client-like load (4 x 200/s via the partition Service, 2 x 200/s via the all-pods Service; a new connection per request, closed loop)"]
-    match ← c.ensureLoadWriter with
+    -- one writer pod per writer (4 client-path + 2 all-pods): no source address opens more than ~200 new connections/s
+    match ← c.ensureLoadWriter 6 with
     | .error e => return .error (notSetUp e)
     | .ok () => pure ()
     -- the clients' Service selects the serving label the operator puts on
@@ -420,16 +421,17 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let peerHost := if op == .deleteMasterAbortRetry || op == .deleteMasterRollbackLoss || op == .deleteMasterLeaseTakeover then svcHost c
       else s!"{c.cfg.name}-nodes-external.{c.cfg.«namespace»}.svc.cluster.local"
     -- steady-state control: the same writers on the same hosts for latencyControlSecs (120 s: longer than the server's 60 s TIME_WAIT, as long as the operation's load window) with no operation
-    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200), ("peer", peerHost, 2, 200)] latencyControlSecs with
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200), ("peer", peerHost, 2, 200)] latencyControlSecs (spread := true) with
       | .error e => return .error (notSetUp s!"latency control: {e}")
       | .ok r => pure r
-    if !(← c.startLoad "svc" (svcHost c) 4 200) then return .error (notSetUp "the client-path load did not start")
-    if !(← c.startLoad "peer" peerHost 2 200) then return .error (notSetUp "the proxy-path load did not start")
+    if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .error (notSetUp "the client-path load did not start")
+    if !(← c.startLoad "peer" peerHost 2 200 (spread := true)) then return .error (notSetUp "the proxy-path load did not start")
     if noreplyDeletes then
       if !(← c.startLoad "nrdel" (svcHost c) 1 20 (noreplyDelete := true)) then
         return .error (notSetUp "the noreply-delete load did not start")
     let before := (← c.pods).getD []
-    let netBefore ← c.snapTcpCounters (before.map (·.name))
+    let netBefore ← c.snapTcpCounters (before.map (·.name)) 6
+    let ctBefore ← c.conntrackSnap
     c.logEndpointSlices "before the operation"
     let opUids := fun (_ : Unit) => do
       match ← kubectl ["get", "pods", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.uid}"] with
@@ -885,10 +887,11 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     c.event s!"moved={moved}: {movedDetail}"
     let (ips2, _) ← observe c 10 (pure false)
     if let some n := drained then uncordon n
-    c.reportTcpCounters "operation" netBefore (← c.snapTcpCounters (((← c.pods).getD []).map (·.name)))
+    c.reportTcpCounters "operation" netBefore (← c.snapTcpCounters (((← c.pods).getD []).map (·.name)) 6)
+    c.reportConntrack "operation" ctBefore (← c.conntrackSnap)
     c.logEndpointSlices "after the operation"
-    let svc? ← c.stopLoad "svc" 4
-    let peer? ← c.stopLoad "peer" 2
+    let svc? ← c.stopLoad "svc" 4 true
+    let peer? ← c.stopLoad "peer" 2 true
     let (some svcRes, some peerRes) := (svc?, peer?)
       | return .error (unobservable "a load log could not be read or failed its integrity check (never counted as 'no error')")
     if noreplyDeletes then
@@ -1075,7 +1078,7 @@ def gateTest (c : Ctx) : IO TestResult := do
     if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
       return .fail (notSetUp "the cluster did not start this test with a healthy pair")
     c.conditions ["S5: the master is cut from the replica, then deleted under a write load; its log must report the drain as NOT lossless"]
-    match ← c.ensureLoadWriter with
+    match ← c.ensureLoadWriter 4 with
     | .error e => return .fail (notSetUp e)
     | .ok () => pure ()
     let ns := c.cfg.«namespace»
@@ -1085,10 +1088,10 @@ def gateTest (c : Ctx) : IO TestResult := do
     -- early (40729612644: the runner ran out of inotify instances)
     let snapFile := logFile ++ ".snap"
     discard <| IO.Process.output { cmd := "sh", args := #["-c", s!"(while kubectl get pod {p.master.name} -n {ns} -o jsonpath='\{.metadata.uid}' 2>/dev/null | grep -qx {p.master.uid}; do kubectl logs {p.master.name} -n {ns} -c flared > {snapFile}.tmp 2>/dev/null && mv {snapFile}.tmp {snapFile}; sleep 1; done &) >/dev/null 2>&1"] }
-    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs with
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs (spread := true) with
       | .error e => return .fail (notSetUp s!"latency control: {e}")
       | .ok r => pure r
-    if !(← c.startLoad "svc" (svcHost c) 4 200) then return .fail (notSetUp "the load did not start")
+    if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .fail (notSetUp "the load did not start")
     let (_, _) ← observe c 10 (pure false)
     let rules := podCutRules (← kindNodes) p.master.ip p.replica.ip
     let installed ← match ← installCuts rules with
@@ -1101,7 +1104,7 @@ def gateTest (c : Ctx) : IO TestResult := do
       return !(ps.any fun q => q.uid == p.master.uid)
     removeCuts installed
     c.event s!"old master gone={gone}; cut removed"
-    reportLatencyOnly c "svc" (← c.stopLoad "svc" 4) control
+    reportLatencyOnly c "svc" (← c.stopLoad "svc" 4 true) control
     let followed ← (try IO.FS.readFile logFile catch _ => pure "")
     let snap ← (try IO.FS.readFile (logFile ++ ".snap") catch _ => pure "")
     -- the longer of the two (both are the same log from its start)
@@ -1234,13 +1237,13 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
     let ns := c.cfg.«namespace»
     -- writes keep forwards to the cut successor in flight: without them the
     -- drain is trivially clean and nothing aborts (first local run)
-    match ← c.ensureLoadWriter with
+    match ← c.ensureLoadWriter 4 with
     | .error e => return .fail (notSetUp e)
     | .ok () => pure ()
-    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs with
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs (spread := true) with
       | .error e => return .fail (notSetUp s!"latency control: {e}")
       | .ok r => pure r
-    if !(← c.startLoad "svc" (svcHost c) 4 200) then return .fail (notSetUp "the write load did not start")
+    if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .fail (notSetUp "the write load did not start")
     let opLogs := fun (_ : Unit) => kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 30000
     let rules := podCutRules (← kindNodes) p.master.ip p.replica.ip
     let installed ← match ← installCuts rules with
@@ -1262,7 +1265,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
       let l ← opLogs ()
       return count l abortMark >= 3 && containsSubstr l drainLine
     removeCuts installed
-    reportLatencyOnly c "svc" (← c.stopLoad "svc" 4) control
+    reportLatencyOnly c "svc" (← c.stopLoad "svc" 4 true) control
     let l ← opLogs ()
     for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain") do c.art "operator-handover.txt" x
     -- order: the drain line comes after the third abort

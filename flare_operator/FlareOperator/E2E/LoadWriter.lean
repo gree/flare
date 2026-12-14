@@ -38,6 +38,27 @@ def loadWriterImage : String := "python:3.12.7-alpine3.20"
 
 def loadWriterPod (c : Ctx) : String := s!"lw-{c.cfg.name}"
 
+/-- Writer pod number `i` (0: the usual one). A load spread over pods (`Ctx.startLoad … (spread := true)`)
+    puts each of its writers in a pod of its own: ~700 new connections/s from ONE source address through a
+    ClusterIP still lost a SYN now and then (1 s / 2 s / 3 s connects in a steady-state control), so each
+    source address opens at most one writer's rate (~200 connections/s). -/
+def loadWriterPodN (c : Ctx) (i : Nat) : String := if i == 0 then loadWriterPod c else s!"{loadWriterPod c}-{i}"
+
+/-- Where a spread load's workers run: worker `w` of the load `name` in pod `loadPodBase name + w`. The
+    client-path load (`svc`) takes pods 0.., the all-pods load (`peer`) the pods after its four; the
+    steady-state control's `ctl-` loads use the same pods (they never run together with the operation's). -/
+def loadPodBase (name : String) : Nat :=
+  let n := if name.startsWith "ctl-" then name.drop 4 else name
+  if n == "peer" then 4 else 0
+
+/-- `(worker, pod index)` of each worker of a load. -/
+def loadPlacement (name : String) (workers : Nat) (spread : Bool) : List (Nat × Nat) :=
+  (List.range workers).map fun w => (w, if spread then loadPodBase name + w else 0)
+
+/-- How many writer pods a load of `workers` workers needs. -/
+def loadPodCount (name : String) (workers : Nat) (spread : Bool) : Nat :=
+  ((loadPlacement name workers spread).map (·.2)).foldl max 0 + 1
+
 /-- The load-writer pod's ephemeral port range. A per-request load of ~1000 connections/s from one pod to
     one server address uses up the default range (~28k ports, `32768 60999`) in ~30 s; the server (flared
     closes first) keeps each closed connection in TIME_WAIT for ~60 s, so a reused 4-tuple meets it: the new
@@ -50,7 +71,7 @@ def loadWriterPortRange : String := "1024 65535"
     load windows (100-140 s), so the control and the operation see the same TCP conditions. -/
 def latencyControlSecs : Nat := 120
 
-/-- The writer program. argv: name host port workers prefix rate-per-worker.
+/-- The writer program. argv: name host port workers prefix rate-per-worker [mode [first-worker-id]].
     Output: /tmp/lw-<name>-<w>.log, one line per request:
     `START wallus monous` first, then `w n key value reply t0us t1us peer m0us m1us rdus cdus lport` (t = wall
     clock for alignment with the timeline, m = monotonic for latency and stalls; rd = the name lookup's
@@ -66,6 +87,8 @@ name, host, port, workers, prefix, rate = sys.argv[1], sys.argv[2], int(sys.argv
 mode = sys.argv[7] if len(sys.argv) > 7 else 'per-request'
 per_request = mode != 'keep'
 noreply_delete = mode == 'set-delete-noreply'
+# first worker id: a load spread over several pods runs worker w alone in its pod
+wbase = int(sys.argv[8]) if len(sys.argv) > 8 else 0
 stop = '/tmp/lw-stop-' + name
 
 def us():
@@ -204,7 +227,7 @@ def worker(w):
     out.write('END %d %d %d\\n' % (n, us(), mus()))
     out.close()
 
-ts = [threading.Thread(target=worker, args=(w,)) for w in range(workers)]
+ts = [threading.Thread(target=worker, args=(w,)) for w in range(wbase, wbase + workers)]
 for t in ts:
     t.start()
 for t in ts:
@@ -213,8 +236,7 @@ for t in ts:
 
 /-- Create the load-writer pod (placed like the debug pod: the control-plane
     node on a multi-node cluster) and install the program. Idempotent. -/
-def Ctx.ensureLoadWriter (c : Ctx) : IO (Except String Unit) := do
-  let pod := loadWriterPod c
+def Ctx.ensureLoadWriterPod (c : Ctx) (pod : String) : IO (Except String Unit) := do
   let ns := c.cfg.«namespace»
   let sysctl := s!"\"securityContext\":\{\"sysctls\":[\{\"name\":\"net.ipv4.ip_local_port_range\",\"value\":\"{loadWriterPortRange}\"}]}"
   let placement := if c.cfg.multiNode then
@@ -239,6 +261,14 @@ def Ctx.ensureLoadWriter (c : Ctx) : IO (Except String Unit) := do
   | .ok o => if containsSubstr o "LW_OK" then return .ok () else return .error s!"the writer program did not install: {o.take 200}"
   | .error e => return .error s!"the writer program did not install: {e.take 200}"
 
+/-- `pods` writer pods (a spread load needs one per writer). -/
+def Ctx.ensureLoadWriter (c : Ctx) (pods : Nat := 1) : IO (Except String Unit) := do
+  for i in [0:pods] do
+    match ← c.ensureLoadWriterPod (loadWriterPodN c i) with
+    | .error e => return .error e
+    | .ok () => pure ()
+  return .ok ()
+
 /-- Start `workers` writers against `host` (a DNS name, resolved on each
     connect) at `rate` requests/s each. `perRequest` (default): a new
     connection per request, closed after its reply (the clients' model, user
@@ -247,14 +277,21 @@ def Ctx.ensureLoadWriter (c : Ctx) : IO (Except String Unit) := do
     `noreply` (its record is the set's; the key is gone afterwards, so such a
     load is never checked for missing writes). -/
 def Ctx.startLoad (c : Ctx) (name host : String) (workers : Nat) (rate : Nat) (perRequest : Bool := true)
-    (noreplyDelete : Bool := false) : IO Bool := do
+    (noreplyDelete : Bool := false) (spread : Bool := false) : IO Bool := do
   let ns ← IO.monoNanosNow
   let pfx := s!"lw{name}{(← epochNow)}{ns % 1000000}"
   let mode := if noreplyDelete then "set-delete-noreply" else if perRequest then "per-request" else "keep"
-  let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-*.log; nohup python3 /tmp/lw.py {name} {host} {c.cfg.flarePort} {workers} {pfx} {rate} {mode} >/tmp/lw-{name}.out 2>&1 &"
-  match ← kubectl ["exec", loadWriterPod c, "-n", c.cfg.«namespace», "--", "sh", "-c", cmd] with
-  | .ok _ => c.event s!"load {name}: {workers} writer(s) x {rate}/s against {host}, {mode} connections (keys {pfx}_<w>_<n>)"; return true
-  | .error e => c.event s!"load {name} could not start: {e.take 200}"; return false
+  -- one process per pod: a spread load runs worker w alone (`wbase` w) in its pod
+  let groups : List (Nat × Nat × Nat) :=
+    if spread then (loadPlacement name workers true).map fun (w, i) => (i, w, 1) else [(0, 0, workers)]
+  for (i, wbase, n) in groups do
+    let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-{wbase}.log; nohup python3 /tmp/lw.py {name} {host} {c.cfg.flarePort} {n} {pfx} {rate} {mode} {wbase} >/tmp/lw-{name}-{wbase}.out 2>&1 &"
+    let cmd := if spread then cmd else s!"rm -f /tmp/lw-{name}-*.log; " ++ cmd
+    match ← kubectl ["exec", loadWriterPodN c i, "-n", c.cfg.«namespace», "--", "sh", "-c", cmd] with
+    | .ok _ => pure ()
+    | .error e => c.event s!"load {name} could not start in pod {loadWriterPodN c i}: {e.take 200}"; return false
+  c.event s!"load {name}: {workers} writer(s) x {rate}/s against {host}, {mode} connections (keys {pfx}_<w>_<n>){if spread then s!"; spread over {groups.length} writer pod(s), one writer each" else ""}"
+  return true
 
 /-- The kernel's TCP counters that tell a dropped SYN from a slow server (the pod's own network
     namespace): an accept queue that overflowed (`ListenOverflows`, `ListenDrops`, `TCPReqQFullDrop`), a
@@ -277,9 +314,10 @@ def Ctx.tcpCounters (c : Ctx) (pod : String) : IO (Option (List (String × Nat))
     return if rows.isEmpty then none else some rows
 
 /-- The counters of the load-writer pod and of the given pods, for `Ctx.reportTcpCounters`. -/
-def Ctx.snapTcpCounters (c : Ctx) (pods : List String) : IO (List (String × Option (List (String × Nat)))) := do
+def Ctx.snapTcpCounters (c : Ctx) (pods : List String) (writers : Nat := 1) :
+    IO (List (String × Option (List (String × Nat)))) := do
   let mut r := []
-  for p in loadWriterPod c :: pods do
+  for p in (List.range writers).map (loadWriterPodN c) ++ pods do
     r := r ++ [(p, ← c.tcpCounters p)]
   return r
 
@@ -295,6 +333,38 @@ def Ctx.reportTcpCounters (c : Ctx) (what : String) (before after : List (String
       c.event s!"tcp counters ({what}) {p}: {if reset then "counters went down (pod restarted); " else ""}{if d.isEmpty then "no change" else String.intercalate ", " d}"
     | none, some _ => c.event s!"tcp counters ({what}) {p}: no earlier snapshot (new pod)"
     | _, none => c.event s!"tcp counters ({what}) {p}: not readable (pod gone, or no sh/awk)"
+
+/-- The kind nodes' conntrack counters that tell a lost SYN in the node's NAT from the load itself:
+    `insert_failed` (a new entry that raced or collided) and `drop` (an entry that could not be made),
+    summed over the CPUs of `/proc/net/stat/nf_conntrack` (hex columns) read through `docker exec`. -/
+def Ctx.conntrackSnap (_c : Ctx) : IO (List (String × Option (Nat × Nat))) := do
+  let hex := fun (t : String) => t.foldl (fun n ch =>
+    n * 16 + (if ch.isDigit then ch.toNat - '0'.toNat else if ch ≥ 'a' && ch ≤ 'f' then ch.toNat - 'a'.toNat + 10 else 0)) 0
+  let mut r := []
+  for node in ← kindNodes do
+    match ← hostCmd "docker" ["exec", node, "cat", "/proc/net/stat/nf_conntrack"] with
+    | .error _ => r := r ++ [(node, none)]
+    | .ok o =>
+      let rows := (o.splitOn "\n").filter (!·.trim.isEmpty) |>.map fun l => (l.trim.splitOn " ").filter (!·.isEmpty)
+      match rows with
+      | hdr :: cpus =>
+        match hdr.idxOf? "insert_failed", hdr.idxOf? "drop" with
+        | some fi, some di =>
+          let sum := fun (i : Nat) => cpus.foldl (fun n row => n + (row.getD i "0" |> hex)) 0
+          r := r ++ [(node, some (sum fi, sum di))]
+        | _, _ => r := r ++ [(node, none)]
+      | [] => r := r ++ [(node, none)]
+  return r
+
+/-- The change in the nodes' conntrack `insert_failed` / `drop` between two snapshots, one line per node (or
+    that the counters are not readable). -/
+def Ctx.reportConntrack (c : Ctx) (what : String) (before after : List (String × Option (Nat × Nat))) : IO Unit := do
+  if after.isEmpty then c.event s!"conntrack ({what}): no kind node found, counters not readable"
+  for (node, a?) in after do
+    match (before.lookup node).bind id, a? with
+    | some (bi, bd), some (ai, ad) =>
+      c.event s!"conntrack ({what}) {node}: insert_failed +{ai - bi}, drop +{ad - bd}"
+    | _, _ => c.event s!"conntrack ({what}) {node}: not readable (/proc/net/stat/nf_conntrack through docker exec)"
 
 /-- The EndpointSlices of the cluster's Services (address, pod, ready / serving / terminating), one event
     line each: which pod a ClusterIP's endpoint was when the operation began and ended. -/
@@ -375,24 +445,29 @@ structure LoadResult where
   windows : List LoadWindow
 
 /-- Stop a load and read every worker's log (bounded wait for the markers).
-    `none` = a log is missing or rejected (the measurement is UNOBSERVABLE). -/
-def Ctx.stopLoad (c : Ctx) (name : String) (workers : Nat) : IO (Option LoadResult) := do
-  let pod := loadWriterPod c
+    `none` = a log is missing or rejected (the measurement is UNOBSERVABLE). Per writer pod, one event line
+    with the connections it opened and its rate: what each source address carried. -/
+def Ctx.stopLoad (c : Ctx) (name : String) (workers : Nat) (spread : Bool := false) : IO (Option LoadResult) := do
   let ns := c.cfg.«namespace»
-  discard <| kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", s!"touch /tmp/lw-stop-{name}"]
-  let mut ended := false
-  for _ in [0:30] do
-    if !ended then
-      match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", s!"for f in /tmp/lw-{name}-*.log; do tail -n 1 $f; done"] with
-      | .ok o =>
-        let ends := ((o.splitOn "\n").filter (·.startsWith "END ")).length
-        if ends == workers then ended := true else IO.sleep 1000
-      | .error _ => IO.sleep 1000
-  if !ended then c.event s!"load {name}: not every worker wrote its END marker within 30 s"
+  let place := loadPlacement name workers spread
+  let podIdx := (place.map (·.2)).eraseDups
+  for i in podIdx do
+    discard <| kubectl ["exec", loadWriterPodN c i, "-n", ns, "--", "sh", "-c", s!"touch /tmp/lw-stop-{name}"]
+  for i in podIdx do
+    let want := (place.filter (·.2 == i)).length
+    let mut ended := false
+    for _ in [0:30] do
+      if !ended then
+        match ← kubectl ["exec", loadWriterPodN c i, "-n", ns, "--", "sh", "-c", s!"for f in /tmp/lw-{name}-*.log; do tail -n 1 $f; done"] with
+        | .ok o =>
+          let ends := ((o.splitOn "\n").filter (·.startsWith "END ")).length
+          if ends == want then ended := true else IO.sleep 1000
+        | .error _ => IO.sleep 1000
+    if !ended then c.event s!"load {name}: not every worker of pod {loadWriterPodN c i} wrote its END marker within 30 s"
   let mut all : List LoadRec := []
   let mut wins : List LoadWindow := []
-  for w in List.range workers do
-    match ← kubectlLong 180 ["exec", pod, "-n", ns, "--", "cat", s!"/tmp/lw-{name}-{w}.log"] with
+  for (w, i) in place do
+    match ← kubectlLong 180 ["exec", loadWriterPodN c i, "-n", ns, "--", "cat", s!"/tmp/lw-{name}-{w}.log"] with
     | .error e => c.event s!"load {name} worker {w}: the log cannot be read ({e.take 120})"; return none
     | .ok out =>
       match parseLoadLog w out with
@@ -402,6 +477,12 @@ def Ctx.stopLoad (c : Ctx) (name : String) (workers : Nat) : IO (Option LoadResu
         if let some d ← c.dir then IO.FS.writeFile s!"{d}/load-{name}-{w}.txt" out
         all := all ++ rs
         wins := wins ++ [win]
+  for i in podIdx do
+    let ws := (place.filter (·.2 == i)).map (·.1)
+    let rs := all.filter (ws.contains ·.w)
+    let span := ((wins.filter (ws.contains ·.w)).map fun win => win.stopMono - win.startMono).max?.getD 0
+    let conns := (rs.filter (·.lport != 0)).length
+    c.event s!"load {name} writer pod {loadWriterPodN c i} (workers {ws}): {rs.length} requests, {conns} connections = {if span == 0 then 0 else conns * 1000000 / span}/s over {span / 1000000} s from this source address"
   return some { recs := all, windows := wins }
 
 def LoadRec.ack (r : LoadRec) : Bool := r.reply == "STORED"
@@ -592,19 +673,24 @@ def latencyJudge (name : String) (res : LoadResult) (ex : Option LatencyExemptio
 /-- Steady-state control (decision 2026-12-11): the same writers, the same
     hosts, for `secs` seconds with no operation. Reported, never gated — but a
     control over the 2 s ceiling is an environment problem, said as such. -/
-def Ctx.latencyControl (c : Ctx) (loads : List (String × String × Nat × Nat)) (secs : Nat) :
+def Ctx.latencyControl (c : Ctx) (loads : List (String × String × Nat × Nat)) (secs : Nat) (spread : Bool := false) :
     IO (Except String (List (String × LoadStats))) := do
   let total := (loads.map fun (_, _, w, r) => w * r).foldl (· + ·) 0
   c.event s!"control: {secs} s with no operation (the operation's load window is reported with its load line; nominal {total} requests/s from this pod)"
+  let nPods := (loads.map fun (name, _, workers, _) => loadPodCount s!"ctl-{name}" workers spread).foldl max 1
+  let netBefore ← c.snapTcpCounters [] nPods
+  let ctBefore ← c.conntrackSnap
   for (name, host, workers, rate) in loads do
-    if !(← c.startLoad s!"ctl-{name}" host workers rate) then
+    if !(← c.startLoad s!"ctl-{name}" host workers rate (spread := spread)) then
       return .error s!"the control load {name} did not start"
   IO.sleep (secs * 1000).toUInt32
   let mut out : List (String × LoadStats) := []
   for (name, _, workers, _) in loads do
-    match ← c.stopLoad s!"ctl-{name}" workers with
+    match ← c.stopLoad s!"ctl-{name}" workers spread with
     | none => return .error s!"the control load {name} could not be read or failed its integrity check"
     | some res => out := out ++ [(name, loadStats res)]
+  c.reportTcpCounters "control" netBefore (← c.snapTcpCounters [] nPods)
+  c.reportConntrack "control" ctBefore (← c.conntrackSnap)
   for (name, st) in out do
     c.event s!"control (no operation, {secs} s): {st.summary name}"
     c.art "latency.txt" s!"control {st.latencyLine name}"

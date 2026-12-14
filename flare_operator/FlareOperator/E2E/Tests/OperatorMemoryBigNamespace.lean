@@ -16,6 +16,12 @@
   worker that holds a flared pod (the move's plan reads the placed pods) and
   one move-readiness pass over the full list → `memory.peak`.
 
+  A sampler inside the operator container (every ~200 ms: memory.current, the
+  memory.stat kinds, and per process VmRSS/VmHWM/RssAnon/threads/command line)
+  breaks the peak down into the Lean process and the kubectl children; it is
+  diagnostics (events `memory sampler [...]`, artifacts `breakdown.txt` and
+  `memory-samples.txt`) and takes no part in the verdict.
+
   Verdict (never loosened): the operator container did not restart (an
   OOMKill is a restart), and its peak after planning stays under the chart's
   default limit (helm/flare-operator values.yaml, `resources.limits.memory`)
@@ -147,6 +153,200 @@ private def report (c : Ctx) (label : String) (m : Mem) : IO Unit := do
   c.event line
   c.art "memory.txt" line
 
+/-! ### The breakdown sampler (diagnostic only: it never enters the verdict)
+
+`memory.peak` is the cgroup's high-water mark: every process of the operator
+container counts (the Lean process, each `kubectl` child and its `timeout`
+wrapper, tini), and so does the page cache. A sampler runs inside the container
+(`kubectl exec`, plain `sh` over `/proc`, the image has no `ps`) every ~200 ms
+and prints one line: `memory.current`, the `memory.stat` kinds, and per process
+its name, VmRSS, VmHWM, RssAnon, thread count and command line. The test side
+keeps the maximum of each number per phase, so the peak can be read as "the
+Lean process itself" + "N kubectl children at once". The sampler's own `sh` and
+`sleep` (about 1 MiB each) are counted apart, as `sampler`. -/
+
+private def samplerScript : String := String.intercalate "\n" [
+  "cg=/sys/fs/cgroup",
+  "[ -f $cg/memory.current ] || { echo NOCGV2; exit 0; }",
+  "i=0",
+  "while [ $i -lt 4000 ]; do",
+  "i=$((i+1))",
+  "read -r cur < $cg/memory.current",
+  "line=\"S $i cur=$cur\"",
+  "while read -r k v; do case $k in anon|file|kernel|kernel_stack|slab|sock|shmem|percpu|pagetables) line=\"$line $k=$v\";; esac; done < $cg/memory.stat",
+  "for d in /proc/[0-9]*; do",
+  "nm=; rss=0; hwm=0; an=0; th=0",
+  "while read -r k v u; do case $k in Name:) nm=$v;; VmRSS:) rss=$v;; VmHWM:) hwm=$v;; RssAnon:) an=$v;; Threads:) th=$v;; esac; done 2>/dev/null < $d/status",
+  "[ -n \"$nm\" ] || continue",
+  "cmd=; IFS= read -r cmd 2>/dev/null < $d/cmdline",
+  "line=\"$line|${d#/proc/}:$nm:$rss:$hwm:$an:$th:$cmd\"",
+  "done",
+  "echo \"$line\"",
+  "sleep 0.2",
+  "done"]
+
+/-- a process of the container, from `/proc/PID/status` (kB) -/
+private structure Proc where
+  nm : String
+  rssKb : Nat
+  hwmKb : Nat
+  anonKb : Nat
+  threads : Nat
+  cmd : String
+
+private def kindOf (nm : String) : String :=
+  if nm == "sh" || nm == "sleep" then "sampler" else nm
+
+/-- the highest value seen per key (`cgroup.anon` in B, `kubectl.rss1_kB` in kB, counts) -/
+private def bump (l : List (String × Nat)) (k : String) (v : Nat) : List (String × Nat) :=
+  if l.any (·.1 == k) then l.map fun (k', v') => if k' == k then (k', max v v') else (k', v') else l ++ [(k, v)]
+
+private def getm (l : List (String × Nat)) (k : String) : Nat := ((l.find? (·.1 == k)).map (·.2)).getD 0
+
+private structure Agg where
+  samples : Nat := 0
+  m : List (String × Nat) := []
+  /-- the sample with the highest `memory.current` -/
+  peakAt : String := ""
+  /-- the sample with the most kubectl children at once -/
+  kubectlAt : String := ""
+  /-- the largest kubectl child -/
+  bigKubectl : String := ""
+
+private def sum (l : List Nat) : Nat := l.foldl (· + ·) 0
+private def maxOf (l : List Nat) : Nat := l.foldl max 0
+
+private def describeProcs (ps : List Proc) : String :=
+  String.intercalate "; " (ps.map fun p => s!"{p.nm} {p.rssKb}kB {(p.cmd.take 70)}")
+
+private def Agg.add (a : Agg) (t cur : Nat) (stat : List (String × Nat)) (procs : List Proc) : Agg := Id.run do
+  let mut m := bump a.m "cgroup.current" cur
+  for (k, v) in stat do m := bump m s!"cgroup.{k}" v
+  for k in (procs.map (kindOf ·.nm)).eraseDups do
+    let ps := procs.filter (kindOf ·.nm == k)
+    m := bump m s!"{k}.count" ps.length
+    m := bump m s!"{k}.rss1_kB" (maxOf (ps.map (·.rssKb)))
+    m := bump m s!"{k}.rssSum_kB" (sum (ps.map (·.rssKb)))
+    m := bump m s!"{k}.hwm1_kB" (maxOf (ps.map (·.hwmKb)))
+    m := bump m s!"{k}.anon1_kB" (maxOf (ps.map (·.anonKb)))
+    m := bump m s!"{k}.threads" (maxOf (ps.map (·.threads)))
+  let kube := procs.filter (·.nm == "kubectl")
+  let mut peakAt := a.peakAt
+  if cur > getm a.m "cgroup.current" then
+    peakAt := s!"t={t}ms current {mib cur}: {describeProcs procs}"
+  let mut kubectlAt := a.kubectlAt
+  if kube.length > getm a.m "kubectl.count" then
+    kubectlAt := s!"t={t}ms {kube.length} kubectl: {describeProcs kube}"
+  let mut big := a.bigKubectl
+  if maxOf (kube.map (·.rssKb)) > getm a.m "kubectl.rss1_kB" then
+    match kube.find? (·.rssKb == maxOf (kube.map (·.rssKb))) with
+    | some p => big := s!"{p.rssKb}kB (VmHWM {p.hwmKb}kB, anon {p.anonKb}kB): {p.cmd.take 120}"
+    | none => pure ()
+  return { samples := a.samples + 1, m, peakAt, kubectlAt, bigKubectl := big }
+
+/-- `S N cur=B anon=B ... |pid:name:rss:hwm:anon:threads:cmdline|...` -/
+private def parseSample (l : String) : Option (Nat × List (String × Nat) × List Proc) :=
+  if !l.startsWith "S " then none else
+  match l.trim.splitOn "|" with
+  | [] => none
+  | head :: rest =>
+    let kv := (head.splitOn " ").filterMap fun tok =>
+      match tok.splitOn "=" with
+      | [k, v] => v.toNat?.map (k, ·)
+      | _ => none
+    match kv.find? (·.1 == "cur") with
+    | none => none
+    | some (_, cur) =>
+      let procs := rest.filterMap fun p =>
+        match p.splitOn ":" with
+        | _pid :: nm :: rss :: hwm :: an :: th :: cmd => do
+          let r ← rss.toNat?
+          let h ← hwm.toNat?
+          let a ← an.toNat?
+          let t ← th.toNat?
+          pure { nm, rssKb := r, hwmKb := h, anonKb := a, threads := t, cmd := String.intercalate ":" cmd : Proc }
+        | _ => none
+      some (cur, kv.filter (·.1 != "cur"), procs)
+
+private structure SamplerState where
+  phase : String := "start"
+  aggs : List (String × Agg) := []
+  samples : Nat := 0
+  failed : String := ""
+
+private def SamplerState.update (s : SamplerState) (key : String) (f : Agg → Agg) : SamplerState :=
+  if s.aggs.any (·.1 == key) then { s with aggs := s.aggs.map fun (k, a) => if k == key then (k, f a) else (k, a) }
+  else { s with aggs := s.aggs ++ [(key, f {})] }
+
+private structure Sampler where
+  stop : IO Unit
+  state : IO.Ref SamplerState
+
+private def startSampler (c : Ctx) (pod : String) : IO (Option Sampler) := do
+  try
+    let args : Array String := #["exec", "-n", cfg.«namespace», pod, "-c", "flare-operator", "--", "sh", "-c", samplerScript]
+    let child ← IO.Process.spawn { cmd := "kubectl", args := args, stdin := .null, stdout := .piped, stderr := .null }
+    let st ← IO.mkRef ({} : SamplerState)
+    let t0 ← IO.monoMsNow
+    let dir ← c.dir
+    let task ← IO.asTask (prio := .dedicated) do
+      let h? ← match dir with
+        | some d => some <$> IO.FS.Handle.mk s!"{d}/memory-samples.txt" .append
+        | none => pure none
+      repeat
+        let l ← child.stdout.getLine
+        if l.isEmpty then break
+        if l.startsWith "NOCGV2" then
+          st.modify fun s => { s with failed := "no cgroup v2 memory.current in the container" }
+          break
+        match parseSample l with
+        | none => pure ()
+        | some (cur, stat, procs) =>
+          let t := (← IO.monoMsNow) - t0
+          st.modify fun s =>
+            let s := { s with samples := s.samples + 1 }
+            (s.update s.phase (·.add t cur stat procs)).update "all" (·.add t cur stat procs)
+          if let some h := h? then
+            let kube := procs.filter (·.nm == "kubectl")
+            let lean := procs.filter (·.nm == "flare_operator")
+            h.putStrLn s!"{t} cur={cur} {String.intercalate " " (stat.map fun (k, v) => s!"{k}={v}")} kubectl={kube.length}/{sum (kube.map (·.rssKb))}kB lean_rss={sum (lean.map (·.rssKb))}kB procs={procs.length} {(kube.map (·.cmd.take 50))}"
+            h.flush
+    return some { state := st, stop := do
+      try child.kill catch _ => pure ()
+      discard <| IO.wait task
+      try discard child.wait catch _ => pure () }
+  catch e =>
+    c.event s!"memory sampler not started: {e}"
+    return none
+
+private def mibKb (kb : Nat) : String := s!"{kb / 1024}.{(kb % 1024) * 10 / 1024} MiB"
+
+/-- The phase that just ended: its maxima, as event lines and `breakdown.txt`. -/
+private def sampleReport (c : Ctx) (sp : Option Sampler) (key : String) : IO Unit := do
+  let some sp := sp | return
+  let s ← sp.state.get
+  if s.failed != "" then c.event s!"memory sampler [{key}]: {s.failed}"
+  let some (_, a) := s.aggs.find? (·.1 == key)
+    | c.event s!"memory sampler [{key}]: no sample"; return
+  let g := fun k => getm a.m k
+  let stat := String.intercalate " " ((a.m.filter (·.1.startsWith "cgroup.") |>.filter (·.1 != "cgroup.current")).map fun (k, v) => s!"{k.drop 7}={mib v}")
+  let kinds := (a.m.filter (·.1.endsWith ".count")).map (·.1.dropRight 6)
+  c.event s!"memory sampler [{key}]: {a.samples} samples; memory.current max {mib (g "cgroup.current")}; max of each memory.stat kind: {stat}"
+  for k in kinds do
+    c.event s!"memory sampler [{key}] {k}: max concurrent {g s!"{k}.count"}, largest one RSS {mibKb (g s!"{k}.rss1_kB")} (VmHWM {mibKb (g s!"{k}.hwm1_kB")}, anon {mibKb (g s!"{k}.anon1_kB")}), max summed RSS {mibKb (g s!"{k}.rssSum_kB")}, max threads {g s!"{k}.threads"}"
+  c.event s!"memory sampler [{key}] sample at the highest memory.current: {a.peakAt}"
+  c.event s!"memory sampler [{key}] sample with the most kubectl children: {a.kubectlAt}"
+  c.event s!"memory sampler [{key}] largest kubectl child: {a.bigKubectl}"
+  c.art "breakdown.txt" s!"[{key}] samples={a.samples} {String.intercalate " " (a.m.map fun (k, v) => s!"{k}={v}")}"
+  c.art "breakdown.txt" s!"[{key}] peak: {a.peakAt}"
+  c.art "breakdown.txt" s!"[{key}] kubectl: {a.kubectlAt}"
+  c.art "breakdown.txt" s!"[{key}] big kubectl: {a.bigKubectl}"
+
+/-- Close the phase `ended` (report it) and open `next`. -/
+private def samplePhase (c : Ctx) (sp : Option Sampler) (ended next : String) : IO Unit := do
+  sampleReport c sp ended
+  if let some sp := sp then sp.state.modify fun s => { s with phase := next }
+
 private def annotation (i : Nat) : String :=
   let chunk := String.mk (List.replicate 1000 (Char.ofNat (97 + i % 26)))
   String.join (List.replicate (annotationBytes / 5 / 1000) chunk)
@@ -206,7 +406,7 @@ private def operatorLogs : IO String :=
 
 private def containsSub (s sub : String) : Bool := (s.splitOn sub).length > 1
 
-private def run : IO TestResult := do
+private def runWith (sp : Option Sampler) : IO TestResult := do
   let c := ctx
   -- the limit the peak is judged against: the chart in this checkout
   let chart ← helmChartDir
@@ -223,6 +423,7 @@ private def run : IO TestResult := do
   let some (r0, _) ← operatorRestarts | return .fail (unobservable "the operator's restart count is unreadable")
   let .ok m0 ← readMem pod | return .fail (unobservable "the operator's memory is unreadable before the pods")
   report c "before the pods" m0
+  samplePhase c sp "idle-before-pods" "pods-created-to-30s-after"
   -- the load
   match ← createLoadPods with
   | .error e => deleteLoadPods; return .fail (notSetUp e)
@@ -239,6 +440,7 @@ private def run : IO TestResult := do
   IO.sleep 30000
   let .ok m1 ← readMem pod | deleteLoadPods; return .fail (unobservable "the operator's memory is unreadable after the pods")
   report c "after the pods" m1
+  samplePhase c sp "pods-created-to-30s-after" "cordon-and-planning"
   -- the planning pass: cordon a worker that holds a flared pod
   let some ps ← c.pods | deleteLoadPods; return .fail (unobservable "the flared pods cannot be listed")
   let some target := (ps.find? (·.node != "")).map (·.node)
@@ -263,6 +465,8 @@ private def run : IO TestResult := do
   | _, none => return .fail (unobservable "the operator's restart count is unreadable after the planning")
   | .ok m2, some (r2, why) =>
     report c "after the planning pass" m2
+    sampleReport c sp "cordon-and-planning"
+    sampleReport c sp "all"
     let summary := s!"peak before {mib m0.peak}, after the pods {mib m1.peak}, after planning {mib m2.peak}; bound {mib bound} (limit {limStr} - {marginPercent} %); restarts {r0} -> {r2} {why}; cordon move logged {moveSeen}"
     c.art "memory.txt" s!"RESULT {summary}"
     if r2 != r0 then
@@ -272,6 +476,16 @@ private def run : IO TestResult := do
     if m2.peak > bound then
       return .fail s!"the operator's peak after planning exceeds the chart's limit minus {marginPercent} %: {summary}"
     return .pass
+
+private def run : IO TestResult := do
+  -- the breakdown sampler runs for the whole test; it is diagnostics only
+  let sp ← match ← operatorPod with
+    | some pod => startSampler ctx pod
+    | none => pure none
+  sp.map (·.state.modify fun s => { s with phase := "idle-before-pods" }) |>.getD (pure ())
+  try runWith sp
+  finally
+    if let some sp := sp then sp.stop
 
 def suite : TestSuite :=
   { name := "operator-memory-big-namespace"

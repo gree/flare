@@ -115,7 +115,7 @@ def save_addr():
         lines = ['ADDR host=%s first=%s last=%s changes=%d lookups=%d failed=%d%s' % (host, rs['first'], rs['ip'], rs['changes'], rs['lookups'], rs['failed'], (' last_error=' + rs['last_err']) if rs['last_err'] else '')]
         lines += rs['hist']
     with open(addr_file + '.tmp', 'w') as f:
-        f.write('\n'.join(lines) + '\n')
+        f.write('\\n'.join(lines) + '\\n')
     os.replace(addr_file + '.tmp', addr_file)
 
 def lookup():
@@ -263,6 +263,11 @@ for t in ts:
 save_addr()
 "
 
+/-- The shell command that writes the program to `path` and checks that it parses; prints LW_OK. The harness
+    and the unit test run this same string. -/
+def loadWriterInstallCmd (path : String) : String :=
+  s!"cat > {path} <<'LW_EOF'\n{loadWriterScript}LW_EOF\npython3 -c 'import ast,sys; ast.parse(open(\"{path}\").read())' && echo LW_OK"
+
 /-- Create the load-writer pod (placed like the debug pod: the control-plane
     node on a multi-node cluster) and install the program. Idempotent. -/
 def Ctx.ensureLoadWriterPod (c : Ctx) (pod : String) : IO (Except String Unit) := do
@@ -286,7 +291,7 @@ def Ctx.ensureLoadWriterPod (c : Ctx) (pod : String) : IO (Except String Unit) :
       return .error s!"the load-writer pod's ephemeral port range is '{got}', not '{loadWriterPortRange}' (the sysctl was not applied)"
     c.event s!"load-writer pod {pod}: ephemeral port range {got}"
   | .error e => return .error s!"the load-writer pod's port range could not be read: {e.take 200}"
-  match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", s!"cat > /tmp/lw.py <<'LW_EOF'\n{loadWriterScript}LW_EOF\npython3 -c 'import ast,sys; ast.parse(open(\"/tmp/lw.py\").read())' && echo LW_OK"] with
+  match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", loadWriterInstallCmd "/tmp/lw.py"] with
   | .ok o => if containsSubstr o "LW_OK" then return .ok () else return .error s!"the writer program did not install: {o.take 200}"
   | .error e => return .error s!"the writer program did not install: {e.take 200}"
 

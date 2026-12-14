@@ -38,6 +38,18 @@ def loadWriterImage : String := "python:3.12.7-alpine3.20"
 
 def loadWriterPod (c : Ctx) : String := s!"lw-{c.cfg.name}"
 
+/-- The load-writer pod's ephemeral port range. A per-request load of ~1000 connections/s from one pod to
+    one server address uses up the default range (~28k ports, `32768 60999`) in ~30 s; the server (flared
+    closes first) keeps each closed connection in TIME_WAIT for ~60 s, so a reused 4-tuple meets it: the new
+    SYN is answered with a stale ACK, the client resets, and the SYN goes out again after 1 s, 2 s (a 2-4 s
+    connect that is the load's shape, not the system's). ~64k ports last longer than the TIME_WAIT at this rate.
+    `net.ipv4.ip_local_port_range` is a Kubernetes safe sysctl (pod securityContext). -/
+def loadWriterPortRange : String := "1024 65535"
+
+/-- How long the steady-state control runs: at least the TIME_WAIT (60 s) and as long as the operations'
+    load windows (100-140 s), so the control and the operation see the same TCP conditions. -/
+def latencyControlSecs : Nat := 120
+
 /-- The writer program. argv: name host port workers prefix rate-per-worker.
     Output: /tmp/lw-<name>-<w>.log, one line per request:
     `START wallus monous` first, then `w n key value reply t0us t1us peer m0us m1us rdus cdus lport` (t = wall
@@ -204,14 +216,25 @@ for t in ts:
 def Ctx.ensureLoadWriter (c : Ctx) : IO (Except String Unit) := do
   let pod := loadWriterPod c
   let ns := c.cfg.«namespace»
-  let overrides := if c.cfg.multiNode then
-      [s!"--overrides=\{\"spec\":\{\"nodeSelector\":\{\"node-role.kubernetes.io/control-plane\":\"\"},\"tolerations\":[\{\"key\":\"node-role.kubernetes.io/control-plane\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]}}"]
-    else []
+  let sysctl := s!"\"securityContext\":\{\"sysctls\":[\{\"name\":\"net.ipv4.ip_local_port_range\",\"value\":\"{loadWriterPortRange}\"}]}"
+  let placement := if c.cfg.multiNode then
+      ",\"nodeSelector\":{\"node-role.kubernetes.io/control-plane\":\"\"},\"tolerations\":[{\"key\":\"node-role.kubernetes.io/control-plane\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]"
+    else ""
+  let overrides := [s!"--overrides=\{\"spec\":\{{sysctl}{placement}}}"]
   match ← kubectl (["run", pod, s!"--namespace={ns}", s!"--image={loadWriterImage}", "--restart=Never"] ++ overrides ++
       ["--command", "--", "sleep", "86400"]) with
   | .ok _ => pure ()
   | .error e => if !containsSubstr e "AlreadyExists" then return .error s!"the load-writer pod could not be created: {e.take 200}"
   if !(← kubectlWaitReady s!"pod/{pod}" ns 180) then return .error "the load-writer pod did not become Ready"
+  -- the range the pod really has (a pod made by an earlier run, or a kubelet that does not apply the sysctl,
+  -- would leave the default and bring the TIME_WAIT reuse back: refuse rather than measure that)
+  match ← kubectl ["exec", pod, "-n", ns, "--", "cat", "/proc/sys/net/ipv4/ip_local_port_range"] with
+  | .ok o =>
+    let got := String.intercalate " " ((o.trim.splitOn "\t").flatMap (·.splitOn " ") |>.filter (!·.isEmpty))
+    if got != loadWriterPortRange then
+      return .error s!"the load-writer pod's ephemeral port range is '{got}', not '{loadWriterPortRange}' (the sysctl was not applied)"
+    c.event s!"load-writer pod {pod}: ephemeral port range {got}"
+  | .error e => return .error s!"the load-writer pod's port range could not be read: {e.take 200}"
   match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", s!"cat > /tmp/lw.py <<'LW_EOF'\n{loadWriterScript}LW_EOF\npython3 -c 'import ast,sys; ast.parse(open(\"/tmp/lw.py\").read())' && echo LW_OK"] with
   | .ok o => if containsSubstr o "LW_OK" then return .ok () else return .error s!"the writer program did not install: {o.take 200}"
   | .error e => return .error s!"the writer program did not install: {e.take 200}"
@@ -425,6 +448,11 @@ structure LoadStats where
   sendRate : Nat
   throughput : Nat
   minPerSecond : Nat
+  /-- connections opened (requests that got as far as a local port) and per second over the same span as
+      `sendRate`; the span itself (µs) -/
+  connections : Nat := 0
+  connRate : Nat := 0
+  spanUs : Nat := 0
   deriving Repr
 
 def loadStats (res : LoadResult) : LoadStats := Id.run do
@@ -458,14 +486,15 @@ def loadStats (res : LoadResult) : LoadStats := Id.run do
            firstErrorUs := errT.min?, lastErrorUs := errT.max?,
            p50Us := percentileUs lat 50, p95Us := percentileUs lat 95, p99Us := percentileUs lat 99,
            over100Ms := (lat.filter (· > 100000)).length, over2s := (lat.filter (· > 2000000)).length, maxUs := lat.max?.getD 0, maxStallUs := stall,
-           sendRate := rate rs.length, throughput := rate (rs.filter (·.ack)).length, minPerSecond := perSec.min?.getD 0 }
+           sendRate := rate rs.length, throughput := rate (rs.filter (·.ack)).length, minPerSecond := perSec.min?.getD 0,
+           connections := (rs.filter (·.lport != 0)).length, connRate := rate (rs.filter (·.lport != 0)).length, spanUs := spanUs }
 
 def LoadStats.summary (name : String) (s : LoadStats) : String :=
   let ms := fun (us : Nat) => s!"{us / 1000}.{(us % 1000) / 100} ms"
   let win := match s.firstErrorUs, s.lastErrorUs with
     | some a, some b => s!" over {ms (b - a)} ({a / 1000}..{b / 1000} ms epoch)"
     | _, _ => ""
-  s!"load {name}: {s.total} requests (sent {s.sendRate}/s, acknowledged {s.throughput}/s, fewest sent in one second {s.minPerSecond}), {s.acked} acknowledged, {s.errors} errors {s.errorKinds}{win}; latency p50 {ms s.p50Us}, p95 {ms s.p95Us}, p99 {ms s.p99Us}, max {ms s.maxUs}, over 100 ms {s.over100Ms}, over 2 s {s.over2s}; longest time without an ack (window start to end) {ms s.maxStallUs}"
+  s!"load {name}: {s.total} requests (sent {s.sendRate}/s, acknowledged {s.throughput}/s, fewest sent in one second {s.minPerSecond}; {s.connections} connections = {s.connRate}/s over {s.spanUs / 1000000} s from this pod), {s.acked} acknowledged, {s.errors} errors {s.errorKinds}{win}; latency p50 {ms s.p50Us}, p95 {ms s.p95Us}, p99 {ms s.p99Us}, max {ms s.maxUs}, over 100 ms {s.over100Ms}, over 2 s {s.over2s}; longest time without an ack (window start to end) {ms s.maxStallUs}"
 
 /-- The client-latency verdict (decision 2026-12-11, S1): a request that waited
     longer than `limitUs` (2 s) fails the test, whatever it was waiting for;
@@ -550,7 +579,7 @@ def over100PerMille (s : LoadStats) : Nat := if s.total == 0 then 0 else s.over1
 /-- The operation minus the steady-state control of the same writers. -/
 def latencyIncrement (name : String) (op ctl : LoadStats) : String :=
   let pm := fun (n : Nat) => s!"{n / 10}.{n % 10}%"
-  s!"latency increment {name} (operation minus control): p95 {signedMs op.p95Us ctl.p95Us}, p99 {signedMs op.p99Us ctl.p99Us}, max {signedMs op.maxUs ctl.maxUs}; share over 100 ms {pm (over100PerMille op)} vs {pm (over100PerMille ctl)} (control {ctl.total} requests, max {ctl.maxUs / 1000} ms)"
+  s!"latency increment {name} (operation minus control): p95 {signedMs op.p95Us ctl.p95Us}, p99 {signedMs op.p99Us ctl.p99Us}, max {signedMs op.maxUs ctl.maxUs}; share over 100 ms {pm (over100PerMille op)} vs {pm (over100PerMille ctl)} (control {ctl.total} requests over {ctl.spanUs / 1000000} s at {ctl.connRate} connections/s, max {ctl.maxUs / 1000} ms; operation {op.spanUs / 1000000} s at {op.connRate} connections/s)"
 
 /-- The latency verdict of one load: its stats over the requests held to the
     ceiling, the report line, and the 2 s violation if any. -/
@@ -565,6 +594,8 @@ def latencyJudge (name : String) (res : LoadResult) (ex : Option LatencyExemptio
     control over the 2 s ceiling is an environment problem, said as such. -/
 def Ctx.latencyControl (c : Ctx) (loads : List (String × String × Nat × Nat)) (secs : Nat) :
     IO (Except String (List (String × LoadStats))) := do
+  let total := (loads.map fun (_, _, w, r) => w * r).foldl (· + ·) 0
+  c.event s!"control: {secs} s with no operation (the operation's load window is reported with its load line; nominal {total} requests/s from this pod)"
   for (name, host, workers, rate) in loads do
     if !(← c.startLoad s!"ctl-{name}" host workers rate) then
       return .error s!"the control load {name} did not start"

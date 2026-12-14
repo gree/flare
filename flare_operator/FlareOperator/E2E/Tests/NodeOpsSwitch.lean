@@ -419,8 +419,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- go through the partition Service there)
     let peerHost := if op == .deleteMasterAbortRetry || op == .deleteMasterRollbackLoss || op == .deleteMasterLeaseTakeover then svcHost c
       else s!"{c.cfg.name}-nodes-external.{c.cfg.«namespace»}.svc.cluster.local"
-    -- steady-state control: the same writers on the same hosts for 30 s with no operation
-    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200), ("peer", peerHost, 2, 200)] 30 with
+    -- steady-state control: the same writers on the same hosts for latencyControlSecs (120 s: longer than the server's 60 s TIME_WAIT, as long as the operation's load window) with no operation
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200), ("peer", peerHost, 2, 200)] latencyControlSecs with
       | .error e => return .error (notSetUp s!"latency control: {e}")
       | .ok r => pure r
     if !(← c.startLoad "svc" (svcHost c) 4 200) then return .error (notSetUp "the client-path load did not start")
@@ -1085,7 +1085,7 @@ def gateTest (c : Ctx) : IO TestResult := do
     -- early (40729612644: the runner ran out of inotify instances)
     let snapFile := logFile ++ ".snap"
     discard <| IO.Process.output { cmd := "sh", args := #["-c", s!"(while kubectl get pod {p.master.name} -n {ns} -o jsonpath='\{.metadata.uid}' 2>/dev/null | grep -qx {p.master.uid}; do kubectl logs {p.master.name} -n {ns} -c flared > {snapFile}.tmp 2>/dev/null && mv {snapFile}.tmp {snapFile}; sleep 1; done &) >/dev/null 2>&1"] }
-    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] 30 with
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs with
       | .error e => return .fail (notSetUp s!"latency control: {e}")
       | .ok r => pure r
     if !(← c.startLoad "svc" (svcHost c) 4 200) then return .fail (notSetUp "the load did not start")
@@ -1237,7 +1237,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
     match ← c.ensureLoadWriter with
     | .error e => return .fail (notSetUp e)
     | .ok () => pure ()
-    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] 30 with
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs with
       | .error e => return .fail (notSetUp s!"latency control: {e}")
       | .ok r => pure r
     if !(← c.startLoad "svc" (svcHost c) 4 200) then return .fail (notSetUp "the write load did not start")

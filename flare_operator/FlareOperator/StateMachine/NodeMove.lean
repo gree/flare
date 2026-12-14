@@ -1137,8 +1137,26 @@ open Lean in
     pods of the page and the continue token ("" = the last page). Each page is
     turned into facts and dropped, so the memory of a listing is one page, not
     every pod of the cluster. -/
-def PodFact.pageOfJson (j : Json) : List PodFact × String :=
-  ((jlist (jat j ["items"])).map PodFact.ofJson, jstr j ["metadata", "continue"])
+def PodFact.pageOfJson (j : Json) : Except String (List PodFact × String) := do
+  let Json.obj _ := j | throw "the page is not a JSON object"
+  match jat j ["kind"] with
+  | Json.null => pure ()
+  | Json.str "PodList" => pure ()
+  | Json.str k => throw s!"the page is a {k}, not a PodList"
+  | _ => throw "the page's kind is not a string"
+  let items ← match jat j ["items"] with
+    | Json.arr a => pure a.toList
+    | _ => throw "the page has no items array"
+  let cont ← match jat j ["metadata"] with
+    | Json.obj _ =>
+      match jat j ["metadata", "continue"] with
+      | Json.null => pure ""
+      | Json.str c => pure c
+      | _ => throw "the page's metadata.continue is not a string"
+    | _ => throw "the page has no metadata object"
+  for it in items do
+    let Json.obj _ := it | throw "a pod of the page is not a JSON object"
+  return (items.map PodFact.ofJson, cont)
 
 /-- A node as the plan needs it -/
 structure NodeFact where

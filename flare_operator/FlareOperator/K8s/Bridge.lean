@@ -1054,22 +1054,25 @@ def placedPodsPath (cont : String) : String :=
     of other workloads' pods, only with the page. Finished pods are left out.
     Their scheduling constraints are NOT read here (see `readPodFact` /
     `readFlaredPodFacts` for the pods whose constraints are needed). A page
-    that fails, or a listing that does not end, is an error, never a partial
-    list. -/
+    that fails or is malformed (not a PodList, no items array, no metadata
+    object, a continue that is not a string, a pod that is not an object), or
+    a listing that does not end, is an error, never a partial list. -/
 def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
   let mut acc : Array NodeMove.PodFact := #[]
   let mut cont := ""
-  for _ in List.range 100000 do
+  for idx in List.range 100000 do
     match ← kubectl ["get", "--raw", placedPodsPath cont] with
     | .error e => return .error s!"pods unreadable: {e}"
     | .ok out =>
       match Lean.Json.parse out with
       | .error _ => return .error "the pod list did not parse"
       | .ok j =>
-        let (ps, next) := NodeMove.PodFact.pageOfJson j
-        acc := acc ++ ps.toArray
-        if next.isEmpty then return .ok acc.toList
-        cont := next
+        match NodeMove.PodFact.pageOfJson j with
+        | .error e => return .error s!"the pod list's page {idx} is malformed: {e}"
+        | .ok (ps, next) =>
+          acc := acc ++ ps.toArray
+          if next.isEmpty then return .ok acc.toList
+          cont := next
   return .error "the pod list did not end"
 
 /-- The full facts (constraints included) of this cluster's own pods,
@@ -1080,7 +1083,10 @@ def readFlaredPodFacts (crName ns : String) : IO (Except String (List NodeMove.P
   | .ok out =>
     match Lean.Json.parse out with
     | .error _ => return .error "the flared pod list did not parse"
-    | .ok j => return .ok (NodeMove.PodFact.pageOfJson j).1
+    | .ok j =>
+      match NodeMove.PodFact.pageOfJson j with
+      | .error e => return .error s!"the flared pod list is malformed: {e}"
+      | .ok (ps, _) => return .ok ps
 
 /-- One pod with its scheduling constraints. -/
 def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do

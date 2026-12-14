@@ -40,6 +40,25 @@ private def page (items : List Json) (cont : String) : Json :=
   Json.mkObj [("items", Json.arr items.toArray),
     ("metadata", Json.mkObj (if cont.isEmpty then [] else [("continue", Json.str cont)]))]
 
+/-- a page read as `readPlacedPods` reads it: facts and the continue token, or an error -/
+private def parsePage (j : Json) : List PodFact × String :=
+  match PodFact.pageOfJson j with | .ok r => r | .error _ => ([], "<error>")
+private def rejected (j : Json) : Bool := (PodFact.pageOfJson j).toBool == false
+
+/-- `readPlacedPods`' loop over already-fetched pages: the first malformed page is
+    an error, never a partial list. -/
+private def joinPages (pgs : List Json) : Except String (List PodFact) := do
+  let mut acc : List PodFact := []
+  let mut idx := 0
+  for pg in pgs do
+    match PodFact.pageOfJson pg with
+    | .error e => throw s!"page {idx}: {e}"
+    | .ok (ps, next) =>
+      acc := acc ++ ps
+      if next.isEmpty then return acc
+    idx := idx + 1
+  throw "the list did not end"
+
 private def pods : List Json :=
   [ pod "web" "w1" "n1" "Running" [ctr (some "500m") (some "1Gi"), ctr (some "250m") (some "512Mi")] [] [("app", "web")],
     -- an init container larger than the sum of the containers
@@ -65,13 +84,13 @@ def results : List (String × Bool) := Id.run do
   let mut r : List (String × Bool) := []
   let whole := (pods.map PodFact.ofJson)
   -- one page = the same facts as the pods of a whole list
-  let (p1, c1) := PodFact.pageOfJson (page pods "")
+  let (p1, c1) := parsePage (page pods "")
   r := r ++ [("placed pods: a page gives the facts of its pods, in order, and no continue on the last page",
               p1 == whole && c1 == "" && p1.length == 6)]
   -- pages joined = the whole list; the continue token is read
-  let (a, ca) := PodFact.pageOfJson (page (pods.take 2) "tok-1=")
-  let (b, cb) := PodFact.pageOfJson (page (pods.drop 2 |>.take 2) "tok-2")
-  let (c, cc) := PodFact.pageOfJson (page (pods.drop 4) "")
+  let (a, ca) := parsePage (page (pods.take 2) "tok-1=")
+  let (b, cb) := parsePage (page (pods.drop 2 |>.take 2) "tok-2")
+  let (c, cc) := parsePage (page (pods.drop 4) "")
   r := r ++ [("placed pods: pages joined are the whole list; each page's continue token is returned",
               a ++ b ++ c == whole && ca == "tok-1=" && cb == "tok-2" && cc == "")]
   -- the requests are understood as before (init containers, sidecars, none, unknown)
@@ -88,9 +107,41 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("placed pods: node, namespace, name and labels are kept; a pod without a node has none",
               whole[1]!.node == "n1" && whole[1]!.«namespace» == "web" && whole[1]!.name == "w2"
               && whole[1]!.labels == [("app", "web"), ("tier", "front")] && whole[5]!.node == "")]
-  -- an empty or malformed page is no pod, not a crash
-  r := r ++ [("placed pods: a page without items has no pods",
-              (PodFact.pageOfJson (Json.mkObj [])).1.isEmpty)]
+  -- a page that is not a pod list is rejected, never an empty last page
+  let obj := Json.mkObj
+  r := r ++ [("placed pods: a {} page is rejected", rejected (obj []))]
+  r := r ++ [("placed pods: a Status object page is rejected",
+              rejected (obj [("kind", Json.str "Status"), ("status", Json.str "Failure"),
+                             ("code", Json.num 500)]))]
+  r := r ++ [("placed pods: a page whose kind is not a string is rejected",
+              rejected (obj [("kind", Json.num 1), ("items", Json.arr #[]), ("metadata", obj [])]))]
+  r := r ++ [("placed pods: items that is not an array is rejected",
+              rejected (obj [("items", Json.str "x"), ("metadata", obj [])]))]
+  r := r ++ [("placed pods: a missing items is rejected", rejected (obj [("metadata", obj [])]))]
+  r := r ++ [("placed pods: metadata that is not an object is rejected",
+              rejected (obj [("items", Json.arr #[]), ("metadata", Json.str "x")]))]
+  r := r ++ [("placed pods: a missing metadata is rejected", rejected (obj [("items", Json.arr #[])]))]
+  r := r ++ [("placed pods: a continue that is not a string is rejected",
+              rejected (obj [("items", Json.arr #[]), ("metadata", obj [("continue", Json.num 7)])]))]
+  r := r ++ [("placed pods: a pod that is not an object is rejected, not skipped",
+              rejected (page (pods.take 2 ++ [Json.str "x"]) ""))]
+  r := r ++ [("placed pods: a PodList page with kind, an empty continue and no items is a valid empty last page",
+              parsePage (obj [("kind", Json.str "PodList"), ("items", Json.arr #[]),
+                              ("metadata", obj [("continue", Json.str "")])]) == ([], ""))]
+  -- a malformed page in the middle of a valid sequence: an error, no partial list
+  let good1 := page (pods.take 2) "tok-1"
+  let good3 := page (pods.drop 2) ""
+  let mid := joinPages [good1, obj [("kind", Json.str "Status")], good3]
+  r := r ++ [("placed pods: a malformed middle page is an error naming the page, no partial list",
+              match mid with
+              | .error e => mentions e "page 1"
+              | .ok _ => false)]
+  r := r ++ [("placed pods: the same pages, valid, join to the whole list",
+              match joinPages [good1, page (pods.drop 2 |>.take 2) "tok-2", page (pods.drop 4) ""] with
+              | .ok l => l == whole
+              | .error _ => false)]
+  r := r ++ [("placed pods: a sequence that never ends is an error",
+              (joinPages [good1]).toBool == false)]
   -- a finished pod left out of the list changes no node's verdict
   let withDone := whole ++ [PodFact.ofJson finished]
   let mover : PodFact := { name := "m", «namespace» := "flare", cpuM := 1000, memB := 2 * GiB }

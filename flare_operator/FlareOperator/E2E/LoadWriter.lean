@@ -269,8 +269,23 @@ def Ctx.ensureLoadWriter (c : Ctx) (pods : Nat := 1) : IO (Except String Unit) :
     | .ok () => pure ()
   return .ok ()
 
-/-- Start `workers` writers against `host` (a DNS name, resolved on each
-    connect) at `rate` requests/s each. `perRequest` (default): a new
+/-- The address of `host` as seen from writer pod `pod` (an IP literal is itself), looked up with a few
+    tries: the writer then connects to this address. -/
+def Ctx.resolveForWriter (c : Ctx) (pod host : String) : IO (Except String String) := do
+  let mut last := "no answer"
+  for _ in [0:5] do
+    match ← kubectl ["exec", pod, "-n", c.cfg.«namespace», "--", "python3", "-c",
+        "import socket,sys; print(socket.gethostbyname(sys.argv[1]))", host] with
+    | .ok o =>
+      let ip := o.trim
+      if !ip.isEmpty && !containsSubstr ip " " then return .ok ip
+      last := s!"unexpected output '{ip.take 80}'"
+    | .error e => last := e
+    IO.sleep 1000
+  return .error last
+
+/-- Start `workers` writers against `host` (a DNS name, looked up once per
+    writer when it starts; an IP) at `rate` requests/s each. `perRequest` (default): a new
     connection per request, closed after its reply (the clients' model, user
     decision 2026-10-28); false: one kept-open connection per writer.
     `noreplyDelete`: per-request, and each STORED key is then deleted with
@@ -285,12 +300,18 @@ def Ctx.startLoad (c : Ctx) (name host : String) (workers : Nat) (rate : Nat) (p
   let groups : List (Nat × Nat × Nat) :=
     if spread then (loadPlacement name workers true).map fun (w, i) => (i, w, 1) else [(0, 0, workers)]
   for (i, wbase, n) in groups do
-    let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-{wbase}.log; nohup python3 /tmp/lw.py {name} {host} {c.cfg.flarePort} {n} {pfx} {rate} {mode} {wbase} >/tmp/lw-{name}-{wbase}.out 2>&1 &"
+    -- the name is looked up ONCE per writer, here, and the writer connects to that address for every request
+    -- (the clients reach flare by a fixed load-balancer address; a per-request lookup measured the cluster
+    -- DNS's UDP retries, 2.5 s / 5 s, not the switch). A name that does not resolve fails the setup.
+    let ip ← match ← c.resolveForWriter (loadWriterPodN c i) host with
+      | .ok ip => pure ip
+      | .error e => c.event s!"load {name} could not start in pod {loadWriterPodN c i}: {host} did not resolve ({e.take 200})"; return false
+    let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-{wbase}.log; nohup python3 /tmp/lw.py {name} {ip} {c.cfg.flarePort} {n} {pfx} {rate} {mode} {wbase} >/tmp/lw-{name}-{wbase}.out 2>&1 &"
     let cmd := if spread then cmd else s!"rm -f /tmp/lw-{name}-*.log; " ++ cmd
     match ← kubectl ["exec", loadWriterPodN c i, "-n", c.cfg.«namespace», "--", "sh", "-c", cmd] with
     | .ok _ => pure ()
     | .error e => c.event s!"load {name} could not start in pod {loadWriterPodN c i}: {e.take 200}"; return false
-  c.event s!"load {name}: {workers} writer(s) x {rate}/s against {host}, {mode} connections (keys {pfx}_<w>_<n>){if spread then s!"; spread over {groups.length} writer pod(s), one writer each" else ""}"
+  c.event s!"load {name}: {workers} writer(s) x {rate}/s against {host} (resolved once per writer), {mode} connections (keys {pfx}_<w>_<n>){if spread then s!"; spread over {groups.length} writer pod(s), one writer each" else ""}"
   return true
 
 /-- The kernel's TCP counters that tell a dropped SYN from a slow server (the pod's own network
@@ -337,13 +358,13 @@ def Ctx.reportTcpCounters (c : Ctx) (what : String) (before after : List (String
 /-- The kind nodes' conntrack counters that tell a lost SYN in the node's NAT from the load itself:
     `insert_failed` (a new entry that raced or collided) and `drop` (an entry that could not be made),
     summed over the CPUs of `/proc/net/stat/nf_conntrack` (hex columns) read through `docker exec`. -/
-def Ctx.conntrackSnap (_c : Ctx) : IO (List (String × Option (Nat × Nat))) := do
+def Ctx.conntrackSnap (_c : Ctx) : IO (List (String × Except String (Nat × Nat))) := do
   let hex := fun (t : String) => t.foldl (fun n ch =>
     n * 16 + (if ch.isDigit then ch.toNat - '0'.toNat else if ch ≥ 'a' && ch ≤ 'f' then ch.toNat - 'a'.toNat + 10 else 0)) 0
   let mut r := []
   for node in ← kindNodes do
     match ← hostCmd "docker" ["exec", node, "cat", "/proc/net/stat/nf_conntrack"] with
-    | .error _ => r := r ++ [(node, none)]
+    | .error e => r := r ++ [(node, .error s!"docker exec: {e.take 120}")]
     | .ok o =>
       let rows := (o.splitOn "\n").filter (!·.trim.isEmpty) |>.map fun l => (l.trim.splitOn " ").filter (!·.isEmpty)
       match rows with
@@ -351,20 +372,21 @@ def Ctx.conntrackSnap (_c : Ctx) : IO (List (String × Option (Nat × Nat))) := 
         match hdr.idxOf? "insert_failed", hdr.idxOf? "drop" with
         | some fi, some di =>
           let sum := fun (i : Nat) => cpus.foldl (fun n row => n + (row.getD i "0" |> hex)) 0
-          r := r ++ [(node, some (sum fi, sum di))]
-        | _, _ => r := r ++ [(node, none)]
-      | [] => r := r ++ [(node, none)]
+          r := r ++ [(node, .ok (sum fi, sum di))]
+        | _, _ => r := r ++ [(node, .error s!"no insert_failed/drop column in: {(o.take 100).replace "\n" "|"}")]
+      | [] => r := r ++ [(node, .error "empty")]
   return r
 
 /-- The change in the nodes' conntrack `insert_failed` / `drop` between two snapshots, one line per node (or
     that the counters are not readable). -/
-def Ctx.reportConntrack (c : Ctx) (what : String) (before after : List (String × Option (Nat × Nat))) : IO Unit := do
+def Ctx.reportConntrack (c : Ctx) (what : String) (before after : List (String × Except String (Nat × Nat))) : IO Unit := do
   if after.isEmpty then c.event s!"conntrack ({what}): no kind node found, counters not readable"
   for (node, a?) in after do
-    match (before.lookup node).bind id, a? with
-    | some (bi, bd), some (ai, ad) =>
+    match before.lookup node, a? with
+    | some (.ok (bi, bd)), .ok (ai, ad) =>
       c.event s!"conntrack ({what}) {node}: insert_failed +{ai - bi}, drop +{ad - bd}"
-    | _, _ => c.event s!"conntrack ({what}) {node}: not readable (/proc/net/stat/nf_conntrack through docker exec)"
+    | _, .error e => c.event s!"conntrack ({what}) {node}: not readable ({e})"
+    | _, _ => c.event s!"conntrack ({what}) {node}: not readable (no earlier snapshot)"
 
 /-- The EndpointSlices of the cluster's Services (address, pod, ready / serving / terminating), one event
     line each: which pod a ClusterIP's endpoint was when the operation began and ended. -/

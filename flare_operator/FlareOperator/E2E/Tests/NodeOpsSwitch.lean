@@ -429,6 +429,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
       if !(← c.startLoad "nrdel" (svcHost c) 1 20 (noreplyDelete := true)) then
         return .error (notSetUp "the noreply-delete load did not start")
     let before := (← c.pods).getD []
+    let netBefore ← c.snapTcpCounters (before.map (·.name))
+    c.logEndpointSlices "before the operation"
     let opUids := fun (_ : Unit) => do
       match ← kubectl ["get", "pods", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.uid}"] with
       | .ok o => pure (some ((o.trim.splitOn " ").filter (!·.isEmpty)))
@@ -883,6 +885,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     c.event s!"moved={moved}: {movedDetail}"
     let (ips2, _) ← observe c 10 (pure false)
     if let some n := drained then uncordon n
+    c.reportTcpCounters "operation" netBefore (← c.snapTcpCounters (((← c.pods).getD []).map (·.name)))
+    c.logEndpointSlices "after the operation"
     let svc? ← c.stopLoad "svc" 4
     let peer? ← c.stopLoad "peer" 2
     let (some svcRes, some peerRes) := (svc?, peer?)

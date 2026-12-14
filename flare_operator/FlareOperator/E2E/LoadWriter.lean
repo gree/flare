@@ -40,8 +40,10 @@ def loadWriterPod (c : Ctx) : String := s!"lw-{c.cfg.name}"
 
 /-- The writer program. argv: name host port workers prefix rate-per-worker.
     Output: /tmp/lw-<name>-<w>.log, one line per request:
-    `START wallus monous` first, then `w n key value reply t0us t1us peer m0us m1us` (t = wall clock for
-    alignment with the timeline, m = monotonic for latency and stalls), then `END n wallus monous`. -/
+    `START wallus monous` first, then `w n key value reply t0us t1us peer m0us m1us rdus cdus lport` (t = wall
+    clock for alignment with the timeline, m = monotonic for latency and stalls; rd = the name lookup's
+    duration, cd = the TCP connect's duration, lport = the local port, 0 when no connection was made: where
+    a slow request's wait went, the connect or the reply), then `END n wallus monous`. -/
 def loadWriterScript : String := "import os, socket, sys, threading, time
 name, host, port, workers, prefix, rate = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], float(sys.argv[6])
 # per-request (default): a new connection for every request, closed after its
@@ -107,6 +109,9 @@ def worker(w):
         t0 = us()
         m0 = mus()
         broken = False
+        rd = 0
+        cd = 0
+        lport = 0
         # Tc (plan A7, 2026-10-26): one deadline for the whole request, from
         # its start (connect included) to the reply; a write waiting for a
         # master (W, up to 20 s) is a delay, not an error
@@ -118,8 +123,17 @@ def worker(w):
             return d
         try:
             if s is None:
-                ip = resolve(host, left())
-                s = socket.create_connection((ip, port), timeout=left())
+                r0 = mus()
+                try:
+                    ip = resolve(host, left())
+                finally:
+                    rd = mus() - r0
+                c0 = mus()
+                try:
+                    s = socket.create_connection((ip, port), timeout=left())
+                finally:
+                    cd = mus() - c0
+                lport = s.getsockname()[1]
                 peer = ip
                 buf = b''
             s.settimeout(left())
@@ -145,7 +159,7 @@ def worker(w):
             broken = True
         t1 = us()
         m1 = mus()
-        out.write('%d %d %s %s %s %d %d %s %d %d\\n' % (w, n, k, v, reply, t0, t1, peer, m0, m1))
+        out.write('%d %d %s %s %s %d %d %s %d %d %d %d %d\\n' % (w, n, k, v, reply, t0, t1, peer, m0, m1, rd, cd, lport))
         if broken or per_request:
             if s is not None:
                 try:
@@ -219,6 +233,54 @@ def Ctx.startLoad (c : Ctx) (name host : String) (workers : Nat) (rate : Nat) (p
   | .ok _ => c.event s!"load {name}: {workers} writer(s) x {rate}/s against {host}, {mode} connections (keys {pfx}_<w>_<n>)"; return true
   | .error e => c.event s!"load {name} could not start: {e.take 200}"; return false
 
+/-- The kernel's TCP counters that tell a dropped SYN from a slow server (the pod's own network
+    namespace): an accept queue that overflowed (`ListenOverflows`, `ListenDrops`, `TCPReqQFullDrop`), a
+    SYN sent again (`TCPSynRetrans`), segments sent again (`RetransSegs`), timeouts. -/
+def tcpCounterNames : List String :=
+  ["ListenOverflows", "ListenDrops", "TCPReqQFullDrop", "TCPBacklogDrop", "TCPSynRetrans", "TCPTimeouts",
+   "RetransSegs", "AttemptFails", "EstabResets", "OutRsts"]
+
+/-- One pod's counters (`none`: the pod has no `sh`/`awk`, or is gone). -/
+def Ctx.tcpCounters (c : Ctx) (pod : String) : IO (Option (List (String × Nat))) := do
+  let awk := fun (tag file : String) =>
+    s!"awk '/^{tag}:/\{if(!h)\{for(i=2;i<=NF;i++)n[i]=$i;h=1}else for(i=2;i<=NF;i++)print n[i], $i}' {file}"
+  match ← kubectl ["exec", pod, "-n", c.cfg.«namespace», "--", "sh", "-c", s!"{awk "TcpExt" "/proc/net/netstat"}; {awk "Tcp" "/proc/net/snmp"}"] with
+  | .error _ => return none
+  | .ok o =>
+    let rows := (o.splitOn "\n").filterMap fun l =>
+      match (l.trim.splitOn " ").filter (!·.isEmpty) with
+      | [k, v] => if tcpCounterNames.contains k then v.toNat?.map (k, ·) else none
+      | _ => none
+    return if rows.isEmpty then none else some rows
+
+/-- The counters of the load-writer pod and of the given pods, for `Ctx.reportTcpCounters`. -/
+def Ctx.snapTcpCounters (c : Ctx) (pods : List String) : IO (List (String × Option (List (String × Nat)))) := do
+  let mut r := []
+  for p in loadWriterPod c :: pods do
+    r := r ++ [(p, ← c.tcpCounters p)]
+  return r
+
+/-- What changed between two snapshots, one event line per pod (a pod absent from either, or whose counters
+    went down, was replaced: its line says so). -/
+def Ctx.reportTcpCounters (c : Ctx) (what : String) (before after : List (String × Option (List (String × Nat)))) : IO Unit := do
+  for (p, a?) in after do
+    let b? := (before.lookup p).bind id
+    match b?, a? with
+    | some b, some a =>
+      let reset := a.any fun (k, v) => v < (b.lookup k).getD 0
+      let d := a.filterMap fun (k, v) => let x := v - (b.lookup k).getD 0; if x > 0 then some s!"{k} +{x}" else none
+      c.event s!"tcp counters ({what}) {p}: {if reset then "counters went down (pod restarted); " else ""}{if d.isEmpty then "no change" else String.intercalate ", " d}"
+    | none, some _ => c.event s!"tcp counters ({what}) {p}: no earlier snapshot (new pod)"
+    | _, none => c.event s!"tcp counters ({what}) {p}: not readable (pod gone, or no sh/awk)"
+
+/-- The EndpointSlices of the cluster's Services (address, pod, ready / serving / terminating), one event
+    line each: which pod a ClusterIP's endpoint was when the operation began and ended. -/
+def Ctx.logEndpointSlices (c : Ctx) (what : String) : IO Unit := do
+  let jp := "{range .items[*]}{.metadata.name}{\"\\t\"}{range .endpoints[*]}{.addresses[0]}{\"=\"}{.targetRef.name}{\" r=\"}{.conditions.ready}{\" s=\"}{.conditions.serving}{\" t=\"}{.conditions.terminating}{\"; \"}{end}{\"\\n\"}{end}"
+  match ← kubectl ["get", "endpointslices", "-n", c.cfg.«namespace», "-o", s!"jsonpath={jp}"] with
+  | .ok o => for l in (o.splitOn "\n").filter (!·.trim.isEmpty) do c.event s!"endpointslice ({what}) {l.trim}"
+  | .error e => c.event s!"endpointslice ({what}): not readable ({e.take 120})"
+
 structure LoadRec where
   w : Nat
   n : Nat
@@ -232,6 +294,11 @@ structure LoadRec where
   /-- send and reply time, monotonic clock (µs): latency and stalls -/
   m0 : Nat
   m1 : Nat
+  /-- the name lookup's and the TCP connect's duration (µs) and the local port (0: no connection made);
+      a slow request's wait is `rd + cd` before the reply wait -/
+  rd : Nat := 0
+  cd : Nat := 0
+  lport : Nat := 0
   deriving Repr
 
 def parseLoadLine (l : String) : Option LoadRec :=
@@ -240,6 +307,11 @@ def parseLoadLine (l : String) : Option LoadRec :=
     match w.toNat?, n.toNat?, t0.toNat?, t1.toNat?, m0.toNat?, m1.toNat? with
     | some w, some n, some t0, some t1, some m0, some m1 => some { w, n, key := k, value := v, reply := r, t0, t1, peer := p, m0, m1 }
     | _, _, _, _, _, _ => none
+  | [w, n, k, v, r, t0, t1, p, m0, m1, rd, cd, lp] =>
+    match w.toNat?, n.toNat?, t0.toNat?, t1.toNat?, m0.toNat?, m1.toNat?, rd.toNat?, cd.toNat?, lp.toNat? with
+    | some w, some n, some t0, some t1, some m0, some m1, some rd, some cd, some lport =>
+      some { w, n, key := k, value := v, reply := r, t0, t1, peer := p, m0, m1, rd, cd, lport }
+    | _, _, _, _, _, _, _, _, _ => none
   | _ => none
 
 /-- One worker's measurement window (monotonic µs): from its START line to its END line. -/
@@ -463,7 +535,7 @@ def LoadStats.latencyLine (name : String) (s : LoadStats) (exempt : List LoadRec
   let ex := if exempt.isEmpty then "" else
     s!"; left out as {why}: {exempt.length} error request(s), longest {ms ((exempt.map fun r => r.m1 - r.m0).foldl max 0)}"
   let sl := if slow.isEmpty then "" else
-    s!"; slowest [{String.intercalate ", " (slow.map fun r => s!"{ms (r.m1 - r.m0)} sent {wallClockUtc r.t0} UTC w{r.w} -> {r.peer} {r.reply}")}]"
+    s!"; slowest [{String.intercalate ", " (slow.map fun r => s!"{ms (r.m1 - r.m0)} sent {wallClockUtc r.t0} UTC w{r.w} -> {r.peer} {r.reply} (resolve {ms r.rd}, connect {ms r.cd}, local port {r.lport})")}]"
   s!"latency {name}: {s.total} requests, over 100 ms {s.over100Ms}, p95 {ms s.p95Us}, p99 {ms s.p99Us}, max {ms s.maxUs}, over 2 s {s.over2s}{ex}{sl}"
 
 /-- Signed difference `a - b` in ms with one decimal. -/

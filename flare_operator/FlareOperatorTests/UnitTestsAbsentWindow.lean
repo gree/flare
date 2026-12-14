@@ -201,9 +201,16 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("latency: the line names the three slowest requests (duration, UTC send time, writer, peer) when any waited over 100 ms",
               wallClockUtc 28737000123 == "07:58:57.000"
                 && (slowestRecs slowRes.recs).map (fun x => x.m1 - x.m0) == [10175000, 400000, 300000]
-                && containsSubstr slowLine "slowest [10175.0 ms sent 07:58:57.000 UTC w1 -> svc STORED, 400.0 ms sent"
+                && containsSubstr slowLine "slowest [10175.0 ms sent 07:58:57.000 UTC w1 -> svc STORED (resolve 0.0 ms, connect 0.0 ms, local port 0), 400.0 ms sent"
                 && (slowestRecs [mkAt 0 50000]).isEmpty
                 && !containsSubstr (latencyJudge "svc" { recs := [mkAt 0 50000], windows := [] }).2.1 "slowest")]
+  -- where a slow request's wait went: lookup, connect, reply (a log line of an older writer still parses)
+  let split := parseLoadLine "2 7 k v STORED 100 2100100 10.96.1.2 50 2050050 2 2049000 41234"
+  r := r ++ [("latency: a record carries the lookup time, the connect time and the local port; one without them parses with zeros",
+              (split.map fun x => (x.rd, x.cd, x.lport, x.m1 - x.m0)) == some (2, 2049000, 41234, 2050000)
+                && (parseLoadLine "2 7 k v STORED 100 200 10.96.1.2 50 150").map (fun x => (x.rd, x.cd, x.lport)) == some (0, 0, 0)
+                && (parseLoadLine "2 7 k v STORED 100 200 10.96.1.2 50 150 1 2").isNone
+                && containsSubstr (latencyJudge "svc" { recs := split.toList, windows := [] }).2.1 "(resolve 0.0 ms, connect 2049.0 ms, local port 41234)")]
   r := r ++ [("latency: the increment is signed (operation minus control) and shares are per mille",
               signedMs 5000 2500 == "+2.5 ms" && signedMs 1000 1500 == "-0.5 ms"
                 && over100PerMille (loadStats lres) == 666)]

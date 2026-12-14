@@ -2365,6 +2365,10 @@ reroute:
 			stats_object->master_wait_end(true);
 		}
 		op->set_in_write_section(true);
+		// the deciding node: a client's write (direct, or proxied by a replica of
+		// this cluster) is held to the accepted maximum here; a request marked by
+		// another cluster is a replicated change and is not
+		op->set_decides_write(!op->is_proxy_request() || local_proxy_request);
 		return proxy_request_continue;
 	}
 

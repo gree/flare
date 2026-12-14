@@ -293,6 +293,32 @@ void storage_tester::append_keep_flag() {
 	cut_assert_equal_int(2, version); // Version has been incremented
 }
 
+// The deciding node holds a stored value to storage::entry::max_client_data_size
+// (behavior_cap_value). Nothing is stored for a refused write: a set of one
+// byte over the cap is refused, and an append/prepend whose MERGED value would
+// pass the cap is refused with the old value unchanged. (The values that pass
+// the cap exactly are stored by the RocksDB test; the legacy backends are not
+// asked to hold 256 MiB here.)
+void storage_tester::value_cap_refusals() {
+	const uint64_t cap = storage::entry::max_client_data_size;
+	cut_assert_equal_int(storage::result_stored, this->set("small", "abc", 3, storage::behavior_cap_value));
+	{
+		std::string over(cap + 1, 'o');
+		cut_assert_equal_int(storage::result_too_large, this->set("over", over, 0, storage::behavior_cap_value));
+		std::string none;
+		cut_assert_equal_int(storage::result_not_found, this->get("over", none));
+	}
+	// merged = 3 + (cap - 2) = cap + 1
+	std::string delta(cap - 2, 'd');
+	cut_assert_equal_int(storage::result_too_large, this->set("small", delta, 0, storage::behavior_cap_value | storage::behavior_append));
+	cut_assert_equal_int(storage::result_too_large, this->set("small", delta, 0, storage::behavior_cap_value | storage::behavior_prepend));
+	std::string value;
+	int flag = 0;
+	cut_assert_equal_int(storage::result_none, this->get("small", value, &flag));
+	cut_assert_equal_string("abc", value.c_str());
+	cut_assert_equal_int(3, flag);
+}
+
 void storage_tester::prepend_keep_flag() {
 	// Set value "prepend" "value" 5
 	std::string key = "prepend";

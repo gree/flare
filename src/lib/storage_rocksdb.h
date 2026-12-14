@@ -84,6 +84,17 @@ public:
 	static const int ERR_LSN_INVALID      = -2;
 	static const int ERR_LSN_AHEAD        = -3;  // slave's LSN > master's latest
 	static const int ERR_MASTER_ID_MISMATCH = -4;
+	static const int ERR_BATCH_TOO_LARGE  = -5;  // get_updates_since: a batch is over the hard ceiling
+
+	// What one get_updates_since call held in memory (a counter of bytes, not
+	// RSS): kept_bytes is the WriteBatch bytes in `updates` at the end,
+	// peak_held_bytes the most held at once, which is kept plus the one batch
+	// the iterator had in hand when it decided to stop or to keep it.
+	struct wal_read_stats {
+		uint64_t kept_bytes;
+		uint64_t peak_held_bytes;
+		wal_read_stats(): kept_bytes(0), peak_held_bytes(0) {}
+	};
 
 	// Reserved metadata keys (hidden from get/set/remove/iter/truncate).
 	// Defined in the .cc so they link once across TUs.
@@ -1156,12 +1167,20 @@ public:
 	// seq_number; re-sending it could spend a whole bounded slice). A batch
 	// is left out only when ALL of it is at or before applied_through; a
 	// batch the reader holds part of is sent whole. max_bytes is checked
-	// BEFORE each batch is read, so it is not a hard limit on one batch: a
-	// new batch larger than max_bytes is still sent, whole, and ends the
-	// slice (test_follow_slice_applied_through_boundaries).
+	// BEFORE each batch is kept: a batch that would carry the slice past
+	// max_bytes is left for the next slice, except that an empty slice takes
+	// its first batch whole whatever its size (a batch is never split). A
+	// slice is therefore at most max(max_bytes, its first batch)
+	// (test_follow_slice_applied_through_boundaries).
 	int get_updates_since(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
 		uint64_t max_batches = 0, uint64_t max_bytes = 0, bool* more = NULL,
-		uint64_t applied_through = 0);
+		uint64_t applied_through = 0, uint64_t max_batch_bytes = 0, wal_read_stats* stats = NULL);
+	// A batch is taken from the iterator by move: nothing is copied into
+	// `updates`, so the reader holds the slice plus the ONE batch the iterator
+	// materialises (peak = max(max_bytes, first batch) + one batch, never more).
+	// max_batch_bytes (0 = none) is a hard ceiling checked on the iterator's
+	// batch before it is moved or kept: a larger one returns ERR_BATCH_TOO_LARGE
+	// with `updates` cleared.
 	// ---- COMMON APPLY RULE (design §3.3, §3.4, §3.5, §3.8) ----------------
 	// Forwarded delivery of ONE change. Takes the apply lock in SHARED mode
 	// plus this key's slot lock: forwarded changes stay concurrent with one

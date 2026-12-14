@@ -180,6 +180,9 @@ protected:
 	// Parse parameters
 	virtual int _parse_text_server_parameters();
 	int _parse_binary_server_parameters();
+	// a binary request whose body is not to be read (it is refused and the
+	// connection is closed instead): see op_set
+	virtual bool _refuse_binary_body(const binary_request_header& header);
 	virtual int _parse_binary_request(const binary_request_header&, const char* body);
 
 	// Run op core

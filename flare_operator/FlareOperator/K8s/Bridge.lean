@@ -447,15 +447,16 @@ def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Exce
     -- names sourced from untrusted TCP `node add` input, so it must never be
     -- interpolated into a `sh -c` string. We render the ConfigMap manifest with
     -- `kubectl create` (argv-direct: nodeMapData is a single argv element, not
-    -- shell-parsed) and pipe the YAML to `kubectl apply -f -` over stdin.
-    match ← kubectl ["create", "configmap", cmName, "-n", ns,
-                     s!"--from-literal=nodeMap={nodeMapData}",
-                     "-o", "yaml", "--dry-run=client"] with
-    | .error e => return .error s!"configmap render failed: {e}"
-    | .ok manifest =>
-      match ← kubectlApplyManifest manifest with
-      | .error e => return .error s!"configmap apply failed: {e}"
-      | .ok _ => return .ok ()
+    -- shell-parsed). The manifest is rendered here as JSON (the object
+    -- `kubectl create configmap --from-literal` renders, without the process
+    -- that spent a round trip of the master-absent window) and applied.
+    let manifest := (Lean.Json.mkObj [
+      ("apiVersion", "v1"), ("kind", "ConfigMap"),
+      ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
+      ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str nodeMapData)])]).compress
+    match ← kubectlApplyManifest manifest with
+    | .error e => return .error s!"configmap apply failed: {e}"
+    | .ok _ => return .ok ()
 
 -- ===========================================================================
 -- Cluster Replication Bridge Functions

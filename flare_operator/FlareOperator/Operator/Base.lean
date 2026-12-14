@@ -524,6 +524,9 @@ inductive WinCommitReq where
   | precompute (proven : Option (String × String)) (cur ucs : FlareClusterState)
   /-- commit V2 (the state it makes) when the precomputation of that successor still holds -/
   | fast (ucs : FlareClusterState)
+  /-- the same for the ordinary sequence (no node-side seal): the successor is
+      read once more and must read the same binding and allow the promotion -/
+  | fastReread (ucs : FlareClusterState)
   /-- forget the precomputation of the partition (rolled back, abandoned) and
       the pending history intents of `successor` (persisted by the process that
       opened the window, which may be another one) -/
@@ -539,6 +542,12 @@ structure WindowPrecommit where
   digest : String
   ids : List String
   expectedVersion : Nat
+  /-- what the decision's fresh read of the successor saw (its binding and the
+      observation its commit decision was made on), kept only for a PROVEN
+      handover: the ordinary sequence (no seal on the node) re-reads the
+      successor once in the window and takes the precomputed decision only if
+      it still reads the same binding and the same commit decision holds -/
+  recheck : Option (PromotionEvidence.Binding × PromotionEvidence.Observed) := none
 
 initialize windowPrecommitRef : IO.Ref (List WindowPrecommit) ← IO.mkRef []
 

@@ -2966,6 +2966,11 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     IO.eprintln s!"[flare-operator] LEASE FENCE ({why}): the lease was not confirmed (another holder, or the renew failed or answered late — see the LEASE CHECK line); v{v} held for retry"
     hold
   else
+  -- a handover's send takes a pod list younger than a second: it is read
+  -- beside the persisted write (a read, nothing in it depends on the write),
+  -- not after it, and the broadcast finds it standing
+  let listTask ← if recentPods && !(persistedCovers (← persistedVersionRef.get) v)
+    then some <$> IO.asTask (prio := .dedicated) (listFlaredPodsRecent crName ns) else pure none
   let persisted ← if persistedCovers (← persistedVersionRef.get) v then pure true
     else match ← updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st) with
       | .ok () =>
@@ -2974,6 +2979,8 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
       | .error e =>
         IO.eprintln s!"[flare-operator] PERSIST FENCE ({why}): could not persist v{v} ({e}); held for retry"
         pure false
+  if let some t := listTask then
+    let _ ← IO.wait t
   let tPubPersist ← IO.monoMsNow
   if !persisted then hold
   else
@@ -3153,7 +3160,7 @@ private def windowDropPrecommit (ns : String) (partition : Nat) (successor : Str
     the decision does not stand (it is dropped, with its intents): the caller
     runs the ordinary gates. -/
 private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareClusterState)
-    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) : IO Bool := do
+    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) (recheck : Bool := false) : IO Bool := do
   let cur ← stateRef.get
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
@@ -3164,6 +3171,14 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
   let some pc := (← windowPrecommitRef.get).find? (·.successor == k)
     | do
       IO.eprintln s!"[flare-operator] WINDOW: no decision was made before the window for {k} (none recorded in this process: a re-handover after a takeover, or dropped); the ordinary gates run"
+      -- the ordinary sequence: a decision made by a process that has since
+      -- restarted left its intent pending in the record, and the ordinary
+      -- gates' own intent would be refused beside it
+      if recheck then
+        match ← historyStoreRef.get, (ucs.lookupNode k).map (·.partition) with
+        | some st, some p =>
+          if p ≥ 0 then dropWindowIntents ns (AuthoritativeHistory.windowIntentIds st p.toNat k)
+        | _, _ => pure ()
       return false
   windowPrecommitRef.modify (·.filter (·.successor != k))
   let store ← historyStoreRef.get
@@ -3175,6 +3190,40 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
     IO.eprintln s!"[flare-operator] WINDOW p{pc.partition}: the gates decided before the window do not stand (map unchanged={same}, intents {pc.ids} pending={pending}, digest at decision {pc.digest.length} chars vs now {(gateDigest cur ucs).length}); the ordinary gates run"
     dropWindowIntents ns pc.ids
     return false
+  -- the ordinary sequence has no node-side seal: the successor is read once
+  -- here (one fresh read, not the gates' whole chain) and the decision stands
+  -- only for the same pod, process and copy under the same commit decision,
+  -- at the version it was decided for
+  if recheck then
+    let ok : Bool × String ← match pc.recheck with
+      | none => pure (false, "the decision kept no reading of the successor")
+      | some (b0, obsN) =>
+        if pc.expectedVersion != ucs.nodeMapVersion + 1 then
+          pure (false, (HandoverWindow.legacyDecisionStands pc.expectedVersion ucs.nodeMapVersion true true).getD "")
+        else do
+          -- the pod's UID and its stats are read side by side: the binding is
+          -- compared whole (UID, boot, copy) with the one decided on, so a pod
+          -- or process replaced between the two reads differs in one of them
+          let uidTask ← IO.asTask (prio := .dedicated) (kubectl ["get", "pod", extractPodName k, "-n", ns,
+            "--ignore-not-found=true", "-o", "jsonpath={.metadata.uid}"])
+          let reply ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
+            | .ok o => pure (some o)
+            | .error _ => pure none
+          let uid := match uidTask.get with
+            | .ok (.ok u) => if u.trim.isEmpty then none else some u.trim
+            | _ => none
+          let fresh : Option (String × String) := match uid, reply with
+            | some u, some r => some (u, r)
+            | _, _ => none
+          let b := PromotionEvidence.bindingOf (fresh.map (·.1)) (fresh.map (·.2))
+          match HandoverWindow.legacyDecisionStands pc.expectedVersion ucs.nodeMapVersion (b == b0)
+              (PromotionEvidence.commitDecision (fresh.map (·.2)) obsN true) with
+          | none => pure (true, "")
+          | some why => pure (false, why)
+    if !ok.1 then
+      IO.eprintln s!"[flare-operator] HANDOVER p{pc.partition}: the gates decided before V1 do not stand: {ok.2}; the ordinary gates run"
+      dropWindowIntents ns pc.ids
+      return false
   let pendingIds := (store.map fun st => st.intents.map (·.id)).getD []
   let st0 := FlareClusterState.rebuildPartitionMap ucs
   let gated := { st0 with transitions := AuthoritativeHistory.keepTransitions (cur.transitions ++ pc.ids) pendingIds }
@@ -3449,6 +3498,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
       (match cur.lookupNode k with | none => true | some n => n.role == FlareRole.Proxy) membersH
       (((gated.state.lookupNode k).map (·.partition)).getD (-1))
   let mut transitionIds : List String := []
+  let mut recheckInfo : Option (PromotionEvidence.Binding × PromotionEvidence.Observed) := none
   if !existingH.isEmpty then
     match store with
     | none =>
@@ -3532,6 +3582,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             return
           match seenK with
           | .modern b _ true _ _ _ =>
+            if proven then recheckInfo := some (PromotionEvidence.bindingOf (fresh.map (·.1)) (fresh.map (·.2)), obsNow)
             let iid := s!"t{gated.state.nodeMapVersion}-p{p}-{(← IO.monoNanosNow) % 1000000}"
             let it : AuthoritativeHistory.Intent := { id := iid, partition := p.toNat, kind := "promotion", target := k, binding := b, fromGen := rec.gen, fromHist := rec.hist, expectedVersion := gated.state.nodeMapVersion }
             -- A3b: the pending intent of a successor the handover fenced out
@@ -3583,7 +3634,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
       if part >= 0 then
         windowPrecommitRef.modify fun l => l.filter (·.successor != k) ++
           [{ successor := k, partition := part.toNat, digest := gateDigest cur gated.state, ids := transitionIds,
-             expectedVersion := gated.state.nodeMapVersion }]
+             expectedVersion := gated.state.nodeMapVersion, recheck := recheckInfo }]
         IO.eprintln s!"[flare-operator] WINDOW p{part}: the promotion gates of {k} are decided before the window (intents {transitionIds}, expected v{gated.state.nodeMapVersion})"
     | _ => pure ()
     return
@@ -4188,6 +4239,8 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         pure (ok && (← windowPrecommitRef.get).any fun pc => succ? == some pc.successor)
       | .fast ucs => do
         windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns
+      | .fastReread ucs => do
+        windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns (recheck := true)
       | .drop p succ => do windowDropPrecommit ns p succ; pure true)
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"

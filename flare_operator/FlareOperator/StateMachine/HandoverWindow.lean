@@ -174,4 +174,16 @@ def requiredConfirmed (required : Option (List String)) (confirmedKeys : List St
     measured maximum plus margin when the kind runs are in. -/
 def windowBoundMs : Nat := 2000
 
+/-- THE ORDINARY SEQUENCE's promotion decision made before V1 stands in the
+    window only when V2 takes the version it was decided for (`expected` =
+    live + 2 at the decision, V2 commits on `base` = the live version then, +1),
+    the successor reads the same pod, process and copy, and that reading still
+    allows the commit decision. `none` = it stands; `some why` = it does not and
+    the full gates run. -/
+def legacyDecisionStands (expected base : Nat) (sameBinding allowed : Bool) : Option String :=
+  if expected != base + 1 then some s!"the map version moved (decided for v{expected}, V2 would be v{base + 1})"
+  else if !sameBinding then some "the successor's pod, process or copy changed since the decision"
+  else if !allowed then some "the successor's reading no longer allows the promotion"
+  else none
+
 end FlareOperator.HandoverWindow

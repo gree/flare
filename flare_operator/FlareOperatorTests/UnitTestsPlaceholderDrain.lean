@@ -133,6 +133,15 @@ private def isUnknown : PromotionEvidence.Class → Bool | .unknown _ => true | 
       Handover.drainHeldKeys { entries := [exhausted] } {} == []
         && Handover.drainHeldKeys { entries := [{ exhausted with attempt := 1, noRollback := false, vBack := some 9 }] } {} == [mk]
         && !Handover.retryable {} exhausted),
+    ("S9 (E2E 49266930311): an aborted attempt with V1 sent and no V1' (the terminating old master: the re-handover is due next pass) with attempts left HOLDS the placeholder out of the drain, attempts 1 and 2 as much as the entry in progress; at the third (used up), or once the rollback is given up (noRollback), it does not",
+      let ab := { exhausted with noRollback := false, attempt := 1 }
+      Handover.drainHeldKeys { entries := [ab] } {} == [mk]
+        && Handover.drainHeldKeys { entries := [{ ab with attempt := 2 }] } {} == [mk]
+        && Handover.drainHeldKeys { entries := [{ ab with attempt := 3 }] } {} == []
+        && Handover.drainHeldKeys { entries := [{ ab with noRollback := true }] } {} == []
+        && !Handover.retryable {} ab
+        && K8sReconciler.detectDrainingNodesPure placeholderMap
+            ([mk].filter (!(Handover.drainHeldKeys { entries := [ab] } {}).contains ·)) == []),
     ("S9: a terminating Master/Down placeholder is a drain key (it was skipped as a Down node: the partition stayed master-less for the pod's whole grace period)",
       K8sReconciler.detectDrainingNodesPure placeholderMap [mk] == [mk]),
     ("S9: only a TERMINATING placeholder: a placeholder whose pod is not terminating (a planned handover's, held by its ledger) or gone is not drained; neither is any other Down node (a Proxy/Down corpse, a Slave/Down) nor a Proxy",

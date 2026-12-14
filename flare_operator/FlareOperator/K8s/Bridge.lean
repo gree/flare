@@ -26,6 +26,8 @@ import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.StateMachine.ServingGate
 import FlareOperator.StateMachine.HandoverWindow
 import FlareOperator.Server.TcpClient
+import FlareOperator.Operator.LeaseKeeper
+import FlareOperator.Operator.Sigterm
 
 namespace FlareOperator.K8s.Bridge
 
@@ -1548,6 +1550,9 @@ def renewLease (leaseName ns identity : String) : IO (Except String Unit) := do
     while the named file exists, the renew is sent after the number of ms it
     holds (an API answering late). -/
 def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := do
+  -- a clean SIGTERM was seen: this leader no longer starts a gated action
+  -- (LeaseKeeper.mayAct); it releases its lease at the next boundary
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
   match ← getLease leaseName ns with
   | .error e => return .error e
   | .ok lease =>
@@ -1584,6 +1589,9 @@ def rememberLease (identity : String) (l : LeaseInfo) : IO Unit :=
     while the lease-renew delay seam is active (that seam tests the fence
     itself). -/
 def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
+  -- the remembered reading must not outlive the SIGTERM: the lease may be
+  -- released (and taken) while it still "has time left"
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return none
   if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
     if ← System.FilePath.pathExists f then return none
   match ← leaseConfirmedRef.get with
@@ -1600,6 +1608,31 @@ def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
 def leaseFenceNow (leaseName ns identity : String) : IO (Except String Bool) := do
   if (← leaseStandingNow identity).isSome then return .ok true
   holdLeaseNow leaseName ns identity
+
+/-- Give the lease up on a clean SIGTERM (standard release-on-cancel): clear
+    the holder and date the renewal in the past so a standby takes it at
+    once. Tests the resourceVersion of a reading taken just before AND the
+    holder, so it cannot clear a lease a standby already took; leaseTransitions
+    is untouched. Retried on a conflict with a concurrent renewal (the keeper);
+    after the attempts the lease simply expires (`false`). Call only from the
+    thread that has stopped acting (LeaseKeeper, "Clean shutdown"). -/
+def releaseLease (leaseName ns identity : String) (attempts : Nat := 3) : IO Bool := do
+  for i in [0:attempts] do
+    match ← getLease leaseName ns with
+    | .error e => IO.eprintln s!"[flare-operator] lease release: read failed ({e}) (attempt {i + 1}/{attempts})"
+    | .ok l =>
+      if !LeaseKeeper.mayRelease identity l.holderIdentity then
+        IO.eprintln s!"[flare-operator] lease release: the holder is '{l.holderIdentity}', not this pod; nothing to release"
+        return false
+      try
+        let past ← IO.Process.output { cmd := "date", args := #["-u", "-d", "-1 hour", "+%Y-%m-%dT%H:%M:%S.000000Z"] }
+        let patch := LeaseKeeper.releasePatch identity l.resourceVersion past.stdout.trim
+        match ← kubectl ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch] with
+        | .ok _ => return true
+        | .error e => IO.eprintln s!"[flare-operator] lease release: patch failed ({e}) (attempt {i + 1}/{attempts})"
+      catch e =>
+        IO.eprintln s!"[flare-operator] lease release: error ({e}) (attempt {i + 1}/{attempts})"
+  return false
 
 /-- Acquire an expired lease using JSON Patch with test-and-set.
 

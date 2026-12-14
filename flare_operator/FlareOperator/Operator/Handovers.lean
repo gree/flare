@@ -1751,6 +1751,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                         nodeMapVersion := live.nodeMapVersion + 2 }
           handoverCommitBindingRef.set [(ew.successor, ew.successorBinding)]
           handoverContinuedHistoryRef.set []
+          handoverFencedOutRef.set []
           let okP ← stepTimed s!"HANDOVER p{e.partition}" "window pre-steps: promotion gates (before the window)" <|
             winCommit (.precompute (some (ew.successor, (succPod.map (·.uid)).getD "")) v1State ucsP)
           if !okP then
@@ -2077,6 +2078,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         let before ← stateRef.get
         -- the lossless exception only after a drain proven clean
         handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
+        handoverFencedOutRef.set (if e1.fencedOut.isEmpty then [] else [e1.fencedOut])
         handoverContinuedHistoryRef.set (if !e1.fencedOut.isEmpty && !e1.contMasterId.isEmpty && !e1.toEpoch.isEmpty
           then [(e1.successor, e1.contMasterId, e1.toEpoch)] else [])
         -- a window entry: the gates were decided before the window; only the

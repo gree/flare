@@ -7,6 +7,20 @@ package flare_operator where
     ⟨`autoImplicit, false⟩
   ]
 
+/-- The SIGTERM flag of the leader (c/sigterm.c, Operator/Sigterm.lean): the
+    handler only sets a flag, the leader loop releases its lease at a safe
+    boundary. Linked into every executable of the package. -/
+target sigterm.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "sigterm.o"
+  let srcJob ← inputTextFile <| pkg.dir / "c" / "sigterm.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  buildO oFile srcJob weakArgs #["-fPIC"] "cc" getLeanTrace
+
+extern_lib libflaresigterm pkg := do
+  let ffiO ← sigterm.o.fetch
+  let name := nameToStaticLib "flaresigterm"
+  buildStaticLib (pkg.nativeLibDir / name) #[ffiO]
+
 /-- The operator: every module but the E2E harness (FlareOperator.E2E is
     its own library below) and FlareOperator.Main, the root of the executable
     flare_operator. Main is not in this library: as a library module and as an

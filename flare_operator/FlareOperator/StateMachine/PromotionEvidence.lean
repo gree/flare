@@ -622,6 +622,25 @@ def handoverCommitAllows : Class → Bool
   | .continued => true
   | c => commitTimeAllows c
 
+/-- The "present master" of a partition at the promotion commit, as R3's
+    `needs_rebuild` / `revalidating` markers read it (`Observed.partitionHasMaster`).
+    `masters` = the partition's masters in the live map as (key, Active?).
+    * not proven: every master in the map counts;
+    * a proven ordered handover: the old master's Master/Down placeholder is no
+      present master (only an Active one counts);
+    * a proven handover that REPLACES a stopped successor (`fencedOut`: the
+      successor whose stop its kubelet confirmed, or whose stop a person
+      declared by a break-glass value checked against the handover): that
+      successor is the master being replaced, not a present master with a
+      history to be confirmed against. It is Master/Active in the live map
+      (V2 committed it) and, force-deleted and recreated, comes back empty: the
+      committed replica then declares `needs_rebuild` (master_id_mismatch)
+      against it and every candidate read "R3: confirmed different history
+      against the present master" (E2E 151476192414, A3c). Any OTHER Active
+      master still counts. -/
+def presentMasterAtCommit (masters : List (String × Bool)) (proven : Bool) (fencedOut : List String) : Bool :=
+  masters.any fun (k, active) => (!proven || active) && !(proven && fencedOut.contains k)
+
 /-- The continued history the proven handover recorded for `k`. -/
 def continuedFor (k : String) (contHist : List (String × String × String)) : Option (String × String) :=
   (contHist.find? (·.1 == k)).map fun (_, m, e) => (m, e)

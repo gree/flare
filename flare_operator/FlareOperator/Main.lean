@@ -3293,16 +3293,21 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         let n? := cur.lookupNode k
         let hist ← recordedHistory part
         let nPartsB ← desiredPartitionsRef.get
-        let proven := (← handoverProvenRef.get).contains k
-          && (← handoverBindingHolds k (PromotionEvidence.bindingOf (podNow.map (·.1)) replyNow))
+        let drainProven := (← handoverProvenRef.get).contains k
+        let bindingHolds ← handoverBindingHolds k (PromotionEvidence.bindingOf (podNow.map (·.1)) replyNow)
+        let proven := drainProven && bindingHolds
         let contHistC ← handoverContinuedHistoryRef.get
+        let fencedOutC ← handoverFencedOutRef.get
+        let partMasters := cur.nodeMap.filterMap fun kv =>
+          if kv.2.role == FlareRole.Master && kv.2.partition == part then some (kv.1, kv.2.state == FlareState.Active) else none
+        let presentMaster := PromotionEvidence.presentMasterAtCommit partMasters proven fencedOutC
+        IO.eprintln s!"[flare-operator] PROMOTION COMMIT INPUTS {k}: drain proven for it={drainProven}, binding holds={bindingHolds} (proven={proven}), continued history={(PromotionEvidence.continuedFor k contHistC).isSome}, masters of partition {part} in the live map (key, Active)={partMasters}, replaced successor={fencedOutC}, present master={presentMaster}"
         let obs : PromotionEvidence.Observed := {
           mapPrepare := (n?.map (·.state)) == some FlareState.Prepare
           mapActive := (n?.map (·.state)) == some FlareState.Active
           podReady := ready
           -- a handover's Master/Down placeholder is not a present master
-          partitionHasMaster := cur.nodeMap.any fun kv => kv.2.role == FlareRole.Master && kv.2.partition == part
-            && (!proven || kv.2.state == FlareState.Active)
+          partitionHasMaster := presentMaster
           lastMasterHistory := hist
           -- A3b: only a proven handover's commit may name a continued history
           continuedHistory := if proven then PromotionEvidence.continuedFor k contHistC else none
@@ -5283,6 +5288,43 @@ private def setRoleLabel (identity ns role : String) : IO Bool := do
     IO.eprintln s!"[flare-operator] WARNING: failed to label pod {identity} role={role}: {e}"
     return false
 
+/-- Clean SIGTERM (LeaseKeeper, "Clean shutdown"): install the flag handler and
+    start the watcher; returns `releaseAndExit`, which the leader loop calls
+    BETWEEN passes once the flag is set. From the signal on the lease fences
+    refuse every gated action (Bridge.holdLeaseNow / leaseStandingNow); the
+    release stands the pod label down, gives the lease up and exits. A pass that
+    does not end within `termBoundMs` is abandoned by the watcher: exit without
+    a release (the lease expires, as after a crash). A crash or SIGKILL runs no
+    handler. -/
+private def startCleanShutdown (healthStatus : HealthStatus) (releasingRef : IO.Ref Bool) (leaseName ns identity : String) : IO (IO Unit) := do
+  let releaseAndExit : IO Unit := do
+    releasingRef.set true
+    IO.eprintln s!"[flare-operator] SIGTERM: acting stopped at a pass boundary; releasing the lease {leaseName}"
+    healthStatus.setLeader false
+    let _ ← setRoleLabel identity ns "standby"
+    let released ← releaseLease leaseName ns identity
+    if released then
+      IO.eprintln s!"[flare-operator] SIGTERM: lease {leaseName} released; exiting"
+    else
+      IO.eprintln s!"[flare-operator] SIGTERM: lease {leaseName} NOT released (it expires on its own); exiting"
+    (← IO.getStderr).flush
+    IO.Process.exit 0
+  Sigterm.install
+  let _ ← IO.asTask (prio := .dedicated) do
+    let mut seenAt : Option Nat := none
+    while true do
+      IO.sleep 100
+      if ← Sigterm.requested then
+        let t ← IO.monoMsNow
+        let t0 := seenAt.getD t
+        seenAt := some t0
+        if LeaseKeeper.termWatch (t - t0) LeaseKeeper.termBoundMs false == .giveUp then
+          IO.eprintln s!"[flare-operator] SIGTERM: the running pass did not end within {LeaseKeeper.termBoundMs}ms; exiting without releasing the lease (it expires on its own)"
+          (← IO.getStderr).flush
+          IO.Process.exit 0
+  return releaseAndExit
+
+set_option maxRecDepth 2048 in
 /-- Main entry point. Two-phase leader election:
     Phase 1 (follower): Try to acquire the lease, completely passive.
     Phase 2 (leader): Run TCP server + reconcile loop, renew lease each iteration. -/
@@ -5896,16 +5938,25 @@ def main (args : List String) : IO Unit := do
     | some dir => (System.FilePath.mk dir / "keeper-hold").pathExists
   let keeperTickRenew : IO LeaseKeeper.Renewal := do
     if ← keeperHeld then pure .renewed else keeperRenew
+  -- Clean SIGTERM (LeaseKeeper, "Clean shutdown"): see startCleanShutdown
+  let releasingRef ← IO.mkRef false
+  let releaseAndExit ← startCleanShutdown healthStatus releasingRef leaseName ns identity
+  let keeperLost : String → IO Unit := fun why => do
+    -- the release (which clears the holder) is the loop's own doing
+    if ← releasingRef.get then pure () else stepDownAndExit why
   let _ ← IO.asTask (prio := .dedicated) do
     try
       LeaseKeeper.run keeperTickRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
-        (pure false) stepDownAndExit leaseMs (leaseMs / 3) passDeadlineMs (← lastRenewOkRef.get)
+        releasingRef.get keeperLost leaseMs (leaseMs / 3) passDeadlineMs (← lastRenewOkRef.get)
     catch e =>
       IO.eprintln s!"[flare-operator] lease keeper error: {e}"
       stepDownAndExit "the lease keeper stopped"
 
   -- Reconcile loop
   while true do
+    -- a pass boundary: a clean SIGTERM was seen (no pass is running here)
+    if LeaseKeeper.termWatch 0 LeaseKeeper.termBoundMs (← Sigterm.requested) == .release then
+      releaseAndExit
     -- Renew lease each iteration; a failed renew is not a loss while the last
     -- accepted one is younger than the lease (the keeper renews between)
     let r ← keeperRenew
@@ -5961,6 +6012,7 @@ def main (args : List String) : IO Unit := do
     -- handover (handoverWakeRef)
     for _ in [0:sleepMs / 100] do
       if (← handoverWakeRef.modifyGet fun w => (w, false)) then break
+      if ← Sigterm.requested then break
       IO.sleep 100
       if !(← leftActiveRef.get).isEmpty then break
 

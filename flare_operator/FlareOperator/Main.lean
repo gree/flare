@@ -3198,8 +3198,8 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
     let ok : Bool × String ← match pc.recheck with
       | none => pure (false, "the decision kept no reading of the successor")
       | some (b0, obsN) =>
-        if pc.expectedVersion != ucs.nodeMapVersion + 1 then
-          pure (false, (HandoverWindow.legacyDecisionStands pc.expectedVersion ucs.nodeMapVersion true true).getD "")
+        if pc.expectedVersion != Handover.commitBaseVersion cur + 1 then
+          pure (false, (HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) true true).getD "")
         else do
           -- the pod's UID and its stats are read side by side: the binding is
           -- compared whole (UID, boot, copy) with the one decided on, so a pod
@@ -3216,7 +3216,7 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
             | some u, some r => some (u, r)
             | _, _ => none
           let b := PromotionEvidence.bindingOf (fresh.map (·.1)) (fresh.map (·.2))
-          match HandoverWindow.legacyDecisionStands pc.expectedVersion ucs.nodeMapVersion (b == b0)
+          match HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) (b == b0)
               (PromotionEvidence.commitDecision (fresh.map (·.2)) obsN true) with
           | none => pure (true, "")
           | some why => pure (false, why)

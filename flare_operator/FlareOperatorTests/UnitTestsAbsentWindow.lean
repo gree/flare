@@ -193,6 +193,17 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("latency: the exactly 2 s request passes, 2 s + 1 µs fails",
               (latencyJudge "svc" { recs := [mkLat "STORED" 2000000], windows := [] }).2.2.isNone
                 && (latencyJudge "svc" { recs := [mkLat "STORED" 2000001], windows := [] }).2.2.isSome)]
+  -- the slowest requests are placed on the timeline
+  let mkAt := fun (t0 dur : Nat) =>
+    ({ w := 1, n := 0, key := "k", value := "v", reply := "STORED", t0, t1 := t0 + dur, peer := "svc", m0 := t0, m1 := t0 + dur } : LoadRec)
+  let slowRes : LoadResult := { recs := [mkAt 0 50000, mkAt 28737000123 10175000, mkAt 28740000000 400000, mkAt 28741000000 300000, mkAt 28742000000 200000], windows := [] }
+  let (_, slowLine, _) := latencyJudge "svc" slowRes
+  r := r ++ [("latency: the line names the three slowest requests (duration, UTC send time, writer, peer) when any waited over 100 ms",
+              wallClockUtc 28737000123 == "07:58:57.000"
+                && (slowestRecs slowRes.recs).map (fun x => x.m1 - x.m0) == [10175000, 400000, 300000]
+                && containsSubstr slowLine "slowest [10175.0 ms sent 07:58:57.000 UTC w1 -> svc STORED, 400.0 ms sent"
+                && (slowestRecs [mkAt 0 50000]).isEmpty
+                && !containsSubstr (latencyJudge "svc" { recs := [mkAt 0 50000], windows := [] }).2.1 "slowest")]
   r := r ++ [("latency: the increment is signed (operation minus control) and shares are per mille",
               signedMs 5000 2500 == "+2.5 ms" && signedMs 1000 1500 == "-0.5 ms"
                 && over100PerMille (loadStats lres) == 666)]

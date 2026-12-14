@@ -693,6 +693,16 @@ def apply (s : FlareClusterState) (e : Entry) : FlareClusterState :=
     | .requested => s
   | _, _ => s
 
+/-- The version a V2 commit takes its +1 from, for the check of a decision made
+    before V1: the LIVE map's own version. Never `(apply live e).nodeMapVersion`:
+    `apply` sets nodes with `addNode`, which bumps the version once per node, so
+    the applied state of a promotion is two ahead of the live map and the check
+    read "the map version moved" in a window where nothing had moved (E2E
+    49236305457: decided for v…306, "V2 would be v…308", the 1.8 s of ordinary
+    gates ran inside the window). The commit itself merges onto the live map and
+    advances it by one. -/
+def commitBaseVersion (live : FlareClusterState) : Nat := live.nodeMapVersion
+
 /-- A handover still `requested` (no map sent) whose old master's pod is gone
     or replaced: nothing is left to hand over and nothing to undo, so the
     entry is dropped before this pass's failover. Kept, it held its successor

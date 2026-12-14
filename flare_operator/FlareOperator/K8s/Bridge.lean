@@ -1109,10 +1109,18 @@ def readPodsOnNodes (cache : IO.Ref (List (String × List NodeMove.PodFact))) (n
         out := out ++ ps
   return .ok out
 
+/-- The request path of this cluster's own pods: read through the API (`--raw`),
+    so the answer is a `PodList` like every other page (`kubectl get -o json`
+    wraps a listing in a client-side `List`, which `pageOfJson` refuses).
+    No `limit`: bounded by the cluster's own size. -/
+def flaredPodsPath (crName ns : String) : String :=
+  s!"/api/v1/namespaces/{urlEncode ns}/pods?labelSelector=" ++ urlEncode s!"app=flare,cluster={crName}"
+
 /-- The full facts (constraints included) of this cluster's own pods,
-    finished ones too. Bounded by the cluster's own size. -/
+    finished ones too. Bounded by the cluster's own size. A malformed answer,
+    or one that says more pages follow (none were asked for), is an error. -/
 def readFlaredPodFacts (crName ns : String) : IO (Except String (List NodeMove.PodFact)) := do
-  match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app=flare,cluster={crName}", "-o", "json"] with
+  match ← kubectl ["get", "--raw", flaredPodsPath crName ns] with
   | .error e => return .error s!"flared pods unreadable: {e}"
   | .ok out =>
     match Lean.Json.parse out with
@@ -1120,7 +1128,9 @@ def readFlaredPodFacts (crName ns : String) : IO (Except String (List NodeMove.P
     | .ok j =>
       match NodeMove.PodFact.pageOfJson j with
       | .error e => return .error s!"the flared pod list is malformed: {e}"
-      | .ok (ps, _) => return .ok ps
+      | .ok (ps, next) =>
+        if next.isEmpty then return .ok ps
+        else return .error "the flared pod list says more pages follow, but none were asked for"
 
 /-- One pod with its scheduling constraints. -/
 def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do

@@ -284,6 +284,15 @@ def results : List (String × Bool) := Id.run do
   let p1 := Bridge.placedPodsPath "ab/c+d="
   r := r ++ [("placed pods path: the continue token is percent-encoded",
               mentions p1 "&continue=ab%2Fc%2Bd%3D")]
+  -- the cluster's own pods are read through the API, so the answer is a PodList
+  -- (kubectl get -o json returns a client-side List, which pageOfJson refuses)
+  let fp := Bridge.flaredPodsPath "c1" "ns1"
+  r := r ++ [("flared pods path: namespaced pods endpoint with the cluster's label selector",
+              fp.startsWith "/api/v1/namespaces/ns1/pods?labelSelector=" && mentions fp "app%3Dflare%2Ccluster%3Dc1"
+              && !mentions fp "limit")]
+  let kubectlList := Json.mkObj [("apiVersion", Json.str "v1"), ("kind", Json.str "List"), ("metadata", Json.mkObj []), ("items", Json.arr #[])]
+  r := r ++ [("flared pods: a kubectl client-side List is not a PodList (why the read goes through --raw)",
+              match PodFact.pageOfJson kubectlList with | .error _ => true | .ok _ => false)]
   return r
 
 end FlareOperator.UnitTestsPlacedPods

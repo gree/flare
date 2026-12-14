@@ -3,6 +3,17 @@
 Issue `flare-handover-window-2s`. **Design only: no product code is changed by this document.** The reviewer
 confirms the design before anything is implemented.
 
+**Revision 2** (reviewer conditions of 2026-12-14 on revision 1, base `9618a40c`). What changed, by condition:
+
+| # | condition | where it is answered |
+|---|---|---|
+| 1 | P-A only if the hid is uniquely re-derivable and every abort/rollback after V1 discards it on the successor **and** the replicas; crash/retry E2E; P-B misses the target at 2× | §2.2 "Row 7" (derivation), §2.6 (every path, with code), §4 E2E C1–C6; P-B stated in §2.2, §3 |
+| 2 | `promoting` and tick-end writes after the V2 publish only if the durable V2 (row 13) always precedes them and a restart can only re-send the same V2 | §2.2 "Rows 16 and 18", crash table, §4 E2E M1–M4 |
+| 3 | the 100 ms sleep may go; a pod list ≤ 1 s old is a destination **hint** only | §2.4, §4 unit U6–U7, E2E H1–H2 |
+| 4 | P1: `targetedRetryDue` commits `live + 1` without the gates after `V2 recorded` | §2.7 (fix chosen: recovery re-runs the full gates), crash table, §4 E2E R1–R3 |
+
+Revision 1's estimate table is kept (§3) and updated; every number after §1 is unmeasured.
+
 Base: branch `feat/handover-window-2s` at `3088be68` (the ordinary sequence: gates decided before V1, V1 prewarm,
 shorter V2 publish). Measured run: E2E 49226990006, `node-ops-switch-tmpfs-continuation-delete` (history
 continuation on, `FLARE_OPERATOR_HISTORY_CONTINUATION=on`, the 100 ms window **off**): window 405 → 6812 ms
@@ -24,15 +35,19 @@ existing `FLARE_TEST_*`) are listed where a test needs one.
   done on the nodes is ≈ 120 ms in total. The window is a count of sequential API calls.
 * Proposed: (A) decide the promotion gates before V1 for the continuation too, and re-check exactly the
   prepare-dependent facts in the window; (B) write the `promoting` ledger entry (and the tick-end write) **after**
-  the V2 publish, not before it; (C) take the 100 ms sleep and the pod listing out of the tick between V1 and the
-  prepare; (D) make the V2 ConfigMap persist one `kubectl patch`; (E) **optionally** drop the `preparing` write
-  (reviewer decision, §2.2).
-* Expected window: ≈ 1.1 s with (A)–(E), ≈ 1.3 s with (A)–(D) (`preparing` kept), at the API latencies measured in
-  49226990006; it stays under 2 s while the three remaining sequential API writes cost up to ≈ 2× what was
-  measured. **Not measured; every number after §1 is an estimate.** The floor (three sequential API writes) cannot
-  be lowered without weakening a guarantee (§5).
-* Not under 2 s, by design: a window after an operator crash or a leader change (full gates and a repeated
-  prepare run in it), and any window where the followers' tail or the drain is slow (§5).
+  the V2 publish, not before it — the durable V2 (row 13) precedes both; (C) take the 100 ms sleep out of the
+  tick between V1 and the prepare, and use a pod list ≤ 1 s old as a **destination hint only**; (D) make the V2
+  ConfigMap persist one `kubectl patch`; (E) drop the `preparing` write (**P-A**, recommended on the reviewer's
+  two conditions: the hid is re-derivable from the demoting record, and every abort/rollback after V1 discards it
+  on the successor and the replicas, §2.2, §2.6); (F) close the existing authority-gate bypass after
+  `V2 recorded`: a retry commits only through the full promotion gates (§2.7).
+* Expected window: ≈ 1.1 s with (A)–(F) (P-A), ≈ 1.3 s with P-B (`preparing` kept), at the API latencies measured
+  in 49226990006. At 2× the API latency it is ≈ 1.9 s with P-A and ≈ 2.2 s with P-B: **P-B misses the target
+  at 2× and is not proposed; P-A has little margin.** **Not measured; every number after §1 is an estimate.** The
+  floor (three sequential API writes) cannot be lowered without weakening a guarantee (§5).
+* Not under 2 s, by design: a window after an operator crash or a leader change (full gates, a repeated prepare
+  and, after `V2 recorded`, the full gates in the retry run in it), and any window where the followers' tail or
+  the drain is slow (§2.7, §5).
 
 ## 1. The timeline
 
@@ -160,28 +175,65 @@ Effects that need a ledger entry before them, and why:
   write it with `status write (after V2)` (H:2536-2537, today `winV2` only). The in-memory `handoverRef` is set
   at the tick end anyway (H:2359, 2588), so the node guard and `frozenKeys` in this process see `promoting`
   immediately. **Saves ≈ 225 + 270 ms.**
-* **Row 7 (`preparing`) — reviewer decision.**
-  *Option P-A (recommended, saves ≈ 175–500 ms): drop the write.* A restart in `demoting`/`draining` re-derives
-  the prepare: the handover id is `handoverId partition attempt demotedMs` (H:391), all of which are in the
-  row-1 write, and the deadline is `demotedMs + handoverMs + pendingGraceMs`, so a repeated `promote_prepare` /
-  `prepare` is the same idempotent request (`design-handover-history-continuation.md` §4-3). What the `preparing`
-  write gave beyond that is "a new leader knows pending records exist (discard on rollback)", which is made
-  derivable instead: **every rollback or abort that follows a V1 discards the derived hid** on the successor
-  and the slaves (idempotent; `refused:no_pending` is fine). Today that discard exists only for
-  `rollingBack` (H:2247-2252) and for the terminating-old-master restart (H:2208-2212); P-A adds the
-  `aborted` branch with `v1.isSome && !noRollback` — one `discardHistory` call, sent **after** V1′ (pending
-  records are inert without an arm, so the order is free and the rollback's window is not lengthened).
-  Without a discard a stale pending record only blocks the next attempt's `promote_prepare` until its deadline
-  (`another_pending` → that attempt falls back to "no continuation, replicas rebuild"): not a safety issue.
-  *Option P-B (conservative): keep the write.* It already runs beside the prepare's reads, so what it costs in
-  the window is `write − reads ≈ 175 ms` when the lease prefetch (H:1555) has the reading (225 ms patch) and
-  ≈ 500 ms when it does not. Keep it if the reviewer wants the ledger to name the pending records.
+  **Condition 2 (the reviewer's): the moved writes are acceptable only if (i) the durable V2 always precedes
+  them and (ii) a restart can only re-send the same V2.** (i) is by construction: row 13 (`committingReplicas`,
+  `v2 = Some V2`, `durable e1` H:1994) is a precondition of the targeted send (the send is skipped when it fails:
+  `e1 := e; act := .none`, H:1996-2000 area), of the replicas' commit and of the successor's arm, and the moved
+  writes are issued after the publish in the same tick, so they cannot be reached with V2 unrecorded; a code
+  assertion `assert (e1.v2.isSome)` guards the write-after-publish call, and a unit test (U5) pins it. (ii): after
+  row 13 the ledger names V2 and the entry holds `hid`, `prepared`, S, E′; every restart arm of the table below
+  re-arms with `armCmd hid v2` for the **recorded** V2 (H:1962, 2269: `fixedV`, H:2261-2265) or, when the
+  recorded V2 never left (live map lacks it), goes through §2.7's gated retry, which re-arms the replicas for the
+  version it then commits (flared refuses an arm once committed, so no replica can hold two versions). A
+  restart therefore never commits a version the ledger does not name, and never a second V2 for a replica that has
+  committed the first (`refused:no_pending`, H:2479-2490, ends in the same-version re-publish).
+  The crash boundaries and what each test asserts are in the table and in §4 M1–M4.
+* **Row 7 (`preparing`) — P-A, recommended, on the two conditions below.**
+  *P-A: drop the write.* The ledger stays `demoting` through the drain and the prepare; the first write after row 1
+  is row 10 (`committingReplicas` + `hid`).
+  **Condition (a): the hid is uniquely re-derivable from the demoting record.** `handoverId partition attempt
+  demotedMs = "p{partition}-a{attempt}-{demotedMs}"` (HistoryContinuation.lean:113; used at H:390, 755, 1055,
+  2209, 2251). `partition` and `attempt` are in the entry from `requested`; `demotedMs := o.nowMs` is set by the
+  same `step` that makes `requested → demoting` (S:405-407) and is persisted by row 1 (`recordBeforeSend`,
+  `demoting` is written before V1 may leave). Nothing after row 1 changes the three fields except
+  `restartAfterDemote` (S:852: `attempt + 1`, `demotedMs := 0`), which therefore must discard **first** (§2.6
+  path 9). Uniqueness: two live attempts of one partition differ in `attempt`; two entries of one attempt
+  (after a ledger loss) differ in `demotedMs` (a millisecond clock of a leader that has just read the
+  ledger). A restarted operator re-derives the same hid from the stored `demoting` entry, so its repeated
+  `promote_prepare`/`prepare` is the same idempotent request (`design-handover-history-continuation.md` §4-3).
+  `hid` itself stays empty in the ledger until row 10 (`afterPrepare`, S:640-649), exactly as today before the
+  prepare returns.
+  **Condition (b): after V1, every abort or rollback path discards the derived hid on the successor and the
+  replicas, and no pending hid remains.** Today the discard exists only where a ledger `hid` or the
+  `rollingBack` branch gives it a trigger (H:2209 gated by `!e1.hid.isEmpty`, H:2251 only for `rollingBack`,
+  H:1942/1910/1983 for the prepared set). With P-A `e1.hid` and `e1.prepared` are empty before row 10, so those
+  guards would skip the discard. §2.6 enumerates the nine paths after V1 and defines **one function**,
+  `discardDerivedHid`, called on each; its targets are **every flared pod in the current pod list** (not only
+  `prepared` ∪ slaves: with P-A the operator does not know which replica got `prepare`) — a stale pending on
+  a pod that has since left the partition would otherwise stay; the broadcast is idempotent (a pod without the
+  pending answers `refused:no_pending`, `discardHistory` H:365-368 logs it) and runs **after** V1′ is sent or
+  where V1′ is not sent (pending records are inert without an arm, so the order is free and the rollback's window
+  is not lengthened). A discard that is not confirmed everywhere is repeated each tick while the entry is
+  `rollingBack`/`aborted` with `v1.isSome` and kept until it is (in memory: `discardedHidRef : (hid → pods)`; after
+  a restart it is sent again, idempotent). **The next attempt does not start before the previous hid's discard is
+  confirmed on every pod in the list, or the pending's own deadline `demotedMs + handoverMs + pendingGraceMs`
+  (S:210) has passed** — so a stale pending never meets the next `promote_prepare` as `another_pending`.
+  Residual: a pod unreachable at every try keeps a pending record that is inert (no arm can reference it:
+  the next attempt has another hid) and is dropped by flared at the deadline and at its restart
+  (`design-handover-history-continuation.md` §4-3, "期限が切れた pending は、起動時と定期的に捨てる"). The E2E
+  checks the observable consequence (§4 C1–C6): after the abort/rollback no pod reports a pending for the
+  hid and the next attempt's prepare is not `another_pending`.
+  *P-B (conservative): keep the write.* It already runs beside the prepare's reads, so what it costs in the window
+  is `write − reads ≈ 175 ms` when the lease prefetch (H:1555) has the reading (225 ms patch) and ≈ 500 ms when
+  it does not. **P-B is safe, but it is ≈ 2.2 s at 2× the measured API latency (§3), so it misses the 2 s
+  target there; it is the fallback if the reviewer rejects P-A, and then the target is met only on a runner whose
+  API latency is not worse than the one measured.**
 * **Rows 10 and 13 stay two writes.** Merging them needs V2's version before the V2 commit, i.e. a "v2 recorded
   before it is committed" ledger state. That state is dangerous with the existing retry path: a restart with
   `v2 = Some` and a live map that lacks V2 goes to `targetedRetryDue` (S:656), which commits `live + 1`
-  **without the promotion gates** (H:2046-2049). (That path is already reachable today after a crash between
-  rows 13 and 14 — the live map is then the persisted V1 — and is not changed by this design; the reviewer may
-  want it looked at separately.) Keeping the in-window commit between the two writes does not widen it.
+  **without the promotion gates** (H:2046-2049). That bypass already exists today after a crash between rows 13
+  and 14 and is **fixed by this design (§2.7)**, not left in place; merging 10 and 13 stays rejected because it
+  would make the state reachable without any crash.
   What is done instead: row 13 becomes cheap (≈ 225 ms) because the 1681 ms gap that made the lease reading
   stale is gone (`leaseReusable`, 1.5 s).
 * **Also not proposed: persist V2's ConfigMap beside row 13.** It would save ≈ 225 ms, but it creates the state
@@ -202,15 +254,133 @@ reads `status.handovers`, the node-map ConfigMap, the history record and the nod
 | `promote_prepare` sent, before row 10 | `preparing` → `demoting` | prepare again; rollback → discard (H:2247) | prepare again; rollback or abort → **discard the derived hid** (new); old pending expires at the deadline anyway |
 | row 10 | `committingReplicas`, v2 none | `.sendTargeted`: re-read bindings, **full gates**, commit, row 13 | same (the decision is in the dead process's memory) |
 | gates passed, commit in memory | `committingReplicas`, v2 none | as above | as above (nothing was sent) |
-| row 13 | `committingReplicas`, v2 recorded | live map = persisted V1: targeted send publishes V1, `targetedCarried` false → retry commit `live + 1` (see above) | same, unchanged |
+| `V2 recorded` write done (row 13), live map still V1 | `committingReplicas`, v2 recorded | live map = persisted V1: targeted send publishes V1, `targetedCarried` false → `targetedRetryDue` commits `live + 1` **without the gates** (**P1, existing bypass**) | **gated retry (§2.7)**: no in-process gate decision for this V2 → the retry re-runs the full promotion gates for `live + 1`, then arms and commits; a refusal rolls back (no replica committed) — never a commit without the gates |
 | persist V2 done, before the send | same | live map = V2 → targeted send carries it | same |
 | targeted V2 sent, replicas may have committed | `committingReplicas`, v2 | reads `committedKeys` from the replicas → all committed → `promoting` + `.send` | same |
-| row 16 (before) / nothing (after) | `promoting` v2 → `committingReplicas` v2 | `promoting`, `!fullSent` → `.send`: arm successor, publish | `committingReplicas`, replicas read committed → `promoting` + `.send`: same arm and publish. **Equivalence is a unit test and an E2E (§4)** |
-| full V2 published, before the write | `promoting` fullSent (before: tick-end write ran **before** the publish) / `committingReplicas` v2 (after) | `fullSent` set: waits for all pods at V2 + successor master (`done`), the pass re-sends the live map to a pod that missed it | `!fullSent`: `.send` again: arm → `refused:no_pending` (already committed) → the same V2 is re-published, finishes via S:465-466. Slightly more conservative (a re-send), same end state |
-| after-V2 write | `promoting` fullSent | — | recorded; `done` as before |
+| row 16 (before) / nothing (after): crash **before** the moved write | `promoting` v2 → `committingReplicas` v2 | `promoting`, `!fullSent` → `.send`: arm successor, publish | `committingReplicas`, replicas read committed → `promoting` + `.send`: same arm and publish, **the same recorded V2** (`fixedV`). **Equivalence is a unit test (U2) and an E2E (M1)** |
+| the successor armed (row 17) | same as the previous row | same | same; the arm is idempotent for the same hid/V2 (arm of a committed record answers `refused:no_pending`, H:2479) |
+| full V2 published, **before** the tick-end / after-V2 write (the moved write) | `promoting` fullSent (before: tick-end write ran **before** the publish) / `committingReplicas` v2 (after) | `fullSent` set: waits for all pods at V2 + successor master (`done`), the pass re-sends the live map to a pod that missed it | `!fullSent`: `.send` again: arm → `refused:no_pending` (already committed) → the same V2 is re-published, finishes via S:465-466. Slightly more conservative (a re-send), same end state (M2) |
+| crash **after** the moved write | `promoting` fullSent | — | recorded; `done` as before (M3) |
+| crash while the moved write itself fails (API error) | `committingReplicas` v2 | — | the write is retried next tick (`recordBeforeSend`'s failure branch is not taken: the publish has already happened and is not undone; the entry stays as it was, the in-memory `handoverRef` has `promoting`); the pass re-sends the same V2 at most (M4) |
 
 Rollbacks and aborts: before V2 is committed the in-window decision is dropped with its intent (§2.1); after the
 first replica commits there is no rollback (S:521). Neither changes.
+
+### 2.6 Every abort and rollback path after V1, and the discard on each (condition 1)
+
+"After V1" = the ledger entry has `v1.isSome`: V1 may have reached a pod. Before V1 nothing was prepared (the
+prepare needs L, readable only after V1), so no path before V1 can leave a pending record. P-A makes the
+ledger's `hid`/`prepared` empty until row 10, so each path below must name the **derived** hid
+`h = handoverId e.partition e.attempt e.demotedMs` and call `discardDerivedHid ns e` (new, one function; targets
+= every flared pod in the pass's pod list; sends `HandoverDrive.discardCmd h`; records the result per pod in
+`discardedHidRef`; `discardHistory`, H:365). Ledger state at the abort, then the path:
+
+| # | path (after V1, before V2 is committed unless said) | code | discard today | with P-A |
+|---|---|---|---|---|
+| 1 | `demoting`/`draining`: successor no longer eligible → `aborted`, `.send` V1′ | S:425-426 | none (no prepare yet, so none needed) **unless** a crashed prepare left a pending (the ledger is `demoting` under P-A) | `discardDerivedHid` after V1′ |
+| 2 | successor's pod/process/copy changed since the demote → `aborted` | S:427-428, S:457 (`promoting`, v2 none) | none | same |
+| 3 | old master restarted (counters not comparable) → `aborted` | S:429-430 | none | same |
+| 4 | not drained in time → `aborted` (`demoting`, `draining`) | S:436-451 | none | same |
+| 5 | `preparing`: prepare cannot go on (successor, old master, deadline) → `rollingBack`, V1′ | S:502-508; the prepare's own `fallback` discards on its failure (H:387-394) | only the `rollingBack` branch, `contOn` (H:2247-2252) | the branch calls `discardDerivedHid` (the old call's target list `successor :: slaves ++ prepared` becomes the pod list) |
+| 6 | `committingReplicas`, V2 not committed: gates refuse → `rollingBack`, or `aborted` (old master gone) | H:1942-1952 (`discardHistory ns hid (successor :: prepared)`) ; the window-less refusal H:2152-2158 (`aborted`, `.send` V1′, **no discard**) | the first yes, the second no | both: `discardDerivedHid` (the second is a new call) |
+| 7 | `committingReplicas`, zero commit proven at the deadline → `rollingBack` | S:532-533 → H:2247-2252 | yes (`rollingBack` branch) | same function |
+| 8 | old master pod gone/replaced: `aborted noRollback` (no V1′, `.finish`) from `demoting`/`draining`/`rollingBack` | S:422-424, S:547-548 | none | **new**: `discardDerivedHid` on the `.finish` path (the pending of a crashed prepare would otherwise only expire) |
+| 9 | old master terminating, no rollback map: `restartAfterDemote` (attempt + 1, `demotedMs := 0`, `hid := ""`), or `abandonRollback` | H:2208-2214 (`discardHistory` guarded by `contOn && !e1.hid.isEmpty`), S:852, S:861-863 | only if the ledger has a hid | the guard becomes `e1.v1.isSome`; the discard uses the hid of the **old** attempt and runs **before** the entry is reset (`restartAfterDemote` clears the three fields it is derived from) |
+| 10 | leader change / operator restart finds `rollingBack`/`aborted` with `v1.isSome` | the same arms of `step`: S:541-550 `rollingBack`, S:551-556 `aborted` | the `rollingBack` branch only | the discard is part of every `.send` of V1′ and of every `.finish` of an entry with `v1.isSome && vBack` unset or noRollback — i.e. it does not depend on a flag from the dead process (derivation needs only the stored entry) |
+| 11 | the retry after an abort (`Handover.retryDue` → attempt + 1, H:1266-1283, S:779-807) | the new attempt builds its own hid | n/a | **gated**: the retry's `requested → demoting` waits until `discardedHidRef` shows the previous hid confirmed on every pod of the list, or the pending's deadline `demotedMs + handoverMs + pendingGraceMs` has passed |
+
+After V2 is committed and any replica committed, there is no rollback (S:521-533, "some committed: never back to
+the old master") and the pending is consumed by the commit, so nothing is left to discard; a replica dropped from
+the continuation (`dropChanged`, H:1900-1912; failed arm, H:1975-1984) already has `discardHistory` of its own.
+
+The `committingReplicas` "dropped, then nothing prepared" exits (H:1909-1913) and the in-window abort (§2.1:
+`winCommit (.drop …)`, H:1813, 1538) discard the **gate-intent** (authoritative-history intent), a different record;
+they do not replace the above, and both are made unconditional by §2.1.
+
+**Tests for this section** (§4): unit U3 — for each of paths 1–11 the pure decision function returns a discard of
+exactly `handoverId p attempt demotedMs` and for the entry shape the path produces (hid and prepared empty);
+U4 — path 11 does not open the next attempt while the previous discard is unconfirmed and does once the deadline
+passed. E2E C1–C6 crash the operator at each boundary after V1 (before row 10, after `promote_prepare`, between
+`promote_prepare` and `prepare` on the replicas, after the prepare but before row 10, after row 10, after the
+gates) and then force the abort or rollback; they assert **no pod reports a pending for the hid** (the pods'
+`stats` carries `history_pending`: `-` when none, as read by `contReading`, H:1990 area) and that the next
+attempt's `promote_prepare` is not `another_pending`.
+
+### 2.7 P1: the retry after `V2 recorded` must pass the gates (condition 4)
+
+**The defect (exists on `9618a40c`, independent of this design).** After row 13 the ledger holds
+`{committingReplicas, v2 = V2, hid, prepared}`. If the targeted send does not carry V2 — the live map is still V1
+because the process died or the persist/publish was skipped (`targetedCarried` false, H:2011-2015) — the round
+takes `Handover.targetedRetryDue` (S:656: `tries < armRetryMax && committingReplicas && hid ≠ "" && v2.isSome &&
+some prepared uncommitted`), re-arms the replicas for `live + 1` (H:2036-2040) and **commits `live + 1` with
+`Handover.armRetryCommit` + `Handover.apply` inside `stateRef.modifyGet` (H:2046-2050), i.e. a map that makes the
+successor master with none of the gates** (Ready, R3 class, pod/process/copy binding, the authoritative-history
+intent). A restarted operator reaches it with an empty in-memory state, so the gate decision of the dead process
+is not there to rely on; and it is reachable in-process when a registration moved the live map after the V2 commit.
+
+**Two fixes were considered.**
+
+* *Option F1 — recovery re-runs the full gates (chosen).* The retry commits `live + 1` only through
+  `commitPromote` (the same gates as row 11 / `commitChecked`, M:3240-3671) with `expectedVersion = liveV + 1`:
+  arm for `liveV + 1` (as today), then gates + in-memory commit of exactly `liveV + 1` (the existing check
+  `armRetryCommit liveV cur.nodeMapVersion`, S:629, stays as the second half), then `durable e1` (V2 recorded =
+  `live + 1`) and send. The history intent of the dead process was written for the old V2; the retry's gates
+  persist a new intent for `liveV + 1` (the same step as in the full gates; a stale pending intent of the same
+  partition/successor is dropped first, §2.1). A **refusal** is the existing pre-commit refusal: no replica has
+  committed (the retry reads `committedKeys` first, H:2030-2034, and a committed replica is left alone), so it
+  takes the H:1942-1952 branch: `discardDerivedHid`, `rollingBack`/`aborted`, V1′. If a replica **has** committed
+  (the map arrived before the crash), the retry does not run at all (it is "every prepared replica already
+  committed", H:2042-2044) and the entry goes on through the `committed ⇒ promoting` arm, whose full publish
+  carries the already-committed V2 — no new commit exists to gate.
+  Cost: ≈ 1.7 s of gates **in the retry only**; the ordinary window never takes this path (the in-window commit
+  already holds a V2 that was gated before it was recorded), so the 2 s target is unaffected.
+* *Option F2 — a durable gate-decision proof, checked by the retry (rejected).* A record written **before**
+  `V2 recorded` (best: as fields of the same row-13 write, so no extra round trip) binding: the version V2
+  (`expectedVersion`), the successor's pod UID, boot id and copy id, the `gateDigest` of the cluster map, the
+  intent ids, the decision time; the retry would accept it if the version, binding and digest still match
+  and the proof is younger than T. It is invalidated by: a different live version, any registration (digest),
+  a successor pod/process/copy change, age, and any abort/rollback of the entry. Reasons against: (1) the proof
+  is a **cache of a decision whose inputs are not frozen** — R3 class and Ready are readings, so the retry would
+  re-read them anyway (the same reads as the in-window check, ≈ 150 ms) and the proof would only skip the
+  intent persist; (2) the proof can become stale in ways we do not enumerate (history record changed by
+  another writer, the successor's pending intent expired), and a wrong accept is an authority fault, a wrong
+  refusal is only a slower window; (3) it adds a ledger schema field, its JSON round trip and an invalidation
+  protocol to every abort path of §2.6; (4) the gain is limited to the **recovery** window, which is excluded
+  from the 2 s target anyway (below). F1 has no new durable state and cannot be weaker than the gates.
+
+**What F1 changes in the code.** (a) H:2046-2050: the `stateRef.modifyGet … armRetryCommit` becomes
+`commitPromote` on `Handover.apply cur xs` with the version pinned to `liveV + 1` (the version check is kept), the
+result checked as at H:1932-1938 (`ok && promoted`); (b) the `tries`/`armRetryMax` bound stays; the gates are
+inside the bound, `bound` is the pass's wall limit, which the 1.7 s fits (verify: `armRetryMax`, pass bound);
+(c) a refusal in the retry takes the refusal branch of H:1939-1952; (d) a log line
+`HANDOVER p{n}: retry commit of v{liveV+1} passed the promotion gates` / `…was refused…`, which the E2E asserts.
+No flag: the old no-gates commit is removed, not kept behind one.
+**A second site of the same defect, found while enumerating:** the `promoting` full-send retry
+(`armRetryDue`, S:616-618; commit at H:2494-2498, `armRetryCommit` + `Handover.apply`, inside the
+`reopenUnsentFullSend` loop H:2450-2520) commits `live + 1` for the **successor's own promotion** without the
+gates when a registration moved the live map after the V2 commit. It is reachable in-process and, with the
+tick-end write moved after the publish (§2.2), also after a restart. The same fix applies: that commit goes through
+the gated commit function too. There a refusal cannot roll back (the replicas committed): it takes the
+`fencedOut`-style hold (H:2140-2147, `HALTED`, nothing promoted, nothing rolled back, asked again next tick), the
+existing behaviour for "gates refused after commits". The implementation puts the commit behind **one function**
+(`commitRetryVersion`), and U8 asserts it is the only caller of `armRetryCommit`.
+
+**The recovery window is an exception to the 2 s target.** After an operator crash, a leader change or a skipped
+send, the window that follows `V2 recorded` includes: the restart/takeover (leader lease: the E2E's
+`leasetakeover` suites already allow it), a tick, the committed-read, the arm, and the full gates
+(≈ 1.7 s measured on the continuation in 49226990006, row 11). Expected bound: **takeover time + ≈ 2–3 s**;
+unmeasured. It is not claimed to be under 2 s and the E2E suites that kill the operator keep their allowance
+(§5). The 2 s target applies to a window run by one operator process without interruption.
+
+**Tests (§4 R1–R3, U8).** R1: crash the operator right after the `V2 recorded` write (seam
+`after-v2-recorded`) with the live map still V1; restart; **make the gates refuse** (replace the successor's pod
+while the operator is down: binding mismatch) — assert the log has no `committed as v… (retry` line, the
+successor is never master in any map the pods hold, the entry ends `aborted`/rolled back to the old master, no
+pending hid remains, ACK loss 0. R2: same crash, successor unchanged — assert the retry log shows the gates ran
+(`passed the promotion gates`) **before** `V2 committed … (retry`, and the handover completes with the
+continuation. R3: the in-process arm — a node registration right after the V2 commit moves the live map; the
+retry must run the gates (a unit test models it as `step` + the commit function over a ledger in that state:
+U8 asserts that the only function that commits a retry version is the gated one).
 
 ### 2.3 Targeted V2 send, 752 ms (row 14)
 
@@ -242,21 +412,38 @@ path of anything but itself: after the V1 publish the loop body is run again, wh
 `kubectl get pods` (H:1404-1419) before it reads the old master and decides `draining`. `immediate`
 (H:1312, 1402) exists to skip exactly that and is set only by the 100 ms window (H:2553).
 
-* Set `immediate := true` after a V1 publish in the continuation sequence, and let that iteration use a pod list
-  younger than 1 s (the prewarm's, `listFlaredPodsRecent` — the same rule the handover's own sends use). The list
-  feeds: `oldSameProcess` (UID of the old pod), `succPod.uid` and `contBinding` (UID half of the bindings),
-  `readyKeys`. A pod replaced in the last second is the case to argue: the old master's `oldBoot` and the
-  successor's boot/copy ids come from the stats of whichever process answers, and the stats address is the pod
-  IP of the list (`directAdminRead`, ≤ 5 s) — a replaced pod does not answer on the old IP, the reading is
-  `none`, the drain is not proven and the entry stays; and the in-window recheck (§2.1) reads the UID fresh.
-  Saves ≈ 100 ms (sleep) + ≈ 180 ms (list) = ≈ 280 ms. If the reviewer does not accept the stale list, the sleep
-  alone (100 ms) is free.
+* **The 100 ms sleep goes** (reviewer: allowed). `immediate := true` after a V1 publish in the continuation
+  sequence (H:1312, 1402). Saves ≈ 100 ms.
+* **A pod list up to 1 s old is a HINT for candidate destinations, never evidence** (reviewer condition 3). Rule,
+  to be a type, not a comment: the list the tick uses after V1 is `Hint (List PodInfo)` (≤ 1000 ms, the
+  prewarm's `listFlaredPodsRecent`), and the only functions that accept a `Hint` are "where to send" ones (the
+  pod IP/name for a stats read, `prepare`, the targeted send, the discard of §2.6). It is **not** an input to:
+  the drain proof (`drainClean`, `inFlightToSuccessor`, counters — those come from stats read from the
+  process that answers), `Ready` (§2.1 reads it in the same `kubectl get pod` as the UID), the UID/binding of the old
+  master (`oldSameProcess`, `isOldPod`) or of the successor (`succPod.uid`, `contBinding`), or the identity
+  of the master (`oldMaster` = the entry's `oldUid`, compared with a fresh UID). Those are taken from a **fresh**
+  read in the same tick: one `kubectl get pods -o …` of the (at most three) pods involved by name — the old
+  master, the successor, the prepared replicas — started in parallel with the stats reads, joined before the
+  drain proof; or, when it has not finished, the tick uses the full list read (today's behaviour). A hint that
+  disagrees with the fresh read (UID differs, pod absent, IP differs, address does not answer, boot/copy id
+  from the stats differs from the entry's binding) is discarded and the **full gates** run (the §2.1 fallback);
+  a **read failure** of the fresh read is treated the same way (no proof from a hint alone). Consequences: the
+  saving is the 100 ms sleep plus the list (≈ 180 ms) only where the fresh read of three named pods is in
+  parallel with the stats reads (it adds no sequential round trip: ≈ 0 on the critical path beyond the stats
+  reads that were there). The arguments for the two cases the reviewer named: **pod IP reuse** — the stats
+  address from the hint may now belong to another pod: the reply carries that pod's boot id and copy id, which
+  the binding compares with the entry's; a different pod does not match, so the reading is `mismatch`, not
+  `proven`; **pod replacement between the list and the send** — the send (`prepare`, targeted V2, `arm`) goes to
+  the hinted IP: it is addressed by the `hid` and the replica's armed record, and a replacement pod has no such
+  pending record (`refused:no_pending`/`not_prepared` → dropped from the continuation, H:1975-1984); a replacement
+  successor fails `successorChanged` against the fresh UID (S:427-428, 457) and aborts through §2.6 path 2. Tests
+  U6–U7 and E2E H1–H2 (§4).
 
 ### 2.5 Small items
 
 * The Ready read and the UID in one `kubectl` call (§2.1).
-* The `stepTimed` label on the tick-end `persist out` and on the `preparing` lease read (to separate "write" from
-  "lease read before the write"), so the next log shows what each of rows 7, 13, 18 spent.
+* A `stepTimed` label on the tick-end `persist out` (now after the publish) and on the lease read inside each
+  status write, so the next log separates "write" from "lease read before the write" for rows 10, 13, 16/18.
 
 ## 3. Expected window after the change
 
@@ -266,78 +453,136 @@ Estimates, **not measured**. Assumptions: a CAS patch with the lease reading sta
 | row | now | after | note |
 |---|---|---|---|
 | 4 V1 publish | ≈ 1400 (before 3088be68) | ≈ 30–60 | prewarm; unmeasured on the continuation |
-| 5 tick head | ≈ 215 | ≈ 30–50 (no sleep, no listing) | or ≈ 110 with the sleep skipped only |
+| 5 tick head | ≈ 215 | ≈ 30–60 (no sleep; hint list; fresh read of ≤ 3 named pods beside the stats reads) | ≈ 110 if the fresh read is not finished and the full list is read (§2.4) |
 | 6 drain | 0–20 | 0–20 | inherent: forwards in flight; grows with write load |
-| 7 `preparing` write | 553 / 577 | 0 (P-A) / ≈ 175 (P-B) | |
+| 7 `preparing` write | 553 / 577 | 0 (P-A) / ≈ 175 (P-B) | P-A plus the discards of §2.6 happen outside the window (after V1′ or on abort) |
 | 8 prepare | 75 / 102 | 75–100 | inherent (needs L after V1) |
 | 9+10 binding read ‖ `committingReplicas` write | 14 + 228 | ≈ 230 | reads (incl. successor UID/Ready/stats) beside the write |
 | 11 gates | 1681 / 1358 | ≈ 0 on the critical path | joined with the row above |
 | 12 arm | 3 / 9 | 3–9 | |
 | 13 `V2 recorded` write | 928 / 671 | ≈ 225 | lease reading stands |
-| 14 targeted send | 752 / 940 | ≈ 350–450 | one-request persist; pod list beside |
+| 14 targeted send | 752 / 940 | ≈ 350–450 | one-request persist; pod list (hint) beside |
 | 15 read after send | 11 | 11 (first read; the loop polls every 150 ms if not committed) | |
-| 16 `promoting` write | 225 / 251 | 0 (after the publish) | |
+| 16 `promoting` write | 225 / 251 | 0 (after the publish; durable V2 of row 13 precedes) | |
 | 17 arm successor | 8 | 8 | |
 | 18 tick-end write | ≈ 270 | 0 (after the publish) | |
+| P1 retry gates (§2.7) | — | 0 in the ordinary window | only the **recovery** window pays ≈ 1700 (full gates), excluded from the target |
 | 19 final publish | 17 / 58 | 17–60 | |
 | **total** | **6407 / 7038** | **≈ 1.1 s (P-A) · ≈ 1.3 s (P-B)** | |
 
 Sensitivity: the sequential API calls left are `committingReplicas` write, `V2 recorded` write, the V2
 persist (and, with P-B, `preparing`). At twice the measured API latency (patch 450, persist ≈ 800) the window is
-≈ 1.9 s (P-A) / ≈ 2.2 s (P-B): P-A has little margin on a slow API server, P-B none.
+≈ 1.9 s (P-A) / ≈ 2.2 s (P-B): **P-B misses the 2 s target at 2× API latency; P-A has little margin on a slow API
+server.** (Unmeasured: all figures are arithmetic on the two runs of §1.)
 
-Unmeasured, and to be read from the first run: V1 publish after 3088be68 on the continuation path; the split of the
+Everything in this section is an **estimate**, not a measurement; none of §2's changes has been run. Unmeasured,
+and to be read from the first run (the first implementation run reports these before any claim): V1 publish after 3088be68 on the continuation path; the split of the
 ≈ 215 ms tick head; the lease read inside each write (so the 225 ms assumption); whether the pre-V1 decision is
 taken in the window (§2.1); the persist after the one-request change; the unlogged write (row 18).
 
 ## 4. Tests
 
-Unit (`FlareOperatorTests/UnitTestsHandoverWindow.lean` and `UnitTestsHandover*.lean`):
+Unit (`FlareOperatorTests/UnitTestsHandoverWindow.lean` and `UnitTestsHandover*.lean`). Names are the new tests:
 
-1. `legacyDecisionStands` already has 2 cases; add the continuation's inputs: wrong version, changed binding,
-   decision no longer allowed, **and** a Ready flip (new field), `fencedOut ≠ ∅` and `¬drainProven` → full gates.
-2. Recovery equivalence: `step cfg {committingReplicas, v2 = V2, prepared ⊆ committed}` equals
-   `(toPhase promoting, .send)`, and `step cfg {promoting, v2, hid, ¬fullSent}` equals `(e, .send)`; both
-   followed by the same sequence of actions (arm, publish) in a pure model of the tick; the state is reached from
-   a ledger JSON round trip.
-3. P-A: an `aborted`/`rollingBack` entry with `v1.isSome` and `phase` before V2 yields the discard of
-   `handoverId p attempt demotedMs` for the successor and the slaves; one with V2 recorded yields none.
-4. Pre-V1 decision: a stale pending intent of the same successor is removed before the intent is begun; the
-   decision's `expectedVersion = live + 2`; dropped on `aborted`/`rollingBack` for `contOn` too.
-5. The write placement: for an entry whose V2 is published in this tick, no `durable` before the publish and
-   exactly one write after it (a pure function of `(act, entry, v2Sent)` next to `recordBeforeSend`).
+* U1 `legacyDecisionStands_continuation`: wrong version, changed binding, decision no longer allowed, a Ready
+  flip (new field), `fencedOut ≠ ∅`, `¬drainProven` → full gates (extends the 2 existing cases).
+* U2 `recovery_equivalence_committing_vs_promoting`: `step cfg {committingReplicas, v2 = V2, prepared ⊆
+  committed}` = `(toPhase promoting, .send)` and `step cfg {promoting, v2, hid, ¬fullSent}` = `(e, .send)`,
+  followed by the same arm/publish actions in a pure model of the tick, from a ledger JSON round trip; asserts the
+  version used is the recorded V2 in both.
+* U3 `discard_on_every_abort_path_after_v1`: for each of §2.6 paths 1–11 (the entry shape the path produces,
+  `hid = ""`, `prepared = []`) the pure decision returns a discard of exactly `handoverId p attempt demotedMs`
+  with the pod-list targets; one entry with V2 committed and a replica committed returns none.
+* U4 `retry_waits_for_discard_confirmation`: path 11 does not open attempt n+1 while `discardedHidRef` lacks
+  a pod, does when confirmed, and does when `demotedMs + handoverMs + pendingGraceMs` has passed.
+* U5 `write_placement_after_publish`: a pure function of `(act, entry, v2Sent)`: no `durable` before the
+  publish, exactly one after it, and **never reachable with `v2 = none`** (the assertion of §2.2).
+* U6 `hint_never_evidence`: the type-level rule of §2.4 as a test: the drain-proof, Ready, UID/binding and master
+  identity functions are given a fresh reading only; a `Hint` stand-in compiles only for the destination
+  functions; a mismatching hint (UID, IP, absent pod) → full gates; a failing fresh read → full gates.
+* U7 `pod_ip_reuse_and_replacement`: the successor's address in the hint answers with another pod's boot/copy id
+  → reading `mismatch` (not `proven`); the fresh UID differs from the entry's → `successorChanged` → abort path 2.
+* U8 `retry_commit_only_through_gates`: over a ledger `{committingReplicas, v2 = V2}` with the live map at V1 (and
+  over `{promoting, v2, ¬fullSent}` after a registration), the only function that commits a retry version is the
+  gated `commitRetryVersion`; with the gate decision "refuse" no version is committed and the entry goes to the
+  refusal outcome (rollback before any commit, hold after one); `armRetryCommit` has no other caller.
+* U9 `pre_v1_intent_cleanup`: a stale pending intent of the same successor is removed before the new intent
+  begins; `expectedVersion = live + 2`; dropped on `aborted`/`rollingBack` also with the continuation on.
 
-E2E (`-f` suites of `reports/e2e-list.txt`):
+E2E (`-f` suites of `reports/e2e-list.txt`, names verbatim).
 
-* Latency, the target: `node-ops-switch-tmpfs-continuation-delete`, `…-continuation-cordon-master` with
-  `absentBoundMs` for the continuation set to `HandoverWindow.windowBoundMs` (2000) in `NodeOpsSwitch.lean:279`
-  and `continuationWindowBoundMs` (HandoverWindow.lean:122) replaced; plus the client-latency verdict (814c18af).
-  Assert in the operator log the fast line `promoting map commit (gates decided before V1, successor re-read)`
-  for the continuation, so a silent fallback to full gates fails the suite.
-* Continuation behaviour (must stay green): `history-continuation-handover`, `-handover-follow-off`,
-  `-handover-rolling`, `-handover-load`, `-load-delayed`, `-load-restart`, `-load-expired`, `-load-dropped`,
-  `history-continuation-wal-pin-restart`.
-* Crash and restart at each moved boundary — new cases (test seam `FLARE_TEST_WINDOW_PAUSE_DIR`'s `windowSeam`,
-  H:569, with new names, inert in production; or a kill of the operator on a marker line):
-  1. after `promote_prepare`, before row 10 (P-A: ledger `demoting`): the restarted operator re-prepares and the
-     handover completes with the continuation; and the same point followed by a rollback: pending records are
-     discarded (assert `history discard` for the derived hid), the next attempt's prepare is not `another_pending`;
-  2. after the targeted V2 send, before any `promoting` write: restart completes, the successor is the one master,
-     the committed replica keeps its copy (extends `history-continuation-recovery-operator-restart`, today
-     "during committingReplicas");
-  3. after the full V2 publish, before the after-V2 write: restart finishes `done`, no second master, nothing
-     re-promoted, every key present;
-  4. between the pre-V1 decision and row 1: restart; expected full gates in the window, correct end state.
-* The existing abort / V1′ / no-V1 cases, with the continuation on where they run it, and the ordinary ones
-  that share the code: `node-ops-switch-abortretry`, `-abortexhaust`, `-rollbackloss`, `-savefail`
-  (a failing `demoting` write must leave an idempotent pre-V1 intent), `-leasetakeover`, `-observefail`, and the
-  `tmpfs-` variants; `history-continuation-recovery-replace`, `-unfenced`, `-breakglass` (the `fencedOut` path
-  must keep taking the full gates).
-* The ordinary-sequence suites of 3088be68 (`delete`, `rolling`, `drain`, `tmpfs-rollboth`, `cordon-master`,
-  `helm-upgrade`) because the Ready read, the persist change and the intent clean-up are shared.
+* **Latency, the target:** `node-ops-switch-tmpfs-continuation-delete`, `node-ops-switch-tmpfs-continuation-cordon-master`,
+  with `absentBoundMs` for the continuation set to `HandoverWindow.windowBoundMs` (2000) at `NodeOpsSwitch.lean:279`
+  and `continuationWindowBoundMs` (HandoverWindow.lean:122) replaced; the per-request client-latency verdict
+  (814c18af) stays. The operator log must show the fast line `promoting map commit (gates decided before V1,
+  successor re-read)`, so a silent fallback to the full gates fails the suite.
+* **Continuation behaviour, must stay green:** `history-continuation-handover`,
+  `history-continuation-handover-follow-off`, `history-continuation-handover-rolling`,
+  `history-continuation-handover-load`, `-load-delayed`, `-load-restart`, `-load-expired`, `-load-dropped`,
+  `history-continuation-wal-pin-restart`, `history-continuation-recovery-replace`,
+  `history-continuation-recovery-unfenced`, `history-continuation-recovery-breakglass`,
+  `history-continuation-recovery-operator-restart`.
+* **Abort / V1′ / no-V1 cases that share the code:** `node-ops-switch-abortretry`, `-abortexhaust`,
+  `-rollbackloss`, `-savefail`, `-leasetakeover`, `-observefail`, `-node-guard` and their `node-ops-switch-tmpfs-…`
+  variants (abortretry is the main check of §2.6 path 11: the second attempt's prepare is not `another_pending`).
+* **Ordinary sequence of 3088be68** (shared Ready read, one-request persist, intent clean-up):
+  `node-ops-switch-delete`, `-rolling`, `-rollboth`, `-drain`, `-helm-upgrade`,
+  `node-ops-switch-tmpfs-delete`, `-tmpfs-rolling`, `-tmpfs-rollboth`, `-tmpfs-drain`, `-tmpfs-helm-upgrade`,
+  `-tmpfs-cordon-master`.
 
-Not tested by anything today and needed: that a V1 or V2 publish after a status-write failure does not run
-ahead of the ledger — `node-ops-switch-savefail` covers the `demoting` write only; add a variant for row 13.
+**New crash/retry E2E.** Seam: the existing `windowSeam` (H:569, `FLARE_TEST_WINDOW_PAUSE_DIR`, inert in production)
+gets new names, or the harness kills the operator on a marker log line. Each is a new case of
+`NodeOpsSwitch.lean` (tmpfs, history continuation on) unless said.
+
+*C — no pending hid after an abort/rollback (condition 1).* Crash at each boundary after V1, then force an abort
+(old master pod restarted / successor deleted) or a rollback (gates refused), restart, finish. Assertions in all:
+every pod's `stats` shows `history_pending = -` for the hid; `history discard <hid>` is in the log for the
+successor and each replica (or `refused:no_pending`); the next attempt's `promote_prepare` is not
+`another_pending`; ACK loss 0; one master.
+
+| id | crash after | then |
+|---|---|---|
+| C1 | V1 published, before the prepare | successor deleted → abort path 2 |
+| C2 | `promote_prepare` sent, `prepare` not | rollback (gates refused by a test seam on the promotion) → path 6 |
+| C3 | `prepare` on the replicas done, before row 10 (the P-A state) | old master pod restarted → path 3 |
+| C4 | row 10 written, before the gates | rollback → path 6 |
+| C5 | gates passed in memory, before row 13 | operator kill, old master terminating → path 9 (`restartAfterDemote`; the hid of the **old** attempt is discarded before the reset) |
+| C6 | `prepare` done | old master pod deleted (gone) → path 8 (`noRollback`, `.finish`) |
+
+*M — moved writes (condition 2).* Crash at each boundary, restart, assert end state `done`, exactly one master,
+every key present, the committed replica keeps its copy (the continuation holds), **the version the restarted
+operator publishes equals the version in the `V2 recorded` write** (log), no second `V2 committed`:
+
+| id | crash | extra assertion |
+|---|---|---|
+| M1 | after the targeted V2 send, before any `promoting` write | restart goes `committingReplicas → promoting` by the replicas' reading; same arm and publish |
+| M2 | after the full V2 publish, before the moved write | `arm → refused:no_pending`, the same V2 re-published, `done` |
+| M3 | after the moved write | `done`, nothing re-sent |
+| M4 | the moved write fails (API error seam, extends `FLARE_TEST_HANDOVER_SAVE_FAIL_FILE` to the post-publish write) | the entry is not rolled back (V2 is out), the write is retried next tick, ends `done` |
+
+*R — the gated retry (condition 4).* Seam `after-v2-recorded`: pause right after the `V2 recorded` write, live map
+still V1.
+
+* R1 `…-retry-refused-without-gates`: kill the operator at the seam; while it is down replace the successor pod
+  (binding mismatch); restart. Asserts: **no** `V2 committed as v… (retry` line; no map held by any pod has the
+  successor as master; the entry rolls back to the old master (path 6) with the discard; ACK loss 0. (This is
+  the test that fails on `9618a40c`: there the retry commits.)
+* R2 `…-retry-runs-gates`: same crash, successor unchanged. Asserts `retry commit of v… passed the promotion
+  gates` precedes `V2 committed as v… (retry`; the handover completes with the continuation; the window of this
+  recovery is logged and reported as an exception (not asserted under 2 s; asserted under the bound of §2.7 only
+  after measurement).
+* R3 `…-retry-registration`: no crash: a node registration moves the live map between the V2 commit and the
+  retry (the harness registers a node at the seam); asserts the in-process retry runs the gates (same log line),
+  for the `committingReplicas` retry **and** the `promoting` full-send retry (H:2494).
+
+*H — the hint (condition 3).* H1 `…-hint-pod-ip-reuse`: the harness makes the successor's IP in the hint answer for
+another pod (a pod replaced in the window of the list, same IP via the test seam of the pod-list reader);
+asserts full gates ran (log), nothing was proven from the hint, the end state is correct (completed or rolled
+back, never a handover to the wrong pod). H2 `…-hint-pod-replaced`: the successor pod is replaced between the list
+and the send; asserts abort path 2 (`the successor's pod, process or copy changed`), rollback, no pending hid.
+
+Not tested by anything today and needed: that a V1 or V2 publish after a status-write failure does not run ahead
+of the ledger — `node-ops-switch-savefail` covers the `demoting` write only; M4 plus a variant for row 13.
 
 ## 5. What cannot get under 2 s without weakening a guarantee
 
@@ -358,7 +603,8 @@ ahead of the ledger — `node-ops-switch-savefail` covers the `demoting` write o
   and costs a loop iteration (≥ 100 ms) each time. Under heavy write load the drain and the tail make the window
   longer than any API-side saving.
 * **A window run by a restarted or new leader is not bounded by 2 s**: the decision of the dead process is lost,
-  the full gates run (≈ 1.7 s), and an unrecorded prepare is repeated. The E2E suites that kill the operator
+  the full gates run (≈ 1.7 s), an unrecorded prepare is repeated and, after `V2 recorded`, the retry runs the full
+  gates (§2.7: expected bound takeover time + ≈ 2–3 s, unmeasured). The E2E suites that kill the operator
   (`…-leasetakeover`, `history-continuation-recovery-operator-restart`) keep their existing allowance; this
   design does not claim otherwise.
 * **The 100 ms node-side window** (`FLARE_OPERATOR_HANDOVER_WINDOW`) would remove every row above from the window

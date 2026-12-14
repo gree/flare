@@ -1201,10 +1201,20 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
     -- replica is acceptable as the retry falls due, as an abort without a
     -- map (3dcfc5c S9: attempt 3 was never opened and the drain was held)
     let abortMark := "-> aborted after"
-    let done ← waitForCondition "three handover attempts aborted, then the one-map drain took the master" 170 do
+    let used ← waitForCondition "three handover attempts aborted" 170 (pollMs := 1000) do
       let l ← opLogs ()
-      return count l abortMark >= 3 && containsSubstr l drainLine
+      return count l abortMark >= 3
+    -- the old master's pod is terminating, so no attempt sends it V1' (d32a0896; ABORT-NO-V1-WINDOW): the map names no master for the
+    -- partition and R3 withholds the replica that cannot re-validate while the cut stays (E2E 49236094375 S9: three aborts, then 170 s
+    -- with no drain). The one-map drain therefore takes the master only once the cut is gone; it is healed on the third abort, as
+    -- S8 heals on the first, and the drain must still come AFTER the third abort and not before it.
+    let tUsed ← IO.monoMsNow
     removeCuts installed
+    let done ← if !used then pure false else
+      waitForCondition "the one-map drain took the master after the cut was removed" 90 do
+        let l ← opLogs ()
+        return containsSubstr l drainLine
+    c.event s!"three aborts seen={used}; cut removed; one-map drain seen={done} {((← IO.monoMsNow) - tUsed) / 1000} s later"
     discard <| c.stopLoad "svc" 4
     let l ← opLogs ()
     for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain") do c.art "operator-handover.txt" x
@@ -1214,9 +1224,12 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
       | [] => false
     let beforeThird := match (l.splitOn abortMark).take 3 with
       | parts => parts.any (containsSubstr · drainLine)
-    IO.eprintln s!"# [{c.test}] aborts={count l abortMark}, attempt 2 started={containsSubstr l "(attempt 2 of"}, attempt 3 started={containsSubstr l "(attempt 3 of"}, drain after the third abort={afterThird}, drain before it={beforeThird}"
-    if !done then return .fail "three aborts followed by the one-map drain were not seen within 170 s (see operator-handover.txt)"
-    if !(containsSubstr l "(attempt 2 of" && containsSubstr l "(attempt 3 of") then
+    -- the operator's wording of a retry: `(attempt N of M)` after a rolled-back abort, `(new ordered handover, attempt N of M)` after
+    -- the refusal of V1' to a terminating old master (the wording the S8 check already accepts)
+    let started := fun (n : Nat) => containsSubstr l s!"(attempt {n} of" || containsSubstr l s!"(new ordered handover, attempt {n} of"
+    IO.eprintln s!"# [{c.test}] aborts={count l abortMark}, attempt 2 started={started 2}, attempt 3 started={started 3}, drain after the third abort={afterThird}, drain before it={beforeThird}"
+    if !done then return .fail "three aborts followed by the one-map drain were not seen (see operator-handover.txt)"
+    if !(started 2 && started 3) then
       return .fail "attempt 2 or 3 never started (see operator-handover.txt)"
     if beforeThird then return .fail "the one-map drain took the master before the attempts were used up"
     if !afterThird then return .fail "the one-map drain did not follow the third abort"

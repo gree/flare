@@ -79,6 +79,16 @@ op::~op() {
 int op::run_server() {
 	this->_thread->set_state("parse");
 	if (this->_parse_server_parameters() < 0) {
+		if (this->_connection->request_deadline_expired()) {
+			// The rest of the request did not arrive within W of its first
+			// byte. The stream is left mid-request (unread header / body), so
+			// it cannot be parsed on: answer the error the client can
+			// observe, apply nothing, and close the connection after it.
+			log_warning("request not received completely within its deadline (op=%s) -> SERVER_ERROR and closing the connection; nothing applied", this->_ident.c_str());
+			this->_shutdown_request = true;
+			this->_send_result(result_server_error, "request timeout");
+			return -1;
+		}
 		this->_send_result(result_error);
 		return -1;
 	}

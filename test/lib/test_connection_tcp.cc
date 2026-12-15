@@ -447,6 +447,139 @@ namespace test_connection_tcp
 		cut_assert_equal_int(600000, accepted_un.get_read_timeout());
 	}
 
+	// ---- the client request window (begin_request): W counts from the FIRST
+	// BYTE of a request; the idle wait for that byte is not bounded; every
+	// later read of the request is. A real socket pair, a paced peer.
+	namespace {
+		// writes `data` to fd after `delay_ms`, `count` times, `every_ms` apart
+		struct paced_writer {
+			int fd;
+			int delay_ms;
+			std::string data;
+			int count;
+			int every_ms;
+			pthread_t th;
+			bool started;
+			paced_writer(int f, int delay, const std::string& d, int n, int every) :
+				fd(f), delay_ms(delay), data(d), count(n), every_ms(every), started(false) {
+				signal(SIGPIPE, SIG_IGN);
+				started = (pthread_create(&th, NULL, &paced_writer::run, this) == 0);
+			}
+			static void* run(void* p) {
+				paced_writer* w = static_cast<paced_writer*>(p);
+				usleep(w->delay_ms * 1000);
+				for (int i = 0; i < w->count; i++) {
+					if (write(w->fd, w->data.data(), w->data.size()) < 0) break;
+					if (i + 1 < w->count) usleep(w->every_ms * 1000);
+				}
+				return NULL;
+			}
+			~paced_writer() { if (started) pthread_join(th, NULL); }
+		};
+		struct client_pair {
+			int fds[2];
+			connection_tcp* c;
+			client_pair() : c(NULL) {
+				fds[0] = fds[1] = -1;
+				if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return;
+				struct sockaddr_un un_addr;
+				memset(&un_addr, 0, sizeof(un_addr));
+				c = new connection_tcp(fds[0], un_addr);
+				c->set_read_timeout(8000);		// the per-read timeout never decides these tests
+			}
+			~client_pair() {
+				delete c;
+				if (fds[1] >= 0) ::close(fds[1]);
+			}
+		};
+	}
+
+	void test_request_window_a_stalled_body_ends_at_w_from_the_first_byte()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(800);
+		// the verb line at once, then nothing
+		paced_writer w(cp.fds[1], 0, "set k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		const uint64_t t0 = mono_ms();
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_operator(cp.c->request_arrival_ms(), >=, t0);
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		cut_assert_operator(took, >=, (uint64_t)700);
+		cut_assert_operator(took, <, (uint64_t)2000, cut_message("ended after %llu ms (W 800)", (unsigned long long)took));
+		delete[] body;
+	}
+
+	void test_request_window_a_trickled_body_that_finishes_after_w_is_refused()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(800);
+		// one byte per 200 ms: a 12-byte block would take 2.4 s, each byte well inside the per-read timeout
+		paced_writer w(cp.fds[1], 0, "x", 12, 200);
+		char* body = NULL;
+		const uint64_t t0 = mono_ms();
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		cut_assert_operator(took, <, (uint64_t)1800, cut_message("ended after %llu ms (W 800)", (unsigned long long)took));
+		delete[] body;
+	}
+
+	void test_request_window_does_not_bound_the_idle_wait_for_the_first_byte()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(500);
+		// 1.5 s of idle (3 x W) before the request: it is not cut, and W counts from its byte
+		paced_writer w(cp.fds[1], 1500, "get a\r\n", 1, 0);
+		const uint64_t t0 = mono_ms();
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_false(cp.c->request_deadline_expired());
+		cut_assert_operator(cp.c->request_arrival_ms(), >=, t0 + 1400);
+	}
+
+	void test_request_window_off_keeps_the_per_read_timeout_only()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->set_read_timeout(1000);
+		cp.c->begin_request(0);
+		paced_writer w(cp.fds[1], 0, "set k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		cut_assert_equal_int(-1, cp.c->get_errno());		// the per-read timeout, not the window
+		cut_assert_false(cp.c->request_deadline_expired());
+	}
+
+	void test_request_window_released_after_the_request_leaves_the_next_idle_unbounded()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(400);
+		paced_writer w1(cp.fds[1], 0, "get a\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cp.c->release_request_deadline();
+		// the next request arrives after 1.2 s (3 x W) of idle on the kept-open connection
+		cp.c->begin_request(400);
+		paced_writer w2(cp.fds[1], 1200, "get b\r\n", 1, 0);
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_false(cp.c->request_deadline_expired());
+	}
+
 	void teardown()
 	{
 		delete stats_object;

@@ -27,6 +27,7 @@
 #ifndef CONNECTION_H
 #define CONNECTION_H
 
+#include <stdint.h>
 #include <string>
 
 #include <boost/shared_ptr.hpp>
@@ -57,6 +58,20 @@ public:
 	virtual int push_back(const char* p, int bufsiz) = 0;
 	virtual int write(const char *p, int bufsiz, bool buffered = false) = 0;
 	virtual int writeline(const char* p) = 0;
+
+	// Client request window (flared, accepted connections). begin_request()
+	// starts tracking a new request: the first byte received for it stamps
+	// request_arrival_ms() (monotonic msec, 0 = none yet; the wait for that
+	// first byte is the idle wait between requests and is not bounded) and,
+	// with window_ms > 0, arms a total read deadline of arrival + window_ms
+	// that every later read of the request obeys. release_request_deadline()
+	// drops that deadline once the request is parsed / answered.
+	// request_deadline_expired(): the last read failed because it ran out.
+	// Defaults: no tracking (connections that are not accepted clients).
+	virtual void begin_request(int window_ms) { }
+	virtual uint64_t request_arrival_ms() const { return 0; }
+	virtual void release_request_deadline() { }
+	virtual bool request_deadline_expired() const { return false; }
 };
 
 }	// namespace flare

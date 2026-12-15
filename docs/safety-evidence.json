@@ -12283,9 +12283,9 @@
         "SAF-10"
       ],
       "review": {
-        "commit": "8dfb8320f6f288b3a882aaed423d8cffd0f2c491",
-        "date": "2026-12-14",
-        "note": "Change-impact note for triage/fullmatrix-40327568 (cb5fd33b, 56b1af40, 8dfb8320), claim unchanged: storage_rocksdb.cc get_updates_since ends a WAL read at the live tail on TryAgain instead of failing it as wal_read_error (NotFound stays purged; a regression of 5b1e040a seen in wal-follow T1); E2E harness only: S9 accepts the d32a0896 retry wording and heals the cut on the third abort, r3-unreadable accepts the handover's own R3 reading as the new reading after the recovery. No change to handover, map, promotion or write paths."
+        "commit": "49f93f5b1d55ff1c11099c98efbd8ec2d8e27d8c",
+        "date": "2026-12-15",
+        "note": "Change-impact note for the request deadline from the first received byte (flared), claim unchanged: connection::begin_request/request_arrival_ms/release_request_deadline (connection_tcp stamps the first byte of a client request and arms a total read deadline arrival + master-wait-msec for every later read of it; the idle wait between requests is not bounded); op_parser stamps op::arrival_ms from it; a request whose rest does not arrive in time answers SERVER_ERROR request timeout, applies nothing and closes the connection; op_keys bounds its forward wait like op_get. The apply rule, WAL, order labels, replication tags and every storage path are unchanged; test_op_set.cc only gains parse tests on a real socket (the replication-tag parse tests are untouched). W off (0) keeps today's behaviour. | Earlier note: Change-impact note for triage/fullmatrix-40327568 (cb5fd33b, 56b1af40, 8dfb8320), claim unchanged: storage_rocksdb.cc get_updates_since ends a WAL read at the live tail on TryAgain instead of failing it as wal_read_error (NotFound stays purged; a regression of 5b1e040a seen in wal-follow T1); E2E harness only: S9 accepts the d32a0896 retry wording and heals the cut on the third abort, r3-unreadable accepts the handover's own R3 reading as the new reading after the recovery. No change to handover, map, promotion or write paths."
       },
       "status": {
         "implemented": {

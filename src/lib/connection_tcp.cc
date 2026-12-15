@@ -88,6 +88,9 @@ connection_tcp::connection_tcp(const std::string& host, int port):
 		_connect_retry_wait(connection_tcp::connect_retry_wait),
 		_connect_timeout_ms(0),
 		_deadline_ms(0),
+		_request_tracking(false),
+		_request_window_ms(0),
+		_request_arrival_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
 		_open_failed_at_ms(0),
@@ -118,6 +121,9 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_in addr):
 		_connect_retry_wait(connection_tcp::connect_retry_wait),
 		_connect_timeout_ms(0),
 		_deadline_ms(0),
+		_request_tracking(false),
+		_request_window_ms(0),
+		_request_arrival_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
 		_open_failed_at_ms(0),
@@ -148,6 +154,9 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_un addr):
 		_connect_retry_wait(connection_tcp::connect_retry_wait),
 		_connect_timeout_ms(0),
 		_deadline_ms(0),
+		_request_tracking(false),
+		_request_window_ms(0),
+		_request_arrival_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
 		_open_failed_at_ms(0),
@@ -184,6 +193,21 @@ int connection_tcp::set_deadline_from_now(int ms) {
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	this->_deadline_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + (uint64_t)(ms > 0 ? ms : 0);
 	return 0;
+}
+
+// The first byte of a tracked request (served from the read buffer or just
+// reported readable by poll) is its arrival; with a window it arms the total
+// read deadline. Later reads of the same request keep both.
+void connection_tcp::_stamp_request_arrival() {
+	if (!this->_request_tracking || this->_request_arrival_ms != 0) {
+		return;
+	}
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	this->_request_arrival_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	if (this->_request_window_ms > 0 && this->_deadline_ms == 0) {
+		this->_deadline_ms = this->_request_arrival_ms + (uint64_t)this->_request_window_ms;
+	}
 }
 
 int connection_tcp::set_write_deadline_from_now(int ms) {
@@ -302,6 +326,9 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 	this->_errno = 0;
 
 	// internal buffer handling
+	if (this->_read_buf_len > 0) {
+		this->_stamp_request_arrival();
+	}
 	if (readline && this->_read_buf_len > 0) {
 		log_debug("reading from internal buffer (mode=readline, read_buf_len=%d)", this->_read_buf_len);
 		int len = 0;
@@ -390,6 +417,9 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 			delete[] *p;
 			*p = NULL;
 			return -1;
+		}
+		if (n > 0 && (ufds.revents & (POLLIN | POLLPRI))) {
+			this->_stamp_request_arrival();
 		}
 		if (n < 0 || !(ufds.revents & (POLLIN | POLLPRI))) {
 			this->_errno = errno;

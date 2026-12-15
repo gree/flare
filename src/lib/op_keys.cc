@@ -114,6 +114,13 @@ int op_keys::_run_server() {
 	map<string, storage::result> r_map;
 	map<string, vector<string> > s_map;
 	vector<string> key_list;
+	// W from arrival (0 = off): the one deadline of this whole request, as for
+	// op_get: a key whose W ran out waiting for a master / a source / a
+	// forward is an ERROR for the whole answer, never a miss. Nothing is
+	// written before every forward is in (or W expired), so no partial list
+	// precedes the error.
+	const uint64_t deadline = this->_cluster->request_deadline(this);
+	bool deadline_expired = false;
 
 	for (list<storage::entry>::iterator it = this->_entry_list.begin(); it != this->_entry_list.end(); it++) {
 		stats_object->increment_cmd_get();
@@ -122,10 +129,14 @@ int op_keys::_run_server() {
 		cluster::proxy_request r_proxy = this->_cluster->pre_proxy_read(this, *it, this->_parameter, q);
 		if (r_proxy == cluster::proxy_request_complete) {
 			q_map[it->key] = q;
+		} else if (r_proxy == cluster::proxy_request_error_deadline) {
+			log_warning("keys not served within %d msec of arrival (key=%s) -> SERVER_ERROR", this->_cluster->get_master_wait_ms(), it->key.c_str());
+			deadline_expired = true;
+			break;
 		} else if (r_proxy == cluster::proxy_request_error_enqueue) {
 			log_warning("proxy error (key=%s) -> continue processing (pretending not found)", it->key.c_str());
 			r_map[it->key] = storage::result_not_found;
-		} else if (r_proxy == cluster::proxy_request_error_partition || r_proxy == cluster::proxy_request_error_deadline) {
+		} else if (r_proxy == cluster::proxy_request_error_partition) {
 			log_warning("partition error (key=%s) -> continue processing (pretending not found)", it->key.c_str());
 			r_map[it->key] = storage::result_not_found;
 		} else {
@@ -146,6 +157,20 @@ int op_keys::_run_server() {
 			s_map[it->key] = tmp_list;
 			r_map[it->key] = storage::result_found;
 		}
+	}
+
+	// the answers of the forwards are awaited only until the deadline
+	if (!deadline_expired && deadline > 0) {
+		for (map<string, shared_queue_proxy_read>::iterator qi = q_map.begin(); qi != q_map.end(); qi++) {
+			if (!qi->second->sync_until(deadline)) {
+				log_warning("forward of keys not answered within %d msec of arrival (key=%s) -> SERVER_ERROR; the forward stays queued and its answer is dropped", this->_cluster->get_master_wait_ms(), qi->first.c_str());
+				deadline_expired = true;
+				break;
+			}
+		}
+	}
+	if (deadline_expired) {
+		return this->_send_result(result_server_error, "read unavailable");
 	}
 
 	for (list<storage::entry>::iterator it = this->_entry_list.begin(); it != this->_entry_list.end(); it++) {

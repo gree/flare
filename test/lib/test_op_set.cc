@@ -35,6 +35,15 @@
 #include "mock_cluster.h"
 #include <binary_request_header.h>
 
+#include <connection_tcp.h>
+
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <limits>
 #include <boost/lexical_cast.hpp>
 #include <boost/predef/other/endian.h>
@@ -406,6 +415,111 @@ namespace test_op_set
 		cl.set_node("localhost", 12121, cluster::role_master, cluster::state_prepare, 0, 1);
 		cut_assert_equal_boolean(false, cl.is_rebuild_pending_here(NULL));
 		cut_assert_equal_string("rebuild pending", op::rebuild_pending_message);
+	}
+
+	// ---- the request window on a REAL socket: the body of a set that does not
+	// arrive within W of the request's first byte fails the parse (the stream is
+	// left mid-request, so the connection is closed after the error), and no
+	// value is held for storing
+	namespace {
+		uint64_t mono_ms()
+		{
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+		}
+		struct slow_client {
+			int fd;
+			std::string head;
+			std::string trickle;
+			int every_ms;
+			pthread_t th;
+			bool started;
+			slow_client(int f, const std::string& h, const std::string& t, int every) : fd(f), head(h), trickle(t), every_ms(every), started(false)
+			{
+				signal(SIGPIPE, SIG_IGN);
+				started = (pthread_create(&th, NULL, &slow_client::run, this) == 0);
+			}
+			static void* run(void* p)
+			{
+				slow_client* c = static_cast<slow_client*>(p);
+				if (write(c->fd, c->head.data(), c->head.size()) < 0) return NULL;
+				for (size_t i = 0; i < c->trickle.size(); i++) {
+					usleep(c->every_ms * 1000);
+					if (write(c->fd, c->trickle.data() + i, 1) < 0) break;
+				}
+				return NULL;
+			}
+			~slow_client() { if (started) pthread_join(th, NULL); }
+		};
+	}
+
+	void test_parse_text_server_parameters_a_stalled_body_fails_at_w_from_the_first_byte()
+	{
+		int fds[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+		struct sockaddr_un un_addr;
+		memset(&un_addr, 0, sizeof(un_addr));
+		connection_tcp* t = new connection_tcp(fds[0], un_addr);
+		shared_connection c(t);
+		t->set_read_timeout(8000);
+		t->begin_request(800);
+		{
+			// the header line of " key 0 0 10", then the body never comes
+			slow_client cl(fds[1], " key 0 0 10\r\n", "", 0);
+			test_op_set op(c);
+			const uint64_t t0 = mono_ms();
+			cut_assert_equal_int(-1, op._parse_text_server_parameters());
+			const uint64_t took = mono_ms() - t0;
+			cut_assert_true(c->request_deadline_expired());
+			cut_assert_operator(took, <, (uint64_t)2000);
+			cut_assert_null(op._entry.data.get());
+		}
+		::close(fds[1]);
+	}
+
+	void test_parse_text_server_parameters_a_trickled_body_that_ends_after_w_is_refused()
+	{
+		int fds[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+		struct sockaddr_un un_addr;
+		memset(&un_addr, 0, sizeof(un_addr));
+		connection_tcp* t = new connection_tcp(fds[0], un_addr);
+		shared_connection c(t);
+		t->set_read_timeout(8000);
+		t->begin_request(800);
+		{
+			// 10 bytes + CRLF, one per 200 ms: every byte is inside the per-read timeout, the whole is past W
+			slow_client cl(fds[1], " key 0 0 10\r\n", "0123456789\r\n", 200);
+			test_op_set op(c);
+			const uint64_t t0 = mono_ms();
+			cut_assert_equal_int(-1, op._parse_text_server_parameters());
+			const uint64_t took = mono_ms() - t0;
+			cut_assert_true(c->request_deadline_expired());
+			cut_assert_operator(took, <, (uint64_t)1800);
+			cut_assert_null(op._entry.data.get());
+		}
+		::close(fds[1]);
+	}
+
+	void test_parse_text_server_parameters_a_body_inside_w_is_parsed()
+	{
+		int fds[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+		struct sockaddr_un un_addr;
+		memset(&un_addr, 0, sizeof(un_addr));
+		connection_tcp* t = new connection_tcp(fds[0], un_addr);
+		shared_connection c(t);
+		t->set_read_timeout(8000);
+		t->begin_request(3000);
+		{
+			slow_client cl(fds[1], " key 0 0 3\r\n", "abc\r\n", 100);
+			test_op_set op(c);
+			cut_assert_equal_int(0, op._parse_text_server_parameters());
+			cut_assert_false(c->request_deadline_expired());
+			cut_assert_equal_memory("abc", 3, op._entry.data.get(), 3);
+		}
+		::close(fds[1]);
 	}
 
 	void teardown()

@@ -81,6 +81,11 @@ protected:
 	// 0 = none). The per-read timeout bounds a silent peer; this bounds a
 	// peer that trickles bytes, for short requests such as an identity probe.
 	uint64_t						_deadline_ms;
+	// Client request window (connection::begin_request): the first byte of
+	// a request stamps _request_arrival_ms and arms _deadline_ms with it.
+	bool								_request_tracking;
+	int									_request_window_ms;
+	uint64_t						_request_arrival_ms;
 	// Opt-in WRITE bounds (0 = none: a peer that stays connected but stops
 	// reading blocks write() forever, as before). progress: the longest a
 	// write may wait without a single byte accepted; deadline: monotonic msec
@@ -197,6 +202,15 @@ public:
 	void clear_deadlines() { this->_deadline_ms = 0; this->_write_deadline_ms = 0; };
 	// Whole-request deadline, `ms` from now (applies to every read after it).
 	virtual int set_deadline_from_now(int ms);
+	virtual void begin_request(int window_ms) {
+		this->_request_tracking = true;
+		this->_request_window_ms = window_ms > 0 ? window_ms : 0;
+		this->_request_arrival_ms = 0;
+		this->_deadline_ms = 0;
+	};
+	virtual uint64_t request_arrival_ms() const { return this->_request_arrival_ms; };
+	virtual void release_request_deadline() { this->_request_tracking = false; this->_deadline_ms = 0; };
+	virtual bool request_deadline_expired() const { return this->_errno == -3; };
 	virtual int set_write_progress_timeout_ms(int ms) { this->_write_progress_timeout_ms = ms > 0 ? ms : 0; return 0; };
 	int get_write_progress_timeout_ms() const { return this->_write_progress_timeout_ms; };
 	virtual int set_write_deadline_from_now(int ms);
@@ -213,6 +227,7 @@ public:
 
 private:
 	int _open(string host, int port);
+	void _stamp_request_arrival();
 	int _add_read_buf(char* p, int len);
 	int _clear_read_buf();
 	int _add_write_buf(const char* p, int len);

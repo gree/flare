@@ -1079,11 +1079,11 @@ def judgeFaultLatency (c : Ctx) (name : String) (res? : Option LoadResult) (cont
     c.event s!"latency {name}: the load log could not be read"
     return some (unobservable s!"latency {name}: the load log could not be read")
   | some res =>
-    -- A write that waited the whole W and was answered SERVER_ERROR no_partition_available is the
-    -- product's bounded failure for these cuts (decision 2026-12-15, option A: the 20 s gate holds the
-    -- acknowledged requests; error replies stay with the error bounds). Only that kind is set apart;
-    -- an acknowledged request or any other error is still held to the class limit.
-    let ex : LatencyExemption := { label := "written-off after W (no_partition_available)", kinds := ["no_partition_available"] }
+    -- Decision 2026-12-15, option A: the 20 s gate holds the acknowledged requests; an error reply
+    -- (no_partition_available after W, a connect that times out against the cut master) is judged by
+    -- the suite's error bounds, which are unchanged, and is reported on the latency line (count, max).
+    -- Every acknowledged request is still held to the class limit.
+    let ex : LatencyExemption := { label := "error replies (judged by the error bounds)", anyError := true }
     let (st, line, viol) := latencyJudge name res (some ex) (latencyClassOfTest c.test)
     c.event line
     c.art "latency.txt" line

@@ -817,6 +817,53 @@ private def liftSeamOnLog (c : Ctx) (t0 : String) (file needle : String) (maxSec
       i := i + 1
     discard <| keeperSeamSet c file none
 
+/-- How long the `fail` seam of K4 may stay on: the lease is 15 s and the keeper's last accepted
+    renew is at most one keeper period (3 s) older than the arming, so a failure of at most 6 s
+    (this bound + one poll + the call that lifts it) leaves the keeper's own loss rule
+    (`LeaseKeeper.decide`: no accepted renew for the whole lease) 9 s away. -/
+def failSeamBoundMs : Nat := 5500
+
+/-- What `armSeamForFence` saw. -/
+structure FailArming where
+  /-- the arming point was reached and the seam was set -/
+  armed : Bool := false
+  /-- a fence refusal appeared in the log while the seam was on -/
+  refused : Bool := false
+  /-- how long the seam stood (ms) -/
+  heldMs : Nat := 0
+
+/-- K4's seam: set `file` only when the handover is just before its window fence (the first line of
+    `arms` seen in the operator's log: the successor's prewarm is over and V1 follows, or the
+    prewarm did not start and V1 is not delayed), and lift it at the earlier of the first fence
+    refusal after that and `failSeamBoundMs`. The failure is thereby never longer than the bound,
+    whenever the switch gets there. The task ends without arming when `stop` is set (the switch
+    ended) or after `maxSec` s. -/
+private def armSeamForFence (c : Ctx) (t0 : String) (file : String) (arms : List String)
+    (refusal : String) (stop : IO.Ref Bool) (maxSec : Nat := 300) : IO (Task (Except IO.Error FailArming)) :=
+  IO.asTask (prio := .dedicated) do
+    let idle : FailArming := {}
+    let mut i := 0
+    while i < maxSec * 4 do
+      if ← stop.get then return idle
+      let log ← operatorLog c t0
+      if arms.any (fun a => containsSubstr log a) then
+        let before := (log.splitOn refusal).length
+        let t1 ← IO.monoMsNow
+        if !(← keeperSeamSet c file (some "1")) then
+          discard <| keeperSeamSet c file none
+          return idle
+        let mut refused := false
+        while !refused && (← IO.monoMsNow) - t1 < failSeamBoundMs do
+          IO.sleep 100
+          let now := (← operatorLog c t0).splitOn refusal
+          refused := now.length > before
+        discard <| keeperSeamSet c file none
+        let heldMs := (← IO.monoMsNow) - t1
+        return ({ armed := true, refused, heldMs } : FailArming)
+      IO.sleep 250
+      i := i + 1
+    return idle
+
 /-- the `WINDOW TIMING API:` account lines of the log -/
 private def accountLines (log : String) : List String :=
   (log.splitOn "\n").filter fun l => containsSubstr l "WINDOW TIMING API: " && containsSubstr l "serial API round(s)"
@@ -831,6 +878,8 @@ private def keeperCommon (c : Ctx) (t0 : String) : IO (Option String) := do
   let superseded := lines.filter fun l => containsSubstr l "superseded"
   if !halted.isEmpty then return some s!"a handover was HALTED: {halted.take 2}"
   if !superseded.isEmpty then return some s!"the leader was superseded in a run with no second leader: {superseded.take 2}"
+  let lost := lines.filter fun l => containsSubstr l "LOST LEASE"
+  if !lost.isEmpty then return some s!"the operator lost its lease and exited (a test seam stayed on past the lease): {lost.take 2}"
   if (← masterCount c) > 1 then return some "two pods answer own_role master"
   return none
 
@@ -877,7 +926,12 @@ def keeperStoppedTest (c : Ctx) : IO TestResult := do
     shorter stall (5 s) is a valid proof with 9+ s left and legitimately lets the window run, so
     the stall is 11 s. The fence cannot prove the lease, so no window opens (nothing is
     published before V1); when the stall is lifted the handover completes. Nothing is published on
-    an unproven lease and no authority is duplicated. -/
+    an unproven lease and no authority is duplicated.
+    This cannot lose the lease the way K4 did: the keeper is stopped (`keeperRenewOnce` answers
+    renewed without a call, so its last accepted renew keeps advancing and `LeaseKeeper.decide`
+    never sees a failure), and the stall holds only the fence's own renew call (`renewConfirmed`),
+    one call of 11 s on the pass's thread, lifted when it is seen, far inside the 15 s lease and the
+    180 s pass deadline. -/
 def keeperStallTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
   keeperSeamClear c
@@ -903,25 +957,36 @@ def keeperStallTest (c : Ctx) : IO TestResult := do
     return .pass
   | r => return r
 
-/-- (4) A RENEW FAILURE shorter than the lease: every renew (keeper and fence) answers failed until
-    the window's fence has been refused. The view drops, no action stands on it, the fence is not held; after the failure ends
-    the handover completes with no loss. -/
+/-- (4) A RENEW FAILURE shorter than the lease: every renew (keeper and fence) answers failed from
+    just before the window's fence until the fence has been refused, or 5.5 s at the most. The view
+    drops, no action stands on it, the fence is not held; after the failure ends the handover
+    completes with no loss.
+    The seam is armed from the operator's log, not at the test's start: the switch begins only
+    after a 120 s control with no operation, and a seam set at the start outlived the 15 s lease
+    (the operator exited `LOST LEASE`, 7a721829). A switch that never reaches the fence while the
+    seam is on is an unexercised scenario and fails with that reason. -/
 def keeperFailTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
   keeperSeamClear c
-  if !(← keeperSeamSet c "fail" (some "1")) then return .fail "the keeper seam could not be set"
-  -- lifted when the window's fence was refused for the failed renew (not by a timer: the switch
-  -- reaches the fence later than any fixed delay, and the keeper restores the view once lifted)
-  let lifter ← liftSeamOnLog c t0 "fail" "authority NOT confirmed"
+  let stop ← IO.mkRef false
+  let arming ← armSeamForFence c t0 "fail"
+    ["PREWARM finished after", "PREWARM not started"] "authority NOT confirmed" stop
   let r ← switchTest c .deleteMaster
-  discard <| IO.wait lifter
+  stop.set true
+  let a ← match ← IO.wait arming with
+    | .ok a => pure a
+    | .error _ => pure ({} : FailArming)
   keeperSeamClear c
   match r with
   | .pass =>
     if let some why ← keeperCommon c t0 then return .fail why
     let log ← operatorLog c t0
     let refused := (log.splitOn "\n").filter fun l => containsSubstr l "authority NOT confirmed" || containsSubstr l "the lease is not confirmed"
-    c.art "keeper.txt" s!"fence refusals {refused.length}"
+    c.art "keeper.txt" s!"fail seam armed {a.armed}, on for {a.heldMs} ms, fence refused while on {a.refused}; fence refusals {refused.length}"
+    if !a.armed then
+      return .fail "not exercised: the switch never reached the point just before the window's fence (no prewarm line in the operator's log), so the fail seam was never set"
+    if !a.refused then
+      return .fail s!"not exercised: no fence was refused in the {a.heldMs} ms the fail seam was on (the window's fence was not reached within the bound that keeps the failure shorter than the lease)"
     if refused.isEmpty then return .fail "no fence refused while every renew failed"
     return .pass
   | r => return r

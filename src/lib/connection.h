@@ -80,8 +80,10 @@ public:
 	// and a write that does not finish by then resets the connection whatever
 	// is left unsent. If W <= R there is no reserve (reply_reserve_for = 0):
 	// the deadline is arrival + W and the reset at arrival + W is the only end.
-	// (No byte accepted for W also resets it, for every reply of a tracked
-	// request; that progress bound is not a deadline.)
+	// EVERY reply of a tracked request (W > 0), not only the terminal error,
+	// ends by arrival + W: a reply not fully written by then, however much
+	// progress it made, resets the connection and nothing more of it is
+	// written (so a partial get value is never followed by END).
 	// clear_reply_deadline() when the reply is out.
 	static const int reply_reserve_ms = 50;
 	static int reply_reserve_for(int window_ms) { return window_ms > reply_reserve_ms ? reply_reserve_ms : 0; }

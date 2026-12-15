@@ -692,22 +692,29 @@ int connection_tcp::write(const char* p, int bufsiz, bool buffered) {
 	this->_errno = 0;
 
 	// opt-in write bounds (see _write_progress_timeout_ms): -4 = no progress
-	// for the progress timeout, -5 = the total write deadline passed
-	// a client request with a window W (connection::begin_request) bounds its
-	// reply too: no byte accepted for W closes the connection (a reply that
-	// is making progress is never cut by a total bound)
-	int progress_ms = this->_write_progress_timeout_ms;
-	if (progress_ms <= 0 && this->_request_tracking && this->_request_window_ms > 0) {
-		progress_ms = this->_request_window_ms;
+	// for the progress timeout, -5 = the total write deadline passed.
+	// A client request with a window W (connection::begin_request) bounds
+	// EVERY reply by the absolute end arrival + W (exactly, no slack): a reply
+	// not fully written by then resets the connection, a reply that is making
+	// progress is cut too. What is left of a reply is never written after it
+	// (no END after a partial value), so the client observes a complete reply
+	// or the reset, within W of its first byte.
+	const int progress_ms = this->_write_progress_timeout_ms;
+	uint64_t hard_ms = this->_write_deadline_ms;
+	if (this->_request_tracking && this->_request_window_ms > 0 && this->_request_arrival_ms > 0) {
+		const uint64_t end_ms = this->_request_arrival_ms + (uint64_t)this->_request_window_ms;
+		if (hard_ms == 0 || end_ms < hard_ms) {
+			hard_ms = end_ms;
+		}
 	}
-	const bool bounded = progress_ms > 0 || this->_write_deadline_ms > 0;
+	const bool bounded = progress_ms > 0 || hard_ms > 0;
 	uint64_t last_progress_ms = bounded ? monotonic_ms_now() : 0;
 	int written = 0;
 	while (written < bufsiz) {
 		if (bounded) {
 			const uint64_t now = monotonic_ms_now();
 			int bound_errno = 0;
-			if (this->_write_deadline_ms > 0 && now >= this->_write_deadline_ms) {
+			if (hard_ms > 0 && now >= hard_ms) {
 				bound_errno = -5;
 				log_warning("write deadline exceeded (%d of %d bytes written) -> closing socket", written, bufsiz);
 			} else if (progress_ms > 0 && now >= last_progress_ms + (uint64_t)progress_ms) {
@@ -747,8 +754,8 @@ int connection_tcp::write(const char* p, int bufsiz, bool buffered) {
 						const int left = until > now ? (int)(until - now) : 0;
 						if (left < wait_ms) wait_ms = left;
 					}
-					if (this->_write_deadline_ms > 0) {
-						const int left = this->_write_deadline_ms > now ? (int)min<uint64_t>(this->_write_deadline_ms - now, 0x7fffffff) : 0;
+					if (hard_ms > 0) {
+						const int left = hard_ms > now ? (int)min<uint64_t>(hard_ms - now, 0x7fffffff) : 0;
 						if (left < wait_ms) wait_ms = left;
 					}
 				}

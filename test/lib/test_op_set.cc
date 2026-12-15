@@ -40,6 +40,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -568,15 +569,16 @@ namespace test_op_set
 
 		// the server side of one request: reads it, answers it by `mode`
 		struct reply_server {
-			enum { stalled_body, big_normal_reply, big_terminal_reply, small_reply };
+			enum { stalled_body, big_normal_reply, big_terminal_reply, small_reply, get_like_reply };
 			int mode;
 			int window_ms;
 			size_t big;
 			int sfd;
 			int write_result;
+			int delay_ms;		// dispatch time: after the request is read, before the reply
 			pthread_t th;
 			bool started;
-			reply_server(int m, int w, size_t b, int fd) : mode(m), window_ms(w), big(b), sfd(fd), write_result(0), started(false)
+			reply_server(int m, int w, size_t b, int fd, int delay = 0) : mode(m), window_ms(w), big(b), sfd(fd), write_result(0), delay_ms(delay), started(false)
 			{
 				started = (pthread_create(&th, NULL, &reply_server::run, this) == 0);
 			}
@@ -600,7 +602,22 @@ namespace test_op_set
 					const int n = t->readline(&line);
 					delete[] line;
 					if (n <= 0) return NULL;
-					if (s->mode == big_normal_reply) {
+					if (s->delay_ms > 0) {
+						usleep(s->delay_ms * 1000);
+					}
+					if (s->mode == get_like_reply) {
+						// as op_get: header, value, END in separate writes; a
+						// write that fails (the deadline) ends the reply, END
+						// is never written after it
+						const string value(s->big, 'x');
+						char head[64];
+						snprintf(head, sizeof(head), "VALUE a 0 %d\r\n", (int)s->big);
+						if (t->write(head, strlen(head)) >= 0 && t->write(value.data(), value.size()) >= 0) {
+							s->write_result = t->write("END\r\n", 5);
+						} else {
+							s->write_result = -1;
+						}
+					} else if (s->mode == big_normal_reply) {
 						const string reply(s->big, 'x');
 						s->write_result = t->write(reply.data(), reply.size());
 					} else if (s->mode == big_terminal_reply) {
@@ -695,14 +712,11 @@ namespace test_op_set
 		cut_assert_operator(took, <=, (uint64_t)w + sched_tol_ms, cut_message("client saw the end after %llu ms (W %d)", (unsigned long long)took, w));
 	}
 
-	void test_client_that_stops_reading_a_normal_reply_is_cut_by_the_progress_bound()
+	void test_client_that_stops_reading_a_normal_reply_is_reset_within_w_of_its_request()
 	{
 		// a tiny receive / send buffer and an 8 MB reply: the reply cannot be
-		// taken, the server must close on its own (a reset the client sees).
-		// The bound of a normal reply is "no byte accepted for W", counted from
-		// the moment the send buffer is full: it is not a deadline from the
-		// request, so only the upper bound W + the server's work (here the
-		// request read and the buffer fill, well under 500 ms) is asserted.
+		// taken, the server resets on its own at arrival + W (a reply is bounded
+		// from the request, not from the last accepted byte)
 		tcp_pair pair(4096, 4096);
 		cut_assert_operator(pair.sfd, >=, 0);
 		reply_server srv(reply_server::big_normal_reply, 800, 8 * 1024 * 1024, pair.sfd);
@@ -714,10 +728,131 @@ namespace test_op_set
 		const uint64_t t1 = wait_connection_end(pair.cfd, 6000, ended);
 		cut_assert_true(ended);
 		cut_assert_operator(t1 - t0, >=, (uint64_t)700);
-		cut_assert_operator(t1 - t0, <, (uint64_t)(800 + 500), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
+		cut_assert_operator(t1 - t0, <=, 800 + sched_tol_ms, cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
 		pthread_join(srv.th, NULL);
 		srv.started = false;
 		cut_assert_equal_int(-1, srv.write_result);
+	}
+
+	namespace {
+		// a client that does make progress, slowly: reads `chunk` bytes every
+		// `pause_ms` until the connection ends; the time of the end and how it ended
+		struct slow_reader_result {
+			bool ended;
+			bool reset;
+			uint64_t end_ms;
+			string data;
+			slow_reader_result() : ended(false), reset(false), end_ms(0) { }
+		};
+		slow_reader_result read_slowly(int fd, int chunk, int pause_ms, int timeout_ms)
+		{
+			slow_reader_result r;
+			const uint64_t until = mono_ms() + timeout_ms;
+			char buf[8192];
+			while (mono_ms() < until) {
+				struct pollfd pfd;
+				pfd.fd = fd;
+				pfd.events = POLLIN;
+				pfd.revents = 0;
+				if (poll(&pfd, 1, 50) <= 0) continue;
+				const ssize_t n = read(fd, buf, chunk < (int)sizeof(buf) ? chunk : (int)sizeof(buf));
+				if (n > 0) {
+					r.data.append(buf, n);
+					usleep(pause_ms * 1000);
+					continue;
+				}
+				if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+				r.ended = true;
+				r.reset = n < 0 && errno == ECONNRESET;
+				break;
+			}
+			r.end_ms = mono_ms();
+			return r;
+		}
+	}
+
+	void test_slow_but_progressing_reader_of_a_large_get_reply_is_reset_by_w_without_end()
+	{
+		// the reader takes 4 KB every 5 ms (it never stalls) but the 4 MB value
+		// needs far more than W: the reply is cut at arrival + W by a reset, the
+		// value is partial and END (written after the value) never follows it
+		const size_t big = 4 * 1024 * 1024;
+		tcp_pair pair(4096, 4096);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::get_like_reply, 800, big, pair.sfd);
+		pair.sfd = -1;
+		const uint64_t t0 = mono_ms();
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		const slow_reader_result r = read_slowly(pair.cfd, 4096, 5, 6000);
+		cut_assert_true(r.ended);
+		cut_assert_true(r.reset, cut_message("the end was not a reset"));
+		cut_assert_operator(r.end_ms - t0, <=, 800 + sched_tol_ms, cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(r.end_ms - t0)));
+		cut_assert_operator(r.data.size(), >, (size_t)0, cut_message("the reader made no progress"));
+		cut_assert_operator(r.data.size(), <, big);
+		cut_assert_true(r.data.find("END") == string::npos, cut_message("a partial value was followed by END"));
+		pthread_join(srv.th, NULL);
+		srv.started = false;
+		cut_assert_equal_int(-1, srv.write_result);
+	}
+
+	void test_reply_after_a_dispatch_of_w_minus_r_still_ends_by_w()
+	{
+		// the dispatch used W - R (750 of 800 ms), the reply is large and read
+		// slowly: it gets what is left of W, then the reset
+		const int w = 800;
+		const int dispatch = w - connection::reply_reserve_ms;
+		tcp_pair pair(4096, 4096);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::get_like_reply, w, 4 * 1024 * 1024, pair.sfd, dispatch);
+		pair.sfd = -1;
+		const uint64_t t0 = mono_ms();
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		const slow_reader_result r = read_slowly(pair.cfd, 4096, 5, 6000);
+		cut_assert_true(r.ended);
+		cut_assert_operator(r.end_ms - t0, <=, (uint64_t)w + sched_tol_ms, cut_message("client saw the end after %llu ms (W %d)", (unsigned long long)(r.end_ms - t0), w));
+		cut_assert_true(r.data.find("END") == string::npos);
+		pthread_join(srv.th, NULL);
+		srv.started = false;
+		cut_assert_equal_int(-1, srv.write_result);
+	}
+
+	void test_small_reply_after_a_dispatch_of_w_minus_r_is_complete_by_w()
+	{
+		const int w = 800;
+		tcp_pair pair(0, 0);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::small_reply, w, 0, pair.sfd, w - connection::reply_reserve_ms);
+		pair.sfd = -1;
+		const uint64_t t0 = mono_ms();
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		string out;
+		cut_assert_true(read_to_end(pair.cfd, out, 6000));
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_equal_string("END\r\n", out.c_str());
+		cut_assert_operator(took, <=, (uint64_t)w + sched_tol_ms, cut_message("reply after %llu ms (W %d)", (unsigned long long)took, w));
+	}
+
+	void test_window_off_does_not_cut_a_slow_progressing_reader()
+	{
+		// W = 0: the same slow reader gets the whole get reply, END included
+		const size_t big = 1024 * 1024;
+		tcp_pair pair(4096, 4096);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::get_like_reply, 0, big, pair.sfd);
+		pair.sfd = -1;
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		const slow_reader_result r = read_slowly(pair.cfd, 65536, 1, 30000);
+		cut_assert_true(r.ended);
+		cut_assert_false(r.reset);
+		cut_assert_operator(r.data.size(), >=, big);
+		cut_assert_equal_string("END\r\n", r.data.substr(r.data.size() - 5).c_str());
+		pthread_join(srv.th, NULL);
+		srv.started = false;
+		cut_assert_equal_int(5, srv.write_result);
 	}
 
 	void test_terminal_error_to_a_client_that_stops_reading_is_reset_within_w_of_its_request()

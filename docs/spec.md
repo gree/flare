@@ -66,49 +66,72 @@ API cannot be reached.
     p50, so a wait of seconds is not normal; the 2 s line below is a
     compromise set after a switch that stalled clients for about 90 s
     (user, 2026-12-11 and 2026-12-15).
-    *Measurement.* Every request is timed as the web client sees it: from the
-    start of the connect (web clients connect per use) to the reply, for get,
-    set and delete, each on a new connection. Each operation is measured with
-    a steady-state control of the same load and operation mix (no switch).
-    Reported per operation: p50, p95, p99, max, the number of requests over
-    100 ms, and the difference to the control at each of those percentiles.
-    *Invariant, apart from latency.* A read of a key whose write was
-    acknowledged returns that value (no false miss, no older value), and an
-    acknowledged write is never lost in a planned switch, even when the switch
-    is aborted.
+    *Measurement.* Every request is timed as the web client sees it, on a new
+    connection per request (web clients connect per use): from the start of
+    the connect to the complete protocol reply (for a get, the whole value
+    and `END`; for a set or delete, the status line). A request that fails is
+    timed to its terminal error reply, the close or reset of the connection,
+    or the client's own timeout, whichever comes first. get, set and delete
+    are measured and judged **per operation**, each against a steady-state
+    control of the same load and operation mix with no switch. Reported per
+    operation: p50, p95, p99, max, the number of requests over 100 ms, and the
+    difference to the control at each of those percentiles.
+    *Invariants, apart from latency.*
+    - No acknowledged write is lost in a planned switch, with or without a
+      fault during it (14a and 14b), and when the switch is aborted.
+      Requirement 7 (loss accepted) applies only to failures that are not
+      part of a planned switch.
+    - Read-after-write: a get that starts after the acknowledgement of a
+      write to a key, on a key with no expiry (or before it expires) and with
+      no later write or delete of that key by anyone, returns exactly the
+      acknowledged value: no false miss, no older value. Test keys are unique
+      per writer so that the condition holds.
+    - At no time may two servers accept writes for the same partition: at
+      most one server applies client writes of a partition as its master
+      (requirements 2, 3 and 13).
     a. *Planned switch, healthy* (the operator and the Kubernetes API answer
        normally; no injected fault), for every planned operation (pod delete,
        drain and cordon, rolling update and helm upgrade, operator and
        StatefulSet rolled together), in the switch configuration the
-       deployment runs, on PVC and on tmpfs:
-       - hard line: an acknowledged request answered after **2 s** fails the
-         operation;
-       - goal: the increase over the control is at most about **300 ms** at
-         the reported percentiles. 300 ms is the web request's own p50, used
-         as the yardstick for acceptable added delay; it is not a percentile
-         the switch must reach;
+       deployment runs, on PVC and on tmpfs, per operation:
+       - hard line: every valid request (get, set, delete, a get that finds
+         no key included) gets its complete successful reply within **2 s**,
+         or the operation fails;
+       - goal: the **p99** of the request time is at most about **300 ms**
+         above the control's p99; p50, p95 and max and their differences are
+         reported, not judged. 300 ms is the web request's own p50, used as
+         the yardstick for acceptable added delay;
        - preparation before the old master stops taking writes (warming the
          successor's page cache, draining the forward backlog) competes for
-         the old master's disk, CPU and page cache: the request quality during
-         preparation is measured against the same lines, and a preparation
-         that degrades it beyond them is stopped before the switch.
-    b. *Fault during a switch* (a network cut, an operator stop or leader
-       change, a failed status write, a slow or held successor, an API stall):
-       every request that reached a flare server gets a reply (acknowledgement
-       or an error of c) within **W = 20 s** of its arrival, whatever it waits
-       for (a master to appear, a forward, a lock held by a map change); no
-       halt other than the documented ones; never two masters.
+         the old master's disk, CPU and page cache. While it runs, the old
+         master's request time is sampled in 1 s windows; when the p99 of a
+         window exceeds the control's p99 by more than 300 ms in 3
+         consecutive windows, or any request exceeds 2 s, the preparation is
+         stopped and the switch (V1) does not start until it has stopped.
+    b. *Fault during a switch* (a network cut between flare servers, an
+       operator stop or leader change, a failed status write, a slow or held
+       successor, an API stall; the fault-injection suites of 15): every
+       request that reached a flare server is answered by that server
+       (acknowledgement or an error of c) within **W = 20 s** of its arrival,
+       whatever it waits for (a master to appear, a forward, a lock held by a
+       map change); no halt other than the documented ones; the invariants
+       above hold.
     c. The error replies a client may see because of a switch are
        `SERVER_ERROR no partition available` (W ran out) and connection errors
-       to a server that is gone. *Exception, kept apart from a and b:* a
-       connect to an address the network black-holes never reaches a server;
-       it ends with the client's own timeout (Tc = 30 s).
+       to a server that is gone. *Network exceptions, kept apart from a and
+       b:* when the path between the client and the server is cut, flare
+       cannot bound what the client sees. A connect that never reaches a
+       server, and a request or reply lost on a cut path after the connect,
+       both end with the client's own timeout (Tc = 30 s); the server-side
+       bound W of b still holds for what reached it.
 15. **Verification of 14.** Every switch E2E suite judges each request
-    against 14a or 14b. A suite is judged by 14b only when it injects a fault;
-    the list of those suites, with the fault each injects, is kept in one
-    place (`faultInjectionSuites`). A new fault scenario is added there with
-    its reason; a healthy one never is. Each verdict names the clause it
-    checks.
+    against 14a or 14b, and every suite checks the invariants. A suite is
+    judged by 14b only when it injects one of the faults of 14b; the list of
+    those suites, with the fault each injects, is kept in one place
+    (`faultInjectionSuites`). A new fault scenario is added there with its
+    reason; a healthy one never is. A request that only failed because the
+    test cut the client's own path is counted under the network exception of
+    14c and reported apart. Each verdict names the clause it checks.
 
 ## Rules in normal operation {#normal}
 

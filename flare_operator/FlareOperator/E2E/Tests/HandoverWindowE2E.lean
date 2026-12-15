@@ -804,6 +804,19 @@ private def keeperSeamSet (c : Ctx) (file : String) (content : Option String) : 
 private def keeperSeamClear (c : Ctx) : IO Unit :=
   discard <| inOperator c s!"rm -f {keeperDir}/stop {keeperDir}/fail {keeperDir}/stall"
 
+/-- Lift a keeper seam only once the operator's log shows the seam was reached by the call the
+    window depends on (`needle`), or after `maxSec` s so a missed seam cannot hang the switch.
+    A timer cannot do this: the switch reaches the window's fence some seconds after it starts,
+    and a seam lifted before that point is never exercised. -/
+private def liftSeamOnLog (c : Ctx) (t0 : String) (file needle : String) (maxSec : Nat := 150) : IO (Task (Except IO.Error Unit)) :=
+  IO.asTask (prio := .dedicated) do
+    let mut i := 0
+    while i < maxSec do
+      if containsSubstr (← operatorLog c t0) needle then break
+      IO.sleep 1000
+      i := i + 1
+    discard <| keeperSeamSet c file none
+
 /-- the `WINDOW TIMING API:` account lines of the log -/
 private def accountLines (log : String) : List String :=
   (log.splitOn "\n").filter fun l => containsSubstr l "WINDOW TIMING API: " && containsSubstr l "serial API round(s)"
@@ -868,10 +881,8 @@ def keeperStallTest (c : Ctx) : IO TestResult := do
   if !(← keeperSeamSet c "stop" (some "1")) then return .fail "the keeper seam could not be set"
   IO.sleep 8000
   if !(← keeperSeamSet c "stall" (some "5000")) then return .fail "the keeper seam could not be set"
-  let lifter ← IO.asTask (prio := .dedicated) do
-    -- short of the lease's remaining time (the view was 8 s old: 7 s of the 15 s are left)
-    IO.sleep 3000
-    discard <| keeperSeamSet c "stall" none
+  -- lifted when a renew of the window's fence has stalled (the keeper is stopped: only the fence renews)
+  let lifter ← liftSeamOnLog c t0 "stall" "lease renew stalled"
   let r ← switchTest c .deleteMaster
   discard <| IO.wait lifter
   keeperSeamClear c
@@ -889,16 +900,16 @@ def keeperStallTest (c : Ctx) : IO TestResult := do
     return .pass
   | r => return r
 
-/-- (4) A RENEW FAILURE shorter than the lease: every renew (keeper and fence) answers failed for
-    6 s. The view drops, no action stands on it, the fence is not held; after the failure ends
+/-- (4) A RENEW FAILURE shorter than the lease: every renew (keeper and fence) answers failed until
+    the window's fence has been refused. The view drops, no action stands on it, the fence is not held; after the failure ends
     the handover completes with no loss. -/
 def keeperFailTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
   keeperSeamClear c
   if !(← keeperSeamSet c "fail" (some "1")) then return .fail "the keeper seam could not be set"
-  let lifter ← IO.asTask (prio := .dedicated) do
-    IO.sleep 6000
-    discard <| keeperSeamSet c "fail" none
+  -- lifted when the window's fence was refused for the failed renew (not by a timer: the switch
+  -- reaches the fence later than any fixed delay, and the keeper restores the view once lifted)
+  let lifter ← liftSeamOnLog c t0 "fail" "authority NOT confirmed"
   let r ← switchTest c .deleteMaster
   discard <| IO.wait lifter
   keeperSeamClear c

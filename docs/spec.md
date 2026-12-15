@@ -61,6 +61,106 @@ API cannot be reached.
     so a node that claims master under a node_map version other than the one
     the operator sent is detected and treated as down (user decision,
     2026-10-31).
+14. **Web access quality during a switch.** flare serves web services; what
+    counts is what one web request sees. A web request takes about 300 ms at
+    p50, so a wait of seconds is not normal; the 2 s line below is a
+    compromise set after a switch that stalled clients for about 90 s
+    (user, 2026-12-11 and 2026-12-15).
+    *Measurement.* Every request is timed as the web client sees it, on a new
+    connection per request (web clients connect per use): from the start of
+    the connect to the complete protocol reply (for a get, the whole value
+    and `END`; for a set or delete, the status line). A request that fails is
+    timed to its terminal error reply, the close or reset of the connection,
+    or the client's own timeout, whichever comes first. get, set and delete
+    are measured and judged **per operation**, each against a steady-state
+    control of the same load and operation mix with no switch. Reported per
+    operation: p50, p95, p99, max, the number of requests over 100 ms, and the
+    difference to the control at each of those percentiles.
+    *Invariants, apart from latency.*
+    - No acknowledged write is lost in a planned switch, with or without a
+      fault during it (14a and 14b), and when the switch is aborted.
+      Requirement 7 (loss accepted) applies only to failures that are not
+      part of a planned switch.
+    - Read-after-write: a get that starts after the acknowledgement of a
+      write to a key, on a key with no expiry (or before it expires) and with
+      no later write or delete of that key by anyone, returns exactly the
+      acknowledged value: no false miss, no older value. Test keys are unique
+      per writer so that the condition holds.
+    - At no time may two servers accept writes for the same partition: at
+      most one server applies client writes of a partition as its master
+      (requirements 2, 3 and 13).
+    a. *Planned switch, healthy* (the operator and the Kubernetes API answer
+       normally; no injected fault), for every planned operation (pod delete,
+       drain and cordon, rolling update and helm upgrade, operator and
+       StatefulSet rolled together), in the switch configuration the
+       deployment runs, on PVC and on tmpfs, per operation:
+       - hard line: for every valid request (get, set, delete, a get that
+         finds no key included) the web client observes its complete
+         successful reply within **2 s** of the request start (connect
+         included). An error reply, a close or a reset in a healthy planned
+         switch fails the operation however soon it comes, and so does any
+         request still unanswered at 2 s; only the network exceptions of c are
+         kept apart;
+       - goal: the switch is as short as the protocol safely allows. A
+         request that arrives while the partition has no master waits at most
+         the master-absent window, so the window is the added delay to bound.
+         Its floor is the serial Kubernetes API round trips inside it (about
+         200 ms each in production) plus the flare messages (tens of ms):
+         every switch reports the window, the number of serial API calls in
+         it and the time of each, and the work is to move API calls out of the
+         window where that is safe (user, 2026-12-15: as short as possible;
+         what cannot be done safely is not done). The web request's own p50
+         (about 300 ms) is the yardstick for what "short" means. p50, p95,
+         p99, max and their differences to the control are reported;
+       - preparation before the old master stops taking writes (warming the
+         successor's page cache, draining the forward backlog) competes for
+         the old master's disk, CPU and page cache. While it runs, the old
+         master's request time is sampled in 1 s windows. A window counts only
+         when it holds at least 100 requests; windows with fewer are merged
+         with the following ones (up to 5 s) until they do, and if no valid
+         window forms within 5 s the quality is unknown and the preparation is
+         stopped. When the p99 of 3 consecutive valid windows exceeds the
+         control's p99 by more than 300 ms, or any request exceeds 2 s, the
+         preparation is stopped, and the switch (V1) does not start until it
+         has stopped.
+    b. *Fault during a switch* (a network cut between flare servers, an
+       operator stop or leader change, a failed status write, a slow or held
+       successor, an API stall; the fault-injection suites of 15): the web
+       client observes, within **W = 20 s** of the start of its request
+       (connect included), a complete reply or a terminal error (an error
+       reply of c, or the close or reset of its connection) — whatever the
+       request waits for (a master to appear, a forward, a lock held by a map
+       change) and also when the server it reached stops (an operator or
+       flared stop). Inside flare the same W is counted from the request's
+       arrival at a server — the first byte of the request read from the
+       connection (for a kept-open connection, the first byte after the
+       previous reply, not the idle time before it) — and bounds every wait
+       there: the reads of the rest of the command line, header and body
+       (a slow or stalled client included), the dispatch, the wait for a
+       master, forwards and locks; no halt other than the documented ones;
+       the invariants above hold. (Implementation status: the waits after
+       the request is parsed are bounded in PR #245; the reads before and
+       during parsing and the `keys` forward are tracked separately.)
+    c. The error replies a client may see because of a switch are
+       `SERVER_ERROR no partition available` (a write: W ran out),
+       `SERVER_ERROR read unavailable` (a read: W ran out; never a miss or an
+       older value instead), `SERVER_ERROR request timeout` followed by the
+       close of the connection (the request itself did not arrive completely
+       within W: nothing of it is applied) and connection errors to a server
+       that is gone. *Network exceptions, kept apart from a and
+       b:* when the path between the client and the server is cut, flare
+       cannot bound what the client sees. A connect that never reaches a
+       server, and a request or reply lost on a cut path after the connect,
+       both end with the client's own timeout (Tc = 30 s); the server-side
+       bound W of b still holds for what reached it.
+15. **Verification of 14.** Every switch E2E suite judges each request
+    against 14a or 14b, and every suite checks the invariants. A suite is
+    judged by 14b only when it injects one of the faults of 14b; the list of
+    those suites, with the fault each injects, is kept in one place
+    (`faultInjectionSuites`). A new fault scenario is added there with its
+    reason; a healthy one never is. A request that only failed because the
+    test cut the client's own path is counted under the network exception of
+    14c and reported apart. Each verdict names the clause it checks.
 
 ## Rules in normal operation {#normal}
 

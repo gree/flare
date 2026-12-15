@@ -161,6 +161,12 @@ Proposals (cost / risk):
   deletion (disk grows with compaction for the whole transfer) are not measured.
 * fsync spikes at the switch were not measured (the harness does not sample them).
 
+## Status of fix 2 (successor prewarm)
+
+Implemented on `feat/successor-prewarm`: `docs/successor-prewarm.md` (flared `prewarm start|cancel|status`, the operator's
+step before V1 with a 60 s bound, measurement and the 195 MB/s model). Option A was chosen over C; the new master's disk
+reads in the 60 s after the switch fell from 0.86–1.25 GB to 0.34 GB (2 GB budget) and 0 (all data).
+
 ## Ranked fixes
 
 | # | fix | expected gain (production, estimate) | cost | risk |

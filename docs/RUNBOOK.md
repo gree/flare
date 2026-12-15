@@ -917,6 +917,20 @@ The integrity check is unchanged: the receiver verifies each file's CRC before i
   disk has room; `rocksdb_snapshot_bwlimit` in `stats` shows the value in force.
 * The same limiter now also governs the snapshot-push sender (cross-cluster seed).
 
+## A planned switch waits up to 60 s: the successor prewarm {#successor-prewarm}
+
+Before V1 of a planned handover (rolling, node move, serving off, node guard) the operator sends `prewarm start 0 60000`
+to the successor and holds V1 until the run is done or 60 s have passed (the old master keeps serving). The successor
+reads its SST/blob files into the page cache at 50 MB/s, within the smaller of the block cache size and its free memory
+(less 256 MB), skipping pages already cached. Operator log, one line each: `HANDOVER p<N> PREWARM issued …` and
+`PREWARM finished | TIMED OUT (cancelled) after <ms> ms …` with the bytes read; after a cancel V1 waits (≤ 2 s) until the
+successor's run is observed stopped, and `PREWARM STOP NOT CONFIRMED …` /
+`flare_operator_prewarm_stop_unconfirmed_total` say it was not (then at most one 256 KB read can overlap the window).
+A flared that cannot observe its free memory refuses the prewarm (`prewarm_memory_unknown`). It never runs on a failover, and a
+successor that cannot be asked does not delay V1. There is no switch to turn it off; the wait is bounded. By hand:
+`prewarm status | cancel | start <budget_mb> <deadline_ms> [<rate_kbps>]` on a flared (`STAT prewarm_*`). Details and limits
+(the hot set larger than what 60 s reads): `docs/successor-prewarm.md`.
+
 ## A replica's rebuild parked on `no_space` (tmpfs) {#rebuild-no-space}
 
 **What you see.** The operator now handles the usual case itself. You see:

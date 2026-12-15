@@ -2298,6 +2298,11 @@ read_retry:
  *	@todo fix performance issue
  */
 cluster::proxy_request cluster::pre_proxy_write(op_proxy_write* op, shared_queue_proxy_write& q_result, uint64_t generic_value) {
+	// W counts from arrival: the one deadline of this request, kept across
+	// every reroute. The wait for a master, a forward to the master and the
+	// reroutes after a skipped forward all spend the same time, so the client
+	// is answered (ACK or error) within _master_wait_ms of arrival. 0 = W off.
+	const uint64_t arrival_deadline = this->_master_wait_ms > 0 ? monotonic_ms() + (uint64_t)this->_master_wait_ms : 0;
 	storage::entry& e = op->get_entry();
 	for (vector<shared_proxy_event_listener>::iterator it = this->_fixed_proxy_event_listeners.begin();
 			it != this->_fixed_proxy_event_listeners.end(); it++) {
@@ -2315,8 +2320,8 @@ cluster::proxy_request cluster::pre_proxy_write(op_proxy_write* op, shared_queue
 
 	// W: a write whose partition has no master in the map (master/down: a
 	// planned handover's demote step) waits for a map with one, up to
-	// _master_wait_ms, then decides again from the start
-	uint64_t wait_deadline = 0;
+	// arrival_deadline, then decides again from the start
+	const uint64_t wait_deadline = arrival_deadline;
 	bool waiting = false;
 	partition p, p_prepare;
 	bool is_prepare;
@@ -2398,7 +2403,6 @@ reroute:
 		const uint64_t now = monotonic_ms();
 		if (!waiting) {
 			waiting = true;
-			wait_deadline = now + (uint64_t)this->_master_wait_ms;
 			stats_object->master_wait_begin();
 		}
 		if (now >= wait_deadline || !this->wait_map_change(generation, wait_deadline)) {
@@ -2428,7 +2432,21 @@ reroute:
 		return proxy_request_error_enqueue;
 	}
 	if (sync) {
-		q->sync();
+		// the wait for the forward is bounded by what is left of W: a master
+		// that holds the write (or cannot be reached) must not keep the client
+		// past W from arrival. The forward is not cancelled: it is the same
+		// abandoned forward as any whose client stopped waiting. The client
+		// is answered with the partition error (the "no partition available"
+		// it already gets for a master it cannot reach), never an ACK, so a
+		// later apply by the master is an un-acknowledged write, not an ACK loss.
+		if (arrival_deadline > 0) {
+			if (!q->sync_until(arrival_deadline)) {
+				log_warning("forward to %s not answered within %d msec of arrival (key=%s) -> error; the forward stays queued and its answer is dropped", p.master.node_key.c_str(), this->_master_wait_ms, e.key.c_str());
+				return proxy_request_error_partition;
+			}
+		} else {
+			q->sync();
+		}
 		// never sent (local kind 2026-10-28: a write queued to the old master
 		// 9 ms before the demote map waited behind writes held at the old
 		// master, and when the promote map made it a proxy the forwarding

@@ -29,6 +29,7 @@
 
 #include <fstream>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
@@ -42,6 +43,7 @@
 #include <cluster.h>
 #include <coordinator_factory.h>
 #include <stats.h>
+#include <thread_queue.h>
 
 using namespace gree::flare;
 
@@ -1244,6 +1246,129 @@ namespace test_cluster
 		cut_assert_true(cluster::first_index_marker_fresh(path.c_str(), 6010, 60));
 		unlink(path.c_str());
 		rmdir(dir);
+	}
+
+	// ---- W counts from arrival: the wait for a forward is bounded too ----
+
+	// a queue item nobody processes: sync_until() gives up at its deadline;
+	// one processed in time returns at once
+	void test_sync_until_returns_at_the_deadline_or_when_processed()
+	{
+		shared_thread_queue q(new thread_queue("ident"));
+		q->sync_ref();
+		long long t0 = mono_ms();
+		cut_assert_false(q->sync_until((uint64_t)t0 + 300));
+		long long dt = mono_ms() - t0;
+		cut_assert_true(dt >= 250 && dt < 1500, cut_message("gave up after %lld ms (bound 300)", dt));
+		// a deadline already past does not wait
+		t0 = mono_ms();
+		cut_assert_false(q->sync_until((uint64_t)t0 - 1));
+		cut_assert_true(mono_ms() - t0 < 100);
+		// processed (the thread's unref) before the deadline
+		q->sync_unref();
+		t0 = mono_ms();
+		cut_assert_true(q->sync_until((uint64_t)t0 + 5000));
+		cut_assert_true(mono_ms() - t0 < 100);
+	}
+
+	// a master that does not answer the forward (its connect hangs; a
+	// handover's holding successor is the same to the writer): the client
+	// is answered with the partition error at W from arrival, not when the
+	// connect gives up
+	void test_a_forward_to_an_unresponsive_master_is_cut_at_w_from_arrival()
+	{
+		blackhole bh;
+		if (!bh.hangs()) { cut_omit("this kernel does not drop the SYN of a full accept queue"); }
+		const std::string _tmp_dir = tmp_dir + std::string("/fwd_bound");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(800);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("127.0.0.1", bh.port, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		st(&a.done, 0);
+		run_ppw(&a);
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms >= 700 && a.ms < 1800, cut_message("answered after %ld ms (W 800 from arrival)", a.ms));
+		// W off keeps the unbounded wait: not exercised here (it ends with the connect)
+		cluster.set_master_wait_ms(0);
+	}
+
+	// a healthy forward (the master answers at once) is not changed by the bound
+	struct fake_master {
+		int lfd;
+		int port;
+		pthread_t t;
+		fake_master() : lfd(-1), port(0) {
+			lfd = socket(AF_INET, SOCK_STREAM, 0);
+			struct sockaddr_in a;
+			memset(&a, 0, sizeof(a));
+			a.sin_family = AF_INET;
+			a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bind(lfd, (struct sockaddr*)&a, sizeof(a));
+			listen(lfd, 4);
+			socklen_t l = sizeof(a);
+			getsockname(lfd, (struct sockaddr*)&a, &l);
+			port = ntohs(a.sin_port);
+			pthread_create(&t, NULL, serve, this);
+		}
+		~fake_master() {
+			shutdown(lfd, SHUT_RDWR);
+			close(lfd);
+			pthread_join(t, NULL);
+		}
+		static void* serve(void* p) {
+			fake_master* m = static_cast<fake_master*>(p);
+			for (;;) {
+				int fd = accept(m->lfd, NULL, NULL);
+				if (fd < 0) {
+					return NULL;
+				}
+				char buf[4096];
+				struct pollfd pf = { fd, POLLIN, 0 };
+				while (poll(&pf, 1, 300) > 0 && read(fd, buf, sizeof(buf)) > 0) {
+					// every request (the set and its data) is answered once it goes quiet
+					if (poll(&pf, 1, 50) == 0) {
+						const char* r = "STORED\r\n";
+						if (write(fd, r, strlen(r)) < 0) { break; }
+					}
+				}
+				close(fd);
+			}
+		}
+	};
+
+	void test_a_healthy_forward_is_not_delayed_by_the_bound()
+	{
+		fake_master fm;
+		const std::string _tmp_dir = tmp_dir + std::string("/fwd_healthy");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(5000);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("127.0.0.1", fm.port, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		op_set* o = new op_set(shared_connection(), &cluster, NULL);
+		o->get_entry().key = "k";
+		o->get_entry().version = 3;
+		shared_queue_proxy_write q;
+		const long t0 = now_ms();
+		const int r = cluster.pre_proxy_write(o, q, 0);
+		const long ms = now_ms() - t0;
+		delete o;
+		cluster.set_master_wait_ms(0);
+		cut_assert_equal_int(cluster::proxy_request_complete, r);
+		cut_assert(ms < 2000, cut_message("a healthy forward took %ld ms", ms));
 	}
 }
 

@@ -91,6 +91,8 @@ connection_tcp::connection_tcp(const std::string& host, int port):
 		_request_tracking(false),
 		_request_window_ms(0),
 		_request_arrival_ms(0),
+		_last_recv_ms(0),
+		_read_buf_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
 		_reply_bound(false),
@@ -125,6 +127,8 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_in addr):
 		_request_tracking(false),
 		_request_window_ms(0),
 		_request_arrival_ms(0),
+		_last_recv_ms(0),
+		_read_buf_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
 		_reply_bound(false),
@@ -159,6 +163,8 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_un addr):
 		_request_tracking(false),
 		_request_window_ms(0),
 		_request_arrival_ms(0),
+		_last_recv_ms(0),
+		_read_buf_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
 		_reply_bound(false),
@@ -198,16 +204,25 @@ int connection_tcp::set_deadline_from_now(int ms) {
 	return 0;
 }
 
+uint64_t connection_tcp::_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 // The first byte of a tracked request (served from the read buffer or just
 // reported readable by poll) is its arrival; with a window it arms the total
 // read deadline. Later reads of the same request keep both.
-void connection_tcp::_stamp_request_arrival() {
+// at_ms: the time the first byte was received when it is already known (a
+// request held in the read-ahead buffer), 0 = now.
+void connection_tcp::_stamp_request_arrival(uint64_t at_ms) {
 	if (!this->_request_tracking || this->_request_arrival_ms != 0) {
 		return;
 	}
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	this->_request_arrival_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	if (at_ms == 0) {
+		at_ms = connection_tcp::_now_ms();
+	}
+	this->_request_arrival_ms = at_ms;
 	if (this->_request_window_ms > 0 && this->_deadline_ms == 0) {
 		// arrival + W - R: the rest of W is the reserve of the terminal error
 		this->_deadline_ms = this->_request_arrival_ms + (uint64_t)(this->_request_window_ms - connection::reply_reserve_for(this->_request_window_ms));
@@ -358,7 +373,8 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 
 	// internal buffer handling
 	if (this->_read_buf_len > 0) {
-		this->_stamp_request_arrival();
+		// read-ahead bytes arrived with the recv that delivered them, not now
+		this->_stamp_request_arrival(this->_read_buf_ms);
 	}
 	if (readline && this->_read_buf_len > 0) {
 		log_debug("reading from internal buffer (mode=readline, read_buf_len=%d)", this->_read_buf_len);
@@ -493,6 +509,9 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 		}
 
 		int tmp = ::read(this->_sock, (*p) + len, bufsiz - len);
+		if (tmp > 0) {
+			this->_last_recv_ms = connection_tcp::_now_ms();
+		}
 		if (tmp == 0) {
 			// peer seems to have closed the connection
 			log_info("peer seems to have closed the connection (read 0 byte) -> closing socket", 0);
@@ -971,6 +990,11 @@ int connection_tcp::_add_read_buf(char* p, int len) {
 		this->_clear_read_buf();
 	}
 
+	// the oldest unconsumed byte keeps its receive time; bytes added to an
+	// empty buffer came from the last recv
+	if (this->_read_buf_len <= 0 || this->_read_buf_ms == 0) {
+		this->_read_buf_ms = this->_last_recv_ms;
+	}
 	char* tmp = new char[this->_read_buf_len+len];
 	if (this->_read_buf_len > 0) {
 		memcpy(tmp, this->_read_buf_p, this->_read_buf_len);
@@ -991,6 +1015,7 @@ int connection_tcp::_clear_read_buf() {
 	this->_read_buf = NULL;
 	this->_read_buf_p = NULL;
 	this->_read_buf_len = 0;
+	this->_read_buf_ms = 0;
 
 	return 0;
 }

@@ -86,6 +86,12 @@ protected:
 	bool								_request_tracking;
 	int									_request_window_ms;
 	uint64_t						_request_arrival_ms;
+	// Receive time (monotonic msec) of the last read() that returned bytes,
+	// and of the oldest byte still held in the read-ahead buffer (0 = none):
+	// a request already buffered when begin_request() runs arrived then, not
+	// when the previous request's reply was finished.
+	uint64_t						_last_recv_ms;
+	uint64_t						_read_buf_ms;
 	// Opt-in WRITE bounds (0 = none: a peer that stays connected but stops
 	// reading blocks write() forever, as before). progress: the longest a
 	// write may wait without a single byte accepted; deadline: monotonic msec
@@ -161,6 +167,9 @@ public:
 	virtual int readsize(int expect_len, char** p);
 	virtual inline int push_back(const char* p, int bufsiz) {
 		log_debug("checking for lazy push back (bufsiz=%d, current=%d)", bufsiz, this->_read_buf_p - this->_read_buf);
+		if (this->_read_buf_len <= 0 && this->_read_buf_ms == 0) {
+			this->_read_buf_ms = this->_last_recv_ms;
+		}
 		if (this->_read_buf && bufsiz <= (this->_read_buf_p - this->_read_buf)) {
 			this->_read_buf_p -= bufsiz;
 			this->_read_buf_len += bufsiz;
@@ -232,7 +241,8 @@ public:
 
 private:
 	int _open(string host, int port);
-	void _stamp_request_arrival();
+	void _stamp_request_arrival(uint64_t at_ms = 0);
+	static uint64_t _now_ms();
 	void _abort_close();
 	int _add_read_buf(char* p, int len);
 	int _clear_read_buf();

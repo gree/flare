@@ -580,6 +580,104 @@ namespace test_connection_tcp
 		cut_assert_false(cp.c->request_deadline_expired());
 	}
 
+	// ---- pipelined requests: the arrival of a request is the recv that
+	// delivered its FIRST byte, also when it was read ahead with the previous
+	// request and only consumed after that one was served.
+	void test_request_window_pipelined_request_counts_from_its_recv_not_from_the_end_of_the_previous()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		const int W = 800;
+		cp.c->begin_request(W);
+		// one write carries two requests; request 2's body never comes
+		const uint64_t t_first = mono_ms();
+		paced_writer w(cp.fds[1], 0, "get a\r\nset k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		// request 1 is served slowly (a held lock / slow dispatch): 600 ms
+		usleep(600 * 1000);
+		cp.c->release_request_deadline();
+		cp.c->begin_request(W);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		const uint64_t arrival = cp.c->request_arrival_ms();
+		cut_assert_operator(arrival, <=, t_first + 100, cut_message("arrival %llu ms after the first byte", (unsigned long long)(arrival - t_first)));
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		const uint64_t t_end = mono_ms();
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		// request 2 ends at W from the real first byte, not 600 ms later
+		cut_assert_operator(t_end, <=, t_first + W + 20, cut_message("ended %llu ms after the first byte (W %d)", (unsigned long long)(t_end - t_first), W));
+		cut_assert_operator(t_end, >=, t_first + W - connection::reply_reserve_ms - 20);
+	}
+
+	void test_request_window_second_request_first_byte_in_a_later_recv_keeps_the_later_time()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(500);
+		// request 1 in one recv; request 2 only 400 ms later (the reader is busy until 800 ms)
+		paced_writer w1(cp.fds[1], 0, "get a\r\n", 1, 0);
+		const uint64_t t0 = mono_ms();
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		paced_writer w2(cp.fds[1], 400, "get b\r\n", 1, 0);
+		usleep(800 * 1000);
+		cp.c->release_request_deadline();
+		cp.c->begin_request(500);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_false(cp.c->request_deadline_expired());
+		cut_assert_operator(cp.c->request_arrival_ms(), >=, t0 + 700);		// not the earlier recv of request 1
+	}
+
+	void test_request_window_buffered_second_request_keeps_the_recv_that_delivered_its_first_byte()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(5000);
+		// recv A: request 1 + the start of request 2; recv B (300 ms later): the rest of request 2
+		const uint64_t t0 = mono_ms();
+		paced_writer w1(cp.fds[1], 0, "get a\r\nget ", 1, 0);
+		paced_writer w2(cp.fds[1], 300, "b\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		usleep(600 * 1000);
+		cp.c->release_request_deadline();
+		cp.c->begin_request(5000);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		const uint64_t arrival = cp.c->request_arrival_ms();
+		cut_assert_operator(arrival, <=, t0 + 100);		// recv A, not recv B and not the consume time
+	}
+
+	void test_request_window_off_pipelined_request_is_unchanged()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->set_read_timeout(700);
+		cp.c->begin_request(0);
+		paced_writer w(cp.fds[1], 0, "get a\r\nset k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cp.c->release_request_deadline();
+		cp.c->begin_request(0);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		cut_assert_equal_int(-1, cp.c->get_errno());		// the per-read timeout, no window
+		cut_assert_false(cp.c->request_deadline_expired());
+	}
+
 	void teardown()
 	{
 		delete stats_object;

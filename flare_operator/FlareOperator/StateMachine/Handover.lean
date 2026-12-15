@@ -615,43 +615,69 @@ def preDrainThreshold : Nat := 1000
 /-- The bound (ms) of the wait for that backlog before V1. -/
 def preDrainBoundMs : Nat := 30000
 
+/-- How long (ms) the backlog may go without a new lowest reading before the
+    wait is given up. A backlog that is draining sets new lows all the time
+    (the observed fall of a recreated successor: 11709 -> 2519 -> small); one
+    that does not (forwards hanging on a successor that is cut off from the old
+    master, E2E 49421327888 node-ops-switch-rollbackloss: 30 s waited with the
+    cut held, V1 34 s after the delete instead of at once) is not going to
+    fall by waiting, and the window's own drain and Th decide as without a
+    pre-drain. -/
+def preDrainStallMs : Nat := 3000
+
 /-- What the pre-V1 drain decides on one reading. -/
 inductive PreDrain where
   | proceed  -- the backlog is small (or unreadable: the window's drain decides): start V1
-  | wait     -- above the threshold and the bound has not passed: the old master keeps serving, read again
+  | wait     -- above the threshold, falling, the bound has not passed: the old master keeps serving, read again
   | bound    -- still above it at the bound: go on as without a pre-drain (V1 + the window's drain, Th unchanged)
+  | stalled  -- above it and not falling for `preDrainStallMs`: go on as without a pre-drain
   deriving BEq, Repr
 
+/-- The lowest reading so far and when (ms) it was taken. -/
+abbrev PreDrainBest := Nat × Nat
+
 /-- The pre-drain's decision. A precondition for starting V1 later only: it
-    changes neither the drain proof, Th nor the promotion gates. -/
-def preDrain (inFlight : Option Nat) (waitedMs : Nat) : PreDrain :=
+    changes neither the drain proof, Th nor the promotion gates. `best` is the
+    lowest reading so far (`preDrainNote` keeps it). -/
+def preDrain (inFlight : Option Nat) (waitedMs : Nat) (stalledMs : Nat := 0) : PreDrain :=
   match inFlight with
   | none => .proceed
   | some n =>
     if n <= preDrainThreshold then .proceed
     else if waitedMs >= preDrainBoundMs then .bound
+    else if stalledMs >= preDrainStallMs then .stalled
     else .wait
+
+/-- Take a reading into the lowest-so-far record: a reading below the lowest
+    is progress and restarts the stall clock; any other keeps it. -/
+def preDrainNote (best : PreDrainBest) (reading : Option Nat) (nowMs : Nat) : PreDrainBest :=
+  match reading with
+  | some n => if n < best.1 then (n, nowMs) else best
+  | none => best
 
 /-- Read the backlog again every `drainRereadMs` while the decision is `wait`
     (`more` ends the reads for this tick, its own budget; the count is capped
-    by the bound / interval). Returns the decision, the last reading and the
-    number of fresh readings taken; a caller that took any must decide again
-    on a fresh pass (everything else it read before the wait is stale). -/
-def preDrainReads {m : Type → Type} [Monad m] (first : Option Nat) (startMs : Nat)
+    by the bound / interval). Returns the decision, the last reading, the
+    number of fresh readings taken and the lowest-so-far record; a caller that
+    took any must decide again on a fresh pass (everything else it read before
+    the wait is stale). -/
+def preDrainReads {m : Type → Type} [Monad m] (first : Option Nat) (startMs : Nat) (best0 : PreDrainBest)
     (now : m Nat) (fresh : m (Option Nat)) (pause : m Unit) (more : m Bool) :
-    m (PreDrain × Option Nat × Nat) := do
+    m (PreDrain × Option Nat × Nat × PreDrainBest) := do
   let mut cur := first
   let mut reads := 0
   let mut fuel := preDrainBoundMs / drainRereadMs + 1
-  let mut d := preDrain cur ((← now) - startMs)
+  let mut best := preDrainNote best0 first (← now)
+  let mut d := preDrain cur ((← now) - startMs) ((← now) - best.2)
   while d == .wait && fuel > 0 do
     fuel := fuel - 1
     if !(← more) then break
     pause
     cur ← fresh
     reads := reads + 1
-    d := preDrain cur ((← now) - startMs)
-  return (d, cur, reads)
+    best := preDrainNote best cur (← now)
+    d := preDrain cur ((← now) - startMs) ((← now) - best.2)
+  return (d, cur, reads, best)
 
 /-- `stepChain`, and while the entry stays draining with nothing to send (the
     drain not proven on the reading) the old master is read again after

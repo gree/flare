@@ -575,9 +575,10 @@ initialize rollingHandoverRef : IO.Ref (List (String × String)) ← IO.mkRef []
     644b3b8). -/
 initialize handoverHeldLogRef : IO.Ref (List (Nat × String)) ← IO.mkRef []
 /-- The pre-V1 drain wait in progress, per handover (partition, its start
-    time, the clock at the first wait, the first reading): the bound runs
-    across ticks, and the wait is logged once. -/
-initialize preDrainRef : IO.Ref (List (Nat × Nat × Nat × Nat)) ← IO.mkRef []
+    time, the clock at the first wait, the first reading, the lowest reading
+    and when it was taken): the bound and the stall clock run across ticks,
+    and the wait is logged once. -/
+initialize preDrainRef : IO.Ref (List (Nat × Nat × Nat × Nat × Nat × Nat)) ← IO.mkRef []
 /-- Active masters whose pod was NOT Terminating when this pass's handover
     step read the pods. The FSM reads the pods again later in the pass; a
     master deleted in between must not be taken by the one-map drain before

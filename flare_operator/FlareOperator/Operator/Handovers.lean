@@ -1801,7 +1801,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- the master-absent window and while the old master keeps serving, for
       -- its backlog of forwards to the successor (a successor just recreated
       -- and catching up) to fall below `preDrainThreshold`, re-read every
-      -- 100 ms, up to `preDrainBoundMs` (then V1 goes on as without it). Only
+      -- 100 ms, up to `preDrainBoundMs` or until the backlog stops falling for
+      -- `preDrainStallMs` (then V1 goes on as without it). Only
       -- a precondition: the drain proof in the window, Th and the promotion
       -- gates are untouched. Whatever this tick read before a wait (successor
       -- class, binding, baselines, the gates decided below) is stale after it,
@@ -1809,10 +1810,13 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- everything afresh; V1 starts on a tick that took no wait read.
       if e.phase == .requested && e.v1.isNone && (Handover.step cfg e obs).2 == .send then
         let tickStart ← IO.monoMsNow
-        let prior := (← preDrainRef.get).find? fun (p, s, _, _) => p == e.partition && s == e.startedMs
-        let t0 := match prior with | some (_, _, t, _) => t | none => tickStart
-        let firstN := match prior with | some (_, _, _, f) => f | none => obs.inFlightToSuccessor.getD 0
-        let (d, lastN, reads) ← Handover.preDrainReads obs.inFlightToSuccessor t0 IO.monoMsNow
+        let prior := (← preDrainRef.get).find? fun (p, s, _, _, _, _) => p == e.partition && s == e.startedMs
+        let t0 := match prior with | some (_, _, t, _, _, _) => t | none => tickStart
+        let firstN := match prior with | some (_, _, _, f, _, _) => f | none => obs.inFlightToSuccessor.getD 0
+        let best0 : Handover.PreDrainBest := match prior with
+          | some (_, _, _, _, b, bt) => (b, bt)
+          | none => (firstN, tickStart)
+        let (d, lastN, reads, best) ← Handover.preDrainReads obs.inFlightToSuccessor t0 best0 IO.monoMsNow
           (do pure ((← podStatsOf e.oldMaster ns).bind (statDest · "proxy_write_in_flight" e.successor)))
           (IO.sleep Handover.drainRereadMs.toUInt32) (do pure ((← IO.monoMsNow) < tickStart + 1500))
         let waited := (← IO.monoMsNow) - t0
@@ -1820,13 +1824,15 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if d == .wait || reads > 0 then
           if prior.isNone then
             IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} above {Handover.preDrainThreshold} before V1; the old master keeps serving, re-read every {Handover.drainRereadMs} ms (bound {Handover.preDrainBoundMs} ms)"
-          preDrainRef.modify fun l => (e.partition, e.startedMs, t0, firstN) :: l.filter (·.1 != e.partition)
+          preDrainRef.modify fun l => (e.partition, e.startedMs, t0, firstN, best.1, best.2) :: l.filter (·.1 != e.partition)
           out := { entries := out.entries ++ [e] }
           transit := true
           continue
         if prior.isSome then
           if d == .bound then
             IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: bound {Handover.preDrainBoundMs} ms reached, in_flight {firstN} -> {showN lastN} in {waited} ms; V1 goes on as without a pre-drain (the window drains)"
+          else if d == .stalled then
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms, no new low for {Handover.preDrainStallMs} ms (lowest {best.1}): the backlog is not falling (forwards to a successor that does not answer?); V1 goes on as without a pre-drain (the window drains)"
           else
             IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms"
           preDrainRef.modify (·.filter (·.1 != e.partition))

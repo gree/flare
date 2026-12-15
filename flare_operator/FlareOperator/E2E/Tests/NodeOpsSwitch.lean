@@ -2676,6 +2676,151 @@ def continuationSwitchSuite : TestSuite :=
     tests := [{ name := "(A4) kubectl delete pod of the MASTER with three copies and history continuation on, under a client-like load: 0 write errors, 0 acknowledged writes missing, and the replica that is not the successor keeps its copy (COMMITTED as replica, no staged rebuild after it)",
                 run := continuationSwitchTest c }] }
 
+/-- The container's memory headroom, bytes: (limit, current) of the flared container's cgroup (v2, else v1);
+    `none` = unreadable. This is what `cache_prewarm::system_free_memory` takes as free memory (less
+    MemFree, whichever is smaller). -/
+private def cgroupMemory (c : Ctx) (pod : String) : IO (Option (Nat × Nat)) := do
+  let cmd := "if [ -r /sys/fs/cgroup/memory.max ]; then cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current; else cat /sys/fs/cgroup/memory/memory.limit_in_bytes /sys/fs/cgroup/memory/memory.usage_in_bytes; fi"
+  match ← kubectl ["exec", pod, "-n", c.cfg.«namespace», "-c", "flared", "--", "sh", "-c", cmd] with
+  | .error _ => return none
+  | .ok o =>
+    match (o.splitOn "\n").map String.trim |>.filter (!·.isEmpty) with
+    | [l, u] => return (l.toNat?.bind fun l => u.toNat?.map fun u => (l, u))
+    | _ => return none
+
+/-- SST files of the pod's data dir (the files a prewarm reads; none = it ends `no_files`, not on the floor). -/
+private def sstCount (c : Ctx) (pod : String) : IO Nat := do
+  match ← kubectl ["exec", pod, "-n", c.cfg.«namespace», "-c", "flared", "--", "sh", "-c", "find /data/flare -name '*.sst' | wc -l"] with
+  | .ok o => return o.trim.toNat?.getD 0
+  | .error _ => return 0
+
+/-- The value of the operator's counter line carrying every one of `subs` (a label set), summed; `none` = the metrics
+    are unreadable, 0 = no such line yet. -/
+private def operatorCounterWith (c : Ctx) (name : String) (subs : List String) : IO (Option Nat) := do
+  let some ip := ((← getPodIps s!"app={c.cfg.operatorName}" c.cfg.«namespace»).filter (!·.trim.isEmpty)).head? | return none
+  match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"printf 'GET /metrics HTTP/1.0\\r\\nHost: x\\r\\n\\r\\n' | nc -w 3 {ip.trim} 9090" with
+  | .error _ => return none
+  | .ok out =>
+    if !containsSubstr out "flare_operator_" then return none
+    return some <| (out.splitOn "\n").foldl (init := 0) fun acc line =>
+      let t := line.trim
+      if t.startsWith (name ++ "{") && subs.all (containsSubstr t) then
+        acc + (((t.splitOn " ").getLast?.map fun v => ((v.trim.splitOn ".").headD v.trim)).bind String.toNat?).getD 0
+      else acc
+
+/-- (type, involved kind, involved name, message) of the namespace's Events with `reason`. -/
+private def eventsWithObject (c : Ctx) (reason : String) : IO (List (String × String × String × String)) := do
+  match ← kubectl ["get", "events", "-n", c.cfg.«namespace», "--field-selector", s!"reason={reason}", "-o",
+      "jsonpath={range .items[*]}{.type}|{.involvedObject.kind}|{.involvedObject.name}|{.message}{\"\\n\"}{end}"] with
+  | .error _ => return []
+  | .ok o =>
+    return (o.splitOn "\n").filterMap fun l =>
+      match l.splitOn "|" with
+      | t :: k :: n :: rest => if t.trim.isEmpty then none else some (t.trim, k.trim, n.trim, String.intercalate "|" rest)
+      | _ => none
+
+/-- The memory the flared container may use on the lowest-memory path of the suite: 272Mi (request 256Mi). The
+    prewarm's floor is 256 MiB (`kPrewarmMemFloorBytes`) of free memory — the smaller of the host's MemFree and
+    the cgroup's `memory.max - memory.current` — so a container whose headroom is below 256 MiB has `budget = 0`
+    and the prewarm ends `not warmed (free-memory floor)`. With a 272Mi limit that holds whenever flared's own
+    usage (anonymous memory, the page cache of its data dir counted in) is above 16 MiB, which is checked on
+    both pods before the handover (a precondition, not assumed). -/
+-- 288Mi left 257 MiB of headroom (flared used ~31 MiB, E2E 49487028577): 272Mi leaves ~241 MiB at that use
+def lowMemLimit : String := "272Mi"
+
+/-- P1 (review of 147d482a): the successor prewarm's free-memory-floor path, end to end. A pair whose flared
+    containers have a 272Mi limit (headroom below the 256 MiB floor, measured on both pods first), a PVC data dir
+    and SST files on both (a 1 MB write buffer and a 4 MB pre-fill: without files a prewarm ends `no_files`,
+    which is another reason), then `kubectl delete pod` of the master under the client-like load. Held: the
+    switch verdict of S1 (0 write errors, 0 acknowledged writes missing, the 2 s client-latency ceiling, the
+    master-absent window), plus for the successor: the operator log `PREWARM RESULT ... not warmed (free-memory
+    floor)`, an Event FlarePrewarmNotWarmed (Warning) on the FlareCluster with that reason, and
+    `flare_operator_prewarm_total{result="not_warmed",reason="memory_floor"}` up by at least 1; the successor was
+    not OOM-killed (its restart count is unchanged and it has no OOMKilled termination). -/
+def prewarmMemoryFloorTest (c : Ctx) : IO TestResult := do
+  let ns := c.cfg.«namespace»
+  if !(← operatorSettled c) then return .fail (notSetUp "the operator did not finish its startup grace period")
+  if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
+    return .fail (notSetUp "the cluster did not start this test with a master and a replica on its history")
+  let p ← match ← c.placement with
+    | .error e => return .fail e
+    | .ok p => pure p
+  let master := p.master.name
+  let succ := p.replica.name
+  c.conditions [s!"flared memory limit {lowMemLimit} on a PVC data dir; kubectl delete pod of the master {master}, successor {succ}: the prewarm ends not warmed (free-memory floor), the handover is as for a healthy delete"]
+  -- SST files on both pods: a 4 MB pre-fill with a 1 MB write buffer (a prewarm without files ends `no_files`)
+  let fill := s!"V=$(head -c 1024 /dev/zero | tr '\\0' x); i=0; while [ $i -lt 4000 ]; do printf 'set prewarm_fill_%s 0 0 1024 noreply\\r\\n%s\\r\\n' $i $V; i=$((i+1)); done | nc -w 5 {svcHost c} {c.cfg.flarePort}"
+  match ← execInDebugPod c.cfg.debugPod ns fill with
+  | .error e => return .fail (notSetUp s!"the pre-fill failed: {e}")
+  | .ok _ => pure ()
+  let hasSst ← waitForCondition "the master and the successor each hold an SST file" 120 do
+    return (← sstCount c master) > 0 && (← sstCount c succ) > 0
+  if !hasSst then return .fail (notSetUp "no SST file on the master and the successor after the pre-fill (a prewarm would end no_files, not on the floor)")
+  -- headroom below the floor on both pods, measured now
+  let floorBytes := 256 * 1024 * 1024
+  for pod in [master, succ] do
+    match ← cgroupMemory c pod with
+    | none => return .fail (unobservable s!"the cgroup memory of {pod} could not be read")
+    | some (lim, cur) =>
+      let head := lim - cur
+      IO.eprintln s!"# [{c.test}] {pod}: memory.max {lim}, memory.current {cur}, headroom {head} (floor {floorBytes})"
+      if lim > 512 * 1024 * 1024 || head >= floorBytes then
+        return .fail (notSetUp s!"{pod} has a headroom of {head} B (limit {lim}), not below the {floorBytes} B floor: the memory limit did not take or flared uses too little memory")
+  let some restarts0 ← podRestartCount c succ | return .fail (unobservable s!"restart count of {succ} unreadable")
+  let some floorBefore ← operatorCounterWith c "flare_operator_prewarm_total" ["result=\"not_warmed\"", "reason=\"memory_floor\""]
+    | return .fail (unobservable "the operator's metrics could not be read")
+  let r ← switchTest c .deleteMaster
+  match r with
+  | .pass => pure ()
+  | other => return other
+  -- the successor was not OOM-killed
+  let some restarts1 ← podRestartCount c succ | return .fail (unobservable s!"restart count of {succ} unreadable after the handover")
+  let inc ← podIncarnations c
+  let oom := inc.filter fun (n, _, _, _, last) => n == succ && containsSubstr last "OOMKilled"
+  if restarts1 != restarts0 || !oom.isEmpty then
+    return .fail s!"the successor {succ} was restarted or OOM-killed (restarts {restarts0} -> {restarts1}, {oom})"
+  let mut fails : List String := []
+  -- the operator log: the result line of THIS successor
+  let logs ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 30000
+  let lines := (logs.splitOn "\n").filter fun l => containsSubstr l "PREWARM RESULT"
+  for l in lines do IO.eprintln s!"# [{c.test}] operator: {l}"
+  -- the operator names the successor by its node key (`<pod>.<service>.<ns>.svc...:<port>`): match the pod name as its first label
+  let namesSucc := fun (t : String) => containsSubstr t s!"successor {succ}." || containsSubstr t s!"successor {succ}:"
+  if !lines.any (fun l => namesSucc l && containsSubstr l "not warmed (free-memory floor)") then
+    fails := fails ++ [s!"the operator log has no `PREWARM RESULT ... successor {succ}: prewarm not warmed (free-memory floor)` line ({lines.length} PREWARM RESULT line(s): {lines})"]
+  -- the Event on the FlareCluster
+  let evs ← eventsWithObject c "FlarePrewarmNotWarmed"
+  for (t, k, n, m) in evs do IO.eprintln s!"# [{c.test}] event FlarePrewarmNotWarmed: {t} {k}/{n}: {m}"
+  if !evs.any (fun (t, k, n, m) => t == "Warning" && k == "FlareCluster" && n == c.cfg.name
+      && namesSucc m && containsSubstr m "not warmed (free-memory floor)") then
+    fails := fails ++ [s!"no Warning Event FlarePrewarmNotWarmed on FlareCluster/{c.cfg.name} for {succ} with `not warmed (free-memory floor)` ({evs})"]
+  -- the metric
+  match ← operatorCounterWith c "flare_operator_prewarm_total" ["result=\"not_warmed\"", "reason=\"memory_floor\""] with
+  | none => fails := fails ++ ["the operator's metrics could not be read after the handover"]
+  | some after =>
+    IO.eprintln s!"# [{c.test}] flare_operator_prewarm_total\{result=\"not_warmed\",reason=\"memory_floor\"}: {floorBefore} -> {after}"
+    if after < floorBefore + 1 then
+      fails := fails ++ [s!"flare_operator_prewarm_total\{result=\"not_warmed\",reason=\"memory_floor\"} did not increase ({floorBefore} -> {after})"]
+  return if fails.isEmpty then .pass else .fail (String.intercalate "; " fails)
+
+/-- node-ops-switch-prewarm-memory-floor: a PVC data dir, a 272Mi flared limit, a 1 MB write buffer (SST files
+    from a small pre-fill). -/
+def prewarmMemoryFloorSuite : TestSuite :=
+  let cfg := { cfgOf "node-swp-lowmem" false true with
+    flaredMemoryLimit := lowMemLimit, flaredMemoryRequest := "256Mi", flaredArgs := "--rocksdb-write-buffer-size-mb 1" }
+  let c : Ctx := { cfg, suite := "node-ops-switch-prewarm-memory-floor", test := "s-prewarm-memory-floor" }
+  { name := "node-ops-switch-prewarm-memory-floor"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := "(P1) kubectl delete pod of the MASTER while the successor's container headroom is below the 256 MiB prewarm floor (PVC data dir, 272Mi limit), under a client-like load: the log, the Event FlarePrewarmNotWarmed (Warning) and flare_operator_prewarm_total{not_warmed, memory_floor} say not warmed (free-memory floor); 0 write errors, 0 acknowledged writes missing, the 2 s verdict; the successor is not OOM-killed",
+                run := prewarmMemoryFloorTest c }] }
+
 /-- The replica that keeps its copy must keep FOLLOWING across the handover
     under write load (a dev cluster, 200 writes/s of new keys: it committed the
     continued history and was then rebuilt anyway, because a group of the
@@ -3202,6 +3347,6 @@ def switchSuites : List TestSuite :=
     -- local volume, reseed when only another zone has a free node
     ++ [scenarioSuite .cordonKeepZone .pvcZone, scenarioSuite .cordonZoneHold .pvcZone,
         scenarioSuite .cordonPinned .pvcStatic, scenarioSuite .cordonReseed .pvcZoneDyn]
-    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite]
+    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite, prewarmMemoryFloorSuite]
 
 end FlareOperator.E2E.Tests.NodeOpsSwitch

@@ -574,6 +574,11 @@ initialize rollingHandoverRef : IO.Ref (List (String × String)) ← IO.mkRef []
     in `requested` logs it when it changes, not on every tick (review of
     644b3b8). -/
 initialize handoverHeldLogRef : IO.Ref (List (Nat × String)) ← IO.mkRef []
+/-- the successor prewarms of planned handovers still in `requested`: (partition, successor, monotonic ms the
+    `prewarm start` was issued; none = nothing (more) to wait for: refused, unreadable, finished or timed out).
+    Dropped when the entry leaves `requested` or changes successor. Per process: a restarted operator asks
+    again; pages already resident are skipped by flared, so the second run is short. -/
+initialize prewarmIssuedRef : IO.Ref (List (Nat × String × Option Nat)) ← IO.mkRef []
 /-- The pre-V1 drain wait in progress, per handover (partition, its start
     time, the clock at the first wait, the first reading, the lowest reading
     and when it was taken): the bound and the stall clock run across ticks,

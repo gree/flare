@@ -4,6 +4,7 @@
   of the operator's build time). Called from UnitTests.run.
 -/
 import Lean.Data.Json
+import FlareOperator.Kubectl
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
 import FlareOperator.StateMachine.HandoverWindow
@@ -360,6 +361,186 @@ private def recoveryResults : List (String × Bool) := Id.run do
   r := r ++ [("recovery: successorStopped and fencedOut survive the status JSON",
               rt.map (fun l => l.entries.map fun x => (x.successorStopped, x.fencedOut, x.successor)) == some [("u1", "s:12121", "r2:12121")]
                 && bindingUid "u1|b1|c1" == "u1")]
+  return r
+
+/-- Successor prewarm (docs/switch-latency-analysis.md, improvement 2): issued before V1, waited for at most
+    the bound, never on a failover. -/
+private def prewarmResults : List (String × Bool) := Id.run do
+  let bound := HandoverDrive.prewarmBoundMs
+  let pstep := fun (planned : Bool) (ph : Phase) (unavail : Bool) (issued : Option Nat) (fin : Bool) (now : Nat) =>
+    HandoverDrive.prewarmStep planned ph unavail issued fin now bound
+  let runningReply := "STAT prewarm_state running\r\nSTAT prewarm_reason none\r\nSTAT prewarm_bytes_read 1048576\r\nEND\r\n"
+  let doneReply := "STAT prewarm_state done\r\nSTAT prewarm_reason budget\r\nSTAT prewarm_bytes_read 536870912\r\nSTAT prewarm_bytes_skipped_cached 4096\r\nSTAT prewarm_bytes_budget 536870912\r\nSTAT prewarm_files_total 12\r\nSTAT prewarm_files_done 9\r\nSTAT prewarm_files_missing 1\r\nSTAT prewarm_rate_kbps 51200\r\nSTAT prewarm_elapsed_ms 10500\r\nEND\r\n"
+  let mut r : List (String × Bool) := []
+  -- before V1: a requested planned handover that has not asked yet asks; the entry's own V1 step is the one
+  -- that ends `requested`, and from then on (demoting and later) the prewarm is never issued or waited for
+  let o := okObs 2000
+  let (e1, act) := Handover.step { startMs := 30000 } fresh o
+  r := r ++ [("prewarm: issued BEFORE V1 — a requested planned handover asks first, and the step that sends V1 (requested -> demoting, send) is the step the wait gates",
+              pstep true .requested false none false 2000 == .issue
+                && e1.phase == .demoting && act == .send
+                && [Phase.demoting, .draining, .promoting, .committingReplicas, .done, .aborted, .rollingBack].all fun ph =>
+                     pstep true ph false none false 2000 == .proceed && pstep true ph false (some 2000) false 2001 == .proceed)]
+  r := r ++ [("prewarm: asked once, then waited for while it runs (V1 held), V1 follows the moment the run is finished",
+              pstep true .requested false (some 2000) false 2001 == .wait
+                && pstep true .requested false (some 2000) false (2000 + bound - 1) == .wait
+                && pstep true .requested false (some 2000) true 2500 == .proceed
+                && pstep true .requested false (some 2000) true 2000 == .proceed)]
+  -- the bound: the window never waits longer than prewarmBoundMs for it
+  let waits := (List.range (bound + 200)).filter fun dt => pstep true .requested false (some 7000) false (7000 + dt) == .wait
+  r := r ++ [("prewarm: the wait is BOUNDED — still running at issued + bound, V1 goes on (no tick after the bound waits); the bound is 60 s and the wait is never longer than it",
+              bound == 60000
+                && pstep true .requested false (some 7000) false (7000 + bound) == .proceed
+                && pstep true .requested false (some 7000) false (7000 + bound + 5000) == .proceed
+                && waits.length == bound
+                && waits.all (· < bound))]
+  r := r ++ [("prewarm: NOT on a failover — a handover that is not planned (no entry: failover, drain without a handover) never issues nor waits, whatever the state; a successor that cannot be asked (no op, unreadable reply, switch off) does not delay V1",
+              [Phase.requested, .demoting, .promoting, .done].all (fun ph =>
+                  pstep false ph false none false 2000 == .proceed
+                    && pstep false ph false (some 2000) false 2001 == .proceed)
+                && pstep true .requested true none false 2000 == .proceed
+                && pstep true .requested true (some 2000) false 2001 == .proceed)]
+  r := r ++ [("prewarm: flared command lines and reply parsing — `prewarm start 0 <bound ms>` (budget and rate flared's defaults), status and cancel; done/aborted end the wait, running/idle/no reply do not",
+              HandoverDrive.prewarmCmd == "prewarm start 0 60000"
+                && HandoverDrive.prewarmStatusCmd == "prewarm status" && HandoverDrive.prewarmCancelCmd == "prewarm cancel"
+                && HandoverDrive.prewarmState runningReply == some "running"
+                && HandoverDrive.prewarmState doneReply == some "done"
+                && HandoverDrive.prewarmState "SERVER_ERROR prewarm_no_files\r\n" == none
+                && HandoverDrive.prewarmFinished (some "done") && HandoverDrive.prewarmFinished (some "aborted")
+                && !HandoverDrive.prewarmFinished (some "running") && !HandoverDrive.prewarmFinished (some "idle")
+                && !HandoverDrive.prewarmFinished none)]
+  -- V1 after a cancel: not before the stop is observed, or the bound passes (then it is logged and counted by the caller)
+  let sbound := HandoverDrive.prewarmStopBoundMs
+  let sstep := fun (st : Option String) (w : Nat) => HandoverDrive.prewarmStopStep st w sbound
+  r := r ++ [("prewarm: after a cancel V1 is NOT sent until the stop is observed — running / idle-not-yet / unreadable reply keep polling inside the bound, done / aborted / idle release it",
+              sstep (some "running") 0 == .poll && sstep (some "running") (sbound - 1) == .poll
+                && sstep none 0 == .poll && sstep none (sbound - 1) == .poll
+                && sstep (some "aborted") 0 == .stopped && sstep (some "done") 500 == .stopped
+                && sstep (some "idle") 0 == .stopped
+                && sstep (some "aborted") (sbound + 1000) == .stopped)]
+  r := r ++ [("prewarm: the stop wait is BOUNDED (2 s, polled every 100 ms): at the bound an unconfirmed stop gives up — V1 goes on and the caller logs and counts it (flare_operator_prewarm_stop_unconfirmed_total)",
+              sbound == 2000 && HandoverDrive.prewarmStopPollMs == 100
+                && sstep (some "running") sbound == .giveUp && sstep none (sbound + 5000) == .giveUp
+                && ((List.range (sbound + 100)).filter fun w => sstep (some "running") w == .poll).length == sbound
+                && sbound < HandoverDrive.prewarmBoundMs)]
+  r := r ++ [("prewarm: the log line carries the run's stats (state/reason, bytes read and already cached, budget, files, rate, flared's elapsed time); no reply says so",
+              HandoverDrive.prewarmSummary (some doneReply) == "done/budget, read 536870912 B, already cached 4096 B, budget 536870912 B, files 9/12 (1 gone), rate 51200 KB/s, flared elapsed 10500 ms"
+                && HandoverDrive.prewarmSummary none == "no reply")]
+  return r
+
+/-- The prewarm RPCs' deadlines, on a model with a virtual clock: state = (clock ms, deadlines handed to the RPCs).
+    `answer clock cmd` = (ms the RPC takes if it is allowed to, its reply); an RPC takes at most the deadline it
+    was given (the real one is killed there: no answer), unless `ignoresDeadline` (a misbehaving transport: it
+    returns when it likes, and the phase must still not believe a reply that came after the bound). -/
+private def prewarmModel (answer : Nat → String → Nat × Option String) (ignoresDeadline : Bool := false) :
+    HandoverDrive.PrewarmEnv (StateM (Nat × List Nat)) where
+  rpc := fun timeout cmd => do
+    let (clock, dl) ← get
+    let (took, reply) := answer clock cmd
+    if took <= timeout || ignoresDeadline then
+      set (clock + took, timeout :: dl)
+      pure reply
+    else
+      set (clock + timeout, timeout :: dl)
+      pure none
+  nowMs := do pure (← get).1
+  sleepMs := fun ms => modify fun (c, d) => (c + ms, d)
+
+private def prewarmOutcomeResults : List (String × Bool) := Id.run do
+  let rep := fun (state reason : String) (read skipped total missing : Nat) =>
+    some s!"STAT prewarm_state {state}\r\nSTAT prewarm_reason {reason}\r\nSTAT prewarm_bytes_read {read}\r\nSTAT prewarm_bytes_skipped_cached {skipped}\r\nSTAT prewarm_files_total {total}\r\nSTAT prewarm_files_done {total}\r\nSTAT prewarm_files_missing {missing}\r\nEND\r\n"
+  let nw := fun (r : String) => HandoverDrive.PrewarmOutcome.notWarmed r
+  let mut r : List (String × Bool) := []
+  r := r ++ [("prewarm outcome: bytes read > 0 is warmed (also when the budget ended it); an aborted run that read some is partly warmed",
+              HandoverDrive.prewarmOutcome (rep "done" "completed" 4096 0 3 0) == .warmed 4096 none
+                && HandoverDrive.prewarmOutcome (rep "done" "budget" 536870912 0 3 0) == .warmed 536870912 none
+                && HandoverDrive.prewarmOutcome (rep "aborted" "memory" 8192 0 3 0) == .warmed 8192 (some "memory"))]
+  r := r ++ [("prewarm outcome: bytes = 0 is NOT warmed, with the reason (budget / free-memory floor / unobservable memory / everything cached / no files / files gone / stopped)",
+              HandoverDrive.prewarmOutcome (rep "done" "budget" 0 0 3 0) == nw "budget"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "memory" 0 0 3 0) == nw "free-memory floor"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "memory_unknown" 0 0 3 0) == nw "memory unobservable"
+                && HandoverDrive.prewarmOutcome (rep "done" "completed" 0 1048576 3 0) == nw "already cached"
+                && HandoverDrive.prewarmOutcome (rep "done" "completed" 0 0 0 0) == nw "no files"
+                && HandoverDrive.prewarmOutcome (rep "done" "completed" 0 0 3 3) == nw "files gone"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "deadline" 0 0 3 0) == nw "stopped before reading (deadline)"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "unsupported" 0 0 3 0) == nw "unsupported")]
+  r := r ++ [("prewarm outcome: no reply / a run still going are not a success; a refused start says why (old flared: no prewarm command)",
+              HandoverDrive.prewarmOutcome none == nw "no reply"
+                && HandoverDrive.prewarmOutcome (rep "running" "none" 0 0 3 0) == nw "not finished (running)"
+                && HandoverDrive.prewarmRefusal (some "ERROR\r\n") == "refused (no prewarm command: older flared)"
+                && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_no_files\r\n") == "no files"
+                && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory_unknown\r\n") == "memory unobservable"
+                && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory\r\n") == "free-memory floor"
+                && HandoverDrive.prewarmReplyComplete "SERVER_ERROR prewarm_memory\r\n"
+                && HandoverDrive.prewarmReplyComplete "ERROR\r\n"
+                && HandoverDrive.prewarmReplyComplete "CLIENT_ERROR prewarm_out_of_range budget_mb\r\n"
+                && HandoverDrive.prewarmReplyComplete "STAT prewarm_state running\r\nEND\r\n"
+                && !HandoverDrive.prewarmReplyComplete "STAT prewarm_state running\r\n"
+                && !HandoverDrive.prewarmReplyComplete ""
+                && (HandoverDrive.PrewarmOutcome.notWarmed (HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory\r\n"))).metricReason == "memory_floor"
+                && HandoverDrive.prewarmRefusal (some "CLIENT_ERROR prewarm_out_of_range budget_mb\r\n") == "refused (CLIENT_ERROR prewarm_out_of_range budget_mb)"
+                && HandoverDrive.prewarmRefusal none == "no reply")]
+  r := r ++ [("prewarm outcome: the text and the metric label say 'not warmed (reason)' distinctly from a success",
+              (HandoverDrive.prewarmOutcome (rep "done" "budget" 0 0 3 0)).describe.startsWith "not warmed (budget)"
+                && (HandoverDrive.prewarmOutcome (rep "done" "completed" 100 0 3 0)).describe.startsWith "warmed"
+                && (HandoverDrive.prewarmOutcome (rep "done" "completed" 100 0 3 0)).metricReason == "warmed"
+                && (HandoverDrive.prewarmOutcome (rep "aborted" "memory" 0 0 3 0)).metricReason == "memory_floor"
+                && (HandoverDrive.prewarmOutcome (rep "done" "completed" 0 1 3 0)).metricReason == "already_cached"
+                && (nw "refused (x)").metricReason == "refused")]
+  return r
+
+private def prewarmRpcResults : List (String × Bool) := Id.run do
+  let bound := HandoverDrive.prewarmStopBoundMs
+  let poll := HandoverDrive.prewarmStopPollMs
+  let runR := "STAT prewarm_state running\r\nEND\r\n"
+  let doneR := "STAT prewarm_state aborted\r\nSTAT prewarm_reason cancelled\r\nEND\r\n"
+  let run := fun (m : HandoverDrive.PrewarmEnv (StateM (Nat × List Nat))) =>
+    (HandoverDrive.prewarmStopPhase m bound poll).run (0, [])
+  let mut r : List (String × Bool) := []
+  -- an RPC that never answers: cancel and every poll end at their deadline; the phase ends within the bound
+  let (never, (clk1, dls1)) := run (prewarmModel fun _ _ => (1000000, none))
+  r := r ++ [("prewarm RPC deadline: a successor that NEVER answers — the stop phase ends within the 2 s bound (not kubectl's 30 s), the stop is NOT confirmed, and no RPC was given more than the time left",
+              !never.stopped && never.last.isNone && clk1 <= bound && never.waited <= bound && never.waited == clk1
+                && dls1.all (· <= bound) && dls1.getLast? == some bound)]
+  -- slow answers inside the bound: observed late, still confirmed, still inside the bound
+  let (slow, (clk2, _)) := run (prewarmModel fun clock cmd =>
+    if cmd == HandoverDrive.prewarmCancelCmd then (300, some runR)
+    else if clock < 900 then (200, some runR) else (200, some doneR))
+  r := r ++ [("prewarm RPC deadline: slow answers (300 ms cancel, 200 ms polls) — the stop is observed once the run is over, inside the bound",
+              slow.stopped && clk2 <= bound && slow.waited == clk2 && HandoverDrive.prewarmSummary slow.last == HandoverDrive.prewarmSummary (some doneR))]
+  -- every answer is slow and running: polling stops at the bound, never past it
+  let (slowRun, (clk3, dls3)) := run (prewarmModel fun _ _ => (450, some runR))
+  r := r ++ [("prewarm RPC deadline: answers that keep saying running — polled until the bound, then given up (not confirmed), ended within the bound; the last RPC is cut to the time left",
+              !slowRun.stopped && clk3 <= bound && slowRun.waited <= bound && dls3.all (· <= bound) && dls3.all (· > 0))]
+  -- an answer that arrives AFTER the bound is ignored (the stop is not claimed from it)
+  let (late, _) := run (prewarmModel (ignoresDeadline := true) fun _ _ => (bound + 500, some doneR))
+  r := r ++ [("prewarm RPC deadline: a reply that arrives after the bound is ignored — NOT CONFIRMED, V1's evidence is not taken from a late answer",
+              !late.stopped && late.last.isNone)]
+  -- a reply inside the bound after a first slow one is accepted; the cancel's own reply can confirm at once
+  let (quick, (clk4, dls4)) := run (prewarmModel fun _ _ => (50, some doneR))
+  r := r ++ [("prewarm RPC deadline: a prompt answer to the cancel confirms the stop with no poll",
+              quick.stopped && clk4 == 50 && dls4.length == 1)]
+  -- the deadline of one RPC is the cap, and never more than what is left; nothing left = no RPC
+  r := r ++ [("prewarm RPC deadline: start / status RPCs get min(cap 3 s, time left to the 60 s bound); with nothing left none is made",
+              HandoverDrive.prewarmRpcDeadline 60000 HandoverDrive.prewarmRpcCapMs == some 3000
+                && HandoverDrive.prewarmRpcDeadline 1200 HandoverDrive.prewarmRpcCapMs == some 1200
+                && HandoverDrive.prewarmRpcDeadline 0 HandoverDrive.prewarmRpcCapMs == none
+                && HandoverDrive.prewarmRpcCapMs < 30000 && HandoverDrive.prewarmRpcCapMs > 0)]
+  -- the wait phase's worst case: ticks of status RPCs, each cut to min(cap, left): the sum never passes the bound
+  let waitSim := Id.run do
+    let mut clock := 0
+    let mut ticks := 0
+    while clock < HandoverDrive.prewarmBoundMs && ticks < 100000 do
+      ticks := ticks + 1
+      match HandoverDrive.prewarmRpcDeadline (HandoverDrive.prewarmBoundMs - clock) HandoverDrive.prewarmRpcCapMs with
+      | some d => clock := clock + d      -- a flared that never answers: each RPC runs to its deadline
+      | none => clock := HandoverDrive.prewarmBoundMs
+    return clock
+  r := r ++ [("prewarm RPC deadline: a flared that hangs in the wait phase cannot stretch the 60 s bound — status RPCs run to their (shrinking) deadlines and end exactly at the bound",
+              waitSim == HandoverDrive.prewarmBoundMs)]
+  r := r ++ [("kubectlBounded: timeout seconds are rendered with milliseconds (GNU timeout takes 1.500)",
+              Kubectl.timeoutSecs 1500 == "1.500" && Kubectl.timeoutSecs 2000 == "2.000" && Kubectl.timeoutSecs 5 == "0.005"
+                && Kubectl.timeoutSecs 100 == "0.100" && Kubectl.timeoutSecs 60000 == "60.000")]
   return r
 
 -- the checks are one long `do` (each `r := r ++ …` nests the rest): past
@@ -1009,6 +1190,9 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.heldSuccessors ccfg hNow [{ armedSent with fullSent := true, successorArmed := false }] [] [] 41 == [])]
   r := r ++ recoveryResults
   r := r ++ chainResults
+  r := r ++ prewarmResults
+  r := r ++ prewarmRpcResults
+  r := r ++ prewarmOutcomeResults
   r := r ++ rereadResults
   r := r ++ preDrainResults
   return r

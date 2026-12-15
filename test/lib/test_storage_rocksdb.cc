@@ -3396,6 +3396,150 @@ void test_blob_gc_reclaims_overwritten_values() {
 	cut_assert_operator(on.total, <, 2 * live);
 }
 
+// The prewarm's file list and a run over a real DB: the SST files level by level, then the blob
+// files newest first; every listed file exists; a run reads (or finds resident) all of their bytes.
+void test_prewarm_lists_ssts_before_blobs_and_reads_them() {
+	const char* dir = "tmp_rocksdb_prewarm";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	const string big(8192, 'b');		// >= 4096: a blob file
+	for (int round = 0; round < 3; round++) {
+		for (int k = 0; k < 50; k++) {
+			cut_assert_equal_int(0, storage_set_string(s, "s" + std::to_string(round) + "_" + std::to_string(k), "small" + std::to_string(k)));
+			cut_assert_equal_int(0, storage_set_string(s, "b" + std::to_string(round) + "_" + std::to_string(k), big));
+		}
+		cut_assert_equal_int(0, s->flush_for_test());
+	}
+	std::vector<cache_prewarm::file_item> files = s->prewarm_files();
+	cut_assert_operator(files.size(), >=, 6);			// 3 SSTs and 3 blob files
+	bool seen_blob = false;
+	uint64_t total = 0;
+	for (size_t i = 0; i < files.size(); i++) {
+		struct stat st;
+		cut_assert_equal_int(0, stat(files[i].path.c_str(), &st), cut_message("%s", files[i].path.c_str()));
+		cppcut_assert_equal(static_cast<uint64_t>(st.st_size), files[i].size);
+		total += files[i].size;
+		const bool blob = files[i].path.size() > 5 && files[i].path.substr(files[i].path.size() - 5) == ".blob";
+		if (blob) seen_blob = true;
+		cut_assert_false(seen_blob && !blob, cut_message("an SST is listed after a blob file: %s", files[i].path.c_str()));
+	}
+	cut_assert_true(seen_blob);
+
+	string err;
+	cut_assert_equal_int(0, s->prewarm_start(64, 0, 0, err));
+	s->prewarm_wait();
+	cache_prewarm::stats_t st = s->prewarm_stats();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(st.state));
+	cppcut_assert_equal(total, st.bytes_read + st.bytes_skipped_cached);
+	cppcut_assert_equal(static_cast<uint64_t>(files.size()), st.files_done);
+	cppcut_assert_equal(static_cast<uint64_t>(storage_rocksdb::kPrewarmDefaultRateKbps), st.rate_kbps);
+	// the data is intact
+	string out;
+	cut_assert_equal_int(0, storage_get_string(s, "b2_7", out));
+	cppcut_assert_equal(big, out);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+static int64_t prewarm_mem_unknown() { return -1; }
+static int64_t prewarm_mem_plenty() { return 1LL << 40; }
+
+// prewarm_start refuses every argument above its bound (the op rejects them first; this is the second
+// line) and never wraps: budget_mb * 1MiB, the deadline and the rate*1024 divisor stay in range.
+void test_prewarm_start_refuses_values_above_the_bounds() {
+	const char* dir = "tmp_rocksdb_prewarm_bounds";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	for (int k = 0; k < 50; k++) {
+		cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(k), string(8192, 'v')));
+	}
+	cut_assert_equal_int(0, s->flush_for_test());
+	s->prewarm_set_free_memory(&prewarm_mem_plenty);
+	const uint64_t bad[] = { 1ULL << 54, 1ULL << 63, UINT64_MAX };
+	string err;
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		cut_assert_equal_int(-1, s->prewarm_start(bad[i], 0, 0, err));
+		cppcut_assert_equal(string("out_of_range"), err);
+		cut_assert_equal_int(-1, s->prewarm_start(0, bad[i], 0, err));
+		cppcut_assert_equal(string("out_of_range"), err);
+		cut_assert_equal_int(-1, s->prewarm_start(0, 0, bad[i], err));
+		cppcut_assert_equal(string("out_of_range"), err);
+	}
+	cut_assert_equal_int(-1, s->prewarm_start(cache_prewarm::kMaxBudgetMb + 1, 0, 0, err));
+	cut_assert_equal_int(-1, s->prewarm_start(0, cache_prewarm::kMaxDeadlineMs + 1, 0, err));
+	cut_assert_equal_int(-1, s->prewarm_start(0, 0, cache_prewarm::kMaxRateKbps + 1, err));
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_idle), static_cast<int>(s->prewarm_stats().state));
+	// the maxima are accepted
+	cut_assert_equal_int(0, s->prewarm_start(cache_prewarm::kMaxBudgetMb, cache_prewarm::kMaxDeadlineMs, cache_prewarm::kMaxRateKbps, err));
+	s->prewarm_wait();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(s->prewarm_stats().state));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// The free memory is at or below the floor: the prewarm is refused as `memory` (not started with budget 0, which
+// would end `budget` and hide why), nothing is read; above the floor it reads.
+static int64_t prewarm_mem_at_floor() { return static_cast<int64_t>(storage_rocksdb::kPrewarmMemFloorBytes) - 1024 * 1024; }
+void test_prewarm_is_refused_below_the_free_memory_floor() {
+	const char* dir = "tmp_rocksdb_prewarm_floor";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	for (int k = 0; k < 50; k++) {
+		cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(k), string(8192, 'v')));
+	}
+	cut_assert_equal_int(0, s->flush_for_test());
+	string err;
+	s->prewarm_set_free_memory(&prewarm_mem_at_floor);
+	cut_assert_equal_int(-1, s->prewarm_start(64, 0, 0, err));
+	cppcut_assert_equal(string("memory"), err);
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_idle), static_cast<int>(s->prewarm_stats().state));
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->prewarm_stats().bytes_read);
+	s->prewarm_set_free_memory(&prewarm_mem_plenty);
+	cut_assert_equal_int(0, s->prewarm_start(64, 0, 0, err));
+	s->prewarm_wait();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(s->prewarm_stats().state));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// The free memory cannot be observed: a prewarm is refused (fail closed), nothing is read; once it can
+// be observed, and is above the floor, it reads.
+void test_prewarm_is_refused_when_the_free_memory_is_unknown() {
+	const char* dir = "tmp_rocksdb_prewarm_mem";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	for (int k = 0; k < 50; k++) {
+		cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(k), string(8192, 'v')));
+	}
+	cut_assert_equal_int(0, s->flush_for_test());
+	string err;
+	s->prewarm_set_free_memory(&prewarm_mem_unknown);
+	cut_assert_equal_int(-1, s->prewarm_start(64, 0, 0, err));
+	cppcut_assert_equal(string("memory_unknown"), err);
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_idle), static_cast<int>(s->prewarm_stats().state));
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->prewarm_stats().bytes_read);
+	s->prewarm_set_free_memory(&prewarm_mem_plenty);
+	cut_assert_equal_int(0, s->prewarm_start(64, 0, 0, err));
+	s->prewarm_wait();
+	cache_prewarm::stats_t st = s->prewarm_stats();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(st.state));
+	cut_assert_operator(st.bytes_read + st.bytes_skipped_cached, >, 0);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // Blob garbage the automatic GC leaves behind (seen live on a copy whose
 // garbage built up before GC was on: 2.37 GB of 2.86 GB garbage, and
 // RocksDB forced one GC in 22 h). RocksDB forces a compaction only when the

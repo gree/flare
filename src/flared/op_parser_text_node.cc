@@ -41,6 +41,7 @@
 #include "op_durable_count.h"
 #include "op_rebuild_resume.h"
 #include "op_wal_pin.h"
+#include "op_prewarm.h"
 #include "op_history.h"
 #include "op_repl_continuation.h"
 #include "op_repl_snapshot_request.h"
@@ -173,6 +174,9 @@ op* op_parser_text_node::_determine_op(const char* first, const char* buf, int& 
 			singleton<flared>::instance().get_cluster());
 	} else if (strcmp(first, "wal_pin") == 0) {
 		r = new op_wal_pin(this->_connection,
+			singleton<flared>::instance().get_storage());
+	} else if (strcmp(first, "prewarm") == 0) {
+		r = new op_prewarm(this->_connection,
 			singleton<flared>::instance().get_storage());
 	} else if (strcmp(first, "copy_discard") == 0) {
 		r = new op_copy_discard(this->_connection,

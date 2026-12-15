@@ -222,6 +222,19 @@ def results : List (String × Bool) := Id.run do
                 && (latencyClassOfTest "s-rollbackloss").isSome && (latencyClassOfTest "s-leasetakeover").isSome && (latencyClassOfTest "s-observefail").isSome
                 && (latencyClassOfTest "s-delete").isNone && (latencyClassOfTest "s-rolling").isNone && (latencyClassOfTest "s-continuation-delete").isNone
                 && (latencyClassOfTest "s-cordon-master").isNone)]
+  let hwListed := ["hw-sf0-before-fence-report", "hw-sf0-before-seal", "hw-sf0-before-v2", "hw-sf1-flared", "hw-sf1b-partial", "hw-sf1c-sealed",
+    "hw-sf2-map", "hw-sf3-configmap", "hw-sf4-ledger", "hw-sf6-seal-fail", "hw-sf6-promotion-fail", "hw-sf7-legacy-old-uid"]
+  let hcListed := ["hc-load-delayed", "hc-load-restart", "hc-load-dropped", "hc-load-expired"]
+  r := r ++ [("latency class: every handover-window fault suite and continuation seam is gated at 20 s",
+              (hwListed ++ hcListed).all fun t => (latencyClassOfTest t).map (·.limitUs) == some 20000000)]
+  r := r ++ [("latency class: the healthy ones (measure undelayed, hc-load delete/plain, continuation A4, seal, gen-race) stay at 2 s",
+              ["hw-measure-pvc", "hw-measure-tmpfs", "hw-measure-pvc-r1", "hw-seal", "hw-sf5", "hc-load-delete", "hc-load", "s-continuation-delete", "s-continuation-cordon-master"].all fun t => (latencyClassOfTest t).isNone)]
+  r := r ++ [("latency class: handover-window-measure gates the delayed (odd, 0-based) rounds at 20 s and the undelayed ones at 2 s",
+              [0, 2, 4].all (fun i => (measureRoundClass "pvc" i).isNone)
+                && [1, 3].all (fun i => (measureRoundClass "tmpfs" i).map (·.limitUs) == some 20000000)
+                && (latencyJudge "svc" { recs := [mkLat "STORED" 4439000], windows := [] } none (measureRoundClass "pvc" 1)).2.2.isNone
+                && (latencyJudge "svc" { recs := [mkLat "STORED" 4439000], windows := [] } none (measureRoundClass "pvc" 2)).2.2.isSome
+                && containsSubstr (latencyJudge "svc" { recs := [mkLat "STORED" 4439000], windows := [] } none (measureRoundClass "pvc" 1)).2.1 "waits over 2 s reported 1")]
   r := r ++ [("latency class: a 5 s wait passes in a listed suite and fails in an unlisted one; both print the 2 s count",
               (judged "s-abortretry" lres4).2.2.isNone && (judged "s-delete" lres4).2.2.isSome
                 && containsSubstr (judged "s-abortretry" lres4).2.1 "over 2 s 1"

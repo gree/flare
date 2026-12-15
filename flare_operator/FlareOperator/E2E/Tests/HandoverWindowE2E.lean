@@ -199,6 +199,9 @@ private def masterCount (c : Ctx) : IO Nat := do
     max / p99 / each, and the checks that the WINDOW sequence ran. -/
 def measureTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
+  -- a failing round does not end the measurement: the 5-round table is always produced,
+  -- the verdict fails at the end if any round failed
+  let mut roundFails : List String := []
   for i in [0:measureRounds] do
     IO.eprintln s!"# [{c.test}] round {i + 1} of {measureRounds}"
     -- the seam: in every second round the send of V2 to a pod it does not
@@ -209,9 +212,12 @@ def measureTest (c : Ctx) : IO TestResult := do
       then "printf '" ++ String.intercalate "\\n" ((List.range 3).map fun n => s!"{c.cfg.name}-nodes-{n} {delayMs}") ++ "\\n' > " ++ delayFile
       else s!"rm -f {delayFile}"
     if !(← inOperator c script).toOption.isSome then return .fail "the delay seam could not be set in the operator's container"
-    match ← switchTest { c with test := s!"{c.test}-r{i + 1}" } .deleteMaster with
+    -- the delayed rounds are an explicit class (limit W = 20 s, waits over 2 s reported); the others keep 2 s
+    let storage := c.test.drop "hw-measure-".length
+    match ← switchTest { c with test := s!"{c.test}-r{i + 1}" } .deleteMaster (cls := measureRoundClass storage i) with
     | .pass => pure ()
-    | other => return other
+    | .fail r => roundFails := roundFails ++ [s!"round {i + 1}: {r}"]
+    | .skip r => return .skip r
   discard <| inOperator c s!"rm -f {delayFile}"
   let log ← operatorLog c t0
   let scan := AbsentWindow.scan log
@@ -224,6 +230,8 @@ def measureTest (c : Ctx) : IO TestResult := do
   let targets := s!"master-absent window max {scan.ms.max?.getD 0} ms over {nWin}: <= 100 ms {if nWin > 0 && within 100 == nWin then "YES" else "NO"} ({within 100}/{nWin}), <= 300 ms {if nWin > 0 && within 300 == nWin then "YES" else "NO"} ({within 300}/{nWin})"
   IO.eprintln s!"# [{c.test}] {targets}"
   c.art "window.txt" targets
+  if !roundFails.isEmpty then
+    return .fail s!"{roundFails.length} of {measureRounds} rounds failed (the table above is complete): {roundFails}"
   let lines := log.splitOn "\n"
   let sealed := lines.filter fun l => containsSubstr l "successor sealed" && containsSubstr l "WINDOW"
   let legacy := lines.filter fun l => containsSubstr l "the legacy sequence is used"

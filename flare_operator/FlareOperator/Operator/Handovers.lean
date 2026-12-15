@@ -21,12 +21,17 @@ open FlareOperator.Health.HealthCheck
 
 /-- A prewarm that ended (or was refused): the operator log, a Kubernetes Event and the metric say "warmed" or
     "not warmed (reason)" — a run that read nothing is never reported as a success. -/
-def reportPrewarmOutcome (crName ns : String) (partition : Nat) (successor : String) (o : HandoverDrive.PrewarmOutcome) : IO Unit := do
+def prewarmEventBoundMs : Nat := 1000
+
+/-- The Event is best effort and bounded: an API that stops answering must not hold the handover (pre-drain, V1)
+    past the prewarm's own bound. `kubectlCmd` is a test seam. -/
+def reportPrewarmOutcome (crName ns : String) (partition : Nat) (successor : String) (o : HandoverDrive.PrewarmOutcome)
+    (kubectlCmd : String := "kubectl") : IO Unit := do
   notePrewarmOutcome o.metricReason
   let msg := s!"p{partition} successor {successor}: prewarm {o.describe}"
   IO.eprintln s!"[flare-operator] HANDOVER p{partition} PREWARM RESULT {msg}"
   Bridge.emitEvent crName ns (match o with | .warmed _ none => "FlarePrewarmWarmed" | .warmed _ _ => "FlarePrewarmPartial" | .notWarmed _ => "FlarePrewarmNotWarmed") msg
-    (match o with | .warmed _ none => false | _ => true)
+    (match o with | .warmed _ none => false | _ => true) (some prewarmEventBoundMs) kubectlCmd
 
 /-- The recorded (authoritative) history of partition `p`, from the loaded
     store: what "the same history" means for a lagging copy. -/

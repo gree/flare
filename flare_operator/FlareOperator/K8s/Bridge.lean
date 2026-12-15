@@ -1492,7 +1492,8 @@ def serviceEndpointPods (svc ns : String) : IO (Except String (List String)) := 
 
 /-- A Kubernetes Event on the FlareCluster (operator actions the user must
     see: a cordon move blocked below minCopies, held, released). -/
-def emitEvent (crName ns reason message : String) (warning : Bool := false) : IO Unit := do
+def emitEvent (crName ns reason message : String) (warning : Bool := false) (boundMs : Option Nat := none)
+    (kubectlCmd : String := "kubectl") : IO Unit := do
   let ms ← wallMs
   let name := s!"{crName}.{reason.toLower}.{ms}"
   let ev := Lean.Json.mkObj [
@@ -1506,9 +1507,16 @@ def emitEvent (crName ns reason message : String) (warning : Bool := false) : IO
   -- create, not apply: the name is new every time, and apply first GETs the
   -- object, which the role does not grant on events (41165977319 C3: every
   -- cordon Event was refused, Forbidden "cannot get resource events")
-  match ← kubectlApplyManifest ev.compress "create" with
+  -- `boundMs`: a best-effort Event whose caller must not wait on an API that stopped answering
+  let r ← match boundMs with
+    | none => kubectlApplyManifest ev.compress "create"
+    | some b => kubectlApplyManifestBounded b ev.compress "create" kubectlCmd
+  match r with
   | .ok _ => pure ()
-  | .error e => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded: {e}"
+  | .error e =>
+    match boundMs with
+    | none => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded: {e}"
+    | some b => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded (timed out after {b} ms or failed): {e}"
 
 /-- The FlareCluster's status.conditions as read (none = unreadable). -/
 def readStatusConditions (crName ns : String) : IO (Option (Array Lean.Json)) := do

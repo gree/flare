@@ -4,6 +4,8 @@
   cannot see a child that ignores SIGTERM). Called from UnitTests.run.
 -/
 import FlareOperator.Kubectl
+import FlareOperator.K8s.Bridge
+import FlareOperator.Operator.Handovers
 import FlareOperator.StateMachine.HandoverDrive
 
 namespace FlareOperator.UnitTestsRealProc
@@ -83,6 +85,28 @@ def results : IO (List (String × Bool)) := do
   let s2 ← run (HandoverDrive.prewarmRpcDeadline 800 cap).get! deaf
   r := r ++ [(s!"status with 800 ms of the bound left, real deaf child: returns in {s2.elapsedMs} ms (≤ 800 + {epsilonMs}), timeout",
               s2.timedOut && s2.elapsedMs <= 800 + epsilonMs)]
+  -- the manifest call / the prewarm Event against a kubectl that never answers (a stand-in script, never on PATH)
+  let dir : System.FilePath := s!"/tmp/flare-evt-test-{← IO.Process.getPID}-{← IO.monoNanosNow}"
+  IO.FS.createDirAll dir
+  let fake := dir / "kubectl"
+  IO.FS.writeFile fake "#!/bin/sh\ntrap '' TERM\nsleep 10\n"
+  IO.setAccessRights fake { user := {read := true, write := true, execution := true}, group := {read := true, execution := true}, other := {read := true, execution := true} }
+  let budget := 500
+  let m0 ← IO.monoMsNow
+  let e1 ← Kubectl.kubectlApplyManifestBounded budget "kind: Event" "create" fake.toString
+  let dm := (← IO.monoMsNow) - m0
+  r := r ++ [(s!"bounded manifest call against a stalled kubectl (budget {budget} ms): error after {dm} ms (< 2 x budget)",
+              (match e1 with | .error _ => true | .ok _ => false) && dm < 2 * budget)]
+  let myPid ← IO.Process.getPID
+  let es ← System.FilePath.readDir "/tmp"
+  let leftover := es.any fun en => en.fileName.startsWith s!"flare-operator-manifest-{myPid}-"
+  r := r ++ [("bounded manifest call: temp file removed after a timeout", !leftover)]
+  let p0 ← IO.monoMsNow
+  reportPrewarmOutcome "c" "ns" 3 "succ" (.notWarmed "no data") fake.toString
+  let dp := (← IO.monoMsNow) - p0
+  r := r ++ [(s!"prewarm outcome with an Event that never answers: returns in {dp} ms (≤ {prewarmEventBoundMs} + {epsilonMs}); the handover goes on to pre-drain / V1, no map write in the step",
+              decide (dp <= prewarmEventBoundMs + epsilonMs))]
+  IO.FS.removeDirAll dir
   return r
 
 end FlareOperator.UnitTestsRealProc

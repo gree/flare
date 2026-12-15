@@ -159,6 +159,28 @@ def kubectlApplyManifest (manifest : String) (verb : String := "apply") : IO (Ex
   catch e =>
     return .error s!"kubectl {verb} error: {e}"
 
+/-- `kubectlApplyManifest` with a hard wall-clock budget of `timeoutMs` (`runBounded`: the child is gone, kill
+    included, within it); for a best-effort write whose caller must not wait on an API that stopped answering.
+    The temp file is removed in every case. `cmd` is `kubectl`; a test passes a stand-in. -/
+def kubectlApplyManifestBounded (timeoutMs : Nat) (manifest : String) (verb : String := "apply")
+    (cmd : String := "kubectl") : IO (Except String String) := do
+  let pid ← IO.Process.getPID
+  let nowNs ← IO.monoNanosNow
+  let tmpPath : System.FilePath := s!"/tmp/flare-operator-manifest-{pid}-{nowNs}.yaml"
+  try
+    IO.FS.writeFile tmpPath manifest
+    let result ← runBounded (max timeoutMs 1) cmd #[verb, "-f", tmpPath.toString].toList
+    if result.exitCode == 0 then
+      return .ok result.stdout
+    else if result.timedOut then
+      return .error s!"kubectl {verb} timed out after {timeoutMs} ms"
+    else
+      return .error s!"kubectl {verb} failed (exit {result.exitCode}): {result.stderr}"
+  catch e =>
+    return .error s!"kubectl {verb} error: {e}"
+  finally
+    try IO.FS.removeFile tmpPath catch _ => pure ()
+
 /-- An optional field of a JSON object (none when absent or of another
     type). `noinline`: inlined, every `Except.toOption` of the 26
     `spec.rocksdb` fields became a two-way match with the rest of the

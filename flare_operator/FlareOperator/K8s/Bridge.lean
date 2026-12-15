@@ -438,55 +438,89 @@ def persistMayReplace (ours : Nat) (stored : Option String) : Bool :=
   | some d => nodeMapDataVersion d ≤ ours
   | none => true
 
+/-- What the precondition persist needs of the API (`casPersistWith`); the real
+    one is `kubectl` (`casPersistNodeMap`), a test passes an in-memory object. -/
+structure CmOps where
+  /-- the resourceVersion the last own write returned (none = unknown) -/
+  cachedRv : IO (Option String)
+  setCachedRv : Option String → IO Unit
+  /-- (resourceVersion, `data.nodeMap`) as the object holds them now; an error
+      naming `NotFound` when the object does not exist -/
+  read : IO (Except String (String × Option String))
+  /-- replace `data.nodeMap` only if the object still has this resourceVersion;
+      the new resourceVersion, or the refusal -/
+  patchIf : String → String → IO (Except String String)
+  /-- create the object with `data.nodeMap`; an error naming `AlreadyExists`
+      when it does -/
+  create : String → IO (Except String Unit)
+
 /-- The node map persisted in ONE request that carries a precondition (what the
-    old blind merge patch did not): a JSON patch of `data.nodeMap` that tests
-    the object's `resourceVersion` — the one the last own write returned (the
+    old blind merge patch did not): a patch of `data.nodeMap` that tests the
+    object's `resourceVersion` — the one the last own write returned (the
     cache), or the one just read. A refusal (someone wrote the object since)
     drops the cache, reads the object again and, when the version it holds is
     NEWER than ours, stops with an error (it is never overwritten with an older
     map; the caller holds its publish); else patches with the fresh
-    resourceVersion. An object that does not exist is created (`kubectl create`:
-    a create race is an AlreadyExists, which reads the winner and goes on from
-    there, never an overwrite). Persisted-before-publish (SAF-09) is the
-    caller's: it publishes only after `.ok`. -/
-def casPersistNodeMap (cmName ns data : String) : IO (Except String Unit) := do
+    resourceVersion. An object that does not exist is created (a create race is
+    an AlreadyExists, which reads the winner and goes on from there, never an
+    overwrite). Persisted-before-publish (SAF-09) is the caller's: it publishes
+    only after `.ok`. -/
+def casPersistWith (ops : CmOps) (data : String) : IO (Except String Unit) := do
   let ours := nodeMapDataVersion data
-  let attempt := fun (rv : String) =>
-    patchConfigMap cmName ns [
-      Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
-      Lean.Json.mkObj [("op", "replace"), ("path", "/data/nodeMap"), ("value", Lean.Json.str data)]]
-  let keep := fun (rv : String) => do
-    let g ← configMapFenceGenRef.get
-    configMapCacheRef.set (some (cmName, rv, g))
-  let cached ← configMapCacheRef.get
-  if let some (c, rv, _) := cached then
-    if c == cmName && !rv.isEmpty then
-      match ← attempt rv with
-      | .ok rv2 => keep rv2; return .ok ()
-      | .error _ => configMapCacheRef.set none
+  if let some rv := ← ops.cachedRv then
+    if !rv.isEmpty then
+      match ← ops.patchIf rv data with
+      | .ok rv2 => ops.setCachedRv (some rv2); return .ok ()
+      | .error _ => ops.setCachedRv none
   let mut lastErr := "the node-map ConfigMap could not be written"
   for _ in [0:3] do
-    match ← readConfigMapFence cmName ns with
+    match ← ops.read with
     | .error e =>
       if (e.splitOn "NotFound").length > 1 then
-        let manifest := (Lean.Json.mkObj [
-          ("apiVersion", "v1"), ("kind", "ConfigMap"),
-          ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
-          ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str data)])]).compress
-        match ← kubectlApplyManifest manifest "create" with
-        | .ok _ => configMapCacheRef.set none; return .ok ()
+        match ← ops.create data with
+        | .ok _ => ops.setCachedRv none; return .ok ()
         | .error e2 =>
           lastErr := s!"configmap create failed: {e2}"
           -- another writer created it first: read what it holds
           if (e2.splitOn "AlreadyExists").length > 1 then continue else return .error lastErr
       else return .error e
-    | .ok (rv, _, stored) =>
+    | .ok (rv, stored) =>
       if !persistMayReplace ours stored then
         return .error s!"the node-map ConfigMap already holds a newer map (v{(stored.map nodeMapDataVersion).getD 0} > v{ours}): not overwritten"
-      match ← attempt rv with
-      | .ok rv2 => keep rv2; return .ok ()
-      | .error e => lastErr := e; configMapCacheRef.set none
+      match ← ops.patchIf rv data with
+      | .ok rv2 => ops.setCachedRv (some rv2); return .ok ()
+      | .error e => lastErr := e; ops.setCachedRv none
   return .error lastErr
+
+/-- `casPersistWith` against the cluster (kubectl). -/
+def casPersistNodeMap (cmName ns data : String) : IO (Except String Unit) := do
+  let ops : CmOps := {
+    cachedRv := do
+      match ← configMapCacheRef.get with
+      | some (c, rv, _) => pure (if c == cmName then some rv else none)
+      | none => pure none
+    setCachedRv := fun
+      | some rv => do
+        let g ← configMapFenceGenRef.get
+        configMapCacheRef.set (some (cmName, rv, g))
+      | none => configMapCacheRef.set none
+    read := do
+      match ← readConfigMapFence cmName ns with
+      | .error e => pure (.error e)
+      | .ok (rv, _, stored) => pure (.ok (rv, stored))
+    patchIf := fun rv d =>
+      patchConfigMap cmName ns [
+        Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+        Lean.Json.mkObj [("op", "replace"), ("path", "/data/nodeMap"), ("value", Lean.Json.str d)]]
+    create := fun d => do
+      let manifest := (Lean.Json.mkObj [
+        ("apiVersion", "v1"), ("kind", "ConfigMap"),
+        ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
+        ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str d)])]).compress
+      match ← kubectlApplyManifest manifest "create" with
+      | .ok _ => pure (.ok ())
+      | .error e => pure (.error e) }
+  casPersistWith ops data
 
 /-- Update (or create) a ConfigMap with the current node-map data.
     Used to persist the operator's view of the cluster. One request with a

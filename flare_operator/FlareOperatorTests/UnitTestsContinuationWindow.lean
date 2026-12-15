@@ -431,6 +431,121 @@ private def p1Results : List (String × Bool) := Id.run do
   return r
 
 -- ═══════════════════════════════════════════════════════════════════════
+-- (D) the persist with a precondition, against an in-memory ConfigMap
+-- ═══════════════════════════════════════════════════════════════════════
+
+open FlareOperator.K8s.Bridge in
+/-- An in-memory ConfigMap (resourceVersion, `data.nodeMap`) behind `CmOps`, with the calls it took and an
+    optional rival that writes between the operator's read and its next request. -/
+private def fakeCm (obj : IO.Ref (Option (Nat × String))) (cache : IO.Ref (Option String))
+    (calls : IO.Ref (List String)) (rival : IO.Ref (Option (Nat × String))) : CmOps :=
+  { cachedRv := cache.get
+    setCachedRv := fun v => cache.set v
+    read := do
+      calls.modify (· ++ ["read"])
+      match ← obj.get with
+      | none => pure (.error "Error from server (NotFound): configmaps \"x-node-map\" not found")
+      | some (rv, d) => pure (.ok (toString rv, some d))
+    patchIf := fun rv d => do
+      calls.modify (· ++ ["patch"])
+      -- the rival writes first (once): between the operator's read and its request
+      if let some (_, rd) := ← rival.get then
+        rival.set none
+        let cur := (← obj.get).map (·.1) |>.getD 0
+        obj.set (some (cur + 1, rd))
+      match ← obj.get with
+      | none => pure (.error "NotFound")
+      | some (orv, _) =>
+        if toString orv != rv then pure (.error "the server rejected our request: test failed on /metadata/resourceVersion")
+        else do
+          obj.set (some (orv + 1, d))
+          pure (.ok (toString (orv + 1)))
+    create := fun d => do
+      calls.modify (· ++ ["create"])
+      -- a rival creates it first (once): the create is refused as AlreadyExists
+      if let some (_, rd) := ← rival.get then
+        rival.set none
+        obj.set (some (1, rd))
+        pure (.error "Error from server (AlreadyExists): configmaps already exists")
+      else match ← obj.get with
+        | some _ => pure (.error "AlreadyExists")
+        | none => obj.set (some (1, d)); pure (.ok ()) }
+
+private def mapV (v : Nat) : String := s!"version={v}\nm:12121 role=1 state=1 partition=0"
+
+/-- (name, ok) of the persist checks that need IO. -/
+def persistResultsIO : IO (List (String × Bool)) := do
+  let mut r : List (String × Bool) := []
+  let mk := fun (o : Option (Nat × String)) => do
+    pure ((← IO.mkRef o), (← IO.mkRef (none : Option String)), (← IO.mkRef ([] : List String)),
+          (← IO.mkRef (none : Option (Nat × String))))
+  -- steady state: the first write reads then patches, every later one is ONE request with the cached resourceVersion
+  let (obj, cache, calls, rival) ← mk (some (5, mapV 8))
+  let ops := fakeCm obj cache calls rival
+  let a ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 9)
+  let c1 ← calls.get
+  calls.set []
+  let b ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 10)
+  let c2 ← calls.get
+  r := r ++ [("D: the persist reads once, then every write is ONE request (a patch with the resourceVersion of the last own write)",
+              a.toBool && b.toBool && c1 == ["read", "patch"] && c2 == ["patch"] && (← obj.get) == some (7, mapV 10))]
+  -- another writer changed the object: the cached resourceVersion is refused, the object is read again and written
+  let (obj, cache, calls, rival) ← mk (some (5, mapV 8))
+  let ops := fakeCm obj cache calls rival
+  let _ ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 9)
+  obj.set (some (40, mapV 9))
+  calls.set []
+  let c ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 10)
+  r := r ++ [("D: a stale resourceVersion is refused by the precondition; the object is read again and the same map is written on the fresh one",
+              c.toBool && (← calls.get) == ["patch", "read", "patch"] && (← obj.get) == some (41, mapV 10))]
+  -- the object holds a NEWER map: never overwritten
+  let (obj, cache, calls, rival) ← mk (some (5, mapV 12))
+  let ops := fakeCm obj cache calls rival
+  let d ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 10)
+  r := r ++ [("D: an object that holds a newer map is not overwritten with an older one (an error: the caller holds its publish)",
+              !d.toBool && (← obj.get) == some (5, mapV 12) && (← calls.get) == ["read"])]
+  -- a rival writes a newer map between the read and the patch: refused by the precondition, read again, still not overwritten
+  let (obj, cache, calls, rival) ← mk (some (5, mapV 8))
+  let ops := fakeCm obj cache calls rival
+  rival.set (some (0, mapV 15))
+  let e ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 10)
+  r := r ++ [("D: a newer map written between the read and the patch is not overwritten (the precondition refuses, the re-read sees it)",
+              !e.toBool && (← obj.get) == some (6, mapV 15))]
+  -- … and an older rival write is replaced by the fresh patch
+  let (obj, cache, calls, rival) ← mk (some (5, mapV 8))
+  let ops := fakeCm obj cache calls rival
+  rival.set (some (0, mapV 9))
+  let f ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 10)
+  r := r ++ [("D: an older rival write between the read and the patch is replaced on the fresh resourceVersion",
+              f.toBool && (← obj.get) == some (7, mapV 10) && (← calls.get) == ["read", "patch", "read", "patch"])]
+  -- the object does not exist: created, not applied
+  let (obj, cache, calls, rival) ← mk none
+  let ops := fakeCm obj cache calls rival
+  let g ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 3)
+  r := r ++ [("D: a missing object is created (never a blind apply); the next write has no cached resourceVersion and reads first",
+              g.toBool && (← obj.get) == some (1, mapV 3) && (← calls.get) == ["read", "create"] && (← cache.get).isNone)]
+  -- a create race: the rival's newer map wins and is not overwritten; an older one is
+  let (obj, cache, calls, rival) ← mk none
+  let ops := fakeCm obj cache calls rival
+  rival.set (some (0, mapV 30))
+  let h ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 3)
+  r := r ++ [("D: a create race with a newer map (AlreadyExists) is read and not overwritten",
+              !h.toBool && (← obj.get) == some (1, mapV 30) && (← calls.get) == ["read", "create", "read"])]
+  let (obj, cache, calls, rival) ← mk none
+  let ops := fakeCm obj cache calls rival
+  rival.set (some (0, mapV 2))
+  let i ← FlareOperator.K8s.Bridge.casPersistWith ops (mapV 3)
+  r := r ++ [("D: a create race with an older map is replaced on the fresh resourceVersion",
+              i.toBool && (← obj.get) == some (2, mapV 3))]
+  -- another error (not NotFound / refusal): nothing is claimed persisted
+  let (obj, cache, calls, rival) ← mk (some (5, mapV 8))
+  let bad : FlareOperator.K8s.Bridge.CmOps := { fakeCm obj cache calls rival with read := pure (.error "kubectl failed (exit 1): connection refused") }
+  let j ← FlareOperator.K8s.Bridge.casPersistWith bad (mapV 10)
+  r := r ++ [("D: an unreadable object is an error, never a claimed persist (the publish stays held)",
+              !j.toBool && (← obj.get) == some (5, mapV 8))]
+  return r
+
+-- ═══════════════════════════════════════════════════════════════════════
 
 set_option maxRecDepth 4096 in
 /-- Every check: (name, ok). -/

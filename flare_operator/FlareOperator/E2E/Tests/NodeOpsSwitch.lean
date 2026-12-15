@@ -938,6 +938,14 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let fastLines := (opLog.splitOn "\n").filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "gates decided before V1, successor re-read): fast path taken"
     let fallbackLines := (opLog.splitOn "\n").filter fun l => containsSubstr l "the gates decided before V1 do not stand" || containsSubstr l "no decision was made before the window"
     c.event s!"continuation fast-path lines in the operator log: {fastLines.length} (fallbacks to the full gates: {fallbackLines.length})"
+    -- the window's breakdown of THIS run, from the operator's own timed steps (every step of the handover
+    -- tick, the status writes with their phase, the publishes), so the shortening is attributed in the
+    -- same run that measures it
+    let breakdown := (opLog.splitOn "\n").filter fun l =>
+      (containsSubstr l "HANDOVER" && (containsSubstr l " step " || containsSubstr l "master-absent window"))
+        || containsSubstr l "PUBLISH TIMING" || containsSubstr l "WINDOW TIMING" || containsSubstr l "WINDOW PREWARM"
+        || containsSubstr l "TEST SEAM"
+    c.art "window-breakdown.txt" (String.intercalate "\n" breakdown)
     if contOn && absentChecked && absentBound.isNone && (op == .deleteMaster || op == .cordonMaster) && fastLines.isEmpty then
       checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the continuation's window did not take the fast path (gates decided before V1, successor re-read): no `fast path taken` line in the operator log; fallbacks to the full gates: {fallbackLines.take 2}")
     -- a handover that was HALTED (a silent successor, no continuation proof)

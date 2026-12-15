@@ -4042,6 +4042,8 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsContinuationWindow.results do
     check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsContinuationWindow.persistResultsIO do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsPlaceholderDrain.results do

@@ -126,12 +126,13 @@ def afterWrite (ok : Bool) (before after : Entry) (act : Action) : Entry × Acti
 
 /-- TEST SEAM (never active unless `FLARE_TEST_STATUS_WRITE_FAIL_FILE` names an
     existing file) — the status write of one ledger phase fails.
-    File: one line `PHASE MODE [v2|nov2] [once] [tickend]`, PHASE one of `demoting`,
+    File: one seam per line (`SaveSeam.firstFor`: the first line that names the write;
+    `once` removes that line), each `PHASE MODE [v2|nov2] [once] [tickend]`, PHASE one of `demoting`,
     `preparing`, `committingReplicas`, `promoting`; MODE `ambiguous` (the write
     is performed, then reported as failed: it reached the API server but the
     operator saw an error or a timeout) or `unpersisted` (reported as failed
     without writing: refused). `v2` / `nov2` restrict it to an entry with / without
-    V2 recorded; `once` removes the file at its first use. `tickend` moves the
+    V2 recorded; `once` removes its line (the file with its last line) at its first use. `tickend` moves the
     failure from the writes the drive makes BEFORE an act (`site = .act`) to the
     ledger write at the end of a tick and the one after a V2 publish
     (`site = .tickEnd`: the `persist` of the tick, which is not a write that

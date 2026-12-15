@@ -93,6 +93,7 @@ connection_tcp::connection_tcp(const std::string& host, int port):
 		_request_arrival_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
+		_reply_bound(false),
 		_open_failed_at_ms(0),
 		_sender_given_up(false) {
 }
@@ -126,6 +127,7 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_in addr):
 		_request_arrival_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
+		_reply_bound(false),
 		_open_failed_at_ms(0),
 		_sender_given_up(false) {
 }
@@ -159,6 +161,7 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_un addr):
 		_request_arrival_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
+		_reply_bound(false),
 		_open_failed_at_ms(0),
 		_sender_given_up(false) {
 }
@@ -208,6 +211,34 @@ void connection_tcp::_stamp_request_arrival() {
 	if (this->_request_window_ms > 0 && this->_deadline_ms == 0) {
 		this->_deadline_ms = this->_request_arrival_ms + (uint64_t)this->_request_window_ms;
 	}
+}
+
+int connection_tcp::set_reply_deadline(uint64_t until_ms, int floor_ms) {
+	const uint64_t now = monotonic_ms_now();
+	const uint64_t left = until_ms > now ? until_ms - now : 0;
+	const uint64_t budget = max<uint64_t>(left, (uint64_t)(floor_ms > 0 ? floor_ms : 0));
+	this->_write_deadline_ms = now + budget;
+	this->_reply_bound = true;
+	return 0;
+}
+
+void connection_tcp::clear_reply_deadline() {
+	this->_write_deadline_ms = 0;
+	this->_reply_bound = false;
+}
+
+// close that does not wait for unsent data: SO_LINGER 0 makes the kernel
+// drop the send queue and reset the peer, shutdown first so a blocked
+// reader of the same socket wakes
+void connection_tcp::_abort_close() {
+	if (this->_sock >= 0) {
+		struct linger lg;
+		lg.l_onoff = 1;
+		lg.l_linger = 0;
+		setsockopt(this->_sock, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+		::shutdown(this->_sock, SHUT_RDWR);
+	}
+	this->close();
 }
 
 int connection_tcp::set_write_deadline_from_now(int ms) {
@@ -662,7 +693,14 @@ int connection_tcp::write(const char* p, int bufsiz, bool buffered) {
 
 	// opt-in write bounds (see _write_progress_timeout_ms): -4 = no progress
 	// for the progress timeout, -5 = the total write deadline passed
-	const bool bounded = this->_write_progress_timeout_ms > 0 || this->_write_deadline_ms > 0;
+	// a client request with a window W (connection::begin_request) bounds its
+	// reply too: no byte accepted for W closes the connection (a reply that
+	// is making progress is never cut by a total bound)
+	int progress_ms = this->_write_progress_timeout_ms;
+	if (progress_ms <= 0 && this->_request_tracking && this->_request_window_ms > 0) {
+		progress_ms = this->_request_window_ms;
+	}
+	const bool bounded = progress_ms > 0 || this->_write_deadline_ms > 0;
 	uint64_t last_progress_ms = bounded ? monotonic_ms_now() : 0;
 	int written = 0;
 	while (written < bufsiz) {
@@ -672,13 +710,20 @@ int connection_tcp::write(const char* p, int bufsiz, bool buffered) {
 			if (this->_write_deadline_ms > 0 && now >= this->_write_deadline_ms) {
 				bound_errno = -5;
 				log_warning("write deadline exceeded (%d of %d bytes written) -> closing socket", written, bufsiz);
-			} else if (this->_write_progress_timeout_ms > 0 && now >= last_progress_ms + (uint64_t)this->_write_progress_timeout_ms) {
+			} else if (progress_ms > 0 && now >= last_progress_ms + (uint64_t)progress_ms) {
 				bound_errno = -4;
 				log_warning("write made no progress for %d msec (peer connected but not reading; %d of %d bytes written) -> closing socket",
-					this->_write_progress_timeout_ms, written, bufsiz);
+					progress_ms, written, bufsiz);
 			}
 			if (bound_errno != 0) {
-				this->close();
+				if (this->_request_tracking || this->_reply_bound) {
+					// a client that does not take its reply: reset it, so it
+					// observes the end of the connection and not a FIN queued
+					// behind the bytes it never read
+					this->_abort_close();
+				} else {
+					this->close();
+				}
 				this->_errno = bound_errno;
 				delete[] this->_write_buf;
 				this->_write_buf = NULL;
@@ -697,8 +742,8 @@ int connection_tcp::write(const char* p, int bufsiz, bool buffered) {
 				int wait_ms = connection_tcp::write_timeout;
 				if (bounded) {
 					const uint64_t now = monotonic_ms_now();
-					if (this->_write_progress_timeout_ms > 0) {
-						const uint64_t until = last_progress_ms + (uint64_t)this->_write_progress_timeout_ms;
+					if (progress_ms > 0) {
+						const uint64_t until = last_progress_ms + (uint64_t)progress_ms;
 						const int left = until > now ? (int)(until - now) : 0;
 						if (left < wait_ms) wait_ms = left;
 					}

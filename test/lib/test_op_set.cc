@@ -44,6 +44,11 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <limits>
 #include <boost/lexical_cast.hpp>
 #include <boost/predef/other/endian.h>
@@ -57,6 +62,7 @@ namespace test_op_set
 		EXPOSE(op_set, _entry);
 		EXPOSE(op_set, _too_large);
 		EXPOSE(op, set_proxy);
+		EXPOSE(op, _send_terminal_result);
 	TEST_OP_CLASS_END;
 
 	// A request line, then a data block of `size` zero bytes and "\r\n" that is
@@ -521,6 +527,216 @@ namespace test_op_set
 		}
 		::close(fds[1]);
 	}
+
+	// ---- what the CLIENT observes on a real TCP socket, from the first byte of
+	// its request: the terminal reply of a request that ran into W (and the
+	// reply of a tracked request in general) is bounded, so the client sees the
+	// error or the end of the connection within W + a margin even when it does
+	// not read.
+	namespace {
+		struct tcp_pair {
+			int cfd;
+			int sfd;
+			tcp_pair(int client_rcvbuf, int server_sndbuf) : cfd(-1), sfd(-1)
+			{
+				signal(SIGPIPE, SIG_IGN);
+				int l = socket(AF_INET, SOCK_STREAM, 0);
+				int on = 1;
+				setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+				if (server_sndbuf > 0) setsockopt(l, SOL_SOCKET, SO_SNDBUF, &server_sndbuf, sizeof(server_sndbuf));
+				struct sockaddr_in a;
+				memset(&a, 0, sizeof(a));
+				a.sin_family = AF_INET;
+				a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				a.sin_port = 0;
+				if (bind(l, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(l, 1) != 0) { ::close(l); return; }
+				socklen_t alen = sizeof(a);
+				getsockname(l, (struct sockaddr*)&a, &alen);
+				cfd = socket(AF_INET, SOCK_STREAM, 0);
+				if (client_rcvbuf > 0) setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &client_rcvbuf, sizeof(client_rcvbuf));
+				if (connect(cfd, (struct sockaddr*)&a, sizeof(a)) != 0) { ::close(l); return; }
+				sfd = accept(l, NULL, NULL);
+				::close(l);
+				if (sfd >= 0) fcntl(sfd, F_SETFL, fcntl(sfd, F_GETFL, 0) | O_NONBLOCK);	// as flared's accepted sockets
+			}
+			~tcp_pair()
+			{
+				if (cfd >= 0) ::close(cfd);
+				if (sfd >= 0) ::close(sfd);
+			}
+		};
+
+		// the server side of one request: reads it, answers it by `mode`
+		struct reply_server {
+			enum { stalled_body, big_normal_reply, big_terminal_reply, small_reply };
+			int mode;
+			int window_ms;
+			size_t big;
+			int sfd;
+			int write_result;
+			pthread_t th;
+			bool started;
+			reply_server(int m, int w, size_t b, int fd) : mode(m), window_ms(w), big(b), sfd(fd), write_result(0), started(false)
+			{
+				started = (pthread_create(&th, NULL, &reply_server::run, this) == 0);
+			}
+			~reply_server() { if (started) pthread_join(th, NULL); }
+			static void* run(void* p)
+			{
+				reply_server* s = static_cast<reply_server*>(p);
+				struct sockaddr_in in_addr;
+				memset(&in_addr, 0, sizeof(in_addr));
+				connection_tcp* t = new connection_tcp(s->sfd, in_addr);
+				shared_connection c(t);
+				t->set_read_timeout(8000);
+				t->begin_request(s->window_ms);
+				test_op_set op(c);
+				if (s->mode == stalled_body) {
+					if (op._parse_text_server_parameters() < 0 && c->request_deadline_expired()) {
+						op._send_terminal_result(op::result_server_error, "request timeout");
+					}
+				} else {
+					char* line = NULL;
+					const int n = t->readline(&line);
+					delete[] line;
+					if (n <= 0) return NULL;
+					if (s->mode == big_normal_reply) {
+						const string reply(s->big, 'x');
+						s->write_result = t->write(reply.data(), reply.size());
+					} else if (s->mode == big_terminal_reply) {
+						const string message(s->big, 'x');
+						op._send_terminal_result(op::result_server_error, message.c_str());
+					} else {
+						t->writeline("END");
+					}
+				}
+				c->close();
+				return NULL;
+			}
+		};
+
+		// the client sees the end of the connection (reset / hangup) without reading
+		uint64_t wait_connection_end(int fd, int timeout_ms, bool& ended)
+		{
+			struct pollfd pfd;
+			pfd.fd = fd;
+			pfd.events = 0;		// POLLHUP / POLLERR are always reported
+			pfd.revents = 0;
+			const int n = poll(&pfd, 1, timeout_ms);
+			ended = n > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0;
+			return mono_ms();
+		}
+
+		// reads until EOF / error / timeout; true when the connection ended
+		bool read_to_end(int fd, string& out, int timeout_ms)
+		{
+			const uint64_t until = mono_ms() + timeout_ms;
+			char buf[8192];
+			while (mono_ms() < until) {
+				struct pollfd pfd;
+				pfd.fd = fd;
+				pfd.events = POLLIN;
+				pfd.revents = 0;
+				if (poll(&pfd, 1, 100) <= 0) continue;
+				const ssize_t n = read(fd, buf, sizeof(buf));
+				if (n == 0) return true;
+				if (n < 0) return errno != EINTR && errno != EAGAIN;
+				out.append(buf, n);
+			}
+			return false;
+		}
+	}
+
+	void test_client_observes_the_request_timeout_error_within_w_of_its_first_byte()
+	{
+		tcp_pair pair(0, 0);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::stalled_body, 800, 0, pair.sfd);
+		pair.sfd = -1;		// the server's connection owns it
+		const uint64_t t0 = mono_ms();
+		const string head = " key 0 0 10\r\n";		// the body never comes
+		cut_assert_operator(write(pair.cfd, head.data(), head.size()), >, 0);
+		string out;
+		const bool ended = read_to_end(pair.cfd, out, 6000);
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_true(ended);
+		cut_assert_true(out.find("SERVER_ERROR request timeout") != string::npos, cut_message("got '%s'", out.c_str()));
+		cut_assert_operator(took, >=, (uint64_t)700);
+		cut_assert_operator(took, <, (uint64_t)(800 + 1200), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)took));
+	}
+
+	void test_client_that_stops_reading_is_cut_within_w_of_its_request()
+	{
+		// a tiny receive / send buffer and an 8 MB reply: the reply cannot be
+		// taken, the server must close on its own (a reset the client sees)
+		tcp_pair pair(4096, 4096);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::big_normal_reply, 800, 8 * 1024 * 1024, pair.sfd);
+		pair.sfd = -1;
+		const uint64_t t0 = mono_ms();
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		bool ended = false;
+		const uint64_t t1 = wait_connection_end(pair.cfd, 6000, ended);
+		cut_assert_true(ended);
+		cut_assert_operator(t1 - t0, >=, (uint64_t)700);
+		cut_assert_operator(t1 - t0, <, (uint64_t)(800 + 1500), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
+		pthread_join(srv.th, NULL);
+		srv.started = false;
+		cut_assert_equal_int(-1, srv.write_result);
+	}
+
+	void test_terminal_error_to_a_client_that_stops_reading_is_cut_within_w_of_its_request()
+	{
+		tcp_pair pair(4096, 4096);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::big_terminal_reply, 800, 8 * 1024 * 1024, pair.sfd);
+		pair.sfd = -1;
+		const uint64_t t0 = mono_ms();
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		bool ended = false;
+		const uint64_t t1 = wait_connection_end(pair.cfd, 6000, ended);
+		cut_assert_true(ended);
+		cut_assert_operator(t1 - t0, >=, (uint64_t)700);
+		cut_assert_operator(t1 - t0, <, (uint64_t)(800 + 1500), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
+	}
+
+	void test_normal_reply_reaches_the_client_well_within_w()
+	{
+		tcp_pair pair(0, 0);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::small_reply, 2000, 0, pair.sfd);
+		pair.sfd = -1;
+		const uint64_t t0 = mono_ms();
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		string out;
+		cut_assert_true(read_to_end(pair.cfd, out, 6000));
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_equal_string("END\r\n", out.c_str());
+		cut_assert_operator(took, <, (uint64_t)500, cut_message("reply after %llu ms (W 2000)", (unsigned long long)took));
+	}
+
+	void test_window_off_does_not_cut_a_slow_reader()
+	{
+		// W = 0: nothing is bounded, a reader that starts late still gets the whole reply
+		const size_t big = 2 * 1024 * 1024;
+		tcp_pair pair(4096, 4096);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::big_normal_reply, 0, big, pair.sfd);
+		pair.sfd = -1;
+		const string req = "get a\r\n";
+		cut_assert_operator(write(pair.cfd, req.data(), req.size()), >, 0);
+		usleep(1500 * 1000);
+		string out;
+		cut_assert_true(read_to_end(pair.cfd, out, 20000));
+		cut_assert_equal_int((int)big, (int)out.size());
+		pthread_join(srv.th, NULL);
+		srv.started = false;
+		cut_assert_equal_int((int)big, srv.write_result);
+	}
+
 
 	void teardown()
 	{

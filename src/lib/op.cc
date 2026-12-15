@@ -86,7 +86,7 @@ int op::run_server() {
 			// observe, apply nothing, and close the connection after it.
 			log_warning("request not received completely within its deadline (op=%s) -> SERVER_ERROR and closing the connection; nothing applied", this->_ident.c_str());
 			this->_shutdown_request = true;
-			this->_send_result(result_server_error, "request timeout");
+			this->_send_terminal_result(result_server_error, "request timeout");
 			return -1;
 		}
 		this->_send_result(result_error);
@@ -202,6 +202,19 @@ int op::_parse_text_response(const char* p, result& r, string& r_message) {
 	log_debug("(result=%s, message=%s)", result_cast(r).c_str(), r_message.c_str());
 
 	return 0;
+}
+
+int op::_send_terminal_result(result r, const char* message) {
+	const int window = this->_connection->request_window_ms();
+	if (window <= 0) {
+		return this->_send_result(r, message);
+	}
+	const uint64_t from_connection = this->_connection->request_arrival_ms();
+	const uint64_t arrival = from_connection > 0 ? from_connection : this->_arrival_ms;
+	this->_connection->set_reply_deadline(arrival + (uint64_t)window, op::reply_floor_ms);
+	const int ret = this->_send_result(r, message);
+	this->_connection->clear_reply_deadline();
+	return ret;
 }
 
 /**

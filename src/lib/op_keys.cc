@@ -170,7 +170,7 @@ int op_keys::_run_server() {
 		}
 	}
 	if (deadline_expired) {
-		return this->_send_result(result_server_error, "read unavailable");
+		return this->_send_terminal_result(result_server_error, "read unavailable");
 	}
 
 	for (list<storage::entry>::iterator it = this->_entry_list.begin(); it != this->_entry_list.end(); it++) {

@@ -93,6 +93,8 @@ protected:
 	// serve (op_repl_snapshot, capture mode); errno -4 / -5 when they fire.
 	int									_write_progress_timeout_ms;
 	uint64_t						_write_deadline_ms;
+	// set by set_reply_deadline: the write deadline belongs to a client reply
+	bool								_reply_bound;
 	// When the last open() TIMED OUT (monotonic msec, 0 = the last open
 	// succeeded or failed fast — refused, lookup failure): lets a sender fail
 	// fast instead of queueing behind another connect that will time out.
@@ -214,6 +216,9 @@ public:
 	virtual int set_write_progress_timeout_ms(int ms) { this->_write_progress_timeout_ms = ms > 0 ? ms : 0; return 0; };
 	int get_write_progress_timeout_ms() const { return this->_write_progress_timeout_ms; };
 	virtual int set_write_deadline_from_now(int ms);
+	virtual int request_window_ms() const { return this->_request_tracking ? this->_request_window_ms : 0; };
+	virtual int set_reply_deadline(uint64_t until_ms, int floor_ms);
+	virtual void clear_reply_deadline();
 
 	int get_errno() const { return this->_errno; };
 	bool is_error() const { return this->_errno != 0 ? true : false; };
@@ -228,6 +233,7 @@ public:
 private:
 	int _open(string host, int port);
 	void _stamp_request_arrival();
+	void _abort_close();
 	int _add_read_buf(char* p, int len);
 	int _clear_read_buf();
 	int _add_write_buf(const char* p, int len);

@@ -72,6 +72,15 @@ public:
 	virtual uint64_t request_arrival_ms() const { return 0; }
 	virtual void release_request_deadline() { }
 	virtual bool request_deadline_expired() const { return false; }
+	// W of the request being tracked (0 = none). A terminal reply of a request
+	// that ran into its deadline is written with set_reply_deadline(arrival + W,
+	// floor): the time left, but at least floor_ms so a short error can still
+	// get out; a write that does not finish in it resets the connection
+	// (no byte accepted for W also resets it, for every reply of a tracked
+	// request). clear_reply_deadline() when the reply is out.
+	virtual int request_window_ms() const { return 0; }
+	virtual int set_reply_deadline(uint64_t until_ms, int floor_ms) { return 0; }
+	virtual void clear_reply_deadline() { }
 };
 
 }	// namespace flare

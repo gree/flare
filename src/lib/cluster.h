@@ -375,6 +375,10 @@ public:
 	int reconstruct_node(vector<node> v, uint64_t node_map_version = 0);
 	void write_section_enter();
 	void write_section_leave();
+	// enter, waiting at most until the monotonic deadline_ms (0 = no limit,
+	// as write_section_enter); false = not entered (the section stayed busy).
+	// A nested entry in the same thread never waits.
+	bool write_section_enter_until(uint64_t deadline_ms);
 	// W: how long a write waits for its partition to get a master (msec, 0 =
 	// fail at once as before)
 	void set_master_wait_ms(int ms) { this->_master_wait_ms = ms; };

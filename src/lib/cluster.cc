@@ -1579,6 +1579,52 @@ void cluster::write_section_enter() {
 	}
 }
 
+bool cluster::write_section_enter_until(uint64_t deadline_ms) {
+	if (deadline_ms == 0) {
+		this->write_section_enter();
+		return true;
+	}
+	int i = write_section_slot(this, true);
+	if (i < 0) {
+		// no slot to count in: same fail-safe as write_section_enter, untimed
+		this->write_section_enter();
+		return true;
+	}
+	if (write_section_depth[i] > 0) {
+		// nested in this thread: never waits
+		write_section_depth[i]++;
+		return true;
+	}
+	const uint64_t now = monotonic_ms();
+	const uint64_t left_ms = deadline_ms > now ? deadline_ms - now : 0;
+	struct timespec ts;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	ts.tv_sec += left_ms / 1000;
+	ts.tv_nsec += (left_ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	const int r = pthread_rwlock_clockrdlock(&this->_mutex_write_section, CLOCK_MONOTONIC, &ts);
+#else
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += left_ms / 1000;
+	ts.tv_nsec += (left_ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	const int r = pthread_rwlock_timedrdlock(&this->_mutex_write_section, &ts);
+#endif
+	if (r != 0) {
+		write_section_owner[i] = NULL;
+		return false;
+	}
+	write_section_depth[i] = 1;
+	return true;
+}
+
 bool cluster::write_section_try_enter() {
 	int i = write_section_slot(this, true);
 	if (i < 0) {
@@ -2333,7 +2379,16 @@ reroute:
 	const uint64_t generation = this->get_map_generation();
 	// the role decision and, for a local apply, everything up to queueing the
 	// forwards in post_proxy_write, is one write section (L1)
-	this->write_section_enter();
+	// a reconstruction holds the section exclusively while it applies a map
+	// (a handover's successor: the whole history commit); the wait for it is
+	// bounded by the same arrival deadline. On expiry nothing was applied.
+	if (!this->write_section_enter_until(arrival_deadline)) {
+		if (waiting) {
+			stats_object->master_wait_end(false);
+		}
+		log_warning("write section not free within %d msec of arrival (key=%s) -> error", this->_master_wait_ms, e.key.c_str());
+		return proxy_request_error_partition;
+	}
 	int n = this->_determine_partition(e, p, false, is_prepare);
 	if (n < 0) {
 		// perhaps no partition available

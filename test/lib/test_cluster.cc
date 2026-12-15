@@ -97,6 +97,8 @@ namespace test_cluster
 
 	struct cluster_test : public cluster
 	{
+		// the write section (protected in cluster): tests hold it as a reconstruction does
+		pthread_rwlock_t* write_section_lock() { return &this->_mutex_write_section; }
 		cluster_test(std::string data_dir):
 			cluster(req_tp, other_tp, "localhost", 11211) {
 			char cwd[PATH_MAX];
@@ -1246,6 +1248,147 @@ namespace test_cluster
 		cut_assert_true(cluster::first_index_marker_fresh(path.c_str(), 6010, 60));
 		unlink(path.c_str());
 		rmdir(dir);
+	}
+
+	// ---- W counts from arrival: the wait for the write section is bounded too ----
+
+	// a reconstruction that holds the write section for longer than W: a
+	// concurrent client write is answered with the partition error at W from
+	// arrival (not when the section is free), and applies nothing (it never
+	// entered the section: it is free for a new entry once the hold ends)
+	void test_a_write_waiting_for_the_write_section_is_cut_at_w_from_arrival()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/ws_bound");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(600);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		pthread_rwlock_wrlock(cluster.write_section_lock());	// the reconstruction's hold
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		a.ms = -1;
+		st(&a.done, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
+		usleep(2500 * 1000);					// held for far longer than W
+		const int done_during_hold = ld(&a.done);
+		pthread_rwlock_unlock(cluster.write_section_lock());
+		pthread_join(t, NULL);
+		cut_assert_equal_int(1, done_during_hold, cut_message("the write waited out the hold"));
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms >= 500 && a.ms < 1500, cut_message("answered after %ld ms (W 600 from arrival)", a.ms));
+		cut_assert_true(cluster.write_section_try_enter(), cut_message("the refused write left the section held"));
+		cluster.write_section_leave();
+		cluster.set_master_wait_ms(0);
+	}
+
+	// a hold shorter than W is waited through as before: the write proceeds
+	void test_a_write_waits_through_a_short_write_section_hold()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/ws_short");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(5000);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		pthread_rwlock_wrlock(cluster.write_section_lock());
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		a.ms = -1;
+		st(&a.done, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
+		usleep(400 * 1000);
+		const int done_during_hold = ld(&a.done);
+		pthread_rwlock_unlock(cluster.write_section_lock());
+		const bool finished = wait_flag(&a.done, 5000);
+		if (!finished) {
+			cluster.set_master_wait_ms(0);
+		}
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, done_during_hold);
+		cut_assert_true(finished);
+		cut_assert_equal_int(cluster::proxy_request_continue, a.result);
+		cut_assert(a.ms >= 350 && a.ms < 3000, cut_message("answered after %ld ms", a.ms));
+		cluster.set_master_wait_ms(0);
+	}
+
+	// the timed entry: a nested entry in the same thread never waits (even
+	// with a swap queued and a deadline passed), W = 0 (deadline 0) waits as
+	// before, and an expired wait leaves the thread's depth untouched
+	struct wsu_arg {
+		cluster_test* c;
+		int entered;
+		long ms;
+		int done;
+	};
+	static void* wsu_enter(void* p) {
+		wsu_arg* x = static_cast<wsu_arg*>(p);
+		const long t0 = now_ms();
+		x->entered = x->c->write_section_enter_until((uint64_t)t0 + 300) ? 1 : 0;
+		x->ms = now_ms() - t0;
+		if (x->entered) {
+			x->c->write_section_leave();
+		}
+		st(&x->done, 1);
+		return NULL;
+	}
+
+	void test_write_section_enter_until_nested_and_expiry()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/ws_until");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		// nested: the thread holds the section, a swap is queued behind it, and the
+		// deadline is already past: the nested take still succeeds at once
+		cluster.write_section_enter();
+		swap_arg sa;
+		sa.c = &cluster;
+		sa.ver = cluster.get_node_map_version() + 10;
+		st(&sa.done, 0);
+		pthread_t ts;
+		cut_assert_equal_int(0, pthread_create(&ts, NULL, swap_map, &sa));
+		usleep(300 * 1000);
+		const long t0 = now_ms();
+		const bool nested = cluster.write_section_enter_until((uint64_t)t0 - 1);
+		const long nested_ms = now_ms() - t0;
+		if (nested) {
+			cluster.write_section_leave();
+		}
+		// another thread: the swap is queued (writer-preferring), so it waits and expires
+		wsu_arg wa;
+		wa.c = &cluster;
+		wa.entered = -1;
+		wa.ms = -1;
+		st(&wa.done, 0);
+		pthread_t tw;
+		cut_assert_equal_int(0, pthread_create(&tw, NULL, wsu_enter, &wa));
+		const bool wdone = wait_flag(&wa.done, 5000);
+		cluster.write_section_leave();
+		cut_assert_true(wait_flag(&sa.done, 5000));
+		pthread_join(tw, NULL);
+		pthread_join(ts, NULL);
+		cut_assert_true(nested);
+		cut_assert_true(nested_ms < 100);
+		cut_assert_true(wdone);
+		cut_assert_equal_int(0, wa.entered);
+		cut_assert(wa.ms >= 250 && wa.ms < 1500, cut_message("expired after %ld ms (bound 300)", wa.ms));
+		// deadline 0 = no limit: an entry with a free section succeeds
+		cut_assert_true(cluster.write_section_enter_until(0));
+		cluster.write_section_leave();
 	}
 
 	// ---- W counts from arrival: the wait for a forward is bounded too ----

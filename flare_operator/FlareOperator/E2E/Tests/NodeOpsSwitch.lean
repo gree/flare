@@ -389,7 +389,8 @@ def switchVerdict (o : SwitchObs) : Option String :=
     was counted as `proxy_write_failed` for that replica, which made it no
     successor for a cordon move and failed a handover's drain check. -/
 private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (errorBound : Option ErrorBound := none)
-    (absentChecked : Bool := true) (restartWindow : Option (IO.Ref RestartMeasure) := none) :
+    (absentChecked : Bool := true) (restartWindow : Option (IO.Ref RestartMeasure) := none)
+    (cls : Option LatencyClass := none) :
     IO (Except String SwitchObs) := do
   match ← c.placement with
   | .error e => return .error e
@@ -989,7 +990,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- client latency: every LB-path request's full wait (an error's too); the approved exception classes only
     let latBound := if errorBound.isNone && v1Refused then some abortNoV1Bound else errorBound
     let ex := switchLatencyExemption op latBound
-    let cls := latencyClassOfTest c.test
+    let cls := cls.or (latencyClassOfTest c.test)
     let (svcLat, svcLine, svcViol) := latencyJudge "svc" svcRes ex cls
     let (peerLat, peerLine, peerViol) := latencyJudge "peer" { peerRes with recs := peerRest } ex cls
     let ctlOf := fun (n : String) => (control.lookup n).getD (loadStats { recs := [], windows := [] })
@@ -1033,7 +1034,7 @@ private def podIncarnations (c : Ctx) : IO (List (String × String × String × 
 
 def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (errorBound : Option ErrorBound := none)
     (injectedRestarts : Option (IO.Ref (List String)) := none) (absentChecked : Bool := true)
-    (restartWindow : Option (IO.Ref RestartMeasure) := none) : IO TestResult := do
+    (restartWindow : Option (IO.Ref RestartMeasure) := none) (cls : Option LatencyClass := none) : IO TestResult := do
   -- a flared that restarts INSIDE its pod (same UID) during an operation
   -- that only replaces or keeps pods is no part of the operation
   -- (41278035134: a master's flared died with no log line): recorded before
@@ -1042,7 +1043,7 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
   let inc0 ← podIncarnations c
   for (n, u, r, cid, last) in inc0 do
     IO.eprintln s!"# [{c.test}] before: {n} uid {u} restarts {r} container {cid} lastState.terminated {last}"
-  let run ← switchRun c op noreplyDeletes errorBound absentChecked restartWindow
+  let run ← switchRun c op noreplyDeletes errorBound absentChecked restartWindow cls
   let inc1 ← podIncarnations c
   let mut unexpected : List String := []
   -- a restart the test itself injected (history continuation: flared of the

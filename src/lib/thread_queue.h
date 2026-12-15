@@ -66,6 +66,7 @@ public:
 	virtual void on_abandoned(const string& dest) { (void)dest; };
 
 	int sync();
+	bool sync_until(uint64_t deadline_ms);
 	int sync_ref();
 	int sync_unref();
 

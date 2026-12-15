@@ -61,6 +61,54 @@ API cannot be reached.
     so a node that claims master under a node_map version other than the one
     the operator sent is detected and treated as down (user decision,
     2026-10-31).
+14. **Web access quality during a switch.** flare serves web services; what
+    counts is what one web request sees. A web request takes about 300 ms at
+    p50, so a wait of seconds is not normal; the 2 s line below is a
+    compromise set after a switch that stalled clients for about 90 s
+    (user, 2026-12-11 and 2026-12-15).
+    *Measurement.* Every request is timed as the web client sees it: from the
+    start of the connect (web clients connect per use) to the reply, for get,
+    set and delete, each on a new connection. Each operation is measured with
+    a steady-state control of the same load and operation mix (no switch).
+    Reported per operation: p50, p95, p99, max, the number of requests over
+    100 ms, and the difference to the control at each of those percentiles.
+    *Invariant, apart from latency.* A read of a key whose write was
+    acknowledged returns that value (no false miss, no older value), and an
+    acknowledged write is never lost in a planned switch, even when the switch
+    is aborted.
+    a. *Planned switch, healthy* (the operator and the Kubernetes API answer
+       normally; no injected fault), for every planned operation (pod delete,
+       drain and cordon, rolling update and helm upgrade, operator and
+       StatefulSet rolled together), in the switch configuration the
+       deployment runs, on PVC and on tmpfs:
+       - hard line: an acknowledged request answered after **2 s** fails the
+         operation;
+       - goal: the increase over the control is at most about **300 ms** at
+         the reported percentiles. 300 ms is the web request's own p50, used
+         as the yardstick for acceptable added delay; it is not a percentile
+         the switch must reach;
+       - preparation before the old master stops taking writes (warming the
+         successor's page cache, draining the forward backlog) competes for
+         the old master's disk, CPU and page cache: the request quality during
+         preparation is measured against the same lines, and a preparation
+         that degrades it beyond them is stopped before the switch.
+    b. *Fault during a switch* (a network cut, an operator stop or leader
+       change, a failed status write, a slow or held successor, an API stall):
+       every request that reached a flare server gets a reply (acknowledgement
+       or an error of c) within **W = 20 s** of its arrival, whatever it waits
+       for (a master to appear, a forward, a lock held by a map change); no
+       halt other than the documented ones; never two masters.
+    c. The error replies a client may see because of a switch are
+       `SERVER_ERROR no partition available` (W ran out) and connection errors
+       to a server that is gone. *Exception, kept apart from a and b:* a
+       connect to an address the network black-holes never reaches a server;
+       it ends with the client's own timeout (Tc = 30 s).
+15. **Verification of 14.** Every switch E2E suite judges each request
+    against 14a or 14b. A suite is judged by 14b only when it injects a fault;
+    the list of those suites, with the fault each injects, is kept in one
+    place (`faultInjectionSuites`). A new fault scenario is added there with
+    its reason; a healthy one never is. Each verdict names the clause it
+    checks.
 
 ## Rules in normal operation {#normal}
 

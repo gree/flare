@@ -444,7 +444,10 @@ E2E 48923547627 (S-F4): A's re-handover (attempt 2) was refused by the generatio
   operations — `node-ops-switch` delete, rolling, rollboth, drain, helm-upgrade, cordon master/replica (tmpfs / nfs / zone
   variants), the continuation delete/cordon, `history-continuation-handover-load*` and the healthy `handover-window-*` cases.
 * **Approved fault-injection class** (`faultInjectionSuites` in `E2E/LoadWriter.lean`, one line of reason per suite):
-  abortretry (S8), rollbackloss (S8b), savefail (S7), leasetakeover (S10), observefail (S11), abortexhaust (S9), gate (S5).
+  abortretry (S8), rollbackloss (S8b), savefail (S7), leasetakeover (S10), observefail (S11), abortexhaust (S9), gate (S5); the handover-window stale-leader and own-rollback cases
+  (`hw-sf0-*`, `hw-sf1*`, `hw-sf2-map`, `hw-sf3-configmap`, `hw-sf4-ledger`, `hw-sf6-*`, `hw-sf7-legacy-old-uid`); the continuation
+  seams `hc-load-delayed`, `-restart`, `-dropped`, `-expired`; and the odd (4 s V2 delay) rounds of `handover-window-measure`
+  (per-round class, the even rounds keep 2 s; a failing round no longer stops the 5-round table).
   An acknowledged request must not wait longer than W = 20 s (fail); ACK loss 0 and the error-kind bounds are unchanged;
   every wait over 2 s is reported on the latency line with the class name (count, max). Adding a suite to the class is a
   one-line change of that list; there is no flag.

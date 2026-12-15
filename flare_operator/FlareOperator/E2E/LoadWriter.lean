@@ -809,13 +809,43 @@ def faultInjectionSuites : List (String × String) :=
   , ("leasetakeover", "S10: the operator is stopped mid-handover and the lease is taken over")
   , ("observefail", "S11: the operator's observation (API) is made to fail")
   , ("abortexhaust", "S9: the master is cut from its replica and the aborts are used up")
-  , ("gate", "S5: the master is cut from its replica and deleted") ]
+  , ("gate", "S5: the master is cut from its replica and deleted")
+    -- the handover-window suites (HandoverWindowE2E; `c.test` is `hw-<slug>`, no `s-` prefix)
+  , ("hw-sf0-before-fence-report", "S-F0: the operator leader is stopped before fence_report and a second leader takes over")
+  , ("hw-sf0-before-seal", "S-F0: the operator leader is stopped after the fence, before the seal, and a second leader takes over")
+  , ("hw-sf0-before-v2", "S-F0: the operator leader is stopped after the seal, before V2, and a second leader takes over")
+  , ("hw-sf1-flared", "S-F1: the operator leader is stopped mid-handover and a second leader installs its generation on every node")
+  , ("hw-sf1b-partial", "S-F1b: the operator leader is stopped mid-handover and a second leader installs on two nodes only")
+  , ("hw-sf1c-sealed", "S-F1c: the operator leader is stopped after the successor sealed and a second leader takes over")
+  , ("hw-sf2-map", "S-F2: the operator leader is stopped mid-handover; the second leader discards the handover on the successor")
+  , ("hw-sf3-configmap", "S-F3: the operator leader is stopped mid-handover; the second leader annotates the node-map ConfigMap")
+  , ("hw-sf4-ledger", "S-F4: the operator leader is stopped mid-handover; the second leader bumps the ledger's generation")
+  , ("hw-sf6-seal-fail", "S-F6: the leader's own handover is made to fail at the seal (rolled back, handed over again)")
+  , ("hw-sf6-promotion-fail", "S-F6: the leader's own handover is made to fail at the promotion gates (rolled back, handed over again)")
+  , ("hw-sf7-legacy-old-uid", "S-F7: the old master is replaced by a same-name pod under a legacy ledger entry (no old uid, no rollback map)")
+    -- the continuation seams (NodeOpsSwitch `hc-load-*`)
+  , ("hc-load-delayed", "the successor's commit is held 1 s by a test seam")
+  , ("hc-load-restart", "the successor's commit is held 10 s and the continued replica's flared is restarted")
+  , ("hc-load-dropped", "the promoting full broadcast to the successor is dropped by a test seam and sent again")
+  , ("hc-load-expired", "the successor's commit is held 45 s by a test seam until the continuation expires")
+    -- a ledger status write inside the window fails once (FLARE_TEST_STATUS_WRITE_FAIL_FILE)
+  , ("hc-load-swfail-v2rec-ambiguous", "the `committingReplicas` write that records V2 reaches the API server but is reported failed (test seam)")
+  , ("hc-load-swfail-v2rec-unpersisted", "the `committingReplicas` write that records V2 is refused (test seam)")
+  , ("hc-load-swfail-promoting-ambiguous", "the `promoting` write before the full V2 send reaches the API server but is reported failed (test seam)")
+  , ("hc-load-swfail-promoting-unpersisted", "the `promoting` write before the full V2 send is refused (test seam)") ]
 
 /-- The class of a test (`c.test` is `s-<scenario slug>`); none = the 2 s gate. -/
 -- limitUs = W = 20 s (NodeOpsSwitch.writeWaitMs)
 def latencyClassOfTest (test : String) : Option LatencyClass :=
   let slug := if test.startsWith "s-" then test.drop 2 else test
   (faultInjectionSuites.lookup slug).map fun _ => { name := s!"fault-injection ({slug})", limitUs := 20000000 }
+
+/-- The class of one round of handover-window-measure (`i` from 0): in every second round (odd `i`) the
+    send of V2 to the old master is delayed by a test seam (4 s), an injected API-stall-like delay, so
+    the round is gated at W = 20 s and its waits over 2 s are reported; the undelayed rounds keep 2 s. -/
+def measureRoundClass (storage : String) (i : Nat) : Option LatencyClass :=
+  if i % 2 == 1 then some { name := s!"fault-injection (hw-measure-{storage}: V2 to the old master delayed 4 s by a test seam)", limitUs := 20000000 }
+  else none
 
 /-- Steady-state control (decision 2026-12-11): the same writers, the same
     hosts, for `secs` seconds with no operation. Reported, never gated — but a

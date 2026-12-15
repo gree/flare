@@ -615,8 +615,10 @@ def preDrainThreshold : Nat := 1000
 /-- The bound (ms) of the wait for that backlog before V1. -/
 def preDrainBoundMs : Nat := 30000
 
-/-- How long (ms) the backlog may go without a new lowest reading before the
-    wait is given up. A backlog that is draining sets new lows all the time
+/-- How long (ms) the backlog may go without a new lowest reading, while the
+    successor's own cursor is flat as well, before the wait is given up (the
+    cursor advancing is progress too: a successor just recreated has a flat
+    backlog while it catches up, tmpfs-b S3 of full matrix 49465237416). A backlog that is draining sets new lows all the time
     (the observed fall of a recreated successor: 11709 -> 2519 -> small); one
     that does not (forwards hanging on a successor that is cut off from the old
     master, E2E 49421327888 node-ops-switch-rollbackloss: 30 s waited with the
@@ -635,6 +637,10 @@ inductive PreDrain where
 
 /-- The lowest reading so far and when (ms) it was taken. -/
 abbrev PreDrainBest := Nat × Nat
+
+/-- The highest reading of the successor's applied cursor
+    (`rocksdb_repl_last_lsn`) so far and when (ms) it was first seen. -/
+abbrev PreDrainCursor := Option Nat × Nat
 
 /-- The pre-drain's decision. A precondition for starting V1 later only: it
     changes neither the drain proof, Th nor the promotion gates. `best` is the
@@ -655,29 +661,47 @@ def preDrainNote (best : PreDrainBest) (reading : Option Nat) (nowMs : Nat) : Pr
   | some n => if n < best.1 then (n, nowMs) else best
   | none => best
 
+/-- Take a cursor reading: a reading above the highest is progress (and the
+    first readable one is the baseline); unreadable or not higher keeps it. -/
+def preDrainNoteCursor (best : PreDrainCursor) (reading : Option Nat) (nowMs : Nat) : PreDrainCursor :=
+  match reading, best.1 with
+  | some n, some b => if n > b then (some n, nowMs) else best
+  | some n, none => (some n, nowMs)
+  | none, _ => best
+
+/-- How long (ms) neither signal moved: the backlog set no new low and the
+    successor's cursor did not advance. -/
+def preDrainStalledFor (best : PreDrainBest) (cur : PreDrainCursor) (nowMs : Nat) : Nat :=
+  nowMs - max best.2 cur.2
+
 /-- Read the backlog again every `drainRereadMs` while the decision is `wait`
     (`more` ends the reads for this tick, its own budget; the count is capped
     by the bound / interval). Returns the decision, the last reading, the
-    number of fresh readings taken and the lowest-so-far record; a caller that
+    number of fresh readings taken, the lowest-so-far record and the highest
+    successor cursor record (`freshCursor`, read with each backlog reading); a caller that
     took any must decide again on a fresh pass (everything else it read before
     the wait is stale). -/
 def preDrainReads {m : Type → Type} [Monad m] (first : Option Nat) (startMs : Nat) (best0 : PreDrainBest)
-    (now : m Nat) (fresh : m (Option Nat)) (pause : m Unit) (more : m Bool) :
-    m (PreDrain × Option Nat × Nat × PreDrainBest) := do
+    (firstCursor : Option Nat) (cursor0 : PreDrainCursor)
+    (now : m Nat) (fresh : m (Option Nat)) (freshCursor : m (Option Nat)) (pause : m Unit) (more : m Bool) :
+    m (PreDrain × Option Nat × Nat × PreDrainBest × PreDrainCursor) := do
   let mut cur := first
   let mut reads := 0
   let mut fuel := preDrainBoundMs / drainRereadMs + 1
   let mut best := preDrainNote best0 first (← now)
-  let mut d := preDrain cur ((← now) - startMs) ((← now) - best.2)
+  let mut curs := preDrainNoteCursor cursor0 firstCursor (← now)
+  let mut d := preDrain cur ((← now) - startMs) (preDrainStalledFor best curs (← now))
   while d == .wait && fuel > 0 do
     fuel := fuel - 1
     if !(← more) then break
     pause
     cur ← fresh
+    let c ← freshCursor
     reads := reads + 1
     best := preDrainNote best cur (← now)
-    d := preDrain cur ((← now) - startMs) ((← now) - best.2)
-  return (d, cur, reads, best)
+    curs := preDrainNoteCursor curs c (← now)
+    d := preDrain cur ((← now) - startMs) (preDrainStalledFor best curs (← now))
+  return (d, cur, reads, best, curs)
 
 /-- `stepChain`, and while the entry stays draining with nothing to send (the
     drain not proven on the reading) the old master is read again after

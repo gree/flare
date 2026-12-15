@@ -467,6 +467,18 @@ private def captureEvidence (label mIp sIp : String) (keys : List String) : IO (
   saveFullLogs cfg.«namespace» label
   return bad
 
+/-- Sum of the persisted ledger's observed drop counters
+    (`status.replicaRepairs.counters[*].count`). -/
+private def ledgerCounterTotal : IO (Option Nat) := do
+  let some raw ← ledgerRawJson | return none
+  match Lean.Json.parse raw with
+  | .error _ => return none
+  | .ok j =>
+    match j.getObjVal? "counters" with
+    | .ok (Lean.Json.arr a) =>
+      return some (a.foldl (fun acc c => acc + ((c.getObjValAs? Nat "count").toOption.getD 0)) 0)
+    | _ => return some 0
+
 /-- `status.replicaRepairs.entries[*].adoptable` as printed by jsonpath. -/
 private def ledgerAdoptable : IO String := do
   match ← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace» "{.status.replicaRepairs.entries[*].adoptable}" with
@@ -501,7 +513,7 @@ private def ackedUnderCut (mIp sIp keyPrefix : String) (count : Nat) (valueTag :
 
 /-- The request is recorded, HELD by the closed gate, and carries the
     adoption evidence (recorded while the slave was not reconstructing). -/
-private def awaitHeldAdoptable : IO (Except String Unit) := do
+private def awaitHeldAdoptable (mIp : String) : IO (Except String Unit) := do
   let held ← waitForCondition "operator HOLDS the repair (gate closed)" 150 do
     return containsSubstr (← opLog 200000) "replica repair HELD"
   if !held then return .error "with the gate closed the drop was neither held nor logged"
@@ -509,7 +521,14 @@ private def awaitHeldAdoptable : IO (Except String Unit) := do
     return containsSubstr (← ledgerAdoptable) "true"
   if !adoptable then
     return .error s!"the held entry is not adoptable (status adoptable='{← ledgerAdoptable}', dests {← ledgerDests}): the drops were recorded while the slave was reconstructing, or the sight was not read"
-  stamp s!"request held and adoptable: {← ledgerDests}"
+  -- the adoption proof's precondition: the operator has OBSERVED every drop
+  -- (ledger counters == the master's counter) before the pod is recreated; a
+  -- counter read mid-burst would leave the rest to be seen after the close
+  let seen ← waitForCondition "the operator's observed drop counter equals the master's" 90 do
+    return (← ledgerCounterTotal) == some (← droppedByMaster mIp)
+  if !seen then
+    return .error s!"the operator never observed the master's full drop total (ledger counters {(← ledgerCounterTotal).map toString |>.getD "?"}, master proxy_write_dropped {← droppedByMaster mIp}): the request would be adopted on a partial count"
+  stamp s!"request held and adoptable: {← ledgerDests}; the operator observed all {← droppedByMaster mIp} drop(s)"
   return .ok ()
 
 /-- Delete the slave's pod and wait for its replacement (another UID) to be
@@ -653,7 +672,7 @@ private def adoptionScenario (mIp sIp sPod : String) (keyPrefix : String := "ado
   | .ok acked =>
     heal mIp sIp
     let dSettled ← settledDrops mIp
-    match ← awaitHeldAdoptable with
+    match ← awaitHeldAdoptable mIp with
     | .error e =>
       diagnostics mIp sIp
       return .fail e
@@ -712,7 +731,7 @@ private def gateOpenScenario (mIp sIp sPod : String) (opened : IO.Ref Bool) : IO
   | .ok acked =>
     heal mIp sIp
     let dSettled ← settledDrops mIp
-    match ← awaitHeldAdoptable with
+    match ← awaitHeldAdoptable mIp with
     | .error e =>
       diagnostics mIp sIp
       return .fail e

@@ -158,18 +158,28 @@ private def rereadResults : List (String × Bool) := Id.run do
 private def preDrainResults : List (String × Bool) := Id.run do
   let thr := preDrainThreshold
   -- a scripted old master: the readings, a clock that moves 100 ms per pause, a budget of reads
-  let run' := fun (first : Option Nat) (script : List (Option Nat)) (budget : Nat) (clock : Nat) (best0 : Nat × Nat) (start : Nat) =>
-    let st : StateM (List (Option Nat) × Nat × Nat) _ :=
-      preDrainReads first start best0
-        (do let (_, t, _) ← get; pure t)
+  -- (the successor's cursor is flat at 100 unless `cs` scripts it; each backlog reading takes the next cursor one)
+  let runC' := fun (first : Option Nat) (script : List (Option Nat)) (budget : Nat) (clock : Nat) (best0 : Nat × Nat) (start : Nat)
+      (cs : List (Option Nat)) (c0 : Option Nat) (cbest0 : Option Nat × Nat) =>
+    let st : StateM (List (Option Nat) × Nat × Nat × List (Option Nat)) _ :=
+      preDrainReads first start best0 c0 cbest0
+        (do let (_, t, _, _) ← get; pure t)
         (do
-          let (l, t, m) ← get
+          let (l, t, m, c) ← get
           match l with
-          | x :: rest => set (rest, t, m); pure x
+          | x :: rest => set (rest, t, m, c); pure x
           | [] => pure (match script.getLast? with | some x => x | none => first))
-        (modify fun (l, t, m) => (l, t + drainRereadMs, m))
-        (do let (l, t, m) ← get; set (l, t, m + 1); pure (m < budget))
-    st.run (script, clock, 0)
+        (do
+          let (l, t, m, c) ← get
+          match c with
+          | x :: rest => set (l, t, m, rest); pure x
+          | [] => pure (match cs.getLast? with | some x => x | none => c0))
+        (modify fun (l, t, m, c) => (l, t + drainRereadMs, m, c))
+        (do let (l, t, m, c) ← get; set (l, t, m + 1, c); pure (m < budget))
+    let (res, (_, t, m, _)) := st.run (script, clock, 0, cs)
+    (res, ((), t, m))
+  let run' := fun (first : Option Nat) (script : List (Option Nat)) (budget : Nat) (clock : Nat) (best0 : Nat × Nat) (start : Nat) =>
+    runC' first script budget clock best0 start [some 100] (some 100) (some 100, start)
   let run := fun (first : Option Nat) (script : List (Option Nat)) (budget : Nat) (start : Nat) =>
     run' first script budget start (first.getD 0, start) start
   let mut r : List (String × Bool) := []
@@ -183,42 +193,62 @@ private def preDrainResults : List (String × Bool) := Id.run do
                 && preDrain (some thr) 5000 preDrainStallMs == .proceed
                 && preDrain (some 11709) preDrainBoundMs preDrainStallMs == .bound)]
   -- already small: no read, no pause
-  let ((d1, l1, n1, _), (_, t1, _)) := run (some 20) [some 0] 100 5000
+  let ((d1, l1, n1, _, _), (_, t1, _)) := run (some 20) [some 0] 100 5000
   r := r ++ [("pre-drain: a small backlog at the first reading starts V1 at once (no re-read, no pause)",
               d1 == .proceed && l1 == some 20 && n1 == 0 && t1 == 5000)]
   -- waits while above, proceeds when below (the observed fall 11709 -> 2519 -> small)
-  let ((d2, l2, n2, _), (_, t2, _)) := run (some 11709) [some 8000, some 2519, some 900] 100 5000
+  let ((d2, l2, n2, _, _), (_, t2, _)) := run (some 11709) [some 8000, some 2519, some 900] 100 5000
   r := r ++ [("pre-drain: waits (re-reading every 100 ms) while above the threshold and proceeds at the first reading below it",
               d2 == .proceed && l2 == some 900 && n2 == 3 && t2 == 5000 + 3 * drainRereadMs)]
   -- the bound: a backlog that keeps falling, slowly, but is still above the threshold at the bound
   let slow := (List.range 400).map fun i => some (20000 - 10 * i)
-  let ((d3, l3, n3, _), _) := run (some 20001) slow 100000 5000
+  let ((d3, l3, n3, _, _), _) := run (some 20001) slow 100000 5000
   r := r ++ [("pre-drain: still above at the bound while it keeps falling → the bound decision (V1 goes on as today); the reads stop at the bound",
               d3 == .bound && l3.any (· > thr) && n3 == preDrainBoundMs / drainRereadMs)]
   -- a backlog that does not fall (forwards hanging on a cut-off successor): given up after the stall time, long before the bound
-  let ((d3b, l3b, n3b, b3b), (_, t3b, _)) := run (some 11709) [some 11709] 100000 5000
+  let ((d3b, l3b, n3b, b3b, _), (_, t3b, _)) := run (some 11709) [some 11709] 100000 5000
   r := r ++ [("pre-drain: a backlog with no new low for the stall time is given up (V1 goes on as without a pre-drain), not waited for to the bound",
               d3b == .stalled && l3b == some 11709 && n3b == preDrainStallMs / drainRereadMs
                 && t3b == 5000 + preDrainStallMs && b3b == (11709, 5000))]
   -- a backlog that grows (hung forwards pile up) is no progress either
   let grow := (List.range 400).map fun i => some (11709 + 50 * i)
-  let ((d3c, _, n3c, _), _) := run (some 11709) grow 100000 5000
+  let ((d3c, _, n3c, _, _), _) := run (some 11709) grow 100000 5000
   r := r ++ [("pre-drain: a growing backlog is given up after the stall time", d3c == .stalled && n3c == preDrainStallMs / drainRereadMs)]
   -- a new low restarts the stall clock: a fall that pauses for less than the stall time keeps waiting
   let paused := [some 9000] ++ (List.replicate 20 (some 9000)) ++ [some 8000] ++ (List.replicate 20 (some 8000)) ++ [some 500]
-  let ((d3d, l3d, _, _), _) := run (some 11709) paused 100000 5000
+  let ((d3d, l3d, _, _, _), _) := run (some 11709) paused 100000 5000
   r := r ++ [("pre-drain: a new lowest reading restarts the stall clock (a fall with short pauses is waited for)", d3d == .proceed && l3d == some 500)]
   -- the stall clock runs across ticks: the best reading and its time come back with the next tick's first reading
-  let ((d3e, _, n3e, _), _) := run' (some 11709) [some 11709] 100000 (5000 + preDrainStallMs + 200) (11709, 5000) 5000
+  let ((d3e, _, n3e, _, _), _) := run' (some 11709) [some 11709] 100000 (5000 + preDrainStallMs + 200) (11709, 5000) 5000
   r := r ++ [("pre-drain: the next tick, whose lowest reading is older than the stall time, decides at its first reading (no further wait)",
               d3e == .stalled && n3e == 0)]
   -- the caller's per-tick budget ends the reads: still waiting, nothing decided
-  let ((d4, _, n4, _), _) := run (some 11709) [some 9000] 2 5000
+  let ((d4, _, n4, _, _), _) := run (some 11709) [some 9000] 2 5000
   r := r ++ [("pre-drain: the per-tick budget ends the reads with the wait undecided (the next tick reads everything afresh)",
               d4 == .wait && n4 == 2)]
   -- an unreadable fresh reading does not hold V1
-  let ((d5, _, n5, _), _) := run (some 5000) [none] 100 5000
+  let ((d5, _, n5, _, _), _) := run (some 5000) [none] 100 5000
   r := r ++ [("pre-drain: an unreadable reading starts V1 (the drain in the window decides, as before)", d5 == .proceed && n5 == 1)]
+  -- the successor's own progress counts (tmpfs-b S3, full matrix 49465237416): a flat backlog while its cursor advances is waited for
+  let adv := (List.range 400).map fun i => some (101 + i)
+  let flatBacklog := List.replicate 50 (some 33875) ++ [some 500]
+  let ((d6, l6, n6, _, c6), _) := (runC' (some 33875) flatBacklog 100000 5000 (33875, 5000) 5000 adv (some 100) (some 100, 5000))
+  r := r ++ [("pre-drain: a flat backlog with the successor's cursor advancing is waited for beyond the stall time (5 s here) until the backlog falls",
+              d6 == .proceed && l6 == some 500 && n6 == 51 && c6.1 == some 151)]
+  let ((d7, _, n7, _, _), _) := (runC' (some 33875) [some 33875] 100000 5000 (33875, 5000) 5000 adv (some 100) (some 100, 5000))
+  r := r ++ [("pre-drain: flat backlog and an advancing cursor all the way: the bound still holds (30 s), V1 goes on as without a pre-drain",
+              d7 == .bound && n7 == preDrainBoundMs / drainRereadMs)]
+  let ((d8, _, n8, _, c8), _) := (runC' (some 33875) [some 33875] 100000 5000 (33875, 5000) 5000 [some 100] (some 100) (some 100, 5000))
+  r := r ++ [("pre-drain: backlog and cursor both flat: given up at the stall time (3 s), not 30 s",
+              d8 == .stalled && n8 == preDrainStallMs / drainRereadMs && c8.2 == 5000)]
+  let advThenFlat := (List.range 20).map (fun i => some (101 + i)) ++ [some 120]
+  let ((d9, _, n9, _, c9), _) := (runC' (some 33875) [some 33875] 100000 5000 (33875, 5000) 5000 advThenFlat (some 100) (some 100, 5000))
+  r := r ++ [("pre-drain: the stall clock runs from the last advance of the cursor (it stops advancing: given up the stall time later)",
+              d9 == .stalled && n9 == 20 + preDrainStallMs / drainRereadMs && c9 == (some 120, 5000 + 20 * drainRereadMs))]
+  -- a cut successor (S8b / S8: its stats cannot be read, or its cursor does not move) stops at 3 s
+  let ((d10, _, n10, _, _), _) := (runC' (some 11709) [some 11709] 100000 5000 (11709, 5000) 5000 [none] none (none, 5000))
+  r := r ++ [("pre-drain: a cut successor (cursor unreadable) with a flat backlog still stops at the stall time (no 30 s wait)",
+              d10 == .stalled && n10 == preDrainStallMs / drainRereadMs)]
   -- the pre-drain changes nothing of the proof: the step that sends V1 and the drain conditions are the same
   let o : Obs := { okObs 1200 with inFlightToSuccessor := some 11709 }
   let (e6, a6) := step {} fresh o
@@ -361,6 +391,128 @@ private def recoveryResults : List (String × Bool) := Id.run do
   r := r ++ [("recovery: successorStopped and fencedOut survive the status JSON",
               rt.map (fun l => l.entries.map fun x => (x.successorStopped, x.fencedOut, x.successor)) == some [("u1", "s:12121", "r2:12121")]
                 && bindingUid "u1|b1|c1" == "u1")]
+  return r
+
+/-- The status-write failure seam (HandoverDrive.SaveSeam, `FLARE_TEST_STATUS_WRITE_FAIL_FILE`): a model of
+    one tick of the drive around its guarded status writes, built from the real pure parts (`step`,
+    `recordSent`, `afterPrepare`, `recordBeforeSend`, `afterWrite`, `casAllowed`, the seam's own
+    `outcome`). `stored` = the entry the API server holds, `mem` = the entry the operator carries to the
+    next tick, `live` = the live map version in the operator's memory, `commits` = V2 commits made,
+    `pubs` = the maps published (`V1`, `prepare`, `V2t:<v>` targeted, `V2full:<v>`). The IO around the
+    writes (kubectl, pods) is not modelled: the E2E (status-write-fail suites) runs the real drive. -/
+private structure SW where
+  stored : Entry
+  mem : Entry
+  live : Nat
+  commits : Nat := 0
+  pubs : List String := []
+
+private def swWrite (z : Option HandoverDrive.SaveSeam) (w : SW) (x : Entry) : SW × Bool :=
+  let (doWrite, ok) := HandoverDrive.SaveSeam.outcome z x
+  if doWrite && (HandoverDrive.casAllowed { entries := [w.stored] } x 1).toBool then ({ w with stored := x }, ok)
+  else (w, ok)
+
+private def swPub (w : SW) (s : String) : SW := { w with pubs := w.pubs ++ [s] }
+
+/-- `.sendTargeted`: write, commit V2 in memory, write V2 recorded, send. A failed first write keeps the
+    entry as it was; a failed second write keeps V2 in the carried entry and sends nothing (the tick's own
+    persist, not the seam, then writes it). -/
+private def swTargeted (z : Option HandoverDrive.SaveSeam) (w : SW) (e0 e1 : Entry) : SW :=
+  if e1.v2.isNone then
+    let (w, ok) := swWrite z w e1
+    if !ok then { w with mem := e0 } else
+    let live := w.live + 1
+    let e2 := recordSent e1 live
+    let w := { w with live := live, commits := w.commits + 1 }
+    let (w, ok2) := swWrite z w e2
+    if ok2 then { swPub w s!"V2t:{live}" with mem := e2 }
+    else
+      let w := if (HandoverDrive.casAllowed { entries := [w.stored] } e2 1).toBool then { w with stored := e2 } else w
+      { w with mem := e2 }
+  else
+    let (w, ok) := swWrite z w e1
+    if ok then { swPub w s!"V2t:{e1.v2.getD 0}" with mem := e1 } else { w with mem := e0 }
+
+private def swTick (z : Option HandoverDrive.SaveSeam) (o : Obs) (w : SW) : SW :=
+  let ccfg : Config := { continuation := true }
+  let (e1, act) := step ccfg w.mem o
+  match act with
+  | .send =>
+    let (w, ok) := if HandoverDrive.recordBeforeSend act then swWrite z w e1 else (w, true)
+    let (e1, act) := HandoverDrive.afterWrite ok w.mem e1 act
+    if act != .send then { w with mem := e1 } else
+    match e1.phase with
+    | .demoting => { swPub w "V1" with mem := recordSent e1 (w.live + 1), live := w.live + 1 }
+    | .promoting => { swPub w s!"V2full:{e1.v2.getD 0}" with mem := recordSent e1 (e1.v2.getD 0) }
+    | _ => { w with mem := e1 }
+  | .prepare =>
+    let (w, ok) := swWrite z w e1
+    if !ok then { w with mem := w.mem } else
+    let w := swPub w "prepare"
+    let e2 := afterPrepare e1 1300 "p0-a1-1100" 500 "9:e" "M" [("r1:12121", "u2|b2|c2")]
+    swTargeted z w e1 e2
+  | .sendTargeted => swTargeted z w w.mem e1
+  | _ => { w with mem := e1 }
+
+private def statusWriteResults : List (String × Bool) := Id.run do
+  let ccfg : Config := { continuation := true }
+  let mut r : List (String × Bool) := []
+  let seamOf := fun (t : String) => HandoverDrive.SaveSeam.parse t
+  r := r ++ [("status-write seam: the file's line names phase, mode and the optional v2/nov2/once; a bad line or phase is no seam; the seam fails only the phase (and V2 state) it names",
+              (seamOf "demoting ambiguous").isSome && (seamOf "promoting unpersisted once").any (·.once)
+                && (seamOf "committingReplicas ambiguous v2").any (·.v2 == some true)
+                && (seamOf "committingReplicas ambiguous nov2").any (·.v2 == some false)
+                && (seamOf "draining sideways").isNone && (seamOf "nope ambiguous").isNone && (seamOf "").isNone
+                && HandoverDrive.SaveSeam.outcome none fresh == (true, true)
+                && HandoverDrive.SaveSeam.outcome (seamOf "demoting ambiguous") { fresh with phase := .demoting } == (true, false)
+                && HandoverDrive.SaveSeam.outcome (seamOf "demoting unpersisted") { fresh with phase := .demoting } == (false, false)
+                && HandoverDrive.SaveSeam.outcome (seamOf "demoting unpersisted") { fresh with phase := .preparing } == (true, true)
+                && HandoverDrive.SaveSeam.outcome (seamOf "committingReplicas unpersisted v2") { fresh with phase := .committingReplicas } == (true, true)
+                && HandoverDrive.afterWrite false fresh { fresh with phase := .demoting } .send == (fresh, .none)
+                && HandoverDrive.afterWrite true fresh { fresh with phase := .demoting } .send == ({ fresh with phase := .demoting }, .send))]
+  let demoting : Entry :=
+    { fresh with phase := .draining, demotedMs := 1100, phaseMs := 1100, v1 := some 5, oldBoot := some 7,
+                 dropped0 := some 3, failed0 := some 0, successorBinding := "u1|b1|c1" }
+  let (dOn, _) := step ccfg demoting (okObs 1200)
+  let prep := afterPrepare dOn 1300 "p0-a1-1100" 500 "9:e" "M" [("r1:12121", "u2|b2|c2")]
+  let committedAll := { recordSent prep 6 with committed := ["r1:12121"] }
+  let some seamAmb := seamOf "demoting ambiguous" | return r
+  -- (name, start entry (stored = carried), live map version, the seam line, the tick's observation)
+  let cases : List (String × Entry × Nat × String × Obs) :=
+    [ ("demoting", fresh, 4, "demoting", okObs 1200),
+      ("preparing", demoting, 5, "preparing", okObs 1200),
+      ("committingReplicas (V2 not yet recorded)", prep, 5, "committingReplicas nov2", okObs 1400),
+      ("committingReplicas (V2 recorded)", prep, 5, "committingReplicas v2", okObs 1400),
+      ("promoting", committedAll, 6, "promoting", { okObs 1500 with committedKeys := ["r1:12121"] }) ]
+  let _ := seamAmb
+  for (name, start, live, line, obs) in cases do
+    for mode in ["ambiguous", "unpersisted"] do
+      let z := seamOf s!"{line.splitOn " " |>.head!} {mode} {(line.splitOn " ").drop 1 |>.headD ""}"
+      let w0 : SW := { stored := start, mem := start, live := live }
+      let w1 := swTick z obs w0
+      let w2 := swTick none obs w1
+      let guardedPub := match name with
+        | "demoting" => "V1" | "preparing" => "prepare"
+        | "promoting" => "V2full:6" | _ => "V2t:6"
+      -- the failing tick: the publish the phase guards is not issued
+      let noneIssued := !w1.pubs.contains guardedPub
+      -- the next tick: it issues it exactly once; the ledger names the V2 that was published
+      let onceAfter := (w2.pubs.filter (· == guardedPub)).length == 1
+      let ledgerNames := w2.pubs.all fun pb => !pb.startsWith "V2" || some (pb.splitOn ":" |>.getLast!) == (w2.stored.v2.map toString)
+      -- never a second V2: at most one commit, the live map never past V2 = 6
+      let oneMaster := w2.commits ≤ 1 && w2.live ≤ 6 && (w2.pubs.filter (·.startsWith "V2full")).length ≤ 1
+      -- ambiguous: the write is in the ledger though the tick reported failure; unpersisted: it is not
+      let storedPhase := w1.stored.phase
+      let ambOk := if mode == "ambiguous" then storedPhase == (step ccfg start obs).1.phase || name.startsWith "committingReplicas"
+                   else storedPhase == start.phase || (name.startsWith "committingReplicas (V2 recorded)")
+      r := r ++ [(s!"status-write failure ({mode}) on {name}: the publish it guards is not issued in that tick; the next tick issues it once, with the V2 the ledger names, and never a second V2 commit",
+                  noneIssued && onceAfter && ledgerNames && oneMaster && ambOk)]
+  -- the V2-recorded write fails after V2 was committed in memory: nothing is sent, the carried entry holds V2
+  -- and the tick's own persist records it before any later send
+  let some zv2 := seamOf "committingReplicas unpersisted v2" | return r
+  let wv := swTick (some zv2) (okObs 1400) { stored := prep, mem := prep, live := 5 }
+  r := r ++ [("status-write failure (unpersisted) on committingReplicas V2 recorded: V2 is committed in memory once, nothing is sent, the carried entry names it, and the tick-end persist records it before any send",
+              wv.pubs.isEmpty && wv.commits == 1 && wv.mem.v2 == some 6 && wv.stored.v2 == some 6)]
   return r
 
 /-- Successor prewarm (docs/switch-latency-analysis.md, improvement 2): issued before V1, waited for at most
@@ -1195,6 +1347,7 @@ def results : List (String × Bool) := Id.run do
   r := r ++ prewarmOutcomeResults
   r := r ++ rereadResults
   r := r ++ preDrainResults
+  r := r ++ statusWriteResults
   return r
 
 end FlareOperator.UnitTestsHandover

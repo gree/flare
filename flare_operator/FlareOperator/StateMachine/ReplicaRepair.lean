@@ -330,6 +330,34 @@ def request (l : Ledger) (masterKey dest : String) (drops : Nat) (sight : Reques
   | none =>
     { l with entries := l.entries ++ [withSight { dest := dest, masterKey := masterKey, drops := drops }] }
 
+/-- The masters whose drop counters are read on EVERY pass: those with an
+    entry the operator itself carries (not follower-owned) in ANY phase. A
+    `requested` entry is included: a counter still growing (14 of 30 read
+    mid-burst, the other 16 after) must be merged into the open request
+    before an adoption or direct close can end it — a drop first seen after
+    the close has no later reconstruction to be covered by (triage fm-2c0e54d8,
+    repair-recreate-stress round 4). -/
+def watchedMasters (l : Ledger) : List String :=
+  ((l.entries.filter fun (e : Entry) => !e.owned).map (·.masterKey)).eraseDups
+
+/-- Destinations whose request gained drops in this pass's re-read: their
+    observation was taken BEFORE those drops and must neither adopt nor close
+    them in the same pass. -/
+def staleDests (l : Ledger) (grown : List String) : List String :=
+  (l.entries.filter fun (e : Entry) => grown.contains e.dest && e.phase == .requested).map (·.dest)
+
+/-- One operator observation of a master's drop counter that moved, with its
+    time (which pass read it, so a counter read in two parts shows the split
+    time directly). `counter` is the master's cumulative value, `delta` what
+    this reading added. -/
+def counterObsLine (time masterKey dest : String) (counter delta : Nat) : String :=
+  s!"[flare-operator] REPLICA REPAIR counter observed at {time}: master={masterKey} dest={dest} counter={counter} delta={delta}"
+
+/-- The moved counters of one reading: (dest, counter, delta) for each of
+    `newDrops` (from `observe`), with the counter read from `observed`. -/
+def movedCounters (observed newDrops : List (String × Nat)) : List (String × Nat × Nat) :=
+  newDrops.map fun (dest, d) => (dest, (observed.lookup dest).getD d, d)
+
 /-- SAF-10c: the follower ITSELF declared `needs_rebuild` — history purged
     past its position, the source epoch changed, an integrity failure, an
     incomplete restore. No drop counter is involved and none may ever be:

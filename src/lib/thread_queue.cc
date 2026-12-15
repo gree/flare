@@ -26,6 +26,9 @@
  *
  *	$Id$
  */
+#include <time.h>
+#include <stdint.h>
+
 #include "thread_queue.h"
 #include "app.h"
 
@@ -42,7 +45,14 @@ thread_queue::thread_queue():
 		_sync_ref_count(0),
 		_success(false) {
 	pthread_mutex_init(&this->_mutex_sync, NULL);
-	pthread_cond_init(&this->_cond_sync, NULL);
+	{
+		// monotonic: sync_until() takes a monotonic deadline
+		pthread_condattr_t ca;
+		pthread_condattr_init(&ca);
+		pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+		pthread_cond_init(&this->_cond_sync, &ca);
+		pthread_condattr_destroy(&ca);
+	}
 	this->_timestamp = stats_object->get_timestamp();
 }
 
@@ -55,7 +65,14 @@ thread_queue::thread_queue(string ident):
 		_sync_ref_count(0),
 		_success(false) {
 	pthread_mutex_init(&this->_mutex_sync, NULL);
-	pthread_cond_init(&this->_cond_sync, NULL);
+	{
+		// monotonic: sync_until() takes a monotonic deadline
+		pthread_condattr_t ca;
+		pthread_condattr_init(&ca);
+		pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+		pthread_cond_init(&this->_cond_sync, &ca);
+		pthread_condattr_destroy(&ca);
+	}
 	this->_timestamp = stats_object->get_timestamp();
 }
 
@@ -97,6 +114,35 @@ int thread_queue::sync() {
 	pthread_mutex_unlock(&this->_mutex_sync);
 
 	return 0;
+}
+
+/**
+ *	wait for queue process, at most until deadline_ms (CLOCK_MONOTONIC, in
+ *	milliseconds). true = the queue was processed (or never waited on),
+ *	false = the deadline passed first: the item stays queued and is processed
+ *	later; the caller no longer waits for it.
+ */
+bool thread_queue::sync_until(uint64_t deadline_ms) {
+	if (this->_sync == false) {
+		return true;
+	}
+
+	struct timespec ts;
+	ts.tv_sec = deadline_ms / 1000;
+	ts.tv_nsec = (deadline_ms % 1000) * 1000000;
+	pthread_mutex_lock(&this->_mutex_sync);
+	while (this->_sync_ref_count > 0) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if ((uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= deadline_ms) {
+			break;
+		}
+		pthread_cond_timedwait(&this->_cond_sync, &this->_mutex_sync, &ts);
+	}
+	const bool done = this->_sync_ref_count == 0;
+	pthread_mutex_unlock(&this->_mutex_sync);
+
+	return done;
 }
 
 /**

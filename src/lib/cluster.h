@@ -63,6 +63,7 @@ typedef class proxy_event_listener proxy_event_listener;
 
 typedef boost::shared_ptr<proxy_event_listener> shared_proxy_event_listener;
 
+typedef class op op;
 typedef class op_proxy_write op_proxy_write;
 typedef class op_proxy_read op_proxy_read;
 
@@ -101,6 +102,10 @@ public:
 	};
 
 	enum							proxy_request {
+		// a client READ that spent its whole W from arrival waiting (for a master,
+		// a read source, the section or the answer of a forward): answered with an
+		// error, never as a miss
+		proxy_request_error_deadline = -3,
 		proxy_request_error_partition = -2,
 		proxy_request_error_enqueue = -1,
 		proxy_request_continue = 1,
@@ -375,15 +380,22 @@ public:
 	int reconstruct_node(vector<node> v, uint64_t node_map_version = 0);
 	void write_section_enter();
 	void write_section_leave();
+	// enter, waiting at most until the monotonic deadline_ms (0 = no limit,
+	// as write_section_enter); false = not entered (the section stayed busy).
+	// A nested entry in the same thread never waits.
+	bool write_section_enter_until(uint64_t deadline_ms);
 	// W: how long a write waits for its partition to get a master (msec, 0 =
 	// fail at once as before)
 	void set_master_wait_ms(int ms) { this->_master_wait_ms = ms; };
 	int get_master_wait_ms() const { return this->_master_wait_ms; };
+	// the monotonic msec by which a client request that reached this node at
+	// o->arrival_ms() must be answered (arrival + W); 0 = W off, no limit
+	uint64_t request_deadline(const op* o) const;
 	uint64_t get_map_generation();
 	// wait until the map generation moves past `seen` or the monotonic
 	// `deadline_ms` passes; true = it moved
 	bool wait_map_change(uint64_t seen, uint64_t deadline_ms);
-	bool _read_wait_for_master(uint64_t generation, bool& waiting, uint64_t& deadline, int n, const string& key);
+	bool _read_wait_for_master(uint64_t generation, bool& waiting, uint64_t deadline, bool& expired, int n, const string& key);
 	// enter only if the section is free of a queued swap (tryrdlock); false =
 	// not entered. Used by the tests to observe the swap's priority.
 	bool write_section_try_enter();

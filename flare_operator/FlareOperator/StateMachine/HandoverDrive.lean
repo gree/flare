@@ -116,6 +116,55 @@ def recordBeforeCommit (act : Action) (x : Entry) : Bool :=
 
 def recordBeforeSend (act : Action) : Bool := act == .send
 
+/-- What a tick keeps when the status write that guards its act did not
+    succeed: the entry as it was and no act, so nothing the write guards (V1,
+    the prepare, the targeted or full V2 send) is issued in that tick and the
+    next tick decides again from the ledger. The one place the drive applies
+    this to the `recordBeforeSend` / `recordBeforeCommit` writes. -/
+def afterWrite (ok : Bool) (before after : Entry) (act : Action) : Entry × Action :=
+  if ok then (after, act) else (before, .none)
+
+/-- TEST SEAM (never active unless `FLARE_TEST_STATUS_WRITE_FAIL_FILE` names an
+    existing file) — the status write of one ledger phase fails.
+    File: one line `PHASE MODE [v2|nov2] [once]`, PHASE one of `demoting`,
+    `preparing`, `committingReplicas`, `promoting`; MODE `ambiguous` (the write
+    is performed, then reported as failed: it reached the API server but the
+    operator saw an error or a timeout) or `unpersisted` (reported as failed
+    without writing: refused). `v2` / `nov2` restrict it to an entry with / without
+    V2 recorded; `once` removes the file at its first use. -/
+inductive SeamMode where
+  | ambiguous
+  | unpersisted
+  deriving BEq, Repr
+
+structure SaveSeam where
+  phase : FlareOperator.Handover.Phase
+  mode : SeamMode
+  v2 : Option Bool := none
+  once : Bool := false
+
+def SaveSeam.parse (s : String) : Option SaveSeam :=
+  let ws := (s.trim.splitOn " ").filter (· != "")
+  match ws with
+  | ph :: m :: rest => do
+    let phase ← FlareOperator.Handover.Phase.fromString? ph
+    let mode ← match m with
+      | "ambiguous" => some SeamMode.ambiguous
+      | "unpersisted" => some SeamMode.unpersisted
+      | _ => none
+    pure { phase, mode, v2 := if rest.contains "v2" then some true else if rest.contains "nov2" then some false else none,
+           once := rest.contains "once" }
+  | _ => none
+
+def SaveSeam.applies (z : SaveSeam) (x : Entry) : Bool :=
+  x.phase == z.phase && (match z.v2 with | some b => x.v2.isSome == b | none => true)
+
+/-- (perform the write, report success) of a status write of `x` under the seam. -/
+def SaveSeam.outcome (z : Option SaveSeam) (x : Entry) : Bool × Bool :=
+  match z with
+  | some z => if z.applies x then (z.mode == .ambiguous, false) else (true, true)
+  | none => (true, true)
+
 /-- The entry's tick may write with the CAS (`guarded`) and so reads the
     lease; that read is started beside the tick's own reads of the pods
     (not after them, when the first write needs it). It stands in only under

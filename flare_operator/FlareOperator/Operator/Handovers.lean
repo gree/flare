@@ -1888,8 +1888,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- the master-absent window and while the old master keeps serving, for
       -- its backlog of forwards to the successor (a successor just recreated
       -- and catching up) to fall below `preDrainThreshold`, re-read every
-      -- 100 ms, up to `preDrainBoundMs` or until the backlog stops falling for
-      -- `preDrainStallMs` (then V1 goes on as without it). Only
+      -- 100 ms, up to `preDrainBoundMs` or until the backlog stops falling and the
+      -- successor's applied cursor stops advancing for `preDrainStallMs` (then V1 goes on as without it). Only
       -- a precondition: the drain proof in the window, Th and the promotion
       -- gates are untouched. Whatever this tick read before a wait (successor
       -- class, binding, baselines, the gates decided below) is stale after it,
@@ -1897,31 +1897,37 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- everything afresh; V1 starts on a tick that took no wait read.
       if e.phase == .requested && e.v1.isNone && (Handover.step cfg e obs).2 == .send then
         let tickStart ← IO.monoMsNow
-        let prior := (← preDrainRef.get).find? fun (p, s, _, _, _, _) => p == e.partition && s == e.startedMs
-        let t0 := match prior with | some (_, _, t, _, _, _) => t | none => tickStart
-        let firstN := match prior with | some (_, _, _, f, _, _) => f | none => obs.inFlightToSuccessor.getD 0
+        let prior := (← preDrainRef.get).find? fun (p, s, _, _, _, _, _, _) => p == e.partition && s == e.startedMs
+        let t0 := match prior with | some (_, _, t, _, _, _, _, _) => t | none => tickStart
+        let firstN := match prior with | some (_, _, _, f, _, _, _, _) => f | none => obs.inFlightToSuccessor.getD 0
         let best0 : Handover.PreDrainBest := match prior with
-          | some (_, _, _, _, b, bt) => (b, bt)
+          | some (_, _, _, _, b, bt, _, _) => (b, bt)
           | none => (firstN, tickStart)
-        let (d, lastN, reads, best) ← Handover.preDrainReads obs.inFlightToSuccessor t0 best0 IO.monoMsNow
+        let succCursor := fun (out : Option String) => out.bind (statNat · "rocksdb_repl_last_lsn")
+        let firstCursor := succCursor succOut
+        let cursor0 : Handover.PreDrainCursor := match prior with
+          | some (_, _, _, _, _, _, c, ct) => (c, ct)
+          | none => (firstCursor, tickStart)
+        let (d, lastN, reads, best, curs) ← Handover.preDrainReads obs.inFlightToSuccessor t0 best0 firstCursor cursor0 IO.monoMsNow
           (do pure ((← podStatsOf e.oldMaster ns).bind (statDest · "proxy_write_in_flight" e.successor)))
+          (do pure (succCursor (← podStatsOf e.successor ns)))
           (IO.sleep Handover.drainRereadMs.toUInt32) (do pure ((← IO.monoMsNow) < tickStart + 1500))
         let waited := (← IO.monoMsNow) - t0
         let showN := fun (x : Option Nat) => match x with | some n => toString n | none => "unreadable"
         if d == .wait || reads > 0 then
           if prior.isNone then
-            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} above {Handover.preDrainThreshold} before V1; the old master keeps serving, re-read every {Handover.drainRereadMs} ms (bound {Handover.preDrainBoundMs} ms)"
-          preDrainRef.modify fun l => (e.partition, e.startedMs, t0, firstN, best.1, best.2) :: l.filter (·.1 != e.partition)
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} above {Handover.preDrainThreshold} before V1 (successor cursor {showN firstCursor}); the old master keeps serving, re-read every {Handover.drainRereadMs} ms (bound {Handover.preDrainBoundMs} ms)"
+          preDrainRef.modify fun l => (e.partition, e.startedMs, t0, firstN, best.1, best.2, curs.1, curs.2) :: l.filter (·.1 != e.partition)
           out := { entries := out.entries ++ [e] }
           transit := true
           continue
         if prior.isSome then
           if d == .bound then
-            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: bound {Handover.preDrainBoundMs} ms reached, in_flight {firstN} -> {showN lastN} in {waited} ms; V1 goes on as without a pre-drain (the window drains)"
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: bound {Handover.preDrainBoundMs} ms reached, in_flight {firstN} -> {showN lastN} in {waited} ms, successor cursor {showN firstCursor} -> {showN curs.1}; V1 goes on as without a pre-drain (the window drains)"
           else if d == .stalled then
-            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms, no new low for {Handover.preDrainStallMs} ms (lowest {best.1}): the backlog is not falling (forwards to a successor that does not answer?); V1 goes on as without a pre-drain (the window drains)"
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms, successor cursor {showN firstCursor} -> {showN curs.1}, no new low and no cursor advance for {Handover.preDrainStallMs} ms (lowest {best.1}): the backlog is not falling and the successor is not catching up (forwards to a successor that does not answer?); V1 goes on as without a pre-drain (the window drains)"
           else
-            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms"
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms, successor cursor {showN firstCursor} -> {showN curs.1}"
           preDrainRef.modify (·.filter (·.1 != e.partition))
       -- V1 observed applied: the drain is read at once on a fresh reading of
       -- the old master, not a whole tick (pods, both execs, sleep) later
@@ -2030,8 +2036,31 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- between finds the phase with no version and sends the map again).
       -- Not saved = nothing committed this tick: the entry stays as it was.
       let durable := fun (x : Handover.Entry) => stepTimed s!"HANDOVER p{x.partition}" s!"status write ({x.phase}{if x.v2.isSome then ", V2 recorded" else ""})" do
+        -- TEST SEAM (FLARE_TEST_STATUS_WRITE_FAIL_FILE, unset in production;
+        -- see HandoverDrive.SaveSeam): the write of one phase is reported as
+        -- failed, either after it was performed (ambiguous) or without it
+        let seam ← match ← IO.getEnv "FLARE_TEST_STATUS_WRITE_FAIL_FILE" with
+          | some f => do
+            if (← System.FilePath.pathExists f) then
+              match HandoverDrive.SaveSeam.parse (← IO.FS.readFile f) with
+              | some z =>
+                if z.applies x && z.once then (try IO.FS.removeFile f catch _ => pure ())
+                pure (some z)
+              | none => pure none
+            else pure none
+          | none => pure none
+        let (doWrite, seamOk) := HandoverDrive.SaveSeam.outcome seam x
         let l : Handover.Ledger := { entries := out.entries ++ [x] ++ (led.entries.filter fun y =>
           y.partition != x.partition && !(out.entries.any (·.partition == y.partition))) }
+        if !seamOk then
+          if doWrite then
+            let _ ← (if HandoverDrive.guarded contOn x then casSave l x else do
+              let r ← Bridge.writeHandovers crName ns l
+              pure r.toBool)
+          handoverDirtyRef.set true
+          IO.eprintln s!"[flare-operator] TEST SEAM: the {x.phase} status write of p{x.partition} {if doWrite then "was performed and is reported as failed (ambiguous)" else "is refused (unpersisted)"} (FLARE_TEST_STATUS_WRITE_FAIL_FILE); its {x.phase} step is NOT taken this tick"
+          pure false
+        else
         if HandoverDrive.guarded contOn x then casSave l x else
         -- TEST SEAM (FLARE_TEST_HANDOVER_SAVE_FAIL_FILE, unset in
         -- production): while the named file exists in this container, the
@@ -2289,8 +2318,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- after V2, design revision 3 §S4-3)
       if HandoverDrive.recordBeforeCommit act e1 && e1.gen == 0 then
         if !(← durable e1) then
-          e1 := e
-          act := .none
+          (e1, act) := HandoverDrive.afterWrite false e e1 act
       -- a window entry: the records were armed for the live version + 1 at
       -- the seal; if the live map moved since, they are armed again now (a
       -- successor that cannot be armed is rolled back, not promoted)
@@ -2431,8 +2459,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           -- they are discarded now (else the next tick's hid meets another_pending)
           if e1.gen > 0 && e.gen == 0 then
             let _ ← windowDiscard ns e1 e1.gen (e1.prepared.map (·.1))
-          e1 := e
-          act := .none
+          (e1, act) := HandoverDrive.afterWrite false e e1 act
       -- the 100 ms window: V1' goes only after the successor's `discard`
       -- (under the entry's generation) succeeded — that makes the handover's
       -- commit impossible for ever, so a V2 that a stopped leader still holds

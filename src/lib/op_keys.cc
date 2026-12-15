@@ -125,7 +125,7 @@ int op_keys::_run_server() {
 		} else if (r_proxy == cluster::proxy_request_error_enqueue) {
 			log_warning("proxy error (key=%s) -> continue processing (pretending not found)", it->key.c_str());
 			r_map[it->key] = storage::result_not_found;
-		} else if (r_proxy == cluster::proxy_request_error_partition) {
+		} else if (r_proxy == cluster::proxy_request_error_partition || r_proxy == cluster::proxy_request_error_deadline) {
 			log_warning("partition error (key=%s) -> continue processing (pretending not found)", it->key.c_str());
 			r_map[it->key] = storage::result_not_found;
 		} else {

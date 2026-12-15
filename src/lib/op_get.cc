@@ -120,6 +120,11 @@ int op_get::_run_server() {
 	int unavailable_keys = 0;
 	// TEST SEAM (read trace): why each such key could not be read
 	map<string, const char*> unavailable_reason;
+	// W from arrival (0 = off): the one deadline of this whole get. A key whose
+	// W ran out waiting for a master / a read source / a forward is an ERROR,
+	// never a miss and never a stale value.
+	const uint64_t deadline = this->_cluster->request_deadline(this);
+	bool deadline_expired = false;
 
 	for (list<storage::entry>::iterator it = this->_entry_list.begin(); it != this->_entry_list.end(); it++) {
 		stats_object->increment_cmd_get();
@@ -128,6 +133,10 @@ int op_get::_run_server() {
 		cluster::proxy_request r_proxy = this->_cluster->pre_proxy_read(this, *it, this->_parameter, q);
 		if (r_proxy == cluster::proxy_request_complete) {
 			q_map[it->key] = q;
+		} else if (r_proxy == cluster::proxy_request_error_deadline) {
+			log_warning("read not served within %d msec of arrival (key=%s) -> SERVER_ERROR", this->_cluster->get_master_wait_ms(), it->key.c_str());
+			deadline_expired = true;
+			break;
 		} else if (r_proxy == cluster::proxy_request_error_enqueue) {
 			log_warning("proxy error (key=%s) -> continue processing (pretending not found)", it->key.c_str());
 			r_map[it->key] = storage::result_not_found;
@@ -156,6 +165,23 @@ int op_get::_run_server() {
 			}
 			r_map[it->key] = r_storage;
 		}
+	}
+
+	// the answers of the forwards are awaited only until the deadline
+	if (!deadline_expired && deadline > 0) {
+		for (map<string, shared_queue_proxy_read>::iterator qi = q_map.begin(); qi != q_map.end(); qi++) {
+			if (!qi->second->sync_until(deadline)) {
+				log_warning("forward of a read not answered within %d msec of arrival (key=%s) -> SERVER_ERROR; the forward stays queued and its answer is dropped", this->_cluster->get_master_wait_ms(), qi->first.c_str());
+				deadline_expired = true;
+				break;
+			}
+		}
+	}
+	if (deadline_expired) {
+		for (list<storage::entry>::iterator it = this->_entry_list.begin(); it != this->_entry_list.end(); it++) {
+			cluster::trace_read_result(this, it->key, "refused", "deadline_expired");
+		}
+		return this->_send_result(result_server_error, "read unavailable");
 	}
 
 	// read-unavailable-error (2026-10-02): a key that could not be READ

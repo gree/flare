@@ -28,7 +28,10 @@
 #include "op_get.h"
 
 #include <fstream>
+#include <sstream>
+#include <vector>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
@@ -42,6 +45,7 @@
 #include <cluster.h>
 #include <coordinator_factory.h>
 #include <stats.h>
+#include <thread_queue.h>
 
 using namespace gree::flare;
 
@@ -95,6 +99,8 @@ namespace test_cluster
 
 	struct cluster_test : public cluster
 	{
+		// the write section (protected in cluster): tests hold it as a reconstruction does
+		pthread_rwlock_t* write_section_lock() { return &this->_mutex_write_section; }
 		cluster_test(std::string data_dir):
 			cluster(req_tp, other_tp, "localhost", 11211) {
 			char cwd[PATH_MAX];
@@ -509,6 +515,8 @@ namespace test_cluster
 		int result;
 		long ms;
 		int done;
+		long age_ms;		// the request arrived this long before pre_proxy_write (a slow body, a dispatch delay)
+		ppw_arg() : c(NULL), result(0), ms(0), done(0), age_ms(0) {}
 	};
 
 	static long now_ms() {
@@ -526,6 +534,7 @@ namespace test_cluster
 		if (!x->sender.empty()) {
 			o->set_proxy(x->sender);
 		}
+		o->set_arrival_ms((uint64_t)(now_ms() - x->age_ms));
 		shared_queue_proxy_write q;
 		const long t0 = now_ms();
 		x->result = x->c->pre_proxy_write(o, q, 0);
@@ -622,11 +631,14 @@ namespace test_cluster
 		int result;
 		long ms;
 		int done;
+		long age_ms;
+		ppr_arg() : c(NULL), result(0), ms(0), done(0), age_ms(0) {}
 	};
 
 	static void* run_ppr(void* a) {
 		ppr_arg* x = static_cast<ppr_arg*>(a);
 		op_get o(shared_connection(), x->c, NULL);
+		o.set_arrival_ms((uint64_t)(now_ms() - x->age_ms));
 		storage::entry e;
 		e.key = x->key;
 		shared_queue_proxy_read q;
@@ -700,7 +712,7 @@ namespace test_cluster
 		a.key = "k";
 		st(&a.done, 0);
 		run_ppr(&a);
-		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert_equal_int(cluster::proxy_request_error_deadline, a.result);
 		cut_assert(a.ms >= 350 && a.ms < 2000, cut_message("failed after %ld ms (bound 400)", a.ms));
 		cluster.set_master_wait_ms(0);
 		run_ppr(&a);
@@ -1244,6 +1256,522 @@ namespace test_cluster
 		cut_assert_true(cluster::first_index_marker_fresh(path.c_str(), 6010, 60));
 		unlink(path.c_str());
 		rmdir(dir);
+	}
+
+	// ---- W counts from arrival: the wait for the write section is bounded too ----
+
+	// a reconstruction that holds the write section for longer than W: a
+	// concurrent client write is answered with the partition error at W from
+	// arrival (not when the section is free), and applies nothing (it never
+	// entered the section: it is free for a new entry once the hold ends)
+	void test_a_write_waiting_for_the_write_section_is_cut_at_w_from_arrival()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/ws_bound");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(600);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		pthread_rwlock_wrlock(cluster.write_section_lock());	// the reconstruction's hold
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		a.ms = -1;
+		st(&a.done, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
+		usleep(2500 * 1000);					// held for far longer than W
+		const int done_during_hold = ld(&a.done);
+		pthread_rwlock_unlock(cluster.write_section_lock());
+		pthread_join(t, NULL);
+		cut_assert_equal_int(1, done_during_hold, cut_message("the write waited out the hold"));
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms >= 500 && a.ms < 1500, cut_message("answered after %ld ms (W 600 from arrival)", a.ms));
+		cut_assert_true(cluster.write_section_try_enter(), cut_message("the refused write left the section held"));
+		cluster.write_section_leave();
+		cluster.set_master_wait_ms(0);
+	}
+
+	// a hold shorter than W is waited through as before: the write proceeds
+	void test_a_write_waits_through_a_short_write_section_hold()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/ws_short");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(5000);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		pthread_rwlock_wrlock(cluster.write_section_lock());
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		a.ms = -1;
+		st(&a.done, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
+		usleep(400 * 1000);
+		const int done_during_hold = ld(&a.done);
+		pthread_rwlock_unlock(cluster.write_section_lock());
+		const bool finished = wait_flag(&a.done, 5000);
+		if (!finished) {
+			cluster.set_master_wait_ms(0);
+		}
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, done_during_hold);
+		cut_assert_true(finished);
+		cut_assert_equal_int(cluster::proxy_request_continue, a.result);
+		cut_assert(a.ms >= 350 && a.ms < 3000, cut_message("answered after %ld ms", a.ms));
+		cluster.set_master_wait_ms(0);
+	}
+
+	// the timed entry: a nested entry in the same thread never waits (even
+	// with a swap queued and a deadline passed), W = 0 (deadline 0) waits as
+	// before, and an expired wait leaves the thread's depth untouched
+	struct wsu_arg {
+		cluster_test* c;
+		int entered;
+		long ms;
+		int done;
+	};
+	static void* wsu_enter(void* p) {
+		wsu_arg* x = static_cast<wsu_arg*>(p);
+		const long t0 = now_ms();
+		x->entered = x->c->write_section_enter_until((uint64_t)t0 + 300) ? 1 : 0;
+		x->ms = now_ms() - t0;
+		if (x->entered) {
+			x->c->write_section_leave();
+		}
+		st(&x->done, 1);
+		return NULL;
+	}
+
+	void test_write_section_enter_until_nested_and_expiry()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/ws_until");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		// nested: the thread holds the section, a swap is queued behind it, and the
+		// deadline is already past: the nested take still succeeds at once
+		cluster.write_section_enter();
+		swap_arg sa;
+		sa.c = &cluster;
+		sa.ver = cluster.get_node_map_version() + 10;
+		st(&sa.done, 0);
+		pthread_t ts;
+		cut_assert_equal_int(0, pthread_create(&ts, NULL, swap_map, &sa));
+		usleep(300 * 1000);
+		const long t0 = now_ms();
+		const bool nested = cluster.write_section_enter_until((uint64_t)t0 - 1);
+		const long nested_ms = now_ms() - t0;
+		if (nested) {
+			cluster.write_section_leave();
+		}
+		// another thread: the swap is queued (writer-preferring), so it waits and expires
+		wsu_arg wa;
+		wa.c = &cluster;
+		wa.entered = -1;
+		wa.ms = -1;
+		st(&wa.done, 0);
+		pthread_t tw;
+		cut_assert_equal_int(0, pthread_create(&tw, NULL, wsu_enter, &wa));
+		const bool wdone = wait_flag(&wa.done, 5000);
+		cluster.write_section_leave();
+		cut_assert_true(wait_flag(&sa.done, 5000));
+		pthread_join(tw, NULL);
+		pthread_join(ts, NULL);
+		cut_assert_true(nested);
+		cut_assert_true(nested_ms < 100);
+		cut_assert_true(wdone);
+		cut_assert_equal_int(0, wa.entered);
+		cut_assert(wa.ms >= 250 && wa.ms < 1500, cut_message("expired after %ld ms (bound 300)", wa.ms));
+		// deadline 0 = no limit: an entry with a free section succeeds
+		cut_assert_true(cluster.write_section_enter_until(0));
+		cluster.write_section_leave();
+	}
+
+	// ---- W counts from arrival: the wait for a forward is bounded too ----
+
+	// a queue item nobody processes: sync_until() gives up at its deadline;
+	// one processed in time returns at once
+	void test_sync_until_returns_at_the_deadline_or_when_processed()
+	{
+		shared_thread_queue q(new thread_queue("ident"));
+		q->sync_ref();
+		long long t0 = mono_ms();
+		cut_assert_false(q->sync_until((uint64_t)t0 + 300));
+		long long dt = mono_ms() - t0;
+		cut_assert_true(dt >= 250 && dt < 1500, cut_message("gave up after %lld ms (bound 300)", dt));
+		// a deadline already past does not wait
+		t0 = mono_ms();
+		cut_assert_false(q->sync_until((uint64_t)t0 - 1));
+		cut_assert_true(mono_ms() - t0 < 100);
+		// processed (the thread's unref) before the deadline
+		q->sync_unref();
+		t0 = mono_ms();
+		cut_assert_true(q->sync_until((uint64_t)t0 + 5000));
+		cut_assert_true(mono_ms() - t0 < 100);
+	}
+
+	// a master that does not answer the forward (its connect hangs; a
+	// handover's holding successor is the same to the writer): the client
+	// is answered with the partition error at W from arrival, not when the
+	// connect gives up
+	void test_a_forward_to_an_unresponsive_master_is_cut_at_w_from_arrival()
+	{
+		blackhole bh;
+		if (!bh.hangs()) { cut_omit("this kernel does not drop the SYN of a full accept queue"); }
+		const std::string _tmp_dir = tmp_dir + std::string("/fwd_bound");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(800);
+		cluster.set_proxy_concurrency(1);	// a forward picks one of the proxy threads (0 = none: key_hash % 0)
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("127.0.0.1", bh.port, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		st(&a.done, 0);
+		run_ppw(&a);
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms >= 700 && a.ms < 1800, cut_message("answered after %ld ms (W 800 from arrival)", a.ms));
+		// W off keeps the unbounded wait: not exercised here (it ends with the connect)
+		cluster.set_master_wait_ms(0);
+	}
+
+	// a healthy forward (the master answers at once) is not changed by the bound
+	struct fake_master {
+		int lfd;
+		int port;
+		pthread_t t;
+		fake_master() : lfd(-1), port(0) {
+			lfd = socket(AF_INET, SOCK_STREAM, 0);
+			struct sockaddr_in a;
+			memset(&a, 0, sizeof(a));
+			a.sin_family = AF_INET;
+			a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			bind(lfd, (struct sockaddr*)&a, sizeof(a));
+			listen(lfd, 4);
+			socklen_t l = sizeof(a);
+			getsockname(lfd, (struct sockaddr*)&a, &l);
+			port = ntohs(a.sin_port);
+			pthread_create(&t, NULL, serve, this);
+		}
+		~fake_master() {
+			shutdown(lfd, SHUT_RDWR);
+			close(lfd);
+			pthread_join(t, NULL);
+		}
+		static void* serve(void* p) {
+			fake_master* m = static_cast<fake_master*>(p);
+			for (;;) {
+				int fd = accept(m->lfd, NULL, NULL);
+				if (fd < 0) {
+					return NULL;
+				}
+				char buf[4096];
+				struct pollfd pf = { fd, POLLIN, 0 };
+				while (poll(&pf, 1, 300) > 0 && read(fd, buf, sizeof(buf)) > 0) {
+					// every request (the set and its data) is answered once it goes quiet
+					if (poll(&pf, 1, 50) == 0) {
+						const char* r = "STORED\r\n";
+						if (write(fd, r, strlen(r)) < 0) { break; }
+					}
+				}
+				close(fd);
+			}
+		}
+	};
+
+	void test_a_healthy_forward_is_not_delayed_by_the_bound()
+	{
+		fake_master fm;
+		const std::string _tmp_dir = tmp_dir + std::string("/fwd_healthy");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(5000);
+		cluster.set_proxy_concurrency(1);	// a forward picks one of the proxy threads (0 = none: key_hash % 0)
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("127.0.0.1", fm.port, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		op_set* o = new op_set(shared_connection(), &cluster, NULL);
+		o->get_entry().key = "k";
+		o->get_entry().version = 3;
+		shared_queue_proxy_write q;
+		const long t0 = now_ms();
+		const int r = cluster.pre_proxy_write(o, q, 0);
+		const long ms = now_ms() - t0;
+		delete o;
+		cluster.set_master_wait_ms(0);
+		cut_assert_equal_int(cluster::proxy_request_complete, r);
+		cut_assert(ms < 2000, cut_message("a healthy forward took %ld ms", ms));
+	}
+
+	// ---- W counts from the request's ARRIVAL (op::arrival_ms), for reads as well as writes ----
+
+	// the op stamps its arrival when it is built
+	void test_an_op_is_stamped_with_its_arrival()
+	{
+		const long t0 = now_ms();
+		op_set o(shared_connection(), NULL, NULL);
+		const long t1 = now_ms();
+		cut_assert(o.arrival_ms() >= (uint64_t)t0 && o.arrival_ms() <= (uint64_t)t1);
+		op_get g(shared_connection(), NULL, NULL);
+		cut_assert(g.arrival_ms() >= (uint64_t)t0);
+	}
+
+	// a client write whose W was spent before pre_proxy_write (its body came in
+	// slowly / it waited to be dispatched) is refused with the partition error
+	// and applies nothing, though this node is the master and the section is free
+	void test_a_write_past_w_from_arrival_before_routing_is_refused()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/arrival_slow_body");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(600);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		a.age_ms = 2000;			// arrived 2 s ago: W (600) is long spent
+		run_ppw(&a);
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms < 200, cut_message("refused after %ld ms", a.ms));
+		// nothing was taken: the section is free for an exclusive take
+		cut_assert_equal_int(0, pthread_rwlock_trywrlock(cluster.write_section_lock()));
+		pthread_rwlock_unlock(cluster.write_section_lock());
+		// a request that arrived 100 ms ago is within W and proceeds
+		a.age_ms = 100;
+		run_ppw(&a);
+		cut_assert_equal_int(cluster::proxy_request_continue, a.result);
+		// W off: a request is never refused for its age
+		cluster.set_master_wait_ms(0);
+		a.age_ms = 100000;
+		run_ppw(&a);
+		cut_assert_equal_int(cluster::proxy_request_continue, a.result);
+	}
+
+	// the wait for a master spends only what is left of W after the age the
+	// request already had: W 800, arrived 500 ms ago -> about 300 ms of waiting
+	void test_a_write_waiting_for_a_master_counts_its_age()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/arrival_master_wait");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(800);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("old", 12121, cluster::role_master, cluster::state_down, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.age_ms = 500;
+		run_ppw(&a);
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms >= 200 && a.ms < 600, cut_message("waited %ld ms (W 800, age 500)", a.ms));
+		cluster.set_master_wait_ms(0);
+	}
+
+	// the same for the wait for the write section
+	void test_a_write_waiting_for_the_section_counts_its_age()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/arrival_section");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(900);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		pthread_rwlock_wrlock(cluster.write_section_lock());
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.age_ms = 600;
+		a.result = -100;
+		st(&a.done, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
+		usleep(2000 * 1000);
+		const int done_during_hold = ld(&a.done);
+		pthread_rwlock_unlock(cluster.write_section_lock());
+		pthread_join(t, NULL);
+		cut_assert_equal_int(1, done_during_hold);
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms >= 200 && a.ms < 700, cut_message("waited %ld ms (W 900, age 600)", a.ms));
+		cluster.set_master_wait_ms(0);
+	}
+
+	// a get while the partition has no master: answered with the deadline
+	// error at W from arrival (not a miss: the caller turns it into SERVER_ERROR),
+	// spending the age it already had
+	void test_a_get_without_a_master_fails_with_the_deadline_error_at_w_from_arrival()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/get_no_master");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(800);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_down, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppr_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.age_ms = 500;
+		run_ppr(&a);
+		cut_assert_equal_int(cluster::proxy_request_error_deadline, a.result);
+		cut_assert(a.ms >= 200 && a.ms < 700, cut_message("failed after %ld ms (W 800, age 500)", a.ms));
+		// an already spent W fails at once
+		a.age_ms = 5000;
+		run_ppr(&a);
+		cut_assert_equal_int(cluster::proxy_request_error_deadline, a.result);
+		cut_assert(a.ms < 200, cut_message("spent W still waited %ld ms", a.ms));
+		cluster.set_master_wait_ms(0);
+	}
+
+	// read-after-write across a map change: a write acknowledged by this master,
+	// then a map that leaves the partition without a master (a handover's demote
+	// step), then a get: it waits for the next map and is served by the master
+	// that map names (never answered as a miss meanwhile); when no map comes
+	// within W it is an error, never a miss
+	void test_a_get_after_an_acknowledged_set_never_misses_across_a_map_change()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/get_after_set");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(3000);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppw_arg w;
+		w.c = &cluster;
+		w.key = "k";
+		run_ppw(&w);
+		cut_assert_equal_int(cluster::proxy_request_continue, w.result);	// accepted (applied) here
+		// the demote map
+		v[0] = mk("localhost", 11211, cluster::role_master, cluster::state_down, 0);
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ++ver));
+		ppr_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		st(&a.done, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppr, &a));
+		usleep(300 * 1000);
+		const int done_early = ld(&a.done);
+		// the promote map: the master is back, the get is decided again and served by it
+		v[0] = mk("localhost", 11211, cluster::role_master, cluster::state_active, 0);
+		const int rc = cluster.reconstruct_node(v, ++ver);
+		const bool finished = wait_flag(&a.done, 5000);
+		if (!finished) {
+			cluster.set_master_wait_ms(0);
+		}
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, done_early, cut_message("the get was answered (a miss) during the demote map"));
+		cppcut_assert_equal(0, rc);
+		cut_assert_true(finished);
+		cut_assert_equal_int(cluster::proxy_request_continue, a.result);	// served from this master's storage
+		cluster.set_master_wait_ms(0);
+	}
+
+	// another thread holds the write side of a cluster's section until told to let go
+	struct wshold_arg {
+		cluster_test* c;
+		int held;
+		int release;
+	};
+	static void* wshold_run(void* p) {
+		wshold_arg* x = static_cast<wshold_arg*>(p);
+		pthread_rwlock_wrlock(x->c->write_section_lock());
+		st(&x->held, 1);
+		wait_flag(&x->release, 20000);
+		pthread_rwlock_unlock(x->c->write_section_lock());
+		return NULL;
+	}
+
+	// write_section_enter_until with every thread-local slot taken (more cluster
+	// instances in one thread than slots): the take is STILL bounded by the
+	// deadline (it used to fall back to the untimed take), fails with nothing
+	// held, and a free section is entered and released
+	void test_the_timed_write_section_take_is_bounded_when_the_slots_are_full()
+	{
+		const int slots = 8;
+		std::vector<cluster_test*> held;
+		for (int i = 0; i < slots; i++) {
+			std::ostringstream d;
+			d << tmp_dir << "/ws_slot" << i;
+			mkdir(d.str().c_str(), 0700);
+			cluster_test* c = new cluster_test(d.str());
+			c->write_section_enter();
+			held.push_back(c);
+		}
+		const std::string _tmp_dir = tmp_dir + std::string("/ws_slot_full");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		// free: entered without a slot, released by the matching leave
+		const bool free_entered = cluster.write_section_enter_until((uint64_t)now_ms() + 300);
+		cluster.write_section_leave();
+		const int free_again = pthread_rwlock_trywrlock(cluster.write_section_lock());
+		if (free_again == 0) {
+			pthread_rwlock_unlock(cluster.write_section_lock());
+		}
+		// busy (another thread holds the write side): fails at the deadline
+		wshold_arg h;
+		h.c = &cluster;
+		st(&h.held, 0);
+		st(&h.release, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, wshold_run, &h));
+		const bool holding = wait_flag(&h.held, 5000);
+		const long t0 = now_ms();
+		const bool entered = holding ? cluster.write_section_enter_until((uint64_t)t0 + 300) : true;
+		const long ms = now_ms() - t0;
+		st(&h.release, 1);
+		pthread_join(t, NULL);
+		for (size_t i = 0; i < held.size(); i++) {
+			held[i]->write_section_leave();
+			delete held[i];
+		}
+		cut_assert_true(free_entered);
+		cut_assert_equal_int(0, free_again);
+		cut_assert_true(holding);
+		cut_assert_false(entered);
+		cut_assert(ms >= 250 && ms < 1500, cut_message("expired after %ld ms (bound 300)", ms));
 	}
 }
 

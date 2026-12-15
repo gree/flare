@@ -3964,6 +3964,42 @@ def checkApplyStdin (ctx : Ctx) : IO Unit := do
     check ctx s!"{sh}: the YAML of a pod script with single quotes and printf escapes reaches the sink unchanged"
       (out.exitCode == 0 && out.stdout == yaml ++ "\n")
 
+/-- The load-writer program, rendered by the harness's own install command, parses as Python and, run against a
+    local fake memcached-like server, resolves, connects, sends requests and writes its log and address file. -/
+def checkLoadWriterProgram (ctx : Ctx) : IO Unit := do
+  let dir := s!"/tmp/lw-unit-{← IO.monoNanosNow}"
+  IO.FS.createDirAll dir
+  let inst ← IO.Process.output { cmd := "sh", args := #["-c", FlareOperator.E2E.NodeOps.loadWriterInstallCmd (dir ++ "/lw.py")] }
+  check ctx "load writer: the rendered program installs and parses as Python (the harness's own install command)"
+    (inst.exitCode == 0 && inst.stdout.trim == "LW_OK")
+  if inst.exitCode != 0 then return
+  let srv := r#"import socket, sys, threading
+l = socket.socket()
+l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(('127.0.0.1', 0))
+open(sys.argv[1], 'w').write(str(l.getsockname()[1]))
+l.listen(64)
+def h(c):
+    f = c.makefile('rb')
+    while True:
+        ln = f.readline()
+        if not ln or ln.startswith(b'quit'):
+            break
+        if ln.startswith(b'set '):
+            f.readline()
+            c.sendall(b'STORED\r\n')
+    c.close()
+while True:
+    c, _ = l.accept()
+    threading.Thread(target=h, args=(c,), daemon=True).start()
+"#
+  IO.FS.writeFile (dir ++ "/srv.py") srv
+  let run := s!"cd {dir} && (python3 srv.py {dir}/port & echo $! > srv.pid) && for i in 1 2 3 4 5 6 7 8 9 10; do [ -s port ] && break; sleep 0.2; done && (python3 lw.py unit localhost $(cat port) 2 u 50 per-request 0 > out.txt 2>&1 & echo $! > lw.pid) && sleep 3 && touch /tmp/lw-stop-unit && sleep 1.5; kill $(cat srv.pid) 2>/dev/null; rm -f /tmp/lw-stop-unit; cat /tmp/lw-unit-0.log | head -3; tail -n1 /tmp/lw-unit-0.log; cat /tmp/lw-unit-addr-0.txt; cat out.txt"
+  let o ← IO.Process.output { cmd := "sh", args := #["-c", run] }
+  let ok := FlareOperator.E2E.Helpers.containsSubstr o.stdout "START " && FlareOperator.E2E.Helpers.containsSubstr o.stdout " STORED " && FlareOperator.E2E.Helpers.containsSubstr o.stdout "END "
+    && FlareOperator.E2E.Helpers.containsSubstr o.stdout "ADDR host=localhost first=127.0.0.1 last=127.0.0.1 changes=0"
+  check ctx s!"load writer: the rendered program resolves, connects, stores against a fake server, writes the log and the address file ({o.stdout.take 300}{o.stderr.take 200})" ok
+
 def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
   for (name, ok) in FlareOperator.UnitTestsHandover.results do
@@ -4009,6 +4045,7 @@ def run : IO UInt32 := do
   for (name, ok) in (← FlareOperator.UnitTestsPass.results) do
     check ctx name ok
   checkApplyStdin ctx
+  checkLoadWriterProgram ctx
   checkObserve ctx
   checkRequestResolve ctx
   checkGate ctx

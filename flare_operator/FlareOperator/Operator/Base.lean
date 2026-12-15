@@ -524,6 +524,9 @@ inductive WinCommitReq where
   | precompute (proven : Option (String × String)) (cur ucs : FlareClusterState)
   /-- commit V2 (the state it makes) when the precomputation of that successor still holds -/
   | fast (ucs : FlareClusterState)
+  /-- the same for the ordinary sequence (no node-side seal): the successor is
+      read once more and must read the same binding and allow the promotion -/
+  | fastReread (ucs : FlareClusterState)
   /-- forget the precomputation of the partition (rolled back, abandoned) and
       the pending history intents of `successor` (persisted by the process that
       opened the window, which may be another one) -/
@@ -539,6 +542,12 @@ structure WindowPrecommit where
   digest : String
   ids : List String
   expectedVersion : Nat
+  /-- what the decision's fresh read of the successor saw (its binding and the
+      observation its commit decision was made on), kept only for a PROVEN
+      handover: the ordinary sequence (no seal on the node) re-reads the
+      successor once in the window and takes the precomputed decision only if
+      it still reads the same binding and the same commit decision holds -/
+  recheck : Option (PromotionEvidence.Binding × PromotionEvidence.Observed) := none
 
 initialize windowPrecommitRef : IO.Ref (List WindowPrecommit) ← IO.mkRef []
 
@@ -565,6 +574,11 @@ initialize rollingHandoverRef : IO.Ref (List (String × String)) ← IO.mkRef []
     in `requested` logs it when it changes, not on every tick (review of
     644b3b8). -/
 initialize handoverHeldLogRef : IO.Ref (List (Nat × String)) ← IO.mkRef []
+/-- The pre-V1 drain wait in progress, per handover (partition, its start
+    time, the clock at the first wait, the first reading, the lowest reading
+    and when it was taken): the bound and the stall clock run across ticks,
+    and the wait is logged once. -/
+initialize preDrainRef : IO.Ref (List (Nat × Nat × Nat × Nat × Nat × Nat)) ← IO.mkRef []
 /-- Active masters whose pod was NOT Terminating when this pass's handover
     step read the pods. The FSM reads the pods again later in the pass; a
     master deleted in between must not be taken by the one-map drain before

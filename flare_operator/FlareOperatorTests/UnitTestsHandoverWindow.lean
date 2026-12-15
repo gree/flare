@@ -83,6 +83,15 @@ def results : List (String × Bool) := Id.run do
                 && !requiredConfirmed (some []) ["n0"] false
                 && requiredConfirmed (some ["n0"]) [] true
                 && requiredConfirmed none [] true && !requiredConfirmed none ["n0"] false)]
+  -- the ordinary sequence's decision made before V1
+  r := r ++ [("window: a decision made before V1 stands only for the version, the binding and the commit decision it was made on",
+              (legacyDecisionStands 12 11 true true).isNone
+                && (legacyDecisionStands 12 12 true true).isSome && (legacyDecisionStands 12 10 true true).isSome
+                && (legacyDecisionStands 12 11 false true).isSome && (legacyDecisionStands 12 11 true false).isSome)]
+  r := r ++ [("window: a decision that does not stand says which of the three changed",
+              (legacyDecisionStands 12 14 true true).any (·.startsWith "the map version")
+                && (legacyDecisionStands 12 11 false true).any (·.startsWith "the successor's pod")
+                && (legacyDecisionStands 12 11 true false).any (·.startsWith "the successor's reading"))]
   return r
 
 end FlareOperator.UnitTestsHandoverWindow

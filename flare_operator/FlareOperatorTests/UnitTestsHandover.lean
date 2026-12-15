@@ -6,6 +6,7 @@
 import Lean.Data.Json
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
+import FlareOperator.StateMachine.HandoverWindow
 import FlareOperator.StateMachine.HistoryContinuation
 import FlareOperator.StateMachine.K8sReconciler
 import FlareOperator.StateMachine.PromotionEvidence
@@ -87,6 +88,145 @@ private def chainResults : List (String × Bool) := Id.run do
   let (c2, ca2) := step ccfg prep { okObs 1400 with successorEligible := true, committedKeys := ["r1:12121"], zeroCommitProven := true, nowMs := 1100 + 10001 }
   r := r ++ [("chain: a prepared entry without V2 asks for sendTargeted on any reading (Main does it in the prepare's own tick)",
               c1.phase == .committingReplicas && ca1 == .sendTargeted && c2.phase == .committingReplicas && ca2 == .sendTargeted)]
+  return r
+
+/-- A draining entry whose drain is not proven at the first read is read again
+    after a short pause, not a tick later (flare-handover-window-2s): same
+    reads, same conditions, same bound, no extra state transition. -/
+private def rereadResults : List (String × Bool) := Id.run do
+  let cfg : Config := {}
+  let demoting : Entry :=
+    { fresh with phase := .demoting, demotedMs := 1100, phaseMs := 1100, v1 := some 42, oldBoot := some 7,
+                 dropped0 := some 3, failed0 := some 0, successorBinding := "u1|b1|c1" }
+  let draining := { demoting with phase := .draining }
+  let v1ok := { okObs 1200 with oldMapVersion := some 42 }
+  -- the fresh readings come from a script; a pause counts; `more` is `budget` re-reads
+  let run := fun (e : Entry) (o : Obs) (script : List Obs) (budget : Nat) =>
+    let st : StateM (List Obs × Nat × Nat) _ :=
+      stepRereads cfg e o
+        (fun _ => do
+          let (l, p, m) ← get
+          match l with
+          | x :: rest => set (rest, p, m); pure x
+          | [] => pure (match script.getLast? with | some x => x | none => o))
+        (modify fun (l, p, m) => (l, p + 1, m))
+        (do let (l, p, m) ← get; set (l, p, m + 1); pure (m < budget))
+    (st.run (script, 0, 0))
+  let inflight := fun (t n : Nat) => { okObs t with inFlightToSuccessor := some n }
+  let mut r : List (String × Bool) := []
+  -- proven after N short re-reads: 2 still in flight, then clean → promoting + send, 2 pauses
+  let ((e1, a1, mid1), (_, p1, _)) := run demoting v1ok [inflight 1210 2, inflight 1320 1, inflight 1430 0] 50
+  r := r ++ [("reread: forwards still in flight at the first read and the next — proven at the third read (after 2 short pauses) → promoting + send, drainProven",
+              e1.phase == .promoting && a1 == .send && e1.drainProven && p1 == 2 && mid1.any (·.phase == .draining))]
+  -- a draining entry (a later tick) re-reads the same way
+  let ((e2, a2, mid2), (_, p2, _)) := run draining (inflight 1300 3) [inflight 1400 0] 50
+  r := r ++ [("reread: a draining entry not proven at the tick's reading is read again after one pause and promoted (no chain intermediate)",
+              e2.phase == .promoting && a2 == .send && p2 == 1 && mid2.isNone)]
+  -- already proven: no pause at all
+  let ((e3, _, _), (_, p3, _)) := run draining (okObs 1300) [okObs 1310] 50
+  r := r ++ [("reread: a proven drain is taken on the first reading, no pause", e3.phase == .promoting && p3 == 0)]
+  -- the conditions are the step's: a drop / a failure / unreadable counters keep re-reading; Th aborts
+  let ((e4, a4, _), (_, p4, _)) := run draining (inflight 1300 1)
+      [{ okObs 1400 with droppedToSuccessor := some 4 }, { okObs 1500 with failedToSuccessor := some 1 },
+       { okObs 1600 with inFlightToSuccessor := none }, { okObs 1700 with oldBoot := some 8 }] 50
+  r := r ++ [("reread: a drop, a failure, an unreadable counter keep it draining and re-reading (same conditions as step); a restarted old master aborts with the rollback map",
+              e4.phase == .aborted && a4 == .send && p4 == 4)]
+  let ((e5, a5, _), _) := run draining (inflight 1300 1) [inflight 1400 1, inflight (1100 + 10000 + 50) 1] 50
+  r := r ++ [("reread: past Th without a proven drain aborts with the rollback map (Th is not shortened or extended)",
+              e5.phase == .aborted && a5 == .send)]
+  let ((e6, _, _), _) := run draining (inflight 1300 1) [inflight 1400 1, { okObs (1100 + 10050) with oldMapVersion := some 42 }] 50
+  r := r ++ [("reread: a drain read clean past Th is taken (as step does)", e6.phase == .promoting)]
+  -- the caller's budget ends the re-reads: still draining, nothing sent, no transition (the next tick resumes)
+  let ((e7, a7, _), (_, p7, _)) := run draining (inflight 1300 1) [inflight 1400 1] 3
+  r := r ++ [("reread: the caller's budget ends the re-reads; the entry stays draining with no action",
+              e7.phase == .draining && a7 == .none && p7 == 3)]
+  -- the re-reads are capped by Th / interval even when the clock never advances
+  let ((e8, a8, _), (_, p8, _)) := run draining (inflight 1300 1) [inflight 1300 1] 100000
+  r := r ++ [("reread: the count is capped (Th / 100 ms + 1) when the readings never advance",
+              e8.phase == .draining && a8 == .none && p8 == 10000 / drainRereadMs + 1)]
+  -- the log line's reason
+  let why := drainPending draining { okObs 1300 with inFlightToSuccessor := some 2, failedToSuccessor := some 1 }
+  let has := fun (sub : String) => (why.splitOn sub).length > 1
+  r := r ++ [("reread: the pending reason carries the in-flight count, the failed counter vs baseline and the applied version",
+              has "proxy_write_in_flight[s:12121]=2" && has "proxy_write_failed grew 0 -> 1"
+                && has "map version applied 0 (V1 42)" && (drainPending draining (okObs 1300)) == "")]
+  return r
+
+/-- The pre-V1 drain (flare-handover-window-2s): V1 waits, outside the window,
+    for the backlog of forwards to the successor to fall; it only delays V1. -/
+private def preDrainResults : List (String × Bool) := Id.run do
+  let thr := preDrainThreshold
+  -- a scripted old master: the readings, a clock that moves 100 ms per pause, a budget of reads
+  let run' := fun (first : Option Nat) (script : List (Option Nat)) (budget : Nat) (clock : Nat) (best0 : Nat × Nat) (start : Nat) =>
+    let st : StateM (List (Option Nat) × Nat × Nat) _ :=
+      preDrainReads first start best0
+        (do let (_, t, _) ← get; pure t)
+        (do
+          let (l, t, m) ← get
+          match l with
+          | x :: rest => set (rest, t, m); pure x
+          | [] => pure (match script.getLast? with | some x => x | none => first))
+        (modify fun (l, t, m) => (l, t + drainRereadMs, m))
+        (do let (l, t, m) ← get; set (l, t, m + 1); pure (m < budget))
+    st.run (script, clock, 0)
+  let run := fun (first : Option Nat) (script : List (Option Nat)) (budget : Nat) (start : Nat) =>
+    run' first script budget start (first.getD 0, start) start
+  let mut r : List (String × Bool) := []
+  -- the decision
+  r := r ++ [("pre-drain: at or below the threshold, or unreadable, V1 starts; above it waits; at the bound goes on",
+              preDrain (some 0) 0 == .proceed && preDrain (some thr) 0 == .proceed && preDrain none 0 == .proceed
+                && preDrain (some (thr + 1)) 0 == .wait && preDrain (some 11709) (preDrainBoundMs - 1) == .wait
+                && preDrain (some 11709) preDrainBoundMs == .bound && preDrain (some 5) preDrainBoundMs == .proceed
+                && preDrain (some 11709) 5000 (preDrainStallMs - 1) == .wait
+                && preDrain (some 11709) 5000 preDrainStallMs == .stalled
+                && preDrain (some thr) 5000 preDrainStallMs == .proceed
+                && preDrain (some 11709) preDrainBoundMs preDrainStallMs == .bound)]
+  -- already small: no read, no pause
+  let ((d1, l1, n1, _), (_, t1, _)) := run (some 20) [some 0] 100 5000
+  r := r ++ [("pre-drain: a small backlog at the first reading starts V1 at once (no re-read, no pause)",
+              d1 == .proceed && l1 == some 20 && n1 == 0 && t1 == 5000)]
+  -- waits while above, proceeds when below (the observed fall 11709 -> 2519 -> small)
+  let ((d2, l2, n2, _), (_, t2, _)) := run (some 11709) [some 8000, some 2519, some 900] 100 5000
+  r := r ++ [("pre-drain: waits (re-reading every 100 ms) while above the threshold and proceeds at the first reading below it",
+              d2 == .proceed && l2 == some 900 && n2 == 3 && t2 == 5000 + 3 * drainRereadMs)]
+  -- the bound: a backlog that keeps falling, slowly, but is still above the threshold at the bound
+  let slow := (List.range 400).map fun i => some (20000 - 10 * i)
+  let ((d3, l3, n3, _), _) := run (some 20001) slow 100000 5000
+  r := r ++ [("pre-drain: still above at the bound while it keeps falling → the bound decision (V1 goes on as today); the reads stop at the bound",
+              d3 == .bound && l3.any (· > thr) && n3 == preDrainBoundMs / drainRereadMs)]
+  -- a backlog that does not fall (forwards hanging on a cut-off successor): given up after the stall time, long before the bound
+  let ((d3b, l3b, n3b, b3b), (_, t3b, _)) := run (some 11709) [some 11709] 100000 5000
+  r := r ++ [("pre-drain: a backlog with no new low for the stall time is given up (V1 goes on as without a pre-drain), not waited for to the bound",
+              d3b == .stalled && l3b == some 11709 && n3b == preDrainStallMs / drainRereadMs
+                && t3b == 5000 + preDrainStallMs && b3b == (11709, 5000))]
+  -- a backlog that grows (hung forwards pile up) is no progress either
+  let grow := (List.range 400).map fun i => some (11709 + 50 * i)
+  let ((d3c, _, n3c, _), _) := run (some 11709) grow 100000 5000
+  r := r ++ [("pre-drain: a growing backlog is given up after the stall time", d3c == .stalled && n3c == preDrainStallMs / drainRereadMs)]
+  -- a new low restarts the stall clock: a fall that pauses for less than the stall time keeps waiting
+  let paused := [some 9000] ++ (List.replicate 20 (some 9000)) ++ [some 8000] ++ (List.replicate 20 (some 8000)) ++ [some 500]
+  let ((d3d, l3d, _, _), _) := run (some 11709) paused 100000 5000
+  r := r ++ [("pre-drain: a new lowest reading restarts the stall clock (a fall with short pauses is waited for)", d3d == .proceed && l3d == some 500)]
+  -- the stall clock runs across ticks: the best reading and its time come back with the next tick's first reading
+  let ((d3e, _, n3e, _), _) := run' (some 11709) [some 11709] 100000 (5000 + preDrainStallMs + 200) (11709, 5000) 5000
+  r := r ++ [("pre-drain: the next tick, whose lowest reading is older than the stall time, decides at its first reading (no further wait)",
+              d3e == .stalled && n3e == 0)]
+  -- the caller's per-tick budget ends the reads: still waiting, nothing decided
+  let ((d4, _, n4, _), _) := run (some 11709) [some 9000] 2 5000
+  r := r ++ [("pre-drain: the per-tick budget ends the reads with the wait undecided (the next tick reads everything afresh)",
+              d4 == .wait && n4 == 2)]
+  -- an unreadable fresh reading does not hold V1
+  let ((d5, _, n5, _), _) := run (some 5000) [none] 100 5000
+  r := r ++ [("pre-drain: an unreadable reading starts V1 (the drain in the window decides, as before)", d5 == .proceed && n5 == 1)]
+  -- the pre-drain changes nothing of the proof: the step that sends V1 and the drain conditions are the same
+  let o : Obs := { okObs 1200 with inFlightToSuccessor := some 11709 }
+  let (e6, a6) := step {} fresh o
+  let (e7, a7) := step {} fresh { o with inFlightToSuccessor := some 0 }
+  let drainE := { e6 with phase := .draining, v1 := some 42 }
+  r := r ++ [("pre-drain: step's V1 decision does not depend on the backlog; the drain proof still requires it to be 0 (Th unchanged)",
+              e6.phase == .demoting && a6 == .send && e7.phase == .demoting && a7 == .send
+                && drainPending drainE { o with oldMapVersion := some 42 } != ""
+                && drainPending drainE { okObs 1200 with oldMapVersion := some 42, inFlightToSuccessor := some 0, oldBoot := some 7 } == "")]
   return r
 
 /-- A3b (addendum 2 §3, 4, 5): recovery from a partial commit, a stopped
@@ -331,6 +471,16 @@ def results : List (String × Bool) := Id.run do
               roleOf s2 "s:12121" == some (.Master, .Active) && roleOf s2 "m:12121" == some (.Proxy, .Active)
                 && (s2.partitionMap.find? (·.1 == 0)).map (·.2.master) == some (some "s:12121")
                 && blockedKeys { entries := [e6s] } == [])]
+  -- the decision made before V1 is checked against the LIVE map's version: `apply`
+  -- bumps the version of the state it returns once per node it sets
+  -- (E2E 49236305457: "decided for v306, V2 would be v308")
+  let live1 : FlareClusterState := { pair with nodeMapVersion := 11 }
+  r := r ++ [("handover: apply bumps the applied state's version per node, the commit base is the live map's own — a decision for live+1 stands when nothing moved, and not when the live map moved",
+              (apply live1 e6s).nodeMapVersion != live1.nodeMapVersion
+                && commitBaseVersion live1 == 11
+                && (HandoverWindow.legacyDecisionStands 12 (commitBaseVersion live1) true true).isNone
+                && (HandoverWindow.legacyDecisionStands 12 (apply live1 e6s).nodeMapVersion true true).isSome
+                && (HandoverWindow.legacyDecisionStands 12 (commitBaseVersion { live1 with nodeMapVersion := 12 }) true true).isSome)]
   -- promoting → done only when every entry pod has V2 and the successor says master
   let (e7, a7) := step cfg e6s { okObs 1400 with entryVersions := [("m:12121", some 43), ("s:12121", some 42)], successorOwnRole := some "master" }
   r := r ++ [("handover: a pod still below V2 keeps it promoting", e7.phase == .promoting && a7 == .none)]
@@ -859,6 +1009,8 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.heldSuccessors ccfg hNow [{ armedSent with fullSent := true, successorArmed := false }] [] [] 41 == [])]
   r := r ++ recoveryResults
   r := r ++ chainResults
+  r := r ++ rereadResults
+  r := r ++ preDrainResults
   return r
 
 end FlareOperator.UnitTestsHandover

@@ -1216,6 +1216,21 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
         pure (some { e' with winDiscarded := ok })
     | _ => pure (some e')
 
+/-- THE ORDINARY SEQUENCE's promotion gates, decided before V1 (see the call). -/
+def legacyGatesBeforeV1 (stateRef : IO.Ref FlareClusterState) (winCommit : WinCommitReq → IO Bool)
+    (e1 : Handover.Entry) (succUid : String) : IO Unit := do
+  let live ← stateRef.get
+  let v1State := { Handover.apply live e1 with nodeMapVersion := live.nodeMapVersion + 1 }
+  let ucsP := { Handover.apply v1State { e1 with phase := .promoting, drainProven := true } with
+                nodeMapVersion := live.nodeMapVersion + 2 }
+  handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
+  handoverContinuedHistoryRef.set []
+  let okP ← stepTimed s!"HANDOVER p{e1.partition}" "promotion gates (decided before V1)" <|
+    winCommit (.precompute (some (e1.successor, succUid)) v1State ucsP)
+  if !okP then
+    IO.eprintln s!"[flare-operator] HANDOVER p{e1.partition}: the promotion gates could not be decided before V1; they run in the window"
+
+set_option maxRecDepth 2048 in
 /-- One handover pass, BEFORE the FSM (like replica repair part 1): start a
     handover for every Terminating Active master that has an Active slave,
     read the observations, step each handover once and commit the map a step
@@ -1581,6 +1596,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- gone (the one-map drain takes over; no second handover is started for it)
       if e.phase == .aborted && !oldSameProcess then
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} closed: the old master {e.oldMaster} is gone"
+        if !contOn then let _ ← winCommit (.drop e.partition e.successor)
         continue
       -- nothing was sent and the old master's pod is gone or replaced: the
       -- failover of this pass decides, with the successor no longer held
@@ -1615,6 +1631,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let oldOut ← match oldTask.get with
         | .ok o => pure o
         | .error _ => pure none
+      if e.phase == .demoting && e.gen == 0 then
+        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} step tick head reads (old master and successor stats, side by side; the first tick after V1): {(← IO.monoMsNow) - tHead0} ms"
       if let some lt := leaseTask then
         if let .ok (.ok li) := lt.get then leaseSeenRef.set (some li)
       let mut versions : List (String × Option Nat) := []
@@ -1779,18 +1797,71 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if let some v := (Lean.Json.parse e.fencedBy).toOption.bind HandoverFence.FencedBy.fromJson? |>.bind (fun f => HandoverFence.parseValue? f.value) then
           Fence.finish crName ns v.approvalId
         fenceFinishedRef.modify (e.hid :: ·)
+      -- PRE-DRAIN: a V1 about to start (the step would send it) waits, outside
+      -- the master-absent window and while the old master keeps serving, for
+      -- its backlog of forwards to the successor (a successor just recreated
+      -- and catching up) to fall below `preDrainThreshold`, re-read every
+      -- 100 ms, up to `preDrainBoundMs` or until the backlog stops falling for
+      -- `preDrainStallMs` (then V1 goes on as without it). Only
+      -- a precondition: the drain proof in the window, Th and the promotion
+      -- gates are untouched. Whatever this tick read before a wait (successor
+      -- class, binding, baselines, the gates decided below) is stale after it,
+      -- so a tick that waited ends here and the next one reads and decides
+      -- everything afresh; V1 starts on a tick that took no wait read.
+      if e.phase == .requested && e.v1.isNone && (Handover.step cfg e obs).2 == .send then
+        let tickStart ← IO.monoMsNow
+        let prior := (← preDrainRef.get).find? fun (p, s, _, _, _, _) => p == e.partition && s == e.startedMs
+        let t0 := match prior with | some (_, _, t, _, _, _) => t | none => tickStart
+        let firstN := match prior with | some (_, _, _, f, _, _) => f | none => obs.inFlightToSuccessor.getD 0
+        let best0 : Handover.PreDrainBest := match prior with
+          | some (_, _, _, _, b, bt) => (b, bt)
+          | none => (firstN, tickStart)
+        let (d, lastN, reads, best) ← Handover.preDrainReads obs.inFlightToSuccessor t0 best0 IO.monoMsNow
+          (do pure ((← podStatsOf e.oldMaster ns).bind (statDest · "proxy_write_in_flight" e.successor)))
+          (IO.sleep Handover.drainRereadMs.toUInt32) (do pure ((← IO.monoMsNow) < tickStart + 1500))
+        let waited := (← IO.monoMsNow) - t0
+        let showN := fun (x : Option Nat) => match x with | some n => toString n | none => "unreadable"
+        if d == .wait || reads > 0 then
+          if prior.isNone then
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} above {Handover.preDrainThreshold} before V1; the old master keeps serving, re-read every {Handover.drainRereadMs} ms (bound {Handover.preDrainBoundMs} ms)"
+          preDrainRef.modify fun l => (e.partition, e.startedMs, t0, firstN, best.1, best.2) :: l.filter (·.1 != e.partition)
+          out := { entries := out.entries ++ [e] }
+          transit := true
+          continue
+        if prior.isSome then
+          if d == .bound then
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: bound {Handover.preDrainBoundMs} ms reached, in_flight {firstN} -> {showN lastN} in {waited} ms; V1 goes on as without a pre-drain (the window drains)"
+          else if d == .stalled then
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms, no new low for {Handover.preDrainStallMs} ms (lowest {best.1}): the backlog is not falling (forwards to a successor that does not answer?); V1 goes on as without a pre-drain (the window drains)"
+          else
+            IO.eprintln s!"[flare-operator] PRE-DRAIN p{e.partition}: in_flight {firstN} -> {showN lastN} in {waited} ms"
+          preDrainRef.modify (·.filter (·.1 != e.partition))
       -- V1 observed applied: the drain is read at once on a fresh reading of
       -- the old master, not a whole tick (pods, both execs, sleep) later
-      let (e1, act, mid) ← Handover.stepChain cfg e obs fun eMid => do
-        IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
-        let o2 ← podStatsOf e.oldMaster ns
-        pure { obs with
+      -- while the drain is not proven the old master is read again every
+      -- 100 ms (one exec, no pods list) for up to 1.5 s of this tick, then the
+      -- tick goes on (lease renewal, the other partitions) and re-enters
+      let rereadStart ← IO.monoMsNow
+      let rereadFirst ← IO.mkRef true
+      let lastPending ← IO.mkRef ""
+      let (e1, act, mid) ← Handover.stepRereads cfg e obs (fun eMid => do
+        if eMid.phase != e.phase && (← rereadFirst.get) then
+          IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
+        rereadFirst.set false
+        let o2 ← stepTimed s!"HANDOVER p{e.partition}" "drain read (old master's stats)" (podStatsOf e.oldMaster ns)
+        let obs2 : Handover.Obs := { obs with
           nowMs := ← IO.monoMsNow,
           oldMapVersion := o2.bind (statNat · "node_map_version"),
           oldBoot := o2.bind (statNat · "reconstruction_boot_id"),
           inFlightToSuccessor := o2.bind (statDest · "proxy_write_in_flight" e.successor),
           droppedToSuccessor := o2.bind (statDest · "proxy_write_dropped" e.successor),
           failedToSuccessor := o2.bind (statDest · "proxy_write_failed" e.successor) }
+        -- not proven on this reading: why, with the numbers, once per change
+        let why := Handover.drainPending eMid obs2
+        if !why.isEmpty && why != (← lastPending.get) then
+          lastPending.set why
+          IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: drain not proven at {obs2.nowMs - eMid.demotedMs} ms after the demote (re-read every {Handover.drainRereadMs} ms, bound {cfg.handoverMs} ms): {why}"
+        pure obs2) (IO.sleep Handover.drainRereadMs.toUInt32) (do pure ((← IO.monoMsNow) < rereadStart + 1500))
       let mut e := match mid with | some m => m | none => e
       -- the 100 ms window's pre-window steps, before V1 goes out: lease,
       -- generation, ConfigMap fence, barrier, open. A participant that does
@@ -1826,6 +1897,15 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         | .stopped =>
           e1 := e
           act := .none
+      -- THE ORDINARY SEQUENCE's promotion gates, decided before V1 on the same
+      -- evidence (the demote reading of the successor, the state V1 leaves, the
+      -- drain assumed proven: V2 is committed only after the drain is, and
+      -- with the continuation off no continued history applies). The window
+      -- then re-reads the successor once and commits; anything that differs
+      -- runs the full gates as before (`.fastReread`)
+      if !contOn && e.phase == .requested && e1.phase == .demoting && act == .send && e1.gen == 0
+          && !e1.successorBinding.isEmpty then
+        legacyGatesBeforeV1 stateRef winCommit e1 ((succPod.map (·.uid)).getD "")
       if e.phase == .requested && e1.phase == .demoting then
         let demoteBoot := (PromotionEvidence.bindingOf none succOut).bootId.getD "?"
         -- the reading the drain then proves current (SAF-08: the successor's
@@ -1847,7 +1927,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- reported once more where the tick ends
       -- a window that ends without V2 (aborted / rolling back, no V2 sent): the
       -- history intent its precomputation persisted is not pending any more
-      if winOn && e1.gen > 0 && e1.v2.isNone && e1.phase != e.phase
+      if (winOn || !contOn) && e1.v2.isNone && e1.phase != e.phase
           && (e1.phase == .aborted || e1.phase == .rollingBack) then
         let _ ← winCommit (.drop e.partition e.successor)
       let loggedPhase := e1.phase
@@ -2148,6 +2228,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         let fastDone ← if e1.gen > 0 && !seamRefuse then
             stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before the window)" <|
               winCommit (.fast (Handover.apply before e1))
+          else if e1.gen == 0 && !contOn && e1.drainProven && e1.fencedOut.isEmpty then
+            -- the lease is read beside the successor's re-read, not after it
+            -- in the publish: the reading stands in for the publish's own
+            -- renew-and-read while it is younger than `leaseReuseMs`
+            -- (`leaseStandingNow`: this operator the holder, not expired, time
+            -- to spare — nobody else can take the lease before it expires)
+            let leaseTask ← IO.asTask (prio := .dedicated) (Bridge.getLease leaseName ns)
+            let done ← stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before V1, successor re-read)" <|
+              winCommit (.fastReread (Handover.apply before e1))
+            if let .ok (.ok li) := leaseTask.get then Bridge.rememberLease identity li
+            pure done
           else pure false
         let ok ← if seamRefuse then pure false else if fastDone then pure true else
           stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
@@ -2434,7 +2525,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let winV2Ent := armedSends.filterMap fun (p, _) =>
         (out.entries.find? (·.partition == p)).bind fun x => if x.gen > 0 then some x else none
       let allWin := (v1Sent.length == winV1.length) && (armedSends.length == winV2Ent.length) && winOn
-      if allWin && !winV1.isEmpty then prewarm
+      -- the lease reading, the persisted map and the pod list are taken before
+      -- the window opens whichever sequence this is (V1 is the first send
+      -- that takes effect on a pod; nothing here does)
+      if !v1Sent.isEmpty then prewarm
       let pubStart ← IO.monoMsNow
       for (p, st0) in v1Sent do
         IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
@@ -2460,6 +2554,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if !v1Sent.isEmpty then
         v1PubMs := pubEnd - pubStart
         IO.eprintln s!"[flare-operator] WINDOW TIMING: V1 publish took {v1PubMs} ms (confirmed={confirmed})"
+        -- the ordinary sequence: V1 reached every pod (the old master's reply
+        -- included); the drain is read at once, not after the loop's sleep and
+        -- a new pod list (the pass's list stands, as in the window's own steps)
+        if confirmed && !winOn && !contOn
+            && v1Sent.any fun (p, _) => out.entries.any fun x => x.partition == p && x.gen == 0 && x.phase == .demoting then
+          immediate := true
       -- an armed version that was never delivered to the successor is not a
       -- sent map: it commits only on that exact version, and nothing else
       -- would arm it again. Two cases: the publish never started (SKIPPED

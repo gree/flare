@@ -577,6 +577,132 @@ def stepChain {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs)
   else
     return (e1, a1, none)
 
+/-- The interval (ms) at which a draining entry's drain evidence is read
+    again while it is not proven (the handover fast loop's cadence). -/
+def drainRereadMs : Nat := 100
+
+/-- What the drain proof still lacks on this reading (empty = nothing: the
+    same conditions as `step`'s drain check, which is what decides). The
+    numbers are the old master's `proxy_write_in_flight[successor]`, the
+    map version it applies (V1 recorded) and its dropped / failed counters
+    against the baseline taken at the demote. -/
+def drainPending (e : Entry) (o : Obs) : String :=
+  let num := fun (x : Option Nat) => match x with | some n => toString n | none => "unreadable"
+  let parts : List String :=
+    (match o.inFlightToSuccessor with
+      | some 0 => []
+      | x => [s!"proxy_write_in_flight[{e.successor}]={num x}"]) ++
+    (match e.dropped0, o.droppedToSuccessor with
+      | some d0, some d => if d <= d0 then [] else [s!"proxy_write_dropped grew {d0} -> {d}"]
+      | _, _ => ["proxy_write_dropped unreadable"]) ++
+    (match e.failed0, o.failedToSuccessor with
+      | some f0, some f => if f <= f0 then [] else [s!"proxy_write_failed grew {f0} -> {f}"]
+      | _, _ => ["proxy_write_failed unreadable"]) ++
+    (match e.oldBoot, o.oldBoot with
+      | some b0, some b => if b0 == b then [] else [s!"boot id {b0} -> {b}"]
+      | _, _ => ["boot id unreadable"])
+  if parts.isEmpty then "" else
+    s!"{String.intercalate ", " parts}; map version applied {num o.oldMapVersion} (V1 {num e.v1})"
+
+/-- The backlog of forwards to the successor (the old master's
+    `proxy_write_in_flight[successor]`) below which V1 may start. The window's
+    own drain waits for whatever is queued at V1; the backlog of a successor
+    that was just recreated and is catching up drained at ~7500/s in the
+    observed run, so 1000 forwards cost the window ~130 ms at most and a
+    steady-state queue of a loaded master stays below it. -/
+def preDrainThreshold : Nat := 1000
+
+/-- The bound (ms) of the wait for that backlog before V1. -/
+def preDrainBoundMs : Nat := 30000
+
+/-- How long (ms) the backlog may go without a new lowest reading before the
+    wait is given up. A backlog that is draining sets new lows all the time
+    (the observed fall of a recreated successor: 11709 -> 2519 -> small); one
+    that does not (forwards hanging on a successor that is cut off from the old
+    master, E2E 49421327888 node-ops-switch-rollbackloss: 30 s waited with the
+    cut held, V1 34 s after the delete instead of at once) is not going to
+    fall by waiting, and the window's own drain and Th decide as without a
+    pre-drain. -/
+def preDrainStallMs : Nat := 3000
+
+/-- What the pre-V1 drain decides on one reading. -/
+inductive PreDrain where
+  | proceed  -- the backlog is small (or unreadable: the window's drain decides): start V1
+  | wait     -- above the threshold, falling, the bound has not passed: the old master keeps serving, read again
+  | bound    -- still above it at the bound: go on as without a pre-drain (V1 + the window's drain, Th unchanged)
+  | stalled  -- above it and not falling for `preDrainStallMs`: go on as without a pre-drain
+  deriving BEq, Repr
+
+/-- The lowest reading so far and when (ms) it was taken. -/
+abbrev PreDrainBest := Nat × Nat
+
+/-- The pre-drain's decision. A precondition for starting V1 later only: it
+    changes neither the drain proof, Th nor the promotion gates. `best` is the
+    lowest reading so far (`preDrainNote` keeps it). -/
+def preDrain (inFlight : Option Nat) (waitedMs : Nat) (stalledMs : Nat := 0) : PreDrain :=
+  match inFlight with
+  | none => .proceed
+  | some n =>
+    if n <= preDrainThreshold then .proceed
+    else if waitedMs >= preDrainBoundMs then .bound
+    else if stalledMs >= preDrainStallMs then .stalled
+    else .wait
+
+/-- Take a reading into the lowest-so-far record: a reading below the lowest
+    is progress and restarts the stall clock; any other keeps it. -/
+def preDrainNote (best : PreDrainBest) (reading : Option Nat) (nowMs : Nat) : PreDrainBest :=
+  match reading with
+  | some n => if n < best.1 then (n, nowMs) else best
+  | none => best
+
+/-- Read the backlog again every `drainRereadMs` while the decision is `wait`
+    (`more` ends the reads for this tick, its own budget; the count is capped
+    by the bound / interval). Returns the decision, the last reading, the
+    number of fresh readings taken and the lowest-so-far record; a caller that
+    took any must decide again on a fresh pass (everything else it read before
+    the wait is stale). -/
+def preDrainReads {m : Type → Type} [Monad m] (first : Option Nat) (startMs : Nat) (best0 : PreDrainBest)
+    (now : m Nat) (fresh : m (Option Nat)) (pause : m Unit) (more : m Bool) :
+    m (PreDrain × Option Nat × Nat × PreDrainBest) := do
+  let mut cur := first
+  let mut reads := 0
+  let mut fuel := preDrainBoundMs / drainRereadMs + 1
+  let mut best := preDrainNote best0 first (← now)
+  let mut d := preDrain cur ((← now) - startMs) ((← now) - best.2)
+  while d == .wait && fuel > 0 do
+    fuel := fuel - 1
+    if !(← more) then break
+    pause
+    cur ← fresh
+    reads := reads + 1
+    best := preDrainNote best cur (← now)
+    d := preDrain cur ((← now) - startMs) ((← now) - best.2)
+  return (d, cur, reads, best)
+
+/-- `stepChain`, and while the entry stays draining with nothing to send (the
+    drain not proven on the reading) the old master is read again after
+    `pause` (a short interval) instead of waiting for the next tick: each
+    re-read is `fresh` and one `step` — the same reads, the same conditions,
+    the same bound (Th: `step` aborts past it) and no state change of its own.
+    `more` lets the caller end the re-reads (its own time budget; the next
+    tick resumes them); the count is also capped by Th / `drainRereadMs`. -/
+def stepRereads {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs)
+    (fresh : Entry → m Obs) (pause : m Unit) (more : m Bool) :
+    m (Entry × Action × Option Entry) := do
+  let (e1, a1, mid) ← stepChain cfg e o fresh
+  let mut cur := e1
+  let mut act := a1
+  let mut fuel := cfg.handoverMs / drainRereadMs + 1
+  while cur.phase == .draining && act == .none && fuel > 0 do
+    fuel := fuel - 1
+    if !(← more) then break
+    pause
+    let o2 ← fresh cur
+    let (e2, a2) := step cfg cur o2
+    cur := e2
+    act := a2
+  return (cur, act, mid)
+
 /-- Record the version a `.send` was published with. -/
 def recordSent (e : Entry) (version : Nat) : Entry :=
   match e.phase with
@@ -692,6 +818,16 @@ def apply (s : FlareClusterState) (e : Entry) : FlareClusterState :=
       else s
     | .requested => s
   | _, _ => s
+
+/-- The version a V2 commit takes its +1 from, for the check of a decision made
+    before V1: the LIVE map's own version. Never `(apply live e).nodeMapVersion`:
+    `apply` sets nodes with `addNode`, which bumps the version once per node, so
+    the applied state of a promotion is two ahead of the live map and the check
+    read "the map version moved" in a window where nothing had moved (E2E
+    49236305457: decided for v…306, "V2 would be v…308", the 1.8 s of ordinary
+    gates ran inside the window). The commit itself merges onto the live map and
+    advances it by one. -/
+def commitBaseVersion (live : FlareClusterState) : Nat := live.nodeMapVersion
 
 /-- A handover still `requested` (no map sent) whose old master's pod is gone
     or replaced: nothing is left to hand over and nothing to undo, so the

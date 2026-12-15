@@ -293,6 +293,19 @@ def absentSummary (sc : AbsentWindow.Scan) (boundMs : Nat := writeWaitMs / 2) : 
   if sc.windows.isEmpty && sc.unclosed.isEmpty then "master-absent window: no ordered handover window in the operator log"
   else s!"master-absent window per handover ({sc.windows.length} closed of {sc.opened} opened, {sc.unclosed.length} unclosed): max {ws.max?.getD 0} ms, p99 {percentileUs ws 99} ms, each {sc.describe}; bound {boundLabel boundMs} = {boundMs} ms"
 
+/-- The requests whose wait the 2 s ceiling does not hold (named, not widened): the
+    ERROR replies that the scenario's own explicit allowance already covers, and nothing else.
+    - lease takeover (`errorsAllowed`): the operator is stopped mid-handover, any error;
+    - `errorBound`: the kinds of that bound (a held successor commit, the S-F5..S-F7 seams, and S8's
+      abort with V1' refused to a terminating old master — `abortNoV1Bound`, d32a0896).
+    An acknowledged request is always held to 2 s. -/
+def switchLatencyExemption (op : SwitchOp) (bound : Option ErrorBound) : Option LatencyExemption :=
+  if op == .deleteMasterLeaseTakeover then
+    some { label := "approved: the operator is stopped mid-handover (lease takeover)", anyError := true }
+  else match bound with
+    | some b => some { label := s!"approved: errors of the scenario's bound {b.kinds} (held successor commit / V1' refused to a terminating old master)", kinds := b.kinds }
+    | none => none
+
 structure SwitchObs where
   opOk : Bool
   opDetail : String
@@ -340,6 +353,8 @@ structure SwitchObs where
   absentBoundMs : Nat := writeWaitMs / 2
   /-- the scenario does an ordered handover, so a missing window is a failure -/
   absentRequired : Bool := false
+  /-- the client-latency verdict (2 s ceiling) of the LB-path writers; none = held -/
+  latencyFail : Option String := none
 
 /-- The target: the operation happened, 0 errors on both loads, 0
     acknowledged writes missing on the final master and on the replica
@@ -366,7 +381,7 @@ def switchVerdict (o : SwitchObs) : Option String :=
         (if o.absentChecked || o.absentPairingChecked then some writeWaitMs else none) then
       some s!"MASTER-ABSENT WINDOW: {why}: {absentSummary o.absent o.absentBoundMs} (a planned switch must leave the partition without a master for less than {boundLabel o.absentBoundMs} of the clients' W = {writeWaitMs / 1000} s, and every window must be closed by a confirmed V2 or rollback map, and stay below W itself, the abort/retry ones too)"
     else if !o.redundant then some "redundancy (master + active replica) was not restored within the bound"
-    else none
+    else o.latencyFail.map fun why => s!"CLIENT LATENCY: {why} (a planned operation: target 100 ms, ceiling 2 s)"
 
 /-- `noreplyDeletes`: a third load deletes each key it stored with `noreply`
     (a client's fire-and-forget delete, as on pf-dev 2026-11-09). The master
@@ -386,7 +401,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
       return .error (notSetUp "the cluster did not start this test with a master and a replica on its history (left by the previous test?)")
     c.conditions [s!"scenario: {op.label} under a client-like load (4 x 200/s via the partition Service, 2 x 200/s via the all-pods Service; a new connection per request, closed loop)"]
-    match ← c.ensureLoadWriter with
+    -- one writer pod per writer (4 client-path + 2 all-pods): no source address opens more than ~200 new connections/s
+    match ← c.ensureLoadWriter 6 with
     | .error e => return .error (notSetUp e)
     | .ok () => pure ()
     -- the clients' Service selects the serving label the operator puts on
@@ -396,7 +412,6 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
         | .ok o => return ((o.trim.splitOn " ").filter (!·.isEmpty)).length == c.cfg.replicas * c.cfg.partitions
         | .error _ => return false
       if !labelled then return .error (notSetUp "the operator did not label every pod serving")
-    if !(← c.startLoad "svc" (svcHost c) 4 200) then return .error (notSetUp "the client-path load did not start")
     -- the clients' all-pods Service (the chart's <cluster>-nodes-external):
     -- the writes that land on a non-master pod take the proxy path. A pod's
     -- own DNS name would keep sending to a pod the switch replaces.
@@ -405,11 +420,19 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- go through the partition Service there)
     let peerHost := if op == .deleteMasterAbortRetry || op == .deleteMasterRollbackLoss || op == .deleteMasterLeaseTakeover then svcHost c
       else s!"{c.cfg.name}-nodes-external.{c.cfg.«namespace»}.svc.cluster.local"
-    if !(← c.startLoad "peer" peerHost 2 200) then return .error (notSetUp "the proxy-path load did not start")
+    -- steady-state control: the same writers on the same hosts for latencyControlSecs (120 s: longer than the server's 60 s TIME_WAIT, as long as the operation's load window) with no operation
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200), ("peer", peerHost, 2, 200)] latencyControlSecs (spread := true) with
+      | .error e => return .error (notSetUp s!"latency control: {e}")
+      | .ok r => pure r
+    if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .error (notSetUp "the client-path load did not start")
+    if !(← c.startLoad "peer" peerHost 2 200 (spread := true)) then return .error (notSetUp "the proxy-path load did not start")
     if noreplyDeletes then
       if !(← c.startLoad "nrdel" (svcHost c) 1 20 (noreplyDelete := true)) then
         return .error (notSetUp "the noreply-delete load did not start")
     let before := (← c.pods).getD []
+    let netBefore ← c.snapTcpCounters (before.map (·.name)) 6
+    let ctBefore ← c.conntrackSnap
+    c.logEndpointSlices "before the operation"
     let opUids := fun (_ : Unit) => do
       match ← kubectl ["get", "pods", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.uid}"] with
       | .ok o => pure (some ((o.trim.splitOn " ").filter (!·.isEmpty)))
@@ -883,8 +906,11 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     c.event s!"moved={moved}: {movedDetail}"
     let (ips2, _) ← observe c 10 (pure false)
     if let some n := drained then uncordon n
-    let svc? ← c.stopLoad "svc" 4
-    let peer? ← c.stopLoad "peer" 2
+    c.reportTcpCounters "operation" netBefore (← c.snapTcpCounters (((← c.pods).getD []).map (·.name)) 6)
+    c.reportConntrack "operation" ctBefore (← c.conntrackSnap)
+    c.logEndpointSlices "after the operation"
+    let svc? ← c.stopLoad "svc" 4 true
+    let peer? ← c.stopLoad "peer" 2 true
     let (some svcRes, some peerRes) := (svc?, peer?)
       | return .error (unobservable "a load log could not be read or failed its integrity check (never counted as 'no error')")
     if noreplyDeletes then
@@ -960,7 +986,20 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let probeLeft := (restRecs.filter fun r => r.w ≥ probeWorkerBase && isRefusal r).length
     if restartWindow.isSome then
       c.event s!"restart window {repr rw} ({rm.why}): {restartRefusals.length} refusal(s) tolerated as the restart's own (cap {(rw.map (refusalCap · 3)).getD 0} for 2 peer writers + 1 probe writer); own probes refused {probeRefused}, not tolerated {probeLeft}; {(peerRes.recs.filter isRefusal).length - (restartRefusals.filter (·.w < probeWorkerBase)).length} peer refusal(s) outside it or over the cap stay errors"
-    let o : SwitchObs := { opOk, opDetail, moved, movedDetail, svc := loadStats svcRes,
+    -- client latency: every LB-path request's full wait (an error's too); the approved exception classes only
+    let latBound := if errorBound.isNone && v1Refused then some abortNoV1Bound else errorBound
+    let ex := switchLatencyExemption op latBound
+    let cls := latencyClassOfTest c.test
+    let (svcLat, svcLine, svcViol) := latencyJudge "svc" svcRes ex cls
+    let (peerLat, peerLine, peerViol) := latencyJudge "peer" { peerRes with recs := peerRest } ex cls
+    let ctlOf := fun (n : String) => (control.lookup n).getD (loadStats { recs := [], windows := [] })
+    for l in [svcLine, peerLine, latencyIncrement "svc" svcLat (ctlOf "svc"), latencyIncrement "peer" peerLat (ctlOf "peer")] do
+      c.event l
+      c.art "latency.txt" l
+    let latencyFail := match svcViol, peerViol with
+      | none, none => none
+      | a, b => some (String.intercalate "; " (a.toList ++ b.toList))
+    let o : SwitchObs := { opOk, opDetail, moved, movedDetail, svc := loadStats svcRes, latencyFail,
                            peer := loadStats { peerRes with recs := peerRest },
                            restartRefusals, restartWindow := rw,
                            restartProbeRequired := restartWindow.isSome, restartProbeRefused := probeRefused,
@@ -1029,6 +1068,47 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
     | some why => return .fail why
     | none => return .pass
 
+/-- Wall clock now, µs since the epoch (the writers' record times are wall clock on the same host); 0 when unreadable. -/
+def wallNowUs : IO Nat := do
+  let o ← IO.Process.output { cmd := "date", args := #["+%s%6N"] }
+  return if o.exitCode == 0 then o.stdout.trim.toNat?.getD 0 else 0
+
+/-- S5 / S9 (`gateTest`, `abortExhaustTest`): the master is cut from its replica ON PURPOSE (fault
+    injection, no planned operation): the approved fault-injection class (`faultInjectionSuites`).
+    The latency is reported (with the steady-state control; waits over 2 s counted with the class
+    name) and gated at W = 20 s; its error replies are held to
+    `cutScenarioErrorCaps` inside the fault window from `faultFromUs` (the cut) to now; returns the violation, which the caller reports once its own log
+    verdict has passed. -/
+def judgeFaultLatency (c : Ctx) (name : String) (res? : Option LoadResult) (control : List (String × LoadStats))
+    (faultFromUs : Nat := 0) : IO (Option String) := do
+  match res? with
+  | none =>
+    c.event s!"latency {name}: the load log could not be read"
+    return some (unobservable s!"latency {name}: the load log could not be read")
+  | some res =>
+    -- Decision 2026-12-15, option A: the 20 s gate holds the acknowledged requests; an error reply
+    -- (no_partition_available after W, a connect that times out against the cut master) is judged by
+    -- the suite's error bounds, which are unchanged, and is reported on the latency line (count, max).
+    -- Every acknowledged request is still held to the class limit.
+    let ex : LatencyExemption := { label := "error replies (judged by the error bounds)", anyError := true }
+    let (st, line, viol) := latencyJudge name res (some ex) (latencyClassOfTest c.test)
+    c.event line
+    c.art "latency.txt" line
+    -- the error replies left out above are held to the cut scenarios' error bound (review of 0441c02c, P1)
+    let errLine := faultErrorLine name res
+    c.event errLine
+    c.art "latency.txt" errLine
+    let toUs ← wallNowUs
+    if faultFromUs == 0 || toUs == 0 then
+      return some (unobservable s!"fault errors {name}: the fault window's wall-clock time could not be read")
+    if let some v := faultErrorViolation { caps := cutScenarioErrorCaps, fromUs := faultFromUs, toUs } res then
+      return some s!"FAULT ERRORS: {name}: {v}"
+    if let some ctl := control.lookup name then
+      let l := latencyIncrement name st ctl
+      c.event l
+      c.art "latency.txt" l
+    return viol.map (s!"CLIENT LATENCY: {·}")
+
 /-- S5 (review of 8d64aaf): the drain gate must not call a drain lossless when
     the old master's forwards to the replica fail. The master is cut from the
     replica (both directions, iptables on the kind nodes) and deleted under a
@@ -1043,7 +1123,7 @@ def gateTest (c : Ctx) : IO TestResult := do
     if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
       return .fail (notSetUp "the cluster did not start this test with a healthy pair")
     c.conditions ["S5: the master is cut from the replica, then deleted under a write load; its log must report the drain as NOT lossless"]
-    match ← c.ensureLoadWriter with
+    match ← c.ensureLoadWriter 4 with
     | .error e => return .fail (notSetUp e)
     | .ok () => pure ()
     let ns := c.cfg.«namespace»
@@ -1053,9 +1133,13 @@ def gateTest (c : Ctx) : IO TestResult := do
     -- early (40729612644: the runner ran out of inotify instances)
     let snapFile := logFile ++ ".snap"
     discard <| IO.Process.output { cmd := "sh", args := #["-c", s!"(while kubectl get pod {p.master.name} -n {ns} -o jsonpath='\{.metadata.uid}' 2>/dev/null | grep -qx {p.master.uid}; do kubectl logs {p.master.name} -n {ns} -c flared > {snapFile}.tmp 2>/dev/null && mv {snapFile}.tmp {snapFile}; sleep 1; done &) >/dev/null 2>&1"] }
-    if !(← c.startLoad "svc" (svcHost c) 4 200) then return .fail (notSetUp "the load did not start")
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs (spread := true) with
+      | .error e => return .fail (notSetUp s!"latency control: {e}")
+      | .ok r => pure r
+    if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .fail (notSetUp "the load did not start")
     let (_, _) ← observe c 10 (pure false)
     let rules := podCutRules (← kindNodes) p.master.ip p.replica.ip
+    let faultFromUs ← wallNowUs  -- the fault window opens with the cut
     let installed ← match ← installCuts rules with
       | .ok r => pure r
       | .error (why, part) => removeCuts part; return .fail (notSetUp s!"could not cut master <-> replica: {why}")
@@ -1066,7 +1150,7 @@ def gateTest (c : Ctx) : IO TestResult := do
       return !(ps.any fun q => q.uid == p.master.uid)
     removeCuts installed
     c.event s!"old master gone={gone}; cut removed"
-    discard <| c.stopLoad "svc" 4
+    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control (faultFromUs := faultFromUs)
     let followed ← (try IO.FS.readFile logFile catch _ => pure "")
     let snap ← (try IO.FS.readFile (logFile ++ ".snap") catch _ => pure "")
     -- the longer of the two (both are the same log from its start)
@@ -1084,6 +1168,7 @@ def gateTest (c : Ctx) : IO TestResult := do
     if log.isEmpty then return .fail (unobservable "the old master's log could not be followed")
     if claimedLossless then return .fail "GATE: the drain was reported lossless although the old master's forwards to the replica were cut"
     if !reportedNot then return .fail (unobservable "the old master's log carries no drain verdict at all (NOT LOSSLESS / NOT CONFIRMED)")
+    if let some v := latViol then return .fail v
     return .pass
 
 /-- A one-shot memcached client in the load-writer pod: sends `req` to
@@ -1199,12 +1284,16 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
     let ns := c.cfg.«namespace»
     -- writes keep forwards to the cut successor in flight: without them the
     -- drain is trivially clean and nothing aborts (first local run)
-    match ← c.ensureLoadWriter with
+    match ← c.ensureLoadWriter 4 with
     | .error e => return .fail (notSetUp e)
     | .ok () => pure ()
-    if !(← c.startLoad "svc" (svcHost c) 4 200) then return .fail (notSetUp "the write load did not start")
+    let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200)] latencyControlSecs (spread := true) with
+      | .error e => return .fail (notSetUp s!"latency control: {e}")
+      | .ok r => pure r
+    if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .fail (notSetUp "the write load did not start")
     let opLogs := fun (_ : Unit) => kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 30000
     let rules := podCutRules (← kindNodes) p.master.ip p.replica.ip
+    let faultFromUs ← wallNowUs  -- the fault window opens with the cut
     let installed ← match ← installCuts rules with
       | .ok r => pure r
       | .error (why, part) => removeCuts part; return .fail (notSetUp s!"could not cut master <-> replica: {why}")
@@ -1234,7 +1323,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
         let l ← opLogs ()
         return containsSubstr l drainLine
     c.event s!"three aborts seen={used}; cut removed; one-map drain seen={done} {((← IO.monoMsNow) - tUsed) / 1000} s later"
-    discard <| c.stopLoad "svc" 4
+    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control (faultFromUs := faultFromUs)
     let l ← opLogs ()
     for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain") do c.art "operator-handover.txt" x
     -- order: the drain line comes after the third abort
@@ -1252,6 +1341,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
       return .fail "attempt 2 or 3 never started (see operator-handover.txt)"
     if beforeThird then return .fail "the one-map drain took the master before the attempts were used up"
     if !afterThird then return .fail "the one-map drain did not follow the third abort"
+    if let some v := latViol then return .fail v
     return .pass
 
 /-- G1 (A0 stage 6b): the node-guard webhook. With the guard on:
@@ -1885,8 +1975,12 @@ def cordonStuckTest (c : Ctx) : IO TestResult := do
     | .ok o => return ((o.trim.splitOn " ").filter (!·.isEmpty)).length == c.cfg.replicas * c.cfg.partitions
     | .error _ => return false
   if !labelled then return .fail (notSetUp "the operator did not label every pod serving")
+  let stuckPeerHost := s!"{c.cfg.name}-nodes-external.{ns}.svc.cluster.local"
+  let control ← match ← c.latencyControl [("svc", svcHost c, 2, 50), ("peer", stuckPeerHost, 1, 50)] 30 with
+    | .error e => return .fail (notSetUp s!"latency control: {e}")
+    | .ok r => pure r
   if !(← c.startLoad "svc" (svcHost c) 2 50) then return .fail (notSetUp "the client-path load did not start")
-  if !(← c.startLoad "peer" s!"{c.cfg.name}-nodes-external.{ns}.svc.cluster.local" 1 50) then
+  if !(← c.startLoad "peer" stuckPeerHost 1 50) then
     return .fail (notSetUp "the proxy-path load did not start")
   -- the held client connection: curr_connections of A never drops to 0. It
   -- sends `version` every 5 s: flared closes a client connection idle for
@@ -2046,6 +2140,13 @@ def cordonStuckTest (c : Ctx) : IO TestResult := do
     c.event (ss.summary "svc")
     c.event (ps.summary "peer")
     if ss.errors + ps.errors > 0 then fails := fails ++ [s!"{ss.errors} + {ps.errors} write errors (svc + peer)"]
+    -- client latency: no exception class here (0 errors are required), 2 s ceiling on every request
+    let (sl, sLine, sViol) := latencyJudge "svc" svcRes
+    let (pl, pLine, pViol) := latencyJudge "peer" peerRes
+    for l in [sLine, pLine, latencyIncrement "svc" sl ((control.lookup "svc").getD ss), latencyIncrement "peer" pl ((control.lookup "peer").getD ps)] do
+      c.event l
+      c.art "latency.txt" l
+    for v in sViol.toList ++ pViol.toList do fails := fails ++ [s!"CLIENT LATENCY: {v}"]
     let acks : List WriteRec := ((svcRes.recs ++ peerRes.recs).filter (fun (r : LoadRec) => r.ack)).map (fun (r : LoadRec) => r.toWrite)
     let master := (← c.roles).bind (·.1)
     let copies ← finalCopies c "settled"

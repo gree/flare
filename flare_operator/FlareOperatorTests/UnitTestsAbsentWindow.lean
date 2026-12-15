@@ -11,6 +11,7 @@ namespace FlareOperator.UnitTestsAbsentWindow
 open FlareOperator.E2E.AbsentWindow
 open FlareOperator.Handover
 open FlareOperator.E2E.NodeOps
+open FlareOperator.E2E.Helpers
 
 private def opens (p : Nat) (t : Nat) : String :=
   s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {t} ms)"
@@ -171,6 +172,86 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("load split: a request that ended before the window opened or began after it closed is outside (margin 0)",
               out2.recs.length == 2 && in2.recs.length == 2
                 && (splitByWindows res [(16000000, 17000000)] 0).2.recs.isEmpty)]
+  -- the client-latency verdict and its approved exemption
+  let mkLat := fun (reply : String) (dur : Nat) =>
+    ({ w := 0, n := 0, key := "k", value := "v", reply, t0 := 0, t1 := dur, peer := "p", m0 := 0, m1 := dur } : LoadRec)
+  let lres : LoadResult := { recs := [mkLat "STORED" 50000, mkLat "STORED" 150000, mkLat "no_partition_available" 20000000], windows := [] }
+  let (_, _, v0) := latencyJudge "svc" lres
+  r := r ++ [("latency: no exemption, a request over 2 s fails, with the count over 100 ms and the max reported",
+              (v0.any (containsSubstr · "waited 20000 ms")) && (loadStats lres).over100Ms == 2)]
+  let exNp : LatencyExemption := { label := "bound", kinds := ["no_partition_available"] }
+  let (st1, line1, v1) := latencyJudge "svc" lres (some exNp)
+  r := r ++ [("latency: an error of the exempt kind is left out of the 2 s ceiling and reported (count, longest)",
+              v1.isNone && st1.total == 2 && st1.over100Ms == 1 && containsSubstr line1 "1 error request(s), longest 20000.0 ms")]
+  let lres2 : LoadResult := { recs := [mkLat "STORED" 3000000, mkLat "no_partition_available" 20000000], windows := [] }
+  r := r ++ [("latency: an ACKNOWLEDGED request over 2 s is never exempt, whatever the exemption",
+              (latencyJudge "svc" lres2 (some exNp)).2.2.isSome
+                && (latencyJudge "svc" lres2 (some { label := "any", anyError := true })).2.2.isSome)]
+  -- the error bound of the cut scenarios (gate, abortexhaust; review of 0441c02c, P1)
+  let mkErr := fun (reply : String) (t0 dur : Nat) =>
+    ({ w := 0, n := 0, key := "k", value := "v", reply, t0, t1 := t0 + dur, peer := "p", m0 := t0, m1 := t0 + dur } : LoadRec)
+  let rule : FaultErrorRule := { caps := cutScenarioErrorCaps, fromUs := 100000000, toUs := 300000000 }
+  let fOk : LoadResult := { recs := [mkErr "STORED" 90000000 1000, mkErr "SERVER_ERROR_no_partition_available" 110000000 20000000,
+                                      mkErr "CONNERR" 200000000 1000, mkErr "TIMEOUT" 290000000 30030000], windows := [] }
+  r := r ++ [("fault errors: allowed kinds within their waits and inside the fault window pass (an ACK before the cut is not an error)",
+              (faultErrorViolation rule fOk).isNone
+                && containsSubstr (faultErrorLine "svc" fOk) "3 error reply(ies)")]
+  r := r ++ [("fault errors: a kind outside the allowed list fails",
+              (faultErrorViolation rule { recs := [mkErr "SERVER_ERROR_x" 150000000 1000], windows := [] }).any (containsSubstr · "outside the allowed"))]
+  r := r ++ [("fault errors: each kind is held to its own wait (no_partition_available 21 s, CONNERR 2 s, TIMEOUT 31 s)",
+              (faultErrorViolation rule { recs := [mkErr "SERVER_ERROR_no_partition_available" 150000000 21500000], windows := [] }).isSome
+                && (faultErrorViolation rule { recs := [mkErr "CONNERR" 150000000 2500000], windows := [] }).isSome
+                && (faultErrorViolation rule { recs := [mkErr "TIMEOUT" 150000000 31500000], windows := [] }).isSome
+                && (faultErrorViolation rule { recs := [mkErr "TIMEOUT" 150000000 30030000], windows := [] }).isNone)]
+  r := r ++ [("fault errors: an error sent before the injection or after the scenario ended fails",
+              (faultErrorViolation rule { recs := [mkErr "CONNERR" 99000000 1000], windows := [] }).any (containsSubstr · "outside the fault window")
+                && (faultErrorViolation rule { recs := [mkErr "CONNERR" 301000000 1000], windows := [] }).any (containsSubstr · "outside the fault window"))]
+  let lres3 : LoadResult := { recs := [mkLat "SERVER_ERROR x" 20000000], windows := [] }
+  r := r ++ [("latency: an error of another kind is not exempt; anyError exempts every error kind",
+              (latencyJudge "svc" lres3 (some exNp)).2.2.isSome && (latencyJudge "svc" lres3 (some { label := "any", anyError := true })).2.2.isNone)]
+  r := r ++ [("latency: the exactly 2 s request passes, 2 s + 1 µs fails",
+              (latencyJudge "svc" { recs := [mkLat "STORED" 2000000], windows := [] }).2.2.isNone
+                && (latencyJudge "svc" { recs := [mkLat "STORED" 2000001], windows := [] }).2.2.isSome)]
+  -- the approved fault-injection class: 20 s for a listed suite, 2 s for any other; the 2 s count is printed for both
+  let lres4 : LoadResult := { recs := [mkLat "STORED" 50000, mkLat "STORED" 5000000], windows := [] }
+  let lres5 : LoadResult := { recs := [mkLat "STORED" 20000001], windows := [] }
+  let judged := fun (test : String) (res : LoadResult) => latencyJudge "svc" res none (latencyClassOfTest test)
+  r := r ++ [("latency class: a listed suite (also in a storage variant's test name) is gated at 20 s, an unlisted one at 2 s",
+              (latencyClassOfTest "s-abortretry").map (·.limitUs) == some 20000000
+                && (latencyClassOfTest "s-gate").isSome && (latencyClassOfTest "s-abortexhaust").isSome && (latencyClassOfTest "s-savefail").isSome
+                && (latencyClassOfTest "s-rollbackloss").isSome && (latencyClassOfTest "s-leasetakeover").isSome && (latencyClassOfTest "s-observefail").isSome
+                && (latencyClassOfTest "s-delete").isNone && (latencyClassOfTest "s-rolling").isNone && (latencyClassOfTest "s-continuation-delete").isNone
+                && (latencyClassOfTest "s-cordon-master").isNone)]
+  r := r ++ [("latency class: a 5 s wait passes in a listed suite and fails in an unlisted one; both print the 2 s count",
+              (judged "s-abortretry" lres4).2.2.isNone && (judged "s-delete" lres4).2.2.isSome
+                && containsSubstr (judged "s-abortretry" lres4).2.1 "over 2 s 1"
+                && containsSubstr (judged "s-delete" lres4).2.1 "over 2 s 1"
+                && containsSubstr (judged "s-abortretry" lres4).2.1 "fault-injection class fault-injection (abortretry): waits over 2 s reported 1 (max 5000.0 ms)"
+                && !containsSubstr (judged "s-delete" lres4).2.1 "fault-injection class")]
+  r := r ++ [("latency class: an acknowledged request over 20 s fails even in a listed suite; exactly 20 s passes",
+              (judged "s-abortretry" lres5).2.2.isSome
+                && (judged "s-abortretry" { recs := [mkLat "STORED" 20000000], windows := [] }).2.2.isNone)]
+  -- the slowest requests are placed on the timeline
+  let mkAt := fun (t0 dur : Nat) =>
+    ({ w := 1, n := 0, key := "k", value := "v", reply := "STORED", t0, t1 := t0 + dur, peer := "svc", m0 := t0, m1 := t0 + dur } : LoadRec)
+  let slowRes : LoadResult := { recs := [mkAt 0 50000, mkAt 28737000123 10175000, mkAt 28740000000 400000, mkAt 28741000000 300000, mkAt 28742000000 200000], windows := [] }
+  let (_, slowLine, _) := latencyJudge "svc" slowRes
+  r := r ++ [("latency: the line names the three slowest requests (duration, UTC send time, writer, peer) when any waited over 100 ms",
+              wallClockUtc 28737000123 == "07:58:57.000"
+                && (slowestRecs slowRes.recs).map (fun x => x.m1 - x.m0) == [10175000, 400000, 300000]
+                && containsSubstr slowLine "slowest [10175.0 ms sent 07:58:57.000 UTC w1 -> svc STORED (resolve 0.0 ms, connect 0.0 ms, local port 0), 400.0 ms sent"
+                && (slowestRecs [mkAt 0 50000]).isEmpty
+                && !containsSubstr (latencyJudge "svc" { recs := [mkAt 0 50000], windows := [] }).2.1 "slowest")]
+  -- where a slow request's wait went: lookup, connect, reply (a log line of an older writer still parses)
+  let split := parseLoadLine "2 7 k v STORED 100 2100100 10.96.1.2 50 2050050 2 2049000 41234"
+  r := r ++ [("latency: a record carries the lookup time, the connect time and the local port; one without them parses with zeros",
+              (split.map fun x => (x.rd, x.cd, x.lport, x.m1 - x.m0)) == some (2, 2049000, 41234, 2050000)
+                && (parseLoadLine "2 7 k v STORED 100 200 10.96.1.2 50 150").map (fun x => (x.rd, x.cd, x.lport)) == some (0, 0, 0)
+                && (parseLoadLine "2 7 k v STORED 100 200 10.96.1.2 50 150 1 2").isNone
+                && containsSubstr (latencyJudge "svc" { recs := split.toList, windows := [] }).2.1 "(resolve 0.0 ms, connect 2049.0 ms, local port 41234)")]
+  r := r ++ [("latency: the increment is signed (operation minus control) and shares are per mille",
+              signedMs 5000 2500 == "+2.5 ms" && signedMs 1000 1500 == "-0.5 ms"
+                && over100PerMille (loadStats lres) == 666)]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

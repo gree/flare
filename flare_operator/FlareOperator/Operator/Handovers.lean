@@ -126,7 +126,9 @@ def podStatsOf (key ns : String) : IO (Option String) := do
     the deletion timestamp) beside the direct `stats` read of the pod. Nothing
     here is a hint: an unreadable part is `none` / not ready, and the commit
     then runs the full gates. -/
-def readSuccessorFresh (k ns : String) : IO SuccessorRead := do
+def readSuccessorFresh (k ns : String) : IO SuccessorRead :=
+  -- a deadline inside the window: unreadable = not Ready, and the commit runs the full gates
+  WindowApiLog.bounded "successor re-read" { uid := none, ready := false, reply := none, startedMs := 0 } do
   let t0 ← IO.monoMsNow
   let podTask ← IO.asTask (prio := .dedicated) (kubectl ["get", "pod", extractPodName k, "-n", ns,
     "--ignore-not-found=true", "-o",
@@ -197,6 +199,80 @@ def stepTimed {α : Type} (tag label : String) (act : IO α) : IO α := do
   let r ← act
   IO.eprintln s!"[flare-operator] {tag} step {label}: {(← IO.monoMsNow) - t0} ms"
   pure r
+
+/-- (a) The `stats` reply of each required participant of a V2 (the successor
+    and the prepared / sealed replicas), read beside the commit's other work.
+    The replies name the pod they came from (`pod_uid`); read at the addresses
+    the list taken before V1 gave (the direct admin reads), a reply that names
+    the fixed pod proves that address still belongs to it. -/
+def windowHintReads (ns : String) (required : List String) : IO (List (String × Option String)) := do
+  let rs ← Parallel.parMapIO required fun k => do pure (k, ← podCmdOf k ns "stats")
+  -- TEST SEAM (FLARE_TEST_WINDOW_HINT_REPLACED_FILE, unset in production: one getEnv): while the
+  -- file exists the first required participant answers as another pod would (once: the file is removed)
+  match ← IO.getEnv "FLARE_TEST_WINDOW_HINT_REPLACED_FILE" with
+  | some f =>
+    if ← System.FilePath.pathExists f then
+      try IO.FS.removeFile f catch _ => pure ()
+      IO.eprintln "[flare-operator] TEST SEAM: the first required participant answers as ANOTHER pod (FLARE_TEST_WINDOW_HINT_REPLACED_FILE)"
+      pure (rs.map fun (k, r) => if k == (rs.head?.map (·.1)).getD "" then (k, some "STAT pod_uid replaced-by-test\r\nEND\r\n") else (k, r))
+    else pure rs
+  | none => pure rs
+
+/-- (a) The participants of this V2 are shown to be the pods fixed before V1
+    (`WindowApi.participantsStand`: every required key is in the fixed set and
+    its reply names the fixed pod UID): the V2 send takes the list fixed before
+    V1 (`hintUseRef`). A replaced, missing or unknown participant: the hint is
+    dropped, the send lists the pods, and the answer is `false` — the caller
+    does not take the fast commit (the full gates run). -/
+def windowHintDecide (tag : String) (replies : List (String × Option String)) : IO Bool := do
+  match ← windowHintRef.get with
+  | none =>
+    hintUseRef.set false
+    pure false
+  | some h =>
+    match WindowApi.participantsStand h.parts replies with
+    | none =>
+      hintUseRef.set true
+      hintVerifiedRef.set (replies.map (·.1))
+      IO.eprintln s!"[flare-operator] {tag}: WINDOW HINT: the required participants {replies.map (·.1)} are the pods fixed before V1; V2 is sent on that list"
+      pure true
+    | some why =>
+      hintUseRef.set false
+      hintVerifiedRef.set []
+      windowHintRef.set none
+      IO.eprintln s!"[flare-operator] {tag}: WINDOW HINT not used: {why}; the send lists the pods and the full gates run"
+      pure false
+
+/-- The window closes: the account is logged and the hint is dropped. -/
+def windowClosed (tag : String) : IO Unit := do
+  WindowApiLog.closeWindow tag
+  hintUseRef.set false
+  hintVerifiedRef.set []
+  windowHintRef.set none
+
+/-- (a) Just before V1: the participants the handover was decided for (the
+    successor and the old master, by the pod UIDs the ledger entry recorded)
+    are the pods the list taken right before V1 shows. Not so (replaced or
+    missing): the hint is dropped and the partition takes no fast commit (the
+    full gates run in the window). -/
+def windowHintBeforeV1 (entries : List Handover.Entry) : IO Unit := do
+  let h? ← windowHintRef.get
+  for x in entries do
+    let expected : List (String × String) :=
+      [(x.successor, Handover.bindingUid x.successorBinding)]
+      ++ (if x.oldUid.isEmpty then [] else [(x.oldMaster, x.oldUid)])
+    let bad := match h? with
+      | none => some "no participant set could be fixed from the list taken before V1"
+      | some h => WindowApi.beforeV1 h.parts (expected.filter fun (_, u) => !u.isEmpty)
+    if let some why := bad then
+      windowNoFastRef.modify (· ++ [x.partition])
+      windowHintRef.set none
+      hintUseRef.set false
+      IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: WINDOW HINT: {why}; the window takes no fast commit and lists the pods (the full gates run)"
+
+/-- the partition's window takes no fast commit (see `windowHintBeforeV1`) -/
+def windowNoFast (partition : Nat) : IO Bool := do
+  pure ((← windowNoFastRef.get).contains partition)
 
 /-- The pod UID, boot id and copy id of `key` as read now (`uid|boot|copy`,
     the entry's binding strings); none when the pod or any part is missing. -/
@@ -935,7 +1011,7 @@ def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (
   let some pre := pre? | return .wait "the old master does not report its identity and forward counters"
   -- the lease, then the generation
   if let some why ← windowLedgerBrokenRef.get then return .legacy why
-  match ← Bridge.leaseFenceNow leaseName ns identity with
+  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity) with
   | .ok true => pure ()
   | _ => return .wait "the lease is not confirmed"
   windowSeam "after-lease"
@@ -1166,7 +1242,7 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     (pods : List Bridge.PodInfo) (now : Nat) (winCommit : WinCommitReq → IO Bool)
     (persist : Handover.Entry → IO Bool) : IO (Option Handover.Entry) := do
   let tag := s!"WINDOW p{e.partition} {e.hid}"
-  match ← Bridge.leaseFenceNow leaseName ns identity with
+  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity) with
   | .ok true => pure ()
   | _ =>
     IO.eprintln s!"[flare-operator] {tag}: takeover waits (the lease is not confirmed)"
@@ -1489,7 +1565,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   let leaseSeenRef ← IO.mkRef (none : Option Bridge.LeaseInfo)
   -- the ledger as the stored one says after a refused write (see casSave)
   let rebaseRef ← IO.mkRef (none : Option Handover.Ledger)
-  let casSave : Handover.Ledger → Handover.Entry → IO Bool := fun l x => do
+  let casSave : Handover.Ledger → Handover.Entry → IO Bool := fun l x =>
+    -- inside the window the write (lease read, CAS, lease read) has the call deadline;
+    -- past it the step is not taken, as for a refused write
+    WindowApiLog.bounded "status write (CAS)" false do
     let no := fun (why : String) => do
       IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: {why}; the {x.phase} step is NOT taken this tick"
       pure false
@@ -2078,7 +2157,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             -- performed, the answer lost: the operator does not know it is there
             let known ← handoverDurableRef.get
             let _ ← (if HandoverDrive.guarded contOn x then casSave l x else do
-              let r ← Bridge.writeHandovers crName ns l
+              let r ← WindowApiLog.bounded "status write" (.error "deadline") (Bridge.writeHandovers crName ns l)
               pure r.toBool)
             handoverDurableRef.set known
           handoverDirtyRef.set true
@@ -2093,7 +2172,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           | some f => System.FilePath.pathExists f
           | none => pure false
         let saved ← if seamFail then pure (Except.error "TEST SEAM: FLARE_TEST_HANDOVER_SAVE_FAIL_FILE is present")
-          else Bridge.writeHandovers crName ns l
+          else WindowApiLog.bounded "status write" (.error "deadline") (Bridge.writeHandovers crName ns l)
         match saved with
         | .ok _ =>
           handoverDurableRef.set l
@@ -2125,7 +2204,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         -- confirmed before the first request that changes anything.
         let written : IO Bool := pure true
         let prepared ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) written
-          (do match ← Bridge.leaseFenceNow leaseName ns identity with | .ok held => pure held | .error _ => pure false) leaseName identity
+          (do match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity) with | .ok held => pure held | .error _ => pure false) leaseName identity
         -- the write is awaited whatever the prepare returned (a path that
         -- sent nothing may not have reached it); a write not confirmed drops
         -- the result: the entry stays as it was
@@ -2186,8 +2265,13 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             -- pending. Anything that differs, or cannot be read, runs the full
             -- gates (`windowFastCommit`: fail closed).
             let fastPossible := e1.gen == 0 && e1.drainProven && e1.fencedOut.isEmpty && !e1.successorBinding.isEmpty
+              && !(← windowNoFast e.partition)
             let freshTask ← if fastPossible then
                 some <$> IO.asTask (prio := .dedicated) (readSuccessorFresh e1.successor ns)
+              else pure none
+            -- (a) the required participants' own replies, read beside the ledger write
+            let hintTask ← if fastPossible && (← windowHintRef.get).isSome then
+                some <$> IO.asTask (prio := .dedicated) (windowHintReads ns (e1.successor :: e1.prepared.map (·.1)))
               else pure none
             if !(← durable e1) then
               e1 := e
@@ -2196,10 +2280,17 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             else
               let before ← stateRef.get
               handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
+              -- (a) before the V2 commit: the participants are the pods fixed before V1, else the full gates
+              let hintStands ← match hintTask with
+                | some t => match t.get with
+                  | .ok rs => windowHintDecide s!"HANDOVER p{e.partition}" rs
+                  | .error _ => hintUseRef.set false; pure false
+                | none => pure true
               let fastDone ← match freshTask with
                 | some t =>
-                  let d ← stepTimed s!"HANDOVER p{e.partition}" "V2 commit decided before V1, successor re-read" <|
-                    winCommit (.fastRereadWith (Handover.apply before e1) t)
+                  let d ← if !hintStands then pure false else
+                    stepTimed s!"HANDOVER p{e.partition}" "V2 commit decided before V1, successor re-read" <|
+                      winCommit (.fastRereadWith (Handover.apply before e1) t)
                   if d then
                     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: promoting map commit (gates decided before V1, successor re-read): fast path taken"
                   pure d
@@ -2215,6 +2306,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               if ok && promoted then
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 committed as v{after.nodeMapVersion} (promotion gates passed); it goes to the prepared replicas first"
                 e1 := Handover.recordSent e1 after.nodeMapVersion
+                -- (c) the ledger names the exact V2 intent: version, payload digest, participants
+                e1 := Handover.withIntent e1 (Handover.payloadDigest after) (e1.successor :: e1.prepared.map (·.1))
                 justCommitted := true
                 -- the gate sees this V2 (unrecorded until a confirmed write) before any other entry sends
                 handoverRef.modify fun l => Handover.upsert l e1
@@ -2273,6 +2366,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           if proceed then
             if !targets.isEmpty && e1.v2.isSome && (justCommitted || now >= lastTargeted + 1000) then
               if (← durable e1) then
+                v2CrashPoint "after-v2-record"
                 lastTargeted := now
                 -- a send SKIPPED because the live map moved (a registration
                 -- after the V2 commit) never went out: the replicas stay
@@ -2294,6 +2388,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                   if sendNow then
                     let n0 ← targetedSendCountRef.get
                     okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo "handover (prepared replicas)" targets
+                    v2CrashPoint "after-targeted-publish"
                     let v2Now := e1.v2.getD 0
                     -- started with V2 itself: a send that started with another
                     -- version (the live map moved before it) is not V2
@@ -2364,6 +2459,21 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- (a window entry is not written here: the node-side open/sealed records and
       -- the intent decided before the window carry a restart; the entry is written
       -- after V2, design revision 3 §S4-3)
+      -- (d) the ordinary sequence's fast commit re-reads the successor (its pod, Ready, deletion,
+      -- stats), the lease and the required participants' own replies BESIDE the `promoting`
+      -- write, not after it: three reads that depend on nothing the write does. The commit
+      -- uses them only after the write is confirmed; a write that is not drops them.
+      let legacyFastCand := act == .send && e1.phase == .promoting && e1.v2.isNone && e1.gen == 0
+        && e1.drainProven && e1.fencedOut.isEmpty && !(← windowNoFast e.partition)
+      let legacyFresh ← if legacyFastCand then
+          some <$> IO.asTask (prio := .dedicated) (readSuccessorFresh e1.successor ns)
+        else pure none
+      let legacyLease ← if legacyFastCand then
+          some <$> IO.asTask (prio := .dedicated) (WindowApiLog.bounded "lease read" (.error "deadline") (Bridge.getLease leaseName ns))
+        else pure none
+      let legacyHint ← if legacyFastCand && (← windowHintRef.get).isSome then
+          some <$> IO.asTask (prio := .dedicated) (windowHintReads ns [e1.successor])
+        else pure none
       if HandoverDrive.recordBeforeCommit act e1 && e1.gen == 0 then
         if !(← durable e1) then
           (e1, act) := HandoverDrive.afterWrite false e e1 act
@@ -2388,24 +2498,40 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         -- a window entry: the gates were decided before the window; only the
         -- cheap re-validation runs here (false = the ordinary gates)
         let seamRefuse ← if e1.gen > 0 then windowFailSeam "promotion" else pure false
-        let fastDone ← if e1.gen > 0 && !seamRefuse then
+        let noFast ← windowNoFast e.partition
+        let fastDone ← if e1.gen > 0 && !seamRefuse && !noFast then
+            -- (a) before the V2 commit the required participants (the successor and the sealed
+            -- replicas) are shown to be the pods fixed before V1; else the full gates
+            let hintStands ← if (← windowHintRef.get).isSome then
+                match ← windowHintReads ns (e1.successor :: e1.prepared.map (·.1)) with
+                | rs => windowHintDecide s!"HANDOVER p{e.partition}" rs
+              else pure true
+            if !hintStands then pure false else
             stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before the window)" <|
               winCommit (.fast (Handover.apply before e1))
-          else if e1.gen == 0 && e1.drainProven && e1.fencedOut.isEmpty then
-            -- the lease is read beside the successor's re-read, not after it
-            -- in the publish: the reading stands in for the publish's own
-            -- renew-and-read while it is younger than `leaseReuseMs`
-            -- (`leaseStandingNow`: this operator the holder, not expired, time
-            -- to spare — nobody else can take the lease before it expires)
-            let leaseTask ← IO.asTask (prio := .dedicated) (Bridge.getLease leaseName ns)
-            let done ← stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before V1, successor re-read)" <|
-              winCommit (.fastReread (Handover.apply before e1))
-            if let .ok (.ok li) := leaseTask.get then Bridge.rememberLease identity li
+          else if e1.gen == 0 && e1.drainProven && e1.fencedOut.isEmpty && !noFast then
+            -- the lease, the successor and the participants were read beside the `promoting`
+            -- write above: the reading stands in for the publish's own renew-and-read
+            -- while it is younger than `leaseReuseMs` (`leaseStandingNow`: this
+            -- operator the holder, not expired, time to spare — nobody else can
+            -- take the lease before it expires)
+            let hintStands ← match legacyHint with
+              | some t => match t.get with
+                | .ok rs => windowHintDecide s!"HANDOVER p{e.partition}" rs
+                | .error _ => hintUseRef.set false; pure false
+              | none => pure true
+            let done ← if !hintStands then pure false else
+              stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates decided before V1, successor re-read)" <|
+                match legacyFresh with
+                | some t => winCommit (.fastRereadWith (Handover.apply before e1) t)
+                | none => winCommit (.fastReread (Handover.apply before e1))
+            if let some lt := legacyLease then
+              if let .ok (.ok li) := lt.get then Bridge.rememberLease identity li
             if done then
               IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: promoting map commit (gates decided before V1, successor re-read): fast path taken"
             pure done
           else pure false
-        if !fastDone && !seamRefuse && e1.gen == 0 then let _ ← winCommit (.drop e1.partition e1.successor)
+        if !fastDone && !seamRefuse then let _ ← winCommit (.drop e1.partition e1.successor)
         let ok ← if seamRefuse then pure false else if fastDone then pure true else
           stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
             commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
@@ -2417,6 +2543,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           sent := true
           v2Sent := v2Sent ++ [(e.partition, e.startedMs)]
           e1 := Handover.recordSent e1 after.nodeMapVersion
+          e1 := Handover.withIntent e1 (Handover.payloadDigest after) (e1.successor :: e1.prepared.map (·.1))
           -- the window's V2 carries the generation and the handover id (flared
           -- lets a node become master only for a sealed record of that hid);
           -- it IS the full send: the records were armed by the seal
@@ -2512,10 +2639,13 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- (B) a continuation's `promoting` entry whose V2 the ledger already names
       -- (the write of `committingReplicas` + V2 precedes the targeted send, the
       -- arm and every publish) is written AFTER its V2 full publish
-      let liveNowV := (← stateRef.get).nodeMapVersion
-      -- (only the recorded V2 itself: if the live map moved, the full send takes a new version and is written first)
+      let liveNow ← stateRef.get
+      let liveNowV := liveNow.nodeMapVersion
+      let liveDigest := if act == .send && e1.v2.isSome then Handover.payloadDigest liveNow else ""
+      -- (only the recorded V2 itself: the live map is at its version AND has its payload digest;
+      -- if the live map moved, the full send takes a new version and is written first)
       let afterV2 := HandoverDrive.writeAfterV2Publish contOn act e1 (← handoverDurableRef.get).entries
-        && HandoverDrive.fixedVersion true e1.v2 liveNowV == e1.v2
+        && HandoverDrive.fixedVersionIntent true e1 liveNowV liveDigest == e1.v2
       if afterV2 then
         deferredV2 := deferredV2 ++ [e1.partition]
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the status write of promoting is made after the V2 publish (the ledger names V2 v{e1.v2.getD 0} already)"
@@ -2558,11 +2688,16 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- new version) while the live map is still V2: the successor commits
       -- only on the exact version it was armed for.
       let contFull := act == .send && contOn && e1.phase == .promoting && !e1.hid.isEmpty && !e1.fullSent
-      let liveV := (← stateRef.get).nodeMapVersion
-      let fixedV : Option Nat := HandoverDrive.fixedVersion contFull e1.v2 liveV
+      let liveSt ← stateRef.get
+      let liveV := liveSt.nodeMapVersion
+      let fixedV : Option Nat := HandoverDrive.fixedVersionIntent contFull e1 liveV (if contFull then Handover.payloadDigest liveSt else "")
       if contFull then
         if let some v2 := e1.v2 then
           let sendV := match fixedV with | some v => v | none => liveV + 1
+          if let some fv := fixedV then
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the ledger's V2 intent (v{fv}, payload {e1.v2Digest.take 8}, participants {e1.v2Parts}) is sent as it is: the live map is that V2; nothing is committed again"
+          else if e1.v2 == some liveV && !e1.v2Digest.isEmpty then
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the live map is at v{liveV} but does not carry the payload the ledger's V2 intent names ({e1.v2Digest.take 8}): it is not resent as that V2; the version-advance path commits and records before it publishes"
           let r ← stepTimed s!"HANDOVER p{e.partition}" "arm on the successor" <| podCmdOf e1.successor ns (WindowProto.armLine e1.gen e1.hid sendV)
           let res := r.bind HandoverDrive.historyResult
           if HandoverDrive.armOk res then
@@ -2590,6 +2725,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               && (e1.phase == .rollingBack || (e1.phase == .aborted && !e1.noRollback)) then
             vbSent := vbSent ++ [(e.partition, e.startedMs)]
             rbOpen := rbOpen.filter (·.1 != e.partition) ++ [(e.partition, e.startedMs)]
+            -- the rollback map lists the pods: the hint of the window that is rolled back is dropped
+            hintUseRef.set false
+            hintVerifiedRef.set []
+            windowHintRef.set none
           -- the armed version must be the committed one: the live map moved
           -- between the arm and this commit otherwise, and the successor
           -- would wait for a version that never goes out (kept unsent: the
@@ -2616,12 +2755,15 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             | none => s!"[flare-operator] HANDOVER p{e.partition} master-absent window closes: rollback published and confirmed (resumed: the window was opened by an earlier pass of another process or leader term; its duration is not measured here)"
           closeLines := closeLines ++ [line]
           rbOpen := rbOpen.filter (·.1 != e.partition)
+          windowClosed s!"p{e.partition} (rollback)"
           pure (Handover.markRbClosed e2)
         else pure e2
       if HandoverDrive.derivedDiscardDue contOn e2 then discardDue := discardDue ++ [e2]
       if act == .finish then
         if e2.phase == .done then
           IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} done in {now - e.startedMs} ms: {e.successor} is the master; {e.oldMaster} is a proxy"
+          -- (a window whose V2 publish was not confirmed in its own tick closes here: its account is logged once)
+          windowClosed s!"p{e.partition} (done)"
           -- the new master still holds the WAL pin: released once the
           -- continued replicas passed S (see runWalPinReleases)
           if contOn && !e2.hid.isEmpty then
@@ -2677,7 +2819,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               let ok ← casSave l gx
               pure (if ok then (Except.ok () : Except String Unit) else .error "the guarded status write did not complete")
             | none => do
-              let w ← Bridge.writeHandovers crName ns l
+              let w ← WindowApiLog.bounded "status write" (.error "deadline") (Bridge.writeHandovers crName ns l)
               if let .ok _ := w then handoverDurableRef.set l
               pure w
           match seam with
@@ -2731,6 +2873,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- the window opens whichever sequence this is (V1 is the first send
       -- that takes effect on a pod; nothing here does)
       if !v1Sent.isEmpty then prewarm
+      -- (a) the participants the handover was decided for are the pods the list taken just before V1 shows
+      if !v1Sent.isEmpty then
+        windowHintBeforeV1 (v1Sent.filterMap fun (p, _) => out.entries.find? (·.partition == p))
+      -- the account of the window's API calls opens with its first byte (WindowApiLog)
+      if !v1Sent.isEmpty then WindowApiLog.openWindow
       let pubStart ← IO.monoMsNow
       for (p, st0) in v1Sent do
         IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window opens: V1 publish begins (since start {pubStart - st0} ms)"
@@ -2748,6 +2895,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       let dropDir ← if armedSends.isEmpty then pure none else
         armedDropArm (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
       let confirmed0 ← withRequired required (withOwnSends ownSends (publish "handover"))
+      if !armedSends.isEmpty then v2CrashPoint "after-full-publish"
       let mut confirmed := confirmed0
       if let some dir := dropDir then
         armedDropAdvance stateRef dir armedSends crName ns
@@ -2867,6 +3015,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if confirmed then
           IO.eprintln s!"[flare-operator] HANDOVER p{p} master-absent window closes: V2 published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)"
           IO.eprintln s!"[flare-operator] WINDOW TIMING p{p}: V1 publish {v1PubMs} ms, sealing {sealMs} ms, sealed -> V2 publish begins {match sealedAtMs with | some t => pubStart - t | none => 0} ms, V2 publish {pubEnd - pubStart} ms"
+          windowClosed s!"p{p}"
       if postV2 && (out != before || (← handoverDirtyRef.get)) then
         let _ ← stepTimed "HANDOVER" "status write (after V2)" (persist out)
       -- the 100 ms window: V1 is out. The old master is fenced and drained on
@@ -2911,6 +3060,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           pendingCloseRef.modify (· ++ ps.map fun (p, st0) =>
             s!"[flare-operator] HANDOVER p{p} master-absent window closes: rollback published and confirmed (since start {pubEnd - st0} ms; publish took {pubEnd - pubStart} ms)")
           for (p, _) in ps do rbOpen := rbOpen.filter (·.1 != p)
+          windowClosed "(rollback)"
           let _ ← persist out
       -- a promotion published: the partition Service goes to the new master
       -- now, not a pass later (local kind 2026-10-28: per-request clients got

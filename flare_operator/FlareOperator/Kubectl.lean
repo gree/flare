@@ -4,6 +4,7 @@
 -/
 
 import FlareOperator.K8s.FlareCluster
+import FlareOperator.K8s.WindowApiLog
 import Lean.Data.Json
 
 namespace FlareOperator.Kubectl
@@ -16,6 +17,11 @@ initialize lastKubectlFailure : IO.Ref (Nat × String) ← IO.mkRef (0, "")
 
 private def noteFailure (msg : String) : IO Unit :=
   lastKubectlFailure.modify fun (n, _) => (n + 1, msg)
+
+/-- The name a recorded call goes by in the window's account: the verb and the
+    resource (`get pods`, `patch configmap`, `exec`). -/
+def callLabel (args : List String) : String :=
+  String.intercalate " " ((args.filter fun a => !a.startsWith "-").take 2)
 
 /-- Run kubectl with given arguments and return stdout or error. -/
 def kubectl (args : List String) : IO (Except String String) := do
@@ -44,7 +50,8 @@ def kubectl (args : List String) : IO (Except String String) := do
     let proc := if selfBounded
       then { cmd := "kubectl", args := args.toArray : IO.Process.SpawnArgs }
       else { cmd := "timeout", args := #["-k", "5", "30", "kubectl"] ++ args.toArray }
-    let result ← IO.Process.output proc
+    -- a call made while a master-absent window is open is recorded (WindowApiLog)
+    let result ← FlareOperator.WindowApiLog.timedOutput (callLabel args) proc
     if result.exitCode == 0 then
       return .ok result.stdout
     else if result.exitCode == 124 && !selfBounded then

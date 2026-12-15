@@ -45,6 +45,7 @@ import FlareOperatorTests.UnitTestsRolling
 import FlareOperatorTests.UnitTestsAbsentWindow
 import FlareOperatorTests.UnitTestsHandoverWindow
 import FlareOperatorTests.UnitTestsContinuationWindow
+import FlareOperatorTests.UnitTestsWindowApi
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
 import FlareOperatorTests.UnitTestsRestartWindow
@@ -4043,6 +4044,10 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsContinuationWindow.results do
     check ctx name ok
   for (name, ok) in ← FlareOperator.UnitTestsContinuationWindow.persistResultsIO do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsWindowApi.results do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsWindowApi.accountResultsIO do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
     check ctx name ok

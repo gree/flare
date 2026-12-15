@@ -505,6 +505,11 @@ inductive Gate
     performed with the answer lost) is not in it. -/
 def durableNamesV2 (durable : List Entry) (x : Entry) : Bool :=
   x.v2.isSome && durable.any fun d => d.partition == x.partition && d.attempt == x.attempt && d.v2 == x.v2
+    -- the same V2 INTENT: the digest of the payload and the participants it was committed for
+    -- (a record without a digest, from an older operator, names the version alone)
+    && match d.intent, x.intent with
+      | some di, some xi => WindowApi.namesIntent di xi
+      | _, _ => true
 
 /-- The in-memory entries (the ones the live map was committed for) that name
     a V2 the durable ledger does not: the live map may hold a version no
@@ -562,6 +567,16 @@ def fixedVersion (contFull : Bool) (v2 : Option Nat) (liveV : Nat) : Option Nat 
     | some x => if liveV == x then some x else none
     | none => none
   else none
+
+/-- `fixedVersion` for an entry that names its V2 INTENT: the recorded V2 is
+    resent only while the live map is at its version AND has its payload digest
+    (`WindowApi.resendMatches`). A live map at that version with another payload
+    is not that V2: nothing is resent for it (the version-advance path, which
+    writes before it publishes). A record without a digest is the version alone. -/
+def fixedVersionIntent (contFull : Bool) (e : Entry) (liveV : Nat) (liveDigest : String) : Option Nat :=
+  match e.intent with
+  | some i => if contFull && WindowApi.resendMatches i liveV liveDigest then some i.version else none
+  | none => none
 
 /-- (E, P-A) The handover id a prepare of this attempt used: derived from the
     entry's partition, attempt and demote time (`demotedMs` is set by the step

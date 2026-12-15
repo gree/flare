@@ -640,6 +640,20 @@ initialize historyStoreRef : IO.Ref (Option AuthoritativeHistory.Store) ← IO.m
     candidate's binding must match). -/
 initialize desiredPartitionsRef : IO.Ref Nat ← IO.mkRef 0
 
+/-- TEST SEAM (FLARE_TEST_V2_CRASH_FILE, unset in production: one getEnv per call). The file holds
+    the name of a point of the window's V2 sequence (`after-v2-record`, `before-persist`,
+    `after-persist`, `after-targeted-publish`, `after-full-publish`); when the sequence reaches
+    it the file is removed (once) and the process exits, as a crash would. The operator that
+    starts next (or another leader) finds the ledger as it stands and resumes. -/
+def v2CrashPoint (point : String) : IO Unit := do
+  if let some f ← IO.getEnv "FLARE_TEST_V2_CRASH_FILE" then
+    if ← System.FilePath.pathExists f then
+      let want := (← IO.FS.readFile f).trim
+      if want == point then
+        try IO.FS.removeFile f catch _ => pure ()
+        IO.eprintln s!"[flare-operator] TEST SEAM: the process exits at {point} of the V2 sequence (FLARE_TEST_V2_CRASH_FILE)"
+        IO.Process.exit 3
+
 /-- The wall clock as an ISO-8601 UTC string. -/
 def utcNowIso : IO String := do
   let out ← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }

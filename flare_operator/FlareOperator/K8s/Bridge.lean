@@ -15,6 +15,7 @@
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.K8s.Retry
 import FlareOperator.Kubectl
+import FlareOperator.K8s.WindowApiLog
 import Lean.Data.Json
 import FlareOperator.StateMachine.ReplicaRepair
 import FlareOperator.StateMachine.Handover
@@ -125,7 +126,9 @@ initialize podsListedRef : IO.Ref (Option (List PodInfo × Nat)) ← IO.mkRef no
 
     kubectl get pods -n <ns> -l app=flare,cluster=<crName>
     -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP} 12121 {.status.conditions[?(.type=="Ready")].status}{\n}{end}' -/
-def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := do
+def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) :=
+  -- inside a master-absent window the list has a deadline (WindowApiLog.bounded)
+  WindowApiLog.bounded "pod list" (.error "the pod list did not finish in the window's deadline") do
   let listedAt ← IO.monoMsNow
   -- ONE response for every field (SAF-08, review 2026-10-05): Ready, UID,
   -- container restart count and deletionTimestamp used to come from two
@@ -245,7 +248,7 @@ def podUid (podName ns : String) : IO (Option String) := do
     Do not inherit the generic kubectl 30-second budget three times per pass. -/
 private def topologyProbeCommand (seconds : Nat) (args : Array String) : IO (Option String) := do
   try
-    let r ← IO.Process.output {
+    let r ← WindowApiLog.timedOutput "get nodes/pods probe" {
       cmd := "timeout"
       args := #["-k", "1", toString seconds, "kubectl"] ++ args }
     return if r.exitCode == 0 then some r.stdout else none
@@ -369,7 +372,7 @@ def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat �
 /-- A patch with `ops`, answering the new resourceVersion (`-o json`), or the
     refusal. -/
 def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except String String) := do
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
+  let out ← WindowApiLog.timedOutput "patch configmap" { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
     "--type=json", "-o", "json", "-p", (Lean.Json.arr ops.toArray).compress] }
   if out.exitCode != 0 then return .error s!"configmap patch refused: {out.stderr.trim}"
   match Lean.Json.parse out.stdout with
@@ -792,7 +795,7 @@ def casFenceGen (crName ns rv : String) (gen : Nat) (holder : String) : IO (Exce
     Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
     Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverFence"),
       ("value", Lean.Json.mkObj [("gen", Lean.Json.num gen), ("holder", Lean.Json.str holder)])]]
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "flarecluster", crName, "-n", ns,
+  let out ← WindowApiLog.timedOutput "patch flarecluster (fence)" { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "flarecluster", crName, "-n", ns,
     "--subresource=status", "--type=json", "-p", ops.compress] }
   if out.exitCode == 0 then return .ok true
   else if out.exitCode == 124 then return .error "fence generation CAS timed out (outcome unknown; re-read)"
@@ -829,7 +832,7 @@ def casHandoversWith (crName ns : String) (x : Handover.Entry) (new : Handover.L
       [Lean.Json.mkObj [("op", "add"), ("path", "/status/handovers"), ("value", new.toJson)]]
     let patch := (Lean.Json.arr ops.toArray).compress
     let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", patch]
-    let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString (max 1 left), "kubectl"] ++ args.toArray }
+    let out ← WindowApiLog.timedOutput "patch flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString (max 1 left), "kubectl"] ++ args.toArray }
     if out.exitCode == 0 then return .ok ()
     else if out.exitCode == 124 then return .error s!"handover CAS timed out after {boundSec}s (outcome unknown; re-read)"
     else return .error s!"handover CAS refused: {out.stderr.trim}"
@@ -858,7 +861,7 @@ def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledge
         -- a refusal (the record is not what this process wrote, or the
         -- cached form differs from the stored one): read it and decide
   let rd := max 1 (boundSec / 2 - min (boundSec / 2) (((← IO.monoMsNow) - t0) / 1000))
-  let got ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
+  let got ← WindowApiLog.timedOutput "get flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
   if got.exitCode != 0 then
     return .error s!"handover CAS: the record could not be read (exit {got.exitCode}); nothing was written"
   let some j := (Lean.Json.parse got.stdout).toOption
@@ -926,7 +929,7 @@ def queryPodStats (podName ns : String) (statsCmd : String) : IO (Except String 
   -- open (memcached protocol), so a plain `cat` always ran into its 3 s
   -- timeout and every stats probe cost ≥3 s of reconcile time. The overall
   -- deadline stays (timeout 3), so a hung or silent flared still bounds it.
-  execInPod podName ns ["bash", "-c", s!"exec 3<>/dev/tcp/localhost/12121; printf '{statsCmd}\\r\\n' >&3; timeout 3 bash -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; case \"$line\" in END*) break;; esac; done' <&3; exec 3>&-"]
+  WindowApiLog.bounded "exec (admin fallback)" (.error "deadline") <| execInPod podName ns ["bash", "-c", s!"exec 3<>/dev/tcp/localhost/12121; printf '{statsCmd}\\r\\n' >&3; timeout 3 bash -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; case \"$line\" in END*) break;; esac; done' <&3; exec 3>&-"]
 
 /-- What a bounded stats probe (`timeout 3` inside the exec) says about a
     pod's data: `(hasData, knownEmpty)`. A pod lands in `knownEmpty` ONLY when
@@ -1317,7 +1320,7 @@ def casNodeMoves (crName ns : String) (old : Option Lean.Json) (new : NodeMove.L
   let patch := (Lean.Json.arr ops.toArray).compress
   let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", patch]
   -- bounded: a hung call must not outlast the caller's lease margin
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
+  let out ← WindowApiLog.timedOutput "patch flarecluster (status)" { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
   if out.exitCode == 0 then return .ok ()
   else if out.exitCode == 124 then return .error s!"node moves CAS timed out after {timeoutSec}s (outcome unknown; re-read)"
   else return .error s!"node moves CAS refused: {out.stderr.trim}"
@@ -1362,7 +1365,7 @@ def addHandoverStop (crName ns key uid at_ : String) (timeoutSec : Nat := 4) : I
        | none => []) ++
       [Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverStops"), ("value", Lean.Json.arr new.toArray)]]
     let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", (Lean.Json.arr ops.toArray).compress]
-    let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
+    let out ← WindowApiLog.timedOutput "patch flarecluster (status)" { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
     if out.exitCode == 0 then return .ok ()
     else if out.exitCode == 124 then return .error s!"the stop record timed out after {timeoutSec}s (outcome unknown)"
     else return .error s!"the stop record was refused: {out.stderr.trim}"
@@ -1665,7 +1668,7 @@ def getLease (leaseName ns : String) : IO (Except String LeaseInfo) := do
     -- consistent snapshot — holder/renewTime could come from different
     -- lease generations. resourceVersion from this same read is the
     -- optimistic-concurrency token a takeover must present (review P1-2).
-    let result ← IO.Process.output {
+    let result ← WindowApiLog.timedOutput "get lease" {
       cmd := "timeout"
       args := #["-k", "5", "30", "sh", "-c",
         s!"OUT=$(kubectl get lease {leaseName} -n {ns} -o jsonpath='\{.spec.holderIdentity}\{\"|\"}\{.spec.leaseDurationSeconds}\{\"|\"}\{.spec.renewTime}\{\"|\"}\{.metadata.resourceVersion}\{\"|\"}\{.spec.leaseTransitions}') || exit 1; RENEW=$(printf %s \"$OUT\" | cut -d'|' -f3); RENEW_EPOCH=$(date -d \"$RENEW\" +%s 2>/dev/null || echo 0); NOW_EPOCH=$(date -u +%s); echo \"$OUT|$((NOW_EPOCH - RENEW_EPOCH))\""]

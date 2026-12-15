@@ -2993,7 +2993,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
   let keys := match gate with | .only ks => some ks | _ => keys
   -- the fence: the reading the handover's last status write left behind when
   -- it still stands in (HandoverWindow.leaseStands), else renew-and-read
-  let stillLeader ← match ← leaseFenceNow leaseName ns identity with
+  let stillLeader ← match ← WindowApiLog.bounded "lease fence" (.error "deadline") (leaseFenceNow leaseName ns identity) with
     | .ok held => pure held
     | .error e =>
       IO.eprintln s!"[flare-operator] lease fence ({why}): getLease failed ({e}); v{v} held for the next pass"
@@ -3006,10 +3006,17 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
   -- a handover's send takes a pod list younger than a second: it is read
   -- beside the persisted write (a read, nothing in it depends on the write),
   -- not after it, and the broadcast finds it standing
-  let listTask ← if recentPods && !(persistedCovers (← persistedVersionRef.get) v)
+  -- (a window's V2 whose participants were verified is sent on the list fixed before V1:
+  -- no pod list is taken here)
+  let reqNow ← broadcastRequiredRef.get
+  let hintNeeded := match keys with | some ks => ks | none => reqNow.getD []
+  let hintServes := (← hintPodsFor hintNeeded).isSome
+  let listTask ← if recentPods && !hintServes && !(persistedCovers (← persistedVersionRef.get) v)
     then some <$> IO.asTask (prio := .dedicated) (listFlaredPodsRecent crName ns) else pure none
+  let v2Seq := why.startsWith "handover (prepared"
+  if v2Seq && !(persistedCovers (← persistedVersionRef.get) v) then v2CrashPoint "before-persist"
   let persisted ← if persistedCovers (← persistedVersionRef.get) v then pure true
-    else match ← updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st) with
+    else match ← WindowApiLog.bounded "node-map persist" (.error "deadline") (updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st)) with
       | .ok () =>
         persistedVersionRef.modify (max v)
         pure true
@@ -3018,6 +3025,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
         pure false
   if let some t := listTask then
     let _ ← IO.wait t
+  if v2Seq && persisted then v2CrashPoint "after-persist"
   let tPubPersist ← IO.monoMsNow
   if !persisted then hold
   else
@@ -3078,6 +3086,9 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
   let t0 ← IO.monoMsNow
   let st ← stateRef.get
   let v := st.nodeMapVersion
+  -- a hint of an earlier window never serves this one
+  windowHintRef.set none
+  hintUseRef.set false
   if ← v2NotDurable then
     IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} skipped: the live map holds a handover V2 the ledger does not name yet"
     return
@@ -3095,8 +3106,21 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
       | .error e => pure s!"error ({e.take 80})"
   let t2 ← IO.monoMsNow
   let pods ← match ← listFlaredPodsE crName ns with
-    | .ok ps => pure s!"{ps.length} pods"
-    | .error e => pure s!"error ({e.take 80})"
+    | .ok ps =>
+      -- the participants of the window's sends are fixed from this list (WindowApi.fixSet):
+      -- V2 goes to these pods on this list when the required ones are shown to be the same pods
+      let listedMs := ((← podsListedRef.get).map (·.2)).getD t2
+      let parts : List WindowApi.Part := ps.map fun p => { key := p.toNodeKey, uid := p.uid, ip := p.ip }
+      match WindowApi.fixSet [] parts with
+      | .ok fixed => windowHintRef.set (some { parts := fixed, pods := ps, listedMs })
+      | .error _ => windowHintRef.set none
+      windowNoFastRef.set []
+      hintUseRef.set false
+      pure s!"{ps.length} pods (fixed as the window's participant set)"
+    | .error e =>
+      windowHintRef.set none
+      hintUseRef.set false
+      pure s!"error ({e.take 80})"
   let t3 ← IO.monoMsNow
   IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list {t3 - t2} ms ({pods}); total {t3 - t0} ms"
 
@@ -3260,8 +3284,19 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
             | none => none
           let ready := (rd.map (·.ready)).getD false
           let b := PromotionEvidence.bindingOf (fresh.map (·.1)) (fresh.map (·.2))
-          match HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) (b == b0)
-              (PromotionEvidence.commitDecision (fresh.map (·.2)) obsN true) ready with
+          -- (d) the reply names the pod it came from: when it names another one than the
+          -- API read did (an address another pod has now) it is not the successor's reply
+          let uidAgrees := WindowApi.uidAgrees (fresh.map (·.1)) (fresh.map (·.2))
+          -- (d) a reply is fresh for this commit only when its read started within the call deadline
+          -- before it (the read runs beside the ledger write that precedes the commit): an older
+          -- reply is a stale one and the full gates run
+          let nowFresh ← IO.monoMsNow
+          let stale := match rd with
+            | some r => !WindowApi.readFresh r.startedMs nowFresh
+            | none => false
+          match (if stale then some s!"the successor's re-read is older than {WindowApi.apiDeadlineMs} ms (a stale reply)" else
+              HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) (b == b0 && uidAgrees)
+                (PromotionEvidence.commitDecision (fresh.map (·.2)) obsN true) ready) with
           | none => pure (true, "")
           | some why => pure (false, why)
     if !ok.1 then

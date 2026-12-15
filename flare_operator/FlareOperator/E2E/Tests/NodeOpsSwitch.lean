@@ -944,8 +944,21 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let breakdown := (opLog.splitOn "\n").filter fun l =>
       (containsSubstr l "HANDOVER" && (containsSubstr l " step " || containsSubstr l "master-absent window"))
         || containsSubstr l "PUBLISH TIMING" || containsSubstr l "WINDOW TIMING" || containsSubstr l "WINDOW PREWARM"
+        || containsSubstr l "WINDOW TIMING API" || containsSubstr l "WINDOW HINT"
         || containsSubstr l "TEST SEAM"
     c.art "window-breakdown.txt" (String.intercalate "\n" breakdown)
+    -- the serial K8s API rounds each window made (the operator's own account, `WindowApiLog`): reported
+    -- for every healthy switch, with the window it was measured in; a call that hit its deadline is a
+    -- failure of a healthy window
+    let apiLines := AbsentWindow.apiScan opLog
+    c.event s!"WINDOW TIMING API: {AbsentWindow.apiDescribe apiLines}"
+    let apiLate := AbsentWindow.apiDeadlineLines opLog
+    if absentChecked && absentBound.isNone && (op == .deleteMaster || op == .cordonMaster || op == .drainMaster
+        || op == .rollingRestart || op == .rollBoth) then
+      if apiLines.isEmpty then
+        checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ "the operator logged no `WINDOW TIMING API` line: the API calls of the window were not accounted")
+      if !apiLate.isEmpty then
+        checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"an API call inside the window hit its deadline in a healthy switch: {apiLate.take 2}")
     if contOn && absentChecked && absentBound.isNone && (op == .deleteMaster || op == .cordonMaster) && fastLines.isEmpty then
       checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the continuation's window did not take the fast path (gates decided before V1, successor re-read): no `fast path taken` line in the operator log; fallbacks to the full gates: {fallbackLines.take 2}")
     -- a handover that was HALTED (a silent successor, no continuation proof)
@@ -2837,6 +2850,12 @@ def armedDropDir : String := "/tmp/armed-drop"
     [tickend]`, HandoverDrive.SaveSeam; `tickend` = the tick's own write and the one after a V2 publish). -/
 def statusWriteFailFile : String := "/tmp/status-write-fail"
 
+/-- The file the operator's FLARE_TEST_V2_CRASH_FILE names (the point of the V2 sequence it exits at). -/
+def v2CrashFile : String := "/tmp/v2-crash"
+
+/-- The file the operator's FLARE_TEST_WINDOW_HINT_REPLACED_FILE names. -/
+def hintReplacedFile : String := "/tmp/window-hint-replaced"
+
 /-- Samples every ~100 ms how many serving pods answer `own_role master` (all pods read in parallel): `worst`
     = the largest count seen on two consecutive samples (one sample alone can straddle a switch: the pods are
     not read at one instant), `samples` = how many were taken. -/
@@ -2854,7 +2873,7 @@ private partial def masterSampler (c : Ctx) (stop : IO.Ref Bool) (worst samples 
 
 def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Bool := false)
     (exceedsBound : Bool := false) (armedDrop : Bool := false) (armedDropNewer : Bool := false)
-    (statusFail : Option String := none) : IO TestResult := do
+    (statusFail : Option String := none) (crashAt : Option String := none) (hintReplaced : Bool := false) : IO TestResult := do
   let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
   -- fault injection: the operator's next promoting full broadcast (the one
   -- that carries the version the successor was armed for) leaves the
@@ -2873,7 +2892,20 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
   let stopSample ← IO.mkRef false
   let worstMasters ← IO.mkRef 0
   let sampleCount ← IO.mkRef 0
-  let sampler ← if statusFail.isSome then some <$> IO.asTask (masterSampler c stopSample worstMasters sampleCount) else pure none
+  let sampler ← if statusFail.isSome || crashAt.isSome || hintReplaced then some <$> IO.asTask (masterSampler c stopSample worstMasters sampleCount) else pure none
+  -- the window's V2 sequence: the operator process exits at the named point (once); or the first required
+  -- participant answers as another pod at the V2 commit (once). Both are armed in the running operator.
+  if crashAt.isSome || hintReplaced then
+    let ns := c.cfg.«namespace»
+    let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
+      | .ok o => pure o.trim | .error _ => pure ""
+    if opPod.isEmpty then return .fail "no operator pod to arm the V2 test seam in"
+    let cmd := match crashAt with
+      | some pt => s!"printf '%s' '{pt}' > {v2CrashFile}"
+      | none => s!"touch {hintReplacedFile}"
+    match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", cmd] with
+    | .ok _ => pure ()
+    | .error e => return .fail s!"could not arm the V2 test seam in {opPod}: {e.take 200}"
   if let some line := statusFail then
     let ns := c.cfg.«namespace»
     let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
@@ -2906,9 +2938,9 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
     else some (heldCommitBound delaySecs)
   -- the healthy window is held to the window's own 2 s; the fault cases keep the bound they had (W/2) and
   -- their own latency class (20 s)
-  let faultCase := armedDrop || statusFail.isSome
+  let faultCase := armedDrop || statusFail.isSome || crashAt.isSome || hintReplaced
   let r ← switchTest c .deleteMaster (injectedRestarts := some restarted) (errorBound := bound)
-    (absentChecked := delaySecs == 0 && !restartInWindow)
+    (absentChecked := delaySecs == 0 && !restartInWindow && crashAt.isNone)
     (restartWindow := if restartInWindow then some window else none)
     (absentBound := if faultCase then some (writeWaitMs / 2) else none)
   stop.set true
@@ -2933,6 +2965,35 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
         return .fail "the handover ended neither done nor cleanly aborted (no ` done in ` / `gave up` line)"
       if !halted.isEmpty then
         return .fail s!"the handover was HALTED with the status write failing: {halted.take 2}"
+  -- the V2 sequence variants: the seam fired, the sequence ended (done or cleanly aborted), at most one master at a
+  -- time, the ledger-named V2 is the only one published (the operator names it in its log), nothing HALTED
+  if crashAt.isSome || hintReplaced then
+    if (match r with | .pass => true | _ => false) then
+      let ns := c.cfg.«namespace»
+      let cur ← match ← kubectl ["logs", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "--since-time", t0, "--tail=-1"] with
+        | .ok o => pure o | .error _ => pure ""
+      -- the log of the container that exited (a crash seam): its last lines are the seam's
+      let prev ← match ← kubectl ["logs", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "--previous", "--since-time", t0, "--tail=-1"] with
+        | .ok o => pure o | .error _ => pure ""
+      let lines := (prev ++ "\n" ++ cur).splitOn "\n"
+      let has := fun (needle : String) => lines.any (containsSubstr · needle)
+      let ends := lines.filter fun l => containsSubstr l "HANDOVER" && (containsSubstr l " done in " || containsSubstr l "gave up")
+      let halted := lines.filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
+      c.art "v2-sequence.txt" s!"crashAt {crashAt}; hintReplaced {hintReplaced}; seam fired {has "TEST SEAM: the process exits at"}/{has "answers as ANOTHER pod"}; ends {ends.take 2}; masters worst {← worstMasters.get} of {← sampleCount.get}"
+      if let some pt := crashAt then
+        if !has s!"the process exits at {pt} of the V2 sequence" then
+          return .fail s!"the crash seam at {pt} did not fire: that point of the V2 sequence was not exercised"
+      if hintReplaced then
+        if !has "answers as ANOTHER pod" then return .fail "the participant seam did not fire: the V2 commit did not check the participants"
+        if !has "WINDOW HINT not used" then return .fail "a participant answered as another pod and the window did not drop the hint (no `WINDOW HINT not used` line)"
+        if lines.any (fun l => containsSubstr l "WINDOW HINT: v" && containsSubstr l "fixed before V1") && !has "WINDOW HINT not used" then
+          return .fail "the V2 was sent on the hint although a participant was not the pod fixed before V1"
+      if (← worstMasters.get) > 1 then
+        return .fail s!"two pods answered own_role master on two consecutive samples ({← worstMasters.get} masters)"
+      if ends.isEmpty then
+        return .fail "the handover ended neither done nor cleanly aborted (no ` done in ` / `gave up` line)"
+      if !halted.isEmpty then
+        return .fail s!"the handover was HALTED: {halted.take 2}"
   let restartedPod : Option String ← match restarter with
     | some t => match ← IO.wait t with
       | .ok o => pure o
@@ -3267,6 +3328,58 @@ def continuationLoadStatusFailSuite (slug : String) (seamLine : String) : TestSu
     tests := [{ name := s!"kubectl delete pod of the MASTER under a write load with the operator's status write `{seamLine}` failing once inside the master-absent window: no V2 the ledger does not name, at most one master at every sample, 0 acknowledged writes missing, 0 write errors, the handover ends done or aborted cleanly",
                 run := continuationLoadTest c (statusFail := some seamLine) }] }
 
+/-- history-continuation-handover-load-v2crash-<point>: the same load and delete as
+    history-continuation-handover-load, with the operator process exiting once at a point of the
+    window's V2 sequence (test seam FLARE_TEST_V2_CRASH_FILE): `after-v2-record` (the ledger names the V2
+    intent, nothing persisted or published), `before-persist` / `after-persist` (the ConfigMap), `after-targeted-publish`
+    (V2 reached the prepared replicas only), `after-full-publish` (before the `promoting` write). The
+    operator that starts next resumes from the ledger: the V2 intent the ledger names (version, payload digest,
+    participants) is sent as it is while the live map is that V2, else the version-advance path commits and
+    records before it publishes. Pass: the seam fired, 0 acknowledged writes missing, 0 write errors, at most one
+    master at every sample, the handover ended done (or cleanly aborted), no HALTED. Latency is judged as fault
+    injection (slug `hc-load-v2crash-<point>`). -/
+def continuationLoadCrashSuite (point : String) : TestSuite :=
+  let cfg := { cfgOf s!"node-hc-cr-{point}" true false with
+    replicas := 3,
+    operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_TEST_V2_CRASH_FILE", v2CrashFile)] }
+  let c : Ctx := { cfg, suite := s!"history-continuation-handover-load-v2crash-{point}", test := s!"hc-load-v2crash-{point}" }
+  { name := s!"history-continuation-handover-load-v2crash-{point}"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := s!"kubectl delete pod of the MASTER under a write load with the operator process exiting once at `{point}` of the window's V2 sequence: the operator that starts next resumes from the ledger (the V2 intent is sent as it is, or the version-advance path records before it publishes), 0 acknowledged writes missing, 0 write errors, at most one master at every sample, the handover ends done or aborted cleanly",
+                run := continuationLoadTest c (crashAt := some point) }] }
+
+def continuationLoadCrashSuites : List TestSuite :=
+  ["after-v2-record", "before-persist", "after-persist", "after-targeted-publish", "after-full-publish"].map continuationLoadCrashSuite
+
+/-- history-continuation-handover-load-hint-replaced: the same load and delete, with the first required
+    participant of the V2 commit answering as ANOTHER pod (test seam FLARE_TEST_WINDOW_HINT_REPLACED_FILE): the
+    participants are not the pods fixed before V1, so the window drops the hint (the send lists the pods) and the
+    full gates run; the switch is still lossless. Pass: the seam fired, the operator log says `WINDOW HINT not used`,
+    0 acknowledged writes missing, 0 write errors, at most one master at every sample, done, no HALTED. -/
+def continuationLoadHintReplacedSuite : TestSuite :=
+  let cfg := { cfgOf "node-hc-hintrep" true false with
+    replicas := 3,
+    operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_TEST_WINDOW_HINT_REPLACED_FILE", hintReplacedFile)] }
+  let c : Ctx := { cfg, suite := "history-continuation-handover-load-hint-replaced", test := "hc-load-hint-replaced" }
+  { name := "history-continuation-handover-load-hint-replaced"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := "kubectl delete pod of the MASTER under a write load with a required participant of the V2 commit answering as ANOTHER pod (test seam): the window does not send V2 on the list fixed before V1 (the hint is dropped, the send lists the pods) and the full gates run; 0 acknowledged writes missing, 0 write errors, at most one master at every sample, the handover ends done",
+                run := continuationLoadTest c (hintReplaced := true) }] }
+
 def continuationLoadStatusFailSuites : List TestSuite :=
   [ continuationLoadStatusFailSuite "v2rec-ambiguous" "committingReplicas ambiguous v2 once",
     continuationLoadStatusFailSuite "v2rec-unpersisted" "committingReplicas unpersisted v2 once",
@@ -3315,6 +3428,6 @@ def switchSuites : List TestSuite :=
     -- local volume, reseed when only another zone has a free node
     ++ [scenarioSuite .cordonKeepZone .pvcZone, scenarioSuite .cordonZoneHold .pvcZone,
         scenarioSuite .cordonPinned .pvcStatic, scenarioSuite .cordonReseed .pvcZoneDyn]
-    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite] ++ continuationLoadStatusFailSuites
+    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite] ++ continuationLoadStatusFailSuites ++ continuationLoadCrashSuites ++ [continuationLoadHintReplacedSuite]
 
 end FlareOperator.E2E.Tests.NodeOpsSwitch

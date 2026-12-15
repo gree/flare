@@ -97,28 +97,43 @@ API cannot be reached.
        - hard line: every valid request (get, set, delete, a get that finds
          no key included) gets its complete successful reply within **2 s**,
          or the operation fails;
-       - goal: the **p99** of the request time is at most about **300 ms**
-         above the control's p99; p50, p95 and max and their differences are
-         reported, not judged. 300 ms is the web request's own p50, used as
-         the yardstick for acceptable added delay;
+       - goal: the switch is as short as the protocol safely allows. A
+         request that arrives while the partition has no master waits at most
+         the master-absent window, so the window is the added delay to bound.
+         Its floor is the serial Kubernetes API round trips inside it (about
+         200 ms each in production) plus the flare messages (tens of ms):
+         every switch reports the window, the number of serial API calls in
+         it and the time of each, and the work is to move API calls out of the
+         window where that is safe (user, 2026-12-15: as short as possible;
+         what cannot be done safely is not done). The web request's own p50
+         (about 300 ms) is the yardstick for what "short" means. p50, p95,
+         p99, max and their differences to the control are reported;
        - preparation before the old master stops taking writes (warming the
          successor's page cache, draining the forward backlog) competes for
          the old master's disk, CPU and page cache. While it runs, the old
-         master's request time is sampled in 1 s windows; when the p99 of a
-         window exceeds the control's p99 by more than 300 ms in 3
-         consecutive windows, or any request exceeds 2 s, the preparation is
-         stopped and the switch (V1) does not start until it has stopped.
+         master's request time is sampled in 1 s windows. A window counts only
+         when it holds at least 100 requests; windows with fewer are merged
+         with the following ones (up to 5 s) until they do, and if no valid
+         window forms within 5 s the quality is unknown and the preparation is
+         stopped. When the p99 of 3 consecutive valid windows exceeds the
+         control's p99 by more than 300 ms, or any request exceeds 2 s, the
+         preparation is stopped, and the switch (V1) does not start until it
+         has stopped.
     b. *Fault during a switch* (a network cut between flare servers, an
        operator stop or leader change, a failed status write, a slow or held
-       successor, an API stall; the fault-injection suites of 15): every
-       request that reached a flare server is answered by that server
-       (acknowledgement or an error of c) within **W = 20 s** of its arrival,
-       whatever it waits for (a master to appear, a forward, a lock held by a
-       map change); no halt other than the documented ones; the invariants
-       above hold.
+       successor, an API stall; the fault-injection suites of 15): the web
+       client observes, within **W = 20 s** of the start of its request
+       (connect included), a complete reply or a terminal error (an error
+       reply of c, or the close or reset of its connection) — whatever the
+       request waits for (a master to appear, a forward, a lock held by a map
+       change) and also when the server it reached stops (an operator or
+       flared stop). Inside flare the same W is counted from the request's
+       arrival at a server and bounds every wait there; no halt other than the
+       documented ones; the invariants above hold.
     c. The error replies a client may see because of a switch are
-       `SERVER_ERROR no partition available` (W ran out) and connection errors
-       to a server that is gone. *Network exceptions, kept apart from a and
+       `SERVER_ERROR no partition available` (a write: W ran out),
+       `SERVER_ERROR read unavailable` (a read: W ran out; never a miss or an
+       older value instead) and connection errors to a server that is gone. *Network exceptions, kept apart from a and
        b:* when the path between the client and the server is cut, flare
        cannot bound what the client sees. A connect that never reaches a
        server, and a request or reply lost on a cut path after the connect,

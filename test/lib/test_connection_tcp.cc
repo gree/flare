@@ -657,6 +657,31 @@ namespace test_connection_tcp
 		cut_assert_operator(arrival, <=, t0 + 100);		// recv A, not recv B and not the consume time
 	}
 
+	// ---- a request read in several chunks: the arrival is the recv of the
+	// chunk holding its first byte (also for the read-ahead remainder of a
+	// later chunk), never a later chunk's time
+	void test_request_window_multi_chunk_request_counts_from_its_first_chunk()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		const int W = 800;
+		cp.c->begin_request(W);
+		const uint64_t t0 = mono_ms();
+		const std::string head = "set k 0 0 2000\r\n";
+		paced_writer w1(cp.fds[1], 0, head + std::string(1000, 'x'), 1, 0);
+		paced_writer w2(cp.fds[1], 300, std::string(500, 'y'), 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		const uint64_t arrival = cp.c->request_arrival_ms();
+		cut_assert_operator(arrival, <=, t0 + 100, cut_message("arrival %llu ms after the first chunk", (unsigned long long)(arrival - t0)));
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(2002, &body));		// the last 502 bytes never come
+		const uint64_t t_end = mono_ms();
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		cut_assert_operator(t_end, <=, t0 + W + 20, cut_message("ended %llu ms after the first chunk (W %d)", (unsigned long long)(t_end - t0), W));
+	}
+
 	void test_request_window_off_pipelined_request_is_unchanged()
 	{
 		client_pair cp;

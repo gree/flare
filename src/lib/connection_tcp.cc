@@ -428,6 +428,7 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 	int bufsiz = -1;
 	int len = 0;
 	actual = true;
+	this->_chunk_recv.clear();
 	do {
 		int wait_ms = this->_read_timeout;
 		bool deadline_bound = false;	// this poll is shortened by the total deadline
@@ -511,6 +512,7 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 		int tmp = ::read(this->_sock, (*p) + len, bufsiz - len);
 		if (tmp > 0) {
 			this->_last_recv_ms = connection_tcp::_now_ms();
+			this->_chunk_recv.push_back(std::make_pair(len, this->_last_recv_ms));
 		}
 		if (tmp == 0) {
 			// peer seems to have closed the connection
@@ -523,7 +525,8 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 		} else if ((len+tmp) >= bufsiz) {
 			log_debug("read %d bytes (expect %d bytes) -> complete", len+tmp, bufsiz);
 			if (expect_len > 0 && (len+tmp) > expect_len && bufsiz < (1 * 1024) && this->_read_buf == NULL) {
-				this->_add_read_buf(*p, len+tmp);
+				// the first expect_len bytes are consumed at once: the read-ahead starts at that offset
+				this->_add_read_buf(*p, len+tmp, expect_len);
 				this->_read_buf_len -= expect_len;
 				this->_read_buf_p += expect_len;
 
@@ -613,7 +616,7 @@ int connection_tcp::readline(char** p) {
 			r = r_tmp;
 
 			if ((len - (q-tmp+1)) > 0) {
-				this->_add_read_buf(tmp+(q-tmp+1), len-(q-tmp+1));
+				this->_add_read_buf(tmp+(q-tmp+1), len-(q-tmp+1), actual ? (int)(q-tmp+1) : -1);
 			}
 			delete[] tmp;
 			break;
@@ -672,7 +675,7 @@ int connection_tcp::readsize(int expect_len, char** p) {
 
 			// add extra data to internal read buffer
 			if (tmp_len-diff_len > 0) {
-				this->_add_read_buf(tmp+diff_len, tmp_len-diff_len);
+				this->_add_read_buf(tmp+diff_len, tmp_len-diff_len, actual ? diff_len : -1);
 			}
 		} else {
 			memcpy(data_tmp, tmp, tmp_len);
@@ -985,15 +988,28 @@ int connection_tcp::get_tcp_nodelay(bool& nodelay) {
 /**
  *	append data to internal read buffer
  */
-int connection_tcp::_add_read_buf(char* p, int len) {
+// receive time of the byte at offset off of the buffer last returned by a
+// socket read(): the chunk holding it (never later than its real recv)
+uint64_t connection_tcp::_recv_ms_at(int off) const {
+	if (off < 0 || this->_chunk_recv.empty()) {
+		return this->_last_recv_ms;
+	}
+	uint64_t ms = this->_chunk_recv.front().second;
+	for (size_t i = 0; i < this->_chunk_recv.size() && this->_chunk_recv[i].first <= off; i++) {
+		ms = this->_chunk_recv[i].second;
+	}
+	return ms;
+}
+
+int connection_tcp::_add_read_buf(char* p, int len, int off) {
 	if (this->_read_buf && this->_read_buf_len <= 0) {
 		this->_clear_read_buf();
 	}
 
 	// the oldest unconsumed byte keeps its receive time; bytes added to an
-	// empty buffer came from the last recv
+	// empty buffer came from the chunk holding the first of them
 	if (this->_read_buf_len <= 0 || this->_read_buf_ms == 0) {
-		this->_read_buf_ms = this->_last_recv_ms;
+		this->_read_buf_ms = this->_recv_ms_at(off);
 	}
 	char* tmp = new char[this->_read_buf_len+len];
 	if (this->_read_buf_len > 0) {

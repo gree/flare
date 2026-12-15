@@ -43,6 +43,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace gree {
 namespace flare {
@@ -92,6 +94,11 @@ protected:
 	// when the previous request's reply was finished.
 	uint64_t						_last_recv_ms;
 	uint64_t						_read_buf_ms;
+	// (offset, receive time) of every ::read() that went into the buffer
+	// last returned by a socket read(): read() may aggregate several
+	// syscalls, and a remainder kept as read-ahead arrived with the chunk
+	// holding its first byte, not with the last chunk.
+	std::vector<std::pair<int, uint64_t> >	_chunk_recv;
 	// Opt-in WRITE bounds (0 = none: a peer that stays connected but stops
 	// reading blocks write() forever, as before). progress: the longest a
 	// write may wait without a single byte accepted; deadline: monotonic msec
@@ -168,7 +175,9 @@ public:
 	virtual inline int push_back(const char* p, int bufsiz) {
 		log_debug("checking for lazy push back (bufsiz=%d, current=%d)", bufsiz, this->_read_buf_p - this->_read_buf);
 		if (this->_read_buf_len <= 0 && this->_read_buf_ms == 0) {
-			this->_read_buf_ms = this->_last_recv_ms;
+			// pushed-back bytes were consumed earlier: the first chunk of the
+			// last socket read is never later than their real receive time
+			this->_read_buf_ms = this->_chunk_recv.empty() ? this->_last_recv_ms : this->_chunk_recv.front().second;
 		}
 		if (this->_read_buf && bufsiz <= (this->_read_buf_p - this->_read_buf)) {
 			this->_read_buf_p -= bufsiz;
@@ -244,7 +253,9 @@ private:
 	void _stamp_request_arrival(uint64_t at_ms = 0);
 	static uint64_t _now_ms();
 	void _abort_close();
-	int _add_read_buf(char* p, int len);
+	// off: offset of p in the buffer last returned by a socket read() (-1 = unknown)
+	int _add_read_buf(char* p, int len, int off = -1);
+	uint64_t _recv_ms_at(int off) const;
 	int _clear_read_buf();
 	int _add_write_buf(const char* p, int len);
 	int _clear_write_buf();

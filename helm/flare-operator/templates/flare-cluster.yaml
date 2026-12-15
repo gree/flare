@@ -280,6 +280,16 @@ metadata:
     {{- include "flare-operator.wellKnown" (dict "root" $ "name" "flared" "component" "master-endpoint") | nindent 4 }}
 spec:
   clusterIP: None
+  # The master's pod stays an endpoint while it is not Ready. The preStop of a
+  # stopping flared fails readiness as soon as the operator has answered or
+  # could not be reached; with no leader nobody re-points this Service (the
+  # operator pod replaced together with the master, a leader that stopped
+  # mid-handover), so a Ready-only endpoint list leaves it empty until a new
+  # leader moves the selector: every connect is then refused (CONNERR) where
+  # the draining master answers or says no_partition_available. The client
+  # Service <cluster>-nodes-external is not affected: it keeps following
+  # readiness and the serving label.
+  publishNotReadyAddresses: true
   # Bootstrap guess: ordinal <p>. The operator overwrites this selector with
   # the real master's pod name every reconcile tick (strategic-merge keeps
   # the key; the pod-name label is unique, so exactly one endpoint).

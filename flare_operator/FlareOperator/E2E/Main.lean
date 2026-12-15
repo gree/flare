@@ -117,6 +117,7 @@ def main (args : List String) : IO UInt32 :=
     Tests.MigrationPerKeyOnly.suite,
     Tests.VCaptureResources.suite,
     Tests.ReplicaRepair.suite,
+    Tests.ReplicaRepair.recreateStressSuite,
     Tests.ContinuousReplication.suite,
     Tests.ContinuousReplicationLimits.purgeSuite,
     Tests.ContinuousReplicationLimits.limitsSuite,

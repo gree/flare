@@ -7571,7 +7571,12 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 	// complete one. Nothing read is kept on this return path.
 	if (!iter->Valid()) {
 		const rocksdb::Status end = iter->status();
-		if (!end.ok()) {
+		// TryAgain ("Create a new iterator to fetch the new tail") is how RocksDB
+		// says the reader has reached the live tail while a writer is appending:
+		// the log is complete up to here, what was read stands, and the next
+		// request starts from the new tail. It is the normal end of a read under
+		// a sustained write load, not a failure (wal-follow T1, 40327568).
+		if (!end.ok() && !end.IsTryAgain()) {
 			updates.clear();
 			if (stats != NULL) {
 				stats->kept_bytes = 0;

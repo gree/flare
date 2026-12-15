@@ -81,6 +81,11 @@ protected:
 	bool										_skipped;
 	// how many times a skipped forward was routed again (bounded)
 	int											_reroutes;
+	// diagnostics of a dropped forward (log_drop): who wrote, whether the
+	// client waits for the forwards (sync) and when the write was queued
+	string									_origin;
+	bool										_client_waits;
+	uint64_t								_queued_ms;
 
 public:
 	static const int max_retry = 4;
@@ -143,6 +148,14 @@ public:
 		return 0;
 	};
 	bool is_post_proxy() { return this->_post_proxy; };
+	// set by the writer before the item is shared: the origin ("client
+	// peer=ip:port", "proxied-by-node peer=..." or "internal: ...") and whether
+	// the client's reply waits for the forwards (sync replication)
+	void set_origin(const string& origin, bool client_waits);
+	// ONE notice line per forward counted as dropped: destination node key and
+	// resolved address, op, key, version, origin, and whether the client was
+	// answered before the drop. `path` names the code path that dropped it.
+	void log_drop(const char* path, const string& dest, const connection_tcp* ctp, const string& detail = "");
 	void set_skipped(bool b) { this->_skipped = b; };
 	bool is_skipped() { return this->_skipped; };
 	int incr_reroutes() { return ++this->_reroutes; };

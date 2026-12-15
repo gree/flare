@@ -297,6 +297,47 @@ private def restoreExec (i : Nat) (original : String) : IO Unit := do
     ("[{\"op\":\"replace\",\"path\":\"/rules/" ++ toString i ++ "/resources\",\"value\":" ++ original ++ "}]")]
   IO.eprintln "# fault cleared: pods/exec restored"
 
+/-- The operator pod IPs now listed (a terminating old pod and its successor can both be). -/
+private def operatorIps : IO (List String) := do
+  match ← hostCmd "kubectl" ["get", "pods", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "-o", "jsonpath={.items[*].status.podIP}"] with
+  | .ok o => return ((o.splitOn " ").map String.trim).filter (· != "")
+  | .error _ => return []
+
+/-- Reject operator → `podIp`:12121 on the kind node (the same FORWARD reject the pair cut uses, one direction, scoped to
+    the operator's source address). The operator reads flared stats by exactly two paths (`Bridge.queryPodStats`): directly
+    on the pod's port 12121 (7cddeb78) and by `kubectl exec` (pods/exec, which `revokeExec` takes away). This closes the
+    direct path; `revokeExec` closes the exec path. -/
+private def cutOperatorTo (opIp podIp : String) : IO (Except String Unit) := do
+  match ← hostCmd "docker" (["exec", kindNode, "iptables", "-I", "FORWARD", "1"] ++ (ruleSpec opIp podIp).drop 1) with
+  | .error e => return .error e
+  | .ok _ =>
+    IO.eprintln s!"# fault: rejecting operator {opIp} -> {podIp}:{cfg.flarePort} on {kindNode}"
+    return .ok ()
+
+private def healOperatorTo (opIp podIp : String) : IO Unit := do
+  for _ in [0:5] do
+    match ← hostCmd "docker" (["exec", kindNode, "iptables", "-D"] ++ ruleSpec opIp podIp) with
+    | .ok _ => pure ()
+    | .error _ => break
+
+/-- Cut every operator address not yet cut (`done` are the ones already cut); returns the cut set or the error, with what
+    this call cut healed again. -/
+private def cutOperatorsTo (podIp : String) (done : List String) : IO (Except String (List String)) := do
+  let mut cuts := done
+  for ip in (← operatorIps) do
+    if !cuts.contains ip then
+      match ← cutOperatorTo ip podIp with
+      | .ok _ => cuts := cuts ++ [ip]
+      | .error e =>
+        for c in cuts do healOperatorTo c podIp
+        return .error e
+  if cuts.isEmpty then return .error "no operator pod address to cut"
+  return .ok cuts
+
+private def healOperatorsTo (cuts : List String) (podIp : String) : IO Unit := do
+  for c in cuts do healOperatorTo c podIp
+  IO.eprintln s!"# fault cleared: operator -> {podIp}:{cfg.flarePort} reachable again"
+
 /-- kill -9 the flared process of `pod` FROM THE KIND NODE (inside the pod
     flared is pid 1 of its namespace, which ignores signals sent from within).
     The process is found by its cgroup, which names the pod UID. -/
@@ -582,16 +623,21 @@ def suite : TestSuite := {
           match ← revokeExec mPod with
           | .error e => return .fail s!"could not revoke pods/exec: {e}"
           | .ok (ruleIdx, originalRes) =>
+            -- exec is revoked; the direct read of the replica's port is cut too, so no path to its stats is left
+            let opCuts ← match ← cutOperatorsTo sIp [] with
+              | .error e => restoreExec ruleIdx originalRes; return .fail s!"could not block the operator's direct stats read: {e}"
+              | .ok c => pure c
+            let unblind : IO Unit := do restoreExec ruleIdx originalRes; healOperatorsTo opCuts sIp
             let d0 ← droppedByMaster mIp
             match ← cut mIp sIp with
-            | .error e => restoreExec ruleIdx originalRes; return .fail s!"could not inject the fault: {e}"
+            | .error e => unblind; return .fail s!"could not inject the fault: {e}"
             | .ok _ => pure ()
             IO.sleep 2000
             let _ ← writeKeys cfg.debugPod cfg.«namespace» mIp cfg.flarePort "unk" 10
             let dropped ← waitForCondition s!"master counts dropped writes (was {d0})" 120 do
               return (← droppedByMaster mIp) > d0
             let mLatest := (← statNat mIp "rocksdb_latest_sequence_number").getD 0
-            if !dropped then heal mIp sIp; restoreExec ruleIdx originalRes; return .fail "no drop was counted"
+            if !dropped then heal mIp sIp; unblind; return .fail "no drop was counted"
             let unknownHeld ← waitForCondition "operator holds the drop as follower-state-unknown" 150 do
               return containsSubstr (← opLog) "follower state could not be read"
             let holds ← ledgerHolds
@@ -599,13 +645,13 @@ def suite : TestSuite := {
             -- Heal the link now; the FOLLOWER (flared→flared, not the operator's
             -- probe) catches up regardless of the operator's blindness.
             heal mIp sIp
-            if !unknownHeld then restoreExec ruleIdx originalRes; return .fail "the drop was not held as Unknown while the operator could not probe the replica"
+            if !unknownHeld then unblind; return .fail "the drop was not held as Unknown while the operator could not probe the replica"
             let caught ← waitForCondition "replica catches up (follower does not depend on the operator's probe)" 240 do
               return (← statNat sIp "repl_applied_lsn").getD 0 ≥ mLatest
             -- Still blind: the operator must NOT have demoted anything meanwhile.
             let logBlind ← opLog 2000
             let demotedBlind := containsSubstr logBlind "REPLICA REPAIR: demoting"
-            restoreExec ruleIdx originalRes
+            unblind
             if !caught then return .fail "the follower did not catch up after the heal"
             if demotedBlind then return .fail "the operator DEMOTED the replica while it could not read its follower state: Unknown became a decision"
             let closed ← waitForCondition "once the probe works again the owned request closes by position" 300 do
@@ -1327,15 +1373,28 @@ def suite : TestSuite := {
           match ← revokeExec mPod with
           | .error e => resetSpec; return .fail s!"could not revoke pods/exec: {e}"
           | .ok (ruleIdx, originalRes) =>
+          -- exec is revoked; the direct read of the replica's port is cut for the operator pod, old and new
+          let opCuts0 ← match ← cutOperatorsTo sIp [] with
+            | .error e => restoreExec ruleIdx originalRes; resetSpec; return .fail s!"could not block the operator's direct stats read: {e}"
+            | .ok c => pure c
           let oldPod := ((← hostCmd "kubectl" ["get", "pods", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"]).toOption.getD "").trim
           discard <| hostCmd "kubectl" ["delete", "pod", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "--wait=false"]
+          -- the successor gets its address when its sandbox is created, before its process runs: cut it as soon as it shows
+          let mut opCuts := opCuts0
+          for _ in [0:600] do
+            if (← operatorIps).any (fun ip => !opCuts.contains ip) then break
+            IO.sleep 100
+          match ← cutOperatorsTo sIp opCuts with
+          | .ok c => opCuts := c
+          | .error e => restoreExec ruleIdx originalRes; healOperatorsTo opCuts sIp; resetSpec; return .fail s!"could not block the new operator's direct stats read: {e}"
+          let unblind : IO Unit := do restoreExec ruleIdx originalRes; healOperatorsTo opCuts sIp
           let back ← waitForCondition "a new operator pod is Ready and the old one is gone" 180 do
             match ← hostCmd "kubectl" ["get", "pods", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.containerStatuses[0].ready} {end}"] with
             | .ok o =>
               return (o.splitOn " ").any (fun e => e.endsWith "=true" && !(e.startsWith oldPod))
                 && !(o.splitOn " ").any (fun e => e.startsWith oldPod && e != "")
             | .error _ => return false
-          if !back then restoreExec ruleIdx originalRes; resetSpec; return .fail "the operator did not come back Ready"
+          if !back then unblind; resetSpec; return .fail "the operator did not come back Ready"
           -- The fresh process cannot read the replica: its reads must be
           -- withheld, whatever balance the reloaded map carried.
           let withheld ← waitForCondition "the fresh operator withholds the unreadable replica (balance 0)" 150 do
@@ -1347,7 +1406,7 @@ def suite : TestSuite := {
           let logBlind ← opLog 3000
           let masterNow := (findMasterFqdn (← nodeView) 0).bind (fun f => (f.splitOn ".").head?)
           IO.eprintln s!"# blind fresh operator: replica balance={← balanceOfReplica} withheld={withheld}; stored {stored}/10; follower caught up={follows}; master={masterNow}"
-          restoreExec ruleIdx originalRes
+          unblind
           if !withheld then resetSpec; return .fail s!"the fresh operator kept a read balance for a replica it could not read (balance {← balanceOfReplica})"
           if containsSubstr logBlind "REPLICA REPAIR: demoting" then resetSpec; return .fail "the blind operator demoted the replica"
           if masterNow != some mPod then resetSpec; return .fail s!"the master changed while the operator was blind ({masterNow})"

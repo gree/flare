@@ -71,7 +71,10 @@ queue_proxy_write::queue_proxy_write(cluster* cl, storage* st, vector<string> pr
 		_foreign(false),
 		_in_flight(false),
 		_skipped(false),
-		_reroutes(0) {
+		_reroutes(0),
+		_origin("internal: unknown"),
+		_client_waits(false),
+		_queued_ms(0) {
 	pthread_mutex_init(&this->_mutex_repl_dests, NULL);
 	pthread_mutex_init(&this->_mutex_owner, NULL);
 	pthread_mutex_init(&this->_mutex_result, NULL);
@@ -223,6 +226,7 @@ void queue_proxy_write::on_abandoned(const string& dest) {
 	if (stats_object->diag_enabled()) {
 		stats_object->diag_incr("fwd_abandoned:" + dest);
 	}
+	this->log_drop("abandoned", dest, NULL, "its forwarding thread shut down with it queued");
 	if (!this->_foreign && !dest.empty()) {
 		this->release_repl_in_flight(dest);
 	}
@@ -326,6 +330,7 @@ int queue_proxy_write::run(shared_connection c) {
 			if (stats_object->diag_enabled()) {
 				stats_object->diag_incr(string("fwd_dropped_fast:") + dest);
 			}
+			this->log_drop("fail-fast", dest, fctp, "the connection's last open timed out moments ago");
 			static AtomicCounter fast_logged(0);
 			if (fast_logged.incr() % 100 == 1) {
 				log_err("proxy write DROPPED at once (dest=%s, op=%s, key=%s, version=%u): the connection's last open timed out %d ms ago or less — counted; replica diverges until it is repaired (logged 1 in 100)",
@@ -386,7 +391,9 @@ int queue_proxy_write::run(shared_connection c) {
 			char dest[BUFSIZ];
 			snprintf(dest, sizeof(dest), "%s:%d", ctp->get_host().c_str(), ctp->get_port());
 			stats_object->increment_proxy_write_dropped(string(dest));
+			this->log_drop("retries-exhausted", string(dest), ctp, "after " + boost::lexical_cast<string>(queue_proxy_write::max_retry) + " retries");
 		} else {
+			this->log_drop("retries-exhausted", "?", NULL, "no tcp connection");
 			log_err("proxy write DROPPED after %d retries (op=%s, key=%s, version=%u): replica now diverges until it reconstructs",
 					queue_proxy_write::max_retry, this->_op_ident.c_str(), this->_entry.key.c_str(), this->_entry.version);
 			stats_object->increment_proxy_write_dropped();
@@ -471,6 +478,43 @@ uint64_t foreign_now_ms() {
 	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 }	// anonymous namespace
+
+void queue_proxy_write::set_origin(const string& origin, bool client_waits) {
+	this->_origin = origin;
+	this->_client_waits = client_waits;
+	this->_queued_ms = foreign_now_ms();
+}
+
+/**
+ *	One notice line for every forward counted as dropped (replica-repair #10:
+ *	6 drops after the adopted completion had no identified writer). Never
+ *	rate-limited at the start: the first 1000 lines of a process are all
+ *	logged, then 1 in 100 (a destination down for a long time drops every
+ *	write).
+ */
+void queue_proxy_write::log_drop(const char* path, const string& dest, const connection_tcp* ctp, const string& detail) {
+	static AtomicCounter drop_logged(0);
+	const unsigned long n = drop_logged.incr();
+	if (n > 1000 && n % 100 != 0) {
+		return;
+	}
+	const string resolved = ctp ? ctp->get_resolved() : string("");
+	const char* answered;
+	if (this->_entry.option & storage::option_noreply) {
+		answered = "never (noreply: the client expects no answer)";
+	} else if (this->_client_waits) {
+		answered = "no (sync: the client's answer waits for this forward)";
+	} else {
+		answered = "yes (async: the client was answered when the write was queued)";
+	}
+	const uint64_t now = foreign_now_ms();
+	log_notice("forward DROPPED #%lu path=%s dest=%s resolved=%s op=%s key=%s version=%u origin=[%s] client_answered=%s age_ms=%llu%s%s",
+		n, path, dest.c_str(), resolved.empty() ? "?" : resolved.c_str(),
+		this->_op_ident.c_str(), this->_entry.key.c_str(), this->_entry.version,
+		this->_origin.c_str(), answered,
+		(unsigned long long)(this->_queued_ms > 0 && now >= this->_queued_ms ? now - this->_queued_ms : 0),
+		detail.empty() ? "" : " ", detail.c_str());
+}
 
 bool queue_proxy_write::_owner_stopping() {
 	pthread_mutex_lock(&this->_mutex_owner);
@@ -681,6 +725,8 @@ bool queue_proxy_write::_send_held(shared_connection c, op_proxy_write* p) {
 	if (!given_up && !dest.empty() && !this->_owner_stopping() && took >= window) {
 		held_set_given_up(dest, true);
 	}
+	this->log_drop("hold-window-ended", dest, ctp,
+		"attempts=" + boost::lexical_cast<string>(attempts) + " took_ms=" + boost::lexical_cast<string>((unsigned long long)took) + " why=" + why);
 	static AtomicCounter dropped_logged(0);
 	if (dropped_logged.incr() % 100 == 1) {
 		log_err("proxy write DROPPED after %d attempts in %llu ms (dest=%s, op=%s, key=%s, version=%u): %s — counted; replica now diverges until it reconstructs (logged 1 in 100)",
@@ -715,6 +761,7 @@ int queue_proxy_write::_run_foreign(shared_connection c) {
 	if (p == NULL) {
 		stats_object->increment_proxy_write_dropped(string(dest));
 		stats_object->crepl_incr("forward_dropped_unknown_op");
+		this->log_drop("foreign-unknown-op", string(dest), ctp);
 		return -1;
 	}
 	p->set_proxy(this->_proxy);
@@ -762,6 +809,8 @@ int queue_proxy_write::_run_foreign(shared_connection c) {
 	if (!answered) {
 		delete p;
 		stats_object->increment_proxy_write_dropped(string(dest));
+		this->log_drop("foreign-retries-exhausted", string(dest), ctp,
+			"attempts=" + boost::lexical_cast<string>(attempts) + " given_up=" + (given_up ? "1" : "0"));
 		if (given_up) {
 			stats_object->crepl_incr("forward_dropped_down");
 			static AtomicCounter down_logged(0);
@@ -825,6 +874,7 @@ int queue_proxy_write::_run_foreign(shared_connection c) {
 			this->_success = false;
 			stats_object->crepl_incr(counter);
 			stats_object->increment_proxy_write_dropped(string(dest));
+			this->log_drop("foreign-not-stored", string(dest), ctp, "result=" + rname);
 			static AtomicCounter failed_logged(0);
 			if (failed_logged.incr() % 100 == 1) {
 				log_err("cluster replication write NOT STORED by the destination (dest=%s, op=%s, key=%s, version=%u, result=%s %s) — counted as dropped; the destination diverges until it is repaired (logged 1 in 100)",

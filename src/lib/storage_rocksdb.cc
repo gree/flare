@@ -4997,7 +4997,13 @@ int storage_rocksdb::prewarm_start(uint64_t budget_mb, uint64_t deadline_ms, uin
 		err = "memory_unknown";
 		return -1;
 	}
-	const uint64_t room = static_cast<uint64_t>(fm) > kPrewarmMemFloorBytes ? static_cast<uint64_t>(fm) - kPrewarmMemFloorBytes : 0;
+	if (static_cast<uint64_t>(fm) <= kPrewarmMemFloorBytes) {
+		// at or below the floor: nothing may be read; refused as `memory` (a run started with budget 0 would end
+		// `budget` and hide the reason: E2E 49490271522)
+		err = "memory";
+		return -1;
+	}
+	const uint64_t room = static_cast<uint64_t>(fm) - kPrewarmMemFloorBytes;
 	budget = std::min(budget, room);
 	if (this->_prewarm.start(files, budget, rate_kbps > 0 ? rate_kbps : kPrewarmDefaultRateKbps, deadline_ms,
 			kPrewarmMemFloorBytes, mem) < 0) {

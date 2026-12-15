@@ -3483,6 +3483,34 @@ void test_prewarm_start_refuses_values_above_the_bounds() {
 	cut_remove_path(dir, NULL);
 }
 
+// The free memory is at or below the floor: the prewarm is refused as `memory` (not started with budget 0, which
+// would end `budget` and hide why), nothing is read; above the floor it reads.
+static int64_t prewarm_mem_at_floor() { return static_cast<int64_t>(storage_rocksdb::kPrewarmMemFloorBytes) - 1024 * 1024; }
+void test_prewarm_is_refused_below_the_free_memory_floor() {
+	const char* dir = "tmp_rocksdb_prewarm_floor";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	for (int k = 0; k < 50; k++) {
+		cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(k), string(8192, 'v')));
+	}
+	cut_assert_equal_int(0, s->flush_for_test());
+	string err;
+	s->prewarm_set_free_memory(&prewarm_mem_at_floor);
+	cut_assert_equal_int(-1, s->prewarm_start(64, 0, 0, err));
+	cppcut_assert_equal(string("memory"), err);
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_idle), static_cast<int>(s->prewarm_stats().state));
+	cppcut_assert_equal(static_cast<uint64_t>(0), s->prewarm_stats().bytes_read);
+	s->prewarm_set_free_memory(&prewarm_mem_plenty);
+	cut_assert_equal_int(0, s->prewarm_start(64, 0, 0, err));
+	s->prewarm_wait();
+	cppcut_assert_equal(static_cast<int>(cache_prewarm::state_done), static_cast<int>(s->prewarm_stats().state));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // The free memory cannot be observed: a prewarm is refused (fail closed), nothing is read; once it can
 // be observed, and is above the floor, it reads.
 void test_prewarm_is_refused_when_the_free_memory_is_unknown() {

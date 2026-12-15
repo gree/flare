@@ -470,6 +470,8 @@ private def prewarmOutcomeResults : List (String × Bool) := Id.run do
                 && HandoverDrive.prewarmRefusal (some "ERROR\r\n") == "refused (no prewarm command: older flared)"
                 && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_no_files\r\n") == "no files"
                 && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory_unknown\r\n") == "memory unobservable"
+                && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory\r\n") == "free-memory floor"
+                && (HandoverDrive.PrewarmOutcome.notWarmed (HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory\r\n"))).metricReason == "memory_floor"
                 && HandoverDrive.prewarmRefusal (some "CLIENT_ERROR prewarm_out_of_range budget_mb\r\n") == "refused (CLIENT_ERROR prewarm_out_of_range budget_mb)"
                 && HandoverDrive.prewarmRefusal none == "no reply")]
   r := r ++ [("prewarm outcome: the text and the metric label say 'not warmed (reason)' distinctly from a success",

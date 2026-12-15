@@ -712,6 +712,7 @@ def prewarmRefusal (out : Option String) : String :=
     if line == "ERROR" || line.startsWith "ERROR " then "refused (no prewarm command: older flared)"
     else if line.startsWith "SERVER_ERROR prewarm_no_files" then "no files"
     else if line.startsWith "SERVER_ERROR prewarm_memory_unknown" then "memory unobservable"
+    else if line == "SERVER_ERROR prewarm_memory" then "free-memory floor"
     else if line.isEmpty then "no reply"
     else s!"refused ({line.take 80})"
 

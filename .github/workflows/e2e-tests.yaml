@@ -126,6 +126,7 @@ jobs:
             {"group":"node-ops-switch-continuation","suites":"node-ops-switch-tmpfs-continuation-delete,node-ops-switch-tmpfs-continuation-cordon-master"},
             {"group":"node-ops-switch-hc-load","suites":"history-continuation-handover-load,history-continuation-handover-load-delayed,history-continuation-handover-load-restart,history-continuation-handover-load-dropped"},
             {"group":"node-ops-switch-hc-load-expired","suites":"history-continuation-handover-load-expired"},
+            {"group":"node-ops-switch-hc-load-swfail","suites":"history-continuation-handover-load-swfail-v2rec-ambiguous,history-continuation-handover-load-swfail-v2rec-unpersisted,history-continuation-handover-load-swfail-promoting-ambiguous,history-continuation-handover-load-swfail-promoting-unpersisted"},
             {"group":"handover-window-measure","suites":"handover-window-pvc,handover-window-tmpfs"},
             {"group":"handover-window-stale-a","suites":"handover-window-sf0-before-fence-report,handover-window-sf0-before-seal,handover-window-sf0-before-v2"},
             {"group":"handover-window-stale-b","suites":"handover-window-sf1-flared,handover-window-sf1b-partial,handover-window-sf1c-sealed"},

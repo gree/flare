@@ -827,7 +827,12 @@ def faultInjectionSuites : List (String × String) :=
   , ("hc-load-delayed", "the successor's commit is held 1 s by a test seam")
   , ("hc-load-restart", "the successor's commit is held 10 s and the continued replica's flared is restarted")
   , ("hc-load-dropped", "the promoting full broadcast to the successor is dropped by a test seam and sent again")
-  , ("hc-load-expired", "the successor's commit is held 45 s by a test seam until the continuation expires") ]
+  , ("hc-load-expired", "the successor's commit is held 45 s by a test seam until the continuation expires")
+    -- a ledger status write inside the window fails once (FLARE_TEST_STATUS_WRITE_FAIL_FILE)
+  , ("hc-load-swfail-v2rec-ambiguous", "the `committingReplicas` write that records V2 reaches the API server but is reported failed (test seam)")
+  , ("hc-load-swfail-v2rec-unpersisted", "the `committingReplicas` write that records V2 is refused (test seam)")
+  , ("hc-load-swfail-promoting-ambiguous", "the `promoting` write before the full V2 send reaches the API server but is reported failed (test seam)")
+  , ("hc-load-swfail-promoting-unpersisted", "the `promoting` write before the full V2 send is refused (test seam)") ]
 
 /-- The class of a test (`c.test` is `s-<scenario slug>`); none = the 2 s gate. -/
 -- limitUs = W = 20 s (NodeOpsSwitch.writeWaitMs)

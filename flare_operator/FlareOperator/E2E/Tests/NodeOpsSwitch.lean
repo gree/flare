@@ -2819,8 +2819,28 @@ def heldCommitBoundExceeded (delaySecs : Nat) : ErrorBound :=
     FLARE_TEST_ARMED_DROP_DIR (history-continuation-handover-load-dropped). -/
 def armedDropDir : String := "/tmp/armed-drop"
 
+/-- The file the operator's FLARE_TEST_STATUS_WRITE_FAIL_FILE names (one line: `PHASE MODE [v2|nov2] [once]`,
+    HandoverDrive.SaveSeam). -/
+def statusWriteFailFile : String := "/tmp/status-write-fail"
+
+/-- Samples every ~100 ms how many serving pods answer `own_role master` (all pods read in parallel): `worst`
+    = the largest count seen on two consecutive samples (one sample alone can straddle a switch: the pods are
+    not read at one instant), `samples` = how many were taken. -/
+private partial def masterSampler (c : Ctx) (stop : IO.Ref Bool) (worst samples : IO.Ref Nat) (prev : Nat := 0) : IO Unit := do
+  if ← stop.get then return
+  let ips := ((← c.pods).getD []).filter (fun p => !p.ip.isEmpty && !p.deleting) |>.map (·.ip)
+  let tasks ← ips.mapM fun ip => IO.asTask (do pure ((← c.stats ip).bind (statOf · "own_role")))
+  let mut n := 0
+  for t in tasks do
+    if let .ok (some "master") ← IO.wait t then n := n + 1
+  samples.modify (· + 1)
+  worst.modify (max · (min n prev))
+  IO.sleep 100
+  masterSampler c stop worst samples n
+
 def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Bool := false)
-    (exceedsBound : Bool := false) (armedDrop : Bool := false) (armedDropNewer : Bool := false) : IO TestResult := do
+    (exceedsBound : Bool := false) (armedDrop : Bool := false) (armedDropNewer : Bool := false)
+    (statusFail : Option String := none) : IO TestResult := do
   let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
   -- fault injection: the operator's next promoting full broadcast (the one
   -- that carries the version the successor was armed for) leaves the
@@ -2834,6 +2854,20 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
     match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"mkdir -p {armedDropDir} && touch {armedDropDir}/arm{touchNewer}"] with
     | .ok _ => pure ()
     | .error e => return .fail s!"could not arm FLARE_TEST_ARMED_DROP_DIR in {opPod}: {e.take 200}"
+  -- status-write failure: the operator's next status write of the named phase (and V2 state) fails once
+  -- (FLARE_TEST_STATUS_WRITE_FAIL_FILE, HandoverDrive.SaveSeam); one master per partition is sampled meanwhile
+  let stopSample ← IO.mkRef false
+  let worstMasters ← IO.mkRef 0
+  let sampleCount ← IO.mkRef 0
+  let sampler ← if statusFail.isSome then some <$> IO.asTask (masterSampler c stopSample worstMasters sampleCount) else pure none
+  if let some line := statusFail then
+    let ns := c.cfg.«namespace»
+    let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
+      | .ok o => pure o.trim | .error _ => pure ""
+    if opPod.isEmpty then return .fail "no operator pod to arm the status-write failure seam in"
+    match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"echo '{line}' > {statusWriteFailFile}"] with
+    | .ok _ => pure ()
+    | .error e => return .fail s!"could not arm FLARE_TEST_STATUS_WRITE_FAIL_FILE in {opPod}: {e.take 200}"
   -- delayed successor: the suite sets the seam env on every flared; the
   -- file makes the successor's commit wait, so the replica commits first and
   -- the validator (2 s) probes a successor still at the old master_id/epoch
@@ -2858,6 +2892,26 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
     (absentChecked := delaySecs == 0 && !restartInWindow)
     (restartWindow := if restartInWindow then some window else none)
   stop.set true
+  stopSample.set true
+  if let some t := sampler then discard <| IO.wait t
+  if let some line := statusFail then
+    if (match r with | .pass => true | _ => false) then
+      let ns := c.cfg.«namespace»
+      let opLog ← match ← kubectl ["logs", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "--since-time", t0, "--tail=-1"] with
+        | .ok o => pure o | .error _ => pure ""
+      let lines := opLog.splitOn "\n"
+      let seam := lines.filter fun l => containsSubstr l "TEST SEAM: the " && containsSubstr l "status write of"
+      let ends := lines.filter fun l => containsSubstr l "HANDOVER" && (containsSubstr l " done in " || containsSubstr l "gave up")
+      let halted := lines.filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
+      c.art "status-write-fail.txt" s!"seam line `{line}`; seam fired {seam.length}x {seam.take 2}; ends {ends.take 2}; halted {halted.take 2}; masters sampled {← sampleCount.get}, worst (two consecutive samples) {← worstMasters.get}"
+      if seam.isEmpty then
+        return .fail s!"the status-write failure seam (`{line}`) never fired: the write inside the window was not exercised"
+      if (← worstMasters.get) > 1 then
+        return .fail s!"two pods answered own_role master on two consecutive samples ({← worstMasters.get} masters) with the status write failing"
+      if ends.isEmpty then
+        return .fail "the handover ended neither done nor cleanly aborted (no ` done in ` / `gave up` line)"
+      if !halted.isEmpty then
+        return .fail s!"the handover was HALTED with the status write failing: {halted.take 2}"
   let restartedPod : Option String ← match restarter with
     | some t => match ← IO.wait t with
       | .ok o => pure o
@@ -3165,6 +3219,37 @@ def continuationLoadDroppedSuite : TestSuite :=
               { name := "the same with a NEWER live map then offered to the successor alone while its armed version is unconfirmed (test seam): the successor hold blocks it (operator log, and the successor's own map version stays below it), the operator reads the successor as undelivered, arms and sends again, only that armed send reaches it, the continuation completes on the continuation epoch (no expiry, no HALTED, no ordinary promotion), 0 write errors, 0 acknowledged writes missing, the master-absent window within the bound",
                 run := continuationLoadTest c (armedDrop := true) (armedDropNewer := true) }] }
 
+/-- history-continuation-handover-load-swfail-*: the same load and delete as history-continuation-handover-load,
+    with the operator's status write of one phase made to fail once (test seam
+    FLARE_TEST_STATUS_WRITE_FAIL_FILE of the operator, inert without its file; HandoverDrive.SaveSeam), inside the
+    master-absent window: `v2rec` = the `committingReplicas` write that records V2, `promoting` = the write before
+    the full V2 send; `ambiguous` = the write reaches the API server but the operator sees a failure, `unpersisted`
+    = the write is refused. Pass: the seam fired, 0 acknowledged writes missing, 0 write errors, at most one pod
+    answering own_role master on any two consecutive samples, the handover ended done (or cleanly aborted), no
+    HALTED. Latency is judged as fault injection (`faultInjectionSuites`, slugs `hc-load-swfail-*`). -/
+def continuationLoadStatusFailSuite (slug : String) (seamLine : String) : TestSuite :=
+  let cfg := { cfgOf s!"node-hc-sw-{slug}" true false with
+    replicas := 3,
+    operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_TEST_STATUS_WRITE_FAIL_FILE", statusWriteFailFile)] }
+  let c : Ctx := { cfg, suite := s!"history-continuation-handover-load-swfail-{slug}", test := s!"hc-load-swfail-{slug}" }
+  { name := s!"history-continuation-handover-load-swfail-{slug}"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [{ name := s!"kubectl delete pod of the MASTER under a write load with the operator's status write `{seamLine}` failing once inside the master-absent window: no V2 the ledger does not name, at most one master at every sample, 0 acknowledged writes missing, 0 write errors, the handover ends done or aborted cleanly",
+                run := continuationLoadTest c (statusFail := some seamLine) }] }
+
+def continuationLoadStatusFailSuites : List TestSuite :=
+  [ continuationLoadStatusFailSuite "v2rec-ambiguous" "committingReplicas ambiguous v2 once",
+    continuationLoadStatusFailSuite "v2rec-unpersisted" "committingReplicas unpersisted v2 once",
+    continuationLoadStatusFailSuite "promoting-ambiguous" "promoting ambiguous once",
+    continuationLoadStatusFailSuite "promoting-unpersisted" "promoting unpersisted once" ]
+
 /-- node-ops-switch-tmpfs-continuation-cordon-master: C1 (cordon + drain of
     the master's worker, the node guard and the cordon move) with three
     copies and the continuation on: the C1 verdict and no rebuild of the
@@ -3203,6 +3288,6 @@ def switchSuites : List TestSuite :=
     -- local volume, reseed when only another zone has a free node
     ++ [scenarioSuite .cordonKeepZone .pvcZone, scenarioSuite .cordonZoneHold .pvcZone,
         scenarioSuite .cordonPinned .pvcStatic, scenarioSuite .cordonReseed .pvcZoneDyn]
-    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite]
+    ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite] ++ continuationLoadStatusFailSuites
 
 end FlareOperator.E2E.Tests.NodeOpsSwitch

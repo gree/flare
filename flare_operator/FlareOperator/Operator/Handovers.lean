@@ -19,6 +19,20 @@ open FlareOperator.Metrics.Prometheus
 open FlareOperator.Metrics.HttpServer
 open FlareOperator.Health.HealthCheck
 
+/-- A prewarm that ended (or was refused): the operator log, a Kubernetes Event and the metric say "warmed" or
+    "not warmed (reason)" — a run that read nothing is never reported as a success. -/
+def prewarmEventBoundMs : Nat := 1000
+
+/-- The Event is best effort and bounded: an API that stops answering must not hold the handover (pre-drain, V1)
+    past the prewarm's own bound. `kubectlCmd` is a test seam. -/
+def reportPrewarmOutcome (crName ns : String) (partition : Nat) (successor : String) (o : HandoverDrive.PrewarmOutcome)
+    (kubectlCmd : String := "kubectl") : IO Unit := do
+  notePrewarmOutcome o.metricReason
+  let msg := s!"p{partition} successor {successor}: prewarm {o.describe}"
+  IO.eprintln s!"[flare-operator] HANDOVER p{partition} PREWARM RESULT {msg}"
+  Bridge.emitEvent crName ns (match o with | .warmed _ none => "FlarePrewarmWarmed" | .warmed _ _ => "FlarePrewarmPartial" | .notWarmed _ => "FlarePrewarmNotWarmed") msg
+    (match o with | .warmed _ none => false | _ => true) (some prewarmEventBoundMs) kubectlCmd
+
 /-- The recorded (authoritative) history of partition `p`, from the loaded
     store: what "the same history" means for a lagging copy. -/
 def recordedHistory (p : Int) : IO (Option (String × String)) := do
@@ -186,6 +200,18 @@ def podCmdOf (key ns cmd : String) : IO (Option String) := do
   match ← Bridge.queryPodStats (extractPodName key) ns cmd with
   | .ok out => pure (if statsReplyComplete out then some out else none)
   | .error _ => pure none
+
+/-- `podCmdOf` with a deadline of its own (the whole exec ends within `timeoutMs`; none = no answer in time). -/
+def podCmdBounded (key ns cmd : String) (timeoutMs : Nat) : IO (Option String) := do
+  match ← Bridge.queryPodStatsBounded (extractPodName key) ns cmd timeoutMs with
+  | .ok out => pure (if HandoverDrive.prewarmReplyComplete out then some out else none)
+  | .error _ => pure none
+
+/-- The prewarm RPCs to `key` as the stop phase sees them (real clock, real sleep). -/
+def prewarmEnvOf (key ns : String) : HandoverDrive.PrewarmEnv IO where
+  rpc := fun ms cmd => podCmdBounded key ns cmd ms
+  nowMs := IO.monoMsNow
+  sleepMs := fun ms => IO.sleep ms.toUInt32
 
 /-- Runs `f` on every element at once (one task each) and returns the results
     in the order of `xs`; the exec calls of different pods do not depend on
@@ -1732,6 +1758,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- (successor, version): the one map a held successor is sent (own sends)
     let mut ownSends : List (String × Nat) := []
     let mut transit := false
+    prewarmIssuedRef.modify (·.filter fun (p, k, _) => led.entries.any fun e => e.partition == p && e.successor == k && e.phase == .requested)
     -- (P-A) entries that ended this tick aborted / rolling back after V1: the
     -- records a prepare may have left go under the derived handover id, after
     -- this tick's map is out
@@ -2048,6 +2075,66 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if let some v := (Lean.Json.parse e.fencedBy).toOption.bind HandoverFence.FencedBy.fromJson? |>.bind (fun f => HandoverFence.parseValue? f.value) then
           Fence.finish crName ns v.approvalId
         fenceFinishedRef.modify (e.hid :: ·)
+      -- SUCCESSOR PREWARM (docs/switch-latency-analysis.md, improvement 2): a PLANNED handover (every ledger
+      -- entry is one; a failover has none) asks the successor to read its hot files into the page cache
+      -- BEFORE V1, and waits for it at most prewarmBoundMs; on a timeout it goes on and the successor is
+      -- as warm as it got (the window is never longer for it). Reads and the wait are in `requested`, so
+      -- the old master keeps serving; the FSM is not stepped meanwhile (V1 is the step that ends `requested`).
+      if e.phase == .requested && succEligible && succR3 && succBinding.isSome && oldSameProcess then
+        let mine := (← prewarmIssuedRef.get).find? fun (p, k, _) => p == e.partition && k == e.successor
+        let issuedMs := mine.bind (·.2.2)
+        let unavailable := mine.isSome && issuedMs.isNone
+        -- every RPC has a deadline of its own, never past what is left of the bound it belongs to: a flared that
+        -- hangs cannot hold the tick (or V1) for kubectl's 30 s wall
+        let reply ← match issuedMs with
+          | some t0 =>
+            match HandoverDrive.prewarmRpcDeadline (HandoverDrive.prewarmBoundMs - ((← IO.monoMsNow) - t0)) HandoverDrive.prewarmRpcCapMs with
+            | some d => podCmdBounded e.successor ns HandoverDrive.prewarmStatusCmd d
+            | none => pure none
+          | none => pure none
+        let finished := HandoverDrive.prewarmFinished (reply.bind HandoverDrive.prewarmState)
+        let setIssued := fun (v : Option Nat) =>
+          prewarmIssuedRef.modify fun l => (e.partition, e.successor, v) :: l.filter fun (p, _, _) => p != e.partition
+        match HandoverDrive.prewarmStep true e.phase unavailable issuedMs finished now HandoverDrive.prewarmBoundMs with
+        | .issue =>
+          let r ← podCmdBounded e.successor ns HandoverDrive.prewarmCmd HandoverDrive.prewarmRpcCapMs
+          let st := r.bind HandoverDrive.prewarmState
+          if st == some "running" || HandoverDrive.prewarmFinished st then
+            setIssued (some now)
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM issued to {e.successor} before V1 (bound {HandoverDrive.prewarmBoundMs} ms): {HandoverDrive.prewarmSummary r}"
+            out := { entries := out.entries ++ [e] }
+            transit := true
+            continue
+          else
+            setIssued none
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM not started on {e.successor} ({HandoverDrive.prewarmSummary r}); V1 is not delayed"
+            reportPrewarmOutcome crName ns e.partition e.successor (.notWarmed (HandoverDrive.prewarmRefusal r))
+        | .wait =>
+          out := { entries := out.entries ++ [e] }
+          transit := true
+          continue
+        | .proceed =>
+          if let some t0 := issuedMs then
+            -- timed out: stop the run, and send V1 only after the stop is OBSERVED (flared's cancel returns once
+            -- the worker has stopped; the status is polled for at most prewarmStopBoundMs). Past the bound V1 goes
+            -- on, logged and counted: at most the one chunk already being read can overlap the window.
+            let mut last := reply
+            let mut stopped := finished
+            let mut waited := 0
+            if !finished then
+              let res ← HandoverDrive.prewarmStopPhase (prewarmEnvOf e.successor ns)
+                HandoverDrive.prewarmStopBoundMs HandoverDrive.prewarmStopPollMs
+              if res.last.isSome then last := res.last
+              stopped := res.stopped
+              waited := res.waited
+            IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM {if finished then "finished" else "TIMED OUT (cancelled)"} after {now - t0} ms (since start {now - e.startedMs} ms), V1 follows: {HandoverDrive.prewarmSummary last}"
+            if !stopped then
+              prewarmStopUnconfirmedRef.modify (· + 1)
+              IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM STOP NOT CONFIRMED on {e.successor} within {HandoverDrive.prewarmStopBoundMs} ms (waited {waited} ms); V1 goes on, at most one chunk read (256 KB) can overlap the window"
+            else if !finished then
+              IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM stop confirmed on {e.successor} after {waited} ms"
+            reportPrewarmOutcome crName ns e.partition e.successor (HandoverDrive.prewarmOutcome last)
+            setIssued none
       -- PRE-DRAIN: a V1 about to start (the step would send it) waits, outside
       -- the master-absent window and while the old master keeps serving, for
       -- its backlog of forwards to the successor (a successor just recreated

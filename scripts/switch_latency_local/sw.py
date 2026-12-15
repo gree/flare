@@ -104,6 +104,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--evict-successor", type=int, default=1)
     ap.add_argument("--warm", type=int, default=60)
+    ap.add_argument("--flared", default="")  # flared binary (default: BIN/flared)
+    ap.add_argument("--prewarm", type=int, default=0)  # 1: `prewarm start` on the successor before the switch, waited for
+    ap.add_argument("--prewarm-mb", type=int, default=0)  # budget (0 = flared's default: the block cache size)
+    ap.add_argument("--prewarm-kbps", type=int, default=0)  # rate (0 = flared's default 51200)
+    ap.add_argument("--prewarm-bound", type=int, default=60)  # the operator's bound on the wait, s
+    ap.add_argument("--no-restart", type=int, default=0)  # leave the old master down: the new master's own reads only (no rebuild)
     ap.add_argument("--evict-all", type=int, default=0)  # keep the page cache of both data dirs empty (cache << data)
     a = ap.parse_args()
 
@@ -178,12 +184,13 @@ server-port = {ip}
 thread-pool-size = 8
 """)
         wait_for(lambda: rpc(ip, "stats", until=("END\r\n",)), "flarei")
-        start("A", os.path.join(BIN, "flared"), nodeconf(ap_))
+        flared_bin = a.flared or os.path.join(BIN, "flared")
+        start("A", flared_bin, nodeconf(ap_))
         wait_for(lambda: stats(ap_), "A")
         if True:
             rpc(ip, f"node role 127.0.0.1 {ap_} master 1 0", until=("OK\r\n", "ERROR"))
         time.sleep(2)
-        start("B", os.path.join(BIN, "flared"), nodeconf(bp))
+        start("B", flared_bin, nodeconf(bp))
         wait_for(lambda: stats(bp), "B")
         if True:
             rpc(ip, f"node role 127.0.0.1 {bp} slave 1 0", until=("OK\r\n", "ERROR"))
@@ -354,6 +361,53 @@ thread-pool-size = 8
         print(f"# pre {a.pre}s", flush=True)
         time.sleep(a.pre)
 
+        def finish():
+            with open(a.out + ".io.csv", "w") as f:
+                f.write("t,A_read_bytes,A_write_bytes,A_rchar,B_read_bytes,B_write_bytes,B_rchar\n")
+                for r in iolog:
+                    f.write(",".join(str(x) if not isinstance(x, float) else "%.1f" % x for x in r) + "\n")
+            try:
+                meta["statsA"] = stats(ap_)
+            except Exception:
+                meta["statsA"] = {}
+            meta["statsB"] = stats(bp)
+            # log lines of interest
+            for n in ("A", "B"):
+                try:
+                    txt = open(os.path.join(work, n, "stderr.log"), errors="replace").read()
+                except Exception:
+                    txt = ""
+                meta["log_" + n] = [l for l in txt.splitlines() if any(k in l for k in (
+                    "snapshot", "staged", "reconstruction", "bwlimit", "switch")) ][-40:]
+            with open(a.out + ".csv", "w") as f:
+                f.write("t,lat_ms,write,port,ok\n")
+                for (ts, lat, w, port, ok) in sorted(recs):
+                    f.write("%.4f,%.3f,%d,%d,%d\n" % (ts - origin[0], lat, w, port, ok))
+            json.dump(meta, open(a.out + ".json", "w"), indent=1, default=str)
+            print("# done; records", len(recs), flush=True)
+
+        # ---- successor prewarm (what the operator does before V1 of a planned handover) ----
+        if a.prewarm:
+            def pw_stats():
+                o = rpc(bp, "prewarm status", until=("END\r\n", "ERROR"))
+                return {l.split()[1]: l.split()[2] for l in o.splitlines() if l.startswith("STAT prewarm_")}
+            tp = time.time()
+            o = rpc(bp, "prewarm start %d %d %d" % (a.prewarm_mb, a.prewarm_bound * 1000, a.prewarm_kbps), until=("END\r\n", "ERROR"))
+            print("# prewarm start:", o.replace("\r\n", " | "), flush=True)
+            st = {}
+            while time.time() - tp < a.prewarm_bound:
+                st = pw_stats()
+                if st.get("prewarm_state") in ("done", "aborted"):
+                    break
+                time.sleep(0.5)
+            if st.get("prewarm_state") not in ("done", "aborted"):
+                rpc(bp, "prewarm cancel", until=("END\r\n", "ERROR"))
+                st = pw_stats()
+                st["timed_out"] = "1"
+            meta["prewarm"] = st
+            meta["prewarm_wait_s"] = time.time() - tp
+            print("# prewarm took %.1f s: %s" % (meta["prewarm_wait_s"], st), flush=True)
+
         # ---- switch: A down -> B master; then A comes back as slave (rebuild from B) ----
         sw0 = time.time()
         # planned switch: SIGTERM the master (flared tells flarei: node shutdown -> B promoted),
@@ -367,7 +421,18 @@ thread-pool-size = 8
         wait_for(b_master, "B master", timeout=120, step=0.1)
         meta["b_master_s"] = time.time() - sw0
         print("# B master after %.2f s (A stopped after %.2f s)" % (meta["b_master_s"], meta["a_stop_s"]), flush=True)
-        start("A", os.path.join(BIN, "flared"), nodeconf(ap_))
+        if a.no_restart:
+            ports[:] = [bp]		# the load goes to the new master only; A stays down (no rebuild reads on B)
+            meta["a_up_s"] = None
+            meta["switch_t"] = sw0 - origin[0]
+            tend = time.time() + a.post
+            while time.time() < tend:
+                time.sleep(1)
+            stop.set()
+            [t.join() for t in ths]
+            finish()
+            return
+        start("A", flared_bin, nodeconf(ap_))
         wait_for(lambda: stats(ap_), "A restarted", timeout=300, step=0.5)
         meta["a_up_s"] = time.time() - sw0
         wait_for(lambda: f"STAT 127.0.0.1:{ap_}:state active" in nodes_out(), "A proxy active", timeout=120, step=0.2)
@@ -392,26 +457,7 @@ thread-pool-size = 8
         stop.set()
         [t.join() for t in ths]
         meta["events"] = events
-        with open(a.out + ".io.csv", "w") as f:
-            f.write("t,A_read_bytes,A_write_bytes,A_rchar,B_read_bytes,B_write_bytes,B_rchar\n")
-            for r in iolog:
-                f.write(",".join(str(x) if not isinstance(x, float) else "%.1f" % x for x in r) + "\n")
-        meta["statsA"] = stats(ap_)
-        meta["statsB"] = stats(bp)
-        # log lines of interest
-        for n in ("A", "B"):
-            try:
-                txt = open(os.path.join(work, n, "stderr.log"), errors="replace").read()
-            except Exception:
-                txt = ""
-            meta["log_" + n] = [l for l in txt.splitlines() if any(k in l for k in (
-                "snapshot", "staged", "reconstruction", "bwlimit", "switch")) ][-40:]
-        with open(a.out + ".csv", "w") as f:
-            f.write("t,lat_ms,write,port,ok\n")
-            for (ts, lat, w, port, ok) in sorted(recs):
-                f.write("%.4f,%.3f,%d,%d,%d\n" % (ts - origin[0], lat, w, port, ok))
-        json.dump(meta, open(a.out + ".json", "w"), indent=1, default=str)
-        print("# done; records", len(recs), flush=True)
+        finish()
     finally:
         cleanup()
 

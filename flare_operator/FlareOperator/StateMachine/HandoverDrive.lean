@@ -886,4 +886,217 @@ structure ReleaseDue where
     exact armed map. -/
 def pendingGraceMs : Nat := 30000
 
+-- ═══════════════════════════════════════════════════════════════════════
+-- SUCCESSOR PREWARM (docs/switch-latency-analysis.md, improvement 2)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- How long a planned handover waits, before V1, for the successor's page
+    cache to be warmed (flared `prewarm`). On expiry the handover goes on
+    with the successor as warm as it got: the window never grows by it. -/
+def prewarmBoundMs : Nat := 60000
+
+/-- flared's own deadline of the run: the wait's bound, so a run the operator
+    stopped following ends by itself at the same time. Budget 0 = flared's
+    default (the block cache size, capped by free memory); the rate is flared's
+    default (50 MB/s). -/
+def prewarmCmd : String := s!"prewarm start 0 {prewarmBoundMs}"
+def prewarmStatusCmd : String := "prewarm status"
+def prewarmCancelCmd : String := "prewarm cancel"
+
+/-- `idle` / `running` / `done` / `aborted`; none = no such line (an old
+    flared that answers `ERROR`, an unreadable reply). -/
+def prewarmState (out : String) : Option String := statLine out "prewarm_state"
+
+/-- The run is over (done or aborted: either way flared reads nothing more). -/
+def prewarmFinished (state : Option String) : Bool := state == some "done" || state == some "aborted"
+
+/-- One line for the handover log: what the run did (from a `prewarm status` / `cancel` reply). -/
+def prewarmSummary (out : Option String) : String :=
+  match out with
+  | none => "no reply"
+  | some o =>
+    let g := fun (k : String) => (statLine o s!"prewarm_{k}").getD "?"
+    s!"{g "state"}/{g "reason"}, read {g "bytes_read"} B, already cached {g "bytes_skipped_cached"} B, budget {g "bytes_budget"} B, files {g "files_done"}/{g "files_total"} ({g "files_missing"} gone), rate {g "rate_kbps"} KB/s, flared elapsed {g "elapsed_ms"} ms"
+
+/-- What a prewarm that has ended achieved. `warmed`: it brought bytes into the page cache (bytes read > 0; an
+    aborted run that read some is `warmed` too, with its stop reason in the label). `notWarmed reason`: it read
+    NOTHING (bytes = 0), and `reason` says why: `budget`, `free-memory floor`, `memory unobservable`,
+    `already cached`, `no files`, `files gone`, `stopped before reading (cancelled|deadline)`, `unsupported`,
+    `refused (what flared answered)`, `no reply`. The operator log, the Event and the metric say
+    "not warmed (reason)" for it, never "finished" as for a success. -/
+inductive PrewarmOutcome
+  | warmed (bytes : Nat) (stopped : Option String)
+  | notWarmed (reason : String)
+  deriving BEq, Repr
+
+/-- A complete reply of a prewarm RPC: a stats-style reply ends with `END`; a refusal is ONE line `ERROR`,
+    `SERVER_ERROR ...` or `CLIENT_ERROR ...` without `END` (E2E 49493473767: requiring `END` turned every refusal,
+    `prewarm_memory` included, into "no reply"). -/
+def prewarmReplyComplete (out : String) : Bool :=
+  let lines := ((out.replace "\r" "").splitOn "\n").map (·.trim) |>.filter (· != "")
+  lines.any (· == "END") ||
+    (match lines.head? with
+     | some l => l == "ERROR" || l.startsWith "ERROR " || l.startsWith "SERVER_ERROR " || l.startsWith "CLIENT_ERROR "
+     | none => false)
+
+/-- The reason of a refused `prewarm start` (`SERVER_ERROR prewarm_no_files`, `CLIENT_ERROR ...`, an old flared's
+    `ERROR`) or of no reply at all. -/
+def prewarmRefusal (out : Option String) : String :=
+  match out with
+  | none => "no reply"
+  | some o =>
+    let t := (o.replace "\r" "").trim
+    let line := (t.splitOn "\n").headD ""
+    if line == "ERROR" || line.startsWith "ERROR " then "refused (no prewarm command: older flared)"
+    else if line.startsWith "SERVER_ERROR prewarm_no_files" then "no files"
+    else if line.startsWith "SERVER_ERROR prewarm_memory_unknown" then "memory unobservable"
+    else if line == "SERVER_ERROR prewarm_memory" then "free-memory floor"
+    else if line.isEmpty then "no reply"
+    else s!"refused ({line.take 80})"
+
+/-- Classify the reply of `prewarm status` / `cancel` of an ENDED run (state done or aborted). A reply that is not
+    an ended run's is `notWarmed` with what it is (`running`, `idle`, `no reply`): it is not a success. -/
+def prewarmOutcome (out : Option String) : PrewarmOutcome :=
+  match out with
+  | none => .notWarmed "no reply"
+  | some o =>
+    let n := fun (k : String) => ((statLine o s!"prewarm_{k}").bind (·.toNat?)).getD 0
+    let state := (prewarmState o).getD "?"
+    let reason := (statLine o "prewarm_reason").getD "none"
+    if state != "done" && state != "aborted" then
+      if state == "?" then .notWarmed (prewarmRefusal out) else .notWarmed s!"not finished ({state})"
+    else if n "bytes_read" > 0 then
+      .warmed (n "bytes_read") (if state == "aborted" then some reason else none)
+    else if reason == "budget" then .notWarmed "budget"
+    else if reason == "memory" then .notWarmed "free-memory floor"
+    else if reason == "memory_unknown" then .notWarmed "memory unobservable"
+    else if reason == "unsupported" then .notWarmed "unsupported"
+    else if reason == "cancelled" || reason == "deadline" then .notWarmed s!"stopped before reading ({reason})"
+    else if n "files_total" == 0 then .notWarmed "no files"
+    else if n "bytes_skipped_cached" > 0 then .notWarmed "already cached"
+    else if n "files_missing" >= n "files_total" then .notWarmed "files gone"
+    else .notWarmed s!"nothing read ({reason})"
+
+/-- The metric label of an outcome: a bounded set, never free text. -/
+def PrewarmOutcome.metricReason : PrewarmOutcome → String
+  | .warmed _ _ => "warmed"
+  | .notWarmed r =>
+    if r == "budget" then "budget"
+    else if r == "free-memory floor" then "memory_floor"
+    else if r == "memory unobservable" then "memory_unknown"
+    else if r == "already cached" then "already_cached"
+    else if r == "no files" then "no_files"
+    else if r == "files gone" then "files_gone"
+    else if r.startsWith "refused" then "refused"
+    else if r == "no reply" then "no_reply"
+    else if r.startsWith "stopped" then "stopped"
+    else "other"
+
+/-- The log / Event line: `warmed N B` or `not warmed (reason)`. -/
+def PrewarmOutcome.describe : PrewarmOutcome → String
+  | .warmed b none => s!"warmed, {b} B read into the page cache"
+  | .warmed b (some why) => s!"partly warmed, {b} B read, stopped: {why}"
+  | .notWarmed r => s!"not warmed ({r}): nothing was read into the page cache"
+
+/-- Nothing of the run reads any more: it finished, was stopped, or never ran. -/
+def prewarmStopped (state : Option String) : Bool := prewarmFinished state || state == some "idle"
+
+/-- How long, after `prewarm cancel`, the operator waits to observe the stop before V1 goes on anyway, and how
+    often it asks. flared's cancel itself returns once the run has stopped (≤ 1.5 s), so this is the second
+    line; the worker checks the flag before every read and its throttle sleep is cut short by the cancel. -/
+def prewarmStopBoundMs : Nat := 2000
+def prewarmStopPollMs : Nat := 100
+
+inductive PrewarmStopStep
+  | stopped   -- observed done / aborted / idle: V1 may go
+  | poll      -- not observed yet, bound not reached: ask again
+  | giveUp    -- bound passed without observing the stop: V1 goes on, logged and counted
+  deriving Repr, BEq
+
+/-- The decision after a `prewarm cancel`: V1 is not sent until the stop is observed or `boundMs` has passed
+    since the cancel was sent (`waitedMs`). An unreadable reply is "not observed". -/
+def prewarmStopStep (state : Option String) (waitedMs boundMs : Nat) : PrewarmStopStep :=
+  if prewarmStopped state then .stopped
+  else if waitedMs >= boundMs then .giveUp else .poll
+
+/-- The longest a single prewarm RPC (`start`, and the `status` of the wait) may take: each is one `kubectl exec`,
+    and without a deadline of its own it would run to the 30 s outer wall of `kubectl`. -/
+def prewarmRpcCapMs : Nat := 3000
+
+/-- The deadline of one prewarm RPC: the cap, and never more than what is left of the bound it belongs to
+    (`remainingMs`). None = nothing is left: the RPC is not made. -/
+def prewarmRpcDeadline (remainingMs capMs : Nat) : Option Nat :=
+  if remainingMs == 0 then none else some (min capMs remainingMs)
+
+/-- What the prewarm RPCs need of the world, so the stop phase can be run on a model: `rpc timeoutMs cmd` is
+    one RPC to the successor that must return within `timeoutMs` (none = no answer in time / unreadable). -/
+structure PrewarmEnv (m : Type → Type) where
+  rpc : Nat → String → m (Option String)
+  nowMs : m Nat
+  sleepMs : Nat → m Unit
+
+structure PrewarmStopResult where
+  /-- the stop was observed within the bound -/
+  stopped : Bool
+  /-- the last reply that arrived within the bound -/
+  last : Option String
+  /-- ms from the cancel to the end of the phase -/
+  waited : Nat
+  deriving Repr
+
+/-- The stop phase after a timed-out prewarm: `prewarm cancel`, then `prewarm status` every `pollMs`, until the
+    stop is observed or `boundMs` has passed since the cancel was issued. EVERY RPC gets the time that is left of
+    the bound as its deadline, so the whole phase ends within `boundMs` (the runner's budget includes the kill grace and the spawn/reap) even
+    when the successor never answers; a reply that arrives after the bound is ignored; no answer within it is
+    "stop not confirmed" (the caller logs and counts it, and V1 goes on). `fuel` only bounds the loop. -/
+def prewarmStopPhase {m : Type → Type} [Monad m] (env : PrewarmEnv m) (boundMs pollMs : Nat)
+    (fuel : Nat := 1000) : m PrewarmStopResult := do
+  let t0 ← env.nowMs
+  -- an answer counts only when it came back inside the bound
+  let ask := fun (cmd : String) => do
+    let now ← env.nowMs
+    match prewarmRpcDeadline (boundMs - (now - t0)) boundMs with
+    | none => pure none
+    | some d =>
+      let r ← env.rpc d cmd
+      let now2 ← env.nowMs
+      pure (if now2 - t0 > boundMs then none else r)
+  let mut last : Option String := none
+  let mut stopped := false
+  let c ← ask prewarmCancelCmd
+  if c.isSome then last := c
+  stopped := prewarmStopped (c.bind prewarmState)
+  let mut n := 0
+  while !stopped && n < fuel do
+    n := n + 1
+    let waited := (← env.nowMs) - t0
+    if waited >= boundMs then break
+    env.sleepMs (min pollMs (boundMs - waited))
+    let r ← ask prewarmStatusCmd
+    if r.isSome then last := r
+    stopped := prewarmStopped (r.bind prewarmState)
+  let waited := (← env.nowMs) - t0
+  pure { stopped := stopped, last := last, waited := waited }
+
+inductive PrewarmStep
+  | issue     -- send `prewarm start` to the successor now
+  | wait      -- running: V1 is not sent yet
+  | proceed   -- nothing to wait for: V1 may go
+  deriving Repr, BEq
+
+/-- What the handover does about the prewarm this tick.
+    * only a PLANNED handover prewarms (`planned`: the ledger's entries — a
+      failover has none and never reaches here), and only before V1
+      (`phase = requested`): once the demote is out nothing waits for a cache;
+    * the command is issued once (`issuedMs`), then waited for until the run
+      is `finished` or `boundMs` has passed since it was issued;
+    * a successor that cannot be asked (`unavailable`: no `prewarm` op, the
+      reply unreadable, the switch off) proceeds at once. -/
+def prewarmStep (planned : Bool) (phase : Handover.Phase) (unavailable : Bool)
+    (issuedMs : Option Nat) (finished : Bool) (nowMs boundMs : Nat) : PrewarmStep :=
+  if !planned || phase != .requested || unavailable then .proceed
+  else match issuedMs with
+    | none => .issue
+    | some t0 => if finished || nowMs >= t0 + boundMs then .proceed else .wait
+
 end FlareOperator.HandoverDrive

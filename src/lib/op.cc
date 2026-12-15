@@ -26,6 +26,8 @@
  *
  *	$Id$
  */
+#include <time.h>
+
 #include "op.h"
 #include "binary_request_header.h"
 #include "binary_response_header.h"
@@ -50,7 +52,14 @@ op::op(shared_connection c, string ident, binary_header::opcode opcode):
 		_proxy_request(false),
 		_shutdown_request(false),
 		_result(result_none),
-		_result_message("") {
+		_result_message(""),
+		_arrival_ms(monotonic_now_ms()) {
+}
+
+uint64_t op::monotonic_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 /**

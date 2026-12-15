@@ -1500,21 +1500,25 @@ namespace {
  *	a read that has no master to go to: wait (once per read, up to
  *	_master_wait_ms in all) for the next map; true = decide the read again
  */
-bool cluster::_read_wait_for_master(uint64_t generation, bool& waiting, uint64_t& deadline, int n, const string& key) {
-	if (this->_master_wait_ms <= 0) {
+bool cluster::_read_wait_for_master(uint64_t generation, bool& waiting, uint64_t deadline, bool& expired, int n, const string& key) {
+	if (this->_master_wait_ms <= 0 || deadline == 0) {
 		return false;
 	}
 	const uint64_t now = monotonic_ms();
 	if (!waiting) {
 		waiting = true;
-		deadline = now + (uint64_t)this->_master_wait_ms;
 		stats_object->increment_reads_waited_for_master();
 	}
 	if (now >= deadline || !this->wait_map_change(generation, deadline)) {
-		log_warning("read: no master for partition %d within %d msec (key=%s) -> error", n, this->_master_wait_ms, key.c_str());
+		expired = true;
+		log_warning("read: no master for partition %d within %d msec of arrival (key=%s) -> error", n, this->_master_wait_ms, key.c_str());
 		return false;
 	}
 	return true;
+}
+
+uint64_t cluster::request_deadline(const op* o) const {
+	return this->_master_wait_ms > 0 ? o->arrival_ms() + (uint64_t)this->_master_wait_ms : 0;
 }
 
 bool cluster::wait_map_change(uint64_t seen, uint64_t deadline_ms) {
@@ -1579,15 +1583,46 @@ void cluster::write_section_enter() {
 	}
 }
 
+namespace {
+	// a shared take of the lock waiting at most left_ms; 0 = taken
+	int write_section_timed_rdlock(pthread_rwlock_t* l, uint64_t left_ms) {
+		struct timespec ts;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+		clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+		ts.tv_sec += left_ms / 1000;
+		ts.tv_nsec += (left_ms % 1000) * 1000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+		return pthread_rwlock_clockrdlock(l, CLOCK_MONOTONIC, &ts);
+#else
+		return pthread_rwlock_timedrdlock(l, &ts);
+#endif
+	}
+}
+
 bool cluster::write_section_enter_until(uint64_t deadline_ms) {
 	if (deadline_ms == 0) {
 		this->write_section_enter();
 		return true;
 	}
+	const uint64_t now = monotonic_ms();
+	const uint64_t left_ms = deadline_ms > now ? deadline_ms - now : 0;
 	int i = write_section_slot(this, true);
 	if (i < 0) {
-		// no slot to count in: same fail-safe as write_section_enter, untimed
-		this->write_section_enter();
+		// no slot to count in (more instances at once than slots): the take is
+		// still bounded by the deadline, never the untimed one. It is counted
+		// as an overflow entry, released by the matching leave that finds no slot.
+		log_err("write section: more than %d cluster instances entered by one thread", write_section_slots);
+		if (write_section_timed_rdlock(&this->_mutex_write_section, left_ms) != 0) {
+			return false;
+		}
+		write_section_overflow++;
 		return true;
 	}
 	if (write_section_depth[i] > 0) {
@@ -1595,29 +1630,7 @@ bool cluster::write_section_enter_until(uint64_t deadline_ms) {
 		write_section_depth[i]++;
 		return true;
 	}
-	const uint64_t now = monotonic_ms();
-	const uint64_t left_ms = deadline_ms > now ? deadline_ms - now : 0;
-	struct timespec ts;
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	ts.tv_sec += left_ms / 1000;
-	ts.tv_nsec += (left_ms % 1000) * 1000000L;
-	if (ts.tv_nsec >= 1000000000L) {
-		ts.tv_sec++;
-		ts.tv_nsec -= 1000000000L;
-	}
-	const int r = pthread_rwlock_clockrdlock(&this->_mutex_write_section, CLOCK_MONOTONIC, &ts);
-#else
-	clock_gettime(CLOCK_REALTIME, &ts);
-	ts.tv_sec += left_ms / 1000;
-	ts.tv_nsec += (left_ms % 1000) * 1000000L;
-	if (ts.tv_nsec >= 1000000000L) {
-		ts.tv_sec++;
-		ts.tv_nsec -= 1000000000L;
-	}
-	const int r = pthread_rwlock_timedrdlock(&this->_mutex_write_section, &ts);
-#endif
-	if (r != 0) {
+	if (write_section_timed_rdlock(&this->_mutex_write_section, left_ms) != 0) {
 		write_section_owner[i] = NULL;
 		return false;
 	}
@@ -2226,8 +2239,12 @@ cluster::proxy_request cluster::pre_proxy_read(op_proxy_read* op, storage::entry
 	// up to _master_wait_ms, and is decided again from the start. Answered as
 	// a miss instead, a key that exists looked absent for the whole handover
 	// (998dc30 copy-identity 11: ~4.5 s of misses on both slaves).
-	uint64_t read_wait_deadline = 0;
+	// W counts from the request's arrival here too (the same op::arrival_ms as a
+	// write): one deadline for the wait for a master, for a read source and,
+	// in the op, for the answer of a forward. 0 = W off.
+	const uint64_t read_wait_deadline = this->request_deadline(op);
 	bool read_waiting = false;
+	bool read_expired = false;
 read_retry:
 	const uint64_t read_generation = this->get_map_generation();
 	partition p;
@@ -2284,8 +2301,11 @@ read_retry:
 
 	// select one (rand() will do)
 	if (p.balance.size() == 0 && !follow_proxy_to_master && !source_gated) {
-		if (p.master.node_key.empty() && this->_read_wait_for_master(read_generation, read_waiting, read_wait_deadline, n, e.key)) {
+		if (p.master.node_key.empty() && this->_read_wait_for_master(read_generation, read_waiting, read_wait_deadline, read_expired, n, e.key)) {
 			goto read_retry;
+		}
+		if (read_expired) {
+			return proxy_request_error_deadline;
 		}
 		log_err("no node is available for this partition (all balances are set to 0)", 0);
 		if (!read_trace_prefix().empty()) this->_trace_read(e.key, conn, via, "error", "no_balance", p, n, "", describe_follow(follow_read ? &follow_seen : NULL));
@@ -2298,8 +2318,11 @@ read_retry:
 		// started with), never another replica
 		node_key = this->get_partition_master_key(n);
 		if (node_key.empty() || node_key == this->_node_key) {
-			if (this->_read_wait_for_master(read_generation, read_waiting, read_wait_deadline, n, e.key)) {
+			if (this->_read_wait_for_master(read_generation, read_waiting, read_wait_deadline, read_expired, n, e.key)) {
 				goto read_retry;
+			}
+			if (read_expired) {
+				return proxy_request_error_deadline;
 			}
 			if (!read_trace_prefix().empty()) this->_trace_read(e.key, conn, via, "error", "source_unverified_no_master", p, n, "", describe_follow(follow_read ? &follow_seen : NULL) + describe_source(read_source));
 			return proxy_request_error_partition;
@@ -2308,8 +2331,11 @@ read_retry:
 		// Do not select this stale replica again from an old balance map.
 		// Keep its Slave role so the follower can continue catching up.
 		if (p.master.node_key.empty()) {
-			if (this->_read_wait_for_master(read_generation, read_waiting, read_wait_deadline, n, e.key)) {
+			if (this->_read_wait_for_master(read_generation, read_waiting, read_wait_deadline, read_expired, n, e.key)) {
 				goto read_retry;
+			}
+			if (read_expired) {
+				return proxy_request_error_deadline;
 			}
 			if (!read_trace_prefix().empty()) this->_trace_read(e.key, conn, via, "error", "follow_guard_no_master", p, n, "", describe_follow(follow_read ? &follow_seen : NULL));
 			return proxy_request_error_partition;
@@ -2327,6 +2353,11 @@ read_retry:
 		this->_trace_read(e.key, conn, via, "proxy", why, p, n, node_key, describe_follow(follow_read ? &follow_seen : NULL) + (own_slave ? describe_source(read_source) : string("")));
 	}
 
+	// a forward is not started for a request whose W is already spent
+	if (read_wait_deadline > 0 && monotonic_ms() >= read_wait_deadline) {
+		log_warning("read already past %d msec of arrival before its forward (key=%s) -> error", this->_master_wait_ms, e.key.c_str());
+		return proxy_request_error_deadline;
+	}
 	vector<string> proxy = op->get_proxy();
 	proxy.push_back(this->_node_key);
 	shared_queue_proxy_read q(new queue_proxy_read(this, this->_storage, proxy, e, parameter, op->get_ident()));
@@ -2344,11 +2375,14 @@ read_retry:
  *	@todo fix performance issue
  */
 cluster::proxy_request cluster::pre_proxy_write(op_proxy_write* op, shared_queue_proxy_write& q_result, uint64_t generic_value) {
-	// W counts from arrival: the one deadline of this request, kept across
-	// every reroute. The wait for a master, a forward to the master and the
-	// reroutes after a skipped forward all spend the same time, so the client
-	// is answered (ACK or error) within _master_wait_ms of arrival. 0 = W off.
-	const uint64_t arrival_deadline = this->_master_wait_ms > 0 ? monotonic_ms() + (uint64_t)this->_master_wait_ms : 0;
+	// W counts from the request's ARRIVAL (op::arrival_ms: stamped when its
+	// command line / header was read, so the body read and the wait to be
+	// dispatched are spent from it too): the one deadline of this request, kept
+	// across every reroute. The wait for the write section, for a master, for a
+	// forward to the master and the reroutes after a skipped forward all spend
+	// the same time, so the client is answered (ACK or error) within
+	// _master_wait_ms of arrival. 0 = W off.
+	const uint64_t arrival_deadline = this->request_deadline(op);
 	storage::entry& e = op->get_entry();
 	for (vector<shared_proxy_event_listener>::iterator it = this->_fixed_proxy_event_listeners.begin();
 			it != this->_fixed_proxy_event_listeners.end(); it++) {
@@ -2362,6 +2396,15 @@ cluster::proxy_request cluster::pre_proxy_write(op_proxy_write* op, shared_queue
 		} else {
 			return r;
 		}
+	}
+
+	// a client write whose W is already spent before it is routed (its body
+	// came in slowly, it waited to be dispatched): answered with the partition
+	// error, nothing applied. A proxied change (a replica's apply, a forward) is
+	// not refused for the time its sender took.
+	if (arrival_deadline > 0 && !op->is_proxy_request() && monotonic_ms() >= arrival_deadline) {
+		log_warning("write already past %d msec of arrival before routing (key=%s) -> error", this->_master_wait_ms, e.key.c_str());
+		return proxy_request_error_partition;
 	}
 
 	// W: a write whose partition has no master in the map (master/down: a

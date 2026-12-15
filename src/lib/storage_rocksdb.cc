@@ -4932,6 +4932,87 @@ int storage_rocksdb::_wal_pin_release_locked(const string& why) {
 	return 0;
 }
 
+std::vector<cache_prewarm::file_item> storage_rocksdb::prewarm_files() {
+	std::vector<cache_prewarm::file_item> out;
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	if (this->_db != NULL) {
+		rocksdb::ColumnFamilyMetaData meta;
+		this->_db->GetColumnFamilyMetaData(this->_cf_default, &meta);
+		// the upper levels are the smallest and the most re-read; within a level the newest data first
+		for (const rocksdb::LevelMetaData& level : meta.levels) {
+			std::vector<const rocksdb::SstFileMetaData*> fs;
+			for (const rocksdb::SstFileMetaData& f : level.files) {
+				fs.push_back(&f);
+			}
+			std::sort(fs.begin(), fs.end(), [](const rocksdb::SstFileMetaData* a, const rocksdb::SstFileMetaData* b) {
+				return a->largest_seqno > b->largest_seqno;
+			});
+			for (const rocksdb::SstFileMetaData* f : fs) {
+				std::string rel = f->relative_filename;
+				while (!rel.empty() && rel[0] == '/') {
+					rel.erase(0, 1);
+				}
+				out.push_back(cache_prewarm::file_item(this->_data_path + "/" + rel, f->size));
+			}
+		}
+		std::vector<const rocksdb::BlobMetaData*> bs;
+		for (const rocksdb::BlobMetaData& b : meta.blob_files) {
+			bs.push_back(&b);
+		}
+		std::sort(bs.begin(), bs.end(), [](const rocksdb::BlobMetaData* a, const rocksdb::BlobMetaData* b) {
+			return a->blob_file_number > b->blob_file_number;
+		});
+		for (const rocksdb::BlobMetaData* b : bs) {
+			std::string rel = b->blob_file_name;
+			while (!rel.empty() && rel[0] == '/') {
+				rel.erase(0, 1);
+			}
+			out.push_back(cache_prewarm::file_item(this->_data_path + "/" + rel, b->blob_file_size));
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return out;
+}
+
+int storage_rocksdb::prewarm_start(uint64_t budget_mb, uint64_t deadline_ms, uint64_t rate_kbps, string& err) {
+	if (budget_mb > cache_prewarm::kMaxBudgetMb || deadline_ms > cache_prewarm::kMaxDeadlineMs || rate_kbps > cache_prewarm::kMaxRateKbps) {
+		err = "out_of_range";
+		return -1;
+	}
+	if (this->_prewarm.running()) {
+		err = "running";
+		return -1;
+	}
+	std::vector<cache_prewarm::file_item> files = this->prewarm_files();
+	if (files.empty()) {
+		err = "no_files";
+		return -1;
+	}
+	uint64_t budget = std::min<uint64_t>(budget_mb > 0 ? budget_mb : this->_block_cache_size_mb, cache_prewarm::kMaxBudgetMb) * 1024 * 1024;
+	// never more than the free memory less the floor: filling the rest would evict the node's own pages
+	const cache_prewarm::free_memory_fn mem = this->_prewarm_free_mem ? this->_prewarm_free_mem : cache_prewarm::free_memory_fn(&cache_prewarm::system_free_memory);
+	const int64_t fm = mem();
+	if (fm < 0) {
+		// the memory cannot be observed (no /proc/meminfo, cgroup unreadable): fail closed
+		err = "memory_unknown";
+		return -1;
+	}
+	if (static_cast<uint64_t>(fm) <= kPrewarmMemFloorBytes) {
+		// at or below the floor: nothing may be read; refused as `memory` (a run started with budget 0 would end
+		// `budget` and hide the reason: E2E 49490271522)
+		err = "memory";
+		return -1;
+	}
+	const uint64_t room = static_cast<uint64_t>(fm) - kPrewarmMemFloorBytes;
+	budget = std::min(budget, room);
+	if (this->_prewarm.start(files, budget, rate_kbps > 0 ? rate_kbps : kPrewarmDefaultRateKbps, deadline_ms,
+			kPrewarmMemFloorBytes, mem) < 0) {
+		err = "running";
+		return -1;
+	}
+	return 0;
+}
+
 int storage_rocksdb::wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result) {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 	pthread_mutex_lock(&this->_mutex_wal_pin);

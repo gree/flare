@@ -1,0 +1,31 @@
+## base1  B master 1.07 s after SIGTERM of A | no prewarm
+  pre -60..0  gets n= 529966  p50=  0.56 p99=   2.61 p99.9=   3.36 max=   12.1 ms  err=0   B disk read    9.1 MB/s
+  +0..+10     gets n=  78165  p50=  0.80 p99=   2.50 p99.9=   3.17 max=    4.5 ms  err=0   B disk read   29.6 MB/s
+  +10..+30    gets n= 187005  p50=  0.58 p99=   2.32 p99.9=   3.03 max=   25.4 ms  err=0   B disk read   21.3 MB/s
+  +30..+60    gets n= 305254  p50=  0.46 p99=   2.29 p99.9=   8.84 max=   25.8 ms  err=0   B disk read   16.1 MB/s
+  +0..+60     gets n= 570424  p50=  0.54 p99=   2.35 p99.9=   3.81 max=   25.8 ms  err=0   B disk read   20.2 MB/s
+## base2  B master 1.52 s after SIGTERM of A | no prewarm
+  pre -60..0  gets n= 894004  p50=  0.37 p99=   2.35 p99.9=   5.31 max=   79.9 ms  err=1   B disk read   21.6 MB/s
+  +0..+10     gets n= 126025  p50=  0.41 p99=   1.85 p99.9=   2.91 max=   11.1 ms  err=0   B disk read   32.8 MB/s
+  +10..+30    gets n= 252177  p50=  0.43 p99=   1.72 p99.9=   2.28 max=    7.0 ms  err=0   B disk read   16.2 MB/s
+  +30..+60    gets n= 378141  p50=  0.43 p99=   1.74 p99.9=   2.38 max=   12.3 ms  err=0   B disk read    7.8 MB/s
+  +0..+60     gets n= 756343  p50=  0.43 p99=   1.75 p99.9=   2.47 max=   12.3 ms  err=0   B disk read   14.6 MB/s
+## pw-2GB-50MBps  B master 1.57 s after SIGTERM of A | prewarm: 41.1 s, {'prewarm_state': 'done', 'prewarm_reason': 'budget', 'prewarm_bytes_read': '2147481431', 'prewarm_bytes_skipped_cached': '582542773', 'prewarm_files_done': '58', 'prewarm_rate_kbps': '51200'}
+  pre -60..0  gets n= 591509  p50=  0.48 p99=   2.53 p99.9=   3.29 max=   23.3 ms  err=1   B disk read   42.5 MB/s
+  +0..+10     gets n= 104879  p50=  0.44 p99=   2.26 p99.9=   2.97 max=   10.7 ms  err=1   B disk read   12.1 MB/s
+  +10..+30    gets n= 201188  p50=  0.49 p99=   2.31 p99.9=   3.11 max=   11.8 ms  err=0   B disk read    6.9 MB/s
+  +30..+60    gets n= 281295  p50=  0.54 p99=   2.49 p99.9=  10.35 max=   24.1 ms  err=0   B disk read    3.2 MB/s
+  +0..+60     gets n= 587362  p50=  0.50 p99=   2.37 p99.9=   7.95 max=   24.1 ms  err=1   B disk read    5.8 MB/s
+## pw-full-128MBps  B master 0.67 s after SIGTERM of A | prewarm: 24.5 s, {'prewarm_state': 'done', 'prewarm_reason': 'completed', 'prewarm_bytes_read': '3260156417', 'prewarm_bytes_skipped_cached': '1125524771', 'prewarm_files_done': '76', 'prewarm_rate_kbps': '131072'}
+  pre -60..0  gets n=1082910  p50=  0.33 p99=   1.80 p99.9=   2.88 max=   40.5 ms  err=0   B disk read   58.3 MB/s
+  +0..+10     gets n= 125904  p50=  0.42 p99=   1.73 p99.9=   2.22 max=   11.2 ms  err=1   B disk read    0.0 MB/s
+  +10..+30    gets n= 220995  p50=  0.45 p99=   2.12 p99.9=   2.81 max=    7.1 ms  err=0   B disk read    0.0 MB/s
+  +30..+60    gets n= 377586  p50=  0.44 p99=   1.69 p99.9=   2.12 max=   47.3 ms  err=0   B disk read    0.0 MB/s
+  +0..+60     gets n= 724485  p50=  0.44 p99=   1.88 p99.9=   2.52 max=   47.3 ms  err=1   B disk read    0.0 MB/s
+
+new master's disk reads (/proc/PID/io read_bytes of B), GB:
+                       the 60 s before SIGTERM of A   the 60 s after B is master
+base1  (no prewarm)            0.55                       1.25
+base2  (no prewarm)            1.30 (compaction noise)    0.86
+pw1    (2 GB @ 50 MB/s)        2.52 (incl. 2.15 prewarm)  0.34
+pwfull (all @ 128 MB/s)        3.52 (incl. 3.26 prewarm)  0.00

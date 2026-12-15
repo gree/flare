@@ -64,6 +64,7 @@ import FlareOperatorTests.UnitTestsPodsByNode
 import FlareOperatorTests.UnitTestsServingGate
 import FlareOperatorTests.UnitTestsFence
 import FlareOperatorTests.UnitTestsPass
+import FlareOperatorTests.UnitTestsRealProc
 
 open FlareOperator.K8s
 open FlareOperator.ReplicaRepair
@@ -4032,6 +4033,7 @@ while True:
     && FlareOperator.E2E.Helpers.containsSubstr o.stdout "ADDR host=localhost first=127.0.0.1 last=127.0.0.1 changes=0"
   check ctx s!"load writer: the rendered program resolves, connects, stores against a fake server, writes the log and the address file ({o.stdout.take 300}{o.stderr.take 200})" ok
 
+-- one `for` per test module: past ~70 of them the default recursion depth is exceeded
 set_option maxRecDepth 4096 in
 def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
@@ -4091,7 +4093,7 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsFence.results do
     check ctx name ok
-  for (name, ok) in (← FlareOperator.UnitTestsPass.results) do
+  for (name, ok) in (← FlareOperator.UnitTestsPass.results) ++ (← FlareOperator.UnitTestsRealProc.results) do
     check ctx name ok
   checkApplyStdin ctx
   checkLoadWriterProgram ctx

@@ -91,8 +91,18 @@ protected:
 	bool												_shutdown_request;
 	result											_result;
 	string											_result_message;
+	// monotonic msec at which this request reached this node: stamped when the
+	// op is built, i.e. as soon as its command line / header was read and before
+	// its body is read, before it waits to be dispatched and before any cluster
+	// wait. The one clock every client-request deadline (W) counts from.
+	uint64_t										_arrival_ms;
 
 public:
+	static uint64_t monotonic_now_ms();
+	uint64_t arrival_ms() const { return this->_arrival_ms; };
+	// a test can place the arrival in the past (a slow body, a dispatch delay)
+	void set_arrival_ms(uint64_t ms) { this->_arrival_ms = ms; };
+
 	op(shared_connection c, string ident, binary_header::opcode opcode = binary_header::opcode_noop);
 	virtual ~op();
 

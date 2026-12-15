@@ -19,6 +19,7 @@ libflare_la_SOURCES = \
 	binary_response_header.h \
 	bwlimitter.cc \
 	snapshot_reader.h snapshot_reader.cc \
+	cache_prewarm.h cache_prewarm.cc \
 	client.h client.cc \
 	cluster.h cluster.cc \
 	cluster_replication.h cluster_replication.cc \
@@ -77,6 +78,7 @@ libflare_la_SOURCES = \
 	op_orphan_purge.h op_orphan_purge.cc \
 	op_backup.h op_copy_discard.h op_durable_count.h op_rebuild_resume.h op_backup.cc op_copy_discard.cc op_durable_count.cc op_rebuild_resume.cc \
 	op_wal_pin.h op_wal_pin.cc \
+	op_prewarm.h op_prewarm.cc \
 	op_history.h op_history.cc \
 	op_repl_continuation.h op_repl_continuation.cc \
 	op_repl_snapshot_request.h op_repl_snapshot_request.cc \

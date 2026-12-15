@@ -933,6 +933,16 @@ def queryPodStats (podName ns : String) (statsCmd : String) : IO (Except String 
   -- deadline stays (timeout 3), so a hung or silent flared still bounds it.
   WindowApiLog.bounded "exec (admin fallback)" (.error "deadline") <| execInPod podName ns ["bash", "-c", s!"exec 3<>/dev/tcp/localhost/12121; printf '{statsCmd}\\r\\n' >&3; timeout 3 bash -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; case \"$line\" in END*) break;; esac; done' <&3; exec 3>&-"]
 
+/-- `queryPodStats` with a deadline of its own: the whole `kubectl exec` (connect, send, read) ends within
+    `timeoutMs` — the exec is gone — kill included — by the deadline (`kubectlBounded`), and the read inside the pod is bounded
+    by the same time, so nothing is left running there. No answer in time is an `.error`. The read also ends at a one-line
+    refusal (`ERROR`, `SERVER_ERROR ...`, `CLIENT_ERROR ...`), which has no `END`: waiting for `END` ran every prewarm refusal
+    into the timeout and made it "no reply" (E2E 49498844509). -/
+def queryPodStatsBounded (podName ns : String) (statsCmd : String) (timeoutMs : Nat) : IO (Except String String) := do
+  statsProbeCount.modify fun l => (podName, (l.lookup podName).getD 0 + 1) :: l.filter (·.1 != podName)
+  let inner := Kubectl.timeoutSecs (max timeoutMs 1)
+  Kubectl.kubectlBounded timeoutMs ["exec", podName, "-n", ns, "--", "bash", "-c", s!"exec 3<>/dev/tcp/localhost/12121; printf '{statsCmd}\\r\\n' >&3; timeout {inner} bash -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; case \"$line\" in END*|ERROR*|SERVER_ERROR*|CLIENT_ERROR*) break;; esac; done' <&3; exec 3>&-"]
+
 /-- What a bounded stats probe (`timeout 3` inside the exec) says about a
     pod's data: `(hasData, knownEmpty)`. A pod lands in `knownEmpty` ONLY when
     the reply was complete (ended with END) and carried a well-formed
@@ -1551,7 +1561,8 @@ def serviceEndpointPods (svc ns : String) : IO (Except String (List String)) := 
 
 /-- A Kubernetes Event on the FlareCluster (operator actions the user must
     see: a cordon move blocked below minCopies, held, released). -/
-def emitEvent (crName ns reason message : String) (warning : Bool := false) : IO Unit := do
+def emitEvent (crName ns reason message : String) (warning : Bool := false) (boundMs : Option Nat := none)
+    (kubectlCmd : String := "kubectl") : IO Unit := do
   let ms ← wallMs
   let name := s!"{crName}.{reason.toLower}.{ms}"
   let ev := Lean.Json.mkObj [
@@ -1565,9 +1576,16 @@ def emitEvent (crName ns reason message : String) (warning : Bool := false) : IO
   -- create, not apply: the name is new every time, and apply first GETs the
   -- object, which the role does not grant on events (41165977319 C3: every
   -- cordon Event was refused, Forbidden "cannot get resource events")
-  match ← kubectlApplyManifest ev.compress "create" with
+  -- `boundMs`: a best-effort Event whose caller must not wait on an API that stopped answering
+  let r ← match boundMs with
+    | none => kubectlApplyManifest ev.compress "create"
+    | some b => kubectlApplyManifestBounded b ev.compress "create" kubectlCmd
+  match r with
   | .ok _ => pure ()
-  | .error e => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded: {e}"
+  | .error e =>
+    match boundMs with
+    | none => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded: {e}"
+    | some b => IO.eprintln s!"[flare-operator] warning: Event {reason} not recorded (timed out after {b} ms or failed): {e}"
 
 /-- The FlareCluster's status.conditions as read (none = unreadable). -/
 def readStatusConditions (crName ns : String) : IO (Option (Array Lean.Json)) := do

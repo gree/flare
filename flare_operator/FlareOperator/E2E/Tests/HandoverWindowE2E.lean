@@ -872,7 +872,10 @@ def keeperStoppedTest (c : Ctx) : IO TestResult := do
   | r => return r
 
 /-- (3) AN API STALL AT THE EDGE OF EXPIRY: the keeper is stopped and every renew call stalls for
-    longer than a call's deadline: the fence cannot prove the lease, so no window opens (nothing is
+    longer than the lease can spare: the stall counts from before the call, so a renew answered
+    after `lease − margin` (15 s − 5 s = 10 s) leaves less than the margin and is not held. A
+    shorter stall (5 s) is a valid proof with 9+ s left and legitimately lets the window run, so
+    the stall is 11 s. The fence cannot prove the lease, so no window opens (nothing is
     published before V1); when the stall is lifted the handover completes. Nothing is published on
     an unproven lease and no authority is duplicated. -/
 def keeperStallTest (c : Ctx) : IO TestResult := do
@@ -880,7 +883,7 @@ def keeperStallTest (c : Ctx) : IO TestResult := do
   keeperSeamClear c
   if !(← keeperSeamSet c "stop" (some "1")) then return .fail "the keeper seam could not be set"
   IO.sleep 8000
-  if !(← keeperSeamSet c "stall" (some "5000")) then return .fail "the keeper seam could not be set"
+  if !(← keeperSeamSet c "stall" (some "11000")) then return .fail "the keeper seam could not be set"
   -- lifted when a renew of the window's fence has stalled (the keeper is stopped: only the fence renews)
   let lifter ← liftSeamOnLog c t0 "stall" "lease renew stalled"
   let r ← switchTest c .deleteMaster
@@ -940,7 +943,7 @@ def keeperSuite : TestSuite :=
         run := keeperNormalTest { c with test := "hw-keeper-normal" } },
       { name := "(K2) the keeper stopped (no renew call): the view ages below the margin and the fence proves the lease itself; the window completes, 0 acknowledged writes missing",
         run := keeperStoppedTest { c with test := "hw-keeper-stopped" } },
-      { name := "(K3) an API stall at the edge of expiry (keeper stopped, every renew stalls 5 s): the fence cannot prove the lease, nothing is published on it; after the stall the handover completes, 0 acknowledged writes missing, no second authority",
+      { name := "(K3) an API stall at the edge of expiry (keeper stopped, every renew stalls 11 s): the fence cannot prove the lease, nothing is published on it; after the stall the handover completes, 0 acknowledged writes missing, no second authority",
         run := keeperStallTest { c with test := "hw-keeper-stall" } },
       { name := "(K4) every renew fails for 6 s (shorter than the lease): the view drops and the fence is refused; afterwards the handover completes, 0 acknowledged writes missing",
         run := keeperFailTest { c with test := "hw-keeper-fail" } }] }

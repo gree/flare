@@ -32,9 +32,13 @@ inductive Renewal where
   | renewed
   /-- Another identity holds it (or the lease is not ours any more). -/
   | otherHolder
-  /-- The lease could not be read or the renew failed (API slow or down). -/
+  /-- The lease could not be read or the renew failed (API slow or down), or the
+      result is unknown (the call timed out: it may have landed late). -/
   | failed
-  deriving BEq, Repr
+  /-- This identity holds it but the leadership epoch (`leaseTransitions`)
+      is not the one known: a takeover happened in between. -/
+  | epochChanged
+  deriving BEq, Repr, Inhabited
 
 inductive Verdict where
   | keep
@@ -49,6 +53,7 @@ def decide (r : Renewal) (sinceOkMs leaseMs passAgeMs passDeadlineMs : Nat) : Ve
   else match r with
     | .renewed => .keep
     | .otherHolder => .lost "another holder has the lease"
+    | .epochChanged => .lost "the leadership epoch changed"
     | .failed =>
       if sinceOkMs ≥ leaseMs then .lost s!"no renew was accepted for {sinceOkMs}ms (the lease is {leaseMs}ms)"
       else .keep

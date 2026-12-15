@@ -24,6 +24,11 @@ open FlareOperator.WindowApi
 /-- (mono ms the window opened, the calls recorded since); none = no window open. -/
 initialize windowApiRef : IO.Ref (Option (Nat × List Call)) ← IO.mkRef none
 
+/-- The lease keeper's renew calls made while a window is open. They run on the keeper's own
+    thread beside the window, not in its serial path, so they are counted here and not recorded
+    as rounds (K8s/Bridge `leaseCall`). -/
+initialize keeperCallsRef : IO.Ref Nat ← IO.mkRef 0
+
 /-- A window the pass never closed (an abort that sent no rollback map, a lost lease) does not
     keep the account (and its deadlines) open for ever: past this it is closed and logged. -/
 def windowMaxOpenMs : Nat := 60000
@@ -46,12 +51,17 @@ def isOpen : IO Bool := do
 /-- The window opens: V1 is about to be published. A window left open by a pass
     that never closed it is replaced. -/
 def openWindow : IO Unit := do
+  keeperCallsRef.set 0
   windowApiRef.set (some (← IO.monoMsNow, []))
 
 def record (c : Call) : IO Unit :=
   windowApiRef.modify fun
     | some (t, cs) => if cs.length < 500 then some (t, cs ++ [c]) else some (t, cs)
     | none => none
+
+/-- A keeper call is made: counted when a window is open. -/
+def noteKeeperCall : IO Unit := do
+  if (← windowApiRef.get).isSome then keeperCallsRef.modify (· + 1)
 
 /-- The window closes: the line of the account is logged and the account reset. -/
 def closeWindow (tag : String := "") : IO Unit := do
@@ -60,6 +70,9 @@ def closeWindow (tag : String := "") : IO Unit := do
     windowApiRef.set none
     let now ← IO.monoMsNow
     IO.eprintln s!"[flare-operator] {if tag.isEmpty then "" else tag ++ " "}{summary (now - t0) cs}"
+    let k ← keeperCallsRef.get
+    -- not an account line (no colon after API): the keeper's calls ran beside the window
+    IO.eprintln s!"[flare-operator] {if tag.isEmpty then "" else tag ++ " "}WINDOW TIMING API keeper: {k} lease renew call(s) of the keeper ran beside the window (not in its rounds)"
   | none => pure ()
 
 /-- `act` recorded as a call named `label` while a window is open (otherwise

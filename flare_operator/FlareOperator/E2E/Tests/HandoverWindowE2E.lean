@@ -62,6 +62,15 @@
      succeeds when L is reached; (c) a failed seal leaves the open record
      untouched; (d) a sealed record survives the pod's restart with the same
      S and cursor.
+  4. THE LEASE KEEPER OUT OF THE WINDOW (Issue flare-window-api-reduction):
+     `handover-window-lease-keeper` — (K1) the keeper renews on its own clock, so the account
+     of the window holds no lease renew; (K2) the keeper stopped (test seam
+     FLARE_TEST_LEASE_KEEPER_DIR `stop`): the view ages out and the fence proves the lease
+     itself; (K3) an API stall at the edge of expiry (`stop` + `stall`): the fence cannot prove
+     the lease and nothing is published on it; (K4) every renew fails (`fail`) for less than the
+     lease. In all: the handover completes or waits, 0 acknowledged writes missing, no second
+     master, no HALTED. A leader takeover during a window is the S-F suites above (the window
+     reads the same view there).
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -774,6 +783,158 @@ def sealSuite : TestSuite :=
                 run := sealTest c }] }
 
 -- ═══════════════════════════════════════════════════════════════════════
+-- 4. THE LEASE KEEPER OUT OF THE WINDOW (Issue flare-window-api-reduction)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- FLARE_TEST_LEASE_KEEPER_DIR in the operator's container (Bridge `keeperSeam`): files `stop`
+    (the keeper makes no renew call), `fail` (every renew answers failed without a call), `stall`
+    (every renew call is sent after the ms the file holds). Absent = inert. -/
+def keeperDir : String := "/tmp/lease-keeper"
+
+def cfgK (name : String) : ClusterConfig :=
+  { cfgW name false true with
+    operatorEnv := windowEnv ++ [("FLARE_TEST_LEASE_KEEPER_DIR", keeperDir)] }
+
+private def keeperSeamSet (c : Ctx) (file : String) (content : Option String) : IO Bool :=
+  let script := match content with
+    | some v => s!"mkdir -p {keeperDir} && printf '%s' '{v}' > {keeperDir}/{file}"
+    | none => s!"rm -f {keeperDir}/{file}"
+  return (← inOperator c script).toOption.isSome
+
+private def keeperSeamClear (c : Ctx) : IO Unit :=
+  discard <| inOperator c s!"rm -f {keeperDir}/stop {keeperDir}/fail {keeperDir}/stall"
+
+/-- the `WINDOW TIMING API:` account lines of the log -/
+private def accountLines (log : String) : List String :=
+  (log.splitOn "\n").filter fun l => containsSubstr l "WINDOW TIMING API: " && containsSubstr l "serial API round(s)"
+
+/-- What every keeper test checks after its switch: the window sequence ran, nothing halted,
+    no second authority (no `superseded`), one master, and the ack loss of `switchTest` (0). -/
+private def keeperCommon (c : Ctx) (t0 : String) : IO (Option String) := do
+  let log ← operatorLog c t0
+  let lines := log.splitOn "\n"
+  for l in accountLines log do c.art "keeper.txt" l
+  let halted := lines.filter fun l => containsSubstr l "HALTED"
+  let superseded := lines.filter fun l => containsSubstr l "superseded"
+  if !halted.isEmpty then return some s!"a handover was HALTED: {halted.take 2}"
+  if !superseded.isEmpty then return some s!"the leader was superseded in a run with no second leader: {superseded.take 2}"
+  if (← masterCount c) > 1 then return some "two pods answer own_role master"
+  return none
+
+/-- (1) NORMAL: the keeper runs; the window's account shows no lease renew (no `patch lease`),
+    and no fence had to renew. -/
+def keeperNormalTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  keeperSeamClear c
+  match ← switchTest c .deleteMaster with
+  | .pass =>
+    if let some why ← keeperCommon c t0 then return .fail why
+    let log ← operatorLog c t0
+    let acc := accountLines log
+    if acc.isEmpty then return .fail "no WINDOW TIMING API line: the window was not measured"
+    let renews := acc.filter fun l => containsSubstr l "patch lease"
+    c.art "keeper.txt" s!"windows {acc.length}; with a lease renew in their rounds: {renews.length}; keeper line(s): {(log.splitOn "\n").filter (containsSubstr · "WINDOW TIMING API keeper") |>.take 3}"
+    if !renews.isEmpty then
+      return .fail s!"the lease renew is still in the window's serial rounds: {renews.take 2}"
+    return .pass
+  | r => return r
+
+/-- (2) THE KEEPER STOPPED: no renew call from the keeper; the view ages below the margin and the
+    window's fence proves the lease itself (a fresh read and renew). The window completes. -/
+def keeperStoppedTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  keeperSeamClear c
+  if !(← keeperSeamSet c "stop" (some "1")) then return .fail "the keeper seam could not be set"
+  -- the view is older than the margin (15 s lease − 8 s) when the switch starts
+  IO.sleep 8000
+  let r ← switchTest c .deleteMaster
+  keeperSeamClear c
+  match r with
+  | .pass =>
+    if let some why ← keeperCommon c t0 then return .fail why
+    let log ← operatorLog c t0
+    let acc := accountLines log
+    if acc.isEmpty then return .fail "no WINDOW TIMING API line"
+    return .pass
+  | r => return r
+
+/-- (3) AN API STALL AT THE EDGE OF EXPIRY: the keeper is stopped and every renew call stalls for
+    longer than a call's deadline: the fence cannot prove the lease, so no window opens (nothing is
+    published before V1); when the stall is lifted the handover completes. Nothing is published on
+    an unproven lease and no authority is duplicated. -/
+def keeperStallTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  keeperSeamClear c
+  if !(← keeperSeamSet c "stop" (some "1")) then return .fail "the keeper seam could not be set"
+  IO.sleep 8000
+  if !(← keeperSeamSet c "stall" (some "5000")) then return .fail "the keeper seam could not be set"
+  let lifter ← IO.asTask (prio := .dedicated) do
+    -- short of the lease's remaining time (the view was 8 s old: 7 s of the 15 s are left)
+    IO.sleep 3000
+    discard <| keeperSeamSet c "stall" none
+  let r ← switchTest c .deleteMaster
+  discard <| IO.wait lifter
+  keeperSeamClear c
+  match r with
+  | .pass =>
+    if let some why ← keeperCommon c t0 then return .fail why
+    let log ← operatorLog c t0
+    let stalled := (log.splitOn "\n").filter fun l => containsSubstr l "lease renew stalled"
+    c.art "keeper.txt" s!"stalled renews {stalled.length}"
+    if stalled.isEmpty then return .fail "the stall seam never engaged"
+    let refused := (log.splitOn "\n").filter fun l =>
+      containsSubstr l "the lease is not confirmed" || containsSubstr l "authority NOT confirmed" || containsSubstr l "lease fence did not finish"
+    c.art "keeper.txt" s!"fence refusals {refused.length}"
+    if refused.isEmpty then return .fail "no fence refused during the stall: a window ran on an unproven lease"
+    return .pass
+  | r => return r
+
+/-- (4) A RENEW FAILURE shorter than the lease: every renew (keeper and fence) answers failed for
+    6 s. The view drops, no action stands on it, the fence is not held; after the failure ends
+    the handover completes with no loss. -/
+def keeperFailTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  keeperSeamClear c
+  if !(← keeperSeamSet c "fail" (some "1")) then return .fail "the keeper seam could not be set"
+  let lifter ← IO.asTask (prio := .dedicated) do
+    IO.sleep 6000
+    discard <| keeperSeamSet c "fail" none
+  let r ← switchTest c .deleteMaster
+  discard <| IO.wait lifter
+  keeperSeamClear c
+  match r with
+  | .pass =>
+    if let some why ← keeperCommon c t0 then return .fail why
+    let log ← operatorLog c t0
+    let refused := (log.splitOn "\n").filter fun l => containsSubstr l "authority NOT confirmed" || containsSubstr l "the lease is not confirmed"
+    c.art "keeper.txt" s!"fence refusals {refused.length}"
+    if refused.isEmpty then return .fail "no fence refused while every renew failed"
+    return .pass
+  | r => return r
+
+def keeperSuite : TestSuite :=
+  let cfg := cfgK "hw-keeper"
+  let c : Ctx := { cfg, suite := "handover-window-lease-keeper", test := "hw-keeper" }
+  { name := "handover-window-lease-keeper"
+    setup := do
+      deployCluster cfg
+      discard <| waitClusterSettled cfg
+    teardown := do
+      for w in ← dataWorkers do uncordon w
+      cleanupCluster cfg
+    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
+    tests := [
+      { name := "(K1) the lease keeper renews on its own clock: the window's WINDOW TIMING API rounds hold no lease renew; 0 acknowledged writes missing, one master",
+        run := keeperNormalTest { c with test := "hw-keeper-normal" } },
+      { name := "(K2) the keeper stopped (no renew call): the view ages below the margin and the fence proves the lease itself; the window completes, 0 acknowledged writes missing",
+        run := keeperStoppedTest { c with test := "hw-keeper-stopped" } },
+      { name := "(K3) an API stall at the edge of expiry (keeper stopped, every renew stalls 5 s): the fence cannot prove the lease, nothing is published on it; after the stall the handover completes, 0 acknowledged writes missing, no second authority",
+        run := keeperStallTest { c with test := "hw-keeper-stall" } },
+      { name := "(K4) every renew fails for 6 s (shorter than the lease): the view drops and the fence is refused; afterwards the handover completes, 0 acknowledged writes missing",
+        run := keeperFailTest { c with test := "hw-keeper-fail" } }] }
+
+-- ═══════════════════════════════════════════════════════════════════════
 -- the suites
 -- ═══════════════════════════════════════════════════════════════════════
 
@@ -802,6 +963,7 @@ def suites : List TestSuite := [
   ownRollbackSuite "sf6-promotion-fail" "(S-F6) the promotion gates refuse V2 while the old master is deleted: no rollback map to the terminating old master, a fresh window gives the partition a master, S1 bound, 0 acknowledged writes missing" "promotion",
   legacyOldUidSuite,
   genRaceSuite,
-  sealSuite]
+  sealSuite,
+  keeperSuite]
 
 end FlareOperator.E2E.Tests.HandoverWindowE2E

@@ -5400,15 +5400,11 @@ private def tryAcquireOrRenew (leaseName ns identity : String) : IO Bool := do
       return false  -- another pod holds a valid lease: only its expiry hands it over
 
 /-- One renew attempt as the keeper sees it (LeaseKeeper.Renewal): renew only
-    while this identity is the holder; never acquire. -/
-private def renewOutcome (leaseName ns identity : String) : IO LeaseKeeper.Renewal := do
-  match ← getLease leaseName ns with
-  | .error _ => return .failed
-  | .ok lease =>
-    if lease.holderIdentity != identity then return .otherHolder
-    match ← renewLease leaseName ns identity with
-    | .ok () => return .renewed
-    | .error _ => return .failed
+    while this identity is the holder; never acquire. The renew is conditional
+    on the holder and the resourceVersion, and its response (holder, epoch)
+    is what extends the lease view the window reads (Bridge.renewConfirmed). -/
+private def renewOutcome (leaseName ns identity : String) : IO LeaseKeeper.Renewal :=
+  keeperRenewOnce leaseName ns identity
 
 -- ===========================================================================
 -- Entry Point
@@ -6086,7 +6082,7 @@ def main (args : List String) : IO Unit := do
   let _ ← IO.asTask (prio := .dedicated) do
     try
       LeaseKeeper.run keeperTickRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
-        releasingRef.get keeperLost leaseMs (leaseMs / 3) passDeadlineMs (← lastRenewOkRef.get)
+        releasingRef.get keeperLost leaseMs (leaseMs / 5) passDeadlineMs (← lastRenewOkRef.get)
     catch e =>
       IO.eprintln s!"[flare-operator] lease keeper error: {e}"
       stepDownAndExit "the lease keeper stopped"

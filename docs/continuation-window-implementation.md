@@ -76,3 +76,16 @@ bound and their 20 s latency class.
   path is the one a restart at the old `promoting` write already took.
 * Crash/retry E2E of the design (C1–C6, M1–M4, R1–R3, H1–H2) were not written (the brief asks for unit tests of every
   condition and one E2E variant for the addendum).
+
+## Lease keeper out of the window (flare-window-api-reduction)
+
+The leader's lease is renewed by the keeper (every 3 s, `Bridge.renewConfirmed`: read, then a patch
+conditional on the holder and the resourceVersion). Its response (holder, `leaseTransitions`) feeds
+`LeaseView`; `Bridge.holdLeaseNow` (so `leaseFenceNow`, the fast loop's renew and every publish/commit
+fence) answers from the view when more than action 4 s + API upper bound 2 s + skew 1 s + margin 1 s is
+left (a window's start also needs its own 2 s), with no API call. A failed or unknown renew, a foreign
+holder or another epoch drops the proof; the fence then reads and renews itself (and is not held on a
+late, failed or unknown answer). Test seams (`FLARE_TEST_LEASE_KEEPER_DIR`: `stop`, `fail`, `stall`) are
+inert without their files; E2E `handover-window-lease-keeper` (K1–K4). The expected change of the
+`WINDOW TIMING API` account is that the `get lease` / `patch lease` rounds of the fences leave the
+window's rounds; the count is read from a measured run, not concluded from this note.

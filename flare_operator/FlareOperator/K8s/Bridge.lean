@@ -22,6 +22,7 @@ import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
 import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
+import FlareOperator.StateMachine.LeaseView
 import FlareOperator.StateMachine.ServiceSelector
 import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.StateMachine.ServingGate
@@ -1719,42 +1720,173 @@ def renewLease (leaseName ns identity : String) : IO (Except String Unit) := do
   catch e =>
     return .error s!"renewLease error: {e}"
 
-/-- The mid-pass lease fence: true when this pod is the holder and a renew
-    sent now succeeded with a margin of the lease left (StateMachine/
-    LeaseFence). A pass may outlast the 15 s lease that the loop renews at
-    its top; with no other holder that lapse is not a loss, and judging it
-    one fenced every broadcast of every (equally slow) pass after it, for
-    good (41258283045). The renew tests the holder, so it and a standby's
-    takeover (which tests the resourceVersion) cannot both succeed. A failed
-    or late renew is NOT held (review of fac7410, P1): the read before it is
-    no evidence once the call has taken longer than the lease.
-    TEST SEAM (FLARE_TEST_LEASE_RENEW_DELAY_FILE, unset in production):
-    while the named file exists, the renew is sent after the number of ms it
-    holds (an API answering late). -/
-def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := do
+/-- The leader's view of its own lease (StateMachine/LeaseView): extended only
+    by a renew whose response confirmed this identity as the holder at the
+    epoch the view knows; the keeper renews on its own clock, so the window
+    does not renew in its serial path. -/
+initialize leaseViewRef : IO.Ref FlareOperator.LeaseView.State ← IO.mkRef {}
+
+/-- TEST SEAM (FLARE_TEST_LEASE_KEEPER_DIR, unset in production: one getEnv
+    per renew). While a file of that directory exists:
+    `stop`  — the KEEPER makes no renew call at all (a stopped keeper: the
+              view ages out; the window's own fence must then renew);
+    `fail`  — every renew (keeper and fence) answers "failed" without a call;
+    `stall` — every renew call is sent only after the number of ms the file
+              holds (an API that stalls; past the call's wall it is unknown). -/
+private def keeperSeam (name : String) : IO (Option String) := do
+  match ← IO.getEnv "FLARE_TEST_LEASE_KEEPER_DIR" with
+  | none => pure none
+  | some dir =>
+    let f : System.FilePath := System.FilePath.mk dir / name
+    if ← f.pathExists then pure (some ((← IO.FS.readFile f).trim)) else pure none
+
+/-- A raw lease call: an outer wall of 10 s (the lease is 15 s: a renew that is
+    not answered by then is an unknown result, not a wait). Calls of the
+    fence are recorded in the window's account; the keeper's are not (they run
+    beside the window, off its serial path; `WindowApiLog.noteKeeperCall`). -/
+private def leaseCall (record : Bool) (label : String) (args : List String) : IO IO.Process.Output := do
+  let spec : IO.Process.SpawnArgs := { cmd := "timeout", args := #["-k", "2", "10", "kubectl"] ++ args.toArray }
+  if record then WindowApiLog.timedOutput label spec
+  else
+    WindowApiLog.noteKeeperCall
+    IO.Process.output spec
+
+private def leaseFieldsTemplate : String :=
+  "jsonpath={.spec.holderIdentity}{\"|\"}{.spec.leaseTransitions}{\"|\"}{.metadata.resourceVersion}{\"|\"}{.spec.leaseDurationSeconds}"
+
+/-- holder, transitions, resourceVersion, duration (s) of a lease answer. -/
+private def parseLeaseFields (out : String) : Option (String × Nat × String × Nat) :=
+  match out.trim.splitOn "|" with
+  | [h, t, rv, d] => some (h, t.toNat?.getD 0, rv, d.toNat?.getD 15)
+  | _ => none
+
+/-- A renew whose RESPONSE proves the lease (LeaseView rule 1): read the lease
+    (holder, epoch, resourceVersion), then patch it CONDITIONALLY on the holder
+    and the resourceVersion read (a conflict reads again, once) and take the
+    holder and the epoch from the patch's own response. The result is applied
+    to the view (`leaseViewRef`): a confirmed holder at the known epoch extends
+    `heldUntil` from the time BEFORE the call; a failure or an unknown result
+    (timeout) drops the proof; a foreign holder or another epoch is a loss.
+    Returns the renewal, the monotonic ms before the call and the lease's
+    duration (ms); `err` names a failed read. Never acquires. -/
+structure RenewResult where
+  renewal : LeaseKeeper.Renewal
+  sentMs : Nat
+  durationMs : Nat
+  err : Option String := none
+  deriving Inhabited
+
+def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams : Bool) : IO RenewResult := do
+  let sentMs ← IO.monoMsNow
+  let finish (r : LeaseKeeper.Renewal) (sent dur epoch : Nat) (err : Option String := none) : IO RenewResult := do
+    leaseViewRef.modify fun v => FlareOperator.LeaseView.apply v identity r sent dur epoch
+    pure { renewal := r, sentMs := sent, durationMs := dur, err }
+  if (← keeperSeam "fail").isSome then return ← finish .failed sentMs 15000 0 (some "TEST SEAM: renew refused")
+  if let some ms := ← keeperSeam "stall" then
+    IO.eprintln s!"[flare-operator] TEST SEAM: lease renew stalled {ms}ms (FLARE_TEST_LEASE_KEEPER_DIR)"
+    IO.sleep (ms.toNat?.getD 0).toUInt32
+  let mut attempt := 0
+  let mut result : Option RenewResult := none
+  while result.isNone do
+    attempt := attempt + 1
+    let rd ← try leaseCall record "get lease" ["get", "lease", leaseName, "-n", ns, "-o", leaseFieldsTemplate]
+      catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
+    if rd.exitCode != 0 then
+      result ← some <$> finish .failed sentMs 15000 0 (some s!"the lease could not be read (exit {rd.exitCode}): {rd.stderr.trim}")
+    else match parseLeaseFields rd.stdout with
+      | none => result ← some <$> finish .failed sentMs 15000 0 (some s!"unexpected lease answer: {rd.stdout}")
+      | some (holder, epoch, rv, durS) =>
+        let known := (← leaseViewRef.get).epoch
+        match FlareOperator.LeaseView.classify identity known holder epoch with
+        | .renewed =>
+          if fenceSeams then
+            match ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" with
+            | some f =>
+              if ← System.FilePath.pathExists f then
+                let ms := ((← IO.FS.readFile f).trim.toNat?).getD 0
+                IO.eprintln s!"[flare-operator] TEST SEAM: lease renew delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
+                IO.sleep ms.toUInt32
+            | none => pure ()
+          let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
+          let patch := FlareOperator.LeaseView.renewPatch identity rv now
+          let rp ← try leaseCall record "patch lease" ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch, "-o", leaseFieldsTemplate]
+            catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
+          if rp.exitCode == 0 then
+            match parseLeaseFields rp.stdout with
+            | some (h2, e2, _, d2) =>
+              -- the response decides: the holder and the epoch it names
+              result ← some <$> finish (FlareOperator.LeaseView.classify identity known h2 e2) sentMs (d2 * 1000) e2
+            | none => result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"unexpected renew answer: {rp.stdout}")
+          else if rp.exitCode == 124 || rp.exitCode == 137 then
+            -- unknown: it may have landed late; the proof is dropped and the next
+            -- renew reads the lease again (read-back)
+            result ← some <$> finish .failed sentMs (durS * 1000) epoch (some "the renew timed out (result unknown; read back by the next renew)")
+          else if attempt < 2 then pure ()  -- a conflict (the resourceVersion moved): read again
+          else result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"the renew was refused (exit {rp.exitCode}): {rp.stderr.trim}")
+        | r => result ← some <$> finish r sentMs (durS * 1000) epoch
+  return result.get!
+
+/-- The view stands in for a renew now (LeaseView rule 3): never while a test
+    seam that tests the fence itself is active, never after a SIGTERM. -/
+def leaseViewStands (identity : String) (extraMs : Nat := 0) : IO Bool := do
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return false
+  if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
+    if ← System.FilePath.pathExists f then return false
+  if let some dir ← IO.getEnv "FLARE_TEST_PRESEND_BARRIER" then
+    if ← (System.FilePath.mk dir / "keeper-hold").pathExists then return false
+  if (← keeperSeam "fail").isSome then return false
+  return FlareOperator.LeaseView.stands (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
+
+/-- The leadership epoch (`leaseTransitions`) the view proves now, if it stands. -/
+def leaseViewEpoch (identity : String) (extraMs : Nat := 0) : IO (Option Nat) := do
+  if ← leaseViewStands identity extraMs then
+    return FlareOperator.LeaseView.standingEpoch (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
+  else return none
+
+/-- The keeper's renew (Main's keeper task, the pass's top and the first-build
+    wait): off the window's serial path. A stopped keeper (test seam `stop`)
+    makes no call. -/
+def keeperRenewOnce (leaseName ns identity : String) : IO LeaseKeeper.Renewal := do
+  if (← keeperSeam "stop").isSome then return .renewed
+  return (← renewConfirmed leaseName ns identity false false).renewal
+
+/-- The mid-pass lease fence: true when this pod holds the lease with the
+    time left for a bounded action. Served from the keeper's view when it
+    stands (more left than the action, the API's upper bound, the clock skew
+    and a margin, plus `extraMs`; LeaseView) — no API call, so the window's
+    serial path has no renew. Otherwise (the view is unproven, lost, too old:
+    the keeper failed, stalled or stopped) the check proves the lease itself:
+    a fresh read and a conditional renew, held only from the renew's response
+    and only while a margin of the lease remains, counted from BEFORE the call
+    (StateMachine/LeaseFence: a late answer is not held). A failed or unknown
+    renew is NOT held. The renew tests the holder and the resourceVersion, so
+    it and a standby's takeover (which tests the resourceVersion) cannot both
+    succeed.
+    TEST SEAMS (unset in production): FLARE_TEST_LEASE_RENEW_DELAY_FILE — while
+    the named file exists, the renew is sent after the number of ms it holds
+    (an API answering late) and the view is not used;
+    FLARE_TEST_LEASE_KEEPER_DIR — see `keeperSeam`. -/
+def holdLeaseNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
   -- a clean SIGTERM was seen: this leader no longer starts a gated action
   -- (LeaseKeeper.mayAct); it releases its lease at the next boundary
   if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
-  match ← getLease leaseName ns with
-  | .error e => return .error e
-  | .ok lease =>
-    if lease.holderIdentity != identity then return .ok false
-    let t0 ← IO.monoMsNow
-    match ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" with
-    | some f =>
-      if ← System.FilePath.pathExists f then
-        let ms := ((← IO.FS.readFile f).trim.toNat?).getD 0
-        IO.eprintln s!"[flare-operator] TEST SEAM: lease renew delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
-        IO.sleep ms.toUInt32
-    | none => pure ()
-    let renewed ← renewLease leaseName ns identity
-    let elapsed := (← IO.monoMsNow) - t0
-    let ok := match renewed with | .ok () => true | .error _ => false
-    let held := FlareOperator.LeaseFence.held true ok elapsed (lease.leaseDurationSeconds * 1000)
+  if ← leaseViewStands identity extraMs then return .ok true
+  let rr ← renewConfirmed leaseName ns identity true true
+  match rr.err, rr.renewal with
+  | some e, .failed =>
+    if e.startsWith "the lease could not be read" then return .error e
+    else
+      IO.eprintln s!"[flare-operator] LEASE CHECK: authority NOT confirmed — {e}; the gated action is skipped"
+      return .ok false
+  | _, _ =>
+    let elapsed := (← IO.monoMsNow) - rr.sentMs
+    let held := FlareOperator.LeaseFence.held true (rr.renewal == .renewed) elapsed rr.durationMs
     if !held then
-      let why := match renewed with
-        | .ok () => s!"the renew took {elapsed}ms, less than {FlareOperator.LeaseFence.marginMs}ms of the {lease.leaseDurationSeconds}s lease left"
-        | .error e => s!"the renew failed after {elapsed}ms ({e})"
+      let why := match rr.renewal with
+        | .renewed => s!"the renew took {elapsed}ms, less than {FlareOperator.LeaseFence.marginMs}ms of the {rr.durationMs / 1000}s lease left"
+        | .otherHolder => "another holder has the lease"
+        | .epochChanged => "the leadership epoch changed"
+        | .failed => "the renew failed"
       IO.eprintln s!"[flare-operator] LEASE CHECK: authority NOT confirmed — {why}; the gated action is skipped"
     return .ok held
 
@@ -1786,10 +1918,13 @@ def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
 /-- The lease fence of a map publish, the history write and the prepare: a
     reading left by the last status write that still stands in
     (`leaseStandingNow`: this operator the holder, young, time to spare), else
-    the renew-and-read of `holdLeaseNow`. -/
-def leaseFenceNow (leaseName ns identity : String) : IO (Except String Bool) := do
-  if (← leaseStandingNow identity).isSome then return .ok true
-  holdLeaseNow leaseName ns identity
+    `holdLeaseNow` (the keeper's view, else a fresh read and renew). `extraMs`:
+    what a window needs on top of one action (its own length). -/
+def leaseFenceNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
+  -- (a fence that must also cover a whole window skips the older reading: it
+  -- stands for one status write's margin only)
+  if extraMs == 0 && (← leaseStandingNow identity).isSome then return .ok true
+  holdLeaseNow leaseName ns identity extraMs
 
 /-- Give the lease up on a clean SIGTERM (standard release-on-cancel): clear
     the holder and date the renewal in the past so a standby takes it at

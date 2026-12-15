@@ -652,7 +652,10 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     | _, _, _, _ => none
   let fence := HandoverDrive.fenceStable (fenceOf oBefore) (fenceOf oAfter)
   -- the lease's generation (transitions) of the operator driving this handover
-  let leaderEpoch ← match ← Bridge.leaseStandingNow identity with
+  let leaderEpoch ← match ← Bridge.leaseViewEpoch identity with
+    | some ep => pure ep
+    | none =>
+    match ← Bridge.leaseStandingNow identity with
     | some l => pure l.transitions
     | none =>
       match ← Bridge.getLease leaseName ns with
@@ -929,7 +932,10 @@ def windowOpenAll (ns identity leaseName : String) (e : Handover.Entry) (g : Nat
   let mono ← IO.monoMsNow
   windowAnchorRef.set (wall, mono)
   -- the lease's generation (flared requires a non-zero one on the successor's open)
-  let leaderEpoch ← match ← Bridge.leaseStandingNow identity with
+  let leaderEpoch ← match ← Bridge.leaseViewEpoch identity with
+    | some ep => pure ep
+    | none =>
+    match ← Bridge.leaseStandingNow identity with
     | some l => pure l.transitions
     | none =>
       match ← Bridge.getLease leaseName ns with
@@ -1011,7 +1017,9 @@ def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (
   let some pre := pre? | return .wait "the old master does not report its identity and forward counters"
   -- the lease, then the generation
   if let some why ← windowLedgerBrokenRef.get then return .legacy why
-  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity) with
+  -- a window is not opened on a lease that would not outlast it: the view must show the
+  -- window's own bound on top of one action's (LeaseView rule 3)
+  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity HandoverWindow.windowBoundMs) with
   | .ok true => pure ()
   | _ => return .wait "the lease is not confirmed"
   windowSeam "after-lease"

@@ -1079,7 +1079,12 @@ def judgeFaultLatency (c : Ctx) (name : String) (res? : Option LoadResult) (cont
     c.event s!"latency {name}: the load log could not be read"
     return some (unobservable s!"latency {name}: the load log could not be read")
   | some res =>
-    let (st, line, viol) := latencyJudge name res none (latencyClassOfTest c.test)
+    -- A write that waited the whole W and was answered SERVER_ERROR no_partition_available is the
+    -- product's bounded failure for these cuts (decision 2026-12-15, option A: the 20 s gate holds the
+    -- acknowledged requests; error replies stay with the error bounds). Only that kind is set apart;
+    -- an acknowledged request or any other error is still held to the class limit.
+    let ex : LatencyExemption := { label := "written-off after W (no_partition_available)", kinds := ["no_partition_available"] }
+    let (st, line, viol) := latencyJudge name res (some ex) (latencyClassOfTest c.test)
     c.event line
     c.art "latency.txt" line
     if let some ctl := control.lookup name then

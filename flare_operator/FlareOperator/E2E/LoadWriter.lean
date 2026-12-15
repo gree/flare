@@ -831,8 +831,10 @@ def faultInjectionSuites : List (String × String) :=
     -- a ledger status write inside the window fails once (FLARE_TEST_STATUS_WRITE_FAIL_FILE)
   , ("hc-load-swfail-v2rec-ambiguous", "the `committingReplicas` write that records V2 reaches the API server but is reported failed (test seam)")
   , ("hc-load-swfail-v2rec-unpersisted", "the `committingReplicas` write that records V2 is refused (test seam)")
-  , ("hc-load-swfail-promoting-ambiguous", "the `promoting` write before the full V2 send reaches the API server but is reported failed (test seam)")
-  , ("hc-load-swfail-promoting-unpersisted", "the `promoting` write before the full V2 send is refused (test seam)") ]
+  , ("hc-load-swfail-promoting-ambiguous", "the `promoting` write that follows the full V2 publish reaches the API server but is reported failed (test seam)")
+  , ("hc-load-swfail-promoting-unpersisted", "the `promoting` write that follows the full V2 publish is refused (test seam)")
+  , ("hc-load-swfail-v2rec-tickend-unpersisted", "the V2-recorded write and the tick's own write of the carried entry are both refused (test seam)")
+  , ("hc-load-swfail-v2rec-tickend-ambiguous", "the V2-recorded write and the tick's own write of the carried entry both reach the API server but are reported failed (test seam)") ]
 
 /-- The class of a test (`c.test` is `s-<scenario slug>`); none = the 2 s gate. -/
 -- limitUs = W = 20 s (NodeOpsSwitch.writeWaitMs)

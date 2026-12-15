@@ -44,6 +44,7 @@ import FlareOperatorTests.UnitTestsHandover
 import FlareOperatorTests.UnitTestsRolling
 import FlareOperatorTests.UnitTestsAbsentWindow
 import FlareOperatorTests.UnitTestsHandoverWindow
+import FlareOperatorTests.UnitTestsContinuationWindow
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
 import FlareOperatorTests.UnitTestsRestartWindow
@@ -4028,6 +4029,7 @@ while True:
     && FlareOperator.E2E.Helpers.containsSubstr o.stdout "ADDR host=localhost first=127.0.0.1 last=127.0.0.1 changes=0"
   check ctx s!"load writer: the rendered program resolves, connects, stores against a fake server, writes the log and the address file ({o.stdout.take 300}{o.stderr.take 200})" ok
 
+set_option maxRecDepth 4096 in
 def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
   for (name, ok) in FlareOperator.UnitTestsHandover.results do
@@ -4037,6 +4039,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsAbsentWindow.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindow.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsContinuationWindow.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
     check ctx name ok

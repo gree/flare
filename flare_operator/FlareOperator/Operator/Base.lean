@@ -513,6 +513,18 @@ initialize handoverOwnSendsRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
     committed now (set right before commitPromote; the ledger in
     handoverRef is written only at the end of runHandovers). -/
 initialize handoverCommitBindingRef : IO.Ref (List (String × String)) ← IO.mkRef []
+/-- The successor read fresh for the commit of V2 whose gates were decided
+    before V1: its pod UID, whether the pod is Ready and not terminating (one
+    `kubectl get pod`), and its `stats` reply (the binding's boot and copy id and
+    the reading the commit decision is made on). Read beside the ledger write
+    that precedes the commit, so the commit finds it standing. -/
+structure SuccessorRead where
+  uid : Option String
+  ready : Bool
+  reply : Option String
+  /-- when it was started (monotonic ms) -/
+  startedMs : Nat := 0
+
 /-- What the 100 ms window asks of the pass's promotion commit (Main.lean). The
     gates of V2 (the evidence reads, the history store, the intent's write) are
     decided BEFORE the window (`precompute`, against the state V1 will leave),
@@ -527,6 +539,9 @@ inductive WinCommitReq where
   /-- the same for the ordinary sequence (no node-side seal): the successor is
       read once more and must read the same binding and allow the promotion -/
   | fastReread (ucs : FlareClusterState)
+  /-- the same, with the successor's fresh reading already started (beside the
+      ledger write before the commit) -/
+  | fastRereadWith (ucs : FlareClusterState) (read : Task (Except IO.Error SuccessorRead))
   /-- forget the precomputation of the partition (rolled back, abandoned) and
       the pending history intents of `successor` (persisted by the process that
       opened the window, which may be another one) -/
@@ -595,6 +610,16 @@ initialize handoverSeenAliveRef : IO.Ref (Option (List String)) ← IO.mkRef non
 initialize handoverWakeRef : IO.Ref Bool ← IO.mkRef false
 initialize handoverLoadedRef : IO.Ref Bool ← IO.mkRef false
 initialize handoverDirtyRef : IO.Ref Bool ← IO.mkRef false
+/-- The ledger this process KNOWS the API server holds: what it read at load and
+    what every CONFIRMED status write wrote (a write that was refused, timed
+    out or answered after the lease changed is not in it, even when it reached
+    the server). The V2 the live map holds is published or persisted only when
+    this names it (HandoverDrive.v2Unrecorded). -/
+initialize handoverDurableRef : IO.Ref Handover.Ledger ← IO.mkRef {}
+/-- (E, P-A) The derived handover ids whose `history discard` is confirmed on
+    every pod it was sent to: hid → the pod keys that answered. Memory only: a
+    restart sends the discard again (idempotent). -/
+initialize derivedDiscardRef : IO.Ref (List (String × List String)) ← IO.mkRef []
 /-- a handover is running: the leader loop does not wait the full interval -/
 initialize handoverActiveRef : IO.Ref Bool ← IO.mkRef false
 /-- the handover's fast loop could not renew the lease: the rest of the

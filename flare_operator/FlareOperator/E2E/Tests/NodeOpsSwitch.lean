@@ -263,23 +263,18 @@ def ErrorBound.violation (b : ErrorBound) (svc peer : LoadStats) : Option String
 /-- W: how long flared waits for a master in the map before a write fails. -/
 def writeWaitMs : Nat := 20000
 
-/-- The bound of a planned switch's master-absent window: W/2 = 10 s, with
-    or without history continuation. Under continuation it was W·0.75 = 15 s:
-    seven runs on 5ee83d56 / 6ed0cb11 measured 6967 to 12384 ms. The
-    continuation prepare, the promotion gates and the status writes still sit
-    inside the window, but the flared reads go to the pod's own port, the
-    `preparing` write runs beside the prepare's reads and the publishes reuse
-    the lease reading of the write before them
-    (StateMachine/HandoverWindow.lean, docs/handover-window.md): expected
-    4–6 s, so 10 s fails a return to the old sequence and passes a slow
-    runner. The 2 s goal of the issue is not reached (the prepare needs the
-    old master's last sequence, read after V1); lower this to the measured
-    maximum plus margin when the E2E runs are in. -/
+/-- The bound of a planned switch's master-absent window: the window's own 2 s
+    (`HandoverWindow.windowBoundMs`) with the 100 ms window and with the history
+    continuation (its gates are decided before V1, it has no `preparing` write,
+    its ConfigMap persist is one request and its `promoting` write follows the
+    V2 publish: docs/design-continuation-window-2s.md; it was W/2 = 10 s from
+    seven runs of 6.9-12.4 s); W/2 = 10 s otherwise. The fault-injection cases
+    are gated as their own class (20 s) and do not use this bound for a window
+    they hold on purpose. -/
 def absentBoundMs (cfg : ClusterConfig) : Nat :=
-  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HANDOVER_WINDOW", "on") then
+  if cfg.operatorEnv.contains ("FLARE_OPERATOR_HANDOVER_WINDOW", "on")
+      || cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then
     HandoverWindow.windowBoundMs
-  else if cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") then
-    HandoverWindow.continuationWindowBoundMs writeWaitMs
   else writeWaitMs / 2
 
 private def boundLabel (boundMs : Nat) : String :=
@@ -390,7 +385,7 @@ def switchVerdict (o : SwitchObs) : Option String :=
     successor for a cordon move and failed a handover's drain check. -/
 private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (errorBound : Option ErrorBound := none)
     (absentChecked : Bool := true) (restartWindow : Option (IO.Ref RestartMeasure) := none)
-    (cls : Option LatencyClass := none) :
+    (cls : Option LatencyClass := none) (absentBound : Option Nat := none) :
     IO (Except String SwitchObs) := do
   match ← c.placement with
   | .error e => return .error e
@@ -934,7 +929,17 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- the master-absent window of each handover, from the operators' logs
     let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000
     let absent := AbsentWindow.scan opLog
-    c.event (absentSummary absent (absentBoundMs c.cfg))
+    c.event (absentSummary absent (absentBound.getD (absentBoundMs c.cfg)))
+    -- the continuation's healthy window is the SHORT one: the promotion gates
+    -- were decided before V1 and only the successor was read again in the
+    -- window. A silent fallback to the full gates (about 1.7 s longer) must not
+    -- pass for it: the operator log names the fast path of every window
+    let contOn := c.cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on")
+    let fastLines := (opLog.splitOn "\n").filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "gates decided before V1, successor re-read): fast path taken"
+    let fallbackLines := (opLog.splitOn "\n").filter fun l => containsSubstr l "the gates decided before V1 do not stand" || containsSubstr l "no decision was made before the window"
+    c.event s!"continuation fast-path lines in the operator log: {fastLines.length} (fallbacks to the full gates: {fallbackLines.length})"
+    if contOn && absentChecked && absentBound.isNone && (op == .deleteMaster || op == .cordonMaster) && fastLines.isEmpty then
+      checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the continuation's window did not take the fast path (gates decided before V1, successor re-read): no `fast path taken` line in the operator log; fallbacks to the full gates: {fallbackLines.take 2}")
     -- a handover that was HALTED (a silent successor, no continuation proof)
     -- is no ordinary switch: the scenarios that bound the window must show none
     let halted := (opLog.splitOn "\n").filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
@@ -1013,12 +1018,12 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                            absent, absentRequired := op == .deleteMaster || op == .rollingRestart || op == .drainMaster,
                            absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss,
                            absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover,
-                           absentBoundMs := absentBoundMs c.cfg }
+                           absentBoundMs := absentBound.getD (absentBoundMs c.cfg) }
     c.art "report.txt" (o.svc.summary "svc")
     c.art "report.txt" (o.peer.summary "peer")
     if restartWindow.isSome then
       c.art "report.txt" s!"refusals tolerated as the flared restart's own (peer writers + own probes {o.restartProbeRefused}): {o.restartRefusals.length} (window {repr o.restartWindow}; {(o.restartRefusals.map (·.t0)).min?.getD 0}..{(o.restartRefusals.map (·.t1)).max?.getD 0} us epoch)"
-    c.art "report.txt" (absentSummary absent (absentBoundMs c.cfg))
+    c.art "report.txt" (absentSummary absent (absentBound.getD (absentBoundMs c.cfg)))
     return .ok o
 
 /-- Every flared pod of the cluster: name, UID, restart count, container ID
@@ -1034,7 +1039,8 @@ private def podIncarnations (c : Ctx) : IO (List (String × String × String × 
 
 def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (errorBound : Option ErrorBound := none)
     (injectedRestarts : Option (IO.Ref (List String)) := none) (absentChecked : Bool := true)
-    (restartWindow : Option (IO.Ref RestartMeasure) := none) (cls : Option LatencyClass := none) : IO TestResult := do
+    (restartWindow : Option (IO.Ref RestartMeasure) := none) (cls : Option LatencyClass := none)
+    (absentBound : Option Nat := none) : IO TestResult := do
   -- a flared that restarts INSIDE its pod (same UID) during an operation
   -- that only replaces or keeps pods is no part of the operation
   -- (41278035134: a master's flared died with no log line): recorded before
@@ -1043,7 +1049,7 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
   let inc0 ← podIncarnations c
   for (n, u, r, cid, last) in inc0 do
     IO.eprintln s!"# [{c.test}] before: {n} uid {u} restarts {r} container {cid} lastState.terminated {last}"
-  let run ← switchRun c op noreplyDeletes errorBound absentChecked restartWindow cls
+  let run ← switchRun c op noreplyDeletes errorBound absentChecked restartWindow cls absentBound
   let inc1 ← podIncarnations c
   let mut unexpected : List String := []
   -- a restart the test itself injected (history continuation: flared of the
@@ -2819,8 +2825,8 @@ def heldCommitBoundExceeded (delaySecs : Nat) : ErrorBound :=
     FLARE_TEST_ARMED_DROP_DIR (history-continuation-handover-load-dropped). -/
 def armedDropDir : String := "/tmp/armed-drop"
 
-/-- The file the operator's FLARE_TEST_STATUS_WRITE_FAIL_FILE names (one line: `PHASE MODE [v2|nov2] [once]`,
-    HandoverDrive.SaveSeam). -/
+/-- The file the operator's FLARE_TEST_STATUS_WRITE_FAIL_FILE names (one seam per line: `PHASE MODE [v2|nov2] [once]
+    [tickend]`, HandoverDrive.SaveSeam; `tickend` = the tick's own write and the one after a V2 publish). -/
 def statusWriteFailFile : String := "/tmp/status-write-fail"
 
 /-- Samples every ~100 ms how many serving pods answer `own_role master` (all pods read in parallel): `worst`
@@ -2865,7 +2871,9 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
     let opPod ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[0].metadata.name}"] with
       | .ok o => pure o.trim | .error _ => pure ""
     if opPod.isEmpty then return .fail "no operator pod to arm the status-write failure seam in"
-    match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"echo '{line}' > {statusWriteFailFile}"] with
+    -- one seam per line of the file; ` | ` in `line` separates them (two failures together)
+    let quoted := String.intercalate " " ((line.splitOn " | ").map fun l => s!"'{l}'")
+    match ← kubectl ["exec", "-n", ns, opPod, "--", "sh", "-c", s!"printf '%s\\n' {quoted} > {statusWriteFailFile}"] with
     | .ok _ => pure ()
     | .error e => return .fail s!"could not arm FLARE_TEST_STATUS_WRITE_FAIL_FILE in {opPod}: {e.take 200}"
   -- delayed successor: the suite sets the seam env on every flared; the
@@ -2888,9 +2896,13 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
     if delaySecs <= 20 && !restartInWindow then none
     else if exceedsBound then some (heldCommitBoundExceeded delaySecs)
     else some (heldCommitBound delaySecs)
+  -- the healthy window is held to the window's own 2 s; the fault cases keep the bound they had (W/2) and
+  -- their own latency class (20 s)
+  let faultCase := armedDrop || statusFail.isSome
   let r ← switchTest c .deleteMaster (injectedRestarts := some restarted) (errorBound := bound)
     (absentChecked := delaySecs == 0 && !restartInWindow)
     (restartWindow := if restartInWindow then some window else none)
+    (absentBound := if faultCase then some (writeWaitMs / 2) else none)
   stop.set true
   stopSample.set true
   if let some t := sampler then discard <| IO.wait t
@@ -2900,12 +2912,13 @@ def continuationLoadTest (c : Ctx) (delaySecs : Nat := 0) (restartInWindow : Boo
       let opLog ← match ← kubectl ["logs", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "--since-time", t0, "--tail=-1"] with
         | .ok o => pure o | .error _ => pure ""
       let lines := opLog.splitOn "\n"
-      let seam := lines.filter fun l => containsSubstr l "TEST SEAM: the " && containsSubstr l "status write of"
+      let seam := lines.filter fun l => containsSubstr l "TEST SEAM: the " && (containsSubstr l "status write of" || containsSubstr l "tick-end write of")
+      let seamsArmed := (line.splitOn " | ").length
       let ends := lines.filter fun l => containsSubstr l "HANDOVER" && (containsSubstr l " done in " || containsSubstr l "gave up")
       let halted := lines.filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
       c.art "status-write-fail.txt" s!"seam line `{line}`; seam fired {seam.length}x {seam.take 2}; ends {ends.take 2}; halted {halted.take 2}; masters sampled {← sampleCount.get}, worst (two consecutive samples) {← worstMasters.get}"
-      if seam.isEmpty then
-        return .fail s!"the status-write failure seam (`{line}`) never fired: the write inside the window was not exercised"
+      if seam.length < seamsArmed then
+        return .fail s!"the status-write failure seam (`{line}`) fired {seam.length}x of {seamsArmed}: a write inside the window was not exercised"
       if (← worstMasters.get) > 1 then
         return .fail s!"two pods answered own_role master on two consecutive samples ({← worstMasters.get} masters) with the status write failing"
       if ends.isEmpty then
@@ -3222,9 +3235,11 @@ def continuationLoadDroppedSuite : TestSuite :=
 /-- history-continuation-handover-load-swfail-*: the same load and delete as history-continuation-handover-load,
     with the operator's status write of one phase made to fail once (test seam
     FLARE_TEST_STATUS_WRITE_FAIL_FILE of the operator, inert without its file; HandoverDrive.SaveSeam), inside the
-    master-absent window: `v2rec` = the `committingReplicas` write that records V2, `promoting` = the write before
-    the full V2 send; `ambiguous` = the write reaches the API server but the operator sees a failure, `unpersisted`
-    = the write is refused. Pass: the seam fired, 0 acknowledged writes missing, 0 write errors, at most one pod
+    master-absent window: `v2rec` = the `committingReplicas` write that records V2, `promoting` = the write that
+    now FOLLOWS the full V2 publish (the tick's own write, `tickend`), `v2rec-tickend-*` = the V2-recorded write AND
+    the tick's own write of the carried entry failing together (the live map holds a V2 no ledger names: nothing is
+    published or persisted until a later write names it); `ambiguous` = the write reaches the API server but the
+    operator sees a failure, `unpersisted` = the write is refused. Pass: the seam fired, 0 acknowledged writes missing, 0 write errors, at most one pod
     answering own_role master on any two consecutive samples, the handover ended done (or cleanly aborted), no
     HALTED. Latency is judged as fault injection (`faultInjectionSuites`, slugs `hc-load-swfail-*`). -/
 def continuationLoadStatusFailSuite (slug : String) (seamLine : String) : TestSuite :=
@@ -3247,8 +3262,12 @@ def continuationLoadStatusFailSuite (slug : String) (seamLine : String) : TestSu
 def continuationLoadStatusFailSuites : List TestSuite :=
   [ continuationLoadStatusFailSuite "v2rec-ambiguous" "committingReplicas ambiguous v2 once",
     continuationLoadStatusFailSuite "v2rec-unpersisted" "committingReplicas unpersisted v2 once",
-    continuationLoadStatusFailSuite "promoting-ambiguous" "promoting ambiguous once",
-    continuationLoadStatusFailSuite "promoting-unpersisted" "promoting unpersisted once" ]
+    continuationLoadStatusFailSuite "promoting-ambiguous" "promoting ambiguous once tickend",
+    continuationLoadStatusFailSuite "promoting-unpersisted" "promoting unpersisted once tickend",
+    continuationLoadStatusFailSuite "v2rec-tickend-unpersisted"
+      "committingReplicas unpersisted v2 once | committingReplicas unpersisted v2 once tickend",
+    continuationLoadStatusFailSuite "v2rec-tickend-ambiguous"
+      "committingReplicas ambiguous v2 once | committingReplicas ambiguous v2 once tickend" ]
 
 /-- node-ops-switch-tmpfs-continuation-cordon-master: C1 (cordon + drain of
     the master's worker, the node guard and the cordon move) with three

@@ -376,19 +376,6 @@ def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except Stri
   | .ok j => return .ok (((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD "")
   | .error _ => return .ok ""
 
-/-- The node-map ConfigMap's data in ONE request: a merge patch of `data.nodeMap`.
-    `kubectl apply -f` first reads the object (and validates the manifest
-    against the server's schema) before it patches, which cost the persisted
-    write of a map inside the master-absent window about half of its
-    ~0.5 s. A merge patch writes the same value; an object that does not exist
-    yet (or any refusal) is the caller's to meet with the apply. -/
-def mergePatchConfigMapData (cmName ns data : String) : IO (Except String Unit) := do
-  let patch := (Lean.Json.mkObj [("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str data)])]).compress
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
-    "--type=merge", "-p", patch] }
-  if out.exitCode != 0 then return .error s!"configmap merge patch refused: {out.stderr.trim}"
-  return .ok ()
-
 /-- Install `g` on the ConfigMap (before this leader's first write). A larger
     annotation is `stale`; an equal one is already installed. -/
 def installConfigMapGen (cmName ns : String) (g : Nat) : IO (Except String Bool) := do
@@ -439,11 +426,72 @@ def writeConfigMapFenced (cmName ns data : String) (g : Nat) : IO (Except String
         return .ok ()
       | .error e => return .error e
 
-/-- Update (or create) a ConfigMap with the current node-map data.
-    Used to persist the operator's view of the cluster for observability.
-    Uses retry logic for resilience.
+/-- The map version a persisted node-map `data` holds (`version=` line). -/
+def nodeMapDataVersion (data : String) : Nat :=
+  (FlareClusterState.fromNodeMapData data).nodeMapVersion
 
-    kubectl create configmap <name> -n <ns> --from-literal=nodeMap=<data> -o yaml --dry-run=client | kubectl apply -f - -/
+/-- May the node map of version `ours` replace the stored `data`? Never a newer
+    one: a persisted map is only ever replaced by the same or a higher version
+    (SAF-09: what a publish carries is what the ConfigMap holds). -/
+def persistMayReplace (ours : Nat) (stored : Option String) : Bool :=
+  match stored with
+  | some d => nodeMapDataVersion d ≤ ours
+  | none => true
+
+/-- The node map persisted in ONE request that carries a precondition (what the
+    old blind merge patch did not): a JSON patch of `data.nodeMap` that tests
+    the object's `resourceVersion` — the one the last own write returned (the
+    cache), or the one just read. A refusal (someone wrote the object since)
+    drops the cache, reads the object again and, when the version it holds is
+    NEWER than ours, stops with an error (it is never overwritten with an older
+    map; the caller holds its publish); else patches with the fresh
+    resourceVersion. An object that does not exist is created (`kubectl create`:
+    a create race is an AlreadyExists, which reads the winner and goes on from
+    there, never an overwrite). Persisted-before-publish (SAF-09) is the
+    caller's: it publishes only after `.ok`. -/
+def casPersistNodeMap (cmName ns data : String) : IO (Except String Unit) := do
+  let ours := nodeMapDataVersion data
+  let attempt := fun (rv : String) =>
+    patchConfigMap cmName ns [
+      Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+      Lean.Json.mkObj [("op", "replace"), ("path", "/data/nodeMap"), ("value", Lean.Json.str data)]]
+  let keep := fun (rv : String) => do
+    let g ← configMapFenceGenRef.get
+    configMapCacheRef.set (some (cmName, rv, g))
+  let cached ← configMapCacheRef.get
+  if let some (c, rv, _) := cached then
+    if c == cmName && !rv.isEmpty then
+      match ← attempt rv with
+      | .ok rv2 => keep rv2; return .ok ()
+      | .error _ => configMapCacheRef.set none
+  let mut lastErr := "the node-map ConfigMap could not be written"
+  for _ in [0:3] do
+    match ← readConfigMapFence cmName ns with
+    | .error e =>
+      if (e.splitOn "NotFound").length > 1 then
+        let manifest := (Lean.Json.mkObj [
+          ("apiVersion", "v1"), ("kind", "ConfigMap"),
+          ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
+          ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str data)])]).compress
+        match ← kubectlApplyManifest manifest "create" with
+        | .ok _ => configMapCacheRef.set none; return .ok ()
+        | .error e2 =>
+          lastErr := s!"configmap create failed: {e2}"
+          -- another writer created it first: read what it holds
+          if (e2.splitOn "AlreadyExists").length > 1 then continue else return .error lastErr
+      else return .error e
+    | .ok (rv, _, stored) =>
+      if !persistMayReplace ours stored then
+        return .error s!"the node-map ConfigMap already holds a newer map (v{(stored.map nodeMapDataVersion).getD 0} > v{ours}): not overwritten"
+      match ← attempt rv with
+      | .ok rv2 => keep rv2; return .ok ()
+      | .error e => lastErr := e; configMapCacheRef.set none
+  return .error lastErr
+
+/-- Update (or create) a ConfigMap with the current node-map data.
+    Used to persist the operator's view of the cluster. One request with a
+    precondition (`casPersistNodeMap`) in the steady state; the 100 ms window's
+    leader (a generation installed on the ConfigMap) keeps its fenced patch. -/
 def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Except String Unit) := do
   -- the 100 ms window's leader (a generation installed on the ConfigMap):
   -- one fenced patch, never a blind apply; a superseded leader stops here
@@ -455,29 +503,9 @@ def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Exce
       if e.startsWith "superseded" then
         configMapFenceGenRef.set 0
         return .error e
-      -- the ConfigMap object may not exist yet (first build): the legacy create below
+      -- the ConfigMap object may not exist yet (first build): the create below
       if (e.splitOn "NotFound").length > 1 then pure () else return .error e
-  -- the object exists in every cluster that has published a map: one patch
-  -- request; the apply below creates it when it does not, and meets any
-  -- refusal with its own retries
-  match ← mergePatchConfigMapData cmName ns nodeMapData with
-  | .ok () => return .ok ()
-  | .error _ => pure ()
-  retry s!"update configmap {cmName}" do
-    -- Idempotent create-or-update WITHOUT a shell. `nodeMapData` contains node
-    -- names sourced from untrusted TCP `node add` input, so it must never be
-    -- interpolated into a `sh -c` string. We render the ConfigMap manifest with
-    -- `kubectl create` (argv-direct: nodeMapData is a single argv element, not
-    -- shell-parsed). The manifest is rendered here as JSON (the object
-    -- `kubectl create configmap --from-literal` renders, without the process
-    -- that spent a round trip of the master-absent window) and applied.
-    let manifest := (Lean.Json.mkObj [
-      ("apiVersion", "v1"), ("kind", "ConfigMap"),
-      ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
-      ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str nodeMapData)])]).compress
-    match ← kubectlApplyManifest manifest with
-    | .error e => return .error s!"configmap apply failed: {e}"
-    | .ok _ => return .ok ()
+  casPersistNodeMap cmName ns nodeMapData
 
 -- ===========================================================================
 -- Cluster Replication Bridge Functions

@@ -578,6 +578,21 @@ def v2Unrecorded (mem durable : List Entry) : List Entry :=
   -- node-side records and the intent decided before the window carry a restart)
   mem.filter fun e => e.gen == 0 && e.v2.isSome && !durableNamesV2 durable e
 
+/-- Does the tick-end status write carry anything the ledger needs? Not when
+    the only entries that differ from the tick's start are `preparing` ones
+    (and none was dropped): (P-A) `preparing` is never written — the ledger
+    stays `demoting` through the drain and the prepare, the stored entry is
+    what a restart prepares again from (idempotent per hid), and the in-memory
+    entry carries the next tick. A prepare that decided nothing (a lagging
+    barrier, an unconfirmed read) leaves exactly that, and the write is ~650 ms
+    inside the master-less window (49554220651). Every other change, a dropped
+    entry and a dirty ledger (an earlier write that was not confirmed) still
+    write. -/
+def tickEndWriteNeeded (before out : Ledger) (dirty : Bool) : Bool :=
+  dirty
+    || out.entries.any (fun x => x.phase != .preparing && !before.entries.contains x)
+    || before.entries.any (fun y => !out.entries.any (·.partition == y.partition))
+
 /-- The gate decision for a publish. `keys` = the targets it asks for
     (`none` = the whole fleet). Without a held entry a publish is as before.
     With one: a fleet-wide publish is skipped; a targeted one keeps only the

@@ -100,6 +100,41 @@ def tailBehind (src : SourceObs) (lBefore lAfter : Option Nat) (r : ReplicaObs) 
       && (match r.cursor with | some c => c < l | none => false)
       && (excluded src lBefore lAfter { r with cursor := some l }).isNone
 
+/-- The in-tick barrier poll (the window is open: a lagging barrier must not
+    end the tick, whose status write and next tick cost ~1 s inside it,
+    49554220651). The readings are the same, asked again every
+    `barrierPollIntervalMs`; the conditions are not touched (`tailBehind` /
+    `excluded` decide on every reading). -/
+def barrierPollIntervalMs : Nat := 25
+
+/-- The most one tick polls: the seal budget of the window sequence
+    (`WindowProto.sealBudgetMs`, 1000 ms), far under the lease proof margin
+    (`HandoverDrive.casMarginSec`, 5 s; the lease fence follows the poll). -/
+def barrierPollMaxMs : Nat := 1000
+
+/-- The poll budget: the least of the cap, what is left of the tail wait
+    (`tailWaitMs` from the phase start) and what is left to the handover
+    deadline. 0 = poll nothing (the old path: the tick ends). -/
+def barrierPollBudgetMs (tailLeftMs deadlineLeftMs : Nat) : Nat :=
+  min barrierPollMaxMs (min tailLeftMs deadlineLeftMs)
+
+/-- Ask again until `ok` holds or `budgetMs` is spent. `first` is the reading
+    already taken (not accepted: the caller found it lagging). Returns the last
+    reading and whether `ok` held on it; a reading that is not `ok` is never
+    turned into an accepted one. -/
+def pollBarrier {α : Type} (nowMs : IO Nat) (sleepMs : Nat → IO Unit) (budgetMs : Nat)
+    (read : IO α) (ok : α → Bool) (first : α) : IO (α × Bool) := do
+  let t0 ← nowMs
+  let mut cur := first
+  let mut good := false
+  while !good do
+    let used := (← nowMs) - t0
+    if used + barrierPollIntervalMs > budgetMs then break
+    sleepMs barrierPollIntervalMs
+    cur ← read
+    good := ok cur
+  pure (cur, good)
+
 /-- The replicas to prepare (map order) and the excluded ones with why. -/
 def partition (src : SourceObs) (lBefore lAfter : Option Nat) (rs : List ReplicaObs) :
     List String × List (String × String) :=

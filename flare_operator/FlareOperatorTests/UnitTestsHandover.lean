@@ -1350,4 +1350,62 @@ def results : List (String × Bool) := Id.run do
   r := r ++ statusWriteResults
   return r
 
+/-- The tick-end write and the in-tick barrier poll (continuation window,
+    49554220651). -/
+def tickEndResults : List (String × Bool) := Id.run do
+  let base : Entry := { (default : Entry) with phase := .demoting }
+  let prepping : Entry := { base with phase := .preparing, drainProven := true, phaseMs := 5 }
+  let led := fun (es : List Entry) => ({ entries := es } : Ledger)
+  let need := HandoverDrive.tickEndWriteNeeded
+  let mut r : List (String × Bool) := []
+  r := r ++ [("tick-end write: a prepare that decided nothing (the entry only went demoting -> preparing) writes nothing; a dirty ledger, a changed or dropped or added entry still write",
+              !need (led [base]) (led [prepping]) false
+                && !need (led [prepping]) (led [{ prepping with phaseMs := 9 }]) false
+                && need (led [base]) (led [prepping]) true
+                && need (led [base]) (led [{ base with phase := .committingReplicas }]) false
+                && need (led [base]) (led [{ prepping with phase := .promoting }]) false
+                && need (led [base]) (led []) false
+                && need (led [base]) (led [prepping, { base with partition := 1 }]) false
+                && need (led [base]) (led [{ base with reason := "x" }]) false
+                && !need (led [base]) (led [base]) false)]
+  r := r ++ [("barrier poll budget: the least of the cap, the tail wait left and the deadline left (0 = the old path)",
+              HistoryContinuation.barrierPollBudgetMs 3000 9000 == HistoryContinuation.barrierPollMaxMs
+                && HistoryContinuation.barrierPollBudgetMs 300 9000 == 300
+                && HistoryContinuation.barrierPollBudgetMs 3000 120 == 120
+                && HistoryContinuation.barrierPollBudgetMs 0 9000 == 0
+                && HistoryContinuation.barrierPollBudgetMs 3000 0 == 0
+                && HistoryContinuation.barrierPollMaxMs < HandoverDrive.casMarginSec * 1000)]
+  return r
+
+/-- A fake clock the poll sleeps on, and a reading that lags `lag` more times. -/
+def barrierPollResultsIO : IO (List (String × Bool)) := do
+  let src : HistoryContinuation.SourceObs := { latestSeq := some 100, epoch := some "3:e", masterId := some "m" }
+  let rep : HistoryContinuation.ReplicaObs :=
+    { key := "r:12121", bindingAtStart := some "b", bindingNow := some "b", cursor := some 90, followState := some "following",
+      epoch := some "3:e", masterId := some "m", inFlightFromOld := some 0,
+      activeSlave := true, ready := true, r3Eligible := true }
+  let behindOf := fun (x : HistoryContinuation.ReplicaObs) => HistoryContinuation.tailBehind src (some 100) (some 100) x
+  let run := fun (cursors : List Nat) (budget : Nat) => do
+    let clock ← IO.mkRef (0 : Nat)
+    let reads ← IO.mkRef (0 : Nat)
+    let (last, caught) ← HistoryContinuation.pollBarrier (clock.get) (fun ms => clock.modify (· + ms)) budget
+      (do
+        let n ← reads.modifyGet fun n => (n, n + 1)
+        pure { rep with cursor := some ((cursors.getD n 99)) })
+      (fun x => !behindOf x) rep
+    pure (last, caught, ← reads.get, ← clock.get)
+  -- lagging, then caught up inside the budget: the same tick goes on, with the reading that caught up
+  let (l1, c1, n1, t1) ← run [93, 97, 100] 1000
+  -- never caught up: the budget runs out (the old path), the last reading is returned as lagging
+  let (l2, c2, n2, t2) ← run [93, 97, 99] 100
+  -- a zero budget reads nothing
+  let (_, c3, n3, _) ← run [100] 0
+  let (ok2, no2) := HistoryContinuation.partition src (some 100) (some 100) [l2]
+  let (ok1, _) := HistoryContinuation.partition src (some 100) (some 100) [l1]
+  return [("barrier poll: lagging then caught up inside the budget -> the same tick goes on (accepted only at the old master's last sequence)",
+            c1 && n1 == 3 && t1 == 75 && l1.cursor == some 100 && ok1 == ["r:12121"]),
+          ("barrier poll: never caught up -> the budget ends the poll (old path), bounded by the budget; a lagging replica is never accepted",
+            !c2 && n2 == 4 && t2 == 100 && l2.cursor == some 99 && ok2.isEmpty && no2.length == 1),
+          ("barrier poll: no budget -> no reading, not caught up", !c3 && n3 == 0)]
+
 end FlareOperator.UnitTestsHandover

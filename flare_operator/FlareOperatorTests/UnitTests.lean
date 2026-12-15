@@ -4039,6 +4039,10 @@ def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
   for (name, ok) in FlareOperator.UnitTestsHandover.results do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsHandover.tickEndResults do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsHandover.barrierPollResultsIO do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRolling.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsAbsentWindow.results do

@@ -601,48 +601,90 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
       | some k => do pure (some k, ← podCmdOf k ns "stats")
     let ob := ((rs.find? (·.1.isNone)).map (·.2)).getD none
     pure (ob, rs.filterMap fun (k, o) => k.map fun k => (k, contBinding pods k o))
-  let replies ← stepTimed tag "reads: replicas (barrier)" do
+  let replies0 ← stepTimed tag "reads: replicas (barrier)" do
     parMap keys fun k => do pure (k, ← podCmdOf k ns "stats")
-  let oAfter ← stepTimed tag "read: old master (after the barrier)" (podCmdOf e.oldMaster ns "stats")
+  let oAfter0 ← stepTimed tag "read: old master (after the barrier)" (podCmdOf e.oldMaster ns "stats")
   let readyKeys := (pods.filter fun p => p.ready && !p.terminating).map Bridge.PodInfo.toNodeKey
-  let mut obsList : List HistoryContinuation.ReplicaObs := []
-  for (k, out) in replies do
-    let cls ← handoverSuccessorClass st k out
-    let sts := (out.map PromotionEvidence.parseStats).getD {}
-    let fs := out.bind (statStr · "repl_follow_state")
-    IO.eprintln s!"[flare-operator] {tag}: barrier reading of {k}: R3 {cls.label}, follow {fs.getD "unreadable"}, cursor {(out.bind (statNat · "rocksdb_repl_last_lsn")).map toString |>.getD "?"}, epoch {(out.bind (statStr · "rocksdb_source_epoch")).getD "?"}"
-    obsList := obsList ++ [{
-      key := k, bindingAtStart := (start.lookup k).getD none, bindingNow := contBinding pods k out,
-      cursor := out.bind (statNat · "rocksdb_repl_last_lsn"), followState := fs,
-      needsRebuild := fs == some "needs_rebuild",
-      epoch := out.bind (statStr · "rocksdb_source_epoch"), masterId := out.bind (statStr · "rocksdb_master_id"),
-      inFlightFromOld := oAfter.bind (statDest · "proxy_write_in_flight" k),
-      activeSlave := (st.lookupNode k).any fun n =>
-        n.role == FlareRole.Slave && n.partition == Int.ofNat e.partition && n.state == FlareState.Active,
-      -- at the barrier (after V1) every copy of the partition reads
-      -- `lagging` (the partition has only the Master/Down placeholder):
-      -- the same reading the handover's own promotion gate accepts
-      -- (PromotionEvidence.handoverCommitAllows), never forbidden / unknown
-      -- (42120599042: "the successor is not continued (not R3 eligible)")
-      ready := readyKeys.contains k, r3Eligible := PromotionEvidence.handoverCommitAllows cls,
-      partialCopy := sts.copyPartial == some 1, quarantined := sts.quarantined == some 1,
-      repairPending := repairDests.contains k }]
-  let src : HistoryContinuation.SourceObs := {
-    latestSeq := oAfter.bind (statNat · "rocksdb_latest_sequence_number"),
-    epoch := oAfter.bind (statStr · "rocksdb_source_epoch"),
-    masterId := oAfter.bind (statStr · "rocksdb_master_id"),
-    boot := oAfter.bind (statNat · "reconstruction_boot_id") }
   let lBefore := oBefore.bind (statNat · "rocksdb_latest_sequence_number")
+  -- one barrier reading (every replica, then the old master) judged: the
+  -- observations, the old master's reading and the replicas the tail wait
+  -- is for. `quiet` skips the per-replica log line (the in-tick re-reads).
+  let judge : Bool → List (String × Option String) → Option String →
+      IO (List HistoryContinuation.ReplicaObs × HistoryContinuation.SourceObs × List HistoryContinuation.ReplicaObs) :=
+    fun quiet replies oAfter => do
+    let mut obsList : List HistoryContinuation.ReplicaObs := []
+    for (k, out) in replies do
+      let cls ← handoverSuccessorClass st k out
+      let sts := (out.map PromotionEvidence.parseStats).getD {}
+      let fs := out.bind (statStr · "repl_follow_state")
+      if !quiet then
+        IO.eprintln s!"[flare-operator] {tag}: barrier reading of {k}: R3 {cls.label}, follow {fs.getD "unreadable"}, cursor {(out.bind (statNat · "rocksdb_repl_last_lsn")).map toString |>.getD "?"}, epoch {(out.bind (statStr · "rocksdb_source_epoch")).getD "?"}"
+      obsList := obsList ++ [{
+        key := k, bindingAtStart := (start.lookup k).getD none, bindingNow := contBinding pods k out,
+        cursor := out.bind (statNat · "rocksdb_repl_last_lsn"), followState := fs,
+        needsRebuild := fs == some "needs_rebuild",
+        epoch := out.bind (statStr · "rocksdb_source_epoch"), masterId := out.bind (statStr · "rocksdb_master_id"),
+        inFlightFromOld := oAfter.bind (statDest · "proxy_write_in_flight" k),
+        activeSlave := (st.lookupNode k).any fun n =>
+          n.role == FlareRole.Slave && n.partition == Int.ofNat e.partition && n.state == FlareState.Active,
+        -- at the barrier (after V1) every copy of the partition reads
+        -- `lagging` (the partition has only the Master/Down placeholder):
+        -- the same reading the handover's own promotion gate accepts
+        -- (PromotionEvidence.handoverCommitAllows), never forbidden / unknown
+        -- (42120599042: "the successor is not continued (not R3 eligible)")
+        ready := readyKeys.contains k, r3Eligible := PromotionEvidence.handoverCommitAllows cls,
+        partialCopy := sts.copyPartial == some 1, quarantined := sts.quarantined == some 1,
+        repairPending := repairDests.contains k }]
+    let src : HistoryContinuation.SourceObs := {
+      latestSeq := oAfter.bind (statNat · "rocksdb_latest_sequence_number"),
+      epoch := oAfter.bind (statStr · "rocksdb_source_epoch"),
+      masterId := oAfter.bind (statStr · "rocksdb_master_id"),
+      boot := oAfter.bind (statNat · "reconstruction_boot_id") }
+    -- under load the followers are a few sequences behind L at V1; flared
+    -- keeps a running follower on its demoted source, so they drain that
+    -- finite tail: wait for it (bounded) before deciding (42163241045: the
+    -- successor's cursor 16808 vs L 16838, decided at once, no continuation)
+    let behind : List HistoryContinuation.ReplicaObs := match src.latestSeq with
+      | some _ => obsList.filter (HistoryContinuation.tailBehind src lBefore src.latestSeq)
+      | none => []
+    pure (obsList, src, behind)
+  let (obs0, src0, behind0) ← judge false replies0 oAfter0
+  let mut replies := replies0
+  let mut oAfter := oAfter0
+  let mut obsList := obs0
+  let mut src := src0
+  let mut behind := behind0
+  -- the window is open: a lagging barrier does not end the tick (its status
+  -- write and the next tick cost ~1 s inside the window). The same readings
+  -- are asked again every 25 ms, at most `barrierPollBudgetMs` (the seal
+  -- budget, the tail wait and the handover deadline left; the lease fence
+  -- follows), and every reading is judged by the same conditions: a replica
+  -- is accepted only when it is not behind and `partition` accepts it. Not
+  -- caught up in the budget: the old path below (tick end, asked next tick).
+  if src.boot == e.oldBoot && !behind.isEmpty && now < e.phaseMs + HandoverDrive.tailWaitMs then
+    -- `now` is the tick's clock; the time since then is already spent
+    let spent := (← IO.monoMsNow) - now
+    let tailLeft := (e.phaseMs + HandoverDrive.tailWaitMs - now) - spent
+    let deadlineLeft := (deadlineMono - HandoverDrive.pendingGraceMs - now) - spent
+    let budget := HistoryContinuation.barrierPollBudgetMs tailLeft deadlineLeft
+    IO.eprintln s!"[flare-operator] {tag}: waiting in this tick (up to {budget} ms) for {behind.map (fun (r : HistoryContinuation.ReplicaObs) => r.key)} to reach the old master's last sequence {src.latestSeq.getD 0} (their follow cursors {behind.map (fun (r : HistoryContinuation.ReplicaObs) => r.cursor)})"
+    let (last, caught) ← HistoryContinuation.pollBarrier IO.monoMsNow (fun ms => IO.sleep ms.toUInt32) budget
+      (do
+        let rs ← parMap keys fun k => do pure (k, ← podCmdOf k ns "stats")
+        let oa ← podCmdOf e.oldMaster ns "stats"
+        let (o, s, b) ← judge true rs oa
+        pure (rs, oa, o, s, b))
+      (fun (_, _, _, s, b) => b.isEmpty || s.boot != e.oldBoot)
+      (replies, oAfter, obsList, src, behind)
+    let (rs, oa, o, s, b) := last
+    replies := rs; oAfter := oa; obsList := o; src := s; behind := b
+    if caught then
+      -- the final reading is logged like the first (the barrier the decision is made on)
+      let _ ← judge false rs oa
+      IO.eprintln s!"[flare-operator] {tag}: the lagging replica(s) reached the old master's last sequence inside the tick"
   let lAfter := src.latestSeq
   if src.boot != e.oldBoot then
     return (← fallback "the old master restarted (or its process is unreadable)" [])
-  -- under load the followers are a few sequences behind L at V1; flared
-  -- keeps a running follower on its demoted source, so they drain that
-  -- finite tail: wait for it (bounded) before deciding (42163241045: the
-  -- successor's cursor 16808 vs L 16838, decided at once, no continuation)
-  let behind : List HistoryContinuation.ReplicaObs := match lAfter with
-    | some _ => obsList.filter (HistoryContinuation.tailBehind src lBefore lAfter)
-    | none => []
   if !behind.isEmpty && now < e.phaseMs + HandoverDrive.tailWaitMs then
     IO.eprintln s!"[flare-operator] {tag}: waiting for {behind.map (fun (r : HistoryContinuation.ReplicaObs) => r.key)} to reach the old master's last sequence {lAfter.getD 0} (their follow cursors {behind.map (fun (r : HistoryContinuation.ReplicaObs) => r.cursor)})"
     return none
@@ -1582,6 +1624,9 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   -- the window's next step (V2) follows the seal at once: no sleep, no pod
   -- listing between them (the pods read at the start of the pass stand)
   let mut immediate := false
+  -- the continuation's V1 was confirmed: the next tick starts without the
+  -- loop's 100 ms sleep (the pod list is still read again, as for any tick)
+  let mut skipSleep := false
   -- the window's own clock (log only): when the seal finished, and the V1
   -- publish's duration, to attribute what lies between V1 and V2
   let mut sealedAtMs : Option Nat := none
@@ -1726,7 +1771,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     if !first && immediate then
       immediate := false
     else if !first then
-      IO.sleep 100
+      if skipSleep then skipSleep := false else IO.sleep 100
       -- local kind 2026-10-28 (S8): an abort, its rollback and the pass
       -- around it outlasted the 15 s lease; the lease expired and the next
       -- maps were fenced. Renew every 2 s; on a lost lease stop here.
@@ -2999,7 +3044,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       && (HandoverDrive.v2Unrecorded out.entries (← handoverDurableRef.get).entries).isEmpty
       && deferredV2.all fun p => v2Sent.any (·.1 == p)
     let postV2 := winV2 || deferV2
-    if !postV2 && rebased.isNone && (out != before || (← handoverDirtyRef.get)) then
+    if !postV2 && rebased.isNone && HandoverDrive.tickEndWriteNeeded before out (← handoverDirtyRef.get) then
       let _ ← stepTimed "HANDOVER" "status write (tick end)" (persist out)
     if sent then
       -- the master-absent window (E2E NodeOpsSwitch reads these lines: E2E/AbsentWindow.lean):
@@ -3055,6 +3100,13 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         if confirmed && !winOn && !contOn
             && v1Sent.any fun (p, _) => out.entries.any fun x => x.partition == p && x.gen == 0 && x.phase == .demoting then
           immediate := true
+        -- the continuation sequence without a window generation (gen 0): the prepare's
+        -- reads follow V1 and its barrier waits on the old master's drain, so
+        -- the sleep before the tick head is master-less time (49554220651:
+        -- 183 ms from V1 confirmed to the head's reads)
+        if confirmed && contOn
+            && v1Sent.any fun (p, _) => out.entries.any fun x => x.partition == p && x.gen == 0 && x.phase == .demoting then
+          skipSleep := true
       -- an armed version that was never delivered to the successor is not a
       -- sent map: it commits only on that exact version, and nothing else
       -- would arm it again. Two cases: the publish never started (SKIPPED

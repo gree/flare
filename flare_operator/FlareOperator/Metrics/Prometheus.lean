@@ -18,6 +18,14 @@ namespace FlareOperator.Metrics.Prometheus
     bumped by the handover step (which has no `OperatorMetrics` at hand). -/
 initialize prewarmStopUnconfirmedRef : IO.Ref Nat ← IO.mkRef 0
 
+/-- Successor prewarms that ended, by outcome (`warmed`, or why nothing was read: `budget`, `memory_floor`,
+    `already_cached`, `refused`, ...; `PrewarmOutcome.metricReason`). Process-wide like the one above. -/
+initialize prewarmOutcomeRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
+
+def notePrewarmOutcome (reason : String) : IO Unit :=
+  prewarmOutcomeRef.modify fun l =>
+    if l.any (·.1 == reason) then l.map fun (r, n) => if r == reason then (r, n + 1) else (r, n) else l ++ [(reason, 1)]
+
 open FlareOperator.K8s
 
 /-! ## Metric Types -/
@@ -595,6 +603,10 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ "# HELP flare_operator_prewarm_stop_unconfirmed_total Successor prewarms whose stop was not confirmed within the bound before V1\n"
   output := output ++ "# TYPE flare_operator_prewarm_stop_unconfirmed_total counter\n"
   output := output ++ formatCounter "flare_operator_prewarm_stop_unconfirmed_total" labels (← prewarmStopUnconfirmedRef.get)
+  output := output ++ "# HELP flare_operator_prewarm_total Successor prewarms that ended, by result: warmed (bytes read > 0) or not warmed with the reason nothing was read\n"
+  output := output ++ "# TYPE flare_operator_prewarm_total counter\n"
+  for (reason, n) in (← prewarmOutcomeRef.get) do
+    output := output ++ formatCounter "flare_operator_prewarm_total" (labels ++ ",result=\"" ++ (if reason == "warmed" then "warmed" else "not_warmed") ++ "\",reason=\"" ++ reason ++ "\"") n
   output := output ++ "# HELP flare_operator_replica_repairs_pending Replica repair ledger entries not yet completed\n"
   output := output ++ "# TYPE flare_operator_replica_repairs_pending gauge\n"
   output := output ++ formatGauge "flare_operator_replica_repairs_pending" labels (← metrics.replicaRepairsPending.value.get)

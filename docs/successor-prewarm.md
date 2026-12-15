@@ -151,6 +151,17 @@ warm level:
 hot set up to about 3 GB and shortened for larger ones; a higher rate on the successor (its disk is idle) or an earlier
 start extends it.
 
+## "Not warmed" is reported as such
+
+A prewarm that ends having read nothing (bytes read = 0) is not a success. When the run ends (or `prewarm start` is
+refused) the operator logs `PREWARM RESULT ... prewarm warmed, N B read` or `... not warmed (reason): nothing was read
+into the page cache`, emits the Event `FlarePrewarmWarmed` (Normal) / `FlarePrewarmPartial` / `FlarePrewarmNotWarmed`
+(Warning), and counts it in `flare_operator_prewarm_total{result="warmed|not_warmed",reason=...}`. Reasons: `budget`,
+`memory_floor` (free-memory floor), `memory_unknown`, `already_cached`, `no_files`, `files_gone`, `stopped`,
+`refused` (also an older flared without the `prewarm` command), `no_reply`, `other`
+(`HandoverDrive.prewarmOutcome`; unit tests in `UnitTestsHandover.prewarmOutcomeResults`). flared is unchanged: it
+already reports `prewarm_reason`, `bytes_read` and `bytes_skipped_cached`.
+
 ## Limits
 
 * **A reads files, not hot keys.** The order (L0 newest first, then level by level, then blob files) favours recently

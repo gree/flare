@@ -446,6 +446,41 @@ private def prewarmModel (answer : Nat → String → Nat × Option String) (ign
   nowMs := do pure (← get).1
   sleepMs := fun ms => modify fun (c, d) => (c + ms, d)
 
+private def prewarmOutcomeResults : List (String × Bool) := Id.run do
+  let rep := fun (state reason : String) (read skipped total missing : Nat) =>
+    some s!"STAT prewarm_state {state}\r\nSTAT prewarm_reason {reason}\r\nSTAT prewarm_bytes_read {read}\r\nSTAT prewarm_bytes_skipped_cached {skipped}\r\nSTAT prewarm_files_total {total}\r\nSTAT prewarm_files_done {total}\r\nSTAT prewarm_files_missing {missing}\r\nEND\r\n"
+  let nw := fun (r : String) => HandoverDrive.PrewarmOutcome.notWarmed r
+  let mut r : List (String × Bool) := []
+  r := r ++ [("prewarm outcome: bytes read > 0 is warmed (also when the budget ended it); an aborted run that read some is partly warmed",
+              HandoverDrive.prewarmOutcome (rep "done" "completed" 4096 0 3 0) == .warmed 4096 none
+                && HandoverDrive.prewarmOutcome (rep "done" "budget" 536870912 0 3 0) == .warmed 536870912 none
+                && HandoverDrive.prewarmOutcome (rep "aborted" "memory" 8192 0 3 0) == .warmed 8192 (some "memory"))]
+  r := r ++ [("prewarm outcome: bytes = 0 is NOT warmed, with the reason (budget / free-memory floor / unobservable memory / everything cached / no files / files gone / stopped)",
+              HandoverDrive.prewarmOutcome (rep "done" "budget" 0 0 3 0) == nw "budget"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "memory" 0 0 3 0) == nw "free-memory floor"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "memory_unknown" 0 0 3 0) == nw "memory unobservable"
+                && HandoverDrive.prewarmOutcome (rep "done" "completed" 0 1048576 3 0) == nw "already cached"
+                && HandoverDrive.prewarmOutcome (rep "done" "completed" 0 0 0 0) == nw "no files"
+                && HandoverDrive.prewarmOutcome (rep "done" "completed" 0 0 3 3) == nw "files gone"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "deadline" 0 0 3 0) == nw "stopped before reading (deadline)"
+                && HandoverDrive.prewarmOutcome (rep "aborted" "unsupported" 0 0 3 0) == nw "unsupported")]
+  r := r ++ [("prewarm outcome: no reply / a run still going are not a success; a refused start says why (old flared: no prewarm command)",
+              HandoverDrive.prewarmOutcome none == nw "no reply"
+                && HandoverDrive.prewarmOutcome (rep "running" "none" 0 0 3 0) == nw "not finished (running)"
+                && HandoverDrive.prewarmRefusal (some "ERROR\r\n") == "refused (no prewarm command: older flared)"
+                && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_no_files\r\n") == "no files"
+                && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory_unknown\r\n") == "memory unobservable"
+                && HandoverDrive.prewarmRefusal (some "CLIENT_ERROR prewarm_out_of_range budget_mb\r\n") == "refused (CLIENT_ERROR prewarm_out_of_range budget_mb)"
+                && HandoverDrive.prewarmRefusal none == "no reply")]
+  r := r ++ [("prewarm outcome: the text and the metric label say 'not warmed (reason)' distinctly from a success",
+              (HandoverDrive.prewarmOutcome (rep "done" "budget" 0 0 3 0)).describe.startsWith "not warmed (budget)"
+                && (HandoverDrive.prewarmOutcome (rep "done" "completed" 100 0 3 0)).describe.startsWith "warmed"
+                && (HandoverDrive.prewarmOutcome (rep "done" "completed" 100 0 3 0)).metricReason == "warmed"
+                && (HandoverDrive.prewarmOutcome (rep "aborted" "memory" 0 0 3 0)).metricReason == "memory_floor"
+                && (HandoverDrive.prewarmOutcome (rep "done" "completed" 0 1 3 0)).metricReason == "already_cached"
+                && (nw "refused (x)").metricReason == "refused")]
+  return r
+
 private def prewarmRpcResults : List (String × Bool) := Id.run do
   let bound := HandoverDrive.prewarmStopBoundMs
   let poll := HandoverDrive.prewarmStopPollMs
@@ -1149,6 +1184,7 @@ def results : List (String × Bool) := Id.run do
   r := r ++ chainResults
   r := r ++ prewarmResults
   r := r ++ prewarmRpcResults
+  r := r ++ prewarmOutcomeResults
   r := r ++ rereadResults
   r := r ++ preDrainResults
   return r

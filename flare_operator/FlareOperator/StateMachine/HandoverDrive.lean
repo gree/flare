@@ -690,6 +690,75 @@ def prewarmSummary (out : Option String) : String :=
     let g := fun (k : String) => (statLine o s!"prewarm_{k}").getD "?"
     s!"{g "state"}/{g "reason"}, read {g "bytes_read"} B, already cached {g "bytes_skipped_cached"} B, budget {g "bytes_budget"} B, files {g "files_done"}/{g "files_total"} ({g "files_missing"} gone), rate {g "rate_kbps"} KB/s, flared elapsed {g "elapsed_ms"} ms"
 
+/-- What a prewarm that has ended achieved. `warmed`: it brought bytes into the page cache (bytes read > 0; an
+    aborted run that read some is `warmed` too, with its stop reason in the label). `notWarmed reason`: it read
+    NOTHING (bytes = 0), and `reason` says why: `budget`, `free-memory floor`, `memory unobservable`,
+    `already cached`, `no files`, `files gone`, `stopped before reading (cancelled|deadline)`, `unsupported`,
+    `refused (what flared answered)`, `no reply`. The operator log, the Event and the metric say
+    "not warmed (reason)" for it, never "finished" as for a success. -/
+inductive PrewarmOutcome
+  | warmed (bytes : Nat) (stopped : Option String)
+  | notWarmed (reason : String)
+  deriving BEq, Repr
+
+/-- The reason of a refused `prewarm start` (`SERVER_ERROR prewarm_no_files`, `CLIENT_ERROR ...`, an old flared's
+    `ERROR`) or of no reply at all. -/
+def prewarmRefusal (out : Option String) : String :=
+  match out with
+  | none => "no reply"
+  | some o =>
+    let t := (o.replace "\r" "").trim
+    let line := (t.splitOn "\n").headD ""
+    if line == "ERROR" || line.startsWith "ERROR " then "refused (no prewarm command: older flared)"
+    else if line.startsWith "SERVER_ERROR prewarm_no_files" then "no files"
+    else if line.startsWith "SERVER_ERROR prewarm_memory_unknown" then "memory unobservable"
+    else if line.isEmpty then "no reply"
+    else s!"refused ({line.take 80})"
+
+/-- Classify the reply of `prewarm status` / `cancel` of an ENDED run (state done or aborted). A reply that is not
+    an ended run's is `notWarmed` with what it is (`running`, `idle`, `no reply`): it is not a success. -/
+def prewarmOutcome (out : Option String) : PrewarmOutcome :=
+  match out with
+  | none => .notWarmed "no reply"
+  | some o =>
+    let n := fun (k : String) => ((statLine o s!"prewarm_{k}").bind (·.toNat?)).getD 0
+    let state := (prewarmState o).getD "?"
+    let reason := (statLine o "prewarm_reason").getD "none"
+    if state != "done" && state != "aborted" then
+      if state == "?" then .notWarmed (prewarmRefusal out) else .notWarmed s!"not finished ({state})"
+    else if n "bytes_read" > 0 then
+      .warmed (n "bytes_read") (if state == "aborted" then some reason else none)
+    else if reason == "budget" then .notWarmed "budget"
+    else if reason == "memory" then .notWarmed "free-memory floor"
+    else if reason == "memory_unknown" then .notWarmed "memory unobservable"
+    else if reason == "unsupported" then .notWarmed "unsupported"
+    else if reason == "cancelled" || reason == "deadline" then .notWarmed s!"stopped before reading ({reason})"
+    else if n "files_total" == 0 then .notWarmed "no files"
+    else if n "bytes_skipped_cached" > 0 then .notWarmed "already cached"
+    else if n "files_missing" >= n "files_total" then .notWarmed "files gone"
+    else .notWarmed s!"nothing read ({reason})"
+
+/-- The metric label of an outcome: a bounded set, never free text. -/
+def PrewarmOutcome.metricReason : PrewarmOutcome → String
+  | .warmed _ _ => "warmed"
+  | .notWarmed r =>
+    if r == "budget" then "budget"
+    else if r == "free-memory floor" then "memory_floor"
+    else if r == "memory unobservable" then "memory_unknown"
+    else if r == "already cached" then "already_cached"
+    else if r == "no files" then "no_files"
+    else if r == "files gone" then "files_gone"
+    else if r.startsWith "refused" then "refused"
+    else if r == "no reply" then "no_reply"
+    else if r.startsWith "stopped" then "stopped"
+    else "other"
+
+/-- The log / Event line: `warmed N B` or `not warmed (reason)`. -/
+def PrewarmOutcome.describe : PrewarmOutcome → String
+  | .warmed b none => s!"warmed, {b} B read into the page cache"
+  | .warmed b (some why) => s!"partly warmed, {b} B read, stopped: {why}"
+  | .notWarmed r => s!"not warmed ({r}): nothing was read into the page cache"
+
 /-- Nothing of the run reads any more: it finished, was stopped, or never ran. -/
 def prewarmStopped (state : Option String) : Bool := prewarmFinished state || state == some "idle"
 

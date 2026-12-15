@@ -19,6 +19,15 @@ open FlareOperator.Metrics.Prometheus
 open FlareOperator.Metrics.HttpServer
 open FlareOperator.Health.HealthCheck
 
+/-- A prewarm that ended (or was refused): the operator log, a Kubernetes Event and the metric say "warmed" or
+    "not warmed (reason)" — a run that read nothing is never reported as a success. -/
+def reportPrewarmOutcome (crName ns : String) (partition : Nat) (successor : String) (o : HandoverDrive.PrewarmOutcome) : IO Unit := do
+  notePrewarmOutcome o.metricReason
+  let msg := s!"p{partition} successor {successor}: prewarm {o.describe}"
+  IO.eprintln s!"[flare-operator] HANDOVER p{partition} PREWARM RESULT {msg}"
+  Bridge.emitEvent crName ns (match o with | .warmed _ none => "FlarePrewarmWarmed" | .warmed _ _ => "FlarePrewarmPartial" | .notWarmed _ => "FlarePrewarmNotWarmed") msg
+    (match o with | .warmed _ none => false | _ => true)
+
 /-- The recorded (authoritative) history of partition `p`, from the loaded
     store: what "the same history" means for a lagging copy. -/
 def recordedHistory (p : Int) : IO (Option (String × String)) := do
@@ -1843,6 +1852,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
           else
             setIssued none
             IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM not started on {e.successor} ({HandoverDrive.prewarmSummary r}); V1 is not delayed"
+            reportPrewarmOutcome crName ns e.partition e.successor (.notWarmed (HandoverDrive.prewarmRefusal r))
         | .wait =>
           out := { entries := out.entries ++ [e] }
           transit := true
@@ -1867,6 +1877,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM STOP NOT CONFIRMED on {e.successor} within {HandoverDrive.prewarmStopBoundMs} ms (waited {waited} ms); V1 goes on, at most one chunk read (256 KB) can overlap the window"
             else if !finished then
               IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} PREWARM stop confirmed on {e.successor} after {waited} ms"
+            reportPrewarmOutcome crName ns e.partition e.successor (HandoverDrive.prewarmOutcome last)
             setIssued none
       -- PRE-DRAIN: a V1 about to start (the step would send it) waits, outside
       -- the master-absent window and while the old master keeps serving, for

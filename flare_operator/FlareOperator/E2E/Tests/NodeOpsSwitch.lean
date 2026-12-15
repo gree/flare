@@ -2784,13 +2784,15 @@ def prewarmMemoryFloorTest (c : Ctx) : IO TestResult := do
   let logs ← kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 30000
   let lines := (logs.splitOn "\n").filter fun l => containsSubstr l "PREWARM RESULT"
   for l in lines do IO.eprintln s!"# [{c.test}] operator: {l}"
-  if !lines.any (fun l => containsSubstr l s!"successor {succ}:" && containsSubstr l "not warmed (free-memory floor)") then
+  -- the operator names the successor by its node key (`<pod>.<service>.<ns>.svc...:<port>`): match the pod name as its first label
+  let namesSucc := fun (t : String) => containsSubstr t s!"successor {succ}." || containsSubstr t s!"successor {succ}:"
+  if !lines.any (fun l => namesSucc l && containsSubstr l "not warmed (free-memory floor)") then
     fails := fails ++ [s!"the operator log has no `PREWARM RESULT ... successor {succ}: prewarm not warmed (free-memory floor)` line ({lines.length} PREWARM RESULT line(s): {lines})"]
   -- the Event on the FlareCluster
   let evs ← eventsWithObject c "FlarePrewarmNotWarmed"
   for (t, k, n, m) in evs do IO.eprintln s!"# [{c.test}] event FlarePrewarmNotWarmed: {t} {k}/{n}: {m}"
   if !evs.any (fun (t, k, n, m) => t == "Warning" && k == "FlareCluster" && n == c.cfg.name
-      && containsSubstr m s!"successor {succ}:" && containsSubstr m "not warmed (free-memory floor)") then
+      && namesSucc m && containsSubstr m "not warmed (free-memory floor)") then
     fails := fails ++ [s!"no Warning Event FlarePrewarmNotWarmed on FlareCluster/{c.cfg.name} for {succ} with `not warmed (free-memory floor)` ({evs})"]
   -- the metric
   match ← operatorCounterWith c "flare_operator_prewarm_total" ["result=\"not_warmed\"", "reason=\"memory_floor\""] with

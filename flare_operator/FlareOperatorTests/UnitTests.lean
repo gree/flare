@@ -1849,6 +1849,34 @@ def checkRepairSource (ctx : Ctx) : IO Unit := do
   check ctx "SAF-08 repair source: evidence never overrides a different lineage of the master itself"
     (!ok (ev "L2" "E5" "promotion" (some "L2") (some "E5")))
 
+/-- A held request whose counter grows: 14 read mid-burst, the other 16 after
+    (repair-recreate-stress round 4). -/
+def checkHeldGrowth (ctx : Ctx) : IO Unit := do
+  let held : Ledger := (resolve (request l1 masterKey slaveKey 14 (sightOut (some 100) (some 1))) state).1
+  check ctx "held growth: a requested, not-owned entry's master is read every pass"
+    (watchedMasters held == [masterKey])
+  check ctx "held growth: a follower-owned entry's master is not read for it"
+    (watchedMasters { held with entries := held.entries.map fun e => { e with owned := true } } == [])
+  let (lo, _, _) := observe { held with counters := [(counterKey masterKey slaveKey (some 7), 14)], initialized := true } masterKey [(slaveKey, 14)] (some 7)
+  let (lg, dg, _) := observe lo masterKey [(slaveKey, 30)] (some 7)
+  check ctx "held growth: the counter growing 14 → 30 yields the 16 still unseen" (dg == [(slaveKey, 16)])
+  let merged := request lg masterKey slaveKey 16 (sightOut (some 100) (some 1))
+  check ctx "held growth: the 16 merge into the open request (30 in one entry)"
+    (firstDrops merged == some 30 && merged.entries.length == 1 && firstPhase merged == some .requested)
+  check ctx "held growth: the grown request is stale for this pass (no close on the older reading)"
+    (staleDests merged [slaveKey] == [slaveKey] && staleDests merged [] == [])
+  -- an adopted entry whose counter moved at the close pass is reopened, not closed
+  let adopted := advanced adoptA2 (prepObs 100 2 "running" 1)
+  let reopened := request adopted masterKey slaveKey 16 (sightOut (some 100) (some 2))
+  check ctx "close after re-read: an adopted entry that gained drops returns to requested with all drops"
+    (firstPhase reopened == some .requested && firstDrops reopened == some 19
+      && staleDests reopened [slaveKey] == [slaveKey])
+  check ctx "close after re-read: the stale pass does not close it; the success reading it skipped does not apply"
+    ((advance reopened []).2.isEmpty && firstPhase (advance reopened []).1 == some .requested)
+  check ctx "counter observation line carries time, master, dest, counter, delta"
+    (counterObsLine "T" "m" "d" 30 16 == "[flare-operator] REPLICA REPAIR counter observed at T: master=m dest=d counter=30 delta=16"
+      && movedCounters [("d", 30), ("e", 5)] [("d", 16)] == [("d", 30, 16)])
+
 def checkLedgerObserve (ctx : Ctx) : IO Unit := do
   let l0 : ReplicaRepair.Ledger := {}
   -- first observation of a FRESH ledger: non-zero = possibly unrepaired request
@@ -4088,6 +4116,7 @@ def run : IO UInt32 := do
   checkFollowConfirm ctx
   checkMasterMoved ctx
   checkLedgerObserve ctx
+  checkHeldGrowth ctx
   checkLedgerObserveBoot ctx
   checkLedgerObserveNames ctx
   checkTraceParse ctx

@@ -193,6 +193,25 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("latency: the exactly 2 s request passes, 2 s + 1 µs fails",
               (latencyJudge "svc" { recs := [mkLat "STORED" 2000000], windows := [] }).2.2.isNone
                 && (latencyJudge "svc" { recs := [mkLat "STORED" 2000001], windows := [] }).2.2.isSome)]
+  -- the approved fault-injection class: 20 s for a listed suite, 2 s for any other; the 2 s count is printed for both
+  let lres4 : LoadResult := { recs := [mkLat "STORED" 50000, mkLat "STORED" 5000000], windows := [] }
+  let lres5 : LoadResult := { recs := [mkLat "STORED" 20000001], windows := [] }
+  let judged := fun (test : String) (res : LoadResult) => latencyJudge "svc" res none (latencyClassOfTest test)
+  r := r ++ [("latency class: a listed suite (also in a storage variant's test name) is gated at 20 s, an unlisted one at 2 s",
+              (latencyClassOfTest "s-abortretry").map (·.limitUs) == some 20000000
+                && (latencyClassOfTest "s-gate").isSome && (latencyClassOfTest "s-abortexhaust").isSome && (latencyClassOfTest "s-savefail").isSome
+                && (latencyClassOfTest "s-rollbackloss").isSome && (latencyClassOfTest "s-leasetakeover").isSome && (latencyClassOfTest "s-observefail").isSome
+                && (latencyClassOfTest "s-delete").isNone && (latencyClassOfTest "s-rolling").isNone && (latencyClassOfTest "s-continuation-delete").isNone
+                && (latencyClassOfTest "s-cordon-master").isNone)]
+  r := r ++ [("latency class: a 5 s wait passes in a listed suite and fails in an unlisted one; both print the 2 s count",
+              (judged "s-abortretry" lres4).2.2.isNone && (judged "s-delete" lres4).2.2.isSome
+                && containsSubstr (judged "s-abortretry" lres4).2.1 "over 2 s 1"
+                && containsSubstr (judged "s-delete" lres4).2.1 "over 2 s 1"
+                && containsSubstr (judged "s-abortretry" lres4).2.1 "fault-injection class fault-injection (abortretry): waits over 2 s reported 1 (max 5000.0 ms)"
+                && !containsSubstr (judged "s-delete" lres4).2.1 "fault-injection class")]
+  r := r ++ [("latency class: an acknowledged request over 20 s fails even in a listed suite; exactly 20 s passes",
+              (judged "s-abortretry" lres5).2.2.isSome
+                && (judged "s-abortretry" { recs := [mkLat "STORED" 20000000], windows := [] }).2.2.isNone)]
   -- the slowest requests are placed on the timeline
   let mkAt := fun (t0 dur : Nat) =>
     ({ w := 1, n := 0, key := "k", value := "v", reply := "STORED", t0, t1 := t0 + dur, peer := "svc", m0 := t0, m1 := t0 + dur } : LoadRec)

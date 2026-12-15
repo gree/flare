@@ -989,8 +989,9 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- client latency: every LB-path request's full wait (an error's too); the approved exception classes only
     let latBound := if errorBound.isNone && v1Refused then some abortNoV1Bound else errorBound
     let ex := switchLatencyExemption op latBound
-    let (svcLat, svcLine, svcViol) := latencyJudge "svc" svcRes ex
-    let (peerLat, peerLine, peerViol) := latencyJudge "peer" { peerRes with recs := peerRest } ex
+    let cls := latencyClassOfTest c.test
+    let (svcLat, svcLine, svcViol) := latencyJudge "svc" svcRes ex cls
+    let (peerLat, peerLine, peerViol) := latencyJudge "peer" { peerRes with recs := peerRest } ex cls
     let ctlOf := fun (n : String) => (control.lookup n).getD (loadStats { recs := [], windows := [] })
     for l in [svcLine, peerLine, latencyIncrement "svc" svcLat (ctlOf "svc"), latencyIncrement "peer" peerLat (ctlOf "peer")] do
       c.event l
@@ -1068,20 +1069,24 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
     | none => return .pass
 
 /-- S5 / S9 (`gateTest`, `abortExhaustTest`): the master is cut from its replica ON PURPOSE (fault
-    injection, no planned operation), and the writers' waits are the cut's. Their latency is
-    measured and reported (with the steady-state control) but NOT gated at 2 s: these two are
-    gate tests of a log verdict, named here so the exception is not silent. -/
-def reportLatencyOnly (c : Ctx) (name : String) (res? : Option LoadResult) (control : List (String × LoadStats)) : IO Unit := do
+    injection, no planned operation): the approved fault-injection class (`faultInjectionSuites`).
+    The latency is reported (with the steady-state control; waits over 2 s counted with the class
+    name) and gated at W = 20 s; returns the violation, which the caller reports once its own log
+    verdict has passed. -/
+def judgeFaultLatency (c : Ctx) (name : String) (res? : Option LoadResult) (control : List (String × LoadStats)) : IO (Option String) := do
   match res? with
-  | none => c.event s!"latency {name}: the load log could not be read (not gated: fault-injection gate test)"
+  | none =>
+    c.event s!"latency {name}: the load log could not be read"
+    return some (unobservable s!"latency {name}: the load log could not be read")
   | some res =>
-    let (st, line, _) := latencyJudge name res
-    c.event s!"{line} (reported only: the cut is fault injection, not a planned operation)"
-    c.art "latency.txt" s!"{line} (reported only: fault-injection gate test)"
+    let (st, line, viol) := latencyJudge name res none (latencyClassOfTest c.test)
+    c.event line
+    c.art "latency.txt" line
     if let some ctl := control.lookup name then
       let l := latencyIncrement name st ctl
       c.event l
       c.art "latency.txt" l
+    return viol.map (s!"CLIENT LATENCY: {·}")
 
 /-- S5 (review of 8d64aaf): the drain gate must not call a drain lossless when
     the old master's forwards to the replica fail. The master is cut from the
@@ -1123,7 +1128,7 @@ def gateTest (c : Ctx) : IO TestResult := do
       return !(ps.any fun q => q.uid == p.master.uid)
     removeCuts installed
     c.event s!"old master gone={gone}; cut removed"
-    reportLatencyOnly c "svc" (← c.stopLoad "svc" 4 true) control
+    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control
     let followed ← (try IO.FS.readFile logFile catch _ => pure "")
     let snap ← (try IO.FS.readFile (logFile ++ ".snap") catch _ => pure "")
     -- the longer of the two (both are the same log from its start)
@@ -1141,6 +1146,7 @@ def gateTest (c : Ctx) : IO TestResult := do
     if log.isEmpty then return .fail (unobservable "the old master's log could not be followed")
     if claimedLossless then return .fail "GATE: the drain was reported lossless although the old master's forwards to the replica were cut"
     if !reportedNot then return .fail (unobservable "the old master's log carries no drain verdict at all (NOT LOSSLESS / NOT CONFIRMED)")
+    if let some v := latViol then return .fail v
     return .pass
 
 /-- A one-shot memcached client in the load-writer pod: sends `req` to
@@ -1294,7 +1300,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
         let l ← opLogs ()
         return containsSubstr l drainLine
     c.event s!"three aborts seen={used}; cut removed; one-map drain seen={done} {((← IO.monoMsNow) - tUsed) / 1000} s later"
-    reportLatencyOnly c "svc" (← c.stopLoad "svc" 4 true) control
+    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control
     let l ← opLogs ()
     for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain") do c.art "operator-handover.txt" x
     -- order: the drain line comes after the third abort
@@ -1312,6 +1318,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
       return .fail "attempt 2 or 3 never started (see operator-handover.txt)"
     if beforeThird then return .fail "the one-map drain took the master before the attempts were used up"
     if !afterThird then return .fail "the one-map drain did not follow the third abort"
+    if let some v := latViol then return .fail v
     return .pass
 
 /-- G1 (A0 stage 6b): the node-guard webhook. With the guard on:

@@ -727,13 +727,49 @@ def latencyIncrement (name : String) (op ctl : LoadStats) : String :=
   let pm := fun (n : Nat) => s!"{n / 10}.{n % 10}%"
   s!"latency increment {name} (operation minus control): p95 {signedMs op.p95Us ctl.p95Us}, p99 {signedMs op.p99Us ctl.p99Us}, max {signedMs op.maxUs ctl.maxUs}; share over 100 ms {pm (over100PerMille op)} vs {pm (over100PerMille ctl)} (control {ctl.total} requests over {ctl.spanUs / 1000000} s at {ctl.connRate} connections/s, max {ctl.maxUs / 1000} ms; operation {op.spanUs / 1000000} s at {op.connRate} connections/s)"
 
+/-- An approved fault-injection class (decision 2026-12-15, option A): its name and the
+    ceiling `limitUs` (W = 20 s) that replaces the 2 s one. -/
+structure LatencyClass where
+  name : String
+  limitUs : Nat
+
 /-- The latency verdict of one load: its stats over the requests held to the
-    ceiling, the report line, and the 2 s violation if any. -/
-def latencyJudge (name : String) (res : LoadResult) (ex : Option LatencyExemption := none) :
-    LoadStats × String × Option String :=
+    ceiling, the report line, and the violation if any. The ceiling is 2 s; for a
+    request of a named fault-injection class it is that class's `limitUs`, and
+    every wait over 2 s (the exempt errors' too) is reported with the class name
+    (count, max). -/
+def latencyJudge (name : String) (res : LoadResult) (ex : Option LatencyExemption := none)
+    (cls : Option LatencyClass := none) : LoadStats × String × Option String :=
   let (held, exempt) := splitLatencyExempt res ex
   let st := loadStats held
-  (st, st.latencyLine name exempt (ex.map (·.label) |>.getD "") (slowestRecs held.recs), st.latencyViolation name)
+  let limit := (cls.map (·.limitUs)).getD 2000000
+  let over2 := (res.recs.map fun r => r.m1 - r.m0).filter (· > 2000000)
+  let clsNote := match cls with
+    | none => ""
+    | some k => s!"; fault-injection class {k.name}: waits over 2 s reported {over2.length} (max {over2.foldl max 0 / 1000}.{over2.foldl max 0 % 1000 / 100} ms), gated at {k.limitUs / 1000} ms"
+  (st, st.latencyLine name exempt (ex.map (·.label) |>.getD "") (slowestRecs held.recs) ++ clsNote, st.latencyViolation name limit)
+
+/-- The approved fault-injection class (decision 2026-12-15, option A), the ONE list: a suite whose
+    scenario injects a cut, a forced abort / rollback, a save failure, an operator stop (lease takeover)
+    or an API stall is not a healthy planned operation. Keyed by the scenario slug (every storage
+    variant of it: tmpfs, nfs, zone, ...). Its writers are gated at W = 20 s instead of 2 s (an
+    acknowledged request must not wait longer; ACK loss 0 and the error-kind bounds are unchanged) and
+    every wait over 2 s is reported on the latency line with the class name. A suite NOT listed here
+    keeps the 2 s gate. -/
+def faultInjectionSuites : List (String × String) :=
+  [ ("abortretry", "S8: the handover is aborted on purpose and retried")
+  , ("rollbackloss", "S8b: the rollback map is lost on purpose")
+  , ("savefail", "S7: the status save fails on purpose")
+  , ("leasetakeover", "S10: the operator is stopped mid-handover and the lease is taken over")
+  , ("observefail", "S11: the operator's observation (API) is made to fail")
+  , ("abortexhaust", "S9: the master is cut from its replica and the aborts are used up")
+  , ("gate", "S5: the master is cut from its replica and deleted") ]
+
+/-- The class of a test (`c.test` is `s-<scenario slug>`); none = the 2 s gate. -/
+-- limitUs = W = 20 s (NodeOpsSwitch.writeWaitMs)
+def latencyClassOfTest (test : String) : Option LatencyClass :=
+  let slug := if test.startsWith "s-" then test.drop 2 else test
+  (faultInjectionSuites.lookup slug).map fun _ => { name := s!"fault-injection ({slug})", limitUs := 20000000 }
 
 /-- Steady-state control (decision 2026-12-11): the same writers, the same
     hosts, for `secs` seconds with no operation. Reported, never gated — but a

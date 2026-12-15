@@ -23,6 +23,11 @@ import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
 import FlareOperator.StateMachine.ServiceSelector
 import FlareOperator.StateMachine.NodeMapRecovery
+import FlareOperator.StateMachine.ServingGate
+import FlareOperator.StateMachine.HandoverWindow
+import FlareOperator.Server.TcpClient
+import FlareOperator.Operator.LeaseKeeper
+import FlareOperator.Operator.Sigterm
 
 namespace FlareOperator.K8s.Bridge
 
@@ -106,6 +111,14 @@ def parsePodRows (ns output : String) : List PodInfo :=
       row name ip ready hostname subdomain nodeName uid rc ts "" "" ""
     | _ => none
 
+/-- (pod name, IP, mono ms of the pod list that read it): the addresses of the
+    last pod listing, for the direct admin reads (queryPodStats). Replaced as a
+    whole by every successful listing. -/
+initialize podAddrRef : IO.Ref (List (String × String × Nat)) ← IO.mkRef []
+
+/-- the pods of the last successful listing and the mono ms its call started -/
+initialize podsListedRef : IO.Ref (Option (List PodInfo × Nat)) ← IO.mkRef none
+
 /-- List flared pods matching the cluster label selector.
     Returns typed PodInfo list instead of raw tuples.
     Uses retry logic for resilience against transient API failures.
@@ -113,6 +126,7 @@ def parsePodRows (ns output : String) : List PodInfo :=
     kubectl get pods -n <ns> -l app=flare,cluster=<crName>
     -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP} 12121 {.status.conditions[?(.type=="Ready")].status}{\n}{end}' -/
 def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := do
+  let listedAt ← IO.monoMsNow
   -- ONE response for every field (SAF-08, review 2026-10-05): Ready, UID,
   -- container restart count and deletionTimestamp used to come from two
   -- list calls joined by pod name, so a pod replaced under the same name
@@ -125,7 +139,24 @@ def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := 
              "-o", "jsonpath={range .items[*]}{.metadata.name}|{.status.podIP}|{.status.conditions[?(.type==\"Ready\")].status}|{.spec.hostname}|{.spec.subdomain}|{.spec.nodeName}|{.metadata.uid}|{.status.containerStatuses[0].restartCount}|{.metadata.deletionTimestamp}|{.metadata.labels.controller-revision-hash}|{.metadata.labels.flare\\.gree\\.net/serving}|{.status.conditions[?(.type==\"PodScheduled\")].reason}{\"\\n\"}{end}"]
   match result with
   | .error e => return .error e
-  | .ok output => return .ok (parsePodRows ns output)
+  | .ok output =>
+    let pods := parsePodRows ns output
+    -- the addresses of this snapshot, for the direct admin reads
+    -- (HandoverWindow: used only while this listing is recent)
+    podAddrRef.set (pods.filter (fun p => !p.ip.isEmpty) |>.map fun p => (p.name, p.ip, listedAt))
+    podsListedRef.set (some (pods, listedAt))
+    return .ok pods
+
+/-- The pods of the last successful listing, when it is younger than
+    `HandoverWindow.podsListMaxAgeMs`; else a new listing. Used by the map
+    sends of the handover (a pod list taken by the fast loop a moment before
+    serves the send). -/
+def listFlaredPodsRecent (crName ns : String) : IO (Except String (List PodInfo)) := do
+  match ← podsListedRef.get with
+  | some (pods, at_) =>
+    if FlareOperator.HandoverWindow.podsListUsable at_ (← IO.monoMsNow) then return .ok pods
+    else listFlaredPodsE crName ns
+  | none => listFlaredPodsE crName ns
 
 /-- The StatefulSet's update revision (status.updateRevision): the revision
     every pod must be created from. With updateStrategy OnDelete the
@@ -310,26 +341,143 @@ def deleteWithUidPrecondition (resource podName ns expectedUid : String) : IO (E
 def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except String Unit) :=
   deleteWithUidPrecondition "pods" podName ns expectedUid
 
+/-- The ConfigMap fence (design P1-1, the `node-map` row): the generation is
+    installed as an annotation before this leader's first write, and every
+    write is a JSON patch that tests the resourceVersion read (or the one the
+    last own write returned) — a newer leader's annotation or write makes the
+    patch fail, and the next read sees a larger annotation. Zero = fence off
+    (the legacy write). -/
+initialize configMapFenceGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- (configmap, resourceVersion, annotation gen) as this process last wrote or read it -/
+initialize configMapCacheRef : IO.Ref (Option (String × String × Nat)) ← IO.mkRef none
+
+def fenceAnnotation : String := "flare.gree.net/fence-gen"
+
+def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat × Option String)) := do
+  match ← kubectl ["get", "configmap", cmName, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"configmap read failed: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error e => return .error s!"configmap read: JSON did not parse: {e}"
+    | .ok j =>
+      let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+      let ann := ((j.getObjVal? "metadata" >>= (·.getObjVal? "annotations") >>= (·.getObjValAs? String fenceAnnotation))).toOption
+      let data := ((j.getObjVal? "data" >>= (·.getObjValAs? String "nodeMap"))).toOption
+      if rv.isEmpty then return .error "configmap read: no resourceVersion"
+      return .ok (rv, (ann.bind (·.toNat?)).getD 0, data)
+
+/-- A patch with `ops`, answering the new resourceVersion (`-o json`), or the
+    refusal. -/
+def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except String String) := do
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
+    "--type=json", "-o", "json", "-p", (Lean.Json.arr ops.toArray).compress] }
+  if out.exitCode != 0 then return .error s!"configmap patch refused: {out.stderr.trim}"
+  match Lean.Json.parse out.stdout with
+  | .ok j => return .ok (((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD "")
+  | .error _ => return .ok ""
+
+/-- The node-map ConfigMap's data in ONE request: a merge patch of `data.nodeMap`.
+    `kubectl apply -f` first reads the object (and validates the manifest
+    against the server's schema) before it patches, which cost the persisted
+    write of a map inside the master-absent window about half of its
+    ~0.5 s. A merge patch writes the same value; an object that does not exist
+    yet (or any refusal) is the caller's to meet with the apply. -/
+def mergePatchConfigMapData (cmName ns data : String) : IO (Except String Unit) := do
+  let patch := (Lean.Json.mkObj [("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str data)])]).compress
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
+    "--type=merge", "-p", patch] }
+  if out.exitCode != 0 then return .error s!"configmap merge patch refused: {out.stderr.trim}"
+  return .ok ()
+
+/-- Install `g` on the ConfigMap (before this leader's first write). A larger
+    annotation is `stale`; an equal one is already installed. -/
+def installConfigMapGen (cmName ns : String) (g : Nat) : IO (Except String Bool) := do
+  match ← readConfigMapFence cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, _) =>
+    if ann > g then return .ok false
+    else if ann == g then
+      configMapFenceGenRef.set g
+      configMapCacheRef.set (some (cmName, rv, g))
+      return .ok true
+    else
+      let op := if ann == 0
+        then Lean.Json.mkObj [("op", "add"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
+        else Lean.Json.mkObj [("op", "replace"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
+      match ← patchConfigMap cmName ns [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)], op] with
+      | .ok rv2 =>
+        configMapFenceGenRef.set g
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok true
+      | .error e => return .error e
+
+/-- The fenced write of the node map: a JSON patch of `data.nodeMap` that
+    tests the resourceVersion. With a cached resourceVersion (the last own
+    write / install) it is ONE call; a refusal drops the cache and re-reads
+    once, where a larger annotation stops this leader (`superseded`). -/
+def writeConfigMapFenced (cmName ns data : String) (g : Nat) : IO (Except String Unit) := do
+  let attempt := fun (rv : String) =>
+    patchConfigMap cmName ns [
+      Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+      Lean.Json.mkObj [("op", "replace"), ("path", "/data/nodeMap"), ("value", Lean.Json.str data)]]
+  let cached ← configMapCacheRef.get
+  if let some (c, rv, _) := cached then
+    if c == cmName then
+      match ← attempt rv with
+      | .ok rv2 =>
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok ()
+      | .error _ => configMapCacheRef.set none
+  match ← readConfigMapFence cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, _) =>
+    if ann > g then return .error s!"superseded: the node-map ConfigMap carries fence-gen {ann} > {g}"
+    else if ann < g then return .error s!"the node-map ConfigMap does not carry this leader's generation {g} (installed {ann})"
+    else match ← attempt rv with
+      | .ok rv2 =>
+        configMapCacheRef.set (some (cmName, rv2, g))
+        return .ok ()
+      | .error e => return .error e
+
 /-- Update (or create) a ConfigMap with the current node-map data.
     Used to persist the operator's view of the cluster for observability.
     Uses retry logic for resilience.
 
     kubectl create configmap <name> -n <ns> --from-literal=nodeMap=<data> -o yaml --dry-run=client | kubectl apply -f - -/
 def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Except String Unit) := do
+  -- the 100 ms window's leader (a generation installed on the ConfigMap):
+  -- one fenced patch, never a blind apply; a superseded leader stops here
+  let g ← configMapFenceGenRef.get
+  if g > 0 then
+    match ← writeConfigMapFenced cmName ns nodeMapData g with
+    | .ok () => return .ok ()
+    | .error e =>
+      if e.startsWith "superseded" then
+        configMapFenceGenRef.set 0
+        return .error e
+      -- the ConfigMap object may not exist yet (first build): the legacy create below
+      if (e.splitOn "NotFound").length > 1 then pure () else return .error e
+  -- the object exists in every cluster that has published a map: one patch
+  -- request; the apply below creates it when it does not, and meets any
+  -- refusal with its own retries
+  match ← mergePatchConfigMapData cmName ns nodeMapData with
+  | .ok () => return .ok ()
+  | .error _ => pure ()
   retry s!"update configmap {cmName}" do
     -- Idempotent create-or-update WITHOUT a shell. `nodeMapData` contains node
     -- names sourced from untrusted TCP `node add` input, so it must never be
     -- interpolated into a `sh -c` string. We render the ConfigMap manifest with
     -- `kubectl create` (argv-direct: nodeMapData is a single argv element, not
-    -- shell-parsed) and pipe the YAML to `kubectl apply -f -` over stdin.
-    match ← kubectl ["create", "configmap", cmName, "-n", ns,
-                     s!"--from-literal=nodeMap={nodeMapData}",
-                     "-o", "yaml", "--dry-run=client"] with
-    | .error e => return .error s!"configmap render failed: {e}"
-    | .ok manifest =>
-      match ← kubectlApplyManifest manifest with
-      | .error e => return .error s!"configmap apply failed: {e}"
-      | .ok _ => return .ok ()
+    -- shell-parsed). The manifest is rendered here as JSON (the object
+    -- `kubectl create configmap --from-literal` renders, without the process
+    -- that spent a round trip of the master-absent window) and applied.
+    let manifest := (Lean.Json.mkObj [
+      ("apiVersion", "v1"), ("kind", "ConfigMap"),
+      ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
+      ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str nodeMapData)])]).compress
+    match ← kubectlApplyManifest manifest with
+    | .error e => return .error s!"configmap apply failed: {e}"
+    | .ok _ => return .ok ()
 
 -- ===========================================================================
 -- Cluster Replication Bridge Functions
@@ -559,6 +707,35 @@ def writeHandovers (crName ns : String) (l : Handover.Ledger) : IO (Except Strin
   | .error e => return .error e
   | .ok _ => return .ok ()
 
+/-- The leader generation of the 100 ms window (design P1-1): the value in
+    `status.handoverFence.gen` of the FlareCluster object, with its holder.
+    Read together with the object's resourceVersion. -/
+def readFenceGen (crName ns : String) : IO (Except String (Nat × String)) := do
+  match ← kubectl ["get", "flarecluster", crName, "-n", ns, "-o", "json"] with
+  | .error e => return .error s!"fence generation read failed: {e}"
+  | .ok out =>
+    match Lean.Json.parse out with
+    | .error e => return .error s!"fence generation read: CR JSON did not parse: {e}"
+    | .ok j =>
+      let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+      if rv.isEmpty then return .error "fence generation read: no resourceVersion"
+      let gen := ((j.getObjVal? "status" >>= (·.getObjVal? "handoverFence") >>= (·.getObjValAs? Nat "gen"))).toOption.getD 0
+      return .ok (gen, rv)
+
+/-- One CAS of the generation: the patch tests the object's resourceVersion
+    (what was read) and writes `gen`+holder; any other write to the object in
+    between refuses it. `.ok true` = won, `.ok false` = lost (re-read). -/
+def casFenceGen (crName ns rv : String) (gen : Nat) (holder : String) : IO (Except String Bool) := do
+  let ops := Lean.Json.arr #[
+    Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+    Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverFence"),
+      ("value", Lean.Json.mkObj [("gen", Lean.Json.num gen), ("holder", Lean.Json.str holder)])]]
+  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "flarecluster", crName, "-n", ns,
+    "--subresource=status", "--type=json", "-p", ops.compress] }
+  if out.exitCode == 0 then return .ok true
+  else if out.exitCode == 124 then return .error "fence generation CAS timed out (outcome unknown; re-read)"
+  else return .ok false
+
 /-- The record this process wrote by its last successful CAS (`ns/cr`, the
     ledger, its JSON): the next CAS tests against it instead of reading the CR
     again (one kubectl process less). The `test` op is what decides: a foreign
@@ -578,7 +755,12 @@ def casHandoversWith (crName ns : String) (x : Handover.Entry) (new : Handover.L
     if spent + 1000 > boundSec * 1000 then
       return .error "handover CAS: no time left after the read; nothing was written"
     let left := (boundSec * 1000 - spent) / 1000
+    -- the 100 ms window: an entry of generation g is written only while the
+    -- ledger's generation (`status.handoverFence.gen`, won by a CAS of the
+    -- object) is still g — in the same patch, so a newer leader's takeover
+    -- between the read and the write refuses it (409-equivalent; S-F4)
     let ops : List Lean.Json :=
+      (if x.gen > 0 then [Lean.Json.mkObj [("op", "test"), ("path", "/status/handoverFence/gen"), ("value", Lean.Json.num x.gen)]] else []) ++
       (match raw with
        | some o => [Lean.Json.mkObj [("op", "test"), ("path", "/status/handovers"), ("value", o)]]
        | none => []) ++
@@ -643,9 +825,41 @@ initialize statsProbeCount : IO.Ref (List (String × Nat)) ← IO.mkRef []
 def probesTo (pod : String) : IO Nat := do
   return ((← statsProbeCount.get).lookup pod).getD 0
 
-/-- Query flared stats via kubectl exec and bash /dev/tcp. -/
+/-- direct admin reads answered / fallen back to the exec (counters for the log) -/
+initialize adminDirectCountRef : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
+
+/-- A flared command line answered directly by the pod's port 12121 (no API
+    server round trip), or none. Only for an address read by a pod list taken
+    less than `HandoverWindow.addrMaxAgeMs` ago, and only an END-terminated
+    reply counts (`HandoverWindow.directAnswer`); every other outcome returns
+    none and the caller uses the exec. `FLARE_OPERATOR_DIRECT_ADMIN=off` turns
+    it off. -/
+def directAdminRead (podName cmd : String) : IO (Option String) := do
+  let enabled := HandoverWindow.directEnabled (← IO.getEnv "FLARE_OPERATOR_DIRECT_ADMIN")
+  if !enabled then return none
+  let now ← IO.monoMsNow
+  match (← podAddrRef.get).find? (·.1 == podName) with
+  | none => return none
+  | some (_, ip, seen) =>
+    if !HandoverWindow.useDirect enabled cmd ip seen now then return none
+    match ← FlareOperator.Server.queryFlaredAdmin ip 12121 cmd 1500 600 with
+    | .ok out =>
+      adminDirectCountRef.modify fun (d, f) => (d + 1, f)
+      return some out
+    | .error why =>
+      let (d, f) ← adminDirectCountRef.modifyGet fun (d, f) => ((d, f + 1), (d, f + 1))
+      -- the first few and then every 50th: a cluster whose pods cannot be
+      -- reached directly falls back every time, quietly
+      if f ≤ 5 || f % 50 == 0 then
+        IO.eprintln s!"[flare-operator] admin read of {podName} ({ip}) fell back to kubectl exec: {why} (direct {d}, fallbacks {f})"
+      return none
+
+/-- Query flared stats (or another flared command line that answers up to
+    END): directly on the pod's port when its address is recent
+    (`directAdminRead`), else via kubectl exec and bash /dev/tcp. -/
 def queryPodStats (podName ns : String) (statsCmd : String) : IO (Except String String) := do
   statsProbeCount.modify fun l => (podName, (l.lookup podName).getD 0 + 1) :: l.filter (·.1 != podName)
+  if let some out ← directAdminRead podName statsCmd then return .ok out
   -- Read until the END line and return at once; the connection would stay
   -- open (memcached protocol), so a plain `cat` always ran into its 3 s
   -- timeout and every stats probe cost ≥3 s of reconcile time. The overall
@@ -845,14 +1059,108 @@ def readNodeFacts : IO (Except String (List NodeMove.NodeFact)) := do
     | .error _ => return .error "the node list did not parse"
     | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.NodeFact.ofJson)
 
-/-- Every pod of the cluster (requests, labels, node): what is already placed. -/
-def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
-  match ← kubectl ["get", "pods", "-A", "-o", "json"] with
-  | .error e => return .error s!"pods unreadable: {e}"
+/-- Percent-encode everything but the RFC 3986 unreserved characters. -/
+def urlEncode (s : String) : String :=
+  String.join (s.toList.map fun c =>
+    if c.isAlphanum && c.toNat < 128 || c == '-' || c == '_' || c == '.' || c == '~' then c.toString
+    else String.join ((c.toString.toUTF8.toList).map fun b =>
+      let h := Nat.toDigits 16 b.toNat
+      "%" ++ (String.mk (if h.length < 2 then '0' :: h else h)).toUpper))
+
+/-- Pods per page of `readPlacedPods`: a page of other workloads' pods (some
+    tens of KB each) is what the operator holds at once. -/
+def placedPodPageSize : Nat := 50
+
+/-- The phase filter: pods that hold something (not Succeeded or Failed:
+    `nodeReject` and the anti-affinity check skip those anyway). -/
+def livePodSelector : String := "status.phase!=Succeeded,status.phase!=Failed"
+
+/-- The request path of one page of the pods matching `selector`. -/
+def podPagePath (selector cont : String) : String :=
+  s!"/api/v1/pods?limit={placedPodPageSize}&fieldSelector=" ++ urlEncode selector ++
+    (if cont.isEmpty then "" else "&continue=" ++ urlEncode cont)
+
+/-- The request path of one page of the cluster's live pods. -/
+def placedPodsPath (cont : String) : String := podPagePath livePodSelector cont
+
+/-- The request path of one page of the live pods on one node. -/
+def nodePodsPath (node cont : String) : String :=
+  podPagePath s!"spec.nodeName={node},{livePodSelector}" cont
+
+/-- The pods of one request path (a page at a time, apiserver `limit` /
+    `continue`): the operator's memory does not grow with the number or size
+    of other workloads' pods, only with the page. Their scheduling
+    constraints are NOT read here (see `readPodFact` / `readFlaredPodFacts`
+    for the pods whose constraints are needed). A page that fails or is
+    malformed (not a PodList v1, no items array, no metadata object, a
+    continue that is not a string, a pod missing a required field or with a
+    mistyped one), or a listing that does not end, is an error, never a
+    partial list. -/
+def readPodPages (path : String → String) : IO (Except String (List NodeMove.PodFact)) := do
+  let mut acc : Array NodeMove.PodFact := #[]
+  let mut cont := ""
+  for idx in List.range 100000 do
+    match ← kubectl ["get", "--raw", path cont] with
+    | .error e => return .error s!"pods unreadable: {e}"
+    | .ok out =>
+      match Lean.Json.parse out with
+      | .error _ => return .error "the pod list did not parse"
+      | .ok j =>
+        match NodeMove.PodFact.pageOfJson j with
+        | .error e => return .error s!"the pod list's page {idx} is malformed: {e}"
+        | .ok (ps, next) =>
+          acc := acc ++ ps.toArray
+          if next.isEmpty then return .ok acc.toList
+          cont := next
+  return .error "the pod list did not end"
+
+/-- The live pods placed on any node of the cluster, finished ones left out.
+    Reads the whole cluster: the plan does not use it (`readPodsOnNodes`);
+    kept for the memory probe. -/
+def readPlacedPods : IO (Except String (List NodeMove.PodFact)) :=
+  readPodPages placedPodsPath
+
+/-- The live pods on each of `nodes`, one listing per node
+    (`spec.nodeName` field selector), read at most once per node for as long
+    as `cache` lives (one pass). A node whose listing fails or is malformed is
+    an error for the whole read: the plan is not made from the pods of the
+    nodes that did read. -/
+def readPodsOnNodes (cache : IO.Ref (List (String × List NodeMove.PodFact))) (nodes : List String) :
+    IO (Except String (List NodeMove.PodFact)) := do
+  let mut out : List NodeMove.PodFact := []
+  for n in nodes.eraseDups do
+    match (← cache.get).lookup n with
+    | some ps => out := out ++ ps
+    | none =>
+      match ← readPodPages (nodePodsPath n) with
+      | .error e => return .error s!"node {n}: {e}"
+      | .ok ps =>
+        cache.modify ((n, ps) :: ·)
+        out := out ++ ps
+  return .ok out
+
+/-- The request path of this cluster's own pods: read through the API (`--raw`),
+    so the answer is a `PodList` like every other page (`kubectl get -o json`
+    wraps a listing in a client-side `List`, which `pageOfJson` refuses).
+    No `limit`: bounded by the cluster's own size. -/
+def flaredPodsPath (crName ns : String) : String :=
+  s!"/api/v1/namespaces/{urlEncode ns}/pods?labelSelector=" ++ urlEncode s!"app=flare,cluster={crName}"
+
+/-- The full facts (constraints included) of this cluster's own pods,
+    finished ones too. Bounded by the cluster's own size. A malformed answer,
+    or one that says more pages follow (none were asked for), is an error. -/
+def readFlaredPodFacts (crName ns : String) : IO (Except String (List NodeMove.PodFact)) := do
+  match ← kubectl ["get", "--raw", flaredPodsPath crName ns] with
+  | .error e => return .error s!"flared pods unreadable: {e}"
   | .ok out =>
     match Lean.Json.parse out with
-    | .error _ => return .error "the pod list did not parse"
-    | .ok j => return .ok ((match j.getObjVal? "items" with | .ok (Lean.Json.arr a) => a.toList | _ => []).map NodeMove.PodFact.ofJson)
+    | .error _ => return .error "the flared pod list did not parse"
+    | .ok j =>
+      match NodeMove.PodFact.pageOfJson j with
+      | .error e => return .error s!"the flared pod list is malformed: {e}"
+      | .ok (ps, next) =>
+        if next.isEmpty then return .ok ps
+        else return .error "the flared pod list says more pages follow, but none were asked for"
 
 /-- One pod with its scheduling constraints. -/
 def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do
@@ -861,7 +1169,10 @@ def readPodFact (pod ns : String) : IO (Except String NodeMove.PodFact) := do
   | .ok out =>
     match Lean.Json.parse out with
     | .error _ => return .error s!"pod {pod} did not parse"
-    | .ok j => return .ok (NodeMove.PodFact.ofJson j)
+    | .ok j =>
+      match NodeMove.PodFact.ofJsonChecked j with
+      | .error e => return .error s!"pod {pod} is malformed: {e}"
+      | .ok f => return .ok f
 
 /-- A claim read NOW: outer none = unreadable, inner none = not found. -/
 def readClaimView (claim ns : String) : IO (Option (Option NodeMove.ClaimView)) := do
@@ -1002,23 +1313,174 @@ def addHandoverStop (crName ns key uid at_ : String) (timeoutSec : Nat := 4) : I
     else if out.exitCode == 124 then return .error s!"the stop record timed out after {timeoutSec}s (outcome unknown)"
     else return .error s!"the stop record was refused: {out.stderr.trim}"
 
-/-- Put the serving label on / take it off a pod, only if it is still the
-    pod with `uid`. Adding refuses a terminating pod: such a pod never gets
-    the label back. -/
+/-- The stop marker of the pod's container (`/tmp/flare-serving-off`: the
+    preStop writes the pod's UID there before it announces the stop). The
+    file lives in the container's own filesystem: only that container can have
+    written it, and a restarted container starts without it. -/
+def readStopMarker (pod ns : String) : IO (Except String String) := do
+  match ← execInPod pod ns ["cat", "/tmp/flare-serving-off"] with
+  | .ok out => return .ok out.trim
+  | .error e => return .error e
+
+/-- The pod's stop marker as a state (absent / present / unreadable): read
+    before a serving label is added, since the operator's own record of a stop
+    does not survive its restart. -/
+def readStopMarkerState (pod ns : String) : IO ServingGate.StopMarker := do
+  match ← execInPod pod ns ["bash", "-c",
+      "if [ -e /tmp/flare-serving-off ]; then printf 'present:'; cat /tmp/flare-serving-off; else printf absent; fi"] with
+  | .ok out => return ServingGate.parseStopMarker out
+  | .error _ => return .unreadable
+
+/-- One read of the facts an add is decided on (uid, resourceVersion,
+    deletion, label, stop annotation, restart count of the flared container). -/
+def readPodForServing (pod ns : String) : IO (Option ServingGate.PodRead) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.resourceVersion}|{.metadata.deletionTimestamp}|{.metadata.labels.flare\\.gree\\.net/serving}|{.metadata.annotations.flare\\.gree\\.net/serving-stopped}|{.status.containerStatuses[?(@.name==\"flared\")].restartCount}"] with
+  | .error _ => return none
+  | .ok out => return ServingGate.parsePodRead out
+
+inductive AddResult where
+  | added (clearedStale : Bool)
+  /-- the decision read refused (logged with its reason) -/
+  | refused (why : String)
+  /-- the decision allowed, the one patch did not apply (the pod changed
+      since the read, e.g. a stop announcement or a deletion; or an API error) -/
+  | patchFailed (err : String)
+
+/-- TEST SEAM (FLARE_TEST_SERVING_ADD_DELAY_FILE, unset in production): a file
+    holding `<pod> <ms>` makes the NEXT allowed add of that pod wait `ms`
+    between its decision read and its patch (the file is consumed), so a test
+    can start a stop inside that window. -/
+private def servingAddSeamDelayMs (pod : String) : IO Nat := do
+  match ← IO.getEnv "FLARE_TEST_SERVING_ADD_DELAY_FILE" with
+  | none => return 0
+  | some f =>
+    try
+      let txt ← IO.FS.readFile f
+      match (txt.trim.splitOn " ").filter (· != "") with
+      | [p, ms] =>
+        if p == pod then
+          IO.FS.removeFile f
+          return ms.toNat?.getD 0
+        else return 0
+      | _ => return 0
+    catch _ => return 0
+
+/-- Put the serving label on the pod `pod` (incarnation `uid`). ONE read
+    decides (same UID, not terminating, no current serving-stopped annotation,
+    and with `checkMarker` the pod's own stop marker absent), ONE JSON patch
+    adds, and that patch tests the resourceVersion of the read: a stop that
+    starts after the read (the stop annotation, a deletion) changes the
+    version, the patch fails, nothing is added (fail closed). A stale stop
+    annotation (an earlier incarnation's) is removed by the same patch. -/
+def addServingLabel (pod ns uid : String) (checkMarker : Bool := true) : IO AddResult := do
+  let r ← readPodForServing pod ns
+  let marker ← if checkMarker then readStopMarkerState pod ns else pure ServingGate.StopMarker.absent
+  match ServingGate.addVerdict uid r marker checkMarker with
+  | .refuse why =>
+    IO.eprintln s!"[flare-operator] serving label ADD refused for {pod}: {why}"
+    return .refused why
+  | .allow clearStale =>
+    let rv := (r.map (·.resourceVersion)).getD ""
+    IO.eprintln s!"[flare-operator] serving label ADD decided for {pod}: allowed on resourceVersion {rv} (same uid, not terminating, no current stop annotation{if checkMarker then ", no stop marker" else ""}{if clearStale then "; a stale stop annotation is removed by the same patch" else ""})"
+    let delay ← servingAddSeamDelayMs pod
+    if delay > 0 then
+      IO.eprintln s!"[flare-operator] TEST SEAM: the add patch of {pod} waits {delay} ms after its decision"
+      IO.sleep delay.toUInt32
+    match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=json", "-p",
+        (ServingGate.addPatchOps rv uid clearStale).compress] with
+    | .ok _ => return .added clearStale
+    | .error e =>
+      if ServingGate.patchRefusedByTest e then
+        IO.eprintln s!"[flare-operator] serving label ADD patch for {pod} was refused by the API (the pod changed after the decision read at resourceVersion {rv}; the JSON patch test failed): nothing added; {e.trim.take 200}"
+      else
+        IO.eprintln s!"[flare-operator] serving label ADD patch for {pod} FAILED with an unexpected API error (not a failed test of the decision read at resourceVersion {rv}): nothing added; {e.trim.take 200}"
+      return .patchFailed e
+
+/-- The serving label off a pod, only if it is still the pod with `uid`
+    (idempotent: a pod without the label is already off). Adding goes through
+    `addServingLabel` (its read, its resourceVersion-tested patch). -/
 def setServingLabel (pod ns uid : String) (on : Bool) : IO (Except String Unit) := do
   if on then
-    match ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.metadata.deletionTimestamp}"] with
-    | .error e => return .error e
-    | .ok ts =>
-      if !ts.trim.isEmpty then return .error s!"{pod} is terminating: the serving label is not put back"
+    match ← addServingLabel pod ns uid (checkMarker := false) with
+    | .added _ => return .ok ()
+    | .refused why => return .error why
+    | .patchFailed e => return .error e
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.labels.flare\\.gree\\.net/serving}"] with
+  | .error e => return .error e
+  | .ok out =>
+    match ServingGate.labelOffReadback uid out with
+    | .error e => return .error s!"{pod}: {e}"
+    | .ok true => return .ok ()
+    | .ok false => pure ()
   let key := "/metadata/labels/flare.gree.net~1serving"
   let ops : List Lean.Json :=
     [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/uid"), ("value", Lean.Json.str uid)],
-     if on then Lean.Json.mkObj [("op", "add"), ("path", key), ("value", "true")]
-     else Lean.Json.mkObj [("op", "remove"), ("path", key)]]
+     Lean.Json.mkObj [("op", "remove"), ("path", key)]]
   match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=json", "-p", (Lean.Json.arr ops.toArray).compress] with
   | .ok _ => return .ok ()
   | .error e => return .error e
+
+/-- A flared announced it is stopping: ONE merge patch takes the serving label
+    off AND sets the serving-stopped annotation (`<uid>:<restart count>`), bound
+    to the pod's UID. Both are one change of the API object (one new
+    resourceVersion), so an add decided before it cannot apply after it. -/
+def markServingStopped (pod ns uid : String) : IO (Except String Unit) := do
+  match ← readPodForServing pod ns with
+  | none => return .error s!"{pod}: its identity could not be read"
+  | some r =>
+    if r.uid != uid then return .error s!"{pod}: another pod now (uid {r.uid}, not {uid})"
+    match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=merge", "-p",
+        (ServingGate.stopPatch uid r.restarts).compress] with
+    | .ok _ => return .ok ()
+    | .error e => return .error e
+
+/-- Read back: the pod `pod` with `uid` carries no serving label. An error is
+    "not confirmed" (unreadable, or another pod under the name). -/
+def servingLabelConfirmedOff (pod ns uid : String) : IO (Except String Bool) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.labels.flare\\.gree\\.net/serving}"] with
+  | .error e => return .error e
+  | .ok out => return (ServingGate.labelOffReadback uid out).mapError (s!"{pod}: " ++ ·)
+
+/-- Take the serving label off the pod `pod`, whatever its incarnation (one
+    idempotent merge patch: a null label is removed, a missing one is a
+    no-op). For a flared process that is registering: whatever pod holds the
+    name now is about to answer nothing until it is Active again, and the
+    label is put back only by the operator's own check. -/
+def clearServingLabel (pod ns : String) : IO (Except String Unit) := do
+  match ← kubectl ["patch", "pod", pod, "-n", ns, "--type=merge", "-p",
+      "{\"metadata\":{\"labels\":{\"flare.gree.net/serving\":null}}}"] with
+  | .ok _ => return .ok ()
+  | .error e => return .error e
+
+/-- What the API says about the pod a stop announcement names: its UID, its
+    addresses and whether it is being deleted. A pod that does not exist is
+    `found := false`; any other failure is an error (the caller refuses). -/
+def podStopFacts (pod ns : String) : IO (Except String ServingGate.StopFacts) := do
+  match ← kubectl ["get", "pod", pod, "-n", ns, "-o",
+      "jsonpath={.metadata.uid}|{.metadata.deletionTimestamp}|{range .status.podIPs[*]}{.ip},{end}"] with
+  | .error e =>
+    if (e.splitOn "NotFound").length > 1 then return .ok {} else return .error e
+  | .ok out =>
+    match out.trim.splitOn "|" with
+    | [u, d, ips] =>
+      return .ok { found := !u.isEmpty, uid := u, deleting := !d.trim.isEmpty,
+                   podIps := (ips.splitOn ",").filter (· != "") }
+    | _ => return .error s!"{pod}: its identity could not be read"
+
+/-- Delete a pod (uid precondition) after taking it out of the clients'
+    Service: the serving label goes first, so no client is sent to a pod that
+    is about to stop answering. With `strict` a label that could not be taken
+    off stops the delete (the next pass retries); otherwise (a pod that does
+    not answer anyway) the delete goes on. -/
+def deletePodServingOff (pod ns uid : String) (strict : Bool := true) : IO (Except String Unit) := do
+  match ← setServingLabel pod ns uid false with
+  | .ok _ => pure ()
+  | .error e =>
+    if strict then return .error s!"the serving label of {pod} was not taken off ({e}); not deleted"
+  deletePodWithUidPrecondition pod ns uid
 
 /-- Names of the pods the EndpointSlices of Service `svc` list (ready or
     not: any listing means the Service can still send to them). -/
@@ -1213,6 +1675,9 @@ def renewLease (leaseName ns identity : String) : IO (Except String Unit) := do
     while the named file exists, the renew is sent after the number of ms it
     holds (an API answering late). -/
 def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := do
+  -- a clean SIGTERM was seen: this leader no longer starts a gated action
+  -- (LeaseKeeper.mayAct); it releases its lease at the next boundary
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
   match ← getLease leaseName ns with
   | .error e => return .error e
   | .ok lease =>
@@ -1235,6 +1700,64 @@ def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := d
         | .error e => s!"the renew failed after {elapsed}ms ({e})"
       IO.eprintln s!"[flare-operator] LEASE CHECK: authority NOT confirmed — {why}; the gated action is skipped"
     return .ok held
+
+/-- The lease reading that the last status write of the handover confirmed
+    after its CAS (this operator the holder, time left), with the identity it
+    was read for. See `leaseFenceNow`. -/
+initialize leaseConfirmedRef : IO.Ref (Option (String × LeaseInfo)) ← IO.mkRef none
+
+def rememberLease (identity : String) (l : LeaseInfo) : IO Unit :=
+  leaseConfirmedRef.set (some (identity, l))
+
+/-- The remembered lease reading, when it still stands in for a fresh
+    renew-and-read (`HandoverWindow.leaseStands`); none otherwise. Never used
+    while the lease-renew delay seam is active (that seam tests the fence
+    itself). -/
+def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
+  -- the remembered reading must not outlive the SIGTERM: the lease may be
+  -- released (and taken) while it still "has time left"
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return none
+  if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
+    if ← System.FilePath.pathExists f then return none
+  match ← leaseConfirmedRef.get with
+  | some (who, l) =>
+    if who == identity && FlareOperator.HandoverWindow.leaseStands identity l.holderIdentity l.expired
+        l.leaseDurationSeconds l.ageSeconds l.startedMs (← IO.monoMsNow) then return some l
+    else return none
+  | none => return none
+
+/-- The lease fence of a map publish, the history write and the prepare: a
+    reading left by the last status write that still stands in
+    (`leaseStandingNow`: this operator the holder, young, time to spare), else
+    the renew-and-read of `holdLeaseNow`. -/
+def leaseFenceNow (leaseName ns identity : String) : IO (Except String Bool) := do
+  if (← leaseStandingNow identity).isSome then return .ok true
+  holdLeaseNow leaseName ns identity
+
+/-- Give the lease up on a clean SIGTERM (standard release-on-cancel): clear
+    the holder and date the renewal in the past so a standby takes it at
+    once. Tests the resourceVersion of a reading taken just before AND the
+    holder, so it cannot clear a lease a standby already took; leaseTransitions
+    is untouched. Retried on a conflict with a concurrent renewal (the keeper);
+    after the attempts the lease simply expires (`false`). Call only from the
+    thread that has stopped acting (LeaseKeeper, "Clean shutdown"). -/
+def releaseLease (leaseName ns identity : String) (attempts : Nat := 3) : IO Bool := do
+  for i in [0:attempts] do
+    match ← getLease leaseName ns with
+    | .error e => IO.eprintln s!"[flare-operator] lease release: read failed ({e}) (attempt {i + 1}/{attempts})"
+    | .ok l =>
+      if !LeaseKeeper.mayRelease identity l.holderIdentity then
+        IO.eprintln s!"[flare-operator] lease release: the holder is '{l.holderIdentity}', not this pod; nothing to release"
+        return false
+      try
+        let past ← IO.Process.output { cmd := "date", args := #["-u", "-d", "-1 hour", "+%Y-%m-%dT%H:%M:%S.000000Z"] }
+        let patch := LeaseKeeper.releasePatch identity l.resourceVersion past.stdout.trim
+        match ← kubectl ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch] with
+        | .ok _ => return true
+        | .error e => IO.eprintln s!"[flare-operator] lease release: patch failed ({e}) (attempt {i + 1}/{attempts})"
+      catch e =>
+        IO.eprintln s!"[flare-operator] lease release: error ({e}) (attempt {i + 1}/{attempts})"
+  return false
 
 /-- Acquire an expired lease using JSON Patch with test-and-set.
 

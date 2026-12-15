@@ -533,7 +533,7 @@ namespace test_wal_standby {
 	void test_unknown_server_error_is_unprovable_and_bounded() {
 		fixture f;
 		open_fixture(f, 10);
-		const char* errors[] = { "wal_read_error", "restored_unverified", "internal_error", "something_new", "batch_too_large" };
+		const char* errors[] = { "wal_read_error", "restored_unverified", "internal_error", "something_new", "batch_too_large", "batch_too_large 268435456" };
 		for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
 			const outcome o = follow(f, string("SERVER_ERROR ") + errors[i] + "\r\n");
 			cut_assert_equal_int(op_repl_sync_wal::client_unknown_reply, o.result);

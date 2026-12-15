@@ -23,6 +23,10 @@
 
 #include "op.h"
 #include "storage.h"
+#include "cluster.h"
+#ifdef HAVE_LIBROCKSDB
+#include "storage_rocksdb.h"
+#endif
 
 using namespace std;
 
@@ -32,15 +36,20 @@ namespace flare {
 class op_history : public op {
 protected:
 	storage*	_storage;
+	cluster*	_cluster;
 	vector<string>	_args;
 
 public:
-	op_history(shared_connection c, storage* st);
+	op_history(shared_connection c, storage* st, cluster* cl = NULL);
 	virtual ~op_history();
 
 protected:
 	virtual int _parse_text_server_parameters();
 	virtual int _run_server();
+#ifdef HAVE_LIBROCKSDB
+	int _run_server_window(storage_rocksdb* rdb);
+	int _fence_report(storage_rocksdb* rdb);
+#endif
 };
 
 }	// namespace flare

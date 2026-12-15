@@ -199,6 +199,26 @@ namespace test_metrics_formatter
 		cut_assert_true(contains(out, "flare_node_rocksdb_expire_reaped 265\n"));
 	}
 
+	// the write-stall stats: *_total are counters (rate() of the stall
+	// micros), the rest gauges
+	void test_write_stall_stats_types() {
+		push("rocksdb_write_stall_micros_total", "1500000");
+		push("rocksdb_cf_default_stall_stops_total", "3");
+		push("rocksdb_cf_default_l0_files", "36");
+		push("rocksdb_write_stopped", "1");
+		push("rocksdb_live_wal_bytes", "402653184");
+		string out = metrics_formatter::format(stats);
+		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_live_wal_bytes gauge\n"));
+		cut_assert_true(contains(out, "flare_node_rocksdb_live_wal_bytes 402653184\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_write_stall_micros_total counter\n"));
+		cut_assert_true(contains(out, "flare_node_rocksdb_write_stall_micros_total 1500000\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_cf_default_stall_stops_total counter\n"));
+		cut_assert_true(contains(out, "flare_node_rocksdb_cf_default_stall_stops_total 3\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_cf_default_l0_files gauge\n"));
+		cut_assert_true(contains(out, "flare_node_rocksdb_cf_default_l0_files 36\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_rocksdb_write_stopped gauge\n"));
+	}
+
 	// non-numeric values must never leak into a sample line (Prometheus
 	// rejects the whole scrape on a malformed sample)
 	void test_non_numeric_skipped() {

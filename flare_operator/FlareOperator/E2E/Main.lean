@@ -13,6 +13,7 @@ import FlareOperator.E2E.Tests.ScaleInSlave
 import FlareOperator.E2E.Tests.ScaleInMaster
 import FlareOperator.E2E.Tests.ReplaceNodes
 import FlareOperator.E2E.Tests.NodePlacementSpread
+import FlareOperator.E2E.Tests.OperatorMemoryBigNamespace
 import FlareOperator.E2E.Tests.ClusterReplication
 import FlareOperator.E2E.Tests.PartitionReduction
 import FlareOperator.E2E.Tests.WalRetentionConfig
@@ -51,6 +52,8 @@ import FlareOperator.E2E.Tests.SnapshotPushTailFailClosed
 import FlareOperator.E2E.Tests.ReadBalance
 import FlareOperator.E2E.Tests.RestoreIsolated
 import FlareOperator.E2E.Tests.NodeOpsSwitch
+import FlareOperator.E2E.Tests.ClientServingGate
+import FlareOperator.E2E.Tests.HandoverWindowE2E
 import FlareOperator.E2E.Tests.ApiserverOutage
 import FlareOperator.E2E.Tests.FailoverOrder
 import FlareOperator.E2E.Tests.FirstBuildBusyPool
@@ -114,6 +117,7 @@ def main (args : List String) : IO UInt32 :=
     Tests.MigrationPerKeyOnly.suite,
     Tests.VCaptureResources.suite,
     Tests.ReplicaRepair.suite,
+    Tests.ReplicaRepair.recreateStressSuite,
     Tests.ContinuousReplication.suite,
     Tests.ContinuousReplicationLimits.purgeSuite,
     Tests.ContinuousReplicationLimits.limitsSuite,
@@ -176,4 +180,4 @@ def main (args : List String) : IO UInt32 :=
     Tests.SnapshotPushSeed.suite,
     Tests.SnapshotPushTailFailClosed.suite,
     Tests.WebhookTls.suite
-  ] ++ Tests.NodeOpsSwitch.switchSuites ++ [Tests.ApiserverOutage.suite, Tests.NodePlacementSpread.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyHold.suite, Tests.WalStandbyRetire.suite, Tests.WalStandbyRestore.suite, Tests.WalStandbySplit.suite] ++ Tests.WalStandbyDialRoll.suites) args
+  ] ++ Tests.NodeOpsSwitch.switchSuites ++ Tests.ClientServingGate.suites ++ Tests.HandoverWindowE2E.suites ++ [Tests.ApiserverOutage.suite, Tests.NodePlacementSpread.suite, Tests.OperatorMemoryBigNamespace.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyHold.suite, Tests.WalStandbyRetire.suite, Tests.WalStandbyRestore.suite, Tests.WalStandbySplit.suite] ++ Tests.WalStandbyDialRoll.suites) args

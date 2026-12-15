@@ -332,6 +332,16 @@ initialize podIdentityRef : IO.Ref (List (String × (String × Option Nat))) ←
     incarnation changed after it was observed; nothing from this pass is
     committed or persisted. Reset at the start of every pass. -/
 initialize promotionAbortedRef : IO.Ref Bool ← IO.mkRef false
+/-- Why the promotion commit of this pass was refused (the gate and its inputs),
+    set by every refusal of `commitChecked` / the window's fast commit and
+    printed by the handover where it reports the refusal. Cleared at the start
+    of a handover's commit. -/
+initialize promotionRefusalRef : IO.Ref String ← IO.mkRef ""
+/-- Log a refusal of the promotion gates (the message names the gate and what
+    it compared) and keep it for the handover's REFUSED line. -/
+def refusePromotion (msg : String) : IO Unit := do
+  IO.eprintln msg
+  promotionRefusalRef.set msg
 /-- The successor(s) of an ordered handover whose drain was proven clean,
     set only while the handover commits its promotion (commitChecked). -/
 initialize handoverProvenRef : IO.Ref (List String) ← IO.mkRef []
@@ -503,6 +513,49 @@ initialize handoverOwnSendsRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
     committed now (set right before commitPromote; the ledger in
     handoverRef is written only at the end of runHandovers). -/
 initialize handoverCommitBindingRef : IO.Ref (List (String × String)) ← IO.mkRef []
+/-- What the 100 ms window asks of the pass's promotion commit (Main.lean). The
+    gates of V2 (the evidence reads, the history store, the intent's write) are
+    decided BEFORE the window (`precompute`, against the state V1 will leave),
+    and the window itself only re-validates in memory and commits (`fast`); a
+    precomputation that no longer holds is dropped (`drop`) and the ordinary
+    gates run. -/
+inductive WinCommitReq where
+  /-- (proven successor and its pod UID) (the state after V1) (the state V2 makes) -/
+  | precompute (proven : Option (String × String)) (cur ucs : FlareClusterState)
+  /-- commit V2 (the state it makes) when the precomputation of that successor still holds -/
+  | fast (ucs : FlareClusterState)
+  /-- the same for the ordinary sequence (no node-side seal): the successor is
+      read once more and must read the same binding and allow the promotion -/
+  | fastReread (ucs : FlareClusterState)
+  /-- forget the precomputation of the partition (rolled back, abandoned) and
+      the pending history intents of `successor` (persisted by the process that
+      opened the window, which may be another one) -/
+  | drop (partition : Nat) (successor : String)
+
+/-- The decision of V2's gates made BEFORE the 100 ms window (`WinCommitReq.precompute`):
+    the successor, its partition, what the decision was made on (`digest`), the
+    history intents persisted for it (their ids go into V2's transitions) and the
+    version V2 was expected to take. Consumed by the window's commit. -/
+structure WindowPrecommit where
+  successor : String
+  partition : Nat
+  digest : String
+  ids : List String
+  expectedVersion : Nat
+  /-- what the decision's fresh read of the successor saw (its binding and the
+      observation its commit decision was made on), kept only for a PROVEN
+      handover: the ordinary sequence (no seal on the node) re-reads the
+      successor once in the window and takes the precomputed decision only if
+      it still reads the same binding and the same commit decision holds -/
+  recheck : Option (PromotionEvidence.Binding × PromotionEvidence.Observed) := none
+
+initialize windowPrecommitRef : IO.Ref (List WindowPrecommit) ← IO.mkRef []
+
+/-- The successor a replacement commit replaces (`Entry.fencedOut`: its stop is
+    proven or declared): not a present master for the R3 markers of the
+    replacement's commit-time read (PromotionEvidence.presentMasterAtCommit).
+    Set right before commitPromote, empty for any other commit. -/
+initialize handoverFencedOutRef : IO.Ref (List String) ← IO.mkRef []
 /-- A3b: the replacement of a stopped successor promotes a replica that
     COMMITTED the continued history (key, master_id, E'): the authoritative
     history still names E, so the commit-time reading says "rejoining"; this
@@ -526,6 +579,11 @@ initialize handoverHeldLogRef : IO.Ref (List (Nat × String)) ← IO.mkRef []
     Dropped when the entry leaves `requested` or changes successor. Per process: a restarted operator asks
     again; pages already resident are skipped by flared, so the second run is short. -/
 initialize prewarmIssuedRef : IO.Ref (List (Nat × String × Option Nat)) ← IO.mkRef []
+/-- The pre-V1 drain wait in progress, per handover (partition, its start
+    time, the clock at the first wait, the first reading, the lowest reading
+    and when it was taken): the bound and the stall clock run across ticks,
+    and the wait is logged once. -/
+initialize preDrainRef : IO.Ref (List (Nat × Nat × Nat × Nat × Nat × Nat)) ← IO.mkRef []
 /-- Active masters whose pod was NOT Terminating when this pass's handover
     step read the pods. The FSM reads the pods again later in the pass; a
     master deleted in between must not be taken by the one-map drain before

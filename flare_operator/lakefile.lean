@@ -7,18 +7,39 @@ package flare_operator where
     ⟨`autoImplicit, false⟩
   ]
 
+/-- The SIGTERM flag of the leader (c/sigterm.c, Operator/Sigterm.lean): the
+    handler only sets a flag, the leader loop releases its lease at a safe
+    boundary. Linked into every executable of the package. -/
+target sigterm.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "sigterm.o"
+  let srcJob ← inputTextFile <| pkg.dir / "c" / "sigterm.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  buildO oFile srcJob weakArgs #["-fPIC"] "cc" getLeanTrace
+
+extern_lib libflaresigterm pkg := do
+  let ffiO ← sigterm.o.fetch
+  let name := nameToStaticLib "flaresigterm"
+  buildStaticLib (pkg.nativeLibDir / name) #[ffiO]
+
 /-- The operator: every module but the E2E harness (FlareOperator.E2E is
-    its own library below). A new top-level directory under FlareOperator/
-    is listed here. -/
+    its own library below) and FlareOperator.Main, the root of the executable
+    flare_operator. Main is not in this library: as a library module and as an
+    executable root it was elaborated twice in one build ("Built
+    FlareOperator.Main" twice), the library's Main:c.o has no `main`, and a
+    compiler cache could store an object of a Main.c read while it was being
+    rewritten (an empty object under the full file's key: `undefined reference
+    to main` at link). Nothing imports Main. A new top-level directory under
+    FlareOperator/ is listed here. -/
 @[default_target]
 lean_lib FlareOperator where
-  globs := #[.one `FlareOperator.Main, .one `FlareOperator.Kubectl, .one `FlareOperator.TcpServer,
+  globs := #[.one `FlareOperator.Kubectl, .one `FlareOperator.TcpServer,
     .submodules `FlareOperator.Crypto, .submodules `FlareOperator.Flare,
     .submodules `FlareOperator.Health, .submodules `FlareOperator.K8s,
     .submodules `FlareOperator.Metrics, .submodules `FlareOperator.Migration,
     .submodules `FlareOperator.Operator, .submodules `FlareOperator.Repro,
     .submodules `FlareOperator.Server, .submodules `FlareOperator.StateMachine]
 
+@[default_target]
 lean_exe flare_operator where
   root := `FlareOperator.Main
 
@@ -50,6 +71,12 @@ lean_lib FlareOperatorTests where
 /-- Executable unit checks for the pure decision code (see UnitTests.lean). -/
 lean_exe flare_unit where
   root := `FlareOperatorTests.UnitTests
+  moreLeancArgs := #["-O0"]
+
+/-- Peak memory of the operator's pod listing against a fake kubectl
+    (scripts/measure-operator-pod-list.sh). Prints; asserts nothing. -/
+lean_exe flare_podlist_probe where
+  root := `FlareOperatorTests.PodListProbe
   moreLeancArgs := #["-O0"]
 
 /-- history-tracking 10: deterministic replay of the promotion decision

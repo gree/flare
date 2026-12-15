@@ -78,12 +78,24 @@ public:
 		apply_refused_stale_follower,	// D7: from a follower that was stopped (overlap after an async stop)	// issued against a copy this node no longer is
 		apply_refused_gap,			// the batch does not continue the applied position: the history between is GONE (or was never served) — rebuild, not retry
 		apply_error,				// storage failure; nothing was written
+		apply_refused_paused,		// a sealed handover record holds the follower: the cursor is fixed until it commits or is discarded
 	};
 
 	static const int ERR_LSN_PURGED       = -1;
 	static const int ERR_LSN_INVALID      = -2;
 	static const int ERR_LSN_AHEAD        = -3;  // slave's LSN > master's latest
 	static const int ERR_MASTER_ID_MISMATCH = -4;
+	static const int ERR_BATCH_TOO_LARGE  = -5;  // get_updates_since: a batch is over the hard ceiling
+
+	// What one get_updates_since call held in memory (a counter of bytes, not
+	// RSS): kept_bytes is the WriteBatch bytes in `updates` at the end,
+	// peak_held_bytes the most held at once, which is kept plus the one batch
+	// the iterator had in hand when it decided to stop or to keep it.
+	struct wal_read_stats {
+		uint64_t kept_bytes;
+		uint64_t peak_held_bytes;
+		wal_read_stats(): kept_bytes(0), peak_held_bytes(0) {}
+	};
 
 	// Reserved metadata keys (hidden from get/set/remove/iter/truncate).
 	// Defined in the .cc so they link once across TUs.
@@ -134,6 +146,11 @@ public:
 	// prepared but not active. "v1 <role> <hid> <partition> <successor>
 	// <from_epoch> <to_epoch> <seq> <master_id> <deadline_ms> <incarnation>"
 	static const char* const kReplPendingHistoryKey;
+	// The last handover of the 100 ms window protocol this copy took part in
+	// (docs/design-handover-window-100ms.md): "v1 <hid> <gen> <committed|discarded> <epoch>".
+	// Written in the same batch as the commit / the discard, so a stale V2 for a
+	// discarded hid is recognised and a resent V2 for a committed one is idempotent.
+	static const char* const kReplHandoverDoneKey;
 	// Copy retention (docs/design-copy-retention.md §2): the persistent
 	// identity of THIS stored copy, "<uuid>:<generation>". A different copy
 	// (swap, reset, quarantine, a staging copy) gets a new uuid; replacing the
@@ -180,6 +197,48 @@ public:
 	uint64_t count_ops_stripped() { return this->_count_ops_stripped.fetch(); }
 	// }}}
 
+	// {{{ durable live-key count, stage S2 (docs/durable-key-count-s2.md)
+	// There is NO on/off switch. A copy emits counter deltas (Merge in the same
+	// WriteBatch as the data change) exactly while its counter state is `ready`,
+	// and a copy becomes `ready` only by a local procedure that established the
+	// invariant itself (empty copy, the blocking scan at open, the scan after a
+	// swap/reset/switch). That procedure runs only on a node the operator ARMED
+	// after the S1 gate proved every reader capable. Arming is a durable
+	// node-level permission (data_dir/DURABLE_COUNT_ARMED); it is never taken from
+	// a received batch and is not an operator-facing policy.
+	static const int kLiveCountShards = 16;
+	static const int64_t kTruncateChunkKeys = 1000;
+	static string live_count_shard_key(unsigned i);
+	static const char* const kDurableCountArmedFile;
+	// the counter state this copy writes: ready:v1:<S>:<copy uuid>
+	static string live_count_state_for(const string& copy_id);
+	// true while every counted write of this copy emits its delta
+	bool durable_count_on() { return __atomic_load_n(&this->_dc_on, __ATOMIC_ACQUIRE) != 0; }
+	// curr_items is exact: from a validated counter, the clean-shutdown record or a
+	// completed scan (false after a scan that failed)
+	bool count_exact() { return __atomic_load_n(&this->_dc_exact, __ATOMIC_ACQUIRE) != 0; }
+	bool durable_count_armed() { return __atomic_load_n(&this->_dc_armed, __ATOMIC_ACQUIRE) != 0; }
+	// `STAT durable_count <state>`: off | armed | ready (what the operator reads)
+	string durable_count_state();
+	// The operator's arm: durable permission; takes effect at the next open (or
+	// swap/reset/switch) of this copy. token = "v1:<floor>:<inventoryRev>:<hash>"
+	// proves only that a gate ran; floor must be >= this binary's count_cap.
+	// result: armed | already | refused:<reason> | failed
+	int durable_count_arm(const string& token, string& result);
+	// Stop emitting now: one batch deletes the counter namespace (state absent), the
+	// permission file goes. The marker family stays until the purge proof (5.7.5).
+	int durable_count_disarm(string& result);
+	uint64_t live_count_faults() { return this->_dc_fault.fetch(); }
+	uint64_t live_count_emitted() { return this->_dc_emitted.fetch(); }
+	// the counter read as open() reads it: 0 exact (n set), 1 no state, 2 another
+	// copy's or another format's state, 3 malformed/incomplete/poisoned
+	int read_live_counter_for_test(uint64_t& n);
+	// test seam: arm without the file (unit tests of the storage alone)
+	void set_durable_count_armed_for_test(bool on) { __atomic_store_n(&this->_dc_armed, on ? 1 : 0, __ATOMIC_RELEASE); }
+	// test seam: the scans an open/switch/swap ran (the count of full scans)
+	uint64_t live_count_scans_for_test() { return this->_dc_scans.fetch(); }
+	// }}}
+
 	// Orphan-key management support. A scan issues a confirmation
 	// token and remembers just enough context (count, bytes,
 	// node_map_version, creation time) that a follow-up purge can
@@ -217,6 +276,13 @@ protected:
 	pthread_rwlock_t _repl_apply_lock;
 	AtomicCounter _repl_forward_applied;
 	AtomicCounter _count_ops_stripped;	// durable count S1: counter operations stripped from received batches
+	// durable count S2
+	int _dc_on;				// atomic: this copy's counter state is `ready`, every counted write emits
+	int _dc_armed;			// atomic: the operator armed this node (file DURABLE_COUNT_ARMED)
+	int _dc_exact;			// atomic: curr_items is exact
+	AtomicCounter _dc_fault;		// malformed/incomplete counters met at open (never a foreign copy)
+	AtomicCounter _dc_emitted;		// deltas emitted (Merges written)
+	AtomicCounter _dc_scans;		// full scans of the data family run by the seeding procedures
 	AtomicCounter _repl_forward_skipped;
 	AtomicCounter _repl_wal_applied;
 	AtomicCounter _repl_wal_skipped;
@@ -247,7 +313,7 @@ protected:
 	int _max_write_buffer_number;
 	uint64_t _wal_ttl_seconds;
 	uint64_t _wal_size_limit_mb;
-	uint64_t _max_total_wal_size_mb = 16;
+	uint64_t _max_total_wal_size_mb = 256;
 	bool _blob_gc = true;
 	bool     _sync_writes;
 
@@ -419,6 +485,20 @@ protected:
 	// history. Off until the cluster says this node is a master.
 	volatile bool _lazy_expiry_delete;
 	uint64_t _follow_generation;
+	// The 100 ms window: the installed leader generation (guarded by the whole-DB
+	// lock; kept in a file of the data dir, outside the DB, so a copy switch
+	// cannot lose it), the follower hold of a sealed record, the cursor condition
+	// and the follower's wake condition.
+	uint64_t _fence_gen;
+	volatile bool _follow_paused;
+	pthread_mutex_t _cursor_mutex;
+	pthread_cond_t _cursor_cond;
+	uint64_t _cursor_ticks;
+	pthread_mutex_t _follow_wake_mutex;
+	pthread_cond_t _follow_wake_cond;
+	bool _follow_wake_flag;
+	int _fence_gen_load();
+	int _fence_gen_store(uint64_t g);
 	// History continuation (replica commit): the epoch the copy left, and
 	// when (wall clock ms) — under _mutex_generations
 	string _superseded_epoch;
@@ -539,8 +619,33 @@ protected:
 	// exact count of live (non-reserved) keys -> curr_items; logs `why`
 	void _seed_curr_items_by_scan(const char* why);
 	bool _count_live_keys(uint64_t& out);
+	// durable count S2 (all of them run with the DB handle stable: open before
+	// serving, or under the whole-lock in write mode; _dc_merge under any writer's)
+	// false: the operation could not be staged (the caller must not write the batch)
+	bool _dc_merge(rocksdb::WriteBatch& b, int64_t delta, const string& hint);
+	int _dc_read(uint64_t& n);
+	bool _dc_install(uint64_t count, const char* why);
+	int _dc_create_marker_locked(int required_cap);
+	void _dc_drop_namespace(const char* why);
+	void _dc_rebind_identity();
+	void _dc_load_armed_file();
+	// seeds curr_items for the copy that is open now, from (in order) the validated
+	// counter, the clean-shutdown record, one exact scan; then, on an armed node,
+	// makes the copy `ready` (the blocking Stage 1 backfill). `allow_record`: the
+	// clean-shutdown record may be used (open, not a swap)
+	void _dc_seed(const char* why, bool allow_record);
+	// an EMPTY copy was just created/reopened (reset, quarantine, emergency): exact 0, and ready on an armed node
+	void _dc_seed_empty(const char* why);
+	// the same copy was reopened (a switch that rolled back): the counter it carries, no scan
+	void _dc_reopen_same();
+	// truncate(): write the deletes staged so far with their Merge(-n) (chunks of kTruncateChunkKeys)
+	bool _truncate_flush_chunk(rocksdb::WriteBatch& chunk, int64_t& keys);
+	int _truncate_chunks_done = 0;
+	bool _dc_record_ok = false;
+	uint64_t _dc_record = 0;
 	bool _count_record_on_close = true;
 	bool _count_scan_fail_for_test = false;
+	bool _staging_open_scan_fail_for_test = false;	// the next staging copy's open scan fails (see open_staging)
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);
 	int _persist_generation(const char* key, const string& value);
@@ -666,6 +771,12 @@ public:
 		string left_incarnation;
 		uint64_t leader_epoch = 0;
 		bool caught_up_at_prepare = false;
+		// The 100 ms window (design §3.1): "open" = recorded before the fence (no
+		// S, no L; cannot be armed or committed), "sealed" = what the legacy
+		// prepare recorded. gen = the leader generation that opened it (0 = the
+		// legacy, un-fenced protocol, serialized as "v1").
+		string phase = "sealed";
+		uint64_t gen = 0;
 	};
 	// What the operator passes to promote_prepare (all or nothing)
 	struct continuation_input {
@@ -750,6 +861,98 @@ public:
 	// arm: bind the pending record of `hid` to the V2 map version (sent by
 	// the operator BEFORE that map; idempotent for the same version)
 	int history_arm(const string& hid, uint64_t map_version, string& result);
+
+	// {{{ the 100 ms master-absent window (docs/design-handover-window-100ms.md)
+	// Everything below is serialized by the whole-DB lock taken EXCLUSIVELY (the
+	// same lock as every other history operation): the check `op.g == stored_gen`
+	// and the state change it guards are one section. The follower applies a WAL
+	// group under _repl_apply_lock (exclusive) and then the whole-DB lock
+	// (shared), so a section that WAITS for the follower must not hold the
+	// whole-DB lock: seal waits outside it.
+	struct fence_snapshot {
+		uint64_t stored_gen = 0;
+		string phase = "none";			// none | open | sealed
+		string hid;
+		string role;
+		uint64_t armed_version = 0;
+		uint64_t seq = 0;				// S (sealed)
+		string master_id;				// master_id' (sealed)
+		string from_epoch;
+		string to_epoch;
+		uint64_t record_gen = 0;
+		string epoch;					// the source epoch now
+		uint64_t cursor = 0;
+		uint64_t latest_seq = 0;
+		string master_id_now;
+		string incarnation;
+		string done_hid;				// the last handover recorded as committed / discarded
+		uint64_t done_gen = 0;
+		string done_state;
+		string done_epoch;
+	};
+	struct open_args {
+		string hid;
+		uint64_t gen = 0;
+		string role;				// successor | replica
+		uint64_t partition = 0;
+		string successor;
+		string from_epoch;			// "" (successor): the current epoch
+		string to_epoch;			// replica: E' minted by the successor
+		uint64_t deadline_ms = 0;	// the open's TTL (wall clock)
+		string left_master_id;
+		string left_incarnation;
+		uint64_t leader_epoch = 0;	// successor only
+		string expected_incarnation;	// replica only: the copy read by the operator
+		string pod_uid;				// "" = not checked
+	};
+	struct seal_args {
+		string hid;
+		uint64_t gen = 0;
+		uint64_t last_lsn = 0;		// L
+		string left_master_id;
+		string left_incarnation;
+		uint64_t wait_ms = 0;
+		uint64_t commit_deadline_ms = 0;	// wall clock; the sealed record's deadline
+		bool has_seq = false;		// replica: S and master_id' from the successor's seal
+		uint64_t seq = 0;
+		string master_id;
+		uint64_t arm_version = 0;	// 0 = not armed here
+		string pod_uid;
+	};
+	typedef bool (*follow_ok_fn)(void*);
+	// this pod's UID (downward API: POD_UID, or FLARE_POD_UID the chart has long set); "" = not set
+	static string pod_uid();
+	void _fill_fence_snapshot_locked(fence_snapshot& snap);
+	uint64_t get_fence_gen();
+	// true when g is the installed generation (a read; the changing operations check again themselves)
+	bool history_gen_is(uint64_t g);
+	int history_fence_install(uint64_t g, fence_snapshot& snap, string& result);
+	int history_fence_snapshot(fence_snapshot& snap);
+	int history_open(const open_args& a, pending_history& out, string& result);
+	// follow_ok is asked INSIDE the lock (nullptr = not asked); false -> follower_not_following
+	int history_seal(const seal_args& a, pending_history& out, string& result,
+		follow_ok_fn follow_ok = NULL, void* follow_ctx = NULL);
+	int history_arm_g(const string& hid, uint64_t gen, uint64_t map_version, string& result);
+	int history_discard_g(const string& hid, uint64_t gen, const string& why, string& result);
+	// the gate of a map (node sync) that carries a generation and a hid:
+	// "" = admit, else the refusal. is_master_in_map: this node is the master of a partition in it.
+	virtual string history_map_gate(uint64_t gen, const string& hid, bool is_master_in_map);
+	// true while the pending record forbids starting a follower toward `source_key`
+	// (a replica's sealed record forbids all; an open one only the successor)
+	virtual bool history_follow_blocked(const string& source_key);
+	// a sealed record holds the follower (its cursor is fixed)
+	bool follow_paused() { return this->_follow_paused; }
+	// the follower waits here instead of sleeping its poll interval; seal wakes it
+	void follow_idle_wait(uint64_t usec);
+	void wake_follower();
+	// returns when the cursor == last_lsn (true), passed it (ahead=true, false) or the
+	// wall-clock deadline passed (false). Takes no lock while waiting.
+	bool wait_cursor_at(uint64_t last_lsn, uint64_t deadline_ms, bool& ahead);
+	void notify_cursor_moved();
+	// test seams (unit tests only)
+	static void (*_test_hook_seal_after_wait)(storage_rocksdb*);
+	static void (*_test_hook_seal_in_lock)(storage_rocksdb*);
+	// }}}
 	virtual int history_on_map(int partition, const string& master_key, const string& own_key, uint64_t map_version);
 	virtual int history_on_promotion(int partition, const string& own_key, uint64_t map_version);
 	int wal_pin_set(const string& hid, uint64_t seq, uint64_t deadline_ms, string& result);
@@ -803,6 +1006,14 @@ public:
 	// them already known to be garbage (RocksDB's own accounting, updated by
 	// compactions). false when the DB is closed or a property is unknown.
 	bool blob_file_bytes(uint64_t& total, uint64_t& garbage);
+	// RocksDB write-stall state, as (stat name, value) pairs for the stats
+	// output (rocksdb_write_*, rocksdb_cf_<cf>_*): whether writes are stopped
+	// or delayed right now, the cumulative stall time, per column family the
+	// L0 file count and the cumulative delay / stop counts by cause. Reads
+	// DB properties only (no per-write cost); empty if the DB is closed.
+	std::vector<std::pair<std::string, uint64_t> > write_stall_stats();
+	// sum of the live WAL files (bytes, files); false if the directory cannot be read
+	bool live_wal_size(uint64_t& bytes, uint64_t& files) const;
 	// Blob garbage the automatic GC leaves behind. RocksDB forces a
 	// compaction only when the OLDEST batch of blob files is at least
 	// blob_garbage_collection_force_threshold garbage. When that batch holds
@@ -869,10 +1080,19 @@ public:
 	// of the estimate from the pick (-1: back to the estimate)
 	void set_blob_gc_step_need_for_test(int64_t need) { this->_blob_gc_step_need_for_test = need; }
 	std::vector<std::string> sst_files_for_test();
+	// the RocksDB options the next open() uses, for measurement programs that
+	// try a setting before it becomes a default (test/experiments only)
+	rocksdb::Options& options_for_experiment() { return this->_options; }
 	// a RocksDB integer property of the default family (unit tests only)
 	uint64_t int_property_for_test(const char* name) {
 		uint64_t v = 0;
 		return this->_db != NULL && this->_db->GetIntProperty(name, &v) ? v : UINT64_MAX;
+	}
+	// write one record into the replication meta family (measurement programs:
+	// an unflushed record there keeps every WAL since it was written alive until
+	// max_total_wal_size flushes the family)
+	int put_meta_raw_for_test(const std::string& key, const std::string& value) {
+		return this->_db != NULL && this->_cf_meta != NULL && this->_db->Put(this->_write_options, this->_cf_meta, key, value).ok() ? 0 : -1;
 	}
 	// write a raw default-family record (unit tests only: a record get()
 	// cannot decode)
@@ -885,6 +1105,8 @@ public:
 	void set_count_record_on_close_for_test(bool on) { this->_count_record_on_close = on; }
 	/** test seams: the exact key scan fails (IOError); whether the count is known exact */
 	void set_count_scan_fail_for_test(bool on) { this->_count_scan_fail_for_test = on; }
+	// test seam: the key scan of the staging copy's open (called on the live copy) fails once
+	void set_staging_open_scan_fail_for_test(bool on) { this->_staging_open_scan_fail_for_test = on; }
 	bool count_is_exact_for_test() const { return this->_count_exact; }
 	void set_blob_gc(bool on) { this->_blob_gc = on; this->_options.enable_blob_garbage_collection = on; }
 	bool get_blob_gc() const { return this->_blob_gc; }
@@ -963,12 +1185,20 @@ public:
 	// seq_number; re-sending it could spend a whole bounded slice). A batch
 	// is left out only when ALL of it is at or before applied_through; a
 	// batch the reader holds part of is sent whole. max_bytes is checked
-	// BEFORE each batch is read, so it is not a hard limit on one batch: a
-	// new batch larger than max_bytes is still sent, whole, and ends the
-	// slice (test_follow_slice_applied_through_boundaries).
+	// BEFORE each batch is kept: a batch that would carry the slice past
+	// max_bytes is left for the next slice, except that an empty slice takes
+	// its first batch whole whatever its size (a batch is never split). A
+	// slice is therefore at most max(max_bytes, its first batch)
+	// (test_follow_slice_applied_through_boundaries).
 	int get_updates_since(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
 		uint64_t max_batches = 0, uint64_t max_bytes = 0, bool* more = NULL,
-		uint64_t applied_through = 0);
+		uint64_t applied_through = 0, uint64_t max_batch_bytes = 0, wal_read_stats* stats = NULL);
+	// A batch is taken from the iterator by move: nothing is copied into
+	// `updates`, so the reader holds the slice plus the ONE batch the iterator
+	// materialises (peak = max(max_bytes, first batch) + one batch, never more).
+	// max_batch_bytes (0 = none) is a hard ceiling checked on the iterator's
+	// batch before it is moved or kept: a larger one returns ERR_BATCH_TOO_LARGE
+	// with `updates` cleared.
 	// ---- COMMON APPLY RULE (design §3.3, §3.4, §3.5, §3.8) ----------------
 	// Forwarded delivery of ONE change. Takes the apply lock in SHARED mode
 	// plus this key's slot lock: forwarded changes stay concurrent with one
@@ -1435,12 +1665,31 @@ public:
 	// and read by op_repl_sync_wal configured via handler_dump_replication.
 	void set_wal_max_batch_bytes(uint64_t n) { this->_wal_max_batch_bytes = n; }
 	// Bound on the LIVE WAL (RocksDB max_total_wal_size): past it the
-	// memtables are flushed and the WAL switches files. A follower's poll
-	// is served by GetUpdatesSince, which reads the WAL file holding the
-	// requested position from its start, so an unbounded live WAL (one
-	// 64 MB memtable never flushed) made every poll re-read tens of MB.
-	// Before open(); 0 = RocksDB's own default. Archived WALs (TTL / size
-	// limit) are unaffected.
+	// memtables are flushed and the WAL switches files. Two costs pull on it.
+	// A follower's poll is served by GetUpdatesSince, which reads the WAL file
+	// holding the requested position from its start, so one memtable that never
+	// flushed made every poll re-read tens of MB. And every flush the bound
+	// causes writes an L0 file of whatever the memtables hold by then: with the
+	// bound at 16 MB each flush was 16 MB, so L0 grew four times as fast as
+	// with full 64 MB memtables, to 28-35 files of the 36 that stop writes
+	// (kjob flare-rocksdb-write-stall: 22-26k sets/s of 650 B), while a bound
+	// of at least 128 MB left the flush to the memtable (L0 at most 13).
+	// The default, 256 MB, is above maxWriteBufferNumber x write buffer
+	// (3 x 64 MB), the live WAL of a full set of memtables, so the memtable
+	// decides when to flush and the bound only caps a family that is never
+	// flushed otherwise (the replication meta family keeps the WAL alive).
+	// The poll re-reads one WAL file, and a file ends with its memtable: a
+	// bound of 256 MB or 1 GB costs a poll no more than 64 MB does (about
+	// 55 ms against 20 ms at 16 MB, a follower, 5k sets/s). The bound is
+	// a SOFT threshold: passing it only schedules a flush, and while the flush
+	// is slow the live WAL keeps growing until the memtable limit stops writes
+	// (measured: 1.01 x the bound with a flush that keeps up, up to 1.66 x =
+	// 425 MB with every flush 20 s slower; budget bound + maxWriteBufferNumber
+	// x write buffer, 448 MB at the defaults; write_stall_stats() has the live
+	// size). A kill -9 replays the live WAL of that moment (about 5 s per GB at
+	// 64 MB memtables; 20 s per GB with one huge memtable); on tmpfs it is
+	// memory. Before open(); 0 =
+	// RocksDB's own default. Archived WALs (TTL / size limit) are unaffected.
 	void set_max_total_wal_size_mb(uint64_t mb) {
 		this->_max_total_wal_size_mb = mb;
 		this->_options.max_total_wal_size = mb * 1024 * 1024;

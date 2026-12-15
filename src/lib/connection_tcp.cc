@@ -772,6 +772,17 @@ string connection_tcp::get_peer() const {
 	return s.str();
 }
 
+string connection_tcp::get_resolved() const {
+	if (this->_addr_family != AF_INET || this->_addr_inet.sin_addr.s_addr == 0) {
+		return "";
+	}
+	char buf[BUFSIZ];
+	util::inet_ntoa(this->_addr_inet.sin_addr, buf);
+	ostringstream s;
+	s << buf << ":" << ntohs(this->_addr_inet.sin_port);
+	return s.str();
+}
+
 string connection_tcp::get_host() const {
 	if (this->_host.empty() == false) {
 		return this->_host;

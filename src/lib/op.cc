@@ -113,6 +113,10 @@ int op::_parse_text_server_parameters() {
 int op::_parse_binary_server_parameters() {
 	int return_value = -1;
 	const binary_request_header header(this->_connection);
+	if (this->_refuse_binary_body(header)) {
+		this->_shutdown_request = true;
+		return 0;
+	}
 	char* body = NULL;
 	return_value = this->_connection->readsize(header.get_total_body_length(), &body);
 	if (return_value >= 0) {
@@ -120,6 +124,10 @@ int op::_parse_binary_server_parameters() {
 	}
 	delete[] body;
 	return return_value;
+}
+
+bool op::_refuse_binary_body(const binary_request_header&) {
+	return false;
 }
 
 int op::_parse_binary_request(const binary_request_header&, const char*) {

@@ -1132,6 +1132,196 @@ def PodFact.ofJson (j : Json) : PodFact :=
                      ++ (jlist (jat sel ["matchExpressions"])).map (Req.ofJson false)),
         topologyKey := jstr t ["topologyKey"], namespaces := jstrs (jat t ["namespaces"]) } }
 
+open Lean in
+private def vErr (p msg : String) : Except String Unit := throw s!"{p}: {msg}"
+
+open Lean in
+/-- `j` is an object -/
+private def vObj (p : String) (j : Json) : Except String Unit :=
+  match j with | Json.obj _ => pure () | _ => vErr p "is not an object"
+
+open Lean in
+/-- an optional member: absent (or null) is fine, present is checked by `f` -/
+private def vOpt (j : Json) (p k : String) (f : String → Json → Except String Unit) : Except String Unit :=
+  match jat j [k] with
+  | Json.null => pure ()
+  | v => f s!"{p}.{k}" v
+
+open Lean in
+/-- a required member: absent is an error, present is checked by `f` -/
+private def vReq (j : Json) (p k : String) (f : String → Json → Except String Unit) : Except String Unit :=
+  match jat j [k] with
+  | Json.null => vErr s!"{p}.{k}" "is missing"
+  | v => f s!"{p}.{k}" v
+
+open Lean in
+private def vStr (p : String) (j : Json) : Except String Unit :=
+  match j with | Json.str _ => pure () | _ => vErr p "is not a string"
+
+open Lean in
+/-- an object whose values are all strings (labels, nodeSelector, quantities) -/
+private def vStrMap (p : String) (j : Json) : Except String Unit := do
+  let Json.obj kvs := j | vErr p "is not an object"
+  kvs.fold (fun acc k v => do
+    acc
+    match v with
+    | Json.str _ => pure ()
+    | _ => vErr s!"{p}.{k}" "is not a string") (pure ())
+
+open Lean in
+/-- an array, each element checked by `f` -/
+private def vArr (p : String) (j : Json) (f : String → Json → Except String Unit) : Except String Unit := do
+  let Json.arr a := j | vErr p "is not an array"
+  let mut i := 0
+  for x in a do
+    f s!"{p}[{i}]" x
+    i := i + 1
+
+open Lean in
+/-- an object of quantities: every value a string; cpu and memory (what the plan
+    reads) must also parse -/
+private def vQuantities (p : String) (j : Json) : Except String Unit := do
+  vStrMap p j
+  for (k, scale) in [("cpu", 1000), ("memory", 1)] do
+    match jat j [k] with
+    | Json.str q => if (parseQty q scale).isNone then vErr s!"{p}.{k}" s!"{q} is not a valid quantity"
+    | _ => pure ()
+
+open Lean in
+/-- {key string, operator string, values string array (optional)} -/
+private def vReqJson (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vReq j p "key" vStr
+  vReq j p "operator" vStr
+  vOpt j p "values" fun q v => vArr q v (fun q' x => vStr q' x)
+
+open Lean in
+/-- a label selector: matchLabels a string map, matchExpressions requirements -/
+private def vSelector (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vOpt j p "matchLabels" vStrMap
+  vOpt j p "matchExpressions" fun q v => vArr q v vReqJson
+
+open Lean in
+private def vContainer (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vReq j p "name" vStr
+  vOpt j p "restartPolicy" vStr
+  vOpt j p "resources" fun q r => do
+    vObj q r
+    vOpt r q "requests" vQuantities
+    vOpt r q "limits" vStrMap
+
+open Lean in
+private def vToleration (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  for k in ["key", "operator", "value", "effect"] do
+    vOpt j p k vStr
+
+open Lean in
+private def vAntiTerm (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vOpt j p "labelSelector" vSelector
+  vReq j p "topologyKey" vStr
+  vOpt j p "namespaces" fun q v => vArr q v (fun q' x => vStr q' x)
+
+open Lean in
+private def vNodeTerm (p : String) (j : Json) : Except String Unit := do
+  vObj p j
+  vOpt j p "matchExpressions" fun q v => vArr q v vReqJson
+  vOpt j p "matchFields" fun q v => vArr q v vReqJson
+
+open Lean in
+/-- One pod item of a list (or a `kubectl get pod -o json`), checked before it
+    becomes a `PodFact`: what Kubernetes always sends must be there (metadata
+    name and namespace, spec.containers, status.phase), what it legitimately
+    omits (nodeName of an unscheduled pod, resources, initContainers, overhead,
+    affinity, tolerations, nodeSelector, labels) may be absent, and what is
+    present must have the type the plan reads it as, down to the quantities and
+    the selectors. `PodFact.ofJson` alone turns a missing or mistyped field into
+    an empty value (no requests, no anti-affinity): that must not reach a plan.
+    The error names the field path. -/
+def PodFact.validate (j : Json) : Except String Unit := do
+  vObj "pod" j
+  vReq j "pod" "metadata" fun p m => do
+    vObj p m
+    vReq m p "name" vStr
+    vReq m p "namespace" vStr
+    vOpt m p "labels" vStrMap
+  vReq j "pod" "spec" fun p sp => do
+    vObj p sp
+    vReq sp p "containers" fun q cs => do
+      match cs with
+      | Json.arr a => if a.isEmpty then vErr q "is empty"
+      | _ => pure ()
+      vArr q cs vContainer
+    vOpt sp p "nodeName" vStr
+    vOpt sp p "initContainers" fun q cs => vArr q cs vContainer
+    vOpt sp p "overhead" vQuantities
+    vOpt sp p "nodeSelector" vStrMap
+    vOpt sp p "tolerations" fun q ts => vArr q ts vToleration
+    vOpt sp p "affinity" fun q a => do
+      vObj q a
+      vOpt a q "nodeAffinity" fun q2 na => do
+        vObj q2 na
+        vOpt na q2 "requiredDuringSchedulingIgnoredDuringExecution" fun q3 r => do
+          vObj q3 r
+          vOpt r q3 "nodeSelectorTerms" fun q4 ts => vArr q4 ts vNodeTerm
+      vOpt a q "podAntiAffinity" fun q2 pa => do
+        vObj q2 pa
+        vOpt pa q2 "requiredDuringSchedulingIgnoredDuringExecution" fun q3 ts => vArr q3 ts vAntiTerm
+  vReq j "pod" "status" fun p st => do
+    vObj p st
+    vReq st p "phase" vStr
+
+open Lean in
+/-- A pod, validated first: an error (never a pod with defaulted fields) when
+    the JSON is not a complete, well-typed pod. -/
+def PodFact.ofJsonChecked (j : Json) : Except String PodFact := do
+  PodFact.validate j
+  return PodFact.ofJson j
+
+open Lean in
+/-- One page of a pod list (`kubectl get --raw /api/v1/pods?limit=..`): the
+    pods of the page and the continue token ("" = the last page). Each page is
+    turned into facts and dropped, so the memory of a listing is one page, not
+    every pod of the cluster. A PodList is recognised by `kind == "PodList"`
+    and `apiVersion == "v1"`: the API server's list response always carries
+    both, so a body without them (a Status error object, a proxy's reply, a
+    truncated body) is not a list, and is never taken for an empty one. Every
+    item is validated (`PodFact.validate`); the first violation rejects the
+    whole page, naming the item index and the field path. -/
+def PodFact.pageOfJson (j : Json) : Except String (List PodFact × String) := do
+  let Json.obj _ := j | throw "the page is not a JSON object"
+  match jat j ["kind"] with
+  | Json.str "PodList" => pure ()
+  | Json.str k => throw s!"the page is a {k}, not a PodList"
+  | Json.null => throw "the page has no kind (not a PodList)"
+  | _ => throw "the page's kind is not a string"
+  match jat j ["apiVersion"] with
+  | Json.str "v1" => pure ()
+  | Json.str v => throw s!"the page's apiVersion is {v}, not v1"
+  | Json.null => throw "the page has no apiVersion"
+  | _ => throw "the page's apiVersion is not a string"
+  let items ← match jat j ["items"] with
+    | Json.arr a => pure a
+    | _ => throw "the page has no items array"
+  let cont ← match jat j ["metadata"] with
+    | Json.obj _ =>
+      match jat j ["metadata", "continue"] with
+      | Json.null => pure ""
+      | Json.str c => pure c
+      | _ => throw "the page's metadata.continue is not a string"
+    | _ => throw "the page has no metadata object"
+  let mut facts : Array PodFact := #[]
+  let mut i := 0
+  for it in items do
+    match PodFact.ofJsonChecked it with
+    | .ok f => facts := facts.push f
+    | .error e => throw s!"item {i}: {e}"
+    i := i + 1
+  return (facts.toList, cont)
+
 /-- A node as the plan needs it -/
 structure NodeFact where
   name : String
@@ -1262,11 +1452,26 @@ def assess (vs : List VolRead) : Assessment :=
     reseedWhy := match r with | .error e => if vs.isEmpty then none else some e | .ok _ => none,
     plan := match r with | .ok p => some p | .error _ => none }
 
-/-- Why `n` cannot run the (recreated) pod, whatever its volume: Ready, not
-    cordoned, taints, nodeSelector, required nodeAffinity, free requests
-    (allocatable minus the requests of the pods placed there), the pod count,
-    required podAntiAffinity. `placed` are the other pods of the cluster. -/
-def nodeReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (n : NodeFact) : Option String :=
+/-- (a) Why `n` cannot run the (recreated) pod by the node and the pod alone,
+    whatever else runs in the cluster: the pod's requests understood, the
+    node's allocatable understood, Ready, not cordoned, taints, nodeSelector,
+    required nodeAffinity. No other pod is read for this. -/
+def nodeOnlyReject (pod : PodFact) (n : NodeFact) : Option String :=
+  [ if !pod.reqUnknown.isEmpty then some s!"checked without the pod's requests ({pod.reqUnknown})" else none,
+    if !n.allocUnknown.isEmpty then some s!"with an allocatable that cannot be understood ({n.allocUnknown})" else none,
+    if !n.ready then some "not Ready" else none,
+    if n.unschedulable then some "cordoned (unschedulable)" else none,
+    (n.taints.find? fun t => (t.effect == "NoSchedule" || t.effect == "NoExecute")
+        && !pod.tolerations.any (·.tolerates t)).map fun t => s!"tainted {t.key}:{t.effect}, which the pod does not tolerate",
+    if pod.nodeSelector.all (fun (k, v) => n.labels.lookup k == some v) then none else some "not matching the pod's nodeSelector",
+    if termsHold pod.affinity n.labels n.name then none else some "not matching the pod's nodeAffinity" ].findSome? id
+
+/-- (b) Why `n` cannot run the pod by the pods placed in the cluster: free
+    requests (allocatable minus the requests of the pods placed there), the
+    pod count, required podAntiAffinity. `placed` must hold the pods of `n`
+    and, for an anti-affinity term, those of every node in `n`'s topology
+    domain (`podNodesNeeded`); pods elsewhere are not looked at. -/
+def nodePodReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (n : NodeFact) : Option String :=
   let here := placed.filter fun p => !p.done && p.node == n.name && !(p.name == pod.name && p.«namespace» == pod.«namespace»)
   let usedCpu := here.foldl (fun a p => a + p.cpuM) 0
   let usedMem := here.foldl (fun a p => a + p.memB) 0
@@ -1279,19 +1484,38 @@ def nodeReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (
           && sel.all (·.holds p.labels "")
           && ((nodes.find? (·.name == p.node)).bind (·.labels.lookup t.topologyKey)) == some tv
     | _, _ => false
-  [ if !pod.reqUnknown.isEmpty then some s!"checked without the pod's requests ({pod.reqUnknown})" else none,
-    if !n.allocUnknown.isEmpty then some s!"with an allocatable that cannot be understood ({n.allocUnknown})" else none,
-    if here.any (!·.reqUnknown.isEmpty) then some "holding a pod whose requests cannot be understood" else none,
-    if !n.ready then some "not Ready" else none,
-    if n.unschedulable then some "cordoned (unschedulable)" else none,
-    (n.taints.find? fun t => (t.effect == "NoSchedule" || t.effect == "NoExecute")
-        && !pod.tolerations.any (·.tolerates t)).map fun t => s!"tainted {t.key}:{t.effect}, which the pod does not tolerate",
-    if pod.nodeSelector.all (fun (k, v) => n.labels.lookup k == some v) then none else some "not matching the pod's nodeSelector",
-    if termsHold pod.affinity n.labels n.name then none else some "not matching the pod's nodeAffinity",
+  [ if here.any (!·.reqUnknown.isEmpty) then some "holding a pod whose requests cannot be understood" else none,
     if usedCpu + pod.cpuM > n.cpuM then some "without the free cpu the pod requests" else none,
     if usedMem + pod.memB > n.memB then some "without the free memory the pod requests" else none,
     if here.length + 1 > n.pods then some "full (pod count)" else none,
     if antiHit then some "excluded by the pod's required podAntiAffinity" else none ].findSome? id
+
+/-- Why `n` cannot run the (recreated) pod, whatever its volume: Ready, not
+    cordoned, taints, nodeSelector, required nodeAffinity (`nodeOnlyReject`),
+    then free requests, the pod count, required podAntiAffinity
+    (`nodePodReject`). `placed` are the pods of the nodes `podNodesNeeded`
+    names (every pod of the cluster is also fine). -/
+def nodeReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (n : NodeFact) : Option String :=
+  match nodeOnlyReject pod n with
+  | some w => some w
+  | none => nodePodReject nodes pod placed n
+
+/-- The nodes whose pods `nodePodReject` needs for `pod`, given the nodes that
+    passed `nodeOnlyReject`: those nodes themselves, and for each required
+    pod anti-affinity term (with a selector) every node that has the same
+    value of the term's topologyKey as one of them (a zone term: the whole
+    zone). Names only of nodes in `nodes`. -/
+def podNodesNeeded (nodes : List NodeFact) (pod : PodFact) : List String :=
+  let cands := nodes.filter fun n => (nodeOnlyReject pod n).isNone
+  let domain := pod.anti.flatMap fun t =>
+    match t.selector with
+    | none => []
+    | some _ =>
+      let tvs := cands.filterMap (·.labels.lookup t.topologyKey)
+      (nodes.filter fun m => match m.labels.lookup t.topologyKey with
+        | some v => tvs.contains v
+        | none => false).map (·.name)
+  (cands.map (·.name) ++ domain).eraseDups
 
 /-- "2 node(s) cordoned; 1 node(s) tainted ..." -/
 def groupReasons (rs : List String) : String :=

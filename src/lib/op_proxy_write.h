@@ -47,6 +47,12 @@ protected:
 	// in the cluster's write section (L1): set by pre_proxy_write for a local
 	// apply, released by post_proxy_write, or at the latest when the op ends
 	bool							_in_write_section;
+	// this node DECIDES the write (set by pre_proxy_write: the master of the
+	// key's partition applying a client's write, directly or proxied by a
+	// replica of its own cluster). False for a change applied as a replica and
+	// for one forwarded from another cluster: those keep what their source
+	// accepted and are not held to storage::entry::max_client_data_size.
+	bool							_decides_write;
 
 public:
 	op_proxy_write(shared_connection c, string ident, binary_header::opcode opcode, cluster* cl, storage* st);
@@ -56,6 +62,8 @@ public:
 
 	storage::entry& get_entry() { return this->_entry; };
 	void set_in_write_section(bool b) { this->_in_write_section = b; };
+	void set_decides_write(bool b) { this->_decides_write = b; };
+	bool decides_write() const { return this->_decides_write; };
 	void leave_write_section();
 
 protected:

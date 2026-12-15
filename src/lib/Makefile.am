@@ -76,7 +76,7 @@ libflare_la_SOURCES = \
 	op_repl_snapshot_push.h op_repl_snapshot_push.cc \
 	op_orphan_scan.h op_orphan_scan.cc \
 	op_orphan_purge.h op_orphan_purge.cc \
-	op_backup.h op_copy_discard.h op_rebuild_resume.h op_backup.cc op_copy_discard.cc op_rebuild_resume.cc \
+	op_backup.h op_copy_discard.h op_durable_count.h op_rebuild_resume.h op_backup.cc op_copy_discard.cc op_durable_count.cc op_rebuild_resume.cc \
 	op_wal_pin.h op_wal_pin.cc \
 	op_prewarm.h op_prewarm.cc \
 	op_history.h op_history.cc \
@@ -139,5 +139,5 @@ if ENABLE_KYOTOCABINET
 libflare_la_SOURCES += storage_kch.h storage_kch.cc
 endif
 if ENABLE_ROCKSDB
-libflare_la_SOURCES += live_count.h storage_rocksdb.h storage_rocksdb.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
+libflare_la_SOURCES += live_count.h storage_rocksdb.h storage_rocksdb.cc storage_rocksdb_handover.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
 endif

@@ -106,6 +106,6 @@ COPY --from=builder /out/flared /flared
 FROM --platform=linux/x86_64 ubuntu:jammy
 # durable live-key count capability of this image (docs/design-durable-key-count.md 5.7.1):
 # read by the operator gate from the image config, never inferred from the tag
-LABEL flare.io/count-cap="1"
+LABEL flare.io/count-cap="2"
 COPY --from=builder /out/flared /usr/local/bin/flared
 ENTRYPOINT ["/usr/local/bin/flared"]

@@ -77,6 +77,13 @@ public:
 		// 0, so a caller that acts on "not found" (a seed skipping a key,
 		// retracting it on the destination) can tell it from a real absence
 		behavior_read_error			= 0x01 << 11,
+		// This node DECIDES the write (it is the master of the key's
+		// partition, for a client's write): a stored value over
+		// entry::max_client_data_size is refused with result_too_large before
+		// anything is written. For append/prepend the size that counts is the
+		// merged result. Never set for a replicated, dump or WAL-applied
+		// write: a replica must keep what its master accepted.
+		behavior_cap_value			= 0x01 << 12,
 	};
 
 	enum									result {
@@ -88,6 +95,9 @@ public:
 		result_deleted,
 		result_found,
 		result_touched,
+		// behavior_cap_value: the value (for append/prepend, the merged one)
+		// is over entry::max_client_data_size; nothing was written
+		result_too_large,
 	};
 
 	enum									type {
@@ -162,7 +172,14 @@ public:
 		string							repl_tag;
 
 		static const int				header_size = sizeof(uint32_t) + sizeof(time_t) + sizeof(uint64_t) + sizeof(uint64_t);
+		// the protocol limit: what a replicated, proxied-to-replica, dump or WAL
+		// apply path still takes (it must keep what an older master accepted)
 		static const uint64_t		max_data_size = 2147483647;
+		// the largest value a node accepts as the deciding master (a client's
+		// write, an append/prepend result included): 256 MiB. See
+		// op_repl_sync_wal::kCatchUpSliceBytes for the bound it gives the
+		// rebuild catch-up (one write <= this + metadata).
+		static const uint64_t		max_client_data_size = 256ULL * 1024 * 1024;
 
 		_entry() { flag = expire = size = version = option = 0; seq_label = 0; };
 
@@ -365,6 +382,14 @@ public:
 	// not be started toward another source meanwhile (the commit decides the
 	// epoch, master_id and cursor the new follower starts from)
 	virtual bool history_replica_pending() { return false; }
+	// the same question for a follower about to start toward `source_key`: an
+	// open (not yet sealed) record of the 100 ms window forbids only the
+	// successor as a source (the old master's history is still the one followed)
+	// the 100 ms window's map gate (see storage_rocksdb): "" = admit
+	virtual string history_map_gate(uint64_t gen, const string& hid, bool is_master_in_map) {
+		(void)gen; (void)hid; (void)is_master_in_map; return "";
+	}
+	virtual bool history_follow_blocked(const string& source_key) { (void)source_key; return this->history_replica_pending(); }
 	virtual int advance_incarnation() { return 0; }
 	virtual int regenerate_master_id() { return 0; }
 	// decision 2026-10-08 (flared's own refusal): true when this copy must not
@@ -455,6 +480,8 @@ public:
 			return "FOUND";
 		case result_touched:
 			return "TOUCHED";
+		case result_too_large:
+			return "";
 		}
 		return "";
 	};

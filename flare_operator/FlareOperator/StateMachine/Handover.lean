@@ -168,6 +168,22 @@ structure Entry where
       vBack, so that a window left open by a lost lease or a failed API call
       is closed by whoever resumes the handover, once (see `rbCloseDue`) -/
   rbWindowClosed : Bool := false
+  /-- the 100 ms window protocol (docs/design-handover-window-100ms.md,
+      revision 3): the leader generation `g` this handover runs under
+      (0 = the legacy sequence, no generation on any line), the old master's
+      TOTAL proxy_write_dropped / failed when the participants were opened
+      (the re-validation after `fence_report` compares totals), L as
+      `fence_report` returned it, and whether the successor's `discard`
+      succeeded (the only thing that lets V1' go out) -/
+  gen : Nat := 0
+  winDropped0 : Option Nat := none
+  winFailed0 : Option Nat := none
+  winL : Option Nat := none
+  winDiscarded : Bool := false
+  /-- the old master's `master_id|incarnation|epoch` when the participants were
+      opened, and the map version the sealed records are armed for -/
+  winOld : String := ""
+  winArm : Nat := 0
   deriving Repr, Inhabited, BEq
 
 structure Ledger where
@@ -524,7 +540,13 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
     else (e, .sendTargeted)
   | .rollingBack =>
     match e.vBack with
-    | none => (e, .send)
+    | none =>
+      -- V1' makes the old master the master again: not for a pod that was
+      -- replaced under the same name (another process, possibly empty, that
+      -- would accept writes the failover then loses)
+      if !o.oldSameProcess then
+        ({ toPhase e .aborted o.nowMs "the old master pod was replaced or went away before the rollback map: no rollback (the failover rules apply)" with noRollback := true }, .finish)
+      else (e, .send)
     | some vb => if allApplied o.entryVersions vb then (toPhase e .aborted o.nowMs "rolled back to the old master", .finish) else (e, .none)
   | .aborted =>
     -- a rollback map was due (V1 was sent, the old master still the same
@@ -554,6 +576,132 @@ def stepChain {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs)
     return (e2, a2, some e1)
   else
     return (e1, a1, none)
+
+/-- The interval (ms) at which a draining entry's drain evidence is read
+    again while it is not proven (the handover fast loop's cadence). -/
+def drainRereadMs : Nat := 100
+
+/-- What the drain proof still lacks on this reading (empty = nothing: the
+    same conditions as `step`'s drain check, which is what decides). The
+    numbers are the old master's `proxy_write_in_flight[successor]`, the
+    map version it applies (V1 recorded) and its dropped / failed counters
+    against the baseline taken at the demote. -/
+def drainPending (e : Entry) (o : Obs) : String :=
+  let num := fun (x : Option Nat) => match x with | some n => toString n | none => "unreadable"
+  let parts : List String :=
+    (match o.inFlightToSuccessor with
+      | some 0 => []
+      | x => [s!"proxy_write_in_flight[{e.successor}]={num x}"]) ++
+    (match e.dropped0, o.droppedToSuccessor with
+      | some d0, some d => if d <= d0 then [] else [s!"proxy_write_dropped grew {d0} -> {d}"]
+      | _, _ => ["proxy_write_dropped unreadable"]) ++
+    (match e.failed0, o.failedToSuccessor with
+      | some f0, some f => if f <= f0 then [] else [s!"proxy_write_failed grew {f0} -> {f}"]
+      | _, _ => ["proxy_write_failed unreadable"]) ++
+    (match e.oldBoot, o.oldBoot with
+      | some b0, some b => if b0 == b then [] else [s!"boot id {b0} -> {b}"]
+      | _, _ => ["boot id unreadable"])
+  if parts.isEmpty then "" else
+    s!"{String.intercalate ", " parts}; map version applied {num o.oldMapVersion} (V1 {num e.v1})"
+
+/-- The backlog of forwards to the successor (the old master's
+    `proxy_write_in_flight[successor]`) below which V1 may start. The window's
+    own drain waits for whatever is queued at V1; the backlog of a successor
+    that was just recreated and is catching up drained at ~7500/s in the
+    observed run, so 1000 forwards cost the window ~130 ms at most and a
+    steady-state queue of a loaded master stays below it. -/
+def preDrainThreshold : Nat := 1000
+
+/-- The bound (ms) of the wait for that backlog before V1. -/
+def preDrainBoundMs : Nat := 30000
+
+/-- How long (ms) the backlog may go without a new lowest reading before the
+    wait is given up. A backlog that is draining sets new lows all the time
+    (the observed fall of a recreated successor: 11709 -> 2519 -> small); one
+    that does not (forwards hanging on a successor that is cut off from the old
+    master, E2E 49421327888 node-ops-switch-rollbackloss: 30 s waited with the
+    cut held, V1 34 s after the delete instead of at once) is not going to
+    fall by waiting, and the window's own drain and Th decide as without a
+    pre-drain. -/
+def preDrainStallMs : Nat := 3000
+
+/-- What the pre-V1 drain decides on one reading. -/
+inductive PreDrain where
+  | proceed  -- the backlog is small (or unreadable: the window's drain decides): start V1
+  | wait     -- above the threshold, falling, the bound has not passed: the old master keeps serving, read again
+  | bound    -- still above it at the bound: go on as without a pre-drain (V1 + the window's drain, Th unchanged)
+  | stalled  -- above it and not falling for `preDrainStallMs`: go on as without a pre-drain
+  deriving BEq, Repr
+
+/-- The lowest reading so far and when (ms) it was taken. -/
+abbrev PreDrainBest := Nat × Nat
+
+/-- The pre-drain's decision. A precondition for starting V1 later only: it
+    changes neither the drain proof, Th nor the promotion gates. `best` is the
+    lowest reading so far (`preDrainNote` keeps it). -/
+def preDrain (inFlight : Option Nat) (waitedMs : Nat) (stalledMs : Nat := 0) : PreDrain :=
+  match inFlight with
+  | none => .proceed
+  | some n =>
+    if n <= preDrainThreshold then .proceed
+    else if waitedMs >= preDrainBoundMs then .bound
+    else if stalledMs >= preDrainStallMs then .stalled
+    else .wait
+
+/-- Take a reading into the lowest-so-far record: a reading below the lowest
+    is progress and restarts the stall clock; any other keeps it. -/
+def preDrainNote (best : PreDrainBest) (reading : Option Nat) (nowMs : Nat) : PreDrainBest :=
+  match reading with
+  | some n => if n < best.1 then (n, nowMs) else best
+  | none => best
+
+/-- Read the backlog again every `drainRereadMs` while the decision is `wait`
+    (`more` ends the reads for this tick, its own budget; the count is capped
+    by the bound / interval). Returns the decision, the last reading, the
+    number of fresh readings taken and the lowest-so-far record; a caller that
+    took any must decide again on a fresh pass (everything else it read before
+    the wait is stale). -/
+def preDrainReads {m : Type → Type} [Monad m] (first : Option Nat) (startMs : Nat) (best0 : PreDrainBest)
+    (now : m Nat) (fresh : m (Option Nat)) (pause : m Unit) (more : m Bool) :
+    m (PreDrain × Option Nat × Nat × PreDrainBest) := do
+  let mut cur := first
+  let mut reads := 0
+  let mut fuel := preDrainBoundMs / drainRereadMs + 1
+  let mut best := preDrainNote best0 first (← now)
+  let mut d := preDrain cur ((← now) - startMs) ((← now) - best.2)
+  while d == .wait && fuel > 0 do
+    fuel := fuel - 1
+    if !(← more) then break
+    pause
+    cur ← fresh
+    reads := reads + 1
+    best := preDrainNote best cur (← now)
+    d := preDrain cur ((← now) - startMs) ((← now) - best.2)
+  return (d, cur, reads, best)
+
+/-- `stepChain`, and while the entry stays draining with nothing to send (the
+    drain not proven on the reading) the old master is read again after
+    `pause` (a short interval) instead of waiting for the next tick: each
+    re-read is `fresh` and one `step` — the same reads, the same conditions,
+    the same bound (Th: `step` aborts past it) and no state change of its own.
+    `more` lets the caller end the re-reads (its own time budget; the next
+    tick resumes them); the count is also capped by Th / `drainRereadMs`. -/
+def stepRereads {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Obs)
+    (fresh : Entry → m Obs) (pause : m Unit) (more : m Bool) :
+    m (Entry × Action × Option Entry) := do
+  let (e1, a1, mid) ← stepChain cfg e o fresh
+  let mut cur := e1
+  let mut act := a1
+  let mut fuel := cfg.handoverMs / drainRereadMs + 1
+  while cur.phase == .draining && act == .none && fuel > 0 do
+    fuel := fuel - 1
+    if !(← more) then break
+    pause
+    let o2 ← fresh cur
+    let (e2, a2) := step cfg cur o2
+    cur := e2
+    act := a2
+  return (cur, act, mid)
 
 /-- Record the version a `.send` was published with. -/
 def recordSent (e : Entry) (version : Nat) : Entry :=
@@ -671,6 +819,16 @@ def apply (s : FlareClusterState) (e : Entry) : FlareClusterState :=
     | .requested => s
   | _, _ => s
 
+/-- The version a V2 commit takes its +1 from, for the check of a decision made
+    before V1: the LIVE map's own version. Never `(apply live e).nodeMapVersion`:
+    `apply` sets nodes with `addNode`, which bumps the version once per node, so
+    the applied state of a promotion is two ahead of the live map and the check
+    read "the map version moved" in a window where nothing had moved (E2E
+    49236305457: decided for v…306, "V2 would be v…308", the 1.8 s of ordinary
+    gates ran inside the window). The commit itself merges onto the live map and
+    advances it by one. -/
+def commitBaseVersion (live : FlareClusterState) : Nat := live.nodeMapVersion
+
 /-- A handover still `requested` (no map sent) whose old master's pod is gone
     or replaced: nothing is left to hand over and nothing to undo, so the
     entry is dropped before this pass's failover. Kept, it held its successor
@@ -727,6 +885,33 @@ def noSuccessorAttempt (e : Entry) (now : Nat) : Entry :=
            drainProven := false, successorBinding := "", startedMs := now, phaseMs := now,
            reason := s!"attempt {e.attempt + 1}: no replica the handover accepts (eligible, complete binding) when the retry was due" }
 
+/-- The pod `(key, uid)` is KNOWN to be the incarnation the handover opened on:
+    the entry's `oldUid` is recorded (non-empty), and name and UID both match.
+    An entry without an old UID (a legacy / damaged ledger: `Entry.fromJson?`
+    defaults it to "") can never tell a replacement (same name, new UID, not
+    terminating) from the original: it is NOT the same incarnation — fail
+    closed, no rollback map V1' and no "still the old master" decision by name
+    alone. -/
+def Entry.isOldPod (e : Entry) (key uid : String) : Bool :=
+  !e.oldUid.isEmpty && !uid.isEmpty && e.oldMaster == key && e.oldUid == uid
+
+/-- An entry without an old UID, whose old master the taking-over leader can
+    PROVE is the same process: the pod of the old master's name (`podUid`)
+    answers with the flared boot id the demote recorded (`oldBoot`; time, pid
+    and a random part: a replacement is another process and reads another
+    one). The proof is the process's own identity, not the name: the entry
+    then records that pod's UID and every later comparison (`isOldPod`) is the
+    ordinary one. No recorded boot, an unreadable pod or another boot id: the
+    entry stays as it is (not the same incarnation). -/
+def Entry.adoptOldUid (e : Entry) (podUid : String) (bootNow : Option Nat) : Option Entry :=
+  match e.oldBoot, bootNow with
+  | some b0, some b => if e.oldUid.isEmpty && !podUid.isEmpty && b0 == b then some { e with oldUid := podUid } else none
+  | _, _ => none
+
+/-- Some pod of `pods` (key, uid) is the old master's known incarnation. -/
+def Entry.oldPodListed (e : Entry) (pods : List (String × String)) : Bool :=
+  pods.any fun (k, u) => e.isOldPod k u
+
 /-- The retry of the aborted entry `prev` of partition's old master pod
     (`k`, `uid`) is due: it is retryable, is for this same pod, and the retry
     delay has passed, and the rollback window of the aborted attempt is closed
@@ -737,7 +922,7 @@ def noSuccessorAttempt (e : Entry) (now : Nat) : Entry :=
     before the resuming pass could close the interrupted rollback's window). -/
 def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) : Bool :=
   match prev with
-  | some e => retryable cfg e && !rbCloseDue e && e.oldMaster == k && e.oldUid == uid
+  | some e => retryable cfg e && !rbCloseDue e && e.isOldPod k uid
                 && now >= e.phaseMs + cfg.retryDelayMs
   | none => false
 
@@ -758,13 +943,82 @@ def retryDecision (cfg : Config) (prev : Option Entry) (k uid : String) (now pId
     | none => if retry then prev.map (noSuccessorAttempt · now) else none
   else none
 
+/-- A rollback map (V1') is due: V1 was sent (the old master is the
+    master/down placeholder), no V2 and no V1' went out, and the entry still
+    wants the old master back (`rollingBack`, or `aborted` without
+    `noRollback`). -/
+def rollbackDue (e : Entry) : Bool :=
+  e.v1.isSome && e.vBack.isNone && !e.noRollback && (e.phase == .rollingBack || e.phase == .aborted)
+
+/-- What may be done with a due rollback map. -/
+inductive RollbackGuard where
+  /-- the old master's pod is the one the handover started with and is not
+      terminating: V1' goes (the existing behaviour) -/
+  | send
+  /-- the old master's pod is terminating (deletionTimestamp: its preStop
+      answers for at most drainSeconds, then it exits; what it acknowledges
+      meanwhile and has not replicated is lost): NEVER V1'; the partition is
+      handed over again to a live, caught-up candidate -/
+  | reHandover
+  /-- the old master's pod is gone or replaced (not listed under the entry's
+      UID): no V1'; nothing is sent this tick, the step's own rule (no
+      rollback to another process, the failover rules) applies next tick -/
+  | hold
+  deriving Repr, BEq
+
+/-- The decision of every path that can send V1' (the leader's in-window
+    rollback after a fence / seal / re-arm failure, the refused promotion,
+    the legacy ordered handover's abort): `listed` = a pod with the old
+    master's name AND the entry's UID exists, `terminating` = that pod has a
+    deletionTimestamp. A fail-closed decision: only a listed, live pod gets
+    V1'. -/
+def rollbackGuard (e : Entry) (listed terminating : Bool) : RollbackGuard :=
+  if !rollbackDue e then .send
+  else if !listed then .hold
+  else if terminating then .reHandover
+  else .send
+
+/-- The legacy (non-window) ordered handover, rolled back to a terminating
+    old master: no V1'; the handover starts again from `requested` with the
+    next attempt and the candidate `succ` (V1 stays: the old master is
+    already the down placeholder and the demote is re-sent idempotently). Any
+    record the aborted attempt prepared is dropped (the caller discards the
+    nodes' pending records). -/
+def restartAfterDemote (e : Entry) (succ : String) (now : Nat) : Entry :=
+  { e with attempt := e.attempt + 1, successor := succ, phase := .requested, phaseMs := now, startedMs := now,
+           demotedMs := 0, vBack := none, v2 := none, drainProven := false, successorBinding := "",
+           oldBoot := none, dropped0 := none, failed0 := none, hid := "", contSeq := none, toEpoch := "",
+           contMasterId := "", prepared := [], committed := [], fullSent := false, successorArmed := false,
+           fencedOut := "", successorStopped := "", rbWindowClosed := false,
+           reason := s!"attempt {e.attempt + 1}: the old master is terminating, so no rollback map: handed over again to {succ} (after: {e.reason})" }
+
+/-- The legacy rollback to a terminating old master found no candidate (or
+    the attempts are used up): no V1', the entry ends without a rollback
+    (the failover rules seat a master once the pod is gone). -/
+def abandonRollback (e : Entry) (now : Nat) (why : String) : Entry :=
+  { toPhase e .aborted now why with noRollback := true }
+
+/-- An aborted attempt whose V1 went out and whose rollback V1' has not: the
+    old master is the Master/Down placeholder and the entry is still to be
+    driven by the handover (V1' while the pod lives, else a new ordered
+    handover, `rollbackGuard`), attempts left. Not `retryable` (that needs
+    the rollback done), but the same orchestration: between the abort and the
+    next pass's re-handover the one-map drain must not take the placeholder
+    (E2E 49266930311 S9: the drain line after attempts 1 and 2). -/
+def reHandoverPending (cfg : Config) (e : Entry) : Bool :=
+  rollbackDue e && e.attempt < cfg.maxAttempts
+
+/-- The aborted entry still holds its old master from the one-map drain. -/
+def drainRetained (cfg : Config) (e : Entry) : Bool :=
+  retryable cfg e || reHandoverPending cfg e
+
 /-- Old masters the one-map drain must leave alone: their handover is in
     progress (requested … promoting), or aborted and still to be retried.
     Once the attempts are used up the drain gets the master back (the old
     behaviour, logged as not loss-free). -/
 def drainHeldKeys (l : Ledger) (cfg : Config := {}) : List String :=
   (l.entries.filter fun e => e.phase == .requested || e.phase.oldIsDown || e.phase == .promoting
-      || retryable cfg e).map (·.oldMaster)
+      || drainRetained cfg e).map (·.oldMaster)
 
 /-- Old masters a running handover owns: the plain drain path leaves them. -/
 def ownedMasters (l : Ledger) : List String :=
@@ -821,6 +1075,11 @@ def Entry.toJson (e : Entry) : Json :=
     ++ (if e.fencedBy.isEmpty then [] else [("fencedBy", Json.str e.fencedBy)])
     ++ (if e.successorArmed then [("successorArmed", Json.bool true)] else [])
     ++ (if e.rbWindowClosed then [("rbWindowClosed", Json.bool true)] else [])
+    ++ (if e.gen == 0 then [] else [("gen", Json.num e.gen)])
+    ++ optNat "winDropped0" e.winDropped0 ++ optNat "winFailed0" e.winFailed0 ++ optNat "winL" e.winL
+    ++ (if e.winDiscarded then [("winDiscarded", Json.bool true)] else [])
+    ++ (if e.winOld.isEmpty then [] else [("winOld", Json.str e.winOld)])
+    ++ (if e.winArm == 0 then [] else [("winArm", Json.num e.winArm)])
 
 open Lean in
 def Entry.fromJson? (j : Json) : Option Entry := do
@@ -859,7 +1118,10 @@ def Entry.fromJson? (j : Json) : Option Entry := do
          fencedOut := (j.getObjValAs? String "fencedOut").toOption.getD "",
          fencedBy := (j.getObjValAs? String "fencedBy").toOption.getD "",
          successorArmed := (j.getObjValAs? Bool "successorArmed").toOption.getD false,
-         rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false }
+         rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false,
+         gen := (o "gen").getD 0, winDropped0 := o "winDropped0", winFailed0 := o "winFailed0",
+         winL := o "winL", winDiscarded := (j.getObjValAs? Bool "winDiscarded").toOption.getD false,
+         winOld := (j.getObjValAs? String "winOld").toOption.getD "", winArm := (o "winArm").getD 0 }
 
 open Lean in
 def Ledger.toJson (l : Ledger) : Json :=

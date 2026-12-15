@@ -82,4 +82,71 @@ partial def run (renew : IO Renewal) (now : IO Nat) (passStart : IO (Option Nat)
   | .keep => run renew now passStart sleep done onLost leaseMs periodMs passDeadlineMs lastOk
   | .lost why => onLost why
 
+/-- A lease changes hands only when it has run out. The holder's pod object
+    being NotFound does not prove its process stopped (force delete, node
+    partition), and the old leader keeps acting while its last confirmed lease
+    has time left, so no pod-state shortcut may start a new leader earlier:
+    after the expiry the old leader has stopped acting (leaseStandingNow) and
+    the nodes' generation fence refuses it besides. -/
+def mayTakeOver (own holder : String) (expired : Bool) : Bool :=
+  expired && own != holder
+
+
+/-! ## Clean shutdown: release the lease (SIGTERM)
+
+On a clean SIGTERM the leader stops acting FIRST and then gives the lease up,
+so a standby takes it at once instead of after the 15 s expiry:
+
+1. the signal sets a flag only (c/sigterm.c); from then on every lease fence
+   (`holdLeaseNow`, `leaseStandingNow`) answers "not held" (`mayAct`), so no
+   topology send, history write, handover step or delete is started;
+2. the keeper keeps renewing (the lease stays ours, so the generation fence
+   stays valid) until the pass thread reaches a boundary BETWEEN passes: a
+   handover is stepped and its ledger saved inside a pass, so a pass that
+   ended is the same state a crash leaves (the ledger rules of
+   Operator/Handovers apply unchanged);
+3. on that thread (nothing else acts any more) the pod label goes to standby,
+   then the lease is released with the observed resourceVersion and the
+   holder tested, then the process exits;
+4. a pass that has not ended `termBoundMs` after the signal is abandoned: the
+   process exits WITHOUT releasing (the lease expires as after a crash,
+   leaseStandingNow's margin already holds the old leader off), as it does
+   when the release itself fails.
+
+A release never touches `leaseTransitions`: the takeover that follows bumps
+it, the broadcast fence is unchanged. -/
+
+/-- The leader's pass bound after a SIGTERM: well inside the lease (15 s) and
+    the pod's 30 s grace. -/
+def termBoundMs : Nat := 8000
+
+inductive TermStep where
+  /-- a pass is still running and the bound is not reached -/
+  | wait
+  /-- at a boundary: stand by, release, exit -/
+  | release
+  /-- the bound passed in a pass: exit without releasing -/
+  | giveUp
+  deriving BEq, Repr
+
+def termWatch (sinceTermMs boundMs : Nat) (atBoundary : Bool) : TermStep :=
+  if atBoundary then .release
+  else if sinceTermMs ≥ boundMs then .giveUp
+  else .wait
+
+/-- A gated action (send, write, delete, handover step) may start only while no
+    SIGTERM was seen. -/
+def mayAct (terminating : Bool) : Bool := !terminating
+
+/-- Release only a lease that still names this identity (a standby that took
+    it already owns it; releasing would clear ITS holder). -/
+def mayRelease (own holder : String) : Bool := own != "" && own == holder
+
+/-- The JSON patch of a release: tests the observed resourceVersion and the
+    holder, clears the holder, shortens the duration to 1 s and dates the
+    renewal `past` (an RFC 3339 time well before now) so that the lease reads
+    as expired to a standby at once. leaseTransitions is left alone. -/
+def releasePatch (identity resourceVersion past : String) : String :=
+  s!"[\{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"{resourceVersion}\"},\{\"op\":\"test\",\"path\":\"/spec/holderIdentity\",\"value\":\"{identity}\"},\{\"op\":\"replace\",\"path\":\"/spec/holderIdentity\",\"value\":\"\"},\{\"op\":\"replace\",\"path\":\"/spec/leaseDurationSeconds\",\"value\":1},\{\"op\":\"replace\",\"path\":\"/spec/renewTime\",\"value\":\"{past}\"}]"
+
 end FlareOperator.LeaseKeeper

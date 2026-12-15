@@ -115,9 +115,13 @@ private:
 	bool			_rocksdb_sync_writes;
 	bool			_rocksdb_blob_gc;
 	int				_rocksdb_resync_failure_threshold;
-	// Hard cap on a single replicated WriteBatch in bytes. Batches
-	// beyond this limit abort WAL sync with SERVER_ERROR batch_too_large
-	// and the caller falls back to full-dump replication. 0 disables.
+	// Soft limit on a single replicated WriteBatch in bytes, for the
+	// receiving side's own checks and stats. The WAL server does NOT refuse a
+	// batch above it (that would turn every large value into a full rebuild);
+	// it serves one batch whole up to the 1 GiB wire limit, and holds at most
+	// the slice bound plus that one batch. One write is at most the 256 MiB
+	// value a master accepts (storage::entry::max_client_data_size) plus
+	// metadata, so that sum is below the wire limit (op_repl_sync_wal.h).
 	uint64_t		_rocksdb_wal_max_batch_bytes;
 	// Throttling for the WAL-sync path. 0 = inherit the global
 	// reconstruction-bwlimit / reconstruction-interval so that
@@ -219,9 +223,10 @@ public:
 	static const int      default_rocksdb_max_write_buffer_number  = 3;
 	static const uint64_t default_rocksdb_wal_ttl_seconds          = 86400;
 	static const uint64_t default_rocksdb_wal_size_limit_mb        = 10240;
-	// live WAL bound: a follower poll re-reads the live WAL file from its
-	// start (GetUpdatesSince), so it is kept small; see storage_rocksdb
-	static const uint64_t default_rocksdb_max_total_wal_size_mb    = 16;
+	// live WAL bound: above 3 memtables of 64 MB so the memtable decides when
+	// to flush (a 16 MB bound flushed every 16 MB and L0 reached the stop
+	// trigger); see storage_rocksdb::set_max_total_wal_size_mb
+	static const uint64_t default_rocksdb_max_total_wal_size_mb    = 256;
 	static const int      default_rocksdb_resync_failure_threshold = 3;
 	static const uint64_t default_rocksdb_wal_max_batch_bytes      = 16 * 1024 * 1024;  // 16 MB
 	static const int      default_rocksdb_wal_sync_bwlimit         = 0;  // inherit

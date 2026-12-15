@@ -2365,6 +2365,10 @@ reroute:
 			stats_object->master_wait_end(true);
 		}
 		op->set_in_write_section(true);
+		// the deciding node: a client's write (direct, or proxied by a replica of
+		// this cluster) is held to the accepted maximum here; a request marked by
+		// another cluster is a replicated change and is not
+		op->set_decides_write(!op->is_proxy_request() || local_proxy_request);
 		return proxy_request_continue;
 	}
 
@@ -2494,6 +2498,20 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 	proxy.push_back(this->_node_key);
 	shared_queue_proxy_write q(new queue_proxy_write(this, this->_storage, proxy, e, op->get_ident()));
 	q->set_post_proxy(true);
+	// who wrote it, for the line logged when a forward is dropped
+	{
+		string origin;
+		const connection_tcp* octp = dynamic_cast<const connection_tcp*>(op->get_connection().get());
+		const string peer = octp ? octp->get_peer() : string("");
+		if (peer.empty()) {
+			origin = "internal: no accepted tcp peer (op=" + op->get_ident() + ")";
+		} else if (op->is_proxy_request()) {
+			origin = "proxied by another node of the cluster, peer=" + peer + ", via=" + util::vector_join<string>(op->get_proxy(), ",");
+		} else {
+			origin = "client peer=" + peer;
+		}
+		q->set_origin(origin, sync);
+	}
 
 	partition& p_tmp = (is_prepare && p_prepare.master.node_key == this->_node_key) ? p_prepare : p;
 	for (vector<partition_node>::iterator it = p_tmp.slave.begin(); it != p_tmp.slave.end(); it++) {
@@ -2507,6 +2525,7 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 			// (with continuous replication the follower fills it from the WAL).
 			// Rate-limited: at the cap this fires for every write.
 			stats_object->increment_proxy_write_dropped(it->node_key);
+			q->log_drop("enqueue-failed", it->node_key, NULL, "the forward was not queued (thread exiting/reused or queue limit)");
 			static AtomicCounter dropped_logged(0);
 			if (dropped_logged.incr() % 1000 == 1) {
 				log_warning("enqueue failed (node_key=%s) -> forward dropped (logged every 1000th)", it->node_key.c_str());
@@ -2850,6 +2869,21 @@ int cluster::stop_wal_follower() {
 	return 0;
 }
 
+string cluster::handover_map_gate(uint64_t gen, const string& hid, const vector<node>& v) {
+	if (this->_storage == NULL) {
+		return "";
+	}
+	bool is_master = false;
+	for (vector<node>::const_iterator it = v.begin(); it != v.end(); it++) {
+		if (this->to_node_key(it->node_server_name, it->node_server_port) == this->_node_key
+				&& it->node_role == role_master && it->node_state == state_active) {
+			is_master = true;
+			break;
+		}
+	}
+	return this->_storage->history_map_gate(gen, hid, is_master);
+}
+
 /**
  *	Decide from the CURRENT maps whether this node follows, and whom:
  *	an active slave on a WAL-capable backend follows its partition's master.
@@ -2917,7 +2951,7 @@ int cluster::_reconcile_wal_follower_locked() {
 		return 0;
 	}
 
-	if (this->_storage->history_replica_pending()) {
+	if (this->_storage->history_follow_blocked(source_key)) {
 		// A prepared history continuation of this replica is undecided: the
 		// epoch, master_id and cursor a follower of the new master must
 		// start from are the COMMIT's. One started now would ask the new

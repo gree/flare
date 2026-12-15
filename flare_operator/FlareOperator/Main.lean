@@ -33,6 +33,7 @@ import FlareOperator.StateMachine.HistoryContinuation
 import FlareOperator.StateMachine.Rolling
 import FlareOperator.StateMachine.NodeGuard
 import FlareOperator.StateMachine.NodeMove
+import FlareOperator.StateMachine.ServingGate
 import FlareOperator.K8s.Admission
 import FlareOperator.Server.WebhookServer
 import FlareOperator.StateMachine.SyncEvidence
@@ -58,6 +59,7 @@ import FlareOperator.StateMachine.PromotionEvidence
 import FlareOperator.StateMachine.AuthoritativeHistory
 import FlareOperator.StateMachine.MoveReadiness
 import FlareOperator.StateMachine.CountGate
+import FlareOperator.StateMachine.CountEnable
 import FlareOperator.K8s.CountGateBridge
 
 namespace FlareOperator
@@ -71,6 +73,19 @@ open FlareOperator.Server
 open FlareOperator.Metrics.Prometheus
 open FlareOperator.Metrics.HttpServer
 open FlareOperator.Health.HealthCheck
+/-- the last complete pass that found the gate OPEN for a cluster that configured it:
+    (verifiedCap, inventoryRev, rollbackImage, mono ms). None = closed, unknown or failed.
+    The enable (StateMachine/CountEnable) arms pods only on a fresh one. -/
+initialize countGateOpenRef : IO.Ref (Option (Nat × Nat × String × Nat)) ← IO.mkRef none
+/-- pods (name, uid) armed for the durable count that still wait for the restart that builds
+    their counter: rolling candidates -/
+initialize countArmDueRef : IO.Ref (List (String × String)) ← IO.mkRef []
+/-- (pod name, uid) each pod was armed or first seen armed at: a pod seen armed again under
+    ANOTHER uid restarted without building its counter, and is not restarted a second time -/
+initialize countArmedAtRef : IO.Ref (List (String × String)) ← IO.mkRef []
+initialize countEnableAtRef : IO.Ref Nat ← IO.mkRef 0
+initialize countEnableLastRef : IO.Ref String ← IO.mkRef ""
+
 /-- A0: one pass of the operator-driven replacement (StateMachine/Rolling).
     With updateStrategy OnDelete nothing else replaces the pods. Reads the
     StatefulSet's update revision and the pods' revisions; only when a pod
@@ -86,12 +101,13 @@ private def runRolling (crName ns : String) (stateRef : IO.Ref FlareClusterState
   let pods ← match ← Bridge.listFlaredPodsE crName ns with
     | .ok ps => pure ps
     | .error _ => return
+  let armDue ← countArmDueRef.get
   let cands : List Rolling.Candidate := pods.map fun p =>
     { name := p.name, nodeKey := p.toNodeKey, uid := p.uid, revision := p.revision,
-      ready := p.ready, terminating := p.terminating }
+      ready := p.ready, terminating := p.terminating, armDue := armDue.contains (p.name, p.uid) }
   let st ← stateRef.get
   let masterKeys := (st.nodeMap.filter fun kv => kv.2.role == FlareRole.Master).map Prod.fst
-  let old := Rolling.outdated rev cands
+  let old := Rolling.due rev cands
   let mut passes ← rollingStablePassesRef.get
   if old.isEmpty then
     rollingStablePassesRef.set 0
@@ -171,8 +187,9 @@ private def runRolling (crName ns : String) (stateRef : IO.Ref FlareClusterState
       IO.eprintln s!"[flare-operator] ROLLING: the lease could not be confirmed; {c.name} is not deleted this pass"
       passLeaseLostRef.set true
       return
-    match ← Bridge.deletePodWithUidPrecondition c.name ns c.uid with
-    | .ok () => IO.eprintln s!"[flare-operator] ROLLING: deleted {c.name} (uid {c.uid}, revision {c.revision} -> {rev})"
+    -- the pod leaves the clients' Service first (serving label off)
+    match ← Bridge.deletePodServingOff c.name ns c.uid with
+    | .ok () => IO.eprintln s!"[flare-operator] ROLLING: deleted {c.name} (uid {c.uid}, revision {c.revision} -> {rev}; serving label off first)"
     | .error e => IO.eprintln s!"[flare-operator] ROLLING: delete of {c.name} not confirmed ({e}); the next pass reads it again"
     rollingStablePassesRef.set 0
   | _ => pure ()
@@ -370,26 +387,28 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
   let gen? : Option Nat ← match ← getLease leaseName ns with
     | .ok l => pure (some l.transitions)
     | .error _ => pure none
-  -- the plan: nodes and placed pods are read once per pass, and only when a
-  -- plan is needed; the pod's own facts and claims per pod
-  let clusterCache ← IO.mkRef (none : Option (Except String (List NodeMove.NodeFact × List NodeMove.PodFact)))
+  -- the plan: the nodes are read once per pass, and only when a plan is
+  -- needed; the pod's own facts and claims per pod; the pods placed in the
+  -- cluster only of the nodes that pass the node-only checks for that pod
+  -- (and, for an anti-affinity term, of their topology domain), once per node
+  let nodesCache ← IO.mkRef (none : Option (Except String (List NodeMove.NodeFact)))
+  let nodePodsCache ← IO.mkRef ([] : List (String × List NodeMove.PodFact))
   let planPod : String → IO NodeMove.MovePlan := fun podName => do
-    let cluster ← match ← clusterCache.get with
+    let nodesR ← match ← nodesCache.get with
       | some r => pure r
       | none =>
-        let r : Except String (List NodeMove.NodeFact × List NodeMove.PodFact) ← match ← Bridge.readNodeFacts with
-          | .error e => pure (.error e)
-          | .ok ns => match ← Bridge.readPlacedPods with
-            | .error e => pure (.error e)
-            | .ok ps => pure (.ok (ns, ps))
-        clusterCache.set (some r)
+        let r ← Bridge.readNodeFacts
+        nodesCache.set (some r)
         pure r
-    match cluster with
+    match nodesR with
     | .error e => pure { choice := .blocked s!"the nodes or pods could not be read ({e})" }
-    | .ok (nodes, placed) =>
+    | .ok nodes =>
       match ← Bridge.readPodFact podName ns with
       | .error e => pure { choice := .blocked s!"its scheduling constraints could not be read ({e})" }
-      | .ok pf => pure (NodeMove.planMove nodes pf placed (← Bridge.readPodVolumes podName ns))
+      | .ok pf =>
+        match ← Bridge.readPodsOnNodes nodePodsCache (NodeMove.podNodesNeeded nodes pf) with
+        | .error e => pure { choice := .blocked s!"the nodes or pods could not be read ({e})" }
+        | .ok placed => pure (NodeMove.planMove nodes pf placed (← Bridge.readPodVolumes podName ns))
   -- ── the running move ────────────────────────────────────────────────
   for m in led0.moves.filter (!·.finished) do
     let st ← stateRef.get
@@ -507,7 +526,7 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       let okMaster := (st.lookupNode m1.key).any (fun n => n.role == FlareRole.Master && n.state == FlareState.Active)
       let succOk := (st.lookupNode m1.successor).any (fun n => n.role == FlareRole.Slave && n.state == FlareState.Active
                         && n.partition == m1.partition)
-      if handoverLoaded && free && okMaster && succOk then
+      if handoverLoaded && free && okMaster && succOk && !m1.podUid.isEmpty then
         let now ← IO.monoMsNow
         let entry : Handover.Entry :=
           { partition := m1.partition.toNat, oldMaster := m1.key, successor := m1.successor,
@@ -653,11 +672,18 @@ private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (l
   let nodes ← match ← Bridge.readNodeFacts with
     | .ok n => pure n
     | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
-  let placed ← match ← Bridge.readPlacedPods with
+  let names := pods.map (·.name)
+  let flared ← match ← Bridge.readFlaredPodFacts crName ns with
+    | .ok fs => pure (fs.filter fun p => names.contains p.name)
+    | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
+  -- the prediction judges every flared pod with its own node cordoned: it
+  -- needs the pods of the nodes that pass the node-only checks for some
+  -- flared pod (and their topology domains), not of the whole cluster
+  let needed := (flared.filter (fun p => !p.done && !p.node.isEmpty)).flatMap fun p =>
+    NodeMove.podNodesNeeded (nodes.map fun n => if n.name == p.node then { n with unschedulable := true } else n) p
+  let placed ← match ← Bridge.readPodsOnNodes (← IO.mkRef []) needed with
     | .ok p => pure p
     | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
-  let names := pods.map (·.name)
-  let flared := placed.filter fun p => p.«namespace» == ns && names.contains p.name
   let mut vols : List (String × Except String (List NodeMove.VolRead)) := []
   for p in flared do
     vols := vols ++ [(p.name, ← Bridge.readPodVolumes p.name ns)]
@@ -706,17 +732,21 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
   let mut reach : Placement.Reach := []
   let mut reachKnown := true
   if !clash.isEmpty then
-    match ← Bridge.readNodeFacts, ← Bridge.readPlacedPods with
-    | .ok nfs, .ok placed =>
+    let nodePods ← IO.mkRef ([] : List (String × List NodeMove.PodFact))
+    match ← Bridge.readNodeFacts with
+    | .ok nfs =>
       for p in pods do
         if !clash.contains p.toNodeKey then continue
-        match placed.find? (fun f => f.name == p.name && f.«namespace» == ns) with
-        | none => reachKnown := false
-        | some f =>
-          let vols ← Bridge.readPodVolumes p.name ns
-          if let .error _ := vols then reachKnown := false
-          reach := reach ++ [(p.toNodeKey, NodeMove.placeableNodes nfs f placed vols)]
-    | _, _ => reachKnown := false
+        match ← Bridge.readPodFact p.name ns with
+        | .error _ => reachKnown := false
+        | .ok f =>
+          match ← Bridge.readPodsOnNodes nodePods (NodeMove.podNodesNeeded nfs f) with
+          | .error _ => reachKnown := false
+          | .ok placed =>
+            let vols ← Bridge.readPodVolumes p.name ns
+            if let .error _ := vols then reachKnown := false
+            reach := reach ++ [(p.toNodeKey, NodeMove.placeableNodes nfs f placed vols)]
+    | .error _ => reachKnown := false
   let r := Placement.evaluate st nodes partitions reach reachKnown
   metrics.placementCopiesShareNode.set r.copies.length.toFloat
   metrics.placementMastersShareNode.set r.masters.length.toFloat
@@ -748,6 +778,12 @@ private def runCountGatePass (crName ns : String) (leaseHeld : IO Bool) (now : N
   -- a failed or unknown pass closes the node guard's view at once
   let (view, step) := CountGate.stepPass pass now
   countGateViewRef.set view
+  -- what the enable may rely on: this pass found the gate open for a cluster that configured it
+  match pass with
+  | .ok (i, true) =>
+    let r := CountGate.evaluate i
+    countGateOpenRef.set (if r.gateOpen && i.spec.requested then some (r.verifiedCap, i.spec.inventoryRev, i.spec.rollbackImage, now) else none)
+  | _ => countGateOpenRef.set none
   match step with
   | none => return
   | some (r, i) =>
@@ -755,7 +791,7 @@ private def runCountGatePass (crName ns : String) (leaseHeld : IO Bool) (now : N
     -- writes nothing there (the guard's view above is already unknown)
     if (match pass with | .error _ => !prev.mentions | .ok _ => false) then return
     let requested := match pass with
-      | .ok _ => i.spec.durableCount
+      | .ok _ => i.spec.requested
       | .error _ => prev.requested
     if !(← leaseHeld) then return
     -- the status is written when its content changed, and refreshed every 10 min
@@ -793,26 +829,155 @@ private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit :=
       countGateViewRef.set (CountGate.failedView (toString e))
     countGateRunningRef.set false
 
-/-- The serving label of every pod that can serve and has none (a pod of the
-    chart's StatefulSet is created without it: the operator labels it once it
-    can serve; a pod a move owns is never touched here). -/
-private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareClusterState) : IO Unit := do
+/-- The automatic, ordered enable of the durable live-key count (StateMachine/CountEnable;
+    there is no switch): only on a pass whose gate evidence is fresh and OPEN, every 60 s,
+    only by the lease holder. It reads each flared pod's stats (`STAT durable_count`),
+    arms the pods the plan names (non-masters first; a master only when the rest of its
+    partition is ready), and keeps the list of armed pods that still wait for the restart
+    that builds their counter, which the rolling replaces in its usual order. It deletes
+    nothing itself. -/
+private def runCountEnable (crName ns : String) (stateRef : IO.Ref FlareClusterState) (leaseHeld : IO Bool) : IO Unit := do
+  let now ← IO.monoMsNow
+  let open? ← match ← countGateOpenRef.get with
+    | some (_, _, _, at_) => pure (at_ ≤ now && now ≤ at_ + CountGate.viewMaxAgeMs)
+    | none => pure false
+  if !open? then
+    countArmDueRef.set []
+    return
+  let last ← countEnableAtRef.get
+  if last != 0 && now < last + 60000 then return
+  countEnableAtRef.set (if now == 0 then 1 else now)
+  let (cap, rev, rollback) := match ← countGateOpenRef.get with
+    | some (c, r, rb, _) => (c, r, rb)
+    | none => (0, 0, "")
+  -- the gate is open, but a reader below count_cap 2 (an S1 pod, tool or rollback image) would refuse
+  -- the marker of an emitting copy: nothing is armed until every reader is S2
+  if cap < CountEnable.armFloor then
+    countArmDueRef.set []
+    let waiting := s!"waiting: the verified floor is count_cap {cap}, arming needs {CountEnable.armFloor} (every pod, tool and rollback image from this release on)"
+    if waiting != (← countEnableLastRef.get) then
+      countEnableLastRef.set waiting
+      IO.eprintln s!"[flare-operator] DURABLE COUNT: {waiting}"
+    return
+  let pods ← match ← Bridge.listFlaredPodsE crName ns with
+    | .ok ps => pure (ps.filter fun p => !p.terminating)
+    | .error _ => return
+  let st ← stateRef.get
+  let reads ← Parallel.readFresh (pods.map (·.name)) fun name => do
+    match ← Bridge.queryPodStats name ns "stats" with
+    | .ok out => pure (CountEnable.parseStatsDurable out)
+    | .error _ => pure CountEnable.Seen.unread
+  let obs : List CountEnable.PodObs := pods.map fun p =>
+    let seen := ((reads.find? (·.1 == p.name)).map (·.2)).getD CountEnable.Seen.unread
+    match st.lookupNode p.toNodeKey with
+    | some n => { name := p.name, uid := p.uid, partition := n.partition, isMaster := n.role == FlareRole.Master, seen }
+    | none => { name := p.name, uid := p.uid, partition := -1, isMaster := false, seen }
+  let plan := CountEnable.armPlan true cap obs 2
+  let mut armedNow : List (String × String) := []
+  if !plan.isEmpty then
+    if !(← leaseHeld) then return
+    let token := CountEnable.armToken crName cap rev rollback
+    for p in plan do
+      match ← Bridge.queryPodStats p.name ns s!"durable_count arm {token}" with
+      | .ok out =>
+        if CountEnable.armSucceeded out then
+          armedNow := (p.name, p.uid) :: armedNow
+          IO.eprintln s!"[flare-operator] DURABLE COUNT: {p.name} armed ({if p.isMaster then "master, its partition is settled" else "not a master"}); its counter is built at its next start (the rolling restarts it)"
+        else
+          IO.eprintln s!"[flare-operator] DURABLE COUNT: {p.name} did not accept the arm: {(CountEnable.parseArmReply out).getD "no result"}"
+      | .error e => IO.eprintln s!"[flare-operator] DURABLE COUNT: arm of {p.name} not confirmed ({e}); the next pass reads it again"
+  let armedAt ← countArmedAtRef.get
+  let armedObs := obs.filter (CountEnable.armDue true cap)
+  -- a pod that was armed (or first seen armed) under another uid and is armed again restarted
+  -- without building its counter: restarting it again would loop, so it is left alone
+  let failed := armedObs.filter fun o => armedAt.any fun (n, u) => n == o.name && u != o.uid
+  let due := (armedObs.filter fun o => !failed.any (·.name == o.name)).map fun o => (o.name, o.uid)
+  -- a failed pod keeps its OLD record, so it is flagged again by every later pass
+  -- (records of pods that became ready or vanished are dropped)
+  countArmedAtRef.set ((due ++ armedNow) ++ armedAt.filter fun (n, _) => failed.any (·.name == n))
+  for o in failed do
+    IO.eprintln s!"[flare-operator] DURABLE COUNT: {o.name} restarted but did not build its counter (still armed): it is not restarted again; see its log (a failed marker or counter write)"
+  countArmDueRef.set (due ++ armedNow)
+  let nReady := (obs.filter (·.seen == CountEnable.Seen.state CountEnable.DcState.ready)).length
+  let nOff := (obs.filter (·.seen == CountEnable.Seen.state CountEnable.DcState.off)).length - armedNow.length
+  let nAbsent := (obs.filter (·.seen == CountEnable.Seen.absent)).length
+  let summary := s!"{nReady} ready, {due.length + armedNow.length} armed awaiting their restart, {nOff} not armed yet, {nAbsent} cannot be armed (before S2)"
+  if summary != (← countEnableLastRef.get) then
+    countEnableLastRef.set summary
+    IO.eprintln s!"[flare-operator] DURABLE COUNT: {summary}{if CountEnable.complete obs then " — every pod that holds data emits" else ""}"
+    if !armedNow.isEmpty then
+      Bridge.emitEvent crName ns "DurableCountArmed" s!"durable-count: {armedNow.length} pod(s) armed after the gate found every reader capable ({summary})"
+
+/-- `pod|uid|reason` of the skips already logged (`runServingLabels`); a pod's
+    entries are dropped once it carries the label, so a later stop logs again. -/
+initialize servingSkipLoggedRef : IO.Ref (List String) ← IO.mkRef []
+
+/-- The serving label of every pod (StateMachine/ServingGate: decided there).
+    A pod of the chart's StatefulSet is created without it. It is put on once
+    the pod answers (Ready, plus one stats round trip of the operator's own)
+    and the operator holds the node Active, and taken off when the pod stops
+    answering, leaves Active or is terminating. A pod a move owns is never
+    touched here. `removeOnly`: only the removals (the start of a pass: a
+    container that restarted loses the label before the pass's slow steps). -/
+private def runServingLabels (crName ns : String) (stateRef : IO.Ref FlareClusterState)
+    (removeOnly : Bool := false) : IO Unit := do
   if !(← nodeReplacementEnabled) then return
   let led := (← nodeMoveLedgerCacheRef.get)
   let pods ← match ← Bridge.listFlaredPodsE crName ns with
     | .ok ps => pure ps
     | .error _ => return
   let st ← stateRef.get
-  let mut n := 0
+  let stopping ← stoppingPodsRef.get
+  let mut added := 0
   for p in pods do
-    if p.serving || p.terminating || !p.ready || p.uid.isEmpty || led.ownsLabel p.name then continue
-    let canServe := match st.lookupNode p.toNodeKey with
-      | some nd => nd.state == FlareState.Active
-      | none => false
-    if !canServe || n >= 4 then continue
-    match ← Bridge.setServingLabel p.name ns p.uid true with
-    | .ok _ => n := n + 1; IO.eprintln s!"[flare-operator] serving label added to {p.name}"
-    | .error _ => pure ()
+    let nd := st.lookupNode p.toNodeKey
+    if p.serving then
+      servingSkipLoggedRef.modify (·.filter fun k => !k.startsWith s!"{p.name}|")
+    let obs : ServingGate.Obs :=
+      { hasLabel := p.serving, terminating := p.terminating, ready := p.ready,
+        mapObserved := !st.nodeMap.isEmpty,
+        mapActive := nd.any (·.state == FlareState.Active),
+        stopping := stopping.contains (p.name, p.uid),
+        owned := led.ownsLabel p.name, uidKnown := !p.uid.isEmpty }
+    let obs ← if !removeOnly && added < 4 && ServingGate.needsProbe obs then
+        -- a real request, not a TCP connect
+        match ← Bridge.queryPodStats p.name ns "stats" with
+        | .ok out => pure { obs with answers := (out.splitOn "STAT ").length > 1 }
+        | .error _ => pure obs
+      else pure obs
+    match ServingGate.decide obs with
+    | .keep =>
+      -- a labelless pod the gate leaves without the label: say why, once per
+      -- incarnation and reason (the evidence that the gate judged it)
+      if !removeOnly then
+        match ServingGate.skipReason obs with
+        | some why =>
+          let key := s!"{p.name}|{p.uid}|{why}"
+          let seen ← servingSkipLoggedRef.get
+          if !seen.contains key then
+            servingSkipLoggedRef.modify (key :: ·)
+            IO.eprintln s!"[flare-operator] serving label NOT added to {p.name} (uid {p.uid}): {why}"
+        | none => pure ()
+    | .remove =>
+      match ← Bridge.setServingLabel p.name ns p.uid false with
+      | .ok _ => IO.eprintln s!"[flare-operator] serving label removed from {p.name} (ready {p.ready}, terminating {p.terminating}, Active in the map {obs.mapActive})"
+      | .error e => IO.eprintln s!"[flare-operator] serving label of {p.name} not removed ({e}); the next pass retries"
+    | .add =>
+      if !removeOnly && added < 4 then
+        -- ONE read decides (same UID, not terminating, no current
+        -- serving-stopped annotation, the pod's own stop marker absent) and
+        -- ONE patch adds, testing that read's resourceVersion: a stop that
+        -- starts after the read changes the version and nothing is added
+        -- (Bridge.addServingLabel). The announcement in this operator's
+        -- memory is not the only record: it is lost by an operator restart.
+        if (← stoppingPodsRef.get).contains (p.name, p.uid) then
+          IO.eprintln s!"[flare-operator] serving label ADD refused for {p.name}: its flared announced it is stopping (operator memory)"
+        else match ← Bridge.addServingLabel p.name ns p.uid with
+        | .added cleared =>
+          added := added + 1
+          IO.eprintln s!"[flare-operator] serving label added to {p.name} (answers, Ready, Active in the map, no stop record{if cleared then "; its stale stop annotation was cleared by the same patch" else ""})"
+        | .refused _ => pure ()
+        | .patchFailed _ => pure ()
 
 /-- The allow of a released cordon move (plan C.6): only the CURRENT leader,
     with enough lease left for the write, writes `admitted` (CAS on the record
@@ -1474,7 +1639,7 @@ private def loadHistory (crName ns : String) (partitions : Nat) : IO (Option Aut
 private def persistHistory (crName ns : String) (st : AuthoritativeHistory.Store) : IO Bool := do
   let (leaseName, identity) ← historyLeaseRef.get
   let leader ← if leaseName.isEmpty then pure false else
-    match ← holdLeaseNow leaseName ns identity with
+    match ← leaseFenceNow leaseName ns identity with
     | .ok held => pure held
     | .error _ => pure false
   if !leader then
@@ -1687,6 +1852,11 @@ private def observeHistory (stateRef : IO.Ref FlareClusterState) (crName ns : St
       if hos.any (fun e => e.phase == .promoting && e.fencedOut == i.target) then
         store := { store with intents := store.intents.filter (·.id != i.id) }
         changes := changes ++ [s!"p{p}: intent dropped: {i.id}: superseded — its target {i.target} stopped (proven) and a committed replica replaces it"]
+      else if hos.any (fun e => e.successor == i.target && e.gen > 0 && e.v2.isNone
+          && (e.phase == .aborted || e.phase == .rollingBack)) then
+        -- the 100 ms window that precomputed this intent ended without V2
+        store := { store with intents := store.intents.filter (·.id != i.id) }
+        changes := changes ++ [s!"p{p}: intent dropped: {i.id}: its window was rolled back or abandoned without V2"]
       else if hos.any (fun e => e.successor == i.target && (e.phase == .committingReplicas || (e.phase == .promoting && e.v2.isSome)))
           && !targetSeenBound i then
         pure ()
@@ -2477,6 +2647,10 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       -- a copy whose source changed is not promotable until re-validated.
       let masterKeysNow := (cs.nodeMap.filter fun kv => kv.2.role == FlareRole.Master).map Prod.fst
       let mut sourceIneligible : List String := []
+      -- candidates the one-map drain may take against a terminating, reachable
+      -- old master's Master/Down placeholder (`placeholderDrainReadings`), judged
+      -- `eligible` this pass: out of the unfit / unproven / R3-withheld lists
+      let mut drainOk : List String := []
       -- spec 4/12 (FailoverOrder): the copies of the last master's history,
       -- largest applied position first, per partition read on this pass
       let mut failoverRanked : List String := []
@@ -2490,6 +2664,11 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
         let mut heldDetail : List String := []
         let mut observedFor : List (String × PromotionEvidence.Observed) := []
         let mut orderCopies : List (Int × FailoverOrder.Copy) := []
+        -- the partition's master is only a terminating old master's Master/Down
+        -- placeholder (an ordered handover ended without V1', d32a0896): the
+        -- one-map drain takes a replica proven against it, never an unproven one
+        let drainProof := (← placeholderDrainReadings cs pods ns heldKeys).filterMap fun (k, why) =>
+          if why.isNone then some k else none
         -- decision 2026-10-08: EVERY live non-master candidate is read and
         -- classified by reason (Prepare and NotReady ones included: a last
         -- resort must not reach a copy nobody looked at)
@@ -2510,7 +2689,10 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
                 if n.role == FlareRole.Slave && n.state == FlareState.Active then
                   orderCopies := orderCopies ++ [(part, { key, epoch := statStr out "repl_follow_source_epoch",
                                                           applied := statNat out "repl_applied_lsn" })]
+              let proofK := drainProof.contains key
+              -- a copy proven against the placeholder reads the partition as it is: no Active master
               let hasMaster := cs.nodeMap.any fun kv => kv.2.role == FlareRole.Master && kv.2.partition == part
+                && (!proofK || kv.2.state == FlareState.Active)
               let nPartsB ← desiredPartitionsRef.get
               let obs : PromotionEvidence.Observed := {
                 mapPrepare := n.state == FlareState.Prepare
@@ -2525,8 +2707,9 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
                   | some lm => knownEmpty.contains lm
                   | none => false
                 attributedRejoin := PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf
-                masterDead := part ≥ 0 && deadMasterParts.contains part }
-              let cls := PromotionEvidence.classify reply obs
+                masterDead := part ≥ 0 && deadMasterParts.contains part
+                drainProven := proofK }
+              let cls := PromotionEvidence.classifyWithDrain reply obs
               if cls == .lagging && ((reply.map PromotionEvidence.parseStats).getD {}).deadMasterRelease obs then
                 deadMasterReleased := deadMasterReleased ++ [key]
                 IO.eprintln s!"[flare-operator] PROMOTION NOT LOSS-FREE (pending): partition {part}'s master is CONFIRMED DEAD (pod gone, replaced or re-registered, or Down) and {key} is its re-validating copy with data: it is a candidate of the refill without waiting for the ex-master (the PROMOTION NOT LOSS-FREE line and the Event FlareDeadMasterPromotion follow only if it is seated). A write the old master acknowledged but had not yet forwarded is lost if it is."
@@ -2562,6 +2745,11 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
         -- empty is out of the normal paths (the refill's last resort may still
         -- choose a lagging copy; the commit decides by reason)
         sourceIneligible := PromotionEvidence.withheldKeys sourceIneligible evidence
+        -- a copy the drain's proof made `eligible` is not R3-withheld for reading
+        -- eligible=0 against a map that names no master (there is none to read
+        -- eligible against); one that is still forbidden / unknown stays withheld
+        drainOk := evidence.filterMap fun (k, c, _) => if drainProof.contains k && c == .eligible then some k else none
+        sourceIneligible := sourceIneligible.filter (!drainOk.contains ·)
         -- every reading this pass, unreadable ones included: which evidence
         -- a promotion on this pass could stand on (copy-identity 11)
         let shown := readings.map fun (k, e) => s!"{k}={SourceEligibility.readingLabel e}"
@@ -2586,7 +2774,8 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       let ranked := pinnedFirst ++ (cls.ranked ++ failoverRanked).filter (!pinnedFirst.contains ·)
       let nPartsHolders ← desiredPartitionsRef.get
       pure (.PodListResponse podKeys (Bridge.podZones pods nodeZones) (Bridge.podNodes pods) termKeys dataKeys unhealthyKeys heldKeys
-              (PromotionEvidence.unfitKeys cls.unfit notReadyActive sourceIneligible) cls.unproven ranked knownEmpty
+              (PromotionEvidence.unfitKeys (cls.unfit.filter (!drainOk.contains ·)) notReadyActive sourceIneligible)
+              (cls.unproven.filter (!drainOk.contains ·)) ranked knownEmpty
               (PromotionEvidence.blockedKeys (← promotionEvidenceRef.get))
               (match ← historyStoreRef.get with
                 | some st => (List.range nPartsHolders).filterMap fun p =>
@@ -2784,9 +2973,11 @@ private def inSendBarrier (version : Nat) : IO Unit :=
     steps must not wait a pass for their map. True = every pod confirmed. -/
 private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
-    (leaseName identity crName ns : String) (why : String) (keys : Option (List String)) : IO Bool := do
+    (leaseName identity crName ns : String) (why : String) (keys : Option (List String))
+    (recentPods : Bool := false) : IO Bool := do
   let st ← stateRef.get
   let v := st.nodeMapVersion
+  let tPub0 ← IO.monoMsNow
   let hold : IO Bool := do
     pendingBroadcastRef.modify fun p => some (p.getD v)
     pure false
@@ -2795,15 +2986,23 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     IO.eprintln s!"[flare-operator] topology send of v{v} ({why}) HELD: a history continuation is committing its replicas; only the prepared replicas get V2 until the successor is armed"
     return (← hold)
   let keys := match gate with | .only ks => some ks | _ => keys
-  let stillLeader ← match ← holdLeaseNow leaseName ns identity with
+  -- the fence: the reading the handover's last status write left behind when
+  -- it still stands in (HandoverWindow.leaseStands), else renew-and-read
+  let stillLeader ← match ← leaseFenceNow leaseName ns identity with
     | .ok held => pure held
     | .error e =>
       IO.eprintln s!"[flare-operator] lease fence ({why}): getLease failed ({e}); v{v} held for the next pass"
       pure false
+  let tPubLease ← IO.monoMsNow
   if !stillLeader then
     IO.eprintln s!"[flare-operator] LEASE FENCE ({why}): the lease was not confirmed (another holder, or the renew failed or answered late — see the LEASE CHECK line); v{v} held for retry"
     hold
   else
+  -- a handover's send takes a pod list younger than a second: it is read
+  -- beside the persisted write (a read, nothing in it depends on the write),
+  -- not after it, and the broadcast finds it standing
+  let listTask ← if recentPods && !(persistedCovers (← persistedVersionRef.get) v)
+    then some <$> IO.asTask (prio := .dedicated) (listFlaredPodsRecent crName ns) else pure none
   let persisted ← if persistedCovers (← persistedVersionRef.get) v then pure true
     else match ← updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st) with
       | .ok () =>
@@ -2812,6 +3011,9 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
       | .error e =>
         IO.eprintln s!"[flare-operator] PERSIST FENCE ({why}): could not persist v{v} ({e}); held for retry"
         pure false
+  if let some t := listTask then
+    let _ ← IO.wait t
+  let tPubPersist ← IO.monoMsNow
   if !persisted then hold
   else
   match ← tryBeginPublication v with
@@ -2832,15 +3034,20 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
           -- promoting step (and the pass), so the pending flag is not touched
           IO.eprintln s!"[flare-operator] topology changed ({why}): sending v{v} to {ks} only"
           noteTargetedSend
-          let ok ← broadcastTopologyToPods crName ns v st.getNodes ks
+          let ok ← broadcastTopologyToPods crName ns v st.getNodes ks recentPods
           noteTargetedResult v ok
           pure ok
         | none =>
           let pendingBefore ← pendingBroadcastRef.get
           IO.eprintln s!"[flare-operator] topology changed ({why}): broadcasting v{v} now"
           noteBroadcastVersion v
-          let outcome ← broadcastTopologyToAllPods crName ns v st.getNodes
-          let confirmed := outcome.confirmed
+          let tBc0 ← IO.monoMsNow
+          let outcome ← broadcastTopologyToAllPods crName ns v st.getNodes recentPods
+          -- inside a window the send ends on the required participants
+          -- (broadcastRequiredRef): they are the ones the version is armed
+          -- for; the rest is retried by the pending flag (settled below)
+          let confirmed := outcome.confirmed || outcome.requiredConfirmed
+          IO.eprintln s!"[flare-operator] PUBLISH TIMING ({why}) v{v}: lease fence {tPubLease - tPub0} ms, persist {tPubPersist - tPubLease} ms, publication gate {tBc0 - tPubPersist} ms, broadcast {(← IO.monoMsNow) - tBc0} ms (required confirmed={outcome.requiredConfirmed}, all confirmed={outcome.confirmed})"
           if confirmed then noteBroadcastConfirmed v
           recordTopologyBroadcast metrics
           updateNodeMapVersion metrics v
@@ -2852,10 +3059,43 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     finally
       endPublication gate
 
+/-- What the handover's V1 publish would otherwise do inside the master-absent
+    window before its first byte: the lease reading, the persisted version of
+    the map (the ConfigMap write) and the pod list. They are kubectl calls
+    (seconds under load, with a retry loop behind the ConfigMap write); none of
+    them takes effect on a pod, so they run BEFORE the window opens, and the
+    publish finds the lease reading standing (`leaseFenceNow`), the version
+    covered (`persistedCovers`) and the listing young (`listFlaredPodsRecent`).
+    Every one of them is still done again by the publish when it no longer
+    stands (fail closed); a failure here is the publish's to meet. -/
+private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
+    (leaseName identity crName ns : String) : IO Unit := do
+  let t0 ← IO.monoMsNow
+  let st ← stateRef.get
+  let v := st.nodeMapVersion
+  let lease ← try
+      match ← leaseFenceNow leaseName ns identity with
+      | .ok h => pure s!"{h}"
+      | .error e => pure s!"error ({e.take 80})"
+    catch _ => pure "error"
+  let t1 ← IO.monoMsNow
+  let persisted ← if persistedCovers (← persistedVersionRef.get) v then pure "covered"
+    else match ← updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st) with
+      | .ok () =>
+        persistedVersionRef.modify (max v)
+        pure "written"
+      | .error e => pure s!"error ({e.take 80})"
+  let t2 ← IO.monoMsNow
+  let pods ← match ← listFlaredPodsE crName ns with
+    | .ok ps => pure s!"{ps.length} pods"
+    | .error e => pure s!"error ({e.take 80})"
+  let t3 ← IO.monoMsNow
+  IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list {t3 - t2} ms ({pods}); total {t3 - t0} ms"
+
 private def publishLiveMap (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
-    (leaseName identity crName ns : String) (why : String) : IO Bool :=
-  publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why none
+    (leaseName identity crName ns : String) (why : String) (recentPods : Bool := false) : IO Bool :=
+  publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why none recentPods
 
 /-- TEST SEAM (SAF-08): with FLARE_TEST_PROMOTION_BARRIER=<dir> and
     <dir>/promote-arm present, a pass that is about to commit a promotion
@@ -2906,6 +3146,123 @@ private def preCommitBarrier (promoted : List String) : IO Unit := do
     IO.eprintln s!"[flare-operator] TEST BARRIER: released before the promotion commit"
 
 
+/-- the history read a proven handover's commit started beside its gate reads -/
+initialize historyEarlyLoadRef : IO.Ref (Option (Task (Except IO.Error (Option AuthoritativeHistory.Store)))) ← IO.mkRef none
+
+/-- What the gates of a promotion decide on, in one string: the members of the
+    cluster map before and after (role, state, partition, last master, former
+    slave of) and the partition size. A change in any of them means the
+    decision made before the window no longer stands. -/
+private def gateDigest (cur ucs : FlareClusterState) : String :=
+  let f := fun (s : FlareClusterState) =>
+    (s.nodeMap.map fun (k, n) =>
+      s!"{k}|{repr n.role}|{repr n.state}|{n.partition}|{n.lastMasterOf}|{n.formerSlaveOf}").toArray.qsort (· < ·) |>.toList
+  s!"{f cur}##{f ucs}##{cur.partitionSize}"
+
+/-- Remove the pending promotion intents `ids` from the history record (the
+    precomputed decision of a window that will not use it). -/
+private def dropWindowIntents (ns : String) (ids : List String) : IO Unit := do
+  if ids.isEmpty then return
+  match ← historyStoreRef.get with
+  | some st =>
+    if st.intents.any (fun i => ids.contains i.id) then
+      let crName ← historyCrRef.get
+      let ok ← persistHistory crName ns { st with intents := st.intents.filter fun i => !ids.contains i.id }
+      IO.eprintln s!"[flare-operator] WINDOW: the precomputed history intents {ids} are removed (written={ok}); the intent's own rule drops them at the next version otherwise"
+  | none => pure ()
+
+/-- Forget the precomputed decision of `partition` (the window will not use it). -/
+private def windowDropPrecommit (ns : String) (partition : Nat) (successor : String) : IO Unit := do
+  let l ← windowPrecommitRef.get
+  windowPrecommitRef.set (l.filter (·.partition != partition))
+  for pc in l.filter (·.partition == partition) do
+    dropWindowIntents ns pc.ids
+  -- the intent a window's precomputation persisted before another process took
+  -- over (a rollback / abandon by a new leader) is not in this process's memory
+  match ← historyStoreRef.get with
+  | some st => dropWindowIntents ns (AuthoritativeHistory.windowIntentIds st partition successor)
+  | none => pure ()
+
+/-- THE WINDOW'S COMMIT of V2: the gates were decided before the window
+    (`commitChecked ... precompute`); here only what is cheap and in memory is
+    re-validated — the cluster map's members are what the decision was made on
+    (`gateDigest`) and the intents are still pending in the history record
+    (the successor's pod, process and copy were re-read by the window's own
+    re-validation) — and the map is committed with the intents' ids. False =
+    the decision does not stand (it is dropped, with its intents): the caller
+    runs the ordinary gates. -/
+private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareClusterState)
+    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) (recheck : Bool := false) : IO Bool := do
+  let cur ← stateRef.get
+  let promoted := (ucs.nodeMap.filter fun kv =>
+    kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
+  let [k] := promoted
+    | do
+      IO.eprintln s!"[flare-operator] WINDOW: no decision before the window applies: the map V2 makes promotes {promoted} (exactly one successor expected); the ordinary gates run"
+      return false
+  let some pc := (← windowPrecommitRef.get).find? (·.successor == k)
+    | do
+      IO.eprintln s!"[flare-operator] WINDOW: no decision was made before the window for {k} (none recorded in this process: a re-handover after a takeover, or dropped); the ordinary gates run"
+      -- the ordinary sequence: a decision made by a process that has since
+      -- restarted left its intent pending in the record, and the ordinary
+      -- gates' own intent would be refused beside it
+      if recheck then
+        match ← historyStoreRef.get, (ucs.lookupNode k).map (·.partition) with
+        | some st, some p =>
+          if p ≥ 0 then dropWindowIntents ns (AuthoritativeHistory.windowIntentIds st p.toNat k)
+        | _, _ => pure ()
+      return false
+  windowPrecommitRef.modify (·.filter (·.successor != k))
+  let store ← historyStoreRef.get
+  let pending := match store with
+    | some st => pc.ids.all fun id => st.intents.any (·.id == id)
+    | none => pc.ids.isEmpty
+  let same := pc.digest == gateDigest cur ucs
+  if !(same && pending) then
+    IO.eprintln s!"[flare-operator] WINDOW p{pc.partition}: the gates decided before the window do not stand (map unchanged={same}, intents {pc.ids} pending={pending}, digest at decision {pc.digest.length} chars vs now {(gateDigest cur ucs).length}); the ordinary gates run"
+    dropWindowIntents ns pc.ids
+    return false
+  -- the ordinary sequence has no node-side seal: the successor is read once
+  -- here (one fresh read, not the gates' whole chain) and the decision stands
+  -- only for the same pod, process and copy under the same commit decision,
+  -- at the version it was decided for
+  if recheck then
+    let ok : Bool × String ← match pc.recheck with
+      | none => pure (false, "the decision kept no reading of the successor")
+      | some (b0, obsN) =>
+        if pc.expectedVersion != Handover.commitBaseVersion cur + 1 then
+          pure (false, (HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) true true).getD "")
+        else do
+          -- the pod's UID and its stats are read side by side: the binding is
+          -- compared whole (UID, boot, copy) with the one decided on, so a pod
+          -- or process replaced between the two reads differs in one of them
+          let uidTask ← IO.asTask (prio := .dedicated) (kubectl ["get", "pod", extractPodName k, "-n", ns,
+            "--ignore-not-found=true", "-o", "jsonpath={.metadata.uid}"])
+          let reply ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
+            | .ok o => pure (some o)
+            | .error _ => pure none
+          let uid := match uidTask.get with
+            | .ok (.ok u) => if u.trim.isEmpty then none else some u.trim
+            | _ => none
+          let fresh : Option (String × String) := match uid, reply with
+            | some u, some r => some (u, r)
+            | _, _ => none
+          let b := PromotionEvidence.bindingOf (fresh.map (·.1)) (fresh.map (·.2))
+          match HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) (b == b0)
+              (PromotionEvidence.commitDecision (fresh.map (·.2)) obsN true) with
+          | none => pure (true, "")
+          | some why => pure (false, why)
+    if !ok.1 then
+      IO.eprintln s!"[flare-operator] HANDOVER p{pc.partition}: the gates decided before V1 do not stand: {ok.2}; the ordinary gates run"
+      dropWindowIntents ns pc.ids
+      return false
+  let pendingIds := (store.map fun st => st.intents.map (·.id)).getD []
+  let st0 := FlareClusterState.rebuildPartitionMap ucs
+  let gated := { st0 with transitions := AuthoritativeHistory.keepTransitions (cur.transitions ++ pc.ids) pendingIds }
+  IO.eprintln s!"[flare-operator] PROMOTION committed: [{k}] (the gates were decided before the window; intents {pc.ids})"
+  let _ ← commitClusterState stateRef ucs.nodeMapVersion gated rb standby withheld
+  return true
+
 /-- SAF-08: commit the FSM's state only if every node it PROMOTES is still
     the incarnation that was observed this pass. Readiness and stats are
     snapshots; a flared restart or a same-name replacement after them would
@@ -2913,21 +3270,40 @@ private def preCommitBarrier (promoted : List String) : IO Unit := do
     whole pass is dropped (not committed, not persisted); the next pass
     recomputes from fresh observations. -/
 private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs : FlareClusterState)
-    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) : IO Unit := do
+    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String)
+    (precompute : Bool := false) (curOverride : Option FlareClusterState := none) : IO Unit := do
   if (← promotionAbortedRef.get) then return
-  let cur ← stateRef.get
+  -- a read left by a commit that returned early is never used by this one
+  -- (its content would be older than the resourceVersion a later load set)
+  historyEarlyLoadRef.set none
+  -- `precompute` (the 100 ms window's gates, decided before the window against
+  -- `curOverride`, the state V1 will leave): every check and the intent's write
+  -- run as for a commit, then nothing is committed and the decision is kept
+  -- for the window (`windowPrecommitRef`, consumed by `windowFastCommit`)
+  let cur ← match curOverride with
+    | some c => pure c
+    | none => stateRef.get
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
   if !promoted.isEmpty then
     let r3w ← r3WithheldRef.get
     let blocked := promoted.filter r3w.contains
     if !blocked.isEmpty then
-      IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {blocked}: its stats could not be read completely on this pass (R3 Unknown) — a copy that cannot be confirmed is not promoted; nothing from this pass is committed, the next pass reads again"
+      refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {blocked}: its stats could not be read completely on this pass (R3 Unknown) — a copy that cannot be confirmed is not promoted; nothing from this pass is committed, the next pass reads again"
       promotionAbortedRef.set true
       return
     -- decision 2026-10-08: promote only a candidate classified promotable on
     -- THIS pass, whose pod, flared process and copy are still the ones read
     preCommitBarrier promoted
+    -- A PROVEN HANDOVER's commit (the master-absent window is open): the
+    -- authoritative-history record is read now, beside the gate reads below,
+    -- and used at the intent in place of the read that used to follow them.
+    -- The intent's write is a replace with the resourceVersion of THIS read
+    -- (persistHistory), so a record changed by anyone in between fails the
+    -- write and the commit aborts: the read's age needs no separate check.
+    if !(← handoverProvenRef.get).isEmpty && !(← historyCrRef.get).isEmpty then
+      let nPartsE := ((cur.nodeMap ++ ucs.nodeMap).foldl (fun a kv => max a (kv.2.partition + 1)) (0 : Int)).toNat
+      historyEarlyLoadRef.set (some (← IO.asTask (prio := .dedicated) (loadHistory (← historyCrRef.get) ns nPartsE)))
     let ev ← promotionEvidenceRef.get
     -- review 2026-10-08: no pass-type bypass. The ONLY exception is the
     -- first master of a partition no copy has held (first build, a new
@@ -2955,7 +3331,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         let expected := PromotionEvidence.bindingFor part.toNat nPartsF cur.partitionSize
         match replyNow with
         | none =>
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part}, but its copy could not be read (restore provenance unknown) — nothing from this pass is committed, the next pass reads again"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part}, but its copy could not be read (restore provenance unknown) — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
           return
         | some out =>
@@ -2978,33 +3354,41 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             attributedRejoin := (n1?.map fun n => PromotionEvidence.isAttributedRejoin (n.role == FlareRole.Slave) (n.state == FlareState.Prepare) n.partition n.lastMasterOf n.formerSlaveOf).getD false }
           match PromotionEvidence.firstMasterDecision replyNow obsF expected with
           | some why =>
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part} — {why} — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first master of partition {part} — {why} — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
           | none =>
             IO.eprintln s!"[flare-operator] promotion of {k}: the first master of partition {part}, which no copy has held (its own copy read: binding {st.partitionBinding.getD "-"}, restored {st.restoredUnverified.getD 0})"
       else if !riskPass then
+        -- the Ready read goes beside the identity-then-stats read of the same
+        -- pod (the pod UID is read BEFORE the stats, as before)
+        let readyTask ← IO.asTask (prio := .dedicated) (kubectl ["get", "pod", extractPodName k, "-n", ns, "-o",
+            "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"])
         let podNow ← podIdentityNow (extractPodName k) ns
-        let ready := match ← kubectl ["get", "pod", extractPodName k, "-n", ns, "-o",
-            "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"] with
-          | .ok o => o.trim == "True"
-          | .error _ => false
         let replyNow ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
           | .ok out => pure (some out)
           | .error _ => pure none
+        let ready := match readyTask.get with
+          | .ok (.ok o) => o.trim == "True"
+          | _ => false
         let n? := cur.lookupNode k
         let hist ← recordedHistory part
         let nPartsB ← desiredPartitionsRef.get
-        let proven := (← handoverProvenRef.get).contains k
-          && (← handoverBindingHolds k (PromotionEvidence.bindingOf (podNow.map (·.1)) replyNow))
+        let drainProven := (← handoverProvenRef.get).contains k
+        let bindingHolds ← handoverBindingHolds k (PromotionEvidence.bindingOf (podNow.map (·.1)) replyNow)
+        let proven := drainProven && bindingHolds
         let contHistC ← handoverContinuedHistoryRef.get
+        let fencedOutC ← handoverFencedOutRef.get
+        let partMasters := cur.nodeMap.filterMap fun kv =>
+          if kv.2.role == FlareRole.Master && kv.2.partition == part then some (kv.1, kv.2.state == FlareState.Active) else none
+        let presentMaster := PromotionEvidence.presentMasterAtCommit partMasters proven fencedOutC
+        IO.eprintln s!"[flare-operator] PROMOTION COMMIT INPUTS {k}: drain proven for it={drainProven}, binding holds={bindingHolds} (proven={proven}), continued history={(PromotionEvidence.continuedFor k contHistC).isSome}, masters of partition {part} in the live map (key, Active)={partMasters}, replaced successor={fencedOutC}, present master={presentMaster}"
         let obs : PromotionEvidence.Observed := {
           mapPrepare := (n?.map (·.state)) == some FlareState.Prepare
           mapActive := (n?.map (·.state)) == some FlareState.Active
           podReady := ready
           -- a handover's Master/Down placeholder is not a present master
-          partitionHasMaster := cur.nodeMap.any fun kv => kv.2.role == FlareRole.Master && kv.2.partition == part
-            && (!proven || kv.2.state == FlareState.Active)
+          partitionHasMaster := presentMaster
           lastMasterHistory := hist
           -- A3b: only a proven handover's commit may name a continued history
           continuedHistory := if proven then PromotionEvidence.continuedFor k contHistC else none
@@ -3024,7 +3408,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         else if allows && proven && !PromotionEvidence.commitTimeAllows cls then
           IO.eprintln s!"[flare-operator] promotion of {k}: {cls.label} at commit, accepted for an ordered handover whose drain was proven clean"
         if podNow.isNone || !allows then
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: an existing copy promoted on a pass that did not read it, read at commit as {cls.label}{if podNow.isNone then " (pod unreadable)" else ""} — nothing from this pass is committed, the next pass reads again"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: an existing copy promoted on a pass that did not read it, read at commit as {cls.label}{if podNow.isNone then " (pod unreadable)" else ""} — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
           return
         checked := checked ++ [k]
@@ -3039,20 +3423,20 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
       let now := PromotionEvidence.bindingOf (podNow.map (·.1)) replyNow
       let (ok, why) := PromotionEvidence.commitAllows (entry.map (·.2.1)) ((entry.map (·.2.2)).getD { podUid := none, bootId := none, copyId := none }) now
       if !ok then
-        IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why} — nothing from this pass is committed, the next pass reads again"
+        refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why} — nothing from this pass is committed, the next pass reads again"
         promotionAbortedRef.set true
         return
       -- the identity alone does not keep the reason: the same process and
       -- copy may have started a rebuild or a re-validation since it was read
       match entry, (← promotionObservedRef.get).lookup k with
       | some (_, passCls, _), some obs =>
-        let (ok2, why2) := PromotionEvidence.reclassifyAllows passCls (PromotionEvidence.classify replyNow obs)
+        let (ok2, why2) := PromotionEvidence.reclassifyAllows passCls (PromotionEvidence.classifyWithDrain replyNow obs)
         if !ok2 then
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why2} — nothing from this pass is committed, the next pass reads again"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: {why2} — nothing from this pass is committed, the next pass reads again"
           promotionAbortedRef.set true
           return
       | _, _ =>
-        IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: no observation of it on this pass to classify it again — nothing from this pass is committed"
+        refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: no observation of it on this pass to classify it again — nothing from this pass is committed"
         promotionAbortedRef.set true
         return
       if (entry.map (·.2.1)) == some .lagging then
@@ -3068,7 +3452,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         | some (u0, some r0), some (u1, some r1) => !u0.isEmpty && u0 == u1 && r0 == r1
         | _, _ => false
       if !same then
-        IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its pod changed after it was observed (observed {obs}, now {now}) — a restarted or replaced copy is not promoted on the old one's standing; nothing from this pass is committed, the next pass re-decides"
+        refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its pod changed after it was observed (observed {obs}, now {now}) — a restarted or replaced copy is not promoted on the old one's standing; nothing from this pass is committed, the next pass re-decides"
         promotionAbortedRef.set true
         return
   -- Copy retention §10: one rebuild per partition and one in the cluster.
@@ -3108,9 +3492,17 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let promotes := gated.state.nodeMap.any fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master
   let fresh := (← IO.monoMsNow) - (← historyLoadedAtRef.get) < 5000 && (← historyLoadedAtRef.get) != 0
+  -- the read started beside the gate reads, when this commit has one (a
+  -- proven handover's); consumed once
+  let early ← historyEarlyLoadRef.modifyGet fun t => (t, none)
   let store ← if crName.isEmpty then pure none
     else if !promotes && fresh then historyStoreRef.get
-    else timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
+    else match early with
+      | some t =>
+        match t.get with
+        | .ok st => pure st
+        | .error _ => timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
+      | none => timedHistory "commit: loadHistory" (loadHistory crName ns nParts)
   let gated ← do
     let mut nodeMap := gated.state.nodeMap
     for (k, a) in gated.state.nodeMap do
@@ -3134,16 +3526,20 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
     pure { gated with state := FlareClusterState.rebuildPartitionMap { gated.state with nodeMap := nodeMap } }
   let promotedFinal := (gated.state.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
+  let dropped := promoted.filter fun k => !promotedFinal.contains k
+  if !dropped.isEmpty then
+    refusePromotion s!"[flare-operator] PROMOTION REFUSED (gate: rebuild / copy-retention decision) for {dropped}: the pass's gated map no longer promotes it (promoted before the gate {promoted}, after {promotedFinal}); held nodes {gated.held.map Prod.fst}"
   let membersH := cur.nodeMap.map fun (_, n) => (n.role == FlareRole.Master || n.role == FlareRole.Slave, n.partition, n.lastMasterOf)
   let existingH := promotedFinal.filter fun k =>
     !PromotionEvidence.firstMasterOfNewPartition
       (match cur.lookupNode k with | none => true | some n => n.role == FlareRole.Proxy) membersH
       (((gated.state.lookupNode k).map (·.partition)).getD (-1))
   let mut transitionIds : List String := []
+  let mut recheckInfo : Option (PromotionEvidence.Binding × PromotionEvidence.Observed) := none
   if !existingH.isEmpty then
     match store with
     | none =>
-      IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the authoritative history could not be loaded — nothing from this pass is committed"
+      refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the authoritative history could not be loaded — nothing from this pass is committed"
       promotionAbortedRef.set true
       return
     | some st0 =>
@@ -3183,7 +3579,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
           else
             let fmtEv := fun (l : List (String × PromotionEvidence.Class × PromotionEvidence.Binding)) =>
               l.map fun (key, c, b) => s!"{key}={c.label} {repr b}"
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first build exception for partition {p} is REJECTED — a copy is not empty at the commit or its pod / boot / copy changed since this pass's reading (pass {fmtEv (passEvAll.filter fun e => copiesP.contains e.1)}; commit {fmtEv freshAll}) — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: the first build exception for partition {p} is REJECTED — a copy is not empty at the commit or its pod / boot / copy changed since this pass's reading (pass {fmtEv (passEvAll.filter fun e => copiesP.contains e.1)}; commit {fmtEv freshAll}) — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
         match st.part p.toNat with
@@ -3205,7 +3601,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             mapPrepare := (n?.map (·.state)) == some FlareState.Prepare, mapActive := (n?.map (·.state)) == some FlareState.Active,
             podReady := true, partitionHasMaster := false, lastMasterHistory := some (rec.hist.masterId, rec.hist.epoch) } with
             continuedHistory := if proven then PromotionEvidence.continuedFor k contHistI else none }
-          let freshCls := PromotionEvidence.classify (fresh.map (·.2)) obsNow
+          let freshCls := PromotionEvidence.classifyWithDrain (fresh.map (·.2)) obsNow
           let consistent := match passEv with
             | some (_, passCls, b0) =>
               (PromotionEvidence.reclassifyAllows passCls freshCls).1
@@ -3218,11 +3614,12 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             | some (u, r) => seenOf u (some r)
             | none => .unreadable
           if !consistent then
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh read at the history intent is {freshCls.label}, not the reading that chose it — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh read at the history intent is {freshCls.label}, not the reading that chose it — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
           match seenK with
           | .modern b _ true _ _ _ =>
+            if proven then recheckInfo := some (PromotionEvidence.bindingOf (fresh.map (·.1)) (fresh.map (·.2)), obsNow)
             let iid := s!"t{gated.state.nodeMapVersion}-p{p}-{(← IO.monoNanosNow) % 1000000}"
             let it : AuthoritativeHistory.Intent := { id := iid, partition := p.toNat, kind := "promotion", target := k, binding := b, fromGen := rec.gen, fromHist := rec.hist, expectedVersion := gated.state.nodeMapVersion }
             -- A3b: the pending intent of a successor the handover fenced out
@@ -3240,24 +3637,24 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
               st := st'
               transitionIds := transitionIds ++ [iid]
             | none =>
-              IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} already has a pending history intent — nothing from this pass is committed"
+              refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} already has a pending history intent — nothing from this pass is committed"
               promotionAbortedRef.set true
               return
           | _ =>
-            IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh copy at the history intent is not a modern, HEALTHY copy (unreadable / legacy / unhealthy) — nothing from this pass is committed"
+            refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: its fresh copy at the history intent is not a modern, HEALTHY copy (unreadable / legacy / unhealthy) — nothing from this pass is committed"
             promotionAbortedRef.set true
             return
         | some (.known _ (some hold)) =>
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} is HELD ({hold}) — RUNBOOK #history-held"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p} is HELD ({hold}) — RUNBOOK #history-held"
           promotionAbortedRef.set true
           return
         | other =>
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p}'s authoritative history is {match other with | some (.unknown c w) => s!"{c.label} ({w})" | _ => "not recorded"} — held (never treated as a first build or as empty)"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {k}: partition {p}'s authoritative history is {match other with | some (.unknown c w) => s!"{c.label} ({w})" | _ => "not recorded"} — held (never treated as a first build or as empty)"
           promotionAbortedRef.set true
           return
       if !transitionIds.isEmpty then
         if !(← persistHistory crName ns st) then
-          IO.eprintln s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the history intent could not be persisted — nothing from this pass is committed"
+          refusePromotion s!"[flare-operator] CRITICAL: PROMOTION ABORTED for {existingH}: the history intent could not be persisted — nothing from this pass is committed"
           promotionAbortedRef.set true
           return
         IO.eprintln s!"[flare-operator] AUTHORITATIVE HISTORY: promotion intent(s) {transitionIds} persisted for {existingH} (before the map commit)"
@@ -3265,6 +3662,19 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   -- it would make a real commit look like it never happened)
   let pendingIds := ((← historyStoreRef.get).map (fun st => st.intents.map (·.id))).getD []
   let gated := { gated with state := { gated.state with transitions := AuthoritativeHistory.keepTransitions (cur.transitions ++ transitionIds) pendingIds } }
+  if precompute then
+    let promotedP := (gated.state.nodeMap.filter fun kv =>
+      kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
+    match promotedP with
+    | [k] =>
+      let part := ((gated.state.lookupNode k).map (·.partition)).getD (-1)
+      if part >= 0 then
+        windowPrecommitRef.modify fun l => l.filter (·.successor != k) ++
+          [{ successor := k, partition := part.toNat, digest := gateDigest cur gated.state, ids := transitionIds,
+             expectedVersion := gated.state.nodeMapVersion, recheck := recheckInfo }]
+        IO.eprintln s!"[flare-operator] WINDOW p{part}: the promotion gates of {k} are decided before the window (intents {transitionIds}, expected v{gated.state.nodeMapVersion})"
+    | _ => pure ()
+    return
   -- TEST SEAM (FLARE_TEST_POSTINTENT_BARRIER, a directory; inert without it):
   -- stop AFTER the intent is persisted and BEFORE the map commit (an operator
   -- restart in this window must leave the intent provably uncommitted)
@@ -3283,7 +3693,18 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   if !promotedNow.isEmpty then
     let observed ← podIdentityRef.get
     IO.eprintln s!"[flare-operator] PROMOTION committed: {promotedNow.map fun k => s!"{k} (pod incarnation observed {observed.lookup k})"}"
-  let _ ← commitClusterState stateRef ver gated.state rb standby withheld
+  let advanced ← commitClusterState stateRef ver gated.state rb standby withheld
+  -- the merge onto the live map is the last gate: a promotion it does not
+  -- carry (the live entry of the node is newer, a duplicate master is demoted,
+  -- the map did not change) is reported with both entries, never silently
+  if !promotedNow.isEmpty then
+    let after ← stateRef.get
+    for k in promotedNow do
+      unless (after.lookupNode k).any (·.role == FlareRole.Master) do
+        let fmtN := fun (n? : Option FlareNode) => match n? with
+          | some n => s!"role {repr n.role} state {repr n.state} partition {n.partition} regEpoch {n.regEpoch}"
+          | none => "absent"
+        refusePromotion s!"[flare-operator] PROMOTION REFUSED (gate: merge onto the live map) for {k}: after the commit the node is not a master (advanced={advanced}, map version expected {gated.state.nodeMapVersion}, live before {cur.nodeMapVersion} after {after.nodeMapVersion}); live before: {fmtN (cur.lookupNode k)}; committed state: {fmtN (gated.state.lookupNode k)}; live after: {fmtN (after.lookupNode k)}"
   pure ()
 
 /-- FSM driver loop helper.
@@ -3598,6 +4019,9 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
 
   -- 2. Run the FSM driver
   let oldVersion := (← stateRef.get).nodeMapVersion
+  -- a pod that stopped answering (a flared restarted in its container) or is
+  -- terminating leaves the clients' Service now, before the slow steps below
+  runServingLabels crName ns stateRef (removeOnly := true)
 
   -- 2a'. LEDGER FAULT TOLERANCE (item 4). If the ledger could not be read,
   -- retry now and hold every repair action until it can; if the last save
@@ -3807,11 +4231,14 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
 
   -- 2b. ORDERED HANDOVER of planned master switches (before the FSM, like
   -- the repair demotions above): its successors are held like repairs.
-  let handoverHeld ← runHandovers crName ns stateRef (← ledgerRef.get)
-    (publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns)
-    (fun proven ucs => do
+  -- the promotion commit of an ordered handover: the ordinary gates (`pre`
+  -- false) or, for the 100 ms window, their decision before the window
+  -- (`pre`, against `curO`, the state V1 will leave)
+  let commitWith : Bool → Option FlareClusterState → Option (String × String) → FlareClusterState → IO Bool :=
+    fun pre curO proven ucs => do
       -- the pass's own aborts start afresh (runReconcileDriver resets it too)
       promotionAbortedRef.set false
+      promotionRefusalRef.set ""
       -- judged by a read at commit, not the previous pass's evidence (the
       -- pass resets this flag when it reads again)
       promotionRiskPassRef.set false
@@ -3830,13 +4257,28 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         -- standby keys are the pass's; [] here only affects read balances
         -- until the next pass's commit
         commitChecked stateRef ucs.nodeMapVersion ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns
+          (precompute := pre) (curOverride := curO)
       finally
         handoverProvenRef.set []
-      pure !(← promotionAbortedRef.get))
+      pure !(← promotionAbortedRef.get)
+  let handoverHeld ← runHandovers crName ns stateRef (← ledgerRef.get)
+    (fun why => publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns why true)
+    (fun proven ucs => commitWith false none proven ucs)
     (do ensureServiceRouting (← stateRef.get) crName ns)
     leaseHeldNow
-    (fun why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why (some ks))
+    (fun why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why (some ks) true)
     leaseName identity
+    (prewarmWindowPublish stateRef leaseName identity crName ns)
+    (fun req => match req with
+      | .precompute proven cur ucs => do
+        let ok ← commitWith true (some cur) proven ucs
+        let succ? := proven.map (·.1)
+        pure (ok && (← windowPrecommitRef.get).any fun pc => succ? == some pc.successor)
+      | .fast ucs => do
+        windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns
+      | .fastReread ucs => do
+        windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns (recheck := true)
+      | .drop p succ => do windowDropPrecommit ns p succ; pure true)
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"
     return
@@ -3863,6 +4305,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     -- any unfinished move, a stuck one too (risk B13: a stuck move lets the
     -- next cordon move start, but rolling stays paused as before)
     || (← nodeMoveLedgerCacheRef.get).moves.any (!·.finished)
+  runCountEnable crName ns stateRef leaseHeldNow
   runRolling crName ns stateRef (← crdRef.get).spec.replicas busyNow leaseHeldNow
   runServingLabels crName ns stateRef
   if ← passLeaseLostRef.get then
@@ -4661,7 +5104,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
                 match StatsObservation.deleteGate verdictNow successorOk survivorFollowOk (uidStable && succStable) holdsLease, uidBefore with
                 | .ok (), some uid =>
                   IO.eprintln s!"[flare-operator] EMPTY-MASTER SELF-HEAL: revalidated (master still empty, successor {sKey} still an Active data-bearing slave, continuous replication {survivorVerdict.label}: {survivorVerdict.reason}, pod UID {uid} stable, lease held); gracefully deleting {mPod} — the drain path hands mastership to the slave and the pod reseeds as a slave"
-                  match ← Bridge.deletePodWithUidPrecondition mPod ns uid with
+                  match ← Bridge.deletePodServingOff mPod ns uid with
                   | .ok () =>
                     newStreaks := newStreaks.filter (·.1 != mKey)
                     -- pin the validated successor for the drain that follows
@@ -4756,6 +5199,10 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
               let reason := if dupDown then "for a duplicate master claim (it claimed a master the committed map gives to another node)"
                 else "as unreachable, or for a duplicate master claim that has since ended"
               IO.eprintln s!"[flare-operator] REACHABLE AGAIN: {key} was marked down {reason}; it answers again, so it is restarted now to re-register (not after the stuck-down wait)"
+            -- a pod that is Down answers nothing useful: the label comes off
+            -- first, and a label that cannot be taken off does not hold the restart
+            if let some uid ← Bridge.podUid podName ns then
+              discard <| Bridge.setServingLabel podName ns uid false
             match ← Bridge.deletePodGraceful podName ns with
             | .ok () =>
               downCyclesRef.set (newDown.filter (fun kv => kv.1 != key))
@@ -4890,13 +5337,13 @@ private def tryAcquireOrRenew (leaseName ns identity : String) : IO Bool := do
       match ← renewLease leaseName ns identity with
       | .ok () => return true
       | .error _ => return false
-    else if lease.expired then
+    else if LeaseKeeper.mayTakeOver identity lease.holderIdentity lease.expired then
       -- Expired, try to take over
       match ← acquireLease leaseName ns identity lease.holderIdentity lease.resourceVersion leaseDurationSeconds (lease.transitions + 1) with
       | .ok () => return true
       | .error _ => return false
     else
-      return false  -- another pod holds a valid lease
+      return false  -- another pod holds a valid lease: only its expiry hands it over
 
 /-- One renew attempt as the keeper sees it (LeaseKeeper.Renewal): renew only
     while this identity is the holder; never acquire. -/
@@ -4926,6 +5373,43 @@ private def setRoleLabel (identity ns role : String) : IO Bool := do
     IO.eprintln s!"[flare-operator] WARNING: failed to label pod {identity} role={role}: {e}"
     return false
 
+/-- Clean SIGTERM (LeaseKeeper, "Clean shutdown"): install the flag handler and
+    start the watcher; returns `releaseAndExit`, which the leader loop calls
+    BETWEEN passes once the flag is set. From the signal on the lease fences
+    refuse every gated action (Bridge.holdLeaseNow / leaseStandingNow); the
+    release stands the pod label down, gives the lease up and exits. A pass that
+    does not end within `termBoundMs` is abandoned by the watcher: exit without
+    a release (the lease expires, as after a crash). A crash or SIGKILL runs no
+    handler. -/
+private def startCleanShutdown (healthStatus : HealthStatus) (releasingRef : IO.Ref Bool) (leaseName ns identity : String) : IO (IO Unit) := do
+  let releaseAndExit : IO Unit := do
+    releasingRef.set true
+    IO.eprintln s!"[flare-operator] SIGTERM: acting stopped at a pass boundary; releasing the lease {leaseName}"
+    healthStatus.setLeader false
+    let _ ← setRoleLabel identity ns "standby"
+    let released ← releaseLease leaseName ns identity
+    if released then
+      IO.eprintln s!"[flare-operator] SIGTERM: lease {leaseName} released; exiting"
+    else
+      IO.eprintln s!"[flare-operator] SIGTERM: lease {leaseName} NOT released (it expires on its own); exiting"
+    (← IO.getStderr).flush
+    IO.Process.exit 0
+  Sigterm.install
+  let _ ← IO.asTask (prio := .dedicated) do
+    let mut seenAt : Option Nat := none
+    while true do
+      IO.sleep 100
+      if ← Sigterm.requested then
+        let t ← IO.monoMsNow
+        let t0 := seenAt.getD t
+        seenAt := some t0
+        if LeaseKeeper.termWatch (t - t0) LeaseKeeper.termBoundMs false == .giveUp then
+          IO.eprintln s!"[flare-operator] SIGTERM: the running pass did not end within {LeaseKeeper.termBoundMs}ms; exiting without releasing the lease (it expires on its own)"
+          (← IO.getStderr).flush
+          IO.Process.exit 0
+  return releaseAndExit
+
+set_option maxRecDepth 2048 in
 /-- Main entry point. Two-phase leader election:
     Phase 1 (follower): Try to acquire the lease, completely passive.
     Phase 2 (leader): Run TCP server + reconcile loop, renew lease each iteration. -/
@@ -5038,8 +5522,119 @@ def main (args : List String) : IO Unit := do
   let startIndexServer : IO Unit := do
     if (← indexServerStarted.get) then return
     indexServerStarted.set true
+    nodeRegisteredHookRef.set fun key => registerInstall crName ns key
     let _ ← IO.asTask (prio := .dedicated) do
       try
+        -- a stopping flared's preStop (`serving off <pod>`, planned stops:
+        -- liveness kill, rolling delete): the announcement is kept (the
+        -- label is not put back while the pod still answers) and the label
+        -- comes off before the reply, which the preStop waits for. No pod
+        -- API right is given to the pod itself: it only talks to the
+        -- operator's port, as for registration.
+        servingOffHookRef.set fun pod uid src => do
+          -- the claim is checked against the API before anything changes
+          -- (the port is open to every workload that reaches the Service):
+          -- the named pod has that UID, the connection comes from its
+          -- address, and it is stopping (Terminating, or its own stop marker
+          -- holds the UID). Anything else is refused and logged; nothing is
+          -- changed.
+          let facts ← match ← Bridge.podStopFacts pod ns with
+            | .ok f => pure f
+            | .error e =>
+              IO.eprintln s!"[flare-operator] serving off {pod} refused: the pod could not be read ({e})"
+              return false
+          let verdict ← match ServingGate.authorizeServingOff uid src facts with
+            | .needsProof =>
+              let proof ← match ← Bridge.readStopMarker pod ns with
+                | .ok m => pure (m == uid)
+                | .error _ => pure false
+              -- the incarnation is read again: the marker was read from the
+              -- pod now under the name
+              let again ← match ← Bridge.podStopFacts pod ns with
+                | .ok f => pure f
+                | .error _ => pure {}
+              pure (ServingGate.authorizeServingOff uid src again proof)
+            | v => pure v
+          match verdict with
+          | .refuse why =>
+            IO.eprintln s!"[flare-operator] serving off {pod} refused ({why}; from {src.getD "?"}); nothing changed"
+            return false
+          | .needsProof =>
+            IO.eprintln s!"[flare-operator] serving off {pod} refused (the pod is not stopping: not Terminating, no stop marker; from {src.getD "?"}); nothing changed"
+            return false
+          | .allow => pure ()
+          stoppingPodsRef.modify fun l => if l.contains (pod, uid) then l else (pod, uid) :: l
+          -- the label comes off and the removal is confirmed by a read back
+          -- (the patch went through AND the pod with this UID shows no
+          -- label), retried a few times; only a confirmed removal is
+          -- answered OK. Otherwise the reply is not OK (the preStop then
+          -- fails readiness itself and drains; the label stays until the
+          -- operator's next pass removes it). The handover wait and the
+          -- Service re-pointing below still happen: a Terminating master's
+          -- partition Service must name the new master whatever the label.
+          let hookT0 ← IO.monoMsNow
+          let labelManaged ← nodeReplacementEnabled
+          let mut labelOff := false
+          if labelManaged then
+            -- TEST SEAM (FLARE_TEST_SERVING_LABEL_FAIL_FILE, unset in
+            -- production): while the named file exists the label patch
+            -- fails as an API error would
+            let seamFail ← match ← IO.getEnv "FLARE_TEST_SERVING_LABEL_FAIL_FILE" with
+              | some f => System.FilePath.pathExists f
+              | none => pure false
+            let mut lastErr := ""
+            for i in [0:ServingGate.servingOffLabelAttempts] do
+              if labelOff then break
+              if i > 0 then IO.sleep ServingGate.servingOffLabelRetryMs.toUInt32
+              let r ← if seamFail then pure (Except.error "TEST SEAM: FLARE_TEST_SERVING_LABEL_FAIL_FILE is present")
+                else Bridge.markServingStopped pod ns uid
+              match r with
+              | .error e => lastErr := e
+              | .ok _ =>
+                match ← Bridge.servingLabelConfirmedOff pod ns uid with
+                | .ok true => labelOff := true
+                | .ok false => lastErr := "the label is still on after the patch"
+                | .error e => lastErr := s!"read back: {e}"
+            if labelOff then
+              IO.eprintln s!"[flare-operator] serving label cleared on {pod} and confirmed by a read back (its flared announced it is stopping)"
+            else
+              IO.eprintln s!"[flare-operator] serving label of {pod} NOT confirmed off after {ServingGate.servingOffLabelAttempts} tries ({lastErr}); the reply is not OK, the next pass removes it"
+          -- the preStop makes readiness fail only after this reply. A master
+          -- that is Terminating is still the one its partition Service names
+          -- until its ordered handover has moved the master: failing readiness
+          -- before that leaves the Service with no endpoint, and every client
+          -- that connects between then and the Service's re-pointing is
+          -- refused (CONNERR; local kind 2026-12-11: errors from the close of
+          -- the master-absent window for ~3 s). So the reply waits for the
+          -- handover (bounded), points the Service at the new master, and only
+          -- then answers.
+          let isMasterOf : FlareClusterState → Bool := fun st =>
+            st.partitionMap.any fun (_, part) => match part.master with
+              | some k => match st.lookupNode k with
+                | some n => extractPodName n.serverName == pod
+                | none => false
+              | none => false
+          if isMasterOf (← stateRef.get) then
+            let terminating := match ← Bridge.listFlaredPodsE crName ns with
+              | .ok ps => ps.any fun p => p.name == pod && p.terminating
+              | .error _ => false
+            if terminating then
+              let t0 := hookT0
+              while (← IO.monoMsNow) - t0 < ServingGate.servingOffHandoverWaitMs && isMasterOf (← stateRef.get) do
+                IO.sleep 250
+              IO.eprintln s!"[flare-operator] serving off {pod}: its ordered handover {if isMasterOf (← stateRef.get) then "did not finish" else "finished"} after {(← IO.monoMsNow) - t0} ms; the partition Service is pointed at the current master before the reply"
+          ensureServiceRouting (← stateRef.get) crName ns
+          return ServingGate.servingOffAnswer labelManaged labelOff
+        registrationHookRef.set fun serverName => do
+          -- a flared that registers is starting: its pod leaves the clients'
+          -- Service at once (before flared listens), not at the next pass
+          let pod := extractPodName serverName
+          -- the restarted flared is a new process: an earlier stop announcement ends
+          stoppingPodsRef.modify (·.filter (·.1 != pod))
+          if !(← nodeReplacementEnabled) then return
+          match ← Bridge.clearServingLabel pod ns with
+          | .ok _ => IO.eprintln s!"[flare-operator] serving label cleared on {pod} (its flared is registering)"
+          | .error e => IO.eprintln s!"[flare-operator] serving label of {pod} not cleared at registration ({e}); the next pass removes it"
         startServerFromRefs port stateRef crdRef
       catch e =>
         IO.eprintln s!"[flare-operator] TCP server error: {e}"
@@ -5416,16 +6011,37 @@ def main (args : List String) : IO Unit := do
     let r ← renewOutcome leaseName ns identity
     if r == .renewed then lastRenewOkRef.set (← IO.monoMsNow)
     pure r
+  -- TEST SEAM (FLARE_TEST_PRESEND_BARRIER dir, file `keeper-hold`; unset in
+  -- production: one getEnv per tick): while the file exists the KEEPER's
+  -- renewal check is skipped (reported as renewed, no API call), so a test
+  -- that changes the lease while a pass is held at the pre-send barrier lets
+  -- the resumed pass be the first to see it. The reconcile loop's own check
+  -- is untouched.
+  let keeperHeld : IO Bool := do
+    match ← IO.getEnv "FLARE_TEST_PRESEND_BARRIER" with
+    | none => pure false
+    | some dir => (System.FilePath.mk dir / "keeper-hold").pathExists
+  let keeperTickRenew : IO LeaseKeeper.Renewal := do
+    if ← keeperHeld then pure .renewed else keeperRenew
+  -- Clean SIGTERM (LeaseKeeper, "Clean shutdown"): see startCleanShutdown
+  let releasingRef ← IO.mkRef false
+  let releaseAndExit ← startCleanShutdown healthStatus releasingRef leaseName ns identity
+  let keeperLost : String → IO Unit := fun why => do
+    -- the release (which clears the holder) is the loop's own doing
+    if ← releasingRef.get then pure () else stepDownAndExit why
   let _ ← IO.asTask (prio := .dedicated) do
     try
-      LeaseKeeper.run keeperRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
-        (pure false) stepDownAndExit leaseMs (leaseMs / 3) passDeadlineMs (← lastRenewOkRef.get)
+      LeaseKeeper.run keeperTickRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
+        releasingRef.get keeperLost leaseMs (leaseMs / 3) passDeadlineMs (← lastRenewOkRef.get)
     catch e =>
       IO.eprintln s!"[flare-operator] lease keeper error: {e}"
       stepDownAndExit "the lease keeper stopped"
 
   -- Reconcile loop
   while true do
+    -- a pass boundary: a clean SIGTERM was seen (no pass is running here)
+    if LeaseKeeper.termWatch 0 LeaseKeeper.termBoundMs (← Sigterm.requested) == .release then
+      releaseAndExit
     -- Renew lease each iteration; a failed renew is not a loss while the last
     -- accepted one is younger than the lease (the keeper renews between)
     let r ← keeperRenew
@@ -5481,6 +6097,7 @@ def main (args : List String) : IO Unit := do
     -- handover (handoverWakeRef)
     for _ in [0:sleepMs / 100] do
       if (← handoverWakeRef.modifyGet fun w => (w, false)) then break
+      if ← Sigterm.requested then break
       IO.sleep 100
       if !(← leftActiveRef.get).isEmpty then break
 

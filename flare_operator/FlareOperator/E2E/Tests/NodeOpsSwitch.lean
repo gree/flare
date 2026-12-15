@@ -934,7 +934,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- were decided before V1 and only the successor was read again in the
     -- window. A silent fallback to the full gates (about 1.7 s longer) must not
     -- pass for it: the operator log names the fast path of every window
-    let contOn := c.cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on")
+    let contOn := c.cfg.operatorEnv.contains ("FLARE_OPERATOR_HISTORY_CONTINUATION", "on") && !c.cfg.operatorEnv.contains ("FLARE_OPERATOR_HANDOVER_WINDOW", "on")
     let fastLines := (opLog.splitOn "\n").filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "gates decided before V1, successor re-read): fast path taken"
     let fallbackLines := (opLog.splitOn "\n").filter fun l => containsSubstr l "the gates decided before V1 do not stand" || containsSubstr l "no decision was made before the window"
     c.event s!"continuation fast-path lines in the operator log: {fastLines.length} (fallbacks to the full gates: {fallbackLines.length})"

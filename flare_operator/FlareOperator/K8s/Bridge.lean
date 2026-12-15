@@ -511,7 +511,7 @@ def casPersistNodeMap (cmName ns data : String) : IO (Except String Unit) := do
     patchIf := fun rv d =>
       patchConfigMap cmName ns [
         Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
-        Lean.Json.mkObj [("op", "replace"), ("path", "/data/nodeMap"), ("value", Lean.Json.str d)]]
+        Lean.Json.mkObj [("op", "add"), ("path", "/data/nodeMap"), ("value", Lean.Json.str d)]]
     create := fun d => do
       let manifest := (Lean.Json.mkObj [
         ("apiVersion", "v1"), ("kind", "ConfigMap"),

@@ -1285,11 +1285,14 @@ def statusWriteSeam (site : HandoverDrive.SeamSite) (xs : List Handover.Entry) :
       pure (some (z, x))
     | none => pure none
 
-/-- The pods a derived discard goes to besides the entry's own: every flared pod
-    of the list that is not terminating (a terminating pod takes its pending
-    record with it). -/
-def discardPodKeys (pods : List Bridge.PodInfo) : List String :=
-  (pods.filter fun p => !p.terminating).map (·.toNodeKey)
+/-- The pods a derived discard goes to besides the entry's own: every non-terminating
+    pod of the list that is a copy of the partition (a terminating pod takes its
+    pending record with it; other partitions' pods never held one). -/
+def discardPodKeys (pods : List Bridge.PodInfo) (st : FlareClusterState) (partition : Nat) : List String :=
+  let slaves := match st.partitionMap.find? (fun (i, _) => i == partition) with
+    | some (_, part) => part.slaves
+    | none => []
+  (pods.filter fun p => !p.terminating && slaves.contains p.toNodeKey).map (·.toNodeKey)
 
 /-- `history discard` of the derived handover id `hid` (P-A: no ledger field
     names it) on `keys`, in parallel. True = every one answered with a result
@@ -1305,7 +1308,8 @@ def discardDerived (ns hid : String) (keys : List String) : IO Bool := do
   for (k, r) in rs do
     let res := r.bind HandoverDrive.historyResult
     IO.eprintln s!"[flare-operator] HISTORY CONTINUATION: discard {hid} on {k}: {res.getD "unreadable"} (derived handover id)"
-    if res.isSome then now := now ++ [k]
+    -- only an answer that says the record is gone confirms (`failed:*` and an unreadable reply do not)
+    if res.any (fun v => v == "discarded" || v == "already" || v == "refused:no_pending" || v == "refused:other_handover") then now := now ++ [k]
   derivedDiscardRef.modify fun l => (hid, now.eraseDups) :: l.filter (·.1 != hid) |>.take 64
   return keys.all now.contains
 
@@ -1419,7 +1423,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
             if retryDue0 && contOn then
               let hid := HandoverDrive.derivedHid pe
               let confirmed := (← derivedDiscardRef.get).lookup hid |>.any fun ks =>
-                (HandoverDrive.derivedDiscardTargets pe (discardPodKeys pods)).all ks.contains
+                (HandoverDrive.derivedDiscardTargets pe (discardPodKeys pods state0 pe.partition)).all ks.contains
               pure (HandoverDrive.nextAttemptMayStart cfg pe confirmed now)
             else pure true
           | none => pure true
@@ -1706,7 +1710,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         let _ ← winCommit (.drop e.partition e.successor)
         -- (P-A) the records a prepare of this attempt may have left go
         if HandoverDrive.derivedDiscardDue contOn e then
-          let _ ← discardDerived ns (HandoverDrive.derivedHid e) (HandoverDrive.derivedDiscardTargets e (discardPodKeys pods))
+          let _ ← discardDerived ns (HandoverDrive.derivedHid e) (HandoverDrive.derivedDiscardTargets e (discardPodKeys pods st e.partition))
         continue
       -- nothing was sent and the old master's pod is gone or replaced: the
       -- failover of this pass decides, with the successor no longer held
@@ -2200,6 +2204,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: promoting map commit (gates decided before V1, successor re-read): fast path taken"
                   pure d
                 | none => pure false
+              -- the gates decided before V1 left an intent pending: a commit that did not use it drops it first
+              if !fastDone then let _ ← winCommit (.drop e1.partition e1.successor)
               let ok ← if fastDone then pure true else
                 stepTimed s!"HANDOVER p{e.partition}" "V2 promotion commit (gates)" <|
                   commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
@@ -2210,6 +2216,8 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: V2 committed as v{after.nodeMapVersion} (promotion gates passed); it goes to the prepared replicas first"
                 e1 := Handover.recordSent e1 after.nodeMapVersion
                 justCommitted := true
+                -- the gate sees this V2 (unrecorded until a confirmed write) before any other entry sends
+                handoverRef.modify fun l => Handover.upsert l e1
               else
                 IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the promotion of {e1.successor} was REFUSED by the promotion gates (before any replica committed): {(← promotionRefusalRef.get).trim.replace "[flare-operator] " ""} (gate ok={ok}, promoted={promoted}, attempt {e1.attempt}, hid {e1.hid})"
                 discardHistory ns hid (e1.successor :: e1.prepared.map (·.1))
@@ -2397,6 +2405,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: promoting map commit (gates decided before V1, successor re-read): fast path taken"
             pure done
           else pure false
+        if !fastDone && !seamRefuse && e1.gen == 0 then let _ ← winCommit (.drop e1.partition e1.successor)
         let ok ← if seamRefuse then pure false else if fastDone then pure true else
           stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
             commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
@@ -2493,7 +2502,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               -- reset; not confirmed on every pod = the entry waits (its pending
               -- record's own deadline ends the wait)
               let confirmed ← if contOn then
-                  discardDerived ns (HandoverDrive.derivedHid e1) (HandoverDrive.derivedDiscardTargets e1 (discardPodKeys freshPods))
+                  discardDerived ns (HandoverDrive.derivedHid e1) (HandoverDrive.derivedDiscardTargets e1 (discardPodKeys freshPods st e1.partition))
                 else pure true
               if HandoverDrive.mayRestartAfterDemote cfg e1 confirmed now then
                 e1 := Handover.restartAfterDemote e1 succ now
@@ -2503,7 +2512,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- (B) a continuation's `promoting` entry whose V2 the ledger already names
       -- (the write of `committingReplicas` + V2 precedes the targeted send, the
       -- arm and every publish) is written AFTER its V2 full publish
+      let liveNowV := (← stateRef.get).nodeMapVersion
+      -- (only the recorded V2 itself: if the live map moved, the full send takes a new version and is written first)
       let afterV2 := HandoverDrive.writeAfterV2Publish contOn act e1 (← handoverDurableRef.get).entries
+        && HandoverDrive.fixedVersion true e1.v2 liveNowV == e1.v2
       if afterV2 then
         deferredV2 := deferredV2 ++ [e1.partition]
         IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the status write of promoting is made after the V2 publish (the ledger names V2 v{e1.v2.getD 0} already)"
@@ -2697,6 +2709,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- publish too — unless this tick also sends another entry's V1 / V1' (their
     -- record precedes their publish, and the tick's write carries it)
     let deferV2 := !deferredV2.isEmpty && v1Sent.isEmpty && vbSent.isEmpty
+      && (HandoverDrive.v2Unrecorded out.entries (← handoverDurableRef.get).entries).isEmpty
       && deferredV2.all fun p => v2Sent.any (·.1 == p)
     let postV2 := winV2 || deferV2
     if !postV2 && rebased.isNone && (out != before || (← handoverDirtyRef.get)) then
@@ -2909,7 +2922,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- repeated on later ticks until every pod confirmed)
     for x in discardDue do
       let hid := HandoverDrive.derivedHid x
-      let ok ← discardDerived ns hid (HandoverDrive.derivedDiscardTargets x (discardPodKeys pods))
+      let ok ← discardDerived ns hid (HandoverDrive.derivedDiscardTargets x (discardPodKeys pods (← stateRef.get) x.partition))
       if !ok then
         IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: the discard of the handover id {hid} is not confirmed on every pod yet; it is sent again next tick (the next attempt waits)"
     if !transit || now >= bound then break

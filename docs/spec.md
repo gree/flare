@@ -94,9 +94,13 @@ API cannot be reached.
        drain and cordon, rolling update and helm upgrade, operator and
        StatefulSet rolled together), in the switch configuration the
        deployment runs, on PVC and on tmpfs, per operation:
-       - hard line: every valid request (get, set, delete, a get that finds
-         no key included) gets its complete successful reply within **2 s**,
-         or the operation fails;
+       - hard line: for every valid request (get, set, delete, a get that
+         finds no key included) the web client observes its complete
+         successful reply within **2 s** of the request start (connect
+         included). An error reply, a close or a reset in a healthy planned
+         switch fails the operation however soon it comes, and so does any
+         request still unanswered at 2 s; only the network exceptions of c are
+         kept apart;
        - goal: the switch is as short as the protocol safely allows. A
          request that arrives while the partition has no master waits at most
          the master-absent window, so the window is the added delay to bound.
@@ -128,8 +132,15 @@ API cannot be reached.
        request waits for (a master to appear, a forward, a lock held by a map
        change) and also when the server it reached stops (an operator or
        flared stop). Inside flare the same W is counted from the request's
-       arrival at a server and bounds every wait there; no halt other than the
-       documented ones; the invariants above hold.
+       arrival at a server — the first byte of the request read from the
+       connection (for a kept-open connection, the first byte after the
+       previous reply, not the idle time before it) — and bounds every wait
+       there: the reads of the rest of the command line, header and body
+       (a slow or stalled client included), the dispatch, the wait for a
+       master, forwards and locks; no halt other than the documented ones;
+       the invariants above hold. (Implementation status: the waits after
+       the request is parsed are bounded in PR #245; the reads before and
+       during parsing and the `keys` forward are tracked separately.)
     c. The error replies a client may see because of a switch are
        `SERVER_ERROR no partition available` (a write: W ran out),
        `SERVER_ERROR read unavailable` (a read: W ran out; never a miss or an

@@ -72,14 +72,21 @@ public:
 	virtual uint64_t request_arrival_ms() const { return 0; }
 	virtual void release_request_deadline() { }
 	virtual bool request_deadline_expired() const { return false; }
-	// W of the request being tracked (0 = none). A terminal reply of a request
-	// that ran into its deadline is written with set_reply_deadline(arrival + W,
-	// floor): the time left, but at least floor_ms so a short error can still
-	// get out; a write that does not finish in it resets the connection
-	// (no byte accepted for W also resets it, for every reply of a tracked
-	// request). clear_reply_deadline() when the reply is out.
+	// W of the request being tracked (0 = none). W is strict: the client sees
+	// the reply or the end of the connection within W of its first byte. So W
+	// holds a reserve R (reply_reserve_ms) for the terminal error: the read /
+	// processing deadline of a request is arrival + W - R, and the terminal
+	// reply is written with set_reply_deadline(arrival + W): never beyond it,
+	// and a write that does not finish by then resets the connection whatever
+	// is left unsent. If W <= R there is no reserve (reply_reserve_for = 0):
+	// the deadline is arrival + W and the reset at arrival + W is the only end.
+	// (No byte accepted for W also resets it, for every reply of a tracked
+	// request; that progress bound is not a deadline.)
+	// clear_reply_deadline() when the reply is out.
+	static const int reply_reserve_ms = 50;
+	static int reply_reserve_for(int window_ms) { return window_ms > reply_reserve_ms ? reply_reserve_ms : 0; }
 	virtual int request_window_ms() const { return 0; }
-	virtual int set_reply_deadline(uint64_t until_ms, int floor_ms) { return 0; }
+	virtual int set_reply_deadline(uint64_t until_ms) { return 0; }
 	virtual void clear_reply_deadline() { }
 };
 

@@ -389,7 +389,8 @@ public:
 	void set_master_wait_ms(int ms) { this->_master_wait_ms = ms; };
 	int get_master_wait_ms() const { return this->_master_wait_ms; };
 	// the monotonic msec by which a client request that reached this node at
-	// o->arrival_ms() must be answered (arrival + W); 0 = W off, no limit
+	// o->arrival_ms() must be answered: arrival + W - R, R = the reserve of the
+	// terminal error (connection::reply_reserve_for); 0 = W off, no limit
 	uint64_t request_deadline(const op* o) const;
 	uint64_t get_map_generation();
 	// wait until the map generation moves past `seen` or the monotonic

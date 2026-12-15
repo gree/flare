@@ -615,6 +615,15 @@ namespace test_op_set
 			}
 		};
 
+		// Tolerance of the "<= W" assertions, the only one: the client takes t0
+		// before its first byte is written and the server stamps the arrival after
+		// it is read, so the server's W ends this much later than t0 + W: the
+		// loopback delivery (~0.1 ms), the wake of the polling server thread and
+		// the poll granularity (1 ms) are each well under 10 ms, so 20 ms covers
+		// them with a 2x margin. It is not a slack for the server's own work:
+		// the reserve R (50 ms) is inside W.
+		const uint64_t sched_tol_ms = 20;
+
 		// the client sees the end of the connection (reset / hangup) without reading
 		uint64_t wait_connection_end(int fd, int timeout_ms, bool& ended)
 		{
@@ -661,14 +670,39 @@ namespace test_op_set
 		const uint64_t took = mono_ms() - t0;
 		cut_assert_true(ended);
 		cut_assert_true(out.find("SERVER_ERROR request timeout") != string::npos, cut_message("got '%s'", out.c_str()));
-		cut_assert_operator(took, >=, (uint64_t)700);
-		cut_assert_operator(took, <, (uint64_t)(800 + 1200), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)took));
+		// the read deadline is arrival + W - R, so the error is not early either
+		cut_assert_operator(took, >=, (uint64_t)(800 - connection::reply_reserve_ms - 20));
+		cut_assert_operator(took, <=, 800 + sched_tol_ms, cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)took));
 	}
 
-	void test_client_that_stops_reading_is_cut_within_w_of_its_request()
+	void test_client_observes_the_end_within_w_when_w_is_not_above_the_reserve()
+	{
+		// W <= R: no reserve, the deadline is arrival + W and the reset at
+		// arrival + W is the only end: the error may not get out, the end does
+		const int w = connection::reply_reserve_ms - 10;
+		cut_assert_equal_int(0, connection::reply_reserve_for(w));
+		tcp_pair pair(0, 0);
+		cut_assert_operator(pair.sfd, >=, 0);
+		reply_server srv(reply_server::stalled_body, w, 0, pair.sfd);
+		pair.sfd = -1;
+		const uint64_t t0 = mono_ms();
+		const string head = " key 0 0 10\r\n";
+		cut_assert_operator(write(pair.cfd, head.data(), head.size()), >, 0);
+		string out;
+		const bool ended = read_to_end(pair.cfd, out, 6000);
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_true(ended);
+		cut_assert_operator(took, <=, (uint64_t)w + sched_tol_ms, cut_message("client saw the end after %llu ms (W %d)", (unsigned long long)took, w));
+	}
+
+	void test_client_that_stops_reading_a_normal_reply_is_cut_by_the_progress_bound()
 	{
 		// a tiny receive / send buffer and an 8 MB reply: the reply cannot be
-		// taken, the server must close on its own (a reset the client sees)
+		// taken, the server must close on its own (a reset the client sees).
+		// The bound of a normal reply is "no byte accepted for W", counted from
+		// the moment the send buffer is full: it is not a deadline from the
+		// request, so only the upper bound W + the server's work (here the
+		// request read and the buffer fill, well under 500 ms) is asserted.
 		tcp_pair pair(4096, 4096);
 		cut_assert_operator(pair.sfd, >=, 0);
 		reply_server srv(reply_server::big_normal_reply, 800, 8 * 1024 * 1024, pair.sfd);
@@ -680,14 +714,16 @@ namespace test_op_set
 		const uint64_t t1 = wait_connection_end(pair.cfd, 6000, ended);
 		cut_assert_true(ended);
 		cut_assert_operator(t1 - t0, >=, (uint64_t)700);
-		cut_assert_operator(t1 - t0, <, (uint64_t)(800 + 1500), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
+		cut_assert_operator(t1 - t0, <, (uint64_t)(800 + 500), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
 		pthread_join(srv.th, NULL);
 		srv.started = false;
 		cut_assert_equal_int(-1, srv.write_result);
 	}
 
-	void test_terminal_error_to_a_client_that_stops_reading_is_cut_within_w_of_its_request()
+	void test_terminal_error_to_a_client_that_stops_reading_is_reset_within_w_of_its_request()
 	{
+		// the send is blocked (tiny buffers, 8 MB error text, the client never
+		// reads): the write deadline is arrival + W, nothing past it
 		tcp_pair pair(4096, 4096);
 		cut_assert_operator(pair.sfd, >=, 0);
 		reply_server srv(reply_server::big_terminal_reply, 800, 8 * 1024 * 1024, pair.sfd);
@@ -699,7 +735,7 @@ namespace test_op_set
 		const uint64_t t1 = wait_connection_end(pair.cfd, 6000, ended);
 		cut_assert_true(ended);
 		cut_assert_operator(t1 - t0, >=, (uint64_t)700);
-		cut_assert_operator(t1 - t0, <, (uint64_t)(800 + 1500), cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
+		cut_assert_operator(t1 - t0, <=, 800 + sched_tol_ms, cut_message("client saw the end after %llu ms (W 800)", (unsigned long long)(t1 - t0)));
 	}
 
 	void test_normal_reply_reaches_the_client_well_within_w()
@@ -715,6 +751,7 @@ namespace test_op_set
 		cut_assert_true(read_to_end(pair.cfd, out, 6000));
 		const uint64_t took = mono_ms() - t0;
 		cut_assert_equal_string("END\r\n", out.c_str());
+		cut_assert_operator(took, <=, (uint64_t)(2000 - connection::reply_reserve_ms), cut_message("reply after %llu ms (W 2000)", (unsigned long long)took));
 		cut_assert_operator(took, <, (uint64_t)500, cut_message("reply after %llu ms (W 2000)", (unsigned long long)took));
 	}
 

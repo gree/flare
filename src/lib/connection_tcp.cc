@@ -209,15 +209,15 @@ void connection_tcp::_stamp_request_arrival() {
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	this->_request_arrival_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 	if (this->_request_window_ms > 0 && this->_deadline_ms == 0) {
-		this->_deadline_ms = this->_request_arrival_ms + (uint64_t)this->_request_window_ms;
+		// arrival + W - R: the rest of W is the reserve of the terminal error
+		this->_deadline_ms = this->_request_arrival_ms + (uint64_t)(this->_request_window_ms - connection::reply_reserve_for(this->_request_window_ms));
 	}
 }
 
-int connection_tcp::set_reply_deadline(uint64_t until_ms, int floor_ms) {
-	const uint64_t now = monotonic_ms_now();
-	const uint64_t left = until_ms > now ? until_ms - now : 0;
-	const uint64_t budget = max<uint64_t>(left, (uint64_t)(floor_ms > 0 ? floor_ms : 0));
-	this->_write_deadline_ms = now + budget;
+// the hard end of a client reply: no floor, nothing past until_ms (an
+// until_ms already passed resets the connection at the first write)
+int connection_tcp::set_reply_deadline(uint64_t until_ms) {
+	this->_write_deadline_ms = until_ms > 0 ? until_ms : 1;
 	this->_reply_bound = true;
 	return 0;
 }

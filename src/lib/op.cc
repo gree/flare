@@ -211,7 +211,7 @@ int op::_send_terminal_result(result r, const char* message) {
 	}
 	const uint64_t from_connection = this->_connection->request_arrival_ms();
 	const uint64_t arrival = from_connection > 0 ? from_connection : this->_arrival_ms;
-	this->_connection->set_reply_deadline(arrival + (uint64_t)window, op::reply_floor_ms);
+	this->_connection->set_reply_deadline(arrival + (uint64_t)window);
 	const int ret = this->_send_result(r, message);
 	this->_connection->clear_reply_deadline();
 	return ret;

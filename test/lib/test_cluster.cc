@@ -617,7 +617,7 @@ namespace test_cluster
 		st(&a.done, 0);
 		run_ppw(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
-		cut_assert(a.ms >= 350 && a.ms < 2000, cut_message("failed after %ld ms (bound 400)", a.ms));
+		cut_assert(a.ms >= 300 && a.ms < 2000, cut_message("failed after %ld ms (bound 400 - R 50)", a.ms));
 		cut_assert_equal_int(1, (int)(stats_object->get_master_waits_timeout() - timeout0));
 		// without W (0) it fails at once, as before
 		cluster.set_master_wait_ms(0);
@@ -714,7 +714,7 @@ namespace test_cluster
 		st(&a.done, 0);
 		run_ppr(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_deadline, a.result);
-		cut_assert(a.ms >= 350 && a.ms < 2000, cut_message("failed after %ld ms (bound 400)", a.ms));
+		cut_assert(a.ms >= 300 && a.ms < 2000, cut_message("failed after %ld ms (bound 400 - R 50)", a.ms));
 		cluster.set_master_wait_ms(0);
 		run_ppr(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);

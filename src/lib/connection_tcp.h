@@ -217,7 +217,7 @@ public:
 	int get_write_progress_timeout_ms() const { return this->_write_progress_timeout_ms; };
 	virtual int set_write_deadline_from_now(int ms);
 	virtual int request_window_ms() const { return this->_request_tracking ? this->_request_window_ms : 0; };
-	virtual int set_reply_deadline(uint64_t until_ms, int floor_ms);
+	virtual int set_reply_deadline(uint64_t until_ms);
 	virtual void clear_reply_deadline();
 
 	int get_errno() const { return this->_errno; };

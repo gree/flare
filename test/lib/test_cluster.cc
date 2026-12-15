@@ -1284,6 +1284,7 @@ namespace test_cluster
 		cluster_test cluster(_tmp_dir);
 		cluster._type = cluster::type_node;
 		cluster.set_master_wait_ms(800);
+		cluster.set_proxy_concurrency(1);	// a forward picks one of the proxy threads (0 = none: key_hash % 0)
 		uint64_t ver = cluster.get_node_map_version() + 10;
 		vector<cluster::node> v;
 		v.push_back(mk("127.0.0.1", bh.port, cluster::role_master, cluster::state_active, 0));
@@ -1353,6 +1354,7 @@ namespace test_cluster
 		cluster_test cluster(_tmp_dir);
 		cluster._type = cluster::type_node;
 		cluster.set_master_wait_ms(5000);
+		cluster.set_proxy_concurrency(1);	// a forward picks one of the proxy threads (0 = none: key_hash % 0)
 		uint64_t ver = cluster.get_node_map_version() + 10;
 		vector<cluster::node> v;
 		v.push_back(mk("127.0.0.1", fm.port, cluster::role_master, cluster::state_active, 0));

@@ -2719,16 +2719,17 @@ private def eventsWithObject (c : Ctx) (reason : String) : IO (List (String × S
       | t :: k :: n :: rest => if t.trim.isEmpty then none else some (t.trim, k.trim, n.trim, String.intercalate "|" rest)
       | _ => none
 
-/-- The memory the flared container may use on the lowest-memory path of the suite: 288Mi (request 256Mi). The
+/-- The memory the flared container may use on the lowest-memory path of the suite: 272Mi (request 256Mi). The
     prewarm's floor is 256 MiB (`kPrewarmMemFloorBytes`) of free memory — the smaller of the host's MemFree and
     the cgroup's `memory.max - memory.current` — so a container whose headroom is below 256 MiB has `budget = 0`
-    and the prewarm ends `not warmed (free-memory floor)`. With a 288Mi limit that holds whenever flared's own
-    usage (anonymous memory, the page cache of its data dir counted in) is above 32 MiB, which is checked on
+    and the prewarm ends `not warmed (free-memory floor)`. With a 272Mi limit that holds whenever flared's own
+    usage (anonymous memory, the page cache of its data dir counted in) is above 16 MiB, which is checked on
     both pods before the handover (a precondition, not assumed). -/
-def lowMemLimit : String := "288Mi"
+-- 288Mi left 257 MiB of headroom (flared used ~31 MiB, E2E 49487028577): 272Mi leaves ~241 MiB at that use
+def lowMemLimit : String := "272Mi"
 
 /-- P1 (review of 147d482a): the successor prewarm's free-memory-floor path, end to end. A pair whose flared
-    containers have a 288Mi limit (headroom below the 256 MiB floor, measured on both pods first), a PVC data dir
+    containers have a 272Mi limit (headroom below the 256 MiB floor, measured on both pods first), a PVC data dir
     and SST files on both (a 1 MB write buffer and a 4 MB pre-fill: without files a prewarm ends `no_files`,
     which is another reason), then `kubectl delete pod` of the master under the client-like load. Held: the
     switch verdict of S1 (0 write errors, 0 acknowledged writes missing, the 2 s client-latency ceiling, the
@@ -2800,7 +2801,7 @@ def prewarmMemoryFloorTest (c : Ctx) : IO TestResult := do
       fails := fails ++ [s!"flare_operator_prewarm_total\{result=\"not_warmed\",reason=\"memory_floor\"} did not increase ({floorBefore} -> {after})"]
   return if fails.isEmpty then .pass else .fail (String.intercalate "; " fails)
 
-/-- node-ops-switch-prewarm-memory-floor: a PVC data dir, a 288Mi flared limit, a 1 MB write buffer (SST files
+/-- node-ops-switch-prewarm-memory-floor: a PVC data dir, a 272Mi flared limit, a 1 MB write buffer (SST files
     from a small pre-fill). -/
 def prewarmMemoryFloorSuite : TestSuite :=
   let cfg := { cfgOf "node-swp-lowmem" false true with
@@ -2815,7 +2816,7 @@ def prewarmMemoryFloorSuite : TestSuite :=
       cleanupCluster cfg
     onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
-    tests := [{ name := "(P1) kubectl delete pod of the MASTER while the successor's container headroom is below the 256 MiB prewarm floor (PVC data dir, 288Mi limit), under a client-like load: the log, the Event FlarePrewarmNotWarmed (Warning) and flare_operator_prewarm_total{not_warmed, memory_floor} say not warmed (free-memory floor); 0 write errors, 0 acknowledged writes missing, the 2 s verdict; the successor is not OOM-killed",
+    tests := [{ name := "(P1) kubectl delete pod of the MASTER while the successor's container headroom is below the 256 MiB prewarm floor (PVC data dir, 272Mi limit), under a client-like load: the log, the Event FlarePrewarmNotWarmed (Warning) and flare_operator_prewarm_total{not_warmed, memory_floor} say not warmed (free-memory floor); 0 write errors, 0 acknowledged writes missing, the 2 s verdict; the successor is not OOM-killed",
                 run := prewarmMemoryFloorTest c }] }
 
 /-- The replica that keeps its copy must keep FOLLOWING across the handover

@@ -187,6 +187,25 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("latency: an ACKNOWLEDGED request over 2 s is never exempt, whatever the exemption",
               (latencyJudge "svc" lres2 (some exNp)).2.2.isSome
                 && (latencyJudge "svc" lres2 (some { label := "any", anyError := true })).2.2.isSome)]
+  -- the error bound of the cut scenarios (gate, abortexhaust; review of 0441c02c, P1)
+  let mkErr := fun (reply : String) (t0 dur : Nat) =>
+    ({ w := 0, n := 0, key := "k", value := "v", reply, t0, t1 := t0 + dur, peer := "p", m0 := t0, m1 := t0 + dur } : LoadRec)
+  let rule : FaultErrorRule := { caps := cutScenarioErrorCaps, fromUs := 100000000, toUs := 300000000 }
+  let fOk : LoadResult := { recs := [mkErr "STORED" 90000000 1000, mkErr "SERVER_ERROR_no_partition_available" 110000000 20000000,
+                                      mkErr "CONNERR" 200000000 1000, mkErr "TIMEOUT" 290000000 30030000], windows := [] }
+  r := r ++ [("fault errors: allowed kinds within their waits and inside the fault window pass (an ACK before the cut is not an error)",
+              (faultErrorViolation rule fOk).isNone
+                && containsSubstr (faultErrorLine "svc" fOk) "3 error reply(ies)")]
+  r := r ++ [("fault errors: a kind outside the allowed list fails",
+              (faultErrorViolation rule { recs := [mkErr "SERVER_ERROR_x" 150000000 1000], windows := [] }).any (containsSubstr · "outside the allowed"))]
+  r := r ++ [("fault errors: each kind is held to its own wait (no_partition_available 21 s, CONNERR 2 s, TIMEOUT 31 s)",
+              (faultErrorViolation rule { recs := [mkErr "SERVER_ERROR_no_partition_available" 150000000 21500000], windows := [] }).isSome
+                && (faultErrorViolation rule { recs := [mkErr "CONNERR" 150000000 2500000], windows := [] }).isSome
+                && (faultErrorViolation rule { recs := [mkErr "TIMEOUT" 150000000 31500000], windows := [] }).isSome
+                && (faultErrorViolation rule { recs := [mkErr "TIMEOUT" 150000000 30030000], windows := [] }).isNone)]
+  r := r ++ [("fault errors: an error sent before the injection or after the scenario ended fails",
+              (faultErrorViolation rule { recs := [mkErr "CONNERR" 99000000 1000], windows := [] }).any (containsSubstr · "outside the fault window")
+                && (faultErrorViolation rule { recs := [mkErr "CONNERR" 301000000 1000], windows := [] }).any (containsSubstr · "outside the fault window"))]
   let lres3 : LoadResult := { recs := [mkLat "SERVER_ERROR x" 20000000], windows := [] }
   r := r ++ [("latency: an error of another kind is not exempt; anyError exempts every error kind",
               (latencyJudge "svc" lres3 (some exNp)).2.2.isSome && (latencyJudge "svc" lres3 (some { label := "any", anyError := true })).2.2.isNone)]

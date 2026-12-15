@@ -448,3 +448,7 @@ E2E 48923547627 (S-F4): A's re-handover (attempt 2) was refused by the generatio
   An acknowledged request must not wait longer than W = 20 s (fail); ACK loss 0 and the error-kind bounds are unchanged;
   every wait over 2 s is reported on the latency line with the class name (count, max). Adding a suite to the class is a
   one-line change of that list; there is no flag.
+  The cut scenarios without an error bound of their own (gate S5, abortexhaust S9) hold their error replies to
+  `cutScenarioErrorCaps`: only `no_partition_available` (wait ≤ W + 1 s), `CONNERR` (refused connect, ≤ 2 s) and
+  `TIMEOUT` (the client's deadline Tc = 30 s against an address the cut black-holes, ≤ 31 s), each sent between the cut
+  and the end of the scenario; the count follows from that window and is reported by kind.

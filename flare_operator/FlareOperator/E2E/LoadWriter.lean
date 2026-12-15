@@ -749,6 +749,52 @@ def latencyJudge (name : String) (res : LoadResult) (ex : Option LatencyExemptio
     | some k => s!"; fault-injection class {k.name}: waits over 2 s reported {over2.length} (max {over2.foldl max 0 / 1000}.{over2.foldl max 0 % 1000 / 100} ms), gated at {k.limitUs / 1000} ms"
   (st, st.latencyLine name exempt (ex.map (·.label) |>.getD "") (slowestRecs held.recs) ++ clsNote, st.latencyViolation name limit)
 
+/-- The error bound of a fault-injection suite whose error replies are left out of its 20 s latency gate
+    (decision 2026-12-15, option A: "errors within the existing bounds"; review of 0441c02c, P1): every error
+    reply must be of an allowed kind, wait no longer than that kind's bound, and be sent inside the fault
+    window (from the injection to the end of the scenario, wall-clock µs). The count is bounded by the
+    window (the writers' rate times its length) and reported. -/
+structure FaultErrorRule where
+  /-- allowed reply kinds (substring of the reply's first token) with the longest wait (µs) of each -/
+  caps : List (String × Nat)
+  fromUs : Nat
+  toUs : Nat
+
+/-- The error kinds of the switch suites' cut scenarios and their waits:
+    - `no_partition_available`: the write waited W = 20 s for a master and was refused (+1 s for the reply);
+    - `CONNERR`: the connect was refused (no listener on the address), an immediate failure: 2 s;
+    - `TIMEOUT`: the client's connect/reply deadline ran out against an address the cut black-holes; the writer's
+      deadline is the client timeout Tc = 30 s (decision 2026-10-26), no server-side wait (+1 s). -/
+def cutScenarioErrorCaps : List (String × Nat) :=
+  [("no_partition_available", 21000000), ("CONNERR", 2000000), ("TIMEOUT", 31000000)]
+
+private def errKindOf (r : LoadRec) : String := (r.reply.splitOn ":").headD r.reply
+
+/-- The error replies of a load against a fault rule: none when within it, else the first breach. -/
+def faultErrorViolation (rule : FaultErrorRule) (res : LoadResult) : Option String :=
+  let errs := res.recs.filter (!·.ack)
+  let capOf := fun (r : LoadRec) => (rule.caps.find? fun (k, _) => containsSubstr (errKindOf r) k).map (·.2)
+  match errs.find? (fun r => (capOf r).isNone) with
+  | some r => some s!"error kind {errKindOf r} (sent {wallClockUtc r.t0}) outside the allowed {rule.caps.map (·.1)}"
+  | none =>
+    match errs.find? (fun r => (capOf r).any (r.m1 - r.m0 > ·)) with
+    | some r => some s!"error {errKindOf r} (sent {wallClockUtc r.t0}) waited {(r.m1 - r.m0) / 1000} ms, beyond its bound {((capOf r).getD 0) / 1000} ms"
+    | none =>
+      match errs.find? (fun r => r.t0 < rule.fromUs || r.t0 > rule.toUs) with
+      | some r => some s!"error {errKindOf r} sent {wallClockUtc r.t0}, outside the fault window {wallClockUtc rule.fromUs} .. {wallClockUtc rule.toUs}"
+      | none => none
+
+/-- One line: the error replies by kind (count, longest wait). -/
+def faultErrorLine (name : String) (res : LoadResult) : String :=
+  let errs := res.recs.filter (!·.ack)
+  let kinds := errs.foldl (fun (acc : List (String × Nat × Nat)) r =>
+    let k := errKindOf r; let w := r.m1 - r.m0
+    match acc.find? (·.1 == k) with
+    | some _ => acc.map fun (k', c, m) => if k' == k then (k', c + 1, max m w) else (k', c, m)
+    | none => acc ++ [(k, 1, w)]) []
+  s!"fault errors {name}: {errs.length} error reply(ies) " ++
+    toString (kinds.map fun (k, c, m) => s!"{k} x{c} longest {m / 1000} ms")
+
 /-- The approved fault-injection class (decision 2026-12-15, option A), the ONE list: a suite whose
     scenario injects a cut, a forced abort / rollback, a save failure, an operator stop (lease takeover)
     or an API stall is not a healthy planned operation. Keyed by the scenario slug (every storage

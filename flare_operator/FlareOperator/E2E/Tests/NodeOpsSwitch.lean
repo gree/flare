@@ -1068,12 +1068,19 @@ def switchTest (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false) (error
     | some why => return .fail why
     | none => return .pass
 
+/-- Wall clock now, µs since the epoch (the writers' record times are wall clock on the same host); 0 when unreadable. -/
+def wallNowUs : IO Nat := do
+  let o ← IO.Process.output { cmd := "date", args := #["+%s%6N"] }
+  return if o.exitCode == 0 then o.stdout.trim.toNat?.getD 0 else 0
+
 /-- S5 / S9 (`gateTest`, `abortExhaustTest`): the master is cut from its replica ON PURPOSE (fault
     injection, no planned operation): the approved fault-injection class (`faultInjectionSuites`).
     The latency is reported (with the steady-state control; waits over 2 s counted with the class
-    name) and gated at W = 20 s; returns the violation, which the caller reports once its own log
+    name) and gated at W = 20 s; its error replies are held to
+    `cutScenarioErrorCaps` inside the fault window from `faultFromUs` (the cut) to now; returns the violation, which the caller reports once its own log
     verdict has passed. -/
-def judgeFaultLatency (c : Ctx) (name : String) (res? : Option LoadResult) (control : List (String × LoadStats)) : IO (Option String) := do
+def judgeFaultLatency (c : Ctx) (name : String) (res? : Option LoadResult) (control : List (String × LoadStats))
+    (faultFromUs : Nat := 0) : IO (Option String) := do
   match res? with
   | none =>
     c.event s!"latency {name}: the load log could not be read"
@@ -1087,6 +1094,15 @@ def judgeFaultLatency (c : Ctx) (name : String) (res? : Option LoadResult) (cont
     let (st, line, viol) := latencyJudge name res (some ex) (latencyClassOfTest c.test)
     c.event line
     c.art "latency.txt" line
+    -- the error replies left out above are held to the cut scenarios' error bound (review of 0441c02c, P1)
+    let errLine := faultErrorLine name res
+    c.event errLine
+    c.art "latency.txt" errLine
+    let toUs ← wallNowUs
+    if faultFromUs == 0 || toUs == 0 then
+      return some (unobservable s!"fault errors {name}: the fault window's wall-clock time could not be read")
+    if let some v := faultErrorViolation { caps := cutScenarioErrorCaps, fromUs := faultFromUs, toUs } res then
+      return some s!"FAULT ERRORS: {name}: {v}"
     if let some ctl := control.lookup name then
       let l := latencyIncrement name st ctl
       c.event l
@@ -1123,6 +1139,7 @@ def gateTest (c : Ctx) : IO TestResult := do
     if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .fail (notSetUp "the load did not start")
     let (_, _) ← observe c 10 (pure false)
     let rules := podCutRules (← kindNodes) p.master.ip p.replica.ip
+    let faultFromUs ← wallNowUs  -- the fault window opens with the cut
     let installed ← match ← installCuts rules with
       | .ok r => pure r
       | .error (why, part) => removeCuts part; return .fail (notSetUp s!"could not cut master <-> replica: {why}")
@@ -1133,7 +1150,7 @@ def gateTest (c : Ctx) : IO TestResult := do
       return !(ps.any fun q => q.uid == p.master.uid)
     removeCuts installed
     c.event s!"old master gone={gone}; cut removed"
-    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control
+    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control (faultFromUs := faultFromUs)
     let followed ← (try IO.FS.readFile logFile catch _ => pure "")
     let snap ← (try IO.FS.readFile (logFile ++ ".snap") catch _ => pure "")
     -- the longer of the two (both are the same log from its start)
@@ -1276,6 +1293,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
     if !(← c.startLoad "svc" (svcHost c) 4 200 (spread := true)) then return .fail (notSetUp "the write load did not start")
     let opLogs := fun (_ : Unit) => kubectlLogsLabel s!"app={c.cfg.operatorName}" ns 30000
     let rules := podCutRules (← kindNodes) p.master.ip p.replica.ip
+    let faultFromUs ← wallNowUs  -- the fault window opens with the cut
     let installed ← match ← installCuts rules with
       | .ok r => pure r
       | .error (why, part) => removeCuts part; return .fail (notSetUp s!"could not cut master <-> replica: {why}")
@@ -1305,7 +1323,7 @@ def abortExhaustTest (c : Ctx) : IO TestResult := do
         let l ← opLogs ()
         return containsSubstr l drainLine
     c.event s!"three aborts seen={used}; cut removed; one-map drain seen={done} {((← IO.monoMsNow) - tUsed) / 1000} s later"
-    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control
+    let latViol ← judgeFaultLatency c "svc" (← c.stopLoad "svc" 4 true) control (faultFromUs := faultFromUs)
     let l ← opLogs ()
     for x in (l.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "graceful drain") do c.art "operator-handover.txt" x
     -- order: the drain line comes after the third abort

@@ -1565,10 +1565,30 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   let leaseSeenRef ← IO.mkRef (none : Option Bridge.LeaseInfo)
   -- the ledger as the stored one says after a refused write (see casSave)
   let rebaseRef ← IO.mkRef (none : Option Handover.Ledger)
-  let casSave : Handover.Ledger → Handover.Entry → IO Bool := fun l x =>
-    -- inside the window the write (lease read, CAS, lease read) has the call deadline;
-    -- past it the step is not taken, as for a refused write
-    WindowApiLog.bounded "status write (CAS)" false do
+  -- the leadership epoch the window's earlier writes of this pass were made under
+  -- (none = no write yet): a reading of another epoch is never reused
+  let epochKnownRef ← IO.mkRef (none : Option Nat)
+  -- the write that has been sent and not answered (the CAS in flight), cleared when it answers
+  let casInFlightRef ← IO.mkRef (none : Option Handover.Entry)
+  -- the unknown outcome of a CAS (a timeout, or the call deadline) is read back and resolved
+  -- before the step goes on (condition 2): landed = the write was done and its reply was lost;
+  -- not landed = it was not (or a later write replaced it). Either way nothing is sent in this
+  -- tick for it, and the stored ledger is what the next tick starts from.
+  let resolveUnknownWrite : Handover.Ledger → Handover.Entry → String → IO Unit := fun l x why => do
+    let stored? ← match ← WindowApiLog.bounded "ledger read-back (unknown CAS)" (Except.error "deadline") (Bridge.readHandovers crName ns) with
+      | .ok (some st) => pure (some st)
+      | .ok none => pure (some ({} : Handover.Ledger))
+      | .error _ => pure none
+    match HandoverDrive.resolveUnknown stored? x with
+    | .unreadable =>
+      handoverDirtyRef.set true
+      IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: the {x.phase} write's outcome is unknown ({why}) and the ledger could not be read back; nothing is sent, the next tick reads it again"
+    | r =>
+      if let some st := stored? then
+        handoverDurableRef.set st
+        if r == .notLanded then rebaseRef.modify fun rb => some (HandoverDrive.rebaseLedger st (rb.getD l) x)
+      IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: the {x.phase} write's outcome was unknown ({why}); read back: {if r == .landed then "it landed (the reply was lost)" else "it did not land"}; nothing is sent in this tick"
+  let casSaveInner : Handover.Ledger → Handover.Entry → IO Bool := fun l x => do
     let no := fun (why : String) => do
       IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: {why}; the {x.phase} step is NOT taken this tick"
       pure false
@@ -1578,9 +1598,16 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- started are taken off; the read after this write still confirms the holder)
     let t0 ← IO.monoMsNow
     let seen ← leaseSeenRef.get
+    let knownEp ← epochKnownRef.get
+    let sig ← Sigterm.requested
+    -- the reading stands in only while this operator holds, the epoch is the one the window's
+    -- writes were made under, and the time left (minus skew and margin) exceeds the CAS bound
     let l1r ← match seen with
       | some li =>
-        if HandoverDrive.leaseReusable li.startedMs t0 then pure (Except.ok li)
+        let remSeen := HandoverDrive.leaseRemainingAt li.leaseDurationSeconds li.ageSeconds li.startedMs t0
+        if LeaseKeeper.mayAct sig
+            && HandoverDrive.leaseReuseAllowed identity li.holderIdentity li.expired knownEp li.transitions remSeen
+        then pure (Except.ok li)
         else Bridge.getLease leaseName ns
       | none => Bridge.getLease leaseName ns
     leaseSeenRef.set none
@@ -1594,8 +1621,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
         | some bound =>
           let ep := l1.transitions
           let stamp := fun (y : Handover.Entry) => if HandoverDrive.guarded true y then { y with leaderEpoch := ep } else y
-          match ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } ep bound with
+          casInFlightRef.set (some (stamp x))
+          let casRes ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } ep bound
+          casInFlightRef.set none
+          match casRes with
           | .error err =>
+            if HandoverDrive.casOutcomeUnknown err then resolveUnknownWrite l (stamp x) err
             -- a window entry's write is refused when the ledger's generation
             -- moved on: re-read it (never a blind retry) and, when it is larger
             -- than this entry's, this leader is superseded and stops
@@ -1634,6 +1665,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
               if HandoverDrive.leaseKept identity l2.holderIdentity l2.expired ep l2.transitions
                   (HandoverDrive.leaseRemainingAt l2.leaseDurationSeconds l2.ageSeconds l2.startedMs (← IO.monoMsNow)) then
                 epochRef.set ep
+                epochKnownRef.set (some ep)
                 leaseSeenRef.set (some l2)
                 -- confirmed: the ledger the API server holds is this one
                 handoverDurableRef.set { entries := l.entries.map stamp }
@@ -1643,6 +1675,19 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
                 handoverDirtyRef.set false
                 pure true
               else no "the lease or the leader epoch changed while the status was written"
+  -- inside the window the write (lease read, CAS, lease read) has the call deadline;
+  -- past it the step is not taken, as for a refused write. A CAS that was sent and
+  -- did not answer by then is an unknown outcome: it is read back and resolved here,
+  -- before the caller goes on (the call itself is left to finish; its `test` op
+  -- refuses a late landing over a later write)
+  let casSave : Handover.Ledger → Handover.Entry → IO Bool := fun l x => do
+    casInFlightRef.set none
+    let r ← WindowApiLog.bounded "status write (CAS)" false (casSaveInner l x)
+    if !r then
+      if let some w ← casInFlightRef.get then
+        casInFlightRef.set none
+        resolveUnknownWrite l w "the call deadline passed before the CAS answered"
+    pure r
   repeat
     if !first && immediate then
       immediate := false
@@ -1806,7 +1851,12 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- its terminating pod's exec is not paid for in every tick of the wait)
       -- the lease the entry's status writes will check is read beside them
       -- (a write that finds no reading < 1.5 s old reads it itself)
-      let leaseTask ← if HandoverDrive.leasePrefetch contOn e && (← leaseSeenRef.get).isNone then
+      let leaseTask ← if HandoverDrive.leasePrefetch contOn e && !(← do
+            -- a reading the write would reuse needs no second one beside the reads
+            match ← leaseSeenRef.get with
+            | some li => pure (HandoverDrive.leaseReuseAllowed identity li.holderIdentity li.expired (← epochKnownRef.get) li.transitions
+                (HandoverDrive.leaseRemainingAt li.leaseDurationSeconds li.ageSeconds li.startedMs (← IO.monoMsNow)))
+            | none => pure false) then
           some <$> IO.asTask (prio := .dedicated) (Bridge.getLease leaseName ns)
         else pure none
       -- a window entry that waits for its V2 commit (promoting, V2 not yet

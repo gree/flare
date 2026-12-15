@@ -402,9 +402,44 @@ private def digestResults : List (String × Bool) :=
     payloadDigest { s1 with nodeMapVersion := 9 } == payloadDigest s1)
   , ("digest: a fixed-size hex string", (payloadDigest s1).length == 32)]
 
+/-- the lease read before a status write, the unknown CAS, the overlap (reviewer conditions 1, 2, 4) -/
+private def leaseWriteResults : List (String × Bool) :=
+  let ok := fun (holder : String) (exp : Bool) (known : Option Nat) (ep : Nat) (rem : Int) =>
+    HandoverDrive.leaseReuseAllowed "me" holder exp known ep rem
+  let ent : Handover.Entry := { partition := 3, oldMaster := "a:1", successor := "b:1", phase := .committingReplicas }
+  let other : Handover.Entry := { ent with phase := .promoting }
+  [("lease reuse: allowed for the holder, same epoch, time left above CAS bound + skew + margin (7 s)",
+    ok "me" false (some 4) 4 7 && ok "me" false none 4 12)
+  , ("lease reuse: refused when the holder is another operator",
+    !ok "you" false (some 4) 4 12)
+  , ("lease reuse: refused when the lease is expired",
+    !ok "me" true (some 4) 4 12)
+  , ("lease reuse: refused when the leadership epoch (transitions) changed; the resourceVersion does not decide",
+    !ok "me" false (some 4) 5 12 && ok "me" false (some 4) 4 12)
+  , ("lease reuse: refused with short validity (6 s left: the CAS bound 4 + skew 1 + margin 1 is not exceeded)",
+    !ok "me" false (some 4) 4 6 && !ok "me" false (some 4) 4 0 && !ok "me" false (some 4) 4 (-3))
+  , ("lease reuse: an old reading is counted at its start, so a 8 s old reading of a 15 s lease (age 0) is too short, a 3 s old one is not",
+    !HandoverDrive.leaseReuseAllowed "me" "me" false none 1 (HandoverDrive.leaseRemainingAt 15 0 1000 9000)
+      && HandoverDrive.leaseReuseAllowed "me" "me" false none 1 (HandoverDrive.leaseRemainingAt 15 0 1000 4000))
+  , ("cas unknown: a timeout and the call deadline are unknown outcomes; a refusal and a read failure are not",
+    HandoverDrive.casOutcomeUnknown "handover CAS timed out after 4s (outcome unknown; re-read)"
+      && HandoverDrive.casOutcomeUnknown "handover CAS: deadline"
+      && !HandoverDrive.casOutcomeUnknown "handover CAS refused: the stored phase is ahead"
+      && !HandoverDrive.casOutcomeUnknown "handover CAS: the record could not be read (exit 1); nothing was written")
+  , ("cas unknown: read-back of the written entry resolves to landed (a lost response), another entry to not landed, no read to unreadable",
+    HandoverDrive.resolveUnknown (some { entries := [ent] }) ent == .landed
+      && HandoverDrive.resolveUnknown (some { entries := [{ ent with phase := .preparing }] }) ent == .notLanded
+      && HandoverDrive.resolveUnknown (some {}) ent == .notLanded
+      && HandoverDrive.resolveUnknown none ent == .unreadable
+      && HandoverDrive.resolveUnknown (some { entries := [other] }) ent == .notLanded)
+  , ("overlap: the lease read after a write runs beside the prepare only; never beside a commit, a send or a finish",
+    HandoverDrive.overlapAllowed .prepare && !HandoverDrive.overlapAllowed .send
+      && !HandoverDrive.overlapAllowed .finish && !HandoverDrive.overlapAllowed .none
+      && !HandoverDrive.overlapAllowed .sendTargeted)]
+
 set_option maxRecDepth 4096 in
 /-- Every check: (name, ok). -/
 def results : List (String × Bool) :=
-  accountResults ++ e2eScanResults ++ hintResults ++ intentResults ++ digestResults ++ crashResults
+  accountResults ++ e2eScanResults ++ hintResults ++ intentResults ++ digestResults ++ crashResults ++ leaseWriteResults
 
 end FlareOperator.UnitTestsWindowApi

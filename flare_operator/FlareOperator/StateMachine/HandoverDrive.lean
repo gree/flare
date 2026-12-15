@@ -104,6 +104,62 @@ def leaseReusable (startedMs nowMs : Nat) : Bool := nowMs < startedMs + leaseReu
 def leaseRemainingAt (dur ageSec startedMs nowMs : Nat) : Int :=
   (dur : Int) - ageSec - 1 - ((nowMs - startedMs + 999) / 1000 : Nat)
 
+-- ═══════════════════════════════════════════════════════════════════════
+-- the lease read before a status write, and the unknown outcome of the CAS
+-- (Issue flare-window-api-reduction; reviewer conditions 1, 2, 4)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- The allowance for the clock difference between this process's reading of
+    the lease and the lease's own renew time (s). -/
+def leaseSkewSec : Nat := 1
+
+/-- The margin kept on top of the CAS's own bound (s). -/
+def leaseReuseMarginSec : Nat := 1
+
+/-- The longest bound a CAS has (`casBound`: min(4 s, ...)). -/
+def casMaxBoundSec : Nat := 4
+
+/-- The most recent lease reading stands in for the read BEFORE a status write
+    only when (1) this operator is its holder and it is not expired, (2) the
+    leadership epoch (`leaseTransitions`; NOT the resourceVersion, which moves
+    on every renewal) is the one the window's earlier writes were made under
+    (`knownEpoch`; none = nothing written yet, the reading's own epoch is
+    taken), and (3) the time left at `nowMs` (`leaseRemainingAt`), minus the
+    clock-skew allowance and the margin, still exceeds the CAS's own bound.
+    Anything else: the lease is read fresh. -/
+def leaseReuseAllowed (identity holder : String) (expired : Bool) (knownEpoch : Option Nat) (epoch : Nat)
+    (remaining : Int) : Bool :=
+  holder == identity && !expired && knownEpoch.all (· == epoch)
+    && remaining - (leaseSkewSec : Int) - (leaseReuseMarginSec : Int) > (casMaxBoundSec : Int)
+
+/-- A failed CAS whose result is unknown: the call timed out, or the caller's
+    deadline passed before it answered (`deadline`). The ledger is read back
+    and the result resolved before anything else proceeds. -/
+def casOutcomeUnknown (err : String) : Bool :=
+  err.startsWith "handover CAS timed out" || err.startsWith "handover CAS: deadline"
+
+/-- What the read-back of an unknown write says. `landed`: the stored entry of
+    the partition is the one written (the write was done; the reply was lost);
+    `notLanded`: the stored entry is something else (the write did not happen,
+    or a later write replaced it); `unreadable`: nothing is known. -/
+inductive Resolved where
+  | landed | notLanded | unreadable
+  deriving Repr, BEq
+
+def resolveUnknown (stored? : Option Ledger) (written : Entry) : Resolved :=
+  match stored? with
+  | none => .unreadable
+  | some st =>
+    match Handover.find? st written.partition with
+    | some s => if s == written then .landed else .notLanded
+    | none => .notLanded
+
+/-- The lease read AFTER a write may run beside the next step only when that
+    step is idempotent, reversible, bound to hid/attempt and changes no
+    authority: the prepare. A commit, a V2 publish or anything else waits for
+    the read; its result is used only after the read succeeded. -/
+def overlapAllowed (next : Action) : Bool := next == .prepare
+
 /-- Which status writes one tick of the drive makes, in order, before the map
     it commits is published. Each is a record BEFORE the action it covers:
     `phase` before the promotion commit (the entry is promoting, V2 not yet

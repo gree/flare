@@ -6082,7 +6082,7 @@ def main (args : List String) : IO Unit := do
   let _ ← IO.asTask (prio := .dedicated) do
     try
       LeaseKeeper.run keeperTickRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
-        releasingRef.get keeperLost leaseMs (leaseMs / 5) passDeadlineMs (← lastRenewOkRef.get)
+        releasingRef.get keeperLost leaseMs (LeaseView.keeperPeriodMs leaseMs) passDeadlineMs (← lastRenewOkRef.get)
     catch e =>
       IO.eprintln s!"[flare-operator] lease keeper error: {e}"
       stepDownAndExit "the lease keeper stopped"

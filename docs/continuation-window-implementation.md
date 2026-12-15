@@ -89,3 +89,5 @@ late, failed or unknown answer). Test seams (`FLARE_TEST_LEASE_KEEPER_DIR`: `sto
 inert without their files; E2E `handover-window-lease-keeper` (K1–K4). The expected change of the
 `WINDOW TIMING API` account is that the `get lease` / `patch lease` rounds of the fences leave the
 window's rounds; the count is read from a measured run, not concluded from this note.
+
+Window API reduction (ledger token, lease-view formula): see docs/window-api-reduction.md §7 and §8.

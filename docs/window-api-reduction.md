@@ -136,3 +136,88 @@ E2E (not run here; `flare_e2e --list` only): the healthy switch suites report `W
 new fault suites `history-continuation-handover-load-v2crash-{after-v2-record,before-persist,after-persist,after-targeted-publish,after-full-publish}`
 (the operator process exits once at that point, `FLARE_TEST_V2_CRASH_FILE`) and `history-continuation-handover-load-hint-replaced`
 (a required participant answers as another pod, `FLARE_TEST_WINDOW_HINT_REPLACED_FILE`), CI group `node-ops-switch-hc-load-wapi`.
+
+## 7. The lease view: the budget as a formula, the lease duration and the keeper period
+
+Code: `StateMachine/LeaseView.lean` (`requiredMs`, `requiredForWindowMs`, `startPermille`, `keeperPeriodMs`,
+`takeoverWorstMs`, `renewsPerMinuteTenths`), `Bridge.holdLeaseNow` / `leaseFenceNow`, the keeper (`Operator/LeaseKeeper.lean`).
+Tests: `UnitTestsLeaseView` ("view formula: ...").
+
+A window skips the lease read and renew only while the keeper's view stands: its identity and epoch (`leaseTransitions`, the
+Lease's own counter) are the ones confirmed by a renew's response, `heldUntil` is counted from the START of that call, and
+the remainder is more than the requirement. Stale, unknown, failed, foreign or epoch-changed: the view does not stand and the
+fence reads and renews itself (before V1: the window is not opened on the view). Nothing extends the view but a confirmed
+renew; it is never used after `heldUntil`.
+
+**The requirement** (ms), for a window of `W`:
+
+    R(W) = A + B + S + M + W
+    A = 4000   one gated action (the status write's own bound)
+    B = 2000   one API call's upper bound (`WindowApi.apiDeadlineMs`)
+    S = 1000   clock skew allowance (this process against the Lease's own time)
+    M = 1000   the abort / fence margin
+    W = 2000   the window's bound (`HandoverWindow.windowBoundMs`)
+    R = 10000
+
+The view's API latency is not a term of its own: `heldUntil = sent + D` already starts at the beginning of the renew call.
+
+**The remainder over time.** Lease duration `D`, keeper period `P` (the keeper sleeps `P` after each call), renew call time `L`.
+Just after a response arrives the remainder is `D - L`; just before the next one it is `D - P - 2L` (the call that set it was
+sent `P + L` before the next one was sent, and that one answers after `L`). It stands while it is above `R`, so the part of time a
+window can start on the view alone is
+
+    f = clamp((D - L - R) / (P + L), 0, 1)
+
+and it is 1 exactly when `D - P - 2L > R`, i.e. `L < (D - P - R) / 2`.
+
+| D | P | L = 0.2 s (production) | L = 1 s | L = 2 s (the bound) | takeover after an operator crash | renews / min / cluster (L = 0.2) |
+|---|---|---|---|---|---|---|
+| 15 s | 3 s (D/5, **current**) | 100% | 100% (needs L < 1 s: 10.0 s = R, not above) | 60% | 11.8 .. 15 s | 18.7 |
+| 15 s | 5 s (D/3) | 92% | 67% | 43% | 9.8 .. 15 s | 11.5 |
+| 15 s | 2 s | 100% | 100% | 75% | 12.8 .. 15 s | 27.3 |
+| 10 s | any | 0% (R = 10 s is not below D) | 0% | 0% | 5 .. 10 s | - |
+| 20 s | 4 s | 100% | 100% | 100% (L < 3 s) | 15.8 .. 20 s | 14.3 |
+
+**Cost.** A longer `D` delays the takeover after an operator crash (the failover of the operator): the standby takes the Lease only
+when it has run out, so the wait after the crash is the time left of the last renewal, `D - P - L .. D` (plus the standby's own poll
+period, about 5 s). `D = 15 s, P = 3 s`: 11.8 .. 15 s; `D = 20 s`: +5 s. A shorter `P` adds API load: each renew is a read and a
+conditional patch, so `P = 3 s` is about 19 renews (38 calls) a minute per cluster, `P = 5 s` about 12 (24 calls), `P = 2 s` about 27 (55 calls).
+
+**Chosen: D = 15 s (unchanged), P = 3 s (unchanged; `LeaseView.keeperPeriodMs` now names the `D/5` the leader keeper already used).**
+With the production renew call (0.2 s) a window can always start on the view; at the API bound (2 s per renew, a degraded API) 60% of
+the time, and otherwise the fence reads and renews, as before this change. No change of the default duration is made. A longer lease is
+not needed: the only gain would be the degraded case (`D = 20 s` makes it 100% at L = 2 s) for +5 s of takeover delay, and that is a
+trade the operator's owner decides, so it is a **recommendation not taken**: raise `D` to 20 s only if renew calls of 1 s or more are
+seen in production (the `LEASE CHECK` and `WINDOW TIMING API` lines show them). A shorter `D` cannot work (`D <= R`).
+The first-build wait keeper keeps `D/3` (no window opens while it runs).
+
+## 8. The ledger write's token: the previous own CAS response (reviewer advice (i))
+
+Code: `StateMachine/CasToken.lean` (the flow, with the read, the decision and the patch injected), `Bridge.casHandovers` /
+`casPatchOnce` / `casLastWritten`. Tests: `UnitTestsCasToken`.
+
+* The `resourceVersion` in the response of this process's own last SUCCESSFUL ledger CAS (`kubectl patch ... -o jsonpath` of
+  `.metadata.resourceVersion`) is the token of the next one: the patch tests `/metadata/resourceVersion` against it (and, for an
+  entry of the window's generation, `/status/handoverFence/gen`, as before) and `add`s `/status/handovers`. No `get` first. It is an
+  opaque equality token: only the API server compares it; the process never orders or parses it. The ledger the state machine decides
+  on (`HandoverDrive.casAllowed`) is the one that write put there; the equal resourceVersion proves nothing changed since.
+* A precondition failure (409 / "the request is invalid": the object moved) is never retried as it was: the object is read fresh, the
+  entry is decided again on what was read (`casAllowed`), and the patch is built from that reading with a `test` of the value read.
+  At most two such readings (`maxFreshAttempts`); a store that keeps changing ends as a refused write, which the callers already
+  handle (`refusalMeansStale`: read the stored ledger, rebase, the step is not taken this tick).
+* An unknown result (the call timed out, or the window's deadline passed) is not retried by the CAS; the existing read-back resolves
+  it (`resolveUnknownWrite`). The token is dropped by every write that was not confirmed, and by this process's own other writes of the
+  object (`writeHandovers`, `casFenceGen`: a merge patch does not leave exactly the written ledger). Another writer's write is found
+  by the failed precondition.
+* A response with no usable resourceVersion gives no token: the next write reads.
+* Before this change the cached ledger was tested by VALUE (`test /status/handovers`); that cache read as stale after the object's
+  other writes and as any difference of the stored JSON from the written one, which is why the E2E (49533060793) showed
+  `get ledger -> patch ledger` on every write. The token does not depend on the form of the stored JSON.
+
+**Expected rounds** (not measured; the E2E measures them): the window's ledger writes ride the token when the previous write of this
+process was a confirmed CAS and no other write of the object came between: the ordinary handover's `promoting` write (the pre-V1
+`demoting`/`draining` writes of the same handover are the token's source), and both writes of the continuation (row 10 after the
+tick's earlier CAS, row 13 after row 10): the `get ledger` call of each is gone from the `WINDOW TIMING API` line; the first write of
+a process (or after another writer, e.g. a status condition) still reads once. With the continuation's 7 rounds of §0, each ledger
+write's read is part of a round, so the window sheds up to two rounds (continuation) or one (ordinary) when the token holds, the lease
+reads shed by the view (§7) come on top.

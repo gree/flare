@@ -20,6 +20,7 @@ import Lean.Data.Json
 import FlareOperator.StateMachine.ReplicaRepair
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
+import FlareOperator.StateMachine.CasToken
 import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
 import FlareOperator.StateMachine.LeaseView
@@ -747,6 +748,15 @@ def writeRepairLedger (crName ns : String) (l : ReplicaRepair.Ledger) : IO (Exce
   | .error e => return .error e
   | .ok _ => return .ok ()
 
+/-- The token of the next CAS (CasToken): the ledger this process wrote by its last
+    successful CAS and the resourceVersion that write answered with (`ns/cr`). The next
+    CAS tests the object's resourceVersion against it instead of reading the object
+    first (one kubectl process less). The API server decides: any other write of the
+    object in between changes the resourceVersion, the patch is refused, and the
+    object is read fresh and the entry decided again. Dropped by every CAS that was
+    not confirmed, and by this process's own other writes of the object. -/
+initialize casLastWritten : IO.Ref (Option CasToken.Token) ← IO.mkRef none
+
 /-- The handover ledger persisted in `status.handovers` (flare-lossless-
     handover): an operator restart resumes a handover where it was (a map V1
     already sent is always finished by a promote or a rollback). Same three
@@ -767,6 +777,9 @@ def readHandovers (crName ns : String) : IO (Except String (Option Handover.Ledg
         | none => return .error "handover read: status.handovers is present but does not parse (corrupt)"
 
 def writeHandovers (crName ns : String) (l : Handover.Ledger) : IO (Except String Unit) := do
+  -- a merge patch of the object moves its resourceVersion and does not leave
+  -- exactly `l` behind: the CAS token (casLastWritten) no longer stands
+  casLastWritten.set none
   let patch := (Lean.Json.mkObj [("status", Lean.Json.mkObj [("handovers", l.toJson)])]).compress
   match ← kubectl ["patch", "flarecluster", crName, "-n", ns,
       "--subresource=status", "--type=merge", "-p", patch] with
@@ -792,6 +805,7 @@ def readFenceGen (crName ns : String) : IO (Except String (Nat × String)) := do
     (what was read) and writes `gen`+holder; any other write to the object in
     between refuses it. `.ok true` = won, `.ok false` = lost (re-read). -/
 def casFenceGen (crName ns rv : String) (gen : Nat) (holder : String) : IO (Except String Bool) := do
+  casLastWritten.set none
   let ops := Lean.Json.arr #[
     Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
     Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverFence"),
@@ -802,85 +816,61 @@ def casFenceGen (crName ns rv : String) (gen : Nat) (holder : String) : IO (Exce
   else if out.exitCode == 124 then return .error "fence generation CAS timed out (outcome unknown; re-read)"
   else return .ok false
 
-/-- The record this process wrote by its last successful CAS (`ns/cr`, the
-    ledger, its JSON): the next CAS tests against it instead of reading the CR
-    again (one kubectl process less). The `test` op is what decides: a foreign
-    write in between changes the stored value, the patch is refused and the
-    cache dropped (the next call reads the stored record as before). -/
-initialize casLastWritten : IO.Ref (Option (String × Handover.Ledger × Lean.Json)) ← IO.mkRef none
-
-/-- The check and the JSON patch of one CAS against `stored` (the record as
-    read, `raw` its JSON, none = no `status.handovers`). -/
-def casHandoversWith (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger) (epoch : Nat)
-    (boundSec : Nat) (stored : Handover.Ledger) (raw : Option Lean.Json) : IO (Except String Unit) := do
-  let t0 ← IO.monoMsNow
-  match HandoverDrive.casAllowed stored x epoch with
-  | .error e => return .error s!"handover CAS refused: {e}"
-  | .ok _ =>
-    let spent := (← IO.monoMsNow) - t0
-    if spent + 1000 > boundSec * 1000 then
-      return .error "handover CAS: no time left after the read; nothing was written"
-    let left := (boundSec * 1000 - spent) / 1000
-    -- the 100 ms window: an entry of generation g is written only while the
-    -- ledger's generation (`status.handoverFence.gen`, won by a CAS of the
-    -- object) is still g — in the same patch, so a newer leader's takeover
-    -- between the read and the write refuses it (409-equivalent; S-F4)
-    let ops : List Lean.Json :=
-      (if x.gen > 0 then [Lean.Json.mkObj [("op", "test"), ("path", "/status/handoverFence/gen"), ("value", Lean.Json.num x.gen)]] else []) ++
-      (match raw with
-       | some o => [Lean.Json.mkObj [("op", "test"), ("path", "/status/handovers"), ("value", o)]]
-       | none => []) ++
-      [Lean.Json.mkObj [("op", "add"), ("path", "/status/handovers"), ("value", new.toJson)]]
-    let patch := (Lean.Json.arr ops.toArray).compress
-    let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", patch]
-    let out ← WindowApiLog.timedOutput "patch flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString (max 1 left), "kubectl"] ++ args.toArray }
-    if out.exitCode == 0 then return .ok ()
-    else if out.exitCode == 124 then return .error s!"handover CAS timed out after {boundSec}s (outcome unknown; re-read)"
-    else return .error s!"handover CAS refused: {out.stderr.trim}"
+/-- One patch of the ledger with the given precondition: the `test` of the window's
+    generation (an entry of generation g is written only while the ledger's generation
+    is still g, in the same patch, so a newer leader's takeover refuses it; S-F4), the
+    precondition (the token's resourceVersion, or the stored value as read), and the
+    `add` of `new`. The response names the new resourceVersion. -/
+def casPatchOnce (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger)
+    (pre : CasToken.Pre) (leftSec : Nat) : IO CasToken.Sent := do
+  let ops : List Lean.Json :=
+    (if x.gen > 0 then [Lean.Json.mkObj [("op", "test"), ("path", "/status/handoverFence/gen"), ("value", Lean.Json.num x.gen)]] else []) ++
+    (match pre with
+     | .token rv => [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)]]
+     | .value (some o) => [Lean.Json.mkObj [("op", "test"), ("path", "/status/handovers"), ("value", o)]]
+     | .value none => []) ++
+    [Lean.Json.mkObj [("op", "add"), ("path", "/status/handovers"), ("value", new.toJson)]]
+  let patch := (Lean.Json.arr ops.toArray).compress
+  let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", patch,
+    "-o", "jsonpath={.metadata.resourceVersion}"]
+  let out ← WindowApiLog.timedOutput "patch flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString (max 1 leftSec), "kubectl"] ++ args.toArray }
+  return CasToken.classify out.exitCode out.stdout out.stderr
 
 /-- Compare-and-swap of `status.handovers` before a history-continuation send
-    (design addendum 3 §1): reads the stored record, refuses when it was
-    written by a newer leader or is a phase ahead of `x`
-    (HandoverDrive.casAllowed), then a JSON patch whose `test` holds exactly
-    what was read and whose `add` writes `new`. Both calls are bounded by
-    `boundSec` together; a timeout is "outcome unknown" (the caller sends
-    nothing this tick and reads again next tick). -/
+    (design addendum 3 §1). With the token of this process's last confirmed CAS the
+    patch tests the resourceVersion and no read is made; otherwise (no token, a
+    precondition failure) the stored record is read, refused when it was written by a
+    newer leader or is a phase ahead of `x` (HandoverDrive.casAllowed), and patched
+    with a `test` of exactly what was read (CasToken.write: at most two readings). All
+    calls are bounded by `boundSec` together; a timeout is "outcome unknown" (the
+    caller reads the ledger back and resolves it). -/
 def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger) (epoch : Nat)
     (boundSec : Nat) : IO (Except String Unit) := do
   let id := s!"{ns}/{crName}"
   let t0 ← IO.monoMsNow
-  if let some (cr, stored, raw) ← casLastWritten.get then
-    if cr == id then
-      match ← casHandoversWith crName ns x new epoch boundSec stored (some raw) with
-      | .ok () =>
-        casLastWritten.set (some (id, new, new.toJson))
-        return .ok ()
-      | .error e =>
-        casLastWritten.set none
-        -- a timeout is an unknown outcome: never written twice blind
-        if e.startsWith "handover CAS timed out" then return .error e
-        -- a refusal (the record is not what this process wrote, or the
-        -- cached form differs from the stored one): read it and decide
-  let rd := max 1 (boundSec / 2 - min (boundSec / 2) (((← IO.monoMsNow) - t0) / 1000))
-  let got ← WindowApiLog.timedOutput "get flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
-  if got.exitCode != 0 then
-    return .error s!"handover CAS: the record could not be read (exit {got.exitCode}); nothing was written"
-  let some j := (Lean.Json.parse got.stdout).toOption
-    | return .error "handover CAS: the record did not parse; nothing was written"
-  let raw := (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption
-  let stored ← match raw with
-    | none => pure (some ({} : Handover.Ledger))
-    | some r => pure (Handover.Ledger.fromJson? r)
-  let some stored := stored
-    | return .error "handover CAS: status.handovers is present but does not parse; nothing was written"
-  let used := ((← IO.monoMsNow) - t0 + 999) / 1000
-  match ← casHandoversWith crName ns x new epoch (boundSec - min boundSec used) stored raw with
-  | .ok () =>
-    casLastWritten.set (some (id, new, new.toJson))
-    return .ok ()
-  | .error e =>
-    casLastWritten.set none
-    return .error e
+  let tok := (← casLastWritten.get).filter (·.id == id)
+  let read : IO (Except String CasToken.Fresh) := do
+    let rd := max 1 (boundSec / 2 - min (boundSec / 2) (((← IO.monoMsNow) - t0) / 1000))
+    let got ← WindowApiLog.timedOutput "get flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
+    if got.exitCode != 0 then
+      return .error s!"handover CAS: the record could not be read (exit {got.exitCode}); nothing was written"
+    let some j := (Lean.Json.parse got.stdout).toOption
+      | return .error "handover CAS: the record did not parse; nothing was written"
+    let raw := (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption
+    match raw with
+    | none => return .ok { stored := {}, raw := none }
+    | some r =>
+      match Handover.Ledger.fromJson? r with
+      | some stored => return .ok { stored := stored, raw := some r }
+      | none => return .error "handover CAS: status.handovers is present but does not parse; nothing was written"
+  let send : CasToken.Pre → IO CasToken.Sent := fun pre => do
+    let spent := (← IO.monoMsNow) - t0
+    if spent + 1000 > boundSec * 1000 then
+      return .other "handover CAS: no time left after the read; nothing was written"
+    casPatchOnce crName ns x new pre ((boundSec * 1000 - spent) / 1000)
+  let (res, tok') ← CasToken.write id tok new (fun stored => (HandoverDrive.casAllowed stored x epoch).map fun _ => ()) read send
+  casLastWritten.set tok'
+  return res
 
 /-- How many stats connections the operator opened to each pod (every
     `queryPodStats` is one connection to flared, and flared counts it in

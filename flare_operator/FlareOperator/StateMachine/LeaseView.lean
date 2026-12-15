@@ -43,6 +43,33 @@ def marginMs : Nat := 1000
 /-- What must be left of the lease for the view to stand in for a renew. -/
 def requiredMs : Nat := actionBoundMs + apiUpperBoundMs + skewMs + marginMs
 
+/-- The keeper's period: a fifth of the lease (the leader loop's keeper; docs/window-api-reduction.md §7). -/
+def keeperPeriodMs (leaseMs : Nat) : Nat := leaseMs / 5
+
+/-- What must be left at the start of a window of `windowMs` (the formula of
+    docs/window-api-reduction.md §7): the bounded action + the API's upper bound + the clock
+    skew + the abort / fence margin + the window's own bound. -/
+def requiredForWindowMs (windowMs : Nat) : Nat := requiredMs + windowMs
+
+/-- The part of time (permille) a window of `windowMs` can start on the view alone, for a lease
+    of `leaseMs`, a keeper period of `periodMs` and one renew call taking `latencyMs`.
+    The view is `leaseMs - latency` just after a renew's response and `leaseMs - period - 2 x
+    latency` just before the next one (heldUntil counts from the start of the call, the
+    keeper sleeps its period after each call): it stands while that is more than the
+    requirement, so the part is (lease - latency - required) / (period + latency), within 0..1. -/
+def startPermille (leaseMs periodMs latencyMs windowMs : Nat) : Nat :=
+  let req := requiredForWindowMs windowMs
+  if leaseMs < latencyMs + req + 1 then 0
+  else min 1000 ((leaseMs - latencyMs - req) * 1000 / (periodMs + latencyMs))
+
+/-- The longest a standby waits for a crashed leader's lease, counted from the crash, in ms
+    (the lease just renewed): the duration. The shortest is `duration - period - latency`. -/
+def takeoverWorstMs (leaseMs : Nat) : Nat := leaseMs
+
+/-- Renews per minute per cluster (each renew is a read and a conditional patch) for a
+    renew call taking `latencyMs`, in tenths. -/
+def renewsPerMinuteTenths (periodMs latencyMs : Nat) : Nat := 600000 / (periodMs + latencyMs)
+
 structure State where
   /-- the identity the proof is for (empty = none yet) -/
   holder : String := ""

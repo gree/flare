@@ -5,6 +5,8 @@
   Called from UnitTests.run.
 -/
 import FlareOperator.StateMachine.LeaseView
+import FlareOperator.StateMachine.HandoverWindow
+import FlareOperator.Operator.Base
 import FlareOperator.K8s.Bridge
 import FlareOperator.K8s.WindowApiLog
 
@@ -156,8 +158,31 @@ def resultsIO : IO (List (String × Bool)) := do
   viewRef.set {}
   return r
 
+-- ═══ the formula (docs/window-api-reduction.md §7) ═══════════════════════
+private def formulaResults : List (String × Bool) :=
+  let lease := FlareOperator.leaseDurationSeconds * 1000
+  let period := keeperPeriodMs lease
+  let win := FlareOperator.HandoverWindow.windowBoundMs
+  [("view formula: required = action 4 s + API bound 2 s + skew 1 s + margin 1 s = 8 s, + the window's 2 s = 10 s",
+    requiredMs == 8000 && requiredForWindowMs win == 10000)
+  , ("view formula: the lease is 15 s and the keeper's period 3 s (a fifth)", lease == 15000 && period == 3000)
+  , ("view formula: with a renew call of 0.2 s (production) a window can start on the view at any moment (1000 permille); so with up to 0.9 s",
+    startPermille lease period 200 win == 1000 && startPermille lease period 900 win == 1000)
+  , ("view formula: with renew calls at the API bound (2 s) only part of the time (600 permille), never more than the formula says",
+    startPermille lease period 2000 win == 600)
+  , ("view formula: a lease that cannot cover the requirement never starts a window on the view",
+    startPermille 10000 period 200 win == 0 && startPermille 10000 period 0 win == 0)
+  , ("view formula: the rule agrees with the formula: just before the next response (period + 2 x latency after the call that set it) the view stands iff the formula says so",
+    -- a renew sent at 0 (latency 200) heldUntil 15000; the next sent at 3200 answers at 3400: just before it, now = 3399
+    let s := apply fresh "me" .renewed 0 lease 4
+    stands s "me" 3399 win && !stands s "me" 5000 win && stands s "me" 4999 && !stands s "me" 7001)
+  , ("view formula: a shorter period raises the renews and does not change the requirement; a lease of 10 s or less is never enough for a 2 s window",
+    renewsPerMinuteTenths 3000 200 == 187 && renewsPerMinuteTenths 5000 200 == 115
+      && startPermille 10000 2000 100 win == 0)
+  , ("view formula: the standby waits at most the lease after the crash", takeoverWorstMs lease == 15000)]
+
 set_option maxRecDepth 4096 in
 def results : List (String × Bool) :=
-  extendResults ++ failClosedResults ++ standResults ++ faultResults
+  extendResults ++ failClosedResults ++ standResults ++ faultResults ++ formulaResults
 
 end FlareOperator.UnitTestsLeaseView

@@ -358,7 +358,8 @@ initialize configMapCacheRef : IO.Ref (Option (String × String × Nat)) ← IO.
 
 def fenceAnnotation : String := "flare.gree.net/fence-gen"
 
-def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat × Option String)) := do
+/-- (resourceVersion, fence annotation, `data.nodeMap`, whether `metadata.annotations` exists at all) -/
+def readConfigMapFenceFull (cmName ns : String) : IO (Except String (String × Nat × Option String × Bool)) := do
   match ← kubectl ["get", "configmap", cmName, "-n", ns, "-o", "json"] with
   | .error e => return .error s!"configmap read failed: {e}"
   | .ok out =>
@@ -369,7 +370,13 @@ def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat �
       let ann := ((j.getObjVal? "metadata" >>= (·.getObjVal? "annotations") >>= (·.getObjValAs? String fenceAnnotation))).toOption
       let data := ((j.getObjVal? "data" >>= (·.getObjValAs? String "nodeMap"))).toOption
       if rv.isEmpty then return .error "configmap read: no resourceVersion"
-      return .ok (rv, (ann.bind (·.toNat?)).getD 0, data)
+      let hasAnns := ((j.getObjVal? "metadata" >>= (·.getObjVal? "annotations"))).toOption.isSome
+      return .ok (rv, (ann.bind (·.toNat?)).getD 0, data, hasAnns)
+
+def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat × Option String)) := do
+  match ← readConfigMapFenceFull cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, data, _) => return .ok (rv, ann, data)
 
 /-- A patch with `ops`, answering the new resourceVersion (`-o json`), or the
     refusal. -/
@@ -384,16 +391,20 @@ def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except Stri
 /-- Install `g` on the ConfigMap (before this leader's first write). A larger
     annotation is `stale`; an equal one is already installed. -/
 def installConfigMapGen (cmName ns : String) (g : Nat) : IO (Except String Bool) := do
-  match ← readConfigMapFence cmName ns with
+  match ← readConfigMapFenceFull cmName ns with
   | .error e => return .error e
-  | .ok (rv, ann, _) =>
+  | .ok (rv, ann, _, hasAnns) =>
     if ann > g then return .ok false
     else if ann == g then
       configMapFenceGenRef.set g
       configMapCacheRef.set (some (cmName, rv, g))
       return .ok true
     else
-      let op := if ann == 0
+      -- a ConfigMap created without any annotation has no `metadata.annotations` object: a JSON
+      -- patch `add` of a key under a missing parent is refused as invalid, so the object is added whole
+      let op := if !hasAnns
+        then Lean.Json.mkObj [("op", "add"), ("path", "/metadata/annotations"), ("value", Lean.Json.mkObj [(fenceAnnotation, Lean.Json.str (toString g))])]
+        else if ann == 0
         then Lean.Json.mkObj [("op", "add"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
         else Lean.Json.mkObj [("op", "replace"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
       match ← patchConfigMap cmName ns [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)], op] with

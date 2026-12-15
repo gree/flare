@@ -170,7 +170,7 @@ def podCmdOf (key ns cmd : String) : IO (Option String) := do
 /-- `podCmdOf` with a deadline of its own (the whole exec ends within `timeoutMs`; none = no answer in time). -/
 def podCmdBounded (key ns cmd : String) (timeoutMs : Nat) : IO (Option String) := do
   match ← Bridge.queryPodStatsBounded (extractPodName key) ns cmd timeoutMs with
-  | .ok out => pure (if statsReplyComplete out then some out else none)
+  | .ok out => pure (if HandoverDrive.prewarmReplyComplete out then some out else none)
   | .error _ => pure none
 
 /-- The prewarm RPCs to `key` as the stop phase sees them (real clock, real sleep). -/

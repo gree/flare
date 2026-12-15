@@ -471,6 +471,12 @@ private def prewarmOutcomeResults : List (String × Bool) := Id.run do
                 && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_no_files\r\n") == "no files"
                 && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory_unknown\r\n") == "memory unobservable"
                 && HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory\r\n") == "free-memory floor"
+                && HandoverDrive.prewarmReplyComplete "SERVER_ERROR prewarm_memory\r\n"
+                && HandoverDrive.prewarmReplyComplete "ERROR\r\n"
+                && HandoverDrive.prewarmReplyComplete "CLIENT_ERROR prewarm_out_of_range budget_mb\r\n"
+                && HandoverDrive.prewarmReplyComplete "STAT prewarm_state running\r\nEND\r\n"
+                && !HandoverDrive.prewarmReplyComplete "STAT prewarm_state running\r\n"
+                && !HandoverDrive.prewarmReplyComplete ""
                 && (HandoverDrive.PrewarmOutcome.notWarmed (HandoverDrive.prewarmRefusal (some "SERVER_ERROR prewarm_memory\r\n"))).metricReason == "memory_floor"
                 && HandoverDrive.prewarmRefusal (some "CLIENT_ERROR prewarm_out_of_range budget_mb\r\n") == "refused (CLIENT_ERROR prewarm_out_of_range budget_mb)"
                 && HandoverDrive.prewarmRefusal none == "no reply")]

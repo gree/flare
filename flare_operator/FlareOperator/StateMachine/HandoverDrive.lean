@@ -701,6 +701,16 @@ inductive PrewarmOutcome
   | notWarmed (reason : String)
   deriving BEq, Repr
 
+/-- A complete reply of a prewarm RPC: a stats-style reply ends with `END`; a refusal is ONE line `ERROR`,
+    `SERVER_ERROR ...` or `CLIENT_ERROR ...` without `END` (E2E 49493473767: requiring `END` turned every refusal,
+    `prewarm_memory` included, into "no reply"). -/
+def prewarmReplyComplete (out : String) : Bool :=
+  let lines := ((out.replace "\r" "").splitOn "\n").map (·.trim) |>.filter (· != "")
+  lines.any (· == "END") ||
+    (match lines.head? with
+     | some l => l == "ERROR" || l.startsWith "ERROR " || l.startsWith "SERVER_ERROR " || l.startsWith "CLIENT_ERROR "
+     | none => false)
+
 /-- The reason of a refused `prewarm start` (`SERVER_ERROR prewarm_no_files`, `CLIENT_ERROR ...`, an old flared's
     `ERROR`) or of no reply at all. -/
 def prewarmRefusal (out : Option String) : String :=

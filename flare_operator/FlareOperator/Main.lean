@@ -4837,7 +4837,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         -- requests that gained drops just now: their observation above was
         -- read BEFORE these drops, so it must not adopt or close them
         let mut grownDests : List String := []
-        for mKey in ((ledOwned.entries.filter fun (e : ReplicaRepair.Entry) => !e.owned && e.phase != .requested).map (·.masterKey)).eraseDups do
+        for mKey in ReplicaRepair.watchedMasters ledOwned do
           match ← Bridge.queryPodStats (extractPodName mKey) ns "stats" with
           | .ok mo =>
             let drops := (mo.splitOn "\n").filterMap fun line =>
@@ -4850,6 +4850,9 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
                 else none
               | _ => none
             let (l1, newDrops, _) := ReplicaRepair.observe ledFresh mKey drops (statNat mo "reconstruction_boot_id")
+            let tObs ← utcNowIso
+            for (dest, c, d) in ReplicaRepair.movedCounters drops newDrops do
+              IO.eprintln (ReplicaRepair.counterObsLine tObs mKey dest c d)
             let mut l2 := l1
             for (dest, d) in newDrops do
               let sight ← requestSightOf (← stateRef.get) dest ns
@@ -4863,8 +4866,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         let heldDests := (ledFresh.entries.filter fun (e : ReplicaRepair.Entry) => unreadMasters.contains e.masterKey).map (·.dest)
         if !heldDests.isEmpty then
           IO.eprintln s!"[flare-operator] REPLICA REPAIR: the master's drop counter could not be read for {heldDests}; their repair does not advance this pass (no completion without a fresh count)"
-        let staleObs := (ledFresh.entries.filter fun (e : ReplicaRepair.Entry) =>
-          grownDests.contains e.dest && e.phase == .requested).map (·.dest)
+        let staleObs := ReplicaRepair.staleDests ledFresh grownDests
         let (led1, steps) := ReplicaRepair.advance ledFresh (obs.filter fun (d, _) => !heldDests.contains d && !staleObs.contains d)
         for (e, st) in steps do
           let who := e.nodeKey.getD e.dest
@@ -4933,6 +4935,9 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
       if mBoot.isNone && ReplicaRepair.hasBootKey led0 mKey then
         IO.eprintln s!"[flare-operator] REPLICA REPAIR accounting skipped: master {mKey}'s reconstruction_boot_id is unreadable in this stats reply while the ledger holds its counters under a boot id — a baseline taken without it could be the wrong process's; the next pass that reads it continues from the recorded one"
       let (led1, newDrops, firstSeen) := ReplicaRepair.observe led0 mKey drops mBoot
+      let tObs ← utcNowIso
+      for (dest, c, d) in ReplicaRepair.movedCounters drops newDrops do
+        IO.eprintln (ReplicaRepair.counterObsLine tObs mKey dest c d)
       for dest in firstSeen do
         IO.eprintln s!"[flare-operator] REPLICA REPAIR (first observation): master {mKey} (boot {mBoot}) already reports dropped writes to {dest} at the ledger's first observation — when they happened, and whether anything repaired them since, is unknown; recorded as a POSSIBLY UNREPAIRED request (same ownership and gates as any request, no immediate demotion)"
       let mut led2 := led1

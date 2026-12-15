@@ -2,19 +2,25 @@
   E2E/Tests/OperatorMemoryBigNamespace.lean — the operator container's memory
   with many large pods in the cluster.
 
-  `Bridge.readPlacedPods` lists every pod of the cluster (other workloads'
-  too) for the cordon move's plan and the move-readiness prediction. It reads
-  a page at a time, so the operator's memory must not grow with the number or
-  size of those pods. A local probe against a fake kubectl measured the Lean
-  process alone; this measures what the chart's memory limit applies to: the
-  whole operator container (the Lean process and its kubectl children), in a
-  cluster, with the chart's default limit set on the container.
+  The cordon move's plan and the move-readiness prediction read the pods of
+  the nodes that pass the node-only checks for the pod (and of their topology
+  domain for an anti-affinity term), `Bridge.readPodsOnNodes`, a page at a
+  time; the pods of a cordoned, tainted or not-Ready node are not read. This
+  suite's load pods have no nodeSelector, so the scheduler puts them on the
+  cluster's nodes, flare workers included: the ones on a candidate node are
+  still read (a page at a time), so the bound below still covers the paged
+  read of big pods; the ones on the cordoned target are not read. Memory must
+  not grow with the number or size of those pods. A local probe against a fake
+  kubectl measured the Lean process alone; this measures what the chart's
+  memory limit applies to: the whole operator container (the Lean process and
+  its kubectl children), in a cluster, with the chart's default limit set on
+  the container.
 
   Flow: a flare cluster (node guard + cordon move on, as the cordon suites) →
   `memory.peak` of the operator container → 300 sleeping pods of ~50 KB of
   annotations each in the same namespace → `memory.peak` → the cordon of a
-  worker that holds a flared pod (the move's plan reads the placed pods) and
-  one move-readiness pass over the full list → `memory.peak`.
+  worker that holds a flared pod (the move's plan reads the candidate nodes' pods) and
+  one move-readiness pass over the candidate nodes' pods → `memory.peak`.
 
   Verdict (never loosened): the operator container did not restart (an
   OOMKill is a restart), and its peak after planning stays under the chart's
@@ -250,7 +256,7 @@ private def run : IO TestResult := do
   let moveSeen ← waitForCondition "the cordon move planned (NODE MOVE in the operator log)" 240 do
     return containsSub (← operatorLogs) "NODE MOVE"
   c.event s!"cordon move logged: {moveSeen}"
-  -- one move-readiness pass over the full list follows the cordon (every 120 s)
+  -- one move-readiness pass over the candidate nodes' pods follows the cordon (every 120 s)
   IO.sleep 130000
   let after ← readMem pod
   let restarts ← operatorRestarts

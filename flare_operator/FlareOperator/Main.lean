@@ -387,26 +387,28 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
   let gen? : Option Nat ← match ← getLease leaseName ns with
     | .ok l => pure (some l.transitions)
     | .error _ => pure none
-  -- the plan: nodes and placed pods are read once per pass, and only when a
-  -- plan is needed; the pod's own facts and claims per pod
-  let clusterCache ← IO.mkRef (none : Option (Except String (List NodeMove.NodeFact × List NodeMove.PodFact)))
+  -- the plan: the nodes are read once per pass, and only when a plan is
+  -- needed; the pod's own facts and claims per pod; the pods placed in the
+  -- cluster only of the nodes that pass the node-only checks for that pod
+  -- (and, for an anti-affinity term, of their topology domain), once per node
+  let nodesCache ← IO.mkRef (none : Option (Except String (List NodeMove.NodeFact)))
+  let nodePodsCache ← IO.mkRef ([] : List (String × List NodeMove.PodFact))
   let planPod : String → IO NodeMove.MovePlan := fun podName => do
-    let cluster ← match ← clusterCache.get with
+    let nodesR ← match ← nodesCache.get with
       | some r => pure r
       | none =>
-        let r : Except String (List NodeMove.NodeFact × List NodeMove.PodFact) ← match ← Bridge.readNodeFacts with
-          | .error e => pure (.error e)
-          | .ok ns => match ← Bridge.readPlacedPods with
-            | .error e => pure (.error e)
-            | .ok ps => pure (.ok (ns, ps))
-        clusterCache.set (some r)
+        let r ← Bridge.readNodeFacts
+        nodesCache.set (some r)
         pure r
-    match cluster with
+    match nodesR with
     | .error e => pure { choice := .blocked s!"the nodes or pods could not be read ({e})" }
-    | .ok (nodes, placed) =>
+    | .ok nodes =>
       match ← Bridge.readPodFact podName ns with
       | .error e => pure { choice := .blocked s!"its scheduling constraints could not be read ({e})" }
-      | .ok pf => pure (NodeMove.planMove nodes pf placed (← Bridge.readPodVolumes podName ns))
+      | .ok pf =>
+        match ← Bridge.readPodsOnNodes nodePodsCache (NodeMove.podNodesNeeded nodes pf) with
+        | .error e => pure { choice := .blocked s!"the nodes or pods could not be read ({e})" }
+        | .ok placed => pure (NodeMove.planMove nodes pf placed (← Bridge.readPodVolumes podName ns))
   -- ── the running move ────────────────────────────────────────────────
   for m in led0.moves.filter (!·.finished) do
     let st ← stateRef.get
@@ -670,12 +672,17 @@ private def runMoveReadiness (crName ns : String) (metrics : OperatorMetrics) (l
   let nodes ← match ← Bridge.readNodeFacts with
     | .ok n => pure n
     | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
-  let placed ← match ← Bridge.readPlacedPods with
-    | .ok p => pure p
-    | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
   let names := pods.map (·.name)
   let flared ← match ← Bridge.readFlaredPodFacts crName ns with
     | .ok fs => pure (fs.filter fun p => names.contains p.name)
+    | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
+  -- the prediction judges every flared pod with its own node cordoned: it
+  -- needs the pods of the nodes that pass the node-only checks for some
+  -- flared pod (and their topology domains), not of the whole cluster
+  let needed := (flared.filter (fun p => !p.done && !p.node.isEmpty)).flatMap fun p =>
+    NodeMove.podNodesNeeded (nodes.map fun n => if n.name == p.node then { n with unschedulable := true } else n) p
+  let placed ← match ← Bridge.readPodsOnNodes (← IO.mkRef []) needed with
+    | .ok p => pure p
     | .error e => IO.eprintln s!"[flare-operator] move readiness: {e}"; return
   let mut vols : List (String × Except String (List NodeMove.VolRead)) := []
   for p in flared do
@@ -725,17 +732,21 @@ private def runPlacementSpread (crName ns : String) (stateRef : IO.Ref FlareClus
   let mut reach : Placement.Reach := []
   let mut reachKnown := true
   if !clash.isEmpty then
-    match ← Bridge.readNodeFacts, ← Bridge.readPlacedPods with
-    | .ok nfs, .ok placed =>
+    let nodePods ← IO.mkRef ([] : List (String × List NodeMove.PodFact))
+    match ← Bridge.readNodeFacts with
+    | .ok nfs =>
       for p in pods do
         if !clash.contains p.toNodeKey then continue
         match ← Bridge.readPodFact p.name ns with
         | .error _ => reachKnown := false
         | .ok f =>
-          let vols ← Bridge.readPodVolumes p.name ns
-          if let .error _ := vols then reachKnown := false
-          reach := reach ++ [(p.toNodeKey, NodeMove.placeableNodes nfs f placed vols)]
-    | _, _ => reachKnown := false
+          match ← Bridge.readPodsOnNodes nodePods (NodeMove.podNodesNeeded nfs f) with
+          | .error _ => reachKnown := false
+          | .ok placed =>
+            let vols ← Bridge.readPodVolumes p.name ns
+            if let .error _ := vols then reachKnown := false
+            reach := reach ++ [(p.toNodeKey, NodeMove.placeableNodes nfs f placed vols)]
+    | .error _ => reachKnown := false
   let r := Placement.evaluate st nodes partitions reach reachKnown
   metrics.placementCopiesShareNode.set r.copies.length.toFloat
   metrics.placementMastersShareNode.set r.masters.length.toFloat

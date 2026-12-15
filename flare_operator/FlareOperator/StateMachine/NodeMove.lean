@@ -1452,11 +1452,26 @@ def assess (vs : List VolRead) : Assessment :=
     reseedWhy := match r with | .error e => if vs.isEmpty then none else some e | .ok _ => none,
     plan := match r with | .ok p => some p | .error _ => none }
 
-/-- Why `n` cannot run the (recreated) pod, whatever its volume: Ready, not
-    cordoned, taints, nodeSelector, required nodeAffinity, free requests
-    (allocatable minus the requests of the pods placed there), the pod count,
-    required podAntiAffinity. `placed` are the other pods of the cluster. -/
-def nodeReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (n : NodeFact) : Option String :=
+/-- (a) Why `n` cannot run the (recreated) pod by the node and the pod alone,
+    whatever else runs in the cluster: the pod's requests understood, the
+    node's allocatable understood, Ready, not cordoned, taints, nodeSelector,
+    required nodeAffinity. No other pod is read for this. -/
+def nodeOnlyReject (pod : PodFact) (n : NodeFact) : Option String :=
+  [ if !pod.reqUnknown.isEmpty then some s!"checked without the pod's requests ({pod.reqUnknown})" else none,
+    if !n.allocUnknown.isEmpty then some s!"with an allocatable that cannot be understood ({n.allocUnknown})" else none,
+    if !n.ready then some "not Ready" else none,
+    if n.unschedulable then some "cordoned (unschedulable)" else none,
+    (n.taints.find? fun t => (t.effect == "NoSchedule" || t.effect == "NoExecute")
+        && !pod.tolerations.any (·.tolerates t)).map fun t => s!"tainted {t.key}:{t.effect}, which the pod does not tolerate",
+    if pod.nodeSelector.all (fun (k, v) => n.labels.lookup k == some v) then none else some "not matching the pod's nodeSelector",
+    if termsHold pod.affinity n.labels n.name then none else some "not matching the pod's nodeAffinity" ].findSome? id
+
+/-- (b) Why `n` cannot run the pod by the pods placed in the cluster: free
+    requests (allocatable minus the requests of the pods placed there), the
+    pod count, required podAntiAffinity. `placed` must hold the pods of `n`
+    and, for an anti-affinity term, those of every node in `n`'s topology
+    domain (`podNodesNeeded`); pods elsewhere are not looked at. -/
+def nodePodReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (n : NodeFact) : Option String :=
   let here := placed.filter fun p => !p.done && p.node == n.name && !(p.name == pod.name && p.«namespace» == pod.«namespace»)
   let usedCpu := here.foldl (fun a p => a + p.cpuM) 0
   let usedMem := here.foldl (fun a p => a + p.memB) 0
@@ -1469,19 +1484,38 @@ def nodeReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (
           && sel.all (·.holds p.labels "")
           && ((nodes.find? (·.name == p.node)).bind (·.labels.lookup t.topologyKey)) == some tv
     | _, _ => false
-  [ if !pod.reqUnknown.isEmpty then some s!"checked without the pod's requests ({pod.reqUnknown})" else none,
-    if !n.allocUnknown.isEmpty then some s!"with an allocatable that cannot be understood ({n.allocUnknown})" else none,
-    if here.any (!·.reqUnknown.isEmpty) then some "holding a pod whose requests cannot be understood" else none,
-    if !n.ready then some "not Ready" else none,
-    if n.unschedulable then some "cordoned (unschedulable)" else none,
-    (n.taints.find? fun t => (t.effect == "NoSchedule" || t.effect == "NoExecute")
-        && !pod.tolerations.any (·.tolerates t)).map fun t => s!"tainted {t.key}:{t.effect}, which the pod does not tolerate",
-    if pod.nodeSelector.all (fun (k, v) => n.labels.lookup k == some v) then none else some "not matching the pod's nodeSelector",
-    if termsHold pod.affinity n.labels n.name then none else some "not matching the pod's nodeAffinity",
+  [ if here.any (!·.reqUnknown.isEmpty) then some "holding a pod whose requests cannot be understood" else none,
     if usedCpu + pod.cpuM > n.cpuM then some "without the free cpu the pod requests" else none,
     if usedMem + pod.memB > n.memB then some "without the free memory the pod requests" else none,
     if here.length + 1 > n.pods then some "full (pod count)" else none,
     if antiHit then some "excluded by the pod's required podAntiAffinity" else none ].findSome? id
+
+/-- Why `n` cannot run the (recreated) pod, whatever its volume: Ready, not
+    cordoned, taints, nodeSelector, required nodeAffinity (`nodeOnlyReject`),
+    then free requests, the pod count, required podAntiAffinity
+    (`nodePodReject`). `placed` are the pods of the nodes `podNodesNeeded`
+    names (every pod of the cluster is also fine). -/
+def nodeReject (nodes : List NodeFact) (pod : PodFact) (placed : List PodFact) (n : NodeFact) : Option String :=
+  match nodeOnlyReject pod n with
+  | some w => some w
+  | none => nodePodReject nodes pod placed n
+
+/-- The nodes whose pods `nodePodReject` needs for `pod`, given the nodes that
+    passed `nodeOnlyReject`: those nodes themselves, and for each required
+    pod anti-affinity term (with a selector) every node that has the same
+    value of the term's topologyKey as one of them (a zone term: the whole
+    zone). Names only of nodes in `nodes`. -/
+def podNodesNeeded (nodes : List NodeFact) (pod : PodFact) : List String :=
+  let cands := nodes.filter fun n => (nodeOnlyReject pod n).isNone
+  let domain := pod.anti.flatMap fun t =>
+    match t.selector with
+    | none => []
+    | some _ =>
+      let tvs := cands.filterMap (·.labels.lookup t.topologyKey)
+      (nodes.filter fun m => match m.labels.lookup t.topologyKey with
+        | some v => tvs.contains v
+        | none => false).map (·.name)
+  (cands.map (·.name) ++ domain).eraseDups
 
 /-- "2 node(s) cordoned; 1 node(s) tainted ..." -/
 def groupReasons (rs : List String) : String :=

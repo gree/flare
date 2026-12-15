@@ -1063,28 +1063,36 @@ def urlEncode (s : String) : String :=
     tens of KB each) is what the operator holds at once. -/
 def placedPodPageSize : Nat := 50
 
-/-- The request path of one page: pods that hold something (not Succeeded or
-    Failed: `nodeReject` and the anti-affinity check skip those anyway). -/
-def placedPodsPath (cont : String) : String :=
-  s!"/api/v1/pods?limit={placedPodPageSize}&fieldSelector=" ++
-    urlEncode "status.phase!=Succeeded,status.phase!=Failed" ++
+/-- The phase filter: pods that hold something (not Succeeded or Failed:
+    `nodeReject` and the anti-affinity check skip those anyway). -/
+def livePodSelector : String := "status.phase!=Succeeded,status.phase!=Failed"
+
+/-- The request path of one page of the pods matching `selector`. -/
+def podPagePath (selector cont : String) : String :=
+  s!"/api/v1/pods?limit={placedPodPageSize}&fieldSelector=" ++ urlEncode selector ++
     (if cont.isEmpty then "" else "&continue=" ++ urlEncode cont)
 
-/-- The pods that are placed on a node (requests, labels, node, namespace,
-    name) across the cluster, read a page at a time (apiserver `limit` /
+/-- The request path of one page of the cluster's live pods. -/
+def placedPodsPath (cont : String) : String := podPagePath livePodSelector cont
+
+/-- The request path of one page of the live pods on one node. -/
+def nodePodsPath (node cont : String) : String :=
+  podPagePath s!"spec.nodeName={node},{livePodSelector}" cont
+
+/-- The pods of one request path (a page at a time, apiserver `limit` /
     `continue`): the operator's memory does not grow with the number or size
-    of other workloads' pods, only with the page. Finished pods are left out.
-    Their scheduling constraints are NOT read here (see `readPodFact` /
-    `readFlaredPodFacts` for the pods whose constraints are needed). A page
-    that fails or is malformed (not a PodList v1, no items array, no metadata
-    object, a continue that is not a string, a pod missing a required field or
-    with a mistyped one), or
-    a listing that does not end, is an error, never a partial list. -/
-def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
+    of other workloads' pods, only with the page. Their scheduling
+    constraints are NOT read here (see `readPodFact` / `readFlaredPodFacts`
+    for the pods whose constraints are needed). A page that fails or is
+    malformed (not a PodList v1, no items array, no metadata object, a
+    continue that is not a string, a pod missing a required field or with a
+    mistyped one), or a listing that does not end, is an error, never a
+    partial list. -/
+def readPodPages (path : String → String) : IO (Except String (List NodeMove.PodFact)) := do
   let mut acc : Array NodeMove.PodFact := #[]
   let mut cont := ""
   for idx in List.range 100000 do
-    match ← kubectl ["get", "--raw", placedPodsPath cont] with
+    match ← kubectl ["get", "--raw", path cont] with
     | .error e => return .error s!"pods unreadable: {e}"
     | .ok out =>
       match Lean.Json.parse out with
@@ -1097,6 +1105,31 @@ def readPlacedPods : IO (Except String (List NodeMove.PodFact)) := do
           if next.isEmpty then return .ok acc.toList
           cont := next
   return .error "the pod list did not end"
+
+/-- The live pods placed on any node of the cluster, finished ones left out.
+    Reads the whole cluster: the plan does not use it (`readPodsOnNodes`);
+    kept for the memory probe. -/
+def readPlacedPods : IO (Except String (List NodeMove.PodFact)) :=
+  readPodPages placedPodsPath
+
+/-- The live pods on each of `nodes`, one listing per node
+    (`spec.nodeName` field selector), read at most once per node for as long
+    as `cache` lives (one pass). A node whose listing fails or is malformed is
+    an error for the whole read: the plan is not made from the pods of the
+    nodes that did read. -/
+def readPodsOnNodes (cache : IO.Ref (List (String × List NodeMove.PodFact))) (nodes : List String) :
+    IO (Except String (List NodeMove.PodFact)) := do
+  let mut out : List NodeMove.PodFact := []
+  for n in nodes.eraseDups do
+    match (← cache.get).lookup n with
+    | some ps => out := out ++ ps
+    | none =>
+      match ← readPodPages (nodePodsPath n) with
+      | .error e => return .error s!"node {n}: {e}"
+      | .ok ps =>
+        cache.modify ((n, ps) :: ·)
+        out := out ++ ps
+  return .ok out
 
 /-- The request path of this cluster's own pods: read through the API (`--raw`),
     so the answer is a `PodList` like every other page (`kubectl get -o json`

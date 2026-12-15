@@ -11064,6 +11064,46 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		cut_assert_true(bounded_more);
 	}
 
+	// A read that reaches the live tail while a writer appends ends the
+	// iterator with TryAgain ("Create a new iterator to fetch the new tail"):
+	// the log is complete up to there, so the slice is a success and the next
+	// request starts from the new tail. It was failed as wal_read_error, and a
+	// follower under a sustained write load went to `error` (wal-follow T1).
+	void test_wal_read_at_the_live_tail_under_writes_is_not_a_failure()
+	{
+		vector<uint64_t> seqs;
+		storage_rocksdb* s = make_archiving_source(wal_master_dir, 2000, seqs);
+		std::atomic<bool> stop(false);
+		std::thread writer([&]() {
+			const string value(1000, 'w');
+			for (int i = 0; !stop.load() && i < 200000; i++) {
+				char k[32];
+				snprintf(k, sizeof(k), "tail-%08d", i);
+				storage_set_string(s, k, value);
+			}
+		});
+		int bad = 0;
+		int last_bad = 0;
+		uint64_t pos = seqs.back();
+		for (int i = 0; i < 3000; i++) {
+			vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+			bool more = false;
+			const int rc = s->get_updates_since(pos, u, 0, 0, &more, pos);
+			if (rc != 0) {
+				bad++;
+				last_bad = rc;
+				continue;
+			}
+			if (!u.empty()) {
+				pos = u.back().first + u.back().second.Count() - 1;
+			}
+		}
+		stop.store(true);
+		writer.join();
+		drop_rocksdb(s, wal_master_dir);
+		cut_assert_equal_int(0, bad, cut_message("last rc %d", last_bad));
+	}
+
 	// The same hole through the serving side: the answer is lsn_purged (the
 	// metric true), never END with nothing, for a reader at the last batch
 	// before the hole (the R2 case) and for one far behind it.

@@ -5517,10 +5517,18 @@ def r3UnreadableSuite : TestSuite := {
           discard <| kubectl ["exec", "-n", ns, sPod, "-c", "flared", "--", "rm", "-f", "/tmp/stats-fail"]
           let seenAfter ← c.watchMaster 120 (fun x => x == sPod)
           let recLines := ((← c.opLogSince recoveredAt).splitOn "\n")
-          let readIdx := recLines.findIdx? fun l => containsSubstr l "R3 readings" && containsSubstr l s!"{sKey}=1"
+          -- the NEW reading after the recovery (decision 2026-10-07): the pass's `R3 readings ... =1`, or the reading the ordered
+          -- handover takes of its own successor when it demotes (`PROMOTION EVIDENCE (handover demote, the successor's own R3
+          -- reading): ...=eligible`). The handover's own step (its loop runs between the passes, which take 20+ s here) can take the
+          -- first reading after the recovery, and the next pass then finds the copy re-validating against the demoted master
+          -- (E2E 49236094375: own reading eligible 8 s after the recovery, pass reading `=0` revalidating, promotion committed on
+          -- the handover's reading at commit). Either reading is a new one taken after the recovery; a promotion before both still fails.
+          let readIdx := recLines.findIdx? fun l =>
+            (containsSubstr l "R3 readings" && containsSubstr l s!"{sKey}=1")
+              || (containsSubstr l "PROMOTION EVIDENCE (handover demote, the successor's own R3 reading)" && containsSubstr l s!"{sKey}=eligible")
           let promIdx := recLines.findIdx? fun l => containsSubstr l "PROMOTION committed" && containsSubstr l sKey
           let sItems ← c.currItems sIp
-          IO.eprintln s!"# readable again at {recoveredAt}: masters seen {seenAfter}; new reading eligible=1 at line {readIdx}, promotion at line {promIdx}; {sPod} items {sItems}"
+          IO.eprintln s!"# readable again at {recoveredAt}: masters seen {seenAfter}; new reading eligible (pass or handover's own) at line {readIdx}, promotion at line {promIdx}; {sPod} items {sItems}"
           c.windowRecord since [sPod] "r3-unreadable"
           if seenUnknown.contains sPod || promotedEarly then return .fail s!"{sPod} was promoted while its stats could not be read completely"
           if !unreadableSeen then return .fail "precondition: no pass logged the slave as unreadable"

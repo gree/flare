@@ -227,6 +227,45 @@ drain promotes (`drainProven`), unchanged. A first attempt, a window entry and e
 other phase keep the `eligible` rule or their own sequence. Unit tests:
 `UnitTestsHandoverWindowProto` (S10 tmpfs).
 
+**Attempts used up against a terminating, reachable old master (S9).** When every
+attempt of an ordered handover aborted (the cut kept the replica from the old master's
+last sequence) and the old master's pod is terminating, no V1' is sent, so the map keeps
+only its Master/Down placeholder. The replica reads R3 `revalidating` (flared's map names
+no master) and has no master to re-validate against, the one-map drain skipped the Down
+node, and the partition stayed master-less for the pod's whole grace period even after
+the cut was gone (E2E 49255965453, `node-ops-switch-abortexhaust` and `-tmpfs-`: three
+aborts, then 90+ s of "history being re-validated against the present master" and
+`partitions_masterless`). Now:
+
+* `detectDrainingNodesPure` takes a terminating **Master/Down** node as a drain key
+  (nothing else leaves a Master in Down: failover and the dead-node path demote it to a
+  Proxy; a node held by a ledger is still left to the ledger, `drainHeldKeys`, and an
+  aborted entry that can still be retried holds it).
+* Each pass, for a listed, terminating placeholder, `placeholderDrainReadings` reads the
+  old master and every Active slave of its partition and asks
+  `HandoverDrive.placeholderDrainWhy`: the old master answers and its own role is no
+  longer `master` (V1 applied, it writes nothing), the replica's WAL cursor is the old
+  master's last sequence (same source epoch and master_id, nothing in flight, Active
+  Ready slave, complete binding, no partial / quarantined copy, no repair pending), and
+  its class passes the handover's commit rule (never forbidden or unknown: its history
+  is the recorded last master's, else it is refused as `rejoining` / `unknown`).
+* A replica so proven is judged with the placeholder not counting as the present master
+  (`Observed.drainProven`; `classifyWithDrain` lifts only `lagging` to `eligible`) and is
+  taken out of the R3-withheld / follow-unfit / follow-unproven lists of that pass. The
+  commit reads it again as for any promotion (class, pod UID / boot id / copy id, the
+  history intent). Nothing proven, nothing promoted: the placeholder is kept (the drain
+  guard's CRITICAL "no promotable successor") and the partition stays as it was.
+* The old master is demoted to a live proxy in the same map that promotes the replica
+  (`handleDrainWithPromotion`): never two masters.
+
+If the old master's pod is gone instead, nothing here applies (it is no drain key and the
+Down placeholder is not dead-detected): the existing rules decide once the pod registers
+again as a slave of its partition. The partition then has no master in the map, the
+revalidating replica reads `lagging` (the recorded history), and the masterless refill
+seats at most one master, holding the lagging copy while the ex-master may return and
+logging NOT LOSS-FREE when it is seated after the hold. Unit tests:
+`UnitTestsPlaceholderDrain`.
+
 **Unknown old UID.** A ledger entry without `oldUid` (legacy / damaged ledger;
 `Entry.fromJson?` yields "") cannot tell a same-name replacement pod from the old
 master. It is never "the same incarnation": every comparison of the old identity
@@ -395,4 +434,6 @@ E2E 48923547627 (S-F4): A's re-handover (attempt 2) was refused by the generatio
 - The successor may still hold the orphan record of the fresh window A opened (another hid, E2E 48928106816): flared clears an OPEN record opened under a lower generation when the takeover (generation G, installed) discards the stored entry's hid, so the discard is confirmed at once (`handover-window-flared.md`, *An open record of a lower generation is cleared*). A sealed record of another hid, or one of G itself, is still `refused:other_handover` and the entry halts as before; the operator needs no change.
 - The takeover starts from the STORED entry of the partition (read at its start; the in-memory entry of a superseded attempt keeps only its V1), so its re-handover is the stored attempt + 1 (E2E 48931725721: memory attempt 2 over stored attempt 1 made the takeover's attempt 3 a jump). The re-handover is WRITE-AHEAD: its entry (attempt n+1, the hid derived from attempt and demote time, generation G) is written by CAS before any node gets an `open`; when the write fails nothing is opened. A crash or a lost write after the open leaves a stored entry with a hid, no E' and no opened replica; the next tick discards the records under that hid (own generation) and re-handovers with the next attempt (no attempt jump).
 - The next leader waits for the lease to run out, but a SIGTERM no longer keeps a deleted leader alive for 30 s. The operator image starts the binary under `tini` (as PID 1 the binary ignored SIGTERM, so a deleted leader kept acting and renewing the lease until the SIGKILL after the 30 s grace period). A lease that has not run out is never taken, whatever the API says about the holder's pod (`LeaseKeeper.mayTakeOver`): a Pod object can be NotFound while its container still runs (force delete, node partition), the old leader keeps acting while its last confirmed lease has time left (`leaseStandingNow`), and no lease transition proves that the nodes' fence precedes every one of its operations. An early takeover on NotFound (6c8b3761) was removed for that reason; the expected cost is up to one lease duration (15 s) more master absence after an operator pod that is killed without a clean SIGTERM.
+
+- A clean SIGTERM releases the lease, so the next leader does not wait for the expiry (S7 / S-F7: a deleted leader left the master handover 15 s without an operator, the master's preStop got no `serving off` reply and clients read CONNERR). The leader installs a SIGTERM handler that only sets a flag (`c/sigterm.c`, `Operator/Sigterm.lean`; without a handler tini's SIGTERM ended the process with the lease still held). From the flag on, every lease fence refuses (`holdLeaseNow` answers not held, `leaseStandingNow` drops its remembered reading: `LeaseKeeper.mayAct`), so no send, history write, handover step or delete is started. At the next boundary BETWEEN passes (a handover is stepped and its ledger saved inside a pass: that state is the one a crash leaves, the ledger rules apply unchanged) the loop's own thread stands the pod label down, releases the lease and exits; nothing else acts, so the old leader does nothing after the release. The release is a patch that tests the observed resourceVersion and the holder, clears the holder, sets `leaseDurationSeconds` 1 and dates the renewal in the past (`leaseTransitions` untouched: the takeover bumps it, the broadcast fence is unchanged). A pass that does not end within 8 s of the signal is abandoned and the process exits without a release; a release that fails (conflict, API down) is retried 3 times and then left to expire. A crash or SIGKILL runs no handler: the lease is still waited out (15 s), as above.
 - A takeover that goes on with a SEALED record starts from the stored entry (demoting) and takes the V2 a superseded attempt already committed (E2E 48936537179: S-F1c, S-F2, S-F3, sf0-before-v2). Leader A committed V2 to the live map and was superseded before its promoting write (refused: the ledger's generation moved on), so the stored entry is still demoting without a V2. Taken as it is, the ordinary promoting commit finds the live map already promoting the successor, changes nothing ("refused by the promotion gates"), and the refused promotion aborts and re-handovers every tick (the fresh window's successor is not eligible: it was discarded and re-opened over and over). `WindowProto.adoptLiveV2` records the live version as the entry's V2 when the live map's master of the partition is the successor and its version is above V1; the sealed record stays authoritative (S, master_id', E' from the successor's snapshot), the entry moves to promoting under the won generation and that step is written by CAS (`takeoverGoOnNeedsWrite`: stored demoting -> promoting of the same attempt, higher generation) before the tick goes on, without opening a window. A live map that does not promote the successor (V2 not yet committed) leaves the entry as it is: the ordinary step commits V2 once.

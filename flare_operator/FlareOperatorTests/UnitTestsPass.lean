@@ -191,6 +191,44 @@ def results : IO (List (String × Bool)) := do
                 && mayTakeOver own "flare-operator-77567ddf47-abcde" true
                 && mayTakeOver own "e2e-foreign-holder" true
                 && !mayTakeOver own own true)]
+  -- clean shutdown: the lease is released after the leader stopped acting
+  -- (a pass of three gated actions; the SIGTERM arrives after the first)
+  let evs ← IO.mkRef ([] : List String)
+  let termAt := 1
+  let mut terminating := false
+  let mut released := false
+  let mut tick := 0
+  for _ in [0:4] do
+    if released then break
+    if termWatch 0 termBoundMs terminating == .release then
+      evs.modify (· ++ ["release"])
+      released := true
+      break
+    for a in [0:3] do
+      if tick == termAt && a == 1 then terminating := true
+      if mayAct terminating then evs.modify (· ++ [s!"act"]) else evs.modify (· ++ ["refused"])
+    tick := tick + 1
+  let evl ← evs.get
+  let relIdx := (evl.findIdx? (· == "release")).getD 0
+  r := r ++ [(s!"lease release: after a SIGTERM no gated action starts, and the release comes after the last action of the pass ({evl})",
+              evl == ["act", "act", "act", "act", "refused", "refused", "release"]
+                && !(evl.drop (relIdx + 1)).any (· == "act"))]
+  r := r ++ [("lease release: a pass that is still running waits; at its boundary it releases; past the bound it gives up without a release",
+              termWatch 3000 termBoundMs false == .wait && termWatch 0 termBoundMs true == .release
+                && termWatch termBoundMs termBoundMs false == .giveUp && termWatch 99999 termBoundMs true == .release
+                && termBoundMs < lease)]
+  r := r ++ [("lease release: only a lease that still names this pod is released (a standby that took it is left alone)",
+              mayRelease own own && !mayRelease own "flare-operator-77567ddf47-abcde" && !mayRelease own "" && !mayRelease "" "")]
+  let patch := releasePatch own "4711" "2026-01-01T00:00:00.000000Z"
+  r := r ++ [("lease release: the patch tests the observed resourceVersion and the holder, clears the holder, expires the lease, and leaves leaseTransitions alone",
+              has patch "\"path\":\"/metadata/resourceVersion\",\"value\":\"4711\""
+                && has patch s!"\"path\":\"/spec/holderIdentity\",\"value\":\"{own}\""
+                && has patch "\"op\":\"replace\",\"path\":\"/spec/holderIdentity\",\"value\":\"\""
+                && has patch "leaseDurationSeconds\",\"value\":1"
+                && !has patch "leaseTransitions")]
+  r := r ++ [("lease release: a standby takes a released lease (holder cleared, expired) at once; a crash (lease not released, not expired) is still waited out; a failed release falls back to expiry",
+              mayTakeOver "standby-pod" "" true && !mayTakeOver "standby-pod" own false
+                && mayTakeOver "standby-pod" own true)]
   -- first-build wait: handoff of the Lease to the normal loop
   let (hl1, hg1) ← simulateHandoff 40000 5000 lease true fun _ => .renewed
   r := r ++ [(s!"lease handoff: a 40 s initialisation after the wait is covered by the wait keeper until the loop's first accepted renew (longest gap {hg1} ms of {lease} ms)",

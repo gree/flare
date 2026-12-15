@@ -155,7 +155,9 @@ int handler_proxy::run() {
 					// STORED that this copy will not get — counted as a drop so
 					// the repair path takes it (it was only a notice before)
 					if (r->is_post_proxy()) {
-						stats_object->increment_proxy_write_dropped(this->_node_server_name + ":" + boost::lexical_cast<string>(this->_node_server_port));
+						const string dest_key = this->_node_server_name + ":" + boost::lexical_cast<string>(this->_node_server_port);
+						stats_object->increment_proxy_write_dropped(dest_key);
+						r->log_drop("dest-became-proxy", dest_key, dynamic_cast<const connection_tcp*>(this->_connection.get()), "the destination is a proxy in the node map");
 					} else if (r->get_entry().option & storage::option_noreply) {
 						// a noreply client write on its way to the master: its
 						// sender is not waiting for it, so it is routed again

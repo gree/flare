@@ -126,7 +126,7 @@ theorem drainHeldKeys_mem (l : Ledger) (cfg : Config) (k : String) :
     k ∈ drainHeldKeys l cfg ↔
       ∃ e ∈ l.entries, e.oldMaster = k ∧
         (e.phase == .requested || e.phase.oldIsDown || e.phase == .promoting
-          || retryable cfg e) = true := by
+          || drainRetained cfg e) = true := by
   unfold drainHeldKeys
   simp only [List.mem_map, List.mem_filter]
   constructor
@@ -136,23 +136,28 @@ theorem drainHeldKeys_mem (l : Ledger) (cfg : Config) (k : String) :
     exact ⟨e, ⟨he, hp⟩, rfl⟩
 
 /-- An aborted entry holds its old master from the drain exactly when it is
-    retryable under `cfg` (the same `cfg` as `step` and `retryDecision`). -/
+    retryable or awaiting its re-handover under `cfg` (the same `cfg` as `step` and `retryDecision`). -/
 theorem drainHeldKeys_cons_aborted (e : Entry) (es : List Entry) (cfg : Config)
     (h : e.phase = .aborted) :
     drainHeldKeys { entries := e :: es } cfg =
-      (if retryable cfg e = true then [e.oldMaster] else []) ++ drainHeldKeys { entries := es } cfg := by
+      (if drainRetained cfg e = true then [e.oldMaster] else []) ++ drainHeldKeys { entries := es } cfg := by
   unfold drainHeldKeys
   simp only [List.filter_cons, h]
   have h1 : (Phase.aborted == Phase.requested) = false := rfl
   have h2 : (Phase.aborted == Phase.promoting) = false := rfl
-  cases hr : retryable cfg e <;> simp [Phase.oldIsDown, h1, h2]
+  cases hr : drainRetained cfg e <;> simp [Phase.oldIsDown, h1, h2]
 
 /-- At or past `maxAttempts` an aborted entry does not hold its old master:
     the one-map drain takes it (other entries of the ledger are separate). -/
 theorem drainHeldKeys_exhausted (e : Entry) (es : List Entry) (cfg : Config)
     (h : e.phase = .aborted) (hn : cfg.maxAttempts ≤ e.attempt) :
     drainHeldKeys { entries := e :: es } cfg = drainHeldKeys { entries := es } cfg := by
-  rw [drainHeldKeys_cons_aborted e es cfg h, not_retryable_of_ge cfg e hn]
+  have hd : drainRetained cfg e = false := by
+    unfold drainRetained reHandoverPending
+    have h1 := not_retryable_of_ge cfg e hn
+    have h2 : decide (e.attempt < cfg.maxAttempts) = false := by simp; omega
+    simp [h1, h2]
+  rw [drainHeldKeys_cons_aborted e es cfg h, hd]
   simp
 
 /-! ## (d) liveness: finitely many retries, then the drain

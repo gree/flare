@@ -862,13 +862,27 @@ def restartAfterDemote (e : Entry) (succ : String) (now : Nat) : Entry :=
 def abandonRollback (e : Entry) (now : Nat) (why : String) : Entry :=
   { toPhase e .aborted now why with noRollback := true }
 
+/-- An aborted attempt whose V1 went out and whose rollback V1' has not: the
+    old master is the Master/Down placeholder and the entry is still to be
+    driven by the handover (V1' while the pod lives, else a new ordered
+    handover, `rollbackGuard`), attempts left. Not `retryable` (that needs
+    the rollback done), but the same orchestration: between the abort and the
+    next pass's re-handover the one-map drain must not take the placeholder
+    (E2E 49266930311 S9: the drain line after attempts 1 and 2). -/
+def reHandoverPending (cfg : Config) (e : Entry) : Bool :=
+  rollbackDue e && e.attempt < cfg.maxAttempts
+
+/-- The aborted entry still holds its old master from the one-map drain. -/
+def drainRetained (cfg : Config) (e : Entry) : Bool :=
+  retryable cfg e || reHandoverPending cfg e
+
 /-- Old masters the one-map drain must leave alone: their handover is in
     progress (requested … promoting), or aborted and still to be retried.
     Once the attempts are used up the drain gets the master back (the old
     behaviour, logged as not loss-free). -/
 def drainHeldKeys (l : Ledger) (cfg : Config := {}) : List String :=
   (l.entries.filter fun e => e.phase == .requested || e.phase.oldIsDown || e.phase == .promoting
-      || retryable cfg e).map (·.oldMaster)
+      || drainRetained cfg e).map (·.oldMaster)
 
 /-- Old masters a running handover owns: the plain drain path leaves them. -/
 def ownedMasters (l : Ledger) : List String :=

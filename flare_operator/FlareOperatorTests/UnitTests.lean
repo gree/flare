@@ -45,6 +45,7 @@ import FlareOperatorTests.UnitTestsRolling
 import FlareOperatorTests.UnitTestsAbsentWindow
 import FlareOperatorTests.UnitTestsHandoverWindow
 import FlareOperatorTests.UnitTestsHandoverWindowProto
+import FlareOperatorTests.UnitTestsPlaceholderDrain
 import FlareOperatorTests.UnitTestsRestartWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsCountGate
@@ -2719,6 +2720,27 @@ private def checkAuthoritativeHistory (ctx : Ctx) : IO Unit := do
       && isCont (some nrOther) oC && PromotionEvidence.commitDecision (some nrOther) oC true)
   check ctx "continued: a matching continued history does NOT bypass an unsound follow reason (needs_rebuild + apply_error is FORBIDDEN, refused in a proven handover)"
     (isForb (some nrApply) oC && refused nrApply oC)
+  -- A3c (E2E 151476192414): the committed replica replaces the force-deleted, recreated-empty successor `s`,
+  -- which the live map still names Active master; the replica declared needs_rebuild against it
+  -- ("lineage differs: copy M2, master s <other lineage>", follow reason master_id_mismatch)
+  let nrSucc := contBody ++ "STAT repl_read_source_state needs_rebuild\r\nSTAT repl_follow_last_reason master_id_mismatch\r\nSTAT repl_read_source_reason lineage differs: copy M2, master s 52387489\r\nEND\r\n"
+  let presentOf := fun (ms : List (String × Bool)) (proven : Bool) (fenced : List String) =>
+    { oC with partitionHasMaster := PromotionEvidence.presentMasterAtCommit ms proven fenced }
+  check ctx "replacement: the replaced successor (still Master/Active in the live map) is no present master for the R3 markers — the committed replica that declared needs_rebuild against it is CONTINUED and accepted in the proven handover; counting it (the old gate) was FORBIDDEN (A3c)"
+    (isForb (some nrSucc) (presentOf [("s", true)] true [])
+      && !PromotionEvidence.commitDecision (some nrSucc) (presentOf [("s", true)] true []) true
+      && isCont (some nrSucc) (presentOf [("s", true)] true ["s"])
+      && PromotionEvidence.commitDecision (some nrSucc) (presentOf [("s", true)] true ["s"]) true)
+  check ctx "replacement: only the proven handover's replaced successor is excepted — another Active master, an unproven commit, or a successor that is not the replaced one still counts; the old master's Down placeholder is excepted only in a proven handover"
+    (PromotionEvidence.presentMasterAtCommit [("s", true), ("x", true)] true ["s"]
+      && PromotionEvidence.presentMasterAtCommit [("s", true)] false ["s"]
+      && PromotionEvidence.presentMasterAtCommit [("s", true)] true ["other"]
+      && PromotionEvidence.presentMasterAtCommit [("old", false)] false []
+      && !PromotionEvidence.presentMasterAtCommit [("old", false)] true []
+      && !PromotionEvidence.presentMasterAtCommit [] false []
+      && !PromotionEvidence.presentMasterAtCommit [("s", true)] true ["s"]
+      && isForb (some nrSucc) (presentOf [("s", true), ("x", true)] true ["s"])
+      && !PromotionEvidence.commitDecision (some nrSucc) (presentOf [("s", true)] false ["s"]) false)
   let attrBody := contBody ++ "STAT rebuild_parked 0\r\nSTAT rocksdb_switch_unresolved 0\r\nSTAT rocksdb_partition_binding "
   let attrOk := attrBody ++ PromotionEvidence.bindingFor 0 1 1024 ++ "\r\nEND\r\n"
   let oA := { oC with attributedRejoin := true, expectedBinding := some (PromotionEvidence.bindingFor 0 1 1024) }
@@ -3953,6 +3975,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsHandoverWindow.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsPlaceholderDrain.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRestartWindow.results do
     check ctx name ok

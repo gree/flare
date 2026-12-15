@@ -4029,6 +4029,8 @@ while True:
     && FlareOperator.E2E.Helpers.containsSubstr o.stdout "ADDR host=localhost first=127.0.0.1 last=127.0.0.1 changes=0"
   check ctx s!"load writer: the rendered program resolves, connects, stores against a fake server, writes the log and the address file ({o.stdout.take 300}{o.stderr.take 200})" ok
 
+-- one `for` per test module: past ~70 of them the default recursion depth is exceeded
+set_option maxRecDepth 4096 in
 def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
   for (name, ok) in FlareOperator.UnitTestsHandover.results do

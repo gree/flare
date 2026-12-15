@@ -513,6 +513,7 @@ private def statusWriteResults : List (String × Bool) := Id.run do
   let wv := swTick (some zv2) (okObs 1400) { stored := prep, mem := prep, live := 5 }
   r := r ++ [("status-write failure (unpersisted) on committingReplicas V2 recorded: V2 is committed in memory once, nothing is sent, the carried entry names it, and the tick-end persist records it before any send",
               wv.pubs.isEmpty && wv.commits == 1 && wv.mem.v2 == some 6 && wv.stored.v2 == some 6)]
+  return r
 
 /-- Successor prewarm (docs/switch-latency-analysis.md, improvement 2): issued before V1, waited for at most
     the bound, never on a failover. -/

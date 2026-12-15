@@ -144,7 +144,10 @@ API cannot be reached.
     c. The error replies a client may see because of a switch are
        `SERVER_ERROR no partition available` (a write: W ran out),
        `SERVER_ERROR read unavailable` (a read: W ran out; never a miss or an
-       older value instead) and connection errors to a server that is gone. *Network exceptions, kept apart from a and
+       older value instead), `SERVER_ERROR request timeout` followed by the
+       close of the connection (the request itself did not arrive completely
+       within W: nothing of it is applied) and connection errors to a server
+       that is gone. *Network exceptions, kept apart from a and
        b:* when the path between the client and the server is cut, flare
        cannot bound what the client sees. A connect that never reaches a
        server, and a request or reply lost on a cut path after the connect,

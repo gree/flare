@@ -31,6 +31,9 @@
 #include <connection_tcp.h>
 
 #include <iostream>
+#include <vector>
+#include <utility>
+#include <string>
 #include <time.h>
 #include <errno.h>
 #include <poll.h>
@@ -680,6 +683,200 @@ namespace test_connection_tcp
 		const uint64_t t_end = mono_ms();
 		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
 		cut_assert_operator(t_end, <=, t0 + W + 20, cut_message("ended %llu ms after the first chunk (W %d)", (unsigned long long)(t_end - t0), W));
+	}
+
+	// ---- deterministic chunk shapes (read seam): a stream read may return
+	// less than asked, so the aggregation of several ::read calls is injected
+	// with exact chunks and receive times. The kernel socket holds the whole
+	// byte sequence (poll and FIONREAD see it); the scripted _sys_read hands
+	// it out chunk by chunk.
+	namespace {
+		class scripted_tcp : public connection_tcp {
+		public:
+			std::vector<std::pair<std::string, uint64_t> > script;
+			size_t next;
+			uint64_t cur_ms;
+			scripted_tcp(int sock, struct sockaddr_un addr) : connection_tcp(sock, addr), next(0), cur_ms(0) { }
+			uint64_t deadline_ms() const { return this->_deadline_ms; }
+			void chunk(const std::string& data, uint64_t at_ms) { script.push_back(std::make_pair(data, at_ms)); }
+		protected:
+			virtual ssize_t _sys_read(char* buf, size_t len) {
+				if (next >= script.size()) {
+					return 0;
+				}
+				const std::string& d = script[next].first;
+				const size_t n = d.size() < len ? d.size() : len;
+				memcpy(buf, d.data(), n);
+				cur_ms = script[next].second;
+				next++;
+				return (ssize_t)n;
+			}
+			virtual uint64_t _recv_clock() { return cur_ms; }
+		};
+		struct scripted_pair {
+			int fds[2];
+			scripted_tcp* c;
+			scripted_pair() : c(NULL) {
+				fds[0] = fds[1] = -1;
+				if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return;
+				struct sockaddr_un un_addr;
+				memset(&un_addr, 0, sizeof(un_addr));
+				c = new scripted_tcp(fds[0], un_addr);
+				c->set_read_timeout(8000);
+			}
+			// the kernel side: all bytes of the scripted chunks, readable at once
+			void feed_kernel() {
+				std::string all;
+				for (size_t i = 0; i < c->script.size(); i++) all += c->script[i].first;
+				signal(SIGPIPE, SIG_IGN);
+				const ssize_t w = write(fds[1], all.data(), all.size());
+				(void)w;
+			}
+			~scripted_pair() {
+				delete c;
+				if (fds[1] >= 0) ::close(fds[1]);
+			}
+		};
+		const int sW = 800;
+		// request 2 is consumed by the next readline: its arrival and deadline
+		void assert_next_request(scripted_tcp* c, uint64_t expect_arrival, const char* expect_line) {
+			c->release_request_deadline();
+			c->begin_request(sW);
+			char* line = NULL;
+			const int n = c->readline(&line);
+			cut_assert_operator(n, >, 0);
+			cut_assert_equal_string(expect_line, line);
+			delete[] line;
+			const uint64_t expect_deadline = expect_arrival + (uint64_t)(sW - connection::reply_reserve_for(sW));
+			cut_assert_true(c->request_arrival_ms() == expect_arrival, cut_message("arrival %llu, expected %llu", (unsigned long long)c->request_arrival_ms(), (unsigned long long)expect_arrival));
+			cut_assert_true(c->deadline_ms() == expect_deadline, cut_message("deadline %llu, expected %llu", (unsigned long long)c->deadline_ms(), (unsigned long long)expect_deadline));
+		}
+	}
+
+	// shape 1: request 2's head ("ge") is in chunk 1, the rest in chunk 2
+	void test_chunk_seam_readline_remainder_head_in_first_chunk_takes_first_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("get a\r\nge", t1);
+		sp.c->chunk("t b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* line = NULL;
+		cut_assert_equal_int(6, sp.c->readline(&line));
+		cut_assert_equal_string("get a\n", line);
+		delete[] line;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t1, "get b\n");
+	}
+
+	// shape 2: request 2 starts exactly at the chunk boundary
+	void test_chunk_seam_readline_remainder_on_chunk_boundary_takes_second_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("get a\r\n", t1);
+		sp.c->chunk("get b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* line = NULL;
+		cut_assert_equal_int(6, sp.c->readline(&line));
+		cut_assert_equal_string("get a\n", line);
+		delete[] line;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t2, "get b\n");
+	}
+
+	// shape 1 for readsize(expect_len): the block, then request 2's head in the same chunk
+	void test_chunk_seam_readsize_remainder_head_in_first_chunk_takes_first_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("abcdege", t1);
+		sp.c->chunk("t b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* body = NULL;
+		cut_assert_equal_int(5, sp.c->readsize(5, &body));
+		cut_assert_equal_int(0, memcmp("abcde", body, 5));
+		delete[] body;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t1, "get b\n");
+	}
+
+	// shape 2 for readsize(expect_len): the block ends exactly at the chunk boundary
+	void test_chunk_seam_readsize_remainder_on_chunk_boundary_takes_second_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("abcde", t1);
+		sp.c->chunk("get b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* body = NULL;
+		cut_assert_equal_int(5, sp.c->readsize(5, &body));
+		cut_assert_equal_int(0, memcmp("abcde", body, 5));
+		delete[] body;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t2, "get b\n");
+	}
+
+	// the same two shapes through read(expect_len) itself
+	void test_chunk_seam_read_expect_len_split_shapes()
+	{
+		{
+			scripted_pair sp;
+			cut_assert_not_null(sp.c);
+			const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+			sp.c->chunk("abcdege", t1);
+			sp.c->chunk("t b\r\n", t2);
+			sp.feed_kernel();
+			sp.c->begin_request(sW);
+			char* p = NULL;
+			bool actual = false;
+			cut_assert_equal_int(5, sp.c->read(&p, 5, false, actual));
+			cut_assert_true(actual);
+			delete[] p;
+			assert_next_request(sp.c, t1, "get b\n");
+		}
+		{
+			scripted_pair sp;
+			cut_assert_not_null(sp.c);
+			const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+			sp.c->chunk("abcde", t1);
+			sp.c->chunk("get b\r\n", t2);
+			sp.feed_kernel();
+			sp.c->begin_request(sW);
+			char* p = NULL;
+			bool actual = false;
+			cut_assert_equal_int(5, sp.c->read(&p, 5, false, actual));
+			cut_assert_true(actual);
+			delete[] p;
+			assert_next_request(sp.c, t2, "get b\n");
+		}
+	}
+
+	// push_back of a consumed request: the first chunk of the last socket read
+	// is never later than its real receive time
+	void test_chunk_seam_push_back_takes_the_first_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("get ", t1);
+		sp.c->chunk("a\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* line = NULL;
+		cut_assert_equal_int(6, sp.c->readline(&line));
+		cut_assert_equal_string("get a\n", line);
+		sp.c->push_back(line, 6);
+		delete[] line;
+		assert_next_request(sp.c, t1, "get a\n");
 	}
 
 	void test_request_window_off_pipelined_request_is_unchanged()

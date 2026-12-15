@@ -509,9 +509,9 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 			*p = new char[bufsiz];
 		}
 
-		int tmp = ::read(this->_sock, (*p) + len, bufsiz - len);
+		int tmp = this->_sys_read((*p) + len, bufsiz - len);
 		if (tmp > 0) {
-			this->_last_recv_ms = connection_tcp::_now_ms();
+			this->_last_recv_ms = this->_recv_clock();
 			this->_chunk_recv.push_back(std::make_pair(len, this->_last_recv_ms));
 		}
 		if (tmp == 0) {

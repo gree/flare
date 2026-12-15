@@ -122,6 +122,13 @@ protected:
 	// label (the dial destination) instead of the peer's socket address.
 	string							_dial_label;
 
+	// The two inputs of the socket read loop that come from the environment,
+	// as virtual methods only so a test can inject an exact chunk sequence
+	// with chosen receive times (a stream read may return less than asked):
+	// the syscall read, and the clock stamped on the chunk it returned.
+	virtual ssize_t _sys_read(char* buf, size_t len) { return ::read(this->_sock, buf, len); };
+	virtual uint64_t _recv_clock() { return connection_tcp::_now_ms(); };
+
 public:
 	static int read_timeout;												// msec, connections this process opens
 	static int accepted_read_timeout;								// msec, connections it accepts

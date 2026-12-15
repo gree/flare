@@ -97,6 +97,8 @@ namespace test_cluster
 
 	struct cluster_test : public cluster
 	{
+		// the write section (protected in cluster): tests hold it as a reconstruction does
+		pthread_rwlock_t* write_section_lock() { return &this->_mutex_write_section; }
 		cluster_test(std::string data_dir):
 			cluster(req_tp, other_tp, "localhost", 11211) {
 			char cwd[PATH_MAX];
@@ -1266,7 +1268,7 @@ namespace test_cluster
 		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
 		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
 		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
-		pthread_rwlock_wrlock(&cluster._mutex_write_section);	// the reconstruction's hold
+		pthread_rwlock_wrlock(cluster.write_section_lock());	// the reconstruction's hold
 		ppw_arg a;
 		a.c = &cluster;
 		a.key = "k";
@@ -1277,7 +1279,7 @@ namespace test_cluster
 		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
 		usleep(2500 * 1000);					// held for far longer than W
 		const int done_during_hold = ld(&a.done);
-		pthread_rwlock_unlock(&cluster._mutex_write_section);
+		pthread_rwlock_unlock(cluster.write_section_lock());
 		pthread_join(t, NULL);
 		cut_assert_equal_int(1, done_during_hold, cut_message("the write waited out the hold"));
 		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
@@ -1300,7 +1302,7 @@ namespace test_cluster
 		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
 		v.push_back(mk("s1", 12121, cluster::role_slave, cluster::state_active, 0));
 		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
-		pthread_rwlock_wrlock(&cluster._mutex_write_section);
+		pthread_rwlock_wrlock(cluster.write_section_lock());
 		ppw_arg a;
 		a.c = &cluster;
 		a.key = "k";
@@ -1311,7 +1313,7 @@ namespace test_cluster
 		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
 		usleep(400 * 1000);
 		const int done_during_hold = ld(&a.done);
-		pthread_rwlock_unlock(&cluster._mutex_write_section);
+		pthread_rwlock_unlock(cluster.write_section_lock());
 		const bool finished = wait_flag(&a.done, 5000);
 		if (!finished) {
 			cluster.set_master_wait_ms(0);

@@ -651,7 +651,7 @@ def hoReads (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (ac : HoAcc) (e 
   -- (a write that finds no reading < 1.5 s old reads it itself; none while the keeper's view stands)
   let leaseTask ← if HandoverDrive.leasePrefetch contOn e
       -- the keeper's view stands for the write's lease proof (LeaseView): no reading is needed
-      && (← Bridge.leaseViewCasBefore identity (hoScopeEntries [e]) (← epochKnownRef.get)).isNone
+      && (← Bridge.leaseViewCasBefore identity (← hoCaller e) (← epochKnownRef.get)).isNone
       && !(← do
         -- a reading the write would reuse needs no second one beside the reads
         match ← leaseSeenRef.get with
@@ -1147,7 +1147,7 @@ def hoPrepare (hc : HoCtx) (tk : HoTick) (rd : HoRd) (sp : HoStep) : IO HoStep :
     -- confirmed before the first request that changes anything.
     let written : IO Bool := pure true
     let prepared ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) written
-      (do match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceWindow leaseName ns identity (hoScopeEntries [e1])) with | .ok held => pure held | .error _ => pure false) leaseName identity
+      (do match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceWindow leaseName ns identity (← hoCaller e1)) with | .ok held => pure held | .error _ => pure false) leaseName identity
     -- the write is awaited whatever the prepare returned (a path that
     -- sent nothing may not have reached it); a write not confirmed drops
     -- the result: the entry stays as it was
@@ -1352,7 +1352,7 @@ def hoSendTargeted (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoS
               go := false
               if sendNow then
                 let n0 ← targetedSendCountRef.get
-                okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo (hoScopeEntries [e1]) "handover (prepared replicas)" targets
+                okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo (← hoCaller e1) "handover (prepared replicas)" targets
                 v2CrashPoint "after-targeted-publish"
                 let v2Now := e1.v2.getD 0
                 -- started with V2 itself: a send that started with another

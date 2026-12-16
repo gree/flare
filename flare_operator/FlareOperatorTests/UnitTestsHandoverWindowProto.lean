@@ -193,8 +193,8 @@ def results : List (String × Bool) := Id.run do
                 && recover true true false .discarded true == .reHandover
                 && recoverFor true true true true .opened true == .reHandover
                 && recoverFor true true true false .discarded true == .reHandover)]
-  r := r ++ [("window proto: recovery — a terminating old master changes nothing else: not fenced is still abandoned, unreadable still halts, a sealed successor still goes on, a committed one is forward; not terminating still rolls back",
-              recover true false true .opened true == .abortBeforeFence && recover true false true .discarded true == .abortBeforeFence
+  r := r ++ [("window proto: recovery — a terminating old master changes nothing else (the case before V1 is UnitTestsTakeoverBeforeV1): unreadable still halts, a sealed successor still goes on, a committed one is forward; not terminating still rolls back and is still abandoned before the fence",
+              recover true false true .opened false == .abortBeforeFence && recover true false true .discarded false == .abortBeforeFence
                 && (match recover false true true .opened true with | .halt _ => true | _ => false)
                 && recover true true true .sealedRec true == .goOn && recover true true true .committed true == .forward
                 && recover true true true .opened false == .rollBack

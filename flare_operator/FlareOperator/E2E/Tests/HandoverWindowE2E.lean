@@ -134,6 +134,14 @@ private def operatorLog (c : Ctx) (since : String) : IO String := do
   | .ok o => pure o
   | .error _ => pure ""
 
+/-- The operator's log of the PREVIOUS container (the process that exited after a restart), from `since`:
+    empty when the container never restarted. A holder that loses its lease exits and is restarted, so the
+    lines it wrote up to the exit are only here. -/
+private def operatorLogPrevious (c : Ctx) (since : String) : IO String := do
+  match ← kubectl ["logs", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "--previous", "--since-time", since, "--tail=-1"] with
+  | .ok o => pure o
+  | .error _ => pure ""
+
 private def nowIso : IO String :=
   return (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
 
@@ -1049,7 +1057,13 @@ def keeperCasAgedTest (c : Ctx) : IO TestResult := do
     foreign holder and drops the view for good; the check after the CAS reads the lease and finds
     the holder changed: nothing is sent or committed for that write (no V2, no publish line between
     the held write and the refusal), the old leader stops, and the cluster recovers when the foreign
-    lease has lapsed. -/
+    lease has lapsed. The old holder's lines are in the operator's `--previous` log (it exits and is
+    restarted), which the check reads with the current one.
+    The test is judged by the fault class (`faultInjectionSuites`, slug `hw-keeper-cas-takeover`; spec
+    14b): the operator is stopped on purpose mid-handover and the lease is taken over, so the
+    writers are gated at W = 20 s, the 14c errors (no partition available, connection errors,
+    timeouts) are allowed inside the fault window and bounded, ACK loss is 0, and the
+    master-absent window is measured and bounded at W / 2. -/
 def keeperCasTakeoverTest (c : Ctx) : IO TestResult := do
   let t0 ← nowIso
   keeperSeamClear c
@@ -1075,11 +1089,18 @@ def keeperCasTakeoverTest (c : Ctx) : IO TestResult := do
     | .ok b => pure b
     | .error _ => pure false
   keeperSeamClear c
-  let log ← operatorLog c t0
+  -- the old holder exits on the taken lease and the container restarts: the hold line and everything the
+  -- holder wrote up to its exit are in the PREVIOUS log, the new process's in the current one
+  let prev ← operatorLogPrevious c t0
+  let log := prev ++ "\n" ++ (← operatorLog c t0)
   let lines := log.splitOn "\n"
   let holdIdx := lines.findIdx? (containsSubstr · "the status write's lease check after the CAS held")
-  c.art "keeper.txt" s!"takeover patched {took}; hold line index {holdIdx}"
+  c.art "keeper.txt" s!"takeover patched {took}; hold line index {holdIdx}; previous log {prev.length} chars"
+  c.art "keeper-operator-log.txt" log
   if !took then return .fail "not exercised: no status write was held after its CAS, so the lease was never taken"
+  -- the taker acted on that line, so it is in one of the two logs; not finding it is a failure of the check, never a skip
+  if holdIdx.isNone then
+    return .fail "the held-write line is in neither the operator's current nor its previous log: the 'sends and commits nothing' check could not be made"
   if let some i := holdIdx then
     let after := lines.drop i
     let stopIdx := after.findIdx? fun l => containsSubstr l "the lease or the leader epoch changed while the status was written"

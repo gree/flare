@@ -3873,7 +3873,7 @@ private def runReconcileDriver (stateRef : IO.Ref FlareClusterState)
     (heldKeys : List String)
     (crName ns : String) : IO Unit := do
   promotionAbortedRef.set false
-  -- Wall-clock grace: the FSM keeps skipping dead detection and drain while
+  -- Wall-clock grace: the FSM keeps skipping dead detection (not the drain of a Terminating node) while
   -- graceCycles > 0, and reads it as remaining seconds + 1.
   let graceS ← startupGraceSeconds
   let elapsedS := ((← IO.monoMsNow) - (← leaderSinceMsRef.get)) / 1000
@@ -3881,7 +3881,7 @@ private def runReconcileDriver (stateRef : IO.Ref FlareClusterState)
   let prevGrace ← graceCyclesRef.get
   graceCyclesRef.set (if remaining > 0 then remaining + 1 else 0)
   if remaining == 0 && prevGrace > 0 then
-    IO.eprintln s!"[flare-operator] grace period over after {elapsedS}s: dead-node detection and graceful drain active"
+    IO.eprintln s!"[flare-operator] grace period over after {elapsedS}s: dead-node detection active (the graceful drain of a Terminating node already ran during the grace)"
   let initialGrace ← graceCyclesRef.get
   let initialPhase ← migrationRef.get
   let waitS ← failoverWaitSeconds

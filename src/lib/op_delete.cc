@@ -100,7 +100,7 @@ int op_delete::_run_server() {
 			// we should not access variable "q"
 			return 0;
 		} else if (q->is_success() == false) {
-			return this->_send_result(result_server_error, "proxy error");
+			return this->_send_terminal_result(result_server_error, "no partition available");
 		} else {
 			return this->_send_result(q->get_result(), q->get_result_message().c_str());
 		}

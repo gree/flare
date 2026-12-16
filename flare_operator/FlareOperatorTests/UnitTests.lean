@@ -50,6 +50,7 @@ import FlareOperatorTests.UnitTestsLeaseView
 import FlareOperatorTests.UnitTestsCasToken
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
+import FlareOperatorTests.UnitTestsTakeoverBeforeV1
 import FlareOperatorTests.UnitTestsRestartWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsCountGate
@@ -4128,6 +4129,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsPlaceholderDrain.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsTakeoverBeforeV1.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRestartWindow.results do
     check ctx name ok

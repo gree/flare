@@ -628,6 +628,12 @@ def hoCallerEntries (sc : Option LeaseView.Scope) (durable : List Handover.Entry
       | none => mine
     | _ => mine
 
+/-- The fast loop renews the lease itself (in series with its steps) 2 s after its last renew,
+    unless the keeper's view stands for the handovers in a window now (it is renewed beside the
+    loop and proves the lease). -/
+def hoFastRenewDue (nowMs renewedMs : Nat) (viewStands : Bool) : Bool :=
+  nowMs ≥ renewedMs + 2000 && !viewStands
+
 /-- `hoCallerEntries` on the bound window scope and the persisted ledger now. -/
 def hoCaller (e : Handover.Entry) : IO (List LeaseView.ScopeEntry) :=
   return hoCallerEntries (← Bridge.windowScopeRef.get) (← handoverDurableRef.get).entries e

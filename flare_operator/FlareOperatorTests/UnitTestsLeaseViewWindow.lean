@@ -267,7 +267,10 @@ private def phaseResults : List (String × Bool) :=
   , ("phase rebind: backward, out of a rollback, or a closed / requested phase does not",
     !adv .promoting .committingReplicas && !adv .preparing .demoting && !adv .rollingBack .promoting
       && !adv .promoting .rollingBack && !adv .requested .demoting && !adv .demoting .done
-      && !adv .done .done && !adv .aborted .aborted && !adv .requested .requested)]
+      && !adv .done .done && !adv .aborted .aborted && !adv .requested .requested)
+  , ("fast loop: the serial renew is due 2 s after the last one, unless the keeper's view stands for the window's handovers",
+    FlareOperator.hoFastRenewDue 3000 1000 false && !FlareOperator.hoFastRenewDue 2999 1000 false
+      && !FlareOperator.hoFastRenewDue 3000 1000 true && !FlareOperator.hoFastRenewDue 9000 1000 true)]
 
 def results : List (String × Bool) := scopeResults ++ invalidateResults ++ phaseResults
 

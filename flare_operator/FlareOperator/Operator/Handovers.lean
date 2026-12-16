@@ -204,7 +204,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       -- local kind 2026-10-28 (S8): an abort, its rollback and the pass
       -- around it outlasted the 15 s lease; the lease expired and the next
       -- maps were fenced. Renew every 2 s; on a lost lease stop here.
-      if (← IO.monoMsNow) >= renewedMs + 2000 then
+      -- inside a master-absent window the keeper's view, bound to these handovers, proves the
+      -- lease without a serial round (E2E hc-load 49817687336: this renew was the window's
+      -- only get/patch lease); when it does not stand the loop renews as before
+      if hoFastRenewDue (← IO.monoMsNow) renewedMs (← Bridge.leaseViewStands identity (hoScopeEntries acc.led.entries)) then
         if !(← renew) then
           IO.eprintln "[flare-operator] HANDOVER: the lease could not be renewed (not the holder, or the API refused); the fast loop stops and the rest of this pass is skipped — the leader loop decides"
           passLeaseLostRef.set true

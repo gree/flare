@@ -397,6 +397,10 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
       return .error (notSetUp "the cluster did not start this test with a master and a replica on its history (left by the previous test?)")
     c.conditions [s!"scenario: {op.label} under a client-like load (4 x 200/s via the partition Service, 2 x 200/s via the all-pods Service; a new connection per request, closed loop)"]
+    -- this scenario's operator lines start here: the cases of a suite share one operator, and a
+    -- window an earlier case held on purpose (K4, a fault-injection slug) is judged there, not here
+    -- (full matrix 49815331911: K5 failed on K4's 2210 ms window, its own was 206 ms)
+    let runSince := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
     -- one writer pod per writer (4 client-path + 2 all-pods): no source address opens more than ~200 new connections/s
     match ← c.ensureLoadWriter 6 with
     | .error e => return .error (notSetUp e)
@@ -927,7 +931,9 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
         checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the final master counted proxy_write_failed={failed} (noreply forwards counted as failed?)")
     let ips := ips0 ++ ips1 ++ ips2
     -- the master-absent window of each handover, from the operators' logs
-    let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000
+    let opLog ← match ← kubectl ["logs", "-l", s!"app={c.cfg.operatorName}", "-n", c.cfg.«namespace», "--since-time", runSince, "--tail=-1"] with
+      | .ok o => pure o
+      | .error _ => pure ""
     let absent := AbsentWindow.scan opLog
     c.event (absentSummary absent (absentBound.getD (absentBoundMs c.cfg)))
     -- the continuation's healthy window is the SHORT one: the promotion gates

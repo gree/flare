@@ -210,4 +210,35 @@ def apiDeadlineLines (log : String) : List String :=
 def apiDescribe (xs : List ApiLine) : String :=
   s!"{xs.length} window(s); serial API rounds {xs.map (·.rounds)}; calls {xs.map (·.calls)}; window ms {xs.map (·.windowMs)}"
 
+/-- An RFC 3339 UTC time (`2026-12-16T14:47:57.8095Z`, `…:57Z`) as a key that orders by time at
+    nanosecond precision: the seconds part and the fraction padded to 9 digits. none when it is not
+    one. -/
+def tsKey (ts : String) : Option (String × String) :=
+  if !ts.endsWith "Z" || ts.length < 20 then none
+  else
+    let body := ts.dropRight 1
+    let secs := body.take 19
+    let rest := body.drop 19
+    if secs.length != 19 || secs.get ⟨10⟩ != 'T' then none
+    else if rest.isEmpty then some (secs, "000000000")
+    else if rest.startsWith "." && (rest.drop 1).all Char.isDigit && rest.length ≤ 10 then
+      let f := rest.drop 1
+      some (secs, f ++ "".pushn '0' (9 - f.length))
+    else none
+
+/-- The lines of a `kubectl logs --timestamps` output written at or after `since` (an RFC 3339 UTC
+    time with any fraction), each without its timestamp. `--since-time` is whole seconds at the API,
+    so up to a second of earlier lines comes with it; they are dropped here. A line whose timestamp
+    cannot be read is dropped. -/
+def linesSince (since : String) (log : String) : String :=
+  match tsKey since with
+  | none => ""
+  | some b =>
+    "\n".intercalate <| (log.splitOn "\n").filterMap fun l =>
+      match l.splitOn " " with
+      | ts :: rest => match tsKey ts with
+        | some k => if k.1 > b.1 || (k.1 == b.1 && k.2 >= b.2) then some (" ".intercalate rest) else none
+        | none => none
+      | [] => none
+
 end FlareOperator.E2E.AbsentWindow

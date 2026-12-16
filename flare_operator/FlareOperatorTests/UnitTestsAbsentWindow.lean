@@ -265,6 +265,20 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("latency: the increment is signed (operation minus control) and shares are per mille",
               signedMs 5000 2500 == "+2.5 ms" && signedMs 1000 1500 == "-0.5 ms"
                 && over100PerMille (loadStats lres) == 666)]
+  -- a case's own operator lines: the boundary is the case's start at nanosecond precision
+  -- (`--since-time` is whole seconds; reviewer of PR 255)
+  let tl := lines ["2026-12-16T15:37:34.999999999Z " ++ v2 0 2210, "2026-12-16T15:37:35.120Z " ++ opens 0 100,
+                   "2026-12-16T15:37:35.5Z " ++ v2 0 300, "garbage line"]
+  let own := scan (linesSince "2026-12-16T15:37:35.1Z" tl)
+  r := r ++ [("case lines: lines before the boundary in the same second are dropped (no stray close of the earlier case), the case's own window pairs",
+              own.windows == [{ partition := "0", ms := 200, kind := .v2 }] && own.strayCloses == 0 && own.opened == 1)
+    , ("case lines: timestamps compare at nanosecond precision, a boundary or line without a fraction is whole seconds, the timestamp is removed",
+              tsKey "2026-12-16T15:37:35Z" == some ("2026-12-16T15:37:35", "000000000")
+                && tsKey "2026-12-16T15:37:35.12Z" == some ("2026-12-16T15:37:35", "120000000")
+                && tsKey "nope" == none && tsKey "2026-12-16T15:37:35.1234567890Z" == none
+                && linesSince "2026-12-16T15:37:35Z" "2026-12-16T15:37:35Z a b" == "a b"
+                && linesSince "2026-12-16T15:37:35.000000001Z" "2026-12-16T15:37:35Z a" == ""
+                && linesSince "bad" "2026-12-16T15:37:35Z a" == "")]
   return r
 
 end FlareOperator.UnitTestsAbsentWindow

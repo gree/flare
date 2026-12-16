@@ -436,6 +436,18 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let opBefore ← opUids ()
     let (ips0, _) ← observe c 10 (pure false)
     let ns := c.cfg.«namespace»
+    -- this scenario's operator lines start here, just before the operation, at nanosecond
+    -- precision: the cases of a suite share one operator, and a window an earlier case held on
+    -- purpose (K4, a fault-injection slug) is judged there, not here (full matrix 49815331911: K5
+    -- failed on K4's 2210 ms window, its own was 206 ms). No window of an earlier case may still be
+    -- open at the boundary (it would close inside this case).
+    let runSince := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.%NZ"] }).stdout.trim
+    match ← kubectl ["logs", "-l", s!"app={c.cfg.operatorName}", "-n", c.cfg.«namespace», "--tail=-1"] with
+    | .ok before =>
+      let open0 := (AbsentWindow.scan before).unclosed
+      if !open0.isEmpty then
+        return .error (notSetUp s!"a master-absent window of an earlier case is still open at this case's start: {open0}")
+    | .error e => return .error (notSetUp s!"the operator log could not be read at this case's start ({e})")
     c.event s!"{op.label} starts (master {p.master.name} on {p.master.node})"
     let mut opOk := true
     let mut opDetail := ""
@@ -927,7 +939,11 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
         checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the final master counted proxy_write_failed={failed} (noreply forwards counted as failed?)")
     let ips := ips0 ++ ips1 ++ ips2
     -- the master-absent window of each handover, from the operators' logs
-    let opLog ← kubectlLogsLabel s!"app={c.cfg.operatorName}" c.cfg.«namespace» 60000
+    -- `--since-time` is whole seconds at the API: the lines are cut at `runSince` itself
+    let opLog ← match ← kubectl ["logs", "-l", s!"app={c.cfg.operatorName}", "-n", c.cfg.«namespace», "--timestamps",
+        "--since-time", (runSince.take 19) ++ "Z", "--tail=-1"] with
+      | .ok o => pure (AbsentWindow.linesSince runSince o)
+      | .error e => return .error s!"unmeasured: the operator log since {runSince} could not be read ({e})"
     let absent := AbsentWindow.scan opLog
     c.event (absentSummary absent (absentBound.getD (absentBoundMs c.cfg)))
     -- the continuation's healthy window is the SHORT one: the promotion gates

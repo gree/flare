@@ -1,0 +1,126 @@
+/-
+  StateMachine/LeaseView.lean — the leader's own view of its lease, kept by the
+  lease keeper (Issue flare-window-api-reduction; reviewer conditions of
+  2026-12-15), so that the master-absent window does not renew the lease in
+  its serial path.
+
+  The view says: "this identity held the lease at epoch E until `heldUntilMs`
+  (a monotonic time)". Rules, each fixed by unit tests (UnitTestsLeaseView):
+
+  1. ONLY A CONFIRMED RENEW EXTENDS IT. `heldUntilMs` is set from the start of
+     a renew whose RESPONSE named this identity as the holder and the epoch
+     (`spec.leaseTransitions`; never the resourceVersion) the view already
+     knows. The start of the call counts, not its end: a late answer leaves
+     less, never more. Nothing else extends it (no timer, no read, no
+     request).
+  2. FAIL CLOSED. A failed renew, an unknown result (the call timed out: it
+     may have landed late), a foreign holder or a changed epoch drops the
+     proof (`unproven`): no action stands on the view until a renew's response
+     proves the lease again (the view) or the caller proves it itself by a
+     fresh read and renew. A foreign holder or a changed epoch is a loss
+     (`lost`, sticky): nothing stands on the view for good.
+  3. THE VIEW IS NOT A FENCE. It stands in for a renew only while the time
+     left is more than the bounded action, the API's upper bound, the clock
+     skew and a margin (`requiredMs`); a window needs its own length on top
+     (`extraMs`). A window is never opened just before `heldUntilMs`, and each
+     publish and commit asks again.
+-/
+import FlareOperator.Operator.LeaseKeeper
+
+namespace FlareOperator.LeaseView
+
+open FlareOperator.LeaseKeeper
+
+/-- One gated action's own time bound (ms): one API call of the status write. -/
+def actionBoundMs : Nat := 4000
+/-- The longest one API call inside a window waits for (`WindowApi.apiDeadlineMs`). -/
+def apiUpperBoundMs : Nat := 2000
+/-- The allowance for the clock difference between this process and the lease's own time. -/
+def skewMs : Nat := 1000
+/-- The margin kept on top. -/
+def marginMs : Nat := 1000
+
+/-- What must be left of the lease for the view to stand in for a renew. -/
+def requiredMs : Nat := actionBoundMs + apiUpperBoundMs + skewMs + marginMs
+
+/-- The keeper's period: a fifth of the lease (the leader loop's keeper; docs/window-api-reduction.md §7). -/
+def keeperPeriodMs (leaseMs : Nat) : Nat := leaseMs / 5
+
+/-- What must be left at the start of a window of `windowMs` (the formula of
+    docs/window-api-reduction.md §7): the bounded action + the API's upper bound + the clock
+    skew + the abort / fence margin + the window's own bound. -/
+def requiredForWindowMs (windowMs : Nat) : Nat := requiredMs + windowMs
+
+/-- The part of time (permille) a window of `windowMs` can start on the view alone, for a lease
+    of `leaseMs`, a keeper period of `periodMs` and one renew call taking `latencyMs`.
+    The view is `leaseMs - latency` just after a renew's response and `leaseMs - period - 2 x
+    latency` just before the next one (heldUntil counts from the start of the call, the
+    keeper sleeps its period after each call): it stands while that is more than the
+    requirement, so the part is (lease - latency - required) / (period + latency), within 0..1. -/
+def startPermille (leaseMs periodMs latencyMs windowMs : Nat) : Nat :=
+  let req := requiredForWindowMs windowMs
+  if leaseMs < latencyMs + req + 1 then 0
+  else min 1000 ((leaseMs - latencyMs - req) * 1000 / (periodMs + latencyMs))
+
+/-- The longest a standby waits for a crashed leader's lease, counted from the crash, in ms
+    (the lease just renewed): the duration. The shortest is `duration - period - latency`. -/
+def takeoverWorstMs (leaseMs : Nat) : Nat := leaseMs
+
+/-- Renews per minute per cluster (each renew is a read and a conditional patch) for a
+    renew call taking `latencyMs`, in tenths. -/
+def renewsPerMinuteTenths (periodMs latencyMs : Nat) : Nat := 600000 / (periodMs + latencyMs)
+
+structure State where
+  /-- the identity the proof is for (empty = none yet) -/
+  holder : String := ""
+  /-- the leadership epoch (`leaseTransitions`) the view knows -/
+  epoch : Option Nat := none
+  /-- monotonic ms until which a confirmed renew proves the lease; none = unproven -/
+  heldUntilMs : Option Nat := none
+  /-- a foreign holder or another epoch was seen: nothing stands on the view again -/
+  lost : Option String := none
+  deriving Repr, BEq, Inhabited
+
+/-- What a renew's RESPONSE (or the read before a conditional renew) says. -/
+def classify (identity : String) (known : Option Nat) (holder : String) (epoch : Nat) : Renewal :=
+  if holder != identity then .otherHolder
+  else match known with
+    | some e => if e == epoch then .renewed else .epochChanged
+    | none => .renewed
+
+/-- One renew result applied. `sentMs`: the monotonic time BEFORE the renew was
+    sent; `durationMs`: the lease's duration; `epoch`: from the response. -/
+def apply (s : State) (identity : String) (r : Renewal) (sentMs durationMs : Nat) (epoch : Nat) : State :=
+  if s.lost.isSome then s
+  else match r with
+    | .renewed =>
+      let fresh := sentMs + durationMs
+      { s with holder := identity, epoch := some epoch,
+               heldUntilMs := some (match s.heldUntilMs with | some u => max u fresh | none => fresh) }
+    | .otherHolder => { s with heldUntilMs := none, lost := some "another holder has the lease" }
+    | .epochChanged => { s with heldUntilMs := none, lost := some s!"the leadership epoch changed (was {s.epoch.getD 0}, now {epoch})" }
+    | .failed => { s with heldUntilMs := none }
+
+/-- Time left (ms) at `nowMs`; none = unproven or lost. -/
+def remainingMs (s : State) (identity : String) (nowMs : Nat) : Option Int :=
+  if s.lost.isSome || s.holder != identity then none
+  else s.heldUntilMs.map fun u => (u : Int) - nowMs
+
+/-- The view stands in for a renew: proven for this identity, not lost, and
+    more left than `requiredMs + extraMs`. -/
+def stands (s : State) (identity : String) (nowMs : Nat) (extraMs : Nat := 0) : Bool :=
+  match remainingMs s identity nowMs with
+  | some rem => rem > ((requiredMs + extraMs : Nat) : Int)
+  | none => false
+
+/-- The JSON patch of a renew (rule 4 of the reviewer's conditions): conditional on
+    the holder AND on the resourceVersion read with the holder and the epoch.
+    It never touches `leaseTransitions` or the holder. -/
+def renewPatch (identity resourceVersion now : String) : String :=
+  s!"[\{\"op\":\"test\",\"path\":\"/spec/holderIdentity\",\"value\":\"{identity}\"},\{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"{resourceVersion}\"},\{\"op\":\"replace\",\"path\":\"/spec/renewTime\",\"value\":\"{now}\"}]"
+
+/-- The epoch the view proves now (the leader epoch the ledger writes compare). -/
+def standingEpoch (s : State) (identity : String) (nowMs : Nat) (extraMs : Nat := 0) : Option Nat :=
+  if stands s identity nowMs extraMs then s.epoch else none
+
+end FlareOperator.LeaseView

@@ -831,8 +831,18 @@ def faultInjectionSuites : List (String × String) :=
     -- a ledger status write inside the window fails once (FLARE_TEST_STATUS_WRITE_FAIL_FILE)
   , ("hc-load-swfail-v2rec-ambiguous", "the `committingReplicas` write that records V2 reaches the API server but is reported failed (test seam)")
   , ("hc-load-swfail-v2rec-unpersisted", "the `committingReplicas` write that records V2 is refused (test seam)")
-  , ("hc-load-swfail-promoting-ambiguous", "the `promoting` write before the full V2 send reaches the API server but is reported failed (test seam)")
-  , ("hc-load-swfail-promoting-unpersisted", "the `promoting` write before the full V2 send is refused (test seam)") ]
+  , ("hc-load-swfail-promoting-ambiguous", "the `promoting` write that follows the full V2 publish reaches the API server but is reported failed (test seam)")
+  , ("hc-load-swfail-promoting-unpersisted", "the `promoting` write that follows the full V2 publish is refused (test seam)")
+  , ("hc-load-swfail-v2rec-tickend-unpersisted", "the V2-recorded write and the tick's own write of the carried entry are both refused (test seam)")
+  , ("hc-load-swfail-v2rec-tickend-ambiguous", "the V2-recorded write and the tick's own write of the carried entry both reach the API server but are reported failed (test seam)")
+    -- the operator process exits once at a point of the window's V2 sequence (FLARE_TEST_V2_CRASH_FILE), or a required
+    -- participant of the V2 commit answers as another pod (FLARE_TEST_WINDOW_HINT_REPLACED_FILE)
+  , ("hc-load-v2crash-after-v2-record", "the operator process exits after the ledger names the V2 intent, before the persist (test seam)")
+  , ("hc-load-v2crash-before-persist", "the operator process exits before the V2 ConfigMap persist (test seam)")
+  , ("hc-load-v2crash-after-persist", "the operator process exits after the V2 ConfigMap persist, before any publish (test seam)")
+  , ("hc-load-v2crash-after-targeted-publish", "the operator process exits after V2 reached the prepared replicas only (test seam)")
+  , ("hc-load-v2crash-after-full-publish", "the operator process exits after the V2 full publish, before the `promoting` write (test seam)")
+  , ("hc-load-hint-replaced", "a required participant of the V2 commit answers as another pod: the hint is dropped and the full gates run (test seam)") ]
 
 /-- The class of a test (`c.test` is `s-<scenario slug>`); none = the 2 s gate. -/
 -- limitUs = W = 20 s (NodeOpsSwitch.writeWaitMs)

@@ -2811,6 +2811,11 @@ private def executeEffects (effects : List K8sReconciler.FlareEffect)
       if (← promotionAbortedRef.get) then
         IO.eprintln "[flare-operator] node map NOT persisted this pass: its promotion was aborted (SAF-08 / history)"
         continue
+      -- the live map holds a V2 no confirmed ledger write names: the ConfigMap
+      -- the next operator loads must not hold it either
+      if ← v2NotDurable then
+        IO.eprintln "[flare-operator] node map NOT persisted this pass: the live map holds a handover V2 the ledger does not name yet"
+        continue
       -- the COMMITTED map (commitChecked's result: gates applied, transition
       -- ids attached) is the only source of what is persisted — never the
       -- FSM's candidate (review P1-1)
@@ -2988,7 +2993,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
   let keys := match gate with | .only ks => some ks | _ => keys
   -- the fence: the reading the handover's last status write left behind when
   -- it still stands in (HandoverWindow.leaseStands), else renew-and-read
-  let stillLeader ← match ← leaseFenceNow leaseName ns identity with
+  let stillLeader ← match ← WindowApiLog.bounded "lease fence" (.error "deadline") (leaseFenceNow leaseName ns identity) with
     | .ok held => pure held
     | .error e =>
       IO.eprintln s!"[flare-operator] lease fence ({why}): getLease failed ({e}); v{v} held for the next pass"
@@ -3001,10 +3006,17 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
   -- a handover's send takes a pod list younger than a second: it is read
   -- beside the persisted write (a read, nothing in it depends on the write),
   -- not after it, and the broadcast finds it standing
-  let listTask ← if recentPods && !(persistedCovers (← persistedVersionRef.get) v)
+  -- (a window's V2 whose participants were verified is sent on the list fixed before V1:
+  -- no pod list is taken here)
+  let reqNow ← broadcastRequiredRef.get
+  let hintNeeded := match keys with | some ks => ks | none => reqNow.getD []
+  let hintServes := (← hintPodsFor hintNeeded).isSome
+  let listTask ← if recentPods && !hintServes && !(persistedCovers (← persistedVersionRef.get) v)
     then some <$> IO.asTask (prio := .dedicated) (listFlaredPodsRecent crName ns) else pure none
+  let v2Seq := why.startsWith "handover (prepared"
+  if v2Seq && !(persistedCovers (← persistedVersionRef.get) v) then v2CrashPoint "before-persist"
   let persisted ← if persistedCovers (← persistedVersionRef.get) v then pure true
-    else match ← updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st) with
+    else match ← WindowApiLog.bounded "node-map persist" (.error "deadline") (updateFlaredConfigMap s!"{crName}-node-map" ns (serializeNodeMap st)) with
       | .ok () =>
         persistedVersionRef.modify (max v)
         pure true
@@ -3013,6 +3025,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
         pure false
   if let some t := listTask then
     let _ ← IO.wait t
+  if v2Seq && persisted then v2CrashPoint "after-persist"
   let tPubPersist ← IO.monoMsNow
   if !persisted then hold
   else
@@ -3073,6 +3086,12 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
   let t0 ← IO.monoMsNow
   let st ← stateRef.get
   let v := st.nodeMapVersion
+  -- a hint of an earlier window never serves this one
+  windowHintRef.set none
+  hintUseRef.set false
+  if ← v2NotDurable then
+    IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} skipped: the live map holds a handover V2 the ledger does not name yet"
+    return
   let lease ← try
       match ← leaseFenceNow leaseName ns identity with
       | .ok h => pure s!"{h}"
@@ -3087,8 +3106,21 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
       | .error e => pure s!"error ({e.take 80})"
   let t2 ← IO.monoMsNow
   let pods ← match ← listFlaredPodsE crName ns with
-    | .ok ps => pure s!"{ps.length} pods"
-    | .error e => pure s!"error ({e.take 80})"
+    | .ok ps =>
+      -- the participants of the window's sends are fixed from this list (WindowApi.fixSet):
+      -- V2 goes to these pods on this list when the required ones are shown to be the same pods
+      let listedMs := ((← podsListedRef.get).map (·.2)).getD t2
+      let parts : List WindowApi.Part := ps.map fun p => { key := p.toNodeKey, uid := p.uid, ip := p.ip }
+      match WindowApi.fixSet [] parts with
+      | .ok fixed => windowHintRef.set (some { parts := fixed, pods := ps, listedMs })
+      | .error _ => windowHintRef.set none
+      windowNoFastRef.set []
+      hintUseRef.set false
+      pure s!"{ps.length} pods (fixed as the window's participant set)"
+    | .error e =>
+      windowHintRef.set none
+      hintUseRef.set false
+      pure s!"error ({e.take 80})"
   let t3 ← IO.monoMsNow
   IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list {t3 - t2} ms ({pods}); total {t3 - t0} ms"
 
@@ -3192,7 +3224,8 @@ private def windowDropPrecommit (ns : String) (partition : Nat) (successor : Str
     the decision does not stand (it is dropped, with its intents): the caller
     runs the ordinary gates. -/
 private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareClusterState)
-    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) (recheck : Bool := false) : IO Bool := do
+    (rb : ReadBalanceSpec) (standby withheld : List String) (ns : String) (recheck : Bool := false)
+    (pre : Option (Task (Except IO.Error SuccessorRead)) := none) : IO Bool := do
   let cur ← stateRef.get
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
@@ -3233,23 +3266,37 @@ private def windowFastCommit (stateRef : IO.Ref FlareClusterState) (ucs : FlareC
         if pc.expectedVersion != Handover.commitBaseVersion cur + 1 then
           pure (false, (HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) true true).getD "")
         else do
-          -- the pod's UID and its stats are read side by side: the binding is
-          -- compared whole (UID, boot, copy) with the one decided on, so a pod
-          -- or process replaced between the two reads differs in one of them
-          let uidTask ← IO.asTask (prio := .dedicated) (kubectl ["get", "pod", extractPodName k, "-n", ns,
-            "--ignore-not-found=true", "-o", "jsonpath={.metadata.uid}"])
-          let reply ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
-            | .ok o => pure (some o)
-            | .error _ => pure none
-          let uid := match uidTask.get with
-            | .ok (.ok u) => if u.trim.isEmpty then none else some u.trim
-            | _ => none
-          let fresh : Option (String × String) := match uid, reply with
-            | some u, some r => some (u, r)
-            | _, _ => none
+          -- the pod's UID, its Ready condition and its stats are read side by
+          -- side (`readSuccessorFresh`, started beside the ledger write that
+          -- precedes the commit when the caller had one to start): the binding
+          -- is compared whole (UID, boot, copy) with the one decided on, so a
+          -- pod or process replaced between the two reads differs in one of
+          -- them; a pod that is not Ready (or is terminating) does not stand
+          let rd ← match pre with
+            | some t => match t.get with
+              | .ok r => pure (some r)
+              | .error _ => pure none
+            | none => some <$> readSuccessorFresh k ns
+          let fresh : Option (String × String) := match rd with
+            | some r => match r.uid, r.reply with
+              | some u, some rp => some (u, rp)
+              | _, _ => none
+            | none => none
+          let ready := (rd.map (·.ready)).getD false
           let b := PromotionEvidence.bindingOf (fresh.map (·.1)) (fresh.map (·.2))
-          match HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) (b == b0)
-              (PromotionEvidence.commitDecision (fresh.map (·.2)) obsN true) with
+          -- (d) the reply names the pod it came from: when it names another one than the
+          -- API read did (an address another pod has now) it is not the successor's reply
+          let uidAgrees := WindowApi.uidAgrees (fresh.map (·.1)) (fresh.map (·.2))
+          -- (d) a reply is fresh for this commit only when its read started within the call deadline
+          -- before it (the read runs beside the ledger write that precedes the commit): an older
+          -- reply is a stale one and the full gates run
+          let nowFresh ← IO.monoMsNow
+          let stale := match rd with
+            | some r => !WindowApi.readFresh r.startedMs nowFresh
+            | none => false
+          match (if stale then some s!"the successor's re-read is older than {WindowApi.apiDeadlineMs} ms (a stale reply)" else
+              HandoverWindow.legacyDecisionStands pc.expectedVersion (Handover.commitBaseVersion cur) (b == b0 && uidAgrees)
+                (PromotionEvidence.commitDecision (fresh.map (·.2)) obsN true) ready) with
           | none => pure (true, "")
           | some why => pure (false, why)
     if !ok.1 then
@@ -4278,6 +4325,8 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns
       | .fastReread ucs => do
         windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns (recheck := true)
+      | .fastRereadWith ucs read => do
+        windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns (recheck := true) (pre := some read)
       | .drop p succ => do windowDropPrecommit ns p succ; pure true)
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"
@@ -5351,15 +5400,11 @@ private def tryAcquireOrRenew (leaseName ns identity : String) : IO Bool := do
       return false  -- another pod holds a valid lease: only its expiry hands it over
 
 /-- One renew attempt as the keeper sees it (LeaseKeeper.Renewal): renew only
-    while this identity is the holder; never acquire. -/
-private def renewOutcome (leaseName ns identity : String) : IO LeaseKeeper.Renewal := do
-  match ← getLease leaseName ns with
-  | .error _ => return .failed
-  | .ok lease =>
-    if lease.holderIdentity != identity then return .otherHolder
-    match ← renewLease leaseName ns identity with
-    | .ok () => return .renewed
-    | .error _ => return .failed
+    while this identity is the holder; never acquire. The renew is conditional
+    on the holder and the resourceVersion, and its response (holder, epoch)
+    is what extends the lease view the window reads (Bridge.renewConfirmed). -/
+private def renewOutcome (leaseName ns identity : String) : IO LeaseKeeper.Renewal :=
+  keeperRenewOnce leaseName ns identity
 
 -- ===========================================================================
 -- Entry Point
@@ -6037,7 +6082,7 @@ def main (args : List String) : IO Unit := do
   let _ ← IO.asTask (prio := .dedicated) do
     try
       LeaseKeeper.run keeperTickRenew IO.monoMsNow passStartRef.get (fun ms => IO.sleep ms.toUInt32)
-        releasingRef.get keeperLost leaseMs (leaseMs / 3) passDeadlineMs (← lastRenewOkRef.get)
+        releasingRef.get keeperLost leaseMs (LeaseView.keeperPeriodMs leaseMs) passDeadlineMs (← lastRenewOkRef.get)
     catch e =>
       IO.eprintln s!"[flare-operator] lease keeper error: {e}"
       stepDownAndExit "the lease keeper stopped"

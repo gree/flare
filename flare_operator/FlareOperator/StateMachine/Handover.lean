@@ -35,6 +35,8 @@
 import Lean.Data.Json
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.StateMachine.HandoverFence
+import FlareOperator.StateMachine.WindowApi
+import FlareOperator.Crypto.Sha256
 
 namespace FlareOperator.Handover
 
@@ -184,6 +186,12 @@ structure Entry where
       opened, and the map version the sealed records are armed for -/
   winOld : String := ""
   winArm : Nat := 0
+  /-- the V2 INTENT the ledger names with `v2` (StateMachine/WindowApi.lean, rule 3):
+      the digest of the payload map that was committed (who is master of which
+      partition) and the participants it was committed for (the successor and
+      the prepared / sealed replicas). Empty = an older record: the version alone. -/
+  v2Digest : String := ""
+  v2Parts : List String := []
   deriving Repr, Inhabited, BEq
 
 structure Ledger where
@@ -727,15 +735,34 @@ def stepRereads {m : Type → Type} [Monad m] (cfg : Config) (e : Entry) (o : Ob
     act := a2
   return (cur, act, mid)
 
-/-- Record the version a `.send` was published with. -/
+/-- The digest of a payload map: who is master / slave / proxy of which
+    partition (the members' keys, roles and partitions, in key order). It is what
+    a V2 means, and does not move with fields that change without a new version. -/
+def payloadDigest (s : FlareClusterState) : String :=
+  let rows := (s.nodeMap.map fun (k, n) => s!"{k}|{repr n.role}|{n.partition}").toArray.qsort (· < ·) |>.toList
+  let h := Crypto.sha256 (String.intercalate "\n" rows).toUTF8
+  (Crypto.toHex h).take 32
+
+/-- The V2 intent an entry carries (the version, the payload digest, the
+    participants), when it holds a V2. -/
+def Entry.intent (e : Entry) : Option WindowApi.Intent :=
+  e.v2.map fun v => { version := v, digest := e.v2Digest, participants := e.v2Parts }
+
+/-- The entry's V2 was committed for this payload and these participants: the
+    intent the ledger names with it. -/
+def withIntent (e : Entry) (digest : String) (parts : List String) : Entry :=
+  { e with v2Digest := digest, v2Parts := parts }
+
+/-- Record the version a `.send` was published with. A new V2 version carries no
+    intent until the commit that made it names one (`withIntent`). -/
 def recordSent (e : Entry) (version : Nat) : Entry :=
   match e.phase with
   | .demoting | .draining => if e.v1.isNone then { e with v1 := some version } else e
   | .promoting =>
-    if e.v2.isNone then { e with v2 := some version }
+    if e.v2.isNone then { e with v2 := some version, v2Digest := "", v2Parts := [] }
     else if !e.hid.isEmpty && !e.fullSent then { e with fullSent := true }
     else e
-  | .committingReplicas => if e.v2.isNone then { e with v2 := some version } else e
+  | .committingReplicas => if e.v2.isNone then { e with v2 := some version, v2Digest := "", v2Parts := [] } else e
   | .rollingBack => if e.vBack.isNone then { e with vBack := some version } else e
   | .aborted => if e.v1.isSome && e.vBack.isNone && !e.noRollback then { e with vBack := some version } else e
   | _ => e
@@ -1087,6 +1114,8 @@ def Entry.toJson (e : Entry) : Json :=
       ("phaseMs", Json.num e.phaseMs), ("successorBinding", Json.str e.successorBinding),
       ("reason", Json.str e.reason)] : List (String × Json))
     ++ optNat "v1" e.v1 ++ optNat "v2" e.v2 ++ optNat "vBack" e.vBack
+    ++ (if e.v2.isSome && !e.v2Digest.isEmpty then
+        [("v2Digest", Json.str e.v2Digest), ("v2Parts", Json.arr (e.v2Parts.map Json.str).toArray)] else [])
     ++ optNat "oldBoot" e.oldBoot ++ optNat "dropped0" e.dropped0 ++ optNat "failed0" e.failed0
     ++ (if e.hid.isEmpty then [] else
         [("hid", Json.str e.hid), ("toEpoch", Json.str e.toEpoch), ("contMasterId", Json.str e.contMasterId),
@@ -1145,7 +1174,11 @@ def Entry.fromJson? (j : Json) : Option Entry := do
          rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false,
          gen := (o "gen").getD 0, winDropped0 := o "winDropped0", winFailed0 := o "winFailed0",
          winL := o "winL", winDiscarded := (j.getObjValAs? Bool "winDiscarded").toOption.getD false,
-         winOld := (j.getObjValAs? String "winOld").toOption.getD "", winArm := (o "winArm").getD 0 }
+         winOld := (j.getObjValAs? String "winOld").toOption.getD "", winArm := (o "winArm").getD 0,
+         v2Digest := (j.getObjValAs? String "v2Digest").toOption.getD "",
+         v2Parts := match j.getObjVal? "v2Parts" with
+           | .ok (Json.arr a) => a.toList.filterMap fun x => (x.getStr?).toOption
+           | _ => [] }
 
 open Lean in
 def Ledger.toJson (l : Ledger) : Json :=

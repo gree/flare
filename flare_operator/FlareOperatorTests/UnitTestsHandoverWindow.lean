@@ -57,9 +57,8 @@ def results : List (String × Bool) := Id.run do
               podsListUsable 5000 5500 && podsListUsable 5000 5999 && !podsListUsable 5000 6000
                 && !podsListUsable 5000 4000)]
   -- the E2E bound
-  r := r ++ [("window: the bound under history continuation is W/2 (10 s of 20 s), under the old 3/4 (15 s)",
-              continuationWindowBoundMs 20000 == 10000 && continuationWindowBoundMs 20000 < 20000 * 3 / 4
-                && continuationWindowBoundMs 20000 > 6967 && continuationWindowBoundMs 20000 < 12384)]
+  r := r ++ [("window: the bound of a history continuation's window is the window's own 2 s (it was W/2 = 10 s)",
+              windowBoundMs == 2000 && windowBoundMs < 20000 / 2)]
   -- the window's required participants (a slow pod does not stretch the window)
   r := r ++ [("window: V1 is required of the old master, the successor and the prepared replicas",
               requiredV1 "n2" "n0" ["n1"] == ["n2", "n0", "n1"] && requiredV1 "n2" "n0" [] == ["n2", "n0"]

@@ -106,21 +106,6 @@ def podsListMaxAgeMs : Nat := 1000
 def podsListUsable (listedMs nowMs : Nat) : Bool :=
   listedMs ≤ nowMs && nowMs < listedMs + podsListMaxAgeMs
 
-/-- The bound (ms) the E2E puts on a master-absent window under history
-    continuation, from the clients' wait `writeWaitMs` = W. It was 3/4 of W:
-    seven runs measured 6.9–12.4 s, with the continuation prepare, the
-    promotion gates and five status writes inside the window, each a
-    `kubectl exec` / API call in sequence. The window is now the V1 publish and
-    the drain proof, the prepare, the V2 commit and its two publishes, the
-    reads on the pod's own port and the status writes beside the reads: the
-    expectation is 4–6 s on a runner of the earlier 6.9 s group. The bound is
-    W/2, the ordinary one (a slow runner of the old 12.4 s group must now pass
-    with margin, a return to the old sequence must not); it is to be lowered
-    to the measured maximum plus margin once the E2E runs of this change are
-    in. The goal of 2 s is NOT reached by this change: the prepare must read
-    the old master's last sequence after V1 (docs/handover-window.md). -/
-def continuationWindowBoundMs (writeWaitMs : Nat) : Nat := writeWaitMs / 2
-
 /-- THE REQUIRED PARTICIPANTS of a window's map sends. A send of V1 or V2 inside
     the master-absent window ends when the participants that the protocol needs
     have answered; any other pod gets `stragglerMs` more and is then left to the
@@ -174,15 +159,24 @@ def requiredConfirmed (required : Option (List String)) (confirmedKeys : List St
     measured maximum plus margin when the kind runs are in. -/
 def windowBoundMs : Nat := 2000
 
+-- (There is no separate bound for the history continuation any more: its
+-- window is the same V1 publish, drain proof, prepare, V2 commit and publishes,
+-- with the promotion gates decided before V1 (`legacyDecisionStands`), no
+-- `preparing` write, the ConfigMap persist in one request and the `promoting`
+-- write after the V2 publish; the E2E holds it to `windowBoundMs`, and the
+-- fault classes (20 s) judge their own cases. It was W/2 = 10 s, from seven runs
+-- of 6.9-12.4 s.)
+
 /-- THE ORDINARY SEQUENCE's promotion decision made before V1 stands in the
     window only when V2 takes the version it was decided for (`expected` =
     live + 2 at the decision, V2 commits on `base` = the live version then, +1),
     the successor reads the same pod, process and copy, and that reading still
     allows the commit decision. `none` = it stands; `some why` = it does not and
     the full gates run. -/
-def legacyDecisionStands (expected base : Nat) (sameBinding allowed : Bool) : Option String :=
+def legacyDecisionStands (expected base : Nat) (sameBinding allowed : Bool) (ready : Bool := true) : Option String :=
   if expected != base + 1 then some s!"the map version moved (decided for v{expected}, V2 would be v{base + 1})"
   else if !sameBinding then some "the successor's pod, process or copy changed since the decision"
+  else if !ready then some "the successor's pod is not Ready (or is terminating) now"
   else if !allowed then some "the successor's reading no longer allows the promotion"
   else none
 

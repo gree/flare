@@ -248,6 +248,10 @@ def results : List (String × Bool) := Id.run do
     !LeaseFence.held true true (15000 - LeaseFence.marginMs + 1) 15000
       && !LeaseFence.held true true 16000 15000
       && !LeaseFence.held true true 30000 15000)]
+  -- K3 of the lease-keeper E2E: the stall is counted from before the call
+  r := r ++ [("lease check: a renew stalled 5 s then answered in 0.5 s is a valid proof (9.5 s left, more than the margin); stalled 11 s it is not held",
+    LeaseFence.held true true (5000 + 500) 15000
+      && !LeaseFence.held true true (11000 + 500) 15000)]
   -- review of 2596f25: a node removed from the map leaves both lists
   r := r ++ [("duplicate master: a key no longer in the node map is pruned from the pending claims and the down list (gauges and the unhealthy list fall back)",
     DuplicateMaster.prune dm [("b", 1000), ("gone", 1000)] ["b", "gone"] == ([("b", 1000)], ["b"])

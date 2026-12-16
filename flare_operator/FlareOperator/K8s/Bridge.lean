@@ -15,12 +15,15 @@
 import FlareOperator.K8s.FlareCluster
 import FlareOperator.K8s.Retry
 import FlareOperator.Kubectl
+import FlareOperator.K8s.WindowApiLog
 import Lean.Data.Json
 import FlareOperator.StateMachine.ReplicaRepair
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
+import FlareOperator.StateMachine.CasToken
 import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
+import FlareOperator.StateMachine.LeaseView
 import FlareOperator.StateMachine.ServiceSelector
 import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.StateMachine.ServingGate
@@ -125,7 +128,9 @@ initialize podsListedRef : IO.Ref (Option (List PodInfo × Nat)) ← IO.mkRef no
 
     kubectl get pods -n <ns> -l app=flare,cluster=<crName>
     -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP} 12121 {.status.conditions[?(.type=="Ready")].status}{\n}{end}' -/
-def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) := do
+def listFlaredPodsE (crName ns : String) : IO (Except String (List PodInfo)) :=
+  -- inside a master-absent window the list has a deadline (WindowApiLog.bounded)
+  WindowApiLog.bounded "pod list" (.error "the pod list did not finish in the window's deadline") do
   let listedAt ← IO.monoMsNow
   -- ONE response for every field (SAF-08, review 2026-10-05): Ready, UID,
   -- container restart count and deletionTimestamp used to come from two
@@ -245,7 +250,7 @@ def podUid (podName ns : String) : IO (Option String) := do
     Do not inherit the generic kubectl 30-second budget three times per pass. -/
 private def topologyProbeCommand (seconds : Nat) (args : Array String) : IO (Option String) := do
   try
-    let r ← IO.Process.output {
+    let r ← WindowApiLog.timedOutput "get nodes/pods probe" {
       cmd := "timeout"
       args := #["-k", "1", toString seconds, "kubectl"] ++ args }
     return if r.exitCode == 0 then some r.stdout else none
@@ -353,7 +358,8 @@ initialize configMapCacheRef : IO.Ref (Option (String × String × Nat)) ← IO.
 
 def fenceAnnotation : String := "flare.gree.net/fence-gen"
 
-def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat × Option String)) := do
+/-- (resourceVersion, fence annotation, `data.nodeMap`, whether `metadata.annotations` exists at all) -/
+def readConfigMapFenceFull (cmName ns : String) : IO (Except String (String × Nat × Option String × Bool)) := do
   match ← kubectl ["get", "configmap", cmName, "-n", ns, "-o", "json"] with
   | .error e => return .error s!"configmap read failed: {e}"
   | .ok out =>
@@ -364,44 +370,41 @@ def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat �
       let ann := ((j.getObjVal? "metadata" >>= (·.getObjVal? "annotations") >>= (·.getObjValAs? String fenceAnnotation))).toOption
       let data := ((j.getObjVal? "data" >>= (·.getObjValAs? String "nodeMap"))).toOption
       if rv.isEmpty then return .error "configmap read: no resourceVersion"
-      return .ok (rv, (ann.bind (·.toNat?)).getD 0, data)
+      let hasAnns := ((j.getObjVal? "metadata" >>= (·.getObjVal? "annotations"))).toOption.isSome
+      return .ok (rv, (ann.bind (·.toNat?)).getD 0, data, hasAnns)
+
+def readConfigMapFence (cmName ns : String) : IO (Except String (String × Nat × Option String)) := do
+  match ← readConfigMapFenceFull cmName ns with
+  | .error e => return .error e
+  | .ok (rv, ann, data, _) => return .ok (rv, ann, data)
 
 /-- A patch with `ops`, answering the new resourceVersion (`-o json`), or the
     refusal. -/
 def patchConfigMap (cmName ns : String) (ops : List Lean.Json) : IO (Except String String) := do
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
+  let out ← WindowApiLog.timedOutput "patch configmap" { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
     "--type=json", "-o", "json", "-p", (Lean.Json.arr ops.toArray).compress] }
   if out.exitCode != 0 then return .error s!"configmap patch refused: {out.stderr.trim}"
   match Lean.Json.parse out.stdout with
   | .ok j => return .ok (((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD "")
   | .error _ => return .ok ""
 
-/-- The node-map ConfigMap's data in ONE request: a merge patch of `data.nodeMap`.
-    `kubectl apply -f` first reads the object (and validates the manifest
-    against the server's schema) before it patches, which cost the persisted
-    write of a map inside the master-absent window about half of its
-    ~0.5 s. A merge patch writes the same value; an object that does not exist
-    yet (or any refusal) is the caller's to meet with the apply. -/
-def mergePatchConfigMapData (cmName ns data : String) : IO (Except String Unit) := do
-  let patch := (Lean.Json.mkObj [("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str data)])]).compress
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "configmap", cmName, "-n", ns,
-    "--type=merge", "-p", patch] }
-  if out.exitCode != 0 then return .error s!"configmap merge patch refused: {out.stderr.trim}"
-  return .ok ()
-
 /-- Install `g` on the ConfigMap (before this leader's first write). A larger
     annotation is `stale`; an equal one is already installed. -/
 def installConfigMapGen (cmName ns : String) (g : Nat) : IO (Except String Bool) := do
-  match ← readConfigMapFence cmName ns with
+  match ← readConfigMapFenceFull cmName ns with
   | .error e => return .error e
-  | .ok (rv, ann, _) =>
+  | .ok (rv, ann, _, hasAnns) =>
     if ann > g then return .ok false
     else if ann == g then
       configMapFenceGenRef.set g
       configMapCacheRef.set (some (cmName, rv, g))
       return .ok true
     else
-      let op := if ann == 0
+      -- a ConfigMap created without any annotation has no `metadata.annotations` object: a JSON
+      -- patch `add` of a key under a missing parent is refused as invalid, so the object is added whole
+      let op := if !hasAnns
+        then Lean.Json.mkObj [("op", "add"), ("path", "/metadata/annotations"), ("value", Lean.Json.mkObj [(fenceAnnotation, Lean.Json.str (toString g))])]
+        else if ann == 0
         then Lean.Json.mkObj [("op", "add"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
         else Lean.Json.mkObj [("op", "replace"), ("path", s!"/metadata/annotations/{fenceAnnotation.replace "/" "~1"}"), ("value", Lean.Json.str (toString g))]
       match ← patchConfigMap cmName ns [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)], op] with
@@ -439,11 +442,106 @@ def writeConfigMapFenced (cmName ns data : String) (g : Nat) : IO (Except String
         return .ok ()
       | .error e => return .error e
 
-/-- Update (or create) a ConfigMap with the current node-map data.
-    Used to persist the operator's view of the cluster for observability.
-    Uses retry logic for resilience.
+/-- The map version a persisted node-map `data` holds (`version=` line). -/
+def nodeMapDataVersion (data : String) : Nat :=
+  (FlareClusterState.fromNodeMapData data).nodeMapVersion
 
-    kubectl create configmap <name> -n <ns> --from-literal=nodeMap=<data> -o yaml --dry-run=client | kubectl apply -f - -/
+/-- May the node map of version `ours` replace the stored `data`? Never a newer
+    one: a persisted map is only ever replaced by the same or a higher version
+    (SAF-09: what a publish carries is what the ConfigMap holds). -/
+def persistMayReplace (ours : Nat) (stored : Option String) : Bool :=
+  match stored with
+  | some d => nodeMapDataVersion d ≤ ours
+  | none => true
+
+/-- What the precondition persist needs of the API (`casPersistWith`); the real
+    one is `kubectl` (`casPersistNodeMap`), a test passes an in-memory object. -/
+structure CmOps where
+  /-- the resourceVersion the last own write returned (none = unknown) -/
+  cachedRv : IO (Option String)
+  setCachedRv : Option String → IO Unit
+  /-- (resourceVersion, `data.nodeMap`) as the object holds them now; an error
+      naming `NotFound` when the object does not exist -/
+  read : IO (Except String (String × Option String))
+  /-- replace `data.nodeMap` only if the object still has this resourceVersion;
+      the new resourceVersion, or the refusal -/
+  patchIf : String → String → IO (Except String String)
+  /-- create the object with `data.nodeMap`; an error naming `AlreadyExists`
+      when it does -/
+  create : String → IO (Except String Unit)
+
+/-- The node map persisted in ONE request that carries a precondition (what the
+    old blind merge patch did not): a patch of `data.nodeMap` that tests the
+    object's `resourceVersion` — the one the last own write returned (the
+    cache), or the one just read. A refusal (someone wrote the object since)
+    drops the cache, reads the object again and, when the version it holds is
+    NEWER than ours, stops with an error (it is never overwritten with an older
+    map; the caller holds its publish); else patches with the fresh
+    resourceVersion. An object that does not exist is created (a create race is
+    an AlreadyExists, which reads the winner and goes on from there, never an
+    overwrite). Persisted-before-publish (SAF-09) is the caller's: it publishes
+    only after `.ok`. -/
+def casPersistWith (ops : CmOps) (data : String) : IO (Except String Unit) := do
+  let ours := nodeMapDataVersion data
+  if let some rv := ← ops.cachedRv then
+    if !rv.isEmpty then
+      match ← ops.patchIf rv data with
+      | .ok rv2 => ops.setCachedRv (some rv2); return .ok ()
+      | .error _ => ops.setCachedRv none
+  let mut lastErr := "the node-map ConfigMap could not be written"
+  for _ in [0:3] do
+    match ← ops.read with
+    | .error e =>
+      if (e.splitOn "NotFound").length > 1 then
+        match ← ops.create data with
+        | .ok _ => ops.setCachedRv none; return .ok ()
+        | .error e2 =>
+          lastErr := s!"configmap create failed: {e2}"
+          -- another writer created it first: read what it holds
+          if (e2.splitOn "AlreadyExists").length > 1 then continue else return .error lastErr
+      else return .error e
+    | .ok (rv, stored) =>
+      if !persistMayReplace ours stored then
+        return .error s!"the node-map ConfigMap already holds a newer map (v{(stored.map nodeMapDataVersion).getD 0} > v{ours}): not overwritten"
+      match ← ops.patchIf rv data with
+      | .ok rv2 => ops.setCachedRv (some rv2); return .ok ()
+      | .error e => lastErr := e; ops.setCachedRv none
+  return .error lastErr
+
+/-- `casPersistWith` against the cluster (kubectl). -/
+def casPersistNodeMap (cmName ns data : String) : IO (Except String Unit) := do
+  let ops : CmOps := {
+    cachedRv := do
+      match ← configMapCacheRef.get with
+      | some (c, rv, _) => pure (if c == cmName then some rv else none)
+      | none => pure none
+    setCachedRv := fun
+      | some rv => do
+        let g ← configMapFenceGenRef.get
+        configMapCacheRef.set (some (cmName, rv, g))
+      | none => configMapCacheRef.set none
+    read := do
+      match ← readConfigMapFence cmName ns with
+      | .error e => pure (.error e)
+      | .ok (rv, _, stored) => pure (.ok (rv, stored))
+    patchIf := fun rv d =>
+      patchConfigMap cmName ns [
+        Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
+        Lean.Json.mkObj [("op", "add"), ("path", "/data/nodeMap"), ("value", Lean.Json.str d)]]
+    create := fun d => do
+      let manifest := (Lean.Json.mkObj [
+        ("apiVersion", "v1"), ("kind", "ConfigMap"),
+        ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
+        ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str d)])]).compress
+      match ← kubectlApplyManifest manifest "create" with
+      | .ok _ => pure (.ok ())
+      | .error e => pure (.error e) }
+  casPersistWith ops data
+
+/-- Update (or create) a ConfigMap with the current node-map data.
+    Used to persist the operator's view of the cluster. One request with a
+    precondition (`casPersistNodeMap`) in the steady state; the 100 ms window's
+    leader (a generation installed on the ConfigMap) keeps its fenced patch. -/
 def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Except String Unit) := do
   -- the 100 ms window's leader (a generation installed on the ConfigMap):
   -- one fenced patch, never a blind apply; a superseded leader stops here
@@ -455,29 +553,9 @@ def updateFlaredConfigMap (cmName ns : String) (nodeMapData : String) : IO (Exce
       if e.startsWith "superseded" then
         configMapFenceGenRef.set 0
         return .error e
-      -- the ConfigMap object may not exist yet (first build): the legacy create below
+      -- the ConfigMap object may not exist yet (first build): the create below
       if (e.splitOn "NotFound").length > 1 then pure () else return .error e
-  -- the object exists in every cluster that has published a map: one patch
-  -- request; the apply below creates it when it does not, and meets any
-  -- refusal with its own retries
-  match ← mergePatchConfigMapData cmName ns nodeMapData with
-  | .ok () => return .ok ()
-  | .error _ => pure ()
-  retry s!"update configmap {cmName}" do
-    -- Idempotent create-or-update WITHOUT a shell. `nodeMapData` contains node
-    -- names sourced from untrusted TCP `node add` input, so it must never be
-    -- interpolated into a `sh -c` string. We render the ConfigMap manifest with
-    -- `kubectl create` (argv-direct: nodeMapData is a single argv element, not
-    -- shell-parsed). The manifest is rendered here as JSON (the object
-    -- `kubectl create configmap --from-literal` renders, without the process
-    -- that spent a round trip of the master-absent window) and applied.
-    let manifest := (Lean.Json.mkObj [
-      ("apiVersion", "v1"), ("kind", "ConfigMap"),
-      ("metadata", Lean.Json.mkObj [("name", Lean.Json.str cmName), ("namespace", Lean.Json.str ns)]),
-      ("data", Lean.Json.mkObj [("nodeMap", Lean.Json.str nodeMapData)])]).compress
-    match ← kubectlApplyManifest manifest with
-    | .error e => return .error s!"configmap apply failed: {e}"
-    | .ok _ => return .ok ()
+  casPersistNodeMap cmName ns nodeMapData
 
 -- ===========================================================================
 -- Cluster Replication Bridge Functions
@@ -681,6 +759,15 @@ def writeRepairLedger (crName ns : String) (l : ReplicaRepair.Ledger) : IO (Exce
   | .error e => return .error e
   | .ok _ => return .ok ()
 
+/-- The token of the next CAS (CasToken): the ledger this process wrote by its last
+    successful CAS and the resourceVersion that write answered with (`ns/cr`). The next
+    CAS tests the object's resourceVersion against it instead of reading the object
+    first (one kubectl process less). The API server decides: any other write of the
+    object in between changes the resourceVersion, the patch is refused, and the
+    object is read fresh and the entry decided again. Dropped by every CAS that was
+    not confirmed, and by this process's own other writes of the object. -/
+initialize casLastWritten : IO.Ref (Option CasToken.Token) ← IO.mkRef none
+
 /-- The handover ledger persisted in `status.handovers` (flare-lossless-
     handover): an operator restart resumes a handover where it was (a map V1
     already sent is always finished by a promote or a rollback). Same three
@@ -701,6 +788,9 @@ def readHandovers (crName ns : String) : IO (Except String (Option Handover.Ledg
         | none => return .error "handover read: status.handovers is present but does not parse (corrupt)"
 
 def writeHandovers (crName ns : String) (l : Handover.Ledger) : IO (Except String Unit) := do
+  -- a merge patch of the object moves its resourceVersion and does not leave
+  -- exactly `l` behind: the CAS token (casLastWritten) no longer stands
+  casLastWritten.set none
   let patch := (Lean.Json.mkObj [("status", Lean.Json.mkObj [("handovers", l.toJson)])]).compress
   match ← kubectl ["patch", "flarecluster", crName, "-n", ns,
       "--subresource=status", "--type=merge", "-p", patch] with
@@ -726,95 +816,72 @@ def readFenceGen (crName ns : String) : IO (Except String (Nat × String)) := do
     (what was read) and writes `gen`+holder; any other write to the object in
     between refuses it. `.ok true` = won, `.ok false` = lost (re-read). -/
 def casFenceGen (crName ns rv : String) (gen : Nat) (holder : String) : IO (Except String Bool) := do
+  casLastWritten.set none
   let ops := Lean.Json.arr #[
     Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)],
     Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverFence"),
       ("value", Lean.Json.mkObj [("gen", Lean.Json.num gen), ("holder", Lean.Json.str holder)])]]
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "flarecluster", crName, "-n", ns,
+  let out ← WindowApiLog.timedOutput "patch flarecluster (fence)" { cmd := "timeout", args := #["-k", "1", "10", "kubectl", "patch", "flarecluster", crName, "-n", ns,
     "--subresource=status", "--type=json", "-p", ops.compress] }
   if out.exitCode == 0 then return .ok true
   else if out.exitCode == 124 then return .error "fence generation CAS timed out (outcome unknown; re-read)"
   else return .ok false
 
-/-- The record this process wrote by its last successful CAS (`ns/cr`, the
-    ledger, its JSON): the next CAS tests against it instead of reading the CR
-    again (one kubectl process less). The `test` op is what decides: a foreign
-    write in between changes the stored value, the patch is refused and the
-    cache dropped (the next call reads the stored record as before). -/
-initialize casLastWritten : IO.Ref (Option (String × Handover.Ledger × Lean.Json)) ← IO.mkRef none
-
-/-- The check and the JSON patch of one CAS against `stored` (the record as
-    read, `raw` its JSON, none = no `status.handovers`). -/
-def casHandoversWith (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger) (epoch : Nat)
-    (boundSec : Nat) (stored : Handover.Ledger) (raw : Option Lean.Json) : IO (Except String Unit) := do
-  let t0 ← IO.monoMsNow
-  match HandoverDrive.casAllowed stored x epoch with
-  | .error e => return .error s!"handover CAS refused: {e}"
-  | .ok _ =>
-    let spent := (← IO.monoMsNow) - t0
-    if spent + 1000 > boundSec * 1000 then
-      return .error "handover CAS: no time left after the read; nothing was written"
-    let left := (boundSec * 1000 - spent) / 1000
-    -- the 100 ms window: an entry of generation g is written only while the
-    -- ledger's generation (`status.handoverFence.gen`, won by a CAS of the
-    -- object) is still g — in the same patch, so a newer leader's takeover
-    -- between the read and the write refuses it (409-equivalent; S-F4)
-    let ops : List Lean.Json :=
-      (if x.gen > 0 then [Lean.Json.mkObj [("op", "test"), ("path", "/status/handoverFence/gen"), ("value", Lean.Json.num x.gen)]] else []) ++
-      (match raw with
-       | some o => [Lean.Json.mkObj [("op", "test"), ("path", "/status/handovers"), ("value", o)]]
-       | none => []) ++
-      [Lean.Json.mkObj [("op", "add"), ("path", "/status/handovers"), ("value", new.toJson)]]
-    let patch := (Lean.Json.arr ops.toArray).compress
-    let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", patch]
-    let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString (max 1 left), "kubectl"] ++ args.toArray }
-    if out.exitCode == 0 then return .ok ()
-    else if out.exitCode == 124 then return .error s!"handover CAS timed out after {boundSec}s (outcome unknown; re-read)"
-    else return .error s!"handover CAS refused: {out.stderr.trim}"
+/-- One patch of the ledger with the given precondition: the `test` of the window's
+    generation (an entry of generation g is written only while the ledger's generation
+    is still g, in the same patch, so a newer leader's takeover refuses it; S-F4), the
+    precondition (the token's resourceVersion, or the stored value as read), and the
+    `add` of `new`. The response names the new resourceVersion. -/
+def casPatchOnce (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger)
+    (pre : CasToken.Pre) (leftSec : Nat) : IO CasToken.Sent := do
+  let ops : List Lean.Json :=
+    (if x.gen > 0 then [Lean.Json.mkObj [("op", "test"), ("path", "/status/handoverFence/gen"), ("value", Lean.Json.num x.gen)]] else []) ++
+    (match pre with
+     | .token rv => [Lean.Json.mkObj [("op", "test"), ("path", "/metadata/resourceVersion"), ("value", Lean.Json.str rv)]]
+     | .value (some o) => [Lean.Json.mkObj [("op", "test"), ("path", "/status/handovers"), ("value", o)]]
+     | .value none => []) ++
+    [Lean.Json.mkObj [("op", "add"), ("path", "/status/handovers"), ("value", new.toJson)]]
+  let patch := (Lean.Json.arr ops.toArray).compress
+  let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", patch,
+    "-o", "jsonpath={.metadata.resourceVersion}"]
+  let out ← WindowApiLog.timedOutput "patch flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString (max 1 leftSec), "kubectl"] ++ args.toArray }
+  return CasToken.classify out.exitCode out.stdout out.stderr
 
 /-- Compare-and-swap of `status.handovers` before a history-continuation send
-    (design addendum 3 §1): reads the stored record, refuses when it was
-    written by a newer leader or is a phase ahead of `x`
-    (HandoverDrive.casAllowed), then a JSON patch whose `test` holds exactly
-    what was read and whose `add` writes `new`. Both calls are bounded by
-    `boundSec` together; a timeout is "outcome unknown" (the caller sends
-    nothing this tick and reads again next tick). -/
+    (design addendum 3 §1). With the token of this process's last confirmed CAS the
+    patch tests the resourceVersion and no read is made; otherwise (no token, a
+    precondition failure) the stored record is read, refused when it was written by a
+    newer leader or is a phase ahead of `x` (HandoverDrive.casAllowed), and patched
+    with a `test` of exactly what was read (CasToken.write: at most two readings). All
+    calls are bounded by `boundSec` together; a timeout is "outcome unknown" (the
+    caller reads the ledger back and resolves it). -/
 def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledger) (epoch : Nat)
     (boundSec : Nat) : IO (Except String Unit) := do
   let id := s!"{ns}/{crName}"
   let t0 ← IO.monoMsNow
-  if let some (cr, stored, raw) ← casLastWritten.get then
-    if cr == id then
-      match ← casHandoversWith crName ns x new epoch boundSec stored (some raw) with
-      | .ok () =>
-        casLastWritten.set (some (id, new, new.toJson))
-        return .ok ()
-      | .error e =>
-        casLastWritten.set none
-        -- a timeout is an unknown outcome: never written twice blind
-        if e.startsWith "handover CAS timed out" then return .error e
-        -- a refusal (the record is not what this process wrote, or the
-        -- cached form differs from the stored one): read it and decide
-  let rd := max 1 (boundSec / 2 - min (boundSec / 2) (((← IO.monoMsNow) - t0) / 1000))
-  let got ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
-  if got.exitCode != 0 then
-    return .error s!"handover CAS: the record could not be read (exit {got.exitCode}); nothing was written"
-  let some j := (Lean.Json.parse got.stdout).toOption
-    | return .error "handover CAS: the record did not parse; nothing was written"
-  let raw := (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption
-  let stored ← match raw with
-    | none => pure (some ({} : Handover.Ledger))
-    | some r => pure (Handover.Ledger.fromJson? r)
-  let some stored := stored
-    | return .error "handover CAS: status.handovers is present but does not parse; nothing was written"
-  let used := ((← IO.monoMsNow) - t0 + 999) / 1000
-  match ← casHandoversWith crName ns x new epoch (boundSec - min boundSec used) stored raw with
-  | .ok () =>
-    casLastWritten.set (some (id, new, new.toJson))
-    return .ok ()
-  | .error e =>
-    casLastWritten.set none
-    return .error e
+  let tok := (← casLastWritten.get).filter (·.id == id)
+  let read : IO (Except String CasToken.Fresh) := do
+    let rd := max 1 (boundSec / 2 - min (boundSec / 2) (((← IO.monoMsNow) - t0) / 1000))
+    let got ← WindowApiLog.timedOutput "get flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", toString rd, "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
+    if got.exitCode != 0 then
+      return .error s!"handover CAS: the record could not be read (exit {got.exitCode}); nothing was written"
+    let some j := (Lean.Json.parse got.stdout).toOption
+      | return .error "handover CAS: the record did not parse; nothing was written"
+    let raw := (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption
+    match raw with
+    | none => return .ok { stored := {}, raw := none }
+    | some r =>
+      match Handover.Ledger.fromJson? r with
+      | some stored => return .ok { stored := stored, raw := some r }
+      | none => return .error "handover CAS: status.handovers is present but does not parse; nothing was written"
+  let send : CasToken.Pre → IO CasToken.Sent := fun pre => do
+    let spent := (← IO.monoMsNow) - t0
+    if spent + 1000 > boundSec * 1000 then
+      return .other "handover CAS: no time left after the read; nothing was written"
+    casPatchOnce crName ns x new pre ((boundSec * 1000 - spent) / 1000)
+  let (res, tok') ← CasToken.write id tok new (fun stored => (HandoverDrive.casAllowed stored x epoch).map fun _ => ()) read send
+  casLastWritten.set tok'
+  return res
 
 /-- How many stats connections the operator opened to each pod (every
     `queryPodStats` is one connection to flared, and flared counts it in
@@ -864,7 +931,7 @@ def queryPodStats (podName ns : String) (statsCmd : String) : IO (Except String 
   -- open (memcached protocol), so a plain `cat` always ran into its 3 s
   -- timeout and every stats probe cost ≥3 s of reconcile time. The overall
   -- deadline stays (timeout 3), so a hung or silent flared still bounds it.
-  execInPod podName ns ["bash", "-c", s!"exec 3<>/dev/tcp/localhost/12121; printf '{statsCmd}\\r\\n' >&3; timeout 3 bash -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; case \"$line\" in END*) break;; esac; done' <&3; exec 3>&-"]
+  WindowApiLog.bounded "exec (admin fallback)" (.error "deadline") <| execInPod podName ns ["bash", "-c", s!"exec 3<>/dev/tcp/localhost/12121; printf '{statsCmd}\\r\\n' >&3; timeout 3 bash -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; case \"$line\" in END*) break;; esac; done' <&3; exec 3>&-"]
 
 /-- `queryPodStats` with a deadline of its own: the whole `kubectl exec` (connect, send, read) ends within
     `timeoutMs` — the exec is gone — kill included — by the deadline (`kubectlBounded`), and the read inside the pod is bounded
@@ -1265,7 +1332,7 @@ def casNodeMoves (crName ns : String) (old : Option Lean.Json) (new : NodeMove.L
   let patch := (Lean.Json.arr ops.toArray).compress
   let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", patch]
   -- bounded: a hung call must not outlast the caller's lease margin
-  let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
+  let out ← WindowApiLog.timedOutput "patch flarecluster (status)" { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
   if out.exitCode == 0 then return .ok ()
   else if out.exitCode == 124 then return .error s!"node moves CAS timed out after {timeoutSec}s (outcome unknown; re-read)"
   else return .error s!"node moves CAS refused: {out.stderr.trim}"
@@ -1310,7 +1377,7 @@ def addHandoverStop (crName ns key uid at_ : String) (timeoutSec : Nat := 4) : I
        | none => []) ++
       [Lean.Json.mkObj [("op", "add"), ("path", "/status/handoverStops"), ("value", Lean.Json.arr new.toArray)]]
     let args := ["patch", "flarecluster", crName, "-n", ns, "--subresource=status", "--type=json", "-p", (Lean.Json.arr ops.toArray).compress]
-    let out ← IO.Process.output { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
+    let out ← WindowApiLog.timedOutput "patch flarecluster (status)" { cmd := "timeout", args := #["-k", "1", toString timeoutSec, "kubectl"] ++ args.toArray }
     if out.exitCode == 0 then return .ok ()
     else if out.exitCode == 124 then return .error s!"the stop record timed out after {timeoutSec}s (outcome unknown)"
     else return .error s!"the stop record was refused: {out.stderr.trim}"
@@ -1621,7 +1688,7 @@ def getLease (leaseName ns : String) : IO (Except String LeaseInfo) := do
     -- consistent snapshot — holder/renewTime could come from different
     -- lease generations. resourceVersion from this same read is the
     -- optimistic-concurrency token a takeover must present (review P1-2).
-    let result ← IO.Process.output {
+    let result ← WindowApiLog.timedOutput "get lease" {
       cmd := "timeout"
       args := #["-k", "5", "30", "sh", "-c",
         s!"OUT=$(kubectl get lease {leaseName} -n {ns} -o jsonpath='\{.spec.holderIdentity}\{\"|\"}\{.spec.leaseDurationSeconds}\{\"|\"}\{.spec.renewTime}\{\"|\"}\{.metadata.resourceVersion}\{\"|\"}\{.spec.leaseTransitions}') || exit 1; RENEW=$(printf %s \"$OUT\" | cut -d'|' -f3); RENEW_EPOCH=$(date -d \"$RENEW\" +%s 2>/dev/null || echo 0); NOW_EPOCH=$(date -u +%s); echo \"$OUT|$((NOW_EPOCH - RENEW_EPOCH))\""]
@@ -1672,42 +1739,173 @@ def renewLease (leaseName ns identity : String) : IO (Except String Unit) := do
   catch e =>
     return .error s!"renewLease error: {e}"
 
-/-- The mid-pass lease fence: true when this pod is the holder and a renew
-    sent now succeeded with a margin of the lease left (StateMachine/
-    LeaseFence). A pass may outlast the 15 s lease that the loop renews at
-    its top; with no other holder that lapse is not a loss, and judging it
-    one fenced every broadcast of every (equally slow) pass after it, for
-    good (41258283045). The renew tests the holder, so it and a standby's
-    takeover (which tests the resourceVersion) cannot both succeed. A failed
-    or late renew is NOT held (review of fac7410, P1): the read before it is
-    no evidence once the call has taken longer than the lease.
-    TEST SEAM (FLARE_TEST_LEASE_RENEW_DELAY_FILE, unset in production):
-    while the named file exists, the renew is sent after the number of ms it
-    holds (an API answering late). -/
-def holdLeaseNow (leaseName ns identity : String) : IO (Except String Bool) := do
+/-- The leader's view of its own lease (StateMachine/LeaseView): extended only
+    by a renew whose response confirmed this identity as the holder at the
+    epoch the view knows; the keeper renews on its own clock, so the window
+    does not renew in its serial path. -/
+initialize leaseViewRef : IO.Ref FlareOperator.LeaseView.State ← IO.mkRef {}
+
+/-- TEST SEAM (FLARE_TEST_LEASE_KEEPER_DIR, unset in production: one getEnv
+    per renew). While a file of that directory exists:
+    `stop`  — the KEEPER makes no renew call at all (a stopped keeper: the
+              view ages out; the window's own fence must then renew);
+    `fail`  — every renew (keeper and fence) answers "failed" without a call;
+    `stall` — every renew call is sent only after the number of ms the file
+              holds (an API that stalls; past the call's wall it is unknown). -/
+private def keeperSeam (name : String) : IO (Option String) := do
+  match ← IO.getEnv "FLARE_TEST_LEASE_KEEPER_DIR" with
+  | none => pure none
+  | some dir =>
+    let f : System.FilePath := System.FilePath.mk dir / name
+    if ← f.pathExists then pure (some ((← IO.FS.readFile f).trim)) else pure none
+
+/-- A raw lease call: an outer wall of 10 s (the lease is 15 s: a renew that is
+    not answered by then is an unknown result, not a wait). Calls of the
+    fence are recorded in the window's account; the keeper's are not (they run
+    beside the window, off its serial path; `WindowApiLog.noteKeeperCall`). -/
+private def leaseCall (record : Bool) (label : String) (args : List String) : IO IO.Process.Output := do
+  let spec : IO.Process.SpawnArgs := { cmd := "timeout", args := #["-k", "2", "10", "kubectl"] ++ args.toArray }
+  if record then WindowApiLog.timedOutput label spec
+  else
+    WindowApiLog.noteKeeperCall
+    IO.Process.output spec
+
+private def leaseFieldsTemplate : String :=
+  "jsonpath={.spec.holderIdentity}{\"|\"}{.spec.leaseTransitions}{\"|\"}{.metadata.resourceVersion}{\"|\"}{.spec.leaseDurationSeconds}"
+
+/-- holder, transitions, resourceVersion, duration (s) of a lease answer. -/
+private def parseLeaseFields (out : String) : Option (String × Nat × String × Nat) :=
+  match out.trim.splitOn "|" with
+  | [h, t, rv, d] => some (h, t.toNat?.getD 0, rv, d.toNat?.getD 15)
+  | _ => none
+
+/-- A renew whose RESPONSE proves the lease (LeaseView rule 1): read the lease
+    (holder, epoch, resourceVersion), then patch it CONDITIONALLY on the holder
+    and the resourceVersion read (a conflict reads again, once) and take the
+    holder and the epoch from the patch's own response. The result is applied
+    to the view (`leaseViewRef`): a confirmed holder at the known epoch extends
+    `heldUntil` from the time BEFORE the call; a failure or an unknown result
+    (timeout) drops the proof; a foreign holder or another epoch is a loss.
+    Returns the renewal, the monotonic ms before the call and the lease's
+    duration (ms); `err` names a failed read. Never acquires. -/
+structure RenewResult where
+  renewal : LeaseKeeper.Renewal
+  sentMs : Nat
+  durationMs : Nat
+  err : Option String := none
+  deriving Inhabited
+
+def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams : Bool) : IO RenewResult := do
+  let sentMs ← IO.monoMsNow
+  let finish (r : LeaseKeeper.Renewal) (sent dur epoch : Nat) (err : Option String := none) : IO RenewResult := do
+    leaseViewRef.modify fun v => FlareOperator.LeaseView.apply v identity r sent dur epoch
+    pure { renewal := r, sentMs := sent, durationMs := dur, err }
+  if (← keeperSeam "fail").isSome then return ← finish .failed sentMs 15000 0 (some "TEST SEAM: renew refused")
+  if let some ms := ← keeperSeam "stall" then
+    IO.eprintln s!"[flare-operator] TEST SEAM: lease renew stalled {ms}ms (FLARE_TEST_LEASE_KEEPER_DIR)"
+    IO.sleep (ms.toNat?.getD 0).toUInt32
+  let mut attempt := 0
+  let mut result : Option RenewResult := none
+  while result.isNone do
+    attempt := attempt + 1
+    let rd ← try leaseCall record "get lease" ["get", "lease", leaseName, "-n", ns, "-o", leaseFieldsTemplate]
+      catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
+    if rd.exitCode != 0 then
+      result ← some <$> finish .failed sentMs 15000 0 (some s!"the lease could not be read (exit {rd.exitCode}): {rd.stderr.trim}")
+    else match parseLeaseFields rd.stdout with
+      | none => result ← some <$> finish .failed sentMs 15000 0 (some s!"unexpected lease answer: {rd.stdout}")
+      | some (holder, epoch, rv, durS) =>
+        let known := (← leaseViewRef.get).epoch
+        match FlareOperator.LeaseView.classify identity known holder epoch with
+        | .renewed =>
+          if fenceSeams then
+            match ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" with
+            | some f =>
+              if ← System.FilePath.pathExists f then
+                let ms := ((← IO.FS.readFile f).trim.toNat?).getD 0
+                IO.eprintln s!"[flare-operator] TEST SEAM: lease renew delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
+                IO.sleep ms.toUInt32
+            | none => pure ()
+          let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
+          let patch := FlareOperator.LeaseView.renewPatch identity rv now
+          let rp ← try leaseCall record "patch lease" ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch, "-o", leaseFieldsTemplate]
+            catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
+          if rp.exitCode == 0 then
+            match parseLeaseFields rp.stdout with
+            | some (h2, e2, _, d2) =>
+              -- the response decides: the holder and the epoch it names
+              result ← some <$> finish (FlareOperator.LeaseView.classify identity known h2 e2) sentMs (d2 * 1000) e2
+            | none => result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"unexpected renew answer: {rp.stdout}")
+          else if rp.exitCode == 124 || rp.exitCode == 137 then
+            -- unknown: it may have landed late; the proof is dropped and the next
+            -- renew reads the lease again (read-back)
+            result ← some <$> finish .failed sentMs (durS * 1000) epoch (some "the renew timed out (result unknown; read back by the next renew)")
+          else if attempt < 2 then pure ()  -- a conflict (the resourceVersion moved): read again
+          else result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"the renew was refused (exit {rp.exitCode}): {rp.stderr.trim}")
+        | r => result ← some <$> finish r sentMs (durS * 1000) epoch
+  return result.get!
+
+/-- The view stands in for a renew now (LeaseView rule 3): never while a test
+    seam that tests the fence itself is active, never after a SIGTERM. -/
+def leaseViewStands (identity : String) (extraMs : Nat := 0) : IO Bool := do
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return false
+  if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
+    if ← System.FilePath.pathExists f then return false
+  if let some dir ← IO.getEnv "FLARE_TEST_PRESEND_BARRIER" then
+    if ← (System.FilePath.mk dir / "keeper-hold").pathExists then return false
+  if (← keeperSeam "fail").isSome then return false
+  return FlareOperator.LeaseView.stands (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
+
+/-- The leadership epoch (`leaseTransitions`) the view proves now, if it stands. -/
+def leaseViewEpoch (identity : String) (extraMs : Nat := 0) : IO (Option Nat) := do
+  if ← leaseViewStands identity extraMs then
+    return FlareOperator.LeaseView.standingEpoch (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
+  else return none
+
+/-- The keeper's renew (Main's keeper task, the pass's top and the first-build
+    wait): off the window's serial path. A stopped keeper (test seam `stop`)
+    makes no call. -/
+def keeperRenewOnce (leaseName ns identity : String) : IO LeaseKeeper.Renewal := do
+  if (← keeperSeam "stop").isSome then return .renewed
+  return (← renewConfirmed leaseName ns identity false false).renewal
+
+/-- The mid-pass lease fence: true when this pod holds the lease with the
+    time left for a bounded action. Served from the keeper's view when it
+    stands (more left than the action, the API's upper bound, the clock skew
+    and a margin, plus `extraMs`; LeaseView) — no API call, so the window's
+    serial path has no renew. Otherwise (the view is unproven, lost, too old:
+    the keeper failed, stalled or stopped) the check proves the lease itself:
+    a fresh read and a conditional renew, held only from the renew's response
+    and only while a margin of the lease remains, counted from BEFORE the call
+    (StateMachine/LeaseFence: a late answer is not held). A failed or unknown
+    renew is NOT held. The renew tests the holder and the resourceVersion, so
+    it and a standby's takeover (which tests the resourceVersion) cannot both
+    succeed.
+    TEST SEAMS (unset in production): FLARE_TEST_LEASE_RENEW_DELAY_FILE — while
+    the named file exists, the renew is sent after the number of ms it holds
+    (an API answering late) and the view is not used;
+    FLARE_TEST_LEASE_KEEPER_DIR — see `keeperSeam`. -/
+def holdLeaseNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
   -- a clean SIGTERM was seen: this leader no longer starts a gated action
   -- (LeaseKeeper.mayAct); it releases its lease at the next boundary
   if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
-  match ← getLease leaseName ns with
-  | .error e => return .error e
-  | .ok lease =>
-    if lease.holderIdentity != identity then return .ok false
-    let t0 ← IO.monoMsNow
-    match ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" with
-    | some f =>
-      if ← System.FilePath.pathExists f then
-        let ms := ((← IO.FS.readFile f).trim.toNat?).getD 0
-        IO.eprintln s!"[flare-operator] TEST SEAM: lease renew delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
-        IO.sleep ms.toUInt32
-    | none => pure ()
-    let renewed ← renewLease leaseName ns identity
-    let elapsed := (← IO.monoMsNow) - t0
-    let ok := match renewed with | .ok () => true | .error _ => false
-    let held := FlareOperator.LeaseFence.held true ok elapsed (lease.leaseDurationSeconds * 1000)
+  if ← leaseViewStands identity extraMs then return .ok true
+  let rr ← renewConfirmed leaseName ns identity true true
+  match rr.err, rr.renewal with
+  | some e, .failed =>
+    if e.startsWith "the lease could not be read" then return .error e
+    else
+      IO.eprintln s!"[flare-operator] LEASE CHECK: authority NOT confirmed — {e}; the gated action is skipped"
+      return .ok false
+  | _, _ =>
+    let elapsed := (← IO.monoMsNow) - rr.sentMs
+    let held := FlareOperator.LeaseFence.held true (rr.renewal == .renewed) elapsed rr.durationMs
     if !held then
-      let why := match renewed with
-        | .ok () => s!"the renew took {elapsed}ms, less than {FlareOperator.LeaseFence.marginMs}ms of the {lease.leaseDurationSeconds}s lease left"
-        | .error e => s!"the renew failed after {elapsed}ms ({e})"
+      let why := match rr.renewal with
+        | .renewed => s!"the renew took {elapsed}ms, less than {FlareOperator.LeaseFence.marginMs}ms of the {rr.durationMs / 1000}s lease left"
+        | .otherHolder => "another holder has the lease"
+        | .epochChanged => "the leadership epoch changed"
+        | .failed => "the renew failed"
       IO.eprintln s!"[flare-operator] LEASE CHECK: authority NOT confirmed — {why}; the gated action is skipped"
     return .ok held
 
@@ -1739,10 +1937,13 @@ def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
 /-- The lease fence of a map publish, the history write and the prepare: a
     reading left by the last status write that still stands in
     (`leaseStandingNow`: this operator the holder, young, time to spare), else
-    the renew-and-read of `holdLeaseNow`. -/
-def leaseFenceNow (leaseName ns identity : String) : IO (Except String Bool) := do
-  if (← leaseStandingNow identity).isSome then return .ok true
-  holdLeaseNow leaseName ns identity
+    `holdLeaseNow` (the keeper's view, else a fresh read and renew). `extraMs`:
+    what a window needs on top of one action (its own length). -/
+def leaseFenceNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
+  -- (a fence that must also cover a whole window skips the older reading: it
+  -- stands for one status write's margin only)
+  if extraMs == 0 && (← leaseStandingNow identity).isSome then return .ok true
+  holdLeaseNow leaseName ns identity extraMs
 
 /-- Give the lease up on a clean SIGTERM (standard release-on-cancel): clear
     the holder and date the renewal in the past so a standby takes it at

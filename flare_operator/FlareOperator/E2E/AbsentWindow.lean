@@ -178,4 +178,36 @@ def violation (s : Scan) (boundMs : Nat) (required pairing bound : Bool) (hardMs
     some s!"a window reaches W = {hardMs.getD 0} ms (the writers' wait): {s.describe}"
   else none
 
+/-- One `WINDOW TIMING API` line of the operator (the account of the API calls made while a
+    master-absent window was open, `WindowApiLog.closeWindow`): the serial rounds, the
+    calls, the window's length and the calls that hit the deadline. -/
+structure ApiLine where
+  rounds : Nat
+  calls : Nat
+  windowMs : Nat
+  late : Nat
+  deriving BEq, Repr
+
+private def natAfter (l key : String) : Option Nat :=
+  match l.splitOn key with
+  | _ :: r :: _ => (r.takeWhile Char.isDigit).toNat?
+  | _ => none
+
+/-- The `WINDOW TIMING API` lines of an operator log, in order. -/
+def apiScan (log : String) : List ApiLine :=
+  (log.splitOn "\n").filterMap fun l =>
+    if containsSubstr l "WINDOW TIMING API: " && containsSubstr l "serial API round(s)" then
+      match natAfter l "WINDOW TIMING API: ", natAfter l "round(s), ", natAfter l "in a window of " with
+      | some rounds, some calls, some windowMs =>
+        some { rounds, calls, windowMs, late := (natAfter l "; ").getD 0 }
+      | _, _, _ => none
+    else none
+
+/-- the deadline lines of the account (`WindowApiLog.bounded`) -/
+def apiDeadlineLines (log : String) : List String :=
+  (log.splitOn "\n").filter fun l => containsSubstr l "WINDOW TIMING API: " && containsSubstr l "did not finish in"
+
+def apiDescribe (xs : List ApiLine) : String :=
+  s!"{xs.length} window(s); serial API rounds {xs.map (·.rounds)}; calls {xs.map (·.calls)}; window ms {xs.map (·.windowMs)}"
+
 end FlareOperator.E2E.AbsentWindow

@@ -44,6 +44,10 @@ import FlareOperatorTests.UnitTestsHandover
 import FlareOperatorTests.UnitTestsRolling
 import FlareOperatorTests.UnitTestsAbsentWindow
 import FlareOperatorTests.UnitTestsHandoverWindow
+import FlareOperatorTests.UnitTestsContinuationWindow
+import FlareOperatorTests.UnitTestsWindowApi
+import FlareOperatorTests.UnitTestsLeaseView
+import FlareOperatorTests.UnitTestsCasToken
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
 import FlareOperatorTests.UnitTestsRestartWindow
@@ -4035,11 +4039,31 @@ def run : IO UInt32 := do
   let ctx : Ctx := { failures := ← IO.mkRef [], count := ← IO.mkRef 0 }
   for (name, ok) in FlareOperator.UnitTestsHandover.results do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsHandover.tickEndResults do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsHandover.barrierPollResultsIO do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRolling.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsAbsentWindow.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindow.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsContinuationWindow.results do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsContinuationWindow.persistResultsIO do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsWindowApi.results do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsWindowApi.accountResultsIO do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsLeaseView.results do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsLeaseView.resultsIO do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsCasToken.results do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsCasToken.resultsIO do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
     check ctx name ok

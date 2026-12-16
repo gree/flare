@@ -16,6 +16,7 @@
 import FlareOperator.K8s.Bridge
 import FlareOperator.Server.TcpClient
 import FlareOperator.K8s.FlareCluster
+import FlareOperator.StateMachine.WindowApi
 
 namespace FlareOperator.Server
 
@@ -143,6 +144,48 @@ initialize broadcastFirstKeysRef : IO.Ref (List String) ← IO.mkRef []
     every target counts, as always). -/
 initialize broadcastRequiredRef : IO.Ref (Option (List String)) ← IO.mkRef none
 
+/-- THE WINDOW'S POD LIST HINT (StateMachine/WindowApi.lean, rule 2): the pods
+    the window's sends go to, fixed from the list taken just before V1
+    (`parts`: key, pod UID, address), with that list itself (`pods`) and the
+    mono ms its call started. Set by the V1 prewarm. A send of V2 uses it in
+    place of a fresh listing only while `hintUseRef` says the required
+    participants were shown to be the same pods before the V2 commit
+    (`Handovers.windowHintDecide`); the recipients are then exactly the fixed
+    set, and the send is NOT `settled` (the pass sends the live map to every
+    other pod after the window). -/
+structure WindowHint where
+  parts : List WindowApi.Part
+  pods : List Bridge.PodInfo
+  listedMs : Nat
+
+initialize windowHintRef : IO.Ref (Option WindowHint) ← IO.mkRef none
+
+/-- The participants were verified for this V2: the next window send takes the hint. -/
+initialize hintUseRef : IO.Ref Bool ← IO.mkRef false
+
+/-- The keys that were verified for it (the successor and the prepared / sealed
+    replicas): the participants a send on the hint must reach and whose answers
+    end it, as the required set of a window send does. -/
+initialize hintVerifiedRef : IO.Ref (List String) ← IO.mkRef []
+
+/-- The partitions whose participants were found changed before V1 (or whose
+    hint could not be fixed): no fast commit for them, the full gates run. -/
+initialize windowNoFastRef : IO.Ref (List Nat) ← IO.mkRef []
+
+/-- The pods of the hint a send may use: the hint is in use, young enough, and
+    holds every key the send needs; the pods are those of the fixed set. -/
+def hintPodsFor (needed : List String) : IO (Option (List Bridge.PodInfo)) := do
+  if !(← hintUseRef.get) then return none
+  let verified ← hintVerifiedRef.get
+  let needed := if needed.isEmpty then verified else needed
+  if needed.isEmpty then return none
+  match ← windowHintRef.get with
+  | none => return none
+  | some h =>
+    if WindowApi.hintUsable h.listedMs (← IO.monoMsNow) h.parts needed then
+      return some (h.pods.filter fun p => h.parts.any fun q => q.key == p.toNodeKey && q.uid == p.uid)
+    else return none
+
 /-- TEST SEAM (FLARE_TEST_BROADCAST_DELAY_FILE, unset in production: one
     getEnv per broadcast). Lines `<pod name> <ms>`: the send to that pod is
     delayed by ms, as a slow or silent target would. Only a window send (one
@@ -193,6 +236,8 @@ structure BroadcastOutcome where
   /-- the required participants (`broadcastRequiredRef`) all confirmed; the
       same as `confirmed` when no required set was given -/
   requiredConfirmed : Bool := false
+  /-- the send went to the window's fixed set on the hint, not to a fresh listing -/
+  usedHint : Bool := false
 
 def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : List FlareNode)
     (recentPods : Bool := false) : IO BroadcastOutcome := do
@@ -200,11 +245,20 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   let required ← broadcastRequiredRef.get
   -- Get current pod list with IP addresses from K8s (`recentPods`: the
   -- handover's sends take a listing younger than HandoverWindow.podsListMaxAgeMs)
-  let pods ← match ← (if recentPods then listFlaredPodsRecent crName ns else listFlaredPodsE crName ns) with
-    | .ok ps => pure ps
-    | .error e =>
-      IO.eprintln s!"[TopologyBroadcast] Pod list unavailable; delivery unconfirmed: {e}"
-      return { confirmed := false, settled := false }
+  -- a window's V2 whose participants were verified takes the list fixed before V1
+  -- (no pod list inside the window); any other send lists as before
+  let hinted ← hintPodsFor (required.getD [])
+  let pods ← match hinted with
+    | some ps => pure ps
+    | none => match ← (if recentPods then listFlaredPodsRecent crName ns else listFlaredPodsE crName ns) with
+      | .ok ps => pure ps
+      | .error e =>
+        IO.eprintln s!"[TopologyBroadcast] Pod list unavailable; delivery unconfirmed: {e}"
+        return { confirmed := false, settled := false }
+  -- on the hint the participants that were verified end the send, as a window's required set does
+  let required ← if required.isNone && hinted.isSome then do pure (some (← hintVerifiedRef.get)) else pure required
+  if hinted.isSome then
+    IO.eprintln s!"[TopologyBroadcast] WINDOW HINT: v{version} goes to the {pods.length} pod(s) fixed before V1 (no pod list in the window); the other pods get the live map from the pass after the window"
 
   if pods.isEmpty then
     IO.eprintln "[TopologyBroadcast] No pods found to broadcast to"
@@ -299,6 +353,8 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
       IO.eprintln s!"[TopologyBroadcast] WINDOW TIMING v{version}: {pod.name}{if isReq pod then " (required)" else ""} did not answer in {(← IO.monoMsNow) - tSend} ms — abandoned{if abandoned && required.isSome then " (not required: retried after the window by the pending flag)" else " (bounded broadcast)"}"
 
   if skippedAny then confirmed := false
+  -- on the hint the pods outside the fixed set were not sent: nothing is settled
+  if hinted.isSome then confirmed := false
   let settled := confirmed
   let reqOk := (heldPods.isEmpty) && !skippedAny &&
     HandoverWindow.requiredConfirmed required confirmedKeys confirmed
@@ -306,7 +362,7 @@ def broadcastTopologyToAllPods (crName ns : String) (version : Nat) (nodes : Lis
   let tEnd ← IO.monoMsNow
   IO.eprintln s!"[TopologyBroadcast] Broadcast attempt complete (v{version}); all targets reply-confirmed={confirmed}{if heldPods.isEmpty then "" else " (a held successor was left out)"}{if required.isSome then s!"; required participants confirmed={reqOk}" else ""}"
   IO.eprintln s!"[TopologyBroadcast] WINDOW TIMING v{version}: pod list {tList - t0} ms, hold decision {tHold - tList} ms, sends {tEnd - tSend} ms{match slowest with | some (n, m) => s!" (slowest answer {n} {m} ms)" | none => ""}, total {tEnd - t0} ms"
-  return { confirmed, settled, withheld := heldPods.map (·.toNodeKey), requiredConfirmed := reqOk }
+  return { confirmed, settled, withheld := heldPods.map (·.toNodeKey), requiredConfirmed := reqOk, usedHint := hinted.isSome }
 
 /-- Send the map ONLY to the pods whose node key is in `keys` (history
     continuation, docs/design-handover-history-continuation.md addendum 2:
@@ -326,11 +382,16 @@ def broadcastTopologyToPods (crName ns : String) (version : Nat) (nodes : List F
     IO.eprintln s!"[TopologyBroadcast] SUCCESSOR HOLD: the targeted v{version} is NOT sent to {heldKeys} (its armed version is not confirmed applied by the successor itself)"
   let keys := keys.filter fun k => !held.contains k
   if keys.isEmpty then return false
-  let pods ← match ← (if recentPods then listFlaredPodsRecent crName ns else listFlaredPodsE crName ns) with
-    | .ok ps => pure ps
-    | .error e =>
-      IO.eprintln s!"[TopologyBroadcast] Pod list unavailable; targeted delivery unconfirmed: {e}"
-      return false
+  let hinted ← hintPodsFor keys
+  let pods ← match hinted with
+    | some ps => pure ps
+    | none => match ← (if recentPods then listFlaredPodsRecent crName ns else listFlaredPodsE crName ns) with
+      | .ok ps => pure ps
+      | .error e =>
+        IO.eprintln s!"[TopologyBroadcast] Pod list unavailable; targeted delivery unconfirmed: {e}"
+        return false
+  if hinted.isSome then
+    IO.eprintln s!"[TopologyBroadcast] WINDOW HINT: the targeted v{version} goes to {keys} on the list fixed before V1 (no pod list in the window)"
   -- TEST SEAM (as in broadcastTopologyToAllPods; unset in production): pods
   -- named in FLARE_TEST_BROADCAST_SKIP_FILE are not sent this map either
   -- (history-continuation recovery E2E: V2 reaches only some prepared

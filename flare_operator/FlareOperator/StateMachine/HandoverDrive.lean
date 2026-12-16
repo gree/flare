@@ -104,6 +104,62 @@ def leaseReusable (startedMs nowMs : Nat) : Bool := nowMs < startedMs + leaseReu
 def leaseRemainingAt (dur ageSec startedMs nowMs : Nat) : Int :=
   (dur : Int) - ageSec - 1 - ((nowMs - startedMs + 999) / 1000 : Nat)
 
+-- ═══════════════════════════════════════════════════════════════════════
+-- the lease read before a status write, and the unknown outcome of the CAS
+-- (Issue flare-window-api-reduction; reviewer conditions 1, 2, 4)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- The allowance for the clock difference between this process's reading of
+    the lease and the lease's own renew time (s). -/
+def leaseSkewSec : Nat := 1
+
+/-- The margin kept on top of the CAS's own bound (s). -/
+def leaseReuseMarginSec : Nat := 1
+
+/-- The longest bound a CAS has (`casBound`: min(4 s, ...)). -/
+def casMaxBoundSec : Nat := 4
+
+/-- The most recent lease reading stands in for the read BEFORE a status write
+    only when (1) this operator is its holder and it is not expired, (2) the
+    leadership epoch (`leaseTransitions`; NOT the resourceVersion, which moves
+    on every renewal) is the one the window's earlier writes were made under
+    (`knownEpoch`; none = nothing written yet, the reading's own epoch is
+    taken), and (3) the time left at `nowMs` (`leaseRemainingAt`), minus the
+    clock-skew allowance and the margin, still exceeds the CAS's own bound.
+    Anything else: the lease is read fresh. -/
+def leaseReuseAllowed (identity holder : String) (expired : Bool) (knownEpoch : Option Nat) (epoch : Nat)
+    (remaining : Int) : Bool :=
+  holder == identity && !expired && knownEpoch.all (· == epoch)
+    && remaining - (leaseSkewSec : Int) - (leaseReuseMarginSec : Int) > (casMaxBoundSec : Int)
+
+/-- A failed CAS whose result is unknown: the call timed out, or the caller's
+    deadline passed before it answered (`deadline`). The ledger is read back
+    and the result resolved before anything else proceeds. -/
+def casOutcomeUnknown (err : String) : Bool :=
+  err.startsWith "handover CAS timed out" || err.startsWith "handover CAS: deadline"
+
+/-- What the read-back of an unknown write says. `landed`: the stored entry of
+    the partition is the one written (the write was done; the reply was lost);
+    `notLanded`: the stored entry is something else (the write did not happen,
+    or a later write replaced it); `unreadable`: nothing is known. -/
+inductive Resolved where
+  | landed | notLanded | unreadable
+  deriving Repr, BEq
+
+def resolveUnknown (stored? : Option Ledger) (written : Entry) : Resolved :=
+  match stored? with
+  | none => .unreadable
+  | some st =>
+    match Handover.find? st written.partition with
+    | some s => if s == written then .landed else .notLanded
+    | none => .notLanded
+
+/-- The lease read AFTER a write may run beside the next step only when that
+    step is idempotent, reversible, bound to hid/attempt and changes no
+    authority: the prepare. A commit, a V2 publish or anything else waits for
+    the read; its result is used only after the read succeeded. -/
+def overlapAllowed (next : Action) : Bool := next == .prepare
+
 /-- Which status writes one tick of the drive makes, in order, before the map
     it commits is published. Each is a record BEFORE the action it covers:
     `phase` before the promotion commit (the entry is promoting, V2 not yet
@@ -126,15 +182,26 @@ def afterWrite (ok : Bool) (before after : Entry) (act : Action) : Entry × Acti
 
 /-- TEST SEAM (never active unless `FLARE_TEST_STATUS_WRITE_FAIL_FILE` names an
     existing file) — the status write of one ledger phase fails.
-    File: one line `PHASE MODE [v2|nov2] [once]`, PHASE one of `demoting`,
+    File: one seam per line (`SaveSeam.firstFor`: the first line that names the write;
+    `once` removes that line), each `PHASE MODE [v2|nov2] [once] [tickend]`, PHASE one of `demoting`,
     `preparing`, `committingReplicas`, `promoting`; MODE `ambiguous` (the write
     is performed, then reported as failed: it reached the API server but the
     operator saw an error or a timeout) or `unpersisted` (reported as failed
     without writing: refused). `v2` / `nov2` restrict it to an entry with / without
-    V2 recorded; `once` removes the file at its first use. -/
+    V2 recorded; `once` removes its line (the file with its last line) at its first use. `tickend` moves the
+    failure from the writes the drive makes BEFORE an act (`site = .act`) to the
+    ledger write at the end of a tick and the one after a V2 publish
+    (`site = .tickEnd`: the `persist` of the tick, which is not a write that
+    guards an act) — the second write of a failure pair (V2 recorded fails, and
+    the tick's own persist of the carried entry fails too). -/
 inductive SeamMode where
   | ambiguous
   | unpersisted
+  deriving BEq, Repr
+
+inductive SeamSite where
+  | act
+  | tickEnd
   deriving BEq, Repr
 
 structure SaveSeam where
@@ -142,6 +209,7 @@ structure SaveSeam where
   mode : SeamMode
   v2 : Option Bool := none
   once : Bool := false
+  site : SeamSite := .act
 
 def SaveSeam.parse (s : String) : Option SaveSeam :=
   let ws := (s.trim.splitOn " ").filter (· != "")
@@ -153,7 +221,7 @@ def SaveSeam.parse (s : String) : Option SaveSeam :=
       | "unpersisted" => some SeamMode.unpersisted
       | _ => none
     pure { phase, mode, v2 := if rest.contains "v2" then some true else if rest.contains "nov2" then some false else none,
-           once := rest.contains "once" }
+           once := rest.contains "once", site := if rest.contains "tickend" then .tickEnd else .act }
   | _ => none
 
 def SaveSeam.applies (z : SaveSeam) (x : Entry) : Bool :=
@@ -164,6 +232,20 @@ def SaveSeam.outcome (z : Option SaveSeam) (x : Entry) : Bool × Bool :=
   match z with
   | some z => if z.applies x then (z.mode == .ambiguous, false) else (true, true)
   | none => (true, true)
+
+/-- The seam that fails the write of a ledger `xs` at `site` (the first entry it
+    applies to), or none. -/
+def SaveSeam.forWrite (z : Option SaveSeam) (site : SeamSite) (xs : List Entry) : Option (SaveSeam × Entry) :=
+  match z with
+  | some z => if z.site != site then none else (xs.find? z.applies).map fun x => (z, x)
+  | none => none
+
+/-- The file may hold several lines, one seam each (a failure at the write
+    before an act AND at the tick's own write, together): the first line that
+    names a seam for this write — its index, the seam and the entry. -/
+def SaveSeam.firstFor (lines : List String) (site : SeamSite) (xs : List Entry) : Option (Nat × SaveSeam × Entry) :=
+  (lines.zipIdx.findSome? fun (l, i) =>
+    (SaveSeam.forWrite (SaveSeam.parse l) site xs).map fun (z, x) => (i, z, x))
 
 /-- The entry's tick may write with the CAS (`guarded`) and so reads the
     lease; that read is started beside the tick's own reads of the pods
@@ -473,12 +555,54 @@ inductive Gate
   | skip
   deriving Repr, BEq
 
+/-- The entry's V2 is named by the ledger the operator KNOWS it wrote (`durable`:
+    every confirmed status write and the ledger read at load): the same
+    partition, attempt and V2. An unconfirmed write (refused, timed out, or
+    performed with the answer lost) is not in it. -/
+def durableNamesV2 (durable : List Entry) (x : Entry) : Bool :=
+  x.v2.isSome && durable.any fun d => d.partition == x.partition && d.attempt == x.attempt && d.v2 == x.v2
+    -- the same V2 INTENT: the digest of the payload and the participants it was committed for
+    -- (a record without a digest, from an older operator, names the version alone)
+    && match d.intent, x.intent with
+      | some di, some xi => WindowApi.namesIntent di xi
+      | _, _ => true
+
+/-- The in-memory entries (the ones the live map was committed for) that name
+    a V2 the durable ledger does not: the live map may hold a version no
+    ledger names (the V2 commit is in memory before the write that records it,
+    and that write, then the tick's own persist, may both fail). While there is
+    one, no publish of the live map and no persist of it goes out. The 100 ms
+    window's entries (`gen > 0`) are not asked: their records are on the nodes. -/
+def v2Unrecorded (mem durable : List Entry) : List Entry :=
+  -- (a window entry, `gen > 0`, is written after its V2 publish by design: the
+  -- node-side records and the intent decided before the window carry a restart)
+  mem.filter fun e => e.gen == 0 && e.v2.isSome && !durableNamesV2 durable e
+
+/-- Does the tick-end status write carry anything the ledger needs? Not when
+    the only entries that differ from the tick's start are `preparing` ones
+    (and none was dropped): (P-A) `preparing` is never written — the ledger
+    stays `demoting` through the drain and the prepare, the stored entry is
+    what a restart prepares again from (idempotent per hid), and the in-memory
+    entry carries the next tick. A prepare that decided nothing (a lagging
+    barrier, an unconfirmed read) leaves exactly that, and the write is ~650 ms
+    inside the master-less window (49554220651). Every other change, a dropped
+    entry and a dirty ledger (an earlier write that was not confirmed) still
+    write. -/
+def tickEndWriteNeeded (before out : Ledger) (dirty : Bool) : Bool :=
+  dirty
+    || out.entries.any (fun x => x.phase != .preparing && !before.entries.contains x)
+    || before.entries.any (fun y => !out.entries.any (·.partition == y.partition))
+
 /-- The gate decision for a publish. `keys` = the targets it asks for
     (`none` = the whole fleet). Without a held entry a publish is as before.
     With one: a fleet-wide publish is skipped; a targeted one keeps only the
     prepared replicas of the held entries (never the successor or any other
-    pod). `known` false (the ledger was never read) fails closed. -/
-def publishGate (known : Bool) (ents : List Entry) (keys : Option (List String)) : Gate :=
+    pod). `known` false (the ledger was never read) fails closed. An entry
+    that names a V2 the durable ledger does not (`unrecorded`) holds EVERY
+    publish: nothing leaves before the ledger names the version. -/
+def publishGate (known : Bool) (ents : List Entry) (keys : Option (List String))
+    (unrecorded : List Entry := []) : Gate :=
+  if !unrecorded.isEmpty then .skip else
   let held := ents.filter holdsV2
   if known && held.isEmpty then
     match keys with
@@ -490,6 +614,76 @@ def publishGate (known : Bool) (ents : List Entry) (keys : Option (List String))
     | some ks =>
       if !known then .skip
       else .only (ks.filter fun k => held.any fun e => e.prepared.any (·.1 == k))
+
+/-- (B) The status write of a continuation's `promoting` entry (V2 recorded)
+    is made AFTER its V2 full publish, not before it, and so is the tick's own
+    persist: only for the entry whose V2 the ledger already names (the write of
+    `committingReplicas` + V2, which precedes the targeted send, the arm of the
+    successor and every publish) — and never before it. A restart in between
+    finds that entry in `committingReplicas` with the same V2, which `step`
+    takes to `promoting` + `.send` once the replicas read committed, re-arming
+    and re-publishing the version the ledger names. -/
+def writeAfterV2Publish (contOn : Bool) (act : Action) (x : Entry) (durable : List Entry) : Bool :=
+  contOn && act == .send && x.gen == 0 && x.phase == .promoting && !x.hid.isEmpty && !x.fullSent
+    && durableNamesV2 durable x
+
+/-- The promoting full send of a continuation re-publishes the version the ledger
+    names (`v2`) while the live map is still at it: the arm of the successor and
+    the publish are for exactly that version (the same V2 after a restart, whose
+    live map is the persisted V2). Any other live version is the existing
+    version-advance path (`liveV + 1`), as before. -/
+def fixedVersion (contFull : Bool) (v2 : Option Nat) (liveV : Nat) : Option Nat :=
+  if contFull then
+    match v2 with
+    | some x => if liveV == x then some x else none
+    | none => none
+  else none
+
+/-- `fixedVersion` for an entry that names its V2 INTENT: the recorded V2 is
+    resent only while the live map is at its version AND has its payload digest
+    (`WindowApi.resendMatches`). A live map at that version with another payload
+    is not that V2: nothing is resent for it (the version-advance path, which
+    writes before it publishes). A record without a digest is the version alone. -/
+def fixedVersionIntent (contFull : Bool) (e : Entry) (liveV : Nat) (liveDigest : String) : Option Nat :=
+  match e.intent with
+  | some i => if contFull && WindowApi.resendMatches i liveV liveDigest then some i.version else none
+  | none => none
+
+/-- (E, P-A) The handover id a prepare of this attempt used: derived from the
+    entry's partition, attempt and demote time (`demotedMs` is set by the step
+    that sends V1 and is written with it), so it needs no ledger field. -/
+def derivedHid (e : Entry) : String :=
+  HistoryContinuation.handoverId e.partition e.attempt e.demotedMs
+
+/-- (E, P-A) An entry after V1 that ends without a V2 any replica committed: a
+    rollback or an abort. The records a prepare may have left on the successor
+    and the replicas under the derived handover id are discarded (the ledger
+    holds no `preparing` entry or hid to name them). The window sequence
+    (`gen > 0`) discards under its own generation. -/
+def derivedDiscardDue (contOn : Bool) (e : Entry) : Bool :=
+  contOn && e.gen == 0 && e.v1.isSome && e.committed.isEmpty
+    && (e.phase == .aborted || e.phase == .rollingBack)
+
+/-- The pod keys a derived discard goes to: every flared pod of the pass's list
+    that is not the old master (the operator does not know which replica was
+    sent `prepare`), plus the entry's own successor and prepared replicas. -/
+def derivedDiscardTargets (e : Entry) (podKeys : List String) : List String :=
+  ((e.successor :: e.prepared.map (·.1)) ++ podKeys).eraseDups.filter (· != e.oldMaster)
+
+/-- (E, P-A) The next attempt of a partition (`prev` was aborted after V1) does
+    not start before the previous attempt's derived handover id is discarded
+    on every pod of the list, or the pending record's own deadline (flared
+    drops it by itself) has passed: a stale pending never meets the next
+    attempt's `promote_prepare` as `another_pending`. -/
+def nextAttemptMayStart (cfg : Config) (prev : Entry) (discardConfirmed : Bool) (nowMs : Nat) : Bool :=
+  !cfg.continuation || prev.v1.isNone || prev.gen != 0 || discardConfirmed
+    || nowMs >= prev.demotedMs + cfg.handoverMs + cfg.pendingGraceMs
+
+/-- (E, P-A) An entry started again after its demote (`restartAfterDemote` resets
+    the fields the derived handover id is made of) is reset only when the
+    discard of the old attempt's id is confirmed, or its deadline passed. -/
+def mayRestartAfterDemote (cfg : Config) (e : Entry) (discardConfirmed : Bool) (nowMs : Nat) : Bool :=
+  discardConfirmed || nowMs >= e.demotedMs + cfg.handoverMs + cfg.pendingGraceMs
 
 -- ═══════════════════════════════════════════════════════════════════════
 -- the successor hold (review decision, option B)

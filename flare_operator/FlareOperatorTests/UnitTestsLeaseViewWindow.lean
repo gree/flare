@@ -1,0 +1,123 @@
+/-
+  UnitTestsLeaseViewWindow.lean — the keeper's lease view is used ONLY inside a master-absent
+  window, bound to the durable handover and the tenure; every other fence reads the lease
+  (Issue flare-leaseview-window-only; reviewer conditions of 2026-12-16). Called from UnitTests.run.
+-/
+import FlareOperator.StateMachine.LeaseView
+import FlareOperator.K8s.Bridge
+
+namespace FlareOperator.UnitTestsLeaseViewWindow
+
+open FlareOperator.LeaseView
+open FlareOperator.LeaseKeeper
+
+private def renewedU (s : State) (t e : Nat) (u : String) : State := apply s "me" .renewed t 15000 e u
+private def entry : ScopeEntry := (1, 2, "demoting", "p1-a2-100")
+
+-- ═══ rule 3: the scope is bound to the durable entry and the tenure ═══════
+private def scopeResults : List (String × Bool) :=
+  let v := renewedU {} 1000 4 "uid-1"
+  let sc := bindScope none v "me" 1000 [entry]
+  [("scope 1: a view with a tenure (epoch, Lease UID) and a durable window entry gives a scope of that tenure and entry",
+    match sc with | some p => p.epoch == 4 && p.uid == "uid-1" && p.entries == [entry] | none => false)
+  , ("scope 1: no durable window entry = no scope (the view stands for nothing)",
+    (bindScope none v "me" 1000 []) == none && !scopeAllows (bindScope none v "me" 1000 []) v 1100)
+  , ("scope 1: a view with no confirmed renew, no UID, another identity or a loss gives no scope",
+    (bindScope none {} "me" 1000 [entry]) == none && (bindScope none (renewedU {} 1000 4 "") "me" 1000 [entry]) == none
+      && (bindScope none v "you" 1000 [entry]) == none
+      && (bindScope none (apply v "me" .otherHolder 2000 15000 4) "me" 2000 [entry]) == none)
+  , ("scope 1: the scope allows the view only while bound, within its time and for the very tenure it was bound to",
+    scopeAllows sc v 1100 && !scopeAllows sc v (1000 + scopeTtlMs + 1) && !scopeAllows none v 1100
+      && !scopeAllows sc (renewedU {} 1000 5 "uid-1") 1100 && !scopeAllows sc (renewedU {} 1000 4 "uid-2") 1100)
+  , ("scope 1: rebinding in the same tenure follows the durable entry (the phase moves on) and keeps the tenure",
+    let e2 : ScopeEntry := (1, 2, "promoting", "p1-a2-100")
+    match bindScope sc v "me" 3000 [e2] with
+    | some p => p.entries == [e2] && p.epoch == 4 && p.uid == "uid-1" && p.untilMs == 3000 + scopeTtlMs
+    | none => false)
+  , ("scope 1: a scope never moves to another tenure (another epoch or another Lease object): no scope",
+    bindScope sc (renewedU {} 1000 5 "uid-1") "me" 2000 [entry] == none
+      && bindScope sc (renewedU {} 1000 4 "uid-2") "me" 2000 [entry] == none)
+  , ("scope 1: a view that stands (time left) is not enough without the scope: the scope is what lets it answer",
+    stands v "me" 1100 && !scopeAllows none v 1100)]
+
+-- ═══ rule 2: invalidation at once ═════════════════════════════════════════
+private def invalidateResults : List (String × Bool) :=
+  let v := renewedU {} 1000 4 "uid-1"
+  let sc := bindScope none v "me" 1000 [entry]
+  [("invalidate 1: a renew answered 404 (the Lease is gone) is a loss at once; the scope no longer lets it stand",
+    let t := loseObject v "gone"
+    t.lost.isSome && t.heldUntilMs == none && !stands t "me" 1100 && !scopeAllows sc t 1100)
+  , ("invalidate 1: a loss stays: a later renew of a Lease with the same holder and epoch does not revive the view",
+    let t := loseObject v "gone"
+    !stands (renewedU t 5000 4 "uid-1") "me" 5100 && !stands (renewedU t 5000 4 "uid-2") "me" 5100)
+  , ("invalidate 1: a Lease with another UID than the one the view stands on is another object (a re-created Lease): the old tenure neither renews nor adopts it",
+    foreignObject v "uid-2" && !foreignObject v "uid-1" && !foreignObject v "" && !foreignObject {} "uid-2"
+      && (let t := renewedU v 5000 4 "uid-2"; t.lost.isSome && !stands t "me" 5100))
+  , ("invalidate 1: a view that stands on nothing yet has nothing to lose (the first renew is not a loss)",
+    (loseObject {} "gone").lost.isNone)
+  , ("invalidate 1: a conflict (409), a failed or an unknown renew drops the proof at once, and the scope no longer lets it stand",
+    let t := dropProof v
+    let u := apply v "me" .failed 2000 15000 4
+    t.heldUntilMs == none && u.heldUntilMs == none && !stands t "me" 1100 && !stands u "me" 2100
+      && stands v "me" 1100)
+  , ("invalidate 1: a UID / holder / epoch mismatch is a loss",
+    (apply v "me" .otherHolder 2000 15000 4).lost.isSome && (apply v "me" .epochChanged 2000 15000 5).lost.isSome
+      && (renewedU v 2000 4 "uid-9").lost.isSome)
+  , ("invalidate 1: after a loss the view no longer proves the epoch / UID to a status write",
+    standingProof (loseObject v "gone") "me" 1100 == none)]
+
+-- ═══ rule 1: outside the window the fence reads the lease (IO) ════════════
+def resultsIO : IO (List (String × Bool)) := do
+  let mut r : List (String × Bool) := []
+  let now ← IO.monoMsNow
+  let v := renewedU {} now 4 "uid-1"
+  FlareOperator.K8s.Bridge.leaseViewRef.set v
+  FlareOperator.K8s.Bridge.unbindWindow
+  -- the ordinary pass's pre-send fence: a standing view does NOT answer; the lease is read (no cluster
+  -- here: the read fails) and the pass fails closed
+  let h ← FlareOperator.K8s.Bridge.holdLeaseNow "no-such-lease" "no-ns" "me"
+  r := r ++ [("outside 1: the ordinary fence does not answer from a standing view: it reads the lease, and an unreadable lease is an error (no send)",
+              match h with | .error _ => true | _ => false)]
+  let f ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  r := r ++ [("outside 1: with no window scope the shared fence reads the lease too (no view)",
+              match f with | .error _ => true | _ => false)]
+  r := r ++ [("outside 1: the view gives the epoch, the proof and the CAS proof to nobody outside a window",
+              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me") == none && (← FlareOperator.K8s.Bridge.leaseViewProof "me") == none
+                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none) == none && !(← FlareOperator.K8s.Bridge.leaseViewCasKept "me" (4, "uid-1")))]
+  -- (the reads above failed, which dropped the proof, as they must: prove the view again)
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  -- inside the window scope: the window's own fence answers from the view, the ordinary one still reads
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  let inW ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  r := r ++ [("inside 1: the window's fence answers from the view with no API call", match inW with | .ok true => true | _ => false)]
+  let ord ← FlareOperator.K8s.Bridge.holdLeaseNow "no-such-lease" "no-ns" "me"
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  r := r ++ [("inside 1: even while a window is bound the ordinary fence (holdLeaseNow) reads the lease",
+              match ord with | .error _ => true | _ => false)]
+  r := r ++ [("inside 1: the epoch and the CAS proof come from the view inside the scope",
+              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me") == some 4 && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none) == some (4, "uid-1"))]
+  -- leaving the window: it stands for nothing again
+  FlareOperator.K8s.Bridge.unbindWindow
+  r := r ++ [("inside 1: leaving the window (unbind) ends it at once", !(← FlareOperator.K8s.Bridge.leaseViewStands "me"))]
+  -- a delete / takeover DURING the window: the view is lost at once; the window's fence reads the lease
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  FlareOperator.K8s.Bridge.leaseViewRef.modify fun s => loseObject s "the Lease object is gone (NotFound)"
+  let afterDelete ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  r := r ++ [("window fault: after the Lease is deleted during the window the fence no longer answers from the view (it reads: no CAS, no V1, no V2 on a view)",
+              (match afterDelete with | .ok true => false | _ => true) && !(← FlareOperator.K8s.Bridge.leaseViewStands "me")
+                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none) == none)]
+  FlareOperator.K8s.Bridge.leaseViewRef.set v
+  FlareOperator.K8s.Bridge.unbindWindow
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  FlareOperator.K8s.Bridge.leaseViewRef.modify fun s => apply s "me" .otherHolder now 15000 4
+  let afterTake ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  r := r ++ [("window fault: after another identity took the Lease during the window the view is lost and gives no epoch to the old map",
+              (match afterTake with | .ok true => false | _ => true) && (← FlareOperator.K8s.Bridge.leaseViewEpoch "me") == none)]
+  FlareOperator.K8s.Bridge.leaseViewRef.set {}
+  FlareOperator.K8s.Bridge.unbindWindow
+  return r
+
+def results : List (String × Bool) := scopeResults ++ invalidateResults
+
+end FlareOperator.UnitTestsLeaseViewWindow

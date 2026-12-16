@@ -1773,6 +1773,22 @@ def renewLease (leaseName ns identity : String) : IO (Except String Unit) := do
     does not renew in its serial path. -/
 initialize leaseViewRef : IO.Ref FlareOperator.LeaseView.State ← IO.mkRef {}
 
+/-- The window scope (LeaseView.Scope): the view stands in for a lease read ONLY through it. The
+    handover loop binds it to the durable entries that are in a master-absent window and to the
+    tenure (epoch, Lease UID) the view has, at each step, and unbinds it on leaving the loop.
+    Outside it every fence reads the lease and renews, as before the keeper's view. -/
+initialize windowScopeRef : IO.Ref (Option FlareOperator.LeaseView.Scope) ← IO.mkRef none
+
+/-- Bind the window scope to the durable `entries` (partition, attempt, phase, handover id); an
+    empty list unbinds. -/
+def bindWindow (identity : String) (entries : List FlareOperator.LeaseView.ScopeEntry) : IO Unit := do
+  let v ← leaseViewRef.get
+  let now ← IO.monoMsNow
+  windowScopeRef.modify fun p => FlareOperator.LeaseView.bindScope p v identity now entries
+
+/-- The window is left: the view stands for nothing until it is bound again. -/
+def unbindWindow : IO Unit := windowScopeRef.set none
+
 /-- TEST SEAM (FLARE_TEST_LEASE_KEEPER_DIR, unset in production: one getEnv
     per renew). While a file of that directory exists:
     `stop`  — the KEEPER makes no renew call at all (a stopped keeper: the
@@ -1840,11 +1856,22 @@ def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams 
     let rd ← try leaseCall record "get lease" ["get", "lease", leaseName, "-n", ns, "-o", leaseFieldsTemplate]
       catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
     if rd.exitCode != 0 then
+      -- a Lease that is gone (404): the object the view stands on does not exist; whoever
+      -- creates it again is another tenure (a loss, at once, sticky)
+      if (rd.stderr.splitOn "NotFound").length > 1 then
+        IO.eprintln "[flare-operator] LOST LEASE: the Lease object is gone (NotFound); the view of this tenure is lost and nothing is sent on it"
+        leaseViewRef.modify fun v => FlareOperator.LeaseView.loseObject v "the Lease object is gone (NotFound)"
       result ← some <$> finish .failed sentMs 15000 0 (some s!"the lease could not be read (exit {rd.exitCode}): {rd.stderr.trim}")
     else match parseLeaseFields rd.stdout with
       | none => result ← some <$> finish .failed sentMs 15000 0 (some s!"unexpected lease answer: {rd.stdout}")
       | some (holder, epoch, rv, durS, uid0) =>
         let known := (← leaseViewRef.get).epoch
+        -- the Lease read is another OBJECT than the one the view stands on (deleted, created
+        -- again): the old tenure does not renew it and does not adopt it — it is a loss
+        if FlareOperator.LeaseView.foreignObject (← leaseViewRef.get) uid0 then
+          leaseViewRef.modify fun v => FlareOperator.LeaseView.loseObject v s!"the Lease object changed (uid {v.uid}, now {uid0})"
+          result ← some <$> finish .failed sentMs (durS * 1000) epoch (some "the Lease object is not the one this tenure holds (re-created): no renew")
+        else
         match FlareOperator.LeaseView.classify identity known holder epoch with
         | .renewed =>
           let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
@@ -1874,7 +1901,14 @@ def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams 
             -- unknown: it may have landed late; the proof is dropped and the next
             -- renew reads the lease again (read-back)
             result ← some <$> finish .failed sentMs (durS * 1000) epoch (some "the renew timed out (result unknown; read back by the next renew)")
-          else if attempt < 2 then pure ()  -- a conflict (the resourceVersion moved): read again
+          else if (rp.stderr.splitOn "NotFound").length > 1 then
+            -- the patch answered 404: the Lease is gone — a loss
+            leaseViewRef.modify fun v => FlareOperator.LeaseView.loseObject v "the Lease object is gone (the renew answered NotFound)"
+            result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"the renew answered NotFound: {rp.stderr.trim}")
+          else if attempt < 2 then
+            -- a conflict (409: the resourceVersion moved, another writer touched the Lease):
+            -- the proof is dropped AT ONCE; the read-again below proves it anew or not
+            leaseViewRef.modify FlareOperator.LeaseView.dropProof
           else result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"the renew was refused (exit {rp.exitCode}): {rp.stderr.trim}")
         | r => result ← some <$> finish r sentMs (durS * 1000) epoch none uid0
   return result.get!
@@ -1888,7 +1922,10 @@ def leaseViewStands (identity : String) (extraMs : Nat := 0) : IO Bool := do
   if let some dir ← IO.getEnv "FLARE_TEST_PRESEND_BARRIER" then
     if ← (System.FilePath.mk dir / "keeper-hold").pathExists then return false
   if (← keeperSeam "fail").isSome then return false
-  return FlareOperator.LeaseView.stands (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
+  -- only inside a master-absent window, bound to the durable handover and the tenure
+  let now ← IO.monoMsNow
+  if !(FlareOperator.LeaseView.scopeAllows (← windowScopeRef.get) (← leaseViewRef.get) now) then return false
+  return FlareOperator.LeaseView.stands (← leaseViewRef.get) identity now extraMs
 
 /-- The leadership epoch (`leaseTransitions`) the view proves now, if it stands. -/
 def leaseViewEpoch (identity : String) (extraMs : Nat := 0) : IO (Option Nat) := do
@@ -1940,11 +1977,13 @@ def keeperRenewOnce (leaseName ns identity : String) : IO LeaseKeeper.Renewal :=
     the named file exists, the renew's answer is taken the number of ms it holds
     after it came (an API answering late) and the view is not used;
     FLARE_TEST_LEASE_KEEPER_DIR — see `keeperSeam`. -/
-def holdLeaseNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
+def holdLeaseNow (leaseName ns identity : String) (extraMs : Nat := 0) (fromView : Bool := false) : IO (Except String Bool) := do
   -- a clean SIGTERM was seen: this leader no longer starts a gated action
   -- (LeaseKeeper.mayAct); it releases its lease at the next boundary
   if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
-  if ← leaseViewStands identity extraMs then return .ok true
+  -- the view answers ONLY the window's serial path (`fromView`, and then only inside the window
+  -- scope: `leaseViewStands`); every other fence reads the lease and renews
+  if fromView && (← leaseViewStands identity extraMs) then return .ok true
   let rr ← renewConfirmed leaseName ns identity true true
   match rr.err, rr.renewal with
   | some e, .failed =>
@@ -1998,7 +2037,7 @@ def leaseFenceNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Ex
   -- (a fence that must also cover a whole window skips the older reading: it
   -- stands for one status write's margin only)
   if extraMs == 0 && (← leaseStandingNow identity).isSome then return .ok true
-  holdLeaseNow leaseName ns identity extraMs
+  holdLeaseNow leaseName ns identity extraMs (fromView := true)
 
 /-- Give the lease up on a clean SIGTERM (standard release-on-cancel): clear
     the holder and date the renewal in the past so a standby takes it at

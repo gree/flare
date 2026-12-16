@@ -220,6 +220,13 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let tk : HoTick := { now := now, pods := pods, led := acc.led, repairDests := repairDests, bound := bound }
     acc := { acc with out := {}, transit := false, sent := false, v1Sent := [], v2Sent := [], vbSent := [], armedSends := [], ownSends := [], discardDue := [], deferredV2 := [] }
     prewarmIssuedRef.modify (·.filter fun (p, k, _) => tk.led.entries.any fun e => e.partition == p && e.successor == k && e.phase == .requested)
+    -- the keeper's lease view stands only inside the master-absent window, bound to the durable
+    -- handover entries (partition, attempt, phase, hid) that are in one and to the tenure; with
+    -- no window entry there is no scope and every fence reads the lease (LeaseView.Scope)
+    Bridge.bindWindow identity (if winOn then tk.led.entries.filterMap (fun e =>
+      if e.phase == .done || e.phase == .aborted then none
+      else some (e.partition, e.attempt, e.phase.toString,
+        if e.hid.isEmpty then HistoryContinuation.handoverId e.partition e.attempt e.demotedMs else e.hid)) else [])
     for e in tk.led.entries do
       let st ← stateRef.get
       let (a1, r1) ← hoTakeover hc tk acc e
@@ -255,8 +262,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let (aT, stop) ← hoTickEnd hc tk acc
     acc := aT
     if stop then
+      Bridge.unbindWindow
       return Handover.blockedKeys acc.out ++ Handover.drainHeldKeys acc.out cfg ++ (← frozen acc.out)
     if !acc.transit || now >= bound then break
+  Bridge.unbindWindow
   handoverRef.set acc.out
   handoverActiveRef.set (acc.out.entries.any fun e => e.phase != .aborted)
   return Handover.blockedKeys acc.out ++ Handover.drainHeldKeys acc.out cfg ++ (← frozen acc.out)

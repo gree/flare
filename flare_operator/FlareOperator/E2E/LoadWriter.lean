@@ -826,6 +826,7 @@ def faultInjectionSuites : List (String × String) :=
   , ("hw-keeper-stall", "K3: every lease renew of the fence is stalled 11 s by a test seam (an API stall at the edge of expiry)")
   , ("hw-keeper-fail", "K4: every lease renew fails for up to 5.5 s by a test seam, just before the window's fence")
   , ("hw-keeper-cas-takeover", "K7: a foreign lease is taken right after a status write's CAS (test seam): the old holder stops, a new leader takes over mid-handover")
+  , ("hw-keeper-lease-deleted", "K8: the Lease is deleted right after a status write's CAS (test seam hold): the old holder stops, no map is sent on its view, a new leader takes over mid-handover")
     -- the continuation seams (NodeOpsSwitch `hc-load-*`)
   , ("hc-load-delayed", "the successor's commit is held 1 s by a test seam")
   , ("hc-load-restart", "the successor's commit is held 10 s and the continued replica's flared is restarted")

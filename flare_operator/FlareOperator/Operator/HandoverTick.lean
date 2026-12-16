@@ -84,6 +84,14 @@ def discardDerived (ns hid : String) (keys : List String) : IO Bool := do
   derivedDiscardRef.modify fun l => (hid, now.eraseDups) :: l.filter (·.1 != hid) |>.take 64
   return keys.all now.contains
 
+/-- The durable handover entries a window scope is bound to (partition, attempt, phase, handover
+    id): every entry that is not closed. -/
+def hoScopeEntries (entries : List Handover.Entry) : List LeaseView.ScopeEntry :=
+  entries.filterMap fun e =>
+    if e.phase == .done || e.phase == .aborted then none
+    else some (e.partition, e.attempt, e.phase.toString,
+      if e.hid.isEmpty then HistoryContinuation.handoverId e.partition e.attempt e.demotedMs else e.hid)
+
 /-- What one handover pass holds fixed (its arguments, its switches and the refs of its status writes);
     the per-entry stages below take it instead of closing over `runHandovers`' locals. -/
 structure HoCtx where
@@ -107,6 +115,13 @@ structure HoCtx where
   rebaseRef : IO.Ref (Option Handover.Ledger)
   epochKnownRef : IO.Ref (Option Nat)
   casInFlightRef : IO.Ref (Option Handover.Entry)
+
+/-- Bind the keeper view's window scope to the entries a status write has just made durable (or the
+    tick holds now): the window's own fences (V1 publish, status writes, V2 publish) take the view
+    from the moment the entry that opens the window is persisted, not at the next 100 ms step. With
+    no open entry (or no window sequence) there is no scope and every fence reads the lease. -/
+def hoBindWindow (hc : HoCtx) (entries : List Handover.Entry) : IO Unit :=
+  Bridge.bindWindow hc.identity (if hc.winOn then hoScopeEntries entries else [])
 
 /-- What one tick of the fast loop holds fixed while its entries are stepped. -/
 structure HoTick where
@@ -403,7 +418,11 @@ def hoDurable (hc : HoCtx) (led out : Handover.Ledger) (x : Handover.Entry) : IO
     IO.eprintln s!"[flare-operator] TEST SEAM: the {x.phase} status write of p{x.partition} {if doWrite then "was performed and is reported as failed (ambiguous)" else "is refused (unpersisted)"} (FLARE_TEST_STATUS_WRITE_FAIL_FILE); its {x.phase} step is NOT taken this tick"
     pure false
   else
-  if HandoverDrive.guarded contOn x then hoCasSave hc l x else
+  if HandoverDrive.guarded contOn x then do
+    let ok ← hoCasSave hc l x
+    if ok then hoBindWindow hc l.entries
+    pure ok
+  else
   -- TEST SEAM (FLARE_TEST_HANDOVER_SAVE_FAIL_FILE, unset in
   -- production): while the named file exists in this container, the
   -- save fails as an API error would (node-ops-switch-*-savefail)
@@ -464,6 +483,7 @@ def hoPersist (hc : HoCtx) (l : Handover.Ledger) : IO Bool := do
   match saved with
   | .ok _ =>
     handoverDirtyRef.set false
+    hoBindWindow hc l.entries
     let pend ← pendingCloseRef.modifyGet fun p => (p, [])
     for ln in pend do IO.eprintln ln
     pure true
@@ -2026,6 +2046,9 @@ def hoTickEnd (hc : HoCtx) (tk : HoTick) (ac : HoAcc) : IO (HoAcc × Bool) := do
     -- the lease reading, the persisted map and the pod list are taken before
     -- the window opens whichever sequence this is (V1 is the first send
     -- that takes effect on a pod; nothing here does)
+    -- the scope stands from here (the entry that opens the window is durable): the prewarm's
+    -- fence, the V1 publish and the window's status writes answer from the keeper view
+    hoBindWindow hc out.entries
     if !v1Sent.isEmpty then prewarm
     -- (a) the participants the handover was decided for are the pods the list taken just before V1 shows
     if !v1Sent.isEmpty then

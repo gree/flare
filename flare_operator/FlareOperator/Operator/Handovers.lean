@@ -223,10 +223,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     -- the keeper's lease view stands only inside the master-absent window, bound to the durable
     -- handover entries (partition, attempt, phase, hid) that are in one and to the tenure; with
     -- no window entry there is no scope and every fence reads the lease (LeaseView.Scope)
-    Bridge.bindWindow identity (if winOn then tk.led.entries.filterMap (fun e =>
-      if e.phase == .done || e.phase == .aborted then none
-      else some (e.partition, e.attempt, e.phase.toString,
-        if e.hid.isEmpty then HistoryContinuation.handoverId e.partition e.attempt e.demotedMs else e.hid)) else [])
+    hoBindWindow hc tk.led.entries
     for e in tk.led.entries do
       let st ← stateRef.get
       let (a1, r1) ← hoTakeover hc tk acc e

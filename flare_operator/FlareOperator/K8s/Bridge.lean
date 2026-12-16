@@ -1924,7 +1924,13 @@ def leaseViewStands (identity : String) (extraMs : Nat := 0) : IO Bool := do
   if (← keeperSeam "fail").isSome then return false
   -- only inside a master-absent window, bound to the durable handover and the tenure
   let now ← IO.monoMsNow
-  if !(FlareOperator.LeaseView.scopeAllows (← windowScopeRef.get) (← leaseViewRef.get) now) then return false
+  let sc ← windowScopeRef.get
+  let v ← leaseViewRef.get
+  if !(FlareOperator.LeaseView.scopeAllows sc v now) then
+    -- a bound scope that does not let the view stand names why (the fence reads the lease)
+    if let some p := sc then
+      IO.eprintln s!"[flare-operator] lease view: the window scope does not allow the view (scope epoch {p.epoch} uid {p.uid} until {p.untilMs}; now {now}; view epoch {v.epoch} uid {v.uid} lost {v.lost.isSome}); the lease is read"
+    return false
   return FlareOperator.LeaseView.stands (← leaseViewRef.get) identity now extraMs
 
 /-- The leadership epoch (`leaseTransitions`) the view proves now, if it stands. -/

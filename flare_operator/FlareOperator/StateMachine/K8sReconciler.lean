@@ -1319,6 +1319,15 @@ def rejoinedAfterDown (downAtLastCommit : List String) (state : FlareClusterStat
     | some n => n.state != FlareState.Down
     | none => false
 
+/-- The keys recorded as Down at the end of a pass: the Down nodes of the map
+    the pass ends on, plus every node a commit of THIS pass left Down
+    (`passDown`). A node marked Down by the pass that registers again before the
+    pass reads its final map is Prepare or Active there; read from that map
+    alone the Down is lost and `rejoinedAfterDown` finds nothing (G11). -/
+def downAtPassEnd (passDown : List String) (finalState : FlareClusterState) : List String :=
+  let final := (finalState.nodeMap.filter fun kv => kv.2.state == FlareState.Down).map Prod.fst
+  final ++ passDown.filter (!final.contains ·)
+
 /-- NotReady streaks, counted only while the node is an Active master or
     slave in the committed map. A node in Prepare is NotReady by design (the
     readiness probe turns green only once flared's own map says it is

@@ -1563,6 +1563,10 @@ initialize probeForcedUntilRef : IO.Ref (List (Int × Nat)) ← IO.mkRef []
     that rejoins after it starts its NotReady window again). -/
 initialize downAtCommitRef : IO.Ref (List String) ← IO.mkRef []
 
+/-- The nodes a commit of the running pass left Down (read and cleared where
+    the pass records `downAtCommitRef`, K8sReconciler.downAtPassEnd). -/
+initialize passDownRef : IO.Ref (List String) ← IO.mkRef []
+
 /-- Nodes the operator could not reach for flarei's retry count in a row
     (StateMachine/UnreachableNode, spec 12): set once per pass before the
     FSM, read by the pod listing as additional unhealthy keys. -/
@@ -2900,7 +2904,7 @@ private def commitClusterState (stateRef : IO.Ref FlareClusterState)
     (rb : ReadBalanceSpec := {}) (standbyKeys : List String := [])
     (readWithheld : List String := []) : IO Bool := do
   let nudged ← passVersionAdvancedRef.get
-  let advanced ← stateRef.modifyGet fun current =>
+  let (advanced, downNow) ← stateRef.modifyGet fun current =>
     let merged0 := mergeClusterState current newState rb standbyKeys
     -- SAF-10c: WAL-mode followers not proven eligible for reads are out of
     -- the read set (balance 0) whatever spec.readBalance.slave says.
@@ -2911,10 +2915,14 @@ private def commitClusterState (stateRef : IO.Ref FlareClusterState)
     -- Fully at rest only when every node is Active. Any Prepare/Ready/Down node
     -- means convergence is still in progress and needs the periodic rebroadcast.
     let allActive := merged.getNodes.all (fun n => n.state == FlareState.Active)
+    let downs := (merged.nodeMap.filter fun kv => kv.2.state == FlareState.Down).map Prod.fst
     if VersionNudge.advance changed allActive nudged then
-      (true, merged)
+      ((true, downs), merged)
     else
-      (false, { merged with nodeMapVersion := current.nodeMapVersion })
+      ((false, downs), { merged with nodeMapVersion := current.nodeMapVersion })
+  -- what this pass committed as Down outlives a registration that moves the
+  -- node on before the pass ends (downAtPassEnd)
+  if !downNow.isEmpty then passDownRef.modify fun l => l ++ downNow.filter (!l.contains ·)
   if advanced then passVersionAdvancedRef.set true
   return advanced
 
@@ -5244,7 +5252,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   let unreadyNow ← unreadyCyclesRef.get
   let unreadyDeadCycles := ((← IO.getEnv "FLARE_UNREADY_DEAD_CYCLES").bind (·.toNat?)).getD 6
   metrics.unhealthyNodes.set (unreadyNow.filter (fun kv => kv.2 ≥ unreadyDeadCycles)).length.toFloat
-  downAtCommitRef.set ((finalState.nodeMap.filter fun kv => kv.2.state == FlareState.Down).map Prod.fst)
+  downAtCommitRef.set (K8sReconciler.downAtPassEnd (← passDownRef.modifyGet fun l => (l, [])) finalState)
   let downPresent := finalState.nodeMap.filter (fun kv =>
     kv.2.state == FlareState.Down && podKeysNow.contains kv.1)
   metrics.stuckDownNodes.set downPresent.length.toFloat

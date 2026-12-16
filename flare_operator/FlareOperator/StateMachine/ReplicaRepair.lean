@@ -654,6 +654,7 @@ inductive Step where
   | adoptedCompleted -- the adopted reconstruction succeeded from the current master (or, for a Prepare shorter than a pass, one seen only once Active): closed
   | adoptionLapsed   -- Active without a qualifying success: back to the ordinary path
   | adoptionUnproven -- reconstructing, but nothing proves it began after the drops: the 7be3ca6 path
+  | masterChanged  -- released, and the partition's master is no longer the one the repair was for: re-requested from the current master
   deriving Repr, BEq
 
 /-- The adoption baseline (boot id, reconstruction id) for an adoptable
@@ -753,6 +754,20 @@ def advanceEntry (e : Entry) (o : Observation) : Option Entry × Step :=
                              dropsAtReseat := 0, hold := Option.none },
                .completedRequeued)
             else (Option.none, .completed)
+          -- The partition's master changed after the release: the copy (if
+          -- any) came from the OLD master, and completion needs a success
+          -- from the CURRENT one, so without this the entry waits for ever
+          -- and `requestRebuild` refuses the replica (one entry per node)
+          -- while its history differs from the new master's (full matrix
+          -- 49689041819, breaker-migration 13). A handler still running is
+          -- left to finish; it is judged when it ends. Re-requested from
+          -- the current master through the ordinary path (demote → reseat →
+          -- reconstruction), so nothing is completed against a source that
+          -- is not the master.
+          else if st != "running" && master != e.masterKey then
+            (some { e with phase := .requested, masterKey := master, adoptable := false,
+                           bootIdAtReseat := Option.none, currentIdAtReseat := Option.none,
+                           dropsAtReseat := 0, hold := Option.none }, .masterChanged)
           else (some e, .none)
         -- No baseline readable at release: record the first readable one
         -- and wait for a later success.

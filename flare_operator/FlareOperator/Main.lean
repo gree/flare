@@ -4977,6 +4977,8 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
             IO.eprintln s!"[flare-operator] REPLICA REPAIR COMPLETE (adopted): {who} is Slave/Active; the reconstruction that began after the drops (newer than #{(e.currentIdAtReseat <|> e.currentIdAtRequest).getD 0}, boot {(e.bootIdAtReseat <|> e.bootAtRequest).getD 0}) SUCCEEDED from its current master; {e.drops} dropped write(s) recovered without a demotion"
           | .adoptionLapsed =>
             IO.eprintln s!"[flare-operator] REPLICA REPAIR adoption lapsed for {who}: it is Slave/Active without a success newer than the baseline from its current master; the {e.drops} dropped write(s) take the ordinary repair path (demote → reseat → reconstruction)"
+          | .masterChanged =>
+            IO.eprintln s!"[flare-operator] REPLICA REPAIR master changed for {who}: its repair was released for master {e.masterKey}, which is no longer the partition's master, and no reconstruction from the current one completed it; the {e.drops} dropped write(s) are re-requested and take the ordinary repair path again (demote → reseat → reconstruction from the current master)"
           | .adoptionUnproven =>
             IO.eprintln s!"[flare-operator] REPLICA REPAIR not adopted for {who}: it is reconstructing, but nothing read after the drops proves this reconstruction began after them; held while Prepare, then the ordinary repair path once Active"
           | .none => pure ()

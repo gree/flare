@@ -633,6 +633,32 @@ def checkAdvanceComplete (ctx : Ctx) : IO Unit := do
     (reqDrops (feed lEmptyEntries 38 (some 7)) == some 1)
   check ctx "a node that became MASTER while reseated is voided"
     (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) (some masterKey) (some (.Master, .Active))) == [.voided])
+  -- The partition's master changed after the release (full matrix
+  -- 49689041819, breaker-migration 13): the copy came from the old master
+  let newMaster := "n2.svc:12121"
+  let oldCopy := obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) (some newMaster) (some (.Slave, .Active))
+  let (lMc, stMc) := advance lRel [(slaveKey, oldCopy)]
+  check ctx "released, then the master changed: the old master's copy is not completion; the entry is re-requested from the current master (kept, drops intact, baselines cleared)"
+    (stMc.map (·.2) == [.masterChanged] && firstPhase lMc == some .requested
+      && firstDrops lMc == firstDrops lRel && firstNodeKey lMc == some slaveKey
+      && (lMc.entries.head?.map (·.masterKey)) == some newMaster
+      && (lMc.entries.head?.bind (·.currentIdAtReseat)) == none && lMc.entries.length == 1)
+  check ctx "a re-requested entry is the node's one entry: requestRebuild adds nothing, and the repair runs again (demote, release, then a success from the NEW master completes)"
+    (!(requestRebuild lMc newMaster slaveKey).2
+      && (let lD := markDemoted lMc slaveKey 13
+          let lR := (advance lD [(slaveKey, obs (some 13) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) (some newMaster) (some (.Proxy, .Active)))]).1
+          stepsOf lR (obs (some 14) (some 100) (some 3) (some "succeeded") (some 3) (some newMaster) (some newMaster) (some (.Slave, .Active))) == [.completed]))
+  check ctx "released, master changed, but a handler is still RUNNING: left to finish (no re-request)"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "running") (some 1) (some masterKey) (some newMaster) (some (.Slave, .Active))) == [])
+  check ctx "released, master changed, and the success is already from the NEW master: completes, not re-requested"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some newMaster) (some newMaster) (some (.Slave, .Active))) == [.completed])
+  check ctx "no known master (masterless): nothing changes"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) none (some (.Slave, .Active))) == [])
+  check ctx "an entry whose source is still the master is unchanged by an old copy that is not from it"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some "other:12121") (some masterKey) (some (.Slave, .Active))) == [])
+  check ctx "restart from status: a released entry read back from JSON is re-requested on the master change exactly as before"
+    ((Ledger.fromJson? lRel.toJson).map (fun l => stepsOf l oldCopy) == some [.masterChanged]
+      && (Ledger.fromJson? lMc.toJson) == some lMc)
   let lNoBase : Ledger := { lRel with entries := lRel.entries.map fun e => { e with bootIdAtReseat := none, currentIdAtReseat := none } }
   let (lNB, stNB) := advance lNoBase [(slaveKey, doneObs)]
   check ctx "with no baseline the first readable record becomes the baseline; nothing completes yet"

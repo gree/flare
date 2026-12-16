@@ -632,6 +632,15 @@ def keepTransitions (all pending : List String) : List String :=
   let recent := (all.reverse.take 16).reverse
   all.filter (fun t => recent.contains t || pending.contains t)
 
+/-- The transitions of a map that commits a promotion: `transitions` with the
+    promotion's intent `ids` added (once each) and kept by `keepTransitions`. Every
+    commit of a promotion's map uses it — the ordinary one and a handover's V2 that
+    is committed by a version advance (a retry, or the send resumed after an
+    operator restart): a persisted map without the id makes `resolveIntent` drop the
+    intent as never committed. -/
+def carryIntentIds (transitions ids pending : List String) : List String :=
+  keepTransitions (transitions ++ ids.filter (fun i => !transitions.contains i)) pending
+
 /-- Whether a pass may go on to persist a node map: a FIRST BUILD (no record,
     no node map) only once its first-build record has been written. -/
 def mapMayBePersisted (persisted : Option (Option String)) (nodeMapPresent firstBuildWritten : Bool) : Bool :=

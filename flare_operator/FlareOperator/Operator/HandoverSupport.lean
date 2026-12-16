@@ -42,6 +42,27 @@ def recordedHistory (p : Int) : IO (Option (String × String)) := do
   | none => return none
   | some st => return (st.recorded p.toNat).map fun h => (h.masterId, h.epoch)
 
+/-- The history intent ids a handover's V2 must carry, and every pending id:
+    `(ids of the partition's pending intents for the successor, all pending ids)`.
+    The ordinary commit adds them (Main: `keepTransitions (cur.transitions ++ ids)`);
+    a V2 committed by a version advance (the retry after the live map moved, or the
+    send resumed by the operator that starts after a crash) must carry them too,
+    else the persisted V2 names no id, `resolveIntent` drops the intent as never
+    committed, the recorded holder stays the old master, and the rebuild of the
+    old master's pod is held for good (full matrix 49689041819,
+    node-ops-switch-hc-load-wapi: a third copy never came back). -/
+def v2IntentIds (partition : Nat) (successor : String) : IO (List String × List String) := do
+  match ← historyStoreRef.get with
+  | none => return ([], [])
+  | some st => return (AuthoritativeHistory.windowIntentIds st partition successor, st.intents.map (·.id))
+
+/-- `cs` with the V2's intent ids added to its transitions (`v2IntentIds`), kept by
+    the commit's own rule (`keepTransitions`: the last 16 and every pending id). -/
+def withV2IntentIds (cs : FlareClusterState) (idsPending : List String × List String) : FlareClusterState :=
+  let (ids, pending) := idsPending
+  if ids.isEmpty then cs
+  else { cs with transitions := AuthoritativeHistory.carryIntentIds cs.transitions ids pending }
+
 /-- The partition's last master (the map's lastMasterOf, exactly one) when the
     partition is explicitly UNTRACKED: the source a legacy-bound copy must
     name to be `lagging` (PromotionEvidence.legacyCopyOfUntrackedLastMaster). -/

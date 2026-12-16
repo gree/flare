@@ -1327,9 +1327,10 @@ def hoSendTargeted (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoS
                   IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the retry's arm of {hid} for v{liveV + 1} was refused on a prepared replica; the next tick handles it"
                 else
                   let xs := e1
+                  let ids ← v2IntentIds xs.partition xs.successor
                   let committed ← stateRef.modifyGet fun cur =>
                     match Handover.armRetryCommit liveV cur.nodeMapVersion with
-                    | some v => (some v, { Handover.apply cur xs with nodeMapVersion := v })
+                    | some v => (some v, withV2IntentIds { Handover.apply cur xs with nodeMapVersion := v } ids)
                     | none => (none, cur)
                   match committed with
                   | none =>
@@ -1696,11 +1697,13 @@ def hoSendMap (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (_rd : HoRd) (sp : HoStep)
   let armedV := match fixedV with | some fv => fv | none => liveV + 1
   let contArmed := contFull && e1.successorArmed
   let e2 ← if act == .send then do
+      -- a V2 carries the successor's pending history intent ids (v2IntentIds)
+      let ids ← if e1.phase == .promoting then v2IntentIds e1.partition e1.successor else pure ([], [])
       let v ← stateRef.modifyGet fun cur =>
         let v := match fixedV with
           | some fv => if cur.nodeMapVersion == fv then fv else cur.nodeMapVersion + 1
           | none => cur.nodeMapVersion + 1
-        (v, { Handover.apply cur e1 with nodeMapVersion := v })
+        (v, withV2IntentIds { Handover.apply cur e1 with nodeMapVersion := v } ids)
       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: {e1.phase} map committed as v{v}"
       -- a window handover's V1 / V1' carry its generation (flared refuses
       -- a map of an older one)
@@ -1864,9 +1867,10 @@ def hoArmedRetry (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (out0 led0 : Handover.L
           if !HandoverDrive.armOk res then
             IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retry's arm of {x.hid} for v{liveV + 1} on {x.successor} answered {res.getD "nothing"}; the next round arms it again"
             continue
+          let ids ← v2IntentIds x.partition x.successor
           let committed ← stateRef.modifyGet fun cur =>
             match Handover.armRetryCommit liveV cur.nodeMapVersion with
-            | some v => (some v, { Handover.apply cur x with nodeMapVersion := v })
+            | some v => (some v, withV2IntentIds { Handover.apply cur x with nodeMapVersion := v } ids)
             | none => (none, cur)
           match committed with
           | none =>

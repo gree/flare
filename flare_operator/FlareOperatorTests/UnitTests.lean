@@ -2527,6 +2527,15 @@ private def checkAuthoritativeHistory (ctx : Ctx) : IO Unit := do
     ((match resolveIntent withI i 12 ["t-11"] false (modern bS ⟨"M", "4:p"⟩ false) "t" with | (s', .held 0 _) => s'.recorded 0 == some h2 && (s'.held 0).isSome && (rebuildAllowed s' 0 "m" (modern bM h2 false) (modern bS h2 false)).1 == false && (beginIntent s' i).isNone | _ => false)
       && (match resolveIntent withI i 12 ["t-11"] true (modern ⟨"uid-s", "boot-s2", "u2:1"⟩ ⟨"M", "4:p"⟩ false) "t" with | (_, .held 0 _) => true | _ => false)
       && (match resolveIntent withI i 12 ["t-11"] true (Seen.modern bS ⟨"M", "4:p"⟩ false false [] "") "t" with | (_, .held 0 _) => true | _ => false))
+  check ctx "history (5): a handover V2 committed by a version advance (retry, or resumed after an operator restart whose map came from the ConfigMap without the id) carries the intent id: the persisted map resolves the intent instead of dropping it (full matrix 49689041819, hc-load-wapi)"
+    (let restored := ["t-1", "t-2"]
+     let carried := carryIntentIds restored ["t-11"] ["t-11"]
+     carried.contains "t-11" && carried.contains "t-2"
+      && carryIntentIds carried ["t-11"] ["t-11"] == carried
+      && (match resolveIntent withI i 12 carried true (modern bS ⟨"M", "4:promo"⟩ false) "t" with
+          | (_, .recorded 0 r _) => r.holder == "s" | _ => false)
+      && (match resolveIntent withI i 12 restored true (modern bS ⟨"M", "4:promo"⟩ false) "t" with
+          | (_, .intentDropped 0 _) => true | _ => false))
   -- (2) rebuild source, fresh reads
   check ctx "history (2): a rebuild copies only from the RECORD's holder (its COPY — a restarted process with the same copy is fine, another copy is not — its history, healthy); never while an intent is pending; an empty source only as the recorded copy (CI 37834294217)"
     ((rebuildAllowed st 0 "m" (modern bM h2 false) (modern bS h2 false)).1

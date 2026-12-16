@@ -243,15 +243,18 @@ void connection_tcp::clear_reply_deadline() {
 }
 
 // close that does not wait for unsent data: SO_LINGER 0 makes the kernel
-// drop the send queue and reset the peer, shutdown first so a blocked
-// reader of the same socket wakes
+// drop the send queue and reset the peer. Only the read side is shut first
+// (a blocked reader of the same socket wakes): SHUT_WR would send a FIN at
+// once when the send queue happens to be empty, and the peer would see an
+// orderly end of stream before the reset instead of the reset (nix-linux
+// 49727952347: test_slow_but_progressing_reader_... "the end was not a reset")
 void connection_tcp::_abort_close() {
 	if (this->_sock >= 0) {
 		struct linger lg;
 		lg.l_onoff = 1;
 		lg.l_linger = 0;
 		setsockopt(this->_sock, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-		::shutdown(this->_sock, SHUT_RDWR);
+		::shutdown(this->_sock, SHUT_RD);
 	}
 	this->close();
 }

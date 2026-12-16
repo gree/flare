@@ -2419,6 +2419,9 @@ cluster::proxy_request cluster::pre_proxy_write(op_proxy_write* op, shared_queue
 	// a forward to the master that was never sent (its destination turned
 	// proxy while it was queued: a handover's promote map) is routed again
 	int reroutes = 0;
+	// the map generation the forward's master was read under (a failed forward
+	// waits for a newer map from here)
+	uint64_t forwarded_generation = 0;
 reroute:
 	for (;;) {
 	const uint64_t generation = this->get_map_generation();
@@ -2515,6 +2518,7 @@ reroute:
 	if (waiting) {
 		stats_object->master_wait_end(true);
 	}
+	forwarded_generation = generation;
 	break;
 	}
 
@@ -2556,6 +2560,33 @@ reroute:
 			reroutes++;
 			log_notice("forward to %s was not sent (it is a proxy now) -> routing the write again by the map in force (key=%s, attempt %d)", p.master.node_key.c_str(), e.key.c_str(), reroutes);
 			goto reroute;
+		}
+		// the forward did not reach a master (its connection could not be opened
+		// or broke: the master is gone, its address is stale): never "proxy
+		// error". Spec 14c: the write fails with the partition error, never an
+		// ACK, within W of arrival. Before giving up the master is read again
+		// from the map in force: a map that names another master (the one a
+		// handover or a failover published while the forward was retrying the
+		// address of the gone one) sends the write there; the same master waits
+		// for the next map until W runs out. Only a write whose repeat is the
+		// same change (set, delete) goes to another master after a forward that
+		// may have been sent; an increment or an append is not repeated.
+		if (!q->is_success()) {
+			const string ident = op->get_ident();
+			const bool repeatable = (ident == "set" || ident == "delete");
+			if (repeatable && reroutes < 5 && (arrival_deadline == 0 || monotonic_ms() < arrival_deadline)) {
+				partition p_now;
+				bool prepare_now;
+				const int n_now = this->_determine_partition(e, p_now, false, prepare_now);
+				const bool moved = n_now >= 0 && !p_now.master.node_key.empty() && p_now.master.node_key != p.master.node_key;
+				if (moved || (arrival_deadline > 0 && this->wait_map_change(forwarded_generation, arrival_deadline))) {
+					reroutes++;
+					log_notice("forward to %s failed (the master is gone or unreachable) -> routing the write again by the map in force (key=%s, attempt %d)", p.master.node_key.c_str(), e.key.c_str(), reroutes);
+					goto reroute;
+				}
+			}
+			log_warning("forward to %s failed and no other master is named within %d msec of arrival (key=%s) -> error (no partition available)", p.master.node_key.c_str(), this->_master_wait_ms, e.key.c_str());
+			return proxy_request_error_partition;
 		}
 		q_result = q;
 	}
@@ -2660,8 +2691,26 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 		// no follow up...?
 	}
 #endif
+	// A sync write's answer waits for its forwards, but never past W from the
+	// request's arrival (spec 14b): a replica that does not answer (a cut, a
+	// held forward that retries for proxy-forward-hold-msec) must not keep the
+	// client waiting. The wait ends at arrival + W - R and the client gets the
+	// terminal error of a write whose W ran out (14c), never a late STORED.
+	// The forward is not cancelled: it stays queued (the hold window is the
+	// internal retry bound, not the client's), so the write was applied here
+	// and may still reach the replica — the outcome is unknown to the client,
+	// an un-acknowledged write, not an ACK loss.
+	bool waited_out = false;
 	if (sync) {
-		q->sync();
+		const uint64_t deadline = this->request_deadline(op);
+		if (deadline > 0) {
+			if (!q->sync_until(deadline)) {
+				log_warning("sync write: forward(s) not answered within %d msec of arrival (key=%s) -> error to the client; the forward(s) stay queued (result unknown to the client, no ACK)", this->_master_wait_ms, e.key.c_str());
+				waited_out = true;
+			}
+		} else {
+			q->sync();
+		}
 	}
 
 	// proxy to preparing master (if we need)
@@ -2673,7 +2722,7 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 		}
 	}
 
-	return proxy_request_complete;
+	return waited_out ? proxy_request_error_deadline : proxy_request_complete;
 }
 
 string cluster::get_partition_master_key(int partition) {

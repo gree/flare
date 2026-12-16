@@ -3105,6 +3105,9 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
         pure "written"
       | .error e => pure s!"error ({e.take 80})"
   let t2 ← IO.monoMsNow
+  -- the ledger's CAS token, read beside the pod list: the window's first status
+  -- write then makes no read of the object (Bridge.primeCasToken)
+  let tokTask ← IO.asTask (prio := .dedicated) (primeCasToken crName ns)
   let pods ← match ← listFlaredPodsE crName ns with
     | .ok ps =>
       -- the participants of the window's sends are fixed from this list (WindowApi.fixSet):
@@ -3121,8 +3124,11 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
       windowHintRef.set none
       hintUseRef.set false
       pure s!"error ({e.take 80})"
+  let tok := match tokTask.get with
+    | .ok r => r
+    | .error e => s!"error ({(toString e).take 80})"
   let t3 ← IO.monoMsNow
-  IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list {t3 - t2} ms ({pods}); total {t3 - t0} ms"
+  IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list and ledger token {t3 - t2} ms ({pods}; {tok}); total {t3 - t0} ms"
 
 private def publishLiveMap (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
@@ -3867,7 +3873,7 @@ private def runReconcileDriver (stateRef : IO.Ref FlareClusterState)
     (heldKeys : List String)
     (crName ns : String) : IO Unit := do
   promotionAbortedRef.set false
-  -- Wall-clock grace: the FSM keeps skipping dead detection and drain while
+  -- Wall-clock grace: the FSM keeps skipping dead detection (not the drain of a Terminating node) while
   -- graceCycles > 0, and reads it as remaining seconds + 1.
   let graceS ← startupGraceSeconds
   let elapsedS := ((← IO.monoMsNow) - (← leaderSinceMsRef.get)) / 1000
@@ -3875,7 +3881,7 @@ private def runReconcileDriver (stateRef : IO.Ref FlareClusterState)
   let prevGrace ← graceCyclesRef.get
   graceCyclesRef.set (if remaining > 0 then remaining + 1 else 0)
   if remaining == 0 && prevGrace > 0 then
-    IO.eprintln s!"[flare-operator] grace period over after {elapsedS}s: dead-node detection and graceful drain active"
+    IO.eprintln s!"[flare-operator] grace period over after {elapsedS}s: dead-node detection active (the graceful drain of a Terminating node already ran during the grace)"
   let initialGrace ← graceCyclesRef.get
   let initialPhase ← migrationRef.get
   let waitS ← failoverWaitSeconds
@@ -3902,6 +3908,31 @@ private def runReconcileDriver (stateRef : IO.Ref FlareClusterState)
     minutes of Prepare already means "parked forever" (observed live: a
     lost activation op). -/
 private def prepareStuckThresholdCycles : Nat := 720
+
+/-- Set by the `.fresh` node-map decision (an approved first build, or
+    `FLARE_NODE_MAP_RESET`): this process starts a NEW lineage under that acceptance. -/
+initialize newLineageWhyRef : IO.Ref (Option String) ← IO.mkRef none
+
+/-- A start under the `.fresh` decision voids the repair ledger restored from the status
+    (its entries name the old lineage's nodes and copies) and persists the void; an
+    unsaved void is retried by the top of every pass. Applied once, as soon as the ledger
+    is available (at start, or on the pass that recovers an unreadable one). A start under
+    any other decision, and so every restart after the first pass wrote the new map,
+    keeps whatever the status holds. -/
+def applyLineageVoid (crName ns : String) (ledgerRef : IO.Ref ReplicaRepair.Ledger)
+    (availableRef dirtyRef : IO.Ref Bool) : IO Unit := do
+  let some why ← newLineageWhyRef.get | return
+  if !(← availableRef.get) then return
+  newLineageWhyRef.set none
+  let (l', note) := ReplicaRepair.voidForNewLineage (← ledgerRef.get) why
+  if let some n := note then
+    IO.eprintln s!"[flare-operator] {n}"
+    ledgerRef.set l'
+    match ← Bridge.writeRepairLedger crName ns l' with
+    | .ok _ => IO.eprintln "[flare-operator] replica repair ledger: the void is persisted"
+    | .error e =>
+      dirtyRef.set true
+      IO.eprintln s!"[flare-operator] WARNING: could not persist the voided replica repair ledger ({e}); retried every pass"
 
 /-- The replica repair ledger's node keys, or `none` while the ledger is
     unavailable (its status read failed and the in-memory ledger is only the
@@ -4078,9 +4109,11 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     | .ok (some l) =>
       ledgerRef.set l; ledgerAvailableRef.set true
       IO.eprintln s!"[flare-operator] replica repair ledger RECOVERED from status: {l.summary}"
+      applyLineageVoid crName ns ledgerRef ledgerAvailableRef ledgerDirtyRef
     | .ok none =>
       ledgerAvailableRef.set true
       IO.eprintln "[flare-operator] replica repair ledger: status has none; starting with baselines"
+      newLineageWhyRef.set none
     | .error e =>
       IO.eprintln s!"[flare-operator] WARNING: replica repair ledger still unavailable ({e}); repairs and drop accounting HELD this pass"
   if (← ledgerDirtyRef.get) && (← ledgerAvailableRef.get) then
@@ -4944,6 +4977,8 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
             IO.eprintln s!"[flare-operator] REPLICA REPAIR COMPLETE (adopted): {who} is Slave/Active; the reconstruction that began after the drops (newer than #{(e.currentIdAtReseat <|> e.currentIdAtRequest).getD 0}, boot {(e.bootIdAtReseat <|> e.bootAtRequest).getD 0}) SUCCEEDED from its current master; {e.drops} dropped write(s) recovered without a demotion"
           | .adoptionLapsed =>
             IO.eprintln s!"[flare-operator] REPLICA REPAIR adoption lapsed for {who}: it is Slave/Active without a success newer than the baseline from its current master; the {e.drops} dropped write(s) take the ordinary repair path (demote → reseat → reconstruction)"
+          | .masterChanged =>
+            IO.eprintln s!"[flare-operator] REPLICA REPAIR master changed for {who}: its repair was released for master {e.masterKey}, which is no longer the partition's master, and no reconstruction from the current one completed it; the {e.drops} dropped write(s) are re-requested and take the ordinary repair path again (demote → reseat → reconstruction from the current master)"
           | .adoptionUnproven =>
             IO.eprintln s!"[flare-operator] REPLICA REPAIR not adopted for {who}: it is reconstructing, but nothing read after the drops proves this reconstruction began after them; held while Prepare, then the ordinary repair path once Active"
           | .none => pure ()
@@ -5852,6 +5887,7 @@ def main (args : List String) : IO Unit := do
       nmSettled := true
     | .fresh why =>
       IO.eprintln s!"[flare-operator] node map: starting fresh — {why}"
+      newLineageWhyRef.set (some why)
       -- a fresh start answers no `node add` until the first pass has written
       -- the first-build history record (ensureHistoryStore opens the gate)
       registrationGateRef.set (some "a fresh start: the first-build history record is not written yet")
@@ -5990,6 +6026,7 @@ def main (args : List String) : IO Unit := do
       | .error e =>
         IO.eprintln s!"[flare-operator] replica repair ledger read failed (attempt {attempt + 1}/15): {e}"
         IO.sleep 2000
+  applyLineageVoid crName ns ledgerRef ledgerAvailableRef ledgerDirtyRef
   if !(← ledgerAvailableRef.get) then
     IO.eprintln "[flare-operator] WARNING: replica repair ledger UNAVAILABLE at start; repair actions and drop accounting are HELD until a read succeeds — never starting from an empty ledger over a possibly pending request"
   -- Do not rely on an in-memory pending flag surviving the old process.

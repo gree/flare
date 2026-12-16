@@ -553,13 +553,18 @@ inductive Recovery where
   /-- a successor committed: forward only — the remaining pods get V2, the
       replicas' commit is confirmed -/
   | forward
-  /-- fenced (V1 applied), not sealed, and the old master's pod is TERMINATING
+  /-- the old master's pod is TERMINATING (deletionTimestamp) and the window was
+      interrupted before V1 (not fenced, nothing sealed), or:
+      fenced (V1 applied), not sealed, and the old master's pod is TERMINATING
       (deletionTimestamp: its preStop answers for at most drainSeconds, then it
       exits): V1' is never sent to it — it would serve again and lose its
       unreplicated tail when it exits. The successor's record is discarded and
       a FRESH window (open → fence → fence_report → seal → V2) starts under the
       taking-over leader's generation; writes only wait. When the old master
-      goes before it completes, the failover rules decide. -/
+      goes before it completes, the failover rules decide. Before V1 the entry
+      stays `demoting` with `v1 = none`: the ordinary step then sends V1 (a V1
+      the interrupted leader sent but nobody applied is refused by the
+      generation the takeover installed on every participant first). -/
   | reHandover
   /-- fenced or not, nothing sealed, and the old master's POD was replaced or is
       gone (another process under the same name, with its own, possibly empty,
@@ -580,7 +585,9 @@ def recover (oldReadable oldAtV1 _deadlineLeft : Bool) (succ : Part) (oldTermina
   | .committed => .forward
   | .unreadable => .halt "the successor does not answer: no V1' while it may still hold a sealed record or a V2"
   | .discarded =>
-    if oldAtV1 then (if oldReadable && oldTerminating then .reHandover else .rollBack) else .abortBeforeFence
+    if oldAtV1 then (if oldReadable && oldTerminating then .reHandover else .rollBack)
+    else if oldReadable && oldTerminating then .reHandover
+    else .abortBeforeFence
   | .sealedRec =>
     -- sealed at L: the successor holds every ACK'd write and the old master is
     -- fenced; going on is safe whether the old master is gone or alive. Never
@@ -595,6 +602,11 @@ def recover (oldReadable oldAtV1 _deadlineLeft : Bool) (succ : Part) (oldTermina
   | .opened | .none =>
     if !oldReadable then .halt "the old master cannot be read before the seal (not promoted by the handover; the failover rules decide)"
     else if oldAtV1 then (if oldTerminating then .reHandover else .rollBack)
+    -- not fenced, but the pod is being deleted: it cannot wait for the
+    -- one-map drain (a startup grace or a busy pass may hold that back, and the
+    -- pod's preStop ends at its own bound): the planned delete is carried on
+    -- by a fresh window, V1 not yet sent (E2E 49721868340, K7)
+    else if oldTerminating then .reHandover
     else .abortBeforeFence
 
 /-- `recover` for a taking-over leader that knows whether the old master's pod is

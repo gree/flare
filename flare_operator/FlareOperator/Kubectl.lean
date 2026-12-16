@@ -96,21 +96,50 @@ def boundedSchedule (budgetMs : Nat) : Nat × Nat :=
   let term := max (max (eff - boundedGraceMs) (eff / 2)) 1
   (term, eff)
 
-/-- Run `cmd args` and END IT, kill included, within `budgetMs`: the whole child (its process group, so a shell's
-    `sleep` too) gets SIGTERM at max(budget − grace, budget/2) and SIGKILL at the budget; a child that ignores
-    TERM is therefore gone at the budget, not a kill grace later. The spawn and the reap are inside the budget
-    (`boundedReserveMs`). Any command: kubectl in production, `sh -c …` in the tests. -/
+/-- Send `sig` (`TERM`/`KILL`) to the process group `pgid` with the shell's built-in `kill` (no `kill` binary is
+    needed). A group already gone is not an error. -/
+private def signalGroup (sig : String) (pgid : UInt32) : IO Unit := do
+  try
+    discard <| IO.Process.output { cmd := "sh", args := #["-c", s!"kill -s {sig} -- -{pgid} 2>/dev/null"] }
+  catch _ => pure ()
+
+/-- Run `cmd args` and END IT, kill included, within `budgetMs`: the whole child (its own process group, so a
+    shell's `sleep` too) gets SIGTERM at max(budget − grace, budget/2) and SIGKILL at the budget; a child that
+    ignores TERM is therefore gone at the budget, not a kill grace later. The spawn and the reap are inside the
+    budget (`boundedReserveMs`). Any command: kubectl in production, `sh -c …` in the tests.
+    The group is signalled here, not by `timeout(1)`: GNU `timeout` signals its process group, but the uutils
+    `timeout` (Ubuntu 26.04) signals the direct child only, so a grandchild that kept the output pipe open held
+    the run to its own end (the real-process tests took 10 s for a 1 s budget). The run is over when the child
+    is reaped AND both pipes are closed (no member of the group holds them). -/
 def runBounded (budgetMs : Nat) (cmd : String) (args : List String) : IO BoundedRun := do
   let t0 ← IO.monoMsNow
   let (term, kill) := boundedSchedule budgetMs
-  let result ← IO.Process.output
-    { cmd := "timeout"
-      args := #["-k", timeoutSecs (kill - term), timeoutSecs term, cmd] ++ args.toArray }
+  let child ← IO.Process.spawn
+    { cmd := cmd, args := args.toArray, stdin := .null, stdout := .piped, stderr := .piped, setsid := true }
+  let pgid := child.pid
+  let outT ← IO.asTask child.stdout.readToEnd Task.Priority.dedicated
+  let errT ← IO.asTask child.stderr.readToEnd Task.Priority.dedicated
+  let mut code : Option UInt32 := none
+  let mut termSent := false
+  let mut killSent := false
+  repeat
+    if code.isNone then code ← child.tryWait
+    if code.isSome && (← IO.hasFinished outT) && (← IO.hasFinished errT) then break
+    let dt := (← IO.monoMsNow) - t0
+    if !termSent && dt >= term then
+      signalGroup "TERM" pgid
+      termSent := true
+    if !killSent && dt >= kill then
+      signalGroup "KILL" pgid
+      killSent := true
+    IO.sleep 5
   let dt := (← IO.monoMsNow) - t0
-  -- 124: stopped by TERM; 137: had to be KILLed (GNU timeout reports 128+9 then)
-  let timedOut := (result.exitCode == 124 || result.exitCode == 137) && dt + 1 >= term
-  return { exitCode := result.exitCode, stdout := result.stdout, stderr := result.stderr
-           timedOut := timedOut, elapsedMs := dt }
+  let exitCode := code.getD 137
+  let stdout := match outT.get with | .ok s => s | .error _ => ""
+  let stderr := match errT.get with | .ok s => s | .error _ => ""
+  -- stopped at the deadline: TERM went out and the child did not end cleanly
+  let timedOut := termSent && exitCode != 0
+  return { exitCode := exitCode, stdout := stdout, stderr := stderr, timedOut := timedOut, elapsedMs := dt }
 
 /-- `kubectl` with a hard wall-clock budget of `timeoutMs` of its own (`runBounded`: the child is gone, kill
     included, within it), instead of `kubectl`'s usual 30 s outer wall: for a call whose caller has a time budget

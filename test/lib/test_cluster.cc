@@ -47,6 +47,7 @@
 #include <coordinator_factory.h>
 #include <stats.h>
 #include <thread_queue.h>
+#include <queue_proxy_write.h>
 
 using namespace gree::flare;
 
@@ -624,6 +625,118 @@ namespace test_cluster
 		run_ppw(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
 		cut_assert(a.ms < 200, cut_message("W off still waited %ld ms", a.ms));
+	}
+
+	// W for a sync write's forwards (spec 14b, S6 of 2892f75c's full matrix):
+	// the master applied the write and its answer waits for the forward to the
+	// replica, but never past W from the request's arrival. Here the replica
+	// does not answer (an unresolvable name: every try fails) and the forward is
+	// held for retry longer than W (proxy-forward-hold-msec): the wait ends at
+	// W - R with the deadline error, never with the later complete. Before the
+	// fix the answer waited the whole hold window.
+	void test_a_sync_write_waits_for_its_forwards_at_most_W()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/sync_forward_bound");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(400);
+		// one forwarding thread per destination (0 leaves none to pick from)
+		cluster.set_proxy_concurrency(1);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("unresolvable-replica.invalid", 12121, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		const int hold0 = queue_proxy_write::hold_window_ms;
+		queue_proxy_write::hold_window_ms = 2000;
+		op_set* o = new op_set(shared_connection(), &cluster, NULL);
+		storage::entry& e = o->get_entry();
+		e.key = "k";
+		e.version = 3;
+		o->set_arrival_ms((uint64_t)now_ms());
+		const long t0 = now_ms();
+		const int r = cluster.post_proxy_write(o, true);
+		const long ms = now_ms() - t0;
+		delete o;
+		// the forward is still held: let it end (dropped at the hold) before the
+		// cluster on this stack goes away
+		usleep(2600 * 1000);
+		queue_proxy_write::hold_window_ms = hold0;
+		cut_assert_equal_int(cluster::proxy_request_error_deadline, r);
+		cut_assert(ms >= 300 && ms < 1000, cut_message("answered after %ld ms (W 400 - R 50; the hold is 2000)", ms));
+	}
+
+	// A client write forwarded to a master that cannot be reached (it is gone,
+	// its address is stale: E2E 49721868340, K7 — "SERVER_ERROR proxy error"
+	// after 17 s of retrying) is answered with the spec 14c partition error
+	// ("no partition available"), never "proxy error" and never an ACK, within
+	// W of arrival: the master is read again from the map in force first, and
+	// the same master waits for the next map until W runs out.
+	void test_a_write_whose_forward_cannot_reach_the_master_is_a_partition_error_within_W()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/forward_unreachable");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(1500);
+		cluster.set_proxy_concurrency(1);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("unresolvable-master.invalid", 12121, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		st(&a.done, 0);
+		run_ppw(&a);
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms < 1500, cut_message("answered after %ld ms (W 1500)", a.ms));
+	}
+
+	// ... and the failed forward does not give up at once: it waits for the
+	// next map (the failover's) within W and routes again by it. The test
+	// cluster cannot shift this node's role, so the new map names another
+	// unreachable master: the write is sent there (a second failed forward), and
+	// still ends with the partition error within W, after the map arrived, never
+	// at the first failure.
+	void test_a_write_whose_forward_failed_waits_for_the_next_map_and_routes_again()
+	{
+		const std::string _tmp_dir = tmp_dir + std::string("/forward_unreachable_reroute");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(3000);
+		cluster.set_proxy_concurrency(1);
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		v.push_back(mk("unresolvable-master.invalid", 12121, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		ppw_arg a;
+		a.c = &cluster;
+		a.key = "k";
+		a.result = -100;
+		st(&a.done, 0);
+		pthread_t t;
+		cut_assert_equal_int(0, pthread_create(&t, NULL, run_ppw, &a));
+		usleep(500 * 1000);
+		const int done_early = ld(&a.done);
+		// the failover's map: another master
+		v[0] = mk("other-master.invalid", 12121, cluster::role_master, cluster::state_active, 0);
+		const int rc = cluster.reconstruct_node(v, ++ver);
+		const bool finished = wait_flag(&a.done, 6000);
+		if (!finished) {
+			cluster.set_master_wait_ms(0);
+		}
+		pthread_join(t, NULL);
+		cut_assert_equal_int(0, done_early, cut_message("the write was answered before the next map"));
+		cppcut_assert_equal(0, rc);
+		cut_assert_true(finished);
+		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
+		cut_assert(a.ms >= 450 && a.ms < 3000, cut_message("answered after %ld ms (the map came at 500, W 3000)", a.ms));
 	}
 
 	struct ppr_arg {

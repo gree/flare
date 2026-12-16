@@ -1733,7 +1733,14 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
     | .PodListResponse pods zones nodes terminating dataBearing unhealthy repairHeld followUnfit followUnproven followRanked knownEmpty promotionBlocked historyHolders deadMasterReleased =>
       -- CRITICAL: Check grace period (Main.lean:355-359)
       if s.graceCycles > 0 then
-        -- Still in startup grace period - skip dead node detection AND drain
+        -- Still in startup grace period - skip dead node detection. The drain of
+        -- a Terminating node is NOT skipped: a pod being deleted cannot wait for
+        -- the grace (its preStop ends at its own bound, a master that exits
+        -- undrained is an unplanned loss, E2E 49721868340 K7). The drain keys
+        -- are the same as after the grace (a node held by a ledger is moved by
+        -- that ledger); the drain's own guard still decides (a promotable,
+        -- proven successor), and only a node with a deletionTimestamp is
+        -- drained: a live node is never moved by the grace's absence of proof.
         ({ s with reconcileStep := .AfterDetectDead,
                   livePodKeys := pods,
                   podZones := zones,
@@ -1750,7 +1757,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
                   historyHolders := historyHolders,
                   followUnprovenKeys := followUnproven,
                   followRankedKeys := followRanked,
-                  drainNodeKeys := [],
+                  drainNodeKeys := detectDrainingNodesPure clusterState (terminating.filter (!repairHeld.contains ·)),
                   standbyNodeKeys := match s.cachedCrd with
                     | some crd => resolveStandbyKeys crd.spec.readBalance pods zones
                     | none => [],

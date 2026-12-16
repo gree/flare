@@ -210,15 +210,22 @@ private def statsOf (cfg : ClusterConfig) (ip : String) : IO (Option String) := 
 private def statNat (cfg : ClusterConfig) (ip key : String) : IO (Option Nat) := do
   return (← statsOf cfg ip).bind fun o => (statOf o key).bind (·.toNat?)
 
-/-- (pod, ip, is master, partition) of every node of `cfg` in its operator's map. -/
-private def nodesOf (cfg : ClusterConfig) : IO (List (String × String × Bool × Nat)) := do
+/-- (pod, ip, master?, partition) of every registered node. The partition stays an
+    `Int`: a proxy's is -1, and `toNat` made it partition 0, so a proxy (or a pod that
+    was one when the map was read) was compared as partition 0's replica (full
+    matrix 49689041819, T6). -/
+private def nodesOf (cfg : ClusterConfig) : IO (List (String × String × Bool × Int)) := do
   let sync ← operatorTcpCmd cfg.debugPod cfg.«namespace» cfg.operatorName cfg.operatorPort "node sync"
-  let mut out : List (String × String × Bool × Nat) := []
+  let mut out : List (String × String × Bool × Int) := []
   for e in parseNodeSync sync do
     let pod := podOfFqdn e.fqdn
     if let some ip ← getPodIp pod cfg.«namespace» then
-      out := out ++ [(pod, ip, e.role == 0, e.partition.toNat)]
+      out := out ++ [(pod, ip, e.role == 0, e.partition)]
   return out
+
+/-- The slaves of partition `p` in the map now (a proxy is in none). -/
+private def replicasOf (cfg : ClusterConfig) (p : Nat) : IO (List (String × String)) := do
+  return ((← nodesOf cfg).filter fun (_, _, isMaster, part) => part == Int.ofNat p && !isMaster).map fun (pod, ip, _, _) => (pod, ip)
 
 private def masterIp (cfg : ClusterConfig) (p : Nat) : IO (Option String) := do
   let sync ← operatorTcpCmd cfg.debugPod cfg.«namespace» cfg.operatorName cfg.operatorPort "node sync"
@@ -390,6 +397,20 @@ private def t5 : IO TestResult := do
   if (← statesText) != before then return .fail "a STANDBY_STATE changed during the restore"
   return .pass
 
+/-- Up to 20 keys of `a` that `b` lacks or holds with another value. -/
+private def sampleKeys (a b : List (String × String)) : List String :=
+  let bi : Std.HashMap String String := b.foldl (fun h (k, v) => h.insert k v) {}
+  ((a.filter fun (k, v) => bi.get? k != some v).map (·.1)).take 20
+
+private def statLines (o : String) : String :=
+  String.intercalate "\n" (((o.splitOn "\n").map (fun l => (l.replace "\r" "").trim)).filter fun l =>
+    ["follow", "lsn", "repair", "corrupt", "wal_"].any (containsSubstr l ·))
+
+/-- One comparison of a replica with a master's copy, as a line: counts and sample keys both ways. -/
+private def compareLine (label : String) (m r : List (String × String)) : String :=
+  let (missing, extra) := diffCopies m r
+  s!"{label}: master {m.length} keys, replica {r.length} keys; missing {missing} (e.g. {sampleKeys m r}), extra {extra} (e.g. {sampleKeys r m})"
+
 private def t6 : IO TestResult := do
   let c := ctxOf newCfg "t6-contents"
   let acked ← ackedRef.get
@@ -406,31 +427,35 @@ private def t6 : IO TestResult := do
     if missing != 0 || extra != 0 then
       return .fail s!"partition {p}: the new master differs from the standby: {missing} missing or with another value, {extra} extra"
     allMaster := allMaster ++ mCopy
-    for (pod, ip, isMaster, part) in ← nodesOf newCfg do
-      if part == p && !isMaster then
-        let equal ← waitForCondition s!"{pod}'s copy equals the master's" 180 do
-          match ← c.ownCopy ip with
-          | some rc => return diffCopies mCopy rc == (0, 0)
-          | none => return false
-        if !equal then return .fail s!"the replica {pod} does not hold the master's copy"
+    -- the partition's replicas are read from the map on every poll (a pod that
+    -- joins as a proxy is seated as a slave seconds later), and the partition
+    -- must have all of them (replicas - 1) before the copies decide
+    let want := newCfg.replicas - 1
+    let lastSeen ← IO.mkRef ""
+    let equal ← waitForCondition s!"partition {p} has {want} replica(s), each holding the master's copy" 180 do
+      let rs ← replicasOf newCfg p
+      if rs.length != want then
+        lastSeen.set s!"partition {p} has {rs.length} replica(s) in the map: {rs.map (·.1)}"
+        return false
+      let mut all := true
+      for (pod, ip) in rs do
+        match ← c.ownCopy ip with
+        | some rc =>
+          if diffCopies mCopy rc != (0, 0) then
+            lastSeen.set (compareLine pod mCopy rc)
+            all := false
+        | none =>
+          lastSeen.set s!"{pod}'s copy could not be read"
+          all := false
+      return all
+    if !equal then
+      let sync ← operatorTcpCmd newCfg.debugPod newNs newCfg.operatorName newCfg.operatorPort "node sync"
+      c.event s!"T6 DIAG partition {p}: {← lastSeen.get}; node sync: {sync.trim.take 2000}"
+      return .fail s!"partition {p}: its replicas did not hold the master's copy within 180 s ({← lastSeen.get})"
   let lost := missingAcks acked allMaster
   if !lost.isEmpty then
     return .fail s!"{lost.length} ACKed write(s) of the source are not in the new cluster (first: {(lost.head?.map (·.key)).getD "?"})"
   return .pass
-
-/-- Up to 20 keys of `a` that `b` lacks or holds with another value. -/
-private def sampleKeys (a b : List (String × String)) : List String :=
-  let bi : Std.HashMap String String := b.foldl (fun h (k, v) => h.insert k v) {}
-  ((a.filter fun (k, v) => bi.get? k != some v).map (·.1)).take 20
-
-private def statLines (o : String) : String :=
-  String.intercalate "\n" (((o.splitOn "\n").map (fun l => (l.replace "\r" "").trim)).filter fun l =>
-    ["follow", "lsn", "repair", "corrupt", "wal_"].any (containsSubstr l ·))
-
-/-- One comparison of a replica with a master's copy, as a line: counts and sample keys both ways. -/
-private def compareLine (label : String) (m r : List (String × String)) : String :=
-  let (missing, extra) := diffCopies m r
-  s!"{label}: master {m.length} keys, replica {r.length} keys; missing {missing} (e.g. {sampleKeys m r}), extra {extra} (e.g. {sampleKeys r m})"
 
 /-- What T7 records when it fails, before the cluster is deleted: the differences, every pod's
     role/state, the follow/lsn/repair stats of every node, the operator's repair lines and the tail
@@ -441,11 +466,11 @@ private def t7Diagnose (c : Ctx) (why : String) : IO Unit := do
   c.event s!"T7 DIAG node sync (fqdn port role state partition balance): {sync.trim.take 3000}"
   let nodes ← nodesOf newCfg
   for p in parts do
-    let some mIp := (nodes.find? fun (_, _, m, part) => m && part == p).map (·.2.1)
+    let some mIp := (nodes.find? fun (_, _, m, part) => m && part == Int.ofNat p).map (·.2.1)
       | c.event s!"T7 DIAG partition {p}: no master"; continue
     let mCopy ← c.ownCopy mIp
     for (pod, ip, isMaster, part) in nodes do
-      if part == p then
+      if part == Int.ofNat p then
         match ← statsOf newCfg ip with
         | some o => c.event s!"T7 DIAG {pod} (partition {p}, master={isMaster}) stats: {statLines o}"
         | none => c.event s!"T7 DIAG {pod} stats unreadable"
@@ -490,7 +515,7 @@ private def t7Run (c : Ctx) : IO TestResult := do
     let some mIp ← masterIp newCfg p | return .fail s!"the new cluster has no master for partition {p}"
     let some mCopy ← c.ownCopy mIp | return .fail (unobservable "the master's copy could not be read")
     for (pod, ip, isMaster, part) in ← nodesOf newCfg do
-      if part == p && !isMaster then
+      if part == Int.ofNat p && !isMaster then
         if !(← t7ReplicaEquals c pod ip mIp mCopy) then
           return .fail s!"the replica {pod} does not equal the master after the new writes"
   -- every new and every restored ACKed write is somewhere in the cluster

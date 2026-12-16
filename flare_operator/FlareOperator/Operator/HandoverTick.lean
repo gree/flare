@@ -231,34 +231,49 @@ def hoCasSaveInner (hc : HoCtx) (l : Handover.Ledger) (x : Handover.Entry) : IO 
   let no := fun (why : String) => do
     IO.eprintln s!"[flare-operator] HANDOVER p{x.partition}: {why}; the {x.phase} step is NOT taken this tick"
     pure false
-  -- the lease as the previous write of this tick confirmed it, its read
-  -- started less than 1.5 s ago, stands in for a fresh read (the time left
-  -- is leaseRemainingAt: the floor's +1 s and the time since the read was
-  -- started are taken off; the read after this write still confirms the holder)
+  -- the lease proof BEFORE the CAS, in this order: (1) the lease keeper's view (LeaseView: bound
+  -- to this process, the Lease UID, the holder and the epoch, extended only by a renew's
+  -- response counted from its send time) while it shows more than the CAS's whole bound + the
+  -- API upper bound + skew + margin and, once this window wrote, the epoch of its earlier writes;
+  -- (2) the reading the previous write of this tick left, its read started less than 1.5 s ago
+  -- (the time left is leaseRemainingAt: the floor's +1 s and the time since the read was started
+  -- are taken off); (3) a fresh read (fail closed when it cannot be read). A view that does not
+  -- stand (unproven, lost, too old, a test seam) = (2)/(3), as before.
   let t0 ← IO.monoMsNow
   let seen ← leaseSeenRef.get
   let knownEp ← epochKnownRef.get
   let sig ← Sigterm.requested
+  let viewBefore ← Bridge.leaseViewCasBefore identity knownEp
   -- the reading stands in only while this operator holds, the epoch is the one the window's
   -- writes were made under, and the time left (minus skew and margin) exceeds the CAS bound
-  let l1r ← match seen with
-    | some li =>
-      let remSeen := HandoverDrive.leaseRemainingAt li.leaseDurationSeconds li.ageSeconds li.startedMs t0
-      if LeaseKeeper.mayAct sig
-          && HandoverDrive.leaseReuseAllowed identity li.holderIdentity li.expired knownEp li.transitions remSeen
-      then pure (Except.ok li)
-      else Bridge.getLease leaseName ns
-    | none => Bridge.getLease leaseName ns
+  let l1r : Option (Except String Bridge.LeaseInfo) ← match viewBefore with
+    | some _ => pure none
+    | none =>
+      match seen with
+      | some li =>
+        let remSeen := HandoverDrive.leaseRemainingAt li.leaseDurationSeconds li.ageSeconds li.startedMs t0
+        if LeaseKeeper.mayAct sig
+            && HandoverDrive.leaseReuseAllowed identity li.holderIdentity li.expired knownEp li.transitions remSeen
+        then pure (some (Except.ok li))
+        else some <$> Bridge.getLease leaseName ns
+      | none => some <$> Bridge.getLease leaseName ns
   leaseSeenRef.set none
-  match l1r with
-  | .error err => no s!"the lease could not be read ({err})"
-  | .ok l1 =>
-    let rem : Int := HandoverDrive.leaseRemainingAt l1.leaseDurationSeconds l1.ageSeconds l1.startedMs t0
-    if l1.holderIdentity != identity || l1.expired then no "this operator does not hold the lease"
-    else match HandoverDrive.casBound rem with
-      | none => no s!"the lease has {rem} s left, less than the {HandoverDrive.casMarginSec} s the status write needs"
-      | some bound =>
-        let ep := l1.transitions
+  -- what the lease proves for this write: the leader epoch and the CAS's bound (s), or why not
+  let proof : Except String (Nat × Nat) :=
+    match viewBefore, l1r with
+    | some (e, _), _ => .ok (e, HandoverDrive.casMaxBoundSec)
+    | none, some (.error err) => .error s!"the lease could not be read ({err})"
+    | none, some (.ok l1) =>
+      let rem : Int := HandoverDrive.leaseRemainingAt l1.leaseDurationSeconds l1.ageSeconds l1.startedMs t0
+      if l1.holderIdentity != identity || l1.expired then .error "this operator does not hold the lease"
+      else match HandoverDrive.casBound rem with
+        | none => .error s!"the lease has {rem} s left, less than the {HandoverDrive.casMarginSec} s the status write needs"
+        | some bound => .ok (l1.transitions, bound)
+    | none, none => .error "the lease could not be read"
+  match proof with
+  | .error why => no why
+  | .ok (ep, bound) =>
+      do
         let stamp := fun (y : Handover.Entry) => if HandoverDrive.guarded true y then { y with leaderEpoch := ep } else y
         casInFlightRef.set (some (stamp x))
         let casRes ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } ep bound
@@ -298,6 +313,27 @@ def hoCasSaveInner (hc : HoCtx) (l : Handover.Ledger) (x : Handover.Entry) : IO 
             | _ => pure ()
           no s!"the status was not written ({err})"
         | .ok _ =>
+          -- TEST SEAM (FLARE_TEST_CAS_AFTER_HOLD_FILE, unset in production): the CAS answered; the
+          -- write holds for the ms the file names before the lease is checked (a takeover, a
+          -- keeper that stops or fails, or an expiry in between)
+          if let some f ← IO.getEnv "FLARE_TEST_CAS_AFTER_HOLD_FILE" then
+            if ← System.FilePath.pathExists f then
+              let ms := ((← IO.FS.readFile f).trim.toNat?).getD 0
+              IO.eprintln s!"[flare-operator] TEST SEAM: the status write's lease check after the CAS held {ms}ms (FLARE_TEST_CAS_AFTER_HOLD_FILE)"
+              IO.sleep ms.toUInt32
+          -- the lease proof AFTER the CAS: the view still stands for the next side effect (its
+          -- bound + the API upper bound + skew + margin) at the same epoch and Lease UID as
+          -- before the CAS; otherwise the lease is read as before and that answer decides
+          let kept ← match viewBefore with
+            | some pb => Bridge.leaseViewCasKept identity pb
+            | none => pure false
+          if kept then
+            epochRef.set ep
+            epochKnownRef.set (some ep)
+            handoverDurableRef.set { entries := l.entries.map stamp }
+            handoverDirtyRef.set false
+            pure true
+          else
           match ← Bridge.getLease leaseName ns with
           | .error err => no s!"the lease could not be confirmed after the write ({err})"
           | .ok l2 =>
@@ -594,8 +630,11 @@ def hoReads (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (ac : HoAcc) (e 
   -- (committingReplicas asks nothing of the old master's own counters:
   -- its terminating pod's exec is not paid for in every tick of the wait)
   -- the lease the entry's status writes will check is read beside them
-  -- (a write that finds no reading < 1.5 s old reads it itself)
-  let leaseTask ← if HandoverDrive.leasePrefetch contOn e && !(← do
+  -- (a write that finds no reading < 1.5 s old reads it itself; none while the keeper's view stands)
+  let leaseTask ← if HandoverDrive.leasePrefetch contOn e
+      -- the keeper's view stands for the write's lease proof (LeaseView): no reading is needed
+      && (← Bridge.leaseViewCasBefore identity (← epochKnownRef.get)).isNone
+      && !(← do
         -- a reading the write would reuse needs no second one beside the reads
         match ← leaseSeenRef.get with
         | some li => pure (HandoverDrive.leaseReuseAllowed identity li.holderIdentity li.expired (← epochKnownRef.get) li.transitions
@@ -1327,9 +1366,10 @@ def hoSendTargeted (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoS
                   IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the retry's arm of {hid} for v{liveV + 1} was refused on a prepared replica; the next tick handles it"
                 else
                   let xs := e1
+                  let ids ← v2IntentIds xs.partition xs.successor
                   let committed ← stateRef.modifyGet fun cur =>
                     match Handover.armRetryCommit liveV cur.nodeMapVersion with
-                    | some v => (some v, { Handover.apply cur xs with nodeMapVersion := v })
+                    | some v => (some v, withV2IntentIds { Handover.apply cur xs with nodeMapVersion := v } ids)
                     | none => (none, cur)
                   match committed with
                   | none =>
@@ -1696,11 +1736,13 @@ def hoSendMap (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (_rd : HoRd) (sp : HoStep)
   let armedV := match fixedV with | some fv => fv | none => liveV + 1
   let contArmed := contFull && e1.successorArmed
   let e2 ← if act == .send then do
+      -- a V2 carries the successor's pending history intent ids (v2IntentIds)
+      let ids ← if e1.phase == .promoting then v2IntentIds e1.partition e1.successor else pure ([], [])
       let v ← stateRef.modifyGet fun cur =>
         let v := match fixedV with
           | some fv => if cur.nodeMapVersion == fv then fv else cur.nodeMapVersion + 1
           | none => cur.nodeMapVersion + 1
-        (v, { Handover.apply cur e1 with nodeMapVersion := v })
+        (v, withV2IntentIds { Handover.apply cur e1 with nodeMapVersion := v } ids)
       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: {e1.phase} map committed as v{v}"
       -- a window handover's V1 / V1' carry its generation (flared refuses
       -- a map of an older one)
@@ -1864,9 +1906,10 @@ def hoArmedRetry (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (out0 led0 : Handover.L
           if !HandoverDrive.armOk res then
             IO.eprintln s!"[flare-operator] HANDOVER p{p}: the retry's arm of {x.hid} for v{liveV + 1} on {x.successor} answered {res.getD "nothing"}; the next round arms it again"
             continue
+          let ids ← v2IntentIds x.partition x.successor
           let committed ← stateRef.modifyGet fun cur =>
             match Handover.armRetryCommit liveV cur.nodeMapVersion with
-            | some v => (some v, { Handover.apply cur x with nodeMapVersion := v })
+            | some v => (some v, withV2IntentIds { Handover.apply cur x with nodeMapVersion := v } ids)
             | none => (none, cur)
           match committed with
           | none =>

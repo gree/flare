@@ -2106,6 +2106,13 @@ def identitySuite : TestSuite := {
             let nm ← c.currItems ((← getPodIp m ns).getD "")
             return nv == items && nm == items
           if !healed then return .fail "the restarted and drained pods did not converge on the new master"
+          -- Equal item counts are not convergence: a replica that still
+          -- needs a rebuild can hold every key (full matrix 49689041819:
+          -- the next test started with one master and a NEEDS REBUILD
+          -- replica). Both slaves must read R3 eligible against the new
+          -- master, in one master and two in-sync Active slaves.
+          if (← c.threeEligible).isNone then
+            return .fail "the restarted and drained pods hold every key, but the cluster is not one master and two in-sync Active slaves that both read R3 eligible (a replica still needs a rebuild)"
           return .pass
         | roles => return .fail s!"precondition: expected one master and two Active slaves, got {roles.1}/{roles.2}" },
     { name := "SAF-08 restart AFTER observation: the pass that chose a successor is held after its observations; that successor's flared is killed; on release the promotion is ABORTED (incarnation changed) and nothing is committed; a later pass promotes a valid copy with every key"

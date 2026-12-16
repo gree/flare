@@ -883,6 +883,34 @@ def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledge
   casLastWritten.set tok'
   return res
 
+/-- Read the ledger once, before a master-absent window opens, and keep it as the CAS
+    token of the object when none stands (a write by merge patch, the fence generation
+    or a refused CAS drops it): the window's first guarded status write then patches
+    with a `test` of this resourceVersion instead of reading the object inside the
+    window. Nothing about the write's safety changes: the token's ledger is what was
+    read, `CasToken.write` decides the entry against it exactly as against a fresh
+    reading, and a resourceVersion that moved in between is refused by the `test` and
+    takes the fresh path (read, decide, patch) as before. A read that fails or does
+    not parse leaves no token. Returns what was done (for the prewarm line). -/
+def primeCasToken (crName ns : String) : IO String := do
+  let id := s!"{ns}/{crName}"
+  if ((← casLastWritten.get).filter (·.id == id)).isSome then return "token held"
+  let got ← WindowApiLog.timedOutput "get flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", "2", "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
+  if got.exitCode != 0 then return s!"not read (exit {got.exitCode})"
+  let some j := (Lean.Json.parse got.stdout).toOption | return "did not parse"
+  let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+  if rv.isEmpty then return "no resourceVersion"
+  let stored ← match (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption with
+    | none => pure (some ({} : Handover.Ledger))
+    | some r => pure (Handover.Ledger.fromJson? r)
+  match stored with
+  | none => return "status.handovers does not parse"
+  | some l =>
+    -- a CAS that landed meanwhile set its own token: that one is newer
+    if ((← casLastWritten.get).filter (·.id == id)).isSome then return "token held"
+    casLastWritten.set (some { id := id, ledger := l, rv := rv })
+    return s!"token primed (rv {rv})"
+
 /-- How many stats connections the operator opened to each pod (every
     `queryPodStats` is one connection to flared, and flared counts it in
     `total_connections`). The cordon move subtracts them: it asks whether
@@ -1771,12 +1799,13 @@ private def leaseCall (record : Bool) (label : String) (args : List String) : IO
     IO.Process.output spec
 
 private def leaseFieldsTemplate : String :=
-  "jsonpath={.spec.holderIdentity}{\"|\"}{.spec.leaseTransitions}{\"|\"}{.metadata.resourceVersion}{\"|\"}{.spec.leaseDurationSeconds}"
+  "jsonpath={.spec.holderIdentity}{\"|\"}{.spec.leaseTransitions}{\"|\"}{.metadata.resourceVersion}{\"|\"}{.spec.leaseDurationSeconds}{\"|\"}{.metadata.uid}"
 
-/-- holder, transitions, resourceVersion, duration (s) of a lease answer. -/
-private def parseLeaseFields (out : String) : Option (String × Nat × String × Nat) :=
+/-- holder, transitions, resourceVersion, duration (s), UID of a lease answer (an answer
+    without the UID is not one: the view is bound to the object). -/
+private def parseLeaseFields (out : String) : Option (String × Nat × String × Nat × String) :=
   match out.trim.splitOn "|" with
-  | [h, t, rv, d] => some (h, t.toNat?.getD 0, rv, d.toNat?.getD 15)
+  | [h, t, rv, d, uid] => if uid.isEmpty then none else some (h, t.toNat?.getD 0, rv, d.toNat?.getD 15, uid)
   | _ => none
 
 /-- A renew whose RESPONSE proves the lease (LeaseView rule 1): read the lease
@@ -1797,8 +1826,8 @@ structure RenewResult where
 
 def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams : Bool) : IO RenewResult := do
   let sentMs ← IO.monoMsNow
-  let finish (r : LeaseKeeper.Renewal) (sent dur epoch : Nat) (err : Option String := none) : IO RenewResult := do
-    leaseViewRef.modify fun v => FlareOperator.LeaseView.apply v identity r sent dur epoch
+  let finish (r : LeaseKeeper.Renewal) (sent dur epoch : Nat) (err : Option String := none) (uid : String := "") : IO RenewResult := do
+    leaseViewRef.modify fun v => FlareOperator.LeaseView.apply v identity r sent dur epoch uid
     pure { renewal := r, sentMs := sent, durationMs := dur, err }
   if (← keeperSeam "fail").isSome then return ← finish .failed sentMs 15000 0 (some "TEST SEAM: renew refused")
   if let some ms := ← keeperSeam "stall" then
@@ -1814,27 +1843,32 @@ def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams 
       result ← some <$> finish .failed sentMs 15000 0 (some s!"the lease could not be read (exit {rd.exitCode}): {rd.stderr.trim}")
     else match parseLeaseFields rd.stdout with
       | none => result ← some <$> finish .failed sentMs 15000 0 (some s!"unexpected lease answer: {rd.stdout}")
-      | some (holder, epoch, rv, durS) =>
+      | some (holder, epoch, rv, durS, uid0) =>
         let known := (← leaseViewRef.get).epoch
         match FlareOperator.LeaseView.classify identity known holder epoch with
         | .renewed =>
+          let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
+          let patch := FlareOperator.LeaseView.renewPatch identity rv now
+          let rp ← try leaseCall record "patch lease" ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch, "-o", leaseFieldsTemplate]
+            catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
+          -- test seam: the renew's ANSWER arrives late (the patch has landed, its
+          -- response is held). Delaying the send instead left the read 11 s old
+          -- when the patch went out, and the keeper's own renews in between moved
+          -- the resourceVersion: the renew was refused as a conflict and the
+          -- late-answer rule was never reached (full matrix 49689041819).
           if fenceSeams then
             match ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" with
             | some f =>
               if ← System.FilePath.pathExists f then
                 let ms := ((← IO.FS.readFile f).trim.toNat?).getD 0
-                IO.eprintln s!"[flare-operator] TEST SEAM: lease renew delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
+                IO.eprintln s!"[flare-operator] TEST SEAM: lease renew answer delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
                 IO.sleep ms.toUInt32
             | none => pure ()
-          let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
-          let patch := FlareOperator.LeaseView.renewPatch identity rv now
-          let rp ← try leaseCall record "patch lease" ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch, "-o", leaseFieldsTemplate]
-            catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
           if rp.exitCode == 0 then
             match parseLeaseFields rp.stdout with
-            | some (h2, e2, _, d2) =>
+            | some (h2, e2, _, d2, u2) =>
               -- the response decides: the holder and the epoch it names
-              result ← some <$> finish (FlareOperator.LeaseView.classify identity known h2 e2) sentMs (d2 * 1000) e2
+              result ← some <$> finish (FlareOperator.LeaseView.classify identity known h2 e2) sentMs (d2 * 1000) e2 none u2
             | none => result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"unexpected renew answer: {rp.stdout}")
           else if rp.exitCode == 124 || rp.exitCode == 137 then
             -- unknown: it may have landed late; the proof is dropped and the next
@@ -1842,7 +1876,7 @@ def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams 
             result ← some <$> finish .failed sentMs (durS * 1000) epoch (some "the renew timed out (result unknown; read back by the next renew)")
           else if attempt < 2 then pure ()  -- a conflict (the resourceVersion moved): read again
           else result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"the renew was refused (exit {rp.exitCode}): {rp.stderr.trim}")
-        | r => result ← some <$> finish r sentMs (durS * 1000) epoch
+        | r => result ← some <$> finish r sentMs (durS * 1000) epoch none uid0
   return result.get!
 
 /-- The view stands in for a renew now (LeaseView rule 3): never while a test
@@ -1861,6 +1895,27 @@ def leaseViewEpoch (identity : String) (extraMs : Nat := 0) : IO (Option Nat) :=
   if ← leaseViewStands identity extraMs then
     return FlareOperator.LeaseView.standingEpoch (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
   else return none
+
+/-- The view's proof for a status write's fence: the epoch AND the Lease UID it is bound to,
+    while it stands for `extraMs` on top of `requiredMs` (same gates as `leaseViewStands`:
+    no SIGTERM, no seam that tests the fence itself). -/
+def leaseViewProof (identity : String) (extraMs : Nat := 0) : IO (Option (Nat × String)) := do
+  if ← leaseViewStands identity extraMs then
+    return FlareOperator.LeaseView.standingProof (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
+  else return none
+
+/-- The view's proof BEFORE the status write's CAS (`LeaseView.casProofBefore`). -/
+def leaseViewCasBefore (identity : String) (knownEpoch : Option Nat) : IO (Option (Nat × String)) := do
+  if ← leaseViewStands identity (FlareOperator.LeaseView.beforeCasRequiredMs - FlareOperator.LeaseView.requiredMs) then
+    return FlareOperator.LeaseView.casProofBefore (← leaseViewRef.get) identity (← IO.monoMsNow) knownEpoch
+  else return none
+
+/-- The view still proves the lease AFTER the CAS, for the next side effect, at the epoch and
+    the Lease UID of `before` (`LeaseView.casKeptByView`). -/
+def leaseViewCasKept (identity : String) (before : Nat × String) : IO Bool := do
+  if ← leaseViewStands identity (FlareOperator.LeaseView.afterCasRequiredMs - FlareOperator.LeaseView.requiredMs) then
+    return FlareOperator.LeaseView.casKeptByView (← leaseViewRef.get) identity (← IO.monoMsNow) before
+  else return false
 
 /-- The keeper's renew (Main's keeper task, the pass's top and the first-build
     wait): off the window's serial path. A stopped keeper (test seam `stop`)
@@ -1882,8 +1937,8 @@ def keeperRenewOnce (leaseName ns identity : String) : IO LeaseKeeper.Renewal :=
     it and a standby's takeover (which tests the resourceVersion) cannot both
     succeed.
     TEST SEAMS (unset in production): FLARE_TEST_LEASE_RENEW_DELAY_FILE — while
-    the named file exists, the renew is sent after the number of ms it holds
-    (an API answering late) and the view is not used;
+    the named file exists, the renew's answer is taken the number of ms it holds
+    after it came (an API answering late) and the view is not used;
     FLARE_TEST_LEASE_KEEPER_DIR — see `keeperSeam`. -/
 def holdLeaseNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
   -- a clean SIGTERM was seen: this leader no longer starts a gated action

@@ -394,6 +394,24 @@ private def approveEmptyRebuild (c : Ctx) : IO Bool := do
   c.event "the operator is fresh: rebuilding every flared pod and PVC empty so that they register with it"
   loseEveryCopy
 
+/-- Which condition of `waitClusterSettled` did not hold: pods ready, registered, every node Active, a master per
+    partition, every node seated as master or slave (a Proxy is not). Named so that a failure says what was missing. -/
+private def unsettledBrief : IO String := do
+  let numPods := cfg.partitions * cfg.replicas
+  let ready := match ← kubectlGetJsonpath "statefulset" s!"{cfg.name}-nodes" cfg.«namespace» "{.status.readyReplicas}" with
+    | .ok v => v.toNat?.getD 0
+    | .error _ => 0
+  let entries := parseNodeSync (← operatorTcpCmd cfg.debugPod cfg.«namespace» cfg.operatorName cfg.operatorPort "node sync")
+  let seated := entries.filter fun e => (e.role == 0 || e.role == 1) && e.state == 0
+  let conds := [
+    (decide (ready < numPods), s!"pods ready {ready}/{numPods}"),
+    (decide (entries.length < numPods), s!"registered {entries.length}/{numPods}"),
+    (!entries.all (·.state == 0), s!"not Active {(entries.filter (·.state != 0)).length}"),
+    (decide (countMasters entries < cfg.partitions), s!"masters {countMasters entries}/{cfg.partitions}"),
+    (decide (seated.length < numPods), s!"seated as master or slave {seated.length}/{numPods} (the rest are proxies or not Active)")]
+  let unmet := (conds.filter (·.1)).map (·.2)
+  return s!"unmet: {if unmet.isEmpty then "none at the last read" else String.intercalate "; " unmet}; nodes={entries.length} masters={countMasters entries}"
+
 /-- H5: the user approves an empty rebuild under the same CR. Empty masters are seated, dial the standby (same
     cluster_id) and the standby HOLDS both partitions: it does not overwrite its copy with them. -/
 private def h5 : IO TestResult := do
@@ -403,7 +421,7 @@ private def h5 : IO TestResult := do
   let hello0 ← partitions.mapM fun p => do return (p, (← statusNat p "last_hello_unix").getD 0)
   if !(← approveEmptyRebuild c) then return .fail (notSetUp "the operator did not come back after the approval")
   if !(← waitClusterSettled cfg 600 10) then
-    return .fail (notSetUp s!"no master per partition after the user approved the empty rebuild ({← standbyBrief})")
+    return .fail (notSetUp s!"the cluster did not settle after the user approved the empty rebuild: {← unsettledBrief} ({← standbyBrief})")
   let log ← kubectlLogsLabel s!"app={cfg.operatorName}" ns 3000
   c.event s!"operator: {(log.splitOn "\n").filter (containsSubstr · "node map: starting fresh") |>.take 1}"
   -- the precondition: an empty master dialed the standby (the standby saw a hello after the approval)

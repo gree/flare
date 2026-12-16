@@ -159,7 +159,7 @@ int op_incr::_run_server() {
 			// we should not access variable "q"
 			return 0;
 		} else if (q->is_success() == false) {
-			return this->_send_result(result_server_error, "proxy error");
+			return this->_send_terminal_result(result_server_error, "no partition available");
 		} else {
 			if (q->get_result() == result_stored) {
 				return this->_connection->write(q->get_result_message().c_str(), q->get_result_message().size());
@@ -196,6 +196,12 @@ int op_incr::_run_server() {
 	}
 	
 	if ((this->_entry.option & storage::option_noreply) == 0) {
+		if (r_proxy == cluster::proxy_request_error_deadline) {
+			// a sync incr/decr whose forwards were not answered within W: no late
+			// value; the outcome is unknown to the client, and incr/decr is not
+			// idempotent — a retry may apply it twice (cluster::_post_proxy_write)
+			return this->_send_terminal_result(result_server_error, "no partition available");
+		}
 		if (r_storage == storage::result_stored && this->_entry.is_data_available()) {
 			return this->_send_result(result_stored);
 		} else {

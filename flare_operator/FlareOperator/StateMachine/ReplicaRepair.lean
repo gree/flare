@@ -654,6 +654,7 @@ inductive Step where
   | adoptedCompleted -- the adopted reconstruction succeeded from the current master (or, for a Prepare shorter than a pass, one seen only once Active): closed
   | adoptionLapsed   -- Active without a qualifying success: back to the ordinary path
   | adoptionUnproven -- reconstructing, but nothing proves it began after the drops: the 7be3ca6 path
+  | masterChanged  -- released, and the partition's master is no longer the one the repair was for: re-requested from the current master
   deriving Repr, BEq
 
 /-- The adoption baseline (boot id, reconstruction id) for an adoptable
@@ -753,6 +754,20 @@ def advanceEntry (e : Entry) (o : Observation) : Option Entry × Step :=
                              dropsAtReseat := 0, hold := Option.none },
                .completedRequeued)
             else (Option.none, .completed)
+          -- The partition's master changed after the release: the copy (if
+          -- any) came from the OLD master, and completion needs a success
+          -- from the CURRENT one, so without this the entry waits for ever
+          -- and `requestRebuild` refuses the replica (one entry per node)
+          -- while its history differs from the new master's (full matrix
+          -- 49689041819, breaker-migration 13). A handler still running is
+          -- left to finish; it is judged when it ends. Re-requested from
+          -- the current master through the ordinary path (demote → reseat →
+          -- reconstruction), so nothing is completed against a source that
+          -- is not the master.
+          else if st != "running" && master != e.masterKey then
+            (some { e with phase := .requested, masterKey := master, adoptable := false,
+                           bootIdAtReseat := Option.none, currentIdAtReseat := Option.none,
+                           dropsAtReseat := 0, hold := Option.none }, .masterChanged)
           else (some e, .none)
         -- No baseline readable at release: record the first readable one
         -- and wait for a later success.
@@ -912,5 +927,18 @@ def Ledger.summary (l : Ledger) : String :=
     let who := e.nodeKey.getD s!"unresolved:{e.dest}"
     let hold := match e.hold with | some h => s!" (held: {h})" | none => ""
     s!"{who} {e.phase} drops={e.drops}{hold}"
+
+/-- A NEW LINEAGE starts: the node map was discarded under an explicit acceptance
+    (an approved first build of this FlareCluster, or `FLARE_NODE_MAP_RESET`), so every
+    entry recorded against the OLD map -- its nodes, its masters, the copies it meant to
+    repair -- names nothing that exists any more, and the new masters hold a lineage the
+    replicas' copies never had. The ledger restored from the status is voided (entries and
+    counters; the next observation records baselines again) and the reason is returned for
+    the log. Only the start under that decision calls this: a ledger read at any other
+    start, and the guard that refuses to copy an empty master of ANOTHER lineage over a
+    replica (`repairVerdictNow`), are not touched. `none` = nothing to void. -/
+def voidForNewLineage (l : Ledger) (why : String) : Ledger × Option String :=
+  if l.entries.isEmpty && l.counters.isEmpty && !l.initialized then (l, none)
+  else ({}, some s!"replica repair ledger VOIDED: a new lineage starts ({why}); dropped {l.entries.length} entr{if l.entries.length == 1 then "y" else "ies"} and {l.counters.length} counter(s) recorded for the old one: {l.summary}")
 
 end FlareOperator.ReplicaRepair

@@ -68,7 +68,11 @@
      FLARE_TEST_LEASE_KEEPER_DIR `stop`): the view ages out and the fence proves the lease
      itself; (K3) an API stall at the edge of expiry (`stop` + `stall`): the fence cannot prove
      the lease and nothing is published on it; (K4) every renew fails (`fail`) for less than the
-     lease. In all: the handover completes or waits, 0 acknowledged writes missing, no second
+     lease. (K5) the status writes' lease proof is the view; (K6) the view ages while a CAS is held;
+     (K7) the lease is taken right after a CAS (FLARE_TEST_CAS_AFTER_HOLD_FILE). A CAS committed on
+     the server with its answer lost is the status-write seam of the node-ops-switch savefail suites
+     (FLARE_TEST_STATUS_WRITE_FAIL_FILE, `ambiguous`), whose read-back this change leaves as it was.
+     In all: the handover completes or waits, 0 acknowledged writes missing, no second
      master, no HALTED. A leader takeover during a window is the S-F suites above (the window
      reads the same view there).
 -/
@@ -127,6 +131,14 @@ private def operatorPod (c : Ctx) : IO (Option String) := do
 
 private def operatorLog (c : Ctx) (since : String) : IO String := do
   match ← kubectl ["logs", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "--since-time", since, "--tail=-1"] with
+  | .ok o => pure o
+  | .error _ => pure ""
+
+/-- The operator's log of the PREVIOUS container (the process that exited after a restart), from `since`:
+    empty when the container never restarted. A holder that loses its lease exits and is restarted, so the
+    lines it wrote up to the exit are only here. -/
+private def operatorLogPrevious (c : Ctx) (since : String) : IO String := do
+  match ← kubectl ["logs", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "--previous", "--since-time", since, "--tail=-1"] with
   | .ok o => pure o
   | .error _ => pure ""
 
@@ -791,9 +803,15 @@ def sealSuite : TestSuite :=
     (every renew call is sent after the ms the file holds). Absent = inert. -/
 def keeperDir : String := "/tmp/lease-keeper"
 
+/-- FLARE_TEST_CAS_AFTER_HOLD_FILE (HandoverTick `hoCasSaveInner`): while the file exists, the
+    status write holds for the ms it names after the CAS answered, before the lease is checked.
+    Absent = inert. -/
+def casHoldFile : String := "/tmp/lease-keeper/cas-after-hold"
+
 def cfgK (name : String) : ClusterConfig :=
   { cfgW name false true with
-    operatorEnv := windowEnv ++ [("FLARE_TEST_LEASE_KEEPER_DIR", keeperDir)] }
+    operatorEnv := windowEnv ++ [("FLARE_TEST_LEASE_KEEPER_DIR", keeperDir),
+      ("FLARE_TEST_CAS_AFTER_HOLD_FILE", casHoldFile)] }
 
 private def keeperSeamSet (c : Ctx) (file : String) (content : Option String) : IO Bool :=
   let script := match content with
@@ -991,6 +1009,115 @@ def keeperFailTest (c : Ctx) : IO TestResult := do
     return .pass
   | r => return r
 
+/-- (5) THE STATUS WRITES' LEASE PROOF COMES FROM THE VIEW (Issue flare-window-leaseview-cas): with
+    the keeper healthy, no `get lease` is among the rounds of the window's account (the CAS' read
+    before and after are the keeper's view), and no `patch lease` either. -/
+def keeperCasViewTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  keeperSeamClear c
+  match ← switchTest c .deleteMaster with
+  | .pass =>
+    if let some why ← keeperCommon c t0 then return .fail why
+    let log ← operatorLog c t0
+    let acc := accountLines log
+    if acc.isEmpty then return .fail "no WINDOW TIMING API line: the window was not measured"
+    let reads := acc.filter fun l => containsSubstr l "get lease" || containsSubstr l "patch lease"
+    c.art "keeper.txt" s!"windows {acc.length}; with a lease call in their rounds: {reads.length}: {reads.take 2}"
+    if !reads.isEmpty then
+      return .fail s!"a lease call is still in the window's serial rounds although the keeper's view stands: {reads.take 2}"
+    return .pass
+  | r => return r
+
+/-- (6) THE CAS ANSWERED, THEN THE VIEW AGES: the status write holds 6 s after the CAS answered
+    (seam `cas-after-hold`) with the keeper stopped, so the view no longer shows the next side
+    effect's bound: the lease is read as before and decides. The handover completes with no loss,
+    and the held write is followed by a lease read (`get lease` is never skipped on an expired
+    view). -/
+def keeperCasAgedTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  keeperSeamClear c
+  if !(← keeperSeamSet c "stop" (some "1")) then return .fail "the keeper seam could not be set"
+  if !(← keeperSeamSet c "cas-after-hold" (some "6000")) then return .fail "the CAS hold seam could not be set"
+  IO.sleep 2000
+  let r ← switchTest c .deleteMaster (absentBound := some (writeWaitMs / 2))
+  keeperSeamClear c
+  discard <| inOperator c s!"rm -f {casHoldFile} {keeperDir}/cas-after-hold"
+  match r with
+  | .pass =>
+    if let some why ← keeperCommon c t0 then return .fail why
+    let log ← operatorLog c t0
+    let held := (log.splitOn "\n").filter (containsSubstr · "the status write's lease check after the CAS held")
+    c.art "keeper.txt" s!"CAS holds {held.length}"
+    if held.isEmpty then return .fail "not exercised: no status write was held after its CAS"
+    return .pass
+  | r => return r
+
+/-- (7) A TAKEOVER RIGHT AFTER THE CAS: the write holds 4 s after the CAS answered; meanwhile the
+    lease is taken (another holder, the next `leaseTransitions`). The keeper's next renew sees the
+    foreign holder and drops the view for good; the check after the CAS reads the lease and finds
+    the holder changed: nothing is sent or committed for that write (no V2, no publish line between
+    the held write and the refusal), the old leader stops, and the cluster recovers when the foreign
+    lease has lapsed. The old holder's lines are in the operator's `--previous` log (it exits and is
+    restarted), which the check reads with the current one.
+    The test is judged by the fault class (`faultInjectionSuites`, slug `hw-keeper-cas-takeover`; spec
+    14b): the operator is stopped on purpose mid-handover and the lease is taken over, so the
+    writers are gated at W = 20 s, the 14c errors (no partition available, connection errors,
+    timeouts) are allowed inside the fault window and bounded, ACK loss is 0, and the
+    master-absent window is measured and bounded at W / 2. -/
+def keeperCasTakeoverTest (c : Ctx) : IO TestResult := do
+  let t0 ← nowIso
+  keeperSeamClear c
+  if !(← keeperSeamSet c "cas-after-hold" (some "4000")) then return .fail "the CAS hold seam could not be set"
+  let stop ← IO.mkRef false
+  let leaseName := s!"{c.cfg.name}-operator-lease"
+  let ns := c.cfg.«namespace»
+  let taker ← IO.asTask (prio := .dedicated) do
+    let mut i := 0
+    while i < 1200 do
+      if ← stop.get then return false
+      if containsSubstr (← operatorLog c t0) "the status write's lease check after the CAS held" then
+        let tr := ((← kubectlGetJsonpath "lease" leaseName ns "{.spec.leaseTransitions}").toOption.getD "0").trim.toNat?.getD 0
+        let patch := s!"\{\"spec\":\{\"holderIdentity\":\"e2e-foreign-holder\",\"leaseDurationSeconds\":15,\"leaseTransitions\":{tr + 1},\"renewTime\":\"{← nowIso |>.map fun t => t.dropRight 1}.000000Z\"}}"
+        discard <| inOperator c s!"rm -f {casHoldFile} {keeperDir}/cas-after-hold"
+        return (← kubectlPatch "lease" leaseName ns patch).toOption.isSome
+      IO.sleep 250
+      i := i + 1
+    return false
+  let r ← switchTest c .deleteMaster (absentBound := some (writeWaitMs / 2))
+  stop.set true
+  let took ← match ← IO.wait taker with
+    | .ok b => pure b
+    | .error _ => pure false
+  keeperSeamClear c
+  -- the old holder exits on the taken lease and the container restarts: the hold line and everything the
+  -- holder wrote up to its exit are in the PREVIOUS log, the new process's in the current one
+  let prev ← operatorLogPrevious c t0
+  let log := prev ++ "\n" ++ (← operatorLog c t0)
+  let lines := log.splitOn "\n"
+  let holdIdx := lines.findIdx? (containsSubstr · "the status write's lease check after the CAS held")
+  c.art "keeper.txt" s!"takeover patched {took}; hold line index {holdIdx}; previous log {prev.length} chars"
+  c.art "keeper-operator-log.txt" log
+  if !took then return .fail "not exercised: no status write was held after its CAS, so the lease was never taken"
+  -- the taker acted on that line, so it is in one of the two logs; not finding it is a failure of the check, never a skip
+  if holdIdx.isNone then
+    return .fail "the held-write line is in neither the operator's current nor its previous log: the 'sends and commits nothing' check could not be made"
+  if let some i := holdIdx then
+    let after := lines.drop i
+    let stopIdx := after.findIdx? fun l => containsSubstr l "the lease or the leader epoch changed while the status was written"
+      || containsSubstr l "LOST LEASE" || containsSubstr l "authority NOT confirmed"
+    match stopIdx with
+    | none => return .fail "the old holder did not stop on the taken lease: no refusal after the held write"
+    | some j =>
+      let between := after.take j
+      let sent := between.filter fun l => containsSubstr l "V2 committed as" || containsSubstr l "PUBLISH TIMING (handover)"
+      if !sent.isEmpty then
+        return .fail s!"the old holder sent or committed a map between losing the lease and stopping: {sent.take 2}"
+  if (← masterCount c) > 1 then return .fail "two pods answer own_role master"
+  let halted := lines.filter (containsSubstr · "HALTED")
+  if !halted.isEmpty then return .fail s!"a handover was HALTED: {halted.take 2}"
+  -- a takeover is a loss for the old holder; the test's verdict is the switch's own outcome once the foreign lease lapsed
+  return r
+
 def keeperSuite : TestSuite :=
   let cfg := cfgK "hw-keeper"
   let c : Ctx := { cfg, suite := "handover-window-lease-keeper", test := "hw-keeper" }
@@ -1011,7 +1138,13 @@ def keeperSuite : TestSuite :=
       { name := "(K3) an API stall at the edge of expiry (keeper stopped, every renew stalls 11 s): the fence cannot prove the lease, nothing is published on it; after the stall the handover completes, 0 acknowledged writes missing, no second authority",
         run := keeperStallTest { c with test := "hw-keeper-stall" } },
       { name := "(K4) every renew fails for 6 s (shorter than the lease): the view drops and the fence is refused; afterwards the handover completes, 0 acknowledged writes missing",
-        run := keeperFailTest { c with test := "hw-keeper-fail" } }] }
+        run := keeperFailTest { c with test := "hw-keeper-fail" } },
+      { name := "(K5) the status writes' lease proof is the keeper's view: no `get lease` / `patch lease` among the window's serial rounds with a healthy keeper; 0 acknowledged writes missing, one master",
+        run := keeperCasViewTest { c with test := "hw-keeper-cas-view" } },
+      { name := "(K6) the status write holds 6 s after its CAS answered with the keeper stopped: the view no longer covers the next side effect, the lease is read as before and decides; the handover completes, 0 acknowledged writes missing",
+        run := keeperCasAgedTest { c with test := "hw-keeper-cas-aged" } },
+      { name := "(K7) the lease is taken right after a status write's CAS (held 4 s): the old holder sends and commits nothing after losing the proof and stops; no HALTED, never two masters; the cluster recovers when the foreign lease lapsed",
+        run := keeperCasTakeoverTest { c with test := "hw-keeper-cas-takeover" } }] }
 
 -- ═══════════════════════════════════════════════════════════════════════
 -- the suites

@@ -50,6 +50,7 @@ import FlareOperatorTests.UnitTestsLeaseView
 import FlareOperatorTests.UnitTestsCasToken
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
+import FlareOperatorTests.UnitTestsTakeoverBeforeV1
 import FlareOperatorTests.UnitTestsRestartWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsCountGate
@@ -633,6 +634,32 @@ def checkAdvanceComplete (ctx : Ctx) : IO Unit := do
     (reqDrops (feed lEmptyEntries 38 (some 7)) == some 1)
   check ctx "a node that became MASTER while reseated is voided"
     (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) (some masterKey) (some (.Master, .Active))) == [.voided])
+  -- The partition's master changed after the release (full matrix
+  -- 49689041819, breaker-migration 13): the copy came from the old master
+  let newMaster := "n2.svc:12121"
+  let oldCopy := obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) (some newMaster) (some (.Slave, .Active))
+  let (lMc, stMc) := advance lRel [(slaveKey, oldCopy)]
+  check ctx "released, then the master changed: the old master's copy is not completion; the entry is re-requested from the current master (kept, drops intact, baselines cleared)"
+    (stMc.map (·.2) == [.masterChanged] && firstPhase lMc == some .requested
+      && firstDrops lMc == firstDrops lRel && firstNodeKey lMc == some slaveKey
+      && (lMc.entries.head?.map (·.masterKey)) == some newMaster
+      && (lMc.entries.head?.bind (·.currentIdAtReseat)) == none && lMc.entries.length == 1)
+  check ctx "a re-requested entry is the node's one entry: requestRebuild adds nothing, and the repair runs again (demote, release, then a success from the NEW master completes)"
+    (!(requestRebuild lMc newMaster slaveKey).2
+      && (let lD := markDemoted lMc slaveKey 13
+          let lR := (advance lD [(slaveKey, obs (some 13) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) (some newMaster) (some (.Proxy, .Active)))]).1
+          stepsOf lR (obs (some 14) (some 100) (some 3) (some "succeeded") (some 3) (some newMaster) (some newMaster) (some (.Slave, .Active))) == [.completed]))
+  check ctx "released, master changed, but a handler is still RUNNING: left to finish (no re-request)"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "running") (some 1) (some masterKey) (some newMaster) (some (.Slave, .Active))) == [])
+  check ctx "released, master changed, and the success is already from the NEW master: completes, not re-requested"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some newMaster) (some newMaster) (some (.Slave, .Active))) == [.completed])
+  check ctx "no known master (masterless): nothing changes"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some masterKey) none (some (.Slave, .Active))) == [])
+  check ctx "an entry whose source is still the master is unchanged by an old copy that is not from it"
+    (stepsOf lRel (obs (some 12) (some 100) (some 2) (some "succeeded") (some 2) (some "other:12121") (some masterKey) (some (.Slave, .Active))) == [])
+  check ctx "restart from status: a released entry read back from JSON is re-requested on the master change exactly as before"
+    ((Ledger.fromJson? lRel.toJson).map (fun l => stepsOf l oldCopy) == some [.masterChanged]
+      && (Ledger.fromJson? lMc.toJson) == some lMc)
   let lNoBase : Ledger := { lRel with entries := lRel.entries.map fun e => { e with bootIdAtReseat := none, currentIdAtReseat := none } }
   let (lNB, stNB) := advance lNoBase [(slaveKey, doneObs)]
   check ctx "with no baseline the first readable record becomes the baseline; nothing completes yet"
@@ -1943,6 +1970,31 @@ def checkLedgerObserveBoot (ctx : Ctx) : IO Unit := do
   check ctx "ledger: boot id some -> none -> some with the same 10 requests once (the pass without the boot id is not accounted)"
     (cd1 == [("r1", 10)] && cd2.isEmpty && c2 == c1 && cd3.isEmpty && c3 == c1)
 
+/-- An approved empty rebuild (the `.fresh` decision) starts a new lineage: the entries of the old one are voided. -/
+def checkLedgerNewLineage (ctx : Ctx) : IO Unit := do
+  let old : ReplicaRepair.Ledger :=
+    { initialized := true, counters := [(ReplicaRepair.counterKey "m-old" "r2" (some 7), 16)]
+      entries := [{ dest := "r2", masterKey := "m-old", nodeKey := some "n2", phase := .demoted 4294967324, drops := 16 },
+                  { dest := "r3", masterKey := "m-old", nodeKey := some "n3", phase := .reseated, drops := 16 }] }
+  -- no approval: the status ledger is read back as it was (every restart that is not a fresh start)
+  check ctx "new lineage: with no approval the ledger restored from the status keeps its old-lineage entries (still held)"
+    ((ledgerRoundTrip old).entries.length == 2 && (ledgerRoundTrip old) == old)
+  -- approval: voided with a logged reason
+  let (v, note) := ReplicaRepair.voidForNewLineage old "first build APPROVED by annotation"
+  check ctx "new lineage: the approval voids every old-lineage entry and counter, and says why"
+    (v.entries.isEmpty && v.counters.isEmpty && !v.initialized
+      && (note.map fun n => containsSub n "VOIDED" && containsSub n "first build APPROVED" && containsSub n "n2 demoted@4294967324") == some true)
+  check ctx "new lineage: a ledger with nothing recorded has nothing to void (no note)"
+    ((ReplicaRepair.voidForNewLineage {} "x").2.isNone)
+  -- restart from the status after the approval keeps the voided state
+  check ctx "new lineage: the voided ledger read back from the status after a restart is still void"
+    (ledgerRoundTrip v == v && (ledgerRoundTrip v).entries.isEmpty)
+  -- the replica can be rebuilt from the NEW master: the new master's drops make a fresh request, planned and resolvable
+  let (l1, d1, _) := ReplicaRepair.observe v "m-new" [("r2", 3)] (some 1)
+  let l2 := ReplicaRepair.request l1 "m-new" "r2" 3
+  check ctx "new lineage: after the void the replica is repaired against the new master (a new request; the old master's entry is gone)"
+    (d1 == [("r2", 3)] && l2.entries.length == 1 && l2.entries.all (·.masterKey == "m-new"))
+
 /-- Names containing the key separators `|` and `%`. -/
 def checkLedgerObserveNames (ctx : Ctx) : IO Unit := do
   let l0 : ReplicaRepair.Ledger := {}
@@ -2527,6 +2579,15 @@ private def checkAuthoritativeHistory (ctx : Ctx) : IO Unit := do
     ((match resolveIntent withI i 12 ["t-11"] false (modern bS ⟨"M", "4:p"⟩ false) "t" with | (s', .held 0 _) => s'.recorded 0 == some h2 && (s'.held 0).isSome && (rebuildAllowed s' 0 "m" (modern bM h2 false) (modern bS h2 false)).1 == false && (beginIntent s' i).isNone | _ => false)
       && (match resolveIntent withI i 12 ["t-11"] true (modern ⟨"uid-s", "boot-s2", "u2:1"⟩ ⟨"M", "4:p"⟩ false) "t" with | (_, .held 0 _) => true | _ => false)
       && (match resolveIntent withI i 12 ["t-11"] true (Seen.modern bS ⟨"M", "4:p"⟩ false false [] "") "t" with | (_, .held 0 _) => true | _ => false))
+  check ctx "history (5): a handover V2 committed by a version advance (retry, or resumed after an operator restart whose map came from the ConfigMap without the id) carries the intent id: the persisted map resolves the intent instead of dropping it (full matrix 49689041819, hc-load-wapi)"
+    (let restored := ["t-1", "t-2"]
+     let carried := carryIntentIds restored ["t-11"] ["t-11"]
+     carried.contains "t-11" && carried.contains "t-2"
+      && carryIntentIds carried ["t-11"] ["t-11"] == carried
+      && (match resolveIntent withI i 12 carried true (modern bS ⟨"M", "4:promo"⟩ false) "t" with
+          | (_, .recorded 0 r _) => r.holder == "s" | _ => false)
+      && (match resolveIntent withI i 12 restored true (modern bS ⟨"M", "4:promo"⟩ false) "t" with
+          | (_, .intentDropped 0 _) => true | _ => false))
   -- (2) rebuild source, fresh reads
   check ctx "history (2): a rebuild copies only from the RECORD's holder (its COPY — a restarted process with the same copy is fine, another copy is not — its history, healthy); never while an intent is pending; an empty source only as the recorded copy (CI 37834294217)"
     ((rebuildAllowed st 0 "m" (modern bM h2 false) (modern bS h2 false)).1
@@ -4069,6 +4130,8 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsPlaceholderDrain.results do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsTakeoverBeforeV1.results do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRestartWindow.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNodeGuard.results do
@@ -4146,6 +4209,7 @@ def run : IO UInt32 := do
   checkHeldGrowth ctx
   checkLedgerObserveBoot ctx
   checkLedgerObserveNames ctx
+  checkLedgerNewLineage ctx
   checkTraceParse ctx
   checkTraceMatch ctx
   checkTraceAmbiguity ctx

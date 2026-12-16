@@ -179,7 +179,7 @@ int op_set::_run_server() {
 			// we should not access variable "q"
 			return 0;
 		} else if (q->is_success() == false) {
-			return this->_send_result(result_server_error, "proxy error");
+			return this->_send_terminal_result(result_server_error, "no partition available");
 		} else {
 			if (q->get_result() == result_touched
 					&& q->get_entry().is_data_available()) {
@@ -284,6 +284,11 @@ int op_set::_run_server() {
 	}
 	
 	if ((this->_entry.option & storage::option_noreply) == 0) {
+		if (r_proxy == cluster::proxy_request_error_deadline) {
+			// a sync write whose forwards were not answered within W: no late
+			// STORED; the outcome is unknown to the client (cluster::_post_proxy_write)
+			return this->_send_terminal_result(result_server_error, "no partition available");
+		}
 		return this->_send_result(static_cast<result>(r_storage));
 	}
 

@@ -1818,18 +1818,23 @@ def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams 
         let known := (← leaseViewRef.get).epoch
         match FlareOperator.LeaseView.classify identity known holder epoch with
         | .renewed =>
+          let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
+          let patch := FlareOperator.LeaseView.renewPatch identity rv now
+          let rp ← try leaseCall record "patch lease" ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch, "-o", leaseFieldsTemplate]
+            catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
+          -- test seam: the renew's ANSWER arrives late (the patch has landed, its
+          -- response is held). Delaying the send instead left the read 11 s old
+          -- when the patch went out, and the keeper's own renews in between moved
+          -- the resourceVersion: the renew was refused as a conflict and the
+          -- late-answer rule was never reached (full matrix 49689041819).
           if fenceSeams then
             match ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" with
             | some f =>
               if ← System.FilePath.pathExists f then
                 let ms := ((← IO.FS.readFile f).trim.toNat?).getD 0
-                IO.eprintln s!"[flare-operator] TEST SEAM: lease renew delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
+                IO.eprintln s!"[flare-operator] TEST SEAM: lease renew answer delayed {ms}ms (FLARE_TEST_LEASE_RENEW_DELAY_FILE)"
                 IO.sleep ms.toUInt32
             | none => pure ()
-          let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
-          let patch := FlareOperator.LeaseView.renewPatch identity rv now
-          let rp ← try leaseCall record "patch lease" ["patch", "lease", leaseName, "-n", ns, "--type=json", "-p", patch, "-o", leaseFieldsTemplate]
-            catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
           if rp.exitCode == 0 then
             match parseLeaseFields rp.stdout with
             | some (h2, e2, _, d2) =>
@@ -1882,8 +1887,8 @@ def keeperRenewOnce (leaseName ns identity : String) : IO LeaseKeeper.Renewal :=
     it and a standby's takeover (which tests the resourceVersion) cannot both
     succeed.
     TEST SEAMS (unset in production): FLARE_TEST_LEASE_RENEW_DELAY_FILE — while
-    the named file exists, the renew is sent after the number of ms it holds
-    (an API answering late) and the view is not used;
+    the named file exists, the renew's answer is taken the number of ms it holds
+    after it came (an API answering late) and the view is not used;
     FLARE_TEST_LEASE_KEEPER_DIR — see `keeperSeam`. -/
 def holdLeaseNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
   -- a clean SIGTERM was seen: this leader no longer starts a gated action

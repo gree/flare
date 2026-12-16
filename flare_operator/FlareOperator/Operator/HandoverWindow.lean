@@ -243,7 +243,7 @@ def windowOpenAll (ns identity leaseName : String) (e : Handover.Entry) (g : Nat
   let mono ← IO.monoMsNow
   windowAnchorRef.set (wall, mono)
   -- the lease's generation (flared requires a non-zero one on the successor's open)
-  let leaderEpoch ← match ← Bridge.leaseViewEpoch identity with
+  let leaseTenure ← match ← Bridge.leaseViewEpoch identity with
     | some ep => pure ep
     | none =>
     match ← Bridge.leaseStandingNow identity with
@@ -252,6 +252,7 @@ def windowOpenAll (ns identity leaseName : String) (e : Handover.Entry) (g : Nat
       match ← Bridge.getLease leaseName ns with
       | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
       | .error _ => pure 0
+  let leaderEpoch ← if leaseTenure == 0 then pure 0 else Bridge.ledgerEpochNow leaseTenure
   if leaderEpoch == 0 then return .wait "the lease's generation is unreadable"
   let succUid := ((pods.find? (·.toNodeKey == e.successor)).map (·.uid)).getD ""
   let oa : WindowProto.OpenArgs := {

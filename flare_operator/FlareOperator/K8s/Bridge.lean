@@ -353,6 +353,13 @@ def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except 
     patch fail, and the next read sees a larger annotation. Zero = fence off
     (the legacy write). -/
 initialize configMapFenceGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- The leadership generation of this process (`startupGeneration`, set once when it
+    becomes the leader; 0 until then). The handover ledger's leader epoch is
+    `HandoverDrive.ledgerEpoch` of it. -/
+initialize leadershipGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- The epoch the handover ledger carries for a leader whose Lease tenure shows `transitions`. -/
+def ledgerEpochNow (transitions : Nat) : IO Nat := do
+  return HandoverDrive.ledgerEpoch (← leadershipGenRef.get) transitions
 /-- (configmap, resourceVersion, annotation gen) as this process last wrote or read it -/
 initialize configMapCacheRef : IO.Ref (Option (String × String × Nat)) ← IO.mkRef none
 

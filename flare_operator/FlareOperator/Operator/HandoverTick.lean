@@ -290,9 +290,12 @@ def hoCasSaveInner (hc : HoCtx) (l : Handover.Ledger) (x : Handover.Entry) : IO 
   | .error why => no why
   | .ok (ep, bound) =>
       do
-        let stamp := fun (y : Handover.Entry) => if HandoverDrive.guarded true y then { y with leaderEpoch := ep } else y
+        -- the ledger ranks leaders by the monotone leadership generation; `ep` (the Lease's
+        -- transitions) stays the tenure the lease checks compare
+        let lep ← Bridge.ledgerEpochNow ep
+        let stamp := fun (y : Handover.Entry) => if HandoverDrive.guarded true y then { y with leaderEpoch := lep } else y
         casInFlightRef.set (some (stamp x))
-        let casRes ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } ep bound
+        let casRes ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } lep bound
         casInFlightRef.set none
         match casRes with
         | .error err =>
@@ -1856,7 +1859,8 @@ def hoFinish (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) (
     transit := true
   -- the leader epoch the guarded write carried (casSave stamps it too)
   let ep ← epochRef.get
-  let e2 := if ep > 0 && HandoverDrive.guarded contOn e2 then { e2 with leaderEpoch := ep } else e2
+  let lep ← Bridge.ledgerEpochNow ep
+  let e2 := if ep > 0 && HandoverDrive.guarded contOn e2 then { e2 with leaderEpoch := lep } else e2
   out := { entries := out.entries ++ [e2] }
   return { ac with out := out, transit := transit, closeLines := closeLines, rbOpen := rbOpen, discardDue := discardDue }
 

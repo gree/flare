@@ -5927,6 +5927,7 @@ def main (args : List String) : IO Unit := do
       pure 0
     | .ok lease => pure lease.transitions
   let gen := startupGeneration transitions resumed
+  FlareOperator.K8s.Bridge.leadershipGenRef.set gen
   let cur ← stateRef.get
   stateRef.set { cur with nodeMapVersion := startupVersion transitions resumed }
   IO.eprintln s!"[flare-operator] leadership generation {gen} (lease transitions {transitions}, persisted generation {resumed / generationUnit}) — broadcast versions fenced at ≥ {startupVersion transitions resumed}"

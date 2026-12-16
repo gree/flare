@@ -174,7 +174,7 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
     | _, _, _, _ => none
   let fence := HandoverDrive.fenceStable (fenceOf oBefore) (fenceOf oAfter)
   -- the lease's generation (transitions) of the operator driving this handover
-  let leaderEpoch ← match ← Bridge.leaseViewEpoch identity with
+  let leaseTenure ← match ← Bridge.leaseViewEpoch identity with
     | some ep => pure ep
     | none =>
     match ← Bridge.leaseStandingNow identity with
@@ -183,6 +183,7 @@ def continuationPrepare (ns : String) (st : FlareClusterState) (e : Handover.Ent
       match ← Bridge.getLease leaseName ns with
       | .ok l => pure (if l.holderIdentity == identity && !l.expired then l.transitions else 0)
       | .error _ => pure 0
+  let leaderEpoch ← if leaseTenure == 0 then pure 0 else Bridge.ledgerEpochNow leaseTenure
   let cmd := match HandoverDrive.promotePrepareCmdFenced hid e.partition e.successor deadline fence leaderEpoch with
     | some c => c
     | none => HandoverDrive.promotePrepareCmd hid e.partition e.successor deadline

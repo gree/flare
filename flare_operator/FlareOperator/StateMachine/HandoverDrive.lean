@@ -82,6 +82,20 @@ def casBound (remaining : Int) : Option Nat :=
   if remaining < (casMarginSec : Int) then none
   else some (min (4 : Int) (remaining - 1)).toNat
 
+/-- The epoch the handover ledger ranks leaders by: the monotone leadership
+    generation (`startupGeneration`: persisted, strictly above every generation
+    an earlier leader of this cluster issued), never below the Lease's own
+    `leaseTransitions`. The raw transitions restart at 1 when the Lease is
+    deleted and re-created, so on their own a new leader ranked BELOW the entry
+    an earlier one had written and every write of it was refused (K8).
+    `gen = 0` (not set: no leader process started) leaves the transitions, so
+    an entry an older operator stamped with raw transitions `t` is ranked by
+    the same number as before, and the new generation is above it (it is above
+    the persisted map's generation, which an older leader issued at its
+    transitions or more). The tenure checks keep comparing the Lease's
+    transitions (`leaseKept`, `leaseReuseAllowed`, LeaseView). -/
+def ledgerEpoch (gen transitions : Nat) : Nat := max gen transitions
+
 /-- After the CAS answered: still the holder, not expired, the same leader
     epoch (the lease's transitions) and time left. Anything else = no send. -/
 def leaseKept (identity holder : String) (expired : Bool) (epoch1 epoch2 : Nat) (remaining2 : Int) : Bool :=

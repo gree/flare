@@ -572,11 +572,17 @@ def registerFreshNode (state : FlareClusterState) (crd : FlareClusterView)
     let lines := nodeList.map serializeNode
     (newState, .End (lines.map String.trim))
 
-/-- The nodes whose state went Active -> Prepare between `before` and `after`
-    (a re-registration demoted them: their Active membership ended). -/
+/-- The nodes whose state went Active -> Prepare or Down -> Prepare between
+    `before` and `after` (a re-registration: the node's earlier membership
+    ended — an Active one demoted, a Down one rejoined — and a new one starts).
+    The Down case: a node marked Down by a pass can register again before that
+    pass ends; no pass then sees it Down (full matrix 49737056685,
+    client-serving-gate G11: the old NotReady streak 6 became 7 and the node
+    was declared dead again, Down until the stuck-Down restart). -/
 def leftActive (before after : FlareClusterState) : List String :=
   (before.nodeMap.filter fun (k, n) =>
-    n.state == FlareState.Active && (after.lookupNode k).map (·.state) == some FlareState.Prepare).map Prod.fst
+    (n.state == FlareState.Active || n.state == FlareState.Down)
+      && (after.lookupNode k).map (·.state) == some FlareState.Prepare).map Prod.fst
 
 /-- Pure reconcile step: process a FlareEvent against the current state. -/
 def reconcileStep (state : FlareClusterState) (crd : FlareClusterView)

@@ -60,6 +60,7 @@ import FlareOperatorTests.UnitTestsHandoverWindow
 import FlareOperatorTests.UnitTestsContinuationWindow
 import FlareOperatorTests.UnitTestsWindowApi
 import FlareOperatorTests.UnitTestsLeaseView
+import FlareOperatorTests.UnitTestsNotReadyRejoin
 import FlareOperatorTests.UnitTestsCasToken
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
@@ -112,6 +113,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsLeaseView.results do
     check ctx name ok
   for (name, ok) in ← FlareOperator.UnitTestsLeaseView.resultsIO do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsNotReadyRejoin.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsCasToken.results do
     check ctx name ok

@@ -274,3 +274,28 @@ In the full-matrix run 49702941403 (hc-load, window 2189 ms) the rounds were: `g
 **Expected rounds, same run, with this change and 9badcbb1 (estimate from the recorded call times, to be measured):** `get pods` 115;
 `get pod` ‖ `patch flarecluster (ledger)` ≈ 300; `patch flarecluster (ledger)` 110; `get svc` ≤ 285; `patch svc + patch configmap` 327 — five rounds,
 about 1150 ms of rounds against 1945 ms, so a window of about 1.4 s against 2189 ms. The E2E measures it.
+
+## 10. The view only inside the window (Issue flare-leaseview-window-only)
+
+Since the keeper's view answered `holdLeaseNow` everywhere, the ordinary pass's pre-send fence did
+not read the lease after it was deleted and sent (topology-authority #9; a deleted Lease lets another
+identity acquire at once). Rules now:
+
+1. **Window only.** The view answers only the window's serial fences (`leaseFenceNow`, the epoch of
+   the open / promote_prepare, the status write's CAS proof) and only through the *window scope*
+   (`LeaseView.Scope`): the handover loop binds it, at each 100 ms step, to the durable ledger
+   entries that are in a window (partition, attempt, phase, handover id) and to the tenure the view
+   has (leadership epoch, Lease UID); it is unbound on leaving the loop and expires after 5 s without
+   a rebind. `holdLeaseNow` (the ordinary pass's pre-send fence, the self-heal fence, the fast loop's
+   renew) never uses the view: a fresh read and a conditional renew; unreadable / NotFound / foreign
+   = no send. Outside a window the status write's CAS proof is the lease read as before #248.
+2. **Invalidated at once.** A renew answered 404 (read or patch) loses the view for good; a 409, a
+   failed or an unknown renew drops the proof; a UID, holder or epoch mismatch is a loss. A Lease
+   with another UID (deleted and created again) is not renewed and not adopted by the old tenure.
+3. **Tests.** `UnitTestsLeaseViewWindow` (each rule); E2E `hw-keeper-lease-deleted` (K8: Lease deleted
+   right after a status write's CAS; the old holder sends and commits nothing after that) next to K7.
+   A delayed old map against the new leader's higher generation is refused by flared's fence-gen
+   (S-F0..S-F3, `stale_leader`); K7/K8 show the old holder sends none.
+4. **Cost.** None in the window: the scope is bound for the window's whole path, so the measured
+   window (3 rounds, no renew in the serial path) is unchanged when the keeper is healthy. Outside the
+   window a status write reads the lease (one read, as before #248).

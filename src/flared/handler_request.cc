@@ -76,6 +76,22 @@ int handler_request::run() {
 		op* p = op_parser::parse_server<op_parser_binary_node, op_parser_text_node>(this->_connection);
 		if (p == NULL) {
 			this->_thread->set_state("shutdown");
+			if (this->_connection->request_deadline_expired()) {
+				// The command line itself did not arrive within W of its first
+				// byte (spec 14b): answer the error of 14c, apply nothing and
+				// close. The reply is bounded by arrival + W like any terminal
+				// reply (op::_send_terminal_result); before this the connection
+				// was closed with no answer (full matrix fix, read-timeout-reload).
+				log_warning("request line not received completely within its deadline -> SERVER_ERROR and closing the connection; nothing applied", 0);
+				const uint64_t arrival = this->_connection->request_arrival_ms();
+				const int window = this->_connection->request_window_ms();
+				if (arrival > 0 && window > 0) {
+					this->_connection->set_reply_deadline(arrival + (uint64_t)window);
+				}
+				this->_connection->writeline("SERVER_ERROR request timeout");
+				this->_connection->clear_reply_deadline();
+				break;
+			}
 			if (this->_thread->is_shutdown_request()) {
 				log_info("thread shutdown request -> breaking loop", 0);
 			} else {

@@ -181,7 +181,7 @@ int op_get::_run_server() {
 		for (list<storage::entry>::iterator it = this->_entry_list.begin(); it != this->_entry_list.end(); it++) {
 			cluster::trace_read_result(this, it->key, "refused", "deadline_expired");
 		}
-		return this->_send_result(result_server_error, "read unavailable");
+		return this->_send_terminal_result(result_server_error, "read unavailable");
 	}
 
 	// read-unavailable-error (2026-10-02): a key that could not be READ

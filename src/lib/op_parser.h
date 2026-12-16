@@ -101,6 +101,12 @@ public:
 		if (parser != NULL) {
 			op* q = parser->parse_server();
 			if (q) {
+				// the request started at its first byte, not at the verb
+				// line: the one deadline (arrival + W) counts from there
+				const uint64_t arrival = c->request_arrival_ms();
+				if (arrival > 0) {
+					q->set_arrival_ms(arrival);
+				}
 				log_info("determined request [ident=%s]", q->get_ident().c_str());
 			}
 			delete parser;

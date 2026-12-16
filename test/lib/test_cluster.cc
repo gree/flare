@@ -26,6 +26,7 @@
 #include <cppcutter.h>
 #include "op_set.h"
 #include "op_get.h"
+#include "op_keys.h"
 
 #include <fstream>
 #include <sstream>
@@ -616,7 +617,7 @@ namespace test_cluster
 		st(&a.done, 0);
 		run_ppw(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
-		cut_assert(a.ms >= 350 && a.ms < 2000, cut_message("failed after %ld ms (bound 400)", a.ms));
+		cut_assert(a.ms >= 300 && a.ms < 2000, cut_message("failed after %ld ms (bound 400 - R 50)", a.ms));
 		cut_assert_equal_int(1, (int)(stats_object->get_master_waits_timeout() - timeout0));
 		// without W (0) it fails at once, as before
 		cluster.set_master_wait_ms(0);
@@ -713,7 +714,7 @@ namespace test_cluster
 		st(&a.done, 0);
 		run_ppr(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_deadline, a.result);
-		cut_assert(a.ms >= 350 && a.ms < 2000, cut_message("failed after %ld ms (bound 400)", a.ms));
+		cut_assert(a.ms >= 300 && a.ms < 2000, cut_message("failed after %ld ms (bound 400 - R 50)", a.ms));
 		cluster.set_master_wait_ms(0);
 		run_ppr(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result);
@@ -1451,6 +1452,60 @@ namespace test_cluster
 		cut_assert(a.ms >= 700 && a.ms < 1800, cut_message("answered after %ld ms (W 800 from arrival)", a.ms));
 		// W off keeps the unbounded wait: not exercised here (it ends with the connect)
 		cluster.set_master_wait_ms(0);
+	}
+
+	// keys: the wait for a forward is bounded by W from arrival like a get's:
+	// the master does not answer (its connect hangs), the client is answered
+	// with SERVER_ERROR at W, never a (partial or empty) key list
+	struct recording_connection : public connection {
+		std::string out;
+		virtual int open() { return 0; }
+		virtual int close() { return 0; }
+		virtual bool is_available() const { return true; }
+		virtual int read(char**, int, bool, bool&) { return -1; }
+		virtual int readline(char**) { return -1; }
+		virtual int readsize(int, char**) { return -1; }
+		virtual int push_back(const char*, int) { return 0; }
+		virtual int write(const char* p, int n, bool) { out.append(p, n); return n; }
+		virtual int writeline(const char* p) { out.append(p); out.append("\n"); return 0; }
+	};
+	struct keys_test_op : public op_keys {
+		keys_test_op(shared_connection c, cluster* cl) : op_keys(c, cl, NULL) { }
+		int run_keys(const std::string& key) {
+			storage::entry e;
+			e.key = key;
+			this->_entry_list.push_back(e);
+			this->_parameter = reinterpret_cast<void*>(10);
+			return this->_run_server();
+		}
+	};
+
+	void test_keys_forward_to_an_unresponsive_master_is_cut_at_w_from_arrival()
+	{
+		blackhole bh;
+		if (!bh.hangs()) { cut_omit("this kernel does not drop the SYN of a full accept queue"); }
+		const std::string _tmp_dir = tmp_dir + std::string("/keys_fwd_bound");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(800);
+		cluster.set_proxy_concurrency(1);	// a forward picks one of the proxy threads (0 = none: key_hash % 0)
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		cluster::node m = mk("127.0.0.1", bh.port, cluster::role_master, cluster::state_active, 0);
+		m.node_balance = 1;			// reads are balanced to it (this node's own balance is 0)
+		v.push_back(m);
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		recording_connection* rc = new recording_connection();
+		shared_connection c(rc);
+		keys_test_op o(c, &cluster);
+		const long t0 = now_ms();
+		o.run_keys("k");
+		const long ms = now_ms() - t0;
+		cluster.set_master_wait_ms(0);
+		cut_assert(ms >= 700 && ms < 1800, cut_message("answered after %ld ms (W 800 from arrival)", ms));
+		cut_assert_equal_string("SERVER_ERROR read unavailable\n", rc->out.c_str());
 	}
 
 	// a healthy forward (the master answers at once) is not changed by the bound

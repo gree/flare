@@ -88,8 +88,14 @@ connection_tcp::connection_tcp(const std::string& host, int port):
 		_connect_retry_wait(connection_tcp::connect_retry_wait),
 		_connect_timeout_ms(0),
 		_deadline_ms(0),
+		_request_tracking(false),
+		_request_window_ms(0),
+		_request_arrival_ms(0),
+		_last_recv_ms(0),
+		_read_buf_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
+		_reply_bound(false),
 		_open_failed_at_ms(0),
 		_sender_given_up(false) {
 }
@@ -118,8 +124,14 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_in addr):
 		_connect_retry_wait(connection_tcp::connect_retry_wait),
 		_connect_timeout_ms(0),
 		_deadline_ms(0),
+		_request_tracking(false),
+		_request_window_ms(0),
+		_request_arrival_ms(0),
+		_last_recv_ms(0),
+		_read_buf_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
+		_reply_bound(false),
 		_open_failed_at_ms(0),
 		_sender_given_up(false) {
 }
@@ -148,8 +160,14 @@ connection_tcp::connection_tcp(int sock, struct sockaddr_un addr):
 		_connect_retry_wait(connection_tcp::connect_retry_wait),
 		_connect_timeout_ms(0),
 		_deadline_ms(0),
+		_request_tracking(false),
+		_request_window_ms(0),
+		_request_arrival_ms(0),
+		_last_recv_ms(0),
+		_read_buf_ms(0),
 		_write_progress_timeout_ms(0),
 		_write_deadline_ms(0),
+		_reply_bound(false),
 		_open_failed_at_ms(0),
 		_sender_given_up(false) {
 }
@@ -184,6 +202,58 @@ int connection_tcp::set_deadline_from_now(int ms) {
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	this->_deadline_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + (uint64_t)(ms > 0 ? ms : 0);
 	return 0;
+}
+
+uint64_t connection_tcp::_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// The first byte of a tracked request (served from the read buffer or just
+// reported readable by poll) is its arrival; with a window it arms the total
+// read deadline. Later reads of the same request keep both.
+// at_ms: the time the first byte was received when it is already known (a
+// request held in the read-ahead buffer), 0 = now.
+void connection_tcp::_stamp_request_arrival(uint64_t at_ms) {
+	if (!this->_request_tracking || this->_request_arrival_ms != 0) {
+		return;
+	}
+	if (at_ms == 0) {
+		at_ms = connection_tcp::_now_ms();
+	}
+	this->_request_arrival_ms = at_ms;
+	if (this->_request_window_ms > 0 && this->_deadline_ms == 0) {
+		// arrival + W - R: the rest of W is the reserve of the terminal error
+		this->_deadline_ms = this->_request_arrival_ms + (uint64_t)(this->_request_window_ms - connection::reply_reserve_for(this->_request_window_ms));
+	}
+}
+
+// the hard end of a client reply: no floor, nothing past until_ms (an
+// until_ms already passed resets the connection at the first write)
+int connection_tcp::set_reply_deadline(uint64_t until_ms) {
+	this->_write_deadline_ms = until_ms > 0 ? until_ms : 1;
+	this->_reply_bound = true;
+	return 0;
+}
+
+void connection_tcp::clear_reply_deadline() {
+	this->_write_deadline_ms = 0;
+	this->_reply_bound = false;
+}
+
+// close that does not wait for unsent data: SO_LINGER 0 makes the kernel
+// drop the send queue and reset the peer, shutdown first so a blocked
+// reader of the same socket wakes
+void connection_tcp::_abort_close() {
+	if (this->_sock >= 0) {
+		struct linger lg;
+		lg.l_onoff = 1;
+		lg.l_linger = 0;
+		setsockopt(this->_sock, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+		::shutdown(this->_sock, SHUT_RDWR);
+	}
+	this->close();
 }
 
 int connection_tcp::set_write_deadline_from_now(int ms) {
@@ -302,6 +372,10 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 	this->_errno = 0;
 
 	// internal buffer handling
+	if (this->_read_buf_len > 0) {
+		// read-ahead bytes arrived with the recv that delivered them, not now
+		this->_stamp_request_arrival(this->_read_buf_ms);
+	}
 	if (readline && this->_read_buf_len > 0) {
 		log_debug("reading from internal buffer (mode=readline, read_buf_len=%d)", this->_read_buf_len);
 		int len = 0;
@@ -354,6 +428,7 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 	int bufsiz = -1;
 	int len = 0;
 	actual = true;
+	this->_chunk_recv.clear();
 	do {
 		int wait_ms = this->_read_timeout;
 		bool deadline_bound = false;	// this poll is shortened by the total deadline
@@ -390,6 +465,9 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 			delete[] *p;
 			*p = NULL;
 			return -1;
+		}
+		if (n > 0 && (ufds.revents & (POLLIN | POLLPRI))) {
+			this->_stamp_request_arrival();
 		}
 		if (n < 0 || !(ufds.revents & (POLLIN | POLLPRI))) {
 			this->_errno = errno;
@@ -431,7 +509,11 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 			*p = new char[bufsiz];
 		}
 
-		int tmp = ::read(this->_sock, (*p) + len, bufsiz - len);
+		int tmp = this->_sys_read((*p) + len, bufsiz - len);
+		if (tmp > 0) {
+			this->_last_recv_ms = this->_recv_clock();
+			this->_chunk_recv.push_back(std::make_pair(len, this->_last_recv_ms));
+		}
 		if (tmp == 0) {
 			// peer seems to have closed the connection
 			log_info("peer seems to have closed the connection (read 0 byte) -> closing socket", 0);
@@ -443,7 +525,8 @@ int connection_tcp::read(char** p, int expect_len, bool readline, bool& actual) 
 		} else if ((len+tmp) >= bufsiz) {
 			log_debug("read %d bytes (expect %d bytes) -> complete", len+tmp, bufsiz);
 			if (expect_len > 0 && (len+tmp) > expect_len && bufsiz < (1 * 1024) && this->_read_buf == NULL) {
-				this->_add_read_buf(*p, len+tmp);
+				// the first expect_len bytes are consumed at once: the read-ahead starts at that offset
+				this->_add_read_buf(*p, len+tmp, expect_len);
 				this->_read_buf_len -= expect_len;
 				this->_read_buf_p += expect_len;
 
@@ -533,7 +616,7 @@ int connection_tcp::readline(char** p) {
 			r = r_tmp;
 
 			if ((len - (q-tmp+1)) > 0) {
-				this->_add_read_buf(tmp+(q-tmp+1), len-(q-tmp+1));
+				this->_add_read_buf(tmp+(q-tmp+1), len-(q-tmp+1), actual ? (int)(q-tmp+1) : -1);
 			}
 			delete[] tmp;
 			break;
@@ -592,7 +675,7 @@ int connection_tcp::readsize(int expect_len, char** p) {
 
 			// add extra data to internal read buffer
 			if (tmp_len-diff_len > 0) {
-				this->_add_read_buf(tmp+diff_len, tmp_len-diff_len);
+				this->_add_read_buf(tmp+diff_len, tmp_len-diff_len, actual ? diff_len : -1);
 			}
 		} else {
 			memcpy(data_tmp, tmp, tmp_len);
@@ -631,24 +714,45 @@ int connection_tcp::write(const char* p, int bufsiz, bool buffered) {
 	this->_errno = 0;
 
 	// opt-in write bounds (see _write_progress_timeout_ms): -4 = no progress
-	// for the progress timeout, -5 = the total write deadline passed
-	const bool bounded = this->_write_progress_timeout_ms > 0 || this->_write_deadline_ms > 0;
+	// for the progress timeout, -5 = the total write deadline passed.
+	// A client request with a window W (connection::begin_request) bounds
+	// EVERY reply by the absolute end arrival + W (exactly, no slack): a reply
+	// not fully written by then resets the connection, a reply that is making
+	// progress is cut too. What is left of a reply is never written after it
+	// (no END after a partial value), so the client observes a complete reply
+	// or the reset, within W of its first byte.
+	const int progress_ms = this->_write_progress_timeout_ms;
+	uint64_t hard_ms = this->_write_deadline_ms;
+	if (this->_request_tracking && this->_request_window_ms > 0 && this->_request_arrival_ms > 0) {
+		const uint64_t end_ms = this->_request_arrival_ms + (uint64_t)this->_request_window_ms;
+		if (hard_ms == 0 || end_ms < hard_ms) {
+			hard_ms = end_ms;
+		}
+	}
+	const bool bounded = progress_ms > 0 || hard_ms > 0;
 	uint64_t last_progress_ms = bounded ? monotonic_ms_now() : 0;
 	int written = 0;
 	while (written < bufsiz) {
 		if (bounded) {
 			const uint64_t now = monotonic_ms_now();
 			int bound_errno = 0;
-			if (this->_write_deadline_ms > 0 && now >= this->_write_deadline_ms) {
+			if (hard_ms > 0 && now >= hard_ms) {
 				bound_errno = -5;
 				log_warning("write deadline exceeded (%d of %d bytes written) -> closing socket", written, bufsiz);
-			} else if (this->_write_progress_timeout_ms > 0 && now >= last_progress_ms + (uint64_t)this->_write_progress_timeout_ms) {
+			} else if (progress_ms > 0 && now >= last_progress_ms + (uint64_t)progress_ms) {
 				bound_errno = -4;
 				log_warning("write made no progress for %d msec (peer connected but not reading; %d of %d bytes written) -> closing socket",
-					this->_write_progress_timeout_ms, written, bufsiz);
+					progress_ms, written, bufsiz);
 			}
 			if (bound_errno != 0) {
-				this->close();
+				if (this->_request_tracking || this->_reply_bound) {
+					// a client that does not take its reply: reset it, so it
+					// observes the end of the connection and not a FIN queued
+					// behind the bytes it never read
+					this->_abort_close();
+				} else {
+					this->close();
+				}
 				this->_errno = bound_errno;
 				delete[] this->_write_buf;
 				this->_write_buf = NULL;
@@ -667,13 +771,13 @@ int connection_tcp::write(const char* p, int bufsiz, bool buffered) {
 				int wait_ms = connection_tcp::write_timeout;
 				if (bounded) {
 					const uint64_t now = monotonic_ms_now();
-					if (this->_write_progress_timeout_ms > 0) {
-						const uint64_t until = last_progress_ms + (uint64_t)this->_write_progress_timeout_ms;
+					if (progress_ms > 0) {
+						const uint64_t until = last_progress_ms + (uint64_t)progress_ms;
 						const int left = until > now ? (int)(until - now) : 0;
 						if (left < wait_ms) wait_ms = left;
 					}
-					if (this->_write_deadline_ms > 0) {
-						const int left = this->_write_deadline_ms > now ? (int)min<uint64_t>(this->_write_deadline_ms - now, 0x7fffffff) : 0;
+					if (hard_ms > 0) {
+						const int left = hard_ms > now ? (int)min<uint64_t>(hard_ms - now, 0x7fffffff) : 0;
 						if (left < wait_ms) wait_ms = left;
 					}
 				}
@@ -884,11 +988,29 @@ int connection_tcp::get_tcp_nodelay(bool& nodelay) {
 /**
  *	append data to internal read buffer
  */
-int connection_tcp::_add_read_buf(char* p, int len) {
+// receive time of the byte at offset off of the buffer last returned by a
+// socket read(): the chunk holding it (never later than its real recv)
+uint64_t connection_tcp::_recv_ms_at(int off) const {
+	if (off < 0 || this->_chunk_recv.empty()) {
+		return this->_last_recv_ms;
+	}
+	uint64_t ms = this->_chunk_recv.front().second;
+	for (size_t i = 0; i < this->_chunk_recv.size() && this->_chunk_recv[i].first <= off; i++) {
+		ms = this->_chunk_recv[i].second;
+	}
+	return ms;
+}
+
+int connection_tcp::_add_read_buf(char* p, int len, int off) {
 	if (this->_read_buf && this->_read_buf_len <= 0) {
 		this->_clear_read_buf();
 	}
 
+	// the oldest unconsumed byte keeps its receive time; bytes added to an
+	// empty buffer came from the chunk holding the first of them
+	if (this->_read_buf_len <= 0 || this->_read_buf_ms == 0) {
+		this->_read_buf_ms = this->_recv_ms_at(off);
+	}
 	char* tmp = new char[this->_read_buf_len+len];
 	if (this->_read_buf_len > 0) {
 		memcpy(tmp, this->_read_buf_p, this->_read_buf_len);
@@ -909,6 +1031,7 @@ int connection_tcp::_clear_read_buf() {
 	this->_read_buf = NULL;
 	this->_read_buf_p = NULL;
 	this->_read_buf_len = 0;
+	this->_read_buf_ms = 0;
 
 	return 0;
 }

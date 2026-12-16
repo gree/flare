@@ -31,6 +31,9 @@
 #include <connection_tcp.h>
 
 #include <iostream>
+#include <vector>
+#include <utility>
+#include <string>
 #include <time.h>
 #include <errno.h>
 #include <poll.h>
@@ -445,6 +448,456 @@ namespace test_connection_tcp
 		cut_assert_equal_int(30000, opened.get_read_timeout());
 		cut_assert_equal_int(600000, accepted_in.get_read_timeout());
 		cut_assert_equal_int(600000, accepted_un.get_read_timeout());
+	}
+
+	// ---- the client request window (begin_request): W counts from the FIRST
+	// BYTE of a request; the idle wait for that byte is not bounded; every
+	// later read of the request is. A real socket pair, a paced peer.
+	namespace {
+		// writes `data` to fd after `delay_ms`, `count` times, `every_ms` apart
+		struct paced_writer {
+			int fd;
+			int delay_ms;
+			std::string data;
+			int count;
+			int every_ms;
+			pthread_t th;
+			bool started;
+			paced_writer(int f, int delay, const std::string& d, int n, int every) :
+				fd(f), delay_ms(delay), data(d), count(n), every_ms(every), started(false) {
+				signal(SIGPIPE, SIG_IGN);
+				started = (pthread_create(&th, NULL, &paced_writer::run, this) == 0);
+			}
+			static void* run(void* p) {
+				paced_writer* w = static_cast<paced_writer*>(p);
+				usleep(w->delay_ms * 1000);
+				for (int i = 0; i < w->count; i++) {
+					if (write(w->fd, w->data.data(), w->data.size()) < 0) break;
+					if (i + 1 < w->count) usleep(w->every_ms * 1000);
+				}
+				return NULL;
+			}
+			~paced_writer() { if (started) pthread_join(th, NULL); }
+		};
+		struct client_pair {
+			int fds[2];
+			connection_tcp* c;
+			client_pair() : c(NULL) {
+				fds[0] = fds[1] = -1;
+				if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return;
+				struct sockaddr_un un_addr;
+				memset(&un_addr, 0, sizeof(un_addr));
+				c = new connection_tcp(fds[0], un_addr);
+				c->set_read_timeout(8000);		// the per-read timeout never decides these tests
+			}
+			~client_pair() {
+				delete c;
+				if (fds[1] >= 0) ::close(fds[1]);
+			}
+		};
+	}
+
+	void test_request_window_a_stalled_body_ends_at_w_from_the_first_byte()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(800);
+		// the verb line at once, then nothing
+		paced_writer w(cp.fds[1], 0, "set k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		const uint64_t t0 = mono_ms();
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_operator(cp.c->request_arrival_ms(), >=, t0);
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		cut_assert_operator(took, >=, (uint64_t)700);
+		cut_assert_operator(took, <, (uint64_t)2000, cut_message("ended after %llu ms (W 800)", (unsigned long long)took));
+		delete[] body;
+	}
+
+	void test_request_window_a_trickled_body_that_finishes_after_w_is_refused()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(800);
+		// one byte per 200 ms: a 12-byte block would take 2.4 s, each byte well inside the per-read timeout
+		paced_writer w(cp.fds[1], 0, "x", 12, 200);
+		char* body = NULL;
+		const uint64_t t0 = mono_ms();
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		const uint64_t took = mono_ms() - t0;
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		cut_assert_operator(took, <, (uint64_t)1800, cut_message("ended after %llu ms (W 800)", (unsigned long long)took));
+		delete[] body;
+	}
+
+	void test_request_window_does_not_bound_the_idle_wait_for_the_first_byte()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(500);
+		// 1.5 s of idle (3 x W) before the request: it is not cut, and W counts from its byte
+		paced_writer w(cp.fds[1], 1500, "get a\r\n", 1, 0);
+		const uint64_t t0 = mono_ms();
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_false(cp.c->request_deadline_expired());
+		cut_assert_operator(cp.c->request_arrival_ms(), >=, t0 + 1400);
+	}
+
+	void test_request_window_off_keeps_the_per_read_timeout_only()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->set_read_timeout(1000);
+		cp.c->begin_request(0);
+		paced_writer w(cp.fds[1], 0, "set k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		cut_assert_equal_int(-1, cp.c->get_errno());		// the per-read timeout, not the window
+		cut_assert_false(cp.c->request_deadline_expired());
+	}
+
+	void test_request_window_released_after_the_request_leaves_the_next_idle_unbounded()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(400);
+		paced_writer w1(cp.fds[1], 0, "get a\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cp.c->release_request_deadline();
+		// the next request arrives after 1.2 s (3 x W) of idle on the kept-open connection
+		cp.c->begin_request(400);
+		paced_writer w2(cp.fds[1], 1200, "get b\r\n", 1, 0);
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_false(cp.c->request_deadline_expired());
+	}
+
+	// ---- pipelined requests: the arrival of a request is the recv that
+	// delivered its FIRST byte, also when it was read ahead with the previous
+	// request and only consumed after that one was served.
+	void test_request_window_pipelined_request_counts_from_its_recv_not_from_the_end_of_the_previous()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		const int W = 800;
+		cp.c->begin_request(W);
+		// one write carries two requests; request 2's body never comes
+		const uint64_t t_first = mono_ms();
+		paced_writer w(cp.fds[1], 0, "get a\r\nset k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		// request 1 is served slowly (a held lock / slow dispatch): 600 ms
+		usleep(600 * 1000);
+		cp.c->release_request_deadline();
+		cp.c->begin_request(W);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		const uint64_t arrival = cp.c->request_arrival_ms();
+		cut_assert_operator(arrival, <=, t_first + 100, cut_message("arrival %llu ms after the first byte", (unsigned long long)(arrival - t_first)));
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		const uint64_t t_end = mono_ms();
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		// request 2 ends at W from the real first byte, not 600 ms later
+		cut_assert_operator(t_end, <=, t_first + W + 20, cut_message("ended %llu ms after the first byte (W %d)", (unsigned long long)(t_end - t_first), W));
+		cut_assert_operator(t_end, >=, t_first + W - connection::reply_reserve_ms - 20);
+	}
+
+	void test_request_window_second_request_first_byte_in_a_later_recv_keeps_the_later_time()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(500);
+		// request 1 in one recv; request 2 only 400 ms later (the reader is busy until 800 ms)
+		paced_writer w1(cp.fds[1], 0, "get a\r\n", 1, 0);
+		const uint64_t t0 = mono_ms();
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		paced_writer w2(cp.fds[1], 400, "get b\r\n", 1, 0);
+		usleep(800 * 1000);
+		cp.c->release_request_deadline();
+		cp.c->begin_request(500);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cut_assert_false(cp.c->request_deadline_expired());
+		cut_assert_operator(cp.c->request_arrival_ms(), >=, t0 + 700);		// not the earlier recv of request 1
+	}
+
+	void test_request_window_buffered_second_request_keeps_the_recv_that_delivered_its_first_byte()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->begin_request(5000);
+		// recv A: request 1 + the start of request 2; recv B (300 ms later): the rest of request 2
+		const uint64_t t0 = mono_ms();
+		paced_writer w1(cp.fds[1], 0, "get a\r\nget ", 1, 0);
+		paced_writer w2(cp.fds[1], 300, "b\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		usleep(600 * 1000);
+		cp.c->release_request_deadline();
+		cp.c->begin_request(5000);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		const uint64_t arrival = cp.c->request_arrival_ms();
+		cut_assert_operator(arrival, <=, t0 + 100);		// recv A, not recv B and not the consume time
+	}
+
+	// ---- a request read in several chunks: the arrival is the recv of the
+	// chunk holding its first byte (also for the read-ahead remainder of a
+	// later chunk), never a later chunk's time
+	void test_request_window_multi_chunk_request_counts_from_its_first_chunk()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		const int W = 800;
+		cp.c->begin_request(W);
+		const uint64_t t0 = mono_ms();
+		const std::string head = "set k 0 0 2000\r\n";
+		paced_writer w1(cp.fds[1], 0, head + std::string(1000, 'x'), 1, 0);
+		paced_writer w2(cp.fds[1], 300, std::string(500, 'y'), 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		const uint64_t arrival = cp.c->request_arrival_ms();
+		cut_assert_operator(arrival, <=, t0 + 100, cut_message("arrival %llu ms after the first chunk", (unsigned long long)(arrival - t0)));
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(2002, &body));		// the last 502 bytes never come
+		const uint64_t t_end = mono_ms();
+		cut_assert_true(cp.c->request_deadline_expired(), cut_message("errno %d", cp.c->get_errno()));
+		cut_assert_operator(t_end, <=, t0 + W + 20, cut_message("ended %llu ms after the first chunk (W %d)", (unsigned long long)(t_end - t0), W));
+	}
+
+	// ---- deterministic chunk shapes (read seam): a stream read may return
+	// less than asked, so the aggregation of several ::read calls is injected
+	// with exact chunks and receive times. The kernel socket holds the whole
+	// byte sequence (poll and FIONREAD see it); the scripted _sys_read hands
+	// it out chunk by chunk.
+	namespace {
+		class scripted_tcp : public connection_tcp {
+		public:
+			std::vector<std::pair<std::string, uint64_t> > script;
+			size_t next;
+			uint64_t cur_ms;
+			scripted_tcp(int sock, struct sockaddr_un addr) : connection_tcp(sock, addr), next(0), cur_ms(0) { }
+			uint64_t deadline_ms() const { return this->_deadline_ms; }
+			void chunk(const std::string& data, uint64_t at_ms) { script.push_back(std::make_pair(data, at_ms)); }
+		protected:
+			virtual ssize_t _sys_read(char* buf, size_t len) {
+				if (next >= script.size()) {
+					return 0;
+				}
+				const std::string& d = script[next].first;
+				const size_t n = d.size() < len ? d.size() : len;
+				memcpy(buf, d.data(), n);
+				cur_ms = script[next].second;
+				next++;
+				return (ssize_t)n;
+			}
+			virtual uint64_t _recv_clock() { return cur_ms; }
+		};
+		struct scripted_pair {
+			int fds[2];
+			scripted_tcp* c;
+			scripted_pair() : c(NULL) {
+				fds[0] = fds[1] = -1;
+				if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return;
+				struct sockaddr_un un_addr;
+				memset(&un_addr, 0, sizeof(un_addr));
+				c = new scripted_tcp(fds[0], un_addr);
+				c->set_read_timeout(8000);
+			}
+			// the kernel side: all bytes of the scripted chunks, readable at once
+			void feed_kernel() {
+				std::string all;
+				for (size_t i = 0; i < c->script.size(); i++) all += c->script[i].first;
+				signal(SIGPIPE, SIG_IGN);
+				const ssize_t w = write(fds[1], all.data(), all.size());
+				(void)w;
+			}
+			~scripted_pair() {
+				delete c;
+				if (fds[1] >= 0) ::close(fds[1]);
+			}
+		};
+		const int sW = 800;
+		// request 2 is consumed by the next readline: its arrival and deadline
+		void assert_next_request(scripted_tcp* c, uint64_t expect_arrival, const char* expect_line) {
+			c->release_request_deadline();
+			c->begin_request(sW);
+			char* line = NULL;
+			const int n = c->readline(&line);
+			cut_assert_operator(n, >, 0);
+			cut_assert_equal_string(expect_line, line);
+			delete[] line;
+			const uint64_t expect_deadline = expect_arrival + (uint64_t)(sW - connection::reply_reserve_for(sW));
+			cut_assert_true(c->request_arrival_ms() == expect_arrival, cut_message("arrival %llu, expected %llu", (unsigned long long)c->request_arrival_ms(), (unsigned long long)expect_arrival));
+			cut_assert_true(c->deadline_ms() == expect_deadline, cut_message("deadline %llu, expected %llu", (unsigned long long)c->deadline_ms(), (unsigned long long)expect_deadline));
+		}
+	}
+
+	// shape 1: request 2's head ("ge") is in chunk 1, the rest in chunk 2
+	void test_chunk_seam_readline_remainder_head_in_first_chunk_takes_first_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("get a\r\nge", t1);
+		sp.c->chunk("t b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* line = NULL;
+		cut_assert_equal_int(6, sp.c->readline(&line));
+		cut_assert_equal_string("get a\n", line);
+		delete[] line;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t1, "get b\n");
+	}
+
+	// shape 2: request 2 starts exactly at the chunk boundary
+	void test_chunk_seam_readline_remainder_on_chunk_boundary_takes_second_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("get a\r\n", t1);
+		sp.c->chunk("get b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* line = NULL;
+		cut_assert_equal_int(6, sp.c->readline(&line));
+		cut_assert_equal_string("get a\n", line);
+		delete[] line;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t2, "get b\n");
+	}
+
+	// shape 1 for readsize(expect_len): the block, then request 2's head in the same chunk
+	void test_chunk_seam_readsize_remainder_head_in_first_chunk_takes_first_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("abcdege", t1);
+		sp.c->chunk("t b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* body = NULL;
+		cut_assert_equal_int(5, sp.c->readsize(5, &body));
+		cut_assert_equal_int(0, memcmp("abcde", body, 5));
+		delete[] body;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t1, "get b\n");
+	}
+
+	// shape 2 for readsize(expect_len): the block ends exactly at the chunk boundary
+	void test_chunk_seam_readsize_remainder_on_chunk_boundary_takes_second_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("abcde", t1);
+		sp.c->chunk("get b\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* body = NULL;
+		cut_assert_equal_int(5, sp.c->readsize(5, &body));
+		cut_assert_equal_int(0, memcmp("abcde", body, 5));
+		delete[] body;
+		cut_assert_equal_int(2, (int)sp.c->next);
+		assert_next_request(sp.c, t2, "get b\n");
+	}
+
+	// the same two shapes through read(expect_len) itself
+	void test_chunk_seam_read_expect_len_split_shapes()
+	{
+		{
+			scripted_pair sp;
+			cut_assert_not_null(sp.c);
+			const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+			sp.c->chunk("abcdege", t1);
+			sp.c->chunk("t b\r\n", t2);
+			sp.feed_kernel();
+			sp.c->begin_request(sW);
+			char* p = NULL;
+			bool actual = false;
+			cut_assert_equal_int(5, sp.c->read(&p, 5, false, actual));
+			cut_assert_true(actual);
+			delete[] p;
+			assert_next_request(sp.c, t1, "get b\n");
+		}
+		{
+			scripted_pair sp;
+			cut_assert_not_null(sp.c);
+			const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+			sp.c->chunk("abcde", t1);
+			sp.c->chunk("get b\r\n", t2);
+			sp.feed_kernel();
+			sp.c->begin_request(sW);
+			char* p = NULL;
+			bool actual = false;
+			cut_assert_equal_int(5, sp.c->read(&p, 5, false, actual));
+			cut_assert_true(actual);
+			delete[] p;
+			assert_next_request(sp.c, t2, "get b\n");
+		}
+	}
+
+	// push_back of a consumed request: the first chunk of the last socket read
+	// is never later than its real receive time
+	void test_chunk_seam_push_back_takes_the_first_chunk_time()
+	{
+		scripted_pair sp;
+		cut_assert_not_null(sp.c);
+		const uint64_t t1 = mono_ms(), t2 = t1 + 300;
+		sp.c->chunk("get ", t1);
+		sp.c->chunk("a\r\n", t2);
+		sp.feed_kernel();
+		sp.c->begin_request(sW);
+		char* line = NULL;
+		cut_assert_equal_int(6, sp.c->readline(&line));
+		cut_assert_equal_string("get a\n", line);
+		sp.c->push_back(line, 6);
+		delete[] line;
+		assert_next_request(sp.c, t1, "get a\n");
+	}
+
+	void test_request_window_off_pipelined_request_is_unchanged()
+	{
+		client_pair cp;
+		cut_assert_not_null(cp.c);
+		cp.c->set_read_timeout(700);
+		cp.c->begin_request(0);
+		paced_writer w(cp.fds[1], 0, "get a\r\nset k 0 0 10\r\n", 1, 0);
+		char* line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		cp.c->release_request_deadline();
+		cp.c->begin_request(0);
+		line = NULL;
+		{ const int n = cp.c->readline(&line); cut_assert_operator(n, >, 0); }
+		delete[] line;
+		char* body = NULL;
+		cut_assert_equal_int(-1, cp.c->readsize(12, &body));
+		cut_assert_equal_int(-1, cp.c->get_errno());		// the per-read timeout, no window
+		cut_assert_false(cp.c->request_deadline_expired());
 	}
 
 	void teardown()

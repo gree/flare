@@ -208,6 +208,14 @@ protected:
 
 	// Send reply back to sender
 	inline int _send_result(result r, const char* message = NULL);
+	// The terminal reply of a request that ran into its deadline (W = the
+	// connection's request window; 0 = off, then a plain _send_result): written
+	// with the time left until arrival + W and never beyond it (the deadline
+	// of the request ended at arrival + W - R, connection::reply_reserve_ms, so
+	// the error fits); if it cannot finish by arrival + W the connection is
+	// reset, so the client observes the error or the end of the connection
+	// within W and never an open silence.
+	int _send_terminal_result(result r, const char* message = NULL);
 	virtual int _send_text_result(result r, const char* message = NULL);
 	virtual int _send_binary_result(result r, const char* message = NULL);
 	int _send_binary_response(const binary_response_header& header, const char* body, bool buffer = false);

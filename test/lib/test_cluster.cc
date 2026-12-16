@@ -641,6 +641,8 @@ namespace test_cluster
 		cluster_test cluster(_tmp_dir);
 		cluster._type = cluster::type_node;
 		cluster.set_master_wait_ms(400);
+		// one forwarding thread per destination (0 leaves none to pick from)
+		cluster.set_proxy_concurrency(1);
 		uint64_t ver = cluster.get_node_map_version() + 10;
 		vector<cluster::node> v;
 		v.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));

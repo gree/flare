@@ -2660,8 +2660,26 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 		// no follow up...?
 	}
 #endif
+	// A sync write's answer waits for its forwards, but never past W from the
+	// request's arrival (spec 14b): a replica that does not answer (a cut, a
+	// held forward that retries for proxy-forward-hold-msec) must not keep the
+	// client waiting. The wait ends at arrival + W - R and the client gets the
+	// terminal error of a write whose W ran out (14c), never a late STORED.
+	// The forward is not cancelled: it stays queued (the hold window is the
+	// internal retry bound, not the client's), so the write was applied here
+	// and may still reach the replica — the outcome is unknown to the client,
+	// an un-acknowledged write, not an ACK loss.
+	bool waited_out = false;
 	if (sync) {
-		q->sync();
+		const uint64_t deadline = this->request_deadline(op);
+		if (deadline > 0) {
+			if (!q->sync_until(deadline)) {
+				log_warning("sync write: forward(s) not answered within %d msec of arrival (key=%s) -> error to the client; the forward(s) stay queued (result unknown to the client, no ACK)", this->_master_wait_ms, e.key.c_str());
+				waited_out = true;
+			}
+		} else {
+			q->sync();
+		}
 	}
 
 	// proxy to preparing master (if we need)
@@ -2673,7 +2691,7 @@ cluster::proxy_request cluster::_post_proxy_write(op_proxy_write* op, bool sync)
 		}
 	}
 
-	return proxy_request_complete;
+	return waited_out ? proxy_request_error_deadline : proxy_request_complete;
 }
 
 string cluster::get_partition_master_key(int partition) {

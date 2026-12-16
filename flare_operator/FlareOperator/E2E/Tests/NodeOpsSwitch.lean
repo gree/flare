@@ -1225,13 +1225,18 @@ print('REPLY', repr(b), round(time.time() - t, 1))
 private def oneShotArgs (c : Ctx) (host req : String) (untilEnd : Bool) : Array String :=
   #["exec", loadWriterPod c, "-n", c.cfg.«namespace», "--", "python3", "-c", oneShotScript, host, req, if untilEnd then "1" else "0"]
 
-/-- S6 (review of 09624ee): a sync client write waits on a forward held for up
-    to the hold window (60 s); a SIGTERM must not cut it off. The master is cut
-    from the replica, a client sends one `set ... sync` to the master, flared
-    is sent SIGTERM 5 s later, and the cut is removed 40 s after the SIGTERM —
-    past the old 30 s stop budget, inside the hold. The client must get its
-    terminal answer (STORED: the replica has the write) and the replica must
-    hold the value. -/
+/-- S6 (review of 09624ee; spec 14b, reviewer ruling on 2892f75c's full
+    matrix): a sync client write whose forward to the replica is held (a cut)
+    is answered within W = 20 s of its start with a terminal error — `SERVER_ERROR
+    no partition available` or the close of the connection — never STORED, not
+    even late: the forward's hold window (60 s) is the internal retry bound, not
+    the client's. The master applied the write, so the outcome is unknown to the
+    client (no ACK; not an ACK loss). A SIGTERM must not cut the held forward
+    off: the master is cut from the replica, a client sends one `set ... sync`,
+    flared is sent SIGTERM 5 s later and the cut is removed 40 s after it —
+    past the old 30 s stop budget, inside the hold — and the replica must hold
+    the value. The client's retry of the same set is then STORED and leaves
+    the one value (a set is idempotent: the retry does not add a side effect). -/
 def sigtermHoldTest (c : Ctx) : IO TestResult := do
   match ← c.placement with
   | .error e => return .fail e
@@ -1240,7 +1245,7 @@ def sigtermHoldTest (c : Ctx) : IO TestResult := do
       return .fail (notSetUp "the operator did not finish its startup grace period")
     if !(← waitForCondition "the pair is redundant with the replica on the master's history" 300 (redundant c none)) then
       return .fail (notSetUp "the cluster did not start this test with a healthy pair")
-    c.conditions ["S6: one sync client write waits on a forward held by a master/replica cut; the master gets SIGTERM 5 s later; the cut is removed 40 s after the SIGTERM; the client must get STORED and the replica must hold the value"]
+    c.conditions ["S6: one sync client write waits on a forward held by a master/replica cut; the master gets SIGTERM 5 s later; the cut is removed 40 s after the SIGTERM; the client must get a terminal error (no STORED) within W = 20 s, the replica must hold the value (the held forward survives the SIGTERM), and the client's retry of the same set is STORED and leaves one value"]
     match ← c.ensureLoadWriter with
     | .error e => return .fail (notSetUp e)
     | .ok () => pure ()
@@ -1272,9 +1277,28 @@ def sigtermHoldTest (c : Ctx) : IO TestResult := do
     IO.eprintln s!"# [{c.test}] SIGTERM {match term with | .ok _ => "sent" | .error e => s!"failed ({e})"}; client {reply}; replica's own copy holds the value={onReplica} ({match copy with | some d => s!"{d.length} keys" | none => "UNREADABLE"})"
     if copy.isNone then return .fail (unobservable "the replica's own copy could not be read")
     if term matches .error _ then return .fail (notSetUp "the SIGTERM could not be sent")
-    if !containsSubstr reply "STORED" then
-      return .fail s!"the sync client write did not get its terminal answer STORED across the SIGTERM: {reply}"
-    if !onReplica then return .fail s!"the client was told STORED but the replica does not hold {key}"
+    -- 14b: a terminal error within W of the request's start (connect included):
+    -- the error reply of 14c or the close/reset of the connection; never STORED
+    let secs := (((reply.splitOn " ").getLast?.getD "").splitOn ".")
+    let replyMs := (secs.head?.bind (·.toNat?)).getD 999 * 1000 + ((secs[1]?).bind (·.toNat?) |>.getD 0) * 100
+    if containsSubstr reply "STORED" then
+      return .fail s!"the sync client write was told STORED although its forward was held past W (spec 14b: a terminal error within W, never a late STORED): {reply}"
+    if !(containsSubstr reply "SERVER_ERROR no partition available" || containsSubstr reply "REPLY b''" || containsSubstr reply "EXC ") then
+      return .fail s!"the sync client write did not end with a terminal error of 14c (SERVER_ERROR no partition available, or the connection closed): {reply}"
+    if replyMs > writeWaitMs + 1000 then
+      return .fail s!"the sync client write was answered {replyMs} ms after its start, past W = {writeWaitMs} ms (+1 s for the connect): {reply}"
+    if !onReplica then return .fail s!"the held forward did not survive the SIGTERM: the replica does not hold {key} after the cut was removed"
+    -- the client's retry (the outcome was unknown to it): STORED, and one value
+    let retry ← IO.Process.output { cmd := "kubectl", args := oneShotArgs c p.master.ip s!"set {key} 0 0 5 sync\\r\\nvalue\\r\\n" false }
+    let retryReply := ((retry.stdout.splitOn "\n").find? (fun l => l.startsWith "REPLY")).getD s!"(no reply line: {retry.stdout.take 200})"
+    c.event s!"client retry: {retryReply}"
+    if !containsSubstr retryReply "STORED" then
+      return .fail s!"the client's retry of the same sync set was not STORED once the pair was healthy: {retryReply}"
+    let copy2 ← c.ownCopy p.replica.ip
+    let held := (copy2.getD []).filter (·.1 == key)
+    if copy2.isNone then return .fail (unobservable "the replica's own copy could not be read after the retry")
+    if held.map (·.2) != ["value"] then
+      return .fail s!"after the retry the replica holds {held.length} entr(y/ies) of {key} ({held.map (·.2)}), not the one value"
     -- masterless -> the same key re-seated (review of 5c904b2): the restarted
     -- master is re-registered as a slave, the partition has no master for a
     -- few passes, and the same key is promoted again with a new epoch and UID.
@@ -2296,7 +2320,7 @@ def Scenario.title : Scenario → String
   | .cordonZoneHold => "(V4) PVs pinned to a zone with NO free worker in it (static volumes): cordon of the replica's worker changes nothing — the replica keeps its pod (same uid), its serving label and role, no move starts, FlareCordonMoveBlocked says why; when a worker of the zone appears (the spare gets the zone label) the move starts by itself and recreates the replica on its OWN claim and volume there; the pair is redundant again"
   | .cordonReseed => "(V2) a dynamic Delete class (provisioner nfs.csi.k8s.io) whose volumes are pinned to a zone with no free worker, another zone with a free worker: the operator plans reseed by itself (no setting); cordon + drain of the replica's worker under a client-like load deletes the replica's claim after setting the old volume to Retain, the StatefulSet makes a new claim and volume, the partition is copied again and the old volume is released; 0 write errors, 0 missing; only that claim changed"
   | .cordonCancel => "(C4) cordon of the replica's worker, uncordon once its move is proxied: the move is cancelled, the replica gets the serving label back on the same pod and is a synced replica again"
-  | .sigtermHold => "(S6) a sync client write held on a cut replica across a SIGTERM (cut removed 40 s after it): the client gets STORED and the replica holds the value"
+  | .sigtermHold => "(S6) a sync client write held on a cut replica across a SIGTERM (cut removed 40 s after it): the client gets a terminal error within W (no late STORED), the replica holds the value, and a retry is STORED with one value"
 
 /-- Where a scenario's flared data lives. -/
 inductive SwitchStorage where

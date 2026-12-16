@@ -593,4 +593,49 @@ def hoScopeEntries (entries : List Handover.Entry) : List LeaseView.ScopeEntry :
     else some (e.partition, e.attempt, e.phase.toString,
       if e.hid.isEmpty then HistoryContinuation.handoverId e.partition e.attempt e.demotedMs else e.hid)
 
+/-- The tick's working copy of a handover reaches `now` FORWARD from the phase `durable` its persisted
+    entry is in, with no status write between (demoting → draining → preparing → committingReplicas
+    → promoting; draining → promoting without continuation; demoting … committingReplicas →
+    rollingBack). The same phase counts. A copy BEHIND its durable entry (a stale caller), or a
+    closed or `requested` phase, does not. -/
+def hoPhaseAdvancesFrom (durable now : Handover.Phase) : Bool :=
+  let rank : Handover.Phase → Option Nat
+    | .demoting => some 1 | .draining => some 2 | .preparing => some 3
+    | .committingReplicas => some 4 | .promoting => some 5 | _ => none
+  if durable == now then durable != .requested && durable != .done && durable != .aborted
+  else if now == .rollingBack then (rank durable).any (· ≤ 4)
+  else match rank durable, rank now with
+    | some d, some n => d < n
+    | _, _ => false
+
+/-- The scope entries a window fence names for the handover `e` it acts for. `e` itself when the
+    scope covers it. Otherwise, when `e` is the tick's working copy of a persisted entry of the SAME
+    handover (partition, attempt, handover id) and has only moved forward from it in this tick, the
+    persisted entry: the scope is bound to what is durable, and within one tick the copy advances
+    (demoting → draining → preparing) before the next status write. A caller of another handover,
+    or one behind its durable entry, names `e` and reads the lease. -/
+def hoCallerEntries (sc : Option LeaseView.Scope) (durable : List Handover.Entry) (e : Handover.Entry) :
+    List LeaseView.ScopeEntry :=
+  let mine := hoScopeEntries [e]
+  if LeaseView.scopeCovers sc mine then mine
+  else match mine with
+    | [(p, a, _, hid)] =>
+      let same := fun (y : Handover.Entry) => match hoScopeEntries [y] with
+        | [(p', a', _, hid')] => p' == p && a' == a && hid' == hid && hoPhaseAdvancesFrom y.phase e.phase
+        | _ => false
+      match durable.find? same with
+      | some y => hoScopeEntries [y]
+      | none => mine
+    | _ => mine
+
+/-- The fast loop renews the lease itself (in series with its steps) 2 s after its last renew,
+    unless the keeper's view stands for the handovers in a window now (it is renewed beside the
+    loop and proves the lease). -/
+def hoFastRenewDue (nowMs renewedMs : Nat) (viewStands : Bool) : Bool :=
+  nowMs ≥ renewedMs + 2000 && !viewStands
+
+/-- `hoCallerEntries` on the bound window scope and the persisted ledger now. -/
+def hoCaller (e : Handover.Entry) : IO (List LeaseView.ScopeEntry) :=
+  return hoCallerEntries (← Bridge.windowScopeRef.get) (← handoverDurableRef.get).entries e
+
 end FlareOperator

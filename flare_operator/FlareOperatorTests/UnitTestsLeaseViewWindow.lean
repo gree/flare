@@ -68,6 +68,51 @@ private def invalidateResults : List (String × Bool) :=
     standingProof (loseObject v "gone") "me" 1100 == none)]
 
 -- ═══ rule 1: outside the window the fence reads the lease (IO) ════════════
+/-- Phase rebind (Issue flare-scope-rebind-on-phase): window fences of a working copy that is ahead
+    of its durable entry. -/
+private def phaseRebindIO : IO (List (String × Bool)) := do
+  let mut r : List (String × Bool) := []
+  -- the tick's working copy moves on before the next status write (E2E hc-load 49791691053: the
+  -- continuation prepare named `preparing` while the scope and the ledger said `demoting`, and read
+  -- the lease twice inside the window): a fence of the SAME handover that has only advanced from its
+  -- durable entry names that entry; a stale copy, or another handover, still reads the lease
+  let dEntry : FlareOperator.Handover.Entry :=
+    { partition := 1, oldMaster := "a", successor := "b", attempt := 2, phase := .demoting, demotedMs := 100 }
+  let savedDurable ← FlareOperator.handoverDurableRef.get
+  FlareOperator.handoverDurableRef.set { entries := [dEntry] }
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.unbindWindow
+  FlareOperator.hoBindWindow "me" [dEntry]
+  let ahead ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (← FlareOperator.hoCaller { dEntry with phase := .preparing })
+  let aheadEp ← FlareOperator.K8s.Bridge.leaseViewEpoch "me" (← FlareOperator.hoCaller { dEntry with phase := .draining })
+  r := r ++ [("phase rebind: a working copy that moved forward from its durable entry in this tick (demoting -> draining -> preparing) is covered by the scope of that entry: no API call (the lease does not exist here: a call would fail)",
+              (match ahead with | .ok true => true | _ => false) && aheadEp == some 4)]
+  let otherAttempt2 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (← FlareOperator.hoCaller { dEntry with phase := .preparing, attempt := 3 })
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.hoBindWindow "me" [dEntry]
+  let otherMs ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (← FlareOperator.hoCaller { dEntry with phase := .preparing, demotedMs := 200 })
+  r := r ++ [("phase rebind: a working copy of another handover (attempt, handover id) is not covered: it reads the lease",
+              (match otherAttempt2 with | .error _ => true | _ => false) && (match otherMs with | .error _ => true | _ => false))]
+  -- a copy BEHIND its durable entry (the ledger says promoting, the caller committingReplicas)
+  let pEntry : FlareOperator.Handover.Entry := { dEntry with phase := .promoting }
+  FlareOperator.handoverDurableRef.set { entries := [pEntry] }
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.hoBindWindow "me" [pEntry]
+  let behind ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (← FlareOperator.hoCaller { dEntry with phase := .committingReplicas })
+  r := r ++ [("phase rebind: a stale copy behind its durable entry is not covered: it reads the lease",
+              (match behind with | .error _ => true | _ => false))]
+  -- the caller's own entry still counts when the scope covers it (the scope ahead of the ledger)
+  FlareOperator.handoverDurableRef.set { entries := [{ dEntry with phase := .committingReplicas }] }
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.hoBindWindow "me" [pEntry]
+  let own2 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (← FlareOperator.hoCaller pEntry)
+  r := r ++ [("phase rebind: a caller the scope covers as it is keeps the view (nothing narrower than before)",
+              (match own2 with | .ok true => true | _ => false))]
+  FlareOperator.handoverDurableRef.set savedDurable
+  FlareOperator.K8s.Bridge.leaseViewRef.set {}
+  FlareOperator.K8s.Bridge.unbindWindow
+  return r
+
 def resultsIO : IO (List (String × Bool)) := do
   let mut r : List (String × Bool) := []
   let now ← IO.monoMsNow
@@ -206,11 +251,27 @@ def resultsIO : IO (List (String × Bool)) := do
               (← FlareOperator.K8s.Bridge.leaseViewEpoch "me" [(1, 2, "promoting", "p1-a2-100")]) == none
                 && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" [(7, 2, "demoting", "x")] none) == none
                 && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" [entry] none) == some (4, "uid-1"))]
+  r := r ++ (← phaseRebindIO)
   FlareOperator.WindowApiLog.windowApiRef.set none
   FlareOperator.K8s.Bridge.leaseViewRef.set {}
   FlareOperator.K8s.Bridge.unbindWindow
   return r
 
-def results : List (String × Bool) := scopeResults ++ invalidateResults
+-- ═══ the phase order a working copy may be ahead of its durable entry by ═══
+private def phaseResults : List (String × Bool) :=
+  let adv := FlareOperator.hoPhaseAdvancesFrom
+  [("phase rebind: forward from the durable phase (same phase included) counts",
+    adv .demoting .demoting && adv .demoting .draining && adv .demoting .preparing && adv .draining .promoting
+      && adv .preparing .committingReplicas && adv .committingReplicas .promoting
+      && adv .preparing .rollingBack && adv .committingReplicas .rollingBack)
+  , ("phase rebind: backward, out of a rollback, or a closed / requested phase does not",
+    !adv .promoting .committingReplicas && !adv .preparing .demoting && !adv .rollingBack .promoting
+      && !adv .promoting .rollingBack && !adv .requested .demoting && !adv .demoting .done
+      && !adv .done .done && !adv .aborted .aborted && !adv .requested .requested)
+  , ("fast loop: the serial renew is due 2 s after the last one, unless the keeper's view stands for the window's handovers",
+    FlareOperator.hoFastRenewDue 3000 1000 false && !FlareOperator.hoFastRenewDue 2999 1000 false
+      && !FlareOperator.hoFastRenewDue 3000 1000 true && !FlareOperator.hoFastRenewDue 9000 1000 true)]
+
+def results : List (String × Bool) := scopeResults ++ invalidateResults ++ phaseResults
 
 end FlareOperator.UnitTestsLeaseViewWindow

@@ -221,3 +221,56 @@ tick's earlier CAS, row 13 after row 10): the `get ledger` call of each is gone 
 a process (or after another writer, e.g. a status condition) still reads once. With the continuation's 7 rounds of §0, each ledger
 write's read is part of a round, so the window sheds up to two rounds (continuation) or one (ordinary) when the token holds, the lease
 reads shed by the view (§7) come on top.
+
+## 9. The status write's lease proof from the keeper's view (Issue flare-window-leaseview-cas)
+
+Reviewer conditions of 2026-12-16 (all kept; the code is `LeaseView.casProofBefore` / `casKeptByView`, `Bridge.leaseViewCasBefore` /
+`leaseViewCasKept`, used by `hoCasSaveInner`):
+
+1. **The view.** It is bound to this process (the keeper's ref), the holder, `leaseTransitions` (the leader tenure) and the Lease UID
+   (`metadata.uid` of the renew's own response; a first renew binds it, another UID is a loss, an answer without one proves nothing once
+   one is known, a view without a UID gives the status write no proof). It is extended only by a confirmed renew response, `heldUntil`
+   counted from the renew's send time on the monotonic clock. A failed, refused, late-timed-out or ambiguous renew, a stopped keeper or a
+   test seam that tests the fence drops it; a foreign holder, another epoch or another UID is a loss for good.
+2. **Before the CAS.** The view is the proof only while it shows more than the CAS's whole bound (4 s, send to the API's commit and
+   response) + the API upper bound 2 s + clock skew 1 s + margin 1 s (8 s), and, once this window wrote under an epoch, that epoch. A
+   client timeout is not assumed to stop a late apiserver commit (the API bound is on top). Otherwise: the 1.5 s reading of the previous
+   write, otherwise a fresh read, which fails closed when it cannot be read — as before.
+3. **After the CAS.** The write goes on only when the view still stands for the next side effect (prepare / publish / history write:
+   4 s + 2 s + 1 s + 1 s) at the same epoch AND the same UID as before the CAS; otherwise the lease is read as before and that answer
+   decides (`leaseKept`). A takeover right after the CAS is seen by the keeper's next renew (view lost) or by the read.
+4. **Unknown outcome.** Unchanged: a CAS that timed out or passed the call deadline is resolved by re-reading the ledger and matching the
+   expected row (`hoResolveUnknownWrite`), never by a lease read; nothing is sent in that tick. The commit / publish order is unchanged.
+5. **Clocks.** Every decision is on the monotonic clock; skew (1 s) and margin (1 s) are each in the 8 s.
+
+The tick head no longer prefetches the lease beside the stats reads when the view stands for the write (`hoReads`).
+
+Test seam (unset in production): `FLARE_TEST_CAS_AFTER_HOLD_FILE` — while the file exists the status write holds for the ms it names
+after the CAS answered, before its lease check (a takeover, a stopped / failing keeper or an expiry in between). E2E (not run here):
+`handover-window-lease-keeper` K5 (no lease call in the window's rounds), K6 (the view ages while a CAS is held), K7 (the lease is taken
+right after a CAS: nothing sent or committed, the old holder stops); K2–K4 now also pass through the status write's fallback read. A
+CAS committed on the server with its answer lost is the status-write seam (`FLARE_TEST_STATUS_WRITE_FAIL_FILE`, `ambiguous`) of the
+node-ops-switch savefail suites.
+
+### The reads of the `committingReplicas` write's rounds (what each proves)
+
+In the full-matrix run 49702941403 (hc-load, window 2189 ms) the rounds were: `get pods` 115, `get lease + get pod` 391, `get flarecluster
+(ledger)` 225, `patch flarecluster (ledger)` 297, `get lease` 195, `patch flarecluster (ledger)` 110, `get lease + get svc` 285,
+`patch svc + patch configmap` 327.
+
+* `get pods` (115 ms): the pass's pod list at the head of the tick that follows V1 (`skipSleep` removes the sleep, not the list). It
+  proves each pod's UID, address, Ready and terminating state for the tick's reads and the replicas' bindings. The list taken before V1
+  (the prewarm's) is older by the whole V1 publish and the first tick's wait, and a terminating or replaced pod in between must be seen
+  by this tick; it is left where it is (starting it beside the V1 broadcast would save at most the broadcast's ~20 ms).
+* `get pod` (the successor re-read, `readSuccessorFresh`): the V2 commit's evidence — the successor's UID, Ready and deletion state — read
+  BESIDE the ledger write (it is started before the write, used only after the write is confirmed). It must stay after V1 (it is the
+  fresh evidence of the commit); it already runs beside another round, and with the view it now overlaps the ledger CAS instead of the
+  lease read.
+* `get lease` before (`+ get pod`): the tick head's prefetch, and `get lease` after the write: the CAS's two lease reads. Both are
+  replaced by the view while it stands (this change).
+* `get flarecluster (ledger)` + `patch`: the CAS (token read; 9badcbb1 moves the read before the window).
+* `get lease + get svc`: the second CAS's read after its write (replaced by the view) beside the serving Service's read (stays).
+
+**Expected rounds, same run, with this change and 9badcbb1 (estimate from the recorded call times, to be measured):** `get pods` 115;
+`get pod` ‖ `patch flarecluster (ledger)` ≈ 300; `patch flarecluster (ledger)` 110; `get svc` ≤ 285; `patch svc + patch configmap` 327 — five rounds,
+about 1150 ms of rounds against 1945 ms, so a window of about 1.4 s against 2189 ms. The E2E measures it.

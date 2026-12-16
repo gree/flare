@@ -75,6 +75,9 @@ structure State where
   holder : String := ""
   /-- the leadership epoch (`leaseTransitions`) the view knows -/
   epoch : Option Nat := none
+  /-- the UID of the Lease object the proof is for (empty = not known): a lease deleted and
+      created again is another object, whatever its holder and epoch say -/
+  uid : String := ""
   /-- monotonic ms until which a confirmed renew proves the lease; none = unproven -/
   heldUntilMs : Option Nat := none
   /-- a foreign holder or another epoch was seen: nothing stands on the view again -/
@@ -90,13 +93,20 @@ def classify (identity : String) (known : Option Nat) (holder : String) (epoch :
 
 /-- One renew result applied. `sentMs`: the monotonic time BEFORE the renew was
     sent; `durationMs`: the lease's duration; `epoch`: from the response. -/
-def apply (s : State) (identity : String) (r : Renewal) (sentMs durationMs : Nat) (epoch : Nat) : State :=
+def apply (s : State) (identity : String) (r : Renewal) (sentMs durationMs : Nat) (epoch : Nat)
+    (uid : String := "") : State :=
   if s.lost.isSome then s
   else match r with
     | .renewed =>
       let fresh := sentMs + durationMs
-      { s with holder := identity, epoch := some epoch,
-               heldUntilMs := some (match s.heldUntilMs with | some u => max u fresh | none => fresh) }
+      -- the Lease object's UID is bound by the first confirmed renew; another UID is another
+      -- object (a loss), and an answer without one proves nothing once a UID is known
+      if !s.uid.isEmpty && !uid.isEmpty && s.uid != uid then
+        { s with heldUntilMs := none, lost := some s!"the Lease object changed (uid {s.uid}, now {uid})" }
+      else if !s.uid.isEmpty && uid.isEmpty then { s with heldUntilMs := none }
+      else
+        { s with holder := identity, epoch := some epoch, uid := if uid.isEmpty then s.uid else uid,
+                 heldUntilMs := some (match s.heldUntilMs with | some u => max u fresh | none => fresh) }
     | .otherHolder => { s with heldUntilMs := none, lost := some "another holder has the lease" }
     | .epochChanged => { s with heldUntilMs := none, lost := some s!"the leadership epoch changed (was {s.epoch.getD 0}, now {epoch})" }
     | .failed => { s with heldUntilMs := none }
@@ -122,5 +132,45 @@ def renewPatch (identity resourceVersion now : String) : String :=
 /-- The epoch the view proves now (the leader epoch the ledger writes compare). -/
 def standingEpoch (s : State) (identity : String) (nowMs : Nat) (extraMs : Nat := 0) : Option Nat :=
   if stands s identity nowMs extraMs then s.epoch else none
+
+/-- The proof the view gives now: the epoch AND the Lease UID it is bound to (a UID is
+    required: a view without one proves nothing to the status write's fence). -/
+def standingProof (s : State) (identity : String) (nowMs : Nat) (extraMs : Nat := 0) : Option (Nat × String) :=
+  if s.uid.isEmpty then none
+  else (standingEpoch s identity nowMs extraMs).map fun e => (e, s.uid)
+
+-- ═══════════════════════════════════════════════════════════════════════
+-- the lease proof of a status write (CAS) from the view (Issue flare-window-leaseview-cas;
+-- reviewer conditions of 2026-12-16, docs/window-api-reduction.md §9)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- The longest the CAS takes, whole: its own bound (`HandoverDrive.casMaxBoundSec`, 4 s) —
+    sending to the API's commit and response; a late commit of a call that was given up is
+    NOT excluded by the client's timeout, so the lease is also to outlast `apiUpperBoundMs`. -/
+def casWholeBoundMs : Nat := 4000
+
+/-- What the view must show BEFORE the CAS: its whole bound + the API upper bound + the
+    clock skew + a margin. (`requiredMs` is exactly that sum with the action = the CAS.) -/
+def beforeCasRequiredMs : Nat := casWholeBoundMs + apiUpperBoundMs + skewMs + marginMs
+
+/-- What the view must show AFTER the CAS, for the next side effect (a prepare, a map publish,
+    the history write): its bound + the API upper bound + skew + margin. -/
+def afterCasRequiredMs : Nat := actionBoundMs + apiUpperBoundMs + skewMs + marginMs
+
+/-- The view's proof before a CAS: it stands for `beforeCasRequiredMs`, and (when the window
+    already wrote under an epoch: `knownEpoch`) its epoch is that one. None = read the lease
+    as before (and fail closed when that cannot be read). -/
+def casProofBefore (s : State) (identity : String) (nowMs : Nat) (knownEpoch : Option Nat) : Option (Nat × String) :=
+  match standingProof s identity nowMs (beforeCasRequiredMs - requiredMs) with
+  | some (e, u) => if knownEpoch.all (· == e) then some (e, u) else none
+  | none => none
+
+/-- After the CAS answered (`before`: the proof taken before it): the view still stands for the
+    next side effect, at the same epoch AND the same Lease UID. Anything else = None = the lease
+    is read as before, and the answer of that read decides. -/
+def casKeptByView (s : State) (identity : String) (nowMs : Nat) (before : Nat × String) : Bool :=
+  match standingProof s identity nowMs (afterCasRequiredMs - requiredMs) with
+  | some p => p == before
+  | none => false
 
 end FlareOperator.LeaseView

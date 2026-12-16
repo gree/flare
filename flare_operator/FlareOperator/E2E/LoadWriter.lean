@@ -823,6 +823,8 @@ def faultInjectionSuites : List (String × String) :=
   , ("hw-sf6-seal-fail", "S-F6: the leader's own handover is made to fail at the seal (rolled back, handed over again)")
   , ("hw-sf6-promotion-fail", "S-F6: the leader's own handover is made to fail at the promotion gates (rolled back, handed over again)")
   , ("hw-sf7-legacy-old-uid", "S-F7: the old master is replaced by a same-name pod under a legacy ledger entry (no old uid, no rollback map)")
+  , ("hw-keeper-stall", "K3: every lease renew of the fence is stalled 11 s by a test seam (an API stall at the edge of expiry)")
+  , ("hw-keeper-fail", "K4: every lease renew fails for up to 5.5 s by a test seam, just before the window's fence")
     -- the continuation seams (NodeOpsSwitch `hc-load-*`)
   , ("hc-load-delayed", "the successor's commit is held 1 s by a test seam")
   , ("hc-load-restart", "the successor's commit is held 10 s and the continued replica's flared is restarted")

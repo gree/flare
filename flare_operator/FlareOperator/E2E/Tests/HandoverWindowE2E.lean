@@ -940,7 +940,7 @@ def keeperStallTest (c : Ctx) : IO TestResult := do
   if !(← keeperSeamSet c "stall" (some "11000")) then return .fail "the keeper seam could not be set"
   -- lifted when a renew of the window's fence has stalled (the keeper is stopped: only the fence renews)
   let lifter ← liftSeamOnLog c t0 "stall" "lease renew stalled"
-  let r ← switchTest c .deleteMaster
+  let r ← switchTest c .deleteMaster (absentBound := some (writeWaitMs / 2))
   discard <| IO.wait lifter
   keeperSeamClear c
   match r with
@@ -971,7 +971,7 @@ def keeperFailTest (c : Ctx) : IO TestResult := do
   let stop ← IO.mkRef false
   let arming ← armSeamForFence c t0 "fail"
     ["PREWARM finished after", "PREWARM not started"] "authority NOT confirmed" stop
-  let r ← switchTest c .deleteMaster
+  let r ← switchTest c .deleteMaster (absentBound := some (writeWaitMs / 2))
   stop.set true
   let a ← match ← IO.wait arming with
     | .ok a => pure a

@@ -3105,6 +3105,9 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
         pure "written"
       | .error e => pure s!"error ({e.take 80})"
   let t2 ← IO.monoMsNow
+  -- the ledger's CAS token, read beside the pod list: the window's first status
+  -- write then makes no read of the object (Bridge.primeCasToken)
+  let tokTask ← IO.asTask (prio := .dedicated) (primeCasToken crName ns)
   let pods ← match ← listFlaredPodsE crName ns with
     | .ok ps =>
       -- the participants of the window's sends are fixed from this list (WindowApi.fixSet):
@@ -3121,8 +3124,11 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
       windowHintRef.set none
       hintUseRef.set false
       pure s!"error ({e.take 80})"
+  let tok := match tokTask.get with
+    | .ok r => r
+    | .error e => s!"error ({(toString e).take 80})"
   let t3 ← IO.monoMsNow
-  IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list {t3 - t2} ms ({pods}); total {t3 - t0} ms"
+  IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} (before the window opens): lease fence {t1 - t0} ms ({lease}), persist {t2 - t1} ms ({persisted}), pod list and ledger token {t3 - t2} ms ({pods}; {tok}); total {t3 - t0} ms"
 
 private def publishLiveMap (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)

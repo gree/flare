@@ -883,6 +883,34 @@ def casHandovers (crName ns : String) (x : Handover.Entry) (new : Handover.Ledge
   casLastWritten.set tok'
   return res
 
+/-- Read the ledger once, before a master-absent window opens, and keep it as the CAS
+    token of the object when none stands (a write by merge patch, the fence generation
+    or a refused CAS drops it): the window's first guarded status write then patches
+    with a `test` of this resourceVersion instead of reading the object inside the
+    window. Nothing about the write's safety changes: the token's ledger is what was
+    read, `CasToken.write` decides the entry against it exactly as against a fresh
+    reading, and a resourceVersion that moved in between is refused by the `test` and
+    takes the fresh path (read, decide, patch) as before. A read that fails or does
+    not parse leaves no token. Returns what was done (for the prewarm line). -/
+def primeCasToken (crName ns : String) : IO String := do
+  let id := s!"{ns}/{crName}"
+  if ((← casLastWritten.get).filter (·.id == id)).isSome then return "token held"
+  let got ← WindowApiLog.timedOutput "get flarecluster (ledger)" { cmd := "timeout", args := #["-k", "1", "2", "kubectl", "get", "flarecluster", crName, "-n", ns, "-o", "json"] }
+  if got.exitCode != 0 then return s!"not read (exit {got.exitCode})"
+  let some j := (Lean.Json.parse got.stdout).toOption | return "did not parse"
+  let rv := ((j.getObjVal? "metadata" >>= (·.getObjValAs? String "resourceVersion"))).toOption.getD ""
+  if rv.isEmpty then return "no resourceVersion"
+  let stored ← match (j.getObjVal? "status" >>= (·.getObjVal? "handovers")).toOption with
+    | none => pure (some ({} : Handover.Ledger))
+    | some r => pure (Handover.Ledger.fromJson? r)
+  match stored with
+  | none => return "status.handovers does not parse"
+  | some l =>
+    -- a CAS that landed meanwhile set its own token: that one is newer
+    if ((← casLastWritten.get).filter (·.id == id)).isSome then return "token held"
+    casLastWritten.set (some { id := id, ledger := l, rv := rv })
+    return s!"token primed (rv {rv})"
+
 /-- How many stats connections the operator opened to each pod (every
     `queryPodStats` is one connection to flared, and flared counts it in
     `total_connections`). The cordon move subtracts them: it asks whether

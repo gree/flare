@@ -42,6 +42,23 @@ def results : List (String × Bool) := [
     let (e3, _) := start 1 v2                          -- re-created again: transitions 1, generation 6
     e1 == 4 && e2 == 5 && e3 == 6 && e1 < e2 && e2 < e3
       && allowed e1 e2 && allowed e2 e3 && !allowed e3 e2 && !allowed e2 e1),
+  ("P1 ledger floor: an old leader stamped the ledger with epoch 10 (from the Lease's transitions) while the persisted map stayed at generation 3; the Lease is re-created (transitions 1): the new generation is above the ledger's 10, not 4, and its write is allowed",
+    let stored := HandoverDrive.maxLedgerEpoch { entries := [entry 10] }
+    let g := startupGenerationL 1 (3 * generationUnit) stored
+    stored == 10 && startupGeneration 1 (3 * generationUnit) == 4 && g == 11
+      && allowed 10 (HandoverDrive.ledgerEpoch g 1)
+      -- without the ledger the generation (4) is refused and nothing recovers
+      && !allowed 10 (HandoverDrive.ledgerEpoch (startupGeneration 1 (3 * generationUnit)) 1)
+      && startupVersionL 1 (3 * generationUnit) stored == 11 * generationUnit),
+  ("P1 ledger floor: Lease deleted and re-created twice after that: every generation stays above the ledger and above the one before",
+    let m := HandoverDrive.maxLedgerEpoch { entries := [entry 10, { entry 7 with partition := 1 }] }
+    let g1 := startupGenerationL 1 (3 * generationUnit) m
+    let g2 := startupGenerationL 1 (startupVersionL 1 (3 * generationUnit) m) (HandoverDrive.maxLedgerEpoch { entries := [entry (HandoverDrive.ledgerEpoch g1 1)] })
+    let g3 := startupGenerationL 1 (startupVersionL 1 (startupVersionL 1 (3 * generationUnit) m) 0) (HandoverDrive.maxLedgerEpoch { entries := [entry g2] })
+    m == 10 && g1 == 11 && g2 == 12 && g3 == 13 && allowed g1 g2 && allowed g2 g3 && !allowed g3 g2),
+  ("P1 ledger floor: an empty ledger or one with lower epochs leaves the generation as it was; a ledger epoch is never lowered",
+    HandoverDrive.maxLedgerEpoch {} == 0 && startupGenerationL 1 (3 * generationUnit) 0 == startupGeneration 1 (3 * generationUnit)
+      && startupGenerationL 1 (3 * generationUnit) 2 == 4 && startupGenerationL 9 0 2 == 9),
   ("K8: mixed versions: an entry an older operator stamped with raw transitions 3 is rewritten by a new leader (generation above its map's), and an older operator whose transitions are below the stored new epoch cannot overwrite it",
     -- the older leader issued its map at generation 3 (3 * 2^32), the new process starts above it
     let (e, _) := start 1 (3 * generationUnit)

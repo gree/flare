@@ -83,13 +83,13 @@ def resultsIO : IO (List (String × Bool)) := do
   r := r ++ [("outside 1: with no window scope the shared fence reads the lease too (no view)",
               match f with | .error _ => true | _ => false)]
   r := r ++ [("outside 1: the view gives the epoch, the proof and the CAS proof to nobody outside a window",
-              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me") == none && (← FlareOperator.K8s.Bridge.leaseViewProof "me") == none
-                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none) == none && !(← FlareOperator.K8s.Bridge.leaseViewCasKept "me" (4, "uid-1")))]
+              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me" [entry]) == none && (← FlareOperator.K8s.Bridge.leaseViewProof "me" [entry]) == none
+                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" [entry] none) == none && !(← FlareOperator.K8s.Bridge.leaseViewCasKept "me" [entry] (4, "uid-1")))]
   -- (the reads above failed, which dropped the proof, as they must: prove the view again)
   FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
   -- inside the window scope: the window's own fence answers from the view, the ordinary one still reads
   FlareOperator.K8s.Bridge.bindWindow "me" [entry]
-  let inW ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let inW ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [entry]
   r := r ++ [("inside 1: the window's fence answers from the view with no API call", match inW with | .ok true => true | _ => false)]
   let ord ← FlareOperator.K8s.Bridge.holdLeaseNow "no-such-lease" "no-ns" "me"
   FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
@@ -97,24 +97,24 @@ def resultsIO : IO (List (String × Bool)) := do
   r := r ++ [("inside 1: even while a window is bound the ordinary fence (holdLeaseNow) reads the lease",
               match ord with | .error _ => true | _ => false)]
   r := r ++ [("inside 1: the epoch and the CAS proof come from the view inside the scope",
-              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me") == some 4 && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none) == some (4, "uid-1"))]
+              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me" [entry]) == some 4 && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" [entry] none) == some (4, "uid-1"))]
   -- leaving the window: it stands for nothing again
   FlareOperator.K8s.Bridge.unbindWindow
-  r := r ++ [("inside 1: leaving the window (unbind) ends it at once", !(← FlareOperator.K8s.Bridge.leaseViewStands "me"))]
+  r := r ++ [("inside 1: leaving the window (unbind) ends it at once", !(← FlareOperator.K8s.Bridge.leaseViewStands "me" [entry]))]
   -- a delete / takeover DURING the window: the view is lost at once; the window's fence reads the lease
   FlareOperator.K8s.Bridge.bindWindow "me" [entry]
   FlareOperator.K8s.Bridge.leaseViewRef.modify fun s => loseObject s "the Lease object is gone (NotFound)"
-  let afterDelete ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let afterDelete ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [entry]
   r := r ++ [("window fault: after the Lease is deleted during the window the fence no longer answers from the view (it reads: no CAS, no V1, no V2 on a view)",
-              (match afterDelete with | .ok true => false | _ => true) && !(← FlareOperator.K8s.Bridge.leaseViewStands "me")
-                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none) == none)]
+              (match afterDelete with | .ok true => false | _ => true) && !(← FlareOperator.K8s.Bridge.leaseViewStands "me" [entry])
+                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" [entry] none) == none)]
   FlareOperator.K8s.Bridge.leaseViewRef.set v
   FlareOperator.K8s.Bridge.unbindWindow
   FlareOperator.K8s.Bridge.bindWindow "me" [entry]
   FlareOperator.K8s.Bridge.leaseViewRef.modify fun s => apply s "me" .otherHolder now 15000 4
-  let afterTake ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let afterTake ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [entry]
   r := r ++ [("window fault: after another identity took the Lease during the window the view is lost and gives no epoch to the old map",
-              (match afterTake with | .ok true => false | _ => true) && (← FlareOperator.K8s.Bridge.leaseViewEpoch "me") == none)]
+              (match afterTake with | .ok true => false | _ => true) && (← FlareOperator.K8s.Bridge.leaseViewEpoch "me" [entry]) == none)]
   -- the window opens: the scope is bound from the durable entries the status write has just made
   -- persisted (`hoScopeEntries`), not at the next loop step; V1 publish, status writes and V2
   -- publish (the shared fence, the CAS proof before and after) then take the view and call no API
@@ -126,18 +126,18 @@ def resultsIO : IO (List (String × Bool)) := do
   let se := FlareOperator.hoScopeEntries [openEntry, closedEntry]
   r := r ++ [("window open 1: the scope names the durable entries that are not closed (partition, attempt, phase)",
               se.length == 1 && se.all fun (p, a, ph, _) => p == 1 && a == 2 && ph == "demoting")]
-  let before0 ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none
+  let before0 ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" se none
   r := r ++ [("window open 1: with no scope bound the status write's proof is not the view's", before0 == none)]
   FlareOperator.K8s.Bridge.bindWindow "me" se
-  let v1 ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
-  let st ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none
-  let kept ← FlareOperator.K8s.Bridge.leaseViewCasKept "me" (4, "uid-1")
-  let v2 ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let v1 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" se
+  let st ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" se none
+  let kept ← FlareOperator.K8s.Bridge.leaseViewCasKept "me" se (4, "uid-1")
+  let v2 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" se
   r := r ++ [("window open 1: right after the window's entry is bound the V1 publish, the status writes (before and after the CAS) and the V2 publish take the view and call no API (the lease does not exist here: a call would fail)",
               (match v1 with | .ok true => true | _ => false) && st == some (4, "uid-1") && kept
                 && (match v2 with | .ok true => true | _ => false))]
   FlareOperator.K8s.Bridge.unbindWindow
-  let o1 ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let o1 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" se
   r := r ++ [("window open 1: the same fences outside a scope read the lease (no view): an unreadable lease is an error",
               (match o1 with | .error _ => true | _ => false))]
   -- the order of the real window (E2E history-continuation-handover-load, continuation on and the
@@ -148,27 +148,65 @@ def resultsIO : IO (List (String × Bool)) := do
   FlareOperator.K8s.Bridge.unbindWindow
   let reqEntry : FlareOperator.Handover.Entry := { openEntry with phase := .requested }
   FlareOperator.hoBindWindow "me" [reqEntry]
-  let preReq ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let preReq ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (FlareOperator.hoScopeEntries [reqEntry])
   r := r ++ [("replay: before the entry that opens the window is demoting (requested) the fence reads the lease",
               (match preReq with | .error _ => true | _ => false))]
   -- (the read above failed and dropped the proof, as it should: the keeper proves it again)
   FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
   FlareOperator.hoBindWindow "me" [openEntry]                       -- the demoting entry is persisted
-  let pw ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"          -- prewarm fence
-  let pv1 ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"         -- V1 publish
-  let w1 ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none                          -- status write
-  let w1k ← FlareOperator.K8s.Bridge.leaseViewCasKept "me" (4, "uid-1")
+  let pw ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (FlareOperator.hoScopeEntries [openEntry])          -- prewarm fence
+  let pv1 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (FlareOperator.hoScopeEntries [openEntry])         -- V1 publish
+  let w1 ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" (FlareOperator.hoScopeEntries [openEntry]) none                          -- status write
+  let w1k ← FlareOperator.K8s.Bridge.leaseViewCasKept "me" (FlareOperator.hoScopeEntries [openEntry]) (4, "uid-1")
   FlareOperator.hoBindWindow "me" [{ openEntry with phase := .committingReplicas }]       -- next entry persisted
-  let w2 ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" none
-  let pv2 ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"         -- V2 publish
+  let w2 ← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" (FlareOperator.hoScopeEntries [{ openEntry with phase := .committingReplicas }]) none
+  let pv2 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (FlareOperator.hoScopeEntries [{ openEntry with phase := .committingReplicas }])         -- V2 publish
   r := r ++ [("replay: persisted entry -> prewarm fence -> V1 publish -> status writes -> V2 publish all stand on the view with no API call (the lease does not exist here: a call would fail)",
               (match pw with | .ok true => true | _ => false) && (match pv1 with | .ok true => true | _ => false)
                 && w1 == some (4, "uid-1") && w1k && w2 == some (4, "uid-1")
                 && (match pv2 with | .ok true => true | _ => false))]
   FlareOperator.hoBindWindow "me" [{ openEntry with phase := .done }]                     -- the window closes
-  let after ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let after ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" (FlareOperator.hoScopeEntries [{ openEntry with phase := .done }])
   r := r ++ [("replay: after the window (entry closed) the fence reads the lease again",
               (match after with | .error _ => true | _ => false) && !(← FlareOperator.K8s.Bridge.windowScopeBound))]
+  -- P1 regression (reviewer, PR 252): the general fence is ALWAYS a fresh read; a window that is
+  -- active and bound does not let another call path (persistHistory, a pass's send) take the view;
+  -- the window's capability is for the caller's own handover (id, attempt, phase) only
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.unbindWindow
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  FlareOperator.WindowApiLog.openWindow
+  let gen1 ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me"
+  let gen2 ← FlareOperator.K8s.Bridge.leaseFenceNow "no-such-lease" "no-ns" "me" 100
+  r := r ++ [("P1 regression: while a window is active and bound, the general fence (persistHistory, a pass's send) does a fresh read: an unreadable lease is an error, never the view's answer",
+              (match gen1 with | .error _ => true | _ => false) && (match gen2 with | .error _ => true | _ => false))]
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  let own ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [entry]
+  r := r ++ [("P1 regression: the window's own capability, for the handover the scope is bound to, answers from the view", match own with | .ok true => true | _ => false)]
+  let otherPart ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [(2, 2, "demoting", "p1-a2-100")]
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  let otherAttempt ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [(1, 3, "demoting", "p1-a2-100")]
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  let otherPhase ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [(1, 2, "promoting", "p1-a2-100")]
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  let otherHid ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [(1, 2, "demoting", "p1-a2-999")]
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  let noCaller ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" []
+  let isErr := fun (x : Except String Bool) => match x with | .error _ => true | _ => false
+  r := r ++ [("P1 regression: a caller of another partition, attempt, phase or handover id, or one that names no handover, gets no view: it reads the lease",
+              isErr otherPart && isErr otherAttempt && isErr otherPhase && isErr otherHid && isErr noCaller)]
+  FlareOperator.K8s.Bridge.leaseViewRef.set (renewedU {} (← IO.monoMsNow) 4 "uid-1")
+  FlareOperator.K8s.Bridge.bindWindow "me" [entry]
+  r := r ++ [("P1 regression: the view's epoch and CAS proof are given only to the scope's handover",
+              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me" [(1, 2, "promoting", "p1-a2-100")]) == none
+                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" [(7, 2, "demoting", "x")] none) == none
+                && (← FlareOperator.K8s.Bridge.leaseViewCasBefore "me" [entry] none) == some (4, "uid-1"))]
+  FlareOperator.WindowApiLog.windowApiRef.set none
   FlareOperator.K8s.Bridge.leaseViewRef.set {}
   FlareOperator.K8s.Bridge.unbindWindow
   return r

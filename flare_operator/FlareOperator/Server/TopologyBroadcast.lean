@@ -80,9 +80,27 @@ def generationUnit : Nat := 4294967296
 def startupGeneration (leaseTransitions resumedVersion : Nat) : Nat :=
   max leaseTransitions (resumedVersion / generationUnit + 1)
 
+/-- The generation of a new leader process that has also read the handover ledger: strictly above
+    the highest leader epoch stored in it (`HandoverDrive.maxLedgerEpoch`), so no entry an earlier
+    leader wrote can refuse this leader's writes (the ledger's `casAllowed`), whatever the Lease
+    (deleted and re-created) or the persisted map says. -/
+def startupGenerationL (leaseTransitions resumedVersion maxLedgerEpoch : Nat) : Nat :=
+  max (startupGeneration leaseTransitions resumedVersion) (maxLedgerEpoch + 1)
+
 /-- First version of a new leader process. -/
 def startupVersion (leaseTransitions resumedVersion : Nat) : Nat :=
   startupGeneration leaseTransitions resumedVersion * generationUnit
+
+/-- First version of a new leader process of `startupGenerationL`. -/
+def startupVersionL (leaseTransitions resumedVersion maxLedgerEpoch : Nat) : Nat :=
+  startupGenerationL leaseTransitions resumedVersion maxLedgerEpoch * generationUnit
+
+theorem startupGenerationL_gt_ledger (t r m : Nat) : m < startupGenerationL t r m := by
+  unfold startupGenerationL
+  exact Nat.lt_of_lt_of_le (Nat.lt_succ_self m) (Nat.le_max_right _ _)
+
+theorem startupGenerationL_ge (t r m : Nat) : startupGeneration t r ≤ startupGenerationL t r m :=
+  Nat.le_max_left _ _
 
 /-- Every version a new leader issues is above every persisted version, so
     no map it sends can be older than one an earlier leader committed —

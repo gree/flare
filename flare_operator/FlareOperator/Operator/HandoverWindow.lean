@@ -243,7 +243,7 @@ def windowOpenAll (ns identity leaseName : String) (e : Handover.Entry) (g : Nat
   let mono ← IO.monoMsNow
   windowAnchorRef.set (wall, mono)
   -- the lease's generation (flared requires a non-zero one on the successor's open)
-  let leaseTenure ← match ← Bridge.leaseViewEpoch identity with
+  let leaseTenure ← match ← Bridge.leaseViewEpoch identity (hoScopeEntries [e]) with
     | some ep => pure ep
     | none =>
     match ← Bridge.leaseStandingNow identity with
@@ -331,7 +331,7 @@ def windowPre (crName ns identity leaseName : String) (st : FlareClusterState) (
   if let some why ← windowLedgerBrokenRef.get then return .legacy why
   -- a window is not opened on a lease that would not outlast it: the view must show the
   -- window's own bound on top of one action's (LeaseView rule 3)
-  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity HandoverWindow.windowBoundMs) with
+  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceWindow leaseName ns identity (hoScopeEntries [e]) HandoverWindow.windowBoundMs) with
   | .ok true => pure ()
   | _ => return .wait "the lease is not confirmed"
   windowSeam "after-lease"
@@ -562,7 +562,7 @@ def windowTakeover (crName ns identity leaseName : String) (e : Handover.Entry)
     (pods : List Bridge.PodInfo) (now : Nat) (winCommit : WinCommitReq → IO Bool)
     (persist : Handover.Entry → IO Bool) : IO (Option Handover.Entry) := do
   let tag := s!"WINDOW p{e.partition} {e.hid}"
-  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity) with
+  match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceWindow leaseName ns identity (hoScopeEntries [e])) with
   | .ok true => pure ()
   | _ =>
     IO.eprintln s!"[flare-operator] {tag}: takeover waits (the lease is not confirmed)"

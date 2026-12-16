@@ -96,6 +96,9 @@ def casBound (remaining : Int) : Option Nat :=
     transitions (`leaseKept`, `leaseReuseAllowed`, LeaseView). -/
 def ledgerEpoch (gen transitions : Nat) : Nat := max gen transitions
 
+/-- The highest leader epoch any entry of the stored ledger carries (0: none). -/
+def maxLedgerEpoch (l : Ledger) : Nat := l.entries.foldl (fun m e => max m e.leaderEpoch) 0
+
 /-- After the CAS answered: still the holder, not expired, the same leader
     epoch (the lease's transitions) and time left. Anything else = no send. -/
 def leaseKept (identity holder : String) (expired : Bool) (epoch1 epoch2 : Nat) (remaining2 : Int) : Bool :=

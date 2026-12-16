@@ -216,6 +216,15 @@ def scopeAllows (sc : Option Scope) (s : State) (nowMs : Nat) : Bool :=
   | none => false
   | some p => !p.entries.isEmpty && nowMs ≤ p.untilMs && s.lost.isNone && s.epoch == some p.epoch && s.uid == p.uid
 
+/-- The scope is for THIS caller: the caller names the durable handover entries it acts for
+    (partition, attempt, phase, handover id) and every one of them is among the scope's. A caller
+    that names none, or a handover/phase the scope was not bound to, is not covered: its fence
+    reads the lease. -/
+def scopeCovers (sc : Option Scope) (caller : List ScopeEntry) : Bool :=
+  match sc with
+  | none => false
+  | some p => !caller.isEmpty && caller.all p.entries.contains
+
 /-- A Lease that cannot be read because it does not exist, or a renew answered 404: the object
     this view stands on is gone. Whoever creates it again is another tenure (the Lease is a new
     object): a loss, sticky, the view never stands again (a view without a tenure yet has

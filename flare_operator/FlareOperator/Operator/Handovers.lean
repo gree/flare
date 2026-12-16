@@ -35,10 +35,10 @@ set_option maxRecDepth 2048 in
     can outlast a lease period: it must not starve the leader loop's
     renewal). -/
 def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
-    (repairLed : ReplicaRepair.Ledger) (publish : String → IO Bool)
+    (repairLed : ReplicaRepair.Ledger) (publish : List LeaseView.ScopeEntry → String → IO Bool)
     (commitPromote : Option (String × String) → FlareClusterState → IO Bool)
-    (route : IO Unit) (renew : IO Bool) (publishTo : String → List String → IO Bool)
-    (leaseName identity : String) (prewarm : IO Unit) (winCommit : WinCommitReq → IO Bool) : IO (List String) := do
+    (route : IO Unit) (renew : IO Bool) (publishTo : List LeaseView.ScopeEntry → String → List String → IO Bool)
+    (leaseName identity : String) (prewarm : List LeaseView.ScopeEntry → IO Unit) (winCommit : WinCommitReq → IO Bool) : IO (List String) := do
   let contOn ← historyContinuationOn
   -- the 100 ms window's sequence (off unless FLARE_OPERATOR_HANDOVER_WINDOW=on; needs the continuation)
   let winOn := contOn && WindowProto.windowEnabled (← IO.getEnv "FLARE_OPERATOR_HANDOVER_WINDOW")

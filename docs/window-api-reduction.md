@@ -299,3 +299,17 @@ identity acquire at once). Rules now:
 4. **Cost.** None in the window: the scope is bound for the window's whole path, so the measured
    window (3 rounds, no renew in the serial path) is unchanged when the keeper is healthy. Outside the
    window a status write reads the lease (one read, as before #248).
+
+## §11 Window-only fence capability; ledger epoch floor (review of PR 252)
+
+* `Bridge.leaseFenceNow` / `holdLeaseNow` ALWAYS do a fresh `getLease` and a conditional renew. Neither the keeper's view
+  nor the status write's remembered reading answers them.
+* `Bridge.leaseFenceWindow leaseName ns identity caller` is the window-only capability. `caller` is the list of durable
+  entries (partition, attempt, phase, handover id: `hoScopeEntries`) the call acts for. The view (and the remembered
+  reading) answers only while the bound scope covers every one of them (`LeaseView.scopeCovers`) and the tenure
+  (epoch, Lease UID) matches; any other caller reads the lease. `leaseViewEpoch/Proof/CasBefore/CasKept` take the same `caller`.
+* Call sites: persistHistory (Main) general; prewarm, V1/V2 publish (`publishLiveMapTo`), targeted V2 publish,
+  windowPre, windowTakeover, continuation prepare: window capability; status write CAS proof (`hoCasSaveInner`, caller =
+  the partition's durable entry), `hoReads` prefetch, promote_prepare / window open epoch (`leaseViewEpoch`): window capability.
+* The leadership generation is `startupGenerationL`: strictly above the highest `leaderEpoch` in the stored handover
+  ledger (read at startup; an unreadable ledger exits so the pod restarts; a missing CR counts as 0).

@@ -1518,7 +1518,9 @@ bool cluster::_read_wait_for_master(uint64_t generation, bool& waiting, uint64_t
 }
 
 uint64_t cluster::request_deadline(const op* o) const {
-	return this->_master_wait_ms > 0 ? o->arrival_ms() + (uint64_t)this->_master_wait_ms : 0;
+	// W from arrival minus the reserve R of the terminal error (connection::
+	// reply_reserve_for; none when W <= R), so the error fits inside W
+	return this->_master_wait_ms > 0 ? o->arrival_ms() + (uint64_t)(this->_master_wait_ms - connection::reply_reserve_for(this->_master_wait_ms)) : 0;
 }
 
 bool cluster::wait_map_change(uint64_t seen, uint64_t deadline_ms) {

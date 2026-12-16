@@ -41,6 +41,7 @@ namespace flare {
  *	ctor for handler_request
  */
 int handler_request::_stop_after_request = 0;
+int handler_request::_request_window_ms = 0;
 
 handler_request::handler_request(shared_thread t, shared_connection_tcp c):
 		thread_handler(t),
@@ -68,6 +69,10 @@ int handler_request::run() {
 		this->_thread->set_state("wait");
 		this->_thread->set_op("");
 
+		// W (0 = off) counts from the FIRST BYTE of the request: the wait for
+		// that byte (idle, on a connection kept open) is not bounded, every
+		// read after it is (connection::begin_request).
+		this->_connection->begin_request(handler_request::get_request_window_ms());
 		op* p = op_parser::parse_server<op_parser_binary_node, op_parser_text_node>(this->_connection);
 		if (p == NULL) {
 			this->_thread->set_state("shutdown");
@@ -80,6 +85,11 @@ int handler_request::run() {
 		}
 
 		p->set_thread(this->_thread);
+		if (dynamic_cast<op_proxy_read*>(p) == NULL && dynamic_cast<op_proxy_write*>(p) == NULL) {
+			// admin / replication / streaming ops are not client requests:
+			// their later reads are not bounded by W
+			this->_connection->release_request_deadline();
+		}
 		this->_thread->set_state("accept");
 		this->_thread->set_op(p->get_ident());
 
@@ -89,6 +99,7 @@ int handler_request::run() {
 		stats_object->request_begin();
 		p->run_server();
 		stats_object->request_end();
+		this->_connection->release_request_deadline();
 
 		if (p->is_shutdown_request()) {
 			this->_thread->set_state("shutdown");

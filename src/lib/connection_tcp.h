@@ -43,6 +43,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace gree {
 namespace flare {
@@ -81,6 +83,22 @@ protected:
 	// 0 = none). The per-read timeout bounds a silent peer; this bounds a
 	// peer that trickles bytes, for short requests such as an identity probe.
 	uint64_t						_deadline_ms;
+	// Client request window (connection::begin_request): the first byte of
+	// a request stamps _request_arrival_ms and arms _deadline_ms with it.
+	bool								_request_tracking;
+	int									_request_window_ms;
+	uint64_t						_request_arrival_ms;
+	// Receive time (monotonic msec) of the last read() that returned bytes,
+	// and of the oldest byte still held in the read-ahead buffer (0 = none):
+	// a request already buffered when begin_request() runs arrived then, not
+	// when the previous request's reply was finished.
+	uint64_t						_last_recv_ms;
+	uint64_t						_read_buf_ms;
+	// (offset, receive time) of every ::read() that went into the buffer
+	// last returned by a socket read(): read() may aggregate several
+	// syscalls, and a remainder kept as read-ahead arrived with the chunk
+	// holding its first byte, not with the last chunk.
+	std::vector<std::pair<int, uint64_t> >	_chunk_recv;
 	// Opt-in WRITE bounds (0 = none: a peer that stays connected but stops
 	// reading blocks write() forever, as before). progress: the longest a
 	// write may wait without a single byte accepted; deadline: monotonic msec
@@ -88,6 +106,8 @@ protected:
 	// serve (op_repl_snapshot, capture mode); errno -4 / -5 when they fire.
 	int									_write_progress_timeout_ms;
 	uint64_t						_write_deadline_ms;
+	// set by set_reply_deadline: the write deadline belongs to a client reply
+	bool								_reply_bound;
 	// When the last open() TIMED OUT (monotonic msec, 0 = the last open
 	// succeeded or failed fast — refused, lookup failure): lets a sender fail
 	// fast instead of queueing behind another connect that will time out.
@@ -101,6 +121,13 @@ protected:
 	// external standby; the external-follower registry counts it under this
 	// label (the dial destination) instead of the peer's socket address.
 	string							_dial_label;
+
+	// The two inputs of the socket read loop that come from the environment,
+	// as virtual methods only so a test can inject an exact chunk sequence
+	// with chosen receive times (a stream read may return less than asked):
+	// the syscall read, and the clock stamped on the chunk it returned.
+	virtual ssize_t _sys_read(char* buf, size_t len) { return ::read(this->_sock, buf, len); };
+	virtual uint64_t _recv_clock() { return connection_tcp::_now_ms(); };
 
 public:
 	static int read_timeout;												// msec, connections this process opens
@@ -154,6 +181,11 @@ public:
 	virtual int readsize(int expect_len, char** p);
 	virtual inline int push_back(const char* p, int bufsiz) {
 		log_debug("checking for lazy push back (bufsiz=%d, current=%d)", bufsiz, this->_read_buf_p - this->_read_buf);
+		if (this->_read_buf_len <= 0 && this->_read_buf_ms == 0) {
+			// pushed-back bytes were consumed earlier: the first chunk of the
+			// last socket read is never later than their real receive time
+			this->_read_buf_ms = this->_chunk_recv.empty() ? this->_last_recv_ms : this->_chunk_recv.front().second;
+		}
 		if (this->_read_buf && bufsiz <= (this->_read_buf_p - this->_read_buf)) {
 			this->_read_buf_p -= bufsiz;
 			this->_read_buf_len += bufsiz;
@@ -197,9 +229,21 @@ public:
 	void clear_deadlines() { this->_deadline_ms = 0; this->_write_deadline_ms = 0; };
 	// Whole-request deadline, `ms` from now (applies to every read after it).
 	virtual int set_deadline_from_now(int ms);
+	virtual void begin_request(int window_ms) {
+		this->_request_tracking = true;
+		this->_request_window_ms = window_ms > 0 ? window_ms : 0;
+		this->_request_arrival_ms = 0;
+		this->_deadline_ms = 0;
+	};
+	virtual uint64_t request_arrival_ms() const { return this->_request_arrival_ms; };
+	virtual void release_request_deadline() { this->_request_tracking = false; this->_deadline_ms = 0; };
+	virtual bool request_deadline_expired() const { return this->_errno == -3; };
 	virtual int set_write_progress_timeout_ms(int ms) { this->_write_progress_timeout_ms = ms > 0 ? ms : 0; return 0; };
 	int get_write_progress_timeout_ms() const { return this->_write_progress_timeout_ms; };
 	virtual int set_write_deadline_from_now(int ms);
+	virtual int request_window_ms() const { return this->_request_tracking ? this->_request_window_ms : 0; };
+	virtual int set_reply_deadline(uint64_t until_ms);
+	virtual void clear_reply_deadline();
 
 	int get_errno() const { return this->_errno; };
 	bool is_error() const { return this->_errno != 0 ? true : false; };
@@ -213,7 +257,12 @@ public:
 
 private:
 	int _open(string host, int port);
-	int _add_read_buf(char* p, int len);
+	void _stamp_request_arrival(uint64_t at_ms = 0);
+	static uint64_t _now_ms();
+	void _abort_close();
+	// off: offset of p in the buffer last returned by a socket read() (-1 = unknown)
+	int _add_read_buf(char* p, int len, int off = -1);
+	uint64_t _recv_ms_at(int off) const;
 	int _clear_read_buf();
 	int _add_write_buf(const char* p, int len);
 	int _clear_write_buf();

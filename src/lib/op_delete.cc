@@ -107,7 +107,7 @@ int op_delete::_run_server() {
 	} else if (r_proxy == cluster::proxy_request_error_enqueue) {
 		return this->_send_result(result_server_error, "proxy failure");
 	} else if (r_proxy == cluster::proxy_request_error_partition) {
-		return this->_send_result(result_server_error, "no partition available");
+		return this->_send_terminal_result(result_server_error, "no partition available");
 	}
 
 	// storage i/o

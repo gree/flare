@@ -1779,6 +1779,9 @@ initialize leaseViewRef : IO.Ref FlareOperator.LeaseView.State ← IO.mkRef {}
     Outside it every fence reads the lease and renews, as before the keeper's view. -/
 initialize windowScopeRef : IO.Ref (Option FlareOperator.LeaseView.Scope) ← IO.mkRef none
 
+/-- Set once an absent scope has been reported for this window (reset when the window is left). -/
+initialize absentSaidRef : IO.Ref Bool ← IO.mkRef false
+
 /-- Bind the window scope to the durable `entries` (partition, attempt, phase, handover id); an
     empty list unbinds. -/
 def bindWindow (identity : String) (entries : List FlareOperator.LeaseView.ScopeEntry) : IO Unit := do
@@ -1787,7 +1790,19 @@ def bindWindow (identity : String) (entries : List FlareOperator.LeaseView.Scope
   windowScopeRef.modify fun p => FlareOperator.LeaseView.bindScope p v identity now entries
 
 /-- The window is left: the view stands for nothing until it is bound again. -/
-def unbindWindow : IO Unit := windowScopeRef.set none
+def unbindWindow : IO Unit := do
+  windowScopeRef.set none
+  absentSaidRef.set false
+
+/-- Whether a window scope is bound now. -/
+def windowScopeBound : IO Bool := return (← windowScopeRef.get).isSome
+
+/-- Say once per window that a window fence found NO scope bound (the fence then reads the lease);
+    `where_` names the fence. A bound scope that refuses says why in `leaseViewStands`. -/
+def noteScopeAbsent (where_ : String) : IO Unit := do
+  if !(← absentSaidRef.get) then
+    absentSaidRef.set true
+    IO.eprintln s!"[flare-operator] lease view: no window scope is bound at the {where_} (the lease is read); the window's entry is not bound to the keeper's view"
 
 /-- TEST SEAM (FLARE_TEST_LEASE_KEEPER_DIR, unset in production: one getEnv
     per renew). While a file of that directory exists:
@@ -1928,6 +1943,8 @@ def leaseViewStands (identity : String) (extraMs : Nat := 0) : IO Bool := do
   let v ← leaseViewRef.get
   if !(FlareOperator.LeaseView.scopeAllows sc v now) then
     -- a bound scope that does not let the view stand names why (the fence reads the lease)
+    if sc.isNone then
+      if ← WindowApiLog.isOpen then noteScopeAbsent "window fence"
     if let some p := sc then
       IO.eprintln s!"[flare-operator] lease view: the window scope does not allow the view (scope epoch {p.epoch} uid {p.uid} until {p.untilMs}; now {now}; view epoch {v.epoch} uid {v.uid} lost {v.lost.isSome}); the lease is read"
     return false

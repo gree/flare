@@ -88,7 +88,8 @@ def discardDerived (ns hid : String) (keys : List String) : IO Bool := do
     id): every entry that is not closed. -/
 def hoScopeEntries (entries : List Handover.Entry) : List LeaseView.ScopeEntry :=
   entries.filterMap fun e =>
-    if e.phase == .done || e.phase == .aborted then none
+    -- `requested` is not in a window yet (nothing has been demoted); a closed entry is not either
+    if e.phase == .requested || e.phase == .done || e.phase == .aborted then none
     else some (e.partition, e.attempt, e.phase.toString,
       if e.hid.isEmpty then HistoryContinuation.handoverId e.partition e.attempt e.demotedMs else e.hid)
 
@@ -119,9 +120,9 @@ structure HoCtx where
 /-- Bind the keeper view's window scope to the entries a status write has just made durable (or the
     tick holds now): the window's own fences (V1 publish, status writes, V2 publish) take the view
     from the moment the entry that opens the window is persisted, not at the next 100 ms step. With
-    no open entry (or no window sequence) there is no scope and every fence reads the lease. -/
-def hoBindWindow (hc : HoCtx) (entries : List Handover.Entry) : IO Unit :=
-  Bridge.bindWindow hc.identity (if hc.winOn then hoScopeEntries entries else [])
+    no open entry (one in `demoting` or later, whichever sequence made it) there is no scope and every fence reads the lease. -/
+def hoBindWindow (identity : String) (entries : List Handover.Entry) : IO Unit :=
+  Bridge.bindWindow identity (hoScopeEntries entries)
 
 /-- What one tick of the fast loop holds fixed while its entries are stepped. -/
 structure HoTick where
@@ -420,7 +421,7 @@ def hoDurable (hc : HoCtx) (led out : Handover.Ledger) (x : Handover.Entry) : IO
   else
   if HandoverDrive.guarded contOn x then do
     let ok ← hoCasSave hc l x
-    if ok then hoBindWindow hc l.entries
+    if ok then hoBindWindow hc.identity l.entries
     pure ok
   else
   -- TEST SEAM (FLARE_TEST_HANDOVER_SAVE_FAIL_FILE, unset in
@@ -483,7 +484,7 @@ def hoPersist (hc : HoCtx) (l : Handover.Ledger) : IO Bool := do
   match saved with
   | .ok _ =>
     handoverDirtyRef.set false
-    hoBindWindow hc l.entries
+    hoBindWindow hc.identity l.entries
     let pend ← pendingCloseRef.modifyGet fun p => (p, [])
     for ln in pend do IO.eprintln ln
     pure true
@@ -2048,7 +2049,8 @@ def hoTickEnd (hc : HoCtx) (tk : HoTick) (ac : HoAcc) : IO (HoAcc × Bool) := do
     -- that takes effect on a pod; nothing here does)
     -- the scope stands from here (the entry that opens the window is durable): the prewarm's
     -- fence, the V1 publish and the window's status writes answer from the keeper view
-    hoBindWindow hc out.entries
+    hoBindWindow hc.identity out.entries
+    if !v1Sent.isEmpty && !(← Bridge.windowScopeBound) then Bridge.noteScopeAbsent "V1 prewarm"
     if !v1Sent.isEmpty then prewarm
     -- (a) the participants the handover was decided for are the pods the list taken just before V1 shows
     if !v1Sent.isEmpty then

@@ -126,7 +126,7 @@ def checkRebuildConcurrency (ctx : Ctx) : IO Unit := do
   check ctx "rebuild concurrency: a master reconstruction is not gated (the partition needs a master)"
     ((gate mBefore mAfter 1 1).held.isEmpty)
   -- a parked rebuild with nothing in flight gives back its cluster slot AND
-  -- its partition's slot (pf-dev 2026-11-05: a replica parked on no_space
+  -- its partition's slot (a dev cluster, 2026-11-05: a replica parked on no_space
   -- with its old copy held the partition's slot against an empty replica)
   let parkedBefore := st [m0, m1, ("x", holdNode .Slave .Prepare 1 "x"), ("a", holdNode .Proxy .Active (-1) "a"),
     ("b", holdNode .Proxy .Active (-1) "b")]

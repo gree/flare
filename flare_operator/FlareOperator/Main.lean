@@ -3909,6 +3909,31 @@ private def runReconcileDriver (stateRef : IO.Ref FlareClusterState)
     lost activation op). -/
 private def prepareStuckThresholdCycles : Nat := 720
 
+/-- Set by the `.fresh` node-map decision (an approved first build, or
+    `FLARE_NODE_MAP_RESET`): this process starts a NEW lineage under that acceptance. -/
+initialize newLineageWhyRef : IO.Ref (Option String) ← IO.mkRef none
+
+/-- A start under the `.fresh` decision voids the repair ledger restored from the status
+    (its entries name the old lineage's nodes and copies) and persists the void; an
+    unsaved void is retried by the top of every pass. Applied once, as soon as the ledger
+    is available (at start, or on the pass that recovers an unreadable one). A start under
+    any other decision, and so every restart after the first pass wrote the new map,
+    keeps whatever the status holds. -/
+def applyLineageVoid (crName ns : String) (ledgerRef : IO.Ref ReplicaRepair.Ledger)
+    (availableRef dirtyRef : IO.Ref Bool) : IO Unit := do
+  let some why ← newLineageWhyRef.get | return
+  if !(← availableRef.get) then return
+  newLineageWhyRef.set none
+  let (l', note) := ReplicaRepair.voidForNewLineage (← ledgerRef.get) why
+  if let some n := note then
+    IO.eprintln s!"[flare-operator] {n}"
+    ledgerRef.set l'
+    match ← Bridge.writeRepairLedger crName ns l' with
+    | .ok _ => IO.eprintln "[flare-operator] replica repair ledger: the void is persisted"
+    | .error e =>
+      dirtyRef.set true
+      IO.eprintln s!"[flare-operator] WARNING: could not persist the voided replica repair ledger ({e}); retried every pass"
+
 /-- The replica repair ledger's node keys, or `none` while the ledger is
     unavailable (its status read failed and the in-memory ledger is only the
     empty default): callers that must not act on a slave under repair treat
@@ -4084,9 +4109,11 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     | .ok (some l) =>
       ledgerRef.set l; ledgerAvailableRef.set true
       IO.eprintln s!"[flare-operator] replica repair ledger RECOVERED from status: {l.summary}"
+      applyLineageVoid crName ns ledgerRef ledgerAvailableRef ledgerDirtyRef
     | .ok none =>
       ledgerAvailableRef.set true
       IO.eprintln "[flare-operator] replica repair ledger: status has none; starting with baselines"
+      newLineageWhyRef.set none
     | .error e =>
       IO.eprintln s!"[flare-operator] WARNING: replica repair ledger still unavailable ({e}); repairs and drop accounting HELD this pass"
   if (← ledgerDirtyRef.get) && (← ledgerAvailableRef.get) then
@@ -5858,6 +5885,7 @@ def main (args : List String) : IO Unit := do
       nmSettled := true
     | .fresh why =>
       IO.eprintln s!"[flare-operator] node map: starting fresh — {why}"
+      newLineageWhyRef.set (some why)
       -- a fresh start answers no `node add` until the first pass has written
       -- the first-build history record (ensureHistoryStore opens the gate)
       registrationGateRef.set (some "a fresh start: the first-build history record is not written yet")
@@ -5996,6 +6024,7 @@ def main (args : List String) : IO Unit := do
       | .error e =>
         IO.eprintln s!"[flare-operator] replica repair ledger read failed (attempt {attempt + 1}/15): {e}"
         IO.sleep 2000
+  applyLineageVoid crName ns ledgerRef ledgerAvailableRef ledgerDirtyRef
   if !(← ledgerAvailableRef.get) then
     IO.eprintln "[flare-operator] WARNING: replica repair ledger UNAVAILABLE at start; repair actions and drop accounting are HELD until a read succeeds — never starting from an empty ledger over a possibly pending request"
   -- Do not rely on an in-memory pending flag surviving the old process.

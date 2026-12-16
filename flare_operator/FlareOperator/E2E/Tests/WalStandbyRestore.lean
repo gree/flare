@@ -210,7 +210,6 @@ private def statsOf (cfg : ClusterConfig) (ip : String) : IO (Option String) := 
 private def statNat (cfg : ClusterConfig) (ip key : String) : IO (Option Nat) := do
   return (← statsOf cfg ip).bind fun o => (statOf o key).bind (·.toNat?)
 
-/-- (pod, ip, is master, partition) of every node of `cfg` in its operator's map. -/
 /-- (pod, ip, master?, partition) of every registered node. The partition stays an
     `Int`: a proxy's is -1, and `toNat` made it partition 0, so a proxy (or a pod that
     was one when the map was read) was compared as partition 0's replica (full

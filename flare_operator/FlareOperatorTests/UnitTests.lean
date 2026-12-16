@@ -1943,6 +1943,31 @@ def checkLedgerObserveBoot (ctx : Ctx) : IO Unit := do
   check ctx "ledger: boot id some -> none -> some with the same 10 requests once (the pass without the boot id is not accounted)"
     (cd1 == [("r1", 10)] && cd2.isEmpty && c2 == c1 && cd3.isEmpty && c3 == c1)
 
+/-- An approved empty rebuild (the `.fresh` decision) starts a new lineage: the entries of the old one are voided. -/
+def checkLedgerNewLineage (ctx : Ctx) : IO Unit := do
+  let old : ReplicaRepair.Ledger :=
+    { initialized := true, counters := [(ReplicaRepair.counterKey "m-old" "r2" (some 7), 16)]
+      entries := [{ dest := "r2", masterKey := "m-old", nodeKey := some "n2", phase := .demoted 4294967324, drops := 16 },
+                  { dest := "r3", masterKey := "m-old", nodeKey := some "n3", phase := .reseated, drops := 16 }] }
+  -- no approval: the status ledger is read back as it was (every restart that is not a fresh start)
+  check ctx "new lineage: with no approval the ledger restored from the status keeps its old-lineage entries (still held)"
+    ((ledgerRoundTrip old).entries.length == 2 && (ledgerRoundTrip old) == old)
+  -- approval: voided with a logged reason
+  let (v, note) := ReplicaRepair.voidForNewLineage old "first build APPROVED by annotation"
+  check ctx "new lineage: the approval voids every old-lineage entry and counter, and says why"
+    (v.entries.isEmpty && v.counters.isEmpty && !v.initialized
+      && (note.map fun n => containsSub n "VOIDED" && containsSub n "first build APPROVED" && containsSub n "n2 demoted@4294967324") == some true)
+  check ctx "new lineage: a ledger with nothing recorded has nothing to void (no note)"
+    ((ReplicaRepair.voidForNewLineage {} "x").2.isNone)
+  -- restart from the status after the approval keeps the voided state
+  check ctx "new lineage: the voided ledger read back from the status after a restart is still void"
+    (ledgerRoundTrip v == v && (ledgerRoundTrip v).entries.isEmpty)
+  -- the replica can be rebuilt from the NEW master: the new master's drops make a fresh request, planned and resolvable
+  let (l1, d1, _) := ReplicaRepair.observe v "m-new" [("r2", 3)] (some 1)
+  let l2 := ReplicaRepair.request l1 "m-new" "r2" 3
+  check ctx "new lineage: after the void the replica is repaired against the new master (a new request; the old master's entry is gone)"
+    (d1 == [("r2", 3)] && l2.entries.length == 1 && l2.entries.all (·.masterKey == "m-new"))
+
 /-- Names containing the key separators `|` and `%`. -/
 def checkLedgerObserveNames (ctx : Ctx) : IO Unit := do
   let l0 : ReplicaRepair.Ledger := {}
@@ -4155,6 +4180,7 @@ def run : IO UInt32 := do
   checkHeldGrowth ctx
   checkLedgerObserveBoot ctx
   checkLedgerObserveNames ctx
+  checkLedgerNewLineage ctx
   checkTraceParse ctx
   checkTraceMatch ctx
   checkTraceAmbiguity ctx

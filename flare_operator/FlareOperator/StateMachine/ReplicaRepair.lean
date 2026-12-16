@@ -913,4 +913,17 @@ def Ledger.summary (l : Ledger) : String :=
     let hold := match e.hold with | some h => s!" (held: {h})" | none => ""
     s!"{who} {e.phase} drops={e.drops}{hold}"
 
+/-- A NEW LINEAGE starts: the node map was discarded under an explicit acceptance
+    (an approved first build of this FlareCluster, or `FLARE_NODE_MAP_RESET`), so every
+    entry recorded against the OLD map -- its nodes, its masters, the copies it meant to
+    repair -- names nothing that exists any more, and the new masters hold a lineage the
+    replicas' copies never had. The ledger restored from the status is voided (entries and
+    counters; the next observation records baselines again) and the reason is returned for
+    the log. Only the start under that decision calls this: a ledger read at any other
+    start, and the guard that refuses to copy an empty master of ANOTHER lineage over a
+    replica (`repairVerdictNow`), are not touched. `none` = nothing to void. -/
+def voidForNewLineage (l : Ledger) (why : String) : Ledger × Option String :=
+  if l.entries.isEmpty && l.counters.isEmpty && !l.initialized then (l, none)
+  else ({}, some s!"replica repair ledger VOIDED: a new lineage starts ({why}); dropped {l.entries.length} entr{if l.entries.length == 1 then "y" else "ies"} and {l.counters.length} counter(s) recorded for the old one: {l.summary}")
+
 end FlareOperator.ReplicaRepair

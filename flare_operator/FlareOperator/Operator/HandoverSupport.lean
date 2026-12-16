@@ -584,4 +584,13 @@ def discardHistory (ns hid : String) (keys : List String) : IO Unit := do
     let r ← podCmdOf k ns (HandoverDrive.discardCmd hid)
     IO.eprintln s!"[flare-operator] HISTORY CONTINUATION: discard {hid} on {k}: {(r.bind HandoverDrive.historyResult).getD "unreadable"}"
 
+/-- The durable handover entries a window scope is bound to (partition, attempt, phase, handover
+    id): every entry that is not closed. -/
+def hoScopeEntries (entries : List Handover.Entry) : List LeaseView.ScopeEntry :=
+  entries.filterMap fun e =>
+    -- `requested` is not in a window yet (nothing has been demoted); a closed entry is not either
+    if e.phase == .requested || e.phase == .done || e.phase == .aborted then none
+    else some (e.partition, e.attempt, e.phase.toString,
+      if e.hid.isEmpty then HistoryContinuation.handoverId e.partition e.attempt e.demotedMs else e.hid)
+
 end FlareOperator

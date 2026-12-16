@@ -69,6 +69,10 @@
      itself; (K3) an API stall at the edge of expiry (`stop` + `stall`): the fence cannot prove
      the lease and nothing is published on it; (K4) every renew fails (`fail`) for less than the
      lease. (K5) the status writes' lease proof is the view; (K6) the view ages while a CAS is held;
+     (K8) the Lease is deleted right after a CAS (the view of the old tenure is of an object that is
+     gone: lost at once, the old holder reads the lease and stops; Issue flare-leaseview-window-only);
+     the delayed old map against the new leader's higher generation is the S-F0..S-F3 suites above
+     (flared's fence-gen refuses every operation of the older generation: `stale_leader`);
      (K7) the lease is taken right after a CAS (FLARE_TEST_CAS_AFTER_HOLD_FILE). A CAS committed on
      the server with its answer lost is the status-write seam of the node-ops-switch savefail suites
      (FLARE_TEST_STATUS_WRITE_FAIL_FILE, `ambiguous`), whose read-back this change leaves as it was.
@@ -1064,7 +1068,7 @@ def keeperCasAgedTest (c : Ctx) : IO TestResult := do
     writers are gated at W = 20 s, the 14c errors (no partition available, connection errors,
     timeouts) are allowed inside the fault window and bounded, ACK loss is 0, and the
     master-absent window is measured and bounded at W / 2. -/
-def keeperCasTakeoverTest (c : Ctx) : IO TestResult := do
+def keeperCasTakeoverTest (c : Ctx) (deleteLease : Bool := false) : IO TestResult := do
   let t0 ← nowIso
   keeperSeamClear c
   if !(← keeperSeamSet c "cas-after-hold" (some "4000")) then return .fail "the CAS hold seam could not be set"
@@ -1077,6 +1081,12 @@ def keeperCasTakeoverTest (c : Ctx) : IO TestResult := do
       if ← stop.get then return false
       if containsSubstr (← operatorLog c t0) "the status write's lease check after the CAS held" then
         let tr := ((← kubectlGetJsonpath "lease" leaseName ns "{.spec.leaseTransitions}").toOption.getD "0").trim.toNat?.getD 0
+        if deleteLease then
+          -- (K8) the Lease is DELETED during the window: another identity may take it at once, and the
+          -- view of the old tenure is of an object that no longer exists
+          discard <| inOperator c s!"rm -f {casHoldFile} {keeperDir}/cas-after-hold"
+          kubectlDelete "lease" leaseName ns
+          return true
         let patch := s!"\{\"spec\":\{\"holderIdentity\":\"e2e-foreign-holder\",\"leaseDurationSeconds\":15,\"leaseTransitions\":{tr + 1},\"renewTime\":\"{← nowIso |>.map fun t => t.dropRight 1}.000000Z\"}}"
         discard <| inOperator c s!"rm -f {casHoldFile} {keeperDir}/cas-after-hold"
         return (← kubectlPatch "lease" leaseName ns patch).toOption.isSome
@@ -1105,6 +1115,7 @@ def keeperCasTakeoverTest (c : Ctx) : IO TestResult := do
     let after := lines.drop i
     let stopIdx := after.findIdx? fun l => containsSubstr l "the lease or the leader epoch changed while the status was written"
       || containsSubstr l "LOST LEASE" || containsSubstr l "authority NOT confirmed"
+      || (deleteLease && (containsSubstr l "could not be read" || containsSubstr l "NotFound"))
     match stopIdx with
     | none => return .fail "the old holder did not stop on the taken lease: no refusal after the held write"
     | some j =>
@@ -1144,7 +1155,9 @@ def keeperSuite : TestSuite :=
       { name := "(K6) the status write holds 6 s after its CAS answered with the keeper stopped: the view no longer covers the next side effect, the lease is read as before and decides; the handover completes, 0 acknowledged writes missing",
         run := keeperCasAgedTest { c with test := "hw-keeper-cas-aged" } },
       { name := "(K7) the lease is taken right after a status write's CAS (held 4 s): the old holder sends and commits nothing after losing the proof and stops; no HALTED, never two masters; the cluster recovers when the foreign lease lapsed",
-        run := keeperCasTakeoverTest { c with test := "hw-keeper-cas-takeover" } }] }
+        run := keeperCasTakeoverTest { c with test := "hw-keeper-cas-takeover" } },
+      { name := "(K8) the Lease is deleted during the window (right after a status write's CAS, held 4 s): the keeper's view is lost at once, the old holder reads the lease, finds it gone, and sends and commits nothing after that (no CAS, V1 or V2 on the old view); no HALTED, never two masters; the cluster recovers",
+        run := keeperCasTakeoverTest { c with test := "hw-keeper-lease-deleted" } (deleteLease := true) }] }
 
 -- ═══════════════════════════════════════════════════════════════════════
 -- the suites

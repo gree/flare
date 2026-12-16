@@ -60,11 +60,13 @@ import FlareOperatorTests.UnitTestsHandoverWindow
 import FlareOperatorTests.UnitTestsContinuationWindow
 import FlareOperatorTests.UnitTestsWindowApi
 import FlareOperatorTests.UnitTestsLeaseView
+import FlareOperatorTests.UnitTestsLeaseViewWindow
 import FlareOperatorTests.UnitTestsNotReadyRejoin
 import FlareOperatorTests.UnitTestsCasToken
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
 import FlareOperatorTests.UnitTestsTakeoverBeforeV1
+import FlareOperatorTests.UnitTestsLedgerEpoch
 import FlareOperatorTests.UnitTestsRestartWindow
 import FlareOperatorTests.UnitTestsNodeGuard
 import FlareOperatorTests.UnitTestsCountGate
@@ -114,6 +116,10 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in ← FlareOperator.UnitTestsLeaseView.resultsIO do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsLeaseViewWindow.results do
+    check ctx name ok
+  for (name, ok) in ← FlareOperator.UnitTestsLeaseViewWindow.resultsIO do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNotReadyRejoin.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsCasToken.results do
@@ -125,6 +131,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsPlaceholderDrain.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsTakeoverBeforeV1.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsLedgerEpoch.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsRestartWindow.results do
     check ctx name ok

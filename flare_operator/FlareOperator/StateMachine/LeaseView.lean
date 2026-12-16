@@ -173,4 +173,71 @@ def casKeptByView (s : State) (identity : String) (nowMs : Nat) (before : Nat ×
   | some p => p == before
   | none => false
 
+-- ═══════════════════════════════════════════════════════════════════════
+-- the view is used ONLY inside a master-absent window, bound to the durable handover and the
+-- tenure (Issue flare-leaseview-window-only; reviewer conditions of 2026-12-16)
+-- ═══════════════════════════════════════════════════════════════════════
+
+/-- How long one binding of the window scope stands without being renewed by the handover loop
+    (it binds again at each 100 ms step and unbinds on leaving the loop; this only bounds a
+    scope that nobody unbound). -/
+def scopeTtlMs : Nat := 5000
+
+/-- One durable handover the window scope is for: partition, attempt, phase, handover id. -/
+abbrev ScopeEntry := Nat × Nat × String × String
+
+/-- The window scope: the durable entries (from the ledger) that are in a window, and the
+    TENURE (leadership epoch and Lease UID) the view had when they were bound. The view stands
+    only through it. -/
+structure Scope where
+  epoch : Nat
+  uid : String
+  entries : List ScopeEntry
+  untilMs : Nat
+  deriving Repr, BEq, Inhabited
+
+/-- Bind (or rebind) the scope to the durable `entries` of a window. Nothing to bind, or a
+    view that names no tenure (no confirmed renew yet, lost) = no scope. A scope never moves to
+    another tenure: if the view's epoch or Lease UID is not the scope's, there is no scope. -/
+def bindScope (prev : Option Scope) (s : State) (identity : String) (nowMs : Nat)
+    (entries : List ScopeEntry) : Option Scope :=
+  if entries.isEmpty || s.lost.isSome || s.holder != identity || s.uid.isEmpty then none
+  else match s.epoch with
+    | none => none
+    | some e =>
+      match prev with
+      | some p => if p.epoch == e && p.uid == s.uid then some { p with entries, untilMs := nowMs + scopeTtlMs } else none
+      | none => some { epoch := e, uid := s.uid, entries, untilMs := nowMs + scopeTtlMs }
+
+/-- The scope lets the view stand now: bound, not past its time, and the view is of the very
+    tenure (epoch, Lease UID) the scope was bound to. -/
+def scopeAllows (sc : Option Scope) (s : State) (nowMs : Nat) : Bool :=
+  match sc with
+  | none => false
+  | some p => !p.entries.isEmpty && nowMs ≤ p.untilMs && s.lost.isNone && s.epoch == some p.epoch && s.uid == p.uid
+
+/-- The scope is for THIS caller: the caller names the durable handover entries it acts for
+    (partition, attempt, phase, handover id) and every one of them is among the scope's. A caller
+    that names none, or a handover/phase the scope was not bound to, is not covered: its fence
+    reads the lease. -/
+def scopeCovers (sc : Option Scope) (caller : List ScopeEntry) : Bool :=
+  match sc with
+  | none => false
+  | some p => !caller.isEmpty && caller.all p.entries.contains
+
+/-- A Lease that cannot be read because it does not exist, or a renew answered 404: the object
+    this view stands on is gone. Whoever creates it again is another tenure (the Lease is a new
+    object): a loss, sticky, the view never stands again (a view without a tenure yet has
+    nothing to lose). -/
+def loseObject (s : State) (why : String) : State :=
+  if s.uid.isEmpty || s.lost.isSome then s
+  else { s with heldUntilMs := none, lost := some why }
+
+/-- The Lease object the read names is not the one the view stands on (a deleted Lease created
+    again): the old tenure never renews or adopts it. -/
+def foreignObject (s : State) (uid : String) : Bool := !s.uid.isEmpty && !uid.isEmpty && s.uid != uid
+
+/-- A renew refused (404 / 409 / other error): the proof is dropped at once. -/
+def dropProof (s : State) : State := { s with heldUntilMs := none }
+
 end FlareOperator.LeaseView

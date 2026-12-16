@@ -2986,7 +2986,7 @@ private def inSendBarrier (version : Nat) : IO Unit :=
     steps must not wait a pass for their map. True = every pod confirmed. -/
 private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
-    (leaseName identity crName ns : String) (why : String) (keys : Option (List String))
+    (leaseName identity crName ns : String) (caller : List LeaseView.ScopeEntry) (why : String) (keys : Option (List String))
     (recentPods : Bool := false) : IO Bool := do
   let st ← stateRef.get
   let v := st.nodeMapVersion
@@ -3001,7 +3001,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
   let keys := match gate with | .only ks => some ks | _ => keys
   -- the fence: the reading the handover's last status write left behind when
   -- it still stands in (HandoverWindow.leaseStands), else renew-and-read
-  let stillLeader ← match ← WindowApiLog.bounded "lease fence" (.error "deadline") (leaseFenceNow leaseName ns identity) with
+  let stillLeader ← match ← WindowApiLog.bounded "lease fence" (.error "deadline") (leaseFenceWindow leaseName ns identity caller) with
     | .ok held => pure held
     | .error e =>
       IO.eprintln s!"[flare-operator] lease fence ({why}): getLease failed ({e}); v{v} held for the next pass"
@@ -3090,7 +3090,7 @@ private def publishLiveMapTo (stateRef : IO.Ref FlareClusterState)
     Every one of them is still done again by the publish when it no longer
     stands (fail closed); a failure here is the publish's to meet. -/
 private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
-    (leaseName identity crName ns : String) : IO Unit := do
+    (leaseName identity crName ns : String) (caller : List LeaseView.ScopeEntry) : IO Unit := do
   let t0 ← IO.monoMsNow
   let st ← stateRef.get
   let v := st.nodeMapVersion
@@ -3101,7 +3101,7 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
     IO.eprintln s!"[flare-operator] WINDOW PREWARM v{v} skipped: the live map holds a handover V2 the ledger does not name yet"
     return
   let lease ← try
-      match ← leaseFenceNow leaseName ns identity with
+      match ← leaseFenceWindow leaseName ns identity caller with
       | .ok h => pure s!"{h}"
       | .error e => pure s!"error ({e.take 80})"
     catch _ => pure "error"
@@ -3140,8 +3140,8 @@ private def prewarmWindowPublish (stateRef : IO.Ref FlareClusterState)
 
 private def publishLiveMap (stateRef : IO.Ref FlareClusterState)
     (pendingBroadcastRef : IO.Ref (Option Nat)) (metrics : OperatorMetrics)
-    (leaseName identity crName ns : String) (why : String) (recentPods : Bool := false) : IO Bool :=
-  publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why none recentPods
+    (leaseName identity crName ns : String) (caller : List LeaseView.ScopeEntry) (why : String) (recentPods : Bool := false) : IO Bool :=
+  publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns caller why none recentPods
 
 /-- TEST SEAM (SAF-08): with FLARE_TEST_PROMOTION_BARRIER=<dir> and
     <dir>/promote-arm present, a pass that is about to commit a promotion
@@ -4350,13 +4350,13 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
         handoverProvenRef.set []
       pure !(← promotionAbortedRef.get)
   let handoverHeld ← runHandovers crName ns stateRef (← ledgerRef.get)
-    (fun why => publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns why true)
+    (fun caller why => publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns caller why true)
     (fun proven ucs => commitWith false none proven ucs)
     (do ensureServiceRouting (← stateRef.get) crName ns)
     leaseHeldNow
-    (fun why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns why (some ks) true)
+    (fun caller why ks => publishLiveMapTo stateRef pendingBroadcastRef metrics leaseName identity crName ns caller why (some ks) true)
     leaseName identity
-    (prewarmWindowPublish stateRef leaseName identity crName ns)
+    (fun caller => prewarmWindowPublish stateRef leaseName identity crName ns caller)
     (fun req => match req with
       | .precompute proven cur ucs => do
         let ok ← commitWith true (some cur) proven ucs
@@ -5934,10 +5934,32 @@ def main (args : List String) : IO Unit := do
       IO.eprintln s!"[flare-operator] WARNING: could not read lease generation ({e}); generation taken from the persisted record alone"
       pure 0
     | .ok lease => pure lease.transitions
-  let gen := startupGeneration transitions resumed
+  -- the handover ledger's highest stored leader epoch: the generation is kept strictly above it
+  -- (an earlier leader may have stamped entries with a generation the persisted map never reached,
+  -- and a re-created Lease restarts `transitions`: without this the new leader's every ledger write
+  -- would be refused by `casAllowed`)
+  let ledgerMax ← do
+    let mut found : Option Nat := none
+    for attempt in [0:5] do
+      if found.isNone then
+        match ← FlareOperator.K8s.Bridge.readHandovers crName ns with
+        | .ok l => found := some (match l with | some l => HandoverDrive.maxLedgerEpoch l | none => 0)
+        | .error e =>
+          -- no CR (yet): there is no ledger either
+          if (e.splitOn "NotFound").length > 1 || (e.splitOn "not found").length > 1 then found := some 0
+          else
+            IO.eprintln s!"[flare-operator] WARNING: could not read the handover ledger for the leadership generation ({e}) (attempt {attempt + 1}/5)"
+            IO.sleep 2000
+    match found with
+    | some m => pure m
+    | none =>
+      IO.eprintln s!"[flare-operator] CRITICAL: the handover ledger could not be read at startup; exiting so the pod restarts and reads it — NOT starting with a generation that may be below a stored leader epoch"
+      IO.Process.exit 2
+  let gen := startupGenerationL transitions resumed ledgerMax
+  FlareOperator.K8s.Bridge.leadershipGenRef.set gen
   let cur ← stateRef.get
-  stateRef.set { cur with nodeMapVersion := startupVersion transitions resumed }
-  IO.eprintln s!"[flare-operator] leadership generation {gen} (lease transitions {transitions}, persisted generation {resumed / generationUnit}) — broadcast versions fenced at ≥ {startupVersion transitions resumed}"
+  stateRef.set { cur with nodeMapVersion := startupVersionL transitions resumed ledgerMax }
+  IO.eprintln s!"[flare-operator] leadership generation {gen} (lease transitions {transitions}, persisted generation {resumed / generationUnit}, highest ledger leader epoch {ledgerMax}) — broadcast versions fenced at ≥ {startupVersionL transitions resumed ledgerMax}"
   -- Fetch CRD BEFORE starting TCP server so META returns correct partition-size
   -- from the very first request. Without this, flared nodes connecting early
   -- would get partition-size=1 and operate in single-partition mode permanently.

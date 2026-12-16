@@ -353,6 +353,13 @@ def deletePodWithUidPrecondition (podName ns expectedUid : String) : IO (Except 
     patch fail, and the next read sees a larger annotation. Zero = fence off
     (the legacy write). -/
 initialize configMapFenceGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- The leadership generation of this process (`startupGeneration`, set once when it
+    becomes the leader; 0 until then). The handover ledger's leader epoch is
+    `HandoverDrive.ledgerEpoch` of it. -/
+initialize leadershipGenRef : IO.Ref Nat ← IO.mkRef 0
+/-- The epoch the handover ledger carries for a leader whose Lease tenure shows `transitions`. -/
+def ledgerEpochNow (transitions : Nat) : IO Nat := do
+  return HandoverDrive.ledgerEpoch (← leadershipGenRef.get) transitions
 /-- (configmap, resourceVersion, annotation gen) as this process last wrote or read it -/
 initialize configMapCacheRef : IO.Ref (Option (String × String × Nat)) ← IO.mkRef none
 
@@ -1773,6 +1780,37 @@ def renewLease (leaseName ns identity : String) : IO (Except String Unit) := do
     does not renew in its serial path. -/
 initialize leaseViewRef : IO.Ref FlareOperator.LeaseView.State ← IO.mkRef {}
 
+/-- The window scope (LeaseView.Scope): the view stands in for a lease read ONLY through it. The
+    handover loop binds it to the durable entries that are in a master-absent window and to the
+    tenure (epoch, Lease UID) the view has, at each step, and unbinds it on leaving the loop.
+    Outside it every fence reads the lease and renews, as before the keeper's view. -/
+initialize windowScopeRef : IO.Ref (Option FlareOperator.LeaseView.Scope) ← IO.mkRef none
+
+/-- Set once an absent scope has been reported for this window (reset when the window is left). -/
+initialize absentSaidRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Bind the window scope to the durable `entries` (partition, attempt, phase, handover id); an
+    empty list unbinds. -/
+def bindWindow (identity : String) (entries : List FlareOperator.LeaseView.ScopeEntry) : IO Unit := do
+  let v ← leaseViewRef.get
+  let now ← IO.monoMsNow
+  windowScopeRef.modify fun p => FlareOperator.LeaseView.bindScope p v identity now entries
+
+/-- The window is left: the view stands for nothing until it is bound again. -/
+def unbindWindow : IO Unit := do
+  windowScopeRef.set none
+  absentSaidRef.set false
+
+/-- Whether a window scope is bound now. -/
+def windowScopeBound : IO Bool := return (← windowScopeRef.get).isSome
+
+/-- Say once per window that a window fence found NO scope bound (the fence then reads the lease);
+    `where_` names the fence. A bound scope that refuses says why in `leaseViewStands`. -/
+def noteScopeAbsent (where_ : String) : IO Unit := do
+  if !(← absentSaidRef.get) then
+    absentSaidRef.set true
+    IO.eprintln s!"[flare-operator] lease view: no window scope is bound at the {where_} (the lease is read); the window's entry is not bound to the keeper's view"
+
 /-- TEST SEAM (FLARE_TEST_LEASE_KEEPER_DIR, unset in production: one getEnv
     per renew). While a file of that directory exists:
     `stop`  — the KEEPER makes no renew call at all (a stopped keeper: the
@@ -1840,11 +1878,22 @@ def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams 
     let rd ← try leaseCall record "get lease" ["get", "lease", leaseName, "-n", ns, "-o", leaseFieldsTemplate]
       catch e => pure { exitCode := 1, stdout := "", stderr := s!"{e}" }
     if rd.exitCode != 0 then
+      -- a Lease that is gone (404): the object the view stands on does not exist; whoever
+      -- creates it again is another tenure (a loss, at once, sticky)
+      if (rd.stderr.splitOn "NotFound").length > 1 then
+        IO.eprintln "[flare-operator] LOST LEASE: the Lease object is gone (NotFound); the view of this tenure is lost and nothing is sent on it"
+        leaseViewRef.modify fun v => FlareOperator.LeaseView.loseObject v "the Lease object is gone (NotFound)"
       result ← some <$> finish .failed sentMs 15000 0 (some s!"the lease could not be read (exit {rd.exitCode}): {rd.stderr.trim}")
     else match parseLeaseFields rd.stdout with
       | none => result ← some <$> finish .failed sentMs 15000 0 (some s!"unexpected lease answer: {rd.stdout}")
       | some (holder, epoch, rv, durS, uid0) =>
         let known := (← leaseViewRef.get).epoch
+        -- the Lease read is another OBJECT than the one the view stands on (deleted, created
+        -- again): the old tenure does not renew it and does not adopt it — it is a loss
+        if FlareOperator.LeaseView.foreignObject (← leaseViewRef.get) uid0 then
+          leaseViewRef.modify fun v => FlareOperator.LeaseView.loseObject v s!"the Lease object changed (uid {v.uid}, now {uid0})"
+          result ← some <$> finish .failed sentMs (durS * 1000) epoch (some "the Lease object is not the one this tenure holds (re-created): no renew")
+        else
         match FlareOperator.LeaseView.classify identity known holder epoch with
         | .renewed =>
           let now := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%S.000000Z"] }).stdout.trim
@@ -1874,46 +1923,68 @@ def renewConfirmed (leaseName ns identity : String) (record : Bool) (fenceSeams 
             -- unknown: it may have landed late; the proof is dropped and the next
             -- renew reads the lease again (read-back)
             result ← some <$> finish .failed sentMs (durS * 1000) epoch (some "the renew timed out (result unknown; read back by the next renew)")
-          else if attempt < 2 then pure ()  -- a conflict (the resourceVersion moved): read again
+          else if (rp.stderr.splitOn "NotFound").length > 1 then
+            -- the patch answered 404: the Lease is gone — a loss
+            leaseViewRef.modify fun v => FlareOperator.LeaseView.loseObject v "the Lease object is gone (the renew answered NotFound)"
+            result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"the renew answered NotFound: {rp.stderr.trim}")
+          else if attempt < 2 then
+            -- a conflict (409: the resourceVersion moved, another writer touched the Lease):
+            -- the proof is dropped AT ONCE; the read-again below proves it anew or not
+            leaseViewRef.modify FlareOperator.LeaseView.dropProof
           else result ← some <$> finish .failed sentMs (durS * 1000) epoch (some s!"the renew was refused (exit {rp.exitCode}): {rp.stderr.trim}")
         | r => result ← some <$> finish r sentMs (durS * 1000) epoch none uid0
   return result.get!
 
 /-- The view stands in for a renew now (LeaseView rule 3): never while a test
     seam that tests the fence itself is active, never after a SIGTERM. -/
-def leaseViewStands (identity : String) (extraMs : Nat := 0) : IO Bool := do
+def leaseViewStands (identity : String) (caller : List FlareOperator.LeaseView.ScopeEntry) (extraMs : Nat := 0) : IO Bool := do
   if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return false
   if let some f ← IO.getEnv "FLARE_TEST_LEASE_RENEW_DELAY_FILE" then
     if ← System.FilePath.pathExists f then return false
   if let some dir ← IO.getEnv "FLARE_TEST_PRESEND_BARRIER" then
     if ← (System.FilePath.mk dir / "keeper-hold").pathExists then return false
   if (← keeperSeam "fail").isSome then return false
-  return FlareOperator.LeaseView.stands (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
+  -- only inside a master-absent window, bound to the durable handover and the tenure
+  let now ← IO.monoMsNow
+  let sc ← windowScopeRef.get
+  let v ← leaseViewRef.get
+  -- the scope must also be the one of THIS caller's durable handover (id, attempt, phase)
+  if !(FlareOperator.LeaseView.scopeAllows sc v now && FlareOperator.LeaseView.scopeCovers sc caller) then
+    -- a bound scope that does not let the view stand names why (the fence reads the lease)
+    if sc.isNone then
+      if ← WindowApiLog.isOpen then noteScopeAbsent "window fence"
+    if let some p := sc then
+      if !(FlareOperator.LeaseView.scopeCovers sc caller) then
+        IO.eprintln s!"[flare-operator] lease view: the bound window scope is not this caller's handover (caller {caller}, scope {p.entries}); the lease is read"
+      else
+      IO.eprintln s!"[flare-operator] lease view: the window scope does not allow the view (scope epoch {p.epoch} uid {p.uid} until {p.untilMs}; now {now}; view epoch {v.epoch} uid {v.uid} lost {v.lost.isSome}); the lease is read"
+    return false
+  return FlareOperator.LeaseView.stands (← leaseViewRef.get) identity now extraMs
 
 /-- The leadership epoch (`leaseTransitions`) the view proves now, if it stands. -/
-def leaseViewEpoch (identity : String) (extraMs : Nat := 0) : IO (Option Nat) := do
-  if ← leaseViewStands identity extraMs then
+def leaseViewEpoch (identity : String) (caller : List FlareOperator.LeaseView.ScopeEntry) (extraMs : Nat := 0) : IO (Option Nat) := do
+  if ← leaseViewStands identity caller extraMs then
     return FlareOperator.LeaseView.standingEpoch (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
   else return none
 
 /-- The view's proof for a status write's fence: the epoch AND the Lease UID it is bound to,
     while it stands for `extraMs` on top of `requiredMs` (same gates as `leaseViewStands`:
     no SIGTERM, no seam that tests the fence itself). -/
-def leaseViewProof (identity : String) (extraMs : Nat := 0) : IO (Option (Nat × String)) := do
-  if ← leaseViewStands identity extraMs then
+def leaseViewProof (identity : String) (caller : List FlareOperator.LeaseView.ScopeEntry) (extraMs : Nat := 0) : IO (Option (Nat × String)) := do
+  if ← leaseViewStands identity caller extraMs then
     return FlareOperator.LeaseView.standingProof (← leaseViewRef.get) identity (← IO.monoMsNow) extraMs
   else return none
 
 /-- The view's proof BEFORE the status write's CAS (`LeaseView.casProofBefore`). -/
-def leaseViewCasBefore (identity : String) (knownEpoch : Option Nat) : IO (Option (Nat × String)) := do
-  if ← leaseViewStands identity (FlareOperator.LeaseView.beforeCasRequiredMs - FlareOperator.LeaseView.requiredMs) then
+def leaseViewCasBefore (identity : String) (caller : List FlareOperator.LeaseView.ScopeEntry) (knownEpoch : Option Nat) : IO (Option (Nat × String)) := do
+  if ← leaseViewStands identity caller (FlareOperator.LeaseView.beforeCasRequiredMs - FlareOperator.LeaseView.requiredMs) then
     return FlareOperator.LeaseView.casProofBefore (← leaseViewRef.get) identity (← IO.monoMsNow) knownEpoch
   else return none
 
 /-- The view still proves the lease AFTER the CAS, for the next side effect, at the epoch and
     the Lease UID of `before` (`LeaseView.casKeptByView`). -/
-def leaseViewCasKept (identity : String) (before : Nat × String) : IO Bool := do
-  if ← leaseViewStands identity (FlareOperator.LeaseView.afterCasRequiredMs - FlareOperator.LeaseView.requiredMs) then
+def leaseViewCasKept (identity : String) (caller : List FlareOperator.LeaseView.ScopeEntry) (before : Nat × String) : IO Bool := do
+  if ← leaseViewStands identity caller (FlareOperator.LeaseView.afterCasRequiredMs - FlareOperator.LeaseView.requiredMs) then
     return FlareOperator.LeaseView.casKeptByView (← leaseViewRef.get) identity (← IO.monoMsNow) before
   else return false
 
@@ -1940,11 +2011,12 @@ def keeperRenewOnce (leaseName ns identity : String) : IO LeaseKeeper.Renewal :=
     the named file exists, the renew's answer is taken the number of ms it holds
     after it came (an API answering late) and the view is not used;
     FLARE_TEST_LEASE_KEEPER_DIR — see `keeperSeam`. -/
-def holdLeaseNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
+def holdLeaseNow (leaseName ns identity : String) (_extraMs : Nat := 0) : IO (Except String Bool) := do
   -- a clean SIGTERM was seen: this leader no longer starts a gated action
   -- (LeaseKeeper.mayAct); it releases its lease at the next boundary
   if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
-  if ← leaseViewStands identity extraMs then return .ok true
+  -- ALWAYS a fresh read and a conditional renew: the keeper's view never answers here (the
+  -- window's own fences use `leaseFenceWindow`, bound to their handover)
   let rr ← renewConfirmed leaseName ns identity true true
   match rr.err, rr.renewal with
   | some e, .failed =>
@@ -1989,15 +2061,29 @@ def leaseStandingNow (identity : String) : IO (Option LeaseInfo) := do
     else return none
   | none => return none
 
-/-- The lease fence of a map publish, the history write and the prepare: a
-    reading left by the last status write that still stands in
-    (`leaseStandingNow`: this operator the holder, young, time to spare), else
-    `holdLeaseNow` (the keeper's view, else a fresh read and renew). `extraMs`:
-    what a window needs on top of one action (its own length). -/
-def leaseFenceNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) := do
+/-- The general lease fence (the authoritative-history write, any send outside a handover
+    window): ALWAYS a fresh `getLease` and a conditional renew (`holdLeaseNow`). Neither the
+    keeper's view nor the status write's remembered reading answers here. `extraMs`: what the
+    caller needs on top of one action. -/
+def leaseFenceNow (leaseName ns identity : String) (extraMs : Nat := 0) : IO (Except String Bool) :=
+  holdLeaseNow leaseName ns identity extraMs
+
+/-- The WINDOW-ONLY lease fence (prewarm, the V1/V2 publish, the takeover's and the continuation
+    prepare's fences): `caller` names the durable handover entries (partition, attempt, phase,
+    handover id) the call acts for. It is served, with no API call, by (a) the keeper's view
+    while the window scope is bound to exactly those entries and to the view's tenure
+    (`leaseViewStands`), or (b) the reading the last status write left behind while it stands
+    in (`leaseStandingNow`, only when the scope covers the caller too); otherwise it is the
+    general fence: a fresh read and renew. A caller outside the scope never gets (a) or (b). -/
+def leaseFenceWindow (leaseName ns identity : String) (caller : List FlareOperator.LeaseView.ScopeEntry)
+    (extraMs : Nat := 0) : IO (Except String Bool) := do
+  if !(LeaseKeeper.mayAct (← Sigterm.requested)) then return .ok false
+  if ← leaseViewStands identity caller extraMs then return .ok true
   -- (a fence that must also cover a whole window skips the older reading: it
   -- stands for one status write's margin only)
-  if extraMs == 0 && (← leaseStandingNow identity).isSome then return .ok true
+  let sc ← windowScopeRef.get
+  if extraMs == 0 && FlareOperator.LeaseView.scopeCovers sc caller && (← leaseStandingNow identity).isSome then
+    return .ok true
   holdLeaseNow leaseName ns identity extraMs
 
 /-- Give the lease up on a clean SIGTERM (standard release-on-cancel): clear

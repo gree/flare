@@ -132,25 +132,32 @@ def resultsIO : IO (List (String × Bool)) := do
   let mut r : List (String × Bool) := []
   let now ← IO.monoMsNow
   let viewRef := FlareOperator.K8s.Bridge.leaseViewRef
+  -- inside a master-absent window the view stands through the window scope, bound to a durable
+  -- handover entry and the view's tenure (Issue flare-leaseview-window-only); the cases below are
+  -- the window's own path. The ordinary path (no scope) is UnitTestsLeaseViewWindow.
+  let setView : FlareOperator.LeaseView.State → IO Unit := fun v => do
+    viewRef.set v
+    FlareOperator.K8s.Bridge.windowScopeRef.set
+      (bindScope none v "me" (← IO.monoMsNow) [(1, 1, "demoting", "p1-a1-0")])
   -- a proven view: the fence answers held with NO API call (no kubectl in a unit run: a call would fail)
-  viewRef.set (apply fresh "me" .renewed now 15000 4)
-  let held ← FlareOperator.K8s.Bridge.holdLeaseNow "no-such-lease" "no-ns" "me"
+  setView (renewedU fresh now 4 "uid-1")
+  let held ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [(1, 1, "demoting", "p1-a1-0")]
   r := r ++ [("bridge: a standing view answers the fence without an API call",
               (match held with | .ok true => true | _ => false))]
   r := r ++ [("bridge: the view's epoch is given to the handover while it stands",
-              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me") == some 4)]
+              (← FlareOperator.K8s.Bridge.leaseViewEpoch "me" [(1, 1, "demoting", "p1-a1-0")]) == some 4)]
   -- a window needs more: a view with 9 s left does not stand for a fence of a 2 s window + 8 s
-  viewRef.set (apply fresh "me" .renewed (now - 6000) 15000 4)
+  setView (renewedU fresh (now - 6000) 4 "uid-1")
   r := r ++ [("bridge: a view with 9 s left stands for one action and not for a window's start (8 s + 2 s)",
-              (← FlareOperator.K8s.Bridge.leaseViewStands "me") && !(← FlareOperator.K8s.Bridge.leaseViewStands "me" 2000))]
+              (← FlareOperator.K8s.Bridge.leaseViewStands "me" [(1, 1, "demoting", "p1-a1-0")]) && !(← FlareOperator.K8s.Bridge.leaseViewStands "me" [(1, 1, "demoting", "p1-a1-0")] 2000))]
   -- unproven: the fence does not answer held from it (it reads and renews itself; no cluster here: not held)
-  viewRef.set (apply (apply fresh "me" .renewed now 15000 4) "me" .failed now 15000 0)
-  let h2 ← FlareOperator.K8s.Bridge.holdLeaseNow "no-such-lease" "no-ns" "me"
+  setView (apply (renewedU fresh now 4 "uid-1") "me" .failed now 15000 0)
+  let h2 ← FlareOperator.K8s.Bridge.leaseFenceWindow "no-such-lease" "no-ns" "me" [(1, 1, "demoting", "p1-a1-0")]
   r := r ++ [("bridge: after a failed renew the view does not stand and the fence is not held without its own proof",
               (match h2 with | .ok true => false | _ => true))]
   -- lost: the fence is never held from the view
-  viewRef.set (apply (renewedAt fresh now 4) "me" .otherHolder now 15000 0)
-  r := r ++ [("bridge: a lost view stands for nothing", !(← FlareOperator.K8s.Bridge.leaseViewStands "me"))]
+  setView (apply (renewedU fresh now 4 "uid-1") "me" .otherHolder now 15000 0)
+  r := r ++ [("bridge: a lost view stands for nothing", !(← FlareOperator.K8s.Bridge.leaseViewStands "me" [(1, 1, "demoting", "p1-a1-0")]))]
   -- the keeper's calls beside an open window are counted, not rounds
   FlareOperator.WindowApiLog.openWindow
   FlareOperator.WindowApiLog.noteKeeperCall
@@ -162,26 +169,27 @@ def resultsIO : IO (List (String × Bool)) := do
   -- the status write's proof (Issue flare-window-leaseview-cas)
   let B := FlareOperator.K8s.Bridge.leaseViewCasBefore
   let K := FlareOperator.K8s.Bridge.leaseViewCasKept
-  viewRef.set (renewedU fresh now 4 "uid-1")
+  setView (renewedU fresh now 4 "uid-1")
   r := r ++ [("bridge cas: a standing view with a UID is the proof before the CAS, without an API call (epoch and UID)",
-              (← B "me" none) == some (4, "uid-1") && (← B "me" (some 4)) == some (4, "uid-1") && (← B "me" (some 3)) == none)]
+              (← B "me" [(1, 1, "demoting", "p1-a1-0")] none) == some (4, "uid-1") && (← B "me" [(1, 1, "demoting", "p1-a1-0")] (some 4)) == some (4, "uid-1") && (← B "me" [(1, 1, "demoting", "p1-a1-0")] (some 3)) == none)]
   r := r ++ [("bridge cas: kept after the CAS at the same epoch and UID",
-              (← K "me" (4, "uid-1")) && !(← K "me" (3, "uid-1")) && !(← K "me" (4, "uid-2")))]
-  viewRef.set (renewedU fresh (now - 6000) 4 "uid-1")
+              (← K "me" [(1, 1, "demoting", "p1-a1-0")] (4, "uid-1")) && !(← K "me" [(1, 1, "demoting", "p1-a1-0")] (3, "uid-1")) && !(← K "me" [(1, 1, "demoting", "p1-a1-0")] (4, "uid-2")))]
+  setView (renewedU fresh (now - 6000) 4 "uid-1")
   r := r ++ [("bridge cas: with 9 s left the view is the proof before the CAS and is kept after it",
-              (← B "me" none).isSome && (← K "me" (4, "uid-1")))]
-  viewRef.set (renewedU fresh (now - 7500) 4 "uid-1")
+              (← B "me" [(1, 1, "demoting", "p1-a1-0")] none).isSome && (← K "me" [(1, 1, "demoting", "p1-a1-0")] (4, "uid-1")))]
+  setView (renewedU fresh (now - 7500) 4 "uid-1")
   r := r ++ [("bridge cas: with 7.5 s left (the edge of expiry) the status write gets no proof from the view",
-              (← B "me" none) == none && !(← K "me" (4, "uid-1")))]
-  viewRef.set (renewedU fresh (now - 8500) 4 "uid-1")
+              (← B "me" [(1, 1, "demoting", "p1-a1-0")] none) == none && !(← K "me" [(1, 1, "demoting", "p1-a1-0")] (4, "uid-1")))]
+  setView (renewedU fresh (now - 8500) 4 "uid-1")
   r := r ++ [("bridge cas: with 6.5 s left (the keeper stopped) the status write gets no proof from the view: it reads the lease",
-              (← B "me" none) == none && !(← K "me" (4, "uid-1")))]
-  viewRef.set (apply (renewedU fresh now 4 "uid-1") "me" .failed now 15000 0)
+              (← B "me" [(1, 1, "demoting", "p1-a1-0")] none) == none && !(← K "me" [(1, 1, "demoting", "p1-a1-0")] (4, "uid-1")))]
+  setView (apply (renewedU fresh now 4 "uid-1") "me" .failed now 15000 0)
   r := r ++ [("bridge cas: after a refused / failed renew (the seam `fail`, a stalled keeper) the view gives no proof",
-              (← B "me" none) == none && !(← K "me" (4, "uid-1")))]
-  viewRef.set (apply (renewedU fresh now 4 "uid-1") "me" .otherHolder now 15000 0)
-  r := r ++ [("bridge cas: a lost view (a takeover) gives no proof", (← B "me" none) == none && !(← K "me" (4, "uid-1")))]
+              (← B "me" [(1, 1, "demoting", "p1-a1-0")] none) == none && !(← K "me" [(1, 1, "demoting", "p1-a1-0")] (4, "uid-1")))]
+  setView (apply (renewedU fresh now 4 "uid-1") "me" .otherHolder now 15000 0)
+  r := r ++ [("bridge cas: a lost view (a takeover) gives no proof", (← B "me" [(1, 1, "demoting", "p1-a1-0")] none) == none && !(← K "me" [(1, 1, "demoting", "p1-a1-0")] (4, "uid-1")))]
   viewRef.set {}
+  FlareOperator.K8s.Bridge.unbindWindow
   return r
 
 -- ═══ the status write's lease proof from the view (Issue flare-window-leaseview-cas) ═══

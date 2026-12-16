@@ -90,14 +90,14 @@ structure HoCtx where
   crName : String
   ns : String
   stateRef : IO.Ref FlareClusterState
-  publish : String → IO Bool
+  publish : List LeaseView.ScopeEntry → String → IO Bool
   commitPromote : Option (String × String) → FlareClusterState → IO Bool
   route : IO Unit
   renew : IO Bool
-  publishTo : String → List String → IO Bool
+  publishTo : List LeaseView.ScopeEntry → String → List String → IO Bool
   leaseName : String
   identity : String
-  prewarm : IO Unit
+  prewarm : List LeaseView.ScopeEntry → IO Unit
   winCommit : WinCommitReq → IO Bool
   contOn : Bool
   winOn : Bool
@@ -107,6 +107,13 @@ structure HoCtx where
   rebaseRef : IO.Ref (Option Handover.Ledger)
   epochKnownRef : IO.Ref (Option Nat)
   casInFlightRef : IO.Ref (Option Handover.Entry)
+
+/-- Bind the keeper view's window scope to the entries a status write has just made durable (or the
+    tick holds now): the window's own fences (V1 publish, status writes, V2 publish) take the view
+    from the moment the entry that opens the window is persisted, not at the next 100 ms step. With
+    no open entry (one in `demoting` or later, whichever sequence made it) there is no scope and every fence reads the lease. -/
+def hoBindWindow (identity : String) (entries : List Handover.Entry) : IO Unit :=
+  Bridge.bindWindow identity (hoScopeEntries entries)
 
 /-- What one tick of the fast loop holds fixed while its entries are stepped. -/
 structure HoTick where
@@ -243,7 +250,10 @@ def hoCasSaveInner (hc : HoCtx) (l : Handover.Ledger) (x : Handover.Entry) : IO 
   let seen ← leaseSeenRef.get
   let knownEp ← epochKnownRef.get
   let sig ← Sigterm.requested
-  let viewBefore ← Bridge.leaseViewCasBefore identity knownEp
+  -- the view proves only for the handover this write is of, at the phase it is durable in
+  let durableEntries := (← handoverDurableRef.get).entries.filter (·.partition == x.partition)
+  let caller := hoScopeEntries durableEntries
+  let viewBefore ← Bridge.leaseViewCasBefore identity caller knownEp
   -- the reading stands in only while this operator holds, the epoch is the one the window's
   -- writes were made under, and the time left (minus skew and margin) exceeds the CAS bound
   let l1r : Option (Except String Bridge.LeaseInfo) ← match viewBefore with
@@ -274,9 +284,12 @@ def hoCasSaveInner (hc : HoCtx) (l : Handover.Ledger) (x : Handover.Entry) : IO 
   | .error why => no why
   | .ok (ep, bound) =>
       do
-        let stamp := fun (y : Handover.Entry) => if HandoverDrive.guarded true y then { y with leaderEpoch := ep } else y
+        -- the ledger ranks leaders by the monotone leadership generation; `ep` (the Lease's
+        -- transitions) stays the tenure the lease checks compare
+        let lep ← Bridge.ledgerEpochNow ep
+        let stamp := fun (y : Handover.Entry) => if HandoverDrive.guarded true y then { y with leaderEpoch := lep } else y
         casInFlightRef.set (some (stamp x))
-        let casRes ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } ep bound
+        let casRes ← Bridge.casHandovers crName ns (stamp x) { entries := l.entries.map stamp } lep bound
         casInFlightRef.set none
         match casRes with
         | .error err =>
@@ -325,7 +338,7 @@ def hoCasSaveInner (hc : HoCtx) (l : Handover.Ledger) (x : Handover.Entry) : IO 
           -- bound + the API upper bound + skew + margin) at the same epoch and Lease UID as
           -- before the CAS; otherwise the lease is read as before and that answer decides
           let kept ← match viewBefore with
-            | some pb => Bridge.leaseViewCasKept identity pb
+            | some pb => Bridge.leaseViewCasKept identity caller pb
             | none => pure false
           if kept then
             epochRef.set ep
@@ -403,7 +416,11 @@ def hoDurable (hc : HoCtx) (led out : Handover.Ledger) (x : Handover.Entry) : IO
     IO.eprintln s!"[flare-operator] TEST SEAM: the {x.phase} status write of p{x.partition} {if doWrite then "was performed and is reported as failed (ambiguous)" else "is refused (unpersisted)"} (FLARE_TEST_STATUS_WRITE_FAIL_FILE); its {x.phase} step is NOT taken this tick"
     pure false
   else
-  if HandoverDrive.guarded contOn x then hoCasSave hc l x else
+  if HandoverDrive.guarded contOn x then do
+    let ok ← hoCasSave hc l x
+    if ok then hoBindWindow hc.identity l.entries
+    pure ok
+  else
   -- TEST SEAM (FLARE_TEST_HANDOVER_SAVE_FAIL_FILE, unset in
   -- production): while the named file exists in this container, the
   -- save fails as an API error would (node-ops-switch-*-savefail)
@@ -464,6 +481,7 @@ def hoPersist (hc : HoCtx) (l : Handover.Ledger) : IO Bool := do
   match saved with
   | .ok _ =>
     handoverDirtyRef.set false
+    hoBindWindow hc.identity l.entries
     let pend ← pendingCloseRef.modifyGet fun p => (p, [])
     for ln in pend do IO.eprintln ln
     pure true
@@ -633,7 +651,7 @@ def hoReads (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (ac : HoAcc) (e 
   -- (a write that finds no reading < 1.5 s old reads it itself; none while the keeper's view stands)
   let leaseTask ← if HandoverDrive.leasePrefetch contOn e
       -- the keeper's view stands for the write's lease proof (LeaseView): no reading is needed
-      && (← Bridge.leaseViewCasBefore identity (← epochKnownRef.get)).isNone
+      && (← Bridge.leaseViewCasBefore identity (hoScopeEntries [e]) (← epochKnownRef.get)).isNone
       && !(← do
         -- a reading the write would reuse needs no second one beside the reads
         match ← leaseSeenRef.get with
@@ -1129,7 +1147,7 @@ def hoPrepare (hc : HoCtx) (tk : HoTick) (rd : HoRd) (sp : HoStep) : IO HoStep :
     -- confirmed before the first request that changes anything.
     let written : IO Bool := pure true
     let prepared ← stepTimed s!"HANDOVER p{e.partition}" "continuation prepare (all)" <| continuationPrepare ns st e1 pods repairDests now (e.demotedMs + cfg.handoverMs + HandoverDrive.pendingGraceMs) written
-      (do match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceNow leaseName ns identity) with | .ok held => pure held | .error _ => pure false) leaseName identity
+      (do match ← WindowApiLog.bounded "lease fence" (.error "deadline") (Bridge.leaseFenceWindow leaseName ns identity (hoScopeEntries [e1])) with | .ok held => pure held | .error _ => pure false) leaseName identity
     -- the write is awaited whatever the prepare returned (a path that
     -- sent nothing may not have reached it); a write not confirmed drops
     -- the result: the entry stays as it was
@@ -1334,7 +1352,7 @@ def hoSendTargeted (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoS
               go := false
               if sendNow then
                 let n0 ← targetedSendCountRef.get
-                okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo "handover (prepared replicas)" targets
+                okSend ← stepTimed s!"HANDOVER p{e.partition}" "targeted V2 send" <| publishTo (hoScopeEntries [e1]) "handover (prepared replicas)" targets
                 v2CrashPoint "after-targeted-publish"
                 let v2Now := e1.v2.getD 0
                 -- started with V2 itself: a send that started with another
@@ -1835,7 +1853,8 @@ def hoFinish (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) (
     transit := true
   -- the leader epoch the guarded write carried (casSave stamps it too)
   let ep ← epochRef.get
-  let e2 := if ep > 0 && HandoverDrive.guarded contOn e2 then { e2 with leaderEpoch := ep } else e2
+  let lep ← Bridge.ledgerEpochNow ep
+  let e2 := if ep > 0 && HandoverDrive.guarded contOn e2 then { e2 with leaderEpoch := lep } else e2
   out := { entries := out.entries ++ [e2] }
   return { ac with out := out, transit := transit, closeLines := closeLines, rbOpen := rbOpen, discardDue := discardDue }
 
@@ -1923,7 +1942,7 @@ def hoArmedRetry (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (out0 led0 : Handover.L
             commits := commits ++ [(p, v)]
         if !commits.isEmpty then
           confirmed ← withOwnSends (commits.filterMap fun (p, v) =>
-              (out.entries.find? (·.partition == p)).map fun y => (y.successor, v)) (publish "handover")
+              (out.entries.find? (·.partition == p)).map fun y => (y.successor, v)) (publish (hoScopeEntries out.entries) "handover")
           -- the same evidence as for the first send: a retried map counts
           -- as sent when every pod confirmed it or the successor's reading
           -- does not say it missed it
@@ -2026,7 +2045,11 @@ def hoTickEnd (hc : HoCtx) (tk : HoTick) (ac : HoAcc) : IO (HoAcc × Bool) := do
     -- the lease reading, the persisted map and the pod list are taken before
     -- the window opens whichever sequence this is (V1 is the first send
     -- that takes effect on a pod; nothing here does)
-    if !v1Sent.isEmpty then prewarm
+    -- the scope stands from here (the entry that opens the window is durable): the prewarm's
+    -- fence, the V1 publish and the window's status writes answer from the keeper view
+    hoBindWindow hc.identity out.entries
+    if !v1Sent.isEmpty && !(← Bridge.windowScopeBound) then Bridge.noteScopeAbsent "V1 prewarm"
+    if !v1Sent.isEmpty then prewarm (hoScopeEntries out.entries)
     -- (a) the participants the handover was decided for are the pods the list taken just before V1 shows
     if !v1Sent.isEmpty then
       windowHintBeforeV1 (v1Sent.filterMap fun (p, _) => out.entries.find? (·.partition == p))
@@ -2048,7 +2071,7 @@ def hoTickEnd (hc : HoCtx) (tk : HoTick) (ac : HoAcc) : IO (HoAcc × Bool) := do
     -- successor out, and the round waits for the live map to advance
     let dropDir ← if armedSends.isEmpty then pure none else
       armedDropArm (armedSends.filterMap fun (p, _) => out.entries.find? (·.partition == p) |>.map (·.successor))
-    let confirmed0 ← withRequired required (withOwnSends ownSends (publish "handover"))
+    let confirmed0 ← withRequired required (withOwnSends ownSends (publish (hoScopeEntries out.entries) "handover"))
     if !armedSends.isEmpty then v2CrashPoint "after-full-publish"
     let mut confirmed := confirmed0
     if let some dir := dropDir then

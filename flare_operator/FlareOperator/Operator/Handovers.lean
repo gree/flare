@@ -35,10 +35,10 @@ set_option maxRecDepth 2048 in
     can outlast a lease period: it must not starve the leader loop's
     renewal). -/
 def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
-    (repairLed : ReplicaRepair.Ledger) (publish : String → IO Bool)
+    (repairLed : ReplicaRepair.Ledger) (publish : List LeaseView.ScopeEntry → String → IO Bool)
     (commitPromote : Option (String × String) → FlareClusterState → IO Bool)
-    (route : IO Unit) (renew : IO Bool) (publishTo : String → List String → IO Bool)
-    (leaseName identity : String) (prewarm : IO Unit) (winCommit : WinCommitReq → IO Bool) : IO (List String) := do
+    (route : IO Unit) (renew : IO Bool) (publishTo : List LeaseView.ScopeEntry → String → List String → IO Bool)
+    (leaseName identity : String) (prewarm : List LeaseView.ScopeEntry → IO Unit) (winCommit : WinCommitReq → IO Bool) : IO (List String) := do
   let contOn ← historyContinuationOn
   -- the 100 ms window's sequence (off unless FLARE_OPERATOR_HANDOVER_WINDOW=on; needs the continuation)
   let winOn := contOn && WindowProto.windowEnabled (← IO.getEnv "FLARE_OPERATOR_HANDOVER_WINDOW")
@@ -220,6 +220,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let tk : HoTick := { now := now, pods := pods, led := acc.led, repairDests := repairDests, bound := bound }
     acc := { acc with out := {}, transit := false, sent := false, v1Sent := [], v2Sent := [], vbSent := [], armedSends := [], ownSends := [], discardDue := [], deferredV2 := [] }
     prewarmIssuedRef.modify (·.filter fun (p, k, _) => tk.led.entries.any fun e => e.partition == p && e.successor == k && e.phase == .requested)
+    -- the keeper's lease view stands only inside the master-absent window, bound to the durable
+    -- handover entries (partition, attempt, phase, hid) that are in one and to the tenure; with
+    -- no window entry there is no scope and every fence reads the lease (LeaseView.Scope)
+    hoBindWindow hc.identity tk.led.entries
     for e in tk.led.entries do
       let st ← stateRef.get
       let (a1, r1) ← hoTakeover hc tk acc e
@@ -255,8 +259,10 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     let (aT, stop) ← hoTickEnd hc tk acc
     acc := aT
     if stop then
+      Bridge.unbindWindow
       return Handover.blockedKeys acc.out ++ Handover.drainHeldKeys acc.out cfg ++ (← frozen acc.out)
     if !acc.transit || now >= bound then break
+  Bridge.unbindWindow
   handoverRef.set acc.out
   handoverActiveRef.set (acc.out.entries.any fun e => e.phase != .aborted)
   return Handover.blockedKeys acc.out ++ Handover.drainHeldKeys acc.out cfg ++ (← frozen acc.out)

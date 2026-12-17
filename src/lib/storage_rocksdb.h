@@ -467,6 +467,10 @@ protected:
 	AtomicCounter _blob_gc_busy;
 	// steps refused because the data dir's free space was below the floor
 	AtomicCounter _blob_gc_low_space;
+	// SetOptions calls of the blob GC steps and passes
+	AtomicCounter _blob_gc_set_options;
+	// a pass holds force_threshold / age_cutoff at 1.0 (see blob_gc_compact_step)
+	bool _blob_gc_pass_open;
 	int64_t _blob_gc_space_avail_for_test;		// -1 = none (the real statvfs)
 	uint64_t _blob_gc_space_capacity_for_test;
 	int64_t _blob_gc_step_need_for_test;		// -1 = none (estimated from the pick)
@@ -1040,7 +1044,22 @@ public:
 	// before they go, and a local backup checkpoint hardlinks them until the
 	// next backup (live on a tmpfs cluster, a pass right after a backup: the
 	// master 5.3G -> 7.7G of 8G). min_free_percent 0 turns the check off.
-	int blob_gc_compact_step(double min_ratio, uint64_t min_garbage_bytes, int min_free_percent = 0);
+	//
+	// hold_options: the step leaves blob_garbage_collection_force_threshold
+	// and _age_cutoff set to 1.0 after it (it sets them if no pass holds them
+	// yet), and the steps after it, which find them held, do not set them
+	// again. A caller that passes it must call blob_gc_pass_end when the pass
+	// is over, on every path. Without it (the default) a step sets the two
+	// options and restores them itself, if no pass holds them. Each SetOptions
+	// stops every set for the duration of RocksDB's OPTIONS file write.
+	int blob_gc_compact_step(double min_ratio, uint64_t min_garbage_bytes, int min_free_percent = 0, bool hold_options = false);
+	// ends a pass: puts the two options back if a step held them. false when
+	// that failed (they stay held, the next call tries again; logged).
+	bool blob_gc_pass_end();
+	// SetOptions calls the blob GC steps have made (set and restore)
+	uint64_t get_blob_gc_set_options_calls()  { return this->_blob_gc_set_options.fetch(); }
+	// true while a pass holds the two options set
+	bool blob_gc_options_held()               { return __atomic_load_n(&this->_blob_gc_pass_open, __ATOMIC_ACQUIRE); }
 	// SSTs (L1 and below) that reference a blob file: the steps of one pass
 	// (each step moves the SST it compacts to the end of the order)
 	int blob_referencing_ssts();
@@ -1255,6 +1274,7 @@ private:
 	// was taken by another compaction (gone, or being compacted)
 	// also the most the step compacting it can write (need, bytes)
 	bool _blob_gc_pick(std::string& name, int& level_out, uint64_t& oldest, uint64_t& need);
+	rocksdb::Status _blob_gc_restore_options();
 	bool _blob_gc_pick_taken(const std::string& name);
 public:
 	/**

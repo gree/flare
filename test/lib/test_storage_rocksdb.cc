@@ -3689,6 +3689,104 @@ void test_blob_gc_compact_step_reclaims_garbage_gc_left() {
 	cut_remove_path(dir, NULL);
 }
 
+// Every SetOptions stops all sets while RocksDB writes its OPTIONS file
+// (RocksDB 8.3.2 DBImpl::WriteOptionsFile enters the write thread), so a
+// pass sets blob_garbage_collection_force_threshold / _age_cutoff once with
+// its first step (hold_options) and puts them back once (blob_gc_pass_end),
+// and a step on its own still sets and restores them itself: the number of
+// SetOptions calls is the evidence, with the data and the one-SST steps
+// unchanged. The options go back on every way out: a busy step, a failed
+// step, a pass_end called twice, a pass_end that comes after close.
+void test_blob_gc_pass_sets_options_once_and_restores_them() {
+	const char* dir = "tmp_rocksdb_blob_gc_pass_options";
+	cut_remove_path(dir, NULL);
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->set_blob_gc(false);
+	s->set_target_file_size_for_test(1024);
+	s->open();
+	const int keys = 200;
+	const string cold(8192, 'c');
+	for (int k = 0; k < 3 * keys; k++) {
+		cut_assert_equal_int(0, storage_set_string(s, "c" + std::to_string(k), cold));
+	}
+	for (int round = 0; round < 8; round++) {
+		for (int k = 0; k < keys; k++) {
+			cut_assert_equal_int(0, storage_set_string(s, "h" + std::to_string(k), cold));
+		}
+		cut_assert_equal_int(0, s->flush_for_test());
+		cut_assert_equal_int(0, s->compact_for_test());
+	}
+	s->close();
+	s->set_blob_gc(true);
+	s->open();
+	const int pass = s->blob_referencing_ssts();
+	cut_assert_operator(pass, >=, 3);
+	cut_assert_equal_int(0, static_cast<int>(s->get_blob_gc_set_options_calls()));
+	cut_assert_false(s->blob_gc_options_held());
+
+	// nothing to do: the options are not touched (below the thresholds, no pass starts)
+	cut_assert_equal_int(0, s->blob_gc_compact_step(1.01, 0, 0, true));
+	cut_assert_equal_int(0, static_cast<int>(s->get_blob_gc_set_options_calls()));
+	cut_assert_false(s->blob_gc_options_held());
+	// pass_end with nothing held does nothing
+	cut_assert_true(s->blob_gc_pass_end());
+	cut_assert_equal_int(0, static_cast<int>(s->get_blob_gc_set_options_calls()));
+
+	// a step on its own: one set and one restore, nothing held
+	cut_assert_equal_int(1, s->blob_gc_compact_step(0.0, 0));
+	cut_assert_equal_int(2, static_cast<int>(s->get_blob_gc_set_options_calls()));
+	cut_assert_false(s->blob_gc_options_held());
+
+	// a pass: the first step sets and holds, a busy step and the next steps
+	// find them held, pass_end restores: 2 calls for the whole pass
+	cut_assert_equal_int(1, s->blob_gc_compact_step(0.0, 0, 0, true));
+	cut_assert_equal_int(3, static_cast<int>(s->get_blob_gc_set_options_calls()));
+	cut_assert_true(s->blob_gc_options_held());
+	s->set_blob_gc_abort_once_for_test();
+	cut_assert_equal_int(2, s->blob_gc_compact_step(0.0, 0, 0, true));
+	cut_assert_true(s->blob_gc_options_held());
+	int steps = 1;
+	for (int i = 0; i < pass + 2 && steps < pass; i++) {
+		int r = s->blob_gc_compact_step(0.0, 0, 0, true);
+		cut_assert_operator(r, >=, 1);
+		if (r == 1) {
+			steps++;
+		}
+	}
+	// a failed step in the pass (seam: CompactFiles answers IOError): counted, the options stay held
+	s->set_blob_gc_abort_once_for_test(true);
+	cut_assert_equal_int(-1, s->blob_gc_compact_step(0.0, 0, 0, true));
+	cut_assert_true(s->blob_gc_options_held());
+	cut_assert_equal_int(3, static_cast<int>(s->get_blob_gc_set_options_calls()));
+	cut_assert_equal_int(1, static_cast<int>(s->get_blob_gc_compact_errors()));
+	cut_assert_true(s->blob_gc_pass_end());
+	cut_assert_false(s->blob_gc_options_held());
+	cut_assert_equal_int(4, static_cast<int>(s->get_blob_gc_set_options_calls()));
+	// pass_end again: nothing to put back
+	cut_assert_true(s->blob_gc_pass_end());
+	cut_assert_equal_int(4, static_cast<int>(s->get_blob_gc_set_options_calls()));
+
+	// after the pass a step on its own sets and restores again
+	cut_assert_equal_int(1, s->blob_gc_compact_step(0.0, 0));
+	cut_assert_equal_int(6, static_cast<int>(s->get_blob_gc_set_options_calls()));
+	cut_assert_false(s->blob_gc_options_held());
+
+	// the data is unchanged and a held pass that is closed over holds nothing
+	cut_assert_equal_int(4 * keys, static_cast<int>(s->count()));
+	string out;
+	cut_assert_equal_int(0, storage_get_string(s, "h7", out));
+	cut_assert_equal_string(cold.c_str(), out.c_str());
+	cut_assert_equal_int(1, s->blob_gc_compact_step(0.0, 0, 0, true));
+	cut_assert_true(s->blob_gc_options_held());
+	s->close();
+	cut_assert_false(s->blob_gc_options_held());
+	s->open();
+	cut_assert_true(s->blob_gc_pass_end());
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // A step starts only if, after writing its largest possible output (the SST
 // and the live values of every blob file it may reference) and a margin (a
 // tenth of it and 64 MiB), at least min_free_percent of the data dir stays

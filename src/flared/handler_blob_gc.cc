@@ -82,7 +82,11 @@ int handler_blob_gc::run() {
 		// or 3 (the step's largest possible output would leave less than the
 		// free floor: the pass ends, a later check tries again, after a
 		// backup has let go of the old files).
-		int r = rdb->blob_gc_compact_step(ratio, min_bytes, min_free);
+		// The pass holds the step's two RocksDB options set for all its
+		// steps (hold_options) and puts them back once, below: a SetOptions
+		// stops every set while RocksDB writes its OPTIONS file, so two per
+		// step were two stops per step.
+		int r = rdb->blob_gc_compact_step(ratio, min_bytes, min_free, true);
 		int done = r == 1 ? 1 : 0;
 		int busy = r == 2 ? 1 : 0;
 		while ((r == 1 || r == 2) && done < pass && busy < busy_limit) {
@@ -93,7 +97,7 @@ int handler_blob_gc::run() {
 			if (ini_option_object().get_rocksdb_blob_compact_interval() < 1) {
 				break;
 			}
-			r = rdb->blob_gc_compact_step(0.0, 0, min_free);
+			r = rdb->blob_gc_compact_step(0.0, 0, min_free, true);
 			if (r == 1) {
 				done++;
 				busy = 0;
@@ -101,6 +105,8 @@ int handler_blob_gc::run() {
 				busy++;
 			}
 		}
+		// every way out of the loop above, shutdown and a SIGHUP included
+		rdb->blob_gc_pass_end();
 		this->_thread->set_state("wait");
 		this->_thread->set_op("");
 #endif

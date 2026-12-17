@@ -18,7 +18,8 @@
  *	CACHE_MB (64), WB_MB (64), MWB (3), WAL_TTL (10800), WAL_LIMIT_MB (4096), DEL_PCT (0: percent of
  *	writes that are a delete + set, which puts a record in the meta family), VB (value bytes; 0 = the
  *	90% 100 B + 10% 6 KB mix, 650 = every value 650 B, inline: no blob files), BLOB_GC_LOOP=1 (the
- *	blob GC compaction loop of flared runs beside the writers), MAXJOBS / L0_TRIG / L0_SLOW / L0_STOP /
+ *	blob GC compaction loop of flared runs beside the writers; GC_PAUSE_MS = the pause after a step,
+ *	0 = steps back to back; PASS_STEPS (200) = steps per pass, 0 = each step on its own; LONG_SET_MS (50): sets that waited longer are listed as LONGSET lines), MAXJOBS / L0_TRIG / L0_SLOW / L0_STOP /
  *	SUBCOMP (RocksDB settings tried before they are defaults), META_PIN=1 (one record in the meta
  *	family at start: it pins the WAL until max_total_wal_size flushes that family), KILL_AT_WAL_MB (with
  *	`kill`: end the run as soon as the live WAL has reached this size), FLUSH_SLEEP_MS (every flush
@@ -148,6 +149,7 @@ struct shared {
 	double read_rate;
 	vector<vector<uint32_t> > intended_us;
 	vector<vector<uint32_t> > service_us;
+	vector<vector<pair<double, double> > > long_sets;	// (end of the set, wait from its intended start in s) over LONG_SET_MS
 	vector<uint64_t> sets;
 	vector<uint32_t> read_us;
 	uint32_t poll_max_us;
@@ -203,6 +205,10 @@ void* writer(void* p) {
 		sh->service_us[a->id].push_back(static_cast<uint32_t>(min(4e9, (t1 - t0) * 1e6)));
 		sh->intended_us[a->id].push_back(static_cast<uint32_t>(min(4e9, (t1 - intended) * 1e6)));
 		sh->sets[a->id]++;
+		static const double long_ms = static_cast<double>(envu("LONG_SET_MS", 50));
+		if ((t1 - intended) * 1000.0 > long_ms) {
+			sh->long_sets[a->id].push_back(make_pair(t1, t1 - intended));
+		}
 		next += gap;
 	}
 	return NULL;
@@ -233,11 +239,22 @@ void* reader(void* p) {
 // with garbage, which keep the compaction thread busy for as long as a step runs
 void* blob_gc(void* p) {
 	shared* sh = static_cast<shared*>(p);
+	// PASS_STEPS: steps per pass, as handler_blob_gc runs them (the options are set once with the
+	// first step and put back with blob_gc_pass_end); 0 = every step on its own (set + restore each)
+	const uint64_t pass_steps = envu("PASS_STEPS", 200);
+	uint64_t in_pass = 0;
 	while (!sh->stop && now_s() < sh->t_end) {
-		int r = sh->s->blob_gc_compact_step(0.0, 0, 0);
+		int r = sh->s->blob_gc_compact_step(0.0, 0, 0, pass_steps > 0);
 		if (r == 1) sh->gc_steps++;
-		usleep(r == 1 ? 1000 * 1000 : 5 * 1000 * 1000);
+		if (pass_steps > 0 && (r != 1 || ++in_pass >= pass_steps)) {
+			sh->s->blob_gc_pass_end();
+			in_pass = 0;
+		}
+		// GC_PAUSE_MS: the pause after a step (0 = steps back to back)
+		const uint64_t pause_ms = envu("GC_PAUSE_MS", r == 1 ? 1000 : 5000);
+		usleep(static_cast<useconds_t>(pause_ms * 1000));
 	}
+	sh->s->blob_gc_pass_end();
 	return NULL;
 }
 
@@ -352,6 +369,7 @@ int main(int argc, char** argv) {
 		sh.polls = 0;
 		sh.intended_us.resize(sh.threads);
 		sh.service_us.resize(sh.threads);
+		sh.long_sets.resize(sh.threads);
 		sh.sets.assign(sh.threads, 0);
 		vector<pthread_t> th(sh.threads);
 		vector<targ> ta(sh.threads);
@@ -435,6 +453,14 @@ int main(int argc, char** argv) {
 			(unsigned long long)stat_of(st, "rocksdb_cf_default_stall_memtable_delays_total"), (unsigned long long)stat_of(st, "rocksdb_cf_default_stall_memtable_stops_total"),
 			(unsigned long long)stat_of(st, "rocksdb_cf_default_stall_compaction_delays_total"), (unsigned long long)stat_of(st, "rocksdb_cf_default_stall_compaction_stops_total"),
 			(unsigned long long)(stat_of(st, "rocksdb_write_stall_micros_total") / 1000), (unsigned long long)max_l0, max_pending / 1e9);
+		// every set that waited more than LONG_SET_MS (default 50), as epoch seconds (the same clock as BLOB_GC_TRACE),
+		// to be matched with the timestamps of a GC step's phases (BLOB_GC_TRACE in the library, when built in)
+		for (int i = 0; i < sh.threads; i++) {
+			for (size_t j = 0; j < sh.long_sets[i].size(); j++) {
+				printf("LONGSET end_epoch=%.3f wait_ms=%.1f thread=%d\n", sh.long_sets[i][j].first,
+					sh.long_sets[i][j].second * 1000.0, i);
+			}
+		}
 		printf("SUMMARY blob_gc_steps=%llu\n", (unsigned long long)sh.gc_steps);
 		printf("SUMMARY live_wal bound_mb=%llu peak_mb=%.0f peak_files=%llu at_s=%.1f peak_over_bound=%.2f (20 ms samples of rocksdb_live_wal_bytes; 1 s max %.0f MB)\n",
 			(unsigned long long)envu("WAL_MB", 16), sh.max_live_wal / 1048576.0, (unsigned long long)sh.max_live_files, sh.t_max_live,

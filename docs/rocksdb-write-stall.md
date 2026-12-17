@@ -72,6 +72,18 @@ being late). 150 s per run. The production rate is ~75 sets/s per master; 10x is
 * The blob GC loop with no thresholds (`blob_gc_compact_step(0, 0, 0)` back to back, 750/s)
   paused sets for 0.3-0.7 s (p99 270-380 ms) at every bound, with no stall counted
   (`SetOptions` / `CompactFiles`): a separate cause, not changed here.
+  Found afterwards (RocksDB 8.3.2, `BLOB_GC_LOOP=1 GC_PAUSE_MS=0`, per-phase timestamps matched
+  to the long sets): it is `SetOptions`. `DBImpl::SetOptions` persists the OPTIONS file with
+  `WriteOptionsFile(need_enter_write_thread = true)`, so every set waits for the file's
+  writes, fsyncs and the directory's; a step made two calls. `CompactFiles` of the same step
+  (100-700 ms) stopped no set, and nothing takes `_mutex_wholelock` for write while the loop
+  runs (the write side is only the durable-count admin calls). A pass now sets the two options
+  once with its first step and puts them back once (`blob_gc_pass_end`): 2 calls per pass
+  instead of 2 per step. A range compaction (`CompactRange` with the per-call blob GC options,
+  no `SetOptions`) was tried and rejected: it pushes the SST's key range through every level
+  below (52-68 s per step against 0.1-0.4 s). What is left is the two calls per pass: on a
+  disk with a 100 ms fsync each stops sets for ~200 ms (max 202-207 ms, under the 2 s line,
+  over the 100 ms target); `test/experiments/write_stall_bench.cc` (`PASS_STEPS`, `LONG_SET_MS`).
 
 ## (b) Replay after kill -9 (open time)
 

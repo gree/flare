@@ -189,6 +189,8 @@ storage_rocksdb::storage_rocksdb(
 	_blob_gc_compact_errors(0),
 	_blob_gc_busy(0),
 	_blob_gc_low_space(0),
+	_blob_gc_set_options(0),
+	_blob_gc_pass_open(false),
 	_blob_gc_space_avail_for_test(-1),
 	_blob_gc_space_capacity_for_test(0),
 	_blob_gc_step_need_for_test(-1),
@@ -2664,6 +2666,8 @@ int storage_rocksdb::close() {
 
 	this->_write_count_record();
 	this->_close_db();
+	// the options a pass held went with the DB; the next open starts from its own
+	__atomic_store_n(&this->_blob_gc_pass_open, false, __ATOMIC_RELEASE);
 
 	log_debug("storage close", 0);
 	this->_open = false;
@@ -7040,7 +7044,7 @@ std::vector<std::pair<std::string, uint64_t> > storage_rocksdb::write_stall_stat
 	return out;
 }
 
-int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage_bytes, int min_free_percent) {
+int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage_bytes, int min_free_percent, bool hold_options) {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 	if (this->_db == NULL || this->_corrupted || !this->_blob_gc) {
 		pthread_rwlock_unlock(&this->_mutex_wholelock);
@@ -7107,9 +7111,27 @@ int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage
 	// and compact them alongside, so the force threshold is 1.0 (off) for the
 	// same call; an automatic compaction that starts meanwhile relocates all
 	// its blobs, which costs work, not data. Both go back afterwards.
-	rocksdb::Status st = this->_db->SetOptions(this->_cf_default,
-		{{"blob_garbage_collection_force_threshold", "1.0"},
-		 {"blob_garbage_collection_age_cutoff", "1.0"}});
+	//
+	// SetOptions is not free for the writers: RocksDB 8.3.2 persists the
+	// OPTIONS file inside the write thread (DBImpl::WriteOptionsFile enters
+	// it unbatched), so every set waits for the file's writes, its fsyncs
+	// and the directory's, twice per step (measured: sets stop for as long as
+	// the call, which is some fsyncs; a CompactFiles of the same step stops
+	// none). A pass therefore sets the two options once, with its first
+	// step (hold_options), and puts them back once, with blob_gc_pass_end;
+	// the steps in between find them set. A step without hold_options, with
+	// no pass open, sets and restores them itself.
+	const bool pass_open = __atomic_load_n(&this->_blob_gc_pass_open, __ATOMIC_ACQUIRE);
+	rocksdb::Status st;
+	if (!pass_open) {
+		this->_blob_gc_set_options.incr();
+		st = this->_db->SetOptions(this->_cf_default,
+			{{"blob_garbage_collection_force_threshold", "1.0"},
+			 {"blob_garbage_collection_age_cutoff", "1.0"}});
+		if (st.ok() && hold_options) {
+			__atomic_store_n(&this->_blob_gc_pass_open, true, __ATOMIC_RELEASE);
+		}
+	}
 	bool restored = true;
 	if (st.ok()) {
 		rocksdb::CompactionOptions co;
@@ -7122,18 +7144,14 @@ int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage
 		} else {
 			st = this->_db->CompactFiles(co, this->_cf_default, {pick_name}, pick_level);
 		}
-		char cutoff[32], force[32];
-		snprintf(cutoff, sizeof(cutoff), "%g", this->_options.blob_garbage_collection_age_cutoff);
-		snprintf(force, sizeof(force), "%g", this->_options.blob_garbage_collection_force_threshold);
-		rocksdb::Status rs = this->_db->SetOptions(this->_cf_default,
-			{{"blob_garbage_collection_age_cutoff", cutoff},
-			 {"blob_garbage_collection_force_threshold", force}});
-		if (!rs.ok()) {
-			restored = false;
-			log_err("blob GC compaction: restoring blob_garbage_collection_age_cutoff %s / force_threshold %s failed: %s",
-				cutoff, force, rs.ToString().c_str());
-			if (st.ok()) {
-				st = rs;
+		// held by a pass: the pass puts them back (blob_gc_pass_end)
+		if (!__atomic_load_n(&this->_blob_gc_pass_open, __ATOMIC_ACQUIRE)) {
+			rocksdb::Status rs = this->_blob_gc_restore_options();
+			if (!rs.ok()) {
+				restored = false;
+				if (st.ok()) {
+					st = rs;
+				}
 			}
 		}
 		// A compaction RocksDB runs on its own can be in the way between the
@@ -7169,6 +7187,39 @@ int storage_rocksdb::blob_gc_compact_step(double min_ratio, uint64_t min_garbage
 		pick_name.c_str(), pick_level, (unsigned long long)pick_oldest,
 		(unsigned long long)garbage, (unsigned long long)total);
 	return 1;
+}
+
+// the two options a step sets, back to the column family's own values
+rocksdb::Status storage_rocksdb::_blob_gc_restore_options() {
+	char cutoff[32], force[32];
+	snprintf(cutoff, sizeof(cutoff), "%g", this->_options.blob_garbage_collection_age_cutoff);
+	snprintf(force, sizeof(force), "%g", this->_options.blob_garbage_collection_force_threshold);
+	this->_blob_gc_set_options.incr();
+	rocksdb::Status rs = this->_db->SetOptions(this->_cf_default,
+		{{"blob_garbage_collection_age_cutoff", cutoff},
+		 {"blob_garbage_collection_force_threshold", force}});
+	if (!rs.ok()) {
+		log_err("blob GC compaction: restoring blob_garbage_collection_age_cutoff %s / force_threshold %s failed: %s",
+			cutoff, force, rs.ToString().c_str());
+	}
+	return rs;
+}
+
+bool storage_rocksdb::blob_gc_pass_end() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	bool ok = true;
+	if (__atomic_load_n(&this->_blob_gc_pass_open, __ATOMIC_ACQUIRE)) {
+		if (this->_db == NULL) {
+			__atomic_store_n(&this->_blob_gc_pass_open, false, __ATOMIC_RELEASE);
+		} else if (this->_blob_gc_restore_options().ok()) {
+			__atomic_store_n(&this->_blob_gc_pass_open, false, __ATOMIC_RELEASE);
+		} else {
+			// still held: the next call tries again
+			ok = false;
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return ok;
 }
 
 // The SST (L1 and below) whose oldest blob reference is the oldest and that

@@ -119,6 +119,7 @@ jobs:
             {"group":"node-ops-switch-h","suites":"node-ops-switch-leasetakeover,node-ops-switch-tmpfs-leasetakeover"},
             {"group":"node-ops-switch-i","suites":"node-ops-switch-observefail,node-ops-switch-tmpfs-observefail"},
             {"group":"node-ops-switch-j","suites":"node-ops-switch-rollbackloss,node-ops-switch-tmpfs-rollbackloss"},
+            {"group":"node-ops-switch-k","suites":"node-ops-switch-rolling-abort-restart"},
             {"group":"node-ops-switch-helm","suites":"node-ops-switch-helm-upgrade,node-ops-switch-tmpfs-helm-upgrade"},
             {"group":"node-ops-switch-prewarm","suites":"node-ops-switch-prewarm-memory-floor"},
             {"group":"node-ops-webhook-tls","suites":"node-ops-webhook-tls"},

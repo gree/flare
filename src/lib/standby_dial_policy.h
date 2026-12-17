@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -530,6 +531,83 @@ inline int next_dial_delay_ms(int failures, int interval_ms) {
 		d *= 2;
 	}
 	return d > kDialBackoffCapMs ? kDialBackoffCapMs : static_cast<int>(d);
+}
+
+/**
+ *	The control connection's read ended without a request (parse_server gave NULL). Does the session go on?
+ *	The connection's errno says why: -1 = the read deadline passed with nothing said (the standby is silent by
+ *	design while it receives a snapshot on its second connection, and again while it verifies and loads the
+ *	copy: its next request, repl_sync_wal, comes only after the load); -2 = the peer closed; anything else = an
+ *	error. Only a silent deadline with the connection still open and a seed of this session in progress keeps
+ *	the session: a snapshot of THIS session (generation) in flight, or a snapshot of this session served with no request
+ *	since that ends the seed (seed_wait::in_progress_for). A closed or broken connection (TCP keepalive finds a
+ *	dead peer) and an idle session (no snapshot served since its last request) still end it. There is no upper
+ *	bound on the post-snapshot wait beyond keepalive: the load takes as long as the data needs (an hour or more
+ *	at 10x the data), and any bound would be a guess that cuts exactly the seed it was meant to protect.
+ */
+static const int kReadTimedOutErrno = -1;
+
+/**
+ *	The seed state of a dial worker, kept PER CONTROL SESSION GENERATION: the snapshot threads in flight of each
+ *	generation, and the generations whose served snapshot no request has answered. A snapshot thread of an old
+ *	session can outlive that session and even end after the newer session's snapshot: it must never extend the read
+ *	deadline of a newer one, nor take a newer one's mark away, so every mark is kept by generation (no single
+ *	"latest" slot an out-of-order end could overwrite) and the deadline check asks only about the generation it
+ *	decides for. Not thread-safe: the caller holds its mutex.
+ */
+struct seed_wait {
+	std::map<uint64_t, int>	in_flight;		// session_gen -> snapshot threads running
+	std::set<uint64_t>		served;			// session_gens whose snapshot was served and not yet answered
+	uint64_t				newest;			// the generation that started a snapshot last (the current session's)
+	seed_wait(): in_flight(), served(), newest(0) {}
+
+	// a snapshot request is accepted only from the current session, so the last generation that started one is the
+	// newest; generation numbers themselves are not compared (they come from the standby)
+	void snapshot_started(uint64_t gen) { this->in_flight[gen]++; this->newest = gen; }
+	// the snapshot thread of `gen` is done; it was served: the standby of `gen` now verifies and loads in silence.
+	// The newest generation's serve takes the marks of older ones away (their sessions are over); an older
+	// generation's late serve only adds its own mark and never takes the newest one's.
+	void snapshot_ended(uint64_t gen, bool served) {
+		std::map<uint64_t, int>::iterator it = this->in_flight.find(gen);
+		if (it != this->in_flight.end() && --it->second <= 0) {
+			this->in_flight.erase(it);
+		}
+		if (served && gen != 0) {
+			if (gen == this->newest) {
+				this->served.clear();
+			}
+			this->served.insert(gen);
+		}
+	}
+	// the standby of `gen` spoke again: its wait is over. Marks of other generations belong to sessions that have
+	// ended (a worker has one control session at a time), so they are dropped too; a late end of an old
+	// generation's snapshot may set its mark again, which no deadline of another generation ever reads.
+	void answered(uint64_t gen) {
+		(void)gen;
+		this->served.clear();
+	}
+	bool in_progress_for(uint64_t gen) const {
+		if (gen == 0) {
+			return false;
+		}
+		std::map<uint64_t, int>::const_iterator it = this->in_flight.find(gen);
+		return (it != this->in_flight.end() && it->second > 0) || this->served.count(gen) > 0;
+	}
+};
+
+inline bool session_survives_read_end(int conn_errno, bool seed_in_progress_for_this_session, bool connection_open) {
+	return conn_errno == kReadTimedOutErrno && seed_in_progress_for_this_session && connection_open;
+}
+
+/**
+ *	Does a request on the control connection end the "seed in progress" wait that follows a served snapshot?
+ *	`stats` does not: the standby asks it once after the transfer, BEFORE it commits and loads the copy (the
+ *	final identity check), so the silence of the load starts after it. Every other request (repl_sync_wal: the
+ *	first one after the load; a new repl_snapshot_request: a new attempt; repl_continuation; repl_retired_ack)
+ *	is the standby speaking again.
+ */
+inline bool request_ends_seed_wait(const std::string& ident) {
+	return ident != "stats";
 }
 
 struct target {

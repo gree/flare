@@ -175,6 +175,18 @@ standby partition=0 phase=following source=h:12121 epoch=… incarnation=… mas
 
 `phase`: `starting` `seeding` `following` `retry` `reseed_wait` `hold` `stopped`。
 
+**seed の進み具合**（行の最後に付く。seed が無いときは `seed_stage=none` と 0）:
+
+```
+… seed_stage=transfer seed_received_bytes=1048576000 seed_total_bytes=2097152000 seed_started_unix=1760000000
+  seed_stage_started_unix=1760000000 seed_percent=50 seed_rate_mb_s=10.0 seed_eta_seconds=100
+```
+
+- `seed_stage`: seed の段階。`transfer`（checkpoint のファイルを staging へ受信している）→ `verify`（staging のコピーを開いて identity を確かめ、source をもう一度 probe する）→ `restore`（commit: staging のコピーを live にする）→ `count`（取り込んだコピーの curr_items の全件走査。大きなコピーでは数分かかる）→ `follow-catchup`（コピーは証明済み。WAL の続きを適用して source の位置に追いつくまで）→ `none`。短い段階（`verify` など）は status の書き出し間隔（`status_interval_s`）より短いと行には現れない。pull 方式（`mode = dial` でない）でも同じ段階（`restore` は swap）。
+- `seed_received_bytes` / `seed_total_bytes`: 転送で受信した bytes（約 1 秒ごとに更新）と、snapshot の header に master が書いた checkpoint の大きさ（header に無い旧 master は 0 = 不明。`seed_percent` は -1、`seed_eta_seconds` も -1）。転送が失敗・中断したら 0 に戻り、`seed_stage` は `none`。
+- `seed_started_unix` / `seed_stage_started_unix`: seed の開始と、いまの段階の開始（unix 秒）。
+- `seed_percent`（整数 %）、`seed_rate_mb_s`（直近 60 秒の MB/s）、`seed_eta_seconds`（その速さで転送が終わるまでの秒。-1 = 不明）は人が読むための派生値で、`transfer` の間だけ入る。metrics には出さない（Prometheus の `rate()` で出す。§8）。
+
 `failclosed` の行はクラスタには見えない（node map にも promotion の候補にも replica repair の状態にもならない）。master 側から見えるのは `repl_sync_wal` / `repl_snapshot` / `stats` の接続だけ。
 
 ## 7. インストールと systemd
@@ -389,6 +401,9 @@ master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し�
 | `flare_node_external_follower_snapshots_total` / `_failed_total` / `_refused_total` | counter | snapshot の完了・失敗・断った数 |
 | `flare_node_external_follower_snapshot_bytes_total` / `_seconds_total` | counter | 送った bytes と所要秒の合計 |
 | `flare_node_external_follower_snapshot_last_seconds` | gauge | 最後の snapshot の所要秒 |
+| `flare_node_external_follower_snapshot_sent_bytes` | gauge | **いま送っている snapshot** がこれまでに送った bytes（約 1 秒ごとに更新）。送っていなければ 0。転送ごとに 0 から始まり、終わると 0 に戻る（`_snapshot_bytes_total` は終わったときに加わるだけで、意味は変わらない） |
+| `flare_node_external_follower_snapshot_total_bytes` | gauge | いま送っている snapshot（checkpoint）の大きさ（offer の時点で分かる値。送っていなければ 0） |
+| `flare_node_external_follower_snapshot_started_seconds` | gauge | いま送っている snapshot の開始時刻（unix 秒。送っていなければ 0） |
 | `flare_node_external_follower_dial_connected` | gauge | reverse dial（§7.2）の宛先だけ。standby が接続を採用している間 1 |
 | `flare_node_external_follower_dial_failures_total` | counter | reverse dial の宛先だけ。採用に至らなかった dial（接続できない・standby が採らない） |
 | `flare_node_external_follower_retiring` / `_retire_*_total` / `_retire_last_ms` | gauge / counter | tail drain（§7.2）。**降格した旧 master も出す**（上の「master だけ」の例外。ラベルは `follower` のみ）。`_retire_limit_exceeded_total` は上限（時間・pin した WAL・LSN 差）で tail を渡せなかった数 |
@@ -432,6 +447,9 @@ standby は自分の port を持たないので、指標は **`STANDBY_METRICS`*
 | `flare_standby_last_progress_age_seconds` | cursor が最後に進んでからの秒数（-1 = このプロセスではまだ） |
 | `flare_standby_rpo_estimate_seconds` | **RPO の推定**: copy が最後に source の位置にいたことが確認できてからの秒数（-1 = このプロセスではまだ） |
 | `flare_standby_snapshots_total` `_continued_total` `_failclosed_total` | snapshot・継続・止めた回数 |
+| `flare_standby_seed_received_bytes` / `_seed_total_bytes` | seed の転送で受信した bytes / snapshot の大きさ（header に無ければ 0）。seed が無いとき 0 |
+| `flare_standby_seed_started_seconds` / `_seed_stage_started_seconds` | seed の開始 / いまの段階の開始（unix 秒、0 = なし） |
+| `flare_standby_seed_stage{stage}` | 段階ごとに 0/1（`none` `transfer` `verify` `restore` `count` `follow-catchup`）。いまの段階だけ 1 |
 
 chart の PrometheusRule は master 側の指標だけを扱い、standby の host の指標は chart の対象外なので、**standby の host の Prometheus 用の例**を示す（しきい値は実負荷の heartbeat と許容 RPO から決める。ここは例）。
 

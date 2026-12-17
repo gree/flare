@@ -1558,6 +1558,93 @@ inline verdict apply_seed_policy(const verdict& v, const seed_gate& g) {
 }
 // }}}
 
+// {{{ seed progress
+/**
+ *	How far the seed of one partition is, for STANDBY_STATUS and the metrics. The stages are the ones the seed has:
+ *	  transfer         the checkpoint's files are received into the staging directory (received/total bytes live)
+ *	  verify           the staged copy is opened and its identity checked, the source is probed again
+ *	  restore          the commit: the staged copy is installed as the live one (the restore batch, the switch)
+ *	  count            the exact curr_items scan of the installed copy (can take minutes on a large copy)
+ *	  follow-catchup   the copy is proven; the follower applies the WAL tail until it is at the source's position
+ *	  none             no seed in progress (the live numbers are 0)
+ *	A transfer or a stage that fails ends the seed: every live number goes back to 0 and the stage to none.
+ *	Rate and time left are derived by the reader; the status line prints them over the last kRateWindowS seconds.
+ */
+struct seed_progress {
+	static const int kRateWindowS = 60;
+	std::string	stage;					// "" = none
+	uint64_t	received;				// bytes of the transfer so far
+	uint64_t	total;					// the checkpoint's size from the snapshot header (0 = not named)
+	int64_t		started_unix;			// the seed began (0 = none)
+	int64_t		stage_started_unix;
+	std::vector<std::pair<int64_t, uint64_t> >	samples;	// (unix, received) within the rate window
+	seed_progress(): received(0), total(0), started_unix(0), stage_started_unix(0) {}
+
+	void begin(int64_t now) {
+		*this = seed_progress();
+		stage = "transfer";
+		started_unix = now;
+		stage_started_unix = now;
+	}
+	void set_stage(const std::string& name, int64_t now) {
+		if (stage.empty()) {
+			return;			// no seed is running: a late callback does not start one
+		}
+		if (stage != name) {
+			stage = name;
+			stage_started_unix = now;
+		}
+	}
+	void note_bytes(uint64_t got, uint64_t of, int64_t now) {
+		if (stage != "transfer") {
+			return;
+		}
+		received = got;
+		if (of > 0) {
+			total = of;
+		}
+		samples.push_back(std::make_pair(now, got));
+		while (samples.size() > 2 && samples[1].first < now - kRateWindowS) {
+			samples.erase(samples.begin());
+		}
+	}
+	void end() { *this = seed_progress(); }
+	bool active() const { return !stage.empty(); }
+
+	/** bytes per second over the last kRateWindowS seconds (0 = unknown or not transferring) */
+	uint64_t rate_bps(int64_t now) const {
+		if (stage != "transfer" || samples.size() < 2) {
+			return 0;
+		}
+		size_t first = 0;
+		while (first + 1 < samples.size() && samples[first].first < now - kRateWindowS) {
+			first++;
+		}
+		const std::pair<int64_t, uint64_t>& a = samples[first];
+		const std::pair<int64_t, uint64_t>& b = samples[samples.size() - 1];
+		if (b.first <= a.first || b.second < a.second) {
+			return 0;
+		}
+		return (b.second - a.second) / static_cast<uint64_t>(b.first - a.first);
+	}
+	/** whole percent of the transfer (-1 = the total is not known) */
+	long long percent() const {
+		if (total == 0) {
+			return -1;
+		}
+		return static_cast<long long>((received >= total ? total : received) * 100 / total);
+	}
+	/** seconds the transfer still needs at the current rate (-1 = unknown) */
+	long long eta_seconds(int64_t now) const {
+		const uint64_t r = rate_bps(now);
+		if (r == 0 || total == 0) {
+			return -1;
+		}
+		return received >= total ? 0 : static_cast<long long>((total - received) / r);
+	}
+};
+// }}}
+
 // {{{ status line
 struct partition_status {
 	int			partition;
@@ -1601,6 +1688,7 @@ struct partition_status {
 	uint64_t	retire_holds;		// new masters' hellos held (repl_dial_wait)
 	uint64_t	retire_hold_timeouts;	// holds that ended by the limit (the old session was dropped, the hello adopted)
 	unsigned	retire_holding;		// 1 while a hello is held
+	seed_progress	seed;			// the seed in progress (stage none when there is none)
 	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
 		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0), dial(false), last_hello_unix(0),
 		hold(false), hold_since_unix(0), latch_set(false), caught_up_unix(0), progress_unix(0), reset_pending(false), reset_count(0), reset_unix(0),
@@ -1669,6 +1757,17 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 		rpo_estimate_seconds(s, now_unix), s.reset_pending ? 1 : 0, (unsigned long long)s.reset_count, (long long)s.reset_unix,
 		reset_reason.empty() ? dash : reset_reason.c_str());
 	std::string out = b;
+	{
+		// the seed's progress: stage, bytes (live during the transfer), the percent, MB/s over the last minute, the time left
+		char d[512];
+		const seed_progress& sp = s.seed;
+		snprintf(d, sizeof(d), " seed_stage=%s seed_received_bytes=%llu seed_total_bytes=%llu seed_started_unix=%lld seed_stage_started_unix=%lld "
+			"seed_percent=%lld seed_rate_mb_s=%.1f seed_eta_seconds=%lld",
+			sp.stage.empty() ? "none" : sp.stage.c_str(), (unsigned long long)sp.received, (unsigned long long)sp.total,
+			(long long)sp.started_unix, (long long)sp.stage_started_unix, sp.percent(),
+			static_cast<double>(sp.rate_bps(now_unix)) / 1048576.0, sp.eta_seconds(now_unix));
+		out += d;
+	}
 	if (s.dial) {
 		// reverse dial: how the master reached this standby (appended: the pull line is unchanged)
 		char d[512];
@@ -1727,6 +1826,28 @@ inline std::string format_metrics(const partition_status& s, int64_t now_unix) {
 		snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s %s\n", defs[i].name, defs[i].help, defs[i].name, defs[i].type);
 		o += b;
 		o += std::string(defs[i].name) + L + " " + vals[i] + "\n";
+	}
+	{
+		// the seed in progress: the live bytes, the stage as one 0/1 series per stage. Rate and time left are the reader's
+		// (rate(flare_standby_seed_received_bytes[1m]), (total - received) / rate).
+		const seed_progress& sp = s.seed;
+		struct { const char* name; const char* help; std::string val; } sd[] = {
+			{ "flare_standby_seed_received_bytes", "bytes of the snapshot received so far (0 when no seed is running)", detail::u64s(sp.received) },
+			{ "flare_standby_seed_total_bytes", "the snapshot's size named by the source (0 = not named or no seed)", detail::u64s(sp.total) },
+			{ "flare_standby_seed_started_seconds", "unix time the seed in progress began (0 = none)", detail::u64s((uint64_t)sp.started_unix) },
+			{ "flare_standby_seed_stage_started_seconds", "unix time the current seed stage began (0 = none)", detail::u64s((uint64_t)sp.stage_started_unix) },
+		};
+		for (size_t i = 0; i < sizeof(sd) / sizeof(sd[0]); i++) {
+			snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s gauge\n", sd[i].name, sd[i].help, sd[i].name);
+			o += b;
+			o += std::string(sd[i].name) + L + " " + sd[i].val + "\n";
+		}
+		o += "# HELP flare_standby_seed_stage 1 for the stage the seed is in (none when no seed is running)\n# TYPE flare_standby_seed_stage gauge\n";
+		const char* const stages[] = { "none", "transfer", "verify", "restore", "count", "follow-catchup" };
+		const std::string cur = sp.stage.empty() ? std::string("none") : sp.stage;
+		for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
+			o += std::string("flare_standby_seed_stage{partition=\"") + p + "\",stage=\"" + stages[i] + "\"} " + (cur == stages[i] ? "1" : "0") + "\n";
+		}
 	}
 	if (s.hold) {
 		// the class and the reason as labels of one series: an alert groups by kind, a reader sees the reason

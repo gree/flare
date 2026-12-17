@@ -5396,6 +5396,7 @@ int storage_rocksdb::verify_staged_snapshot(const string& staging_dir, string* e
 	if (this->_refuse_if_switch_unresolved("verify_staged_snapshot")) {
 		return -1;
 	}
+	this->_install_stage("verify");
 	// STRUCTURAL VERIFICATION before the point of no return: open the staged
 	// checkpoint read-only (parses MANIFEST + replays its WAL) and touch one
 	// key. The per-file CRC in the transfer protocol catches transport
@@ -5462,6 +5463,7 @@ int storage_rocksdb::commit_staged_snapshot(const string& staging_dir, uint64_t 
 }
 
 int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
+	this->_install_stage("restore");
 	// Exclusive access for the whole swap: writers/readers take the
 	// wholelock in read mode, so a write lock parks every op while the DB
 	// handle is torn down and rebuilt. The node is a Prepare slave during
@@ -5766,6 +5768,7 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 		bool swap_scanned = false;
 		{
 			uint64_t exact = 0;
+			this->_install_stage("count");
 			this->_dc_scans.incr();
 			swap_scanned = this->_count_live_keys(exact);
 			this->_curr_items.sub(this->_curr_items.fetch());

@@ -61,6 +61,13 @@
       is refused; the standby is adopted again when both are restored.
   T11 (item 7) removing `dial` from the CR (`dial: []`) stops the connections without recreating a
       pod; putting it back is adopted again and the standby catches up.
+  T12 (rc82) the progress of a throttled seed is visible on both sides: while the standby receives the
+      snapshot, the master's `snapshot_active` is 1 and its live `snapshot_sent_bytes` for the standby is
+      above 0 and grows between two samples (total named, started set), and the standby's status says
+      `seed_stage=transfer` with `seed_received_bytes` growing too. After the transfer the standby's stages
+      only move forward (transfer, verify, restore, count, follow-catchup; a stage shorter than the poll
+      is not seen), and when it follows again the stage is `none` and the master's live numbers are 0.
+      A transfer too short to sample twice is NOT SET UP, never a pass.
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
@@ -946,6 +953,104 @@ private def t11 : IO TestResult := do
   c.event s!"pods before and after the CR change: {before} / {← ids}"
   return .pass
 
+/-- The order of the seed stages in the status line (`seed_stage`); `none` is after everything. -/
+private def seedStageRank (s : String) : Option Nat :=
+  match s with
+  | "transfer" => some 0
+  | "verify" => some 1
+  | "restore" => some 2
+  | "count" => some 3
+  | "follow-catchup" => some 4
+  | "none" => some 5
+  | _ => none
+
+private def t12 : IO TestResult := do
+  let c := ctx "t12-seed-progress"
+  if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
+  if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
+  let sIp ← standbyIp
+  let some (_, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
+  -- the throttle is read at start (as in T7)
+  discard <| sx "printf 'snapshot_bwlimit_kbps = 64\\n' > /data/conf.extra"
+  discard <| restartStandby
+  let lift : IO Unit := do
+    discard <| sx "rm -f /data/conf.extra"
+  if !(← waitFollowing "the standby following with the throttle" 300) then
+    lift
+    return .fail "the standby did not follow after the restart with the throttle"
+  let seed0 ← seedCount 0
+  discard <| forceReseed [0]
+  let inTransfer ← waitForCondition "the standby is receiving (seed_stage transfer)" 180 (pollMs := 500) do
+    return (← statusField 0 "seed_stage") == some "transfer"
+  if !inTransfer then
+    lift
+    return .fail (notSetUp s!"the standby never reported seed_stage transfer (status {(← status 0).getD "none"})")
+  -- the first sample: the master has sent something to this standby and says a serve is active
+  let sample : IO (Option (Nat × Nat × Nat × Nat × Nat)) := do
+    let active ← statNat mIp "external_follower_snapshot_active"
+    let sent ← dialStat mIp sIp "snapshot_sent_bytes"
+    let total ← dialStat mIp sIp "snapshot_total_bytes"
+    let started ← dialStat mIp sIp "snapshot_started_seconds"
+    let recv ← statusNat 0 "seed_received_bytes"
+    let stage ← statusField 0 "seed_stage"
+    match active, sent, total, started, recv, stage with
+    | some a, some s, some t, some st, some r, some "transfer" => return if a == 1 && s > 0 then some (s, t, st, r, a) else none
+    | _, _, _, _, _, _ => return none
+  let first ← IO.mkRef (none : Option (Nat × Nat × Nat × Nat × Nat))
+  let got1 ← waitForCondition "the master's sent bytes are above 0 while the serve is active" 120 (pollMs := 500) do
+    let s ← sample
+    first.set s
+    return s.isSome
+  if !got1 then
+    lift
+    return .fail (notSetUp s!"no sample of a running transfer: master {(← statNat mIp "external_follower_snapshot_active")} sent {(← dialStat mIp sIp "snapshot_sent_bytes")}, standby {(← status 0).getD "none"}")
+  let some (sent1, total1, started1, recv1, _) ← first.get | return .fail "internal: no first sample"
+  IO.sleep 6000
+  let some (sent2, _, _, recv2, _) ← sample
+    | do
+      lift
+      return .fail (notSetUp s!"the transfer was too short to sample twice (the first sample was sent {sent1}); status {(← status 0).getD "none"}")
+  if sent2 <= sent1 then
+    lift
+    return .fail s!"the master's snapshot_sent_bytes did not increase between two samples while snapshot_active was 1 ({sent1} -> {sent2})"
+  if recv2 <= recv1 then
+    lift
+    return .fail s!"the standby's seed_received_bytes did not increase between two samples ({recv1} -> {recv2})"
+  if started1 == 0 then
+    lift
+    return .fail "snapshot_started_seconds is 0 while a serve is active"
+  if total1 > 0 && sent2 > total1 then
+    lift
+    return .fail s!"sent {sent2} is above the total {total1}"
+  c.event s!"master sent {sent1} -> {sent2} of {total1} bytes; the standby received {recv1} -> {recv2}"
+  -- the transfer ends (the throttle stays: it is the whole transfer); the stages after it only move forward
+  let lastRank ← IO.mkRef (0 : Nat)
+  let seen ← IO.mkRef ([] : List String)
+  let backwards ← IO.mkRef (none : Option String)
+  let done ← waitForCondition "the seed ends (following, seed_stage none)" 1500 (pollMs := 300) do
+    match ← statusField 0 "seed_stage" with
+    | none => return false
+    | some st =>
+      match seedStageRank st with
+      | none => backwards.set (some s!"unknown seed_stage {st}")
+      | some r =>
+        if r < (← lastRank.get) then backwards.set (some s!"seed_stage went back to {st}")
+        lastRank.set (max r (← lastRank.get))
+        if !((← seen.get).contains st) then seen.modify (· ++ [st])
+      return st == "none" && (← following 0) && (← seedCount 0) == seed0 + 1
+  lift
+  discard <| restartStandby
+  if let some why ← backwards.get then return .fail why
+  if !done then return .fail s!"the seed did not finish (status {(← status 0).getD "none"})"
+  c.event s!"stages seen in order: {← seen.get}"
+  -- nothing in flight on the master any more
+  let ended ← waitForCondition "the master's live numbers are back to 0" 60 do
+    return (← dialStat mIp sIp "snapshot_sent_bytes") == some 0
+      && (← statNat mIp "external_follower_snapshot_active") == some 0
+  if !ended then return .fail "the master's snapshot_sent_bytes / snapshot_active did not return to 0 after the transfer"
+  if !(← waitFollowing "the standby following again" 600) then return .fail "the standby did not follow after the seed"
+  verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
+
 /-- `spec.externalFollower` of the suite (the lines are indented 4 spaces under it). -/
 def crExternalFollowerYaml (sIp : String) : String :=
   s!"    peers: [{sIp}]\n    dial:\n      - host: {sIp}\n        port: {listenPort}\n    dialIntervalSeconds: 2"
@@ -1032,7 +1137,8 @@ def suite : TestSuite := {
     { name := "T8: the commit barrier: a hello adopted before the critical section drops the commit (copy, cursor, state unchanged); a hello during it waits for the commit to finish", run := watched false t8 },
     { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := watched false t9 },
     { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := watched false t10 },
-    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 }
+    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 },
+    { name := "T12: a throttled seed shows its progress on both sides: the master's live sent bytes grow while snapshot_active is 1, the standby's seed_stage is transfer with growing received bytes, the later stages only move forward and both sides are back to 0 / none at the end", run := watched false t12 }
   ]
 }
 

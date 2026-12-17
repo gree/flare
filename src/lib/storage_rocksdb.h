@@ -35,6 +35,7 @@
 # include <stdint.h>
 #endif // HAVE_STDINT_H
 
+#include <boost/function.hpp>
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -1157,6 +1158,10 @@ public:
 	// batch with the completion marker, cursor and source identity); the caller holds its
 	// fencing lock and has checked its token. swap_in_snapshot is the two in a row.
 	// `epoch` / `master_id` (optional) get the history the staged checkpoint carries.
+	// A seed's stages after the transfer, told to the standby's status ("verify", "restore", "count"): called
+	// on the thread that runs verify_staged_snapshot / the commit, so the hook must not block. Set by the one
+	// thread that seeds, before the call, and cleared after (an empty function = none).
+	void set_install_stage_hook(boost::function<void (const char*)> h) { this->_install_stage_hook = h; }
 	int verify_staged_snapshot(const string& staging_dir, string* epoch_out = NULL, string* master_id_out = NULL);
 	int commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq);
 	// the tail was received, verified and applied up to WEND: the copy is whole
@@ -1369,6 +1374,8 @@ private:
 	int64_t						_tomb_live;
 	bool						_tomb_live_valid;
 	int							_count_get_fail_for_test;
+	boost::function<void (const char*)>	_install_stage_hook;
+	void _install_stage(const char* name) { if (this->_install_stage_hook) this->_install_stage_hook(name); }
 	rocksdb::Status _count_batch(const rocksdb::WriteBatch& batch, rocksdb::WriteBatch::Handler& h, rocksdb::WriteBatch::Handler& th);
 	// durable count S1: the single strip of the counter namespace for a batch this node did not build
 	rocksdb::Status _strip_received_batch(const rocksdb::WriteBatch& batch, rocksdb::WriteBatch& stripped,

@@ -753,6 +753,41 @@ private:
 		this->_st.phase = phase;
 		pthread_mutex_unlock(&this->_mu);
 	}
+	// {{{ the seed's progress (STANDBY_STATUS, metrics): begun when the transfer starts, ended by a failure or
+	// by the follower reaching the source's position after the copy is proven
+	void _seed_stage(const char* name) {
+		pthread_mutex_lock(&this->_mu);
+		this->_st.seed.set_stage(name, now_unix());
+		pthread_mutex_unlock(&this->_mu);
+	}
+	void _seed_bytes(uint64_t got, uint64_t total) {
+		pthread_mutex_lock(&this->_mu);
+		this->_st.seed.note_bytes(got, total, now_unix());
+		pthread_mutex_unlock(&this->_mu);
+	}
+	// the live scope of one seed attempt: the stage hook of the storage and the progress callback of the
+	// transfer report into the status; a seed that does not end proven resets every live number
+	struct seed_scope {
+		partition_runner*	f;
+		bool		proven;
+		explicit seed_scope(partition_runner* f_): f(f_), proven(false) {
+			pthread_mutex_lock(&f->_mu);
+			f->_st.seed.begin(now_unix());
+			pthread_mutex_unlock(&f->_mu);
+			f->_rdb->set_install_stage_hook([f_](const char* n) { f_->_seed_stage(n); });
+		}
+		~seed_scope() {
+			f->_rdb->set_install_stage_hook(boost::function<void (const char*)>());
+			if (proven) {
+				f->_seed_stage("follow-catchup");
+			} else {
+				pthread_mutex_lock(&f->_mu);
+				f->_st.seed.end();
+				pthread_mutex_unlock(&f->_mu);
+			}
+		}
+	};
+	// }}}
 	void _set_error(const std::string& e) {
 		pthread_mutex_lock(&this->_mu);
 		this->_st.last_error = e;
@@ -1148,6 +1183,7 @@ private:
 			return false;
 		}
 		this->_last_seed_unix = seeding.seeded_unix;
+		seed_scope scope(this);
 		log_notice("partition %d: seed from %s (cause %s): epoch %s, incarnation %s, master_id %s", this->_p.partition, source.c_str(),
 			cause.c_str(), before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
 
@@ -1158,6 +1194,7 @@ private:
 			return false;
 		}
 		op_repl_snapshot* sp = new op_repl_snapshot(c, this->_rdb);
+		sp->set_progress([this](uint64_t got, uint64_t total) { this->_seed_bytes(got, total); });
 		if (this->_c.snapshot_bwlimit_kbps > 0) {
 			sp->set_bwlimit(static_cast<uint64_t>(this->_c.snapshot_bwlimit_kbps));
 		}
@@ -1234,6 +1271,7 @@ private:
 		log_notice("partition %d: SEEDED from %s in %llu ms: %llu bytes, cursor %llu, epoch %s, incarnation %s, master_id %s", this->_p.partition,
 			source.c_str(), (unsigned long long)ms, (unsigned long long)this->_rdb->local_copy_bytes(), (unsigned long long)cursor,
 			before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
+		scope.proven = true;
 		return true;
 	}
 	// }}}
@@ -1293,6 +1331,7 @@ private:
 			return false;
 		}
 		this->_last_seed_unix = seeding.seeded_unix;
+		seed_scope scope(this);
 		log_notice("partition %d: seed from %s (cause %s, reverse dial, session %llu): epoch %s, incarnation %s, master_id %s", this->_p.partition, source.c_str(),
 			cause.c_str(), (unsigned long long)sess->gen, before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
 
@@ -1364,6 +1403,7 @@ private:
 		} sguard = { this->_rdb, staging, true };
 		op_repl_snapshot* sp = new op_repl_snapshot(shared_connection(snap), this->_rdb);
 		sp->set_receive_dir(staging);
+		sp->set_progress([this](uint64_t got, uint64_t total) { this->_seed_bytes(got, total); });
 		if (this->_c.snapshot_bwlimit_kbps > 0) {
 			sp->set_bwlimit(static_cast<uint64_t>(this->_c.snapshot_bwlimit_kbps));
 		}
@@ -1473,6 +1513,7 @@ private:
 		log_notice("partition %d: SEEDED from %s in %llu ms (reverse dial): %llu bytes, cursor %llu, epoch %s, incarnation %s, master_id %s", this->_p.partition,
 			source.c_str(), (unsigned long long)ms, (unsigned long long)this->_rdb->local_copy_bytes(), (unsigned long long)cursor,
 			before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
+		scope.proven = true;
 		return true;
 	}
 
@@ -1594,6 +1635,9 @@ private:
 			if (cursor_after >= server_latest) {
 				this->_st.behind_since_unix = 0;
 				this->_st.caught_up_unix = now_unix();
+				if (this->_st.seed.stage == "follow-catchup") {
+					this->_st.seed.end();		// the seed's last stage is over: the copy is at the source's position
+				}
 			} else if (this->_st.behind_since_unix == 0) {
 				this->_st.behind_since_unix = now_unix();
 			}

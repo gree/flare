@@ -289,5 +289,20 @@ namespace test_metrics_formatter
 		push("external_follower.1.2.3.4.lag", "3");
 		cut_assert_true(contains(metrics_formatter::format(stats), "flare_node_external_follower_lag_lsn{partition=\"-1\",follower=\"1.2.3.4\"} 3\n"));
 	}
+
+	// the live numbers of the transfer being served are gauges (snapshot_bytes_total stays a counter)
+	void test_external_follower_snapshot_live_gauges() {
+		push("own_partition", "2");
+		push("external_follower.10.0.0.5.snapshot_sent_bytes", "1234");
+		push("external_follower.10.0.0.5.snapshot_total_bytes", "9999");
+		push("external_follower.10.0.0.5.snapshot_started_seconds", "1700000000");
+		push("external_follower.10.0.0.5.snapshot_bytes", "55");
+		string out = metrics_formatter::format(stats);
+		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_sent_bytes{partition=\"2\",follower=\"10.0.0.5\"} 1234\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_total_bytes{partition=\"2\",follower=\"10.0.0.5\"} 9999\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_started_seconds{partition=\"2\",follower=\"10.0.0.5\"} 1700000000\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_sent_bytes gauge\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_bytes_total counter\n"));
+	}
 }
 // vim: foldmethod=marker tabstop=2 shiftwidth=2 autoindent

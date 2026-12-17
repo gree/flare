@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -538,15 +539,48 @@ inline int next_dial_delay_ms(int failures, int interval_ms) {
  *	design while it receives a snapshot on its second connection, and again while it verifies and loads the
  *	copy: its next request, repl_sync_wal, comes only after the load); -2 = the peer closed; anything else = an
  *	error. Only a silent deadline with the connection still open and a seed of this session in progress keeps
- *	the session: a snapshot in flight (snap_threads > 0), or a snapshot of this session served with no request
- *	since that ends the seed (snapshot_served_unanswered). A closed or broken connection (TCP keepalive finds a
+ *	the session: a snapshot of THIS session (generation) in flight, or a snapshot of this session served with no request
+ *	since that ends the seed (seed_wait::in_progress_for). A closed or broken connection (TCP keepalive finds a
  *	dead peer) and an idle session (no snapshot served since its last request) still end it. There is no upper
  *	bound on the post-snapshot wait beyond keepalive: the load takes as long as the data needs (an hour or more
  *	at 10x the data), and any bound would be a guess that cuts exactly the seed it was meant to protect.
  */
 static const int kReadTimedOutErrno = -1;
-inline bool session_survives_read_end(int conn_errno, int snap_threads, bool snapshot_served_unanswered, bool connection_open) {
-	return conn_errno == kReadTimedOutErrno && (snap_threads > 0 || snapshot_served_unanswered) && connection_open;
+
+/**
+ *	The seed state of a dial worker, kept PER CONTROL SESSION GENERATION: the snapshot threads in flight of each
+ *	generation, and the generation whose served snapshot no request has answered. A snapshot thread of an old
+ *	session can outlive that session for a moment; it must never extend the read deadline of a newer one, so the
+ *	deadline check asks only about the generation it decides for. Not thread-safe: the caller holds its mutex.
+ */
+struct seed_wait {
+	std::map<uint64_t, int>	in_flight;		// session_gen -> snapshot threads running
+	uint64_t				served_gen;		// the session whose snapshot was served and not yet answered (0 = none)
+	seed_wait(): in_flight(), served_gen(0) {}
+
+	void snapshot_started(uint64_t gen) { this->in_flight[gen]++; }
+	// the snapshot thread of `gen` is done; it was served: the standby now verifies and loads in silence
+	void snapshot_ended(uint64_t gen, bool served) {
+		std::map<uint64_t, int>::iterator it = this->in_flight.find(gen);
+		if (it != this->in_flight.end() && --it->second <= 0) {
+			this->in_flight.erase(it);
+		}
+		if (served) {
+			this->served_gen = gen;
+		}
+	}
+	void answered() { this->served_gen = 0; }	// the standby spoke again
+	bool in_progress_for(uint64_t gen) const {
+		if (gen == 0) {
+			return false;
+		}
+		std::map<uint64_t, int>::const_iterator it = this->in_flight.find(gen);
+		return (it != this->in_flight.end() && it->second > 0) || this->served_gen == gen;
+	}
+};
+
+inline bool session_survives_read_end(int conn_errno, bool seed_in_progress_for_this_session, bool connection_open) {
+	return conn_errno == kReadTimedOutErrno && seed_in_progress_for_this_session && connection_open;
 }
 
 /**

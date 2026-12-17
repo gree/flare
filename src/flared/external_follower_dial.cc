@@ -158,7 +158,7 @@ struct external_follower_dialer::worker {
 	shared_connection_tcp		control;		// under mu
 	std::set<shared_connection_tcp>	snaps;		// under mu
 	int							snap_threads;	// under mu
-	uint64_t					snap_served_gen;	// under mu: the session whose snapshot was served and not yet answered by a request (0 = none)
+	dial::seed_wait				seed;			// under mu: snapshots in flight per session generation, and the served-unanswered generation
 	uint64_t					session_gen;	// the standby's answer to this connection's hello (worker thread only)
 	shared_thread				thr;			// stands in for a pool thread: ops record their state in it
 	// TAIL DRAIN (standby_retire_policy.h); all under mu
@@ -172,7 +172,7 @@ struct external_follower_dialer::worker {
 	uint64_t					retire_last_measure_ms;
 
 	worker(external_follower_dialer* o, const dial::target& tg): owner(o), t(tg), th(), started(false), stop(0),
-			snap_threads(0), snap_served_gen(0), session_gen(0), thr(new gree::flare::thread(NULL)), adopted(false), last_req_lsn(0),
+			snap_threads(0), seed(), session_gen(0), thr(new gree::flare::thread(NULL)), adopted(false), last_req_lsn(0),
 			retire(boost::bind(&worker::pin_acquire, this), boost::bind(&worker::pin_release, this)),
 			retire_open(false), retire_began_ms(0), retire_began(false), retire_last_measure_ms(0) {
 		pthread_mutex_init(&this->mu, NULL);
@@ -495,7 +495,7 @@ struct external_follower_dialer::worker {
 			if (is_control && dial::request_ends_seed_wait(p->get_ident())) {
 				// the standby speaks again: the seed (transfer and load) is over for this session
 				pthread_mutex_lock(&this->mu);
-				this->snap_served_gen = 0;
+				this->seed.answered();
 				pthread_mutex_unlock(&this->mu);
 			}
 			p->set_thread(this->thr);
@@ -531,10 +531,9 @@ struct external_follower_dialer::worker {
 
 	bool control_read_timed_out_during_snapshot(shared_connection_tcp c) {
 		pthread_mutex_lock(&this->mu);
-		const int n = this->snap_threads;
-		const bool unanswered = this->snap_served_gen != 0 && this->snap_served_gen == this->session_gen;
+		const bool seeding = this->seed.in_progress_for(this->session_gen);
 		pthread_mutex_unlock(&this->mu);
-		return dial::session_survives_read_end(c->get_errno(), n, unanswered, c->is_available());
+		return dial::session_survives_read_end(c->get_errno(), seeding, c->is_available());
 	}
 
 	// the control connection goes on while this node is the master and the target is configured; a
@@ -719,8 +718,10 @@ struct external_follower_dialer::worker {
 			pthread_attr_init(&attr);
 			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 			this->snap_threads++;
+			this->seed.snapshot_started(r.session_gen);
 			if (pthread_create(&t, &attr, &worker::snap_entry, b) != 0) {
 				this->snap_threads--;
+				this->seed.snapshot_ended(r.session_gen, false);
 				delete b;
 			} else {
 				started_n++;
@@ -748,7 +749,7 @@ struct external_follower_dialer::worker {
 		pthread_mutex_lock(&a->w->mu);
 		// the standby now verifies and loads the copy, silent on the control connection until its next request;
 		// tied to this snapshot's session: a later session does not inherit it
-		a->w->snap_served_gen = a->hello.session_gen;
+		a->w->seed.snapshot_ended(a->hello.session_gen, true);
 		a->w->snap_threads--;
 		pthread_cond_broadcast(&a->w->cv);
 		pthread_mutex_unlock(&a->w->mu);

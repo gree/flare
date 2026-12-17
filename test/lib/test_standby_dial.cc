@@ -173,31 +173,59 @@ namespace test_standby_dial {
 		cut_assert_equal_int(100, dial::next_dial_delay_ms(1, 1));			// and below 100 ms is raised
 	}
 
-	// a read deadline with a snapshot in flight keeps the session; EOF, an error and an idle session end it
+	// a read deadline with a snapshot of this session in flight keeps the session; EOF, an error and an idle session end it
 	void test_session_survives_a_read_timeout_only_while_a_snapshot_is_in_flight()
 	{
-		cut_assert_true(dial::session_survives_read_end(-1, 1, false, true));		// silent standby, snapshot running
-		cut_assert_true(dial::session_survives_read_end(-1, 2, false, true));
-		cut_assert_false(dial::session_survives_read_end(-1, 0, false, true));		// no snapshot: the deadline still ends it
-		cut_assert_false(dial::session_survives_read_end(-2, 1, false, true));		// the peer closed (EOF)
-		cut_assert_false(dial::session_survives_read_end(-3, 1, false, true));		// a total deadline
-		cut_assert_false(dial::session_survives_read_end(104, 1, false, true));		// ECONNRESET
-		cut_assert_false(dial::session_survives_read_end(110, 1, false, true));		// ETIMEDOUT (keepalive found a dead peer)
-		cut_assert_false(dial::session_survives_read_end(-1, 1, false, false));		// closed
-		cut_assert_false(dial::session_survives_read_end(0, 1, false, true));
+		dial::seed_wait w;
+		cut_assert_false(w.in_progress_for(5));
+		w.snapshot_started(5);
+		w.snapshot_started(5);
+		cut_assert_true(w.in_progress_for(5));
+		w.snapshot_ended(5, false);
+		cut_assert_true(w.in_progress_for(5));		// one thread still runs
+		w.snapshot_ended(5, false);
+		cut_assert_false(w.in_progress_for(5));		// none left, nothing served: the deadline ends it
+		cut_assert_false(w.in_progress_for(0));
+		cut_assert_true(dial::session_survives_read_end(-1, true, true));
+		cut_assert_false(dial::session_survives_read_end(-1, false, true));
+		cut_assert_false(dial::session_survives_read_end(-2, true, true));		// the peer closed (EOF)
+		cut_assert_false(dial::session_survives_read_end(-3, true, true));		// a total deadline
+		cut_assert_false(dial::session_survives_read_end(104, true, true));		// ECONNRESET
+		cut_assert_false(dial::session_survives_read_end(110, true, true));		// ETIMEDOUT (keepalive found a dead peer)
+		cut_assert_false(dial::session_survives_read_end(-1, true, false));		// closed
+		cut_assert_false(dial::session_survives_read_end(0, true, true));
 	}
 
 	// after a snapshot was served and no request has come since, the standby loads the copy in silence: the session goes on
 	void test_session_survives_a_read_timeout_after_a_snapshot_until_the_next_request()
 	{
-		cut_assert_true(dial::session_survives_read_end(-1, 0, true, true));		// served, the standby loads
-		cut_assert_true(dial::session_survives_read_end(-1, 1, true, true));
-		cut_assert_false(dial::session_survives_read_end(-1, 0, false, true));		// after the next request the flag is gone: an idle deadline ends it
-		cut_assert_false(dial::session_survives_read_end(-2, 0, true, true));		// EOF still ends it
-		cut_assert_false(dial::session_survives_read_end(104, 0, true, true));		// an error still ends it
-		cut_assert_false(dial::session_survives_read_end(110, 0, true, true));		// keepalive found a dead peer
-		cut_assert_false(dial::session_survives_read_end(-3, 0, true, true));
-		cut_assert_false(dial::session_survives_read_end(-1, 0, true, false));		// closed
+		dial::seed_wait w;
+		w.snapshot_started(7);
+		w.snapshot_ended(7, true);
+		cut_assert_true(w.in_progress_for(7));		// served, the standby loads
+		w.answered();
+		cut_assert_false(w.in_progress_for(7));		// after the next request an idle deadline ends it
+	}
+
+	// an old session's snapshot, in flight or served, never extends a newer session
+	void test_an_old_generation_does_not_extend_a_new_session()
+	{
+		dial::seed_wait w;
+		w.snapshot_started(4);
+		cut_assert_true(w.in_progress_for(4));
+		cut_assert_false(w.in_progress_for(5));		// N-1 in flight, session N past its deadline
+		w.snapshot_started(5);
+		cut_assert_true(w.in_progress_for(5));		// N in flight
+		w.snapshot_ended(5, false);
+		cut_assert_false(w.in_progress_for(5));		// the old one still runs; it does not count for N
+		cut_assert_true(w.in_progress_for(4));
+		w.snapshot_ended(4, true);					// N-1 served and unanswered
+		cut_assert_false(w.in_progress_for(5));
+		cut_assert_true(w.in_progress_for(4));
+		w.snapshot_started(5);
+		w.snapshot_ended(5, true);					// N served: the marker moves to N
+		cut_assert_true(w.in_progress_for(5));
+		cut_assert_false(w.in_progress_for(4));
 	}
 
 	// which requests end the wait: the stats of the final identity check precedes the load, so it does not

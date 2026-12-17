@@ -650,6 +650,8 @@ protected:
 	uint64_t _dc_record = 0;
 	bool _count_record_on_close = true;
 	bool _count_scan_fail_for_test = false;
+	int64_t _staging_carried_count = -1;			// open_staging: the count the source stated for the received checkpoint
+	bool _staging_carried_ok = false;				// ... and the checkpoint's own counter confirmed it (set by open)
 	bool _staging_open_scan_fail_for_test = false;	// the next staging copy's open scan fails (see open_staging)
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);
@@ -1474,7 +1476,9 @@ public:
 	// directory (existing_files=false; refused if it exists) or the files a
 	// snapshot transfer just wrote there (existing_files=true). It always gets
 	// a new copy identity. NULL on failure (nothing left behind for a new dir).
-	storage_rocksdb* open_staging(const string& attempt, bool existing_files);
+	// carried_count >= 0: the live-key count the source stated for the received checkpoint (existing_files only);
+	// used, with no scan, only if the checkpoint's own counter confirms it (see open)
+	storage_rocksdb* open_staging(const string& attempt, bool existing_files, int64_t carried_count = -1);
 	// Create the EMPTY directory data_dir/staging-<attempt> (refused if it
 	// exists or is on another filesystem), for a transfer to write into.
 	int make_staging_dir(const string& attempt, string& path);

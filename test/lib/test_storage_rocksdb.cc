@@ -12373,6 +12373,103 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		drop_rocksdb(master, wal_master_dir);
 	}
 
+	// The staged rebuild receives a checkpoint of `master` into a staging copy of `live` the way the handler does, passing the
+	// count the source states (after `pick`); returns the open staging copy, its checkpoint sequence in `cp_seq`.
+	storage_rocksdb* dc_open_staged_carried(storage_rocksdb* master, storage_rocksdb* live, const string& attempt, int64_t (*pick)(int64_t stated, bool ok), uint64_t& cp_seq, int64_t stated_override = -2) {
+		string cp_path;
+		cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		uint64_t stated = 0;
+		const bool ok = master->read_checkpoint_count(cp_path, stated) == 0;
+		string dir;
+		cut_assert_equal_int(0, live->make_staging_dir(attempt, dir));
+		cut_assert_equal_int(0, copy_dir_flat(cp_path, dir));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		const int64_t carried = stated_override != -2 ? stated_override : pick(static_cast<int64_t>(stated), ok);
+		storage_rocksdb* stg = live->open_staging(attempt, true, carried);
+		cut_assert_not_null(stg);
+		return stg;
+	}
+
+	// The staged rebuild takes the count carried with the snapshot: the staging copy's open runs no scan (nor does the history
+	// adoption or the copy switch), the count is the carried one, the counter is bound to the staging copy, and after the
+	// switch and a reopen it is trusted.
+	void test_staged_rebuild_takes_the_carried_count_and_binds_the_counter() {
+		for (int armed = 0; armed < 2; armed++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 80; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			cut_assert_equal_int(0, storage_remove_key(master, dc_k(3)));
+			storage_rocksdb* live = armed ? dc_ready(wal_slave_dir) : make_rocksdb(wal_slave_dir);
+			cut_assert_equal_int(0, dc_set(live, "old-local", "x"));
+			uint64_t cp_seq = 0;
+			storage_rocksdb* stg = dc_open_staged_carried(master, live, "c1", dc_pick_stated, cp_seq);
+			cppcut_assert_equal(static_cast<uint64_t>(0), stg->live_count_scans_for_test(), cut_message("armed=%d: the staging open scanned", armed));
+			cppcut_assert_equal(static_cast<uint32_t>(79), stg->count());
+			cut_assert_true(stg->count_is_exact_for_test());
+			if (armed) {
+				cut_assert_true(stg->durable_count_on());
+				dc_assert_exact(stg, "staging copy with the carried count");	// the counter names the staging copy, not the source's
+			} else {
+				lc_assert_no_counter(stg);
+			}
+			cut_assert_equal_int(0, stg->adopt_history(master->get_master_id(), master->get_source_epoch(), cp_seq));
+			cppcut_assert_equal(static_cast<uint64_t>(0), stg->live_count_scans_for_test(), cut_message("armed=%d: the adoption scanned", armed));
+			const string new_id = stg->get_copy_id();
+			cut_assert_equal_int(0, stg->seal());
+			delete stg;
+			const uint64_t scans0 = live->live_count_scans_for_test();
+			cut_assert_equal_int(0, live->switch_to_staging("c1", new_id));
+			cppcut_assert_equal(scans0, live->live_count_scans_for_test(), cut_message("armed=%d: the switch scanned", armed));
+			cppcut_assert_equal(static_cast<uint32_t>(79), live->count());
+			if (armed) {
+				cut_assert_true(live->durable_count_on());
+				dc_assert_exact(live, "after the switch");
+				dc_kill_reopen_exact(live, wal_slave_dir, "carried count, switch, kill");
+			}
+			cppcut_assert_equal(static_cast<uint32_t>(79), live->count());
+			cppcut_assert_equal(dc_scan(live), static_cast<uint64_t>(live->count()));
+			drop_rocksdb(live, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
+	// No count carried (an older source), one for another sequence, an unreadable one: the staging open scans exactly as before;
+	// the source's counter state (it names another copy) is not trusted without the carried proof.
+	void test_staged_rebuild_without_a_confirmed_carried_count_scans() {
+		for (int mode = 0; mode < 4; mode++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 40; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			uint64_t earlier = 0;
+			{
+				string cp_path;
+				uint64_t s0 = 0;
+				cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, s0));
+				cut_assert_equal_int(0, master->read_checkpoint_count(cp_path, earlier));
+				cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+			}
+			for (int i = 40; i < 55; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			storage_rocksdb* live = dc_ready(wal_slave_dir);
+			uint64_t cp_seq = 0;
+			// 0: none sent; 1: the count of an earlier sequence; 2: off by one; 3: a value no count can be
+			const int64_t override = mode == 0 ? -1 : mode == 1 ? static_cast<int64_t>(earlier) : mode == 2 ? 56 : (static_cast<int64_t>(1) << 40);
+			storage_rocksdb* stg = dc_open_staged_carried(master, live, "c2", dc_pick_none, cp_seq, override);
+			cppcut_assert_equal(static_cast<uint64_t>(1), stg->live_count_scans_for_test(), cut_message("mode %d: no scan", mode));
+			cppcut_assert_equal(static_cast<uint32_t>(55), stg->count(), cut_message("mode %d", mode));
+			cut_assert_true(stg->count_is_exact_for_test());
+			cut_assert_true(stg->durable_count_on());
+			dc_assert_exact(stg, "scanned staging copy");
+			cut_assert_equal_int(0, stg->adopt_history(master->get_master_id(), master->get_source_epoch(), cp_seq));
+			const string new_id = stg->get_copy_id();
+			cut_assert_equal_int(0, stg->seal());
+			delete stg;
+			cut_assert_equal_int(0, live->switch_to_staging("c2", new_id));
+			cppcut_assert_equal(static_cast<uint32_t>(55), live->count());
+			dc_assert_exact(live, "after the switch");
+			drop_rocksdb(live, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
 	// The copy switch: a staging copy of an armed node carries its own counter (written by its own seed), so the
 	// switch reads it and runs no scan; a counter that does not name the staged copy is scanned.
 	void test_durable_count_switch_skips_the_scan_for_a_staged_copy_with_its_own_counter() {

@@ -1915,7 +1915,7 @@ int storage_rocksdb::make_staging_dir(const string& attempt, string& path) {
 	return copy_fs::fsync_dir(this->_data_dir);
 }
 
-storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool existing_files) {
+storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool existing_files, int64_t carried_count) {
 	if (this->_staging || attempt.empty() || attempt.find('/') != string::npos) {
 		return NULL;
 	}
@@ -1943,7 +1943,13 @@ storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool exist
 	s->set_blob_gc(this->_blob_gc);
 	s->_count_scan_fail_for_test = this->_staging_open_scan_fail_for_test;
 	this->_staging_open_scan_fail_for_test = false;
+	// the live-key count the source stated for the received checkpoint (only a received checkpoint has one); the
+	// open uses it only if the checkpoint's own counter confirms it, and then skips the received metadata family's
+	// tombstone scan, which adopt_history drops (as the standby's swap does)
+	s->_staging_carried_count = existing_files ? carried_count : -1;
+	s->_open_skip_tomb_scan = s->_staging_carried_count >= 0;
 	const int opened = s->open();
+	s->_open_skip_tomb_scan = false;
 	s->_count_scan_fail_for_test = false;
 	if (opened < 0) {
 		log_err("staging: the copy at [%s] does not open", path.c_str());
@@ -2590,6 +2596,19 @@ int storage_rocksdb::open() {
 		struct stat rst;
 		const bool restored = !this->_staging && stat(restored_marker.c_str(), &rst) == 0;
 		if (this->_staging) {
+			// COUNT CARRIED WITH THE SNAPSHOT (the staged rebuild's): confirmed only while the checkpoint's own
+			// durable counter - written in the same batches as the data, so exact for this very sequence - names
+			// the checkpoint's copy (the SOURCE's key, read before the new identity replaces it) and equals the
+			// stated count. Anything else (none, no counter, another format, another number) scans, as before.
+			if (this->_staging_carried_count >= 0) {
+				uint64_t cp_n = 0;
+				if (has_key && dc_read_counter(this->_db, this->_cf_default, this->_read_options, v, cp_n) == 0
+						&& cp_n == static_cast<uint64_t>(this->_staging_carried_count)) {
+					this->_staging_carried_ok = true;
+				} else {
+					log_notice("staging open: the count carried with the snapshot (%lld) is not confirmed by the checkpoint's own counter -> scanning", (long long)this->_staging_carried_count);
+				}
+			}
 			// a staging copy is always a different copy (received checkpoint
 			// files carry the SOURCE's key and no COPY_ID file)
 			if (this->new_copy_identity("staging copy") < 0) {
@@ -2644,7 +2663,24 @@ int storage_rocksdb::open() {
 	// scan; on a node the operator armed the copy then becomes `ready` (the
 	// blocking Stage 1 backfill, once). See _dc_seed and docs/durable-key-count-s2.md.
 	this->_dc_load_armed_file();
-	this->_dc_seed("open", true);
+	if (this->_staging && this->_staging_carried_ok) {
+		// the keys are the checkpoint's and the reserved/identity writes are outside the count: the count now is the
+		// count at the checkpoint. The counter state, which names the source's copy, is replaced by one bound to
+		// THIS copy (a later open and the copy switch trust it); the source's is never trusted without this proof.
+		const uint64_t exact = static_cast<uint64_t>(this->_staging_carried_count);
+		this->_curr_items.sub(this->_curr_items.fetch());
+		if (exact > 0) this->_curr_items.add(exact);
+		this->_count_exact = true;
+		__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+		log_notice("curr_items: counts from the snapshot: %llu live key(s), no scan", (unsigned long long)exact);
+		if (this->durable_count_armed()) {
+			this->_dc_install(exact, "staging copy, count carried with the snapshot");
+		} else {
+			this->_dc_drop_namespace("staging copy of a node that keeps no counter");
+		}
+	} else {
+		this->_dc_seed("open", true);
+	}
 
 	if (!this->_staging) {
 		this->_quarantined = this->_quarantined_now();

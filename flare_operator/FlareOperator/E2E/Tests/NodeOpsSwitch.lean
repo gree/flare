@@ -780,7 +780,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
             opOk := false; opDetail := s!"rollout restart failed: {e.take 200}"
           | .ok _ =>
             let planned ← waitForCondition s!"the rolling planned the handover of the old master {p.master.name} (the replica is replaced and rebuilt)" 900 (pollMs := 2000) do
-              return containsSubstr (← opLogs ()) s!"ROLLING: master {p.master.name} is handed over first"
+              -- the decision's label is logged as `ROLLING: waiting (master <pod> is handed over first ...)`
+              return containsSubstr (← opLogs ()) s!"ROLLING: waiting (master {p.master.name} is handed over first"
             let newReplica := ((← c.pods).getD []).find? fun (r : PodRow) => r.name != p.master.name && !r.deleting && r.ready
             match planned, newReplica with
             | false, _ =>

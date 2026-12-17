@@ -1,6 +1,6 @@
 # The receiver library of a concurrent seed (PR 2 of `design-concurrent-seed.md` §11)
 
-Code: `src/lib/seed_wal_spool.{h,cc}`. Tests: `test/lib/test_seed_wal_spool.cc` (58 cases; no flared, no E2E).
+Code: `src/lib/seed_wal_spool.{h,cc}`. Tests: `test/lib/test_seed_wal_spool.cc` (66 cases; no flared, no E2E).
 Scope: the library only. The master side (PR 1), the standby (PR 3) and the in-cluster rebuild (PR 4) call it; nothing of
 the snapshot serve, the dial worker or the standby seed path is changed here.
 
@@ -30,6 +30,34 @@ The reader reuses the WAL archive segment (`wal_archive::write_segment` / `segme
   Every `probe_ms` (60 s) a paused reader asks for ONE batch at its position and throws the answer away: this is what finds a purged position (`seed_wal_lost`)
   while the transfer is still running, and the caller's `keepalive` hook (the dial `stats`) is called there. The cap is exceeded by at most one slice's last batch (a batch is never split).
 * `replay_round` stops at the first refusal; the copy holds a verified prefix (whole segments are applied, so a damaged segment applies nothing of itself).
+
+## A RAM-backed spool is bounded by the pod's cgroup, and fails closed
+
+A tmpfs file is charged to the cgroup of the process that writes it, and in a container the limit that kills is the cgroup's
+`memory.max`, not the host's memory. For a spool on tmpfs/ramfs (detected by `statfs`) the room is therefore
+
+    room = min(tmpfs free, MemAvailable, cgroup room)
+    cgroup room = min over the cgroups on the path of (limit - memory.current - margin), floored at 0
+
+* The cgroup is the process's own: `/proc/self/cgroup` names it, `<root>/<path>/memory.max` and `memory.current` are read (cgroup v2). A level whose
+  `memory.max` is `max` has no bound of its own; the walk goes up to the mount root and takes the smallest bound, so a leaf with `max` under a
+  limited parent is bounded by the parent. The mount root may have no `memory.max` (the host's top cgroup): no bound there. No bound anywhere = the
+  host value only.
+* cgroup v1 when no v2 files are there: `memory.limit_in_bytes` / `memory.usage_in_bytes` of the `memory` controller, the same walk
+  (a limit of 2^62 or more is v1's "no limit").
+* `memory.current` includes the spool's own bytes, so the room is what is left for NEW growth, the same meaning as `free` on a disk; the
+  recheck (`recheck_ms`) reads it again each time and between two readings the estimate is lowered by what the spool took.
+* The default cap (`auto_cap_ram`) is a tenth of min(MemAvailable, cgroup room), or the configured value if smaller.
+* **Margin** per limited level: `max(10 % of the limit, 1 GiB)`. The process itself grows while the spool fills: the RocksDB block cache and
+  memtables of the copy being built, the snapshot receive buffers, and the WAL group in memory. Those are charged to the same cgroup, and the spool
+  must not use the room they need; 10 % of the limit covers them on a large pod and 1 GiB is the floor on a small one. A pod whose `memory.current` is
+  already within the margin of its limit has room 0.
+* **Fail closed**: if MemAvailable cannot be read, or a cgroup file that has to be read (the leaf's `memory.max`, `memory.current` of a limited level, an
+  ancestor's `memory.max` below the root, `/proc/self/cgroup`) cannot, the room of a RAM medium is 0. The reader pauses and never grows; the status
+  (`spool_stats::pause_reason`) and the log name the reason: `spool_ram_meminfo_unreadable` or `spool_ram_cgroup_unreadable`. It resumes when the files can be read.
+  `precheck_ok(const space_info&, ...)` refuses to start a concurrent seed on such a medium and gives the same reason; the serial seed path does not call it and is unchanged.
+* Disk-backed media keep the statvfs rule; their meminfo and cgroup files are not read.
+* The readers take paths (`config::meminfo_path`, `proc_cgroup`, `cgroup_root`; `probe_space` arguments), so the tests use fake trees.
 
 ## Choices where the design left a default open
 

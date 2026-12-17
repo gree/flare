@@ -25,6 +25,7 @@
 #include "seed_wal_spool.h"
 
 #include <dirent.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -69,6 +70,8 @@ const char* const kReasonSpoolIo = "spool_io";
 const char* const kReasonSpoolDiskSlow = "spool_disk_slow";
 const char* const kReasonSpoolDirty = "spool_dirty";
 const char* const kReasonCheckpointIdentity = "checkpoint_identity";
+const char* const kReasonRamMeminfoUnreadable = "spool_ram_meminfo_unreadable";
+const char* const kReasonRamCgroupUnreadable = "spool_ram_cgroup_unreadable";
 
 const char* const seed_wal_spool::kSegmentSuffix = ".wal";
 
@@ -252,8 +255,8 @@ uint64_t auto_cap_disk(uint64_t free_bytes, uint64_t total_files_bytes, uint64_t
 	return cap < kMax ? cap : kMax;
 }
 
-uint64_t auto_cap_ram(uint64_t mem_available, uint64_t configured) {
-	const uint64_t tenth = mem_available / 10;
+uint64_t auto_cap_ram(uint64_t mem_available, uint64_t configured, uint64_t cgroup_room) {
+	const uint64_t tenth = std::min(mem_available, cgroup_room) / 10;
 	if (configured != 0 && configured < tenth) {
 		return configured;
 	}
@@ -323,7 +326,200 @@ uint64_t parse_mem_available(const string& text) {
 	return 0;
 }
 
-space_info probe_space(const string& path, const string& meminfo_path) {
+namespace {
+
+// The whole file, trailing whitespace removed; false when it cannot be opened or read.
+bool read_small_file(const string& path, string& out) {
+	FILE* f = fopen(path.c_str(), "r");
+	if (f == NULL) {
+		return false;
+	}
+	out.clear();
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+		out.append(buf, n);
+	}
+	const bool bad = ferror(f) != 0;
+	fclose(f);
+	if (bad) {
+		return false;
+	}
+	while (!out.empty() && isspace(static_cast<unsigned char>(out[out.size() - 1]))) {
+		out.erase(out.size() - 1);
+	}
+	return true;
+}
+
+// A limit file: "max" -> unlimited (no_limit = true); a number; anything else (empty, junk) is unreadable.
+// cgroup v1 writes "no limit" as a huge number (about 2^63): at or above 2^62 it is no limit either.
+bool read_limit(const string& path, uint64_t& v, bool& no_limit) {
+	string t;
+	if (!read_small_file(path, t)) {
+		return false;
+	}
+	no_limit = false;
+	if (t == "max") {
+		no_limit = true;
+		return true;
+	}
+	if (!parse_number(t, v)) {
+		return false;
+	}
+	if (v >= (1ULL << 62)) {
+		no_limit = true;
+	}
+	return true;
+}
+
+bool read_usage(const string& path, uint64_t& v) {
+	string t;
+	return read_small_file(path, t) && parse_number(t, v);
+}
+
+string parent_of(const string& p) {
+	const size_t i = p.rfind('/');
+	return i == string::npos ? string() : p.substr(0, i);
+}
+
+// Walks from `leaf` up to `base` (the mount root of the hierarchy), taking the tightest room. `limit_name` and
+// `usage_name` are the files of the version. The leaf must have a readable limit file (else the version is absent or the
+// read fails); an ancestor below the root without one fails; the root itself may have none (the host's top cgroup).
+cgroup_result walk_cgroup(const string& base, const string& rel, const char* limit_name, const char* usage_name, const char* ver) {
+	cgroup_result r;
+	string rel_path = rel;
+	while (rel_path.size() > 1 && rel_path[rel_path.size() - 1] == '/') {
+		rel_path.erase(rel_path.size() - 1);
+	}
+	if (rel_path == "/") {
+		rel_path.clear();
+	}
+	bool first = true;
+	for (;;) {
+		const string dir = base + rel_path;
+		uint64_t limit = 0;
+		bool none = false;
+		const string lf = dir + "/" + limit_name;
+		if (!read_limit(lf, limit, none)) {
+			if (!first && rel_path.empty() && access(lf.c_str(), F_OK) != 0 && errno == ENOENT) {
+				break;		// the top cgroup of the host has no limit file: no bound there
+			}
+			r.ok = false;
+			r.limited = false;
+			r.room = 0;
+			r.detail = lf;
+			return r;
+		}
+		first = false;
+		if (!none) {
+			uint64_t cur = 0;
+			const string uf = dir + "/" + usage_name;
+			if (!read_usage(uf, cur)) {
+				r.ok = false;
+				r.limited = false;
+				r.room = 0;
+				r.detail = uf;
+				return r;
+			}
+			const uint64_t margin = cgroup_margin(limit);
+			const uint64_t used = cur + margin;
+			const uint64_t room = (used >= cur && limit > used) ? limit - used : 0;
+			if (!r.limited || room < r.room) {
+				r.room = room;
+				r.detail = string(ver) + " " + dir;
+			}
+			r.limited = true;
+		}
+		if (rel_path.empty()) {
+			break;
+		}
+		rel_path = parent_of(rel_path);
+	}
+	r.ok = true;
+	if (!r.limited) {
+		r.room = ~0ULL;
+		r.detail = string(ver) + " unbounded";
+	}
+	return r;
+}
+
+}	// namespace
+
+uint64_t cgroup_margin(uint64_t limit_bytes) {
+	const uint64_t kMin = 1ULL << 30;
+	const uint64_t tenth = limit_bytes / 10;
+	return tenth > kMin ? tenth : kMin;
+}
+
+cgroup_result cgroup_room(const string& proc_cgroup, const string& root) {
+	cgroup_result r;
+	string text;
+	if (!read_small_file(proc_cgroup, text)) {
+		r.room = 0;
+		r.detail = proc_cgroup;
+		return r;
+	}
+	string v2_path, v1_path;
+	bool have_v2 = false, have_v1 = false;
+	std::istringstream in(text);
+	string line;
+	while (std::getline(in, line)) {
+		const size_t a = line.find(':');
+		if (a == string::npos) {
+			continue;
+		}
+		const size_t b = line.find(':', a + 1);
+		if (b == string::npos) {
+			continue;
+		}
+		const string controllers = line.substr(a + 1, b - a - 1);
+		const string path = line.substr(b + 1);
+		if (a == 1 && line[0] == '0' && controllers.empty()) {
+			v2_path = path;
+			have_v2 = true;
+		} else {
+			// v1: a comma separated list of controllers
+			size_t i = 0;
+			while (i <= controllers.size()) {
+				size_t j = controllers.find(',', i);
+				if (j == string::npos) {
+					j = controllers.size();
+				}
+				const string c = controllers.substr(i, j - i);
+				if (c == "memory" || c == "name=memory") {
+					v1_path = path;
+					have_v1 = true;
+				}
+				i = j + 1;
+			}
+		}
+	}
+	// v2 when its files are there; a v2 leaf that cannot be read is a failure (not a reason to look at v1)
+	if (have_v2) {
+		const string leaf = root + (v2_path == "/" ? string() : v2_path);
+		if (access((leaf + "/memory.max").c_str(), F_OK) == 0 || access((leaf + "/memory.current").c_str(), F_OK) == 0
+			|| !have_v1) {
+			return walk_cgroup(root, v2_path, "memory.max", "memory.current", "v2");
+		}
+	}
+	if (have_v1) {
+		const string bases[2] = { root + "/memory", root };
+		for (int i = 0; i < 2; i++) {
+			const string leaf = bases[i] + (v1_path == "/" ? string() : v1_path);
+			if (access((leaf + "/memory.limit_in_bytes").c_str(), F_OK) == 0) {
+				return walk_cgroup(bases[i], v1_path, "memory.limit_in_bytes", "memory.usage_in_bytes", "v1");
+			}
+		}
+		r.room = 0;
+		r.detail = root + "/memory" + v1_path + "/memory.limit_in_bytes";
+		return r;
+	}
+	r.room = 0;
+	r.detail = proc_cgroup + " (no memory cgroup)";
+	return r;
+}
+
+space_info probe_space(const string& path, const string& meminfo_path, const string& proc_cgroup, const string& cgroup_root) {
 	space_info s;
 	struct statvfs vfs;
 	if (statvfs(path.c_str(), &vfs) != 0) {
@@ -336,26 +532,58 @@ space_info probe_space(const string& path, const string& meminfo_path) {
 		const unsigned long t = static_cast<unsigned long>(fs.f_type);
 		s.ram_backed = (t == 0x01021994UL /* TMPFS_MAGIC */ || t == 0x858458f6UL /* RAMFS_MAGIC */);
 	}
-	FILE* f = fopen(meminfo_path.c_str(), "r");
-	if (f != NULL) {
-		string text;
-		char buf[4096];
-		size_t n;
-		while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-			text.append(buf, n);
-		}
-		fclose(f);
+	// MemAvailable is informative for every medium; only a RAM-backed one depends on it
+	string text;
+	if (read_small_file(meminfo_path, text)) {
 		s.mem_available = parse_mem_available(text);
 	}
 	if (s.ram_backed) {
-		// the spool is memory: the binding limit is what the machine can still give
-		if (s.mem_available > 0 && s.mem_available < s.free_bytes) {
-			s.free_bytes = s.mem_available;
-		}
+		// The spool is memory, charged to the cgroup of the writer: the room is the smallest of the tmpfs free space,
+		// what the host can still give and what the cgroup has left. Whatever cannot be read is room 0 (never grow).
 		s.device_bytes = 0;
+		if (s.mem_available == 0) {
+			s.unreadable = kReasonRamMeminfoUnreadable;
+			s.detail = meminfo_path;
+		}
+		const cgroup_result g = cgroup_room(proc_cgroup, cgroup_root);
+		if (!g.ok) {
+			if (s.unreadable.empty()) {
+				s.unreadable = kReasonRamCgroupUnreadable;
+				s.detail = g.detail;
+			}
+		} else {
+			s.cgroup_limited = g.limited;
+			s.cgroup_room = g.room;
+		}
+		if (!s.unreadable.empty()) {
+			s.free_bytes = 0;
+		} else {
+			if (s.mem_available < s.free_bytes) {
+				s.free_bytes = s.mem_available;
+			}
+			if (s.cgroup_limited && s.cgroup_room < s.free_bytes) {
+				s.free_bytes = s.cgroup_room;
+			}
+		}
 	}
 	s.ok = true;
 	return s;
+}
+
+bool precheck_ok(const space_info& s, uint64_t total_files_bytes, uint64_t spool_min, uint64_t floor_bytes, string* why) {
+	if (!s.ok) {
+		if (why != NULL) {
+			*why = "space_unreadable";
+		}
+		return false;
+	}
+	if (s.ram_backed && !s.unreadable.empty()) {
+		if (why != NULL) {
+			*why = s.unreadable;
+		}
+		return false;
+	}
+	return precheck_ok(s.free_bytes, total_files_bytes, spool_min, floor_bytes);
 }
 // }}}
 
@@ -539,6 +767,7 @@ struct seed_wal_spool::impl {
 	uint64_t			probes;
 	uint64_t			paused_ms;
 	bool				paused;
+	string				pause_reason;
 	bool				caught_up;
 	int64_t				first_slice_ms;
 	uint64_t			cap_in_force;
@@ -834,7 +1063,8 @@ void seed_wal_spool::impl::run() {
 
 		// 2. room: the static cap, lowered to what the medium has left (measured again every recheck_ms)
 		if (last_recheck_ms == 0 || now - last_recheck_ms >= this->cfg.recheck_ms) {
-			space = this->cfg.space ? this->cfg.space() : probe_space(this->cfg.dir, this->cfg.meminfo_path);
+			space = this->cfg.space ? this->cfg.space() : probe_space(this->cfg.dir, this->cfg.meminfo_path,
+				this->cfg.proc_cgroup, this->cfg.cgroup_root);
 			last_recheck_ms = now;
 			rebase = true;
 		}
@@ -851,6 +1081,11 @@ void seed_wal_spool::impl::run() {
 			free_est = base_free > used - base_used ? base_free - (used - base_used) : 0;
 		} else {
 			free_est = base_free + (base_used - used);
+		}
+		// a RAM medium whose room cannot be read has room 0 (pause), whatever the last estimate was
+		const bool ram_blind = space.ok && space.ram_backed && !space.unreadable.empty();
+		if (ram_blind) {
+			free_est = 0;
 		}
 		// an unreadable medium is not a license to fill it: keep the static cap only
 		uint64_t eff = space.ok ? effective_cap(this->cfg.cap_bytes, used, free_est, reserve)
@@ -872,6 +1107,15 @@ void seed_wal_spool::impl::run() {
 				pause_began_ms = now;
 				log_notice("seed spool: full (%llu bytes of %llu): the reader pauses at %llu",
 					(unsigned long long)used, (unsigned long long)eff, (unsigned long long)this->head);
+			}
+			if (ram_blind) {
+				if (this->pause_reason != space.unreadable) {
+					log_notice("seed spool: the memory room cannot be read (%s: %s): room 0, the reader stays paused",
+						space.unreadable.c_str(), space.detail.c_str());
+				}
+				this->pause_reason = space.unreadable;
+			} else {
+				this->pause_reason.clear();
 			}
 			const int64_t before = mono_ms();
 			this->wait_locked(std::min<int64_t>(this->cfg.poll_ms, 1000));
@@ -905,6 +1149,7 @@ void seed_wal_spool::impl::run() {
 		pthread_mutex_lock(&this->mu);
 		if (this->paused) {
 			this->paused = false;
+			this->pause_reason.clear();
 			log_notice("seed spool: the reader resumes at %llu after %lld ms", (unsigned long long)this->head,
 				(long long)(mono_ms() - pause_began_ms));
 		}
@@ -1129,6 +1374,7 @@ spool_stats seed_wal_spool::snapshot() const {
 	s.probes = p->probes;
 	s.paused_ms = p->paused_ms;
 	s.paused = p->paused;
+	s.pause_reason = p->pause_reason;
 	s.caught_up = p->caught_up;
 	s.cap_in_force = p->cap_in_force;
 	s.last_lag_ms = p->last_lag_ms;

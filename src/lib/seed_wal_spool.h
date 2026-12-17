@@ -117,14 +117,17 @@ extern const char* const kReasonSpoolIo;			// a spool write failed
 extern const char* const kReasonSpoolDiskSlow;		// the durable head lags the in-memory head by more than seed-spool-max-lag-s
 extern const char* const kReasonSpoolDirty;			// the spool directory holds something that is not this attempt's
 extern const char* const kReasonCheckpointIdentity;	// S4: the checkpoint is of another history than the WAL stream
+extern const char* const kReasonRamMeminfoUnreadable;	// RAM-backed spool: MemAvailable could not be read -> room 0 (pause)
+extern const char* const kReasonRamCgroupUnreadable;	// RAM-backed spool: the cgroup's memory limit/usage could not be read -> room 0 (pause)
 // }}}
 
 // {{{ capacity (pure; the numbers are measured by test_seed_wal_spool.cc)
 // The default cap of a spool on a DISK: min(free - S - floor, 25 % of the device, 256 GiB); 0 when nothing is left.
 uint64_t auto_cap_disk(uint64_t free_bytes, uint64_t total_files_bytes, uint64_t floor_bytes, uint64_t device_bytes);
-// The default cap of a spool on RAM-backed storage (tmpfs): the spool is memory, so min(10 % of MemAvailable at start,
-// configured (0 = none)). `configured` is seed-wal-spool-max-bytes.
-uint64_t auto_cap_ram(uint64_t mem_available, uint64_t configured);
+// The default cap of a spool on RAM-backed storage (tmpfs): the spool is memory, so min(10 % of the memory the process
+// can still get, configured (0 = none)). That memory is the smaller of MemAvailable and `cgroup_room` (the room the
+// process's cgroup has left, see cgroup_room(); ~0 = no cgroup bound). `configured` is seed-wal-spool-max-bytes.
+uint64_t auto_cap_ram(uint64_t mem_available, uint64_t configured, uint64_t cgroup_room = ~0ULL);
 // spool_min = max(1 GiB, 2 x wal_bytes_per_second x (estimated_transfer_s + 600)): what the receiver needs free for the
 // spool besides the files (design §2.4 rule 1).
 uint64_t spool_min_bytes(double wal_bytes_per_second, double estimated_transfer_s);
@@ -139,16 +142,42 @@ uint64_t effective_cap(uint64_t cap, uint64_t used, uint64_t free_now, uint64_t 
 bool converged(uint64_t pending_bytes, double observed_bytes_per_second);
 
 struct space_info {
-	uint64_t	free_bytes;		// available to this process on the spool's medium (disk: statvfs; tmpfs: MemAvailable)
+	uint64_t	free_bytes;		// available to this process on the spool's medium (disk: statvfs; tmpfs: min(tmpfs free, MemAvailable, cgroup room))
 	uint64_t	device_bytes;	// size of the device (disk) or 0
 	bool		ram_backed;		// the medium is tmpfs/ramfs
 	uint64_t	mem_available;	// MemAvailable (kB * 1024) from the meminfo file, 0 if unreadable
+	uint64_t	cgroup_room;	// RAM-backed: memory.max - memory.current - margin of the tightest cgroup on the path; ~0 = no bound
+	bool		cgroup_limited;	// RAM-backed: some cgroup on the path has a limit
+	string		unreadable;		// RAM-backed: empty, or the named reason (kReasonRam*Unreadable) the room could not be read: free_bytes is 0
+	string		detail;			// what exactly could not be read (for the log)
 	bool		ok;
-	space_info(): free_bytes(0), device_bytes(0), ram_backed(false), mem_available(0), ok(false) {}
+	space_info(): free_bytes(0), device_bytes(0), ram_backed(false), mem_available(0), cgroup_room(~0ULL),
+		cgroup_limited(false), ok(false) {}
 };
-// statvfs + statfs of `path`, and MemAvailable from `meminfo_path`. For RAM-backed storage free_bytes is the smaller of the
-// tmpfs free space and MemAvailable.
-space_info probe_space(const string& path, const string& meminfo_path = "/proc/meminfo");
+
+// The memory room of the process's own cgroup (docs/seed-wal-spool.md): tmpfs pages are charged to the cgroup of the
+// writer, so the limit that matters is memory.max, not the host's memory.
+struct cgroup_result {
+	bool		ok;			// false: a file that had to be read could not be (fail closed: the caller uses room 0)
+	bool		limited;	// some cgroup from the process's own up to the mount root has a limit
+	uint64_t	room;		// min over the limited cgroups of (limit - current - margin), floored at 0; ~0 when not limited
+	string		detail;		// the failing file, or "v2"/"v1" and the tightest level
+	cgroup_result(): ok(false), limited(false), room(~0ULL) {}
+};
+// The margin kept below a limit for the process's own growth (block cache, memtables, snapshot receive buffers):
+// max(10 % of the limit, 1 GiB).
+uint64_t cgroup_margin(uint64_t limit_bytes);
+// `proc_cgroup` is /proc/self/cgroup, `root` the cgroup mount (/sys/fs/cgroup). cgroup v2 first; v1 when v2 files are absent.
+cgroup_result cgroup_room(const string& proc_cgroup = "/proc/self/cgroup", const string& root = "/sys/fs/cgroup");
+
+// statvfs + statfs of `path`, and MemAvailable from `meminfo_path`. For RAM-backed storage free_bytes is the smallest of the
+// tmpfs free space, MemAvailable and the cgroup room; a read failure of either leaves 0 and names the reason in `unreadable`.
+// Disk-backed media: statvfs only.
+space_info probe_space(const string& path, const string& meminfo_path = "/proc/meminfo",
+	const string& proc_cgroup = "/proc/self/cgroup", const string& cgroup_root = "/sys/fs/cgroup");
+// The precheck before the first byte, on a measured medium. A RAM-backed medium whose room cannot be read refuses
+// (`why` names it); otherwise as the plain precheck_ok on free_bytes. The serial seed path does not call this.
+bool precheck_ok(const space_info& s, uint64_t total_files_bytes, uint64_t spool_min, uint64_t floor_bytes, string* why = NULL);
 // MemAvailable of a meminfo text, in bytes; 0 if absent.
 uint64_t parse_mem_available(const string& meminfo_text);
 // }}}
@@ -198,6 +227,8 @@ struct config {
 	int			retry_ms;
 	int			recheck_ms;			// how often the free space / MemAvailable is read again
 	string		meminfo_path;
+	string		proc_cgroup;		// /proc/self/cgroup (a test supplies a file)
+	string		cgroup_root;		// /sys/fs/cgroup (a test supplies a tree)
 	// Free space on the spool's medium. Default: probe_space(dir). A test substitutes it.
 	std::function<space_info()>	space;
 	// Bytes that must stay free on the medium besides the spool: the floor plus the snapshot files still to arrive. Default 0.
@@ -209,7 +240,8 @@ struct config {
 	config(): cp_seq(0), resume(false), resume_from(0), cap_bytes(0),
 		group_bytes(16ULL << 20), group_ms(10000), slice_batches(1000), slice_bytes(16ULL << 20),
 		poll_ms(500), probe_ms(60000), max_lag_ms(120000), max_bps(64ULL << 20),
-		transport_retries(3), retry_ms(1000), recheck_ms(5000), meminfo_path("/proc/meminfo") {}
+		transport_retries(3), retry_ms(1000), recheck_ms(5000), meminfo_path("/proc/meminfo"),
+		proc_cgroup("/proc/self/cgroup"), cgroup_root("/sys/fs/cgroup") {}
 };
 
 struct spool_stats {
@@ -224,6 +256,7 @@ struct spool_stats {
 	uint64_t	probes;
 	uint64_t	paused_ms;		// total time the reader did not ask because the spool was full / the medium low
 	bool		paused;
+	string		pause_reason;	// while paused for an unreadable RAM room: the named reason; else empty
 	bool		caught_up;		// the last slice said there was nothing more
 	double		wal_bytes_per_second;	// since the first slice
 	uint64_t	cap_in_force;

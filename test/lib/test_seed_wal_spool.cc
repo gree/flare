@@ -42,6 +42,7 @@
 #include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -439,6 +440,87 @@ vector<wal_archive::record> read_spool(const string& dir, string& err) {
 	return all;
 }
 
+
+// {{{ fake cgroup trees (the readers take a root path, so no test touches the real /sys/fs/cgroup)
+const char cg_root[] = "tmp_seedspool_cg";
+const char cg_proc[] = "tmp_seedspool_proc_cgroup";
+
+void cg_rm() {
+	cut_remove_path(cg_root, NULL);
+	cut_remove_path(cg_proc, NULL);
+}
+
+void cg_mkdirs(const string& rel) {
+	string cur = cg_root;
+	mkdir(cur.c_str(), 0700);
+	size_t i = 0;
+	while (i < rel.size()) {
+		size_t j = rel.find('/', i);
+		if (j == string::npos) {
+			j = rel.size();
+		}
+		if (j > i) {
+			cur += "/" + rel.substr(i, j - i);
+			mkdir(cur.c_str(), 0700);
+		}
+		i = j + 1;
+	}
+}
+
+void cg_put(const string& rel_dir, const string& name, const string& value) {
+	cg_mkdirs(rel_dir);
+	// no cutter assertion here: the reader thread calls this through the space seam
+	FILE* f = fopen((string(cg_root) + rel_dir + "/" + name).c_str(), "w");
+	if (f != NULL) {
+		fputs(value.c_str(), f);
+		fclose(f);
+	}
+}
+
+void cg_proc_write(const string& text) {
+	FILE* f = fopen(cg_proc, "w");
+	cut_assert_not_null(f);
+	fputs(text.c_str(), f);
+	fclose(f);
+}
+
+string cgnum(uint64_t v) {
+	char b[32];
+	snprintf(b, sizeof(b), "%llu\n", (unsigned long long)v);
+	return b;
+}
+
+// a RAM-backed space_info built as probe_space builds it, from a meminfo value and the fake cgroup tree
+space_info ram_space(uint64_t mem_available, uint64_t tmpfs_free) {
+	space_info s;
+	s.ok = true;
+	s.ram_backed = true;
+	s.mem_available = mem_available;
+	s.free_bytes = tmpfs_free;
+	if (mem_available == 0) {
+		s.unreadable = kReasonRamMeminfoUnreadable;
+	}
+	const cgroup_result g = cgroup_room(cg_proc, cg_root);
+	if (!g.ok) {
+		if (s.unreadable.empty()) {
+			s.unreadable = kReasonRamCgroupUnreadable;
+		}
+	} else {
+		s.cgroup_limited = g.limited;
+		s.cgroup_room = g.room;
+	}
+	if (!s.unreadable.empty()) {
+		s.free_bytes = 0;
+	} else {
+		s.free_bytes = std::min(s.free_bytes, s.mem_available);
+		if (s.cgroup_limited) {
+			s.free_bytes = std::min(s.free_bytes, s.cgroup_room);
+		}
+	}
+	return s;
+}
+// }}}
+
 }	// namespace
 
 namespace test_seed_wal_spool {
@@ -596,6 +678,213 @@ void test_capacity_meminfo_and_medium() {
 	}
 	cut_assert_false(probe_space("/no/such/dir/at/all", meminfo_file).ok);
 }
+
+// {{{ the cgroup bound of a RAM-backed spool
+void test_cgroup_limit_below_host_memory_sets_the_room_and_the_cap() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	cg_proc_write("0::/pod\n");
+	cg_put("/pod", "memory.max", cgnum(20 * GiB));
+	cg_put("/pod", "memory.current", cgnum(5 * GiB));
+	cgroup_result g = cgroup_room(cg_proc, cg_root);
+	cut_assert_true(g.ok);
+	cut_assert_true(g.limited);
+	// limit - current - margin; the margin is max(10 % of the limit, 1 GiB) = 2 GiB
+	cppcut_assert_equal(2 * GiB, cgroup_margin(20 * GiB));
+	cppcut_assert_equal(1 * GiB, cgroup_margin(3 * GiB));
+	cppcut_assert_equal(13 * GiB, g.room);
+	// the host has 64 GiB available: the cap follows the cgroup (a tenth of 13 GiB), not the host (a tenth of 64)
+	cppcut_assert_equal(13 * GiB / 10, auto_cap_ram(64 * GiB, 0, g.room));
+	cppcut_assert_equal(64 * GiB / 10, auto_cap_ram(64 * GiB, 0));
+	cppcut_assert_equal(1 * GiB, auto_cap_ram(64 * GiB, 1 * GiB, g.room));
+	// the room is what the medium reports, whatever the host and the tmpfs have
+	space_info s = ram_space(64 * GiB, 64 * GiB);
+	cut_assert_true(s.unreadable.empty());
+	cppcut_assert_equal(13 * GiB, s.free_bytes);
+	// the cgroup moves (memory.current is read again each time): the same bound, lower
+	cg_put("/pod", "memory.current", cgnum(15 * GiB));
+	cppcut_assert_equal(3 * GiB, ram_space(64 * GiB, 64 * GiB).free_bytes);
+	// the host has less than the cgroup: the host value
+	cppcut_assert_equal(2 * GiB, ram_space(2 * GiB, 64 * GiB).free_bytes);
+	cg_rm();
+}
+
+void test_cgroup_current_inside_the_margin_is_room_zero() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	cg_proc_write("0::/pod\n");
+	cg_put("/pod", "memory.max", cgnum(20 * GiB));
+	cg_put("/pod", "memory.current", cgnum(18 * GiB));		// exactly the margin left
+	cgroup_result g = cgroup_room(cg_proc, cg_root);
+	cut_assert_true(g.ok);
+	cppcut_assert_equal(static_cast<uint64_t>(0), g.room);
+	cg_put("/pod", "memory.current", cgnum(19 * GiB));		// inside the margin
+	cppcut_assert_equal(static_cast<uint64_t>(0), cgroup_room(cg_proc, cg_root).room);
+	cg_put("/pod", "memory.current", cgnum(25 * GiB));		// above the limit
+	cppcut_assert_equal(static_cast<uint64_t>(0), cgroup_room(cg_proc, cg_root).room);
+	cppcut_assert_equal(static_cast<uint64_t>(0), auto_cap_ram(64 * GiB, 0, 0));
+	cg_rm();
+}
+
+void test_cgroup_leaf_max_takes_the_parents_bound() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	cg_proc_write("0::/kube/pod/ctr\n");
+	cg_put("/kube/pod/ctr", "memory.max", "max\n");
+	cg_put("/kube/pod/ctr", "memory.current", cgnum(1 * GiB));
+	cg_put("/kube/pod", "memory.max", cgnum(10 * GiB));
+	cg_put("/kube/pod", "memory.current", cgnum(2 * GiB));
+	cg_put("/kube", "memory.max", "max\n");
+	cg_put("/kube", "memory.current", cgnum(3 * GiB));
+	cgroup_result g = cgroup_room(cg_proc, cg_root);
+	cut_assert_true(g.ok);
+	cut_assert_true(g.limited);
+	cppcut_assert_equal(7 * GiB, g.room);		// 10 - 2 - max(1, 1)
+	// a looser limit at the leaf does not widen the parent's
+	cg_put("/kube/pod/ctr", "memory.max", cgnum(100 * GiB));
+	cppcut_assert_equal(7 * GiB, cgroup_room(cg_proc, cg_root).room);
+	// and a tighter one narrows it
+	cg_put("/kube/pod/ctr", "memory.max", cgnum(4 * GiB));
+	cppcut_assert_equal(static_cast<uint64_t>(2 * GiB), cgroup_room(cg_proc, cg_root).room);		// 4 - 1 - 1
+	// no limit anywhere (the top cgroup of a host has no memory.max): no cgroup bound
+	cg_put("/kube/pod/ctr", "memory.max", "max\n");
+	cg_put("/kube/pod", "memory.max", "max\n");
+	g = cgroup_room(cg_proc, cg_root);
+	cut_assert_true(g.ok);
+	cut_assert_false(g.limited);
+	cppcut_assert_equal(static_cast<uint64_t>(~0ULL), g.room);
+	cppcut_assert_equal(64 * GiB, ram_space(64 * GiB, 64 * GiB).free_bytes);
+	cg_rm();
+}
+
+void test_cgroup_unreadable_files_fail_closed() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	// no /proc/self/cgroup
+	cut_assert_false(cgroup_room(cg_proc, cg_root).ok);
+	cg_proc_write("0::/pod\n");
+	// no memory.max at the leaf
+	cg_mkdirs("/pod");
+	cgroup_result g = cgroup_room(cg_proc, cg_root);
+	cut_assert_false(g.ok);
+	cppcut_assert_equal(static_cast<uint64_t>(0), g.room);
+	// memory.max not a number
+	cg_put("/pod", "memory.max", "junk\n");
+	cut_assert_false(cgroup_room(cg_proc, cg_root).ok);
+	// a limit without memory.current
+	cg_put("/pod", "memory.max", cgnum(20 * GiB));
+	cut_assert_false(cgroup_room(cg_proc, cg_root).ok);
+	cg_put("/pod", "memory.current", "x\n");
+	cut_assert_false(cgroup_room(cg_proc, cg_root).ok);
+	cg_put("/pod", "memory.current", cgnum(1 * GiB));
+	cut_assert_true(cgroup_room(cg_proc, cg_root).ok);
+	// an ancestor under the root whose memory.max is missing
+	cg_proc_write("0::/a/b\n");
+	cg_put("/a/b", "memory.max", "max\n");
+	cg_mkdirs("/a");
+	cut_assert_false(cgroup_room(cg_proc, cg_root).ok);
+	// an unreadable file for a RAM medium: room 0 with the cgroup reason; MemAvailable unreadable: its own reason
+	space_info s = ram_space(64 * GiB, 64 * GiB);
+	cppcut_assert_equal(string(kReasonRamCgroupUnreadable), s.unreadable);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s.free_bytes);
+	cg_put("/a", "memory.max", "max\n");
+	cut_assert_true(ram_space(64 * GiB, 64 * GiB).unreadable.empty());
+	s = ram_space(0, 64 * GiB);
+	cppcut_assert_equal(string(kReasonRamMeminfoUnreadable), s.unreadable);
+	cppcut_assert_equal(static_cast<uint64_t>(0), s.free_bytes);
+	cg_rm();
+}
+
+void test_cgroup_v1_files_follow_the_same_rules() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	cg_proc_write("12:cpu,cpuacct:/pod\n7:memory:/kube/pod\n");
+	cg_put("/memory/kube/pod", "memory.limit_in_bytes", cgnum(10 * GiB));
+	cg_put("/memory/kube/pod", "memory.usage_in_bytes", cgnum(2 * GiB));
+	cg_put("/memory/kube", "memory.limit_in_bytes", "9223372036854771712\n");		// the parent has no limit
+	cgroup_result g = cgroup_room(cg_proc, cg_root);
+	cut_assert_true(g.ok);
+	cut_assert_true(g.limited);
+	cppcut_assert_equal(7 * GiB, g.room);
+	// the parent's limit when the leaf has none (v1 writes "no limit" as a huge number)
+	cg_put("/memory/kube/pod", "memory.limit_in_bytes", "9223372036854771712\n");
+	cg_put("/memory/kube", "memory.limit_in_bytes", cgnum(5 * GiB));
+	cg_put("/memory/kube", "memory.usage_in_bytes", cgnum(1 * GiB));
+	g = cgroup_room(cg_proc, cg_root);
+	cut_assert_true(g.ok);
+	cppcut_assert_equal(3 * GiB, g.room);
+	// unreadable usage
+	cg_put("/memory/kube", "memory.usage_in_bytes", "z\n");
+	cut_assert_false(cgroup_room(cg_proc, cg_root).ok);
+	// the memory controller mounted at the root itself (a container with only that mount)
+	cg_rm();
+	cg_proc_write("4:memory:/\n");
+	cg_put("", "memory.limit_in_bytes", cgnum(8 * GiB));
+	cg_put("", "memory.usage_in_bytes", cgnum(1 * GiB));
+	g = cgroup_room(cg_proc, cg_root);
+	cut_assert_true(g.ok);
+	cppcut_assert_equal(6 * GiB, g.room);
+	// v1 files that are not there at all
+	cg_rm();
+	cg_proc_write("4:memory:/gone\n");
+	cut_assert_false(cgroup_room(cg_proc, cg_root).ok);
+	cg_rm();
+}
+
+void test_cgroup_probe_space_on_a_ram_medium_and_a_disk_medium_unchanged() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	FILE* fp = fopen(meminfo_file, "w");
+	fputs("MemAvailable:   67108864 kB\n", fp);		// 64 GiB
+	fclose(fp);
+	cg_proc_write("0::/pod\n");
+	cg_put("/pod", "memory.max", cgnum(20 * GiB));
+	cg_put("/pod", "memory.current", cgnum(5 * GiB));
+	struct stat st;
+	if (stat("/dev/shm", &st) == 0) {
+		space_info r = probe_space("/dev/shm", meminfo_file, cg_proc, cg_root);
+		if (r.ok && r.ram_backed) {
+			cut_assert_true(r.unreadable.empty());
+			cut_assert_true(r.cgroup_limited);
+			cppcut_assert_equal(13 * GiB, r.cgroup_room);
+			cut_assert_true(r.free_bytes <= 13 * GiB);
+			// each way of not reading: room 0, a named reason, and the precheck refuses
+			space_info u = probe_space("/dev/shm", "/no/such/meminfo", cg_proc, cg_root);
+			cppcut_assert_equal(string(kReasonRamMeminfoUnreadable), u.unreadable);
+			cppcut_assert_equal(static_cast<uint64_t>(0), u.free_bytes);
+			string why;
+			cut_assert_false(precheck_ok(u, 0, 0, 0, &why));
+			cppcut_assert_equal(string(kReasonRamMeminfoUnreadable), why);
+			u = probe_space("/dev/shm", meminfo_file, "/no/such/proc_cgroup", cg_root);
+			cppcut_assert_equal(string(kReasonRamCgroupUnreadable), u.unreadable);
+			cppcut_assert_equal(static_cast<uint64_t>(0), u.free_bytes);
+			cut_assert_false(precheck_ok(u, 0, 0, 0, &why));
+			cppcut_assert_equal(string(kReasonRamCgroupUnreadable), why);
+		}
+	}
+	// a disk medium: statvfs only, the cgroup and meminfo files are not consulted
+	mkdir(spool_dir, 0700);
+	space_info d = probe_space(spool_dir, "/no/such/meminfo", "/no/such/proc_cgroup", "/no/such/root");
+	if (d.ok && !d.ram_backed) {
+		cut_assert_true(d.unreadable.empty());
+		cut_assert_false(d.cgroup_limited);
+		cut_assert_true(d.device_bytes > 0);
+		struct statvfs vfs;
+		cut_assert_equal_int(0, statvfs(spool_dir, &vfs));
+		cut_assert_true(d.free_bytes > 0);
+		cut_assert_true(precheck_ok(d, 0, 0, 0));
+		cut_assert_true(precheck_ok(d, 0, 0, d.free_bytes));
+		cut_assert_false(precheck_ok(d, 0, 0, d.free_bytes + 1));
+	}
+	// the precheck of a RAM space that was read is the plain one
+	space_info ok = ram_space(64 * GiB, 64 * GiB);
+	cut_assert_true(precheck_ok(ok, 1 * GiB, 1 * GiB, 1 * GiB));
+	cut_assert_false(precheck_ok(ok, 10 * GiB, 3 * GiB, 1 * GiB));
+	space_info bad;		// statvfs failed
+	cut_assert_false(precheck_ok(bad, 0, 0, 0));
+	cg_rm();
+}
+// }}}
 // }}}
 
 // {{{ the reply parser: seam S1-S2, identity S3, CRC S5
@@ -1538,6 +1827,98 @@ void test_pressure_ram_backed_spool_is_capped_by_memory() {
 	cppcut_assert_equal(64 * MiB, auto_cap_ram(s.mem_available, 64 * MiB));
 	// then memory is taken by something else: with a 1 GiB reserve and 1.001 GiB available the spool may grow by 1 MiB only
 	cppcut_assert_equal(10 * MiB + 1 * MiB, effective_cap(200 * MiB, 10 * MiB, 1025 * MiB, 1024 * MiB));
+}
+
+// the RAM-backed medium is bounded by the pod's cgroup: full -> pause, never drop; the room is read again each time
+void test_pressure_cgroup_bounded_ram_spool_pauses_and_never_drops() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 100, 300);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	// the pod's limit is 100 GiB (margin 10 GiB); the host has 1 TiB available. memory.current is the rest of the pod
+	// (`other`) plus what the spool holds: a tmpfs file is charged to the pod.
+	const uint64_t limit = 100 * GiB;
+	const uint64_t margin = cgroup_margin(limit);
+	volatile uint64_t other = limit - margin - 6000;		// 6000 bytes of room for the spool
+	cg_proc_write("0::/pod\n");
+	cg_put("/pod", "memory.max", cgnum(limit));
+	config c = base_config(f);
+	c.group_bytes = 3000;
+	c.probe_ms = 100000;
+	c.recheck_ms = 10;
+	c.slice_batches = 5;
+	c.space = [&other]() -> space_info {
+		cg_put("/pod", "memory.current", cgnum(other + dir_bytes(spool_dir)));
+		return ram_space(1024 * GiB, 1024 * GiB);
+	};
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().paused; }, 10000));
+	const spool_stats p = sp.snapshot();
+	cut_assert_true(p.head < latest);
+	cut_assert_true(p.spool_bytes >= 6000);
+	cut_assert_true(p.spool_bytes + p.mem_bytes <= 16000);		// the cgroup's room, not the host's terabyte
+	cut_assert_true(p.pause_reason.empty());
+	const size_t asked = srv.request_count();
+	usleep(200000);
+	cppcut_assert_equal(asked, srv.request_count());
+	// the rest of the pod grows into the margin: room 0, still paused, nothing dropped
+	other = limit - margin + 1;
+	usleep(100000);
+	cut_assert_true(sp.snapshot().paused);
+	cppcut_assert_equal(p.head, sp.snapshot().head);
+	// the pod's memory is given back: the reader resumes and finishes
+	other = 1 * GiB;
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 10000));
+	sp.stop();
+	cppcut_assert_equal(latest, sp.snapshot().durable_head);
+	string err;
+	vector<wal_archive::record> r = read_spool(spool_dir, err);
+	cppcut_assert_equal(string(""), err);
+	uint64_t next = f.cp + 1;
+	for (size_t i = 0; i < r.size(); i++) {
+		cppcut_assert_equal(next, r[i].lsn);
+		next = r[i].last_lsn() + 1;
+	}
+	cppcut_assert_equal(latest + 1, next);
+	cg_rm();
+}
+
+// a RAM medium whose room cannot be read: the reader never grows (room 0), the reason is named; it resumes when readable
+void test_pressure_ram_room_unreadable_pauses_with_a_named_reason() {
+	const uint64_t GiB = 1ULL << 30;
+	cg_rm();
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 50, 300);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	cg_proc_write("0::/pod\n");		// no memory.max yet: unreadable
+	cg_mkdirs("/pod");
+	config c = base_config(f);
+	c.probe_ms = 100000;
+	c.recheck_ms = 10;
+	c.space = []() -> space_info { return ram_space(64 * GiB, 64 * GiB); };
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().paused; }, 10000));
+	usleep(100000);
+	spool_stats p = sp.snapshot();
+	cut_assert_true(p.paused);
+	cppcut_assert_equal(string(kReasonRamCgroupUnreadable), p.pause_reason);
+	cppcut_assert_equal(f.cp, p.head);
+	cppcut_assert_equal(static_cast<uint64_t>(0), p.spool_bytes + p.mem_bytes);
+	cppcut_assert_equal(static_cast<uint64_t>(0), srv.request_count());
+	cut_assert_false(sp.failed());
+	// readable again: it goes on
+	cg_put("/pod", "memory.max", "max\n");
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 10000));
+	cut_assert_true(sp.snapshot().pause_reason.empty());
+	sp.stop();
+	cg_rm();
 }
 // }}}
 

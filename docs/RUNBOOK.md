@@ -1321,11 +1321,17 @@ decide. The RPO is growing (`flare_standby_rpo_estimate_seconds`).
 4. Verify: `STANDBY_STATUS` `phase=following`, `hold=0`, `lag_lsn` shrinking, and
    `snapshots`/`seed_count` up by one.
 
-A first seed that was interrupted (the standby was restarted while its first
-snapshot was running) also holds, with the reason `interrupted_snapshot` and an
-empty or partial copy: nothing is lost by resetting it. A directory that is
-meant to start from nothing (a new standby host) has to be empty INCLUDING
-`STANDBY_LATCH`: with no latch and an empty copy the first seed is automatic.
+A restart during the FIRST seed (a new directory, the first snapshot still
+running, e.g. to change the bandwidth) does not hold: no copy of that directory
+was ever proven, so the standby takes the seed again by itself (log `the first
+seed is resumed on its own`, reason `first_seed_resume`). After the first proven
+seed (`STANDBY_PROVEN`) a restart in the middle of a later re-seed still holds,
+with the reason `interrupted_snapshot`, until you reset it. A directory whose
+latch was written by an older build (`FLARE_STANDBY_LATCH 1`) is not known to be
+unproven, so its interrupted first seed holds too: reset it (nothing is lost:
+the copy is empty or partial). A directory that is meant to start from nothing
+(a new standby host) has to be empty INCLUDING `STANDBY_LATCH` and
+`STANDBY_PROVEN`: with no latch and an empty copy the first seed is automatic.
 
 **Planned switches are not supposed to hold the standby.** A demoted master
 keeps its connection to the standby and hands over the rest of its WAL (the

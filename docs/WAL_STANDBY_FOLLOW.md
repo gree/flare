@@ -68,6 +68,7 @@ data_dir の中:
 | `STANDBY_STATE` | 耐久の記録: `phase`（`seeding` / `following`）、追っている source の `epoch` `incarnation` `master_id`、自分の copy の `local_incarnation`、`seed_seq`、`seed_count`。tmp＋fsync＋rename で原子的に書く。`end` 行のない・知らないキー・欠けたキーは信用しない（記録なしと同じ） |
 | `STANDBY_STATUS` | 最新の状態の 1 行（§6） |
 | `STANDBY_LATCH` | **初回 seed の latch**。最初の snapshot を頼む**前**に tmp＋fsync＋rename で書き、消さない。DB の外（data_dir の直下）。ファイルがあれば（壊れていても）「set」と読む |
+| `STANDBY_PROVEN` | **seed が一度でも証明された記録**（`STANDBY_STATE` が `following` になった directory）。`_after_seed_proven` が、何かがそれに頼る前に tmp＋fsync＋rename で書き、消さない。DB の外。ファイルがあれば（壊れていても）「証明済み」と読む。latch は今の版が書く形式 2（`FLARE_STANDBY_LATCH 2`）で、この記録を持つことを示す |
 | `STANDBY_HOLD` | HOLD_COPY の記録（reason・kind・開始時刻・止めた時の identity と cursor・source）。再起動しても hold のまま。読めないときも hold |
 | `STANDBY_RESET_REQUEST` | ユーザーの初期化の要求（`flared --wal-standby-reset` が書く: partition・要求時刻・要求者・理由）。新しい copy が証明されるまで残る |
 | `STANDBY_RESET_LOG` | 完了した初期化の記録（1 行ずつ追記: 要求者・理由・hold の reason と cursor・新しい cursor） |
@@ -80,7 +81,7 @@ data_dir の中:
 
 ## 4. fail closed のトリガー
 
-follower は 1 回の slice ごとと、起動時・各ループの先頭で判定する。**止める**とはその応答から先を当てないこと（検証済みの前の部分は当たっている）。下の表の「取り直し」の行は、**初回 seed（§4.1）でなければ HOLD_COPY**（copy をそのまま保持して止まる）。判定の reason と、hold の kind（alert の分類、§8.2）は次のとおり。
+follower は 1 回の slice ごとと、起動時・各ループの先頭で判定する。**止める**とはその応答から先を当てないこと（検証済みの前の部分は当たっている）。下の表の「取り直し」の行は、**初回 seed（§4.1）とその再起動後の再開（一度も seed が証明されていない directory）でなければ HOLD_COPY**（copy をそのまま保持して止まる）。判定の reason と、hold の kind（alert の分類、§8.2）は次のとおり。
 
 | トリガー | 判定 | reason |
 |---|---|---|
@@ -127,7 +128,18 @@ follower は 1 回の slice ごとと、起動時・各ループの先頭で判�
 | ある（壊れていても） | 空でも空でなくても | HOLD。空は初回ではない |
 | 無いが `STANDBY_STATE` が `seeding`/`following`（latch より前の版の directory） | — | latch を書いて set として扱う |
 
-初回 seed が始まったら latch が立つので、**中断（クラッシュ・再起動）の後は自動で seed しない**（`STANDBY_STATE` は `seeding` のまま、reason `interrupted_snapshot` で hold）。同じプロセスの中での、同じ初回 seed の再試行（source が busy・転送の失敗）は新しい判断ではないので続ける。
+初回 seed が始まったら latch が立つ。**一度も seed が証明されていない directory**（`STANDBY_PROVEN` が無く、`STANDBY_STATE` が `following` になったことがない）では、中断（クラッシュ・再起動。帯域を変えるための再起動を含む）の後の取り直しの判定（`interrupted_snapshot` など）は HOLD にせず、**自動で seed をやり直す**（reason `first_seed_resume`、NOTICE で置き換えた判定を log する）。守る copy がまだ無いので、HOLD で守るものが無い。同じプロセスの中での再試行（source が busy・転送の失敗）も続ける。
+
+**一度でも seed が証明された後は変わらない**: その後の取り直しの判定（再起動が後の取り直しの途中だった場合の `interrupted_snapshot` を含む）は、ユーザーの初期化が無い限り HOLD。次は HOLD のまま（fail closed）:
+
+| directory の記録 | 扱い |
+|---|---|
+| 形式 2 の latch、`STANDBY_PROVEN` 無し、`STANDBY_STATE` が `following` でない | 一度も証明されていない: 自動で再開 |
+| `STANDBY_PROVEN` がある（壊れていても）／`STANDBY_STATE` が `following`（記録の直前のクラッシュ。起動時に記録を書く） | 証明済み: HOLD |
+| 形式 1 の latch（この変更より前の版）／読めない latch／別 partition の latch | 不明: HOLD。古い版の directory が証明済みだったかを示すものが無く、安全と示せないので自動で再開しない（その directory の初回 seed の中断はユーザーの初期化で取り直す） |
+| latch が無く `STANDBY_STATE` がある（latch より前の版） | seed 済み: HOLD |
+
+ユーザーの初期化（`STANDBY_RESET_REQUEST`）は耐久で、新しい copy が証明されるまで残るので、初期化の取り直しの途中の再起動は今まで通り `user_reset` で続く。
 
 ### 4.2 HOLD_COPY と初期化（取り直し）
 

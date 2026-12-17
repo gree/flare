@@ -1388,11 +1388,16 @@ after, and a master of the new release serves an rc81 standby as before):
 4. Do not reset (`--wal-standby-reset`) a standby that continues: it replaces a good copy.
 
 **If it holds** (`STANDBY_STATUS hold=1`, `STANDBY_HOLD` has the reason): follow
-[the hold procedure](#standby-hold). An upgrade that was started while a snapshot was
-being received (`phase=seeding`) holds with `interrupted_snapshot`, the same as any
-restart during the first seed of an rc81 directory: wait for the seed to finish
-before upgrading (`phase=following`), or accept the reset, which loses nothing
-because the copy is empty or partial. A directory that does not continue for any
+[the hold procedure](#standby-hold). A following standby never needs a new snapshot
+for an upgrade, of any release. The one case that holds is **a directory written by
+rc81 (or older) that is still in its first seed** (`phase=seeding`): its latch is the
+old format, which cannot show that no copy was ever proven there, so it holds with
+`interrupted_snapshot` (fail closed). It happens once, on the upgrade from rc81: wait
+for the seed to finish before upgrading (`phase=following`), or accept the one reset,
+which loses nothing because the copy is empty or partial. From rc82 on, the latch
+records that it was written by the directory's own first seed, and a restart or an
+upgrade during the first seed takes the seed again by itself (no hold, no reset).
+A directory that does not continue for any
 other reason is a finding: keep the directory, do not reset, report it with
 `STANDBY_STATE`, `STANDBY_HOLD` and the journal.
 

@@ -1223,6 +1223,7 @@ int restore_execute(size_t n, Probe probe, Destination destination, Push push, s
 // (STANDBY-RESEED-POLICY). All three live in the data directory NEXT TO the database, never in it: a
 // database that was emptied, replaced or half-written must not read as "never seeded".
 static const char* const kLatchFileName = "STANDBY_LATCH";
+static const char* const kProvenFileName = "STANDBY_PROVEN";
 static const char* const kHoldFileName = "STANDBY_HOLD";
 static const char* const kResetFileName = "STANDBY_RESET_REQUEST";
 static const char* const kResetLogFileName = "STANDBY_RESET_LOG";
@@ -1234,7 +1235,7 @@ namespace detail {
  *	else, nothing after `end`, a last line without its newline is torn. 0 = parsed into `kv`.
  */
 inline int parse_record(const std::string& text, const std::string& header, const char* const* keys, size_t nkeys,
-		std::map<std::string, std::string>& kv) {
+		std::map<std::string, std::string>& kv, const char* version = "1") {
 	kv.clear();
 	size_t pos = 0;
 	bool seen_header = false, ended = false;
@@ -1249,7 +1250,7 @@ inline int parse_record(const std::string& text, const std::string& header, cons
 			return -1;
 		}
 		if (!seen_header) {
-			if (line != header + " 1") {
+			if (line != header + " " + version) {
 				return -1;
 			}
 			seen_header = true;
@@ -1354,19 +1355,49 @@ inline reset_log_summary summarize_reset_log(const std::string& text, int partit
 struct latch_record {
 	int			partition;
 	int64_t		first_seed_unix;
-	latch_record(): partition(-1), first_seed_unix(0) {}
+	bool		tracks_proven;		// written by a build that records the proof of a seed (STANDBY_PROVEN): format 2
+	bool		own_first_seed;		// format 2 `origin first_seed`: written by this directory's own first seed, not backfilled
+	latch_record(): partition(-1), first_seed_unix(0), tracks_proven(true), own_first_seed(true) {}
 };
 
+/**
+ *	What a read of a file found. Only ENOENT is "absent"; a file that exists but cannot be read (EACCES, EIO, ...)
+ *	is "unknown", and the callers read unknown like present: a doubt never means "was never there".
+ */
+enum file_read { file_absent, file_present, file_unknown };
+
+/**
+ *	Format 2 (written now) names that this directory's proof of a seed is recorded in STANDBY_PROVEN, so the
+ *	absence of that file means "no seed was ever proven here". Format 1 (an older build) cannot say that: a
+ *	directory with a format 1 latch may have been proven long ago, so it is read as "unknown" (see ever_proven).
+ */
 inline std::string format_latch(const latch_record& r) {
-	return "FLARE_STANDBY_LATCH 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
-		+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\nend\n";
+	if (!r.tracks_proven) {
+		return "FLARE_STANDBY_LATCH 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
+			+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\nend\n";
+	}
+	return "FLARE_STANDBY_LATCH 2\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
+		+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\norigin " + (r.own_first_seed ? "first_seed" : "backfill")
+		+ "\nend\n";
 }
 
 inline int parse_latch(const std::string& text, latch_record& out) {
-	static const char* const keys[] = { "partition", "first_seed_unix" };
+	static const char* const keys1[] = { "partition", "first_seed_unix" };
+	static const char* const keys2[] = { "partition", "first_seed_unix", "origin" };
 	std::map<std::string, std::string> kv;
-	if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys, 2, kv) < 0) {
-		return -1;
+	bool tracks = true;
+	bool own = false;
+	if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys2, 3, kv, "2") == 0) {
+		if (kv["origin"] == "first_seed") {
+			own = true;
+		} else if (kv["origin"] != "backfill") {
+			return -1;
+		}
+	} else {
+		tracks = false;
+		if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys1, 2, kv, "1") < 0) {
+			return -1;
+		}
 	}
 	uint64_t p = 0, t = 0;
 	if (!detail::num(kv, "partition", p) || !detail::num(kv, "first_seed_unix", t) || p > 1000000) {
@@ -1374,7 +1405,65 @@ inline int parse_latch(const std::string& text, latch_record& out) {
 	}
 	out.partition = static_cast<int>(p);
 	out.first_seed_unix = static_cast<int64_t>(t);
+	out.tracks_proven = tracks;
+	out.own_first_seed = own;
 	return 0;
+}
+
+/**
+ *	The record that a seed of this data directory was PROVEN (STANDBY_STATE reached `following`): written
+ *	durably by the follower BEFORE anything relies on the proof, never removed.
+ */
+struct proven_record {
+	int			partition;
+	int64_t		proven_unix;
+	proven_record(): partition(-1), proven_unix(0) {}
+};
+
+inline std::string format_proven(const proven_record& r) {
+	return "FLARE_STANDBY_PROVEN 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nproven_unix "
+		+ detail::u64s(static_cast<uint64_t>(r.proven_unix)) + "\nend\n";
+}
+
+inline int parse_proven(const std::string& text, proven_record& out) {
+	static const char* const keys[] = { "partition", "proven_unix" };
+	std::map<std::string, std::string> kv;
+	if (detail::parse_record(text, "FLARE_STANDBY_PROVEN", keys, 2, kv) < 0) {
+		return -1;
+	}
+	uint64_t p = 0, t = 0;
+	if (!detail::num(kv, "partition", p) || !detail::num(kv, "proven_unix", t) || p > 1000000) {
+		return -1;
+	}
+	out.partition = static_cast<int>(p);
+	out.proven_unix = static_cast<int64_t>(t);
+	return 0;
+}
+
+/**
+ *	Was a seed ever PROVEN in this data directory? FALSE only when it can be shown that none was; every doubt is TRUE
+ *	(fail closed: the policy then holds as before).
+ *	  - STANDBY_PROVEN is there, or could not be read (unknown): proven.
+ *	  - the durable state is `following` now: proven (the crash fell between the state and the record).
+ *	  - a format 2 latch of this partition written by this directory's OWN first seed (`origin first_seed`), no
+ *	    proven record, state not following: never proven. Only a build that writes the proven record before it
+ *	    relies on the proof writes that latch, and only _begin_first_seed writes that origin.
+ *	  - anything else: proven. A latch that was backfilled (the directory had a state before it had a latch), a
+ *	    format 1 latch (an older build), a latch that cannot be read or names another partition: "unknown", and
+ *	    unknown holds. No latch but a state (`state_started`, a directory that predates the latch) was seeded.
+ *	    No latch and no state: nothing was started, the question does not arise.
+ */
+inline bool ever_proven(file_read latch, const std::string& latch_text, int partition, bool state_following,
+		file_read proven, bool state_started = false) {
+	if (proven != file_absent || state_following) {
+		return true;
+	}
+	if (latch == file_absent) {
+		return state_started;
+	}
+	latch_record l;
+	return !(latch == file_present && parse_latch(latch_text, l) == 0 && l.partition == partition && l.tracks_proven
+		&& l.own_first_seed);
 }
 
 /**
@@ -1487,13 +1576,16 @@ inline int parse_reset(const std::string& text, reset_request& out) {
  *	  first_seed_running  THIS process wrote the latch and has not yet proven that seed: a retry of the same
  *	                      first seed (the source was busy, the transfer broke) is not a new decision
  *	  reset_requested     the user asked for this partition to be initialized (STANDBY_RESET_REQUEST)
+ *	  ever_proven         a seed was proven in this data directory (see ever_proven()); TRUE unless it is shown
+ *	                      that none was, so the default holds
  */
 struct seed_gate {
 	bool	latch_set;
 	bool	copy_empty;
 	bool	first_seed_running;
 	bool	reset_requested;
-	seed_gate(): latch_set(true), copy_empty(false), first_seed_running(false), reset_requested(false) {}
+	bool	ever_proven;
+	seed_gate(): latch_set(true), copy_empty(false), first_seed_running(false), reset_requested(false), ever_proven(true) {}
 };
 
 /**
@@ -1538,7 +1630,8 @@ inline std::string hold_kind(const std::string& reason, bool planned_tail_read =
  *	through. A re-seed is carried out only when
  *	  - the user asked for it (reset_requested): reason "user_reset", or
  *	  - it is the first seed: no latch, an empty copy (the database's size alone never decides: a latch that is
- *	    set, or unreadable, means a seed was started once), or the retry of this process's own first seed.
+ *	    set, or unreadable, means a seed was started once), or the retry of this process's own first seed, or its
+ *	    resume after a restart (latch set, but no seed was ever proven in this directory: ever_proven).
  *	Everything else is HOLD_COPY: the copy is kept and nothing is applied until the user resets it.
  */
 inline verdict apply_seed_policy(const verdict& v, const seed_gate& g) {
@@ -1553,6 +1646,11 @@ inline verdict apply_seed_policy(const verdict& v, const seed_gate& g) {
 	}
 	if (!g.latch_set && g.copy_empty) {
 		return verdict(act_reseed, "first_seed");
+	}
+	if (g.latch_set && !g.ever_proven) {
+		// a restart during the FIRST seed: no copy of this directory was ever proven, so nothing is protected
+		// by a hold; the seed is carried out again (the reason it replaces is logged by the caller)
+		return verdict(act_reseed, "first_seed_resume");
 	}
 	return verdict(act_hold, v.reason);
 }

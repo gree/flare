@@ -118,8 +118,10 @@ Per pod (`docs/spec.md`, "A cordoned node is moved off proactively"; `docs/RUNBO
   `min(rocksdb-snapshot-bwlimit, receiver's request)`, flared default 32 MB/s. **The production deployment value (2 Gbps,
   262144 KB/s) is above the disk (195 MB/s): with the limiter on both passes it limits nothing the disk does not already
   limit.** The old unbounded CRC pass is gone, but at that value the stream can still take the whole device.
-* Time: ≈ 2 x size ÷ limit (*derived*): 50 GB at 32 MB/s ≈ 52 min, at 50 MB/s ≈ 33 min; the measured production 13–30 min
-  corresponds to ≥ 100 MB/s, i.e. most of the disk.
+* Time: ≈ 2 x size ÷ limit (*derived*; the sender reads each file twice, both passes on the limiter): 50 GB at 32 MB/s ≈
+  52 min, at 50 MB/s ≈ 33 min. The measured production 13–30 min for 47 GB corresponds to a transfer of 47 GB ÷ (13–30 min)
+  ≈ 26–60 MB/s and, with the two passes, a **disk read on the sender of 2 x 47 GB ÷ (13–30 min) ≈ 52–120 MB/s, i.e. about
+  27–62 % of the 195 MB/s disk** — a large share of the master's read capacity, not all of it, next to its client reads.
 * The serve forces a memtable flush at checkpoint creation (a write burst at the start) and pins file deletions for the whole
   transfer (the volume grows with compaction meanwhile; needs headroom, *not measured*).
 * The receiver's full key scan is skipped when the snapshot carries the count and the checkpoint's counter agrees
@@ -235,7 +237,9 @@ user's explicit approval of each of these gates:
   master after its handover), with its expected duration; and the stop lines of 3.6 that trigger it;
 * **stop:** any stop line of 3.6, an alert, or a request missing its 2 s line ends the experiment and starts the rollback.
 
-Section 5 then starts only after the rehearsal or an approved E1 has passed.
+An approved production E1 covers **E1 only** (memory halving in steady state). It does not test a cordon move, a reseed or a
+rebuild (E3–E7): those are tested only in the scaled test (3.2) or the rehearsal, and a production E1 never replaces them. The
+one gate before any node is removed is in section 5, step 0.
 
 ### 3.4 Experiments (each one operation at a time, time-matched control)
 
@@ -309,8 +313,11 @@ when the previous one has passed its watch lines (3.6).**
 
 **Step 0: before anything moves.**
 M0–M3 done; `live_count` armed and exact on every pod; `snapshotBwlimit` ≈ 25 % of the disk; WAL retention raised; a backup taken
-(`BACKUP_RESTORE.md`), scheduled backups paused; the prewarm Events visible; `PlacementSpread` true; the rehearsal (E1–E7) at the
-scaled size done, the full-size one if available. Choose the **removal set** (the 3 nodes to remove) so that: they hold **no master**
+(`BACKUP_RESTORE.md`), scheduled backups paused; the prewarm Events visible; `PlacementSpread` true.
+**The gate (one rule) before step 1 and before any node is removed:** E1–E7 have passed in the scaled test (3.2), **and** E1 at
+full size has passed either in the full-size rehearsal (3.3) or — only if no rehearsal is possible — as the user-approved
+production E1 with the gates of 3.3. The production E1 replaces E1 only, never E2–E7 (cordon move, reseed, rebuild); if the
+scaled E2–E7 have not passed, no node is removed. Choose the **removal set** (the 3 nodes to remove) so that: they hold **no master**
 (or the masters are handed over by an ordinary roll in step 2, not by cordon moves); no partition loses more than one copy at a
 time and each partition keeps its master and ≥ 2 copies on the staying nodes at any moment; after the move the 3 copies of every
 partition are on 3 different nodes and the 2 masters are on different nodes. If the production layout does not allow this (e.g.

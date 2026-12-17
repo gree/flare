@@ -166,7 +166,7 @@ max set 42–148 ms), the lease keeper (3 s), checkpoint/backup jobs (if schedul
 4. Volume detach/reattach time and the node-level (two-volume) throughput cap.
 5. Client latency (not only the window) *during* the cordon-move phases and the blob-GC passes after a reopen.
 6. Whether prewarm gets any budget on a successor whose page cache is full after the memory change.
-7. The hot-set size of the production read stream (decides everything in section 4).
+7. The hot-set size of the production read stream (decides everything in section 4): not readable from existing telemetry; M1 gives a miss proxy, the scaled test the hit ratio at the same ratio, M4 (approved, after a release) the value itself.
 
 ## 3. The measurement plan (before production)
 
@@ -177,7 +177,7 @@ a volume and a load, is in 3.1b, not here.
 
 | id | measurement | how | why |
 |---|---|---|---|
-| M1 | the master's current read profile: disk read MB/s and IOPS, I/O wait, page-cache hit ratio (`cachestat`/`mincore` sampling or the node's `pgmajfault` rate), RocksDB block-cache hit/miss if exported, requests/s, bytes per request, **hot-set size** (distinct keys read per hour, and the sum of their blocks) | node exporter + flared stats over a week incl. peak; a one-hour key-access sample | the hot set vs 20 GiB is the verdict of 1.4 |
+| M1 | the master's current read profile from what is already collected: disk read MB/s and IOPS of the data device (`node_disk_read_bytes_total`, `node_disk_reads_completed_total`), I/O wait, the page cache the pod holds (`container_memory_cache` against the limit), requests/s and bytes per request (flared stats `cmd_get`, `get_hits`, `bytes_written`), and the **miss proxy**: device read bytes per client read = rate(`node_disk_read_bytes_total` of the data device) ÷ rate(`cmd_get`) | Prometheus over a week incl. peak; read-only queries, no new collection, no key names | a miss proxy that stays flat while the cache shrinks says the hot set fits; it is not a hit ratio |
 | M2 | prewarm outcomes of the last handovers | `flare_operator_prewarm_total`, Events, operator log `PREWARM RESULT` | whether 1.2's budget exists at all |
 | M3 | `live_count` armed on every pod; `rocksdb_live_wal_bytes`; retained WAL window in minutes | flared stats | decides scan vs counter, catch-up vs rebuild |
 
@@ -191,6 +191,29 @@ Gate for M0: the user approves the creation and its cost (the temporary node and
 deletes them). It never runs on a node that holds a flare pod or another production workload, and never on a data volume:
 the load must not reach the production volumes, the node's network or the cluster's shared disk throughput. The volumes
 and the node are deleted after the run, and their deletion is checked.
+
+What M1 does **not** give, and why: flared exports no block-cache counters and no key-access record, and the node's
+`pgmajfault` counts page faults of every process on the node (and file reads through `read(2)` fault nothing — RocksDB reads
+SST and blob files with `pread`), so neither a page-cache hit ratio nor a hot-set size can be read from existing telemetry.
+They are defined here and measured only where the measurement is allowed:
+
+* **Page-cache hit ratio** (per pod, per 10 s): hit = 1 − *device bytes* ÷ *file bytes*, where *file bytes* = the bytes flared
+  asked the file system for (RocksDB statistics: SST block reads that missed the block cache x their block size, plus blob file
+  bytes read) and *device bytes* = the bytes the pod's cgroup read from the device (`io.stat` `rbytes` of the data device).
+  Both counters must come from the same pod and the same interval. Readahead makes *device bytes* larger than the misses;
+  the ratio is therefore a lower bound, and it is compared only between runs with the same readahead setting.
+* **Hot-set size** (per hour): the number of distinct keys read in the hour and the sum of their stored sizes, from a key-access
+  sample that records a keyed hash of the key (never the key), its size and the time, at 1 in N requests.
+
+Both need something that does not exist in production today (RocksDB statistics exported by flared, and the key-access
+sampler). They are measured **in the scaled test and the rehearsal only** (3.2, 3.3), where the build carries them. In
+production they are measured only as **M4**, after a release that carries them, with its own approval:
+
+| id | measurement | how | gate |
+|---|---|---|---|
+| M4 | page-cache hit ratio and hot-set size of the production read stream | the two definitions above; the sampler at 1 in 100 for one hour on one master, then off | user approval of the release that carries the counters and the sampler, of the master, the hour and N; the sampler's CPU and memory cost measured in the scaled test first (≤ 1 % CPU, bounded memory); nothing identifying leaves the pod (hashes with a per-run key, sizes and times only) |
+
+Until M4 exists, the decision of 1.4 uses M1's miss proxy and the scaled test's hit ratio at the same cache-to-data ratio.
 
 ### 3.2 A scaled test: same ratios, a quarter to a tenth of the size
 
@@ -263,7 +286,8 @@ stall is not hidden by the generator being late): per **operation segment** (bef
 count, errors (separately), p50, p90, p99, p99.9, **max**, the number of requests over 100 ms and over 2 s.
 
 Server side, sampled every 1 s on the master and the rebuild source/target nodes: disk read and write MB/s and IOPS, I/O wait
-and device queue depth/latency (`iostat -x`), page-cache hit ratio and major faults, block-cache hit ratio, flared CPU,
+and device queue depth/latency (`iostat -x`), the page-cache hit ratio as defined in 3.1 (file bytes vs the cgroup's device
+bytes), the M1 miss proxy, flared CPU,
 `rocksdb_write_stopped`, `rocksdb_write_stall_micros_total`, `rocksdb_pending_compaction_bytes`,
 `rocksdb_running_compactions`, the blob-GC counters, `rocksdb_live_wal_bytes`, snapshot bytes served, prewarm stats,
 `curr_connections`, node memory (cgroup `memory.current`, `memory.stat` file/anon, `memory.events` for `high`/`oom_kill`), the
@@ -277,8 +301,8 @@ operator's `WINDOW TIMING` and `PREWARM RESULT` lines.
 * **Target:** p99 ≤ 100 ms per 10 s bucket in every segment, and not above the E0 control p99 of the same hour by more than
   max(50 %, 20 ms); the number of requests over 100 ms in a segment ≤ 1 % of that segment's requests.
 * **Watch (decides whether the next step may start):** the master's disk read ≤ 60 % of the measured read capacity (M0),
-  I/O wait ≤ 20 %, queue depth stable (a growing queue is the signal that the requests will go over 2 s), page-cache hit ratio
-  not falling after 10 minutes.
+  I/O wait ≤ 20 %, queue depth stable (a growing queue is the signal that the requests will go over 2 s), the page-cache hit ratio (3.1; in
+  production, where it is not measured, the M1 miss proxy) not falling / not rising after 10 minutes.
 * The comparison: the same operation segment against (a) the run's own pre-operation 30 min and (b) E0 at the same
   time of day. Between-run differences below the E0 spread are noise (on a shared host the local runs' pre-switch p99 ranged
   0.7–20 ms with no change in the setup).

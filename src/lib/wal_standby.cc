@@ -1115,6 +1115,10 @@ private:
 					this->_enter_hold(v.reason, lv);
 					continue;
 				}
+				if (v.reason == "first_seed_resume") {
+					log_notice("partition %d: the first seed is resumed on its own (%s replaced): no seed was ever proven in this directory",
+						this->_p.partition, raw.reason.c_str());
+				}
 				if (!this->_seed(v.reason)) {
 					this->_set_phase("retry");
 					this->_backoff();

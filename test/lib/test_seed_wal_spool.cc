@@ -1,0 +1,1829 @@
+/*
+ * Flare
+ * --------------
+ * Copyright (C) 2008-2014 GREE, Inc.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ */
+/**
+ *	test_seed_wal_spool.cc
+ *
+ *	The receiver library of a concurrent seed (docs/design-concurrent-seed.md §9.1, PR 2):
+ *	wire tokens, the capacity formulas, the spool-mode reply parser (seam rules S1-S3, CRC),
+ *	the reader thread (groups, durable head, caps, pause/resume, purge probe, restart with a
+ *	spool on disk, cleanup) and the replay onto a staged copy.
+ *
+ *	The source behind the reader is the REAL repl_sync_wal server of a real storage_rocksdb,
+ *	reached through a fake connection that can also tamper with the reply, so the reader is
+ *	tested against the bytes a master really sends.
+ */
+#include <cppcutter.h>
+
+#include <app.h>
+#include <storage_rocksdb.h>
+#include <op_repl_sync_wal.h>
+#include <seed_wal_spool.h>
+#include <wal_archive.h>
+#include <util.h>
+#include "connection_iostream.h"
+
+#include <dirent.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include <pthread.h>
+
+#include <functional>
+#include <sstream>
+#include <boost/lexical_cast.hpp>
+#include <rocksdb/write_batch.h>
+
+using namespace std;
+using namespace gree::flare;
+using namespace gree::flare::seed_spool;
+
+namespace test_seed_wal_spool {
+	const char src_dir[] = "tmp_seedspool_src";
+	const char live_dir[] = "tmp_seedspool_live";
+	const char spool_dir[] = "tmp_seedspool_dir";
+	const char meminfo_file[] = "tmp_seedspool_meminfo";
+
+	void setup() {
+		stats_object = new stats();
+		stats_object->update_timestamp();
+		cut_remove_path(src_dir, NULL);
+		cut_remove_path(live_dir, NULL);
+		cut_remove_path(spool_dir, NULL);
+		cut_remove_path(meminfo_file, NULL);
+	}
+
+	void teardown() {
+		cut_remove_path(src_dir, NULL);
+		cut_remove_path(live_dir, NULL);
+		cut_remove_path(spool_dir, NULL);
+		cut_remove_path(meminfo_file, NULL);
+		delete stats_object;
+		stats_object = NULL;
+	}
+}
+
+namespace {
+
+using namespace test_seed_wal_spool;
+
+struct serving_sync_wal : public op_repl_sync_wal {
+	serving_sync_wal(shared_connection c, storage* st): op_repl_sync_wal(c, st) { }
+	using op_repl_sync_wal::_parse_text_server_parameters;
+	using op_repl_sync_wal::_run_server;
+};
+
+storage_rocksdb* make_rocksdb(const char* dir) {
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+	s->open();
+	return s;
+}
+
+void drop_rocksdb(storage_rocksdb*& s, const char* dir) {
+	if (s) {
+		s->close();
+		delete s;
+		s = NULL;
+	}
+	cut_remove_path(dir, NULL);
+}
+
+int set_key(storage* s, const string& key, const string& value) {
+	storage::entry e;
+	e.key = key;
+	e.flag = 0;
+	e.expire = 0;
+	e.version = 0;
+	e.size = value.size();
+	shared_byte data(new uint8_t[value.size()]);
+	memcpy(data.get(), value.data(), value.size());
+	e.data = data;
+	storage::result r;
+	return s->set(e, r, 0);
+}
+
+int get_key(storage* s, const string& key, string& out) {
+	storage::entry e;
+	e.key = key;
+	storage::result r;
+	int rc = s->get(e, r, 0);
+	if (rc < 0 || r == storage::result_not_found) {
+		return -1;
+	}
+	out.assign(reinterpret_cast<const char*>(e.data.get()), e.size);
+	return 0;
+}
+
+int64_t mono_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
+bool wait_until(std::function<bool()> f, int timeout_ms) {
+	const int64_t end = mono_ms() + timeout_ms;
+	while (mono_ms() < end) {
+		if (f()) {
+			return true;
+		}
+		usleep(5000);
+	}
+	return f();
+}
+
+string num(uint64_t v) {
+	return boost::lexical_cast<string>(v);
+}
+
+// {{{ the source: a real storage behind a connection that can be tampered with
+struct fake_server {
+	storage_rocksdb*	src;
+	pthread_mutex_t		mu;
+	vector<string>		requests;
+	int					connects;
+	// reply rewriting: (index of the request, request, the real reply) -> the reply the reader sees
+	std::function<string(int, const string&, const string&)>	tamper;
+	// a request this returns true for gets no reply at all (the connection is cut)
+	std::function<bool(int, const string&)>						cut;
+	// a request this returns true for is not even forwarded to the real server
+	std::function<bool(int)>									refuse_connect;
+	fake_server(storage_rocksdb* s): src(s), connects(0) { pthread_mutex_init(&this->mu, NULL); }
+	~fake_server() { pthread_mutex_destroy(&this->mu); }
+	size_t request_count() {
+		pthread_mutex_lock(&this->mu);
+		const size_t n = this->requests.size();
+		pthread_mutex_unlock(&this->mu);
+		return n;
+	}
+	vector<string> log() {
+		pthread_mutex_lock(&this->mu);
+		vector<string> v = this->requests;
+		pthread_mutex_unlock(&this->mu);
+		return v;
+	}
+	// the real server's reply to a request line ("repl_sync_wal <lsn> ...")
+	string serve(const string& req) {
+		const size_t sp = req.find(' ');
+		const string params = sp == string::npos ? string("\r\n") : req.substr(sp);
+		shared_connection c(new connection_sstream(params));
+		serving_sync_wal op(c, this->src);
+		if (op._parse_text_server_parameters() != 0) {
+			return "SERVER_ERROR bad_request\r\n";
+		}
+		op._run_server();
+		return static_cast<connection_sstream*>(c.get())->get_output();
+	}
+};
+
+// A connection that reads from a buffer and, unlike a string stream, fails at its end as a socket does.
+class buffer_conn : public connection {
+public:
+	buffer_conn(const string& in): _in(in), _pos(0), _closed(false) { }
+	virtual int open() { return 0; }
+	virtual int close() { this->_closed = true; return 0; }
+	virtual bool is_available() const { return !this->_closed; }
+	virtual int read(char** p, int expect_len, bool readline, bool& actual) {
+		actual = false;
+		return readline ? this->readline(p) : this->readsize(expect_len, p);
+	}
+	virtual int readline(char** p) {
+		if (this->_closed) {
+			return -1;
+		}
+		const size_t nl = this->_in.find('\n', this->_pos);
+		if (nl == string::npos) {
+			return -1;
+		}
+		const size_t n = nl - this->_pos + 1;
+		char* b = new char[n + 1];
+		memcpy(b, this->_in.data() + this->_pos, n);
+		b[n] = 0;
+		this->_pos = nl + 1;
+		*p = b;
+		return static_cast<int>(n);
+	}
+	virtual int readsize(int expect_len, char** p) {
+		if (this->_closed || this->_pos + expect_len > this->_in.size()) {
+			return -1;
+		}
+		char* b = new char[expect_len + 1];
+		memcpy(b, this->_in.data() + this->_pos, expect_len);
+		b[expect_len] = 0;
+		this->_pos += expect_len;
+		*p = b;
+		return expect_len;
+	}
+	virtual int push_back(const char*, int) { return 0; }
+	virtual int write(const char*, int bufsiz, bool = false) { return bufsiz; }
+	virtual int writeline(const char* p) { return this->write(p, strlen(p)); }
+protected:
+	string	_in;
+	size_t	_pos;
+	bool	_closed;
+};
+
+class fake_conn : public buffer_conn {
+public:
+	fake_conn(fake_server* s): buffer_conn(""), _s(s), _dead(false) { }
+	virtual int open() {
+		pthread_mutex_lock(&this->_s->mu);
+		const int n = this->_s->connects++;
+		pthread_mutex_unlock(&this->_s->mu);
+		if (this->_s->refuse_connect && this->_s->refuse_connect(n)) {
+			return -1;
+		}
+		return 0;
+	}
+	virtual int readline(char** p) { return this->_dead ? -1 : buffer_conn::readline(p); }
+	virtual int readsize(int n, char** p) { return this->_dead ? -1 : buffer_conn::readsize(n, p); }
+	virtual int write(const char* p, int bufsiz, bool = false) {
+		if (this->_closed) {
+			return -1;
+		}
+		string req(p, bufsiz);
+		int idx;
+		pthread_mutex_lock(&this->_s->mu);
+		idx = static_cast<int>(this->_s->requests.size());
+		this->_s->requests.push_back(req);
+		pthread_mutex_unlock(&this->_s->mu);
+		if (this->_s->cut && this->_s->cut(idx, req)) {
+			this->_dead = true;
+			return bufsiz;
+		}
+		string reply = this->_s->serve(req);
+		if (this->_s->tamper) {
+			reply = this->_s->tamper(idx, req, reply);
+		}
+		this->_in = reply;
+		this->_pos = 0;
+		return bufsiz;
+	}
+private:
+	fake_server*	_s;
+	bool			_dead;
+};
+
+connection_factory factory_for(fake_server* s) {
+	return [s]() -> shared_connection { return shared_connection(new fake_conn(s)); };
+}
+// }}}
+
+// A source with a checkpoint sequence and n later writes, and a staged copy at the checkpoint.
+struct fixture {
+	storage_rocksdb*	src;
+	storage_rocksdb*	live;
+	storage_rocksdb*	stg;
+	string				epoch, mid, inc, stg_inc;
+	uint64_t			cp;
+	fixture(): src(NULL), live(NULL), stg(NULL), cp(0) { }
+	~fixture();
+private:
+	// a copy would close the same stores twice
+	fixture(const fixture&);
+	fixture& operator=(const fixture&);
+};
+
+void fixture_open(fixture& f, bool with_staging) {
+	f.src = make_rocksdb(src_dir);
+	set_key(f.src, "seed", "x");
+	f.cp = f.src->get_latest_sequence_number();
+	f.epoch = f.src->get_source_epoch();
+	f.mid = f.src->get_master_id();
+	f.inc = f.src->get_incarnation();
+	if (with_staging) {
+		f.live = make_rocksdb(live_dir);
+		static int attempt = 0;
+		char attempt_name[32];
+		snprintf(attempt_name, sizeof(attempt_name), "spoolfx%d", ++attempt);
+		f.stg = f.live->open_staging(attempt_name, false);
+		cut_assert_not_null(f.stg);
+		cut_assert_equal_int(0, f.stg->adopt_history(f.mid, f.epoch, f.cp));
+		f.stg_inc = f.stg->get_incarnation();
+	}
+}
+
+void fixture_close(fixture& f) {
+	drop_rocksdb(f.src, src_dir);
+	drop_rocksdb(f.live, live_dir);
+	f.stg = NULL;
+}
+
+// an assertion that throws must not leave a store open on the directory of the next test
+fixture::~fixture() {
+	fixture_close(*this);
+}
+
+void write_keys(fixture& f, int from, int n, size_t value_size = 64) {
+	const string v(value_size, 'v');
+	for (int i = from; i < from + n; i++) {
+		char k[32];
+		snprintf(k, sizeof(k), "w%08d", i);
+		cut_assert_equal_int(0, set_key(f.src, k, v));
+	}
+}
+
+config base_config(const fixture& f) {
+	config c;
+	c.dir = spool_dir;
+	c.token = "0123456789abcdef0123456789abcdef";
+	c.cp_seq = f.cp;
+	c.id.epoch = f.epoch;
+	c.id.master_id = f.mid;
+	c.poll_ms = 10;
+	c.probe_ms = 40;
+	c.retry_ms = 5;
+	c.recheck_ms = 10;
+	c.group_ms = 50;
+	c.max_bps = 0;
+	c.slice_batches = 4;		// a slice is a few batches, so a group is cut by its bytes between slices
+	return c;
+}
+
+// a hand-made reply of the source (for the parser tests that need a stream no real server would send)
+string batch_bytes(int puts) {
+	rocksdb::WriteBatch wb;
+	for (int i = 0; i < puts; i++) {
+		wb.Put("k" + num(i), "value" + num(i));
+	}
+	return wb.Data();
+}
+
+struct scripted_batch {
+	uint64_t	lsn;
+	string		data;
+	int64_t		crc_delta;
+	scripted_batch(uint64_t l, const string& d, int64_t cd = 0): lsn(l), data(d), crc_delta(cd) { }
+};
+
+string scripted_reply(const string& epoch, uint64_t latest, const string& inc, const string& mid,
+		const vector<scripted_batch>& batches, bool more = false, bool with_end = true) {
+	string out = "EPOCH " + epoch + " " + num(latest) + " " + inc + " " + mid + "\r\n";
+	for (size_t i = 0; i < batches.size(); i++) {
+		const uint32_t crc = util::crc32(0, reinterpret_cast<const uint8_t*>(batches[i].data.data()), batches[i].data.size());
+		out += "LSN " + num(batches[i].lsn) + "\r\n";
+		out += "BATCH " + num(batches[i].data.size()) + " " + num(static_cast<uint32_t>(crc + batches[i].crc_delta)) + "\r\n";
+		out += batches[i].data;
+		out += "\r\n";
+	}
+	if (more) {
+		out += "MORE\r\n";
+	}
+	if (with_end) {
+		out += "END\r\n";
+	}
+	return out;
+}
+
+slice parse(const string& reply, wal_archive::identity& id, uint64_t position) {
+	shared_connection c(new buffer_conn(reply));
+	return read_slice(c, id, position);
+}
+
+wal_archive::identity ident(const string& inc = "inc1") {
+	wal_archive::identity id;
+	id.incarnation = inc;
+	id.epoch = "ep1";
+	id.master_id = "mid1";
+	return id;
+}
+
+vector<string> spool_files(const string& dir) {
+	vector<string> n;
+	seed_wal_spool::list_segments(dir, n);
+	return n;
+}
+
+uint64_t dir_bytes(const string& dir) {
+	uint64_t total = 0;
+	vector<string> n = spool_files(dir);
+	for (size_t i = 0; i < n.size(); i++) {
+		struct stat st;
+		if (stat((dir + "/" + n[i]).c_str(), &st) == 0) {
+			total += st.st_size;
+		}
+	}
+	return total;
+}
+
+// all the records of a spool, in order
+vector<wal_archive::record> read_spool(const string& dir, string& err) {
+	vector<wal_archive::record> all;
+	vector<string> n = spool_files(dir);
+	for (size_t i = 0; i < n.size(); i++) {
+		wal_archive::identity id;
+		vector<wal_archive::record> r;
+		if (wal_archive::read_segment(dir + "/" + n[i], id, r, err) < 0) {
+			return all;
+		}
+		all.insert(all.end(), r.begin(), r.end());
+	}
+	return all;
+}
+
+}	// namespace
+
+namespace test_seed_wal_spool {
+
+// {{{ wire
+void test_wire_request_golden() {
+	cut_assert_equal_string("repl_sync_wal 100 mid ep 1000 16777216 seed abc\r\n",
+		format_wal_request(100, "mid", "ep", 1000, 16777216, "abc").c_str());
+	// no token: the request is exactly the one of today's followers
+	cut_assert_equal_string("repl_sync_wal 100 mid ep 1000 16777216\r\n",
+		format_wal_request(100, "mid", "ep", 1000, 16777216, "").c_str());
+	cut_assert_equal_string(" seed abc", snapshot_offer_suffix("abc").c_str());
+}
+
+void test_wire_token_is_unique_hex() {
+	const string a = make_token(), b = make_token();
+	cppcut_assert_equal(static_cast<size_t>(32), a.size());
+	cppcut_assert_equal(static_cast<size_t>(32), b.size());
+	cut_assert_true(a != b);
+	for (size_t i = 0; i < a.size(); i++) {
+		cut_assert_true(isxdigit(static_cast<unsigned char>(a[i])) != 0);
+	}
+}
+
+void test_wire_snapshot_header_both_generations() {
+	snapshot_header h;
+	// today's master (no capability): the receiver runs the serial seed
+	cut_assert_equal_int(0, parse_snapshot_header("SNAPSHOT 1234 mid-1 17", h));
+	cppcut_assert_equal(static_cast<uint64_t>(1234), h.cp_seq);
+	cut_assert_equal_string("mid-1", h.master_id.c_str());
+	cppcut_assert_equal(static_cast<uint64_t>(17), h.nfiles);
+	cut_assert_false(h.has_seed);
+	// a new master: the capability and the files' size
+	snapshot_header g;
+	cut_assert_equal_int(0, parse_snapshot_header("SNAPSHOT 1234 mid-1 17 seed tok 987654321", g));
+	cut_assert_true(g.has_seed);
+	cut_assert_equal_string("tok", g.token.c_str());
+	cppcut_assert_equal(static_cast<uint64_t>(987654321), g.total_bytes);
+	// unknown trailing tokens of a later generation are ignored, the header still parses
+	snapshot_header k;
+	cut_assert_equal_int(0, parse_snapshot_header("SNAPSHOT 1 m 2 future x y z", k));
+	cut_assert_false(k.has_seed);
+	// the capability without its size is not the capability
+	snapshot_header n;
+	cut_assert_equal_int(0, parse_snapshot_header("SNAPSHOT 1 m 2 seed tok", n));
+	cut_assert_false(n.has_seed);
+	cut_assert_equal_int(-1, parse_snapshot_header("FILE a 1 2", h));
+	cut_assert_equal_int(-1, parse_snapshot_header("SNAPSHOT x m 2", h));
+}
+
+void test_old_server_ignores_the_token() {
+	// the real server of today parses the request with the trailing `seed <token>` and answers as without it
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 3);
+	fake_server srv(f.src);
+	const string with = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, "tok"));
+	const string without = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, ""));
+	cut_assert_true(with.find("EPOCH ") == 0);
+	cppcut_assert_equal(without, with);
+}
+// }}}
+
+// {{{ capacity formulas
+void test_capacity_auto_cap_disk() {
+	const uint64_t GiB = 1ULL << 30;
+	// min(free - S - floor, 25 % of the device, 256 GiB)
+	cppcut_assert_equal(60 * GiB, auto_cap_disk(100 * GiB, 30 * GiB, 10 * GiB, 1000 * GiB));
+	cppcut_assert_equal(25 * GiB, auto_cap_disk(100 * GiB, 30 * GiB, 10 * GiB, 100 * GiB));
+	cppcut_assert_equal(256 * GiB, auto_cap_disk(4000 * GiB, 30 * GiB, 10 * GiB, 100000 * GiB));
+	cppcut_assert_equal(static_cast<uint64_t>(0), auto_cap_disk(20 * GiB, 30 * GiB, 10 * GiB, 1000 * GiB));
+	cppcut_assert_equal(static_cast<uint64_t>(0), auto_cap_disk(40 * GiB, 30 * GiB, 10 * GiB, 1000 * GiB));
+}
+
+void test_capacity_auto_cap_ram() {
+	const uint64_t GiB = 1ULL << 30;
+	// RAM-backed: 10 % of MemAvailable, or the configured value when that is smaller
+	cppcut_assert_equal(3 * GiB, auto_cap_ram(30 * GiB, 0));
+	cppcut_assert_equal(2 * GiB, auto_cap_ram(30 * GiB, 2 * GiB));
+	cppcut_assert_equal(3 * GiB, auto_cap_ram(30 * GiB, 8 * GiB));
+	cppcut_assert_equal(static_cast<uint64_t>(0), auto_cap_ram(0, 2 * GiB));
+}
+
+void test_capacity_spool_min_formula() {
+	const uint64_t GiB = 1ULL << 30;
+	// max(1 GiB, 2 x rate x (transfer + 600 s)); the issue's figures: 750 writes/s x 715 B = 0.54 MB/s, 51 min of transfer
+	cppcut_assert_equal(GiB, spool_min_bytes(0, 0));
+	cppcut_assert_equal(GiB, spool_min_bytes(100 * 1024, 60));
+	const double rate = 750.0 * 715.0;
+	const uint64_t want = static_cast<uint64_t>(2.0 * rate * (51 * 60 + 600));
+	cppcut_assert_equal(want, spool_min_bytes(rate, 51 * 60));
+	cut_assert_true(want > GiB);
+	// 7500 writes/s at 10x data: the order of the design's 141 GB at the large end, within the 2x margin
+	cut_assert_true(spool_min_bytes(7500.0 * 715.0, 5.6 * 3600) > 100 * GiB);
+	cppcut_assert_equal(static_cast<uint64_t>(~0ULL), spool_min_bytes(1e18, 1e9));
+}
+
+void test_capacity_precheck() {
+	const uint64_t GiB = 1ULL << 30;
+	cut_assert_true(precheck_ok(100 * GiB, 50 * GiB, 20 * GiB, 10 * GiB));
+	cut_assert_true(precheck_ok(80 * GiB, 50 * GiB, 20 * GiB, 10 * GiB));
+	cut_assert_false(precheck_ok(80 * GiB - 1, 50 * GiB, 20 * GiB, 10 * GiB));
+	cut_assert_false(precheck_ok(10 * GiB, ~0ULL, 20 * GiB, 10 * GiB));
+}
+
+void test_capacity_effective_cap_follows_the_medium() {
+	const uint64_t MiB = 1ULL << 20;
+	// room on the medium above the reserve: the configured cap rules
+	cppcut_assert_equal(100 * MiB, effective_cap(100 * MiB, 10 * MiB, 1000 * MiB, 50 * MiB));
+	// the medium has less: used + (free - reserve)
+	cppcut_assert_equal(10 * MiB + 40 * MiB, effective_cap(100 * MiB, 10 * MiB, 90 * MiB, 50 * MiB));
+	// the medium is at the reserve: the cap is what is held (the reader pauses, nothing is dropped)
+	cppcut_assert_equal(10 * MiB, effective_cap(100 * MiB, 10 * MiB, 50 * MiB, 50 * MiB));
+	cppcut_assert_equal(10 * MiB, effective_cap(100 * MiB, 10 * MiB, 0, 50 * MiB));
+	// no configured cap (0): only the medium limits
+	cppcut_assert_equal(10 * MiB + 5 * MiB, effective_cap(0, 10 * MiB, 55 * MiB, 50 * MiB));
+	// a cap below what is held is never below it
+	cppcut_assert_equal(10 * MiB, effective_cap(1 * MiB, 10 * MiB, 1000 * MiB, 0));
+}
+
+void test_capacity_converged_bound() {
+	const uint64_t MiB = 1ULL << 20;
+	cut_assert_true(converged(4 * MiB, 0));
+	cut_assert_false(converged(4 * MiB + 1, 0));
+	// 2 s of the observed rate when that is more than 4 MiB (5 MiB/s -> 10 MiB)
+	cut_assert_true(converged(10 * MiB, 5.0 * MiB));
+	cut_assert_false(converged(10 * MiB + 1, 5.0 * MiB));
+}
+
+void test_capacity_meminfo_and_medium() {
+	cppcut_assert_equal(static_cast<uint64_t>(123456) * 1024,
+		parse_mem_available("MemTotal:  1 kB\nMemFree: 2 kB\nMemAvailable:   123456 kB\nBuffers: 1 kB\n"));
+	cppcut_assert_equal(static_cast<uint64_t>(0), parse_mem_available("MemTotal: 1 kB\n"));
+	cppcut_assert_equal(static_cast<uint64_t>(0), parse_mem_available("MemAvailable: x kB\n"));
+	FILE* fp = fopen(meminfo_file, "w");
+	fputs("MemAvailable:   2048 kB\n", fp);
+	fclose(fp);
+	mkdir(spool_dir, 0700);
+	space_info s = probe_space(spool_dir, meminfo_file);
+	cut_assert_true(s.ok);
+	cppcut_assert_equal(static_cast<uint64_t>(2048) * 1024, s.mem_available);
+	if (s.ram_backed) {
+		// the medium is memory: the smaller of tmpfs free and MemAvailable
+		cut_assert_true(s.free_bytes <= 2048ULL * 1024);
+	} else {
+		cut_assert_true(s.device_bytes > 0);
+	}
+	// a RAM-backed medium (tmpfs of the machine), if there is one
+	struct stat st;
+	if (stat("/dev/shm", &st) == 0) {
+		space_info r = probe_space("/dev/shm", meminfo_file);
+		if (r.ok && r.ram_backed) {
+			cut_assert_true(r.free_bytes <= 2048ULL * 1024);
+		}
+	}
+	cut_assert_false(probe_space("/no/such/dir/at/all", meminfo_file).ok);
+}
+// }}}
+
+// {{{ the reply parser: seam S1-S2, identity S3, CRC S5
+void test_slice_first_record_is_cp_plus_one() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, batch_bytes(1)));
+	b.push_back(scripted_batch(102, batch_bytes(2)));		// count 2: the next starts at 104
+	b.push_back(scripted_batch(104, batch_bytes(1)));
+	slice s = parse(scripted_reply("ep1", 104, "inc1", "mid1", b, true), id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::ok), static_cast<int>(s.st));
+	cppcut_assert_equal(static_cast<size_t>(3), s.records.size());
+	cut_assert_true(s.more);
+	cppcut_assert_equal(static_cast<uint64_t>(104), s.latest);
+	cppcut_assert_equal(static_cast<uint64_t>(2), static_cast<uint64_t>(s.records[1].count));
+	cppcut_assert_equal(static_cast<uint64_t>(104), s.records.back().last_lsn());
+}
+
+void test_slice_seam_gap_when_first_record_is_later() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(102, batch_bytes(1)));		// cp_seq + 2: the head of the range was purged
+	slice s = parse(scripted_reply("ep1", 102, "inc1", "mid1", b), id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::abort_attempt), static_cast<int>(s.st));
+	cut_assert_equal_string(kReasonSeamGap, s.reason.c_str());
+	cut_assert_true(s.records.empty());
+}
+
+void test_slice_seam_overlap_when_first_record_is_at_the_checkpoint() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(100, batch_bytes(1)));		// a batch at cp_seq: the checkpoint is not at a batch boundary
+	slice s = parse(scripted_reply("ep1", 100, "inc1", "mid1", b), id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::abort_attempt), static_cast<int>(s.st));
+	cut_assert_equal_string(kReasonSeamOverlap, s.reason.c_str());
+	// a straddling batch (starts before the position, ends after it) is the same
+	vector<scripted_batch> c;
+	c.push_back(scripted_batch(99, batch_bytes(3)));
+	slice t = parse(scripted_reply("ep1", 101, "inc1", "mid1", c), id, 100);
+	cut_assert_equal_string(kReasonSeamOverlap, t.reason.c_str());
+}
+
+void test_slice_hole_inside_a_slice_is_a_gap_and_keeps_nothing() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, batch_bytes(1)));
+	b.push_back(scripted_batch(102, batch_bytes(2)));
+	b.push_back(scripted_batch(105, batch_bytes(1)));		// 102 + 2 = 104 expected
+	slice s = parse(scripted_reply("ep1", 105, "inc1", "mid1", b), id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::abort_attempt), static_cast<int>(s.st));
+	cut_assert_equal_string(kReasonSeamGap, s.reason.c_str());
+	cut_assert_true(s.records.empty());
+	// a duplicate is an overlap
+	vector<scripted_batch> d;
+	d.push_back(scripted_batch(101, batch_bytes(1)));
+	d.push_back(scripted_batch(101, batch_bytes(1)));
+	slice t = parse(scripted_reply("ep1", 101, "inc1", "mid1", d), id, 100);
+	cut_assert_equal_string(kReasonSeamOverlap, t.reason.c_str());
+}
+
+void test_slice_crc_flip_aborts() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, batch_bytes(1)));
+	b.push_back(scripted_batch(102, batch_bytes(1), 1));
+	slice s = parse(scripted_reply("ep1", 102, "inc1", "mid1", b), id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::abort_attempt), static_cast<int>(s.st));
+	cut_assert_equal_string(kReasonCrc, s.reason.c_str());
+	cut_assert_true(s.records.empty());
+}
+
+void test_slice_not_a_write_batch_aborts() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, string(40, 'z')));		// CRC-clean garbage
+	slice s = parse(scripted_reply("ep1", 101, "inc1", "mid1", b), id, 100);
+	cut_assert_equal_string(kReasonBadBatch, s.reason.c_str());
+}
+
+void test_slice_identity_is_strict() {
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, batch_bytes(1)));
+	{	// another epoch
+		wal_archive::identity id = ident();
+		slice s = parse(scripted_reply("ep2", 101, "inc1", "mid1", b), id, 100);
+		cut_assert_equal_string(kReasonEpochMismatch, s.reason.c_str());
+	}
+	{	// another incarnation than the one pinned
+		wal_archive::identity id = ident();
+		slice s = parse(scripted_reply("ep1", 101, "inc2", "mid1", b), id, 100);
+		cut_assert_equal_string(kReasonSourceChanged, s.reason.c_str());
+	}
+	{	// another lineage
+		wal_archive::identity id = ident();
+		slice s = parse(scripted_reply("ep1", 101, "inc1", "mid2", b), id, 100);
+		cut_assert_equal_string(kReasonSourceChanged, s.reason.c_str());
+	}
+	{	// an EPOCH line that does not name the copy and the lineage
+		wal_archive::identity id = ident();
+		string r = "EPOCH ep1 101\r\nEND\r\n";
+		slice s = parse(r, id, 100);
+		cut_assert_equal_string(kReasonNoIdentity, s.reason.c_str());
+	}
+	{	// a second EPOCH line
+		wal_archive::identity id = ident();
+		string r = scripted_reply("ep1", 101, "inc1", "mid1", b, false, false)
+			+ "EPOCH ep1 101 inc1 mid1\r\nEND\r\n";
+		slice s = parse(r, id, 100);
+		cut_assert_equal_string(kReasonWireFault, s.reason.c_str());
+	}
+	{	// a reply with batches before any EPOCH line
+		wal_archive::identity id = ident();
+		string full = scripted_reply("ep1", 101, "inc1", "mid1", b);
+		slice s = parse(full.substr(full.find("LSN")), id, 100);
+		cut_assert_equal_string(kReasonWireFault, s.reason.c_str());
+	}
+	{	// END without EPOCH
+		wal_archive::identity id = ident();
+		slice s = parse("END\r\n", id, 100);
+		cut_assert_equal_string(kReasonWireFault, s.reason.c_str());
+	}
+}
+
+void test_slice_pins_the_incarnation_of_the_first_slice() {
+	wal_archive::identity id = ident("");
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, batch_bytes(1)));
+	slice s = parse(scripted_reply("ep1", 101, "incA", "mid1", b), id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::ok), static_cast<int>(s.st));
+	cut_assert_equal_string("incA", id.incarnation.c_str());
+	// from now on another incarnation is a change of source
+	vector<scripted_batch> c;
+	c.push_back(scripted_batch(102, batch_bytes(1)));
+	slice t = parse(scripted_reply("ep1", 102, "incB", "mid1", c), id, 101);
+	cut_assert_equal_string(kReasonSourceChanged, t.reason.c_str());
+	// an aborted first reply pins nothing
+	wal_archive::identity fresh = ident("");
+	slice u = parse(scripted_reply("ep1", 101, "incC", "mid1", vector<scripted_batch>(1, scripted_batch(105, batch_bytes(1)))), fresh, 100);
+	cut_assert_equal_string("", fresh.incarnation.c_str());
+	cut_assert_equal_string(kReasonSeamGap, u.reason.c_str());
+}
+
+void test_slice_server_errors_are_named() {
+	struct { const char* line; const char* reason; } cases[] = {
+		{ "SERVER_ERROR lsn_purged\r\n", kReasonWalLost },
+		{ "SERVER_ERROR lsn_ahead\r\n", kReasonLsnAhead },
+		{ "SERVER_ERROR epoch_mismatch\r\n", kReasonEpochMismatch },
+		{ "SERVER_ERROR master_id_mismatch xyz\r\n", kReasonSourceChanged },
+		{ "SERVER_ERROR identity_changed\r\n", kReasonSourceChanged },
+		{ "SERVER_ERROR seed_unknown\r\n", kReasonSeedUnknown },
+		{ "SERVER_ERROR something_new\r\n", kReasonUnknownReply },
+		{ "SERVER_ERROR\r\n", kReasonUnknownReply },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		wal_archive::identity id = ident();
+		slice s = parse(cases[i].line, id, 100);
+		cppcut_assert_equal(static_cast<int>(slice::abort_attempt), static_cast<int>(s.st));
+		cut_assert_equal_string(cases[i].reason, s.reason.c_str());
+	}
+}
+
+void test_slice_retiring_source_ends_the_seed() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, batch_bytes(1)));
+	string r = scripted_reply("ep1", 101, "inc1", "mid1", b, false, false) + "TAIL_END 101\r\nEND\r\n";
+	slice s = parse(r, id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::abort_attempt), static_cast<int>(s.st));
+	cut_assert_equal_string(kReasonSourceRetired, s.reason.c_str());
+}
+
+void test_slice_source_behind_the_checkpoint_is_lsn_ahead() {
+	wal_archive::identity id = ident();
+	slice s = parse(scripted_reply("ep1", 90, "inc1", "mid1", vector<scripted_batch>()), id, 100);
+	cut_assert_equal_string(kReasonLsnAhead, s.reason.c_str());
+}
+
+void test_slice_cut_connection_is_transport_and_keeps_nothing() {
+	wal_archive::identity id = ident();
+	vector<scripted_batch> b;
+	b.push_back(scripted_batch(101, batch_bytes(1)));
+	b.push_back(scripted_batch(102, batch_bytes(1)));
+	const string full = scripted_reply("ep1", 102, "inc1", "mid1", b);
+	// every cut point before END is a transport error with no record, never a partial result
+	for (size_t cut = 0; cut + 5 < full.size(); cut += 7) {
+		wal_archive::identity i2 = ident();
+		slice s = parse(full.substr(0, cut), i2, 100);
+		cppcut_assert_equal(static_cast<int>(slice::transport), static_cast<int>(s.st));
+		cut_assert_true(s.records.empty());
+	}
+	slice ok = parse(full, id, 100);
+	cppcut_assert_equal(static_cast<int>(slice::ok), static_cast<int>(ok.st));
+}
+// }}}
+
+// {{{ the reader: segments, durable head, identity of the checkpoint
+void test_reader_spools_the_wal_after_the_checkpoint() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 50);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 5000));
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	cut_assert_false(sp.failed());
+	// the first request carried the checkpoint sequence, the identity and the token
+	const vector<string> log = srv.log();
+	cut_assert_true(log.size() >= 1);
+	cppcut_assert_equal(format_wal_request(f.cp, f.mid, f.epoch, c.slice_batches, c.slice_bytes, c.token), log[0]);
+	sp.stop();
+	// the spool is a directory of WAL archive segments: every record, in order, from cp_seq + 1
+	string err;
+	vector<wal_archive::record> r = read_spool(spool_dir, err);
+	cppcut_assert_equal(string(""), err);
+	cut_assert_true(!r.empty());
+	cppcut_assert_equal(f.cp + 1, r.front().lsn);
+	uint64_t next = f.cp + 1;
+	for (size_t i = 0; i < r.size(); i++) {
+		cppcut_assert_equal(next, r[i].lsn);
+		next = r[i].last_lsn() + 1;
+	}
+	cppcut_assert_equal(latest + 1, next);
+	// the identity is pinned, the incarnation included
+	cut_assert_equal_string(f.inc.c_str(), sp.identity().incarnation.c_str());
+	cut_assert_true(sp.checkpoint_matches(f.epoch, f.mid));
+	cut_assert_false(sp.checkpoint_matches("other-epoch", f.mid));
+	cut_assert_false(sp.checkpoint_matches(f.epoch, "other-master"));
+	cut_assert_false(sp.checkpoint_matches("", ""));
+}
+
+void test_reader_groups_by_bytes_and_by_age() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 40, 200);
+	fake_server srv(f.src);
+	{	// a small group: many segments, each a whole number of records, none over the bound by more than one record
+		config c = base_config(f);
+		c.group_bytes = 2000;
+		c.group_ms = 60000;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(0, sp.start());
+		const uint64_t latest = f.src->get_latest_sequence_number();
+		cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head >= latest - 4; }, 5000));
+		sp.stop();
+		cut_assert_true(sp.snapshot().segments_written > 3);
+		cppcut_assert_equal(latest, sp.snapshot().durable_head);
+		sp.cleanup();
+	}
+	{	// a big group but a short age: the group is cut by time
+		fake_server srv(f.src);
+		config c = base_config(f);
+		c.group_bytes = 1ULL << 30;
+		c.group_ms = 80;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(0, sp.start());
+		const uint64_t latest = f.src->get_latest_sequence_number();
+		cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+		cut_assert_true(sp.snapshot().segments_written >= 1);
+		// later writes are read without re-fetching what is not yet durable
+		write_keys(f, 100, 5);
+		const uint64_t latest2 = f.src->get_latest_sequence_number();
+		cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest2; }, 5000));
+		// the reader asks from its in-memory head: no request ever goes back to a position before an earlier one
+		const vector<string> log = srv.log();
+		uint64_t prev = 0;
+		for (size_t i = 0; i < log.size(); i++) {
+			const uint64_t at = strtoull(log[i].c_str() + strlen("repl_sync_wal "), NULL, 10);
+			cut_assert_true(at >= prev);
+			prev = at;
+		}
+		sp.stop();
+		cppcut_assert_equal(latest2, sp.snapshot().durable_head);		// a stop writes what is whole in memory
+	}
+}
+
+void test_reader_ignores_a_torn_tmp_and_lists_only_segments() {
+	mkdir(spool_dir, 0700);
+	FILE* fp = fopen((string(spool_dir) + "/00000000000000000101-00000000000000000102-0000000000001.wal.tmp").c_str(), "w");
+	fputs("half a segment", fp);
+	fclose(fp);
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());
+}
+
+void test_reader_tails_the_source_while_it_keeps_writing() {
+	fixture f;
+	fixture_open(f, false);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_ms = 30;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	for (int round = 0; round < 4; round++) {
+		write_keys(f, round * 10, 10);
+		const uint64_t latest = f.src->get_latest_sequence_number();
+		cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	}
+	cut_assert_true(sp.snapshot().caught_up);
+	cut_assert_false(sp.failed());
+	sp.stop();
+}
+
+void test_reader_never_runs_over_the_ceiling_rate() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 30, 1000);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.slice_batches = 5;
+	c.max_bps = 20000;		// ~30 KB of WAL: about 1.5 s
+	seed_wal_spool sp(c, factory_for(&srv));
+	const int64_t t0 = mono_ms();
+	cut_assert_equal_int(0, sp.start());
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 15000));
+	const int64_t took = mono_ms() - t0;
+	const uint64_t bytes = sp.snapshot().wal_bytes;
+	// the average rate stays within a slice of the ceiling
+	cut_assert_true(static_cast<double>(bytes) / (took / 1000.0) <= 20000.0 * 1.6);
+	sp.stop();
+}
+// }}}
+
+// {{{ the reader: failure is named and complete
+void test_reader_a_crc_flip_in_the_stream_aborts() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string& reply) -> string {
+		// flip the last byte of the CRC of the 3rd batch
+		size_t pos = 0;
+		for (int i = 0; i < 3; i++) {
+			pos = reply.find("BATCH ", pos + 1);
+		}
+		string r = reply;
+		const size_t eol = r.find('\r', pos);
+		r[eol - 1] = r[eol - 1] == '1' ? '2' : '1';
+		return r;
+	};
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonCrc, sp.reason().c_str());
+	sp.stop();
+	// nothing of the bad slice is in the spool
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());
+	cppcut_assert_equal(f.cp, sp.snapshot().head);
+}
+
+void test_reader_a_gap_in_the_stream_aborts() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string& reply) -> string {
+		// drop the 2nd batch (LSN line, BATCH line, data, CRLF)
+		size_t pos = 0;
+		vector<size_t> lsn;
+		while ((pos = reply.find("LSN ", pos)) != string::npos) {
+			if (pos == 0 || reply[pos - 1] == '\n') lsn.push_back(pos);
+			pos += 4;
+		}
+		return reply.substr(0, lsn[1]) + reply.substr(lsn[2]);
+	};
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSeamGap, sp.reason().c_str());
+	sp.stop();
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());
+}
+
+void test_reader_the_head_is_gone_when_it_attaches_late() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string& reply) -> string {
+		// the first batch is not served (the head of the range was purged before the reader attached) but the rest is
+		size_t pos = 0;
+		vector<size_t> lsn;
+		while ((pos = reply.find("LSN ", pos)) != string::npos) {
+			if (pos == 0 || reply[pos - 1] == '\n') lsn.push_back(pos);
+			pos += 4;
+		}
+		return reply.substr(0, lsn[0]) + reply.substr(lsn[1]);
+	};
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSeamGap, sp.reason().c_str());
+	sp.stop();
+}
+
+void test_reader_identity_change_midstream_aborts() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 5);
+	fake_server srv(f.src);
+	srv.tamper = [&](int idx, const string&, const string& reply) -> string {
+		if (idx < 2) {
+			return reply;
+		}
+		string r = reply;
+		const size_t p = r.find(f.inc);
+		if (p != string::npos) {
+			r.replace(p, f.inc.size(), "another-copy");
+		}
+		return r;
+	};
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSourceChanged, sp.reason().c_str());
+	sp.stop();
+}
+
+void test_reader_wrong_epoch_in_the_request_is_refused_by_the_source() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 5);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.id.epoch = "an-epoch-that-is-not-the-sources";
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_true(sp.reason() == kReasonEpochMismatch || sp.reason() == kReasonSourceChanged);
+	sp.stop();
+}
+
+void test_reader_unknown_seed_and_lost_wal_and_retiring_are_named() {
+	struct { const char* error; const char* reason; } cases[] = {
+		{ "seed_unknown", kReasonSeedUnknown },
+		{ "lsn_purged", kReasonWalLost },
+		{ "lsn_ahead", kReasonLsnAhead },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		fixture f;
+		fixture_open(f, false);
+		write_keys(f, 0, 3);
+		fake_server srv(f.src);
+		const string err = cases[i].error;
+		srv.tamper = [err](int, const string&, const string&) -> string { return "SERVER_ERROR " + err + "\r\n"; };
+		config c = base_config(f);
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(0, sp.start());
+		cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+		cut_assert_equal_string(cases[i].reason, sp.reason().c_str());
+		sp.stop();
+		fixture_close(f);
+	}
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 3);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string& r) -> string { return r.substr(0, r.rfind("END")) + "TAIL_END 99\r\nEND\r\n"; };
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSourceRetired, sp.reason().c_str());
+	sp.stop();
+}
+
+void test_reader_reconnects_and_keeps_its_position_then_gives_up() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 20);
+	fake_server srv(f.src);
+	// the 2nd and the 3rd request lose their connection: the reader asks again from the same position
+	srv.cut = [](int idx, const string&) -> bool { return idx == 1 || idx == 2; };
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	cut_assert_false(sp.failed());
+	const vector<string> log = srv.log();
+	cppcut_assert_equal(log[1].substr(0, log[1].find(" ", 15)), log[2].substr(0, log[2].find(" ", 15)));	// the same position again
+	cut_assert_true(srv.connects >= 3);
+	sp.stop();
+	{
+		string e0;
+		cut_assert_true(read_spool(spool_dir, e0).size() > 0);
+	}
+	// the source never comes back: after transport_retries the attempt ends as source_lost
+	fake_server dead(f.src);
+	dead.refuse_connect = [](int) -> bool { return true; };
+	config d = base_config(f);
+	d.dir = string(spool_dir) + "_dead";
+	d.transport_retries = 2;
+	seed_wal_spool sd(d, factory_for(&dead));
+	cut_assert_equal_int(0, sd.start());
+	cut_assert_true(wait_until([&]() { return sd.failed(); }, 5000));
+	cut_assert_true(sd.reason().find(kReasonSourceLost) == 0);
+	cppcut_assert_equal(3, dead.connects);
+	sd.cleanup();
+	// and with no retries (the dial control connection) at the first loss
+	fake_server dead0(f.src);
+	dead0.refuse_connect = [](int) -> bool { return true; };
+	config e = base_config(f);
+	e.dir = string(spool_dir) + "_dead0";
+	e.transport_retries = 0;
+	seed_wal_spool se(e, factory_for(&dead0));
+	cut_assert_equal_int(0, se.start());
+	cut_assert_true(wait_until([&]() { return se.failed(); }, 5000));
+	cppcut_assert_equal(1, dead0.connects);
+	se.cleanup();
+}
+
+void test_reader_a_slow_spool_disk_aborts() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_ms = 20;
+	c.max_lag_ms = 150;
+	// the seam that slows the spool's fsync (the E2E seam of the design is this hook driven by a file)
+	c.before_flush = []() { usleep(400000); };
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSpoolDiskSlow, sp.reason().c_str());
+	sp.stop();
+}
+
+void test_reader_a_spool_write_error_aborts() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_ms = 20;
+	c.before_flush = []() { if (system((string("rm -rf ") + spool_dir).c_str()) != 0) { } };		// the directory vanishes under the reader
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_true(sp.reason().find(kReasonSpoolIo) == 0);
+	sp.stop();
+}
+// }}}
+
+// {{{ the directory: fresh attempt, restart with a spool on disk, cleanup
+void test_spool_fresh_attempt_removes_an_older_attempts_segments() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	{
+		config c = base_config(f);
+		c.group_bytes = 500;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(0, sp.start());
+		cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == f.src->get_latest_sequence_number(); }, 5000));
+		sp.stop();
+	}
+	cut_assert_true(spool_files(spool_dir).size() > 0);
+	FILE* fp = fopen((string(spool_dir) + "/00000000000000000001-00000000000000000002-0000000000001.wal.tmp").c_str(), "w");
+	fputs("torn", fp);
+	fclose(fp);
+	// a new attempt (a new cp_seq): nothing of the old spool survives
+	write_keys(f, 100, 5);
+	set_key(f.src, "cp2", "x");
+	const uint64_t cp2 = f.src->get_latest_sequence_number();
+	write_keys(f, 200, 3);
+	config c = base_config(f);
+	c.cp_seq = cp2;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == f.src->get_latest_sequence_number(); }, 5000));
+	sp.stop();
+	string err;
+	vector<wal_archive::record> r = read_spool(spool_dir, err);
+	cppcut_assert_equal(string(""), err);
+	cppcut_assert_equal(cp2 + 1, r.front().lsn);
+	DIR* d = opendir(spool_dir);
+	struct dirent* e;
+	while ((e = readdir(d)) != NULL) {
+		cut_assert_true(string(e->d_name).find(".tmp") == string::npos);
+	}
+	closedir(d);
+}
+
+void test_spool_directory_that_is_not_ours_is_refused() {
+	fixture f;
+	fixture_open(f, false);
+	fake_server srv(f.src);
+	mkdir(spool_dir, 0700);
+	FILE* fp = fopen((string(spool_dir) + "/precious.db").c_str(), "w");
+	fputs("not a spool", fp);
+	fclose(fp);
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(-1, sp.start());
+	cut_assert_equal_string(kReasonSpoolDirty, sp.reason().c_str());
+	cut_assert_equal_int(0, access((string(spool_dir) + "/precious.db").c_str(), F_OK));
+	// and cleanup never removes what it did not write
+	sp.cleanup();
+	cut_assert_equal_int(0, access((string(spool_dir) + "/precious.db").c_str(), F_OK));
+}
+
+void test_spool_restart_with_a_spool_on_disk_continues_from_its_head() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 30);
+	fake_server srv(f.src);
+	uint64_t head1 = 0;
+	{
+		config c = base_config(f);
+		c.group_bytes = 1500;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(0, sp.start());
+		cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == f.src->get_latest_sequence_number(); }, 5000));
+		sp.stop();
+		head1 = sp.snapshot().durable_head;
+	}
+	const size_t segments = spool_files(spool_dir).size();
+	cut_assert_true(segments > 1);
+	// the process restarts (a restart during the replay, §5.3b); the source has moved on
+	write_keys(f, 100, 10);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv2(f.src);
+	config c = base_config(f);
+	c.resume = true;
+	c.resume_from = f.cp;		// the copy's cursor: nothing applied yet
+	seed_wal_spool sp(c, factory_for(&srv2));
+	cut_assert_equal_int(0, sp.start());
+	cppcut_assert_equal(head1, sp.snapshot().head);
+	cut_assert_true(sp.snapshot().spool_bytes > 0);
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	// the reader asked for the spool's head, not for the checkpoint again
+	cppcut_assert_equal(format_wal_request(head1, f.mid, f.epoch, c.slice_batches, c.slice_bytes, c.token), srv2.log()[0]);
+	sp.stop();
+	string err;
+	vector<wal_archive::record> r = read_spool(spool_dir, err);
+	cppcut_assert_equal(string(""), err);
+	uint64_t next = f.cp + 1;
+	for (size_t i = 0; i < r.size(); i++) {
+		cppcut_assert_equal(next, r[i].lsn);
+		next = r[i].last_lsn() + 1;
+	}
+	cppcut_assert_equal(latest + 1, next);
+}
+
+void test_spool_restart_with_the_spool_gone_reads_from_the_cursor() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	const uint64_t cursor = f.src->get_latest_sequence_number();
+	write_keys(f, 50, 5);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.resume = true;
+	c.resume_from = cursor;		// the copy's cursor, the spool is gone
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == f.src->get_latest_sequence_number(); }, 5000));
+	cppcut_assert_equal(format_wal_request(cursor, f.mid, f.epoch, c.slice_batches, c.slice_bytes, c.token), srv.log()[0]);
+	sp.stop();
+	string err;
+	cppcut_assert_equal(cursor + 1, read_spool(spool_dir, err).front().lsn);
+}
+
+void test_spool_resume_refuses_a_hole_or_another_identity() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 30, 200);
+	fake_server srv(f.src);
+	{
+		config c = base_config(f);
+		c.group_bytes = 1500;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(0, sp.start());
+		cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == f.src->get_latest_sequence_number(); }, 5000));
+		sp.stop();
+	}
+	vector<string> names = spool_files(spool_dir);
+	cut_assert_true(names.size() > 2);
+	{	// another identity than the one the stream pins
+		config c = base_config(f);
+		c.resume = true;
+		c.resume_from = f.cp;
+		c.id.master_id = "somebody-else";
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(-1, sp.start());
+		cut_assert_true(sp.reason().find("another identity") != string::npos);
+	}
+	{	// a hole: a middle segment is missing
+		cut_assert_equal_int(0, unlink((string(spool_dir) + "/" + names[1]).c_str()));
+		config c = base_config(f);
+		c.resume = true;
+		c.resume_from = f.cp;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(-1, sp.start());
+		cut_assert_true(sp.reason().find("hole") != string::npos);
+	}
+	{	// a spool that starts after the copy's position
+		config c = base_config(f);
+		c.resume = true;
+		c.resume_from = f.cp - 1;
+		unlink((string(spool_dir) + "/" + names[0]).c_str());
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(-1, sp.start());
+	}
+}
+
+void test_spool_cleanup_removes_the_attempt() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == f.src->get_latest_sequence_number(); }, 5000));
+	cut_assert_equal_int(0, access(spool_dir, F_OK));
+	sp.cleanup();
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	cppcut_assert_equal(static_cast<uint64_t>(0), sp.snapshot().spool_bytes);
+}
+
+void test_spool_stop_is_prompt_when_the_source_is_silent() {
+	fixture f;
+	fixture_open(f, false);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.poll_ms = 100000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().slices >= 1; }, 5000));
+	const int64_t t0 = mono_ms();
+	sp.stop();
+	cut_assert_true(mono_ms() - t0 < 2000);
+}
+// }}}
+
+// {{{ pressure: the spool fills, the reader pauses, nothing is dropped, a purge is found at once
+// A spool whose cap is a few segments: it pauses, never drops, resumes when the replay frees space.
+void test_pressure_spool_fills_pauses_and_resumes_after_the_replay() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 200, 300);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 4000;
+	c.cap_bytes = 30000;
+	c.slice_batches = 10;
+	c.probe_ms = 100000;		// no probe in this test: pausing means not asking
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().paused; }, 10000));
+	// the reader asks for nothing while it is paused
+	usleep(100000);
+	const size_t asked = srv.request_count();
+	const spool_stats p = sp.snapshot();
+	usleep(300000);
+	cppcut_assert_equal(asked, srv.request_count());
+	cut_assert_true(sp.snapshot().paused_ms > 0);
+	cut_assert_true(p.head < latest);
+	// the cap is held to within one batch, and what is held is durable and contiguous
+	cut_assert_true(p.spool_bytes + p.mem_bytes <= c.cap_bytes + 2000);
+	cppcut_assert_equal(p.head, p.durable_head);
+	// the live copy is untouched until the replay: the staging copy is at the checkpoint
+	cppcut_assert_equal(f.cp, f.stg->get_repl_last_lsn());
+	cut_assert_false(sp.failed());
+	// the replay frees space; the reader resumes; at the end the copy has everything
+	uint64_t rounds = 0;
+	while (f.stg->get_repl_last_lsn() < latest && rounds++ < 200) {
+		replay_result r = sp.replay_round(f.stg, f.stg_inc);
+		cppcut_assert_equal(static_cast<int>(replay_result::progressed), static_cast<int>(r.st));
+		cut_assert_false(sp.failed());
+		usleep(20000);
+	}
+	cppcut_assert_equal(latest, f.stg->get_repl_last_lsn());
+	cut_assert_true(rounds > 1);
+	cppcut_assert_equal(static_cast<uint32_t>(f.src->count() - 1), f.stg->count());
+	for (int i = 0; i < 200; i += 17) {
+		char k[32];
+		snprintf(k, sizeof(k), "w%08d", i);
+		string v;
+		cut_assert_equal_int(0, get_key(f.stg, k, v));
+		cppcut_assert_equal(string(300, 'v'), v);
+	}
+	cut_assert_true(wait_until([&]() { return sp.converged_at(f.stg->get_repl_last_lsn()); }, 5000));
+	sp.stop();
+}
+
+// The reader is behind, the source purges its position: the pause finds out on the next probe, the attempt
+// aborts while the transfer is still running, and the live copy is untouched.
+void test_pressure_reader_behind_lsn_purged_is_found_during_the_pause() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 100, 300);
+	fake_server srv(f.src);
+	// the source answers lsn_purged to any request after the 8th (by then the reader is paused on a full spool: only probes ask) (its archive moved on while the reader was paused)
+	srv.tamper = [](int idx, const string&, const string& reply) -> string {
+		return idx >= 8 ? string("SERVER_ERROR lsn_purged\r\n") : reply;
+	};
+	config c = base_config(f);
+	c.group_bytes = 4000;
+	c.cap_bytes = 20000;
+	c.slice_batches = 10;
+	c.probe_ms = 60;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 10000));
+	cut_assert_equal_string(kReasonWalLost, sp.reason().c_str());
+	// it was found by a probe while paused (the reader was full when it asked)
+	cut_assert_true(sp.snapshot().probes >= 1);
+	cut_assert_true(sp.snapshot().paused_ms > 0);
+	sp.stop();
+	// the live copy is as it was
+	cppcut_assert_equal(f.cp, f.stg->get_repl_last_lsn());
+	cppcut_assert_equal(static_cast<uint32_t>(0), f.stg->count());
+	// the attempt's spool goes with it
+	sp.cleanup();
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+}
+
+// The probe of a pause discards its answer: a healthy source gives the reader no record out of order or twice.
+void test_pressure_probe_keeps_the_pause_and_the_position() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 100, 300);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 4000;
+	c.cap_bytes = 20000;
+	c.probe_ms = 30;
+	int keepalives = 0;
+	c.keepalive = [&keepalives]() { keepalives++; };
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().paused; }, 10000));
+	cut_assert_true(wait_until([&]() { return sp.snapshot().probes >= 3; }, 5000));
+	const spool_stats p = sp.snapshot();
+	cut_assert_false(sp.failed());
+	cut_assert_true(keepalives >= 3);
+	// the probes asked at the head, for one batch of at most one byte's worth
+	const vector<string> log = srv.log();
+	const string probe = format_wal_request(p.head, f.mid, f.epoch, 1, 1, c.token);
+	size_t seen = 0;
+	for (size_t i = 0; i < log.size(); i++) {
+		if (log[i].find(" 1 1 seed ") != string::npos) {
+			seen++;
+			cppcut_assert_equal(probe.substr(0, probe.find(' ', 16)), log[i].substr(0, log[i].find(' ', 16)));
+		}
+	}
+	cut_assert_true(seen >= 3);
+	// no record was kept or counted for a probe
+	cppcut_assert_equal(p.head, sp.snapshot().head);
+	cppcut_assert_equal(p.wal_bytes, sp.snapshot().wal_bytes);
+	// drain and compare: every record once, in order
+	while (f.stg->get_repl_last_lsn() < latest) {
+		replay_result r = sp.replay_round(f.stg, f.stg_inc);
+		cppcut_assert_equal(static_cast<int>(replay_result::progressed), static_cast<int>(r.st));
+		usleep(10000);
+	}
+	cppcut_assert_equal(static_cast<uint32_t>(f.src->count() - 1), f.stg->count());
+	sp.stop();
+}
+
+// free space or MemAvailable is measured again while the reader runs: the cap in force follows the medium
+void test_pressure_recheck_of_free_space_pauses_and_resumes() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 100, 300);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	// the medium: a device of `device` bytes that the spool's own files fill, so free = device - what the spool holds on disk
+	volatile uint64_t device = (100ULL << 20) + 6000;		// 6000 bytes above the reserve
+	config c = base_config(f);
+	c.group_bytes = 3000;
+	c.probe_ms = 100000;
+	c.recheck_ms = 10;
+	c.slice_batches = 5;
+	c.reserve = []() -> uint64_t { return 100ULL << 20; };
+	c.space = [&device]() -> space_info {
+		space_info s;
+		s.ok = true;
+		const uint64_t held = dir_bytes(spool_dir);
+		s.free_bytes = device > held ? device - held : 0;
+		return s;
+	};
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().paused; }, 10000));
+	const spool_stats p = sp.snapshot();
+	cut_assert_true(p.head < latest);
+	// the room above the reserve was filled, within the group in flight and one slice
+	cut_assert_true(p.spool_bytes >= 6000);
+	cut_assert_true(p.spool_bytes + p.mem_bytes <= 16000);		// and not the 37 KB of the whole WAL
+	const size_t asked = srv.request_count();
+	usleep(200000);
+	cppcut_assert_equal(asked, srv.request_count());
+	// the medium shrinks under what is held: the reader stays paused, nothing is dropped
+	device = 50ULL << 20;
+	usleep(100000);
+	cut_assert_true(sp.snapshot().paused);
+	cppcut_assert_equal(p.head, sp.snapshot().head);
+	// the medium recovers: the reader resumes and finishes
+	device = 1ULL << 40;
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 10000));
+	cut_assert_false(sp.snapshot().paused);
+	sp.stop();
+	cppcut_assert_equal(latest, sp.snapshot().durable_head);
+	string err;
+	vector<wal_archive::record> r = read_spool(spool_dir, err);
+	cppcut_assert_equal(string(""), err);
+	uint64_t next = f.cp + 1;
+	for (size_t i = 0; i < r.size(); i++) {
+		cppcut_assert_equal(next, r[i].lsn);
+		next = r[i].last_lsn() + 1;
+	}
+	cppcut_assert_equal(latest + 1, next);
+}
+
+// RAM-backed spool: the cap comes from MemAvailable, and the recheck follows MemAvailable
+void test_pressure_ram_backed_spool_is_capped_by_memory() {
+	const uint64_t MiB = 1ULL << 20;
+	space_info s;
+	s.ok = true;
+	s.ram_backed = true;
+	s.mem_available = 2000 * MiB;
+	s.free_bytes = 2000 * MiB;
+	// the auto cap at start is a tenth of MemAvailable, or the configured value if that is smaller
+	cppcut_assert_equal(200 * MiB, auto_cap_ram(s.mem_available, 0));
+	cppcut_assert_equal(64 * MiB, auto_cap_ram(s.mem_available, 64 * MiB));
+	// then memory is taken by something else: with a 1 GiB reserve and 1.001 GiB available the spool may grow by 1 MiB only
+	cppcut_assert_equal(10 * MiB + 1 * MiB, effective_cap(200 * MiB, 10 * MiB, 1025 * MiB, 1024 * MiB));
+}
+// }}}
+
+// {{{ replay onto a staged copy
+void test_replay_applies_the_spool_and_deletes_after_the_cursor_is_durable() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 150, 100);
+	for (int i = 0; i < 10; i++) {
+		char k[32];
+		snprintf(k, sizeof(k), "w%08d", i * 3);
+		storage::entry e;
+		e.key = k;
+		e.version = 0;
+		storage::result r;
+		cut_assert_equal_int(0, f.src->remove(e, r, storage::behavior_skip_version));
+	}
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 5000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	const size_t segments = spool_files(spool_dir).size();
+	cut_assert_true(segments > 2);
+	cut_assert_true(sp.snapshot().spool_bytes > 0);
+	replay_result r = sp.replay_round(f.stg, f.stg_inc);
+	cppcut_assert_equal(static_cast<int>(replay_result::progressed), static_cast<int>(r.st));
+	cppcut_assert_equal(latest, r.cursor);
+	cppcut_assert_equal(static_cast<uint64_t>(segments), r.segments);
+	cppcut_assert_equal(latest, f.stg->get_repl_last_lsn());
+	// the count moved with the batches exactly as a live follower's would
+	cppcut_assert_equal(f.src->count() - 1, f.stg->count());
+	string v;
+	cut_assert_equal_int(-1, get_key(f.stg, "w00000003", v));
+	cut_assert_equal_int(0, get_key(f.stg, "w00000004", v));
+	// segments are gone and the accounting followed
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());
+	cppcut_assert_equal(static_cast<uint64_t>(0), sp.snapshot().spool_bytes);
+	// a second round has nothing to do
+	replay_result r2 = sp.replay_round(f.stg, f.stg_inc);
+	cppcut_assert_equal(static_cast<int>(replay_result::progressed), static_cast<int>(r2.st));
+	cppcut_assert_equal(static_cast<uint64_t>(0), r2.batches);
+}
+
+void test_replay_a_hole_between_segments_leaves_a_valid_prefix() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 60, 100);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 1200;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	vector<string> names = spool_files(spool_dir);
+	cut_assert_true(names.size() >= 4);
+	cut_assert_equal_int(0, unlink((string(spool_dir) + "/" + names[2]).c_str()));
+	replay_result r = sp.replay_round(f.stg, f.stg_inc);
+	cppcut_assert_equal(static_cast<int>(replay_result::failed), static_cast<int>(r.st));
+	cut_assert_equal_string(kReasonSeamGap, r.reason.c_str());
+	// the first two segments are applied, the copy is valid up to its cursor and the later ones are untouched
+	uint64_t f1 = 0, l1 = 0;
+	sscanf(names[1].c_str(), "%llu-%llu", (unsigned long long*)&f1, (unsigned long long*)&l1);
+	cppcut_assert_equal(l1, f.stg->get_repl_last_lsn());
+	cppcut_assert_equal(l1, r.cursor);
+	cppcut_assert_equal(static_cast<size_t>(names.size() - 3), spool_files(spool_dir).size());
+}
+
+void test_replay_a_bit_flip_on_the_spool_disk_is_an_abort_not_an_apply() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 30, 100);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 100000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	vector<string> names = spool_files(spool_dir);
+	cppcut_assert_equal(static_cast<size_t>(1), names.size());
+	const string path = string(spool_dir) + "/" + names[0];
+	FILE* fp = fopen(path.c_str(), "r+b");
+	fseek(fp, -200, SEEK_END);
+	int ch = fgetc(fp);
+	fseek(fp, -200, SEEK_END);
+	fputc(ch ^ 0x40, fp);
+	fclose(fp);
+	replay_result r = sp.replay_round(f.stg, f.stg_inc);
+	cppcut_assert_equal(static_cast<int>(replay_result::failed), static_cast<int>(r.st));
+	cut_assert_true(r.reason.find("spool_corrupt") == 0);
+	// nothing of the damaged segment was applied, and it is still there for diagnosis
+	cppcut_assert_equal(f.cp, f.stg->get_repl_last_lsn());
+	cppcut_assert_equal(static_cast<uint32_t>(0), f.stg->count());
+	cppcut_assert_equal(static_cast<size_t>(1), spool_files(spool_dir).size());
+}
+
+void test_replay_a_segment_of_another_identity_is_refused() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 5);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	// rewrite the segment under another lineage
+	vector<string> names = spool_files(spool_dir);
+	wal_archive::identity id;
+	vector<wal_archive::record> recs;
+	string err;
+	cut_assert_equal_int(0, wal_archive::read_segment(string(spool_dir) + "/" + names[0], id, recs, err));
+	unlink((string(spool_dir) + "/" + names[0]).c_str());
+	id.master_id = "another-lineage";
+	string path;
+	cut_assert_equal_int(0, wal_archive::write_segment(spool_dir, id, recs, 1, path, err));
+	replay_result r = sp.replay_round(f.stg, f.stg_inc);
+	cppcut_assert_equal(static_cast<int>(replay_result::failed), static_cast<int>(r.st));
+	cut_assert_equal_string(kReasonSourceChanged, r.reason.c_str());
+	cppcut_assert_equal(f.cp, f.stg->get_repl_last_lsn());
+}
+
+void test_replay_resumes_in_the_middle_of_a_segment() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 40, 100);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 1ULL << 30;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	cppcut_assert_equal(static_cast<size_t>(1), spool_files(spool_dir).size());
+	// the copy had applied the first 10 batches when the process died (the segment is still whole on disk)
+	vector<pair<uint64_t, rocksdb::WriteBatch> > ups;
+	cut_assert_equal_int(0, f.src->get_updates_since(f.cp, ups, 10, 0, NULL, f.cp));
+	uint64_t ap = 0, sk = 0;
+	storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+	cut_assert_equal_int(0, f.stg->apply_wal_batches(f.epoch, f.stg_inc, ups, ap, sk, why));
+	const uint64_t mid = f.stg->get_repl_last_lsn();
+	cut_assert_true(mid > f.cp && mid < latest);
+	replay_result r = sp.replay_round(f.stg, f.stg_inc);
+	cppcut_assert_equal(static_cast<int>(replay_result::progressed), static_cast<int>(r.st));
+	cppcut_assert_equal(latest, f.stg->get_repl_last_lsn());
+	cppcut_assert_equal(f.src->count() - 1, f.stg->count());
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());
+}
+
+void test_replay_a_segment_at_or_below_the_cursor_is_dropped_once_the_cursor_is_durable() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 30, 100);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 1500;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	// the copy got everything by another path (the live follower after a hand-over of the spool)
+	vector<pair<uint64_t, rocksdb::WriteBatch> > ups;
+	cut_assert_equal_int(0, f.src->get_updates_since(f.cp, ups, 0, 0, NULL, f.cp));
+	uint64_t ap = 0, sk = 0;
+	storage_rocksdb::apply_outcome why = storage_rocksdb::apply_applied;
+	cut_assert_equal_int(0, f.stg->apply_wal_batches(f.epoch, f.stg_inc, ups, ap, sk, why));
+	cppcut_assert_equal(latest, f.stg->get_repl_last_lsn());
+	replay_result r = sp.replay_round(f.stg, f.stg_inc);
+	cppcut_assert_equal(static_cast<int>(replay_result::progressed), static_cast<int>(r.st));
+	cppcut_assert_equal(static_cast<uint64_t>(0), r.batches);		// nothing applied twice
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());
+	cppcut_assert_equal(f.src->count() - 1, f.stg->count());
+}
+
+void test_replay_refuses_another_copy_incarnation() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 5);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	replay_result r = sp.replay_round(f.stg, "an-incarnation-that-is-not-the-copys");
+	cppcut_assert_equal(static_cast<int>(replay_result::failed), static_cast<int>(r.st));
+	cut_assert_equal_string(kReasonSourceChanged, r.reason.c_str());
+	cppcut_assert_equal(f.cp, f.stg->get_repl_last_lsn());
+}
+// }}}
+
+// {{{ measurement: the spool's bytes per write, and the recheck, written into the PR
+// A spool of single-key writes of `value` bytes: the bytes on disk per write, against the raw batch bytes and the
+// design's 715 B per write.
+void test_measure_spool_bytes_per_write() {
+	const size_t sizes[] = { 16, 128, 512, 2048 };
+	for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+		fixture f;
+		fixture_open(f, false);
+		const int n = 400;
+		write_keys(f, 0, n, sizes[s]);
+		const uint64_t latest = f.src->get_latest_sequence_number();
+		fake_server srv(f.src);
+		config c = base_config(f);
+		c.group_bytes = 1ULL << 20;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_equal_int(0, sp.start());
+		cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 20000));
+		sp.stop();
+		const spool_stats st = sp.snapshot();
+		const uint64_t disk = dir_bytes(spool_dir);
+		cppcut_assert_equal(disk, st.spool_bytes);
+		const double raw_per = static_cast<double>(st.wal_bytes) / st.records;
+		const double disk_per = static_cast<double>(disk) / st.records;
+		const double seq_per = static_cast<double>(latest - f.cp) / st.records;
+		printf("seed_spool_bench: value=%zu B  records=%llu  sequences/record=%.2f  raw batch=%.1f B/record  on disk=%.1f B/record  overhead=%.1f B/record (%.1f %%)  segments=%llu\n",
+			sizes[s], (unsigned long long)st.records, seq_per, raw_per, disk_per, disk_per - raw_per,
+			100.0 * (disk_per - raw_per) / raw_per, (unsigned long long)st.segments_written);
+		// the record line (LSN count time size crc) and the segment header/trailer are small against the batch
+		cut_assert_true(disk_per - raw_per < 80.0);
+		cut_assert_true(disk_per >= raw_per);
+		cut_assert_true(raw_per > static_cast<double>(sizes[s]));
+		sp.cleanup();
+		fixture_close(f);
+	}
+}
+
+// What the reader's recheck costs and what it reacts to: the free-space probe of a directory, repeated.
+void test_measure_recheck_cost_and_reaction() {
+	mkdir(spool_dir, 0700);
+	const int rounds = 2000;
+	struct timespec a, b;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	uint64_t acc = 0;
+	for (int i = 0; i < rounds; i++) {
+		acc += probe_space(spool_dir).free_bytes;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	const double us = ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / 1e3 / rounds;
+	printf("seed_spool_bench: probe_space (statvfs + statfs + /proc/meminfo) = %.1f us per recheck (%llu)\n", us, (unsigned long long)(acc & 1));
+	// at the default recheck of 5 s this is far below 1e-4 of one core
+	cut_assert_true(us < 5000.0);
+
+	// the reaction: with a recheck of 10 ms the reader's cap follows a medium that shrinks, within about one recheck
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 300, 300);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	volatile uint64_t free_bytes = 1ULL << 30;
+	config c = base_config(f);
+	c.group_bytes = 3000;
+	c.recheck_ms = 10;
+	c.probe_ms = 100000;
+	c.slice_batches = 2;
+	c.max_bps = 200000;		// a slow reader, so the shrink lands in the middle
+	c.space = [&free_bytes]() -> space_info { space_info s; s.ok = true; s.free_bytes = free_bytes; return s; };
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head > f.cp + 20; }, 10000));
+	const int64_t t0 = mono_ms();
+	free_bytes = 0;
+	cut_assert_true(wait_until([&]() { return sp.snapshot().paused; }, 5000));
+	const int64_t react = mono_ms() - t0;
+	const uint64_t held = sp.snapshot().spool_bytes + sp.snapshot().mem_bytes;
+	printf("seed_spool_bench: the medium went to 0 free: the reader paused after %lld ms (recheck 10 ms, slice <= 2 batches); %llu bytes held, none dropped\n",
+		(long long)react, (unsigned long long)held);
+	cut_assert_true(react < 1000);
+	const uint64_t head = sp.snapshot().head;
+	usleep(150000);
+	cppcut_assert_equal(head, sp.snapshot().head);
+	free_bytes = 1ULL << 30;
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 20000));
+	sp.stop();
+}
+// }}}
+
+}	// namespace test_seed_wal_spool

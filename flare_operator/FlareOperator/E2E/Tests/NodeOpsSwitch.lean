@@ -1093,10 +1093,15 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     c.event (absentSummary absent (absentBound.getD (absentBoundMs c.cfg)))
     -- S12: the old leader's rollback window and the later handover's window, both seen in the joined log
     if op == .rollingAbortRestart && opOk then
-      let rolled := absent.windows.filter fun w => w.kind == .rollback || w.kind == .rollbackResumed
+      -- the rollback window must be MEASURED: a resumed close (a pass that did not open it) has no known length
+      -- (the scan records it as 0 ms), so it would pass W unmeasured — S12 judges the rollback window's W bound
+      let rolled := absent.windows.filter fun w => w.kind == .rollback
+      let resumed := absent.windows.filter fun w => w.kind == .rollbackResumed
       let later := absent.windows.filter fun w => w.kind == .v2 || w.kind == .done
-      if rolled.isEmpty || later.isEmpty then
-        checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the joined operator log (old leader, then new leader) lacks a closed rollback window ({rolled.length}) or the later handover's closed window ({later.length}): {absent.describe}")
+      if !resumed.isEmpty then
+        checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"unmeasured: the rollback window was closed by a pass that did not open it ({resumed.length} resumed close(s)), so its length against W is not known: {absent.describe}")
+      else if rolled.isEmpty || later.isEmpty then
+        checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the joined operator log (old leader, then new leader) lacks a measured closed rollback window ({rolled.length}) or the later handover's closed window ({later.length}): {absent.describe}")
     -- the continuation's healthy window is the SHORT one: the promotion gates
     -- were decided before V1 and only the successor was read again in the
     -- window. A silent fallback to the full gates (about 1.7 s longer) must not

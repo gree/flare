@@ -1054,6 +1054,28 @@ def loadedImageDigestRef (tag : String) : IO (Except String (String × String)) 
   | [] => return .error s!"the kind nodes hold no digest reference for {tag} (the image was loaded without its digest)"
   | _ => return .error s!"the kind nodes disagree on the digest of {tag}: {refs}"
 
+/-- Make the digest reference `ref` (of the loaded image `tag`) resolvable on EVERY kind node, which
+    the StatefulSet (pull policy Never) needs: a node that holds the image only under its tag (the
+    load left no repo digest there) gets the digest name added with `ctr images tag`. Then the
+    reference is read back with `crictl inspecti`. Returns the node and reason of the first failure. -/
+def ensureDigestRefOnNodes (tag ref : String) : IO (Except String Unit) := do
+  let nodes ← IO.Process.output { cmd := "kubectl", args := #["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"] }
+  if nodes.exitCode != 0 then return .error s!"kubectl get nodes failed: {nodes.stderr.trim.take 200}"
+  for n in (nodes.stdout.trim.splitOn " ").filter (· != "") do
+    let has ← IO.Process.output { cmd := "docker", args := #["exec", n, "crictl", "inspecti", ref] }
+    if has.exitCode == 0 then continue
+    let mut tagged := false
+    for src in [s!"docker.io/library/{tag}", tag] do
+      if tagged then break
+      let t ← IO.Process.output { cmd := "docker", args := #["exec", n, "ctr", "-n", "k8s.io", "images", "tag", "--force", src, ref] }
+      if t.exitCode == 0 then tagged := true
+    if !tagged then
+      return .error s!"node {n} does not hold {ref} and the image {tag} could not be tagged under it (ctr images tag failed)"
+    let chk ← IO.Process.output { cmd := "docker", args := #["exec", n, "crictl", "inspecti", ref] }
+    if chk.exitCode != 0 then
+      return .error s!"node {n} still does not resolve {ref} after tagging {tag} under it: {chk.stderr.trim.take 200}"
+  return .ok ()
+
 /-- `cfg` armed for the durable counter (`countArmed`): the StatefulSet runs from the loaded image's
     digest reference and the CR carries the gate's inputs. Fails (the suite is not set up) when the
     digest cannot be resolved. -/
@@ -1063,6 +1085,9 @@ def armCount (cfg : ClusterConfig) : IO ClusterConfig := do
   | .error e => throw (IO.userError s!"PRECONDITION NOT MET: the durable counter cannot be armed: {e}")
   | .ok (ref, digest) =>
     IO.println s!"  flared image {cfg.flaredImage} -> {ref}"
+    match ← ensureDigestRefOnNodes cfg.flaredImage ref with
+    | .error e => throw (IO.userError s!"PRECONDITION NOT MET: the durable counter cannot be armed: {e}")
+    | .ok () => pure ()
     let gate := s!"  countGate:
     rollbackImage: {ref}
     images:

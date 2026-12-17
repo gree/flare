@@ -1047,7 +1047,9 @@ int op_repl_sync_wal::_parse_text_client_stream() {
 			log_debug("dropped %llu tombstone(s) the applied position has passed (after the response)", (unsigned long long)dropped);
 		}
 	}
-	log_notice("WAL sync completed successfully (last_applied_lsn=%llu, master_id=%s)",
+	// one per response, several per second per partition on a follower that keeps up: debug, not notice
+	// (the position and the master are in the follower's own status: STANDBY_STATUS, repl_applied_lsn)
+	log_debug("WAL sync completed successfully (last_applied_lsn=%llu, master_id=%s)",
 		(unsigned long long)rocksdb->get_repl_last_lsn(),
 		rocksdb->get_master_id().c_str());
 	this->_client_result = client_success;

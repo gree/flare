@@ -966,7 +966,9 @@ private def watched (isT0 : Bool) (run : IO TestResult) : IO TestResult := do
     if isT0 then registrationFailed.set true
   return r
 
-def setupDial : IO Unit := do
+/-- `image`: the standby pod's (image, pull policy) when a suite starts it from another build than the
+    default one (the upgrade suite starts it from a released image). -/
+def setupDialWith (image? : Option (String × String)) : IO Unit := do
   cleanupCluster cfg
   discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
   let _ ← waitForCondition s!"namespace {ns} not Terminating" 60 do
@@ -978,7 +980,9 @@ def setupDial : IO Unit := do
     match ← kubectl ["get", "serviceaccount", "default", "-n", ns, "-o", "jsonpath={.metadata.name}"] with
     | .ok name => return (name.trim == "default")
     | .error _ => return false
-  let (image, pull) ← standbyImage cfg
+  let (image, pull) ← match image? with
+    | some ip => pure ip
+    | none => standbyImage cfg
   IO.println s!"  standby image {image}"
   -- the standby first (held): its address goes into the CR
   match ← kubectlApplyStdin (standbyPodYaml image pull) with
@@ -997,6 +1001,8 @@ def setupDial : IO Unit := do
   clusterUid.set uid
   discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
   registrationFailed.set false
+
+def setupDial : IO Unit := setupDialWith none
 
 def onFailureDial : IO Unit := do
   dumpClusterDiagnostics ns s!"app={cfg.operatorName}"

@@ -170,12 +170,25 @@ max set 42–148 ms), the lease keeper (3 s), checkpoint/backup jobs (if schedul
 
 ### 3.1 What to measure first, on production, read only (no change)
 
+Only reads of metrics, stats, Events and logs that already exist. Nothing is created, restarted or loaded. M0, which needs
+a volume and a load, is in 3.1b, not here.
+
 | id | measurement | how | why |
 |---|---|---|---|
-| M0 | the volume's real limits: sequential MB/s, random 4–16 KB IOPS and latency at queue depth 1/8/32, **and the same with two volumes of one node loaded at once** | `fio` on a scratch volume of the same class and node type (not on a data volume) | every model below uses 195 MB/s; IOPS decide random faults |
 | M1 | the master's current read profile: disk read MB/s and IOPS, I/O wait, page-cache hit ratio (`cachestat`/`mincore` sampling or the node's `pgmajfault` rate), RocksDB block-cache hit/miss if exported, requests/s, bytes per request, **hot-set size** (distinct keys read per hour, and the sum of their blocks) | node exporter + flared stats over a week incl. peak; a one-hour key-access sample | the hot set vs 20 GiB is the verdict of 1.4 |
 | M2 | prewarm outcomes of the last handovers | `flare_operator_prewarm_total`, Events, operator log `PREWARM RESULT` | whether 1.2's budget exists at all |
 | M3 | `live_count` armed on every pod; `rocksdb_live_wal_bytes`; retained WAL window in minutes | flared stats | decides scan vs counter, catch-up vs rebuild |
+
+### 3.1b A measurement that creates something (explicit user approval first)
+
+| id | measurement | how | why |
+|---|---|---|---|
+| M0 | the volume's real limits: sequential MB/s, random 4–16 KB IOPS and latency at queue depth 1/8/32, **and the same with two volumes of one node loaded at once** | `fio` on scratch volumes of the same class on a node of the same type **that holds no production data and is outside the production node pool** (a temporary node, or a node of a test pool) | every model below uses 195 MB/s; IOPS decide random faults |
+
+Gate for M0: the user approves the creation and its cost (the temporary node and the volumes, how long they live, who
+deletes them). It never runs on a node that holds a flare pod or another production workload, and never on a data volume:
+the load must not reach the production volumes, the node's network or the cluster's shared disk throughput. The volumes
+and the node are deleted after the run, and their deletion is checked.
 
 ### 3.2 A scaled test: same ratios, a quarter to a tenth of the size
 
@@ -208,15 +221,28 @@ shape, 6 dedicated-pool nodes of the same type and the same volume class, with d
 (`docs/BACKUP_RESTORE.md`) **or a replica-cluster seed**, 2 partitions x 3 copies, the same CR values (memory, block cache,
 history continuation, snapshot limit, WAL bound), a load generator replaying the M1 profile (real key skew, request mix,
 rate). The rehearsal runs the real shrink sequence of section 5. It is the only way to see cold 50 GB page caches, a 50 GB
-rebuild next to client traffic, a volume move and the 2-pods-per-node disk/network sharing. If the rehearsal is not possible,
-the first production steps of section 5 are themselves the experiment (they are reversible up to step 3).
+rebuild next to client traffic, a volume move and the 2-pods-per-node disk/network sharing.
+
+**If the rehearsal is not possible, no experiment runs on production by default.** E1 on the current production nodes is a
+change (a CR memory limit and pod restarts), with service impact, cost and data-protection risk, and runs only with the
+user's explicit approval of each of these gates:
+
+* **scope and window:** one named partition, a named time window outside the peak, the operator on duty;
+* **data protection:** a backup of that partition taken just before and **verified restorable** (a restore of it into a
+  scratch cluster succeeded and its counts match), or an external copy that is following with lag near 0 — not merely
+  "backups are configured";
+* **rollback, concrete:** the CR change that restores the previous memory limit, applied the same way (replicas first, a
+  master after its handover), with its expected duration; and the stop lines of 3.6 that trigger it;
+* **stop:** any stop line of 3.6, an alert, or a request missing its 2 s line ends the experiment and starts the rollback.
+
+Section 5 then starts only after the rehearsal or an approved E1 has passed.
 
 ### 3.4 Experiments (each one operation at a time, time-matched control)
 
 | id | experiment | procedure | records |
 |---|---|---|---|
 | E0 | **control**: load only, no operation, same duration as the longest run | steady load 30 min before and the same after each run | the reference for every comparison |
-| E1 | memory halving, steady state | one partition, restart its three pods at the new limit, soak 6 h at peak-like load (scaled test: 1 h) | master disk read MB/s, I/O wait, page-cache hit, p50/p99/max per 10 min vs E0 |
+| E1 | memory halving, steady state | one partition, restart its three pods at the new limit, soak 6 h at peak-like load (scaled test: 1 h). In the scaled test or the rehearsal; on production only with the approval and gates of 3.3 | master disk read MB/s, I/O wait, page-cache hit, p50/p99/max per 10 min vs E0 |
 | E2 | master handover with a **cold** successor (no prewarm), with prewarm 50 MB/s x 60 s, with an earlier/longer prewarm (e.g. 100 MB/s x 10 min before V1) | the operator's handover under E0 load, on a restarted successor | window, per-request latency per 10 s for 10 min after V2, new master's disk reads |
 | E3 | pod restart (replica) with counter armed and with the scan (not armed / killed) | delete a replica; then SIGKILL one | open time, time to synced, disk reads of that pod, latency of the partition's master (it should not move) |
 | E4 | keep move of a replica (volume reattach) | cordon its node | time per phase (proxy, release, attach, open, catch-up), cold-cache period, master latency |
@@ -261,7 +287,7 @@ Rank = probability x size of the client-visible effect x how long it lasts. *Est
 
 | # | degradation | why (code / evidence) | fix to try | cost / risk |
 |---|---|---|---|---|
-| 1 | **The master's steady-state read stream misses more after the memory halving** | page cache 50 → ~20 GiB over 50 GB (0, 1.4); no evidence at this ratio | (a) measure first (E1) on the **current 6 nodes**, one partition at a time, where it is cheap to revert; (b) if the hot set > page cache: more of the 28 GiB to cache (smaller memtables/headroom, check the block-cache vs page-cache split: the page cache holds compressed blocks, so it holds more keys per byte than the block cache), or keep the memory and drop the node count less aggressively (the decision is the user's) | a CR value; (b) is a capacity decision; the risk is finding out after the nodes are gone, hence the order in 5 |
+| 1 | **The master's steady-state read stream misses more after the memory halving** | page cache 50 → ~20 GiB over 50 GB (0, 1.4); no evidence at this ratio | (a) measure first (E1) in the rehearsal, or — only with the user's approval and the gates of 3.3 — on the **current 6 nodes**, one partition at a time, where it is cheap to revert; (b) if the hot set > page cache: more of the 28 GiB to cache (smaller memtables/headroom, check the block-cache vs page-cache split: the page cache holds compressed blocks, so it holds more keys per byte than the block cache), or keep the memory and drop the node count less aggressively (the decision is the user's) | a CR value; (b) is a capacity decision; the risk is finding out after the nodes are gone, hence the order in 5 |
 | 2 | **Cold successor after every master handover** (2 partitions x (1–2) handovers) | replicas' caches hold only their own writes; measured 140–295 MB/s cold vs 12–43 warm locally; the whole 195 MB/s disk on production (estimate) | (a) start the prewarm **earlier and larger** than the operator's 60 s/50 MB/s (the op can be sent any time; the successor's disk is idle): e.g. 100 MB/s x 10 min = 6 GB, before the handover is requested; (b) hot-key replay (option C of `successor-prewarm.md`): warms a block per hot key, block cache included, and reaches the hot set regardless of its position in the files; (c) hand over to the replica that has the **largest** warm cache (a not-yet-reduced pod has 56 GiB of cache: during the roll, hand over to those) | (a) operator timing change or a manual `prewarm start`, no new protocol; disk on an idle replica; (b) new code (hot-key log on the master, replay op), a cost on the read path we are protecting |
 | 3 | **A snapshot rebuild reads 50 GB from the master that serves the reads** (reseed, or a keep move whose WAL is gone) | source = master; limit above disk in production; forced flush + pinned files; 33–52 min at 50–32 MB/s | (a) set `snapshotBwlimit` to ≈ 25 % of the disk (≈ 50 MB/s) **before** the shrink (the limiter now bounds both reads); (b) one rebuild at a time and only when the master's load is at its low; (c) retain the WAL long enough that a keep move does not need a rebuild (4.5); (d) rate-limit adaptively on the master's I/O wait (new code) | (a) a CR value, 2x slower rebuild (a copy is missing for ~33 min: **an availability, not a latency cost**); (d) code |
 | 4 | **A master (or its rebuild source) is moved at the same time as a rebuild/another move** | the source is the master: handing it over mid-rebuild changes the source and pushes cold-cache reads onto the new master while the rebuild also reads; two moves in one partition leave 1 copy | never start a handover or roll of a partition's master while a rebuild of that partition is running; at most one pod of a partition and one cordoned node in flight (`minCopies` 3 already refuses a second move of the partition); choose the removal set so cordon moves move no master (5) | ordering only |
@@ -320,8 +346,9 @@ for a pair that cannot be repaired.
 
 ## 6. What is left, and the first thing to do
 
-* The measurement plan above is the work product of this issue; none of it has been run. **First: M0–M3 on production (read only)
-  and E1 on the current nodes** (one partition). Their result decides whether anything in 4 #2–#8 is worth building or the node
+* The measurement plan above is the work product of this issue; none of it has been run. **First: M1–M3 on production (read
+  only, 3.1) and the scaled test (3.2).** M0 (3.1b) and E1 on production (3.3) are changes and wait for the user's approval of
+  their gates; the rehearsal is preferred to E1 on production. Their result decides whether anything in 4 #2–#8 is worth building or the node
   count is the issue (4 #1).
 * Code that may follow, in the order of expected effect: an earlier/larger prewarm of the successor (operator timing), hot-key
   replay, a rebuild limiter that follows the master's I/O wait, a blob-GC pause switch. None is written; each needs the measurement of

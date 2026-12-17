@@ -535,14 +535,29 @@ inline int next_dial_delay_ms(int failures, int interval_ms) {
 /**
  *	The control connection's read ended without a request (parse_server gave NULL). Does the session go on?
  *	The connection's errno says why: -1 = the read deadline passed with nothing said (the standby is silent by
- *	design while it receives a snapshot on its second connection); -2 = the peer closed; anything else = an error.
- *	Only a silent deadline with a snapshot of this session in flight and the connection still open keeps the
- *	session: a closed or broken connection (TCP keepalive finds a dead peer) and an idle session with no snapshot
- *	still end it.
+ *	design while it receives a snapshot on its second connection, and again while it verifies and loads the
+ *	copy: its next request, repl_sync_wal, comes only after the load); -2 = the peer closed; anything else = an
+ *	error. Only a silent deadline with the connection still open and a seed of this session in progress keeps
+ *	the session: a snapshot in flight (snap_threads > 0), or a snapshot of this session served with no request
+ *	since that ends the seed (snapshot_served_unanswered). A closed or broken connection (TCP keepalive finds a
+ *	dead peer) and an idle session (no snapshot served since its last request) still end it. There is no upper
+ *	bound on the post-snapshot wait beyond keepalive: the load takes as long as the data needs (an hour or more
+ *	at 10x the data), and any bound would be a guess that cuts exactly the seed it was meant to protect.
  */
 static const int kReadTimedOutErrno = -1;
-inline bool session_survives_read_end(int conn_errno, int snap_threads, bool connection_open) {
-	return conn_errno == kReadTimedOutErrno && snap_threads > 0 && connection_open;
+inline bool session_survives_read_end(int conn_errno, int snap_threads, bool snapshot_served_unanswered, bool connection_open) {
+	return conn_errno == kReadTimedOutErrno && (snap_threads > 0 || snapshot_served_unanswered) && connection_open;
+}
+
+/**
+ *	Does a request on the control connection end the "seed in progress" wait that follows a served snapshot?
+ *	`stats` does not: the standby asks it once after the transfer, BEFORE it commits and loads the copy (the
+ *	final identity check), so the silence of the load starts after it. Every other request (repl_sync_wal: the
+ *	first one after the load; a new repl_snapshot_request: a new attempt; repl_continuation; repl_retired_ack)
+ *	is the standby speaking again.
+ */
+inline bool request_ends_seed_wait(const std::string& ident) {
+	return ident != "stats";
 }
 
 struct target {

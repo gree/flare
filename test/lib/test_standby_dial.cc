@@ -176,15 +176,38 @@ namespace test_standby_dial {
 	// a read deadline with a snapshot in flight keeps the session; EOF, an error and an idle session end it
 	void test_session_survives_a_read_timeout_only_while_a_snapshot_is_in_flight()
 	{
-		cut_assert_true(dial::session_survives_read_end(-1, 1, true));		// silent standby, snapshot running
-		cut_assert_true(dial::session_survives_read_end(-1, 2, true));
-		cut_assert_false(dial::session_survives_read_end(-1, 0, true));		// no snapshot: the deadline still ends it
-		cut_assert_false(dial::session_survives_read_end(-2, 1, true));		// the peer closed (EOF)
-		cut_assert_false(dial::session_survives_read_end(-3, 1, true));		// a total deadline
-		cut_assert_false(dial::session_survives_read_end(104, 1, true));		// ECONNRESET
-		cut_assert_false(dial::session_survives_read_end(110, 1, true));		// ETIMEDOUT (keepalive found a dead peer)
-		cut_assert_false(dial::session_survives_read_end(-1, 1, false));		// closed
-		cut_assert_false(dial::session_survives_read_end(0, 1, true));
+		cut_assert_true(dial::session_survives_read_end(-1, 1, false, true));		// silent standby, snapshot running
+		cut_assert_true(dial::session_survives_read_end(-1, 2, false, true));
+		cut_assert_false(dial::session_survives_read_end(-1, 0, false, true));		// no snapshot: the deadline still ends it
+		cut_assert_false(dial::session_survives_read_end(-2, 1, false, true));		// the peer closed (EOF)
+		cut_assert_false(dial::session_survives_read_end(-3, 1, false, true));		// a total deadline
+		cut_assert_false(dial::session_survives_read_end(104, 1, false, true));		// ECONNRESET
+		cut_assert_false(dial::session_survives_read_end(110, 1, false, true));		// ETIMEDOUT (keepalive found a dead peer)
+		cut_assert_false(dial::session_survives_read_end(-1, 1, false, false));		// closed
+		cut_assert_false(dial::session_survives_read_end(0, 1, false, true));
+	}
+
+	// after a snapshot was served and no request has come since, the standby loads the copy in silence: the session goes on
+	void test_session_survives_a_read_timeout_after_a_snapshot_until_the_next_request()
+	{
+		cut_assert_true(dial::session_survives_read_end(-1, 0, true, true));		// served, the standby loads
+		cut_assert_true(dial::session_survives_read_end(-1, 1, true, true));
+		cut_assert_false(dial::session_survives_read_end(-1, 0, false, true));		// after the next request the flag is gone: an idle deadline ends it
+		cut_assert_false(dial::session_survives_read_end(-2, 0, true, true));		// EOF still ends it
+		cut_assert_false(dial::session_survives_read_end(104, 0, true, true));		// an error still ends it
+		cut_assert_false(dial::session_survives_read_end(110, 0, true, true));		// keepalive found a dead peer
+		cut_assert_false(dial::session_survives_read_end(-3, 0, true, true));
+		cut_assert_false(dial::session_survives_read_end(-1, 0, true, false));		// closed
+	}
+
+	// which requests end the wait: the stats of the final identity check precedes the load, so it does not
+	void test_requests_that_end_the_seed_wait()
+	{
+		cut_assert_false(dial::request_ends_seed_wait("stats"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_sync_wal"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_snapshot_request"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_continuation"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_retired_ack"));
 	}
 
 	// only the current partition master dials; a demotion or a removed target ends it

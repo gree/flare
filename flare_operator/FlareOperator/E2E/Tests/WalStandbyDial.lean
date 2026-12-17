@@ -1015,7 +1015,9 @@ def setupDial : IO Unit := do
   registrationFailed.set false
 
 /-- T12: a seed longer than the control connection's read deadline completes (the deadline is 10 s here by the seam;
-    in production 1 h). The throttle (8 KB/s) makes the seed several times the deadline: at 16 KB/s against 20 s the
+    in production 1 h). Phase A: a slow transfer. Phase B: a fast transfer and a standby silent for more than twice the
+    deadline before it commits (the load of a large copy: after the transfer the standby sends nothing until its first
+    repl_sync_wal). The throttle (8 KB/s) makes the seed several times the deadline: at 16 KB/s against 20 s the
     seed of this data set took 21.7 s, under twice the deadline (E2E 49987590508: precondition not met). The standby is silent on the control connection while it receives, so without the fix the
     master ends the session at the deadline and the seed starts over. -/
 private def t12 : IO TestResult := do
@@ -1052,6 +1054,47 @@ private def t12 : IO TestResult := do
   if ends1 != ends0 then
     return .fail s!"a master logged {ends1 - ends0} session end(s) (\"the connection ended\") while the snapshot was received"
   if !(← waitFollowing "the standby following again" 300) then return .fail "the standby did not follow after the throttle was lifted"
+  -- phase B: a SHORT transfer (no throttle) followed by a silent standby (the commit is held before the lock,
+  -- where the standby has asked its last pre-commit request and says nothing until the load is done) for longer
+  -- than twice the deadline: transfer + load exceed the deadline, the transfer alone does not
+  if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions (phase B)")
+  setSessionRead (some deadlineMs)
+  let seedB ← seedCount 0
+  let recvB ← logCount "snapshot bootstrap: receiving"
+  let endsB ← sessionEnds
+  discard <| sx "rm -f /data/barrier.reached.*; printf 'before_lock\\n' > /data/barrier"
+  let tB ← IO.monoMsNow
+  discard <| forceReseed [0]
+  let heldB ← waitForCondition "the transferred copy waits before its commit" 300 do
+    match ← sx "[ -f /data/barrier.reached.before_lock ] && echo yes || echo no" with
+    | .ok o => return containsSubstr o "yes"
+    | .error _ => return false
+  let transferMs := (← IO.monoMsNow) - tB
+  if !heldB then
+    discard <| sx "rm -f /data/barrier"
+    setSessionRead none
+    return .fail (notSetUp "the commit never reached the barrier (phase B)")
+  if transferMs >= deadlineMs then
+    discard <| sx "rm -f /data/barrier"
+    setSessionRead none
+    return .fail (notSetUp s!"the transfer alone took {transferMs} ms, not under the {deadlineMs} ms read deadline: transfer + load would prove nothing")
+  -- the load: silent for more than twice the deadline
+  IO.sleep (UInt32.ofNat (2 * deadlineMs + 5000))
+  let waitedMs := (← IO.monoMsNow) - tB
+  discard <| sx "rm -f /data/barrier"
+  let doneB ← waitForCondition "the seed completes after the slow load and the standby follows" 300 do
+    return (← following 0) && (← seedCount 0) > seedB
+  let endsB1 ← sessionEnds
+  let recvB1 ← logCount "snapshot bootstrap: receiving"
+  setSessionRead none
+  if !doneB then
+    return .fail s!"the seed did not complete after a {waitedMs} ms silent load (status {(← status 0).getD "none"}); session ends {endsB} -> {endsB1}, receive attempts {recvB1 - recvB}"
+  c.event s!"transfer {transferMs} ms, silent load until {waitedMs} ms, against a {deadlineMs} ms read deadline"
+  if recvB1 - recvB != 1 then
+    return .fail s!"the snapshot was attempted {recvB1 - recvB} times (expected 1: a silent load must not restart the seed)"
+  if endsB1 != endsB then
+    return .fail s!"a master logged {endsB1 - endsB} session end(s) (\"the connection ended\") while the standby loaded the copy"
+  if !(← waitFollowing "the standby following after the slow load" 300) then return .fail "the standby did not follow after the slow load"
   verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
 
 def onFailureDial : IO Unit := do
@@ -1089,7 +1132,7 @@ def suite : TestSuite := {
     { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := watched false t9 },
     { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := watched false t10 },
     { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 },
-    { name := "T12: a seed longer than the control connection's read deadline (shortened by a seam) completes: one snapshot attempt, no session end on the master, the standby follows", run := watched false t12 }
+    { name := "T12: a seed longer than the control connection's read deadline (shortened by a seam) completes: one snapshot attempt, no session end on the master, the standby follows; also across a silent load after a short transfer", run := watched false t12 }
   ]
 }
 

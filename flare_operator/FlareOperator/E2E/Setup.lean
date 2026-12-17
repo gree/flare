@@ -6,6 +6,7 @@
 -/
 
 import FlareOperator.E2E.Helpers
+import Lean.Data.Json
 
 namespace FlareOperator.E2E.Setup
 
@@ -137,6 +138,18 @@ structure ClusterConfig where
       `:test` one (pulled, IfNotPresent). The upgrade suite starts on the
       deployed release and rolls to the build under test. -/
   flaredImageOverride : Option String := none
+  /-- The flared image as a DIGEST reference (`repo@sha256:...`), set by `armCount` (never by a
+      suite): the durable-count gate accepts only a digest it holds in its table. Empty = the
+      locally loaded `:test` tag. -/
+  flaredImageRef : String := ""
+  /-- Arm the masters' durable live-key counter, the way an operator does: `deployCluster`
+      resolves the loaded flared image's digest, runs the StatefulSet from it and puts
+      `spec.countGate` (digest table, rollback image, accepted inventory) into the CR; the
+      operator then arms every pod and the rolling restarts each once to build its counter.
+      `waitDurableCountReady` is how a suite waits for that. -/
+  countArmed : Bool := false
+  /-- `spec.countGate` lines of the CR (each indented 2 spaces under `spec:`), set by `armCount`. -/
+  crCountGate : String := ""
   operatorImageOverride : Option String := none
   /-- A shared, real cluster (the reserve measurement, decision 2026-10-08):
       bind the operator's ServiceAccount with a namespaced RoleBinding to this
@@ -199,6 +212,7 @@ structure ClusterConfig where
 
 /-- Image tag used for the flared container in this cluster. -/
 def ClusterConfig.flaredImage (cfg : ClusterConfig) : String :=
+  if !cfg.flaredImageRef.isEmpty then cfg.flaredImageRef else
   match cfg.flaredImageOverride with
   | some i => i
   | none =>
@@ -762,7 +776,8 @@ spec:
        | none => "") ++
       (if cfg.crRocksdbExtra.isEmpty then "" else "\n" ++ cfg.crRocksdbExtra)
    else "") ++
-  (if cfg.crExternalFollower.isEmpty then "" else "\n  externalFollower:\n" ++ cfg.crExternalFollower)
+  (if cfg.crExternalFollower.isEmpty then "" else "\n  externalFollower:\n" ++ cfg.crExternalFollower) ++
+  (if cfg.crCountGate.isEmpty then "" else "\n" ++ cfg.crCountGate)
 
 /-- Generate partition Service YAML for a single partition. -/
 def partitionServiceYaml (cfg : ClusterConfig) (partIdx : Nat) : String :=
@@ -1003,9 +1018,92 @@ rules:
 "
   IO.eprintln s!"# node guard webhook flare-node-guard-{ns} -> {svc}.{ns}.svc (TLS sidecar {cfg.tlsSidecarImage}); handover-fence receipt flare-handover-fence-{ns}"
 
+/-! ## Arming the durable live-key counter
+
+  The counter is opt-in: the operator arms the pods only when the CR carries `spec.countGate` and the
+  gate (every reader proven count_cap >= 2) is open. The gate accepts an image only as a DIGEST
+  reference with an entry in the table, so the StatefulSet has to run from one. -/
+
+/-- The digest reference the kind nodes hold for the loaded image `tag`
+    (`repo@sha256:...`, from `crictl images`), and its digest. All nodes must agree. -/
+def loadedImageDigestRef (tag : String) : IO (Except String (String × String)) := do
+  let nodes ← IO.Process.output { cmd := "kubectl", args := #["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"] }
+  if nodes.exitCode != 0 then return .error s!"kubectl get nodes failed: {nodes.stderr.trim.take 200}"
+  let names := (nodes.stdout.trim.splitOn " ").filter (· != "")
+  if names.isEmpty then return .error "no kind node"
+  let mut refs : List String := []
+  for n in names do
+    let out ← IO.Process.output { cmd := "docker", args := #["exec", n, "crictl", "images", "-o", "json"] }
+    if out.exitCode != 0 then return .error s!"docker exec {n} crictl images failed: {out.stderr.trim.take 200}"
+    match Lean.Json.parse out.stdout with
+    | .error e => return .error s!"crictl images of {n} did not parse: {e}"
+    | .ok j =>
+      let imgs := ((j.getObjVal? "images").toOption.bind fun a => (a.getArr?).toOption).getD #[]
+      for img in imgs do
+        let strs := fun (k : String) => ((img.getObjVal? k).toOption.bind fun a => (a.getArr?).toOption).getD #[]
+          |>.toList.filterMap fun x => (x.getStr?).toOption
+        let tags := strs "repoTags"
+        if tags.any (fun t => t == tag || t == s!"docker.io/library/{tag}") then
+          for d in strs "repoDigests" do
+            if !refs.contains d then refs := refs ++ [d]
+  match refs with
+  | [r] =>
+    match r.splitOn "@" with
+    | [_, d] => return .ok (r, d)
+    | _ => return .error s!"repo digest {r} is not name@digest"
+  | [] => return .error s!"the kind nodes hold no digest reference for {tag} (the image was loaded without its digest)"
+  | _ => return .error s!"the kind nodes disagree on the digest of {tag}: {refs}"
+
+/-- `cfg` armed for the durable counter (`countArmed`): the StatefulSet runs from the loaded image's
+    digest reference and the CR carries the gate's inputs. Fails (the suite is not set up) when the
+    digest cannot be resolved. -/
+def armCount (cfg : ClusterConfig) : IO ClusterConfig := do
+  if !cfg.countArmed || !cfg.flaredImageRef.isEmpty then return cfg
+  match ← loadedImageDigestRef cfg.flaredImage with
+  | .error e => throw (IO.userError s!"PRECONDITION NOT MET: the durable counter cannot be armed: {e}")
+  | .ok (ref, digest) =>
+    IO.println s!"  flared image {cfg.flaredImage} -> {ref}"
+    let gate := s!"  countGate:
+    rollbackImage: {ref}
+    images:
+      - digest: {digest}
+        cap: 2
+    consumers:
+      - name: external-standby
+        owner: e2e
+        how: replication stream
+        cap: 2
+        evidence: the standby pod runs the flared built from this source
+        toleratesMerge: true
+    inventoryRev: 1
+    inventoryAcceptedRev: 1"
+    return { cfg with flaredImageRef := ref, crCountGate := gate }
+
+/-- `STAT durable_count` of every flared pod of the cluster (pod, value). -/
+def durableCountStates (cfg : ClusterConfig) : IO (List (String × Option String)) := do
+  let mut acc := []
+  for pod in ← getPodNames s!"cluster={cfg.name}" cfg.«namespace» do
+    let v ← match ← getPodIp pod cfg.«namespace» with
+      | none => pure none
+      | some ip =>
+        match ← execInDebugPod cfg.debugPod cfg.«namespace» s!"printf 'stats\\r\\n' | nc -w 3 {ip} {cfg.flarePort}" with
+        | .ok o => pure (((o.splitOn "\n").map fun l => (l.replace "\r" "").trim).findSome? fun l =>
+            if l.startsWith "STAT durable_count " then some (l.drop "STAT durable_count ".length) else none)
+        | .error _ => pure none
+    acc := acc ++ [(pod, v)]
+  return acc
+
+/-- Wait until every flared pod reports `durable_count ready` (the operator armed it and the rolling
+    restarted it once). `false` when it did not happen in time: the caller reports it as not set up. -/
+def waitDurableCountReady (cfg : ClusterConfig) (timeoutSec : Nat) : IO Bool :=
+  waitForCondition "every flared pod keeps the durable counter (durable_count ready)" timeoutSec (pollMs := 15000) do
+    let st ← durableCountStates cfg
+    return st.length == cfg.partitions * cfg.replicas && st.all fun (_, v) => v == some "ready"
+
 /-- Deploy a full cluster: namespace → CRD/RBAC → FlareCluster CR → partition services →
     debug pod → empty ConfigMap → operator → StatefulSet -/
 def deployCluster (cfg : ClusterConfig) : IO Unit := do
+  let cfg ← armCount cfg
   IO.eprintln s!"# Deploying cluster '{cfg.name}' in namespace '{cfg.«namespace»}'"
 
   -- Ensure namespace. If a stuck Terminating namespace from a prior run is

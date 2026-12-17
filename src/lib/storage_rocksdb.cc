@@ -5855,6 +5855,8 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 			__atomic_store_n(&this->_dc_exact, swap_scanned ? 1 : 0, __ATOMIC_RELEASE);
 			if (!swap_scanned) {
 				log_warning("snapshot install: the exact key scan failed -> count 0, not exact; no count record at close", 0);
+			} else {
+				log_notice("curr_items: snapshot install scanned every key: %llu live key(s)", (unsigned long long)exact);
 			}
 		}
 

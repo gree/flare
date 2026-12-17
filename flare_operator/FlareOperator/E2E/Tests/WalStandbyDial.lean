@@ -978,8 +978,11 @@ private def watched (isT0 : Bool) (run : IO TestResult) : IO TestResult := do
     if isT0 then registrationFailed.set true
   return r
 
-def setupDial : IO Unit := do
-  cleanupCluster cfg
+/-- The suite's setup for a cluster configured as `c` (the suite's `cfg`, or that with the durable counter
+    armed): `armed` is what runs between the cluster settling and the standby's release (the standby is held
+    until then, so its first seed already meets what `armed` set up). -/
+def setupDialWith (c : ClusterConfig) (beforeRelease : IO Unit := pure ()) : IO Unit := do
+  cleanupCluster c
   discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
   let _ ← waitForCondition s!"namespace {ns} not Terminating" 60 do
     match ← kubectl ["get", "namespace", ns, "-o", "jsonpath={.status.phase}"] with
@@ -999,8 +1002,9 @@ def setupDial : IO Unit := do
   if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
     throw (IO.userError "the standby pod did not become Ready")
   let some sIp ← getPodIp standbyPod ns | throw (IO.userError "no IP for the standby")
-  deployCluster { cfg with crExternalFollower := crExternalFollowerYaml sIp }
-  discard <| waitClusterSettled cfg
+  deployCluster { c with crExternalFollower := crExternalFollowerYaml sIp }
+  discard <| waitClusterSettled c
+  beforeRelease
   -- its cluster_id is the FlareCluster's UID, which exists now: release the standby
   let uid ← match ← kubectlGetJsonpath "flarecluster" cfg.name ns "{.metadata.uid}" with
     | .ok o => pure o.trim
@@ -1009,6 +1013,8 @@ def setupDial : IO Unit := do
   clusterUid.set uid
   discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
   registrationFailed.set false
+
+def setupDial : IO Unit := setupDialWith cfg
 
 def onFailureDial : IO Unit := do
   dumpClusterDiagnostics ns s!"app={cfg.operatorName}"

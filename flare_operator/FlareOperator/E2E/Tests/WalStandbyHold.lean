@@ -171,6 +171,8 @@ private def h1 : IO TestResult := do
   if (← heldNow 1) || (← fileExists "/data/p1/STANDBY_HOLD") then
     return .fail s!"the restart during the first seed held partition 1 ({← holdReason 1})"
   if (← logCount "partition 1: the first seed is resumed on its own") <= resumed0 then
+    let p1 := (← standbyLines).filter (fun l => containsSubstr l "partition 1:" || containsSubstr l "STANDBY")
+    IO.println s!"  the standby's partition 1 lines (last 40):\n    {"\n    ".intercalate (p1.drop (p1.length - 40))}"
     return .fail "the log does not say that the first seed was resumed on its own"
   if (← seedLogCount 1) <= seedsMid then return .fail "no new `seed from` line for partition 1 after the restart"
   if !(← fileExists "/data/p1/STANDBY_PROVEN") then return .fail "the first seed is proven but STANDBY_PROVEN was not written"

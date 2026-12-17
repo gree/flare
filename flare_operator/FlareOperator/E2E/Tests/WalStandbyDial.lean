@@ -61,7 +61,7 @@
       is refused; the standby is adopted again when both are restored.
   T11 (item 7) removing `dial` from the CR (`dial: []`) stops the connections without recreating a
       pod; putting it back is adopted again and the standby catches up.
-  T12 (rc82) the progress of a throttled seed is visible on both sides: while the standby receives the
+  T13 (rc82) the progress of a throttled seed is visible on both sides: while the standby receives the
       snapshot, the master's `snapshot_active` is 1 and its live `snapshot_sent_bytes` for the standby is
       above 0 and grows between two samples (total named, started set), and the standby's status says
       `seed_stage=transfer` with `seed_received_bytes` growing too. After the transfer the standby's stages
@@ -964,8 +964,8 @@ private def seedStageRank (s : String) : Option Nat :=
   | "none" => some 5
   | _ => none
 
-private def t12 : IO TestResult := do
-  let c := ctx "t12-seed-progress"
+private def t13 : IO TestResult := do
+  let c := ctx "t13-seed-progress"
   if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
   if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
   let sIp ← standbyIp
@@ -1138,7 +1138,7 @@ def suite : TestSuite := {
     { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := watched false t9 },
     { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := watched false t10 },
     { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 },
-    { name := "T12: a throttled seed shows its progress on both sides: the master's live sent bytes grow while snapshot_active is 1, the standby's seed_stage is transfer with growing received bytes, the later stages only move forward and both sides are back to 0 / none at the end", run := watched false t12 }
+    { name := "T13: a throttled seed shows its progress on both sides: the master's live sent bytes grow while snapshot_active is 1, the standby's seed_stage is transfer with growing received bytes, the later stages only move forward and both sides are back to 0 / none at the end", run := watched false t13 }
   ]
 }
 

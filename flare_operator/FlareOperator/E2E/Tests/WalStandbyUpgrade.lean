@@ -62,6 +62,8 @@ initialize oldBuildMissing : IO.Ref (Option String) ← IO.mkRef none
 /-- Per partition: (seed_count, seed_seq) of STANDBY_STATE and the follower's cursor, and the masters'
     snapshot_count for this standby, before the upgrade. -/
 initialize before : IO.Ref (List (Nat × Nat × Nat × Nat × Nat)) ← IO.mkRef []
+/-- U1 replaced the standby's image with this build (U2 restarts THIS build; without it U2 would see rc81's process). -/
+initialize upgraded : IO.Ref Bool ← IO.mkRef false
 
 private def setup : IO Unit := do
   oldBuildMissing.set none
@@ -189,7 +191,12 @@ private def u1 : IO TestResult := do
   if !(← c.startLoad "u1" extHost 2 40) then return .fail (notSetUp "the write load did not start")
   IO.sleep 25000
   -- the cursor just before the stop (the follower writes it into its status every 2 s)
-  if !(← waitCaughtUp 180) then return .fail (notSetUp "the rc81 standby is not at the masters' positions under load")
+  -- under a running load the cursor is never exactly at the masters' heads at one sample (the status is written every
+  -- 2 s), so "caught up" is not a precondition here: the rc81 follower must be following on both partitions, and the
+  -- cursor recorded below is a lower bound that the upgraded process must pass (verifyEqual checks the catch-up at the end)
+  if !(← waitFollowing "the rc81 standby following under load" 180) then
+    discard <| c.stopLoad "u1" 2
+    return .fail (notSetUp s!"the rc81 standby is not following under load (p0 {(← status 0).getD "none"}; p1 {(← status 1).getD "none"})")
   let mut cursors : List (Nat × Nat) := []
   for p in partitions do
     cursors := cursors ++ [(p, (← statusNat p "cursor").getD 0)]
@@ -199,6 +206,7 @@ private def u1 : IO TestResult := do
     discard <| c.stopLoad "u1" 2
     return .fail why
   | none => pure ()
+  upgraded.set true
   c.event s!"upgraded to {← podImage}; flared: {((← sx "flared --version 2>&1 | head -1").toOption.getD "?").trim}"
   let ok ← waitFollowing "the upgraded standby following (both partitions)" 180
   if !ok then
@@ -229,6 +237,7 @@ private def u2 : IO TestResult := do
   let c := ctx "u2-second-restart"
   let rows ← before.get
   if rows.isEmpty then return .fail (notSetUp "U0 did not record the state before the upgrade")
+  if !(← upgraded.get) then return .fail (notSetUp "U1 did not upgrade the standby to this build")
   let mut cursors : List (Nat × Nat) := []
   for p in partitions do
     cursors := cursors ++ [(p, (← statusNat p "cursor").getD 0)]

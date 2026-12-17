@@ -12277,6 +12277,102 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		}
 	}
 
+	// receive a checkpoint of `master` into `slave` the way the snapshot receivers do, passing the count the source
+	// states (read_checkpoint_count) after `tweak`; returns the scans the swap ran
+	uint64_t dc_swap_carried(storage_rocksdb* master, storage_rocksdb* slave, int64_t (*pick)(int64_t stated, bool ok)) {
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		uint64_t stated = 0;
+		const bool ok = master->read_checkpoint_count(cp_path, stated) == 0;
+		string staging;
+		cut_assert_equal_int(0, slave->prepare_snapshot_staging(staging));
+		cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		const uint64_t scans0 = slave->live_count_scans_for_test();
+		cut_assert_equal_int(0, slave->swap_in_snapshot(staging, cp_seq, false, false, string(), pick(static_cast<int64_t>(stated), ok)));
+		return slave->live_count_scans_for_test() - scans0;
+	}
+	static int64_t dc_pick_stated(int64_t stated, bool ok) { return ok ? stated : -1; }
+	static int64_t dc_pick_none(int64_t, bool) { return -1; }
+	static int64_t dc_pick_wrong(int64_t stated, bool) { return stated + 1; }
+
+	// The count carried with a snapshot replaces the receiver's full key scan: used and equal to a scan, for an armed and
+	// an unarmed receiver; the repl_tombstones scan of the received (and dropped) metadata family is not run either.
+	void test_snapshot_carried_count_replaces_the_scan() {
+		for (int armed = 0; armed < 2; armed++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 80; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			cut_assert_equal_int(0, storage_remove_key(master, dc_k(3)));
+			storage_rocksdb* slave = armed ? dc_ready(wal_slave_dir) : make_rocksdb(wal_slave_dir);
+			cut_assert_equal_int(0, dc_set(slave, "old-local", "x"));
+			cppcut_assert_equal(static_cast<uint64_t>(0), dc_swap_carried(master, slave, dc_pick_stated), cut_message("armed=%d: the swap scanned", armed));
+			cppcut_assert_equal(static_cast<uint32_t>(79), slave->count());
+			cut_assert_true(slave->count_is_exact_for_test());
+			cppcut_assert_equal(static_cast<uint64_t>(0), slave->get_repl_tombstones());
+			if (armed) {
+				cut_assert_true(slave->durable_count_on());
+				dc_assert_exact(slave, "carried count");
+				dc_kill_reopen_exact(slave, wal_slave_dir, "carried count then kill");
+			} else {
+				lc_assert_no_counter(slave);
+			}
+			cppcut_assert_equal(static_cast<uint32_t>(79), slave->count());
+			// equal to a scan
+			cppcut_assert_equal(dc_scan(slave), static_cast<uint64_t>(slave->count()));
+			drop_rocksdb(slave, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
+	// No count sent (an older source) or one the checkpoint does not confirm: the receiver scans, and is exact.
+	void test_snapshot_without_or_with_a_wrong_carried_count_scans() {
+		for (int mode = 0; mode < 2; mode++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 40; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+			const uint64_t scans = dc_swap_carried(master, slave, mode == 0 ? dc_pick_none : dc_pick_wrong);
+			cppcut_assert_equal(static_cast<uint64_t>(1), scans, cut_message("mode %d: no scan", mode));
+			cppcut_assert_equal(static_cast<uint32_t>(40), slave->count());
+			cut_assert_true(slave->count_is_exact_for_test());
+			drop_rocksdb(slave, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
+	// A source that keeps no durable counter cannot state a count at the checkpoint's sequence: none is sent, the receiver scans.
+	void test_snapshot_source_without_a_counter_states_no_count() {
+		storage_rocksdb* master = make_rocksdb(wal_master_dir);
+		for (int i = 0; i < 30; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		uint64_t n = 0;
+		cppcut_assert_equal(-1, master->read_checkpoint_count(cp_path, n));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+		cppcut_assert_equal(static_cast<uint64_t>(1), dc_swap_carried(master, slave, dc_pick_stated));
+		cppcut_assert_equal(static_cast<uint32_t>(30), slave->count());
+		drop_rocksdb(slave, wal_slave_dir);
+		drop_rocksdb(master, wal_master_dir);
+	}
+
+	// The count stated is that of the checkpoint's sequence, not of the live node: writes after the checkpoint do not move it.
+	void test_snapshot_stated_count_is_that_of_the_checkpoint_sequence() {
+		storage_rocksdb* master = dc_ready(wal_master_dir);
+		for (int i = 0; i < 50; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		for (int i = 50; i < 70; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+		uint64_t n = 0;
+		cut_assert_equal_int(0, master->read_checkpoint_count(cp_path, n));
+		cppcut_assert_equal(static_cast<uint64_t>(50), n);
+		cppcut_assert_equal(static_cast<uint32_t>(70), master->count());
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		drop_rocksdb(master, wal_master_dir);
+	}
+
 	// The copy switch: a staging copy of an armed node carries its own counter (written by its own seed), so the
 	// switch reads it and runs no scan; a counter that does not name the staged copy is scanned.
 	void test_durable_count_switch_skips_the_scan_for_a_staged_copy_with_its_own_counter() {

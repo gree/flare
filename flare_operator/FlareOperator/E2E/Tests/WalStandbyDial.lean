@@ -552,6 +552,18 @@ private def t1 : IO TestResult := do
   if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
   for p in partitions do
     if (← seedCount p) != 1 then return .fail s!"partition {p}: seed_count is {← seedCount p}, expected 1 after the first seed"
+  -- the snapshot carries the master's count at the checkpoint: where a master keeps the durable counter (ready), the
+  -- standby takes the count from the snapshot instead of scanning every key
+  let mut countersReady := true
+  for p in partitions do
+    let some (_, mip) ← master p | return .fail (notSetUp s!"no master of partition {p}")
+    if (← statStr mip "durable_count") != some "ready" then countersReady := false
+  if countersReady then
+    let carried ← logCount "counts from the snapshot"
+    if carried < partitions.length then
+      return .fail s!"every master keeps the durable counter, yet the standby took the counts from the snapshot {carried} time(s) for {partitions.length} seeded partition(s): it scanned"
+  else
+    c.event "the masters do not all keep the durable counter: the counts-from-the-snapshot check is not applicable"
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()

@@ -971,7 +971,7 @@ private def t13 : IO TestResult := do
   let sIp ← standbyIp
   let some (_, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
   -- the throttle is read at start (as in T7)
-  discard <| sx "printf 'snapshot_bwlimit_kbps = 64\\n' > /data/conf.extra"
+  discard <| sx "printf 'snapshot_bwlimit_kbps = 8\\n' > /data/conf.extra"
   discard <| restartStandby
   let lift : IO Unit := do
     discard <| sx "rm -f /data/conf.extra"
@@ -1005,7 +1005,7 @@ private def t13 : IO TestResult := do
     lift
     return .fail (notSetUp s!"no sample of a running transfer: master {(← statNat mIp "external_follower_snapshot_active")} sent {(← dialStat mIp sIp "snapshot_sent_bytes")}, standby {(← status 0).getD "none"}")
   let some (sent1, total1, started1, recv1, _) ← first.get | return .fail "internal: no first sample"
-  IO.sleep 6000
+  IO.sleep 3000
   let some (sent2, _, _, recv2, _) ← sample
     | do
       lift

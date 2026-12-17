@@ -597,6 +597,12 @@ kind: StatefulSet
 metadata:
   name: {cluster}-nodes
   namespace: {ns}
+  # as the chart's flare-operator.clusterLabel: the durable-count gate finds the pod
+  # template's image through `-l flare.gree.net/cluster=<cr>`; without it the gate
+  # reads no template and never opens
+  labels:
+    app.kubernetes.io/part-of: flare
+    flare.gree.net/cluster: {cluster}
 spec:
   serviceName: {cluster}-nodes
   updateStrategy:

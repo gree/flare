@@ -495,7 +495,7 @@ struct external_follower_dialer::worker {
 			if (is_control && dial::request_ends_seed_wait(p->get_ident())) {
 				// the standby speaks again: the seed (transfer and load) is over for this session
 				pthread_mutex_lock(&this->mu);
-				this->seed.answered();
+				this->seed.answered(this->session_gen);
 				pthread_mutex_unlock(&this->mu);
 			}
 			p->set_thread(this->thr);

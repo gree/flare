@@ -203,7 +203,7 @@ namespace test_standby_dial {
 		w.snapshot_started(7);
 		w.snapshot_ended(7, true);
 		cut_assert_true(w.in_progress_for(7));		// served, the standby loads
-		w.answered();
+		w.answered(7);
 		cut_assert_false(w.in_progress_for(7));		// after the next request an idle deadline ends it
 	}
 
@@ -226,6 +226,27 @@ namespace test_standby_dial {
 		w.snapshot_ended(5, true);					// N served: the marker moves to N
 		cut_assert_true(w.in_progress_for(5));
 		cut_assert_false(w.in_progress_for(4));
+	}
+
+	// out of order: session N's snapshot is served first, then N-1's late thread ends served; N keeps its mark
+	// (N-1 never takes it away) while N's standby loads in silence, and N's answer ends N's wait
+	void test_a_late_old_generation_end_does_not_take_the_new_mark()
+	{
+		dial::seed_wait w;
+		w.snapshot_started(4);						// N-1 in flight
+		w.snapshot_started(5);						// N in flight
+		w.snapshot_ended(5, true);					// N served first: N's standby loads in silence
+		cut_assert_true(w.in_progress_for(5));
+		w.snapshot_ended(4, true);					// N-1 ends later, also served
+		cut_assert_true(w.in_progress_for(5));		// N's read deadline still keeps the session
+		w.snapshot_ended(4, false);					// and an unserved late end changes nothing for N either
+		cut_assert_true(w.in_progress_for(5));
+		w.answered(5);								// N's standby speaks again
+		cut_assert_false(w.in_progress_for(5));
+		cut_assert_false(w.in_progress_for(4));
+		w.snapshot_started(4);
+		w.snapshot_ended(4, true);					// a still later N-1 end after N's answer
+		cut_assert_false(w.in_progress_for(5));		// does not extend N
 	}
 
 	// which requests end the wait: the stats of the final identity check precedes the load, so it does not

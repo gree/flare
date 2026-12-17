@@ -549,33 +549,49 @@ static const int kReadTimedOutErrno = -1;
 
 /**
  *	The seed state of a dial worker, kept PER CONTROL SESSION GENERATION: the snapshot threads in flight of each
- *	generation, and the generation whose served snapshot no request has answered. A snapshot thread of an old
- *	session can outlive that session for a moment; it must never extend the read deadline of a newer one, so the
- *	deadline check asks only about the generation it decides for. Not thread-safe: the caller holds its mutex.
+ *	generation, and the generations whose served snapshot no request has answered. A snapshot thread of an old
+ *	session can outlive that session and even end after the newer session's snapshot: it must never extend the read
+ *	deadline of a newer one, nor take a newer one's mark away, so every mark is kept by generation (no single
+ *	"latest" slot an out-of-order end could overwrite) and the deadline check asks only about the generation it
+ *	decides for. Not thread-safe: the caller holds its mutex.
  */
 struct seed_wait {
 	std::map<uint64_t, int>	in_flight;		// session_gen -> snapshot threads running
-	uint64_t				served_gen;		// the session whose snapshot was served and not yet answered (0 = none)
-	seed_wait(): in_flight(), served_gen(0) {}
+	std::set<uint64_t>		served;			// session_gens whose snapshot was served and not yet answered
+	uint64_t				newest;			// the generation that started a snapshot last (the current session's)
+	seed_wait(): in_flight(), served(), newest(0) {}
 
-	void snapshot_started(uint64_t gen) { this->in_flight[gen]++; }
-	// the snapshot thread of `gen` is done; it was served: the standby now verifies and loads in silence
+	// a snapshot request is accepted only from the current session, so the last generation that started one is the
+	// newest; generation numbers themselves are not compared (they come from the standby)
+	void snapshot_started(uint64_t gen) { this->in_flight[gen]++; this->newest = gen; }
+	// the snapshot thread of `gen` is done; it was served: the standby of `gen` now verifies and loads in silence.
+	// The newest generation's serve takes the marks of older ones away (their sessions are over); an older
+	// generation's late serve only adds its own mark and never takes the newest one's.
 	void snapshot_ended(uint64_t gen, bool served) {
 		std::map<uint64_t, int>::iterator it = this->in_flight.find(gen);
 		if (it != this->in_flight.end() && --it->second <= 0) {
 			this->in_flight.erase(it);
 		}
-		if (served) {
-			this->served_gen = gen;
+		if (served && gen != 0) {
+			if (gen == this->newest) {
+				this->served.clear();
+			}
+			this->served.insert(gen);
 		}
 	}
-	void answered() { this->served_gen = 0; }	// the standby spoke again
+	// the standby of `gen` spoke again: its wait is over. Marks of other generations belong to sessions that have
+	// ended (a worker has one control session at a time), so they are dropped too; a late end of an old
+	// generation's snapshot may set its mark again, which no deadline of another generation ever reads.
+	void answered(uint64_t gen) {
+		(void)gen;
+		this->served.clear();
+	}
 	bool in_progress_for(uint64_t gen) const {
 		if (gen == 0) {
 			return false;
 		}
 		std::map<uint64_t, int>::const_iterator it = this->in_flight.find(gen);
-		return (it != this->in_flight.end() && it->second > 0) || this->served_gen == gen;
+		return (it != this->in_flight.end() && it->second > 0) || this->served.count(gen) > 0;
 	}
 };
 

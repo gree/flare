@@ -294,6 +294,7 @@ namespace test_metrics_formatter
 	void test_external_follower_snapshot_live_gauges() {
 		push("own_partition", "2");
 		push("external_follower.10.0.0.5.snapshot_sent_bytes", "1234");
+		push("external_follower.10.0.0.5.snapshot_checked_bytes", "2345");
 		push("external_follower.10.0.0.5.snapshot_total_bytes", "9999");
 		push("external_follower.10.0.0.5.snapshot_started_seconds", "1700000000");
 		push("external_follower.10.0.0.5.snapshot_bytes", "55");
@@ -302,6 +303,8 @@ namespace test_metrics_formatter
 		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_total_bytes{partition=\"2\",follower=\"10.0.0.5\"} 9999\n"));
 		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_started_seconds{partition=\"2\",follower=\"10.0.0.5\"} 1700000000\n"));
 		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_sent_bytes gauge\n"));
+		cut_assert_true(contains(out, "flare_node_external_follower_snapshot_checked_bytes{partition=\"2\",follower=\"10.0.0.5\"} 2345\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_checked_bytes gauge\n"));
 		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_bytes_total counter\n"));
 	}
 }

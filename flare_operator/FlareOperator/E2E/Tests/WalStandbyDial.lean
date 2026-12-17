@@ -62,8 +62,9 @@
   T11 (item 7) removing `dial` from the CR (`dial: []`) stops the connections without recreating a
       pod; putting it back is adopted again and the standby catches up.
   T13 (rc82) the progress of a throttled seed is visible on both sides: while the standby receives the
-      snapshot, the master's `snapshot_active` is 1 and its live `snapshot_sent_bytes` for the standby is
-      above 0 and grows between two samples (total named, started set), and the standby's status says
+      snapshot, the master's `snapshot_active` is 1 and its live work for the standby (`snapshot_checked_bytes`
+      + `snapshot_sent_bytes`: the serve reads every file twice, a CRC pass then the stream) is above 0 and grows
+      between two samples (total named, started set), and the standby's status says
       `seed_stage=transfer` with `seed_received_bytes` growing too. After the transfer the standby's stages
       only move forward (transfer, verify, restore, count, follow-catchup; a stage shorter than the poll
       is not seen), and when it follows again the stage is `none` and the master's live numbers are 0.
@@ -985,44 +986,49 @@ private def t13 : IO TestResult := do
   if !inTransfer then
     lift
     return .fail (notSetUp s!"the standby never reported seed_stage transfer (status {(← status 0).getD "none"})")
-  -- the first sample: the master has sent something to this standby and says a serve is active
-  let sample : IO (Option (Nat × Nat × Nat × Nat × Nat)) := do
+  -- the first sample: the master has done some work for this standby (checked by the CRC passes + sent) and
+  -- says a serve is active. Every file is read twice (CRC pass, then the stream): the live work is
+  -- checked + sent out of 2 x total, and it moves during a CRC pass too, when nothing is sent
+  let sample : IO (Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat)) := do
     let active ← statNat mIp "external_follower_snapshot_active"
     let sent ← dialStat mIp sIp "snapshot_sent_bytes"
+    let checked ← dialStat mIp sIp "snapshot_checked_bytes"
     let total ← dialStat mIp sIp "snapshot_total_bytes"
     let started ← dialStat mIp sIp "snapshot_started_seconds"
     let recv ← statusNat 0 "seed_received_bytes"
     let stage ← statusField 0 "seed_stage"
-    match active, sent, total, started, recv, stage with
-    | some a, some s, some t, some st, some r, some "transfer" => return if a == 1 && s > 0 then some (s, t, st, r, a) else none
-    | _, _, _, _, _, _ => return none
-  let first ← IO.mkRef (none : Option (Nat × Nat × Nat × Nat × Nat))
-  let got1 ← waitForCondition "the master's sent bytes are above 0 while the serve is active" 120 (pollMs := 500) do
+    match active, sent, checked, total, started, recv, stage with
+    | some a, some s, some k, some t, some st, some r, some "transfer" =>
+      return if a == 1 && k + s > 0 then some (k + s, s, k, t, st, r, a) else none
+    | _, _, _, _, _, _, _ => return none
+  let first ← IO.mkRef (none : Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat))
+  let got1 ← waitForCondition "the master's checked + sent bytes are above 0 while the serve is active" 120 (pollMs := 500) do
     let s ← sample
     first.set s
     return s.isSome
   if !got1 then
     lift
-    return .fail (notSetUp s!"no sample of a running transfer: master {(← statNat mIp "external_follower_snapshot_active")} sent {(← dialStat mIp sIp "snapshot_sent_bytes")}, standby {(← status 0).getD "none"}")
-  let some (sent1, total1, started1, recv1, _) ← first.get | return .fail "internal: no first sample"
+    return .fail (notSetUp s!"no sample of a running transfer: master {(← statNat mIp "external_follower_snapshot_active")} sent {(← dialStat mIp sIp "snapshot_sent_bytes")} checked {(← dialStat mIp sIp "snapshot_checked_bytes")}, standby {(← status 0).getD "none"}")
+  let some (work1, sent1, checked1, total1, started1, recv1, _) ← first.get | return .fail "internal: no first sample"
   IO.sleep 3000
-  let some (sent2, _, _, recv2, _) ← sample
+  let some (work2, sent2, checked2, _, _, recv2, _) ← sample
     | do
       lift
-      return .fail (notSetUp s!"the transfer was too short to sample twice (the first sample was sent {sent1}); status {(← status 0).getD "none"}")
-  if sent2 <= sent1 then
+      return .fail (notSetUp s!"the transfer was too short to sample twice (the first sample was checked {checked1} sent {sent1}); status {(← status 0).getD "none"}")
+  if work2 <= work1 then
     lift
-    return .fail s!"the master's snapshot_sent_bytes did not increase between two samples while snapshot_active was 1 ({sent1} -> {sent2})"
-  if recv2 <= recv1 then
+    return .fail s!"the master's checked + sent bytes did not increase between two samples while snapshot_active was 1 (checked {checked1} sent {sent1} -> checked {checked2} sent {sent2})"
+  -- the standby sees only the stream: what it received grows whenever the master's sent bytes did
+  if sent2 > sent1 && recv2 <= recv1 then
     lift
-    return .fail s!"the standby's seed_received_bytes did not increase between two samples ({recv1} -> {recv2})"
+    return .fail s!"the standby's seed_received_bytes did not increase between two samples while the master's sent bytes did ({recv1} -> {recv2})"
   if started1 == 0 then
     lift
     return .fail "snapshot_started_seconds is 0 while a serve is active"
-  if total1 > 0 && sent2 > total1 then
+  if total1 > 0 && (sent2 > total1 || checked2 > total1) then
     lift
-    return .fail s!"sent {sent2} is above the total {total1}"
-  c.event s!"master sent {sent1} -> {sent2} of {total1} bytes; the standby received {recv1} -> {recv2}"
+    return .fail s!"sent {sent2} or checked {checked2} is above the total {total1}"
+  c.event s!"master checked {checked1} -> {checked2}, sent {sent1} -> {sent2} of {total1} bytes (work {work1} -> {work2} of 2 x total); the standby received {recv1} -> {recv2}"
   -- the transfer ends (the throttle stays: it is the whole transfer); the stages after it only move forward
   let lastRank ← IO.mkRef (0 : Nat)
   let seen ← IO.mkRef ([] : List String)
@@ -1046,8 +1052,9 @@ private def t13 : IO TestResult := do
   -- nothing in flight on the master any more
   let ended ← waitForCondition "the master's live numbers are back to 0" 60 do
     return (← dialStat mIp sIp "snapshot_sent_bytes") == some 0
+      && (← dialStat mIp sIp "snapshot_checked_bytes") == some 0
       && (← statNat mIp "external_follower_snapshot_active") == some 0
-  if !ended then return .fail "the master's snapshot_sent_bytes / snapshot_active did not return to 0 after the transfer"
+  if !ended then return .fail "the master's snapshot_sent_bytes / snapshot_checked_bytes / snapshot_active did not return to 0 after the transfer"
   if !(← waitFollowing "the standby following again" 600) then return .fail "the standby did not follow after the seed"
   verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
 

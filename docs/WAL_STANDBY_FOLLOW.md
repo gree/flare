@@ -185,7 +185,7 @@ standby partition=0 phase=following source=h:12121 epoch=… incarnation=… mas
 - `seed_stage`: seed の段階。`transfer`（checkpoint のファイルを staging へ受信している）→ `verify`（staging のコピーを開いて identity を確かめ、source をもう一度 probe する）→ `restore`（commit: staging のコピーを live にする）→ `count`（取り込んだコピーの curr_items の全件走査。大きなコピーでは数分かかる）→ `follow-catchup`（コピーは証明済み。WAL の続きを適用して source の位置に追いつくまで）→ `none`。短い段階（`verify` など）は status の書き出し間隔（`status_interval_s`）より短いと行には現れない。pull 方式（`mode = dial` でない）でも同じ段階（`restore` は swap）。
 - `seed_received_bytes` / `seed_total_bytes`: 転送で受信した bytes（約 1 秒ごとに更新）と、snapshot の header に master が書いた checkpoint の大きさ（header に無い旧 master は 0 = 不明。`seed_percent` は -1、`seed_eta_seconds` も -1）。転送が失敗・中断したら 0 に戻り、`seed_stage` は `none`。
 - `seed_started_unix` / `seed_stage_started_unix`: seed の開始と、いまの段階の開始（unix 秒）。
-- `seed_percent`（整数 %）、`seed_rate_mb_s`（直近 60 秒の MB/s）、`seed_eta_seconds`（その速さで転送が終わるまでの秒。-1 = 不明）は人が読むための派生値で、`transfer` の間だけ入る。metrics には出さない（Prometheus の `rate()` で出す。§8）。
+- `seed_percent`（整数 %）、`seed_rate_mb_s`（直近 60 秒の MB/s）、`seed_eta_seconds`（その速さで転送が終わるまでの秒。-1 = 不明）は人が読むための派生値で、`transfer` の間だけ入る。standby が見るのは送られてくる stream だけで、master の CRC の読み（何も送らない間）は見えないので、速さは CRC の停止を含む窓での stream の速さ、ETA は受信の残りだけから出した目安（master の残りの CRC の読みは含まない）。全体の進みは master の `checked + sent`（`2 × total` 中）を見る。metrics には出さない（Prometheus の `rate()` で出す。§8）。
 
 `failclosed` の行はクラスタには見えない（node map にも promotion の候補にも replica repair の状態にもならない）。master 側から見えるのは `repl_sync_wal` / `repl_snapshot` / `stats` の接続だけ。
 
@@ -402,6 +402,7 @@ master の `:9150/metrics`（`stats` の `external_follower.<peer>.*` の写し�
 | `flare_node_external_follower_snapshot_bytes_total` / `_seconds_total` | counter | 送った bytes と所要秒の合計 |
 | `flare_node_external_follower_snapshot_last_seconds` | gauge | 最後の snapshot の所要秒 |
 | `flare_node_external_follower_snapshot_sent_bytes` | gauge | **いま送っている snapshot** がこれまでに送った bytes（約 1 秒ごとに更新）。送っていなければ 0。転送ごとに 0 から始まり、終わると 0 に戻る（`_snapshot_bytes_total` は終わったときに加わるだけで、意味は変わらない） |
+| `flare_node_external_follower_snapshot_checked_bytes` | gauge | **いま送っている snapshot** の CRC の読み（file ごとに送る前に全体を 1 回読む。何も送らない）がこれまでに読んだ bytes（約 1 秒ごとに更新）。`_sent_bytes` は CRC の読みの間は動かない。serve は各 file を 2 回読む（CRC → 送信、同じ帯域の上限）ので、仕事量は `checked + sent`、全体は `2 × total`。転送ごとに 0 から始まり、終わると 0 に戻る |
 | `flare_node_external_follower_snapshot_total_bytes` | gauge | いま送っている snapshot（checkpoint）の大きさ（offer の時点で分かる値。送っていなければ 0） |
 | `flare_node_external_follower_snapshot_started_seconds` | gauge | いま送っている snapshot の開始時刻（unix 秒。送っていなければ 0） |
 | `flare_node_external_follower_dial_connected` | gauge | reverse dial（§7.2）の宛先だけ。standby が接続を採用している間 1 |

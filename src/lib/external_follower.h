@@ -86,6 +86,7 @@ public:
 		uint64_t	snapshot_last_seconds;
 		unsigned	snapshots_active;
 		uint64_t	snapshot_sent_bytes;	// live: bytes of the transfer being served so far (0 when none)
+		uint64_t	snapshot_checked_bytes;	// live: bytes read by the CRC passes of the transfer being served so far (0 when none)
 		uint64_t	snapshot_total_bytes;	// live: the checkpoint's size named at offer time (0 = unknown or none)
 		uint64_t	snapshot_started_unix;	// live: when the transfer being served began (0 when none)
 		bool		dial;				// this master dials this peer (reverse dial): the dial_* stats are exported
@@ -94,7 +95,7 @@ public:
 		bool		dial_unserved;		// this term: the standby process there said it does not follow this master's partition
 		record(): cursor_lsn(0), source_lsn(0), last_contact(0), term_started_at(0), lsn_purged(0), wal_requests(0), wal_refused(0),
 			snapshot_count(0), snapshot_failed(0), snapshot_refused(0), snapshot_bytes(0), snapshot_seconds(0),
-			snapshot_last_seconds(0), snapshots_active(0), snapshot_sent_bytes(0), snapshot_total_bytes(0), snapshot_started_unix(0), dial(false), dial_connected(0), dial_failures(0), dial_unserved(false) {}
+			snapshot_last_seconds(0), snapshots_active(0), snapshot_sent_bytes(0), snapshot_checked_bytes(0), snapshot_total_bytes(0), snapshot_started_unix(0), dial(false), dial_connected(0), dial_failures(0), dial_unserved(false) {}
 	};
 
 	// Tail drain of a demoted master toward a dialed standby (standby_retire_policy.h). Kept whether or not
@@ -210,7 +211,10 @@ public:
 	// above still only grows when a serve ENDS). offer = the checkpoint's size is known; progress = bytes sent so
 	// far. The caller reports at most about once a second (each call takes the registry's lock).
 	void snapshot_offer(const string& peer, uint64_t total_bytes);
+	// The serve reads every file twice (a CRC pass, then the stream): the work is checked + sent out of 2 x total.
+	// checked = bytes read by the CRC passes so far; the 2-argument form leaves it as it was.
 	void snapshot_progress(const string& peer, uint64_t sent_bytes);
+	void snapshot_progress(const string& peer, uint64_t sent_bytes, uint64_t checked_bytes);
 	// effective bandwidth for an external peer: the smaller non-zero of the
 	// node's cap and the external cap (0 = unlimited)
 	uint64_t snapshot_bwlimit_kbps(const string& peer, uint64_t node_kbps);

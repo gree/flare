@@ -167,9 +167,10 @@ int op_repl_snapshot::_run_server() {
 		bool						active;
 		bool						ok;
 		uint64_t					bytes;
+		uint64_t					checked;		// bytes read by the CRC passes so far (the serve reads each file twice)
 		time_t						started;
 		uint64_t					reported_ms;	// monotonic time of the last live report
-		ext_serve_guard(): r(NULL), active(false), ok(false), bytes(0), started(time(NULL)), reported_ms(0) {}
+		ext_serve_guard(): r(NULL), active(false), ok(false), bytes(0), checked(0), started(time(NULL)), reported_ms(0) {}
 		// the live number of the transfer: at most once a second (one lock of the registry), never per write
 		void report(bool force) {
 			if (!active) {
@@ -180,7 +181,7 @@ int op_repl_snapshot::_run_server() {
 			const uint64_t ms = static_cast<uint64_t>(t.tv_sec) * 1000 + static_cast<uint64_t>(t.tv_nsec) / 1000000;
 			if (force || reported_ms == 0 || ms - reported_ms >= 1000) {
 				reported_ms = ms;
-				r->snapshot_progress(peer, bytes);
+				r->snapshot_progress(peer, bytes, checked);
 			}
 		}
 		~ext_serve_guard() {
@@ -293,6 +294,17 @@ int op_repl_snapshot::_run_server() {
 	}
 	closedir(d);
 
+	// the live number of the CRC pass: inside the read, rate-limited by the guard (once a second), never per write
+	struct crc_progress {
+		ext_serve_guard*	guard;
+		uint64_t			base;
+		static void on_bytes(void* ctx, uint64_t pass_bytes) {
+			crc_progress* self = static_cast<crc_progress*>(ctx);
+			self->guard->checked = self->base + pass_bytes;
+			self->guard->report(false);
+		}
+	};
+
 	char line[BUFSIZ];
 	// the checkpoint's size, named in the header as a last token (a receiver that does not know it ignores it)
 	uint64_t total_bytes = 0;
@@ -365,12 +377,17 @@ int op_repl_snapshot::_run_server() {
 			r = -1;
 			break;
 		}
-		if (reader.crc(crc, buf) < 0) {
+		crc_progress prog;
+		prog.guard = &ext_guard;
+		prog.base = ext_guard.checked;
+		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
 			log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
 			r = -1;
 			break;
 		}
 
+		ext_guard.checked = prog.base + size;
+		ext_guard.report(true);		// the file's CRC pass is done: once per file
 		snprintf(line, sizeof(line), "FILE %s %llu %u\r\n", name.c_str(), (unsigned long long)size, crc);
 		if (this->_connection->write(line, strlen(line)) < 0) {
 			r = -1;

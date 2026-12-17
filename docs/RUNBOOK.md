@@ -1287,22 +1287,30 @@ restore, the curr_items scan). Both sides say where it is
 On the **master** (per standby, labels `partition`, `follower`; the live gauges
 are 0 when no transfer is running):
 
+The serve reads every file **twice**, both reads charged to the same bandwidth
+limit: first a CRC pass over the whole file (nothing is sent; `_checked_bytes`
+moves), then the stream (`_sent_bytes`, bytes written to the standby, moves).
+So the work is `checked + sent` out of `2 x total`. `_sent_bytes` alone is flat
+during every file's CRC pass; do not read a flat `_sent_bytes` as a stall.
+
 ```promql
-# bytes/s of the transfer now (snapshot_bytes_total only grows when a transfer ENDS: not for this)
-deriv(flare_node_external_follower_snapshot_sent_bytes[2m])
+# bytes/s of work of the transfer now (snapshot_bytes_total only grows when a transfer ENDS: not for this)
+deriv((flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)[2m:])
 
 # percent done
-100 * flare_node_external_follower_snapshot_sent_bytes / (flare_node_external_follower_snapshot_total_bytes > 0)
+100 * (flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)
+  / (2 * (flare_node_external_follower_snapshot_total_bytes > 0))
 
 # seconds left at the rate of the last 5 minutes
-(flare_node_external_follower_snapshot_total_bytes - flare_node_external_follower_snapshot_sent_bytes)
-  / (deriv(flare_node_external_follower_snapshot_sent_bytes[5m]) > 0)
+(2 * flare_node_external_follower_snapshot_total_bytes
+  - flare_node_external_follower_snapshot_checked_bytes - flare_node_external_follower_snapshot_sent_bytes)
+  / (deriv((flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)[5m:]) > 0)
 
 # running for
 time() - (flare_node_external_follower_snapshot_started_seconds > 0)
 ```
 
-Use `deriv` (or `rate` with a window of several scrapes) on the `_sent_bytes` gauge:
+Use `deriv` (or `rate` with a window of several scrapes) on the `checked + sent` sum (a subquery, as above):
 it goes back to 0 when a transfer ends, so a `rate()` over a window that
 contains the end reads a reset as a counter would. `snapshot_active` (node
 level) is 1 while a serve runs.
@@ -1315,7 +1323,11 @@ seed_stage=transfer seed_received_bytes=1048576000 seed_total_bytes=2097152000 s
 ```
 
 `seed_rate_mb_s` is over the last minute and `seed_eta_seconds` the time the
-transfer still needs at that rate (-1 = unknown, for example a master that
+transfer still needs at that rate. The standby sees only the stream: it does
+not see the master's CRC passes, so its rate is the stream rate over a window
+that also holds those pauses, and the ETA is an estimate only (it reads the
+bytes still to receive, not the master's remaining CRC reads; use the master's
+`checked + sent` of 2 x total above for the work as a whole) (-1 = unknown, for example a master that
 predates the size in the header: `seed_total_bytes=0`). After `transfer` the
 stage moves `verify` → `restore` → `count` → `follow-catchup` → `none`. A long
 `count` is the curr_items scan of the installed copy, not a hang: look at

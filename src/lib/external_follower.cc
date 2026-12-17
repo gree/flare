@@ -401,6 +401,7 @@ bool external_follower_registry::snapshot_begin(const string& peer, time_t now) 
 	} else {
 		rec.snapshots_active++;
 		rec.snapshot_sent_bytes = 0;
+		rec.snapshot_checked_bytes = 0;
 		rec.snapshot_total_bytes = 0;
 		rec.snapshot_started_unix = static_cast<uint64_t>(now);
 		rec.last_contact = now;		// a serve is contact
@@ -429,6 +430,7 @@ void external_follower_registry::snapshot_end(const string& peer, bool ok, uint6
 	if (rec.snapshots_active == 0) {
 		// the live numbers describe a transfer in flight: none is left
 		rec.snapshot_sent_bytes = 0;
+		rec.snapshot_checked_bytes = 0;
 		rec.snapshot_total_bytes = 0;
 		rec.snapshot_started_unix = 0;
 	}
@@ -451,6 +453,17 @@ void external_follower_registry::snapshot_progress(const string& peer, uint64_t 
 	}
 	pthread_mutex_lock(&this->_mutex);
 	this->_records[peer].snapshot_sent_bytes = sent_bytes;
+	pthread_mutex_unlock(&this->_mutex);
+}
+
+void external_follower_registry::snapshot_progress(const string& peer, uint64_t sent_bytes, uint64_t checked_bytes) {
+	if (!this->is_external(peer)) {
+		return;
+	}
+	pthread_mutex_lock(&this->_mutex);
+	record& rec = this->_records[peer];
+	rec.snapshot_sent_bytes = sent_bytes;
+	rec.snapshot_checked_bytes = checked_bytes;
 	pthread_mutex_unlock(&this->_mutex);
 }
 
@@ -500,6 +513,7 @@ vector<pair<string, uint64_t> > external_follower_registry::record_stats(const r
 	v.push_back(make_pair("snapshot_seconds", r.snapshot_seconds));
 	v.push_back(make_pair("snapshot_last_seconds", r.snapshot_last_seconds));
 	v.push_back(make_pair("snapshot_sent_bytes", r.snapshot_sent_bytes));
+	v.push_back(make_pair("snapshot_checked_bytes", r.snapshot_checked_bytes));
 	v.push_back(make_pair("snapshot_total_bytes", r.snapshot_total_bytes));
 	v.push_back(make_pair("snapshot_started_seconds", r.snapshot_started_unix));
 	if (r.dial) {

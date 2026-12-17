@@ -8428,6 +8428,9 @@ void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
 	cut_assert_equal_int(0, pthread_create(&cr.th, NULL, &live_client_run::run, &cr));
 	// sample the master's registry about every 400 ms while the serve runs
 	vector<uint64_t> sent;
+	vector<uint64_t> work;			// checked + sent
+	int in_crc_growth = 0;			// samples where only the CRC pass moved: sent flat, checked up
+	uint64_t prev_sent = 0, prev_checked = 0, checked_max = 0;
 	uint64_t total_seen = 0, started_seen = 0;
 	bool active_seen = false;
 	const uint64_t t0 = serve_mono_ms();
@@ -8438,6 +8441,17 @@ void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
 			if (v[0].snapshot_sent_bytes > 0) {
 				sent.push_back(v[0].snapshot_sent_bytes);
 			}
+			const uint64_t w = v[0].snapshot_checked_bytes + v[0].snapshot_sent_bytes;
+			if (!work.empty()) {
+				cut_assert_operator(w, >=, work.back());		// the work never goes back within a transfer
+			}
+			if (w > 0) work.push_back(w);
+			if (v[0].snapshot_sent_bytes == prev_sent && v[0].snapshot_checked_bytes > prev_checked) {
+				in_crc_growth++;
+			}
+			prev_sent = v[0].snapshot_sent_bytes;
+			prev_checked = v[0].snapshot_checked_bytes;
+			if (prev_checked > checked_max) checked_max = prev_checked;
 			if (v[0].snapshot_total_bytes > 0) total_seen = v[0].snapshot_total_bytes;
 			if (v[0].snapshot_started_unix > 0) started_seen = v[0].snapshot_started_unix;
 			// a sample of the receiver's side too: the live bytes never exceed what the header named
@@ -8459,6 +8473,14 @@ void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
 	}
 	cut_assert_operator(total_seen, >, (uint64_t)3 * 1024 * 1024);
 	cut_assert_operator(started_seen, >, (uint64_t)0);
+	// the live work moves inside a file's CRC pass too (nothing is sent then): at least two samples where only
+	// `checked` grew, and `checked` reaches the file sizes (the checkpoint's size) by the end
+	cut_assert_operator(in_crc_growth, >=, 2, cut_message("checked + sent did not move inside a CRC pass (%d samples)", in_crc_growth));
+	cut_assert_operator(work.size(), >=, (size_t)2);
+	cut_assert_operator(work.back(), >, work.front());
+	cut_assert_operator(checked_max, >, (uint64_t)0);
+	cut_assert_operator(checked_max, <=, total_seen);
+	cut_assert_operator(work.back(), <=, 2 * total_seen);
 	cut_assert_operator(sent.back(), <=, total_seen);
 	// the receiver: the header named the same total, the last progress is everything
 	cut_assert_equal_int((int)total_seen, (int)g_live_total);
@@ -8467,6 +8489,7 @@ void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
 	vector<external_follower_registry::record> v = efr.get_records();
 	cut_assert_equal_int(1, (int)v.size());
 	cut_assert_equal_int(0, (int)v[0].snapshot_sent_bytes);
+	cut_assert_equal_int(0, (int)v[0].snapshot_checked_bytes);
 	cut_assert_equal_int(0, (int)v[0].snapshot_total_bytes);
 	cut_assert_equal_int(0, (int)v[0].snapshot_started_unix);
 	cut_assert_equal_int(1, (int)v[0].snapshot_count);

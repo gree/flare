@@ -94,7 +94,9 @@ public:
 	bool dropping() const { return this->_drop; }
 
 	// CRC-32 of the whole file; every chunk is charged. buf: chunk bytes of scratch. 0 or -1
-	int crc(uint32_t& out, char* buf);
+	// progress (optional): called after every chunk with the bytes of THIS pass read so far (the caller rate-limits)
+	typedef void (*crc_progress_fn)(void* ctx, uint64_t pass_bytes);
+	int crc(uint32_t& out, char* buf, crc_progress_fn progress = NULL, void* ctx = NULL);
 
 	// stream pass: the next up to `want` (<= chunk) bytes; charged. Returns the count, 0 at EOF, -1 on error
 	ssize_t read(char* buf, size_t want);

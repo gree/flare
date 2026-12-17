@@ -135,7 +135,7 @@ void snapshot_reader::_release_to(uint64_t& released, uint64_t pos) {
 	}
 }
 
-int snapshot_reader::crc(uint32_t& out, char* buf) {
+int snapshot_reader::crc(uint32_t& out, char* buf, crc_progress_fn progress, void* ctx) {
 	if (this->_fd < 0) {
 		return -1;
 	}
@@ -160,6 +160,9 @@ int snapshot_reader::crc(uint32_t& out, char* buf) {
 		this->_charge(have);
 		// the pages this pass faulted in are dropped now (the originally resident ones stay)
 		this->_release_to(released, off);
+		if (progress != NULL) {
+			progress(ctx, off);
+		}
 	}
 	out = c;
 	// the stream pass re-reads from disk (through the same limiter)

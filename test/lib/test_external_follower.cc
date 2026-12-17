@@ -684,20 +684,28 @@ namespace test_external_follower
 		cppcut_assert_equal(static_cast<uint64_t>(5000), v[0].snapshot_total_bytes);
 		cppcut_assert_equal(static_cast<uint64_t>(2000), v[0].snapshot_started_unix);
 		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_bytes);			// the counter moves at the end only
-		r.snapshot_progress(kExt, 3400);
+		r.snapshot_progress(kExt, 0, 2500);		// inside a CRC pass: nothing sent yet
+		v = r.get_records();
+		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_sent_bytes);
+		cppcut_assert_equal(static_cast<uint64_t>(2500), v[0].snapshot_checked_bytes);
+		r.snapshot_progress(kExt, 3400, 5000);
 		v = r.get_records();
 		cppcut_assert_equal(static_cast<uint64_t>(3400), v[0].snapshot_sent_bytes);
-		bool seen = false;
+		cppcut_assert_equal(static_cast<uint64_t>(5000), v[0].snapshot_checked_bytes);
+		bool seen = false, checked_seen = false;
 		const vector<pair<string, uint64_t> > f = external_follower_registry::record_stats(v[0], 2001);
 		for (size_t i = 0; i < f.size(); i++) {
 			if (f[i].first == "snapshot_sent_bytes") { cppcut_assert_equal(static_cast<uint64_t>(3400), f[i].second); seen = true; }
 			if (f[i].first == "snapshot_total_bytes") { cppcut_assert_equal(static_cast<uint64_t>(5000), f[i].second); }
+			if (f[i].first == "snapshot_checked_bytes") { cppcut_assert_equal(static_cast<uint64_t>(5000), f[i].second); checked_seen = true; }
 			if (f[i].first == "snapshot_started_seconds") { cppcut_assert_equal(static_cast<uint64_t>(2000), f[i].second); }
 		}
 		cut_assert_true(seen);
+		cut_assert_true(checked_seen);
 		r.snapshot_end(kExt, true, 5000, 9, 2009);
 		v = r.get_records();
 		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_sent_bytes);		// nothing in flight any more
+		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_checked_bytes);
 		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_total_bytes);
 		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_started_unix);
 		cppcut_assert_equal(static_cast<uint64_t>(5000), v[0].snapshot_bytes);
@@ -706,14 +714,17 @@ namespace test_external_follower
 		v = r.get_records();
 		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_sent_bytes);
 		cppcut_assert_equal(static_cast<uint64_t>(3000), v[0].snapshot_started_unix);
-		r.snapshot_progress(kExt, 77);
+		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_checked_bytes);
+		r.snapshot_progress(kExt, 77, 90);
 		r.snapshot_end(kExt, false, 77, 1, 3001);
 		v = r.get_records();
 		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_sent_bytes);
+		cppcut_assert_equal(static_cast<uint64_t>(0), v[0].snapshot_checked_bytes);
 		cppcut_assert_equal(static_cast<uint64_t>(5077), v[0].snapshot_bytes);
 		// not an external peer: nothing recorded
 		r.snapshot_offer(kInCluster, 10);
 		r.snapshot_progress(kInCluster, 10);
+		r.snapshot_progress(kInCluster, 10, 10);
 		cppcut_assert_equal(static_cast<size_t>(2), r.get_records().size());
 	}
 }

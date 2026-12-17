@@ -842,6 +842,20 @@ private:
 		out = ss.str();
 		return true;
 	}
+	// absent only for ENOENT; a file that is there but cannot be read (EACCES, EIO, ...) is unknown
+	static file_read _probe_file(const std::string& path, std::string& out) {
+		std::ifstream f(path.c_str());
+		if (!f) {
+			return errno == ENOENT ? file_absent : file_unknown;
+		}
+		std::stringstream ss;
+		ss << f.rdbuf();
+		if (f.bad()) {
+			return file_unknown;
+		}
+		out = ss.str();
+		return file_present;
+	}
 	void _remove_file(const char* name) {
 		const std::string path = this->_file(name);
 		if (unlink(path.c_str()) < 0 && errno != ENOENT) {
@@ -850,23 +864,31 @@ private:
 	}
 	void _load_latch() {
 		std::string text;
-		const bool exists = _read_file(this->_file(kLatchFileName), text);
+		const file_read latch = _probe_file(this->_file(kLatchFileName), text);
+		const bool exists = latch != file_absent;
+		const bool state_started = this->_state.phase != state_record::phase_none;
 		bool readable = false;
-		this->_latch_set = latch_is_set(exists, text, this->_p.partition, this->_state.phase != state_record::phase_none, &readable);
-		if (exists && !readable) {
+		this->_latch_set = latch_is_set(exists, latch == file_present ? text : std::string(), this->_p.partition, state_started, &readable);
+		if (latch == file_unknown) {
+			log_warning("partition %d: %s cannot be read -> read as SET and as possibly proven (no automatic seed)", this->_p.partition, kLatchFileName);
+		} else if (exists && !readable) {
 			// a latch that cannot be read is NOT an absent latch
 			log_warning("partition %d: %s is not trustworthy -> read as SET (no automatic seed)", this->_p.partition, kLatchFileName);
 		} else if (!exists && this->_latch_set) {
-			// a directory that predates the latch: it was seeded
-			this->_write_latch();
+			// a directory that predates the latch: it was seeded. The backfilled latch says so (origin backfill):
+			// it is never "never proven"
+			this->_write_latch(false);
 		}
 		std::string ptext;
-		const bool proven_exists = _read_file(this->_file(kProvenFileName), ptext);
-		this->_ever_proven = ever_proven(exists, text, this->_p.partition, this->_state.phase == state_record::phase_following, proven_exists);
+		const file_read proven = _probe_file(this->_file(kProvenFileName), ptext);
+		if (proven == file_unknown) {
+			log_warning("partition %d: %s cannot be read -> read as proven (HOLD)", this->_p.partition, kProvenFileName);
+		}
+		this->_ever_proven = ever_proven(latch, text, this->_p.partition, this->_state.phase == state_record::phase_following, proven, state_started);
 		if (this->_latch_set && !this->_ever_proven) {
 			log_notice("partition %d: no seed was ever proven in this directory (%s): a restart during the first seed resumes it", this->_p.partition, kLatchFileName);
 		}
-		if (this->_ever_proven && !proven_exists && this->_state.phase == state_record::phase_following) {
+		if (this->_ever_proven && proven == file_absent && this->_state.phase == state_record::phase_following) {
 			this->_write_proven();		// a crash fell between the state and the record
 		}
 		pthread_mutex_lock(&this->_mu);
@@ -884,8 +906,10 @@ private:
 		this->_ever_proven = true;
 		return true;
 	}
-	bool _write_latch() {
+	// own_first_seed: written by this directory's first seed (_begin_seed); false = backfilled for a directory that had a state
+	bool _write_latch(bool own_first_seed) {
 		latch_record l;
+		l.own_first_seed = own_first_seed;
 		l.partition = this->_p.partition;
 		l.first_seed_unix = now_unix();
 		if (copy_fs::write_file_durable(this->_p.data_dir, kLatchFileName, format_latch(l)) != 0) {
@@ -899,7 +923,7 @@ private:
 		if (this->_latch_set) {
 			return true;
 		}
-		if (!this->_write_latch()) {
+		if (!this->_write_latch(true)) {
 			return false;
 		}
 		this->_latch_set = true;

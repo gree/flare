@@ -1326,7 +1326,11 @@ running, e.g. to change the bandwidth) does not hold: no copy of that directory
 was ever proven, so the standby takes the seed again by itself (log `the first
 seed is resumed on its own`, reason `first_seed_resume`). After the first proven
 seed (`STANDBY_PROVEN`) a restart in the middle of a later re-seed still holds,
-with the reason `interrupted_snapshot`, until you reset it. A directory whose
+with the reason `interrupted_snapshot`, until you reset it. Only a latch
+written by the directory's own first seed (`origin first_seed`) can mean "never
+proven"; a proof file that cannot be read (not just absent), a latch back-filled
+for a directory that already had a state (`origin backfill`, or a latch lost
+while `STANDBY_STATE` says seeding) all hold. A directory whose
 latch was written by an older build (`FLARE_STANDBY_LATCH 1`) is not known to be
 unproven, so its interrupted first seed holds too: reset it (nothing is lost:
 the copy is empty or partial). A directory that is meant to start from nothing

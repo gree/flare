@@ -1356,8 +1356,15 @@ struct latch_record {
 	int			partition;
 	int64_t		first_seed_unix;
 	bool		tracks_proven;		// written by a build that records the proof of a seed (STANDBY_PROVEN): format 2
-	latch_record(): partition(-1), first_seed_unix(0), tracks_proven(true) {}
+	bool		own_first_seed;		// format 2 `origin first_seed`: written by this directory's own first seed, not backfilled
+	latch_record(): partition(-1), first_seed_unix(0), tracks_proven(true), own_first_seed(true) {}
 };
+
+/**
+ *	What a read of a file found. Only ENOENT is "absent"; a file that exists but cannot be read (EACCES, EIO, ...)
+ *	is "unknown", and the callers read unknown like present: a doubt never means "was never there".
+ */
+enum file_read { file_absent, file_present, file_unknown };
 
 /**
  *	Format 2 (written now) names that this directory's proof of a seed is recorded in STANDBY_PROVEN, so the
@@ -1365,18 +1372,30 @@ struct latch_record {
  *	directory with a format 1 latch may have been proven long ago, so it is read as "unknown" (see ever_proven).
  */
 inline std::string format_latch(const latch_record& r) {
-	return std::string(r.tracks_proven ? "FLARE_STANDBY_LATCH 2" : "FLARE_STANDBY_LATCH 1") + "\npartition "
-		+ detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
-		+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\nend\n";
+	if (!r.tracks_proven) {
+		return "FLARE_STANDBY_LATCH 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
+			+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\nend\n";
+	}
+	return "FLARE_STANDBY_LATCH 2\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
+		+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\norigin " + (r.own_first_seed ? "first_seed" : "backfill")
+		+ "\nend\n";
 }
 
 inline int parse_latch(const std::string& text, latch_record& out) {
-	static const char* const keys[] = { "partition", "first_seed_unix" };
+	static const char* const keys1[] = { "partition", "first_seed_unix" };
+	static const char* const keys2[] = { "partition", "first_seed_unix", "origin" };
 	std::map<std::string, std::string> kv;
 	bool tracks = true;
-	if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys, 2, kv, "2") < 0) {
+	bool own = false;
+	if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys2, 3, kv, "2") == 0) {
+		if (kv["origin"] == "first_seed") {
+			own = true;
+		} else if (kv["origin"] != "backfill") {
+			return -1;
+		}
+	} else {
 		tracks = false;
-		if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys, 2, kv, "1") < 0) {
+		if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys1, 2, kv, "1") < 0) {
 			return -1;
 		}
 	}
@@ -1387,6 +1406,7 @@ inline int parse_latch(const std::string& text, latch_record& out) {
 	out.partition = static_cast<int>(p);
 	out.first_seed_unix = static_cast<int64_t>(t);
 	out.tracks_proven = tracks;
+	out.own_first_seed = own;
 	return 0;
 }
 
@@ -1423,24 +1443,27 @@ inline int parse_proven(const std::string& text, proven_record& out) {
 /**
  *	Was a seed ever PROVEN in this data directory? FALSE only when it can be shown that none was; every doubt is TRUE
  *	(fail closed: the policy then holds as before).
- *	  - STANDBY_PROVEN is there (intact or not): proven.
+ *	  - STANDBY_PROVEN is there, or could not be read (unknown): proven.
  *	  - the durable state is `following` now: proven (the crash fell between the state and the record).
- *	  - a format 2 latch of this partition, no proven record, state not following: never proven. A format 2 latch is
- *	    written only by a build that writes the proven record before it relies on the proof.
- *	  - anything else: proven. A format 1 latch (an older build: it may have been proven, and no record says) and a
- *	    latch that cannot be read are "unknown", and unknown holds. No latch but a state (a directory that predates
- *	    the latch) was seeded. No latch and no state: nothing was started, the question does not arise.
+ *	  - a format 2 latch of this partition written by this directory's OWN first seed (`origin first_seed`), no
+ *	    proven record, state not following: never proven. Only a build that writes the proven record before it
+ *	    relies on the proof writes that latch, and only _begin_first_seed writes that origin.
+ *	  - anything else: proven. A latch that was backfilled (the directory had a state before it had a latch), a
+ *	    format 1 latch (an older build), a latch that cannot be read or names another partition: "unknown", and
+ *	    unknown holds. No latch but a state (`state_started`, a directory that predates the latch) was seeded.
+ *	    No latch and no state: nothing was started, the question does not arise.
  */
-inline bool ever_proven(bool latch_exists, const std::string& latch_text, int partition, bool state_following,
-		bool proven_exists) {
-	if (proven_exists || state_following) {
+inline bool ever_proven(file_read latch, const std::string& latch_text, int partition, bool state_following,
+		file_read proven, bool state_started = false) {
+	if (proven != file_absent || state_following) {
 		return true;
 	}
-	if (!latch_exists) {
-		return false;
+	if (latch == file_absent) {
+		return state_started;
 	}
 	latch_record l;
-	return !(parse_latch(latch_text, l) == 0 && l.partition == partition && l.tracks_proven);
+	return !(latch == file_present && parse_latch(latch_text, l) == 0 && l.partition == partition && l.tracks_proven
+		&& l.own_first_seed);
 }
 
 /**

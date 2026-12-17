@@ -134,10 +134,10 @@ follower は 1 回の slice ごとと、起動時・各ループの先頭で判�
 
 | directory の記録 | 扱い |
 |---|---|
-| 形式 2 の latch、`STANDBY_PROVEN` 無し、`STANDBY_STATE` が `following` でない | 一度も証明されていない: 自動で再開 |
-| `STANDBY_PROVEN` がある（壊れていても）／`STANDBY_STATE` が `following`（記録の直前のクラッシュ。起動時に記録を書く） | 証明済み: HOLD |
-| 形式 1 の latch（この変更より前の版）／読めない latch／別 partition の latch | 不明: HOLD。古い版の directory が証明済みだったかを示すものが無く、安全と示せないので自動で再開しない（その directory の初回 seed の中断はユーザーの初期化で取り直す） |
-| latch が無く `STANDBY_STATE` がある（latch より前の版） | seed 済み: HOLD |
+| 形式 2 の latch で `origin first_seed`（この directory 自身の初回 seed が書いた印）、`STANDBY_PROVEN` 無し（読めたうえで無い。ENOENT だけが「無い」）、`STANDBY_STATE` が `following` でない | 一度も証明されていない: 自動で再開 |
+| `STANDBY_PROVEN` がある（壊れていても）／読めない（ENOENT 以外の失敗: EACCES・EIO など）／`STANDBY_STATE` が `following`（記録の直前のクラッシュ。起動時に記録を書く） | 証明済み: HOLD |
+| 形式 1 の latch（この変更より前の版）／`origin backfill` の latch（state が先にあり、起動時に latch を補ったもの）／`origin` の無い・知らない latch／読めない latch／別 partition の latch | 不明: HOLD。古い版の directory が証明済みだったかを示すものが無く、安全と示せないので自動で再開しない（その directory の初回 seed の中断はユーザーの初期化で取り直す） |
+| latch が無く `STANDBY_STATE` がある（latch より前の版、または latch を失った）。起動時に補った latch（`origin backfill`）も、後の再起動で同じ扱い | seed 済み: HOLD |
 
 ユーザーの初期化（`STANDBY_RESET_REQUEST`）は耐久で、新しい copy が証明されるまで残るので、初期化の取り直しの途中の再起動は今まで通り `user_reset` で続く。
 

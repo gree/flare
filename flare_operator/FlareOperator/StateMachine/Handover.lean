@@ -977,6 +977,20 @@ def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) :
                 && now >= e.phaseMs + cfg.retryDelayMs
   | none => false
 
+/-- An aborted, still `retryable` entry nobody will retry. The start step
+    retries only for a Terminating old master or a planned handover
+    (`plannedHandoverRef`), and a cordon move retries its own (`moveOwned`).
+    The planned list lives in the process: after a restart or a leader change
+    an aborted rolling handover is in neither, and its entry kept the ledger
+    non-empty — rolling then waits for ever (`busyNow`) and never plans the
+    handover again; the entry also held its old master out of the drain
+    (`drainHeldKeys`). It is closed once the retry delay has passed and its
+    rollback window is closed (`rbCloseDue`); the old master stays the master,
+    and whoever wants the switch asks again (a new attempt). -/
+def orphanedRetry (cfg : Config) (e : Entry) (terminating planned moveOwned : Bool) (now : Nat) : Bool :=
+  retryable cfg e && !rbCloseDue e && !terminating && !planned && !moveOwned
+    && now >= e.phaseMs + cfg.retryDelayMs
+
 /-- What the start step does for the Active master `k` (pod `uid`) of
     partition `pIdx`, given the partition's previous entry `prev` and the
     successor `succ?` the IO picked (only asked for when `prev` is none or

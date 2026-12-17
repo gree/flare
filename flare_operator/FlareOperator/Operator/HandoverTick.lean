@@ -122,6 +122,11 @@ structure HoTick where
   led : Handover.Ledger
   repairDests : List String
   bound : Nat
+  /-- the planned handovers (key, uid) of this pass -/
+  planned : List (String × String) := []
+  /-- the old masters (key, uid) an unfinished cordon move owns; none = the
+      move record is not known yet in this process (nothing is closed as orphaned) -/
+  moveOwners : Option (List (String × String)) := none
 
 /-- What the entries of a pass build up (the old `let mut`s of `runHandovers`): the `out` ... `deferredV2`
     fields are the tick's own (reset at its start), the rest live through the pass. -/
@@ -627,6 +632,22 @@ def hoDropCheck (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (e : Handove
   if e.phase == .requested && (st.lookupNode e.oldMaster).any (·.role == FlareRole.Proxy) then
     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: {e.oldMaster} was drained without it"
     return true
+  -- an aborted handover nobody retries (not Terminating, not planned, no
+  -- cordon move owns it — e.g. a rolling one whose plan was lost with a
+  -- restart) is closed: it kept rolling busy and the old master held for
+  -- ever. Not before the previous attempt's pending record can no longer
+  -- meet a new attempt (P-A, the retry's own rule, with no confirmation)
+  if let some owners := tk.moveOwners then
+    let terminating := pods.any fun p => e.isOldPod p.toNodeKey p.uid && p.terminating
+    let planned := tk.planned.any fun (k, u) => e.isOldPod k u
+    let moveOwned := owners.any fun (k, u) => e.isOldPod k u
+    if Handover.orphanedRetry hc.cfg e terminating planned moveOwned tk.now
+        && HandoverDrive.nextAttemptMayStart hc.cfg e false tk.now then
+      IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} closed: the aborted handover of {e.oldMaster} (attempt {e.attempt}: {e.reason}) is not retried (the pod is not Terminating, the handover is not planned and no cordon move owns it); {e.oldMaster} stays the master"
+      let _ ← winCommit (.drop e.partition e.successor)
+      if HandoverDrive.derivedDiscardDue contOn e then
+        let _ ← discardDerived ns (HandoverDrive.derivedHid e) (HandoverDrive.derivedDiscardTargets e (discardPodKeys pods st e.partition))
+      return true
   return false
 
 set_option maxRecDepth 2048 in

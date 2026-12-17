@@ -194,6 +194,11 @@ inductive SwitchOp where
       the pods (test seam) but the FSM can: no drain or promotion while it
       lasts, then the handover completes the switch (review of 67e27eb) -/
   | deleteMasterObserveFail
+  /-- `kubectl rollout restart` of the StatefulSet while the old master is cut from its successor (the new replica): the
+      rolling's handover of the master aborts on Th and rolls back, the operator pod is deleted right after, and the cut is
+      removed once the new operator leads. The planned handover died with the old process: the aborted entry is nobody's
+      to retry, and the new operator must close it (2e9cd6f3) so that the rolling goes on and hands the master over later. -/
+  | rollingAbortRestart
   /-- a REAL `helm upgrade` of a release installed from the chart as an older
       release shipped it (StatefulSet RollingUpdate) to this chart (OnDelete),
       with a pod template change in the same upgrade (plan A0): the
@@ -219,6 +224,7 @@ def SwitchOp.label : SwitchOp → String
   | .deleteMasterRollbackLoss => "kubectl delete pod (master) while it is cut from its successor: the handover aborts, and the operator's pass ends right after the rollback map is published (test seam)"
   | .deleteMasterLeaseTakeover => "kubectl delete pod (master) while it is cut from its successor, and the operator's lease taken by another identity mid-handover"
   | .deleteMasterObserveFail => "kubectl delete pod (master) while the handover step cannot read the pods"
+  | .rollingAbortRestart => "kubectl rollout restart statefulset while the old master is cut from its successor: the rolling's handover aborts, the operator restarts, and the new operator closes the orphaned entry so that the rolling completes"
   | .helmUpgrade => "helm upgrade from the RollingUpdate chart to this chart (OnDelete) with a pod template change"
   | .cordonMaster => "kubectl cordon + drain of the master's worker (node guard + cordon move)"
   | .cordonReplica => "kubectl cordon + drain of the replica's worker (node guard + cordon move)"
@@ -414,7 +420,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- (S8 cuts the master from the replica on purpose: a write landing on the
     -- replica could not reach the master for that reason alone, so both loads
     -- go through the partition Service there)
-    let peerHost := if op == .deleteMasterAbortRetry || op == .deleteMasterRollbackLoss || op == .deleteMasterLeaseTakeover then svcHost c
+    let peerHost := if op == .deleteMasterAbortRetry || op == .deleteMasterRollbackLoss || op == .deleteMasterLeaseTakeover || op == .rollingAbortRestart then svcHost c
       else s!"{c.cfg.name}-nodes-external.{c.cfg.«namespace»}.svc.cluster.local"
     -- steady-state control: the same writers on the same hosts for latencyControlSecs (120 s: longer than the server's 60 s TIME_WAIT, as long as the operation's load window) with no operation
     let control ← match ← c.latencyControl [("svc", svcHost c, 4, 200), ("peer", peerHost, 2, 200)] latencyControlSecs (spread := true) with
@@ -750,6 +756,122 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                 opOk := false; opDetail := "the test seam never ended a pass after the rollback map was published (it may not have engaged)"
               else if closes.length != 1 || resumed.length != 1 then
                 checkFail := some s!"the interrupted rollback window must be closed exactly once, by the resuming pass: {closes.length} rollback close line(s), {resumed.length} resumed ({closes.take 3})"
+    | .rollingAbortRestart =>
+      -- The rolling plans the old master's handover only after the old replica is replaced and rebuilt, and that replica is
+      -- a new pod with a new address: a cut installed now could not hold. The handover step is held with the pods-read seam
+      -- from the start, the cut goes onto the new replica once the rolling has planned the handover, and the seam is
+      -- released under the cut: the handover then drains into Th, aborts and rolls back (the old master's pod is not
+      -- Terminating, so V1' is committed).
+      let opNames ← match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.name}"] with
+        | .ok o => pure (some ((o.trim.splitOn " ").filter (!·.isEmpty)))
+        | .error _ => pure none
+      match opNames with
+      | some [opPod] =>
+        let opLogs := fun (_ : Unit) => kubectlLogs opPod ns 30000
+        let rollbackVersion := fun (l : String) =>
+          ((l.splitOn "aborted map committed as v").drop 1).head?.bind fun rest =>
+            (rest.takeWhile Char.isDigit).toNat?
+        match ← kubectl ["exec", opPod, "-n", ns, "--", "touch", podsFailFile] with
+        | .error e => opOk := false; opDetail := s!"could not hold the handover step in {opPod}: {e.take 200}"
+        | .ok _ =>
+          match ← kubectl ["rollout", "restart", s!"statefulset/{c.cfg.name}-nodes", "-n", ns] with
+          | .error e =>
+            discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
+            opOk := false; opDetail := s!"rollout restart failed: {e.take 200}"
+          | .ok _ =>
+            let planned ← waitForCondition s!"the rolling planned the handover of the old master {p.master.name} (the replica is replaced and rebuilt)" 900 (pollMs := 2000) do
+              -- the decision's label is logged as `ROLLING: waiting (master <pod> is handed over first ...)`
+              return containsSubstr (← opLogs ()) s!"ROLLING: waiting (master {p.master.name} is handed over first"
+            let newReplica := ((← c.pods).getD []).find? fun (r : PodRow) => r.name != p.master.name && !r.deleting && r.ready
+            match planned, newReplica with
+            | false, _ =>
+              discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
+              opOk := false; opDetail := "the rolling never planned the old master's handover within 900 s (the replica was not replaced and rebuilt?)"
+            | true, none =>
+              discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
+              opOk := false; opDetail := "the rolling planned the handover but no Ready replica pod was found to cut"
+            | true, some rep =>
+              match ← installCuts (podCutRules (← kindNodes) p.master.ip rep.ip) with
+              | .error (why, part) =>
+                removeCuts part
+                discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
+                opOk := false; opDetail := s!"could not cut master <-> new replica: {why}"
+              | .ok installed =>
+                let rules := installed
+                c.event s!"rolling planned the handover of {p.master.name}; cut {p.master.ip} <-> {rep.ip} ({rep.name}); releasing the handover step"
+                discard <| kubectl ["exec", opPod, "-n", ns, "--", "rm", "-f", podsFailFile]
+                -- the abort under test: V1 sent, drain not clean within Th, rollback map V1' committed
+                let aborted ← waitForCondition "the rolling's handover aborted from draining on Th and its rollback map was committed" 150 (pollMs := 500) do
+                  let l ← opLogs ()
+                  return containsSubstr l "demoting map committed as v" && containsSubstr l "draining -> aborted"
+                    && containsSubstr l "not drained within" && (rollbackVersion l).isSome
+                let vBack := rollbackVersion (← opLogs ())
+                -- V1' applied by both pods before the operator goes (it would leave the demoting map in force otherwise); the
+                -- retry of the old process is due 5 s after the abort, so this is polled fast
+                let applied ← match vBack with
+                  | none => pure false
+                  | some v => waitForCondition s!"the rollback map v{v} is applied by the old master and the replica" 30 (pollMs := 300) do
+                      let ver := fun (ip : String) => do
+                        return ((← c.stats ip).bind (statOf · "node_map_version")).bind (·.toNat?)
+                      let a ← ver p.master.ip
+                      let b ← ver rep.ip
+                      return a.any (· >= v) && b.any (· >= v)
+                let lOld ← opLogs ()
+                for x in (lOld.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "ROLLING") do c.art "operator-old-leader.txt" x
+                let retriedBefore := containsSubstr lOld "(attempt 2 of"
+                c.event s!"handover aborted on Th={aborted}; rollback map {vBack} applied by both={applied}; the old process had retried already={retriedBefore}; deleting the operator pod {opPod}"
+                if !aborted || !applied || retriedBefore then
+                  removeCuts rules
+                  opOk := false
+                  opDetail := s!"the abort was not produced as intended (aborted from draining on Th={aborted}, rollback v{vBack} applied by both={applied}, retried by the old process before the restart={retriedBefore})"
+                else
+                  -- the plan lives in the process: the old operator goes at once, the cut stays until the new one leads
+                  match ← kubectlLong 60 ["delete", "pod", opPod, "-n", ns, "--force", "--grace-period=0", "--wait=false"] with
+                  | .error e => removeCuts rules; opOk := false; opDetail := s!"the operator pod could not be deleted: {e.take 200}"
+                  | .ok _ =>
+                    let newOp := fun (_ : Unit) => do
+                      match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.name}"] with
+                      | .ok o => pure (((o.trim.splitOn " ").filter (!·.isEmpty)).find? (· != opPod))
+                      | .error _ => pure none
+                    let leads ← waitForCondition "the new operator is the leader" 300 (pollMs := 2000) do
+                      match ← newOp () with
+                      | some n => return containsSubstr (← kubectlLogs n ns 30000) "entering leader mode"
+                      | none => return false
+                    let tLead ← IO.monoMsNow
+                    removeCuts rules
+                    c.event s!"new operator leads={leads}; cut removed"
+                    match ← newOp () with
+                    | none => opOk := false; opDetail := "no new operator pod was found"
+                    | some nOp =>
+                      if !leads then
+                        opOk := false; opDetail := "the new operator never became the leader within 300 s"
+                      else
+                        let closeKey := "HANDOVER p0 closed: the aborted handover of"
+                        let closed ← waitForCondition "the new leader closes the orphaned aborted entry (is not retried)" 180 (pollMs := 2000) do
+                          let l ← kubectlLogs nOp ns 30000
+                          return containsSubstr l closeKey && containsSubstr l "is not retried"
+                        let lNew ← kubectlLogs nOp ns 30000
+                        let closeLine := ((lNew.splitOn "\n").find? fun x => containsSubstr x closeKey).getD ""
+                        c.event s!"orphaned entry closed={closed}: {closeLine.take 400}"
+                        -- the rolling must go on: the master handed over by a LATER handover, then replaced. The deadline is the
+                        -- stall's: planning needs two stable passes and the handover about 10 s, so 600 s from the cut's removal
+                        -- is far beyond a rolling that runs (a stalled one waits for ever: busy ledger, never stable)
+                        let done ← waitForCondition s!"the rolling goes on: a later handover of {p.master.name} completes (deadline 600 s from the cut's removal)" 600 (pollMs := 3000) do
+                          let l ← kubectlLogs nOp ns 30000
+                          let afterClose := ((l.splitOn closeKey).drop 1).headD ""
+                          return containsSubstr afterClose "HANDOVER p0 done"
+                        let lAll ← kubectlLogs nOp ns 30000
+                        let tDone ← IO.monoMsNow
+                        for x in (lAll.splitOn "\n").filter (fun x => containsSubstr x "HANDOVER" || containsSubstr x "ROLLING") do c.art "operator-new-leader.txt" x
+                        c.event s!"later handover done={done} ({(tDone - tLead) / 1000} s after the new operator led)"
+                        if !closed then
+                          checkFail := some s!"the new leader never logged the close of the orphaned aborted entry ('{closeKey} ... is not retried') within 180 s: the rolling stalls (see operator-new-leader.txt)"
+                        else if !containsSubstr closeLine "(attempt 1:" then
+                          checkFail := some s!"the closed entry is not the first attempt's (the old process retried before it went): {closeLine.take 300}"
+                        if !done then
+                          checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ "no later handover of the master completed within 600 s after the cut was removed (the rolling is stalled)")
+                        opDetail := s!"rolling planned the handover; aborted on Th and rolled back; operator restarted under the cut; orphaned entry closed={closed}; later handover done={done}"
+      | other => opOk := false; opDetail := s!"expected exactly one operator pod, saw {other}"
     | .deleteMasterLeaseTakeover =>
       let opPodOf := fun (_ : Unit) => do
         match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.name}"] with
@@ -853,7 +975,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
               opDetail := s!"delete accepted; lease taken mid-handover; old leader stopped and exited; handover finished by the next leader={done}"
       | other => opOk := false; opDetail := s!"expected exactly one operator pod, saw {other}"
     c.event s!"operation: ok={opOk} {opDetail}"
-    if opOk && (op == .rollingRestart || op == .rollBoth) then
+    if opOk && (op == .rollingRestart || op == .rollBoth || op == .rollingAbortRestart) then
       let ok ← kubectlRolloutStatus s!"statefulset/{c.cfg.name}-nodes" ns 900
       if !ok then opOk := false; opDetail := opDetail ++ "; statefulset rollout did not complete within 900 s"
       c.event s!"statefulset rollout complete={ok}"
@@ -897,7 +1019,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
       | _, _ => false
     let (moved, movedDetail) := match op with
       | .deleteMaster | .deleteMasterSaveFail | .deleteMasterAbortRetry | .deleteMasterRollbackLoss | .deleteMasterLeaseTakeover | .deleteMasterObserveFail => (uidChanged p.master.name, s!"master pod {p.master.name} replaced={uidChanged p.master.name}")
-      | .rollingRestart | .rollBoth | .helmUpgrade =>
+      | .rollingRestart | .rollBoth | .rollingAbortRestart | .helmUpgrade =>
         let all := before.all fun (b : PodRow) => uidChanged b.name
         (all, s!"every pod replaced={all} ({before.map fun (b : PodRow) => (b.name, uidChanged b.name)})")
       | .cordonMaster | .cordonReplica =>
@@ -981,7 +1103,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     -- is no ordinary switch: the scenarios that bound the window must show none
     let halted := (opLog.splitOn "\n").filter fun l => containsSubstr l "HANDOVER" && containsSubstr l "HALTED"
     c.event s!"HALTED handover lines in the operator log: {halted.length}"
-    if absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss
+    if absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss && op != .rollingAbortRestart
         && !halted.isEmpty then
       checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the handover was HALTED ({halted.length} line(s), first: {(halted.head?.getD "").take 300})")
     let newM := (← c.roles).bind (·.1)
@@ -1053,8 +1175,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                            errorsAllowed := op == SwitchOp.deleteMasterLeaseTakeover,
                            errorBound := if errorBound.isNone && v1Refused then some abortNoV1Bound else errorBound,
                            absent, absentRequired := op == .deleteMaster || op == .rollingRestart || op == .drainMaster,
-                           absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss,
-                           absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover,
+                           absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss && op != .rollingAbortRestart,
+                           absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .rollingAbortRestart,
                            absentBoundMs := absentBound.getD (absentBoundMs c.cfg) }
     c.art "report.txt" (o.svc.summary "svc")
     c.art "report.txt" (o.peer.summary "peer")
@@ -2286,6 +2408,7 @@ def Scenario.slug : Scenario → String
   | .op .deleteMasterRollbackLoss => "rollbackloss"
   | .op .deleteMasterLeaseTakeover => "leasetakeover"
   | .op .deleteMasterObserveFail => "observefail"
+  | .op .rollingAbortRestart => "rolling-abort-restart"
   | .op .helmUpgrade => "helm-upgrade"
   | .op .cordonMaster => "cordon-master"
   | .op .cordonReplica => "cordon-replica"
@@ -2316,6 +2439,7 @@ def Scenario.title : Scenario → String
   | .op .deleteMasterRollbackLoss => "(S8b) S8 with the operator's pass ended right after the rollback map V1′ is published (a lost lease or failed API call there, test seam), under a client-like load: the rollback still completes and the retry finishes the switch; the master-absent window of the rollback is closed once by the resuming pass (one open, one close, 0 unclosed, below W); 0 write errors, 0 missing"
   | .op .deleteMasterSaveFail => "(S7) kubectl delete pod of the MASTER while the operator cannot save its handover ledger, then an operator restart, under a client-like load: no handover map before its phase is saved; the new operator completes the switch; 0 write errors, 0 missing"
   | .op .deleteMasterObserveFail => "(S11) kubectl delete pod of the MASTER while the operator's handover step cannot read the pods (the FSM can), under a client-like load: the one-map drain does not take the master and nothing is promoted while it lasts; once readable, the ordered handover completes the switch; 0 write errors, 0 missing"
+  | .op .rollingAbortRestart => "(S12) rolling restart of the StatefulSet while the old master is cut from its successor, under a client-like load: the rolling's handover of the master aborts on Th and rolls back, the operator restarts (the plan of the handover dies with the process) and the cut is removed once the new operator leads; the new operator closes the orphaned aborted entry ('is not retried') so that the rolling goes on, hands the master over by a later handover and completes within the deadline; 0 write errors, 0 acknowledged writes missing"
   | .op .helmUpgrade => "(H1) REAL helm upgrade of a release installed from the chart with the StatefulSet's RollingUpdate (an older release) to this chart (OnDelete) with a pod template change, under a client-like load: the StatefulSet controller replaces no pod; the operator replaces every pod one at a time, the master after its ordered handover; 0 write errors, 0 missing"
   | .op .deleteMasterLeaseTakeover => "(S10) kubectl delete pod of the MASTER while it is cut from its successor, and the operator's lease taken by another identity mid-handover, under a client-like load: the old leader stops the pass (no FSM step, rolling or send) and exits; the next leader finishes the handover from its ledger; 0 acknowledged writes missing (write errors reported: the operator is away longer than the clients' wait, approved category (a))"
   | .op .cordonMaster => "(C1) kubectl cordon + drain of the MASTER's worker with the node guard and the cordon move under a client-like load: the master is handed over, the pod leaves the clients' Service, the drain's evictions are held until the move releases it, the pod is recreated on another worker; 0 write errors, 0 missing"
@@ -2654,6 +2778,9 @@ private def scenarioSuite (sc : Scenario) (st : SwitchStorage) : TestSuite :=
       { cfg0 with operatorEnv := [("FLARE_TEST_HANDOVER_SAVE_FAIL_FILE", saveFailFile)], drainSeconds := 180 }
     else if sc == .op .deleteMasterRollbackLoss then
       { cfg0 with operatorEnv := [("FLARE_TEST_HANDOVER_RB_EXIT_FILE", rbExitFile)], nodeGuard := true }
+    -- S12: the handover step is held (pods-read seam) until the cut is in place
+    else if sc == .op .rollingAbortRestart then
+      { cfg0 with operatorEnv := [("FLARE_TEST_HANDOVER_PODS_FAIL_FILE", podsFailFile)] }
     -- S9: three attempts (Th + rollback + retry delay each) outlast 60 s
     else if sc == .abortExhaust || sc == .op .deleteMasterLeaseTakeover then { cfg0 with drainSeconds := 180 }
     else if sc == .nodeGuard then { cfg0 with nodeGuard := true }
@@ -3613,6 +3740,8 @@ def switchSuites : List TestSuite :=
     -- local volume, reseed when only another zone has a free node
     ++ [scenarioSuite .cordonKeepZone .pvcZone, scenarioSuite .cordonZoneHold .pvcZone,
         scenarioSuite .cordonPinned .pvcStatic, scenarioSuite .cordonReseed .pvcZoneDyn]
+    -- the aborted rolling handover whose plan was lost with an operator restart (one suite, PVC on local-path)
+    ++ [scenarioSuite (.op .rollingAbortRestart) .pvcLocal]
     ++ [continuationSwitchSuite, continuationCordonSuite, continuationLoadSuite, continuationLoadDelayedSuite, continuationLoadRestartSuite, continuationLoadExpiredSuite, continuationLoadDroppedSuite, prewarmMemoryFloorSuite] ++ continuationLoadStatusFailSuites ++ continuationLoadCrashSuites ++ [continuationLoadHintReplacedSuite]
 
 end FlareOperator.E2E.Tests.NodeOpsSwitch

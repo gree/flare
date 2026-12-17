@@ -5,6 +5,7 @@
 import FlareOperator.E2E.AbsentWindow
 import FlareOperator.E2E.LoadWriter
 import FlareOperator.StateMachine.Handover
+import FlareOperator.StateMachine.HandoverDrive
 
 namespace FlareOperator.UnitTestsAbsentWindow
 
@@ -29,6 +30,46 @@ private def lines (ls : List String) : String := "\n".intercalate ls
 
 private def bound : Nat := 10000
 private def verdict (sc : Scan) : Option String := violation sc bound true true true
+
+/-- An aborted, retryable entry nobody retries (`orphanedRetry`): the rolling
+    handover whose plan was lost with a restart kept the ledger non-empty and
+    rolling waited for ever. -/
+private def orphanResults : List (String × Bool) := Id.run do
+  let mut r : List (String × Bool) := []
+  let cfgR : Config := {}
+  -- attempt 1 aborted at 1000 after its rollback V1' (vBack), window closed
+  let eOrph : Entry := { partition := 0, oldMaster := "m", oldUid := "um", successor := "s", phase := .aborted,
+                         v1 := some 43, vBack := some 44, rbWindowClosed := true, phaseMs := 1000, attempt := 1,
+                         demotedMs := 900 }
+  let tAfter := 1000 + cfgR.retryDelayMs
+  r := r ++ [("orphaned retry: an aborted retryable entry, not Terminating, not planned, no cordon move: closed after the retry delay, and nothing holds its old master",
+              orphanedRetry cfgR eOrph false false false tAfter
+                && drainHeldKeys { entries := ([eOrph].filter fun x => !orphanedRetry cfgR x false false false tAfter) } cfgR == []
+                && drainHeldKeys { entries := [eOrph] } cfgR == ["m"])]
+  r := r ++ [("orphaned retry: not before the retry delay",
+              !orphanedRetry cfgR eOrph false false false (tAfter - 1))]
+  r := r ++ [("orphaned retry: a Terminating old master is retried, not closed",
+              !orphanedRetry cfgR eOrph true false false tAfter && retryDue cfgR (some eOrph) "m" "um" tAfter)]
+  r := r ++ [("orphaned retry: a planned handover is retried, not closed",
+              !orphanedRetry cfgR eOrph false true false tAfter)]
+  r := r ++ [("orphaned retry: a cordon move's aborted handover is the move's to retry (it counts the attempts), not closed",
+              !orphanedRetry cfgR eOrph false false true tAfter)]
+  r := r ++ [("orphaned retry: an open rollback window is closed by the step first; only a closed one lets the entry go",
+              !orphanedRetry cfgR { eOrph with rbWindowClosed := false } false false false tAfter
+                && orphanedRetry cfgR eOrph false false false tAfter)]
+  r := r ++ [("orphaned retry: an entry in progress, or with its attempts used up (the drain's), is not an orphaned retry",
+              !orphanedRetry cfgR { eOrph with phase := .requested } false false false tAfter
+                && !orphanedRetry cfgR { eOrph with phase := .promoting } false false false tAfter
+                && !orphanedRetry cfgR { eOrph with attempt := cfgR.maxAttempts } false false false tAfter)]
+  -- continuation on: the previous attempt's pending record must be unable to meet a new attempt
+  let cfgC : Config := { continuation := true }
+  let tPend := eOrph.demotedMs + cfgC.handoverMs + cfgC.pendingGraceMs
+  r := r ++ [("orphaned retry (continuation): closed only once the aborted attempt's pending record has expired (a new attempt 1 must not meet it as another_pending)",
+              orphanedRetry cfgC eOrph false false false tAfter
+                && !HandoverDrive.nextAttemptMayStart cfgC eOrph false tAfter
+                && HandoverDrive.nextAttemptMayStart cfgC eOrph false tPend
+                && HandoverDrive.nextAttemptMayStart cfgC { eOrph with v1 := none } false tAfter)]
+  return r
 
 def results : List (String × Bool) := Id.run do
   let mut r : List (String × Bool) := []
@@ -279,6 +320,6 @@ def results : List (String × Bool) := Id.run do
                 && linesSince "2026-12-16T15:37:35Z" "2026-12-16T15:37:35Z a b" == "a b"
                 && linesSince "2026-12-16T15:37:35.000000001Z" "2026-12-16T15:37:35Z a" == ""
                 && linesSince "bad" "2026-12-16T15:37:35Z a" == "")]
-  return r
+  return r ++ orphanResults
 
 end FlareOperator.UnitTestsAbsentWindow

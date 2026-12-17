@@ -1014,15 +1014,16 @@ def setupDial : IO Unit := do
   discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
   registrationFailed.set false
 
-/-- T12: a seed longer than the control connection's read deadline completes (the deadline is 20 s here by the seam;
-    in production 1 h). The standby is silent on the control connection while it receives, so without the fix the
+/-- T12: a seed longer than the control connection's read deadline completes (the deadline is 10 s here by the seam;
+    in production 1 h). The throttle (8 KB/s) makes the seed several times the deadline: at 16 KB/s against 20 s the
+    seed of this data set took 21.7 s, under twice the deadline (E2E 49987590508: precondition not met). The standby is silent on the control connection while it receives, so without the fix the
     master ends the session at the deadline and the seed starts over. -/
 private def t12 : IO TestResult := do
   let c := ctx "t12-seed-longer-than-the-session-read-deadline"
   if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
   if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
-  let deadlineMs : Nat := 20000
-  discard <| sx "printf 'snapshot_bwlimit_kbps = 16\\n' > /data/conf.extra"
+  let deadlineMs : Nat := 10000
+  discard <| sx "printf 'snapshot_bwlimit_kbps = 8\\n' > /data/conf.extra"
   discard <| restartStandby
   if !(← waitFollowing "the standby following with the throttle" 300) then
     discard <| sx "rm -f /data/conf.extra"

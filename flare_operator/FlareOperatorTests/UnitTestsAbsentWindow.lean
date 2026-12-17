@@ -320,6 +320,26 @@ def results : List (String × Bool) := Id.run do
                 && linesSince "2026-12-16T15:37:35Z" "2026-12-16T15:37:35Z a b" == "a b"
                 && linesSince "2026-12-16T15:37:35.000000001Z" "2026-12-16T15:37:35Z a" == ""
                 && linesSince "bad" "2026-12-16T15:37:35Z a" == "")]
+  -- S12: the old leader's log (read before its pod is deleted), then the new leader's; each process has its own `since start`
+  let oldClosed := lines [opens 0 5000, phase 0 5100 "draining" "aborted", rb 0 7000]
+  let oldOpen := lines [opens 0 5000, phase 0 5100 "draining" "aborted"]
+  let newLater := lines [opens 0 300, v2 0 2300, phase 0 2400 "promoting" "done"]
+  let newSlow := lines [opens 0 300, v2 0 20300]
+  let hardW := fun (sc : Scan) => violation sc 10000 false true false (some 20000)
+  let joined := scan (lines [oldClosed, newLater])
+  r := r ++ [("S12 two-process log: the rollback window opened by the old leader is closed by it, the later handover's window opened and closed by the new leader: 2 closed, 0 unclosed, below W",
+              joined.windows == [{ partition := "0", ms := 2000, kind := .rollback }, { partition := "0", ms := 2000, kind := .v2 }]
+                && joined.unclosed.isEmpty && joined.opened == 2 && joined.strayCloses == 0 && (hardW joined).isNone)
+    , ("S12 two-process log: a rollback window left open by the old leader is UNCLOSED (the new leader's open is not its close), the pairing check fails",
+              let sc := scan (lines [oldOpen, newLater])
+              sc.unclosed == [("0", 5000)] && sc.windows.length == 1 && (hardW sc).any (containsSubstr · "UNCLOSED"))
+    , ("S12 two-process log: the old leader's log alone (no new leader's) leaves a rollback window it never saw closed UNCLOSED, and the new leader's log alone leaves the rollback window unseen",
+              (hardW (scan oldOpen)).any (containsSubstr · "UNCLOSED") && (scan newLater).windows.all (·.kind != .rollback))
+    , ("S12 two-process log: a window of the new leader that reaches W fails the joined check",
+              (hardW (scan (lines [oldClosed, newSlow]))).any (containsSubstr · "reaches W"))
+    , ("S12 two-process log: the old pass's rollback window closed by the new leader's resumed close line counts as closed",
+              let sc := scan (lines [oldOpen, rbResumed 0, newLater])
+              sc.unclosed.isEmpty && sc.windows.map (·.kind) == [.rollbackResumed, .v2])]
   return r ++ orphanResults
 
 end FlareOperator.UnitTestsAbsentWindow

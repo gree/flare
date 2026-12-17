@@ -532,6 +532,19 @@ inline int next_dial_delay_ms(int failures, int interval_ms) {
 	return d > kDialBackoffCapMs ? kDialBackoffCapMs : static_cast<int>(d);
 }
 
+/**
+ *	The control connection's read ended without a request (parse_server gave NULL). Does the session go on?
+ *	The connection's errno says why: -1 = the read deadline passed with nothing said (the standby is silent by
+ *	design while it receives a snapshot on its second connection); -2 = the peer closed; anything else = an error.
+ *	Only a silent deadline with a snapshot of this session in flight and the connection still open keeps the
+ *	session: a closed or broken connection (TCP keepalive finds a dead peer) and an idle session with no snapshot
+ *	still end it.
+ */
+static const int kReadTimedOutErrno = -1;
+inline bool session_survives_read_end(int conn_errno, int snap_threads, bool connection_open) {
+	return conn_errno == kReadTimedOutErrno && snap_threads > 0 && connection_open;
+}
+
 struct target {
 	std::string	host;
 	int			port;

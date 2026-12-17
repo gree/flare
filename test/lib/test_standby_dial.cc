@@ -173,6 +173,20 @@ namespace test_standby_dial {
 		cut_assert_equal_int(100, dial::next_dial_delay_ms(1, 1));			// and below 100 ms is raised
 	}
 
+	// a read deadline with a snapshot in flight keeps the session; EOF, an error and an idle session end it
+	void test_session_survives_a_read_timeout_only_while_a_snapshot_is_in_flight()
+	{
+		cut_assert_true(dial::session_survives_read_end(-1, 1, true));		// silent standby, snapshot running
+		cut_assert_true(dial::session_survives_read_end(-1, 2, true));
+		cut_assert_false(dial::session_survives_read_end(-1, 0, true));		// no snapshot: the deadline still ends it
+		cut_assert_false(dial::session_survives_read_end(-2, 1, true));		// the peer closed (EOF)
+		cut_assert_false(dial::session_survives_read_end(-3, 1, true));		// a total deadline
+		cut_assert_false(dial::session_survives_read_end(104, 1, true));		// ECONNRESET
+		cut_assert_false(dial::session_survives_read_end(110, 1, true));		// ETIMEDOUT (keepalive found a dead peer)
+		cut_assert_false(dial::session_survives_read_end(-1, 1, false));		// closed
+		cut_assert_false(dial::session_survives_read_end(0, 1, true));
+	}
+
 	// only the current partition master dials; a demotion or a removed target ends it
 	void test_dial_is_wanted_only_for_a_master_with_a_configured_target()
 	{

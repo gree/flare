@@ -81,6 +81,7 @@ open FlareOperator.Kubectl
 
 private def closeDelayFile : String := "/tmp/dial-close-delay"
 private def snapDelayFile : String := "/tmp/dial-snap-delay"
+private def sessionReadFile : String := "/tmp/dial-session-read-ms"
 
 def cfg : ClusterConfig :=
   { name := "waldial", «namespace» := "flare-wal-standby-dial", partitions := 2, replicas := 3,
@@ -92,6 +93,7 @@ def cfg : ClusterConfig :=
     nodeGuard := true,
     flaredEnv := [("FLARE_TEST_DIAL_CLOSE_DELAY_FILE", closeDelayFile),
                   ("FLARE_TEST_DIAL_SNAPSHOT_DELAY_FILE", snapDelayFile),
+                  ("FLARE_TEST_DIAL_SESSION_READ_MS_FILE", sessionReadFile),
                   ("FLARE_TEST_DIAL_SNAPSHOT_DUP", "1")],
     -- the CR owns extra.conf (it carries externalFollower): the startup-only options must be in it too
     extraFlaredConf :=
@@ -323,6 +325,20 @@ def flaredPods : IO (List String) := getPodNames s!"cluster={cfg.name}" ns
 private def setSeam (file : String) (on : Bool) : IO Unit := do
   for p in ← flaredPods do
     discard <| kubectl ["exec", p, "-n", ns, "--", "sh", "-c", if on then s!"touch {file}" else s!"rm -f {file}"]
+
+/-- The file names the control connection's read deadline in ms (a seam); empty `ms` removes it. -/
+private def setSessionRead (ms : Option Nat) : IO Unit := do
+  for p in ← flaredPods do
+    discard <| kubectl ["exec", p, "-n", ns, "--", "sh", "-c",
+      match ms with | some v => s!"echo {v} > {sessionReadFile}" | none => s!"rm -f {sessionReadFile}"]
+
+/-- How many times the masters logged the end of a reverse-dial session, over every flared pod. -/
+private def sessionEnds : IO Nat := do
+  let mut n := 0
+  for p in ← flaredPods do
+    n := n + (((← kubectlLogs p ns 200000).splitOn "\n").filter (containsSubstr · "reverse dial to ")
+      |>.filter (containsSubstr · "the connection ended")).length
+  return n
 
 private def mountedConf (pod : String) : IO String := do
   match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", "cat /etc/flared/extra.conf"] with
@@ -998,6 +1014,45 @@ def setupDial : IO Unit := do
   discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
   registrationFailed.set false
 
+/-- T12: a seed longer than the control connection's read deadline completes (the deadline is 20 s here by the seam;
+    in production 1 h). The standby is silent on the control connection while it receives, so without the fix the
+    master ends the session at the deadline and the seed starts over. -/
+private def t12 : IO TestResult := do
+  let c := ctx "t12-seed-longer-than-the-session-read-deadline"
+  if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
+  if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
+  let deadlineMs : Nat := 20000
+  discard <| sx "printf 'snapshot_bwlimit_kbps = 16\\n' > /data/conf.extra"
+  discard <| restartStandby
+  if !(← waitFollowing "the standby following with the throttle" 300) then
+    discard <| sx "rm -f /data/conf.extra"
+    return .fail "the standby did not follow after the restart with the throttle"
+  setSessionRead (some deadlineMs)
+  let seed0 ← seedCount 0
+  let recv0 ← logCount "snapshot bootstrap: receiving"
+  let ends0 ← sessionEnds
+  let t0 ← IO.monoMsNow
+  discard <| forceReseed [0]
+  let done ← waitForCondition "the throttled seed completes and the standby follows" 900 do
+    return (← following 0) && (← seedCount 0) > seed0
+  let took := (← IO.monoMsNow) - t0
+  let ends1 ← sessionEnds
+  let recv1 ← logCount "snapshot bootstrap: receiving"
+  setSessionRead none
+  discard <| sx "rm -f /data/conf.extra"
+  discard <| restartStandby
+  if !done then
+    return .fail s!"the seed did not complete (status {(← status 0).getD "none"}); session ends in the masters' logs {ends0} -> {ends1}, receive attempts {recv1 - recv0}"
+  if took < 2 * deadlineMs then
+    return .fail (notSetUp s!"the seed took {took} ms, not longer than the {deadlineMs} ms read deadline twice: nothing was proved")
+  c.event s!"the seed took {took} ms against a {deadlineMs} ms read deadline"
+  if recv1 - recv0 != 1 then
+    return .fail s!"the snapshot was attempted {recv1 - recv0} times (expected 1: the seed must not start over)"
+  if ends1 != ends0 then
+    return .fail s!"a master logged {ends1 - ends0} session end(s) (\"the connection ended\") while the snapshot was received"
+  if !(← waitFollowing "the standby following again" 300) then return .fail "the standby did not follow after the throttle was lifted"
+  verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
+
 def onFailureDial : IO Unit := do
   dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
   for p in partitions do
@@ -1032,7 +1087,8 @@ def suite : TestSuite := {
     { name := "T8: the commit barrier: a hello adopted before the critical section drops the commit (copy, cursor, state unchanged); a hello during it waits for the commit to finish", run := watched false t8 },
     { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := watched false t9 },
     { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := watched false t10 },
-    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 }
+    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 },
+    { name := "T12: a seed longer than the control connection's read deadline (shortened by a seam) completes: one snapshot attempt, no session end on the master, the standby follows", run := watched false t12 }
   ]
 }
 

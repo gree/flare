@@ -1382,6 +1382,7 @@ private:
 		const int rc = sp->run_client();
 		const bool busy = sp->is_busy();
 		const uint64_t seq = sp->get_received_seq();
+		const int64_t carried = sp->get_received_count();
 		delete sp;
 		snap->close();
 		if (rc != 0) {
@@ -1426,7 +1427,7 @@ private:
 		}
 		test_commit_barrier("in_lock");
 		sguard.armed = false;			// the commit renames the staging directory (or removes it itself)
-		if (this->_rdb->commit_staged_snapshot(staging, seq) < 0) {
+		if (this->_rdb->commit_staged_snapshot(staging, seq, carried) < 0) {
 			sguard.armed = true;		// a refused commit leaves the directory: remove it
 			this->_set_error("seed: the snapshot commit failed");
 			return false;

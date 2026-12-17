@@ -4,6 +4,7 @@
   list of section 9, "Gate"). Called from UnitTests.run.
 -/
 import FlareOperator.StateMachine.CountGate
+import FlareOperator.E2E.Setup
 
 namespace FlareOperator.UnitTestsCountGate
 
@@ -162,6 +163,12 @@ def results : List (String × Bool) := Id.run do
       && refs.any (fun x => x.kind == "restore" && x.name == "Job/n-restore/restore")
       && refs.any (fun x => x.kind == "backup" && x.name == "Deployment/n-archive/uploader")
       && !refs.any (fun x => has x.name "n-operator"))]
+  -- the E2E's own StatefulSet carries the cluster label the gate's query selects on
+  -- (E2E 50056222643: it had none, so no template was read and the gate never opened)
+  let e2eYaml := FlareOperator.E2E.Setup.statefulSetYaml { name := "wd" }
+  let e2eMeta := ((((e2eYaml.splitOn "kind: StatefulSet").getD 1 "").splitOn "\nspec:").headD "")
+  r := r ++ [("count gate: the E2E's StatefulSet carries flare.gree.net/cluster=<cr>, the label readRefs selects on",
+    has e2eMeta "\n    flare.gree.net/cluster: wd\n" || e2eMeta.endsWith "\n    flare.gree.net/cluster: wd")]
   let mig := parseWorkloadImages (obj [("items", Json.arr #[sts])]) true
   r := r ++ [("count gate: every workload of a migration is a migration reader",
     mig.length == 2 && mig.all (·.kind == "migration"))]

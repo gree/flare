@@ -457,6 +457,8 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     c.event s!"{op.label} starts (master {p.master.name} on {p.master.node})"
     let mut opOk := true
     let mut opDetail := ""
+    -- S12: the old leader's own log (pod, `--timestamps`, whole log since the run began), read in full before its pod is deleted
+    let mut oldLeader : Option (String × String) := none
     let mut drained : Option String := none
     let mut checkFail : Option String := none
     -- an abort whose operator refused V1' (terminating old master): the writers' bound is `abortNoV1Bound`
@@ -825,8 +827,15 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                   opOk := false
                   opDetail := s!"the abort was not produced as intended (aborted from draining on Th={aborted}, rollback v{vBack} applied by both={applied}, retried by the old process before the restart={retriedBefore})"
                 else
+                  -- the old leader's windows (V1 .. V1', the rollback closed by it) are in its log alone and the pod's log goes with
+                  -- the pod: read it whole (`--tail=-1`, no line limit, from the run's start) with timestamps before the delete
+                  let oldFull ← kubectl ["logs", opPod, "-n", ns, "--timestamps", "--since-time", (runSince.take 19) ++ "Z", "--tail=-1"]
+                  match oldFull with
+                  | .ok o => oldLeader := some (opPod, AbsentWindow.linesSince runSince o)
+                  | .error _ => pure ()
                   -- the plan lives in the process: the old operator goes at once, the cut stays until the new one leads
-                  match ← kubectlLong 60 ["delete", "pod", opPod, "-n", ns, "--force", "--grace-period=0", "--wait=false"] with
+                  match ← (if oldLeader.isNone then pure (.error "the old leader's log could not be read before the delete" : Except String String)
+                           else kubectlLong 60 ["delete", "pod", opPod, "-n", ns, "--force", "--grace-period=0", "--wait=false"]) with
                   | .error e => removeCuts rules; opOk := false; opDetail := s!"the operator pod could not be deleted: {e.take 200}"
                   | .ok _ =>
                     let newOp := fun (_ : Unit) => do
@@ -1062,12 +1071,37 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
     let ips := ips0 ++ ips1 ++ ips2
     -- the master-absent window of each handover, from the operators' logs
     -- `--since-time` is whole seconds at the API: the lines are cut at `runSince` itself
-    let opLog ← match ← kubectl ["logs", "-l", s!"app={c.cfg.operatorName}", "-n", c.cfg.«namespace», "--timestamps",
-        "--since-time", (runSince.take 19) ++ "Z", "--tail=-1"] with
-      | .ok o => pure (AbsentWindow.linesSince runSince o)
-      | .error e => return .error s!"unmeasured: the operator log since {runSince} could not be read ({e})"
+    -- S12 replaces the operator mid-scenario: the old leader's log (read whole before its delete) comes first, then the
+    -- log of the pods that are not it; `AbsentWindow.scan` pairs an open of the first with its close in the second
+    let opLog ← match oldLeader with
+      | some (oldPod, oldLog) =>
+        match ← kubectl ["get", "pods", "-n", c.cfg.«namespace», "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={.items[*].metadata.name}"] with
+        | .error e => return .error s!"unmeasured: the operator pods could not be listed ({e})"
+        | .ok names =>
+          let mut acc := oldLog
+          for n in (names.trim.splitOn " ").filter (fun n => !n.isEmpty && n != oldPod) do
+            match ← kubectl ["logs", n, "-n", c.cfg.«namespace», "--timestamps", "--since-time", (runSince.take 19) ++ "Z", "--tail=-1"] with
+            | .ok o => acc := acc ++ "\n" ++ AbsentWindow.linesSince runSince o
+            | .error e => return .error s!"unmeasured: the operator log of {n} since {runSince} could not be read ({e})"
+          pure acc
+      | none =>
+        match ← kubectl ["logs", "-l", s!"app={c.cfg.operatorName}", "-n", c.cfg.«namespace», "--timestamps",
+            "--since-time", (runSince.take 19) ++ "Z", "--tail=-1"] with
+        | .ok o => pure (AbsentWindow.linesSince runSince o)
+        | .error e => return .error s!"unmeasured: the operator log since {runSince} could not be read ({e})"
     let absent := AbsentWindow.scan opLog
     c.event (absentSummary absent (absentBound.getD (absentBoundMs c.cfg)))
+    -- S12: the old leader's rollback window and the later handover's window, both seen in the joined log
+    if op == .rollingAbortRestart && opOk then
+      -- the rollback window must be MEASURED: a resumed close (a pass that did not open it) has no known length
+      -- (the scan records it as 0 ms), so it would pass W unmeasured — S12 judges the rollback window's W bound
+      let rolled := absent.windows.filter fun w => w.kind == .rollback
+      let resumed := absent.windows.filter fun w => w.kind == .rollbackResumed
+      let later := absent.windows.filter fun w => w.kind == .v2 || w.kind == .done
+      if !resumed.isEmpty then
+        checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"unmeasured: the rollback window was closed by a pass that did not open it ({resumed.length} resumed close(s)), so its length against W is not known: {absent.describe}")
+      else if rolled.isEmpty || later.isEmpty then
+        checkFail := some ((checkFail.map (· ++ "; ")).getD "" ++ s!"the joined operator log (old leader, then new leader) lacks a measured closed rollback window ({rolled.length}) or the later handover's closed window ({later.length}): {absent.describe}")
     -- the continuation's healthy window is the SHORT one: the promotion gates
     -- were decided before V1 and only the successor was read again in the
     -- window. A silent fallback to the full gates (about 1.7 s longer) must not
@@ -1176,7 +1210,7 @@ private def switchRun (c : Ctx) (op : SwitchOp) (noreplyDeletes : Bool := false)
                            errorBound := if errorBound.isNone && v1Refused then some abortNoV1Bound else errorBound,
                            absent, absentRequired := op == .deleteMaster || op == .rollingRestart || op == .drainMaster,
                            absentChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .deleteMasterAbortRetry && op != .deleteMasterRollbackLoss && op != .rollingAbortRestart,
-                           absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover && op != .rollingAbortRestart,
+                           absentPairingChecked := absentChecked && op != .deleteMasterLeaseTakeover,
                            absentBoundMs := absentBound.getD (absentBoundMs c.cfg) }
     c.art "report.txt" (o.svc.summary "svc")
     c.art "report.txt" (o.peer.summary "peer")

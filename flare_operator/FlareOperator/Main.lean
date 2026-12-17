@@ -201,6 +201,9 @@ private def runRolling (crName ns : String) (stateRef : IO.Ref FlareClusterState
 
 /-- keys the move holds out of assignment, as of the last pass -/
 initialize nodeMoveLedgerCacheRef : IO.Ref NodeMove.Ledger ← IO.mkRef {}
+/-- the move record was read by a pass of this leadership (the cache above is
+    this process's, not an empty one from before the first read) -/
+initialize nodeMoveCacheLoadedRef : IO.Ref Bool ← IO.mkRef false
 initialize nodeMoveHeldRef : IO.Ref (List String) ← IO.mkRef []
 /-- pod → (total_connections, operator probes to the pod, mono ms of the last
     increase not explained by the operator's own probes) -/
@@ -637,6 +640,7 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
   let heldNow := final.heldKeys
   nodeMoveHeldRef.set heldNow
   nodeMoveLedgerCacheRef.set final
+  nodeMoveCacheLoadedRef.set true
   metrics.cordonMovesActive.set (final.moves.filter (!·.finished)).length.toFloat
   metrics.cordonMoveHeld.set (if final.moves.any (fun m => !m.finished && m.held) then 1.0 else 0.0)
   metrics.cordonMovesStuck.set final.stuckMoves.length.toFloat
@@ -4349,6 +4353,12 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
       finally
         handoverProvenRef.set []
       pure !(← promotionAbortedRef.get)
+  -- the old masters an unfinished cordon move owns (it retries its own aborted
+  -- handover); unknown until a pass of this leadership read the move record
+  let moveOwners ← if !(← nodeReplacementEnabled) then pure (some [])
+    else if ← nodeMoveCacheLoadedRef.get then
+      pure (some (((← nodeMoveLedgerCacheRef.get).moves.filter (!·.finished)).map fun m => (m.key, m.podUid)))
+    else pure none
   let handoverHeld ← runHandovers crName ns stateRef (← ledgerRef.get)
     (fun caller why => publishLiveMap stateRef pendingBroadcastRef metrics leaseName identity crName ns caller why true)
     (fun proven ucs => commitWith false none proven ucs)
@@ -4369,6 +4379,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
       | .fastRereadWith ucs read => do
         windowFastCommit stateRef ucs (← crdRef.get).spec.readBalance [] (← followRef.get).classified.readWithheld ns (recheck := true) (pre := some read)
       | .drop p succ => do windowDropPrecommit ns p succ; pure true)
+    moveOwners
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"
     return
@@ -6025,6 +6036,7 @@ def main (args : List String) : IO Unit := do
   -- by detectDeadNodes regardless of the grace period.
   let graceCyclesRef ← IO.mkRef (1 : Nat)
   leaderSinceMsRef.set (← IO.monoMsNow)
+  nodeMoveCacheLoadedRef.set false
   let prepareCyclesRef ← IO.mkRef ([] : List (String × Nat))
   let unreadyCyclesRef ← IO.mkRef ([] : List (String × Nat))
   let podKeysRef ← IO.mkRef ([] : List String)

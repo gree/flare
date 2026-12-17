@@ -810,6 +810,7 @@ def faultInjectionSuites : List (String × String) :=
   , ("observefail", "S11: the operator's observation (API) is made to fail")
   , ("abortexhaust", "S9: the master is cut from its replica and the aborts are used up")
   , ("gate", "S5: the master is cut from its replica and deleted")
+  , ("rolling-abort-restart", "S12: the master is cut from its successor during the rolling's handover (aborted on purpose) and the operator is restarted")
     -- the handover-window suites (HandoverWindowE2E; `c.test` is `hw-<slug>`, no `s-` prefix)
   , ("hw-sf0-before-fence-report", "S-F0: the operator leader is stopped before fence_report and a second leader takes over")
   , ("hw-sf0-before-seal", "S-F0: the operator leader is stopped after the fence, before the seal, and a second leader takes over")

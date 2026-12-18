@@ -63,6 +63,7 @@ import FlareOperatorTests.UnitTestsLeaseView
 import FlareOperatorTests.UnitTestsLeaseViewWindow
 import FlareOperatorTests.UnitTestsNotReadyRejoin
 import FlareOperatorTests.UnitTestsCasToken
+import FlareOperatorTests.UnitTestsPerfRound
 import FlareOperatorTests.UnitTestsHandoverWindowProto
 import FlareOperatorTests.UnitTestsPlaceholderDrain
 import FlareOperatorTests.UnitTestsTakeoverBeforeV1
@@ -126,6 +127,8 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in ← FlareOperator.UnitTestsCasToken.resultsIO do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsPerfRound.results do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsHandoverWindowProto.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsPlaceholderDrain.results do
@@ -166,6 +169,7 @@ def run : IO UInt32 := do
     check ctx name ok
   checkApplyStdin ctx
   checkLoadWriterProgram ctx
+  checkLoadWriterMix ctx
   checkObserve ctx
   checkRequestResolve ctx
   checkGate ctx

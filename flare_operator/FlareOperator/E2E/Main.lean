@@ -47,6 +47,7 @@ import FlareOperator.E2E.Tests.PrepareEvidence
 import FlareOperator.E2E.Tests.NativeMetrics
 import FlareOperator.E2E.Tests.BlueGreenMigration
 import FlareOperator.E2E.Tests.VisibilityBench
+import FlareOperator.E2E.Tests.PerfCompare
 import FlareOperator.E2E.Tests.SnapshotPushSeed
 import FlareOperator.E2E.Tests.SnapshotPushTailFailClosed
 import FlareOperator.E2E.Tests.ReadBalance
@@ -169,6 +170,7 @@ def main (args : List String) : IO UInt32 :=
     Tests.ContinuousReplicationLimits.lagHoldUnreadableSuite,
     Tests.ContinuousReplicationLimits.repairLedgerSuite,
     Tests.VisibilityBench.visibilityBenchSuite,
+    Tests.PerfCompare.suite,
     Tests.ContinuousReplicationLimits.clusterInitSuite,
     Tests.ContinuousReplicationLimits.scaleSuite,
     Tests.ContinuousReplicationLimits.sustainedSuite,

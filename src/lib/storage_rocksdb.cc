@@ -232,6 +232,7 @@ storage_rocksdb::storage_rocksdb(
 	pthread_rwlock_init(&this->_mutex_master_id, NULL);
 	pthread_mutex_init(&this->_mutex_rebuild_status, NULL);
 	pthread_mutex_init(&this->_mutex_wal_pin, NULL);
+	pthread_mutex_init(&this->_mutex_wal_tails, NULL);
 	pthread_mutex_init(&this->_mutex_switch_unresolved, NULL);
 	pthread_mutex_init(&this->_mutex_user_write_state, NULL);
 	pthread_mutex_init(&this->_mutex_blob_gc_last_error, NULL);
@@ -271,6 +272,7 @@ storage_rocksdb::~storage_rocksdb() {
 	pthread_rwlock_destroy(&this->_mutex_generations);
 	pthread_mutex_destroy(&this->_tomb_count_mutex);
 	pthread_mutex_destroy(&this->_tomb_live_mutex);
+	pthread_mutex_destroy(&this->_mutex_wal_tails);
 	pthread_mutex_destroy(&this->_mutex_wal_pin);
 	pthread_mutex_destroy(&this->_resync_failure_mutex);
 	pthread_mutex_destroy(&this->_mutex_blob_gc_last_error);
@@ -2447,6 +2449,8 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 }
 
 void storage_rocksdb::_close_db() {
+	// kept WAL iterators belong to the handle: gone before it
+	this->_wal_tail_drop_all();
 	__atomic_store_n(&this->_user_write_known_db, static_cast<rocksdb::DB*>(NULL), __ATOMIC_RELEASE);
 	if (this->_db != NULL) {
 		// the live count describes this copy: unknown until the next seed
@@ -5125,6 +5129,8 @@ struct archived_wal {
 }	// anonymous namespace
 
 int storage_rocksdb::wal_pin_tick(uint64_t now_ms) {
+	// idle kept WAL tail iterators pin WAL files: release them on time
+	this->_wal_tail_sweep();
 	if (this->_staging) {
 		return 0;
 	}
@@ -7609,7 +7615,7 @@ uint64_t storage_rocksdb::get_latest_sequence_number() {
 
 int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
 		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through,
-		uint64_t max_batch_bytes, wal_read_stats* stats) {
+		uint64_t max_batch_bytes, wal_read_stats* stats, bool tail_reuse) {
 	if (more != NULL) {
 		*more = false;
 	}
@@ -7627,20 +7633,63 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 	if (this->_db == NULL) {
 		return -1;
 	}
-	// Use RocksDB's GetUpdatesSince for WAL-based replication
-	std::unique_ptr<rocksdb::TransactionLogIterator> iter;
-	rocksdb::Status status = this->_db->GetUpdatesSince(seq_number, &iter);
+	return this->_get_updates_since_locked(seq_number, updates, max_batches, max_bytes, more, applied_through,
+		max_batch_bytes, stats, tail_reuse && applied_through == seq_number && seq_number > 0);
+}
 
-	if (!status.ok()) {
-		if (status.IsNotFound()) {
-			log_warning("LSN %llu not found (purged from WAL)", seq_number);
-			return ERR_LSN_PURGED;
+// get_updates_since with the whole-lock held for read and _db set.
+// reuse: try a kept tail iterator first (see get_updates_since).
+int storage_rocksdb::_get_updates_since_locked(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
+		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through,
+		uint64_t max_batch_bytes, wal_read_stats* stats, bool reuse) {
+	std::unique_ptr<rocksdb::TransactionLogIterator> iter;
+	bool reused = false;
+	if (reuse) {
+		wal_tail kept;
+		if (this->_wal_tail_take(seq_number, kept)) {
+			reused = true;
+			iter = std::move(kept.it);
+			if (!kept.pending) {
+				// it stood at the end of what it read: go on from there
+				iter->Next();
+			}
 		}
-		log_err("GetUpdatesSince failed: %s", status.ToString().c_str());
-		return ERR_LSN_INVALID;
+	}
+	if (!reused) {
+		// Use RocksDB's GetUpdatesSince for WAL-based replication
+		rocksdb::Status status = this->_db->GetUpdatesSince(seq_number, &iter);
+
+		if (!status.ok()) {
+			if (status.IsNotFound()) {
+				log_warning("LSN %llu not found (purged from WAL)", seq_number);
+				return ERR_LSN_PURGED;
+			}
+			log_err("GetUpdatesSince failed: %s", status.ToString().c_str());
+			return ERR_LSN_INVALID;
+		}
+		if (reuse) {
+			__atomic_add_fetch(&this->_wal_tail_fresh, 1, __ATOMIC_RELAXED);
+		}
 	}
 
+	// the last sequence the iterator passed (returned or skipped) and whether it stands on a batch not taken
+	uint64_t through = 0;
+	bool pending = false;
+	bool first_seen = false;
+	bool mismatch = false;
+	bool keep = true;
 	uint64_t bytes = 0;
+	// A kept iterator may stop short of the end of the log (its reader pauses
+	// at the end of the part of the file it had read, and goes on at its next
+	// step): what the log held when the read began is the target, and the
+	// iterator is stepped on until it is reached (a few times at most).
+	const uint64_t target = reused ? this->_db->GetLatestSequenceNumber() : 0;
+	if (reused) {
+		through = seq_number;
+	}
+	int stalled = 0;
+	for (;;) {
+	const uint64_t through_before = through;
 	while (iter->Valid()) {
 		if ((max_batches > 0 && updates.size() >= max_batches)
 				|| (max_bytes > 0 && bytes >= max_bytes)) {
@@ -7650,9 +7699,19 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 			if (more != NULL) {
 				*more = true;
 			}
+			pending = through > 0;
 			break;
 		}
 		rocksdb::BatchResult batch = iter->GetBatch();
+		if (reused && !first_seen) {
+			// a kept iterator goes on from the position it was asked for: its
+			// first batch is the very next one, or it is not trusted
+			first_seen = true;
+			if (batch.sequence != applied_through + 1) {
+				mismatch = true;
+				break;
+			}
+		}
 		// A batch whose last sequence is at or before applied_through is one
 		// the reader already holds: skip it without spending the bounds on
 		// it. pf-dev 2026-10-14: a 26.8 MB batch at the follower's position
@@ -7660,6 +7719,7 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 		// it was ever sent.
 		if (applied_through > 0
 				&& batch.sequence + batch.writeBatchPtr->Count() <= applied_through + 1) {
+			through = batch.sequence + batch.writeBatchPtr->Count() - 1;
 			iter->Next();
 			continue;
 		}
@@ -7673,6 +7733,9 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 			if (more != NULL) {
 				*more = true;
 			}
+			// the iterator handed this batch over (GetBatch gives it up once):
+			// it cannot give it again, so this iterator is not kept
+			keep = false;
 			break;
 		}
 		if (stats != NULL && bytes + batch_bytes > stats->peak_held_bytes) {
@@ -7687,8 +7750,18 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 		bytes += batch_bytes;
 		// Take the batch the iterator materialised by move (it is ours: GetBatch
 		// hands over its unique_ptr), so no second copy of it is made.
+		const uint64_t batch_last = batch.sequence + batch.writeBatchPtr->Count() - 1;
 		updates.push_back(std::make_pair(batch.sequence, std::move(*batch.writeBatchPtr)));
+		through = batch_last;
 		iter->Next();
+	}
+	// stepped on while each step brings something; two that bring nothing end it
+	stalled = through == through_before ? stalled + 1 : 0;
+	if (!(reused && !pending && !mismatch && through < target && stalled < 2
+			&& (iter->status().ok() || iter->status().IsTryAgain()))) {
+		break;
+	}
+	iter->Next();
 	}
 
 	// The loop also ends when the iterator cannot go on: a hole in the
@@ -7701,6 +7774,28 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 	// request would only run into the same hole, and a caller that passes no
 	// `more` (the snapshot push tail) could not tell a short slice from the
 	// complete one. Nothing read is kept on this return path.
+	if (reused) {
+		// A kept iterator is only ever a shortcut: one that ended in an error,
+		// or stopped short of what the log held when the read began (the WAL
+		// switched files, and it holds the files it was made with), is not believed; the read
+		// is made again with a fresh iterator, as without reuse.
+		const bool bad = mismatch || !iter->Valid() && !iter->status().ok() && !iter->status().IsTryAgain();
+		const bool stale = !pending && keep && !mismatch && through < target;
+		if (bad || stale) {
+			updates.clear();
+			if (more != NULL) {
+				*more = false;
+			}
+			if (stats != NULL) {
+				stats->kept_bytes = 0;
+			}
+			iter.reset();
+			return this->_get_updates_since_locked(seq_number, updates, max_batches, max_bytes, more, applied_through,
+				max_batch_bytes, stats, false);
+		}
+		__atomic_add_fetch(&this->_wal_tail_reused, 1, __ATOMIC_RELAXED);
+	}
+
 	if (!iter->Valid()) {
 		const rocksdb::Status end = iter->status();
 		// TryAgain ("Create a new iterator to fetch the new tail") is how RocksDB
@@ -7725,7 +7820,86 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 	if (stats != NULL) {
 		stats->kept_bytes = bytes;
 	}
+	if (reuse && keep && through > 0 && (pending || !iter->Valid())) {
+		// keep the iterator for the next poll of this follower (a valid one that
+		// is not pending cannot occur here: the loop only ends on a bound, an
+		// invalid iterator or a return)
+		wal_tail t;
+		t.it = std::move(iter);
+		t.through = through;
+		t.pending = pending;
+		this->_wal_tail_put(t);
+	}
 	return 0;
+}
+
+namespace {
+uint64_t wal_tail_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+}
+
+// take the kept iterator that stands at `through` (the caller owns it until it
+// puts it back); idle ones are dropped here
+bool storage_rocksdb::_wal_tail_take(uint64_t through, wal_tail& out) {
+	const uint64_t now = wal_tail_now_ms();
+	bool found = false;
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	for (size_t i = 0; i < this->_wal_tails.size();) {
+		if (now > this->_wal_tails[i].used_ms + this->_wal_tail_idle_ms) {
+			this->_wal_tails.erase(this->_wal_tails.begin() + i);
+			continue;
+		}
+		if (!found && this->_wal_tails[i].through == through) {
+			out.it = std::move(this->_wal_tails[i].it);
+			out.through = this->_wal_tails[i].through;
+			out.pending = this->_wal_tails[i].pending;
+			this->_wal_tails.erase(this->_wal_tails.begin() + i);
+			found = true;
+			continue;
+		}
+		i++;
+	}
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
+	return found;
+}
+
+void storage_rocksdb::_wal_tail_put(wal_tail& t) {
+	t.used_ms = wal_tail_now_ms();
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	if (this->_wal_tails.size() >= wal_tail_max) {
+		this->_wal_tails.erase(this->_wal_tails.begin());	// the oldest
+	}
+	this->_wal_tails.push_back(std::move(t));
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
+}
+
+// release the kept iterators idle past the limit, whether or not a poll comes.
+// Takes only _mutex_wal_tails (a leaf lock: no wholelock, no DB call), and an
+// iterator a read is using is not in the list (take moved it out), so none is
+// destroyed under a reader.
+size_t storage_rocksdb::_wal_tail_sweep() {
+	const uint64_t now = wal_tail_now_ms();
+	size_t dropped = 0;
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	for (size_t i = 0; i < this->_wal_tails.size();) {
+		if (now > this->_wal_tails[i].used_ms + this->_wal_tail_idle_ms) {
+			this->_wal_tails.erase(this->_wal_tails.begin() + i);
+			dropped++;
+			continue;
+		}
+		i++;
+	}
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
+	return dropped;
+}
+
+void storage_rocksdb::_wal_tail_drop_all() {
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	this->_wal_tails.clear();
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
 }
 
 namespace {

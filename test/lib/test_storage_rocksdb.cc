@@ -677,6 +677,280 @@ void test_wal_default_bound_serves_the_live_wal() {
 	cut_remove_path(dir, NULL);
 }
 
+// A follower's poll continues a kept WAL iterator (tail_reuse) instead of
+// reading the live WAL from its first byte: what it returns is the same as the
+// fresh read, poll after poll, with the follower's position moving as it applies.
+// Two reads of the same position are made one after the other while the node
+// may still write on its own (a background batch lands between them): they
+// agree when one is a prefix of the other (a few batches longer, never different).
+static bool same_updates(const vector<pair<uint64_t, rocksdb::WriteBatch> >& a, const vector<pair<uint64_t, rocksdb::WriteBatch> >& b) {
+	const size_t n = a.size() < b.size() ? a.size() : b.size();
+	const size_t longer = a.size() < b.size() ? b.size() : a.size();
+	if (longer - n > 4) {
+		return false;
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].first != b[i].first || a[i].second.Data() != b[i].second.Data()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static uint64_t last_seq_of(const vector<pair<uint64_t, rocksdb::WriteBatch> >& u) {
+	return u.back().first + u.back().second.Count() - 1;
+}
+
+void test_wal_tail_reuse_returns_what_a_fresh_read_returns() {
+	const char dir[] = "tmp_rocksdb_wal_tail_reuse";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(500, 'v');
+	for (int i = 0; i < 50; i++) {
+		cut_assert_equal_int(0, storage_set_string(s, "tail_pre", value));
+	}
+	uint64_t lsn = s->get_latest_sequence_number();
+	for (int round = 0; round < 30; round++) {
+		const int writes = round % 4;		// 0 writes: nothing new at all
+		for (int i = 0; i < writes; i++) {
+			char key[32];
+			snprintf(key, sizeof(key), "tail_%d_%d", round, i);
+			cut_assert_equal_int(0, storage_set_string(s, key, value));
+		}
+		vector<pair<uint64_t, rocksdb::WriteBatch> > kept, fresh;
+		bool more_k = false, more_f = false;
+		const bool ask = s->get_latest_sequence_number() > lsn;
+		if (!ask) {
+			continue;		// the server answers an up-to-date follower without a read
+		}
+		cut_assert_equal_int(0, s->get_updates_since(lsn, kept, 0, 0, &more_k, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 0, 0, &more_f, lsn));
+		cut_assert_true(same_updates(kept, fresh));
+		cut_assert_equal_int(more_f, more_k);
+		cut_assert_operator(kept.size(), >, static_cast<size_t>(0));
+		lsn = last_seq_of(kept);
+	}
+	// the first poll was a fresh read, the rest continued it
+	cut_assert_operator(s->wal_tail_reused_for_test(), >=, static_cast<uint64_t>(15));
+	cut_assert_operator(s->wal_tail_fresh_for_test(), <=, static_cast<uint64_t>(2));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// slices bounded by max_batches: the iterator stands on a batch a slice did not take
+void test_wal_tail_reuse_across_bounded_slices() {
+	const char dir[] = "tmp_rocksdb_wal_tail_slices";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(500, 'v');
+	uint64_t lsn = s->get_latest_sequence_number();
+	const uint64_t start = lsn;
+	for (int i = 0; i < 40; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "slice_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	vector<pair<uint64_t, rocksdb::WriteBatch> > all;
+	cut_assert_equal_int(0, s->get_updates_since(start, all, 0, 0, NULL, start));
+	cut_assert_operator(all.size(), >=, static_cast<size_t>(40));
+	vector<pair<uint64_t, rocksdb::WriteBatch> > got;
+	int polls = 0;
+	for (;;) {
+		vector<pair<uint64_t, rocksdb::WriteBatch> > slice, fresh;
+		bool more = false, more_f = false;
+		cut_assert_equal_int(0, s->get_updates_since(lsn, slice, 3, 0, &more, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 3, 0, &more_f, lsn));
+		cut_assert_true(same_updates(slice, fresh));
+		cut_assert_equal_int(more_f, more);
+		polls++;
+		for (size_t i = 0; i < slice.size(); i++) {
+			got.push_back(make_pair(slice[i].first, slice[i].second));
+		}
+		if (slice.empty()) {
+			break;
+		}
+		lsn = last_seq_of(slice);
+		if (!more) {
+			break;
+		}
+	}
+	cut_assert_true(same_updates(got, all));
+	cut_assert_operator(polls, >=, 10);
+	cut_assert_operator(s->wal_tail_reused_for_test(), >=, static_cast<uint64_t>(polls - 2));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// slices bounded by max_bytes (a slice stops on a batch it did not take: the iterator gave that batch
+// up, so it is not kept) with values like a web load's 6 KB ones
+void test_wal_tail_reuse_across_byte_bounded_slices() {
+	const char dir[] = "tmp_rocksdb_wal_tail_bytes";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(6000, 'v');
+	uint64_t lsn = s->get_latest_sequence_number();
+	for (int i = 0; i < 60; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "bytes_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	size_t total = 0;
+	for (int polls = 0; polls < 100; polls++) {
+		vector<pair<uint64_t, rocksdb::WriteBatch> > slice, fresh;
+		bool more = false, more_f = false;
+		cut_assert_equal_int(0, s->get_updates_since(lsn, slice, 0, 20000, &more, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 0, 20000, &more_f, lsn));
+		cut_assert_true(same_updates(slice, fresh));
+		cut_assert_equal_int(more_f, more);
+		if (slice.empty()) {
+			break;
+		}
+		total += slice.size();
+		lsn = last_seq_of(slice);
+		if (!more) {
+			// a write in between, the follower's next poll
+			cut_assert_equal_int(0, storage_set_string(s, "bytes_more", value));
+		}
+	}
+	cut_assert_operator(total, >=, static_cast<size_t>(60));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// the live WAL switches files between two polls: a kept iterator holds the files it was made
+// with, finds nothing, and is not believed (the read is made again)
+void test_wal_tail_reuse_survives_a_wal_switch() {
+	const char dir[] = "tmp_rocksdb_wal_tail_switch";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	s->set_max_total_wal_size_mb(1);
+	cut_assert_equal_int(0, s->open());
+	const string value(1000, 'v');
+	cut_assert_equal_int(0, storage_set_string(s, "sw_first", value));
+	uint64_t lsn = s->get_latest_sequence_number();
+	vector<pair<uint64_t, rocksdb::WriteBatch> > first;
+	cut_assert_equal_int(0, s->get_updates_since(lsn - 1, first, 0, 0, NULL, lsn - 1, 0, NULL, true));
+	lsn = s->get_latest_sequence_number();
+	int mismatches = 0;
+	for (int round = 0; round < 12; round++) {
+		// ~0.6 MB a round: the 1 MB bound is passed every other round
+		for (int i = 0; i < 600; i++) {
+			char key[32];
+			snprintf(key, sizeof(key), "sw_%d_%d", round, i);
+			cut_assert_equal_int(0, storage_set_string(s, key, value));
+		}
+		usleep(100 * 1000);
+		vector<pair<uint64_t, rocksdb::WriteBatch> > kept, fresh;
+		cut_assert_equal_int(0, s->get_updates_since(lsn, kept, 0, 0, NULL, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 0, 0, NULL, lsn));
+		if (!same_updates(kept, fresh)) {
+			mismatches++;
+		}
+		cut_assert_operator(kept.size(), >, static_cast<size_t>(0));
+		lsn = last_seq_of(kept);
+	}
+	cut_assert_equal_int(0, mismatches);
+	cut_assert_operator(s->get_latest_sequence_number() - lsn, <=, static_cast<uint64_t>(4));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// a request that is not the kept position, and a handle that is closed and opened again
+// a kept iterator is released after the idle limit with NO further poll, and
+// the WAL it held is then purgeable
+void test_wal_tail_idle_iterator_is_released_without_a_poll() {
+	const char dir[] = "tmp_rocksdb_wal_tail_idle";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(500, 'v');
+	for (int i = 0; i < 20; i++) {
+		cut_assert_equal_int(0, storage_set_string(s, "idle_pre", value));
+	}
+	uint64_t lsn = s->get_latest_sequence_number();
+	cut_assert_equal_int(0, storage_set_string(s, "idle_a", value));
+	vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+	bool more = false;
+	cut_assert_equal_int(0, s->get_updates_since(lsn, u, 0, 0, &more, lsn, 0, NULL, true));
+	cut_assert_operator(u.size(), >, static_cast<size_t>(0));
+	cut_assert_equal_int(1, static_cast<int>(s->wal_tail_kept_for_test()));
+	// within the limit: the sweep keeps it
+	cut_assert_equal_int(0, static_cast<int>(s->wal_tail_sweep_for_test()));
+	cut_assert_equal_int(1, static_cast<int>(s->wal_tail_kept_for_test()));
+	// past the limit, no poll: the periodic tick releases it
+	s->set_wal_tail_idle_ms_for_test(50);
+	usleep(120 * 1000);
+	s->wal_pin_tick(0);
+	cut_assert_equal_int(0, static_cast<int>(s->wal_tail_kept_for_test()));
+	// nothing holds the WAL any more (the kept count is the pinned-iterator count),
+	// and the next poll of that position reads with a fresh iterator
+	const uint64_t fresh = s->wal_tail_fresh_for_test();
+	lsn = last_seq_of(u);
+	cut_assert_equal_int(0, storage_set_string(s, "idle_b", value));
+	u.clear();
+	cut_assert_equal_int(0, s->get_updates_since(lsn, u, 0, 0, &more, lsn, 0, NULL, true));
+	cut_assert_operator(u.size(), >, static_cast<size_t>(0));
+	cut_assert_equal_int(static_cast<int>(fresh + 1), static_cast<int>(s->wal_tail_fresh_for_test()));
+	cut_assert_equal_int(0, s->close());
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+void test_wal_tail_reuse_only_for_the_exact_position() {
+	const char dir[] = "tmp_rocksdb_wal_tail_exact";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(200, 'v');
+	const uint64_t start = s->get_latest_sequence_number();
+	for (int i = 0; i < 20; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "ex_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	vector<pair<uint64_t, rocksdb::WriteBatch> > a;
+	cut_assert_equal_int(0, s->get_updates_since(start, a, 0, 0, NULL, start, 0, NULL, true));
+	cut_assert_operator(a.size(), >=, static_cast<size_t>(20));
+	const uint64_t end = last_seq_of(a);
+	// an older position (a follower that did not get the slice): the batches again, from a fresh read
+	vector<pair<uint64_t, rocksdb::WriteBatch> > again, fresh;
+	cut_assert_equal_int(0, s->get_updates_since(start, again, 0, 0, NULL, start, 0, NULL, true));
+	cut_assert_equal_int(0, s->get_updates_since(start, fresh, 0, 0, NULL, start));
+	cut_assert_true(same_updates(again, fresh));
+	cut_assert_operator(again.size(), >=, static_cast<size_t>(20));
+	// no applied_through: the batch holding the position is returned too, never from a kept iterator
+	vector<pair<uint64_t, rocksdb::WriteBatch> > with_holder, fresh_holder;
+	cut_assert_equal_int(0, s->get_updates_since(end, with_holder, 0, 0, NULL, 0, 0, NULL, true));
+	cut_assert_equal_int(0, s->get_updates_since(end, fresh_holder, 0, 0, NULL, 0));
+	cut_assert_true(same_updates(with_holder, fresh_holder));
+	cut_assert_operator(with_holder.size(), >=, static_cast<size_t>(1));
+	cut_assert_operator(with_holder.size(), <=, static_cast<size_t>(3));
+	cut_assert_operator(with_holder.front().first, <=, end);
+	cut_assert_operator(with_holder.front().first + with_holder.front().second.Count() - 1, >=, end);
+	// reopen: no kept iterator of the old handle is used
+	s->close();
+	delete s;
+	s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_int(0, storage_set_string(s, "ex_after", value));
+	vector<pair<uint64_t, rocksdb::WriteBatch> > after, after_fresh;
+	cut_assert_equal_int(0, s->get_updates_since(end, after, 0, 0, NULL, end, 0, NULL, true));
+	cut_assert_equal_int(0, s->get_updates_since(end, after_fresh, 0, 0, NULL, end));
+	cut_assert_true(same_updates(after, after_fresh));
+	cut_assert_operator(after.size(), >=, static_cast<size_t>(1));
+	cut_assert_operator(after.front().first, >, end);
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 // A WAL rollover with a follower reading across it. The default bound (256 MB)
 // is too big to cross in a unit test, so this uses test-sized options: a 2 MB
 // bound and 1 MB memtables, ~8 MB written (several memtable flushes and WAL

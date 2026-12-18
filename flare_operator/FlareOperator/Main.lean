@@ -2003,9 +2003,15 @@ private def handleRocksdbConfig (crd : FlareClusterView) (crName ns : String)
     -- tick re-checks propagation without blocking and re-signals once the
     -- file has landed everywhere. (A synchronous wait here once stalled
     -- the reconcile loop for minutes — never block this path.)
-    sendSighupToPods crName ns
+    -- ONE round of SIGHUP per rewrite (ConfSignal): each pod, one at a time,
+    -- only once its own mounted file carries the new content; the pods that
+    -- have not caught up are signalled by the pending check below. (An
+    -- immediate SIGHUP to every pod here re-read the OLD file and doubled the
+    -- reloads, ~90 s apart, of a dial rollout.)
+    Bridge.beginConfSignal desired.trim
+    let _ ← Bridge.sighupLandedPods crName ns desired.trim
     pendingConfRef.set (some (desired.trim, 0))
-    IO.eprintln s!"[TRACE] RocksdbConfig: applied {rocksdb.toExtraConf.length} bytes, SIGHUP sent, verification pending"
+    IO.eprintln s!"[TRACE] RocksdbConfig: applied {rocksdb.toExtraConf.length} bytes, SIGHUP to the pods that have it, verification pending"
     if rocksdb.blockCacheSizeMb.isSome || rocksdb.writeBufferSizeMb.isSome || rocksdb.maxWriteBufferNumber.isSome then
       IO.eprintln "[flare-operator] RocksDB memory options written to config only: running DB budgets require a planned restart/migration after file propagation; no automatic pod restart performed"
 
@@ -2167,7 +2173,8 @@ private def handleClusterReplication
     IO.eprintln s!"[flare-operator] ERROR: failed to write replication config (mode={desiredMode}): {e}"
     return
   | .ok () => pure ()
-  sendSighupToPods crName ns
+  Bridge.beginConfSignal needle
+  let _ ← Bridge.sighupLandedPods crName ns needle
   pendingConfRef.set (some (needle, 0))
   masterSnapshotRef.set (some masterSig)
   migrationRef.set desiredPhase
@@ -5411,10 +5418,9 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   match ← pendingConfRef.get with
   | none => pure ()
   | some (needle, ticks) =>
-    if ← Bridge.confLandedOnAllPods crName ns needle then
-      sendSighupToPods crName ns
+    if ← Bridge.sighupLandedPods crName ns needle then
       pendingConfRef.set none
-      IO.eprintln s!"[flare-operator] config propagation confirmed after {ticks + 1} tick(s), SIGHUP re-sent"
+      IO.eprintln s!"[flare-operator] config propagation confirmed after {ticks + 1} tick(s), every pod signalled once"
     else if ticks >= 60 then
       pendingConfRef.set none
       IO.eprintln s!"[flare-operator] WARNING: extra.conf update not observed on all pods after {ticks + 1} ticks — giving up re-signal; config may be applied only partially"

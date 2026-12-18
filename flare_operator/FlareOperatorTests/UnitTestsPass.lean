@@ -8,6 +8,7 @@ import FlareOperator.Operator.FreshGate
 import FlareOperator.Operator.LeaseKeeper
 import FlareOperator.StateMachine.VersionNudge
 import FlareOperator.StateMachine.ServiceSelector
+import FlareOperator.StateMachine.ConfSignal
 
 namespace FlareOperator.UnitTestsPass
 
@@ -261,6 +262,23 @@ def results : IO (List (String × Bool)) := do
                 && (ServiceSelector.singleStackPatch none "x").isNone)]
   r := r ++ [("service: a refused service is not tried again within the backoff, then is",
               ServiceSelector.inBackoff 29999 30000 && !ServiceSelector.inBackoff 30000 30000)]
+  -- config rewrite signal: once per pod, only when its file has the new content
+  let pc (k : String) (l : Bool) : ConfSignal.PodConf := { key := k, landed := l }
+  let six := ["p0","p1","p2","p3","p4","p5"].map (pc · false)
+  r := r ++ [("conf signal: right after the write (no pod has the new file) nobody is signalled",
+              (ConfSignal.toSignal [] six).isEmpty && !ConfSignal.complete [] six)]
+  let half := ["p0","p1","p2"].map (pc · true) ++ ["p3","p4","p5"].map (pc · false)
+  r := r ++ [("conf signal: only the pods whose file landed are signalled, and the rewrite is not finished",
+              (ConfSignal.toSignal [] half).map (·.key) == ["p0","p1","p2"] && !ConfSignal.complete ["p0","p1","p2"] half)]
+  let all6 := ["p0","p1","p2","p3","p4","p5"].map (pc · true)
+  r := r ++ [("conf signal: a pod already signalled is not signalled again (one round per rewrite); the rest follow",
+              (ConfSignal.toSignal ["p0","p1","p2"] all6).map (·.key) == ["p3","p4","p5"]
+                && (ConfSignal.toSignal (all6.map (·.key)) all6).isEmpty)]
+  r := r ++ [("conf signal: finished only when every listed pod was signalled; an empty listing never is",
+              ConfSignal.complete (all6.map (·.key)) all6 && !ConfSignal.complete [] []
+                && !ConfSignal.complete ["p0","p1","p2","p3","p4"] all6)]
+  r := r ++ [("conf signal: a replaced pod (new uid) is a new pod and is signalled once",
+              (ConfSignal.toSignal ["p0|u1"] [pc "p0|u2" true]).map (·.key) == ["p0|u2"])]
   return r
 
 end FlareOperator.UnitTestsPass

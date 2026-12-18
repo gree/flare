@@ -25,6 +25,7 @@ import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
 import FlareOperator.StateMachine.LeaseView
 import FlareOperator.StateMachine.ServiceSelector
+import FlareOperator.StateMachine.ConfSignal
 import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.StateMachine.ServingGate
 import FlareOperator.StateMachine.HandoverWindow
@@ -582,6 +583,43 @@ def sendSighupToPods (crName ns : String) : IO Unit := do
     | .error e =>
       IO.eprintln s!"[flare-operator] warning: SIGHUP to {pod.name} failed: {e}"
     | .ok _ => pure ()
+
+/-- The pods already signalled for the current config rewrite
+    (`ConfSignal`): (needle of the rewrite, pod name|uid keys). -/
+initialize confSignalledRef : IO.Ref (String × List String) ← IO.mkRef ("", [])
+
+/-- A config rewrite starts: nobody is signalled for it yet. -/
+def beginConfSignal (needle : String) : IO Unit :=
+  confSignalledRef.set (needle, [])
+
+/-- One non-blocking pass of the signal for the rewrite carrying `needle`:
+    SIGHUP, one pod at a time, each pod whose MOUNTED extra.conf already holds
+    `needle` and that was not signalled for this rewrite. No SIGHUP goes to a
+    pod that would re-read the old file. Returns true when every pod of the
+    listing has been signalled (the rewrite is finished). -/
+def sighupLandedPods (crName ns needle : String) : IO Bool := do
+  let pods ← listFlaredPods crName ns
+  let (n0, done0) ← confSignalledRef.get
+  let done := if n0 == needle then done0 else []
+  let mut signalled := done
+  let mut states : List FlareOperator.ConfSignal.PodConf := []
+  for pod in pods do
+    let key := s!"{pod.name}|{pod.uid}"
+    let landed ← if done.contains key then pure true else
+      match ← execInPod pod.name ns ["sh", "-c", "cat /etc/flared/extra.conf 2>/dev/null || true"] with
+      | .ok content => pure (decide ((content.splitOn needle).length > 1))
+      | .error _ => pure false
+    states := states ++ [{ key := key, landed := landed }]
+  let mut first := true
+  for p in FlareOperator.ConfSignal.toSignal done states do
+    if !first then IO.sleep FlareOperator.ConfSignal.staggerMs.toUInt32
+    first := false
+    let name := (p.key.splitOn "|").headD ""
+    match ← execInPod name ns ["kill", "-HUP", "1"] with
+    | .error e => IO.eprintln s!"[flare-operator] warning: SIGHUP to {name} failed: {e}"
+    | .ok _ => signalled := signalled ++ [p.key]
+  confSignalledRef.set (needle, signalled)
+  return FlareOperator.ConfSignal.complete signalled states
 
 /-- Single-pass check: does every flared pod's MOUNTED extra.conf already
     contain `needle`? kubelet propagates ConfigMap updates asynchronously

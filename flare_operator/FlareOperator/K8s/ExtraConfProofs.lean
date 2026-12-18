@@ -32,7 +32,7 @@ theorem keys_prefixFree : RocksdbConfigSpec.keys.Pairwise PrefixFree := by
   unfold PrefixFree RocksdbConfigSpec.keys RocksdbConfigSpec.entries
   decide
 
-theorem keys_length : RocksdbConfigSpec.keys.length = 38 := by
+theorem keys_length : RocksdbConfigSpec.keys.length = 41 := by
   simp [RocksdbConfigSpec.keys, RocksdbConfigSpec.entries]
 
 /-- The line order is fixed by the key list, whatever the values are. -/
@@ -394,6 +394,30 @@ theorem noreplyWindowLimit_some (r : RocksdbConfigSpec) (v : Nat) (h : r.noreply
 theorem noreplyWindowLimit_none (r : RocksdbConfigSpec) (h : r.noreplyWindowLimit = none) :
     ∀ s, ("noreply-window-limit = " ++ s) ∉ r.lines :=
   not_mem_none r "noreply-window-limit" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem threadPoolSize_some (r : RocksdbConfigSpec) (v : Nat) (h : r.threadPoolSize = some v) :
+    r.lines.count ("thread-pool-size = " ++ toString v) = 1 :=
+  count_some r "thread-pool-size" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem threadPoolSize_none (r : RocksdbConfigSpec) (h : r.threadPoolSize = none) :
+    ∀ s, ("thread-pool-size = " ++ s) ∉ r.lines :=
+  not_mem_none r "thread-pool-size" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem proxyConcurrency_some (r : RocksdbConfigSpec) (v : Nat) (h : r.proxyConcurrency = some v) :
+    r.lines.count ("proxy-concurrency = " ++ toString v) = 1 :=
+  count_some r "proxy-concurrency" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem proxyConcurrency_none (r : RocksdbConfigSpec) (h : r.proxyConcurrency = none) :
+    ∀ s, ("proxy-concurrency = " ++ s) ∉ r.lines :=
+  not_mem_none r "proxy-concurrency" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem mutexSlot_some (r : RocksdbConfigSpec) (v : Nat) (h : r.mutexSlot = some v) :
+    r.lines.count ("mutex-slot = " ++ toString v) = 1 :=
+  count_some r "mutex-slot" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem mutexSlot_none (r : RocksdbConfigSpec) (h : r.mutexSlot = none) :
+    ∀ s, ("mutex-slot = " ++ s) ∉ r.lines :=
+  not_mem_none r "mutex-slot" (by simp [RocksdbConfigSpec.entries, h])
 
 theorem clientIdleTimeoutSeconds_some (r : RocksdbConfigSpec) (v : Nat) (h : r.clientIdleTimeoutSeconds = some v) :
     r.lines.count ("client-idle-timeout = " ++ toString v) = 1 :=

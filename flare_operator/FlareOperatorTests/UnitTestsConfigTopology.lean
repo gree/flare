@@ -193,6 +193,14 @@ def checkBreakerUnavailable (ctx : Ctx) : IO Unit := do
       && ({} : RocksdbConfigSpec).toExtraConf == "")
   check ctx "maxTotalThreadQueue renders into extra.conf"
     (({ maxTotalThreadQueue := some 200000 } : RocksdbConfigSpec).toExtraConf == "max-total-thread-queue = 200000")
+  check ctx "threadPoolSize / proxyConcurrency / mutexSlot render into extra.conf only when set, in the entries order"
+    (({ threadPoolSize := some 16 } : RocksdbConfigSpec).toExtraConf == "thread-pool-size = 16"
+      && ({ threadPoolSize := some 16 } : RocksdbConfigSpec).hasAny
+      && ({ proxyConcurrency := some 8 } : RocksdbConfigSpec).toExtraConf == "proxy-concurrency = 8"
+      && ({ mutexSlot := some 1024 } : RocksdbConfigSpec).toExtraConf == "mutex-slot = 1024"
+      && ({ mutexSlot := some 1024, threadPoolSize := some 16, proxyConcurrency := some 8 } : RocksdbConfigSpec).toExtraConf
+          == "thread-pool-size = 16\nproxy-concurrency = 8\nmutex-slot = 1024"
+      && ({} : RocksdbConfigSpec).toExtraConf == "")
   check ctx "breaker floor: one dead node of two (50%) does not trip with the default minimum of 2"
     (!trips pair [k "a"] [k "b"])
   check ctx "breaker floor: minUnavailableToTrip = 1 restores tripping on a single death"

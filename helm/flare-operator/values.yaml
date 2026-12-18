@@ -328,6 +328,17 @@ cluster:
   # backLog (flared back-log; default 8192): the listen backlog. Startup-only:
   # it takes effect when the pod restarts, a SIGHUP does not change it. The
   # kernel caps it at net.core.somaxconn (4096 on current kernels).
+  # threadPoolSize / proxyConcurrency / mutexSlot (flared thread-pool-size,
+  # proxy-concurrency, mutex-slot): unset = flared's own default (5 / 2 / 64).
+  # Measured on a local 1 master + 2 replica cluster at the production profile
+  # and at 5x and 13x it (docs/design-thread-defaults.md): the larger values of
+  # an older deployment (16 / 8 / 1024) changed no client p50/p99 and cost
+  # threads and CPU (proxyConcurrency 8: 65 threads vs 18, +7% CPU at 5x), so
+  # the defaults stand. threadPoolSize bounds the IDLE thread objects kept for
+  # reuse (not the request threads, see max-connection) and is applied by a
+  # reload: the operator rewrites extra.conf and SIGHUPs, no restart.
+  # proxyConcurrency and mutexSlot are read at start: they take effect on
+  # restart (a reload does not apply them).
   rocksdb:
     maxTotalThreadQueue: 200000
     replIdentityForward: true

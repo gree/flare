@@ -310,6 +310,51 @@ spec:
                         a reply (flared noreply-window-limit; 0 = off). A
                         failure inside the window is not counted as a drop:
                         enable only with replFollowEnabled.
+                    threadPoolSize:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      maximum: 1024
+                      description: >-
+                        At most 1024 (two pools of this size: 2048 idle
+                        threads, about 50 MiB and 2048 pids, measured at about
+                        8.4 KiB resident plus kernel stack per idle thread;
+                        flared refuses a value outside 1..1024 and keeps the
+                        current one on a reload).
+                        Idle thread objects flared keeps for reuse (flared
+                        thread-pool-size; not a cap on request threads, those
+                        follow max-connection). Applied by a reload (SIGHUP):
+                        the operator rewrites extra.conf and signals, no
+                        restart. A smaller value is reached as threads finish.
+                    proxyConcurrency:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      maximum: 16
+                      description: >-
+                        At most 16 (twice the 8 that measured worse than 2:
+                        65 threads against 18, +7% CPU, a ~1 s stall at 13x
+                        load; the threads are per destination node, so 16 on
+                        a 50-node cluster is 800 threads; flared refuses a
+                        value outside 1..16 at start).
+                        Forwarding threads per destination node for writes to
+                        replicas (flared proxy-concurrency). Takes effect on
+                        restart: flared reads it at start and a reload does
+                        not apply it.
+                    mutexSlot:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      maximum: 1048576
+                      description: >-
+                        At most 1048576 (2^20 slots; one pthread_rwlock_t of
+                        56 B each, allocated and initialised at start: 56 MiB,
+                        27 ms, under 1% of a 6 GiB pod; a flush or dump takes
+                        every slot, 13 ms at this size; flared refuses a value
+                        outside 1..1048576 at start).
+                        Slots of the per-key lock table of the storage (flared
+                        mutex-slot). Takes effect on restart: flared reads it
+                        at start and a reload does not apply it.
                     replFollowPollIntervalUsec:
                       type: integer
                       minimum: 1000

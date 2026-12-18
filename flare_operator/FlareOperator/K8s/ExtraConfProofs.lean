@@ -526,6 +526,9 @@ theorem zero_is_rendered (r : RocksdbConfigSpec) (h : r.walTtlSeconds = some 0) 
 
 /-! ## `hasAny` and the empty string -/
 
+-- The normalisation of the 41-way disjunction against the 41 entries outgrew the default budget once the
+-- thread, connection and external-follower keys were all present (a deterministic timeout at 200000).
+set_option maxHeartbeats 1000000 in
 theorem hasAny_false_iff_lines_nil (r : RocksdbConfigSpec) :
     r.hasAny = false ↔ r.lines = [] := by
   simp [RocksdbConfigSpec.hasAny, RocksdbConfigSpec.lines, RocksdbConfigSpec.entries,

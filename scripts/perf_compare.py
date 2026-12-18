@@ -83,10 +83,17 @@ def phase_resources(phase):
         return [s[key] for s in v if _num(s.get(key))]
 
     def cpu(v):
-        pts = [(s["t"], s["cpu_usec"]) for s in v if _num(s.get("t")) and _num(s.get("cpu_usec"))]
-        if len(pts) < 2 or pts[-1][0] <= pts[0][0]:
+        # cores over the intervals between consecutive samples; an interval where the counter went down (the
+        # container restarted, its cgroup counter began again) is left out instead of counted as negative time
+        pts = sorted((s["t"], s["cpu_usec"]) for s in v if _num(s.get("t")) and _num(s.get("cpu_usec")))
+        used, span = 0.0, 0.0
+        for (t0, c0), (t1, c1) in zip(pts, pts[1:]):
+            if t1 > t0 and c1 >= c0:
+                used += c1 - c0
+                span += t1 - t0
+        if span <= 0:
             return None
-        return (pts[-1][1] - pts[0][1]) / 1e6 / (pts[-1][0] - pts[0][0])
+        return used / 1e6 / span
 
     def mean(v, key):
         xs = series(v, key)

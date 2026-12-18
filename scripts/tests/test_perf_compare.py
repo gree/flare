@@ -160,6 +160,20 @@ class Resources(unittest.TestCase):
         res = pc.phase_resources(phase(cpu_rate=0.2, pods=("a", "b", "c")))
         self.assertAlmostEqual(res["cpu_cores"], 0.6, places=3)
 
+    def test_cpu_counter_reset_by_a_restart_is_left_out(self):
+        # one pod's cgroup counter starts again mid-phase (the container restarted): the interval across the
+        # reset is left out, the rest still counts; never a negative CPU
+        ph = phase(cpu_rate=0.2, pods=("a",))
+        samples = sorted((s for s in ph["samples"] if s["pod"] == "a"), key=lambda s: s["t"])
+        mid = len(samples) // 2
+        base = samples[mid]["cpu_usec"]
+        for s in samples[mid:]:
+            s["cpu_usec"] -= base
+        res = pc.phase_resources(ph)
+        self.assertIsNotNone(res["cpu_cores"])
+        self.assertGreater(res["cpu_cores"], 0)
+        self.assertAlmostEqual(res["cpu_cores"], 0.2, places=2)
+
 
 class Growth(unittest.TestCase):
     def test_steady_series_do_not_grow(self):

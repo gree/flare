@@ -38,9 +38,9 @@ on:
         options: [default, jammy]
         default: default
       perf_image_set:
-        description: 'Performance comparison (suite perf-compare, own leg; with no suites input ONLY that leg runs): which image set to measure under the same cluster shape, config and load. previous = the released images of perf_previous_tag, candidate = this build, both = previous then candidate in one run, then scripts/perf_compare.py on the two results'
+        description: 'Performance comparison (suite perf-compare, own leg; with no suites input ONLY that leg runs): which image set to measure under the same cluster shape, config and load. previous = the released images of perf_previous_tag, candidate = this build, both = previous then candidate in one run, both-reversed = candidate then previous (to see an order effect), then scripts/perf_compare.py on the two results'
         type: choice
-        options: [none, both, candidate, previous]
+        options: [none, both, both-reversed, candidate, previous]
         default: none
       perf_previous_tag:
         description: 'perf-compare: image tag of the previous release (e.g. 0.1.0-rc81; ghcr.io/gree/flare-node-rocksdb and flare-operator). Required for previous and both'
@@ -985,7 +985,7 @@ jobs:
             export FLARE_E2E_PERF_SET="$PERF_SET" FLARE_E2E_PERF_PREV_TAG="$PERF_PREV_TAG" \
                    FLARE_E2E_PERF_PHASE_MIN="$PERF_PHASE_MIN" FLARE_E2E_PERF_LONG_MIN="$PERF_LONG_MIN" \
                    FLARE_E2E_PERF_DIR="$GITHUB_WORKSPACE/ci-results/perf-compare"
-            sets=1; if [ "$PERF_SET" = both ]; then sets=2; fi
+            sets=1; if [ "$PERF_SET" = both ] || [ "$PERF_SET" = both-reversed ]; then sets=2; fi
             limit=$(( (( 2 * PERF_PHASE_MIN + PERF_LONG_MIN + 25 ) * sets) * 60 ))
           fi
           timeout --kill-after=30 "$limit" .lake/build/bin/flare_e2e --filter "$SUITES" 2>&1 | tee ../ci-results/e2e.log
@@ -993,7 +993,7 @@ jobs:
       # The two results of a `both` run (or of two runs whose JSON files are put in one directory): the
       # comparison with its verdicts, in the job summary and in the artifact. A failed verdict fails the leg.
       - name: Compare the previous release and the candidate (perf-compare)
-        if: ${{ always() && matrix.group == 'perf-compare' && inputs.perf_image_set == 'both' }}
+        if: ${{ always() && matrix.group == 'perf-compare' && (inputs.perf_image_set == 'both' || inputs.perf_image_set == 'both-reversed') }}
         shell: bash
         run: |
           d=ci-results/perf-compare

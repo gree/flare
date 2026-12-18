@@ -11,6 +11,7 @@
                ghcr.io/gree/flare-operator:<tag> (pulled, like the upgrade suites' released images)
     candidate  the build under test (flare-node-rocksdb:test, flare-operator:test)
     both       previous, then candidate, one after the other in this run (the same runner)
+    both-reversed  candidate, then previous (to see an order effect)
     unset / none: the suite deploys nothing and its tests skip.
 
   Cluster: 2 partitions x 3 copies (6 flared pods), RocksDB on a PVC, drain preStop, the E2E defaults for
@@ -72,6 +73,9 @@ def selectedSets : IO (List String) := do
   | some "previous" => return ["previous"]
   | some "candidate" => return ["candidate"]
   | some "both" => return ["previous", "candidate"]
+  -- the same two sets in the other order: an order effect (data left by the first set, a warmer runner) shows as a
+  -- difference that changes side when the order does
+  | some "both-reversed" => return ["candidate", "previous"]
   | _ => return []
 
 /-- The cluster of one image set: the same for both but the images. -/

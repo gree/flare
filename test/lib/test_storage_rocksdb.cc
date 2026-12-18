@@ -64,6 +64,8 @@
 #include <fstream>
 #include <iterator>
 #include <algorithm>
+#include <map>
+#include <vector>
 
 using namespace std;
 
@@ -12804,6 +12806,155 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		}
 	}
 	// }}}
+
+
+// ---------------------------------------------------------------------------
+// Request latency while a reload-equivalent storage reconfiguration and a
+// seed-start checkpoint run (dial-reload-latency-spike). A steady paced load
+// (gets + sets, latency measured from the INTENDED start so a stall is not
+// hidden by the load generator waiting) runs against a few hundred MB of
+// on-disk data; the p50/p99/max of each window is printed (stderr) and the
+// request maximum of every window is bounded.
+// ---------------------------------------------------------------------------
+namespace {
+	struct lat_sample { uint32_t t_ms; uint32_t us; uint8_t phase; };
+
+	struct paced_load {
+		storage_rocksdb* s;
+		std::atomic<int> phase;
+		std::atomic<bool> stop;
+		uint64_t t0_us;
+		int keys;
+		std::vector<std::vector<lat_sample> > out;
+		std::vector<std::thread> th;
+
+		static uint64_t now_us() {
+			timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+			return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
+		}
+		void worker(int id, bool writer, int per_sec) {
+			std::vector<lat_sample>& o = out[id];
+			const uint64_t gap = 1000000ULL / per_sec;
+			uint64_t next = now_us();
+			uint64_t n = id * 7919;
+			const string val(1024, 'v');
+			while (!stop.load()) {
+				const uint64_t t = now_us();
+				if (t < next) { usleep(next - t); }
+				const uint64_t intended = next;
+				next += gap;
+				const string key = "k" + std::to_string((n++ * 2654435761ULL) % keys);
+				if (writer) {
+					storage_set_string(s, key, val);
+				} else {
+					string v; storage_get_string(s, key, v);
+				}
+				const uint64_t d = now_us();
+				lat_sample ls;
+				ls.t_ms = (uint32_t)((intended - t0_us) / 1000);
+				ls.us = (uint32_t)(d - intended);
+				ls.phase = (uint8_t)phase.load();
+				o.push_back(ls);
+			}
+		}
+		void start(storage_rocksdb* st, int nkeys, int writers, int readers, int w_rate, int r_rate) {
+			s = st; keys = nkeys; phase = 0; stop = false; t0_us = now_us();
+			out.assign(writers + readers, std::vector<lat_sample>());
+			for (int i = 0; i < writers; i++) th.push_back(std::thread(&paced_load::worker, this, i, true, w_rate));
+			for (int i = 0; i < readers; i++) th.push_back(std::thread(&paced_load::worker, this, writers + i, false, r_rate));
+		}
+		void finish() { stop = true; for (size_t i = 0; i < th.size(); i++) th[i].join(); th.clear(); }
+	};
+
+	// prints and returns the max latency (us) of the window
+	uint32_t report_window(paced_load& l, int phase, const char* name) {
+		std::vector<uint32_t> v;
+		std::map<uint32_t, uint32_t> bucket_max;
+		for (size_t i = 0; i < l.out.size(); i++) {
+			for (size_t j = 0; j < l.out[i].size(); j++) {
+				const lat_sample& x = l.out[i][j];
+				if (x.phase != phase) continue;
+				v.push_back(x.us);
+				uint32_t& m = bucket_max[x.t_ms / 100];
+				if (x.us > m) m = x.us;
+			}
+		}
+		if (v.empty()) return 0;
+		std::sort(v.begin(), v.end());
+		uint32_t worst_bucket = 0;
+		for (std::map<uint32_t, uint32_t>::iterator b = bucket_max.begin(); b != bucket_max.end(); ++b) {
+			if (b->second > worst_bucket) worst_bucket = b->second;
+		}
+		cut_notify("[stall-measure under load] %-34s n=%zu buckets=%zu p50=%uus p99=%uus p99.9=%uus max=%uus",
+			name, v.size(), bucket_max.size(), v[v.size() / 2], v[v.size() * 99 / 100], v[v.size() * 999 / 1000], v.back());
+		return v.back();
+	}
+
+	void reload_like_reconfigure(storage_rocksdb* s, int i) {
+		// the storage setters flared::reload() calls on every SIGHUP
+		s->set_resync_failure_threshold(5 + (i & 1));
+		s->set_wal_max_batch_bytes(1 << 20);
+		s->set_wal_sync_bwlimit(0);
+		s->set_wal_sync_interval(100);
+		s->set_backup_keep(3);
+		s->set_rebuild_reserve_bytes(0);
+		s->set_snapshot_bwlimit(0);
+	}
+}
+
+void test_request_latency_during_reload_and_seed_checkpoint() {
+	const int nkeys = 300000;      // x 1 KB = ~300 MB
+	mkdir(wal_master_dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(wal_master_dir, 32, 4, 256, 64, 3, 86400, 10240);
+	s->open();
+	{
+		const string val(1024, 'p');
+		for (int i = 0; i < nkeys; i++) {
+			cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(i), val));
+		}
+	}
+	sleep(5);	// let the background flush / compaction settle
+
+	paced_load l;
+	l.start(s, nkeys, 2, 4, 1000, 2000);
+	sleep(5);
+	l.phase = 1;	// reload: the setters, 100 times (a SIGHUP is far rarer)
+	for (int i = 0; i < 100; i++) { reload_like_reconfigure(s, i); usleep(50000); }
+	l.phase = 2;
+	sleep(3);
+	l.phase = 3;	// the seed start: checkpoint, then a slow reader of its files
+	string cp; uint64_t seq = 0;
+	const uint64_t c0 = paced_load::now_us();
+	cut_assert_equal_int(0, s->create_snapshot_checkpoint(cp, seq));
+	cut_notify("[stall-measure under load] create_snapshot_checkpoint took %llu ms", (unsigned long long)((paced_load::now_us() - c0) / 1000));
+	{
+		DIR* d = opendir(cp.c_str());
+		struct dirent* e;
+		char buf[65536];
+		while (d != NULL && (e = readdir(d)) != NULL) {
+			if (e->d_name[0] == '.') continue;
+			int fd = open((cp + "/" + e->d_name).c_str(), O_RDONLY);
+			if (fd < 0) continue;
+			ssize_t r; size_t total = 0;
+			while ((r = read(fd, buf, sizeof(buf))) > 0 && total < (64u << 20)) { total += r; usleep(3000); }	// ~20 MB/s
+			close(fd);
+		}
+		if (d != NULL) closedir(d);
+	}
+	l.phase = 4;
+	s->remove_snapshot_checkpoint(cp);
+	sleep(3);
+	l.finish();
+
+	report_window(l, 0, "baseline");
+	const uint32_t reload = report_window(l, 1, "reload-like setters");
+	report_window(l, 2, "after reload");
+	const uint32_t ckpt = report_window(l, 3, "checkpoint + slow reader");
+	report_window(l, 4, "after checkpoint");
+	cut_assert_operator(reload, <, 2000000u);
+	cut_assert_operator(ckpt, <, 2000000u);
+	drop_rocksdb(s, wal_master_dir);
+}
 
 	void teardown()
 	{

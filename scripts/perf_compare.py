@@ -73,8 +73,9 @@ def by_pod(samples):
 
 def sample_gaps(phase):
     """What is missing from the phase's resource samples, as a list of detail strings (empty = complete).
-    The expected pods come from the suite's per-round records ("rounds": expected / sampled / failed); a result
-    without them (an older one) expects every pod seen in any round in every round seen. A pod absent from a
+    The expected pods come from the suite's per-round records ("rounds": expected / sampled / failed). A result
+    without them is a gap by itself: the expected pods would have to be guessed from the samples, and a pod missing
+    in every round would then not be expected at all, so its absence would pass as a smaller sum. A pod absent from a
     round, a sample that lacks a required metric, a failed sample the suite recorded, or no samples at all is a gap:
     the sums over the pods would be too small, so the phase's resource checks must not run on them."""
     samples = [s for s in phase.get("samples", []) if isinstance(s, dict)]
@@ -94,12 +95,10 @@ def sample_gaps(phase):
                 if isinstance(f, dict):
                     failed.append("sample of %s in round %s failed (%s): %s" % (
                         f.get("pod", "?"), f.get("round", rn), f.get("metric", "?"), str(f.get("error", ""))[:100]))
-    else:
-        seen_pods = {s.get("pod", "?") for s in samples}
-        for rn in {s.get("round", 0) for s in samples}:
-            expected[rn] = set(seen_pods)
-    if not samples or not expected:
+    if not samples:
         return ["no resource samples"]
+    if not expected:
+        return ["no per-round records (rounds): the expected pods are unknown, so a pod missing in every round cannot be found"]
     out = []
     have = {}  # (pod, round) -> [samples]
     for s in samples:

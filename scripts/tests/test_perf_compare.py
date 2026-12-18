@@ -42,7 +42,9 @@ def samples(rounds=12, pods=("a", "b"), ws=200e6, ws_step=0.0, thr=30, cpu_rate=
 
 
 def phase(name="steady", kind="load", load=None, **sk):
-    return {"name": name, "kind": kind, "secs": 600, "load": load or load_summary(), "samples": samples(**sk)}
+    sm = samples(**sk)
+    return {"name": name, "kind": kind, "secs": 600, "load": load or load_summary(), "samples": sm,
+            "rounds": rounds_for(sm, sk.get("pods", ("a", "b")))}
 
 
 def result(*phases, image_set="candidate"):
@@ -186,9 +188,8 @@ def rounds_for(sm, expected):
 class FailClosed(unittest.TestCase):
     def cand_with(self, mutate, with_rounds=True):
         ph = phase()
-        exp = ["a", "b"]
-        if with_rounds:
-            ph["rounds"] = rounds_for(ph["samples"], exp)
+        if not with_rounds:
+            del ph["rounds"]
         mutate(ph)
         return ph
 
@@ -217,7 +218,19 @@ class FailClosed(unittest.TestCase):
     def test_a_pod_missing_in_one_round_fails_without_round_records(self):
         def m(p):
             p["samples"] = [s for s in p["samples"] if not (s["pod"] == "b" and s["round"] == 5)]
-        self.check_incomplete(self.cand_with(m, with_rounds=False), "pod b missing in 1 of 12 rounds")
+        self.check_incomplete(self.cand_with(m, with_rounds=False), "no per-round records")
+
+    def test_complete_samples_without_round_records_fail(self):
+        # every sample present, but nothing says which pods were expected: not judged
+        self.check_incomplete(self.cand_with(lambda p: None, with_rounds=False), "no per-round records")
+
+    def test_a_pod_missing_in_every_round_fails_without_round_records(self):
+        # the counterexample of the review of 6a5e8b54: pod b absent from every round of a result with no round
+        # records; guessing the expected pods from the samples would expect only a, and the half sum would pass
+        def m(p):
+            p["samples"] = [s for s in p["samples"] if s["pod"] != "b"]
+        r = self.check_incomplete(self.cand_with(m, with_rounds=False), "no per-round records")
+        self.assertEqual([x for x in r if x["verdict"] == pc.PASS and x["check"].startswith(("cpu", "working set"))], [])
 
     def test_a_pod_missing_in_every_round_fails_with_round_records(self):
         def m(p):

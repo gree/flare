@@ -1622,10 +1622,14 @@ struct seed_progress {
 		}
 		const std::pair<int64_t, uint64_t>& a = samples[first];
 		const std::pair<int64_t, uint64_t>& b = samples[samples.size() - 1];
-		if (b.first <= a.first || b.second < a.second) {
+		// the bytes moved in the window are divided by the time up to NOW, not up to the last sample: a transfer
+		// that stalls shows a falling rate, and once its last sample is older than the window the rate is 0 and
+		// the ETA unknown (the last sample alone is left, a == b)
+		if (b.first <= a.first || b.second < a.second || now - kRateWindowS > b.first) {
 			return 0;
 		}
-		return (b.second - a.second) / static_cast<uint64_t>(b.first - a.first);
+		const int64_t span = (now > b.first ? now : b.first) - a.first;
+		return (b.second - a.second) / static_cast<uint64_t>(span);
 	}
 	/** whole percent of the transfer (-1 = the total is not known) */
 	long long percent() const {

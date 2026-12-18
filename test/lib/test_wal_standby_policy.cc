@@ -1446,6 +1446,23 @@ namespace test_wal_standby_policy {
 		cppcut_assert_operator((size_t)70, >, p.samples.size());		// the window is kept, not the whole history
 	}
 
+	// a transfer that stops: the rate falls while it is stalled inside the window and is 0 (ETA unknown) once the
+	// last sample is older than the window, without any new sample
+	void test_seed_progress_rate_and_eta_after_a_stall() {
+		seed_progress p;
+		p.begin(0);
+		p.note_bytes(0, 1000000, 10);
+		p.note_bytes(1000, 1000000, 11);
+		cppcut_assert_equal((uint64_t)1000, p.rate_bps(11));
+		cppcut_assert_operator(0LL, <, p.eta_seconds(11));
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(1000));		// stalled for ~16 min: no rate
+		cppcut_assert_equal(-1LL, p.eta_seconds(1000));			// and no ETA
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(72));		// 61 s after the last sample
+		cppcut_assert_equal(-1LL, p.eta_seconds(72));
+		cppcut_assert_equal((uint64_t)100, p.rate_bps(20));		// stalled 9 s: 1000 bytes over 10 s, falling
+		cppcut_assert_equal((uint64_t)20, p.rate_bps(60));		// 1000 bytes over 50 s
+	}
+
 	void test_status_line_seed_fields() {
 		partition_status s;
 		s.partition = 1;

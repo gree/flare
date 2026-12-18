@@ -863,6 +863,46 @@ void test_wal_tail_reuse_survives_a_wal_switch() {
 }
 
 // a request that is not the kept position, and a handle that is closed and opened again
+// a kept iterator is released after the idle limit with NO further poll, and
+// the WAL it held is then purgeable
+void test_wal_tail_idle_iterator_is_released_without_a_poll() {
+	const char dir[] = "tmp_rocksdb_wal_tail_idle";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(500, 'v');
+	for (int i = 0; i < 20; i++) {
+		cut_assert_equal_int(0, storage_set_string(s, "idle_pre", value));
+	}
+	uint64_t lsn = s->get_latest_sequence_number();
+	cut_assert_equal_int(0, storage_set_string(s, "idle_a", value));
+	vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+	bool more = false;
+	cut_assert_equal_int(0, s->get_updates_since(lsn, u, 0, 0, &more, lsn, 0, NULL, true));
+	cut_assert_operator(u.size(), >, static_cast<size_t>(0));
+	cut_assert_equal_int(1, static_cast<int>(s->wal_tail_kept_for_test()));
+	// within the limit: the sweep keeps it
+	cut_assert_equal_int(0, static_cast<int>(s->wal_tail_sweep_for_test()));
+	cut_assert_equal_int(1, static_cast<int>(s->wal_tail_kept_for_test()));
+	// past the limit, no poll: the periodic tick releases it
+	s->set_wal_tail_idle_ms_for_test(50);
+	usleep(120 * 1000);
+	s->wal_pin_tick(0);
+	cut_assert_equal_int(0, static_cast<int>(s->wal_tail_kept_for_test()));
+	// nothing holds the WAL any more (the kept count is the pinned-iterator count),
+	// and the next poll of that position reads with a fresh iterator
+	const uint64_t fresh = s->wal_tail_fresh_for_test();
+	lsn = last_seq_of(u);
+	cut_assert_equal_int(0, storage_set_string(s, "idle_b", value));
+	u.clear();
+	cut_assert_equal_int(0, s->get_updates_since(lsn, u, 0, 0, &more, lsn, 0, NULL, true));
+	cut_assert_operator(u.size(), >, static_cast<size_t>(0));
+	cut_assert_equal_int(static_cast<int>(fresh + 1), static_cast<int>(s->wal_tail_fresh_for_test()));
+	cut_assert_equal_int(0, s->close());
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
 void test_wal_tail_reuse_only_for_the_exact_position() {
 	const char dir[] = "tmp_rocksdb_wal_tail_exact";
 	mkdir(dir, 0700);

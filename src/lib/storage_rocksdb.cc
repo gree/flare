@@ -5129,6 +5129,8 @@ struct archived_wal {
 }	// anonymous namespace
 
 int storage_rocksdb::wal_pin_tick(uint64_t now_ms) {
+	// idle kept WAL tail iterators pin WAL files: release them on time
+	this->_wal_tail_sweep();
 	if (this->_staging) {
 		return 0;
 	}
@@ -7846,7 +7848,7 @@ bool storage_rocksdb::_wal_tail_take(uint64_t through, wal_tail& out) {
 	bool found = false;
 	pthread_mutex_lock(&this->_mutex_wal_tails);
 	for (size_t i = 0; i < this->_wal_tails.size();) {
-		if (now > this->_wal_tails[i].used_ms + wal_tail_idle_ms) {
+		if (now > this->_wal_tails[i].used_ms + this->_wal_tail_idle_ms) {
 			this->_wal_tails.erase(this->_wal_tails.begin() + i);
 			continue;
 		}
@@ -7872,6 +7874,26 @@ void storage_rocksdb::_wal_tail_put(wal_tail& t) {
 	}
 	this->_wal_tails.push_back(std::move(t));
 	pthread_mutex_unlock(&this->_mutex_wal_tails);
+}
+
+// release the kept iterators idle past the limit, whether or not a poll comes.
+// Takes only _mutex_wal_tails (a leaf lock: no wholelock, no DB call), and an
+// iterator a read is using is not in the list (take moved it out), so none is
+// destroyed under a reader.
+size_t storage_rocksdb::_wal_tail_sweep() {
+	const uint64_t now = wal_tail_now_ms();
+	size_t dropped = 0;
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	for (size_t i = 0; i < this->_wal_tails.size();) {
+		if (now > this->_wal_tails[i].used_ms + this->_wal_tail_idle_ms) {
+			this->_wal_tails.erase(this->_wal_tails.begin() + i);
+			dropped++;
+			continue;
+		}
+		i++;
+	}
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
+	return dropped;
 }
 
 void storage_rocksdb::_wal_tail_drop_all() {

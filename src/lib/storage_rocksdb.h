@@ -375,7 +375,8 @@ protected:
 		wal_tail(): through(0), pending(false), used_ms(0) {}
 	};
 	static const size_t wal_tail_max = 8;
-	static const uint64_t wal_tail_idle_ms = 60 * 1000;
+	static const uint64_t wal_tail_default_idle_ms = 60 * 1000;
+	uint64_t _wal_tail_idle_ms = wal_tail_default_idle_ms;
 	pthread_mutex_t _mutex_wal_tails;
 	std::vector<wal_tail> _wal_tails;
 	uint64_t _wal_tail_reused = 0;
@@ -386,6 +387,7 @@ protected:
 	bool _wal_tail_take(uint64_t through, wal_tail& out);
 	void _wal_tail_put(wal_tail& t);
 	void _wal_tail_drop_all();
+	size_t _wal_tail_sweep();
 	cache_prewarm _prewarm;
 	cache_prewarm::free_memory_fn _prewarm_free_mem;		// empty: cache_prewarm::system_free_memory
 	wal_pin::state _wal_pin_state = wal_pin::state_absent;
@@ -1252,6 +1254,18 @@ public:
 	// the fresh read. Kept iterators are dropped when the handle is closed or
 	// swapped, and after wal_tail_idle_ms unused (they hold their WAL file).
 	uint64_t wal_tail_reused_for_test() const { return __atomic_load_n(&this->_wal_tail_reused, __ATOMIC_RELAXED); }
+	// Idle kept iterators are also released by wal_pin_tick (run every second by
+	// the storage check thread), so one whose follower went away does not pin
+	// its WAL files until the next poll. TEST SEAMS: the idle limit, the number
+	// kept, and a sweep on demand.
+	void set_wal_tail_idle_ms_for_test(uint64_t ms) { this->_wal_tail_idle_ms = ms; }
+	size_t wal_tail_kept_for_test() {
+		pthread_mutex_lock(&this->_mutex_wal_tails);
+		size_t n = this->_wal_tails.size();
+		pthread_mutex_unlock(&this->_mutex_wal_tails);
+		return n;
+	}
+	size_t wal_tail_sweep_for_test() { return this->_wal_tail_sweep(); }
 	uint64_t wal_tail_fresh_for_test() const { return __atomic_load_n(&this->_wal_tail_fresh, __ATOMIC_RELAXED); }
 	// A batch is taken from the iterator by move: nothing is copied into
 	// `updates`, so the reader holds the slice plus the ONE batch the iterator

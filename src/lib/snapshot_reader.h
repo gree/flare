@@ -55,6 +55,8 @@ class snapshot_throttle {
 public:
 	virtual ~snapshot_throttle() {}
 	virtual void charge(uint64_t bytes) = 0;
+	// the configured rate in bytes per second (0 = unlimited or unknown): the reader bounds one step by it
+	virtual uint64_t bytes_per_sec() const { return 0; }
 };
 
 // the node's limiter (rsync-style); bwlimit 0 = unlimited
@@ -65,6 +67,7 @@ public:
 	explicit bwlimit_throttle(bwlimitter& bw) : _bw(bw) {}
 	// sleep_for_bwlimit sleeps by itself; its return value is the time already slept
 	virtual void charge(uint64_t bytes) { _bw.sleep_for_bwlimit(bytes); }
+	virtual uint64_t bytes_per_sec() const { return _bw.get_bwlimit() * 1024; }
 };
 
 class snapshot_reader {
@@ -78,6 +81,9 @@ private:
 	bool				_drop;			// page dropping is on (Linux, residency known)
 	std::vector<unsigned char>	_resident;		// per page: cached before our first read
 
+	// the read size of one step: the chunk, bounded so one step takes about 250 ms at the limiter's rate
+	// (limit / 4, at least 4 KiB, at most the chunk); the chunk when there is no limit
+	size_t _step() const;
 	void _charge(uint64_t n) { if (this->_throttle != NULL && n > 0) this->_throttle->charge(n); }
 	void _drop_range(uint64_t from, uint64_t to);
 	void _release_to(uint64_t& released, uint64_t pos);
@@ -94,7 +100,7 @@ public:
 	bool dropping() const { return this->_drop; }
 
 	// CRC-32 of the whole file; every chunk is charged. buf: chunk bytes of scratch. 0 or -1
-	// progress (optional): called after every chunk with the bytes of THIS pass read so far (the caller rate-limits)
+	// progress (optional): called after every step (a chunk, or less at a low limit: see _step) with the bytes of THIS pass read so far (the caller rate-limits)
 	typedef void (*crc_progress_fn)(void* ctx, uint64_t pass_bytes);
 	int crc(uint32_t& out, char* buf, crc_progress_fn progress = NULL, void* ctx = NULL);
 

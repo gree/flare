@@ -86,6 +86,9 @@ protected:
 	string				_received_master_id;
 	// checked between files and every kSpaceWatchBytes; false stops the transfer
 	boost::function<bool (string&)>	_space_watch;
+	// client side: (received bytes so far, the total the header named; 0 = not named), at most about once a second,
+	// at the header, at each file's end and at the end
+	boost::function<void (uint64_t, uint64_t)>	_progress;
 	// server side: the request asked for capture mode (see the header)
 	bool				_capture;
 	uint64_t			_capture_deadline_sec;
@@ -98,6 +101,7 @@ public:
 	void set_pre_swap_gate(boost::function<bool (string&)> g) { this->_pre_swap_gate = g; };
 	void set_receive_dir(const string& d) { this->_receive_dir = d; };
 	void set_space_watch(boost::function<bool (string&)> w) { this->_space_watch = w; };
+	void set_progress(boost::function<void (uint64_t, uint64_t)> f) { this->_progress = f; };
 	uint64_t get_received_seq() const { return this->_received_seq; };
 	int64_t get_received_count() const { return this->_received_count; };
 	bool is_busy() const { return this->_busy; };

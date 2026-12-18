@@ -52,12 +52,12 @@ def loadPodBase (name : String) : Nat :=
   if n == "peer" then 4 else 0
 
 /-- `(worker, pod index)` of each worker of a load. -/
-def loadPlacement (name : String) (workers : Nat) (spread : Bool) : List (Nat × Nat) :=
-  (List.range workers).map fun w => (w, if spread then loadPodBase name + w else 0)
+def loadPlacement (name : String) (workers : Nat) (spread : Bool) (perPod : Nat := 1) : List (Nat × Nat) :=
+  (List.range workers).map fun w => (w, if spread then loadPodBase name + w / (max perPod 1) else 0)
 
 /-- How many writer pods a load of `workers` workers needs. -/
-def loadPodCount (name : String) (workers : Nat) (spread : Bool) : Nat :=
-  ((loadPlacement name workers spread).map (·.2)).foldl max 0 + 1
+def loadPodCount (name : String) (workers : Nat) (spread : Bool) (perPod : Nat := 1) : Nat :=
+  ((loadPlacement name workers spread perPod).map (·.2)).foldl max 0 + 1
 
 /-- The load-writer pod's ephemeral port range. A per-request load of ~1000 connections/s from one pod to
     one server address uses up the default range (~28k ports, `32768 60999`) in ~30 s; the server (flared
@@ -83,12 +83,19 @@ name, host, port, workers, prefix, rate = sys.argv[1], sys.argv[2], int(sys.argv
 # reply — the clients' model (user decision 2026-10-28: clients connect for
 # each use, a connection lasts seconds at most); keep: one kept-open connection;
 # set-delete-noreply: per-request, and every STORED key is then deleted with
-# noreply on the same connection (a client's fire-and-forget delete)
+# noreply on the same connection (a client's fire-and-forget delete);
+# mix: per-request, a web service's mix (perf-compare): set:get = 1:3, a bounded
+# key space per worker (sets overwrite, gets read keys already set), ~10 % of
+# the keys carry a ~6 KB value and the rest ~100 B; a get's reply is HIT or MISS
 mode = sys.argv[7] if len(sys.argv) > 7 else 'per-request'
 per_request = mode != 'keep'
 noreply_delete = mode == 'set-delete-noreply'
+mix = mode == 'mix'
+import random
 # first worker id: a load spread over several pods runs worker w alone in its pod
 wbase = int(sys.argv[8]) if len(sys.argv) > 8 else 0
+# the key space of one worker in the mix mode
+nkeys = int(sys.argv[9]) if len(sys.argv) > 9 else 5000
 stop = '/tmp/lw-stop-' + name
 
 def us():
@@ -158,12 +165,27 @@ def worker(w):
     peer = '-'
     buf = b''
     n = 0
+    sets = 0
     interval = 1.0 / rate if rate > 0 else 0.0
     nxt = time.monotonic()
     while not os.path.exists(stop):
         n += 1
-        k = '%s_%d_%d' % (prefix, w, n)
-        v = 'v%s-%d-%d' % (prefix, w, n)
+        op = 'set'
+        if mix:
+            if sets == 0 or n % 4 == 1:
+                idx = sets % nkeys
+                sets += 1
+            else:
+                op = 'get'
+                idx = random.randrange(min(sets, nkeys))
+            k = '%s_%d_%d' % (prefix, w, idx)
+            size = 6000 if idx % 10 == 0 else 100
+            v = 'x' * size
+            lv = ('s%d' % size) if op == 'set' else 'g%d' % size
+        else:
+            k = '%s_%d_%d' % (prefix, w, n)
+            v = 'v%s-%d-%d' % (prefix, w, n)
+            lv = v
         t0 = us()
         m0 = mus()
         broken = False
@@ -191,15 +213,29 @@ def worker(w):
                 peer = ip
                 buf = b''
             s.settimeout(left())
-            s.sendall(('set %s 0 0 %d\\r\\n%s\\r\\n' % (k, len(v), v)).encode())
-            while b'\\r\\n' not in buf:
+            if op == 'get':
+                s.sendall(('get %s\\r\\n' % k).encode())
+            else:
+                s.sendall(('set %s 0 0 %d\\r\\n%s\\r\\n' % (k, len(v), v)).encode())
+            while True:
+                if op == 'get' and buf.startswith(b'VALUE'):
+                    if buf.endswith(b'END\\r\\n'):
+                        break
+                elif b'\\r\\n' in buf:
+                    break
                 s.settimeout(left())
-                d = s.recv(4096)
+                d = s.recv(65536)
                 if not d:
                     raise ConnectionError('EOF')
                 buf += d
-            line, buf = buf.split(b'\\r\\n', 1)
-            reply = line.decode(errors='replace').strip().replace(' ', '_') or 'EMPTY'
+            if op == 'get' and buf.startswith(b'VALUE'):
+                reply = 'HIT'
+                buf = b''
+            else:
+                line, buf = buf.split(b'\\r\\n', 1)
+                reply = line.decode(errors='replace').strip().replace(' ', '_') or 'EMPTY'
+                if op == 'get' and reply == 'END':
+                    reply = 'MISS'
             if noreply_delete and reply == 'STORED':
                 s.sendall(('delete %s noreply\\r\\n' % k).encode())
         except socket.timeout:
@@ -210,7 +246,7 @@ def worker(w):
             broken = True
         t1 = us()
         m1 = mus()
-        out.write('%d %d %s %s %s %d %d %s %d %d %d %d %d\\n' % (w, n, k, v, reply, t0, t1, peer, m0, m1, rd, cd, lport))
+        out.write('%d %d %s %s %s %d %d %s %d %d %d %d %d\\n' % (w, n, k, lv, reply, t0, t1, peer, m0, m1, rd, cd, lport))
         if broken:
             # a failed request: look the name up again at once (rate-limited), the next
             # request still connects to the last good address
@@ -326,13 +362,20 @@ def Ctx.resolveForWriter (c : Ctx) (pod host : String) : IO (Except String Strin
     `noreply` (its record is the set's; the key is gone afterwards, so such a
     load is never checked for missing writes). -/
 def Ctx.startLoad (c : Ctx) (name host : String) (workers : Nat) (rate : Nat) (perRequest : Bool := true)
-    (noreplyDelete : Bool := false) (spread : Bool := false) : IO Bool := do
+    (noreplyDelete : Bool := false) (spread : Bool := false) (mix : Bool := false) (perPod : Nat := 1)
+    (keys : Nat := 5000) : IO Bool := do
   let ns ← IO.monoNanosNow
   let pfx := s!"lw{name}{(← epochNow)}{ns % 1000000}"
-  let mode := if noreplyDelete then "set-delete-noreply" else if perRequest then "per-request" else "keep"
+  let mode := if mix then "mix" else if noreplyDelete then "set-delete-noreply" else if perRequest then "per-request" else "keep"
   -- one process per pod: a spread load runs worker w alone (`wbase` w) in its pod
+  -- (`perPod` workers share a pod: their ids are contiguous, one process per pod)
   let groups : List (Nat × Nat × Nat) :=
-    if spread then (loadPlacement name workers true).map fun (w, i) => (i, w, 1) else [(0, 0, workers)]
+    if spread then
+      let place := loadPlacement name workers true perPod
+      (place.map (·.2)).eraseDups.map fun i =>
+        let ws := (place.filter (·.2 == i)).map (·.1)
+        (i, ws.head!, ws.length)
+    else [(0, 0, workers)]
   for (i, wbase, n) in groups do
     -- a name that does not resolve fails the setup; the writer then keeps resolving it in the background
     -- like a client's resolver cache (every 2 s and after a failed connect) and connects to the last good
@@ -341,7 +384,7 @@ def Ctx.startLoad (c : Ctx) (name host : String) (workers : Nat) (rate : Nat) (p
     match ← c.resolveForWriter (loadWriterPodN c i) host with
       | .ok _ => pure ()
       | .error e => c.event s!"load {name} could not start in pod {loadWriterPodN c i}: {host} did not resolve ({e.take 200})"; return false
-    let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-{wbase}.log /tmp/lw-{name}-addr-{wbase}.txt; nohup python3 /tmp/lw.py {name} {host} {c.cfg.flarePort} {n} {pfx} {rate} {mode} {wbase} >/tmp/lw-{name}-{wbase}.out 2>&1 &"
+    let cmd := s!"rm -f /tmp/lw-stop-{name} /tmp/lw-{name}-{wbase}.log /tmp/lw-{name}-addr-{wbase}.txt; nohup python3 /tmp/lw.py {name} {host} {c.cfg.flarePort} {n} {pfx} {rate} {mode} {wbase} {keys} >/tmp/lw-{name}-{wbase}.out 2>&1 &"
     let cmd := if spread then cmd else s!"rm -f /tmp/lw-{name}-*.log /tmp/lw-{name}-addr-*.txt; " ++ cmd
     match ← kubectl ["exec", loadWriterPodN c i, "-n", c.cfg.«namespace», "--", "sh", "-c", cmd] with
     | .ok _ => pure ()
@@ -504,9 +547,9 @@ structure LoadResult where
 /-- Stop a load and read every worker's log (bounded wait for the markers).
     `none` = a log is missing or rejected (the measurement is UNOBSERVABLE). Per writer pod, one event line
     with the connections it opened and its rate: what each source address carried. -/
-def Ctx.stopLoad (c : Ctx) (name : String) (workers : Nat) (spread : Bool := false) : IO (Option LoadResult) := do
+def Ctx.stopLoad (c : Ctx) (name : String) (workers : Nat) (spread : Bool := false) (perPod : Nat := 1) : IO (Option LoadResult) := do
   let ns := c.cfg.«namespace»
-  let place := loadPlacement name workers spread
+  let place := loadPlacement name workers spread perPod
   let podIdx := (place.map (·.2)).eraseDups
   for i in podIdx do
     discard <| kubectl ["exec", loadWriterPodN c i, "-n", ns, "--", "sh", "-c", s!"touch /tmp/lw-stop-{name}"]
@@ -550,7 +593,8 @@ def Ctx.stopLoad (c : Ctx) (name : String) (workers : Nat) (spread : Bool := fal
     c.event s!"load {name} writer pod {loadWriterPodN c i} (workers {ws}): {rs.length} requests, {conns} connections = {if span == 0 then 0 else conns * 1000000 / span}/s over {span / 1000000} s from this source address"
   return some { recs := all, windows := wins }
 
-def LoadRec.ack (r : LoadRec) : Bool := r.reply == "STORED"
+/-- STORED (a set), HIT / MISS (a get of the mix mode: a miss is a reply, not an error) -/
+def LoadRec.ack (r : LoadRec) : Bool := r.reply == "STORED" || r.reply == "HIT" || r.reply == "MISS"
 
 /-- The acknowledged requests as the harness's write records (for `missingAcks`). -/
 def LoadRec.toWrite (r : LoadRec) : WriteRec :=

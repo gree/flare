@@ -37,6 +37,23 @@ on:
         type: choice
         options: [default, jammy]
         default: default
+      perf_image_set:
+        description: 'Performance comparison (suite perf-compare, own leg; with no suites input ONLY that leg runs): which image set to measure under the same cluster shape, config and load. previous = the released images of perf_previous_tag, candidate = this build, both = previous then candidate in one run, both-reversed = candidate then previous (to see an order effect), then scripts/perf_compare.py on the two results'
+        type: choice
+        options: [none, both, both-reversed, candidate, previous]
+        default: none
+      perf_previous_tag:
+        description: 'perf-compare: image tag of the previous release (e.g. 0.1.0-rc81; ghcr.io/gree/flare-node-rocksdb and flare-operator). Required for previous and both'
+        type: string
+        default: ''
+      perf_phase_minutes:
+        description: 'perf-compare: minutes of each load phase (steady, peak)'
+        type: string
+        default: '10'
+      perf_long_minutes:
+        description: 'perf-compare: minutes of the long (growth) phase: 10 default, 60 for a nightly / manual run'
+        type: string
+        default: '10'
 
 permissions:
   contents: read
@@ -71,6 +88,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.pull_request.head.sha }}
           SUITES_INPUT: ${{ inputs.suites }}
+          PERF_SET: ${{ inputs.perf_image_set || 'none' }}
           BASE: ${{ github.event.pull_request.base.sha }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -147,6 +165,7 @@ jobs:
             {"group":"node-ops-placement-spread","suites":"node-ops-placement-spread"},
             {"group":"node-ops-operator-memory","suites":"operator-memory-big-namespace"},
             {"group":"stats-cost","suites":"stats-cost"},
+            {"group":"perf-compare","suites":"perf-compare"},
             {"group":"wal-archive","suites":"wal-archive"},
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-restore"},
             {"group":"wal-follow-dial","suites":"wal-standby-dial,wal-standby-split"},
@@ -161,8 +180,14 @@ jobs:
           all=$(echo "$default" | jq -r '[.[].suites] | join(",")')
           if [ -n "$SUITES_INPUT" ]; then
             matrix=$(jq -cn --arg s "$SUITES_INPUT" '[{"group":"single-suite","suites":$s}]')
+          elif [ "$PERF_SET" != none ] && [ -n "$PERF_SET" ]; then
+            # a performance comparison run: ONLY its leg (it takes an hour or more)
+            matrix=$(echo "$default" | jq -c '[.[] | select(.group == "perf-compare")]')
           else
-            matrix=$(echo "$default" | jq -c .)
+            # the performance comparison is a release measurement, not a PR check: its leg is in the
+            # matrix only when asked for (perf_image_set); its suite stays in all_suites so the
+            # shard check below still sees it assigned
+            matrix=$(echo "$default" | jq -c '[.[] | select(.group != "perf-compare")]')
           fi
           # Skip the matrix only when ALL of these hold, otherwise run it:
           #  1. this push (before..after) touched nothing but docs/ or *.md;
@@ -405,7 +430,7 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && format('e2e-manual-{0}-{1}', github.run_id, matrix.group) || format('e2e-{0}-{1}-{2}', github.head_ref || github.ref, inputs.evaluation || 'none', matrix.group) }}
       cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
-    timeout-minutes: ${{ inputs.evaluation != '' && inputs.evaluation != 'none' && 240 || 150 }}
+    timeout-minutes: ${{ (matrix.group == 'perf-compare' || (matrix.group == 'single-suite' && inputs.suites == 'perf-compare')) && 480 || (inputs.evaluation != '' && inputs.evaluation != 'none' && 240 || 150) }}
     strategy:
       fail-fast: false
       matrix:
@@ -516,6 +541,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_verify_copy.py'
           python3 -m unittest discover -s scripts/tests -p 'test_snapshot_receive.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_perf_compare.py'
 
       - name: Build Lean operator and tests
         env:
@@ -900,6 +926,11 @@ jobs:
           FLARE_E2E_LOG_DIR: ${{ github.workspace }}/ci-results/logs
           SUITE_GROUP: ${{ matrix.group }}
           SUITES: ${{ matrix.suites }}
+          # the performance comparison (suite perf-compare): image set, previous release tag, load minutes
+          PERF_SET: ${{ inputs.perf_image_set || 'none' }}
+          PERF_PREV_TAG: ${{ inputs.perf_previous_tag }}
+          PERF_PHASE_MIN: ${{ inputs.perf_phase_minutes || '10' }}
+          PERF_LONG_MIN: ${{ inputs.perf_long_minutes || '10' }}
         run: |
           set -euo pipefail
           mkdir -p ci-results
@@ -947,7 +978,36 @@ jobs:
               *) echo "Unknown evaluation profile"; exit 1 ;;
             esac
           fi
+          # perf-compare: the image set(s) to measure; the suite skips without it. Time: per image set
+          # the phases (2 x phase + 5 + 3 minutes of operations + long) and the deploy, 15 minutes slack.
+          if echo ",$SUITES," | grep -q ',perf-compare,' && [ "$PERF_SET" != none ]; then
+            if [ "$PERF_SET" != candidate ] && [ -z "$PERF_PREV_TAG" ]; then
+              echo "::error::perf_image_set=$PERF_SET needs perf_previous_tag"; exit 1
+            fi
+            export FLARE_E2E_PERF_SET="$PERF_SET" FLARE_E2E_PERF_PREV_TAG="$PERF_PREV_TAG" \
+                   FLARE_E2E_PERF_PHASE_MIN="$PERF_PHASE_MIN" FLARE_E2E_PERF_LONG_MIN="$PERF_LONG_MIN" \
+                   FLARE_E2E_PERF_DIR="$GITHUB_WORKSPACE/ci-results/perf-compare"
+            sets=1; if [ "$PERF_SET" = both ] || [ "$PERF_SET" = both-reversed ]; then sets=2; fi
+            limit=$(( (( 2 * PERF_PHASE_MIN + PERF_LONG_MIN + 25 ) * sets) * 60 ))
+          fi
           timeout --kill-after=30 "$limit" .lake/build/bin/flare_e2e --filter "$SUITES" 2>&1 | tee ../ci-results/e2e.log
+
+      # The two results of a `both` run (or of two runs whose JSON files are put in one directory): the
+      # comparison with its verdicts, in the job summary and in the artifact. A failed verdict fails the leg.
+      - name: Compare the previous release and the candidate (perf-compare)
+        if: ${{ always() && (matrix.group == 'perf-compare' || (matrix.group == 'single-suite' && inputs.suites == 'perf-compare')) && (inputs.perf_image_set == 'both' || inputs.perf_image_set == 'both-reversed') }}
+        shell: bash
+        run: |
+          d=ci-results/perf-compare
+          if [ ! -f "$d/perf-previous.json" ] || [ ! -f "$d/perf-candidate.json" ]; then
+            echo "::error::a perf-compare result is missing in $d: $(ls "$d" 2>/dev/null | tr '\n' ' ')"; exit 1
+          fi
+          rc=0
+          python3 scripts/perf_compare.py "$d/perf-previous.json" "$d/perf-candidate.json" \
+            --md "$d/compare.md" --json "$d/compare.json" > /dev/null || rc=$?
+          cat "$d/compare.md" >> "$GITHUB_STEP_SUMMARY"
+          for r in previous candidate; do cat "$d/perf-$r.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true; done
+          exit $rc
 
       - name: Preserve tested revision and results
         if: always()

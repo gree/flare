@@ -70,6 +70,10 @@ run の範囲だけを示す（候補は未固定。R5）。
    単独実行は全体 CI に数えない（台帳の `scope: single-suite` は
    `check_safety_evidence.py` が候補の CI 段階に数えない）。通常の PR の全体チェック
    は維持する。リリース候補が固まったら、**同一 SHA で全体検証**する。
+4. 性能の比較（リリース条件 2）: 全体検証に加えて、前の rc と候補の image を同じ kind 構成・
+   同じ設定・同じ負荷で測り、判定する。workflow_dispatch の `perf_image_set=both`
+   （`perf_previous_tag` に前の rc のタグ、長時間 phase は `perf_long_minutes=60`）。結果の
+   `compare.md` をリリースの統合 PR に貼る。手順と判定の閾値は `docs/perf-compare.md`。
 
 ## 本番必須
 

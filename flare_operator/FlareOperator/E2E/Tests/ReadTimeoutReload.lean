@@ -45,6 +45,9 @@ private def pod : String := s!"{cfg.name}-nodes-0"
 private def explicitSec : Nat := 8
 /-- spec.rocksdb.clientIdleTimeoutSeconds set through the FlareCluster -/
 private def clientIdleSec : Nat := 12
+/-- spec.rocksdb.maxConnection / backLog set through the FlareCluster (not the default) -/
+private def maxConnectionSet : Nat := 4096
+private def backLogSet : Nat := 1024
 /-- Measurement cap: well above 30 s, far below the 600 s default. -/
 private def capSec : Nat := 75
 
@@ -240,6 +243,62 @@ def suite : TestSuite := {
               -- which the operator then leaves alone
               discard <| patch "{\"flushAllEnabled\":null}"
               return .pass },
+
+    { name := s!"spec.rocksdb.maxConnection = {maxConnectionSet}, backLog = {backLogSet}: the operator writes max-connection and back-log, a reload applies max_connection (log and stats), no pod restarts; removing them drops the lines"
+      run := do
+        let restartsBefore := (← kubectl ["get", "pod", pod, "-n", cfg.«namespace», "-o", "jsonpath={.status.containerStatuses[0].restartCount}"]).toOption
+        let patch := fun (rocksdb : String) =>
+          kubectl ["patch", "flarecluster", cfg.name, "-n", cfg.«namespace», "--type", "merge",
+            "-p", s!"\{\"spec\":\{\"rocksdb\":{rocksdb}}}"]
+        match ← patch s!"\{\"maxConnection\":{maxConnectionSet},\"backLog\":{backLogSet},\"flushAllEnabled\":true}" with
+        | .error e => return .fail s!"could not set maxConnection / backLog: {e}"
+        | .ok _ => pure ()
+        let mounted ← waitForCondition "the mounted extra.conf carries max-connection and back-log" 180 do
+          let c ← mountedConf
+          return containsSubstr c s!"max-connection = {maxConnectionSet}" && containsSubstr c s!"back-log = {backLogSet}"
+        if !mounted then return .fail "the operator never wrote max-connection / back-log into the pod's extra.conf"
+        match ← reloadAndRead with
+        | .error e => return .fail e
+        | .ok _ => pure ()
+        let log ← kubectlLogs pod cfg.«namespace» 5000
+        let applied := (log.splitOn "\n").filter fun l =>
+          containsSubstr l "max_connection:" && containsSubstr l s!"-> {maxConnectionSet}"
+        IO.eprintln s!"# reload lines: {applied}"
+        if applied.isEmpty then return .fail s!"the reload did not print 'max_connection: A -> {maxConnectionSet}'"
+        -- the limit a node reports and the refusals it counted
+        let stats ← kubectl ["exec", pod, "-n", cfg.«namespace», "--", "bash", "-c",
+          s!"exec 3<>/dev/tcp/127.0.0.1/{cfg.flarePort}; printf 'stats\\r\\nquit\\r\\n' >&3; timeout 5 tr -d '\\r' <&3"]
+        match stats with
+        | .error e => return .fail s!"could not read stats: {e}"
+        | .ok out =>
+          if !containsSubstr out s!"STAT max_connection {maxConnectionSet}" then
+            return .fail s!"stats does not report max_connection {maxConnectionSet}: {out.take 400}"
+          if !containsSubstr out "STAT connections_refused 0" then
+            return .fail s!"stats does not report connections_refused 0: {out.take 400}"
+        let restartsAfter := (← kubectl ["get", "pod", pod, "-n", cfg.«namespace», "-o", "jsonpath={.status.containerStatuses[0].restartCount}"]).toOption
+        if restartsBefore != restartsAfter then
+          return .fail s!"the container restarted ({restartsBefore} -> {restartsAfter}): maxConnection must apply by SIGHUP"
+        match ← patch "{\"maxConnection\":null,\"backLog\":null,\"flushAllEnabled\":true}" with
+        | .error e => return .fail s!"could not remove maxConnection / backLog: {e}"
+        | .ok _ => pure ()
+        let gone ← waitForCondition "the mounted extra.conf no longer carries max-connection / back-log" 180 do
+          let c ← mountedConf
+          return !containsSubstr c "max-connection" && !containsSubstr c "back-log"
+        if !gone then return .fail "max-connection / back-log stayed in the pod's extra.conf after they were removed from the spec"
+        discard <| patch "{\"flushAllEnabled\":null}"
+        -- the input contract: the CRD accepts the bounds and refuses values beyond them (flared reads both as a
+        -- C int; maxConnection is bounded by the fd and memory budget, backLog by the largest somaxconn)
+        for (field, bad) in [("maxConnection", 32769), ("backLog", 65536), ("maxConnection", 0), ("backLog", 2147483648)] do
+          match ← patch s!"\{\"{field}\":{bad}}" with
+          | .ok _ =>
+            discard <| patch s!"\{\"{field}\":null}"
+            return .fail s!"the CRD accepted {field} = {bad} (outside its bounds)"
+          | .error _ => pure ()
+        for (field, edge) in [("maxConnection", 32768), ("backLog", 65535)] do
+          match ← patch s!"\{\"{field}\":{edge}}" with
+          | .error e => return .fail s!"the CRD refused {field} = {edge} (its upper bound): {e}"
+          | .ok _ => discard <| patch s!"\{\"{field}\":null}"
+        return .pass },
 
     { name := s!"net-read-timeout = {explicitSec} set explicitly: a SIGHUP reload applies it, and a second reload with the file unchanged keeps it (measured)"
       run := do

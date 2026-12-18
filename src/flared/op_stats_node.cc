@@ -114,6 +114,8 @@ int op_stats_node::_run_server() {
 		this->_send_stats(singleton<flared>::instance().get_req_thread_pool(),singleton<flared>::instance().get_other_thread_pool(),
 				singleton<flared>::instance().get_storage(),
 				singleton<flared>::instance().get_cluster());
+		// the limit curr_connections is held against (applied: a reload changes it)
+		this->_send_stat("max_connection", static_cast<uint32_t>(ini_option_object().get_max_connection()));
 		// APPLIED cluster-replication state (not the config file's desired
 		// state): the operator level-triggers on the difference — a SIGHUP
 		// that raced the ConfigMap mount propagation leaves flared running

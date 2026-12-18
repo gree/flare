@@ -1555,6 +1555,57 @@ still holds, so this cannot be checked beforehand.
 `repl_follow_enabled: 1 -> 0` on every pod), then
 `replIdentityForward: false`. Data stays as it is; nothing is rebuilt.
 
+## FlareConnectionLimitReached (warning) {#connection-limit}
+
+flared keeps one thread per connection, up to `max-connection` (default 8192;
+until rc82 it was 128). A new connection beyond the limit — a client, a probe,
+the operator — is closed at once, logged as `too many connections [N] ->
+closing socket` and counted in `flare_node_connections_refused_total`. The
+alert fires when that counter rose in 5 minutes while the connections open
+(`memcached_current_connections`) are above 80 % of the limit
+(`flare_node_max_connection`).
+
+The usual cause is idle connections that are not closed: the pods of a client
+deployment that were deleted in a rollout leave half-open sockets that flared
+holds until its idle timeout (`net_read_timeout`, 600 s, or
+`spec.rocksdb.clientIdleTimeoutSeconds`). A production cluster ran out of 128
+on four pods for about 20 minutes that way.
+
+- Look at who holds them: `ss -tn state established '( sport = :12121 )'` in
+  the pod, grouped by peer address.
+- Shorten `spec.rocksdb.clientIdleTimeoutSeconds` (see
+  [the cordon move](#cordon-move)), or raise
+  `spec.rocksdb.maxConnection`. Both apply by SIGHUP, no pod restart.
+- `backLog` (the listen queue, default 8192) is read at start only: it takes
+  effect when the pod restarts. The kernel caps it at `net.core.somaxconn`.
+
+**What a connection costs** (measured, local flared with RocksDB, stack-size
+128 KiB, 8192 idle connections held): 8203 threads, resident memory 34 MB ->
+149 MB (about 14 KB a connection), 8205 descriptors, the host's available
+memory down 376 MB (resident 115 MB + kernel thread stacks 128 MB + socket
+memory 107 MB; the last two are charged to the pod's cgroup although they are
+not in the process's RSS). The request latency of a steady client did not move
+(p50 0.01–0.04 ms, p99 <= 0.1 ms, max <= 0.4 ms, with 0, 128, 1024, 4096 and
+8192 idle connections). `stack-size` bounds the virtual size only (1024 KiB:
+1.6 GB, 8192 KiB: 8.8 GB at 1024 threads), not the resident memory (48.6 MB in
+all three). Limits above 8192 were not measured: plan 45 KB a connection
+(0.35 GB per 8192) against the pod's memory limit.
+
+**Descriptors.** flared sets `RLIMIT_NOFILE` to `2 x max-connection + 16` at
+start and again on every reload, only upward. Without `CAP_SYS_RESOURCE` it
+cannot raise the hard limit: it then logs `setrlimit() failed ... max-connection
+N needs M descriptors`, raises the soft limit to the hard limit if that is
+higher, keeps running, and new connections beyond about (limit - 16) / 2 fail
+with "too many open files" before `max-connection` is reached. Raise the
+container's nofile limit (the usual runtimes give 65536 or more) or lower
+`maxConnection`.
+
+**Slow stop with many connections.** On SIGTERM flared waits for each
+connection thread, up to 60 s each (`thread shutdown timeout`): with thousands
+of idle connections a stop can outlast the pod's grace period and the kubelet
+kills it. That is the behaviour of before; the larger default makes it more
+likely.
+
 ## Sizing flared memory and storage {#sizing}
 
 These are floors, not bounds. The kind measurements bound nothing for

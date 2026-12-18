@@ -314,6 +314,20 @@ cluster:
   # flare_operator_cordon_move_unserved_seconds). Shorter closes idle clients
   # sooner; a client behind a load balancer that forgets a half-closed
   # connection may then wait in close() (libmemcached SO_LINGER, 1000 s).
+  # maxConnection (flared max-connection; default 8192): connections flared
+  # accepts at once, one thread each. A new connection beyond it (a client, a
+  # probe, the operator) is closed at once and counted in
+  # flare_node_connections_refused_total (alert FlareConnectionLimitReached).
+  # Measured with 8192 idle connections: about 115 MB resident, 130 MB kernel
+  # thread stacks and 105 MB of socket memory on top of an idle flared (about
+  # 0.35 GB in all, charged to the pod), request latency unchanged; see
+  # docs/RUNBOOK.md#connection-limit. Dynamic: applied by SIGHUP, no pod
+  # restart. A raise also raises flared's descriptor limit (2 x maxConnection
+  # + 16) on that reload, but only as far as the container's hard limit
+  # (ulimit -Hn) allows without CAP_SYS_RESOURCE; flared logs it when short.
+  # backLog (flared back-log; default 8192): the listen backlog. Startup-only:
+  # it takes effect when the pod restarts, a SIGHUP does not change it. The
+  # kernel caps it at net.core.somaxconn (4096 on current kernels).
   rocksdb:
     maxTotalThreadQueue: 200000
     replIdentityForward: true

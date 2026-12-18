@@ -90,6 +90,10 @@ const stat_mapping flared_gauges[] = {
 	{ "live_count_fault_total",    "flare_node_live_count_fault_total",   "counter" },
 	{ "live_count_emitted_total",  "flare_node_live_count_emitted_total", "counter" },
 	{ "proxy_write_dropped",     "flare_node_proxy_write_dropped",     "counter" },
+	// connections closed at once because max-connection was reached, and the
+	// limit itself (the alert compares memcached_current_connections to it)
+	{ "connections_refused",     "flare_node_connections_refused_total", "counter" },
+	{ "max_connection",          "flare_node_max_connection",          "gauge"   },
 	// in-cluster forwards to replicas: queued now (gauge) and answered with a
 	// refusal / with "already newer" (counters); the drain gate reads them
 	{ "proxy_write_in_flight",   "flare_node_proxy_write_in_flight",   "gauge"   },

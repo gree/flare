@@ -30,6 +30,7 @@
 #include <handler_wal_follower.h>
 #include <op_repl_sync_wal.h>
 #include <op_repl_snapshot.h>
+#include <external_follower.h>
 #include <connection_tcp.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -8352,6 +8353,183 @@ void test_reseed_serve_ends_when_the_receiver_stops_reading() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
+namespace {
+	struct live_serve_run {
+		serve_op* op;
+		volatile bool done;
+		int result;
+		pthread_t th;
+		static void* run(void* a) {
+			live_serve_run* self = static_cast<live_serve_run*>(a);
+			self->result = self->op->_run_server();
+			self->done = true;
+			return NULL;
+		}
+	};
+	struct live_client_run {
+		op_repl_snapshot* op;
+		volatile bool done;
+		int result;
+		pthread_t th;
+		static void* run(void* a) {
+			live_client_run* self = static_cast<live_client_run*>(a);
+			self->result = self->op->run_client();
+			self->done = true;
+			return NULL;
+		}
+	};
+	volatile uint64_t g_live_got = 0;
+	volatile uint64_t g_live_total = 0;
+	std::vector<std::string> g_live_stages;
+	void live_progress(uint64_t got, uint64_t total) {
+		g_live_got = got;
+		g_live_total = total;
+	}
+	void live_stage(const char* n) {
+		g_live_stages.push_back(n);
+	}
+}
+
+// The live numbers of a throttled transfer to an EXTERNAL follower: the master's sent bytes move between two
+// samples while the serve is active (total = the checkpoint's size, started set), the receiver's progress
+// follows with the total named in the header, the stages after the transfer are told in order, and the live
+// numbers are back to zero when the serve ends (snapshot_bytes then holds the transfer).
+void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	// a failed assertion leaves the test at once: the two storages (their LOCKs, the directories) and the
+	// process-wide registry must not stay behind (the serve tests after this one hung on them)
+	struct cleanup {
+		storage_rocksdb*& a;
+		storage_rocksdb*& b;
+		cleanup(storage_rocksdb*& x, storage_rocksdb*& y) : a(x), b(y) {}
+		~cleanup() {
+			external_follower_registry::instance().reset();
+			drop_rocksdb(b, wal_slave_dir);
+			drop_rocksdb(a, wal_master_dir);
+		}
+	} cleanup_on_exit(dest, m);
+	fill_incompressible(m, 4);
+	external_follower_registry& efr = external_follower_registry::instance();
+	external_follower_registry::config ec;
+	ec.peers.insert("127.0.0.1");
+	ec.snapshot_bwlimit_kbps = 1024;		// ~1 MB/s, charged for the CRC pass and the stream: seconds; a step is 256 KiB (limit / 4), a CRC pass of the 4 MB lasts ~4 s, so the once-a-second reports fall inside it
+	efr.configure(ec);
+	efr.note_master(true);
+	serve_pair sp;
+	cut_assert_operator(sp.afd, >=, 0);
+	shared_connection sc(new connection_tcp(sp.afd, sp.addr));
+	serve_op* sop = new serve_op(sc, m);
+	live_serve_run sr;
+	sr.op = sop;
+	sr.done = false;
+	sr.result = 0;
+	string staging;
+	cut_assert_equal_int(0, dest->prepare_snapshot_staging(staging));
+	shared_connection cc(new connection_tcp(sp.cfd, sp.addr));
+	op_repl_snapshot* cop = new op_repl_snapshot(cc, dest);
+	cop->set_receive_dir(staging);
+	g_live_got = 0;
+	g_live_total = 0;
+	cop->set_progress(live_progress);
+	live_client_run cr;
+	cr.op = cop;
+	cr.done = false;
+	cr.result = 0;
+	cut_assert_equal_int(0, pthread_create(&sr.th, NULL, &live_serve_run::run, &sr));
+	cut_assert_equal_int(0, pthread_create(&cr.th, NULL, &live_client_run::run, &cr));
+	// sample the master's registry about every 400 ms while the serve runs
+	vector<uint64_t> sent;
+	vector<uint64_t> work;			// checked + sent
+	int in_crc_growth = 0;			// samples where only the CRC pass moved: sent flat, checked up
+	uint64_t prev_sent = 0, prev_checked = 0, checked_max = 0;
+	bool work_went_back = false, receiver_over_total = false;
+	uint64_t total_seen = 0, started_seen = 0;
+	bool active_seen = false;
+	const uint64_t t0 = serve_mono_ms();
+	while (!sr.done && serve_mono_ms() - t0 < 60000) {
+		vector<external_follower_registry::record> v = efr.get_records();
+		if (!v.empty() && v[0].snapshots_active > 0) {
+			active_seen = true;
+			if (v[0].snapshot_sent_bytes > 0) {
+				sent.push_back(v[0].snapshot_sent_bytes);
+			}
+			const uint64_t w = v[0].snapshot_checked_bytes + v[0].snapshot_sent_bytes;
+			if (!work.empty() && w < work.back()) {
+				work_went_back = true;		// asserted after the threads are joined
+			}
+			if (w > 0) work.push_back(w);
+			if (v[0].snapshot_sent_bytes == prev_sent && v[0].snapshot_checked_bytes > prev_checked) {
+				in_crc_growth++;
+			}
+			prev_sent = v[0].snapshot_sent_bytes;
+			prev_checked = v[0].snapshot_checked_bytes;
+			if (prev_checked > checked_max) checked_max = prev_checked;
+			if (v[0].snapshot_total_bytes > 0) total_seen = v[0].snapshot_total_bytes;
+			if (v[0].snapshot_started_unix > 0) started_seen = v[0].snapshot_started_unix;
+			// a sample of the receiver's side too: the live bytes never exceed what the header named
+			if (g_live_total != 0 && g_live_got > g_live_total) {
+				receiver_over_total = true;
+			}
+		}
+		usleep(400 * 1000);
+	}
+	const bool finished_in_time = sr.done;
+	pthread_join(sr.th, NULL);
+	pthread_join(cr.th, NULL);
+	delete sop;
+	cut_assert_false(work_went_back, cut_message("checked + sent went back within a transfer"));
+	cut_assert_false(receiver_over_total, cut_message("the receiver's live bytes exceeded the total its header named"));
+	cut_assert_true(finished_in_time, cut_message("the serve did not end within 60 s"));
+	cut_assert_equal_int(0, sr.result);
+	cut_assert_equal_int(0, cr.result);
+	cut_assert_true(active_seen);
+	// not set up when the transfer was too short to sample twice: never a pass by luck
+	cut_assert_operator((int)sent.size(), >=, 2, cut_message("the transfer was too short to sample twice (%d samples)", (int)sent.size()));
+	cut_assert_operator(sent.back(), >, sent.front());
+	for (size_t i = 1; i < sent.size(); i++) {
+		cut_assert_operator(sent[i], >=, sent[i - 1]);
+	}
+	cut_assert_operator(total_seen, >, (uint64_t)3 * 1024 * 1024);
+	cut_assert_operator(started_seen, >, (uint64_t)0);
+	// the live work moves inside a file's CRC pass too (nothing is sent then): at least two samples where only
+	// `checked` grew, and `checked` reaches the file sizes (the checkpoint's size) by the end
+	cut_assert_operator(in_crc_growth, >=, 2, cut_message("checked + sent did not move inside a CRC pass (%d samples)", in_crc_growth));
+	cut_assert_operator(work.size(), >=, (size_t)2);
+	cut_assert_operator(work.back(), >, work.front());
+	cut_assert_operator(checked_max, >, (uint64_t)0);
+	cut_assert_operator(checked_max, <=, total_seen);
+	cut_assert_operator(work.back(), <=, 2 * total_seen);
+	cut_assert_operator(sent.back(), <=, total_seen);
+	// the receiver: the header named the same total, the last progress is everything
+	cut_assert_equal_int((int)total_seen, (int)g_live_total);
+	cut_assert_equal_int((int)total_seen, (int)g_live_got);
+	// the serve ended: nothing in flight, the counter holds the transfer
+	vector<external_follower_registry::record> v = efr.get_records();
+	cut_assert_equal_int(1, (int)v.size());
+	cut_assert_equal_int(0, (int)v[0].snapshot_sent_bytes);
+	cut_assert_equal_int(0, (int)v[0].snapshot_checked_bytes);
+	cut_assert_equal_int(0, (int)v[0].snapshot_total_bytes);
+	cut_assert_equal_int(0, (int)v[0].snapshot_started_unix);
+	cut_assert_equal_int(1, (int)v[0].snapshot_count);
+	cut_assert_equal_int((int)total_seen, (int)v[0].snapshot_bytes);
+	// the stages after the transfer: verify, restore, count, in this order
+	g_live_stages.clear();
+	dest->set_install_stage_hook(live_stage);
+	string epoch, mid;
+	cut_assert_equal_int(0, dest->verify_staged_snapshot(staging, &epoch, &mid));
+	cut_assert_equal_int(0, dest->commit_staged_snapshot(staging, cop->get_received_seq()));
+	dest->set_install_stage_hook(boost::function<void (const char*)>());
+	delete cop;
+	cut_assert_equal_int(3, (int)g_live_stages.size());
+	cut_assert_equal_string("verify", g_live_stages[0].c_str());
+	cut_assert_equal_string("restore", g_live_stages[1].c_str());
+	cut_assert_equal_string("count", g_live_stages[2].c_str());
+	efr.reset();
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
 // (b) a SLOW but reading receiver: the whole serve takes several progress
 // windows and still completes — the bound is on progress, never on the
 // total time (a fixed short deadline would fail every large reseed).
@@ -8439,8 +8617,18 @@ namespace {
 		pthread_create(&sr.th, NULL, &serve_run::run, &sr);
 		string all;
 		char b[65536];
+		bool stalled = false;
 		const uint64_t t0 = serve_mono_ms();
 		while (serve_mono_ms() - t0 < 60000) {
+			// every wait is bounded: a stalled serve fails the test (-7) instead of hanging the suite
+			struct pollfd pfd;
+			pfd.fd = sp.cfd;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			if (poll(&pfd, 1, 5000) <= 0) {
+				stalled = true;
+				break;
+			}
 			ssize_t r = ::read(sp.cfd, b, sizeof(b));
 			if (r <= 0) break;
 			all.append(b, r);
@@ -8449,7 +8637,7 @@ namespace {
 		sp.close_peer();
 		pthread_join(sr.th, NULL);
 		delete op;
-		*result = sr.result;
+		*result = stalled ? -7 : sr.result;
 		return all;
 	}
 
@@ -12809,6 +12997,10 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 	{
 		delete rocksdb_tester;
 		cut_remove_path(tmp_dir, NULL);
+		// the external-follower registry is process-wide: a test that failed before its own reset() must not leave
+		// 127.0.0.1 an external peer with a bandwidth cap for the serve tests that follow (they would run throttled
+		// and, with the sockets of the failed test still open, hang)
+		external_follower_registry::instance().reset();
 		// Clean up any leftover WAL replication test dirs in case a test
 		// aborted before drop_rocksdb() was called.
 		cut_remove_path(wal_master_dir, NULL);

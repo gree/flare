@@ -167,8 +167,23 @@ int op_repl_snapshot::_run_server() {
 		bool						active;
 		bool						ok;
 		uint64_t					bytes;
+		uint64_t					checked;		// bytes read by the CRC passes so far (the serve reads each file twice)
 		time_t						started;
-		ext_serve_guard(): r(NULL), active(false), ok(false), bytes(0), started(time(NULL)) {}
+		uint64_t					reported_ms;	// monotonic time of the last live report
+		ext_serve_guard(): r(NULL), active(false), ok(false), bytes(0), checked(0), started(time(NULL)), reported_ms(0) {}
+		// the live number of the transfer: at most once a second (one lock of the registry), never per write
+		void report(bool force) {
+			if (!active) {
+				return;
+			}
+			struct timespec t;
+			clock_gettime(CLOCK_MONOTONIC, &t);
+			const uint64_t ms = static_cast<uint64_t>(t.tv_sec) * 1000 + static_cast<uint64_t>(t.tv_nsec) / 1000000;
+			if (force || reported_ms == 0 || ms - reported_ms >= 1000) {
+				reported_ms = ms;
+				r->snapshot_progress(peer, bytes, checked);
+			}
+		}
 		~ext_serve_guard() {
 			if (active) {
 				const time_t now = time(NULL);
@@ -279,9 +294,29 @@ int op_repl_snapshot::_run_server() {
 	}
 	closedir(d);
 
+	// the live number of the CRC pass: inside the read, rate-limited by the guard (once a second), never per write
+	struct crc_progress {
+		ext_serve_guard*	guard;
+		uint64_t			base;
+		static void on_bytes(void* ctx, uint64_t pass_bytes) {
+			crc_progress* self = static_cast<crc_progress*>(ctx);
+			self->guard->checked = self->base + pass_bytes;
+			self->guard->report(false);
+		}
+	};
+
 	char line[BUFSIZ];
-	snprintf(line, sizeof(line), "SNAPSHOT %llu %s %zu%s\r\n",
-		(unsigned long long)cp_seq, rdb->get_master_id().c_str(), files.size(), this->_capture ? " capture" : "");
+	// the checkpoint's size, named in the header as a last token (a receiver that does not know it ignores it)
+	uint64_t total_bytes = 0;
+	for (size_t i = 0; i < files.size(); i++) {
+		total_bytes += files[i].second;
+	}
+	if (ext) {
+		efr.snapshot_offer(ext_peer, total_bytes);
+	}
+	snprintf(line, sizeof(line), "SNAPSHOT %llu %s %zu%s total=%llu\r\n",
+		(unsigned long long)cp_seq, rdb->get_master_id().c_str(), files.size(), this->_capture ? " capture" : "",
+		(unsigned long long)total_bytes);
 	if (this->_connection->write(line, strlen(line)) < 0) {
 		rdb->remove_snapshot_checkpoint(cp_path);
 		rdb->enable_file_deletions();
@@ -342,12 +377,17 @@ int op_repl_snapshot::_run_server() {
 			r = -1;
 			break;
 		}
-		if (reader.crc(crc, buf) < 0) {
+		crc_progress prog;
+		prog.guard = &ext_guard;
+		prog.base = ext_guard.checked;
+		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
 			log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
 			r = -1;
 			break;
 		}
 
+		ext_guard.checked = prog.base + size;
+		ext_guard.report(true);		// the file's CRC pass is done: once per file
 		snprintf(line, sizeof(line), "FILE %s %llu %u\r\n", name.c_str(), (unsigned long long)size, crc);
 		if (this->_connection->write(line, strlen(line)) < 0) {
 			r = -1;
@@ -372,6 +412,7 @@ int op_repl_snapshot::_run_server() {
 			}
 			sent += got;
 			ext_guard.bytes += got;
+			ext_guard.report(false);
 			if (this->_capture) {
 				// at most once a second: free space must stay at the reserve
 				struct timespec now;
@@ -494,6 +535,22 @@ int op_repl_snapshot::_run_client() {
 		delete[] p;
 		return -1;
 	}
+	// optional trailing tokens: "capture", "total=<bytes>" (the checkpoint's size); unknown ones are ignored
+	uint64_t total_bytes = 0;
+	for (;;) {
+		const int w = util::next_word(p + n, q, sizeof(q));
+		if (w <= 0 || q[0] == '\0') {
+			break;
+		}
+		n += w;
+		if (strncmp(q, "total=", 6) == 0) {
+			try {
+				total_bytes = boost::lexical_cast<uint64_t>(q + 6);
+			} catch (...) {
+				total_bytes = 0;
+			}
+		}
+	}
 	delete[] p;
 
 	string staging;
@@ -509,6 +566,11 @@ int op_repl_snapshot::_run_client() {
 	int r = 0;
 	uint64_t received = 0;
 	uint64_t watched = 0;
+	struct timespec progress_at;
+	clock_gettime(CLOCK_MONOTONIC, &progress_at);
+	if (this->_progress) {
+		this->_progress(0, total_bytes);
+	}
 	for (uint64_t i = 0; i < nfiles && r == 0; i++) {
 		if (this->_space_watch) {
 			string why;
@@ -588,6 +650,14 @@ int op_repl_snapshot::_run_client() {
 			}
 			got_total += want;
 			watched += want;
+			if (this->_progress) {
+				struct timespec t;
+				clock_gettime(CLOCK_MONOTONIC, &t);
+				if (t.tv_sec > progress_at.tv_sec) {
+					progress_at = t;
+					this->_progress(received + got_total, total_bytes);
+				}
+			}
 			if (this->_space_watch && watched >= kSpaceWatchBytes) {
 				watched = 0;
 				string why;
@@ -600,6 +670,9 @@ int op_repl_snapshot::_run_client() {
 		}
 		fclose(fp);
 		received += got_total;
+		if (this->_progress) {
+			this->_progress(received, total_bytes);
+		}
 		if (r == 0 && has_crc && got_crc != want_crc) {
 			// A checksum mismatch means the transport delivered different
 			// bytes than the sender read from the checkpoint — installing

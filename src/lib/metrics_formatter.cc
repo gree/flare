@@ -146,6 +146,10 @@ const stat_mapping external_follower_fields[] = {
 	{ "snapshot_bytes",        "flare_node_external_follower_snapshot_bytes_total",   "counter" },
 	{ "snapshot_seconds",      "flare_node_external_follower_snapshot_seconds_total", "counter" },
 	{ "snapshot_last_seconds", "flare_node_external_follower_snapshot_last_seconds",  "gauge"   },
+	{ "snapshot_sent_bytes",   "flare_node_external_follower_snapshot_sent_bytes",    "gauge"   },
+	{ "snapshot_checked_bytes", "flare_node_external_follower_snapshot_checked_bytes", "gauge"  },
+	{ "snapshot_total_bytes",  "flare_node_external_follower_snapshot_total_bytes",   "gauge"   },
+	{ "snapshot_started_seconds", "flare_node_external_follower_snapshot_started_seconds", "gauge" },
 	// reverse dial: exported only for a peer this master dials
 	{ "dial_connected",        "flare_node_external_follower_dial_connected",         "gauge"   },
 	{ "dial_failures",         "flare_node_external_follower_dial_failures_total",    "counter" },

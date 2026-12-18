@@ -1363,6 +1363,62 @@ progress for longer than the RPO budget: the master is unreachable, the route or
 `allow_from`/`cluster_id` changed, or the follower is down: nothing is held, it
 retries), `FlareStandbyLagging` (warning: slower than the writes).
 
+### Upgrade an external standby to a new release {#standby-upgrade}
+
+A following standby (`flared --wal-standby-follow`, docs/WAL_STANDBY_FOLLOW.md) is
+upgraded in place. It continues from its durable cursor: **no snapshot is taken
+and nothing is held**, because what it keeps on disk is read the same way by the
+new release. Compatibility checked against `v0.1.0-rc81` (suite
+`wal-standby-upgrade` runs it under write load):
+
+| On disk | rc81 -> this release | this release -> rc81 |
+|---|---|---|
+| `STANDBY_STATE` (`FLARE_STANDBY 1`), `STANDBY_HOLD`, `STANDBY_RESET_REQUEST`, `STANDBY_RESET_LOG`, `STANDBY_STATUS`/`STANDBY_METRICS` | same format, read as before | same format |
+| `STANDBY_LATCH` (`FLARE_STANDBY_LATCH 1`) | same format | same format (a release that writes format 2 is read by rc81 as a latch that exists: it never seeds by itself, a following copy continues) |
+| the database (RocksDB) and its cursor, epoch, master id and incarnation keys | opened as is; no column family or key is added unless the durable count is armed (`DURABLE_COUNT_ARMED`, never set by a standby). A clean stop writes one reserved key `__flare_count_record` | **not accepted without a reset**: rc81 does not know that key (it shows as a user key in a dump and in the count), and a directory whose durable count was armed (count marker column family) is refused at open |
+| the conf (`standby.conf`) | no option removed or renamed | accepted |
+
+**Procedure** (one host at a time; the masters are upgraded first, the standbys
+after, and a master of the new release serves an rc81 standby as before):
+
+1. Check it is healthy first: `STANDBY_STATUS` of every partition `phase=following`,
+   `hold=0`, `lag_lsn` small. Note `seed_count` (also in `STANDBY_STATE`) and the
+   `cursor`.
+2. Install the new package (`apt install ./flare-standby_<version>_amd64.deb`). The
+   package restarts the active units itself (`systemctl try-restart`: SIGTERM, up to
+   `TimeoutStopSec` 60 s, then the new binary with the same conf and data
+   directories). Without a package: stop the process (SIGTERM, wait for it to
+   exit), replace the binary, start it with the same conf. Never `kill -9`
+   and never delete or edit any file in the data directory.
+3. Check, within a minute or two: `STANDBY_STATUS` `phase=following` and `hold=0`
+   for every partition, `cursor` at or above the one noted and moving, `lag_lsn`
+   back to what it was, **`seed_count` unchanged** and no `seed from` line in the
+   journal since the restart, the master's
+   `flare_node_external_follower_snapshots_total` for this standby unchanged.
+4. Do not reset (`--wal-standby-reset`) a standby that continues: it replaces a good copy.
+
+**If it holds** (`STANDBY_STATUS hold=1`, `STANDBY_HOLD` has the reason): follow
+[the hold procedure](#standby-hold). A following standby never needs a new snapshot
+for an upgrade, of any release. The one case that holds is **a directory written by
+rc81 (or older) that is still in its first seed** (`phase=seeding`): its latch is the
+old format, which cannot show that no copy was ever proven there, so it holds with
+`interrupted_snapshot` (fail closed). It happens once, on the upgrade from rc81: wait
+for the seed to finish before upgrading (`phase=following`), or accept the one reset,
+which loses nothing because the copy is empty or partial. From rc82 on, the latch
+records that it was written by the directory's own first seed, and a restart or an
+upgrade during the first seed takes the seed again by itself (no hold, no reset).
+A directory that does not continue for any
+other reason is a finding: keep the directory, do not reset, report it with
+`STANDBY_STATE`, `STANDBY_HOLD` and the journal.
+
+**Downgrade.** Going back to an older release (rc81 or earlier) after the new one
+has run is **not supported on the same directory**: the old release does not know
+the keys and column families of the new one (table above). Downgrade means a new
+seed: stop the follower, move the data directory aside (keep it until the new copy
+is proven), start the old release on an empty directory (the first seed is automatic
+when `STANDBY_LATCH` is absent too) or use `--wal-standby-reset`. Keep the old
+`.deb` of the release you may need to go back to.
+
 ### FlareBackupStale (warning) {#backup-stale}
 
 The chart's alert `FlareBackupStale` fires when

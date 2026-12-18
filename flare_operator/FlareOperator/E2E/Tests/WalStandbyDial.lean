@@ -996,8 +996,10 @@ private def watched (isT0 : Bool) (run : IO TestResult) : IO TestResult := do
 
 /-- The suite's setup for a cluster configured as `c` (the suite's `cfg`, or that with the durable counter
     armed): `armed` is what runs between the cluster settling and the standby's release (the standby is held
-    until then, so its first seed already meets what `armed` set up). -/
-def setupDialWith (c : ClusterConfig) (beforeRelease : IO Unit := pure ()) : IO Unit := do
+    until then, so its first seed already meets what `armed` set up). `image?`: the standby pod's (image, pull
+    policy) when a suite starts it from another build than the default one (the upgrade suite: a released image). -/
+def setupDialWith (c : ClusterConfig) (beforeRelease : IO Unit := pure ())
+    (image? : Option (String × String) := none) : IO Unit := do
   cleanupCluster c
   discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
   let _ ← waitForCondition s!"namespace {ns} not Terminating" 60 do
@@ -1009,7 +1011,9 @@ def setupDialWith (c : ClusterConfig) (beforeRelease : IO Unit := pure ()) : IO 
     match ← kubectl ["get", "serviceaccount", "default", "-n", ns, "-o", "jsonpath={.metadata.name}"] with
     | .ok name => return (name.trim == "default")
     | .error _ => return false
-  let (image, pull) ← standbyImage cfg
+  let (image, pull) ← match image? with
+    | some ip => pure ip
+    | none => standbyImage cfg
   IO.println s!"  standby image {image}"
   -- the standby first (held): its address goes into the CR
   match ← kubectlApplyStdin (standbyPodYaml image pull) with

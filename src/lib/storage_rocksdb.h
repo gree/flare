@@ -37,6 +37,7 @@
 
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <vector>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
@@ -362,6 +363,29 @@ protected:
 	// disk is the truth; these describe this DB handle. Guarded by
 	// _mutex_wal_pin.
 	pthread_mutex_t _mutex_wal_pin;
+	// kept WAL tail iterators of get_updates_since(.., tail_reuse): `through` =
+	// the last sequence the iterator passed (a poll continues it when it asks
+	// for exactly that), `pending` = it stands on a valid batch not yet
+	// returned (a slice ended there), else it is at the end of what it read.
+	struct wal_tail {
+		std::unique_ptr<rocksdb::TransactionLogIterator> it;
+		uint64_t through;
+		bool pending;
+		uint64_t used_ms;
+		wal_tail(): through(0), pending(false), used_ms(0) {}
+	};
+	static const size_t wal_tail_max = 8;
+	static const uint64_t wal_tail_idle_ms = 60 * 1000;
+	pthread_mutex_t _mutex_wal_tails;
+	std::vector<wal_tail> _wal_tails;
+	uint64_t _wal_tail_reused = 0;
+	uint64_t _wal_tail_fresh = 0;
+	int _get_updates_since_locked(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
+		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through,
+		uint64_t max_batch_bytes, wal_read_stats* stats, bool reuse);
+	bool _wal_tail_take(uint64_t through, wal_tail& out);
+	void _wal_tail_put(wal_tail& t);
+	void _wal_tail_drop_all();
 	cache_prewarm _prewarm;
 	cache_prewarm::free_memory_fn _prewarm_free_mem;		// empty: cache_prewarm::system_free_memory
 	wal_pin::state _wal_pin_state = wal_pin::state_absent;
@@ -1211,7 +1235,24 @@ public:
 	// (test_follow_slice_applied_through_boundaries).
 	int get_updates_since(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
 		uint64_t max_batches = 0, uint64_t max_bytes = 0, bool* more = NULL,
-		uint64_t applied_through = 0, uint64_t max_batch_bytes = 0, wal_read_stats* stats = NULL);
+		uint64_t applied_through = 0, uint64_t max_batch_bytes = 0, wal_read_stats* stats = NULL,
+		bool tail_reuse = false);
+	// tail_reuse (a follower's poll, op_repl_sync_wal): RocksDB serves a read
+	// from a position by reading the WAL file that holds it from its FIRST
+	// byte, checking every record's CRC, so a poll of a caught-up follower cost
+	// as much as the live WAL is long (256 MB at the default bound: the master's
+	// CPU grew with the WAL while its slaves' did not). With tail_reuse the
+	// iterator a poll ended on is kept, for the next poll of the SAME position
+	// (seq_number == applied_through == the last sequence it passed), and
+	// continued: a poll then reads only what is new. Only that exact case
+	// reuses; any other request, an iterator that ends in an error, and a
+	// reused one that finds nothing while the log has moved on (the WAL
+	// switched files: an iterator holds the files it was made with) read with a
+	// fresh iterator, i.e. exactly as before. What is returned is the same as
+	// the fresh read. Kept iterators are dropped when the handle is closed or
+	// swapped, and after wal_tail_idle_ms unused (they hold their WAL file).
+	uint64_t wal_tail_reused_for_test() const { return __atomic_load_n(&this->_wal_tail_reused, __ATOMIC_RELAXED); }
+	uint64_t wal_tail_fresh_for_test() const { return __atomic_load_n(&this->_wal_tail_fresh, __ATOMIC_RELAXED); }
 	// A batch is taken from the iterator by move: nothing is copied into
 	// `updates`, so the reader holds the slice plus the ONE batch the iterator
 	// materialises (peak = max(max_bytes, first batch) + one batch, never more).

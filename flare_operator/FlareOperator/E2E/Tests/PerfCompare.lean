@@ -357,11 +357,14 @@ private def runSet (set : String) : IO TestResult := do
   if !problems.isEmpty then return .fail s!"{set}: {problems}"
   return .pass
 
-private def testFor (set : String) : TestCase :=
-  { name := s!"perf-compare, {set} image set: 2 partitions x 3 copies, a web-shaped load (set:get 1:3, ~10 % 6 KB values, a connection per request) in steady, peak, planned-operation (master delete, config reload) and long phases; per-request latency and per-pod resources recorded to perf-{set}.json"
+/-- The `i`-th image set of `selectedSets`, so the run order is the order FLARE_E2E_PERF_SET names
+    (`both-reversed` measures the candidate first). -/
+private def testAt (i : Nat) : TestCase :=
+  { name := s!"perf-compare, image set {i + 1} in the order FLARE_E2E_PERF_SET selects (both: previous then candidate; both-reversed: candidate then previous): 2 partitions x 3 copies, a web-shaped load (set:get 1:3, ~10 % 6 KB values, a connection per request) in steady, peak, planned-operation (master delete, config reload) and long phases; per-request latency and per-pod resources recorded to perf-<set>.json"
     run := do
-      if !(← selectedSets).contains set then
-        return .skip "FLARE_E2E_PERF_SET does not select this image set (evaluation only)"
+      let some set := (← selectedSets)[i]?
+        | return .skip "FLARE_E2E_PERF_SET selects no image set at this position (evaluation only)"
+      IO.eprintln s!"# perf-compare: image set {i + 1} is {set}"
       runSet set }
 
 def suite : TestSuite := {
@@ -371,7 +374,7 @@ def suite : TestSuite := {
     if !(← selectedSets).isEmpty then
       cleanupCluster (← perfCfg "candidate")
   onFailure := dumpClusterDiagnostics "flare-perf-compare" "app=flare-operator"
-  tests := [testFor "previous", testFor "candidate"]
+  tests := [testAt 0, testAt 1]
 }
 
 end FlareOperator.E2E.Tests.PerfCompare

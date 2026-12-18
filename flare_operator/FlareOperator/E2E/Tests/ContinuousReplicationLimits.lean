@@ -347,6 +347,14 @@ def purgeSuite : TestSuite := {
           if !requested then return .fail "no repair request was observed for the follower"
           if !rebuilt then return .fail s!"the follower was not rebuilt (state {← c.statStr sIp "repl_follow_state"}, items master={← c.currItems mIp} replica={← c.currItems sIp})"
           if (← c.podUid sPod).getD "?" != uid0 then return .fail "the replica pod was recreated"
+          -- a snapshot rebuild carries the master's count at the checkpoint: where the master keeps the durable counter,
+          -- the replica takes it from the snapshot instead of scanning every key
+          if (← c.statStr mIp "durable_count") == some "ready" && (← c.statNat sIp "rocksdb_snapshot_bootstrap").getD 0 > 0 then
+            match ← hostCmd "sh" ["-c", s!"kubectl logs -n {purgeCfg.«namespace»} {sPod} | grep 'counts from the snapshot' | wc -l"] with
+            | .ok o =>
+              if (o.trim.toNat?).getD 0 == 0 then
+                return .fail "the replica was rebuilt from a snapshot of a master that keeps the durable counter, yet it did not take the counts from the snapshot: it scanned every key"
+            | .error e => return .fail s!"could not read the replica's log: {e}"
           let empty ← waitForCondition "ledger empty" 240 do return (← c.ledgerDests).isEmpty
           if !empty then return .fail s!"ledger still holds {← c.ledgerDests}"
           -- One rebuild, not one per trigger: give a second one time to start.

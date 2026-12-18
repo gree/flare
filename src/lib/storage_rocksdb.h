@@ -277,6 +277,7 @@ protected:
 	AtomicCounter _repl_forward_applied;
 	AtomicCounter _count_ops_stripped;	// durable count S1: counter operations stripped from received batches
 	// durable count S2
+	bool _open_skip_tomb_scan;	// swap only: the metadata family of the opened checkpoint is dropped right after, so its tombstone scan is skipped
 	int _dc_on;				// atomic: this copy's counter state is `ready`, every counted write emits
 	int _dc_armed;			// atomic: the operator armed this node (file DURABLE_COUNT_ARMED)
 	int _dc_exact;			// atomic: curr_items is exact
@@ -649,6 +650,8 @@ protected:
 	uint64_t _dc_record = 0;
 	bool _count_record_on_close = true;
 	bool _count_scan_fail_for_test = false;
+	int64_t _staging_carried_count = -1;			// open_staging: the count the source stated for the received checkpoint
+	bool _staging_carried_ok = false;				// ... and the checkpoint's own counter confirmed it (set by open)
 	bool _staging_open_scan_fail_for_test = false;	// the next staging copy's open scan fails (see open_staging)
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);
@@ -1145,8 +1148,11 @@ public:
 	// kept and the copy counts as part-way (snapshot_tail_pending: no
 	// promotion, no read source, copy_partial reported) until
 	// complete_snapshot_tail(); a crash before that discards the copy at open.
+	// carried_count >= 0: the live-key count the source states for this checkpoint (counts_from_snapshot
+	// below); it replaces the receiver's full key scan when the checkpoint's own counter confirms it,
+	// otherwise the receiver scans as before. -1 = none sent (an older source).
 	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false, bool hold_for_tail = false,
-			const string& expect_restore_id = string());
+			const string& expect_restore_id = string(), int64_t carried_count = -1);
 	// a restore id passed where hold_for_tail stands (a string literal converts
 	// to bool) must not compile
 	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, const char* expect_restore_id) = delete;
@@ -1158,7 +1164,13 @@ public:
 	// fencing lock and has checked its token. swap_in_snapshot is the two in a row.
 	// `epoch` / `master_id` (optional) get the history the staged checkpoint carries.
 	int verify_staged_snapshot(const string& staging_dir, string* epoch_out = NULL, string* master_id_out = NULL);
-	int commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq);
+	int commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq, int64_t carried_count = -1);
+	// Source side: the live-key count that holds AT the sequence of a checkpoint this node created.
+	// It is read from the checkpoint itself (the durable counter is written in the same batch as the
+	// data, so it is exact for the checkpoint's sequence), never from the live in-memory count, which
+	// is moved by writes after the checkpoint. 0 = n set; -1 = none can be stated exactly (no counter,
+	// a counter of another copy or format, unreadable): the checkpoint is then sent without a count.
+	int read_checkpoint_count(const string& checkpoint_dir, uint64_t& n);
 	// the tail was received, verified and applied up to WEND: the copy is whole
 	int complete_snapshot_tail();
 	// the tail failed (bad batch, lost connection, no WEND): the swapped copy
@@ -1180,7 +1192,7 @@ public:
 	// path. Kept inside storage so callers never hand-construct DB paths.
 	int prepare_snapshot_staging(string& out_dir);
 private:
-	int _swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id);
+	int _swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id, int64_t carried_count);
 public:
 	// Remove the receive staging dir (after a failed or refused bootstrap, so
 	// the fallback full dump does not run next to an abandoned copy).
@@ -1464,7 +1476,9 @@ public:
 	// directory (existing_files=false; refused if it exists) or the files a
 	// snapshot transfer just wrote there (existing_files=true). It always gets
 	// a new copy identity. NULL on failure (nothing left behind for a new dir).
-	storage_rocksdb* open_staging(const string& attempt, bool existing_files);
+	// carried_count >= 0: the live-key count the source stated for the received checkpoint (existing_files only);
+	// used, with no scan, only if the checkpoint's own counter confirms it (see open)
+	storage_rocksdb* open_staging(const string& attempt, bool existing_files, int64_t carried_count = -1);
 	// Create the EMPTY directory data_dir/staging-<attempt> (refused if it
 	// exists or is on another filesystem), for a transfer to write into.
 	int make_staging_dir(const string& attempt, string& path);

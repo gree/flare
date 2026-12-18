@@ -552,6 +552,18 @@ private def t1 : IO TestResult := do
   if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
   for p in partitions do
     if (← seedCount p) != 1 then return .fail s!"partition {p}: seed_count is {← seedCount p}, expected 1 after the first seed"
+  -- the snapshot carries the master's count at the checkpoint: where a master keeps the durable counter (ready), the
+  -- standby takes the count from the snapshot instead of scanning every key
+  let mut countersReady := true
+  for p in partitions do
+    let some (_, mip) ← master p | return .fail (notSetUp s!"no master of partition {p}")
+    if (← statStr mip "durable_count") != some "ready" then countersReady := false
+  if countersReady then
+    let carried ← logCount "counts from the snapshot"
+    if carried < partitions.length then
+      return .fail s!"every master keeps the durable counter, yet the standby took the counts from the snapshot {carried} time(s) for {partitions.length} seeded partition(s): it scanned"
+  else
+    c.event "the masters do not all keep the durable counter: the counts-from-the-snapshot check is not applicable"
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()
@@ -966,8 +978,11 @@ private def watched (isT0 : Bool) (run : IO TestResult) : IO TestResult := do
     if isT0 then registrationFailed.set true
   return r
 
-def setupDial : IO Unit := do
-  cleanupCluster cfg
+/-- The suite's setup for a cluster configured as `c` (the suite's `cfg`, or that with the durable counter
+    armed): `armed` is what runs between the cluster settling and the standby's release (the standby is held
+    until then, so its first seed already meets what `armed` set up). -/
+def setupDialWith (c : ClusterConfig) (beforeRelease : IO Unit := pure ()) : IO Unit := do
+  cleanupCluster c
   discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
   let _ ← waitForCondition s!"namespace {ns} not Terminating" 60 do
     match ← kubectl ["get", "namespace", ns, "-o", "jsonpath={.status.phase}"] with
@@ -987,8 +1002,9 @@ def setupDial : IO Unit := do
   if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
     throw (IO.userError "the standby pod did not become Ready")
   let some sIp ← getPodIp standbyPod ns | throw (IO.userError "no IP for the standby")
-  deployCluster { cfg with crExternalFollower := crExternalFollowerYaml sIp }
-  discard <| waitClusterSettled cfg
+  deployCluster { c with crExternalFollower := crExternalFollowerYaml sIp }
+  discard <| waitClusterSettled c
+  beforeRelease
   -- its cluster_id is the FlareCluster's UID, which exists now: release the standby
   let uid ← match ← kubectlGetJsonpath "flarecluster" cfg.name ns "{.metadata.uid}" with
     | .ok o => pure o.trim
@@ -997,6 +1013,8 @@ def setupDial : IO Unit := do
   clusterUid.set uid
   discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
   registrationFailed.set false
+
+def setupDial : IO Unit := setupDialWith cfg
 
 def onFailureDial : IO Unit := do
   dumpClusterDiagnostics ns s!"app={cfg.operatorName}"

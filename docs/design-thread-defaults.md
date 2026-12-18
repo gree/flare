@@ -65,6 +65,23 @@ Limits: loopback (no network latency to the replicas), one host shared with the 
 generator, 250k keys. A cluster with a slow replica or a high-latency link is the case where a
 larger `proxy-concurrency` could help: set it from the CR and restart.
 
+## Supported maxima
+
+The CRD bounds each field (`format: int32`, `minimum: 1`, `maximum`), and flared refuses a value
+outside the same range when it comes from the ini (`src/lib/option_limits.h`): at start it prints
+the reason and exits; on a reload it logs `out of range`, keeps the current value (the two
+start-only options are only named, the next start would refuse them). Budget: no single setting
+may take more than about 1% of a 6 GiB pod (~60 MiB) or more than 2048 pids.
+
+Cost per unit, measured (x86-64 glibc, 128 KB thread stack as flared's default; a synthetic
+program, the flared figures are those of the table above):
+
+| option | unit cost | measured | maximum | at the maximum |
+|---|---|---|---|---|
+| `mutex-slot` | one `pthread_rwlock_t` = 56 B, allocated and initialised in the storage ctor (`new pthread_rwlock_t[n]`, all pages touched) | 64: 0.1 MiB; 65536: 3.6 MiB; 1048576: 56.1 MiB, init 27 ms, lock-all/unlock-all (flush, dump) 13 ms; 4194304: 224 MiB; 16777216: 896 MiB, 415 ms | **1048576** (2^20) | 56 MiB = 0.9% of 6 GiB; the old 1024 is 1/1024 of it. A value near int32's maximum (2.1e9 x 56 B = 120 GB) would fail the pod at start. Nothing measured gains from more than 1024. |
+| `proxy-concurrency` | one thread + one connection per destination node (stack 128 KB virtual, ~8.4 KiB resident at idle, plus the kernel's task and the socket); flared: 13 threads at the default, 25 at 4, 65 at 8 (5x load, 2 destinations) | 8 was worse than 2: +7% CPU, 65 threads against 18, a ~1 s stall at 13x | **16** | 16 per destination x 50 destination nodes = 800 threads (~20 MiB resident, 800 sockets). 8 is the largest value measured, and it was not better. |
+| `thread-pool-size` | one idle thread object (a blocked pthread: ~8.4 KiB resident, 128 KB virtual, the kernel task); two pools | 16 idle threads 0.3 MiB; 1024: 8.5 MiB; 4096: 33.5 MiB, created in 65 ms | **1024** | 2 pools x 1024 = 2048 idle threads: ~17 MiB resident (about 50 MiB with the kernel's task and stack), 2048 pids, 256 MiB virtual. max-connection defaults to 128; more idle objects than connections ever held is not used. |
+
 ## Safety-evidence
 
 `thread-pool-size`, `proxy-concurrency`, `mutex-slot` are rendered into extra.conf by

@@ -27,6 +27,7 @@
 
 #include <app.h>
 #include <thread_pool.h>
+#include <option_limits.h>
 
 using namespace gree::flare;
 
@@ -127,6 +128,34 @@ namespace test_thread_pool
 		// 4 of the 5 kept are taken, 1 stays; at the smaller bound none of the 4 is kept
 		cut_assert_equal_int(0, finish_threads(pool, 4));
 		::sleep(1);
+	}
+
+	// the supported ranges of the three sizing options: 1..max accepted, 0, negative and max+1 refused
+	// (an int32 near its limit reaches here from the ini and would size a table or keep threads)
+	void test_option_limits_boundaries() {
+		using gree::flare::option_limits;
+		std::string err;
+		cut_assert_true(option_limits::check_thread_pool_size(1, err));
+		cut_assert_true(option_limits::check_thread_pool_size(option_limits::thread_pool_size_max, err));
+		cut_assert_false(option_limits::check_thread_pool_size(0, err));
+		cut_assert_false(option_limits::check_thread_pool_size(-1, err));
+		cut_assert_false(option_limits::check_thread_pool_size(option_limits::thread_pool_size_max + 1, err));
+		cut_assert_true(err.find("thread-pool-size") != std::string::npos);
+		cut_assert_true(option_limits::check_proxy_concurrency(1, err));
+		cut_assert_true(option_limits::check_proxy_concurrency(option_limits::proxy_concurrency_max, err));
+		cut_assert_false(option_limits::check_proxy_concurrency(0, err));
+		cut_assert_false(option_limits::check_proxy_concurrency(option_limits::proxy_concurrency_max + 1, err));
+		cut_assert_true(err.find("proxy-concurrency") != std::string::npos);
+		cut_assert_true(option_limits::check_mutex_slot(1, err));
+		cut_assert_true(option_limits::check_mutex_slot(option_limits::mutex_slot_max, err));
+		cut_assert_false(option_limits::check_mutex_slot(0, err));
+		cut_assert_false(option_limits::check_mutex_slot(-1, err));
+		cut_assert_false(option_limits::check_mutex_slot(option_limits::mutex_slot_max + 1, err));
+		cut_assert_false(option_limits::check_mutex_slot(2147483647, err));
+		cut_assert_true(err.find("mutex-slot") != std::string::npos);
+		cut_assert_true(err.find("1048576") != std::string::npos);
+		// a 64-bit value is not wrapped into range
+		cut_assert_false(option_limits::check_mutex_slot(4294967296LL + 64, err));
 	}
 
 	void teardown()

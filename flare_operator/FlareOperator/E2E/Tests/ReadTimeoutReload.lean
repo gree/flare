@@ -241,6 +241,40 @@ def suite : TestSuite := {
               discard <| patch "{\"flushAllEnabled\":null}"
               return .pass },
 
+    { name := "spec.rocksdb.threadPoolSize / proxyConcurrency / mutexSlot: the CRD accepts the maximum (1024 / 16 / 1048576) and refuses maximum + 1, 0 and an int32-sized value (mutexSlot sizes an array at flared's start)"
+      run := do
+        let patch := fun (rocksdb : String) =>
+          kubectl ["patch", "flarecluster", cfg.name, "-n", cfg.«namespace», "--type", "merge",
+            "-p", s!"\{\"spec\":\{\"rocksdb\":{rocksdb}}}"]
+        -- refused: beyond the maximum, zero, and values that would size a table or keep threads without bound
+        for (field, bad) in [("threadPoolSize", 1025), ("proxyConcurrency", 17), ("mutexSlot", 1048577),
+                             ("threadPoolSize", 0), ("proxyConcurrency", 0), ("mutexSlot", 0),
+                             ("threadPoolSize", 2147483647), ("proxyConcurrency", 2147483647),
+                             ("mutexSlot", 2147483647), ("mutexSlot", 2147483648)] do
+          match ← patch s!"\{\"{field}\":{bad}}" with
+          | .ok _ =>
+            discard <| patch s!"\{\"{field}\":null}"
+            return .fail s!"the CRD accepted {field} = {bad} (outside its bounds)"
+          | .error _ => pure ()
+        -- accepted: the maximum; flushAllEnabled keeps spec.rocksdb non-empty so the operator rewrites
+        -- extra.conf when the field is removed again (it leaves the file alone once spec.rocksdb is empty)
+        for (field, key, edge) in [("threadPoolSize", "thread-pool-size", 1024), ("proxyConcurrency", "proxy-concurrency", 16),
+                                   ("mutexSlot", "mutex-slot", 1048576)] do
+          match ← patch s!"\{\"{field}\":{edge},\"flushAllEnabled\":true}" with
+          | .error e => return .fail s!"the CRD refused {field} = {edge} (its upper bound): {e}"
+          | .ok _ => pure ()
+          let there ← waitForCondition s!"the mounted extra.conf carries {key} = {edge}" 180 do
+            return containsSubstr (← mountedConf) s!"{key} = {edge}"
+          if !there then return .fail s!"the operator never wrote {key} = {edge} into the pod's extra.conf"
+          match ← patch s!"\{\"{field}\":null}" with
+          | .error e => return .fail s!"could not remove {field}: {e}"
+          | .ok _ => pure ()
+          let gone ← waitForCondition s!"the mounted extra.conf no longer carries {key}" 180 do
+            return !containsSubstr (← mountedConf) key
+          if !gone then return .fail s!"{key} stayed in the pod's extra.conf after it was removed from the spec"
+        discard <| patch "{\"flushAllEnabled\":null}"
+        return .pass },
+
     { name := s!"net-read-timeout = {explicitSec} set explicitly: a SIGHUP reload applies it, and a second reload with the file unchanged keeps it (measured)"
       run := do
         match ← getPodIp pod cfg.«namespace» with

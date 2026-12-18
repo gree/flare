@@ -121,6 +121,7 @@ libflare_la_SOURCES = \
 	thread.h thread.cc \
 	thread_handler.h \
 	thread_pool.h thread_pool.cc \
+	option_limits.h \
 	thread_queue.h thread_queue.cc \
 	time_util.h time_util.cc \
 	time_watcher.h time_watcher.cc \

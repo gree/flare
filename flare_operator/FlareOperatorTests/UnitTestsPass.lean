@@ -294,15 +294,13 @@ def results : IO (List (String × Bool)) := do
   -- ambiguous exec: the signal arrived, the reply was lost
   let (a1, sent1, w1) := step [] "p0|uA" (some "uA") (some "uA") "uA" false
   let tick2 := ConfSignal.toSignal a1 [pc "p0|uA" true]
-  let tick5 := ConfSignal.resignalDue 5 [("p0|uA", 1)] [] [pc "p0|uA" true]
-  let tickLate := ConfSignal.resignalDue (1 + ConfSignal.resignalAfterTicks) [("p0|uA", 1)] [] [pc "p0|uA" true]
+  let tickLate := ConfSignal.toSignal a1 [pc "p0|uA" true]
   r := r ++ [("conf signal: an ambiguous exec is recorded before it, warned, and not resent by the next ticks",
-              a1 == ["p0|uA"] && sent1 == ["uA"] && w1 == 1 && tick2.isEmpty && tick5.isEmpty)]
-  r := r ++ [("conf signal: the ambiguous pod gets ONE bounded re-signal after the wait, never a second, and the rewrite waits for it",
-              tickLate.map (·.key) == ["p0|uA"]
-                && (ConfSignal.resignalDue 99 [("p0|uA", 1)] ["p0|uA"] [pc "p0|uA" true]).isEmpty
-                && !ConfSignal.finished ["p0|uA"] [("p0|uA", 1)] [] [pc "p0|uA" true]
-                && ConfSignal.finished ["p0|uA"] [("p0|uA", 1)] ["p0|uA"] [pc "p0|uA" true]
+              a1 == ["p0|uA"] && sent1 == ["uA"] && w1 == 1 && tick2.isEmpty)]
+  r := r ++ [("conf signal: an ambiguous pod is NEVER resent, however late (at most once), and the rewrite finishes",
+              tickLate.isEmpty
+                && (ConfSignal.toSignal a1 [pc "p0|uA" true, pc "p1|uB" true]).map (·.key) == ["p1|uB"]
+                && ConfSignal.finished ["p0|uA"] [("p0|uA", 1)] [] [pc "p0|uA" true]
                 && ConfSignal.finished ["p0|uA"] [] [] [pc "p0|uA" true])]
   -- replacement BEFORE the exec: the uid read now is B, nothing goes to A
   let (a3, sent3, _) := step [] "p0|uA" (some "uB") (some "uB") "uB" true

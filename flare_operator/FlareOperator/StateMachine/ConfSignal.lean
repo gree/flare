@@ -14,11 +14,14 @@
   new pod.
 
   AT MOST ONCE per pod incarnation (uid): the key is recorded BEFORE the exec,
-  so a signal whose reply was lost (timeout, reset) is never blindly resent. An
-  ambiguous or failed exec is a WARNING (counted) and gets at most one explicit,
-  bounded re-signal after `resignalAfterTicks` ticks. (The replication drift
-  re-signal does not cover this path: it compares the replication stats only
-  and runs only for ClusterReplication, so the rocksdb/dial rewrite has none.)
+  so a signal whose reply was lost (timeout, reset) is never resent: a second
+  SIGHUP of a pod that did get the first is the double reload this rule exists to
+  avoid, and the operator cannot tell the two apart. An ambiguous or failed exec
+  is a WARNING (pod, uid, error) and counted; the pod keeps whatever it read. If
+  the signal really did not arrive, the pod runs the previous options until the
+  next rewrite or its next restart — visible from the warning. (The replication
+  drift re-signal does not cover this path: it compares the replication stats
+  only and runs only for ClusterReplication.)
 
   The exec addresses the pod by NAME, the record is by UID: the uid is read
   again right before and right after the exec; the signal goes out and is
@@ -47,27 +50,15 @@ def toSignal (signalled : List String) (pods : List PodConf) : List PodConf :=
 def complete (signalled : List String) (pods : List PodConf) : Bool :=
   !pods.isEmpty && pods.all fun p => p.fresh || signalled.contains p.key
 
-/-- Ticks after an ambiguous exec before the single explicit re-signal. -/
-def resignalAfterTicks : Nat := 12
-
-/-- Ambiguous attempts: (pod key, tick of the attempt). -/
+/-- Ambiguous attempts: (pod key, tick of the attempt) — recorded for the warning
+    and the count only; never resent. -/
 abbrev Ambiguous := List (String × Nat)
 
-/-- The ambiguous pods due their ONE bounded re-signal: still listed, file
-    landed, `resignalAfterTicks` passed, not re-signalled before. -/
-def resignalDue (tick : Nat) (amb : Ambiguous) (resent : List String)
-    (pods : List PodConf) : List PodConf :=
-  pods.filter fun p => p.landed && !p.fresh && !resent.contains p.key &&
-    match amb.lookup p.key with
-    | some t => t + resignalAfterTicks ≤ tick
-    | none => false
-
-/-- The rewrite is finished: everyone signalled and no ambiguous pod still
-    waits for its re-signal. -/
-def finished (signalled : List String) (amb : Ambiguous) (resent : List String)
+/-- The rewrite is finished: every listed pod was signalled (an ambiguous attempt
+    counts as signalled: it is never resent). -/
+def finished (signalled : List String) (_amb : Ambiguous) (_resent : List String)
     (pods : List PodConf) : Bool :=
-  complete signalled pods &&
-    pods.all fun p => p.fresh || (amb.lookup p.key).isNone || resent.contains p.key
+  complete signalled pods
 
 /-- Before the exec: the pod's uid read now must equal the listed uid. A failed
     read is not a match (nothing was sent: the next tick decides again). -/

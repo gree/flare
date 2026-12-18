@@ -615,7 +615,7 @@ def beginConfSignal (needle : String) : IO Unit :=
     `needle` and that was not signalled for this rewrite. No SIGHUP goes to a
     pod that would re-read the old file. AT MOST ONCE per pod uid: the pod is
     recorded before the exec; a failed or ambiguous exec is warned, counted and
-    not retried here (one bounded re-signal later, `ConfSignal.resignalDue`).
+    never resent (a second SIGHUP of a pod that got the first is a double reload).
     The uid is read before and after the exec and must equal the listed one.
     Returns true when the rewrite is finished. -/
 def sighupLandedPods (crName ns needle : String) : IO Bool := do
@@ -635,10 +635,8 @@ def sighupLandedPods (crName ns needle : String) : IO Bool := do
       | .ok content => pure (decide ((content.splitOn needle).length > 1))
       | .error _ => pure false
     states := states ++ [{ key := key, landed := landed, fresh := fresh }]
-  let due := FlareOperator.ConfSignal.resignalDue st.tick st.ambiguous st.resent states
   let mut first := true
-  for p in FlareOperator.ConfSignal.toSignal st.attempted states ++ due do
-    let isResend := st.attempted.contains p.key
+  for p in FlareOperator.ConfSignal.toSignal st.attempted states do
     let name := (p.key.splitOn "|").headD ""
     let uid := (p.key.splitOn "|").getD 1 ""
     -- the pod must still be the listed incarnation before anything is sent
@@ -649,7 +647,6 @@ def sighupLandedPods (crName ns needle : String) : IO Bool := do
     first := false
     -- recorded BEFORE the exec: at most once
     st := { st with attempted := FlareOperator.ConfSignal.recordAttempt st.attempted p.key }
-    if isResend then st := { st with resent := st.resent ++ [p.key] }
     let r ← execInPod name ns ["kill", "-HUP", "1"]
     for k in FlareOperator.ConfSignal.afterExecKeys name uid (← podUid name ns) do
       st := { st with attempted := FlareOperator.ConfSignal.recordAttempt st.attempted k }
@@ -657,8 +654,8 @@ def sighupLandedPods (crName ns needle : String) : IO Bool := do
     | .error e =>
       confSignalAmbiguousCount.modify (· + 1)
       let n ← confSignalAmbiguousCount.get
-      IO.eprintln s!"[flare-operator] WARNING: SIGHUP to {name} (uid {uid}) failed or its reply was lost: {e}; not retried by this path (ambiguous SIGHUPs so far: {n}); one bounded re-signal after {FlareOperator.ConfSignal.resignalAfterTicks} passes"
-      if !isResend && !(st.ambiguous.any (·.1 == p.key)) then
+      IO.eprintln s!"[flare-operator] WARNING: SIGHUP to {name} (uid {uid}) failed or its reply was lost: {e}; not retried by this path (ambiguous SIGHUPs so far: {n}); if it did not arrive, the pod keeps the previous options until the next rewrite or restart"
+      if !(st.ambiguous.any (·.1 == p.key)) then
         st := { st with ambiguous := st.ambiguous ++ [(p.key, st.tick)] }
     | .ok _ => pure ()
   confSignalRef.set st

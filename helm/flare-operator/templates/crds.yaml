@@ -329,8 +329,16 @@ spec:
                         close().
                     maxConnection:
                       type: integer
+                      format: int32
                       minimum: 1
+                      maximum: 32768
                       description: >-
+                        At most 32768 (the value an older flare deployment
+                        ran; flared needs 2 x N + 16 file descriptors, and
+                        about 45 KB per open connection, measured up to 8192:
+                        ~0.35 GB at 8192, ~1.5 GB extrapolated at 32768 — size
+                        the pod's memory limit for the connections the clients
+                        really hold).
                         Connections flared accepts at once (flared
                         max-connection; one thread per connection; a new
                         connection beyond it, from a client, a probe or the
@@ -345,8 +353,13 @@ spec:
                         memory limit: every connection holds a thread.
                     backLog:
                       type: integer
+                      format: int32
                       minimum: 1
+                      maximum: 65535
                       description: >-
+                        At most 65535 (the largest net.core.somaxconn; flared
+                        reads it as a C int, and the kernel silently caps a
+                        larger request at net.core.somaxconn of the node).
                         Listen backlog of flared's accepting socket (flared
                         back-log; the kernel also caps it at
                         net.core.somaxconn). Startup-only: it takes effect

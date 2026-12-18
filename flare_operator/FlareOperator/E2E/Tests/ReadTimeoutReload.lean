@@ -286,6 +286,18 @@ def suite : TestSuite := {
           return !containsSubstr c "max-connection" && !containsSubstr c "back-log"
         if !gone then return .fail "max-connection / back-log stayed in the pod's extra.conf after they were removed from the spec"
         discard <| patch "{\"flushAllEnabled\":null}"
+        -- the input contract: the CRD accepts the bounds and refuses values beyond them (flared reads both as a
+        -- C int; maxConnection is bounded by the fd and memory budget, backLog by the largest somaxconn)
+        for (field, bad) in [("maxConnection", 32769), ("backLog", 65536), ("maxConnection", 0), ("backLog", 2147483648)] do
+          match ← patch s!"\{\"{field}\":{bad}}" with
+          | .ok _ =>
+            discard <| patch s!"\{\"{field}\":null}"
+            return .fail s!"the CRD accepted {field} = {bad} (outside its bounds)"
+          | .error _ => pure ()
+        for (field, edge) in [("maxConnection", 32768), ("backLog", 65535)] do
+          match ← patch s!"\{\"{field}\":{edge}}" with
+          | .error e => return .fail s!"the CRD refused {field} = {edge} (its upper bound): {e}"
+          | .ok _ => discard <| patch s!"\{\"{field}\":null}"
         return .pass },
 
     { name := s!"net-read-timeout = {explicitSec} set explicitly: a SIGHUP reload applies it, and a second reload with the file unchanged keeps it (measured)"

@@ -173,6 +173,92 @@ namespace test_standby_dial {
 		cut_assert_equal_int(100, dial::next_dial_delay_ms(1, 1));			// and below 100 ms is raised
 	}
 
+	// a read deadline with a snapshot of this session in flight keeps the session; EOF, an error and an idle session end it
+	void test_session_survives_a_read_timeout_only_while_a_snapshot_is_in_flight()
+	{
+		dial::seed_wait w;
+		cut_assert_false(w.in_progress_for(5));
+		w.snapshot_started(5);
+		w.snapshot_started(5);
+		cut_assert_true(w.in_progress_for(5));
+		w.snapshot_ended(5, false);
+		cut_assert_true(w.in_progress_for(5));		// one thread still runs
+		w.snapshot_ended(5, false);
+		cut_assert_false(w.in_progress_for(5));		// none left, nothing served: the deadline ends it
+		cut_assert_false(w.in_progress_for(0));
+		cut_assert_true(dial::session_survives_read_end(-1, true, true));
+		cut_assert_false(dial::session_survives_read_end(-1, false, true));
+		cut_assert_false(dial::session_survives_read_end(-2, true, true));		// the peer closed (EOF)
+		cut_assert_false(dial::session_survives_read_end(-3, true, true));		// a total deadline
+		cut_assert_false(dial::session_survives_read_end(104, true, true));		// ECONNRESET
+		cut_assert_false(dial::session_survives_read_end(110, true, true));		// ETIMEDOUT (keepalive found a dead peer)
+		cut_assert_false(dial::session_survives_read_end(-1, true, false));		// closed
+		cut_assert_false(dial::session_survives_read_end(0, true, true));
+	}
+
+	// after a snapshot was served and no request has come since, the standby loads the copy in silence: the session goes on
+	void test_session_survives_a_read_timeout_after_a_snapshot_until_the_next_request()
+	{
+		dial::seed_wait w;
+		w.snapshot_started(7);
+		w.snapshot_ended(7, true);
+		cut_assert_true(w.in_progress_for(7));		// served, the standby loads
+		w.answered(7);
+		cut_assert_false(w.in_progress_for(7));		// after the next request an idle deadline ends it
+	}
+
+	// an old session's snapshot, in flight or served, never extends a newer session
+	void test_an_old_generation_does_not_extend_a_new_session()
+	{
+		dial::seed_wait w;
+		w.snapshot_started(4);
+		cut_assert_true(w.in_progress_for(4));
+		cut_assert_false(w.in_progress_for(5));		// N-1 in flight, session N past its deadline
+		w.snapshot_started(5);
+		cut_assert_true(w.in_progress_for(5));		// N in flight
+		w.snapshot_ended(5, false);
+		cut_assert_false(w.in_progress_for(5));		// the old one still runs; it does not count for N
+		cut_assert_true(w.in_progress_for(4));
+		w.snapshot_ended(4, true);					// N-1 served and unanswered
+		cut_assert_false(w.in_progress_for(5));
+		cut_assert_true(w.in_progress_for(4));
+		w.snapshot_started(5);
+		w.snapshot_ended(5, true);					// N served: the marker moves to N
+		cut_assert_true(w.in_progress_for(5));
+		cut_assert_false(w.in_progress_for(4));
+	}
+
+	// out of order: session N's snapshot is served first, then N-1's late thread ends served; N keeps its mark
+	// (N-1 never takes it away) while N's standby loads in silence, and N's answer ends N's wait
+	void test_a_late_old_generation_end_does_not_take_the_new_mark()
+	{
+		dial::seed_wait w;
+		w.snapshot_started(4);						// N-1 in flight
+		w.snapshot_started(5);						// N in flight
+		w.snapshot_ended(5, true);					// N served first: N's standby loads in silence
+		cut_assert_true(w.in_progress_for(5));
+		w.snapshot_ended(4, true);					// N-1 ends later, also served
+		cut_assert_true(w.in_progress_for(5));		// N's read deadline still keeps the session
+		w.snapshot_ended(4, false);					// and an unserved late end changes nothing for N either
+		cut_assert_true(w.in_progress_for(5));
+		w.answered(5);								// N's standby speaks again
+		cut_assert_false(w.in_progress_for(5));
+		cut_assert_false(w.in_progress_for(4));
+		w.snapshot_started(4);
+		w.snapshot_ended(4, true);					// a still later N-1 end after N's answer
+		cut_assert_false(w.in_progress_for(5));		// does not extend N
+	}
+
+	// which requests end the wait: the stats of the final identity check precedes the load, so it does not
+	void test_requests_that_end_the_seed_wait()
+	{
+		cut_assert_false(dial::request_ends_seed_wait("stats"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_sync_wal"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_snapshot_request"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_continuation"));
+		cut_assert_true(dial::request_ends_seed_wait("repl_retired_ack"));
+	}
+
 	// only the current partition master dials; a demotion or a removed target ends it
 	void test_dial_is_wanted_only_for_a_master_with_a_configured_target()
 	{

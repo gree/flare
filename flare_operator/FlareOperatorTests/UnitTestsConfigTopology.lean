@@ -182,6 +182,15 @@ def checkBreakerUnavailable (ctx : Ctx) : IO Unit := do
       && ({ blobCompactMinFreePercent := some 0 } : RocksdbConfigSpec).toExtraConf == "rocksdb-blob-compact-min-free-percent = 0"
       && ({ blobCompactMinFreePercent := some 0 } : RocksdbConfigSpec).hasAny
       && ({ blobCompactPauseMs := some 500 } : RocksdbConfigSpec).toExtraConf == "rocksdb-blob-compact-pause-ms = 500")
+  check ctx "maxConnection and backLog render into extra.conf only when set, after client-idle-timeout"
+    (({ maxConnection := some 4096, backLog := some 1024 } : RocksdbConfigSpec).toExtraConf
+        == "max-connection = 4096\nback-log = 1024"
+      && ({ clientIdleTimeoutSeconds := some 60, maxConnection := some 4096 } : RocksdbConfigSpec).toExtraConf
+        == "client-idle-timeout = 60\nmax-connection = 4096"
+      && ({ backLog := some 1024 } : RocksdbConfigSpec).toExtraConf == "back-log = 1024"
+      && ({ maxConnection := some 4096 } : RocksdbConfigSpec).hasAny
+      && ({ backLog := some 1024 } : RocksdbConfigSpec).hasAny
+      && ({} : RocksdbConfigSpec).toExtraConf == "")
   check ctx "maxTotalThreadQueue renders into extra.conf"
     (({ maxTotalThreadQueue := some 200000 } : RocksdbConfigSpec).toExtraConf == "max-total-thread-queue = 200000")
   check ctx "breaker floor: one dead node of two (50%) does not trip with the default minimum of 2"

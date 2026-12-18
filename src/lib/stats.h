@@ -65,6 +65,9 @@ protected:
 	// success (the master's own write succeeded), so this is silent replica
 	// divergence — the only signal that it happened. Monotonic.
 	AtomicCounter _proxy_write_dropped;
+	// connections closed at once because max-connection was reached (flared
+	// only; clients, probes and the operator alike). Monotonic.
+	AtomicCounter _connections_refused;
 	// client requests being executed now (parsed, not yet answered): on a
 	// proxy, a write being forwarded to its master is one of them
 	AtomicCounter _requests_in_progress;
@@ -207,6 +210,7 @@ public:
 	inline int increment_get_hits()              { this->_get_hits.incr();return 0; };
 	inline int increment_get_misses()            { this->_get_misses.incr();return 0; };
 	inline int increment_proxy_write_dropped()   { this->_proxy_write_dropped.incr();return 0; };
+	inline int increment_connections_refused()   { this->_connections_refused.incr();return 0; };
 	inline void request_begin() { this->_requests_in_progress.incr(); };
 	inline void request_end() { this->_requests_in_progress.sub(1); };
 	inline uint64_t get_requests_in_progress() { return this->_requests_in_progress.fetch(); };
@@ -350,6 +354,7 @@ public:
 	uint64_t get_get_hits();
 	uint64_t get_get_misses();
 	uint64_t get_proxy_write_dropped();
+	uint64_t get_connections_refused();
 	map<string, uint64_t> get_proxy_write_dropped_by_dest();
 	uint64_t get_reconstruction_started();
 	uint64_t get_reconstruction_completed();

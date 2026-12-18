@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "signal_interrupt.h"
+#include "connection_limit.h"
 #include "flared.h"
 #include "connection_tcp.h"
 #include "queue_proxy_write.h"
@@ -711,7 +712,8 @@ int flared::run() {
 		for (it = connection_list.begin(); it != connection_list.end(); it++) {
 			shared_connection_tcp c = *it;
 
-			if (this->_req_thread_pool->get_thread_size(thread_pool::thread_type_request) >= ini_option_object().get_max_connection()) {
+			if (connection_limit::is_at_limit(this->_req_thread_pool->get_thread_size(thread_pool::thread_type_request), ini_option_object().get_max_connection())) {
+				stats_object->increment_connections_refused();
 				log_warning("too many connections [%d] -> closing socket and continue", ini_option_object().get_max_connection());
 				continue;
 			}
@@ -1058,18 +1060,29 @@ int flared::_set_resource_limit() {
 		log_err("getrlimit() failed: %s (%d)", util::strerror(errno), errno);
 		return -1;
 	} else {
-		rlim_t fd_limit = ini_option_object().get_max_connection() * 2 + 16;
-		if (rl.rlim_cur < fd_limit) {
-			rl.rlim_cur = fd_limit;
-			if (rl.rlim_max < rl.rlim_cur) {
-				rl.rlim_max = rl.rlim_cur;
-			}
-			if (setrlimit(RLIMIT_NOFILE, &rl) < 0) {
-				log_err("setrlimit() failed: %s (%d) - please run as root", util::strerror(errno), errno);
-				return -1;
+		// also run by a reload (max-connection is dynamic): the limit is raised,
+		// never lowered
+		uint64_t fd_limit = connection_limit::fd_needed(ini_option_object().get_max_connection());
+		struct rlimit want;
+		if (connection_limit::nofile_to_set(rl, ini_option_object().get_max_connection(), &want)) {
+			if (setrlimit(RLIMIT_NOFILE, &want) < 0) {
+				// Not fatal: a pod whose hard limit is below the need (and that may not raise it) serves
+				// fewer connections than max-connection says, and says so here. Refusing to start would
+				// turn a larger max-connection into a node that does not start at all.
+				int e = errno;
+				log_err("setrlimit() failed: %s (%d) - run as root or grant CAP_SYS_RESOURCE: max-connection %d needs %lu descriptors, the limit is %lu (hard %lu)",
+						util::strerror(e), e, ini_option_object().get_max_connection(), (unsigned long)fd_limit, (unsigned long)rl.rlim_cur, (unsigned long)rl.rlim_max);
+				struct rlimit hard;
+				rlim_t soft = rl.rlim_cur;
+				if (connection_limit::nofile_to_hard(rl, &hard) && setrlimit(RLIMIT_NOFILE, &hard) == 0) {
+					soft = hard.rlim_cur;
+				}
+				log_warning("RLIMIT_NOFILE is %lu: connections beyond about %lu fail with 'too many open files' although max-connection is %d",
+						(unsigned long)soft, (unsigned long)connection_limit::connections_allowed_by_fd(soft), ini_option_object().get_max_connection());
+				return 0;
 			}
 		}
-		log_info("setting resource limit (RLIMIT_NOFILE): %d", fd_limit);
+		log_info("setting resource limit (RLIMIT_NOFILE): %lu", (unsigned long)fd_limit);
 	}
 
 	return 0;

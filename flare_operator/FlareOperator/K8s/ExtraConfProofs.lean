@@ -32,7 +32,7 @@ theorem keys_prefixFree : RocksdbConfigSpec.keys.Pairwise PrefixFree := by
   unfold PrefixFree RocksdbConfigSpec.keys RocksdbConfigSpec.entries
   decide
 
-theorem keys_length : RocksdbConfigSpec.keys.length = 36 := by
+theorem keys_length : RocksdbConfigSpec.keys.length = 38 := by
   simp [RocksdbConfigSpec.keys, RocksdbConfigSpec.entries]
 
 /-- The line order is fixed by the key list, whatever the values are. -/
@@ -402,6 +402,22 @@ theorem clientIdleTimeoutSeconds_some (r : RocksdbConfigSpec) (v : Nat) (h : r.c
 theorem clientIdleTimeoutSeconds_none (r : RocksdbConfigSpec) (h : r.clientIdleTimeoutSeconds = none) :
     ∀ s, ("client-idle-timeout = " ++ s) ∉ r.lines :=
   not_mem_none r "client-idle-timeout" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem maxConnection_some (r : RocksdbConfigSpec) (v : Nat) (h : r.maxConnection = some v) :
+    r.lines.count ("max-connection = " ++ toString v) = 1 :=
+  count_some r "max-connection" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem maxConnection_none (r : RocksdbConfigSpec) (h : r.maxConnection = none) :
+    ∀ s, ("max-connection = " ++ s) ∉ r.lines :=
+  not_mem_none r "max-connection" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem backLog_some (r : RocksdbConfigSpec) (v : Nat) (h : r.backLog = some v) :
+    r.lines.count ("back-log = " ++ toString v) = 1 :=
+  count_some r "back-log" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem backLog_none (r : RocksdbConfigSpec) (h : r.backLog = none) :
+    ∀ s, ("back-log = " ++ s) ∉ r.lines :=
+  not_mem_none r "back-log" (by simp [RocksdbConfigSpec.entries, h])
 
 theorem externalFollowerPeers_some (r : RocksdbConfigSpec) (v : List String) (h : r.externalFollowerPeers = some v) :
     r.lines.count ("external-follower-peers = " ++ String.intercalate "," v) = 1 :=

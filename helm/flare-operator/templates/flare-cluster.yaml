@@ -120,6 +120,9 @@ data:
     {{- if hasKey . "maxWriteBufferNumber" }}
     rocksdb-max-write-buffer-number = {{ .maxWriteBufferNumber }}
     {{- end }}
+    {{- if hasKey . "backLog" }}
+    back-log = {{ .backLog }}
+    {{- end }}
     {{- end }}
 {{- if $bbProvision }}
 ---

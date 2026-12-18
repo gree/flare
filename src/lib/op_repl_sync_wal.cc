@@ -306,7 +306,7 @@ int op_repl_sync_wal::_run_server() {
 	int result = 0;
 	if (this->_lsn < server_latest) {
 		result = rocksdb->get_updates_since(this->_lsn, updates,
-			this->_max_batches, this->_max_response_bytes, &more, this->_lsn, kMaxWireBatchBytes);
+			this->_max_batches, this->_max_response_bytes, &more, this->_lsn, kMaxWireBatchBytes, NULL, true);
 	}
 
 	// retiring: not a batch past S goes on the wire, and the slice reaches S when a batch past it exists

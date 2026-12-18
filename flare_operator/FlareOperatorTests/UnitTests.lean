@@ -166,6 +166,7 @@ def run : IO UInt32 := do
     check ctx name ok
   checkApplyStdin ctx
   checkLoadWriterProgram ctx
+  checkLoadWriterMix ctx
   checkObserve ctx
   checkRequestResolve ctx
   checkGate ctx

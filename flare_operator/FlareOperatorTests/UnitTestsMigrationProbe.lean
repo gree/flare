@@ -440,4 +440,61 @@ while True:
     && FlareOperator.E2E.Helpers.containsSubstr o.stdout "ADDR host=localhost first=127.0.0.1 last=127.0.0.1 changes=0"
   check ctx s!"load writer: the rendered program resolves, connects, stores against a fake server, writes the log and the address file ({o.stdout.take 300}{o.stderr.take 200})" ok
 
+/-- The `mix` mode of the load writer (the perf-compare load): set:get 1:3, a bounded key space, ~10 % of the keys
+    with a 6000-byte value, the rest 100 bytes; a get answers HIT or MISS, which count as acknowledged, and the
+    log parses back with the sequence and END marker the harness insists on. -/
+def checkLoadWriterMix (ctx : Ctx) : IO Unit := do
+  let dir := s!"/tmp/lw-unit-mix-{← IO.monoNanosNow}"
+  IO.FS.createDirAll dir
+  let inst ← IO.Process.output { cmd := "sh", args := #["-c", FlareOperator.E2E.NodeOps.loadWriterInstallCmd (dir ++ "/lw.py")] }
+  if inst.exitCode != 0 then
+    check ctx "load writer mix: the program installs" false
+    return
+  let srv := r#"import socket, sys, threading
+store = {}
+l = socket.socket()
+l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(('127.0.0.1', 0))
+open(sys.argv[1], 'w').write(str(l.getsockname()[1]))
+l.listen(64)
+def h(c):
+    f = c.makefile('rb')
+    while True:
+        ln = f.readline()
+        if not ln or ln.startswith(b'quit'):
+            break
+        p = ln.split()
+        if p[0] == b'set':
+            store[p[1]] = f.read(int(p[4]) + 2)[:-2]
+            c.sendall(b'STORED\r\n')
+        elif p[0] == b'get':
+            v = store.get(p[1])
+            c.sendall(b'END\r\n' if v is None else b'VALUE ' + p[1] + b' 0 ' + str(len(v)).encode() + b'\r\n' + v + b'\r\nEND\r\n')
+    c.close()
+while True:
+    c, _ = l.accept()
+    threading.Thread(target=h, args=(c,), daemon=True).start()
+"#
+  IO.FS.writeFile (dir ++ "/srv.py") srv
+  let run := s!"cd {dir} && (python3 srv.py {dir}/port & echo $! > srv.pid) && for i in 1 2 3 4 5 6 7 8 9 10; do [ -s port ] && break; sleep 0.2; done && (python3 lw.py unitmix 127.0.0.1 $(cat port) 2 u 200 mix 0 40 > out.txt 2>&1 & echo $! > lw.pid) && sleep 3 && touch /tmp/lw-stop-unitmix && sleep 1.5; kill $(cat srv.pid) 2>/dev/null; rm -f /tmp/lw-stop-unitmix; cat /tmp/lw-unitmix-0.log; cat out.txt"
+  let o ← IO.Process.output { cmd := "sh", args := #["-c", run] }
+  match FlareOperator.E2E.NodeOps.parseLoadLog 0 o.stdout with
+  | .error why => check ctx s!"load writer mix: the log is accepted by the harness's parser ({why}; {o.stderr.take 200})" false
+  | .ok (rs, _) =>
+    let sets := rs.filter (·.reply == "STORED")
+    let hits := rs.filter (·.reply == "HIT")
+    let big := sets.filter (·.value == "s6000")
+    let small := sets.filter (·.value == "s100")
+    check ctx s!"load writer mix: {rs.length} requests, {sets.length} sets, {hits.length} hits; every request acknowledged (STORED, HIT or MISS)"
+      (rs.length > 100 && rs.all (·.ack) && !hits.isEmpty)
+    check ctx s!"load writer mix: about one request in four is a set ({sets.length}/{rs.length}) and sets carry 6000 or 100 bytes ({big.length}/{small.length})"
+      (sets.length * 5 > rs.length && sets.length * 3 < rs.length && !big.isEmpty && !small.isEmpty && big.length + small.length == sets.length
+        && big.length * 4 < small.length)
+    let keys := (rs.map (·.key)).eraseDups
+    check ctx s!"load writer mix: the key space is bounded (at most 40 keys per worker, {keys.length} seen)" (keys.length ≤ 80)
+    check ctx "load writer mix: a HIT and a MISS are acknowledged replies, a TIMEOUT is not"
+      ({ w := 0, n := 1, key := "k", value := "g100", reply := "HIT", t0 := 0, t1 := 0, peer := "-", m0 := 0, m1 := 0 : FlareOperator.E2E.NodeOps.LoadRec }.ack
+       && { w := 0, n := 1, key := "k", value := "g100", reply := "MISS", t0 := 0, t1 := 0, peer := "-", m0 := 0, m1 := 0 : FlareOperator.E2E.NodeOps.LoadRec }.ack
+       && !{ w := 0, n := 1, key := "k", value := "g100", reply := "TIMEOUT", t0 := 0, t1 := 0, peer := "-", m0 := 0, m1 := 0 : FlareOperator.E2E.NodeOps.LoadRec }.ack)
+
 end FlareOperator.UnitTests

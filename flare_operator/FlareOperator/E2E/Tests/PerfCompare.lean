@@ -48,6 +48,7 @@ import FlareOperator.E2E.Helpers
 import FlareOperator.E2E.Setup
 import FlareOperator.E2E.NodeOpsHarness
 import FlareOperator.E2E.LoadWriter
+import FlareOperator.E2E.PerfRound
 import FlareOperator.Kubectl
 import Lean.Data.Json
 
@@ -163,17 +164,29 @@ private def installSummarizer (c : Ctx) (pod src : String) : IO (Except String U
   | .ok o => return if containsSubstr o "PERF_OK" then .ok () else .error s!"the summarizer did not install in {pod}: {o.take 200}"
   | .error e => return .error s!"the summarizer did not install in {pod}: {e.take 200}"
 
-/-- One resource sample of every flared pod, as JSON objects (a pod that cannot be read is left out of the round). -/
-private def sampleRound (c : Ctx) (script : String) (pods : List String) (round : Nat) : IO (List String) := do
+/-- One resource sample of every flared pod: the sample objects and the round's record (expected / sampled /
+    failed). A pod that cannot be read is tried up to `maxAttempts` times and then recorded as a failed sample;
+    it is never silently left out. -/
+private def sampleRound (c : Ctx) (script : String) (pods : List String) (round : Nat) : IO (List String × String) := do
   let mut out : List String := []
+  let mut sampled : List String := []
+  let mut failed : List PerfRound.SampleFailure := []
   for p in pods do
-    match ← kubectlLong 25 ["exec", p, "-n", c.cfg.«namespace», "-c", "flared", "--", "sh", "-c", script, "sh",
-        toString c.cfg.flarePort, "/data/flare"] with
-    | .ok o =>
-      let l := o.trim
-      if l.startsWith "{" then out := out ++ [s!"\{\"pod\":{jsonStr p},\"round\":{round},{l.drop 1}"]
-    | .error _ => pure ()
-  return out
+    let mut got := false
+    let mut why := "no attempt"
+    for _ in [0:PerfRound.maxAttempts] do
+      if !got then
+        match ← kubectlLong 25 ["exec", p, "-n", c.cfg.«namespace», "-c", "flared", "--", "sh", "-c", script, "sh",
+            toString c.cfg.flarePort, "/data/flare"] with
+        | .ok o =>
+          match PerfRound.sampleJson p round o with
+          | some j => out := out ++ [j]; sampled := sampled ++ [p]; got := true
+          | none => why := s!"not a JSON sample: {o.trim.take 100}"
+        | .error e => why := e
+    if !got then
+      c.event s!"resource sample of {p} in round {round} failed after {PerfRound.maxAttempts} attempts: {why.take 100}"
+      failed := failed ++ [{ pod := p, round := round, metric := "sample", error := why }]
+  return (out, PerfRound.roundJson round pods sampled failed)
 
 /-- Stop the loads `names` in writer pods 0..`pods`-1, wait for every worker's END marker and return the
     summary of each pod (a pod whose log is rejected yields a `rejected` object). -/
@@ -260,6 +273,7 @@ private def runPhase (c : Ctx) (p : Params) (sampleScript : String) (spec : Phas
   let t0 ← IO.monoMsNow
   let pods ← flaredPods c
   let mut samples : List String := []
+  let mut rounds : List String := []
   let mut round := 0
   let mut actTask : Option (Task (Except IO.Error (Except String String))) := none
   let mut actStarted := false
@@ -288,7 +302,9 @@ private def runPhase (c : Ctx) (p : Params) (sampleScript : String) (spec : Phas
     if el ≥ spec.secs + 1800 then
       ev "the operation did not finish within 30 min after the phase's planned end; the phase is cut"
       break
-    samples := samples ++ (← sampleRound c sampleScript pods round)
+    let (got, rec) ← sampleRound c sampleScript pods round
+    samples := samples ++ got
+    rounds := rounds ++ [rec]
     round := round + 1
     let spent := (← IO.monoMsNow) - r0
     if spent < p.sampleSecs * 1000 then IO.sleep (p.sampleSecs * 1000 - spent).toUInt32
@@ -297,7 +313,7 @@ private def runPhase (c : Ctx) (p : Params) (sampleScript : String) (spec : Phas
   ev s!"phase {spec.name}: stopping the loads after {actual} s"
   let loads ← stopAndSummarize c names shape.pods
   let opFailed := match actResult with | some (.error d) => some d | _ => none
-  let json := s!"\{\"name\":{jsonStr spec.name},\"kind\":{jsonStr spec.kind},\"factor\":{spec.factor},\"secs\":{actual},\"start_epoch\":{startEpoch},\"end_epoch\":{endEpoch},\"writers_per_load\":{shape.workersPerLoad},\"rate_per_writer\":{shape.rate},\"events\":[{String.intercalate "," (← evs.get).toList}],\"loads\":[{String.intercalate "," loads}],\"samples\":[{String.intercalate "," samples}]}"
+  let json := s!"\{\"name\":{jsonStr spec.name},\"kind\":{jsonStr spec.kind},\"factor\":{spec.factor},\"secs\":{actual},\"start_epoch\":{startEpoch},\"end_epoch\":{endEpoch},\"writers_per_load\":{shape.workersPerLoad},\"rate_per_writer\":{shape.rate},\"events\":[{String.intercalate "," (← evs.get).toList}],\"loads\":[{String.intercalate "," loads}],\"rounds\":[{String.intercalate "," rounds}],\"samples\":[{String.intercalate "," samples}]}"
   if loads.any (containsSubstr · "\"rejected\"") then
     return .error s!"phase {spec.name}: a load log was rejected (unobserved)\n{json}"
   match opFailed with

@@ -9,6 +9,8 @@ one per image set, from the same kind cluster shape, config and load:
 
     {"schema": 1, "image_set": "previous"|"candidate", "flared_image": ..., "operator_image": ..., "sha": ...,
      "phases": [{"name": "steady", "kind": "load"|"ops"|"long", "secs": 600, "loads": [<perf_summarize.py output>, ...],
+                 "rounds": [{"round": 0, "expected": [pod, ...], "sampled": [pod, ...],
+                             "failed": [{"pod": .., "round": 0, "metric": "sample", "error": ..}]}],
                  "samples": [{"pod": ..., "round": 0, "t": epoch, "cpu_usec": .., "working_set_b": .., ...}],
                  "events": [{"t": epoch, "what": ...}]}]}
 
@@ -24,6 +26,9 @@ Verdicts (each threshold is a flag; the defaults are the release rule, spec "rel
   growth    no monotonic growth over the long phase (kind "long"): a metric that rises steadily
             (Spearman rank correlation with time >= --growth-rho (0.9)) and ends more than --growth-pct (10 %)
             above where it started in the candidate is a FAIL, unless the previous run grew too (WARN: not new)
+Fail closed: per phase every expected pod must have a sample with every required metric in every round; a gap
+makes that phase's resource checks INCOMPLETE (a FAIL row), never a pass on a partial sum. A result without "rounds"
+is still readable (the expected pods are those seen in any round).
 The exit status is 1 when any verdict is FAIL, 2 for unusable input, else 0. WARN and INFO never fail.
 """
 import argparse
@@ -47,6 +52,8 @@ RESOURCES = [
 ]
 GROWTH_METRICS = [("working_set_b", "working set"), ("threads", "threads"), ("fds", "fds"), ("data_kb", "data dir")]
 CPU_FLOOR_CORES = 0.05
+# every sample must carry these; a null (the sampler could not read it) is a gap, not a zero
+REQUIRED_METRICS = ["cpu_usec", "working_set_b", "page_cache_b", "threads", "fds", "data_kb"]
 
 
 # ---------------------------------------------------------------- aggregation
@@ -62,6 +69,57 @@ def by_pod(samples):
     for v in pods.values():
         v.sort(key=lambda s: (s.get("round", 0), s.get("t", 0)))
     return pods
+
+
+def sample_gaps(phase):
+    """What is missing from the phase's resource samples, as a list of detail strings (empty = complete).
+    The expected pods come from the suite's per-round records ("rounds": expected / sampled / failed); a result
+    without them (an older one) expects every pod seen in any round in every round seen. A pod absent from a
+    round, a sample that lacks a required metric, a failed sample the suite recorded, or no samples at all is a gap:
+    the sums over the pods would be too small, so the phase's resource checks must not run on them."""
+    samples = [s for s in phase.get("samples", []) if isinstance(s, dict)]
+    recs = phase.get("rounds")
+    expected = {}  # round -> set of pods
+    failed = []
+    if isinstance(recs, list) and recs:
+        for r in recs:
+            if not isinstance(r, dict):
+                continue
+            rn = r.get("round", 0)
+            exp = r.get("expected")
+            expected[rn] = set(exp) if isinstance(exp, list) else set()
+            if not expected[rn]:
+                failed.append("round %s: no expected pod recorded" % rn)
+            for f in r.get("failed") or []:
+                if isinstance(f, dict):
+                    failed.append("sample of %s in round %s failed (%s): %s" % (
+                        f.get("pod", "?"), f.get("round", rn), f.get("metric", "?"), str(f.get("error", ""))[:100]))
+    else:
+        seen_pods = {s.get("pod", "?") for s in samples}
+        for rn in {s.get("round", 0) for s in samples}:
+            expected[rn] = set(seen_pods)
+    if not samples or not expected:
+        return ["no resource samples"]
+    out = []
+    have = {}  # (pod, round) -> [samples]
+    for s in samples:
+        have.setdefault((s.get("pod", "?"), s.get("round", 0)), []).append(s)
+    rounds = sorted(expected)
+    nr = len(rounds)
+    pods = sorted(set().union(*expected.values()))
+    for pod in pods:
+        miss = [rn for rn in rounds if pod in expected[rn] and (pod, rn) not in have]
+        if miss:
+            out.append("pod %s missing in %d of %d rounds" % (pod, len(miss), nr))
+        for key in REQUIRED_METRICS:
+            bad = [rn for rn in rounds if (pod, rn) in have and not any(_num(x.get(key)) for x in have[(pod, rn)])]
+            if bad:
+                out.append("pod %s metric %s missing in %d of %d rounds" % (pod, key, len(bad), nr))
+    # a sample from a pod that was not expected in its round is not counted as complete either way
+    for (pod, rn) in have:
+        if rn in expected and pod not in expected[rn]:
+            out.append("pod %s sampled in round %s but not expected" % (pod, rn))
+    return out + failed
 
 
 def phase_resources(phase):
@@ -236,7 +294,19 @@ def verdicts(prev, cand, a):
             mx = cl.get("max_ms", 0)
             add(name, "every request <= %g ms" % a.ops_max_ms, pl.get("max_ms"), mx, FAIL if mx > a.ops_max_ms else PASS,
                 "%d request(s) over 100 ms (previous %s)" % (cl.get("over_100ms", 0), pl.get("over_100ms")))
-        # resources
+        # resources: fail closed when a sample is missing (no partial sums)
+        gaps = [("previous", g) for g in sample_gaps(pp)] + [("candidate", g) for g in sample_gaps(cp)]
+        if gaps:
+            add(name, "resource samples", "incomplete" if any(w == "previous" for w, _ in gaps) else "complete",
+                "incomplete" if any(w == "candidate" for w, _ in gaps) else "complete", FAIL,
+                "INCOMPLETE, resource and growth checks not judged: " + "; ".join("%s: %s" % g for g in gaps[:6]) +
+                ("; ... %d more" % (len(gaps) - 6) if len(gaps) > 6 else ""))
+            # no figure is computed from the partial samples; the rows stay (not judged) so the table keeps its shape
+            add(name, "cpu (cores)", "n/a", "n/a", WARN, "unreadable: not judged (samples incomplete)")
+            for key, label, div, unit, floor in RESOURCES:
+                add(name, "%s%s" % (label, " (%s)" % unit if unit else ""), "n/a", "n/a", WARN,
+                    "unreadable: not judged (samples incomplete)")
+            continue
         pr, cr = phase_resources(pp), phase_resources(cp)
         if pr["cpu_cores"] is None or cr["cpu_cores"] is None:
             add(name, "cpu (cores)", fmt(pr["cpu_cores"], 2), fmt(cr["cpu_cores"], 2), WARN, "unreadable: not judged")

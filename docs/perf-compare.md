@@ -20,6 +20,14 @@ Actions -> E2E Tests -> Run workflow (a manual dispatch; with no `suites` input 
 measurements), `perf-<set>.md` (one table each), `compare.md` / `compare.json` (the verdicts); the comparison is also
 in the job summary, and a FAIL verdict fails the leg. Paste `compare.md` into the release's integration PR.
 
+A missing resource sample fails the comparison (fail closed). Each sampling round records the pods expected, the pods
+sampled and every failed sample (pod, round, metric, error); a pod is tried up to 3 times per round before the failure is
+recorded. `perf_compare.py` requires every expected pod, in every round, with every metric (cpu counter, working set,
+page cache, threads, fds, data dir); a gap gives a FAIL row "resource samples" (for example "pod X missing in N of M
+rounds") and that phase's resource and growth checks are not judged, so there is no partial sum. Results without the
+round records are still read (the expected pods are those seen in any round); results are made and compared by the same
+version.
+
 Two runs (`previous`, then `candidate`) work too; put both JSON files in one directory and run
 `python3 scripts/perf_compare.py previous.json candidate.json --md compare.md`. The exit status is 1 on a FAIL.
 Thresholds are flags (`--p99-pct 20 --p99-abs-ms 1 --stall-ms 2000 --ops-max-ms 2000 --resource-pct 20

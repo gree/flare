@@ -175,6 +175,121 @@ class Resources(unittest.TestCase):
         self.assertAlmostEqual(res["cpu_cores"], 0.2, places=2)
 
 
+
+def rounds_for(sm, expected):
+    """The suite's per-round records for samples `sm` and the pods `expected` in every round."""
+    nums = sorted({s["round"] for s in sm})
+    return [{"round": r, "expected": list(expected), "sampled": sorted({s["pod"] for s in sm if s["round"] == r}), "failed": []}
+            for r in nums]
+
+
+class FailClosed(unittest.TestCase):
+    def cand_with(self, mutate, with_rounds=True):
+        ph = phase()
+        exp = ["a", "b"]
+        if with_rounds:
+            ph["rounds"] = rounds_for(ph["samples"], exp)
+        mutate(ph)
+        return ph
+
+    def check_incomplete(self, ph, needle):
+        r = run(result(phase()), result(ph))
+        self.assertEqual(verdict_of(r, "steady", "resource samples"), pc.FAIL)
+        row = [x for x in r if x["check"] == "resource samples"][0]
+        self.assertIn("INCOMPLETE", row["detail"])
+        self.assertIn(needle, row["detail"])
+        # no resource figure is judged from the partial sums, and nothing can pass on them
+        self.assertEqual(verdict_of(r, "steady", "working set"), pc.WARN)
+        self.assertEqual(verdict_of(r, "steady", "cpu"), pc.WARN)
+        return r
+
+    def test_complete_data_with_round_records_is_unchanged(self):
+        ph = self.cand_with(lambda p: None)
+        r = run(result(phase()), result(ph))
+        self.assertEqual([x for x in r if x["verdict"] == pc.FAIL], [])
+        self.assertEqual([x for x in r if x["check"] == "resource samples"], [])
+
+    def test_a_pod_missing_in_one_round_fails(self):
+        def m(p):
+            p["samples"] = [s for s in p["samples"] if not (s["pod"] == "b" and s["round"] == 5)]
+        self.check_incomplete(self.cand_with(m), "pod b missing in 1 of 12 rounds")
+
+    def test_a_pod_missing_in_one_round_fails_without_round_records(self):
+        def m(p):
+            p["samples"] = [s for s in p["samples"] if not (s["pod"] == "b" and s["round"] == 5)]
+        self.check_incomplete(self.cand_with(m, with_rounds=False), "pod b missing in 1 of 12 rounds")
+
+    def test_a_pod_missing_in_every_round_fails_with_round_records(self):
+        def m(p):
+            p["samples"] = [s for s in p["samples"] if s["pod"] != "b"]
+        self.check_incomplete(self.cand_with(m), "pod b missing in 12 of 12 rounds")
+
+    def test_a_missing_pod_cannot_make_the_candidate_look_smaller(self):
+        # the candidate's working set doubled, but the pod that carries it is missing in some rounds
+        def m(p):
+            for s in p["samples"]:
+                s["working_set_b"] *= 2
+            p["samples"] = [s for s in p["samples"] if not (s["pod"] == "b" and s["round"] % 2)]
+        r = run(result(phase()), result(self.cand_with(m)))
+        self.assertEqual(verdict_of(r, "steady", "resource samples"), pc.FAIL)
+        self.assertNotIn(pc.PASS, [x["verdict"] for x in r if x["check"].startswith("working set")])
+
+    def test_a_missing_metric_fails(self):
+        def m(p):
+            for s in p["samples"]:
+                if s["pod"] == "a" and s["round"] == 3:
+                    s["fds"] = None
+            # a key that is absent altogether counts as well
+            del [s for s in p["samples"] if s["pod"] == "b" and s["round"] == 4][0]["page_cache_b"]
+        r = self.check_incomplete(self.cand_with(m), "pod a metric fds missing in 1 of 12 rounds")
+        self.assertIn("pod b metric page_cache_b missing in 1 of 12 rounds", [x for x in r if x["check"] == "resource samples"][0]["detail"])
+
+    def test_a_missing_cpu_counter_fails(self):
+        def m(p):
+            for s in p["samples"]:
+                if s["pod"] == "a":
+                    s["cpu_usec"] = None
+        self.check_incomplete(self.cand_with(m), "pod a metric cpu_usec missing in 12 of 12 rounds")
+
+    def test_a_failed_sample_recorded_by_the_suite_fails(self):
+        def m(p):
+            p["rounds"][2]["failed"] = [{"pod": "b", "round": 2, "metric": "sample", "error": "exec timed out"}]
+            p["samples"] = [s for s in p["samples"] if not (s["pod"] == "b" and s["round"] == 2)]
+        self.check_incomplete(self.cand_with(m), "exec timed out")
+
+    def test_the_previous_result_is_held_to_the_same_rule(self):
+        prev = phase()
+        prev["samples"] = [s for s in prev["samples"] if not (s["pod"] == "a" and s["round"] == 0)]
+        r = run(result(prev, image_set="previous"), result(phase()))
+        self.assertEqual(verdict_of(r, "steady", "resource samples"), pc.FAIL)
+        self.assertIn("previous: pod a missing in 1 of 12 rounds", [x for x in r if x["check"] == "resource samples"][0]["detail"])
+
+    def test_no_samples_at_all_fails(self):
+        def m(p):
+            p["samples"] = []
+        self.check_incomplete(self.cand_with(m, with_rounds=False), "no resource samples")
+
+    def test_an_incomplete_long_phase_does_not_judge_growth(self):
+        cand = phase(kind="long", rounds=20)
+        cand["samples"] = [s for s in cand["samples"] if not (s["pod"] == "a" and s["round"] == 7)]
+        r = run(result(phase(kind="long", rounds=20)), result(cand))
+        self.assertEqual(verdict_of(r, "steady", "resource samples"), pc.FAIL)
+        self.assertEqual([x for x in r if x["check"].startswith("growth")], [])
+
+    def test_the_exit_status_is_1(self):
+        cand = phase()
+        cand["samples"] = [s for s in cand["samples"] if not (s["pod"] == "b" and s["round"] == 5)]
+        with tempfile.TemporaryDirectory() as d:
+            pp, cp = os.path.join(d, "p.json"), os.path.join(d, "c.json")
+            with open(pp, "w") as f:
+                json.dump(result(phase(), image_set="previous"), f)
+            with open(cp, "w") as f:
+                json.dump(result(cand), f)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pc.main([pp, cp]), 1)
+            self.assertIn("INCOMPLETE", out.getvalue())
+
+
 class Growth(unittest.TestCase):
     def test_steady_series_do_not_grow(self):
         r = run(result(phase("long", "long")), result(phase("long", "long")))

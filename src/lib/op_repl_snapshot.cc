@@ -63,6 +63,7 @@ op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
 		_bwlimit(0),
 		_peer_bwlimit_request(0),
 		_received_seq(0),
+		_received_count(-1),
 		_busy(false),
 		_capture(false),
 		_capture_deadline_sec(kCaptureMaxDeadlineSec) {
@@ -279,9 +280,19 @@ int op_repl_snapshot::_run_server() {
 	}
 	closedir(d);
 
+	// The live-key count at the checkpoint's sequence, read from the checkpoint itself (exact by
+	// construction), so the receiver need not scan every key. Absent when it cannot be stated
+	// exactly; an older receiver ignores the extra word.
+	string counts_word;
+	{
+		uint64_t cp_count = 0;
+		if (rdb->read_checkpoint_count(cp_path, cp_count) == 0) {
+			counts_word = string(" counts=") + boost::lexical_cast<string>(cp_count);
+		}
+	}
 	char line[BUFSIZ];
-	snprintf(line, sizeof(line), "SNAPSHOT %llu %s %zu%s\r\n",
-		(unsigned long long)cp_seq, rdb->get_master_id().c_str(), files.size(), this->_capture ? " capture" : "");
+	snprintf(line, sizeof(line), "SNAPSHOT %llu %s %zu%s%s\r\n",
+		(unsigned long long)cp_seq, rdb->get_master_id().c_str(), files.size(), this->_capture ? " capture" : "", counts_word.c_str());
 	if (this->_connection->write(line, strlen(line)) < 0) {
 		rdb->remove_snapshot_checkpoint(cp_path);
 		rdb->enable_file_deletions();
@@ -494,7 +505,28 @@ int op_repl_snapshot::_run_client() {
 		delete[] p;
 		return -1;
 	}
+	// optional words after the file count: "capture" (ignored here) and "counts=<n>", the live-key
+	// count at the checkpoint's sequence (absent from an older source)
+	int64_t carried_count = -1;
+	for (;;) {
+		const int w = util::next_word(p + n, q, sizeof(q));
+		if (w <= 0 || q[0] == '\0') {
+			break;
+		}
+		n += w;
+		if (strncmp(q, "counts=", 7) == 0) {
+			try {
+				const uint64_t c = boost::lexical_cast<uint64_t>(q + 7);
+				if (c <= (static_cast<uint64_t>(1) << 62)) {
+					carried_count = static_cast<int64_t>(c);
+				}
+			} catch (...) {
+				carried_count = -1;		// unreadable: not used
+			}
+		}
+	}
 	delete[] p;
+	this->_received_count = carried_count;
 
 	string staging;
 	if (!this->_receive_dir.empty()) {
@@ -649,7 +681,7 @@ int op_repl_snapshot::_run_client() {
 			return -1;
 		}
 	}
-	if (rdb->swap_in_snapshot(staging, cp_seq) < 0) {
+	if (rdb->swap_in_snapshot(staging, cp_seq, false, false, string(), carried_count) < 0) {
 		// Refused (verification, unidentified history) or failed: the staged
 		// copy must not stay on disk next to the full dump that follows — on
 		// tmpfs that is two copies in RAM.

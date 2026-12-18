@@ -81,6 +81,7 @@ protected:
 	// swap; the caller verifies and switches. "" = the legacy swap.
 	string				_receive_dir;
 	uint64_t			_received_seq;
+	int64_t				_received_count;	// the live-key count the source stated for the checkpoint (-1 = none)
 	bool				_busy;		// the source answered busy (one serve at a time)
 	string				_received_master_id;
 	// checked between files and every kSpaceWatchBytes; false stops the transfer
@@ -98,6 +99,7 @@ public:
 	void set_receive_dir(const string& d) { this->_receive_dir = d; };
 	void set_space_watch(boost::function<bool (string&)> w) { this->_space_watch = w; };
 	uint64_t get_received_seq() const { return this->_received_seq; };
+	int64_t get_received_count() const { return this->_received_count; };
 	bool is_busy() const { return this->_busy; };
 	string get_received_master_id() const { return this->_received_master_id; };
 	static const uint64_t kSpaceWatchBytes = 64ULL << 20;

@@ -160,6 +160,7 @@ storage_rocksdb::storage_rocksdb(
 	_generations_broken(false),
 	_repl_forward_applied(0),
 	_count_ops_stripped(0),
+	_open_skip_tomb_scan(false),
 	_dc_on(0),
 	_dc_armed(0),
 	_dc_exact(0),
@@ -1412,13 +1413,13 @@ bool storage_rocksdb::_truncate_flush_chunk(rocksdb::WriteBatch& chunk, int64_t&
  *	fault. 3: malformed, incomplete, poisoned, overflowed, negative or unreadable.
  *	Nothing here ever reports a count it has not validated.
  */
-int storage_rocksdb::_dc_read(uint64_t& n) {
+namespace {
+// the durable counter as a DB holds it (the reader of _dc_read, also used on a received checkpoint): 0 exact (n set),
+// 1 no state, 2 another copy's or format's state, 3 malformed/incomplete/poisoned
+int dc_read_counter(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf, const rocksdb::ReadOptions& ro, const string& copy_id, uint64_t& n) {
 	n = 0;
-	if (this->_db == NULL) {
-		return 3;
-	}
 	string st;
-	rocksdb::Status gs = this->_db->Get(this->_read_options, this->_cf_default, live_count::kCounterStateKey, &st);
+	rocksdb::Status gs = db->Get(ro, cf, live_count::kCounterStateKey, &st);
 	if (gs.IsNotFound()) {
 		return 1;
 	}
@@ -1439,17 +1440,17 @@ int storage_rocksdb::_dc_read(uint64_t& n) {
 		}
 		f.push_back(st.substr(at));
 	}
-	if (f[0] != "ready" || f[1] != "v1" || f[2] != boost::lexical_cast<string>(kLiveCountShards)) {
+	if (f[0] != "ready" || f[1] != "v1" || f[2] != boost::lexical_cast<string>(storage_rocksdb::kLiveCountShards)) {
 		return 2;		// another stage's state (backfilling, a newer format): scan
 	}
-	const string own = dc_copy_uuid(this->get_copy_id());
+	const string own = dc_copy_uuid(copy_id);
 	if (own.empty() || f[3] != own) {
 		return 2;
 	}
 	int64_t sum = 0;
-	for (int i = 0; i < kLiveCountShards; i++) {
+	for (int i = 0; i < storage_rocksdb::kLiveCountShards; i++) {
 		string v;
-		rocksdb::Status vs = this->_db->Get(this->_read_options, this->_cf_default, live_count_shard_key(i), &v);
+		rocksdb::Status vs = db->Get(ro, cf, storage_rocksdb::live_count_shard_key(i), &v);
 		int64_t x = 0;
 		if (!vs.ok() || !live_count::get_le64(rocksdb::Slice(v), &x) || x == live_count::kPoison) {
 			return 3;
@@ -1463,6 +1464,15 @@ int storage_rocksdb::_dc_read(uint64_t& n) {
 	}
 	n = static_cast<uint64_t>(sum);
 	return 0;
+}
+}	// anonymous namespace
+
+int storage_rocksdb::_dc_read(uint64_t& n) {
+	n = 0;
+	if (this->_db == NULL) {
+		return 3;
+	}
+	return dc_read_counter(this->_db, this->_cf_default, this->_read_options, this->get_copy_id(), n);
 }
 
 int storage_rocksdb::read_live_counter_for_test(uint64_t& n) {
@@ -1905,7 +1915,7 @@ int storage_rocksdb::make_staging_dir(const string& attempt, string& path) {
 	return copy_fs::fsync_dir(this->_data_dir);
 }
 
-storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool existing_files) {
+storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool existing_files, int64_t carried_count) {
 	if (this->_staging || attempt.empty() || attempt.find('/') != string::npos) {
 		return NULL;
 	}
@@ -1933,7 +1943,13 @@ storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool exist
 	s->set_blob_gc(this->_blob_gc);
 	s->_count_scan_fail_for_test = this->_staging_open_scan_fail_for_test;
 	this->_staging_open_scan_fail_for_test = false;
+	// the live-key count the source stated for the received checkpoint (only a received checkpoint has one); the
+	// open uses it only if the checkpoint's own counter confirms it, and then skips the received metadata family's
+	// tombstone scan, which adopt_history drops (as the standby's swap does)
+	s->_staging_carried_count = existing_files ? carried_count : -1;
+	s->_open_skip_tomb_scan = s->_staging_carried_count >= 0;
 	const int opened = s->open();
+	s->_open_skip_tomb_scan = false;
 	s->_count_scan_fail_for_test = false;
 	if (opened < 0) {
 		log_err("staging: the copy at [%s] does not open", path.c_str());
@@ -2442,6 +2458,13 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 	}
 	// every DB handle (open, reopen, swap, staging switch, resets) starts
 	// with an exact live tombstone count: the counter is in memory only
+	if (this->_open_skip_tomb_scan) {
+		// a checkpoint being swapped in: its metadata family is the SOURCE's and is dropped and
+		// recreated empty by the swap (which then sets the exact count, 0); scanning it (one row per
+		// key, ~72M rows) would count what is about to be discarded
+		this->_tomb_set(0, false, "metadata family of a received checkpoint, replaced by the swap");
+		return rocksdb::Status::OK();
+	}
 	this->_seed_repl_tombstones_by_scan(has_meta ? "open" : "open (new metadata family)");
 	return rocksdb::Status::OK();
 }
@@ -2573,6 +2596,19 @@ int storage_rocksdb::open() {
 		struct stat rst;
 		const bool restored = !this->_staging && stat(restored_marker.c_str(), &rst) == 0;
 		if (this->_staging) {
+			// COUNT CARRIED WITH THE SNAPSHOT (the staged rebuild's): confirmed only while the checkpoint's own
+			// durable counter - written in the same batches as the data, so exact for this very sequence - names
+			// the checkpoint's copy (the SOURCE's key, read before the new identity replaces it) and equals the
+			// stated count. Anything else (none, no counter, another format, another number) scans, as before.
+			if (this->_staging_carried_count >= 0) {
+				uint64_t cp_n = 0;
+				if (has_key && dc_read_counter(this->_db, this->_cf_default, this->_read_options, v, cp_n) == 0
+						&& cp_n == static_cast<uint64_t>(this->_staging_carried_count)) {
+					this->_staging_carried_ok = true;
+				} else {
+					log_notice("staging open: the count carried with the snapshot (%lld) is not confirmed by the checkpoint's own counter -> scanning", (long long)this->_staging_carried_count);
+				}
+			}
 			// a staging copy is always a different copy (received checkpoint
 			// files carry the SOURCE's key and no COPY_ID file)
 			if (this->new_copy_identity("staging copy") < 0) {
@@ -2627,7 +2663,24 @@ int storage_rocksdb::open() {
 	// scan; on a node the operator armed the copy then becomes `ready` (the
 	// blocking Stage 1 backfill, once). See _dc_seed and docs/durable-key-count-s2.md.
 	this->_dc_load_armed_file();
-	this->_dc_seed("open", true);
+	if (this->_staging && this->_staging_carried_ok) {
+		// the keys are the checkpoint's and the reserved/identity writes are outside the count: the count now is the
+		// count at the checkpoint. The counter state, which names the source's copy, is replaced by one bound to
+		// THIS copy (a later open and the copy switch trust it); the source's is never trusted without this proof.
+		const uint64_t exact = static_cast<uint64_t>(this->_staging_carried_count);
+		this->_curr_items.sub(this->_curr_items.fetch());
+		if (exact > 0) this->_curr_items.add(exact);
+		this->_count_exact = true;
+		__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+		log_notice("curr_items: counts from the snapshot: %llu live key(s), no scan", (unsigned long long)exact);
+		if (this->durable_count_armed()) {
+			this->_dc_install(exact, "staging copy, count carried with the snapshot");
+		} else {
+			this->_dc_drop_namespace("staging copy of a node that keeps no counter");
+		}
+	} else {
+		this->_dc_seed("open", true);
+	}
 
 	if (!this->_staging) {
 		this->_quarantined = this->_quarantined_now();
@@ -5392,6 +5445,37 @@ namespace {
 	}
 }
 
+int storage_rocksdb::read_checkpoint_count(const string& checkpoint_dir, uint64_t& n) {
+	n = 0;
+	rocksdb::DB* probe = NULL;
+	rocksdb::Options probe_options = this->_options;
+	probe_options.create_if_missing = false;
+	vector<rocksdb::ColumnFamilyHandle*> handles;
+	rocksdb::Status ps = open_read_only_all_cfs(probe_options, checkpoint_dir, &probe, handles);
+	if (!ps.ok() || handles.empty()) {
+		log_notice("snapshot checkpoint count not stated: the checkpoint could not be opened read-only (%s)", ps.ToString().c_str());
+		if (probe != NULL) {
+			close_read_only(probe, handles);
+		}
+		return -1;
+	}
+	// handles[0] is the default family (ListColumnFamilies lists it first)
+	string copy_id;
+	int rc = -1;
+	if (probe->Get(rocksdb::ReadOptions(), handles[0], kCopyIdKey, &copy_id).ok() && !copy_id.empty()) {
+		const int rs = dc_read_counter(probe, handles[0], rocksdb::ReadOptions(), copy_id, n);
+		if (rs == 0) {
+			rc = 0;
+		} else {
+			log_notice("snapshot checkpoint count not stated: the checkpoint's durable counter is not usable (state %d)", rs);
+		}
+	} else {
+		log_notice("snapshot checkpoint count not stated: the checkpoint carries no copy identity", 0);
+	}
+	close_read_only(probe, handles);
+	return rc;
+}
+
 int storage_rocksdb::verify_staged_snapshot(const string& staging_dir, string* epoch_out, string* master_id_out) {
 	if (this->_refuse_if_switch_unresolved("verify_staged_snapshot")) {
 		return -1;
@@ -5444,24 +5528,24 @@ int storage_rocksdb::verify_staged_snapshot(const string& staging_dir, string* e
 	return 0;
 }
 
-int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
+int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id, int64_t carried_count) {
 	if (this->_refuse_if_switch_unresolved("swap_in_snapshot")) {
 		return -1;
 	}
 	if (this->verify_staged_snapshot(staging_dir) < 0) {
 		return -1;
 	}
-	return this->_swap_in_verified(staging_dir, checkpoint_seq, seed, hold_for_tail, expect_restore_id);
+	return this->_swap_in_verified(staging_dir, checkpoint_seq, seed, hold_for_tail, expect_restore_id, carried_count);
 }
 
-int storage_rocksdb::commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq) {
+int storage_rocksdb::commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq, int64_t carried_count) {
 	if (this->_refuse_if_switch_unresolved("commit_staged_snapshot")) {
 		return -1;
 	}
-	return this->_swap_in_verified(staging_dir, checkpoint_seq, false, false, string());
+	return this->_swap_in_verified(staging_dir, checkpoint_seq, false, false, string(), carried_count);
 }
 
-int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
+int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id, int64_t carried_count) {
 	// Exclusive access for the whole swap: writers/readers take the
 	// wholelock in read mode, so a write lock parks every op while the DB
 	// handle is torn down and rebuilt. The node is a Prepare slave during
@@ -5543,7 +5627,9 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 			// reconstruction will retry with a full dump.
 		}
 
+		this->_open_skip_tomb_scan = true;
 		rocksdb::Status status = this->_open_db(this->_data_path);
+		this->_open_skip_tomb_scan = false;
 		if (!status.ok()) {
 			log_err("swap_in_snapshot: reopen failed: %s", status.ToString().c_str());
 			this->_db = NULL;
@@ -5560,6 +5646,25 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 				pthread_rwlock_wrlock(&this->_mutex_master_id);
 				this->_master_id = value;
 				pthread_rwlock_unlock(&this->_mutex_master_id);
+			}
+		}
+
+		// COUNT CARRIED WITH THE SNAPSHOT: the source states the live-key count that holds at the
+		// checkpoint's sequence. It is used (no scan) only while the checkpoint's own durable counter
+		// - written in the same batches as the data, so exact for this very sequence - names the
+		// checkpoint's copy and equals it. Read here, BEFORE the restore batch below deletes the
+		// source's counter namespace. Anything else (none sent, no counter, another format, a
+		// different number) scans, as before.
+		bool carried_ok = false;
+		if (carried_count >= 0) {
+			string cp_copy_id;
+			uint64_t cp_n = 0;
+			if (this->_db->Get(this->_read_options, kCopyIdKey, &cp_copy_id).ok() && !cp_copy_id.empty()
+					&& dc_read_counter(this->_db, this->_cf_default, this->_read_options, cp_copy_id, cp_n) == 0
+					&& cp_n == static_cast<uint64_t>(carried_count)) {
+				carried_ok = true;
+			} else {
+				log_notice("snapshot install: the count carried with the snapshot (%lld) is not confirmed by the checkpoint's own counter -> scanning", (long long)carried_count);
 			}
 		}
 
@@ -5764,7 +5869,18 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 		// is written from THIS scan once its identity is settled (below).
 		uint64_t swap_exact = 0;
 		bool swap_scanned = false;
-		{
+		if (carried_ok) {
+			// the keys of this copy are the checkpoint's, and the metadata/identity writes of the restore batch
+			// are reserved keys, outside the count: the count at the checkpoint is the count now
+			const uint64_t exact = static_cast<uint64_t>(carried_count);
+			this->_curr_items.sub(this->_curr_items.fetch());
+			if (exact > 0) this->_curr_items.add(exact);
+			swap_scanned = true;
+			swap_exact = exact;
+			this->_count_exact = true;
+			__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+			log_notice("curr_items: counts from the snapshot: %llu live key(s), no scan", (unsigned long long)exact);
+		} else {
 			uint64_t exact = 0;
 			this->_dc_scans.incr();
 			swap_scanned = this->_count_live_keys(exact);
@@ -5775,6 +5891,8 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 			__atomic_store_n(&this->_dc_exact, swap_scanned ? 1 : 0, __ATOMIC_RELEASE);
 			if (!swap_scanned) {
 				log_warning("snapshot install: the exact key scan failed -> count 0, not exact; no count record at close", 0);
+			} else {
+				log_notice("curr_items: snapshot install scanned every key: %llu live key(s)", (unsigned long long)exact);
 			}
 		}
 

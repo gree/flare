@@ -625,7 +625,7 @@ class partition_runner {
 public:
 	partition_runner(const config& c, const partition_config& p, int* stopping, dial_slot* slot = NULL):
 			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _loaded(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
-			_unprovable(0), _waits(0), _planned_tail_s(0), _latch_set(false), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
+			_unprovable(0), _waits(0), _planned_tail_s(0), _latch_set(false), _ever_proven(true), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
 		this->_st.partition = p.partition;
 		this->_st.phase = "starting";
@@ -700,6 +700,7 @@ private:
 	uint64_t				_planned_tail_s;	// S of the last planned switch's tail read to its end and acknowledged (0 = none)
 	// HOLD_COPY (STANDBY-RESEED-POLICY)
 	bool					_latch_set;				// STANDBY_LATCH exists (or could not be read), or the state shows a seed was started
+	bool					_ever_proven;			// a seed was proven in this directory (STANDBY_PROVEN, see ever_proven()); unknown = true
 	bool					_first_seed_running;	// this process wrote the latch and has not yet proven that seed
 	bool					_held;
 	bool					_reset_ignored = false;
@@ -841,6 +842,20 @@ private:
 		out = ss.str();
 		return true;
 	}
+	// absent only for ENOENT; a file that is there but cannot be read (EACCES, EIO, ...) is unknown
+	static file_read _probe_file(const std::string& path, std::string& out) {
+		std::ifstream f(path.c_str());
+		if (!f) {
+			return errno == ENOENT ? file_absent : file_unknown;
+		}
+		std::stringstream ss;
+		ss << f.rdbuf();
+		if (f.bad()) {
+			return file_unknown;
+		}
+		out = ss.str();
+		return file_present;
+	}
 	void _remove_file(const char* name) {
 		const std::string path = this->_file(name);
 		if (unlink(path.c_str()) < 0 && errno != ENOENT) {
@@ -849,22 +864,52 @@ private:
 	}
 	void _load_latch() {
 		std::string text;
-		const bool exists = _read_file(this->_file(kLatchFileName), text);
+		const file_read latch = _probe_file(this->_file(kLatchFileName), text);
+		const bool exists = latch != file_absent;
+		const bool state_started = this->_state.phase != state_record::phase_none;
 		bool readable = false;
-		this->_latch_set = latch_is_set(exists, text, this->_p.partition, this->_state.phase != state_record::phase_none, &readable);
-		if (exists && !readable) {
+		this->_latch_set = latch_is_set(exists, latch == file_present ? text : std::string(), this->_p.partition, state_started, &readable);
+		if (latch == file_unknown) {
+			log_warning("partition %d: %s cannot be read -> read as SET and as possibly proven (no automatic seed)", this->_p.partition, kLatchFileName);
+		} else if (exists && !readable) {
 			// a latch that cannot be read is NOT an absent latch
 			log_warning("partition %d: %s is not trustworthy -> read as SET (no automatic seed)", this->_p.partition, kLatchFileName);
 		} else if (!exists && this->_latch_set) {
-			// a directory that predates the latch: it was seeded
-			this->_write_latch();
+			// a directory that predates the latch: it was seeded. The backfilled latch says so (origin backfill):
+			// it is never "never proven"
+			this->_write_latch(false);
+		}
+		std::string ptext;
+		const file_read proven = _probe_file(this->_file(kProvenFileName), ptext);
+		if (proven == file_unknown) {
+			log_warning("partition %d: %s cannot be read -> read as proven (HOLD)", this->_p.partition, kProvenFileName);
+		}
+		this->_ever_proven = ever_proven(latch, text, this->_p.partition, this->_state.phase == state_record::phase_following, proven, state_started);
+		if (this->_latch_set && !this->_ever_proven) {
+			log_notice("partition %d: no seed was ever proven in this directory (%s): a restart during the first seed resumes it", this->_p.partition, kLatchFileName);
+		}
+		if (this->_ever_proven && proven == file_absent && this->_state.phase == state_record::phase_following) {
+			this->_write_proven();		// a crash fell between the state and the record
 		}
 		pthread_mutex_lock(&this->_mu);
 		this->_st.latch_set = this->_latch_set;
 		pthread_mutex_unlock(&this->_mu);
 	}
-	bool _write_latch() {
+	bool _write_proven() {
+		proven_record r;
+		r.partition = this->_p.partition;
+		r.proven_unix = now_unix();
+		if (copy_fs::write_file_durable(this->_p.data_dir, kProvenFileName, format_proven(r)) != 0) {
+			this->_go_fatal(std::string("cannot write ") + kProvenFileName);
+			return false;
+		}
+		this->_ever_proven = true;
+		return true;
+	}
+	// own_first_seed: written by this directory's first seed (_begin_seed); false = backfilled for a directory that had a state
+	bool _write_latch(bool own_first_seed) {
 		latch_record l;
+		l.own_first_seed = own_first_seed;
 		l.partition = this->_p.partition;
 		l.first_seed_unix = now_unix();
 		if (copy_fs::write_file_durable(this->_p.data_dir, kLatchFileName, format_latch(l)) != 0) {
@@ -878,7 +923,7 @@ private:
 		if (this->_latch_set) {
 			return true;
 		}
-		if (!this->_write_latch()) {
+		if (!this->_write_latch(true)) {
 			return false;
 		}
 		this->_latch_set = true;
@@ -999,11 +1044,17 @@ private:
 		g.latch_set = this->_latch_set;
 		g.copy_empty = this->_rdb->get_repl_last_lsn() == 0 && this->_rdb->count() == 0;
 		g.first_seed_running = this->_first_seed_running;
+		g.ever_proven = this->_ever_proven;
 		g.reset_requested = this->_reset_pending;
 		return g;
 	}
 	// the new copy is proven (STANDBY_STATE is `following`): the first seed is over, a hold is lifted, a reset is done
 	void _after_seed_proven() {
+		// the record that a seed was proven goes down durably BEFORE anything relies on it (a restart resumes a
+		// first seed only while this record is absent)
+		if (!this->_write_proven()) {
+			return;
+		}
 		this->_first_seed_running = false;
 		const bool was_held = this->_held;
 		const hold_record before = this->_hold;
@@ -1087,6 +1138,10 @@ private:
 				if (v.act == act_hold) {
 					this->_enter_hold(v.reason, lv);
 					continue;
+				}
+				if (v.reason == "first_seed_resume") {
+					log_notice("partition %d: the first seed is resumed on its own (%s replaced): no seed was ever proven in this directory",
+						this->_p.partition, raw.reason.c_str());
 				}
 				if (!this->_seed(v.reason)) {
 					this->_set_phase("retry");
@@ -1382,6 +1437,7 @@ private:
 		const int rc = sp->run_client();
 		const bool busy = sp->is_busy();
 		const uint64_t seq = sp->get_received_seq();
+		const int64_t carried = sp->get_received_count();
 		delete sp;
 		snap->close();
 		if (rc != 0) {
@@ -1426,7 +1482,7 @@ private:
 		}
 		test_commit_barrier("in_lock");
 		sguard.armed = false;			// the commit renames the staging directory (or removes it itself)
-		if (this->_rdb->commit_staged_snapshot(staging, seq) < 0) {
+		if (this->_rdb->commit_staged_snapshot(staging, seq, carried) < 0) {
 			sguard.armed = true;		// a refused commit leaves the directory: remove it
 			this->_set_error("seed: the snapshot commit failed");
 			return false;

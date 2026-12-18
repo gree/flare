@@ -42,7 +42,7 @@ public:
 	bwlimitter();
 	virtual ~bwlimitter();
 	long sleep_for_bwlimit(uint64_t bytes_written);
-	uint64_t get_bwlimit() { return _bwlimit; }
+	uint64_t get_bwlimit() const { return _bwlimit; }
 	void set_bwlimit(uint64_t bwlimit) { _bwlimit = bwlimit; }
 };
 

@@ -1278,6 +1278,68 @@ the standby pulls over that connection.
    `allow_from`, `cluster_id`, the standby is down).
 4. To stop: `dial: []` (the connection closes at once; the pods are not touched).
 
+### Watch a standby seed: how far, how fast, how long {#standby-seed-progress}
+
+A first seed of a large copy takes hours and then a load of its own (verify,
+restore, the curr_items scan). Both sides say where it is
+(docs/WAL_STANDBY_FOLLOW.md §6 and §8).
+
+On the **master** (per standby, labels `partition`, `follower`; the live gauges
+are 0 when no transfer is running):
+
+The serve reads every file **twice**, both reads charged to the same bandwidth
+limit: first a CRC pass over the whole file (nothing is sent; `_checked_bytes`
+moves), then the stream (`_sent_bytes`, bytes written to the standby, moves).
+So the work is `checked + sent` out of `2 x total`. `_sent_bytes` alone is flat
+during every file's CRC pass; do not read a flat `_sent_bytes` as a stall.
+
+```promql
+# bytes/s of work of the transfer now (snapshot_bytes_total only grows when a transfer ENDS: not for this)
+deriv((flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)[2m:])
+
+# percent done
+100 * (flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)
+  / (2 * (flare_node_external_follower_snapshot_total_bytes > 0))
+
+# seconds left at the rate of the last 5 minutes
+(2 * flare_node_external_follower_snapshot_total_bytes
+  - flare_node_external_follower_snapshot_checked_bytes - flare_node_external_follower_snapshot_sent_bytes)
+  / (deriv((flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)[5m:]) > 0)
+
+# running for
+time() - (flare_node_external_follower_snapshot_started_seconds > 0)
+```
+
+Use `deriv` (or `rate` with a window of several scrapes) on the `checked + sent` sum (a subquery, as above):
+it goes back to 0 when a transfer ends, so a `rate()` over a window that
+contains the end reads a reset as a counter would. `snapshot_active` (node
+level) is 1 while a serve runs.
+
+On the **standby**: `grep seed_ <data_dir>/STANDBY_STATUS` (or the `standby
+partition=N` log line) prints the stage and the numbers:
+
+```
+seed_stage=transfer seed_received_bytes=1048576000 seed_total_bytes=2097152000 seed_percent=50 seed_rate_mb_s=10.0 seed_eta_seconds=100
+```
+
+`seed_rate_mb_s` is over the last minute and `seed_eta_seconds` the time the
+transfer still needs at that rate. The standby sees only the stream: it does
+not see the master's CRC passes, so its rate is the stream rate over a window
+that also holds those pauses, and the ETA is an estimate only (it reads the
+bytes still to receive, not the master's remaining CRC reads; use the master's
+`checked + sent` of 2 x total above for the work as a whole) (-1 = unknown, for example a master that
+predates the size in the header: `seed_total_bytes=0`). After `transfer` the
+stage moves `verify` → `restore` → `count` → `follow-catchup` → `none`. A long
+`count` is the curr_items scan of the installed copy, not a hang: look at
+`seed_stage_started_unix`. The same on the standby host's textfile metrics:
+`flare_standby_seed_received_bytes`, `flare_standby_seed_total_bytes`,
+`flare_standby_seed_stage{stage="…"}`:
+
+```promql
+rate(flare_standby_seed_received_bytes[5m])
+(flare_standby_seed_total_bytes - flare_standby_seed_received_bytes) / rate(flare_standby_seed_received_bytes[5m])
+```
+
 ### A WAL standby is held (HOLD_COPY): `FlareStandbyHoldCopy` (critical) {#standby-hold}
 
 The external standby (docs/WAL_STANDBY_FOLLOW.md §4) is the last copy of the
@@ -1554,6 +1616,57 @@ still holds, so this cannot be checked beforehand.
 **Rollback**, reverse order: `replFollowEnabled: false` (wait for
 `repl_follow_enabled: 1 -> 0` on every pod), then
 `replIdentityForward: false`. Data stays as it is; nothing is rebuilt.
+
+## FlareConnectionLimitReached (warning) {#connection-limit}
+
+flared keeps one thread per connection, up to `max-connection` (default 8192;
+until rc82 it was 128). A new connection beyond the limit — a client, a probe,
+the operator — is closed at once, logged as `too many connections [N] ->
+closing socket` and counted in `flare_node_connections_refused_total`. The
+alert fires when that counter rose in 5 minutes while the connections open
+(`memcached_current_connections`) are above 80 % of the limit
+(`flare_node_max_connection`).
+
+The usual cause is idle connections that are not closed: the pods of a client
+deployment that were deleted in a rollout leave half-open sockets that flared
+holds until its idle timeout (`net_read_timeout`, 600 s, or
+`spec.rocksdb.clientIdleTimeoutSeconds`). A production cluster ran out of 128
+on four pods for about 20 minutes that way.
+
+- Look at who holds them: `ss -tn state established '( sport = :12121 )'` in
+  the pod, grouped by peer address.
+- Shorten `spec.rocksdb.clientIdleTimeoutSeconds` (see
+  [the cordon move](#cordon-move)), or raise
+  `spec.rocksdb.maxConnection`. Both apply by SIGHUP, no pod restart.
+- `backLog` (the listen queue, default 8192) is read at start only: it takes
+  effect when the pod restarts. The kernel caps it at `net.core.somaxconn`.
+
+**What a connection costs** (measured, local flared with RocksDB, stack-size
+128 KiB, 8192 idle connections held): 8203 threads, resident memory 34 MB ->
+149 MB (about 14 KB a connection), 8205 descriptors, the host's available
+memory down 376 MB (resident 115 MB + kernel thread stacks 128 MB + socket
+memory 107 MB; the last two are charged to the pod's cgroup although they are
+not in the process's RSS). The request latency of a steady client did not move
+(p50 0.01–0.04 ms, p99 <= 0.1 ms, max <= 0.4 ms, with 0, 128, 1024, 4096 and
+8192 idle connections). `stack-size` bounds the virtual size only (1024 KiB:
+1.6 GB, 8192 KiB: 8.8 GB at 1024 threads), not the resident memory (48.6 MB in
+all three). Limits above 8192 were not measured: plan 45 KB a connection
+(0.35 GB per 8192) against the pod's memory limit.
+
+**Descriptors.** flared sets `RLIMIT_NOFILE` to `2 x max-connection + 16` at
+start and again on every reload, only upward. Without `CAP_SYS_RESOURCE` it
+cannot raise the hard limit: it then logs `setrlimit() failed ... max-connection
+N needs M descriptors`, raises the soft limit to the hard limit if that is
+higher, keeps running, and new connections beyond about (limit - 16) / 2 fail
+with "too many open files" before `max-connection` is reached. Raise the
+container's nofile limit (the usual runtimes give 65536 or more) or lower
+`maxConnection`.
+
+**Slow stop with many connections.** On SIGTERM flared waits for each
+connection thread, up to 60 s each (`thread shutdown timeout`): with thousands
+of idle connections a stop can outlast the pod's grace period and the kubelet
+kills it. That is the behaviour of before; the larger default makes it more
+likely.
 
 ## Sizing flared memory and storage {#sizing}
 

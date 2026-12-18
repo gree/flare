@@ -1513,4 +1513,132 @@ namespace test_wal_standby_policy {
 		cut_assert_equal_int(-1, validate_config(c, err));
 	}
 	// }}}
+
+	// {{{ seed progress (stages, live numbers, the status line, the metrics)
+	// the stage sequence of a seed, with the live bytes of the transfer and the rate / time left derived from them
+	void test_seed_progress_stage_sequence() {
+		seed_progress p;
+		cut_assert_false(p.active());
+		p.set_stage("verify", 5);			// no seed running: a late callback does not start one
+		cut_assert_false(p.active());
+		p.begin(100);
+		cut_assert_equal_string("transfer", p.stage.c_str());
+		cppcut_assert_equal((int64_t)100, p.started_unix);
+		p.note_bytes(0, 1000000, 100);
+		p.note_bytes(2000000 / 4, 1000000, 110);		// 500 kB in 10 s
+		cppcut_assert_equal((uint64_t)500000, p.received);
+		cppcut_assert_equal((uint64_t)50000, p.rate_bps(110));
+		cppcut_assert_equal(50LL, p.percent());
+		cppcut_assert_equal(10LL, p.eta_seconds(110));		// 500 kB left at 50 kB/s
+		p.set_stage("verify", 130);
+		cut_assert_equal_string("verify", p.stage.c_str());
+		cppcut_assert_equal((int64_t)130, p.stage_started_unix);
+		cppcut_assert_equal((int64_t)100, p.started_unix);	// the seed's own start does not move
+		p.set_stage("verify", 140);						// the same stage again: its clock stays
+		cppcut_assert_equal((int64_t)130, p.stage_started_unix);
+		p.note_bytes(999, 5, 141);							// bytes are the transfer's: ignored after it
+		cppcut_assert_equal((uint64_t)500000, p.received);
+		const char* const rest[] = { "restore", "count", "follow-catchup" };
+		for (int i = 0; i < 3; i++) {
+			p.set_stage(rest[i], 150 + i);
+			cut_assert_equal_string(rest[i], p.stage.c_str());
+			cppcut_assert_equal((int64_t)(150 + i), p.stage_started_unix);
+		}
+		p.end();
+		cut_assert_false(p.active());
+		cppcut_assert_equal((uint64_t)0, p.received);
+		cppcut_assert_equal((uint64_t)0, p.total);
+		cppcut_assert_equal((int64_t)0, p.started_unix);
+	}
+
+	// a failed transfer resets the live numbers; the next seed starts from zero
+	void test_seed_progress_failed_transfer_resets_the_live_numbers() {
+		seed_progress p;
+		p.begin(10);
+		p.note_bytes(300, 1000, 11);
+		p.note_bytes(600, 1000, 12);
+		cppcut_assert_equal((uint64_t)600, p.received);
+		p.end();
+		cut_assert_equal_string("", p.stage.c_str());
+		cppcut_assert_equal((uint64_t)0, p.received);
+		cppcut_assert_equal((uint64_t)0, p.total);
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(13));
+		p.begin(20);
+		cppcut_assert_equal((uint64_t)0, p.received);
+		cppcut_assert_equal(0, (int)p.samples.size());
+		cppcut_assert_equal(-1LL, p.percent());			// the total is not named yet
+		cppcut_assert_equal(-1LL, p.eta_seconds(20));
+	}
+
+	// the rate looks at the last minute only
+	void test_seed_progress_rate_is_over_the_last_minute() {
+		seed_progress p;
+		p.begin(0);
+		p.note_bytes(0, 0, 0);
+		p.note_bytes(6000000, 0, 60);		// 100 kB/s for the first minute
+		for (int t = 61; t <= 120; t++) {
+			p.note_bytes(6000000 + (uint64_t)(t - 60) * 10000, 0, t);		// then 10 kB/s
+		}
+		cppcut_assert_equal((uint64_t)10000, p.rate_bps(120));
+		cppcut_assert_operator((size_t)70, >, p.samples.size());		// the window is kept, not the whole history
+	}
+
+	// a transfer that stops: the rate falls while it is stalled inside the window and is 0 (ETA unknown) once the
+	// last sample is older than the window, without any new sample
+	void test_seed_progress_rate_and_eta_after_a_stall() {
+		seed_progress p;
+		p.begin(0);
+		p.note_bytes(0, 1000000, 10);
+		p.note_bytes(1000, 1000000, 11);
+		cppcut_assert_equal((uint64_t)1000, p.rate_bps(11));
+		cppcut_assert_operator(0LL, <, p.eta_seconds(11));
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(1000));		// stalled for ~16 min: no rate
+		cppcut_assert_equal(-1LL, p.eta_seconds(1000));			// and no ETA
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(72));		// 61 s after the last sample
+		cppcut_assert_equal(-1LL, p.eta_seconds(72));
+		cppcut_assert_equal((uint64_t)100, p.rate_bps(20));		// stalled 9 s: 1000 bytes over 10 s, falling
+		cppcut_assert_equal((uint64_t)20, p.rate_bps(60));		// 1000 bytes over 50 s
+	}
+
+	void test_status_line_seed_fields() {
+		partition_status s;
+		s.partition = 1;
+		const string idle = format_status(s, 500);
+		cut_assert_not_null(strstr(idle.c_str(), " seed_stage=none seed_received_bytes=0 seed_total_bytes=0 seed_started_unix=0 seed_stage_started_unix=0 seed_percent=-1 seed_rate_mb_s=0.0 seed_eta_seconds=-1"));
+		s.seed.begin(100);
+		s.seed.note_bytes(0, 209715200ULL, 190);
+		s.seed.note_bytes(104857600ULL, 209715200ULL, 200);		// 10 MiB/s
+		const string line = format_status(s, 200);
+		cut_assert_not_null(strstr(line.c_str(), " seed_stage=transfer seed_received_bytes=104857600 seed_total_bytes=209715200 "
+			"seed_started_unix=100 seed_stage_started_unix=100 seed_percent=50 seed_rate_mb_s=10.0 seed_eta_seconds=10"));
+		cut_assert_null(strchr(line.c_str(), '\n'));
+		s.seed.set_stage("count", 300);
+		const string c = format_status(s, 310);
+		cut_assert_not_null(strstr(c.c_str(), " seed_stage=count "));
+		cut_assert_not_null(strstr(c.c_str(), "seed_stage_started_unix=300 "));
+		cut_assert_not_null(strstr(c.c_str(), "seed_rate_mb_s=0.0 seed_eta_seconds=-1"));		// no rate outside the transfer
+	}
+
+	void test_metrics_seed_series() {
+		partition_status s;
+		s.partition = 2;
+		string m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_received_bytes{partition=\"2\"} 0\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"none\"} 1\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"transfer\"} 0\n"));
+		s.seed.begin(900);
+		s.seed.note_bytes(4096, 8192, 950);
+		m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_received_bytes{partition=\"2\"} 4096\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_total_bytes{partition=\"2\"} 8192\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_started_seconds{partition=\"2\"} 900\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage_started_seconds{partition=\"2\"} 900\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"transfer\"} 1\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"none\"} 0\n"));
+		s.seed.set_stage("restore", 960);
+		m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"restore\"} 1\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage_started_seconds{partition=\"2\"} 960\n"));
+	}
+	// }}}
 }

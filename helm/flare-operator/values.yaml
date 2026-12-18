@@ -314,6 +314,17 @@ cluster:
   # flare_operator_cordon_move_unserved_seconds). Shorter closes idle clients
   # sooner; a client behind a load balancer that forgets a half-closed
   # connection may then wait in close() (libmemcached SO_LINGER, 1000 s).
+  # threadPoolSize / proxyConcurrency / mutexSlot (flared thread-pool-size,
+  # proxy-concurrency, mutex-slot): unset = flared's own default (5 / 2 / 64).
+  # Measured on a local 1 master + 2 replica cluster at the production profile
+  # and at 5x and 13x it (docs/design-thread-defaults.md): the larger values of
+  # an older deployment (16 / 8 / 1024) changed no client p50/p99 and cost
+  # threads and CPU (proxyConcurrency 8: 65 threads vs 18, +7% CPU at 5x), so
+  # the defaults stand. threadPoolSize bounds the IDLE thread objects kept for
+  # reuse (not the request threads, see max-connection) and is applied by a
+  # reload: the operator rewrites extra.conf and SIGHUPs, no restart.
+  # proxyConcurrency and mutexSlot are read at start: they take effect on
+  # restart (a reload does not apply them).
   rocksdb:
     maxTotalThreadQueue: 200000
     replIdentityForward: true

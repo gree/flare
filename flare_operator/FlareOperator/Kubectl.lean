@@ -301,6 +301,9 @@ private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     replFollowPollIntervalUsec := optNat rocksdbObj "replFollowPollIntervalUsec"
     maxTotalThreadQueue := optNat rocksdbObj "maxTotalThreadQueue"
     noreplyWindowLimit := optNat rocksdbObj "noreplyWindowLimit"
+    threadPoolSize := optNat rocksdbObj "threadPoolSize"
+    proxyConcurrency := optNat rocksdbObj "proxyConcurrency"
+    mutexSlot := optNat rocksdbObj "mutexSlot"
     rebuildReserveBytes := optNat rocksdbObj "rebuildReserveBytes"
     clientIdleTimeoutSeconds := optNat rocksdbObj "clientIdleTimeoutSeconds"
   }

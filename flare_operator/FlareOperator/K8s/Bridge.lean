@@ -25,6 +25,7 @@ import FlareOperator.StateMachine.NodeMove
 import FlareOperator.StateMachine.LeaseFence
 import FlareOperator.StateMachine.LeaseView
 import FlareOperator.StateMachine.ServiceSelector
+import FlareOperator.StateMachine.ConfSignal
 import FlareOperator.StateMachine.NodeMapRecovery
 import FlareOperator.StateMachine.ServingGate
 import FlareOperator.StateMachine.HandoverWindow
@@ -582,6 +583,77 @@ def sendSighupToPods (crName ns : String) : IO Unit := do
     | .error e =>
       IO.eprintln s!"[flare-operator] warning: SIGHUP to {pod.name} failed: {e}"
     | .ok _ => pure ()
+
+/-- The signal state of the current config rewrite (`ConfSignal`). -/
+structure ConfSignalState where
+  /-- needle of the rewrite -/
+  needle : String := ""
+  /-- pod name|uid keys recorded BEFORE their exec: at most once, never resent -/
+  attempted : List String := []
+  /-- attempts whose exec failed or was ambiguous, with the pass number -/
+  ambiguous : FlareOperator.ConfSignal.Ambiguous := []
+  /-- ambiguous pods that got their one bounded re-signal -/
+  resent : List String := []
+  /-- passes of this rewrite -/
+  tick : Nat := 0
+  deriving Inhabited
+
+initialize confSignalRef : IO.Ref ConfSignalState ← IO.mkRef {}
+
+/-- Ambiguous or failed SIGHUP execs since the operator started (a counted
+    warning: the pod, uid and error are logged too). -/
+initialize confSignalAmbiguousCount : IO.Ref Nat ← IO.mkRef 0
+
+/-- A config rewrite starts: nobody is signalled for it yet. -/
+def beginConfSignal (needle : String) : IO Unit :=
+  confSignalRef.set { needle := needle }
+
+/-- One non-blocking pass of the signal for the rewrite carrying `needle`:
+    SIGHUP, one pod at a time, each pod whose MOUNTED extra.conf already holds
+    `needle` and that was not signalled for this rewrite. No SIGHUP goes to a
+    pod that would re-read the old file. AT MOST ONCE per pod uid: the pod is
+    recorded before the exec; a failed or ambiguous exec is warned, counted and
+    never resent (a second SIGHUP of a pod that got the first is a double reload).
+    The uid is read before and after the exec and must equal the listed one.
+    Returns true when the rewrite is finished. -/
+def sighupLandedPods (crName ns needle : String) : IO Bool := do
+  let pods ← listFlaredPods crName ns
+  let st0 ← confSignalRef.get
+  let mut st := if st0.needle == needle then st0 else { needle := needle }
+  st := { st with tick := st.tick + 1 }
+  let mut states : List FlareOperator.ConfSignal.PodConf := []
+  for pod in pods do
+    let key := s!"{pod.name}|{pod.uid}"
+    let landed ← if st.attempted.contains key then pure true else
+      match ← execInPod pod.name ns ["sh", "-c", "cat /etc/flared/extra.conf 2>/dev/null || true"] with
+      | .ok content => pure (decide ((content.splitOn needle).length > 1))
+      | .error _ => pure false
+    states := states ++ [{ key := key, landed := landed }]
+  let mut first := true
+  for p in FlareOperator.ConfSignal.toSignal st.attempted states do
+    let name := (p.key.splitOn "|").headD ""
+    let uid := (p.key.splitOn "|").getD 1 ""
+    -- the pod must still be the listed incarnation before anything is sent
+    if !FlareOperator.ConfSignal.sameIncarnation uid (← podUid name ns) then
+      IO.eprintln s!"[flare-operator] SIGHUP to {name} (uid {uid}) skipped: the pod was replaced or unreadable; a new pod is decided on its own"
+      continue
+    if !first then IO.sleep FlareOperator.ConfSignal.staggerMs.toUInt32
+    first := false
+    -- recorded BEFORE the exec: at most once
+    st := { st with attempted := FlareOperator.ConfSignal.recordAttempt st.attempted p.key }
+    let r ← execInPod name ns ["kill", "-HUP", "1"]
+    for k in FlareOperator.ConfSignal.afterExecKeys name uid (← podUid name ns) do
+      st := { st with attempted := FlareOperator.ConfSignal.recordAttempt st.attempted k }
+    match r with
+    | .error e =>
+      confSignalAmbiguousCount.modify (· + 1)
+      let n ← confSignalAmbiguousCount.get
+      IO.eprintln s!"[flare-operator] WARNING: SIGHUP to {name} (uid {uid}) failed or its reply was lost: {e}; not retried by this path (ambiguous SIGHUPs so far: {n}); if it did not arrive, the pod keeps the previous options until the next rewrite or restart"
+      if !(st.ambiguous.any (·.1 == p.key)) then
+        st := { st with ambiguous := st.ambiguous ++ [(p.key, st.tick)] }
+    | .ok _ => pure ()
+  confSignalRef.set st
+  return FlareOperator.ConfSignal.finished st.attempted st.ambiguous st.resent states
 
 /-- Single-pass check: does every flared pod's MOUNTED extra.conf already
     contain `needle`? kubelet propagates ConfigMap updates asynchronously

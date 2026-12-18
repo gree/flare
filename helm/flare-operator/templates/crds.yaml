@@ -327,6 +327,30 @@ spec:
                         clients sooner; a client behind a load balancer that
                         forgets a half-closed connection may then wait in
                         close().
+                    maxConnection:
+                      type: integer
+                      minimum: 1
+                      description: >-
+                        Connections flared accepts at once (flared
+                        max-connection; one thread per connection; a new
+                        connection beyond it, from a client, a probe or the
+                        operator, is closed at once and counted in
+                        flare_node_connections_refused_total). Dynamic: a
+                        SIGHUP applies it, no pod restarts. Raising it also
+                        raises flared's descriptor limit (2 x this + 16) on
+                        that reload, but only as far as the container's hard
+                        limit (ulimit -Hn) allows; above that, new
+                        connections fail with "too many open files" before
+                        this limit is reached. Set it within the pod's
+                        memory limit: every connection holds a thread.
+                    backLog:
+                      type: integer
+                      minimum: 1
+                      description: >-
+                        Listen backlog of flared's accepting socket (flared
+                        back-log; the kernel also caps it at
+                        net.core.somaxconn). Startup-only: it takes effect
+                        when the pod restarts; a SIGHUP does not change it.
                     readUnavailableError:
                       type: boolean
                       description: >-

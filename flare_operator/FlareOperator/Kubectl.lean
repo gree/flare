@@ -303,6 +303,8 @@ private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     noreplyWindowLimit := optNat rocksdbObj "noreplyWindowLimit"
     rebuildReserveBytes := optNat rocksdbObj "rebuildReserveBytes"
     clientIdleTimeoutSeconds := optNat rocksdbObj "clientIdleTimeoutSeconds"
+    maxConnection := optNat rocksdbObj "maxConnection"
+    backLog := optNat rocksdbObj "backLog"
   }
   let uid := ((json.getObjValD "metadata").getObjValD "uid").getStr?.toOption.getD ""
   let rocksdb := withExternalFollower rocksdb (spec.getObjValD "externalFollower") uid

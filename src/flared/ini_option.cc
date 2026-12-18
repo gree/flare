@@ -1138,14 +1138,14 @@ int ini_option::_setup_cli_option(program_options::options_description& option) 
  */
 int ini_option::_setup_config_option(program_options::options_description& option) {
 	option.add_options()
-		("back-log",								program_options::value<int>(),			"back log")
+		("back-log",								program_options::value<int>(),			"listen backlog (startup only; the kernel caps it at net.core.somaxconn)")
 		("daemonize",																										"run as daemon")
 		("data-dir",								program_options::value<string>(),		"data directory")
 		("index-servers",						program_options::value<string>(),		"index servers (name:port,...)")
 		("index-server-name",				program_options::value<string>(),		"index server name")
 		("index-server-port",				program_options::value<int>(),	 		"index server port")
 		("log-facility",						program_options::value<string>(),		"log facility (dynamic)")
-		("max-connection",					program_options::value<int>(),			"max concurrent connections to accept (dynamic)")
+		("max-connection",					program_options::value<int>(),			"max concurrent connections to accept, one thread each; a new one beyond it is closed at once (dynamic; a reload raises RLIMIT_NOFILE to 2 x this + 16 as far as the hard limit allows)")
 		("mutex-slot",							program_options::value<int>(),			"mutex slot size for storage I/O")
 #ifdef ENABLE_MYSQL_REPLICATION
 		("mysql-replication",																						"enable mysql replication")

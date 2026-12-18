@@ -1018,10 +1018,16 @@ private def t13 : IO TestResult := do
   if work2 <= work1 then
     lift
     return .fail s!"the master's checked + sent bytes did not increase between two samples while snapshot_active was 1 (checked {checked1} sent {sent1} -> checked {checked2} sent {sent2})"
-  -- the standby sees only the stream: what it received grows whenever the master's sent bytes did
+  -- the standby sees only the stream: what it received grows whenever the master's sent bytes did. Its
+  -- STANDBY_STATUS is written every status interval (2 s here) from a progress number updated at most once a
+  -- second, so the standby's view may trail the master's by up to ~3 s: once the master has sent more, the
+  -- standby's number must grow within 6 s (still a growth, bounded; not a sample-to-sample equality)
   if sent2 > sent1 && recv2 <= recv1 then
-    lift
-    return .fail s!"the standby's seed_received_bytes did not increase between two samples while the master's sent bytes did ({recv1} -> {recv2})"
+    let grew ← waitForCondition "the standby's seed_received_bytes grows after the master sent more" 6 (pollMs := 500) do
+      return ((← statusNat 0 "seed_received_bytes").getD 0) > recv1
+    if !grew then
+      lift
+      return .fail s!"the standby's seed_received_bytes did not increase within 6 s after the master's sent bytes did ({sent1} -> {sent2}; received {recv1} -> {(← statusNat 0 "seed_received_bytes").getD 0})"
   if started1 == 0 then
     lift
     return .fail "snapshot_started_seconds is 0 while a serve is active"

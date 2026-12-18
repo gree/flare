@@ -25,9 +25,12 @@
 
   The exec addresses the pod by NAME, the record is by UID: the uid is read
   again right before and right after the exec; the signal goes out and is
-  recorded only when it equals the listed uid. A pod created after the rewrite
-  (its uid was not in the first listing of the rewrite) mounts the new file at
-  its start and needs no SIGHUP: it is `fresh` and counts as done.
+  recorded only when it equals the listed uid. A pod created after the rewrite is
+  treated like every other pod: the kubelet may mount the OLD content at its start
+  (the ConfigMap volume is projected asynchronously, from a cache), and the operator
+  cannot prove which content flared read when it started. So it is signalled once,
+  after its own mounted file carries the new content, and the rewrite is not finished
+  until it has been.
 -/
 
 namespace FlareOperator.ConfSignal
@@ -37,18 +40,16 @@ structure PodConf where
   key : String
   /-- the pod's mounted extra.conf already carries the new content -/
   landed : Bool
-  /-- created after the rewrite: it read the new file when it started -/
-  fresh : Bool := false
   deriving BEq, Repr
 
 /-- The pods to signal in this tick: landed and not signalled for this rewrite. -/
 def toSignal (signalled : List String) (pods : List PodConf) : List PodConf :=
-  pods.filter fun p => p.landed && !p.fresh && !signalled.contains p.key
+  pods.filter fun p => p.landed && !signalled.contains p.key
 
-/-- Every listed pod has been signalled for this rewrite, or needs none (an
-    empty listing is not complete: nobody was told). -/
+/-- Every listed pod has been signalled for this rewrite (an empty listing is
+    not complete: nobody was told). -/
 def complete (signalled : List String) (pods : List PodConf) : Bool :=
-  !pods.isEmpty && pods.all fun p => p.fresh || signalled.contains p.key
+  !pods.isEmpty && pods.all fun p => signalled.contains p.key
 
 /-- Ambiguous attempts: (pod key, tick of the attempt) — recorded for the warning
     and the count only; never resent. -/

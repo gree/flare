@@ -590,8 +590,6 @@ structure ConfSignalState where
   needle : String := ""
   /-- pod name|uid keys recorded BEFORE their exec: at most once, never resent -/
   attempted : List String := []
-  /-- uids of the first listing of the rewrite; later uids are fresh pods -/
-  known : Option (List String) := none
   /-- attempts whose exec failed or was ambiguous, with the pass number -/
   ambiguous : FlareOperator.ConfSignal.Ambiguous := []
   /-- ambiguous pods that got their one bounded re-signal -/
@@ -623,18 +621,14 @@ def sighupLandedPods (crName ns needle : String) : IO Bool := do
   let st0 ← confSignalRef.get
   let mut st := if st0.needle == needle then st0 else { needle := needle }
   st := { st with tick := st.tick + 1 }
-  if st.known.isNone && !pods.isEmpty then
-    st := { st with known := some (pods.map (·.uid)) }
-  let known := st.known.getD []
   let mut states : List FlareOperator.ConfSignal.PodConf := []
   for pod in pods do
     let key := s!"{pod.name}|{pod.uid}"
-    let fresh := st.known.isSome && !known.contains pod.uid
-    let landed ← if st.attempted.contains key || fresh then pure true else
+    let landed ← if st.attempted.contains key then pure true else
       match ← execInPod pod.name ns ["sh", "-c", "cat /etc/flared/extra.conf 2>/dev/null || true"] with
       | .ok content => pure (decide ((content.splitOn needle).length > 1))
       | .error _ => pure false
-    states := states ++ [{ key := key, landed := landed, fresh := fresh }]
+    states := states ++ [{ key := key, landed := landed }]
   let mut first := true
   for p in FlareOperator.ConfSignal.toSignal st.attempted states do
     let name := (p.key.splitOn "|").headD ""

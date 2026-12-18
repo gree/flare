@@ -315,9 +315,18 @@ def results : IO (List (String × Bool)) := do
   r := r ++ [("conf signal: replaced after the exec: A is recorded, B is never signalled a second time",
               a4 == ["p0|uA", "p0|uB"] && sent4.length == 1 && tick4.isEmpty
                 && (ConfSignal.toSignal a4 [pc "p0|uA" true]).isEmpty)]
-  r := r ++ [("conf signal: a pod created after the rewrite (fresh) needs no signal and does not hold the rewrite open",
-              (ConfSignal.toSignal [] [{ key := "p0|uN", landed := true, fresh := true }]).isEmpty
-                && ConfSignal.complete ["p1|u1"] [pc "p1|u1" true, { key := "p0|uN", landed := true, fresh := true }])]
+  -- a pod created AFTER the rewrite whose first projection is still the OLD content (the kubelet
+  -- projects asynchronously): not signalled and the rewrite not finished while the old file is
+  -- mounted; once the new content lands it is signalled exactly once, then the rewrite finishes
+  let newOld := [pc "p1|u1" true, pc "p0|uN" false]
+  let newLanded := [pc "p1|u1" true, pc "p0|uN" true]
+  let sig1 := ConfSignal.toSignal ["p1|u1"] newOld
+  let sig2 := ConfSignal.toSignal ["p1|u1"] newLanded
+  let sig3 := ConfSignal.toSignal ["p1|u1", "p0|uN"] newLanded
+  r := r ++ [("conf signal: a pod created after the rewrite that mounted the OLD content first is not signalled or counted done until the new content lands, then signalled exactly once",
+              sig1.isEmpty && !ConfSignal.complete ["p1|u1"] newOld
+                && sig2.map (·.key) == ["p0|uN"]
+                && sig3.isEmpty && ConfSignal.complete ["p1|u1", "p0|uN"] newLanded)]
   return r
 
 end FlareOperator.UnitTestsPass

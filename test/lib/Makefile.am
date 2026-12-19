@@ -78,6 +78,8 @@ noinst_LTLIBRARIES += test_storage_kch.la
 endif
 if ENABLE_ROCKSDB
 noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la test_seed_wal_spool.la
+# the writer child of test_durable_count_sigkill_under_concurrent_writers (started with fork+exec)
+noinst_PROGRAMS = dc_sigkill_writer
 endif
 if ENABLE_ZOOKEEPER
 noinst_LTLIBRARIES += test_zookeeper_coordinator.la test_zookeeper_lock.la
@@ -116,6 +118,8 @@ test_storage_kch_la_SOURCES	= test_storage_kch.cc common_storage_tests.cc
 endif
 if ENABLE_ROCKSDB
 test_storage_rocksdb_la_SOURCES	= test_storage_rocksdb.cc common_storage_tests.cc connection_iostream.cc mock_storage.cc
+dc_sigkill_writer_SOURCES	= dc_sigkill_writer.cc
+dc_sigkill_writer_LDFLAGS	= $(FLARE_LDFLAGS)
 test_wal_standby_la_SOURCES	= test_wal_standby.cc connection_iostream.cc
 test_seed_wal_spool_la_SOURCES	= test_seed_wal_spool.cc connection_iostream.cc
 test_op_history_la_SOURCES	= test_op_history.cc connection_iostream.cc mock_cluster.cc

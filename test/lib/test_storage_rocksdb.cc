@@ -13393,23 +13393,13 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 	}
 
 	namespace {
-		struct dc_writer_arg {
-			storage_rocksdb* s;
-			int id;
-		};
-		void* dc_writer_main(void* p) {
-			dc_writer_arg* a = static_cast<dc_writer_arg*>(p);
-			unsigned seed = 1234u + a->id;
-			for (;;) {
-				const int k = rand_r(&seed) % 4000;
-				const string key = "w" + boost::lexical_cast<string>(a->id) + "-" + boost::lexical_cast<string>(k);
-				if (rand_r(&seed) % 3 == 0) {
-					storage_remove_key(a->s, key);
-				} else {
-					dc_set(a->s, key, "value");
-				}
-			}
-			return NULL;
+		// The writer child is started with fork+exec of dc_sigkill_writer (test/lib), not with a bare fork():
+		// this process is multi-threaded (RocksDB's default Env keeps background threads, and the earlier
+		// tests leave their pools behind), and a forked child inherits that state without the threads, so its
+		// open or its writes could wait for a flush no thread would run (nix-linux 50505983442, 50498039242).
+		string dc_writer_path() {
+			const char* base = getenv("BASE_DIR");		// test/, set by run-tests.sh
+			return string(base ? base : ".") + "/lib/dc_sigkill_writer";
 		}
 	}
 
@@ -13421,40 +13411,36 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 			drop_rocksdb_noremove(s);
 			int ready[2];
 			cut_assert_equal_int(0, pipe(ready));
+			const string writer = dc_writer_path();
+			const string fdarg = boost::lexical_cast<string>(ready[1]);
+			const string syncarg = round % 2 == 1 ? "1" : "0";
 			const pid_t pid = fork();
 			cut_assert_operator(pid, >=, 0);
 			if (pid == 0) {
-				close(ready[0]);
-				storage_rocksdb* c = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024, round % 2 == 1);
-				if (c->open() < 0) {
-					_exit(3);
-				}
-				pthread_t th[4];
-				dc_writer_arg a[4];
-				for (int i = 0; i < 4; i++) {
-					a[i].s = c;
-					a[i].id = i;
-					pthread_create(&th[i], NULL, dc_writer_main, &a[i]);
-				}
-				// tell the parent once a write has landed: a fixed wait would kill a child whose open was slow
-				// (a loaded machine) before it wrote anything
-				while (c->count() == 0) { usleep(1000); }
-				const char one = 'w';
-				if (write(ready[1], &one, 1) != 1) { _exit(4); }
-				for (;;) { sleep(1); }
+				// only async-signal-safe calls between fork and exec; the pipe's read end is close-on-exec
+				fcntl(ready[0], F_SETFD, FD_CLOEXEC);
+				execl(writer.c_str(), writer.c_str(), wal_master_dir, syncarg.c_str(), fdarg.c_str(), (char*)NULL);
+				_exit(127);
 			}
 			close(ready[1]);
-			char got = 0;
-			struct pollfd pfd;
-			pfd.fd = ready[0];
-			pfd.events = POLLIN;
-			const bool wrote = poll(&pfd, 1, 60000) == 1 && read(ready[0], &got, 1) == 1;
+			// the child reports 'o' (opened) and then 'w' (a write landed); a stall shows which stage it was in
+			char stage_seen = '-';
+			bool wrote = false;
+			for (;;) {
+				struct pollfd pfd;
+				pfd.fd = ready[0];
+				pfd.events = POLLIN;
+				char got = 0;
+				if (poll(&pfd, 1, 60000) != 1 || read(ready[0], &got, 1) != 1) { break; }
+				stage_seen = got;
+				if (got == 'w') { wrote = true; break; }
+			}
 			close(ready[0]);
 			if (wrote) { usleep(150000 + round * 120000); }	// then it keeps writing for a different time each round
 			kill(pid, SIGKILL);
 			int status = 0;
 			waitpid(pid, &status, 0);
-			cut_assert_true(wrote, cut_message("round %d: the child wrote nothing in 60 s", round));
+			cut_assert_true(wrote, cut_message("round %d: the child wrote nothing in 60 s (last stage: %c; - none, o opened)", round, stage_seen));
 			s = make_rocksdb(wal_master_dir);
 			cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_scans_for_test(), cut_message("round %d: scanned", round));
 			cut_assert_true(s->durable_count_on());

@@ -54,6 +54,8 @@
 #include <cstdlib>
 #include <malloc.h>
 #include <unistd.h>
+#include <poll.h>
+#include <set>
 #include <dirent.h>
 #include <dirent.h>
 #include <cerrno>
@@ -137,6 +139,25 @@ namespace {
 	const char wal_master_dir[] = "tmp_rocksdb_wal_master";
 	const char wal_slave_dir[]  = "tmp_rocksdb_wal_slave";
 
+	// The handles make_rocksdb() returned and drop_rocksdb*() has not released. RocksDB keeps its directory
+	// lock per process and per path, and removing the directory does not release it: a test that fails (a
+	// cut_assert leaves the function) while it holds a handle would make every later open of the same path
+	// fail ("lock held by current process"), and every write to the then NULL handle -1. teardown() closes
+	// what is left here.
+	std::set<storage_rocksdb*>& open_handles() {
+		static std::set<storage_rocksdb*> h;
+		return h;
+	}
+
+	void release_leftover_handles() {
+		std::set<storage_rocksdb*>& h = open_handles();
+		for (std::set<storage_rocksdb*>::iterator i = h.begin(); i != h.end(); ++i) {
+			(*i)->close();
+			delete *i;
+		}
+		h.clear();
+	}
+
 	storage_rocksdb* make_rocksdb(const char* dir) {
 		mkdir(dir, 0700);
 		storage_rocksdb* s = new storage_rocksdb(
@@ -149,6 +170,7 @@ namespace {
 			86400,  // wal_ttl_seconds
 			1024);  // wal_size_limit_mb
 		s->open();
+		open_handles().insert(s);
 		return s;
 	}
 
@@ -163,6 +185,7 @@ namespace {
 
 	void drop_rocksdb(storage_rocksdb*& s, const char* dir) {
 		if (s) {
+			open_handles().erase(s);
 			s->close();
 			delete s;
 			s = NULL;
@@ -175,6 +198,7 @@ namespace {
 	// path reopens the same database (used by reopen-persistence tests).
 	void drop_rocksdb_noremove(storage_rocksdb*& s) {
 		if (s) {
+			open_handles().erase(s);
 			s->close();
 			delete s;
 			s = NULL;
@@ -13389,9 +13413,12 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		for (int round = 0; round < 6; round++) {
 			storage_rocksdb* s = dc_ready(wal_master_dir);
 			drop_rocksdb_noremove(s);
+			int ready[2];
+			cut_assert_equal_int(0, pipe(ready));
 			const pid_t pid = fork();
 			cut_assert_operator(pid, >=, 0);
 			if (pid == 0) {
+				close(ready[0]);
 				storage_rocksdb* c = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024, round % 2 == 1);
 				if (c->open() < 0) {
 					_exit(3);
@@ -13403,12 +13430,25 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 					a[i].id = i;
 					pthread_create(&th[i], NULL, dc_writer_main, &a[i]);
 				}
+				// tell the parent once a write has landed: a fixed wait would kill a child whose open was slow
+				// (a loaded machine) before it wrote anything
+				while (c->count() == 0) { usleep(1000); }
+				const char one = 'w';
+				if (write(ready[1], &one, 1) != 1) { _exit(4); }
 				for (;;) { sleep(1); }
 			}
-			usleep(150000 + round * 120000);
+			close(ready[1]);
+			char got = 0;
+			struct pollfd pfd;
+			pfd.fd = ready[0];
+			pfd.events = POLLIN;
+			const bool wrote = poll(&pfd, 1, 60000) == 1 && read(ready[0], &got, 1) == 1;
+			close(ready[0]);
+			if (wrote) { usleep(150000 + round * 120000); }	// then it keeps writing for a different time each round
 			kill(pid, SIGKILL);
 			int status = 0;
 			waitpid(pid, &status, 0);
+			cut_assert_true(wrote, cut_message("round %d: the child wrote nothing in 60 s", round));
 			s = make_rocksdb(wal_master_dir);
 			cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_scans_for_test(), cut_message("round %d: scanned", round));
 			cut_assert_true(s->durable_count_on());
@@ -13762,6 +13802,7 @@ void test_request_latency_during_reload_and_seed_checkpoint() {
 
 	void teardown()
 	{
+		release_leftover_handles();		// before the directories go: see open_handles()
 		delete rocksdb_tester;
 		cut_remove_path(tmp_dir, NULL);
 		// the external-follower registry is process-wide: a test that failed before its own reset() must not leave

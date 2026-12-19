@@ -11364,25 +11364,108 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		drop_rocksdb(f.s, win_dir);
 	}
 
-	void test_rc81_compat_open_removes_the_rc82_data_family_keys() {
+	// rc81 did not reserve these two names: a value under either is a user's. rc82 keeps and shows it
+	// (no reservation, no delete at open); no release tag ever wrote them as internal rows.
+	void test_rc81_compat_old_internal_names_are_plain_user_keys() {
 		const char dir[] = "tmp_rocksdb_rc81_compat_legacy";
+		const char* const names[] = { "__flare_repl_handover_done", "__flare_count_record" };
 		cut_remove_path(dir, NULL);
 		storage_rocksdb* s = make_rocksdb(dir);
 		cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
-		cut_assert_equal_int(0, s->put_raw_for_test(storage_rocksdb::kLegacyHandoverDoneKey, "v1 h 1 committed e"));
-		cut_assert_equal_int(0, s->put_raw_for_test(storage_rocksdb::kLegacyCountRecordKey, "1 1 x"));
-		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kLegacyHandoverDoneKey));
-		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kLegacyCountRecordKey));
-		s->set_count_record_on_close_for_test(false);
+		for (int i = 0; i < 2; i++) {
+			cut_assert_false(storage_rocksdb::is_reserved_key(names[i]));
+			cut_assert_equal_int(0, storage_set_string(s, names[i], string("user value ") + names[i]));
+		}
+		cppcut_assert_equal(static_cast<uint64_t>(3), static_cast<uint64_t>(s->count()));
 		drop_rocksdb_noremove(s);
-		cppcut_assert_equal(static_cast<size_t>(3), rc81_visible_default_keys(dir).size());	// a + the two legacy keys
-		s = make_rocksdb(dir);
-		s->set_count_record_on_close_for_test(false);
-		drop_rocksdb_noremove(s);
-		vector<string> v = rc81_visible_default_keys(dir);
-		cppcut_assert_equal(static_cast<size_t>(1), v.size());
-		cut_assert_equal_string("a", v[0].c_str());
+		for (int round = 0; round < 2; round++) {
+			s = make_rocksdb(dir);
+			for (int i = 0; i < 2; i++) {
+				string out;
+				cut_assert_equal_int(0, storage_get_string(s, names[i], out));
+				cut_assert_equal_string((string("user value ") + names[i]).c_str(), out.c_str());
+			}
+			cppcut_assert_equal(static_cast<uint64_t>(3), static_cast<uint64_t>(s->count()));
+			drop_rocksdb_noremove(s);
+			// what rc81 sees in the data family: all three keys
+			cppcut_assert_equal(static_cast<size_t>(3), rc81_visible_default_keys(dir).size());
+		}
 		cut_remove_path(dir, NULL);
+	}
+
+	storage_rocksdb::pending_history legacy_race_prepare_in(const win_fixture& f, const char* hid) {
+		storage_rocksdb::pending_history in;
+		in.hid = hid;
+		in.partition = 0;
+		in.successor = "succ:12121";
+		in.from_epoch = f.e0;
+		in.to_epoch = "99:legacyrace";
+		in.seq = 4242;
+		in.master_id = "legacy-race-master";
+		in.deadline_ms = wal_pin::now_ms() + 60000;
+		return in;
+	}
+
+	// gate passed (no generation yet) -> a generation is installed -> the old-form operation runs:
+	// it decides again under its own lock and is refused; nothing changes.
+	void test_legacy_form_operations_recheck_the_gate_under_their_lock() {
+		for (int which = 0; which < 4; which++) {
+			win_fixture f;
+			win_open(f, 20, 0);
+			string res;
+			storage_rocksdb::pending_history before, after;
+			if (which >= 2) {
+				// a legacy record exists (prepared before the generation)
+				cut_assert_equal_int(0, f.s->history_replica_prepare(legacy_race_prepare_in(f, "h-old"), f.inc, res));
+				cut_assert_equal_string("prepared", res.c_str());
+			}
+			cut_assert_equal_string("", f.s->history_legacy_gate().c_str());	// the caller's gate passes
+			storage_rocksdb::fence_snapshot snap;
+			cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));	// ... the install completes
+			f.s->history_note_gen_activity();
+			const bool had = f.s->get_pending_history(before);
+			storage_rocksdb::pending_history out;
+			int rc = 0;
+			if (which == 0) {
+				rc = f.s->history_promote_prepare("h-new", 0, "me:12121", wal_pin::now_ms() + 60000, out, res, NULL, true);
+			} else if (which == 1) {
+				rc = f.s->history_replica_prepare(legacy_race_prepare_in(f, "h-new"), f.inc, res, true);
+			} else if (which == 2) {
+				rc = f.s->history_arm("h-old", 5, res, true);
+			} else {
+				rc = f.s->history_discard("h-old", "stale operator", res, true);
+			}
+			cut_assert_equal_int(-1, rc);
+			cut_assert_equal_string("refused:gen_required", res.c_str());
+			const bool has = f.s->get_pending_history(after);
+			cppcut_assert_equal(had, has);
+			if (had) {
+				cut_assert_equal_string(storage_rocksdb::serialize_pending(before).c_str(), storage_rocksdb::serialize_pending(after).c_str());
+			}
+			// flared's own calls (no mark) are not gated
+			if (which == 3) {
+				cut_assert_equal_int(0, f.s->history_discard("h-old", "internal", res));
+				cut_assert_equal_string("discarded", res.c_str());
+			}
+			win_close(f);
+		}
+	}
+
+	void test_legacy_form_operations_pass_after_the_generation_retired() {
+		win_fixture f;
+		win_open(f, 20, 0);
+		string res;
+		cut_assert_equal_int(0, f.s->history_replica_prepare(legacy_race_prepare_in(f, "h-old"), f.inc, res));
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		f.s->history_note_gen_activity();
+		cut_assert_equal_int(-1, f.s->history_discard("h-old", "stale operator", res, true));
+		cut_assert_equal_string("refused:gen_required", res.c_str());
+		f.s->set_fence_quiet_ms(0);	// no leader operation for the quiet time: retired by the old-form operation
+		cut_assert_equal_int(0, f.s->history_discard("h-old", "stale operator", res, true));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_true(f.s->history_gen_retired());
+		win_close(f);
 	}
 
 	void test_rc81_compat_durable_count_is_never_armed() {

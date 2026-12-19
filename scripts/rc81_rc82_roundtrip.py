@@ -6,11 +6,17 @@
 BIN_DIR holds flared and flarei. The same data dir is opened in turn by each binary; every
 hand-over is a clean stop (SIGTERM) or a kill -9. After every start the item count (STAT
 curr_items), `dump` and a `get` of every expected key must equal the model kept here, and the
-rc81-visible key set (what rc81 would list) must hold no rc82 bookkeeping key. Exit 0 = all held.
+rc81-visible key set (what rc81 would list) must hold no rc82 bookkeeping key.
+Two user keys named like rc81-era internal rows (__flare_count_record, __flare_repl_handover_done)
+are set by rc81 and must stay visible and unchanged through every rc82 stop (clean or kill). Exit 0 = all held.
 """
 import argparse, os, shutil, signal, socket, subprocess, sys, time
 
 IP, MP = 22400, 22401
+# rc81 reserved neither name: a user may hold a value under it. Set by rc81 in step 0; every later
+# step, rc82 included, must keep it visible (get, dump, count) and unchanged.
+USER_KEYS = {"__flare_count_record": "1 1 user-owned-count-record",
+             "__flare_repl_handover_done": "v1 user-owned committed"}
 
 
 def rpc(port, cmd, until=("END\r\n", "OK\r\n", "ERROR", "STORED\r\n", "DELETED\r\n", "NOT_FOUND\r\n"), timeout=10.0):
@@ -122,6 +128,12 @@ class H:
             time.sleep(12)
 
     def write(self, tag):
+        if tag == "s0":
+            for k, v in USER_KEYS.items():
+                r = rpc(MP, f"set {k} 0 0 {len(v)}\r\n{v}", until=("STORED\r\n", "ERROR"))
+                if "STORED" in r:
+                    self.model[k] = v
+                self.say("STORED" in r, f"rc81 set of the user key {k}")
         for i in range(30):
             k = f"{tag}-k{i}"
             v = (f"{tag}-v{i}-" * (i + 1)) if i % 5 else ("B" * 70000)
@@ -152,7 +164,8 @@ class H:
             if v not in r:
                 bad += 1
         self.say(bad == 0, f"{label}: get of {len(self.model)} keys, {bad} wrong")
-        self.say(not any(k.startswith("__flare") or k.startswith("\x01") for k in dk), f"{label}: no bookkeeping key in the dump")
+        self.say(not any((k.startswith("__flare") and k not in USER_KEYS) or k.startswith("\x01") for k in dk), f"{label}: no bookkeeping key in the dump")
+        self.say(all(k in dk for k in USER_KEYS), f"{label}: both user keys with an rc81-era internal name are in the dump")
 
 
 def main():

@@ -87,10 +87,11 @@ const char* const storage_rocksdb::kReplContinuedKey = "__flare_repl_continued";
 // rc81 rollback compatibility: these two rows live in the flare_repl_meta family under a key
 // no text-protocol client can produce (a control byte), NOT in the data family. rc81 reads that
 // family only as per-key "<epoch>|<label>|<deleted>" rows and ignores a value that does not end in
-// "|1", so it never shows them as user keys. The old data-family names stay reserved (hidden)
-// and are deleted at open.
+// "|1", so it never shows them as user keys. The old data-family names (__flare_repl_handover_done,
+// __flare_count_record) are NOT reserved: rc81 did not reserve them, so a value under either is a
+// user's and is kept and shown. No release tag ever wrote them as internal rows (only unreleased
+// development builds did).
 const char* const storage_rocksdb::kReplHandoverDoneKey = "\001flare.handover_done";
-const char* const storage_rocksdb::kLegacyHandoverDoneKey = "__flare_repl_handover_done";
 const char* const storage_rocksdb::kReplContinuationKey = "__flare_repl_continuation";
 const char* const storage_rocksdb::kStandbyContinuationKey = "__flare_standby_continuation";
 const uint64_t storage_rocksdb::kContinuationGraceMs = 120000;
@@ -112,7 +113,6 @@ const char* const storage_rocksdb::kCountRecordKey = "\001flare.count_record";
 // rc81 rollback compatibility: the durable count is never armed by rc82 (see durable_count_arm)
 static bool g_allow_durable_count_arm = false;
 void storage_rocksdb::set_allow_durable_count_arm_for_test(bool on) { g_allow_durable_count_arm = on; }
-const char* const storage_rocksdb::kLegacyCountRecordKey = "__flare_count_record";
 const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
@@ -127,8 +127,8 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
 		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
-		|| key == kReplHandoverDoneKey || key == kLegacyHandoverDoneKey
-		|| key == kUserWriteStateKey || key == kCountRecordKey || key == kLegacyCountRecordKey
+		|| key == kReplHandoverDoneKey
+		|| key == kUserWriteStateKey || key == kCountRecordKey
 		|| live_count::is_counter_key(key);
 }
 const char* const storage_rocksdb::kCountPurgeVerifiedFile = "COUNT_PURGE_VERIFIED";
@@ -2482,20 +2482,6 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 		}
 		this->_cf_meta = cf;
 	}
-	// rc81 rollback compatibility: rc82 wrote these two rows into the data family before they moved
-	// to the metadata family; rc81 would list them as user keys. Remove what an earlier rc82 left.
-	if (!this->_open_skip_tomb_scan && !this->_staging) {
-		const char* legacy[] = { kLegacyHandoverDoneKey, kLegacyCountRecordKey };
-		for (size_t i = 0; i < sizeof(legacy) / sizeof(legacy[0]); i++) {
-			string lv;
-			if (this->_db->Get(this->_read_options, legacy[i], &lv).ok()) {
-				rocksdb::WriteOptions lwo;
-				lwo.sync = true;
-				rocksdb::Status ld = this->_db->Delete(lwo, legacy[i]);
-				log_notice("removed the legacy data-family key [%s]: %s", legacy[i], ld.ToString().c_str());
-			}
-		}
-	}
 	// every DB handle (open, reopen, swap, staging switch, resets) starts
 	// with an exact live tombstone count: the counter is in memory only
 	if (this->_open_skip_tomb_scan) {
@@ -4236,7 +4222,7 @@ bool storage_rocksdb::get_pending_history(pending_history& out) {
 }
 
 int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci) {
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci, bool legacy_form) {
 	if (this->_staging) {
 		result = "refused:not_live";
 		return -1;
@@ -4250,6 +4236,14 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	do {
+		if (legacy_form) {
+			// the operator's old-form operation decides again under the lock it changes state with
+			const string refusal = this->_history_legacy_gate_locked();
+			if (!refusal.empty()) {
+				result = refusal;
+				break;
+			}
+		}
 		if (this->_db == NULL) {
 			result = "refused:not_live";
 			break;
@@ -4329,7 +4323,7 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 	return r;
 }
 
-int storage_rocksdb::history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result) {
+int storage_rocksdb::history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result, bool legacy_form) {
 	if (this->_staging) {
 		result = "refused:not_live";
 		return -1;
@@ -4337,6 +4331,13 @@ int storage_rocksdb::history_replica_prepare(const pending_history& in, const st
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	do {
+		if (legacy_form) {
+			const string refusal = this->_history_legacy_gate_locked();
+			if (!refusal.empty()) {
+				result = refusal;
+				break;
+			}
+		}
 		if (this->_db == NULL) {
 			result = "refused:not_live";
 			break;
@@ -4633,7 +4634,7 @@ void storage_rocksdb::continuation_observe_source_epoch(const string& server_epo
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 }
 
-int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string& result) {
+int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string& result, bool legacy_form) {
 	if (map_version == 0) {
 		result = "refused:version";
 		return -1;
@@ -4641,7 +4642,10 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	pending_history p;
-	if (this->_read_pending_locked(p) != pending_present || p.hid != hid) {
+	const string legacy_refusal = legacy_form ? this->_history_legacy_gate_locked() : string();
+	if (!legacy_refusal.empty()) {
+		result = legacy_refusal;
+	} else if (this->_read_pending_locked(p) != pending_present || p.hid != hid) {
 		result = "refused:no_pending";
 	} else if (p.phase != "sealed") {
 		result = "refused:not_sealed";
@@ -4890,14 +4894,17 @@ int storage_rocksdb::history_on_promotion(int partition, const string& own_key, 
 	return -1;
 }
 
-int storage_rocksdb::history_discard(const string& hid, const string& why, string& result) {
+int storage_rocksdb::history_discard(const string& hid, const string& why, string& result, bool legacy_form) {
 	// decided only under the lock, from a read that tells absence from an
 	// error (review of ef2f35a, P2)
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	pending_history now_p;
-	const pending_read pr = this->_read_pending_locked(now_p);
-	if (pr == pending_absent) {
+	const string legacy_refusal = legacy_form ? this->_history_legacy_gate_locked() : string();
+	const pending_read pr = legacy_refusal.empty() ? this->_read_pending_locked(now_p) : pending_error;
+	if (!legacy_refusal.empty()) {
+		result = legacy_refusal;
+	} else if (pr == pending_absent) {
 		result = "already";
 		r = 0;
 	} else if (pr == pending_error) {

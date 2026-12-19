@@ -125,9 +125,6 @@ public:
 	// was written, replayed or recovered since) and the copy id is the same;
 	// otherwise the count is taken by the exact scan.
 	static const char* const kCountRecordKey;
-	// the rc82 names in the data family (kept reserved, deleted at open)
-	static const char* const kLegacyCountRecordKey;
-	static const char* const kLegacyHandoverDoneKey;
 	// the value prefix of kUserWriteStateKey while a restore holds the destination: "restore_reserved:<request id>"
 	static const char* const kRestoreReservedPrefix;
 	static const size_t kBulkChainKeep = 8;
@@ -880,10 +877,13 @@ public:
 	// successor: mint E' (from the current epoch), S (own latest sequence)
 	// and, when the cursor is ahead of S, a new master_id; persist as pending
 	int history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci = NULL);
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci = NULL, bool legacy_form = false);
 	// replica: requires source epoch == from_epoch and incarnation ==
 	// expected (the copy read at the barrier)
-	int history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result);
+	// legacy_form: the operator's old-form (no generation) operation: the legacy gate is decided
+	// again inside the lock the operation changes state with (an install may have completed since
+	// the caller's history_legacy_gate). flared's own calls leave it false.
+	int history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result, bool legacy_form = false);
 	int history_commit(const string& hid, string& result);
 	virtual bool history_replica_pending();
 	// After a replica committed a continued history (and for a bounded time):
@@ -901,10 +901,10 @@ public:
 	// The epoch this copy left by a continued history ("" = none): a batch
 	// of that epoch can never be applied any more
 	string get_superseded_epoch();
-	int history_discard(const string& hid, const string& why, string& result);
+	int history_discard(const string& hid, const string& why, string& result, bool legacy_form = false);
 	// arm: bind the pending record of `hid` to the V2 map version (sent by
 	// the operator BEFORE that map; idempotent for the same version)
-	int history_arm(const string& hid, uint64_t map_version, string& result);
+	int history_arm(const string& hid, uint64_t map_version, string& result, bool legacy_form = false);
 
 	// {{{ the 100 ms master-absent window (docs/design-handover-window-100ms.md)
 	// Everything below is serialized by the whole-DB lock taken EXCLUSIVELY (the
@@ -980,6 +980,8 @@ public:
 	// (accepted). Installed: accepted only when no generation-carrying operation was seen for the quiet
 	// time and no sealed record exists; the generation is then retired durably. Otherwise the refusal.
 	string history_legacy_gate();
+	// the decision of history_legacy_gate with the whole-DB lock already held exclusively
+	string _history_legacy_gate_locked();
 	int history_fence_install(uint64_t g, fence_snapshot& snap, string& result);
 	int history_fence_snapshot(fence_snapshot& snap);
 	int history_open(const open_args& a, pending_history& out, string& result);

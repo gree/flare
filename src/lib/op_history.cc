@@ -108,7 +108,7 @@ int op_history::_run_server() {
 			ci.left_incarnation = a[7];
 			with_ci = true;
 		}
-		if (rdb->history_promote_prepare(a[1], partition, a[3], deadline, out, result, with_ci ? &ci : NULL) == 0) {
+		if (rdb->history_promote_prepare(a[1], partition, a[3], deadline, out, result, with_ci ? &ci : NULL, true) == 0) {
 			extra << "STAT history_from_epoch " << out.from_epoch << "\r\n"
 				<< "STAT history_to_epoch " << out.to_epoch << "\r\n"
 				<< "STAT history_seq " << out.seq << "\r\n"
@@ -124,15 +124,15 @@ int op_history::_run_server() {
 		if (!u64(a[2], in.partition) || !u64(a[6], in.seq) || !u64(a[8], in.deadline_ms)) {
 			return this->_send_result(result_client_error, "bad number");
 		}
-		rdb->history_replica_prepare(in, a[9], result);
+		rdb->history_replica_prepare(in, a[9], result, true);
 	} else if (a[0] == "arm") {
 		uint64_t v = 0;
 		if (!u64(a[2], v)) {
 			return this->_send_result(result_client_error, "bad number");
 		}
-		rdb->history_arm(a[1], v, result);
+		rdb->history_arm(a[1], v, result, true);
 	} else {
-		rdb->history_discard(a[1], "discarded by the operator", result);
+		rdb->history_discard(a[1], "discarded by the operator", result, true);
 	}
 	string line = "STAT history_result " + result + "\r\n" + extra.str();
 	this->_connection->write(line.c_str(), line.size());

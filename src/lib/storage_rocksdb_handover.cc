@@ -142,6 +142,12 @@ void storage_rocksdb::set_fence_quiet_ms(uint64_t ms) {
 
 string storage_rocksdb::history_legacy_gate() {
 	this->_wholelock_wrlock_copy_change();
+	const string refusal = this->_history_legacy_gate_locked();
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return refusal;
+}
+
+string storage_rocksdb::_history_legacy_gate_locked() {
 	string refusal;
 	do {
 		if (this->_fence_gen == 0 || this->_fence_retired) {
@@ -175,7 +181,6 @@ string storage_rocksdb::history_legacy_gate() {
 		log_notice("handover window: leader generation %llu retired by an operation without a generation (no leader operation for %llu ms)",
 			(unsigned long long)this->_fence_gen, (unsigned long long)(now - last));
 	} while (0);
-	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return refusal;
 }
 

@@ -61,6 +61,14 @@
       is refused; the standby is adopted again when both are restored.
   T11 (item 7) removing `dial` from the CR (`dial: []`) stops the connections without recreating a
       pod; putting it back is adopted again and the standby catches up.
+  T13 (rc82) the progress of a throttled seed is visible on both sides: while the standby receives the
+      snapshot, the master's `snapshot_active` is 1 and its live work for the standby (`snapshot_checked_bytes`
+      + `snapshot_sent_bytes`: the serve reads every file twice, a CRC pass then the stream) is above 0 and grows
+      between two samples (total named, started set), and the standby's status says
+      `seed_stage=transfer` with `seed_received_bytes` growing too. After the transfer the standby's stages
+      only move forward (transfer, verify, restore, count, follow-catchup; a stage shorter than the poll
+      is not seen), and when it follows again the stage is `none` and the master's live numbers are 0.
+      A transfer too short to sample twice is NOT SET UP, never a pass.
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
@@ -81,6 +89,7 @@ open FlareOperator.Kubectl
 
 private def closeDelayFile : String := "/tmp/dial-close-delay"
 private def snapDelayFile : String := "/tmp/dial-snap-delay"
+private def sessionReadFile : String := "/tmp/dial-session-read-ms"
 
 def cfg : ClusterConfig :=
   { name := "waldial", «namespace» := "flare-wal-standby-dial", partitions := 2, replicas := 3,
@@ -92,6 +101,7 @@ def cfg : ClusterConfig :=
     nodeGuard := true,
     flaredEnv := [("FLARE_TEST_DIAL_CLOSE_DELAY_FILE", closeDelayFile),
                   ("FLARE_TEST_DIAL_SNAPSHOT_DELAY_FILE", snapDelayFile),
+                  ("FLARE_TEST_DIAL_SESSION_READ_MS_FILE", sessionReadFile),
                   ("FLARE_TEST_DIAL_SNAPSHOT_DUP", "1")],
     -- the CR owns extra.conf (it carries externalFollower): the startup-only options must be in it too
     extraFlaredConf :=
@@ -324,6 +334,20 @@ private def setSeam (file : String) (on : Bool) : IO Unit := do
   for p in ← flaredPods do
     discard <| kubectl ["exec", p, "-n", ns, "--", "sh", "-c", if on then s!"touch {file}" else s!"rm -f {file}"]
 
+/-- The file names the control connection's read deadline in ms (a seam); empty `ms` removes it. -/
+private def setSessionRead (ms : Option Nat) : IO Unit := do
+  for p in ← flaredPods do
+    discard <| kubectl ["exec", p, "-n", ns, "--", "sh", "-c",
+      match ms with | some v => s!"echo {v} > {sessionReadFile}" | none => s!"rm -f {sessionReadFile}"]
+
+/-- How many times the masters logged the end of a reverse-dial session, over every flared pod. -/
+private def sessionEnds : IO Nat := do
+  let mut n := 0
+  for p in ← flaredPods do
+    n := n + (((← kubectlLogs p ns 200000).splitOn "\n").filter (containsSubstr · "reverse dial to ")
+      |>.filter (containsSubstr · "the connection ended")).length
+  return n
+
 private def mountedConf (pod : String) : IO String := do
   match ← kubectl ["exec", pod, "-n", ns, "--", "sh", "-c", "cat /etc/flared/extra.conf"] with
   | .ok o => return o
@@ -552,6 +576,18 @@ private def t1 : IO TestResult := do
   if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
   for p in partitions do
     if (← seedCount p) != 1 then return .fail s!"partition {p}: seed_count is {← seedCount p}, expected 1 after the first seed"
+  -- the snapshot carries the master's count at the checkpoint: where a master keeps the durable counter (ready), the
+  -- standby takes the count from the snapshot instead of scanning every key
+  let mut countersReady := true
+  for p in partitions do
+    let some (_, mip) ← master p | return .fail (notSetUp s!"no master of partition {p}")
+    if (← statStr mip "durable_count") != some "ready" then countersReady := false
+  if countersReady then
+    let carried ← logCount "counts from the snapshot"
+    if carried < partitions.length then
+      return .fail s!"every master keeps the durable counter, yet the standby took the counts from the snapshot {carried} time(s) for {partitions.length} seeded partition(s): it scanned"
+  else
+    c.event "the masters do not all keep the durable counter: the counts-from-the-snapshot check is not applicable"
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()
@@ -946,6 +982,117 @@ private def t11 : IO TestResult := do
   c.event s!"pods before and after the CR change: {before} / {← ids}"
   return .pass
 
+/-- The order of the seed stages in the status line (`seed_stage`); `none` is after everything. -/
+private def seedStageRank (s : String) : Option Nat :=
+  match s with
+  | "transfer" => some 0
+  | "verify" => some 1
+  | "restore" => some 2
+  | "count" => some 3
+  | "follow-catchup" => some 4
+  | "none" => some 5
+  | _ => none
+
+private def t13 : IO TestResult := do
+  let c := ctx "t13-seed-progress"
+  if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
+  if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
+  let sIp ← standbyIp
+  let some (_, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
+  -- the throttle is read at start (as in T7)
+  discard <| sx "printf 'snapshot_bwlimit_kbps = 8\\n' > /data/conf.extra"
+  discard <| restartStandby
+  let lift : IO Unit := do
+    discard <| sx "rm -f /data/conf.extra"
+  if !(← waitFollowing "the standby following with the throttle" 300) then
+    lift
+    return .fail "the standby did not follow after the restart with the throttle"
+  let seed0 ← seedCount 0
+  discard <| forceReseed [0]
+  let inTransfer ← waitForCondition "the standby is receiving (seed_stage transfer)" 180 (pollMs := 500) do
+    return (← statusField 0 "seed_stage") == some "transfer"
+  if !inTransfer then
+    lift
+    return .fail (notSetUp s!"the standby never reported seed_stage transfer (status {(← status 0).getD "none"})")
+  -- the first sample: the master has done some work for this standby (checked by the CRC passes + sent) and
+  -- says a serve is active. Every file is read twice (CRC pass, then the stream): the live work is
+  -- checked + sent out of 2 x total, and it moves during a CRC pass too, when nothing is sent
+  let sample : IO (Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat)) := do
+    let active ← statNat mIp "external_follower_snapshot_active"
+    let sent ← dialStat mIp sIp "snapshot_sent_bytes"
+    let checked ← dialStat mIp sIp "snapshot_checked_bytes"
+    let total ← dialStat mIp sIp "snapshot_total_bytes"
+    let started ← dialStat mIp sIp "snapshot_started_seconds"
+    let recv ← statusNat 0 "seed_received_bytes"
+    let stage ← statusField 0 "seed_stage"
+    match active, sent, checked, total, started, recv, stage with
+    | some a, some s, some k, some t, some st, some r, some "transfer" =>
+      return if a == 1 && k + s > 0 then some (k + s, s, k, t, st, r, a) else none
+    | _, _, _, _, _, _, _ => return none
+  let first ← IO.mkRef (none : Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat))
+  let got1 ← waitForCondition "the master's checked + sent bytes are above 0 while the serve is active" 120 (pollMs := 500) do
+    let s ← sample
+    first.set s
+    return s.isSome
+  if !got1 then
+    lift
+    return .fail (notSetUp s!"no sample of a running transfer: master {(← statNat mIp "external_follower_snapshot_active")} sent {(← dialStat mIp sIp "snapshot_sent_bytes")} checked {(← dialStat mIp sIp "snapshot_checked_bytes")}, standby {(← status 0).getD "none"}")
+  let some (work1, sent1, checked1, total1, started1, recv1, _) ← first.get | return .fail "internal: no first sample"
+  IO.sleep 3000
+  let some (work2, sent2, checked2, _, _, recv2, _) ← sample
+    | do
+      lift
+      return .fail (notSetUp s!"the transfer was too short to sample twice (the first sample was checked {checked1} sent {sent1}); status {(← status 0).getD "none"}")
+  if work2 <= work1 then
+    lift
+    return .fail s!"the master's checked + sent bytes did not increase between two samples while snapshot_active was 1 (checked {checked1} sent {sent1} -> checked {checked2} sent {sent2})"
+  -- the standby sees only the stream: what it received keeps up with what the master sent. Both numbers are
+  -- reported with a delay (the master's at most once a second, the standby's STANDBY_STATUS every status interval,
+  -- 2 s here, from a number updated once a second), and either side can be ahead at one sample (50242092050: the
+  -- standby had 1274 bytes while the master still said 0). So the check is: within 6 s the standby has received at
+  -- least what the master had sent at the second sample (a real check: a standby that stops counting fails it)
+  if sent2 > 0 then
+    let caught ← waitForCondition "the standby's seed_received_bytes reaches the master's sent bytes" 6 (pollMs := 500) do
+      return ((← statusNat 0 "seed_received_bytes").getD 0) >= sent2
+    if !caught then
+      lift
+      return .fail s!"the standby's seed_received_bytes did not reach the master's sent bytes within 6 s (master sent {sent1} -> {sent2}; standby received {recv1} -> {(← statusNat 0 "seed_received_bytes").getD 0})"
+  if started1 == 0 then
+    lift
+    return .fail "snapshot_started_seconds is 0 while a serve is active"
+  if total1 > 0 && (sent2 > total1 || checked2 > total1) then
+    lift
+    return .fail s!"sent {sent2} or checked {checked2} is above the total {total1}"
+  c.event s!"master checked {checked1} -> {checked2}, sent {sent1} -> {sent2} of {total1} bytes (work {work1} -> {work2} of 2 x total); the standby received {recv1} -> {recv2}"
+  -- the transfer ends (the throttle stays: it is the whole transfer); the stages after it only move forward
+  let lastRank ← IO.mkRef (0 : Nat)
+  let seen ← IO.mkRef ([] : List String)
+  let backwards ← IO.mkRef (none : Option String)
+  let done ← waitForCondition "the seed ends (following, seed_stage none)" 1500 (pollMs := 300) do
+    match ← statusField 0 "seed_stage" with
+    | none => return false
+    | some st =>
+      match seedStageRank st with
+      | none => backwards.set (some s!"unknown seed_stage {st}")
+      | some r =>
+        if r < (← lastRank.get) then backwards.set (some s!"seed_stage went back to {st}")
+        lastRank.set (max r (← lastRank.get))
+        if !((← seen.get).contains st) then seen.modify (· ++ [st])
+      return st == "none" && (← following 0) && (← seedCount 0) == seed0 + 1
+  lift
+  discard <| restartStandby
+  if let some why ← backwards.get then return .fail why
+  if !done then return .fail s!"the seed did not finish (status {(← status 0).getD "none"})"
+  c.event s!"stages seen in order: {← seen.get}"
+  -- nothing in flight on the master any more
+  let ended ← waitForCondition "the master's live numbers are back to 0" 60 do
+    return (← dialStat mIp sIp "snapshot_sent_bytes") == some 0
+      && (← dialStat mIp sIp "snapshot_checked_bytes") == some 0
+      && (← statNat mIp "external_follower_snapshot_active") == some 0
+  if !ended then return .fail "the master's snapshot_sent_bytes / snapshot_checked_bytes / snapshot_active did not return to 0 after the transfer"
+  if !(← waitFollowing "the standby following again" 600) then return .fail "the standby did not follow after the seed"
+  verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
+
 /-- `spec.externalFollower` of the suite (the lines are indented 4 spaces under it). -/
 def crExternalFollowerYaml (sIp : String) : String :=
   s!"    peers: [{sIp}]\n    dial:\n      - host: {sIp}\n        port: {listenPort}\n    dialIntervalSeconds: 2"
@@ -966,8 +1113,13 @@ private def watched (isT0 : Bool) (run : IO TestResult) : IO TestResult := do
     if isT0 then registrationFailed.set true
   return r
 
-def setupDial : IO Unit := do
-  cleanupCluster cfg
+/-- The suite's setup for a cluster configured as `c` (the suite's `cfg`, or that with the durable counter
+    armed): `armed` is what runs between the cluster settling and the standby's release (the standby is held
+    until then, so its first seed already meets what `armed` set up). `image?`: the standby pod's (image, pull
+    policy) when a suite starts it from another build than the default one (the upgrade suite: a released image). -/
+def setupDialWith (c : ClusterConfig) (beforeRelease : IO Unit := pure ())
+    (image? : Option (String × String) := none) : IO Unit := do
+  cleanupCluster c
   discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
   let _ ← waitForCondition s!"namespace {ns} not Terminating" 60 do
     match ← kubectl ["get", "namespace", ns, "-o", "jsonpath={.status.phase}"] with
@@ -978,7 +1130,9 @@ def setupDial : IO Unit := do
     match ← kubectl ["get", "serviceaccount", "default", "-n", ns, "-o", "jsonpath={.metadata.name}"] with
     | .ok name => return (name.trim == "default")
     | .error _ => return false
-  let (image, pull) ← standbyImage cfg
+  let (image, pull) ← match image? with
+    | some ip => pure ip
+    | none => standbyImage cfg
   IO.println s!"  standby image {image}"
   -- the standby first (held): its address goes into the CR
   match ← kubectlApplyStdin (standbyPodYaml image pull) with
@@ -987,8 +1141,9 @@ def setupDial : IO Unit := do
   if !(← kubectlWaitReady s!"pod/{standbyPod}" ns 180) then
     throw (IO.userError "the standby pod did not become Ready")
   let some sIp ← getPodIp standbyPod ns | throw (IO.userError "no IP for the standby")
-  deployCluster { cfg with crExternalFollower := crExternalFollowerYaml sIp }
-  discard <| waitClusterSettled cfg
+  deployCluster { c with crExternalFollower := crExternalFollowerYaml sIp }
+  discard <| waitClusterSettled c
+  beforeRelease
   -- its cluster_id is the FlareCluster's UID, which exists now: release the standby
   let uid ← match ← kubectlGetJsonpath "flarecluster" cfg.name ns "{.metadata.uid}" with
     | .ok o => pure o.trim
@@ -997,6 +1152,91 @@ def setupDial : IO Unit := do
   clusterUid.set uid
   discard <| sx s!"printf '{uid}' > /data/cluster_id; rm -f /data/pause"
   registrationFailed.set false
+
+def setupDial : IO Unit := setupDialWith cfg
+
+/-- T12: a seed longer than the control connection's read deadline completes (the deadline is 10 s here by the seam;
+    in production 1 h). Phase A: a slow transfer. Phase B: a fast transfer and a standby silent for more than twice the
+    deadline before it commits (the load of a large copy: after the transfer the standby sends nothing until its first
+    repl_sync_wal). The throttle (8 KB/s) makes the seed several times the deadline: at 16 KB/s against 20 s the
+    seed of this data set took 21.7 s, under twice the deadline (E2E 49987590508: precondition not met). The standby is silent on the control connection while it receives, so without the fix the
+    master ends the session at the deadline and the seed starts over. -/
+private def t12 : IO TestResult := do
+  let c := ctx "t12-seed-longer-than-the-session-read-deadline"
+  if !(← waitFollowing "the standby following" 300) then return .fail "the standby is not following"
+  if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions")
+  let deadlineMs : Nat := 10000
+  discard <| sx "printf 'snapshot_bwlimit_kbps = 8\\n' > /data/conf.extra"
+  discard <| restartStandby
+  if !(← waitFollowing "the standby following with the throttle" 300) then
+    discard <| sx "rm -f /data/conf.extra"
+    return .fail "the standby did not follow after the restart with the throttle"
+  setSessionRead (some deadlineMs)
+  let seed0 ← seedCount 0
+  let recv0 ← logCount "snapshot bootstrap: receiving"
+  let ends0 ← sessionEnds
+  let t0 ← IO.monoMsNow
+  discard <| forceReseed [0]
+  let done ← waitForCondition "the throttled seed completes and the standby follows" 900 do
+    return (← following 0) && (← seedCount 0) > seed0
+  let took := (← IO.monoMsNow) - t0
+  let ends1 ← sessionEnds
+  let recv1 ← logCount "snapshot bootstrap: receiving"
+  setSessionRead none
+  discard <| sx "rm -f /data/conf.extra"
+  discard <| restartStandby
+  if !done then
+    return .fail s!"the seed did not complete (status {(← status 0).getD "none"}); session ends in the masters' logs {ends0} -> {ends1}, receive attempts {recv1 - recv0}"
+  if took < 2 * deadlineMs then
+    return .fail (notSetUp s!"the seed took {took} ms, not longer than the {deadlineMs} ms read deadline twice: nothing was proved")
+  c.event s!"the seed took {took} ms against a {deadlineMs} ms read deadline"
+  if recv1 - recv0 != 1 then
+    return .fail s!"the snapshot was attempted {recv1 - recv0} times (expected 1: the seed must not start over)"
+  if ends1 != ends0 then
+    return .fail s!"a master logged {ends1 - ends0} session end(s) (\"the connection ended\") while the snapshot was received"
+  if !(← waitFollowing "the standby following again" 300) then return .fail "the standby did not follow after the throttle was lifted"
+  -- phase B: a SHORT transfer (no throttle) followed by a silent standby (the commit is held before the lock,
+  -- where the standby has asked its last pre-commit request and says nothing until the load is done) for longer
+  -- than twice the deadline: transfer + load exceed the deadline, the transfer alone does not
+  if !(← waitCaughtUp 180) then return .fail (notSetUp "the standby is not at the masters' positions (phase B)")
+  setSessionRead (some deadlineMs)
+  let seedB ← seedCount 0
+  let recvB ← logCount "snapshot bootstrap: receiving"
+  let endsB ← sessionEnds
+  discard <| sx "rm -f /data/barrier.reached.*; printf 'before_lock\\n' > /data/barrier"
+  let tB ← IO.monoMsNow
+  discard <| forceReseed [0]
+  let heldB ← waitForCondition "the transferred copy waits before its commit" 300 do
+    match ← sx "[ -f /data/barrier.reached.before_lock ] && echo yes || echo no" with
+    | .ok o => return containsSubstr o "yes"
+    | .error _ => return false
+  let transferMs := (← IO.monoMsNow) - tB
+  if !heldB then
+    discard <| sx "rm -f /data/barrier"
+    setSessionRead none
+    return .fail (notSetUp "the commit never reached the barrier (phase B)")
+  if transferMs >= deadlineMs then
+    discard <| sx "rm -f /data/barrier"
+    setSessionRead none
+    return .fail (notSetUp s!"the transfer alone took {transferMs} ms, not under the {deadlineMs} ms read deadline: transfer + load would prove nothing")
+  -- the load: silent for more than twice the deadline
+  IO.sleep (UInt32.ofNat (2 * deadlineMs + 5000))
+  let waitedMs := (← IO.monoMsNow) - tB
+  discard <| sx "rm -f /data/barrier"
+  let doneB ← waitForCondition "the seed completes after the slow load and the standby follows" 300 do
+    return (← following 0) && (← seedCount 0) > seedB
+  let endsB1 ← sessionEnds
+  let recvB1 ← logCount "snapshot bootstrap: receiving"
+  setSessionRead none
+  if !doneB then
+    return .fail s!"the seed did not complete after a {waitedMs} ms silent load (status {(← status 0).getD "none"}); session ends {endsB} -> {endsB1}, receive attempts {recvB1 - recvB}"
+  c.event s!"transfer {transferMs} ms, silent load until {waitedMs} ms, against a {deadlineMs} ms read deadline"
+  if recvB1 - recvB != 1 then
+    return .fail s!"the snapshot was attempted {recvB1 - recvB} times (expected 1: a silent load must not restart the seed)"
+  if endsB1 != endsB then
+    return .fail s!"a master logged {endsB1 - endsB} session end(s) (\"the connection ended\") while the standby loaded the copy"
+  if !(← waitFollowing "the standby following after the slow load" 300) then return .fail "the standby did not follow after the slow load"
+  verifyEqual c [] >>= fun | some why => return .fail why | none => return .pass
 
 def onFailureDial : IO Unit := do
   dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
@@ -1032,7 +1272,9 @@ def suite : TestSuite := {
     { name := "T8: the commit barrier: a hello adopted before the critical section drops the commit (copy, cursor, state unchanged); a hello during it waits for the commit to finish", run := watched false t8 },
     { name := "T9: duplicate snapshot connections of one attempt: one accepted, one refused; a late connection of the previous attempt is refused and changes nothing", run := watched false t9 },
     { name := "T10: a connection from outside allow_from and a hello of another cluster are refused; the standby is adopted again when restored", run := watched false t10 },
-    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 }
+    { name := "T11: dial: [] in the CR stops the connections without recreating a pod; restoring it is adopted again and the standby catches up", run := watched false t11 },
+    { name := "T12: a seed longer than the control connection's read deadline (shortened by a seam) completes: one snapshot attempt, no session end on the master, the standby follows; also across a silent load after a short transfer", run := watched false t12 },
+    { name := "T13: a throttled seed shows its progress on both sides: the master's live sent bytes grow while snapshot_active is 1, the standby's seed_stage is transfer with growing received bytes, the later stages only move forward and both sides are back to 0 / none at the end", run := watched false t13 }
   ]
 }
 

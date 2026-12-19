@@ -49,6 +49,7 @@ stats::stats():
 		_get_hits(0),
 		_get_misses(0),
 		_proxy_write_dropped(0),
+		_connections_refused(0),
 		_requests_in_progress(0),
 		_client_requests(0),
 		_writes_waiting_for_master(0),
@@ -219,6 +220,7 @@ uint64_t stats::get_cmd_set()											{ return this->_cmd_set.fetch(); }
 uint64_t stats::get_get_hits()											{ return this->_get_hits.fetch(); }
 uint64_t stats::get_get_misses()										{ return this->_get_misses.fetch(); }
 uint64_t stats::get_proxy_write_dropped()					{ return this->_proxy_write_dropped.fetch(); }
+uint64_t stats::get_connections_refused()					{ return this->_connections_refused.fetch(); }
 uint64_t stats::get_reconstruction_started()			{ return this->_reconstruction_started.fetch(); }
 
 static const char* _reconstruction_state_name(int s) {

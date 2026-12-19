@@ -66,6 +66,7 @@ noinst_LTLIBRARIES =	\
 	test_metrics_formatter.la	\
 	test_thread_pool.la	\
 	test_time_util.la \
+	test_connection_limit.la \
 	test_util.la	\
 	test_file_coordinator.la \
 	test_time_watcher.la	\
@@ -75,7 +76,7 @@ if ENABLE_KYOTOCABINET
 noinst_LTLIBRARIES += test_storage_kch.la
 endif
 if ENABLE_ROCKSDB
-noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la
+noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la test_seed_wal_spool.la
 endif
 if ENABLE_ZOOKEEPER
 noinst_LTLIBRARIES += test_zookeeper_coordinator.la test_zookeeper_lock.la
@@ -115,6 +116,7 @@ endif
 if ENABLE_ROCKSDB
 test_storage_rocksdb_la_SOURCES	= test_storage_rocksdb.cc common_storage_tests.cc connection_iostream.cc mock_storage.cc
 test_wal_standby_la_SOURCES	= test_wal_standby.cc connection_iostream.cc
+test_seed_wal_spool_la_SOURCES	= test_seed_wal_spool.cc connection_iostream.cc
 test_op_history_la_SOURCES	= test_op_history.cc connection_iostream.cc mock_cluster.cc
 endif
 test_key_resolver_modular_la_SOURCES	= test_key_resolver_modular.cc
@@ -174,6 +176,7 @@ test_op_version_la_SOURCES	= test_op_version.cc connection_iostream.cc
 test_metrics_formatter_la_SOURCES	= test_metrics_formatter.cc
 test_thread_pool_la_SOURCES	= test_thread_pool.cc
 test_time_util_la_SOURCES	= test_time_util.cc
+test_connection_limit_la_SOURCES	= test_connection_limit.cc
 test_util_la_SOURCES	= test_util.cc
 test_file_coordinator_la_SOURCES	= test_file_coordinator.cc
 test_time_watcher_la_SOURCES	= test_time_watcher.cc

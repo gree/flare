@@ -163,6 +163,7 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 	_send_stat("bytes"								, stats_object->get_bytes(st));
 	_send_stat("curr_connections" 		, stats_object->get_curr_connections(req_tp, other_tp));
 	_send_stat("total_connections"		, stats_object->get_total_connections());
+	_send_stat("connections_refused"	, stats_object->get_connections_refused());
 	_send_stat("connection_structures", stats_object->get_connection_structures());
 	_send_stat("cmd_get"							, stats_object->get_cmd_get());
 	_send_stat("cmd_set"							, stats_object->get_cmd_set());

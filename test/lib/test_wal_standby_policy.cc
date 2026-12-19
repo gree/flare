@@ -1197,6 +1197,143 @@ namespace test_wal_standby_policy {
 		cut_remove_path(dir.c_str(), NULL);
 	}
 
+	// {{{ a restart during the FIRST seed resumes it (no seed was ever proven in this directory)
+	seed_gate gate_proven(bool latch_set, bool ever_proven, bool reset = false) {
+		seed_gate g;
+		g.latch_set = latch_set;
+		g.copy_empty = false;		// a partial restore: the database is not empty
+		g.ever_proven = ever_proven;
+		g.reset_requested = reset;
+		return g;
+	}
+
+	void test_never_proven_interrupted_snapshot_resumes() {
+		expect(act_reseed, "first_seed_resume", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), gate_proven(true, false)));
+		expect(act_reseed, "first_seed_resume", apply_seed_policy(verdict(act_reseed, "no_state"), gate_proven(true, false)));
+	}
+
+	void test_proven_interrupted_snapshot_holds() {
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), gate_proven(true, true)));
+		expect(act_hold, "cursor_below_seed", apply_seed_policy(verdict(act_reseed, "cursor_below_seed"), gate_proven(true, true)));
+		// the default gate is fail closed
+		cut_assert_true(seed_gate().ever_proven);
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), seed_gate()));
+	}
+
+	void test_user_reset_is_unchanged_by_ever_proven() {
+		expect(act_reseed, "user_reset", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), gate_proven(true, true, true)));
+		expect(act_reseed, "user_reset", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), gate_proven(true, false, true)));
+		// a verdict that is not a re-seed passes through
+		expect(act_hold, "x", apply_seed_policy(verdict(act_hold, "x"), gate_proven(true, false)));
+	}
+
+	void test_proven_record_round_trip_and_untrusted_forms() {
+		proven_record r;
+		r.partition = 2;
+		r.proven_unix = 1700000777;
+		proven_record got;
+		const string ok = format_proven(r);
+		cut_assert_equal_int(0, parse_proven(ok, got));
+		cut_assert_equal_int(2, got.partition);
+		cut_assert_equal_int(1700000777, static_cast<int>(got.proven_unix));
+		cut_assert_equal_int(-1, parse_proven(ok.substr(0, ok.size() - 1), got));
+		cut_assert_equal_int(-1, parse_proven("FLARE_STANDBY_PROVEN 1\npartition 2\nend\n", got));
+		cut_assert_equal_int(-1, parse_proven("", got));
+	}
+
+	void test_latch_format_2_and_the_old_format() {
+		latch_record l;
+		l.partition = 3;
+		l.first_seed_unix = 1700000000;
+		latch_record got;
+		cut_assert_equal_int(0, parse_latch(format_latch(l), got));
+		cut_assert_true(got.tracks_proven);
+		// an old build's latch reads, and is "unknown"
+		cut_assert_equal_int(0, parse_latch("FLARE_STANDBY_LATCH 1\npartition 3\nfirst_seed_unix 5\nend\n", got));
+		cut_assert_false(got.tracks_proven);
+		cut_assert_equal_int(-1, parse_latch("FLARE_STANDBY_LATCH 3\npartition 3\nfirst_seed_unix 5\nend\n", got));
+	}
+
+	void test_ever_proven_shows_never_only_when_it_can() {
+		latch_record l;
+		l.partition = 3;
+		const string v2 = format_latch(l);		// written by this directory's own first seed
+		// format 2 latch of the own first seed, no proven record, state not following: never proven
+		cut_assert_false(ever_proven(file_present, v2, 3, false, file_absent, true));
+		// the proven record is there (intact or not), or the state is following: proven
+		cut_assert_true(ever_proven(file_present, v2, 3, false, file_present, true));
+		cut_assert_true(ever_proven(file_present, v2, 3, true, file_absent, true));
+		// the proven record cannot be read (not ENOENT): unknown = proven (HOLD)
+		cut_assert_true(ever_proven(file_present, v2, 3, false, file_unknown, true));
+		// an unreadable latch, a latch that cannot be read at all, another partition's latch: unknown = proven (HOLD)
+		cut_assert_true(ever_proven(file_present, "garbage\n", 3, false, file_absent, true));
+		cut_assert_true(ever_proven(file_present, "", 3, false, file_absent, true));
+		cut_assert_true(ever_proven(file_unknown, "", 3, false, file_absent, true));
+		cut_assert_true(ever_proven(file_present, v2, 4, false, file_absent, true));
+		// the old format (an older build): unknown = proven (fail closed)
+		cut_assert_true(ever_proven(file_present, "FLARE_STANDBY_LATCH 1\npartition 3\nfirst_seed_unix 5\nend\n", 3, false, file_absent, true));
+		// a format 2 latch without the origin, or with an unknown origin: not the own first seed
+		cut_assert_true(ever_proven(file_present, "FLARE_STANDBY_LATCH 2\npartition 3\nfirst_seed_unix 5\nend\n", 3, false, file_absent, true));
+		cut_assert_true(ever_proven(file_present, "FLARE_STANDBY_LATCH 2\npartition 3\nfirst_seed_unix 5\norigin x\nend\n", 3, false, file_absent, true));
+		// a directory that predates the latch: it was seeded (state present, no latch); nothing started: not asked
+		cut_assert_true(ever_proven(file_absent, "", 3, false, file_absent, true));
+		cut_assert_false(ever_proven(file_absent, "", 3, false, file_absent, false));
+		cut_assert_true(ever_proven(file_absent, "", 3, true, file_absent, true));
+	}
+
+	// P1-2: a latch written to back-fill a directory that already had a state is never "never proven"
+	void test_backfilled_latch_is_proven_now_and_after_a_restart() {
+		latch_record b;
+		b.partition = 0;
+		b.own_first_seed = false;
+		const string backfill = format_latch(b);
+		latch_record got;
+		cut_assert_equal_int(0, parse_latch(backfill, got));
+		cut_assert_true(got.tracks_proven);
+		cut_assert_false(got.own_first_seed);
+		// start 1: no latch, state `seeding`
+		seed_gate g;
+		g.latch_set = latch_is_set(false, "", 0, true);
+		g.copy_empty = false;
+		g.ever_proven = ever_proven(file_absent, "", 0, false, file_absent, true);
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), g));
+		// a later restart: the backfilled latch is there
+		g.latch_set = latch_is_set(true, backfill, 0, true);
+		g.ever_proven = ever_proven(file_present, backfill, 0, false, file_absent, true);
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), g));
+	}
+
+	// P1-1: a proof file that cannot be read is not an absent one
+	void test_unreadable_proof_file_holds() {
+		latch_record l;
+		l.partition = 0;
+		const string latch = format_latch(l);
+		seed_gate g;
+		g.latch_set = latch_is_set(true, latch, 0, true);
+		g.copy_empty = false;
+		g.ever_proven = ever_proven(file_present, latch, 0, false, file_unknown, true);
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), g));
+		// the same directory with the proof file really absent resumes
+		g.ever_proven = ever_proven(file_present, latch, 0, false, file_absent, true);
+		expect(act_reseed, "first_seed_resume", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), g));
+	}
+
+	// a restart: what the second process reads off the disk decides
+	void test_restart_during_the_first_seed_and_after_it() {
+		latch_record l;
+		l.partition = 0;
+		const string latch = format_latch(l);
+		seed_gate g;
+		g.latch_set = latch_is_set(true, latch, 0, true);		// the state says seeding
+		g.copy_empty = false;
+		g.ever_proven = ever_proven(file_present, latch, 0, false, file_absent, true);
+		expect(act_reseed, "first_seed_resume", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), g));
+		// the seed was proven (STANDBY_PROVEN written); a later re-seed verdict holds
+		g.ever_proven = ever_proven(file_present, latch, 0, false, file_present, true);
+		expect(act_hold, "interrupted_snapshot", apply_seed_policy(verdict(act_reseed, "interrupted_snapshot"), g));
+	}
+	// }}}
+
 	void test_hold_record_round_trip() {
 		hold_record h;
 		h.partition = 2;
@@ -1374,6 +1511,134 @@ namespace test_wal_standby_policy {
 		cut_assert_equal_int(0, validate_config(c, err));
 		cut_assert_equal_int(0, parse_config("metrics_dir = prom\n" + base, c, err));
 		cut_assert_equal_int(-1, validate_config(c, err));
+	}
+	// }}}
+
+	// {{{ seed progress (stages, live numbers, the status line, the metrics)
+	// the stage sequence of a seed, with the live bytes of the transfer and the rate / time left derived from them
+	void test_seed_progress_stage_sequence() {
+		seed_progress p;
+		cut_assert_false(p.active());
+		p.set_stage("verify", 5);			// no seed running: a late callback does not start one
+		cut_assert_false(p.active());
+		p.begin(100);
+		cut_assert_equal_string("transfer", p.stage.c_str());
+		cppcut_assert_equal((int64_t)100, p.started_unix);
+		p.note_bytes(0, 1000000, 100);
+		p.note_bytes(2000000 / 4, 1000000, 110);		// 500 kB in 10 s
+		cppcut_assert_equal((uint64_t)500000, p.received);
+		cppcut_assert_equal((uint64_t)50000, p.rate_bps(110));
+		cppcut_assert_equal(50LL, p.percent());
+		cppcut_assert_equal(10LL, p.eta_seconds(110));		// 500 kB left at 50 kB/s
+		p.set_stage("verify", 130);
+		cut_assert_equal_string("verify", p.stage.c_str());
+		cppcut_assert_equal((int64_t)130, p.stage_started_unix);
+		cppcut_assert_equal((int64_t)100, p.started_unix);	// the seed's own start does not move
+		p.set_stage("verify", 140);						// the same stage again: its clock stays
+		cppcut_assert_equal((int64_t)130, p.stage_started_unix);
+		p.note_bytes(999, 5, 141);							// bytes are the transfer's: ignored after it
+		cppcut_assert_equal((uint64_t)500000, p.received);
+		const char* const rest[] = { "restore", "count", "follow-catchup" };
+		for (int i = 0; i < 3; i++) {
+			p.set_stage(rest[i], 150 + i);
+			cut_assert_equal_string(rest[i], p.stage.c_str());
+			cppcut_assert_equal((int64_t)(150 + i), p.stage_started_unix);
+		}
+		p.end();
+		cut_assert_false(p.active());
+		cppcut_assert_equal((uint64_t)0, p.received);
+		cppcut_assert_equal((uint64_t)0, p.total);
+		cppcut_assert_equal((int64_t)0, p.started_unix);
+	}
+
+	// a failed transfer resets the live numbers; the next seed starts from zero
+	void test_seed_progress_failed_transfer_resets_the_live_numbers() {
+		seed_progress p;
+		p.begin(10);
+		p.note_bytes(300, 1000, 11);
+		p.note_bytes(600, 1000, 12);
+		cppcut_assert_equal((uint64_t)600, p.received);
+		p.end();
+		cut_assert_equal_string("", p.stage.c_str());
+		cppcut_assert_equal((uint64_t)0, p.received);
+		cppcut_assert_equal((uint64_t)0, p.total);
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(13));
+		p.begin(20);
+		cppcut_assert_equal((uint64_t)0, p.received);
+		cppcut_assert_equal(0, (int)p.samples.size());
+		cppcut_assert_equal(-1LL, p.percent());			// the total is not named yet
+		cppcut_assert_equal(-1LL, p.eta_seconds(20));
+	}
+
+	// the rate looks at the last minute only
+	void test_seed_progress_rate_is_over_the_last_minute() {
+		seed_progress p;
+		p.begin(0);
+		p.note_bytes(0, 0, 0);
+		p.note_bytes(6000000, 0, 60);		// 100 kB/s for the first minute
+		for (int t = 61; t <= 120; t++) {
+			p.note_bytes(6000000 + (uint64_t)(t - 60) * 10000, 0, t);		// then 10 kB/s
+		}
+		cppcut_assert_equal((uint64_t)10000, p.rate_bps(120));
+		cppcut_assert_operator((size_t)70, >, p.samples.size());		// the window is kept, not the whole history
+	}
+
+	// a transfer that stops: the rate falls while it is stalled inside the window and is 0 (ETA unknown) once the
+	// last sample is older than the window, without any new sample
+	void test_seed_progress_rate_and_eta_after_a_stall() {
+		seed_progress p;
+		p.begin(0);
+		p.note_bytes(0, 1000000, 10);
+		p.note_bytes(1000, 1000000, 11);
+		cppcut_assert_equal((uint64_t)1000, p.rate_bps(11));
+		cppcut_assert_operator(0LL, <, p.eta_seconds(11));
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(1000));		// stalled for ~16 min: no rate
+		cppcut_assert_equal(-1LL, p.eta_seconds(1000));			// and no ETA
+		cppcut_assert_equal((uint64_t)0, p.rate_bps(72));		// 61 s after the last sample
+		cppcut_assert_equal(-1LL, p.eta_seconds(72));
+		cppcut_assert_equal((uint64_t)100, p.rate_bps(20));		// stalled 9 s: 1000 bytes over 10 s, falling
+		cppcut_assert_equal((uint64_t)20, p.rate_bps(60));		// 1000 bytes over 50 s
+	}
+
+	void test_status_line_seed_fields() {
+		partition_status s;
+		s.partition = 1;
+		const string idle = format_status(s, 500);
+		cut_assert_not_null(strstr(idle.c_str(), " seed_stage=none seed_received_bytes=0 seed_total_bytes=0 seed_started_unix=0 seed_stage_started_unix=0 seed_percent=-1 seed_rate_mb_s=0.0 seed_eta_seconds=-1"));
+		s.seed.begin(100);
+		s.seed.note_bytes(0, 209715200ULL, 190);
+		s.seed.note_bytes(104857600ULL, 209715200ULL, 200);		// 10 MiB/s
+		const string line = format_status(s, 200);
+		cut_assert_not_null(strstr(line.c_str(), " seed_stage=transfer seed_received_bytes=104857600 seed_total_bytes=209715200 "
+			"seed_started_unix=100 seed_stage_started_unix=100 seed_percent=50 seed_rate_mb_s=10.0 seed_eta_seconds=10"));
+		cut_assert_null(strchr(line.c_str(), '\n'));
+		s.seed.set_stage("count", 300);
+		const string c = format_status(s, 310);
+		cut_assert_not_null(strstr(c.c_str(), " seed_stage=count "));
+		cut_assert_not_null(strstr(c.c_str(), "seed_stage_started_unix=300 "));
+		cut_assert_not_null(strstr(c.c_str(), "seed_rate_mb_s=0.0 seed_eta_seconds=-1"));		// no rate outside the transfer
+	}
+
+	void test_metrics_seed_series() {
+		partition_status s;
+		s.partition = 2;
+		string m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_received_bytes{partition=\"2\"} 0\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"none\"} 1\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"transfer\"} 0\n"));
+		s.seed.begin(900);
+		s.seed.note_bytes(4096, 8192, 950);
+		m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_received_bytes{partition=\"2\"} 4096\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_total_bytes{partition=\"2\"} 8192\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_started_seconds{partition=\"2\"} 900\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage_started_seconds{partition=\"2\"} 900\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"transfer\"} 1\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"none\"} 0\n"));
+		s.seed.set_stage("restore", 960);
+		m = format_metrics(s, 1000);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage{partition=\"2\",stage=\"restore\"} 1\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage_started_seconds{partition=\"2\"} 960\n"));
 	}
 	// }}}
 }

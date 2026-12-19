@@ -30,6 +30,7 @@
 #include <handler_wal_follower.h>
 #include <op_repl_sync_wal.h>
 #include <op_repl_snapshot.h>
+#include <external_follower.h>
 #include <connection_tcp.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -64,6 +65,8 @@
 #include <fstream>
 #include <iterator>
 #include <algorithm>
+#include <map>
+#include <vector>
 
 using namespace std;
 
@@ -74,6 +77,9 @@ namespace test_storage_rocksdb
 
 	void setup()
 	{
+		// the armed durable-count paths stay tested; rc82 itself refuses to arm (see
+		// test_rc81_compat_*), so the tests of those paths allow it explicitly
+		storage_rocksdb::set_allow_durable_count_arm_for_test(true);
 		stats_object = new stats();
 		stats_object->update_timestamp();
 		const char *db_dir;
@@ -544,8 +550,10 @@ void test_metadata_rows_minus_tombstones_is_not_the_live_count() {
 	}
 	for (size_t i = 0; i < h.size(); i++) db->DestroyColumnFamilyHandle(h[i]);
 	delete db;
-	cut_assert_equal_int(2, meta_rows);		// "b" (removed locally) and the tombstone
-	cut_assert_operator(meta_rows - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
+	// "b" (removed locally), the tombstone, and the clean-close count record (kept in this family
+	// since rc81 rollback compatibility)
+	cut_assert_equal_int(3, meta_rows);
+	cut_assert_operator(meta_rows - 1 - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
 	cut_remove_path(dir, NULL);
 }
 
@@ -672,6 +680,280 @@ void test_wal_default_bound_serves_the_live_wal() {
 	vector<pair<uint64_t, rocksdb::WriteBatch> > again;
 	cut_assert_equal_int(0, s->get_updates_since(first + 1, again, 0, 0));
 	cut_assert_operator(again.size(), >=, static_cast<size_t>(3000));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// A follower's poll continues a kept WAL iterator (tail_reuse) instead of
+// reading the live WAL from its first byte: what it returns is the same as the
+// fresh read, poll after poll, with the follower's position moving as it applies.
+// Two reads of the same position are made one after the other while the node
+// may still write on its own (a background batch lands between them): they
+// agree when one is a prefix of the other (a few batches longer, never different).
+static bool same_updates(const vector<pair<uint64_t, rocksdb::WriteBatch> >& a, const vector<pair<uint64_t, rocksdb::WriteBatch> >& b) {
+	const size_t n = a.size() < b.size() ? a.size() : b.size();
+	const size_t longer = a.size() < b.size() ? b.size() : a.size();
+	if (longer - n > 4) {
+		return false;
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].first != b[i].first || a[i].second.Data() != b[i].second.Data()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static uint64_t last_seq_of(const vector<pair<uint64_t, rocksdb::WriteBatch> >& u) {
+	return u.back().first + u.back().second.Count() - 1;
+}
+
+void test_wal_tail_reuse_returns_what_a_fresh_read_returns() {
+	const char dir[] = "tmp_rocksdb_wal_tail_reuse";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(500, 'v');
+	for (int i = 0; i < 50; i++) {
+		cut_assert_equal_int(0, storage_set_string(s, "tail_pre", value));
+	}
+	uint64_t lsn = s->get_latest_sequence_number();
+	for (int round = 0; round < 30; round++) {
+		const int writes = round % 4;		// 0 writes: nothing new at all
+		for (int i = 0; i < writes; i++) {
+			char key[32];
+			snprintf(key, sizeof(key), "tail_%d_%d", round, i);
+			cut_assert_equal_int(0, storage_set_string(s, key, value));
+		}
+		vector<pair<uint64_t, rocksdb::WriteBatch> > kept, fresh;
+		bool more_k = false, more_f = false;
+		const bool ask = s->get_latest_sequence_number() > lsn;
+		if (!ask) {
+			continue;		// the server answers an up-to-date follower without a read
+		}
+		cut_assert_equal_int(0, s->get_updates_since(lsn, kept, 0, 0, &more_k, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 0, 0, &more_f, lsn));
+		cut_assert_true(same_updates(kept, fresh));
+		cut_assert_equal_int(more_f, more_k);
+		cut_assert_operator(kept.size(), >, static_cast<size_t>(0));
+		lsn = last_seq_of(kept);
+	}
+	// the first poll was a fresh read, the rest continued it
+	cut_assert_operator(s->wal_tail_reused_for_test(), >=, static_cast<uint64_t>(15));
+	cut_assert_operator(s->wal_tail_fresh_for_test(), <=, static_cast<uint64_t>(2));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// slices bounded by max_batches: the iterator stands on a batch a slice did not take
+void test_wal_tail_reuse_across_bounded_slices() {
+	const char dir[] = "tmp_rocksdb_wal_tail_slices";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(500, 'v');
+	uint64_t lsn = s->get_latest_sequence_number();
+	const uint64_t start = lsn;
+	for (int i = 0; i < 40; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "slice_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	vector<pair<uint64_t, rocksdb::WriteBatch> > all;
+	cut_assert_equal_int(0, s->get_updates_since(start, all, 0, 0, NULL, start));
+	cut_assert_operator(all.size(), >=, static_cast<size_t>(40));
+	vector<pair<uint64_t, rocksdb::WriteBatch> > got;
+	int polls = 0;
+	for (;;) {
+		vector<pair<uint64_t, rocksdb::WriteBatch> > slice, fresh;
+		bool more = false, more_f = false;
+		cut_assert_equal_int(0, s->get_updates_since(lsn, slice, 3, 0, &more, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 3, 0, &more_f, lsn));
+		cut_assert_true(same_updates(slice, fresh));
+		cut_assert_equal_int(more_f, more);
+		polls++;
+		for (size_t i = 0; i < slice.size(); i++) {
+			got.push_back(make_pair(slice[i].first, slice[i].second));
+		}
+		if (slice.empty()) {
+			break;
+		}
+		lsn = last_seq_of(slice);
+		if (!more) {
+			break;
+		}
+	}
+	cut_assert_true(same_updates(got, all));
+	cut_assert_operator(polls, >=, 10);
+	cut_assert_operator(s->wal_tail_reused_for_test(), >=, static_cast<uint64_t>(polls - 2));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// slices bounded by max_bytes (a slice stops on a batch it did not take: the iterator gave that batch
+// up, so it is not kept) with values like a web load's 6 KB ones
+void test_wal_tail_reuse_across_byte_bounded_slices() {
+	const char dir[] = "tmp_rocksdb_wal_tail_bytes";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(6000, 'v');
+	uint64_t lsn = s->get_latest_sequence_number();
+	for (int i = 0; i < 60; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "bytes_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	size_t total = 0;
+	for (int polls = 0; polls < 100; polls++) {
+		vector<pair<uint64_t, rocksdb::WriteBatch> > slice, fresh;
+		bool more = false, more_f = false;
+		cut_assert_equal_int(0, s->get_updates_since(lsn, slice, 0, 20000, &more, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 0, 20000, &more_f, lsn));
+		cut_assert_true(same_updates(slice, fresh));
+		cut_assert_equal_int(more_f, more);
+		if (slice.empty()) {
+			break;
+		}
+		total += slice.size();
+		lsn = last_seq_of(slice);
+		if (!more) {
+			// a write in between, the follower's next poll
+			cut_assert_equal_int(0, storage_set_string(s, "bytes_more", value));
+		}
+	}
+	cut_assert_operator(total, >=, static_cast<size_t>(60));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// the live WAL switches files between two polls: a kept iterator holds the files it was made
+// with, finds nothing, and is not believed (the read is made again)
+void test_wal_tail_reuse_survives_a_wal_switch() {
+	const char dir[] = "tmp_rocksdb_wal_tail_switch";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 1, 2, 86400, 1024);
+	s->set_max_total_wal_size_mb(1);
+	cut_assert_equal_int(0, s->open());
+	const string value(1000, 'v');
+	cut_assert_equal_int(0, storage_set_string(s, "sw_first", value));
+	uint64_t lsn = s->get_latest_sequence_number();
+	vector<pair<uint64_t, rocksdb::WriteBatch> > first;
+	cut_assert_equal_int(0, s->get_updates_since(lsn - 1, first, 0, 0, NULL, lsn - 1, 0, NULL, true));
+	lsn = s->get_latest_sequence_number();
+	int mismatches = 0;
+	for (int round = 0; round < 12; round++) {
+		// ~0.6 MB a round: the 1 MB bound is passed every other round
+		for (int i = 0; i < 600; i++) {
+			char key[32];
+			snprintf(key, sizeof(key), "sw_%d_%d", round, i);
+			cut_assert_equal_int(0, storage_set_string(s, key, value));
+		}
+		usleep(100 * 1000);
+		vector<pair<uint64_t, rocksdb::WriteBatch> > kept, fresh;
+		cut_assert_equal_int(0, s->get_updates_since(lsn, kept, 0, 0, NULL, lsn, 0, NULL, true));
+		cut_assert_equal_int(0, s->get_updates_since(lsn, fresh, 0, 0, NULL, lsn));
+		if (!same_updates(kept, fresh)) {
+			mismatches++;
+		}
+		cut_assert_operator(kept.size(), >, static_cast<size_t>(0));
+		lsn = last_seq_of(kept);
+	}
+	cut_assert_equal_int(0, mismatches);
+	cut_assert_operator(s->get_latest_sequence_number() - lsn, <=, static_cast<uint64_t>(4));
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+// a request that is not the kept position, and a handle that is closed and opened again
+// a kept iterator is released after the idle limit with NO further poll, and
+// the WAL it held is then purgeable
+void test_wal_tail_idle_iterator_is_released_without_a_poll() {
+	const char dir[] = "tmp_rocksdb_wal_tail_idle";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(500, 'v');
+	for (int i = 0; i < 20; i++) {
+		cut_assert_equal_int(0, storage_set_string(s, "idle_pre", value));
+	}
+	uint64_t lsn = s->get_latest_sequence_number();
+	cut_assert_equal_int(0, storage_set_string(s, "idle_a", value));
+	vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+	bool more = false;
+	cut_assert_equal_int(0, s->get_updates_since(lsn, u, 0, 0, &more, lsn, 0, NULL, true));
+	cut_assert_operator(u.size(), >, static_cast<size_t>(0));
+	cut_assert_equal_int(1, static_cast<int>(s->wal_tail_kept_for_test()));
+	// within the limit: the sweep keeps it
+	cut_assert_equal_int(0, static_cast<int>(s->wal_tail_sweep_for_test()));
+	cut_assert_equal_int(1, static_cast<int>(s->wal_tail_kept_for_test()));
+	// past the limit, no poll: the periodic tick releases it
+	s->set_wal_tail_idle_ms_for_test(50);
+	usleep(120 * 1000);
+	s->wal_pin_tick(0);
+	cut_assert_equal_int(0, static_cast<int>(s->wal_tail_kept_for_test()));
+	// nothing holds the WAL any more (the kept count is the pinned-iterator count),
+	// and the next poll of that position reads with a fresh iterator
+	const uint64_t fresh = s->wal_tail_fresh_for_test();
+	lsn = last_seq_of(u);
+	cut_assert_equal_int(0, storage_set_string(s, "idle_b", value));
+	u.clear();
+	cut_assert_equal_int(0, s->get_updates_since(lsn, u, 0, 0, &more, lsn, 0, NULL, true));
+	cut_assert_operator(u.size(), >, static_cast<size_t>(0));
+	cut_assert_equal_int(static_cast<int>(fresh + 1), static_cast<int>(s->wal_tail_fresh_for_test()));
+	cut_assert_equal_int(0, s->close());
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+void test_wal_tail_reuse_only_for_the_exact_position() {
+	const char dir[] = "tmp_rocksdb_wal_tail_exact";
+	mkdir(dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	const string value(200, 'v');
+	const uint64_t start = s->get_latest_sequence_number();
+	for (int i = 0; i < 20; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "ex_%d", i);
+		cut_assert_equal_int(0, storage_set_string(s, key, value));
+	}
+	vector<pair<uint64_t, rocksdb::WriteBatch> > a;
+	cut_assert_equal_int(0, s->get_updates_since(start, a, 0, 0, NULL, start, 0, NULL, true));
+	cut_assert_operator(a.size(), >=, static_cast<size_t>(20));
+	const uint64_t end = last_seq_of(a);
+	// an older position (a follower that did not get the slice): the batches again, from a fresh read
+	vector<pair<uint64_t, rocksdb::WriteBatch> > again, fresh;
+	cut_assert_equal_int(0, s->get_updates_since(start, again, 0, 0, NULL, start, 0, NULL, true));
+	cut_assert_equal_int(0, s->get_updates_since(start, fresh, 0, 0, NULL, start));
+	cut_assert_true(same_updates(again, fresh));
+	cut_assert_operator(again.size(), >=, static_cast<size_t>(20));
+	// no applied_through: the batch holding the position is returned too, never from a kept iterator
+	vector<pair<uint64_t, rocksdb::WriteBatch> > with_holder, fresh_holder;
+	cut_assert_equal_int(0, s->get_updates_since(end, with_holder, 0, 0, NULL, 0, 0, NULL, true));
+	cut_assert_equal_int(0, s->get_updates_since(end, fresh_holder, 0, 0, NULL, 0));
+	cut_assert_true(same_updates(with_holder, fresh_holder));
+	cut_assert_operator(with_holder.size(), >=, static_cast<size_t>(1));
+	cut_assert_operator(with_holder.size(), <=, static_cast<size_t>(3));
+	cut_assert_operator(with_holder.front().first, <=, end);
+	cut_assert_operator(with_holder.front().first + with_holder.front().second.Count() - 1, >=, end);
+	// reopen: no kept iterator of the old handle is used
+	s->close();
+	delete s;
+	s = new storage_rocksdb(dir, 32, 4, 16, 64, 3, 86400, 1024);
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_int(0, storage_set_string(s, "ex_after", value));
+	vector<pair<uint64_t, rocksdb::WriteBatch> > after, after_fresh;
+	cut_assert_equal_int(0, s->get_updates_since(end, after, 0, 0, NULL, end, 0, NULL, true));
+	cut_assert_equal_int(0, s->get_updates_since(end, after_fresh, 0, 0, NULL, end));
+	cut_assert_true(same_updates(after, after_fresh));
+	cut_assert_operator(after.size(), >=, static_cast<size_t>(1));
+	cut_assert_operator(after.front().first, >, end);
 	s->close();
 	delete s;
 	cut_remove_path(dir, NULL);
@@ -8352,6 +8634,183 @@ void test_reseed_serve_ends_when_the_receiver_stops_reading() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
+namespace {
+	struct live_serve_run {
+		serve_op* op;
+		volatile bool done;
+		int result;
+		pthread_t th;
+		static void* run(void* a) {
+			live_serve_run* self = static_cast<live_serve_run*>(a);
+			self->result = self->op->_run_server();
+			self->done = true;
+			return NULL;
+		}
+	};
+	struct live_client_run {
+		op_repl_snapshot* op;
+		volatile bool done;
+		int result;
+		pthread_t th;
+		static void* run(void* a) {
+			live_client_run* self = static_cast<live_client_run*>(a);
+			self->result = self->op->run_client();
+			self->done = true;
+			return NULL;
+		}
+	};
+	volatile uint64_t g_live_got = 0;
+	volatile uint64_t g_live_total = 0;
+	std::vector<std::string> g_live_stages;
+	void live_progress(uint64_t got, uint64_t total) {
+		g_live_got = got;
+		g_live_total = total;
+	}
+	void live_stage(const char* n) {
+		g_live_stages.push_back(n);
+	}
+}
+
+// The live numbers of a throttled transfer to an EXTERNAL follower: the master's sent bytes move between two
+// samples while the serve is active (total = the checkpoint's size, started set), the receiver's progress
+// follows with the total named in the header, the stages after the transfer are told in order, and the live
+// numbers are back to zero when the serve ends (snapshot_bytes then holds the transfer).
+void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* dest = make_rocksdb(wal_slave_dir);
+	// a failed assertion leaves the test at once: the two storages (their LOCKs, the directories) and the
+	// process-wide registry must not stay behind (the serve tests after this one hung on them)
+	struct cleanup {
+		storage_rocksdb*& a;
+		storage_rocksdb*& b;
+		cleanup(storage_rocksdb*& x, storage_rocksdb*& y) : a(x), b(y) {}
+		~cleanup() {
+			external_follower_registry::instance().reset();
+			drop_rocksdb(b, wal_slave_dir);
+			drop_rocksdb(a, wal_master_dir);
+		}
+	} cleanup_on_exit(dest, m);
+	fill_incompressible(m, 4);
+	external_follower_registry& efr = external_follower_registry::instance();
+	external_follower_registry::config ec;
+	ec.peers.insert("127.0.0.1");
+	ec.snapshot_bwlimit_kbps = 1024;		// ~1 MB/s, charged for the CRC pass and the stream: seconds; a step is 256 KiB (limit / 4), a CRC pass of the 4 MB lasts ~4 s, so the once-a-second reports fall inside it
+	efr.configure(ec);
+	efr.note_master(true);
+	serve_pair sp;
+	cut_assert_operator(sp.afd, >=, 0);
+	shared_connection sc(new connection_tcp(sp.afd, sp.addr));
+	serve_op* sop = new serve_op(sc, m);
+	live_serve_run sr;
+	sr.op = sop;
+	sr.done = false;
+	sr.result = 0;
+	string staging;
+	cut_assert_equal_int(0, dest->prepare_snapshot_staging(staging));
+	shared_connection cc(new connection_tcp(sp.cfd, sp.addr));
+	op_repl_snapshot* cop = new op_repl_snapshot(cc, dest);
+	cop->set_receive_dir(staging);
+	g_live_got = 0;
+	g_live_total = 0;
+	cop->set_progress(live_progress);
+	live_client_run cr;
+	cr.op = cop;
+	cr.done = false;
+	cr.result = 0;
+	cut_assert_equal_int(0, pthread_create(&sr.th, NULL, &live_serve_run::run, &sr));
+	cut_assert_equal_int(0, pthread_create(&cr.th, NULL, &live_client_run::run, &cr));
+	// sample the master's registry about every 400 ms while the serve runs
+	vector<uint64_t> sent;
+	vector<uint64_t> work;			// checked + sent
+	int in_crc_growth = 0;			// samples where only the CRC pass moved: sent flat, checked up
+	uint64_t prev_sent = 0, prev_checked = 0, checked_max = 0;
+	bool work_went_back = false, receiver_over_total = false;
+	uint64_t total_seen = 0, started_seen = 0;
+	bool active_seen = false;
+	const uint64_t t0 = serve_mono_ms();
+	while (!sr.done && serve_mono_ms() - t0 < 60000) {
+		vector<external_follower_registry::record> v = efr.get_records();
+		if (!v.empty() && v[0].snapshots_active > 0) {
+			active_seen = true;
+			if (v[0].snapshot_sent_bytes > 0) {
+				sent.push_back(v[0].snapshot_sent_bytes);
+			}
+			const uint64_t w = v[0].snapshot_checked_bytes + v[0].snapshot_sent_bytes;
+			if (!work.empty() && w < work.back()) {
+				work_went_back = true;		// asserted after the threads are joined
+			}
+			if (w > 0) work.push_back(w);
+			if (v[0].snapshot_sent_bytes == prev_sent && v[0].snapshot_checked_bytes > prev_checked) {
+				in_crc_growth++;
+			}
+			prev_sent = v[0].snapshot_sent_bytes;
+			prev_checked = v[0].snapshot_checked_bytes;
+			if (prev_checked > checked_max) checked_max = prev_checked;
+			if (v[0].snapshot_total_bytes > 0) total_seen = v[0].snapshot_total_bytes;
+			if (v[0].snapshot_started_unix > 0) started_seen = v[0].snapshot_started_unix;
+			// a sample of the receiver's side too: the live bytes never exceed what the header named
+			if (g_live_total != 0 && g_live_got > g_live_total) {
+				receiver_over_total = true;
+			}
+		}
+		usleep(400 * 1000);
+	}
+	const bool finished_in_time = sr.done;
+	pthread_join(sr.th, NULL);
+	pthread_join(cr.th, NULL);
+	delete sop;
+	cut_assert_false(work_went_back, cut_message("checked + sent went back within a transfer"));
+	cut_assert_false(receiver_over_total, cut_message("the receiver's live bytes exceeded the total its header named"));
+	cut_assert_true(finished_in_time, cut_message("the serve did not end within 60 s"));
+	cut_assert_equal_int(0, sr.result);
+	cut_assert_equal_int(0, cr.result);
+	cut_assert_true(active_seen);
+	// not set up when the transfer was too short to sample twice: never a pass by luck
+	cut_assert_operator((int)sent.size(), >=, 2, cut_message("the transfer was too short to sample twice (%d samples)", (int)sent.size()));
+	cut_assert_operator(sent.back(), >, sent.front());
+	for (size_t i = 1; i < sent.size(); i++) {
+		cut_assert_operator(sent[i], >=, sent[i - 1]);
+	}
+	cut_assert_operator(total_seen, >, (uint64_t)3 * 1024 * 1024);
+	cut_assert_operator(started_seen, >, (uint64_t)0);
+	// the live work moves inside a file's CRC pass too (nothing is sent then): at least two samples where only
+	// `checked` grew, and `checked` reaches the file sizes (the checkpoint's size) by the end
+	cut_assert_operator(in_crc_growth, >=, 2, cut_message("checked + sent did not move inside a CRC pass (%d samples)", in_crc_growth));
+	cut_assert_operator(work.size(), >=, (size_t)2);
+	cut_assert_operator(work.back(), >, work.front());
+	cut_assert_operator(checked_max, >, (uint64_t)0);
+	cut_assert_operator(checked_max, <=, total_seen);
+	cut_assert_operator(work.back(), <=, 2 * total_seen);
+	cut_assert_operator(sent.back(), <=, total_seen);
+	// the receiver: the header named the same total, the last progress is everything
+	cut_assert_equal_int((int)total_seen, (int)g_live_total);
+	cut_assert_equal_int((int)total_seen, (int)g_live_got);
+	// the serve ended: nothing in flight, the counter holds the transfer
+	vector<external_follower_registry::record> v = efr.get_records();
+	cut_assert_equal_int(1, (int)v.size());
+	cut_assert_equal_int(0, (int)v[0].snapshot_sent_bytes);
+	cut_assert_equal_int(0, (int)v[0].snapshot_checked_bytes);
+	cut_assert_equal_int(0, (int)v[0].snapshot_total_bytes);
+	cut_assert_equal_int(0, (int)v[0].snapshot_started_unix);
+	cut_assert_equal_int(1, (int)v[0].snapshot_count);
+	cut_assert_equal_int((int)total_seen, (int)v[0].snapshot_bytes);
+	// the stages after the transfer: verify, restore, count, in this order
+	g_live_stages.clear();
+	dest->set_install_stage_hook(live_stage);
+	string epoch, mid;
+	cut_assert_equal_int(0, dest->verify_staged_snapshot(staging, &epoch, &mid));
+	cut_assert_equal_int(0, dest->commit_staged_snapshot(staging, cop->get_received_seq()));
+	dest->set_install_stage_hook(boost::function<void (const char*)>());
+	delete cop;
+	cut_assert_equal_int(3, (int)g_live_stages.size());
+	cut_assert_equal_string("verify", g_live_stages[0].c_str());
+	cut_assert_equal_string("restore", g_live_stages[1].c_str());
+	cut_assert_equal_string("count", g_live_stages[2].c_str());
+	efr.reset();
+	drop_rocksdb(dest, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
 // (b) a SLOW but reading receiver: the whole serve takes several progress
 // windows and still completes — the bound is on progress, never on the
 // total time (a fixed short deadline would fail every large reseed).
@@ -8439,8 +8898,18 @@ namespace {
 		pthread_create(&sr.th, NULL, &serve_run::run, &sr);
 		string all;
 		char b[65536];
+		bool stalled = false;
 		const uint64_t t0 = serve_mono_ms();
 		while (serve_mono_ms() - t0 < 60000) {
+			// every wait is bounded: a stalled serve fails the test (-7) instead of hanging the suite
+			struct pollfd pfd;
+			pfd.fd = sp.cfd;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			if (poll(&pfd, 1, 5000) <= 0) {
+				stalled = true;
+				break;
+			}
 			ssize_t r = ::read(sp.cfd, b, sizeof(b));
 			if (r <= 0) break;
 			all.append(b, r);
@@ -8449,7 +8918,7 @@ namespace {
 		sp.close_peer();
 		pthread_join(sr.th, NULL);
 		delete op;
-		*result = sr.result;
+		*result = stalled ? -7 : sr.result;
 		return all;
 	}
 
@@ -10761,6 +11230,147 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		cut_remove_path(lc_raw_dir, NULL);
 	}
 
+	// ---- rc81 rollback compatibility ------------------------------------------------------
+	// rc81 (v0.1.0-rc81) opens this data dir and treats every default-family key that its own
+	// is_reserved_key does not list as a user key (count, dump, get, replication, truncate).
+	// This is that list, copied from rc81's storage_rocksdb.cc.
+	bool rc81_is_reserved_key(const string& key) {
+		static const char* const names[] = {
+			"__flare_repl_last_lsn", "__flare_repl_master_id", "__flare_repl_source_epoch",
+			"__flare_repl_source_epoch_reason", "__flare_repl_incarnation", "__flare_repl_restore_done",
+			"__flare_repl_rebuilt_from", "__flare_repl_rebuilt_from_suspended", "__flare_copy_id",
+			"__flare_bulk_chain", "__flare_bulk_pending", "__flare_partition_binding",
+			"__flare_restored_unverified", "__flare_repl_pending_history", "__flare_repl_continued",
+			"__flare_repl_continuation", "__flare_standby_continuation", "__flare_user_write_state"
+		};
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			if (key == names[i]) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// the keys of the default family of a CLOSED data dir that rc81 would show as user keys
+	// (the column families are listed, as rc81 does, and all but the default one ignored)
+	vector<string> rc81_visible_default_keys(const char* data_dir) {
+		const string dir_s = string(data_dir) + "/flare.rocksdb";
+		const char* dir = dir_s.c_str();
+		vector<string> names;
+		rocksdb::Options o;
+		cut_assert_true(rocksdb::DB::ListColumnFamilies(o, dir, &names).ok());
+		vector<rocksdb::ColumnFamilyDescriptor> cfs;
+		for (size_t i = 0; i < names.size(); i++) {
+			cfs.push_back(rocksdb::ColumnFamilyDescriptor(names[i], rocksdb::ColumnFamilyOptions()));
+		}
+		// rc81 opens only these two: any other family would make its open fail
+		cut_assert_true(names.size() <= 2);
+		for (size_t i = 0; i < names.size(); i++) {
+			cut_assert_true(names[i] == "default" || names[i] == "flare_repl_meta");
+		}
+		vector<rocksdb::ColumnFamilyHandle*> hs;
+		rocksdb::DB* db = NULL;
+		cut_assert_true(rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(), dir, cfs, &hs, &db).ok());
+		vector<string> visible;
+		rocksdb::Iterator* it = db->NewIterator(rocksdb::ReadOptions(), hs[0]);
+		for (it->SeekToFirst(); it->Valid(); it->Next()) {
+			if (!rc81_is_reserved_key(it->key().ToString())) {
+				visible.push_back(it->key().ToString());
+			}
+		}
+		delete it;
+		for (size_t i = 0; i < hs.size(); i++) {
+			db->DestroyColumnFamilyHandle(hs[i]);
+		}
+		delete db;
+		return visible;
+	}
+
+	void test_rc81_compat_close_leaves_no_rc82_key_in_the_data_family() {
+		const char dir[] = "tmp_rocksdb_rc81_compat";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb* s = make_rocksdb(dir);
+		const int n = 50;
+		for (int i = 0; i < n; i++) {
+			char k[32];
+			snprintf(k, sizeof(k), "k%d", i);
+			cut_assert_equal_int(0, storage_set_string(s, k, "v"));
+		}
+		drop_rocksdb_noremove(s);		// the clean close writes the count record
+		vector<string> v = rc81_visible_default_keys(dir);
+		cppcut_assert_equal(static_cast<size_t>(n), v.size());
+		for (size_t i = 0; i < v.size(); i++) {
+			cut_assert_equal_char('k', v[i][0]);
+		}
+		// and the record is still used by the next open (it moved, it did not go away)
+		s = make_rocksdb(dir);
+		cppcut_assert_equal(static_cast<uint64_t>(n), static_cast<uint64_t>(s->count()));
+		drop_rocksdb(s, dir);
+	}
+
+	void test_rc81_compat_handover_record_is_not_a_data_family_key() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-a", 5), out, res));
+		cut_assert_equal_int(0, f.s->history_discard_g("w-a", 5, "rollback", res));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		cut_assert_equal_string("discarded", snap.done_state.c_str());
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		vector<string> v = rc81_visible_default_keys(win_dir);
+		cppcut_assert_equal(static_cast<size_t>(0), v.size());
+		// the record survives the restart where it now lives
+		f.s = make_rocksdb(win_dir);
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		drop_rocksdb(f.s, win_dir);
+	}
+
+	void test_rc81_compat_open_removes_the_rc82_data_family_keys() {
+		const char dir[] = "tmp_rocksdb_rc81_compat_legacy";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb* s = make_rocksdb(dir);
+		cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+		cut_assert_equal_int(0, s->put_raw_for_test(storage_rocksdb::kLegacyHandoverDoneKey, "v1 h 1 committed e"));
+		cut_assert_equal_int(0, s->put_raw_for_test(storage_rocksdb::kLegacyCountRecordKey, "1 1 x"));
+		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kLegacyHandoverDoneKey));
+		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kLegacyCountRecordKey));
+		s->set_count_record_on_close_for_test(false);
+		drop_rocksdb_noremove(s);
+		cppcut_assert_equal(static_cast<size_t>(3), rc81_visible_default_keys(dir).size());	// a + the two legacy keys
+		s = make_rocksdb(dir);
+		s->set_count_record_on_close_for_test(false);
+		drop_rocksdb_noremove(s);
+		vector<string> v = rc81_visible_default_keys(dir);
+		cppcut_assert_equal(static_cast<size_t>(1), v.size());
+		cut_assert_equal_string("a", v[0].c_str());
+		cut_remove_path(dir, NULL);
+	}
+
+	void test_rc81_compat_durable_count_is_never_armed() {
+		const char dir[] = "tmp_rocksdb_rc81_compat_arm";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb::set_allow_durable_count_arm_for_test(false);
+		storage_rocksdb* s = make_rocksdb(dir);
+		string r;
+		cut_assert_equal_int(-1, s->durable_count_arm("v1:2:7:abc123", r));
+		cut_assert_equal_string("refused:rollback_compat", r.c_str());
+		cut_assert_false(s->durable_count_armed());
+		cut_assert_equal_string("off", s->durable_count_state().c_str());
+		drop_rocksdb_noremove(s);
+		// no marker family, no counter key, no armed file
+		vector<string> names;
+		cut_assert_true(rocksdb::DB::ListColumnFamilies(rocksdb::Options(), string(dir) + "/flare.rocksdb", &names).ok());
+		cppcut_assert_equal(static_cast<size_t>(2), names.size());
+		cut_assert_equal_int(-1, access((string(dir) + "/" + storage_rocksdb::kDurableCountArmedFile).c_str(), F_OK));
+		cut_remove_path(dir, NULL);
+	}
+
 	void test_live_count_counter_namespace_is_reserved() {
 		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_0"));
 		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_15"));
@@ -12277,6 +12887,199 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		}
 	}
 
+	// receive a checkpoint of `master` into `slave` the way the snapshot receivers do, passing the count the source
+	// states (read_checkpoint_count) after `tweak`; returns the scans the swap ran
+	uint64_t dc_swap_carried(storage_rocksdb* master, storage_rocksdb* slave, int64_t (*pick)(int64_t stated, bool ok)) {
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		uint64_t stated = 0;
+		const bool ok = master->read_checkpoint_count(cp_path, stated) == 0;
+		string staging;
+		cut_assert_equal_int(0, slave->prepare_snapshot_staging(staging));
+		cut_assert_equal_int(0, copy_dir_flat(cp_path, staging));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		const uint64_t scans0 = slave->live_count_scans_for_test();
+		cut_assert_equal_int(0, slave->swap_in_snapshot(staging, cp_seq, false, false, string(), pick(static_cast<int64_t>(stated), ok)));
+		return slave->live_count_scans_for_test() - scans0;
+	}
+	static int64_t dc_pick_stated(int64_t stated, bool ok) { return ok ? stated : -1; }
+	static int64_t dc_pick_none(int64_t, bool) { return -1; }
+	static int64_t dc_pick_wrong(int64_t stated, bool) { return stated + 1; }
+
+	// The count carried with a snapshot replaces the receiver's full key scan: used and equal to a scan, for an armed and
+	// an unarmed receiver; the repl_tombstones scan of the received (and dropped) metadata family is not run either.
+	void test_snapshot_carried_count_replaces_the_scan() {
+		for (int armed = 0; armed < 2; armed++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 80; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			cut_assert_equal_int(0, storage_remove_key(master, dc_k(3)));
+			storage_rocksdb* slave = armed ? dc_ready(wal_slave_dir) : make_rocksdb(wal_slave_dir);
+			cut_assert_equal_int(0, dc_set(slave, "old-local", "x"));
+			cppcut_assert_equal(static_cast<uint64_t>(0), dc_swap_carried(master, slave, dc_pick_stated), cut_message("armed=%d: the swap scanned", armed));
+			cppcut_assert_equal(static_cast<uint32_t>(79), slave->count());
+			cut_assert_true(slave->count_is_exact_for_test());
+			cppcut_assert_equal(static_cast<uint64_t>(0), slave->get_repl_tombstones());
+			if (armed) {
+				cut_assert_true(slave->durable_count_on());
+				dc_assert_exact(slave, "carried count");
+				dc_kill_reopen_exact(slave, wal_slave_dir, "carried count then kill");
+			} else {
+				lc_assert_no_counter(slave);
+			}
+			cppcut_assert_equal(static_cast<uint32_t>(79), slave->count());
+			// equal to a scan
+			cppcut_assert_equal(dc_scan(slave), static_cast<uint64_t>(slave->count()));
+			drop_rocksdb(slave, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
+	// No count sent (an older source) or one the checkpoint does not confirm: the receiver scans, and is exact.
+	void test_snapshot_without_or_with_a_wrong_carried_count_scans() {
+		for (int mode = 0; mode < 2; mode++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 40; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+			const uint64_t scans = dc_swap_carried(master, slave, mode == 0 ? dc_pick_none : dc_pick_wrong);
+			cppcut_assert_equal(static_cast<uint64_t>(1), scans, cut_message("mode %d: no scan", mode));
+			cppcut_assert_equal(static_cast<uint32_t>(40), slave->count());
+			cut_assert_true(slave->count_is_exact_for_test());
+			drop_rocksdb(slave, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
+	// A source that keeps no durable counter cannot state a count at the checkpoint's sequence: none is sent, the receiver scans.
+	void test_snapshot_source_without_a_counter_states_no_count() {
+		storage_rocksdb* master = make_rocksdb(wal_master_dir);
+		for (int i = 0; i < 30; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		uint64_t n = 0;
+		cppcut_assert_equal(-1, master->read_checkpoint_count(cp_path, n));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+		cppcut_assert_equal(static_cast<uint64_t>(1), dc_swap_carried(master, slave, dc_pick_stated));
+		cppcut_assert_equal(static_cast<uint32_t>(30), slave->count());
+		drop_rocksdb(slave, wal_slave_dir);
+		drop_rocksdb(master, wal_master_dir);
+	}
+
+	// The count stated is that of the checkpoint's sequence, not of the live node: writes after the checkpoint do not move it.
+	void test_snapshot_stated_count_is_that_of_the_checkpoint_sequence() {
+		storage_rocksdb* master = dc_ready(wal_master_dir);
+		for (int i = 0; i < 50; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+		string cp_path;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		for (int i = 50; i < 70; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+		uint64_t n = 0;
+		cut_assert_equal_int(0, master->read_checkpoint_count(cp_path, n));
+		cppcut_assert_equal(static_cast<uint64_t>(50), n);
+		cppcut_assert_equal(static_cast<uint32_t>(70), master->count());
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		drop_rocksdb(master, wal_master_dir);
+	}
+
+	// The staged rebuild receives a checkpoint of `master` into a staging copy of `live` the way the handler does, passing the
+	// count the source states (after `pick`); returns the open staging copy, its checkpoint sequence in `cp_seq`.
+	storage_rocksdb* dc_open_staged_carried(storage_rocksdb* master, storage_rocksdb* live, const string& attempt, int64_t (*pick)(int64_t stated, bool ok), uint64_t& cp_seq, int64_t stated_override = -2) {
+		string cp_path;
+		cp_seq = 0;
+		cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, cp_seq));
+		uint64_t stated = 0;
+		const bool ok = master->read_checkpoint_count(cp_path, stated) == 0;
+		string dir;
+		cut_assert_equal_int(0, live->make_staging_dir(attempt, dir));
+		cut_assert_equal_int(0, copy_dir_flat(cp_path, dir));
+		cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+		const int64_t carried = stated_override != -2 ? stated_override : pick(static_cast<int64_t>(stated), ok);
+		storage_rocksdb* stg = live->open_staging(attempt, true, carried);
+		cut_assert_not_null(stg);
+		return stg;
+	}
+
+	// The staged rebuild takes the count carried with the snapshot: the staging copy's open runs no scan (nor does the history
+	// adoption or the copy switch), the count is the carried one, the counter is bound to the staging copy, and after the
+	// switch and a reopen it is trusted.
+	void test_staged_rebuild_takes_the_carried_count_and_binds_the_counter() {
+		for (int armed = 0; armed < 2; armed++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 80; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			cut_assert_equal_int(0, storage_remove_key(master, dc_k(3)));
+			storage_rocksdb* live = armed ? dc_ready(wal_slave_dir) : make_rocksdb(wal_slave_dir);
+			cut_assert_equal_int(0, dc_set(live, "old-local", "x"));
+			uint64_t cp_seq = 0;
+			storage_rocksdb* stg = dc_open_staged_carried(master, live, "c1", dc_pick_stated, cp_seq);
+			cppcut_assert_equal(static_cast<uint64_t>(0), stg->live_count_scans_for_test(), cut_message("armed=%d: the staging open scanned", armed));
+			cppcut_assert_equal(static_cast<uint32_t>(79), stg->count());
+			cut_assert_true(stg->count_is_exact_for_test());
+			if (armed) {
+				cut_assert_true(stg->durable_count_on());
+				dc_assert_exact(stg, "staging copy with the carried count");	// the counter names the staging copy, not the source's
+			} else {
+				lc_assert_no_counter(stg);
+			}
+			cut_assert_equal_int(0, stg->adopt_history(master->get_master_id(), master->get_source_epoch(), cp_seq));
+			cppcut_assert_equal(static_cast<uint64_t>(0), stg->live_count_scans_for_test(), cut_message("armed=%d: the adoption scanned", armed));
+			const string new_id = stg->get_copy_id();
+			cut_assert_equal_int(0, stg->seal());
+			delete stg;
+			const uint64_t scans0 = live->live_count_scans_for_test();
+			cut_assert_equal_int(0, live->switch_to_staging("c1", new_id));
+			cppcut_assert_equal(scans0, live->live_count_scans_for_test(), cut_message("armed=%d: the switch scanned", armed));
+			cppcut_assert_equal(static_cast<uint32_t>(79), live->count());
+			if (armed) {
+				cut_assert_true(live->durable_count_on());
+				dc_assert_exact(live, "after the switch");
+				dc_kill_reopen_exact(live, wal_slave_dir, "carried count, switch, kill");
+			}
+			cppcut_assert_equal(static_cast<uint32_t>(79), live->count());
+			cppcut_assert_equal(dc_scan(live), static_cast<uint64_t>(live->count()));
+			drop_rocksdb(live, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
+	// No count carried (an older source), one for another sequence, an unreadable one: the staging open scans exactly as before;
+	// the source's counter state (it names another copy) is not trusted without the carried proof.
+	void test_staged_rebuild_without_a_confirmed_carried_count_scans() {
+		for (int mode = 0; mode < 4; mode++) {
+			storage_rocksdb* master = dc_ready(wal_master_dir);
+			for (int i = 0; i < 40; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			uint64_t earlier = 0;
+			{
+				string cp_path;
+				uint64_t s0 = 0;
+				cut_assert_equal_int(0, master->create_snapshot_checkpoint(cp_path, s0));
+				cut_assert_equal_int(0, master->read_checkpoint_count(cp_path, earlier));
+				cut_assert_equal_int(0, master->remove_snapshot_checkpoint(cp_path));
+			}
+			for (int i = 40; i < 55; i++) { cut_assert_equal_int(0, dc_set(master, dc_k(i), "v")); }
+			storage_rocksdb* live = dc_ready(wal_slave_dir);
+			uint64_t cp_seq = 0;
+			// 0: none sent; 1: the count of an earlier sequence; 2: off by one; 3: a value no count can be
+			const int64_t override = mode == 0 ? -1 : mode == 1 ? static_cast<int64_t>(earlier) : mode == 2 ? 56 : (static_cast<int64_t>(1) << 40);
+			storage_rocksdb* stg = dc_open_staged_carried(master, live, "c2", dc_pick_none, cp_seq, override);
+			cppcut_assert_equal(static_cast<uint64_t>(1), stg->live_count_scans_for_test(), cut_message("mode %d: no scan", mode));
+			cppcut_assert_equal(static_cast<uint32_t>(55), stg->count(), cut_message("mode %d", mode));
+			cut_assert_true(stg->count_is_exact_for_test());
+			cut_assert_true(stg->durable_count_on());
+			dc_assert_exact(stg, "scanned staging copy");
+			cut_assert_equal_int(0, stg->adopt_history(master->get_master_id(), master->get_source_epoch(), cp_seq));
+			const string new_id = stg->get_copy_id();
+			cut_assert_equal_int(0, stg->seal());
+			delete stg;
+			cut_assert_equal_int(0, live->switch_to_staging("c2", new_id));
+			cppcut_assert_equal(static_cast<uint32_t>(55), live->count());
+			dc_assert_exact(live, "after the switch");
+			drop_rocksdb(live, wal_slave_dir);
+			drop_rocksdb(master, wal_master_dir);
+		}
+	}
+
 	// The copy switch: a staging copy of an armed node carries its own counter (written by its own seed), so the
 	// switch reads it and runs no scan; a counter that does not name the staged copy is scanned.
 	void test_durable_count_switch_skips_the_scan_for_a_staged_copy_with_its_own_counter() {
@@ -12805,10 +13608,163 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 	}
 	// }}}
 
+
+// ---------------------------------------------------------------------------
+// Request latency while a reload-equivalent storage reconfiguration and a
+// seed-start checkpoint run (dial-reload-latency-spike). A steady paced load
+// (gets + sets, latency measured from the INTENDED start so a stall is not
+// hidden by the load generator waiting) runs against a few hundred MB of
+// on-disk data; the p50/p99/max of each window is printed (stderr) and the
+// request maximum of every window is bounded.
+// ---------------------------------------------------------------------------
+namespace {
+	struct lat_sample { uint32_t t_ms; uint32_t us; uint8_t phase; };
+
+	struct paced_load {
+		storage_rocksdb* s;
+		std::atomic<int> phase;
+		std::atomic<bool> stop;
+		uint64_t t0_us;
+		int keys;
+		std::vector<std::vector<lat_sample> > out;
+		std::vector<std::thread> th;
+
+		static uint64_t now_us() {
+			timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+			return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
+		}
+		void worker(int id, bool writer, int per_sec) {
+			std::vector<lat_sample>& o = out[id];
+			const uint64_t gap = 1000000ULL / per_sec;
+			uint64_t next = now_us();
+			uint64_t n = id * 7919;
+			const string val(1024, 'v');
+			while (!stop.load()) {
+				const uint64_t t = now_us();
+				if (t < next) { usleep(next - t); }
+				const uint64_t intended = next;
+				next += gap;
+				const string key = "k" + std::to_string((n++ * 2654435761ULL) % keys);
+				if (writer) {
+					storage_set_string(s, key, val);
+				} else {
+					string v; storage_get_string(s, key, v);
+				}
+				const uint64_t d = now_us();
+				lat_sample ls;
+				ls.t_ms = (uint32_t)((intended - t0_us) / 1000);
+				ls.us = (uint32_t)(d - intended);
+				ls.phase = (uint8_t)phase.load();
+				o.push_back(ls);
+			}
+		}
+		void start(storage_rocksdb* st, int nkeys, int writers, int readers, int w_rate, int r_rate) {
+			s = st; keys = nkeys; phase = 0; stop = false; t0_us = now_us();
+			out.assign(writers + readers, std::vector<lat_sample>());
+			for (int i = 0; i < writers; i++) th.push_back(std::thread(&paced_load::worker, this, i, true, w_rate));
+			for (int i = 0; i < readers; i++) th.push_back(std::thread(&paced_load::worker, this, writers + i, false, r_rate));
+		}
+		void finish() { stop = true; for (size_t i = 0; i < th.size(); i++) th[i].join(); th.clear(); }
+	};
+
+	// prints and returns the max latency (us) of the window
+	uint32_t report_window(paced_load& l, int phase, const char* name) {
+		std::vector<uint32_t> v;
+		std::map<uint32_t, uint32_t> bucket_max;
+		for (size_t i = 0; i < l.out.size(); i++) {
+			for (size_t j = 0; j < l.out[i].size(); j++) {
+				const lat_sample& x = l.out[i][j];
+				if (x.phase != phase) continue;
+				v.push_back(x.us);
+				uint32_t& m = bucket_max[x.t_ms / 100];
+				if (x.us > m) m = x.us;
+			}
+		}
+		if (v.empty()) return 0;
+		std::sort(v.begin(), v.end());
+		uint32_t worst_bucket = 0;
+		for (std::map<uint32_t, uint32_t>::iterator b = bucket_max.begin(); b != bucket_max.end(); ++b) {
+			if (b->second > worst_bucket) worst_bucket = b->second;
+		}
+		cut_notify("[stall-measure under load] %-34s n=%zu buckets=%zu p50=%uus p99=%uus p99.9=%uus max=%uus",
+			name, v.size(), bucket_max.size(), v[v.size() / 2], v[v.size() * 99 / 100], v[v.size() * 999 / 1000], v.back());
+		return v.back();
+	}
+
+	void reload_like_reconfigure(storage_rocksdb* s, int i) {
+		// the storage setters flared::reload() calls on every SIGHUP
+		s->set_resync_failure_threshold(5 + (i & 1));
+		s->set_wal_max_batch_bytes(1 << 20);
+		s->set_wal_sync_bwlimit(0);
+		s->set_wal_sync_interval(100);
+		s->set_backup_keep(3);
+		s->set_rebuild_reserve_bytes(0);
+		s->set_snapshot_bwlimit(0);
+	}
+}
+
+void test_request_latency_during_reload_and_seed_checkpoint() {
+	const int nkeys = 300000;      // x 1 KB = ~300 MB
+	mkdir(wal_master_dir, 0700);
+	storage_rocksdb* s = new storage_rocksdb(wal_master_dir, 32, 4, 256, 64, 3, 86400, 10240);
+	s->open();
+	{
+		const string val(1024, 'p');
+		for (int i = 0; i < nkeys; i++) {
+			cut_assert_equal_int(0, storage_set_string(s, "k" + std::to_string(i), val));
+		}
+	}
+	sleep(5);	// let the background flush / compaction settle
+
+	paced_load l;
+	l.start(s, nkeys, 2, 4, 1000, 2000);
+	sleep(5);
+	l.phase = 1;	// reload: the setters, 100 times (a SIGHUP is far rarer)
+	for (int i = 0; i < 100; i++) { reload_like_reconfigure(s, i); usleep(50000); }
+	l.phase = 2;
+	sleep(3);
+	l.phase = 3;	// the seed start: checkpoint, then a slow reader of its files
+	string cp; uint64_t seq = 0;
+	const uint64_t c0 = paced_load::now_us();
+	cut_assert_equal_int(0, s->create_snapshot_checkpoint(cp, seq));
+	cut_notify("[stall-measure under load] create_snapshot_checkpoint took %llu ms", (unsigned long long)((paced_load::now_us() - c0) / 1000));
+	{
+		DIR* d = opendir(cp.c_str());
+		struct dirent* e;
+		char buf[65536];
+		while (d != NULL && (e = readdir(d)) != NULL) {
+			if (e->d_name[0] == '.') continue;
+			int fd = open((cp + "/" + e->d_name).c_str(), O_RDONLY);
+			if (fd < 0) continue;
+			ssize_t r; size_t total = 0;
+			while ((r = read(fd, buf, sizeof(buf))) > 0 && total < (64u << 20)) { total += r; usleep(3000); }	// ~20 MB/s
+			close(fd);
+		}
+		if (d != NULL) closedir(d);
+	}
+	l.phase = 4;
+	s->remove_snapshot_checkpoint(cp);
+	sleep(3);
+	l.finish();
+
+	report_window(l, 0, "baseline");
+	const uint32_t reload = report_window(l, 1, "reload-like setters");
+	report_window(l, 2, "after reload");
+	const uint32_t ckpt = report_window(l, 3, "checkpoint + slow reader");
+	report_window(l, 4, "after checkpoint");
+	cut_assert_operator(reload, <, 2000000u);
+	cut_assert_operator(ckpt, <, 2000000u);
+	drop_rocksdb(s, wal_master_dir);
+}
+
 	void teardown()
 	{
 		delete rocksdb_tester;
 		cut_remove_path(tmp_dir, NULL);
+		// the external-follower registry is process-wide: a test that failed before its own reset() must not leave
+		// 127.0.0.1 an external peer with a bandwidth cap for the serve tests that follow (they would run throttled
+		// and, with the sockets of the failed test still open, hang)
+		external_follower_registry::instance().reset();
 		// Clean up any leftover WAL replication test dirs in case a test
 		// aborted before drop_rocksdb() was called.
 		cut_remove_path(wal_master_dir, NULL);

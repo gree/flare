@@ -8,6 +8,7 @@ import FlareOperator.Operator.FreshGate
 import FlareOperator.Operator.LeaseKeeper
 import FlareOperator.StateMachine.VersionNudge
 import FlareOperator.StateMachine.ServiceSelector
+import FlareOperator.StateMachine.ConfSignal
 
 namespace FlareOperator.UnitTestsPass
 
@@ -261,6 +262,71 @@ def results : IO (List (String × Bool)) := do
                 && (ServiceSelector.singleStackPatch none "x").isNone)]
   r := r ++ [("service: a refused service is not tried again within the backoff, then is",
               ServiceSelector.inBackoff 29999 30000 && !ServiceSelector.inBackoff 30000 30000)]
+  -- config rewrite signal: once per pod, only when its file has the new content
+  let pc (k : String) (l : Bool) : ConfSignal.PodConf := { key := k, landed := l }
+  let six := ["p0","p1","p2","p3","p4","p5"].map (pc · false)
+  r := r ++ [("conf signal: right after the write (no pod has the new file) nobody is signalled",
+              (ConfSignal.toSignal [] six).isEmpty && !ConfSignal.complete [] six)]
+  let half := ["p0","p1","p2"].map (pc · true) ++ ["p3","p4","p5"].map (pc · false)
+  r := r ++ [("conf signal: only the pods whose file landed are signalled, and the rewrite is not finished",
+              (ConfSignal.toSignal [] half).map (·.key) == ["p0","p1","p2"] && !ConfSignal.complete ["p0","p1","p2"] half)]
+  let all6 := ["p0","p1","p2","p3","p4","p5"].map (pc · true)
+  r := r ++ [("conf signal: a pod already signalled is not signalled again (one round per rewrite); the rest follow",
+              (ConfSignal.toSignal ["p0","p1","p2"] all6).map (·.key) == ["p3","p4","p5"]
+                && (ConfSignal.toSignal (all6.map (·.key)) all6).isEmpty)]
+  r := r ++ [("conf signal: finished only when every listed pod was signalled; an empty listing never is",
+              ConfSignal.complete (all6.map (·.key)) all6 && !ConfSignal.complete [] []
+                && !ConfSignal.complete ["p0","p1","p2","p3","p4"] all6)]
+  r := r ++ [("conf signal: a replaced pod (new uid) is a new pod and is signalled once",
+              (ConfSignal.toSignal ["p0|u1"] [pc "p0|u2" true]).map (·.key) == ["p0|u2"])]
+  -- at most once per uid: one exec step of the rule, as the bridge composes it.
+  -- (listed key, uid read before, uid read after, the uid that really got the
+  -- signal, exec reply ok) -> (recorded keys, uids signalled, warnings)
+  let step (att : List String) (key : String) (before after : Option String)
+      (recv : String) (ok : Bool) : List String × List String × Nat :=
+    let uid := (key.splitOn "|").getD 1 ""
+    let name := (key.splitOn "|").headD ""
+    if !ConfSignal.sameIncarnation uid before then (att, [], 0)
+    else
+      let a1 := ConfSignal.recordAttempt att key
+      let a2 := (ConfSignal.afterExecKeys name uid after).foldl ConfSignal.recordAttempt a1
+      (a2, [recv], if ok then 0 else 1)
+  -- ambiguous exec: the signal arrived, the reply was lost
+  let (a1, sent1, w1) := step [] "p0|uA" (some "uA") (some "uA") "uA" false
+  let tick2 := ConfSignal.toSignal a1 [pc "p0|uA" true]
+  let tickLate := ConfSignal.toSignal a1 [pc "p0|uA" true]
+  r := r ++ [("conf signal: an ambiguous exec is recorded before it, warned, and not resent by the next ticks",
+              a1 == ["p0|uA"] && sent1 == ["uA"] && w1 == 1 && tick2.isEmpty)]
+  r := r ++ [("conf signal: an ambiguous pod is NEVER resent, however late (at most once), and the rewrite finishes",
+              tickLate.isEmpty
+                && (ConfSignal.toSignal a1 [pc "p0|uA" true, pc "p1|uB" true]).map (·.key) == ["p1|uB"]
+                && ConfSignal.finished ["p0|uA"] [("p0|uA", 1)] [] [pc "p0|uA" true]
+                && ConfSignal.finished ["p0|uA"] [] [] [pc "p0|uA" true])]
+  -- replacement BEFORE the exec: the uid read now is B, nothing goes to A
+  let (a3, sent3, _) := step [] "p0|uA" (some "uB") (some "uB") "uB" true
+  let tick3 := ConfSignal.toSignal a3 [pc "p0|uB" true]
+  r := r ++ [("conf signal: replaced before the exec: no signal for A, nothing recorded for A, B is decided on its own",
+              a3.isEmpty && sent3.isEmpty && tick3.map (·.key) == ["p0|uB"])]
+  r := r ++ [("conf signal: a pod whose read fails before the exec is not signalled and not recorded (decided again next tick)",
+              (step [] "p0|uA" none none "uA" true) == ([], [], 0))]
+  -- replacement AFTER the exec: A recorded, the signal may have hit B, B is recorded too
+  let (a4, sent4, _) := step [] "p0|uA" (some "uA") (some "uB") "uB" true
+  let tick4 := ConfSignal.toSignal a4 [pc "p0|uB" true]
+  r := r ++ [("conf signal: replaced after the exec: A is recorded, B is never signalled a second time",
+              a4 == ["p0|uA", "p0|uB"] && sent4.length == 1 && tick4.isEmpty
+                && (ConfSignal.toSignal a4 [pc "p0|uA" true]).isEmpty)]
+  -- a pod created AFTER the rewrite whose first projection is still the OLD content (the kubelet
+  -- projects asynchronously): not signalled and the rewrite not finished while the old file is
+  -- mounted; once the new content lands it is signalled exactly once, then the rewrite finishes
+  let newOld := [pc "p1|u1" true, pc "p0|uN" false]
+  let newLanded := [pc "p1|u1" true, pc "p0|uN" true]
+  let sig1 := ConfSignal.toSignal ["p1|u1"] newOld
+  let sig2 := ConfSignal.toSignal ["p1|u1"] newLanded
+  let sig3 := ConfSignal.toSignal ["p1|u1", "p0|uN"] newLanded
+  r := r ++ [("conf signal: a pod created after the rewrite that mounted the OLD content first is not signalled or counted done until the new content lands, then signalled exactly once",
+              sig1.isEmpty && !ConfSignal.complete ["p1|u1"] newOld
+                && sig2.map (·.key) == ["p0|uN"]
+                && sig3.isEmpty && ConfSignal.complete ["p1|u1", "p0|uN"] newLanded)]
   return r
 
 end FlareOperator.UnitTestsPass

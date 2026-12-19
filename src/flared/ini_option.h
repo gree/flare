@@ -179,9 +179,9 @@ private:
 	int				_rocksdb_blob_compact_pause_ms;
 	int				_rocksdb_blob_compact_min_free_percent;
 public:
-	static const int default_back_log = 30;
+	static const int default_back_log = 8192;
 	static const int default_index_server_port = 12120;
-	static const uint32_t default_max_connection = 128;
+	static const uint32_t default_max_connection = 8192;
 	static const int default_mutex_slot = 64;
 #ifdef ENABLE_MYSQL_REPLICATION
 	static const int default_mysql_replication_port = 12122;

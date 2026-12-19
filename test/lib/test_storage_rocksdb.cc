@@ -149,18 +149,27 @@ namespace {
 		return h;
 	}
 
+	// a handle that takes itself off the list when it is deleted by whatever path (most tests `delete` it)
+	struct tracked_rocksdb : public storage_rocksdb {
+		tracked_rocksdb(const char* dir, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g)
+			: storage_rocksdb(dir, a, b, c, d, e, f, g) {
+			open_handles().insert(this);
+		}
+		virtual ~tracked_rocksdb() { open_handles().erase(this); }
+	};
+
 	void release_leftover_handles() {
-		std::set<storage_rocksdb*>& h = open_handles();
-		for (std::set<storage_rocksdb*>::iterator i = h.begin(); i != h.end(); ++i) {
+		const std::set<storage_rocksdb*> left(open_handles());
+		for (std::set<storage_rocksdb*>::const_iterator i = left.begin(); i != left.end(); ++i) {
 			(*i)->close();
 			delete *i;
 		}
-		h.clear();
+		open_handles().clear();
 	}
 
 	storage_rocksdb* make_rocksdb(const char* dir) {
 		mkdir(dir, 0700);
-		storage_rocksdb* s = new storage_rocksdb(
+		storage_rocksdb* s = new tracked_rocksdb(
 			dir,
 			32,     // mutex_slot_size
 			4,      // header_cache_size
@@ -170,7 +179,6 @@ namespace {
 			86400,  // wal_ttl_seconds
 			1024);  // wal_size_limit_mb
 		s->open();
-		open_handles().insert(s);
 		return s;
 	}
 
@@ -185,7 +193,6 @@ namespace {
 
 	void drop_rocksdb(storage_rocksdb*& s, const char* dir) {
 		if (s) {
-			open_handles().erase(s);
 			s->close();
 			delete s;
 			s = NULL;
@@ -198,7 +205,6 @@ namespace {
 	// path reopens the same database (used by reopen-persistence tests).
 	void drop_rocksdb_noremove(storage_rocksdb*& s) {
 		if (s) {
-			open_handles().erase(s);
 			s->close();
 			delete s;
 			s = NULL;

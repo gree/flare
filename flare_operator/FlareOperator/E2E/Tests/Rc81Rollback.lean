@@ -344,6 +344,57 @@ private def podUidOf (ns pod : String) : IO String := do
   | .ok o => return o.trim
   | .error _ => return ""
 
+/-! ## A slave that stops following
+
+A slave that stays Ready and slave/active while its master moves on is the failure a copy comparison at the
+end of the roll does not see (the roll replaces the pod and the copies are equal again). So every poll compares
+each Active slave's curr_items with the master's: a slave whose count has not risen over `stallPolls` polls in a
+row while the master is more than `stallGap` items ahead has stopped following. The failure names what the slave
+reports about its follow (state, source, epoch, pending history), which is what tells the causes apart. -/
+
+structure SlaveTrack where
+  name : String
+  image : String
+  ip : String
+  items : Nat
+  stuck : Nat
+
+/-- items the master must be ahead by, and polls (4 s apart, plus the reads) the slave must not move for -/
+def stallGap : Nat := 100
+def stallPolls : Nat := 3
+
+private def followReport (c : Ctx) (ip : String) : IO String := do
+  match ← c.stats ip with
+  | none => return "stats unreadable"
+  | some st =>
+    let keys := ["own_role", "own_state", "node_map_version", "repl_follow_state", "repl_follow_last_reason", "repl_follow_source",
+      "repl_follow_source_epoch", "rocksdb_source_epoch", "rocksdb_master_id", "repl_applied_lsn", "repl_source_lsn",
+      "repl_read_source_state", "history_pending", "rocksdb_fence_gen", "proxy_write_dropped", "proxy_write_failed"]
+    return String.intercalate ", " (keys.map fun k => s!"{k}={(statOf st k).getD "-"}")
+
+/-- Update the tracks from one poll; `some why` when an Active slave has stopped following. -/
+private def stallStep (c : Ctx) (obs : List PodObs) (tracks : List SlaveTrack) : IO (List SlaveTrack × Option String) := do
+  let master := obs.find? fun o => o.ready && o.role == "master" && o.state == "active" && o.items.isSome
+  match master with
+  | none => return ([], none)
+  | some m =>
+    let mItems := m.items.getD 0
+    let mut next : List SlaveTrack := []
+    let mut why : Option String := none
+    for o in obs do
+      if o.ready && o.role == "slave" && o.state == "active" then
+        if let some s := o.items then
+          let prev := tracks.find? fun t => t.name == o.name && t.image == o.image && t.ip == o.ip
+          let stuck := match prev with
+            | some t => if s ≤ t.items && mItems > s + stallGap then t.stuck + 1 else 0
+            | none => 0
+          if stuck == 1 then
+            c.event s!"slave {o.name} ({if isOld o.image then "rc81" else "rc82"}) did not move while master {m.name} is at {mItems} (slave {s})"
+          if stuck ≥ stallPolls && why.isNone then
+            why := some s!"slave {o.name} ({o.image}) stopped following: curr_items {s} for {stuck + 1} polls while master {m.name} ({m.image}) went to {mItems}; slave: {← followReport c o.ip}; master: {← followReport c m.ip}"
+          next := next ++ [{ name := o.name, image := o.image, ip := o.ip, items := s, stuck := stuck }]
+    return (next, why)
+
 /-- Roll to the target and watch it: the mixed kinds seen (A, B), checked while they stand.
 
     The operator replaces the slaves first and the master last, so by itself the roll shows kind A (master on the
@@ -364,6 +415,7 @@ private def rollWatch (c : Ctx) (toNew : Bool) (fixed : List (String × String))
   let mut finished := false
   let mut injected := 0
   let mut pending : Option (String × String) := none
+  let mut tracks : List SlaveTrack := []
   let t0 ← IO.monoMsNow
   let mut polls := 0
   while !finished && ((← IO.monoMsNow) - t0) < 1800000 do
@@ -372,6 +424,9 @@ private def rollWatch (c : Ctx) (toNew : Bool) (fixed : List (String × String))
     let opImg := ((← kubectlGetJsonpath "deployment" c.cfg.operatorName ns "{.spec.template.spec.containers[?(@.name==\"flare-operator\")].image}").toOption.getD "").trim
     c.art "timeline.txt" s!"{← utcNow} POLL operator={if isOld opImg then "rc81" else "rc82"} {obs.map obsLine}"
     let kind := mixKind toNew obs
+    let (tracks', stalled) ← stallStep c obs tracks
+    tracks := tracks'
+    if let some why := stalled then return .error why
     match kind with
     | some k =>
       let n := if k == 'A' then seenA else seenB

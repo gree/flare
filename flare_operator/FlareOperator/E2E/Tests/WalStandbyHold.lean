@@ -145,7 +145,10 @@ private def h1 : IO TestResult := do
   -- 1. a fresh directory for partition 1 (no latch, no state, no database), its first seed throttled so that it is still
   --    transferring when the process is restarted
   if !(← stopStandby) then return .fail (notSetUp "the follower did not stop")
-  discard <| sx "rm -rf /data/p1 && mkdir -p /data/p1; printf 'snapshot_bwlimit_kbps = 16\\n' > /data/conf.extra"
+  --    (4 KB/s, a sleep of some 3–10 s per file, under the 30 s read timeout: the partition's snapshot is only
+  --    some 10–40 KB here, and at 16 KB/s it was over before the check
+  --    could see the transfer: 50505981373, 50520748714)
+  discard <| sx "rm -rf /data/p1 && mkdir -p /data/p1; printf 'snapshot_bwlimit_kbps = 4\\n' > /data/conf.extra"
   let seeds0 ← seedLogCount 1
   let recv0 ← logCount "snapshot bootstrap: receiving"
   startStandby

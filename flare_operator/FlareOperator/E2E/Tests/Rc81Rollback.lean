@@ -12,7 +12,11 @@
         pods' images and roles are read; at the first moments of each mixed kind - (A) an rc81 master with
         a rebuilt rc82 slave and (B) an rc82 master with an rc81 slave still in place - every Ready copy's
         dump is read: no reserved key in it, the fixed keys present. Both kinds must occur (else the test
-        reports that it did not set up: a roll that never mixes proves nothing). At the end: every copy
+        reports that it did not set up: a roll that never mixes proves nothing). The operator moves the master
+        last, so kind B does not come by itself: when the roll stands in kind A with a slave still on the source
+        image, a planned handover is started (graceful deletes of the master, up to 4 trials; see `rollWatch`).
+        The clusters on released images run with the WAL-follow lines production has (`followConf`): the history
+        continuation needs them. Requests over 2 s are listed with their send time against the timeline. At the end: every copy
         has the same curr_items, the same dump, every ACKed write is on every copy.
     R2  rollback: a planned handover on the rc82 cluster (the handover-done record and the count record
         are written), then, under load, the operator and the flared image go back to rc81, pod by pod, by
@@ -32,7 +36,9 @@
     S2  reconnect (stop and start of the follower) under load: the cursor continues, no new snapshot, no hold.
     S3  a planned handover of a master under load: the standby continues (continued_count +1), no snapshot,
         no hold, copies equal.
-    In standby-rc82 the masters are rc81: their tombstone counter must equal a scan after every phase.
+    The rc81 masters run with the follow lines production has (`followConf`; the harness does not add them to a
+    released image): without them a handover cannot continue the history and the standby holds, with rc81's own
+    standby as well. In standby-rc82 the masters are rc81: their tombstone counter must equal a scan after every phase.
 
   A released image that cannot be pulled, or a container that is not recreated from the image asked for,
   is reported as `not set up` with that reason, never as a pass.
@@ -234,6 +240,16 @@ private def finalCompare (c : Ctx) (label : String) (nPods : Nat) (acked : List 
 
 /-! ## The rolling cluster -/
 
+/-- The WAL-follow lines of the chart default (cluster.rocksdb: replIdentityForward, replFollowEnabled). A cluster on a
+    released image does not get them from the harness (`walFollowByDefault`: an older release keeps its own
+    defaults, which are off), but the history continuation needs the replicas to follow: without them a handover
+    rebuilds the replicas and an external standby holds (`not_continued`). The suites that run the released
+    images set them explicitly, as production does. The keys and the CR fields exist in rc81. -/
+private def followConf : String :=
+  "repl-identity-forward = true\nrepl-follow-enabled = true\nrepl-follow-poll-interval-usec = 200000"
+private def followCr : String :=
+  "    replIdentityForward: true\n    replFollowEnabled: true\n    replFollowPollIntervalUsec: 200000"
+
 def rbCfg : ClusterConfig := {
   name := "rc81-rb"
   «namespace» := "flare-rc81-rb"
@@ -246,7 +262,12 @@ def rbCfg : ClusterConfig := {
   drainSeconds := 20
   flaredMemoryLimit := "1Gi"
   flaredMemoryRequest := "512Mi"
-  operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on")]
+  -- the 100 ms window is the planned-operation setting of this build (the released operator ignores it, and a
+  -- window handover needs both pods to be of this build: the mixed ones keep the ordinary sequence)
+  operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_OPERATOR_HANDOVER_WINDOW", "on")]
+  extraFlaredConf := followConf
+  reserveInCr := true
+  crRocksdbExtra := followCr
   -- the node guard turns the master's graceful delete into the ordered handover
   nodeGuard := true
   flaredImageOverride := some oldFlared
@@ -318,19 +339,40 @@ private def setImages (c : Ctx) (op flared : String) : IO (Option String) := do
   | .error e => return some s!"the flared image could not be set to {flared}: {e.take 200}"
   | .ok _ => return none
 
-/-- Roll to the target and watch it: the mixed kinds seen (A, B), checked while they stand. -/
+private def podUidOf (ns pod : String) : IO String := do
+  match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
+  | .ok o => return o.trim
+  | .error _ => return ""
+
+/-- Roll to the target and watch it: the mixed kinds seen (A, B), checked while they stand.
+
+    The operator replaces the slaves first and the master last, so by itself the roll shows kind A (master on the
+    source image, a rebuilt slave on the target) but never kind B (master on the target image, a slave still on the
+    source): the master moves only when no slave is left on the source. To make B happen, when the roll stands in A
+    with another slave still on the source, a planned handover is started by graceful deletes of the master (the node
+    guard turns them into the ordered handover, as in `plannedSwitchRb`). The successor is the operator's choice: if it
+    is a slave on the target, the new master is on the target and the slave left on the source makes B (the old master's
+    pod is recreated on the target image, as the template names it); if it is the slave on the source, the
+    state is A again and the next trial follows (at most `maxInject` handovers). A roll that never showed both kinds
+    still ends as "not set up", never as a pass. -/
 private def rollWatch (c : Ctx) (toNew : Bool) (fixed : List (String × String)) : IO (Except String (Bool × Bool)) := do
   let nPods := c.cfg.partitions * c.cfg.replicas
+  let ns := c.cfg.«namespace»
+  let maxInject := 4
   let mut seenA := 0
   let mut seenB := 0
   let mut finished := false
+  let mut injected := 0
+  let mut pending : Option (String × String) := none
   let t0 ← IO.monoMsNow
   let mut polls := 0
   while !finished && ((← IO.monoMsNow) - t0) < 1800000 do
     polls := polls + 1
     let obs ← observe c
-    c.art "timeline.txt" s!"{← utcNow} POLL {obs.map obsLine}"
-    match mixKind toNew obs with
+    let opImg := ((← kubectlGetJsonpath "deployment" c.cfg.operatorName ns "{.spec.template.spec.containers[?(@.name==\"flare-operator\")].image}").toOption.getD "").trim
+    c.art "timeline.txt" s!"{← utcNow} POLL operator={if isOld opImg then "rc81" else "rc82"} {obs.map obsLine}"
+    let kind := mixKind toNew obs
+    match kind with
     | some k =>
       let n := if k == 'A' then seenA else seenB
       if n < 3 then
@@ -338,14 +380,40 @@ private def rollWatch (c : Ctx) (toNew : Bool) (fixed : List (String × String))
         if let some why ← midCheck c s!"mixed-{k}-{n + 1}" obs fixed then return .error why
       if k == 'A' then seenA := seenA + 1 else seenB := seenB + 1
     | none => pure ()
+    let onTarget := fun (o : PodObs) => if toNew then !isOld o.image else isOld o.image
+    -- the handover in progress: the graceful delete is repeated until the master's pod is replaced
+    if let some (m, uid0) := pending then
+      let u ← podUidOf ns m
+      if u != uid0 then
+        c.event s!"the injected handover moved the master away from {m}"
+        pending := none
+      else
+        discard <| kubectl ["delete", "pod", m, "-n", ns, "--wait=false"]
+    else if seenB == 0 && injected < maxInject && kind == some 'A'
+        && obs.all (·.ready) && obs.length == nPods
+        && (obs.filter fun o => o.role == "slave" && !onTarget o).length ≥ 1 then
+      if let some m := obs.find? fun o => o.role == "master" && o.state == "active" then
+        injected := injected + 1
+        let uid0 ← podUidOf ns m.name
+        c.event s!"injected planned handover {injected}/{maxInject}: the master {m.name} is deleted gracefully while a slave is still on the source image ({obs.map obsLine})"
+        discard <| kubectl ["delete", "pod", m.name, "-n", ns, "--wait=false"]
+        pending := some (m.name, uid0)
     if rolled toNew obs nPods then
       finished := true
     else
       IO.sleep 4000
   if !finished then
     return .error s!"the roll did not finish within 30 min (last: {(← observe c).map obsLine})"
-  c.event s!"roll finished after {polls} polls; mixed polls seen: kind A {seenA}, kind B {seenB}"
+  c.event s!"roll finished after {polls} polls; mixed polls seen: kind A {seenA}, kind B {seenB}; handovers injected {injected}"
   return .ok (seenA > 0, seenB > 0)
+
+/-- The requests that waited over 2 s (the planned-operation ceiling) with their send time (UTC, to be read against
+    the timeline's POLL / EVENT lines: which pods, which operator, were in place) and what they waited for. -/
+private def reportSlow (c : Ctx) (name : String) (res : LoadResult) : IO Unit := do
+  let slow := res.recs.filter fun r => r.m1 - r.m0 > 2000000
+  c.event s!"{name}: {slow.length} request(s) over 2 s"
+  for r in slow.take 8 do
+    c.event s!"{name}: a request waited {(r.m1 - r.m0) / 1000} ms, sent {wallClockUtc r.t0} UTC -> {r.peer} {r.reply} (resolve {r.rd / 1000} ms, connect {r.cd / 1000} ms)"
 
 private def startRbLoad (c : Ctx) (name : String) : IO (Option String) := do
   match ← c.ensureLoadWriter with
@@ -404,6 +472,7 @@ private def r1 : IO TestResult := do
   | .error why => return .fail why
   | .ok (a, b) =>
     c.event s!"{(loadStats res).summary "r1"}"
+    reportSlow c "r1" res
     if acked.length < 400 then return .fail (notSetUp s!"only {acked.length} ACKed writes")
     -- the final state is compared first: a data difference is a verdict, a roll that never mixed is not
     if let some why ← finalCompare c "R1 end" 3 (acked ++ []) then
@@ -466,6 +535,7 @@ private def r2 : IO TestResult := do
   | .error why => return .fail why
   | .ok (a, b) =>
     c.event s!"{(loadStats res).summary "r2"}"
+    reportSlow c "r2" res
     if (WalStandbyDial.ackedOf res).length < 400 then return .fail (notSetUp s!"only {(WalStandbyDial.ackedOf res).length} ACKed writes under the rollback")
     -- no container restarted, no open error in an rc81 log
     for pod in (← c.pods).getD [] do
@@ -524,7 +594,11 @@ private def sbSetup (mastersOld standbyOld : Bool) : IO Unit := do
   sbBefore.set []
   let c : ClusterConfig :=
     if mastersOld then
-      { WalStandbyDial.cfg with flaredImageOverride := some oldFlared, operatorImageOverride := some oldOperator }
+      { WalStandbyDial.cfg with
+          flaredImageOverride := some oldFlared
+          operatorImageOverride := some oldOperator
+          extraFlaredConf := WalStandbyDial.cfg.extraFlaredConf ++ "\n" ++ followConf
+          crRocksdbExtra := WalStandbyDial.cfg.crRocksdbExtra ++ "\n" ++ followCr }
     else WalStandbyDial.cfg
   try
     WalStandbyDial.setupDialWith c (beforeRelease := prefill)

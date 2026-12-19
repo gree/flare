@@ -124,6 +124,33 @@ the action (CAS, lease and leader epoch checked).
 | `V2 recorded` | yes | the version the replicas are armed for; a restart that did not know it would commit another version and the armed replicas would refuse it (they rebuild) |
 | `promoting` | not required for safety, kept | the full send carries V2 itself, so a restart in `committingReplicas` with every replica committed re-derives it from the replicas' own readings (same binding, epoch, no pending, version ≥ V2). It costs ~0.2 s; dropping it changes the phase the node guard and `frozenKeys` see and is left for a change that can run the E2E suites |
 
+## Rollback to the previous release's operator: the generation is retired
+
+Why a generation refuses the old form: once a leader generation g is installed, an operation without one is
+a stale (or old) operator's, and a delayed one must not touch a handover of the newer leader (`gen_required`,
+`stale_leader`, `not_installed`, the map gate). The old form carries no generation, so flared cannot tell a
+delayed line of the gone leader from the first line of a different operator.
+
+The previous release's operator (rc81) is exactly that second case after a rollback, and it cannot be changed;
+refusing it made every non-successor slave rebuild (the 48 GB copy) instead of continuing its history. So flared
+accepts the old form when no leader of g can still be acting, and retires g:
+
+* **Condition** (`storage_rocksdb::history_legacy_gate`): no generation-carrying operation (accepted or refused:
+  `fence_install`, `open`, `seal`, `arm g`, `discard g`, `fence_report`) was received for the quiet time (60 s;
+  the boot counts as the last one, so a restarted flared waits too), and no `sealed` record of a generation exists
+  (a handover in doubt is not for an old-form line to settle), and FENCE_GEN was readable.
+  The quiet time is longer than the operator's lease (15 s) plus any request in flight (every leader step is
+  record-then-act under that lease), so a leader that held the lease when its last line was sent cannot send
+  another one after the quiet time without having renewed the lease and sent a fresh line, which restarts it.
+* **Effect**: FENCE_GEN becomes `v1 g retired` (durable before the line is served; an older reader ignores the
+  third word). From then on every operation of a generation <= g is refused as `stale_leader` (including a
+  delayed `arm`/`seal`/`discard` of the gone leader and a map carrying g), and the old form is accepted. A newer
+  leader installs g' > g as always, which un-retires, and the old form is refused again.
+* **Mixed (leader alive)**: an old-form line within the quiet time is refused as before.
+* Residual: a leader partitioned from flared for more than the quiet time, whose lease was kept alive, and that
+  then resumes with generation g, finds it retired and halts (it must install a new generation); it cannot break
+  the old-form handover. Operator-side retirement before a rollback (rc82 operator) is not needed.
+
 ## Rollback, expiry, restart
 
 Unchanged: the deadline (`demotedMs + handoverMs`), `pendingGraceMs`, the

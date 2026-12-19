@@ -84,19 +84,24 @@ int storage_rocksdb::_fence_gen_load() {
 	string content, err;
 	const copy_fs::file_status st = copy_fs::read_small_file_status(this->_data_dir + "/" + kFenceGenFile, content, &err);
 	uint64_t g = 0;
+	bool retired = false;
 	if (st == copy_fs::file_present) {
 		istringstream in(content);
-		string ver;
+		string ver, tag;
 		in >> ver >> g;
 		if (in.fail() || ver != "v1") {
 			g = ~static_cast<uint64_t>(0);
 			log_err("FENCE_GEN is unreadable [%s]: every generation-carrying operation is refused (fail closed)", content.c_str());
+		} else if ((in >> tag) && tag == "retired") {
+			retired = true;
 		}
 	} else if (st == copy_fs::file_error) {
 		g = ~static_cast<uint64_t>(0);
 		log_err("FENCE_GEN could not be read (%s): every generation-carrying operation is refused (fail closed)", err.c_str());
 	}
 	this->_fence_gen = g;
+	this->_fence_retired = retired;
+	this->_fence_activity_ms = wal_pin::now_ms();
 	// a sealed record holds the follower across a restart too
 	pending_history p;
 	if (this->_read_pending_locked(p) == pending_present && p.phase == "sealed" && p.gen != 0) {
@@ -109,6 +114,10 @@ int storage_rocksdb::_fence_gen_store(uint64_t g) {
 	return copy_fs::write_file_durable(this->_data_dir, kFenceGenFile, "v1 " + boost::lexical_cast<string>(g) + "\n");
 }
 
+int storage_rocksdb::_fence_gen_store_retired(uint64_t g) {
+	return copy_fs::write_file_durable(this->_data_dir, kFenceGenFile, "v1 " + boost::lexical_cast<string>(g) + " retired\n");
+}
+
 uint64_t storage_rocksdb::get_fence_gen() {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
 	const uint64_t g = this->_fence_gen;
@@ -116,9 +125,63 @@ uint64_t storage_rocksdb::get_fence_gen() {
 	return g;
 }
 
+bool storage_rocksdb::history_gen_retired() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	const bool r = this->_fence_retired;
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return r;
+}
+
+void storage_rocksdb::history_note_gen_activity() {
+	this->_fence_activity_ms = wal_pin::now_ms();
+}
+
+void storage_rocksdb::set_fence_quiet_ms(uint64_t ms) {
+	this->_fence_quiet_ms = ms;
+}
+
+string storage_rocksdb::history_legacy_gate() {
+	this->_wholelock_wrlock_copy_change();
+	string refusal;
+	do {
+		if (this->_fence_gen == 0 || this->_fence_retired) {
+			break;
+		}
+		if (this->_fence_gen == ~static_cast<uint64_t>(0)) {
+			// FENCE_GEN was unreadable: fail closed, never retired by anyone
+			refusal = "refused:gen_required";
+			break;
+		}
+		// a generation is installed. An old-form operation is accepted only when no leader of that
+		// generation can still be acting: none of its operations was seen for the quiet time (longer
+		// than the operator's lease plus a request in flight), and it left no sealed record.
+		const uint64_t now = wal_pin::now_ms();
+		const uint64_t last = this->_fence_activity_ms;
+		if (now == 0 || now < last || now - last < this->_fence_quiet_ms) {
+			refusal = "refused:gen_required";
+			break;
+		}
+		pending_history p;
+		const pending_read pr = this->_read_pending_locked(p);
+		if (pr == pending_error || (pr == pending_present && p.gen != 0 && p.phase == "sealed")) {
+			refusal = "refused:gen_required";
+			break;
+		}
+		if (this->_fence_gen_store_retired(this->_fence_gen) < 0) {
+			refusal = "failed:persist";
+			break;
+		}
+		this->_fence_retired = true;
+		log_notice("handover window: leader generation %llu retired by an operation without a generation (no leader operation for %llu ms)",
+			(unsigned long long)this->_fence_gen, (unsigned long long)(now - last));
+	} while (0);
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return refusal;
+}
+
 bool storage_rocksdb::history_gen_is(uint64_t g) {
 	pthread_rwlock_rdlock(&this->_mutex_wholelock);
-	const bool same = g != 0 && g == this->_fence_gen;
+	const bool same = g != 0 && g == this->_fence_gen && !this->_fence_retired;
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return same;
 }
@@ -150,7 +213,7 @@ void storage_rocksdb::_fill_fence_snapshot_locked(fence_snapshot& snap) {
 	snap.master_id_now = this->get_master_id();
 	snap.incarnation = this->get_incarnation();
 	string v;
-	if (this->_db != NULL && this->_db->Get(this->_read_options, kReplHandoverDoneKey, &v).ok()) {
+	if (this->_db != NULL && this->_cf_meta != NULL && this->_db->Get(this->_read_options, this->_cf_meta, kReplHandoverDoneKey, &v).ok()) {
 		istringstream in(v);
 		string ver;
 		in >> ver >> snap.done_hid >> snap.done_gen >> snap.done_state >> snap.done_epoch;
@@ -190,8 +253,8 @@ int storage_rocksdb::history_fence_install(uint64_t g, fence_snapshot& snap, str
 			result = "refused:not_live";
 			break;
 		}
-		if (g < this->_fence_gen) {
-			// a stale leader: stop (it must not retry). The answer carries no state.
+		if (g < this->_fence_gen || (g == this->_fence_gen && this->_fence_retired)) {
+			// a stale leader (or one of the retired generation): stop (it must not retry). The answer carries no state.
 			snap.stored_gen = this->_fence_gen;
 			result = "refused:stale_leader";
 			break;
@@ -203,6 +266,7 @@ int storage_rocksdb::history_fence_install(uint64_t g, fence_snapshot& snap, str
 				break;
 			}
 			this->_fence_gen = g;
+			this->_fence_retired = false;
 			result = "installed";
 			log_notice("handover window: leader generation %llu installed", (unsigned long long)g);
 		} else {
@@ -218,11 +282,11 @@ int storage_rocksdb::history_fence_install(uint64_t g, fence_snapshot& snap, str
 
 namespace {
 // the answer to `op.g` against the stored generation; "" = equal
-string gen_refusal(uint64_t op_g, uint64_t stored) {
+string gen_refusal(uint64_t op_g, uint64_t stored, bool retired) {
 	if (op_g == 0) {
 		return "refused:gen_required";
 	}
-	if (op_g < stored) {
+	if (op_g < stored || (retired && op_g == stored)) {
 		return "refused:stale_leader";
 	}
 	if (op_g > stored) {
@@ -257,7 +321,7 @@ int storage_rocksdb::history_open(const open_args& a, pending_history& out, stri
 			result = "refused:not_live";
 			break;
 		}
-		const string gr = gen_refusal(a.gen, this->_fence_gen);
+		const string gr = gen_refusal(a.gen, this->_fence_gen, this->_fence_retired);
 		if (!gr.empty()) {
 			result = gr;
 			break;
@@ -433,7 +497,7 @@ int storage_rocksdb::history_seal(const seal_args& a, pending_history& out, stri
 			if (this->_db == NULL) {
 				early = "refused:not_live";
 			} else {
-				early = gen_refusal(a.gen, this->_fence_gen);
+				early = gen_refusal(a.gen, this->_fence_gen, this->_fence_retired);
 				if (early.empty()) {
 					pending_history cur;
 					const pending_read pr = this->_read_pending_locked(cur);
@@ -475,7 +539,7 @@ int storage_rocksdb::history_seal(const seal_args& a, pending_history& out, stri
 				result = "refused:not_live";
 				break;
 			}
-			const string gr = gen_refusal(a.gen, this->_fence_gen);
+			const string gr = gen_refusal(a.gen, this->_fence_gen, this->_fence_retired);
 			if (!gr.empty()) {
 				result = gr;
 				break;
@@ -623,7 +687,7 @@ int storage_rocksdb::history_arm_g(const string& hid, uint64_t gen, uint64_t map
 			result = "refused:not_live";
 			break;
 		}
-		const string gr = gen_refusal(gen, this->_fence_gen);
+		const string gr = gen_refusal(gen, this->_fence_gen, this->_fence_retired);
 		if (!gr.empty()) {
 			result = gr;
 			break;
@@ -662,7 +726,7 @@ int storage_rocksdb::history_discard_g(const string& hid, uint64_t gen, const st
 			result = "refused:not_live";
 			break;
 		}
-		const string gr = gen_refusal(gen, this->_fence_gen);
+		const string gr = gen_refusal(gen, this->_fence_gen, this->_fence_retired);
 		if (!gr.empty()) {
 			result = gr;
 			break;
@@ -695,7 +759,7 @@ int storage_rocksdb::history_discard_g(const string& hid, uint64_t gen, const st
 		const string& gone = orphan ? cur.hid : hid;
 		rocksdb::WriteBatch b;
 		b.Delete(kReplPendingHistoryKey);
-		b.Put(kReplHandoverDoneKey, "v1 " + gone + " " + boost::lexical_cast<string>(gen) + " discarded -");
+		b.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + gone + " " + boost::lexical_cast<string>(gen) + " discarded -");
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
 		const rocksdb::Status st = this->_db->Write(wo, &b);
@@ -728,7 +792,7 @@ string storage_rocksdb::history_map_gate(uint64_t gen, const string& hid, bool i
 		if (this->_db == NULL) {
 			break;
 		}
-		if (gen < this->_fence_gen) {
+		if (gen < this->_fence_gen || (gen == this->_fence_gen && this->_fence_retired)) {
 			refusal = "stale_leader";
 			break;
 		}
@@ -746,7 +810,7 @@ string storage_rocksdb::history_map_gate(uint64_t gen, const string& hid, bool i
 			break;
 		}
 		string v;
-		if (this->_db->Get(this->_read_options, kReplHandoverDoneKey, &v).ok()) {
+		if (this->_db->Get(this->_read_options, this->_cf_meta, kReplHandoverDoneKey, &v).ok()) {
 			istringstream in(v);
 			string ver, dhid, dstate;
 			uint64_t dgen = 0;

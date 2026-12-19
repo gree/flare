@@ -140,6 +140,84 @@ namespace test_op_history
 		cut_assert_equal_string("3", stat(out, "fence_stored_gen").c_str());
 	}
 
+	// the rollback to the previous release: its operator sends the old form after a generation was
+	// installed by this release's operator that is gone now (docs/handover-window.md, "Rollback")
+	void test_old_form_retires_the_generation_when_no_leader_is_acting()
+	{
+		const std::string dl = boost::lexical_cast<std::string>(wal_pin::now_ms() + 60000);
+		stg->set_fence_quiet_ms(150);
+		run("fence_install 3");
+		// the leader was heard from just now: still refused, and the generation stays
+		std::string out = run("promote_prepare h1 0 succ:1 " + dl);
+		cut_assert_equal_string("refused:gen_required", result(out).c_str());
+		out = run("prepare h1 0 succ:1 e1 e2 1 m 99999999999 inc");
+		cut_assert_equal_string("refused:gen_required", result(out).c_str());
+		cut_assert_false(stg->history_gen_retired());
+		// each leader operation, accepted or refused, restarts the quiet time
+		usleep(100 * 1000);
+		run("fence_install 3");
+		usleep(100 * 1000);
+		out = run("discard h1");
+		cut_assert_equal_string("refused:gen_required", result(out).c_str());
+		cut_assert_false(stg->history_gen_retired());
+		// quiet: the old form is accepted and the generation is retired
+		usleep(200 * 1000);
+		out = run("promote_prepare h1 0 succ:1 " + dl);
+		cut_assert_equal_string("prepared", result(out).c_str());
+		cut_assert_true(stg->history_gen_retired());
+		out = run("discard h1");
+		cut_assert_equal_string("discarded", result(out).c_str());
+		// after it the old generation's leader is stale, whatever its number
+		out = run("fence_install 3");
+		cut_assert_equal_string("refused:stale_leader", result(out).c_str());
+		out = run("fence_install 2");
+		cut_assert_equal_string("refused:stale_leader", result(out).c_str());
+		const std::string mid = stg->get_master_id();
+		out = run("open successor h2 3 0 me:1 " + dl + " " + mid + " old-inc 7 - - - -");
+		cut_assert_equal_string("refused:stale_leader", result(out).c_str());
+		out = run("arm h2 5 3");
+		cut_assert_equal_string("refused:stale_leader", result(out).c_str());
+		out = run("discard h2 3");
+		cut_assert_equal_string("refused:stale_leader", result(out).c_str());
+		out = run("fence_report h 3 0 5 10");
+		cut_assert_equal_string("refused:stale_leader", result(out).c_str());
+		// the old form keeps working; a NEWER leader installs its generation and the old form is refused again
+		out = run("promote_prepare h3 0 succ:1 " + dl);
+		cut_assert_equal_string("prepared", result(out).c_str());
+		run("discard h3");
+		out = run("fence_install 4");
+		cut_assert_equal_string("installed", result(out).c_str());
+		cut_assert_false(stg->history_gen_retired());
+		out = run("promote_prepare h4 0 succ:1 " + dl);
+		cut_assert_equal_string("refused:gen_required", result(out).c_str());
+	}
+
+	void test_retirement_survives_a_restart_and_is_not_made_while_sealed()
+	{
+		const std::string dl = boost::lexical_cast<std::string>(wal_pin::now_ms() + 60000);
+		const std::string mid = stg->get_master_id();
+		stg->set_fence_quiet_ms(0);
+		run("fence_install 3");
+		run("open successor h1 3 0 me:1 " + dl + " " + mid + " old-inc 7 - - - -");
+		cut_assert_equal_int(0, stg->set_repl_last_lsn(20));
+		std::string out = run("seal h1 3 20 " + mid + " old-inc 200 " + boost::lexical_cast<std::string>(wal_pin::now_ms() + 60000) + " 41 - - -");
+		cut_assert_equal_string("sealed", result(out).c_str());
+		// a sealed record is a handover in doubt: not for an old-form operation to settle
+		out = run("promote_prepare h9 0 succ:1 " + dl);
+		cut_assert_equal_string("refused:gen_required", result(out).c_str());
+		cut_assert_false(stg->history_gen_retired());
+		run("discard h1 3");
+		out = run("discard h9");
+		cut_assert_equal_string("already", result(out).c_str());
+		cut_assert_true(stg->history_gen_retired());
+		stg->close();
+		delete stg;
+		stg = new storage_rocksdb(dir, 32, 4, 16, 4, 2, 86400, 1024);
+		stg->open();
+		cut_assert_true(stg->history_gen_retired());
+		cut_assert_equal_string("refused:stale_leader", result(run("fence_install 3")).c_str());
+	}
+
 	void test_window_lines_open_seal_arm_discard()
 	{
 		const std::string mid = stg->get_master_id();

@@ -525,6 +525,12 @@ protected:
 	// cannot lose it), the follower hold of a sealed record, the cursor condition
 	// and the follower's wake condition.
 	uint64_t _fence_gen;
+	// the generation is retired: an old-form operator (no generation) was accepted after the leaders'
+	// quiet time; every operation of a generation <= _fence_gen is stale from then on (FENCE_GEN: "v1 g retired")
+	bool _fence_retired;
+	// wall-clock ms of the last operation that carried a generation (or of the boot): a leader is alive while it is recent
+	volatile uint64_t _fence_activity_ms;
+	uint64_t _fence_quiet_ms;
 	volatile bool _follow_paused;
 	pthread_mutex_t _cursor_mutex;
 	pthread_cond_t _cursor_cond;
@@ -534,6 +540,7 @@ protected:
 	bool _follow_wake_flag;
 	int _fence_gen_load();
 	int _fence_gen_store(uint64_t g);
+	int _fence_gen_store_retired(uint64_t g);
 	// History continuation (replica commit): the epoch the copy left, and
 	// when (wall clock ms) — under _mutex_generations
 	string _superseded_epoch;
@@ -963,6 +970,16 @@ public:
 	uint64_t get_fence_gen();
 	// true when g is the installed generation (a read; the changing operations check again themselves)
 	bool history_gen_is(uint64_t g);
+	// the leader generation is retired (see history_legacy_gate)
+	bool history_gen_retired();
+	// a generation-carrying operation arrived (accepted or not): its leader is alive
+	void history_note_gen_activity();
+	// the quiet time a generation must have had before an old-form operation retires it (default 60 s)
+	void set_fence_quiet_ms(uint64_t ms);
+	// An operation WITHOUT a generation (rc81's operator). No generation installed, or retired: ""
+	// (accepted). Installed: accepted only when no generation-carrying operation was seen for the quiet
+	// time and no sealed record exists; the generation is then retired durably. Otherwise the refusal.
+	string history_legacy_gate();
 	int history_fence_install(uint64_t g, fence_snapshot& snap, string& result);
 	int history_fence_snapshot(fence_snapshot& snap);
 	int history_open(const open_args& a, pending_history& out, string& result);

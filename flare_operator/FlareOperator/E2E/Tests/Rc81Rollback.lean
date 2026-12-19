@@ -395,6 +395,30 @@ private def stallStep (c : Ctx) (obs : List PodObs) (tracks : List SlaveTrack) :
           next := next ++ [{ name := o.name, image := o.image, ip := o.ip, items := s, stuck := stuck }]
     return (next, why)
 
+/-- A rc82 slave's process (boot id) and how many reconstructions (replica rebuilds) it had started when last seen. -/
+structure RebuildTrack where
+  name : String
+  boot : String
+  started : Nat
+
+/-- The rollback must continue the history on the rc82 slaves (the rc81 operator's prepare is accepted once the
+    rc82 leader generation is quiet), never rebuild them: an Active rc82 slave of the same process that started a
+    reconstruction since the last poll was rebuilt instead of continuing. Pods are told apart by their boot id, so a
+    pod the roll recreated starts a new track. -/
+private def rebuildStep (c : Ctx) (obs : List PodObs) (tracks : List RebuildTrack) : IO (List RebuildTrack × Option String) := do
+  let mut next : List RebuildTrack := []
+  let mut why : Option String := none
+  for o in obs do
+    if o.ready && !isOld o.image && o.role == "slave" && o.state == "active" then
+      if let some st ← c.stats o.ip then
+        let boot := (statOf st "reconstruction_boot_id").getD ""
+        let started := ((statOf st "reconstruction_started").bind (·.toNat?)).getD 0
+        if let some t := tracks.find? fun t => t.name == o.name && t.boot == boot then
+          if started > t.started && why.isNone then
+            why := some s!"the rc82 slave {o.name} started a reconstruction ({t.started} -> {started}) during the rollback: it was rebuilt, not continued; {← followReport c o.ip}"
+        next := next ++ [{ name := o.name, boot := boot, started := started }]
+  return (next, why)
+
 /-- Roll to the target and watch it: the mixed kinds seen (A, B), checked while they stand.
 
     The operator replaces the slaves first and the master last, so by itself the roll shows kind A (master on the
@@ -416,6 +440,7 @@ private def rollWatch (c : Ctx) (toNew : Bool) (fixed : List (String × String))
   let mut injected := 0
   let mut pending : Option (String × String) := none
   let mut tracks : List SlaveTrack := []
+  let mut rtracks : List RebuildTrack := []
   let t0 ← IO.monoMsNow
   let mut polls := 0
   while !finished && ((← IO.monoMsNow) - t0) < 1800000 do
@@ -427,6 +452,10 @@ private def rollWatch (c : Ctx) (toNew : Bool) (fixed : List (String × String))
     let (tracks', stalled) ← stallStep c obs tracks
     tracks := tracks'
     if let some why := stalled then return .error why
+    if !toNew then
+      let (rt, rebuilt) ← rebuildStep c obs rtracks
+      rtracks := rt
+      if let some why := rebuilt then return .error why
     match kind with
     | some k =>
       let n := if k == 'A' then seenA else seenB
@@ -576,6 +605,9 @@ private def r2 : IO TestResult := do
       | .error _ => pure ()
     pure n
   c.event s!"handover on this build done; {hLogs} pod log(s) mention a handover"
+  -- the rollback happens later than the last leader operation of this build: the leader generation it installed
+  -- must have been quiet for the time flared waits before an old-form operator retires it (60 s)
+  IO.sleep 75000
   if let some why ← startRbLoad c "r2" then return .fail why
   IO.sleep 10000
   if let some why ← setImages c oldOperator oldFlared then

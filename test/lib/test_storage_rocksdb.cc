@@ -77,6 +77,9 @@ namespace test_storage_rocksdb
 
 	void setup()
 	{
+		// the armed durable-count paths stay tested; rc82 itself refuses to arm (see
+		// test_rc81_compat_*), so the tests of those paths allow it explicitly
+		storage_rocksdb::set_allow_durable_count_arm_for_test(true);
 		stats_object = new stats();
 		stats_object->update_timestamp();
 		const char *db_dir;
@@ -547,8 +550,10 @@ void test_metadata_rows_minus_tombstones_is_not_the_live_count() {
 	}
 	for (size_t i = 0; i < h.size(); i++) db->DestroyColumnFamilyHandle(h[i]);
 	delete db;
-	cut_assert_equal_int(2, meta_rows);		// "b" (removed locally) and the tombstone
-	cut_assert_operator(meta_rows - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
+	// "b" (removed locally), the tombstone, and the clean-close count record (kept in this family
+	// since rc81 rollback compatibility)
+	cut_assert_equal_int(3, meta_rows);
+	cut_assert_operator(meta_rows - 1 - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
 	cut_remove_path(dir, NULL);
 }
 
@@ -11223,6 +11228,147 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		}
 		lc_raw_close(db, h);
 		cut_remove_path(lc_raw_dir, NULL);
+	}
+
+	// ---- rc81 rollback compatibility ------------------------------------------------------
+	// rc81 (v0.1.0-rc81) opens this data dir and treats every default-family key that its own
+	// is_reserved_key does not list as a user key (count, dump, get, replication, truncate).
+	// This is that list, copied from rc81's storage_rocksdb.cc.
+	bool rc81_is_reserved_key(const string& key) {
+		static const char* const names[] = {
+			"__flare_repl_last_lsn", "__flare_repl_master_id", "__flare_repl_source_epoch",
+			"__flare_repl_source_epoch_reason", "__flare_repl_incarnation", "__flare_repl_restore_done",
+			"__flare_repl_rebuilt_from", "__flare_repl_rebuilt_from_suspended", "__flare_copy_id",
+			"__flare_bulk_chain", "__flare_bulk_pending", "__flare_partition_binding",
+			"__flare_restored_unverified", "__flare_repl_pending_history", "__flare_repl_continued",
+			"__flare_repl_continuation", "__flare_standby_continuation", "__flare_user_write_state"
+		};
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			if (key == names[i]) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// the keys of the default family of a CLOSED data dir that rc81 would show as user keys
+	// (the column families are listed, as rc81 does, and all but the default one ignored)
+	vector<string> rc81_visible_default_keys(const char* data_dir) {
+		const string dir_s = string(data_dir) + "/flare.rocksdb";
+		const char* dir = dir_s.c_str();
+		vector<string> names;
+		rocksdb::Options o;
+		cut_assert_true(rocksdb::DB::ListColumnFamilies(o, dir, &names).ok());
+		vector<rocksdb::ColumnFamilyDescriptor> cfs;
+		for (size_t i = 0; i < names.size(); i++) {
+			cfs.push_back(rocksdb::ColumnFamilyDescriptor(names[i], rocksdb::ColumnFamilyOptions()));
+		}
+		// rc81 opens only these two: any other family would make its open fail
+		cut_assert_true(names.size() <= 2);
+		for (size_t i = 0; i < names.size(); i++) {
+			cut_assert_true(names[i] == "default" || names[i] == "flare_repl_meta");
+		}
+		vector<rocksdb::ColumnFamilyHandle*> hs;
+		rocksdb::DB* db = NULL;
+		cut_assert_true(rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(), dir, cfs, &hs, &db).ok());
+		vector<string> visible;
+		rocksdb::Iterator* it = db->NewIterator(rocksdb::ReadOptions(), hs[0]);
+		for (it->SeekToFirst(); it->Valid(); it->Next()) {
+			if (!rc81_is_reserved_key(it->key().ToString())) {
+				visible.push_back(it->key().ToString());
+			}
+		}
+		delete it;
+		for (size_t i = 0; i < hs.size(); i++) {
+			db->DestroyColumnFamilyHandle(hs[i]);
+		}
+		delete db;
+		return visible;
+	}
+
+	void test_rc81_compat_close_leaves_no_rc82_key_in_the_data_family() {
+		const char dir[] = "tmp_rocksdb_rc81_compat";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb* s = make_rocksdb(dir);
+		const int n = 50;
+		for (int i = 0; i < n; i++) {
+			char k[32];
+			snprintf(k, sizeof(k), "k%d", i);
+			cut_assert_equal_int(0, storage_set_string(s, k, "v"));
+		}
+		drop_rocksdb_noremove(s);		// the clean close writes the count record
+		vector<string> v = rc81_visible_default_keys(dir);
+		cppcut_assert_equal(static_cast<size_t>(n), v.size());
+		for (size_t i = 0; i < v.size(); i++) {
+			cut_assert_equal_char('k', v[i][0]);
+		}
+		// and the record is still used by the next open (it moved, it did not go away)
+		s = make_rocksdb(dir);
+		cppcut_assert_equal(static_cast<uint64_t>(n), static_cast<uint64_t>(s->count()));
+		drop_rocksdb(s, dir);
+	}
+
+	void test_rc81_compat_handover_record_is_not_a_data_family_key() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-a", 5), out, res));
+		cut_assert_equal_int(0, f.s->history_discard_g("w-a", 5, "rollback", res));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		cut_assert_equal_string("discarded", snap.done_state.c_str());
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		vector<string> v = rc81_visible_default_keys(win_dir);
+		cppcut_assert_equal(static_cast<size_t>(0), v.size());
+		// the record survives the restart where it now lives
+		f.s = make_rocksdb(win_dir);
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		drop_rocksdb(f.s, win_dir);
+	}
+
+	void test_rc81_compat_open_removes_the_rc82_data_family_keys() {
+		const char dir[] = "tmp_rocksdb_rc81_compat_legacy";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb* s = make_rocksdb(dir);
+		cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+		cut_assert_equal_int(0, s->put_raw_for_test(storage_rocksdb::kLegacyHandoverDoneKey, "v1 h 1 committed e"));
+		cut_assert_equal_int(0, s->put_raw_for_test(storage_rocksdb::kLegacyCountRecordKey, "1 1 x"));
+		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kLegacyHandoverDoneKey));
+		cut_assert_true(storage_rocksdb::is_reserved_key(storage_rocksdb::kLegacyCountRecordKey));
+		s->set_count_record_on_close_for_test(false);
+		drop_rocksdb_noremove(s);
+		cppcut_assert_equal(static_cast<size_t>(3), rc81_visible_default_keys(dir).size());	// a + the two legacy keys
+		s = make_rocksdb(dir);
+		s->set_count_record_on_close_for_test(false);
+		drop_rocksdb_noremove(s);
+		vector<string> v = rc81_visible_default_keys(dir);
+		cppcut_assert_equal(static_cast<size_t>(1), v.size());
+		cut_assert_equal_string("a", v[0].c_str());
+		cut_remove_path(dir, NULL);
+	}
+
+	void test_rc81_compat_durable_count_is_never_armed() {
+		const char dir[] = "tmp_rocksdb_rc81_compat_arm";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb::set_allow_durable_count_arm_for_test(false);
+		storage_rocksdb* s = make_rocksdb(dir);
+		string r;
+		cut_assert_equal_int(-1, s->durable_count_arm("v1:2:7:abc123", r));
+		cut_assert_equal_string("refused:rollback_compat", r.c_str());
+		cut_assert_false(s->durable_count_armed());
+		cut_assert_equal_string("off", s->durable_count_state().c_str());
+		drop_rocksdb_noremove(s);
+		// no marker family, no counter key, no armed file
+		vector<string> names;
+		cut_assert_true(rocksdb::DB::ListColumnFamilies(rocksdb::Options(), string(dir) + "/flare.rocksdb", &names).ok());
+		cppcut_assert_equal(static_cast<size_t>(2), names.size());
+		cut_assert_equal_int(-1, access((string(dir) + "/" + storage_rocksdb::kDurableCountArmedFile).c_str(), F_OK));
+		cut_remove_path(dir, NULL);
 	}
 
 	void test_live_count_counter_namespace_is_reserved() {

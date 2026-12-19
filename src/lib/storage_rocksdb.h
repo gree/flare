@@ -125,6 +125,9 @@ public:
 	// was written, replayed or recovered since) and the copy id is the same;
 	// otherwise the count is taken by the exact scan.
 	static const char* const kCountRecordKey;
+	// the rc82 names in the data family (kept reserved, deleted at open)
+	static const char* const kLegacyCountRecordKey;
+	static const char* const kLegacyHandoverDoneKey;
 	// the value prefix of kUserWriteStateKey while a restore holds the destination: "restore_reserved:<request id>"
 	static const char* const kRestoreReservedPrefix;
 	static const size_t kBulkChainKeep = 8;
@@ -1151,6 +1154,8 @@ public:
 	// Blob garbage collection (ini rocksdb-blob-gc, default on); takes
 	// effect at the next open
 	// test only: close() leaves no count record (the state a crash leaves)
+	// rc81 rollback compatibility: arming is refused unless a test (of the armed paths) allows it
+	static void set_allow_durable_count_arm_for_test(bool on);
 	void set_count_record_on_close_for_test(bool on) { this->_count_record_on_close = on; }
 	/** test seams: the exact key scan fails (IOError); whether the count is known exact */
 	void set_count_scan_fail_for_test(bool on) { this->_count_scan_fail_for_test = on; }

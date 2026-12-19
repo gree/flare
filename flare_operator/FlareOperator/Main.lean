@@ -841,6 +841,9 @@ private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit :=
     that builds their counter, which the rolling replaces in its usual order. It deletes
     nothing itself. -/
 private def runCountEnable (crName ns : String) (stateRef : IO.Ref FlareClusterState) (leaseHeld : IO Bool) : IO Unit := do
+  if CountEnable.armingDisabled then
+    countArmDueRef.set []
+    return
   let now ← IO.monoMsNow
   let open? ← match ← countGateOpenRef.get with
     | some (_, _, _, at_) => pure (at_ ≤ now && now ≤ at_ + CountGate.viewMaxAgeMs)

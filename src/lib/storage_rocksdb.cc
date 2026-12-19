@@ -84,7 +84,13 @@ const char* const storage_rocksdb::kReplRebuiltFromSuspendedKey = "__flare_repl_
 const char* const storage_rocksdb::kCopyIdKey = "__flare_copy_id";
 const char* const storage_rocksdb::kReplPendingHistoryKey = "__flare_repl_pending_history";
 const char* const storage_rocksdb::kReplContinuedKey = "__flare_repl_continued";
-const char* const storage_rocksdb::kReplHandoverDoneKey = "__flare_repl_handover_done";
+// rc81 rollback compatibility: these two rows live in the flare_repl_meta family under a key
+// no text-protocol client can produce (a control byte), NOT in the data family. rc81 reads that
+// family only as per-key "<epoch>|<label>|<deleted>" rows and ignores a value that does not end in
+// "|1", so it never shows them as user keys. The old data-family names stay reserved (hidden)
+// and are deleted at open.
+const char* const storage_rocksdb::kReplHandoverDoneKey = "\001flare.handover_done";
+const char* const storage_rocksdb::kLegacyHandoverDoneKey = "__flare_repl_handover_done";
 const char* const storage_rocksdb::kReplContinuationKey = "__flare_repl_continuation";
 const char* const storage_rocksdb::kStandbyContinuationKey = "__flare_standby_continuation";
 const uint64_t storage_rocksdb::kContinuationGraceMs = 120000;
@@ -102,7 +108,11 @@ const char* const storage_rocksdb::kBulkPendingKey = "__flare_bulk_pending";
 const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_binding";
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
 const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
-const char* const storage_rocksdb::kCountRecordKey = "__flare_count_record";
+const char* const storage_rocksdb::kCountRecordKey = "\001flare.count_record";
+// rc81 rollback compatibility: the durable count is never armed by rc82 (see durable_count_arm)
+static bool g_allow_durable_count_arm = false;
+void storage_rocksdb::set_allow_durable_count_arm_for_test(bool on) { g_allow_durable_count_arm = on; }
+const char* const storage_rocksdb::kLegacyCountRecordKey = "__flare_count_record";
 const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
@@ -117,8 +127,8 @@ bool storage_rocksdb::is_reserved_key(const string& key) {
 		|| key == kBulkChainKey || key == kBulkPendingKey
 		|| key == kPartitionBindingKey || key == kRestoredUnverifiedKey || key == kReplPendingHistoryKey
 		|| key == kReplContinuedKey || key == kReplContinuationKey || key == kStandbyContinuationKey
-		|| key == kReplHandoverDoneKey
-		|| key == kUserWriteStateKey || key == kCountRecordKey
+		|| key == kReplHandoverDoneKey || key == kLegacyHandoverDoneKey
+		|| key == kUserWriteStateKey || key == kCountRecordKey || key == kLegacyCountRecordKey
 		|| live_count::is_counter_key(key);
 }
 const char* const storage_rocksdb::kCountPurgeVerifiedFile = "COUNT_PURGE_VERIFIED";
@@ -1254,7 +1264,7 @@ void storage_rocksdb::_write_count_record() {
 	if (!this->_count_exact) {
 		// the count is not known exact: no record, and none left behind that
 		// a later open could take for one
-		rocksdb::Status ds = this->_db->Delete(rocksdb::WriteOptions(), kCountRecordKey);
+		rocksdb::Status ds = this->_cf_meta != NULL ? this->_db->Delete(rocksdb::WriteOptions(), this->_cf_meta, kCountRecordKey) : rocksdb::Status::OK();
 		if (!ds.ok()) {
 			log_warning("count record: stale record not deleted (%s); its sequence no longer matches, the next open scans", ds.ToString().c_str());
 		}
@@ -1268,10 +1278,13 @@ void storage_rocksdb::_write_count_record() {
 	const uint64_t count = this->_curr_items.fetch();
 	string copy_id;
 	this->_db->Get(this->_read_options, kCopyIdKey, &copy_id);
+	if (this->_cf_meta == NULL) {
+		return;
+	}
 	std::ostringstream v;
 	v << count << " " << (seq + 1) << " " << copy_id;
 	rocksdb::WriteOptions wo;
-	rocksdb::Status s = this->_db->Put(wo, kCountRecordKey, v.str());
+	rocksdb::Status s = this->_db->Put(wo, this->_cf_meta, kCountRecordKey, v.str());
 	if (!s.ok()) {
 		log_warning("count record: not written (%s); the next open scans", s.ToString().c_str());
 	}
@@ -1282,7 +1295,7 @@ bool storage_rocksdb::_read_count_record(uint64_t& count) {
 		return false;
 	}
 	string v;
-	if (!this->_db->Get(this->_read_options, kCountRecordKey, &v).ok()) {
+	if (this->_cf_meta == NULL || !this->_db->Get(this->_read_options, this->_cf_meta, kCountRecordKey, &v).ok()) {
 		return false;
 	}
 	std::istringstream in(v);
@@ -1682,6 +1695,14 @@ string storage_rocksdb::durable_count_state() {
 }
 
 int storage_rocksdb::durable_count_arm(const string& token, string& result) {
+	// rc81 rollback compatibility: an armed copy carries a marker column family (rc81 cannot open
+	// it) and counter keys in the data family (rc81 lists them as user keys). rc82 never arms; the
+	// body below stays for the release that drops the rc81 rollback requirement.
+	if (!g_allow_durable_count_arm) {
+		result = "refused:rollback_compat";
+		log_notice("durable count: arm refused (rc81 rollback compatibility)%s", "");
+		return -1;
+	}
 	// v1:<floor>:<inventoryRev>:<hash>: the operator's word that the S1 gate passed
 	// (it proves a gate ran, not that the readers are capable: that proof is the CR status)
 	vector<string> f;
@@ -2457,6 +2478,20 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 			return cs;
 		}
 		this->_cf_meta = cf;
+	}
+	// rc81 rollback compatibility: rc82 wrote these two rows into the data family before they moved
+	// to the metadata family; rc81 would list them as user keys. Remove what an earlier rc82 left.
+	if (!this->_open_skip_tomb_scan && !this->_staging) {
+		const char* legacy[] = { kLegacyHandoverDoneKey, kLegacyCountRecordKey };
+		for (size_t i = 0; i < sizeof(legacy) / sizeof(legacy[0]); i++) {
+			string lv;
+			if (this->_db->Get(this->_read_options, legacy[i], &lv).ok()) {
+				rocksdb::WriteOptions lwo;
+				lwo.sync = true;
+				rocksdb::Status ld = this->_db->Delete(lwo, legacy[i]);
+				log_notice("removed the legacy data-family key [%s]: %s", legacy[i], ld.ToString().c_str());
+			}
+		}
 	}
 	// every DB handle (open, reopen, swap, staging switch, resets) starts
 	// with an exact live tombstone count: the counter is in memory only
@@ -4474,7 +4509,7 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		}
 		b.Delete(kReplPendingHistoryKey);
 		if (p.gen != 0) {
-			b.Put(kReplHandoverDoneKey, "v1 " + p.hid + " " + boost::lexical_cast<string>(p.gen) + " committed " + p.to_epoch);
+			b.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + p.hid + " " + boost::lexical_cast<string>(p.gen) + " committed " + p.to_epoch);
 		}
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
@@ -4874,7 +4909,7 @@ int storage_rocksdb::history_discard(const string& hid, const string& why, strin
 		if (now_p.gen != 0) {
 			rocksdb::WriteBatch db_;
 			db_.Delete(kReplPendingHistoryKey);
-			db_.Put(kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
+			db_.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
 			st = this->_db->Write(wo, &db_);
 		} else {
 			st = this->_db->Delete(wo, kReplPendingHistoryKey);

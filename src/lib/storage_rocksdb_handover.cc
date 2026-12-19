@@ -150,7 +150,7 @@ void storage_rocksdb::_fill_fence_snapshot_locked(fence_snapshot& snap) {
 	snap.master_id_now = this->get_master_id();
 	snap.incarnation = this->get_incarnation();
 	string v;
-	if (this->_db != NULL && this->_db->Get(this->_read_options, kReplHandoverDoneKey, &v).ok()) {
+	if (this->_db != NULL && this->_cf_meta != NULL && this->_db->Get(this->_read_options, this->_cf_meta, kReplHandoverDoneKey, &v).ok()) {
 		istringstream in(v);
 		string ver;
 		in >> ver >> snap.done_hid >> snap.done_gen >> snap.done_state >> snap.done_epoch;
@@ -695,7 +695,7 @@ int storage_rocksdb::history_discard_g(const string& hid, uint64_t gen, const st
 		const string& gone = orphan ? cur.hid : hid;
 		rocksdb::WriteBatch b;
 		b.Delete(kReplPendingHistoryKey);
-		b.Put(kReplHandoverDoneKey, "v1 " + gone + " " + boost::lexical_cast<string>(gen) + " discarded -");
+		b.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + gone + " " + boost::lexical_cast<string>(gen) + " discarded -");
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
 		const rocksdb::Status st = this->_db->Write(wo, &b);
@@ -746,7 +746,7 @@ string storage_rocksdb::history_map_gate(uint64_t gen, const string& hid, bool i
 			break;
 		}
 		string v;
-		if (this->_db->Get(this->_read_options, kReplHandoverDoneKey, &v).ok()) {
+		if (this->_db->Get(this->_read_options, this->_cf_meta, kReplHandoverDoneKey, &v).ok()) {
 			istringstream in(v);
 			string ver, dhid, dstate;
 			uint64_t dgen = 0;

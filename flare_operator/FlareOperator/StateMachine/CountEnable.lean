@@ -46,6 +46,11 @@ inductive DcState where
     checkpoint of) a DB whose marker family requires it -/
 def armFloor : Nat := 2
 
+/-- rc81 rollback compatibility: an armed copy carries a marker column family and counter keys
+    that rc81 cannot read, and rc82 flared refuses `durable_count arm` itself. The operator
+    therefore never arms (the S1 gate and its CR status stay as they are). -/
+def armingDisabled : Bool := true
+
 def DcState.name : DcState → String
   | .off => "off" | .armed => "armed" | .ready => "ready"
 

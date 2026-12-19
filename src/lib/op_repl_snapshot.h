@@ -91,6 +91,7 @@ protected:
 	boost::function<void (uint64_t, uint64_t)>	_progress;
 	// server side: the request asked for capture mode (see the header)
 	bool				_capture;
+	bool				_want_ext_header;
 	uint64_t			_capture_deadline_sec;
 
 public:

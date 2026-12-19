@@ -52,6 +52,17 @@ class Receive(unittest.TestCase):
         with self.assertRaisesRegex(r.StreamError, "not a snapshot reply"):
             self.run_(stream([("a.sst", b"x")], mark=" other"))
 
+    def test_unknown_key_value_words_ignored(self):
+        # a newer flared's counts=/total= (asked for by a newer requester) do not break this reader
+        info = r.receive(io.BytesIO(stream([("a.sst", b"x")], mark=" capture counts=15402 total=44 future=x")),
+                         self.d, require_capture=True)
+        self.assertTrue(info["capture"])
+        self.assertEqual(info["files"], 1)
+
+    def test_key_value_words_without_capture(self):
+        info = self.run_(stream([("a.sst", b"x")], mark=" total=1"))
+        self.assertFalse(info["capture"])
+
     def test_busy_or_error_reply(self):
         with self.assertRaisesRegex(r.StreamError, "not a snapshot reply"):
             self.run_(b"SERVER_ERROR busy\r\n")

@@ -26,6 +26,7 @@
 #include "op_repl_snapshot.h"
 #include "bwlimitter.h"
 #include "snapshot_reader.h"
+#include "snapshot_header.h"
 #include <boost/lexical_cast.hpp>
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
@@ -35,6 +36,7 @@
 
 #include <algorithm>
 #include <dirent.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
@@ -66,6 +68,7 @@ op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
 		_received_count(-1),
 		_busy(false),
 		_capture(false),
+		_want_ext_header(false),
 		_capture_deadline_sec(kCaptureMaxDeadlineSec) {
 }
 
@@ -106,6 +109,9 @@ int op_repl_snapshot::_parse_text_server_parameters() {
 	// Optional: "capture [<deadline_sec>]" — the verification capture mode
 	// (see op_repl_snapshot.h). A deadline above the server maximum is cut
 	// to it; a malformed or zero one keeps the maximum.
+	// Optional, anywhere after the bandwidth: "hdr=ext" — the requester reads the extra header
+	// words (see snapshot_header.h); without it the header is the previous release's.
+	this->_want_ext_header = snapshot_header::request_wants_ext(string("repl_snapshot ") + p);
 	char w[BUFSIZ];
 	cur += tok::next(cur, w, sizeof(w));
 	if (strcmp(w, "capture") == 0) {
@@ -231,6 +237,7 @@ int op_repl_snapshot::_run_server() {
 
 	string cp_path;
 	uint64_t cp_seq = 0;
+	uint64_t capture_deadline_ms = 0;
 	// PIN file deletions for the whole serve: the receiver's follow-up WAL
 	// catch-up needs the range (cp_seq, now] to still exist on THIS node when
 	// the transfer finishes; without the pin a small wal-ttl/size cap can
@@ -252,6 +259,10 @@ int op_repl_snapshot::_run_server() {
 		// stops reading ends the serve (and its pin) instead of holding it
 		ctcp->set_write_progress_timeout_ms(kCaptureProgressMs);
 		ctcp->set_write_deadline_from_now(static_cast<int>(this->_capture_deadline_sec * 1000));
+		struct timespec dl;
+		clock_gettime(CLOCK_MONOTONIC, &dl);
+		capture_deadline_ms = static_cast<uint64_t>(dl.tv_sec) * 1000 + static_cast<uint64_t>(dl.tv_nsec) / 1000000
+			+ this->_capture_deadline_sec * 1000;
 	} else if (!this->_capture) {
 		// RESEED: the progress bound only (review 2026-10-12, round 8). Before,
 		// a receiver that stayed connected without reading held the
@@ -298,21 +309,49 @@ int op_repl_snapshot::_run_server() {
 	// The live-key count at the checkpoint's sequence, read from the checkpoint itself (exact by
 	// construction), so the receiver need not scan every key. Absent when it cannot be stated
 	// exactly; an older receiver ignores the extra word.
-	string counts_word;
-	{
-		uint64_t cp_count = 0;
-		if (rdb->read_checkpoint_count(cp_path, cp_count) == 0) {
-			counts_word = string(" counts=") + boost::lexical_cast<string>(cp_count);
-		}
+	uint64_t cp_count = 0;
+	bool counts_present = false;
+	if (this->_want_ext_header) {
+		counts_present = rdb->read_checkpoint_count(cp_path, cp_count) == 0;
 	}
 	// the live number of the CRC pass: inside the read, rate-limited by the guard (once a second), never per write
 	struct crc_progress {
 		ext_serve_guard*	guard;
 		uint64_t			base;
-		static void on_bytes(void* ctx, uint64_t pass_bytes) {
+		// capture only: the CRC pass is throttled, so no write happens during it; the capture's
+		// TOTAL deadline and a reader that went away must still end the serve inside the pass
+		// (as when the pass was unthrottled), not after it
+		bool				bounded;
+		int					sock;
+		uint64_t			deadline_ms;
+		const char*			why;
+		static uint64_t now_ms() {
+			struct timespec t;
+			clock_gettime(CLOCK_MONOTONIC, &t);
+			return static_cast<uint64_t>(t.tv_sec) * 1000 + static_cast<uint64_t>(t.tv_nsec) / 1000000;
+		}
+		static bool on_bytes(void* ctx, uint64_t pass_bytes) {
 			crc_progress* self = static_cast<crc_progress*>(ctx);
 			self->guard->checked = self->base + pass_bytes;
 			self->guard->report(false);
+			if (!self->bounded) {
+				return true;
+			}
+			if (now_ms() >= self->deadline_ms) {
+				self->why = "deadline";
+				return false;
+			}
+			if (self->sock >= 0) {
+				struct pollfd pf;
+				pf.fd = self->sock;
+				pf.events = POLLRDHUP;
+				pf.revents = 0;
+				if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL))) {
+					self->why = "write";
+					return false;
+				}
+			}
+			return true;
 		}
 	};
 
@@ -325,9 +364,10 @@ int op_repl_snapshot::_run_server() {
 	if (ext) {
 		efr.snapshot_offer(ext_peer, total_bytes);
 	}
-	snprintf(line, sizeof(line), "SNAPSHOT %llu %s %zu%s%s total=%llu\r\n",
-		(unsigned long long)cp_seq, rdb->get_master_id().c_str(), files.size(), this->_capture ? " capture" : "",
-		counts_word.c_str(), (unsigned long long)total_bytes);
+	// counts=/total= only for a requester that asked (hdr=ext): the previous release's receivers
+	// and tools read a strict 4- or 5-word header (snapshot_header.h)
+	snprintf(line, sizeof(line), "%s", snapshot_header::format(cp_seq, rdb->get_master_id(), files.size(), this->_capture,
+		this->_want_ext_header, counts_present, cp_count, total_bytes).c_str());
 	if (this->_connection->write(line, strlen(line)) < 0) {
 		rdb->remove_snapshot_checkpoint(cp_path);
 		rdb->enable_file_deletions();
@@ -391,8 +431,17 @@ int op_repl_snapshot::_run_server() {
 		crc_progress prog;
 		prog.guard = &ext_guard;
 		prog.base = ext_guard.checked;
+		prog.bounded = this->_capture && ctcp != NULL;
+		prog.sock = ctcp != NULL ? ctcp->get_sock() : -1;
+		prog.deadline_ms = capture_deadline_ms;
+		prog.why = NULL;
 		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
-			log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
+			if (prog.why != NULL) {
+				abort_why = prog.why;
+				log_warning("capture checksum pass ended (%s)", prog.why);
+			} else {
+				log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
+			}
 			r = -1;
 			break;
 		}
@@ -509,7 +558,7 @@ int op_repl_snapshot::_run_client() {
 
 	{
 		char req[64];
-		snprintf(req, sizeof(req), "repl_snapshot %llu", (unsigned long long)this->_bwlimit);
+		snprintf(req, sizeof(req), "repl_snapshot %llu %s", (unsigned long long)this->_bwlimit, snapshot_header::request_word());
 		if (this->_connection->writeline(req) < 0) {
 			return -1;
 		}

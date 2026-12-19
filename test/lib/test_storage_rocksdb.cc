@@ -8535,6 +8535,8 @@ namespace {
 	struct serve_op : public op_repl_snapshot {
 		serve_op(shared_connection c, storage* st) : op_repl_snapshot(c, st) {}
 		using op_repl_snapshot::_run_server;
+		// what the request word "hdr=ext" of this release's receiver sets (the test calls _run_server, not the request parse)
+		void ask_extended_header() { this->_want_ext_header = true; }
 	};
 
 	struct serve_run {
@@ -8701,6 +8703,7 @@ void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
 	cut_assert_operator(sp.afd, >=, 0);
 	shared_connection sc(new connection_tcp(sp.afd, sp.addr));
 	serve_op* sop = new serve_op(sc, m);
+	sop->ask_extended_header();		// the receiver below is this release's: it names the total in its progress
 	live_serve_run sr;
 	sr.op = sop;
 	sr.done = false;

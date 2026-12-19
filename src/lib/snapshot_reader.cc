@@ -172,8 +172,8 @@ int snapshot_reader::crc(uint32_t& out, char* buf, crc_progress_fn progress, voi
 		this->_charge(have);
 		// the pages this pass faulted in are dropped now (the originally resident ones stay)
 		this->_release_to(released, off);
-		if (progress != NULL) {
-			progress(ctx, off);
+		if (progress != NULL && !progress(ctx, off)) {
+			return -1;
 		}
 	}
 	out = c;

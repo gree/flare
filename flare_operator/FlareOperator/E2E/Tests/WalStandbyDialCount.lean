@@ -25,8 +25,9 @@
       masters' curr_items, and the copies equal the masters' (dump compare).
   C2  the in-cluster receiver: a replica loses its volume (its PVC is deleted with the pod), is rebuilt from the
       master's snapshot (rocksdb_snapshot_bootstrap > 0; the WAL reconstruction is switched off by the test seam
-      so the rebuild is a snapshot), its log has the full scan and no carried-count line, and its curr_items
-      equals the master's.
+      so the rebuild is a snapshot), its log has the full scan (the staging copy's exact-scan line after the
+      "snapshot received" line: this receiver does not go through swap_in_snapshot) and no carried-count line,
+      and its curr_items equals the master's.
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -91,6 +92,21 @@ private def masterItems : IO (Option (List Nat)) := do
 private def scannedValues (lines : List String) (skip : Nat) : List Nat :=
   ((lines.filter (containsSubstr · scanMark)).drop skip).filterMap fun l =>
     match l.splitOn "scanned every key: " with
+    | [_, rest] => (rest.takeWhile Char.isDigit).toNat?
+    | _ => none
+
+/-- the in-cluster receiver installs the snapshot as a staging copy (handler_reconstruction, _staged_rebuild), not
+    through swap_in_snapshot: its full scan is the "curr_items seeded by an exact scan: N live key(s)" line of the
+    staging open, the first such line after the last "snapshot received into" line (the lines before it are the
+    open of the empty volume) -/
+private def receivedMark : String := "snapshot received into ["
+private def stagedScanMark : String := "curr_items seeded by an exact scan: "
+
+private def stagedScanValue (lines : List String) : Option Nat :=
+  let after := (lines.reverse.takeWhile (fun l => !containsSubstr l receivedMark)).reverse
+  if after.length == lines.length then none else
+  (after.find? (containsSubstr · stagedScanMark)).bind fun l =>
+    match l.splitOn stagedScanMark with
     | [_, rest] => (rest.takeWhile Char.isDigit).toNat?
     | _ => none
 
@@ -197,7 +213,7 @@ private def c2 : IO TestResult := do
     return .fail s!"{sPod} did not reach the master's key count (replica {(← statNat sIp "curr_items").getD 0}, master {(← statNat mIp "curr_items").getD 0})"
   discard <| waitClusterSettled armedCfg
   let lines := (← kubectlLogs sPod ns 200000).splitOn "\n"
-  let taken := scannedValues lines 0
+  let taken := scannedValues lines 0 ++ (stagedScanValue lines).toList
   c.event s!"{sPod}: counts scanned at the install {taken}; carried-count lines {countOf lines carriedMark}; master curr_items {(← statNat mIp "curr_items").getD 0}"
   if taken.isEmpty then
     return .fail s!"{sPod} was rebuilt from a snapshot that carries no count, yet its log has no full-scan line"

@@ -335,9 +335,20 @@ private def setImages (c : Ctx) (op flared : String) : IO (Option String) := do
   if !up then return some "the operator never answered node sync after its image change"
   let opImg := (← kubectlGetJsonpath "deployment" c.cfg.operatorName ns "{.spec.template.spec.containers[?(@.name==\"flare-operator\")].image}").toOption.getD ""
   if opImg.trim != op then return some (notSetUp s!"the operator Deployment runs '{opImg.trim}', expected {op}")
-  match ← kubectl ["set", "image", s!"statefulset/{c.cfg.name}-nodes", "-n", ns, s!"flared={flared}"] with
-  | .error e => return some s!"the flared image could not be set to {flared}: {e.take 200}"
-  | .ok _ => return none
+  -- the StatefulSet update goes through the operator's admission webhook (failurePolicy Fail); right after the
+  -- operator's own roll its Service can still point at no ready endpoint (50505981373: "failed calling webhook"),
+  -- so a webhook-call failure is retried for up to 120 s, as a GitOps sync would; any other error fails at once
+  let mut lastErr := ""
+  for _ in [0:24] do
+    match ← kubectl ["set", "image", s!"statefulset/{c.cfg.name}-nodes", "-n", ns, s!"flared={flared}"] with
+    | .ok _ => return none
+    | .error e =>
+      lastErr := e
+      if !containsSubstr e "failed calling webhook" then
+        return some s!"the flared image could not be set to {flared}: {e.take 600}"
+      c.event s!"the flared image change was refused by an unreachable webhook; retrying in 5 s: {e.take 600}"
+      IO.sleep 5000
+  return some s!"the flared image could not be set to {flared} (the webhook stayed unreachable for 120 s): {lastErr.take 600}"
 
 private def podUidOf (ns pod : String) : IO String := do
   match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with

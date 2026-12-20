@@ -88,7 +88,9 @@ private def debugPod : String := cfg.debugPod
 private def port : Nat := cfg.flarePort
 private def ctx (test : String) : Ctx := { cfg := cfg, suite := "wal-pre-gate-mixed", test := test }
 private def extHost : String := s!"{cfg.name}-nodes-external.{ns}.svc.cluster.local"
-private def podHost (i : Nat) : String := s!"{cfg.name}-{i}.{ns}.svc.cluster.local"
+-- the pod's own name in the StatefulSet's headless Service (50641744486 / 50644048323 sent every probe to
+-- "{cfg.name}-{i}.{ns}...", a name nothing answers: no probe ever reached a pod, so none was held)
+private def podHost (i : Nat) : String := s!"{cfg.name}-nodes-{i}.{cfg.name}-nodes.{ns}.svc.cluster.local"
 
 /-- Why the released images cannot be used (set by the setup). -/
 initialize pgMissing : IO.Ref (Option String) ← IO.mkRef none

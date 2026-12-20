@@ -32,6 +32,7 @@ private def fresh : Entry :=
 private def okObs (now : Nat) : Obs :=
   { nowMs := now, successorEligible := true, oldBoot := some 7, droppedToSuccessor := some 3,
     failedToSuccessor := some 0, inFlightToSuccessor := some 0, oldMapVersion := some 0,
+    preFwd := some { inFlight := 0 },
     successorBinding := some "u1|b1|c1" }
 
 private def roleOf (s : FlareClusterState) (k : String) : Option (FlareRole × FlareState) :=
@@ -151,6 +152,29 @@ private def rereadResults : List (String × Bool) := Id.run do
   r := r ++ [("reread: the pending reason carries the in-flight count, the failed counter vs baseline and the applied version",
               has "proxy_write_in_flight[s:12121]=2" && has "proxy_write_failed grew 0 -> 1"
                 && has "map version applied 0 (V1 42)" && (drainPending draining (okObs 1300)) == "")]
+  -- the successor's pre-forward evidence toward the old master gates V2 (T9, mixed releases)
+  let stepWith := fun (p : Option PreFwd) => step {} draining { okObs 1300 with preFwd := p }
+  let stays := fun (p : Option PreFwd) => let (e', a) := stepWith p; e'.phase == .draining && a == .none
+  let goes := fun (p : Option PreFwd) => let (e', a) := stepWith p; e'.phase == .promoting && a == .send && e'.drainProven
+  r := r ++ [("pre gate: a pre forward still queued to the old master (proxy_pre_in_flight > 0) keeps the drain unproven: V2 waits",
+              stays (some { inFlight := 1 }) && stays (some { inFlight := 3, unansweredAgeMs := some 99999 })
+                && goes (some { inFlight := 0 }))]
+  r := r ++ [("pre gate: a pre forward that ended unanswered recently waits; one older than the hold (master-wait-msec 20 s + 5 s) goes on",
+              stays (some { inFlight := 0, unansweredAgeMs := some 0 })
+                && stays (some { inFlight := 0, unansweredAgeMs := some preUnansweredHoldMs })
+                && goes (some { inFlight := 0, unansweredAgeMs := some (preUnansweredHoldMs + 1) })
+                && goes (some { inFlight := 0, unansweredAgeMs := none }))]
+  r := r ++ [("pre gate: statistics missing (an older successor, an unreadable reply) wait, never read as zero (fail closed)",
+              stays none && !preForwardClear none)]
+  -- the bound (Th) still ends the wait: the existing abort and rollback
+  let late := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := none }
+  let late2 := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := some { inFlight := 2 } }
+  r := r ++ [("pre gate: at Th with the evidence missing or not clear the handover aborts (rollback), it is never promoted",
+              late.1.phase == .aborted && late.2 == .send && late2.1.phase == .aborted && late2.2 == .send)]
+  r := r ++ [("pre gate: the pending reason names the queued count, the unanswered age or the missing statistics",
+              ((drainPending draining { okObs 1300 with preFwd := some { inFlight := 2 } }).splitOn "proxy_pre_in_flight[old master]=2").length > 1
+                && ((drainPending draining { okObs 1300 with preFwd := some { inFlight := 0, unansweredAgeMs := some 700 } }).splitOn "unanswered 700 ms ago").length > 1
+                && ((drainPending draining { okObs 1300 with preFwd := none }).splitOn "not readable").length > 1)]
   return r
 
 /-- The pre-V1 drain (flare-handover-window-2s): V1 waits, outside the window,

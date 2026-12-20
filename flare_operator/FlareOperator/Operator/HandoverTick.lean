@@ -771,6 +771,7 @@ def hoReads (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (ac : HoAcc) (e 
     inFlightToSuccessor := oldOut.bind (statDest · "proxy_write_in_flight" e.successor),
     droppedToSuccessor := oldOut.bind (statDest · "proxy_write_dropped" e.successor),
     failedToSuccessor := oldOut.bind (statDest · "proxy_write_failed" e.successor),
+    preFwd := preFwdOf succOut e.oldMaster,
     entryVersions := versions,
     successorOwnRole := succOut.bind (statStr · "own_role"),
     successorR3 := succR3,
@@ -1037,7 +1038,11 @@ def hoStepOne (hc : HoCtx) (tk : HoTick) (rd : HoRd) (e : Handover.Entry) : IO H
       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
     rereadFirst.set false
     let o2 ← stepTimed s!"HANDOVER p{e.partition}" "drain read (old master's stats)" (podStatsOf e.oldMaster ns)
+    -- the successor's pre-forward evidence toward the old master is read with
+    -- every drain reading (draining only: the gate is checked there)
+    let s2 ← if eMid.phase == .draining then stepTimed s!"HANDOVER p{e.partition}" "drain read (successor's pre-forward stats)" (podStatsOf e.successor ns) else pure none
     let obs2 : Handover.Obs := { obs with
+      preFwd := if eMid.phase == .draining then preFwdOf s2 e.oldMaster else obs.preFwd,
       nowMs := ← IO.monoMsNow,
       oldMapVersion := o2.bind (statNat · "node_map_version"),
       oldBoot := o2.bind (statNat · "reconstruction_boot_id"),

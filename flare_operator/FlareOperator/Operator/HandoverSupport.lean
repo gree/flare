@@ -188,6 +188,21 @@ def statDest (out name dest : String) : Option Nat :=
   | some n => some n
   | none => if (statNat out name).isSome then some 0 else none
 
+/-- The successor's evidence about the client writes it passed on to
+    `oldMaster` (the node key), from ITS stats reply: `proxy_pre_in_flight`
+    (the total is always sent by a flared that has the statistic: an absent
+    destination is 0) and `proxy_pre_unanswered_age_ms[old master]` (absent =
+    none since the process started). No reply, or one without the total (an older
+    flared), is `none`: not known. -/
+def preFwdOf (succOut : Option String) (oldMaster : String) : Option Handover.PreFwd :=
+  match succOut with
+  | none => none
+  | some out =>
+    if !statsReplyComplete out then none else
+    match statDest out "proxy_pre_in_flight" oldMaster with
+    | none => none
+    | some n => some { inFlight := n, unansweredAgeMs := statNat out s!"proxy_pre_unanswered_age_ms[{oldMaster}]" }
+
 -- ═══════════════════════════════════════════════════════════════════════
 -- HISTORY CONTINUATION (docs/design-handover-history-continuation.md,
 -- addenda 1-3; off unless FLARE_OPERATOR_HISTORY_CONTINUATION=on)

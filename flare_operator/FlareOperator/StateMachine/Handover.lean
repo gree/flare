@@ -220,6 +220,44 @@ structure Config where
   pendingGraceMs : Nat := 30000
   deriving Repr
 
+/-- What the SUCCESSOR's flared reports about the client writes it passed on
+    to the old master (pre forwards): `proxy_pre_in_flight[old master]` and the
+    age of the last one that may have been sent and ended with no answer known
+    (`proxy_pre_unanswered_age_ms[old master]`; none = no such one since the
+    process started). An old master that is still an older release applies a
+    pre that reaches it AFTER V2 as a replica's copy (the successor is the master
+    by then) and answers STORED, and the new master has nothing (T9). -/
+structure PreFwd where
+  inFlight : Nat
+  unansweredAgeMs : Option Nat := none
+  deriving Repr, BEq
+
+/-- How long (ms) after its last unanswered pre forward the successor may be
+    promoted: the longest an older old master holds a forward before it decides
+    (its `master-wait-msec`, 20 s by default) plus 5 s of margin. -/
+def preUnansweredHoldMs : Nat := 25000
+
+/-- The pre-forward evidence allows V2: nothing is queued to the old master and
+    the last forward that may have been sent without an answer is older than
+    the hold. `none` (the successor's reply has no such statistics: an older
+    flared, or it was unreadable) is never clear: fail closed, wait. -/
+def preForwardClear : Option PreFwd → Bool
+  | none => false
+  | some p => p.inFlight == 0 && (match p.unansweredAgeMs with
+      | none => true
+      | some a => a > preUnansweredHoldMs)
+
+/-- Why the pre-forward evidence does not allow V2 yet ("" = it does). -/
+def preForwardPending (p : Option PreFwd) : String :=
+  match p with
+  | none => "the successor's proxy_pre_in_flight / proxy_pre_unanswered_age_ms are not readable (an older flared or no reply)"
+  | some p =>
+    (if p.inFlight == 0 then "" else s!"proxy_pre_in_flight[old master]={p.inFlight}") ++
+    (match p.unansweredAgeMs with
+      | some a => if a > preUnansweredHoldMs then "" else
+          (if p.inFlight == 0 then "" else ", ") ++ s!"a pre forward to the old master ended unanswered {a} ms ago (hold {preUnansweredHoldMs} ms)"
+      | none => "")
+
 /-- What Main observed this pass for one entry. `none` = not readable now;
     an unreadable value never advances a phase. -/
 structure Obs where
@@ -235,6 +273,9 @@ structure Obs where
   inFlightToSuccessor : Option Nat := none
   droppedToSuccessor : Option Nat := none
   failedToSuccessor : Option Nat := none
+  /-- the successor's pre-forward evidence toward the old master (read from the
+      SUCCESSOR's stats); none = not readable: V2 waits (fail closed) -/
+  preFwd : Option PreFwd := none
   /-- node_map_version reported by every pod that can take a client write
       (including the old master and the successor) -/
   entryVersions : List (String × Option Nat) := []
@@ -451,7 +492,7 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
         if expired then (toPhase e .aborted o.nowMs s!"not drained within {cfg.handoverMs} ms ({e.phase})", .send)
         else (e, .none)
     else
-      if o.inFlightToSuccessor == some 0 && drainClean e o then
+      if o.inFlightToSuccessor == some 0 && drainClean e o && preForwardClear o.preFwd then
         if cfg.continuation then
           ({ toPhase e .preparing o.nowMs with drainProven := true }, .prepare)
         else
@@ -608,7 +649,9 @@ def drainPending (e : Entry) (o : Obs) : String :=
       | _, _ => ["proxy_write_failed unreadable"]) ++
     (match e.oldBoot, o.oldBoot with
       | some b0, some b => if b0 == b then [] else [s!"boot id {b0} -> {b}"]
-      | _, _ => ["boot id unreadable"])
+      | _, _ => ["boot id unreadable"]) ++
+    (let w := preForwardPending o.preFwd
+     if w.isEmpty then [] else [w])
   if parts.isEmpty then "" else
     s!"{String.intercalate ", " parts}; map version applied {num o.oldMapVersion} (V1 {num e.v1})"
 

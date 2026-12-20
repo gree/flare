@@ -27,6 +27,7 @@
 #ifndef	STATS_H
 #define	STATS_H
 
+#include <boost/function.hpp>
 #include <boost/lexical_cast.hpp>
 
 #include <map>
@@ -262,8 +263,16 @@ public:
 		uint64_t total;											// sum of in_flight
 		map<string, uint64_t> unanswered;		// destination -> attempts ended with no answer (absent: 0)
 		map<string, uint64_t> age_ms;				// destination -> ms since the last of them was sent (absent: none)
+		uint64_t map_version;								// node map version read BEFORE the counts (get_pre_snapshot_after)
 	};
 	pre_snapshot get_pre_snapshot();
+	// The counts together with the map version the node had applied when the
+	// reading began: the version is read first, then the counts under their
+	// lock. A pre forward is routed by the map in force when it is counted, so
+	// once map_version is V1 or more the counts cover everything sent under an
+	// older map and nothing counted later goes to a master that V1 demoted. A
+	// version read after the counts proves nothing about them.
+	pre_snapshot get_pre_snapshot_after(const boost::function<uint64_t()>& read_map_version);
 	static uint64_t monotonic_ms();
 	void increment_proxy_write_failed(const string& dest);
 	void increment_proxy_write_skipped(const string& dest);

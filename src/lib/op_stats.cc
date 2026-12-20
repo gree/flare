@@ -35,6 +35,7 @@
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
 #endif
+#include <boost/bind.hpp>
 #include <malloc.h>
 #include <sstream>
 
@@ -229,8 +230,13 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 		// (its presence says the per-destination lines are complete, an absent
 		// destination = 0, an absent total = an older flared: unknown). It also
 		// tells a reader that this flared judges a marked pre by the mark.
+		// The map version applied is read BEFORE the counts, in the same call
+		// (stats::get_pre_snapshot_after), and sent as proxy_pre_map_version: a
+		// version read after the counts (node_map_version, further down) could
+		// show V1 applied for counts taken under the old map.
 		{
-			stats::pre_snapshot ps = stats_object->get_pre_snapshot();
+			stats::pre_snapshot ps = stats_object->get_pre_snapshot_after(boost::bind(&cluster::get_node_map_version, cl));
+			_send_stat("proxy_pre_map_version", ps.map_version);
 			for (map<string, uint64_t>::const_iterator it = ps.in_flight.begin(); it != ps.in_flight.end(); it++) {
 				char key[BUFSIZ];
 				snprintf(key, sizeof(key), "proxy_pre_in_flight[%s]", it->first.c_str());

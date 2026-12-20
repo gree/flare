@@ -451,8 +451,13 @@ void stats::pre_in_flight_add(const string& dest) {
 void stats::pre_unanswered_mark(const string& dest, uint64_t send_ms) {
 	pthread_mutex_lock(&this->_mutex_repl_in_flight);
 	this->_pre_unanswered_count[dest]++;
-	// +1: 0 never means a time
-	this->_pre_unanswered_last_send_ms[dest] = send_ms + 1;
+	// +1: 0 never means a time. The LATEST send time is kept: attempts finish
+	// in any order (A sent, the old master restarts, B sent, B fails, A fails
+	// late), and an older attempt must never move the time back before B.
+	uint64_t& last = this->_pre_unanswered_last_send_ms[dest];
+	if (send_ms + 1 > last) {
+		last = send_ms + 1;
+	}
 	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
 }
 
@@ -468,14 +473,26 @@ void stats::pre_in_flight_settle(const string& dest, bool unanswered, uint64_t s
 	}
 	if (unanswered) {
 		this->_pre_unanswered_count[dest]++;
-		this->_pre_unanswered_last_send_ms[dest] = send_ms + 1;
+		// the latest send time only (see pre_unanswered_mark)
+		uint64_t& last = this->_pre_unanswered_last_send_ms[dest];
+		if (send_ms + 1 > last) {
+			last = send_ms + 1;
+		}
 	}
 	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
+}
+
+stats::pre_snapshot stats::get_pre_snapshot_after(const boost::function<uint64_t()>& read_map_version) {
+	const uint64_t version = read_map_version();
+	pre_snapshot r = this->get_pre_snapshot();
+	r.map_version = version;
+	return r;
 }
 
 stats::pre_snapshot stats::get_pre_snapshot() {
 	pre_snapshot r;
 	r.total = 0;
+	r.map_version = 0;
 	uint64_t now = 0;
 	map<string, uint64_t> last;
 	pthread_mutex_lock(&this->_mutex_repl_in_flight);

@@ -35,6 +35,7 @@
 #include "server.h"
 #include "op_get.h"
 
+#include <boost/ref.hpp>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <fcntl.h>
@@ -646,6 +647,72 @@ namespace test_handler_proxy {
 		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
 		uint64_t age = 0;
 		cut_assert_equal_boolean(false, pre_unanswered_age_of(label, &age));
+	}
+
+	// attempts finish in any order: A is sent, B is sent later, B ends unanswered
+	// first and A ends unanswered after it (settle, mark in both orders). The age
+	// stays that of the LATEST send: an older attempt finishing late must not move
+	// the time back (it would read a retired old master's process as newer than B)
+	void test_the_last_unanswered_send_time_is_the_latest_whatever_the_completion_order() {
+		const uint64_t now = stats::monotonic_ms();
+		const uint64_t send_a = now - 40000;
+		const uint64_t send_b = now - 100;
+		{
+			const string label = "pre-order-settle:1";
+			stats_object->pre_in_flight_add(label);
+			stats_object->pre_in_flight_add(label);
+			stats_object->pre_in_flight_settle(label, true, send_b);
+			stats_object->pre_in_flight_settle(label, true, send_a);
+			cut_assert_equal_int(2, (int)pre_unanswered_of(label));
+			uint64_t age = 0;
+			cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age));
+			cut_assert_operator(age, <, (uint64_t)20000, cut_message("age %llu: the older attempt moved the time back", (unsigned long long)age));
+		}
+		{
+			const string label = "pre-order-mark:1";
+			stats_object->pre_unanswered_mark(label, send_b);
+			stats_object->pre_unanswered_mark(label, send_a);
+			uint64_t age = 0;
+			cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age));
+			cut_assert_operator(age, <, (uint64_t)20000, cut_message("age %llu: the older attempt moved the time back", (unsigned long long)age));
+		}
+		{
+			// the natural order still advances the time
+			const string label = "pre-order-forward:1";
+			stats_object->pre_unanswered_mark(label, send_a);
+			stats_object->pre_unanswered_mark(label, send_b);
+			uint64_t age = 0;
+			cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age));
+			cut_assert_operator(age, <, (uint64_t)20000);
+		}
+	}
+
+	// the map version of a pre snapshot is the one read BEFORE the counts: a
+	// version that advances (V1 applied) while the snapshot is being taken, with a
+	// pre forward counted under the old map in between, is reported as the old
+	// version, never as one newer than the counts
+	struct straddle_reader {
+		string label;
+		uint64_t version;
+		uint64_t operator()() {
+			const uint64_t before = this->version;
+			// the map moves on and a forward routed by the OLD map is counted, both
+			// after the version was read and before the counts are
+			this->version = before + 1;
+			stats_object->pre_in_flight_add(this->label);
+			return before;
+		}
+	};
+	void test_a_pre_snapshot_reports_the_map_version_read_before_its_counts() {
+		straddle_reader rd;
+		rd.label = "pre-straddle:1";
+		rd.version = 8;
+		stats::pre_snapshot m = stats_object->get_pre_snapshot_after(boost::ref(rd));
+		cut_assert_equal_int(8, (int)m.map_version);
+		cut_assert_equal_int(9, (int)rd.version);
+		cut_assert_equal_int(1, (int)(m.in_flight.count(rd.label) ? m.in_flight[rd.label] : 0));
+		stats_object->pre_in_flight_settle(rd.label, false, 0);
+		cut_assert_equal_int(0, (int)pre_in_flight_of(rd.label));
 	}
 
 	// a post (to a replica) is not counted as a pre

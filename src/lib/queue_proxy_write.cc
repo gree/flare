@@ -67,6 +67,8 @@ queue_proxy_write::queue_proxy_write(cluster* cl, storage* st, vector<string> pr
 		_result(op::result_none),
 		_result_message(""),
 		_post_proxy(false),
+		_forward_kind(op::forward_none),
+		_maybe_sent(false),
 		_generic_value(0),
 		_foreign(false),
 		_in_flight(false),
@@ -298,6 +300,19 @@ string queue_proxy_write::foreign_outcome_counter(const string& sent_op, op::res
 }
 
 // {{{ public methods
+void queue_proxy_write::freeze_forward_kind() {
+	if (this->_forward_kind == op::forward_none && !this->_foreign) {
+		this->_forward_kind = this->_post_proxy ? op::forward_post : op::forward_pre;
+	}
+}
+
+bool queue_proxy_write::is_idempotent_op(const string& op_ident) {
+	// the same change sent twice leaves the same state: a set (with its
+	// version or none), a delete, a touch/gat. add, replace, cas, append,
+	// prepend, incr and decr give another result (or another value) a second time.
+	return op_ident == "set" || op_ident == "delete" || op_ident == "touch" || op_ident == "gat";
+}
+
 int queue_proxy_write::run(shared_connection c) {
 	if (this->_foreign && this->_post_proxy) {
 		return this->_run_foreign(c);
@@ -345,6 +360,8 @@ int queue_proxy_write::run(shared_connection c) {
 		return -1;
 	}
 	p->set_proxy(this->_proxy);
+	this->freeze_forward_kind();
+	p->set_forward_kind(this->_forward_kind);
 	// _entry.repl_tag was set by the ctor, before the item was shared
 
 	if (held) {
@@ -355,6 +372,38 @@ int queue_proxy_write::run(shared_connection c) {
 	}
 	int retry = held ? 1 : queue_proxy_write::max_retry;
 	while (!held && retry > 0) {
+		if (!this->_post_proxy && this->_cluster != NULL) {
+			// Before EACH attempt of a client write on its way to the master:
+			// the destination may have stopped being the master of the key's
+			// partition while the forward waited (behind a connect that kept
+			// failing, behind earlier forwards). Sent now, a node that became a
+			// replica of the new master would answer for a write the new master
+			// never has (T9, 50575272362). Not yet sent by any attempt: skipped,
+			// and the sender routes it again by the map in force. Possibly sent:
+			// never skipped (it may be applied already) and never sent again
+			// unless the same change repeated is the same state.
+			string dest_key;
+			if (const connection_tcp* dctp = dynamic_cast<const connection_tcp*>(c.get())) {
+				dest_key = this->_cluster->to_node_key(dctp->get_host(), dctp->get_port());
+			}
+			if (!dest_key.empty() && !this->_cluster->is_forward_target_master(this->_entry, dest_key)) {
+				if (!this->_maybe_sent) {
+					log_notice("skip a client write queued to %s: it is not the master of the key's partition in the map in force (key=%s)", dest_key.c_str(), this->_entry.key.c_str());
+					this->_skipped = true;
+					delete p;
+					return 0;
+				}
+				log_warning("a client write sent to %s may have been applied there, and it is not the master of the key's partition now: not sent again, the client hears an error (op=%s, key=%s)", dest_key.c_str(), this->_op_ident.c_str(), this->_entry.key.c_str());
+				delete p;
+				return -1;
+			}
+			if (this->_maybe_sent && !queue_proxy_write::is_idempotent_op(this->_op_ident)) {
+				log_warning("a client %s sent to %s got no answer: not sent again (it is not idempotent), the client hears an error (key=%s)", this->_op_ident.c_str(), dest_key.c_str(), this->_entry.key.c_str());
+				delete p;
+				return -1;
+			}
+		}
+		this->_maybe_sent = true;
 		if (p->run_client(this->_entry) >= 0) {
 			break;
 		}

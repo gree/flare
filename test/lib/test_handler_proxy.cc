@@ -28,6 +28,7 @@
 #include "stats.h"
 #include "handler_proxy.h"
 #include "mock_cluster.h"
+#include "connection_iostream.h"
 
 #include "queue_proxy_read.h"
 #include "queue_proxy_write.h"
@@ -272,6 +273,273 @@ namespace test_handler_proxy {
 		cut_assert_equal_boolean(false, q->is_success());
 		cut_assert_equal_int(op::result_none, q->get_result());
 		cut_assert_equal_int(0, stats_object->get_total_thread_queue());
+	}
+
+
+	// ---- a client write forwarded to the master (pre) and a master's change
+	// sent to a replica (post): the wire mark, and the check before each send
+	// (T9, full matrix 50575272362: a forward queued behind a broken
+	// connection was sent after the map had made its destination a replica;
+	// the destination took it for the new master's own change) ----
+
+	static const char* const all_idents[] = { "set", "add", "replace", "cas", "append", "prepend", "incr", "decr", "delete", "touch", "gat", NULL };
+	static const char* const non_idempotent_idents[] = { "add", "replace", "cas", "append", "prepend", "incr", "decr", NULL };
+	static const char* const sender_key = "me:1";
+
+	// a queue as the writer builds it: its cluster, this node's key last on the
+	// proxy list, pre (client write to the master) or post (to a replica)
+	shared_queue_proxy_write fwd_queue(const string& ident, bool post) {
+		vector<string> proxy;
+		proxy.push_back(sender_key);
+		storage::entry e = get_entry(" key 0 0 5 3", storage::parse_type_set, "VALUE");
+		shared_queue_proxy_write q(new queue_proxy_write(cl, NULL, proxy, e, ident));
+		q->set_post_proxy(post);
+		q->freeze_forward_kind();
+		return q;
+	}
+
+	// the destination is `dest_is_master` for the key's partition in the map in force
+	void fwd_map(cluster::role dest_role, bool dest_is_master, cluster::node* dest) {
+		*dest = cl->set_node("localhost", port, dest_role, cluster::state_active, 0, 100);
+		cluster::node other = cl->set_node("other", 12121, dest_is_master ? cluster::role_slave : cluster::role_master, cluster::state_active, 0, 100);
+		if (dest_is_master) {
+			cl->set_partition(0, *dest, &other, 1);
+		} else {
+			cl->set_partition(0, other, dest, 1);
+		}
+	}
+
+	// the first line of what the destination has been sent so far
+	string fwd_first_line(shared_connection_tcp c) {
+		char* p = NULL;
+		if (c->readline(&p) < 0) {
+			return "";
+		}
+		string r(p);
+		delete[] p;
+		return r;
+	}
+
+	// bytes the destination was sent, without waiting for any
+	bool fwd_anything_received() {
+		usleep(300 * 1000);
+		vector<shared_connection_tcp> more = s->wait();
+		for (size_t k = 0; k < more.size(); k++) {
+			cs.push_back(more[k]);
+		}
+		for (size_t k = 0; k < cs.size(); k++) {
+			char b[64];
+			if (::recv(cs[k]->get_sock(), b, sizeof(b), MSG_DONTWAIT | MSG_PEEK) > 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	shared_connection_tcp fwd_accept() {
+		for (int r = 0; r < 100; r++) {
+			vector<shared_connection_tcp> more = s->wait();
+			for (size_t k = 0; k < more.size(); k++) {
+				cs.push_back(more[k]);
+			}
+			if (more.size() > 0) {
+				return more[0];
+			}
+			usleep(100 * 1000);
+		}
+		cut_fail("no connection arrived");
+		return shared_connection_tcp();
+	}
+
+	// an answer the op sent for `ident` parses
+	string fwd_answer(const string& ident, bool post) {
+		if (ident == "delete" || ident == "touch" || ident == "gat") {
+			return "NOT_FOUND";
+		}
+		if (!post && (ident == "incr" || ident == "decr")) {
+			return "5";
+		}
+		return "STORED";
+	}
+
+	struct probe_queue : public queue_proxy_write {
+		probe_queue(cluster* c, vector<string> proxy, storage::entry e, const string& ident):
+				queue_proxy_write(c, NULL, proxy, e, ident) { }
+		op_proxy_write* make(const string& ident, shared_connection c) { return this->_get_op(ident, c); }
+	};
+
+	// the line each op sends carries the mark of its queue, whatever the op: the
+	// first token of the proxy list, naming the sender (the last node on the list)
+	void test_every_forward_is_marked_pre_or_post_on_the_wire() {
+		for (int post = 0; post < 2; post++) {
+			for (int i = 0; all_idents[i] != NULL; i++) {
+				const string ident = all_idents[i];
+				vector<string> proxy;
+				proxy.push_back("a:1");
+				proxy.push_back(sender_key);
+				storage::entry e = get_entry(" key 0 0 5 3", storage::parse_type_set, "VALUE");
+				probe_queue q(NULL, proxy, e, ident);
+				q.set_post_proxy(post == 1);
+				q.freeze_forward_kind();
+				cut_assert_equal_int(post == 1 ? (int)op::forward_post : (int)op::forward_pre, q.get_forward_kind(), cut_message("%s", ident.c_str()));
+				shared_connection c(new connection_sstream(std::string()));
+				op_proxy_write* p = q.make(ident, c);
+				cut_assert_not_null(p);
+				p->set_proxy(proxy);
+				p->set_forward_kind(q.get_forward_kind());
+				p->run_client(e);		// the (empty) answer does not parse: only what was sent matters
+				const string sent = static_cast<const connection_sstream&>(*c).get_output();
+				const string want = string(post == 1 ? "<~post@" : "<~pre@") + sender_key + ",a:1," + sender_key + ">";
+				cut_assert_equal_int(0, (int)sent.compare(0, want.size(), want), cut_message("%s %s: sent [%s]", post ? "post" : "pre", ident.c_str(), sent.c_str()));
+				delete p;
+			}
+		}
+	}
+
+	// a forward is marked once, when it is queued: a later change of the item's
+	// post flag does not change what is sent
+	void test_the_kind_is_fixed_when_the_forward_is_queued() {
+		shared_queue_proxy_write q = fwd_queue("set", false);
+		cut_assert_equal_int((int)op::forward_pre, q->get_forward_kind());
+		q->set_post_proxy(true);
+		q->freeze_forward_kind();
+		cut_assert_equal_int((int)op::forward_pre, q->get_forward_kind());
+		shared_queue_proxy_write r = fwd_queue("set", true);
+		cut_assert_equal_int((int)op::forward_post, r->get_forward_kind());
+	}
+
+	// The T9 order, every command: the write was queued when the destination was
+	// the master; by the time the forwarding thread sends, the map makes it a
+	// replica. Never sent (no byte), skipped, so the sender routes it again by the map.
+	void test_pre_forward_to_a_node_that_is_no_longer_the_master_is_not_sent_for_every_command() {
+		for (int i = 0; all_idents[i] != NULL; i++) {
+			cs.clear();
+			cluster::node dest;
+			fwd_map(cluster::role_slave, false, &dest);
+			shared_thread t = start_handler_proxy(dest.node_thread_type);
+			shared_queue_proxy_write q = fwd_queue(all_idents[i], false);
+			q->sync_ref();
+			shared_thread_queue tq = q;
+			cut_assert_equal_int(0, t->enqueue(tq), cut_message("%s", all_idents[i]));
+			q->sync();
+			cut_assert_equal_boolean(true, q->is_skipped(), cut_message("%s", all_idents[i]));
+			cut_assert_equal_boolean(false, q->is_success(), cut_message("%s", all_idents[i]));
+			cut_assert_equal_boolean(false, q->maybe_sent(), cut_message("%s", all_idents[i]));
+			cut_assert_equal_boolean(false, fwd_anything_received(), cut_message("%s was sent to a node that is not the master", all_idents[i]));
+		}
+	}
+
+	// the same forward to the node the map names the master is sent, marked pre
+	void test_pre_forward_to_the_master_is_sent_marked_pre_for_every_command() {
+		for (int i = 0; all_idents[i] != NULL; i++) {
+			cs.clear();
+			cluster::node dest;
+			fwd_map(cluster::role_master, true, &dest);
+			shared_thread t = start_handler_proxy(dest.node_thread_type);
+			shared_queue_proxy_write q = fwd_queue(all_idents[i], false);
+			q->sync_ref();
+			shared_thread_queue tq = q;
+			cut_assert_equal_int(0, t->enqueue(tq));
+			shared_connection_tcp c = fwd_accept();
+			const string line = fwd_first_line(c);
+			c->writeline(fwd_answer(all_idents[i], false).c_str());
+			q->sync();
+			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", all_idents[i]));
+			const string want = string("<~pre@") + sender_key + "," + sender_key + ">" + all_idents[i];
+			cut_assert_equal_int(0, (int)line.compare(0, want.size(), want), cut_message("pre %s: sent [%s]", all_idents[i], line.c_str()));
+		}
+	}
+
+	// a replica's forward (post) is never held back by the destination's role in the
+	// map: a replica is exactly what it is sent to. Marked post.
+	void test_post_forward_to_a_replica_is_sent_marked_post_for_every_command() {
+		for (int i = 0; all_idents[i] != NULL; i++) {
+			cs.clear();
+			cluster::node dest;
+			fwd_map(cluster::role_slave, false, &dest);
+			shared_thread t = start_handler_proxy(dest.node_thread_type);
+			shared_queue_proxy_write q = fwd_queue(all_idents[i], true);
+			q->sync_ref();
+			shared_thread_queue tq = q;
+			cut_assert_equal_int(0, t->enqueue(tq));
+			shared_connection_tcp c = fwd_accept();
+			const string line = fwd_first_line(c);
+			c->writeline(fwd_answer(all_idents[i], true).c_str());
+			q->sync();
+			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", all_idents[i]));
+			const string want = string("<~post@") + sender_key + "," + sender_key + ">";
+			cut_assert_equal_int(0, (int)line.compare(0, want.size(), want), cut_message("post %s: sent [%s]", all_idents[i], line.c_str()));
+		}
+	}
+
+	// the destination was sent the request (it may have applied it) and the connection
+	// broke before an answer; the map then made it a replica: never skipped (the
+	// sender must not route again a write that may be applied), never sent again
+	void test_a_forward_that_may_have_been_sent_is_not_skipped_when_the_destination_stops_being_master() {
+		const char* idents[] = { "set", "incr", NULL };
+		for (int i = 0; idents[i] != NULL; i++) {
+			cs.clear();
+			cluster::node dest;
+			fwd_map(cluster::role_master, true, &dest);
+			shared_thread t = start_handler_proxy(dest.node_thread_type);
+			shared_queue_proxy_write q = fwd_queue(idents[i], false);
+			q->sync_ref();
+			shared_thread_queue tq = q;
+			cut_assert_equal_int(0, t->enqueue(tq));
+			shared_connection_tcp c = fwd_accept();
+			fwd_first_line(c);
+			// the roles flip while the request is out, then the connection breaks
+			cluster::node other = cl->set_node("other", 12121, cluster::role_master, cluster::state_active, 0, 100);
+			cluster::node me = cl->set_node("localhost", port, cluster::role_slave, cluster::state_active, 0, 100);
+			cl->set_partition(0, other, &me, 1);
+			c->close();
+			q->sync();
+			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", idents[i]));
+			cut_assert_equal_boolean(false, q->is_success(), cut_message("%s", idents[i]));
+			cut_assert_equal_boolean(true, q->maybe_sent(), cut_message("%s", idents[i]));
+			// no second request, on the old connection or a new one
+			cut_assert_equal_boolean(false, fwd_anything_received(), cut_message("%s was sent again to a node that is not the master", idents[i]));
+		}
+	}
+
+	// the destination is still the master but did not answer: an operation that is
+	// not idempotent is not sent again (it may have been applied); a set is
+	void test_a_forward_that_may_have_been_sent_is_sent_again_only_if_idempotent() {
+		for (int i = 0; non_idempotent_idents[i] != NULL; i++) {
+			cs.clear();
+			cluster::node dest;
+			fwd_map(cluster::role_master, true, &dest);
+			shared_thread t = start_handler_proxy(dest.node_thread_type);
+			shared_queue_proxy_write q = fwd_queue(non_idempotent_idents[i], false);
+			q->sync_ref();
+			shared_thread_queue tq = q;
+			cut_assert_equal_int(0, t->enqueue(tq));
+			shared_connection_tcp c = fwd_accept();
+			fwd_first_line(c);
+			c->close();
+			q->sync();
+			cut_assert_equal_boolean(false, q->is_success(), cut_message("%s", non_idempotent_idents[i]));
+			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", non_idempotent_idents[i]));
+			cut_assert_equal_boolean(false, fwd_anything_received(), cut_message("%s was sent again after a send that may have been applied", non_idempotent_idents[i]));
+		}
+		// a set repeated is the same state: sent again, to the same master, and answered
+		cs.clear();
+		cluster::node dest;
+		fwd_map(cluster::role_master, true, &dest);
+		shared_thread t = start_handler_proxy(dest.node_thread_type);
+		shared_queue_proxy_write q = fwd_queue("set", false);
+		q->sync_ref();
+		shared_thread_queue tq = q;
+		cut_assert_equal_int(0, t->enqueue(tq));
+		shared_connection_tcp c = fwd_accept();
+		fwd_first_line(c);
+		c->close();
+		shared_connection_tcp c2 = fwd_accept();
+		fwd_first_line(c2);
+		c2->writeline("STORED");
+		q->sync();
+		cut_assert_equal_boolean(true, q->is_success());
+		cut_assert_equal_int(op::result_stored, q->get_result());
 	}
 
 	void test_proxy_write_to_prepare_node() {

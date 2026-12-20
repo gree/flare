@@ -2487,7 +2487,13 @@ reroute:
 		// being drained). A forward from a node that is no longer a master
 		// here (a late one of an old map) is routed like a client write
 		// instead, so it never overwrites the copy of the current master.
-		if ((p.index.count(this->_node_key) > 0 || (is_prepare && p_prepare.index.count(this->_node_key) > 0))
+		// A forward marked pre is a client write a replica passes on to the
+		// master IT knows: never a master's change, whatever the sender's role
+		// is in this map now (T9, 50575272362: the sender became the master
+		// after it sent). Routed like a client write below. A forward marked
+		// post, or not marked (an rc81 sender), is judged as before.
+		if (op->get_forward_kind() != op::forward_pre
+				&& (p.index.count(this->_node_key) > 0 || (is_prepare && p_prepare.index.count(this->_node_key) > 0))
 				&& this->_is_partition_master_sender(op, n, is_prepare ? p_prepare.master.node_key : string(""))) {
 			// a change applied because this node is a replica of the partition
 			if (waiting) {
@@ -3451,6 +3457,15 @@ bool cluster::_is_partition_master_sender(op_proxy_write* op, int partition, con
 	return r;
 }
 
+bool cluster::is_forward_target_master(storage::entry& e, const string& node_key) {
+	partition p;
+	bool is_prepare;
+	if (this->_determine_partition(e, p, false, is_prepare) < 0) {
+		return true;
+	}
+	return p.master.node_key == node_key;
+}
+
 bool cluster::_is_local_proxy_request(op_proxy_write* op) {
 	if (!op->is_proxy_request()) {
 		return false;
@@ -3506,6 +3521,13 @@ int cluster::reroute_skipped_noreply_write(shared_queue_proxy_write q) {
 }
 
 int cluster::_enqueue(shared_thread_queue q, string node_key, int key_hash, bool sync) {
+	// pre or post is fixed here, before any thread sees the item
+	if (q->get_ident() == "proxy_write") {
+		shared_queue_proxy_write w = boost::dynamic_pointer_cast<queue_proxy_write, thread_queue>(q);
+		if (w) {
+			w->freeze_forward_kind();
+		}
+	}
 	log_debug("enqueue (ident=%s, node_key=%s, key_hash=%d)", q->get_ident().c_str(), node_key.c_str(), key_hash);
 
 	// A forwarding thread found in the active map may be ending (its handler

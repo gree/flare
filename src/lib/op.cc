@@ -50,6 +50,7 @@ op::op(shared_connection c, string ident, binary_header::opcode opcode):
 		_opcode(opcode),
 		_quiet(false),
 		_proxy_request(false),
+		_forward_kind(forward_none),
 		_shutdown_request(false),
 		_result(result_none),
 		_result_message(""),
@@ -112,7 +113,29 @@ int op::run_client() {
  *	set proxied node list
  */
 int op::set_proxy(string proxy) {
-	this->_proxy = util::vector_split<string>(proxy, ",");
+	vector<string> all = util::vector_split<string>(proxy, ",");
+	this->_proxy.clear();
+	string marked_by;
+	int kind = forward_none;
+	for (vector<string>::iterator it = all.begin(); it != all.end(); it++) {
+		if (!it->empty() && (*it)[0] == '~') {
+			// a mark is not a node: never kept in the list (a forward made from
+			// this request gets its own mark)
+			if (it->compare(0, 5, "~pre@") == 0) {
+				kind = forward_pre;
+				marked_by = it->substr(5);
+			} else if (it->compare(0, 6, "~post@") == 0) {
+				kind = forward_post;
+				marked_by = it->substr(6);
+			} else {
+				kind = forward_none;
+				marked_by.clear();
+			}
+			continue;
+		}
+		this->_proxy.push_back(*it);
+	}
+	this->_forward_kind = (kind != forward_none && !this->_proxy.empty() && this->_proxy.back() == marked_by) ? kind : forward_none;
 	this->_proxy_request = true;
 
 	log_debug("seems to be proxy request -> storing proxied node list (proxy=%s, n=%d)", proxy.c_str(), this->_proxy.size());
@@ -310,6 +333,11 @@ string op::_get_proxy_ident() {
 		return "";
 	}
 	string proxy_ident = "<";
+	if (this->_forward_kind == forward_pre) {
+		proxy_ident += "~pre@" + this->_proxy.back() + ",";
+	} else if (this->_forward_kind == forward_post) {
+		proxy_ident += "~post@" + this->_proxy.back() + ",";
+	}
 	proxy_ident += util::vector_join<string>(this->_proxy, ",");
 	proxy_ident += ">";
 

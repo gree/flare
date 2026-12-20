@@ -58,6 +58,13 @@ protected:
 	// the shared item, under this mutex (_publish_result)
 	pthread_mutex_t					_mutex_result;
 	bool										_post_proxy;
+	// pre (a client write passed on to the master) or post (the master's change
+	// sent on to a replica), fixed when the item is queued (freeze_forward_kind)
+	// and sent as the wire mark of every attempt: a send never changes it, and
+	// what the sender's map says later does not either
+	int											_forward_kind;
+	// some attempt may have put the request on the wire (a pre forward)
+	bool										_maybe_sent;
 	uint64_t								_generic_value;
 	// a forward to ANOTHER cluster (cluster_replication): its answer is
 	// classified and counted per op (cross-cluster audit 2026-10-11)
@@ -148,6 +155,16 @@ public:
 		return 0;
 	};
 	bool is_post_proxy() { return this->_post_proxy; };
+	// the kind sent on the wire (op::forward_pre / forward_post); fixed by
+	// cluster::_enqueue. A foreign forward (another cluster) is not marked.
+	void freeze_forward_kind();
+	int get_forward_kind() { return this->_forward_kind; };
+	// a pre forward is sent only to a node that still is the master of its
+	// key's partition (checked before each attempt, see run())
+	bool maybe_sent() { return this->_maybe_sent; };
+	// an op a second run of changes the result of (incr, decr, append, prepend,
+	// cas, add, replace)
+	static bool is_idempotent_op(const string& op_ident);
 	// set by the writer before the item is shared: the origin ("client
 	// peer=ip:port", "proxied-by-node peer=..." or "internal: ...") and whether
 	// the client's reply waits for the forwards (sync replication)

@@ -6,6 +6,11 @@
 #   threads / fds                             flared (pid 1) from /proc
 #   data_kb                                   du of the data directory
 #   thread_queue / proxy_in_flight / conns    flared stats: total_thread_queue, proxy_write_in_flight, curr_connections
+#   conf                                      the comparison's settings as flared reads them: repl-identity-forward,
+#                                             repl-follow-enabled, repl-follow-poll-interval-usec, max-connection,
+#                                             back-log of /etc/flared/extra.conf ("-" for a key not set there)
+#   somaxconn / nofile                        the kernel cap on the listen backlog, flared's soft open-file limit
+#   follow_enabled / follow_state             flared stats repl_follow_enabled, repl_follow_state (the follow in force)
 # A value that cannot be read is null (never 0). cgroup v2, else v1.
 port=${1:-12121}
 data=${2:-/data/flare}
@@ -29,6 +34,17 @@ fds=$(ls /proc/1/fd 2>/dev/null | wc -l)
 dkb=$(du -sk "$data" 2>/dev/null | awk '{print $1}')
 st=$(timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port; printf 'stats\r\nquit\r\n' >&3; while IFS= read -r l <&3; do case \"\$l\" in END*) break;; esac; printf '%s\n' \"\$l\"; done" 2>/dev/null)
 stat() { echo "$st" | tr -d '\r' | awk -v k="$1" '$1=="STAT" && $2==k {print $3; exit}'; }
-printf '{"t":%s,"mem_cur_b":%s,"working_set_b":%s,"page_cache_b":%s,"cpu_usec":%s,"threads":%s,"fds":%s,"data_kb":%s,"thread_queue":%s,"proxy_in_flight":%s,"conns":%s}\n' \
+str() { case "$1" in '') echo null ;; *) printf '"%s"' "$(printf '%s' "$1" | tr -d '"\\' | tr -c 'A-Za-z0-9_.:=;,/ -' '_')" ;; esac; }
+conf=""
+if [ -r /etc/flared/extra.conf ]; then
+  for k in repl-identity-forward repl-follow-enabled repl-follow-poll-interval-usec max-connection back-log; do
+    v=$(awk -F= -v k="$k" '{g=$1; gsub(/[ \t]/,"",g)} g==k {v=$2; gsub(/[ \t]/,"",v); print v; exit}' /etc/flared/extra.conf)
+    conf="$conf$k=${v:--};"
+  done
+fi
+somax=$(cat /proc/sys/net/core/somaxconn 2>/dev/null)
+nofile=$(awk '/^Max open files/{print $4}' /proc/1/limits 2>/dev/null)
+printf '{"t":%s,"mem_cur_b":%s,"working_set_b":%s,"page_cache_b":%s,"cpu_usec":%s,"threads":%s,"fds":%s,"data_kb":%s,"thread_queue":%s,"proxy_in_flight":%s,"conns":%s,"conf":%s,"somaxconn":%s,"nofile":%s,"follow_enabled":%s,"follow_state":%s}\n' \
   "$(date +%s)" "$(num "$cur")" "$(num "$ws")" "$(num "$file")" "$(num "$cpu")" "$(num "$threads")" "$(num "$fds")" "$(num "$dkb")" \
-  "$(num "$(stat total_thread_queue)")" "$(num "$(stat proxy_write_in_flight)")" "$(num "$(stat curr_connections)")"
+  "$(num "$(stat total_thread_queue)")" "$(num "$(stat proxy_write_in_flight)")" "$(num "$(stat curr_connections)")" \
+  "$(str "$conf")" "$(num "$somax")" "$(num "$nofile")" "$(num "$(stat repl_follow_enabled)")" "$(str "$(stat repl_follow_state)")"

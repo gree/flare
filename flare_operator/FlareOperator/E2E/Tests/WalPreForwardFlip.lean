@@ -93,6 +93,17 @@ private def master : IO (Option (String × String)) := do
     | some ip => return some (pod, ip)
     | none => return none
 
+/-- `master`, asked again every 2 s for up to `secs`: right after an abort or a switch the deleted pod may
+    still be on its way back (no IP yet) or the operator busy (50629778504 asked once after the abort and
+    read "no master" while the rollback map named the old master active). -/
+private def masterWithin (secs : Nat) : IO (Option (String × String)) := do
+  let mut found : Option (String × String) := none
+  for _ in [0:secs / 2] do
+    if found.isNone then
+      found ← master
+      if found.isNone then IO.sleep 2000
+  return found
+
 /-- The master of partition 0 in the map of the node at `ip` itself (what that node decides by). -/
 private def masterInViewOf (ip : String) : IO (Option String) := do
   match ← execInDebugPod debugPod ns s!"printf 'node sync\\r\\n' | nc -w 3 {ip} {port}" with
@@ -134,7 +145,7 @@ private structure Probe where
   answer : String := ""
 
 private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
-  let some (m0, mip) ← master | return .error (notSetUp "no master in the operator's map")
+  let some (m0, mip) ← masterWithin 60 | return .error (notSetUp "no master in the operator's map (asked for 60 s)")
   let ips := (← getPodIps s!"cluster={cfg.name}" ns)
   let peers := ips.filter (· != mip)
   if peers.length < 2 then return .error (notSetUp s!"fewer than two replica pod IPs ({peers})")
@@ -167,7 +178,7 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     return ok
   if !rejoined then return .error (notSetUp "the replicas did not follow again after the abort")
   -- the abort may have left the master on another pod; the probes go to the replicas of the CURRENT master
-  let some (m1, m1ip) ← master | return .error (notSetUp "no master after the abort")
+  let some (m1, m1ip) ← masterWithin 120 | return .error (notSetUp "no master after the abort (asked for 120 s)")
   let peers1 := (← getPodIps s!"cluster={cfg.name}" ns).filter (· != m1ip)
   if peers1.length < 2 then return .error (notSetUp "fewer than two replicas after the abort")
   -- 2. hold the pre forwards of the probe keys at the master, and send one probe through each replica
@@ -219,7 +230,7 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     | .ok o => return o.trim != uid0
     | .error _ => return true
   discard <| waitClusterSettled cfg
-  let some (m2, m2ip) ← master | return .error (unobservable "no master after the switch")
+  let some (m2, m2ip) ← masterWithin 120 | return .error (unobservable "no master after the switch (asked for 120 s)")
   if m2 == m1 || !gone then return .error (notSetUp s!"the master did not move away from {m1} (now {m2}, recreated={gone})")
   let reason := (← statsOf m2ip).bind (statOf · "rocksdb_source_epoch_reason")
   c.event s!"round {r}: new master {m2}, epoch reason {reason}; answers: {answered.map fun p => s!"{p.key} -> {p.answer}"}"

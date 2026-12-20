@@ -244,12 +244,50 @@ def fmt(x, nd=1):
     return "n/a" if x is None else ("%.*f" % (nd, x))
 
 
+COND_PHASE = "conditions"
+
+
+def conditions(result):
+    """The settings every resource sample of a result saw, per key: the set of values (None for a sample
+    that did not record or could not read it)."""
+    seen = {k: set() for k in ("conf", "somaxconn", "follow_enabled", "follow_state", "nofile")}
+    for p in result.get("phases", []):
+        for x in p.get("samples", []):
+            for k in seen:
+                seen[k].add(x.get(k))
+    return seen
+
+
+def condition_rows(prev, cand, add):
+    """The two runs compare code only when both booted the same settings and kept them through every phase
+    (start, the master's re-creation, the reload): one recorded value per run, the same in both, none
+    unknown. Anything else is a FAIL row: the comparison is not valid."""
+    cp, cc = conditions(prev), conditions(cand)
+
+    def show(vals):
+        return ", ".join(sorted("unknown" if v is None else str(v) for v in vals)) or "no samples"
+
+    for key, label in (("conf", "settings (extra.conf)"), ("somaxconn", "somaxconn")):
+        pv, cv = cp[key], cc[key]
+        ok = len(pv) == 1 and pv == cv and None not in pv
+        add(COND_PHASE, label, show(pv), show(cv), PASS if ok else FAIL,
+            "the same in every sample of both runs" if ok else "not comparable: unknown, changed during a run, or different")
+    pv, cv = cp["follow_enabled"], cc["follow_enabled"]
+    ok = pv == {1} and cv == {1}
+    add(COND_PHASE, "WAL follow enabled (stats)", show(pv), show(cv), PASS if ok else FAIL,
+        "on in every sample of both runs" if ok else "not comparable: off or unknown in a sample")
+    add(COND_PHASE, "WAL follow state (stats)", show(cp["follow_state"]), show(cc["follow_state"]), INFO)
+    add(COND_PHASE, "open-file limit (soft)", show(cp["nofile"]), show(cc["nofile"]), INFO)
+
+
 def verdicts(prev, cand, a):
     """A list of rows (phase, check, previous, candidate, verdict, detail)."""
     rows = []
 
     def add(phase, check, pv, cv, verdict, detail=""):
         rows.append({"phase": phase, "check": check, "previous": pv, "candidate": cv, "verdict": verdict, "detail": detail})
+
+    condition_rows(prev, cand, add)
 
     for cp in cand.get("phases", []):
         name = cp.get("name")
@@ -357,6 +395,8 @@ def render_compare(prev, cand, rows):
     for label, r in (("previous", prev), ("candidate", cand)):
         out.append("- %s: flared `%s`, operator `%s`, sha `%s`" % (label, r.get("flared_image", "?"), r.get("operator_image", "?"), r.get("sha", "?")))
     out += ["", "**Verdict: %s** (%d FAIL, %d WARN)" % ("FAIL" if fails else "PASS", len(fails), len(warns)), ""]
+    if any(r["phase"] == COND_PHASE and r["verdict"] == FAIL for r in rows):
+        out += ["**Not comparable**: the two runs did not boot (or keep) the same settings; see \"%s\"." % COND_PHASE, ""]
     phase = None
     for r in rows:
         if r["phase"] != phase:

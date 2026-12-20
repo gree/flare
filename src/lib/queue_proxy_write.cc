@@ -32,7 +32,10 @@
 #include <cctype>
 #include <set>
 #include <pthread.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include <boost/lexical_cast.hpp>
 #include "handler_proxy.h"
 #include "app.h"
@@ -458,6 +461,27 @@ int queue_proxy_write::_run_attempts(shared_connection c) {
 				log_warning("a client %s sent to %s got no answer: not sent again (it is not idempotent), the client hears an error (key=%s)", this->_op_ident.c_str(), dest_key.c_str(), this->_entry.key.c_str());
 				delete p;
 				return -1;
+			}
+		}
+		// TEST SEAM (E2E only, never set in production): a pre forward whose key
+		// starts with FLARE_TEST_PRE_SEND_HOLD_PREFIX waits here, AFTER the check
+		// above found the destination to be the master and BEFORE the first byte is
+		// sent, while the file FLARE_TEST_PRE_SEND_HOLD_FILE exists (at most 300 s).
+		// The E2E promotes this node meanwhile: the destination, a release that
+		// judges a pre by its sender's role in its own map, would then take the late
+		// forward for a replica's copy (the T9 hole of a mixed update). The forward
+		// is counted in proxy_pre_in_flight the whole time.
+		if (!this->_post_proxy) {
+			static const char* send_hold_file = getenv("FLARE_TEST_PRE_SEND_HOLD_FILE");
+			static const char* send_hold_prefix = getenv("FLARE_TEST_PRE_SEND_HOLD_PREFIX");
+			struct stat send_hold_st;
+			if (send_hold_file != NULL && send_hold_file[0] != '\0' && send_hold_prefix != NULL && send_hold_prefix[0] != '\0'
+					&& this->_entry.key.compare(0, strlen(send_hold_prefix), send_hold_prefix) == 0 && stat(send_hold_file, &send_hold_st) == 0) {
+				log_warning("TEST SEAM: a pre forward is held before it is sent (key=%s, file=%s)", this->_entry.key.c_str(), send_hold_file);
+				for (int i = 0; i < 6000 && stat(send_hold_file, &send_hold_st) == 0; i++) {
+					usleep(50 * 1000);
+				}
+				log_warning("TEST SEAM: the held pre forward is sent now (key=%s)", this->_entry.key.c_str());
 			}
 		}
 		// pre only: the item of a post is shared by the threads of every replica

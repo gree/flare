@@ -278,7 +278,21 @@ private def t10 : IO TestResult := do
   IO.sleep 15000
   let mut storedTotal := 0
   for r in [1, 2, 3] do
-    match ← round c r with
+    -- the forced abort needs a forward of the old master in flight while it is cut; a handover whose drain
+    -- read 0 in flight completes instead (50635307837 round 1: "draining -> preparing after 0 ms"). That
+    -- round proves nothing either way: settle and produce it again, at most three attempts per round
+    let mut outcome : Except String Nat := .error (notSetUp "no attempt")
+    for _ in [0:3] do
+      let again := match outcome with
+        | .error why => containsSubstr why "the forced abort was not produced" || containsSubstr why "no attempt"
+        | .ok _ => false
+      if again then
+        if containsSubstr (match outcome with | .error w => w | .ok _ => "") "the forced abort was not produced" then
+          c.event s!"round {r}: the forced abort was not produced (the drain was clean); the cluster settles and the round is tried again"
+          discard <| waitClusterSettled cfg
+          IO.sleep 15000
+        outcome ← round c r
+    match outcome with
     | .error why =>
       discard <| c.stopLoad "t10" 2
       return .fail why

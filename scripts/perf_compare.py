@@ -245,6 +245,10 @@ def fmt(x, nd=1):
 
 
 COND_PHASE = "conditions"
+# The settings both image sets boot with (perfConf in E2E/Tests/PerfCompare.lean), as perf_sample.sh records
+# them. Checked by value: the releases' compiled defaults differ, so a line missing in both runs is no match.
+EXPECTED_CONF = ("repl-identity-forward=true;repl-follow-enabled=true;repl-follow-poll-interval-usec=200000;"
+                 "max-connection=8192;back-log=8192;")
 
 
 def conditions(result):
@@ -267,11 +271,15 @@ def condition_rows(prev, cand, add):
     def show(vals):
         return ", ".join(sorted("unknown" if v is None else str(v) for v in vals)) or "no samples"
 
-    for key, label in (("conf", "settings (extra.conf)"), ("somaxconn", "somaxconn")):
-        pv, cv = cp[key], cc[key]
-        ok = len(pv) == 1 and pv == cv and None not in pv
-        add(COND_PHASE, label, show(pv), show(cv), PASS if ok else FAIL,
-            "the same in every sample of both runs" if ok else "not comparable: unknown, changed during a run, or different")
+    pv, cv = cp["conf"], cc["conf"]
+    ok = pv == {EXPECTED_CONF} and cv == {EXPECTED_CONF}
+    add(COND_PHASE, "settings (extra.conf)", show(pv), show(cv), PASS if ok else FAIL,
+        "the expected lines in every sample of both runs" if ok else
+        "not comparable: expected %s in every sample (a line missing, another value, unknown or changed)" % EXPECTED_CONF)
+    pv, cv = cp["somaxconn"], cc["somaxconn"]
+    ok = len(pv) == 1 and pv == cv and None not in pv
+    add(COND_PHASE, "somaxconn", show(pv), show(cv), PASS if ok else FAIL,
+        "the same in every sample of both runs" if ok else "not comparable: unknown, changed during a run, or different")
     pv, cv = cp["follow_enabled"], cc["follow_enabled"]
     ok = pv == {1} and cv == {1}
     add(COND_PHASE, "WAL follow enabled (stats)", show(pv), show(cv), PASS if ok else FAIL,

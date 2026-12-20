@@ -97,6 +97,19 @@ class Conditions(unittest.TestCase):
         for check in ("settings", "somaxconn", "WAL follow enabled"):
             self.assertEqual(verdict_of(r, pc.COND_PHASE, check), pc.FAIL)
 
+    def test_the_fixture_conf_is_the_expected_one(self):
+        self.assertEqual(CONF, pc.EXPECTED_CONF)
+
+    def test_the_same_line_missing_in_both_runs_is_not_comparable(self):
+        miss = CONF.replace("max-connection=8192", "max-connection=-")
+        r = run(with_sample(result(phase(), image_set="previous"), conf=miss), with_sample(result(phase()), conf=miss))
+        self.assertEqual(verdict_of(r, pc.COND_PHASE, "settings"), pc.FAIL)
+
+    def test_the_same_wrong_value_in_both_runs_is_not_comparable(self):
+        wrong = CONF.replace("back-log=8192", "back-log=30")
+        r = run(with_sample(result(phase(), image_set="previous"), conf=wrong), with_sample(result(phase()), conf=wrong))
+        self.assertEqual(verdict_of(r, pc.COND_PHASE, "settings"), pc.FAIL)
+
     def test_a_setting_that_changes_during_a_run_is_not_comparable(self):
         cand = result(phase(), phase(name="ops-reload", kind="ops"))
         cand["phases"][1]["samples"][0]["conf"] = CONF.replace("max-connection=8192", "max-connection=128")

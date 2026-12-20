@@ -403,7 +403,12 @@ int queue_proxy_write::run(shared_connection c) {
 				return -1;
 			}
 		}
-		this->_maybe_sent = true;
+		// pre only: the item of a post is shared by the threads of every replica
+		// (cluster::_post_proxy_write), a pre has one destination (one enqueue to
+		// the master; a rerouted one is queued again only after it was skipped)
+		if (!this->_post_proxy) {
+			this->_maybe_sent = true;
+		}
 		if (p->run_client(this->_entry) >= 0) {
 			break;
 		}

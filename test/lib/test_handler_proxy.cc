@@ -435,6 +435,53 @@ namespace test_handler_proxy {
 		}
 	}
 
+	// The map names no master for the key's partition to compare with: an empty
+	// map, or a map without an entry for the key's partition. Nobody is known to be
+	// the master, so not one byte is sent (an rc81 receiver would apply a pre as a
+	// replica's copy). Never sent: skipped, the sender routes it again.
+	void test_pre_forward_is_not_sent_when_the_partition_is_not_resolved_for_every_command() {
+		for (int mode = 0; mode < 2; mode++) {
+			for (int i = 0; all_idents[i] != NULL; i++) {
+				cs.clear();
+				cluster::node dest = cl->set_node("localhost", port, cluster::role_master, cluster::state_active, 0, 100);
+				if (mode == 1) {
+					// one partition, numbered 1: the key's partition (0) has no entry
+					cluster::node other = cl->set_node("other", 12121, cluster::role_slave, cluster::state_active, 0, 100);
+					cl->set_partition(1, dest, &other, 1);
+				}
+				shared_thread t = start_handler_proxy(dest.node_thread_type);
+				shared_queue_proxy_write q = fwd_queue(all_idents[i], false);
+				q->sync_ref();
+				shared_thread_queue tq = q;
+				cut_assert_equal_int(0, t->enqueue(tq), cut_message("%s", all_idents[i]));
+				q->sync();
+				cut_assert_equal_boolean(true, q->is_skipped(), cut_message("mode %d %s", mode, all_idents[i]));
+				cut_assert_equal_boolean(false, q->is_success(), cut_message("mode %d %s", mode, all_idents[i]));
+				cut_assert_equal_boolean(false, q->maybe_sent(), cut_message("mode %d %s", mode, all_idents[i]));
+				cut_assert_equal_boolean(false, fwd_anything_received(), cut_message("mode %d: %s was sent with the partition not resolved", mode, all_idents[i]));
+			}
+		}
+	}
+
+	// the item of a post is shared by the threads of every replica: a post's send
+	// never writes _maybe_sent (a pre's does, it has one destination)
+	void test_a_post_forward_does_not_set_maybe_sent() {
+		cs.clear();
+		cluster::node dest;
+		fwd_map(cluster::role_slave, false, &dest);
+		shared_thread t = start_handler_proxy(dest.node_thread_type);
+		shared_queue_proxy_write q = fwd_queue("set", true);
+		q->sync_ref();
+		shared_thread_queue tq = q;
+		cut_assert_equal_int(0, t->enqueue(tq));
+		shared_connection_tcp c = fwd_accept();
+		fwd_first_line(c);
+		c->writeline("STORED");
+		q->sync();
+		cut_assert_equal_boolean(true, q->is_success());
+		cut_assert_equal_boolean(false, q->maybe_sent());
+	}
+
 	// the same forward to the node the map names the master is sent, marked pre
 	void test_pre_forward_to_the_master_is_sent_marked_pre_for_every_command() {
 		for (int i = 0; all_idents[i] != NULL; i++) {

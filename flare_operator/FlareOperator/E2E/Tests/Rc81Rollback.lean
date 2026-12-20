@@ -72,7 +72,7 @@ def oldOperator : String := "ghcr.io/gree/flare-operator:0.1.0-rc81"
 def newFlared : String := "flare-node-rocksdb:test"
 def newOperator : String := "flare-operator:test"
 
-private def isOld (image : String) : Bool := containsSubstr image "0.1.0-rc81"
+def isOld (image : String) : Bool := containsSubstr image "0.1.0-rc81"
 
 /-! ## Reserved names -/
 
@@ -83,14 +83,14 @@ private def ctl1 : Char := Char.ofNat 1
 private def isReservedKey (k : String) : Bool :=
   k.startsWith "__flare_" || k.front == ctl1
 
-private def reservedKeys (copy : List (String × String)) : List String :=
+def reservedKeys (copy : List (String × String)) : List String :=
   (copy.filter fun (k, _) => isReservedKey k).map (·.1)
 
 /-- What a user's `get` of the reserved names must not return (nor any of them appear in `stats`). -/
 private def reservedGetCmd : String :=
   "printf 'get __flare_repl_handover_done __flare_count_record __flare_live_count __flare_live_count_state\\r\\nget \\001flare.handover_done \\001flare.count_record\\r\\nstats\\r\\nquit\\r\\n'"
 
-private def readReservedLeak (c : Ctx) (ip : String) : IO (Option String) := do
+def readReservedLeak (c : Ctx) (ip : String) : IO (Option String) := do
   match ← execInDebugPod c.cfg.debugPod c.cfg.«namespace» s!"{reservedGetCmd} | nc -w 10 {ip} {c.cfg.flarePort}" with
   | .error e => return some (unobservable s!"get/stats of {ip}: {e.take 120}")
   | .ok o =>
@@ -99,7 +99,7 @@ private def readReservedLeak (c : Ctx) (ip : String) : IO (Option String) := do
       return some s!"stats on {ip} names a reserved key"
     return none
 
-private def sameCopy (a b : List (String × String)) : Bool :=
+def sameCopy (a b : List (String × String)) : Bool :=
   let (m, e) := WalStandbyDial.diffCopies a b
   m == 0 && e == 0
 
@@ -114,7 +114,7 @@ structure PodObs where
   state : String
   items : Option Nat
 
-private def podImageOf (ns pod : String) : IO String := do
+def podImageOf (ns pod : String) : IO String := do
   match ← kubectlGetJsonpath "pod" pod ns "{.spec.containers[0].image}" with
   | .ok o => return o.trim
   | .error _ => return ""
@@ -124,7 +124,7 @@ private def restartsOf (ns pod : String) : IO Nat := do
   | .ok o => return o.trim.toNat?.getD 0
   | .error _ => return 0
 
-private def observe (c : Ctx) : IO (List PodObs) := do
+def observe (c : Ctx) : IO (List PodObs) := do
   let ns := c.cfg.«namespace»
   let rows := (← c.pods).getD []
   let mut out : List PodObs := []
@@ -141,12 +141,12 @@ private def observe (c : Ctx) : IO (List PodObs) := do
     out := out ++ [{ name := p.name, ip := p.ip, image := image, ready := p.ready && !p.deleting, role := role, state := state, items := items }]
   return out
 
-private def obsLine (o : PodObs) : String :=
+def obsLine (o : PodObs) : String :=
   s!"{o.name}:{if isOld o.image then "rc81" else "rc82"}:{o.role}/{o.state}:ready={o.ready}:items={o.items.getD 0}"
 
 /-- The kind of mix: (A) the master still on the source image and a rebuilt slave on the target;
     (B) the master on the target image and a slave still on the source. -/
-private def mixKind (toNew : Bool) (obs : List PodObs) : Option Char :=
+def mixKind (toNew : Bool) (obs : List PodObs) : Option Char :=
   let onTarget := fun (o : PodObs) => if toNew then !isOld o.image else isOld o.image
   let master := obs.find? fun o => o.ready && o.role == "master" && o.state == "active"
   match master with
@@ -208,7 +208,7 @@ private def tombstoneCheck (c : Ctx) (pod ip : String) : IO (Option String) := d
 
 /-- Every Ready copy: same curr_items as the master, curr_items = the dump's key count, equal dumps, no reserved
     key, every ACKed write on every copy, the tombstone counters consistent. -/
-private def finalCompare (c : Ctx) (label : String) (nPods : Nat) (acked : List WriteRec) : IO (Option String) := do
+def finalCompare (c : Ctx) (label : String) (nPods : Nat) (acked : List WriteRec) : IO (Option String) := do
   let converged ← waitForCondition s!"{label}: every copy has the master's curr_items" 420 do
     let obs ← observe c
     let ms := obs.filter fun o => o.role == "master" && o.state == "active"
@@ -245,9 +245,9 @@ private def finalCompare (c : Ctx) (label : String) (nPods : Nat) (acked : List 
     defaults, which are off), but the history continuation needs the replicas to follow: without them a handover
     rebuilds the replicas and an external standby holds (`not_continued`). The suites that run the released
     images set them explicitly, as production does. The keys and the CR fields exist in rc81. -/
-private def followConf : String :=
+def followConf : String :=
   "repl-identity-forward = true\nrepl-follow-enabled = true\nrepl-follow-poll-interval-usec = 200000"
-private def followCr : String :=
+def followCr : String :=
   "    replIdentityForward: true\n    replFollowEnabled: true\n    replFollowPollIntervalUsec: 200000"
 
 def rbCfg : ClusterConfig := {
@@ -285,7 +285,7 @@ initialize rbFixed : IO.Ref (List (String × String)) ← IO.mkRef []
 initialize rbAcked : IO.Ref (List WriteRec) ← IO.mkRef []
 initialize rbUp : IO.Ref Bool ← IO.mkRef false
 
-private def pullFailure (ns : String) : IO (Option String) := do
+def pullFailure (ns : String) : IO (Option String) := do
   match ← kubectl ["get", "pods", "-n", ns, "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.containerStatuses[*].state.waiting.reason} {end}"] with
   | .ok o =>
     if containsSubstr o "ImagePull" || containsSubstr o "ErrImage" then return some o.trim else return none
@@ -312,7 +312,7 @@ private def rbNotThere : IO (Option TestResult) := do
   | some why => return some (.fail (notSetUp why))
   | none => return none
 
-private def masterIp (c : Ctx) : IO (Option (String × String)) := do
+def masterIp (c : Ctx) : IO (Option (String × String)) := do
   match findMasterFqdn (← c.nodeView) 0 with
   | none => return none
   | some f =>
@@ -323,7 +323,7 @@ private def masterIp (c : Ctx) : IO (Option (String × String)) := do
 
 /-- The Deployment/StatefulSet image changes asked for must have been taken over by the pods (a container
     that is not recreated from the image asked for would make every later check a check of the old build). -/
-private def setImages (c : Ctx) (op flared : String) : IO (Option String) := do
+def setImages (c : Ctx) (op flared : String) : IO (Option String) := do
   let ns := c.cfg.«namespace»
   match ← kubectl ["set", "image", s!"deployment/{c.cfg.operatorName}", "-n", ns, s!"flare-operator={op}"] with
   | .error e => return some s!"the operator image could not be set to {op}: {e.take 200}"
@@ -350,7 +350,7 @@ private def setImages (c : Ctx) (op flared : String) : IO (Option String) := do
       IO.sleep 5000
   return some s!"the flared image could not be set to {flared} (the webhook stayed unreachable for 120 s): {lastErr.take 600}"
 
-private def podUidOf (ns pod : String) : IO String := do
+def podUidOf (ns pod : String) : IO String := do
   match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
   | .ok o => return o.trim
   | .error _ => return ""

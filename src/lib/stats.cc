@@ -448,7 +448,15 @@ void stats::pre_in_flight_add(const string& dest) {
 	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
 }
 
-void stats::pre_in_flight_settle(const string& dest, bool unanswered) {
+void stats::pre_unanswered_mark(const string& dest, uint64_t send_ms) {
+	pthread_mutex_lock(&this->_mutex_repl_in_flight);
+	this->_pre_unanswered_count[dest]++;
+	// +1: 0 never means a time
+	this->_pre_unanswered_last_send_ms[dest] = send_ms + 1;
+	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
+}
+
+void stats::pre_in_flight_settle(const string& dest, bool unanswered, uint64_t send_ms) {
 	pthread_mutex_lock(&this->_mutex_repl_in_flight);
 	map<string, uint64_t>::iterator it = this->_pre_in_flight.find(dest);
 	if (it != this->_pre_in_flight.end()) {
@@ -459,31 +467,28 @@ void stats::pre_in_flight_settle(const string& dest, bool unanswered) {
 		}
 	}
 	if (unanswered) {
-		// +1: 0 means "never" in the map's value domain of readers that skip it
-		this->_pre_unanswered_last_ms[dest] = stats::monotonic_ms() + 1;
+		this->_pre_unanswered_count[dest]++;
+		this->_pre_unanswered_last_send_ms[dest] = send_ms + 1;
 	}
 	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
 }
 
-map<string, uint64_t> stats::get_pre_in_flight(uint64_t& total) {
+stats::pre_snapshot stats::get_pre_snapshot() {
+	pre_snapshot r;
+	r.total = 0;
+	uint64_t now = 0;
+	map<string, uint64_t> last;
 	pthread_mutex_lock(&this->_mutex_repl_in_flight);
-	map<string, uint64_t> r = this->_pre_in_flight;
+	r.in_flight = this->_pre_in_flight;
+	r.unanswered = this->_pre_unanswered_count;
+	last = this->_pre_unanswered_last_send_ms;
+	now = stats::monotonic_ms() + 1;
 	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
-	total = 0;
-	for (map<string, uint64_t>::const_iterator it = r.begin(); it != r.end(); it++) {
-		total += it->second;
+	for (map<string, uint64_t>::const_iterator it = r.in_flight.begin(); it != r.in_flight.end(); it++) {
+		r.total += it->second;
 	}
-	return r;
-}
-
-map<string, uint64_t> stats::get_pre_unanswered_age_ms() {
-	pthread_mutex_lock(&this->_mutex_repl_in_flight);
-	map<string, uint64_t> last = this->_pre_unanswered_last_ms;
-	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
-	const uint64_t now = stats::monotonic_ms() + 1;
-	map<string, uint64_t> r;
 	for (map<string, uint64_t>::const_iterator it = last.begin(); it != last.end(); it++) {
-		r[it->first] = now >= it->second ? now - it->second : 0;
+		r.age_ms[it->first] = now >= it->second ? now - it->second : 0;
 	}
 	return r;
 }

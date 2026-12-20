@@ -71,6 +71,10 @@ protected:
 	string									_pre_dest;
 	// the destination ANSWERED the last attempt (any answer)
 	bool										_pre_answered;
+	// an attempt was sent (monotonic ms in _pre_send_ms) and neither answered
+	// nor recorded as unanswered yet
+	bool										_pre_attempt_open;
+	uint64_t								_pre_send_ms;
 	uint64_t								_generic_value;
 	// a forward to ANOTHER cluster (cluster_replication): its answer is
 	// classified and counted per op (cross-cluster audit 2026-10-11)

@@ -221,23 +221,28 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			_send_stat(key, it->second);
 		}
 		_send_stat("proxy_write_in_flight", total);
-		// client writes passed on to a master (pre), per destination: queued
-		// and not yet settled; the total is ALWAYS sent (its presence says the
-		// per-destination lines are complete, an absent destination = 0, an
-		// absent total = an older flared: unknown). The age is of the last pre
-		// that may have been sent and ended with no answer known (absent: none
-		// since this process started).
+		// client writes passed on to a master (pre), per destination, from ONE
+		// snapshot (the settle of a forward and the record of an unanswered
+		// attempt are one step under one lock, so the lines agree): queued and
+		// not yet settled; attempts that may have been sent and ended with no
+		// answer; ms since the last of those was sent. The total is ALWAYS sent
+		// (its presence says the per-destination lines are complete, an absent
+		// destination = 0, an absent total = an older flared: unknown). It also
+		// tells a reader that this flared judges a marked pre by the mark.
 		{
-			uint64_t pre_total = 0;
-			map<string, uint64_t> pre = stats_object->get_pre_in_flight(pre_total);
-			for (map<string, uint64_t>::const_iterator it = pre.begin(); it != pre.end(); it++) {
+			stats::pre_snapshot ps = stats_object->get_pre_snapshot();
+			for (map<string, uint64_t>::const_iterator it = ps.in_flight.begin(); it != ps.in_flight.end(); it++) {
 				char key[BUFSIZ];
 				snprintf(key, sizeof(key), "proxy_pre_in_flight[%s]", it->first.c_str());
 				_send_stat(key, it->second);
 			}
-			_send_stat("proxy_pre_in_flight", pre_total);
-			map<string, uint64_t> age = stats_object->get_pre_unanswered_age_ms();
-			for (map<string, uint64_t>::const_iterator it = age.begin(); it != age.end(); it++) {
+			_send_stat("proxy_pre_in_flight", ps.total);
+			for (map<string, uint64_t>::const_iterator it = ps.unanswered.begin(); it != ps.unanswered.end(); it++) {
+				char key[BUFSIZ];
+				snprintf(key, sizeof(key), "proxy_pre_unanswered[%s]", it->first.c_str());
+				_send_stat(key, it->second);
+			}
+			for (map<string, uint64_t>::const_iterator it = ps.age_ms.begin(); it != ps.age_ms.end(); it++) {
 				char key[BUFSIZ];
 				snprintf(key, sizeof(key), "proxy_pre_unanswered_age_ms[%s]", it->first.c_str());
 				_send_stat(key, it->second);

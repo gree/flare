@@ -487,16 +487,19 @@ namespace test_handler_proxy {
 	// the label the writer queued the forward under) so that they do not see
 	// one another's counts or the last-unanswered time.
 	uint64_t pre_in_flight_of(const string& label) {
-		uint64_t total = 0;
-		map<string, uint64_t> m = stats_object->get_pre_in_flight(total);
-		return m.count(label) ? m[label] : 0;
+		stats::pre_snapshot m = stats_object->get_pre_snapshot();
+		return m.in_flight.count(label) ? m.in_flight[label] : 0;
+	}
+	uint64_t pre_unanswered_of(const string& label) {
+		stats::pre_snapshot m = stats_object->get_pre_snapshot();
+		return m.unanswered.count(label) ? m.unanswered[label] : 0;
 	}
 	bool pre_unanswered_age_of(const string& label, uint64_t* age) {
-		map<string, uint64_t> m = stats_object->get_pre_unanswered_age_ms();
-		if (!m.count(label)) {
+		stats::pre_snapshot m = stats_object->get_pre_snapshot();
+		if (!m.age_ms.count(label)) {
 			return false;
 		}
-		*age = m[label];
+		*age = m.age_ms[label];
 		return true;
 	}
 
@@ -565,12 +568,71 @@ namespace test_handler_proxy {
 		cut_assert_equal_boolean(false, q->is_success());
 		cut_assert_equal_boolean(true, q->maybe_sent());
 		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		cut_assert_equal_int(1, (int)pre_unanswered_of(label));
 		uint64_t age0 = 0;
 		cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age0));
 		usleep(60 * 1000);
 		uint64_t age1 = 0;
 		cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age1));
 		cut_assert_operator(age1, >=, age0 + 50);
+	}
+
+	// EVERY attempt counts: the first attempt of an idempotent write is sent and
+	// the connection breaks with no answer, the second is answered. The item
+	// ends answered, but the first attempt may still reach the destination: one
+	// unanswered attempt is recorded (and the count is out of in_flight)
+	void test_an_unanswered_first_attempt_is_recorded_though_the_retry_is_answered() {
+		const string label = "pre-count-retry:1";
+		cs.clear();
+		cluster::node dest;
+		fwd_map(cluster::role_master, true, &dest);
+		shared_thread t = start_handler_proxy(dest.node_thread_type);
+		shared_queue_proxy_write q = fwd_queue("set", false);
+		q->track_pre_in_flight(label);
+		q->sync_ref();
+		shared_thread_queue tq = q;
+		cut_assert_equal_int(0, t->enqueue(tq));
+		shared_connection_tcp c = fwd_accept();
+		fwd_first_line(c);
+		c->close();
+		// the sender dials again: the second attempt is answered
+		shared_connection_tcp c2 = fwd_accept();
+		fwd_first_line(c2);
+		c2->writeline("STORED");
+		fwd_wait(q);
+		cut_assert_equal_boolean(true, q->is_success());
+		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		cut_assert_equal_int(1, (int)pre_unanswered_of(label));
+		uint64_t age = 0;
+		cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age));
+	}
+
+	// a client's noreply is not passed on: an older release does not answer a
+	// noreply request, so the answer could never be told from a lost forward.
+	// The line carries no noreply, the answer is read, and the item keeps the
+	// client's option (a skipped one is routed again as a noreply write)
+	void test_a_noreply_pre_forward_is_sent_without_noreply_and_its_answer_is_read() {
+		const string label = "pre-count-noreply:1";
+		cs.clear();
+		cluster::node dest;
+		fwd_map(cluster::role_master, true, &dest);
+		shared_thread t = start_handler_proxy(dest.node_thread_type);
+		shared_queue_proxy_write q = fwd_queue("set", false);
+		q->get_entry().option |= storage::option_noreply;
+		q->track_pre_in_flight(label);
+		q->sync_ref();
+		shared_thread_queue tq = q;
+		cut_assert_equal_int(0, t->enqueue(tq));
+		shared_connection_tcp c = fwd_accept();
+		const string line = fwd_first_line(c);
+		cut_assert_equal_int(0, (int)(line.find("noreply") != string::npos), cut_message("sent [%s]", line.c_str()));
+		cut_assert_equal_int(1, (int)pre_in_flight_of(label));
+		c->writeline("STORED");
+		fwd_wait(q);
+		cut_assert_equal_boolean(true, q->is_success());
+		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		cut_assert_equal_int(0, (int)pre_unanswered_of(label));
+		cut_assert_equal_boolean(true, (q->get_entry().option & storage::option_noreply) != 0);
 	}
 
 	// an item destroyed without its thread ever settling it: not sent = no trace

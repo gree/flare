@@ -71,6 +71,8 @@ queue_proxy_write::queue_proxy_write(cluster* cl, storage* st, vector<string> pr
 		_maybe_sent(false),
 		_pre_dest(""),
 		_pre_answered(false),
+		_pre_attempt_open(false),
+		_pre_send_ms(0),
 		_generic_value(0),
 		_foreign(false),
 		_in_flight(false),
@@ -149,10 +151,14 @@ void queue_proxy_write::track_pre_in_flight(const string& dest) {
 void queue_proxy_write::settle_pre_in_flight() {
 	pthread_mutex_lock(&this->_mutex_repl_dests);
 	if (!this->_pre_dest.empty()) {
-		// possibly sent and not answered: the destination may still apply it
-		// (an old release applies it as a replica's copy once its sender is
-		// the master); an answered one, or one never sent, leaves no trace
-		stats_object->pre_in_flight_settle(this->_pre_dest, this->_maybe_sent && !this->_pre_answered);
+		// every attempt that was possibly sent and not answered is recorded
+		// (the destination may still apply it: an old release applies it as a
+		// replica's copy once its sender is the master); an answered one, or one
+		// never sent, leaves no trace
+		// an attempt still open (sent, thread gone before an answer or a failure
+		// was seen) is unanswered; the record and the count-out are one step
+		stats_object->pre_in_flight_settle(this->_pre_dest, this->_pre_attempt_open, this->_pre_send_ms);
+		this->_pre_attempt_open = false;
 		this->_pre_dest.clear();
 	}
 	pthread_mutex_unlock(&this->_mutex_repl_dests);
@@ -359,9 +365,10 @@ int queue_proxy_write::run(shared_connection c) {
 	this->_pre_answered = false;
 	const int r = this->_run_attempts(c);
 	// the outcome of this pre forward is known (answered, skipped before any
-	// send, failed): out of proxy_pre_in_flight; sent with no answer: also
-	// stamps proxy_pre_unanswered_age_ms. A skipped item that is routed again
-	// is counted again when it is queued again.
+	// send, failed): out of proxy_pre_in_flight. Each attempt that was sent and
+	// got no answer was recorded when it failed (or is recorded now when it was
+	// still open). A skipped item that is routed again is counted again when it
+	// is queued again.
 	this->settle_pre_in_flight();
 	return r;
 }
@@ -459,8 +466,35 @@ int queue_proxy_write::_run_attempts(shared_connection c) {
 		if (!this->_post_proxy) {
 			this->_maybe_sent = true;
 		}
-		if (p->run_client(this->_entry) >= 0) {
-			break;
+		if (this->_post_proxy) {
+			if (p->run_client(this->_entry) >= 0) {
+				break;
+			}
+		} else {
+			// pre: EVERY attempt is counted. The answer is always read: a client's
+			// noreply is not passed on (an older release does not answer a noreply
+			// request, so its forward could never be told from one that was lost);
+			// the client still gets nothing for it (the sender does not wait).
+			const uint32_t client_option = this->_entry.option;
+			this->_entry.option &= ~storage::option_noreply;
+			this->_pre_send_ms = stats::monotonic_ms();
+			this->_pre_attempt_open = true;
+			const int rc = p->run_client(this->_entry);
+			this->_entry.option = client_option;
+			if (rc >= 0) {
+				this->_pre_attempt_open = false;
+				break;
+			}
+			// sent (maybe) and no answer: recorded now, though a later attempt of
+			// this item may be answered (the first may still reach its destination)
+			this->_pre_attempt_open = false;
+			string dest;
+			pthread_mutex_lock(&this->_mutex_repl_dests);
+			dest = this->_pre_dest;
+			pthread_mutex_unlock(&this->_mutex_repl_dests);
+			if (!dest.empty()) {
+				stats_object->pre_unanswered_mark(dest, this->_pre_send_ms);
+			}
 		}
 		if (c->is_available() == false) {
 #ifdef DEBUG

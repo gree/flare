@@ -207,8 +207,16 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     | none => return false
   let seenSlave ← if !moved then pure false else
     waitForCondition s!"{m1}'s own map names another master" 60 (pollMs := 500) do
-      match ← masterInViewOf m1ip with
-      | some p => return p != m1
+      -- what m1 decides by: the masters of the last map it accepted (its log line "node map accepted ...;
+      -- masters: 0=<fqdn>/<state>"). A `node sync` to the flared port is not answered with a map
+      -- (50631834013: m1 accepted a map naming nodes-2 at 14:00:57, the query never saw it)
+      if (← masterInViewOf m1ip).any (· != m1) then return true
+      let lines := ((← flaredLog m1).splitOn "\n").filter (containsSubstr · "node map accepted")
+      match lines.getLast? with
+      | some l =>
+        match (l.splitOn "masters: 0=")[1]? with
+        | some rest => return !(rest.startsWith s!"{m1}.") && !rest.startsWith "/"
+        | none => return false
       | none => return false
   c.event s!"round {r}: master moved={moved}, {m1} sees another master={seenSlave}; the hold is released"
   let released ← setHold m1 false

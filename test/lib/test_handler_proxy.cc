@@ -362,6 +362,12 @@ namespace test_handler_proxy {
 		return "STORED";
 	}
 
+	// the forwarding thread is done with the item within 20 s (a send that should not
+	// have been made, or an answer that never comes, fails the test instead of hanging it)
+	void fwd_wait(shared_queue_proxy_write q) {
+		cut_assert_true(q->sync_until(op::monotonic_now_ms() + 20000), cut_message("the forward was not finished within 20 s"));
+	}
+
 	struct probe_queue : public queue_proxy_write {
 		probe_queue(cluster* c, vector<string> proxy, storage::entry e, const string& ident):
 				queue_proxy_write(c, NULL, proxy, e, ident) { }
@@ -421,7 +427,7 @@ namespace test_handler_proxy {
 			q->sync_ref();
 			shared_thread_queue tq = q;
 			cut_assert_equal_int(0, t->enqueue(tq), cut_message("%s", all_idents[i]));
-			q->sync();
+			fwd_wait(q);
 			cut_assert_equal_boolean(true, q->is_skipped(), cut_message("%s", all_idents[i]));
 			cut_assert_equal_boolean(false, q->is_success(), cut_message("%s", all_idents[i]));
 			cut_assert_equal_boolean(false, q->maybe_sent(), cut_message("%s", all_idents[i]));
@@ -443,7 +449,7 @@ namespace test_handler_proxy {
 			shared_connection_tcp c = fwd_accept();
 			const string line = fwd_first_line(c);
 			c->writeline(fwd_answer(all_idents[i], false).c_str());
-			q->sync();
+			fwd_wait(q);
 			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", all_idents[i]));
 			const string want = string("<~pre@") + sender_key + "," + sender_key + ">" + all_idents[i];
 			cut_assert_equal_int(0, (int)line.compare(0, want.size(), want), cut_message("pre %s: sent [%s]", all_idents[i], line.c_str()));
@@ -465,7 +471,7 @@ namespace test_handler_proxy {
 			shared_connection_tcp c = fwd_accept();
 			const string line = fwd_first_line(c);
 			c->writeline(fwd_answer(all_idents[i], true).c_str());
-			q->sync();
+			fwd_wait(q);
 			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", all_idents[i]));
 			const string want = string("<~post@") + sender_key + "," + sender_key + ">";
 			cut_assert_equal_int(0, (int)line.compare(0, want.size(), want), cut_message("post %s: sent [%s]", all_idents[i], line.c_str()));
@@ -493,7 +499,7 @@ namespace test_handler_proxy {
 			cluster::node me = cl->set_node("localhost", port, cluster::role_slave, cluster::state_active, 0, 100);
 			cl->set_partition(0, other, &me, 1);
 			c->close();
-			q->sync();
+			fwd_wait(q);
 			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", idents[i]));
 			cut_assert_equal_boolean(false, q->is_success(), cut_message("%s", idents[i]));
 			cut_assert_equal_boolean(true, q->maybe_sent(), cut_message("%s", idents[i]));
@@ -517,7 +523,7 @@ namespace test_handler_proxy {
 			shared_connection_tcp c = fwd_accept();
 			fwd_first_line(c);
 			c->close();
-			q->sync();
+			fwd_wait(q);
 			cut_assert_equal_boolean(false, q->is_success(), cut_message("%s", non_idempotent_idents[i]));
 			cut_assert_equal_boolean(false, q->is_skipped(), cut_message("%s", non_idempotent_idents[i]));
 			cut_assert_equal_boolean(false, fwd_anything_received(), cut_message("%s was sent again after a send that may have been applied", non_idempotent_idents[i]));
@@ -537,7 +543,7 @@ namespace test_handler_proxy {
 		shared_connection_tcp c2 = fwd_accept();
 		fwd_first_line(c2);
 		c2->writeline("STORED");
-		q->sync();
+		fwd_wait(q);
 		cut_assert_equal_boolean(true, q->is_success());
 		cut_assert_equal_int(op::result_stored, q->get_result());
 	}

@@ -200,7 +200,7 @@ private def rereadResults : List (String × Bool) := Id.run do
   -- reading the evidence out of the two stats replies (HandoverSupport.preFwdOf)
   let st := fun (lines : List String) => String.intercalate "\n" (lines.map fun l => s!"STAT {l}") ++ "\nEND\n"
   let om := "old:11211"
-  let succ0 := st ["reconstruction_boot_id 77", "node_map_version 9", "proxy_pre_in_flight 0"]
+  let succ0 := st ["reconstruction_boot_id 77", "proxy_pre_map_version 9", "node_map_version 12", "proxy_pre_in_flight 0"]
   let oldRc81 := st ["uptime 100", "node_map_version 9"]
   let oldRc82 := st ["uptime 100", "proxy_pre_in_flight 0"]
   let bound := "u1|77|c1"
@@ -215,13 +215,67 @@ private def rereadResults : List (String × Bool) := Id.run do
                 && ((rd (some succ0) (some oldRc81) bound none).map (·.v1Applied)) == some false
                 && ((rd (some succ0) (some oldRc81) "" (some 9)).map (·.sameBoot)) == some false)]
   r := r ++ [("pre gate reading: counts of the old master come from one reply; an absent destination is 0; a reply without the total (older flared) or an incomplete one is not known",
-              let withDest := st ["reconstruction_boot_id 77", "node_map_version 9", "proxy_pre_in_flight[old:11211] 2", "proxy_pre_in_flight 2",
+              let withDest := st ["reconstruction_boot_id 77", "proxy_pre_map_version 9", "proxy_pre_in_flight[old:11211] 2", "proxy_pre_in_flight 2",
                                   "proxy_pre_unanswered[old:11211] 3", "proxy_pre_unanswered_age_ms[old:11211] 4500"]
               (rd (some withDest) (some oldRc81) bound (some 9)).map (fun p => (p.inFlight, p.unanswered, p.unansweredAgeMs)) == some (2, 3, some 4500)
                 && (rd (some succ0) (some oldRc81) bound (some 9)).map (fun p => (p.inFlight, p.unanswered, p.unansweredAgeMs)) == some (0, 0, none)
-                && (rd (some (st ["reconstruction_boot_id 77", "node_map_version 9"])) (some oldRc81) bound (some 9)).isNone
+                && (rd (some (st ["reconstruction_boot_id 77", "proxy_pre_map_version 9"])) (some oldRc81) bound (some 9)).isNone
                 && (rd (some "STAT proxy_pre_in_flight 0\n") (some oldRc81) bound (some 9)).isNone
                 && (rd none (some oldRc81) bound (some 9)).isNone)]
+  -- P1-4: V1 applied counts only if the version was read BEFORE the counts (proxy_pre_map_version, same reply)
+  r := r ++ [("pre gate reading: V1 applied is the version read before the counts; the later node_map_version (12 here) or a reply without proxy_pre_map_version proves nothing",
+              ((rd (some (st ["reconstruction_boot_id 77", "proxy_pre_map_version 8", "node_map_version 12", "proxy_pre_in_flight 0"])) (some oldRc81) bound (some 9)).map (·.v1Applied)) == some false
+                && ((rd (some (st ["reconstruction_boot_id 77", "node_map_version 12", "proxy_pre_in_flight 0"])) (some oldRc81) bound (some 9)).map (·.v1Applied)) == some false
+                && ((rd (some succ0) (some oldRc81) bound (some 9)).map (·.v1Applied)) == some true
+                && ((rd (some succ0) (some oldRc81) bound (some 10)).map (·.v1Applied)) == some false)]
+  -- P1-3: the successor must be read before the old master for the ages to be comparable
+  r := r ++ [("pre gate: an unanswered attempt is retired only when the successor was read BEFORE the old master; otherwise (reverse, side by side) it is not, whatever the ages",
+              stays (some { older with orderedReads := false, unanswered := 1, unansweredAgeMs := some 99000000, oldAgeMs := some 1000 })
+                && goes (some { older with orderedReads := true, unanswered := 1, unansweredAgeMs := some 99000000, oldAgeMs := some 1000 })
+                && goes (some { older with orderedReads := false, unanswered := 0 })
+                && ((FlareOperator.preFwdOf (some succ0) (some oldRc81) om bound (some 9) true).map (·.orderedReads)) == some true
+                && ((rd (some succ0) (some oldRc81) bound (some 9)).map (·.orderedReads)) == some false)]
+  -- P1-3: the boundary of the comparison with a skew between the two reads: the later old read only ages the old process
+  -- (its age is rounded UP by a whole second), so a late old read can only lose a retirement, never invent one
+  let succAged := st ["reconstruction_boot_id 77", "proxy_pre_map_version 9", "proxy_pre_in_flight 0", "proxy_pre_unanswered[old:11211] 1", "proxy_pre_unanswered_age_ms[old:11211] 60000"]
+  let oldUp := fun (u : Nat) => st [s!"uptime {u}", "node_map_version 9"]
+  let retiredWith := fun (u : Nat) (ord : Bool) =>
+    (FlareOperator.preFwdOf (some succAged) (some (oldUp u)) om bound (some 9) ord).map preForwardClear
+  r := r ++ [("pre gate reading: uptime 53 s (age 54 s rounded up) is retired against a 60 s old send, 54 s (age 55 s, within the 5 s slack) is not; unordered reads never are; a successor read 10 s earlier than a 52 s old master read still agrees",
+              retiredWith 53 true == some true && retiredWith 54 true == some false && retiredWith 1 false == some false
+                && retiredWith 52 true == some true)]
+  -- P1-1: a draining handover that aborts with the pre gate not clear is recorded (persisted) and never given to the one-map drain
+  let cfg3 : Config := {}
+  let abortAt := fun (e : Entry) (p : Option PreFwd) (inFlight : Nat) =>
+    (step cfg3 e { okObs (e.demotedMs + cfg3.handoverMs) with preFwd := p, inFlightToSuccessor := some inFlight }).1
+  let closedEv : List (Option PreFwd) := [none, some { older with inFlight := 1 }, some { older with sameBoot := false },
+    some { older with v1Applied := false }, some { older with oldMarkAware := none },
+    some { older with unanswered := 1, unansweredAgeMs := some 1000, oldAgeMs := some 5000000 }]
+  r := r ++ [("pre hold: a draining handover that aborts at Th with the gate not clear is marked preUnconfirmed; with the gate clear (drain unclean for another reason) or from demoting it is not",
+              closedEv.all (fun p => let a := abortAt draining p 2; a.phase == .aborted && a.preUnconfirmed)
+                && (let a := abortAt draining (some older) 2; a.phase == .aborted && !a.preUnconfirmed)
+                && (let a := abortAt { draining with phase := .demoting, oldBoot := some 7 } none 2; a.phase == .aborted && !a.preUnconfirmed))]
+  let pb := { abortAt draining none 2 with vBack := some 44, rbWindowClosed := true, oldUid := "u0", attempt := cfg3.maxAttempts }
+  r := r ++ [("pre hold: after the attempts are used up the marked entry still holds its old master out of the one-map drain, and rolling stays busy (the entry stays); the unmarked one does not",
+              preBlocked pb && !retryable cfg3 pb && drainHeldKeys { entries := [pb] } == ["m:12121"]
+                && drainHeldKeys { entries := [{ pb with preUnconfirmed := false }] } == []
+                && ownedMasters { entries := [pb] } == ["m:12121"]
+                && !preBlocked { pb with phase := .done })]
+  let p1 := { pb with attempt := 1 }
+  let retried := retryDecision cfg3 (some p1) "m:12121" "u0" (p1.phaseMs + cfg3.retryDelayMs) 0 (some "s2:12121")
+  let nos := retryDecision cfg3 (some p1) "m:12121" "u0" (p1.phaseMs + cfg3.retryDelayMs) 0 none
+  r := r ++ [("pre hold: the mark is carried by every later attempt (a retry, a retry that found no successor, a re-handover to a terminating master)",
+              (retried.map (·.preUnconfirmed)) == some true && (retried.map (·.attempt)) == some 2
+                && (nos.map (·.preUnconfirmed)) == some true
+                && (restartAfterDemote p1 "s2:12121" 5000).preUnconfirmed)]
+  let rt := match Entry.fromJson? (Entry.toJson pb) with | some e => e | none => fresh
+  let rtL := match Ledger.fromJson? (Ledger.toJson { entries := [pb] }) with | some l => l | none => {}
+  let oldJson := match Entry.fromJson? (Entry.toJson { pb with preUnconfirmed := false }) with | some e => e | none => pb
+  r := r ++ [("pre hold: the mark survives the ledger (a new leader, a restart); a ledger written without it reads as not marked; a stored mark is never lost by a re-read",
+              rt.preUnconfirmed && rt == pb && rtL.entries == [pb] && drainHeldKeys rtL == ["m:12121"] && !oldJson.preUnconfirmed)]
+  r := r ++ [("pre hold: an unreadable ledger or an unobserved pass leaves every Terminating Active master to the next pass (no one-map drain)",
+              drainDeferred none ["m:12121", "x:12121"] ["m:12121"] == ["m:12121"]
+                && drainDeferred (some ["m:12121"]) ["m:12121", "x:12121"] ["m:12121"] == ["m:12121"])]
   -- every way into the promote or the prepare out of a draining entry goes through the gate; a restarted
   -- operator reads the same entry back from its status and gates it the same way
   let reread : Entry := match Entry.fromJson? (Entry.toJson draining) with | some e => e | none => draining

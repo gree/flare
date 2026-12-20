@@ -2283,6 +2283,14 @@ the new flared's registration, seconds) and none waits more than 2 s. A client
 should retry on another connection. Nothing in the chart can avoid these
 errors: the pod's death is not known beforehand.
 
+## A handover aborted with the successor's pre forwards not proven harmless {#handover-pre-unconfirmed}
+
+Alert `FlareHandoverPreUnconfirmedHeld`, Event `FlareHandoverPreUnconfirmed`, operator log `CRITICAL: ... pre forwards ... NOT proven harmless`.
+
+A planned handover from an older release (rc81) old master aborted while draining, with client writes the successor had passed to it neither answered nor older than the old master's process. Such a write could still be applied by the old master as a replica's copy after a promotion and be lost. The ledger entry (`status.handovers[].preUnconfirmed`) is kept for every later attempt; once the attempts are used up the old master is **not** given to the one-map drain, the failover or the refill while its process lives (a Terminating pod counts: its preStop keeps the process alive), and rolling stops. The hold ends by itself when the old master's pod is gone.
+
+A person decides: update the old master pod to the new release by a restart that does not promote (the process is then retired), or, accepting that the writes in question may be lost, remove the entry from `status.handovers`. A ledger that cannot be read also stops rolling and every one-map drain (CRITICAL `handover ledger unreadable`).
+
 ## Cordon (`kubectl cordon` / `drain`) moves the pods off a node {#cordon-move}
 
 Design: `flare-ci-inputs/decisions/NODE-OPS-NOSTOP-IMPLEMENTATION-PLAN-2026-10-26.md`

@@ -192,6 +192,13 @@ structure Entry where
       the prepared / sealed replicas). Empty = an older record: the version alone. -/
   v2Digest : String := ""
   v2Parts : List String := []
+  /-- the pre-forward gate (`preForwardClear`) was NOT clear when a handover of
+      this old master pod aborted while draining: a client write the successor
+      passed to the old master (an older release) may still be applied there as
+      a replica's copy. Persistent: kept by every later attempt and by the
+      aborted entry, which then holds the old master out of the one-map drain
+      for as long as its process lives (`preBlocked`). A person decides. -/
+  preUnconfirmed : Bool := false
   deriving Repr, Inhabited, BEq
 
 structure Ledger where
@@ -235,9 +242,18 @@ structure PreFwd where
   /-- the reading is of the bound process (same boot id as the successor
       binding the demote recorded) -/
   sameBoot : Bool := false
-  /-- the same reply shows the successor applied a map of version V1 or more
-      (it no longer sends new client writes to the old master) -/
+  /-- the successor's map version was read BEFORE its counts, in the same reply
+      (`proxy_pre_map_version`), and it is V1 or more: from then on it sends no
+      new client write to the old master, and what was sent under an older map
+      is in the counts. A version read after the counts proves nothing about
+      them (the counts could be of the old map) -/
   v1Applied : Bool := false
+  /-- the successor's stats were read BEFORE the old master's: the unanswered
+      age is then read no later than the old master's process age, so comparing
+      them can only err toward "not retired". The reverse order (or reads side
+      by side, or a gap that cannot be told) can take an old master that
+      restarted after the attempt for one that did not, by the read skew -/
+  orderedReads : Bool := false
   /-- `proxy_pre_in_flight[old master]`: queued or sent and not settled (a
       forward held before its send counts) -/
   inFlight : Nat := 0
@@ -258,7 +274,7 @@ structure PreFwd where
 
 /-- An old release as the old master, the bound boot, V1 applied, nothing
     queued and nothing unanswered: the clear reading (tests, the control seam). -/
-def PreFwd.clearOlder : PreFwd := { sameBoot := true, v1Applied := true, oldMarkAware := some false }
+def PreFwd.clearOlder : PreFwd := { sameBoot := true, v1Applied := true, orderedReads := true, oldMarkAware := some false }
 
 /-- Slack (ms) between the age of the old master's process and the age of the
     last unanswered send: the two are read one after the other and `uptime`
@@ -270,9 +286,10 @@ def preRetireSlackMs : Nat := 5000
     process started, so none can still be received by it. -/
 def preUnansweredRetired (p : PreFwd) : Bool :=
   p.unanswered == 0 ||
-    (match p.unansweredAgeMs, p.oldAgeMs with
-      | some age, some old => old + preRetireSlackMs < age
-      | _, _ => false)
+    (p.orderedReads &&
+      (match p.unansweredAgeMs, p.oldAgeMs with
+        | some age, some old => old + preRetireSlackMs < age
+        | _, _ => false))
 
 /-- The pre-forward evidence allows V2.
     - `none` (no reading, or one that is not of the bound process and of a map
@@ -299,12 +316,13 @@ def preForwardPending (p : Option PreFwd) : String :=
     if preForwardClear (some p) then "" else
     String.intercalate ", " (
       (if p.sameBoot then [] else ["the successor's boot is not the bound one (unconfirmed)"]) ++
-      (if p.v1Applied then [] else ["the successor has not applied V1 yet"]) ++
+      (if p.v1Applied then [] else ["the successor has not shown V1 applied before its pre counts were taken"]) ++
       (match p.oldMarkAware with
         | some true => []
         | none => ["the old master's release is unknown (treated as older)"]
         | some false =>
           (if p.inFlight == 0 then [] else [s!"proxy_pre_in_flight[old master]={p.inFlight}"]) ++
+          (if p.unanswered == 0 || p.orderedReads then [] else ["the old master was not read after the successor (the ages cannot be compared)"]) ++
           (if preUnansweredRetired p then [] else
             [s!"{p.unanswered} pre attempt(s) to the old master ended unanswered (last sent {(p.unansweredAgeMs.map toString).getD "?"} ms ago) and the old master's process (age {(p.oldAgeMs.map toString).getD "?"} ms) is not newer"])))
 
@@ -491,6 +509,14 @@ def halt (e : Entry) (why : String) : Entry :=
     never published (skipped) is kept before the deadline rules (`Obs.v2Unsent`). -/
 def unsentGraceMs : Nat := 6000
 
+/-- An abort of a handover whose old master process is still the bound one. A
+    draining handover that aborts while the pre-forward gate is not clear leaves
+    the successor's pre forwards unproven harmless: `preUnconfirmed` records it
+    (and keeps an earlier attempt's record). -/
+def abortMid (e : Entry) (o : Obs) (why : String) : Entry :=
+  { toPhase e .aborted o.nowMs why with
+      preUnconfirmed := e.preUnconfirmed || (e.phase == .draining && !preForwardClear o.preFwd) }
+
 /-- One step of one entry. Pure: the caller sends a map for `.send` and then
     records its version with `recordSent`. -/
 def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
@@ -522,9 +548,9 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
       else
         ({ toPhase e .aborted o.nowMs "the old master pod went away mid-handover and the successor is not eligible: no rollback (the failover rules apply)" with noRollback := true }, .finish)
     else if !o.successorEligible then
-      (toPhase e .aborted o.nowMs "the successor is no longer eligible", .send)
+      (abortMid e o "the successor is no longer eligible", .send)
     else if successorChanged e o then
-      (toPhase e .aborted o.nowMs "the successor's pod, process or copy changed since the demote", .send)
+      (abortMid e o "the successor's pod, process or copy changed since the demote", .send)
     else if restarted then
       (toPhase e .aborted o.nowMs "the old master restarted (its counters are not comparable)", .send)
     -- progress before the bound: a step observed complete is taken even when
@@ -547,7 +573,7 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
           ({ toPhase e .preparing o.nowMs with drainProven := true }, .prepare)
         else
           ({ toPhase e .promoting o.nowMs with drainProven := true }, .send)
-      else if expired then (toPhase e .aborted o.nowMs s!"not drained within {cfg.handoverMs} ms ({e.phase})", .send)
+      else if expired then (abortMid e o s!"not drained within {cfg.handoverMs} ms ({e.phase})", .send)
       else (e, .none)
   | .promoting =>
     match e.v2 with
@@ -1097,7 +1123,8 @@ def retryDecision (cfg : Config) (prev : Option Entry) (k uid : String) (now pId
     match succ? with
     | some succ =>
       some { partition := pIdx, oldMaster := k, successor := succ, oldUid := uid,
-             attempt := (prev.map (·.attempt + 1)).getD 1, startedMs := now, phaseMs := now }
+             attempt := (prev.map (·.attempt + 1)).getD 1, startedMs := now, phaseMs := now,
+             preUnconfirmed := prev.any (·.preUnconfirmed) }
     | none => if retry then prev.map (noSuccessorAttempt · now) else none
   else none
 
@@ -1166,9 +1193,19 @@ def abandonRollback (e : Entry) (now : Nat) (why : String) : Entry :=
 def reHandoverPending (cfg : Config) (e : Entry) : Bool :=
   rollbackDue e && e.attempt < cfg.maxAttempts
 
+/-- An aborted entry whose pre-forward gate was never confirmed: while the old
+    master's process lives it may still apply a pre forward of the successor as a
+    replica's copy, so NO promotion path may take the master (not the one-map
+    drain after the attempts are used up, not another leader, not a Terminating
+    pod: its preStop keeps the old process alive). The entry is dropped only when
+    the old master's pod is gone (`hoDropCheck`: the process is retired) or a
+    person removes it. -/
+def preBlocked (e : Entry) : Bool :=
+  e.phase == .aborted && e.preUnconfirmed
+
 /-- The aborted entry still holds its old master from the one-map drain. -/
 def drainRetained (cfg : Config) (e : Entry) : Bool :=
-  retryable cfg e || reHandoverPending cfg e
+  retryable cfg e || reHandoverPending cfg e || preBlocked e
 
 /-- Old masters the one-map drain must leave alone: their handover is in
     progress (requested … promoting), or aborted and still to be retried.
@@ -1235,6 +1272,7 @@ def Entry.toJson (e : Entry) : Json :=
     ++ (if e.fencedBy.isEmpty then [] else [("fencedBy", Json.str e.fencedBy)])
     ++ (if e.successorArmed then [("successorArmed", Json.bool true)] else [])
     ++ (if e.rbWindowClosed then [("rbWindowClosed", Json.bool true)] else [])
+    ++ (if e.preUnconfirmed then [("preUnconfirmed", Json.bool true)] else [])
     ++ (if e.gen == 0 then [] else [("gen", Json.num e.gen)])
     ++ optNat "winDropped0" e.winDropped0 ++ optNat "winFailed0" e.winFailed0 ++ optNat "winL" e.winL
     ++ (if e.winDiscarded then [("winDiscarded", Json.bool true)] else [])
@@ -1279,6 +1317,7 @@ def Entry.fromJson? (j : Json) : Option Entry := do
          fencedBy := (j.getObjValAs? String "fencedBy").toOption.getD "",
          successorArmed := (j.getObjValAs? Bool "successorArmed").toOption.getD false,
          rbWindowClosed := (j.getObjValAs? Bool "rbWindowClosed").toOption.getD false,
+         preUnconfirmed := (j.getObjValAs? Bool "preUnconfirmed").toOption.getD false,
          gen := (o "gen").getD 0, winDropped0 := o "winDropped0", winFailed0 := o "winFailed0",
          winL := o "winL", winDiscarded := (j.getObjValAs? Bool "winDiscarded").toOption.getD false,
          winOld := (j.getObjValAs? String "winOld").toOption.getD "", winArm := (o "winArm").getD 0,

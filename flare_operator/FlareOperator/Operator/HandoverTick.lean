@@ -688,14 +688,22 @@ def hoReads (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (ac : HoAcc) (e 
   -- slow one (a direct read that times out falls back to an exec)
   let oldRead := !(e.phase == .committingReplicas || (e.phase == .promoting && e.gen > 0 && e.v2.isNone))
   let tHead0 ← IO.monoMsNow
-  let oldTask ← IO.asTask (prio := .dedicated)
-    (if oldRead then podStatsOf e.oldMaster ns else pure none)
+  -- a draining entry's pre-forward evidence compares the successor's unanswered
+  -- age with the old master's process age: the successor is read FIRST and the
+  -- old master after it, so the two readings can only differ toward "not
+  -- retired" (`PreFwd.orderedReads`). Every other phase reads them side by side.
+  let sequential := e.phase == .draining
+  let oldTask ← if sequential then pure none else do
+    let t ← IO.asTask (prio := .dedicated) (if oldRead then podStatsOf e.oldMaster ns else pure (none : Option String))
+    pure (some t)
   let succOut ← if e.phase == .promoting && e.gen > 0 && e.v2.isNone then
       stepTimed s!"WINDOW p{e.partition}" "read: the successor before the V2 commit" (podStatsOf e.successor ns)
     else podStatsOf e.successor ns
-  let oldOut ← match oldTask.get with
-    | .ok o => pure o
-    | .error _ => pure none
+  let oldOut ← match oldTask with
+    | some t => match t.get with
+      | .ok o => pure o
+      | .error _ => pure none
+    | none => if oldRead then podStatsOf e.oldMaster ns else pure none
   if e.phase == .demoting && e.gen == 0 then
     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} step tick head reads (old master and successor stats, side by side; the first tick after V1): {(← IO.monoMsNow) - tHead0} ms"
   if let some lt := leaseTask then
@@ -771,7 +779,7 @@ def hoReads (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (ac : HoAcc) (e 
     inFlightToSuccessor := oldOut.bind (statDest · "proxy_write_in_flight" e.successor),
     droppedToSuccessor := oldOut.bind (statDest · "proxy_write_dropped" e.successor),
     failedToSuccessor := oldOut.bind (statDest · "proxy_write_failed" e.successor),
-    preFwd := ← preFwdEvidence succOut oldOut e.oldMaster e.successorBinding e.v1,
+    preFwd := ← preFwdEvidence succOut oldOut e.oldMaster e.successorBinding e.v1 sequential,
     entryVersions := versions,
     successorOwnRole := succOut.bind (statStr · "own_role"),
     successorR3 := succR3,
@@ -1037,11 +1045,13 @@ def hoStepOne (hc : HoCtx) (tk : HoTick) (rd : HoRd) (e : Handover.Entry) : IO H
     if eMid.phase != e.phase && (← rereadFirst.get) then
       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} {e.oldMaster} -> {e.successor}: {e.phase} -> {eMid.phase} after {now - e.phaseMs} ms (since start {now - e.startedMs} ms); the drain is read now"
     rereadFirst.set false
-    let o2 ← stepTimed s!"HANDOVER p{e.partition}" "drain read (old master's stats)" (podStatsOf e.oldMaster ns)
     -- the successor's pre-forward evidence toward the old master is read with
-    -- every drain reading (draining only: the gate is checked there)
+    -- every drain reading (draining only: the gate is checked there), BEFORE the
+    -- old master's stats: the unanswered age and the old process age are then
+    -- compared with the age read first (`PreFwd.orderedReads`)
     let s2 ← if eMid.phase == .draining then stepTimed s!"HANDOVER p{e.partition}" "drain read (successor's pre-forward stats)" (podStatsOf e.successor ns) else pure none
-    let pre2 ← if eMid.phase == .draining then preFwdEvidence s2 o2 e.oldMaster e.successorBinding e.v1 else pure obs.preFwd
+    let o2 ← stepTimed s!"HANDOVER p{e.partition}" "drain read (old master's stats)" (podStatsOf e.oldMaster ns)
+    let pre2 ← if eMid.phase == .draining then preFwdEvidence s2 o2 e.oldMaster e.successorBinding e.v1 true else pure obs.preFwd
     let obs2 : Handover.Obs := { obs with
       preFwd := pre2,
       nowMs := ← IO.monoMsNow,
@@ -1819,6 +1829,22 @@ def hoSendMap (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (_rd : HoRd) (sp : HoStep)
     else pure e1
   return ({ ac with sent := sent, v1Sent := v1Sent, v2Sent := v2Sent, vbSent := vbSent, rbOpen := rbOpen, ownSends := ownSends, armedSends := armedSends }, e2)
 
+/-- The last pre-gate hold announced, per (partition, old pod UID, attempt): the
+    CRITICAL line and the Event are made once per hold, not every pass. -/
+initialize preBlockedAnnouncedRef : IO.Ref (List (Nat × String × Nat)) ← IO.mkRef []
+
+/-- An aborted handover whose pre-forward gate never confirmed and whose attempts
+    are used up: nothing takes the old master (`Handover.preBlocked`); rolling
+    stops (the entry stays in the ledger) and a person decides. CRITICAL log and
+    a Warning Event, once per hold; the held count is exported as a gauge. -/
+def hoAnnouncePreBlocked (hc : HoCtx) (e : Handover.Entry) (terminating : Bool) : IO Unit := do
+  let key := (e.partition, e.oldUid, e.attempt)
+  if (← preBlockedAnnouncedRef.get).contains key then return
+  preBlockedAnnouncedRef.modify (key :: ·)
+  let msg := s!"p{e.partition}: the handover of {e.oldMaster} aborted (attempt {e.attempt}: {e.reason}) with the successor's pre forwards to the old master (an older release) NOT proven harmless; the old master is NOT taken by any promotion path while its process lives{if terminating then " (it is Terminating: its preStop keeps the process alive, the hold ends when the pod is gone)" else ""}; rolling is stopped; a person decides (RUNBOOK #handover-pre-unconfirmed)"
+  IO.eprintln s!"[flare-operator] CRITICAL: {msg}"
+  Bridge.emitEvent hc.crName hc.ns "FlareHandoverPreUnconfirmed" msg true
+
 set_option maxRecDepth 2048 in
 -- (stage 14: the phase-change line, the close of a finished handover and the entry into the tick's ledger)
 def hoFinish (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) (e2 : Handover.Entry) : IO HoAcc := do
@@ -1855,6 +1881,8 @@ def hoFinish (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) (
     else pure e2
   if HandoverDrive.derivedDiscardDue contOn e2 then discardDue := discardDue ++ [e2]
   if act == .finish then
+    if Handover.preBlocked e2 && !Handover.retryable cfg e2 then
+      hoAnnouncePreBlocked hc e2 (pods.any fun p => e2.isOldPod p.toNodeKey p.uid && p.terminating)
     if e2.phase == .done then
       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} done in {now - e.startedMs} ms: {e.successor} is the master; {e.oldMaster} is a proxy"
       -- (a window whose V2 publish was not confirmed in its own tick closes here: its account is logged once)

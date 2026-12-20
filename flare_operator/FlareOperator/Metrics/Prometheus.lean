@@ -18,6 +18,10 @@ namespace FlareOperator.Metrics.Prometheus
     bumped by the handover step (which has no `OperatorMetrics` at hand). -/
 initialize prewarmStopUnconfirmedRef : IO.Ref Nat ← IO.mkRef 0
 
+/-- Aborted handovers that hold their old master out of every promotion path because the successor's pre
+    forwards to it were never proven harmless (`Handover.preBlocked`). Set by each handover pass. -/
+initialize handoverPreBlockedRef : IO.Ref Nat ← IO.mkRef 0
+
 /-- Successor prewarms that ended, by outcome (`warmed`, or why nothing was read: `budget`, `memory_floor`,
     `already_cached`, `refused`, ...; `PrewarmOutcome.metricReason`). Process-wide like the one above. -/
 initialize prewarmOutcomeRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
@@ -603,6 +607,9 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ "# HELP flare_operator_prewarm_stop_unconfirmed_total Successor prewarms whose stop was not confirmed within the bound before V1\n"
   output := output ++ "# TYPE flare_operator_prewarm_stop_unconfirmed_total counter\n"
   output := output ++ formatCounter "flare_operator_prewarm_stop_unconfirmed_total" labels (← prewarmStopUnconfirmedRef.get)
+  output := output ++ "# HELP flare_operator_handover_pre_unconfirmed_held Aborted handovers holding their old master: the successor's pre forwards to it were never proven harmless; no promotion path takes it and rolling stops (a person decides)\n"
+  output := output ++ "# TYPE flare_operator_handover_pre_unconfirmed_held gauge\n"
+  output := output ++ formatGauge "flare_operator_handover_pre_unconfirmed_held" labels (Float.ofNat (← handoverPreBlockedRef.get))
   output := output ++ "# HELP flare_operator_prewarm_total Successor prewarms that ended, by result: warmed (bytes read > 0) or not warmed with the reason nothing was read\n"
   output := output ++ "# TYPE flare_operator_prewarm_total counter\n"
   for (reason, n) in (← prewarmOutcomeRef.get) do

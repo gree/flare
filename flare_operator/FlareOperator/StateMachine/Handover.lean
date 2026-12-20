@@ -221,42 +221,92 @@ structure Config where
   deriving Repr
 
 /-- What the SUCCESSOR's flared reports about the client writes it passed on
-    to the old master (pre forwards): `proxy_pre_in_flight[old master]` and the
-    age of the last one that may have been sent and ended with no answer known
-    (`proxy_pre_unanswered_age_ms[old master]`; none = no such one since the
-    process started). An old master that is still an older release applies a
-    pre that reaches it AFTER V2 as a replica's copy (the successor is the master
-    by then) and answers STORED, and the new master has nothing (T9). -/
+    to the old master (pre forwards), read together with the old master's own
+    stats. An old master that is still an older release (rc81) applies a pre
+    that reaches it AFTER V2 as a replica's copy (the successor is the master
+    by then; its L4 check) and answers STORED, and the new master has nothing
+    (T9). No time bound is safe: the older release judges a pre only after it
+    was received and locked, and its master-wait timer starts after that check,
+    so a forward held in a TCP buffer, before the receive or behind a lock can
+    be applied at any later time. What proves it harmless is an ANSWER
+    (nothing of that attempt is left) or the RETIREMENT of the process that
+    could still receive it (it started after the attempt was sent). -/
 structure PreFwd where
-  inFlight : Nat
+  /-- the reading is of the bound process (same boot id as the successor
+      binding the demote recorded) -/
+  sameBoot : Bool := false
+  /-- the same reply shows the successor applied a map of version V1 or more
+      (it no longer sends new client writes to the old master) -/
+  v1Applied : Bool := false
+  /-- `proxy_pre_in_flight[old master]`: queued or sent and not settled (a
+      forward held before its send counts) -/
+  inFlight : Nat := 0
+  /-- `proxy_pre_unanswered[old master]`: attempts that may have been sent and
+      ended with no answer, since the successor's process started (every
+      attempt counts, also one a later attempt of the same write answered) -/
+  unanswered : Nat := 0
+  /-- `proxy_pre_unanswered_age_ms[old master]`: ms since the LAST of them was sent -/
   unansweredAgeMs : Option Nat := none
+  /-- the old master's process age in ms (its `uptime`, rounded up), read with
+      the successor's counts; none = not readable -/
+  oldAgeMs : Option Nat := none
+  /-- the old master judges a marked pre by the mark (its stats carry
+      `proxy_pre_in_flight`, a release with the T9 fix); `some false` = an older
+      release (rc81); none = not readable: unknown, treated as older -/
+  oldMarkAware : Option Bool := none
   deriving Repr, BEq
 
-/-- How long (ms) after its last unanswered pre forward the successor may be
-    promoted: the longest an older old master holds a forward before it decides
-    (its `master-wait-msec`, 20 s by default) plus 5 s of margin. -/
-def preUnansweredHoldMs : Nat := 25000
+/-- An old release as the old master, the bound boot, V1 applied, nothing
+    queued and nothing unanswered: the clear reading (tests, the control seam). -/
+def PreFwd.clearOlder : PreFwd := { sameBoot := true, v1Applied := true, oldMarkAware := some false }
 
-/-- The pre-forward evidence allows V2: nothing is queued to the old master and
-    the last forward that may have been sent without an answer is older than
-    the hold. `none` (the successor's reply has no such statistics: an older
-    flared, or it was unreadable) is never clear: fail closed, wait. -/
+/-- Slack (ms) between the age of the old master's process and the age of the
+    last unanswered send: the two are read one after the other and `uptime`
+    counts whole seconds. It is read skew, not a wait: nothing is released by
+    time. -/
+def preRetireSlackMs : Nat := 5000
+
+/-- Every unanswered attempt to the old master was sent BEFORE the old master's
+    process started, so none can still be received by it. -/
+def preUnansweredRetired (p : PreFwd) : Bool :=
+  p.unanswered == 0 ||
+    (match p.unansweredAgeMs, p.oldAgeMs with
+      | some age, some old => old + preRetireSlackMs < age
+      | _, _ => false)
+
+/-- The pre-forward evidence allows V2.
+    - `none` (no reading, or one that is not of the bound process and of a map
+      that applied V1): never clear (fail closed).
+    - the old master is a release that judges a marked pre by the mark: the
+      successor's pre forwards cannot be taken for a replica's copy there, the
+      gate is not needed;
+    - otherwise (an older release, or one that cannot be told): nothing queued
+      or held toward it, and every attempt that ended unanswered is retired. -/
 def preForwardClear : Option PreFwd → Bool
   | none => false
-  | some p => p.inFlight == 0 && (match p.unansweredAgeMs with
-      | none => true
-      | some a => a > preUnansweredHoldMs)
+  | some p =>
+    p.sameBoot && p.v1Applied &&
+      (match p.oldMarkAware with
+        | some true => true
+        | some false => p.inFlight == 0 && preUnansweredRetired p
+        | none => false)
 
 /-- Why the pre-forward evidence does not allow V2 yet ("" = it does). -/
 def preForwardPending (p : Option PreFwd) : String :=
   match p with
-  | none => "the successor's proxy_pre_in_flight / proxy_pre_unanswered_age_ms are not readable (an older flared or no reply)"
+  | none => "the successor's pre-forward statistics are not readable (an older flared or no reply)"
   | some p =>
-    (if p.inFlight == 0 then "" else s!"proxy_pre_in_flight[old master]={p.inFlight}") ++
-    (match p.unansweredAgeMs with
-      | some a => if a > preUnansweredHoldMs then "" else
-          (if p.inFlight == 0 then "" else ", ") ++ s!"a pre forward to the old master ended unanswered {a} ms ago (hold {preUnansweredHoldMs} ms)"
-      | none => "")
+    if preForwardClear (some p) then "" else
+    String.intercalate ", " (
+      (if p.sameBoot then [] else ["the successor's boot is not the bound one (unconfirmed)"]) ++
+      (if p.v1Applied then [] else ["the successor has not applied V1 yet"]) ++
+      (match p.oldMarkAware with
+        | some true => []
+        | none => ["the old master's release is unknown (treated as older)"]
+        | some false =>
+          (if p.inFlight == 0 then [] else [s!"proxy_pre_in_flight[old master]={p.inFlight}"]) ++
+          (if preUnansweredRetired p then [] else
+            [s!"{p.unanswered} pre attempt(s) to the old master ended unanswered (last sent {(p.unansweredAgeMs.map toString).getD "?"} ms ago) and the old master's process (age {(p.oldAgeMs.map toString).getD "?"} ms) is not newer"])))
 
 /-- What Main observed this pass for one entry. `none` = not readable now;
     an unreadable value never advances a phase. -/

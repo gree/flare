@@ -525,7 +525,7 @@ def results : List (String × Bool) := Id.run do
                                           oldBoot := some 77, dropped0 := some 0, failed0 := some 1, oldUid := "uo" }
   let obsD : Handover.Obs := { nowMs := 20000, successorEligible := true, oldMapVersion := some 8, oldBoot := some 77,
                                inFlightToSuccessor := some 0, droppedToSuccessor := some 0, failedToSuccessor := some 4, successorR3 := false,
-                               preFwd := some { inFlight := 0 } }
+                               preFwd := some Handover.PreFwd.clearOlder }
   let (drn, _) := Handover.step cfgL dem obsD
   let (ab1, act1) := Handover.step cfgL drn obsD
   let again := Handover.restartAfterDemote ab1 "s:2" 21000

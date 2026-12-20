@@ -5,6 +5,7 @@
 -/
 import Lean.Data.Json
 import FlareOperator.Kubectl
+import FlareOperator.Operator.HandoverSupport
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
 import FlareOperator.StateMachine.HandoverWindow
@@ -32,7 +33,7 @@ private def fresh : Entry :=
 private def okObs (now : Nat) : Obs :=
   { nowMs := now, successorEligible := true, oldBoot := some 7, droppedToSuccessor := some 3,
     failedToSuccessor := some 0, inFlightToSuccessor := some 0, oldMapVersion := some 0,
-    preFwd := some { inFlight := 0 },
+    preFwd := some PreFwd.clearOlder,
     successorBinding := some "u1|b1|c1" }
 
 private def roleOf (s : FlareClusterState) (k : String) : Option (FlareRole × FlareState) :=
@@ -156,25 +157,90 @@ private def rereadResults : List (String × Bool) := Id.run do
   let stepWith := fun (p : Option PreFwd) => step {} draining { okObs 1300 with preFwd := p }
   let stays := fun (p : Option PreFwd) => let (e', a) := stepWith p; e'.phase == .draining && a == .none
   let goes := fun (p : Option PreFwd) => let (e', a) := stepWith p; e'.phase == .promoting && a == .send && e'.drainProven
-  r := r ++ [("pre gate: a pre forward still queued to the old master (proxy_pre_in_flight > 0) keeps the drain unproven: V2 waits",
-              stays (some { inFlight := 1 }) && stays (some { inFlight := 3, unansweredAgeMs := some 99999 })
-                && goes (some { inFlight := 0 }))]
-  r := r ++ [("pre gate: a pre forward that ended unanswered recently waits; one older than the hold (master-wait-msec 20 s + 5 s) goes on",
-              stays (some { inFlight := 0, unansweredAgeMs := some 0 })
-                && stays (some { inFlight := 0, unansweredAgeMs := some preUnansweredHoldMs })
-                && goes (some { inFlight := 0, unansweredAgeMs := some (preUnansweredHoldMs + 1) })
-                && goes (some { inFlight := 0, unansweredAgeMs := none }))]
+  let older : PreFwd := PreFwd.clearOlder
+  r := r ++ [("pre gate: a pre forward still queued or held toward an older old master (proxy_pre_in_flight > 0) keeps V2 back",
+              stays (some { older with inFlight := 1 }) && stays (some { older with inFlight := 3, unanswered := 0 })
+                && goes (some older))]
+  -- no time releases: an unanswered attempt stays a hold however old it is, until the old master's process is newer
+  r := r ++ [("pre gate: an attempt that ended unanswered is never released by time: 25 s, an hour, a day later V2 still waits (the old master's process is older than the send)",
+              stays (some { older with unanswered := 1, unansweredAgeMs := some 0, oldAgeMs := some 90000000 })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := some 25001, oldAgeMs := some 90000000 })
+                && stays (some { older with unanswered := 2, unansweredAgeMs := some 3600000, oldAgeMs := some 7200000 })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := some 86400000, oldAgeMs := some 90000000 }))]
+  r := r ++ [("pre gate: an unanswered attempt whose age cannot be compared (the old master's age or the send age missing) is not retired",
+              stays (some { older with unanswered := 1, unansweredAgeMs := some 99999999, oldAgeMs := none })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := none, oldAgeMs := some 1000 }))]
+  r := r ++ [("pre gate: the old master's process is NEWER than the last unanswered send (restarted since): retired, V2 goes on; slack is read skew only",
+              goes (some { older with unanswered := 3, unansweredAgeMs := some 60000, oldAgeMs := some 10000 })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := some 60000, oldAgeMs := some (60000 - preRetireSlackMs) })
+                && goes (some { older with unanswered := 1, unansweredAgeMs := some 60000, oldAgeMs := some (60000 - preRetireSlackMs - 1) }))]
+  r := r ++ [("pre gate: no unanswered attempt and nothing queued goes on (an answer, or nothing sent, leaves nothing behind)",
+              goes (some { older with unanswered := 0, oldAgeMs := some 5 }))]
+  r := r ++ [("pre gate: an old master that judges a marked pre by the mark (rc82) needs no gate: V2 goes on even with forwards queued or unanswered",
+              goes (some { older with oldMarkAware := some true, inFlight := 4, unanswered := 2, unansweredAgeMs := some 1, oldAgeMs := some 9999999 }))]
+  r := r ++ [("pre gate: an old master whose release cannot be told is treated as older (fail closed)",
+              stays (some { older with oldMarkAware := none }) && stays (some { older with oldMarkAware := none, inFlight := 0, unanswered := 0 }))]
+  r := r ++ [("pre gate: a reading of another boot of the successor, or before V1 was applied there, is not evidence (fail closed)",
+              stays (some { older with sameBoot := false }) && stays (some { older with v1Applied := false })
+                && stays (some { older with sameBoot := false, oldMarkAware := some true }) && stays (some { older with v1Applied := false, oldMarkAware := some true }))]
   r := r ++ [("pre gate: statistics missing (an older successor, an unreadable reply) wait, never read as zero (fail closed)",
               stays none && !preForwardClear none)]
   -- the bound (Th) still ends the wait: the existing abort and rollback
   let late := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := none }
-  let late2 := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := some { inFlight := 2 } }
-  r := r ++ [("pre gate: at Th with the evidence missing or not clear the handover aborts (rollback), it is never promoted",
-              late.1.phase == .aborted && late.2 == .send && late2.1.phase == .aborted && late2.2 == .send)]
-  r := r ++ [("pre gate: the pending reason names the queued count, the unanswered age or the missing statistics",
-              ((drainPending draining { okObs 1300 with preFwd := some { inFlight := 2 } }).splitOn "proxy_pre_in_flight[old master]=2").length > 1
-                && ((drainPending draining { okObs 1300 with preFwd := some { inFlight := 0, unansweredAgeMs := some 700 } }).splitOn "unanswered 700 ms ago").length > 1
-                && ((drainPending draining { okObs 1300 with preFwd := none }).splitOn "not readable").length > 1)]
+  let late2 := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := some { older with inFlight := 2 } }
+  let late3 := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := some { older with unanswered := 1, unansweredAgeMs := some 99000, oldAgeMs := some 99999 } }
+  r := r ++ [("pre gate: at Th with the evidence missing, held or unanswered the handover aborts (rollback), it is never promoted",
+              late.1.phase == .aborted && late.2 == .send && late2.1.phase == .aborted && late2.2 == .send
+                && late3.1.phase == .aborted && late3.2 == .send && !late3.1.drainProven)]
+  let has2 := fun (w sub : String) => (w.splitOn sub).length > 1
+  r := r ++ [("pre gate: the pending reason names the queued count, the unanswered attempts or the missing statistics",
+              has2 (drainPending draining { okObs 1300 with preFwd := some { older with inFlight := 2 } }) "proxy_pre_in_flight[old master]=2"
+                && has2 (drainPending draining { okObs 1300 with preFwd := some { older with unanswered := 2, unansweredAgeMs := some 700, oldAgeMs := some 99999 } }) "2 pre attempt(s) to the old master ended unanswered"
+                && has2 (drainPending draining { okObs 1300 with preFwd := none }) "not readable")]
+  -- reading the evidence out of the two stats replies (HandoverSupport.preFwdOf)
+  let st := fun (lines : List String) => String.intercalate "\n" (lines.map fun l => s!"STAT {l}") ++ "\nEND\n"
+  let om := "old:11211"
+  let succ0 := st ["reconstruction_boot_id 77", "node_map_version 9", "proxy_pre_in_flight 0"]
+  let oldRc81 := st ["uptime 100", "node_map_version 9"]
+  let oldRc82 := st ["uptime 100", "proxy_pre_in_flight 0"]
+  let bound := "u1|77|c1"
+  let rd := fun (sOut oOut : Option String) (b : String) (v1 : Option Nat) => FlareOperator.preFwdOf sOut oOut om b v1
+  r := r ++ [("pre gate reading: a complete reply of the bound boot with V1 applied is read; the old master's release comes from ITS reply (the statistic present = rc82)",
+              (rd (some succ0) (some oldRc81) bound (some 9)) == some { sameBoot := true, v1Applied := true, oldMarkAware := some false, oldAgeMs := some 101000 }
+                && ((rd (some succ0) (some oldRc82) bound (some 9)).map (·.oldMarkAware)) == some (some true)
+                && ((rd (some succ0) none bound (some 9)).map (·.oldMarkAware)) == some none)]
+  r := r ++ [("pre gate reading: another boot than the bound one, a map below V1, no recorded V1 or no binding is not confirmed",
+              ((rd (some succ0) (some oldRc81) "u1|78|c1" (some 9)).map (·.sameBoot)) == some false
+                && ((rd (some succ0) (some oldRc81) bound (some 10)).map (·.v1Applied)) == some false
+                && ((rd (some succ0) (some oldRc81) bound none).map (·.v1Applied)) == some false
+                && ((rd (some succ0) (some oldRc81) "" (some 9)).map (·.sameBoot)) == some false)]
+  r := r ++ [("pre gate reading: counts of the old master come from one reply; an absent destination is 0; a reply without the total (older flared) or an incomplete one is not known",
+              let withDest := st ["reconstruction_boot_id 77", "node_map_version 9", "proxy_pre_in_flight[old:11211] 2", "proxy_pre_in_flight 2",
+                                  "proxy_pre_unanswered[old:11211] 3", "proxy_pre_unanswered_age_ms[old:11211] 4500"]
+              (rd (some withDest) (some oldRc81) bound (some 9)).map (fun p => (p.inFlight, p.unanswered, p.unansweredAgeMs)) == some (2, 3, some 4500)
+                && (rd (some succ0) (some oldRc81) bound (some 9)).map (fun p => (p.inFlight, p.unanswered, p.unansweredAgeMs)) == some (0, 0, none)
+                && (rd (some (st ["reconstruction_boot_id 77", "node_map_version 9"])) (some oldRc81) bound (some 9)).isNone
+                && (rd (some "STAT proxy_pre_in_flight 0\n") (some oldRc81) bound (some 9)).isNone
+                && (rd none (some oldRc81) bound (some 9)).isNone)]
+  -- every way into the promote or the prepare out of a draining entry goes through the gate; a restarted
+  -- operator reads the same entry back from its status and gates it the same way
+  let reread : Entry := match Entry.fromJson? (Entry.toJson draining) with | some e => e | none => draining
+  let notGated := fun (e : Entry) (p : Option PreFwd) =>
+    let (e', _) := step { continuation := false } e { okObs 1300 with preFwd := p }
+    let (e'', _) := step { continuation := true } e { okObs 1300 with preFwd := p }
+    (e'.phase == .promoting || e'.phase == .preparing || e''.phase == .promoting || e''.phase == .preparing)
+  let blockedEv : List (Option PreFwd) := [none, some { older with inFlight := 1 }, some { older with sameBoot := false },
+    some { older with v1Applied := false }, some { older with oldMarkAware := none },
+    some { older with unanswered := 1, unansweredAgeMs := some 1000, oldAgeMs := some 5000000 }]
+  r := r ++ [("pre gate: from a persisted (re-read) draining entry the same evidence is needed; no blocked evidence reaches promoting or preparing, with or without continuation",
+              reread.phase == draining.phase && reread.successorBinding == draining.successorBinding
+              && blockedEv.all (fun p => !notGated reread p) && blockedEv.all (fun p => !notGated draining p)
+              && notGated reread (some older))]
+  -- the entry of any other phase does not reach the promote with blocked evidence either (demoting never; requested never)
+  let dem : Entry := { draining with phase := .demoting }
+  let req : Entry := { draining with phase := .requested }
+  r := r ++ [("pre gate: a demoting or requested entry never goes to promoting or preparing whatever the evidence",
+              blockedEv.all (fun p => !notGated dem p && !notGated req p))]
   return r
 
 /-- The pre-V1 drain (flare-handover-window-2s): V1 waits, outside the window,

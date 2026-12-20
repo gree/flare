@@ -69,6 +69,8 @@ queue_proxy_write::queue_proxy_write(cluster* cl, storage* st, vector<string> pr
 		_post_proxy(false),
 		_forward_kind(op::forward_none),
 		_maybe_sent(false),
+		_pre_dest(""),
+		_pre_answered(false),
 		_generic_value(0),
 		_foreign(false),
 		_in_flight(false),
@@ -100,6 +102,9 @@ queue_proxy_write::queue_proxy_write(cluster* cl, storage* st, vector<string> pr
  *	dtor for queue_proxy_write
  */
 queue_proxy_write::~queue_proxy_write() {
+	// an item destroyed before its thread settled it (abandoned, queue closed):
+	// not sent = nothing to remember, possibly sent = unanswered
+	this->settle_pre_in_flight();
 	if (this->_in_flight) {
 		stats_object->crepl_in_flight_sub();
 	}
@@ -127,6 +132,37 @@ void queue_proxy_write::track_repl_in_flight(const string& dest) {
 	this->_repl_dests.push_back(dest);
 	stats_object->repl_in_flight_add(dest);
 	pthread_mutex_unlock(&this->_mutex_repl_dests);
+}
+
+void queue_proxy_write::track_pre_in_flight(const string& dest) {
+	if (this->_post_proxy) {
+		return;
+	}
+	// a rerouted item (skipped, queued again) is counted for the new destination
+	this->settle_pre_in_flight();
+	pthread_mutex_lock(&this->_mutex_repl_dests);
+	this->_pre_dest = dest;
+	stats_object->pre_in_flight_add(dest);
+	pthread_mutex_unlock(&this->_mutex_repl_dests);
+}
+
+void queue_proxy_write::settle_pre_in_flight() {
+	pthread_mutex_lock(&this->_mutex_repl_dests);
+	if (!this->_pre_dest.empty()) {
+		// possibly sent and not answered: the destination may still apply it
+		// (an old release applies it as a replica's copy once its sender is
+		// the master); an answered one, or one never sent, leaves no trace
+		stats_object->pre_in_flight_settle(this->_pre_dest, this->_maybe_sent && !this->_pre_answered);
+		this->_pre_dest.clear();
+	}
+	pthread_mutex_unlock(&this->_mutex_repl_dests);
+}
+
+bool queue_proxy_write::pre_tracked() {
+	pthread_mutex_lock(&this->_mutex_repl_dests);
+	const bool r = !this->_pre_dest.empty();
+	pthread_mutex_unlock(&this->_mutex_repl_dests);
+	return r;
 }
 
 /**
@@ -317,6 +353,20 @@ int queue_proxy_write::run(shared_connection c) {
 	if (this->_foreign && this->_post_proxy) {
 		return this->_run_foreign(c);
 	}
+	if (this->_post_proxy) {
+		return this->_run_attempts(c);
+	}
+	this->_pre_answered = false;
+	const int r = this->_run_attempts(c);
+	// the outcome of this pre forward is known (answered, skipped before any
+	// send, failed): out of proxy_pre_in_flight; sent with no answer: also
+	// stamps proxy_pre_unanswered_age_ms. A skipped item that is routed again
+	// is counted again when it is queued again.
+	this->settle_pre_in_flight();
+	return r;
+}
+
+int queue_proxy_write::_run_attempts(shared_connection c) {
 #ifdef DEBUG
 	if (const connection_tcp* ctp = dynamic_cast<const connection_tcp*>(c.get())) {
 		log_debug("proxy request (write) (host=%s, port=%d, op=%s, key=%s, version=%u)", ctp->get_host().c_str(), ctp->get_port(), this->_op_ident.c_str(), this->_entry.key.c_str(), this->_entry.version);
@@ -459,6 +509,9 @@ int queue_proxy_write::run(shared_connection c) {
 	// this thread's answer, in locals: the item is shared by every replica's
 	// thread, so its fields are written once below, under _mutex_result
 	const op::result r = p->get_result();
+	if (!this->_post_proxy) {
+		this->_pre_answered = true;
+	}
 	string msg;
 	if (stats_object->diag_enabled() && this->_post_proxy) {
 		if (const connection_tcp* ctp = dynamic_cast<const connection_tcp*>(c.get())) {

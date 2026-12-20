@@ -125,6 +125,15 @@ protected:
 	// until the item is released for all of them (an over-count, never under).
 	pthread_mutex_t _mutex_repl_in_flight;
 	map<string, uint64_t> _repl_in_flight;
+	// Client writes passed on to a master (pre forwards), per destination node
+	// key: those queued and not yet settled, and the monotonic ms of the last
+	// one that may have been sent and ended with no answer known (connection
+	// lost, timed out, sent and not sent again). A planned handover reads them
+	// on the successor before it promotes it: an old master that is still an
+	// older release applies such a late pre as a replica's copy once the
+	// successor is the master (T9). Guarded by _mutex_repl_in_flight.
+	map<string, uint64_t> _pre_in_flight;
+	map<string, uint64_t> _pre_unanswered_last_ms;
 	// Terminal outcomes of in-cluster forwards that the replica ANSWERED, per
 	// destination (review of 8d64aaf: "in flight = 0" also follows a forward
 	// that failed). failed = any answer other than stored / deleted / touched /
@@ -235,6 +244,14 @@ public:
 	void repl_in_flight_add(const string& dest);
 	void repl_in_flight_sub(const string& dest);
 	map<string, uint64_t> get_repl_in_flight(uint64_t& total);
+	void pre_in_flight_add(const string& dest);
+	// the forward is settled: counted out; `unanswered` = it may have been
+	// sent and no answer is known, then the last-unanswered time moves to now
+	void pre_in_flight_settle(const string& dest, bool unanswered);
+	map<string, uint64_t> get_pre_in_flight(uint64_t& total);
+	// destination -> ms since its last unanswered pre forward (none yet: absent)
+	map<string, uint64_t> get_pre_unanswered_age_ms();
+	static uint64_t monotonic_ms();
 	void increment_proxy_write_failed(const string& dest);
 	void increment_proxy_write_skipped(const string& dest);
 	void increment_proxy_write_refused_rebuilding(const string& dest);

@@ -65,6 +65,12 @@ protected:
 	int											_forward_kind;
 	// some attempt may have put the request on the wire (a pre forward)
 	bool										_maybe_sent;
+	// a pre forward counted toward its destination (stats proxy_pre_in_flight)
+	// from its enqueue until its outcome is settled; _pre_dest is "" when not
+	// counted. Under _mutex_repl_dests.
+	string									_pre_dest;
+	// the destination ANSWERED the last attempt (any answer)
+	bool										_pre_answered;
 	uint64_t								_generic_value;
 	// a forward to ANOTHER cluster (cluster_replication): its answer is
 	// classified and counted per op (cross-cluster audit 2026-10-11)
@@ -182,6 +188,13 @@ public:
 	void track_in_flight();
 	void track_repl_in_flight(const string& dest);
 	void release_repl_in_flight(const string& dest);
+	// pre forward (client write to the master) counting, see stats.h: counted
+	// when queued to `dest` (a rerouted item is counted for its new destination),
+	// settled when its outcome is known; settling with "may have been sent, no
+	// answer" stamps the destination's last-unanswered time. Idempotent.
+	void track_pre_in_flight(const string& dest);
+	void settle_pre_in_flight();
+	bool pre_tracked();
 	virtual void on_abandoned(const string& dest);
 	int set_generic_value(uint64_t generic_value) { this->_generic_value = generic_value; return 0; };
 	uint64_t get_generic_value() { return this->_generic_value; };
@@ -191,6 +204,7 @@ public:
 protected:
 	op_proxy_write* _get_op(string op_ident, shared_connection c);
 	int _run_foreign(shared_connection c);
+	int _run_attempts(shared_connection c);
 	bool _send_held(shared_connection c, op_proxy_write* p);
 	// The destination answered SERVER_ERROR "rebuild pending" (its copy holds
 	// another history and is being rebuilt) and the master's map shows it not

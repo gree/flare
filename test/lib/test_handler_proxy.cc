@@ -482,6 +482,119 @@ namespace test_handler_proxy {
 		cut_assert_equal_boolean(false, q->maybe_sent());
 	}
 
+	// ---- proxy_pre_in_flight / proxy_pre_unanswered_age_ms (stats.h) ----
+	// The tests label the destination themselves (the counters are keyed by
+	// the label the writer queued the forward under) so that they do not see
+	// one another's counts or the last-unanswered time.
+	uint64_t pre_in_flight_of(const string& label) {
+		uint64_t total = 0;
+		map<string, uint64_t> m = stats_object->get_pre_in_flight(total);
+		return m.count(label) ? m[label] : 0;
+	}
+	bool pre_unanswered_age_of(const string& label, uint64_t* age) {
+		map<string, uint64_t> m = stats_object->get_pre_unanswered_age_ms();
+		if (!m.count(label)) {
+			return false;
+		}
+		*age = m[label];
+		return true;
+	}
+
+	// queued -> 1; answered -> back to 0; an answer leaves no unanswered time
+	void test_pre_in_flight_counts_from_enqueue_to_the_answer() {
+		const string label = "pre-count-answered:1";
+		cs.clear();
+		cluster::node dest;
+		fwd_map(cluster::role_master, true, &dest);
+		shared_thread t = start_handler_proxy(dest.node_thread_type);
+		shared_queue_proxy_write q = fwd_queue("set", false);
+		q->track_pre_in_flight(label);
+		cut_assert_equal_int(1, (int)pre_in_flight_of(label));
+		q->sync_ref();
+		shared_thread_queue tq = q;
+		cut_assert_equal_int(0, t->enqueue(tq));
+		shared_connection_tcp c = fwd_accept();
+		fwd_first_line(c);
+		// sent, not answered yet: still counted
+		cut_assert_equal_int(1, (int)pre_in_flight_of(label));
+		c->writeline("STORED");
+		fwd_wait(q);
+		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		uint64_t age = 0;
+		cut_assert_equal_boolean(false, pre_unanswered_age_of(label, &age));
+	}
+
+	// never sent (skipped): 0, and nothing unanswered
+	void test_pre_in_flight_returns_to_zero_when_skipped_without_a_send() {
+		const string label = "pre-count-skipped:1";
+		cs.clear();
+		cluster::node dest;
+		fwd_map(cluster::role_slave, false, &dest);
+		shared_thread t = start_handler_proxy(dest.node_thread_type);
+		shared_queue_proxy_write q = fwd_queue("set", false);
+		q->track_pre_in_flight(label);
+		cut_assert_equal_int(1, (int)pre_in_flight_of(label));
+		q->sync_ref();
+		shared_thread_queue tq = q;
+		cut_assert_equal_int(0, t->enqueue(tq));
+		fwd_wait(q);
+		cut_assert_equal_boolean(true, q->is_skipped());
+		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		uint64_t age = 0;
+		cut_assert_equal_boolean(false, pre_unanswered_age_of(label, &age));
+	}
+
+	// sent, then the connection broke with no answer (not sent again): leaves
+	// in_flight, and the last-unanswered time is set (and grows)
+	void test_pre_in_flight_leaves_and_unanswered_is_stamped_when_the_connection_breaks_after_a_send() {
+		const string label = "pre-count-broken:1";
+		cs.clear();
+		cluster::node dest;
+		fwd_map(cluster::role_master, true, &dest);
+		shared_thread t = start_handler_proxy(dest.node_thread_type);
+		shared_queue_proxy_write q = fwd_queue("add", false);		// not idempotent: not sent again
+		q->track_pre_in_flight(label);
+		q->sync_ref();
+		shared_thread_queue tq = q;
+		cut_assert_equal_int(0, t->enqueue(tq));
+		shared_connection_tcp c = fwd_accept();
+		fwd_first_line(c);
+		cut_assert_equal_int(1, (int)pre_in_flight_of(label));
+		c->close();
+		fwd_wait(q);
+		cut_assert_equal_boolean(false, q->is_success());
+		cut_assert_equal_boolean(true, q->maybe_sent());
+		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		uint64_t age0 = 0;
+		cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age0));
+		usleep(60 * 1000);
+		uint64_t age1 = 0;
+		cut_assert_equal_boolean(true, pre_unanswered_age_of(label, &age1));
+		cut_assert_operator(age1, >=, age0 + 50);
+	}
+
+	// an item destroyed without its thread ever settling it: not sent = no trace
+	void test_pre_in_flight_of_a_destroyed_item_is_released() {
+		const string label = "pre-count-destroyed:1";
+		{
+			shared_queue_proxy_write q = fwd_queue("set", false);
+			q->track_pre_in_flight(label);
+			cut_assert_equal_int(1, (int)pre_in_flight_of(label));
+		}
+		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		uint64_t age = 0;
+		cut_assert_equal_boolean(false, pre_unanswered_age_of(label, &age));
+	}
+
+	// a post (to a replica) is not counted as a pre
+	void test_a_post_forward_is_not_counted_in_pre_in_flight() {
+		const string label = "pre-count-post:1";
+		shared_queue_proxy_write q = fwd_queue("set", true);
+		q->track_pre_in_flight(label);
+		cut_assert_equal_int(0, (int)pre_in_flight_of(label));
+		cut_assert_equal_boolean(false, q->pre_tracked());
+	}
+
 	// the same forward to the node the map names the master is sent, marked pre
 	void test_pre_forward_to_the_master_is_sent_marked_pre_for_every_command() {
 		for (int i = 0; all_idents[i] != NULL; i++) {

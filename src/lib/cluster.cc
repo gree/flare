@@ -3548,6 +3548,11 @@ int cluster::_enqueue(shared_thread_queue q, string node_key, int key_hash, bool
 		shared_queue_proxy_write w = boost::dynamic_pointer_cast<queue_proxy_write, thread_queue>(q);
 		if (w) {
 			w->freeze_forward_kind();
+			if (w->get_forward_kind() == op::forward_pre) {
+				// counted toward this destination from now until its outcome
+				// is settled (stats proxy_pre_in_flight[node_key])
+				w->track_pre_in_flight(node_key);
+			}
 		}
 	}
 	log_debug("enqueue (ident=%s, node_key=%s, key_hash=%d)", q->get_ident().c_str(), node_key.c_str(), key_hash);

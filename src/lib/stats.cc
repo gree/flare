@@ -436,6 +436,58 @@ void stats::repl_in_flight_sub(const string& dest) {
 	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
 }
 
+uint64_t stats::monotonic_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void stats::pre_in_flight_add(const string& dest) {
+	pthread_mutex_lock(&this->_mutex_repl_in_flight);
+	this->_pre_in_flight[dest]++;
+	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
+}
+
+void stats::pre_in_flight_settle(const string& dest, bool unanswered) {
+	pthread_mutex_lock(&this->_mutex_repl_in_flight);
+	map<string, uint64_t>::iterator it = this->_pre_in_flight.find(dest);
+	if (it != this->_pre_in_flight.end()) {
+		if (it->second > 1) {
+			it->second--;
+		} else {
+			this->_pre_in_flight.erase(it);
+		}
+	}
+	if (unanswered) {
+		// +1: 0 means "never" in the map's value domain of readers that skip it
+		this->_pre_unanswered_last_ms[dest] = stats::monotonic_ms() + 1;
+	}
+	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
+}
+
+map<string, uint64_t> stats::get_pre_in_flight(uint64_t& total) {
+	pthread_mutex_lock(&this->_mutex_repl_in_flight);
+	map<string, uint64_t> r = this->_pre_in_flight;
+	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
+	total = 0;
+	for (map<string, uint64_t>::const_iterator it = r.begin(); it != r.end(); it++) {
+		total += it->second;
+	}
+	return r;
+}
+
+map<string, uint64_t> stats::get_pre_unanswered_age_ms() {
+	pthread_mutex_lock(&this->_mutex_repl_in_flight);
+	map<string, uint64_t> last = this->_pre_unanswered_last_ms;
+	pthread_mutex_unlock(&this->_mutex_repl_in_flight);
+	const uint64_t now = stats::monotonic_ms() + 1;
+	map<string, uint64_t> r;
+	for (map<string, uint64_t>::const_iterator it = last.begin(); it != last.end(); it++) {
+		r[it->first] = now >= it->second ? now - it->second : 0;
+	}
+	return r;
+}
+
 map<string, uint64_t> stats::get_repl_in_flight(uint64_t& total) {
 	pthread_mutex_lock(&this->_mutex_repl_in_flight);
 	map<string, uint64_t> r = this->_repl_in_flight;

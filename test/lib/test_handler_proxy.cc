@@ -1357,8 +1357,15 @@ namespace test_handler_proxy {
 			char* line = NULL;
 			if (mcs[0]->readline(&line) > 0) {
 				got = line;
+				// a pre forward's answer is always read (a client's noreply is not
+				// passed on): the master in force answers, and the forwarding thread
+				// is done with the item before the cluster of this test goes away
+				mcs[0]->writeline("STORED");
 			}
 			delete[] line;
+		}
+		for (int r = 0; r < 100 && q->pre_tracked(); r++) {
+			usleep(50 * 1000);
 		}
 		for (size_t k = 0; k < mcs.size(); k++) {
 			mcs[k]->close();
@@ -1367,6 +1374,8 @@ namespace test_handler_proxy {
 		delete m;
 		cut_assert_true(mcs.size() > 0, cut_message("the master in force was never contacted: the noreply write was dropped unseen"));
 		cut_assert_true(got.find("set nkey 0 0 5") == 0, cut_message("the master in force got [%s]", got.c_str()));
+		cut_assert_equal_boolean(true, got.find("noreply") == string::npos, cut_message("the master in force got [%s]", got.c_str()));
+		cut_assert_equal_boolean(false, q->pre_tracked());
 		cut_assert_equal_boolean(false, q->is_skipped());
 	}
 

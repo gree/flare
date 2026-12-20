@@ -50,7 +50,8 @@ def wait(fn, timeout=120):
     return None
 
 
-def node_conf(d, port):
+def node_conf(d, port, rel):
+    extra = "rocksdb-rebuild-reserve-bytes = 268435456\n"
     return f"""data-dir = {d}
 index-servers = 127.0.0.1:{IP}
 log-facility = local1
@@ -63,7 +64,7 @@ storage-type = rocksdb
 thread-pool-size = 16
 rocksdb-block-cache-size-mb = 64
 cluster-replication = false
-"""
+""" + extra
 
 
 class Pair:
@@ -91,7 +92,7 @@ class Pair:
         wait(lambda: rpc(IP, "stats", until=("END\r\n",)))
         for rel, port, role, name in ((self.master, MP, "master", "master"), (self.slave, SP, "slave", "slave")):
             binary = os.path.join(self.a.rc81 if rel == "rc81" else self.a.rc82, "flared")
-            self.spawn(binary, name, node_conf(f"{self.work}/{name}", port), [])
+            self.spawn(binary, name, node_conf(f"{self.work}/{name}", port, rel), [])
             wait(lambda: rpc(port, "stats", until=("END\r\n",)))
             rpc(IP, f"node role 127.0.0.1 {port} {role} 1 0", until=("OK\r\n", "ERROR"))
             time.sleep(2)
@@ -146,7 +147,7 @@ class Pair:
         cas = g.split("\r\n")[0].split()[-1] if g.startswith("VALUE") else "0"
         r = rpc(SP, "cas k1 0 0 3 %s\r\nnew" % cas)
         self.say(r.startswith("STORED"), "%s via the slave: cas -> %r" % (label, r.strip()[:60]))
-        r = rpc(SP, "gat 0 k1", until=("END\r\n", "NOT_FOUND\r\n"))
+        r = rpc(SP, "gat k1 0", until=("END\r\n", "NOT_FOUND\r\n"))
         self.say("new" in r, "%s via the slave: gat -> %r" % (label, r.strip()[:60]))
         time.sleep(3)
         for port, who in ((MP, "master"), (SP, "slave")):

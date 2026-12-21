@@ -670,6 +670,36 @@ private def rcNewPodVerdict (cfg : ClusterConfig) (sPod sUid : String) (w : Succ
     return some s!"the new pod {sPod} was made master in its own log: {ml.take 3}"
   return none
 
+/-- Delete `pod` (uid `uid`) and retry until the API accepts it: with two operator replicas the node
+    guard webhook may reach the standby, which holds every release ("this operator does not hold the
+    lease") — the client retries, as a controller would. Never deletes a pod whose UID changed.
+    (14a99879 50735157677: the refused delete was discarded; the successor stayed and nothing was tested) -/
+private def rcDeleteAccepted (ns pod uid : String) (grace : String) (secs : Nat := 60) : IO (Except String Unit) := do
+  let deadline := (← IO.monoMsNow) + secs * 1000
+  let mut last := ""
+  while (← IO.monoMsNow) < deadline do
+    match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
+    | .error e =>
+      -- gone (NotFound) = deleted; any other read failure is read again, never taken for a delete
+      if containsSubstr e "NotFound" || containsSubstr e "not found" then return .ok ()
+      IO.eprintln s!"# the UID of {pod} could not be read; reading again in 2 s: {e.take 200}"
+      IO.sleep 2000
+      continue
+    | .ok o =>
+      let cur := o.trim
+      if cur.isEmpty then
+        IO.sleep 2000
+        continue
+      if cur != uid then return .ok ()
+    let graceArg := if grace.isEmpty then [] else [s!"--grace-period={grace}"]
+    match ← kubectl (["delete", "pod", pod, "-n", ns] ++ graceArg ++ ["--wait=false"]) with
+    | .ok _ => return .ok ()
+    | .error e =>
+      last := e
+      IO.eprintln s!"# the delete of {pod} was not accepted; retrying in 2 s: {e.take 300}"
+      IO.sleep 2000
+  return .error s!"the delete of {pod} was not accepted within {secs} s: {last.take 600}"
+
 /-- Setup shared by the two recovery suites: 1 master + 3 slaves, 300 keys
     followed by every slave, V2 withheld from the last slave (map order), the
     master's graceful delete asked once (its handover starts), and the wait
@@ -710,7 +740,14 @@ private def rcStart (cfg : ClusterConfig) : IO (Except String (String × String 
   | .error e => return .error s!"could not arm the broadcast skip: {e}"
   | .ok _ => pure ()
   let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
-  discard <| kubectl ["delete", "pod", mPod, "-n", ns, "--wait=false"]
+  -- the delete goes through the node guard, which holds it while the operator is not ready or when the
+  -- standby of two operator replicas answers (2d2e242f 50740442763: the master was never deleted and no
+  -- handover started); retried until accepted
+  let mUid := ((← kubectlGetJsonpath "pod" mPod ns "{.metadata.uid}").toOption.getD "").trim
+  if mUid.isEmpty then return .error "precondition: the master's UID could not be read"
+  match ← rcDeleteAccepted ns mPod mUid "" with
+  | .error e => return .error s!"precondition: {e}"
+  | .ok _ => pure ()
   let mut succ : Option String := none
   for _ in [0:120] do
     if let some s ← (rcSuccessor <$> rcOpLog cfg t0) then
@@ -818,35 +855,6 @@ private def rcFlaredLogBound (cfg : ClusterConfig) (pod : String) : IO (Option (
   let some (u2, _) ← rcPodIdent cfg pod | return none
   if u1 != u2 || log.trim.isEmpty then return none
   return some (u1, log)
-
-/-- Delete `pod` (uid `uid`) and retry until the API accepts it: with two operator replicas the node
-    guard webhook may reach the standby, which holds every release ("this operator does not hold the
-    lease") — the client retries, as a controller would. Never deletes a pod whose UID changed.
-    (14a99879 50735157677: the refused delete was discarded; the successor stayed and nothing was tested) -/
-private def rcDeleteAccepted (ns pod uid : String) (grace : String) (secs : Nat := 60) : IO (Except String Unit) := do
-  let deadline := (← IO.monoMsNow) + secs * 1000
-  let mut last := ""
-  while (← IO.monoMsNow) < deadline do
-    match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
-    | .error e =>
-      -- gone (NotFound) = deleted; any other read failure is read again, never taken for a delete
-      if containsSubstr e "NotFound" || containsSubstr e "not found" then return .ok ()
-      IO.eprintln s!"# the UID of {pod} could not be read; reading again in 2 s: {e.take 200}"
-      IO.sleep 2000
-      continue
-    | .ok o =>
-      let cur := o.trim
-      if cur.isEmpty then
-        IO.sleep 2000
-        continue
-      if cur != uid then return .ok ()
-    match ← kubectl ["delete", "pod", pod, "-n", ns, s!"--grace-period={grace}", "--wait=false"] with
-    | .ok _ => return .ok ()
-    | .error e =>
-      last := e
-      IO.eprintln s!"# the delete of {pod} was not accepted; retrying in 2 s: {e.take 300}"
-      IO.sleep 2000
-  return .error s!"the delete of {pod} was not accepted within {secs} s: {last.take 600}"
 
 /-- A3b, V3 refused (review of f0f0993e): the successor is stopped as in `recoveryReplaceSuite`, but
     the promotion gates are made to REFUSE the replacement's V3 (FLARE_TEST_REPLACEMENT_REFUSE_FILE, test

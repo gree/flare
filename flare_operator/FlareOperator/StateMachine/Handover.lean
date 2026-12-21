@@ -513,7 +513,9 @@ def unsentGraceMs : Nat := 6000
     known to have applied it (its map version is older than V1, or unreadable):
     the old master (rc81) may still pass client writes to the successor, whose
     pre forwards to it were never counted. Not marked once the old master is
-    seen on V1 or later. -/
+    seen on V1 or later. `abortMid` marks it only when the pre-forward gate is
+    not clear, as for draining: an old master that judges a marked pre by the
+    mark (rc82) needs no gate and is never marked. -/
 def v1SentOldNotOnIt (e : Entry) (o : Obs) : Bool :=
   match e.v1 with
   | none => false
@@ -528,7 +530,7 @@ def v1SentOldNotOnIt (e : Entry) (o : Obs) : Bool :=
 def abortMid (e : Entry) (o : Obs) (why : String) : Entry :=
   { toPhase e .aborted o.nowMs why with
       preUnconfirmed := e.preUnconfirmed || (e.phase == .draining && !preForwardClear o.preFwd)
-        || (e.phase == .demoting && v1SentOldNotOnIt e o) }
+        || (e.phase == .demoting && v1SentOldNotOnIt e o && !preForwardClear o.preFwd) }
 
 /-- One step of one entry. Pure: the caller sends a map for `.send` and then
     records its version with `recordSent`. -/

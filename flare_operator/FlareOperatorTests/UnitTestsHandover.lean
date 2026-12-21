@@ -292,7 +292,7 @@ private def rereadResults : List (String × Bool) := Id.run do
   -- (3) V1 sent, then the abort in demoting
   let dem1 := { draining with phase := .demoting, oldBoot := some 7, v1 := some 42 }
   let abortDem := fun (e : Entry) (ov : Option Nat) (mo : Obs → Obs) =>
-    (step cfg3 e (mo { okObs (e.demotedMs + cfg3.handoverMs) with oldMapVersion := ov })).1
+    (step cfg3 e (mo { okObs (e.demotedMs + cfg3.handoverMs) with oldMapVersion := ov, preFwd := some { PreFwd.clearOlder with inFlight := 1 } })).1
   let m3 := fun (a : Entry) => a.phase == .aborted && a.preUnconfirmed
   let u3 := fun (a : Entry) => a.phase == .aborted && !a.preUnconfirmed
   r := r ++ [("pre hold (V1 sent, aborted in demoting): the deadline with the old master on an older map or unreadable, an ineligible or changed successor with the old master not on V1: marked; the old master on V1 does not stay in demoting (draining), a restart / V1 not sent / gone old master are not marked",
@@ -304,6 +304,13 @@ private def rereadResults : List (String × Bool) := Id.run do
                 && u3 (abortDem dem1 (some 41) (fun o => { o with oldBoot := some 8 }))
                 && u3 (abortDem { dem1 with v1 := none } (some 41) (fun o => { o with successorEligible := false }))
                 && (abortDem dem1 (some 41) (fun o => { o with oldSameProcess := false })).preUnconfirmed == false)]
+  r := r ++ [("pre hold (V1 sent, aborted in demoting): the gate decides as for draining — unreadable or unknown release: marked; an rc82 old master (judges the mark) or a clear rc81 reading: not marked (an all-rc82 roll never stops on it)",
+              m3 (abortDem dem1 none (fun o => { o with preFwd := none }))
+                && m3 (abortDem dem1 (some 41) (fun o => { o with preFwd := some { PreFwd.clearOlder with oldMarkAware := none } }))
+                && u3 (abortDem dem1 (some 41) (fun o => { o with preFwd := some { PreFwd.clearOlder with oldMarkAware := some true, inFlight := 3 } }))
+                && u3 (abortDem dem1 none (fun o => { o with preFwd := some { PreFwd.clearOlder with oldMarkAware := some true } }))
+                && u3 (abortDem dem1 (some 41) (fun o => { o with preFwd := some PreFwd.clearOlder }))
+                && u3 (abortDem dem1 (some 41) (fun o => { o with nowMs := dem1.demotedMs + 5, successorEligible := false, preFwd := some { PreFwd.clearOlder with oldMarkAware := some true } })))]
   let demAb := abortDem { dem1 with attempt := cfg3.maxAttempts, oldUid := "u0", vBack := some 44, rbWindowClosed := true } (some 41) id
   r := r ++ [("pre hold (V1 sent, aborted in demoting, attempts used up): the entry holds its old master out of the one-map drain, survives the ledger, is kept by every attempt; Terminating one-map drain does not get it",
               preBlocked demAb && Handover.keptAfterGaveUp demAb && stopsAfter { entries := [demAb] }

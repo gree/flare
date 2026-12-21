@@ -827,8 +827,19 @@ private def rcDeleteAccepted (ns pod uid : String) (grace : String) (secs : Nat 
   let deadline := (← IO.monoMsNow) + secs * 1000
   let mut last := ""
   while (← IO.monoMsNow) < deadline do
-    let cur := ((← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}").toOption.getD "").trim
-    if cur.isEmpty || cur != uid then return .ok ()
+    match ← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}" with
+    | .error e =>
+      -- gone (NotFound) = deleted; any other read failure is read again, never taken for a delete
+      if containsSubstr e "NotFound" || containsSubstr e "not found" then return .ok ()
+      IO.eprintln s!"# the UID of {pod} could not be read; reading again in 2 s: {e.take 200}"
+      IO.sleep 2000
+      continue
+    | .ok o =>
+      let cur := o.trim
+      if cur.isEmpty then
+        IO.sleep 2000
+        continue
+      if cur != uid then return .ok ()
     match ← kubectl ["delete", "pod", pod, "-n", ns, s!"--grace-period={grace}", "--wait=false"] with
     | .ok _ => return .ok ()
     | .error e =>
@@ -911,6 +922,11 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           -- (2) the retained send: the withheld replica is released, the operator sends again (the
           -- attempt and the HELD line are required, read BEFORE the leader is deleted: its log goes with it);
           -- the new pod of the successor's name is read throughout
+          -- the operator log BEFORE the release: only lines after it count as the resend (a "retained for
+          -- retry" line keeps the send for later, it is not a resend; review of 6c227d05)
+          let baseLines ← match ← rcOpLogE cfg tRefused with
+            | .ok l => pure ((l.splitOn "\n").filter (!·.trim.isEmpty))
+            | .error e => return .fail s!"NOT MEASURED: the operator log before the release could not be read: {e.take 300}"
           match ← rcOpExec cfg "rm -f /tmp/bskip && test ! -e /tmp/bskip && echo released" with
           | .error e => return .fail s!"NOT MEASURED: the broadcast skip was not lifted: {e.take 300}"
           | .ok o => if !containsSubstr o "released" then return .fail s!"NOT MEASURED: the broadcast skip was not confirmed lifted: {o.take 200}"
@@ -924,14 +940,32 @@ def recoveryReplaceRefusedSuite : TestSuite :=
             watch ← rcWatchSucc cfg sPod sUid watch
             if let .ok l ← rcOpLogE cfg tRefused then
               resendLog := l
-              resendSeen := (l.splitOn "\n").any fun x =>
-                containsSubstr x "retrying an unconfirmed topology send" || containsSubstr x "retained for retry"
-              heldSeen := containsSubstr l "HELD: a history continuation is committing"
+              -- lines new since the release, in log order
+              let fresh := (l.splitOn "\n").filter fun x => !x.trim.isEmpty && !baseLines.contains x
+              -- a real resend ("retrying an unconfirmed topology send ... publishing vN"), then the HELD of
+              -- the same version ("topology send of vN ... HELD: a history continuation is committing")
+              let found := Id.run do
+                let mut res := false
+                for (x, idx) in fresh.zipIdx do
+                  if !res && containsSubstr x "retrying an unconfirmed topology send" then
+                    match (x.splitOn "publishing v")[1]? with
+                    | some rest =>
+                      let ver := rest.takeWhile Char.isDigit
+                      if !ver.isEmpty then
+                        let later := fresh.drop (idx + 1)
+                        if later.any fun y => containsSubstr y s!"send of v{ver}" && containsSubstr y "HELD: a history continuation is committing" then
+                          res := true
+                    | none => pure ()
+                return res
+              resendSeen := fresh.any fun x => containsSubstr x "retrying an unconfirmed topology send"
+              heldSeen := found
             if i >= 24 && resendSeen && heldSeen then break
             IO.sleep 1000
-          IO.eprintln s!"# after the release: resend attempt seen={resendSeen}, HELD seen={heldSeen}"
-          if !resendSeen then return .fail s!"NOT MEASURED: after the refusal and the release of the withheld replica no resend attempt (unconfirmed send / retained for retry) is in the operator log"
-          if !heldSeen then return .fail "NOT MEASURED: after the release no 'HELD: a history continuation is committing' line is in the operator log"
+          IO.eprintln s!"# after the release: resend attempt seen={resendSeen}, HELD of the same version after it={heldSeen}"
+          for x in ((resendLog.splitOn "\n").filter fun x => !baseLines.contains x && (containsSubstr x "retrying an unconfirmed topology send" || containsSubstr x "HELD: a history continuation is committing")) do
+            IO.eprintln s!"# resend evidence: {x.trim.take 300}"
+          if !resendSeen then return .fail s!"NOT MEASURED: after the release of the withheld replica no resend ('retrying an unconfirmed topology send') is in the operator log"
+          if !heldSeen then return .fail "NOT MEASURED: after the release no HELD of the resent version ('topology send of vN ... HELD: a history continuation is committing' after 'publishing vN') is in the operator log"
           -- the new pod of the stopped name must be READ (UID bound, not the stopped UID) while V3 is refused
           let w2Ref ← IO.mkRef watch
           let seenNew ← waitForCondition s!"the new pod {sPod} is read bound to a UID other than {sUid} while V3 is refused" 120 (pollMs := 1000) do

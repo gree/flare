@@ -1039,7 +1039,10 @@ def frozenKeys (l : Ledger) (slavesOf : Nat → List String) : List String :=
   -- must not pick another copy meanwhile (42150306213 tried one)
   (l.entries.filter fun e => e.phase == .committingReplicas
       || (e.phase == .promoting && (e.v2.isSome || !e.fencedOut.isEmpty))).foldl
-    (fun acc e => acc ++ (e.successor :: (if e.fencedOut.isEmpty then [] else [e.fencedOut])) ++ slavesOf e.partition) []
+    -- the old master too: it was demoted by V1 and V2 is committed (or a replacement is pending), so
+    -- the refill's ex-master tier (lastMasterOf) must not crown it back over the continued history
+    -- (review of acb7dca3: with the slaves held, that tier was the next candidate)
+    (fun acc e => acc ++ (e.successor :: e.oldMaster :: (if e.fencedOut.isEmpty then [] else [e.fencedOut])) ++ slavesOf e.partition) []
     |>.eraseDups
 
 /-- The rollback map V1' was published (vBack recorded) and its window's close

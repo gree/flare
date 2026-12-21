@@ -115,6 +115,17 @@ private def flaredLog (pod : String) : IO String := do
   | .ok o => return o
   | .error _ => return ""
 
+/-- The master of partition 0 in the last map the pod logged as accepted ("node map accepted ...;
+    masters: 0=<fqdn>/<state>"), as a pod name; none = no such line, or no master in it. -/
+private def lastMapMasterOf (pod : String) : IO (Option String) := do
+  let lines := ((← flaredLog pod).splitOn "\n").filter (containsSubstr · "node map accepted")
+  match lines.getLast? with
+  | some l =>
+    match (l.splitOn "masters: 0=")[1]? with
+    | some rest => if rest.startsWith "/" then return none else return some (podOfFqdn ((rest.splitOn "/").headD ""))
+    | none => return none
+  | none => return none
+
 private def setHold (pod : String) (on : Bool) : IO Bool := do
   let cmd := if on then s!"touch {holdFile}" else s!"rm -f {holdFile}"
   match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", cmd] with
@@ -181,6 +192,17 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
   let some (m1, m1ip) ← masterWithin 120 | return .error (notSetUp "no master after the abort (asked for 120 s)")
   let peers1 := (← getPodIps s!"cluster={cfg.name}" ns).filter (· != m1ip)
   if peers1.length < 2 then return .error (notSetUp "fewer than two replicas after the abort")
+  -- the replicas route the probes by THEIR map: the operator's answer can name m1 while a replica still
+  -- decides by another map (3d2060d5 50702466658 round 2: both replicas found m1 "a proxy now" and routed the
+  -- probes to the master in force, so no pre forward reached m1). Wait until every other pod accepted a map
+  -- naming m1 as the master
+  let others := ([0, 1, 2].map fun i => s!"{cfg.name}-nodes-{i}").filter (· != m1)
+  let agreed ← waitForCondition s!"every replica's own map names {m1} as the master" 90 do
+    let mut ok := true
+    for p in others do
+      ok := ok && (← lastMapMasterOf p) == some m1
+    return ok
+  if !agreed then return .error (notSetUp s!"the replicas' own maps did not name {m1} as the master (the map was still changing)")
   -- 2. hold the pre forwards of the probe keys at the master, and send one probe through each replica
   if !(← setHold m1 true) then return .error (notSetUp s!"the hold file could not be created on {m1}")
   let stamp ← IO.monoMsNow
@@ -285,10 +307,17 @@ private def t10 : IO TestResult := do
     for _ in [0:3] do
       let again := match outcome with
         | .error why => containsSubstr why "the forced abort was not produced" || containsSubstr why "no attempt"
+            || containsSubstr why "the seam did not hold the probes" || containsSubstr why "did not name"
         | .ok _ => false
       if again then
         if containsSubstr (match outcome with | .error w => w | .ok _ => "") "the forced abort was not produced" then
           c.event s!"round {r}: the forced abort was not produced (the drain was clean); the cluster settles and the round is tried again"
+          discard <| waitClusterSettled cfg
+          IO.sleep 15000
+        else if containsSubstr (match outcome with | .error w => w | .ok _ => "") "did not" then
+          -- the probes were not held (the map moved under the probes): nothing was decided under the hold,
+          -- the probes were routed to the master in force; settle and produce the round again
+          c.event s!"round {r}: not set up ({match outcome with | .error w => w | .ok _ => ""}); the cluster settles and the round is tried again"
           discard <| waitClusterSettled cfg
           IO.sleep 15000
         outcome ← round c r

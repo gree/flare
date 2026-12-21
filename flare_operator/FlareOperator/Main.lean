@@ -3358,6 +3358,14 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let cur ← match curOverride with
     | some c => pure c
     | none => stateRef.get
+  -- INVARIANT: one master per partition. A candidate map (a handover's V3
+  -- included) that gives a partition a second Master is refused BEFORE it is
+  -- persisted or distributed; the next pass recomputes it.
+  let dupMasters := DuplicateMaster.introducedDuplicateMasters cur ucs
+  if !dupMasters.isEmpty then
+    refusePromotion s!"[flare-operator] CRITICAL: MAP REFUSED: the candidate v{ucs.nodeMapVersion} gives a partition more than one Master (partition, masters)={dupMasters} — it is neither persisted nor distributed; the next pass recomputes it"
+    promotionAbortedRef.set true
+    return
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
   if !promoted.isEmpty then

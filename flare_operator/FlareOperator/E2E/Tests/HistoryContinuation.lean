@@ -924,12 +924,16 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           -- the new pod of the successor's name is read throughout
           -- the operator log BEFORE the release: only lines after it count as the resend (a "retained for
           -- retry" line keeps the send for later, it is not a resend; review of 6c227d05)
-          let baseLines ← match ← rcOpLogE cfg tRefused with
-            | .ok l => pure ((l.splitOn "\n").filter (!·.trim.isEmpty))
-            | .error e => return .fail s!"NOT MEASURED: the operator log before the release could not be read: {e.take 300}"
           match ← rcOpExec cfg "rm -f /tmp/bskip && test ! -e /tmp/bskip && echo released" with
           | .error e => return .fail s!"NOT MEASURED: the broadcast skip was not lifted: {e.take 300}"
           | .ok o => if !containsSubstr o "released" then return .fail s!"NOT MEASURED: the broadcast skip was not confirmed lifted: {o.take 200}"
+          -- the holder that sends (the leader, before it is deleted) and the position of its log right
+          -- after the release was confirmed: only lines after it, in order, count (review of fa639ae0)
+          let hRel ← holder ()
+          if hRel.isEmpty then return .fail "NOT MEASURED: no Lease holder at the release"
+          let basePos ← match ← rcPodLogE ns hRel tRefused with
+            | .ok l => pure ((l.splitOn "\n").filter (!·.trim.isEmpty)).length
+            | .error e => return .fail s!"NOT MEASURED: the holder {hRel}'s log at the release could not be read: {e.take 300}"
           let mut resendSeen := false
           let mut heldSeen := false
           let mut resendLog := ""
@@ -938,10 +942,10 @@ def recoveryReplaceRefusedSuite : TestSuite :=
             sample rs
             if rs.any (·.2 == "master") then activeMasters := activeMasters ++ [rs]
             watch ← rcWatchSucc cfg sPod sUid watch
-            if let .ok l ← rcOpLogE cfg tRefused then
-              resendLog := l
-              -- lines new since the release, in log order
-              let fresh := (l.splitOn "\n").filter fun x => !x.trim.isEmpty && !baseLines.contains x
+            if let .ok l ← rcPodLogE ns hRel tRefused then
+              -- the holder's lines after the release position, in log order
+              let fresh := ((l.splitOn "\n").filter (!·.trim.isEmpty)).drop basePos
+              resendLog := "\n".intercalate fresh
               -- a real resend ("retrying an unconfirmed topology send ... publishing vN"), then the HELD of
               -- the same version ("topology send of vN ... HELD: a history continuation is committing")
               let found := Id.run do
@@ -953,7 +957,7 @@ def recoveryReplaceRefusedSuite : TestSuite :=
                       let ver := rest.takeWhile Char.isDigit
                       if !ver.isEmpty then
                         let later := fresh.drop (idx + 1)
-                        if later.any fun y => containsSubstr y s!"send of v{ver}" && containsSubstr y "HELD: a history continuation is committing" then
+                        if later.any fun y => containsSubstr y s!"topology send of v{ver} " && containsSubstr y "HELD: a history continuation is committing" then
                           res := true
                     | none => pure ()
                 return res
@@ -962,7 +966,7 @@ def recoveryReplaceRefusedSuite : TestSuite :=
             if i >= 24 && resendSeen && heldSeen then break
             IO.sleep 1000
           IO.eprintln s!"# after the release: resend attempt seen={resendSeen}, HELD of the same version after it={heldSeen}"
-          for x in ((resendLog.splitOn "\n").filter fun x => !baseLines.contains x && (containsSubstr x "retrying an unconfirmed topology send" || containsSubstr x "HELD: a history continuation is committing")) do
+          for x in ((resendLog.splitOn "\n").filter fun x => containsSubstr x "retrying an unconfirmed topology send" || containsSubstr x "HELD: a history continuation is committing") do
             IO.eprintln s!"# resend evidence: {x.trim.take 300}"
           if !resendSeen then return .fail s!"NOT MEASURED: after the release of the withheld replica no resend ('retrying an unconfirmed topology send') is in the operator log"
           if !heldSeen then return .fail "NOT MEASURED: after the release no HELD of the resent version ('topology send of vN ... HELD: a history continuation is committing' after 'publishing vN') is in the operator log"

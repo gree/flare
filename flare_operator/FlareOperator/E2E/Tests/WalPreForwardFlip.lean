@@ -202,7 +202,14 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     for p in others do
       ok := ok && (← lastMapMasterOf p) == some m1
     return ok
-  if !agreed then return .error (notSetUp s!"the replicas' own maps did not name {m1} as the master (the map was still changing)")
+  if !agreed then
+    let mut views : List (String × Option String) := []
+    for p in others do
+      views := views ++ [(p, ← lastMapMasterOf p)]
+    -- a replica with no readable map line is not a map race: not observable, not retried
+    if views.any (·.2.isNone) then
+      return .error (unobservable s!"a replica's accepted map could not be read from its log: {views}")
+    return .error (notSetUp s!"the replicas' own maps did not name {m1} as the master (the map was still changing): {views}")
   -- 2. hold the pre forwards of the probe keys at the master, and send one probe through each replica
   if !(← setHold m1 true) then return .error (notSetUp s!"the hold file could not be created on {m1}")
   let stamp ← IO.monoMsNow
@@ -268,6 +275,7 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     return .error s!"the retried switch did not continue the history (epoch reason {reason}): the continuation this suite is about did not work"
   -- 5. where are the probes
   let all ← getPodIps s!"cluster={cfg.name}" ns
+  if all.eraseDups.length != 3 then return .error (unobservable s!"expected three distinct pod IPs for the copies, got {all}")
   let mut copies : List (String × List (String × String)) := []
   for ip in all do
     let some cp ← c.ownCopy ip | return .error (unobservable s!"the copy at {ip} could not be read")
@@ -307,16 +315,16 @@ private def t10 : IO TestResult := do
     for _ in [0:3] do
       let again := match outcome with
         | .error why => containsSubstr why "the forced abort was not produced" || containsSubstr why "no attempt"
-            || containsSubstr why "the seam did not hold the probes" || containsSubstr why "did not name"
+            || containsSubstr why "did not name"
         | .ok _ => false
       if again then
         if containsSubstr (match outcome with | .error w => w | .ok _ => "") "the forced abort was not produced" then
           c.event s!"round {r}: the forced abort was not produced (the drain was clean); the cluster settles and the round is tried again"
           discard <| waitClusterSettled cfg
           IO.sleep 15000
-        else if containsSubstr (match outcome with | .error w => w | .ok _ => "") "did not" then
-          -- the probes were not held (the map moved under the probes): nothing was decided under the hold,
-          -- the probes were routed to the master in force; settle and produce the round again
+        else if containsSubstr (match outcome with | .error w => w | .ok _ => "") "did not name" then
+          -- the map was still changing BEFORE any probe was sent (nothing was written in this attempt);
+          -- settle and produce the round again. A round whose probes were sent is never retried
           c.event s!"round {r}: not set up ({match outcome with | .error w => w | .ok _ => ""}); the cluster settles and the round is tried again"
           discard <| waitClusterSettled cfg
           IO.sleep 15000
@@ -330,7 +338,9 @@ private def t10 : IO TestResult := do
   let some res ← c.stopLoad "t10" 2 | return .fail (unobservable "the load's log could not be read")
   let acked := ackedOf res
   -- every copy holds every ACKed write of the load
-  for ip in (← getPodIps s!"cluster={cfg.name}" ns) do
+  let finalIps ← getPodIps s!"cluster={cfg.name}" ns
+  if finalIps.eraseDups.length != 3 then return .fail (unobservable s!"expected three distinct pod IPs for the copies, got {finalIps}")
+  for ip in finalIps do
     let some cp ← c.ownCopy ip | return .fail (unobservable s!"the copy at {ip} could not be read")
     let lost := missingAcks acked cp
     c.event s!"load: ACKed {acked.length}, missing at {ip}: {lost.length}"

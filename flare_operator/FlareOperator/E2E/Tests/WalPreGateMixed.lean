@@ -223,8 +223,11 @@ private def replaceSlave (c : Ctx) (name : String) : IO Bool := do
       match ← kubectl ["delete", "pod", name, "-n", ns, "--wait=false"] with
       | .ok _ => deleted := true
       | .error e =>
-        if containsSubstr e "failed calling webhook" then
-          c.event s!"the delete of {name} was refused by an unreachable webhook; retrying in 5 s: {e.take 300}"
+        -- retryable: the webhook not reachable, or the node guard holding until the operator is ready
+        -- (6c227d05 50738223025: "the operator has not finished reading the cluster yet" right after its roll)
+        if containsSubstr e "failed calling webhook" || containsSubstr e "has not finished reading the cluster"
+            || containsSubstr e "does not hold the lease" then
+          c.event s!"the delete of {name} was refused for now (webhook unreachable or operator not ready); retrying in 5 s: {e.take 300}"
           IO.sleep 5000
         else
           c.event s!"the delete of {name} was refused: {e.take 600}"

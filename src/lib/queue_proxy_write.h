@@ -58,6 +58,23 @@ protected:
 	// the shared item, under this mutex (_publish_result)
 	pthread_mutex_t					_mutex_result;
 	bool										_post_proxy;
+	// pre (a client write passed on to the master) or post (the master's change
+	// sent on to a replica), fixed when the item is queued (freeze_forward_kind)
+	// and sent as the wire mark of every attempt: a send never changes it, and
+	// what the sender's map says later does not either
+	int											_forward_kind;
+	// some attempt may have put the request on the wire (a pre forward)
+	bool										_maybe_sent;
+	// a pre forward counted toward its destination (stats proxy_pre_in_flight)
+	// from its enqueue until its outcome is settled; _pre_dest is "" when not
+	// counted. Under _mutex_repl_dests.
+	string									_pre_dest;
+	// the destination ANSWERED the last attempt (any answer)
+	bool										_pre_answered;
+	// an attempt was sent (monotonic ms in _pre_send_ms) and neither answered
+	// nor recorded as unanswered yet
+	bool										_pre_attempt_open;
+	uint64_t								_pre_send_ms;
 	uint64_t								_generic_value;
 	// a forward to ANOTHER cluster (cluster_replication): its answer is
 	// classified and counted per op (cross-cluster audit 2026-10-11)
@@ -148,6 +165,16 @@ public:
 		return 0;
 	};
 	bool is_post_proxy() { return this->_post_proxy; };
+	// the kind sent on the wire (op::forward_pre / forward_post); fixed by
+	// cluster::_enqueue. A foreign forward (another cluster) is not marked.
+	void freeze_forward_kind();
+	int get_forward_kind() { return this->_forward_kind; };
+	// a pre forward is sent only to a node that still is the master of its
+	// key's partition (checked before each attempt, see run())
+	bool maybe_sent() { return this->_maybe_sent; };
+	// an op a second run of changes the result of (incr, decr, append, prepend,
+	// cas, add, replace)
+	static bool is_idempotent_op(const string& op_ident);
 	// set by the writer before the item is shared: the origin ("client
 	// peer=ip:port", "proxied-by-node peer=..." or "internal: ...") and whether
 	// the client's reply waits for the forwards (sync replication)
@@ -165,6 +192,13 @@ public:
 	void track_in_flight();
 	void track_repl_in_flight(const string& dest);
 	void release_repl_in_flight(const string& dest);
+	// pre forward (client write to the master) counting, see stats.h: counted
+	// when queued to `dest` (a rerouted item is counted for its new destination),
+	// settled when its outcome is known; settling with "may have been sent, no
+	// answer" stamps the destination's last-unanswered time. Idempotent.
+	void track_pre_in_flight(const string& dest);
+	void settle_pre_in_flight();
+	bool pre_tracked();
 	virtual void on_abandoned(const string& dest);
 	int set_generic_value(uint64_t generic_value) { this->_generic_value = generic_value; return 0; };
 	uint64_t get_generic_value() { return this->_generic_value; };
@@ -174,6 +208,7 @@ public:
 protected:
 	op_proxy_write* _get_op(string op_ident, shared_connection c);
 	int _run_foreign(shared_connection c);
+	int _run_attempts(shared_connection c);
 	bool _send_held(shared_connection c, op_proxy_write* p);
 	// The destination answered SERVER_ERROR "rebuild pending" (its copy holds
 	// another history and is being rebuilt) and the master's map shows it not

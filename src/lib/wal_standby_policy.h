@@ -1223,6 +1223,7 @@ int restore_execute(size_t n, Probe probe, Destination destination, Push push, s
 // (STANDBY-RESEED-POLICY). All three live in the data directory NEXT TO the database, never in it: a
 // database that was emptied, replaced or half-written must not read as "never seeded".
 static const char* const kLatchFileName = "STANDBY_LATCH";
+static const char* const kProvenFileName = "STANDBY_PROVEN";
 static const char* const kHoldFileName = "STANDBY_HOLD";
 static const char* const kResetFileName = "STANDBY_RESET_REQUEST";
 static const char* const kResetLogFileName = "STANDBY_RESET_LOG";
@@ -1234,7 +1235,7 @@ namespace detail {
  *	else, nothing after `end`, a last line without its newline is torn. 0 = parsed into `kv`.
  */
 inline int parse_record(const std::string& text, const std::string& header, const char* const* keys, size_t nkeys,
-		std::map<std::string, std::string>& kv) {
+		std::map<std::string, std::string>& kv, const char* version = "1") {
 	kv.clear();
 	size_t pos = 0;
 	bool seen_header = false, ended = false;
@@ -1249,7 +1250,7 @@ inline int parse_record(const std::string& text, const std::string& header, cons
 			return -1;
 		}
 		if (!seen_header) {
-			if (line != header + " 1") {
+			if (line != header + " " + version) {
 				return -1;
 			}
 			seen_header = true;
@@ -1354,19 +1355,49 @@ inline reset_log_summary summarize_reset_log(const std::string& text, int partit
 struct latch_record {
 	int			partition;
 	int64_t		first_seed_unix;
-	latch_record(): partition(-1), first_seed_unix(0) {}
+	bool		tracks_proven;		// written by a build that records the proof of a seed (STANDBY_PROVEN): format 2
+	bool		own_first_seed;		// format 2 `origin first_seed`: written by this directory's own first seed, not backfilled
+	latch_record(): partition(-1), first_seed_unix(0), tracks_proven(true), own_first_seed(true) {}
 };
 
+/**
+ *	What a read of a file found. Only ENOENT is "absent"; a file that exists but cannot be read (EACCES, EIO, ...)
+ *	is "unknown", and the callers read unknown like present: a doubt never means "was never there".
+ */
+enum file_read { file_absent, file_present, file_unknown };
+
+/**
+ *	Format 2 (written now) names that this directory's proof of a seed is recorded in STANDBY_PROVEN, so the
+ *	absence of that file means "no seed was ever proven here". Format 1 (an older build) cannot say that: a
+ *	directory with a format 1 latch may have been proven long ago, so it is read as "unknown" (see ever_proven).
+ */
 inline std::string format_latch(const latch_record& r) {
-	return "FLARE_STANDBY_LATCH 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
-		+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\nend\n";
+	if (!r.tracks_proven) {
+		return "FLARE_STANDBY_LATCH 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
+			+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\nend\n";
+	}
+	return "FLARE_STANDBY_LATCH 2\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nfirst_seed_unix "
+		+ detail::u64s(static_cast<uint64_t>(r.first_seed_unix)) + "\norigin " + (r.own_first_seed ? "first_seed" : "backfill")
+		+ "\nend\n";
 }
 
 inline int parse_latch(const std::string& text, latch_record& out) {
-	static const char* const keys[] = { "partition", "first_seed_unix" };
+	static const char* const keys1[] = { "partition", "first_seed_unix" };
+	static const char* const keys2[] = { "partition", "first_seed_unix", "origin" };
 	std::map<std::string, std::string> kv;
-	if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys, 2, kv) < 0) {
-		return -1;
+	bool tracks = true;
+	bool own = false;
+	if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys2, 3, kv, "2") == 0) {
+		if (kv["origin"] == "first_seed") {
+			own = true;
+		} else if (kv["origin"] != "backfill") {
+			return -1;
+		}
+	} else {
+		tracks = false;
+		if (detail::parse_record(text, "FLARE_STANDBY_LATCH", keys1, 2, kv, "1") < 0) {
+			return -1;
+		}
 	}
 	uint64_t p = 0, t = 0;
 	if (!detail::num(kv, "partition", p) || !detail::num(kv, "first_seed_unix", t) || p > 1000000) {
@@ -1374,7 +1405,65 @@ inline int parse_latch(const std::string& text, latch_record& out) {
 	}
 	out.partition = static_cast<int>(p);
 	out.first_seed_unix = static_cast<int64_t>(t);
+	out.tracks_proven = tracks;
+	out.own_first_seed = own;
 	return 0;
+}
+
+/**
+ *	The record that a seed of this data directory was PROVEN (STANDBY_STATE reached `following`): written
+ *	durably by the follower BEFORE anything relies on the proof, never removed.
+ */
+struct proven_record {
+	int			partition;
+	int64_t		proven_unix;
+	proven_record(): partition(-1), proven_unix(0) {}
+};
+
+inline std::string format_proven(const proven_record& r) {
+	return "FLARE_STANDBY_PROVEN 1\npartition " + detail::u64s(static_cast<uint64_t>(r.partition)) + "\nproven_unix "
+		+ detail::u64s(static_cast<uint64_t>(r.proven_unix)) + "\nend\n";
+}
+
+inline int parse_proven(const std::string& text, proven_record& out) {
+	static const char* const keys[] = { "partition", "proven_unix" };
+	std::map<std::string, std::string> kv;
+	if (detail::parse_record(text, "FLARE_STANDBY_PROVEN", keys, 2, kv) < 0) {
+		return -1;
+	}
+	uint64_t p = 0, t = 0;
+	if (!detail::num(kv, "partition", p) || !detail::num(kv, "proven_unix", t) || p > 1000000) {
+		return -1;
+	}
+	out.partition = static_cast<int>(p);
+	out.proven_unix = static_cast<int64_t>(t);
+	return 0;
+}
+
+/**
+ *	Was a seed ever PROVEN in this data directory? FALSE only when it can be shown that none was; every doubt is TRUE
+ *	(fail closed: the policy then holds as before).
+ *	  - STANDBY_PROVEN is there, or could not be read (unknown): proven.
+ *	  - the durable state is `following` now: proven (the crash fell between the state and the record).
+ *	  - a format 2 latch of this partition written by this directory's OWN first seed (`origin first_seed`), no
+ *	    proven record, state not following: never proven. Only a build that writes the proven record before it
+ *	    relies on the proof writes that latch, and only _begin_first_seed writes that origin.
+ *	  - anything else: proven. A latch that was backfilled (the directory had a state before it had a latch), a
+ *	    format 1 latch (an older build), a latch that cannot be read or names another partition: "unknown", and
+ *	    unknown holds. No latch but a state (`state_started`, a directory that predates the latch) was seeded.
+ *	    No latch and no state: nothing was started, the question does not arise.
+ */
+inline bool ever_proven(file_read latch, const std::string& latch_text, int partition, bool state_following,
+		file_read proven, bool state_started = false) {
+	if (proven != file_absent || state_following) {
+		return true;
+	}
+	if (latch == file_absent) {
+		return state_started;
+	}
+	latch_record l;
+	return !(latch == file_present && parse_latch(latch_text, l) == 0 && l.partition == partition && l.tracks_proven
+		&& l.own_first_seed);
 }
 
 /**
@@ -1487,13 +1576,16 @@ inline int parse_reset(const std::string& text, reset_request& out) {
  *	  first_seed_running  THIS process wrote the latch and has not yet proven that seed: a retry of the same
  *	                      first seed (the source was busy, the transfer broke) is not a new decision
  *	  reset_requested     the user asked for this partition to be initialized (STANDBY_RESET_REQUEST)
+ *	  ever_proven         a seed was proven in this data directory (see ever_proven()); TRUE unless it is shown
+ *	                      that none was, so the default holds
  */
 struct seed_gate {
 	bool	latch_set;
 	bool	copy_empty;
 	bool	first_seed_running;
 	bool	reset_requested;
-	seed_gate(): latch_set(true), copy_empty(false), first_seed_running(false), reset_requested(false) {}
+	bool	ever_proven;
+	seed_gate(): latch_set(true), copy_empty(false), first_seed_running(false), reset_requested(false), ever_proven(true) {}
 };
 
 /**
@@ -1538,7 +1630,8 @@ inline std::string hold_kind(const std::string& reason, bool planned_tail_read =
  *	through. A re-seed is carried out only when
  *	  - the user asked for it (reset_requested): reason "user_reset", or
  *	  - it is the first seed: no latch, an empty copy (the database's size alone never decides: a latch that is
- *	    set, or unreadable, means a seed was started once), or the retry of this process's own first seed.
+ *	    set, or unreadable, means a seed was started once), or the retry of this process's own first seed, or its
+ *	    resume after a restart (latch set, but no seed was ever proven in this directory: ever_proven).
  *	Everything else is HOLD_COPY: the copy is kept and nothing is applied until the user resets it.
  */
 inline verdict apply_seed_policy(const verdict& v, const seed_gate& g) {
@@ -1554,8 +1647,104 @@ inline verdict apply_seed_policy(const verdict& v, const seed_gate& g) {
 	if (!g.latch_set && g.copy_empty) {
 		return verdict(act_reseed, "first_seed");
 	}
+	if (g.latch_set && !g.ever_proven) {
+		// a restart during the FIRST seed: no copy of this directory was ever proven, so nothing is protected
+		// by a hold; the seed is carried out again (the reason it replaces is logged by the caller)
+		return verdict(act_reseed, "first_seed_resume");
+	}
 	return verdict(act_hold, v.reason);
 }
+// }}}
+
+// {{{ seed progress
+/**
+ *	How far the seed of one partition is, for STANDBY_STATUS and the metrics. The stages are the ones the seed has:
+ *	  transfer         the checkpoint's files are received into the staging directory (received/total bytes live)
+ *	  verify           the staged copy is opened and its identity checked, the source is probed again
+ *	  restore          the commit: the staged copy is installed as the live one (the restore batch, the switch)
+ *	  count            the exact curr_items scan of the installed copy (can take minutes on a large copy)
+ *	  follow-catchup   the copy is proven; the follower applies the WAL tail until it is at the source's position
+ *	  none             no seed in progress (the live numbers are 0)
+ *	A transfer or a stage that fails ends the seed: every live number goes back to 0 and the stage to none.
+ *	Rate and time left are derived by the reader; the status line prints them over the last kRateWindowS seconds.
+ */
+struct seed_progress {
+	static const int kRateWindowS = 60;
+	std::string	stage;					// "" = none
+	uint64_t	received;				// bytes of the transfer so far
+	uint64_t	total;					// the checkpoint's size from the snapshot header (0 = not named)
+	int64_t		started_unix;			// the seed began (0 = none)
+	int64_t		stage_started_unix;
+	std::vector<std::pair<int64_t, uint64_t> >	samples;	// (unix, received) within the rate window
+	seed_progress(): received(0), total(0), started_unix(0), stage_started_unix(0) {}
+
+	void begin(int64_t now) {
+		*this = seed_progress();
+		stage = "transfer";
+		started_unix = now;
+		stage_started_unix = now;
+	}
+	void set_stage(const std::string& name, int64_t now) {
+		if (stage.empty()) {
+			return;			// no seed is running: a late callback does not start one
+		}
+		if (stage != name) {
+			stage = name;
+			stage_started_unix = now;
+		}
+	}
+	void note_bytes(uint64_t got, uint64_t of, int64_t now) {
+		if (stage != "transfer") {
+			return;
+		}
+		received = got;
+		if (of > 0) {
+			total = of;
+		}
+		samples.push_back(std::make_pair(now, got));
+		while (samples.size() > 2 && samples[1].first < now - kRateWindowS) {
+			samples.erase(samples.begin());
+		}
+	}
+	void end() { *this = seed_progress(); }
+	bool active() const { return !stage.empty(); }
+
+	/** bytes per second over the last kRateWindowS seconds (0 = unknown or not transferring) */
+	uint64_t rate_bps(int64_t now) const {
+		if (stage != "transfer" || samples.size() < 2) {
+			return 0;
+		}
+		size_t first = 0;
+		while (first + 1 < samples.size() && samples[first].first < now - kRateWindowS) {
+			first++;
+		}
+		const std::pair<int64_t, uint64_t>& a = samples[first];
+		const std::pair<int64_t, uint64_t>& b = samples[samples.size() - 1];
+		// the bytes moved in the window are divided by the time up to NOW, not up to the last sample: a transfer
+		// that stalls shows a falling rate, and once its last sample is older than the window the rate is 0 and
+		// the ETA unknown (the last sample alone is left, a == b)
+		if (b.first <= a.first || b.second < a.second || now - kRateWindowS > b.first) {
+			return 0;
+		}
+		const int64_t span = (now > b.first ? now : b.first) - a.first;
+		return (b.second - a.second) / static_cast<uint64_t>(span);
+	}
+	/** whole percent of the transfer (-1 = the total is not known) */
+	long long percent() const {
+		if (total == 0) {
+			return -1;
+		}
+		return static_cast<long long>((received >= total ? total : received) * 100 / total);
+	}
+	/** seconds the transfer still needs at the current rate (-1 = unknown) */
+	long long eta_seconds(int64_t now) const {
+		const uint64_t r = rate_bps(now);
+		if (r == 0 || total == 0) {
+			return -1;
+		}
+		return received >= total ? 0 : static_cast<long long>((total - received) / r);
+	}
+};
 // }}}
 
 // {{{ status line
@@ -1601,6 +1790,7 @@ struct partition_status {
 	uint64_t	retire_holds;		// new masters' hellos held (repl_dial_wait)
 	uint64_t	retire_hold_timeouts;	// holds that ended by the limit (the old session was dropped, the hello adopted)
 	unsigned	retire_holding;		// 1 while a hello is held
+	seed_progress	seed;			// the seed in progress (stage none when there is none)
 	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
 		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0), dial(false), last_hello_unix(0),
 		hold(false), hold_since_unix(0), latch_set(false), caught_up_unix(0), progress_unix(0), reset_pending(false), reset_count(0), reset_unix(0),
@@ -1669,6 +1859,17 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 		rpo_estimate_seconds(s, now_unix), s.reset_pending ? 1 : 0, (unsigned long long)s.reset_count, (long long)s.reset_unix,
 		reset_reason.empty() ? dash : reset_reason.c_str());
 	std::string out = b;
+	{
+		// the seed's progress: stage, bytes (live during the transfer), the percent, MB/s over the last minute, the time left
+		char d[512];
+		const seed_progress& sp = s.seed;
+		snprintf(d, sizeof(d), " seed_stage=%s seed_received_bytes=%llu seed_total_bytes=%llu seed_started_unix=%lld seed_stage_started_unix=%lld "
+			"seed_percent=%lld seed_rate_mb_s=%.1f seed_eta_seconds=%lld",
+			sp.stage.empty() ? "none" : sp.stage.c_str(), (unsigned long long)sp.received, (unsigned long long)sp.total,
+			(long long)sp.started_unix, (long long)sp.stage_started_unix, sp.percent(),
+			static_cast<double>(sp.rate_bps(now_unix)) / 1048576.0, sp.eta_seconds(now_unix));
+		out += d;
+	}
 	if (s.dial) {
 		// reverse dial: how the master reached this standby (appended: the pull line is unchanged)
 		char d[512];
@@ -1727,6 +1928,28 @@ inline std::string format_metrics(const partition_status& s, int64_t now_unix) {
 		snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s %s\n", defs[i].name, defs[i].help, defs[i].name, defs[i].type);
 		o += b;
 		o += std::string(defs[i].name) + L + " " + vals[i] + "\n";
+	}
+	{
+		// the seed in progress: the live bytes, the stage as one 0/1 series per stage. Rate and time left are the reader's
+		// (rate(flare_standby_seed_received_bytes[1m]), (total - received) / rate).
+		const seed_progress& sp = s.seed;
+		struct { const char* name; const char* help; std::string val; } sd[] = {
+			{ "flare_standby_seed_received_bytes", "bytes of the snapshot received so far (0 when no seed is running)", detail::u64s(sp.received) },
+			{ "flare_standby_seed_total_bytes", "the snapshot's size named by the source (0 = not named or no seed)", detail::u64s(sp.total) },
+			{ "flare_standby_seed_started_seconds", "unix time the seed in progress began (0 = none)", detail::u64s((uint64_t)sp.started_unix) },
+			{ "flare_standby_seed_stage_started_seconds", "unix time the current seed stage began (0 = none)", detail::u64s((uint64_t)sp.stage_started_unix) },
+		};
+		for (size_t i = 0; i < sizeof(sd) / sizeof(sd[0]); i++) {
+			snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s gauge\n", sd[i].name, sd[i].help, sd[i].name);
+			o += b;
+			o += std::string(sd[i].name) + L + " " + sd[i].val + "\n";
+		}
+		o += "# HELP flare_standby_seed_stage 1 for the stage the seed is in (none when no seed is running)\n# TYPE flare_standby_seed_stage gauge\n";
+		const char* const stages[] = { "none", "transfer", "verify", "restore", "count", "follow-catchup" };
+		const std::string cur = sp.stage.empty() ? std::string("none") : sp.stage;
+		for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
+			o += std::string("flare_standby_seed_stage{partition=\"") + p + "\",stage=\"" + stages[i] + "\"} " + (cur == stages[i] ? "1" : "0") + "\n";
+		}
 	}
 	if (s.hold) {
 		// the class and the reason as labels of one series: an alert groups by kind, a reader sees the reason

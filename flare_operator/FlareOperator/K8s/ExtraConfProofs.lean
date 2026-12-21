@@ -32,7 +32,7 @@ theorem keys_prefixFree : RocksdbConfigSpec.keys.Pairwise PrefixFree := by
   unfold PrefixFree RocksdbConfigSpec.keys RocksdbConfigSpec.entries
   decide
 
-theorem keys_length : RocksdbConfigSpec.keys.length = 36 := by
+theorem keys_length : RocksdbConfigSpec.keys.length = 41 := by
   simp [RocksdbConfigSpec.keys, RocksdbConfigSpec.entries]
 
 /-- The line order is fixed by the key list, whatever the values are. -/
@@ -395,6 +395,30 @@ theorem noreplyWindowLimit_none (r : RocksdbConfigSpec) (h : r.noreplyWindowLimi
     ∀ s, ("noreply-window-limit = " ++ s) ∉ r.lines :=
   not_mem_none r "noreply-window-limit" (by simp [RocksdbConfigSpec.entries, h])
 
+theorem threadPoolSize_some (r : RocksdbConfigSpec) (v : Nat) (h : r.threadPoolSize = some v) :
+    r.lines.count ("thread-pool-size = " ++ toString v) = 1 :=
+  count_some r "thread-pool-size" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem threadPoolSize_none (r : RocksdbConfigSpec) (h : r.threadPoolSize = none) :
+    ∀ s, ("thread-pool-size = " ++ s) ∉ r.lines :=
+  not_mem_none r "thread-pool-size" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem proxyConcurrency_some (r : RocksdbConfigSpec) (v : Nat) (h : r.proxyConcurrency = some v) :
+    r.lines.count ("proxy-concurrency = " ++ toString v) = 1 :=
+  count_some r "proxy-concurrency" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem proxyConcurrency_none (r : RocksdbConfigSpec) (h : r.proxyConcurrency = none) :
+    ∀ s, ("proxy-concurrency = " ++ s) ∉ r.lines :=
+  not_mem_none r "proxy-concurrency" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem mutexSlot_some (r : RocksdbConfigSpec) (v : Nat) (h : r.mutexSlot = some v) :
+    r.lines.count ("mutex-slot = " ++ toString v) = 1 :=
+  count_some r "mutex-slot" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem mutexSlot_none (r : RocksdbConfigSpec) (h : r.mutexSlot = none) :
+    ∀ s, ("mutex-slot = " ++ s) ∉ r.lines :=
+  not_mem_none r "mutex-slot" (by simp [RocksdbConfigSpec.entries, h])
+
 theorem clientIdleTimeoutSeconds_some (r : RocksdbConfigSpec) (v : Nat) (h : r.clientIdleTimeoutSeconds = some v) :
     r.lines.count ("client-idle-timeout = " ++ toString v) = 1 :=
   count_some r "client-idle-timeout" (toString v) (by simp [RocksdbConfigSpec.entries, h])
@@ -402,6 +426,22 @@ theorem clientIdleTimeoutSeconds_some (r : RocksdbConfigSpec) (v : Nat) (h : r.c
 theorem clientIdleTimeoutSeconds_none (r : RocksdbConfigSpec) (h : r.clientIdleTimeoutSeconds = none) :
     ∀ s, ("client-idle-timeout = " ++ s) ∉ r.lines :=
   not_mem_none r "client-idle-timeout" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem maxConnection_some (r : RocksdbConfigSpec) (v : Nat) (h : r.maxConnection = some v) :
+    r.lines.count ("max-connection = " ++ toString v) = 1 :=
+  count_some r "max-connection" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem maxConnection_none (r : RocksdbConfigSpec) (h : r.maxConnection = none) :
+    ∀ s, ("max-connection = " ++ s) ∉ r.lines :=
+  not_mem_none r "max-connection" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem backLog_some (r : RocksdbConfigSpec) (v : Nat) (h : r.backLog = some v) :
+    r.lines.count ("back-log = " ++ toString v) = 1 :=
+  count_some r "back-log" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem backLog_none (r : RocksdbConfigSpec) (h : r.backLog = none) :
+    ∀ s, ("back-log = " ++ s) ∉ r.lines :=
+  not_mem_none r "back-log" (by simp [RocksdbConfigSpec.entries, h])
 
 theorem externalFollowerPeers_some (r : RocksdbConfigSpec) (v : List String) (h : r.externalFollowerPeers = some v) :
     r.lines.count ("external-follower-peers = " ++ String.intercalate "," v) = 1 :=
@@ -486,6 +526,9 @@ theorem zero_is_rendered (r : RocksdbConfigSpec) (h : r.walTtlSeconds = some 0) 
 
 /-! ## `hasAny` and the empty string -/
 
+-- The normalisation of the 41-way disjunction against the 41 entries outgrew the default budget once the
+-- thread, connection and external-follower keys were all present (a deterministic timeout at 200000).
+set_option maxHeartbeats 1000000 in
 theorem hasAny_false_iff_lines_nil (r : RocksdbConfigSpec) :
     r.hasAny = false ↔ r.lines = [] := by
   simp [RocksdbConfigSpec.hasAny, RocksdbConfigSpec.lines, RocksdbConfigSpec.entries,

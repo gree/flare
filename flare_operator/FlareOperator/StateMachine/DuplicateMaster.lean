@@ -75,4 +75,25 @@ def prune (state : FlareClusterState) (firstSeen : List (String × Nat)) (down :
   (firstSeen.filter fun (k, _) => (state.lookupNode k).isSome,
    down.filter fun k => (state.lookupNode k).isSome)
 
+/-- The partitions (>= 0) that have more than one Master in the map, with the
+    masters. One partition has one master (spec 13). -/
+def duplicateMasterPartitions (state : FlareClusterState) : List (Int × List String) :=
+  let parts := (state.nodeMap.filterMap fun (_, n) =>
+    if n.role == FlareRole.Master && n.partition ≥ 0 then some n.partition else none).eraseDups
+  parts.filterMap fun p =>
+    let ms := (state.nodeMap.filter fun (_, n) => n.role == FlareRole.Master && n.partition == p).map Prod.fst
+    if ms.length > 1 then some (p, ms) else none
+
+/-- A candidate map (before it is persisted or distributed) that gives a
+    partition more than one Master which the live map did not already give it
+    more than one (a duplicate already in the live map is not made the reason
+    to freeze every later map; the candidate must not ADD to it): the
+    offending partitions with their masters. -/
+def introducedDuplicateMasters (cur cand : FlareClusterState) : List (Int × List String) :=
+  let before := duplicateMasterPartitions cur
+  (duplicateMasterPartitions cand).filter fun (p, ms) =>
+    match before.lookup p with
+    | some ms0 => !(ms.all ms0.contains)
+    | none => true
+
 end FlareOperator.DuplicateMaster

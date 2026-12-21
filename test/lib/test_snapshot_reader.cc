@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -34,7 +35,9 @@ namespace test_snapshot_reader
 		uint64_t total;
 		size_t max_charge;
 		vector<uint64_t> charges;
-		fake_throttle(uint64_t bps) : limit_bps(bps), clock_s(0), total(0), max_charge(0) {}
+		fake_throttle(uint64_t bps) : limit_bps(bps), clock_s(0), total(0), max_charge(0), reported_bps(0) {}
+		uint64_t reported_bps;		// what the reader sees as the limit (0 = none: one step is a chunk)
+		virtual uint64_t bytes_per_sec() const { return reported_bps; }
 		virtual void charge(uint64_t bytes) {
 			total += bytes;
 			clock_s += static_cast<double>(bytes) / static_cast<double>(limit_bps);
@@ -101,6 +104,30 @@ namespace test_snapshot_reader
 		cut_assert_equal_int(static_cast<int>(util::crc32(0, reinterpret_cast<const uint8_t*>(content.data()), content.size())), static_cast<int>(crc));
 		const string sent = stream_all(r);
 		cut_assert_true(sent == content, cut_message("the streamed bytes differ from the file"));
+	}
+
+	// the caller's bound ends the CRC pass: a progress callback that returns false stops it (crc() = -1)
+	// after that step, not at the end of the file (a capture's deadline inside the throttled pass)
+	int g_steps_allowed = 0;
+	int g_steps_seen = 0;
+	bool stop_after_steps(void*, uint64_t)
+	{
+		g_steps_seen++;
+		return g_steps_seen < g_steps_allowed;
+	}
+
+	void test_crc_pass_stops_when_the_progress_callback_says_so()
+	{
+		g_path = make_file(4 * kChunk, NULL);
+		fake_throttle t(1ULL << 30);
+		snapshot_reader r(&t, kChunk);
+		cut_assert_equal_int(0, r.open(g_path));
+		vector<char> buf(kChunk);
+		uint32_t crc = 0;
+		g_steps_allowed = 2;
+		g_steps_seen = 0;
+		cut_assert_equal_int(-1, r.crc(crc, &buf[0], &stop_after_steps, NULL));
+		cut_assert_equal_int(2, g_steps_seen);
 	}
 
 	// ALL disk reads are charged: the CRC pass and the stream pass, chunk by chunk; the fake
@@ -262,6 +289,94 @@ namespace test_snapshot_reader
 		cppcut_assert_equal(1, snapshot_reader::page_resident(g_path, kChunk + 100));
 		cppcut_assert_equal(0, snapshot_reader::page_resident(g_path, 2 * kChunk + 100));
 		cppcut_assert_equal(0, snapshot_reader::page_resident(g_path, 3 * kChunk + 100));
+	}
+
+	// at a limit the step is limit / 4 (about 250 ms of data), at least 4 KiB (the 8 KB/s test below), at most the chunk; no limit: the chunk
+	void test_step_is_bounded_by_the_limit()
+	{
+		g_path = make_file(3 * kChunk + 777, NULL);
+		vector<char> buf(kChunk);
+		struct { uint64_t bps; size_t step; } cases[] = {
+			{ 0, kChunk },				// unlimited: the chunk
+			{ 24ULL * 1024 * 1024, kChunk },	// 24 MB/s: limit / 4 = 6 MB, the chunk is smaller
+			{ 4ULL * 1024 * 1024, kChunk },		// 4 MB/s: exactly the chunk
+			{ 1ULL * 1024 * 1024, kChunk / 4 },	// 1 MB/s: 256 KiB
+		};
+		for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+			fake_throttle t(cases[c].bps == 0 ? (1ULL << 30) : cases[c].bps);
+			t.reported_bps = cases[c].bps;
+			snapshot_reader r(&t, kChunk);
+			cut_assert_equal_int(0, r.open(g_path));
+			uint32_t crc;
+			cut_assert_equal_int(0, r.crc(crc, &buf[0]));
+			cppcut_assert_equal(static_cast<uint64_t>(3 * kChunk + 777), t.total);
+			cppcut_assert_equal(cases[c].step, t.max_charge);		// CRC pass
+			t.max_charge = 0;
+			stream_all(r);
+			cppcut_assert_equal(cases[c].step, t.max_charge);		// stream pass
+		}
+	}
+
+	struct sampled {
+		volatile uint64_t pass_bytes;
+	};
+	bool on_pass_bytes(void* ctx, uint64_t b) { static_cast<sampled*>(ctx)->pass_bytes = b; return true; }
+	struct sampler {
+		sampled* s;
+		vector<uint64_t> seen;
+		volatile bool stop;
+		pthread_t th;
+		static void* run(void* a) {
+			sampler* self = static_cast<sampler*>(a);
+			while (!self->stop) {
+				self->seen.push_back(static_cast<uint64_t>(self->s->pass_bytes));
+				for (int i = 0; i < 10 && !self->stop; i++) usleep(100 * 1000);	// 1 s between two samples
+			}
+			self->seen.push_back(static_cast<uint64_t>(self->s->pass_bytes));
+			return NULL;
+		}
+	};
+
+	// the real limiter at 8 KB/s: the progress of ONE file's CRC pass grows between two samples 1 s apart
+	// (before: one chunk was charged at once, a 1 MiB chunk is a flat number for minutes), and the time
+	// of the pass at the limit is that of the bytes at the limit (within 10 %)
+	void test_progress_moves_inside_one_file_at_a_low_limit()
+	{
+		const size_t size = 24 * 1024;		// 3 s at 8 KB/s
+		g_path = make_file(size, NULL);
+		bwlimitter bw;
+		bw.set_bwlimit(8);
+		bwlimit_throttle t(bw);
+		snapshot_reader r(&t, kChunk);
+		cut_assert_equal_int(0, r.open(g_path));
+		vector<char> buf(kChunk);
+		sampled sm;
+		sm.pass_bytes = 0;
+		sampler sp;
+		sp.s = &sm;
+		sp.stop = false;
+		cut_assert_equal_int(0, pthread_create(&sp.th, NULL, &sampler::run, &sp));
+		struct timespec a, b;
+		clock_gettime(CLOCK_MONOTONIC, &a);
+		uint32_t crc;
+		const int res = r.crc(crc, &buf[0], &on_pass_bytes, &sm);
+		clock_gettime(CLOCK_MONOTONIC, &b);
+		sp.stop = true;
+		pthread_join(sp.th, NULL);		// bounded: the sampler wakes every 100 ms
+		cut_assert_equal_int(0, res);
+		const double s = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+		cut_notify("24 KiB CRC pass at 8 KB/s: %.2f s, %d samples", s, (int)sp.seen.size());
+		const double ideal = static_cast<double>(size) / 8192.0;
+		cut_assert_operator(s, >=, ideal * 0.9);
+		cut_assert_operator(s, <=, ideal * 1.1);
+		cut_assert_operator(sp.seen.size(), >=, (size_t)3);
+		int grew = 0;
+		for (size_t i = 1; i < sp.seen.size(); i++) {
+			cut_assert_operator(sp.seen[i], >=, sp.seen[i - 1]);
+			if (sp.seen[i] > sp.seen[i - 1] && sp.seen[i - 1] < size) grew++;
+		}
+		cut_assert_operator(grew, >=, 2, cut_message("the pass progress did not grow between samples 1 s apart"));
+		cppcut_assert_equal(static_cast<uint64_t>(size), static_cast<uint64_t>(sm.pass_bytes));
 	}
 
 	void test_empty_file_and_missing_file()

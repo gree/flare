@@ -26,7 +26,7 @@ below the reserve, and marks the header with a 5th token "capture".
 `--require-capture` refuses a header without it (an older flared that
 ignored the mode served WITHOUT those guards).
 
-Stream: SNAPSHOT <seq> <master_id> <nfiles>[ capture]\\r\\n
+Stream: SNAPSHOT <seq> <master_id> <nfiles>[ capture][ key=value ...]\\r\\n
         (FILE <name> <size> <crc32>\\r\\n <size raw bytes>)*
         END\\r\\n
 Anything else — an error reply ("SERVER_ERROR busy"), a short file, a CRC
@@ -63,9 +63,18 @@ def receive(f, out_dir, require_capture=False):
     if not os.path.isdir(out_dir) or os.listdir(out_dir):
         raise StreamError(f"{out_dir}: not an existing empty directory")
     head = _line(f).split(" ")
-    capture = len(head) == 5 and head[4] == "capture"
-    if len(head) not in (4, 5) or head[0] != "SNAPSHOT" or (len(head) == 5 and not capture):
+    # SNAPSHOT <seq> <id> <nfiles> then optional words: "capture", and key=value words (counts=,
+    # total=, ...) a newer flared adds for a requester that asks; unknown key=value words are
+    # ignored (forward compatible), any other word is a desync
+    extra = head[4:]
+    if len(head) < 4 or head[0] != "SNAPSHOT":
         raise StreamError(f"not a snapshot reply: {' '.join(head)!r}")
+    capture = False
+    for w in extra:
+        if w == "capture":
+            capture = True
+        elif "=" not in w or w.startswith("=") or not w.split("=", 1)[0].isidentifier():
+            raise StreamError(f"not a snapshot reply: {' '.join(head)!r}")
     if require_capture and not capture:
         raise StreamError("the server did not acknowledge capture mode (no capture guards): refused")
     head = head[:4]

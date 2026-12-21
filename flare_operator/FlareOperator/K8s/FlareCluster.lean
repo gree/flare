@@ -207,6 +207,18 @@ structure RocksdbConfigSpec where
       only with continuous replication (the follower repairs from the WAL).
       flared: `noreply-window-limit` (dynamic; 0 = off). -/
   noreplyWindowLimit : Option Nat := none
+  /-- Idle thread objects flared keeps for reuse (per pool; not a cap on the
+      request threads, those follow max-connection). Applied by a reload
+      (SIGHUP): a smaller value is reached as threads finish.
+      flared: `thread-pool-size` (dynamic). -/
+  threadPoolSize : Option Nat := none
+  /-- Forwarding threads (connections) per destination node for writes to the
+      replicas. Read at start: takes effect on restart, a reload does not
+      apply it. flared: `proxy-concurrency`. -/
+  proxyConcurrency : Option Nat := none
+  /-- Slots of the per-key lock table of the storage. Read at start: takes
+      effect on restart, a reload does not apply it. flared: `mutex-slot`. -/
+  mutexSlot : Option Nat := none
   /-- Copy retention (docs/design-copy-retention.md §9): bytes kept free
       besides the staging copy while a replica rebuilds (compaction, the WAL
       catch-up, quarantine). UNSET = staged rebuilds STOP (stats
@@ -224,6 +236,15 @@ structure RocksdbConfigSpec where
       flared: `client-idle-timeout` (dynamic, SIGHUP; removing it goes back to
       net_read_timeout). -/
   clientIdleTimeoutSeconds : Option Nat := none
+  /-- Connections flared accepts at once (one thread per connection; beyond
+      it a new connection is closed at once, clients, probes and the operator
+      alike). flared: `max-connection` (dynamic, SIGHUP: raising it on a
+      reload also raises the descriptor limit, but only as far as the
+      container's hard limit allows; the limit needs 2 x this + 16). -/
+  maxConnection : Option Nat := none
+  /-- Listen backlog of the accepting socket. flared: `back-log`. Startup-only:
+      takes effect when the pod restarts, a SIGHUP does not change it. -/
+  backLog : Option Nat := none
   /-- External WAL-standby followers (`spec.externalFollower`, docs/
       WAL_STANDBY_FOLLOW.md): standbys OUTSIDE the node map that pull a
       master's WAL and snapshot. Carried here because the operator writes the
@@ -303,7 +324,8 @@ def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
   r.flushAllEnabled.isSome || r.backupKeep.isSome || r.readUnavailableError.isSome ||
   r.replIdentityForward.isSome || r.replFollowEnabled.isSome || r.replFollowPollIntervalUsec.isSome ||
   r.maxTotalThreadQueue.isSome || r.noreplyWindowLimit.isSome || r.rebuildReserveBytes.isSome ||
-  r.clientIdleTimeoutSeconds.isSome ||
+  r.threadPoolSize.isSome || r.proxyConcurrency.isSome || r.mutexSlot.isSome ||
+  r.clientIdleTimeoutSeconds.isSome || r.maxConnection.isSome || r.backLog.isSome ||
   r.externalFollowerPeers.isSome || r.externalFollowerMaxFollowers.isSome ||
   r.externalFollowerSnapshotBwlimitKbps.isSome || r.externalFollowerWalMaxBatches.isSome ||
   r.externalFollowerWalMaxBytes.isSome || r.externalFollowerSnapshotMaxConcurrent.isSome ||
@@ -361,7 +383,12 @@ def RocksdbConfigSpec.entries (r : RocksdbConfigSpec) : List (String × Option S
     ("repl-follow-poll-interval-usec", natValue r.replFollowPollIntervalUsec),
     ("max-total-thread-queue", natValue r.maxTotalThreadQueue),
     ("noreply-window-limit", natValue r.noreplyWindowLimit),
+    ("thread-pool-size", natValue r.threadPoolSize),
+    ("proxy-concurrency", natValue r.proxyConcurrency),
+    ("mutex-slot", natValue r.mutexSlot),
     ("client-idle-timeout", natValue r.clientIdleTimeoutSeconds),
+    ("max-connection", natValue r.maxConnection),
+    ("back-log", natValue r.backLog),
     ("external-follower-peers", peersValue r.externalFollowerPeers),
     ("external-follower-max-followers", natValue r.externalFollowerMaxFollowers),
     ("external-follower-snapshot-bwlimit", natValue r.externalFollowerSnapshotBwlimitKbps),

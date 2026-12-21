@@ -26,6 +26,12 @@ rules:
   - apiGroups: ["apps"]
     resources: ["statefulsets", "deployments"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Durable-count gate (K8s/CountGateBridge readRefs): reads the images of every workload that could open the
+  # cluster's data or WAL (statefulsets, deployments and the backup / restore / migration CronJobs and Jobs).
+  # Read only. Without it the gate's workload read is Forbidden and the gate never opens.
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["get", "list"]
   # Pods (list flared pods, delete dead pods, self-label leader/standby)
   - apiGroups: [""]
     resources: ["pods"]

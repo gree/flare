@@ -43,6 +43,7 @@ const int kConnectMs = 3000;
 const int kHelloReadMs = 15000;
 // After the hello is answered the standby decides when to speak (it may sit in its re-seed wait or
 // receive a snapshot for a long time on another connection); a dead peer is found by TCP keepalive.
+// While a snapshot of the session is in flight a read deadline does not end the session (see serve).
 const int kSessionReadMs = 3600 * 1000;
 const int kSnapshotRequestReadMs = 60 * 1000;
 // A standby that holds a new master's hello (repl_dial_wait) answers within its own hold limit (30 s by default);
@@ -54,6 +55,24 @@ bool seam_file_present(const char* env) {
 	const char* f = getenv(env);
 	struct stat sb;
 	return f != NULL && *f != '\0' && stat(f, &sb) == 0;
+}
+
+// TEST SEAM (FLARE_TEST_DIAL_SESSION_READ_MS_FILE, unset in production): the file's number (ms) replaces the
+// control connection's read deadline; read before every wait, so a running session takes it at its next request
+int session_read_ms() {
+	const char* f = getenv("FLARE_TEST_DIAL_SESSION_READ_MS_FILE");
+	if (f != NULL && *f != '\0') {
+		FILE* fp = fopen(f, "r");
+		if (fp != NULL) {
+			int ms = 0;
+			const int n = fscanf(fp, "%d", &ms);
+			fclose(fp);
+			if (n == 1 && ms > 0) {
+				return ms;
+			}
+		}
+	}
+	return kSessionReadMs;
 }
 
 int flag_get(const int* f) { return __atomic_load_n(f, __ATOMIC_SEQ_CST); }
@@ -139,6 +158,7 @@ struct external_follower_dialer::worker {
 	shared_connection_tcp		control;		// under mu
 	std::set<shared_connection_tcp>	snaps;		// under mu
 	int							snap_threads;	// under mu
+	dial::seed_wait				seed;			// under mu: snapshots in flight per session generation, and the served-unanswered generation
 	uint64_t					session_gen;	// the standby's answer to this connection's hello (worker thread only)
 	shared_thread				thr;			// stands in for a pool thread: ops record their state in it
 	// TAIL DRAIN (standby_retire_policy.h); all under mu
@@ -152,7 +172,7 @@ struct external_follower_dialer::worker {
 	uint64_t					retire_last_measure_ms;
 
 	worker(external_follower_dialer* o, const dial::target& tg): owner(o), t(tg), th(), started(false), stop(0),
-			snap_threads(0), session_gen(0), thr(new gree::flare::thread(NULL)), adopted(false), last_req_lsn(0),
+			snap_threads(0), seed(), session_gen(0), thr(new gree::flare::thread(NULL)), adopted(false), last_req_lsn(0),
 			retire(boost::bind(&worker::pin_acquire, this), boost::bind(&worker::pin_release, this)),
 			retire_open(false), retire_began_ms(0), retire_began(false), retire_last_measure_ms(0) {
 		pthread_mutex_init(&this->mu, NULL);
@@ -434,8 +454,17 @@ struct external_follower_dialer::worker {
 	// (`allowed`); anything else ends the connection. `once`: one request (the snapshot connection).
 	void serve(shared_connection_tcp c, const char* const* allowed, size_t n_allowed, bool once, bool is_control) {
 		for (;;) {
+			if (is_control) {
+				c->set_read_timeout(session_read_ms());
+			}
 			op* p = op_parser::parse_server<op_parser_binary_node, op_parser_text_node>(shared_connection(c));
 			if (p == NULL) {
+				// the standby says nothing on the control connection while it receives a snapshot on the
+				// second one, so a read deadline there is not a dead peer (keepalive finds that): it ends the
+				// session only when no snapshot of this session is in flight
+				if (is_control && !this->stopped() && this->control_read_timed_out_during_snapshot(c)) {
+					continue;
+				}
 				return;
 			}
 			bool ok = false;
@@ -462,6 +491,12 @@ struct external_follower_dialer::worker {
 				if (s > 0) {
 					sw->set_retire_tail(s);
 				}
+			}
+			if (is_control && dial::request_ends_seed_wait(p->get_ident())) {
+				// the standby speaks again: the seed (transfer and load) is over for this session
+				pthread_mutex_lock(&this->mu);
+				this->seed.answered(this->session_gen);
+				pthread_mutex_unlock(&this->mu);
 			}
 			p->set_thread(this->thr);
 			this->thr->set_state("accept");
@@ -492,6 +527,13 @@ struct external_follower_dialer::worker {
 				return;
 			}
 		}
+	}
+
+	bool control_read_timed_out_during_snapshot(shared_connection_tcp c) {
+		pthread_mutex_lock(&this->mu);
+		const bool seeding = this->seed.in_progress_for(this->session_gen);
+		pthread_mutex_unlock(&this->mu);
+		return dial::session_survives_read_end(c->get_errno(), seeding, c->is_available());
 	}
 
 	// the control connection goes on while this node is the master and the target is configured; a
@@ -595,7 +637,7 @@ struct external_follower_dialer::worker {
 			efr.note_dial(this->t.label(), true);
 			log_notice("reverse dial to %s:%d: connected, session %llu (partition %d, epoch %s)", this->t.host.c_str(), this->t.port,
 				(unsigned long long)this->session_gen, partition, h.id.epoch.c_str());
-			c->set_read_timeout(kSessionReadMs);
+			c->set_read_timeout(session_read_ms());
 			static const char* const allowed[] = { "repl_sync_wal", "repl_continuation", "stats", "repl_snapshot_request", "repl_retired_ack" };
 			this->serve(c, allowed, sizeof(allowed) / sizeof(allowed[0]), false, true);
 			// the end of a retiring (an ack, a limit, a broken connection, the process stopping): the pin goes, the end is reported
@@ -676,8 +718,10 @@ struct external_follower_dialer::worker {
 			pthread_attr_init(&attr);
 			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 			this->snap_threads++;
+			this->seed.snapshot_started(r.session_gen);
 			if (pthread_create(&t, &attr, &worker::snap_entry, b) != 0) {
 				this->snap_threads--;
+				this->seed.snapshot_ended(r.session_gen, false);
 				delete b;
 			} else {
 				started_n++;
@@ -703,6 +747,9 @@ struct external_follower_dialer::worker {
 		snap_arg* a = static_cast<snap_arg*>(arg);
 		a->w->snapshot(a->hello);
 		pthread_mutex_lock(&a->w->mu);
+		// the standby now verifies and loads the copy, silent on the control connection until its next request;
+		// tied to this snapshot's session: a later session does not inherit it
+		a->w->seed.snapshot_ended(a->hello.session_gen, true);
 		a->w->snap_threads--;
 		pthread_cond_broadcast(&a->w->cv);
 		pthread_mutex_unlock(&a->w->mu);

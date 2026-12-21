@@ -90,6 +90,10 @@ const stat_mapping flared_gauges[] = {
 	{ "live_count_fault_total",    "flare_node_live_count_fault_total",   "counter" },
 	{ "live_count_emitted_total",  "flare_node_live_count_emitted_total", "counter" },
 	{ "proxy_write_dropped",     "flare_node_proxy_write_dropped",     "counter" },
+	// connections closed at once because max-connection was reached, and the
+	// limit itself (the alert compares memcached_current_connections to it)
+	{ "connections_refused",     "flare_node_connections_refused_total", "counter" },
+	{ "max_connection",          "flare_node_max_connection",          "gauge"   },
 	// in-cluster forwards to replicas: queued now (gauge) and answered with a
 	// refusal / with "already newer" (counters); the drain gate reads them
 	{ "proxy_write_in_flight",   "flare_node_proxy_write_in_flight",   "gauge"   },
@@ -146,6 +150,10 @@ const stat_mapping external_follower_fields[] = {
 	{ "snapshot_bytes",        "flare_node_external_follower_snapshot_bytes_total",   "counter" },
 	{ "snapshot_seconds",      "flare_node_external_follower_snapshot_seconds_total", "counter" },
 	{ "snapshot_last_seconds", "flare_node_external_follower_snapshot_last_seconds",  "gauge"   },
+	{ "snapshot_sent_bytes",   "flare_node_external_follower_snapshot_sent_bytes",    "gauge"   },
+	{ "snapshot_checked_bytes", "flare_node_external_follower_snapshot_checked_bytes", "gauge"  },
+	{ "snapshot_total_bytes",  "flare_node_external_follower_snapshot_total_bytes",   "gauge"   },
+	{ "snapshot_started_seconds", "flare_node_external_follower_snapshot_started_seconds", "gauge" },
 	// reverse dial: exported only for a peer this master dials
 	{ "dial_connected",        "flare_node_external_follower_dial_connected",         "gauge"   },
 	{ "dial_failures",         "flare_node_external_follower_dial_failures_total",    "counter" },

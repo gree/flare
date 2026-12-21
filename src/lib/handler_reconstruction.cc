@@ -1366,6 +1366,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 			bool received = false;
 			bool busy = false;
 			uint64_t cp_seq = 0;
+			int64_t cp_count = -1;
 			string cp_master_id;
 			if (cs->open() == 0) {
 				op_repl_snapshot* sp = new op_repl_snapshot(cs, this->_storage);
@@ -1375,11 +1376,12 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				received = sp->run_client() == 0;
 				busy = sp->is_busy();
 				cp_seq = sp->get_received_seq();
+				cp_count = sp->get_received_count();
 				cp_master_id = sp->get_received_master_id();
 				delete sp;
 			}
 			if (received) {
-				stg = rdb->open_staging(attempt, true);
+				stg = rdb->open_staging(attempt, true, cp_count);
 			}
 			string why;
 			if (stg == NULL) {

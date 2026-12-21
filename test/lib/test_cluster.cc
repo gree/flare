@@ -25,6 +25,16 @@
 
 #include <cppcutter.h>
 #include "op_set.h"
+#include "op_add.h"
+#include "op_append.h"
+#include "op_cas.h"
+#include "op_decr.h"
+#include "op_delete.h"
+#include "op_gat.h"
+#include "op_incr.h"
+#include "op_prepend.h"
+#include "op_replace.h"
+#include "op_touch.h"
 #include "op_get.h"
 #include "op_keys.h"
 
@@ -871,6 +881,95 @@ namespace test_cluster
 		run_ppw(&a);
 		cut_assert_equal_int(cluster::proxy_request_error_partition, a.result,
 			cut_message("a change from a non-master was applied as a replica (or not routed as a client write)"));
+	}
+
+
+	// pre_proxy_write of `key` by the op named `ident` with the proxy list `sender`
+	// (as the parser reads it from the line: marks included)
+	static int ppw_ident(cluster_test* c, const std::string& ident, const std::string& sender) {
+		shared_connection conn;
+		op_proxy_write* o = NULL;
+		if (ident == "set") o = new op_set(conn, c, NULL);
+		else if (ident == "add") o = new op_add(conn, c, NULL);
+		else if (ident == "replace") o = new op_replace(conn, c, NULL);
+		else if (ident == "cas") o = new op_cas(conn, c, NULL);
+		else if (ident == "append") o = new op_append(conn, c, NULL);
+		else if (ident == "prepend") o = new op_prepend(conn, c, NULL);
+		else if (ident == "incr") o = new op_incr(conn, c, NULL);
+		else if (ident == "decr") o = new op_decr(conn, c, NULL);
+		else if (ident == "delete") o = new op_delete(conn, c, NULL);
+		else if (ident == "touch") o = new op_touch(conn, c, NULL);
+		else o = new op_gat(conn, c, NULL);
+		o->get_entry().key = "k";
+		o->get_entry().version = 3;
+		if (!sender.empty()) {
+			o->set_proxy(sender);
+		}
+		shared_queue_proxy_write q;
+		const int r = c->pre_proxy_write(o, q, 0);
+		delete o;
+		return r;
+	}
+
+	// T9 (full matrix 50575272362): a client write a slave passed on to the master
+	// it knew arrives after the roles flipped, from a node this node's map now
+	// calls the master. A forward marked pre is never a master's change: it is
+	// routed like a client write (here: not applied as a replica), whoever the
+	// sender is now. A forward marked post, or not marked (rc81), is judged by
+	// the sender's role as before. Every command.
+	void test_a_forward_marked_pre_is_never_applied_as_a_replica_for_every_command()
+	{
+		static const char* const idents[] = { "set", "add", "replace", "cas", "append", "prepend", "incr", "decr", "delete", "touch", "gat", NULL };
+		const std::string _tmp_dir = tmp_dir + std::string("/replica_pre");
+		mkdir(_tmp_dir.c_str(), 0700);
+		cluster_test cluster(_tmp_dir);
+		cluster._type = cluster::type_node;
+		cluster.set_master_wait_ms(0);
+		cluster.set_proxy_concurrency(1);	// a forward picks one of the proxy threads (0 = none: key_hash % 0)
+		uint64_t ver = cluster.get_node_map_version() + 10;
+		vector<cluster::node> v;
+		// this node is now a replica of m1, which was a slave when it sent
+		v.push_back(mk("m1", 12121, cluster::role_master, cluster::state_active, 0));
+		v.push_back(mk("localhost", 11211, cluster::role_slave, cluster::state_active, 0));
+		v.push_back(mk("px", 12121, cluster::role_proxy, cluster::state_active, -1));
+		cppcut_assert_equal(0, cluster.reconstruct_node(v, ver));
+		for (int i = 0; idents[i] != NULL; i++) {
+			const std::string id = idents[i];
+			// the late client forward of the old map: pre from the node that is the master now
+			cut_assert(cluster::proxy_request_continue != ppw_ident(&cluster, id, "~pre@m1:12121,m1:12121"),
+				cut_message("%s: a pre forward was applied as the master's change", idents[i]));
+			// the master's own change: applied
+			cut_assert_equal_int(cluster::proxy_request_continue, ppw_ident(&cluster, id, "~post@m1:12121,m1:12121"),
+				cut_message("%s: a post forward of the master was not applied", idents[i]));
+			// a post forward of a node that is not the master: still not applied
+			cut_assert(cluster::proxy_request_continue != ppw_ident(&cluster, id, "~post@px:12121,px:12121"),
+				cut_message("%s: a post forward of a non-master was applied", idents[i]));
+			// no mark (rc81 sender): as before, by the sender's role
+			cut_assert_equal_int(cluster::proxy_request_continue, ppw_ident(&cluster, id, "m1:12121"),
+				cut_message("%s: an unmarked forward of the master was not applied", idents[i]));
+			cut_assert(cluster::proxy_request_continue != ppw_ident(&cluster, id, "px:12121"),
+				cut_message("%s: an unmarked forward of a non-master was applied", idents[i]));
+			// a mark copied on by a node that does not know marks: it describes another
+			// sender, so the forward counts as unmarked (here the last node is the master)
+			cut_assert_equal_int(cluster::proxy_request_continue, ppw_ident(&cluster, id, "~pre@px:12121,px:12121,m1:12121"),
+				cut_message("%s: a copied mark decided a forward of another sender", idents[i]));
+		}
+		// this node is the master (a map that starts so: no role shift): a pre forward is
+		// a client write like any, applied here
+		const std::string _tmp_dir2 = tmp_dir + std::string("/replica_pre_master");
+		mkdir(_tmp_dir2.c_str(), 0700);
+		cluster_test master(_tmp_dir2);
+		master._type = cluster::type_node;
+		master.set_master_wait_ms(0);
+		master.set_proxy_concurrency(1);
+		vector<cluster::node> w;
+		w.push_back(mk("m1", 12121, cluster::role_slave, cluster::state_active, 0));
+		w.push_back(mk("localhost", 11211, cluster::role_master, cluster::state_active, 0));
+		cppcut_assert_equal(0, master.reconstruct_node(w, master.get_node_map_version() + 10));
+		for (int i = 0; idents[i] != NULL; i++) {
+			cut_assert_equal_int(cluster::proxy_request_continue, ppw_ident(&master, idents[i], "~pre@m1:12121,m1:12121"),
+				cut_message("%s: a pre forward to the master was not applied", idents[i]));
+		}
 	}
 
 	// ---- first-build wait (K8s first build) ----

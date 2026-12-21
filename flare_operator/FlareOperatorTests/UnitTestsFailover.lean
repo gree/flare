@@ -105,6 +105,43 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("refill: the newest copy wins over the standby preference",
     refill ["b", "a"] [] ["b"] == some "b")]
 
+  -- A3b V3-refused (1d0ba33d 50763398590): a replacement is uncommitted (the
+  -- handover's frozen set holds the partition's copies); the zombie guard and
+  -- the masterless refill must not seat a held replica as the master
+  let crd1 : FlareClusterView :=
+    { metadata := { name := some "unit", «namespace» := some "default" }
+      spec := { partitions := 1, replicas := 3 } }
+  let heldMap : FlareClusterState :=
+    ({ nodeMap := [("n0", node "n0" .Proxy .Active (-1)), ("n1", node "n1" .Slave .Active 0),
+                   ("n2", node "n2" .Slave .Active 0), ("n3", node "n3" .Proxy .Active (-1))],
+       nodeMapVersion := 9 } : FlareClusterState).rebuildPartitionMap
+  let assignRoles := fun (held : List String) =>
+    let st : K8sReconciler.FlareReconcileState :=
+      { reconcileStep := .AfterAssignRoles, updatedClusterState := some heldMap, cachedCrd := some crd1,
+        livePodKeys := ["n0", "n1", "n2", "n3"], dataBearingKeys := ["n1", "n2"], repairHeldKeys := held }
+    let (s', _, _) := K8sReconciler.flareReconcileCore .NoResponse st heldMap
+    s'.updatedClusterState
+  r := r ++ [("A3b: with the partition's copies HELD (frozen by an uncommitted replacement) no pass seats a master: the proxy is left as it is and the refill crowns none",
+    (assignRoles ["n1", "n2", "n3"]).map masterOf == some none)]
+  r := r ++ [("A3b control: without the hold the same pass seats a master (the guard / refill are live)",
+    ((assignRoles []).map masterOf).getD none != none)]
+  -- invariant: a candidate map never gives one partition two masters
+  let m1 : FlareClusterState :=
+    ({ nodeMap := [("n1", node "n1" .Master .Active 0), ("n2", node "n2" .Slave .Active 0)],
+       nodeMapVersion := 3 } : FlareClusterState).rebuildPartitionMap
+  let v3Two : FlareClusterState := m1.addNode "n2" (node "n2" .Master .Active 0)
+  let v3One : FlareClusterState := (m1.addNode "n1" (node "n1" .Proxy .Active (-1))).addNode "n2" (node "n2" .Master .Active 0)
+  r := r ++ [("map invariant: a V3 candidate with a second master of the partition (n1 present, n2 promoted) is refused",
+    (DuplicateMaster.introducedDuplicateMasters m1 v3Two).map (fun (p, ms) => (p, ms.length, ms.contains "n1", ms.contains "n2"))
+      == [(0, 2, true, true)])]
+  r := r ++ [("map invariant: the candidate with a single master (n1 demoted, n2 promoted) is not refused",
+    (DuplicateMaster.introducedDuplicateMasters m1 v3One).isEmpty)]
+  r := r ++ [("map invariant: a duplicate already in the live map is not made worse; the same one is not a new refusal",
+    (DuplicateMaster.introducedDuplicateMasters v3Two v3Two).isEmpty
+      && (DuplicateMaster.duplicateMasterPartitions v3Two).map (·.1) == [0])]
+  r := r ++ [("map invariant: a Proxy / partition -1 entries are never counted as masters",
+    (DuplicateMaster.duplicateMasterPartitions heldMap).isEmpty)]
+
   -- spec 12 (2026-10-31): operator-unreachable nodes -> down, with the guard
   let mkState : FlareClusterState :=
     ({ nodeMap := [("m", node "m" .Master .Active 0), ("s", node "s" .Slave .Active 0),

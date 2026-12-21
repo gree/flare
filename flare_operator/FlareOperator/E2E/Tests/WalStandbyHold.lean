@@ -17,12 +17,15 @@
 
   H0  the first seed: both partitions seed once, STANDBY_LATCH exists, status latch=1 hold=0,
       STANDBY_METRICS has hold 0 and a time-based RPO estimate.
-  H1  a first seed that is interrupted (the standby is SIGKILLed while its first snapshot is held at the
-      commit barrier) and restarted does NOT seed by itself: it holds (reason interrupted_snapshot),
-      "seed from" does not appear again, the latch stays; only the user's reset seeds, and the copy then
-      equals the master's. (The same test shows the one automatic seed: a wiped directory with no latch
-      seeds by itself.) Reset without a reason, and a reset of a partition that is not held without
-      --force, are refused and change nothing.
+  H1  a first seed that is interrupted (the first snapshot is throttled with snapshot_bwlimit_kbps and the
+      standby is SIGKILLed during the transfer; not set up if the restart did not land there) and restarted
+      resumes the seed BY ITSELF (issue flare-first-seed-restart-hold): no hold, no reset, STANDBY_PROVEN
+      written, following with the master's copy. (A wiped directory with no latch seeds by itself.)
+  H1b after the first proven seed nothing changed: a restart in the middle of a LATER re-seed (STANDBY_STATE
+      `seeding` next to the proven record) holds (reason interrupted_snapshot), "seed from" does not appear
+      again, the latch stays; only the user's reset seeds, and the copy then equals the master's. Reset
+      without a reason, and a reset of a partition that is not held without --force, are refused and change
+      nothing.
   H2  an unplanned failover (the master pod is force-deleted with the node guard's delete-override): the
       standby holds partition 0 (hold_kind unplanned_failover), partition 1 keeps following, the copy is
       byte-for-byte what it was (dumped twice, with new writes in between), seed_count and the seed log do
@@ -137,48 +140,80 @@ private def h0 : IO TestResult := do
   return .pass
 
 private def h1 : IO TestResult := do
-  let c := ctx "h1-first-seed-interrupted"
+  let c := ctx "h1-first-seed-restart-resumes"
   if !(← waitFollowing "the standby following" 300) then return .fail s!"the standby is not following ({← standbyBrief})"
-  -- 1. a fresh directory for partition 1: no latch, no state, no database
+  -- 1. a fresh directory for partition 1 (no latch, no state, no database), its first seed throttled so that it is still
+  --    transferring when the process is restarted
   if !(← stopStandby) then return .fail (notSetUp "the follower did not stop")
-  discard <| sx "rm -rf /data/p1 && mkdir -p /data/p1; rm -f /data/barrier.reached.*; printf 'before_lock\\n' > /data/barrier"
+  --    (4 KB/s, a sleep of some 3–10 s per file, under the 30 s read timeout: the partition's snapshot is only
+  --    some 10–40 KB here, and at 16 KB/s it was over before the check
+  --    could see the transfer: 50505981373, 50520748714)
+  discard <| sx "rm -rf /data/p1 && mkdir -p /data/p1; printf 'snapshot_bwlimit_kbps = 4\\n' > /data/conf.extra"
   let seeds0 ← seedLogCount 1
+  let recv0 ← logCount "snapshot bootstrap: receiving"
   startStandby
-  -- the one automatic seed: it starts, and is held at the commit
-  let held ← waitForCondition "the first snapshot of partition 1 reaches the commit barrier" 300 do
-    match ← sx "[ -f /data/barrier.reached.before_lock ] && echo yes || echo no" with
-    | .ok o => return containsSubstr o "yes"
-    | .error _ => return false
-  if !held then
-    discard <| sx "rm -f /data/barrier"
+  let receiving ← waitForCondition "the first snapshot of partition 1 is being received" 300 do
+    return (← seedLogCount 1) > seeds0 && (← logCount "snapshot bootstrap: receiving") > recv0
+  if !receiving then
+    discard <| sx "rm -f /data/conf.extra"
     return .fail (notSetUp s!"the first seed of a wiped directory did not start by itself ({← standbyBrief})")
-  if (← seedLogCount 1) <= seeds0 then
-    discard <| sx "rm -f /data/barrier"
-    return .fail "no `seed from` line for partition 1: the barrier was reached by another partition"
   if !(← fileExists "/data/p1/STANDBY_LATCH") then
-    discard <| sx "rm -f /data/barrier"
+    discard <| sx "rm -f /data/conf.extra"
     return .fail "the first seed started but STANDBY_LATCH was not written before it"
-  if (← stateField 1 "phase") != some "seeding" then
-    discard <| sx "rm -f /data/barrier"
-    return .fail s!"the first seed is not recorded as seeding: {(← stateText 1).replace "\n" " | "}"
-  -- 2. the interruption: SIGKILL (a crash), the barrier gone so the restart is not held again
+  if (← stateField 1 "phase") != some "seeding" || (← fileExists "/data/p1/STANDBY_PROVEN") then
+    discard <| sx "rm -f /data/conf.extra"
+    return .fail (notSetUp s!"the restart would not land during the first transfer: {(← stateText 1).replace "\n" " | "}")
+  -- 2. the restart during the transfer (a crash, with the bandwidth changed: the throttle is lifted)
   let seedsMid ← seedLogCount 1
-  discard <| sx "rm -f /data/barrier /data/barrier.reached.*; kill -9 $(cat /data/pid) 2>/dev/null; true"
+  let resumed0 ← logCount "partition 1: the first seed is resumed on its own"
+  discard <| sx "rm -f /data/conf.extra; kill -9 $(cat /data/pid) 2>/dev/null; true"
+  -- 3. no HOLD: the seed is taken again by itself and the standby ends following with the masters' counts
+  let done ← waitForCondition "partition 1 seeds again by itself and follows" 600 do
+    return (← following 1) && (← following 0)
+  if !done then return .fail s!"the standby did not resume the interrupted first seed ({← standbyBrief})"
+  if (← heldNow 1) || (← fileExists "/data/p1/STANDBY_HOLD") then
+    return .fail s!"the restart during the first seed held partition 1 ({← holdReason 1})"
+  if (← logCount "partition 1: the first seed is resumed on its own") <= resumed0 then
+    let p1 := (← standbyLines).filter (fun l => containsSubstr l "partition 1:" || containsSubstr l "STANDBY")
+    IO.println s!"  the standby's partition 1 lines (last 40):\n    {"\n    ".intercalate (p1.drop (p1.length - 40))}"
+    return .fail "the log does not say that the first seed was resumed on its own"
+  if (← seedLogCount 1) <= seedsMid then return .fail "no new `seed from` line for partition 1 after the restart"
+  if !(← fileExists "/data/p1/STANDBY_PROVEN") then return .fail "the first seed is proven but STANDBY_PROVEN was not written"
+  if (← statusNat 1 "reset_count").getD 0 != 0 then return .fail "a reset was recorded: the user did nothing"
+  c.event "the restart during the first transfer resumed the seed by itself: following, no hold, no reset"
+  match ← equalToMasters c [] with
+  | some why => return .fail why
+  | none => return .pass
+
+/-- After the first proven seed the policy is unchanged: a restart in the middle of a LATER re-seed holds (the on-disk
+    state of that crash: STANDBY_STATE `seeding` next to a proven record), the refusals, and only the user's reset seeds. -/
+private def h1b : IO TestResult := do
+  let c := ctx "h1b-later-reseed-restart-holds"
+  if !(← waitFollowing "the standby following" 300) then return .fail s!"the standby is not following ({← standbyBrief})"
+  if !(← fileExists "/data/p1/STANDBY_PROVEN") then return .fail (notSetUp "partition 1 has no STANDBY_PROVEN (H1 did not leave a proven seed)")
+  -- 1. the crash in the middle of a later re-seed: the directory is proven, the state says seeding
+  if !(← stopStandby) then return .fail (notSetUp "the follower did not stop")
+  discard <| sx "sed -i 's/^phase following$/phase seeding/' /data/p1/STANDBY_STATE"
+  if (← stateField 1 "phase") != some "seeding" then
+    startStandby
+    return .fail (notSetUp s!"the state of partition 1 could not be set to seeding: {(← stateText 1).replace "\n" " | "}")
+  let seedsMid ← seedLogCount 1
+  startStandby
   let isHeld ← waitForCondition "partition 1 holds its (interrupted) copy after the restart" 300 (heldNow 1)
   if !isHeld then return .fail s!"the restarted standby did not hold partition 1 ({← standbyBrief})"
   c.event s!"held: reason {← holdReason 1}, kind {← holdKind 1}"
   if (← holdReason 1) != "interrupted_snapshot" then
     return .fail s!"partition 1 is held for `{← holdReason 1}`, expected interrupted_snapshot"
-  -- 3. it does not seed by itself, however long it waits (the re-seed interval is 5 s)
+  -- 2. it does not seed by itself, however long it waits (the re-seed interval is 5 s)
   IO.sleep 40000
-  if (← seedLogCount 1) != seedsMid then return .fail "the restarted standby started a seed by itself after an interrupted first seed"
+  if (← seedLogCount 1) != seedsMid then return .fail "the restarted standby started a seed by itself after a proven seed"
   if !(← heldNow 1) || (← stateField 1 "phase") != some "seeding" then
     return .fail s!"the hold or the record changed by itself: {(← status 1).getD "none"}"
   if !(← fileExists "/data/p1/STANDBY_LATCH") || !(← fileExists "/data/p1/STANDBY_HOLD") then
     return .fail "the latch or the hold file is gone"
   -- partition 0 was not affected
   if !(← following 0) then return .fail s!"partition 0 stopped following ({← standbyBrief})"
-  -- 4. the refusals: no reason, and a partition that is not held (without --force)
+  -- 3. the refusals: no reason, and a partition that is not held (without --force)
   let noReason ← sx "flared --wal-standby-reset /data/standby.conf 1 '' 2>&1; echo rc=$?"
   if !(containsSubstr (noReason.toOption.getD "") "rc=2") then
     return .fail s!"a reset without a reason was not refused with exit 2: {(noReason.toOption.getD "").trim.take 200}"
@@ -187,7 +222,7 @@ private def h1 : IO TestResult := do
     return .fail s!"a reset of a partition that is not held was not refused with exit 3: {(notHeld.toOption.getD "").trim.take 200}"
   if (← fileExists "/data/p0/STANDBY_RESET_REQUEST") || (← fileExists "/data/p1/STANDBY_RESET_REQUEST") then
     return .fail "a refused reset left a request file"
-  -- 5. the user's reset
+  -- 4. the user's reset
   if !(← resetCopy 1 "e2e-first-seed-interrupted") then return .fail "the reset command failed"
   let done ← waitForCondition "partition 1 is seeded again after the reset" 480 do
     return (← following 1) && !(← heldNow 1) && (← statusNat 1 "reset_count").getD 0 == 1
@@ -503,7 +538,8 @@ def suite : TestSuite := {
   teardown := teardownDial
   tests := [
     { name := "H0: both partitions seed once over the dial: the first-seed latch exists, no hold, the metrics show hold 0 and an RPO estimate", run := h0 },
-    { name := "H1: a first seed interrupted by a crash is not repeated by the standby: it holds (interrupted_snapshot); the refusals (no reason, not held); only the user's reset seeds, and the copy equals the master's", run := h1 },
+    { name := "H1: a restart during the FIRST seed (throttled, killed mid-transfer) resumes the seed by itself: no hold, no reset, following, the copy equals the master's", run := h1 },
+    { name := "H1b: after the first proven seed a restart in the middle of a later re-seed still holds (interrupted_snapshot); the refusals (no reason, not held); only the user's reset seeds, and the copy equals the master's", run := h1b },
     { name := "H2: an unplanned failover (master force-deleted with the delete-override) holds partition 0: copy and seed_count unchanged, the alert metrics are there, the hold survives a restart", run := h2 },
     { name := "H3: the user's reset of the held partition takes a new snapshot: following, hold cleared, the reset recorded, the copy equals the master's", run := h3 },
     { name := "H4: the same CR with every copy lost (PVCs and pods) and no approval: no master is made, nothing dials the standby, its copy is untouched", run := h4 },

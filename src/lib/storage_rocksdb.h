@@ -35,8 +35,10 @@
 # include <stdint.h>
 #endif // HAVE_STDINT_H
 
+#include <boost/function.hpp>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <vector>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
@@ -277,6 +279,7 @@ protected:
 	AtomicCounter _repl_forward_applied;
 	AtomicCounter _count_ops_stripped;	// durable count S1: counter operations stripped from received batches
 	// durable count S2
+	bool _open_skip_tomb_scan;	// swap only: the metadata family of the opened checkpoint is dropped right after, so its tombstone scan is skipped
 	int _dc_on;				// atomic: this copy's counter state is `ready`, every counted write emits
 	int _dc_armed;			// atomic: the operator armed this node (file DURABLE_COUNT_ARMED)
 	int _dc_exact;			// atomic: curr_items is exact
@@ -362,6 +365,31 @@ protected:
 	// disk is the truth; these describe this DB handle. Guarded by
 	// _mutex_wal_pin.
 	pthread_mutex_t _mutex_wal_pin;
+	// kept WAL tail iterators of get_updates_since(.., tail_reuse): `through` =
+	// the last sequence the iterator passed (a poll continues it when it asks
+	// for exactly that), `pending` = it stands on a valid batch not yet
+	// returned (a slice ended there), else it is at the end of what it read.
+	struct wal_tail {
+		std::unique_ptr<rocksdb::TransactionLogIterator> it;
+		uint64_t through;
+		bool pending;
+		uint64_t used_ms;
+		wal_tail(): through(0), pending(false), used_ms(0) {}
+	};
+	static const size_t wal_tail_max = 8;
+	static const uint64_t wal_tail_default_idle_ms = 60 * 1000;
+	uint64_t _wal_tail_idle_ms = wal_tail_default_idle_ms;
+	pthread_mutex_t _mutex_wal_tails;
+	std::vector<wal_tail> _wal_tails;
+	uint64_t _wal_tail_reused = 0;
+	uint64_t _wal_tail_fresh = 0;
+	int _get_updates_since_locked(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
+		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through,
+		uint64_t max_batch_bytes, wal_read_stats* stats, bool reuse);
+	bool _wal_tail_take(uint64_t through, wal_tail& out);
+	void _wal_tail_put(wal_tail& t);
+	void _wal_tail_drop_all();
+	size_t _wal_tail_sweep();
 	cache_prewarm _prewarm;
 	cache_prewarm::free_memory_fn _prewarm_free_mem;		// empty: cache_prewarm::system_free_memory
 	wal_pin::state _wal_pin_state = wal_pin::state_absent;
@@ -494,6 +522,12 @@ protected:
 	// cannot lose it), the follower hold of a sealed record, the cursor condition
 	// and the follower's wake condition.
 	uint64_t _fence_gen;
+	// the generation is retired: an old-form operator (no generation) was accepted after the leaders'
+	// quiet time; every operation of a generation <= _fence_gen is stale from then on (FENCE_GEN: "v1 g retired")
+	bool _fence_retired;
+	// wall-clock ms of the last operation that carried a generation (or of the boot): a leader is alive while it is recent
+	volatile uint64_t _fence_activity_ms;
+	uint64_t _fence_quiet_ms;
 	volatile bool _follow_paused;
 	pthread_mutex_t _cursor_mutex;
 	pthread_cond_t _cursor_cond;
@@ -503,6 +537,7 @@ protected:
 	bool _follow_wake_flag;
 	int _fence_gen_load();
 	int _fence_gen_store(uint64_t g);
+	int _fence_gen_store_retired(uint64_t g);
 	// History continuation (replica commit): the epoch the copy left, and
 	// when (wall clock ms) — under _mutex_generations
 	string _superseded_epoch;
@@ -649,6 +684,8 @@ protected:
 	uint64_t _dc_record = 0;
 	bool _count_record_on_close = true;
 	bool _count_scan_fail_for_test = false;
+	int64_t _staging_carried_count = -1;			// open_staging: the count the source stated for the received checkpoint
+	bool _staging_carried_ok = false;				// ... and the checkpoint's own counter confirmed it (set by open)
 	bool _staging_open_scan_fail_for_test = false;	// the next staging copy's open scan fails (see open_staging)
 	void _write_count_record();
 	bool _read_count_record(uint64_t& count);
@@ -840,10 +877,13 @@ public:
 	// successor: mint E' (from the current epoch), S (own latest sequence)
 	// and, when the cursor is ahead of S, a new master_id; persist as pending
 	int history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci = NULL);
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci = NULL, bool legacy_form = false);
 	// replica: requires source epoch == from_epoch and incarnation ==
 	// expected (the copy read at the barrier)
-	int history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result);
+	// legacy_form: the operator's old-form (no generation) operation: the legacy gate is decided
+	// again inside the lock the operation changes state with (an install may have completed since
+	// the caller's history_legacy_gate). flared's own calls leave it false.
+	int history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result, bool legacy_form = false);
 	int history_commit(const string& hid, string& result);
 	virtual bool history_replica_pending();
 	// After a replica committed a continued history (and for a bounded time):
@@ -861,10 +901,10 @@ public:
 	// The epoch this copy left by a continued history ("" = none): a batch
 	// of that epoch can never be applied any more
 	string get_superseded_epoch();
-	int history_discard(const string& hid, const string& why, string& result);
+	int history_discard(const string& hid, const string& why, string& result, bool legacy_form = false);
 	// arm: bind the pending record of `hid` to the V2 map version (sent by
 	// the operator BEFORE that map; idempotent for the same version)
-	int history_arm(const string& hid, uint64_t map_version, string& result);
+	int history_arm(const string& hid, uint64_t map_version, string& result, bool legacy_form = false);
 
 	// {{{ the 100 ms master-absent window (docs/design-handover-window-100ms.md)
 	// Everything below is serialized by the whole-DB lock taken EXCLUSIVELY (the
@@ -930,6 +970,18 @@ public:
 	uint64_t get_fence_gen();
 	// true when g is the installed generation (a read; the changing operations check again themselves)
 	bool history_gen_is(uint64_t g);
+	// the leader generation is retired (see history_legacy_gate)
+	bool history_gen_retired();
+	// a generation-carrying operation arrived (accepted or not): its leader is alive
+	void history_note_gen_activity();
+	// the quiet time a generation must have had before an old-form operation retires it (default 60 s)
+	void set_fence_quiet_ms(uint64_t ms);
+	// An operation WITHOUT a generation (rc81's operator). No generation installed, or retired: ""
+	// (accepted). Installed: accepted only when no generation-carrying operation was seen for the quiet
+	// time and no sealed record exists; the generation is then retired durably. Otherwise the refusal.
+	string history_legacy_gate();
+	// the decision of history_legacy_gate with the whole-DB lock already held exclusively
+	string _history_legacy_gate_locked();
 	int history_fence_install(uint64_t g, fence_snapshot& snap, string& result);
 	int history_fence_snapshot(fence_snapshot& snap);
 	int history_open(const open_args& a, pending_history& out, string& result);
@@ -1121,6 +1173,8 @@ public:
 	// Blob garbage collection (ini rocksdb-blob-gc, default on); takes
 	// effect at the next open
 	// test only: close() leaves no count record (the state a crash leaves)
+	// rc81 rollback compatibility: arming is refused unless a test (of the armed paths) allows it
+	static void set_allow_durable_count_arm_for_test(bool on);
 	void set_count_record_on_close_for_test(bool on) { this->_count_record_on_close = on; }
 	/** test seams: the exact key scan fails (IOError); whether the count is known exact */
 	void set_count_scan_fail_for_test(bool on) { this->_count_scan_fail_for_test = on; }
@@ -1145,8 +1199,11 @@ public:
 	// kept and the copy counts as part-way (snapshot_tail_pending: no
 	// promotion, no read source, copy_partial reported) until
 	// complete_snapshot_tail(); a crash before that discards the copy at open.
+	// carried_count >= 0: the live-key count the source states for this checkpoint (counts_from_snapshot
+	// below); it replaces the receiver's full key scan when the checkpoint's own counter confirms it,
+	// otherwise the receiver scans as before. -1 = none sent (an older source).
 	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed = false, bool hold_for_tail = false,
-			const string& expect_restore_id = string());
+			const string& expect_restore_id = string(), int64_t carried_count = -1);
 	// a restore id passed where hold_for_tail stands (a string literal converts
 	// to bool) must not compile
 	int swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, const char* expect_restore_id) = delete;
@@ -1157,8 +1214,18 @@ public:
 	// batch with the completion marker, cursor and source identity); the caller holds its
 	// fencing lock and has checked its token. swap_in_snapshot is the two in a row.
 	// `epoch` / `master_id` (optional) get the history the staged checkpoint carries.
+	// A seed's stages after the transfer, told to the standby's status ("verify", "restore", "count"): called
+	// on the thread that runs verify_staged_snapshot / the commit, so the hook must not block. Set by the one
+	// thread that seeds, before the call, and cleared after (an empty function = none).
+	void set_install_stage_hook(boost::function<void (const char*)> h) { this->_install_stage_hook = h; }
 	int verify_staged_snapshot(const string& staging_dir, string* epoch_out = NULL, string* master_id_out = NULL);
-	int commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq);
+	int commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq, int64_t carried_count = -1);
+	// Source side: the live-key count that holds AT the sequence of a checkpoint this node created.
+	// It is read from the checkpoint itself (the durable counter is written in the same batch as the
+	// data, so it is exact for the checkpoint's sequence), never from the live in-memory count, which
+	// is moved by writes after the checkpoint. 0 = n set; -1 = none can be stated exactly (no counter,
+	// a counter of another copy or format, unreadable): the checkpoint is then sent without a count.
+	int read_checkpoint_count(const string& checkpoint_dir, uint64_t& n);
 	// the tail was received, verified and applied up to WEND: the copy is whole
 	int complete_snapshot_tail();
 	// the tail failed (bad batch, lost connection, no WEND): the swapped copy
@@ -1180,7 +1247,7 @@ public:
 	// path. Kept inside storage so callers never hand-construct DB paths.
 	int prepare_snapshot_staging(string& out_dir);
 private:
-	int _swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id);
+	int _swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id, int64_t carried_count);
 public:
 	// Remove the receive staging dir (after a failed or refused bootstrap, so
 	// the fallback full dump does not run next to an abandoned copy).
@@ -1211,7 +1278,36 @@ public:
 	// (test_follow_slice_applied_through_boundaries).
 	int get_updates_since(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
 		uint64_t max_batches = 0, uint64_t max_bytes = 0, bool* more = NULL,
-		uint64_t applied_through = 0, uint64_t max_batch_bytes = 0, wal_read_stats* stats = NULL);
+		uint64_t applied_through = 0, uint64_t max_batch_bytes = 0, wal_read_stats* stats = NULL,
+		bool tail_reuse = false);
+	// tail_reuse (a follower's poll, op_repl_sync_wal): RocksDB serves a read
+	// from a position by reading the WAL file that holds it from its FIRST
+	// byte, checking every record's CRC, so a poll of a caught-up follower cost
+	// as much as the live WAL is long (256 MB at the default bound: the master's
+	// CPU grew with the WAL while its slaves' did not). With tail_reuse the
+	// iterator a poll ended on is kept, for the next poll of the SAME position
+	// (seq_number == applied_through == the last sequence it passed), and
+	// continued: a poll then reads only what is new. Only that exact case
+	// reuses; any other request, an iterator that ends in an error, and a
+	// reused one that finds nothing while the log has moved on (the WAL
+	// switched files: an iterator holds the files it was made with) read with a
+	// fresh iterator, i.e. exactly as before. What is returned is the same as
+	// the fresh read. Kept iterators are dropped when the handle is closed or
+	// swapped, and after wal_tail_idle_ms unused (they hold their WAL file).
+	uint64_t wal_tail_reused_for_test() const { return __atomic_load_n(&this->_wal_tail_reused, __ATOMIC_RELAXED); }
+	// Idle kept iterators are also released by wal_pin_tick (run every second by
+	// the storage check thread), so one whose follower went away does not pin
+	// its WAL files until the next poll. TEST SEAMS: the idle limit, the number
+	// kept, and a sweep on demand.
+	void set_wal_tail_idle_ms_for_test(uint64_t ms) { this->_wal_tail_idle_ms = ms; }
+	size_t wal_tail_kept_for_test() {
+		pthread_mutex_lock(&this->_mutex_wal_tails);
+		size_t n = this->_wal_tails.size();
+		pthread_mutex_unlock(&this->_mutex_wal_tails);
+		return n;
+	}
+	size_t wal_tail_sweep_for_test() { return this->_wal_tail_sweep(); }
+	uint64_t wal_tail_fresh_for_test() const { return __atomic_load_n(&this->_wal_tail_fresh, __ATOMIC_RELAXED); }
 	// A batch is taken from the iterator by move: nothing is copied into
 	// `updates`, so the reader holds the slice plus the ONE batch the iterator
 	// materialises (peak = max(max_bytes, first batch) + one batch, never more).
@@ -1369,6 +1465,8 @@ private:
 	int64_t						_tomb_live;
 	bool						_tomb_live_valid;
 	int							_count_get_fail_for_test;
+	boost::function<void (const char*)>	_install_stage_hook;
+	void _install_stage(const char* name) { if (this->_install_stage_hook) this->_install_stage_hook(name); }
 	rocksdb::Status _count_batch(const rocksdb::WriteBatch& batch, rocksdb::WriteBatch::Handler& h, rocksdb::WriteBatch::Handler& th);
 	// durable count S1: the single strip of the counter namespace for a batch this node did not build
 	rocksdb::Status _strip_received_batch(const rocksdb::WriteBatch& batch, rocksdb::WriteBatch& stripped,
@@ -1464,7 +1562,9 @@ public:
 	// directory (existing_files=false; refused if it exists) or the files a
 	// snapshot transfer just wrote there (existing_files=true). It always gets
 	// a new copy identity. NULL on failure (nothing left behind for a new dir).
-	storage_rocksdb* open_staging(const string& attempt, bool existing_files);
+	// carried_count >= 0: the live-key count the source stated for the received checkpoint (existing_files only);
+	// used, with no scan, only if the checkpoint's own counter confirms it (see open)
+	storage_rocksdb* open_staging(const string& attempt, bool existing_files, int64_t carried_count = -1);
 	// Create the EMPTY directory data_dir/staging-<attempt> (refused if it
 	// exists or is on another filesystem), for a transfer to write into.
 	int make_staging_dir(const string& attempt, string& path);

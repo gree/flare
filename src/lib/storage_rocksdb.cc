@@ -84,7 +84,14 @@ const char* const storage_rocksdb::kReplRebuiltFromSuspendedKey = "__flare_repl_
 const char* const storage_rocksdb::kCopyIdKey = "__flare_copy_id";
 const char* const storage_rocksdb::kReplPendingHistoryKey = "__flare_repl_pending_history";
 const char* const storage_rocksdb::kReplContinuedKey = "__flare_repl_continued";
-const char* const storage_rocksdb::kReplHandoverDoneKey = "__flare_repl_handover_done";
+// rc81 rollback compatibility: these two rows live in the flare_repl_meta family under a key
+// no text-protocol client can produce (a control byte), NOT in the data family. rc81 reads that
+// family only as per-key "<epoch>|<label>|<deleted>" rows and ignores a value that does not end in
+// "|1", so it never shows them as user keys. The old data-family names (__flare_repl_handover_done,
+// __flare_count_record) are NOT reserved: rc81 did not reserve them, so a value under either is a
+// user's and is kept and shown. No release tag ever wrote them as internal rows (only unreleased
+// development builds did).
+const char* const storage_rocksdb::kReplHandoverDoneKey = "\001flare.handover_done";
 const char* const storage_rocksdb::kReplContinuationKey = "__flare_repl_continuation";
 const char* const storage_rocksdb::kStandbyContinuationKey = "__flare_standby_continuation";
 const uint64_t storage_rocksdb::kContinuationGraceMs = 120000;
@@ -102,7 +109,10 @@ const char* const storage_rocksdb::kBulkPendingKey = "__flare_bulk_pending";
 const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_binding";
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
 const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
-const char* const storage_rocksdb::kCountRecordKey = "__flare_count_record";
+const char* const storage_rocksdb::kCountRecordKey = "\001flare.count_record";
+// rc81 rollback compatibility: the durable count is never armed by rc82 (see durable_count_arm)
+static bool g_allow_durable_count_arm = false;
+void storage_rocksdb::set_allow_durable_count_arm_for_test(bool on) { g_allow_durable_count_arm = on; }
 const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
@@ -160,6 +170,7 @@ storage_rocksdb::storage_rocksdb(
 	_generations_broken(false),
 	_repl_forward_applied(0),
 	_count_ops_stripped(0),
+	_open_skip_tomb_scan(false),
 	_dc_on(0),
 	_dc_armed(0),
 	_dc_exact(0),
@@ -200,6 +211,9 @@ storage_rocksdb::storage_rocksdb(
 	_lazy_expiry_delete(false),
 	_follow_generation(0),
 	_fence_gen(0),
+	_fence_retired(false),
+	_fence_activity_ms(0),
+	_fence_quiet_ms(60000),
 	_follow_paused(false),
 	_cursor_ticks(0),
 	_follow_wake_flag(false),
@@ -232,6 +246,7 @@ storage_rocksdb::storage_rocksdb(
 	pthread_rwlock_init(&this->_mutex_master_id, NULL);
 	pthread_mutex_init(&this->_mutex_rebuild_status, NULL);
 	pthread_mutex_init(&this->_mutex_wal_pin, NULL);
+	pthread_mutex_init(&this->_mutex_wal_tails, NULL);
 	pthread_mutex_init(&this->_mutex_switch_unresolved, NULL);
 	pthread_mutex_init(&this->_mutex_user_write_state, NULL);
 	pthread_mutex_init(&this->_mutex_blob_gc_last_error, NULL);
@@ -271,6 +286,7 @@ storage_rocksdb::~storage_rocksdb() {
 	pthread_rwlock_destroy(&this->_mutex_generations);
 	pthread_mutex_destroy(&this->_tomb_count_mutex);
 	pthread_mutex_destroy(&this->_tomb_live_mutex);
+	pthread_mutex_destroy(&this->_mutex_wal_tails);
 	pthread_mutex_destroy(&this->_mutex_wal_pin);
 	pthread_mutex_destroy(&this->_resync_failure_mutex);
 	pthread_mutex_destroy(&this->_mutex_blob_gc_last_error);
@@ -1251,7 +1267,7 @@ void storage_rocksdb::_write_count_record() {
 	if (!this->_count_exact) {
 		// the count is not known exact: no record, and none left behind that
 		// a later open could take for one
-		rocksdb::Status ds = this->_db->Delete(rocksdb::WriteOptions(), kCountRecordKey);
+		rocksdb::Status ds = this->_cf_meta != NULL ? this->_db->Delete(rocksdb::WriteOptions(), this->_cf_meta, kCountRecordKey) : rocksdb::Status::OK();
 		if (!ds.ok()) {
 			log_warning("count record: stale record not deleted (%s); its sequence no longer matches, the next open scans", ds.ToString().c_str());
 		}
@@ -1265,10 +1281,13 @@ void storage_rocksdb::_write_count_record() {
 	const uint64_t count = this->_curr_items.fetch();
 	string copy_id;
 	this->_db->Get(this->_read_options, kCopyIdKey, &copy_id);
+	if (this->_cf_meta == NULL) {
+		return;
+	}
 	std::ostringstream v;
 	v << count << " " << (seq + 1) << " " << copy_id;
 	rocksdb::WriteOptions wo;
-	rocksdb::Status s = this->_db->Put(wo, kCountRecordKey, v.str());
+	rocksdb::Status s = this->_db->Put(wo, this->_cf_meta, kCountRecordKey, v.str());
 	if (!s.ok()) {
 		log_warning("count record: not written (%s); the next open scans", s.ToString().c_str());
 	}
@@ -1279,7 +1298,7 @@ bool storage_rocksdb::_read_count_record(uint64_t& count) {
 		return false;
 	}
 	string v;
-	if (!this->_db->Get(this->_read_options, kCountRecordKey, &v).ok()) {
+	if (this->_cf_meta == NULL || !this->_db->Get(this->_read_options, this->_cf_meta, kCountRecordKey, &v).ok()) {
 		return false;
 	}
 	std::istringstream in(v);
@@ -1412,13 +1431,13 @@ bool storage_rocksdb::_truncate_flush_chunk(rocksdb::WriteBatch& chunk, int64_t&
  *	fault. 3: malformed, incomplete, poisoned, overflowed, negative or unreadable.
  *	Nothing here ever reports a count it has not validated.
  */
-int storage_rocksdb::_dc_read(uint64_t& n) {
+namespace {
+// the durable counter as a DB holds it (the reader of _dc_read, also used on a received checkpoint): 0 exact (n set),
+// 1 no state, 2 another copy's or format's state, 3 malformed/incomplete/poisoned
+int dc_read_counter(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf, const rocksdb::ReadOptions& ro, const string& copy_id, uint64_t& n) {
 	n = 0;
-	if (this->_db == NULL) {
-		return 3;
-	}
 	string st;
-	rocksdb::Status gs = this->_db->Get(this->_read_options, this->_cf_default, live_count::kCounterStateKey, &st);
+	rocksdb::Status gs = db->Get(ro, cf, live_count::kCounterStateKey, &st);
 	if (gs.IsNotFound()) {
 		return 1;
 	}
@@ -1439,17 +1458,17 @@ int storage_rocksdb::_dc_read(uint64_t& n) {
 		}
 		f.push_back(st.substr(at));
 	}
-	if (f[0] != "ready" || f[1] != "v1" || f[2] != boost::lexical_cast<string>(kLiveCountShards)) {
+	if (f[0] != "ready" || f[1] != "v1" || f[2] != boost::lexical_cast<string>(storage_rocksdb::kLiveCountShards)) {
 		return 2;		// another stage's state (backfilling, a newer format): scan
 	}
-	const string own = dc_copy_uuid(this->get_copy_id());
+	const string own = dc_copy_uuid(copy_id);
 	if (own.empty() || f[3] != own) {
 		return 2;
 	}
 	int64_t sum = 0;
-	for (int i = 0; i < kLiveCountShards; i++) {
+	for (int i = 0; i < storage_rocksdb::kLiveCountShards; i++) {
 		string v;
-		rocksdb::Status vs = this->_db->Get(this->_read_options, this->_cf_default, live_count_shard_key(i), &v);
+		rocksdb::Status vs = db->Get(ro, cf, storage_rocksdb::live_count_shard_key(i), &v);
 		int64_t x = 0;
 		if (!vs.ok() || !live_count::get_le64(rocksdb::Slice(v), &x) || x == live_count::kPoison) {
 			return 3;
@@ -1463,6 +1482,15 @@ int storage_rocksdb::_dc_read(uint64_t& n) {
 	}
 	n = static_cast<uint64_t>(sum);
 	return 0;
+}
+}	// anonymous namespace
+
+int storage_rocksdb::_dc_read(uint64_t& n) {
+	n = 0;
+	if (this->_db == NULL) {
+		return 3;
+	}
+	return dc_read_counter(this->_db, this->_cf_default, this->_read_options, this->get_copy_id(), n);
 }
 
 int storage_rocksdb::read_live_counter_for_test(uint64_t& n) {
@@ -1670,6 +1698,14 @@ string storage_rocksdb::durable_count_state() {
 }
 
 int storage_rocksdb::durable_count_arm(const string& token, string& result) {
+	// rc81 rollback compatibility: an armed copy carries a marker column family (rc81 cannot open
+	// it) and counter keys in the data family (rc81 lists them as user keys). rc82 never arms; the
+	// body below stays for the release that drops the rc81 rollback requirement.
+	if (!g_allow_durable_count_arm) {
+		result = "refused:rollback_compat";
+		log_notice("durable count: arm refused (rc81 rollback compatibility)%s", "");
+		return -1;
+	}
 	// v1:<floor>:<inventoryRev>:<hash>: the operator's word that the S1 gate passed
 	// (it proves a gate ran, not that the readers are capable: that proof is the CR status)
 	vector<string> f;
@@ -1905,7 +1941,7 @@ int storage_rocksdb::make_staging_dir(const string& attempt, string& path) {
 	return copy_fs::fsync_dir(this->_data_dir);
 }
 
-storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool existing_files) {
+storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool existing_files, int64_t carried_count) {
 	if (this->_staging || attempt.empty() || attempt.find('/') != string::npos) {
 		return NULL;
 	}
@@ -1933,7 +1969,13 @@ storage_rocksdb* storage_rocksdb::open_staging(const string& attempt, bool exist
 	s->set_blob_gc(this->_blob_gc);
 	s->_count_scan_fail_for_test = this->_staging_open_scan_fail_for_test;
 	this->_staging_open_scan_fail_for_test = false;
+	// the live-key count the source stated for the received checkpoint (only a received checkpoint has one); the
+	// open uses it only if the checkpoint's own counter confirms it, and then skips the received metadata family's
+	// tombstone scan, which adopt_history drops (as the standby's swap does)
+	s->_staging_carried_count = existing_files ? carried_count : -1;
+	s->_open_skip_tomb_scan = s->_staging_carried_count >= 0;
 	const int opened = s->open();
+	s->_open_skip_tomb_scan = false;
 	s->_count_scan_fail_for_test = false;
 	if (opened < 0) {
 		log_err("staging: the copy at [%s] does not open", path.c_str());
@@ -2442,11 +2484,20 @@ rocksdb::Status storage_rocksdb::_open_db(const string& path) {
 	}
 	// every DB handle (open, reopen, swap, staging switch, resets) starts
 	// with an exact live tombstone count: the counter is in memory only
+	if (this->_open_skip_tomb_scan) {
+		// a checkpoint being swapped in: its metadata family is the SOURCE's and is dropped and
+		// recreated empty by the swap (which then sets the exact count, 0); scanning it (one row per
+		// key, ~72M rows) would count what is about to be discarded
+		this->_tomb_set(0, false, "metadata family of a received checkpoint, replaced by the swap");
+		return rocksdb::Status::OK();
+	}
 	this->_seed_repl_tombstones_by_scan(has_meta ? "open" : "open (new metadata family)");
 	return rocksdb::Status::OK();
 }
 
 void storage_rocksdb::_close_db() {
+	// kept WAL iterators belong to the handle: gone before it
+	this->_wal_tail_drop_all();
 	__atomic_store_n(&this->_user_write_known_db, static_cast<rocksdb::DB*>(NULL), __ATOMIC_RELEASE);
 	if (this->_db != NULL) {
 		// the live count describes this copy: unknown until the next seed
@@ -2573,6 +2624,19 @@ int storage_rocksdb::open() {
 		struct stat rst;
 		const bool restored = !this->_staging && stat(restored_marker.c_str(), &rst) == 0;
 		if (this->_staging) {
+			// COUNT CARRIED WITH THE SNAPSHOT (the staged rebuild's): confirmed only while the checkpoint's own
+			// durable counter - written in the same batches as the data, so exact for this very sequence - names
+			// the checkpoint's copy (the SOURCE's key, read before the new identity replaces it) and equals the
+			// stated count. Anything else (none, no counter, another format, another number) scans, as before.
+			if (this->_staging_carried_count >= 0) {
+				uint64_t cp_n = 0;
+				if (has_key && dc_read_counter(this->_db, this->_cf_default, this->_read_options, v, cp_n) == 0
+						&& cp_n == static_cast<uint64_t>(this->_staging_carried_count)) {
+					this->_staging_carried_ok = true;
+				} else {
+					log_notice("staging open: the count carried with the snapshot (%lld) is not confirmed by the checkpoint's own counter -> scanning", (long long)this->_staging_carried_count);
+				}
+			}
 			// a staging copy is always a different copy (received checkpoint
 			// files carry the SOURCE's key and no COPY_ID file)
 			if (this->new_copy_identity("staging copy") < 0) {
@@ -2627,7 +2691,24 @@ int storage_rocksdb::open() {
 	// scan; on a node the operator armed the copy then becomes `ready` (the
 	// blocking Stage 1 backfill, once). See _dc_seed and docs/durable-key-count-s2.md.
 	this->_dc_load_armed_file();
-	this->_dc_seed("open", true);
+	if (this->_staging && this->_staging_carried_ok) {
+		// the keys are the checkpoint's and the reserved/identity writes are outside the count: the count now is the
+		// count at the checkpoint. The counter state, which names the source's copy, is replaced by one bound to
+		// THIS copy (a later open and the copy switch trust it); the source's is never trusted without this proof.
+		const uint64_t exact = static_cast<uint64_t>(this->_staging_carried_count);
+		this->_curr_items.sub(this->_curr_items.fetch());
+		if (exact > 0) this->_curr_items.add(exact);
+		this->_count_exact = true;
+		__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+		log_notice("curr_items: counts from the snapshot: %llu live key(s), no scan", (unsigned long long)exact);
+		if (this->durable_count_armed()) {
+			this->_dc_install(exact, "staging copy, count carried with the snapshot");
+		} else {
+			this->_dc_drop_namespace("staging copy of a node that keeps no counter");
+		}
+	} else {
+		this->_dc_seed("open", true);
+	}
 
 	if (!this->_staging) {
 		this->_quarantined = this->_quarantined_now();
@@ -4141,7 +4222,7 @@ bool storage_rocksdb::get_pending_history(pending_history& out) {
 }
 
 int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci) {
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci, bool legacy_form) {
 	if (this->_staging) {
 		result = "refused:not_live";
 		return -1;
@@ -4155,6 +4236,14 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	do {
+		if (legacy_form) {
+			// the operator's old-form operation decides again under the lock it changes state with
+			const string refusal = this->_history_legacy_gate_locked();
+			if (!refusal.empty()) {
+				result = refusal;
+				break;
+			}
+		}
 		if (this->_db == NULL) {
 			result = "refused:not_live";
 			break;
@@ -4234,7 +4323,7 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 	return r;
 }
 
-int storage_rocksdb::history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result) {
+int storage_rocksdb::history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result, bool legacy_form) {
 	if (this->_staging) {
 		result = "refused:not_live";
 		return -1;
@@ -4242,6 +4331,13 @@ int storage_rocksdb::history_replica_prepare(const pending_history& in, const st
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	do {
+		if (legacy_form) {
+			const string refusal = this->_history_legacy_gate_locked();
+			if (!refusal.empty()) {
+				result = refusal;
+				break;
+			}
+		}
 		if (this->_db == NULL) {
 			result = "refused:not_live";
 			break;
@@ -4417,7 +4513,7 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		}
 		b.Delete(kReplPendingHistoryKey);
 		if (p.gen != 0) {
-			b.Put(kReplHandoverDoneKey, "v1 " + p.hid + " " + boost::lexical_cast<string>(p.gen) + " committed " + p.to_epoch);
+			b.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + p.hid + " " + boost::lexical_cast<string>(p.gen) + " committed " + p.to_epoch);
 		}
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
@@ -4538,7 +4634,7 @@ void storage_rocksdb::continuation_observe_source_epoch(const string& server_epo
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 }
 
-int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string& result) {
+int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string& result, bool legacy_form) {
 	if (map_version == 0) {
 		result = "refused:version";
 		return -1;
@@ -4546,7 +4642,10 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	pending_history p;
-	if (this->_read_pending_locked(p) != pending_present || p.hid != hid) {
+	const string legacy_refusal = legacy_form ? this->_history_legacy_gate_locked() : string();
+	if (!legacy_refusal.empty()) {
+		result = legacy_refusal;
+	} else if (this->_read_pending_locked(p) != pending_present || p.hid != hid) {
 		result = "refused:no_pending";
 	} else if (p.phase != "sealed") {
 		result = "refused:not_sealed";
@@ -4795,14 +4894,17 @@ int storage_rocksdb::history_on_promotion(int partition, const string& own_key, 
 	return -1;
 }
 
-int storage_rocksdb::history_discard(const string& hid, const string& why, string& result) {
+int storage_rocksdb::history_discard(const string& hid, const string& why, string& result, bool legacy_form) {
 	// decided only under the lock, from a read that tells absence from an
 	// error (review of ef2f35a, P2)
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	pending_history now_p;
-	const pending_read pr = this->_read_pending_locked(now_p);
-	if (pr == pending_absent) {
+	const string legacy_refusal = legacy_form ? this->_history_legacy_gate_locked() : string();
+	const pending_read pr = legacy_refusal.empty() ? this->_read_pending_locked(now_p) : pending_error;
+	if (!legacy_refusal.empty()) {
+		result = legacy_refusal;
+	} else if (pr == pending_absent) {
 		result = "already";
 		r = 0;
 	} else if (pr == pending_error) {
@@ -4817,7 +4919,7 @@ int storage_rocksdb::history_discard(const string& hid, const string& why, strin
 		if (now_p.gen != 0) {
 			rocksdb::WriteBatch db_;
 			db_.Delete(kReplPendingHistoryKey);
-			db_.Put(kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
+			db_.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
 			st = this->_db->Write(wo, &db_);
 		} else {
 			st = this->_db->Delete(wo, kReplPendingHistoryKey);
@@ -5125,6 +5227,8 @@ struct archived_wal {
 }	// anonymous namespace
 
 int storage_rocksdb::wal_pin_tick(uint64_t now_ms) {
+	// idle kept WAL tail iterators pin WAL files: release them on time
+	this->_wal_tail_sweep();
 	if (this->_staging) {
 		return 0;
 	}
@@ -5392,10 +5496,42 @@ namespace {
 	}
 }
 
+int storage_rocksdb::read_checkpoint_count(const string& checkpoint_dir, uint64_t& n) {
+	n = 0;
+	rocksdb::DB* probe = NULL;
+	rocksdb::Options probe_options = this->_options;
+	probe_options.create_if_missing = false;
+	vector<rocksdb::ColumnFamilyHandle*> handles;
+	rocksdb::Status ps = open_read_only_all_cfs(probe_options, checkpoint_dir, &probe, handles);
+	if (!ps.ok() || handles.empty()) {
+		log_notice("snapshot checkpoint count not stated: the checkpoint could not be opened read-only (%s)", ps.ToString().c_str());
+		if (probe != NULL) {
+			close_read_only(probe, handles);
+		}
+		return -1;
+	}
+	// handles[0] is the default family (ListColumnFamilies lists it first)
+	string copy_id;
+	int rc = -1;
+	if (probe->Get(rocksdb::ReadOptions(), handles[0], kCopyIdKey, &copy_id).ok() && !copy_id.empty()) {
+		const int rs = dc_read_counter(probe, handles[0], rocksdb::ReadOptions(), copy_id, n);
+		if (rs == 0) {
+			rc = 0;
+		} else {
+			log_notice("snapshot checkpoint count not stated: the checkpoint's durable counter is not usable (state %d)", rs);
+		}
+	} else {
+		log_notice("snapshot checkpoint count not stated: the checkpoint carries no copy identity", 0);
+	}
+	close_read_only(probe, handles);
+	return rc;
+}
+
 int storage_rocksdb::verify_staged_snapshot(const string& staging_dir, string* epoch_out, string* master_id_out) {
 	if (this->_refuse_if_switch_unresolved("verify_staged_snapshot")) {
 		return -1;
 	}
+	this->_install_stage("verify");
 	// STRUCTURAL VERIFICATION before the point of no return: open the staged
 	// checkpoint read-only (parses MANIFEST + replays its WAL) and touch one
 	// key. The per-file CRC in the transfer protocol catches transport
@@ -5444,24 +5580,25 @@ int storage_rocksdb::verify_staged_snapshot(const string& staging_dir, string* e
 	return 0;
 }
 
-int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
+int storage_rocksdb::swap_in_snapshot(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id, int64_t carried_count) {
 	if (this->_refuse_if_switch_unresolved("swap_in_snapshot")) {
 		return -1;
 	}
 	if (this->verify_staged_snapshot(staging_dir) < 0) {
 		return -1;
 	}
-	return this->_swap_in_verified(staging_dir, checkpoint_seq, seed, hold_for_tail, expect_restore_id);
+	return this->_swap_in_verified(staging_dir, checkpoint_seq, seed, hold_for_tail, expect_restore_id, carried_count);
 }
 
-int storage_rocksdb::commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq) {
+int storage_rocksdb::commit_staged_snapshot(const string& staging_dir, uint64_t checkpoint_seq, int64_t carried_count) {
 	if (this->_refuse_if_switch_unresolved("commit_staged_snapshot")) {
 		return -1;
 	}
-	return this->_swap_in_verified(staging_dir, checkpoint_seq, false, false, string());
+	return this->_swap_in_verified(staging_dir, checkpoint_seq, false, false, string(), carried_count);
 }
 
-int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id) {
+int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t checkpoint_seq, bool seed, bool hold_for_tail, const string& expect_restore_id, int64_t carried_count) {
+	this->_install_stage("restore");
 	// Exclusive access for the whole swap: writers/readers take the
 	// wholelock in read mode, so a write lock parks every op while the DB
 	// handle is torn down and rebuilt. The node is a Prepare slave during
@@ -5543,7 +5680,9 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 			// reconstruction will retry with a full dump.
 		}
 
+		this->_open_skip_tomb_scan = true;
 		rocksdb::Status status = this->_open_db(this->_data_path);
+		this->_open_skip_tomb_scan = false;
 		if (!status.ok()) {
 			log_err("swap_in_snapshot: reopen failed: %s", status.ToString().c_str());
 			this->_db = NULL;
@@ -5560,6 +5699,25 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 				pthread_rwlock_wrlock(&this->_mutex_master_id);
 				this->_master_id = value;
 				pthread_rwlock_unlock(&this->_mutex_master_id);
+			}
+		}
+
+		// COUNT CARRIED WITH THE SNAPSHOT: the source states the live-key count that holds at the
+		// checkpoint's sequence. It is used (no scan) only while the checkpoint's own durable counter
+		// - written in the same batches as the data, so exact for this very sequence - names the
+		// checkpoint's copy and equals it. Read here, BEFORE the restore batch below deletes the
+		// source's counter namespace. Anything else (none sent, no counter, another format, a
+		// different number) scans, as before.
+		bool carried_ok = false;
+		if (carried_count >= 0) {
+			string cp_copy_id;
+			uint64_t cp_n = 0;
+			if (this->_db->Get(this->_read_options, kCopyIdKey, &cp_copy_id).ok() && !cp_copy_id.empty()
+					&& dc_read_counter(this->_db, this->_cf_default, this->_read_options, cp_copy_id, cp_n) == 0
+					&& cp_n == static_cast<uint64_t>(carried_count)) {
+				carried_ok = true;
+			} else {
+				log_notice("snapshot install: the count carried with the snapshot (%lld) is not confirmed by the checkpoint's own counter -> scanning", (long long)carried_count);
 			}
 		}
 
@@ -5764,8 +5922,20 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 		// is written from THIS scan once its identity is settled (below).
 		uint64_t swap_exact = 0;
 		bool swap_scanned = false;
-		{
+		if (carried_ok) {
+			// the keys of this copy are the checkpoint's, and the metadata/identity writes of the restore batch
+			// are reserved keys, outside the count: the count at the checkpoint is the count now
+			const uint64_t exact = static_cast<uint64_t>(carried_count);
+			this->_curr_items.sub(this->_curr_items.fetch());
+			if (exact > 0) this->_curr_items.add(exact);
+			swap_scanned = true;
+			swap_exact = exact;
+			this->_count_exact = true;
+			__atomic_store_n(&this->_dc_exact, 1, __ATOMIC_RELEASE);
+			log_notice("curr_items: counts from the snapshot: %llu live key(s), no scan", (unsigned long long)exact);
+		} else {
 			uint64_t exact = 0;
+			this->_install_stage("count");
 			this->_dc_scans.incr();
 			swap_scanned = this->_count_live_keys(exact);
 			this->_curr_items.sub(this->_curr_items.fetch());
@@ -5775,6 +5945,8 @@ int storage_rocksdb::_swap_in_verified(const string& staging_dir, uint64_t check
 			__atomic_store_n(&this->_dc_exact, swap_scanned ? 1 : 0, __ATOMIC_RELEASE);
 			if (!swap_scanned) {
 				log_warning("snapshot install: the exact key scan failed -> count 0, not exact; no count record at close", 0);
+			} else {
+				log_notice("curr_items: snapshot install scanned every key: %llu live key(s)", (unsigned long long)exact);
 			}
 		}
 
@@ -7609,7 +7781,7 @@ uint64_t storage_rocksdb::get_latest_sequence_number() {
 
 int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
 		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through,
-		uint64_t max_batch_bytes, wal_read_stats* stats) {
+		uint64_t max_batch_bytes, wal_read_stats* stats, bool tail_reuse) {
 	if (more != NULL) {
 		*more = false;
 	}
@@ -7627,20 +7799,63 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 	if (this->_db == NULL) {
 		return -1;
 	}
-	// Use RocksDB's GetUpdatesSince for WAL-based replication
-	std::unique_ptr<rocksdb::TransactionLogIterator> iter;
-	rocksdb::Status status = this->_db->GetUpdatesSince(seq_number, &iter);
+	return this->_get_updates_since_locked(seq_number, updates, max_batches, max_bytes, more, applied_through,
+		max_batch_bytes, stats, tail_reuse && applied_through == seq_number && seq_number > 0);
+}
 
-	if (!status.ok()) {
-		if (status.IsNotFound()) {
-			log_warning("LSN %llu not found (purged from WAL)", seq_number);
-			return ERR_LSN_PURGED;
+// get_updates_since with the whole-lock held for read and _db set.
+// reuse: try a kept tail iterator first (see get_updates_since).
+int storage_rocksdb::_get_updates_since_locked(uint64_t seq_number, vector<pair<uint64_t, rocksdb::WriteBatch>>& updates,
+		uint64_t max_batches, uint64_t max_bytes, bool* more, uint64_t applied_through,
+		uint64_t max_batch_bytes, wal_read_stats* stats, bool reuse) {
+	std::unique_ptr<rocksdb::TransactionLogIterator> iter;
+	bool reused = false;
+	if (reuse) {
+		wal_tail kept;
+		if (this->_wal_tail_take(seq_number, kept)) {
+			reused = true;
+			iter = std::move(kept.it);
+			if (!kept.pending) {
+				// it stood at the end of what it read: go on from there
+				iter->Next();
+			}
 		}
-		log_err("GetUpdatesSince failed: %s", status.ToString().c_str());
-		return ERR_LSN_INVALID;
+	}
+	if (!reused) {
+		// Use RocksDB's GetUpdatesSince for WAL-based replication
+		rocksdb::Status status = this->_db->GetUpdatesSince(seq_number, &iter);
+
+		if (!status.ok()) {
+			if (status.IsNotFound()) {
+				log_warning("LSN %llu not found (purged from WAL)", seq_number);
+				return ERR_LSN_PURGED;
+			}
+			log_err("GetUpdatesSince failed: %s", status.ToString().c_str());
+			return ERR_LSN_INVALID;
+		}
+		if (reuse) {
+			__atomic_add_fetch(&this->_wal_tail_fresh, 1, __ATOMIC_RELAXED);
+		}
 	}
 
+	// the last sequence the iterator passed (returned or skipped) and whether it stands on a batch not taken
+	uint64_t through = 0;
+	bool pending = false;
+	bool first_seen = false;
+	bool mismatch = false;
+	bool keep = true;
 	uint64_t bytes = 0;
+	// A kept iterator may stop short of the end of the log (its reader pauses
+	// at the end of the part of the file it had read, and goes on at its next
+	// step): what the log held when the read began is the target, and the
+	// iterator is stepped on until it is reached (a few times at most).
+	const uint64_t target = reused ? this->_db->GetLatestSequenceNumber() : 0;
+	if (reused) {
+		through = seq_number;
+	}
+	int stalled = 0;
+	for (;;) {
+	const uint64_t through_before = through;
 	while (iter->Valid()) {
 		if ((max_batches > 0 && updates.size() >= max_batches)
 				|| (max_bytes > 0 && bytes >= max_bytes)) {
@@ -7650,9 +7865,19 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 			if (more != NULL) {
 				*more = true;
 			}
+			pending = through > 0;
 			break;
 		}
 		rocksdb::BatchResult batch = iter->GetBatch();
+		if (reused && !first_seen) {
+			// a kept iterator goes on from the position it was asked for: its
+			// first batch is the very next one, or it is not trusted
+			first_seen = true;
+			if (batch.sequence != applied_through + 1) {
+				mismatch = true;
+				break;
+			}
+		}
 		// A batch whose last sequence is at or before applied_through is one
 		// the reader already holds: skip it without spending the bounds on
 		// it. pf-dev 2026-10-14: a 26.8 MB batch at the follower's position
@@ -7660,6 +7885,7 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 		// it was ever sent.
 		if (applied_through > 0
 				&& batch.sequence + batch.writeBatchPtr->Count() <= applied_through + 1) {
+			through = batch.sequence + batch.writeBatchPtr->Count() - 1;
 			iter->Next();
 			continue;
 		}
@@ -7673,6 +7899,9 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 			if (more != NULL) {
 				*more = true;
 			}
+			// the iterator handed this batch over (GetBatch gives it up once):
+			// it cannot give it again, so this iterator is not kept
+			keep = false;
 			break;
 		}
 		if (stats != NULL && bytes + batch_bytes > stats->peak_held_bytes) {
@@ -7687,8 +7916,18 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 		bytes += batch_bytes;
 		// Take the batch the iterator materialised by move (it is ours: GetBatch
 		// hands over its unique_ptr), so no second copy of it is made.
+		const uint64_t batch_last = batch.sequence + batch.writeBatchPtr->Count() - 1;
 		updates.push_back(std::make_pair(batch.sequence, std::move(*batch.writeBatchPtr)));
+		through = batch_last;
 		iter->Next();
+	}
+	// stepped on while each step brings something; two that bring nothing end it
+	stalled = through == through_before ? stalled + 1 : 0;
+	if (!(reused && !pending && !mismatch && through < target && stalled < 2
+			&& (iter->status().ok() || iter->status().IsTryAgain()))) {
+		break;
+	}
+	iter->Next();
 	}
 
 	// The loop also ends when the iterator cannot go on: a hole in the
@@ -7701,6 +7940,28 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 	// request would only run into the same hole, and a caller that passes no
 	// `more` (the snapshot push tail) could not tell a short slice from the
 	// complete one. Nothing read is kept on this return path.
+	if (reused) {
+		// A kept iterator is only ever a shortcut: one that ended in an error,
+		// or stopped short of what the log held when the read began (the WAL
+		// switched files, and it holds the files it was made with), is not believed; the read
+		// is made again with a fresh iterator, as without reuse.
+		const bool bad = mismatch || !iter->Valid() && !iter->status().ok() && !iter->status().IsTryAgain();
+		const bool stale = !pending && keep && !mismatch && through < target;
+		if (bad || stale) {
+			updates.clear();
+			if (more != NULL) {
+				*more = false;
+			}
+			if (stats != NULL) {
+				stats->kept_bytes = 0;
+			}
+			iter.reset();
+			return this->_get_updates_since_locked(seq_number, updates, max_batches, max_bytes, more, applied_through,
+				max_batch_bytes, stats, false);
+		}
+		__atomic_add_fetch(&this->_wal_tail_reused, 1, __ATOMIC_RELAXED);
+	}
+
 	if (!iter->Valid()) {
 		const rocksdb::Status end = iter->status();
 		// TryAgain ("Create a new iterator to fetch the new tail") is how RocksDB
@@ -7725,7 +7986,86 @@ int storage_rocksdb::get_updates_since(uint64_t seq_number, vector<pair<uint64_t
 	if (stats != NULL) {
 		stats->kept_bytes = bytes;
 	}
+	if (reuse && keep && through > 0 && (pending || !iter->Valid())) {
+		// keep the iterator for the next poll of this follower (a valid one that
+		// is not pending cannot occur here: the loop only ends on a bound, an
+		// invalid iterator or a return)
+		wal_tail t;
+		t.it = std::move(iter);
+		t.through = through;
+		t.pending = pending;
+		this->_wal_tail_put(t);
+	}
 	return 0;
+}
+
+namespace {
+uint64_t wal_tail_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+}
+
+// take the kept iterator that stands at `through` (the caller owns it until it
+// puts it back); idle ones are dropped here
+bool storage_rocksdb::_wal_tail_take(uint64_t through, wal_tail& out) {
+	const uint64_t now = wal_tail_now_ms();
+	bool found = false;
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	for (size_t i = 0; i < this->_wal_tails.size();) {
+		if (now > this->_wal_tails[i].used_ms + this->_wal_tail_idle_ms) {
+			this->_wal_tails.erase(this->_wal_tails.begin() + i);
+			continue;
+		}
+		if (!found && this->_wal_tails[i].through == through) {
+			out.it = std::move(this->_wal_tails[i].it);
+			out.through = this->_wal_tails[i].through;
+			out.pending = this->_wal_tails[i].pending;
+			this->_wal_tails.erase(this->_wal_tails.begin() + i);
+			found = true;
+			continue;
+		}
+		i++;
+	}
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
+	return found;
+}
+
+void storage_rocksdb::_wal_tail_put(wal_tail& t) {
+	t.used_ms = wal_tail_now_ms();
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	if (this->_wal_tails.size() >= wal_tail_max) {
+		this->_wal_tails.erase(this->_wal_tails.begin());	// the oldest
+	}
+	this->_wal_tails.push_back(std::move(t));
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
+}
+
+// release the kept iterators idle past the limit, whether or not a poll comes.
+// Takes only _mutex_wal_tails (a leaf lock: no wholelock, no DB call), and an
+// iterator a read is using is not in the list (take moved it out), so none is
+// destroyed under a reader.
+size_t storage_rocksdb::_wal_tail_sweep() {
+	const uint64_t now = wal_tail_now_ms();
+	size_t dropped = 0;
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	for (size_t i = 0; i < this->_wal_tails.size();) {
+		if (now > this->_wal_tails[i].used_ms + this->_wal_tail_idle_ms) {
+			this->_wal_tails.erase(this->_wal_tails.begin() + i);
+			dropped++;
+			continue;
+		}
+		i++;
+	}
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
+	return dropped;
+}
+
+void storage_rocksdb::_wal_tail_drop_all() {
+	pthread_mutex_lock(&this->_mutex_wal_tails);
+	this->_wal_tails.clear();
+	pthread_mutex_unlock(&this->_mutex_wal_tails);
 }
 
 namespace {

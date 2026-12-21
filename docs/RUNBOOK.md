@@ -1278,6 +1278,68 @@ the standby pulls over that connection.
    `allow_from`, `cluster_id`, the standby is down).
 4. To stop: `dial: []` (the connection closes at once; the pods are not touched).
 
+### Watch a standby seed: how far, how fast, how long {#standby-seed-progress}
+
+A first seed of a large copy takes hours and then a load of its own (verify,
+restore, the curr_items scan). Both sides say where it is
+(docs/WAL_STANDBY_FOLLOW.md §6 and §8).
+
+On the **master** (per standby, labels `partition`, `follower`; the live gauges
+are 0 when no transfer is running):
+
+The serve reads every file **twice**, both reads charged to the same bandwidth
+limit: first a CRC pass over the whole file (nothing is sent; `_checked_bytes`
+moves), then the stream (`_sent_bytes`, bytes written to the standby, moves).
+So the work is `checked + sent` out of `2 x total`. `_sent_bytes` alone is flat
+during every file's CRC pass; do not read a flat `_sent_bytes` as a stall.
+
+```promql
+# bytes/s of work of the transfer now (snapshot_bytes_total only grows when a transfer ENDS: not for this)
+deriv((flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)[2m:])
+
+# percent done
+100 * (flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)
+  / (2 * (flare_node_external_follower_snapshot_total_bytes > 0))
+
+# seconds left at the rate of the last 5 minutes
+(2 * flare_node_external_follower_snapshot_total_bytes
+  - flare_node_external_follower_snapshot_checked_bytes - flare_node_external_follower_snapshot_sent_bytes)
+  / (deriv((flare_node_external_follower_snapshot_checked_bytes + flare_node_external_follower_snapshot_sent_bytes)[5m:]) > 0)
+
+# running for
+time() - (flare_node_external_follower_snapshot_started_seconds > 0)
+```
+
+Use `deriv` (or `rate` with a window of several scrapes) on the `checked + sent` sum (a subquery, as above):
+it goes back to 0 when a transfer ends, so a `rate()` over a window that
+contains the end reads a reset as a counter would. `snapshot_active` (node
+level) is 1 while a serve runs.
+
+On the **standby**: `grep seed_ <data_dir>/STANDBY_STATUS` (or the `standby
+partition=N` log line) prints the stage and the numbers:
+
+```
+seed_stage=transfer seed_received_bytes=1048576000 seed_total_bytes=2097152000 seed_percent=50 seed_rate_mb_s=10.0 seed_eta_seconds=100
+```
+
+`seed_rate_mb_s` is over the last minute and `seed_eta_seconds` the time the
+transfer still needs at that rate. The standby sees only the stream: it does
+not see the master's CRC passes, so its rate is the stream rate over a window
+that also holds those pauses, and the ETA is an estimate only (it reads the
+bytes still to receive, not the master's remaining CRC reads; use the master's
+`checked + sent` of 2 x total above for the work as a whole) (-1 = unknown, for example a master that
+predates the size in the header: `seed_total_bytes=0`). After `transfer` the
+stage moves `verify` → `restore` → `count` → `follow-catchup` → `none`. A long
+`count` is the curr_items scan of the installed copy, not a hang: look at
+`seed_stage_started_unix`. The same on the standby host's textfile metrics:
+`flare_standby_seed_received_bytes`, `flare_standby_seed_total_bytes`,
+`flare_standby_seed_stage{stage="…"}`:
+
+```promql
+rate(flare_standby_seed_received_bytes[5m])
+(flare_standby_seed_total_bytes - flare_standby_seed_received_bytes) / rate(flare_standby_seed_received_bytes[5m])
+```
+
 ### A WAL standby is held (HOLD_COPY): `FlareStandbyHoldCopy` (critical) {#standby-hold}
 
 The external standby (docs/WAL_STANDBY_FOLLOW.md §4) is the last copy of the
@@ -1321,11 +1383,21 @@ decide. The RPO is growing (`flare_standby_rpo_estimate_seconds`).
 4. Verify: `STANDBY_STATUS` `phase=following`, `hold=0`, `lag_lsn` shrinking, and
    `snapshots`/`seed_count` up by one.
 
-A first seed that was interrupted (the standby was restarted while its first
-snapshot was running) also holds, with the reason `interrupted_snapshot` and an
-empty or partial copy: nothing is lost by resetting it. A directory that is
-meant to start from nothing (a new standby host) has to be empty INCLUDING
-`STANDBY_LATCH`: with no latch and an empty copy the first seed is automatic.
+A restart during the FIRST seed (a new directory, the first snapshot still
+running, e.g. to change the bandwidth) does not hold: no copy of that directory
+was ever proven, so the standby takes the seed again by itself (log `the first
+seed is resumed on its own`, reason `first_seed_resume`). After the first proven
+seed (`STANDBY_PROVEN`) a restart in the middle of a later re-seed still holds,
+with the reason `interrupted_snapshot`, until you reset it. Only a latch
+written by the directory's own first seed (`origin first_seed`) can mean "never
+proven"; a proof file that cannot be read (not just absent), a latch back-filled
+for a directory that already had a state (`origin backfill`, or a latch lost
+while `STANDBY_STATE` says seeding) all hold. A directory whose
+latch was written by an older build (`FLARE_STANDBY_LATCH 1`) is not known to be
+unproven, so its interrupted first seed holds too: reset it (nothing is lost:
+the copy is empty or partial). A directory that is meant to start from nothing
+(a new standby host) has to be empty INCLUDING `STANDBY_LATCH` and
+`STANDBY_PROVEN`: with no latch and an empty copy the first seed is automatic.
 
 **Planned switches are not supposed to hold the standby.** A demoted master
 keeps its connection to the standby and hands over the rest of its WAL (the
@@ -1352,6 +1424,62 @@ Other standby alerts (examples in docs/WAL_STANDBY_FOLLOW.md §8.2):
 progress for longer than the RPO budget: the master is unreachable, the route or
 `allow_from`/`cluster_id` changed, or the follower is down: nothing is held, it
 retries), `FlareStandbyLagging` (warning: slower than the writes).
+
+### Upgrade an external standby to a new release {#standby-upgrade}
+
+A following standby (`flared --wal-standby-follow`, docs/WAL_STANDBY_FOLLOW.md) is
+upgraded in place. It continues from its durable cursor: **no snapshot is taken
+and nothing is held**, because what it keeps on disk is read the same way by the
+new release. Compatibility checked against `v0.1.0-rc81` (suite
+`wal-standby-upgrade` runs it under write load):
+
+| On disk | rc81 -> this release | this release -> rc81 |
+|---|---|---|
+| `STANDBY_STATE` (`FLARE_STANDBY 1`), `STANDBY_HOLD`, `STANDBY_RESET_REQUEST`, `STANDBY_RESET_LOG`, `STANDBY_STATUS`/`STANDBY_METRICS` | same format, read as before | same format |
+| `STANDBY_LATCH` (`FLARE_STANDBY_LATCH 1`) | same format | same format (a release that writes format 2 is read by rc81 as a latch that exists: it never seeds by itself, a following copy continues) |
+| the database (RocksDB) and its cursor, epoch, master id and incarnation keys | opened as is; no column family or key is added unless the durable count is armed (`DURABLE_COUNT_ARMED`, never set by a standby). A clean stop writes one reserved key `__flare_count_record` | **not accepted without a reset**: rc81 does not know that key (it shows as a user key in a dump and in the count), and a directory whose durable count was armed (count marker column family) is refused at open |
+| the conf (`standby.conf`) | no option removed or renamed | accepted |
+
+**Procedure** (one host at a time; the masters are upgraded first, the standbys
+after, and a master of the new release serves an rc81 standby as before):
+
+1. Check it is healthy first: `STANDBY_STATUS` of every partition `phase=following`,
+   `hold=0`, `lag_lsn` small. Note `seed_count` (also in `STANDBY_STATE`) and the
+   `cursor`.
+2. Install the new package (`apt install ./flare-standby_<version>_amd64.deb`). The
+   package restarts the active units itself (`systemctl try-restart`: SIGTERM, up to
+   `TimeoutStopSec` 60 s, then the new binary with the same conf and data
+   directories). Without a package: stop the process (SIGTERM, wait for it to
+   exit), replace the binary, start it with the same conf. Never `kill -9`
+   and never delete or edit any file in the data directory.
+3. Check, within a minute or two: `STANDBY_STATUS` `phase=following` and `hold=0`
+   for every partition, `cursor` at or above the one noted and moving, `lag_lsn`
+   back to what it was, **`seed_count` unchanged** and no `seed from` line in the
+   journal since the restart, the master's
+   `flare_node_external_follower_snapshots_total` for this standby unchanged.
+4. Do not reset (`--wal-standby-reset`) a standby that continues: it replaces a good copy.
+
+**If it holds** (`STANDBY_STATUS hold=1`, `STANDBY_HOLD` has the reason): follow
+[the hold procedure](#standby-hold). A following standby never needs a new snapshot
+for an upgrade, of any release. The one case that holds is **a directory written by
+rc81 (or older) that is still in its first seed** (`phase=seeding`): its latch is the
+old format, which cannot show that no copy was ever proven there, so it holds with
+`interrupted_snapshot` (fail closed). It happens once, on the upgrade from rc81: wait
+for the seed to finish before upgrading (`phase=following`), or accept the one reset,
+which loses nothing because the copy is empty or partial. From rc82 on, the latch
+records that it was written by the directory's own first seed, and a restart or an
+upgrade during the first seed takes the seed again by itself (no hold, no reset).
+A directory that does not continue for any
+other reason is a finding: keep the directory, do not reset, report it with
+`STANDBY_STATE`, `STANDBY_HOLD` and the journal.
+
+**Downgrade.** Going back to an older release (rc81 or earlier) after the new one
+has run is **not supported on the same directory**: the old release does not know
+the keys and column families of the new one (table above). Downgrade means a new
+seed: stop the follower, move the data directory aside (keep it until the new copy
+is proven), start the old release on an empty directory (the first seed is automatic
+when `STANDBY_LATCH` is absent too) or use `--wal-standby-reset`. Keep the old
+`.deb` of the release you may need to go back to.
 
 ### FlareBackupStale (warning) {#backup-stale}
 
@@ -1488,6 +1616,57 @@ still holds, so this cannot be checked beforehand.
 **Rollback**, reverse order: `replFollowEnabled: false` (wait for
 `repl_follow_enabled: 1 -> 0` on every pod), then
 `replIdentityForward: false`. Data stays as it is; nothing is rebuilt.
+
+## FlareConnectionLimitReached (warning) {#connection-limit}
+
+flared keeps one thread per connection, up to `max-connection` (default 8192;
+until rc82 it was 128). A new connection beyond the limit — a client, a probe,
+the operator — is closed at once, logged as `too many connections [N] ->
+closing socket` and counted in `flare_node_connections_refused_total`. The
+alert fires when that counter rose in 5 minutes while the connections open
+(`memcached_current_connections`) are above 80 % of the limit
+(`flare_node_max_connection`).
+
+The usual cause is idle connections that are not closed: the pods of a client
+deployment that were deleted in a rollout leave half-open sockets that flared
+holds until its idle timeout (`net_read_timeout`, 600 s, or
+`spec.rocksdb.clientIdleTimeoutSeconds`). A production cluster ran out of 128
+on four pods for about 20 minutes that way.
+
+- Look at who holds them: `ss -tn state established '( sport = :12121 )'` in
+  the pod, grouped by peer address.
+- Shorten `spec.rocksdb.clientIdleTimeoutSeconds` (see
+  [the cordon move](#cordon-move)), or raise
+  `spec.rocksdb.maxConnection`. Both apply by SIGHUP, no pod restart.
+- `backLog` (the listen queue, default 8192) is read at start only: it takes
+  effect when the pod restarts. The kernel caps it at `net.core.somaxconn`.
+
+**What a connection costs** (measured, local flared with RocksDB, stack-size
+128 KiB, 8192 idle connections held): 8203 threads, resident memory 34 MB ->
+149 MB (about 14 KB a connection), 8205 descriptors, the host's available
+memory down 376 MB (resident 115 MB + kernel thread stacks 128 MB + socket
+memory 107 MB; the last two are charged to the pod's cgroup although they are
+not in the process's RSS). The request latency of a steady client did not move
+(p50 0.01–0.04 ms, p99 <= 0.1 ms, max <= 0.4 ms, with 0, 128, 1024, 4096 and
+8192 idle connections). `stack-size` bounds the virtual size only (1024 KiB:
+1.6 GB, 8192 KiB: 8.8 GB at 1024 threads), not the resident memory (48.6 MB in
+all three). Limits above 8192 were not measured: plan 45 KB a connection
+(0.35 GB per 8192) against the pod's memory limit.
+
+**Descriptors.** flared sets `RLIMIT_NOFILE` to `2 x max-connection + 16` at
+start and again on every reload, only upward. Without `CAP_SYS_RESOURCE` it
+cannot raise the hard limit: it then logs `setrlimit() failed ... max-connection
+N needs M descriptors`, raises the soft limit to the hard limit if that is
+higher, keeps running, and new connections beyond about (limit - 16) / 2 fail
+with "too many open files" before `max-connection` is reached. Raise the
+container's nofile limit (the usual runtimes give 65536 or more) or lower
+`maxConnection`.
+
+**Slow stop with many connections.** On SIGTERM flared waits for each
+connection thread, up to 60 s each (`thread shutdown timeout`): with thousands
+of idle connections a stop can outlast the pod's grace period and the kubelet
+kills it. That is the behaviour of before; the larger default makes it more
+likely.
 
 ## Sizing flared memory and storage {#sizing}
 
@@ -2103,6 +2282,14 @@ that pod fail (errors are possible, until the operator takes the label off at
 the new flared's registration, seconds) and none waits more than 2 s. A client
 should retry on another connection. Nothing in the chart can avoid these
 errors: the pod's death is not known beforehand.
+
+## A handover aborted with the successor's pre forwards not proven harmless {#handover-pre-unconfirmed}
+
+Alert `FlareHandoverPreUnconfirmedHeld`, Event `FlareHandoverPreUnconfirmed`, operator log `CRITICAL: ... pre forwards ... NOT proven harmless`.
+
+A planned handover from an older release (rc81) old master aborted while draining, with client writes the successor had passed to it neither answered nor older than the old master's process. Such a write could still be applied by the old master as a replica's copy after a promotion and be lost. The ledger entry (`status.handovers[].preUnconfirmed`) is kept for every later attempt; once the attempts are used up the old master is **not** given to the one-map drain, the failover or the refill while its process lives (a Terminating pod counts: its preStop keeps the process alive), and rolling stops. The hold ends by itself when the old master's pod is gone.
+
+A person decides: update the old master pod to the new release by a restart that does not promote (the process is then retired), or, accepting that the writes in question may be lost, remove the entry from `status.handovers`. A ledger that cannot be read also stops rolling and every one-map drain (CRITICAL `handover ledger unreadable`).
 
 ## Cordon (`kubectl cordon` / `drain`) moves the pods off a node {#cordon-move}
 

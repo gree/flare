@@ -135,7 +135,19 @@ void snapshot_reader::_release_to(uint64_t& released, uint64_t pos) {
 	}
 }
 
-int snapshot_reader::crc(uint32_t& out, char* buf) {
+size_t snapshot_reader::_step() const {
+	if (this->_throttle == NULL) {
+		return this->_chunk;
+	}
+	const uint64_t bps = this->_throttle->bytes_per_sec();
+	if (bps == 0) {
+		return this->_chunk;
+	}
+	const uint64_t step = std::max<uint64_t>(bps / 4, 4096);
+	return static_cast<size_t>(std::min<uint64_t>(step, this->_chunk));
+}
+
+int snapshot_reader::crc(uint32_t& out, char* buf, crc_progress_fn progress, void* ctx) {
 	if (this->_fd < 0) {
 		return -1;
 	}
@@ -143,7 +155,7 @@ int snapshot_reader::crc(uint32_t& out, char* buf) {
 	uint64_t off = 0;
 	uint64_t released = 0;
 	while (off < this->_size) {
-		size_t want = static_cast<size_t>(std::min<uint64_t>(this->_chunk, this->_size - off));
+		size_t want = static_cast<size_t>(std::min<uint64_t>(this->_step(), this->_size - off));
 		size_t have = 0;
 		while (have < want) {
 			ssize_t r = pread(this->_fd, buf + have, want - have, static_cast<off_t>(off + have));
@@ -160,6 +172,9 @@ int snapshot_reader::crc(uint32_t& out, char* buf) {
 		this->_charge(have);
 		// the pages this pass faulted in are dropped now (the originally resident ones stay)
 		this->_release_to(released, off);
+		if (progress != NULL && !progress(ctx, off)) {
+			return -1;
+		}
 	}
 	out = c;
 	// the stream pass re-reads from disk (through the same limiter)
@@ -170,8 +185,9 @@ ssize_t snapshot_reader::read(char* buf, size_t want) {
 	if (this->_fd < 0) {
 		return -1;
 	}
-	if (want > this->_chunk) {
-		want = this->_chunk;
+	const size_t step = this->_step();
+	if (want > step) {
+		want = step;
 	}
 	if (this->_pos >= this->_size) {
 		return 0;

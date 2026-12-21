@@ -66,16 +66,20 @@ noinst_LTLIBRARIES =	\
 	test_metrics_formatter.la	\
 	test_thread_pool.la	\
 	test_time_util.la \
+	test_connection_limit.la \
 	test_util.la	\
 	test_file_coordinator.la \
 	test_time_watcher.la	\
 	test_snapshot_reader.la \
+	test_snapshot_header.la \
 	test_cache_prewarm.la
 if ENABLE_KYOTOCABINET
 noinst_LTLIBRARIES += test_storage_kch.la
 endif
 if ENABLE_ROCKSDB
-noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la
+noinst_LTLIBRARIES += test_storage_rocksdb.la test_wal_standby.la test_op_history.la test_seed_wal_spool.la
+# the writer child of test_durable_count_sigkill_under_concurrent_writers (started with fork+exec)
+noinst_PROGRAMS = dc_sigkill_writer
 endif
 if ENABLE_ZOOKEEPER
 noinst_LTLIBRARIES += test_zookeeper_coordinator.la test_zookeeper_lock.la
@@ -102,7 +106,7 @@ test_binary_header_la_SOURCES	= test_binary_header.cc connection_iostream.cc
 test_connection_tcp_la_SOURCES	= test_connection_tcp.cc common_connection_tests.cc
 test_cluster_la_SOURCES	= test_cluster.cc
 test_connection_iostream_la_SOURCES	= test_connection_iostream.cc common_connection_tests.cc connection_iostream.cc
-test_handler_proxy_la_SOURCES	= test_handler_proxy.cc mock_cluster.cc
+test_handler_proxy_la_SOURCES	= test_handler_proxy.cc mock_cluster.cc connection_iostream.cc
 test_handler_cluster_replication_la_SOURCES	= test_handler_cluster_replication.cc connection_iostream.cc mock_storage.cc mock_cluster.cc
 test_handler_dump_replication_la_SOURCES	= test_handler_dump_replication.cc mock_cluster.cc mock_storage.cc
 test_storage_la_SOURCES	= test_storage.cc
@@ -114,7 +118,10 @@ test_storage_kch_la_SOURCES	= test_storage_kch.cc common_storage_tests.cc
 endif
 if ENABLE_ROCKSDB
 test_storage_rocksdb_la_SOURCES	= test_storage_rocksdb.cc common_storage_tests.cc connection_iostream.cc mock_storage.cc
+dc_sigkill_writer_SOURCES	= dc_sigkill_writer.cc
+dc_sigkill_writer_LDFLAGS	= $(FLARE_LDFLAGS)
 test_wal_standby_la_SOURCES	= test_wal_standby.cc connection_iostream.cc
+test_seed_wal_spool_la_SOURCES	= test_seed_wal_spool.cc connection_iostream.cc
 test_op_history_la_SOURCES	= test_op_history.cc connection_iostream.cc mock_cluster.cc
 endif
 test_key_resolver_modular_la_SOURCES	= test_key_resolver_modular.cc
@@ -163,6 +170,7 @@ test_standby_retire_la_SOURCES	= test_standby_retire.cc
 test_standby_hold_la_SOURCES	= test_standby_hold.cc
 test_copy_protection_la_SOURCES	= test_copy_protection.cc
 test_snapshot_reader_la_SOURCES	= test_snapshot_reader.cc
+test_snapshot_header_la_SOURCES	= test_snapshot_header.cc
 test_cache_prewarm_la_SOURCES	= test_cache_prewarm.cc
 test_handler_reconstruction_la_SOURCES	= test_handler_reconstruction.cc mock_cluster.cc
 test_copy_switch_la_SOURCES	= test_copy_switch.cc
@@ -174,6 +182,7 @@ test_op_version_la_SOURCES	= test_op_version.cc connection_iostream.cc
 test_metrics_formatter_la_SOURCES	= test_metrics_formatter.cc
 test_thread_pool_la_SOURCES	= test_thread_pool.cc
 test_time_util_la_SOURCES	= test_time_util.cc
+test_connection_limit_la_SOURCES	= test_connection_limit.cc
 test_util_la_SOURCES	= test_util.cc
 test_file_coordinator_la_SOURCES	= test_file_coordinator.cc
 test_time_watcher_la_SOURCES	= test_time_watcher.cc

@@ -89,6 +89,23 @@ spec:
             summary: "Flare node {{`{{ $labels.pod }}`}}: dropped replica write(s) — replica diverges until it reconstructs"
             runbook: docs/RUNBOOK.md#proxy-write-dropped
 
+        # flared keeps one thread per connection up to max-connection and
+        # closes a new connection (client, probe, operator) at once beyond it.
+        # Idle half-open client connections (pods of a client deployment
+        # deleted in a rollout) hold slots until the idle timeout. The second
+        # condition keeps a one-off refusal at a low count (a limit set below
+        # the real need) from paging while the node is nearly empty.
+        - alert: FlareConnectionLimitReached
+          expr: >-
+            increase(flare_node_connections_refused_total[5m]) > 0
+            and on(namespace, pod)
+            memcached_current_connections > 0.8 * flare_node_max_connection
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare node {{`{{ $labels.pod }}`}}: closing new connections at max-connection ({{`{{ $value | humanize }}`}} refused in 5m)"
+            runbook: docs/RUNBOOK.md#connection-limit
+
         - alert: FlareTopologyDeliveryLag
           expr: flare_operator_topology_observed_behind_nodes > 0
           for: 5m
@@ -264,6 +281,19 @@ spec:
           annotations:
             summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a cordon move's recreated pod is Unschedulable or its new volume failed to provision (status.nodeMoves[].reason, Events FlareCordonMoveUnschedulable / FlareCordonMoveProvisioningFailed)"
             runbook: docs/RUNBOOK.md#cordon-move-layout
+
+        # A handover aborted with the successor's pre forwards to the (older
+        # release) old master not proven harmless and its attempts are used up:
+        # no promotion path takes that master while its process lives and rolling
+        # is stopped. A person decides (RUNBOOK #handover-pre-unconfirmed).
+        - alert: FlareHandoverPreUnconfirmedHeld
+          expr: flare_operator_handover_pre_unconfirmed_held > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a master is held out of every promotion and rolling is stopped (its handover aborted with client writes forwarded to it not proven harmless); Event FlareHandoverPreUnconfirmed"
+            runbook: docs/RUNBOOK.md#handover-pre-unconfirmed
 
         - alert: FlareCordonMoveHeld
           expr: flare_operator_cordon_move_held > 0

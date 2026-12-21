@@ -2409,6 +2409,25 @@ cluster::proxy_request cluster::pre_proxy_write(op_proxy_write* op, shared_queue
 		return proxy_request_error_partition;
 	}
 
+	// TEST SEAM (E2E only, never set in production): a forward marked pre whose key
+	// starts with FLARE_TEST_PRE_HOLD_PREFIX waits here, before this node looks at
+	// its own role (the L4 decision below), while the file FLARE_TEST_PRE_HOLD_FILE
+	// exists (at most 300 s). The E2E flips the roles meanwhile: the receiver is a
+	// replica and the sender the master when the forward is decided (T9).
+	if (op->get_forward_kind() == op::forward_pre) {
+		static const char* hold_file = getenv("FLARE_TEST_PRE_HOLD_FILE");
+		static const char* hold_prefix = getenv("FLARE_TEST_PRE_HOLD_PREFIX");
+		struct stat hold_st;
+		if (hold_file != NULL && hold_file[0] != '\0' && hold_prefix != NULL && hold_prefix[0] != '\0'
+				&& e.key.compare(0, strlen(hold_prefix), hold_prefix) == 0 && stat(hold_file, &hold_st) == 0) {
+			log_warning("TEST SEAM: a forward marked pre is held before its role decision (key=%s, file=%s, proxy=%s)", e.key.c_str(), hold_file, util::vector_join<string>(op->get_proxy(), ",").c_str());
+			for (int i = 0; i < 6000 && stat(hold_file, &hold_st) == 0; i++) {
+				usleep(50 * 1000);
+			}
+			log_warning("TEST SEAM: the held forward marked pre goes on to its role decision (key=%s)", e.key.c_str());
+		}
+	}
+
 	// W: a write whose partition has no master in the map (master/down: a
 	// planned handover's demote step) waits for a map with one, up to
 	// arrival_deadline, then decides again from the start
@@ -2487,7 +2506,13 @@ reroute:
 		// being drained). A forward from a node that is no longer a master
 		// here (a late one of an old map) is routed like a client write
 		// instead, so it never overwrites the copy of the current master.
-		if ((p.index.count(this->_node_key) > 0 || (is_prepare && p_prepare.index.count(this->_node_key) > 0))
+		// A forward marked pre is a client write a replica passes on to the
+		// master IT knows: never a master's change, whatever the sender's role
+		// is in this map now (T9, 50575272362: the sender became the master
+		// after it sent). Routed like a client write below. A forward marked
+		// post, or not marked (an rc81 sender), is judged as before.
+		if (op->get_forward_kind() != op::forward_pre
+				&& (p.index.count(this->_node_key) > 0 || (is_prepare && p_prepare.index.count(this->_node_key) > 0))
 				&& this->_is_partition_master_sender(op, n, is_prepare ? p_prepare.master.node_key : string(""))) {
 			// a change applied because this node is a replica of the partition
 			if (waiting) {
@@ -3451,6 +3476,19 @@ bool cluster::_is_partition_master_sender(op_proxy_write* op, int partition, con
 	return r;
 }
 
+bool cluster::is_forward_target_master(storage::entry& e, const string& node_key) {
+	partition p;
+	bool is_prepare;
+	if (this->_determine_partition(e, p, false, is_prepare) < 0) {
+		// an empty map, or no entry for the key's partition: nobody is known to be
+		// the master, so nothing is sent (an rc81 receiver would apply a pre as a
+		// replica's copy, L4). The sender routes it again (a skipped pre) or the
+		// client hears the error (a pre that may have been sent).
+		return false;
+	}
+	return p.master.node_key == node_key;
+}
+
 bool cluster::_is_local_proxy_request(op_proxy_write* op) {
 	if (!op->is_proxy_request()) {
 		return false;
@@ -3483,11 +3521,10 @@ int cluster::reroute_skipped_noreply_write(shared_queue_proxy_write q) {
 		const uint64_t generation = this->get_map_generation();
 		partition p;
 		bool is_prepare;
-		if (this->_determine_partition(e, p, false, is_prepare) < 0) {
-			log_err("noreply write LOST: no partition for it when routed again (key=%s)", e.key.c_str());
-			return -1;
-		}
-		if (!p.master.node_key.empty()) {
+		bool resolved = this->_determine_partition(e, p, false, is_prepare) >= 0;
+		// an unresolved partition (empty map, no entry for the key) waits for the
+		// next map like a partition with no master, bounded by W
+		if (resolved && !p.master.node_key.empty()) {
 			// to the master in force — this node itself included (its own
 			// port: applied there as a write from a node of this cluster)
 			log_notice("noreply forward was not sent (its destination is a proxy now) -> queued to %s (key=%s, attempt %d)", p.master.node_key.c_str(), e.key.c_str(), attempt);
@@ -3497,15 +3534,27 @@ int cluster::reroute_skipped_noreply_write(shared_queue_proxy_write q) {
 			}
 			return 0;
 		}
-		// no master (a handover's demote step): wait for a map with one (W)
+		// no master (a handover's demote step), or no partition: wait for a map with one (W)
 		if (monotonic_ms() >= deadline || !this->wait_map_change(generation, deadline)) {
-			log_err("noreply write LOST: no master for its partition within %d msec (key=%s)", this->_master_wait_ms, e.key.c_str());
+			log_err("noreply write LOST: no %s for its partition within %d msec (key=%s)", resolved ? "master" : "partition", this->_master_wait_ms, e.key.c_str());
 			return -1;
 		}
 	}
 }
 
 int cluster::_enqueue(shared_thread_queue q, string node_key, int key_hash, bool sync) {
+	// pre or post is fixed here, before any thread sees the item
+	if (q->get_ident() == "proxy_write") {
+		shared_queue_proxy_write w = boost::dynamic_pointer_cast<queue_proxy_write, thread_queue>(q);
+		if (w) {
+			w->freeze_forward_kind();
+			if (w->get_forward_kind() == op::forward_pre) {
+				// counted toward this destination from now until its outcome
+				// is settled (stats proxy_pre_in_flight[node_key])
+				w->track_pre_in_flight(node_key);
+			}
+		}
+	}
 	log_debug("enqueue (ident=%s, node_key=%s, key_hash=%d)", q->get_ident().c_str(), node_key.c_str(), key_hash);
 
 	// A forwarding thread found in the active map may be ending (its handler

@@ -25,6 +25,7 @@ private def fresh : Entry :=
 private def okObs (now : Nat) : Obs :=
   { nowMs := now, successorEligible := true, oldBoot := some 7, droppedToSuccessor := some 3,
     failedToSuccessor := some 0, inFlightToSuccessor := some 0, oldMapVersion := some 0,
+    preFwd := some PreFwd.clearOlder,
     successorBinding := some "u1|b1|c1" }
 
 private def ccfg : Config := { continuation := true }

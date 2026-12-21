@@ -559,10 +559,38 @@ def dropPrepared (e : Entry) (bad : List String) : Entry :=
 -- the V2 publication gate (addendum 11, ordering hole)
 -- ═══════════════════════════════════════════════════════════════════════
 
+/-- A replacement after the successor's kubelet-confirmed stop whose own map (V3)
+    is not committed yet: the entry is `promoting` with `fencedOut` set and no V2
+    (`replaceSuccessor` clears it; `recordSent` sets it when V3 commits). The live
+    map still holds the V2 that names the stopped successor as master. Leaving
+    `committingReplicas` must not release it: a refused promotion gate (HALTED)
+    or a retained send would otherwise carry that map to every pod, and the
+    StatefulSet's new pod of the stopped successor takes it as master (815fb2b2
+    A3b). Nothing but the replacement's own commit (then `v2` is set) moves it. -/
+def replacementUncommitted (e : Entry) : Bool :=
+  e.phase == .promoting && !e.fencedOut.isEmpty && e.v2.isNone
+
 /-- While an entry is in `committingReplicas` (V2 recorded or about to be,
     `fullSent` false) the live map holds V2 and only the prepared replicas,
-    armed for it, may be sent it. -/
-def holdsV2 (e : Entry) : Bool := e.phase == .committingReplicas
+    armed for it, may be sent it.
+    A replacement whose V3 is not committed holds it too (`replacementUncommitted`). -/
+def holdsV2 (e : Entry) : Bool :=
+  e.phase == .committingReplicas || replacementUncommitted e
+
+
+/-- A pending history intent (`oldPart`, `oldTarget`) is superseded by the promotion of
+    `k` in partition `part` only when that promotion is the replacement of exactly its
+    target: the ledger holds a `promoting` entry of `part` whose successor is `k` and
+    whose `fencedOut` is the target, or this tick's own replacement commit
+    (`tick`: successor, partition, fencedOut — not yet in the ledger) says the same.
+    Another partition's replacement, another successor's, or another intent's target
+    never supersedes it (reviewer of f0f0993e). -/
+def intentSuperseded (ledger : List Entry) (tick : List (String × Nat × String))
+    (part : Nat) (k : String) (oldPart : Nat) (oldTarget : String) : Bool :=
+  oldPart == part
+    && (ledger.any (fun e => e.partition == part && e.phase == .promoting && e.successor == k
+          && !e.fencedOut.isEmpty && e.fencedOut == oldTarget)
+        || tick.any fun (s, tp, f) => s == k && tp == part && !f.isEmpty && f == oldTarget)
 
 /-- What a publish of the live map may do: everything (`all`), only the
     listed node keys (`only`), or nothing (`skip`, kept pending). -/

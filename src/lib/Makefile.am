@@ -18,7 +18,7 @@ libflare_la_SOURCES = \
 	binary_request_header.h \
 	binary_response_header.h \
 	bwlimitter.cc \
-	snapshot_reader.h snapshot_reader.cc \
+	snapshot_reader.h snapshot_reader.cc snapshot_header.h \
 	cache_prewarm.h cache_prewarm.cc \
 	client.h client.cc \
 	cluster.h cluster.cc \
@@ -121,8 +121,10 @@ libflare_la_SOURCES = \
 	thread.h thread.cc \
 	thread_handler.h \
 	thread_pool.h thread_pool.cc \
+	option_limits.h \
 	thread_queue.h thread_queue.cc \
 	time_util.h time_util.cc \
+	connection_limit.h \
 	time_watcher.h time_watcher.cc \
 	time_watcher_observer.h time_watcher_observer.cc \
 	time_watcher_processor.h time_watcher_processor.cc \
@@ -139,5 +141,5 @@ if ENABLE_KYOTOCABINET
 libflare_la_SOURCES += storage_kch.h storage_kch.cc
 endif
 if ENABLE_ROCKSDB
-libflare_la_SOURCES += live_count.h storage_rocksdb.h storage_rocksdb.cc storage_rocksdb_handover.cc wal_archive.h wal_archive.cc wal_standby.h wal_standby.cc
+libflare_la_SOURCES += live_count.h storage_rocksdb.h storage_rocksdb.cc storage_rocksdb_handover.cc wal_archive.h wal_archive.cc seed_wal_spool.h seed_wal_spool.cc wal_standby.h wal_standby.cc
 endif

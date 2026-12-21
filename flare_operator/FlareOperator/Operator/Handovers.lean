@@ -64,7 +64,11 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
       if let some l := l then
         IO.eprintln s!"[flare-operator] handover ledger restored: {l.summary}"
     | .error e =>
-      IO.eprintln s!"[flare-operator] WARNING: handover ledger unreadable ({e}); planned master switches take the one-map drain this pass"
+      -- fail closed: the ledger may hold a pre-forward hold (`preBlocked`). No
+      -- observation (`handoverSeenAliveRef` none) leaves every Terminating
+      -- master to the next pass, and rolling stops (`handoverActiveRef`)
+      IO.eprintln s!"[flare-operator] CRITICAL: handover ledger unreadable ({e}); no master is taken by the one-map drain and rolling is stopped until it can be read (it may hold a pre-forward hold)"
+      handoverActiveRef.set true
       return []
   -- a ledger with a continuation entry is saved only by the guarded CAS
   -- (inside the tick loop below), never by this plain write
@@ -271,6 +275,7 @@ def runHandovers (crName ns : String) (stateRef : IO.Ref FlareClusterState)
   Bridge.unbindWindow
   handoverRef.set acc.out
   handoverActiveRef.set (acc.out.entries.any fun e => e.phase != .aborted)
+  handoverPreBlockedRef.set (acc.out.entries.filter Handover.preBlocked).length
   return Handover.blockedKeys acc.out ++ Handover.drainHeldKeys acc.out cfg ++ (← frozen acc.out)
 
 initialize rollingStablePassesRef : IO.Ref Nat ← IO.mkRef 0

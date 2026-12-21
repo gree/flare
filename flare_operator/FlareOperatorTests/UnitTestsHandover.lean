@@ -5,6 +5,7 @@
 -/
 import Lean.Data.Json
 import FlareOperator.Kubectl
+import FlareOperator.Operator.HandoverSupport
 import FlareOperator.StateMachine.Handover
 import FlareOperator.StateMachine.HandoverDrive
 import FlareOperator.StateMachine.HandoverWindow
@@ -32,6 +33,7 @@ private def fresh : Entry :=
 private def okObs (now : Nat) : Obs :=
   { nowMs := now, successorEligible := true, oldBoot := some 7, droppedToSuccessor := some 3,
     failedToSuccessor := some 0, inFlightToSuccessor := some 0, oldMapVersion := some 0,
+    preFwd := some PreFwd.clearOlder,
     successorBinding := some "u1|b1|c1" }
 
 private def roleOf (s : FlareClusterState) (k : String) : Option (FlareRole × FlareState) :=
@@ -151,6 +153,190 @@ private def rereadResults : List (String × Bool) := Id.run do
   r := r ++ [("reread: the pending reason carries the in-flight count, the failed counter vs baseline and the applied version",
               has "proxy_write_in_flight[s:12121]=2" && has "proxy_write_failed grew 0 -> 1"
                 && has "map version applied 0 (V1 42)" && (drainPending draining (okObs 1300)) == "")]
+  -- the successor's pre-forward evidence toward the old master gates V2 (T9, mixed releases)
+  let stepWith := fun (p : Option PreFwd) => step {} draining { okObs 1300 with preFwd := p }
+  let stays := fun (p : Option PreFwd) => let (e', a) := stepWith p; e'.phase == .draining && a == .none
+  let goes := fun (p : Option PreFwd) => let (e', a) := stepWith p; e'.phase == .promoting && a == .send && e'.drainProven
+  let older : PreFwd := PreFwd.clearOlder
+  r := r ++ [("pre gate: a pre forward still queued or held toward an older old master (proxy_pre_in_flight > 0) keeps V2 back",
+              stays (some { older with inFlight := 1 }) && stays (some { older with inFlight := 3, unanswered := 0 })
+                && goes (some older))]
+  -- no time releases: an unanswered attempt stays a hold however old it is, until the old master's process is newer
+  r := r ++ [("pre gate: an attempt that ended unanswered is never released by time: 25 s, an hour, a day later V2 still waits (the old master's process is older than the send)",
+              stays (some { older with unanswered := 1, unansweredAgeMs := some 0, oldAgeMs := some 90000000 })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := some 25001, oldAgeMs := some 90000000 })
+                && stays (some { older with unanswered := 2, unansweredAgeMs := some 3600000, oldAgeMs := some 7200000 })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := some 86400000, oldAgeMs := some 90000000 }))]
+  r := r ++ [("pre gate: an unanswered attempt whose age cannot be compared (the old master's age or the send age missing) is not retired",
+              stays (some { older with unanswered := 1, unansweredAgeMs := some 99999999, oldAgeMs := none })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := none, oldAgeMs := some 1000 }))]
+  r := r ++ [("pre gate: the old master's process is NEWER than the last unanswered send (restarted since): retired, V2 goes on; slack is read skew only",
+              goes (some { older with unanswered := 3, unansweredAgeMs := some 60000, oldAgeMs := some 10000 })
+                && stays (some { older with unanswered := 1, unansweredAgeMs := some 60000, oldAgeMs := some (60000 - preRetireSlackMs) })
+                && goes (some { older with unanswered := 1, unansweredAgeMs := some 60000, oldAgeMs := some (60000 - preRetireSlackMs - 1) }))]
+  r := r ++ [("pre gate: no unanswered attempt and nothing queued goes on (an answer, or nothing sent, leaves nothing behind)",
+              goes (some { older with unanswered := 0, oldAgeMs := some 5 }))]
+  r := r ++ [("pre gate: an old master that judges a marked pre by the mark (rc82) needs no gate: V2 goes on even with forwards queued or unanswered",
+              goes (some { older with oldMarkAware := some true, inFlight := 4, unanswered := 2, unansweredAgeMs := some 1, oldAgeMs := some 9999999 }))]
+  r := r ++ [("pre gate: an old master whose release cannot be told is treated as older (fail closed)",
+              stays (some { older with oldMarkAware := none }) && stays (some { older with oldMarkAware := none, inFlight := 0, unanswered := 0 }))]
+  r := r ++ [("pre gate: a reading of another boot of the successor, or before V1 was applied there, is not evidence (fail closed)",
+              stays (some { older with sameBoot := false }) && stays (some { older with v1Applied := false })
+                && stays (some { older with sameBoot := false, oldMarkAware := some true }) && stays (some { older with v1Applied := false, oldMarkAware := some true }))]
+  r := r ++ [("pre gate: statistics missing (an older successor, an unreadable reply) wait, never read as zero (fail closed)",
+              stays none && !preForwardClear none)]
+  -- the bound (Th) still ends the wait: the existing abort and rollback
+  let late := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := none }
+  let late2 := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := some { older with inFlight := 2 } }
+  let late3 := step {} draining { okObs (draining.demotedMs + ({} : Config).handoverMs) with preFwd := some { older with unanswered := 1, unansweredAgeMs := some 99000, oldAgeMs := some 99999 } }
+  r := r ++ [("pre gate: at Th with the evidence missing, held or unanswered the handover aborts (rollback), it is never promoted",
+              late.1.phase == .aborted && late.2 == .send && late2.1.phase == .aborted && late2.2 == .send
+                && late3.1.phase == .aborted && late3.2 == .send && !late3.1.drainProven)]
+  let has2 := fun (w sub : String) => (w.splitOn sub).length > 1
+  r := r ++ [("pre gate: the pending reason names the queued count, the unanswered attempts or the missing statistics",
+              has2 (drainPending draining { okObs 1300 with preFwd := some { older with inFlight := 2 } }) "proxy_pre_in_flight[old master]=2"
+                && has2 (drainPending draining { okObs 1300 with preFwd := some { older with unanswered := 2, unansweredAgeMs := some 700, oldAgeMs := some 99999 } }) "2 pre attempt(s) to the old master ended unanswered"
+                && has2 (drainPending draining { okObs 1300 with preFwd := none }) "not readable")]
+  -- reading the evidence out of the two stats replies (HandoverSupport.preFwdOf)
+  let st := fun (lines : List String) => String.intercalate "\n" (lines.map fun l => s!"STAT {l}") ++ "\nEND\n"
+  let om := "old:11211"
+  let succ0 := st ["reconstruction_boot_id 77", "proxy_pre_map_version 9", "node_map_version 12", "proxy_pre_in_flight 0"]
+  let oldRc81 := st ["uptime 100", "node_map_version 9"]
+  let oldRc82 := st ["uptime 100", "proxy_pre_in_flight 0"]
+  let bound := "u1|77|c1"
+  let rd := fun (sOut oOut : Option String) (b : String) (v1 : Option Nat) => FlareOperator.preFwdOf sOut oOut om b v1
+  r := r ++ [("pre gate reading: a complete reply of the bound boot with V1 applied is read; the old master's release comes from ITS reply (the statistic present = rc82)",
+              (rd (some succ0) (some oldRc81) bound (some 9)) == some { sameBoot := true, v1Applied := true, oldMarkAware := some false, oldAgeMs := some 101000 }
+                && ((rd (some succ0) (some oldRc82) bound (some 9)).map (·.oldMarkAware)) == some (some true)
+                && ((rd (some succ0) none bound (some 9)).map (·.oldMarkAware)) == some none)]
+  r := r ++ [("pre gate reading: another boot than the bound one, a map below V1, no recorded V1 or no binding is not confirmed",
+              ((rd (some succ0) (some oldRc81) "u1|78|c1" (some 9)).map (·.sameBoot)) == some false
+                && ((rd (some succ0) (some oldRc81) bound (some 10)).map (·.v1Applied)) == some false
+                && ((rd (some succ0) (some oldRc81) bound none).map (·.v1Applied)) == some false
+                && ((rd (some succ0) (some oldRc81) "" (some 9)).map (·.sameBoot)) == some false)]
+  r := r ++ [("pre gate reading: counts of the old master come from one reply; an absent destination is 0; a reply without the total (older flared) or an incomplete one is not known",
+              let withDest := st ["reconstruction_boot_id 77", "proxy_pre_map_version 9", "proxy_pre_in_flight[old:11211] 2", "proxy_pre_in_flight 2",
+                                  "proxy_pre_unanswered[old:11211] 3", "proxy_pre_unanswered_age_ms[old:11211] 4500"]
+              (rd (some withDest) (some oldRc81) bound (some 9)).map (fun p => (p.inFlight, p.unanswered, p.unansweredAgeMs)) == some (2, 3, some 4500)
+                && (rd (some succ0) (some oldRc81) bound (some 9)).map (fun p => (p.inFlight, p.unanswered, p.unansweredAgeMs)) == some (0, 0, none)
+                && (rd (some (st ["reconstruction_boot_id 77", "proxy_pre_map_version 9"])) (some oldRc81) bound (some 9)).isNone
+                && (rd (some "STAT proxy_pre_in_flight 0\n") (some oldRc81) bound (some 9)).isNone
+                && (rd none (some oldRc81) bound (some 9)).isNone)]
+  -- P1-4: V1 applied counts only if the version was read BEFORE the counts (proxy_pre_map_version, same reply)
+  r := r ++ [("pre gate reading: V1 applied is the version read before the counts; the later node_map_version (12 here) or a reply without proxy_pre_map_version proves nothing",
+              ((rd (some (st ["reconstruction_boot_id 77", "proxy_pre_map_version 8", "node_map_version 12", "proxy_pre_in_flight 0"])) (some oldRc81) bound (some 9)).map (·.v1Applied)) == some false
+                && ((rd (some (st ["reconstruction_boot_id 77", "node_map_version 12", "proxy_pre_in_flight 0"])) (some oldRc81) bound (some 9)).map (·.v1Applied)) == some false
+                && ((rd (some succ0) (some oldRc81) bound (some 9)).map (·.v1Applied)) == some true
+                && ((rd (some succ0) (some oldRc81) bound (some 10)).map (·.v1Applied)) == some false)]
+  -- P1-3: the successor must be read before the old master for the ages to be comparable
+  r := r ++ [("pre gate: an unanswered attempt is retired only when the successor was read BEFORE the old master; otherwise (reverse, side by side) it is not, whatever the ages",
+              stays (some { older with orderedReads := false, unanswered := 1, unansweredAgeMs := some 99000000, oldAgeMs := some 1000 })
+                && goes (some { older with orderedReads := true, unanswered := 1, unansweredAgeMs := some 99000000, oldAgeMs := some 1000 })
+                && goes (some { older with orderedReads := false, unanswered := 0 })
+                && ((FlareOperator.preFwdOf (some succ0) (some oldRc81) om bound (some 9) true).map (·.orderedReads)) == some true
+                && ((rd (some succ0) (some oldRc81) bound (some 9)).map (·.orderedReads)) == some false)]
+  -- P1-3: the boundary of the comparison with a skew between the two reads: the later old read only ages the old process
+  -- (its age is rounded UP by a whole second), so a late old read can only lose a retirement, never invent one
+  let succAged := st ["reconstruction_boot_id 77", "proxy_pre_map_version 9", "proxy_pre_in_flight 0", "proxy_pre_unanswered[old:11211] 1", "proxy_pre_unanswered_age_ms[old:11211] 60000"]
+  let oldUp := fun (u : Nat) => st [s!"uptime {u}", "node_map_version 9"]
+  let retiredWith := fun (u : Nat) (ord : Bool) =>
+    (FlareOperator.preFwdOf (some succAged) (some (oldUp u)) om bound (some 9) ord).map preForwardClear
+  r := r ++ [("pre gate reading: uptime 53 s (age 54 s rounded up) is retired against a 60 s old send, 54 s (age 55 s, within the 5 s slack) is not; unordered reads never are; a successor read 10 s earlier than a 52 s old master read still agrees",
+              retiredWith 53 true == some true && retiredWith 54 true == some false && retiredWith 1 false == some false
+                && retiredWith 52 true == some true)]
+  -- P1-1: a draining handover that aborts with the pre gate not clear is recorded (persisted) and never given to the one-map drain
+  let cfg3 : Config := {}
+  let abortAt := fun (e : Entry) (p : Option PreFwd) (inFlight : Nat) =>
+    (step cfg3 e { okObs (e.demotedMs + cfg3.handoverMs) with preFwd := p, inFlightToSuccessor := some inFlight }).1
+  let closedEv : List (Option PreFwd) := [none, some { older with inFlight := 1 }, some { older with sameBoot := false },
+    some { older with v1Applied := false }, some { older with oldMarkAware := none },
+    some { older with unanswered := 1, unansweredAgeMs := some 1000, oldAgeMs := some 5000000 }]
+  r := r ++ [("pre hold: a draining handover that aborts at Th with the gate not clear is marked preUnconfirmed; with the gate clear (drain unclean for another reason) or from demoting before V1 was sent it is not",
+              closedEv.all (fun p => let a := abortAt draining p 2; a.phase == .aborted && a.preUnconfirmed)
+                && (let a := abortAt draining (some older) 2; a.phase == .aborted && !a.preUnconfirmed)
+                && (let a := (step cfg3 { draining with phase := .demoting, oldBoot := some 7, v1 := none } { okObs 1200 with successorEligible := false, preFwd := none }).1; a.phase == .aborted && !a.preUnconfirmed))]
+  let pb := { abortAt draining none 2 with vBack := some 44, rbWindowClosed := true, oldUid := "u0", attempt := cfg3.maxAttempts }
+  r := r ++ [("pre hold: after the attempts are used up the marked entry still holds its old master out of the one-map drain, and rolling stays busy (the entry stays); the unmarked one does not",
+              preBlocked pb && !retryable cfg3 pb && drainHeldKeys { entries := [pb] } == ["m:12121"]
+                && drainHeldKeys { entries := [{ pb with preUnconfirmed := false }] } == []
+                && ownedMasters { entries := [pb] } == ["m:12121"]
+                && !preBlocked { pb with phase := .done })]
+  let p1 := { pb with attempt := 1 }
+  let retried := retryDecision cfg3 (some p1) "m:12121" "u0" (p1.phaseMs + cfg3.retryDelayMs) 0 (some "s2:12121")
+  let nos := retryDecision cfg3 (some p1) "m:12121" "u0" (p1.phaseMs + cfg3.retryDelayMs) 0 none
+  r := r ++ [("pre hold: the mark is carried by every later attempt (a retry, a retry that found no successor, a re-handover to a terminating master)",
+              (retried.map (·.preUnconfirmed)) == some true && (retried.map (·.attempt)) == some 2
+                && (nos.map (·.preUnconfirmed)) == some true
+                && (restartAfterDemote p1 "s2:12121" 5000).preUnconfirmed)]
+  let rt := match Entry.fromJson? (Entry.toJson pb) with | some e => e | none => fresh
+  let rtL := match Ledger.fromJson? (Ledger.toJson { entries := [pb] }) with | some l => l | none => {}
+  let oldJson := match Entry.fromJson? (Entry.toJson { pb with preUnconfirmed := false }) with | some e => e | none => pb
+  r := r ++ [("pre hold: the mark survives the ledger (a new leader, a restart); a ledger written without it reads as not marked; a stored mark is never lost by a re-read",
+              rt.preUnconfirmed && rt == pb && rtL.entries == [pb] && drainHeldKeys rtL == ["m:12121"] && !oldJson.preUnconfirmed)]
+  -- P1-1 (review of 99f189b9): the entry a tick keeps is the entry rolling, the drain and the leader see
+  let stopsAfter := fun (l : Ledger) =>
+    let l' := match Ledger.fromJson? (Ledger.toJson l) with | some x => x | none => {}
+    -- busyNow = ledger not empty or a held key; the one-map drain takes what drainHeldKeys leaves
+    l' == l && !l'.entries.isEmpty && !(drainHeldKeys l' cfg3).isEmpty
+  -- (1) a planned (not Terminating) rolling handover that gave up after the third attempt: the entry stays in the tick's ledger
+  r := r ++ [("pre hold (planned, attempts used up): the tick keeps the marked entry (hold + busy stay, ledger round trip, rolling does not resume); an unmarked gave-up entry is not kept",
+              Handover.keptAfterGaveUp pb && stopsAfter { entries := [pb] }
+                && !Handover.keptAfterGaveUp { pb with preUnconfirmed := false })]
+  -- (2) a leader change lost the plan: the retryable marked entry is not closed as an orphaned retry
+  let pbRetry := { pb with attempt := 1 }
+  let tOrph := pbRetry.phaseMs + cfg3.retryDelayMs
+  r := r ++ [("pre hold (leader change): a retryable marked entry nobody retries is not closed by orphanedRetry (kept, held, busy); the unmarked one still is",
+              retryable cfg3 pbRetry && !orphanedRetry cfg3 pbRetry false false false tOrph
+                && orphanedRetry cfg3 { pbRetry with preUnconfirmed := false } false false false tOrph
+                && stopsAfter { entries := [pbRetry] })]
+  -- (3) V1 sent, then the abort in demoting
+  let dem1 := { draining with phase := .demoting, oldBoot := some 7, v1 := some 42 }
+  let abortDem := fun (e : Entry) (ov : Option Nat) (mo : Obs → Obs) =>
+    (step cfg3 e (mo { okObs (e.demotedMs + cfg3.handoverMs) with oldMapVersion := ov, preFwd := some { PreFwd.clearOlder with inFlight := 1 } })).1
+  let m3 := fun (a : Entry) => a.phase == .aborted && a.preUnconfirmed
+  let u3 := fun (a : Entry) => a.phase == .aborted && !a.preUnconfirmed
+  r := r ++ [("pre hold (V1 sent, aborted in demoting): the deadline with the old master on an older map or unreadable, an ineligible or changed successor with the old master not on V1: marked; the old master on V1 does not stay in demoting (draining), a restart / V1 not sent / gone old master are not marked",
+              m3 (abortDem dem1 (some 41) id) && m3 (abortDem dem1 none id)
+                && m3 (abortDem dem1 (some 41) (fun o => { o with nowMs := dem1.demotedMs + 5, successorEligible := false }))
+                && m3 (abortDem dem1 none (fun o => { o with nowMs := dem1.demotedMs + 5, successorBinding := some "other" }))
+                && u3 (abortDem dem1 (some 42) (fun o => { o with nowMs := dem1.demotedMs + 5, successorEligible := false }))
+                && (abortDem dem1 (some 42) id).phase == .draining
+                && u3 (abortDem dem1 (some 41) (fun o => { o with oldBoot := some 8 }))
+                && u3 (abortDem { dem1 with v1 := none } (some 41) (fun o => { o with successorEligible := false }))
+                && (abortDem dem1 (some 41) (fun o => { o with oldSameProcess := false })).preUnconfirmed == false)]
+  r := r ++ [("pre hold (V1 sent, aborted in demoting): the gate decides as for draining — unreadable or unknown release: marked; an rc82 old master (judges the mark) or a clear rc81 reading: not marked (an all-rc82 roll never stops on it)",
+              m3 (abortDem dem1 none (fun o => { o with preFwd := none }))
+                && m3 (abortDem dem1 (some 41) (fun o => { o with preFwd := some { PreFwd.clearOlder with oldMarkAware := none } }))
+                && u3 (abortDem dem1 (some 41) (fun o => { o with preFwd := some { PreFwd.clearOlder with oldMarkAware := some true, inFlight := 3 } }))
+                && u3 (abortDem dem1 none (fun o => { o with preFwd := some { PreFwd.clearOlder with oldMarkAware := some true } }))
+                && u3 (abortDem dem1 (some 41) (fun o => { o with preFwd := some PreFwd.clearOlder }))
+                && u3 (abortDem dem1 (some 41) (fun o => { o with nowMs := dem1.demotedMs + 5, successorEligible := false, preFwd := some { PreFwd.clearOlder with oldMarkAware := some true } })))]
+  let demAb := abortDem { dem1 with attempt := cfg3.maxAttempts, oldUid := "u0", vBack := some 44, rbWindowClosed := true } (some 41) id
+  r := r ++ [("pre hold (V1 sent, aborted in demoting, attempts used up): the entry holds its old master out of the one-map drain, survives the ledger, is kept by every attempt; Terminating one-map drain does not get it",
+              preBlocked demAb && Handover.keptAfterGaveUp demAb && stopsAfter { entries := [demAb] }
+                && (retryDecision cfg3 (some { demAb with attempt := 1 }) "m:12121" "u0" (demAb.phaseMs + cfg3.retryDelayMs) 0 (some "s2:12121")).map (·.preUnconfirmed) == some true)]
+  r := r ++ [("pre hold: an unreadable ledger or an unobserved pass leaves every Terminating Active master to the next pass (no one-map drain)",
+              drainDeferred none ["m:12121", "x:12121"] ["m:12121"] == ["m:12121"]
+                && drainDeferred (some ["m:12121"]) ["m:12121", "x:12121"] ["m:12121"] == ["m:12121"])]
+  -- every way into the promote or the prepare out of a draining entry goes through the gate; a restarted
+  -- operator reads the same entry back from its status and gates it the same way
+  let reread : Entry := match Entry.fromJson? (Entry.toJson draining) with | some e => e | none => draining
+  let notGated := fun (e : Entry) (p : Option PreFwd) =>
+    let (e', _) := step { continuation := false } e { okObs 1300 with preFwd := p }
+    let (e'', _) := step { continuation := true } e { okObs 1300 with preFwd := p }
+    (e'.phase == .promoting || e'.phase == .preparing || e''.phase == .promoting || e''.phase == .preparing)
+  let blockedEv : List (Option PreFwd) := [none, some { older with inFlight := 1 }, some { older with sameBoot := false },
+    some { older with v1Applied := false }, some { older with oldMarkAware := none },
+    some { older with unanswered := 1, unansweredAgeMs := some 1000, oldAgeMs := some 5000000 }]
+  r := r ++ [("pre gate: from a persisted (re-read) draining entry the same evidence is needed; no blocked evidence reaches promoting or preparing, with or without continuation",
+              reread.phase == draining.phase && reread.successorBinding == draining.successorBinding
+              && blockedEv.all (fun p => !notGated reread p) && blockedEv.all (fun p => !notGated draining p)
+              && notGated reread (some older))]
+  -- the entry of any other phase does not reach the promote with blocked evidence either (demoting never; requested never)
+  let dem : Entry := { draining with phase := .demoting }
+  let req : Entry := { draining with phase := .requested }
+  r := r ++ [("pre gate: a demoting or requested entry never goes to promoting or preparing whatever the evidence",
+              blockedEv.all (fun p => !notGated dem p && !notGated req p))]
   return r
 
 /-- The pre-V1 drain (flare-handover-window-2s): V1 waits, outside the window,
@@ -380,17 +566,41 @@ private def recoveryResults : List (String × Bool) := Id.run do
                 && (step ccfg y1 late).1.phase == .done)]
   -- the frozen keys: every copy of the partition while committing or V2 is out
   let slavesOf := fun (p : Nat) => if p == 0 then ["s:12121", "r1:12121", "r2:12121"] else []
-  r := r ++ [("recovery: while committingReplicas, promoting with V2 out, or replacing a stopped successor (before its V3 too), the partition's copies (and a fenced successor) are not promoted by the failover/refill; not before V2 otherwise, not after",
-              frozenKeys { entries := [sent] } slavesOf == ["s:12121", "r1:12121", "r2:12121"]
-                && frozenKeys { entries := [rp] } slavesOf == ["r2:12121", "s:12121", "r1:12121"]
+  r := r ++ [("recovery: while committingReplicas, promoting with V2 out, or replacing a stopped successor (before its V3 too), the partition's copies, a fenced successor and the demoted old master are not promoted by the failover/refill; not before V2 otherwise, not after",
+              frozenKeys { entries := [sent] } slavesOf == (["s:12121", sent.oldMaster, "r1:12121", "r2:12121"]).eraseDups
+                && frozenKeys { entries := [rp] } slavesOf == (["r2:12121", rp.oldMaster, "s:12121", "r1:12121"]).eraseDups
+                && (frozenKeys { entries := [rp] } slavesOf).contains rp.oldMaster && !rp.oldMaster.isEmpty
                 && frozenKeys { entries := [{ rp with fencedOut := "" }] } slavesOf == []
-                && frozenKeys { entries := [{ rp with v2 := some 11 }] } slavesOf == ["r2:12121", "s:12121", "r1:12121"]
+                && frozenKeys { entries := [{ rp with v2 := some 11 }] } slavesOf == (["r2:12121", rp.oldMaster, "s:12121", "r1:12121"]).eraseDups
                 && frozenKeys { entries := [{ sent with phase := .done }] } slavesOf == []
                 && frozenKeys { entries := [{ sent with phase := .draining }] } slavesOf == [])]
   let rt := Ledger.fromJson? ({ entries := [{ rp with successorStopped := "u1" }] } : Ledger).toJson
   r := r ++ [("recovery: successorStopped and fencedOut survive the status JSON",
               rt.map (fun l => l.entries.map fun x => (x.successorStopped, x.fencedOut, x.successor)) == some [("u1", "s:12121", "r2:12121")]
                 && bindingUid "u1|b1|c1" == "u1")]
+  -- a new leader reads the ledger back: the replacement (hid cleared) still carries the
+  -- continuation, so the committed replica holding exactly that history is `continued`
+  -- (R3 passes), and a copy of another epoch / another master id stays FORBIDDEN
+  let rtC := (Ledger.fromJson? ({ entries := [rp] } : Ledger).toJson).bind (·.entries.head?)
+  let contHistOf := fun (e1 : Entry) =>
+    if !e1.fencedOut.isEmpty && !e1.contMasterId.isEmpty && !e1.toEpoch.isEmpty
+    then [(e1.successor, e1.contMasterId, e1.toEpoch)] else []
+  let stat := fun (mid ep : String) =>
+    "STAT rocksdb_copy_identity_consistent 1\r\nSTAT rocksdb_quarantined 0\r\nSTAT rocksdb_copy_partial 0\r\nSTAT rebuild_in_flight 0\r\nSTAT rocksdb_copy_id u:1\r\nSTAT reconstruction_boot_id 7\r\nSTAT rocksdb_master_id " ++ mid ++ "\r\nSTAT rocksdb_source_epoch " ++ ep ++ "\r\nSTAT curr_items 9\r\nSTAT repl_read_source_eligible 0\r\nEND\r\n"
+  let obsOf := fun (e1 : Entry) => ({ mapPrepare := false, mapActive := true, podReady := true, partitionHasMaster := false, lastMasterHistory := some ("Mold", "2:old"), continuedHistory := PromotionEvidence.continuedFor e1.successor (contHistOf e1) } : PromotionEvidence.Observed)
+  let isForbC := fun (r : Option String) (ob : PromotionEvidence.Observed) =>
+    match PromotionEvidence.classify r ob with | .forbidden _ => true | _ => false
+  r := r ++ [("recovery: the continuation (E', master id) of a replacement survives the status JSON after hid is cleared; the recorded copy is continued (R3 passes), any other epoch or master id stays FORBIDDEN",
+              rp.hid.isEmpty && !rp.toEpoch.isEmpty && !rp.contMasterId.isEmpty
+                && rtC.map (fun x => (x.hid, x.toEpoch, x.contMasterId, x.fencedOut, x.successor)) == some ("", rp.toEpoch, rp.contMasterId, rp.fencedOut, rp.successor)
+                && (match rtC with
+                    | some x =>
+                      PromotionEvidence.classify (some (stat rp.contMasterId rp.toEpoch)) (obsOf x) == .continued
+                        && PromotionEvidence.commitDecision (some (stat rp.contMasterId rp.toEpoch)) (obsOf x) true
+                        && isForbC (some (stat rp.contMasterId "3:other")) (obsOf x)
+                        && isForbC (some (stat "Mother" rp.toEpoch)) (obsOf x)
+                        && !PromotionEvidence.commitDecision (some (stat rp.contMasterId "3:other")) (obsOf x) true
+                    | none => false))]
   return r
 
 /-- The status-write failure seam (HandoverDrive.SaveSeam, `FLARE_TEST_STATUS_WRITE_FAIL_FILE`): a model of
@@ -1271,6 +1481,55 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.publishGate false [] none == .skip
                 && HandoverDrive.publishGate false [] (some ks) == .skip
                 && HandoverDrive.holdsV2 held && !HandoverDrive.holdsV2 prom && !HandoverDrive.holdsV2 { held with phase := .done })]
+  -- A3b (815fb2b2): the stopped successor's V2 map is never published, whatever follows the
+  -- committingReplicas phase: the pending intent + kubelet-confirmed stop + replacement + HALT
+  -- (the promotion gates refused) + a retained / unconfirmed-retry send
+  let stoppedHeld := { held with committed := ["r1:12121"], successorStopped := "uidS", successorBinding := "uidS|b|c" }
+  let replaced? := Handover.replaceSuccessor stoppedHeld 5000
+  let replaced := replaced?.getD held
+  let halted := Handover.halt replaced "the promotion gates refused r1:12121"
+  r := r ++ [("A3b: a replacement whose V3 is not committed (promoting, fencedOut set, no V2) holds the live map: no fleet-wide publish (the HALT, the retry of an unconfirmed send and the retained send all ask the gate) and no targeted one",
+              replaced?.isSome && replaced.fencedOut == "s:12121" && replaced.v2.isNone
+                && HandoverDrive.holdsV2 replaced && HandoverDrive.holdsV2 halted
+                && HandoverDrive.publishGate true [replaced] none == .skip
+                && HandoverDrive.publishGate true [halted] none == .skip
+                && HandoverDrive.publishGate true [halted] (some ks) == .only []
+                && HandoverDrive.publishGate true [halted] none (HandoverDrive.v2Unrecorded [halted] []) == .skip)]
+  r := r ++ [("A3b: the HALT does not release the hold; V3's commit does (recordSent names V3), and an entry that is not a replacement is not held as promoting",
+              HandoverDrive.publishGate true [halted] none == .skip
+                && !HandoverDrive.holdsV2 (Handover.recordSent halted 12)
+                && HandoverDrive.publishGate true [Handover.recordSent halted 12] none == .all
+                && !HandoverDrive.holdsV2 { halted with fencedOut := "" }
+                && !HandoverDrive.holdsV2 { halted with phase := .done })]
+  -- A3b (review of f0f0993e): the supersede of a pending history intent is limited to the
+  -- partition and the commit it is for; another partition's / successor's / intent's is not touched
+  let rep := replaced
+  let tickOwn : List (String × Nat × String) := [(rep.successor, rep.partition, rep.fencedOut)]
+  let supOk := HandoverDrive.intentSuperseded [] tickOwn rep.partition rep.successor rep.partition rep.fencedOut
+  r := r ++ [("A3b: the tick's own replacement commit (not yet in the ledger) supersedes the pending intent of exactly its stopped successor, in its own partition",
+              supOk
+                && HandoverDrive.intentSuperseded [rep] [] rep.partition rep.successor rep.partition rep.fencedOut)]
+  r := r ++ [("A3b: no other partition's intent, no other intent's target, no other successor's promotion, no ordinary promotion (no commit, no ledger entry) is superseded",
+              !HandoverDrive.intentSuperseded [] tickOwn rep.partition rep.successor (rep.partition + 1) rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] tickOwn (rep.partition + 1) rep.successor (rep.partition + 1) rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] tickOwn rep.partition rep.successor rep.partition "other:12121"
+                && !HandoverDrive.intentSuperseded [] tickOwn rep.partition "r9:12121" rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] [] rep.partition rep.successor rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] [(rep.successor, rep.partition, "")] rep.partition rep.successor rep.partition ""
+                && !HandoverDrive.intentSuperseded [{ rep with partition := rep.partition + 1 }] [] rep.partition rep.successor rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [{ rep with phase := .committingReplicas }] [] rep.partition rep.successor rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [{ rep with fencedOut := "" }] [] rep.partition rep.successor rep.partition ""
+                && !HandoverDrive.intentSuperseded [{ rep with successor := "r9:12121" }] [] rep.partition rep.successor rep.partition rep.fencedOut)]
+  -- a leader change reads the ledger again: the hold, the V3 gate and the supersede stand across it,
+  -- and a retained re-send of the live map (the stopped successor still named master) is skipped
+  let reloaded : Handover.Ledger := match Handover.Ledger.fromJson? (Handover.Ledger.toJson { entries := [halted] }) with
+    | some l => l | none => {}
+  r := r ++ [("A3b: after a leader change (the ledger read again) the HALTED replacement still holds the live map: the retained send and every re-send skip, a targeted send reaches no pod, V3's commit releases it",
+              reloaded.entries.length == 1 && reloaded.entries.all (fun e => HandoverDrive.holdsV2 e && e.fencedOut == "s:12121" && e.v2.isNone)
+                && HandoverDrive.publishGate true reloaded.entries none == .skip
+                && HandoverDrive.publishGate true reloaded.entries (some ks) == .only []
+                && HandoverDrive.intentSuperseded reloaded.entries [] rep.partition rep.successor rep.partition "s:12121"
+                && HandoverDrive.publishGate true (reloaded.entries.map fun e => Handover.recordSent e 12) none == .all)]
   -- the successor hold (option B): an armed successor is left out of every map but its armed one
   let hs := armedSent.successor
   let hNow := armedSent.demotedMs + 1000

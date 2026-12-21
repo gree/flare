@@ -30,6 +30,7 @@
  */
 #include "ini_option.h"
 #include "external_follower.h"
+#include "option_limits.h"
 #include "standby_dial_policy.h"
 
 namespace gree {
@@ -280,6 +281,11 @@ int ini_option::load() {
 		}
 
 		if (opt_var_map.count("mutex-slot")) {
+			string err;
+			if (!option_limits::check_mutex_slot(opt_var_map["mutex-slot"].as<int>(), err)) {
+				cout << err << endl;
+				throw -1;
+			}
 			this->_mutex_slot = opt_var_map["mutex-slot"].as<int>();
 		}
 
@@ -331,6 +337,11 @@ int ini_option::load() {
 		}
 
 		if (opt_var_map.count("proxy-concurrency")) {
+			string err;
+			if (!option_limits::check_proxy_concurrency(opt_var_map["proxy-concurrency"].as<int>(), err)) {
+				cout << err << endl;
+				throw -1;
+			}
 			this->_proxy_concurrency = opt_var_map["proxy-concurrency"].as<int>();
 		}
 
@@ -426,6 +437,11 @@ int ini_option::load() {
 		}
 
 		if (opt_var_map.count("thread-pool-size")) {
+			string err;
+			if (!option_limits::check_thread_pool_size(opt_var_map["thread-pool-size"].as<int>(), err)) {
+				cout << err << endl;
+				throw -1;
+			}
 			this->_thread_pool_size = opt_var_map["thread-pool-size"].as<int>();
 		}
 
@@ -984,8 +1000,27 @@ int ini_option::reload() {
 		}
 
 		if (opt_var_map.count("thread-pool-size")) {
-			log_notice("  thread_pool_size:       %d -> %d", this->_thread_pool_size, opt_var_map["thread-pool-size"].as<int>());
-			this->_thread_pool_size = opt_var_map["thread-pool-size"].as<int>();
+			string err;
+			if (!option_limits::check_thread_pool_size(opt_var_map["thread-pool-size"].as<int>(), err)) {
+				log_err("  %s: keeping thread_pool_size %d", err.c_str(), this->_thread_pool_size);
+			} else {
+				log_notice("  thread_pool_size:       %d -> %d", this->_thread_pool_size, opt_var_map["thread-pool-size"].as<int>());
+				this->_thread_pool_size = opt_var_map["thread-pool-size"].as<int>();
+			}
+		}
+		// read at start only, but a value outside the supported range is named here too
+		// rather than left in the file to fail the next start
+		if (opt_var_map.count("proxy-concurrency")) {
+			string err;
+			if (!option_limits::check_proxy_concurrency(opt_var_map["proxy-concurrency"].as<int>(), err)) {
+				log_err("  %s: not applied (the next start refuses it); keeping proxy_concurrency %d", err.c_str(), this->_proxy_concurrency);
+			}
+		}
+		if (opt_var_map.count("mutex-slot")) {
+			string err;
+			if (!option_limits::check_mutex_slot(opt_var_map["mutex-slot"].as<int>(), err)) {
+				log_err("  %s: not applied (the next start refuses it); keeping mutex_slot %d", err.c_str(), this->_mutex_slot);
+			}
 		}
 
 		vector<cluster::index_server> index_servers = ini_option_object().get_index_servers();
@@ -1138,14 +1173,14 @@ int ini_option::_setup_cli_option(program_options::options_description& option) 
  */
 int ini_option::_setup_config_option(program_options::options_description& option) {
 	option.add_options()
-		("back-log",								program_options::value<int>(),			"back log")
+		("back-log",								program_options::value<int>(),			"listen backlog (startup only; the kernel caps it at net.core.somaxconn)")
 		("daemonize",																										"run as daemon")
 		("data-dir",								program_options::value<string>(),		"data directory")
 		("index-servers",						program_options::value<string>(),		"index servers (name:port,...)")
 		("index-server-name",				program_options::value<string>(),		"index server name")
 		("index-server-port",				program_options::value<int>(),	 		"index server port")
 		("log-facility",						program_options::value<string>(),		"log facility (dynamic)")
-		("max-connection",					program_options::value<int>(),			"max concurrent connections to accept (dynamic)")
+		("max-connection",					program_options::value<int>(),			"max concurrent connections to accept, one thread each; a new one beyond it is closed at once (dynamic; a reload raises RLIMIT_NOFILE to 2 x this + 16 as far as the hard limit allows)")
 		("mutex-slot",							program_options::value<int>(),			"mutex slot size for storage I/O")
 #ifdef ENABLE_MYSQL_REPLICATION
 		("mysql-replication",																						"enable mysql replication")

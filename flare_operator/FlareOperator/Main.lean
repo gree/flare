@@ -3701,10 +3701,17 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             -- (its stop proven, this copy replaces it) is superseded here, in
             -- the same store write as the new intent: a refused promotion
             -- ends the pass before observeHistory could drop it (42156735060)
+            -- (the entry this very commit is for is the tick's own, not yet in
+            -- the ledger the ref holds: the replacement is made and committed in
+            -- the same tick, so the commit's refs name it — 815fb2b2 A3b was
+            -- refused here, HALTED, and its V2 map went out meanwhile)
             let fenced := (← handoverRef.get).entries.filter fun e =>
               e.partition == p.toNat && e.phase == .promoting && e.successor == k && !e.fencedOut.isEmpty
+            let tickBound ← handoverCommitBindingRef.get
+            let tickFencedAll ← handoverFencedOutRef.get
+            let tickFenced : List String := if tickBound.any (·.1 == k) then tickFencedAll else []
             if let some old := st.intentFor p.toNat then
-              if fenced.any (·.fencedOut == old.target) then
+              if fenced.any (·.fencedOut == old.target) || tickFenced.contains old.target then
                 IO.eprintln s!"[flare-operator] history intent {old.id} of {old.target} superseded: its stop is proven and {k} replaces it"
                 st := { st with intents := st.intents.filter (·.id != old.id) }
             match AuthoritativeHistory.beginIntent st it with

@@ -659,9 +659,14 @@ def recoveryReplaceSuite : TestSuite :=
             if ms.length > 1 then twoMasters := twoMasters ++ [rs]
             let log ← rcOpLog cfg t0
             if containsSubstr log "replaces it" then replaced := true
-            if replaced && ms.any (·.1 == sPod) then
-              -- a NEW pod under the successor's name as master would be the fault
-              succAgain := true
+            -- a NEW pod under the successor's name (another UID than the one the
+            -- kubelet stopped) answering master is the fault, whether or not the
+            -- operator has logged the replacement yet: 815fb2b2 handed the map
+            -- that named the stopped successor to every pod before it did
+            if ms.any (·.1 == sPod) then
+              match ← kubectlGetJsonpath "pod" sPod ns "{.metadata.uid}" with
+              | .ok u => if u.trim != sUid && !u.trim.isEmpty then succAgain := true
+              | .error _ => pure ()
             if replaced && ms.length == 1 && ms.any (·.1 != sPod) then break
             IO.sleep 1000
           discard <| rcOpExec cfg "rm -f /tmp/bskip"

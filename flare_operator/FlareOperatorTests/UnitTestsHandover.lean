@@ -1457,6 +1457,26 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.publishGate false [] none == .skip
                 && HandoverDrive.publishGate false [] (some ks) == .skip
                 && HandoverDrive.holdsV2 held && !HandoverDrive.holdsV2 prom && !HandoverDrive.holdsV2 { held with phase := .done })]
+  -- A3b (815fb2b2): the stopped successor's V2 map is never published, whatever follows the
+  -- committingReplicas phase: the pending intent + kubelet-confirmed stop + replacement + HALT
+  -- (the promotion gates refused) + a retained / unconfirmed-retry send
+  let stoppedHeld := { held with committed := ["r1:12121"], successorStopped := "uidS", successorBinding := "uidS|b|c" }
+  let replaced? := Handover.replaceSuccessor stoppedHeld 5000
+  let replaced := replaced?.getD held
+  let halted := Handover.halt replaced "the promotion gates refused r1:12121"
+  r := r ++ [("A3b: a replacement whose V3 is not committed (promoting, fencedOut set, no V2) holds the live map: no fleet-wide publish (the HALT, the retry of an unconfirmed send and the retained send all ask the gate) and no targeted one",
+              replaced?.isSome && replaced.fencedOut == "s:12121" && replaced.v2.isNone
+                && HandoverDrive.holdsV2 replaced && HandoverDrive.holdsV2 halted
+                && HandoverDrive.publishGate true [replaced] none == .skip
+                && HandoverDrive.publishGate true [halted] none == .skip
+                && HandoverDrive.publishGate true [halted] (some ks) == .only []
+                && HandoverDrive.publishGate true [halted] none (HandoverDrive.v2Unrecorded [halted] []) == .skip)]
+  r := r ++ [("A3b: the HALT does not release the hold; V3's commit does (recordSent names V3), and an entry that is not a replacement is not held as promoting",
+              HandoverDrive.publishGate true [halted] none == .skip
+                && !HandoverDrive.holdsV2 (Handover.recordSent halted 12)
+                && HandoverDrive.publishGate true [Handover.recordSent halted 12] none == .all
+                && !HandoverDrive.holdsV2 { halted with fencedOut := "" }
+                && !HandoverDrive.holdsV2 { halted with phase := .done })]
   -- the successor hold (option B): an armed successor is left out of every map but its armed one
   let hs := armedSent.successor
   let hNow := armedSent.demotedMs + 1000

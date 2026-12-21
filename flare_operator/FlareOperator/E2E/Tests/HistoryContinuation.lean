@@ -743,11 +743,31 @@ private def rcStart (cfg : ClusterConfig) : IO (Except String (String × String 
   -- the delete goes through the node guard, which holds it while the operator is not ready or when the
   -- standby of two operator replicas answers (2d2e242f 50740442763: the master was never deleted and no
   -- handover started); retried until accepted
+  -- For a MASTER the guard's answer starts the handover: "this pod is the master ... handing the partition
+  -- over ... retry" (or "the ordered handover from this pod is still completing") means the handover is
+  -- under way — that is what this setup asks for (the handover is then held at committingReplicas, so
+  -- the delete is never accepted). Only an answer that did not reach a ready leader is asked again
+  -- (webhook unreachable, operator not ready, standby) (e14d1d71 50743401125: retrying until accepted
+  -- waited for a handover the test holds on purpose)
   let mUid := ((← kubectlGetJsonpath "pod" mPod ns "{.metadata.uid}").toOption.getD "").trim
   if mUid.isEmpty then return .error "precondition: the master's UID could not be read"
-  match ← rcDeleteAccepted ns mPod mUid "" with
-  | .error e => return .error s!"precondition: {e}"
-  | .ok _ => pure ()
+  let deadline := (← IO.monoMsNow) + 60000
+  let mut asked := false
+  let mut lastErr := ""
+  while !asked && (← IO.monoMsNow) < deadline do
+    match ← kubectl ["delete", "pod", mPod, "-n", ns, "--wait=false"] with
+    | .ok _ => asked := true
+    | .error e =>
+      lastErr := e
+      if containsSubstr e "handing the partition over" || containsSubstr e "ordered handover from this pod is still completing" then
+        asked := true
+      else if containsSubstr e "failed calling webhook" || containsSubstr e "has not finished reading the cluster"
+          || containsSubstr e "does not hold the lease" then
+        IO.eprintln s!"# the master's delete did not reach a ready leader; asking again in 2 s: {e.take 300}"
+        IO.sleep 2000
+      else
+        return .error s!"precondition: the master's delete was refused: {e.take 600}"
+  if !asked then return .error s!"precondition: the master's delete never reached a ready leader within 60 s: {lastErr.take 600}"
   let mut succ : Option String := none
   for _ in [0:120] do
     if let some s ← (rcSuccessor <$> rcOpLog cfg t0) then

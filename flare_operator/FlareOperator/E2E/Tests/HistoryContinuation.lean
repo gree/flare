@@ -755,6 +755,10 @@ private def rcStart (cfg : ClusterConfig) : IO (Except String (String × String 
   let mut asked := false
   let mut lastErr := ""
   while !asked && (← IO.monoMsNow) < deadline do
+    -- the same pod every time: a replacement in between is not this setup (precondition not met)
+    match ← kubectlGetJsonpath "pod" mPod ns "{.metadata.uid}" with
+    | .ok o => if o.trim != mUid then return .error s!"precondition: the master {mPod} was replaced before its delete was asked (uid {mUid} -> {o.trim})"
+    | .error e => return .error s!"precondition: the master's UID could not be read again before its delete: {e.take 200}"
     match ← kubectl ["delete", "pod", mPod, "-n", ns, "--wait=false"] with
     | .ok _ => asked := true
     | .error e =>

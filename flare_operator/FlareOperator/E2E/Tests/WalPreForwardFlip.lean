@@ -126,6 +126,21 @@ private def lastMapMasterOf (pod : String) : IO (Option String) := do
     | none => return none
   | none => return none
 
+/-- The current master and its two replicas, all following it: three distinct pod IPs, the master's among
+    them, both others `following`, and the master and the IP set read again unchanged afterwards. none = not
+    (yet) such a set. -/
+private def followingSet : IO (Option (String × String × List String)) := do
+  let some (m, mip) ← master | return none
+  let ips := (← getPodIps s!"cluster={cfg.name}" ns).eraseDups
+  if ips.length != 3 || !ips.contains mip then return none
+  let peers := ips.filter (· != mip)
+  for ip in peers do
+    if ((← statsOf ip).bind (statOf · "repl_follow_state")) != some "following" then return none
+  let some (m', mip') ← master | return none
+  let ips' := (← getPodIps s!"cluster={cfg.name}" ns).eraseDups
+  if m' != m || mip' != mip || ips'.length != ips.length || !ips'.all ips.contains then return none
+  return some (m, mip, peers)
+
 private def setHold (pod : String) (on : Bool) : IO Bool := do
   let cmd := if on then s!"touch {holdFile}" else s!"rm -f {holdFile}"
   match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", cmd] with
@@ -181,23 +196,16 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     removeCuts installed
     c.event s!"round {r}: aborted={aborted}; cut removed"
     if !aborted then return .error (notSetUp "the forced abort was not produced")
-  -- the retry continues the history only when every replica follows the old master's WAL again
-  -- the replicas of the CURRENT master: the deleted old master is still Terminating, so the operator may
-  -- retry the handover and promote another pod before this wait ends (e54d447e 50708362729 round 3: nodes-2
-  -- was promoted after the abort and the wait kept asking it, the new master, to follow)
-  let rejoined ← waitForCondition "every replica of the current master follows its WAL" 240 do
-    match ← master with
-    | none => return false
-    | some (_, cip) =>
-      let mut ok := true
-      for ip in (← getPodIps s!"cluster={cfg.name}" ns).filter (· != cip) do
-        ok := ok && ((← statsOf ip).bind (statOf · "repl_follow_state")) == some "following"
-      return ok
-  if !rejoined then return .error (notSetUp "the replicas did not follow again after the abort")
-  -- the abort may have left the master on another pod; the probes go to the replicas of the CURRENT master
-  let some (m1, m1ip) ← masterWithin 120 | return .error (notSetUp "no master after the abort (asked for 120 s)")
-  let peers1 := (← getPodIps s!"cluster={cfg.name}" ns).filter (· != m1ip)
-  if peers1.length < 2 then return .error (notSetUp "fewer than two replicas after the abort")
+  -- the retry continues the history only when the replicas follow the CURRENT master's WAL: the deleted old
+  -- master is still Terminating, so the operator may retry the handover and promote another pod before this
+  -- wait ends (e54d447e 50708362729 round 3: nodes-2 was promoted after the abort and the wait kept asking it,
+  -- the new master, to follow). The set that passed (master, its two replicas) is the one the probes use
+  let setRef ← IO.mkRef (none : Option (String × String × List String))
+  let rejoined ← waitForCondition "the current master's two replicas follow its WAL (three distinct pods, read twice)" 240 do
+    let fs ← followingSet
+    setRef.set fs
+    return fs.isSome
+  let some (m1, m1ip, peers1) ← setRef.get | return .error (notSetUp s!"the replicas did not follow again after the abort (rejoined={rejoined})")
   -- the replicas route the probes by THEIR map: the operator's answer can name m1 while a replica still
   -- decides by another map (3d2060d5 50702466658 round 2: both replicas found m1 "a proxy now" and routed the
   -- probes to the master in force, so no pre forward reached m1). Wait until every other pod accepted a map
@@ -216,6 +224,13 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     if views.any (·.2.isNone) then
       return .error (unobservable s!"a replica's accepted map could not be read from its log: {views}")
     return .error (notSetUp s!"the replicas' own maps did not name {m1} as the master (the map was still changing): {views}")
+  -- the set is the same just before the probes are sent (a pod that came back or another master in the
+  -- meantime: produced again, nothing was sent yet)
+  match ← followingSet with
+  | some (m, mip, ps) =>
+    if m != m1 || mip != m1ip || ps.length != peers1.length || !ps.all peers1.contains then
+      return .error (notSetUp s!"the master or its replicas changed before any probe was sent ({m1} -> {m})")
+  | none => return .error (notSetUp s!"the master or its replicas changed before any probe was sent (no following set)")
   -- 2. hold the pre forwards of the probe keys at the master, and send one probe through each replica
   if !(← setHold m1 true) then return .error (notSetUp s!"the hold file could not be created on {m1}")
   let stamp ← IO.monoMsNow
@@ -321,14 +336,15 @@ private def t10 : IO TestResult := do
     for _ in [0:3] do
       let again := match outcome with
         | .error why => containsSubstr why "the forced abort was not produced" || containsSubstr why "no attempt"
-            || containsSubstr why "did not name"
+            || containsSubstr why "did not name" || containsSubstr why "before any probe was sent"
         | .ok _ => false
       if again then
         if containsSubstr (match outcome with | .error w => w | .ok _ => "") "the forced abort was not produced" then
           c.event s!"round {r}: the forced abort was not produced (the drain was clean); the cluster settles and the round is tried again"
           discard <| waitClusterSettled cfg
           IO.sleep 15000
-        else if containsSubstr (match outcome with | .error w => w | .ok _ => "") "did not name" then
+        else if containsSubstr (match outcome with | .error w => w | .ok _ => "") "did not name"
+            || containsSubstr (match outcome with | .error w => w | .ok _ => "") "before any probe was sent" then
           -- the map was still changing BEFORE any probe was sent (nothing was written in this attempt);
           -- settle and produce the round again. A round whose probes were sent is never retried
           c.event s!"round {r}: not set up ({match outcome with | .error w => w | .ok _ => ""}); the cluster settles and the round is tried again"

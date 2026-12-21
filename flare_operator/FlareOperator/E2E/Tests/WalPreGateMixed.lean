@@ -202,12 +202,24 @@ private def g0 : IO TestResult := do
 private def replaceSlave (c : Ctx) (name : String) : IO Bool := do
   -- the delete goes through the operator's node guard webhook (failurePolicy Fail): right after the operator's
   -- own roll its Service can point at no ready endpoint, and a refused delete leaves the old pod in place
-  -- (815fb2b2 50715923747: the result was discarded, pgmix-nodes-1 was never deleted and the wait timed out).
-  -- A webhook-call failure is retried for up to 120 s; any other refusal is reported
+  -- (815fb2b2 50715923747: the result was discarded and pgmix-nodes-1 stayed the original rc81 pod until the
+  -- wait timed out; a refusal by the unreachable webhook is the likely cause, its message was not kept).
+  -- A webhook-call failure is retried until an absolute 120 s deadline; any other refusal is reported
   let uid0 ← podUidOf ns name
+  if uid0.isEmpty then
+    c.event s!"the UID of {name} could not be read before its delete; not deleted"
+    return false
+  let deadline := (← IO.monoMsNow) + 120000
   let mut deleted := false
-  for _ in [0:24] do
-    if !deleted then
+  while !deleted && (← IO.monoMsNow) < deadline do
+    -- never delete a pod that was already replaced (an earlier delete may have gone through)
+    let cur ← podUidOf ns name
+    if cur.isEmpty then
+      -- not readable (or the pod is between objects): read again, never delete blind
+      IO.sleep 2000
+    else if cur != uid0 then
+      deleted := true
+    else
       match ← kubectl ["delete", "pod", name, "-n", ns, "--wait=false"] with
       | .ok _ => deleted := true
       | .error e =>
@@ -221,7 +233,8 @@ private def replaceSlave (c : Ctx) (name : String) : IO Bool := do
     c.event s!"the delete of {name} was refused by an unreachable webhook for 120 s"
     return false
   waitForCondition s!"{name} is back as a Ready slave on this build" 300 (pollMs := 3000) do
-    if (← podUidOf ns name) == uid0 then return false
+    let cur ← podUidOf ns name
+    if cur.isEmpty || cur == uid0 then return false
     let obs ← observe c
     return obs.length == cfg.replicas && obs.all (·.ready)
       && (obs.find? fun o => o.name == name).any fun o => o.role == "slave" && !isOld o.image && !o.ip.isEmpty

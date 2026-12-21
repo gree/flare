@@ -27,6 +27,7 @@
 #ifndef	STATS_H
 #define	STATS_H
 
+#include <boost/function.hpp>
 #include <boost/lexical_cast.hpp>
 
 #include <map>
@@ -125,6 +126,20 @@ protected:
 	// until the item is released for all of them (an over-count, never under).
 	pthread_mutex_t _mutex_repl_in_flight;
 	map<string, uint64_t> _repl_in_flight;
+	// Client writes passed on to a master (pre forwards), per destination node
+	// key: those queued and not yet settled; the number of ATTEMPTS that may
+	// have been sent and ended with no answer known (connection lost, timed
+	// out, sent and not sent again: every such attempt counts, also one that
+	// a later attempt of the same item answered), and the monotonic ms at which
+	// the LAST of those attempts was sent. A planned handover reads them on the
+	// successor before it promotes it: an old master that is still an older
+	// release applies such a late pre as a replica's copy once the successor is
+	// the master (T9). All of them are changed and read under the one lock
+	// _mutex_repl_in_flight, so a reader's snapshot is consistent: the settle of
+	// an item and its unanswered record are one step.
+	map<string, uint64_t> _pre_in_flight;
+	map<string, uint64_t> _pre_unanswered_count;
+	map<string, uint64_t> _pre_unanswered_last_send_ms;
 	// Terminal outcomes of in-cluster forwards that the replica ANSWERED, per
 	// destination (review of 8d64aaf: "in flight = 0" also follows a forward
 	// that failed). failed = any answer other than stored / deleted / touched /
@@ -235,6 +250,30 @@ public:
 	void repl_in_flight_add(const string& dest);
 	void repl_in_flight_sub(const string& dest);
 	map<string, uint64_t> get_repl_in_flight(uint64_t& total);
+	void pre_in_flight_add(const string& dest);
+	// an attempt sent at `send_ms` (monotonic_ms) ended with no answer known
+	void pre_unanswered_mark(const string& dest, uint64_t send_ms);
+	// the forward is settled: counted out, in the same step as the record of an
+	// unanswered attempt (`unanswered`, sent at `send_ms`) that has not been
+	// recorded yet
+	void pre_in_flight_settle(const string& dest, bool unanswered, uint64_t send_ms);
+	// one consistent reading of everything above
+	struct pre_snapshot {
+		map<string, uint64_t> in_flight;			// destination -> queued, not settled
+		uint64_t total;											// sum of in_flight
+		map<string, uint64_t> unanswered;		// destination -> attempts ended with no answer (absent: 0)
+		map<string, uint64_t> age_ms;				// destination -> ms since the last of them was sent (absent: none)
+		uint64_t map_version;								// node map version read BEFORE the counts (get_pre_snapshot_after)
+	};
+	pre_snapshot get_pre_snapshot();
+	// The counts together with the map version the node had applied when the
+	// reading began: the version is read first, then the counts under their
+	// lock. A pre forward is routed by the map in force when it is counted, so
+	// once map_version is V1 or more the counts cover everything sent under an
+	// older map and nothing counted later goes to a master that V1 demoted. A
+	// version read after the counts proves nothing about them.
+	pre_snapshot get_pre_snapshot_after(const boost::function<uint64_t()>& read_map_version);
+	static uint64_t monotonic_ms();
 	void increment_proxy_write_failed(const string& dest);
 	void increment_proxy_write_skipped(const string& dest);
 	void increment_proxy_write_refused_rebuilding(const string& dest);

@@ -446,6 +446,10 @@ public:
 	}
 	vector<node> get_node();
 	vector<node> get_slave_node();
+	// True only when the map in force names the key's partition and its master
+	// is node_key. An unresolvable partition (empty map, no entry) is false:
+	// nothing is sent to a node not known to be the master.
+	bool is_forward_target_master(storage::entry& e, const string& node_key);
 
 	storage::hash_algorithm get_key_hash_algorithm() { return this->_key_hash_algorithm; };
 	storage::hash_algorithm get_proxy_hash_algorithm() { return this->_proxy_hash_algorithm; };

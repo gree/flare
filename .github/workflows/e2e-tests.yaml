@@ -107,7 +107,7 @@ jobs:
           # only minutes before the limit (Lean build ~60 min on those runners).
           default='[
             {"group":"topology","suites":"failover,read-balance,scale-out-master,scale-out-slave,scale-in-slave,scale-in-master,continuous-replication-enable-purged"},
-            {"group":"replication","suites":"cluster-replication,wal-retention-config,strict-durability,continuous-replication-purge,continuous-replication-limits,continuous-replication-lag-hold-tmpfs,continuous-replication-rebuild-tmpfs,continuous-replication-parked-slot,continuous-replication-redundant-discard,history-continuation-wal-pin-restart,history-continuation-handover,history-continuation-handover-follow-off,history-continuation-handover-rolling,history-continuation-recovery-replace,history-continuation-recovery-unfenced,history-continuation-recovery-breakglass,history-continuation-recovery-operator-restart"},
+            {"group":"replication","suites":"cluster-replication,wal-retention-config,strict-durability,continuous-replication-purge,continuous-replication-limits,continuous-replication-lag-hold-tmpfs,continuous-replication-rebuild-tmpfs,continuous-replication-parked-slot,continuous-replication-redundant-discard,history-continuation-wal-pin-restart,history-continuation-handover,history-continuation-handover-follow-off,history-continuation-handover-rolling,history-continuation-recovery-replace,history-continuation-recovery-replace-refused,history-continuation-recovery-unfenced,history-continuation-recovery-breakglass,history-continuation-recovery-operator-restart"},
             {"group":"wal-recovery","suites":"wal-bandwidth-throttle,wal-incremental-sync,wal-purged-fallback,orphan-scan-purge,terminating-pod-handling,continuous-replication-multipart-lag-hold"},
             {"group":"empty-source","suites":"empty-source"},
             {"group":"r3-source","suites":"r3-source-change,read-timeout-reload,v-capture-resources"},
@@ -168,11 +168,16 @@ jobs:
             {"group":"perf-compare","suites":"perf-compare"},
             {"group":"wal-archive","suites":"wal-archive"},
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-restore"},
+            {"group":"wal-pre-forward-flip","suites":"wal-pre-forward-flip"},
+            {"group":"wal-pre-gate-mixed","suites":"wal-pre-gate-mixed"},
+            {"group":"wal-pre-gate-mixed-stop","suites":"wal-pre-gate-mixed-stop"},
             {"group":"wal-follow-dial","suites":"wal-standby-dial,wal-standby-split"},
             {"group":"wal-follow-dial-count","suites":"wal-standby-dial-count"},
             {"group":"wal-follow-dial-roll","suites":"wal-standby-dial-roll-p1,wal-standby-dial-roll-p2"},
             {"group":"wal-follow-hold","suites":"wal-standby-hold"},
             {"group":"wal-follow-upgrade","suites":"wal-standby-upgrade"},
+            {"group":"rc81-rollback","suites":"rc81-rollback"},
+            {"group":"rc81-rollback-standby","suites":"rc81-rollback-standby-rc81,rc81-rollback-standby-rc82"},
             {"group":"wal-follow-retire","suites":"wal-standby-retire"},
             {"group":"node-ops-standby-dial-cordon","suites":"wal-standby-dial-cordon-p2"},
             {"group":"continuous-replication","suites":"copy-retention-measure,continuous-replication,continuous-replication-scale,continuous-replication-sustained,continuous-replication-outage,continuous-replication-outage-tmpfs,visibility-bench"}

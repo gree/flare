@@ -106,6 +106,30 @@ namespace test_snapshot_reader
 		cut_assert_true(sent == content, cut_message("the streamed bytes differ from the file"));
 	}
 
+	// the caller's bound ends the CRC pass: a progress callback that returns false stops it (crc() = -1)
+	// after that step, not at the end of the file (a capture's deadline inside the throttled pass)
+	int g_steps_allowed = 0;
+	int g_steps_seen = 0;
+	bool stop_after_steps(void*, uint64_t)
+	{
+		g_steps_seen++;
+		return g_steps_seen < g_steps_allowed;
+	}
+
+	void test_crc_pass_stops_when_the_progress_callback_says_so()
+	{
+		g_path = make_file(4 * kChunk, NULL);
+		fake_throttle t(1ULL << 30);
+		snapshot_reader r(&t, kChunk);
+		cut_assert_equal_int(0, r.open(g_path));
+		vector<char> buf(kChunk);
+		uint32_t crc = 0;
+		g_steps_allowed = 2;
+		g_steps_seen = 0;
+		cut_assert_equal_int(-1, r.crc(crc, &buf[0], &stop_after_steps, NULL));
+		cut_assert_equal_int(2, g_steps_seen);
+	}
+
 	// ALL disk reads are charged: the CRC pass and the stream pass, chunk by chunk; the fake
 	// clock then bounds the read rate to the limit (before this change the CRC pass was free)
 	void test_both_passes_are_charged_and_the_read_rate_is_bounded()
@@ -296,7 +320,7 @@ namespace test_snapshot_reader
 	struct sampled {
 		volatile uint64_t pass_bytes;
 	};
-	void on_pass_bytes(void* ctx, uint64_t b) { static_cast<sampled*>(ctx)->pass_bytes = b; }
+	bool on_pass_bytes(void* ctx, uint64_t b) { static_cast<sampled*>(ctx)->pass_bytes = b; return true; }
 	struct sampler {
 		sampled* s;
 		vector<uint64_t> seen;

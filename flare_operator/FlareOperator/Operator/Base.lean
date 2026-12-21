@@ -571,6 +571,13 @@ initialize windowPrecommitRef : IO.Ref (List WindowPrecommit) ← IO.mkRef []
     replacement's commit-time read (PromotionEvidence.presentMasterAtCommit).
     Set right before commitPromote, empty for any other commit. -/
 initialize handoverFencedOutRef : IO.Ref (List String) ← IO.mkRef []
+/-- A3b: the replacement commit of THIS tick, as (successor, partition, fencedOut):
+    the one entry whose own map (V3) is being committed, which the ledger the
+    history intent reads does not hold yet. Set right before the replacement's
+    commitPromote and emptied after it and at every other commit, so a supersede of a
+    pending history intent never reads another partition's or an earlier commit's
+    replacement (`HandoverDrive.intentSuperseded`). -/
+initialize handoverCommitSupersedeRef : IO.Ref (List (String × Nat × String)) ← IO.mkRef []
 /-- A3b: the replacement of a stopped successor promotes a replica that
     COMMITTED the continued history (key, master_id, E'): the authoritative
     history still names E, so the commit-time reading says "rejoining"; this

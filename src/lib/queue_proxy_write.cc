@@ -32,7 +32,10 @@
 #include <cctype>
 #include <set>
 #include <pthread.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include <boost/lexical_cast.hpp>
 #include "handler_proxy.h"
 #include "app.h"
@@ -67,6 +70,12 @@ queue_proxy_write::queue_proxy_write(cluster* cl, storage* st, vector<string> pr
 		_result(op::result_none),
 		_result_message(""),
 		_post_proxy(false),
+		_forward_kind(op::forward_none),
+		_maybe_sent(false),
+		_pre_dest(""),
+		_pre_answered(false),
+		_pre_attempt_open(false),
+		_pre_send_ms(0),
 		_generic_value(0),
 		_foreign(false),
 		_in_flight(false),
@@ -98,6 +107,9 @@ queue_proxy_write::queue_proxy_write(cluster* cl, storage* st, vector<string> pr
  *	dtor for queue_proxy_write
  */
 queue_proxy_write::~queue_proxy_write() {
+	// an item destroyed before its thread settled it (abandoned, queue closed):
+	// not sent = nothing to remember, possibly sent = unanswered
+	this->settle_pre_in_flight();
 	if (this->_in_flight) {
 		stats_object->crepl_in_flight_sub();
 	}
@@ -125,6 +137,41 @@ void queue_proxy_write::track_repl_in_flight(const string& dest) {
 	this->_repl_dests.push_back(dest);
 	stats_object->repl_in_flight_add(dest);
 	pthread_mutex_unlock(&this->_mutex_repl_dests);
+}
+
+void queue_proxy_write::track_pre_in_flight(const string& dest) {
+	if (this->_post_proxy) {
+		return;
+	}
+	// a rerouted item (skipped, queued again) is counted for the new destination
+	this->settle_pre_in_flight();
+	pthread_mutex_lock(&this->_mutex_repl_dests);
+	this->_pre_dest = dest;
+	stats_object->pre_in_flight_add(dest);
+	pthread_mutex_unlock(&this->_mutex_repl_dests);
+}
+
+void queue_proxy_write::settle_pre_in_flight() {
+	pthread_mutex_lock(&this->_mutex_repl_dests);
+	if (!this->_pre_dest.empty()) {
+		// every attempt that was possibly sent and not answered is recorded
+		// (the destination may still apply it: an old release applies it as a
+		// replica's copy once its sender is the master); an answered one, or one
+		// never sent, leaves no trace
+		// an attempt still open (sent, thread gone before an answer or a failure
+		// was seen) is unanswered; the record and the count-out are one step
+		stats_object->pre_in_flight_settle(this->_pre_dest, this->_pre_attempt_open, this->_pre_send_ms);
+		this->_pre_attempt_open = false;
+		this->_pre_dest.clear();
+	}
+	pthread_mutex_unlock(&this->_mutex_repl_dests);
+}
+
+bool queue_proxy_write::pre_tracked() {
+	pthread_mutex_lock(&this->_mutex_repl_dests);
+	const bool r = !this->_pre_dest.empty();
+	pthread_mutex_unlock(&this->_mutex_repl_dests);
+	return r;
 }
 
 /**
@@ -298,10 +345,38 @@ string queue_proxy_write::foreign_outcome_counter(const string& sent_op, op::res
 }
 
 // {{{ public methods
+void queue_proxy_write::freeze_forward_kind() {
+	if (this->_forward_kind == op::forward_none && !this->_foreign) {
+		this->_forward_kind = this->_post_proxy ? op::forward_post : op::forward_pre;
+	}
+}
+
+bool queue_proxy_write::is_idempotent_op(const string& op_ident) {
+	// the same change sent twice leaves the same state: a set (with its
+	// version or none), a delete, a touch/gat. add, replace, cas, append,
+	// prepend, incr and decr give another result (or another value) a second time.
+	return op_ident == "set" || op_ident == "delete" || op_ident == "touch" || op_ident == "gat";
+}
+
 int queue_proxy_write::run(shared_connection c) {
 	if (this->_foreign && this->_post_proxy) {
 		return this->_run_foreign(c);
 	}
+	if (this->_post_proxy) {
+		return this->_run_attempts(c);
+	}
+	this->_pre_answered = false;
+	const int r = this->_run_attempts(c);
+	// the outcome of this pre forward is known (answered, skipped before any
+	// send, failed): out of proxy_pre_in_flight. Each attempt that was sent and
+	// got no answer was recorded when it failed (or is recorded now when it was
+	// still open). A skipped item that is routed again is counted again when it
+	// is queued again.
+	this->settle_pre_in_flight();
+	return r;
+}
+
+int queue_proxy_write::_run_attempts(shared_connection c) {
 #ifdef DEBUG
 	if (const connection_tcp* ctp = dynamic_cast<const connection_tcp*>(c.get())) {
 		log_debug("proxy request (write) (host=%s, port=%d, op=%s, key=%s, version=%u)", ctp->get_host().c_str(), ctp->get_port(), this->_op_ident.c_str(), this->_entry.key.c_str(), this->_entry.version);
@@ -345,6 +420,8 @@ int queue_proxy_write::run(shared_connection c) {
 		return -1;
 	}
 	p->set_proxy(this->_proxy);
+	this->freeze_forward_kind();
+	p->set_forward_kind(this->_forward_kind);
 	// _entry.repl_tag was set by the ctor, before the item was shared
 
 	if (held) {
@@ -355,8 +432,93 @@ int queue_proxy_write::run(shared_connection c) {
 	}
 	int retry = held ? 1 : queue_proxy_write::max_retry;
 	while (!held && retry > 0) {
-		if (p->run_client(this->_entry) >= 0) {
-			break;
+		if (!this->_post_proxy && this->_cluster != NULL) {
+			// Before EACH attempt of a client write on its way to the master:
+			// the destination may have stopped being the master of the key's
+			// partition while the forward waited (behind a connect that kept
+			// failing, behind earlier forwards). Sent now, a node that became a
+			// replica of the new master would answer for a write the new master
+			// never has (T9, 50575272362). Not yet sent by any attempt: skipped,
+			// and the sender routes it again by the map in force. Possibly sent:
+			// never skipped (it may be applied already) and never sent again
+			// unless the same change repeated is the same state.
+			string dest_key;
+			if (const connection_tcp* dctp = dynamic_cast<const connection_tcp*>(c.get())) {
+				dest_key = this->_cluster->to_node_key(dctp->get_host(), dctp->get_port());
+			}
+			if (!dest_key.empty() && !this->_cluster->is_forward_target_master(this->_entry, dest_key)) {
+				if (!this->_maybe_sent) {
+					log_notice("skip a client write queued to %s: it is not the master of the key's partition in the map in force (key=%s)", dest_key.c_str(), this->_entry.key.c_str());
+					this->_skipped = true;
+					delete p;
+					return 0;
+				}
+				log_warning("a client write sent to %s may have been applied there, and it is not the master of the key's partition now: not sent again, the client hears an error (op=%s, key=%s)", dest_key.c_str(), this->_op_ident.c_str(), this->_entry.key.c_str());
+				delete p;
+				return -1;
+			}
+			if (this->_maybe_sent && !queue_proxy_write::is_idempotent_op(this->_op_ident)) {
+				log_warning("a client %s sent to %s got no answer: not sent again (it is not idempotent), the client hears an error (key=%s)", this->_op_ident.c_str(), dest_key.c_str(), this->_entry.key.c_str());
+				delete p;
+				return -1;
+			}
+		}
+		// TEST SEAM (E2E only, never set in production): a pre forward whose key
+		// starts with FLARE_TEST_PRE_SEND_HOLD_PREFIX waits here, AFTER the check
+		// above found the destination to be the master and BEFORE the first byte is
+		// sent, while the file FLARE_TEST_PRE_SEND_HOLD_FILE exists (at most 300 s).
+		// The E2E promotes this node meanwhile: the destination, a release that
+		// judges a pre by its sender's role in its own map, would then take the late
+		// forward for a replica's copy (the T9 hole of a mixed update). The forward
+		// is counted in proxy_pre_in_flight the whole time.
+		if (!this->_post_proxy) {
+			static const char* send_hold_file = getenv("FLARE_TEST_PRE_SEND_HOLD_FILE");
+			static const char* send_hold_prefix = getenv("FLARE_TEST_PRE_SEND_HOLD_PREFIX");
+			struct stat send_hold_st;
+			if (send_hold_file != NULL && send_hold_file[0] != '\0' && send_hold_prefix != NULL && send_hold_prefix[0] != '\0'
+					&& this->_entry.key.compare(0, strlen(send_hold_prefix), send_hold_prefix) == 0 && stat(send_hold_file, &send_hold_st) == 0) {
+				log_warning("TEST SEAM: a pre forward is held before it is sent (key=%s, file=%s)", this->_entry.key.c_str(), send_hold_file);
+				for (int i = 0; i < 6000 && stat(send_hold_file, &send_hold_st) == 0; i++) {
+					usleep(50 * 1000);
+				}
+				log_warning("TEST SEAM: the held pre forward is sent now (key=%s)", this->_entry.key.c_str());
+			}
+		}
+		// pre only: the item of a post is shared by the threads of every replica
+		// (cluster::_post_proxy_write), a pre has one destination (one enqueue to
+		// the master; a rerouted one is queued again only after it was skipped)
+		if (!this->_post_proxy) {
+			this->_maybe_sent = true;
+		}
+		if (this->_post_proxy) {
+			if (p->run_client(this->_entry) >= 0) {
+				break;
+			}
+		} else {
+			// pre: EVERY attempt is counted. The answer is always read: a client's
+			// noreply is not passed on (an older release does not answer a noreply
+			// request, so its forward could never be told from one that was lost);
+			// the client still gets nothing for it (the sender does not wait).
+			const uint32_t client_option = this->_entry.option;
+			this->_entry.option &= ~storage::option_noreply;
+			this->_pre_send_ms = stats::monotonic_ms();
+			this->_pre_attempt_open = true;
+			const int rc = p->run_client(this->_entry);
+			this->_entry.option = client_option;
+			if (rc >= 0) {
+				this->_pre_attempt_open = false;
+				break;
+			}
+			// sent (maybe) and no answer: recorded now, though a later attempt of
+			// this item may be answered (the first may still reach its destination)
+			this->_pre_attempt_open = false;
+			string dest;
+			pthread_mutex_lock(&this->_mutex_repl_dests);
+			dest = this->_pre_dest;
+			pthread_mutex_unlock(&this->_mutex_repl_dests);
+			if (!dest.empty()) {
+				stats_object->pre_unanswered_mark(dest, this->_pre_send_ms);
+			}
 		}
 		if (c->is_available() == false) {
 #ifdef DEBUG
@@ -405,6 +567,9 @@ int queue_proxy_write::run(shared_connection c) {
 	// this thread's answer, in locals: the item is shared by every replica's
 	// thread, so its fields are written once below, under _mutex_result
 	const op::result r = p->get_result();
+	if (!this->_post_proxy) {
+		this->_pre_answered = true;
+	}
 	string msg;
 	if (stats_object->diag_enabled() && this->_post_proxy) {
 		if (const connection_tcp* ctp = dynamic_cast<const connection_tcp*>(c.get())) {

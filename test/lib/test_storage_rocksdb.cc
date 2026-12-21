@@ -54,6 +54,8 @@
 #include <cstdlib>
 #include <malloc.h>
 #include <unistd.h>
+#include <poll.h>
+#include <set>
 #include <dirent.h>
 #include <dirent.h>
 #include <cerrno>
@@ -77,6 +79,9 @@ namespace test_storage_rocksdb
 
 	void setup()
 	{
+		// the armed durable-count paths stay tested; rc82 itself refuses to arm (see
+		// test_rc81_compat_*), so the tests of those paths allow it explicitly
+		storage_rocksdb::set_allow_durable_count_arm_for_test(true);
 		stats_object = new stats();
 		stats_object->update_timestamp();
 		const char *db_dir;
@@ -134,9 +139,37 @@ namespace {
 	const char wal_master_dir[] = "tmp_rocksdb_wal_master";
 	const char wal_slave_dir[]  = "tmp_rocksdb_wal_slave";
 
+	// The handles make_rocksdb() returned and drop_rocksdb*() has not released. RocksDB keeps its directory
+	// lock per process and per path, and removing the directory does not release it: a test that fails (a
+	// cut_assert leaves the function) while it holds a handle would make every later open of the same path
+	// fail ("lock held by current process"), and every write to the then NULL handle -1. teardown() closes
+	// what is left here.
+	std::set<storage_rocksdb*>& open_handles() {
+		static std::set<storage_rocksdb*> h;
+		return h;
+	}
+
+	// a handle that takes itself off the list when it is deleted by whatever path (most tests `delete` it)
+	struct tracked_rocksdb : public storage_rocksdb {
+		tracked_rocksdb(const char* dir, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g)
+			: storage_rocksdb(dir, a, b, c, d, e, f, g) {
+			open_handles().insert(this);
+		}
+		virtual ~tracked_rocksdb() { open_handles().erase(this); }
+	};
+
+	void release_leftover_handles() {
+		const std::set<storage_rocksdb*> left(open_handles());
+		for (std::set<storage_rocksdb*>::const_iterator i = left.begin(); i != left.end(); ++i) {
+			(*i)->close();
+			delete *i;
+		}
+		open_handles().clear();
+	}
+
 	storage_rocksdb* make_rocksdb(const char* dir) {
 		mkdir(dir, 0700);
-		storage_rocksdb* s = new storage_rocksdb(
+		storage_rocksdb* s = new tracked_rocksdb(
 			dir,
 			32,     // mutex_slot_size
 			4,      // header_cache_size
@@ -547,8 +580,10 @@ void test_metadata_rows_minus_tombstones_is_not_the_live_count() {
 	}
 	for (size_t i = 0; i < h.size(); i++) db->DestroyColumnFamilyHandle(h[i]);
 	delete db;
-	cut_assert_equal_int(2, meta_rows);		// "b" (removed locally) and the tombstone
-	cut_assert_operator(meta_rows - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
+	// "b" (removed locally), the tombstone, and the clean-close count record (kept in this family
+	// since rc81 rollback compatibility)
+	cut_assert_equal_int(3, meta_rows);
+	cut_assert_operator(meta_rows - 1 - static_cast<int>(tomb), !=, live);	// 1 != 2: not exact, so never used as the count
 	cut_remove_path(dir, NULL);
 }
 
@@ -8530,6 +8565,8 @@ namespace {
 	struct serve_op : public op_repl_snapshot {
 		serve_op(shared_connection c, storage* st) : op_repl_snapshot(c, st) {}
 		using op_repl_snapshot::_run_server;
+		// what the request word "hdr=ext" of this release's receiver sets (the test calls _run_server, not the request parse)
+		void ask_extended_header() { this->_want_ext_header = true; }
 	};
 
 	struct serve_run {
@@ -8696,6 +8733,7 @@ void test_live_progress_of_a_throttled_serve_to_an_external_follower() {
 	cut_assert_operator(sp.afd, >=, 0);
 	shared_connection sc(new connection_tcp(sp.afd, sp.addr));
 	serve_op* sop = new serve_op(sc, m);
+	sop->ask_extended_header();		// the receiver below is this release's: it names the total in its progress
 	live_serve_run sr;
 	sr.op = sop;
 	sr.done = false;
@@ -11225,6 +11263,230 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		cut_remove_path(lc_raw_dir, NULL);
 	}
 
+	// ---- rc81 rollback compatibility ------------------------------------------------------
+	// rc81 (v0.1.0-rc81) opens this data dir and treats every default-family key that its own
+	// is_reserved_key does not list as a user key (count, dump, get, replication, truncate).
+	// This is that list, copied from rc81's storage_rocksdb.cc.
+	bool rc81_is_reserved_key(const string& key) {
+		static const char* const names[] = {
+			"__flare_repl_last_lsn", "__flare_repl_master_id", "__flare_repl_source_epoch",
+			"__flare_repl_source_epoch_reason", "__flare_repl_incarnation", "__flare_repl_restore_done",
+			"__flare_repl_rebuilt_from", "__flare_repl_rebuilt_from_suspended", "__flare_copy_id",
+			"__flare_bulk_chain", "__flare_bulk_pending", "__flare_partition_binding",
+			"__flare_restored_unverified", "__flare_repl_pending_history", "__flare_repl_continued",
+			"__flare_repl_continuation", "__flare_standby_continuation", "__flare_user_write_state"
+		};
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			if (key == names[i]) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// the keys of the default family of a CLOSED data dir that rc81 would show as user keys
+	// (the column families are listed, as rc81 does, and all but the default one ignored)
+	vector<string> rc81_visible_default_keys(const char* data_dir) {
+		const string dir_s = string(data_dir) + "/flare.rocksdb";
+		const char* dir = dir_s.c_str();
+		vector<string> names;
+		rocksdb::Options o;
+		cut_assert_true(rocksdb::DB::ListColumnFamilies(o, dir, &names).ok());
+		vector<rocksdb::ColumnFamilyDescriptor> cfs;
+		for (size_t i = 0; i < names.size(); i++) {
+			cfs.push_back(rocksdb::ColumnFamilyDescriptor(names[i], rocksdb::ColumnFamilyOptions()));
+		}
+		// rc81 opens only these two: any other family would make its open fail
+		cut_assert_true(names.size() <= 2);
+		for (size_t i = 0; i < names.size(); i++) {
+			cut_assert_true(names[i] == "default" || names[i] == "flare_repl_meta");
+		}
+		vector<rocksdb::ColumnFamilyHandle*> hs;
+		rocksdb::DB* db = NULL;
+		cut_assert_true(rocksdb::DB::OpenForReadOnly(rocksdb::DBOptions(), dir, cfs, &hs, &db).ok());
+		vector<string> visible;
+		rocksdb::Iterator* it = db->NewIterator(rocksdb::ReadOptions(), hs[0]);
+		for (it->SeekToFirst(); it->Valid(); it->Next()) {
+			if (!rc81_is_reserved_key(it->key().ToString())) {
+				visible.push_back(it->key().ToString());
+			}
+		}
+		delete it;
+		for (size_t i = 0; i < hs.size(); i++) {
+			db->DestroyColumnFamilyHandle(hs[i]);
+		}
+		delete db;
+		return visible;
+	}
+
+	void test_rc81_compat_close_leaves_no_rc82_key_in_the_data_family() {
+		const char dir[] = "tmp_rocksdb_rc81_compat";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb* s = make_rocksdb(dir);
+		const int n = 50;
+		for (int i = 0; i < n; i++) {
+			char k[32];
+			snprintf(k, sizeof(k), "k%d", i);
+			cut_assert_equal_int(0, storage_set_string(s, k, "v"));
+		}
+		drop_rocksdb_noremove(s);		// the clean close writes the count record
+		vector<string> v = rc81_visible_default_keys(dir);
+		cppcut_assert_equal(static_cast<size_t>(n), v.size());
+		for (size_t i = 0; i < v.size(); i++) {
+			cut_assert_equal_char('k', v[i][0]);
+		}
+		// and the record is still used by the next open (it moved, it did not go away)
+		s = make_rocksdb(dir);
+		cppcut_assert_equal(static_cast<uint64_t>(n), static_cast<uint64_t>(s->count()));
+		drop_rocksdb(s, dir);
+	}
+
+	void test_rc81_compat_handover_record_is_not_a_data_family_key() {
+		win_fixture f;
+		win_open(f, 20, 5);
+		string res;
+		storage_rocksdb::pending_history out;
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_open(win_replica_open(f, "w-a", 5), out, res));
+		cut_assert_equal_int(0, f.s->history_discard_g("w-a", 5, "rollback", res));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		cut_assert_equal_string("discarded", snap.done_state.c_str());
+		drop_rocksdb(f.scratch, win_scratch_dir);
+		drop_rocksdb_noremove(f.s);
+		vector<string> v = rc81_visible_default_keys(win_dir);
+		cppcut_assert_equal(static_cast<size_t>(0), v.size());
+		// the record survives the restart where it now lives
+		f.s = make_rocksdb(win_dir);
+		cut_assert_equal_int(0, f.s->history_fence_snapshot(snap));
+		cut_assert_equal_string("w-a", snap.done_hid.c_str());
+		drop_rocksdb(f.s, win_dir);
+	}
+
+	// rc81 did not reserve these two names: a value under either is a user's. rc82 keeps and shows it
+	// (no reservation, no delete at open); no release tag ever wrote them as internal rows.
+	void test_rc81_compat_old_internal_names_are_plain_user_keys() {
+		const char dir[] = "tmp_rocksdb_rc81_compat_legacy";
+		const char* const names[] = { "__flare_repl_handover_done", "__flare_count_record" };
+		cut_remove_path(dir, NULL);
+		storage_rocksdb* s = make_rocksdb(dir);
+		cut_assert_equal_int(0, storage_set_string(s, "a", "1"));
+		for (int i = 0; i < 2; i++) {
+			cut_assert_false(storage_rocksdb::is_reserved_key(names[i]));
+			cut_assert_equal_int(0, storage_set_string(s, names[i], string("user value ") + names[i]));
+		}
+		cppcut_assert_equal(static_cast<uint64_t>(3), static_cast<uint64_t>(s->count()));
+		drop_rocksdb_noremove(s);
+		for (int round = 0; round < 2; round++) {
+			s = make_rocksdb(dir);
+			for (int i = 0; i < 2; i++) {
+				string out;
+				cut_assert_equal_int(0, storage_get_string(s, names[i], out));
+				cut_assert_equal_string((string("user value ") + names[i]).c_str(), out.c_str());
+			}
+			cppcut_assert_equal(static_cast<uint64_t>(3), static_cast<uint64_t>(s->count()));
+			drop_rocksdb_noremove(s);
+			// what rc81 sees in the data family: all three keys
+			cppcut_assert_equal(static_cast<size_t>(3), rc81_visible_default_keys(dir).size());
+		}
+		cut_remove_path(dir, NULL);
+	}
+
+	storage_rocksdb::pending_history legacy_race_prepare_in(const win_fixture& f, const char* hid) {
+		storage_rocksdb::pending_history in;
+		in.hid = hid;
+		in.partition = 0;
+		in.successor = "succ:12121";
+		in.from_epoch = f.e0;
+		in.to_epoch = "99:legacyrace";
+		in.seq = 4242;
+		in.master_id = "legacy-race-master";
+		in.deadline_ms = wal_pin::now_ms() + 60000;
+		return in;
+	}
+
+	// gate passed (no generation yet) -> a generation is installed -> the old-form operation runs:
+	// it decides again under its own lock and is refused; nothing changes.
+	void test_legacy_form_operations_recheck_the_gate_under_their_lock() {
+		for (int which = 0; which < 4; which++) {
+			win_fixture f;
+			win_open(f, 20, 0);
+			string res;
+			storage_rocksdb::pending_history before, after;
+			if (which >= 2) {
+				// a legacy record exists (prepared before the generation)
+				cut_assert_equal_int(0, f.s->history_replica_prepare(legacy_race_prepare_in(f, "h-old"), f.inc, res));
+				cut_assert_equal_string("prepared", res.c_str());
+			}
+			cut_assert_equal_string("", f.s->history_legacy_gate().c_str());	// the caller's gate passes
+			storage_rocksdb::fence_snapshot snap;
+			cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));	// ... the install completes
+			f.s->history_note_gen_activity();
+			const bool had = f.s->get_pending_history(before);
+			storage_rocksdb::pending_history out;
+			int rc = 0;
+			if (which == 0) {
+				rc = f.s->history_promote_prepare("h-new", 0, "me:12121", wal_pin::now_ms() + 60000, out, res, NULL, true);
+			} else if (which == 1) {
+				rc = f.s->history_replica_prepare(legacy_race_prepare_in(f, "h-new"), f.inc, res, true);
+			} else if (which == 2) {
+				rc = f.s->history_arm("h-old", 5, res, true);
+			} else {
+				rc = f.s->history_discard("h-old", "stale operator", res, true);
+			}
+			cut_assert_equal_int(-1, rc);
+			cut_assert_equal_string("refused:gen_required", res.c_str());
+			const bool has = f.s->get_pending_history(after);
+			cppcut_assert_equal(had, has);
+			if (had) {
+				cut_assert_equal_string(storage_rocksdb::serialize_pending(before).c_str(), storage_rocksdb::serialize_pending(after).c_str());
+			}
+			// flared's own calls (no mark) are not gated
+			if (which == 3) {
+				cut_assert_equal_int(0, f.s->history_discard("h-old", "internal", res));
+				cut_assert_equal_string("discarded", res.c_str());
+			}
+			win_close(f);
+		}
+	}
+
+	void test_legacy_form_operations_pass_after_the_generation_retired() {
+		win_fixture f;
+		win_open(f, 20, 0);
+		string res;
+		cut_assert_equal_int(0, f.s->history_replica_prepare(legacy_race_prepare_in(f, "h-old"), f.inc, res));
+		storage_rocksdb::fence_snapshot snap;
+		cut_assert_equal_int(0, f.s->history_fence_install(7, snap, res));
+		f.s->history_note_gen_activity();
+		cut_assert_equal_int(-1, f.s->history_discard("h-old", "stale operator", res, true));
+		cut_assert_equal_string("refused:gen_required", res.c_str());
+		f.s->set_fence_quiet_ms(0);	// no leader operation for the quiet time: retired by the old-form operation
+		cut_assert_equal_int(0, f.s->history_discard("h-old", "stale operator", res, true));
+		cut_assert_equal_string("discarded", res.c_str());
+		cut_assert_true(f.s->history_gen_retired());
+		win_close(f);
+	}
+
+	void test_rc81_compat_durable_count_is_never_armed() {
+		const char dir[] = "tmp_rocksdb_rc81_compat_arm";
+		cut_remove_path(dir, NULL);
+		storage_rocksdb::set_allow_durable_count_arm_for_test(false);
+		storage_rocksdb* s = make_rocksdb(dir);
+		string r;
+		cut_assert_equal_int(-1, s->durable_count_arm("v1:2:7:abc123", r));
+		cut_assert_equal_string("refused:rollback_compat", r.c_str());
+		cut_assert_false(s->durable_count_armed());
+		cut_assert_equal_string("off", s->durable_count_state().c_str());
+		drop_rocksdb_noremove(s);
+		// no marker family, no counter key, no armed file
+		vector<string> names;
+		cut_assert_true(rocksdb::DB::ListColumnFamilies(rocksdb::Options(), string(dir) + "/flare.rocksdb", &names).ok());
+		cppcut_assert_equal(static_cast<size_t>(2), names.size());
+		cut_assert_equal_int(-1, access((string(dir) + "/" + storage_rocksdb::kDurableCountArmedFile).c_str(), F_OK));
+		cut_remove_path(dir, NULL);
+	}
+
 	void test_live_count_counter_namespace_is_reserved() {
 		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_0"));
 		cut_assert_true(storage_rocksdb::is_reserved_key("__flare_live_count_15"));
@@ -13214,23 +13476,13 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 	}
 
 	namespace {
-		struct dc_writer_arg {
-			storage_rocksdb* s;
-			int id;
-		};
-		void* dc_writer_main(void* p) {
-			dc_writer_arg* a = static_cast<dc_writer_arg*>(p);
-			unsigned seed = 1234u + a->id;
-			for (;;) {
-				const int k = rand_r(&seed) % 4000;
-				const string key = "w" + boost::lexical_cast<string>(a->id) + "-" + boost::lexical_cast<string>(k);
-				if (rand_r(&seed) % 3 == 0) {
-					storage_remove_key(a->s, key);
-				} else {
-					dc_set(a->s, key, "value");
-				}
-			}
-			return NULL;
+		// The writer child is started with fork+exec of dc_sigkill_writer (test/lib), not with a bare fork():
+		// this process is multi-threaded (RocksDB's default Env keeps background threads, and the earlier
+		// tests leave their pools behind), and a forked child inherits that state without the threads, so its
+		// open or its writes could wait for a flush no thread would run (nix-linux 50505983442, 50498039242).
+		string dc_writer_path() {
+			const char* base = getenv("BASE_DIR");		// test/, set by run-tests.sh
+			return string(base ? base : ".") + "/lib/dc_sigkill_writer";
 		}
 	}
 
@@ -13240,26 +13492,38 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 		for (int round = 0; round < 6; round++) {
 			storage_rocksdb* s = dc_ready(wal_master_dir);
 			drop_rocksdb_noremove(s);
+			int ready[2];
+			cut_assert_equal_int(0, pipe(ready));
+			const string writer = dc_writer_path();
+			const string fdarg = boost::lexical_cast<string>(ready[1]);
+			const string syncarg = round % 2 == 1 ? "1" : "0";
 			const pid_t pid = fork();
 			cut_assert_operator(pid, >=, 0);
 			if (pid == 0) {
-				storage_rocksdb* c = new storage_rocksdb(wal_master_dir, 32, 4, 16, 4, 2, 86400, 1024, round % 2 == 1);
-				if (c->open() < 0) {
-					_exit(3);
-				}
-				pthread_t th[4];
-				dc_writer_arg a[4];
-				for (int i = 0; i < 4; i++) {
-					a[i].s = c;
-					a[i].id = i;
-					pthread_create(&th[i], NULL, dc_writer_main, &a[i]);
-				}
-				for (;;) { sleep(1); }
+				// only async-signal-safe calls between fork and exec; the pipe's read end is close-on-exec
+				fcntl(ready[0], F_SETFD, FD_CLOEXEC);
+				execl(writer.c_str(), writer.c_str(), wal_master_dir, syncarg.c_str(), fdarg.c_str(), (char*)NULL);
+				_exit(127);
 			}
-			usleep(150000 + round * 120000);
+			close(ready[1]);
+			// the child reports 'o' (opened) and then 'w' (a write landed); a stall shows which stage it was in
+			char stage_seen = '-';
+			bool wrote = false;
+			for (;;) {
+				struct pollfd pfd;
+				pfd.fd = ready[0];
+				pfd.events = POLLIN;
+				char got = 0;
+				if (poll(&pfd, 1, 60000) != 1 || read(ready[0], &got, 1) != 1) { break; }
+				stage_seen = got;
+				if (got == 'w') { wrote = true; break; }
+			}
+			close(ready[0]);
+			if (wrote) { usleep(150000 + round * 120000); }	// then it keeps writing for a different time each round
 			kill(pid, SIGKILL);
 			int status = 0;
 			waitpid(pid, &status, 0);
+			cut_assert_true(wrote, cut_message("round %d: the child wrote nothing in 60 s (last stage: %c; - none, o opened)", round, stage_seen));
 			s = make_rocksdb(wal_master_dir);
 			cppcut_assert_equal(static_cast<uint64_t>(0), s->live_count_scans_for_test(), cut_message("round %d: scanned", round));
 			cut_assert_true(s->durable_count_on());
@@ -13613,6 +13877,7 @@ void test_request_latency_during_reload_and_seed_checkpoint() {
 
 	void teardown()
 	{
+		release_leftover_handles();		// before the directories go: see open_handles()
 		delete rocksdb_tester;
 		cut_remove_path(tmp_dir, NULL);
 		// the external-follower registry is process-wide: a test that failed before its own reset() must not leave

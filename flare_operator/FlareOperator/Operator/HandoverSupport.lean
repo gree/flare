@@ -188,6 +188,62 @@ def statDest (out name dest : String) : Option Nat :=
   | some n => some n
   | none => if (statNat out name).isSome then some 0 else none
 
+/-- The boot id of a recorded successor binding (`uid|boot|copy`). -/
+def bindingBoot (b : String) : String := ((b.splitOn "|").drop 1).head?.getD ""
+
+/-- The evidence the V2 gate reads, from the SUCCESSOR's stats reply (one
+    reply = one snapshot of its counters) and the old master's (its release and
+    its process age). `bound` is the successor binding the demote recorded and
+    `v1` the version of the map that demoted the old master.
+    - the reply must be complete and carry the total `proxy_pre_in_flight` (a
+      flared without the statistic is `none`: not known);
+    - it must be of the bound boot (`reconstruction_boot_id` = the binding's)
+      and show a map of version `v1` or more applied BEFORE its counts were taken
+      (`proxy_pre_map_version`);
+    - `ordered`: the successor's reply was read before the old master's (the
+      caller guarantees it; see `PreFwd.orderedReads`);
+    - the old master judges a marked pre by the mark when ITS reply carries
+      `proxy_pre_in_flight`; a complete reply without it is an older release;
+      no complete reply: unknown. -/
+def preFwdOf (succOut oldOut : Option String) (oldMaster bound : String) (v1 : Option Nat) (ordered : Bool := false) : Option Handover.PreFwd :=
+  match succOut with
+  | none => none
+  | some out =>
+    if !statsReplyComplete out then none else
+    match statDest out "proxy_pre_in_flight" oldMaster with
+    | none => none
+    | some n =>
+      let sameBoot := match statNat out "reconstruction_boot_id" with
+        | some b => !bound.isEmpty && toString b == bindingBoot bound
+        | none => false
+      -- the version the flared read BEFORE it took its pre counts (not the later
+      -- `node_map_version`: a V1 applied after the counts were taken proves nothing)
+      let v1Applied := match v1, statNat out "proxy_pre_map_version" with
+        | some a, some b => b >= a
+        | _, _ => false
+      let oldMarkAware := match oldOut with
+        | some o => if statsReplyComplete o then some (statNat o "proxy_pre_in_flight").isSome else none
+        | none => none
+      -- uptime counts whole seconds: the upper bound of the process age
+      let oldAgeMs := (oldOut.bind (statNat · "uptime")).map fun u => (u + 1) * 1000
+      some { sameBoot, v1Applied, orderedReads := ordered, inFlight := n,
+             unanswered := (statNat out s!"proxy_pre_unanswered[{oldMaster}]").getD 0,
+             unansweredAgeMs := statNat out s!"proxy_pre_unanswered_age_ms[{oldMaster}]",
+             oldAgeMs, oldMarkAware }
+
+/-- TEST SEAM (E2E only, never set in production): FLARE_TEST_PRE_GATE_OFF=on makes
+    the pre-forward evidence read as clear, i.e. the drain proof is the one of the
+    releases before the pre gate. The control of the mixed-release E2E: it shows
+    what the gate prevents. -/
+def preGateOff : IO Bool := do
+  return (← IO.getEnv "FLARE_TEST_PRE_GATE_OFF") == some "on"
+
+/-- The evidence the drain proof uses (`preFwdOf`, or clear when the seam is on). -/
+def preFwdEvidence (succOut oldOut : Option String) (oldMaster bound : String) (v1 : Option Nat) (ordered : Bool := false) : IO (Option Handover.PreFwd) := do
+  if ← preGateOff then
+    return some Handover.PreFwd.clearOlder
+  return preFwdOf succOut oldOut oldMaster bound v1 ordered
+
 -- ═══════════════════════════════════════════════════════════════════════
 -- HISTORY CONTINUATION (docs/design-handover-history-continuation.md,
 -- addenda 1-3; off unless FLARE_OPERATOR_HISTORY_CONTINUATION=on)

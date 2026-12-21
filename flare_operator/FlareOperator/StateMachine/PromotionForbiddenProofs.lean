@@ -680,15 +680,15 @@ theorem afterAssignRoles_noNew (resp : K8sResponse) (s : FlareReconcileState)
   | some crd =>
     simp only [flareReconcileCore, hstep, hst, hcrd] at hns
     have h1 := (assignProxies_noNew st crd s.livePodKeys s.podZones
-      (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys s.podNodes hnd).1
+      (s.terminatingKeys ++ s.repairHeldKeys) (s.followUnfitKeys ++ s.repairHeldKeys) s.podNodes hnd).1
     have h2 := refills_noNew (assignProxiesPure st crd s.livePodKeys s.podZones
-      (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys s.podNodes) crd s.livePodKeys s.standbyNodeKeys
-      s.dataBearingKeys s.followUnfitKeys s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys
-      s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes s.deadMasterReleasedKeys
+      (s.terminatingKeys ++ s.repairHeldKeys) (s.followUnfitKeys ++ s.repairHeldKeys) s.podNodes) crd s.livePodKeys
+      s.standbyNodeKeys s.dataBearingKeys s.followUnfitKeys s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys
+      (s.promotionBlockedKeys ++ s.repairHeldKeys) s.historyHolders s.followRankedKeys s.podNodes s.deadMasterReleasedKeys
     have h12 := NoNewMaster.trans
       (h1.mono (ex' := s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·))
-        (fun k hk => (List.mem_filter.mp hk).1))
-      (h2.mono (fun k hk => by simpa using (List.mem_filter.mp hk).2))
+        (fun k hk => List.mem_append_left _ (List.mem_filter.mp hk).1))
+      (h2.mono (fun k hk => List.mem_append_left _ (by simpa using (List.mem_filter.mp hk).2)))
     have hns' := Option.some.inj hns
     split at hns'
     · rename_i sK dK _
@@ -723,10 +723,10 @@ theorem recoveryRefill_noNew (resp : K8sResponse) (s : FlareReconcileState)
           (s.deadNodeKeys.filter (fun k => !(unhealthyMastersKept (failoverCandidates s.successorGates cs)
             s.deadNodeKeys s.unhealthyKeys s.successorGates.lagHeld).contains k)))
       crd s.livePodKeys [] s.dataBearingKeys s.followUnfitKeys s.followHoldEnabled s.followHoldExpiredParts
-      s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys s.podNodes
+      s.knownEmptyKeys (s.promotionBlockedKeys ++ s.repairHeldKeys) s.historyHolders s.followRankedKeys s.podNodes
       s.deadMasterReleasedKeys).mono
         (ex' := s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·))
-        (fun k hk => by simpa using (List.mem_filter.mp hk).2)
+        (fun k hk => List.mem_append_left _ (by simpa using (List.mem_filter.mp hk).2))
     have h1 : NoNewMaster (s.followUnfitKeys.filter (s.promotionBlockedKeys.contains ·)) cs
         (if (s.deadNodeKeys.filter (fun k => !(unhealthyMastersKept (failoverCandidates s.successorGates cs)
             s.deadNodeKeys s.unhealthyKeys s.successorGates.lagHeld).contains k)).isEmpty = true then cs

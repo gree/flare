@@ -26,6 +26,9 @@ namespace FlareOperator.Handover
 theorem toPhase_attempt (e : Entry) (p : Phase) (now : Nat) (why : String) :
     (toPhase e p now why).attempt = e.attempt := rfl
 
+theorem abortMid_attempt (e : Entry) (o : Obs) (why : String) :
+    (abortMid e o why).attempt = e.attempt := rfl
+
 theorem halt_attempt (e : Entry) (why : String) : (halt e why).attempt = e.attempt := rfl
 
 theorem replaceSuccessor_attempt (e e' : Entry) (now : Nat)
@@ -47,7 +50,7 @@ theorem step_attempt (cfg : Config) (e : Entry) (o : Obs) :
     all_goals first
       | (have h := replaceSuccessor_attempt _ _ _ ‹replaceSuccessor _ _ = some _›
          exact h)
-      | simp only [toPhase_attempt, halt_attempt]
+      | simp only [toPhase_attempt, halt_attempt, abortMid_attempt]
       | skip
 
 /-! ## (b) a retry's attempt -/
@@ -148,17 +151,35 @@ theorem drainHeldKeys_cons_aborted (e : Entry) (es : List Entry) (cfg : Config)
   cases hr : drainRetained cfg e <;> simp [Phase.oldIsDown, h1, h2]
 
 /-- At or past `maxAttempts` an aborted entry does not hold its old master:
-    the one-map drain takes it (other entries of the ledger are separate). -/
+    the one-map drain takes it (other entries of the ledger are separate) —
+    unless its pre-forward gate was never confirmed (`preUnconfirmed`: see
+    `drainHeldKeys_preBlocked`, the drain then never takes it). -/
 theorem drainHeldKeys_exhausted (e : Entry) (es : List Entry) (cfg : Config)
-    (h : e.phase = .aborted) (hn : cfg.maxAttempts ≤ e.attempt) :
+    (h : e.phase = .aborted) (hn : cfg.maxAttempts ≤ e.attempt) (hp : e.preUnconfirmed = false) :
     drainHeldKeys { entries := e :: es } cfg = drainHeldKeys { entries := es } cfg := by
   have hd : drainRetained cfg e = false := by
-    unfold drainRetained reHandoverPending
+    unfold drainRetained reHandoverPending preBlocked
     have h1 := not_retryable_of_ge cfg e hn
     have h2 : decide (e.attempt < cfg.maxAttempts) = false := by simp; omega
-    simp [h1, h2]
+    simp [h1, h2, hp]
   rw [drainHeldKeys_cons_aborted e es cfg h, hd]
   simp
+
+/-- The pre gate's hold: an aborted entry whose pre-forward gate was never
+    confirmed holds its old master out of the one-map drain whatever the
+    attempt (3 used up included). -/
+theorem drainHeldKeys_preBlocked (e : Entry) (es : List Entry) (cfg : Config)
+    (h : e.phase = .aborted) (hp : e.preUnconfirmed = true) :
+    e.oldMaster ∈ drainHeldKeys { entries := e :: es } cfg := by
+  rw [drainHeldKeys_cons_aborted e es cfg h]
+  have hb : preBlocked e = true := by
+    unfold preBlocked
+    rw [h, hp]
+    rfl
+  have hd : drainRetained cfg e = true := by
+    unfold drainRetained
+    simp [hb]
+  simp [hd]
 
 /-! ## (d) liveness: finitely many retries, then the drain
 
@@ -218,9 +239,9 @@ theorem reach_exhausted {cfg : Config} {e : Entry} {n : Nat} {e' : Entry}
     takes the master (liveness; the 3dcfc5c S9 defect cannot recur). -/
 theorem reach_drain_free {cfg : Config} {e : Entry} {n : Nat} {e' : Entry} (es : List Entry)
     (h : Reach cfg e n e') (hn : cfg.maxAttempts - e.attempt ≤ n) (hle : e.attempt ≤ cfg.maxAttempts)
-    (hab : e'.phase = .aborted) :
+    (hab : e'.phase = .aborted) (hp : e'.preUnconfirmed = false) :
     drainHeldKeys { entries := e' :: es } cfg = drainHeldKeys { entries := es } cfg := by
-  apply drainHeldKeys_exhausted e' es cfg hab
+  refine drainHeldKeys_exhausted e' es cfg hab ?_ hp
   have := reach_attempt h
   omega
 

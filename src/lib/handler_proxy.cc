@@ -187,6 +187,15 @@ int handler_proxy::run() {
 			}
 			this->_process_queue(q);
 			this->_last_used_ms = proxy_monotonic_ms();
+			// a client write the forwarding found, before an attempt, no longer
+			// addressed to the master of its partition (queue_proxy_write::run):
+			// never sent. A noreply one has no sender waiting: routed again from here
+			if (q->get_ident() == "proxy_write") {
+				shared_queue_proxy_write sk = boost::dynamic_pointer_cast<queue_proxy_write, thread_queue>(q);
+				if (sk && sk->is_skipped() && !sk->is_post_proxy() && (sk->get_entry().option & storage::option_noreply)) {
+					this->_cluster->reroute_skipped_noreply_write(sk);
+				}
+			}
 			if (this->_skip_proxy) {
 				log_notice("node [name=%s, port=%d] is rollback to active, stopped to skip to proxy",
 						this->_node_server_name.c_str(), this->_node_server_port);

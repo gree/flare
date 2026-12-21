@@ -365,6 +365,36 @@ namespace test_op_set
 		cut_assert_equal_boolean(false, bc->desync());
 	}
 
+	// The forward kind on the wire: "~pre@<node>" or "~post@<node>" as the first
+	// token of the proxy list. It counts only when <node> is the last node of the
+	// list (the sender): a node that copies a list on without knowing marks adds
+	// itself, and the mark copied no longer describes its own forward. The mark
+	// is not a node and is never part of the list.
+	void test_the_forward_mark_is_read_only_when_it_names_the_sender()
+	{
+		shared_connection c(new connection_sstream(std::string()));
+		test_op_set op(c);
+		op.set_proxy(string("~pre@b:1,a:1,b:1"));
+		cut_assert_equal_int((int)op::forward_pre, op.get_forward_kind());
+		cut_assert_equal_string("a:1,b:1", util::vector_join<string>(op.get_proxy(), ",").c_str());
+		op.set_proxy(string("~post@b:1,a:1,b:1"));
+		cut_assert_equal_int((int)op::forward_post, op.get_forward_kind());
+		cut_assert_equal_string("a:1,b:1", util::vector_join<string>(op.get_proxy(), ",").c_str());
+		// copied on by a node that does not know marks (it added itself)
+		op.set_proxy(string("~pre@a:1,a:1,c:1"));
+		cut_assert_equal_int((int)op::forward_none, op.get_forward_kind());
+		cut_assert_equal_string("a:1,c:1", util::vector_join<string>(op.get_proxy(), ",").c_str());
+		// no mark (an rc81 sender), an unknown mark, a mark with no sender
+		op.set_proxy(string("a:1,b:1"));
+		cut_assert_equal_int((int)op::forward_none, op.get_forward_kind());
+		op.set_proxy(string("~later@b:1,a:1,b:1"));
+		cut_assert_equal_int((int)op::forward_none, op.get_forward_kind());
+		cut_assert_equal_string("a:1,b:1", util::vector_join<string>(op.get_proxy(), ",").c_str());
+		op.set_proxy(string("~pre@"));
+		cut_assert_equal_int((int)op::forward_none, op.get_forward_kind());
+		cut_assert_equal_boolean(true, op.is_proxy_request());
+	}
+
 	void test_parse_binary_server_parameters_empty()
 	{
 		binary_request_header header(binary_header::opcode_set);

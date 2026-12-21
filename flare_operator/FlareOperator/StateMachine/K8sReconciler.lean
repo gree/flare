@@ -1926,12 +1926,20 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
       -- otherwise be re-assigned a role here, undoing the drain (flapping).
       -- Also exclude nodes held by the replica-repair ledger: they must stay
       -- Proxy until they have applied that map (see repairHeldKeys).
-      let stateWithProxies := assignProxiesPure state crd s.livePodKeys s.podZones (s.terminatingKeys ++ s.repairHeldKeys) s.followUnfitKeys s.podNodes
+      -- The held keys (replica repair, and the ordered handover's frozen set: a
+      -- committing continuation / a V2 out / a replacement not yet in V3 with
+      -- the partition's copies) are also excluded from the zombie guard's
+      -- promotion and from the masterless refill below: while a replacement is
+      -- uncommitted only the handover's V3 seats the partition's master. Without
+      -- this the refill / the guard crowned a held replica (A3b V3-refused,
+      -- 1d0ba33d 50763398590: nodes-1 Active master beside the committed
+      -- replica, R3 then read the committed replica FORBIDDEN against it).
+      let stateWithProxies := assignProxiesPure state crd s.livePodKeys s.podZones (s.terminatingKeys ++ s.repairHeldKeys) (s.followUnfitKeys ++ s.repairHeldKeys) s.podNodes
       -- Refill partitions that lost every master to a total restart (all
       -- replicas re-registered as Slave/Prepare, so no proxy exists for
       -- autoAssign and no Down entry exists for failover).
       let stateWithMasters := promoteMasterlessPartitions stateWithProxies crd s.livePodKeys s.standbyNodeKeys s.dataBearingKeys s.followUnfitKeys
-        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys
+        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys (s.promotionBlockedKeys ++ s.repairHeldKeys) s.historyHolders s.followRankedKeys
         s.podNodes s.deadMasterReleasedKeys
       let holdEffects := refillHoldEffects stateWithProxies stateWithMasters crd s
       -- a partition still masterless after the refill: what the refill saw
@@ -2078,7 +2086,7 @@ def flareReconcileCore (resp : K8sResponse) (s : FlareReconcileState)
         if failoverKeys.isEmpty then clusterState
         else handleFailoverWithPromotion candidates failoverKeys
       let recovered := promoteMasterlessPartitions afterFailover crd s.livePodKeys [] s.dataBearingKeys s.followUnfitKeys
-        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys s.promotionBlockedKeys s.historyHolders s.followRankedKeys
+        s.followHoldEnabled s.followHoldExpiredParts s.knownEmptyKeys (s.promotionBlockedKeys ++ s.repairHeldKeys) s.historyHolders s.followRankedKeys
         s.podNodes s.deadMasterReleasedKeys
       let refilled := (List.range crd.spec.partitions).filter (fun p =>
         !FlareOperator.Reconciler.hasMasterForPartition afterFailover p

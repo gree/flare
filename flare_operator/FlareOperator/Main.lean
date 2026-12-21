@@ -841,6 +841,9 @@ private def runCountGate (crName ns : String) (leaseHeld : IO Bool) : IO Unit :=
     that builds their counter, which the rolling replaces in its usual order. It deletes
     nothing itself. -/
 private def runCountEnable (crName ns : String) (stateRef : IO.Ref FlareClusterState) (leaseHeld : IO Bool) : IO Unit := do
+  if CountEnable.armingDisabled then
+    countArmDueRef.set []
+    return
   let now ← IO.monoMsNow
   let open? ← match ← countGateOpenRef.get with
     | some (_, _, _, at_) => pure (at_ ≤ now && now ≤ at_ + CountGate.viewMaxAgeMs)
@@ -3355,6 +3358,14 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let cur ← match curOverride with
     | some c => pure c
     | none => stateRef.get
+  -- INVARIANT: one master per partition. A candidate map (a handover's V3
+  -- included) that gives a partition a second Master is refused BEFORE it is
+  -- persisted or distributed; the next pass recomputes it.
+  let dupMasters := DuplicateMaster.introducedDuplicateMasters cur ucs
+  if !dupMasters.isEmpty then
+    refusePromotion s!"[flare-operator] CRITICAL: MAP REFUSED: the candidate v{ucs.nodeMapVersion} gives a partition more than one Master (partition, masters)={dupMasters} — it is neither persisted nor distributed; the next pass recomputes it"
+    promotionAbortedRef.set true
+    return
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
   if !promoted.isEmpty then
@@ -3454,7 +3465,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         let partMasters := cur.nodeMap.filterMap fun kv =>
           if kv.2.role == FlareRole.Master && kv.2.partition == part then some (kv.1, kv.2.state == FlareState.Active) else none
         let presentMaster := PromotionEvidence.presentMasterAtCommit partMasters proven fencedOutC
-        IO.eprintln s!"[flare-operator] PROMOTION COMMIT INPUTS {k}: drain proven for it={drainProven}, binding holds={bindingHolds} (proven={proven}), continued history={(PromotionEvidence.continuedFor k contHistC).isSome}, masters of partition {part} in the live map (key, Active)={partMasters}, replaced successor={fencedOutC}, present master={presentMaster}"
+        IO.eprintln s!"[flare-operator] PROMOTION COMMIT INPUTS {k}: drain proven for it={drainProven}, binding holds={bindingHolds} (proven={proven}), continued history={(PromotionEvidence.continuedFor k contHistC).isSome}, masters of partition {part} in the live map (key, Active)={partMasters}, every node of the live map (key, role, state, partition, lastMasterOf)={cur.nodeMap.map fun (kk, nn) => (kk, repr nn.role |>.pretty, repr nn.state |>.pretty, nn.partition, nn.lastMasterOf)}, replaced successor={fencedOutC}, present master={presentMaster}"
         let obs : PromotionEvidence.Observed := {
           mapPrepare := (n?.map (·.state)) == some FlareState.Prepare
           mapActive := (n?.map (·.state)) == some FlareState.Active
@@ -3698,10 +3709,14 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
             -- (its stop proven, this copy replaces it) is superseded here, in
             -- the same store write as the new intent: a refused promotion
             -- ends the pass before observeHistory could drop it (42156735060)
-            let fenced := (← handoverRef.get).entries.filter fun e =>
-              e.partition == p.toNat && e.phase == .promoting && e.successor == k && !e.fencedOut.isEmpty
+            -- (the entry this very commit is for is the tick's own, not yet in
+            -- the ledger the ref holds: the replacement is made and committed in
+            -- the same tick, so the commit's refs name it — 815fb2b2 A3b was
+            -- refused here, HALTED, and its V2 map went out meanwhile)
+            let ledger := (← handoverRef.get).entries
+            let tickCommit ← handoverCommitSupersedeRef.get
             if let some old := st.intentFor p.toNat then
-              if fenced.any (·.fencedOut == old.target) then
+              if HandoverDrive.intentSuperseded ledger tickCommit p.toNat k old.partition old.target then
                 IO.eprintln s!"[flare-operator] history intent {old.id} of {old.target} superseded: its stop is proven and {k} replaces it"
                 st := { st with intents := st.intents.filter (·.id != old.id) }
             match AuthoritativeHistory.beginIntent st it with
@@ -5908,7 +5923,7 @@ def main (args : List String) : IO Unit := do
       let loaded := loaded.normalizeThreadTypes
       let loaded := loaded.rebuildPartitionMap
       stateRef.set loaded
-      IO.eprintln s!"[flare-operator] loaded {loaded.nodeMap.length} nodes from ConfigMap (resuming at broadcast version {loaded.nodeMapVersion})"
+      IO.eprintln s!"[flare-operator] loaded {loaded.nodeMap.length} nodes from ConfigMap (resuming at broadcast version {loaded.nodeMapVersion}); roles (key, role, state, partition, lastMasterOf): {loaded.nodeMap.map fun (k, n) => (k, repr n.role |>.pretty, repr n.state |>.pretty, n.partition, n.lastMasterOf)}"
       nmSettled := true
     | .fresh why =>
       IO.eprintln s!"[flare-operator] node map: starting fresh — {why}"

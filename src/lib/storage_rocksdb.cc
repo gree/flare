@@ -84,7 +84,14 @@ const char* const storage_rocksdb::kReplRebuiltFromSuspendedKey = "__flare_repl_
 const char* const storage_rocksdb::kCopyIdKey = "__flare_copy_id";
 const char* const storage_rocksdb::kReplPendingHistoryKey = "__flare_repl_pending_history";
 const char* const storage_rocksdb::kReplContinuedKey = "__flare_repl_continued";
-const char* const storage_rocksdb::kReplHandoverDoneKey = "__flare_repl_handover_done";
+// rc81 rollback compatibility: these two rows live in the flare_repl_meta family under a key
+// no text-protocol client can produce (a control byte), NOT in the data family. rc81 reads that
+// family only as per-key "<epoch>|<label>|<deleted>" rows and ignores a value that does not end in
+// "|1", so it never shows them as user keys. The old data-family names (__flare_repl_handover_done,
+// __flare_count_record) are NOT reserved: rc81 did not reserve them, so a value under either is a
+// user's and is kept and shown. No release tag ever wrote them as internal rows (only unreleased
+// development builds did).
+const char* const storage_rocksdb::kReplHandoverDoneKey = "\001flare.handover_done";
 const char* const storage_rocksdb::kReplContinuationKey = "__flare_repl_continuation";
 const char* const storage_rocksdb::kStandbyContinuationKey = "__flare_standby_continuation";
 const uint64_t storage_rocksdb::kContinuationGraceMs = 120000;
@@ -102,7 +109,10 @@ const char* const storage_rocksdb::kBulkPendingKey = "__flare_bulk_pending";
 const char* const storage_rocksdb::kPartitionBindingKey = "__flare_partition_binding";
 const char* const storage_rocksdb::kRestoredUnverifiedKey = "__flare_restored_unverified";
 const char* const storage_rocksdb::kUserWriteStateKey = "__flare_user_write_state";
-const char* const storage_rocksdb::kCountRecordKey = "__flare_count_record";
+const char* const storage_rocksdb::kCountRecordKey = "\001flare.count_record";
+// rc81 rollback compatibility: the durable count is never armed by rc82 (see durable_count_arm)
+static bool g_allow_durable_count_arm = false;
+void storage_rocksdb::set_allow_durable_count_arm_for_test(bool on) { g_allow_durable_count_arm = on; }
 const char* const storage_rocksdb::kRestoreReservedPrefix = "restore_reserved:";
 const char* const storage_rocksdb::kQuarantineMarkerFile = "quarantine.marker";
 const char* const storage_rocksdb::kApprovalsFile = "approvals.log";
@@ -201,6 +211,9 @@ storage_rocksdb::storage_rocksdb(
 	_lazy_expiry_delete(false),
 	_follow_generation(0),
 	_fence_gen(0),
+	_fence_retired(false),
+	_fence_activity_ms(0),
+	_fence_quiet_ms(60000),
 	_follow_paused(false),
 	_cursor_ticks(0),
 	_follow_wake_flag(false),
@@ -1254,7 +1267,7 @@ void storage_rocksdb::_write_count_record() {
 	if (!this->_count_exact) {
 		// the count is not known exact: no record, and none left behind that
 		// a later open could take for one
-		rocksdb::Status ds = this->_db->Delete(rocksdb::WriteOptions(), kCountRecordKey);
+		rocksdb::Status ds = this->_cf_meta != NULL ? this->_db->Delete(rocksdb::WriteOptions(), this->_cf_meta, kCountRecordKey) : rocksdb::Status::OK();
 		if (!ds.ok()) {
 			log_warning("count record: stale record not deleted (%s); its sequence no longer matches, the next open scans", ds.ToString().c_str());
 		}
@@ -1268,10 +1281,13 @@ void storage_rocksdb::_write_count_record() {
 	const uint64_t count = this->_curr_items.fetch();
 	string copy_id;
 	this->_db->Get(this->_read_options, kCopyIdKey, &copy_id);
+	if (this->_cf_meta == NULL) {
+		return;
+	}
 	std::ostringstream v;
 	v << count << " " << (seq + 1) << " " << copy_id;
 	rocksdb::WriteOptions wo;
-	rocksdb::Status s = this->_db->Put(wo, kCountRecordKey, v.str());
+	rocksdb::Status s = this->_db->Put(wo, this->_cf_meta, kCountRecordKey, v.str());
 	if (!s.ok()) {
 		log_warning("count record: not written (%s); the next open scans", s.ToString().c_str());
 	}
@@ -1282,7 +1298,7 @@ bool storage_rocksdb::_read_count_record(uint64_t& count) {
 		return false;
 	}
 	string v;
-	if (!this->_db->Get(this->_read_options, kCountRecordKey, &v).ok()) {
+	if (this->_cf_meta == NULL || !this->_db->Get(this->_read_options, this->_cf_meta, kCountRecordKey, &v).ok()) {
 		return false;
 	}
 	std::istringstream in(v);
@@ -1682,6 +1698,14 @@ string storage_rocksdb::durable_count_state() {
 }
 
 int storage_rocksdb::durable_count_arm(const string& token, string& result) {
+	// rc81 rollback compatibility: an armed copy carries a marker column family (rc81 cannot open
+	// it) and counter keys in the data family (rc81 lists them as user keys). rc82 never arms; the
+	// body below stays for the release that drops the rc81 rollback requirement.
+	if (!g_allow_durable_count_arm) {
+		result = "refused:rollback_compat";
+		log_notice("durable count: arm refused (rc81 rollback compatibility)%s", "");
+		return -1;
+	}
 	// v1:<floor>:<inventoryRev>:<hash>: the operator's word that the S1 gate passed
 	// (it proves a gate ran, not that the readers are capable: that proof is the CR status)
 	vector<string> f;
@@ -4198,7 +4222,7 @@ bool storage_rocksdb::get_pending_history(pending_history& out) {
 }
 
 int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci) {
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci, bool legacy_form) {
 	if (this->_staging) {
 		result = "refused:not_live";
 		return -1;
@@ -4212,6 +4236,14 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	do {
+		if (legacy_form) {
+			// the operator's old-form operation decides again under the lock it changes state with
+			const string refusal = this->_history_legacy_gate_locked();
+			if (!refusal.empty()) {
+				result = refusal;
+				break;
+			}
+		}
 		if (this->_db == NULL) {
 			result = "refused:not_live";
 			break;
@@ -4291,7 +4323,7 @@ int storage_rocksdb::history_promote_prepare(const string& hid, uint64_t partiti
 	return r;
 }
 
-int storage_rocksdb::history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result) {
+int storage_rocksdb::history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result, bool legacy_form) {
 	if (this->_staging) {
 		result = "refused:not_live";
 		return -1;
@@ -4299,6 +4331,13 @@ int storage_rocksdb::history_replica_prepare(const pending_history& in, const st
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	do {
+		if (legacy_form) {
+			const string refusal = this->_history_legacy_gate_locked();
+			if (!refusal.empty()) {
+				result = refusal;
+				break;
+			}
+		}
 		if (this->_db == NULL) {
 			result = "refused:not_live";
 			break;
@@ -4474,7 +4513,7 @@ int storage_rocksdb::history_commit(const string& hid, string& result) {
 		}
 		b.Delete(kReplPendingHistoryKey);
 		if (p.gen != 0) {
-			b.Put(kReplHandoverDoneKey, "v1 " + p.hid + " " + boost::lexical_cast<string>(p.gen) + " committed " + p.to_epoch);
+			b.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + p.hid + " " + boost::lexical_cast<string>(p.gen) + " committed " + p.to_epoch);
 		}
 		rocksdb::WriteOptions wo;
 		wo.sync = true;
@@ -4595,7 +4634,7 @@ void storage_rocksdb::continuation_observe_source_epoch(const string& server_epo
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 }
 
-int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string& result) {
+int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string& result, bool legacy_form) {
 	if (map_version == 0) {
 		result = "refused:version";
 		return -1;
@@ -4603,7 +4642,10 @@ int storage_rocksdb::history_arm(const string& hid, uint64_t map_version, string
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	pending_history p;
-	if (this->_read_pending_locked(p) != pending_present || p.hid != hid) {
+	const string legacy_refusal = legacy_form ? this->_history_legacy_gate_locked() : string();
+	if (!legacy_refusal.empty()) {
+		result = legacy_refusal;
+	} else if (this->_read_pending_locked(p) != pending_present || p.hid != hid) {
 		result = "refused:no_pending";
 	} else if (p.phase != "sealed") {
 		result = "refused:not_sealed";
@@ -4852,14 +4894,17 @@ int storage_rocksdb::history_on_promotion(int partition, const string& own_key, 
 	return -1;
 }
 
-int storage_rocksdb::history_discard(const string& hid, const string& why, string& result) {
+int storage_rocksdb::history_discard(const string& hid, const string& why, string& result, bool legacy_form) {
 	// decided only under the lock, from a read that tells absence from an
 	// error (review of ef2f35a, P2)
 	this->_wholelock_wrlock_copy_change();
 	int r = -1;
 	pending_history now_p;
-	const pending_read pr = this->_read_pending_locked(now_p);
-	if (pr == pending_absent) {
+	const string legacy_refusal = legacy_form ? this->_history_legacy_gate_locked() : string();
+	const pending_read pr = legacy_refusal.empty() ? this->_read_pending_locked(now_p) : pending_error;
+	if (!legacy_refusal.empty()) {
+		result = legacy_refusal;
+	} else if (pr == pending_absent) {
 		result = "already";
 		r = 0;
 	} else if (pr == pending_error) {
@@ -4874,7 +4919,7 @@ int storage_rocksdb::history_discard(const string& hid, const string& why, strin
 		if (now_p.gen != 0) {
 			rocksdb::WriteBatch db_;
 			db_.Delete(kReplPendingHistoryKey);
-			db_.Put(kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
+			db_.Put(this->_cf_meta, kReplHandoverDoneKey, "v1 " + now_p.hid + " " + boost::lexical_cast<string>(now_p.gen) + " discarded -");
 			st = this->_db->Write(wo, &db_);
 		} else {
 			st = this->_db->Delete(wo, kReplPendingHistoryKey);

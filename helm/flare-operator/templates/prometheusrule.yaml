@@ -282,6 +282,19 @@ spec:
             summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a cordon move's recreated pod is Unschedulable or its new volume failed to provision (status.nodeMoves[].reason, Events FlareCordonMoveUnschedulable / FlareCordonMoveProvisioningFailed)"
             runbook: docs/RUNBOOK.md#cordon-move-layout
 
+        # A handover aborted with the successor's pre forwards to the (older
+        # release) old master not proven harmless and its attempts are used up:
+        # no promotion path takes that master while its process lives and rolling
+        # is stopped. A person decides (RUNBOOK #handover-pre-unconfirmed).
+        - alert: FlareHandoverPreUnconfirmedHeld
+          expr: flare_operator_handover_pre_unconfirmed_held > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a master is held out of every promotion and rolling is stopped (its handover aborted with client writes forwarded to it not proven harmless); Event FlareHandoverPreUnconfirmed"
+            runbook: docs/RUNBOOK.md#handover-pre-unconfirmed
+
         - alert: FlareCordonMoveHeld
           expr: flare_operator_cordon_move_held > 0
           for: 2m

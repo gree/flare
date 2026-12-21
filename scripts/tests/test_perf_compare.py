@@ -37,8 +37,22 @@ def samples(rounds=12, pods=("a", "b"), ws=200e6, ws_step=0.0, thr=30, cpu_rate=
         for p in pods:
             out.append({"pod": p, "round": r, "t": t0 + r * 30, "cpu_usec": int(cpu_rate * 1e6 * r * 30),
                         "working_set_b": ws + ws_step * r, "page_cache_b": 50e6, "threads": thr, "fds": 40,
-                        "data_kb": data + data_step * r, "thread_queue": 1, "proxy_in_flight": 2, "conns": 10})
+                        "data_kb": data + data_step * r, "thread_queue": 1, "proxy_in_flight": 2, "conns": 10,
+                        "conf": CONF, "somaxconn": 4096, "nofile": 65536, "follow_enabled": 1, "follow_state": "following"})
     return out
+
+
+CONF = "repl-identity-forward=true;repl-follow-enabled=true;repl-follow-poll-interval-usec=200000;max-connection=8192;back-log=8192;"
+
+
+def with_sample(res, **kv):
+    """res with kv set in every resource sample (a copy)."""
+    import copy
+    r = copy.deepcopy(res)
+    for p in r["phases"]:
+        for x in p["samples"]:
+            x.update(kv)
+    return r
 
 
 def phase(name="steady", kind="load", load=None, **sk):
@@ -61,6 +75,46 @@ def verdict_of(rows, phase_name, check_prefix):
     got = [r["verdict"] for r in rows if r["phase"] == phase_name and r["check"].startswith(check_prefix)]
     assert len(got) == 1, (phase_name, check_prefix, got)
     return got[0]
+
+
+class Conditions(unittest.TestCase):
+    def test_same_settings_pass(self):
+        r = run(result(phase(), image_set="previous"), result(phase()))
+        for check in ("settings", "somaxconn", "WAL follow enabled"):
+            self.assertEqual(verdict_of(r, pc.COND_PHASE, check), pc.PASS)
+
+    def test_follow_only_in_the_candidate_is_not_comparable(self):
+        prev = with_sample(result(phase(), image_set="previous"), conf=CONF.replace("follow-enabled=true", "follow-enabled=-"),
+                           follow_enabled=0)
+        r = run(prev, result(phase()))
+        self.assertEqual(verdict_of(r, pc.COND_PHASE, "settings"), pc.FAIL)
+        self.assertEqual(verdict_of(r, pc.COND_PHASE, "WAL follow enabled"), pc.FAIL)
+        self.assertIn("Not comparable", pc.render_compare(prev, result(phase()), r))
+
+    def test_unrecorded_settings_are_not_comparable(self):
+        old = with_sample(result(phase(), image_set="previous"), conf=None, somaxconn=None, follow_enabled=None)
+        r = run(old, result(phase()))
+        for check in ("settings", "somaxconn", "WAL follow enabled"):
+            self.assertEqual(verdict_of(r, pc.COND_PHASE, check), pc.FAIL)
+
+    def test_the_fixture_conf_is_the_expected_one(self):
+        self.assertEqual(CONF, pc.EXPECTED_CONF)
+
+    def test_the_same_line_missing_in_both_runs_is_not_comparable(self):
+        miss = CONF.replace("max-connection=8192", "max-connection=-")
+        r = run(with_sample(result(phase(), image_set="previous"), conf=miss), with_sample(result(phase()), conf=miss))
+        self.assertEqual(verdict_of(r, pc.COND_PHASE, "settings"), pc.FAIL)
+
+    def test_the_same_wrong_value_in_both_runs_is_not_comparable(self):
+        wrong = CONF.replace("back-log=8192", "back-log=30")
+        r = run(with_sample(result(phase(), image_set="previous"), conf=wrong), with_sample(result(phase()), conf=wrong))
+        self.assertEqual(verdict_of(r, pc.COND_PHASE, "settings"), pc.FAIL)
+
+    def test_a_setting_that_changes_during_a_run_is_not_comparable(self):
+        cand = result(phase(), phase(name="ops-reload", kind="ops"))
+        cand["phases"][1]["samples"][0]["conf"] = CONF.replace("max-connection=8192", "max-connection=128")
+        r = run(result(phase(), phase(name="ops-reload", kind="ops"), image_set="previous"), cand)
+        self.assertEqual(verdict_of(r, pc.COND_PHASE, "settings"), pc.FAIL)
 
 
 class Latency(unittest.TestCase):

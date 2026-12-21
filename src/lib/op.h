@@ -88,6 +88,9 @@ protected:
 	const bool									_quiet;
 	vector<string>							_proxy;
 	bool												_proxy_request;
+	// what the sender says this forward is (the mark on the wire, see
+	// op::set_proxy); forward_none for a sender that does not mark (rc81)
+	int													_forward_kind;
 	bool												_shutdown_request;
 	result											_result;
 	string											_result_message;
@@ -112,6 +115,24 @@ public:
 	void set_protocol(op::protocol protocol) { _protocol = protocol; }
 	int set_thread(shared_thread t) { this->_thread = t; this->_thread_available = true; return 0; };
 	vector<string> get_proxy() { return this->_proxy; };
+	// The kind of a node-to-node forward, marked on the wire as a first token
+	// of the proxy list, "~pre@<sender>" or "~post@<sender>". pre: a client
+	// write a replica passes on to the master it knows. post: a master's
+	// change sent on to a replica. The mark names its sender and counts only
+	// when the sender is the last node of the list: a node that does not know
+	// marks (rc81) copies the list on and adds itself, and the copied mark no
+	// longer describes its own forward. A list without a valid mark is
+	// forward_none. The token starts with '~', which no node key does, so an
+	// older parser reads it as one more node it has no map entry for (rc81
+	// op_parser_text.cc, cluster.cc _is_local_proxy_request: any one known node
+	// is enough; _is_partition_master_sender reads the last node only).
+	enum {
+		forward_none = 0,
+		forward_pre,
+		forward_post,
+	};
+	int get_forward_kind() { return this->_forward_kind; };
+	void set_forward_kind(int kind) { this->_forward_kind = kind; };
 	int set_proxy(string proxy);
 	int set_proxy(vector<string> proxy) { this->_proxy = proxy; return 0; };
 	inline string get_ident() { return this->_ident; };

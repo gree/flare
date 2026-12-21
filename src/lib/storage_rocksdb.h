@@ -522,6 +522,12 @@ protected:
 	// cannot lose it), the follower hold of a sealed record, the cursor condition
 	// and the follower's wake condition.
 	uint64_t _fence_gen;
+	// the generation is retired: an old-form operator (no generation) was accepted after the leaders'
+	// quiet time; every operation of a generation <= _fence_gen is stale from then on (FENCE_GEN: "v1 g retired")
+	bool _fence_retired;
+	// wall-clock ms of the last operation that carried a generation (or of the boot): a leader is alive while it is recent
+	volatile uint64_t _fence_activity_ms;
+	uint64_t _fence_quiet_ms;
 	volatile bool _follow_paused;
 	pthread_mutex_t _cursor_mutex;
 	pthread_cond_t _cursor_cond;
@@ -531,6 +537,7 @@ protected:
 	bool _follow_wake_flag;
 	int _fence_gen_load();
 	int _fence_gen_store(uint64_t g);
+	int _fence_gen_store_retired(uint64_t g);
 	// History continuation (replica commit): the epoch the copy left, and
 	// when (wall clock ms) — under _mutex_generations
 	string _superseded_epoch;
@@ -870,10 +877,13 @@ public:
 	// successor: mint E' (from the current epoch), S (own latest sequence)
 	// and, when the cursor is ahead of S, a new master_id; persist as pending
 	int history_promote_prepare(const string& hid, uint64_t partition, const string& successor,
-		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci = NULL);
+		uint64_t deadline_ms, pending_history& out, string& result, const continuation_input* ci = NULL, bool legacy_form = false);
 	// replica: requires source epoch == from_epoch and incarnation ==
 	// expected (the copy read at the barrier)
-	int history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result);
+	// legacy_form: the operator's old-form (no generation) operation: the legacy gate is decided
+	// again inside the lock the operation changes state with (an install may have completed since
+	// the caller's history_legacy_gate). flared's own calls leave it false.
+	int history_replica_prepare(const pending_history& in, const string& expected_incarnation, string& result, bool legacy_form = false);
 	int history_commit(const string& hid, string& result);
 	virtual bool history_replica_pending();
 	// After a replica committed a continued history (and for a bounded time):
@@ -891,10 +901,10 @@ public:
 	// The epoch this copy left by a continued history ("" = none): a batch
 	// of that epoch can never be applied any more
 	string get_superseded_epoch();
-	int history_discard(const string& hid, const string& why, string& result);
+	int history_discard(const string& hid, const string& why, string& result, bool legacy_form = false);
 	// arm: bind the pending record of `hid` to the V2 map version (sent by
 	// the operator BEFORE that map; idempotent for the same version)
-	int history_arm(const string& hid, uint64_t map_version, string& result);
+	int history_arm(const string& hid, uint64_t map_version, string& result, bool legacy_form = false);
 
 	// {{{ the 100 ms master-absent window (docs/design-handover-window-100ms.md)
 	// Everything below is serialized by the whole-DB lock taken EXCLUSIVELY (the
@@ -960,6 +970,18 @@ public:
 	uint64_t get_fence_gen();
 	// true when g is the installed generation (a read; the changing operations check again themselves)
 	bool history_gen_is(uint64_t g);
+	// the leader generation is retired (see history_legacy_gate)
+	bool history_gen_retired();
+	// a generation-carrying operation arrived (accepted or not): its leader is alive
+	void history_note_gen_activity();
+	// the quiet time a generation must have had before an old-form operation retires it (default 60 s)
+	void set_fence_quiet_ms(uint64_t ms);
+	// An operation WITHOUT a generation (rc81's operator). No generation installed, or retired: ""
+	// (accepted). Installed: accepted only when no generation-carrying operation was seen for the quiet
+	// time and no sealed record exists; the generation is then retired durably. Otherwise the refusal.
+	string history_legacy_gate();
+	// the decision of history_legacy_gate with the whole-DB lock already held exclusively
+	string _history_legacy_gate_locked();
 	int history_fence_install(uint64_t g, fence_snapshot& snap, string& result);
 	int history_fence_snapshot(fence_snapshot& snap);
 	int history_open(const open_args& a, pending_history& out, string& result);
@@ -1151,6 +1173,8 @@ public:
 	// Blob garbage collection (ini rocksdb-blob-gc, default on); takes
 	// effect at the next open
 	// test only: close() leaves no count record (the state a crash leaves)
+	// rc81 rollback compatibility: arming is refused unless a test (of the armed paths) allows it
+	static void set_allow_durable_count_arm_for_test(bool on);
 	void set_count_record_on_close_for_test(bool on) { this->_count_record_on_close = on; }
 	/** test seams: the exact key scan fails (IOError); whether the count is known exact */
 	void set_count_scan_fail_for_test(bool on) { this->_count_scan_fail_for_test = on; }

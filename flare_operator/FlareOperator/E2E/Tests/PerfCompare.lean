@@ -15,7 +15,11 @@
     unset / none: the suite deploys nothing and its tests skip.
 
   Cluster: 2 partitions x 3 copies (6 flared pods), RocksDB on a PVC, drain preStop, the E2E defaults for
-  everything else. Nothing is set that only the candidate knows, so the same config boots the previous release.
+  everything else. Both image sets boot the same extra.conf (perfConf): the hybrid replication production runs
+  (identity forward + WAL follow) and one connection limit and listen backlog. Without it the E2E default
+  follow lines reached the candidate only (walFollowByDefault skips an image override) and each release kept
+  its own compiled max-connection / back-log (128 / 30 before, 8192 / 8192 after), so the two runs differed
+  in configuration, not only in code. Every key is one the previous release reads.
 
   Load (the writer of LoadWriter.lean, mode `mix`): a web service's shape. A new connection for every request
   (clients connect for each use), set:get 1:3, ~10 % of the keys carry a ~6 KB value and the rest ~100 B, a
@@ -79,6 +83,13 @@ def selectedSets : IO (List String) := do
   | some "both-reversed" => return ["candidate", "previous"]
   | _ => return []
 
+/-- The extra.conf both image sets boot with (see the header): production's hybrid replication and one
+    connection limit / listen backlog for both releases. -/
+private def perfConf : String :=
+  "\n".intercalate [
+    "repl-identity-forward = true", "repl-follow-enabled = true", "repl-follow-poll-interval-usec = 200000",
+    "max-connection = 8192", "back-log = 8192"]
+
 /-- The cluster of one image set: the same for both but the images. -/
 def perfCfg (set : String) : IO ClusterConfig := do
   let base : ClusterConfig := {
@@ -95,7 +106,8 @@ def perfCfg (set : String) : IO ClusterConfig := do
     -- room for the 5x phase and the data of the long phase; the same for both image sets
     flaredCpuLimit := "1"
     flaredMemoryLimit := "1Gi"
-    flaredMemoryRequest := "512Mi" }
+    flaredMemoryRequest := "512Mi"
+    extraFlaredConf := perfConf }
   if set == "previous" then
     let some tag ← envText "FLARE_E2E_PERF_PREV_TAG"
       | throw (IO.userError "FLARE_E2E_PERF_PREV_TAG (the previous release's image tag) is not set")

@@ -993,12 +993,18 @@ def recoveryReplaceRefusedSuite : TestSuite :=
                           res := true
                     | none => pure ()
                 return res
-              resendSeen := fresh.any fun x => containsSubstr x "retrying an unconfirmed topology send"
-              heldSeen := found
+              -- the other form (Main.lean, the broadcast step): an outstanding unconfirmed send (pending=vM)
+              -- retried by the broadcast trigger and held there before it is published — the hold this fix
+              -- adds stops the retry before its "retrying" line (1ce51e8d 50746692072)
+              let heldRetry := fresh.any fun x =>
+                containsSubstr x "topology broadcast of v" && containsSubstr x " HELD (" && containsSubstr x "pending=v"
+                  && containsSubstr x "a history continuation is committing"
+              resendSeen := heldRetry || fresh.any fun x => containsSubstr x "retrying an unconfirmed topology send"
+              heldSeen := found || heldRetry
             if i >= 24 && resendSeen && heldSeen then break
             IO.sleep 1000
           IO.eprintln s!"# after the release: resend attempt seen={resendSeen}, HELD of the same version after it={heldSeen}"
-          for x in ((resendLog.splitOn "\n").filter fun x => containsSubstr x "retrying an unconfirmed topology send" || containsSubstr x "HELD: a history continuation is committing") do
+          for x in ((resendLog.splitOn "\n").filter fun x => containsSubstr x "retrying an unconfirmed topology send" || containsSubstr x "HELD: a history continuation is committing" || (containsSubstr x "topology broadcast of v" && containsSubstr x " HELD (")) do
             IO.eprintln s!"# resend evidence: {x.trim.take 300}"
           if !resendSeen then return .fail s!"NOT MEASURED: after the release of the withheld replica no resend ('retrying an unconfirmed topology send') is in the operator log"
           if !heldSeen then return .fail "NOT MEASURED: after the release no HELD of the resent version ('topology send of vN ... HELD: a history continuation is committing' after 'publishing vN') is in the operator log"

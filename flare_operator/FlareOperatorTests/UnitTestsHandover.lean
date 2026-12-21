@@ -251,10 +251,10 @@ private def rereadResults : List (String × Bool) := Id.run do
   let closedEv : List (Option PreFwd) := [none, some { older with inFlight := 1 }, some { older with sameBoot := false },
     some { older with v1Applied := false }, some { older with oldMarkAware := none },
     some { older with unanswered := 1, unansweredAgeMs := some 1000, oldAgeMs := some 5000000 }]
-  r := r ++ [("pre hold: a draining handover that aborts at Th with the gate not clear is marked preUnconfirmed; with the gate clear (drain unclean for another reason) or from demoting it is not",
+  r := r ++ [("pre hold: a draining handover that aborts at Th with the gate not clear is marked preUnconfirmed; with the gate clear (drain unclean for another reason) or from demoting before V1 was sent it is not",
               closedEv.all (fun p => let a := abortAt draining p 2; a.phase == .aborted && a.preUnconfirmed)
                 && (let a := abortAt draining (some older) 2; a.phase == .aborted && !a.preUnconfirmed)
-                && (let a := abortAt { draining with phase := .demoting, oldBoot := some 7 } none 2; a.phase == .aborted && !a.preUnconfirmed))]
+                && (let a := (step cfg3 { draining with phase := .demoting, oldBoot := some 7, v1 := none } { okObs 1200 with successorEligible := false, preFwd := none }).1; a.phase == .aborted && !a.preUnconfirmed))]
   let pb := { abortAt draining none 2 with vBack := some 44, rbWindowClosed := true, oldUid := "u0", attempt := cfg3.maxAttempts }
   r := r ++ [("pre hold: after the attempts are used up the marked entry still holds its old master out of the one-map drain, and rolling stays busy (the entry stays); the unmarked one does not",
               preBlocked pb && !retryable cfg3 pb && drainHeldKeys { entries := [pb] } == ["m:12121"]
@@ -273,6 +273,41 @@ private def rereadResults : List (String × Bool) := Id.run do
   let oldJson := match Entry.fromJson? (Entry.toJson { pb with preUnconfirmed := false }) with | some e => e | none => pb
   r := r ++ [("pre hold: the mark survives the ledger (a new leader, a restart); a ledger written without it reads as not marked; a stored mark is never lost by a re-read",
               rt.preUnconfirmed && rt == pb && rtL.entries == [pb] && drainHeldKeys rtL == ["m:12121"] && !oldJson.preUnconfirmed)]
+  -- P1-1 (review of 99f189b9): the entry a tick keeps is the entry rolling, the drain and the leader see
+  let stopsAfter := fun (l : Ledger) =>
+    let l' := match Ledger.fromJson? (Ledger.toJson l) with | some x => x | none => {}
+    -- busyNow = ledger not empty or a held key; the one-map drain takes what drainHeldKeys leaves
+    l' == l && !l'.entries.isEmpty && !(drainHeldKeys l' cfg3).isEmpty
+  -- (1) a planned (not Terminating) rolling handover that gave up after the third attempt: the entry stays in the tick's ledger
+  r := r ++ [("pre hold (planned, attempts used up): the tick keeps the marked entry (hold + busy stay, ledger round trip, rolling does not resume); an unmarked gave-up entry is not kept",
+              Handover.keptAfterGaveUp pb && stopsAfter { entries := [pb] }
+                && !Handover.keptAfterGaveUp { pb with preUnconfirmed := false })]
+  -- (2) a leader change lost the plan: the retryable marked entry is not closed as an orphaned retry
+  let pbRetry := { pb with attempt := 1 }
+  let tOrph := pbRetry.phaseMs + cfg3.retryDelayMs
+  r := r ++ [("pre hold (leader change): a retryable marked entry nobody retries is not closed by orphanedRetry (kept, held, busy); the unmarked one still is",
+              retryable cfg3 pbRetry && !orphanedRetry cfg3 pbRetry false false false tOrph
+                && orphanedRetry cfg3 { pbRetry with preUnconfirmed := false } false false false tOrph
+                && stopsAfter { entries := [pbRetry] })]
+  -- (3) V1 sent, then the abort in demoting
+  let dem1 := { draining with phase := .demoting, oldBoot := some 7, v1 := some 42 }
+  let abortDem := fun (e : Entry) (ov : Option Nat) (mo : Obs → Obs) =>
+    (step cfg3 e (mo { okObs (e.demotedMs + cfg3.handoverMs) with oldMapVersion := ov })).1
+  let m3 := fun (a : Entry) => a.phase == .aborted && a.preUnconfirmed
+  let u3 := fun (a : Entry) => a.phase == .aborted && !a.preUnconfirmed
+  r := r ++ [("pre hold (V1 sent, aborted in demoting): the deadline with the old master on an older map or unreadable, an ineligible or changed successor with the old master not on V1: marked; the old master on V1 does not stay in demoting (draining), a restart / V1 not sent / gone old master are not marked",
+              m3 (abortDem dem1 (some 41) id) && m3 (abortDem dem1 none id)
+                && m3 (abortDem dem1 (some 41) (fun o => { o with nowMs := dem1.demotedMs + 5, successorEligible := false }))
+                && m3 (abortDem dem1 none (fun o => { o with nowMs := dem1.demotedMs + 5, successorBinding := some "other" }))
+                && u3 (abortDem dem1 (some 42) (fun o => { o with nowMs := dem1.demotedMs + 5, successorEligible := false }))
+                && (abortDem dem1 (some 42) id).phase == .draining
+                && u3 (abortDem dem1 (some 41) (fun o => { o with oldBoot := some 8 }))
+                && u3 (abortDem { dem1 with v1 := none } (some 41) (fun o => { o with successorEligible := false }))
+                && (abortDem dem1 (some 41) (fun o => { o with oldSameProcess := false })).preUnconfirmed == false)]
+  let demAb := abortDem { dem1 with attempt := cfg3.maxAttempts, oldUid := "u0", vBack := some 44, rbWindowClosed := true } (some 41) id
+  r := r ++ [("pre hold (V1 sent, aborted in demoting, attempts used up): the entry holds its old master out of the one-map drain, survives the ledger, is kept by every attempt; Terminating one-map drain does not get it",
+              preBlocked demAb && Handover.keptAfterGaveUp demAb && stopsAfter { entries := [demAb] }
+                && (retryDecision cfg3 (some { demAb with attempt := 1 }) "m:12121" "u0" (demAb.phaseMs + cfg3.retryDelayMs) 0 (some "s2:12121")).map (·.preUnconfirmed) == some true)]
   r := r ++ [("pre hold: an unreadable ledger or an unobserved pass leaves every Terminating Active master to the next pass (no one-map drain)",
               drainDeferred none ["m:12121", "x:12121"] ["m:12121"] == ["m:12121"]
                 && drainDeferred (some ["m:12121"]) ["m:12121", "x:12121"] ["m:12121"] == ["m:12121"])]

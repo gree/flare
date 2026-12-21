@@ -509,13 +509,26 @@ def halt (e : Entry) (why : String) : Entry :=
     never published (skipped) is kept before the deadline rules (`Obs.v2Unsent`). -/
 def unsentGraceMs : Nat := 6000
 
+/-- A demoting entry whose V1 was already sent and whose old master is not
+    known to have applied it (its map version is older than V1, or unreadable):
+    the old master (rc81) may still pass client writes to the successor, whose
+    pre forwards to it were never counted. Not marked once the old master is
+    seen on V1 or later. -/
+def v1SentOldNotOnIt (e : Entry) (o : Obs) : Bool :=
+  match e.v1 with
+  | none => false
+  | some v1 => match o.oldMapVersion with
+    | some ov => ov < v1
+    | none => true
+
 /-- An abort of a handover whose old master process is still the bound one. A
     draining handover that aborts while the pre-forward gate is not clear leaves
     the successor's pre forwards unproven harmless: `preUnconfirmed` records it
     (and keeps an earlier attempt's record). -/
 def abortMid (e : Entry) (o : Obs) (why : String) : Entry :=
   { toPhase e .aborted o.nowMs why with
-      preUnconfirmed := e.preUnconfirmed || (e.phase == .draining && !preForwardClear o.preFwd) }
+      preUnconfirmed := e.preUnconfirmed || (e.phase == .draining && !preForwardClear o.preFwd)
+        || (e.phase == .demoting && v1SentOldNotOnIt e o) }
 
 /-- One step of one entry. Pure: the caller sends a map for `.send` and then
     records its version with `recordSent`. -/
@@ -561,11 +574,11 @@ def step (cfg : Config) (e : Entry) (o : Obs) : Entry × Action :=
       match e.v1, o.oldMapVersion with
       | some v1, some ov =>
         if ov >= v1 then (toPhase e .draining o.nowMs, .none)
-        else if expired then (toPhase e .aborted o.nowMs s!"not drained within {cfg.handoverMs} ms ({e.phase})", .send)
+        else if expired then (abortMid e o s!"not drained within {cfg.handoverMs} ms ({e.phase})", .send)
         else (e, .none)
       | none, _ => (e, .send)       -- V1 not recorded as sent yet: send it
       | _, none =>
-        if expired then (toPhase e .aborted o.nowMs s!"not drained within {cfg.handoverMs} ms ({e.phase})", .send)
+        if expired then (abortMid e o s!"not drained within {cfg.handoverMs} ms ({e.phase})", .send)
         else (e, .none)
     else
       if o.inFlightToSuccessor == some 0 && drainClean e o && preForwardClear o.preFwd then
@@ -1096,6 +1109,21 @@ def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) :
                 && now >= e.phaseMs + cfg.retryDelayMs
   | none => false
 
+/-- An aborted entry whose pre-forward gate was never confirmed: while the old
+    master's process lives it may still apply a pre forward of the successor as a
+    replica's copy, so NO promotion path may take the master (not the one-map
+    drain after the attempts are used up, not another leader, not a Terminating
+    pod: its preStop keeps the old process alive). The entry is dropped only when
+    the old master's pod is gone (`hoDropCheck`: the process is retired) or a
+    person removes it. -/
+def preBlocked (e : Entry) : Bool :=
+  e.phase == .aborted && e.preUnconfirmed
+
+/-- A planned (not Terminating) handover that gave up: its entry is kept in the
+    tick's ledger (so its old master stays held and rolling stays busy) only
+    when it is a pre-gate hold; otherwise it is not kept (no marker). -/
+def keptAfterGaveUp (e : Entry) : Bool := preBlocked e
+
 /-- An aborted, still `retryable` entry nobody will retry. The start step
     retries only for a Terminating old master or a planned handover
     (`plannedHandoverRef`), and a cordon move retries its own (`moveOwned`).
@@ -1108,7 +1136,7 @@ def retryDue (cfg : Config) (prev : Option Entry) (k uid : String) (now : Nat) :
     and whoever wants the switch asks again (a new attempt). -/
 def orphanedRetry (cfg : Config) (e : Entry) (terminating planned moveOwned : Bool) (now : Nat) : Bool :=
   retryable cfg e && !rbCloseDue e && !terminating && !planned && !moveOwned
-    && now >= e.phaseMs + cfg.retryDelayMs
+    && !preBlocked e && now >= e.phaseMs + cfg.retryDelayMs
 
 /-- What the start step does for the Active master `k` (pod `uid`) of
     partition `pIdx`, given the partition's previous entry `prev` and the
@@ -1192,16 +1220,6 @@ def abandonRollback (e : Entry) (now : Nat) (why : String) : Entry :=
     (E2E 49266930311 S9: the drain line after attempts 1 and 2). -/
 def reHandoverPending (cfg : Config) (e : Entry) : Bool :=
   rollbackDue e && e.attempt < cfg.maxAttempts
-
-/-- An aborted entry whose pre-forward gate was never confirmed: while the old
-    master's process lives it may still apply a pre forward of the successor as a
-    replica's copy, so NO promotion path may take the master (not the one-map
-    drain after the attempts are used up, not another leader, not a Terminating
-    pod: its preStop keeps the old process alive). The entry is dropped only when
-    the old master's pod is gone (`hoDropCheck`: the process is retired) or a
-    person removes it. -/
-def preBlocked (e : Entry) : Bool :=
-  e.phase == .aborted && e.preUnconfirmed
 
 /-- The aborted entry still holds its old master from the one-map drain. -/
 def drainRetained (cfg : Config) (e : Entry) : Bool :=

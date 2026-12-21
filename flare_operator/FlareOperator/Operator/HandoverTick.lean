@@ -1901,7 +1901,10 @@ def hoFinish (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) (
     let oldTerminating := pods.any fun p => e2.isOldPod p.toNodeKey p.uid && p.terminating
     if e2.phase == .aborted && !oldTerminating && !Handover.retryable cfg e2 then
       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition}: the planned handover of {e2.oldMaster} gave up ({e2.reason}); it stays the master and is not deleted"
-      return { ac with out := out, transit := transit, closeLines := closeLines, rbOpen := rbOpen, discardDue := discardDue }
+      -- a pre-gate hold stays in the ledger (`keptAfterGaveUp`): its old master is
+      -- held out of the one-map drain and rolling stays busy (announced above)
+      if !Handover.keptAfterGaveUp e2 then
+        return { ac with out := out, transit := transit, closeLines := closeLines, rbOpen := rbOpen, discardDue := discardDue }
     if e2.v1.isNone then
       IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} not started ({e2.reason}); the one-map drain applies"
   else if e2.phase != .requested then

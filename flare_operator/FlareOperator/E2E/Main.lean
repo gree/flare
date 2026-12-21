@@ -142,6 +142,7 @@ def main (args : List String) : IO UInt32 :=
     Tests.HistoryContinuation.handoverFollowOffSuite,
     Tests.HistoryContinuation.handoverRollingSuite,
     Tests.HistoryContinuation.recoveryReplaceSuite,
+    Tests.HistoryContinuation.recoveryReplaceRefusedSuite,
     Tests.HistoryContinuation.recoveryUnfencedSuite,
     Tests.HistoryContinuation.recoveryBreakGlassSuite,
     Tests.HistoryContinuation.recoveryOperatorRestartSuite,

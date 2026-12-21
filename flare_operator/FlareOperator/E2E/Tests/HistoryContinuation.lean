@@ -784,6 +784,24 @@ def recoveryReplaceSuite : TestSuite :=
           return .pass }
     ] }
 
+/-- Delete `pod` (uid `uid`) and retry until the API accepts it: with two operator replicas the node
+    guard webhook may reach the standby, which holds every release ("this operator does not hold the
+    lease") — the client retries, as a controller would. Never deletes a pod whose UID changed.
+    (14a99879 50735157677: the refused delete was discarded; the successor stayed and nothing was tested) -/
+private def rcDeleteAccepted (ns pod uid : String) (grace : String) (secs : Nat := 60) : IO (Except String Unit) := do
+  let deadline := (← IO.monoMsNow) + secs * 1000
+  let mut last := ""
+  while (← IO.monoMsNow) < deadline do
+    let cur := ((← kubectlGetJsonpath "pod" pod ns "{.metadata.uid}").toOption.getD "").trim
+    if cur.isEmpty || cur != uid then return .ok ()
+    match ← kubectl ["delete", "pod", pod, "-n", ns, s!"--grace-period={grace}", "--wait=false"] with
+    | .ok _ => return .ok ()
+    | .error e =>
+      last := e
+      IO.eprintln s!"# the delete of {pod} was not accepted; retrying in 2 s: {e.take 300}"
+      IO.sleep 2000
+  return .error s!"the delete of {pod} was not accepted within {secs} s: {last.take 600}"
+
 /-- A3b, V3 refused (review of f0f0993e): the successor is stopped as in `recoveryReplaceSuite`, but
     the promotion gates are made to REFUSE the replacement's V3 (FLARE_TEST_REPLACEMENT_REFUSE_FILE, test
     only) and the refusal stands. The withheld replica is released (the operator sends again: the
@@ -824,7 +842,9 @@ def recoveryReplaceRefusedSuite : TestSuite :=
             | .ok o => pure o.trim | .error e => return .fail s!"no successor uid: {e}"
           if sUid.isEmpty then return .fail "the successor's uid is empty"
           discard <| kubectl ["annotate", "pod", sPod, "-n", ns, "--overwrite", s!"flare.gree.net/delete-override={sUid}"]
-          discard <| kubectl ["delete", "pod", sPod, "-n", ns, "--grace-period=1", "--wait=false"]
+          match ← rcDeleteAccepted ns sPod sUid "1" with
+          | .error e => return .fail s!"NOT MEASURED: {e}"
+          | .ok _ => pure ()
           let mut watch : SuccWatch := {}
           let mut activeMasters : List (List (String × String)) := []
           -- (1) the kubelet confirms the stop; the replacement's V3 is refused, the entry HALTS

@@ -3457,7 +3457,7 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
         let partMasters := cur.nodeMap.filterMap fun kv =>
           if kv.2.role == FlareRole.Master && kv.2.partition == part then some (kv.1, kv.2.state == FlareState.Active) else none
         let presentMaster := PromotionEvidence.presentMasterAtCommit partMasters proven fencedOutC
-        IO.eprintln s!"[flare-operator] PROMOTION COMMIT INPUTS {k}: drain proven for it={drainProven}, binding holds={bindingHolds} (proven={proven}), continued history={(PromotionEvidence.continuedFor k contHistC).isSome}, masters of partition {part} in the live map (key, Active)={partMasters}, replaced successor={fencedOutC}, present master={presentMaster}"
+        IO.eprintln s!"[flare-operator] PROMOTION COMMIT INPUTS {k}: drain proven for it={drainProven}, binding holds={bindingHolds} (proven={proven}), continued history={(PromotionEvidence.continuedFor k contHistC).isSome}, masters of partition {part} in the live map (key, Active)={partMasters}, every node of the live map (key, role, state, partition, lastMasterOf)={cur.nodeMap.map fun (kk, nn) => (kk, repr nn.role |>.pretty, repr nn.state |>.pretty, nn.partition, nn.lastMasterOf)}, replaced successor={fencedOutC}, present master={presentMaster}"
         let obs : PromotionEvidence.Observed := {
           mapPrepare := (n?.map (·.state)) == some FlareState.Prepare
           mapActive := (n?.map (·.state)) == some FlareState.Active
@@ -5915,7 +5915,7 @@ def main (args : List String) : IO Unit := do
       let loaded := loaded.normalizeThreadTypes
       let loaded := loaded.rebuildPartitionMap
       stateRef.set loaded
-      IO.eprintln s!"[flare-operator] loaded {loaded.nodeMap.length} nodes from ConfigMap (resuming at broadcast version {loaded.nodeMapVersion})"
+      IO.eprintln s!"[flare-operator] loaded {loaded.nodeMap.length} nodes from ConfigMap (resuming at broadcast version {loaded.nodeMapVersion}); roles (key, role, state, partition, lastMasterOf): {loaded.nodeMap.map fun (k, n) => (k, repr n.role |>.pretty, repr n.state |>.pretty, n.partition, n.lastMasterOf)}"
       nmSettled := true
     | .fresh why =>
       IO.eprintln s!"[flare-operator] node map: starting fresh — {why}"

@@ -200,8 +200,28 @@ private def g0 : IO TestResult := do
 /-- Replace the old slave `name` by hand (rolling is off): the StatefulSet recreates it on this build's image;
     waits until it is Ready as a slave on that image. -/
 private def replaceSlave (c : Ctx) (name : String) : IO Bool := do
-  discard <| kubectl ["delete", "pod", name, "-n", ns, "--wait=false"]
+  -- the delete goes through the operator's node guard webhook (failurePolicy Fail): right after the operator's
+  -- own roll its Service can point at no ready endpoint, and a refused delete leaves the old pod in place
+  -- (815fb2b2 50715923747: the result was discarded, pgmix-nodes-1 was never deleted and the wait timed out).
+  -- A webhook-call failure is retried for up to 120 s; any other refusal is reported
+  let uid0 ← podUidOf ns name
+  let mut deleted := false
+  for _ in [0:24] do
+    if !deleted then
+      match ← kubectl ["delete", "pod", name, "-n", ns, "--wait=false"] with
+      | .ok _ => deleted := true
+      | .error e =>
+        if containsSubstr e "failed calling webhook" then
+          c.event s!"the delete of {name} was refused by an unreachable webhook; retrying in 5 s: {e.take 300}"
+          IO.sleep 5000
+        else
+          c.event s!"the delete of {name} was refused: {e.take 600}"
+          return false
+  if !deleted then
+    c.event s!"the delete of {name} was refused by an unreachable webhook for 120 s"
+    return false
   waitForCondition s!"{name} is back as a Ready slave on this build" 300 (pollMs := 3000) do
+    if (← podUidOf ns name) == uid0 then return false
     let obs ← observe c
     return obs.length == cfg.replicas && obs.all (·.ready)
       && (obs.find? fun o => o.name == name).any fun o => o.role == "slave" && !isOld o.image && !o.ip.isEmpty

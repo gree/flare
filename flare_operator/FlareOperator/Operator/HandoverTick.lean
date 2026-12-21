@@ -27,6 +27,7 @@ def legacyGatesBeforeV1 (stateRef : IO.Ref FlareClusterState) (winCommit : WinCo
   let ucsP := { Handover.apply v1State { e1 with phase := .promoting, drainProven := true } with
                 nodeMapVersion := live.nodeMapVersion + 2 }
   handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
+  handoverCommitSupersedeRef.set []
   handoverContinuedHistoryRef.set []
   let okP ← stepTimed s!"HANDOVER p{e1.partition}" "promotion gates (decided before V1)" <|
     winCommit (.precompute (some (e1.successor, succUid)) v1State ucsP)
@@ -1088,6 +1089,7 @@ def hoStepOne (hc : HoCtx) (tk : HoTick) (rd : HoRd) (e : Handover.Entry) : IO H
       handoverCommitBindingRef.set [(ew.successor, ew.successorBinding)]
       handoverContinuedHistoryRef.set []
       handoverFencedOutRef.set []
+      handoverCommitSupersedeRef.set []
       let okP ← stepTimed s!"HANDOVER p{e.partition}" "window pre-steps: promotion gates (before the window)" <|
         winCommit (.precompute (some (ew.successor, (succPod.map (·.uid)).getD "")) v1State ucsP)
       if !okP then
@@ -1282,6 +1284,7 @@ def hoSendTargeted (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoS
         else
           let before ← stateRef.get
           handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
+          handoverCommitSupersedeRef.set []
           -- (a) before the V2 commit: the participants are the pods fixed before V1, else the full gates
           let hintStands ← match hintTask with
             | some t => match t.get with
@@ -1520,11 +1523,23 @@ def hoPromote (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) 
     -- the lossless exception only after a drain proven clean
     handoverCommitBindingRef.set [(e1.successor, e1.successorBinding)]
     handoverFencedOutRef.set (if e1.fencedOut.isEmpty then [] else [e1.fencedOut])
+    handoverCommitSupersedeRef.set (if e1.fencedOut.isEmpty then [] else [(e1.successor, e1.partition, e1.fencedOut)])
     handoverContinuedHistoryRef.set (if !e1.fencedOut.isEmpty && !e1.contMasterId.isEmpty && !e1.toEpoch.isEmpty
       then [(e1.successor, e1.contMasterId, e1.toEpoch)] else [])
     -- a window entry: the gates were decided before the window; only the
     -- cheap re-validation runs here (false = the ordinary gates)
     let seamRefuse ← if e1.gen > 0 then windowFailSeam "promotion" else pure false
+    -- TEST SEAM (FLARE_TEST_REPLACEMENT_REFUSE_FILE, unset in production): while the
+    -- file exists the promotion gates refuse the REPLACEMENT of a stopped successor
+    -- (its V3), every tick, like a refusal that stands (815fb2b2 A3b)
+    let seamRefuse ← if seamRefuse || e1.fencedOut.isEmpty then pure seamRefuse else
+      match ← IO.getEnv "FLARE_TEST_REPLACEMENT_REFUSE_FILE" with
+      | some f =>
+        if ← (System.FilePath.mk f).pathExists then
+          IO.eprintln s!"[flare-operator] TEST SEAM: the promotion gates refuse the replacement {e1.successor} of {e1.fencedOut} (FLARE_TEST_REPLACEMENT_REFUSE_FILE)"
+          pure true
+        else pure false
+      | none => pure false
     let noFast ← windowNoFast e.partition
     let fastDone ← if e1.gen > 0 && !seamRefuse && !noFast then
         -- (a) before the V2 commit the required participants (the successor and the sealed
@@ -1562,6 +1577,7 @@ def hoPromote (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) 
     let ok ← if seamRefuse then pure false else if fastDone then pure true else
       stepTimed s!"HANDOVER p{e.partition}" "promoting map commit (gates)" <|
         commitPromote (if e1.drainProven then some (e1.successor, (succPod.map (·.uid)).getD "") else none) (Handover.apply before e1)
+    handoverCommitSupersedeRef.set []
     let after ← stateRef.get
     let promoted := (after.lookupNode e1.successor).any (·.role == FlareRole.Master)
       && after.nodeMapVersion != before.nodeMapVersion

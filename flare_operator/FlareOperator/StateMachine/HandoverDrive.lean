@@ -578,6 +578,20 @@ def holdsV2 (e : Entry) : Bool :=
   e.phase == .committingReplicas || replacementUncommitted e
 
 
+/-- A pending history intent (`oldPart`, `oldTarget`) is superseded by the promotion of
+    `k` in partition `part` only when that promotion is the replacement of exactly its
+    target: the ledger holds a `promoting` entry of `part` whose successor is `k` and
+    whose `fencedOut` is the target, or this tick's own replacement commit
+    (`tick`: successor, partition, fencedOut — not yet in the ledger) says the same.
+    Another partition's replacement, another successor's, or another intent's target
+    never supersedes it (reviewer of f0f0993e). -/
+def intentSuperseded (ledger : List Entry) (tick : List (String × Nat × String))
+    (part : Nat) (k : String) (oldPart : Nat) (oldTarget : String) : Bool :=
+  oldPart == part
+    && (ledger.any (fun e => e.partition == part && e.phase == .promoting && e.successor == k
+          && !e.fencedOut.isEmpty && e.fencedOut == oldTarget)
+        || tick.any fun (s, tp, f) => s == k && tp == part && !f.isEmpty && f == oldTarget)
+
 /-- What a publish of the live map may do: everything (`all`), only the
     listed node keys (`only`), or nothing (`skip`, kept pending). -/
 inductive Gate

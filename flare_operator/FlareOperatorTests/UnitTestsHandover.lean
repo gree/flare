@@ -1477,6 +1477,35 @@ def results : List (String × Bool) := Id.run do
                 && HandoverDrive.publishGate true [Handover.recordSent halted 12] none == .all
                 && !HandoverDrive.holdsV2 { halted with fencedOut := "" }
                 && !HandoverDrive.holdsV2 { halted with phase := .done })]
+  -- A3b (review of f0f0993e): the supersede of a pending history intent is limited to the
+  -- partition and the commit it is for; another partition's / successor's / intent's is not touched
+  let rep := replaced
+  let tickOwn : List (String × Nat × String) := [(rep.successor, rep.partition, rep.fencedOut)]
+  let supOk := HandoverDrive.intentSuperseded [] tickOwn rep.partition rep.successor rep.partition rep.fencedOut
+  r := r ++ [("A3b: the tick's own replacement commit (not yet in the ledger) supersedes the pending intent of exactly its stopped successor, in its own partition",
+              supOk
+                && HandoverDrive.intentSuperseded [rep] [] rep.partition rep.successor rep.partition rep.fencedOut)]
+  r := r ++ [("A3b: no other partition's intent, no other intent's target, no other successor's promotion, no ordinary promotion (no commit, no ledger entry) is superseded",
+              !HandoverDrive.intentSuperseded [] tickOwn rep.partition rep.successor (rep.partition + 1) rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] tickOwn (rep.partition + 1) rep.successor (rep.partition + 1) rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] tickOwn rep.partition rep.successor rep.partition "other:12121"
+                && !HandoverDrive.intentSuperseded [] tickOwn rep.partition "r9:12121" rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] [] rep.partition rep.successor rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [] [(rep.successor, rep.partition, "")] rep.partition rep.successor rep.partition ""
+                && !HandoverDrive.intentSuperseded [{ rep with partition := rep.partition + 1 }] [] rep.partition rep.successor rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [{ rep with phase := .committingReplicas }] [] rep.partition rep.successor rep.partition rep.fencedOut
+                && !HandoverDrive.intentSuperseded [{ rep with fencedOut := "" }] [] rep.partition rep.successor rep.partition ""
+                && !HandoverDrive.intentSuperseded [{ rep with successor := "r9:12121" }] [] rep.partition rep.successor rep.partition rep.fencedOut)]
+  -- a leader change reads the ledger again: the hold, the V3 gate and the supersede stand across it,
+  -- and a retained re-send of the live map (the stopped successor still named master) is skipped
+  let reloaded : Handover.Ledger := match Handover.Ledger.fromJson? (Handover.Ledger.toJson { entries := [halted] }) with
+    | some l => l | none => {}
+  r := r ++ [("A3b: after a leader change (the ledger read again) the HALTED replacement still holds the live map: the retained send and every re-send skip, a targeted send reaches no pod, V3's commit releases it",
+              reloaded.entries.length == 1 && reloaded.entries.all (fun e => HandoverDrive.holdsV2 e && e.fencedOut == "s:12121" && e.v2.isNone)
+                && HandoverDrive.publishGate true reloaded.entries none == .skip
+                && HandoverDrive.publishGate true reloaded.entries (some ks) == .only []
+                && HandoverDrive.intentSuperseded reloaded.entries [] rep.partition rep.successor rep.partition "s:12121"
+                && HandoverDrive.publishGate true (reloaded.entries.map fun e => Handover.recordSent e 12) none == .all)]
   -- the successor hold (option B): an armed successor is left out of every map but its armed one
   let hs := armedSent.successor
   let hNow := armedSent.demotedMs + 1000

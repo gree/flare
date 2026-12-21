@@ -784,6 +784,41 @@ def recoveryReplaceSuite : TestSuite :=
           return .pass }
     ] }
 
+/-- UTC now, for a `--since-time`. -/
+private def rcNowUtc : IO String := do
+  return (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+
+/-- The operator logs of every pod since `since`; a failed read is an error (`rcOpLog` makes it ""). -/
+private def rcOpLogE (cfg : ClusterConfig) (since : String) : IO (Except String String) :=
+  kubectl ["logs", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "--since-time", since, "--tail=-1"]
+
+/-- The log of ONE operator pod since `since`; a failed read is an error. -/
+private def rcPodLogE (ns pod since : String) : IO (Except String String) :=
+  kubectl ["logs", "-n", ns, pod, "--since-time", since, "--tail=-1"]
+
+/-- The ledger's entries (`status.handovers.entries`), spaces removed; unreadable or empty = error. -/
+private def rcLedger (cfg : ClusterConfig) : IO (Except String String) := do
+  match ← kubectlGetJsonpath "flarecluster" cfg.name cfg.«namespace» "{.status.handovers.entries}" with
+  | .ok o =>
+    let s := o.trim.replace " " ""
+    if s.isEmpty then return .error "the ledger has no entries" else return .ok s
+  | .error e => return .error e
+
+/-- The ledger shows the replacement's V3 as NOT committed: an entry that fences a stopped successor
+    out, is neither done nor aborted, and has no `v2` (the send records it, `recordSent`). -/
+private def rcLedgerV3Open (l : String) : Bool :=
+  containsSubstr l "\"fencedOut\"" && !containsSubstr l "\"v2\":"
+    && !containsSubstr l "\"phase\":\"done\"" && !containsSubstr l "\"phase\":\"aborted\""
+
+/-- The flared log of `pod` from its start, bound to the pod's UID (read before and after, unchanged):
+    none = not measured. -/
+private def rcFlaredLogBound (cfg : ClusterConfig) (pod : String) : IO (Option (String × String)) := do
+  let some (u1, _) ← rcPodIdent cfg pod | return none
+  let log ← rcFlaredLogAll cfg pod
+  let some (u2, _) ← rcPodIdent cfg pod | return none
+  if u1 != u2 || log.trim.isEmpty then return none
+  return some (u1, log)
+
 /-- Delete `pod` (uid `uid`) and retry until the API accepts it: with two operator replicas the node
     guard webhook may reach the standby, which holds every release ("this operator does not hold the
     lease") — the client retries, as a controller would. Never deletes a pod whose UID changed.
@@ -860,23 +895,63 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           let log1 ← rcOpLog cfg t0
           if !containsSubstr log1 "NODE GUARD: the kubelet" then return .fail "the kubelet's stop was not recorded by the node guard"
           let refusedAt ← IO.monoMsNow
-          -- (2) the retained send: the withheld replica is released, the operator sends again;
+          let tRefused ← rcNowUtc
+          -- every role sample counts: an empty read (no pod answered) is not a sample (NOT MEASURED below)
+          let readsRef ← IO.mkRef (0 : Nat)
+          let sample := fun (rs : List (String × String)) => do
+            if !rs.isEmpty then readsRef.modify (· + 1)
+          let mAtRefused := watch.measured
+          -- the ledger still shows V3 uncommitted: the replacement's entry fences the successor out, not
+          -- done, no v2 (a "replaces it" log line is also written when an intent is dropped: not evidence)
+          let led0 ← match ← rcLedger cfg with
+            | .ok l => pure l
+            | .error e => return .fail s!"NOT MEASURED: the ledger (status.handovers) could not be read while V3 was refused: {e.take 300}"
+          IO.eprintln s!"# ledger at the refusal: {led0.take 700}"
+          if !rcLedgerV3Open led0 then return .fail s!"the ledger does not show V3 as uncommitted at the refusal: {led0.take 700}"
+          -- (2) the retained send: the withheld replica is released, the operator sends again (the
+          -- attempt and the HELD line are required, read BEFORE the leader is deleted: its log goes with it);
           -- the new pod of the successor's name is read throughout
-          discard <| rcOpExec cfg "rm -f /tmp/bskip"
-          for _ in [0:25] do
+          match ← rcOpExec cfg "rm -f /tmp/bskip && test ! -e /tmp/bskip && echo released" with
+          | .error e => return .fail s!"NOT MEASURED: the broadcast skip was not lifted: {e.take 300}"
+          | .ok o => if !containsSubstr o "released" then return .fail s!"NOT MEASURED: the broadcast skip was not confirmed lifted: {o.take 200}"
+          let mut resendSeen := false
+          let mut heldSeen := false
+          let mut resendLog := ""
+          for i in [0:60] do
             let rs ← rcRoles cfg all
+            sample rs
             if rs.any (·.2 == "master") then activeMasters := activeMasters ++ [rs]
             watch ← rcWatchSucc cfg sPod sUid watch
+            if let .ok l ← rcOpLogE cfg tRefused then
+              resendLog := l
+              resendSeen := (l.splitOn "\n").any fun x =>
+                containsSubstr x "retrying an unconfirmed topology send" || containsSubstr x "retained for retry"
+              heldSeen := containsSubstr l "HELD: a history continuation is committing"
+            if i >= 24 && resendSeen && heldSeen then break
             IO.sleep 1000
+          IO.eprintln s!"# after the release: resend attempt seen={resendSeen}, HELD seen={heldSeen}"
+          if !resendSeen then return .fail s!"NOT MEASURED: after the refusal and the release of the withheld replica no resend attempt (unconfirmed send / retained for retry) is in the operator log"
+          if !heldSeen then return .fail "NOT MEASURED: after the release no 'HELD: a history continuation is committing' line is in the operator log"
+          -- the new pod of the stopped name must be READ (UID bound, not the stopped UID) while V3 is refused
+          let w2Ref ← IO.mkRef watch
+          let seenNew ← waitForCondition s!"the new pod {sPod} is read bound to a UID other than {sUid} while V3 is refused" 120 (pollMs := 1000) do
+            let w1 ← rcWatchSucc cfg sPod sUid (← w2Ref.get)
+            w2Ref.set w1
+            return w1.measured > mAtRefused
+          watch ← w2Ref.get
+          if !seenNew then return .fail s!"NOT MEASURED: while V3 was refused the new pod {sPod} was not read bound to a UID other than {sUid} ({watch.unmeasured} unbound reads)"
+          if !watch.faults.isEmpty then return .fail s!"the new pod {sPod} answered master while V3 was refused: {watch.faults}"
           -- (3) the leader operator pod is deleted; the other takes the Lease and reads the ledger
           let h0 ← holder ()
           if h0.isEmpty || !ops.contains h0 then return .fail s!"NOT MEASURED: the Lease holder [{h0}] is not one of the operator pods {ops}"
+          let tDel ← rcNowUtc
           discard <| kubectl ["delete", "pod", h0, "-n", ns, "--grace-period=1", "--wait=false"]
           let wRef ← IO.mkRef watch
           let aRef ← IO.mkRef activeMasters
           let moved ← waitForCondition "another operator pod holds the Lease" 180 (pollMs := 1000) do
             wRef.set (← rcWatchSucc cfg sPod sUid (← wRef.get))
             let rs ← rcRoles cfg all
+            sample rs
             if rs.any (·.2 == "master") then aRef.modify (· ++ [rs])
             let h ← holder ()
             return !h.isEmpty && h != h0
@@ -891,31 +966,63 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           | .ok _ => pure ()
           for _ in [0:45] do
             let rs ← rcRoles cfg all
+            sample rs
             if rs.any (·.2 == "master") then activeMasters := activeMasters ++ [rs]
             watch ← rcWatchSucc cfg sPod sUid watch
             IO.sleep 1000
-          let heldLog ← rcOpLog cfg t0
-          let leaderLogs := (heldLog.splitOn "\n").filter fun l => containsSubstr l "replaces it"
-          let sendLines := (heldLog.splitOn "\n").filter fun l =>
-            containsSubstr l "retrying an unconfirmed topology send" || containsSubstr l "retained for retry"
-          IO.eprintln s!"# held {(← IO.monoMsNow) - refusedAt} ms: leader {h0} deleted; retained/unconfirmed send lines {sendLines.length}; new pod bound samples {watch.measured}, unbound {watch.unmeasured}, faults {watch.faults}; active-master samples {activeMasters.length}"
-          if !leaderLogs.isEmpty then return .fail s!"the replacement committed while its V3 was refused: {leaderLogs.take 2}"
+          -- the NEW holder re-refused: its own log (from the deletion of the leader) holds the seam line
+          let hEnd ← holder ()
+          if hEnd.isEmpty || hEnd == h0 then return .fail s!"NOT MEASURED: the Lease holder after the leader change [{hEnd}] is empty or the deleted leader {h0}"
+          let newHolderLog ← match ← rcPodLogE ns hEnd tDel with
+            | .ok l => pure l
+            | .error e => return .fail s!"NOT MEASURED: the log of the new holder {hEnd} could not be read: {e.take 300}"
+          if newHolderLog.trim.isEmpty then return .fail s!"NOT MEASURED: the log of the new holder {hEnd} since the leader change is empty"
+          let reRefused := containsSubstr newHolderLog "TEST SEAM: the promotion gates refuse the replacement"
+          let heldLog ← match ← rcOpLogE cfg tRefused with
+            | .ok l => pure l
+            | .error e => return .fail s!"NOT MEASURED: the operator log could not be read while V3 was refused: {e.take 300}"
+          -- a V3 commit is a "promoting map committed as v<N>" line (and the ledger), not "replaces it"
+          let commits := (heldLog.splitOn "\n").filter fun l => containsSubstr l "promoting map committed as v"
+          IO.eprintln s!"# held {(← IO.monoMsNow) - refusedAt} ms: leader {h0} deleted, new holder {hEnd} re-refused={reRefused}; new pod bound samples {watch.measured} (at the refusal {mAtRefused}), unbound {watch.unmeasured}, faults {watch.faults}; role reads {← readsRef.get}; active-master samples {activeMasters.length}; commit lines {commits.length}"
+          if !commits.isEmpty then return .fail s!"the replacement committed while its V3 was refused: {commits.take 2}"
+          if !reRefused then return .fail s!"NOT MEASURED: the new holder {hEnd} logged no refusal of the replacement (TEST SEAM line) after the leader change: V3 was not shown refused by the new leader"
+          if (← readsRef.get) == 0 then return .fail "NOT MEASURED: no pod answered its role while V3 was refused"
           if !watch.faults.isEmpty then return .fail s!"the new pod {sPod} answered master while V3 was refused: {watch.faults}"
           if !activeMasters.isEmpty then return .fail s!"a pod answered active master while V3 was refused: {activeMasters.take 2}"
+          if watch.measured <= mAtRefused || watch.lastRole == "" || watch.lastRole.startsWith "master" then
+            return .fail s!"NOT MEASURED: no bound non-master observation of the new pod {sPod} while V3 was refused (samples {watch.measured}/{mAtRefused}, last role [{watch.lastRole}])"
+          -- the ledger: V3 still uncommitted just before the lift
+          let led1 ← match ← rcLedger cfg with
+            | .ok l => pure l
+            | .error e => return .fail s!"NOT MEASURED: the ledger could not be read just before the lift: {e.take 300}"
+          IO.eprintln s!"# ledger before the lift: {led1.take 700}"
+          if !rcLedgerV3Open led1 then return .fail s!"the ledger shows V3 committed (or no fenced entry) before the refusal was lifted: {led1.take 700}"
+          -- the new pod's flared log, bound to the same UID, before the lift
+          let (uidA, flA) ← match ← rcFlaredLogBound cfg sPod with
+            | some x => pure x
+            | none => return .fail s!"NOT MEASURED: the flared log of {sPod} could not be read bound to its UID while V3 was refused"
+          if uidA == sUid then return .fail s!"NOT MEASURED: the pod {sPod} read while V3 was refused is still the stopped UID {sUid}"
+          let mlA := rcMasterLines flA
+          if !mlA.isEmpty then return .fail s!"the new pod {sPod} (UID {uidA}) was made master in its own log while V3 was refused: {mlA.take 3}"
           -- (4) the refusal is lifted: only now V3
-          discard <| rcOpExec cfg "rm -f /tmp/replrefuse"
+          let tLift ← rcNowUtc
+          match ← rcOpExec cfg "rm -f /tmp/replrefuse && test ! -e /tmp/replrefuse && echo lifted" with
+          | .error e => return .fail s!"NOT MEASURED: the refusal was not lifted: {e.take 300}"
+          | .ok o => if !containsSubstr o "lifted" then return .fail s!"NOT MEASURED: the refusal was not confirmed lifted: {o.take 200}"
           let mut replaced := false
           for _ in [0:120] do
             let rs ← rcRoles cfg all
             let ms := rs.filter (·.2 == "master")
             if ms.length > 1 then return .fail s!"two pods answered master: {rs}"
             watch ← rcWatchSucc cfg sPod sUid watch
-            if containsSubstr (← rcOpLog cfg t0) "replaces it" then replaced := true
+            if let .ok l ← rcOpLogE cfg tLift then
+              if containsSubstr l "promoting map committed as v" then replaced := true
             if replaced && ms.length == 1 && ms.any (·.1 != sPod) then break
             IO.sleep 1000
-          let log ← rcOpLog cfg t0
-          if !replaced then return .fail "after the refusal was lifted the committed replica did not replace the stopped successor"
-          let some newM := ((← rcRoles cfg all).find? (·.2 == "master")).map (·.1)
+          if !replaced then return .fail "after the refusal was lifted no V3 commit (promoting map committed as v<N>) followed: the committed replica did not replace the stopped successor"
+          let rsEnd ← rcRoles cfg all
+          if rsEnd.isEmpty then return .fail "NOT MEASURED: no pod answered its role after V3"
+          let some newM := (rsEnd.find? (·.2 == "master")).map (·.1)
             | return .fail "no master after V3"
           if newM == sPod || newM == mPod then return .fail s!"the new master is {newM}, not a committed replica"
           let flLog ← rcFlaredLogAll cfg newM
@@ -924,10 +1031,16 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           let items := ((← hcStatIn cfg nIp "curr_items").bind String.toNat?)
           let wrote ← hcWriteIn cfg nIp "post" 200
           IO.eprintln s!"# V3 after the refusal: new master {newM}; items {items}; post {wrote}/200"
+          -- the same UID again after the lift: still the pod read while V3 was refused, still never master
+          let (uidB, flB) ← match ← rcFlaredLogBound cfg sPod with
+            | some x => pure x
+            | none => return .fail s!"NOT MEASURED: the flared log of {sPod} could not be read bound to its UID after V3"
+          if uidB != uidA then return .fail s!"NOT MEASURED: the pod {sPod} changed UID between the refusal ({uidA}) and after V3 ({uidB}); one log does not cover both"
+          let mlB := rcMasterLines flB
+          if !mlB.isEmpty then return .fail s!"the new pod {sPod} (UID {uidB}) was made master in its own log: {mlB.take 3}"
           if let some why ← rcNewPodVerdict cfg sPod sUid watch then return .fail why
           if items.getD 0 < 300 then return .fail s!"the new master has {items} items, want >= 300 (acknowledged writes lost)"
           if wrote < 200 then return .fail s!"post-recovery writes {wrote}/200"
-          let _ := log
           return .pass }
     ] }
 

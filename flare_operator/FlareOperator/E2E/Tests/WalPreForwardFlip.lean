@@ -182,11 +182,17 @@ private def round (c : Ctx) (r : Nat) : IO (Except String Nat) := do
     c.event s!"round {r}: aborted={aborted}; cut removed"
     if !aborted then return .error (notSetUp "the forced abort was not produced")
   -- the retry continues the history only when every replica follows the old master's WAL again
-  let rejoined ← waitForCondition "every replica follows the old master's WAL again" 240 do
-    let mut ok := true
-    for ip in peers do
-      ok := ok && ((← statsOf ip).bind (statOf · "repl_follow_state")) == some "following"
-    return ok
+  -- the replicas of the CURRENT master: the deleted old master is still Terminating, so the operator may
+  -- retry the handover and promote another pod before this wait ends (e54d447e 50708362729 round 3: nodes-2
+  -- was promoted after the abort and the wait kept asking it, the new master, to follow)
+  let rejoined ← waitForCondition "every replica of the current master follows its WAL" 240 do
+    match ← master with
+    | none => return false
+    | some (_, cip) =>
+      let mut ok := true
+      for ip in (← getPodIps s!"cluster={cfg.name}" ns).filter (· != cip) do
+        ok := ok && ((← statsOf ip).bind (statOf · "repl_follow_state")) == some "following"
+      return ok
   if !rejoined then return .error (notSetUp "the replicas did not follow again after the abort")
   -- the abort may have left the master on another pod; the probes go to the replicas of the CURRENT master
   let some (m1, m1ip) ← masterWithin 120 | return .error (notSetUp "no master after the abort (asked for 120 s)")

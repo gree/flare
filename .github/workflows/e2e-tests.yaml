@@ -170,6 +170,7 @@ jobs:
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-restore"},
             {"group":"wal-pre-forward-flip","suites":"wal-pre-forward-flip"},
             {"group":"wal-pre-gate-mixed","suites":"wal-pre-gate-mixed"},
+            {"group":"wal-pre-gate-mixed-stop","suites":"wal-pre-gate-mixed-stop"},
             {"group":"wal-follow-dial","suites":"wal-standby-dial,wal-standby-split"},
             {"group":"wal-follow-dial-count","suites":"wal-standby-dial-count"},
             {"group":"wal-follow-dial-roll","suites":"wal-standby-dial-roll-p1,wal-standby-dial-roll-p2"},

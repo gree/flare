@@ -34,6 +34,15 @@
         finishes on rc82 images; every probe answered STORED is on every copy; no ACKed write of the load
         is missing from any copy (ACK loss 0).
 
+  Start order (no race between the roll and the probes): the operator runs with FLARE_OPERATOR_ROLLING=off, the
+  images are raised, the two slaves are replaced by hand, probes are sent until EVERY rc82 slave reports a
+  held forward, and only then the roll is turned on (the planned handover of the master follows).
+
+  suite wal-pre-gate-mixed-stop (G0, G1S; its own CI job): the same start, the hold kept over the third
+  attempt: three aborts, promotes 0, the roll stops, CRITICAL + Event FlareHandoverPreUnconfirmed, the rc81 pod
+  stays the master (same process, no new handover) for a further 90 s. G2 (release after a rollback) stays in
+  wal-pre-gate-mixed.
+
   master-wait-msec = 90000 and net-read-timeout = 300: a held probe's client and its idle connection live
   through the hold (W = 20 s and the 30 s read timeout would end them first).
 
@@ -73,7 +82,9 @@ def cfg : ClusterConfig := {
   drainSeconds := 20
   flaredMemoryLimit := "1Gi"
   flaredMemoryRequest := "512Mi"
-  operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_OPERATOR_HANDOVER_WINDOW", "on")]
+  -- the roll is off until a probe is held at BOTH rc82 slaves (g1 raises the images, replaces the slaves by
+  -- hand, checks the holds, then turns the roll on): no race between the roll and the probes
+  operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_OPERATOR_HANDOVER_WINDOW", "on"), ("FLARE_OPERATOR_ROLLING", "off")]
   flaredEnv := [("FLARE_TEST_PRE_SEND_HOLD_FILE", holdFile), ("FLARE_TEST_PRE_SEND_HOLD_PREFIX", holdPrefix)]
   extraFlaredConf := followConf ++ "\nmaster-wait-msec = 90000\nnet-read-timeout = 300"
   reserveInCr := true
@@ -186,9 +197,21 @@ private def g0 : IO TestResult := do
   c.event s!"rc81 baseline: master {mPod}, {n} keys on 3 copies, the hold file on every node"
   return .pass
 
-private def g1 : IO TestResult := do
+/-- Replace the old slave `name` by hand (rolling is off): the StatefulSet recreates it on this build's image;
+    waits until it is Ready as a slave on that image. -/
+private def replaceSlave (c : Ctx) (name : String) : IO Bool := do
+  discard <| kubectl ["delete", "pod", name, "-n", ns, "--wait=false"]
+  waitForCondition s!"{name} is back as a Ready slave on this build" 300 (pollMs := 3000) do
+    let obs ← observe c
+    return obs.length == cfg.replicas && obs.all (·.ready)
+      && (obs.find? fun o => o.name == name).any fun o => o.role == "slave" && !isOld o.image && !o.ip.isEmpty
+
+/-- G1 (`stop` false): the hold lasts over two aborts. `stop` true: it lasts over the third attempt too — the
+    attempts are used up with the pre-forward gate never clear: nothing is promoted, rolling stops, the old
+    master stays the master, CRITICAL + FlareHandoverPreUnconfirmed. -/
+private def g1Impl (stop : Bool) : IO TestResult := do
   if let some r ← notThere then return r
-  let c := ctx "g1-gate-holds-while-a-forward-is-held"
+  let c := ctx (if stop then "g1s-three-aborts-stop" else "g1-gate-holds-while-a-forward-is-held")
   match ← c.ensureLoadWriter with
   | .error e => return .fail (notSetUp e)
   | .ok _ => pure ()
@@ -197,17 +220,48 @@ private def g1 : IO TestResult := do
   if let some why ← setImages c newOperator newFlared then
     discard <| c.stopLoad "g1" 2
     return .fail why
-  c.event "operator raised to this build, flared image raised: the OnDelete roll replaces the slaves, then the master by a planned handover; probes are held at the rc82 slaves"
+  c.event "operator and flared image raised to this build with the roll OFF: the slaves are replaced by hand, probes are held at both rc82 slaves, only then the roll (the planned handover of the master) is turned on"
   let some (oldMaster, _) ← masterIp c | return .fail (notSetUp "no master")
+  let oldUid ← podUidOf ns oldMaster
   let t0 ← IO.monoMsNow
   let mut probes : List (String × String × Nat) := []
   let mut firstHeld : Option Nat := none
+  let mut seq := 0
+  for o in (← observe c).filter fun o => o.role == "slave" && isOld o.image do
+    if !(← replaceSlave c o.name) then
+      discard <| c.stopLoad "g1" 2
+      return .fail (notSetUp s!"{o.name} did not come back as a Ready slave on this build")
+  -- a probe held at EVERY rc82 slave before the roll is allowed to start
+  let mut heldAll := false
+  let tStage ← IO.monoMsNow
+  while !heldAll && ((← IO.monoMsNow) - tStage) < 240000 do
+    for i in [0:cfg.replicas] do
+      seq := seq + 1
+      let key := s!"{holdPrefix}g1_{i}_{seq}"
+      let value := s!"held-{i}-{seq}"
+      if ← probeStart (podHost i) key value then probes := probes ++ [(key, value, i)]
+    IO.sleep 3000
+    let slaves := newSlaves (← observe c)
+    let mut n := 0
+    for o in slaves do
+      if containsSubstr (← flaredLog o.name) "TEST SEAM: a pre forward is held before it is sent" then n := n + 1
+    heldAll := slaves.length ≥ 2 && n == slaves.length
+  if !heldAll then
+    pgProbes.set probes
+    discard <| c.stopLoad "g1" 2
+    return .fail (notSetUp "no probe was held at both rc82 slaves before the roll (the roll was not started)")
+  firstHeld := some (← IO.monoMsNow)
+  c.event "a probe is held at every rc82 slave: the roll is turned on"
+  discard <| kubectl ["set", "env", s!"deployment/{cfg.operatorName}", "-n", ns, "FLARE_OPERATOR_ROLLING=on"]
+  if !(← kubectlRolloutStatus s!"deployment/{cfg.operatorName}" ns 300) then
+    pgProbes.set probes
+    discard <| c.stopLoad "g1" 2
+    return .fail (notSetUp "the operator did not roll after the roll was turned on")
   let mut injected := 0
   let mut pending : Option String := none
   let mut stopProbing := false
   let mut verdict : Option TestResult := none
   let mut ready := false
-  let mut seq := 0
   while verdict.isNone && !ready && ((← IO.monoMsNow) - t0) < 1500000 do
     let obs ← observe c
     let opLog ← operatorLog
@@ -256,7 +310,9 @@ private def g1 : IO TestResult := do
         -- the evidence: two aborts, more than 30 s after a probe was first seen held, no promote
         if let some th := firstHeld then
           let elapsed := (← IO.monoMsNow) - th
-          if aborts ≥ 2 && elapsed > 30000 && promotes == 0 then
+          if stop then
+            if aborts ≥ 3 && promotes == 0 then ready := true
+          else if aborts ≥ 2 && elapsed > 30000 && promotes == 0 then
             ready := true
           else if aborts ≥ 3 then
             verdict := some (.fail (notSetUp "the handover was aborted three times (the attempts are used up) before the hold could be released: the release case cannot be shown"))
@@ -283,9 +339,37 @@ private def g1 : IO TestResult := do
     return .fail (notSetUp "no rc82 slave reports a queued pre forward (proxy_pre_in_flight 0) at the end of the hold")
   let opLog ← operatorLog
   c.event s!"the gate held V2 back: aborts {occurrences opLog "draining -> aborted"}, promotes {occurrences opLog "-> promoting"}, pre-forward pending lines {occurrences opLog "proxy_pre_in_flight[old master]"}"
-  pgHeldFrom.set (some (oldMaster, occurrences opLog "-> promoting"))
-  -- the load goes on into G2
+  if !stop then
+    pgHeldFrom.set (some (oldMaster, occurrences opLog "-> promoting"))
+    -- the load goes on into G2
+    return .pass
+  -- three attempts used up with the hold on: the entry is a pre-gate hold. CRITICAL + Event, nothing promoted,
+  -- rolling stopped (no new handover, the old master pod is neither deleted nor replaced), it stays the master
+  let demotes3 := occurrences opLog "requested -> demoting"
+  let seen ← waitForCondition "the CRITICAL line and the FlareHandoverPreUnconfirmed Event" 120 (pollMs := 3000) do
+    let evs := (← kubectl ["get", "events", "-n", ns]).toOption.getD ""
+    return containsSubstr evs "FlareHandoverPreUnconfirmed" && containsSubstr (← operatorLog) "CRITICAL: p0: the handover of"
+  if !seen then
+    discard <| c.stopLoad "g1" 2
+    return .fail s!"after the third aborted attempt with the hold on there is no FlareHandoverPreUnconfirmed Event and CRITICAL line (aborts {occurrences opLog "draining -> aborted"})"
+  -- a quiet minute and a half: rolling does not start another handover, nothing is promoted, the old master pod stays
+  IO.sleep 90000
+  let opLog2 ← operatorLog
+  let obs2 ← observe c
+  discard <| c.stopLoad "g1" 2
+  let some m2 := obs2.find? fun o => o.role == "master" && o.state == "active"
+    | return .fail (unobservable "no master after the pre-gate hold")
+  if occurrences opLog2 "-> promoting" > 0 then
+    return .fail "a handover was promoted although the pre-forward gate was never clear"
+  if m2.name != oldMaster || !isOld m2.image || (← podUidOf ns oldMaster) != oldUid then
+    return .fail s!"the old master {oldMaster} is not the same rc81 master process after the hold ({m2.name}, {m2.image}): a promotion path took it"
+  if occurrences opLog2 "requested -> demoting" > demotes3 then
+    return .fail "rolling started another handover after the attempts were used up with the gate not clear"
+  c.event s!"pre-gate hold: {oldMaster} stays the master (same pod), promotes 0, no new handover, Event FlareHandoverPreUnconfirmed + CRITICAL"
   return .pass
+
+private def g1 : IO TestResult := g1Impl false
+private def g1s : IO TestResult := g1Impl true
 
 private def g2 : IO TestResult := do
   if let some r ← notThere then return r
@@ -358,6 +442,19 @@ private def g2 : IO TestResult := do
     return .fail (notSetUp "no held probe was answered STORED: the release (a confirmed answer, then the promote) was not exercised")
   if let some why ← finalCompare c "G2 end" (cfg.replicas * cfg.partitions) acked then return .fail why
   return .pass
+
+/-- The 3-attempts stop case, a separate suite (its own CI job): G0 then G1S. -/
+def stopSuite : TestSuite := {
+  name := "wal-pre-gate-mixed-stop"
+  setup := setup
+  onFailure := do
+    dumpClusterDiagnostics ns s!"app={cfg.operatorName}"
+  teardown := cleanupCluster cfg
+  tests := [
+    { name := "G0: the cluster made by the released operator and flared (rc81) holds three equal copies, the hold file is on every node", run := g0 },
+    { name := "G1S: the first update under write load with client writes held at both rc82 slaves (the roll starts only after that): three aborted handovers, promotes 0, the roll stops, the Event FlareHandoverPreUnconfirmed and the CRITICAL line, the rc81 pod stays the master (same process) for a further minute and a half", run := g1s }
+  ]
+}
 
 def suite : TestSuite := {
   name := "wal-pre-gate-mixed"

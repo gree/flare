@@ -578,6 +578,29 @@ private def recoveryResults : List (String × Bool) := Id.run do
   r := r ++ [("recovery: successorStopped and fencedOut survive the status JSON",
               rt.map (fun l => l.entries.map fun x => (x.successorStopped, x.fencedOut, x.successor)) == some [("u1", "s:12121", "r2:12121")]
                 && bindingUid "u1|b1|c1" == "u1")]
+  -- a new leader reads the ledger back: the replacement (hid cleared) still carries the
+  -- continuation, so the committed replica holding exactly that history is `continued`
+  -- (R3 passes), and a copy of another epoch / another master id stays FORBIDDEN
+  let rtC := (Ledger.fromJson? ({ entries := [rp] } : Ledger).toJson).bind (·.entries.head?)
+  let contHistOf := fun (e1 : Entry) =>
+    if !e1.fencedOut.isEmpty && !e1.contMasterId.isEmpty && !e1.toEpoch.isEmpty
+    then [(e1.successor, e1.contMasterId, e1.toEpoch)] else []
+  let stat := fun (mid ep : String) =>
+    "STAT rocksdb_copy_identity_consistent 1\r\nSTAT rocksdb_quarantined 0\r\nSTAT rocksdb_copy_partial 0\r\nSTAT rebuild_in_flight 0\r\nSTAT rocksdb_copy_id u:1\r\nSTAT reconstruction_boot_id 7\r\nSTAT rocksdb_master_id " ++ mid ++ "\r\nSTAT rocksdb_source_epoch " ++ ep ++ "\r\nSTAT curr_items 9\r\nSTAT repl_read_source_eligible 0\r\nEND\r\n"
+  let obsOf := fun (e1 : Entry) => ({ mapPrepare := false, mapActive := true, podReady := true, partitionHasMaster := false, lastMasterHistory := some ("Mold", "2:old"), continuedHistory := PromotionEvidence.continuedFor e1.successor (contHistOf e1) } : PromotionEvidence.Observed)
+  let isForbC := fun (r : Option String) (ob : PromotionEvidence.Observed) =>
+    match PromotionEvidence.classify r ob with | .forbidden _ => true | _ => false
+  r := r ++ [("recovery: the continuation (E', master id) of a replacement survives the status JSON after hid is cleared; the recorded copy is continued (R3 passes), any other epoch or master id stays FORBIDDEN",
+              rp.hid.isEmpty && !rp.toEpoch.isEmpty && !rp.contMasterId.isEmpty
+                && rtC.map (fun x => (x.hid, x.toEpoch, x.contMasterId, x.fencedOut, x.successor)) == some ("", rp.toEpoch, rp.contMasterId, rp.fencedOut, rp.successor)
+                && (match rtC with
+                    | some x =>
+                      PromotionEvidence.classify (some (stat rp.contMasterId rp.toEpoch)) (obsOf x) == .continued
+                        && PromotionEvidence.commitDecision (some (stat rp.contMasterId rp.toEpoch)) (obsOf x) true
+                        && isForbC (some (stat rp.contMasterId "3:other")) (obsOf x)
+                        && isForbC (some (stat "Mother" rp.toEpoch)) (obsOf x)
+                        && !PromotionEvidence.commitDecision (some (stat rp.contMasterId "3:other")) (obsOf x) true
+                    | none => false))]
   return r
 
 /-- The status-write failure seam (HandoverDrive.SaveSeam, `FLARE_TEST_STATUS_WRITE_FAIL_FILE`): a model of

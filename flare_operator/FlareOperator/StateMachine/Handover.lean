@@ -1285,10 +1285,16 @@ def Entry.toJson (e : Entry) : Json :=
         [("v2Digest", Json.str e.v2Digest), ("v2Parts", Json.arr (e.v2Parts.map Json.str).toArray)] else [])
     ++ optNat "oldBoot" e.oldBoot ++ optNat "dropped0" e.dropped0 ++ optNat "failed0" e.failed0
     ++ (if e.hid.isEmpty then [] else
-        [("hid", Json.str e.hid), ("toEpoch", Json.str e.toEpoch), ("contMasterId", Json.str e.contMasterId),
+        [("hid", Json.str e.hid),
          ("prepared", Json.arr (e.prepared.map fun (k, b) => Json.mkObj [("key", Json.str k), ("binding", Json.str b)]).toArray),
          ("committed", Json.arr (e.committed.map Json.str).toArray),
          ("fullSent", Json.bool e.fullSent)] ++ optNat "contSeq" e.contSeq)
+    -- the continuation (E' and the master id of the history the committed replicas
+    -- hold) outlives `hid`: a replacement (`replaceSuccessor`) clears `hid` but the
+    -- promoted committed replica is still judged against exactly this history, by a
+    -- new leader as by this one
+    ++ (if e.toEpoch.isEmpty then [] else [("toEpoch", Json.str e.toEpoch)])
+    ++ (if e.contMasterId.isEmpty then [] else [("contMasterId", Json.str e.contMasterId)])
     ++ [("leaderEpoch", Json.num e.leaderEpoch)]
     ++ (if e.successorStopped.isEmpty then [] else [("successorStopped", Json.str e.successorStopped)])
     ++ (if e.fencedOut.isEmpty then [] else [("fencedOut", Json.str e.fencedOut)])

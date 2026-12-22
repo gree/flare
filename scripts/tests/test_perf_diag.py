@@ -67,6 +67,22 @@ class SummarizeTimeline(unittest.TestCase):
             self.assertIsNone(m["send"])
             self.assertNotIn("planned", m["timeline"][0])
 
+    def test_diag_merges_the_partials_the_suite_records(self):
+        # the suite stores each writer pod's partial (summarize), not the merged load: perf_diag merges them
+        with tempfile.TemporaryDirectory() as d:
+            write_worker(d, "a", 0, [("STORED", T0 + 1, 5), ("TIMEOUT", T0 + 2, 30000)])
+            write_sched(d, "a", 0, 1, {str(T0 // 30): [2, 4000, 3000, 1, 1]})
+            p0 = ps.summarize("a", d)
+        with tempfile.TemporaryDirectory() as d:
+            write_worker(d, "a", 1, [("HIT", T0 + 3, 2500)])
+            write_sched(d, "a", 1, 1, {str(T0 // 30): [1, 0, 0, 0, 1]})
+            p1 = ps.summarize("a", d)
+        lf = pd.load_figures({"name": "peak", "loads": [p0, p1]})
+        self.assertEqual(lf["timeouts"], 1)
+        self.assertEqual(lf["over_2s"], 2)
+        self.assertEqual((lf["offered_per_s"], lf["sent"], lf["skipped"]), (200.0, 3, 1))
+        self.assertEqual(lf["timeline"][0]["planned"], 4)
+
     def test_schedule_of_fewer_workers_than_logs_is_no_data(self):
         with tempfile.TemporaryDirectory() as d:
             write_worker(d, "a", 0, [("STORED", T0 + 1, 5)])

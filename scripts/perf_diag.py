@@ -13,7 +13,9 @@ Reads the records the suite adds to every phase (see PerfCompare.lean):
 A result without a record says so ("no data"): nothing is read as zero. With two results, a table of the peak
 figures side by side follows.
 """
+import importlib.util
 import json
+import os
 import sys
 
 PSI_RES = ("cpu", "memory", "io")
@@ -110,11 +112,24 @@ def pod_figures(phase):
     return out
 
 
+def summarizer():
+    """scripts/perf_summarize.py (next to this file)."""
+    spec = importlib.util.spec_from_file_location(
+        "perf_summarize", os.path.join(os.path.dirname(os.path.abspath(__file__)), "perf_summarize.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
 def load_figures(phase):
     """The writers of the phase merged: offered / planned / sent, lag, in flight, and the timeline per 30 s."""
     loads = [l for l in phase.get("loads", []) if isinstance(l, dict) and "rejected" not in l]
     if not loads:
         return None
+    # the suite records each writer pod's partial (perf_summarize.py's summarize: "series", "schedule", no
+    # "send" / "timeline" / "timeouts"): merge them as perf_summarize.py does, the phase's writers as one load
+    if all("send" not in l and "hist" in l for l in loads):
+        loads = [summarizer().merge(loads)]
     sends = [l.get("send") for l in loads]
     tl = {}
     for l in loads:
@@ -275,7 +290,8 @@ def main(argv):
                 figs.append(key_figures(ph) if ph else {})
             out += ["### %s" % name, "", "| figure | %s | %s |" % (results[0].get("image_set"), results[1].get("image_set")), "|--|--:|--:|"]
             for k in figs[0] or figs[1]:
-                out.append("| %s | %s | %s |" % (k, f(figs[0].get(k), 2), f(figs[1].get(k), 2)))
+                nd = 4 if k.endswith("%") and "runner" not in k else 2  # 92 TIMEOUTs of 1.4 M are 0.0066 %
+                out.append("| %s | %s | %s |" % (k, f(figs[0].get(k), nd), f(figs[1].get(k), nd)))
             out.append("")
     print("\n".join(out))
     return 0

@@ -39,13 +39,30 @@
   every FLARE_E2E_PERF_SAMPLE_SECS (30) per flared pod: cgroup CPU, working set, page cache, threads, fds, data
   directory size, flared_thread_queue_total and the proxy in-flight gauge (scripts/perf_sample.sh).
 
+  Diagnosis records (peak-timeout investigation; every phase, both image sets, same figures):
+    runner     scripts/perf_host_sample.py on the machine hosting the kind nodes, every FLARE_E2E_PERF_HOST_SECS (5):
+               /proc/stat (all CPUs and each CPU) and /proc/pressure/{cpu,memory,io} (some/full avg10 and total)
+    pods       scripts/perf_pod_fast.sh inside every flared pod, every FLARE_E2E_PERF_FAST_SECS (5): cgroup cpu.stat
+               (usage, nr_periods, nr_throttled, throttled_usec), flared cmd_get / cmd_set / connections, own_role
+    writers    per 30 s: planned slots, sent, skipped, schedule lag (mean / max), peak in flight (LoadWriter.lean);
+               requests, over 2 s, TIMEOUT and errors per 30 s (scripts/perf_summarize.py)
+  scripts/perf_diag.py turns them into perf-<set>.diag.md (and compares two results).
+
+  Separation of the load generation (off by default, the same for both image sets):
+    FLARE_E2E_PERF_ISOLATE=nodes    a multi-node kind cluster: flared on the data workers (2 per worker), the writer
+                                    pods on the control-plane node (the workflow's perf_isolate input also pins each
+                                    group of nodes to its own CPUs with docker update --cpuset-cpus)
+    FLARE_E2E_PERF_WRITER_CPU=Q     every writer pod gets CPU request = limit Q (e.g. 250m): the load generators
+                                    cannot take more of the node than that (a late writer shows as schedule lag)
+
   Result: $FLARE_E2E_PERF_DIR (default ../ci-results/perf-compare)/perf-<set>.json and perf-<set>.md. The test
   passes when every phase ran and every load log was observed; whether the numbers are acceptable is decided by
   perf_compare.py on the two results, not here.
 
   Knobs (environment): FLARE_E2E_PERF_RATE, _PEAK, _PHASE_MIN, _LONG_MIN, _OPS_SECS (300), _SAMPLE_SECS,
   _WORKER_RATE (100 requests/s per writer), _WORKERS_PER_POD (2 per load in a writer pod), _KEYS (5000 per
-  writer), _PREV_TAG, _PREV_REGISTRY (ghcr.io/gree), _DIR.
+  writer), _PREV_TAG, _PREV_REGISTRY (ghcr.io/gree), _DIR, _HOST_SECS (5), _FAST_SECS (5), _ISOLATE, _WRITER_CPU,
+  _CPUSETS (a text the workflow sets, recorded in the result).
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -90,6 +107,9 @@ private def perfConf : String :=
     "repl-identity-forward = true", "repl-follow-enabled = true", "repl-follow-poll-interval-usec = 200000",
     "max-connection = 8192", "back-log = 8192"]
 
+/-- Whether the load generation runs on its own node (FLARE_E2E_PERF_ISOLATE=nodes). -/
+def isolateNodes : IO Bool := return (← envText "FLARE_E2E_PERF_ISOLATE") == some "nodes"
+
 /-- The cluster of one image set: the same for both but the images. -/
 def perfCfg (set : String) : IO ClusterConfig := do
   let base : ClusterConfig := {
@@ -108,6 +128,7 @@ def perfCfg (set : String) : IO ClusterConfig := do
     flaredMemoryLimit := "1Gi"
     flaredMemoryRequest := "512Mi"
     extraFlaredConf := perfConf }
+  let base := if (← isolateNodes) then { base with multiNode := true, podsPerWorker := 2 } else base
   if set == "previous" then
     let some tag ← envText "FLARE_E2E_PERF_PREV_TAG"
       | throw (IO.userError "FLARE_E2E_PERF_PREV_TAG (the previous release's image tag) is not set")
@@ -145,6 +166,8 @@ private structure Params where
   workerRate : Nat
   perPodWanted : Nat
   keys : Nat
+  hostSecs : Nat
+  fastSecs : Nat
 
 private def params : IO Params := do
   return { ratePerPod := ← envNum "FLARE_E2E_PERF_RATE" 300
@@ -155,7 +178,9 @@ private def params : IO Params := do
            sampleSecs := ← envNum "FLARE_E2E_PERF_SAMPLE_SECS" 30
            workerRate := ← envNum "FLARE_E2E_PERF_WORKER_RATE" 100
            perPodWanted := ← envNum "FLARE_E2E_PERF_WORKERS_PER_POD" 2
-           keys := ← envNum "FLARE_E2E_PERF_KEYS" 5000 }
+           keys := ← envNum "FLARE_E2E_PERF_KEYS" 5000
+           hostSecs := max 1 (← envNum "FLARE_E2E_PERF_HOST_SECS" 5)
+           fastSecs := max 1 (← envNum "FLARE_E2E_PERF_FAST_SECS" 5) }
 
 private def outDir : IO String := return (← envText "FLARE_E2E_PERF_DIR").getD "../ci-results/perf-compare"
 
@@ -199,6 +224,46 @@ private def sampleRound (c : Ctx) (script : String) (pods : List String) (round 
       c.event s!"resource sample of {p} in round {round} failed after {PerfRound.maxAttempts} attempts: {why.take 100}"
       failed := failed ++ [{ pod := p, round := round, metric := "sample", error := why }]
   return (out, PerfRound.roundJson round pods sampled failed)
+
+/-- The runner sampler of one phase (scripts/perf_host_sample.py, started on this machine): files of the sampler. -/
+private structure HostSampler where
+  out : String
+  stop : String
+
+private def startHostSampler (p : Params) (dir tag : String) (maxSecs : Nat) : IO HostSampler := do
+  let out := s!"{dir}/host-{tag}.jsonl"
+  let stop := s!"{dir}/host-{tag}.stop"
+  discard <| IO.Process.output { cmd := "sh", args := #["-c",
+    s!"mkdir -p {dir}; rm -f {out} {stop}; nohup python3 -I ../scripts/perf_host_sample.py {p.hostSecs} {out} {stop} {maxSecs} >/dev/null 2>&1 </dev/null &"] }
+  return { out, stop }
+
+/-- Stop the sampler and return its samples (JSON object lines). -/
+private def stopHostSampler (p : Params) (h : HostSampler) : IO (List String) := do
+  IO.FS.writeFile h.stop "stop"
+  IO.sleep (UInt32.ofNat (p.hostSecs * 1000 + 1000))
+  try
+    let text ← IO.FS.readFile h.out
+    return (text.splitOn "\n").filter (·.startsWith "{")
+  catch _ => return []
+
+private def fastOut (tag : String) : String := s!"/tmp/perf-fast-{tag}.jsonl"
+private def fastStop (tag : String) : String := s!"/tmp/perf-fast-{tag}.stop"
+
+/-- Start the short-interval sampler (scripts/perf_pod_fast.sh) in `pod` unless this phase's one runs there
+    (a pod restarted by the phase's operation has a new /tmp and gets a new sampler). -/
+private def ensureFast (c : Ctx) (p : Params) (script tag pod : String) (maxSecs : Nat) : IO Unit := do
+  let r ← kubectlLong 25 ["exec", pod, "-n", c.cfg.«namespace», "-c", "flared", "--", "sh", "-c",
+    s!"[ -f {fastOut tag} ] && exit 0; cat > /tmp/perf_pod_fast.sh <<'PERF_EOF'\n{script}\nPERF_EOF\nnohup bash /tmp/perf_pod_fast.sh {c.cfg.flarePort} {fastOut tag} {fastStop tag} {p.fastSecs} {maxSecs} >/dev/null 2>&1 </dev/null &"]
+  if let .error e := r then c.event s!"short-interval sampler of {pod} did not start: {e.take 100}"
+
+/-- Stop the pod's sampler and read its samples: the pod's JSON object (`error` when it cannot be read). -/
+private def collectFast (c : Ctx) (tag pod : String) : IO String := do
+  match ← kubectlLong 60 ["exec", pod, "-n", c.cfg.«namespace», "-c", "flared", "--", "sh", "-c",
+      s!"touch {fastStop tag}; cat {fastOut tag} 2>/dev/null; rm -f {fastOut tag}"] with
+  | .ok o =>
+    let ls := (o.splitOn "\n").filter (·.startsWith "{")
+    return s!"\{\"pod\":{jsonStr pod},\"samples\":[{String.intercalate "," ls}]}"
+  | .error e => return s!"\{\"pod\":{jsonStr pod},\"error\":{jsonStr (e.take 200)},\"samples\":[]}"
 
 /-- Stop the loads `names` in writer pods 0..`pods`-1, wait for every worker's END marker and return the
     summary of each pod (a pod whose log is rejected yields a `rejected` object). -/
@@ -269,7 +334,7 @@ private def reloadAct (c : Ctx) (ev : String → IO Unit) : Act := do
 
 /-- One phase: start the loads, sample until the phase is over (and its operation done), stop, summarize.
     Returns the phase's JSON object. -/
-private def runPhase (c : Ctx) (p : Params) (sampleScript : String) (spec : PhaseSpec) : IO (Except String String) := do
+private def runPhase (c : Ctx) (p : Params) (sampleScript fastScript set : String) (spec : PhaseSpec) : IO (Except String String) := do
   let shape := shapeFor (c.cfg.partitions * c.cfg.replicas) p.ratePerPod spec.factor p.workerRate p.perPodWanted
   let names := (List.range c.cfg.partitions).map fun i => s!"{spec.name}-p{i}"
   let evs ← IO.mkRef (#[] : Array String)
@@ -277,9 +342,17 @@ private def runPhase (c : Ctx) (p : Params) (sampleScript : String) (spec : Phas
     c.event what
     evs.modify (·.push s!"\{\"t\":{← epochNow},\"what\":{jsonStr what}}")
   ev s!"phase {spec.name} ({spec.kind}): {spec.factor}x, {c.cfg.partitions} loads x {shape.workersPerLoad} writer(s) x {shape.rate}/s, {shape.perPod} per pod in {shape.pods} writer pod(s), {spec.secs} s"
+  -- the diagnosis samplers run for the whole phase: before the loads start, until after they stopped
+  let tag := s!"{set}-{spec.name}"
+  let maxSecs := spec.secs + 1800 + 600
+  let host ← startHostSampler p (← outDir) tag maxSecs
+  let pods0 ← flaredPods c
+  for pod in pods0 do ensureFast c p fastScript tag pod maxSecs
   for (name, i) in names.zip (List.range names.length) do
     if !(← c.startLoad name (hostOf c i) shape.workersPerLoad shape.rate (spread := true) (mix := true) (perPod := shape.perPod) (keys := p.keys)) then
       discard <| stopAndSummarize c (names.take i) shape.pods
+      discard <| stopHostSampler p host
+      for pod in pods0 do discard <| collectFast c tag pod
       return .error s!"the load {name} did not start"
   let startEpoch ← epochNow
   let t0 ← IO.monoMsNow
@@ -314,6 +387,7 @@ private def runPhase (c : Ctx) (p : Params) (sampleScript : String) (spec : Phas
     if el ≥ spec.secs + 1800 then
       ev "the operation did not finish within 30 min after the phase's planned end; the phase is cut"
       break
+    for pod in pods do ensureFast c p fastScript tag pod maxSecs
     let (got, rec) ← sampleRound c sampleScript pods round
     samples := samples ++ got
     rounds := rounds ++ [rec]
@@ -323,9 +397,13 @@ private def runPhase (c : Ctx) (p : Params) (sampleScript : String) (spec : Phas
   let endEpoch ← epochNow
   let actual := ((← IO.monoMsNow) - t0) / 1000
   ev s!"phase {spec.name}: stopping the loads after {actual} s"
+  -- the diagnosis records end with the load window (read before the writers' summaries are made)
+  let runner ← stopHostSampler p host
+  let mut podsFast : List String := []
+  for pod in (← flaredPods c) do podsFast := podsFast ++ [← collectFast c tag pod]
   let loads ← stopAndSummarize c names shape.pods
   let opFailed := match actResult with | some (.error d) => some d | _ => none
-  let json := s!"\{\"name\":{jsonStr spec.name},\"kind\":{jsonStr spec.kind},\"factor\":{spec.factor},\"secs\":{actual},\"start_epoch\":{startEpoch},\"end_epoch\":{endEpoch},\"writers_per_load\":{shape.workersPerLoad},\"rate_per_writer\":{shape.rate},\"events\":[{String.intercalate "," (← evs.get).toList}],\"loads\":[{String.intercalate "," loads}],\"rounds\":[{String.intercalate "," rounds}],\"samples\":[{String.intercalate "," samples}]}"
+  let json := s!"\{\"name\":{jsonStr spec.name},\"kind\":{jsonStr spec.kind},\"factor\":{spec.factor},\"secs\":{actual},\"start_epoch\":{startEpoch},\"end_epoch\":{endEpoch},\"writers_per_load\":{shape.workersPerLoad},\"rate_per_writer\":{shape.rate},\"events\":[{String.intercalate "," (← evs.get).toList}],\"runner_secs\":{p.hostSecs},\"runner\":[{String.intercalate "," runner}],\"pods_fast_secs\":{p.fastSecs},\"pods_fast\":[{String.intercalate "," podsFast}],\"loads\":[{String.intercalate "," loads}],\"rounds\":[{String.intercalate "," rounds}],\"samples\":[{String.intercalate "," samples}]}"
   if loads.any (containsSubstr · "\"rejected\"") then
     return .error s!"phase {spec.name}: a load log was rejected (unobserved)\n{json}"
   match opFailed with
@@ -342,8 +420,10 @@ private def runSet (set : String) : IO TestResult := do
   if !(← waitClusterSettled cfg 600 10) then return .fail s!"{set}: the cluster did not settle"
   let sampleScript ← readScript "perf_sample.sh"
   let summarizer ← readScript "perf_summarize.py"
+  let fastScript ← readScript "perf_pod_fast.sh"
+  let writerCpu ← envText "FLARE_E2E_PERF_WRITER_CPU"
   let peakShape := shapeFor (cfg.partitions * cfg.replicas) p.ratePerPod p.peak p.workerRate p.perPodWanted
-  match ← c.ensureLoadWriter peakShape.pods with
+  match ← c.ensureLoadWriter peakShape.pods writerCpu with
   | .error e => return .fail s!"{set}: {e}"
   | .ok () => pure ()
   for i in [0:peakShape.pods] do
@@ -361,7 +441,7 @@ private def runSet (set : String) : IO TestResult := do
   let mut phases : List String := []
   let mut problems : List String := []
   for spec in specs do
-    match ← runPhase c p sampleScript spec with
+    match ← runPhase c p sampleScript fastScript set spec with
     | .ok j => phases := phases ++ [j]
     | .error e =>
       -- keep the phase's data (after the first line) in the result, and carry on with the next phase
@@ -369,7 +449,9 @@ private def runSet (set : String) : IO TestResult := do
       problems := problems ++ [ls.headD e]
       if let some j := ls[1]? then phases := phases ++ [j]
   let sha := (← IO.getEnv "GITHUB_SHA").getD "local"
-  let cfgJson := s!"\{\"partitions\":{cfg.partitions},\"replicas\":{cfg.replicas},\"rate_per_pod\":{p.ratePerPod},\"peak\":{p.peak},\"phase_secs\":{p.phaseSecs},\"long_secs\":{p.longSecs},\"keys_per_writer\":{p.keys},\"flared_cpu_limit\":{jsonStr cfg.flaredCpuLimit},\"flared_memory_limit\":{jsonStr cfg.flaredMemoryLimit}}"
+  let nproc := (← IO.Process.output { cmd := "nproc" }).stdout.trim
+  let isoJson := s!"\{\"mode\":{jsonStr ((← envText "FLARE_E2E_PERF_ISOLATE").getD "none")},\"writer_cpu_limit\":{jsonStr (writerCpu.getD "")},\"cpusets\":{jsonStr ((← envText "FLARE_E2E_PERF_CPUSETS").getD "")},\"runner_nproc\":{jsonStr nproc},\"writer_pods\":{peakShape.pods}}"
+  let cfgJson := s!"\{\"partitions\":{cfg.partitions},\"replicas\":{cfg.replicas},\"rate_per_pod\":{p.ratePerPod},\"peak\":{p.peak},\"phase_secs\":{p.phaseSecs},\"long_secs\":{p.longSecs},\"keys_per_writer\":{p.keys},\"flared_cpu_limit\":{jsonStr cfg.flaredCpuLimit},\"flared_memory_limit\":{jsonStr cfg.flaredMemoryLimit},\"isolation\":{isoJson}}"
   let json := s!"\{\"schema\":1,\"image_set\":{jsonStr set},\"flared_image\":{jsonStr cfg.flaredImage},\"operator_image\":{jsonStr (cfg.operatorImageOverride.getD "flare-operator:test")},\"sha\":{jsonStr sha},\"config\":{cfgJson},\"problems\":{(Lean.Json.arr (problems.map Lean.Json.str).toArray).compress},\"phases\":[{String.intercalate "," phases}]}"
   let dir ← outDir
   discard <| IO.Process.output { cmd := "mkdir", args := #["-p", dir] }
@@ -378,6 +460,10 @@ private def runSet (set : String) : IO TestResult := do
   let tbl ← IO.Process.output { cmd := "python3", args := #["-I", "../scripts/perf_compare.py", "--table", s!"{dir}/perf-{set}.json"] }
   if tbl.exitCode == 0 then IO.FS.writeFile s!"{dir}/perf-{set}.md" tbl.stdout
   else IO.eprintln s!"# the result table could not be made: {tbl.stderr.take 300}"
+  -- the diagnosis report (runner CPU / PSI, writers, pods, rates per 30 s)
+  let diag ← IO.Process.output { cmd := "python3", args := #["-I", "../scripts/perf_diag.py", s!"{dir}/perf-{set}.json"] }
+  if diag.exitCode == 0 then IO.FS.writeFile s!"{dir}/perf-{set}.diag.md" diag.stdout
+  else IO.eprintln s!"# the diagnosis report could not be made: {diag.stderr.take 300}"
   IO.eprintln s!"# perf-compare {set}: result in {dir}/perf-{set}.json"
   c.event s!"result written: {dir}/perf-{set}.json"
   cleanupCluster cfg

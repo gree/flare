@@ -158,6 +158,50 @@ def current_ip():
     with rs_lock:
         return rs['ip']
 
+# Send record of this process (E2E perf-compare), in 30 s buckets of the wall clock: per bucket
+# [requests sent, schedule lag sum (us), schedule lag max (us), slots skipped, peak requests in flight].
+# The schedule lag of a request is how long after its planned send time it was sent; a slot is skipped
+# when the writer was so late that the next planned time had already passed (the plan restarts from now).
+# Written to /tmp/lw-<name>-sched-<first worker>.json at the end (a file that is missing is no data,
+# never a zero).
+SCHED_BUCKET = 30
+sd_lock = threading.Lock()
+sd = {}
+inflight = [0]
+
+def sd_rec(b):
+    r = sd.get(b)
+    if r is None:
+        r = sd[b] = [0, 0, 0, 0, 0]
+    return r
+
+def sched_begin(t0, lag_us):
+    with sd_lock:
+        inflight[0] += 1
+        r = sd_rec(t0 // 1000000 // SCHED_BUCKET)
+        r[0] += 1
+        r[1] += lag_us
+        if lag_us > r[2]:
+            r[2] = lag_us
+        if inflight[0] > r[4]:
+            r[4] = inflight[0]
+
+def sched_end():
+    with sd_lock:
+        inflight[0] -= 1
+
+def sched_skip(t, n):
+    with sd_lock:
+        sd_rec(t // 1000000 // SCHED_BUCKET)[3] += n
+
+def save_sched():
+    with sd_lock:
+        body = '{' + ','.join('\"%d\":%s' % (b, r) for b, r in sorted(sd.items())) + '}'
+    p = '/tmp/lw-%s-sched-%d.json' % (name, wbase)
+    with open(p + '.tmp', 'w') as f:
+        f.write('{\"bucket_s\":%d,\"rate_per_worker\":%s,\"workers\":%d,\"buckets\":%s}\\n' % (SCHED_BUCKET, rate, workers, body))
+    os.replace(p + '.tmp', p)
+
 def worker(w):
     out = open('/tmp/lw-%s-%d.log' % (name, w), 'w', buffering=1 << 16)
     out.write('START %d %d\\n' % (us(), mus()))
@@ -188,6 +232,7 @@ def worker(w):
             lv = v
         t0 = us()
         m0 = mus()
+        sched_begin(t0, int(max(0.0, time.monotonic() - nxt) * 1000000) if interval > 0 else 0)
         broken = False
         rd = 0
         cd = 0
@@ -246,6 +291,7 @@ def worker(w):
             broken = True
         t1 = us()
         m1 = mus()
+        sched_end()
         out.write('%d %d %s %s %s %d %d %s %d %d %d %d %d\\n' % (w, n, k, lv, reply, t0, t1, peer, m0, m1, rd, cd, lport))
         if broken:
             # a failed request: look the name up again at once (rate-limited), the next
@@ -279,6 +325,7 @@ def worker(w):
             if d > 0:
                 time.sleep(d)
             else:
+                sched_skip(t1, int(-d / interval))
                 nxt = time.monotonic()
     out.write('END %d %d %d\\n' % (n, us(), mus()))
     out.close()
@@ -296,6 +343,7 @@ for t in ts:
     t.start()
 for t in ts:
     t.join()
+save_sched()
 save_addr()
 "
 
@@ -305,14 +353,19 @@ def loadWriterInstallCmd (path : String) : String :=
   s!"cat > {path} <<'LW_EOF'\n{loadWriterScript}LW_EOF\npython3 -c 'import ast,sys; ast.parse(open(\"{path}\").read())' && echo LW_OK"
 
 /-- Create the load-writer pod (placed like the debug pod: the control-plane
-    node on a multi-node cluster) and install the program. Idempotent. -/
-def Ctx.ensureLoadWriterPod (c : Ctx) (pod : String) : IO (Except String Unit) := do
+    node on a multi-node cluster) and install the program. Idempotent. `cpuLimit` (a Kubernetes CPU quantity,
+    e.g. "2"): the pod's CPU request and limit, so the load generator cannot take more of the node's CPU than
+    that (perf-compare's separation of the load generation from flared). -/
+def Ctx.ensureLoadWriterPod (c : Ctx) (pod : String) (cpuLimit : Option String := none) : IO (Except String Unit) := do
   let ns := c.cfg.«namespace»
   let sysctl := s!"\"securityContext\":\{\"sysctls\":[\{\"name\":\"net.ipv4.ip_local_port_range\",\"value\":\"{loadWriterPortRange}\"}]}"
   let placement := if c.cfg.multiNode then
       ",\"nodeSelector\":{\"node-role.kubernetes.io/control-plane\":\"\"},\"tolerations\":[{\"key\":\"node-role.kubernetes.io/control-plane\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]"
     else ""
-  let overrides := [s!"--overrides=\{\"spec\":\{{sysctl}{placement}}}"]
+  let resources := match cpuLimit with
+    | some l => s!",\"containers\":[\{\"name\":\"{pod}\",\"image\":\"{loadWriterImage}\",\"command\":[\"sleep\",\"86400\"],\"resources\":\{\"requests\":\{\"cpu\":\"{l}\"},\"limits\":\{\"cpu\":\"{l}\"}}}]"
+    | none => ""
+  let overrides := [s!"--overrides=\{\"spec\":\{{sysctl}{placement}{resources}}}"]
   match ← kubectl (["run", pod, s!"--namespace={ns}", s!"--image={loadWriterImage}", "--restart=Never"] ++ overrides ++
       ["--command", "--", "sleep", "86400"]) with
   | .ok _ => pure ()
@@ -332,9 +385,9 @@ def Ctx.ensureLoadWriterPod (c : Ctx) (pod : String) : IO (Except String Unit) :
   | .error e => return .error s!"the writer program did not install: {e.take 200}"
 
 /-- `pods` writer pods (a spread load needs one per writer). -/
-def Ctx.ensureLoadWriter (c : Ctx) (pods : Nat := 1) : IO (Except String Unit) := do
+def Ctx.ensureLoadWriter (c : Ctx) (pods : Nat := 1) (cpuLimit : Option String := none) : IO (Except String Unit) := do
   for i in [0:pods] do
-    match ← c.ensureLoadWriterPod (loadWriterPodN c i) with
+    match ← c.ensureLoadWriterPod (loadWriterPodN c i) cpuLimit with
     | .error e => return .error e
     | .ok () => pure ()
   return .ok ()

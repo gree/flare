@@ -54,6 +54,23 @@ on:
         description: 'perf-compare: minutes of the long (growth) phase: 10 default, 60 for a nightly / manual run'
         type: string
         default: '10'
+      perf_isolate:
+        description: 'perf-compare: separation of the load generation from flared. none = one kind node (as before); nodes = a multi-node kind cluster, flared on the 3 data workers and the writer pods on the control-plane node; nodes-cpuset = nodes, and the control-plane container is pinned to perf_writer_cpus and the workers to perf_flared_cpus (docker update --cpuset-cpus)'
+        type: choice
+        options: [none, nodes, nodes-cpuset]
+        default: none
+      perf_writer_cpus:
+        description: 'perf-compare, perf_isolate=nodes-cpuset: CPUs of the node that hosts the writers (cpuset list, e.g. 2-3 on a 4-CPU runner)'
+        type: string
+        default: '2-3'
+      perf_flared_cpus:
+        description: 'perf-compare, perf_isolate=nodes-cpuset: CPUs of the nodes that host flared (cpuset list, e.g. 0-1 on a 4-CPU runner)'
+        type: string
+        default: '0-1'
+      perf_writer_cpu_limit:
+        description: 'perf-compare: CPU request = limit of EACH writer pod (e.g. 250m), empty = none. About 23 writer pods run in the peak phase, so the load generation gets 23 x this'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -547,6 +564,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_verify_copy.py'
           python3 -m unittest discover -s scripts/tests -p 'test_snapshot_receive.py'
           python3 -m unittest discover -s scripts/tests -p 'test_perf_compare.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_perf_diag.py'
 
       - name: Build Lean operator and tests
         env:
@@ -610,6 +628,7 @@ jobs:
         env:
           SUITE_GROUP: ${{ matrix.group }}
           SUITES: ${{ matrix.suites }}
+          PERF_ISOLATE: ${{ inputs.perf_isolate || 'none' }}
         run: |
           # kind's known-issues limits: every kind node and every `kubectl
           # logs -f` takes inotify instances; the runner's default (128) ran
@@ -617,6 +636,8 @@ jobs:
           # fsnotify watcher: too many open files" cut the S5 log follow)
           sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288
           case "$SUITE_GROUP" in node-ops*|client-serving-gate*|handover-window*) multi=1 ;; *) multi=0 ;; esac
+          # perf-compare with its load generation on its own node (perf_isolate nodes / nodes-cpuset)
+          if [ "${PERF_ISOLATE:-none}" != none ] && { [ "$SUITE_GROUP" = perf-compare ] || { [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',perf-compare,'; }; }; then multi=1; fi
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',node-ops-'; then multi=1; fi
           # suites that live in a node-ops group but are not named node-ops-*
           # (one flared pod per worker): alone on one node their pods never schedule; every
@@ -643,6 +664,30 @@ jobs:
           else
             kind create cluster --name flare-e2e --wait 120s
           fi
+
+      # perf-compare, perf_isolate=nodes-cpuset: the node that hosts the writers and the nodes that host flared
+      # get their own CPUs, so the load generation cannot take the CPU of flared (the kind nodes are containers on
+      # the runner: without this they share every CPU). What the kernel really applies is recorded.
+      - name: Pin the kind nodes to CPUs (perf-compare)
+        if: ${{ inputs.perf_isolate == 'nodes-cpuset' && (matrix.group == 'perf-compare' || (matrix.group == 'single-suite' && inputs.suites == 'perf-compare')) }}
+        shell: bash
+        env:
+          WRITER_CPUS: ${{ inputs.perf_writer_cpus }}
+          FLARED_CPUS: ${{ inputs.perf_flared_cpus }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-results/perf-compare
+          rec=ci-results/perf-compare/cpuset.txt
+          echo "runner: $(nproc) CPUs" | tee "$rec"
+          for n in $(docker ps -q --filter label=io.x-k8s.kind.cluster=flare-e2e --filter label=io.x-k8s.kind.role=control-plane); do
+            docker update --cpuset-cpus "$WRITER_CPUS" "$n" > /dev/null
+          done
+          for n in $(docker ps -q --filter label=io.x-k8s.kind.cluster=flare-e2e --filter label=io.x-k8s.kind.role=worker); do
+            docker update --cpuset-cpus "$FLARED_CPUS" "$n" > /dev/null
+          done
+          for n in $(docker ps -q --filter label=io.x-k8s.kind.cluster=flare-e2e); do
+            echo "$(docker inspect --format '{{.Name}} role={{index .Config.Labels "io.x-k8s.kind.role"}} cpuset={{.HostConfig.CpusetCpus}}' "$n") effective=$(docker exec "$n" cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null || echo unreadable)" | tee -a "$rec"
+          done
 
       # The PVC cordon move needs storage a pod can take to another node:
       # an NFS server on the control-plane and csi-driver-nfs's `flare-nfs`
@@ -936,6 +981,10 @@ jobs:
           PERF_PREV_TAG: ${{ inputs.perf_previous_tag }}
           PERF_PHASE_MIN: ${{ inputs.perf_phase_minutes || '10' }}
           PERF_LONG_MIN: ${{ inputs.perf_long_minutes || '10' }}
+          PERF_ISOLATE: ${{ inputs.perf_isolate || 'none' }}
+          PERF_WRITER_CPUS: ${{ inputs.perf_writer_cpus }}
+          PERF_FLARED_CPUS: ${{ inputs.perf_flared_cpus }}
+          PERF_WRITER_CPU_LIMIT: ${{ inputs.perf_writer_cpu_limit }}
         run: |
           set -euo pipefail
           mkdir -p ci-results
@@ -992,6 +1041,12 @@ jobs:
             export FLARE_E2E_PERF_SET="$PERF_SET" FLARE_E2E_PERF_PREV_TAG="$PERF_PREV_TAG" \
                    FLARE_E2E_PERF_PHASE_MIN="$PERF_PHASE_MIN" FLARE_E2E_PERF_LONG_MIN="$PERF_LONG_MIN" \
                    FLARE_E2E_PERF_DIR="$GITHUB_WORKSPACE/ci-results/perf-compare"
+            # the separation of the load generation (see the suite's header); the result records it
+            case "$PERF_ISOLATE" in
+              nodes) export FLARE_E2E_PERF_ISOLATE=nodes ;;
+              nodes-cpuset) export FLARE_E2E_PERF_ISOLATE=nodes FLARE_E2E_PERF_CPUSETS="writers=$PERF_WRITER_CPUS flared=$PERF_FLARED_CPUS" ;;
+            esac
+            if [ -n "$PERF_WRITER_CPU_LIMIT" ]; then export FLARE_E2E_PERF_WRITER_CPU="$PERF_WRITER_CPU_LIMIT"; fi
             sets=1; if [ "$PERF_SET" = both ] || [ "$PERF_SET" = both-reversed ]; then sets=2; fi
             limit=$(( (( 2 * PERF_PHASE_MIN + PERF_LONG_MIN + 25 ) * sets) * 60 ))
           fi
@@ -1012,6 +1067,10 @@ jobs:
             --md "$d/compare.md" --json "$d/compare.json" > /dev/null || rc=$?
           cat "$d/compare.md" >> "$GITHUB_STEP_SUMMARY"
           for r in previous candidate; do cat "$d/perf-$r.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true; done
+          # the diagnosis records (runner CPU / PSI, writers, flared throttling, master req/s, rates per 30 s):
+          # the full report is in the artifact, the side-by-side figures in the summary (not a verdict)
+          python3 scripts/perf_diag.py "$d/perf-previous.json" "$d/perf-candidate.json" > "$d/diag.md" || echo "::warning::perf_diag.py failed"
+          sed -n '/^## side by side/,$p' "$d/diag.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           exit $rc
 
       - name: Preserve tested revision and results

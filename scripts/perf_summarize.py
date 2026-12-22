@@ -29,6 +29,8 @@ BUCKET = 1.01  # relative width of a histogram bucket
 
 OK_REPLIES = ("STORED", "HIT", "MISS")
 
+SERIES_BUCKET_S = 30  # width of the time buckets of the series and the timeline (wall clock, like the writer's)
+
 
 def read_worker(path):
     """(start_mono, end_mono, records) of one worker's log; raises ValueError when it is not trustworthy."""
@@ -97,11 +99,22 @@ def summarize(name, d="/tmp"):
     max_ms = 0.0
     first_err = last_err = None
     slow = []
+    series = {}  # bucket -> [requests, over 100 ms, over 2 s, TIMEOUT, errors]
     for _, _, recs in workers:
         for reply, t0, t1, m0, m1, vsize in recs:
             us = m1 - m0
             ms = us / 1000.0
             total += 1
+            sr = series.setdefault(t0 // 1000000 // SERIES_BUCKET_S, [0, 0, 0, 0, 0])
+            sr[0] += 1
+            if ms > 100:
+                sr[1] += 1
+            if ms > 2000:
+                sr[2] += 1
+            if reply.startswith("TIMEOUT"):
+                sr[3] += 1
+            if reply not in OK_REPLIES:
+                sr[4] += 1
             b = bucket_of(us)
             hist[b] = hist.get(b, 0) + 1
             max_ms = max(max_ms, ms)
@@ -142,7 +155,75 @@ def summarize(name, d="/tmp"):
         "over_2s": over2s,
         "slowest": [{"ms": round(ms, 1), "wall_us": t0, "reply": r} for ms, t0, r in slow[:20]],
         "hist": {str(b): c for b, c in sorted(hist.items())},
+        "series": {str(b): v for b, v in sorted(series.items())},
+        "schedule": read_schedule(name, d),
     }
+
+
+def read_schedule(name, d="/tmp"):
+    """The send records of the writer processes of load `name` (see the writer): {"rate_per_worker", "workers",
+    "buckets": {bucket: [sent, lag sum us, lag max us, skipped, peak in flight]}} summed over the processes
+    (the peak in flight is the sum of the processes' peaks: an upper bound of the load's concurrency). None when
+    a process wrote no record: that is no data, not zero."""
+    paths = []
+    for one in name.split(","):
+        paths += sorted(glob.glob(os.path.join(d, "lw-%s-sched-[0-9]*.json" % one)))
+    nlogs = sum(len(glob.glob(os.path.join(d, "lw-%s-[0-9]*.log" % one))) for one in name.split(","))
+    if not paths:
+        return None
+    buckets = {}
+    workers = 0
+    planned_rate = 0.0
+    for p in paths:
+        try:
+            with open(p) as f:
+                j = json.load(f)
+        except (OSError, ValueError):
+            return None
+        workers += j["workers"]
+        planned_rate += j["workers"] * float(j["rate_per_worker"])
+        for b, v in j["buckets"].items():
+            m = buckets.setdefault(b, [0, 0, 0, 0, 0])
+            m[0] += v[0]
+            m[1] += v[1]
+            m[2] = max(m[2], v[2])
+            m[3] += v[3]
+            m[4] += v[4]
+    if workers != nlogs:
+        return None
+    return {"workers": workers, "rate_per_s": planned_rate, "buckets": buckets}
+
+
+def timeline(partials):
+    """The per-bucket figures of one load, merged over its partials: requests, over 100 ms, over 2 s, TIMEOUT,
+    errors, and (when every partial has its send record) planned slots (sent + skipped), sent, skipped, the mean
+    and the maximum schedule lag (ms) and the peak requests in flight."""
+    rows = {}
+    sched_all = all(p.get("schedule") for p in partials)
+    for p in partials:
+        for b, v in p.get("series", {}).items():
+            r = rows.setdefault(b, {"series": [0, 0, 0, 0, 0], "sched": [0, 0, 0, 0, 0]})
+            for i in range(5):
+                r["series"][i] += v[i]
+        if sched_all:
+            for b, v in p["schedule"]["buckets"].items():
+                r = rows.setdefault(b, {"series": [0, 0, 0, 0, 0], "sched": [0, 0, 0, 0, 0]})
+                r["sched"][0] += v[0]
+                r["sched"][1] += v[1]
+                r["sched"][2] = max(r["sched"][2], v[2])
+                r["sched"][3] += v[3]
+                r["sched"][4] += v[4]
+    out = []
+    for b in sorted(rows, key=int):
+        sr, sc = rows[b]["series"], rows[b]["sched"]
+        row = {"t": int(b) * SERIES_BUCKET_S, "requests": sr[0], "over_100ms": sr[1], "over_2s": sr[2],
+               "timeouts": sr[3], "errors": sr[4]}
+        if sched_all:
+            row.update({"planned": sc[0] + sc[3], "sent": sc[0], "skipped": sc[3],
+                        "lag_mean_ms": round(sc[1] / max(sc[0], 1) / 1000.0, 3), "lag_max_ms": round(sc[2] / 1000.0, 3),
+                        "inflight_max": sc[4]})
+        out.append(row)
+    return out
 
 
 def merge(partials):
@@ -163,7 +244,22 @@ def merge(partials):
     errs = [p["first_error_wall_us"] for p in partials if p["first_error_wall_us"] is not None]
     errl = [p["last_error_wall_us"] for p in partials if p["last_error_wall_us"] is not None]
     slow = sorted((s for p in partials for s in p["slowest"]), key=lambda s: -s["ms"])[:20]
+    tl = timeline(partials)
+    sched_all = all(p.get("schedule") for p in partials)
+    send = None
+    if sched_all:
+        sent = sum(r["sent"] for r in tl)
+        skipped = sum(r["skipped"] for r in tl)
+        lag_sum = sum(r["lag_mean_ms"] * r["sent"] for r in tl)
+        send = {"offered_per_s": round(sum(p["schedule"]["rate_per_s"] for p in partials), 1),
+                "offered": round(sum(p["schedule"]["rate_per_s"] for p in partials) * span),
+                "planned_slots": sent + skipped, "sent": sent, "skipped": skipped,
+                "lag_mean_ms": round(lag_sum / max(sent, 1), 3), "lag_max_ms": max([r["lag_max_ms"] for r in tl] or [0]),
+                "inflight_max": max([r["inflight_max"] for r in tl] or [0])}
     return {
+        "send": send,
+        "timeline": tl,
+        "timeouts": kinds.get("TIMEOUT", 0),
         "load": ",".join(str(p["load"]) for p in partials),
         "pods": len(partials),
         "workers": sum(p["workers"] for p in partials),

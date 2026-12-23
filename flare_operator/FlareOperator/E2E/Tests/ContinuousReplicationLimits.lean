@@ -1590,7 +1590,9 @@ def redundantDiscardSuite : TestSuite := {
   setup := do
     deployCluster redundantDiscardCfg
     discard <| waitClusterSettled redundantDiscardCfg
-  teardown := cleanupCluster redundantDiscardCfg
+  teardown := do
+    discard <| kubectl ["uncordon", kindNode]
+    cleanupCluster redundantDiscardCfg
   onFailure := dumpClusterDiagnostics redundantDiscardCfg.«namespace» s!"app={redundantDiscardCfg.operatorName}"
   tests :=
     let c : Ctx := { cfg := redundantDiscardCfg }
@@ -1895,6 +1897,88 @@ def redundantDiscardSuite : TestSuite := {
           if (← becameMaster.get) then return .fail s!"{s1} became the master while its copy was being discarded ({holdFile})"
           if !(← redundantWaitWhole c ns) then return .fail s!"the partition did not come back whole after {holdFile}"
         if (← masterPodOf c) != some mPod then return .fail "the master moved"
+        return .pass },
+    -- review of PR 279: "master only" (test 1 of the tmpfs suite) and "no
+    -- master" are different conditions. Here the partition loses its master
+    -- while a replica holds a parked copy: that copy may be the last data, so
+    -- it is never granted nor discarded. LAST in the suite: the master and
+    -- the other slave are deleted (tmpfs, their data is gone) and the node
+    -- stays cordoned until the teardown.
+    { name := "redundant copy, no master: the other slave is gone, a replica restarts and parks with its copy (master only, KEPT), then the master is lost too — while the partition has no master the replica's copy (same copy id, its items) is kept: no grant, no DISCARDED, no copy.discarded marker"
+      run := do
+        let ns := redundantDiscardCfg.«namespace»
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal)"
+        let entries ← c.nodeView
+        let some mFqdn := findMasterFqdn entries 0 | return .fail "no Active P0 master in the operator's map"
+        let mPod := podOf mFqdn
+        let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+        let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
+        -- the deleted pods must not come back (their tmpfs copies are gone)
+        match ← kubectl ["cordon", kindNode] with
+        | .error e => return .fail s!"could not cordon {kindNode}: {e}"
+        | .ok _ => pure ()
+        let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+        discard <| kubectl ["delete", "pod", s2, "-n", ns, "--grace-period=0", "--force", "--wait=false"]
+        let s2Out ← waitForCondition s!"{s2} is no longer an Active slave in the operator's map" 300 do
+          let view ← c.nodeView
+          return !(view.any fun e => podOf e.fqdn == s2 && e.role == 1 && e.state == 0)
+        if !s2Out then return .fail s!"precondition: {s2} stayed an Active slave after its pod was deleted"
+        -- s1 restarts with its copy: only the master is left (KEPT), the
+        -- staged copy does not fit beside it and the rebuild parks
+        if let .error e ← c.killFlaredIn s1 then return .fail s!"precondition: could not restart flared in {s1}: {e}"
+        let parked ← waitForCondition s!"{s1} parks with its copy: rebuild_blocked=no_space" 600 do
+          let some ip ← getPodIp s1 ns | return false
+          return (← c.statStr ip "rebuild_blocked") == some "no_space"
+        if !parked then return .fail s!"precondition: {s1} did not park on no_space with only the master left"
+        let some s1Ip ← getPodIp s1 ns | return .fail s!"no IP for {s1}"
+        let some copy0 ← c.statStr s1Ip "rocksdb_copy_id" | return .fail s!"precondition: no copy id on {s1}"
+        let items0 ← c.currItems s1Ip
+        if items0 == 0 then return .fail s!"precondition: {s1}'s parked copy has no items"
+        -- the master is lost: no copy of the partition but s1's is left
+        let tLost := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+        discard <| kubectl ["delete", "pod", mPod, "-n", ns, "--grace-period=0", "--force", "--wait=false"]
+        let masterless ← waitForCondition "the operator's map has no master for partition 0" 300 do
+          return (findMasterFqdn (← c.nodeView) 0).isNone
+        if !masterless then return .fail s!"the partition never lost its master after {mPod} was deleted"
+        let gauge ← c.masterlessGauge
+        -- watch past a parked resume (backoff 5 min) so the operator decides
+        -- on s1 at least once with no master
+        let crowned ← IO.mkRef false
+        let bad ← IO.mkRef (none : Option String)
+        let deadline := (← IO.monoMsNow) + 390000
+        repeat
+          if (← IO.monoMsNow) ≥ deadline || (← bad.get).isSome then break
+          if (findMasterFqdn (← c.nodeView) 0).map podOf == some s1 then crowned.set true
+          let opSince := (← c.opLogSince tLost).splitOn "\n"
+          if let some g := opSince.find? (fun l => containsSubstr l "REDUNDANT COPY DISCARD GRANTED" && containsSubstr l s1) then
+            bad.set (some s!"the operator granted {s1} a discard with no master: {g.trim.take 240}")
+          if redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED" != 0 then
+            bad.set (some s!"{s1} discarded its copy with no master")
+          if let some ip ← getPodIp s1 ns then
+            if let some cid ← c.statStr ip "rocksdb_copy_id" then
+              if cid != copy0 then bad.set (some s!"{s1}'s copy id changed with no master ({copy0}→{cid})")
+            let n ← c.currItems ip
+            if n < items0 then bad.set (some s!"{s1}'s copy shrank with no master ({items0}→{n})")
+          IO.sleep 15000
+        let some s1IpNow ← getPodIp s1 ns | return .fail s!"no IP for {s1} after the watch"
+        let copy1 := (← c.statStr s1IpNow "rocksdb_copy_id").getD ""
+        let items1 ← c.currItems s1IpNow
+        let marker ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", "ls /data/flare/copy.discarded 2>/dev/null | wc -l"] with
+          | .ok o => pure (o.trim.toNat?.getD 99)
+          | .error _ => pure 99
+        let opLines := (← c.opLogSince t0).splitOn "\n"
+        let keptNoMaster := opLines.filter fun l => containsSubstr l "REDUNDANT COPY KEPT" && containsSubstr l s1 && containsSubstr l "no Active master"
+        let keptMasterOnly := opLines.filter fun l => containsSubstr l "REDUNDANT COPY KEPT" && containsSubstr l s1 && containsSubstr l "master alone"
+        let granted := opLines.filter fun l => containsSubstr l "REDUNDANT COPY DISCARD GRANTED" && containsSubstr l s1
+        let discarded := redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED"
+        IO.eprintln s!"# no master: {mPod} and {s2} deleted; masterless={masterless} (gauge {gauge}); {s1} parked={parked}, copy {copy0}→{copy1}, items {items0}→{items1}, crowned meanwhile={← crowned.get}; KEPT master-only lines {keptMasterOnly.length}, KEPT no-master lines {keptNoMaster.length}, GRANTED {granted.length}, DISCARDED {discarded}, copy.discarded files {marker}\n# {(keptNoMaster.head?.getD "(no KEPT no-master line)").trim.take 300}"
+        discard <| kubectl ["uncordon", kindNode]
+        if let some why ← bad.get then return .fail why
+        if !granted.isEmpty then return .fail s!"the operator granted {s1} a discard: {(granted.head?.getD "").trim.take 240}"
+        if discarded != 0 then return .fail s!"{s1} discarded its copy"
+        if copy1 != copy0 then return .fail s!"{s1}'s copy id is {copy1} after the watch, not {copy0}"
+        if items1 < items0 then return .fail s!"{s1}'s copy shrank ({items0}→{items1})"
+        if marker != 0 then return .fail s!"a copy.discarded marker is on {s1} ({marker})"
         return .pass }
   ]
 }

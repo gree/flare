@@ -1473,7 +1473,8 @@ private def holdDiscardLock (st : FlareClusterState) (ns k : String) : IO Unit :
   let n0 ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
     | .ok out => pure ((statNat out "rebuild_redundant_discards").getD 0)
     | .error _ => pure 0
-  redundantDiscardLockRef.modify fun l => l.filter (·.2.1 != k) ++ [(part, k, ← IO.monoMsNow, n0)]
+  let at_ ← IO.monoMsNow
+  redundantDiscardLockRef.modify fun l => l.filter (·.2.1 != k) ++ [(part, k, at_, n0)]
 
 /-- Copy retention §10: read the rebuilding nodes' park state, and resume
     ONE parked rebuild when its slots are free. A node counts as parked-idle

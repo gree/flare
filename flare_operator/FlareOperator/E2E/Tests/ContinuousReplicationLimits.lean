@@ -1576,6 +1576,15 @@ private def redundantCount (log needle : String) : Nat :=
 private def redundantHold (ns pod file : String) (on : Bool) : IO (Except String String) :=
   kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", if on then s!"touch /data/{file}" else s!"rm -f /data/{file}"]
 
+/-- Release a stop point and make sure it is gone: a container in its restart
+    back-off cannot be exec'd into, and a stop file left behind holds the next
+    process forever (E2E 51388959872). Retried until the file is confirmed absent. -/
+private def redundantRelease (ns pod file : String) : IO Bool :=
+  waitForCondition s!"the stop file {file} on {pod} is removed" 300 do
+    match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", s!"rm -f /data/{file} && test ! -e /data/{file}"] with
+    | .ok _ => return true
+    | .error _ => return false
+
 def redundantDiscardSuite : TestSuite := {
   name := "continuous-replication-redundant-discard"
   setup := do
@@ -1659,7 +1668,7 @@ def redundantDiscardSuite : TestSuite := {
         let blocked ← c.statStr s1IpNow "rebuild_blocked"
         let discards ← c.statNat s1IpNow "rebuild_redundant_discards"
         let marker ← c.statNat s1IpNow "rocksdb_copy_discarded"
-        let leftover ← match ← kubectl ["exec", "-n", ns, s1, "--", "sh", "-c", "ls /data/copy.discarded 2>/dev/null | wc -l"] with
+        let leftover ← match ← kubectl ["exec", "-n", ns, s1, "--", "sh", "-c", "ls /data/flare/copy.discarded 2>/dev/null | wc -l"] with
           | .ok o => pure (o.trim.toNat?.getD 99)
           | .error _ => pure 99
         let opLines := ((← c.opLogSince t0).splitOn "\n").filter (containsSubstr · "REDUNDANT COPY DISCARD GRANTED")
@@ -1743,18 +1752,18 @@ def redundantDiscardSuite : TestSuite := {
         let held ← waitForCondition s!"{s1} holds with the grant taken" 300 do
           return containsSubstr (← redundantPodLog ns s1) "'redundant discard grant use' held by FLARE_TEST_DISCARD_GRANT_HOLD_FILE"
         if !held then
-          discard <| redundantHold ns s1 "hold-grant" false
+          discard <| redundantRelease ns s1 "hold-grant"
           return .fail "precondition: flared did not stop with the grant taken"
         -- the other slave goes away: the map changes (version moves) while the grant waits
         let v0 ← c.statNat s1Ip0 "node_map_version"
         match ← kubectl ["delete", "pod", s2, "-n", ns, "--wait=false"] with
-        | .error e => discard <| redundantHold ns s1 "hold-grant" false; return .fail s!"could not delete {s2}: {e}"
+        | .error e => discard <| redundantRelease ns s1 "hold-grant"; return .fail s!"could not delete {s2}: {e}"
         | .ok _ => pure ()
         let moved ← waitForCondition s!"the operator's map moves on after {s2} went away" 120 do
           let some ip ← getPodIp s1 ns | return false
           let v ← c.statNat ip "node_map_version"
           return v.isSome && v != v0
-        discard <| redundantHold ns s1 "hold-grant" false
+        if !(← redundantRelease ns s1 "hold-grant") then return .fail s!"could not remove the stop file hold-grant on {s1}"
         let refused ← waitForCondition s!"{s1} refuses the grant" 120 do
           return containsSubstr (← redundantPodLog ns s1) "redundant-copy discard grant NOT used"
         let log ← redundantPodLog ns s1
@@ -1789,24 +1798,24 @@ def redundantDiscardSuite : TestSuite := {
           let held ← waitForCondition s!"{s1} stops right before the wipe with the grant checked once ({case_})" 300 do
             return containsSubstr (← redundantPodLogSince ns s1 t0) "'redundant discard before the wipe' held"
           if !held then
-            discard <| redundantHold ns s1 "hold-prewipe" false
+            discard <| redundantRelease ns s1 "hold-prewipe"
             return .fail s!"precondition ({case_}): flared did not stop right before the wipe"
           if case_ == "map_changed" then
             let v0 ← c.statNat s1Ip0 "node_map_version"
             match ← kubectl ["delete", "pod", s2, "-n", ns, "--wait=false"] with
-            | .error e => discard <| redundantHold ns s1 "hold-prewipe" false; return .fail s!"could not delete {s2}: {e}"
+            | .error e => discard <| redundantRelease ns s1 "hold-prewipe"; return .fail s!"could not delete {s2}: {e}"
             | .ok _ => pure ()
             let moved ← waitForCondition s!"the map moves on after {s2} went away" 120 do
               let some ip ← getPodIp s1 ns | return false
               let v ← c.statNat ip "node_map_version"
               return v.isSome && v != v0
             if !moved then
-              discard <| redundantHold ns s1 "hold-prewipe" false
+              discard <| redundantRelease ns s1 "hold-prewipe"
               return .fail s!"precondition: the map version of {s1} did not move after {s2} went away"
           else
             -- the grant's life (60 s from its acceptance) runs out while held
             IO.sleep 65000
-          discard <| redundantHold ns s1 "hold-prewipe" false
+          if !(← redundantRelease ns s1 "hold-prewipe") then return .fail s!"could not remove the stop file hold-prewipe on {s1}"
           let refusedLine := s!"refused at its commit point ({case_})"
           let refused ← waitForCondition s!"{s1} refuses the stale grant at the commit point ({case_})" 120 do
             return containsSubstr (← redundantPodLogSince ns s1 t0) refusedLine
@@ -1814,10 +1823,10 @@ def redundantDiscardSuite : TestSuite := {
           let line := ((logNow.splitOn "\n").filter (containsSubstr · refusedLine)).head?.getD ""
           -- the request of the refused grant: its ledger record ends refused, never applied
           let rid := ((line.splitOn "copy discard ").getD 1 "").splitOn " " |>.head?.getD ""
-          let ledger ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", s!"grep -F '{rid} ' /data/approvals.log | tail -1"] with
+          let ledger ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", s!"grep -F '{rid} ' /data/flare/approvals.log | tail -1"] with
             | .ok o => pure o.trim
             | .error e => pure s!"(unreadable: {e})"
-          let leftover ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", "ls /data/copy.discarded 2>/dev/null | wc -l"] with
+          let leftover ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", "ls /data/flare/copy.discarded 2>/dev/null | wc -l"] with
             | .ok o => pure (o.trim.toNat?.getD 1)
             | .error _ => pure 1
           let d1 := redundantCount logNow "REDUNDANT COPY DISCARDED on the operator's word"
@@ -1853,12 +1862,12 @@ def redundantDiscardSuite : TestSuite := {
           let since := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
           if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
           let held ← waitForCondition s!"{s1} stops at {holdFile}" 300 do
-            return containsSubstr (← redundantPodLog ns s1) marker
+            return containsSubstr (← redundantPodLogSince ns s1 since) marker
           if !held then
-            discard <| redundantHold ns s1 holdFile false
+            discard <| redundantRelease ns s1 holdFile
             return .fail s!"precondition: flared did not stop at {holdFile}"
           -- the crash at the stop point; the stop file goes before the new process looks at it
-          discard <| redundantHold ns s1 holdFile false
+          if !(← redundantRelease ns s1 holdFile) then return .fail s!"could not remove the stop file {holdFile} on {s1}"
           if let .error e ← c.killFlaredIn s1 then return .fail s!"could not kill flared at {holdFile}: {e}"
           let becameMaster ← IO.mkRef false
           let ok ← waitForCondition s!"{s1} rebuilds after the crash at {holdFile}: Ready, Slave/Active, the master's items" 900 do

@@ -86,7 +86,13 @@ structure Facts where
 
 inductive Verdict where
   | grant (podUid copyId : String) (version attempt : Nat)
+  /-- keep the copy: a plain resume (flared goes on without a discard) -/
   | keep (why : String)
+  /-- no word yet: a reason that may pass in seconds (the map version not
+      delivered yet, stats not read, a pod not Ready); Main sends nothing and
+      decides again next pass. flared waits a bounded time for the word and
+      then goes on without a discard, as before. -/
+  | wait (why : String)
   deriving Repr, BEq
 
 /-- A token flared accepts as a UID / copy id (it is one word on the wire). -/
@@ -170,8 +176,135 @@ def why (st : FlareClusterState) (f : Facts) : String :=
           else "no other Active slave of the master's history on another pod holds the data"
         else "kept"
 
+/-- Another copy of the partition by the MAP alone: a slave of `p` Active in
+    the map, neither the key nor the master. -/
+def mapActiveOthers (st : FlareClusterState) (p : Int) (master key : String) : List String :=
+  (st.nodeMap.filter fun (k, n) =>
+    k != key && k != master && n.role == FlareRole.Slave && n.state == FlareState.Active && n.partition == p).map (·.1)
+
+/-- A reason to keep the copy that does not pass with time: the partition's
+    structure in the map (master, no master, not a rebuilding slave, no other
+    Active slave in the map), a promotion candidate, a REPORTED bad identity or
+    quarantine, an open handover / promotion / move / discard of the
+    partition. These are decided on the first look; the plain resume goes at
+    once. -/
+def finalWhy (st : FlareClusterState) (f : Facts) : Option String :=
+  match st.lookupNode f.key with
+  | none => some "the node is not in the map"
+  | some n =>
+    if n.role == FlareRole.Master then some "it is the partition's master"
+    else if !(n.role == FlareRole.Slave && n.state == FlareState.Prepare) || n.partition < 0 then
+      some "it is not a rebuilding slave of a partition"
+    else match masterOf st n.partition with
+      | none => some "the partition has no Active master (this copy may be the last data)"
+      | some mk =>
+        if (mapActiveOthers st n.partition mk f.key).isEmpty then
+          some "no other slave of the partition is Active in the map (the master alone holds the data)"
+        else if f.candidates.contains f.key then some "it is a promotion candidate"
+        else if (!f.podUid.isEmpty && !validToken f.podUid) || (!f.copyId.isEmpty && !validToken f.copyId) then
+          some "its pod UID or copy id is malformed"
+        else if f.consistent.any (· != 1) then some "its copy identity is reported not consistent"
+        else if f.quarantined.any (· != 0) then some "its copy is quarantined"
+        else if f.partitionBusy then
+          some "a handover, promotion or node move of the partition is open, or a discard in it is in flight"
+        else none
+
+/-- Another Active slave of the map whose pod or evidence is not yet read:
+    it may qualify on the next pass. -/
+def otherPending (st : FlareClusterState) (p : Int) (master : String) (f : Facts) : Bool :=
+  (mapActiveOthers st p master f.key).any fun k =>
+    match f.others.find? (·.key == k) with
+    | none => true
+    | some o =>
+      !o.active || o.podUid.isEmpty
+      || (o.consistent.isNone || o.quarantined.isNone || o.dropped.isNone || o.failed.isNone)
+
+/-- A reason to hold the word, not to keep the copy: what is missing may be
+    read or delivered within seconds (a restarted node whose map version has
+    not arrived, a stats reply cut short, the pod UID changing during the
+    read, the master or the other slave's pod not Ready yet or its stats not
+    read, the rebuild attempt or switch state not reported). -/
+def transientWhy (st : FlareClusterState) (f : Facts) : Option String :=
+  match st.lookupNode f.key with
+  | none => none
+  | some n =>
+    match masterOf st n.partition with
+    | none => none
+    | some mk =>
+      if !validToken f.podUid then some "its pod UID is unknown or changed during the read"
+      else if !validToken f.copyId then some "its copy id is unknown (its stats are not read yet)"
+      else if f.consistent.isNone then some "its copy identity is not reported yet"
+      else if f.quarantined.isNone then some "its quarantine state is not reported yet"
+      else if f.flaredMapVersion != some st.nodeMapVersion then
+        some "the node's map version differs from the operator's (the map is still being delivered)"
+      else if !f.masterOk then some "the master is not Ready, is terminating, or its stats could not be read yet"
+      else if f.attempt.isNone then some "its rebuild attempt is not reported yet"
+      else if f.switchUnresolved.isNone then some "its copy switch state is not reported yet"
+      else if !(f.others.any (qualifies st n.partition mk f)) && otherPending st n.partition mk f then
+        some "another slave's pod is not Ready yet or its stats are not read yet"
+      else none
+
 def decide (st : FlareClusterState) (f : Facts) : Verdict :=
-  if grantable st f then .grant f.podUid f.copyId st.nodeMapVersion (f.attempt.getD 0) else .keep (why st f)
+  if grantable st f then .grant f.podUid f.copyId st.nodeMapVersion (f.attempt.getD 0)
+  else match finalWhy st f with
+    | some w => .keep w
+    | none =>
+      match transientWhy st f with
+      | some w => .wait w
+      | none => .keep (why st f)
+
+/-- A plain resume (`keep`) is the verdict only for a final reason or when
+    nothing is pending: a transient reason never ends in `keep`. -/
+theorem keep_only_when_final_or_settled (st : FlareClusterState) (f : Facts) (w : String)
+    (h : decide st f = .keep w) :
+    grantable st f = false ∧ ((∃ w', finalWhy st f = some w') ∨ transientWhy st f = none) := by
+  unfold decide at h
+  cases hg : grantable st f with
+  | true => simp [hg] at h
+  | false =>
+    refine ⟨rfl, ?_⟩
+    simp only [hg] at h
+    cases hf : finalWhy st f with
+    | some w' => exact Or.inl ⟨w', rfl⟩
+    | none =>
+      right
+      simp only [hf] at h
+      cases ht : transientWhy st f with
+      | none => rfl
+      | some w' => simp [ht] at h
+
+/-- With no final reason and a transient one, the verdict is `wait` (when it is
+    not already a grant). -/
+theorem transient_waits (st : FlareClusterState) (f : Facts) (w : String)
+    (hg : grantable st f = false) (hf : finalWhy st f = none) (ht : transientWhy st f = some w) :
+    decide st f = .wait w := by
+  unfold decide; simp [hg, hf, ht]
+
+/-- A map version that differs from the operator's is never a plain resume
+    on its own: with no final reason the verdict is `wait` (E2E 51318987973:
+    a restarted node's version had not arrived). -/
+theorem map_version_behind_waits (st : FlareClusterState) (f : Facts) (n : FlareNode) (mk : String)
+    (hn : st.lookupNode f.key = some n) (hm : masterOf st n.partition = some mk)
+    (hf : finalWhy st f = none) (hv : f.flaredMapVersion != some st.nodeMapVersion)
+    (hp : validToken f.podUid = true) (hc : validToken f.copyId = true)
+    (h1 : f.consistent.isNone = false) (h2 : f.quarantined.isNone = false)
+    (hg : grantable st f = false) :
+    ∃ w, decide st f = .wait w := by
+  have ht : transientWhy st f = some "the node's map version differs from the operator's (the map is still being delivered)" := by
+    unfold transientWhy
+    simp [hn, hm, hp, hc, h1, h2, hv]
+  exact ⟨_, transient_waits st f _ hg hf ht⟩
+
+theorem grantable_of_grant (st : FlareClusterState) (f : Facts) (u c : String) (v a : Nat)
+    (h : decide st f = .grant u c v a) : grantable st f = true := by
+  unfold decide at h
+  cases hg : grantable st f with
+  | true => rfl
+  | false =>
+    simp only [hg] at h
+    cases hf : finalWhy st f <;> simp only [hf] at h
+    · cases ht : transientWhy st f <;> simp [ht] at h
+    · cases h
 
 private theorem role_beq (a b : FlareRole) (h : (a == b) = true) : a = b := by
   revert h; cases a <;> cases b <;> decide
@@ -187,11 +320,7 @@ theorem grant_has_master_and_another_copy (st : FlareClusterState) (f : Facts) (
     ∃ n mk, st.lookupNode f.key = some n ∧ n.role = FlareRole.Slave ∧ masterOf st n.partition = some mk ∧ mk ≠ f.key
       ∧ ∃ o ∈ f.others, o.key ≠ f.key ∧ o.key ≠ mk ∧ o.sameHistory = true ∧ o.active = true
         ∧ ∃ m, st.lookupNode o.key = some m ∧ m.role = FlareRole.Slave ∧ m.state = FlareState.Active ∧ m.partition = n.partition := by
-  have hg0 : grantable st f = true := by
-    unfold decide at h
-    split at h
-    · assumption
-    · cases h
+  have hg0 : grantable st f = true := grantable_of_grant st f _ _ _ _ h
   have hg : grantableCore st f = true := by
     unfold grantable at hg0
     simp only [Bool.and_eq_true] at hg0
@@ -218,11 +347,7 @@ theorem grant_has_master_and_another_copy (st : FlareClusterState) (f : Facts) (
 theorem grant_is_not_master_or_candidate (st : FlareClusterState) (f : Facts) (u c : String) (v a : Nat)
     (h : decide st f = .grant u c v a) :
     f.candidates.contains f.key = false ∧ ∀ n, st.lookupNode f.key = some n → n.role ≠ FlareRole.Master := by
-  have hg0 : grantable st f = true := by
-    unfold decide at h
-    split at h
-    · assumption
-    · cases h
+  have hg0 : grantable st f = true := grantable_of_grant st f _ _ _ _ h
   have hg : grantableCore st f = true := by
     unfold grantable at hg0
     simp only [Bool.and_eq_true] at hg0
@@ -245,9 +370,9 @@ theorem grant_is_not_master_or_candidate (st : FlareClusterState) (f : Facts) (u
 /-- The grant carries the flared's own version and copy, as read. -/
 theorem grant_carries_the_read_copy (st : FlareClusterState) (f : Facts) (u c : String) (v a : Nat)
     (h : decide st f = .grant u c v a) : u = f.podUid ∧ c = f.copyId ∧ v = st.nodeMapVersion := by
+  have hg0 := grantable_of_grant st f _ _ _ _ h
   unfold decide at h
-  split at h
-  · cases h; exact ⟨rfl, rfl, rfl⟩
-  · cases h
+  simp only [hg0, if_true] at h
+  cases h; exact ⟨rfl, rfl, rfl⟩
 
 end FlareOperator.RedundantCopy

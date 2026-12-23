@@ -1352,6 +1352,9 @@ initialize redundantGrantedRef : IO.Ref (List (String × String)) ← IO.mkRef [
     parked, or after `redundantLockMaxMs` (the grant itself expires in 60 s). -/
 initialize redundantDiscardLockRef : IO.Ref (List (Int × String × Nat × Nat)) ← IO.mkRef []
 private def redundantLockMaxMs : Nat := 70000
+/-- The pending reason last logged per node whose verdict is held. -/
+initialize redundantWaitLoggedRef : IO.Ref (List (String × String)) ← IO.mkRef []
+
 /-- When a backed-off parked node's condition was last read (mono ms). -/
 initialize redundantCheckedAtRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
 
@@ -1522,10 +1525,19 @@ private def refreshParkedRebuilds (stateRef : IO.Ref FlareClusterState) (crName 
           let f ← gatherRedundantFacts st pods repairKeys ns k
           verdict := RedundantCopy.decide st f
         | .error e => verdict := .keep s!"the pods could not be read ({e})"
+      -- a reason that may pass in seconds (`.wait`): no word is sent; flared
+      -- keeps waiting (up to its own limit) and the next pass decides again
+      if let .wait why := verdict then
+        if (← redundantWaitLoggedRef.get).lookup k != some why then
+          redundantWaitLoggedRef.modify fun l => (k, why) :: l.filter (·.1 != k)
+          IO.eprintln s!"[flare-operator] REDUNDANT COPY WAITING: {k} — {why}; no verdict yet, decided again next pass (flared waits a bounded time, then goes on without a discard)"
+        continue
+      redundantWaitLoggedRef.modify (·.filter (·.1 != k))
       let cmd := match verdict with
         | .grant u c v a => s!"rebuild_resume discard {u} {c} {v} {a}"
-        | .keep _ => "rebuild_resume"
+        | .keep _ | .wait _ => "rebuild_resume"
       match verdict with
+      | .wait _ => pure ()
       | .keep why =>
         if discardOnW && (← redundantKeptRef.get).lookup k != some why then
           redundantKeptRef.modify fun l => (k, why) :: l.filter (·.1 != k)
@@ -1537,6 +1549,7 @@ private def refreshParkedRebuilds (stateRef : IO.Ref FlareClusterState) (crName 
       match ← Bridge.queryPodStats (extractPodName k) ns cmd with
       | .ok out =>
         match verdict with
+        | .wait _ => pure ()
         | .grant .. =>
           match statStr out "rebuild_discard_grant" with
           | some "accepted" => pure ()
@@ -1591,10 +1604,16 @@ private def refreshParkedRebuilds (stateRef : IO.Ref FlareClusterState) (crName 
         facts := some f
         verdict := RedundantCopy.decide st f
       | .error e => verdict := .keep s!"the pods could not be read ({e})"
+    -- the parked resume (after its backoff) does not hold for a pending
+    -- reason: a `.wait` is a plain resume here, as before
     let cmd := match verdict with
       | .grant u c v a => s!"rebuild_resume discard {u} {c} {v} {a}"
-      | .keep _ => "rebuild_resume"
+      | .keep _ | .wait _ => "rebuild_resume"
     match verdict with
+    | .wait why =>
+      if discardOn && (← redundantKeptRef.get).lookup k != some why then
+        redundantKeptRef.modify fun l => (k, why) :: l.filter (·.1 != k)
+        IO.eprintln s!"[flare-operator] REDUNDANT COPY KEPT: {k} — {why} (still pending); its rebuild is resumed without a discard"
     | .keep why =>
       if discardOn && (← redundantKeptRef.get).lookup k != some why then
         redundantKeptRef.modify fun l => (k, why) :: l.filter (·.1 != k)

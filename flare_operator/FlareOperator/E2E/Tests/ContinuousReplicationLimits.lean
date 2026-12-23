@@ -1559,7 +1559,15 @@ private def redundantWaitWhole (c : Ctx) (ns : String) : IO Bool :=
       if !(← c.ready s) then return false
       let some ip ← getPodIp s ns | return false
       if (← c.currItems ip) < big then return false
-    return true
+    -- the latest map version has reached every node: a node restarted next
+    -- starts from a settled map (E2E 51318987973: a version still in flight
+    -- is a different test than the one meant)
+    let mut versions : List (Option Nat) := []
+    for pod in (podOf mFqdn) :: slaves do
+      let some ip ← getPodIp pod ns | return false
+      versions := versions ++ [← c.statNat ip "node_map_version"]
+    let some v := versions.head? | return false
+    return v.isSome && versions.all (· == v)
 
 private def redundantCount (log needle : String) : Nat :=
   ((log.splitOn "\n").filter (containsSubstr · needle)).length
@@ -1703,7 +1711,14 @@ def redundantDiscardSuite : TestSuite := {
         let d1 := redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED on the operator's word"
         let early := ((← c.opLogSince t0).splitOn "\n").any fun l =>
           containsSubstr l "REDUNDANT COPY DISCARD GRANTED before the first rebuild" && containsSubstr l s1
-        IO.eprintln s!"# early grant logged={early}; flared DISCARDED lines since the restart {d1}; ever parked/no_space={← everParked.get}; active={active}"
+        -- the operator never answers KEEP because the restarted node's map version
+        -- has not arrived yet (E2E 51318987973): it holds its word instead
+        let opLines := (← c.opLogSince t0).splitOn "\n"
+        let versionKept := opLines.filter fun l =>
+          containsSubstr l "REDUNDANT COPY KEPT" && containsSubstr l s1 && containsSubstr l "map version"
+        let waitedLines := opLines.filter fun l => containsSubstr l "REDUNDANT COPY WAITING" && containsSubstr l s1
+        IO.eprintln s!"# early grant logged={early}; flared DISCARDED lines since the restart {d1}; ever parked/no_space={← everParked.get}; active={active}; KEPT-on-map-version lines {versionKept.length}; WAITING lines {waitedLines.length} {(waitedLines.head?.getD "").take 200}"
+        if !versionKept.isEmpty then return .fail s!"the operator answered KEEP for {s1} on a map version still in flight: {(versionKept.head?.getD "").take 300}"
         if !active then return .fail s!"{s1} did not become Slave/Active with the master's items"
         if !early then return .fail s!"the operator did not grant {s1} the discard before its first rebuild"
         if d1 == 0 then return .fail s!"{s1} did not discard its copy on the operator's word"

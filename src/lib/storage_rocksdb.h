@@ -1724,6 +1724,9 @@ public:
 	// that room is RAM counted against the container's memory limit.
 	// Bytes of the local DB directory (the estimate of the incoming copy).
 	uint64_t local_copy_bytes();
+	// Bytes a wipe of the local copy is sure to release: allocated blocks
+	// (not the logical size) of files with no other link. A lower bound.
+	uint64_t reclaimable_copy_bytes();
 	// Bytes free for a staging copy: free space under the data dir and, when
 	// the data dir is tmpfs, the smaller of that and the cgroup memory
 	// headroom (limit - current usage, which includes the tmpfs pages and

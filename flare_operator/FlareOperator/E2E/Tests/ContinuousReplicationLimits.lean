@@ -1589,8 +1589,12 @@ def redundantDiscardSuite : TestSuite := {
         let some mIp ← getPodIp mPod ns | return .fail "no master IP"
         let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the first slave"
         let some s2Ip ← getPodIp s2 ns | return .fail "no IP for the second slave"
-        let big ← c.bulkWriteRandom mIp "rnd" 2400 50000
-        if big < 2400 then return .fail s!"stored {big}/2400 random values"
+        -- 2000 keys x 50000 B: the copy is ~100 MB here and the source reports
+        -- ~200 MB, so 1x + the 128 MiB reserve (~335 MB) fits the 384Mi tmpfs with
+        -- ~35 MB to spare, while the old copy plus 1x + reserve (~435 MB) does not
+        -- (2400 keys gave 375 MB against ~372 MB available: no margin)
+        let big ← c.bulkWriteRandom mIp "rnd" 2000 50000
+        if big < 2000 then return .fail s!"stored {big}/2000 random values"
         for (pod, ip) in [(s1, s1Ip), (s2, s2Ip)] do
           if !(← convergedItems c mIp ip s!"{pod} matches the master") then
             return .fail s!"{pod}: items master={← c.currItems mIp} replica={← c.currItems ip}"
@@ -1672,6 +1676,8 @@ def redundantDiscardSuite : TestSuite := {
     { name := "redundant copy before the first rebuild (default): a replica restarts with its copy; the operator's verdict comes before the first capacity check, flared discards the copy and rebuilds into the room it freed — the replica is NEVER parked on no_space (no park/resume wait); the other slave and the master are untouched"
       run := do
         let ns := redundantDiscardCfg.«namespace»
+        -- rebuild the precondition: a failure of an earlier test must not carry over
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal) — an earlier test left it broken"
         let entries ← c.nodeView
         let some mFqdn := findMasterFqdn entries 0 | return .fail "no Active P0 master in the operator's map"
         let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
@@ -1709,6 +1715,8 @@ def redundantDiscardSuite : TestSuite := {
     { name := "redundant copy: a grant used after the node map changed (a copy of the partition was lost meanwhile) is refused (map_changed) and nothing is discarded — the copy is kept; the rebuild parks or goes on as the old rule says"
       run := do
         let ns := redundantDiscardCfg.«namespace»
+        -- rebuild the precondition: a failure of an earlier test must not carry over
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal) — an earlier test left it broken"
         let entries ← c.nodeView
         let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
         let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"

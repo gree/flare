@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <string>
+#include "copy_capacity.h"
 
 namespace gree {
 namespace flare {
@@ -108,13 +109,33 @@ inline std::string check_discard_grant(const discard_grant& g, const discard_gra
 }
 
 /**
- *	After the discard the copy's room is free again: the rebuild may start only
- *	if the need fits in what is available plus the live copy's bytes. (Nothing
- *	is discarded when it would still not fit.)
+ *	Slack kept back for what the wipe-and-reopen itself takes (a new empty DB:
+ *	WAL, manifest, memtable): the room the discard is expected to free is not
+ *	counted to the last byte.
  */
-inline bool discard_makes_room(uint64_t need, int64_t available, uint64_t local_copy_bytes) {
-	if (available < 0) return false;
-	return need <= static_cast<uint64_t>(available) + local_copy_bytes;
+static const uint64_t kDiscardReopenSlack = 8ULL * 1024 * 1024;
+
+/**
+ *	The room a discard can be counted on to free: only what is really
+ *	released (reclaimable = allocated bytes of files nobody else links, never
+ *	the logical size), less the reopen slack.
+ */
+inline int64_t room_after_discard(int64_t available, uint64_t reclaimable) {
+	if (available < 0) return -1;
+	const uint64_t r = reclaimable > kDiscardReopenSlack ? reclaimable - kDiscardReopenSlack : 0;
+	return available + static_cast<int64_t>(r);
+}
+
+/**
+ *	May the live copy be discarded? The SAME formula and the SAME source size
+ *	as the check after the discard (decide_rebuild_capacity), run on the room
+ *	the discard is expected to free. Only capacity_ok allows it; otherwise the
+ *	copy is kept (the rebuild parks as before).
+ */
+inline capacity_verdict discard_makes_room(int64_t reserve, bool source_known, uint64_t source_bytes,
+		int64_t available, uint64_t reclaimable, uint64_t& need, std::string& why) {
+	return decide_rebuild_capacity(reserve, source_known, source_bytes,
+		room_after_discard(available, reclaimable), need, why);
 }
 
 }	// namespace flare

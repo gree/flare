@@ -1225,6 +1225,25 @@ namespace {
 }
 #endif
 
+/**
+ *	May the live copy be discarded for this rebuild? Same formula and same
+ *	source size as the check after the discard, on the room the discard can
+ *	be counted on to free (only what is really released).
+ */
+static bool discard_room_ok(storage_rocksdb* rdb, const copy_identity& src) {
+	uint64_t need = 0;
+	string why;
+	const uint64_t rec = rdb->reclaimable_copy_bytes();
+	const capacity_verdict v = discard_makes_room(rdb->get_rebuild_reserve_bytes(), src.size_known, src.copy_bytes,
+		rdb->rebuild_space_available(), rec, need, why);
+	if (v != capacity_ok) {
+		log_warning("redundant-copy discard grant NOT used: discarding the live copy (%llu bytes released at most) would not leave room for 1x + reserve (%s, counted after the discard); the live copy is KEPT and the rebuild stops",
+			(unsigned long long)rec, why.c_str());
+		return false;
+	}
+	return true;
+}
+
 int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer_master_id, uint64_t l0, bool peer_wal_supported) {
 #ifdef HAVE_LIBROCKSDB
 	storage_rocksdb* rdb = dynamic_cast<storage_rocksdb*>(this->_storage);
@@ -1340,9 +1359,8 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 			const string refused = check_discard_grant(grant, facts, false);
 			if (!refused.empty()) {
 				log_warning("redundant-copy discard grant NOT used (%s): the live copy is KEPT", refused.c_str());
-			} else if (!discard_makes_room(need, rdb->rebuild_space_available(), rdb->local_copy_bytes())) {
-				log_warning("redundant-copy discard grant NOT used: discarding the live copy (%llu bytes) would still leave no room for 1x + reserve (%s); the live copy is KEPT and the rebuild stops",
-					(unsigned long long)rdb->local_copy_bytes(), why.c_str());
+			} else if (!discard_room_ok(rdb, src)) {
+			// (logged by discard_room_ok; the live copy is KEPT)
 			} else {
 				char rid[256];
 				snprintf(rid, sizeof(rid), "redundant:%s:%llu:%llu", grant.copy_id.c_str(), (unsigned long long)grant.map_version, (unsigned long long)grant.attempt);

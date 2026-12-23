@@ -3647,6 +3647,38 @@ namespace {
 		return total;
 	}
 
+	// Bytes a removal of the tree really releases: allocated blocks of
+	// regular files that have no other link (a lower bound; apparent size
+	// over-counts sparse/preallocated files, and a linked file frees nothing).
+	uint64_t tree_reclaimable_bytes(const string& path) {
+		DIR* d = opendir(path.c_str());
+		if (d == NULL) {
+			return 0;
+		}
+		uint64_t total = 0;
+		struct dirent* ent;
+		while ((ent = readdir(d)) != NULL) {
+			string n = ent->d_name;
+			if (n == "." || n == "..") {
+				continue;
+			}
+			string child = path + "/" + n;
+			struct stat st;
+			if (lstat(child.c_str(), &st) != 0) {
+				continue;
+			}
+			if (S_ISDIR(st.st_mode)) {
+				total += tree_reclaimable_bytes(child);
+			} else if (S_ISREG(st.st_mode) && st.st_nlink == 1) {
+				const uint64_t alloc = static_cast<uint64_t>(st.st_blocks) * 512ULL;
+				const uint64_t logical = static_cast<uint64_t>(st.st_size);
+				total += alloc < logical ? alloc : logical;
+			}
+		}
+		closedir(d);
+		return total;
+	}
+
 	// First number in a one-line file, or -1 ("max" or unreadable).
 	int64_t read_cgroup_number(const char* path) {
 		FILE* fp = fopen(path, "r");
@@ -3740,6 +3772,10 @@ void storage_rocksdb::peaks_get(bool serve, uint64_t& data_dir_max, int64_t& mem
 
 uint64_t storage_rocksdb::local_copy_bytes() {
 	return tree_bytes(this->_data_path);
+}
+
+uint64_t storage_rocksdb::reclaimable_copy_bytes() {
+	return tree_reclaimable_bytes(this->_data_path);
 }
 
 int64_t storage_rocksdb::rebuild_space_available() {

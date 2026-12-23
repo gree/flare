@@ -268,15 +268,35 @@ namespace test_copy_switch {
 	}
 
 	void test_discard_grant_room_is_one_copy_plus_reserve() {
-		// need = source 100 + reserve 20; room after the discard = free + the live copy
-		cut_assert_true(discard_makes_room(120, 20, 100));
-		cut_assert_false(discard_makes_room(121, 20, 100));
+		// source 100 + reserve 20; room after = free + released - reopen slack
+		uint64_t need = 0; std::string why;
+		const uint64_t slack = kDiscardReopenSlack;
+		cut_assert_equal_int(capacity_ok, discard_makes_room(20, true, 100, 20, 100 + slack, need, why));
+		cut_assert_equal_int(120, static_cast<int>(need));
+		cut_assert_equal_int(capacity_insufficient, discard_makes_room(20, true, 101, 20, 100 + slack, need, why));
 	}
 
-	void test_discard_makes_room_counts_the_live_copy() {
-		cut_assert_true(discard_makes_room(150, 50, 100));
-		cut_assert_false(discard_makes_room(151, 50, 100));
-		cut_assert_false(discard_makes_room(10, -1, 1000));
+	void test_discard_makes_room_never_counts_more_than_released() {
+		uint64_t need = 0; std::string why;
+		// the logical size of the copy (120) is not what is released (40): refuse
+		cut_assert_equal_int(capacity_insufficient, discard_makes_room(20, true, 100, 20, 40 + kDiscardReopenSlack, need, why));
+		// the slack is held back: a release equal to the gap is not enough
+		cut_assert_equal_int(capacity_insufficient, discard_makes_room(20, true, 100, 20, 100, need, why));
+		// unknown space / source / reserve: refuse (same verdicts as after)
+		cut_assert_equal_int(capacity_space_unknown, discard_makes_room(20, true, 1, -1, 1000, need, why));
+		cut_assert_equal_int(capacity_source_unknown, discard_makes_room(20, false, 0, 100, 1000, need, why));
+		cut_assert_equal_int(capacity_reserve_unset, discard_makes_room(-1, true, 1, 100, 1000, need, why));
+	}
+
+	void test_discard_check_and_after_check_use_one_formula() {
+		// when the release really is the estimate, the check after the discard
+		// (available' = available + released - slack) agrees with the check before
+		uint64_t n1 = 0, n2 = 0; std::string w1, w2;
+		const int64_t avail = 250; const uint64_t rel = 120 + kDiscardReopenSlack;
+		const capacity_verdict before = discard_makes_room(134, true, 240, avail, rel, n1, w1);
+		const capacity_verdict after = decide_rebuild_capacity(134, true, 240, avail + 120, n2, w2);
+		cut_assert_equal_int(before, after);
+		cut_assert_equal_int(static_cast<int>(n1), static_cast<int>(n2));
 	}
 
 	// verification capture (2026-10-12): worst-case pin = copy + reserve;

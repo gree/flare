@@ -1787,6 +1787,10 @@ def redundantDiscardSuite : TestSuite := {
         let ns := redundantDiscardCfg.«namespace»
         for case_ in ["map_changed", "expired"] do
           if !(← redundantWaitWhole c ns) then return .fail s!"precondition ({case_}): the partition is not whole (master + 2 Active slaves, items equal)"
+          -- the operator's partition lock of an earlier grant whose node never
+          -- went on (held, then deleted: test 5) lasts its full 70 s, and a
+          -- verdict asked meanwhile is KEEP (partition busy; E2E 51415987712)
+          IO.sleep 75000
           let entries ← c.nodeView
           let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
           let [s1, s2] := slaves | return .fail s!"precondition ({case_}): want 2 Active slaves, have {slaves}"

@@ -1795,7 +1795,8 @@ def redundantDiscardSuite : TestSuite := {
           let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
           if let .error e ← redundantHold ns s1 "hold-prewipe" true then return .fail s!"arming the stop before the wipe: {e}"
           if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
-          let held ← waitForCondition s!"{s1} stops right before the wipe with the grant checked once ({case_})" 300 do
+          -- a container restarted many times waits up to 300 s in back-off before it runs again
+          let held ← waitForCondition s!"{s1} stops right before the wipe with the grant checked once ({case_})" 600 do
             return containsSubstr (← redundantPodLogSince ns s1 t0) "'redundant discard before the wipe' held"
           if !held then
             discard <| redundantRelease ns s1 "hold-prewipe"
@@ -1816,11 +1817,17 @@ def redundantDiscardSuite : TestSuite := {
             -- the grant's life (60 s from its acceptance) runs out while held
             IO.sleep 65000
           if !(← redundantRelease ns s1 "hold-prewipe") then return .fail s!"could not remove the stop file hold-prewipe on {s1}"
-          let refusedLine := s!"refused at its commit point ({case_})"
+          -- the map can also move during the 65 s (E2E 51407928486: the
+          -- expired case was refused as map_changed); either reason is a
+          -- stale grant refused at the commit point. Expiry alone is unit
+          -- tested (test_copy_switch: check_discard_grant "expired").
+          let accepted := if case_ == "map_changed" then ["map_changed"] else ["expired", "map_changed"]
+          let refusedAny := "refused at its commit point ("
           let refused ← waitForCondition s!"{s1} refuses the stale grant at the commit point ({case_})" 120 do
-            return containsSubstr (← redundantPodLogSince ns s1 t0) refusedLine
+            return containsSubstr (← redundantPodLogSince ns s1 t0) refusedAny
           let logNow ← redundantPodLogSince ns s1 t0
-          let line := ((logNow.splitOn "\n").filter (containsSubstr · refusedLine)).head?.getD ""
+          let line := ((logNow.splitOn "\n").filter (containsSubstr · refusedAny)).head?.getD ""
+          let reason := (((line.splitOn refusedAny).getD 1 "").splitOn ")").head?.getD ""
           -- the request of the refused grant: its ledger record ends refused, never applied
           let rid := ((line.splitOn "copy discard ").getD 1 "").splitOn " " |>.head?.getD ""
           let ledger ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", s!"grep -F '{rid} ' /data/flare/approvals.log | tail -1"] with
@@ -1832,9 +1839,10 @@ def redundantDiscardSuite : TestSuite := {
           let d1 := redundantCount logNow "REDUNDANT COPY DISCARDED on the operator's word"
           let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the replica"
           let items1 ← c.currItems s1Ip
-          IO.eprintln s!"# {case_}: held={held} refused={refused} rid={rid} ledger='{ledger}' marker files {leftover}; DISCARDED since the restart {d1}; items {items0}→{items1}; {line.trim.take 200}"
+          IO.eprintln s!"# {case_}: held={held} refused={refused} reason={reason} rid={rid} ledger='{ledger}' marker files {leftover}; DISCARDED since the restart {d1}; items {items0}→{items1}; {line.trim.take 200}"
           if !refused then return .fail s!"flared did not refuse the stale grant at the commit point ({case_})"
-          if rid.isEmpty || !(ledger.endsWith s!"refused:{case_}") then return .fail s!"the refused request's ledger record is not refused:{case_}: '{ledger}'"
+          if !accepted.contains reason then return .fail s!"the stale grant was refused for '{reason}', want one of {accepted} ({case_})"
+          if rid.isEmpty || !(ledger.endsWith s!"refused:{reason}") then return .fail s!"the refused request's ledger record is not refused:{reason}: '{ledger}'"
           if case_ == "map_changed" then
             -- only the master is left of this history: no new grant can come yet
             if leftover != 0 then return .fail "a copy.discarded marker was written for a grant refused at the commit point"
@@ -1861,7 +1869,8 @@ def redundantDiscardSuite : TestSuite := {
           if let .error e ← redundantHold ns s1 holdFile true then return .fail s!"arming {holdFile}: {e}"
           let since := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
           if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
-          let held ← waitForCondition s!"{s1} stops at {holdFile}" 300 do
+          -- a container restarted many times waits up to 300 s in back-off before it runs again
+          let held ← waitForCondition s!"{s1} stops at {holdFile}" 600 do
             return containsSubstr (← redundantPodLogSince ns s1 since) marker
           if !held then
             discard <| redundantRelease ns s1 holdFile

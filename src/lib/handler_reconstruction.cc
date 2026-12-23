@@ -1223,7 +1223,6 @@ namespace {
 		}
 	}
 }
-#endif
 
 /**
  *	May the live copy be discarded for this rebuild? Same formula and same
@@ -1243,6 +1242,7 @@ static bool discard_room_ok(storage_rocksdb* rdb, const copy_identity& src) {
 	}
 	return true;
 }
+#endif
 
 int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer_master_id, uint64_t l0, bool peer_wal_supported) {
 #ifdef HAVE_LIBROCKSDB

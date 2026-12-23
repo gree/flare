@@ -1538,6 +1538,29 @@ private def redundantPodLog (ns pod : String) : IO String := do
   | .ok o => return o
   | .error _ => return ""
 
+/-- A pod's flared log since a UTC instant (RFC 3339): only this container's lines
+from then on, so a restart between two reads cannot make a count go down or up. -/
+private def redundantPodLogSince (ns pod since : String) : IO String := do
+  match ← kubectl ["logs", "-n", ns, pod, "-c", "flared", "--since-time=" ++ since, "--tail=20000"] with
+  | .ok o => return o
+  | .error _ => return ""
+
+/-- Wait until the partition is whole again for the next test: a master and two
+Active slaves, all holding the master's items. -/
+private def redundantWaitWhole (c : Ctx) (ns : String) : IO Bool :=
+  waitForCondition "the partition is whole again: a master and two Active slaves with the master's items" 900 do
+    let view ← c.nodeView
+    let some mFqdn := findMasterFqdn view 0 | return false
+    let slaves := (view.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+    if slaves.length != 2 then return false
+    let some mIp ← getPodIp (podOf mFqdn) ns | return false
+    let big ← c.currItems mIp
+    for s in slaves do
+      if !(← c.ready s) then return false
+      let some ip ← getPodIp s ns | return false
+      if (← c.currItems ip) < big then return false
+    return true
+
 private def redundantCount (log needle : String) : Nat :=
   ((log.splitOn "\n").filter (containsSubstr · needle)).length
 
@@ -1658,8 +1681,6 @@ def redundantDiscardSuite : TestSuite := {
         let some s2Ip ← getPodIp s2 ns | return .fail "no IP for the other slave"
         let big ← c.currItems mIp
         let s2Items0 ← c.currItems s2Ip
-        let log0 ← redundantPodLog ns s1
-        let d0 := redundantCount log0 "REDUNDANT COPY DISCARDED on the operator's word"
         let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
         if let .error e ← c.killFlaredIn s1 then return .fail s!"precondition: could not restart flared in {s1}: {e}"
         -- watched together: parked at any time while it rebuilds?
@@ -1672,14 +1693,14 @@ def redundantDiscardSuite : TestSuite := {
           if !(view.any fun e => podOf e.fqdn == s1 && e.role == 1 && e.state == 0) then return false
           let some ip ← getPodIp s1 ns | return false
           return (← c.currItems ip) ≥ big
-        let log1 ← redundantPodLog ns s1
-        let d1 := redundantCount log1 "REDUNDANT COPY DISCARDED on the operator's word"
+        -- only the lines this container wrote since t0 (the kill made a new container)
+        let d1 := redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED on the operator's word"
         let early := ((← c.opLogSince t0).splitOn "\n").any fun l =>
           containsSubstr l "REDUNDANT COPY DISCARD GRANTED before the first rebuild" && containsSubstr l s1
-        IO.eprintln s!"# early grant logged={early}; flared DISCARDED lines {d0}→{d1}; ever parked/no_space={← everParked.get}; active={active}"
+        IO.eprintln s!"# early grant logged={early}; flared DISCARDED lines since the restart {d1}; ever parked/no_space={← everParked.get}; active={active}"
         if !active then return .fail s!"{s1} did not become Slave/Active with the master's items"
         if !early then return .fail s!"the operator did not grant {s1} the discard before its first rebuild"
-        if d1 <= d0 then return .fail s!"{s1} did not discard its copy on the operator's word"
+        if d1 == 0 then return .fail s!"{s1} did not discard its copy on the operator's word"
         if (← everParked.get) then return .fail s!"{s1} was parked on no_space although its redundant copy should have been discarded first"
         if (← c.currItems s2Ip) < s2Items0 then return .fail s!"the other slave {s2} lost items"
         if (← masterPodOf c) != some mPod then return .fail "the master moved"
@@ -1693,7 +1714,7 @@ def redundantDiscardSuite : TestSuite := {
         let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
         let some s1Ip0 ← getPodIp s1 ns | return .fail "no IP for the replica"
         let items0 ← c.currItems s1Ip0
-        let d0 := redundantCount (← redundantPodLog ns s1) "REDUNDANT COPY DISCARDED on the operator's word"
+        let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
         if let .error e ← redundantHold ns s1 "hold-grant" true then return .fail s!"arming the grant stop point: {e}"
         if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
         let held ← waitForCondition s!"{s1} holds with the grant taken" 300 do
@@ -1714,16 +1735,16 @@ def redundantDiscardSuite : TestSuite := {
         let refused ← waitForCondition s!"{s1} refuses the grant" 120 do
           return containsSubstr (← redundantPodLog ns s1) "redundant-copy discard grant NOT used"
         let log ← redundantPodLog ns s1
-        let d1 := redundantCount log "REDUNDANT COPY DISCARDED on the operator's word"
+        let d1 := redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED on the operator's word"
         let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the replica"
         let items1 ← c.currItems s1Ip
         let why := ((log.splitOn "\n").filter (containsSubstr · "redundant-copy discard grant NOT used")).getLast?.getD ""
-        IO.eprintln s!"# held={held} moved={moved} refused={refused}; DISCARDED {d0}→{d1}; items {items0}→{items1}; {why.trim.take 200}"
+        IO.eprintln s!"# held={held} moved={moved} refused={refused}; DISCARDED since the restart {d1}; items {items0}→{items1}; {why.trim.take 200}"
         if !refused then return .fail "flared did not log that it refused the grant"
-        if d1 != d0 then return .fail s!"{s1} discarded its copy on a grant judged under another map version"
+        if d1 != 0 then return .fail s!"{s1} discarded its copy on a grant judged under another map version"
         if items1 < items0 then return .fail s!"{s1}'s copy shrank ({items0}→{items1})"
         -- let the cluster come back whole for the next test
-        discard <| waitClusterSettled redundantDiscardCfg
+        if !(← redundantWaitWhole c ns) then return .fail "the partition did not come back whole (master + 2 Active slaves, items equal) after the refused grant"
         return .pass },
     -- reviewer conditions: crashes around the wipe
     { name := "redundant copy: flared killed right before the wipe keeps the copy (the grant is gone with the process); killed right after the wipe finishes as an emptied, non-promotable copy — in both the replica rebuilds and becomes Active with the master's items, and is never the master"
@@ -1734,6 +1755,7 @@ def redundantDiscardSuite : TestSuite := {
         let mPod := podOf mFqdn
         let some mIp ← getPodIp mPod ns | return .fail "no master IP"
         let big ← c.currItems mIp
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal)"
         for (holdFile, marker) in [("hold-prewipe", "'redundant discard before the wipe' held"), ("hold-postwipe", "'redundant discard after the wipe' held")] do
           let entries ← c.nodeView
           let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
@@ -1761,7 +1783,7 @@ def redundantDiscardSuite : TestSuite := {
           IO.eprintln s!"# {holdFile}: held={held} rebuilt={ok} ever master={← becameMaster.get} (since {since})"
           if !ok then return .fail s!"{s1} did not come back Active with the master's items after the crash at {holdFile}"
           if (← becameMaster.get) then return .fail s!"{s1} became the master while its copy was being discarded ({holdFile})"
-          discard <| waitClusterSettled redundantDiscardCfg
+          if !(← redundantWaitWhole c ns) then return .fail s!"the partition did not come back whole after {holdFile}"
         if (← masterPodOf c) != some mPod then return .fail "the master moved"
         return .pass }
   ]

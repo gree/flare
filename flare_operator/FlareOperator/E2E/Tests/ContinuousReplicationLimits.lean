@@ -1769,6 +1769,71 @@ def redundantDiscardSuite : TestSuite := {
         -- let the cluster come back whole for the next test
         if !(← redundantWaitWhole c ns) then return .fail "the partition did not come back whole (master + 2 Active slaves, items equal) after the refused grant"
         return .pass },
+    -- review of PR 279 (P1): the grant is checked again at the commit point
+    -- (the copy.discarded marker) with no map installed in between; a grant
+    -- that went stale AFTER its first check (a copy lost and a new map, or its
+    -- 60 s life over) deletes nothing and leaves no marker
+    { name := "redundant copy: a grant that passed its first check but went stale before the commit point (stopped right before the wipe; meanwhile the other slave went away and the map moved on, or the grant outlived its 60 s) is refused at the commit point — no copy.discarded marker, the copy and its items are kept"
+      run := do
+        let ns := redundantDiscardCfg.«namespace»
+        for case_ in ["map_changed", "expired"] do
+          if !(← redundantWaitWhole c ns) then return .fail s!"precondition ({case_}): the partition is not whole (master + 2 Active slaves, items equal)"
+          let entries ← c.nodeView
+          let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+          let [s1, s2] := slaves | return .fail s!"precondition ({case_}): want 2 Active slaves, have {slaves}"
+          let some s1Ip0 ← getPodIp s1 ns | return .fail "no IP for the replica"
+          let items0 ← c.currItems s1Ip0
+          let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+          if let .error e ← redundantHold ns s1 "hold-prewipe" true then return .fail s!"arming the stop before the wipe: {e}"
+          if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
+          let held ← waitForCondition s!"{s1} stops right before the wipe with the grant checked once ({case_})" 300 do
+            return containsSubstr (← redundantPodLogSince ns s1 t0) "'redundant discard before the wipe' held"
+          if !held then
+            discard <| redundantHold ns s1 "hold-prewipe" false
+            return .fail s!"precondition ({case_}): flared did not stop right before the wipe"
+          if case_ == "map_changed" then
+            let v0 ← c.statNat s1Ip0 "node_map_version"
+            match ← kubectl ["delete", "pod", s2, "-n", ns, "--wait=false"] with
+            | .error e => discard <| redundantHold ns s1 "hold-prewipe" false; return .fail s!"could not delete {s2}: {e}"
+            | .ok _ => pure ()
+            let moved ← waitForCondition s!"the map moves on after {s2} went away" 120 do
+              let some ip ← getPodIp s1 ns | return false
+              let v ← c.statNat ip "node_map_version"
+              return v.isSome && v != v0
+            if !moved then
+              discard <| redundantHold ns s1 "hold-prewipe" false
+              return .fail s!"precondition: the map version of {s1} did not move after {s2} went away"
+          else
+            -- the grant's life (60 s from its acceptance) runs out while held
+            IO.sleep 65000
+          discard <| redundantHold ns s1 "hold-prewipe" false
+          let refusedLine := s!"refused at its commit point ({case_})"
+          let refused ← waitForCondition s!"{s1} refuses the stale grant at the commit point ({case_})" 120 do
+            return containsSubstr (← redundantPodLogSince ns s1 t0) refusedLine
+          let logNow ← redundantPodLogSince ns s1 t0
+          let line := ((logNow.splitOn "\n").filter (containsSubstr · refusedLine)).head?.getD ""
+          -- the request of the refused grant: its ledger record ends refused, never applied
+          let rid := ((line.splitOn "copy discard ").getD 1 "").splitOn " " |>.head?.getD ""
+          let ledger ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", s!"grep -F '{rid} ' /data/approvals.log | tail -1"] with
+            | .ok o => pure o.trim
+            | .error e => pure s!"(unreadable: {e})"
+          let leftover ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", "ls /data/copy.discarded 2>/dev/null | wc -l"] with
+            | .ok o => pure (o.trim.toNat?.getD 1)
+            | .error _ => pure 1
+          let d1 := redundantCount logNow "REDUNDANT COPY DISCARDED on the operator's word"
+          let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the replica"
+          let items1 ← c.currItems s1Ip
+          IO.eprintln s!"# {case_}: held={held} refused={refused} rid={rid} ledger='{ledger}' marker files {leftover}; DISCARDED since the restart {d1}; items {items0}→{items1}; {line.trim.take 200}"
+          if !refused then return .fail s!"flared did not refuse the stale grant at the commit point ({case_})"
+          if rid.isEmpty || !(ledger.endsWith s!"refused:{case_}") then return .fail s!"the refused request's ledger record is not refused:{case_}: '{ledger}'"
+          if case_ == "map_changed" then
+            -- only the master is left of this history: no new grant can come yet
+            if leftover != 0 then return .fail "a copy.discarded marker was written for a grant refused at the commit point"
+            if d1 != 0 then return .fail s!"{s1} discarded its copy on a grant judged under another map version"
+            if items1 < items0 then return .fail s!"{s1}'s copy shrank ({items0}→{items1})"
+          -- let the cluster come back whole for the next case / test
+          if !(← redundantWaitWhole c ns) then return .fail s!"the partition did not come back whole after the refused grant ({case_})"
+        return .pass },
     -- reviewer conditions: crashes around the wipe
     { name := "redundant copy: flared killed right before the wipe keeps the copy (the grant is gone with the process); killed right after the wipe finishes as an emptied, non-promotable copy — in both the replica rebuilds and becomes Active with the master's items, and is never the master"
       run := do

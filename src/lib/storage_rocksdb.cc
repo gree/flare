@@ -6697,7 +6697,7 @@ namespace {
 }
 
 int storage_rocksdb::discard_copy(const string& request_id, const string& operation, const string& copy_id,
-		bool may_discard_live, string& result) {
+		bool may_discard_live, string& result, discard_commit_gate* gate) {
 	result.clear();
 	if (request_id.empty() || request_id.size() > 128 || request_id.find_first_of(" \t\r\n") != string::npos
 			|| copy_id.empty() || copy_id.find_first_of(" \t\r\n/") != string::npos) {
@@ -6764,13 +6764,35 @@ int storage_rocksdb::discard_copy(const string& request_id, const string& operat
 	if (operation == "discard-before-copy") {
 		// the marker BEFORE the wipe: a crash in between finishes the wipe at
 		// open, and the emptied copy is never promotable until a verified copy
-		// is switched in
-		if (this->is_switch_unresolved()) {
-			result = "refused:switch_unresolved";
+		// is switched in. The gate's last check and the marker are one step:
+		// nothing that makes the grant stale gets in between.
+		if (gate != NULL) {
+			gate->hold();
+		}
+		string refused;
+		if (gate != NULL) {
+			refused = gate->recheck();
+		}
+		if (refused.empty() && this->is_switch_unresolved()) {
+			refused = "switch_unresolved";
+		}
+		if (refused.empty() && (!this->copy_identity_consistent() || this->get_copy_id() != copy_id)) {
+			refused = this->copy_identity_consistent() ? "copy_changed" : "identity_inconsistent";
+		}
+		if (!refused.empty()) {
+			if (gate != NULL) {
+				gate->release();
+			}
+			result = "refused:" + refused;
 			append_durable(ledger, request_id + " " + result + "\n");
+			log_warning("copy discard %s refused at its commit point (%s): nothing was deleted", request_id.c_str(), refused.c_str());
 			return 0;
 		}
-		if (copy_fs::write_file_durable(this->_data_dir, kDiscardedMarkerFile, "old=" + copy_id + "\n") < 0) {
+		const int m = copy_fs::write_file_durable(this->_data_dir, kDiscardedMarkerFile, "old=" + copy_id + "\n");
+		if (gate != NULL) {
+			gate->release();
+		}
+		if (m < 0) {
 			result = "failed";
 			append_durable(ledger, request_id + " " + result + "\n");
 			log_err("copy discard %s: the discarded-copy marker could not be written; nothing was deleted", request_id.c_str());

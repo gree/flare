@@ -46,7 +46,7 @@ int op_rebuild_resume::_parse_text_server_parameters() {
 	return 0;
 }
 
-discard_grant_facts op_rebuild_resume::gather_facts(cluster* cl, storage* st) {
+discard_grant_facts op_rebuild_resume::gather_facts(cluster* cl, storage* st, bool map_held) {
 	discard_grant_facts f;
 #ifdef HAVE_LIBROCKSDB
 	storage_rocksdb* rdb = st ? dynamic_cast<storage_rocksdb*>(st) : NULL;
@@ -66,13 +66,14 @@ discard_grant_facts op_rebuild_resume::gather_facts(cluster* cl, storage* st) {
 		cluster::role r = cluster::role_proxy;
 		cluster::state s = cluster::state_active;
 		int partition = -1;
-		f.role_known = cl->get_own_assignment(r, s, partition);
+		f.role_known = map_held ? cl->get_own_assignment_held(r, s, partition) : cl->get_own_assignment(r, s, partition);
 		f.serving_or_master = !f.role_known || r == cluster::role_master || (r == cluster::role_slave && s == cluster::state_active);
 		f.own_map_version = cl->get_node_map_version();
 	}
 #else
 	(void)cl;
 	(void)st;
+	(void)map_held;
 #endif
 	return f;
 }

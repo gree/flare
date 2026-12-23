@@ -237,8 +237,16 @@ SAFETY-TODO.md.
   - **Bound to what was checked.** The grant names the Pod (UID), its copy,
     the node_map version and the rebuild attempt it was judged under. It is
     short-lived (60 s from its arrival) and used once. The node refuses it if
-    any of them changed or it is old, and checks all of them again right
-    before it deletes anything. An unknown value is a refusal.
+    any of them changed or it is old, and checks all of them (and its own
+    role) again at the commit point: under the node map's lock, so no new
+    map (a copy lost, this node promoted) is installed between that last
+    check and the durable `copy.discarded` marker. Time spent before that
+    (the room check, the file walk) does not count. A grant refused there
+    deletes nothing and leaves no marker; the request is recorded as refused
+    and never runs again (the next grant is another request). An unknown
+    value is a refusal. The operator's 70 s defer is not what makes the
+    discard safe; this check is. An explicit approval's discard of a live
+    copy re-checks the role at its commit point in the same way.
   - **Room first.** flared discards only if one copy plus the reserve fits in
     what is free plus the copy's own bytes. If it does not fit, nothing is
     discarded and the rebuild stops and notifies (`rebuild_blocked=no_space`).

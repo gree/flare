@@ -1322,7 +1322,8 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 		// fresh reads of the master and another Active slave); no word, or a
 		// plain resume, and the rebuild goes on as before (2x, else it parks).
 		// A grant is used once and re-checked against every binding (pod,
-		// copy, map version, attempt, age) right before the discard.
+		// copy, map version, attempt, age, role) here and again at the
+		// discard's commit point, under the node map (discard_commit_gate).
 		bool waited_out = false;
 		if (rdb->is_verdict_released()) {
 			rdb->end_verdict_wait();	// a plain resume already carried the verdict: no discard, no wait
@@ -1363,14 +1364,33 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 			// (logged by discard_room_ok; the live copy is KEPT)
 			} else {
 				char rid[256];
-				snprintf(rid, sizeof(rid), "redundant:%s:%llu:%llu", grant.copy_id.c_str(), (unsigned long long)grant.map_version, (unsigned long long)grant.attempt);
+				// one request per grant (its acceptance stamp included): a grant
+				// refused at the commit point does not block the next one
+				snprintf(rid, sizeof(rid), "redundant:%s:%llu:%llu:%llu", grant.copy_id.c_str(), (unsigned long long)grant.map_version, (unsigned long long)grant.attempt, (unsigned long long)grant.issued_ms);
 				string result;
 				const uint64_t freed = rdb->local_copy_bytes();
 				// TEST SEAMS (E2E only): a crash right before / right after the wipe
 				if (!this->_test_hold("FLARE_TEST_DISCARD_BEFORE_WIPE_HOLD_FILE", "redundant discard before the wipe")) {
 					return -1;
 				}
-				rdb->discard_copy(rid, "discard-before-copy", grant.copy_id, true, result);
+				// the checks above took time (room, file walk, test stops): the
+				// grant is checked again, with no map installed in between,
+				// right before the marker that commits the discard
+				struct grant_gate: public discard_commit_gate {
+					cluster* cl;
+					storage* st;
+					const discard_grant& g;
+					grant_gate(cluster* c, storage* s, const discard_grant& x): cl(c), st(s), g(x) {}
+					void hold() { if (cl != NULL) cl->hold_node_map(); }
+					string recheck() {
+						if (cl == NULL) return "role_unknown";
+						discard_grant_facts f = op_rebuild_resume::gather_facts(cl, st, true);
+						f.now_ms = discard_grant_now_ms();
+						return check_discard_grant(g, f, false);
+					}
+					void release() { if (cl != NULL) cl->release_node_map(); }
+				} gate(this->_cluster, this->_storage, grant);
+				rdb->discard_copy(rid, "discard-before-copy", grant.copy_id, true, result, &gate);
 				if (!this->_test_hold("FLARE_TEST_DISCARD_AFTER_WIPE_HOLD_FILE", "redundant discard after the wipe")) {
 					return -1;
 				}

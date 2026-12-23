@@ -109,6 +109,24 @@ inline std::string check_discard_grant(const discard_grant& g, const discard_gra
 }
 
 /**
+ *	The last check of a discard, made atomic with its commit point (the
+ *	copy.discarded marker): hold() keeps out whatever could make the grant
+ *	stale (a new node map: another copy lost, this node promoted), recheck()
+ *	re-checks every binding of the grant under it ("" = still holds, else
+ *	the reason), and release() lets maps in again once the marker is durable
+ *	(or nothing was written). From the marker on, the copy is discarded and
+ *	not promotable whatever happens; before it, nothing is deleted. The
+ *	checks before hold() (capacity, file walk, test stops) take time and
+ *	do not count.
+ */
+struct discard_commit_gate {
+	virtual ~discard_commit_gate() {}
+	virtual void hold() = 0;
+	virtual std::string recheck() = 0;
+	virtual void release() = 0;
+};
+
+/**
  *	Slack kept back for what the wipe-and-reopen itself takes (a new empty DB:
  *	WAL, manifest, memtable): the room the discard is expected to free is not
  *	counted to the last byte.

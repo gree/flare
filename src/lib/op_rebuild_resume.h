@@ -45,7 +45,8 @@ public:
 	op_rebuild_resume(shared_connection c, cluster* cl, storage* st);
 	virtual ~op_rebuild_resume();
 	// the facts the grant is checked against, read now (cl may be NULL = role unknown)
-	static discard_grant_facts gather_facts(cluster* cl, storage* st);
+	// map_held: the caller holds the node map (cluster::hold_node_map)
+	static discard_grant_facts gather_facts(cluster* cl, storage* st, bool map_held = false);
 
 protected:
 	virtual int _parse_text_server_parameters();

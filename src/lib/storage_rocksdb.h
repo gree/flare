@@ -1641,8 +1641,11 @@ public:
 	// between the two records). discard-before-copy needs `may_discard_live`
 	// (the caller checked this node is neither a master nor an Active slave). `result` is one of
 	// applied, already:<recorded>, refused:<reason>. 0 = answered.
+	// `gate` (discard-before-copy): held from its recheck until the
+	// copy.discarded marker is durable; a recheck that fails refuses with
+	// its reason and nothing is written or deleted.
 	int discard_copy(const string& request_id, const string& operation, const string& copy_id,
-		bool may_discard_live, string& result);
+		bool may_discard_live, string& result, discard_commit_gate* gate = NULL);
 	static const char* const kApprovalsFile;
 	uint64_t get_staged_switched();
 	uint64_t get_staged_abandoned();

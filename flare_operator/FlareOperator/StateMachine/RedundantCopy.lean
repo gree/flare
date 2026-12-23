@@ -63,10 +63,29 @@ structure Facts where
   /-- nodes that may be promoted: a handover or node-move successor, a pinned
       successor, the copy a person chose to keep -/
   candidates : List String
+  /-- flared's `rebuild_attempt` (the grant is bound to it; none = not reported) -/
+  attempt : Option Nat := none
+  /-- the master's pod is Ready, not Terminating, and its stats were read -/
+  masterOk : Bool := false
+  /-- a handover / promotion / node move of this partition is open, or a
+      redundant discard of another copy of it is in flight: the discard and a
+      promotion of one partition never run together -/
+  partitionBusy : Bool := true
+  /-- flared's `rocksdb_switch_unresolved` (an unresolved switch intent can
+      mean the old copy is the one to roll back to; none = not reported) -/
+  switchUnresolved : Option Nat := none
+  /-- this node was the partition's master before (the map's `lastMasterOf`, or
+      a handover entry's old master): after an UNPLANNED switch its copy can
+      hold an acknowledged tail the new history lacks -/
+  formerMaster : Bool := false
+  /-- its own `rocksdb_master_id` / `rocksdb_source_epoch` are the master's
+      (NodeMove.sameHistoryOf): then there is no divergent tail. Branched or
+      unknown = false = protected -/
+  ownSameHistory : Bool := false
   deriving Repr, Inhabited
 
 inductive Verdict where
-  | grant (podUid copyId : String) (version : Nat)
+  | grant (podUid copyId : String) (version attempt : Nat)
   | keep (why : String)
   deriving Repr, BEq
 
@@ -95,8 +114,17 @@ def qualifies (st : FlareClusterState) (p : Int) (master : String) (f : Facts) (
         | some n => n.role == FlareRole.Slave && n.state == FlareState.Active && n.partition == p
         | none => false)
 
-/-- May the node's copy be discarded? -/
-def grantable (st : FlareClusterState) (f : Facts) : Bool :=
+/-- The checks made right before a grant, beside the map's: the master is
+    healthy, nothing else of the partition is moving, the attempt and the
+    unresolved-switch state are reported (and clear), and a former master is
+    discarded only when its history is the master's (an unplanned switch's
+    old master, branched or unknown, is protected). -/
+def guardsOk (f : Facts) : Bool :=
+  f.masterOk && !f.partitionBusy && f.attempt.isSome && f.switchUnresolved == some 0
+    && (!f.formerMaster || f.ownSameHistory)
+
+/-- The map's conditions for a discard. -/
+def grantableCore (st : FlareClusterState) (f : Facts) : Bool :=
   match st.lookupNode f.key with
   | none => false
   | some n =>
@@ -108,6 +136,10 @@ def grantable (st : FlareClusterState) (f : Facts) : Bool :=
     && validToken f.podUid && validToken f.copyId
     && f.consistent == some 1 && f.quarantined == some 0
     && f.flaredMapVersion == some st.nodeMapVersion
+
+/-- May the node's copy be discarded? -/
+def grantable (st : FlareClusterState) (f : Facts) : Bool :=
+  grantableCore st f && guardsOk f
 
 /-- The first reason a copy is kept (for the log). -/
 def why (st : FlareClusterState) (f : Facts) : String :=
@@ -126,6 +158,12 @@ def why (st : FlareClusterState) (f : Facts) : String :=
         else if f.consistent != some 1 then "its copy identity is not reported consistent"
         else if f.quarantined != some 0 then "its copy is quarantined or not reported"
         else if f.flaredMapVersion != some st.nodeMapVersion then "the node's map version differs from the operator's"
+        else if !f.masterOk then "the master is not Ready, is terminating, or its stats could not be read"
+        else if f.partitionBusy then "a handover, promotion or node move of the partition is open, or a discard in it is in flight"
+        else if f.attempt.isNone then "its rebuild attempt is not reported"
+        else if f.switchUnresolved != some 0 then "its copy switch is unresolved or not reported (the old copy may be the one to roll back to)"
+        else if f.formerMaster && !f.ownSameHistory then
+          "it was the partition's master and its history is not the master's (an unplanned switch's old master may hold an acknowledged tail; branched or unknown is protected)"
         else if !(f.others.any (qualifies st n.partition mk f)) then
           if f.others.any (fun o => o.key != f.key && o.key != mk && o.active && o.sameHistory && !evidenceOk o) then
             "the other Active slave's copy identity, quarantine state or the master's dropped/failed counters for it are not reported, or not zero"
@@ -133,7 +171,7 @@ def why (st : FlareClusterState) (f : Facts) : String :=
         else "kept"
 
 def decide (st : FlareClusterState) (f : Facts) : Verdict :=
-  if grantable st f then .grant f.podUid f.copyId st.nodeMapVersion else .keep (why st f)
+  if grantable st f then .grant f.podUid f.copyId st.nodeMapVersion (f.attempt.getD 0) else .keep (why st f)
 
 private theorem role_beq (a b : FlareRole) (h : (a == b) = true) : a = b := by
   revert h; cases a <;> cases b <;> decide
@@ -144,17 +182,21 @@ private theorem state_beq (a b : FlareState) (h : (a == b) = true) : a = b := by
 /-- A grant means: the key's node is a slave of a partition with an Active
     master other than itself, and another slave, neither the key nor the
     master, Active in the map with the master's history, holds the data. -/
-theorem grant_has_master_and_another_copy (st : FlareClusterState) (f : Facts) (u c : String) (v : Nat)
-    (h : decide st f = .grant u c v) :
+theorem grant_has_master_and_another_copy (st : FlareClusterState) (f : Facts) (u c : String) (v a : Nat)
+    (h : decide st f = .grant u c v a) :
     ∃ n mk, st.lookupNode f.key = some n ∧ n.role = FlareRole.Slave ∧ masterOf st n.partition = some mk ∧ mk ≠ f.key
       ∧ ∃ o ∈ f.others, o.key ≠ f.key ∧ o.key ≠ mk ∧ o.sameHistory = true ∧ o.active = true
         ∧ ∃ m, st.lookupNode o.key = some m ∧ m.role = FlareRole.Slave ∧ m.state = FlareState.Active ∧ m.partition = n.partition := by
-  have hg : grantable st f = true := by
+  have hg0 : grantable st f = true := by
     unfold decide at h
     split at h
     · assumption
     · cases h
-  unfold grantable at hg
+  have hg : grantableCore st f = true := by
+    unfold grantable at hg0
+    simp only [Bool.and_eq_true] at hg0
+    exact hg0.1
+  unfold grantableCore at hg
   cases hn : st.lookupNode f.key with
   | none => simp [hn] at hg
   | some n =>
@@ -173,15 +215,19 @@ theorem grant_has_master_and_another_copy (st : FlareClusterState) (f : Facts) (
         exact ⟨mk, rfl, role_beq _ _ hr, rfl, hmk, o, ho, hk1, hk2, hsame, hact, m, hlk, role_beq _ _ hmr, state_beq _ _ hms, hmp⟩
 
 /-- A grant never names the master or a promotion candidate. -/
-theorem grant_is_not_master_or_candidate (st : FlareClusterState) (f : Facts) (u c : String) (v : Nat)
-    (h : decide st f = .grant u c v) :
+theorem grant_is_not_master_or_candidate (st : FlareClusterState) (f : Facts) (u c : String) (v a : Nat)
+    (h : decide st f = .grant u c v a) :
     f.candidates.contains f.key = false ∧ ∀ n, st.lookupNode f.key = some n → n.role ≠ FlareRole.Master := by
-  have hg : grantable st f = true := by
+  have hg0 : grantable st f = true := by
     unfold decide at h
     split at h
     · assumption
     · cases h
-  unfold grantable at hg
+  have hg : grantableCore st f = true := by
+    unfold grantable at hg0
+    simp only [Bool.and_eq_true] at hg0
+    exact hg0.1
+  unfold grantableCore at hg
   cases hn : st.lookupNode f.key with
   | none => simp [hn] at hg
   | some n =>
@@ -197,8 +243,8 @@ theorem grant_is_not_master_or_candidate (st : FlareClusterState) (f : Facts) (u
       cases hmaster
 
 /-- The grant carries the flared's own version and copy, as read. -/
-theorem grant_carries_the_read_copy (st : FlareClusterState) (f : Facts) (u c : String) (v : Nat)
-    (h : decide st f = .grant u c v) : u = f.podUid ∧ c = f.copyId ∧ v = st.nodeMapVersion := by
+theorem grant_carries_the_read_copy (st : FlareClusterState) (f : Facts) (u c : String) (v a : Nat)
+    (h : decide st f = .grant u c v a) : u = f.podUid ∧ c = f.copyId ∧ v = st.nodeMapVersion := by
   unfold decide at h
   split at h
   · cases h; exact ⟨rfl, rfl, rfl⟩

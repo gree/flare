@@ -421,7 +421,10 @@ protected:
 	// resumes it (rebuild_resume) when a slot is free; in_flight = a staged
 	// copy, catch-up or switch is running right now
 	bool _rebuild_parked = false;
-	discard_grant _discard_grant;
+	discard_grant_slot _discard_grant;
+	uint64_t _rebuild_attempt = 0;
+	bool _awaiting_verdict = false;
+	bool _verdict_released = false;
 	uint64_t _redundant_discards = 0;
 	bool _rebuild_in_flight = false;
 	// design §9 / decision 2026-10-07 item 4: measured peaks, so the reserve
@@ -1587,6 +1590,15 @@ public:
 	void set_discard_grant(const discard_grant& g);
 	bool take_discard_grant(discard_grant& g);
 	void clear_discard_grant();
+	// the staged-rebuild attempt counter (a grant is bound to it) and the
+	// operator-verdict wait before the first capacity check of an attempt
+	uint64_t get_rebuild_attempt();
+	void note_rebuild_attempt_started();
+	void begin_verdict_wait();
+	void end_verdict_wait();
+	bool is_awaiting_verdict();
+	bool is_verdict_released();
+	bool has_discard_grant();
 	bool is_copy_discarded();
 	uint64_t get_redundant_discards();
 	void note_redundant_discard();

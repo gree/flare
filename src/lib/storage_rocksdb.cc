@@ -1824,7 +1824,8 @@ bool storage_rocksdb::resume_rebuild() {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	const bool was = this->_rebuild_parked;
 	this->_rebuild_parked = false;
-	this->_discard_grant = discard_grant();		// a plain resume carries no discard
+	this->_discard_grant.clear();		// a plain resume carries no discard
+	this->_verdict_released = true;		// ... and ends the wait for the operator's verdict
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 	if (was) {
 		log_notice("staged rebuild RESUMED by the operator (a slot is free); the next attempt re-checks capacity, source and copy identity", 0);
@@ -1834,25 +1835,74 @@ bool storage_rocksdb::resume_rebuild() {
 
 void storage_rocksdb::set_discard_grant(const discard_grant& g) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	this->_discard_grant = g;
+	discard_grant stamped = g;
+	stamped.issued_ms = discard_grant_now_ms();
+	this->_discard_grant.set(stamped);
 	this->_rebuild_parked = false;
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
-	log_notice("staged rebuild RESUMED by the operator WITH a discard grant for copy %s (map version %llu): the live copy is discarded only if the rebuild still does not fit and every binding still holds",
-		g.copy_id.c_str(), (unsigned long long)g.map_version);
+	log_notice("staged rebuild RESUMED by the operator WITH a discard grant for copy %s (map version %llu, attempt %llu): the live copy is discarded before the copy is received, once, only if 1x + reserve fits and every binding still holds",
+		g.copy_id.c_str(), (unsigned long long)g.map_version, (unsigned long long)g.attempt);
 }
 
 bool storage_rocksdb::take_discard_grant(discard_grant& g) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	g = this->_discard_grant;
-	this->_discard_grant = discard_grant();
+	const bool had = this->_discard_grant.take(g);
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
-	return !g.empty();
+	return had;
 }
 
 void storage_rocksdb::clear_discard_grant() {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	this->_discard_grant = discard_grant();
+	this->_discard_grant.clear();
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+bool storage_rocksdb::has_discard_grant() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = !this->_discard_grant.held.empty();
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
+}
+
+uint64_t storage_rocksdb::get_rebuild_attempt() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const uint64_t n = this->_rebuild_attempt;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return n;
+}
+
+void storage_rocksdb::note_rebuild_attempt_started() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_rebuild_attempt++;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::begin_verdict_wait() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_awaiting_verdict = true;
+	this->_verdict_released = false;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::end_verdict_wait() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_awaiting_verdict = false;
+	this->_verdict_released = false;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+bool storage_rocksdb::is_awaiting_verdict() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = this->_awaiting_verdict;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
+}
+
+bool storage_rocksdb::is_verdict_released() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = this->_verdict_released;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
 }
 
 uint64_t storage_rocksdb::get_redundant_discards() {

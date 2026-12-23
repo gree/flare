@@ -186,40 +186,78 @@ SAFETY-TODO.md.
     pf-dev turned it on 2026-11-06 (moc2-k8s #10384).
 - **Promotion.** The successor is the reachable slave with the newest data
   (requirement 4). An empty copy or one being rebuilt is never promoted.
-- **Copies are kept until replaced.** A copy is not removed before a copy
-  that replaces it exists (copy retention / copy protection). flared sees only
-  its own copy, so on its own it never discards one: a rebuild receives the
-  new copy beside the old one and switches when it is complete. That needs
-  room for two copies; without it the rebuild parks
-  (`rebuild_blocked=no_space`) and keeps the old copy.
-- **A redundant copy is discarded on the operator's word** (user decision,
-  2026-11-10). A copy that serves nothing — a proxy's, or that of a slave
-  waiting for or parked in a rebuild — is useless while its partition has a
-  master and at least one Active slave of the master's current history on
-  another Pod. Then the operator tells that node it may discard its copy, and
-  the node discards it before it rebuilds, so the rebuild needs room for one
-  copy.
+- **Copies are kept until replaced — unless they are redundant.** A copy is
+  not removed before a copy that replaces it exists (copy retention / copy
+  protection). flared sees only its own copy, so on its own it never discards
+  one: a rebuild receives the new copy beside the old one and switches when it
+  is complete. That needs room for two copies; without it the rebuild parks
+  (`rebuild_blocked=no_space`) and keeps the old copy. The one exception is a
+  copy the operator calls redundant (next item), which is the default case
+  for a slave that is rebuilt while the partition has other healthy copies.
+- **A redundant copy is discarded on the operator's word, before the rebuild
+  starts** (user decision 2026-11-10; made the default 2026-12-23: "the
+  backup is conditional"). A copy that serves nothing — a proxy's, or that of
+  a slave waiting for or parked in a rebuild — is useless while its partition
+  has a master and at least one Active slave of the master's current history
+  on another Pod. Then the operator tells that node it may discard its copy,
+  and the node discards it **before its first rebuild attempt, whatever the
+  free room**, so a rebuild needs room for one copy plus the reserve
+  (`rebuildReserveBytes`), not two. There is no `no_space` park and no
+  resume wait on this path.
+  - **How.** A node about to rebuild a copy it holds waits up to 30 s
+    (`FLARE_REBUILD_VERDICT_WAIT_SEC`, 0 = don't wait) at its first capacity
+    check, reporting `rebuild_awaiting_verdict 1`. The operator reads the
+    master and the other copy fresh and sends either
+    `rebuild_resume discard <uid> <copy-id> <map-version> <attempt>` or a plain
+    `rebuild_resume` (keep: the rebuild goes on as before, 2x, else it parks).
+    No word within the wait = keep. The same decision serves a rebuild parked
+    on `no_space`.
   - **Kept otherwise.** When only the master is left, or the partition has
     no master, a proxy's copy can be the last data: a masterless partition
     gets its new master from a node that holds data, a proxy included,
     before an empty one.
   - **Never discarded by this rule.** The master's copy, a promotion
-    candidate, and quarantined or retained copies (those need a
-    `FlareCopyDiscardApproval`).
-  - **Bound to what was checked.** The permission names the Pod (UID), its
-    copy and the node_map version it was judged under. The node refuses it
-    if any of them changed, and the operator checks the condition again
-    before each grant.
+    candidate, quarantined or retained copies (those need a
+    `FlareCopyDiscardApproval`; retained also go by §8), a copy whose switch
+    intent is unresolved (the old copy may be the one to roll back to), and
+    **the old master of an unplanned switch**: a node that was the
+    partition's master and whose history is not the master's (branched or
+    unknown) can hold an acknowledged tail the new history lacks, so it is
+    kept until a person approves its discard. (The tail is still lost to the
+    partition, as asynchronous replication allows; that is not a licence to
+    wipe the only place it exists.) The old master of a planned switch
+    carries the master's history and is covered by the rule; the plan is to
+    try a WAL catch-up first and rebuild only when that is settled.
+  - **Checked right before the discard.** The operator reads the master and
+    the other Active slave again (healthy and not terminating, same history
+    and master id, following in step, no drops or failures, another Pod UID)
+    for each grant, and no handover, promotion or node move of the partition
+    is open. At most one discard runs in a partition, and the operator
+    defers a promotion of that partition while it does (at most 70 s).
+  - **Bound to what was checked.** The grant names the Pod (UID), its copy,
+    the node_map version and the rebuild attempt it was judged under. It is
+    short-lived (60 s from its arrival) and used once. The node refuses it if
+    any of them changed or it is old, and checks all of them again right
+    before it deletes anything. An unknown value is a refusal.
+  - **Room first.** flared discards only if one copy plus the reserve fits in
+    what is free plus the copy's own bytes. If it does not fit, nothing is
+    discarded and the rebuild stops and notifies (`rebuild_blocked=no_space`).
+    Only the room for the new copy in the data area of the eligible receiver
+    is reduced: WAL and compaction headroom (the reserve) stay, and a
+    non-eligible node still needs 2x or stops with a notice.
+  - **Crash safety.** `copy.discarded` is written before the wipe, so a crash
+    finishes the wipe, and the emptied copy is never promotable until a
+    verified copy is switched in. The discard is one-shot per request id
+    (`redundant:<copy>:<map-version>:<attempt>`).
+  - Off switch: `FLARE_OPERATOR_REDUNDANT_COPY_DISCARD=off` (also 0 / false)
+    restores the old behaviour (2x, park on `no_space`, no discard).
   - Background: on pf-dev (2026-11-05 and 2026-11-10, rc70 and rc71 rolls)
     a replica rebuilt from the master that was about to hand over kept a
     5 GB copy of the old history in an 8 GiB tmpfs. Its rebuild needed
     7.4 GB, parked on `no_space`, and stayed parked until the Pod was
     deleted by hand, while the master and another slave held all the data.
-  - Status: implemented (flare-redundant-copy-discard). The operator decides
-    it for a rebuild parked on `no_space` (`FLARE_OPERATOR_REDUNDANT_COPY_DISCARD=off`
-    turns it off); flared writes `copy.discarded` before it wipes, so a crash
-    finishes the wipe and the emptied copy is never promotable until a
-    verified copy is switched in.
+  - Status: implemented (flare-redundant-copy-discard; default before the
+    first rebuild: flare-redundant-discard-default).
 - **Planned master switches are ordered handovers.** Any switch the operator
   starts on a reachable master (Pod delete, rolling update, drain, cordon)
   loses no acknowledged write and returns no error; a write that arrives

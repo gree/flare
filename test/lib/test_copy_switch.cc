@@ -171,6 +171,8 @@ namespace test_copy_switch {
 		f.role_known = true;
 		f.serving_or_master = false;
 		f.parked_no_space = true;
+		f.rebuild_attempt = 4;
+		f.now_ms = 1000 + 10;
 		return f;
 	}
 	static discard_grant make_grant() {
@@ -178,6 +180,9 @@ namespace test_copy_switch {
 		g.pod_uid = "uid-1";
 		g.copy_id = "C:1";
 		g.map_version = 9;
+		g.attempt = 4;
+		g.attempt_given = true;
+		g.issued_ms = 1000;
 		return g;
 	}
 
@@ -210,8 +215,62 @@ namespace test_copy_switch {
 		cut_assert_equal_string("switch_unresolved", check_discard_grant(g, f, true).c_str());
 		// parked-for-room is checked when the grant arrives, not when it is used
 		f = grant_facts(); f.parked_no_space = false;
-		cut_assert_equal_string("not_parked_no_space", check_discard_grant(g, f, true).c_str());
+		cut_assert_equal_string("not_waiting_for_verdict", check_discard_grant(g, f, true).c_str());
 		cut_assert_equal_string("", check_discard_grant(g, f, false).c_str());
+		// waiting for the operator's verdict before the first capacity check is enough too
+		f.awaiting_verdict = true;
+		cut_assert_equal_string("", check_discard_grant(g, f, true).c_str());
+	}
+
+	void test_discard_grant_is_bound_to_the_attempt() {
+		discard_grant g = make_grant();
+		discard_grant_facts f = grant_facts();
+		f.rebuild_attempt = 5;
+		cut_assert_equal_string("attempt_changed", check_discard_grant(g, f, true).c_str());
+		cut_assert_equal_string("attempt_changed", check_discard_grant(g, f, false).c_str());
+		f = grant_facts(); g.attempt_given = false;
+		cut_assert_equal_string("attempt_missing", check_discard_grant(g, f, true).c_str());
+	}
+
+	void test_discard_grant_expires_and_is_stamped() {
+		discard_grant g = make_grant();
+		discard_grant_facts f = grant_facts();
+		f.now_ms = g.issued_ms + kDiscardGrantTtlMs;
+		cut_assert_equal_string("", check_discard_grant(g, f, false).c_str());
+		f.now_ms = g.issued_ms + kDiscardGrantTtlMs + 1;
+		cut_assert_equal_string("expired", check_discard_grant(g, f, false).c_str());
+		f = grant_facts(); g.issued_ms = 0;
+		cut_assert_equal_string("expired", check_discard_grant(g, f, false).c_str());
+		g = make_grant(); f.now_ms = g.issued_ms - 1;
+		cut_assert_equal_string("expired", check_discard_grant(g, f, false).c_str());
+		// at arrival the age is not judged (it is stamped then)
+		g = make_grant(); f = grant_facts(); f.now_ms = g.issued_ms + 10 * kDiscardGrantTtlMs;
+		cut_assert_equal_string("", check_discard_grant(g, f, true).c_str());
+	}
+
+	void test_discard_grant_is_used_once() {
+		discard_grant_slot slot;
+		discard_grant out;
+		cut_assert_false(slot.take(out));
+		slot.set(make_grant());
+		cut_assert_true(slot.take(out));
+		cut_assert_equal_string("C:1", out.copy_id.c_str());
+		cut_assert_false(slot.take(out));		// the second take finds nothing
+		slot.set(make_grant());
+		slot.clear();
+		cut_assert_false(slot.take(out));
+		// a newer grant replaces the older one
+		discard_grant a = make_grant(); a.attempt = 1;
+		discard_grant b = make_grant(); b.attempt = 2;
+		slot.set(a); slot.set(b);
+		cut_assert_true(slot.take(out));
+		cut_assert_equal_int(2, static_cast<int>(out.attempt));
+	}
+
+	void test_discard_grant_room_is_one_copy_plus_reserve() {
+		// need = source 100 + reserve 20; room after the discard = free + the live copy
+		cut_assert_true(discard_makes_room(120, 20, 100));
+		cut_assert_false(discard_makes_room(121, 20, 100));
 	}
 
 	void test_discard_makes_room_counts_the_live_copy() {

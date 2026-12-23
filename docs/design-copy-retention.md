@@ -259,6 +259,24 @@ intent があるとき、intent の旧 ID を O、新 ID を N とする。L・R
     制御で flared 自身の再構築も数えられる（例外を見つけたら列挙する）。
   - 初期構築（空クラスタ）は上限の対象外にするかを、実装時に明記する（データが
     ない段階の直列化は不要）。
+### 10.1 冗長なコピーは作り直しの前に捨てる（既定、2026-12-23）
+
+- 作り直しの前に旧コピーを捨てるのを既定にする（`docs/spec.md`「A redundant copy is
+  discarded on the operator's word」）。冗長の判定：master と、別 Pod UID の同じ履歴の
+  Active slave がいる（健全・追従・終了中でない）。対象外：master・昇格候補・retained・
+  quarantine・未解決 intent の copy・**計画外切替の旧 master（新履歴でない・不明）**。
+- flared は最初の容量判定の前に最大 30 秒（`FLARE_REBUILD_VERDICT_WAIT_SEC`）operator の
+  verdict を待つ（stats `rebuild_awaiting_verdict`）。operator は grant
+  （`rebuild_resume discard <uid> <copy> <map版> <attempt>`）か plain の `rebuild_resume` を返す。
+  無応答は plain と同じ（2 倍で受け、足りなければ park）。
+- grant は UID・copy・map 版・attempt（`rebuild_attempt`、容量判定を通った作り直しごとに +1）に
+  束縛し、60 秒で失効、一回限り。使う直前に flared が全部を再確認し、1 倍＋予約が収まらなければ
+  捨てずに停止・通知する。破棄は `copy.discarded` → wipe → 検証済みコピーの切替まで昇格不可。
+- operator は partition ごとに破棄を 1 つに限り、その間その partition の昇格を延期する（最大 70 秒）。
+  grant の直前に master と他の 1 台を読み直し、handover・node move が開いていれば出さない。
+- 容量：削るのは適格な受け手のデータ領域（旧コピー分）だけ。予約（WAL・compaction）と、
+  非適格時の「2 倍か停止・通知」は残す。no_space で park した後の経路も同じ判定・同じ grant。
+
 - 隔離中・再構築停止中のノードを昇格候補から外す。アラートを出す。
 - release／re-seat 時の再確認は維持する（実装済み）。
 

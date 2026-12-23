@@ -220,10 +220,11 @@ def checkRedundantCopy (ctx : Ctx) : IO Unit := do
       consistent := some 1, quarantined := some 0, dropped := some 0, failed := some 0, followOk := true }
   let f : Facts :=
     { key := "s1:1", podUid := "U1", copyId := "c-1:1", flaredMapVersion := some 9, consistent := some 1, quarantined := some 0,
-      others := [other], candidates := [] }
+      others := [other], candidates := [], attempt := some 4, masterOk := true, partitionBusy := false,
+      switchUnresolved := some 0, formerMaster := false, ownSameHistory := true }
   let kept := fun (v : Verdict) => match v with | .keep _ => true | _ => false
   check ctx "redundant copy: the master and an Active same-history slave on another pod → grant, bound to the pod, copy and map version"
-    (decide st f == .grant "U1" "c-1:1" 9)
+    (decide st f == .grant "U1" "c-1:1" 9 4)
   check ctx "redundant copy: only the master is left (no other Active copy) → keep"
     (kept (decide st { f with others := [] }) && kept (decide st { f with others := [{ other with key := "m:1" }] }))
   check ctx "redundant copy: a masterless partition keeps the copy (it may be the last data)"
@@ -251,7 +252,7 @@ def checkRedundantCopy (ctx : Ctx) : IO Unit := do
       && kept (decide st { f with copyId := "c-1:1; rm -rf /" }) && kept (decide st { f with copyId := "a b" }))
   check ctx "redundant copy: flared's map version must equal the operator's (stale, missing → keep)"
     (kept (decide st { f with flaredMapVersion := some 8 }) && kept (decide st { f with flaredMapVersion := none })
-      && decide { st with nodeMapVersion := 10 } { f with flaredMapVersion := some 10 } == .grant "U1" "c-1:1" 10)
+      && decide { st with nodeMapVersion := 10 } { f with flaredMapVersion := some 10 } == .grant "U1" "c-1:1" 10 4)
   check ctx "redundant copy: missing telemetry of the other copy fails closed (its identity / quarantine not reported, the master's dropped / failed counters for it not reported) → keep"
     (kept (decide st { f with others := [{ other with consistent := none }] })
       && kept (decide st { f with others := [{ other with consistent := some 0 }] })
@@ -263,13 +264,34 @@ def checkRedundantCopy (ctx : Ctx) : IO Unit := do
   check ctx "redundant copy: no baseline — drops counted before the operator looked (or before it restarted) still keep the copy; only zero since the master's flared started grants"
     (kept (decide st { f with others := [{ other with dropped := some 27, failed := some 0 }] })
       && kept (decide st { f with others := [{ other with dropped := some 0, failed := some 454 }] })
-      && decide st { f with others := [{ other with dropped := some 0, failed := some 0 }] } == .grant "U1" "c-1:1" 9)
+      && decide st { f with others := [{ other with dropped := some 0, failed := some 0 }] } == .grant "U1" "c-1:1" 9 4)
   check ctx "redundant copy: one clean copy among others grants; a clean copy that is not Active does not"
-    (decide st { f with others := [{ other with failed := some 1 }, { other with key := "s2:1" }] } == .grant "U1" "c-1:1" 9
+    (decide st { f with others := [{ other with failed := some 1 }, { other with key := "s2:1" }] } == .grant "U1" "c-1:1" 9 4
       && kept (decide st { f with others := [{ other with active := false }] }))
   check ctx "redundant copy: the keep reason names the missing or non-zero evidence"
     (match decide st { f with others := [{ other with failed := none }] } with
      | .keep w => (w.splitOn "not reported").length > 1 | _ => false)
+  check ctx "redundant copy: the grant carries the attempt flared reported; an unreported attempt keeps the copy"
+    (decide st { f with attempt := some 7 } == .grant "U1" "c-1:1" 9 7 && kept (decide st { f with attempt := none }))
+  check ctx "redundant copy: a master that is not healthy (not Ready, terminating, stats unread) keeps the copy"
+    (kept (decide st { f with masterOk := false }))
+  check ctx "redundant copy: a partition with a handover, promotion, node move or another discard in flight keeps the copy (exclusive per partition)"
+    (kept (decide st { f with partitionBusy := true }))
+  check ctx "redundant copy: an unresolved copy switch (or one not reported) keeps the copy"
+    (kept (decide st { f with switchUnresolved := some 1 }) && kept (decide st { f with switchUnresolved := none }))
+  check ctx "redundant copy: a former master of the partition is discarded only with the master's history; branched or unknown history (an unplanned switch) is protected"
+    (kept (decide st { f with formerMaster := true, ownSameHistory := false })
+      && decide st { f with formerMaster := true, ownSameHistory := true } == .grant "U1" "c-1:1" 9 4
+      && decide st { f with formerMaster := false, ownSameHistory := false } == .grant "U1" "c-1:1" 9 4)
+  check ctx "redundant copy: the only other copy being the master itself or a slave that is not Active (no second copy) keeps the copy"
+    (kept (decide st { f with others := [{ other with active := false }, { other with key := "m:1" }] }))
+  check ctx "redundant copy: a keep names the guard that failed"
+    ((match decide st { f with partitionBusy := true } with | .keep w => (w.splitOn "open").length > 1 | _ => false)
+      && (match decide st { f with formerMaster := true, ownSameHistory := false } with | .keep w => (w.splitOn "unplanned").length > 1 | _ => false)
+      && (match decide st { f with switchUnresolved := some 1 } with | .keep w => (w.splitOn "unresolved").length > 1 | _ => false))
+  -- the early path: a node that was never parked but rebuilds the first time is judged the same way
+  check ctx "redundant copy: the early verdict (before the first rebuild) is the same decision as the parked one"
+    (decide st f == .grant "U1" "c-1:1" 9 4)
   check ctx "redundant copy: a keep names why (logged only when it changes)"
     (match decide st { f with others := [] } with | .keep w => w.length > 0 | _ => false)
 

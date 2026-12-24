@@ -2869,17 +2869,21 @@ void cluster::reset_read_source(const string& reason) {
 }
 
 bool cluster::get_own_assignment(role& r, state& st, int& partition) {
-	bool found = false;
 	pthread_rwlock_rdlock(&this->_mutex_node_map);
-	node_map::iterator me = this->_node_map.find(this->_node_key);
-	if (me != this->_node_map.end()) {
-		r = me->second.node_role;
-		st = me->second.node_state;
-		partition = me->second.node_partition;
-		found = true;
-	}
+	const bool found = this->get_own_assignment_held(r, st, partition);
 	pthread_rwlock_unlock(&this->_mutex_node_map);
 	return found;
+}
+
+bool cluster::get_own_assignment_held(role& r, state& st, int& partition) {
+	node_map::iterator me = this->_node_map.find(this->_node_key);
+	if (me == this->_node_map.end()) {
+		return false;
+	}
+	r = me->second.node_role;
+	st = me->second.node_state;
+	partition = me->second.node_partition;
+	return true;
 }
 
 bool cluster::is_rebuild_pending_here(storage* st) {

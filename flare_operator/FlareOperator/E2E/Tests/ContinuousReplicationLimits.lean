@@ -1525,14 +1525,74 @@ private def redundantDiscardCfg : ClusterConfig := { rebuildTmpfsCfg with
   name := "cont-repl-redundant-discard"
   «namespace» := "flare-cont-repl-redundant-discard"
   replicas := 3
-  debugPod := "debug-cont-repl-redundant-discard" }
+  debugPod := "debug-cont-repl-redundant-discard"
+  -- stop points (on /data, which a restart and the wipe keep) at the redundant
+  -- discard's steps: grant taken / right before the wipe / right after it
+  flaredEnv := rebuildTmpfsCfg.flaredEnv ++ [("FLARE_TEST_DISCARD_GRANT_HOLD_FILE", "/data/hold-grant"),
+                                            ("FLARE_TEST_DISCARD_BEFORE_WIPE_HOLD_FILE", "/data/hold-prewipe"),
+                                            ("FLARE_TEST_DISCARD_AFTER_WIPE_HOLD_FILE", "/data/hold-postwipe")] }
+
+/-- A pod's flared log (the last 20000 lines). -/
+private def redundantPodLog (ns pod : String) : IO String := do
+  match ← kubectl ["logs", "-n", ns, pod, "-c", "flared", "--tail=20000"] with
+  | .ok o => return o
+  | .error _ => return ""
+
+/-- A pod's flared log since a UTC instant (RFC 3339): only this container's lines
+from then on, so a restart between two reads cannot make a count go down or up. -/
+private def redundantPodLogSince (ns pod since : String) : IO String := do
+  match ← kubectl ["logs", "-n", ns, pod, "-c", "flared", "--since-time=" ++ since, "--tail=20000"] with
+  | .ok o => return o
+  | .error _ => return ""
+
+/-- Wait until the partition is whole again for the next test: a master and two
+Active slaves, all holding the master's items. -/
+private def redundantWaitWhole (c : Ctx) (ns : String) : IO Bool :=
+  waitForCondition "the partition is whole again: a master and two Active slaves with the master's items" 900 do
+    let view ← c.nodeView
+    let some mFqdn := findMasterFqdn view 0 | return false
+    let slaves := (view.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+    if slaves.length != 2 then return false
+    let some mIp ← getPodIp (podOf mFqdn) ns | return false
+    let big ← c.currItems mIp
+    for s in slaves do
+      if !(← c.ready s) then return false
+      let some ip ← getPodIp s ns | return false
+      if (← c.currItems ip) < big then return false
+    -- the latest map version has reached every node: a node restarted next
+    -- starts from a settled map (E2E 51318987973: a version still in flight
+    -- is a different test than the one meant)
+    let mut versions : List (Option Nat) := []
+    for pod in (podOf mFqdn) :: slaves do
+      let some ip ← getPodIp pod ns | return false
+      versions := versions ++ [← c.statNat ip "node_map_version"]
+    let some v := versions.head? | return false
+    return v.isSome && versions.all (· == v)
+
+private def redundantCount (log needle : String) : Nat :=
+  ((log.splitOn "\n").filter (containsSubstr · needle)).length
+
+/-- Arm (or release) a stop point on a pod's data volume. -/
+private def redundantHold (ns pod file : String) (on : Bool) : IO (Except String String) :=
+  kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", if on then s!"touch /data/{file}" else s!"rm -f /data/{file}"]
+
+/-- Release a stop point and make sure it is gone: a container in its restart
+    back-off cannot be exec'd into, and a stop file left behind holds the next
+    process forever (E2E 51388959872). Retried until the file is confirmed absent. -/
+private def redundantRelease (ns pod file : String) : IO Bool :=
+  waitForCondition s!"the stop file {file} on {pod} is removed" 300 do
+    match ← kubectl ["exec", "-n", ns, pod, "-c", "flared", "--", "sh", "-c", s!"rm -f /data/{file} && test ! -e /data/{file}"] with
+    | .ok _ => return true
+    | .error _ => return false
 
 def redundantDiscardSuite : TestSuite := {
   name := "continuous-replication-redundant-discard"
   setup := do
     deployCluster redundantDiscardCfg
     discard <| waitClusterSettled redundantDiscardCfg
-  teardown := cleanupCluster redundantDiscardCfg
+  teardown := do
+    discard <| kubectl ["uncordon", kindNode]
+    cleanupCluster redundantDiscardCfg
   onFailure := dumpClusterDiagnostics redundantDiscardCfg.«namespace» s!"app={redundantDiscardCfg.operatorName}"
   tests :=
     let c : Ctx := { cfg := redundantDiscardCfg }
@@ -1548,8 +1608,12 @@ def redundantDiscardSuite : TestSuite := {
         let some mIp ← getPodIp mPod ns | return .fail "no master IP"
         let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the first slave"
         let some s2Ip ← getPodIp s2 ns | return .fail "no IP for the second slave"
-        let big ← c.bulkWriteRandom mIp "rnd" 2400 50000
-        if big < 2400 then return .fail s!"stored {big}/2400 random values"
+        -- 2000 keys x 50000 B: the copy is ~100 MB here and the source reports
+        -- ~200 MB, so 1x + the 128 MiB reserve (~335 MB) fits the 384Mi tmpfs with
+        -- ~35 MB to spare, while the old copy plus 1x + reserve (~435 MB) does not
+        -- (2400 keys gave 375 MB against ~372 MB available: no margin)
+        let big ← c.bulkWriteRandom mIp "rnd" 2000 50000
+        if big < 2000 then return .fail s!"stored {big}/2000 random values"
         for (pod, ip) in [(s1, s1Ip), (s2, s2Ip)] do
           if !(← convergedItems c mIp ip s!"{pod} matches the master") then
             return .fail s!"{pod}: items master={← c.currItems mIp} replica={← c.currItems ip}"
@@ -1606,7 +1670,7 @@ def redundantDiscardSuite : TestSuite := {
         let blocked ← c.statStr s1IpNow "rebuild_blocked"
         let discards ← c.statNat s1IpNow "rebuild_redundant_discards"
         let marker ← c.statNat s1IpNow "rocksdb_copy_discarded"
-        let leftover ← match ← kubectl ["exec", "-n", ns, s1, "--", "sh", "-c", "ls /data/copy.discarded 2>/dev/null | wc -l"] with
+        let leftover ← match ← kubectl ["exec", "-n", ns, s1, "--", "sh", "-c", "ls /data/flare/copy.discarded 2>/dev/null | wc -l"] with
           | .ok o => pure (o.trim.toNat?.getD 99)
           | .error _ => pure 99
         let opLines := ((← c.opLogSince t0).splitOn "\n").filter (containsSubstr · "REDUNDANT COPY DISCARD GRANTED")
@@ -1625,6 +1689,388 @@ def redundantDiscardSuite : TestSuite := {
           if dv != some s!"val_{i}" then
             return .fail s!"discarded_{i} (written while {s1} rebuilt after the discard) is {dv} on {s1} afterwards: the refused forward did not come back through the rebuild"
         if (← masterPodOf c) != some mPod then return .fail "the master moved"
+        return .pass },
+    -- flare-redundant-discard-default: the copy is discarded BEFORE the first
+    -- rebuild — the tmpfs holds one copy plus the reserve, and the rebuild never parks
+    { name := "redundant copy before the first rebuild (default): a replica restarts with its copy; the operator's verdict comes before the first capacity check, flared discards the copy and rebuilds into the room it freed — the replica is NEVER parked on no_space (no park/resume wait); the other slave and the master are untouched"
+      run := do
+        let ns := redundantDiscardCfg.«namespace»
+        -- rebuild the precondition: a failure of an earlier test must not carry over
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal) — an earlier test left it broken"
+        let entries ← c.nodeView
+        let some mFqdn := findMasterFqdn entries 0 | return .fail "no Active P0 master in the operator's map"
+        let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+        let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
+        let mPod := podOf mFqdn
+        let some mIp ← getPodIp mPod ns | return .fail "no master IP"
+        let some s2Ip ← getPodIp s2 ns | return .fail "no IP for the other slave"
+        let big ← c.currItems mIp
+        let s2Items0 ← c.currItems s2Ip
+        let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+        if let .error e ← c.killFlaredIn s1 then return .fail s!"precondition: could not restart flared in {s1}: {e}"
+        -- watched together: parked at any time while it rebuilds?
+        let everParked ← IO.mkRef false
+        let active ← waitForCondition s!"{s1} rebuilds into the room the discard freed: Ready, Slave/Active, the master's items" 900 do
+          if let some ip ← getPodIp s1 ns then
+            if (← c.statNat ip "rebuild_parked") == some 1 || (← c.statStr ip "rebuild_blocked") == some "no_space" then everParked.set true
+          if !(← c.ready s1) then return false
+          let view ← c.nodeView
+          if !(view.any fun e => podOf e.fqdn == s1 && e.role == 1 && e.state == 0) then return false
+          let some ip ← getPodIp s1 ns | return false
+          return (← c.currItems ip) ≥ big
+        -- only the lines this container wrote since t0 (the kill made a new container)
+        let d1 := redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED on the operator's word"
+        let early := ((← c.opLogSince t0).splitOn "\n").any fun l =>
+          containsSubstr l "REDUNDANT COPY DISCARD GRANTED before the first rebuild" && containsSubstr l s1
+        -- the operator never answers KEEP because the restarted node's map version
+        -- has not arrived yet (E2E 51318987973): it holds its word instead
+        let opLines := (← c.opLogSince t0).splitOn "\n"
+        let versionKept := opLines.filter fun l =>
+          containsSubstr l "REDUNDANT COPY KEPT" && containsSubstr l s1 && containsSubstr l "map version"
+        let waitedLines := opLines.filter fun l => containsSubstr l "REDUNDANT COPY WAITING" && containsSubstr l s1
+        IO.eprintln s!"# early grant logged={early}; flared DISCARDED lines since the restart {d1}; ever parked/no_space={← everParked.get}; active={active}; KEPT-on-map-version lines {versionKept.length}; WAITING lines {waitedLines.length} {(waitedLines.head?.getD "").take 200}"
+        if !versionKept.isEmpty then return .fail s!"the operator answered KEEP for {s1} on a map version still in flight: {(versionKept.head?.getD "").take 300}"
+        if !active then return .fail s!"{s1} did not become Slave/Active with the master's items"
+        if !early then return .fail s!"the operator did not grant {s1} the discard before its first rebuild"
+        if d1 == 0 then return .fail s!"{s1} did not discard its copy on the operator's word"
+        if (← everParked.get) then return .fail s!"{s1} was parked on no_space although its redundant copy should have been discarded first"
+        if (← c.currItems s2Ip) < s2Items0 then return .fail s!"the other slave {s2} lost items"
+        if (← masterPodOf c) != some mPod then return .fail "the master moved"
+        return .pass },
+    -- reviewer conditions: a grant is bound to the map version it was judged under
+    { name := "redundant copy: a grant used after the node map changed (a copy of the partition was lost meanwhile) is refused (map_changed) and nothing is discarded — the copy is kept; the rebuild parks or goes on as the old rule says"
+      run := do
+        let ns := redundantDiscardCfg.«namespace»
+        -- rebuild the precondition: a failure of an earlier test must not carry over
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal) — an earlier test left it broken"
+        let entries ← c.nodeView
+        let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+        let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
+        let some s1Ip0 ← getPodIp s1 ns | return .fail "no IP for the replica"
+        let items0 ← c.currItems s1Ip0
+        let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+        if let .error e ← redundantHold ns s1 "hold-grant" true then return .fail s!"arming the grant stop point: {e}"
+        if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
+        let held ← waitForCondition s!"{s1} holds with the grant taken" 300 do
+          return containsSubstr (← redundantPodLog ns s1) "'redundant discard grant use' held by FLARE_TEST_DISCARD_GRANT_HOLD_FILE"
+        if !held then
+          discard <| redundantRelease ns s1 "hold-grant"
+          return .fail "precondition: flared did not stop with the grant taken"
+        -- the other slave goes away: the map changes (version moves) while the grant waits
+        let v0 ← c.statNat s1Ip0 "node_map_version"
+        match ← kubectl ["delete", "pod", s2, "-n", ns, "--wait=false"] with
+        | .error e => discard <| redundantRelease ns s1 "hold-grant"; return .fail s!"could not delete {s2}: {e}"
+        | .ok _ => pure ()
+        let moved ← waitForCondition s!"the operator's map moves on after {s2} went away" 120 do
+          let some ip ← getPodIp s1 ns | return false
+          let v ← c.statNat ip "node_map_version"
+          return v.isSome && v != v0
+        if !(← redundantRelease ns s1 "hold-grant") then return .fail s!"could not remove the stop file hold-grant on {s1}"
+        let refused ← waitForCondition s!"{s1} refuses the grant" 120 do
+          return containsSubstr (← redundantPodLog ns s1) "redundant-copy discard grant NOT used"
+        let log ← redundantPodLog ns s1
+        let d1 := redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED on the operator's word"
+        let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the replica"
+        let items1 ← c.currItems s1Ip
+        let why := ((log.splitOn "\n").filter (containsSubstr · "redundant-copy discard grant NOT used")).getLast?.getD ""
+        IO.eprintln s!"# held={held} moved={moved} refused={refused}; DISCARDED since the restart {d1}; items {items0}→{items1}; {why.trim.take 200}"
+        if !refused then return .fail "flared did not log that it refused the grant"
+        if d1 != 0 then return .fail s!"{s1} discarded its copy on a grant judged under another map version"
+        if items1 < items0 then return .fail s!"{s1}'s copy shrank ({items0}→{items1})"
+        -- let the cluster come back whole for the next test
+        if !(← redundantWaitWhole c ns) then return .fail "the partition did not come back whole (master + 2 Active slaves, items equal) after the refused grant"
+        return .pass },
+    -- review of PR 279 (P1): the grant is checked again at the commit point
+    -- (the copy.discarded marker) with no map installed in between; a grant
+    -- that went stale AFTER its first check (a copy lost and a new map, or its
+    -- 60 s life over) deletes nothing and leaves no marker
+    { name := "redundant copy: a grant that passed its first check but went stale before the commit point (stopped right before the wipe; meanwhile the other slave went away and the map moved on, or the grant outlived its 60 s) is refused at the commit point — no copy.discarded marker, the copy and its items are kept"
+      run := do
+        let ns := redundantDiscardCfg.«namespace»
+        for case_ in ["map_changed", "expired"] do
+          if !(← redundantWaitWhole c ns) then return .fail s!"precondition ({case_}): the partition is not whole (master + 2 Active slaves, items equal)"
+          -- the operator's partition lock of an earlier grant whose node never
+          -- went on (held, then deleted: test 5) lasts its full 70 s, and a
+          -- verdict asked meanwhile is KEEP (partition busy; E2E 51415987712)
+          IO.sleep 75000
+          let entries ← c.nodeView
+          let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+          let [s1, s2] := slaves | return .fail s!"precondition ({case_}): want 2 Active slaves, have {slaves}"
+          let some s1Ip0 ← getPodIp s1 ns | return .fail "no IP for the replica"
+          let items0 ← c.currItems s1Ip0
+          let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+          if let .error e ← redundantHold ns s1 "hold-prewipe" true then return .fail s!"arming the stop before the wipe: {e}"
+          if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
+          -- a container restarted many times waits up to 300 s in back-off before it runs again
+          let held ← waitForCondition s!"{s1} stops right before the wipe with the grant checked once ({case_})" 600 do
+            return containsSubstr (← redundantPodLogSince ns s1 t0) "'redundant discard before the wipe' held"
+          if !held then
+            discard <| redundantRelease ns s1 "hold-prewipe"
+            return .fail s!"precondition ({case_}): flared did not stop right before the wipe"
+          if case_ == "map_changed" then
+            let v0 ← c.statNat s1Ip0 "node_map_version"
+            match ← kubectl ["delete", "pod", s2, "-n", ns, "--wait=false"] with
+            | .error e => discard <| redundantRelease ns s1 "hold-prewipe"; return .fail s!"could not delete {s2}: {e}"
+            | .ok _ => pure ()
+            let moved ← waitForCondition s!"the map moves on after {s2} went away" 120 do
+              let some ip ← getPodIp s1 ns | return false
+              let v ← c.statNat ip "node_map_version"
+              return v.isSome && v != v0
+            if !moved then
+              discard <| redundantRelease ns s1 "hold-prewipe"
+              return .fail s!"precondition: the map version of {s1} did not move after {s2} went away"
+          else
+            -- the grant's life (60 s from its acceptance) runs out while held
+            IO.sleep 65000
+          if !(← redundantRelease ns s1 "hold-prewipe") then return .fail s!"could not remove the stop file hold-prewipe on {s1}"
+          -- the map can also move during the 65 s (E2E 51407928486: the
+          -- expired case was refused as map_changed); either reason is a
+          -- stale grant refused at the commit point. Expiry alone is unit
+          -- tested (test_copy_switch: check_discard_grant "expired").
+          let accepted := if case_ == "map_changed" then ["map_changed"] else ["expired", "map_changed"]
+          let refusedAny := "refused at its commit point ("
+          let refused ← waitForCondition s!"{s1} refuses the stale grant at the commit point ({case_})" 120 do
+            return containsSubstr (← redundantPodLogSince ns s1 t0) refusedAny
+          let logNow ← redundantPodLogSince ns s1 t0
+          let line := ((logNow.splitOn "\n").filter (containsSubstr · refusedAny)).head?.getD ""
+          let reason := (((line.splitOn refusedAny).getD 1 "").splitOn ")").head?.getD ""
+          -- the request of the refused grant: its ledger record ends refused, never applied
+          let rid := ((line.splitOn "copy discard ").getD 1 "").splitOn " " |>.head?.getD ""
+          let ledger ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", s!"grep -F '{rid} ' /data/flare/approvals.log | tail -1"] with
+            | .ok o => pure o.trim
+            | .error e => pure s!"(unreadable: {e})"
+          let leftover ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", "ls /data/flare/copy.discarded 2>/dev/null | wc -l"] with
+            | .ok o => pure (o.trim.toNat?.getD 1)
+            | .error _ => pure 1
+          let d1 := redundantCount logNow "REDUNDANT COPY DISCARDED on the operator's word"
+          let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the replica"
+          let items1 ← c.currItems s1Ip
+          IO.eprintln s!"# {case_}: held={held} refused={refused} reason={reason} rid={rid} ledger='{ledger}' marker files {leftover}; DISCARDED since the restart {d1}; items {items0}→{items1}; {line.trim.take 200}"
+          if !refused then return .fail s!"flared did not refuse the stale grant at the commit point ({case_})"
+          if !accepted.contains reason then return .fail s!"the stale grant was refused for '{reason}', want one of {accepted} ({case_})"
+          if rid.isEmpty || !(ledger.endsWith s!"refused:{reason}") then return .fail s!"the refused request's ledger record is not refused:{reason}: '{ledger}'"
+          if case_ == "map_changed" then
+            -- only the master is left of this history: no new grant can come yet
+            if leftover != 0 then return .fail "a copy.discarded marker was written for a grant refused at the commit point"
+            if d1 != 0 then return .fail s!"{s1} discarded its copy on a grant judged under another map version"
+            if items1 < items0 then return .fail s!"{s1}'s copy shrank ({items0}→{items1})"
+          -- let the cluster come back whole for the next case / test
+          if !(← redundantWaitWhole c ns) then return .fail s!"the partition did not come back whole after the refused grant ({case_})"
+        return .pass },
+    -- reviewer conditions: crashes around the wipe
+    { name := "redundant copy: flared killed right before the wipe keeps the copy (the grant is gone with the process); killed right after the wipe finishes as an emptied, non-promotable copy — in both the replica rebuilds and becomes Active with the master's items, and is never the master"
+      run := do
+        let ns := redundantDiscardCfg.«namespace»
+        let entries ← c.nodeView
+        let some mFqdn := findMasterFqdn entries 0 | return .fail "no Active P0 master in the operator's map"
+        let mPod := podOf mFqdn
+        let some mIp ← getPodIp mPod ns | return .fail "no master IP"
+        let big ← c.currItems mIp
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal)"
+        for (holdFile, marker) in [("hold-prewipe", "'redundant discard before the wipe' held"), ("hold-postwipe", "'redundant discard after the wipe' held")] do
+          let entries ← c.nodeView
+          let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+          let some s1 := slaves.head? | return .fail s!"precondition ({holdFile}): no Active slave"
+          if slaves.length < 2 then return .fail s!"precondition ({holdFile}): want 2 Active slaves, have {slaves}"
+          if let .error e ← redundantHold ns s1 holdFile true then return .fail s!"arming {holdFile}: {e}"
+          let since := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+          if let .error e ← c.killFlaredIn s1 then return .fail s!"could not restart flared in {s1}: {e}"
+          -- a container restarted many times waits up to 300 s in back-off before it runs again
+          let held ← waitForCondition s!"{s1} stops at {holdFile}" 600 do
+            return containsSubstr (← redundantPodLogSince ns s1 since) marker
+          if !held then
+            discard <| redundantRelease ns s1 holdFile
+            return .fail s!"precondition: flared did not stop at {holdFile}"
+          -- the crash at the stop point; the stop file goes before the new process looks at it
+          if !(← redundantRelease ns s1 holdFile) then return .fail s!"could not remove the stop file {holdFile} on {s1}"
+          if let .error e ← c.killFlaredIn s1 then return .fail s!"could not kill flared at {holdFile}: {e}"
+          let becameMaster ← IO.mkRef false
+          let ok ← waitForCondition s!"{s1} rebuilds after the crash at {holdFile}: Ready, Slave/Active, the master's items" 900 do
+            let view ← c.nodeView
+            if view.any (fun e => podOf e.fqdn == s1 && e.role == 0 && e.partition == 0) then becameMaster.set true
+            if !(← c.ready s1) then return false
+            if !(view.any fun e => podOf e.fqdn == s1 && e.role == 1 && e.state == 0) then return false
+            let some ip ← getPodIp s1 ns | return false
+            return (← c.currItems ip) ≥ big
+          IO.eprintln s!"# {holdFile}: held={held} rebuilt={ok} ever master={← becameMaster.get} (since {since})"
+          if !ok then return .fail s!"{s1} did not come back Active with the master's items after the crash at {holdFile}"
+          if (← becameMaster.get) then return .fail s!"{s1} became the master while its copy was being discarded ({holdFile})"
+          if !(← redundantWaitWhole c ns) then return .fail s!"the partition did not come back whole after {holdFile}"
+        if (← masterPodOf c) != some mPod then return .fail "the master moved"
+        return .pass },
+    -- review of PR 279: "master only" (test 1 of the tmpfs suite) and "no
+    -- master" are different conditions. Here the partition loses its master
+    -- while a replica holds a parked copy: that copy may be the last data, so
+    -- it is never granted nor discarded. LAST in the suite: the master and
+    -- the other slave are deleted (tmpfs, their data is gone) and the node
+    -- stays cordoned until the teardown.
+    { name := "redundant copy, no master: a replica parks with its copy (the operator's discard off meanwhile), the other slave is lost and the discard is on again (master only, KEPT), then the master is lost too — while the partition has no master the replica's copy (same copy id, its items) is kept: no grant, no DISCARDED, no copy.discarded marker"
+      run := do
+        let ns := redundantDiscardCfg.«namespace»
+        if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal)"
+        let entries ← c.nodeView
+        let some mFqdn := findMasterFqdn entries 0 | return .fail "no Active P0 master in the operator's map"
+        let mPod := podOf mFqdn
+        let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+        let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
+        -- two of three pods go away for good here: the blast-radius breaker
+        -- would freeze the map (E2E 51464444644). This test is about the
+        -- discard rule, not the breaker: it never trips here
+        if let .error e ← kubectlPatch "flarecluster" redundantDiscardCfg.name ns "{\"spec\":{\"circuitBreaker\":{\"minUnavailableToTrip\":4}}}" then
+          return .fail s!"could not raise the breaker's trip count: {e}"
+        -- the operator's discard is switched (the operator rolls) and waited for
+        let setDiscard (arg : String) : IO Bool := do
+          match ← kubectl ["set", "env", s!"deployment/{redundantDiscardCfg.operatorName}", "-n", ns, arg] with
+          | .error _ => return false
+          | .ok _ => kubectlRolloutStatus s!"deployment/{redundantDiscardCfg.operatorName}" ns 240
+        -- s1 must park WITH its copy while s2 is still a real copy: with the
+        -- discard on it would be granted (test 1), so it is off until s2 is gone
+        -- (E2E 51473055767: its staged copy fit beside the old one and switched in)
+        -- the operator rolls again (discard back on) while the node is cordoned:
+        -- its pod tolerates the cordon, or the roll never schedules (E2E 51485560942)
+        if let .error e ← kubectl ["patch", "deployment", redundantDiscardCfg.operatorName, "-n", ns, "-p",
+            "{\"spec\":{\"template\":{\"spec\":{\"tolerations\":[{\"key\":\"node.kubernetes.io/unschedulable\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]}}}}"] then
+          return .fail s!"could not let the operator tolerate the cordon: {e}"
+        if !(← setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD=off") then return .fail "could not switch the operator's discard off"
+        -- by now the master's copy is compacted (~100 MB) and a staged copy plus
+        -- the 128 MiB reserve FITS beside the old copy: the rebuild goes on and
+        -- never parks (E2E 51479433753). A 220 MiB reserve (copy + reserve
+        -- ~330 MB against ~290 MB free) makes it park; only s1 restarts with it
+        let conf ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "cat", "/etc/flared/extra.conf"] with
+          | .ok o => pure o
+          | .error e => discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"; return .fail s!"could not read extra.conf on {s1}: {e}"
+        let reserveLine := "rocksdb-rebuild-reserve-bytes = 230686720"
+        let conf' := "\n".intercalate (((conf.splitOn "\n").filter fun l => !l.trim.startsWith "rocksdb-rebuild-reserve-bytes" && !l.trim.isEmpty) ++ [reserveLine]) ++ "\n"
+        let esc := (conf'.replace "\\" "\\\\").replace "\"" "\\\"" |>.replace "\n" "\\n"
+        if let .error e ← kubectl ["patch", "configmap", s!"{redundantDiscardCfg.name}-config", "-n", ns, "--type=merge", "-p", s!"\{\"data\":\{\"extra.conf\":\"{esc}\"}}"] then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"could not set the larger reserve: {e}"
+        let seen ← waitForCondition s!"{s1} sees the larger reserve in extra.conf" 180 do
+          match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "cat", "/etc/flared/extra.conf"] with
+          | .ok o => return containsSubstr o reserveLine
+          | .error _ => return false
+        if !seen then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"{s1} did not see the larger reserve"
+        if let .error e ← c.killFlaredIn s1 then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"precondition: could not restart flared in {s1}: {e}"
+        let parked ← waitForCondition s!"{s1} parks with its copy: rebuild_blocked=no_space" 900 do
+          let some ip ← getPodIp s1 ns | return false
+          return (← c.statStr ip "rebuild_blocked") == some "no_space"
+        if !parked then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"precondition: {s1} did not park on no_space"
+        let some s1Ip ← getPodIp s1 ns | return .fail s!"no IP for {s1}"
+        let some copy0 ← c.statStr s1Ip "rocksdb_copy_id" | return .fail s!"precondition: no copy id on {s1}"
+        let items0 ← c.currItems s1Ip
+        if items0 == 0 then return .fail s!"precondition: {s1}'s parked copy has no items"
+        -- the deleted pods must not come back (their tmpfs copies are gone)
+        match ← kubectl ["cordon", kindNode] with
+        | .error e => discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"; return .fail s!"could not cordon {kindNode}: {e}"
+        | .ok _ => pure ()
+        let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+        discard <| kubectl ["delete", "pod", s2, "-n", ns, "--grace-period=0", "--force", "--wait=false"]
+        let s2Out ← waitForCondition s!"{s2} is no longer an Active slave in the operator's map" 300 do
+          let view ← c.nodeView
+          return !(view.any fun e => podOf e.fqdn == s2 && e.role == 1 && e.state == 0)
+        if !s2Out then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"precondition: {s2} stayed an Active slave after its pod was deleted"
+        -- the discard is on again (the default) for the rest: only the master is left
+        if !(← setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-") then return .fail "could not switch the operator's discard back on"
+        -- the master is lost: no copy of the partition but s1's is left. The
+        -- deletion is proven (accepted, or the old pod's UID is gone), never assumed
+        let podUid (pod : String) : IO (Option String) := do
+          match ← kubectl ["get", "pod", pod, "-n", ns, "-o", "jsonpath={.metadata.uid}"] with
+          | .ok o => return if o.trim.isEmpty then none else some o.trim
+          | .error _ => return none
+        let some mUid ← podUid mPod | return .fail s!"precondition: no UID for the master {mPod}"
+        -- partition 0 with no live master. The operator keeps a lost master in
+        -- its map as the Active master when no promotable successor is reachable
+        -- ("kept as master rather than demoted", E2E 51520665389), so the map's
+        -- P0 master is the deleted pod: no live master = the map names none, or
+        -- names mPod whose old UID is gone and whose new pod is not Ready (it
+        -- cannot schedule on the cordoned node). Read only from a whole node sync
+        -- that has s1 in partition 0 and a readable pod status: none = could not
+        -- be read (never counted as no master), some (some m) = a live master m
+        let p0View : IO (Option (Option String)) := do
+          let view ← c.nodeView
+          if !(view.any fun e => podOf e.fqdn == s1 && e.partition == 0) then return none
+          match (findMasterFqdn view 0).map podOf with
+          | none => return some none
+          | some m =>
+            if m != mPod then return some (some m)
+            let some uid ← podUid mPod | return none
+            if uid == mUid then return some (some s!"{m} (its old pod, UID {mUid})")
+            match ← kubectlGetJsonpath "pod" mPod ns "{.status.containerStatuses[0].ready}" with
+            | .error _ => return none
+            | .ok o => return if o.trim == "true" then some (some s!"{m} (a new pod, Ready)") else some none
+        let tLost := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+        let delRes ← kubectl ["delete", "pod", mPod, "-n", ns, "--grace-period=0", "--force", "--wait=false"]
+        let uidGone ← waitForCondition s!"the master {mPod}'s pod (UID {mUid}) is gone" 120 do
+          -- the StatefulSet makes a new pod of the same name: its UID is read,
+          -- never an unreadable pod counted as gone
+          match ← podUid mPod with
+          | some u => return u != mUid
+          | none => return false
+        if !uidGone then
+          return .fail s!"the master {mPod} was not deleted (UID {mUid} still there; delete: {match delRes with | .ok _ => "accepted" | .error e => e})"
+        let masterless ← waitForCondition "a whole node sync with s1 in partition 0 names no live master for partition 0" 300 do
+          return (← p0View) == some none
+        if !masterless then return .fail s!"the partition never lost its master after {mPod} was deleted"
+        let gauge ← c.masterlessGauge
+        -- watch past a parked resume (backoff 5 min) so the operator decides
+        -- on s1 at least once with no master
+        let bad ← IO.mkRef (none : Option String)
+        let readsNoMaster ← IO.mkRef 0
+        let readsFailed ← IO.mkRef 0
+        let deadline := (← IO.monoMsNow) + 390000
+        repeat
+          if (← IO.monoMsNow) ≥ deadline || (← bad.get).isSome then break
+          match ← p0View with
+          | none => readsFailed.modify (· + 1)
+          | some none => readsNoMaster.modify (· + 1)
+          | some (some m) => bad.set (some s!"partition 0 has a live master again during the watch: {m}")
+          let opSince := (← c.opLogSince tLost).splitOn "\n"
+          if let some g := opSince.find? (fun l => containsSubstr l "REDUNDANT COPY DISCARD GRANTED" && containsSubstr l s1) then
+            bad.set (some s!"the operator granted {s1} a discard with no master: {g.trim.take 240}")
+          if redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED" != 0 then
+            bad.set (some s!"{s1} discarded its copy with no master")
+          if let some ip ← getPodIp s1 ns then
+            if let some cid ← c.statStr ip "rocksdb_copy_id" then
+              if cid != copy0 then bad.set (some s!"{s1}'s copy id changed with no master ({copy0}→{cid})")
+            let n ← c.currItems ip
+            if n < items0 then bad.set (some s!"{s1}'s copy shrank with no master ({items0}→{n})")
+          IO.sleep 15000
+        -- the end of the watch: still no master, from a whole node sync
+        let endView ← IO.mkRef (none : Option (Option String))
+        for _ in [0:12] do
+          if let some v ← p0View then endView.set (some v); break
+          IO.sleep 5000
+        let some atEnd ← endView.get | return .fail "the node sync could not be read whole at the end of the watch"
+        if let some m := atEnd then return .fail s!"partition 0 has a live master at the end of the watch: {m}"
+        let some s1IpNow ← getPodIp s1 ns | return .fail s!"no IP for {s1} after the watch"
+        let copy1 := (← c.statStr s1IpNow "rocksdb_copy_id").getD ""
+        let items1 ← c.currItems s1IpNow
+        let marker ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "sh", "-c", "ls /data/flare/copy.discarded 2>/dev/null | wc -l"] with
+          | .ok o => pure (o.trim.toNat?.getD 99)
+          | .error _ => pure 99
+        let opLines := (← c.opLogSince t0).splitOn "\n"
+        let keptNoMaster := opLines.filter fun l => containsSubstr l "REDUNDANT COPY KEPT" && containsSubstr l s1 && containsSubstr l "no Active master"
+        let keptMasterOnly := opLines.filter fun l => containsSubstr l "REDUNDANT COPY KEPT" && containsSubstr l s1 && containsSubstr l "master alone"
+        let granted := opLines.filter fun l => containsSubstr l "REDUNDANT COPY DISCARD GRANTED" && containsSubstr l s1
+        let discarded := redundantCount (← redundantPodLogSince ns s1 t0) "REDUNDANT COPY DISCARDED"
+        IO.eprintln s!"# no master: {mPod} and {s2} deleted; {mPod} UID {mUid} gone, masterless at the start={masterless} (gauge {gauge}); {s1} parked={parked}, copy {copy0}→{copy1}, items {items0}→{items1}, no-master reads {← readsNoMaster.get} (unreadable {← readsFailed.get}, not counted); KEPT master-only lines {keptMasterOnly.length}, KEPT no-master lines {keptNoMaster.length}, GRANTED {granted.length}, DISCARDED {discarded}, copy.discarded files {marker}\n# {(keptNoMaster.head?.getD "(no KEPT no-master line)").trim.take 300}"
+        discard <| kubectl ["uncordon", kindNode]
+        if let some why ← bad.get then return .fail why
+        -- the watch saw the partition masterless on most reads (every 15 s for 390 s)
+        if (← readsNoMaster.get) < 10 then return .fail s!"too few whole node syncs with no live P0 master during the watch ({← readsNoMaster.get}, unreadable {← readsFailed.get})"
+        if !granted.isEmpty then return .fail s!"the operator granted {s1} a discard: {(granted.head?.getD "").trim.take 240}"
+        if discarded != 0 then return .fail s!"{s1} discarded its copy"
+        if copy1 != copy0 then return .fail s!"{s1}'s copy id is {copy1} after the watch, not {copy0}"
+        if items1 < items0 then return .fail s!"{s1}'s copy shrank ({items0}→{items1})"
+        if marker != 0 then return .fail s!"a copy.discarded marker is on {s1} ({marker})"
         return .pass }
   ]
 }
@@ -3604,13 +4050,24 @@ def copyProtectionSuite : TestSuite := {
           let some y := y? | return .fail s!"precondition: no replica besides {x} holds the original copy (H1 must precede)"
           let yIp ← ip y
           let kv2 := (List.range 8).map fun i => (s!"cp_{i}", s!"cpnew_{i}")
-          -- the stop point right BEFORE the step that replaces y's copy: y has
-          -- built and verified a staging copy (the source holds keys again)
-          -- and holds before the protection rule decides the switch
+          -- the stop point right BEFORE the step that replaces y's copy, and
+          -- before the protection rule decides it. Which step that is depends
+          -- on the path: with a redundant-copy discard grant (on by default)
+          -- y discards its live copy BEFORE receiving the replacement
+          -- ('redundant discard before the copy', the strict rule: the source
+          -- must hold keys); without one y builds and verifies a staging copy
+          -- first and the destructive step is the switch to it. Either is
+          -- the boundary this test holds at.
+          let stopSteps := ["'switch to the verified staging copy' held by FLARE_TEST_DESTRUCTIVE_HOLD_FILE",
+                            "'redundant discard before the copy' held by FLARE_TEST_DESTRUCTIVE_HOLD_FILE"]
           if !(← holdD y) then return .fail "precondition: could not arm the stop point"
           if (← c.setValues xIp kv2) != kv2.length then releaseD y; return .fail s!"precondition: could not write the new values on {x}"
+          let stopAt ← IO.mkRef ""
           let atStop ← waitForCondition s!"{y} reaches the stop point before its destructive step" 300 do
-            return containsSubstr (← c.flaredLogSince y since) "'switch to the verified staging copy' held by FLARE_TEST_DESTRUCTIVE_HOLD_FILE"
+            let log ← c.flaredLogSince y since
+            match stopSteps.find? (containsSubstr log ·) with
+            | some m => stopAt.set ((m.splitOn "'").getD 1 m); return true
+            | none => return false
           if !atStop then releaseD y; return .fail "precondition: the stop point before the destructive step was not reached"
           -- the source unreadable from y, then released
           match ← hostCmd "docker" (["exec", kindNode, "iptables", "-I", "FORWARD", "1"] ++ ruleSpec yIp xIp) with
@@ -3629,7 +4086,7 @@ def copyProtectionSuite : TestSuite := {
             | some d => return (missingFrom kv2 d).isEmpty
             | none => return false
           c.windowRecord since [y, x] "Unknown"
-          IO.eprintln s!"# Unknown: {y} held, source {x} cut, released: refusal on Unknown logged={unknownRefused}; copy during {yDuring.map (fun d => (missingFrom kv d).length)} original key(s) missing; converged after the heal={converged}"
+          IO.eprintln s!"# Unknown: {y} held at '{← stopAt.get}', source {x} cut, released: refusal on Unknown logged={unknownRefused}; copy during {yDuring.map (fun d => (missingFrom kv d).length)} original key(s) missing; converged after the heal={converged}"
           -- the held copy may already carry the master's NEW values (writes
           -- are forwarded to a Prepare replica); what must not happen is a
           -- key going ABSENT or a truncate while the source is Unknown

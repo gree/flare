@@ -1926,6 +1926,11 @@ def redundantDiscardSuite : TestSuite := {
         -- s1 must park WITH its copy while s2 is still a real copy: with the
         -- discard on it would be granted (test 1), so it is off until s2 is gone
         -- (E2E 51473055767: its staged copy fit beside the old one and switched in)
+        -- the operator rolls again (discard back on) while the node is cordoned:
+        -- its pod tolerates the cordon, or the roll never schedules (E2E 51485560942)
+        if let .error e ← kubectl ["patch", "deployment", redundantDiscardCfg.operatorName, "-n", ns, "-p",
+            "{\"spec\":{\"template\":{\"spec\":{\"tolerations\":[{\"key\":\"node.kubernetes.io/unschedulable\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]}}}}"] then
+          return .fail s!"could not let the operator tolerate the cordon: {e}"
         if !(← setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD=off") then return .fail "could not switch the operator's discard off"
         -- by now the master's copy is compacted (~100 MB) and a staged copy plus
         -- the 128 MiB reserve FITS beside the old copy: the rebuild goes on and

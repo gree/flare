@@ -393,6 +393,9 @@ int op_repl_snapshot::_run_server() {
 		int					sock;
 		uint64_t			deadline_ms;
 		const char*			why;
+		// the attach pin's window must end inside the CRC pass too: it is bandwidth-limited and can run for
+		// as long as the file takes, with no write (and so no poll of the send loop) in between
+		pin_guard*			pin;
 		static uint64_t now_ms() {
 			struct timespec t;
 			clock_gettime(CLOCK_MONOTONIC, &t);
@@ -402,6 +405,9 @@ int op_repl_snapshot::_run_server() {
 			crc_progress* self = static_cast<crc_progress*>(ctx);
 			self->guard->checked = self->base + pass_bytes;
 			self->guard->report(false);
+			if (self->pin != NULL) {
+				self->pin->poll();
+			}
 			if (!self->bounded) {
 				return true;
 			}
@@ -515,6 +521,7 @@ int op_repl_snapshot::_run_server() {
 		prog.sock = ctcp != NULL ? ctcp->get_sock() : -1;
 		prog.deadline_ms = capture_deadline_ms;
 		prog.why = NULL;
+		prog.pin = &pin;
 		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
 			if (prog.why != NULL) {
 				abort_why = prog.why;

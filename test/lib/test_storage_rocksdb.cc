@@ -14288,6 +14288,74 @@ void test_seed_serve_pin_ends_with_the_first_slice_from_cp_seq() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
+namespace {
+	// a connection whose Nth write (1-based; writeline counts) fails: a peer that went away part-way through a reply
+	struct failing_sstream : public connection_sstream {
+		int		fail_at;
+		int		calls;
+		failing_sstream(const string& in, int at) : connection_sstream(in), fail_at(at), calls(0) { }
+		virtual int write(const char* p, int bufsiz, bool buffered = false) {
+			return ++calls == fail_at ? -1 : connection_sstream::write(p, bufsiz, buffered);
+		}
+		virtual int writeline(const char* p) {
+			return ++calls == fail_at ? -1 : connection_sstream::writeline(p);
+		}
+	};
+
+	// one slice request over a connection that fails at write number `fail_at` (0 = none); returns the serve's result
+	int seed_wal_request_failing(storage_rocksdb* s, uint64_t lsn, const string& token, int fail_at, int* writes) {
+		char req[512];
+		snprintf(req, sizeof(req), " %llu %s - 10 1048576 seed %s\r\n", (unsigned long long)lsn, s->get_master_id().c_str(), token.c_str());
+		failing_sstream* f = new failing_sstream(req, fail_at);
+		shared_connection c(f);
+		seed_wal_op op(c, s);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		const int r = op._run_server();
+		if (writes != NULL) {
+			*writes = f->calls;
+		}
+		return r;
+	}
+}
+
+// a slice cut short (a send fails in the middle, or the END does not go out) neither counts nor releases the attach
+// pin: the WAL stays until a retry from the same cp_seq is served completely, and that one releases exactly once
+void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 6);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
+	cut_assert_equal_int(0, storage_set_string(m, "after1", "v"));
+	cut_assert_equal_int(0, storage_set_string(m, "after2", "v"));
+	// a clean run counts the writes of one slice (the last one is the END)
+	int writes = 0;
+	seed_wal_request_failing(m, hs.cp_seq + 1, hs.token, 0, &writes);	// not an attach: counts nothing but slices
+	cut_assert_true(writes >= 4, cut_message("writes=%d", writes));
+	const uint64_t slices0 = seed_stats(m).reader_slices;
+	// fail in the middle (the first BATCH write after the first LSN line), then at the END
+	const int cuts[] = { 2, 3, writes };
+	for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
+		const int r = seed_wal_request_failing(m, hs.cp_seq, hs.token, cuts[i], NULL);
+		cut_assert_true(r < 0, cut_message("cut at write %d: result %d", cuts[i], r));
+		cut_assert_equal_int(1, seed_stats(m).pins_held);
+		cut_assert_false(m->file_deletions_enabled());
+		cppcut_assert_equal((uint64_t)0, seed_stats(m).reader_attached);
+		cppcut_assert_equal(slices0, seed_stats(m).reader_slices);
+	}
+	// the retry from the same cp_seq that goes out in full releases, once
+	cut_assert_equal_int(0, seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL));
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).reader_attached);
+	cppcut_assert_equal(slices0 + 1, seed_stats(m).reader_slices);
+	seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL);
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).reader_attached);
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	hs.finish();
+	drop_rocksdb(m, wal_master_dir);
+}
+
 // the client disconnects before any slice: the pin is released at the serve end, exactly once
 void test_seed_serve_pin_released_when_the_client_goes_away() {
 	storage_rocksdb* m = make_rocksdb(wal_master_dir);
@@ -14334,6 +14402,39 @@ void test_seed_serve_attach_timeout_releases_while_the_serve_goes_on() {
 	cut_assert_true(m->file_deletions_enabled());
 	hs.finish();
 	cut_assert_true(m->file_deletions_enabled());
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// a low bandwidth limit makes the CRC pass of one file last seconds, with no send in it: the attach window still ends
+// on time INSIDE the pass (not after it), once; the serve goes on, and its end releases nothing more
+void test_seed_serve_attach_timeout_ends_inside_a_bandwidth_limited_crc_pass() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 4);
+	m->set_snapshot_bwlimit(1024);				// ~1 MB/s: the CRC pass of the 4 MB lasts ~4 s
+	m->set_seed_attach_timeout_ms(300);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	const uint64_t t0 = serve_mono_ms();
+	while (seed_stats(m).pins_held > 0 && serve_mono_ms() - t0 < 15000) {
+		usleep(20 * 1000);
+	}
+	const uint64_t took = serve_mono_ms() - t0;
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_operator(took, <, (uint64_t)2500, cut_message("released after %llu ms: not inside the CRC pass", (unsigned long long)took));
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(hs.sr.done);				// the transfer goes on
+	cut_assert_true(m->seed_attach_known(hs.token));
+	usleep(1200 * 1000);						// further polls of the pass release nothing more
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	hs.finish();
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(m->seed_attach_known(hs.token));
+	m->set_snapshot_bwlimit(0);
 	drop_rocksdb(m, wal_master_dir);
 }
 

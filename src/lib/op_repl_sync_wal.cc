@@ -423,7 +423,9 @@ int op_repl_sync_wal::_run_server() {
 		// Send LSN marker
 		char lsn_line[BUFSIZ];
 		snprintf(lsn_line, sizeof(lsn_line), "LSN %llu%s", (unsigned long long)seq, line_delimiter);
-		this->_connection->write(lsn_line, strlen(lsn_line));
+		if (this->_connection->write(lsn_line, strlen(lsn_line)) < 0) {
+			return -1;
+		}
 
 		// Stream entries from WriteBatch
 		// We need to iterate through the batch and send each key-value pair
@@ -441,9 +443,12 @@ int op_repl_sync_wal::_run_server() {
 		uint32_t batch_crc = util::crc32(0, reinterpret_cast<const uint8_t*>(batch_data.data()), batch_data.size());
 		char batch_line[BUFSIZ];
 		snprintf(batch_line, sizeof(batch_line), "BATCH %zu %u%s", batch_data.size(), batch_crc, line_delimiter);
-		this->_connection->write(batch_line, strlen(batch_line));
-		this->_connection->write(batch_data.data(), batch_data.size());
-		this->_connection->write(line_delimiter, strlen(line_delimiter));
+		// a failed write ends this serve: the slice is incomplete, so the seed attach pin below must stay
+		if (this->_connection->write(batch_line, strlen(batch_line)) < 0
+				|| this->_connection->write(batch_data.data(), batch_data.size()) < 0
+				|| this->_connection->write(line_delimiter, strlen(line_delimiter)) < 0) {
+			return -1;
+		}
 
 		// Throttling: sleep according to the configured bandwidth
 		// cap for the bytes we just sent, then apply any additional
@@ -475,7 +480,9 @@ int op_repl_sync_wal::_run_server() {
 		if (t.covers_s) {
 			// everything up to S is in this reply (or the follower already has it): S is final
 			const string line = wal_standby::dial::format_tail_end(this->_retire_s) + line_delimiter;
-			this->_connection->write(line.c_str(), line.size());
+			if (this->_connection->write(line.c_str(), line.size()) < 0) {
+				return -1;
+			}
 			this->_tail_end_sent = true;
 			more = false;
 		}
@@ -486,10 +493,14 @@ int op_repl_sync_wal::_run_server() {
 		static const char* const more_line = "MORE";
 		char line[BUFSIZ];
 		snprintf(line, sizeof(line), "%s%s", more_line, line_delimiter);
-		this->_connection->write(line, strlen(line));
+		if (this->_connection->write(line, strlen(line)) < 0) {
+			return -1;
+		}
 	}
 	const int sent = this->_send_result(result_end);
-	if (!this->_seed_token.empty()) {
+	// count and release only when every write of the reply and the END went out: a slice cut
+	// short keeps the pin, and the reader's retry from the same cp_seq releases it (once)
+	if (sent >= 0 && !this->_seed_token.empty()) {
 		// a success slice for the token: counts the reader and, when it starts at cp_seq, ends the attach pin (once)
 		uint64_t bytes = 0;
 		for (size_t i = 0; i < updates.size(); i++) {

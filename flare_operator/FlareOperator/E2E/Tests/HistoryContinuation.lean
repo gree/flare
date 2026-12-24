@@ -356,6 +356,128 @@ def handoverSuite : TestSuite := {
   ]
 }
 
+-- ─── a successor rebuilt by a full dump: its sequence space is its own ─────
+-- (Issue flare-continuation-seqspace). A copy rebuilt by a full dump writes
+-- only the live keys, so its RocksDB sequence is far below the cursor it
+-- follows (the old master's space); its continuation commit mints a new
+-- master_id. The replica that commits first must neither be judged "another
+-- lineage" (a rebuild) while the successor still reports the left one, nor
+-- keep the old history's position as its applied position.
+
+private def ssCfg : ClusterConfig := { hcCfg with
+  name := "hist-cont-seqspace"
+  «namespace» := "flare-hist-cont-seqspace"
+  debugPod := "debug-hist-cont-seqspace" }
+
+/-- how many of `pfx_0 .. pfx_{n-1}` the node answers with a VALUE -/
+private def ssCountGets (ip pfx : String) (n : Nat) : IO Nat := do
+  let cmd := s!"(awk 'BEGIN\{for(i=0;i<{n};i++) printf \"get {pfx}_%d\\r\\n\", i}'; sleep 2) | nc -w 60 {ip} {ssCfg.flarePort} | grep -c '^VALUE'"
+  match ← execInDebugPod ssCfg.debugPod ssCfg.«namespace» cmd with
+  | .ok o => return o.trim.toNat?.getD 0
+  | .error _ => return 0
+
+def handoverSeqSpaceSuite : TestSuite := {
+  name := "history-continuation-handover-seqspace"
+  setup := do
+    deployCluster ssCfg
+    discard <| waitClusterSettled ssCfg
+  teardown := cleanupCluster ssCfg
+  onFailure := dumpClusterDiagnostics ssCfg.«namespace» s!"app={ssCfg.operatorName}"
+  tests := [
+    { name := "continuation onto a successor rebuilt by a full dump (its own sequence space): the other replica COMMITS and keeps following — no needs_rebuild, its applied position is in the new space, every acknowledged write is kept"
+      run := do
+        let ns := ssCfg.«namespace»
+        let view := fun (_ : Unit) => do
+          return parseNodeSync (← operatorTcpCmd ssCfg.debugPod ns ssCfg.operatorName ssCfg.operatorPort "node sync")
+        let entries ← view ()
+        let some mFqdn := findMasterFqdn entries 0 | return .fail "no Active P0 master"
+        let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
+        let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
+        let mPod := podOf mFqdn
+        let some mIp ← getPodIp mPod ns | return .fail "no master IP"
+        -- the same 300 keys over and over: the master's sequence runs far
+        -- ahead of its live keys, which is what a full dump does not copy
+        let mut stored := 0
+        for _ in [0:6] do
+          stored := stored + (← hcWriteIn ssCfg mIp "pre" 300)
+        if stored < 1800 then return .fail s!"precondition writes not all STORED ({stored}/1800)"
+        -- rebuild each replica from an empty copy (tmpfs: a new pod starts empty)
+        for r in [s1, s2] do
+          discard <| kubectl ["delete", "pod", r, "-n", ns, "--wait=true"]
+          let back ← waitForCondition s!"{r} is an Active slave again" 300 do
+            let es ← view ()
+            return (es.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0 && podOf e.fqdn == r).length == 1
+          if !back then return .fail s!"{r} did not come back as an Active slave"
+        let caught ← waitForCondition "both rebuilt replicas follow the master" 300 do
+          let some l := (← hcStatIn ssCfg mIp "rocksdb_latest_sequence_number").bind String.toNat? | return false
+          let mut ok := true
+          for r in [s1, s2] do
+            let some ip ← getPodIp r ns | return false
+            let c := (← hcStatIn ssCfg ip "rocksdb_repl_last_lsn").bind String.toNat?
+            let st := (← hcStatIn ssCfg ip "repl_follow_state")
+            ok := ok && c == some l && st == some "following"
+          return ok
+        if !caught then return .fail "precondition: the rebuilt replicas did not catch up by WAL follow"
+        -- the precondition of the whole test: the copies are in their own sequence space
+        for r in [s1, s2] do
+          let some ip ← getPodIp r ns | return .fail s!"no IP for {r}"
+          let seq := (← hcStatIn ssCfg ip "rocksdb_latest_sequence_number").bind String.toNat?
+          let cur := (← hcStatIn ssCfg ip "rocksdb_repl_last_lsn").bind String.toNat?
+          IO.eprintln s!"# {r}: own sequence {seq}, follow cursor {cur}"
+          match seq, cur with
+          | some a, some c => if a >= c then return .fail s!"precondition: {r} was not rebuilt by a full dump (own sequence {a} >= cursor {c})"
+          | _, _ => return .fail s!"precondition: {r} sequence / cursor unreadable"
+        let mut before : List (String × (Option String × Option String)) := []
+        for r in [s1, s2] do
+          let some ip ← getPodIp r ns | return .fail s!"no IP for {r}"
+          before := before ++ [(r, ((← hcStatIn ssCfg ip "rocksdb_staged_switched"), (← hcStatIn ssCfg ip "rocksdb_snapshot_bootstrap")))]
+        let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
+        let mUid ← match ← kubectlGetJsonpath "pod" mPod ns "{.metadata.uid}" with
+          | .ok o => pure o.trim | .error _ => pure ""
+        let gone ← waitForCondition s!"the master {mPod} is deleted after its handover (graceful deletes repeated)" 240 do
+          discard <| kubectl ["delete", "pod", mPod, "-n", ns, "--wait=false"]
+          match ← kubectlGetJsonpath "pod" mPod ns "{.metadata.uid}" with
+          | .ok o => return o.trim != mUid
+          | .error _ => return true
+        if !gone then return .fail "the master was not deleted within 240 s (the node guard kept refusing)"
+        let switched ← waitForCondition "a replica is the Active master and the other an Active slave" 240 do
+          let es ← view ()
+          let m := (findMasterFqdn es 0).map podOf
+          return m.any (fun x => x == s1 || x == s2)
+            && (es.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0 && (podOf e.fqdn == s1 || podOf e.fqdn == s2)).length == 1
+        if !switched then return .fail "no handover to a replica within 240 s"
+        let es ← view ()
+        let some newM := (findMasterFqdn es 0).map podOf | return .fail "no master after the switch"
+        let other := if newM == s1 then s2 else s1
+        let some oIp ← getPodIp other ns | return .fail "no IP for the remaining replica"
+        let some nIp ← getPodIp newM ns | return .fail "no IP for the new master"
+        let flOther ← match ← kubectl ["logs", "-n", ns, other, "-c", "flared", "--since-time", t0] with
+          | .ok o => pure o | .error _ => pure ""
+        let flNew ← match ← kubectl ["logs", "-n", ns, newM, "-c", "flared", "--since-time", t0] with
+          | .ok o => pure o | .error _ => pure ""
+        let committed := containsSubstr flOther "COMMITTED as replica" && containsSubstr flNew "COMMITTED as successor"
+        let rebuildNeeded := containsSubstr flOther "NEEDS REBUILD"
+        let after := ((← hcStatIn ssCfg oIp "rocksdb_staged_switched"), (← hcStatIn ssCfg oIp "rocksdb_snapshot_bootstrap"))
+        let wrote ← hcWriteIn ssCfg nIp "post" 200
+        -- the replica keeps following, and what it reports as applied is in the new space
+        let follows ← waitForCondition "the remaining replica follows the new master, applied position in the new master's space" 120 do
+          let some l := (← hcStatIn ssCfg nIp "rocksdb_latest_sequence_number").bind String.toNat? | return false
+          let applied := (← hcStatIn ssCfg oIp "repl_applied_lsn").bind String.toNat?
+          return ((← hcStatIn ssCfg oIp "rocksdb_repl_last_lsn").bind String.toNat?) == some l
+            && applied == some l && (← hcStatIn ssCfg oIp "repl_follow_state") == some "following"
+        let kept ← ssCountGets nIp "pre" 300
+        let keptPost ← ssCountGets nIp "post" 200
+        IO.eprintln s!"# new master {newM}, remaining {other}: committed={committed} needsRebuild={rebuildNeeded}; staged/snapshot before {before.lookup other} after {after}; post writes {wrote}/200; follows={follows}; kept pre {kept}/300 post {keptPost}/200"
+        if !committed then return .fail s!"the continued history was not committed on both sides (replica {other}, successor {newM})"
+        if rebuildNeeded then return .fail s!"the remaining replica {other} declared NEEDS REBUILD"
+        if before.lookup other != some after then return .fail s!"the remaining replica rebuilt (staged/snapshot {before.lookup other} -> {after})"
+        if wrote < 200 then return .fail s!"post-switch writes {wrote}/200"
+        if !follows then return .fail "the remaining replica does not keep following in the new master's sequence space"
+        if kept < 300 || keptPost < 200 then return .fail s!"acknowledged writes lost: pre {kept}/300, post {keptPost}/200"
+        return .pass }
+  ]
+}
+
 -- ─── control: WAL follow off — the replicas rebuild as before (A4) ─────
 
 private def foCfg : ClusterConfig :=

@@ -350,7 +350,7 @@ public:
 	// applied position, and it is called after the position was durably
 	// recorded, never before.
 	int follow_set_state(follow_state st, const string& reason);
-	int follow_set_source(const string& source, const string& source_epoch);
+	int follow_set_source(const string& source, const string& source_epoch, uint64_t position = 0);
 	int follow_note_progress(uint64_t applied_lsn);
 	int follow_note_source_position(uint64_t source_lsn);
 	int follow_set_enabled(bool enabled);

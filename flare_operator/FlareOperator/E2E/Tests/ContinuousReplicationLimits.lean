@@ -4050,13 +4050,24 @@ def copyProtectionSuite : TestSuite := {
           let some y := y? | return .fail s!"precondition: no replica besides {x} holds the original copy (H1 must precede)"
           let yIp ← ip y
           let kv2 := (List.range 8).map fun i => (s!"cp_{i}", s!"cpnew_{i}")
-          -- the stop point right BEFORE the step that replaces y's copy: y has
-          -- built and verified a staging copy (the source holds keys again)
-          -- and holds before the protection rule decides the switch
+          -- the stop point right BEFORE the step that replaces y's copy, and
+          -- before the protection rule decides it. Which step that is depends
+          -- on the path: with a redundant-copy discard grant (on by default)
+          -- y discards its live copy BEFORE receiving the replacement
+          -- ('redundant discard before the copy', the strict rule: the source
+          -- must hold keys); without one y builds and verifies a staging copy
+          -- first and the destructive step is the switch to it. Either is
+          -- the boundary this test holds at.
+          let stopSteps := ["'switch to the verified staging copy' held by FLARE_TEST_DESTRUCTIVE_HOLD_FILE",
+                            "'redundant discard before the copy' held by FLARE_TEST_DESTRUCTIVE_HOLD_FILE"]
           if !(← holdD y) then return .fail "precondition: could not arm the stop point"
           if (← c.setValues xIp kv2) != kv2.length then releaseD y; return .fail s!"precondition: could not write the new values on {x}"
+          let stopAt ← IO.mkRef ""
           let atStop ← waitForCondition s!"{y} reaches the stop point before its destructive step" 300 do
-            return containsSubstr (← c.flaredLogSince y since) "'switch to the verified staging copy' held by FLARE_TEST_DESTRUCTIVE_HOLD_FILE"
+            let log ← c.flaredLogSince y since
+            match stopSteps.find? (containsSubstr log ·) with
+            | some m => stopAt.set ((m.splitOn "'").getD 1 m); return true
+            | none => return false
           if !atStop then releaseD y; return .fail "precondition: the stop point before the destructive step was not reached"
           -- the source unreadable from y, then released
           match ← hostCmd "docker" (["exec", kindNode, "iptables", "-I", "FORWARD", "1"] ++ ruleSpec yIp xIp) with
@@ -4075,7 +4086,7 @@ def copyProtectionSuite : TestSuite := {
             | some d => return (missingFrom kv2 d).isEmpty
             | none => return false
           c.windowRecord since [y, x] "Unknown"
-          IO.eprintln s!"# Unknown: {y} held, source {x} cut, released: refusal on Unknown logged={unknownRefused}; copy during {yDuring.map (fun d => (missingFrom kv d).length)} original key(s) missing; converged after the heal={converged}"
+          IO.eprintln s!"# Unknown: {y} held at '{← stopAt.get}', source {x} cut, released: refusal on Unknown logged={unknownRefused}; copy during {yDuring.map (fun d => (missingFrom kv d).length)} original key(s) missing; converged after the heal={converged}"
           -- the held copy may already carry the master's NEW values (writes
           -- are forwarded to a Prepare replica); what must not happen is a
           -- key going ABSENT or a truncate while the source is Unknown

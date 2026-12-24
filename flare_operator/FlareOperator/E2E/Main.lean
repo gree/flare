@@ -141,6 +141,7 @@ def main (args : List String) : IO UInt32 :=
     Tests.ContinuousReplicationLimits.redundantDiscardSuite,
     Tests.HistoryContinuation.walPinRestartSuite,
     Tests.HistoryContinuation.handoverSuite,
+    Tests.HistoryContinuation.handoverSeqSpaceSuite,
     Tests.HistoryContinuation.handoverFollowOffSuite,
     Tests.HistoryContinuation.handoverRollingSuite,
     Tests.HistoryContinuation.recoveryReplaceSuite,

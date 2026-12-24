@@ -114,7 +114,10 @@ namespace test_source_eligibility {
 	// committed history (L2, e3); the copy left (L1, e2). The expected
 	// decision is computed from the intended cells only: keep is exactly
 	// {continued, same source, eligible, probe = left epoch + left master_id}
-	// for a master_id mismatch; every other cell is what it was before.
+	// for a master_id mismatch; the same probe with a revalidating binding or
+	// another source waits (the copy is kept: a successor rebuilt by a full
+	// dump mints a new master_id, flare-continuation-seqspace); every other
+	// cell is what it was before.
 	void test_decision_table_continued_master_id_exception() {
 		const char* ids[] = {"L2", "L1", "OTHER"};		// same / old (left) / unrelated
 		const char* epochs[] = {"e2", "e3", "ex"};		// left / committed / other
@@ -132,7 +135,7 @@ namespace test_source_eligibility {
 			p.continued_left_master_id = continued && m == 1;
 			source_decision expect;
 			if (m != 0) {
-				expect = (continued && same && elig && e == 0 && m == 1) ? decision_keep : decision_needs_rebuild;
+				expect = (continued && e == 0 && m == 1) ? ((same && elig) ? decision_keep : decision_wait_unknown) : decision_needs_rebuild;
 			} else if (e == 1) {
 				expect = (elig && same) ? decision_keep : decision_rebind;
 			} else if (continued && e == 0) {
@@ -143,6 +146,26 @@ namespace test_source_eligibility {
 			cut_assert_equal_int(expect, decide_source(b, current, p),
 				cut_message("continued=%d same=%d epoch=%s id=%s eligible=%d", continued, same, epochs[e], ids[m], elig));
 		}
+	}
+
+	// flare-continuation-seqspace: a successor whose copy was rebuilt by a full
+	// dump mints a new master_id at its continuation commit. A replica that
+	// committed first has its binding `revalidating` (the demote map named no
+	// master) and still names the old master as its source; probing the
+	// successor, which still reports the left lineage and epoch, must wait,
+	// not rebuild. Without the continuation evidence it is still a rebuild.
+	void test_revalidating_continued_copy_waits_for_a_successor_that_minted_a_lineage() {
+		source_probe p = probe("L1", "e2");
+		p.continued_source_behind = true;
+		p.continued_left_master_id = true;
+		source_binding b = bound(source_binding::revalidating, "old-master", "L2", "e3");
+		cut_assert_equal_int(decision_wait_unknown, decide_source(b, "m2", p));
+		// once the successor commits (new lineage + epoch) the copy is rebound
+		cut_assert_equal_int(decision_rebind, decide_source(b, "m2", probe("L2", "e3")));
+		// no continuation evidence: a different lineage
+		cut_assert_equal_int(decision_needs_rebuild, decide_source(b, "m2", probe("L1", "e2")));
+		// a binding already needing a rebuild is never revived
+		cut_assert_equal_int(decision_keep, decide_source(bound(source_binding::needs_rebuild, "old-master", "L2", "e3"), "m2", p));
 	}
 
 	// the flags alone are not enough: no epoch in the probe, or a copy

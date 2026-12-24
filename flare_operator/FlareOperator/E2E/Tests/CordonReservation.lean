@@ -1,6 +1,6 @@
 /-
   E2E/Tests/CordonReservation.lean — the cordon capacity reservation
-  (docs/design-cordon-reservation.md rev 3 §12, scenarios E1-E12; issue
+  (docs/design-cordon-reservation.md rev 3 §12, scenarios E1-E18; issue
   flare-cordon-autoscale-reservation).
 
   kind has no cluster autoscaler, so a FAKE one stands in (`FakeCa`, a loop in
@@ -19,9 +19,18 @@
     reservation) is never taken away;
   * it counts what it released (`releasedTotal`), the test reports it.
 
-  The suites run on the FIVE-worker kind (.github/kind/multinode5.yaml): three
-  flared pods on three workers, two standby. They need kind and cannot run in
-  the build container; CI runs them (leg `node-ops-cordon-reservation`).
+  The suites run on the FIVE-worker kind (.github/kind/multinode5-standby.yaml, whose last
+  two workers register already tainted): three flared pods on three workers, two
+  standby. They need kind and cannot run in the build container; CI runs them
+  (legs `node-ops-cordon-reservation[-b|-c|-d|-e]`).
+
+  The precondition "no spare node" is decided by `requireNoSpare` from the nodes
+  and the pods: a node that is schedulable, not standby-tainted and holds no
+  flared pod. (Run 51624039795: every scenario stopped at a "spare node" check
+  that used the generic placement's `spare` = every data worker but the two of
+  partition 0 — it counted the third pod's worker and the two tainted standby
+  nodes, so it failed with the taint holding: the operator's own readiness
+  event in the same logs says "2 node(s) tainted flare-e2e/standby:NoSchedule".)
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -49,6 +58,12 @@ structure CaState where
   /-- never add a node (the pool is at its maximum / out of stock) -/
   refuse : Bool := false
   scaleDownSec : Nat := 45
+  /-- the zone the pending pod requires (its nodeSelector); `none` = zones are not looked at -/
+  wantZone : Option String := none
+  /-- with `wantZone`: first release a standby node of ANOTHER zone (a node the pod cannot use),
+      the right one only after another `delaySec` -/
+  wrongFirst : Bool := false
+  wrongServed : List String := []
   up : List String := []
   releasedTotal : Nat := 0
   scaledDown : Nat := 0
@@ -91,15 +106,16 @@ structure CaNode where
   name : String
   tainted : Bool
   cordoned : Bool
+  zone : String := ""
 
 def caNodes : IO (List CaNode) := do
   match ← kubectl ["get", "nodes", "-l", "flare-e2e/data=true", "-o",
-      "jsonpath={range .items[*]}{.metadata.name}|{.spec.taints[*].key}|{.spec.unschedulable}{\"\\n\"}{end}"] with
+      "jsonpath={range .items[*]}{.metadata.name}|{.spec.taints[*].key}|{.spec.unschedulable}|{.metadata.labels.topology\\.kubernetes\\.io/zone}{\"\\n\"}{end}"] with
   | .error _ => return []
   | .ok out =>
     return (out.splitOn "\n").filterMap fun l =>
       match l.trim.splitOn "|" with
-      | [n, t, u] => if n.isEmpty then none else some { name := n, tainted := containsSubstr t "flare-e2e/standby", cordoned := u == "true" }
+      | [n, t, u, z] => if n.isEmpty then none else some { name := n, tainted := containsSubstr t "flare-e2e/standby", cordoned := u == "true", zone := z }
       | _ => none
 
 /-- One pass of the fake autoscaler. -/
@@ -118,11 +134,24 @@ def caStep : IO Unit := do
     | none => caState.modify fun s => { s with seen := (key, now) :: s.seen }
     | some t0 =>
       if now ≥ t0 + st.delaySec && !st.refuse && !st.served.contains key && st.up.length < st.maxNodes then
-        match nodes.find? (fun n => n.tainted && !st.up.contains n.name) with
+        let free := nodes.filter fun n => n.tainted && !st.up.contains n.name
+        let wrongPhase := st.wrongFirst && !st.wrongServed.contains key
+        let pick : Option CaNode := match st.wantZone with
+          | none => free.head?
+          | some z => if wrongPhase then free.find? (·.zone != z) else free.find? (·.zone == z)
+        match pick with
         | some n =>
           untaintNode n.name
-          IO.eprintln s!"# fake-ca: scale-up for {key}: node {n.name} released"
-          caState.modify fun s => { s with up := n.name :: s.up, served := key :: s.served, releasedTotal := s.releasedTotal + 1 }
+          IO.eprintln s!"# fake-ca: scale-up for {key}: node {n.name} (zone {n.zone}) released{if wrongPhase then " (the wrong zone first)" else ""}"
+          if wrongPhase then
+            -- the pod stays Pending: the same pod is looked at again after another delay
+            caState.modify fun s =>
+              { s with up := n.name :: s.up
+                       wrongServed := key :: s.wrongServed
+                       seen := (key, now) :: s.seen.filter (fun e => e.1 != key)
+                       releasedTotal := s.releasedTotal + 1 }
+          else
+            caState.modify fun s => { s with up := n.name :: s.up, served := key :: s.served, releasedTotal := s.releasedTotal + 1 }
         | none => pure ()
   -- scale-down
   let st ← caState.get
@@ -178,26 +207,71 @@ globalDefault: false
 description: \"cordon capacity reservation (E2E; the chart renders the same)\"
 "
 
+/-- the nodes this suite keeps as standby (set by `prepareStandby`) -/
+initialize standbyRef : IO.Ref (List String) ← IO.mkRef []
+
 /-- All data workers but the first three are standby (tainted) BEFORE the cluster is deployed. -/
 def prepareStandby (keepActive : Nat := 3) : IO (List String) := do
   let ns ← caNodes
   let names := ns.map (·.name)
   let standby := names.drop keepActive
   for n in standby do taintNode n
+  standbyRef.set standby
   return standby
+
+def zoneLabel : String := "topology.kubernetes.io/zone"
+
+/-- label the data workers (in name order) with these zones -/
+def labelZones (zones : List String) : IO Unit := do
+  let names := (← caNodes).map (·.name)
+  for (n, z) in names.zip zones do
+    discard <| kubectl ["label", "nodes", n, s!"{zoneLabel}={z}", "--overwrite"]
 
 def resetNodes : IO Unit := do
   for n in ← caNodes do
     if n.cordoned then uncordon n.name
     untaintNode n.name
+    discard <| kubectl ["label", "nodes", n.name, s!"{zoneLabel}-"]
+
+/-- Flared pods (the cluster's StatefulSet pods) on each node, from the pods as listed. -/
+def flaredOn (c : Ctx) (pods : List CaPod) (node : String) : List String :=
+  (pods.filter fun p => p.node == node && p.ns == c.cfg.«namespace» && p.owner == "StatefulSet"
+      && p.phase != "Succeeded" && p.phase != "Failed").map (·.name)
+
+/-- Data workers a flared pod could be recreated on right now: schedulable, not standby-tainted,
+    holding no flared pod. The scenarios need this to be EMPTY (every worker either holds a
+    flared pod or is a tainted standby node). -/
+def spareNodes (c : Ctx) : IO (List String) := do
+  let nodes ← caNodes
+  let pods ← caPods
+  return (nodes.filter fun n => !n.tainted && !n.cordoned && (flaredOn c pods n.name).isEmpty).map (·.name)
+
+/-- The precondition of every scenario: there is no spare node. Re-applies the standby taint
+    on a standby node that lost it (and holds no pod), waits for it, then decides from the
+    nodes and the pods; the answer names every node and why it is or is not a spare. -/
+def requireNoSpare (c : Ctx) : IO (Except String Unit) := do
+  let mut sp ← spareNodes c
+  if !sp.isEmpty then
+    let stb ← standbyRef.get
+    for n in sp do
+      if stb.contains n then taintNode n
+    discard <| waitForCondition "the standby taint is applied again" 30 (return (← spareNodes c).isEmpty) (pollMs := 2000)
+    sp ← spareNodes c
+  if sp.isEmpty then return .ok ()
+  let nodes ← caNodes
+  let pods ← caPods
+  let view := String.intercalate "; " (nodes.map fun n =>
+    s!"{n.name}: standby-taint={n.tainted} cordoned={n.cordoned} flared={flaredOn c pods n.name}")
+  return .error (notSetUp s!"a spare node exists ({sp}), the standby taint of {← standbyRef.get} is not in place or a node holds no pod [{view}]")
 
 def suiteOf (slug : String) (cfg : ClusterConfig) (ca : CaState) (desc : String) (test : Ctx → IO TestResult)
-    (withClass : Bool := true) : TestSuite :=
+    (withClass : Bool := true) (zones : List String := []) : TestSuite :=
   let c : Ctx := { cfg, suite := s!"cordon-reservation-{slug}", test := slug }
   { name := s!"cordon-reservation-{slug}"
     setup := do
       resetNodes
       let _ ← prepareStandby
+      if !zones.isEmpty then labelZones zones
       if withClass then discard <| kubectlApplyStdin priorityClassYaml
       deployCluster cfg
       discard <| waitClusterSettled cfg
@@ -255,8 +329,9 @@ def cordonReplica (c : Ctx) : IO (Except String Target) := do
   match ← c.placement with
   | .error e => return .error e
   | .ok p =>
-    if !p.spare.isEmpty then
-      return .error (notSetUp s!"a spare node exists ({p.spare}): the standby taint did not hold")
+    match ← requireNoSpare c with
+    | .error e => return .error e
+    | .ok _ => pure ()
     match ← kubectl ["cordon", p.replica.node] with
     | .error e => return .error (notSetUp s!"cordon failed: {e.take 200}")
     | .ok _ => return .ok { pod := p.replica.name, node := p.replica.node, uid := p.replica.uid }
@@ -507,17 +582,34 @@ def e10 (c : Ctx) : IO TestResult := do
 
 /-! ## E11 cap: two cordoned nodes, E12 CR deleted -/
 
+/-- What the operator recorded and logged about reservations, for a failure message. -/
+def rsvDiag (c : Ctx) : IO Unit := do
+  let ledger ← match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o", "jsonpath={.status.nodeMoves}"] with
+    | .ok o => pure o
+    | .error e => pure s!"(unreadable: {e.take 200})"
+  c.event s!"status.nodeMoves: {ledger.take 3000}"
+  let logs ← operatorLogs c
+  let lines := (logs.splitOn "\n").filter fun l => containsSubstr l "NODE RESERVE" || containsSubstr l "NODE MOVE started"
+  c.event s!"operator: {String.intercalate " | " (lines.reverse.take 12).reverse}"
+
 def e11 (c : Ctx) : IO TestResult := do
   if !(← operatorUp c) then return .fail (notSetUp "the operator did not finish its startup grace period")
   match ← c.placement with
   | .error e => return .fail e
   | .ok p =>
-    c.conditions ["E11: two workers with a flared pod cordoned at once, maxInFlight 1"]
+    match ← requireNoSpare c with
+    | .error e => return .fail e
+    | .ok _ => pure ()
+    c.conditions ["E11: two workers with a flared pod cordoned at once (and drained, as in the other scenarios), maxInFlight 1"]
     let mut fails : List String := []
     discard <| kubectl ["cordon", p.replica.node]
     discard <| kubectl ["cordon", p.master.node]
-    let two ← waitForCondition "a reservation exists" 180 (return !(← rsvPods c).isEmpty)
-    if !two then fails := fails ++ ["no reservation pod"]
+    let _ ← startDrain p.replica.node 900
+    let _ ← startDrain p.master.node 900
+    let two ← waitForCondition "a reservation exists" 300 (return !(← rsvPods c).isEmpty)
+    if !two then
+      fails := fails ++ ["no reservation pod"]
+      rsvDiag c
     let mut worst := 0
     for _ in [0:12] do
       worst := max worst (← rsvPods c).length
@@ -538,6 +630,306 @@ def e12 (c : Ctx) : IO TestResult := do
     discard <| kubectl ["delete", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "--wait=false"]
     if !(← waitForCondition "the reservation pod is garbage collected (ownerReference)" 300 (return (← rsvPods c).isEmpty)) then
       fails := fails ++ ["the reservation pod outlived the FlareCluster"]
+    return result fails
+
+/-! ## E8 – E18 (design §12.2; review asks) -/
+
+def stsName (c : Ctx) : String := s!"{c.cfg.name}-nodes"
+
+/-- `pod=phase` of the moves in the record -/
+def movePhases (c : Ctx) : IO (List (String × String)) := do
+  match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o",
+      "jsonpath={range .status.nodeMoves.moves[*]}{.pod}={.phase}{\"\\n\"}{end}"] with
+  | .error _ => return []
+  | .ok o => return (o.splitOn "\n").filterMap fun l =>
+      match l.trim.splitOn "=" with
+      | [p, ph] => if p.isEmpty then none else some (p, ph)
+      | _ => none
+
+def movePhaseOf (c : Ctx) (pod : String) : IO (Option String) :=
+  return ((← movePhases c).filter (·.1 == pod)).getLast?.map (·.2)
+
+/-- the request units in the record: `podUid/attempt` -/
+def reqUnits (c : Ctx) : IO (List String) := do
+  match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o",
+      "jsonpath={range .status.nodeMoves.reqHistory[*]}{.podUid}/{.attempt}{\"\\n\"}{end}"] with
+  | .error _ => return []
+  | .ok o => return (o.splitOn "\n").filter (· != "")
+
+def rsvDeadline (c : Ctx) : IO String := do
+  match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o", "jsonpath={.status.nodeMoves.reservations[0].deadlineMs}"] with
+  | .ok o => return o.trim
+  | .error _ => return ""
+
+def moveStarted (c : Ctx) (pod : String) : IO Bool :=
+  return containsSubstr (← operatorLogs c) s!"NODE MOVE started: {pod}"
+
+/-- Patch the StatefulSet's pod TEMPLATE (updateStrategy is OnDelete: the running pods stay as they are,
+    so the old pod would fit and the new template would not). -/
+def patchTemplate (c : Ctx) (jsonPatch : String) : IO (Except String String) :=
+  kubectl ["patch", "statefulset", stsName c, "-n", c.cfg.«namespace», "--type=json", "-p", jsonPatch]
+
+/-- Take the StatefulSet away WITHOUT its pods (`--cascade=orphan`): its template can no longer be read.
+    The object is saved (what the cluster would need to get it back) in a file. -/
+def stsFile (c : Ctx) : String := s!"/tmp/rsv-sts-{c.cfg.name}.json"
+
+def removeSts (c : Ctx) : IO (Except String Unit) := do
+  let ns := c.cfg.«namespace»
+  match ← hostCmd "sh" ["-c",
+      s!"kubectl get statefulset {stsName c} -n {ns} -o json | jq 'del(.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp,.metadata.generation,.metadata.managedFields,.status)' > {stsFile c} && test -s {stsFile c}"] with
+  | .error e => return .error (notSetUp s!"the StatefulSet could not be saved: {e.take 200}")
+  | .ok _ =>
+    match ← kubectl ["delete", "statefulset", stsName c, "-n", ns, "--cascade=orphan", "--wait=true"] with
+    | .error e => return .error (notSetUp s!"the StatefulSet could not be removed: {e.take 200}")
+    | .ok _ => return .ok ()
+
+def restoreSts (c : Ctx) : IO (Except String Unit) := do
+  match ← kubectl ["create", "-f", stsFile c] with
+  | .ok _ => return .ok ()
+  | .error e => return .error s!"the StatefulSet could not be created again: {e.take 200}"
+
+def bindingRsv (c : Ctx) : IO Bool :=
+  waitForCondition "the reservation is bound" 900 do
+    return containsSubstr (← rsvRecords c) "\"bound\""
+
+/-- E13 / E18 share this: the reservation binds, the recreated pod would not fit, the old pod is kept. -/
+def rejectedScenario (c : Ctx) (label : String) : IO TestResult := do
+  match ← startMove c with
+  | .error r => return r
+  | .ok (t, _) =>
+    c.conditions [label]
+    let mut fails : List String := []
+    if !(← waitForCondition "a reservation pod exists" 120 (return !(← rsvPods c).isEmpty)) then
+      rsvDiag c
+      return .fail "no reservation pod"
+    if !(← bindingRsv c) then fails := fails ++ ["the reservation did not bind (the room the check judges never came)"]
+    let rejected ← waitForCondition "FlareCordonMovePlacementRejected for the pod" 300 do
+      return containsSubstr (← eventsOf c "FlareCordonMovePlacementRejected") t.pod
+    if !rejected then fails := fails ++ ["no FlareCordonMovePlacementRejected event for the pod"]
+    IO.sleep 60000
+    match ← podOf c t.pod with
+    | some p => if p.uid != t.uid then fails := fails ++ ["the old pod was replaced although the recreated pod would not fit"]
+    | none => fails := fails ++ ["the old pod is gone"]
+    if ← moveStarted c t.pod then fails := fails ++ ["a move started"]
+    if (← movePhaseOf c t.pod) == some "released" then fails := fails ++ ["the move was released"]
+    if (← eventCount c "FlareCordonReservationCreated") != 1 then fails := fails ++ ["not exactly one reservation was made (a second node would not help the same skew)"]
+    -- the end: the uncordon cancels the move and collects the reservation
+    uncordon t.node
+    if !(← waitForCondition "the reservation pod is collected" 300 (return (← rsvPods c).isEmpty)) then
+      fails := fails ++ ["the reservation pod was left after the uncordon"]
+    return result fails
+
+def e13 (c : Ctx) : IO TestResult := do
+  let sk := "[{\"op\":\"add\",\"path\":\"/spec/template/spec/topologySpreadConstraints\",\"value\":[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"DoNotSchedule\",\"labelSelector\":{\"matchLabels\":{\"cluster\":\"" ++ c.cfg.name ++ "\"}}}]}]"
+  match ← patchTemplate c sk with
+  | .error e => return .fail (notSetUp s!"the template could not be patched: {e.take 200}")
+  | .ok _ =>
+    IO.sleep 10000
+    rejectedScenario c "E13: the reservation binds on a standby node (zone-a, where two flared pods already are; the other standby node is zone-b and empty), the template now has a hard zone spread (maxSkew 1): the recreated pod would be the third in zone-a against 0"
+
+def e18 (c : Ctx) : IO TestResult := do
+  let mem := "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/resources\",\"value\":{\"requests\":{\"memory\":\"900Gi\"}}}]"
+  match ← patchTemplate c mem with
+  | .error e => return .fail (notSetUp s!"the template could not be patched: {e.take 200}")
+  | .ok _ =>
+    IO.sleep 10000
+    rejectedScenario c "E18: OnDelete: the old pod has no memory request and fits; the template now requests 900Gi: the check reads the template, not the old pod"
+
+/-- E8: the pods require zone-a; the fake CA releases a zone-b node first (the reservation cannot use it),
+    the zone-a node after another delay. -/
+def e8 (c : Ctx) : IO TestResult := do
+  match ← startMove c with
+  | .error r => return r
+  | .ok (t, _) =>
+    c.conditions ["E8: the flared pods require zone-a; the first node the fake CA adds is zone-b; the right one (zone-a) comes after another delay"]
+    let mut fails : List String := []
+    if !(← waitForCondition "a reservation pod exists" 120 (return !(← rsvPods c).isEmpty)) then
+      rsvDiag c
+      return .fail "no reservation pod"
+    -- the wrong node is there; the reservation must not be bound to it
+    let wrongUp ← waitForCondition "the wrong-zone node was added" 180 do
+      return (← caState.get).wrongServed.length > 0
+    if !wrongUp then fails := fails ++ [notSetUp "the fake CA never added the wrong-zone node"]
+    IO.sleep 20000
+    let rsvNode ← do
+      match ← kubectl ["get", "pods", "-n", c.cfg.«namespace», "-l", "flare.gree.net/reservation", "-o", "jsonpath={.items[0].spec.nodeName}"] with
+      | .ok o => pure o.trim
+      | .error _ => pure ""
+    let nodes ← caNodes
+    if let some n := nodes.find? (·.name == rsvNode) then
+      if n.zone != "zone-a" then fails := fails ++ [s!"the reservation is on {rsvNode} (zone {n.zone}), not zone-a"]
+    if !(← waitForCondition "the pod runs on the zone-a node the CA added" 900 (movedAway c t.pod t.uid t.node)) then
+      fails := fails ++ ["the move did not complete on the right node"]
+    match ← podOf c t.pod with
+    | some p =>
+      match (← caNodes).find? (·.name == p.node) with
+      | some n => if n.zone != "zone-a" then fails := fails ++ [s!"the recreated pod runs in zone {n.zone}"]
+      | none => pure ()
+    | none => fails := fails ++ ["the pod is gone"]
+    let ca ← caState.get
+    c.event s!"fake CA: released {ca.releasedTotal} (wrong first), scaled down {ca.scaledDown}"
+    if ca.releasedTotal != 2 then fails := fails ++ [s!"the fake CA released {ca.releasedTotal} nodes, 2 expected (the wrong one, then the right one)"]
+    if !(← waitForCondition "the wrong-zone node is scaled down" 300 (return (← caState.get).scaledDown > 0)) then
+      fails := fails ++ ["the wrong-zone node was not scaled down"]
+    if !(← waitForCondition "no reservation pod is left" 300 (return (← rsvPods c).isEmpty)) then
+      fails := fails ++ ["a reservation pod was left"]
+    return result fails
+
+/-- E14: the template cannot be read BEFORE the move starts (check point 1). -/
+def e14 (c : Ctx) : IO TestResult := do
+  match ← startMove c with
+  | .error r => return r
+  | .ok (t, _) =>
+    c.conditions ["E14: the StatefulSet is removed (pods kept) before the reservation binds: the placement of the recreated pod cannot be verified, the move does not start, the old pod stays; the StatefulSet comes back and the move runs"]
+    let mut fails : List String := []
+    if !(← waitForCondition "a reservation pod exists" 120 (return !(← rsvPods c).isEmpty)) then
+      rsvDiag c
+      return .fail "no reservation pod"
+    match ← removeSts c with
+    | .error e => return .fail e
+    | .ok _ => pure ()
+    if !(← bindingRsv c) then
+      discard <| restoreSts c
+      return .fail "the reservation did not bind"
+    let unv ← waitForCondition "FlareCordonMovePlacementUnverified for the pod" 240 do
+      return containsSubstr (← eventsOf c "FlareCordonMovePlacementUnverified") t.pod
+    if !unv then fails := fails ++ ["no FlareCordonMovePlacementUnverified event for the pod"]
+    IO.sleep 30000
+    match ← podOf c t.pod with
+    | some p => if p.uid != t.uid then fails := fails ++ ["the old pod was replaced while the placement was unverified"]
+    | none => fails := fails ++ ["the old pod is gone"]
+    if ← moveStarted c t.pod then fails := fails ++ ["a move started while the placement was unverified"]
+    if (← eventCount c "FlareCordonReservationCreated") != 1 then fails := fails ++ ["not exactly one reservation was made"]
+    match ← restoreSts c with
+    | .error e => return .fail (String.intercalate "; " (fails ++ [e]))
+    | .ok _ => pure ()
+    if !(← waitForCondition "the move runs once the template is readable" 900 (movedAway c t.pod t.uid t.node)) then
+      fails := fails ++ ["the move did not run after the StatefulSet was readable again"]
+    return result fails
+
+/-- E15: the template read worked before the move started and fails right before `released` (check point 2). -/
+def e15 (c : Ctx) : IO TestResult := do
+  match ← startMove c with
+  | .error r => return r
+  | .ok (t, _) =>
+    c.conditions ["E15: the move starts (the template was readable); the StatefulSet is removed (pods kept) while the move runs, before `released`: the old pod is not released; the StatefulSet comes back and the move completes"]
+    let mut fails : List String := []
+    -- poll fast: the window between the move's start and its release is short
+    let mut cut := false
+    let t0 ← nowSec
+    repeat
+      match ← movePhaseOf c t.pod with
+      | some ph =>
+        if ph == "handingOver" || ph == "proxied" || ph == "unserved" then
+          match ← removeSts c with
+          | .error e => return .fail e
+          | .ok _ => cut := true
+          break
+        if ph == "released" || ph == "resyncing" || ph == "done" then break
+      | none => pure ()
+      if (← nowSec) > t0 + 900 then break
+      IO.sleep 500
+    if !cut then return .fail (notSetUp s!"the move was already past `unserved` when it was looked at (phase {(← movePhaseOf c t.pod)}); the StatefulSet was not removed in time")
+    let phaseAtCut ← movePhaseOf c t.pod
+    c.event s!"StatefulSet removed with the move in phase {phaseAtCut}"
+    let unv ← waitForCondition "FlareCordonMovePlacementUnverified for the pod" 240 do
+      return containsSubstr (← eventsOf c "FlareCordonMovePlacementUnverified") t.pod
+    if !unv && phaseAtCut != some "unserved" then
+      c.event "the move was cut before `unserved`: the check at the release point had not run yet"
+    if !unv then fails := fails ++ [notSetUp "no FlareCordonMovePlacementUnverified event (the move may have been released before the check, see the phase above)"]
+    IO.sleep 30000
+    match ← podOf c t.pod with
+    | some p => if p.uid != t.uid then fails := fails ++ ["the old pod was replaced while the placement was unverified"]
+    | none => fails := fails ++ ["the old pod is gone"]
+    if (← movePhaseOf c t.pod) == some "released" then fails := fails ++ ["the move was released although the placement was unverified"]
+    if containsSubstr (← eventsOf c "FlareCordonMoveReleased") t.pod then fails := fails ++ ["a FlareCordonMoveReleased event for the pod"]
+    match ← restoreSts c with
+    | .error e => return .fail (String.intercalate "; " (fails ++ [e]))
+    | .ok _ => pure ()
+    if !(← waitForCondition "the move completes once the template is readable" 900 (movedAway c t.pod t.uid t.node)) then
+      fails := fails ++ ["the move did not complete after the StatefulSet was readable again"]
+    return result fails
+
+/-- E16: the leader is stopped right after the reservation pod was created, before `waiting` was persisted. -/
+def e16 (c : Ctx) : IO TestResult := do
+  match ← startMove c with
+  | .error r => return r
+  | .ok (t, _) =>
+    c.conditions ["E16: the operator is killed (no grace) as soon as the reservation pod exists, before the record says `waiting`: one reservation pod (same name), one request unit, the deadline not extended, the move completes"]
+    let mut fails : List String := []
+    let mut seen := false
+    let t0 ← nowSec
+    repeat
+      if !(← rsvPods c).isEmpty then
+        seen := true
+        break
+      if (← nowSec) > t0 + 180 then break
+      IO.sleep 200
+    if !seen then
+      rsvDiag c
+      return .fail "no reservation pod"
+    let before ← rsvPods c
+    let ns := c.cfg.«namespace»
+    match ← kubectl ["get", "pods", "-n", ns, "-l", s!"app={c.cfg.operatorName}", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"] with
+    | .ok o => for v in (o.splitOn "\n").filter (· != "") do discard <| kubectl ["delete", "pod", v, "-n", ns, "--grace-period=0", "--force", "--wait=false"]
+    | .error _ => pure ()
+    let recAtKill ← rsvRecords c
+    let deadline0 ← rsvDeadline c
+    c.event s!"record at the kill: {recAtKill.take 400}"
+    if containsSubstr recAtKill "\"waiting\"" || containsSubstr recAtKill "\"bound\"" then
+      -- the window was missed: not a verdict on the product
+      c.event "the record already said waiting/bound at the kill"
+      fails := fails ++ [unobservable "the operator was stopped after `waiting` had been persisted (the window right after the creation was missed)"]
+    discard <| waitForCondition "the new operator is past its grace period" 300 do
+      return containsSubstr (← operatorLogs c) "grace period over"
+    let after ← rsvPods c
+    if after.length != 1 then fails := fails ++ [s!"{after.length} reservation pods after the restart (1 expected): {after}"]
+    if before.head? != after.head? then fails := fails ++ [s!"the reservation pod changed ({before} -> {after})"]
+    if !(← waitForCondition "the record says waiting or later" 180 do
+        let r ← rsvRecords c
+        return containsSubstr r "\"waiting\"" || containsSubstr r "\"bound\"" || containsSubstr r "\"handoff\"") then
+      fails := fails ++ ["the record never reached `waiting`"]
+    let units ← reqUnits c
+    if units.length != 1 then fails := fails ++ [s!"{units.length} request unit(s) consumed (1 expected): {units}"]
+    let deadline1 ← rsvDeadline c
+    if !deadline0.isEmpty && !deadline1.isEmpty && deadline0 != deadline1 then
+      fails := fails ++ [s!"the deadline moved over the restart ({deadline0} -> {deadline1})"]
+    if !(← waitForCondition "the move completes" 900 (movedAway c t.pod t.uid t.node)) then
+      fails := fails ++ ["the move did not complete after the restart"]
+    let ca ← caState.get
+    c.event s!"fake CA: released {ca.releasedTotal}"
+    if ca.releasedTotal > 1 then fails := fails ++ [s!"the fake CA released {ca.releasedTotal} nodes (a duplicate reservation?)"]
+    return result fails
+
+/-- E17: the same pod UID is uncordoned and cordoned again: a fresh attempt key. -/
+def e17 (c : Ctx) : IO TestResult := do
+  match ← startMove c with
+  | .error r => return r
+  | .ok (t, _) =>
+    c.conditions ["E17: uncordon, then cordon the same node (the pod keeps its UID, no move started): a new request with attempt 2, a new reservation pod name, two request units"]
+    let mut fails : List String := []
+    if !(← waitForCondition "a reservation pod exists" 120 (return !(← rsvPods c).isEmpty)) then
+      rsvDiag c
+      return .fail "no reservation pod"
+    let first ← rsvPods c
+    uncordon t.node
+    if !(← waitForCondition "the reservation pod is deleted" 180 (return (← rsvPods c).isEmpty)) then
+      fails := fails ++ ["the reservation pod was not deleted after the uncordon"]
+    match ← podOf c t.pod with
+    | some p => if p.uid != t.uid then return .fail (notSetUp "the pod was replaced; the same UID is the point of the scenario")
+    | none => return .fail (notSetUp "the pod is gone")
+    discard <| kubectl ["cordon", t.node]
+    if !(← waitForCondition "a second reservation pod exists" 180 do
+        let now ← rsvPods c
+        return !now.isEmpty && now != first) then
+      fails := fails ++ ["no second reservation pod (with another name) after cordoning the same node again"]
+      rsvDiag c
+    let units ← reqUnits c
+    c.event s!"request units: {units}"
+    if units.length != 2 then fails := fails ++ [s!"{units.length} request unit(s), 2 expected: {units}"]
+    if !units.any (·.endsWith "/1") || !units.any (·.endsWith "/2") then fails := fails ++ [s!"the attempts are not 1 and 2: {units}"]
+    if !units.all (·.startsWith t.uid) then fails := fails ++ [s!"a unit is not keyed by the pod UID {t.uid}: {units}"]
+    uncordon t.node
     return result fails
 
 /-! ## Suites -/
@@ -575,6 +967,27 @@ def suites : List TestSuite :=
       e11
   , suiteOf "cr-deleted" (cfgOf "rsv-e12" (reserveEnv 1200)) { maxNodes := 1, delaySec := 120 }
       "E12: the FlareCluster is deleted while the reservation exists: the reservation pod is garbage collected through its ownerReference"
-      e12 ]
+      e12
+  , suiteOf "zone" { cfgOf "rsv-e8" (reserveEnv 1200) with dataZone := some "zone-a" } { maxNodes := 2, delaySec := 10, wantZone := some "zone-a", wrongFirst := true }
+      "E8: the pods and their reservation require zone-a: the first node the autoscaler adds is zone-b (the reservation does not bind there), the zone-a node comes later and takes the move; the wrong node is scaled down"
+      e8 (zones := ["zone-a", "zone-a", "zone-a", "zone-b", "zone-a"])
+  , suiteOf "spread-skew" (cfgOf "rsv-e13" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
+      "E13: the reservation is placeable but the recreated pod is not (hard zone spread in the new template): the old pod is not released, FlareCordonMovePlacementRejected, no second reservation"
+      e13 (zones := ["zone-a", "zone-a", "zone-a", "zone-a", "zone-b"])
+  , suiteOf "template-pre-pending" (cfgOf "rsv-e14" (reserveEnv 1200)) { maxNodes := 1, delaySec := 60 }
+      "E14: the StatefulSet template cannot be read before the move starts: unverified, the old pod is kept, no move; readable again, the move runs"
+      e14
+  , suiteOf "template-pre-released" (cfgOf "rsv-e15" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
+      "E15: the StatefulSet template cannot be read right before released: unverified, the old pod is not released; readable again, the move completes"
+      e15
+  , suiteOf "crash-after-create" (cfgOf "rsv-e16" (reserveEnv 1200)) { maxNodes := 1, delaySec := 30 }
+      "E16: the operator is killed right after the reservation pod was created, before waiting is persisted: one reservation pod, one request unit, the deadline not extended, the move completes"
+      e16
+  , suiteOf "recordon" (cfgOf "rsv-e17" (reserveEnv 1200)) { maxNodes := 1, delaySec := 120 }
+      "E17: the same pod UID is uncordoned and cordoned again: a fresh attempt key (attempt 2), a second reservation pod, two request units"
+      e17
+  , suiteOf "template-changed" (cfgOf "rsv-e18" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
+      "E18: OnDelete, the old pod fits and the new template (a 900Gi memory request) would not: the check reads the template, the old pod is not released"
+      e18 ]
 
 end FlareOperator.E2E.Tests.CordonReservation

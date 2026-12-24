@@ -1,0 +1,40 @@
+# Multi-node kind for the cordon capacity reservation: three data workers for the flared
+# pods and two STANDBY data workers that register already tainted
+# flare-e2e/standby=true:NoSchedule (the fake cluster autoscaler takes the taint off a node
+# to "add" it). Registering tainted means no pod is ever scheduled there before the suite's
+# own taint call; the suite still verifies the taint before every scenario.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          taints:
+            - key: flare-e2e/standby
+              value: "true"
+              effect: NoSchedule
+  - role: worker
+    labels:
+      flare-e2e/data: "true"
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          taints:
+            - key: flare-e2e/standby
+              value: "true"
+              effect: NoSchedule

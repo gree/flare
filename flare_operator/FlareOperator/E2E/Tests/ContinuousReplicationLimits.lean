@@ -1904,7 +1904,7 @@ def redundantDiscardSuite : TestSuite := {
     -- it is never granted nor discarded. LAST in the suite: the master and
     -- the other slave are deleted (tmpfs, their data is gone) and the node
     -- stays cordoned until the teardown.
-    { name := "redundant copy, no master: the other slave is gone, a replica restarts and parks with its copy (master only, KEPT), then the master is lost too — while the partition has no master the replica's copy (same copy id, its items) is kept: no grant, no DISCARDED, no copy.discarded marker"
+    { name := "redundant copy, no master: a replica parks with its copy (the operator's discard off meanwhile), the other slave is lost and the discard is on again (master only, KEPT), then the master is lost too — while the partition has no master the replica's copy (same copy id, its items) is kept: no grant, no DISCARDED, no copy.discarded marker"
       run := do
         let ns := redundantDiscardCfg.«namespace»
         if !(← redundantWaitWhole c ns) then return .fail "precondition: the partition is not whole (master + 2 Active slaves, items equal)"
@@ -1913,34 +1913,47 @@ def redundantDiscardSuite : TestSuite := {
         let mPod := podOf mFqdn
         let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
         let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
-        -- with s2 gone and s1's container in its restart back-off, 2 of 3 are
-        -- down and the blast-radius breaker trips and freezes the map: s1 then
-        -- stays Active and never rebuilds (E2E 51464444644). This test is about
-        -- the discard rule, not the breaker: it never trips here
+        -- two of three pods go away for good here: the blast-radius breaker
+        -- would freeze the map (E2E 51464444644). This test is about the
+        -- discard rule, not the breaker: it never trips here
         if let .error e ← kubectlPatch "flarecluster" redundantDiscardCfg.name ns "{\"spec\":{\"circuitBreaker\":{\"minUnavailableToTrip\":4}}}" then
           return .fail s!"could not raise the breaker's trip count: {e}"
-        IO.sleep 10000
+        -- the operator's discard is switched (the operator rolls) and waited for
+        let setDiscard (arg : String) : IO Bool := do
+          match ← kubectl ["set", "env", s!"deployment/{redundantDiscardCfg.operatorName}", "-n", ns, arg] with
+          | .error _ => return false
+          | .ok _ => kubectlRolloutStatus s!"deployment/{redundantDiscardCfg.operatorName}" ns 240
+        -- s1 must park WITH its copy while s2 is still a real copy: with the
+        -- discard on it would be granted (test 1), so it is off until s2 is gone
+        -- (a restart with only the master left stays Active: E2E 51473055767)
+        if !(← setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD=off") then return .fail "could not switch the operator's discard off"
+        if let .error e ← c.killFlaredIn s1 then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"precondition: could not restart flared in {s1}: {e}"
+        let parked ← waitForCondition s!"{s1} parks with its copy: rebuild_blocked=no_space" 900 do
+          let some ip ← getPodIp s1 ns | return false
+          return (← c.statStr ip "rebuild_blocked") == some "no_space"
+        if !parked then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"precondition: {s1} did not park on no_space"
+        let some s1Ip ← getPodIp s1 ns | return .fail s!"no IP for {s1}"
+        let some copy0 ← c.statStr s1Ip "rocksdb_copy_id" | return .fail s!"precondition: no copy id on {s1}"
+        let items0 ← c.currItems s1Ip
+        if items0 == 0 then return .fail s!"precondition: {s1}'s parked copy has no items"
         -- the deleted pods must not come back (their tmpfs copies are gone)
         match ← kubectl ["cordon", kindNode] with
-        | .error e => return .fail s!"could not cordon {kindNode}: {e}"
+        | .error e => discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"; return .fail s!"could not cordon {kindNode}: {e}"
         | .ok _ => pure ()
         let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
         discard <| kubectl ["delete", "pod", s2, "-n", ns, "--grace-period=0", "--force", "--wait=false"]
         let s2Out ← waitForCondition s!"{s2} is no longer an Active slave in the operator's map" 300 do
           let view ← c.nodeView
           return !(view.any fun e => podOf e.fqdn == s2 && e.role == 1 && e.state == 0)
-        if !s2Out then return .fail s!"precondition: {s2} stayed an Active slave after its pod was deleted"
-        -- s1 restarts with its copy: only the master is left (KEPT), the
-        -- staged copy does not fit beside it and the rebuild parks
-        if let .error e ← c.killFlaredIn s1 then return .fail s!"precondition: could not restart flared in {s1}: {e}"
-        let parked ← waitForCondition s!"{s1} parks with its copy: rebuild_blocked=no_space" 900 do
-          let some ip ← getPodIp s1 ns | return false
-          return (← c.statStr ip "rebuild_blocked") == some "no_space"
-        if !parked then return .fail s!"precondition: {s1} did not park on no_space with only the master left"
-        let some s1Ip ← getPodIp s1 ns | return .fail s!"no IP for {s1}"
-        let some copy0 ← c.statStr s1Ip "rocksdb_copy_id" | return .fail s!"precondition: no copy id on {s1}"
-        let items0 ← c.currItems s1Ip
-        if items0 == 0 then return .fail s!"precondition: {s1}'s parked copy has no items"
+        if !s2Out then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"precondition: {s2} stayed an Active slave after its pod was deleted"
+        -- the discard is on again (the default) for the rest: only the master is left
+        if !(← setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-") then return .fail "could not switch the operator's discard back on"
         -- the master is lost: no copy of the partition but s1's is left
         let tLost := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
         discard <| kubectl ["delete", "pod", mPod, "-n", ns, "--grace-period=0", "--force", "--wait=false"]

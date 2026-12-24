@@ -367,7 +367,12 @@ def handoverSuite : TestSuite := {
 private def ssCfg : ClusterConfig := { hcCfg with
   name := "hist-cont-seqspace"
   «namespace» := "flare-hist-cont-seqspace"
-  debugPod := "debug-hist-cont-seqspace" }
+  debugPod := "debug-hist-cont-seqspace"
+  -- an empty replacement pod would otherwise be bootstrapped from a RocksDB
+  -- checkpoint, which keeps the source's sequence space — the very case this
+  -- suite is not about. The env-gated test seam (inert unless set) refuses the
+  -- snapshot so every rebuild here is a full dump.
+  flaredEnv := [("FLARE_TEST_DISABLE_SNAPSHOT_BOOTSTRAP", "1")] }
 
 /-- how many of `pfx_0 .. pfx_{n-1}` the node answers with a VALUE -/
 private def ssCountGets (ip pfx : String) (n : Nat) : IO Nat := do
@@ -423,7 +428,9 @@ def handoverSeqSpaceSuite : TestSuite := {
           let some ip ← getPodIp r ns | return .fail s!"no IP for {r}"
           let seq := (← hcStatIn ssCfg ip "rocksdb_latest_sequence_number").bind String.toNat?
           let cur := (← hcStatIn ssCfg ip "rocksdb_repl_last_lsn").bind String.toNat?
-          IO.eprintln s!"# {r}: own sequence {seq}, follow cursor {cur}"
+          let snaps := (← hcStatIn ssCfg ip "rocksdb_snapshot_bootstrap")
+          IO.eprintln s!"# {r}: own sequence {seq}, follow cursor {cur}, snapshot bootstraps {snaps}"
+          if snaps.getD "0" != "0" then return .fail s!"precondition: {r} was bootstrapped from a snapshot ({snaps}), not rebuilt by a full dump"
           match seq, cur with
           | some a, some c => if a >= c then return .fail s!"precondition: {r} was not rebuilt by a full dump (own sequence {a} >= cursor {c})"
           | _, _ => return .fail s!"precondition: {r} sequence / cursor unreadable"

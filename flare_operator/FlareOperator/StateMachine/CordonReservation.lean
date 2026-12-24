@@ -113,6 +113,13 @@ def capacityNeededNodes (nodes : List NodeFact) (pod : PodFact) (srcNode : Strin
   | none => podNodesNeeded nodes pod
   | some s => (podNodesNeeded (nodes ++ [virtualNode s dsCpuM dsMemB]) pod).filter (· != vnodeName)
 
+/-- What the DaemonSet / kube-system residents of `node` request (cpu m, memory B):
+    a new node of the pool carries them too (§10.1). Our own pods are not residents. -/
+def daemonRequests (placed : List PodFact) (node : String) : Nat × Nat :=
+  let rs := placed.filter fun p =>
+    !p.done && p.node == node && !isReservationPod p && (p.daemon || p.«namespace» == "kube-system")
+  (rs.foldl (fun a p => a + p.cpuM) 0, rs.foldl (fun a p => a + p.memB) 0)
+
 /-- the volume's own placement terms on a node (keep: the PV's; reseed: the class's) -/
 private def volumeFits (vols : Except String (List VolRead)) (n : NodeFact) : Bool :=
   match vols with
@@ -376,6 +383,17 @@ def buildPodJson (cfg : Cfg) (cluster ns : String) (r : Reservation) (owner : Ow
             [("apiVersion", Json.str owner.apiVersion), ("kind", Json.str owner.kind), ("name", Json.str owner.name),
              ("uid", Json.str owner.uid), ("controller", Json.bool false), ("blockOwnerDeletion", Json.bool false)]])]),
      ("spec", spec)]
+
+/-- The volume terms the reservation (and `P'`) must carry: keep → the PV's
+    nodeAffinity, reseed → the StorageClass's allowedTopologies, else none. -/
+def volumeTerms (choice : Choice) (vols : Except String (List VolRead)) : List (List Req) :=
+  match vols with
+  | .error _ => []
+  | .ok vs =>
+    match choice with
+    | .keep _ => vs.flatMap fun v => match v.pv with | .ok p => p.affinity | .error _ => []
+    | .reseed _ _ => (match vs with | [v] => (match v.sc with | .ok sc => sc.allowedTopologies | .error _ => []) | _ => [])
+    | _ => []
 
 /-- the pod listing path of the reservations of one cluster, for adoption -/
 def reservationSelector (cluster : String) : String := s!"{labelReservation}={cluster}"

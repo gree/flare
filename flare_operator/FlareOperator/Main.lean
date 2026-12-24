@@ -61,6 +61,8 @@ import FlareOperator.StateMachine.MoveReadiness
 import FlareOperator.StateMachine.CountGate
 import FlareOperator.StateMachine.CountEnable
 import FlareOperator.K8s.CountGateBridge
+import FlareOperator.StateMachine.CordonReservation
+import FlareOperator.K8s.ReservationBridge
 
 namespace FlareOperator
 
@@ -240,6 +242,13 @@ initialize countGateRunningRef : IO.Ref Bool ← IO.mkRef false
 initialize countGateStatusRef : IO.Ref (String × Nat) ← IO.mkRef ("", 0)
 initialize countGateViewRef : IO.Ref CountGate.GateView ← IO.mkRef CountGate.GateView.initial
 
+/-- first mono ms the recreated pod (uid) was seen: the steal grace (this process) -/
+initialize rsvPrimeSeenRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
+/-- the placement check of a bound recreated pod, once per uid (this process) -/
+initialize rsvPrimeCheckRef : IO.Ref (List (String × Option String)) ← IO.mkRef []
+/-- recreated pods reported as not placed after the grace (this process; resets with a restart) -/
+initialize rsvStealsRef : IO.Ref Nat ← IO.mkRef 0
+
 private def nodeReplacementEnabled : IO Bool := do
   return (← IO.getEnv "FLARE_NODE_REPLACEMENT") != some "off"
 
@@ -257,6 +266,27 @@ private def nodeReplacementCfg : IO NodeMove.Config := do
            unservedTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_UNSERVED_TIMEOUT_SECONDS" 1800) * 1000,
            resyncTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_RESYNC_TIMEOUT_SECONDS" 3600) * 1000,
            unschedSwitchMs := (← envNat "FLARE_NODE_REPLACEMENT_UNSCHEDULABLE_SWITCH_SECONDS" 60) * 1000 }
+
+/-- nodeReplacement.reserveCapacity.* (values.yaml) reach the operator as
+    FLARE_NODE_REPLACEMENT_RESERVE_*. Off unless the chart switch says `on`. -/
+private def reserveCfg : IO CordonReservation.Cfg := do
+  let prio := match ← IO.getEnv "FLARE_NODE_REPLACEMENT_RESERVE_PRIORITY" with
+    | some v => (v.trim.toInt?).getD (-5)
+    | none => (-5 : Int)
+  return { enabled := (← IO.getEnv "FLARE_NODE_REPLACEMENT_RESERVE_CAPACITY") == some "on",
+           waitTimeoutMs := (← envNat "FLARE_NODE_REPLACEMENT_RESERVE_WAIT_TIMEOUT_SECONDS" 1200) * 1000,
+           maxInFlight := ← envNat "FLARE_NODE_REPLACEMENT_RESERVE_MAX_IN_FLIGHT" 1,
+           maxPerCluster := ← envNat "FLARE_NODE_REPLACEMENT_RESERVE_MAX_PER_CLUSTER" 2,
+           maxTotal := ← envNat "FLARE_NODE_REPLACEMENT_RESERVE_MAX_TOTAL" 4,
+           maxAttempts := ← envNat "FLARE_NODE_REPLACEMENT_RESERVE_MAX_ATTEMPTS" 2,
+           maxRequestsPerWindow := ← envNat "FLARE_NODE_REPLACEMENT_RESERVE_MAX_REQUESTS_PER_WINDOW" 2,
+           requestWindowMs := (← envNat "FLARE_NODE_REPLACEMENT_RESERVE_REQUEST_WINDOW_SECONDS" 86400) * 1000,
+           holdMs := (← envNat "FLARE_NODE_REPLACEMENT_RESERVE_HOLD_SECONDS" 3600) * 1000,
+           stealGraceMs := (← envNat "FLARE_NODE_REPLACEMENT_RESERVE_STEAL_GRACE_SECONDS" 30) * 1000,
+           boundMaxMs := (← envNat "FLARE_NODE_REPLACEMENT_RESERVE_BOUND_MAX_SECONDS" 7200) * 1000,
+           priority := prio,
+           priorityClass := (← IO.getEnv "FLARE_NODE_REPLACEMENT_RESERVE_PRIORITY_CLASS").getD "flare-reservation",
+           image := (← IO.getEnv "FLARE_NODE_REPLACEMENT_RESERVE_IMAGE").getD "registry.k8s.io/pause:3.9" }
 
 /-- how long total_connections of `pod` has not increased by more than the
     operator's own stats connections (none = not readable) -/
@@ -343,7 +373,24 @@ private def collectCopies (st : FlareClusterState) (pods : List Bridge.PodInfo) 
 private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterState)
     (repairLed : ReplicaRepair.Ledger) (metrics : OperatorMetrics) (leaseHeld : IO Bool)
     (leaseName : String) : IO (List String) := do
-  if !(← nodeReplacementEnabled) then return []
+  if !(← nodeReplacementEnabled) then
+    -- the reservations belong to the cordon move: with it off, every reservation pod of this
+    -- cluster is deleted and the records are cleared (design §6); nothing else is touched
+    if (← leaseHeld) then
+      match ← Bridge.readNodeMoves crName ns with
+      | .ok (l, raw) =>
+        if !l.reservations.isEmpty then
+          match ← ReservationBridge.listReservationPods crName ns with
+          | .ok pods =>
+            for lp in pods do
+              if !lp.pod.terminating && !lp.pod.uid.isEmpty then
+                let _ ← Bridge.deletePodWithUidPrecondition lp.name ns lp.pod.uid
+            match ← Bridge.casNodeMoves crName ns raw { l with reservations := [] } with
+            | .ok _ => IO.eprintln "[flare-operator] NODE RESERVE: nodeReplacement is off; the reservation pods are deleted and the records cleared"
+            | .error e => IO.eprintln s!"[flare-operator] NODE RESERVE: records not cleared ({e}); the next pass retries"
+          | .error e => IO.eprintln s!"[flare-operator] NODE RESERVE: {e}"
+      | .error _ => pure ()
+    return []
   let cfg ← nodeReplacementCfg
   let heldFallback ← nodeMoveHeldRef.get
   let cordoned ← match ← Bridge.listCordonedNodes with
@@ -411,7 +458,254 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       | .ok pf =>
         match ← Bridge.readPodsOnNodes nodePodsCache (NodeMove.podNodesNeeded nodes pf) with
         | .error e => pure { choice := .blocked s!"the nodes or pods could not be read ({e})" }
-        | .ok placed => pure (NodeMove.planMove nodes pf placed (← Bridge.readPodVolumes podName ns))
+        | .ok placed => pure (NodeMove.planMove nodes pf (CordonReservation.excludeOwnReservation placed podName) (← Bridge.readPodVolumes podName ns))
+  -- ── capacity reservations (design-cordon-reservation) ───────────────────
+  -- Off unless the chart switch is on. Every record is reconciled with its pod
+  -- first (so the moves below see the result); a request is made last, for the
+  -- candidate `next` would start next, and only after the record (with its
+  -- request unit) was persisted is a pod made.
+  let rcfg ← reserveCfg
+  let nowMono ← IO.monoMsNow
+  let nodesOf : IO (Except String (List NodeMove.NodeFact)) := do
+    match ← nodesCache.get with
+    | some r => pure r
+    | none =>
+      let r ← Bridge.readNodeFacts
+      nodesCache.set (some r)
+      pure r
+  let capCache ← IO.mkRef ([] : List (String × Option (CordonReservation.Capacity × List (List NodeMove.Req))))
+  -- is the block of `planMove` for this pod only a lack of capacity (§2.3)?
+  let capacityOf : String → String → IO (Option (CordonReservation.Capacity × List (List NodeMove.Req))) :=
+    fun podName srcNode => do
+      match (← capCache.get).lookup podName with
+      | some r => pure r
+      | none =>
+        let r : Option (CordonReservation.Capacity × List (List NodeMove.Req)) ← do
+          match ← nodesOf with
+          | .error _ => pure none
+          | .ok nodes =>
+            match ← Bridge.readPodFact podName ns with
+            | .error _ => pure none
+            | .ok pf =>
+              let vols ← Bridge.readPodVolumes podName ns
+              let needed := CordonReservation.capacityNeededNodes nodes pf srcNode 0 0 ++ [srcNode]
+              match ← Bridge.readPodsOnNodes nodePodsCache needed with
+              | .error _ => pure none
+              | .ok placed =>
+                let (dsC, dsM) := CordonReservation.daemonRequests placed srcNode
+                let placed' := CordonReservation.excludeOwnReservation placed podName
+                let cap := CordonReservation.capacityOnly nodes pf placed' vols srcNode dsC dsM
+                let terms := match nodes.find? (·.name == srcNode) with
+                  | some sn => CordonReservation.volumeTerms
+                      (NodeMove.planMove (nodes ++ [CordonReservation.virtualNode sn dsC dsM]) pf placed' vols).choice vols
+                  | none => []
+                pure (some (cap, terms))
+        capCache.modify ((podName, r) :: ·)
+        pure r
+  let unvCount ← IO.mkRef ((0 : Nat), (0 : Nat), (0 : Nat))
+  let rejCount ← IO.mkRef (0 : Nat)
+  let violCount ← IO.mkRef (0 : Nat)
+  -- §4.6: the recreated pod on `node`; the template and the revision are read
+  -- FRESH by every call (a result is never reused across the two check points)
+  let placementFor : String → String → NodeMove.MovePlan → IO CordonReservation.Placement :=
+    fun podName node plan => do
+      match ← ReservationBridge.readPodJson podName ns with
+      | .error e => pure (.unverified "template-unreadable" s!"the pod could not be read ({e})")
+      | .ok live =>
+        let sts := ReservationBridge.stsOf live
+        if sts.isEmpty then pure (.unverified "template-unreadable" "the pod has no StatefulSet owner")
+        else
+          let tr ← ReservationBridge.readTemplate sts ns
+          match CordonReservation.primeFacts tr podName ns with
+          | .error (k, w) => pure (.unverified k w)
+          | .ok primeF =>
+            match ← nodesOf with
+            | .error e => pure (.unverified "template-unreadable" s!"the nodes could not be read ({e})")
+            | .ok nodes =>
+              match ← Bridge.readPodsOnNodes nodePodsCache (nodes.map (·.name)) with
+              | .error e => pure (.unverified "template-unreadable" s!"the pods could not be read ({e})")
+              | .ok placed =>
+                let vols ← Bridge.readPodVolumes podName ns
+                pure (CordonReservation.placementCheck nodes placed primeF node (CordonReservation.volumeTerms plan.choice vols))
+  -- the verdict as an Event, a metric and a reason; none = passed
+  let noteVerdict : String → CordonReservation.Placement → IO (Option String) := fun podName v => do
+    match v with
+    | .pass => pure none
+    | .rejected w =>
+      rejCount.modify (· + 1)
+      announce s!"placement-rejected|{podName}|{w}" "FlareCordonMovePlacementRejected"
+        s!"the recreated pod {podName} would not be placed on the reserved node: {w}; the old pod is kept" true
+      pure (some s!"the placement of the recreated pod is refused: {w}")
+    | .unverified k w =>
+      unvCount.modify fun (a, b, c) => if k == "template-unreadable" then (a + 1, b, c) else if k == "revision-unknown" then (a, b + 1, c) else (a, b, c + 1)
+      announce s!"placement-unverified|{podName}|{k}" "FlareCordonMovePlacementUnverified"
+        s!"the placement of the recreated pod {podName} could not be verified ({k}): {w}; the old pod is kept" true
+      pure (some s!"the placement of the recreated pod is not verified ({k}): {w}")
+  let gen := gen?.getD 0
+  -- a record that cannot be acted on: held with the reason, nothing else
+  let holdRsv : NodeMove.Reservation → String → IO Unit := fun r why => do
+    let h : NodeMove.Reservation :=
+      { r with phase := .held, phaseMs := wallNow, holdUntilMs := wallNow + rcfg.holdMs, reason := why, gen }
+    if ← save ((← ledRef.get).upsertRsv h) then
+      IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}@{r.node}: held — {why}"
+      announce s!"rsv|{r.id}|Skipped" "FlareCordonReservationSkipped" s!"capacity reservation for {r.pod} not made: {why}" true
+  -- make the pod of a record that is `requested` (the record, with its unit, is already persisted)
+  let createRsv : NodeMove.Reservation → IO Unit := fun r => do
+    if !(← leaseHeld) then
+      passLeaseLostRef.set true
+      return
+    match ← ReservationBridge.readPodJson r.pod ns with
+    | .error e => IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: the pod could not be read ({e}); the next pass retries"
+    | .ok live =>
+      let pf := NodeMove.PodFact.ofJson live
+      let liveUid := match live.getObjVal? "metadata" with
+        | .ok m => (match m.getObjValAs? String "uid" with | .ok u => u | .error _ => "") | .error _ => ""
+      if liveUid != r.podUid then
+        IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: the pod is not the one recorded (uid {liveUid}); nothing is made"
+        return
+      match ← capacityOf r.pod r.node with
+      | none => IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: the nodes or volumes could not be read; the next pass retries"
+      | some (cap, terms) =>
+        if cap != .trigger then
+          IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: no longer a lack of capacity only; nothing is made"
+        else
+          -- the PriorityClass exists and ranks below the flared pod (§4.3, §9.1)
+          match ← ReservationBridge.readPriorityClass rcfg.priorityClass with
+          | .error e => holdRsv r s!"PriorityClass missing ({e}): the reservation would be made at priority 0"
+          | .ok cv =>
+            let livePrio : Int := match live.getObjVal? "spec" with
+              | .ok sp => (match sp.getObjVal? "priority" with | .ok (Lean.Json.num n) => (n.toString.toInt?).getD 0 | _ => 0)
+              | .error _ => 0
+            match CordonReservation.priorityGuard cv livePrio with
+            | some w => holdRsv r w
+            | none =>
+              match ← ReservationBridge.readClusterUid crName ns with
+              | .error e => IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: {e}; the next pass retries"
+              | .ok cuid =>
+                match CordonReservation.buildPodJson rcfg crName ns r { name := crName, uid := cuid } live pf terms with
+                | .error e => holdRsv r e
+                | .ok pj =>
+                  match ← ReservationBridge.createPod pj with
+                  | .error e => holdRsv r s!"the reservation pod was refused: {e}"
+                  | .ok _ =>
+                    IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}@{r.node}: pod {r.podName} created (attempt {r.attempt})"
+                    announce s!"rsv|{r.id}|Created" "FlareCordonReservationCreated"
+                      s!"reservation pod {r.podName} created for {r.pod} on cordoned node {r.node}: the pod has no spare node, the autoscaler is asked for one" false
+  let rsvNotify : NodeMove.Reservation → String → String → IO Unit := fun r kind text => do
+    IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}@{r.node}: {kind} — {text}"
+    if kind == "PlacementViolation" then
+      violCount.modify (· + 1)
+      announce s!"rsv|{r.id}|{kind}" "FlareCordonMovePlacementViolation" text true
+    else
+      if kind == "Stolen" then
+        if !(← nodeMoveAnnouncedRef.get).contains s!"rsv|{r.id}|{kind}" then rsvStealsRef.modify (· + 1)
+      announce s!"rsv|{r.id}|{kind}" s!"FlareCordonReservation{kind}" text (kind == "Stolen" || kind == "Timeout" || kind == "Skipped")
+  let rsvListed : Option (List ReservationBridge.Listed) ←
+    if rcfg.enabled || !led0.reservations.isEmpty then
+      match ← ReservationBridge.listReservationPods crName ns with
+      | .ok l => pure (some l)
+      | .error e =>
+        IO.eprintln s!"[flare-operator] NODE RESERVE: {e}; nothing is decided about reservations this pass"
+        pure none
+    else pure (some [])
+  if let some listed := rsvListed then
+    -- a reservation pod with no record is an orphan (the record is written first)
+    if rcfg.enabled then
+      for lp in listed do
+        if !led0.reservations.any (·.podName == lp.name) && !lp.pod.terminating && !lp.pod.uid.isEmpty then
+          if (← leaseHeld) then
+            match ← Bridge.deletePodWithUidPrecondition lp.name ns lp.pod.uid with
+            | .ok _ => IO.eprintln s!"[flare-operator] NODE RESERVE: orphan reservation pod {lp.name} (no record) deleted"
+            | .error e => IO.eprintln s!"[flare-operator] NODE RESERVE: orphan {lp.name} not deleted ({e})"
+          else passLeaseLostRef.set true
+    for r in led0.reservations do
+      let ledNow ← ledRef.get
+      let curPod := podByName r.pod
+      -- the recreated pod: when it was first seen, and (bound) whether it violates a constraint
+      let curView : Option CordonReservation.CurPodView ← match curPod with
+        | none => pure none
+        | some p =>
+          if p.uid != r.podUid then
+            if !(← rsvPrimeSeenRef.get).any (·.1 == p.uid) then rsvPrimeSeenRef.modify ((p.uid, nowMono) :: ·)
+          let first := ((← rsvPrimeSeenRef.get).lookup p.uid).getD nowMono
+          let violation : Option String ←
+            if p.uid != r.podUid && !p.nodeName.isEmpty && (r.phase == .handoff || r.phase == .gone) then
+              match (← rsvPrimeCheckRef.get).lookup p.uid with
+              | some v => pure v
+              | none =>
+                let v ← do
+                  match ← nodesOf with
+                  | .error _ => pure none
+                  | .ok nodes =>
+                    match ← Bridge.readPodFact r.pod ns with
+                    | .error _ => pure none
+                    | .ok pfp =>
+                      match ← Bridge.readPodsOnNodes nodePodsCache (nodes.map (·.name)) with
+                      | .error _ => pure none
+                      | .ok placed =>
+                        match CordonReservation.placementCheck nodes placed pfp p.nodeName [] with
+                        | .rejected w => pure (some w)
+                        | _ => pure none
+                rsvPrimeCheckRef.modify ((p.uid, v) :: ·)
+                pure v
+            else pure none
+          pure (some { uid := p.uid, node := p.nodeName, unschedulable := p.unschedulable,
+                       ageMs := if p.uid == r.podUid then 0 else nowMono - first, violation })
+      let movePhase := ((ledNow.moves.filter (·.podUid == r.podUid)).getLast?).map (·.phase)
+      let lp := listed.find? (·.name == r.podName)
+      let pfLive : Except String NodeMove.PodFact ←
+        if r.phase == .bound && lp.isSome then Bridge.readPodFact r.pod ns else pure (.error "")
+      let rpod := lp.map fun x =>
+        { x.pod with reqMatch := match pfLive with
+                                 | .ok pf => x.fact.cpuM == pf.cpuM && x.fact.memB == pf.memB
+                                 | .error _ => true }
+      -- bound: the node is still Ready and schedulable and the plan, with R excluded for this pod, still offers it
+      let roomOk : Bool ←
+        if r.phase == .bound then
+          match ← nodesOf with
+          | .error _ => pure true
+          | .ok nodes =>
+            if !((nodes.find? (·.name == r.boundNode)).any fun n => n.ready && !n.unschedulable) then pure false
+            else
+              let plan ← planPod r.pod
+              pure (match plan.choice with
+                | .keep ns' => (ns' ++ plan.reseedNodes).contains r.boundNode
+                | .reseed _ ns' => (ns' ++ plan.reseedNodes).contains r.boundNode
+                | .noVolume => true
+                | .blocked w => (w.splitOn "could not be read").length > 1)
+        else pure true
+      let stillBlocked : Bool ←
+        if r.phase == .requested && lp.isNone then
+          match ← capacityOf r.pod r.node with
+          | some (.trigger, _) => pure true
+          | some _ => pure false
+          | none => pure true
+        else pure true
+      let robs : CordonReservation.RsvObs :=
+        { nowMs := wallNow, gen, enabled := rcfg.enabled, rpod, cordoned := cordoned.contains r.node,
+          cur := curView, movePhase, roomOk, stillBlocked }
+      let (l1, racts) := ledNow.stepReservation rcfg crName r robs
+      if l1 != ledNow then
+        if !(← save l1) then continue
+        let r1 := (l1.reservations.find? (·.id == r.id)).getD r
+        if r1.phase != r.phase then
+          IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}@{r.node}: {r.phase} -> {r1.phase}{if r1.reason.isEmpty then "" else s!" — {r1.reason}"}"
+      let r1 := ((← ledRef.get).reservations.find? (·.id == r.id)).getD r
+      for a in racts do
+        match a with
+        | .create => createRsv r1
+        | .retry => pure ()
+        | .deletePod uid =>
+          if (← leaseHeld) then
+            match ← Bridge.deletePodWithUidPrecondition r.podName ns uid with
+            | .ok _ => IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: reservation pod {r.podName} deleted (uid {uid})"
+            | .error e => IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: delete of {r.podName} not confirmed ({e}); the next pass reads it again"
+          else passLeaseLostRef.set true
+        | .notify kind text => rsvNotify r1 kind text
+    -- finished records are dropped after a while
+    let ledP := (← ledRef.get).pruneReservations wallNow
+    if ledP != (← ledRef.get) then
+      let _ ← save ledP
   -- ── the running move ────────────────────────────────────────────────
   for m in led0.moves.filter (!·.finished) do
     let st ← stateRef.get
@@ -479,9 +773,26 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
           && cur.any (·.unschedulable) then
         pure (some (← planPod m.pod).reseedNodes.length)
       else pure none
-    let obs : NodeMove.Obs := {
+    let obs0 : NodeMove.Obs := {
       nowMs := wallNow, nodeCordoned := cordoned.contains m.node, cur, handover, successorIsMaster,
       inEndpoints, quietMs := quiet, currConnections := curr, ownProxy, rs := rsObs, altNodes, provisionFailed }
+    -- capacity reservation: the room the move relies on (design §4.4, §4.5, §4.6)
+    let ledR ← ledRef.get
+    let recs := ledR.reservations.filter (·.podUid == m.podUid)
+    let rec? := recs.find? (·.moveId == m.id)
+    let roomLost := rec?.any fun r => r.phase == .requested || r.phase == .waiting || r.phase == .held
+    let releaseHold : Option String ←
+      match rec? with
+      | some r =>
+        if rcfg.enabled && m.phase == .unserved && !m.stuck && r.phase == .bound && NodeMove.drained cfg obs0 then
+          -- right before `released`: a fresh read of the template and the revision (point 2)
+          noteVerdict m.pod (← placementFor m.pod r.boundNode (← planPod m.pod))
+        else pure none
+      | none => pure none
+    let obs : NodeMove.Obs := { obs0 with
+      roomLost, releaseHold,
+      rsvInPlay := recs.any (·.live),
+      rsvEndMs := (recs.filter fun r => r.phase == .gone || r.phase == .held).foldl (fun a r => max a r.phaseMs) 0 }
     let (m1, act) := NodeMove.step cfg m obs
     if m1 != m then
       let l1 := (← ledRef.get).upsert m1 |>.trim
@@ -613,14 +924,38 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
         (others, succ) ← collectCopies st pods repairLed ns cordoned k part role false
       -- the plan (keep / reseed / blocked) is made before anything is
       -- changed, for a pod that could start (a proxy holds no data)
-      let plan : NodeMove.MovePlan ←
+      let plan0 : NodeMove.MovePlan ←
         if movable && (role == "master" || role == "slave") then planPod p.name else pure {}
+      -- capacity reservation: (1) before `pending` the recreated pod must be placeable on the reserved
+      -- node (an unverified or refused placement keeps the move from starting); (2) a held / waiting
+      -- reservation extends the blocked text
+      let plan : NodeMove.MovePlan ←
+        if !rcfg.enabled && led.reservations.isEmpty then pure plan0
+        else
+          let rec? := led.rsvFor p.uid
+          match plan0.choice, rec? with
+          | .blocked w, some r =>
+            let note := if r.phase == .held then s!"{r.reason}"
+              else s!"capacity reservation {r.podName} {r.phase}{if r.boundNode.isEmpty then "" else s!" on {r.boundNode}"}: {r.reason}"
+            pure { plan0 with choice := .blocked s!"{w}; {note}" }
+          | .blocked w, none =>
+            match led.heldNote p.uid wallNow with
+            | some note => pure { plan0 with choice := .blocked s!"{w}; {note}" }
+            | none => pure plan0
+          | _, some r =>
+            if r.phase == .bound && r.moveId.isEmpty then
+              match ← noteVerdict p.name (← placementFor p.name r.boundNode plan0) with
+              | some why => pure { plan0 with choice := .blocked s!"{why}; the old pod stays" }
+              | none => pure plan0
+            else pure plan0
+          | _, none => pure plan0
+
       cands := cands ++ [{ pod := p.name, key := k, uid := p.uid, node := p.nodeName, role,
                            partition := part, others, successor := succ, movable, plan }]
   let (start, blocked) := NodeMove.next cfg led cordoned cands wallNow
   if let .start m := start then
     led := { led with seq := led.seq + 1, blocked := blocked }
-    led := (led.upsert m).trim
+    led := ((led.upsert m).trim).linkMove m.podUid m.id
     if ← save led then
       IO.eprintln s!"[flare-operator] NODE MOVE started: {m.pod} ({m.role}) on cordoned node {m.node}, request {m.id}"
       Bridge.emitEvent crName ns "FlareCordonMoveStarted"
@@ -636,6 +971,33 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       for b in blocked do
         announce s!"blocked|{b.pod}|{b.reason}" "FlareCordonMoveBlocked"
           s!"pod {b.pod} on cordoned node {b.node} cannot be moved: {b.reason}" true
+  -- capacity reservation: ask for a node for the candidate `next` would start next, when its plan is blocked
+  -- by a lack of capacity only (§2). The record and its request unit are one write, before any pod exists.
+  if rcfg.enabled && (← leaseHeld) then
+    let ledQ ← ledRef.get
+    match CordonReservation.reservationCandidate cfg ledQ cordoned cands with
+    | none => pure ()
+    | some c =>
+      -- a live record, or a hold that is not over: nothing to ask, nothing to read
+      let settled : Bool := match ledQ.rsvFor c.uid with
+        | some r => r.live || (r.phase == .held && r.holdUntilMs > wallNow)
+        | none => false
+      let capQ ← if settled then pure none else capacityOf c.pod c.node
+      match capQ with
+      | some (.trigger, _) =>
+        match ← ReservationBridge.countAllReservationPods with
+        | .error e => IO.eprintln s!"[flare-operator] NODE RESERVE {c.pod}: {e}; no request this pass"
+        | .ok total =>
+          let mine := match rsvListed with | some l => l.length | none => 0
+          match ledQ.request rcfg crName c wallNow gen (total - min total mine) with
+          | .none => pure ()
+          | .skipped why =>
+            announce s!"rsv-skip|{c.pod}|{why}" "FlareCordonReservationSkipped" s!"capacity reservation for {c.pod} on {c.node} not made: {why}" true
+          | .made l r =>
+            if ← save l then
+              IO.eprintln s!"[flare-operator] NODE RESERVE {c.pod}@{c.node}: requested {r.id} (attempt {r.attempt}); pod {r.podName} follows"
+              createRsv r
+      | _ => pure ()
   let final ← ledRef.get
   let heldNow := final.heldKeys
   nodeMoveHeldRef.set heldNow
@@ -656,6 +1018,21 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
   | none => pure ()
   metrics.cordonMoveCannotPlace.set (final.moves.filter (·.cannotPlace)).length.toFloat
   metrics.cordonMoveBlocked.set (if final.active.isNone then final.blocked.length.toFloat else 0.0)
+  let liveR := final.reservations.filter (·.live)
+  metrics.cordonReservations.set liveR.length.toFloat
+  metrics.cordonReservationWaitingSeconds.set
+    (match (liveR.filter fun r => r.phase == .requested || r.phase == .waiting).foldl (fun (a : Option Nat) r => match a with | some x => some (min x r.createdMs) | none => some r.createdMs) none with
+     | some t => ((wallNow - t).toFloat / 1000.0)
+     | none => 0.0)
+  metrics.cordonReservationHeld.set (final.reservations.filter (·.phase == .held)).length.toFloat
+  metrics.cordonReservationSteals.set (← rsvStealsRef.get).toFloat
+  metrics.cordonReservationRequests.set (final.reqCount rcfg crName wallNow).toFloat
+  let (uT, uR, uK) ← unvCount.get
+  metrics.placementUnverifiedTemplate.set uT.toFloat
+  metrics.placementUnverifiedRevision.set uR.toFloat
+  metrics.placementUnverifiedKind.set uK.toFloat
+  metrics.placementRejected.set (← rejCount.get).toFloat
+  metrics.placementViolation.set (← violCount.get).toFloat
   return heldNow
 
 /-- Is the cluster laid out so that a cordon move finds a place (StateMachine/

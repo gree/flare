@@ -543,6 +543,18 @@ def results : List (String × Bool) := Id.run do
   r := r ++ [("reserve U11: a retry at the request cap is refused: held with the cap text, no retry action",
               rt2.1.reservations.any (fun x => x.phase == .held && (x.reason.splitOn "maxRequestsPerWindow").length > 1)
               && !rt2.2.contains .retry && hasNotify rt2.2 "Skipped" && rt2.1.reqHistory.length == 2)]
+  -- ── phase 2 helpers: the DaemonSet residents of the source node, the volume terms ──
+  let dsJson := js "{\"metadata\":{\"name\":\"agent\",\"namespace\":\"obs\",\"ownerReferences\":[{\"kind\":\"DaemonSet\",\"name\":\"agent\"}]},\"status\":{\"phase\":\"Running\"},\"spec\":{\"nodeName\":\"w1\",\"containers\":[{\"name\":\"a\",\"resources\":{\"requests\":{\"cpu\":\"200m\",\"memory\":\"1Gi\"}}}]}}"
+  let dsPod := PodFact.ofJson dsJson
+  let sysPod : PodFact := { name := "dns", «namespace» := "kube-system", node := "w1", cpuM := 100, memB := GiB }
+  r := r ++ [("reserve: a DaemonSet-owned pod is read as a resident; the flared pod and the reservation are not",
+              dsPod.daemon && !mpod.daemon
+              && daemonRequests [dsPod, sysPod, mpod, rpodFact "w1"] "w1" == (300, 2 * GiB)
+              && daemonRequests [dsPod, sysPod] "w9" == (0, 0))]
+  r := r ++ [("reserve: volumeTerms: keep -> the PV's terms, reseed -> the class's topology, none -> []",
+              volumeTerms (.keep ["w2"]) (zoneVols "a") == zoneAff "a"
+              && volumeTerms .noVolume (zoneVols "a") == []
+              && volumeTerms (.keep ["w2"]) (.error "x") == [])]
   -- link
   r := r ++ [("reserve: linkMove sets the move id on the live record only",
               (lA.linkMove ca.uid "mv9").reservations.any (·.moveId == "mv9") && !((lA.linkMove "uid-zz" "mv9").reservations.any (·.moveId == "mv9")))]

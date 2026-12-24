@@ -197,6 +197,21 @@ structure OperatorMetrics where
   -- node, and nodes holding two or more masters. Read-only detection.
   placementCopiesShareNode : Gauge
   placementMastersShareNode : Gauge
+  -- capacity reservation of a cordon move (StateMachine/CordonReservation.lean,
+  -- design-cordon-reservation §11): reservation pods alive, the age of the
+  -- oldest one still waiting for a node, records held (timeout / exhausted /
+  -- refused), steals, request units in the window; and the placement check of
+  -- the recreated pod before `released`: unverified by reason, rejected, violation
+  cordonReservations : Gauge
+  cordonReservationWaitingSeconds : Gauge
+  cordonReservationHeld : Gauge
+  cordonReservationSteals : Gauge
+  cordonReservationRequests : Gauge
+  placementUnverifiedTemplate : Gauge
+  placementUnverifiedRevision : Gauge
+  placementUnverifiedKind : Gauge
+  placementRejected : Gauge
+  placementViolation : Gauge
 
   -- Gauge: 1 while the blast-radius circuit breaker is tripped (the FSM's
   -- last pass ended in EmergencyPaused), else 0. Page on this: it means a
@@ -297,6 +312,16 @@ def initMetrics : IO OperatorMetrics := do
   let cordonMoveCannotPlace ← IO.mkRef 0.0
   let placementCopiesShareNode ← IO.mkRef 0.0
   let placementMastersShareNode ← IO.mkRef 0.0
+  let cordonReservations ← IO.mkRef 0.0
+  let cordonReservationWaitingSeconds ← IO.mkRef 0.0
+  let cordonReservationHeld ← IO.mkRef 0.0
+  let cordonReservationSteals ← IO.mkRef 0.0
+  let cordonReservationRequests ← IO.mkRef 0.0
+  let placementUnverifiedTemplate ← IO.mkRef 0.0
+  let placementUnverifiedRevision ← IO.mkRef 0.0
+  let placementUnverifiedKind ← IO.mkRef 0.0
+  let placementRejected ← IO.mkRef 0.0
+  let placementViolation ← IO.mkRef 0.0
   let circuitBreakerTripped ← IO.mkRef 0.0
   let firstBuildWaiting ← IO.mkRef 0.0
   let partitionsDesired ← IO.mkRef 0.0
@@ -343,6 +368,16 @@ def initMetrics : IO OperatorMetrics := do
     cordonMoveCannotPlace := { value := cordonMoveCannotPlace }
     placementCopiesShareNode := { value := placementCopiesShareNode }
     placementMastersShareNode := { value := placementMastersShareNode }
+    cordonReservations := { value := cordonReservations }
+    cordonReservationWaitingSeconds := { value := cordonReservationWaitingSeconds }
+    cordonReservationHeld := { value := cordonReservationHeld }
+    cordonReservationSteals := { value := cordonReservationSteals }
+    cordonReservationRequests := { value := cordonReservationRequests }
+    placementUnverifiedTemplate := { value := placementUnverifiedTemplate }
+    placementUnverifiedRevision := { value := placementUnverifiedRevision }
+    placementUnverifiedKind := { value := placementUnverifiedKind }
+    placementRejected := { value := placementRejected }
+    placementViolation := { value := placementViolation }
     circuitBreakerTripped := { value := circuitBreakerTripped }
     firstBuildWaiting := { value := firstBuildWaiting }
     partitionsDesired := { value := partitionsDesired }
@@ -476,6 +511,7 @@ def formatHistogram (name : String) (labels : String) (h : Histogram) : IO Strin
 
   return output
 
+set_option maxRecDepth 4096 in
 /-- Export all metrics in Prometheus text format -/
 def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String := do
   let labels := "cluster=\"" ++ clusterName ++ "\""
@@ -652,6 +688,32 @@ def exportMetrics (metrics : OperatorMetrics) (clusterName : String) : IO String
   output := output ++ formatGauge "flare_operator_cordon_move_cannot_place" labels (← metrics.cordonMoveCannotPlace.value.get)
   output := output ++ "# HELP flare_operator_placement_copies_share_node Partitions with two or more copies on one Kubernetes node (condition PlacementSpread False; read-only detection)\n"
   output := output ++ "# TYPE flare_operator_placement_copies_share_node gauge\n"
+  output := output ++ "# HELP flare_operator_cordon_reservations Capacity reservations in a live phase (requested, waiting, bound, handoff)\n"
+  output := output ++ "# TYPE flare_operator_cordon_reservations gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_reservations" labels (← metrics.cordonReservations.value.get)
+  output := output ++ "# HELP flare_operator_cordon_reservation_waiting_seconds Age of the oldest reservation waiting for the autoscaler's node\n"
+  output := output ++ "# TYPE flare_operator_cordon_reservation_waiting_seconds gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_reservation_waiting_seconds" labels (← metrics.cordonReservationWaitingSeconds.value.get)
+  output := output ++ "# HELP flare_operator_cordon_reservation_held Reservation records held: timed out, attempts exhausted or refused (alert FlareCordonReservationTimeout)\n"
+  output := output ++ "# TYPE flare_operator_cordon_reservation_held gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_reservation_held" labels (← metrics.cordonReservationHeld.value.get)
+  output := output ++ "# HELP flare_operator_cordon_reservation_steals Recreated pods still Unschedulable after the reservation's room was handed over (this process)\n"
+  output := output ++ "# TYPE flare_operator_cordon_reservation_steals gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_reservation_steals" labels (← metrics.cordonReservationSteals.value.get)
+  output := output ++ "# HELP flare_operator_cordon_reservation_requests Reservation request units consumed in the current window (cap: maxRequestsPerWindow)\n"
+  output := output ++ "# TYPE flare_operator_cordon_reservation_requests gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_reservation_requests" labels (← metrics.cordonReservationRequests.value.get)
+  output := output ++ "# HELP flare_operator_cordon_move_placement_unverified Cordon moves kept because the placement of the recreated pod could not be verified (by reason)\n"
+  output := output ++ "# TYPE flare_operator_cordon_move_placement_unverified gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_move_placement_unverified" (labels ++ ",reason=\"template-unreadable\"") (← metrics.placementUnverifiedTemplate.value.get)
+  output := output ++ formatGauge "flare_operator_cordon_move_placement_unverified" (labels ++ ",reason=\"revision-unknown\"") (← metrics.placementUnverifiedRevision.value.get)
+  output := output ++ formatGauge "flare_operator_cordon_move_placement_unverified" (labels ++ ",reason=\"kind-not-modelled\"") (← metrics.placementUnverifiedKind.value.get)
+  output := output ++ "# HELP flare_operator_cordon_move_placement_rejected Cordon moves kept because a modelled constraint refuses the recreated pod on the candidate node\n"
+  output := output ++ "# TYPE flare_operator_cordon_move_placement_rejected gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_move_placement_rejected" labels (← metrics.placementRejected.value.get)
+  output := output ++ "# HELP flare_operator_cordon_move_placement_violation Recreated pods bound in violation of a constraint after the reservation was collected\n"
+  output := output ++ "# TYPE flare_operator_cordon_move_placement_violation gauge\n"
+  output := output ++ formatGauge "flare_operator_cordon_move_placement_violation" labels (← metrics.placementViolation.value.get)
   output := output ++ formatGauge "flare_operator_placement_copies_share_node" labels (← metrics.placementCopiesShareNode.value.get)
   output := output ++ "# HELP flare_operator_placement_masters_share_node Kubernetes nodes holding two or more masters (condition PlacementSpread False; read-only detection)\n"
   output := output ++ "# TYPE flare_operator_placement_masters_share_node gauge\n"

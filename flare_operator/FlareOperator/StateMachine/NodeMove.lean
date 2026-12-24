@@ -1185,6 +1185,9 @@ structure PodFact where
       minDomains > 1, a non-default node inclusion policy, a scheduling gate, a
       resource claim, a scheduler other than the default one ...): the check fails closed -/
   unmodelled : List String := []
+  /-- owned by a DaemonSet (a new node has such pods too: the capacity-only
+      judgement subtracts them from the virtual node) -/
+  daemon : Bool := false
   deriving Repr, BEq, Inhabited
 
 open Lean in
@@ -1262,6 +1265,7 @@ def PodFact.ofJson (j : Json) : PodFact :=
     ++ termUnmodelled antiTerms "required podAntiAffinity"
   { name := jstr j ["metadata", "name"], «namespace» := jstr j ["metadata", "namespace"],
     podAff := podAffTerms.map affTerm, unmodelled,
+    daemon := (jlist (jat j ["metadata", "ownerReferences"])).any fun o => jstr o ["kind"] == "DaemonSet",
     spread := spreads.map fun c =>
       { maxSkew := (match jat c ["maxSkew"] with | Json.num n => n.toString.toNat?.getD 1 | _ => 1),
         topologyKey := jstr c ["topologyKey"], hard := jstr c ["whenUnsatisfiable"] == "DoNotSchedule",

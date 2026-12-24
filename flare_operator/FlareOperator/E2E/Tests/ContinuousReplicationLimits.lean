@@ -1913,6 +1913,13 @@ def redundantDiscardSuite : TestSuite := {
         let mPod := podOf mFqdn
         let slaves := (entries.filter fun e => e.role == 1 && e.state == 0 && e.partition == 0).map (podOf ·.fqdn)
         let [s1, s2] := slaves | return .fail s!"precondition: want 2 Active slaves, have {slaves}"
+        -- with s2 gone and s1's container in its restart back-off, 2 of 3 are
+        -- down and the blast-radius breaker trips and freezes the map: s1 then
+        -- stays Active and never rebuilds (E2E 51464444644). This test is about
+        -- the discard rule, not the breaker: it never trips here
+        if let .error e ← kubectlPatch "flarecluster" redundantDiscardCfg.name ns "{\"spec\":{\"circuitBreaker\":{\"minUnavailableToTrip\":4}}}" then
+          return .fail s!"could not raise the breaker's trip count: {e}"
+        IO.sleep 10000
         -- the deleted pods must not come back (their tmpfs copies are gone)
         match ← kubectl ["cordon", kindNode] with
         | .error e => return .fail s!"could not cordon {kindNode}: {e}"
@@ -1926,7 +1933,7 @@ def redundantDiscardSuite : TestSuite := {
         -- s1 restarts with its copy: only the master is left (KEPT), the
         -- staged copy does not fit beside it and the rebuild parks
         if let .error e ← c.killFlaredIn s1 then return .fail s!"precondition: could not restart flared in {s1}: {e}"
-        let parked ← waitForCondition s!"{s1} parks with its copy: rebuild_blocked=no_space" 600 do
+        let parked ← waitForCondition s!"{s1} parks with its copy: rebuild_blocked=no_space" 900 do
           let some ip ← getPodIp s1 ns | return false
           return (← c.statStr ip "rebuild_blocked") == some "no_space"
         if !parked then return .fail s!"precondition: {s1} did not park on no_space with only the master left"

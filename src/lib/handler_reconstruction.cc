@@ -1373,36 +1373,46 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				if (!this->_test_hold("FLARE_TEST_DISCARD_BEFORE_WIPE_HOLD_FILE", "redundant discard before the wipe")) {
 					return -1;
 				}
-				// the checks above took time (room, file walk, test stops): the
-				// grant is checked again, with no map installed in between,
-				// right before the marker that commits the discard
-				struct grant_gate: public discard_commit_gate {
-					cluster* cl;
-					storage* st;
-					const discard_grant& g;
-					grant_gate(cluster* c, storage* s, const discard_grant& x): cl(c), st(s), g(x) {}
-					void hold() { if (cl != NULL) cl->hold_node_map(); }
-					string recheck() {
-						if (cl == NULL) return "role_unknown";
-						discard_grant_facts f = op_rebuild_resume::gather_facts(cl, st, true);
-						f.now_ms = discard_grant_now_ms();
-						return check_discard_grant(g, f, false);
-					}
-					void release() { if (cl != NULL) cl->release_node_map(); }
-				} gate(this->_cluster, this->_storage, grant);
-				rdb->discard_copy(rid, "discard-before-copy", grant.copy_id, true, result, &gate);
-				if (!this->_test_hold("FLARE_TEST_DISCARD_AFTER_WIPE_HOLD_FILE", "redundant discard after the wipe")) {
-					return -1;
-				}
-				if (result == "applied") {
-					rdb->note_redundant_discard();
-					log_warning("REDUNDANT COPY DISCARDED on the operator's word: copy %s (%llu bytes, map version %llu, attempt %llu, request %s); the rebuild starts into the room it freed",
-						grant.copy_id.c_str(), (unsigned long long)freed, (unsigned long long)grant.map_version, (unsigned long long)grant.attempt, rid);
-					v = decide_rebuild_capacity(rdb->get_rebuild_reserve_bytes(), src.size_known, src.copy_bytes,
-						rdb->rebuild_space_available(), need, why);
+				// copy protection, strict: the discard empties this copy BEFORE the
+				// replacement exists, so the source must hold keys and be safe to
+				// rebuild from (an emptied master of the same history is not: its
+				// dump would leave this replica empty — E2E 51534377126, H1). The
+				// operator's redundancy verdict does not read the source's items
+				string gwhy;
+				if (!copy_gate_allows(this->_copy_gate("redundant discard before the copy", gwhy, true))) {
+					log_warning("redundant-copy discard grant NOT used (copy protection refused the source): the live copy is KEPT");
 				} else {
-					log_warning("redundant-copy discard %s did not apply (%s): the live copy is KEPT unless it was already wiped", rid, result.c_str());
-				}
+					// the checks above took time (room, file walk, test stops): the
+					// grant is checked again, with no map installed in between,
+					// right before the marker that commits the discard
+					struct grant_gate: public discard_commit_gate {
+						cluster* cl;
+						storage* st;
+						const discard_grant& g;
+						grant_gate(cluster* c, storage* s, const discard_grant& x): cl(c), st(s), g(x) {}
+						void hold() { if (cl != NULL) cl->hold_node_map(); }
+						string recheck() {
+							if (cl == NULL) return "role_unknown";
+							discard_grant_facts f = op_rebuild_resume::gather_facts(cl, st, true);
+							f.now_ms = discard_grant_now_ms();
+							return check_discard_grant(g, f, false);
+						}
+						void release() { if (cl != NULL) cl->release_node_map(); }
+					} gate(this->_cluster, this->_storage, grant);
+					rdb->discard_copy(rid, "discard-before-copy", grant.copy_id, true, result, &gate);
+					if (!this->_test_hold("FLARE_TEST_DISCARD_AFTER_WIPE_HOLD_FILE", "redundant discard after the wipe")) {
+						return -1;
+					}
+					if (result == "applied") {
+						rdb->note_redundant_discard();
+						log_warning("REDUNDANT COPY DISCARDED on the operator's word: copy %s (%llu bytes, map version %llu, attempt %llu, request %s); the rebuild starts into the room it freed",
+							grant.copy_id.c_str(), (unsigned long long)freed, (unsigned long long)grant.map_version, (unsigned long long)grant.attempt, rid);
+						v = decide_rebuild_capacity(rdb->get_rebuild_reserve_bytes(), src.size_known, src.copy_bytes,
+							rdb->rebuild_space_available(), need, why);
+					} else {
+						log_warning("redundant-copy discard %s did not apply (%s): the live copy is KEPT unless it was already wiped", rid, result.c_str());
+					}
+					}
 			}
 		}
 		if (v != capacity_ok) {

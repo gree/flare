@@ -1918,6 +1918,49 @@ void storage_rocksdb::note_redundant_discard() {
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 }
 
+void storage_rocksdb::set_seed_receive(bool concurrent, uint64_t spool_max_bytes, int max_lag_s, uint64_t reader_max_bps) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_recv_concurrent = concurrent;
+	this->_seed_recv_spool_max_bytes = spool_max_bytes;
+	this->_seed_recv_max_lag_s = max_lag_s;
+	this->_seed_recv_reader_max_bps = reader_max_bps;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+storage_rocksdb::seed_receive_config storage_rocksdb::get_seed_receive() {
+	seed_receive_config c;
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	c.concurrent = this->_seed_recv_concurrent;
+	c.spool_max_bytes = this->_seed_recv_spool_max_bytes;
+	c.max_lag_s = this->_seed_recv_max_lag_s;
+	c.reader_max_bps = this->_seed_recv_reader_max_bps;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return c;
+}
+
+void storage_rocksdb::get_seed_receive_stats(seed_receive_stats& out) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	out.active = this->_seed_recv_active;
+	out.spool_bytes = this->_seed_recv_spool_bytes;
+	out.reader_lag_seconds = this->_seed_recv_lag_s;
+	out.aborted = this->_seed_recv_aborted;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::note_seed_receive(bool active, uint64_t spool_bytes, uint64_t lag_s) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_recv_active = active;
+	this->_seed_recv_spool_bytes = active ? spool_bytes : 0;
+	this->_seed_recv_lag_s = active ? lag_s : 0;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::note_seed_aborted(const std::string& reason) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_recv_aborted[reason]++;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
 void storage_rocksdb::set_rebuild_in_flight(bool b) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	this->_rebuild_in_flight = b;
@@ -2597,6 +2640,14 @@ int storage_rocksdb::open() {
 			// the live DB is not opened over an unresolved switch (review P1)
 			log_err("storage open refused: staging copies could not be cleaned up safely (switch intent present or unreadable)", 0);
 			return -1;
+		}
+		// the WAL spool of an in-cluster rebuild that did not finish (concurrent seed, design §2.5): it belongs to the
+		// attempt whose staging copy was just removed, and nothing of an older checkpoint may be matched against a new one
+		{
+			const int sp = copy_fs::remove_prefixed(this->_data_dir, rebuild_spool_prefix());
+			if (sp > 0) {
+				log_notice("storage open: %d unfinished rebuild WAL spool(s) removed", sp);
+			}
 		}
 		// no transfer of the previous process survives it: its serve and
 		// receive areas are removed (design §5)

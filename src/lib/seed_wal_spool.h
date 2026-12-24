@@ -354,6 +354,27 @@ private:
 	seed_wal_spool& operator=(const seed_wal_spool&);
 };
 
+// The in-cluster rebuild's replay loop (design §6.1 steps 3-4; PR 4): replay rounds of `sp` onto the staging copy `stg`
+// while the reader runs, until the copy has caught up with the reader (converged), then stop the reader and run the last
+// rounds. Nothing here touches the source: after it returns the caller's own catch_up_to(L1) does the remainder.
+struct drive_result {
+	enum status {
+		converged = 0,		// the copy holds everything the reader had; the reader is stopped
+		reader_ended,		// the reader stopped quietly before convergence (the source's serve ended): what was durable is applied
+		failed,				// `reason`: a replay refusal, or the reader failed (lsn_purged, identity, spool full for too long ...)
+		stopped,			// the caller's stop() asked
+	};
+	status		st;
+	string		reason;
+	uint64_t	rounds;
+	uint64_t	cursor;
+	drive_result(): st(converged), rounds(0), cursor(0) {}
+};
+// `stop` is asked between rounds. `note` is called after each round with the reader's numbers (the metrics). `idle_ms`
+// is the wait after a round that applied nothing.
+drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string& incarnation,
+	std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms = 50);
+
 }	// namespace seed_spool
 }	// namespace flare
 }	// namespace gree

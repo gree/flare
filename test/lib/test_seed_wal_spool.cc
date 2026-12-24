@@ -35,6 +35,8 @@
 #include <storage_rocksdb.h>
 #include <op_repl_sync_wal.h>
 #include <seed_wal_spool.h>
+#include <rebuild_seed.h>
+#include <op_repl_snapshot.h>
 #include <wal_archive.h>
 #include <util.h>
 #include "connection_iostream.h"
@@ -49,6 +51,7 @@
 #include <pthread.h>
 
 #include <functional>
+#include <thread>
 #include <sstream>
 #include <boost/lexical_cast.hpp>
 #include <rocksdb/write_batch.h>
@@ -2379,6 +2382,417 @@ void test_watch_calls_the_abort_once() {
 	usleep(100000);
 	w.stop();
 	cppcut_assert_equal(1, calls);
+}
+// }}}
+
+// {{{ drive_replay: the in-cluster rebuild's replay loop (design §6.1 steps 3-4; PR 4)
+// Replay rounds onto the staging copy while the reader runs; converged when the copy has what the reader had; the reader is stopped.
+void test_drive_converges_and_stops_the_reader_with_an_empty_spool() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 120, 200);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 5000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	int notes = 0;
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, [&notes](const spool_stats&) { notes++; }, 5);
+	cppcut_assert_equal(static_cast<int>(drive_result::converged), static_cast<int>(r.st));
+	cppcut_assert_equal(latest, f.stg->get_repl_last_lsn());
+	cppcut_assert_equal(latest, r.cursor);
+	cut_assert_true(notes >= 1);
+	cut_assert_false(sp.running());
+	cut_assert_false(sp.failed());
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());		// every segment deleted after its cursor was durable
+	cppcut_assert_equal(static_cast<uint32_t>(f.src->count() - 1), f.stg->count());
+	for (int i = 0; i < 120; i += 13) {
+		char k[32];
+		snprintf(k, sizeof(k), "w%08d", i);
+		string v;
+		cut_assert_equal_int(0, get_key(f.stg, k, v));
+		cppcut_assert_equal(string(200, 'v'), v);
+	}
+}
+
+// Under writes: a writer keeps going while the copy replays; the copy converges with the reader (within the bound) and holds
+// a contiguous prefix: every key up to its cursor, none after.
+void test_drive_converges_while_the_source_is_written() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 50, 200);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 4000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	int stop_writer = 0;
+	int written = 50;
+	std::thread writer([&]() {
+		while (!__atomic_load_n(&stop_writer, __ATOMIC_SEQ_CST) && written < 400) {
+			char k[32];
+			snprintf(k, sizeof(k), "w%08d", written);
+			set_key(f.src, k, string(200, 'v'));
+			written++;
+			usleep(2000);
+		}
+	});
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, std::function<void(const spool_stats&)>(), 5);
+	__atomic_store_n(&stop_writer, 1, __ATOMIC_SEQ_CST);
+	writer.join();
+	cppcut_assert_equal(static_cast<int>(drive_result::converged), static_cast<int>(r.st));
+	const uint64_t cur = f.stg->get_repl_last_lsn();
+	cut_assert_true(cur > f.cp);
+	cut_assert_true(cur <= f.src->get_latest_sequence_number());
+	// a contiguous prefix: the keys of sequences cp+1..cur (one key per sequence here), none beyond
+	for (uint64_t q = f.cp + 1; q <= cur; q += 7) {
+		char k[32];
+		snprintf(k, sizeof(k), "w%08d", static_cast<int>(q - f.cp - 1));
+		string v;
+		cut_assert_equal_int(0, get_key(f.stg, k, v));
+	}
+	char nk[32];
+	snprintf(nk, sizeof(nk), "w%08d", static_cast<int>(cur - f.cp));
+	string nv;
+	cut_assert_true(get_key(f.stg, nk, nv) != 0);
+	cppcut_assert_equal(static_cast<size_t>(0), spool_files(spool_dir).size());
+}
+
+// A small cap: the reader pauses on a full spool, the replay frees it, the loop converges; nothing was dropped.
+void test_drive_converges_through_a_full_spool() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 200, 300);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 4000;
+	c.cap_bytes = 30000;
+	c.slice_batches = 10;
+	c.probe_ms = 100000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	// let the spool fill first, so the loop starts from a paused reader
+	cut_assert_true(wait_until([&]() { return sp.snapshot().paused; }, 10000));
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, std::function<void(const spool_stats&)>(), 5);
+	cppcut_assert_equal(static_cast<int>(drive_result::converged), static_cast<int>(r.st));
+	cut_assert_true(r.rounds > 1);
+	cppcut_assert_equal(latest, f.stg->get_repl_last_lsn());
+	cppcut_assert_equal(static_cast<uint32_t>(f.src->count() - 1), f.stg->count());
+}
+
+// The master's serve ended under the reader (seed_unknown after the first slice): the reader stops quietly, what is durable is
+// applied, and the loop reports it (the caller's catch-up asks the source for the rest).
+void test_drive_a_quiet_reader_end_applies_what_is_durable_and_reports_it() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 40);
+	fake_server srv(f.src);
+	srv.tamper = [](int idx, const string&, const string& reply) -> string {
+		return idx == 0 ? reply : string("SERVER_ERROR seed_unknown\r\n");
+	};
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, std::function<void(const spool_stats&)>(), 5);
+	cppcut_assert_equal(static_cast<int>(drive_result::reader_ended), static_cast<int>(r.st));
+	cut_assert_false(sp.failed());
+	cut_assert_true(f.stg->get_repl_last_lsn() > f.cp);
+	cut_assert_true(f.stg->get_repl_last_lsn() < f.src->get_latest_sequence_number());
+	cppcut_assert_equal(sp.snapshot().durable_head, f.stg->get_repl_last_lsn());
+}
+
+// A reader that FAILED (the source purged its position) is never accepted quietly: the loop fails with the reader's reason.
+void test_drive_a_failed_reader_fails_the_loop_with_its_reason() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 40);
+	fake_server srv(f.src);
+	srv.tamper = [](int idx, const string&, const string& reply) -> string {
+		return idx >= 2 ? string("SERVER_ERROR lsn_purged\r\n") : reply;
+	};
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, std::function<void(const spool_stats&)>(), 5);
+	cppcut_assert_equal(static_cast<int>(drive_result::failed), static_cast<int>(r.st));
+	cut_assert_equal_string(kReasonWalLost, r.reason.c_str());
+}
+
+// A damaged spool record on the receiver's disk fails the loop; the copy keeps a verified prefix only.
+void test_drive_a_damaged_segment_fails_the_loop() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 30, 100);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 100000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 10000));
+	sp.stop();
+	vector<string> names = spool_files(spool_dir);
+	cppcut_assert_equal(static_cast<size_t>(1), names.size());
+	const string path = string(spool_dir) + "/" + names[0];
+	FILE* fp = fopen(path.c_str(), "r+b");
+	fseek(fp, -200, SEEK_END);
+	int ch = fgetc(fp);
+	fseek(fp, -200, SEEK_END);
+	fputc(ch ^ 0x40, fp);
+	fclose(fp);
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, std::function<void(const spool_stats&)>(), 5);
+	cppcut_assert_equal(static_cast<int>(drive_result::failed), static_cast<int>(r.st));
+	cut_assert_true(r.reason.find("spool_corrupt") == 0);
+	cppcut_assert_equal(f.cp, f.stg->get_repl_last_lsn());
+}
+
+// The caller's stop (a shutdown) ends the loop between rounds; the reader is left to the caller's cleanup.
+void test_drive_stops_when_asked() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 20);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return true; }, std::function<void(const spool_stats&)>(), 5);
+	cppcut_assert_equal(static_cast<int>(drive_result::stopped), static_cast<int>(r.st));
+	sp.stop();
+	sp.cleanup();
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+}
+// }}}
+
+// {{{ rebuild_seed: the in-cluster glue (offer, header capability, reader, precheck, abort accounting, cleanup)
+struct seed_log {
+	vector<string>	aborted;
+	int				publishes;
+	bool			active;
+	uint64_t		last_bytes;
+	seed_log(): publishes(0), active(false), last_bytes(0) {}
+};
+
+rebuild_seed::params seed_params(fixture& f, fake_server& srv, seed_log& lg, uint64_t free_bytes = 100ULL << 30) {
+	rebuild_seed::params p;
+	p.spool_dir = spool_dir;
+	p.base_dir = ".";
+	p.epoch = f.epoch;
+	p.master_id = f.mid;
+	p.max_bps = 0;
+	p.floor_bytes = 1ULL << 20;
+	p.factory = factory_for(&srv);
+	p.probe = [free_bytes](const string&) {
+		space_info si;
+		si.ok = true;
+		si.free_bytes = free_bytes;
+		si.device_bytes = free_bytes * 2;
+		return si;
+	};
+	p.publish = [&lg](bool a, uint64_t b, uint64_t) { lg.publishes++; lg.active = a; lg.last_bytes = b; };
+	p.aborted = [&lg](const string& r) { lg.aborted.push_back(r); };
+	return p;
+}
+
+op_repl_snapshot::seed_header capability(fixture& f, uint64_t total = 1ULL << 20) {
+	op_repl_snapshot::seed_header h;
+	h.cp_seq = f.cp;
+	h.master_id = f.mid;
+	h.nfiles = 3;
+	h.has_seed = true;
+	h.token = "0123456789abcdef0123456789abcdef";
+	h.total_bytes = total;
+	return h;
+}
+
+// An old master answers the plain header: no reader, no spool, nothing published; the rebuild is the serial one.
+void test_rebuild_seed_old_master_is_the_serial_rebuild() {
+	fixture f;
+	fixture_open(f, true);
+	fake_server srv(f.src);
+	seed_log lg;
+	rebuild_seed rs(seed_params(f, srv, lg));
+	op_repl_snapshot::seed_header h;
+	h.cp_seq = f.cp;
+	h.master_id = f.mid;
+	string why;
+	cut_assert_true(rs.on_header(h, why));
+	cut_assert_false(rs.concurrent());
+	cut_assert_true(rs.spool() == NULL);
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	string r;
+	cut_assert_false(rs.reader_failed(r));
+	cut_assert_true(rs.on_first_file(why));
+	cppcut_assert_equal(0, lg.publishes);
+	rs.end();
+	cppcut_assert_equal(0, lg.publishes);
+}
+
+// The capability: the reader starts, the copy is replayed to convergence, the attempt's end removes the spool and clears the numbers.
+void test_rebuild_seed_capability_starts_the_reader_replays_and_cleans_up() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 60, 150);
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	fake_server srv(f.src);
+	seed_log lg;
+	rebuild_seed rs(seed_params(f, srv, lg));
+	string why;
+	cut_assert_true(rs.on_header(capability(f), why));
+	cut_assert_true(rs.concurrent());
+	cut_assert_true(rs.spool() != NULL);
+	cppcut_assert_equal(f.cp, rs.cp_seq());
+	cut_assert_true(lg.active);
+	cut_assert_true(rs.on_first_file(why));
+	rs.on_progress(1000);
+	cut_assert_true(rs.checkpoint_matches(f.epoch, f.mid));
+	cut_assert_false(rs.checkpoint_matches("another-epoch", f.mid));
+	cut_assert_false(rs.checkpoint_matches(f.epoch, "another-master"));
+	rs.transfer_done();
+	const seed_spool::drive_result r = rs.replay(f.stg, f.stg_inc, []() { return false; });
+	cppcut_assert_equal(static_cast<int>(drive_result::converged), static_cast<int>(r.st));
+	cppcut_assert_equal(latest, f.stg->get_repl_last_lsn());
+	rs.end();
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	cut_assert_false(lg.active);
+	cppcut_assert_equal(static_cast<uint64_t>(0), lg.last_bytes);
+	cut_assert_true(lg.aborted.empty());
+	cut_assert_false(rs.concurrent());
+}
+
+// Every abandon path ends the attempt through the destructor: the reader is stopped and the spool directory is gone.
+void test_rebuild_seed_destructor_removes_the_spool() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 10);
+	fake_server srv(f.src);
+	seed_log lg;
+	{
+		rebuild_seed rs(seed_params(f, srv, lg));
+		string why;
+		cut_assert_true(rs.on_header(capability(f), why));
+		cut_assert_true(wait_until([&]() { return rs.spool()->snapshot().head > f.cp; }, 5000));
+		rs.spool()->stop();		// the group in memory becomes a segment
+		cut_assert_true(spool_files(spool_dir).size() >= 1);
+	}
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	cut_assert_false(lg.active);
+}
+
+void test_rebuild_seed_another_lineage_in_the_header_is_refused() {
+	fixture f;
+	fixture_open(f, true);
+	fake_server srv(f.src);
+	seed_log lg;
+	rebuild_seed rs(seed_params(f, srv, lg));
+	op_repl_snapshot::seed_header h = capability(f);
+	h.master_id = "another-lineage";
+	string why;
+	cut_assert_false(rs.on_header(h, why));
+	cut_assert_equal_string(kReasonSourceChanged, why.c_str());
+	cut_assert_equal_string(kReasonSourceChanged, rs.refused().c_str());
+	cut_assert_false(rs.concurrent());
+	string r;
+	cut_assert_true(rs.reader_failed(r));
+	cut_assert_equal_string(kReasonSourceChanged, r.c_str());
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+}
+
+// No room for a spool beside the files: refused at the header as no_space (the rebuild then parks, as for the files)
+void test_rebuild_seed_no_room_at_the_header_is_no_space() {
+	fixture f;
+	fixture_open(f, true);
+	fake_server srv(f.src);
+	seed_log lg;
+	// free space below the files and the floor: the automatic cap is 0
+	rebuild_seed rs(seed_params(f, srv, lg, 2ULL << 20));
+	string why;
+	cut_assert_false(rs.on_header(capability(f, 8ULL << 20), why));
+	cut_assert_true(why.find("no_space") == 0);
+	cut_assert_equal_string("no_space", rs.refused().c_str());
+	cut_assert_false(rs.concurrent());
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	rs.note_aborted(why);
+	cppcut_assert_equal(static_cast<size_t>(1), lg.aborted.size());
+	cut_assert_equal_string("no_space", lg.aborted[0].c_str());
+}
+
+// The precheck at the first file measures again: the medium shrank (another writer), the files and the spool no longer fit.
+void test_rebuild_seed_first_file_precheck_refuses_when_the_files_do_not_fit() {
+	fixture f;
+	fixture_open(f, true);
+	fake_server srv(f.src);
+	seed_log lg;
+	uint64_t free_now = 100ULL << 30;
+	rebuild_seed::params p = seed_params(f, srv, lg);
+	p.probe = [&free_now](const string&) {
+		space_info si;
+		si.ok = true;
+		si.free_bytes = free_now;
+		si.device_bytes = 200ULL << 30;
+		return si;
+	};
+	rebuild_seed rs(p);
+	string why;
+	cut_assert_true(rs.on_header(capability(f, 10ULL << 20), why));
+	cut_assert_true(rs.concurrent());
+	free_now = 5ULL << 20;		// less than the files (10 MiB) + the spool minimum (1 GiB) + the floor
+	cut_assert_false(rs.on_first_file(why));
+	cut_assert_true(why.find("no_space") == 0);
+	cut_assert_equal_string("no_space", rs.refused().c_str());
+	rs.end();
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+}
+
+// A reader that fails (the source purged its position) is reported with its named reason; the abort is counted once, by
+// the part of the reason before ':'.
+void test_rebuild_seed_a_failed_reader_is_reported_and_counted_once() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 20);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string&) -> string { return "SERVER_ERROR lsn_purged\r\n"; };
+	seed_log lg;
+	rebuild_seed rs(seed_params(f, srv, lg));
+	string why;
+	cut_assert_true(rs.on_header(capability(f), why));
+	cut_assert_true(wait_until([&]() { string r; return rs.reader_failed(r); }, 5000));
+	string r;
+	cut_assert_true(rs.reader_failed(r));
+	cut_assert_equal_string(kReasonWalLost, r.c_str());
+	rs.note_aborted(r + ": detail");
+	rs.note_aborted("another");
+	cppcut_assert_equal(static_cast<size_t>(1), lg.aborted.size());
+	cut_assert_equal_string(kReasonWalLost, lg.aborted[0].c_str());
+	// and the replay loop fails with the same reason
+	const seed_spool::drive_result dr = rs.replay(f.stg, f.stg_inc, []() { return false; });
+	cppcut_assert_equal(static_cast<int>(drive_result::failed), static_cast<int>(dr.st));
+	cut_assert_equal_string(kReasonWalLost, dr.reason.c_str());
+	rs.end();
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+}
+
+// The transfer watcher: a reader that fails closes the snapshot connection at once, so the transfer does not run on.
+void test_rebuild_seed_a_failed_reader_closes_the_snapshot_connection() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 20);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string&) -> string { return "SERVER_ERROR lsn_purged\r\n"; };
+	seed_log lg;
+	rebuild_seed rs(seed_params(f, srv, lg));
+	shared_connection snap(new buffer_conn(""));
+	// attach() needs an op_repl_snapshot; the watcher is started by on_header through the connection given to attach, so
+	// give it through the same door with a snapshot operation on a dummy connection
+	op_repl_snapshot sp(snap, f.src);
+	rs.attach(&sp, snap);
+	string why;
+	cut_assert_true(rs.on_header(capability(f), why));
+	cut_assert_true(wait_until([&]() { return !snap->is_available(); }, 5000));
+	rs.end();
 }
 // }}}
 

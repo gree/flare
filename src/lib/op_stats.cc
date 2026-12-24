@@ -530,6 +530,20 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 				_send_stat("seed_reader_unknown_total"              , ss.reader_unknown);
 			}
 			{
+				// concurrent seed, receiving side of the in-cluster rebuild (design §8): the WAL spool, the reader's lag, the
+				// attempts that ended without a proven handoff by reason. Only while a reader runs or an attempt has ended.
+				storage_rocksdb::seed_receive_stats rs;
+				rdb->get_seed_receive_stats(rs);
+				if (rs.active || !rs.aborted.empty()) {
+					_send_stat("seed_spool_bytes"                   , static_cast<long long>(rs.spool_bytes));
+					_send_stat("seed_reader_lag_seconds"            , static_cast<long long>(rs.reader_lag_seconds));
+					for (std::map<std::string, uint64_t>::const_iterator it = rs.aborted.begin(); it != rs.aborted.end(); ++it) {
+						const string k = string("seed_aborted_total.") + it->first;
+						_send_stat(k.c_str(), static_cast<long long>(it->second));
+					}
+				}
+			}
+			{
 				uint64_t cs = 0, cr = 0, ca = 0;
 				string cl;
 				rdb->get_capture_stats(cs, cr, ca, cl);

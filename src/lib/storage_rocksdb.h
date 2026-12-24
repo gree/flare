@@ -428,6 +428,15 @@ protected:
 	bool _verdict_released = false;
 	uint64_t _redundant_discards = 0;
 	bool _rebuild_in_flight = false;
+	// concurrent seed, receiving side of the in-cluster rebuild (design §6.1, §8; under _mutex_rebuild_status)
+	bool _seed_recv_concurrent = true;			// seed-concurrent-wal = auto (off = the serial rebuild)
+	uint64_t _seed_recv_spool_max_bytes = 0;	// seed-wal-spool-max-bytes, 0 = auto
+	int _seed_recv_max_lag_s = 120;				// seed-spool-max-lag-s
+	uint64_t _seed_recv_reader_max_bps = 64ULL << 20;	// seed-wal-reader-max-bps
+	bool _seed_recv_active = false;
+	uint64_t _seed_recv_spool_bytes = 0;
+	uint64_t _seed_recv_lag_s = 0;
+	std::map<std::string, uint64_t> _seed_recv_aborted;
 	// design §9 / decision 2026-10-07 item 4: measured peaks, so the reserve
 	// is set from measurements (receiver = staged rebuild, source = serve)
 	struct peak_set {
@@ -1640,6 +1649,11 @@ public:
 	// --- staging (design §3) ---
 	// A new attempt id (also names staging-/retained- directories).
 	static string new_attempt_id();
+	// The WAL spool of an in-cluster concurrent seed lives BESIDE the staging copy, on the data dir's filesystem:
+	// <data_dir>/rebuild-spool-<attempt>. The prefix is its own (a standby's seed-spool-* directories share a data dir
+	// with nothing of this), and storage open removes what an earlier process left.
+	static const char* rebuild_spool_prefix() { return "rebuild-spool-"; }
+	string rebuild_spool_path(const string& attempt) const { return this->_data_dir + "/" + rebuild_spool_prefix() + attempt; }
 	// Open a separate instance on data_dir/staging-<attempt>: a NEW empty
 	// directory (existing_files=false; refused if it exists) or the files a
 	// snapshot transfer just wrote there (existing_files=true). It always gets
@@ -1681,6 +1695,24 @@ public:
 	bool is_copy_discarded();
 	uint64_t get_redundant_discards();
 	void note_redundant_discard();
+	// concurrent seed, receiving side of the in-cluster rebuild: the options and what the stats show
+	void set_seed_receive(bool concurrent, uint64_t spool_max_bytes, int max_lag_s, uint64_t reader_max_bps);
+	struct seed_receive_config {
+		bool		concurrent;
+		uint64_t	spool_max_bytes;
+		int			max_lag_s;
+		uint64_t	reader_max_bps;
+	};
+	seed_receive_config get_seed_receive();
+	struct seed_receive_stats {
+		bool		active;				// a reader of this node's rebuild runs now
+		uint64_t	spool_bytes;
+		uint64_t	reader_lag_seconds;
+		std::map<std::string, uint64_t>	aborted;	// seed_aborted_total{reason}
+	};
+	void get_seed_receive_stats(seed_receive_stats& out);
+	void note_seed_receive(bool active, uint64_t spool_bytes, uint64_t lag_s);
+	void note_seed_aborted(const std::string& reason);
 	void set_rebuild_in_flight(bool b);
 	bool is_rebuild_in_flight();
 	// peaks: start a measurement window, sample (at most once a second unless

@@ -1,6 +1,6 @@
 # Design: receive the snapshot and the WAL at the same time (external standby and in-cluster rebuild)
 
-Status: design, nothing implemented. Base: `origin/feature/lossless-switch` 60d5e91b.
+Status: design; PR 1-4 implemented (master side, receiver library, standby, in-cluster rebuild). Base: `origin/feature/lossless-switch` 60d5e91b.
 Issue: flare-rebuild-wal-retention (moved into rc82). Read with `docs/WAL_STANDBY_FOLLOW.md` (§4.1, §7.2),
 `docs/design-continuous-wal-replication.md`, `docs/design-rebuild-key-scans.md`, and the branch
 `design/rebuild-wal-retention` (`docs/design-rebuild-wal-retention.md` rev 4, `docs/design-rebuild-snapshot-pin.md`).

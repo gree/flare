@@ -1380,7 +1380,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				// operator's redundancy verdict does not read the source's items
 				string gwhy;
 				if (!copy_gate_allows(this->_copy_gate("redundant discard before the copy", gwhy, true))) {
-					log_warning("redundant-copy discard grant NOT used (copy protection refused the source): the live copy is KEPT");
+					log_warning("redundant-copy discard grant NOT used (copy protection refused the source: %s): the live copy is KEPT", gwhy.c_str());
 				} else {
 					// the checks above took time (room, file walk, test stops): the
 					// grant is checked again, with no map installed in between,

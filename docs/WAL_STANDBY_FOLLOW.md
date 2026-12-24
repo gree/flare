@@ -45,6 +45,11 @@ cluster_partitions = 2        # restore だけが使う: 復元先の新しい�
 sync_writes = true            # 適用した group ごとに DB の WAL を fsync
 block_cache_mb = 256
 write_buffer_mb = 64
+seed_concurrent_wal = auto    # auto | off: snapshot と WAL を同時に受ける（§5.1）。off = 従来の直列 seed。`seed-concurrent-wal` とも書ける
+# seed_spool_max_bytes = 0    # WAL spool の上限（0 = 自動: min(空き - snapshot - 余裕, device の 25 %, 256 GiB)。tmpfs では MemAvailable・cgroup の 10 % まで）
+# seed_spool_dir = /var/lib/flare-standby/spool   # spool を別の device に置く（絶対パス。既定は data_dir の中）
+# seed_spool_max_lag_s = 120  # メモリにある batch が耐久にならないまま超えたら seed を止める（spool_disk_slow）
+# seed_reader_max_bps = 67108864   # WAL reader の上限（0 = なし。snapshot と NIC を取り合わないため）
 
 [partition 0]
 data_dir = /var/lib/flare-standby/p0
@@ -167,6 +172,34 @@ flared --wal-standby-reset CONFIG_FILE PARTITION REASON [--force]
 5. 通ったら `STANDBY_STATE` を `following`（source の識別、自分の incarnation、seed_seq）で書く。
 
 3. と 5. の間で落ちた場合は、記録が `seeding` のままなので次の起動で hold になる（latch が立っているので自動では seed しない。ユーザーの初期化を待つ。無駄だが安全）。ユーザーの初期化の seed も同じ境界で、5. の後に hold と要求を消す。
+
+### 5.1 snapshot と WAL を同時に受ける（concurrent seed、docs/design-concurrent-seed.md）
+
+snapshot の転送が長いと、master の WAL は転送の間に TTL・サイズ上限で消え、commit の直後の最初の `repl_sync_wal` が `lsn_purged` になる
+（hold。12/17 の障害）。新しい master（`rocksdb-snapshot-attach-pin`）に対しては、standby は snapshot の**あいだに WAL も読んで** spool に置く。
+
+1. standby は `repl_snapshot` に `seed <token>` を付けて申し出る。master が `SNAPSHOT <cp_seq> <master_id> <nfiles> seed <token> <total_bytes>` と答えたとき（これが能力）だけ
+   WAL reader を始める。答えが無ければ（古い master）**従来の直列 seed**で、ログに `seed: master has no concurrent WAL` と出る。`seed_concurrent_wal = off` でも直列。
+2. reader は `cp_seq` から WAL を読み、WAL archive の segment（`wal_archive`）として `<data_dir>/seed-spool-<attempt>/` に書く（16 MiB か 10 秒ごとに 1 segment、fsync）。
+   pull では standby 自身の別の接続、reverse dial では **master が dial した制御接続**を使う（partition ごとの mutex で、1 回に 1 つの request/response。`stats` の probe は最大 1 slice 待つ）。
+3. 最初の FILE が来た時点で**容量の事前確認**: `free ≥ total_bytes + spool_min + 余裕`（`spool_min = max(1 GiB, 2 × WAL 速度 × (転送見込み + 600 s))`）。足りなければ `no_space` で止める（何も書かない）。
+4. reader が失敗したら（`seed_wal_lost`・`source_changed`・`source_retired`・`spool_disk_slow` など）、**転送中でも**その場で seed を止める。commit はされず、live の copy・cursor・`STANDBY_STATE` はそのまま。
+5. 転送が済み、staging の識別（epoch・master_id）が reader のものと同じ（S4）で、最後の `stats` が最初と同じなら commit。**reader は動かしたまま**。同じ書き込み（`following`）で `STANDBY_STATE` に `spool <attempt>` が入る。
+6. 以後 spool を live の copy に**replay**する（`apply_wal_batches`、cursor を耐久にしてから segment を消す）。reader の head との差が 4 MiB か 2 秒分になったら reader を止め、残りを replay し、`spool` の行を消して通常の follower に渡す
+   （master には数秒前の位置だけを聞く）。status は `phase=following`・`seed_stage=spool-replay`・`spool_replay_bytes`。
+7. commit の後 reader が終わっても（source が消えた・位置が purge された・切替）、耐久の segment までは適用し、そのあとは通常の follower が cursor から続けて判断する（`lsn_purged` なら従来どおり hold）。
+   replay 自体の失敗（segment の CRC 不一致・gap・apply 拒否）は copy が検証済みの prefix までを持ったまま **HOLD_COPY**（理由 `seed_spool_replay:<reason>`、種類 `seed_spool_replay`）。
+
+**再起動**: 記録に `spool <attempt>` があるまま再起動すると、その spool の耐久 segment を先に適用し（master が purge 済みでもよい）、reader を再開して追いつき、記録から `spool` を消して follower に渡す。
+spool が無ければ cursor から follower が続ける。読めない segment は適用しない（CRC・識別・gap）。`spool` の行は書かれていないときは行ごと無い: 古い版が書いた `STANDBY_STATE` はそのまま読め、
+following の standby を新しい版に**上げても取り直さない**（snapshot なし・hold なし。単体試験と E2E `wal-standby-upgrade`）。取り直し（seeding の中断）の始めに、記録が指さない `seed-spool-*` は全部消す。
+
+**metrics / STATUS**（spool があるか、concurrent seed が 1 回でも終わったときだけ出る）: `spool_bytes`・`spool_full_seconds`（reader が満杯で聞かなかった時間）・`reader_lag_seconds`・`spool_replay_bytes`・`seed_aborted=<reason>:<n>,...`。
+Prometheus: `flare_standby_seed_spool_bytes`、`flare_standby_seed_spool_full_seconds`、`flare_standby_seed_reader_lag_seconds`、`flare_standby_seed_spool_replay_bytes`、`flare_standby_seed_aborted_total{reason}`。
+reason: `seam_gap` `seam_overlap` `crc_mismatch` `bad_batch` `source_changed` `epoch_mismatch` `source_without_identity` `wire_fault` `seed_wal_lost` `lsn_ahead` `seed_unknown` `source_retired` `source_lost` `unknown_reply`
+`spool_io` `spool_disk_slow` `spool_dirty` `checkpoint_identity` `no_space` `transfer_failed` `staged_verify` `commit_failed` `superseded`。
+
+試験用の seam（環境変数。未設定なら何もしない）: `FLARE_TEST_SEED_SPOOL_SLOW_FILE`（spool の segment 書き込みごとに、ファイルの ms だけ待つ）、`FLARE_TEST_SEED_REPLAY_BARRIER_FILE`（ファイルがある間、replay を待つ）。
 
 ## 6. stats とログ
 

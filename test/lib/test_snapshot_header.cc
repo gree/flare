@@ -56,4 +56,49 @@ namespace test_snapshot_header
 		cut_assert_equal_string("SNAPSHOT 44 mid 5 total=99\r\n",
 			snapshot_header::format(44, "mid", 5, false, true, false, 0, 99).c_str());
 	}
+
+	// CONCURRENT SEED (docs/design-concurrent-seed.md §1.2, §8)
+	void test_seed_token_words()
+	{
+		const std::string tok = "0123456789abcdef0123456789ABCDEF";
+		std::string got;
+		cut_assert_equal_int(1, snapshot_header::find_seed_token("0 seed " + tok, got));
+		cut_assert_equal_string(tok.c_str(), got.c_str());
+		cut_assert_equal_int(1, snapshot_header::find_seed_token("0 hdr=ext seed " + tok + "\r\n", got));
+		cut_assert_equal_int(1, snapshot_header::find_seed_token("seed " + tok, got));
+		// no word: as before
+		cut_assert_equal_int(0, snapshot_header::find_seed_token("0", got));
+		cut_assert_equal_int(0, snapshot_header::find_seed_token("0 hdr=ext", got));
+		cut_assert_equal_int(0, snapshot_header::find_seed_token("0 capture 60", got));
+		cut_assert_equal_int(0, snapshot_header::find_seed_token("", got));
+		cut_assert_equal_int(0, snapshot_header::find_seed_token("0 seeds " + tok, got));
+		cut_assert_equal_string("", got.c_str());
+		// the word without a valid token
+		cut_assert_equal_int(-1, snapshot_header::find_seed_token("0 seed", got));
+		cut_assert_equal_int(-1, snapshot_header::find_seed_token("0 seed \r\n", got));
+		cut_assert_equal_int(-1, snapshot_header::find_seed_token("0 seed abc", got));
+		cut_assert_equal_int(-1, snapshot_header::find_seed_token("0 seed " + tok + "0", got));
+		cut_assert_equal_int(-1, snapshot_header::find_seed_token("0 seed 0123456789abcdef0123456789abcdeg", got));
+		cut_assert_equal_string("", got.c_str());
+		cut_assert_true(snapshot_header::is_seed_token(tok));
+		cut_assert_false(snapshot_header::is_seed_token(tok.substr(1)));
+	}
+
+	void test_the_seed_header_is_the_capability_and_the_plain_one_is_unchanged()
+	{
+		const std::string tok = "0123456789abcdef0123456789abcdef";
+		// golden strings of both generations
+		cut_assert_equal_string("SNAPSHOT 44 mid 5 seed 0123456789abcdef0123456789abcdef 99\r\n",
+			snapshot_header::format(44, "mid", 5, false, false, false, 0, 99, tok).c_str());
+		cut_assert_equal_string("SNAPSHOT 44 mid 5 seed 0123456789abcdef0123456789abcdef 99 counts=15402 total=99\r\n",
+			snapshot_header::format(44, "mid", 5, false, true, true, 15402, 99, tok).c_str());
+		// no token: byte for byte the previous form
+		cut_assert_equal_string("SNAPSHOT 44 mid 5\r\n",
+			snapshot_header::format(44, "mid", 5, false, false, false, 0, 99, "").c_str());
+		cut_assert_equal_string("SNAPSHOT 44 mid 5 counts=15402 total=99\r\n",
+			snapshot_header::format(44, "mid", 5, false, true, true, 15402, 99).c_str());
+		// the offer does not change what an older master reads of the request: the word "hdr=ext" is found, "capture" is not
+		cut_assert_true(snapshot_header::request_wants_ext("repl_snapshot 0 hdr=ext seed " + tok));
+		cut_assert_false(snapshot_header::request_wants_ext("repl_snapshot 0 seed " + tok));
+	}
 }

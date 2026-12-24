@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <memory>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -21,6 +22,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <dirent.h>
 #include <fstream>
 #include <algorithm>
 #include <functional>
@@ -36,6 +38,7 @@
 #include "op_repl_snapshot.h"
 #include "op_repl_snapshot_push.h"
 #include "op_repl_sync_wal.h"
+#include "seed_wal_spool.h"
 #include "stats.h"
 #include "storage_rocksdb.h"
 #include "util.h"
@@ -627,6 +630,8 @@ public:
 			_c(c), _p(p), _stopping(stopping), _slot(slot), _rdb(NULL), _fatal(0), _loaded(0), _last_seed_unix(0), _backoff_ms(c.retry_initial_ms),
 			_unprovable(0), _waits(0), _planned_tail_s(0), _latch_set(false), _ever_proven(true), _first_seed_running(false), _held(false), _reset_pending(false), _thread_started(false), _cache_port(0), _cache_at_ms(0), _chain_port(0) {
 		pthread_mutex_init(&this->_mu, NULL);
+		pthread_mutex_init(&this->_ctl_mu, NULL);
+		this->_behind_since_ms = 0;
 		this->_st.partition = p.partition;
 		this->_st.phase = "starting";
 		this->_st.dial = slot != NULL;
@@ -636,6 +641,7 @@ public:
 	}
 	~partition_runner() {
 		delete this->_rdb;
+		pthread_mutex_destroy(&this->_ctl_mu);
 		pthread_mutex_destroy(&this->_mu);
 	}
 
@@ -721,6 +727,8 @@ private:
 	// switch it is the old master, which still holds the chain's tail
 	std::string				_chain_host;
 	int						_chain_port;
+	pthread_mutex_t			_ctl_mu;			// dial: one request/response at a time on the control connection (the reader's slice, a probe)
+	uint64_t				_behind_since_ms;	// concurrent seed: since when the reader has not been at the source's head (0 = at it)
 
 	static void* _entry(void* self) {
 		static_cast<partition_runner*>(self)->_run();
@@ -1131,6 +1139,9 @@ private:
 		this->_load_reset_log();
 		this->_poll_reset();
 		this->_last_seed_unix = this->_state.seeded_unix;
+		// the spool the record names survives (a restart during the replay resumes from it); every other one is of an
+		// attempt that did not reach its commit
+		this->_purge_spools(this->_state.phase == state_record::phase_following ? this->_state.spool : std::string());
 		this->_publish_identity();
 		if (this->_held) {
 			// from the first status on: a held copy shows phase hold and hold 1 at once, not after a hello
@@ -1168,6 +1179,11 @@ private:
 				continue;
 			}
 			const verdict raw = check_local(lv);
+			if (raw.act == act_follow && !lv.state.spool.empty()) {
+				// restart during the replay of a concurrent seed (§5.3b): the durable spool is applied first
+				this->_resume_spool(lv);
+				continue;
+			}
 			if (raw.act == act_reseed) {
 				const verdict v = apply_seed_policy(raw, this->_gate());
 				if (v.act == act_hold) {
@@ -1188,6 +1204,485 @@ private:
 		}
 		this->_set_phase("stopped");
 	}
+
+	// {{{ concurrent seed (docs/design-concurrent-seed.md §1.3, §2, §3, §6.2; PR 3)
+	// While the snapshot files arrive a second stream reads the WAL after the checkpoint into a spool next to the copy. After
+	// the commit the spool is replayed onto the copy with the reader still running, and when it has caught up the normal
+	// follower takes over. A master that does not answer the offer with the capability gets the classic serial seed.
+	static uint64_t _seed_floor_bytes() { return 1ULL << 30; }
+
+	// how the reader reaches the source: its own connection (pull) or the control connection the master dialed (dial)
+	struct reader_io {
+		seed_spool::connection_factory	factory;
+		bool							borrowed;
+		std::function<void()>			lock;
+		std::function<void()>			unlock;
+		std::function<void()>			keepalive;
+		int								retries;
+		reader_io(): borrowed(false), retries(3) {}
+	};
+	// one concurrent seed attempt: the offer, the reader and its spool directory
+	struct seed_attempt {
+		partition_runner*			f;
+		std::string					token;
+		std::string					dir;
+		seed_spool::seed_wal_spool*	spool;
+		bool						concurrent;		// the capability was seen and the reader runs
+		bool						keep;			// the directory stays (a restart resumes from it)
+		uint64_t					total_bytes;
+		uint64_t					received;		// snapshot bytes so far (the progress callback)
+		bool						same_device;	// the spool shares the device of the snapshot files
+		std::string					reason;			// the named reason this attempt ended with ("" = none)
+		// The watcher: a reader that fails ends the transfer AT ONCE (the seed fails while the files still arrive), not at the
+		// next check between files: it closes the snapshot connection, which ends a read blocked on a throttled stream.
+		shared_connection			abort_conn;
+		std::unique_ptr<seed_spool::reader_watch>	watch;
+		explicit seed_attempt(partition_runner* f_): f(f_), spool(NULL), concurrent(false), keep(false), total_bytes(0), received(0),
+			same_device(true) {}
+		void start_watch() {
+			if (!watch && spool != NULL && abort_conn) {
+				seed_spool::seed_wal_spool* sp = spool;
+				shared_connection c = abort_conn;
+				watch.reset(new seed_spool::reader_watch([sp]() { return sp->failed(); }, [c]() { c->close(); }));
+				if (!watch->start()) {
+					watch.reset();
+				}
+			}
+		}
+		void stop_watch() {
+			if (watch) {
+				watch->stop();
+				watch.reset();
+			}
+		}
+		~seed_attempt() {
+			stop_watch();
+			if (spool != NULL) {
+				spool->stop();
+				delete spool;
+				spool = NULL;
+			}
+			if (!keep && !dir.empty() && copy_fs::dir_exists(dir)) {
+				copy_fs::remove_tree_path(dir);
+			}
+			if (concurrent) {
+				f->_spool_ended();
+			}
+		}
+	private:
+		seed_attempt(const seed_attempt&);
+		seed_attempt& operator=(const seed_attempt&);
+	};
+
+	std::string _spool_base() const {
+		return this->_c.seed_spool_dir.empty() ? this->_p.data_dir : this->_c.seed_spool_dir;
+	}
+	std::string _spool_prefix() const {
+		return this->_c.seed_spool_dir.empty() ? std::string("seed-spool-")
+			: "p" + boost::lexical_cast<std::string>(this->_p.partition) + "-seed-spool-";
+	}
+	std::string _spool_path(const std::string& attempt) const {
+		return this->_spool_base() + "/" + this->_spool_prefix() + attempt;
+	}
+	// every spool directory of this partition except `keep_attempt`'s: a seed starts from nothing, nothing of an older
+	// cp_seq may survive (§3 S6)
+	void _purge_spools(const std::string& keep_attempt) {
+		const std::string base = this->_spool_base();
+		const std::string prefix = this->_spool_prefix();
+		DIR* d = opendir(base.c_str());
+		if (d == NULL) {
+			return;
+		}
+		std::vector<std::string> doomed;
+		struct dirent* e;
+		while ((e = readdir(d)) != NULL) {
+			const std::string n = e->d_name;
+			if (n.compare(0, prefix.size(), prefix) == 0 && n.size() > prefix.size()
+					&& (keep_attempt.empty() || n != prefix + keep_attempt)) {
+				doomed.push_back(base + "/" + n);
+			}
+		}
+		closedir(d);
+		for (size_t i = 0; i < doomed.size(); i++) {
+			log_notice("partition %d: the spool %s of an earlier attempt is removed", this->_p.partition, doomed[i].c_str());
+			copy_fs::remove_tree_path(doomed[i]);
+		}
+	}
+	void _spool_ended() {
+		pthread_mutex_lock(&this->_mu);
+		this->_st.spool_active = false;
+		this->_st.spool_bytes = 0;
+		this->_st.spool_replay_bytes = 0;
+		this->_st.spool_reader_lag_s = 0;
+		pthread_mutex_unlock(&this->_mu);
+		this->_behind_since_ms = 0;
+	}
+	// the reader's numbers into the status (called from the transfer's progress callback and the replay loop)
+	void _note_spool(seed_attempt& sa, bool replaying) {
+		if (sa.spool == NULL) {
+			return;
+		}
+		const seed_spool::spool_stats s = sa.spool->snapshot();
+		const uint64_t now = now_ms();
+		if (s.caught_up) {
+			this->_behind_since_ms = 0;
+		} else if (this->_behind_since_ms == 0) {
+			this->_behind_since_ms = now;
+		}
+		pthread_mutex_lock(&this->_mu);
+		this->_st.spool_active = true;
+		this->_st.spool_bytes = s.spool_bytes + s.mem_bytes;
+		this->_st.spool_full_ms = s.paused_ms;
+		this->_st.spool_reader_lag_s = this->_behind_since_ms == 0 ? 0 : (now - this->_behind_since_ms) / 1000;
+		this->_st.spool_replay_bytes = replaying ? s.spool_bytes + s.mem_bytes : 0;
+		pthread_mutex_unlock(&this->_mu);
+	}
+	// A concurrent attempt that ended without a proven handoff: counted by its named reason (the part before ':')
+	void _seed_aborted(seed_attempt& sa, const std::string& full_reason) {
+		if (!sa.concurrent || !sa.reason.empty()) {
+			return;
+		}
+		std::string r = full_reason;
+		const size_t c = r.find(':');
+		if (c != std::string::npos) {
+			r = r.substr(0, c);
+		}
+		sa.reason = r;
+		pthread_mutex_lock(&this->_mu);
+		this->_st.seed_aborted[r]++;
+		pthread_mutex_unlock(&this->_mu);
+		log_warning("partition %d: the concurrent seed ends: %s", this->_p.partition, full_reason.c_str());
+	}
+
+	reader_io _pull_io(const std::string& host, int port) {
+		reader_io io;
+		const int connect_ms = this->_c.connect_timeout_ms, read_ms = this->_c.read_timeout_ms;
+		io.factory = [host, port, connect_ms, read_ms]() { return bounded_connection(host, port, connect_ms, read_ms); };
+		io.borrowed = false;
+		io.retries = 3;
+		return io;
+	}
+	// the control connection the master dialed: one request/response at a time, shared with _probe_dial
+	reader_io _dial_io(const shared_dial_session& sess) {
+		reader_io io;
+		const int read_ms = this->_c.read_timeout_ms;
+		io.factory = [sess]() { return shared_connection(sess->conn); };
+		io.borrowed = true;
+		io.retries = 0;
+		io.lock = [this, sess, read_ms]() {
+			pthread_mutex_lock(&this->_ctl_mu);
+			sess->conn->set_deadline_from_now(read_ms + 3000);
+		};
+		io.unlock = [this, sess]() {
+			sess->conn->clear_deadlines();
+			pthread_mutex_unlock(&this->_ctl_mu);
+		};
+		io.keepalive = [this, sess]() {
+			source_identity t;
+			this->_probe_dial(sess, t);		// a `stats` is a request: the session is not idle
+		};
+		return io;
+	}
+
+	seed_spool::config _spool_config(const seed_attempt& sa, const reader_io& io, const wal_archive::identity& id, uint64_t cp_seq) {
+		seed_spool::config cfg;
+		cfg.dir = sa.dir;
+		cfg.token = sa.token;
+		cfg.cp_seq = cp_seq;
+		cfg.id = id;
+		cfg.max_lag_ms = static_cast<int64_t>(this->_c.seed_spool_max_lag_s) * 1000;
+		cfg.max_bps = this->_c.seed_reader_max_bps;
+		cfg.poll_ms = std::max(50, this->_c.poll_interval_ms);
+		cfg.transport_retries = io.retries;
+		cfg.borrowed = io.borrowed;
+		cfg.exchange_lock = io.lock;
+		cfg.exchange_unlock = io.unlock;
+		cfg.keepalive = io.keepalive;
+		// test seam (inert unless the variable is set): the spool's fsync is slowed by the number of milliseconds in the file,
+		// a long value stands for a reader that stops (docs/design-concurrent-seed.md §9.2: C4)
+		const char* slow = getenv("FLARE_TEST_SEED_SPOOL_SLOW_FILE");
+		if (slow != NULL && *slow != '\0') {
+			const std::string file = slow;
+			cfg.before_flush = [file]() {
+				std::ifstream f(file.c_str());
+				long long ms = 0;
+				if (f && (f >> ms) && ms > 0) {
+					for (long long left = ms; left > 0; left -= 100) {
+						usleep(static_cast<useconds_t>(std::min<long long>(left, 100)) * 1000);
+					}
+				}
+			};
+		}
+		return cfg;
+	}
+	// test seam (inert unless the variable is set): the replay waits while the file exists, so a test can restart the
+	// process during the replay (C6)
+	static bool _replay_barrier_up() {
+		const char* f = getenv("FLARE_TEST_SEED_REPLAY_BARRIER_FILE");
+		return f != NULL && *f != '\0' && access(f, F_OK) == 0;
+	}
+
+	// The offer on the snapshot request and, on the header's capability, the reader (§1.2). `before` is the identity probed
+	// before the seed: the stream must carry it (S3).
+	void _seed_offer(op_repl_snapshot* sp, seed_attempt* sa, const std::string& attempt, const source_identity& before, const reader_io& io) {
+		if (!this->_c.seed_concurrent_wal) {
+			log_notice("partition %d: seed: seed_concurrent_wal = off: the classic serial seed", this->_p.partition);
+			return;
+		}
+		sa->token = seed_spool::make_token();
+		sa->dir = this->_spool_path(attempt);
+		sp->set_seed_offer(sa->token);
+		const uint64_t floor = _seed_floor_bytes();
+		sp->set_header_hook([this, sa, before, io, floor](const op_repl_snapshot::seed_header& h, std::string& why) -> bool {
+			if (!h.has_seed) {
+				log_notice("partition %d: seed: master has no concurrent WAL: the classic serial seed", this->_p.partition);
+				return true;
+			}
+			if (h.master_id != before.master_id) {
+				why = seed_spool::kReasonSourceChanged;
+				return false;
+			}
+			if (mkdir_p(this->_spool_base()) < 0) {
+				why = std::string(seed_spool::kReasonSpoolIo) + ": cannot create " + this->_spool_base();
+				return false;
+			}
+			sa->total_bytes = h.total_bytes;
+			sa->same_device = this->_c.seed_spool_dir.empty() || copy_fs::same_device(this->_c.seed_spool_dir, this->_p.data_dir);
+			wal_archive::identity id;
+			id.epoch = before.epoch;
+			id.incarnation = before.incarnation;
+			id.master_id = before.master_id;
+			seed_spool::config cfg = this->_spool_config(*sa, io, id, h.cp_seq);
+			cfg.token = h.token;
+			const seed_spool::space_info si = seed_spool::probe_space(this->_spool_base());
+			uint64_t cap = this->_c.seed_spool_max_bytes;
+			if (si.ram_backed) {
+				cap = seed_spool::auto_cap_ram(si.mem_available, cap, si.cgroup_room);
+			} else if (cap == 0) {
+				cap = seed_spool::auto_cap_disk(si.free_bytes, sa->same_device ? h.total_bytes : 0, floor, si.device_bytes);
+			}
+			if (cap == 0) {
+				why = "no_space: no room for the WAL spool beside the snapshot (" + (si.unreadable.empty() ? std::string("free ")
+					+ boost::lexical_cast<std::string>(si.free_bytes) : si.unreadable) + ")";
+				return false;
+			}
+			cfg.cap_bytes = cap;
+			const bool same = sa->same_device;
+			cfg.reserve = [sa, floor, same]() -> uint64_t {
+				const uint64_t got = __atomic_load_n(&sa->received, __ATOMIC_SEQ_CST);
+				return floor + (same && sa->total_bytes > got ? sa->total_bytes - got : 0);
+			};
+			sa->spool = new seed_spool::seed_wal_spool(cfg, io.factory);
+			if (sa->spool->start() < 0) {
+				why = sa->spool->reason();
+				delete sa->spool;
+				sa->spool = NULL;
+				return false;
+			}
+			sa->concurrent = true;
+			sa->start_watch();
+			log_notice("partition %d: seed: master serves the concurrent WAL (checkpoint %llu, %llu bytes): the reader starts, spool %s, cap %llu",
+				this->_p.partition, (unsigned long long)h.cp_seq, (unsigned long long)h.total_bytes, sa->dir.c_str(), (unsigned long long)cap);
+			return true;
+		});
+		// the precheck of space before the first byte (§2.4 rule 1): the first slices have measured the WAL rate
+		sp->set_first_file_hook([this, sa, floor](std::string& why) -> bool {
+			if (!sa->concurrent) {
+				return true;
+			}
+			const seed_spool::spool_stats st = sa->spool->snapshot();
+			const double rate = this->_c.snapshot_bwlimit_kbps > 0 ? this->_c.snapshot_bwlimit_kbps * 1024.0 : 50.0 * 1048576.0;
+			const uint64_t spool_min = seed_spool::spool_min_bytes(st.wal_bytes_per_second, static_cast<double>(sa->total_bytes) / rate);
+			std::string w;
+			bool ok;
+			if (sa->same_device) {
+				ok = seed_spool::precheck_ok(seed_spool::probe_space(this->_spool_base()), sa->total_bytes, spool_min, floor, &w);
+			} else {
+				ok = seed_spool::precheck_ok(seed_spool::probe_space(this->_spool_base()), 0, spool_min, floor, &w)
+					&& seed_spool::precheck_ok(seed_spool::probe_space(this->_p.data_dir), sa->total_bytes, 0, floor, &w);
+			}
+			if (!ok) {
+				why = "no_space: " + (w.empty() ? std::string("the files and the WAL spool do not fit") : w);
+				return false;
+			}
+			return true;
+		});
+	}
+	// the transfer's watch: an ended reader ends the transfer at once (the seed fails while the files still arrive)
+	bool _reader_alive(seed_attempt* sa, std::string& w) {
+		if (sa->spool != NULL && sa->spool->failed()) {
+			w = "seed reader: " + sa->spool->reason();
+			return false;
+		}
+		return true;
+	}
+
+	// After the commit: replay the spool onto the copy while the reader runs; when the replay has caught up with the reader,
+	// stop it and hand over to the follower (§6.2). `rec` is the durable `following` record (carrying spool=). true = the spool
+	// is drained and the record no longer names it; false = stopping, or the copy was held (the record no longer names it).
+	bool _spool_drain(seed_attempt& sa, state_record rec) {
+		this->_seed_stage("spool-replay");
+		this->_set_phase("following");
+		bool reader_ended = false;
+		std::string reader_reason;
+		uint64_t idle_rounds = 0;
+		for (;;) {
+			if (this->_stop()) {
+				sa.keep = true;		// a restart resumes from the spool
+				return false;
+			}
+			while (_replay_barrier_up() && !this->_stop()) {
+				this->_note_spool(sa, true);
+				usleep(100000);
+			}
+			if (this->_stop()) {
+				sa.keep = true;
+				return false;
+			}
+			if (!reader_ended && (sa.spool->failed() || !sa.spool->running())) {
+				reader_ended = true;
+				reader_reason = sa.spool->reason();
+			}
+			const seed_spool::replay_result rr = sa.spool->replay_round(this->_rdb, this->_rdb->get_incarnation(), 0);
+			this->_note_spool(sa, true);
+			pthread_mutex_lock(&this->_mu);
+			this->_st.cursor = rr.cursor;
+			if (rr.applied > 0) {
+				this->_st.progress_unix = now_unix();
+			}
+			pthread_mutex_unlock(&this->_mu);
+			if (rr.st == seed_spool::replay_result::failed) {
+				return this->_spool_hold(sa, rec, rr.reason);
+			}
+			const bool progressed = rr.segments > 0 || rr.applied > 0;
+			if (reader_ended) {
+				if (progressed) {
+					continue;		// more durable segments may be left
+				}
+				// the reader is over (the source went away, purged the position, switched): what is durable is applied. The
+				// copy is proven and valid to its cursor; the follower asks the source from there and judges it as it always did.
+				if (!reader_reason.empty()) {
+					this->_seed_aborted(sa, reader_reason);
+				}
+				log_warning("partition %d: the WAL reader ended during the replay (%s): the copy holds the spool up to %llu; the follower continues from there",
+					this->_p.partition, reader_reason.empty() ? "stopped" : reader_reason.c_str(), (unsigned long long)rr.cursor);
+				return this->_spool_handoff(sa, rec);
+			}
+			if (sa.spool->converged_at(this->_rdb->get_repl_last_lsn())) {
+				sa.spool->stop();		// the group in memory becomes a segment
+				for (;;) {
+					const seed_spool::replay_result last = sa.spool->replay_round(this->_rdb, this->_rdb->get_incarnation(), 0);
+					this->_note_spool(sa, true);
+					if (last.st == seed_spool::replay_result::failed) {
+						return this->_spool_hold(sa, rec, last.reason);
+					}
+					if (last.segments == 0 && last.applied == 0) {
+						break;
+					}
+				}
+				return this->_spool_handoff(sa, rec);
+			}
+			if (!progressed) {
+				idle_rounds++;
+				this->_sleep_ms(idle_rounds < 5 ? 50 : 200);
+			} else {
+				idle_rounds = 0;
+			}
+		}
+	}
+	// the record no longer names the spool; the directory goes with `sa`
+	bool _spool_handoff(seed_attempt& sa, state_record rec) {
+		sa.spool->stop();
+		sa.spool->cleanup();
+		rec.spool.clear();
+		if (!this->_store_state(rec)) {
+			sa.keep = true;
+			return false;
+		}
+		this->_publish_identity();
+		log_notice("partition %d: the spool is replayed: cursor %llu; the follower takes over", this->_p.partition,
+			(unsigned long long)this->_rdb->get_repl_last_lsn());
+		return true;
+	}
+	// A failure of the replay itself (a refusal, a CRC mismatch on a spool record, a gap): the copy applied a verified
+	// prefix and is HELD with the named reason (the standby never re-seeds by itself).
+	bool _spool_hold(seed_attempt& sa, state_record rec, const std::string& reason) {
+		this->_seed_aborted(sa, reason);
+		sa.spool->stop();
+		sa.keep = true;			// left for diagnosis until the next seed or start removes it
+		rec.spool.clear();
+		if (!this->_store_state(rec)) {
+			return false;
+		}
+		this->_enter_hold("seed_spool_replay:" + reason, this->_local());
+		return false;
+	}
+
+	// A restart while the record names a spool (§5.3b): the durable segments above the cursor are applied first (the master may
+	// already have purged them), the reader asks for what is newer. true = handled (the record no longer names it) or stopping.
+	void _resume_spool(const local_view& lv) {
+		state_record rec = lv.state;
+		const std::string attempt = rec.spool;
+		seed_attempt sa(this);
+		sa.dir = this->_spool_path(attempt);
+		if (!copy_fs::dir_exists(sa.dir)) {
+			log_warning("partition %d: the spool %s named by the record is gone: the follower continues from the cursor %llu", this->_p.partition,
+				sa.dir.c_str(), (unsigned long long)lv.cursor);
+			rec.spool.clear();
+			this->_store_state(rec);
+			return;
+		}
+		reader_io io;
+		if (this->_slot != NULL) {
+			shared_dial_session sess = this->_slot->session();
+			if (!sess || !sess->conn->is_available()) {
+				// no connection yet: the durable segments are applied without a reader, the follower asks the master after
+				io.factory = []() { return shared_connection(); };
+				io.retries = 0;
+			} else {
+				io = this->_dial_io(sess);
+			}
+		} else {
+			std::string host, why;
+			int port = 0;
+			if (this->_master(host, port, why)) {
+				io = this->_pull_io(host, port);
+			} else {
+				io.factory = []() { return shared_connection(); };
+				io.retries = 0;
+			}
+		}
+		wal_archive::identity id;
+		id.epoch = rec.epoch;
+		id.incarnation = rec.incarnation;
+		id.master_id = rec.master_id;
+		seed_spool::config cfg = this->_spool_config(sa, io, id, rec.seed_seq);
+		cfg.token.clear();			// the serve of the old token is long over: a plain reader of the follower's kind
+		cfg.resume = true;
+		cfg.resume_from = lv.cursor;
+		const seed_spool::space_info si = seed_spool::probe_space(this->_spool_base());
+		cfg.cap_bytes = this->_c.seed_spool_max_bytes;
+		if (si.ram_backed) {
+			cfg.cap_bytes = seed_spool::auto_cap_ram(si.mem_available, cfg.cap_bytes, si.cgroup_room);
+		}
+		sa.spool = new seed_spool::seed_wal_spool(cfg, io.factory);
+		if (sa.spool->start() < 0) {
+			// a spool that cannot be trusted is not applied (S5, S6); the follower reads the same WAL from the master
+			log_warning("partition %d: the spool %s cannot be resumed (%s): nothing of it is applied; the follower continues from the cursor %llu",
+				this->_p.partition, sa.dir.c_str(), sa.spool->reason().c_str(), (unsigned long long)lv.cursor);
+			sa.concurrent = true;
+			this->_seed_aborted(sa, sa.spool->reason());
+			rec.spool.clear();
+			this->_store_state(rec);
+			return;
+		}
+		sa.concurrent = true;
+		sa.keep = false;
+		log_notice("partition %d: restart during the replay: the spool %s is resumed at cursor %llu", this->_p.partition, sa.dir.c_str(),
+			(unsigned long long)lv.cursor);
+		this->_spool_drain(sa, rec);
+	}
+	// }}}
 
 	// {{{ seed (repl_snapshot)
 	bool _seed(const std::string& cause) {
@@ -1234,6 +1729,7 @@ private:
 		seeding.master_id.clear();
 		seeding.local_incarnation.clear();
 		seeding.seed_seq = 0;
+		seeding.spool.clear();
 		if (!this->_store_state(seeding)) {
 			return false;
 		}
@@ -1243,53 +1739,115 @@ private:
 			cause.c_str(), before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
 
 		const uint64_t t0 = now_ms();
+		// nothing of an earlier attempt's spool may be matched against this checkpoint (§3 S6)
+		this->_purge_spools("");
 		shared_connection c(bounded_connection(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms));
 		if (c->open() < 0) {
 			this->_set_error("seed: cannot connect to " + source);
 			return false;
 		}
+		// receive into staging: nothing of the live copy is touched until the commit below
+		std::string staging;
+		if (this->_rdb->prepare_snapshot_staging(staging) < 0) {
+			this->_set_error("seed: cannot prepare the staging directory");
+			return false;
+		}
+		struct staging_guard {
+			storage_rocksdb* rdb;
+			std::string dir;
+			bool armed;
+			~staging_guard() { if (armed) rdb->remove_snapshot_staging(dir); }
+		} sguard = { this->_rdb, staging, true };
+		seed_attempt sa(this);
+		sa.abort_conn = c;
 		op_repl_snapshot* sp = new op_repl_snapshot(c, this->_rdb);
-		sp->set_progress([this](uint64_t got, uint64_t total) { this->_seed_bytes(got, total); });
+		sp->set_receive_dir(staging);
+		sp->set_progress([this, &sa](uint64_t got, uint64_t total) {
+			__atomic_store_n(&sa.received, got, __ATOMIC_SEQ_CST);
+			this->_seed_bytes(got, total);
+			this->_note_spool(sa, false);
+		});
 		if (this->_c.snapshot_bwlimit_kbps > 0) {
 			sp->set_bwlimit(static_cast<uint64_t>(this->_c.snapshot_bwlimit_kbps));
 		}
-		// a stop request ends the transfer between files (the swap never starts)
-		sp->set_space_watch([this](std::string& w) -> bool {
+		this->_seed_offer(sp, &sa, seeding.attempt, before, this->_pull_io(host, port));
+		// a stop request ends the transfer between files (the swap never starts), and so does a reader that has failed
+		sp->set_space_watch([this, &sa](std::string& w) -> bool {
 			if (this->_stop()) {
 				w = "stopping";
 				return false;
 			}
-			return true;
+			return this->_reader_alive(&sa, w);
 		});
 		const int rc = sp->run_client();
 		const bool busy = sp->is_busy();
 		const uint64_t seq = sp->get_received_seq();
+		const int64_t carried = sp->get_received_count();
 		delete sp;
+		sa.stop_watch();
+		c->close();
+		if (rc == 0 && sa.spool != NULL && sa.spool->failed()) {
+			this->_seed_aborted(sa, sa.spool->reason());
+			this->_set_error("seed: the WAL reader failed (" + sa.spool->reason() + ")");
+			return false;
+		}
 		if (rc != 0) {
-			this->_set_error(busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
+			if (sa.spool != NULL && sa.spool->failed()) {
+				this->_seed_aborted(sa, sa.spool->reason());
+				this->_set_error("seed: aborted (" + sa.spool->reason() + ")");
+			} else {
+				this->_seed_aborted(sa, "transfer_failed");
+				this->_set_error(busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
+			}
 			log_warning("partition %d: seed from %s %s; the copy in %s is NOT continued (record: seeding)", this->_p.partition,
 				source.c_str(), busy ? "is busy" : "failed", this->_p.data_dir.c_str());
 			return false;
 		}
-		// the swap completed (op_repl_snapshot -> swap_in_snapshot: sentinel, verified checkpoint,
-		// cursor = the checkpoint's exact sequence); now prove it is the source we probed
+		// staging checks (the live copy is still untouched): the staged copy opens and carries the probed history, and (S4) the
+		// history of the WAL stream
+		std::string staged_epoch, staged_master;
+		if (this->_rdb->verify_staged_snapshot(staging, &staged_epoch, &staged_master) < 0) {
+			this->_seed_aborted(sa, "staged_verify");
+			this->_set_error("seed: the staged snapshot failed verification");
+			return false;
+		}
+		if (staged_epoch != before.epoch || staged_master != before.master_id
+				|| (sa.concurrent && !sa.spool->checkpoint_matches(staged_epoch, staged_master))) {
+			this->_seed_aborted(sa, seed_spool::kReasonCheckpointIdentity);
+			this->_set_error("seed: the snapshot is not of the probed history");
+			log_err("partition %d: the staged snapshot carries epoch %s / lineage %s, not the probed %s / %s -> not accepted", this->_p.partition,
+				staged_epoch.c_str(), staged_master.c_str(), before.epoch.c_str(), before.master_id.c_str());
+			return false;
+		}
+		source_identity after;
+		if (!probe_source(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, after) || !after.same_as(before)) {
+			this->_seed_aborted(sa, seed_spool::kReasonSourceChanged);
+			this->_set_error("seed: the source changed during the snapshot");
+			log_err("partition %d: the source's identity changed (or could not be read) while the snapshot was taken -> not accepted", this->_p.partition);
+			return false;
+		}
+		// the commit: sentinel, verified checkpoint, cursor = the checkpoint's exact sequence (the reader keeps running)
+		sguard.armed = false;			// the commit renames the staging directory (or removes it itself)
+		if (this->_rdb->commit_staged_snapshot(staging, seq, carried) < 0) {
+			sguard.armed = true;
+			this->_seed_aborted(sa, "commit_failed");
+			this->_set_error("seed: the snapshot commit failed");
+			return false;
+		}
+		// now prove it is the source we probed
 		const std::string got_epoch = this->_rdb->get_source_epoch();
 		const std::string got_master = this->_rdb->get_master_id();
 		const std::string got_local = this->_rdb->get_incarnation();
 		const uint64_t cursor = this->_rdb->get_repl_last_lsn();
 		if (cursor == 0 || got_local.empty() || got_epoch != before.epoch || got_master != before.master_id) {
+			this->_seed_aborted(sa, seed_spool::kReasonCheckpointIdentity);
 			this->_set_error("seed: the snapshot is not of the probed history");
 			log_err("partition %d: the snapshot carries epoch %s / lineage %s at %llu, not the probed %s / %s -> not accepted", this->_p.partition,
 				got_epoch.c_str(), got_master.c_str(), (unsigned long long)cursor, before.epoch.c_str(), before.master_id.c_str());
 			return false;
 		}
-		source_identity after;
-		if (!probe_source(host, port, this->_c.connect_timeout_ms, this->_c.read_timeout_ms, after) || !after.same_as(before)) {
-			this->_set_error("seed: the source changed during the snapshot");
-			log_err("partition %d: the source's identity changed (or could not be read) while the snapshot was taken -> not accepted", this->_p.partition);
-			return false;
-		}
 		if (seq != 0 && seq != cursor) {
+			this->_seed_aborted(sa, seed_spool::kReasonCheckpointIdentity);
 			this->_set_error("seed: the cursor is not the checkpoint's sequence");
 			log_err("partition %d: the cursor %llu is not the checkpoint's sequence %llu -> not accepted", this->_p.partition,
 				(unsigned long long)cursor, (unsigned long long)seq);
@@ -1304,9 +1862,13 @@ private:
 		following.seed_seq = cursor;
 		following.seed_count = seeding.seed_count + 1;
 		following.attempt.clear();
+		// a concurrent seed: the record names the spool in the same atomic write that makes the copy `following`
+		// (§6.2.2); a restart before the replay is drained resumes from it
+		following.spool = sa.concurrent ? seeding.attempt : std::string();
 		if (!this->_store_state(following)) {
 			return false;
 		}
+		sa.keep = sa.concurrent;
 		this->_after_seed_proven();
 		const uint64_t ms = now_ms() - t0;
 		pthread_mutex_lock(&this->_mu);
@@ -1326,6 +1888,11 @@ private:
 		log_notice("partition %d: SEEDED from %s in %llu ms: %llu bytes, cursor %llu, epoch %s, incarnation %s, master_id %s", this->_p.partition,
 			source.c_str(), (unsigned long long)ms, (unsigned long long)this->_rdb->local_copy_bytes(), (unsigned long long)cursor,
 			before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
+		if (sa.concurrent) {
+			// the copy is proven and at the checkpoint; the spool is replayed onto it with the reader still running, and the
+			// follower takes over a few seconds behind the source (a held or stopped replay is handled inside)
+			this->_spool_drain(sa, following);
+		}
 		scope.proven = true;
 		return true;
 	}
@@ -1382,11 +1949,13 @@ private:
 		seeding.master_id.clear();
 		seeding.local_incarnation.clear();
 		seeding.seed_seq = 0;
+		seeding.spool.clear();
 		if (!this->_store_state(seeding)) {
 			return false;
 		}
 		this->_last_seed_unix = seeding.seeded_unix;
 		seed_scope scope(this);
+		this->_purge_spools("");		// nothing of an earlier attempt's spool may be matched against this checkpoint (§3 S6)
 		log_notice("partition %d: seed from %s (cause %s, reverse dial, session %llu): epoch %s, incarnation %s, master_id %s", this->_p.partition, source.c_str(),
 			cause.c_str(), (unsigned long long)sess->gen, before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
 
@@ -1456,14 +2025,22 @@ private:
 			bool armed;
 			~staging_guard() { if (armed) rdb->remove_snapshot_staging(dir); }
 		} sguard = { this->_rdb, staging, true };
+		seed_attempt sa(this);
+		sa.abort_conn = shared_connection(snap);
 		op_repl_snapshot* sp = new op_repl_snapshot(shared_connection(snap), this->_rdb);
 		sp->set_receive_dir(staging);
-		sp->set_progress([this](uint64_t got, uint64_t total) { this->_seed_bytes(got, total); });
+		sp->set_progress([this, &sa](uint64_t got, uint64_t total) {
+			__atomic_store_n(&sa.received, got, __ATOMIC_SEQ_CST);
+			this->_seed_bytes(got, total);
+			this->_note_spool(sa, false);
+		});
 		if (this->_c.snapshot_bwlimit_kbps > 0) {
 			sp->set_bwlimit(static_cast<uint64_t>(this->_c.snapshot_bwlimit_kbps));
 		}
+		// the WAL reader runs on the control connection the master dialed (§1.3), serialised with the probes
+		this->_seed_offer(sp, &sa, seeding.attempt, before, this->_dial_io(sess));
 		dial_slot* slot = this->_slot;
-		sp->set_space_watch([this, slot, gen, attempt](std::string& w) -> bool {
+		sp->set_space_watch([this, slot, gen, attempt, &sa](std::string& w) -> bool {
 			if (this->_stop()) {
 				w = "stopping";
 				return false;
@@ -1472,15 +2049,30 @@ private:
 				w = "superseded";
 				return false;
 			}
-			return true;
+			return this->_reader_alive(&sa, w);
 		});
 		const int rc = sp->run_client();
 		const bool busy = sp->is_busy();
 		const uint64_t seq = sp->get_received_seq();
 		const int64_t carried = sp->get_received_count();
 		delete sp;
+		sa.stop_watch();
 		snap->close();
+		if (sa.spool != NULL && sa.spool->failed()) {
+			// the reader ended (the position was purged, the source changed or retired, the spool is full of a slow disk ...):
+			// the seed fails now, while the files were still arriving, and nothing is committed
+			const std::string why = sa.spool->reason();
+			this->_seed_aborted(sa, why);
+			this->_set_error("seed: aborted (" + why + ")");
+			if (why.compare(0, strlen(seed_spool::kReasonSourceLost), seed_spool::kReasonSourceLost) == 0
+					|| why.compare(0, strlen(seed_spool::kReasonWireFault), seed_spool::kReasonWireFault) == 0
+					|| why.compare(0, strlen(seed_spool::kReasonUnknownReply), seed_spool::kReasonUnknownReply) == 0) {
+				this->_slot->drop(sess);		// the control connection may carry an unread reply: the master dials again
+			}
+			return false;
+		}
 		if (rc != 0) {
+			this->_seed_aborted(sa, "transfer_failed");
 			this->_set_error(busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
 			log_warning("partition %d: seed from %s %s; the copy in %s is NOT continued (record: seeding)", this->_p.partition,
 				source.c_str(), busy ? "is busy" : "failed", this->_p.data_dir.c_str());
@@ -1489,10 +2081,13 @@ private:
 		// 4. staging checks (still no lock): the staged copy opens, carries the probed history
 		std::string staged_epoch, staged_master;
 		if (this->_rdb->verify_staged_snapshot(staging, &staged_epoch, &staged_master) < 0) {
+			this->_seed_aborted(sa, "staged_verify");
 			this->_set_error("seed: the staged snapshot failed verification");
 			return false;
 		}
-		if (staged_epoch != before.epoch || staged_master != before.master_id) {
+		if (staged_epoch != before.epoch || staged_master != before.master_id
+				|| (sa.concurrent && !sa.spool->checkpoint_matches(staged_epoch, staged_master))) {
+			this->_seed_aborted(sa, seed_spool::kReasonCheckpointIdentity);
 			this->_set_error("seed: the snapshot is not of the probed history");
 			log_err("partition %d: the staged snapshot carries epoch %s / lineage %s, not the probed %s / %s -> not accepted", this->_p.partition,
 				staged_epoch.c_str(), staged_master.c_str(), before.epoch.c_str(), before.master_id.c_str());
@@ -1501,6 +2096,7 @@ private:
 		// 5. the final check: the master that sent it is still the one adopted, with the identity probed
 		source_identity after;
 		if (this->_slot->session() != sess || !this->_probe_dial(sess, after) || !after.same_as(before)) {
+			this->_seed_aborted(sa, seed_spool::kReasonSourceChanged);
 			this->_set_error("seed: the source changed during the snapshot");
 			log_err("partition %d: the source's identity changed (or could not be read) while the snapshot was taken -> not accepted", this->_p.partition);
 			return false;
@@ -1515,6 +2111,7 @@ private:
 			~unlock_guard() { release(); }
 		} lock = { &this->_slot->gate(), true };
 		if (!this->_slot->gate().token_is(gen, attempt)) {
+			this->_seed_aborted(sa, "superseded");
 			this->_set_error("seed: superseded by a newer session");
 			log_warning("partition %d: the snapshot of attempt %s (session %llu) is dropped at the commit: a newer session was adopted; the live copy, its cursor and STANDBY_STATE are unchanged",
 				this->_p.partition, attempt.c_str(), (unsigned long long)gen);
@@ -1524,6 +2121,7 @@ private:
 		sguard.armed = false;			// the commit renames the staging directory (or removes it itself)
 		if (this->_rdb->commit_staged_snapshot(staging, seq, carried) < 0) {
 			sguard.armed = true;		// a refused commit leaves the directory: remove it
+			this->_seed_aborted(sa, "commit_failed");
 			this->_set_error("seed: the snapshot commit failed");
 			return false;
 		}
@@ -1532,6 +2130,7 @@ private:
 		const std::string got_local = this->_rdb->get_incarnation();
 		const uint64_t cursor = this->_rdb->get_repl_last_lsn();
 		if (cursor == 0 || got_local.empty() || got_epoch != before.epoch || got_master != before.master_id || (seq != 0 && seq != cursor)) {
+			this->_seed_aborted(sa, seed_spool::kReasonCheckpointIdentity);
 			this->_set_error("seed: the committed snapshot is not of the probed history");
 			log_err("partition %d: the committed copy carries epoch %s / lineage %s at %llu, not the probed %s / %s (checkpoint %llu) -> not accepted", this->_p.partition,
 				got_epoch.c_str(), got_master.c_str(), (unsigned long long)cursor, before.epoch.c_str(), before.master_id.c_str(), (unsigned long long)seq);
@@ -1546,9 +2145,13 @@ private:
 		following.seed_seq = cursor;
 		following.seed_count = seeding.seed_count + 1;
 		following.attempt.clear();
+		// a concurrent seed: the record names the spool in the same atomic write that makes the copy `following`
+		// (§6.2.2); a restart before the replay is drained resumes from it
+		following.spool = sa.concurrent ? seeding.attempt : std::string();
 		if (!this->_store_state(following)) {
 			return false;
 		}
+		sa.keep = sa.concurrent;
 		lock.release();
 		this->_after_seed_proven();
 		const uint64_t ms = now_ms() - t0;
@@ -1569,6 +2172,11 @@ private:
 		log_notice("partition %d: SEEDED from %s in %llu ms (reverse dial): %llu bytes, cursor %llu, epoch %s, incarnation %s, master_id %s", this->_p.partition,
 			source.c_str(), (unsigned long long)ms, (unsigned long long)this->_rdb->local_copy_bytes(), (unsigned long long)cursor,
 			before.epoch.c_str(), before.incarnation.c_str(), before.master_id.c_str());
+		if (sa.concurrent) {
+			// the copy is proven and at the checkpoint; the spool is replayed onto it with the reader still running, and the
+			// follower takes over a few seconds behind the source (a held or stopped replay is handled inside)
+			this->_spool_drain(sa, following);
+		}
 		scope.proven = true;
 		return true;
 	}
@@ -1580,9 +2188,14 @@ private:
 	// `stats` over the control connection: the master's identity now
 	bool _probe_dial(const shared_dial_session& sess, source_identity& out) {
 		const int read_ms = this->_c.read_timeout_ms;
-		return probe_via([&](const char* req, std::vector<std::string>& lines) {
+		// the control connection carries one request/response at a time: the WAL reader of a concurrent seed holds this
+		// mutex for the length of one slice, a probe waits at most that long
+		pthread_mutex_lock(&this->_ctl_mu);
+		const bool ok = probe_via([&](const char* req, std::vector<std::string>& lines) {
 			return ask_lines_on(shared_connection(sess->conn), read_ms, req, lines);
 		}, out);
+		pthread_mutex_unlock(&this->_ctl_mu);
+		return ok;
 	}
 	// }}}
 

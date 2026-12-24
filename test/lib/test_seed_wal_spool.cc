@@ -167,8 +167,15 @@ struct fake_server {
 	std::function<bool(int, const string&)>						cut;
 	// a request this returns true for is not even forwarded to the real server
 	std::function<bool(int)>									refuse_connect;
+	// the tokens this stand-in of the serve side registered as live serves (see serve())
+	vector<string>		opened;
 	fake_server(storage_rocksdb* s): src(s), connects(0) { pthread_mutex_init(&this->mu, NULL); }
-	~fake_server() { pthread_mutex_destroy(&this->mu); }
+	~fake_server() {
+		for (size_t i = 0; i < this->opened.size(); i++) {
+			this->src->seed_attach_close(this->opened[i]);
+		}
+		pthread_mutex_destroy(&this->mu);
+	}
 	size_t request_count() {
 		pthread_mutex_lock(&this->mu);
 		const size_t n = this->requests.size();
@@ -185,6 +192,24 @@ struct fake_server {
 	string serve(const string& req) {
 		const size_t sp = req.find(' ');
 		const string params = sp == string::npos ? string("\r\n") : req.substr(sp);
+		// The master answers a reader whose token names no live serve with seed_unknown. These tests serve a WAL
+		// from a bare storage, so the token the reader sends stands for the serve of its seed: registered here, with
+		// the checkpoint sequence the reader names first, as the master does when it serves the snapshot. The attach
+		// pin it takes is released by that first slice (lsn == cp_seq), or at the end of the stand-in.
+		{
+			string tok;
+			const size_t at = params.find(" seed ");
+			if (at != string::npos) {
+				tok = params.substr(at + 6);
+				tok = tok.substr(0, tok.find_first_of(" \r\n"));
+			}
+			if (!tok.empty() && !this->src->seed_attach_known(tok)) {
+				if (this->src->seed_attach_open(tok) == 0) {
+					this->src->seed_attach_set_seq(tok, strtoull(params.c_str(), NULL, 10));
+					this->opened.push_back(tok);
+				}
+			}
+		}
 		shared_connection c(new connection_sstream(params));
 		serving_sync_wal op(c, this->src);
 		if (op._parse_text_server_parameters() != 0) {
@@ -571,16 +596,19 @@ void test_wire_snapshot_header_both_generations() {
 	cut_assert_equal_int(-1, parse_snapshot_header("SNAPSHOT x m 2", h));
 }
 
-void test_old_server_ignores_the_token() {
-	// the real server of today parses the request with the trailing `seed <token>` and answers as without it
+void test_server_answers_a_live_token_as_without_it() {
+	// the real server parses the request with the trailing `seed <token>` and, for a token that names a live serve
+	// (registered by the stand-in), answers as without it
 	fixture f;
 	fixture_open(f, false);
 	write_keys(f, 0, 3);
 	fake_server srv(f.src);
-	const string with = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, "tok"));
+	const string with = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, "0123456789abcdef0123456789abcdef"));
 	const string without = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, ""));
 	cut_assert_true(with.find("EPOCH ") == 0);
 	cppcut_assert_equal(without, with);
+	// a token that is not 32 hex characters is refused, not ignored
+	cut_assert_true(srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, "tok")).find("SERVER_ERROR seed_token_invalid") == 0);
 }
 // }}}
 
@@ -1118,6 +1146,68 @@ void test_reader_spools_the_wal_after_the_checkpoint() {
 	cut_assert_false(sp.checkpoint_matches("", ""));
 }
 
+// A BORROWED connection (the control connection a master dialed to a standby): the reader neither opens nor closes it,
+// and every request/response of it is inside the caller's exchange lock (so a probe of the caller never interleaves).
+void test_reader_on_a_borrowed_connection_is_opened_by_nobody_and_never_closed_and_runs_inside_the_lock() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 20, 100);
+	fake_server srv(f.src);
+	shared_connection shared(new fake_conn(&srv));
+	int depth = 0, max_depth = 0, locks = 0, unlocks = 0;
+	pthread_mutex_t m;
+	pthread_mutex_init(&m, NULL);
+	config c = base_config(f);
+	c.borrowed = true;
+	c.transport_retries = 0;
+	c.exchange_lock = [&]() {
+		pthread_mutex_lock(&m);
+		locks++;
+		depth++;
+		if (depth > max_depth) max_depth = depth;
+	};
+	c.exchange_unlock = [&]() {
+		depth--;
+		unlocks++;
+		pthread_mutex_unlock(&m);
+	};
+	seed_wal_spool sp(c, [shared]() { return shared; });
+	cut_assert_equal_int(0, sp.start());
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	sp.stop();
+	cut_assert_false(sp.failed());
+	// nobody opened it (the caller's session was open already) and the reader's stop did not close the caller's connection
+	cppcut_assert_equal(0, srv.connects);
+	cut_assert_true(shared->is_available());
+	cppcut_assert_equal(1, max_depth);
+	cut_assert_true(locks >= 1);
+	cppcut_assert_equal(locks, unlocks);
+	cppcut_assert_equal(static_cast<size_t>(locks), srv.request_count());
+	pthread_mutex_destroy(&m);
+}
+
+// A borrowed connection that breaks ends the attempt as source_lost at once (no reconnect: the session is the caller's).
+void test_reader_on_a_borrowed_connection_that_breaks_fails_without_a_retry() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 20, 100);
+	fake_server srv(f.src);
+	srv.cut = [](int idx, const string&) { return idx >= 1; };
+	shared_connection shared(new fake_conn(&srv));
+	config c = base_config(f);
+	c.borrowed = true;
+	c.transport_retries = 0;
+	c.slice_batches = 3;
+	seed_wal_spool sp(c, [shared]() { return shared; });
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	sp.stop();
+	cut_assert_true(sp.reason().compare(0, strlen(kReasonSourceLost), kReasonSourceLost) == 0);
+	cppcut_assert_equal(0, srv.connects);
+	cppcut_assert_equal(static_cast<size_t>(2), srv.request_count());
+}
+
 void test_reader_groups_by_bytes_and_by_age() {
 	fixture f;
 	fixture_open(f, false);
@@ -1355,6 +1445,49 @@ void test_reader_unknown_seed_and_lost_wal_and_retiring_are_named() {
 	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
 	cut_assert_equal_string(kReasonSourceRetired, sp.reason().c_str());
 	sp.stop();
+}
+
+// The master's serve ends with its last snapshot byte and its token goes with it, while the reader still runs (the receiver's
+// verification, commit and replay follow). A seed_unknown after a slice was served is that end: the reader stops WITHOUT failing
+// (a failed reader aborted the whole seed at the end of every transfer: wal-standby-caps T6/T8 stayed in phase=seeding), and
+// what it received is durable. Before the first slice the same answer still fails closed.
+void test_reader_serve_ended_after_a_slice_stops_without_failing() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 30);
+	fake_server srv(f.src);
+	// the first request is served for real; from the second on the serve is over
+	srv.tamper = [](int idx, const string&, const string& reply) -> string {
+		return idx == 0 ? reply : string("SERVER_ERROR seed_unknown\r\n");
+	};
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return !sp.running(); }, 5000));
+	cut_assert_false(sp.failed());
+	cut_assert_equal_string("", sp.reason().c_str());
+	const spool_stats st = sp.snapshot();
+	cut_assert_true(st.slices >= 1);
+	cut_assert_true(st.head > f.cp);
+	cppcut_assert_equal(st.head, st.durable_head);		// what was received is whole on disk
+	sp.stop();
+	fixture_close(f);
+}
+
+void test_reader_unknown_seed_before_any_slice_still_fails_closed() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 5);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string&) -> string { return "SERVER_ERROR seed_unknown\r\n"; };
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSeedUnknown, sp.reason().c_str());
+	sp.stop();
+	fixture_close(f);
 }
 
 void test_reader_reconnects_and_keeps_its_position_then_gives_up() {
@@ -2204,6 +2337,48 @@ void test_measure_recheck_cost_and_reaction() {
 	free_bytes = 1ULL << 30;
 	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 20000));
 	sp.stop();
+}
+// }}}
+
+// {{{ the transfer's watcher (PR 3): a reader that fails closes the snapshot connection at once and the watcher ends
+void test_watch_reader_failure_closes_the_snapshot_connection_at_once() {
+	shared_connection snap(new buffer_conn(""));
+	cut_assert_true(snap->is_available());
+	int failed = 0;
+	reader_watch w([&failed]() { return __atomic_load_n(&failed, __ATOMIC_SEQ_CST) != 0; }, [snap]() { snap->close(); }, 10);
+	cut_assert_true(w.start());
+	usleep(100000);
+	cut_assert_false(w.fired());
+	cut_assert_true(snap->is_available());
+	const int64_t t0 = mono_ms();
+	__atomic_store_n(&failed, 1, __ATOMIC_SEQ_CST);
+	cut_assert_true(wait_until([&]() { return w.fired(); }, 2000));
+	cut_assert_true(mono_ms() - t0 < 1000);
+	cut_assert_false(snap->is_available());
+	w.stop();
+	w.stop();
+}
+
+void test_watch_stopped_before_a_failure_does_not_close_the_connection() {
+	shared_connection snap(new buffer_conn(""));
+	int failed = 0;
+	reader_watch w([&failed]() { return __atomic_load_n(&failed, __ATOMIC_SEQ_CST) != 0; }, [snap]() { snap->close(); }, 10);
+	cut_assert_true(w.start());
+	w.stop();
+	__atomic_store_n(&failed, 1, __ATOMIC_SEQ_CST);
+	usleep(100000);
+	cut_assert_false(w.fired());
+	cut_assert_true(snap->is_available());
+}
+
+void test_watch_calls_the_abort_once() {
+	int calls = 0;
+	reader_watch w([]() { return true; }, [&calls]() { __atomic_add_fetch(&calls, 1, __ATOMIC_SEQ_CST); }, 5);
+	cut_assert_true(w.start());
+	cut_assert_true(wait_until([&]() { return w.fired(); }, 2000));
+	usleep(100000);
+	w.stop();
+	cppcut_assert_equal(1, calls);
 }
 // }}}
 

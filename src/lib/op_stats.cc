@@ -511,6 +511,25 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			}
 			_send_stat("rocksdb_snapshot_serving"           , rdb->is_snapshot_serving() ? 1 : 0);
 			{
+				// concurrent seed, serving side (docs/design-concurrent-seed.md §4, §8)
+				storage_rocksdb::seed_serve_stats ss;
+				rdb->get_seed_serve_stats(ss);
+				_send_stat("snapshot_serve_pin_seconds"             , ss.pin_seconds);
+				_send_stat("snapshot_serve_pins_held"               , ss.pins_held);
+				_send_stat("snapshot_serve_slot_busy_total.in_cluster", ss.slot_busy[0]);
+				_send_stat("snapshot_serve_slot_busy_total.external"  , ss.slot_busy[1]);
+				_send_stat("snapshot_serve_space_busy_total"        , ss.space_busy);
+				_send_stat("snapshot_serve_serving.in_cluster"      , ss.serving[0]);
+				_send_stat("snapshot_serve_serving.external"        , ss.serving[1]);
+				_send_stat("seed_attach_open"                       , ss.attach_open);
+				_send_stat("seed_attach_timeout_total"              , ss.attach_timeouts);
+				_send_stat("seed_reader_slices_total"               , ss.reader_slices);
+				_send_stat("seed_reader_batches_total"              , ss.reader_batches);
+				_send_stat("seed_reader_bytes_total"                , ss.reader_bytes);
+				_send_stat("seed_reader_attached_total"             , ss.reader_attached);
+				_send_stat("seed_reader_unknown_total"              , ss.reader_unknown);
+			}
+			{
 				uint64_t cs = 0, cr = 0, ca = 0;
 				string cl;
 				rdb->get_capture_stats(cs, cr, ca, cl);

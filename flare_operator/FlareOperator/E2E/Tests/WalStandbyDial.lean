@@ -138,7 +138,7 @@ while true; do
     cat /data/conf.extra 2>/dev/null
     printf '[partition 0]\\ndata_dir = /data/p0\\n[partition 1]\\ndata_dir = /data/p1\\n'
   } > /data/standby.conf
-  FLARE_TEST_STANDBY_COMMIT_BARRIER_FILE=/data/barrier flared --wal-standby-follow /data/standby.conf &
+  FLARE_TEST_STANDBY_COMMIT_BARRIER_FILE=/data/barrier FLARE_TEST_SEED_SPOOL_SLOW_FILE=/data/seed-slow FLARE_TEST_SEED_REPLAY_BARRIER_FILE=/data/seed-replay-barrier flared --wal-standby-follow /data/standby.conf &
   echo $! > /data/pid
   wait $!
   echo \"exit $? $(date +%s)\" >> /data/exits

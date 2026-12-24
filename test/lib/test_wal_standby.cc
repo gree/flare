@@ -17,6 +17,12 @@
 #include <op_repl_sync_wal.h>
 #include <op_repl_snapshot_push.h>
 #include <storage_rocksdb.h>
+#include <wal_archive.h>
+#include <seed_wal_spool.h>
+#include <algorithm>
+#include <functional>
+#include <rocksdb/write_batch.h>
+#include <dirent.h>
 #include <wal_standby.h>
 #include <wal_standby_policy.h>
 
@@ -1262,6 +1268,308 @@ namespace test_wal_standby {
 		}
 		s->close();
 		delete s;
+		cut_remove_path(root.c_str(), NULL);
+	}
+	// }}}
+
+	// {{{ the concurrent seed at the standby (docs/design-concurrent-seed.md §5.3b, §6.2, §8; PR 3)
+	// A standby copy committed from a source's checkpoint (as a seed leaves it), with the record `following` names for it.
+	struct seeded_copy {
+		string		dir;			// the standby's partition directory
+		uint64_t	cp_seq;
+		string		epoch, master_id, src_incarnation, loc_incarnation;
+		seeded_copy(): cp_seq(0) {}
+	};
+	int copy_files_flat(const string& from, const string& to) {
+		DIR* d = opendir(from.c_str());
+		if (d == NULL) {
+			return -1;
+		}
+		struct dirent* e;
+		int rc = 0;
+		while (rc == 0 && (e = readdir(d)) != NULL) {
+			const string n = e->d_name;
+			if (n == "." || n == "..") {
+				continue;
+			}
+			ifstream in((from + "/" + n).c_str(), ios::binary);
+			ofstream out((to + "/" + n).c_str(), ios::binary);
+			out << in.rdbuf();
+			if (!in.good() && !in.eof()) {
+				rc = -1;
+			}
+			out.close();
+			if (!out) {
+				rc = -1;
+			}
+		}
+		closedir(d);
+		return rc;
+	}
+	// `src` (open, with keys) is checkpointed and committed into a new standby directory `dir`; the copy is closed afterwards.
+	void seed_copy_from(storage_rocksdb* src, const string& dir, seeded_copy& out) {
+		string cp;
+		uint64_t cp_seq = 0;
+		cut_assert_equal_int(0, src->create_snapshot_checkpoint(cp, cp_seq));
+		storage_rocksdb* fol = make_rocksdb(dir.c_str());
+		string staging;
+		cut_assert_equal_int(0, fol->prepare_snapshot_staging(staging));
+		cut_assert_equal_int(0, copy_files_flat(cp, staging));
+		cut_assert_equal_int(0, src->remove_snapshot_checkpoint(cp));
+		cut_assert_equal_int(0, fol->commit_staged_snapshot(staging, cp_seq));
+		out.dir = dir;
+		out.cp_seq = cp_seq;
+		out.epoch = fol->get_source_epoch();
+		out.master_id = fol->get_master_id();
+		out.src_incarnation = src->get_incarnation();
+		out.loc_incarnation = fol->get_incarnation();
+		cppcut_assert_equal(cp_seq, fol->get_repl_last_lsn());
+		fol->close();
+		delete fol;
+	}
+	state_record following_record(const seeded_copy& c, const string& spool) {
+		state_record r;
+		r.phase = state_record::phase_following;
+		r.partition = 0;
+		r.source = "127.0.0.1:1";
+		r.epoch = c.epoch;
+		r.incarnation = c.src_incarnation;
+		r.master_id = c.master_id;
+		r.local_incarnation = c.loc_incarnation;
+		r.seed_seq = c.cp_seq;
+		r.seeded_unix = time(NULL) - 10;
+		r.seed_count = 1;
+		r.spool = spool;
+		return r;
+	}
+	void write_text(const string& path, const string& text) {
+		ofstream f(path.c_str(), ios::binary);
+		f << text;
+	}
+	// The batches the source wrote after `cursor`, as the reader would keep them.
+	vector<wal_archive::record> wal_records_after(storage_rocksdb* src, uint64_t cursor) {
+		vector<pair<uint64_t, rocksdb::WriteBatch> > u;
+		cut_assert_equal_int(0, src->get_updates_since(cursor, u, 0, 0, NULL, cursor));
+		vector<wal_archive::record> out;
+		for (size_t i = 0; i < u.size(); i++) {
+			wal_archive::record r;
+			r.lsn = u[i].first;
+			r.count = u[i].second.Count();
+			r.time_us = 1 + static_cast<int64_t>(i);
+			r.data = u[i].second.Data();
+			out.push_back(r);
+		}
+		return out;
+	}
+	// a spool directory of the attempt `attempt` with the records in `per_segment` groups
+	void write_spool(const seeded_copy& c, storage_rocksdb* src, const string& attempt, const vector<wal_archive::record>& recs, size_t per_segment) {
+		const string sdir = c.dir + "/seed-spool-" + attempt;
+		mkdir(sdir.c_str(), 0700);
+		wal_archive::identity id;
+		id.epoch = c.epoch;
+		id.incarnation = c.src_incarnation;
+		id.master_id = c.master_id;
+		for (size_t i = 0; i < recs.size(); i += per_segment) {
+			vector<wal_archive::record> g(recs.begin() + i, recs.begin() + std::min(recs.size(), i + per_segment));
+			string path, err;
+			cut_assert_equal_int(0, wal_archive::write_segment(sdir, id, g, 1000 + static_cast<int64_t>(i), path, err));
+		}
+	}
+	size_t count_spool_dirs(const string& dir) {
+		size_t n = 0;
+		DIR* d = opendir(dir.c_str());
+		if (d == NULL) {
+			return 0;
+		}
+		struct dirent* e;
+		while ((e = readdir(d)) != NULL) {
+			if (string(e->d_name).compare(0, 11, "seed-spool-") == 0) {
+				n++;
+			}
+		}
+		closedir(d);
+		return n;
+	}
+
+	struct standby_run {
+		string			root, dir, conf;
+		standby_process	sp;
+	};
+	// starts the pull-mode standby on `dir` (its source does not answer); returns once `done` holds or `max_ms` passed
+	void run_standby_until(standby_run& r, const string& dir, const string& extra_conf, std::function<bool()> done, int max_ms) {
+		char cwd[4096];
+		cut_assert_not_null(getcwd(cwd, sizeof(cwd)));
+		r.sp.config_path = dir + ".conf";
+		{
+			ofstream f(r.sp.config_path.c_str());
+			f << "status_interval_s = 1\nblock_cache_mb = 8\nwrite_buffer_mb = 8\nretry_initial_ms = 100\nretry_max_ms = 200\nconnect_timeout_ms = 200\n"
+				<< extra_conf << "[partition 0]\nsource = 127.0.0.1:1\ndata_dir = " << dir << "\n";
+		}
+		cut_assert_equal_int(0, pthread_create(&r.sp.thread, NULL, &run_standby_process, &r.sp));
+		for (int i = 0; i < max_ms / 25; i++) {
+			usleep(25000);
+			if (done()) {
+				break;
+			}
+		}
+		r.sp.stop = 1;
+		pthread_join(r.sp.thread, NULL);
+		cut_assert_equal_int(0, r.sp.rc);
+	}
+
+	// ACCEPTANCE CONDITION OF THE CONCURRENT SEED: a standby that is FOLLOWING and is upgraded (restarted on the new binary,
+	// which reads the record an older binary wrote) keeps following: no new snapshot, no spool, no hold, the record is as it was.
+	void test_a_following_standby_upgraded_to_this_build_follows_and_does_not_reseed() {
+		const string root = "tmp_standby_upgrade_noreseed";
+		cut_remove_path(root.c_str(), NULL);
+		mkdir(root.c_str(), 0700);
+		char cwd[4096];
+		cut_assert_not_null(getcwd(cwd, sizeof(cwd)));
+		const string dir = string(cwd) + "/" + root + "/p0";
+		storage_rocksdb* src = make_rocksdb(src_dir);
+		for (int i = 0; i < 5; i++) {
+			cut_assert_equal_int(0, set_key(src, "k" + boost::lexical_cast<string>(i), "v" + boost::lexical_cast<string>(i)));
+		}
+		seeded_copy c;
+		seed_copy_from(src, dir, c);
+		// the record exactly as a binary without the spool key wrote it
+		const state_record rec = following_record(c, "");
+		const string old_text = format_state(rec);
+		cut_assert_null(strstr(old_text.c_str(), "spool"));
+		write_text(dir + "/" + kStateFileName, old_text);
+		standby_run r;
+		run_standby_until(r, dir, "seed_concurrent_wal = auto\n", [&]() {
+			const string line = read_whole(dir + "/" + kStatusFileName);
+			return !line.empty() && status_value(line, "phase") != "starting" && status_value(line, "phase") != "";
+		}, 5000);
+		usleep(500000);
+		// (the loop above stopped the process: one more run shows the same on a second start)
+		standby_run r2;
+		run_standby_until(r2, dir, "", [&]() { return false; }, 1500);
+		const string fin = read_whole(dir + "/" + kStatusFileName);
+		cut_assert_equal_string("0", status_value(fin, "snapshots").c_str(), fin.c_str());
+		cut_assert_equal_string("0", status_value(fin, "hold").c_str(), fin.c_str());
+		cut_assert_not_null(strstr(fin.c_str(), "phase="));
+		cut_assert_null(strstr(fin.c_str(), "phase=seeding"));
+		cut_assert_null(strstr(fin.c_str(), "spool_bytes"));
+		cut_assert_equal_string(old_text.c_str(), read_whole(dir + "/" + kStateFileName).c_str());
+		cppcut_assert_equal(static_cast<size_t>(0), count_spool_dirs(dir));
+		storage_rocksdb* s = make_rocksdb(dir.c_str());
+		cppcut_assert_equal(c.cp_seq, s->get_repl_last_lsn());
+		cut_assert_equal_string(c.loc_incarnation.c_str(), s->get_incarnation().c_str());
+		s->close();
+		delete s;
+		src->close();
+		delete src;
+		cut_remove_path(root.c_str(), NULL);
+	}
+
+	// §5.3b: a restart while the record names a spool applies its durable segments first (the source may have purged them),
+	// clears the record, removes the directory, and the follower goes on from the cursor.
+	void test_a_restart_during_the_replay_applies_the_spool_and_clears_the_record() {
+		const string root = "tmp_standby_spool_resume";
+		cut_remove_path(root.c_str(), NULL);
+		mkdir(root.c_str(), 0700);
+		char cwd[4096];
+		cut_assert_not_null(getcwd(cwd, sizeof(cwd)));
+		const string dir = string(cwd) + "/" + root + "/p0";
+		storage_rocksdb* src = make_rocksdb(src_dir);
+		for (int i = 0; i < 5; i++) {
+			cut_assert_equal_int(0, set_key(src, "k" + boost::lexical_cast<string>(i), "v" + boost::lexical_cast<string>(i)));
+		}
+		seeded_copy c;
+		seed_copy_from(src, dir, c);
+		// the writes after the checkpoint: what the reader spooled before the process stopped
+		for (int i = 0; i < 12; i++) {
+			cut_assert_equal_int(0, set_key(src, "g" + boost::lexical_cast<string>(i), "w" + boost::lexical_cast<string>(i)));
+		}
+		const uint64_t latest = src->get_latest_sequence_number();
+		const vector<wal_archive::record> recs = wal_records_after(src, c.cp_seq);
+		cppcut_assert_equal(static_cast<size_t>(12), recs.size());
+		write_spool(c, src, "A1", recs, 5);
+		// a spool of an attempt that never committed is of no use and is removed at the start
+		write_spool(c, src, "A0", vector<wal_archive::record>(recs.begin(), recs.begin() + 2), 2);
+		write_text(dir + "/" + kStateFileName, format_state(following_record(c, "A1")));
+		standby_run r;
+		run_standby_until(r, dir, "", [&]() {
+			state_record now;
+			return parse_state(read_whole(dir + "/" + kStateFileName), now) == 0 && now.spool.empty();
+		}, 8000);
+		state_record after;
+		cut_assert_equal_int(0, parse_state(read_whole(dir + "/" + kStateFileName), after));
+		cut_assert_equal_string("", after.spool.c_str());
+		cut_assert_equal_int(state_record::phase_following, after.phase);
+		cppcut_assert_equal(c.cp_seq, after.seed_seq);
+		cppcut_assert_equal(static_cast<size_t>(0), count_spool_dirs(dir));
+		const string fin = read_whole(dir + "/" + kStatusFileName);
+		cut_assert_equal_string("0", status_value(fin, "snapshots").c_str(), fin.c_str());
+		cut_assert_equal_string("0", status_value(fin, "hold").c_str(), fin.c_str());
+		storage_rocksdb* s = make_rocksdb(dir.c_str());
+		cppcut_assert_equal(latest, s->get_repl_last_lsn());
+		for (int i = 0; i < 12; i++) {
+			string v;
+			cut_assert_true(has_key(s, "g" + boost::lexical_cast<string>(i), &v));
+			cut_assert_equal_string(("w" + boost::lexical_cast<string>(i)).c_str(), v.c_str());
+		}
+		for (int i = 0; i < 5; i++) {
+			cut_assert_true(has_key(s, "k" + boost::lexical_cast<string>(i)));
+		}
+		s->close();
+		delete s;
+		src->close();
+		delete src;
+		cut_remove_path(root.c_str(), NULL);
+	}
+
+	// A bit flipped in a spool segment on the standby's disk is an abort, not an apply (S5): the copy keeps the valid prefix
+	// (the segments before it), is HELD with the named reason, and the record no longer names the spool.
+	void test_a_corrupt_spool_segment_holds_the_copy_at_its_valid_prefix() {
+		const string root = "tmp_standby_spool_corrupt";
+		cut_remove_path(root.c_str(), NULL);
+		mkdir(root.c_str(), 0700);
+		char cwd[4096];
+		cut_assert_not_null(getcwd(cwd, sizeof(cwd)));
+		const string dir = string(cwd) + "/" + root + "/p0";
+		storage_rocksdb* src = make_rocksdb(src_dir);
+		cut_assert_equal_int(0, set_key(src, "k0", "v0"));
+		seeded_copy c;
+		seed_copy_from(src, dir, c);
+		for (int i = 0; i < 9; i++) {
+			cut_assert_equal_int(0, set_key(src, "g" + boost::lexical_cast<string>(i), "w" + boost::lexical_cast<string>(i)));
+		}
+		const vector<wal_archive::record> recs = wal_records_after(src, c.cp_seq);
+		cppcut_assert_equal(static_cast<size_t>(9), recs.size());
+		write_spool(c, src, "A1", recs, 3);
+		// flip a byte in the middle of the LAST segment's body
+		vector<string> names;
+		cut_assert_equal_int(0, seed_spool::seed_wal_spool::list_segments(dir + "/seed-spool-A1", names));
+		cppcut_assert_equal(static_cast<size_t>(3), names.size());
+		{
+			const string path = dir + "/seed-spool-A1/" + names.back();
+			string bytes = read_whole(path);
+			bytes[bytes.size() / 2] ^= 0x55;
+			write_text(path, bytes);
+		}
+		write_text(dir + "/" + kStateFileName, format_state(following_record(c, "A1")));
+		standby_run r;
+		run_standby_until(r, dir, "", [&]() {
+			return status_value(read_whole(dir + "/" + kStatusFileName), "hold") == "1";
+		}, 8000);
+		const string fin = read_whole(dir + "/" + kStatusFileName);
+		cut_assert_equal_string("1", status_value(fin, "hold").c_str(), fin.c_str());
+		cut_assert_not_null(strstr(read_whole(dir + "/" + kHoldFileName).c_str(), "seed_spool_replay:"));
+		state_record after;
+		cut_assert_equal_int(0, parse_state(read_whole(dir + "/" + kStateFileName), after));
+		cut_assert_equal_string("", after.spool.c_str());
+		storage_rocksdb* s = make_rocksdb(dir.c_str());
+		// the first two segments (6 batches) were applied, nothing of the damaged one
+		cppcut_assert_equal(recs[5].last_lsn(), s->get_repl_last_lsn());
+		cut_assert_true(has_key(s, "g5"));
+		cut_assert_false(has_key(s, "g6"));
+		s->close();
+		delete s;
+		src->close();
+		delete src;
 		cut_remove_path(root.c_str(), NULL);
 	}
 	// }}}

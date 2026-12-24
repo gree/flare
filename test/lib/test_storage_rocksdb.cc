@@ -8567,6 +8567,8 @@ namespace {
 		using op_repl_snapshot::_run_server;
 		// what the request word "hdr=ext" of this release's receiver sets (the test calls _run_server, not the request parse)
 		void ask_extended_header() { this->_want_ext_header = true; }
+		// what the request word "keepalive" sets
+		void ask_keepalive() { this->_want_keepalive = true; }
 	};
 
 	struct serve_run {
@@ -9013,6 +9015,150 @@ void test_snapshot_stream_is_accepted_by_the_receiver_with_fadvise_reads() {
 	cut_assert_equal_int(0, receive_stream(slave, stream, staging));		// every FILE's CRC matched the received bytes
 	cut_assert_operator(count_files(staging), >, 0);
 	rm_dir_flat(staging);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+namespace {
+	// a stream sent in two parts with a silent gap between them (the source's throttled checksum pass
+	// before a FILE header), with KEEPALIVE lines every `ka_ms` during the gap when ka_ms > 0
+	struct gap_feed {
+		int fd;
+		string head, tail;
+		int gap_ms, ka_ms;
+		pthread_t th;
+		static void put(int fd, const string& d) {
+			size_t off = 0;
+			while (off < d.size()) {
+				ssize_t w = ::write(fd, d.data() + off, d.size() - off);
+				if (w <= 0) break;
+				off += w;
+			}
+		}
+		static void* run(void* a) {
+			gap_feed* f = static_cast<gap_feed*>(a);
+			put(f->fd, f->head);
+			for (int waited = 0; waited < f->gap_ms; ) {
+				const int step = f->ka_ms > 0 ? f->ka_ms : f->gap_ms;
+				usleep(step * 1000);
+				waited += step;
+				if (f->ka_ms > 0) put(f->fd, "KEEPALIVE\r\n");
+			}
+			put(f->fd, f->tail);
+			return NULL;
+		}
+	};
+
+	// receive `stream` split before its first FILE line, with the gap; returns run_client's result
+	int receive_with_gap(storage_rocksdb* slave, const string& stream, int gap_ms, int ka_ms, int read_timeout_ms, string& cause) {
+		const size_t at = stream.find("FILE ");
+		cut_assert_operator(at, !=, string::npos);
+		char tmpl[] = "tmp_rocksdb_snap_gap_XXXXXX";
+		string staging = mkdtemp(tmpl);
+		serve_pair sp;
+		gap_feed f;
+		f.fd = sp.afd;
+		fcntl(sp.afd, F_SETFL, fcntl(sp.afd, F_GETFL, 0) & ~O_NONBLOCK);
+		f.head = stream.substr(0, at);
+		f.tail = stream.substr(at);
+		f.gap_ms = gap_ms;
+		f.ka_ms = ka_ms;
+		pthread_create(&f.th, NULL, &gap_feed::run, &f);
+		connection_tcp* t = new connection_tcp(sp.cfd, sp.addr);
+		t->set_read_timeout(read_timeout_ms);
+		shared_connection c(t);
+		recv_op* op = new recv_op(c, slave);
+		op->set_receive_dir(staging);
+		const int r = op->_run_client();
+		cause = op->get_failure_cause();
+		sp.close_peer();
+		pthread_join(f.th, NULL);
+		delete op;
+		rm_dir_flat(staging);
+		return r;
+	}
+
+	// a throttled serve (the checksum pass of each file takes a while) to a receiver with a short
+	// read timeout; `keepalive`: whether the requester asked for the lines
+	int throttled_serve_and_receive(storage_rocksdb* m, storage_rocksdb* slave, bool keepalive, string& cause) {
+		serve_pair sp;
+		connection_tcp* st = new connection_tcp(sp.afd, sp.addr);
+		shared_connection sc(st);
+		serve_op* sop = new serve_op(sc, m);
+		sop->ask_extended_header();
+		if (keepalive) sop->ask_keepalive();
+		serve_run sr;
+		sr.op = sop;
+		sr.done = false;
+		sr.result = 0;
+		pthread_create(&sr.th, NULL, &serve_run::run, &sr);
+		char tmpl[] = "tmp_rocksdb_snap_thr_XXXXXX";
+		string staging = mkdtemp(tmpl);
+		connection_tcp* ct = new connection_tcp(sp.cfd, sp.addr);
+		ct->set_read_timeout(1000);
+		shared_connection cc(ct);
+		recv_op* rop = new recv_op(cc, slave);
+		rop->set_receive_dir(staging);
+		const int r = rop->_run_client();
+		cause = rop->get_failure_cause();
+		sp.close_peer();
+		pthread_join(sr.th, NULL);
+		delete rop;
+		delete sop;
+		rm_dir_flat(staging);
+		return r;
+	}
+}
+
+// THE ABORT: the source sends nothing while its (throttled) checksum pass reads a large file, so the
+// receiver's read timeout (30 s in flared, 1 s here) ends the transfer — silently before, with the
+// cause now stated. A node map accepted at that moment was only coincident.
+void test_snapshot_receiver_times_out_when_the_source_is_silent_and_says_why() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 1);
+	int sres = -9;
+	const string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	string cause;
+	cut_assert_equal_int(-1, receive_with_gap(slave, stream, 2500, 0, 1000, cause));
+	cut_assert_operator(cause.find("read timeout"), !=, string::npos);
+	cut_assert_operator(cause.find("waiting for file 1"), !=, string::npos);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the same silent gap with KEEPALIVE lines: the receiver waits it out and completes
+void test_snapshot_receiver_waits_out_a_silent_checksum_pass_on_keepalives() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 1);
+	int sres = -9;
+	const string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	string cause;
+	cut_assert_equal_int(0, receive_with_gap(slave, stream, 2500, 300, 1000, cause));
+	cut_assert_equal_string("", cause.c_str());
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// end to end over the real serve: a 3 MB checkpoint at 1 MB/s takes seconds in each checksum pass, so
+// without keepalives the 1 s receiver timeout ends it (the observed abort); with them it completes
+void test_throttled_snapshot_serve_completes_with_keepalives_and_aborts_without() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(1024);
+	fill_incompressible(m, 3);
+	const int saved = op_repl_snapshot::keepalive_interval_ms;
+	op_repl_snapshot::keepalive_interval_ms = 200;
+	string cause;
+	cut_assert_equal_int(-1, throttled_serve_and_receive(m, slave, false, cause));
+	cut_assert_operator(cause.find("read timeout"), !=, string::npos);
+	cut_assert_equal_int(0, throttled_serve_and_receive(m, slave, true, cause));
+	op_repl_snapshot::keepalive_interval_ms = saved;
 	drop_rocksdb(slave, wal_slave_dir);
 	drop_rocksdb(m, wal_master_dir);
 }

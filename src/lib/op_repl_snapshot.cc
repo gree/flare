@@ -28,9 +28,9 @@
 #include "snapshot_reader.h"
 #include "snapshot_header.h"
 #include <boost/lexical_cast.hpp>
+#include "connection_tcp.h"
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
-#include "connection_tcp.h"
 #include "copy_capacity.h"
 #endif
 
@@ -57,6 +57,7 @@ static const size_t kSnapshotChunkBytes = 1024 * 1024;
 // by closing the connection, which ends the serve at once. The sender's
 // bwlimit sleeps are between writes and never count as a stall.
 int op_repl_snapshot::reseed_progress_timeout_ms = 120 * 1000;
+int op_repl_snapshot::keepalive_interval_ms = 10 * 1000;
 
 // {{{ ctor/dtor
 op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
@@ -69,6 +70,7 @@ op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
 		_busy(false),
 		_capture(false),
 		_want_ext_header(false),
+		_want_keepalive(false),
 		_capture_deadline_sec(kCaptureMaxDeadlineSec) {
 }
 
@@ -112,6 +114,7 @@ int op_repl_snapshot::_parse_text_server_parameters() {
 	// Optional, anywhere after the bandwidth: "hdr=ext" — the requester reads the extra header
 	// words (see snapshot_header.h); without it the header is the previous release's.
 	this->_want_ext_header = snapshot_header::request_wants_ext(string("repl_snapshot ") + p);
+	this->_want_keepalive = snapshot_header::request_wants_keepalive(string("repl_snapshot ") + p);
 	char w[BUFSIZ];
 	cur += tok::next(cur, w, sizeof(w));
 	if (strcmp(w, "capture") == 0) {
@@ -325,6 +328,11 @@ int op_repl_snapshot::_run_server() {
 		int					sock;
 		uint64_t			deadline_ms;
 		const char*			why;
+		// reseed: a requester that asked gets a KEEPALIVE line when the pass has sent nothing for a
+		// while, so its read timeout measures a dead source, not a throttled checksum pass
+		connection*			conn;
+		bool				keepalive;
+		uint64_t			last_sent_ms;
 		static uint64_t now_ms() {
 			struct timespec t;
 			clock_gettime(CLOCK_MONOTONIC, &t);
@@ -334,6 +342,17 @@ int op_repl_snapshot::_run_server() {
 			crc_progress* self = static_cast<crc_progress*>(ctx);
 			self->guard->checked = self->base + pass_bytes;
 			self->guard->report(false);
+			if (self->keepalive && self->conn != NULL) {
+				const uint64_t t = now_ms();
+				if (t - self->last_sent_ms >= static_cast<uint64_t>(op_repl_snapshot::keepalive_interval_ms)) {
+					const char* ka = snapshot_header::keepalive_line();
+					if (self->conn->write(ka, strlen(ka)) < 0) {
+						self->why = "write";
+						return false;
+					}
+					self->last_sent_ms = t;
+				}
+			}
 			if (!self->bounded) {
 				return true;
 			}
@@ -435,10 +454,13 @@ int op_repl_snapshot::_run_server() {
 		prog.sock = ctcp != NULL ? ctcp->get_sock() : -1;
 		prog.deadline_ms = capture_deadline_ms;
 		prog.why = NULL;
+		prog.conn = this->_connection.get();
+		prog.keepalive = this->_want_keepalive && !this->_capture;
+		prog.last_sent_ms = crc_progress::now_ms();
 		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
 			if (prog.why != NULL) {
 				abort_why = prog.why;
-				log_warning("capture checksum pass ended (%s)", prog.why);
+				log_warning("%s checksum pass ended (%s)", this->_capture ? "capture" : "snapshot", prog.why);
 			} else {
 				log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
 			}
@@ -543,30 +565,61 @@ int op_repl_snapshot::run_client() {
 	return 0;
 }
 
+int op_repl_snapshot::_fail(const string& cause) {
+	this->_fail_cause = cause;
+	log_warning("snapshot bootstrap ended early: %s", cause.c_str());
+	return -1;
+}
+
+string op_repl_snapshot::_read_failure() {
+	connection_tcp* t = dynamic_cast<connection_tcp*>(this->_connection.get());
+	if (t == NULL) {
+		return "the read from the source failed";
+	}
+	char b[160];
+	switch (t->get_errno()) {
+	case -1:
+		snprintf(b, sizeof(b), "no data from the source for %d ms (read timeout)", t->get_read_timeout());
+		break;
+	case -2:
+		snprintf(b, sizeof(b), "the source closed the connection");
+		break;
+	case -3:
+		snprintf(b, sizeof(b), "the request deadline ran out");
+		break;
+	default:
+		snprintf(b, sizeof(b), "the read from the source failed (errno %d)", t->get_errno());
+		break;
+	}
+	return b;
+}
+
 /**
  *	CLIENT side (the reconstructing SLAVE): pull files, swap the DB in.
  */
 int op_repl_snapshot::_run_client() {
+	this->_fail_cause.clear();
 #ifdef HAVE_LIBROCKSDB
 	if (this->_storage == NULL || this->_storage->get_type() != storage::type_rocksdb) {
-		return -1;
+		return this->_fail("the local storage is not RocksDB");
 	}
 	storage_rocksdb* rdb = dynamic_cast<storage_rocksdb*>(this->_storage);
 	if (rdb == NULL) {
-		return -1;
+		return this->_fail("the local storage is not RocksDB");
 	}
 
 	{
-		char req[64];
-		snprintf(req, sizeof(req), "repl_snapshot %llu %s", (unsigned long long)this->_bwlimit, snapshot_header::request_word());
+		char req[96];
+		snprintf(req, sizeof(req), "repl_snapshot %llu %s %s", (unsigned long long)this->_bwlimit, snapshot_header::request_word(),
+			snapshot_header::keepalive_word());
 		if (this->_connection->writeline(req) < 0) {
-			return -1;
+			return this->_fail("the request could not be sent to the source");
 		}
 	}
 
 	char* p;
 	if (this->_connection->readline(&p) < 0) {
-		return -1;
+		return this->_fail("no reply to the snapshot request: " + this->_read_failure());
 	}
 	char q[BUFSIZ];
 	int n = util::next_word(p, q, sizeof(q));
@@ -574,6 +627,7 @@ int op_repl_snapshot::_run_client() {
 		// "SERVER_ERROR busy": the source is serving another snapshot
 		this->_busy = strcmp(q, "SERVER_ERROR") == 0 && strstr(p, "busy") != NULL;
 		log_warning("peer declined snapshot (reply=%s)%s", p, this->_busy ? " — busy: wait and retry" : "");
+		this->_fail_cause = string("the source declined: ") + p;
 		delete[] p;
 		return -1;
 	}
@@ -583,7 +637,7 @@ int op_repl_snapshot::_run_client() {
 		cp_seq = boost::lexical_cast<uint64_t>(q);
 	} catch (...) {
 		delete[] p;
-		return -1;
+		return this->_fail("the snapshot header has no readable sequence");
 	}
 	n += util::next_word(p + n, q, sizeof(q));		// master_id (informational; the
 	string peer_master_id = q;						// authoritative copy is IN the files)
@@ -593,7 +647,7 @@ int op_repl_snapshot::_run_client() {
 		nfiles = boost::lexical_cast<uint64_t>(q);
 	} catch (...) {
 		delete[] p;
-		return -1;
+		return this->_fail("the snapshot header has no readable file count");
 	}
 	// optional words after the file count: "capture" (ignored here), "counts=<n>", the live-key
 	// count at the checkpoint's sequence, and "total=<bytes>", the checkpoint's size (each absent
@@ -630,7 +684,7 @@ int op_repl_snapshot::_run_client() {
 	if (!this->_receive_dir.empty()) {
 		staging = this->_receive_dir;		// created (empty) by the caller, removed by it on failure
 	} else if (rdb->prepare_snapshot_staging(staging) < 0) {
-		return -1;
+		return this->_fail("the staging directory could not be prepared");
 	}
 
 	log_notice("snapshot bootstrap: receiving %llu files (seq=%llu, source master_id=%s)",
@@ -649,17 +703,32 @@ int op_repl_snapshot::_run_client() {
 			string why;
 			if (!this->_space_watch(why)) {
 				log_err("snapshot transfer stopped by the space watch (received=%llu bytes): %s", (unsigned long long)received, why.c_str());
+				this->_fail_cause = "the space watch stopped the transfer: " + why;
 				r = -1;
 				break;
 			}
 		}
-		if (this->_connection->readline(&p) < 0) {
+		// the source sends KEEPALIVE lines while its checksum pass of a large file is throttled
+		for (;;) {
+			if (this->_connection->readline(&p) < 0) {
+				this->_fail_cause = "waiting for file " + boost::lexical_cast<string>(i + 1) + " of " + boost::lexical_cast<string>(nfiles) + ": " + this->_read_failure();
+				p = NULL;
+				break;
+			}
+			util::next_word(p, q, sizeof(q));
+			if (strcmp(q, "KEEPALIVE") != 0) {
+				break;
+			}
+			delete[] p;
+		}
+		if (p == NULL) {
 			r = -1;
 			break;
 		}
 		n = util::next_word(p, q, sizeof(q));
 		if (strcmp(q, "FILE") != 0) {
 			log_err("snapshot stream desync (expected FILE, got [%s])", p);
+			this->_fail_cause = "stream desync: expected FILE";
 			delete[] p;
 			r = -1;
 			break;
@@ -671,6 +740,7 @@ int op_repl_snapshot::_run_client() {
 		try {
 			size = boost::lexical_cast<uint64_t>(q);
 		} catch (...) {
+			this->_fail_cause = "the FILE line has no readable size";
 			delete[] p;
 			r = -1;
 			break;
@@ -693,6 +763,7 @@ int op_repl_snapshot::_run_client() {
 		// Path-traversal guard: reject separators and dotfiles outright.
 		if (name.empty() || name[0] == '.' || name.find('/') != string::npos) {
 			log_err("refusing suspicious snapshot file name [%s]", name.c_str());
+			this->_fail_cause = "a suspicious file name was refused";
 			r = -1;
 			break;
 		}
@@ -701,6 +772,7 @@ int op_repl_snapshot::_run_client() {
 		FILE* fp = fopen(child.c_str(), "wb");
 		if (fp == NULL) {
 			log_err("failed to create staging file [%s]", child.c_str());
+			this->_fail_cause = "a staging file could not be created";
 			r = -1;
 			break;
 		}
@@ -710,6 +782,7 @@ int op_repl_snapshot::_run_client() {
 			int want = static_cast<int>(min<uint64_t>(kSnapshotChunkBytes, size - got_total));
 			char* data = NULL;
 			if (this->_connection->readsize(want, &data) < 0 || data == NULL) {
+				this->_fail_cause = "reading file " + name + " (" + boost::lexical_cast<string>(got_total) + " of " + boost::lexical_cast<string>(size) + " bytes): " + this->_read_failure();
 				r = -1;
 				break;
 			}
@@ -718,6 +791,7 @@ int op_repl_snapshot::_run_client() {
 			delete[] data;
 			if (written != static_cast<size_t>(want)) {
 				log_err("short write to staging file [%s]", child.c_str());
+				this->_fail_cause = "a short write to the staging file";
 				r = -1;
 				break;
 			}
@@ -736,6 +810,7 @@ int op_repl_snapshot::_run_client() {
 				string why;
 				if (!this->_space_watch(why)) {
 					log_err("snapshot transfer stopped by the space watch (file %s): %s", name.c_str(), why.c_str());
+					this->_fail_cause = "the space watch stopped the transfer: " + why;
 					r = -1;
 					break;
 				}
@@ -753,17 +828,20 @@ int op_repl_snapshot::_run_client() {
 			// to the logical dump and the staging dir is discarded.
 			log_err("snapshot file checksum mismatch [%s] (want=%u, got=%u) -> aborting snapshot bootstrap",
 				name.c_str(), want_crc, got_crc);
+			this->_fail_cause = "checksum mismatch in " + name;
 			r = -1;
 		}
 	}
 
 	if (r == 0) {
 		if (this->_connection->readline(&p) < 0) {
+			this->_fail_cause = "waiting for END: " + this->_read_failure();
 			r = -1;
 		} else {
 			util::next_word(p, q, sizeof(q));
 			if (strcmp(q, "END") != 0) {
 				log_err("snapshot stream missing END (got [%s])", p);
+				this->_fail_cause = "the stream has no END";
 				r = -1;
 			}
 			delete[] p;
@@ -771,8 +849,8 @@ int op_repl_snapshot::_run_client() {
 	}
 
 	if (r < 0) {
-		log_warning("snapshot bootstrap failed mid-stream (received=%llu bytes) -> removing the partial staging copy; caller falls back to full dump",
-			(unsigned long long)received);
+		log_warning("snapshot bootstrap failed mid-stream (received=%llu bytes, cause: %s) -> removing the partial staging copy; caller falls back to full dump",
+			(unsigned long long)received, this->_fail_cause.empty() ? "unknown" : this->_fail_cause.c_str());
 		if (this->_receive_dir.empty()) {
 			rdb->remove_snapshot_staging(staging);
 		}

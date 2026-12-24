@@ -309,7 +309,11 @@ int op_repl_sync_wal::_run_server() {
 		snprintf(line, sizeof(line), "EPOCH %s %llu %s %s%s", server_epoch.c_str(),
 			(unsigned long long)server_latest, identity_incarnation.empty() ? "-" : identity_incarnation.c_str(),
 			server_master_id.empty() ? "-" : server_master_id.c_str(), line_delimiter);
-		this->_connection->write(line, strlen(line));
+		// a reply whose EPOCH line did not go out is incomplete: it must
+		// not reach the END below and count (release a seed's attach pin)
+		if (this->_connection->write(line, strlen(line)) < 0) {
+			return -1;
+		}
 	}
 
 	// Get updates since requested LSN. The slice is always bounded: a client

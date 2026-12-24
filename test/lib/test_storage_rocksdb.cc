@@ -14331,10 +14331,11 @@ void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
 	// a clean run counts the writes of one slice (the last one is the END)
 	int writes = 0;
 	seed_wal_request_failing(m, hs.cp_seq + 1, hs.token, 0, &writes);	// not an attach: counts nothing but slices
-	cut_assert_true(writes >= 4, cut_message("writes=%d", writes));
+	cut_assert_true(writes >= 5, cut_message("writes=%d", writes));	// EPOCH, LSN, BATCH header, body, ..., END
 	const uint64_t slices0 = seed_stats(m).reader_slices;
-	// fail in the middle (the first BATCH write after the first LSN line), then at the END
-	const int cuts[] = { 2, 3, writes };
+	// fail at the first line, in the middle, then at the END
+	// 1 = the EPOCH line, 2 = LSN, 3 = the BATCH header, 4 = the BATCH body, the last = END
+	const int cuts[] = { 1, 2, 3, 4, writes };
 	for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
 		const int r = seed_wal_request_failing(m, hs.cp_seq, hs.token, cuts[i], NULL);
 		cut_assert_true(r < 0, cut_message("cut at write %d: result %d", cuts[i], r));

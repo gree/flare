@@ -46,15 +46,70 @@ public:
 		return false;
 	}
 
-	// counts_present: the live-key count could be stated exactly
+	// CONCURRENT SEED (docs/design-concurrent-seed.md §1.2). The receiver's offer is the request words
+	// "seed <token>" (token = 32 hex characters); a master that serves it answers the header with
+	// "seed <token> <total_bytes>" right after the file count (that is the capability). Any other request
+	// is served, and answered, as before. The words are searched in whatever follows the command (an older
+	// master reads only the words it knows and ignores these).
+	static const size_t seed_token_length = 32;
+	static bool is_seed_token(const std::string& t) {
+		if (t.size() != seed_token_length) {
+			return false;
+		}
+		for (size_t i = 0; i < t.size(); i++) {
+			const char c = t[i];
+			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+				return false;
+			}
+		}
+		return true;
+	}
+	// 0 = no seed word; 1 = a valid token (in `token`); -1 = the word is there and its token is missing or malformed
+	static int find_seed_token(const std::string& words, std::string& token) {
+		token.clear();
+		size_t i = 0;
+		bool seen = false;
+		while (i < words.size()) {
+			while (i < words.size() && (words[i] == ' ' || words[i] == '\r' || words[i] == '\n')) {
+				i++;
+			}
+			size_t j = i;
+			while (j < words.size() && words[j] != ' ' && words[j] != '\r' && words[j] != '\n') {
+				j++;
+			}
+			if (j > i) {
+				const std::string w = words.substr(i, j - i);
+				if (seen) {
+					if (!is_seed_token(w)) {
+						return -1;
+					}
+					token = w;
+					return 1;
+				}
+				if (w == "seed") {
+					seen = true;
+				}
+			}
+			i = j;
+		}
+		return seen ? -1 : 0;
+	}
+
+	// counts_present: the live-key count could be stated exactly; seed_token non-empty: the master serves the
+	// attached WAL reader of that attempt (never together with capture)
 	static std::string format(uint64_t seq, const std::string& master_id, size_t nfiles, bool capture,
-			bool want_ext, bool counts_present, uint64_t counts, uint64_t total_bytes) {
+			bool want_ext, bool counts_present, uint64_t counts, uint64_t total_bytes,
+			const std::string& seed_token = std::string()) {
 		char buf[512];
 		std::string s;
 		snprintf(buf, sizeof(buf), "SNAPSHOT %llu %s %zu", (unsigned long long)seq, master_id.c_str(), nfiles);
 		s = buf;
 		if (capture) {
 			s += " capture";
+		}
+		if (!seed_token.empty()) {
+			snprintf(buf, sizeof(buf), " seed %s %llu", seed_token.c_str(), (unsigned long long)total_bytes);
+			s += buf;
 		}
 		if (want_ext) {
 			if (counts_present) {

@@ -26,6 +26,7 @@
  */
 #include "op_repl_sync_wal.h"
 #include "external_follower.h"
+#include "snapshot_header.h"
 #include "wal_standby_policy.h"
 #include "standby_retire_policy.h"
 
@@ -59,6 +60,7 @@ op_repl_sync_wal::op_repl_sync_wal(shared_connection c, storage* st):
 		_interval_usec(0),
 		_max_batches(0),
 		_max_response_bytes(0),
+		_seed_token_bad(false),
 		_more_available(false),
 		_applied(0),
 		_skipped(0),
@@ -181,6 +183,16 @@ int op_repl_sync_wal::_parse_text_server_parameters() {
 		}
 	}
 
+	// CONCURRENT SEED: a trailing "seed <token>" marks this request as the attached reader of that serve
+	// (docs/design-concurrent-seed.md §1.2). It changes nothing in the checks below; a malformed token is refused.
+	{
+		const int f = snapshot_header::find_seed_token(string(p + n), this->_seed_token);
+		this->_seed_token_bad = f < 0;
+		if (f <= 0) {
+			this->_seed_token.clear();
+		}
+	}
+
 	delete[] p;
 	return 0;
 }
@@ -202,6 +214,18 @@ int op_repl_sync_wal::_run_server() {
 	if (rocksdb->is_restored_unverified()) {
 		log_warning("repl_sync_wal refused: this copy is an unverified RESTORED copy", 0);
 		return this->_send_result(result_server_error, "restored_unverified");
+	}
+
+	// CONCURRENT SEED reader: the token must name a live serve (docs/design-concurrent-seed.md §1.2), else the
+	// reader stops and its seed fails closed. Checked before anything is counted or written.
+	if (this->_seed_token_bad) {
+		log_warning("repl_sync_wal refused: malformed seed token", 0);
+		return this->_send_result(result_server_error, "seed_token_invalid");
+	}
+	if (!this->_seed_token.empty() && !rocksdb->seed_attach_known(this->_seed_token)) {
+		log_warning("repl_sync_wal refused: the seed token names no live serve", 0);
+		rocksdb->seed_attach_note_unknown();
+		return this->_send_result(result_server_error, "seed_unknown");
 	}
 
 	// EXTERNAL FOLLOWER caps (external-follower-* options): only a peer listed
@@ -464,7 +488,18 @@ int op_repl_sync_wal::_run_server() {
 		snprintf(line, sizeof(line), "%s%s", more_line, line_delimiter);
 		this->_connection->write(line, strlen(line));
 	}
-	return this->_send_result(result_end);
+	const int sent = this->_send_result(result_end);
+	if (!this->_seed_token.empty()) {
+		// a success slice for the token: counts the reader and, when it starts at cp_seq, ends the attach pin (once)
+		uint64_t bytes = 0;
+		for (size_t i = 0; i < updates.size(); i++) {
+			bytes += updates[i].second.Data().size();
+		}
+		if (rocksdb->seed_attach_served(this->_seed_token, this->_lsn, updates.size(), bytes)) {
+			log_notice("seed attach: the reader was served its first slice from %llu; the attach pin is released", (unsigned long long)this->_lsn);
+		}
+	}
+	return sent;
 #else
 	log_warning("repl_sync_wal requested but RocksDB not compiled in", 0);
 	return this->_send_result(result_server_error, "not_compiled");

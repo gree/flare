@@ -307,5 +307,25 @@ namespace test_metrics_formatter
 		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_checked_bytes gauge\n"));
 		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_bytes_total counter\n"));
 	}
+
+	// concurrent seed, serving side: the pin, the timeouts and the busy refusals by class
+	void test_seed_serve_metrics() {
+		push("snapshot_serve_pin_seconds", "12");
+		push("seed_attach_timeout_total", "3");
+		push("snapshot_serve_slot_busy_total.in_cluster", "4");
+		push("snapshot_serve_slot_busy_total.external", "0");
+		push("seed_reader_slices_total", "9");
+		string out = metrics_formatter::format(stats);
+		cut_assert_true(contains(out, "# TYPE flare_node_snapshot_serve_pin_seconds gauge\nflare_node_snapshot_serve_pin_seconds 12\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_seed_attach_timeout_total counter\nflare_node_seed_attach_timeout_total 3\n"));
+		cut_assert_true(contains(out, "flare_node_snapshot_serve_slot_busy_total{class=\"in_cluster\"} 4\n"));
+		cut_assert_true(contains(out, "flare_node_snapshot_serve_slot_busy_total{class=\"external\"} 0\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_seed_reader_slices_total counter\n"));
+		cut_assert_equal_int(out.find("# TYPE flare_node_snapshot_serve_slot_busy_total"), static_cast<int>(out.rfind("# TYPE flare_node_snapshot_serve_slot_busy_total")));
+		// a node without the stats emits none of them
+		stats.clear();
+		push("rocksdb_corrupted", "0");
+		cut_assert_false(contains(metrics_formatter::format(stats), "snapshot_serve"));
+	}
 }
 // vim: foldmethod=marker tabstop=2 shiftwidth=2 autoindent

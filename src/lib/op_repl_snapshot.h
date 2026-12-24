@@ -92,6 +92,10 @@ protected:
 	// server side: the request asked for capture mode (see the header)
 	bool				_capture;
 	bool				_want_ext_header;
+	// server side: the request offered "seed <token>" (see snapshot_header.h); _seed_token_bad = the word was there
+	// with a missing or malformed token (refused before anything is pinned)
+	string				_seed_token;
+	bool				_seed_token_bad;
 	uint64_t			_capture_deadline_sec;
 
 public:

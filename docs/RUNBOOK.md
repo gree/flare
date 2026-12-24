@@ -1473,6 +1473,33 @@ A new standby seed against a master of this release reads the WAL while the snap
 | `spool_io`, `spool_dirty` | the spool could not be written, or its directory holds something that is not an attempt's | check the disk and the directory |
 | HOLD with `seed_spool_replay:<reason>` | a spool segment failed its checksum, a hole, or an apply refusal during the replay: the copy holds a valid prefix | `flared --wal-standby-reset` as for any hold; the spool directory is left in place for diagnosis until the next seed or start |
 
+#### The master's side, the two switches and the rollback {#standby-seed-switches}
+
+Two switches, one on each side; **no ordering is needed** between the chart/operator, the masters and the standbys (any pair of versions is safe).
+
+| master | receiver | result |
+|---|---|---|
+| old | old | as before |
+| old | new | the receiver's offer is ignored; the seed is serial (standby log `seed: master has no concurrent WAL`); a transfer longer than the WAL's life still ends in `lsn_purged` (HOLD), as before |
+| new | old | no token: the master keeps the **whole-serve pin** (the old behaviour); `flare_node_snapshot_serve_pin_seconds` is as long as the transfer (alert `FlareSnapshotServePinLong`) |
+| new | new | concurrent: the pin lasts only the attach window |
+
+* Master (`spec.rocksdb`, chart `cluster.rocksdb`; the operator writes them into `extra.conf`, dynamic, no pod restarts; **set them only when every pod runs a release that knows the keys**, an earlier flared rejects an unknown key):
+  `snapshotAttachPin` (`rocksdb-snapshot-attach-pin`, default true), `snapshotServeSlotsInCluster` / `snapshotServeSlotsExternal` (`rocksdb-snapshot-serve-slots-in-cluster|external`, 1..16, default 1 each),
+  `seedAttachTimeoutMs` (`seed-attach-timeout-ms`, 1..600000, default 120000). Unset writes nothing.
+* Receiver: `seed_concurrent_wal = auto|off` in the standby's `standby.conf` (default `auto`; `off` = the serial seed). It is the standby's own file (`packaging/flare-standby/standby.conf.example`), not the CR.
+* **Rollback** (a problem with the concurrent seed on the masters): set `spec.rocksdb.snapshotAttachPin: false`. Every serve keeps the whole-serve pin again, whatever the receiver offers; a reload applies it, running serves
+  keep their state, the next serve is the old one. Per standby: `seed_concurrent_wal = off` and a restart of that standby. Neither loses data; the cost is the old failure mode (a transfer longer than the WAL's life ends in `lsn_purged`).
+
+| master signal | meaning | what to do |
+|---|---|---|
+| `flare_node_snapshot_serve_pin_seconds` long (alert `FlareSnapshotServePinLong`) | a serve holds the pin for the whole transfer: an older receiver, or `snapshotAttachPin: false` | upgrade the standby / set the attach pin back on; until then the archive and compaction inputs pile up on the master |
+| `flare_node_snapshot_serve_slot_busy_total{class}` (`in_cluster` / `external`) | a serve was refused: the slot of its class was taken, or the free space did not cover the serves running plus this one (`busy space` in the master's log) | the requester retries; raise `snapshotServeSlots*` only with the disk and the sender's `snapshotBwlimit` in mind, or free space |
+| `flare_node_seed_attach_timeout_total` (alert `FlareSeedAttachTimeout`) | the receiver's WAL reader was not served its first slice within `seedAttachTimeoutMs`: the pin was released, the serve went on; the receiver then likely ends with `seed_wal_lost` | check the receiver's connection (a stuck dial connection, a receiver that took the header and died); raise the timeout only if the header-to-connect time is really long |
+
+Alerts: chart `monitoring.prometheusRule.concurrentSeed.enabled` (inside `monitoring.prometheusRule.enabled`): the three master signals above and the receiver's `flare_standby_seed_spool_bytes`
+(`spoolBytes` threshold, off at 0), `flare_standby_seed_spool_full_seconds`, `flare_standby_seed_reader_lag_seconds`, `flare_standby_seed_aborted_total{reason}` (table above).
+
 ### Upgrade an external standby to a new release {#standby-upgrade}
 
 A following standby (`flared --wal-standby-follow`, docs/WAL_STANDBY_FOLLOW.md) is

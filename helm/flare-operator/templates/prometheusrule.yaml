@@ -603,4 +603,81 @@ spec:
             runbook: docs/WAL_STANDBY_FOLLOW.md#8-監視と警報
 {{- end }}
 {{- end }}
+{{- with .Values.monitoring.prometheusRule.concurrentSeed }}
+{{- if .enabled }}
+    # Concurrent seed (docs/design-concurrent-seed.md §8, docs/RUNBOOK.md#standby-seed-spool).
+    # Rendered only when monitoring.prometheusRule.concurrentSeed.enabled is true, like every group
+    # of this PrometheusRule it is absent while monitoring.prometheusRule.enabled is false. The first
+    # three signals are the MASTER's (flare_node_*, any pod: a replica serves in-cluster rebuilds);
+    # the last four are the external standby's own (flare_standby_*, scraped from the standby's
+    # metrics port) and exist only while a concurrent seed ran there: without those series they
+    # never fire.
+    - name: flare-concurrent-seed
+      rules:
+        # A serve holds the file-deletion pin for longer than the attach window can: a receiver
+        # without the seed capability (an older standby: the whole-serve pin by design), or
+        # rocksdb-snapshot-attach-pin = false (the rollback). While it lasts, compaction inputs pile up.
+        - alert: FlareSnapshotServePinLong
+          expr: flare_node_snapshot_serve_pin_seconds > {{ .pinSeconds | default 300 }}
+          for: {{ .pinFor | default "2m" }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare {{`{{ $labels.pod | default $labels.instance }}`}}: a snapshot serve has held its pin for {{`{{ $value | humanizeDuration }}`}} (whole-serve pin: an older receiver, or attach-pin off)"
+            runbook: docs/RUNBOOK.md#standby-seed-spool
+        # A serve was refused because the slot of its class was taken (or the space was short).
+        - alert: FlareSnapshotServeSlotBusy
+          expr: increase(flare_node_snapshot_serve_slot_busy_total[{{ .eventWindow | default "10m" }}]) > {{ .slotBusyCount | default 5 }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare {{`{{ $labels.pod | default $labels.instance }}`}}: {{`{{ $value }}`}} snapshot serves of class {{`{{ $labels.class }}`}} answered busy (rocksdb-snapshot-serve-slots-*, or no space)"
+            runbook: docs/RUNBOOK.md#standby-seed-spool
+        # The receiver's WAL reader never was served its first slice within seed-attach-timeout-ms:
+        # the pin was released and the reader may find the range purged (seed_wal_lost).
+        - alert: FlareSeedAttachTimeout
+          expr: increase(flare_node_seed_attach_timeout_total[{{ .eventWindow | default "10m" }}]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare {{`{{ $labels.pod | default $labels.instance }}`}}: a seed's WAL reader did not attach within seed-attach-timeout-ms"
+            runbook: docs/RUNBOOK.md#standby-seed-spool
+{{- if .spoolBytes }}
+        # The spool of a seed is large (disk or, on tmpfs, memory).
+        - alert: FlareStandbySeedSpoolLarge
+          expr: flare_standby_seed_spool_bytes > {{ .spoolBytes }}
+          for: {{ .spoolFor | default "5m" }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare standby p{{`{{ $labels.partition }}`}}: seed spool {{`{{ $value | humanize1024 }}`}}B"
+            runbook: docs/RUNBOOK.md#standby-seed-spool
+{{- end }}
+        # The reader did not ask for WAL because the spool was full: the master's archive grows toward its cap.
+        - alert: FlareStandbySeedSpoolFull
+          expr: increase(flare_standby_seed_spool_full_seconds[{{ .eventWindow | default "10m" }}]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare standby p{{`{{ $labels.partition }}`}}: the seed's spool was full (the reader paused)"
+            runbook: docs/RUNBOOK.md#standby-seed-spool
+        # The reader is behind the master's WAL head for longer than the archive can be trusted to keep it.
+        - alert: FlareStandbySeedReaderLag
+          expr: flare_standby_seed_reader_lag_seconds > {{ .readerLagSeconds | default 60 }}
+          for: {{ .readerLagFor | default "2m" }}
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare standby p{{`{{ $labels.partition }}`}}: the seed's WAL reader is {{`{{ $value | humanizeDuration }}`}} behind the master (rocksdb-wal-ttl-seconds / size-limit-mb must cover it)"
+            runbook: docs/RUNBOOK.md#standby-seed-spool
+        # A concurrent-seed attempt ended without committing (the reason is the label; the table is in the RUNBOOK).
+        - alert: FlareStandbySeedAborted
+          expr: increase(flare_standby_seed_aborted_total[{{ .eventWindow | default "10m" }}]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare standby p{{`{{ $labels.partition }}`}}: a seed ended with reason {{`{{ $labels.reason }}`}}"
+            runbook: docs/RUNBOOK.md#standby-seed-spool
+{{- end }}
+{{- end }}
 {{- end }}

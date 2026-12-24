@@ -14446,29 +14446,62 @@ void test_seed_serve_pin_ends_with_the_first_slice_from_cp_seq() {
 
 namespace {
 	// a connection whose Nth write (1-based; writeline counts) fails: a peer that went away part-way through a reply
+	// fails the write number `fail_at` (0 = none), or the write of the line `fail_line` (without its line end; "" = none)
 	struct failing_sstream : public connection_sstream {
 		int		fail_at;
 		int		calls;
-		failing_sstream(const string& in, int at) : connection_sstream(in), fail_at(at), calls(0) { }
+		string	fail_line;
+		bool	line_failed;
+		failing_sstream(const string& in, int at, const string& line = "")
+			: connection_sstream(in), fail_at(at), calls(0), fail_line(line), line_failed(false) { }
+		bool is_fail_line(const char* p, int n) {
+			if (fail_line.empty()) {
+				return false;
+			}
+			string w(p, n);
+			while (!w.empty() && (w[w.size() - 1] == '\n' || w[w.size() - 1] == '\r')) {
+				w.erase(w.size() - 1);
+			}
+			return w == fail_line;
+		}
 		virtual int write(const char* p, int bufsiz, bool buffered = false) {
-			return ++calls == fail_at ? -1 : connection_sstream::write(p, bufsiz, buffered);
+			if (++calls == fail_at) {
+				return -1;
+			}
+			if (is_fail_line(p, bufsiz)) {
+				line_failed = true;
+				return -1;
+			}
+			return connection_sstream::write(p, bufsiz, buffered);
 		}
 		virtual int writeline(const char* p) {
-			return ++calls == fail_at ? -1 : connection_sstream::writeline(p);
+			if (++calls == fail_at) {
+				return -1;
+			}
+			if (is_fail_line(p, strlen(p))) {
+				line_failed = true;
+				return -1;
+			}
+			return connection_sstream::writeline(p);
 		}
 	};
 
-	// one slice request over a connection that fails at write number `fail_at` (0 = none); returns the serve's result
-	int seed_wal_request_failing(storage_rocksdb* s, uint64_t lsn, const string& token, int fail_at, int* writes) {
+	// one slice request over a connection that fails at write number `fail_at` (0 = none) or at the line `fail_line`;
+	// returns the serve's result; *line_failed tells whether the failure was injected at that line
+	int seed_wal_request_failing(storage_rocksdb* s, uint64_t lsn, const string& token, int fail_at, int* writes,
+								 const string& fail_line = "", bool* line_failed = NULL) {
 		char req[512];
 		snprintf(req, sizeof(req), " %llu %s - 10 1048576 seed %s\r\n", (unsigned long long)lsn, s->get_master_id().c_str(), token.c_str());
-		failing_sstream* f = new failing_sstream(req, fail_at);
+		failing_sstream* f = new failing_sstream(req, fail_at, fail_line);
 		shared_connection c(f);
 		seed_wal_op op(c, s);
 		cut_assert_equal_int(0, op._parse_text_server_parameters());
 		const int r = op._run_server();
 		if (writes != NULL) {
 			*writes = f->calls;
+		}
+		if (line_failed != NULL) {
+			*line_failed = f->line_failed;
 		}
 		return r;
 	}
@@ -14484,14 +14517,10 @@ void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
 	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
 	cut_assert_equal_int(0, storage_set_string(m, "after1", "v"));
 	cut_assert_equal_int(0, storage_set_string(m, "after2", "v"));
-	// a clean run counts the writes of one slice (the last one is the END)
-	int writes = 0;
-	seed_wal_request_failing(m, hs.cp_seq + 1, hs.token, 0, &writes);	// not an attach: counts nothing but slices
-	cut_assert_true(writes >= 5, cut_message("writes=%d", writes));	// EPOCH, LSN, BATCH header, body, ..., END
 	const uint64_t slices0 = seed_stats(m).reader_slices;
-	// fail at the first line, in the middle, then at the END
-	// 1 = the EPOCH line, 2 = LSN, 3 = the BATCH header, 4 = the BATCH body, the last = END
-	const int cuts[] = { 1, 2, 3, 4, writes };
+	// fail at the first writes of the reply to the request from cp_seq:
+	// 1 = the EPOCH line, 2 = LSN, 3 = the BATCH header, 4 = the BATCH body
+	const int cuts[] = { 1, 2, 3, 4 };
 	for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
 		const int r = seed_wal_request_failing(m, hs.cp_seq, hs.token, cuts[i], NULL);
 		cut_assert_true(r < 0, cut_message("cut at write %d: result %d", cuts[i], r));
@@ -14500,6 +14529,15 @@ void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
 		cppcut_assert_equal((uint64_t)0, seed_stats(m).reader_attached);
 		cppcut_assert_equal(slices0, seed_stats(m).reader_slices);
 	}
+	// fail at the END line itself (found by its content, not by a write count), and check it was the END that failed
+	bool end_failed = false;
+	const int re = seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL, "END", &end_failed);
+	cut_assert_true(end_failed, cut_message("the END line was not written (result %d)", re));
+	cut_assert_true(re < 0, cut_message("END failed: result %d", re));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->file_deletions_enabled());
+	cppcut_assert_equal((uint64_t)0, seed_stats(m).reader_attached);
+	cppcut_assert_equal(slices0, seed_stats(m).reader_slices);
 	// the retry from the same cp_seq that goes out in full releases, once
 	cut_assert_operator(seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL), >=, 0);
 	cut_assert_equal_int(0, seed_stats(m).pins_held);

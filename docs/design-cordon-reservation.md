@@ -1,5 +1,14 @@
 # Design: a cordon move reserves its destination capacity, so the cluster autoscaler adds a node
 
+**Revision 3** (review of 911d01ef). Changes against revision 2. **P1**: the placement check of `P'` never
+substitutes the old pod `P` for an unreadable StatefulSet template; an unreadable template, or an unknown revision used
+to build `P'`, is `unverified` (old pod kept, Event + metric), at both check points (before `pending` and right before
+`released`), with negative cases in unit and E2E (§4.6, §8, §11, §12). **P2**: the "nodes added" cap is renamed and
+defined as a cap on reservation **requests**, consumed by a CAS on the record **before** `R` is created; a resumed
+attempt is not counted twice; the history of the window is kept in the record; the real bound on nodes is the pool's
+maximum size, a separate limit; `nodesSeen` is removed (§3, §4.4, §5, §8, §10, §11, §12, §14). Everything the
+reviewer accepted (§4.4, §14 Q1–Q6) is kept.
+
 **Revision 2** (review of 70fa414f). Changes against revision 1: the placement of the recreated pod `P'` is evaluated
 before `released`, including hard topology spread with `P'` itself added (§4.6, new; review finding P1); a `P'` that is
 already bound wrongly is not retried, an unbound `P'` is its own demand and gets no second reservation, a leader stop
@@ -121,6 +130,20 @@ Reservation {
 }
 ```
 
+The request budget (§5) lives in the ledger next to the list, not in one `Reservation`, so that pruning a `gone` /
+`held` record does not erase the history of the window:
+
+```
+ReqUnit { cluster : String, podUid : String, attempt : Nat, atMs : Nat }
+Ledger.reqHistory : List ReqUnit   -- one entry per consumed request unit; entries older than
+                                   -- requestWindowSeconds are dropped by the CAS that appends a new one
+```
+
+A `ReqUnit` is keyed by (`cluster`, `podUid`, `attempt`): that key is what makes a resumed attempt idempotent (§5).
+`nodesSeen` (used in revision 2 but never defined) is **removed**: no record keeps a node list. The number of nodes
+the feature may have caused is only **observed** (a gauge computed from the cluster's node list, §5, §11); it is not
+state the operator decides on.
+
 * **Name**: deterministic per (cluster, pod UID, attempt). A second creation attempt gets `AlreadyExists` and
   adopts; there is never a second pod for the same attempt. A new attempt has a new name, so a stale `Terminating`
   pod of attempt n can never be adopted as attempt n+1.
@@ -227,8 +250,9 @@ The room exists once, as a **bound reservation Pod** `R` on the new node `N`. Fo
      changes leader, `R` stays while `P'` exists (the overlap then lasts until the next leader's first pass, or
      until the scheduler preempts `R`, whichever is first); a leader stop does **not** give a one-pass overlap and
      the design does not claim it. If a node is added anyway it is an extra node that the CA's scale-down removes
-     after `scale-down-unneeded-time`. What is bounded is the **number of nodes the feature can cause**, not the
-     time of the overlap (§5 "reservations vs nodes", observed by the gauge `..._nodes_added`). Decided (Q2): `R`
+     after `scale-down-unneeded-time`. What the design bounds is the number of **reservation requests** (§5), not the
+     time of the overlap and not the number of nodes: the real bound on nodes is the pool's maximum size (§5
+     "requests vs nodes", observed by the gauge `..._nodes_added`). Decided (Q2): `R`
      is **not** released before the old pod is released/deleted, so "R deleted when `P'` exists" stays and this short
      overlap is accepted, with the handling of (4).
 4. **Watch `P'` after `R` is deleted; no second reservation.** The operator reads `P'` (new UID) every pass and
@@ -280,9 +304,29 @@ scheduling constraints that can refuse it, in a world where **`R` is removed, th
 at `released`), and `P'` is added**.
 
 * **`P'` as the scheduler will see it.** Labels, namespace, `topologySpreadConstraints`, affinity, tolerations,
-  nodeSelector: taken from the StatefulSet's **current pod template** (what the controller will create), falling back
-  to the live `P` only when the template cannot be read (then the fallback is named in the Event). `PodFact` gets the
-  flared labels and `topologySpreadConstraints` for this (today it has neither).
+  nodeSelector, requests: taken from the StatefulSet's **current pod template** (what the controller will create),
+  read by a GET in the pass that runs the check. `PodFact` gets the flared labels and `topologySpreadConstraints` for
+  this (today it has neither).
+* **No substitution of the old pod `P` for `P'` (revision 3; finding P1).** Revision 2 fell back to the live `P` when
+  the template could not be read. That is wrong with `updateStrategy: OnDelete`: `P` is **pre-update** (built from an
+  older revision), so a new template that raised the requests or added a hard spread would be judged on stale facts,
+  and the move could go to `released` although `P'` would not fit. The facts of `P'` therefore come **only** from a
+  template that was read **and** whose revision is known to be the one the controller will use for `P'`:
+  * the GET of the StatefulSet fails (error, timeout, not found, forbidden), **or**
+  * the revision used to build `P'` is unknown: `status.updateRevision` is empty, the StatefulSet's `generation` is
+    not yet observed (`status.observedGeneration` < `metadata.generation`), or the template read does not hash to
+    `status.updateRevision` (the ControllerRevision cannot be read or does not match), **or**
+  * `P`'s `controller-revision-hash` differs from `status.updateRevision` and the update revision's template cannot be
+    read (so nothing says what `P'` will be),
+
+  then the result is **`unverified`** (reason `template unreadable` / `revision unknown`): the **old pod is kept**,
+  `released` is not written, and the move is not started; Event `FlareCordonMovePlacementUnverified` (Warning, once
+  per pod and reason; the text names the template read error or the unknown revision), metric
+  `flare_operator_cordon_move_placement_unverified{reason=...}`, log line. It is never decided by "the old `P` would
+  fit". A `P` whose revision equals the update revision is **not** a fallback: it is then a pod built from the very
+  template that was read, and the template is still the source (the GET must still have succeeded). The check is
+  repeated each pass (the template may become readable), without a new reservation and without consuming a request
+  unit (§5).
 * **Counted pods**: all non-terminal pods of the namespace (the unlabelled placed-pod pages), minus `P`, minus
   every reservation `R` of this cluster, **plus `P'`**.
 * **Modelled `DoNotSchedule` kinds**:
@@ -303,8 +347,12 @@ at `released`), and `P'` is added**.
   makes the result `unverified`: **the old pod is kept, `released` is not written**; Event
   `FlareCordonMovePlacementUnverified` (Warning, once per pod and reason, naming the constraint), metric
   `flare_operator_cordon_move_placement_unverified`, log line. It is never released on the argument "R fits".
-  Before `pending` the same check runs (the move does not start when `P'` could not be placed on `N`); at
-  `released` it is repeated.
+  The check runs at **two points**: (1) **before `pending`** (the move does not start when `P'` could not be placed on
+  `N`), and (2) **right before `released`**, in `released`'s guard, with a **fresh read** of the template and revision
+  (the template may have changed while `R` waited or the move ran; a result computed at point 1 is never reused at
+  point 2). `unverified` at either point keeps the old pod; at point 2 the move is held in its pre-`released` state (it
+  is not cancelled by `unverified` alone, and `R` stays until the move is cancelled or the template is readable
+  again; the bound `boundMaxSeconds` of §5 applies).
 * **Result `rejected`** (a modelled constraint refuses `P'` on `N`, e.g. skew): old pod kept, no release, the
   reservation is `held` with the constraint as the reason (not re-requested: a second node would not help the same
   skew), Event `FlareCordonMovePlacementRejected` (Warning), metric, STUCK-free: the move simply does not proceed and
@@ -324,23 +372,44 @@ All chart values (seconds), read as `FLARE_NODE_REPLACEMENT_RESERVE_*`:
 | `reserveCapacity.maxPerCluster` | 2 | reservations of any phase (`bound`/`handoff` of the running move, plus one of a stuck move) per FlareCluster |
 | `reserveCapacity.maxTotal` | 4 | across all FlareClusters of the operator (a counted `kubectl get pods -l flare.gree.net/reservation` read) |
 | `reserveCapacity.maxAttempts` | 2 | per pod UID: first + one re-try, **only before `released`** (R preempted/evicted, node turned out wrong); none after (§4.4(4)) |
-| `reserveCapacity.maxNodesAddedPerWindow` | 2 | **cap on nodes the feature can cause** per cluster in `nodeWindowSeconds` (below); a request beyond it is `blocked` with the cap text |
-| `reserveCapacity.nodeWindowSeconds` | 86400 | the window of the node cap |
+| `reserveCapacity.maxRequestsPerWindow` | 2 | **cap on reservation REQUESTS** per cluster in `requestWindowSeconds` (below). It bounds the demand the operator creates; it is **not** a cap on nodes. A request beyond it is `blocked` with the cap text |
+| `reserveCapacity.requestWindowSeconds` | 86400 | the window of the request cap |
 | `reserveCapacity.holdSeconds` | 3600 | after `held`, no new reservation for this pod UID before it (otherwise every pass would buy again); an uncordon + cordon (a new candidate request) resets it |
 | `reserveCapacity.stealGraceSeconds` | 30 | §4.4(4): only after it is `P'` reported as not placed; it triggers no reservation |
 
-* **Reservations vs nodes added (two different caps).** `maxInFlight` / `maxPerCluster` / `maxTotal` cap the
-  **reservation pods**. They do **not** cap nodes: a stopped leader, a `P'` that is pending while `R` still holds the
-  room (§4.4(3)), or a CA that scales for a pod that later vanishes can each add a node that no reservation counts.
-  The number of nodes the feature can cause is bounded by what the operator **decides**: at most one request per move
-  (one move at a time), at most `maxAttempts` requests per pod UID, at most `maxNodesAddedPerWindow` requests that
-  reached `waiting` per cluster per `nodeWindowSeconds` (counted from the records, which survive restarts), and none
-  after `released` (§4.4(4)). Worst case per cordoned pod: `maxAttempts` nodes for `R` + 1 for a `P'` that is pending
-  alongside `R`'s removal. **Observed** by: record field `nodesSeen` (the nodes present at request time; a node
-  that appears later and carries `R` or `P'` is "added"), gauge `flare_operator_cordon_reservation_nodes_added`
-  (nodes in the window with `creationTimestamp` ≥ a request time and that ever hosted `R` or a flared pod
-  of the moved pod's StatefulSet), and the CA's own scale-up events. The CA's pool maximum stays the hard limit;
-  this cap is what the feature adds on top of it.
+* **Requests vs nodes (two different limits; revision 3, finding P2).** Revision 2 called
+  `maxNodesAddedPerWindow` a cap on nodes and counted the requests that reached `waiting`. That bounds neither
+  nodes nor requests: `R` and `P'` can both be pending (two scale-ups), and a leader stop right after `R` is created
+  but before `waiting` is persisted leaves an `R` that no count saw. Now:
+  * `maxInFlight` / `maxPerCluster` / `maxTotal` cap the **reservation pods** alive at once.
+  * `maxRequestsPerWindow` caps the **reservation requests** (each is a demand on the autoscaler that the operator
+    itself creates) per cluster per `requestWindowSeconds`. It is the only thing the operator can bound about the
+    autoscaler's behaviour.
+  * **The real bound on nodes is the pool's maximum size** (the CA's node group maximum, §10). It is a separate limit,
+    owned by the cluster's operator of the pool, not by this feature; this design neither enforces nor replaces it. A
+    request unit does not equal a node: one request can add 0 nodes (CA at max, no fit) or 1, and `P'` pending beside
+    `R` (§4.4(3)) or a pod that later vanishes can add a node no request counts. So the worst-case node count is
+    stated as "bounded by the pool maximum", and "requests ≤ `maxRequestsPerWindow`" is stated separately.
+  * **A request unit is consumed by a CAS on the record BEFORE `R` is created.** The sequence for an attempt is:
+    1. decide to request (§2 holds); 2. one CAS (`Bridge.casNodeMoves`) appends a `ReqUnit(cluster, podUid, attempt,
+    now)` to `Ledger.reqHistory` **and** writes the `Reservation` in `requested` (the same write; fails if the count
+    of units in the window is already `maxRequestsPerWindow`: then the candidate is `blocked` with the cap text and
+    nothing is created); 3. only after that CAS succeeded, create the pod `R`; 4. the next write sets `waiting`.
+    So there is no instant at which `R` exists and no unit was consumed. A crash or leader stop between 2 and 3 or
+    between 3 and 4 leaves a unit consumed and at most one `R`, which the next leader adopts (§6).
+  * **A resumed attempt counts once.** The key of a unit is (`cluster`, `podUid`, `attempt`). A new leader that finds a
+    `requested`/`waiting` record for that key (pod created or not, §6 "restart") **resumes it and never appends a
+    second unit**: the CAS in step 2 is skipped when a unit with the same key is already in the history (idempotent).
+    A **new** attempt (attempt+1 after a pre-release loss) is a new key and consumes a new unit; so does a re-request
+    after `held`.
+  * **History of the window in the record.** `Ledger.reqHistory` (§3) keeps one entry per consumed unit and survives
+    pruning of `gone`/`held` reservations and restarts; the count of the window is the number of entries with
+    `atMs` ≥ now − `requestWindowSeconds`. Older entries are dropped by the CAS that appends the next one.
+  * What the design **decides** (so can bound): at most one request per move (one move at a time), at most
+    `maxAttempts` requests per pod UID, at most `maxRequestsPerWindow` per cluster per window, none after `released`
+    (§4.4(4)). What it only **observes**: gauge `flare_operator_cordon_reservation_nodes_added` (nodes of the cluster
+    with `creationTimestamp` ≥ the earliest unit in the window that ever hosted `R` or a flared pod of the moved pod's
+    StatefulSet; computed from the node and pod lists, no record field) and the CA's own scale-up events.
 * **Timeout**: `waiting` past `deadlineMs` (CA at max, quota, stockout, no node group fits) → the reservation Pod
   is deleted (the demand is withdrawn so the CA does not keep trying forever), the record is `held` until
   `holdUntilMs`, the candidate stays `blocked` with the reason text extended:
@@ -408,13 +477,15 @@ by anything else is never deleted by this path.
 | 6 | namespace quota or PodSecurity rejects the Pod create | create fails | record `held` at once with the API's message (Event); no loop (`holdSeconds`) |
 | 7 | **steal** after R is deleted (another pod takes the room) | `P'` Pending past `stealGraceSeconds` | Event + gauge only; **no second R** (`P'` is the CA's demand); existing `cannotPlace` path (§4.4(4)) |
 | 8 | a higher-priority pod of another workload preempts R while it waits or after it is bound | R gone | treated as "R missing" (§6 last row): recreated, bounded by `maxAttempts`; the room it held went to a pod with higher priority (by priority rules the cluster's owner chose) |
-| 9 | the CA scales up **twice** (R and `P'` both pending at once) | one extra node | normally one pass, but **not guaranteed** (leader stop, slow operator; §4.4(3)); bounded by the node cap (§5), removed by scale-down, observed by `..._nodes_added`; E2E `E5` measures the count |
+| 9 | the CA scales up **twice** (R and `P'` both pending at once) | one extra node | normally one pass, but **not guaranteed** (leader stop, slow operator; §4.4(3)); the nodes are bounded by the pool maximum, the requests by `maxRequestsPerWindow` (§5), the extra node is removed by scale-down, observed by `..._nodes_added`; E2E `E5` measures the count |
 | 10 | the CA scales the new node **down** while R is bound and the move has not landed | would lose the room | R has `safe-to-evict: "false"` (§9.2): the CA does not remove a node it cannot drain |
 | 11 | the move is held/stuck for hours with R bound | an idle node is paid for | `boundMaxSeconds`, `maxPerCluster`, gauge, ticket alert on `held`; documented cost |
 | 12 | `R` runs on `N` but `P'` would not be placeable there (hard `hostnameSpread`/`zoneSpread` skew with `P'` counted, required anti-affinity, a kind the plan does not model) | `P'` would be Unschedulable or bound wrongly **after the old pod is gone** | **in scope (rev 2)**: §4.6 evaluates `P'` on `N` before `released`; rejected or unmodelled → old pod kept, Event + metric, never released. A bound-in-violation `P'` is stop-and-notify (§4.4(4)); an unbound one is the existing `cannotPlace` path |
-| 13 | the flared StatefulSet changes its requests (or labels, spread) while R waits | R has the old size; `P'` has the new template | R is rebuilt from the live pod each attempt; a mismatch at `bound` (R's requests ≠ the pod's) is a re-attempt (before `released`); §4.6 uses the current template |
+| 13 | the flared StatefulSet changes its requests (or labels, spread) while R waits | R has the old size; `P'` has the new template | R is rebuilt from the live pod each attempt; a mismatch at `bound` (R's requests ≠ the pod's) is a re-attempt (before `released`); §4.6 uses the current template, read afresh at both check points |
 | 14 | the pod to move disappears / changes UID | record orphan | §6 |
 | 15 | an operator version without this feature after a rollback | the pods and records stay | the old operator lists `app=flare,cluster=` only and never sees R; R pods carry the owner reference and the record is ignored; a `kubectl delete pod -l flare.gree.net/reservation=<cluster>` removes them (RUNBOOK); the `bound` node then idles until the CA removes it |
+| 17 | the StatefulSet template cannot be read (GET fails) or the revision used to build `P'` is unknown, with `updateStrategy: OnDelete` and an old `P` that would still fit | the new template may need more or a hard spread that `P` does not show | **`unverified`** (§4.6): the old pod is kept, never substituted for `P'`; Event + metric `placement_unverified{reason}`; at both check points (before `pending`, right before `released`); no new request unit is consumed |
+| 18 | the operator stops right after `R` is created, before `waiting` is persisted | `R` exists with a record in `requested`; one unit already consumed | the next leader resumes the same attempt (same key, no second unit), adopts `R` by name, writes `waiting` (§5, §6) |
 | 16 | the `PriorityClass` is missing | R would be created at priority 0 (default) | **never**: the operator checks the class exists before creating and refuses (reason in the blocked text) |
 
 ## 9. Interaction with the cluster autoscaler
@@ -484,7 +555,7 @@ Suitability:
 * **Taint / label.** R carries `dedicated=<pool>` toleration and the pool label as nodeSelector/affinity (copied
   from the pod), so it can only trigger **that** pool; it will not make the CA scale another pool.
 * **Headroom.** min 6 / max 14: up to 8 extra nodes. `maxPerCluster` 2 caps the reservation pods; the **node** cap
-  (§5, `maxNodesAddedPerWindow` 2) caps what the operator can cause in a window. Back at max 8 (6 + 2) it still
+  (§5, `maxRequestsPerWindow` 2) caps the **requests** the operator makes in a window; the real bound on nodes is the pool maximum (14). Back at max 8 (6 + 2) it still
   fits one move + one stuck move's reservation; a third cordon in a row waits for a human (as today), with the
   timeout/hold text.
 * **Cost.** One extra 8 vCPU node for the duration of a move (minutes to tens of minutes), then the drained
@@ -526,8 +597,10 @@ Gauges (same style as `cordon_move_*`):
 * `flare_operator_cordon_reservation_held` — records `held` (timed out / exhausted / refused)
 * `flare_operator_cordon_reservation_steals` — `P'` unbound after `stealGraceSeconds` (this process; resets with a
   restart; for the E2E and the alert text, not an SLO)
-* `flare_operator_cordon_reservation_nodes_added` — nodes the feature caused in the window (§5)
-* `flare_operator_cordon_move_placement_unverified`, `..._placement_rejected`, `..._placement_violation` — §4.6,
+* `flare_operator_cordon_reservation_requests` — request units consumed in the current window (0..`maxRequestsPerWindow`; §5)
+* `flare_operator_cordon_reservation_nodes_added` — **observed** nodes of the cluster that appeared after the first unit of the window and ever hosted `R` or a flared pod (§5); an observation, not a cap
+* `flare_operator_cordon_move_placement_unverified{reason}` (reason `template-unreadable`, `revision-unknown`,
+  `kind-not-modelled`), `..._placement_rejected`, `..._placement_violation` — §4.6,
   §4.4(4): a constraint kind not modelled, a modelled constraint refused `P'`, `P'` bound in violation
 
 Events (on the FlareCluster, once per record phase via the existing `announce`): `FlareCordonReservationCreated`
@@ -564,7 +637,22 @@ at RUNBOOK. It does not exist when the chart's `reserveCapacity.enabled` is fals
 * U9 after `R` deletion: `P'` bound in violation → stop + notify, **no new attempt**; `P'` unbound → no second `R`,
   Event only; `P'` bound first / `R` preempted first → `R` collected, not recreated; `maxAttempts` counted only
   before `released`.
-* U10 node cap (`maxNodesAddedPerWindow`) and the priority guard (`R` priority ≥ the flared pod's → refused).
+* U10 request cap (`maxRequestsPerWindow`): the unit is consumed by the CAS **before** `R` is created (a failed CAS creates
+  nothing); the cap refuses the request beyond it with the cap text; **a resumed attempt (same cluster/UID/attempt) does
+  not consume a second unit**, a new attempt does; the window drops old entries and survives pruning of `gone` records
+  and a JSON round trip; and the priority guard (`R` priority ≥ the flared pod's → refused).
+* U11 **crash / leader stop right after `R` is created (before `waiting` is persisted)**: record `requested` + unit
+  consumed + pod exists → the next pass adopts the pod by name, no second pod, no second unit, `waiting` written, the
+  deadline is the original one; same with the pod **not** created yet (stop between the CAS and the create): created
+  once, one unit.
+* U12 `P'` template reads (§4.6), **negative cases at both check points**, with `updateStrategy: OnDelete`:
+  (a) the old `P` would fit but the **new template would not** (it raised the requests / added a hard spread / hard
+  anti-affinity) → `rejected` (template read, revision known), never released; (b) **the GET of the template fails**
+  while the old `P` would fit → `unverified` (`template-unreadable`), old pod kept, no `released`, no `pending`;
+  (c) `status.updateRevision` empty, `observedGeneration` < `generation`, or the template not matching
+  `updateRevision` → `unverified` (`revision-unknown`). Each of (a)–(c) is run **before `pending`** and **right before
+  `released`** (the template is read OK at the first point and changes or fails at the second: the first result is
+  not reused). Positive: the template read, revision known, `P'` fits → passes; no pod is ever used as a stand-in.
 * U6 JSON round trip of `reservations` (and old records without it).
 * U7 the reseed-switch guard (§4.5).
 
@@ -595,7 +683,7 @@ no reservation pod is left):
 | E2 | switch off (default) | cordon with no spare node: no R, `FlareCordonMoveBlocked` as today (regression) |
 | E3 | node never comes (fake CA `maxNodes`=0, short `waitTimeout`) | R deleted at the timeout; record `held`; Event + gauge; alert's expr true; old pod untouched; a node added by hand afterwards makes the move start and finish |
 | E4 | operator restart mid-`waiting` and mid-`bound` (kill the operator pod) | one R only (same name), deadline not extended, the move completes |
-| E5 | leader change mid-reservation (2 operator replicas, kill the leader), including during the handoff | the new leader adopts; no second R; `R` is collected without being recreated once `P'` exists (the overlap may last more than one pass: assert it ends at the new leader's first pass); the number of nodes the fake CA released is ≤ the node cap and is **reported** (1 expected, 2 tolerated only in the overlap case; `..._nodes_added` matches) |
+| E5 | leader change mid-reservation (2 operator replicas, kill the leader), including during the handoff | the new leader adopts; no second R; `R` is collected without being recreated once `P'` exists (the overlap may last more than one pass: assert it ends at the new leader's first pass); the number of nodes the fake CA released is **reported** and ≤ the fake CA's maximum (1 expected, 2 tolerated only in the overlap case; `..._nodes_added` matches), while the request units stay ≤ `maxRequestsPerWindow` (a different count) |
 | E6 | uncordon mid-way (in `waiting`, in `bound`, before `released`) | R deleted; the move cancelled/never started; node count back (the fake CA's scale-down removes the released node when empty) |
 | E7 | scale-down interaction | after E1 the fake CA re-taints the drained old node and the bound-then-empty reservation node is **not** removed before the move landed (safe-to-evict); no second scale-up follows; node count settles at +0 net after the old node leaves (no loop) over a 5-minute window |
 | E8 | node comes up in another zone first | R does not bind there; the fake CA's wrong node is later scaled down; the right one binds, or the timeout fires |
@@ -606,6 +694,9 @@ no reservation pod is left):
 | E13 | **negative: `R` placeable, `P'` not** (hard `hostnameSpread`/zone spread with `maxSkew` that `P'` itself exceeds on the new node; kind: a standby node in a domain where the count is already at the skew limit) | `R` binds and runs; the §4.6 check rejects; **the old pod is not released**, no `released` in the record, Event `FlareCordonMovePlacementRejected`, metric > 0; the old pod serves throughout; no second `R`; `R` collected at the end |
 | E14 | a hard constraint kind the operator does not model (e.g. `matchLabelKeys`) | `R` runs; Event `...PlacementUnverified`; old pod kept; never released |
 | E15 | `P'` bound in violation (a test scheduler binds it wrongly after release) | Event `...PlacementViolation`; no second `R`; move on the STUCK path |
+| E16 | **negative, both check points: the old `P` would fit, the new template would not** (the StatefulSet is `OnDelete`; its template is updated after `P` was created to request more memory than the candidate node has free, or to add a hard `hostnameSpread`, in one run before `pending`, in another while `R` waits and the move is running up to just before `released`) | the check evaluates the template, not `P`: `rejected`; **the old pod is not released**, the move does not start (first run) / is held before `released` (second run); Event `...PlacementRejected`; the old pod serves throughout |
+| E17 | **negative, both check points: the GET of the StatefulSet template fails** (the test RBAC/fault injection makes the read return an error; once before `pending`, once right before `released` after a successful earlier read) | `unverified` (`template-unreadable`): the old pod is kept, no `pending` (first) / no `released` (second); Event `...PlacementUnverified` and the metric > 0; when the read works again the next pass decides |
+| E18 | **leader stop right after `R` is created (before `waiting` is persisted)**: kill the leader at the injected point | the new leader resumes the same attempt: one `R` (same name), **one request unit** in `reqHistory`, `waiting` written, the deadline not extended; the requests counted ≤ `maxRequestsPerWindow`; the move completes or times out normally; the number of nodes the fake CA released is reported (not asserted as a request count) |
 
 The E2E needs: the standby workers and the fake-CA loop in `E2E/Setup.lean` (config), the switch passed as chart
 values (`nodeReplacement.reserveCapacity.enabled=true`), a short `waitTimeout`, the PriorityClass from the chart.
@@ -615,10 +706,10 @@ see `E2E/Tests/WebhookTls.lean`) is to be checked first in the implementation ph
 ## 13. Phases of the implementation (after this design is approved)
 
 1. Pure part: `Reservation` type, JSON, `capacityOnly`, build of the pod JSON, state machine step, unit tests
-   (U1–U7). No cluster access.
+   (U1–U7, U10–U12). No cluster access.
 2. Operator: `runNodeMoves` calls (read pods by label, create/delete with UID precondition, CAS records), the
    `released` re-check, metrics/Events, RBAC, chart (switch, PriorityClass, values, alert), env.
-3. E2E harness (fake CA) and scenarios E1–E12; RUNBOOK; PR.
+3. E2E harness (fake CA) and scenarios E1–E18; RUNBOOK; PR.
 
 ## 14. Decisions (answers to the review questions of revision 1)
 
@@ -626,8 +717,9 @@ see `E2E/Tests/WebhookTls.lean`) is to be checked first in the implementation ph
    not a trigger.
 2. **Overlap** (Q2): `R` is **not** released before the old pod is released/deleted; "R deleted when `P'` exists"
    stays. The short overlap is accepted with the handling of §4.4(3)–(4): no second `R`, collect `R` when `P'`
-   bound first or `R` was preempted first, no claim that a leader stop gives a one-pass overlap, and a cap on nodes
-   (not only on reservations) in §5.
+   bound first or `R` was preempted first, no claim that a leader stop gives a one-pass overlap, and (revision 3) a cap on reservation
+   **requests**, consumed by a CAS before `R` is created (§5); the real bound on nodes is the pool's maximum size, not
+   this cap.
 3. **CR field** (Q3): chart switch only for now (§7).
 4. **`safe-to-evict`** (Q4): no blanket annotation on the flared pod template (§9.3).
 5. **Defaults** (Q5): off by default; 1200 s timeout, 2 attempts (before `released` only), 2 per cluster, priority

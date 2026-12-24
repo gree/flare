@@ -14192,6 +14192,37 @@ void test_seed_serve_header_and_balance() {
 
 namespace {
 	// a serve to a receiver that read the header and then stops reading: it stays up until the peer goes
+	// reads and drops everything a serve sends to fd until the peer is closed
+	struct stream_drainer {
+		int			fd;
+		pthread_t	th;
+		bool		started;
+		stream_drainer(): fd(-1), started(false) {}
+		void start(int f) {
+			fd = f;
+			cut_assert_equal_int(0, pthread_create(&th, NULL, &stream_drainer::run, this));
+			started = true;
+		}
+		static void* run(void* a) {
+			stream_drainer* self = static_cast<stream_drainer*>(a);
+			char buf[65536];
+			for (;;) {
+				ssize_t n = read(self->fd, buf, sizeof(buf));
+				if (n <= 0 && !(n < 0 && errno == EINTR)) {
+					break;
+				}
+			}
+			return NULL;
+		}
+		void join() {
+			if (started) {
+				pthread_join(th, NULL);
+				started = false;
+			}
+		}
+		~stream_drainer() { join(); }
+	};
+
 	struct held_serve {
 		serve_pair		sp;
 		seed_serve_op*	op;
@@ -14418,6 +14449,11 @@ void test_seed_serve_attach_timeout_ends_inside_a_bandwidth_limited_crc_pass() {
 	hs.start(m, seed_tok);
 	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
 	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	// the receiver reads (and drops) the stream, so the serve never waits on a full socket: what this test
+	// times is the bandwidth-limited CRC pass alone (a send blocked on a receiver that does not read is
+	// bounded by the write progress timeout, not by this window)
+	stream_drainer dr;
+	dr.start(hs.sp.cfd);
 	const uint64_t t0 = serve_mono_ms();
 	while (seed_stats(m).pins_held > 0 && serve_mono_ms() - t0 < 15000) {
 		usleep(20 * 1000);
@@ -14431,6 +14467,8 @@ void test_seed_serve_attach_timeout_ends_inside_a_bandwidth_limited_crc_pass() {
 	cut_assert_true(m->seed_attach_known(hs.token));
 	usleep(1200 * 1000);						// further polls of the pass release nothing more
 	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	::shutdown(hs.sp.cfd, SHUT_RDWR);			// wakes the drainer's read (a close alone does not)
+	dr.join();
 	hs.finish();
 	cut_assert_equal_int(0, seed_stats(m).pins_held);
 	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);

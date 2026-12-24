@@ -1986,20 +1986,37 @@ def redundantDiscardSuite : TestSuite := {
           | .ok o => return if o.trim.isEmpty then none else some o.trim
           | .error _ => return none
         let some mUid ← podUid mPod | return .fail s!"precondition: no UID for the master {mPod}"
-        -- partition 0 with no Active master, read only from a whole node sync that
-        -- has s1 in partition 0: none = the map could not be read (never counted
-        -- as no master), some m = the Active master the map names
+        -- partition 0 with no live master. The operator keeps a lost master in
+        -- its map as the Active master when no promotable successor is reachable
+        -- ("kept as master rather than demoted", E2E 51520665389), so the map's
+        -- P0 master is the deleted pod: no live master = the map names none, or
+        -- names mPod whose old UID is gone and whose new pod is not Ready (it
+        -- cannot schedule on the cordoned node). Read only from a whole node sync
+        -- that has s1 in partition 0 and a readable pod status: none = could not
+        -- be read (never counted as no master), some (some m) = a live master m
         let p0View : IO (Option (Option String)) := do
           let view ← c.nodeView
           if !(view.any fun e => podOf e.fqdn == s1 && e.partition == 0) then return none
-          return some ((findMasterFqdn view 0).map podOf)
+          match (findMasterFqdn view 0).map podOf with
+          | none => return some none
+          | some m =>
+            if m != mPod then return some (some m)
+            let some uid ← podUid mPod | return none
+            if uid == mUid then return some (some s!"{m} (its old pod, UID {mUid})")
+            match ← kubectlGetJsonpath "pod" mPod ns "{.status.containerStatuses[0].ready}" with
+            | .error _ => return none
+            | .ok o => return if o.trim == "true" then some (some s!"{m} (a new pod, Ready)") else some none
         let tLost := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
         let delRes ← kubectl ["delete", "pod", mPod, "-n", ns, "--grace-period=0", "--force", "--wait=false"]
         let uidGone ← waitForCondition s!"the master {mPod}'s pod (UID {mUid}) is gone" 120 do
-          return (← podUid mPod) != some mUid
+          -- the StatefulSet makes a new pod of the same name: its UID is read,
+          -- never an unreadable pod counted as gone
+          match ← podUid mPod with
+          | some u => return u != mUid
+          | none => return false
         if !uidGone then
           return .fail s!"the master {mPod} was not deleted (UID {mUid} still there; delete: {match delRes with | .ok _ => "accepted" | .error e => e})"
-        let masterless ← waitForCondition "a whole node sync with s1 in partition 0 names no Active master for partition 0" 300 do
+        let masterless ← waitForCondition "a whole node sync with s1 in partition 0 names no live master for partition 0" 300 do
           return (← p0View) == some none
         if !masterless then return .fail s!"the partition never lost its master after {mPod} was deleted"
         let gauge ← c.masterlessGauge
@@ -2014,7 +2031,7 @@ def redundantDiscardSuite : TestSuite := {
           match ← p0View with
           | none => readsFailed.modify (· + 1)
           | some none => readsNoMaster.modify (· + 1)
-          | some (some m) => bad.set (some s!"partition 0 has an Active master again during the watch: {m}")
+          | some (some m) => bad.set (some s!"partition 0 has a live master again during the watch: {m}")
           let opSince := (← c.opLogSince tLost).splitOn "\n"
           if let some g := opSince.find? (fun l => containsSubstr l "REDUNDANT COPY DISCARD GRANTED" && containsSubstr l s1) then
             bad.set (some s!"the operator granted {s1} a discard with no master: {g.trim.take 240}")
@@ -2032,7 +2049,7 @@ def redundantDiscardSuite : TestSuite := {
           if let some v ← p0View then endView.set (some v); break
           IO.sleep 5000
         let some atEnd ← endView.get | return .fail "the node sync could not be read whole at the end of the watch"
-        if let some m := atEnd then return .fail s!"partition 0 has an Active master at the end of the watch: {m}"
+        if let some m := atEnd then return .fail s!"partition 0 has a live master at the end of the watch: {m}"
         let some s1IpNow ← getPodIp s1 ns | return .fail s!"no IP for {s1} after the watch"
         let copy1 := (← c.statStr s1IpNow "rocksdb_copy_id").getD ""
         let items1 ← c.currItems s1IpNow
@@ -2048,7 +2065,7 @@ def redundantDiscardSuite : TestSuite := {
         discard <| kubectl ["uncordon", kindNode]
         if let some why ← bad.get then return .fail why
         -- the watch saw the partition masterless on most reads (every 15 s for 390 s)
-        if (← readsNoMaster.get) < 10 then return .fail s!"too few whole node syncs with no P0 master during the watch ({← readsNoMaster.get}, unreadable {← readsFailed.get})"
+        if (← readsNoMaster.get) < 10 then return .fail s!"too few whole node syncs with no live P0 master during the watch ({← readsNoMaster.get}, unreadable {← readsFailed.get})"
         if !granted.isEmpty then return .fail s!"the operator granted {s1} a discard: {(granted.head?.getD "").trim.take 240}"
         if discarded != 0 then return .fail s!"{s1} discarded its copy"
         if copy1 != copy0 then return .fail s!"{s1}'s copy id is {copy1} after the watch, not {copy0}"

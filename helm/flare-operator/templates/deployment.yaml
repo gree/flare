@@ -93,6 +93,43 @@ spec:
               value: {{ .Values.nodeReplacement.resyncTimeoutSeconds | quote }}
             - name: FLARE_NODE_REPLACEMENT_UNSCHEDULABLE_SWITCH_SECONDS
               value: {{ .Values.nodeReplacement.unschedulableSwitchSeconds | default 60 | quote }}
+            {{- $rc := .Values.nodeReplacement.reserveCapacity | default dict }}
+            {{- if $rc.enabled }}
+            {{- if lt (int $rc.priority) (int $rc.caExpendableCutoff) }}
+            {{- fail "nodeReplacement.reserveCapacity.priority is below caExpendableCutoff: the cluster autoscaler would ignore the reservation pods" }}
+            {{- end }}
+            {{- if ge (int $rc.priority) (int $rc.flaredPriority) }}
+            {{- fail "nodeReplacement.reserveCapacity.priority must be below flaredPriority: the recreated flared pod must be able to preempt the reservation" }}
+            {{- end }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_CAPACITY
+              value: "on"
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_WAIT_TIMEOUT_SECONDS
+              value: {{ $rc.waitTimeoutSeconds | default 1200 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_MAX_IN_FLIGHT
+              value: {{ $rc.maxInFlight | default 1 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_MAX_PER_CLUSTER
+              value: {{ $rc.maxPerCluster | default 2 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_MAX_TOTAL
+              value: {{ $rc.maxTotal | default 4 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_MAX_ATTEMPTS
+              value: {{ $rc.maxAttempts | default 2 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_MAX_REQUESTS_PER_WINDOW
+              value: {{ $rc.maxRequestsPerWindow | default 2 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_REQUEST_WINDOW_SECONDS
+              value: {{ $rc.requestWindowSeconds | default 86400 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_HOLD_SECONDS
+              value: {{ $rc.holdSeconds | default 3600 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_BOUND_MAX_SECONDS
+              value: {{ $rc.boundMaxSeconds | default 7200 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_STEAL_GRACE_SECONDS
+              value: {{ $rc.stealGraceSeconds | default 30 | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_IMAGE
+              value: {{ $rc.image | default "registry.k8s.io/pause:3.9" | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_PRIORITY
+              value: {{ $rc.priority | quote }}
+            - name: FLARE_NODE_REPLACEMENT_RESERVE_PRIORITY_CLASS
+              value: {{ $rc.priorityClassName | default "flare-reservation" | quote }}
+            {{- end }}
             {{- else }}
             - name: FLARE_NODE_REPLACEMENT
               value: "off"

@@ -1,0 +1,23 @@
+{{- $rc := .Values.nodeReplacement.reserveCapacity | default dict }}
+{{- if and .Values.operator.enabled .Values.nodeReplacement.enabled $rc.enabled }}
+# The PriorityClass of the capacity-reservation pods (docs/design-cordon-reservation.md §4.3).
+# Cluster-scoped. The value is above the cluster autoscaler's expendable-pods cutoff (the
+# autoscaler ignores pods below it) and below the flared pods' priority (so the recreated flared
+# pod can preempt the reservation). preemptionPolicy Never: the reservation never evicts anything.
+{{- if lt (int $rc.priority) (int $rc.caExpendableCutoff) }}
+{{- fail "nodeReplacement.reserveCapacity.priority is below caExpendableCutoff: the cluster autoscaler would ignore the reservation pods" }}
+{{- end }}
+{{- if ge (int $rc.priority) (int $rc.flaredPriority) }}
+{{- fail "nodeReplacement.reserveCapacity.priority must be below flaredPriority: the recreated flared pod must be able to preempt the reservation" }}
+{{- end }}
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ $rc.priorityClassName | default "flare-reservation" }}
+  labels:
+    {{- include "flare-operator.labels" . | nindent 4 }}
+value: {{ int $rc.priority }}
+preemptionPolicy: Never
+globalDefault: false
+description: "Capacity reservation of a Flare cordon move: asks the cluster autoscaler for a node; preempted by the recreated flared pod"
+{{- end }}

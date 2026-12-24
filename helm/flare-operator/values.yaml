@@ -695,6 +695,61 @@ nodeReplacement:
   # switches to reseed when that is possible (else the resync deadline above
   # makes it STUCK).
   unschedulableSwitchSeconds: 60
+  # Capacity reservation (docs/design-cordon-reservation.md; RUNBOOK
+  # #cordon-reservation). OFF by default, a chart switch only (no CR field).
+  # When a cordoned node's pod has no spare node and a fresh node of the source
+  # node's shape WOULD take it, the operator makes one reservation Pod that looks
+  # to the scheduler and the cluster autoscaler like the pod that is to move
+  # (requests, the volume's zone, tolerations, selectors) but mounts nothing and
+  # is selected by nothing, so the autoscaler adds a node. The old pod is never
+  # touched until the room exists AND the operator has checked that the
+  # recreated pod fits there (hard topology spread, anti-affinity ...). Needs
+  # the cluster autoscaler of the pool; "Requests vs nodes": the caps below bound
+  # the REQUESTS the operator makes, the autoscaler's node group maximum bounds
+  # the nodes.
+  reserveCapacity:
+    enabled: false
+    # no node after this long: the reservation is deleted (the demand is
+    # withdrawn), the record is `held`, the alert FlareCordonReservationTimeout
+    # fires and the move stays blocked until a human adds a node. Set above the
+    # pool's typical node provisioning time and the autoscaler's
+    # --max-node-provision-time (15 min); measure on the pool.
+    waitTimeoutSeconds: 1200
+    # reservation pods in requested / waiting at once
+    maxInFlight: 1
+    # reservation pods of any phase per FlareCluster / across the operator
+    maxPerCluster: 2
+    maxTotal: 4
+    # attempts of one request, ONLY before the old pod is released (a reservation
+    # preempted or evicted, or its node gone wrong); none after the release
+    maxAttempts: 2
+    # cap on reservation REQUESTS per cluster in requestWindowSeconds (a request
+    # is consumed in the same write that records the reservation, before its pod
+    # is made; a resumed attempt counts once). NOT a cap on nodes.
+    maxRequestsPerWindow: 2
+    requestWindowSeconds: 86400
+    # after a timeout no new reservation for the pod before this (an uncordon and
+    # a new cordon resets it)
+    holdSeconds: 3600
+    # a bound reservation that no move landed on is deleted after this
+    boundMaxSeconds: 7200
+    # a recreated pod still Unschedulable this long after the room was handed over is reported (no second reservation)
+    stealGraceSeconds: 30
+    # the image of the reservation pod: it only has to start and sleep (pause)
+    image: registry.k8s.io/pause:3.9
+    # The PriorityClass the chart creates for the reservation pods and its value.
+    # Invariant (checked by `helm template` and by the operator):
+    #   caExpendableCutoff <= priority < flaredPriority
+    # The autoscaler ignores pods below its --expendable-pods-priority-cutoff
+    # (default -10): set caExpendableCutoff to what the autoscaler really runs
+    # with, and raise `priority` with it. flaredPriority is the priority of the
+    # flared pods (0 without a priorityClassName). preemptionPolicy is Never: the
+    # reservation never evicts anything to get a place; any higher-priority pod
+    # (the recreated flared pod first) may preempt it.
+    priorityClassName: flare-reservation
+    priority: -5
+    caExpendableCutoff: -10
+    flaredPriority: 0
 
 nodeGuard:
   enabled: true

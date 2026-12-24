@@ -245,6 +245,22 @@ spec:
             summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a pod on a cordoned node cannot be moved (fewer real copies than nodeReplacement.minCopies, no successor, or no node can take its data: keep and reseed both impossible, nothing was changed); its eviction is held"
             runbook: docs/RUNBOOK.md#cordon-move
 
+        # Capacity reservation (nodeReplacement.reserveCapacity): a reservation
+        # timed out (the autoscaler added no node that fits: at its maximum,
+        # quota, stockout, or no node group matches), attempts were exhausted or
+        # the reservation was refused. Nothing was changed: the old pod serves, the
+        # move stays blocked until a node is added by hand.
+        {{- if and .Values.nodeReplacement.enabled (.Values.nodeReplacement.reserveCapacity | default dict).enabled }}
+        - alert: FlareCordonReservationTimeout
+          expr: flare_operator_cordon_reservation_held > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flare cluster {{`{{ $labels.cluster }}`}}: a capacity reservation for a cordoned node's pod timed out or was refused (status.nodeMoves.reservations[].reason, Event FlareCordonReservationTimeout); add a node by hand or raise the autoscaler maximum"
+            runbook: docs/RUNBOOK.md#cordon-reservation
+        {{- end }}
+
         # The cluster layout cannot take a cordon move (condition
         # NodeReplacementReady False): a zone with a flared pod and no spare
         # node, or a volume that cannot be re-created. Raised before any node is

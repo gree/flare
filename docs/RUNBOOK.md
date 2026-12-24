@@ -2514,7 +2514,8 @@ Warnings `FlareCordonMoveOnCordonedCopy` (below), `FlareCordonMoveUnschedulable`
 `FlareCordonMoveProvisioningFailed` ([prediction](#cordon-move-layout)), and for
 reseed `FlareReseedStarted` and the Warning `FlareReseedOldVolumeKept`.
 
-**Not enough copies (`FlareCordonMoveBlocked`).** The move starts only if the
+**Not enough copies (`FlareCordonMoveBlocked`).** (A block that is only a lack of capacity can be turned into a node
+request: [capacity reservation](#cordon-reservation), off by default.) The move starts only if the
 partition would keep enough *real* copies. A real copy is on another node
 than the pod being moved (a cordoned one counts too), Active in the map with its pod Ready, has the same
 `rocksdb_master_id` and `rocksdb_source_epoch` as the master, is not
@@ -2612,6 +2613,81 @@ compare-and-swap on `status.nodeMoves` just before it allows, only as the
 lease holder with at least 5 s of lease left, and re-checks the lease after
 the write; a dry run writes and allows nothing. If the write fails the
 request is refused and retried by `drain`.
+
+### A cordon with no spare node: capacity reservation {#cordon-reservation}
+
+Design: `docs/design-cordon-reservation.md` (issue `flare-cordon-autoscale-reservation`).
+**Off by default**, a chart switch only (no CR field): `nodeReplacement.reserveCapacity.enabled: true`
+(env `FLARE_NODE_REPLACEMENT_RESERVE_CAPACITY=on`; the numbers are `FLARE_NODE_REPLACEMENT_RESERVE_*`).
+Switching it off (or `nodeReplacement.enabled: false`) makes the operator delete every reservation pod of the
+cluster and clear the records at the next pass.
+
+**What it does.** A pod on a cordoned node that has no spare node is `blocked` (`FlareCordonMoveBlocked`,
+[above](#cordon-move)). When that block is **only a lack of capacity** (the operator asks: would a *new node of the source
+node's own shape*, Ready, empty but for its DaemonSet / kube-system pods, take the pod, and is at least one real node
+rejected only for cpu / memory / pod count / required anti-affinity? Other nodes that are NotReady, tainted or in another
+zone do not qualify; an unreadable or node-local volume never does), the operator makes **one reservation Pod** for the
+candidate the move would start next. It has the flared pod's effective requests, tolerations, nodeSelector, required
+nodeAffinity combined with the volume's zone term, spread and required anti-affinity; it mounts nothing, carries none of
+the flared labels, has priority class `flare-reservation` (−5, `preemptionPolicy: Never`) and
+`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`, and is owned by the FlareCluster. The autoscaler sees an
+unschedulable pod and adds a node. When the reservation runs on it the move is planned again **counting the room as free for
+this pod only**, and the usual move follows. **The old pod is never touched before the room exists**, and not released
+before the operator has checked that the *recreated* pod fits on that node (hard topology spread with the recreated pod
+itself counted, required anti-affinity both ways, required podAffinity, the volume's terms, from the StatefulSet's update
+revision template read fresh at that moment). A running reservation is necessary, never sufficient.
+
+```
+kubectl get pods -n <ns> -l flare.gree.net/reservation          # the reservation pods (name <cluster>-rsv-<uid8>-<attempt>)
+kubectl get flarecluster <name> -n <ns> -o jsonpath='{.status.nodeMoves.reservations}'   # the records
+kubectl get events -n <ns> --field-selector reason=FlareCordonReservationCreated
+```
+
+Record phases: `requested` (written, with its request unit, **before** the pod exists) → `waiting` (pod exists, no node
+yet) → `bound` (running on the new node; the move starts) → `handoff` (the recreated pod exists: the reservation is
+deleted and its room is the pod's) → `gone`; `held` after a timeout, exhausted attempts or a refusal.
+
+**Events** (on the FlareCluster): `FlareCordonReservationCreated` / `NodeReady` / `Released` (Normal), `...Stolen` /
+`...Timeout` / `...Skipped` (Warning; Skipped = a cap, no PriorityClass, a priority not below the flared pod's, a refused
+create), and on the move `FlareCordonMovePlacementUnverified` / `PlacementRejected` / `PlacementViolation` (Warning).
+**Metrics**: `flare_operator_cordon_reservations`, `..._reservation_waiting_seconds`, `..._reservation_held`,
+`..._reservation_steals`, `..._reservation_requests`, `flare_operator_cordon_move_placement_unverified{reason}`,
+`..._placement_rejected`, `..._placement_violation`. **Alert**: `FlareCordonReservationTimeout`
+(`flare_operator_cordon_reservation_held > 0`, severity warning), present only when the switch is on.
+
+**Bounds.** `waitTimeoutSeconds` (1200), `maxInFlight` (1), `maxPerCluster` (2), `maxTotal` (4), `maxAttempts` (2, only
+before the release), `maxRequestsPerWindow` (2 per `requestWindowSeconds`, 86400), `holdSeconds` (3600),
+`boundMaxSeconds` (7200). `maxRequestsPerWindow` caps the **requests the operator makes**, not nodes: **the real bound on
+nodes is the pool's maximum size** (the node group maximum of the autoscaler, owned by whoever runs the pool). A request can
+add no node (autoscaler at its maximum) or one; a recreated pod pending beside the reservation for a moment can add one more,
+which the autoscaler removes after its `scale-down-unneeded-time`.
+
+**On a timeout** (`FlareCordonReservationTimeout`): the autoscaler added no node that fits (at its maximum, quota, stockout,
+no node group matches the pod's taints / labels / zone, or its expendable cutoff is above `reserveCapacity.priority`). The
+reservation was deleted (the demand is withdrawn), the old pod was never touched and still serves, the candidate stays
+`blocked` with the text `capacity reservation timed out after N s ...`. Add a node by hand (the normal pass starts the move)
+or raise the autoscaler maximum; no new reservation is made for that pod before `holdSeconds`, an uncordon and a new cordon
+resets that.
+
+**`FlareCordonMovePlacementUnverified` / `...PlacementRejected`**: the reservation runs but the recreated pod would not
+(or could not be shown to) fit there, e.g. a hard `hostnameSpread` whose skew the recreated pod itself exceeds, a template
+that cannot be read (`template-unreadable`), a StatefulSet revision that is not yet known (`revision-unknown`: with
+`updateStrategy: OnDelete` the old pod is *not* a stand-in for its successor), or a constraint kind the check does not
+model (`kind-not-modelled`: `matchLabelKeys`, `minDomains` > 1, a non-default node inclusion policy, a scheduling gate, a
+scheduler other than the default). The old pod is kept and the move is not released; the check repeats every pass, so it
+passes by itself once the template is readable / the layout fits, and it is never decided by "the old pod would fit".
+
+**Delete a reservation by hand**: `kubectl delete pod <name>`. A reservation in `waiting` is treated as a missing pod and
+asked again as attempt + 1 (within `maxAttempts` and the request cap); in `bound` before the release the move is cancelled
+and the room asked for again; after the release it is just collected. After a rollback to an operator without this feature
+the pods stay (the old operator never sees them): `kubectl delete pod -l flare.gree.net/reservation=<cluster>`.
+
+**What it depends on.** The cluster autoscaler of the pool, with `--expendable-pods-priority-cutoff` at or below
+`reserveCapacity.priority` (default −10 against −5: when the cutoff is raised, raise the priority with it; `helm template`
+fails unless `caExpendableCutoff <= priority < flaredPriority`). One flared pod per node is a precondition when the requests
+are lowered to two flared-sized requests per node (design §10.1: allocatable minus the resident pods ≥ 2 × the request,
+cpu likewise, the hard spread, the pool minimum). **RBAC it adds** (`clusterrole.yaml`): `pods` `create`,
+`scheduling.k8s.io/priorityclasses` `get`, `apps/controllerrevisions` `get`.
 
 ### Stuck moves (`FlareCordonMoveStuck`) {#cordon-move-stuck}
 

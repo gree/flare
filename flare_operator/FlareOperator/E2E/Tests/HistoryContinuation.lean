@@ -881,8 +881,8 @@ private def rcFlaredLogBound (cfg : ClusterConfig) (pod : String) : IO (Option (
   return some (u1, log)
 
 /-- A3b, V3 refused (review of f0f0993e): the successor is stopped as in `recoveryReplaceSuite`, but
-    the promotion gates are made to REFUSE the replacement's V3 (FLARE_TEST_REPLACEMENT_REFUSE_FILE, test
-    only) and the refusal stands. The withheld replica is released (the operator sends again: the
+    the promotion gates are made to REFUSE the replacement's V3 (FLARE_TEST_REPLACEMENT_REFUSE_UNLESS_FILE, test
+    only: refuse while /tmp/replallow does not exist, so a pod created later refuses by default) and the refusal stands. The withheld replica is released (the operator sends again: the
     retained / unconfirmed send) and the LEADING operator pod is deleted (a leader change: the new leader
     reads the ledger again). Throughout, the pod carrying the stopped successor's name under a NEW UID
     must never be master (read bound to its UID, and in its own flared log from its start) and no pod
@@ -892,7 +892,7 @@ def recoveryReplaceRefusedSuite : TestSuite :=
   let base := rcCfg "rc-refused"
   let cfg : ClusterConfig := { base with
     operatorReplicas := 2
-    operatorEnv := base.operatorEnv ++ [("FLARE_TEST_REPLACEMENT_REFUSE_FILE", "/tmp/replrefuse")] }
+    operatorEnv := base.operatorEnv ++ [("FLARE_TEST_REPLACEMENT_REFUSE_UNLESS_FILE", "/tmp/replallow")] }
   { name := "history-continuation-recovery-replace-refused"
     setup := do
       deployCluster cfg
@@ -906,12 +906,8 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           let leaseName := s!"{cfg.name}-operator-lease"
           let holder := fun (_ : Unit) => do
             return ((← kubectlGetJsonpath "lease" leaseName ns "{.spec.holderIdentity}").toOption.getD "").trim
-          let armRefuse := fun (_ : Unit) => rcOpExec cfg "touch /tmp/replrefuse"
           let ops ← getPodNames s!"app={cfg.operatorName}" ns
           if ops.length != 2 then return .fail s!"precondition: want 2 operator pods, have {ops}"
-          match ← armRefuse () with
-          | .error e => return .fail s!"could not arm the replacement refusal: {e}"
-          | .ok _ => pure ()
           let (mPod, sPod, slaves, t0) ← match ← rcStart cfg with
             | .ok x => pure x
             | .error e => return .fail e
@@ -1037,9 +1033,7 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           -- the refusal also stands in the pod that replaced the deleted one
           let _ ← waitForCondition "2 operator pods again" 180 do
             return (← getPodNames s!"app={cfg.operatorName}" ns).length == 2
-          match ← armRefuse () with
-          | .error e => return .fail s!"could not arm the replacement refusal again: {e}"
-          | .ok _ => pure ()
+          -- (no re-arming: a pod without /tmp/replallow refuses by default)
           for _ in [0:45] do
             let rs ← rcRoles cfg all
             sample rs
@@ -1082,7 +1076,7 @@ def recoveryReplaceRefusedSuite : TestSuite :=
           if !mlA.isEmpty then return .fail s!"the new pod {sPod} (UID {uidA}) was made master in its own log while V3 was refused: {mlA.take 3}"
           -- (4) the refusal is lifted: only now V3
           let tLift ← rcNowUtc
-          match ← rcOpExec cfg "rm -f /tmp/replrefuse && test ! -e /tmp/replrefuse && echo lifted" with
+          match ← rcOpExec cfg "touch /tmp/replallow && test -e /tmp/replallow && echo lifted" with
           | .error e => return .fail s!"NOT MEASURED: the refusal was not lifted: {e.take 300}"
           | .ok o => if !containsSubstr o "lifted" then return .fail s!"NOT MEASURED: the refusal was not confirmed lifted: {o.take 200}"
           let mut replaced := false
@@ -1091,6 +1085,8 @@ def recoveryReplaceRefusedSuite : TestSuite :=
             let ms := rs.filter (·.2 == "master")
             if ms.length > 1 then return .fail s!"two pods answered master: {rs}"
             watch ← rcWatchSucc cfg sPod sUid watch
+            -- a pod that appeared after the lift (a new leader) refuses by default: allow it too
+            discard <| rcOpExec cfg "touch /tmp/replallow"
             if let .ok l ← rcOpLogE cfg tLift then
               if containsSubstr l "promoting map committed as v" then replaced := true
             if replaced && ms.length == 1 && ms.any (·.1 != sPod) then break

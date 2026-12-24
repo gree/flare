@@ -19,6 +19,13 @@ open FlareOperator.Metrics.Prometheus
 open FlareOperator.Metrics.HttpServer
 open FlareOperator.Health.HealthCheck
 
+/-- The replacement-refusal TEST SEAM decision (pure). `refuseSet`/`refuseExists`: the old env
+    FLARE_TEST_REPLACEMENT_REFUSE_FILE is set / its file exists (refuse while it exists).
+    `unlessSet`/`unlessExists`: FLARE_TEST_REPLACEMENT_REFUSE_UNLESS_FILE is set / its file exists
+    (refuse while it does NOT exist: a pod created later refuses by default). Neither set = never. -/
+def replacementRefuseDecide (refuseSet refuseExists unlessSet unlessExists : Bool) : Bool :=
+  (refuseSet && refuseExists) || (unlessSet && !unlessExists)
+
 /-- THE ORDINARY SEQUENCE's promotion gates, decided before V1 (see the call). -/
 def legacyGatesBeforeV1 (stateRef : IO.Ref FlareClusterState) (winCommit : WinCommitReq → IO Bool)
     (e1 : Handover.Entry) (succUid : String) : IO Unit := do
@@ -1529,17 +1536,23 @@ def hoPromote (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) 
     -- a window entry: the gates were decided before the window; only the
     -- cheap re-validation runs here (false = the ordinary gates)
     let seamRefuse ← if e1.gen > 0 then windowFailSeam "promotion" else pure false
-    -- TEST SEAM (FLARE_TEST_REPLACEMENT_REFUSE_FILE, unset in production): while the
-    -- file exists the promotion gates refuse the REPLACEMENT of a stopped successor
-    -- (its V3), every tick, like a refusal that stands (815fb2b2 A3b)
+    -- TEST SEAM (unset in production): the promotion gates refuse the REPLACEMENT of a
+    -- stopped successor (its V3), every tick, like a refusal that stands (815fb2b2 A3b).
+    -- _REFUSE_FILE: refuse while the file exists; _REFUSE_UNLESS_FILE: refuse while it does
+    -- NOT exist (a pod created later, e.g. a new leader, refuses by default)
     let seamRefuse ← if seamRefuse || e1.fencedOut.isEmpty then pure seamRefuse else
-      match ← IO.getEnv "FLARE_TEST_REPLACEMENT_REFUSE_FILE" with
-      | some f =>
-        if ← (System.FilePath.mk f).pathExists then
-          IO.eprintln s!"[flare-operator] TEST SEAM: the promotion gates refuse the replacement {e1.successor} of {e1.fencedOut} (FLARE_TEST_REPLACEMENT_REFUSE_FILE)"
-          pure true
-        else pure false
-      | none => pure false
+      let refuseFile ← IO.getEnv "FLARE_TEST_REPLACEMENT_REFUSE_FILE"
+      let unlessFile ← IO.getEnv "FLARE_TEST_REPLACEMENT_REFUSE_UNLESS_FILE"
+      let refuseExists ← match refuseFile with
+        | some f => (System.FilePath.mk f).pathExists
+        | none => pure false
+      let unlessExists ← match unlessFile with
+        | some f => (System.FilePath.mk f).pathExists
+        | none => pure true
+      if replacementRefuseDecide refuseFile.isSome refuseExists unlessFile.isSome unlessExists then
+        IO.eprintln s!"[flare-operator] TEST SEAM: the promotion gates refuse the replacement {e1.successor} of {e1.fencedOut} (FLARE_TEST_REPLACEMENT_REFUSE_FILE / _UNLESS_FILE)"
+        pure true
+      else pure false
     let noFast ← windowNoFast e.partition
     let fastDone ← if e1.gen > 0 && !seamRefuse && !noFast then
         -- (a) before the V2 commit the required participants (the successor and the sealed

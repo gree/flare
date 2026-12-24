@@ -56,4 +56,13 @@ namespace test_snapshot_header
 		cut_assert_equal_string("SNAPSHOT 44 mid 5 total=99\r\n",
 			snapshot_header::format(44, "mid", 5, false, true, false, 0, 99).c_str());
 	}
+
+	void test_keepalive_word_is_asked_for_only_as_a_whole_word()
+	{
+		cut_assert_false(snapshot_header::request_wants_keepalive("repl_snapshot 0 hdr=ext"));
+		cut_assert_false(snapshot_header::request_wants_keepalive("repl_snapshot 0 keepalives"));
+		cut_assert_true(snapshot_header::request_wants_keepalive("repl_snapshot 0 hdr=ext keepalive\r\n"));
+		cut_assert_true(snapshot_header::request_wants_ext("repl_snapshot 0 hdr=ext keepalive"));
+		cut_assert_equal_string("KEEPALIVE\r\n", snapshot_header::keepalive_line());
+	}
 }

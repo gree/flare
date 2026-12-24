@@ -1447,6 +1447,49 @@ void test_reader_unknown_seed_and_lost_wal_and_retiring_are_named() {
 	sp.stop();
 }
 
+// The master's serve ends with its last snapshot byte and its token goes with it, while the reader still runs (the receiver's
+// verification, commit and replay follow). A seed_unknown after a slice was served is that end: the reader stops WITHOUT failing
+// (a failed reader aborted the whole seed at the end of every transfer: wal-standby-caps T6/T8 stayed in phase=seeding), and
+// what it received is durable. Before the first slice the same answer still fails closed.
+void test_reader_serve_ended_after_a_slice_stops_without_failing() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 30);
+	fake_server srv(f.src);
+	// the first request is served for real; from the second on the serve is over
+	srv.tamper = [](int idx, const string&, const string& reply) -> string {
+		return idx == 0 ? reply : string("SERVER_ERROR seed_unknown\r\n");
+	};
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return !sp.running(); }, 5000));
+	cut_assert_false(sp.failed());
+	cut_assert_equal_string("", sp.reason().c_str());
+	const spool_stats st = sp.snapshot();
+	cut_assert_true(st.slices >= 1);
+	cut_assert_true(st.head > f.cp);
+	cppcut_assert_equal(st.head, st.durable_head);		// what was received is whole on disk
+	sp.stop();
+	fixture_close(f);
+}
+
+void test_reader_unknown_seed_before_any_slice_still_fails_closed() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 5);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string&) -> string { return "SERVER_ERROR seed_unknown\r\n"; };
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSeedUnknown, sp.reason().c_str());
+	sp.stop();
+	fixture_close(f);
+}
+
 void test_reader_reconnects_and_keeps_its_position_then_gives_up() {
 	fixture f;
 	fixture_open(f, false);

@@ -769,6 +769,7 @@ struct seed_wal_spool::impl {
 	bool				paused;
 	string				pause_reason;
 	bool				caught_up;
+	bool				serve_ended = false;	// the source's serve ended under the attached reader (seed_unknown after a slice)
 	int64_t				first_slice_ms;
 	uint64_t			cap_in_force;
 	uint64_t			last_lag_ms;
@@ -809,6 +810,21 @@ struct seed_wal_spool::impl {
 		pthread_mutex_lock(&this->mu);
 		this->fail_locked(r);
 		pthread_mutex_unlock(&this->mu);
+	}
+	// The master's serve ends (and with it the token's registry entry) as soon as its last snapshot byte is sent, while this
+	// reader goes on: through the receiver's verification, the commit and the replay. A refusal `seed_unknown` after the reader
+	// was attached (a slice was served) is that end, not a fault: the reader stops without failing, what it holds is durable
+	// (flushed on the way out), and the follower continues from the cursor with the ordinary identity and purge checks. Before
+	// the first slice it still fails closed (the attach never happened, so nothing guarantees the WAL from cp_seq).
+	// true = the attempt ends quietly. The mutex is held by the caller.
+	bool serve_over_locked(const string& r) {
+		if (r != kReasonSeedUnknown || this->slices == 0) {
+			return false;
+		}
+		this->serve_ended = true;
+		log_notice("seed spool: the source's serve has ended (the token is no longer known): the reader stops at %llu",
+			(unsigned long long)this->head);
+		return true;
 	}
 	// waits up to ms (woken early by stop or a replay freeing space); the mutex is held by the caller
 	void wait_locked(int64_t ms) {
@@ -1151,10 +1167,18 @@ void seed_wal_spool::impl::run() {
 				slice p = this->exchange(from, 1, 1);
 				pthread_mutex_lock(&this->mu);
 				this->probes++;
+				bool over = false;
 				if (p.st == slice::abort_attempt) {
-					this->fail_locked(p.reason);
+					if (this->serve_over_locked(p.reason)) {
+						over = true;
+					} else {
+						this->fail_locked(p.reason);
+					}
 				}
 				pthread_mutex_unlock(&this->mu);
+				if (over) {
+					break;
+				}
 				if (p.st == slice::transport) {
 					pthread_mutex_lock(&this->mu);
 					if (this->conn) {
@@ -1179,7 +1203,11 @@ void seed_wal_spool::impl::run() {
 		const uint64_t want = std::min<uint64_t>(this->cfg.slice_bytes != 0 ? this->cfg.slice_bytes : ~0ULL, std::max<uint64_t>(room, 1));
 		slice s = this->exchange(from, this->cfg.slice_batches, want);
 		if (s.st == slice::abort_attempt) {
-			this->fail(s.reason);
+			pthread_mutex_lock(&this->mu);
+			if (!this->serve_over_locked(s.reason)) {
+				this->fail_locked(s.reason);
+			}
+			pthread_mutex_unlock(&this->mu);
 			break;
 		}
 		if (s.st == slice::transport) {

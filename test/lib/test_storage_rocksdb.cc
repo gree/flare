@@ -14349,9 +14349,10 @@ void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
 	cut_assert_true(m->file_deletions_enabled());
 	cppcut_assert_equal((uint64_t)1, seed_stats(m).reader_attached);
 	cppcut_assert_equal(slices0 + 1, seed_stats(m).reader_slices);
-	seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL);
-	cppcut_assert_equal((uint64_t)1, seed_stats(m).reader_attached);
+	seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL);		// a further complete slice is counted, releases nothing more
+	cppcut_assert_equal((uint64_t)2, seed_stats(m).reader_attached);
 	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
 	hs.finish();
 	drop_rocksdb(m, wal_master_dir);
 }

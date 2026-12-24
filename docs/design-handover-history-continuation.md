@@ -738,3 +738,26 @@ Issue: `flare-promotion-forces-rebuild`（ユーザー承認 2026-11-05: 案 A�
 | tombstone・meta の破棄 | 破棄しない（§8-3） |
 | regenerate_master_id | prepare で判定・生成、commit で公開（§4-3、§8-4） |
 | lazy expire と orphan_purge | 期限を含む論理値で比べる。引き継ぎの間は物理削除を止める（§8-1） |
+
+## A successor rebuilt by a full dump (flare-continuation-seqspace)
+
+A copy rebuilt by a full dump holds only the live keys, so its RocksDB sequence
+(S) is its own and far below the cursor it follows (the old master's space). A
+continuation onto such a successor is valid: at the barrier the successor and
+the replicas hold the same data (the operator's L check), and the replicas
+resume from S in the successor's space. Its commit mints a new master_id
+(cursor > own sequence). Two things must hold for the replica that commits
+first:
+
+* its read-source binding is usually `revalidating` (the demote map named no
+  master) and still names the old master; probing the successor, which still
+  reports the left lineage and epoch inside the grace window, it WAITS
+  (`decision_wait_unknown`) and is rebound once the successor commits; it is
+  never `needs_rebuild` (`source_eligibility.h`);
+* its follow position stat (`repl_applied_lsn`) restarts from its cursor when
+  the follow epoch changes, so the left history's high-water mark is not read as
+  "ahead of the master's head: another sequence space".
+
+A snapshot (checkpoint) rebuild keeps the source's sequence space and does not
+mint a lineage; a replica that was once rebuilt by a full dump stays in its own
+space until a snapshot rebuild, whether or not it was restarted since.

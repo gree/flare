@@ -630,4 +630,12 @@ def checkDeadMasterPromote (ctx : Ctx) : IO Unit := do
   check ctx "no death: a Terminating pod (ordered handover placeholder)"
     (!PromotionEvidence.masterIncarnationGone last (some 7) true (some "uid-1") true)
 
+  -- a promotion is never held back by a redundant discard's lock (SAF-08, E2E 51534377126)
+  let locks : List (Int × String × Nat × Nat) := [(0, "n0", 1, 0), (1, "n3", 2, 0), (0, "n4", 3, 0)]
+  let (yl, kl) := RedundantCopy.splitLocksForPromotion locks [0]
+  check ctx "promotion in partition 0: both of its discard locks yield, the other partition's stays"
+    (yl.map (·.2.1) == ["n0", "n4"] && kl.map (·.2.1) == ["n3"])
+  let (yl2, kl2) := RedundantCopy.splitLocksForPromotion locks []
+  check ctx "no promotion: no lock yields" (yl2.isEmpty && kl2.length == 3)
+
 end FlareOperator.UnitTests

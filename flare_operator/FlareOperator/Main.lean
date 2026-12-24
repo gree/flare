@@ -1345,9 +1345,10 @@ initialize redundantKeptRef : IO.Ref (List (String × String)) ← IO.mkRef []
 initialize redundantGrantedRef : IO.Ref (List (String × String)) ← IO.mkRef []
 /-- Redundant discards in flight, one per partition at most: (partition, node
     key, granted at mono ms, the node's `rebuild_redundant_discards` then).
-    A promotion of the partition is deferred while one is held (see
-    `commitChecked`), and a grant is not given while a handover of the
-    partition is open: the discard and a promotion never run together.
+    A promotion of the partition does not wait for it: the lock is dropped
+    (see `commitChecked`), and a grant is not given while a handover of the
+    partition is open (a promotion that comes first wins: the grant is bound to
+    the map version and is refused at flared's commit point).
     Released when the node reports the discard done, its rebuild started or
     parked, or after `redundantLockMaxMs` (the grant itself expires in 60 s). -/
 initialize redundantDiscardLockRef : IO.Ref (List (Int × String × Nat × Nat)) ← IO.mkRef []
@@ -3495,13 +3496,19 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
   if !promoted.isEmpty then
-    -- a redundant discard in a partition and a promotion in it never run together
-    let heldParts := (← redundantDiscardLockRef.get).map (·.1)
-    let deferred := promoted.filter fun k => ((ucs.lookupNode k).map (·.partition)).any heldParts.contains
-    if !deferred.isEmpty then
-      refusePromotion s!"[flare-operator] PROMOTION DEFERRED for {deferred}: a redundant-copy discard is in flight in its partition (held at most {redundantLockMaxMs} ms); nothing from this pass is committed, the next pass decides again"
-      promotionAbortedRef.set true
-      return
+    -- a promotion goes before a redundant discard in its partition: the
+    -- discard's lock is dropped and its node told to go on without one (a
+    -- plain resume clears the grant). A grant that is already past that is
+    -- refused by flared at its commit point — the promotion's map version is
+    -- not the one it is bound to. Deferring the promotion held a failover back
+    -- up to the lock's 70 s (E2E 51534377126: SAF-08 test 11-13)
+    let promotedParts := promoted.filterMap fun k => (ucs.lookupNode k).map (·.partition)
+    let (yielding, keptLocks) := RedundantCopy.splitLocksForPromotion (← redundantDiscardLockRef.get) promotedParts
+    if !yielding.isEmpty && !precompute then
+      redundantDiscardLockRef.set keptLocks
+      for (_, k, _, _) in yielding do
+        IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD for {k} yields to the promotion in its partition: its lock is dropped and its node resumes without a discard (a grant already in use is refused at its commit point: the map version moves)"
+        let _ ← Bridge.queryPodStats (extractPodName k) ns "rebuild_resume"
     let r3w ← r3WithheldRef.get
     let blocked := promoted.filter r3w.contains
     if !blocked.isEmpty then

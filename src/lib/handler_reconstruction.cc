@@ -1327,7 +1327,9 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 		bool waited_out = false;
 		if (rdb->is_verdict_released()) {
 			rdb->end_verdict_wait();	// a plain resume already carried the verdict: no discard, no wait
-		} else if (!rdb->has_discard_grant() && !rdb->get_copy_id().empty() && !rdb->is_copy_discarded()) {
+		} else if (!rdb->has_discard_grant() && !rdb->get_copy_id().empty() && !rdb->is_copy_discarded()
+				&& this->_storage->count() > 0) {
+			// (a copy with no keys has nothing to discard: the wait would only hold its rebuild back)
 			const char* w = getenv("FLARE_REBUILD_VERDICT_WAIT_SEC");
 			const long wait_sec = w != NULL ? strtol(w, NULL, 10) : 30;
 			if (wait_sec > 0 && v != capacity_reserve_unset && v != capacity_source_unknown && v != capacity_space_unknown) {

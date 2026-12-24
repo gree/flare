@@ -375,4 +375,18 @@ theorem grant_carries_the_read_copy (st : FlareClusterState) (f : Facts) (u c : 
   simp only [hg0, if_true] at h
   cases h; exact ⟨rfl, rfl, rfl⟩
 
+/-- A promotion in a partition and a redundant discard in flight in it: the
+    promotion goes first. The locks of the partitions being promoted are
+    returned first (to be dropped), the others second (kept). A discard is the
+    lesser duty: its grant is bound to the node map version, so the promotion's
+    new map makes flared refuse it at the commit point (`map_changed`); a
+    discard that has already committed wiped a rebuilding, non-promotable copy
+    and promotes nothing. Deferring the promotion instead held a failover back
+    for as long as the lock lived (up to 70 s) while the rebuild's source, the
+    dying master, could not answer (E2E 51534377126: SAF-08, test 11-13; the
+    healthy slave was not promoted in time). -/
+def splitLocksForPromotion (locks : List (Int × String × Nat × Nat)) (promotedParts : List Int) :
+    List (Int × String × Nat × Nat) × List (Int × String × Nat × Nat) :=
+  locks.partition fun l => promotedParts.contains l.1
+
 end FlareOperator.RedundantCopy

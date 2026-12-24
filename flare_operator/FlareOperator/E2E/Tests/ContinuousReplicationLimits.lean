@@ -1925,8 +1925,28 @@ def redundantDiscardSuite : TestSuite := {
           | .ok _ => kubectlRolloutStatus s!"deployment/{redundantDiscardCfg.operatorName}" ns 240
         -- s1 must park WITH its copy while s2 is still a real copy: with the
         -- discard on it would be granted (test 1), so it is off until s2 is gone
-        -- (a restart with only the master left stays Active: E2E 51473055767)
+        -- (E2E 51473055767: its staged copy fit beside the old one and switched in)
         if !(← setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD=off") then return .fail "could not switch the operator's discard off"
+        -- by now the master's copy is compacted (~100 MB) and a staged copy plus
+        -- the 128 MiB reserve FITS beside the old copy: the rebuild goes on and
+        -- never parks (E2E 51479433753). A 220 MiB reserve (copy + reserve
+        -- ~330 MB against ~290 MB free) makes it park; only s1 restarts with it
+        let conf ← match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "cat", "/etc/flared/extra.conf"] with
+          | .ok o => pure o
+          | .error e => discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"; return .fail s!"could not read extra.conf on {s1}: {e}"
+        let reserveLine := "rocksdb-rebuild-reserve-bytes = 230686720"
+        let conf' := "\n".intercalate (((conf.splitOn "\n").filter fun l => !l.trim.startsWith "rocksdb-rebuild-reserve-bytes" && !l.trim.isEmpty) ++ [reserveLine]) ++ "\n"
+        let esc := (conf'.replace "\\" "\\\\").replace "\"" "\\\"" |>.replace "\n" "\\n"
+        if let .error e ← kubectl ["patch", "configmap", s!"{redundantDiscardCfg.name}-config", "-n", ns, "--type=merge", "-p", s!"\{\"data\":\{\"extra.conf\":\"{esc}\"}}"] then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"could not set the larger reserve: {e}"
+        let seen ← waitForCondition s!"{s1} sees the larger reserve in extra.conf" 180 do
+          match ← kubectl ["exec", "-n", ns, s1, "-c", "flared", "--", "cat", "/etc/flared/extra.conf"] with
+          | .ok o => return containsSubstr o reserveLine
+          | .error _ => return false
+        if !seen then
+          discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
+          return .fail s!"{s1} did not see the larger reserve"
         if let .error e ← c.killFlaredIn s1 then
           discard <| setDiscard "FLARE_OPERATOR_REDUNDANT_COPY_DISCARD-"
           return .fail s!"precondition: could not restart flared in {s1}: {e}"

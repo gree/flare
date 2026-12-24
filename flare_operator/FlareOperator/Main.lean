@@ -1343,6 +1343,19 @@ initialize redundantKeptRef : IO.Ref (List (String × String)) ← IO.mkRef []
 /-- Grants sent: (node key, copy id). A node that becomes grantable skips the
     5 min backoff once per copy. -/
 initialize redundantGrantedRef : IO.Ref (List (String × String)) ← IO.mkRef []
+/-- Redundant discards in flight, one per partition at most: (partition, node
+    key, granted at mono ms, the node's `rebuild_redundant_discards` then).
+    A promotion of the partition does not wait for it: the lock is dropped
+    (see `commitChecked`), and a grant is not given while a handover of the
+    partition is open (a promotion that comes first wins: the grant is bound to
+    the map version and is refused at flared's commit point).
+    Released when the node reports the discard done, its rebuild started or
+    parked, or after `redundantLockMaxMs` (the grant itself expires in 60 s). -/
+initialize redundantDiscardLockRef : IO.Ref (List (Int × String × Nat × Nat)) ← IO.mkRef []
+private def redundantLockMaxMs : Nat := 70000
+/-- The pending reason last logged per node whose verdict is held. -/
+initialize redundantWaitLoggedRef : IO.Ref (List (String × String)) ← IO.mkRef []
+
 /-- When a backed-off parked node's condition was last read (mono ms). -/
 initialize redundantCheckedAtRef : IO.Ref (List (String × Nat)) ← IO.mkRef []
 
@@ -1370,6 +1383,15 @@ private def gatherRedundantFacts (st : FlareClusterState) (pods : List Bridge.Po
     | some mk => podStatsOf mk ns
     | none => pure none
   let bounds ← followBoundsFromEnv
+  let masterOk := match masterKey with
+    | some mk => mStats.isSome && (pods.find? (·.toNodeKey == mk)).any fun x => x.ready && !x.terminating
+    | none => false
+  let ownSameHistory := match mStats with
+    | some mo =>
+      NodeMove.sameHistoryOf (statStr mo "rocksdb_master_id") (statStr mo "rocksdb_source_epoch")
+        (statStr out "rocksdb_master_id") (statStr out "rocksdb_source_epoch")
+        (statNat out "rocksdb_copy_identity_consistent") (statNat out "rocksdb_quarantined")
+    | none => false
   let mut others : List RedundantCopy.Other := []
   for (ck, cn) in st.nodeMap do
     if ck == key || cn.partition != part || cn.role != FlareRole.Slave then continue
@@ -1406,6 +1428,14 @@ private def gatherRedundantFacts (st : FlareClusterState) (pods : List Bridge.Po
   let hled ← handoverRef.get
   let pins ← pinnedSuccessorRef.get
   let moves := (← nodeMoveLedgerCacheRef.get).moves.filter (!·.finished)
+  let locks ← redundantDiscardLockRef.get
+  let partitionBusy :=
+    hled.entries.any (fun e => (e.partition : Int) == part)
+    || moves.any (fun m => m.partition == part)
+    || locks.any (fun (lp, lk, _, _) => lp == part && lk != key)
+  let formerMaster :=
+    ((st.lookupNode key).map (·.lastMasterOf)) == some part
+    || hled.entries.any (fun e => (e.partition : Int) == part && nameOrKey e.oldMaster)
   let chosen ← historyChosenRef.get
   let isCandidate :=
     hled.entries.any (fun e => nameOrKey e.successor)
@@ -1416,7 +1446,39 @@ private def gatherRedundantFacts (st : FlareClusterState) (pods : List Bridge.Po
            flaredMapVersion := statNat out "node_map_version",
            consistent := statNat out "rocksdb_copy_identity_consistent",
            quarantined := statNat out "rocksdb_quarantined",
-           others, candidates := if isCandidate then [key] else [] }
+           others, candidates := if isCandidate then [key] else [],
+           attempt := statNat out "rebuild_attempt", masterOk, partitionBusy,
+           switchUnresolved := statNat out "rocksdb_switch_unresolved", formerMaster, ownSameHistory }
+
+/-- Release the partitions' discard locks whose node reports the discard done
+    (`rebuild_redundant_discards` rose), its rebuild running or parked, or whose
+    time is up. A node whose stats cannot be read keeps its lock until the time
+    is up. -/
+private def releaseDiscardLocks (ns : String) : IO Unit := do
+  let nowMs ← IO.monoMsNow
+  let locks ← redundantDiscardLockRef.get
+  let mut keep : List (Int × String × Nat × Nat) := []
+  for l in locks do
+    let (_, k, at_, n0) := l
+    let done ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
+      | .ok out =>
+        let complete := (out.splitOn "\n").any fun x => x.trim == "END"
+        pure (complete && ((statNat out "rebuild_redundant_discards").getD 0 > n0
+          || statNat out "rebuild_in_flight" == some 1 || statNat out "rebuild_parked" == some 1))
+      | .error _ => pure false
+    if done || nowMs ≥ at_ + redundantLockMaxMs then
+      if !done then IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD lock for {k} released after {redundantLockMaxMs} ms"
+    else keep := keep ++ [l]
+  redundantDiscardLockRef.set keep
+
+/-- Hold the partition of `k` while its discard grant is in flight. -/
+private def holdDiscardLock (st : FlareClusterState) (ns k : String) : IO Unit := do
+  let part : Int := ((st.lookupNode k).map (·.partition)).getD (-1)
+  let n0 ← match ← Bridge.queryPodStats (extractPodName k) ns "stats" with
+    | .ok out => pure ((statNat out "rebuild_redundant_discards").getD 0)
+    | .error _ => pure 0
+  let at_ ← IO.monoMsNow
+  redundantDiscardLockRef.modify fun l => l.filter (·.2.1 != k) ++ [(part, k, at_, n0)]
 
 /-- Copy retention §10: read the rebuilding nodes' park state, and resume
     ONE parked rebuild when its slots are free. A node counts as parked-idle
@@ -1442,6 +1504,63 @@ private def refreshParkedRebuilds (stateRef : IO.Ref FlareClusterState) (crName 
           && statNat out "rocksdb_snapshot_serving" == some 0 then
         parked := parked ++ [key]
     | .error _ => pure ()
+  releaseDiscardLocks ns
+  -- a rebuild that holds its first capacity check for the operator's word
+  -- (`rebuild_awaiting_verdict`): the verdict is decided now from fresh reads;
+  -- a grant discards the copy before the first copy, anything else is a plain
+  -- resume (the rebuild goes on as before: 2x, else parked)
+  let awaiting := parkReads.filterMap fun (key, r) =>
+    match r with
+    | .ok out =>
+      if (out.splitOn "\n").any (fun l => l.trim == "END") && statNat out "rebuild_awaiting_verdict" == some 1
+      then some key else none
+    | .error _ => none
+  if !awaiting.isEmpty then
+    let discardOnW ← redundantCopyDiscardOn
+    let podsE ← if discardOnW then Bridge.listFlaredPodsE crName ns else pure (.ok [])
+    for k in awaiting do
+      let mut verdict : RedundantCopy.Verdict := .keep "the operator's redundant-copy discard is off"
+      if discardOnW then
+        match podsE with
+        | .ok pods =>
+          let f ← gatherRedundantFacts st pods repairKeys ns k
+          verdict := RedundantCopy.decide st f
+        | .error e => verdict := .keep s!"the pods could not be read ({e})"
+      -- a reason that may pass in seconds (`.wait`): no word is sent; flared
+      -- keeps waiting (up to its own limit) and the next pass decides again
+      if let .wait why := verdict then
+        if (← redundantWaitLoggedRef.get).lookup k != some why then
+          redundantWaitLoggedRef.modify fun l => (k, why) :: l.filter (·.1 != k)
+          IO.eprintln s!"[flare-operator] REDUNDANT COPY WAITING: {k} — {why}; no verdict yet, decided again next pass (flared waits a bounded time, then goes on without a discard)"
+        continue
+      redundantWaitLoggedRef.modify (·.filter (·.1 != k))
+      let cmd := match verdict with
+        | .grant u c v a => s!"rebuild_resume discard {u} {c} {v} {a}"
+        | .keep _ | .wait _ => "rebuild_resume"
+      match verdict with
+      | .wait _ => pure ()
+      | .keep why =>
+        if discardOnW && (← redundantKeptRef.get).lookup k != some why then
+          redundantKeptRef.modify fun l => (k, why) :: l.filter (·.1 != k)
+          IO.eprintln s!"[flare-operator] REDUNDANT COPY KEPT: {k} — {why}; its rebuild goes on without a discard (the old copy stays beside the new one, or the rebuild parks)"
+      | .grant u c v a =>
+        redundantKeptRef.modify (·.filter (·.1 != k))
+        holdDiscardLock st ns k
+        IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD GRANTED before the first rebuild: {k} (pod UID {u}, copy {c}, node map version {v}, attempt {a}); the partition has a master and another Active slave of its history"
+      match ← Bridge.queryPodStats (extractPodName k) ns cmd with
+      | .ok out =>
+        match verdict with
+        | .wait _ => pure ()
+        | .grant .. =>
+          match statStr out "rebuild_discard_grant" with
+          | some "accepted" => pure ()
+          | other =>
+            IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD for {k} was REFUSED by the node ({other}); its rebuild goes on without a discard"
+            redundantDiscardLockRef.modify (·.filter (·.2.1 != k))
+            -- release its wait so it does not sit out the wait time
+            let _ ← Bridge.queryPodStats (extractPodName k) ns "rebuild_resume"
+        | .keep _ => pure ()
+      | .error e => IO.eprintln s!"[flare-operator] {cmd} to {k} failed ({e}); flared goes on by itself when its wait ends"
   let prev ← parkedIdleRef.get
   if parked != prev then
     IO.eprintln s!"[flare-operator] parked rebuilds (blocked, nothing in flight; their cluster and partition slots are free): {parked}"
@@ -1486,18 +1605,25 @@ private def refreshParkedRebuilds (stateRef : IO.Ref FlareClusterState) (crName 
         facts := some f
         verdict := RedundantCopy.decide st f
       | .error e => verdict := .keep s!"the pods could not be read ({e})"
+    -- the parked resume (after its backoff) does not hold for a pending
+    -- reason: a `.wait` is a plain resume here, as before
     let cmd := match verdict with
-      | .grant u c v => s!"rebuild_resume discard {u} {c} {v}"
-      | .keep _ => "rebuild_resume"
+      | .grant u c v a => s!"rebuild_resume discard {u} {c} {v} {a}"
+      | .keep _ | .wait _ => "rebuild_resume"
     match verdict with
+    | .wait why =>
+      if discardOn && (← redundantKeptRef.get).lookup k != some why then
+        redundantKeptRef.modify fun l => (k, why) :: l.filter (·.1 != k)
+        IO.eprintln s!"[flare-operator] REDUNDANT COPY KEPT: {k} — {why} (still pending); its rebuild is resumed without a discard"
     | .keep why =>
       if discardOn && (← redundantKeptRef.get).lookup k != some why then
         redundantKeptRef.modify fun l => (k, why) :: l.filter (·.1 != k)
         IO.eprintln s!"[flare-operator] REDUNDANT COPY KEPT: {k} — {why}; its rebuild is resumed without a discard"
-    | .grant u c v =>
+    | .grant u c v _ =>
       redundantKeptRef.modify (·.filter (·.1 != k))
+      holdDiscardLock st ns k
       let others := (facts.map (·.others.filter (·.active) |>.map (·.key))).getD []
-      IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD GRANTED: {k} (pod UID {u}, copy {c}, node map version {v}); the partition has a master and other Active slave(s) of its history: {others}"
+      IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD GRANTED (parked for room): {k} (pod UID {u}, copy {c}, node map version {v}); the partition has a master and other Active slave(s) of its history: {others}"
     match ← Bridge.queryPodStats (extractPodName k) ns cmd with
     | .ok out =>
       if cmd != "rebuild_resume" then
@@ -1506,6 +1632,7 @@ private def refreshParkedRebuilds (stateRef : IO.Ref FlareClusterState) (crName 
           redundantGrantedRef.modify (· ++ [(k, (facts.map (·.copyId)).getD "")])
         | other =>
           IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD for {k} was REFUSED by the node ({other}); it stays parked and the copy is kept; decided again next pass"
+          redundantDiscardLockRef.modify (·.filter (·.2.1 != k))
           resumedAtRef.modify (·.filter (·.1 != k))
       if statNat out "rebuild_resumed" == some 1 then
         IO.eprintln s!"[flare-operator] REBUILD RESUMED: {k} takes the rebuild slot again (it re-checks capacity, source and copy identity)"
@@ -3369,6 +3496,19 @@ private def commitChecked (stateRef : IO.Ref FlareClusterState) (ver : Nat) (ucs
   let promoted := (ucs.nodeMap.filter fun kv =>
     kv.2.role == FlareRole.Master && (cur.lookupNode kv.1).map (·.role) != some FlareRole.Master).map Prod.fst
   if !promoted.isEmpty then
+    -- a promotion goes before a redundant discard in its partition: the
+    -- discard's lock is dropped and its node told to go on without one (a
+    -- plain resume clears the grant). A grant that is already past that is
+    -- refused by flared at its commit point — the promotion's map version is
+    -- not the one it is bound to. Deferring the promotion held a failover back
+    -- up to the lock's 70 s (E2E 51534377126: SAF-08 test 11-13)
+    let promotedParts := promoted.filterMap fun k => (ucs.lookupNode k).map (·.partition)
+    let (yielding, keptLocks) := RedundantCopy.splitLocksForPromotion (← redundantDiscardLockRef.get) promotedParts
+    if !yielding.isEmpty && !precompute then
+      redundantDiscardLockRef.set keptLocks
+      for (_, k, _, _) in yielding do
+        IO.eprintln s!"[flare-operator] REDUNDANT COPY DISCARD for {k} yields to the promotion in its partition: its lock is dropped and its node resumes without a discard (a grant already in use is refused at its commit point: the map version moves)"
+        let _ ← Bridge.queryPodStats (extractPodName k) ns "rebuild_resume"
     let r3w ← r3WithheldRef.get
     let blocked := promoted.filter r3w.contains
     if !blocked.isEmpty then

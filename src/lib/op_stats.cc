@@ -471,6 +471,11 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			// automatic retry); in_flight = a staged copy / catch-up / switch
 			// running now; serving = a snapshot is being served from here
 			_send_stat("rebuild_parked"                     , rdb->is_rebuild_parked() ? 1 : 0);
+			// the redundant-copy grant binds to this attempt; awaiting = flared
+			// holds its first capacity check for the operator's verdict
+			_send_stat("rebuild_attempt"                    , static_cast<long long>(rdb->get_rebuild_attempt()));
+			_send_stat("rebuild_awaiting_verdict"           , rdb->is_awaiting_verdict() ? 1 : 0);
+			_send_stat("rebuild_discard_grant_pending"      , rdb->has_discard_grant() ? 1 : 0);
 			{
 				// measured peaks (reserve sizing): receiver = the last staged
 				// rebuild, source = the last serve (snapshot or dump)

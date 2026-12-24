@@ -6,16 +6,20 @@
  *	attempt re-checks capacity, the source and the copy identity.
  *
  *	syntax: rebuild_resume
- *	        rebuild_resume discard <pod-uid> <copy-id> <node-map-version>
+ *	        rebuild_resume discard <pod-uid> <copy-id> <node-map-version> <rebuild-attempt>
  *	reply:  STAT rebuild_resumed <1|0>   (0 = it was not parked)
  *	        STAT rebuild_discard_grant accepted | refused:<reason>   (discard form only)
  *	        END
  *
  *	The discard form is the operator's word that this node's copy is
  *	redundant (docs/spec.md): a grant bound to the pod, the copy and the node
- *	map version. Accepted, it resumes the rebuild; the rebuild discards the
- *	copy only if it still does not fit and every binding still holds. Refused,
- *	nothing changes (the rebuild stays parked). The plain form clears a grant.
+ *	map version and the rebuild attempt (stats `rebuild_attempt`), short-lived
+ *	and used once. It is accepted while the rebuild is parked for room or is
+ *	waiting for the operator's verdict before its first capacity check
+ *	(`rebuild_awaiting_verdict 1`). Accepted, the rebuild discards the copy
+ *	BEFORE it receives the new one, if 1x + reserve fits and every binding
+ *	still holds. Refused, nothing changes. The plain form clears a grant and
+ *	ends a verdict wait: the rebuild goes on without a discard.
  */
 #ifndef	OP_REBUILD_RESUME_H
 #define	OP_REBUILD_RESUME_H
@@ -41,7 +45,8 @@ public:
 	op_rebuild_resume(shared_connection c, cluster* cl, storage* st);
 	virtual ~op_rebuild_resume();
 	// the facts the grant is checked against, read now (cl may be NULL = role unknown)
-	static discard_grant_facts gather_facts(cluster* cl, storage* st);
+	// map_held: the caller holds the node map (cluster::hold_node_map)
+	static discard_grant_facts gather_facts(cluster* cl, storage* st, bool map_held = false);
 
 protected:
 	virtual int _parse_text_server_parameters();

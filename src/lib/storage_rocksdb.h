@@ -421,7 +421,10 @@ protected:
 	// resumes it (rebuild_resume) when a slot is free; in_flight = a staged
 	// copy, catch-up or switch is running right now
 	bool _rebuild_parked = false;
-	discard_grant _discard_grant;
+	discard_grant_slot _discard_grant;
+	uint64_t _rebuild_attempt = 0;
+	bool _awaiting_verdict = false;
+	bool _verdict_released = false;
 	uint64_t _redundant_discards = 0;
 	bool _rebuild_in_flight = false;
 	// design §9 / decision 2026-10-07 item 4: measured peaks, so the reserve
@@ -1587,6 +1590,15 @@ public:
 	void set_discard_grant(const discard_grant& g);
 	bool take_discard_grant(discard_grant& g);
 	void clear_discard_grant();
+	// the staged-rebuild attempt counter (a grant is bound to it) and the
+	// operator-verdict wait before the first capacity check of an attempt
+	uint64_t get_rebuild_attempt();
+	void note_rebuild_attempt_started();
+	void begin_verdict_wait();
+	void end_verdict_wait();
+	bool is_awaiting_verdict();
+	bool is_verdict_released();
+	bool has_discard_grant();
 	bool is_copy_discarded();
 	uint64_t get_redundant_discards();
 	void note_redundant_discard();
@@ -1629,8 +1641,11 @@ public:
 	// between the two records). discard-before-copy needs `may_discard_live`
 	// (the caller checked this node is neither a master nor an Active slave). `result` is one of
 	// applied, already:<recorded>, refused:<reason>. 0 = answered.
+	// `gate` (discard-before-copy): held from its recheck until the
+	// copy.discarded marker is durable; a recheck that fails refuses with
+	// its reason and nothing is written or deleted.
 	int discard_copy(const string& request_id, const string& operation, const string& copy_id,
-		bool may_discard_live, string& result);
+		bool may_discard_live, string& result, discard_commit_gate* gate = NULL);
 	static const char* const kApprovalsFile;
 	uint64_t get_staged_switched();
 	uint64_t get_staged_abandoned();
@@ -1712,6 +1727,9 @@ public:
 	// that room is RAM counted against the container's memory limit.
 	// Bytes of the local DB directory (the estimate of the incoming copy).
 	uint64_t local_copy_bytes();
+	// Bytes a wipe of the local copy is sure to release: allocated blocks
+	// (not the logical size) of files with no other link. A lower bound.
+	uint64_t reclaimable_copy_bytes();
 	// Bytes free for a staging copy: free space under the data dir and, when
 	// the data dir is tmpfs, the smaller of that and the cgroup memory
 	// headroom (limit - current usage, which includes the tmpfs pages and

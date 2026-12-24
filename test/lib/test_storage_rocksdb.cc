@@ -5554,6 +5554,76 @@ void test_copy_discard_marker_until_a_verified_copy_is_switched_in() {
 	drop_rocksdb(s, wal_slave_dir);
 }
 
+namespace {
+	// a gate that records its calls and answers a set reason
+	struct fake_gate: public discard_commit_gate {
+		string answer;
+		string marker_path;
+		int holds, releases, rechecks;
+		bool held, marker_at_recheck;
+		fake_gate(const string& a, const string& m): answer(a), marker_path(m), holds(0), releases(0), rechecks(0), held(false), marker_at_recheck(false) {}
+		void hold() { holds++; held = true; }
+		string recheck() {
+			rechecks++;
+			struct stat st;
+			marker_at_recheck = stat(marker_path.c_str(), &st) == 0;
+			cut_assert_true(held);
+			return answer;
+		}
+		void release() { releases++; held = false; }
+	};
+}
+
+// review of PR 279 (P1): the grant is checked again at the discard's commit
+// point, under the gate; a grant gone stale meanwhile (map changed, expired)
+// deletes nothing and leaves no marker. The gate is always released.
+void test_copy_discard_gate_refusal_keeps_the_copy_and_writes_no_marker() {
+	const string d = wal_slave_dir;
+	storage_rocksdb* s = make_rocksdb(wal_slave_dir);
+	storage_set_string(s, "k", "old");
+	const string old_id = s->get_copy_id();
+	string res;
+	struct stat st;
+	const char* stale[] = {"map_changed", "expired", "master_or_serving", "attempt_changed"};
+	for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+		fake_gate g(stale[i], d + "/copy.discarded");
+		const string rid = string("redundant:") + old_id + ":" + stale[i];
+		s->discard_copy(rid, "discard-before-copy", old_id, true, res, &g);
+		cut_assert_equal_string((string("refused:") + stale[i]).c_str(), res.c_str());
+		cut_assert_equal_int(1, g.holds);
+		cut_assert_equal_int(1, g.rechecks);
+		cut_assert_equal_int(1, g.releases);
+		cut_assert_false(g.held);
+		cut_assert_equal_int(-1, stat((d + "/copy.discarded").c_str(), &st));
+		cut_assert_false(s->is_copy_discarded());
+		cut_assert_equal_string(old_id.c_str(), s->get_copy_id().c_str());
+		cut_assert_equal_string("old", get_value(s, "k").c_str());
+		// one-shot: the refused request is never run again
+		fake_gate ok("", d + "/copy.discarded");
+		s->discard_copy(rid, "discard-before-copy", old_id, true, res, &ok);
+		cut_assert_equal_string((string("already:refused:") + stale[i]).c_str(), res.c_str());
+		cut_assert_equal_int(0, ok.holds);
+	}
+	// still kept after a restart: nothing to finish at open
+	drop_rocksdb_noremove(s);
+	s = make_rocksdb(wal_slave_dir);
+	cut_assert_equal_string("old", get_value(s, "k").c_str());
+	string why;
+	cut_assert_false(s->promotion_forbidden(why));
+	// a gate that holds: checked before the marker, the marker written, released
+	fake_gate g("", d + "/copy.discarded");
+	s->discard_copy("redundant:" + old_id + ":ok", "discard-before-copy", old_id, true, res, &g);
+	cut_assert_equal_string("applied", res.c_str());
+	cut_assert_false(g.marker_at_recheck);
+	cut_assert_equal_int(1, g.holds);
+	cut_assert_equal_int(1, g.releases);
+	cut_assert_false(g.held);
+	cut_assert_equal_int(0, stat((d + "/copy.discarded").c_str(), &st));
+	cut_assert_true(s->promotion_forbidden(why));
+	cut_assert_equal_int(0, static_cast<int>(s->count()));
+	drop_rocksdb(s, wal_slave_dir);
+}
+
 // A crash after the marker and before the wipe finished: the wipe is finished
 // at open (the old data never serves again) and the marker stays.
 void test_copy_discard_crash_finishes_the_wipe_at_open() {

@@ -1824,7 +1824,8 @@ bool storage_rocksdb::resume_rebuild() {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	const bool was = this->_rebuild_parked;
 	this->_rebuild_parked = false;
-	this->_discard_grant = discard_grant();		// a plain resume carries no discard
+	this->_discard_grant.clear();		// a plain resume carries no discard
+	this->_verdict_released = true;		// ... and ends the wait for the operator's verdict
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 	if (was) {
 		log_notice("staged rebuild RESUMED by the operator (a slot is free); the next attempt re-checks capacity, source and copy identity", 0);
@@ -1834,25 +1835,74 @@ bool storage_rocksdb::resume_rebuild() {
 
 void storage_rocksdb::set_discard_grant(const discard_grant& g) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	this->_discard_grant = g;
+	discard_grant stamped = g;
+	stamped.issued_ms = discard_grant_now_ms();
+	this->_discard_grant.set(stamped);
 	this->_rebuild_parked = false;
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
-	log_notice("staged rebuild RESUMED by the operator WITH a discard grant for copy %s (map version %llu): the live copy is discarded only if the rebuild still does not fit and every binding still holds",
-		g.copy_id.c_str(), (unsigned long long)g.map_version);
+	log_notice("staged rebuild RESUMED by the operator WITH a discard grant for copy %s (map version %llu, attempt %llu): the live copy is discarded before the copy is received, once, only if 1x + reserve fits and every binding still holds",
+		g.copy_id.c_str(), (unsigned long long)g.map_version, (unsigned long long)g.attempt);
 }
 
 bool storage_rocksdb::take_discard_grant(discard_grant& g) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	g = this->_discard_grant;
-	this->_discard_grant = discard_grant();
+	const bool had = this->_discard_grant.take(g);
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
-	return !g.empty();
+	return had;
 }
 
 void storage_rocksdb::clear_discard_grant() {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	this->_discard_grant = discard_grant();
+	this->_discard_grant.clear();
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+bool storage_rocksdb::has_discard_grant() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = !this->_discard_grant.held.empty();
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
+}
+
+uint64_t storage_rocksdb::get_rebuild_attempt() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const uint64_t n = this->_rebuild_attempt;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return n;
+}
+
+void storage_rocksdb::note_rebuild_attempt_started() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_rebuild_attempt++;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::begin_verdict_wait() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_awaiting_verdict = true;
+	this->_verdict_released = false;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::end_verdict_wait() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_awaiting_verdict = false;
+	this->_verdict_released = false;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+bool storage_rocksdb::is_awaiting_verdict() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = this->_awaiting_verdict;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
+}
+
+bool storage_rocksdb::is_verdict_released() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = this->_verdict_released;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
 }
 
 uint64_t storage_rocksdb::get_redundant_discards() {
@@ -3597,6 +3647,38 @@ namespace {
 		return total;
 	}
 
+	// Bytes a removal of the tree really releases: allocated blocks of
+	// regular files that have no other link (a lower bound; apparent size
+	// over-counts sparse/preallocated files, and a linked file frees nothing).
+	uint64_t tree_reclaimable_bytes(const string& path) {
+		DIR* d = opendir(path.c_str());
+		if (d == NULL) {
+			return 0;
+		}
+		uint64_t total = 0;
+		struct dirent* ent;
+		while ((ent = readdir(d)) != NULL) {
+			string n = ent->d_name;
+			if (n == "." || n == "..") {
+				continue;
+			}
+			string child = path + "/" + n;
+			struct stat st;
+			if (lstat(child.c_str(), &st) != 0) {
+				continue;
+			}
+			if (S_ISDIR(st.st_mode)) {
+				total += tree_reclaimable_bytes(child);
+			} else if (S_ISREG(st.st_mode) && st.st_nlink == 1) {
+				const uint64_t alloc = static_cast<uint64_t>(st.st_blocks) * 512ULL;
+				const uint64_t logical = static_cast<uint64_t>(st.st_size);
+				total += alloc < logical ? alloc : logical;
+			}
+		}
+		closedir(d);
+		return total;
+	}
+
 	// First number in a one-line file, or -1 ("max" or unreadable).
 	int64_t read_cgroup_number(const char* path) {
 		FILE* fp = fopen(path, "r");
@@ -3690,6 +3772,10 @@ void storage_rocksdb::peaks_get(bool serve, uint64_t& data_dir_max, int64_t& mem
 
 uint64_t storage_rocksdb::local_copy_bytes() {
 	return tree_bytes(this->_data_path);
+}
+
+uint64_t storage_rocksdb::reclaimable_copy_bytes() {
+	return tree_reclaimable_bytes(this->_data_path);
 }
 
 int64_t storage_rocksdb::rebuild_space_available() {
@@ -6611,7 +6697,7 @@ namespace {
 }
 
 int storage_rocksdb::discard_copy(const string& request_id, const string& operation, const string& copy_id,
-		bool may_discard_live, string& result) {
+		bool may_discard_live, string& result, discard_commit_gate* gate) {
 	result.clear();
 	if (request_id.empty() || request_id.size() > 128 || request_id.find_first_of(" \t\r\n") != string::npos
 			|| copy_id.empty() || copy_id.find_first_of(" \t\r\n/") != string::npos) {
@@ -6678,13 +6764,35 @@ int storage_rocksdb::discard_copy(const string& request_id, const string& operat
 	if (operation == "discard-before-copy") {
 		// the marker BEFORE the wipe: a crash in between finishes the wipe at
 		// open, and the emptied copy is never promotable until a verified copy
-		// is switched in
-		if (this->is_switch_unresolved()) {
-			result = "refused:switch_unresolved";
+		// is switched in. The gate's last check and the marker are one step:
+		// nothing that makes the grant stale gets in between.
+		if (gate != NULL) {
+			gate->hold();
+		}
+		string refused;
+		if (gate != NULL) {
+			refused = gate->recheck();
+		}
+		if (refused.empty() && this->is_switch_unresolved()) {
+			refused = "switch_unresolved";
+		}
+		if (refused.empty() && (!this->copy_identity_consistent() || this->get_copy_id() != copy_id)) {
+			refused = this->copy_identity_consistent() ? "copy_changed" : "identity_inconsistent";
+		}
+		if (!refused.empty()) {
+			if (gate != NULL) {
+				gate->release();
+			}
+			result = "refused:" + refused;
 			append_durable(ledger, request_id + " " + result + "\n");
+			log_warning("copy discard %s refused at its commit point (%s): nothing was deleted", request_id.c_str(), refused.c_str());
 			return 0;
 		}
-		if (copy_fs::write_file_durable(this->_data_dir, kDiscardedMarkerFile, "old=" + copy_id + "\n") < 0) {
+		const int m = copy_fs::write_file_durable(this->_data_dir, kDiscardedMarkerFile, "old=" + copy_id + "\n");
+		if (gate != NULL) {
+			gate->release();
+		}
+		if (m < 0) {
 			result = "failed";
 			append_durable(ledger, request_id + " " + result + "\n");
 			log_err("copy discard %s: the discarded-copy marker could not be written; nothing was deleted", request_id.c_str());

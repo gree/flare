@@ -645,9 +645,14 @@ int op_repl_snapshot::_run_client() {
 	}
 
 	{
-		char req[64];
+		char req[160];
 		snprintf(req, sizeof(req), "repl_snapshot %llu %s", (unsigned long long)this->_bwlimit, snapshot_header::request_word());
-		if (this->_connection->writeline(req) < 0) {
+		string line = req;
+		if (!this->_seed_offer.empty()) {
+			// the offer (an old source reads the words it knows and ignores these: it answers the plain header)
+			line += " seed " + this->_seed_offer;
+		}
+		if (this->_connection->writeline(line.c_str()) < 0) {
 			return -1;
 		}
 	}
@@ -688,13 +693,37 @@ int op_repl_snapshot::_run_client() {
 	// from an older source); unknown ones are ignored
 	int64_t carried_count = -1;
 	uint64_t total_bytes = 0;
+	seed_header sh;
+	sh.cp_seq = cp_seq;
+	sh.master_id = peer_master_id;
+	sh.nfiles = nfiles;
 	for (;;) {
 		const int w = util::next_word(p + n, q, sizeof(q));
 		if (w <= 0 || q[0] == '\0') {
 			break;
 		}
 		n += w;
-		if (strncmp(q, "counts=", 7) == 0) {
+		if (strcmp(q, "seed") == 0) {
+			// "seed <token> <total_bytes>": the source's capability. Taken only when the token is the one offered.
+			char tk[BUFSIZ], tb[BUFSIZ];
+			const int w1 = util::next_word(p + n, tk, sizeof(tk));
+			if (w1 > 0) {
+				n += w1;
+			}
+			const int w2 = w1 > 0 ? util::next_word(p + n, tb, sizeof(tb)) : 0;
+			if (w2 > 0) {
+				n += w2;
+			}
+			if (w1 > 0 && w2 > 0 && !this->_seed_offer.empty() && this->_seed_offer == tk) {
+				try {
+					sh.total_bytes = boost::lexical_cast<uint64_t>(tb);
+					sh.token = tk;
+					sh.has_seed = true;
+				} catch (...) {
+					sh.has_seed = false;
+				}
+			}
+		} else if (strncmp(q, "counts=", 7) == 0) {
 			try {
 				const uint64_t c = boost::lexical_cast<uint64_t>(q + 7);
 				if (c <= (static_cast<uint64_t>(1) << 62)) {
@@ -713,6 +742,16 @@ int op_repl_snapshot::_run_client() {
 	}
 	delete[] p;
 	this->_received_count = carried_count;
+	if (sh.has_seed && total_bytes == 0) {
+		total_bytes = sh.total_bytes;		// the progress total when the extended header was not asked for
+	}
+	if (this->_header_hook) {
+		string why;
+		if (!this->_header_hook(sh, why)) {
+			log_err("snapshot transfer refused after the header: %s", why.c_str());
+			return -1;
+		}
+	}
 
 	string staging;
 	if (!this->_receive_dir.empty()) {
@@ -777,6 +816,14 @@ int op_repl_snapshot::_run_client() {
 			}
 		}
 		delete[] p;
+		if (i == 0 && this->_first_file_hook) {
+			string why;
+			if (!this->_first_file_hook(why)) {
+				log_err("snapshot transfer refused at the first file: %s", why.c_str());
+				r = -1;
+				break;
+			}
+		}
 
 		// Path-traversal guard: reject separators and dotfiles outright.
 		if (name.empty() || name[0] == '.' || name.find('/') != string::npos) {

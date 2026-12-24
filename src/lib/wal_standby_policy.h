@@ -121,6 +121,10 @@ struct state_record {
 	uint64_t	seed_seq;			// the checkpoint's exact sequence
 	int64_t		seeded_unix;
 	uint64_t	seed_count;			// snapshots taken into this directory so far
+	// following with a spool still to replay (docs/design-concurrent-seed.md §6.2): the attempt whose spool directory holds
+	// WAL the copy has not applied yet. Empty = none. Written only while set, so a state file without a spool is byte-for-byte
+	// what an older binary wrote and reads, and a new binary reads an old file as "no spool".
+	std::string	spool;
 	state_record(): phase(phase_none), partition(-1), seed_seq(0), seeded_unix(0), seed_count(0) {}
 };
 
@@ -146,6 +150,9 @@ inline std::string format_state(const state_record& r) {
 	o += std::string("seeded_unix ") + num + "\n";
 	snprintf(num, sizeof(num), "%llu", (unsigned long long)r.seed_count);
 	o += std::string("seed_count ") + num + "\n";
+	if (!r.spool.empty()) {
+		o += "spool " + r.spool + "\n";
+	}
 	o += "end\n";
 	return o;
 }
@@ -219,6 +226,10 @@ inline int parse_state(const std::string& text, state_record& out) {
 			r.seed_count = strtoull(v.c_str(), &e, 10);
 			if (v.empty() || *e != '\0') return -1;
 			seen |= 1024;
+		} else if (k == "spool") {
+			// optional: absent in every file an older binary wrote; a value is a word (an attempt id)
+			if (v.empty()) return -1;
+			r.spool = v;
 		} else {
 			return -1;
 		}
@@ -862,12 +873,18 @@ struct config {
 	int			snapshot_connect_wait_ms;	// how long a re-seed waits for the master's snapshot connection
 	int			retire_drain_timeout_ms;	// a new master's hello is held at most this long for the old master's tail (then it is adopted)
 	std::string	metrics_dir;			// optional: flare_standby_p<N>.prom is written here too (a textfile collector's directory)
+	// CONCURRENT SEED (docs/design-concurrent-seed.md): the WAL is read into a spool while the files arrive
+	bool		seed_concurrent_wal;	// seed_concurrent_wal = auto (true: offer the token) | off (the classic serial seed)
+	uint64_t	seed_spool_max_bytes;	// 0 = auto (min(free - S - floor, 25 % of the device, 256 GiB); RAM-backed: 10 % of the memory room)
+	std::string	seed_spool_dir;			// "" = next to the staging copy; else a directory on another device (segments are copied, not renamed)
+	uint64_t	seed_spool_max_lag_s;	// a batch held in memory this long without becoming durable aborts the seed (spool_disk_slow)
+	uint64_t	seed_reader_max_bps;	// ceiling of the WAL reader (0 = none)
 	int			cluster_partitions;		// restore only: the NEW cluster's partition count (0 = not set: the [partition N] sections are all of them, 0..n-1)
 	config(): max_batches(1000), max_response_bytes(4ULL << 20), poll_interval_ms(200),
 		retry_initial_ms(1000), retry_max_ms(30000), connect_timeout_ms(3000), read_timeout_ms(30000),
 		reseed_min_interval_s(60), unprovable_limit(3), identity_wait_s(180), snapshot_bwlimit_kbps(0), status_interval_s(10),
 		sync_writes(true), block_cache_mb(256), write_buffer_mb(64),
-		dial(false), cluster_partitions(0), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000), retire_drain_timeout_ms(30000) {}
+		dial(false), seed_concurrent_wal(true), seed_spool_max_bytes(0), seed_spool_max_lag_s(120), seed_reader_max_bps(64ULL << 20), cluster_partitions(0), commit_lock_timeout_ms(30000), snapshot_connect_wait_ms(30000), retire_drain_timeout_ms(30000) {}
 };
 
 namespace detail {
@@ -966,6 +983,12 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 		else if (k == "cluster_id") c.cluster_id = v;
 		else if (k == "allow_from") c.allow_from = v;
 		else if (k == "metrics_dir") c.metrics_dir = v;
+		else if (k == "seed_spool_dir" || k == "seed-wal-spool-dir") c.seed_spool_dir = v;
+		else if (k == "seed_concurrent_wal" || k == "seed-concurrent-wal") {
+			if (v == "auto") c.seed_concurrent_wal = true;
+			else if (v == "off") c.seed_concurrent_wal = false;
+			else { err = std::string(where) + "seed_concurrent_wal is auto or off"; return -1; }
+		}
 		else if (k == "sync_writes") {
 			if (v == "true" || v == "1") c.sync_writes = true;
 			else if (v == "false" || v == "0") c.sync_writes = false;
@@ -987,6 +1010,9 @@ inline int parse_config(const std::string& text, config& out, std::string& err) 
 		else if (k == "commit_lock_timeout_ms") c.commit_lock_timeout_ms = static_cast<int>(n);
 		else if (k == "snapshot_connect_wait_ms") c.snapshot_connect_wait_ms = static_cast<int>(n);
 		else if (k == "retire_drain_timeout_ms") c.retire_drain_timeout_ms = static_cast<int>(n);
+		else if (k == "seed_spool_max_bytes" || k == "seed-wal-spool-max-bytes") c.seed_spool_max_bytes = n;
+		else if (k == "seed_spool_max_lag_s" || k == "seed-spool-max-lag-s") c.seed_spool_max_lag_s = n;
+		else if (k == "seed_reader_max_bps" || k == "seed-wal-reader-max-bps") c.seed_reader_max_bps = n;
 		else if (k == "cluster_partitions") {
 			if (n < 1 || n > 1000000) { err = std::string(where) + "cluster_partitions must be 1..1000000"; return -1; }
 			c.cluster_partitions = static_cast<int>(n);
@@ -1033,6 +1059,8 @@ inline int validate_config(const config& c, std::string& err) {
 		err = "listen, cluster_id and allow_from belong to mode = dial";
 		return -1;
 	}
+	if (!c.seed_spool_dir.empty() && c.seed_spool_dir[0] != '/') { err = "seed_spool_dir must be an absolute path"; return -1; }
+	if (c.seed_spool_max_lag_s < 1) { err = "seed_spool_max_lag_s must be at least 1"; return -1; }
 	if (!c.metrics_dir.empty() && c.metrics_dir[0] != '/') { err = "metrics_dir must be an absolute path"; return -1; }
 	std::map<std::string, int> dirs;
 	for (size_t i = 0; i < c.discovery.size(); i++) {
@@ -1615,6 +1643,10 @@ inline std::string hold_kind(const std::string& reason, bool planned_tail_read =
 	if (r == "lsn_purged" || r == "lsn_ahead" || r == "cursor_unservable") {
 		return "cursor_unservable";
 	}
+	if (r.compare(0, 17, "seed_spool_replay") == 0) {
+		// the copy applied a verified prefix of the spool and the rest could not be applied (concurrent seed, design §6.2)
+		return "seed_spool_replay";
+	}
 	if (r.compare(0, 10, "wire_fault") == 0 || r.compare(0, 16, "unprovable_limit") == 0) {
 		return "wire_fault";
 	}
@@ -1791,10 +1823,18 @@ struct partition_status {
 	uint64_t	retire_hold_timeouts;	// holds that ended by the limit (the old session was dropped, the hello adopted)
 	unsigned	retire_holding;		// 1 while a hello is held
 	seed_progress	seed;			// the seed in progress (stage none when there is none)
+	// CONCURRENT SEED (the reader and its spool; all 0 when no concurrent seed ran or runs)
+	bool		spool_active;			// a spool exists for this partition (transfer or replay)
+	uint64_t	spool_bytes;			// segment bytes on disk plus the group in memory
+	uint64_t	spool_full_ms;			// total time the reader did not ask because the spool was full
+	uint64_t	spool_reader_lag_s;		// seconds since the reader last saw itself at the source's head (0 = at it now)
+	uint64_t	spool_replay_bytes;		// after the commit: spool bytes still to be applied
+	std::map<std::string, uint64_t>	seed_aborted;	// seed_aborted_total{reason}: concurrent-seed attempts that ended, by reason
 	partition_status(): partition(-1), cursor(0), source_latest(0), last_contact_unix(0), behind_since_unix(0),
 		snapshots(0), snapshot_bytes(0), snapshot_last_ms(0), snapshot_last_unix(0), failclosed_unix(0), failclosed_count(0), continued_count(0), continued_unix(0), dial(false), last_hello_unix(0),
 		hold(false), hold_since_unix(0), latch_set(false), caught_up_unix(0), progress_unix(0), reset_pending(false), reset_count(0), reset_unix(0),
-		retire_drained(0), retire_drained_unix(0), retire_last_s(0), retire_holds(0), retire_hold_timeouts(0), retire_holding(0) {}
+		retire_drained(0), retire_drained_unix(0), retire_last_s(0), retire_holds(0), retire_hold_timeouts(0), retire_holding(0),
+		spool_active(false), spool_bytes(0), spool_full_ms(0), spool_reader_lag_s(0), spool_replay_bytes(0) {}
 };
 
 /**
@@ -1869,6 +1909,23 @@ inline std::string format_status(const partition_status& s, int64_t now_unix) {
 			(long long)sp.started_unix, (long long)sp.stage_started_unix, sp.percent(),
 			static_cast<double>(sp.rate_bps(now_unix)) / 1048576.0, sp.eta_seconds(now_unix));
 		out += d;
+	}
+	if (s.spool_active || !s.seed_aborted.empty()) {
+		// the concurrent seed: appended only when a spool exists or an attempt ended, so the line of a serial seed is unchanged
+		char d[512];
+		snprintf(d, sizeof(d), " spool_bytes=%llu spool_full_seconds=%llu reader_lag_seconds=%llu spool_replay_bytes=%llu seed_aborted=",
+			(unsigned long long)s.spool_bytes, (unsigned long long)(s.spool_full_ms / 1000), (unsigned long long)s.spool_reader_lag_s,
+			(unsigned long long)s.spool_replay_bytes);
+		out += d;
+		if (s.seed_aborted.empty()) {
+			out += "-";
+		} else {
+			bool first = true;
+			for (std::map<std::string, uint64_t>::const_iterator it = s.seed_aborted.begin(); it != s.seed_aborted.end(); ++it) {
+				out += (first ? "" : ",") + detail::token(it->first) + ":" + detail::u64s(it->second);
+				first = false;
+			}
+		}
 	}
 	if (s.dial) {
 		// reverse dial: how the master reached this standby (appended: the pull line is unchanged)
@@ -1945,10 +2002,31 @@ inline std::string format_metrics(const partition_status& s, int64_t now_unix) {
 			o += std::string(sd[i].name) + L + " " + sd[i].val + "\n";
 		}
 		o += "# HELP flare_standby_seed_stage 1 for the stage the seed is in (none when no seed is running)\n# TYPE flare_standby_seed_stage gauge\n";
-		const char* const stages[] = { "none", "transfer", "verify", "restore", "count", "follow-catchup" };
+		const char* const stages[] = { "none", "transfer", "verify", "restore", "count", "spool-replay", "follow-catchup" };
 		const std::string cur = sp.stage.empty() ? std::string("none") : sp.stage;
 		for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
 			o += std::string("flare_standby_seed_stage{partition=\"") + p + "\",stage=\"" + stages[i] + "\"} " + (cur == stages[i] ? "1" : "0") + "\n";
+		}
+	}
+	if (s.spool_active || !s.seed_aborted.empty()) {
+		struct { const char* name; const char* help; const char* type; std::string val; } sp[] = {
+			{ "flare_standby_seed_spool_bytes", "bytes of the WAL spool of a concurrent seed (disk plus the group in memory)", "gauge", detail::u64s(s.spool_bytes) },
+			{ "flare_standby_seed_spool_full_seconds", "seconds the WAL reader did not ask because the spool was full", "counter", detail::u64s(s.spool_full_ms / 1000) },
+			{ "flare_standby_seed_reader_lag_seconds", "seconds since the WAL reader last saw itself at the source's head (0 = at it now)", "gauge", detail::u64s(s.spool_reader_lag_s) },
+			{ "flare_standby_seed_spool_replay_bytes", "spool bytes still to be applied after the commit", "gauge", detail::u64s(s.spool_replay_bytes) },
+		};
+		for (size_t i = 0; i < sizeof(sp) / sizeof(sp[0]); i++) {
+			snprintf(b, sizeof(b), "# HELP %s %s\n# TYPE %s %s\n", sp[i].name, sp[i].help, sp[i].name, sp[i].type);
+			o += b;
+			o += std::string(sp[i].name) + L + " " + sp[i].val + "\n";
+		}
+		o += "# HELP flare_standby_seed_aborted_total concurrent-seed attempts that ended, by reason\n# TYPE flare_standby_seed_aborted_total counter\n";
+		for (std::map<std::string, uint64_t>::const_iterator it = s.seed_aborted.begin(); it != s.seed_aborted.end(); ++it) {
+			std::string reason = detail::token(it->first);
+			for (size_t i = 0; i < reason.size(); i++) {
+				if (reason[i] == '"' || reason[i] == '\\') reason[i] = '_';
+			}
+			o += std::string("flare_standby_seed_aborted_total{partition=\"") + p + "\",reason=\"" + reason + "\"} " + detail::u64s(it->second) + "\n";
 		}
 	}
 	if (s.hold) {

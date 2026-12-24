@@ -789,6 +789,13 @@ struct seed_wal_spool::impl {
 		pthread_mutex_destroy(&this->mu);
 	}
 
+	// the reader's own connection is closed; a borrowed one (the control connection of a dial) is only let go
+	void drop_conn_locked() {
+		if (this->conn && !this->cfg.borrowed) {
+			this->conn->close();
+		}
+		this->conn.reset();
+	}
 	void fail_locked(const string& r) {
 		if (!this->failed) {
 			this->failed = true;
@@ -997,14 +1004,16 @@ slice seed_wal_spool::impl::exchange(uint64_t from, uint64_t max_batches, uint64
 	pthread_mutex_unlock(&this->mu);
 	if (!c) {
 		c = this->factory();
-		if (!c || c->open() < 0) {
+		if (!c || (!this->cfg.borrowed && c->open() < 0)) {
 			return s;
 		}
 		pthread_mutex_lock(&this->mu);
 		if (this->stop_req) {
 			// stop() looked for a connection to close before this one existed
 			pthread_mutex_unlock(&this->mu);
-			c->close();
+			if (!this->cfg.borrowed) {
+				c->close();
+			}
 			s.reason = "stopped";
 			return s;
 		}
@@ -1016,11 +1025,22 @@ slice seed_wal_spool::impl::exchange(uint64_t from, uint64_t max_batches, uint64
 	id = this->id;
 	pthread_mutex_unlock(&this->mu);
 	const string req = format_wal_request(from, id.master_id, id.epoch, max_batches, max_bytes, this->cfg.token);
+	// a borrowed connection (the dial control connection) carries one request/response at a time, shared with the
+	// caller's own requests: the caller's lock spans the write and the whole reply
+	if (this->cfg.exchange_lock) {
+		this->cfg.exchange_lock();
+	}
 	if (c->write(req.data(), static_cast<int>(req.size())) < 0) {
+		if (this->cfg.exchange_unlock) {
+			this->cfg.exchange_unlock();
+		}
 		s.reason = "write_failed";
 		return s;
 	}
 	s = read_slice(c, id, from);
+	if (this->cfg.exchange_unlock) {
+		this->cfg.exchange_unlock();
+	}
 	if (s.st == slice::ok) {
 		pthread_mutex_lock(&this->mu);
 		if (this->id.incarnation.empty()) {
@@ -1138,8 +1158,7 @@ void seed_wal_spool::impl::run() {
 				if (p.st == slice::transport) {
 					pthread_mutex_lock(&this->mu);
 					if (this->conn) {
-						this->conn->close();
-						this->conn.reset();
+						this->drop_conn_locked();
 					}
 					pthread_mutex_unlock(&this->mu);
 				}
@@ -1166,8 +1185,7 @@ void seed_wal_spool::impl::run() {
 		if (s.st == slice::transport) {
 			pthread_mutex_lock(&this->mu);
 			if (this->conn) {
-				this->conn->close();
-				this->conn.reset();
+				this->drop_conn_locked();
 			}
 			const bool over = ++retries > this->cfg.transport_retries;
 			if (over) {
@@ -1226,8 +1244,7 @@ void seed_wal_spool::impl::run() {
 	pthread_mutex_lock(&this->mu);
 	const bool ok = !this->failed;
 	if (this->conn) {
-		this->conn->close();
-		this->conn.reset();
+		this->drop_conn_locked();
 	}
 	pthread_mutex_unlock(&this->mu);
 	if (ok) {
@@ -1299,7 +1316,7 @@ void seed_wal_spool::stop() {
 	shared_connection c = p->conn;
 	pthread_cond_broadcast(&p->cv);
 	pthread_mutex_unlock(&p->mu);
-	if (c) {
+	if (c && !p->cfg.borrowed) {
 		c->close();		// a read blocked on the source ends now
 	}
 	pthread_join(p->thread, NULL);
@@ -1561,6 +1578,50 @@ replay_result seed_wal_spool::replay_round(storage_rocksdb* stg, const string& i
 	}
 	res.cursor = stg->get_repl_last_lsn();
 	return res;
+}
+// }}}
+
+// {{{ reader_watch
+reader_watch::reader_watch(std::function<bool()> failed, std::function<void()> on_fail, int poll_ms):
+		_failed(failed), _on_fail(on_fail), _poll_ms(poll_ms > 0 ? poll_ms : 1), _running(false), _stop(0), _fired(0) {
+}
+
+reader_watch::~reader_watch() {
+	this->stop();
+}
+
+void* reader_watch::_run(void* a) {
+	reader_watch* w = static_cast<reader_watch*>(a);
+	while (!__atomic_load_n(&w->_stop, __ATOMIC_SEQ_CST)) {
+		if (w->_failed && w->_failed()) {
+			__atomic_store_n(&w->_fired, 1, __ATOMIC_SEQ_CST);
+			if (w->_on_fail) {
+				w->_on_fail();
+			}
+			break;
+		}
+		usleep(static_cast<useconds_t>(w->_poll_ms) * 1000);
+	}
+	return NULL;
+}
+
+bool reader_watch::start() {
+	if (!this->_running) {
+		this->_running = pthread_create(&this->_th, NULL, &reader_watch::_run, this) == 0;
+	}
+	return this->_running;
+}
+
+void reader_watch::stop() {
+	if (this->_running) {
+		__atomic_store_n(&this->_stop, 1, __ATOMIC_SEQ_CST);
+		pthread_join(this->_th, NULL);
+		this->_running = false;
+	}
+}
+
+bool reader_watch::fired() const {
+	return __atomic_load_n(&this->_fired, __ATOMIC_SEQ_CST) != 0;
 }
 // }}}
 

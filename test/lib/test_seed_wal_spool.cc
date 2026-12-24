@@ -1146,6 +1146,68 @@ void test_reader_spools_the_wal_after_the_checkpoint() {
 	cut_assert_false(sp.checkpoint_matches("", ""));
 }
 
+// A BORROWED connection (the control connection a master dialed to a standby): the reader neither opens nor closes it,
+// and every request/response of it is inside the caller's exchange lock (so a probe of the caller never interleaves).
+void test_reader_on_a_borrowed_connection_is_opened_by_nobody_and_never_closed_and_runs_inside_the_lock() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 20, 100);
+	fake_server srv(f.src);
+	shared_connection shared(new fake_conn(&srv));
+	int depth = 0, max_depth = 0, locks = 0, unlocks = 0;
+	pthread_mutex_t m;
+	pthread_mutex_init(&m, NULL);
+	config c = base_config(f);
+	c.borrowed = true;
+	c.transport_retries = 0;
+	c.exchange_lock = [&]() {
+		pthread_mutex_lock(&m);
+		locks++;
+		depth++;
+		if (depth > max_depth) max_depth = depth;
+	};
+	c.exchange_unlock = [&]() {
+		depth--;
+		unlocks++;
+		pthread_mutex_unlock(&m);
+	};
+	seed_wal_spool sp(c, [shared]() { return shared; });
+	cut_assert_equal_int(0, sp.start());
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	sp.stop();
+	cut_assert_false(sp.failed());
+	// nobody opened it (the caller's session was open already) and the reader's stop did not close the caller's connection
+	cppcut_assert_equal(0, srv.connects);
+	cut_assert_true(shared->is_available());
+	cppcut_assert_equal(1, max_depth);
+	cut_assert_true(locks >= 1);
+	cppcut_assert_equal(locks, unlocks);
+	cppcut_assert_equal(static_cast<size_t>(locks), srv.request_count());
+	pthread_mutex_destroy(&m);
+}
+
+// A borrowed connection that breaks ends the attempt as source_lost at once (no reconnect: the session is the caller's).
+void test_reader_on_a_borrowed_connection_that_breaks_fails_without_a_retry() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 20, 100);
+	fake_server srv(f.src);
+	srv.cut = [](int idx, const string&) { return idx >= 1; };
+	shared_connection shared(new fake_conn(&srv));
+	config c = base_config(f);
+	c.borrowed = true;
+	c.transport_retries = 0;
+	c.slice_batches = 3;
+	seed_wal_spool sp(c, [shared]() { return shared; });
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	sp.stop();
+	cut_assert_true(sp.reason().compare(0, strlen(kReasonSourceLost), kReasonSourceLost) == 0);
+	cppcut_assert_equal(0, srv.connects);
+	cppcut_assert_equal(static_cast<size_t>(2), srv.request_count());
+}
+
 void test_reader_groups_by_bytes_and_by_age() {
 	fixture f;
 	fixture_open(f, false);
@@ -2232,6 +2294,48 @@ void test_measure_recheck_cost_and_reaction() {
 	free_bytes = 1ULL << 30;
 	cut_assert_true(wait_until([&]() { return sp.snapshot().head == latest; }, 20000));
 	sp.stop();
+}
+// }}}
+
+// {{{ the transfer's watcher (PR 3): a reader that fails closes the snapshot connection at once and the watcher ends
+void test_watch_reader_failure_closes_the_snapshot_connection_at_once() {
+	shared_connection snap(new buffer_conn(""));
+	cut_assert_true(snap->is_available());
+	int failed = 0;
+	reader_watch w([&failed]() { return __atomic_load_n(&failed, __ATOMIC_SEQ_CST) != 0; }, [snap]() { snap->close(); }, 10);
+	cut_assert_true(w.start());
+	usleep(100000);
+	cut_assert_false(w.fired());
+	cut_assert_true(snap->is_available());
+	const int64_t t0 = mono_ms();
+	__atomic_store_n(&failed, 1, __ATOMIC_SEQ_CST);
+	cut_assert_true(wait_until([&]() { return w.fired(); }, 2000));
+	cut_assert_true(mono_ms() - t0 < 1000);
+	cut_assert_false(snap->is_available());
+	w.stop();
+	w.stop();
+}
+
+void test_watch_stopped_before_a_failure_does_not_close_the_connection() {
+	shared_connection snap(new buffer_conn(""));
+	int failed = 0;
+	reader_watch w([&failed]() { return __atomic_load_n(&failed, __ATOMIC_SEQ_CST) != 0; }, [snap]() { snap->close(); }, 10);
+	cut_assert_true(w.start());
+	w.stop();
+	__atomic_store_n(&failed, 1, __ATOMIC_SEQ_CST);
+	usleep(100000);
+	cut_assert_false(w.fired());
+	cut_assert_true(snap->is_available());
+}
+
+void test_watch_calls_the_abort_once() {
+	int calls = 0;
+	reader_watch w([]() { return true; }, [&calls]() { __atomic_add_fetch(&calls, 1, __ATOMIC_SEQ_CST); }, 5);
+	cut_assert_true(w.start());
+	cut_assert_true(wait_until([&]() { return w.fired(); }, 2000));
+	usleep(100000);
+	w.stop();
+	cppcut_assert_equal(1, calls);
 }
 // }}}
 

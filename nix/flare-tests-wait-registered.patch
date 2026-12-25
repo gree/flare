@@ -8,7 +8,7 @@
    case fdRole fd of
      Master -> void $ assertSendTo "flarei" ("node role " ++ hpId ++ " master 1 " ++ show (fdPartition fd) ++ "\r\n") "OK\r\n"
      Slave _ -> void $ assertSendTo "flarei" ("node role " ++ hpId ++ " slave 0 " ++ show (fdPartition fd) ++ "\r\n") "OK\r\n"
-@@ -137,6 +138,16 @@
+@@ -137,6 +138,18 @@
      Slave _ -> void $ assertSendTo "flarei" ("node role " ++ hpId ++ " slave 1 " ++ show (fdPartition fd) ++ "\r\n") "OK\r\n"
      _ -> return ()
  
@@ -18,9 +18,11 @@
 +waitRegistered :: String -> Int -> Sandbox ()
 +waitRegistered key n = do
 +  nodes <- sendTo "flarei" "stats nodes\r\n"
-+  if key `isInfixOf` nodes then return ()
-+  else if n <= 0 then throwError $ "not registered with flarei after 30s: " ++ key
-+  else liftIO (threadDelay 200000) >> waitRegistered key (n - 1)
++  if key `isInfixOf` nodes
++    then return ()
++    else if n <= 0
++      then throwError $ "not registered with flarei after 30s: " ++ key
++      else liftIO (threadDelay 200000) >> waitRegistered key (n - 1)
 +
  setupFlareCluster :: Sandbox ()
  setupFlareCluster = withTimeout 1000 $ do

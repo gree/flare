@@ -107,6 +107,7 @@ private def revTmpl (mem : String) : Json :=
 private def primeOk (r : Except (String × String) PodFact) : Bool := match r with | .ok _ => true | _ => false
 private def primeKind (r : Except (String × String) PodFact) : String := match r with | .error (k, _) => k | _ => ""
 
+set_option maxRecDepth 20000 in
 def results : List (String × Bool) := Id.run do
   let mut r : List (String × Bool) := []
   -- ── U1 capacity-only classification ──────────────────────────────────
@@ -534,6 +535,89 @@ def results : List (String × Bool) := Id.run do
               !(acts v4).contains .retry && !(acts v4).contains .create)]
   r := r ++ [("reserve U9: maxAttempts counts only before released: after the release a lost R is never retried, however few tries",
               !(acts (rsvStep cfg "c" { b with tries := 1 } { o0 3000 none with movePhase := some .released })).contains .retry)]
+  -- ── review P1: the room is confirmed by a read of THIS pass ──────────────
+  let pb : Reservation := { b with rsvUid := "ru1", moveId := "mv1" }
+  let okRead : Option (Option RsvPod) := some (some (rp "Running" "n9"))
+  r := r ++ [("reserve P1: the pod read in this pass (recorded UID, Running, bound node) confirms the room",
+              (roomUnconfirmed pb okRead).isNone)]
+  r := r ++ [("reserve P1: the LIST failed -> not confirmed", (roomUnconfirmed pb none).isSome)]
+  r := r ++ [("reserve P1: R is gone from the list -> not confirmed", (roomUnconfirmed pb (some none)).isSome)]
+  r := r ++ [("reserve P1: another UID / terminating / Pending / another node / not bound -> not confirmed",
+              (roomUnconfirmed pb (some (some { rp "Running" "n9" with uid := "other" }))).isSome
+              && (roomUnconfirmed pb (some (some { rp "Running" "n9" with terminating := true }))).isSome
+              && (roomUnconfirmed pb (some (some (rp "Pending" "n9")))).isSome
+              && (roomUnconfirmed pb (some (some (rp "Running" "n8")))).isSome
+              && (roomUnconfirmed { pb with rsvUid := "" } okRead).isSome
+              && (roomUnconfirmed { pb with phase := .waiting } okRead).isSome)]
+  -- the negative case: LIST failed, R gone, the placement on the bound node is possible -> the old pod is kept
+  let placementPossible : Option String := none
+  let holdOf := fun (rd : Option (Option RsvPod)) =>
+    match roomUnconfirmed pb rd with
+    | some why => some s!"the reserved room is not confirmed this pass: {why}"
+    | none => placementPossible
+  r := r ++ [("reserve P1: LIST failed + R gone + placement possible -> releaseHold set, the old pod is kept (not released, no action)",
+              (let s := step {} mv { ob with releaseHold := holdOf none }
+               s.1.phase == .unserved && s.2 == .none && (s.1.reason.splitOn "not confirmed").length > 1)
+              && (let s := step {} mv { ob with releaseHold := holdOf (some none) }
+                  s.1.phase == .unserved && s.2 == .none))]
+  r := r ++ [("reserve P1: confirmed + placement possible -> the move releases",
+              (step {} mv { ob with releaseHold := holdOf okRead }).1.phase == .released)]
+  -- ── review P2: P' judged after R is collected ────────────────────────
+  let mvR : Move := { mv with phase := .resyncing, id := "mv1" }
+  let lP2 : Ledger := { moves := [mvR], reservations := [pb] }
+  let hoStep := Ledger.stepReservation cfg "c" lP2 pb { o0 3000 (some (rp "Running" "n9")) with cur := primeCur, movePhase := some .resyncing }
+  r := r ++ [("reserve P2: hand-off with P' still Pending -> handoff, watch set, no violation yet",
+              hoStep.1.reservations.any (fun x => x.phase == .handoff && x.watch && x.violation.isEmpty))]
+  let hoRec := (hoStep.1.reservations.head?).getD pb
+  let goneStep := Ledger.stepReservation cfg "c" hoStep.1 hoRec { o0 3100 none with cur := primeCur, movePhase := some .resyncing }
+  let goneRec := (goneStep.1.reservations.head?).getD pb
+  r := r ++ [("reserve P2: R collected while P' is Pending -> gone, but still watched",
+              goneRec.phase == .gone && goneRec.watch)]
+  let g2 := Ledger.stepReservation cfg "c" goneStep.1 goneRec { o0 9000 none with cur := primeCur, movePhase := some .resyncing }
+  let goneRec2 := (g2.1.reservations.head?).getD pb
+  r := r ++ [("reserve P2: gone + P' still Pending -> keeps watching, no second R", goneRec2.phase == .gone && goneRec2.watch && g2.2 == [])]
+  -- P' binds after R was collected: an unconfirmed check is read again, not taken as "no violation"
+  let unconf := rsvStep cfg "c" goneRec2 { o0 9500 none with cur := some { uid := "uid-new", node := "n3", checked := false }, movePhase := some .resyncing }
+  r := r ++ [("reserve P2: P' bound but the check could not be made -> still watched, nothing judged",
+              unconf.1.watch && unconf.1.phase == .gone && unconf.1.violation.isEmpty && unconf.2 == [])]
+  let okBind := rsvStep cfg "c" goneRec2 { o0 9500 none with cur := primeCur (node := "n3"), movePhase := some .resyncing }
+  r := r ++ [("reserve P2: P' bound after R's collection, checked, no violation -> the watch ends", !okBind.1.watch && okBind.2 == [])]
+  let viol := Ledger.stepReservation cfg "c" g2.1 goneRec2 { o0 9500 none with cur := primeCur (node := "n3") (viol := some "hard spread"), movePhase := some .resyncing }
+  let violRec := (viol.1.reservations.head?).getD pb
+  r := r ++ [("reserve P2: P' binds in violation after R's collection -> notice, record held with the violation, no new attempt",
+              hasNotify viol.2 "PlacementViolation" && violRec.phase == .held && violRec.violation == "hard spread"
+              && !viol.2.contains .create && !viol.2.contains .retry)]
+  r := r ++ [("reserve P2: the violation stops the move: stuck, never released",
+              viol.1.moves.any (fun m => m.id == "mv1" && m.stuck))]
+  let again := rsvStep cfg "c" violRec { o0 9600 none with cur := primeCur (node := "n3") (viol := some "hard spread"), movePhase := some .resyncing }
+  r := r ++ [("reserve P2: a held violation stays and is not announced again; an uncordon does not reset it",
+              again.1.phase == .held && again.2 == []
+              && (rsvStep cfg "c" violRec { o0 9600 none with cordoned := false, cur := srcCur }).1.violation == "hard spread")]
+  -- violation -> no further move starts, for 24 h
+  let cNext : Cand := { cand "c-nodes-3" "uid-3" with plan := { choice := .keep ["w2"] } }
+  let nxt0 := NodeMove.next {} { viol.1 with moves := [] } ["w1"] [cNext] 10000
+  r := r ++ [("reserve P2: while the violation holds no move starts, the candidate is blocked with the reason",
+              (match nxt0.1 with | .idle => true | _ => false)
+              && nxt0.2.any (fun x => x.pod == "c-nodes-3" && (x.reason.splitOn "moves are stopped").length > 1))]
+  let nxt1 := NodeMove.next {} { viol.1 with moves := [] } ["w1"] [cNext] (violRec.holdUntilMs + 1)
+  let nxtCtl := NodeMove.next {} { moves := [] } ["w1"] [cNext] 10000
+  r := r ++ [("reserve P2: control: without a violation the same candidate starts; after the stop window it starts again",
+              (match nxtCtl.1 with | .start _ => true | _ => false) && (match nxt1.1 with | .start _ => true | _ => false))]
+  -- a gone record that was never handed over is not a watch
+  let plainGone : Reservation := { b with phase := .gone, phaseMs := 3000 }
+  r := r ++ [("reserve P2: a gone record without a hand-off ignores a bound P' (control)",
+              (rsvStep cfg "c" plainGone { o0 9500 none with cur := primeCur (node := "n3") (viol := some "x") }).2 == [])]
+  -- pruning: an unresolved watch outlives the usual 10 min, not 24 h
+  let watched : Reservation := { plainGone with watch := true }
+  r := r ++ [("reserve P2: prune keeps a watched gone record past 10 min, drops it after 24 h; an unwatched one after 10 min",
+              ({ reservations := [watched] : Ledger }.pruneReservations (3000 + 700000)).reservations.length == 1
+              && ({ reservations := [watched] : Ledger }.pruneReservations (3000 + violationStopMs + 1)).reservations.isEmpty
+              && ({ reservations := [plainGone] : Ledger }.pruneReservations (3000 + 700000)).reservations.isEmpty)]
+  -- JSON
+  let wl : Ledger := { reservations := [{ goneRec2 with violation := "v" }] }
+  r := r ++ [("reserve P2: watch and violation survive the ledger JSON; a record without them reads back unchanged",
+              (Ledger.fromJson? wl.toJson).any (fun l => l.reservations.any (fun x => x.watch && x.violation == "v"))
+              && (Ledger.fromJson? ({ reservations := [pb] } : Ledger).toJson).any (fun l => l.reservations == [pb]))]
   -- ── U11 crash right after R is created ───────────────────────────────
   let rq := (madeRsv ql).getD baseR
   r := r ++ [("reserve U11: the record `requested` with its unit; the pod exists -> the next pass adopts it: waiting, no second unit",

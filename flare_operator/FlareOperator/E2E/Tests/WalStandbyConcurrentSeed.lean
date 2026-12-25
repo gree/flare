@@ -234,6 +234,11 @@ private def numAfter (line marker : String) : Option Nat :=
   | _ :: rest :: _ => (rest.takeWhile Char.isDigit).toNat?
   | _ => none
 
+private def pvcUidOf (name : String) : IO String := do
+  match ← kubectlGetJsonpath "pvc" name ns "{.metadata.uid}" with
+  | .ok o => return o.trim
+  | .error _ => return ""
+
 private def c2 : IO TestResult := do
   let c := ctx "c2-in-cluster"
   if !(← waitFollowing "the standby following" 300) then return .fail (notSetUp "the standby is not following")
@@ -247,14 +252,28 @@ private def c2 : IO TestResult := do
   let timeouts0 := (← statNat mIp "seed_attach_timeout_total").getD 0
   if let some why ← startLoadOrFail c "c2" then return .fail why
   let uid0 ← podUid replica
-  c.event s!"replica {replica} of partition 0 loses its volume under write load; the master has attached readers {attached0}"
-  discard <| kubectl ["delete", "pvc", s!"data-{replica}", "-n", ns, "--wait=false"]
-  discard <| kubectl ["delete", "pod", replica, "-n", ns, "--force", "--grace-period=0", "--wait=false"]
+  -- the claim the pod really mounts, and a graceful delete: the node guard refuses a force delete (grace 0) of a replica
+  -- (CI 51775299649: "NODE GUARD: REFUSED DELETE ... a force delete (grace period 0) of a replica", the pod was never replaced)
+  let pvc ← match ← kubectlGetJsonpath "pod" replica ns "{.spec.volumes[?(@.persistentVolumeClaim)].persistentVolumeClaim.claimName}" with
+    | .ok o => pure o.trim
+    | .error _ => pure ""
+  if pvc == "" then
+    discard <| c.stopLoad "c2" 2
+    return .fail (notSetUp s!"the volume claim of {replica} is unknown")
+  let pvcUid0 ← pvcUidOf pvc
+  c.event s!"replica {replica} of partition 0 loses its volume {pvc} under write load; the master has attached readers {attached0}"
+  for args in [["delete", "pvc", pvc, "-n", ns, "--wait=false"], ["delete", "pod", replica, "-n", ns, "--wait=false"]] do
+    match ← kubectl args with
+    | .ok _ => pure ()
+    | .error e =>
+      discard <| c.stopLoad "c2" 2
+      return .fail (notSetUp s!"kubectl {" ".intercalate args} failed: {e.take 200}")
   let maxPin ← IO.mkRef (0 : Nat)
   let readyAgain ← waitForCondition s!"the replica {replica} is recreated and Ready" 600 (pollMs := 1000) do
     maxPin.modify (max · ((← statNat mIp "snapshot_serve_pin_seconds").getD 0))
     let u ← podUid replica
-    return u != "" && u != uid0 && (← podReady replica)
+    let pu ← pvcUidOf pvc
+    return u != "" && u != uid0 && pu != "" && pu != pvcUid0 && (← podReady replica)
   let some res ← c.stopLoad "c2" 2 | return .fail (unobservable "the load's log could not be read")
   if !readyAgain then return .fail s!"the replica {replica} did not become Ready again"
   let acked := ackedOf res
@@ -302,10 +321,6 @@ private def c2 : IO TestResult := do
 
 /-! ## C3 -/
 
-private def pvcUidOf (name : String) : IO String := do
-  match ← kubectlGetJsonpath "pvc" name ns "{.metadata.uid}" with
-  | .ok o => return o.trim
-  | .error _ => return ""
 
 private def c3 : IO TestResult := do
   let c := ctx "c3-slot"

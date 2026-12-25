@@ -204,7 +204,9 @@ private def watched (test : String) (run : IO TestResult) : IO TestResult := do
     stands in stays the LIVE one, which the TTL does not apply to, and a stopped reader loses nothing (CI 51784405518:
     every slice after a 180 s stall was served). True = a snapshot was streamed. -/
 private def rollWal (ip : String) : IO Bool := do
-  match ← execInDebugPod debugPod ns s!"printf 'repl_snapshot\\r\\nquit\\r\\n' | nc -w 10 {ip} {port} | wc -c" with
+  -- stdin stays open while the snapshot streams: nc half-closes on EOF, and a serve ends when its receiver hangs up
+  -- inside the CRC pass (9692bd26), so the count was always short (CI 51798988163: "0 WAL switches" while the WAL did switch)
+  match ← execInDebugPod debugPod ns s!"(printf 'repl_snapshot\\r\\n'; sleep 8) | nc -w 10 {ip} {port} | wc -c" with
   | .ok o => return o.trim.toNat?.getD 0 > 1000
   | .error _ => return false
 

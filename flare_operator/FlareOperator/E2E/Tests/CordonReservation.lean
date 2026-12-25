@@ -529,6 +529,7 @@ def e6 (c : Ctx) : IO TestResult := do
     let mut fails : List String := []
     if !(← waitForCondition "a reservation pod exists" 120 (return !(← rsvPods c).isEmpty)) then
       return .fail "no reservation pod"
+    stopDrain t.node
     uncordon t.node
     if !(← waitForCondition "the reservation pod is deleted" 180 (return (← rsvPods c).isEmpty)) then
       fails := fails ++ ["the reservation pod was not deleted after the uncordon"]
@@ -641,12 +642,16 @@ def e11 (c : Ctx) : IO TestResult := do
     match ← requireNoSpare c with
     | .error e => return .fail e
     | .ok _ => pure ()
-    c.conditions ["E11: two workers with a flared pod cordoned at once (and drained, as in the other scenarios), maxInFlight 1"]
+    c.conditions ["E11: two workers with a flared pod cordoned at once (the replica's drained, as in the other scenarios), maxInFlight 1"]
     let mut fails : List String := []
     discard <| kubectl ["cordon", p.replica.node]
     discard <| kubectl ["cordon", p.master.node]
+    -- Only the replica's node is drained. A drain of the master's node asks the node guard to hand the
+    -- master over first; the old master turns into a PROXY, whose move has no volume plan (nothing to
+    -- block) and starts at once — it becomes the active move, so no reservation is asked for while it
+    -- runs (run 51743291299: "NODE MOVE started: rsv-e11-nodes-0 (proxy)", never a NODE RESERVE).
+    -- The master's node is cordoned only: its pod is still a data pod whose move is blocked.
     let _ ← startDrain p.replica.node 900
-    let _ ← startDrain p.master.node 900
     let two ← waitForCondition "a reservation exists" 300 (return !(← rsvPods c).isEmpty)
     if !two then
       fails := fails ++ ["no reservation pod"]
@@ -656,6 +661,7 @@ def e11 (c : Ctx) : IO TestResult := do
       worst := max worst (← rsvPods c).length
       IO.sleep 5000
     if worst > 1 then fails := fails ++ [s!"{worst} reservation pods at once, 1 expected (maxInFlight)"]
+    stopDrain p.replica.node
     uncordon p.master.node
     uncordon p.replica.node
     return result fails
@@ -958,6 +964,10 @@ def e17 (c : Ctx) : IO TestResult := do
       rsvDiag c
       return .fail "no reservation pod"
     let first ← rsvPods c
+    -- the drain of startMove must not outlive the first cordon: after the uncordon the node guard
+    -- allows its evictions, the pod is replaced (new UID, Pending on the cordoned node) and there
+    -- is no pod left to move (run 51743291299: the UID changed, no move, no second reservation)
+    stopDrain t.node
     uncordon t.node
     if !(← waitForCondition "the reservation pod is deleted" 180 (return (← rsvPods c).isEmpty)) then
       fails := fails ++ ["the reservation pod was not deleted after the uncordon"]
@@ -965,6 +975,7 @@ def e17 (c : Ctx) : IO TestResult := do
     | some p => if p.uid != t.uid then return .fail (notSetUp "the pod was replaced; the same UID is the point of the scenario")
     | none => return .fail (notSetUp "the pod is gone")
     discard <| kubectl ["cordon", t.node]
+    let _ ← startDrain t.node 900
     if !(← waitForCondition "a second reservation pod exists" 180 do
         let now ← rsvPods c
         return !now.isEmpty && now != first) then
@@ -975,6 +986,7 @@ def e17 (c : Ctx) : IO TestResult := do
     if units.length != 2 then fails := fails ++ [s!"{units.length} request unit(s), 2 expected: {units}"]
     if !units.any (·.endsWith "/1") || !units.any (·.endsWith "/2") then fails := fails ++ [s!"the attempts are not 1 and 2: {units}"]
     if !units.all (·.startsWith t.uid) then fails := fails ++ [s!"a unit is not keyed by the pod UID {t.uid}: {units}"]
+    stopDrain t.node
     uncordon t.node
     return result fails
 

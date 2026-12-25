@@ -309,7 +309,10 @@ private def c4 : IO TestResult := do
   -- the transfer is long, and every spool segment write waits 3 x the WAL TTL: a reader that has stopped
   let kbps ← kbpsFor 900
   discard <| sx s!"echo {3 * walTtlS * 1000} > /data/seed-slow"
-  if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
+  -- the stalled segment write must outlast the master's WAL, not the spool's own disk guard: seed_spool_max_lag_s
+  -- (120 s by default) is shorter than the 3 x TTL stall and ended every attempt with spool_disk_slow first (CI 51775299649)
+  if !(← restartWith kbps s!"seed_spool_max_lag_s = {3 * walTtlS + 600}\\n") then
+    return .fail "the standby did not follow after the restart with the throttle"
   let seed0 ← seedCount 0
   let seq0 := ((← stateField 0 "seed_seq").bind (·.toNat?)).getD 0
   let cursor0 := (← statusNat 0 "cursor").getD 0

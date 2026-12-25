@@ -203,6 +203,14 @@ def cfgOf (name : String) (env : List (String × String)) (operators : Nat := 1)
     nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
     operatorReplicas := operators, operatorEnv := env }
 
+/-- E13 / E18 patch the StatefulSet's pod template. The StatefulSet is OnDelete, but the OPERATOR replaces
+    pods whose revision is not the template's (`ROLLING: delete <pod>`): the patched template made it delete a
+    pod (run 51708022096: rsv-e13-nodes-2 / rsv-e18-nodes-2), which went Pending against the new template
+    (spread / 900Gi) and left a worker with no flared pod, so the spare-node precondition failed
+    (and the fake CA scaled up for that pod). With the operator's rolling off the running pods stay, the old
+    pod fits and only the recreated pod would not — the situation the scenarios describe. -/
+def rollingOff : List (String × String) := [("FLARE_OPERATOR_ROLLING", "off")]
+
 def priorityClassYaml : String :=
 "apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
@@ -916,6 +924,11 @@ def e16 (c : Ctx) : IO TestResult := do
     discard <| waitForCondition "the new operator is past its grace period" 300 do
       return containsSubstr (← operatorLogs c) "grace period over"
     let after ← rsvPods c
+    -- the fake CA's delay must outlast the operator's startup grace (120 s): with the node released while the
+    -- operator was down, the whole flow (waiting, bound, move, hand-off) ran before this look (run 51743291299:
+    -- "0 reservation pods", "never reached waiting" — the record was already collected)
+    if after.isEmpty && (← movedAway c t.pod t.uid t.node) then
+      return .fail (unobservable "the reservation was already collected (the move completed) when the new operator was past its grace period: the node came while the operator was down")
     if after.length != 1 then fails := fails ++ [s!"{after.length} reservation pods after the restart (1 expected): {after}"]
     if before.head? != after.head? then fails := fails ++ [s!"the reservation pod changed ({before} -> {after})"]
     if !(← waitForCondition "the record says waiting or later" 180 do
@@ -1004,7 +1017,7 @@ def suites : List TestSuite :=
   , suiteOf "zone" { cfgOf "rsv-e8" (reserveEnv 1200) with dataZone := some "zone-a" } { maxNodes := 2, delaySec := 10, wantZone := some "zone-a", wrongFirst := true }
       "E8: the pods and their reservation require zone-a: the first node the autoscaler adds is zone-b (the reservation does not bind there), the zone-a node comes later and takes the move; the wrong node is scaled down"
       e8 (zones := ["zone-a", "zone-a", "zone-a", "zone-b", "zone-a"])
-  , suiteOf "spread-skew" (cfgOf "rsv-e13" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
+  , suiteOf "spread-skew" (cfgOf "rsv-e13" (reserveEnv 1200 ++ rollingOff)) { maxNodes := 1, delaySec := 10 }
       "E13: the reservation is placeable but the recreated pod is not (hard zone spread in the new template): the old pod is not released, FlareCordonMovePlacementRejected, no second reservation"
       e13 (zones := ["zone-a", "zone-a", "zone-a", "zone-a", "zone-b"])
   , suiteOf "template-pre-pending" (cfgOf "rsv-e14" (reserveEnv 1200)) { maxNodes := 1, delaySec := 60 }
@@ -1013,13 +1026,13 @@ def suites : List TestSuite :=
   , suiteOf "template-pre-released" (cfgOf "rsv-e15" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
       "E15: the StatefulSet template cannot be read right before released: unverified, the old pod is not released; readable again, the move completes"
       e15
-  , suiteOf "crash-after-create" (cfgOf "rsv-e16" (reserveEnv 1200)) { maxNodes := 1, delaySec := 30 }
+  , suiteOf "crash-after-create" (cfgOf "rsv-e16" (reserveEnv 1200)) { maxNodes := 1, delaySec := 240 }
       "E16: the operator is killed right after the reservation pod was created, before waiting is persisted: one reservation pod, one request unit, the deadline not extended, the move completes"
       e16
   , suiteOf "recordon" (cfgOf "rsv-e17" (reserveEnv 1200)) { maxNodes := 1, delaySec := 120 }
       "E17: the same pod UID is uncordoned and cordoned again: a fresh attempt key (attempt 2), a second reservation pod, two request units"
       e17
-  , suiteOf "template-changed" (cfgOf "rsv-e18" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
+  , suiteOf "template-changed" (cfgOf "rsv-e18" (reserveEnv 1200 ++ rollingOff)) { maxNodes := 1, delaySec := 10 }
       "E18: OnDelete, the old pod fits and the new template (a 900Gi memory request) would not: the check reads the template, the old pod is not released"
       e18 ]
 

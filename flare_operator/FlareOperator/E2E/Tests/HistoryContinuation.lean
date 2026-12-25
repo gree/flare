@@ -367,7 +367,12 @@ def handoverSuite : TestSuite := {
 private def ssCfg : ClusterConfig := { hcCfg with
   name := "hist-cont-seqspace"
   «namespace» := "flare-hist-cont-seqspace"
-  debugPod := "debug-hist-cont-seqspace" }
+  debugPod := "debug-hist-cont-seqspace"
+  -- an empty replacement pod would otherwise be bootstrapped from a RocksDB
+  -- checkpoint, which keeps the source's sequence space — the very case this
+  -- suite is not about. The env-gated test seam (inert unless set) refuses the
+  -- snapshot so every rebuild here is a full dump.
+  flaredEnv := [("FLARE_TEST_DISABLE_SNAPSHOT_BOOTSTRAP", "1")] }
 
 /-- how many of `pfx_0 .. pfx_{n-1}` the node answers with a VALUE -/
 private def ssCountGets (ip pfx : String) (n : Nat) : IO Nat := do
@@ -375,6 +380,83 @@ private def ssCountGets (ip pfx : String) (n : Nat) : IO Nat := do
   match ← execInDebugPod ssCfg.debugPod ssCfg.«namespace» cmd with
   | .ok o => return o.trim.toNat?.getD 0
   | .error _ => return 0
+
+/-- What a replica showed at one moment, for deciding "no rebuild from the
+    start of the scenario to its end". Every field is an `Option`: a reading
+    that failed is `none`, and `none` is never a pass. -/
+private structure RebuildReading where
+  started : Option String := none   -- reconstruction_started
+  completed : Option String := none -- reconstruction_completed
+  staged : Option String := none    -- rocksdb_staged_switched
+  snapshot : Option String := none  -- rocksdb_snapshot_bootstrap
+  copyId : Option String := none    -- rocksdb_copy_id
+  uid : Option String := none       -- pod UID
+  restarts : Option String := none  -- container restart count
+  deriving Repr
+
+/-- Log lines that only a rebuild (staged, snapshot or full-dump
+    reconstruction) writes. -/
+private def rebuildLogMarkers : List String :=
+  ["NEEDS REBUILD", "staged rebuild may start", "snapshot bootstrap",
+   "reconstruction via full dump", "reconstruction attempt"]
+
+/-- `none` when nothing rebuilt between `b` and `a` (readings) and in `log`
+    (the whole window); otherwise the reason. A missing reading, or a counter
+    that went down (a restart resets it), is a failure — never a pass. -/
+private def noRebuildVerdict (b a : RebuildReading) (log : String) : Option String := Id.run do
+  for m in rebuildLogMarkers do
+    if containsSubstr log m then return some s!"the log has a rebuild line ({m})"
+  let counters : List (String × Option String × Option String) :=
+    [("reconstruction_started", b.started, a.started), ("reconstruction_completed", b.completed, a.completed),
+     ("rocksdb_staged_switched", b.staged, a.staged), ("rocksdb_snapshot_bootstrap", b.snapshot, a.snapshot)]
+  for (k, x, y) in counters do
+    match x, y with
+    | some x, some y =>
+      match x.trim.toNat?, y.trim.toNat? with
+      | some xn, some yn =>
+        if yn < xn then return some s!"{k} went down ({xn} -> {yn}): a restart reset it"
+        if yn > xn then return some s!"{k} rose ({xn} -> {yn}): it rebuilt"
+      | _, _ => return some s!"{k} unreadable ({x} / {y})"
+    | none, _ => return some s!"{k} has no reading before"
+    | _, none => return some s!"{k} has no reading after"
+  let ids : List (String × Option String × Option String) :=
+    [("rocksdb_copy_id", b.copyId, a.copyId), ("pod UID", b.uid, a.uid), ("container restart count", b.restarts, a.restarts)]
+  for (k, x, y) in ids do
+    match x, y with
+    | some x, some y => if x != y then return some s!"{k} changed ({x} -> {y})"
+    | none, _ => return some s!"{k} has no reading before"
+    | _, none => return some s!"{k} has no reading after"
+  return none
+
+private def okR : RebuildReading :=
+  { started := some "2", completed := some "2", staged := some "0", snapshot := some "0",
+    copyId := some "c1", uid := some "u", restarts := some "0" }
+
+-- negative self-checks: a replica that rebuilds during the wait and then follows is rejected
+#guard (noRebuildVerdict okR okR "").isNone
+#guard (noRebuildVerdict okR okR "x NEEDS REBUILD y").isSome
+#guard (noRebuildVerdict okR okR "reconstruction via full dump completed").isSome
+#guard (noRebuildVerdict okR { okR with started := some "3", completed := some "3", copyId := some "c2" } "").isSome
+#guard (noRebuildVerdict okR { okR with staged := some "1" } "").isSome
+#guard (noRebuildVerdict okR { okR with snapshot := some "0", completed := some "1" } "").isSome
+#guard (noRebuildVerdict okR { okR with copyId := some "c2" } "").isSome
+#guard (noRebuildVerdict okR { okR with uid := some "u2" } "").isSome
+#guard (noRebuildVerdict okR { okR with restarts := some "1" } "").isSome
+#guard (noRebuildVerdict { okR with staged := none } { okR with staged := none } "").isSome
+#guard (noRebuildVerdict okR { okR with snapshot := none } "").isSome
+
+private def readRebuild (cfg : ClusterConfig) (pod : String) : IO RebuildReading := do
+  let ns := cfg.«namespace»
+  let some ip ← getPodIp pod ns | return {}
+  let stats := hcStatIn cfg ip
+  let jp := fun (path : String) => do
+    match ← kubectlGetJsonpath "pod" pod ns path with
+    | .ok o => pure (if o.trim.isEmpty then none else some o.trim)
+    | .error _ => pure none
+  return { started := ← stats "reconstruction_started", completed := ← stats "reconstruction_completed"
+           staged := ← stats "rocksdb_staged_switched", snapshot := ← stats "rocksdb_snapshot_bootstrap"
+           copyId := ← stats "rocksdb_copy_id", uid := ← jp "{.metadata.uid}"
+           restarts := ← jp "{.status.containerStatuses[0].restartCount}" }
 
 def handoverSeqSpaceSuite : TestSuite := {
   name := "history-continuation-handover-seqspace"
@@ -423,14 +505,20 @@ def handoverSeqSpaceSuite : TestSuite := {
           let some ip ← getPodIp r ns | return .fail s!"no IP for {r}"
           let seq := (← hcStatIn ssCfg ip "rocksdb_latest_sequence_number").bind String.toNat?
           let cur := (← hcStatIn ssCfg ip "rocksdb_repl_last_lsn").bind String.toNat?
-          IO.eprintln s!"# {r}: own sequence {seq}, follow cursor {cur}"
+          let snaps := (← hcStatIn ssCfg ip "rocksdb_snapshot_bootstrap")
+          IO.eprintln s!"# {r}: own sequence {seq}, follow cursor {cur}, snapshot bootstraps {snaps}"
+          if snaps.getD "0" != "0" then return .fail s!"precondition: {r} was bootstrapped from a snapshot ({snaps}), not rebuilt by a full dump"
           match seq, cur with
           | some a, some c => if a >= c then return .fail s!"precondition: {r} was not rebuilt by a full dump (own sequence {a} >= cursor {c})"
           | _, _ => return .fail s!"precondition: {r} sequence / cursor unreadable"
-        let mut before : List (String × (Option String × Option String)) := []
+        -- baseline of "no rebuild from here to the end of the scenario" (a missing
+        -- reading here is the harness, a precondition failure)
+        let mut before : List (String × RebuildReading) := []
         for r in [s1, s2] do
-          let some ip ← getPodIp r ns | return .fail s!"no IP for {r}"
-          before := before ++ [(r, ((← hcStatIn ssCfg ip "rocksdb_staged_switched"), (← hcStatIn ssCfg ip "rocksdb_snapshot_bootstrap")))]
+          let b ← readRebuild ssCfg r
+          if b.started.isNone || b.completed.isNone || b.staged.isNone || b.snapshot.isNone || b.copyId.isNone || b.uid.isNone || b.restarts.isNone then
+            return .fail s!"precondition: no complete rebuild reading of {r} before the handover ({repr b})"
+          before := before ++ [(r, b)]
         let t0 := (← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }).stdout.trim
         let mUid ← match ← kubectlGetJsonpath "pod" mPod ns "{.metadata.uid}" with
           | .ok o => pure o.trim | .error _ => pure ""
@@ -451,13 +539,11 @@ def handoverSeqSpaceSuite : TestSuite := {
         let other := if newM == s1 then s2 else s1
         let some oIp ← getPodIp other ns | return .fail "no IP for the remaining replica"
         let some nIp ← getPodIp newM ns | return .fail "no IP for the new master"
-        let flOther ← match ← kubectl ["logs", "-n", ns, other, "-c", "flared", "--since-time", t0] with
+        let flOther0 ← match ← kubectl ["logs", "-n", ns, other, "-c", "flared", "--since-time", t0] with
           | .ok o => pure o | .error _ => pure ""
         let flNew ← match ← kubectl ["logs", "-n", ns, newM, "-c", "flared", "--since-time", t0] with
           | .ok o => pure o | .error _ => pure ""
-        let committed := containsSubstr flOther "COMMITTED as replica" && containsSubstr flNew "COMMITTED as successor"
-        let rebuildNeeded := containsSubstr flOther "NEEDS REBUILD"
-        let after := ((← hcStatIn ssCfg oIp "rocksdb_staged_switched"), (← hcStatIn ssCfg oIp "rocksdb_snapshot_bootstrap"))
+        let committed := containsSubstr flOther0 "COMMITTED as replica" && containsSubstr flNew "COMMITTED as successor"
         let wrote ← hcWriteIn ssCfg nIp "post" 200
         -- the replica keeps following, and what it reports as applied is in the new space
         let follows ← waitForCondition "the remaining replica follows the new master, applied position in the new master's space" 120 do
@@ -467,10 +553,19 @@ def handoverSeqSpaceSuite : TestSuite := {
             && applied == some l && (← hcStatIn ssCfg oIp "repl_follow_state") == some "following"
         let kept ← ssCountGets nIp "pre" 300
         let keptPost ← ssCountGets nIp "post" 200
-        IO.eprintln s!"# new master {newM}, remaining {other}: committed={committed} needsRebuild={rebuildNeeded}; staged/snapshot before {before.lookup other} after {after}; post writes {wrote}/200; follows={follows}; kept pre {kept}/300 post {keptPost}/200"
+        -- the verdict on "no rebuild" is taken NOW: after the replica reached
+        -- `following` and after the post writes, over the whole window since t0
+        let flOther ← match ← kubectl ["logs", "-n", ns, other, "-c", "flared", "--since-time", t0] with
+          | .ok o => pure o | .error e => pure s!"\u0000LOGERR {e}"
+        let after ← readRebuild ssCfg other
+        let verdict :=
+          if containsSubstr flOther "\u0000LOGERR" then some "the log of the remaining replica could not be read"
+          else match before.lookup other with
+            | some b => noRebuildVerdict b after flOther
+            | none => some "no baseline reading"
+        IO.eprintln s!"# new master {newM}, remaining {other}: committed={committed}; no-rebuild verdict {verdict}; after {repr after}; post writes {wrote}/200; follows={follows}; kept pre {kept}/300 post {keptPost}/200"
         if !committed then return .fail s!"the continued history was not committed on both sides (replica {other}, successor {newM})"
-        if rebuildNeeded then return .fail s!"the remaining replica {other} declared NEEDS REBUILD"
-        if before.lookup other != some after then return .fail s!"the remaining replica rebuilt (staged/snapshot {before.lookup other} -> {after})"
+        if let some why := verdict then return .fail s!"the remaining replica {other} rebuilt or could not be shown not to have: {why}"
         if wrote < 200 then return .fail s!"post-switch writes {wrote}/200"
         if !follows then return .fail "the remaining replica does not keep following in the new master's sequence space"
         if kept < 300 || keptPost < 200 then return .fail s!"acknowledged writes lost: pre {kept}/300, post {keptPost}/200"

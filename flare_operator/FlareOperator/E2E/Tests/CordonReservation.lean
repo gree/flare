@@ -642,16 +642,16 @@ def e11 (c : Ctx) : IO TestResult := do
     match ← requireNoSpare c with
     | .error e => return .fail e
     | .ok _ => pure ()
-    c.conditions ["E11: two workers with a flared pod cordoned at once (the replica's drained, as in the other scenarios), maxInFlight 1"]
+    c.conditions ["E11: two workers with a flared pod cordoned and drained at once (the master is handed over and turns into a proxy), maxInFlight 1"]
     let mut fails : List String := []
     discard <| kubectl ["cordon", p.replica.node]
     discard <| kubectl ["cordon", p.master.node]
-    -- Only the replica's node is drained. A drain of the master's node asks the node guard to hand the
-    -- master over first; the old master turns into a PROXY, whose move has no volume plan (nothing to
-    -- block) and starts at once — it becomes the active move, so no reservation is asked for while it
-    -- runs (run 51743291299: "NODE MOVE started: rsv-e11-nodes-0 (proxy)", never a NODE RESERVE).
-    -- The master's node is cordoned only: its pod is still a data pod whose move is blocked.
+    -- Both nodes are drained. The drain of the master's node asks the node guard to hand the master over
+    -- first; the old master turns into a PROXY whose claim is node-local. Its move must be blocked like a
+    -- data pod's (no move started without a plan, which ended STUCK in run 51743291299), so a reservation
+    -- is asked for and at most one exists at a time.
     let _ ← startDrain p.replica.node 900
+    let _ ← startDrain p.master.node 900
     let two ← waitForCondition "a reservation exists" 300 (return !(← rsvPods c).isEmpty)
     if !two then
       fails := fails ++ ["no reservation pod"]
@@ -662,6 +662,7 @@ def e11 (c : Ctx) : IO TestResult := do
       IO.sleep 5000
     if worst > 1 then fails := fails ++ [s!"{worst} reservation pods at once, 1 expected (maxInFlight)"]
     stopDrain p.replica.node
+    stopDrain p.master.node
     uncordon p.master.node
     uncordon p.replica.node
     return result fails

@@ -1448,29 +1448,90 @@ void test_reader_unknown_seed_and_lost_wal_and_retiring_are_named() {
 }
 
 // The master's serve ends with its last snapshot byte and its token goes with it, while the reader still runs (the receiver's
-// verification, commit and replay follow). A seed_unknown after a slice was served is that end: the reader stops WITHOUT failing
-// (a failed reader aborted the whole seed at the end of every transfer: wal-standby-caps T6/T8 stayed in phase=seeding), and
-// what it received is durable. Before the first slice the same answer still fails closed.
-void test_reader_serve_ended_after_a_slice_stops_without_failing() {
+// verification, commit and replay follow). A seed_unknown after a slice was served is that end, not a fault: the reader goes
+// on with plain requests (no token) from its position, WITHOUT failing, until the owner stops it. Before the first slice the
+// same answer still fails closed.
+void test_reader_serve_ended_after_a_slice_continues_plain() {
 	fixture f;
 	fixture_open(f, false);
 	write_keys(f, 0, 30);
 	fake_server srv(f.src);
-	// the first request is served for real; from the second on the serve is over
-	srv.tamper = [](int idx, const string&, const string& reply) -> string {
-		return idx == 0 ? reply : string("SERVER_ERROR seed_unknown\r\n");
+	// the first request is served for real; the serve is over for every request that still names the token
+	srv.tamper = [](int idx, const string& req, const string& reply) -> string {
+		return idx >= 1 && req.find(" seed ") != string::npos ? string("SERVER_ERROR seed_unknown\r\n") : reply;
 	};
 	config c = base_config(f);
 	c.slice_batches = 5;
 	seed_wal_spool sp(c, factory_for(&srv));
 	cut_assert_equal_int(0, sp.start());
-	cut_assert_true(wait_until([&]() { return !sp.running(); }, 5000));
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head >= f.cp + 30; }, 5000));
+	const uint64_t head1 = sp.snapshot().head;
+	// the reader is still running, and takes what is written after the serve ended
+	cut_assert_true(sp.running());
+	cut_assert_false(sp.failed());
+	write_keys(f, 100, 10);
+	cut_assert_true(wait_until([&]() { return sp.snapshot().head > head1; }, 5000));
+	cut_assert_true(sp.running());
 	cut_assert_false(sp.failed());
 	cut_assert_equal_string("", sp.reason().c_str());
+	// no request after the refusal names the token
+	const vector<string> log = srv.log();
+	cut_assert_true(log.size() > 2);
+	cut_assert_true(log[0].find(" seed ") != string::npos);
+	cut_assert_true(log[log.size() - 1].find(" seed ") == string::npos);
+	sp.stop();
 	const spool_stats st = sp.snapshot();
-	cut_assert_true(st.slices >= 1);
-	cut_assert_true(st.head > f.cp);
 	cppcut_assert_equal(st.head, st.durable_head);		// what was received is whole on disk
+	fixture_close(f);
+}
+
+// After the serve ended the reader's plain requests keep the strict checks: a purged position or a changed source fails it.
+void run_reader_after_serve_fails_closed(const char* answer, const char* want_reason) {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 30);
+	fake_server srv(f.src);
+	srv.tamper = [answer](int idx, const string& req, const string& reply) -> string {
+		if (req.find(" seed ") != string::npos) {
+			return idx >= 1 ? string("SERVER_ERROR seed_unknown\r\n") : reply;
+		}
+		return idx >= 4 ? string(answer) : reply;
+	};
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(want_reason, sp.reason().c_str());
+	// it did get past the end of the serve first
+	cut_assert_true(sp.snapshot().slices >= 2);
+	sp.stop();
+	fixture_close(f);
+}
+
+void test_reader_after_serve_end_still_fails_closed_on_lsn_purged() {
+	run_reader_after_serve_fails_closed("SERVER_ERROR lsn_purged\r\n", kReasonWalLost);
+}
+
+void test_reader_after_serve_end_still_fails_closed_on_identity_change() {
+	run_reader_after_serve_fails_closed("SERVER_ERROR identity_changed\r\n", kReasonSourceChanged);
+}
+
+// a plain request that is answered seed_unknown is a fault, not another serve end (no endless retry)
+void test_reader_plain_request_answered_seed_unknown_fails() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 30);
+	fake_server srv(f.src);
+	srv.tamper = [](int idx, const string&, const string& reply) -> string {
+		return idx >= 1 ? string("SERVER_ERROR seed_unknown\r\n") : reply;
+	};
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	cut_assert_equal_string(kReasonSeedUnknown, sp.reason().c_str());
 	sp.stop();
 	fixture_close(f);
 }

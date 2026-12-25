@@ -891,8 +891,13 @@ private def t9 : IO TestResult := do
   let dup0 ← logCount "refused (duplicate)"
   let none0 ← logCount "refused (no_attempt)"
   let acc0 ← logCount "snapshot connection of partition 0 from"
+  let seedB ← seedCount 0
   discard <| forceReseed [0]
-  if !(← waitFollowing "the standby re-seeded" 300) then return .fail s!"the standby did not re-seed (status {(← status 0).getD "none"})"
+  -- the new seed must be counted: `following` alone is true before the reset is picked up, and a reseed that starts
+  -- after that wait changed the copy during the late-connection check below (51726108162)
+  let reseeded ← waitForCondition "the standby re-seeded" 300 do
+    return (← seedCount 0) > seedB && (← allFollowing)
+  if !reseeded then return .fail s!"the standby did not re-seed (status {(← status 0).getD "none"})"
   let refused := (← logCount "refused (duplicate)") + (← logCount "refused (no_attempt)")
   if refused <= dup0 + none0 then
     return .fail s!"the second snapshot connection of the attempt was not refused (log has {acc0} earlier connection lines)"

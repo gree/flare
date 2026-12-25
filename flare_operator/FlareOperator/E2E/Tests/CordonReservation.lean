@@ -189,9 +189,16 @@ def reserveEnv (waitSec : Nat) : List (String × String) :=
    ("FLARE_NODE_REPLACEMENT_RESERVE_STEAL_GRACE_SECONDS", "30"),
    ("FLARE_NODE_REPLACEMENT_RESERVE_HOLD_SECONDS", "600")]
 
+/-- The pods carry a CLAIM (the default class of kind, local-path: a dynamic provisioner, reclaim
+    Delete, a PV pinned to its node — `planMove` plans reseed). Not tmpfs: a pod without a claim is
+    `noVolume`, which `planMove` never blocks — the move starts, the pod is deleted and its
+    replacement goes Pending, and the fake CA adds a node for THAT pod (run 51662803542: E1 "no
+    reservation pod", E2 "the pod was replaced", E10 "a node for a pod below its cutoff" — the
+    replacement, priority 0, was above the -3 cutoff, not the reservation at -5). The trigger is
+    "today's move is blocked for capacity only", and only a pod with a claim has such a move. -/
 def cfgOf (name : String) (env : List (String × String)) (operators : Nat := 1) : ClusterConfig :=
   { name := name, «namespace» := s!"flare-{name}", partitions := 1, replicas := 3,
-    debugPod := s!"debug-{name}", storageBackend := "rocksdb", useTmpfs := true,
+    debugPod := s!"debug-{name}", storageBackend := "rocksdb", useTmpfs := false, usePvc := true,
     drainSeconds := 60, pdbMaxUnavailable := some 1, multiNode := true,
     nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
     operatorReplicas := operators, operatorEnv := env }
@@ -278,8 +285,10 @@ def suiteOf (slug : String) (cfg : ClusterConfig) (ca : CaState) (desc : String)
       startCa ca
     teardown := do
       stopCa
-      resetNodes
+      -- the cluster first: resetNodes untaints the standby nodes and uncordons, and a pod still
+      -- Pending would land on a node the next scenario must find tainted
       cleanupCluster cfg
+      resetNodes
       discard <| kubectl ["delete", "priorityclass", "flare-reservation", "--ignore-not-found"]
     onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"

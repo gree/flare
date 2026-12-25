@@ -3955,14 +3955,17 @@ int storage_rocksdb::create_snapshot_checkpoint(string& out_path, uint64_t& out_
 	// remove_snapshot_checkpoint(), which every caller runs on every exit.
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	bool busy = false;
-	if (whole_pin) {
-		busy = !this->_serves.empty();
-	} else {
+	{
+		// every serve takes a slot of its class; a whole-pin serve (an in-cluster rebuild: the receiver does not offer
+		// the seed token) only excludes another whole-pin serve. The pin is a counted DisableFileDeletions, and an
+		// attach serve of the other class reads its own checkpoint, so the two do not interfere (CI 51758305569 C3:
+		// the in-cluster rebuild waited 10 min behind an external seed, "alone on the node")
 		int in_class = 0;
 		for (std::map<string, serve_entry>::const_iterator i = this->_serves.begin(); i != this->_serves.end(); ++i) {
-			if (i->second.whole) {
+			if (whole_pin && i->second.whole) {
 				busy = true;
-			} else if (i->second.cls == cls) {
+			}
+			if (i->second.cls == cls) {
 				in_class++;
 			}
 		}

@@ -14199,7 +14199,8 @@ void test_seed_attach_timeout_and_serve_end_release_once() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
-// the slots by class: one per class by default; a whole-pin serve (old receiver, the push) is alone on the node
+// the slots by class: one per class by default; a whole-pin serve (an in-cluster rebuild, the push) takes the slot of its class and
+// excludes only another whole-pin serve
 void test_seed_serve_slots_by_class() {
 	storage_rocksdb* m = make_rocksdb(wal_master_dir);
 	string a, b, c, d;
@@ -14220,11 +14221,21 @@ void test_seed_serve_slots_by_class() {
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(c));
 	cut_assert_false(m->is_snapshot_serving());
-	// a whole-pin serve takes every slot
+	// a whole-pin serve takes the slot of its class only (CI 51758305569 C3: an in-cluster rebuild, which sends no seed token,
+	// must not wait for an external seed)
 	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, true));
-	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));
-	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_external, false));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));		// the other class runs at once
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_external, false));		// its own class is full
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_in_cluster, true));		// class full (and a whole pin)
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
+	// the other way round: an in-cluster whole-pin serve (the rebuild) running, the external attach serve is admitted
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, true));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, false));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	// two whole-pin serves of different classes: still excluded (the old reasoning of the pin: one pinned serve at a time)
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, true));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
 	// configured sizes
 	m->set_snapshot_serve_slots(2, 1);
 	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_in_cluster, false));

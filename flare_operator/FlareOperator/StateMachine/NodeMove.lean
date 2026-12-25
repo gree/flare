@@ -375,7 +375,15 @@ structure Reservation where
   reason : String := ""
   /-- held: no new request for this pod before it -/
   holdUntilMs : Nat := 0
+  /-- after the hand-off: the recreated pod is still being watched (its bind is not judged yet). Survives
+      `gone`: a `P'` that stays Pending and binds after `R` is collected is still checked -/
+  watch : Bool := false
+  /-- the recreated pod was bound in violation of a constraint (the text); moves are stopped while it holds -/
+  violation : String := ""
   deriving Repr, BEq, Inhabited
+
+/-- how long a detected placement violation stops the moves (ms): 24 h from the detection -/
+def violationStopMs : Nat := 86400000
 
 /-- One consumed request unit (the cap on reservation REQUESTS, §5). -/
 structure ReqUnit where
@@ -409,6 +417,12 @@ def Move.cannotPlace (m : Move) : Bool :=
 /-- Finished and nothing left to do (a cancelled move still owes the serving label). -/
 def Move.finished (m : Move) : Bool :=
   m.phase == .done || (m.phase == .cancelled && m.restored)
+
+/-- A recreated pod was bound in violation of a constraint and its record is still within the stop window:
+    no further move starts (design §4.4 (4), conservative; the text says why). -/
+def Ledger.violationHalt (l : Ledger) (now : Nat) : Option String :=
+  (l.reservations.find? fun r => !r.violation.isEmpty && now < r.holdUntilMs).map fun r =>
+    s!"moves are stopped: the recreated pod {r.pod} was bound in violation of a constraint ({r.violation}); no further move starts until {violationStopMs / 3600000} h after it, or until the record is cleared by hand"
 
 /-- THE running move (one at a time). A stuck move is not it: it waits on
     something outside the operator, holds no copy, and is never released, so
@@ -668,6 +682,11 @@ private def pastDeadline (m : Move) (now limit : Nat) : Bool :=
 private def markStuck (m : Move) (now : Nat) (why : String) : Move :=
   { m with stuck := true, stuckMs := now,
            reason := s!"STUCK in {m.phase} for {(now - m.phaseMs) / 1000} s — {why}" }
+
+/-- the recreated pod was bound in violation: the move stops here (a stuck move is never released and is not the
+    active move; `Ledger.violationHalt` keeps the next one from starting) -/
+def Move.haltForViolation (m : Move) (now : Nat) (why : String) : Move :=
+  if m.finished || m.stuck then m else markStuck m now s!"the recreated pod was bound in violation of a constraint ({why}); the move is stopped"
 
 /-- uncordon: cancel (generation + 1). The serving label is put back by a
     LATER step, once this is persisted. -/
@@ -1845,6 +1864,8 @@ def next (cfg : Config) (l : Ledger) (cordoned : List String) (cs : List Cand) (
         if c.role == "master" && c.successor.isNone then
           some "no caught-up replica on an uncordoned node to take the master over"
         else startBlock cfg c.role [c.node] c.others
+  let halt := l.violationHalt nowMs
+  let why : Cand → Option String := fun c => match halt with | some h => some h | none => why c
   let blocked := sorted.filterMap fun c => (why c).map fun w => ({ pod := c.pod, node := c.node, reason := w } : Blocked)
   if (l.active).isSome then (.idle, blocked)
   else match sorted.find? (fun c => (why c).isNone) with
@@ -1980,12 +2001,14 @@ def Move.fromJson? (j : Json) : Option Move := do
 
 open Lean in
 def Reservation.toJson (r : Reservation) : Json :=
-  Json.mkObj [("id", Json.str r.id), ("pod", Json.str r.pod), ("podUid", Json.str r.podUid), ("node", Json.str r.node),
+  Json.mkObj ([("id", Json.str r.id), ("pod", Json.str r.pod), ("podUid", Json.str r.podUid), ("node", Json.str r.node),
     ("moveId", Json.str r.moveId), ("attempt", Json.num r.attempt), ("tries", Json.num r.tries),
     ("podName", Json.str r.podName), ("phase", Json.str r.phase.toString), ("createdMs", Json.num r.createdMs),
     ("phaseMs", Json.num r.phaseMs), ("deadlineMs", Json.num r.deadlineMs), ("boundNode", Json.str r.boundNode),
     ("rsvUid", Json.str r.rsvUid), ("gen", Json.num r.gen), ("reason", Json.str r.reason),
-    ("holdUntilMs", Json.num r.holdUntilMs)]
+    ("holdUntilMs", Json.num r.holdUntilMs)] ++
+    (if r.watch then [("watch", Json.bool true)] else []) ++
+    (if r.violation.isEmpty then [] else [("violation", Json.str r.violation)]))
 
 open Lean in
 def Reservation.fromJson? (j : Json) : Option Reservation := do
@@ -2000,7 +2023,8 @@ def Reservation.fromJson? (j : Json) : Option Reservation := do
          createdMs := (n "createdMs").getD 0, phaseMs := (n "phaseMs").getD 0,
          deadlineMs := (n "deadlineMs").getD 0, boundNode := (s "boundNode").getD "",
          rsvUid := (s "rsvUid").getD "", gen := (n "gen").getD 0, reason := (s "reason").getD "",
-         holdUntilMs := (n "holdUntilMs").getD 0 }
+         holdUntilMs := (n "holdUntilMs").getD 0,
+         watch := (j.getObjValAs? Bool "watch").toOption.getD false, violation := (s "violation").getD "" }
 
 open Lean in
 def ReqUnit.toJson (u : ReqUnit) : Json :=

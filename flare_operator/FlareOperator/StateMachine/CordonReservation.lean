@@ -284,7 +284,7 @@ def _root_.FlareOperator.NodeMove.Ledger.heldNote (l : Ledger) (podUid : String)
 def _root_.FlareOperator.NodeMove.Ledger.pruneReservations (l : Ledger) (now : Nat) (keepMs : Nat := 600000) : Ledger :=
   { l with reservations := l.reservations.filter fun r =>
       match r.phase with
-      | .gone => now < r.phaseMs + keepMs
+      | .gone => now < r.phaseMs + keepMs || (r.watch && now < r.phaseMs + violationStopMs)
       | .held => now < r.holdUntilMs || now < r.phaseMs + keepMs
       | _ => true }
 
@@ -563,6 +563,9 @@ structure CurPodView where
   ageMs : Nat := 0
   /-- P' bound: the §4.6 check re-run with the real placed pods says it violates a constraint -/
   violation : Option String := none
+  /-- P' bound: the check could be made this pass (false = a read failed: neither a violation nor "no
+      violation" is known; it is read again) -/
+  checked : Bool := true
   deriving Repr, BEq, Inhabited
 
 structure RsvObs where
@@ -591,6 +594,22 @@ inductive RsvAction where
   | notify (kind text : String)
   deriving Repr, BEq
 
+/-- P1: the room a reservation-dependent step relies on is confirmed by a read of THIS pass.
+    `read`: none = the LIST failed; some none = the list has no such pod; some (some p) = the pod as read.
+    none result = confirmed (the recorded UID, Running, not terminating, on the bound node); some = why not:
+    the old pod is kept (no start, no release). -/
+def roomUnconfirmed (r : Reservation) (read : Option (Option RsvPod)) : Option String :=
+  if r.phase != .bound then some s!"the reservation record is {r.phase}, not bound"
+  else match read with
+    | none => some "the reservation pods could not be listed this pass"
+    | some none => some s!"reservation pod {r.podName} is not there"
+    | some (some p) =>
+      if r.rsvUid.isEmpty || p.uid != r.rsvUid then some s!"reservation pod {r.podName} is not the recorded one (uid {p.uid}, recorded {r.rsvUid})"
+      else if p.terminating then some s!"reservation pod {r.podName} is terminating"
+      else if p.phase != "Running" then some s!"reservation pod {r.podName} is {p.phase}, not Running"
+      else if p.node != r.boundNode then some s!"reservation pod {r.podName} runs on {p.node}, not on {r.boundNode}"
+      else none
+
 private def lostPod (p : RsvPod) : Bool := p.terminating || p.phase == "Succeeded" || p.phase == "Failed"
 
 private def movePast (o : RsvObs) : Bool :=
@@ -611,17 +630,25 @@ def rsvStep (cfg : Cfg) (cluster : String) (r : Reservation) (o : RsvObs) : Rese
   let released := movePast o
   let prime := o.cur.filter (·.uid != r.podUid)
   let srcHere := o.cur.any (·.uid == r.podUid)
-  -- what is seen of P' after R's room is handed over (§4.4 (4)): never a second R
-  let primeNotes : List RsvAction := match prime with
-    | none => []
+  -- what is seen of P' after R's room is handed over (§4.4 (4)): never a second R. A bound P' whose check could
+  -- not be made stays unjudged (read again, not cached as "no violation"); a violation holds the record (`held`,
+  -- `violation` set: the move is stopped and no move starts, see `Ledger.stepReservation`).
+  let afterHand := fun (r' : Reservation) (extra : List RsvAction) =>
+    match prime with
+    | none => (r', extra)
     | some p =>
       if !p.node.isEmpty then
-        match p.violation with
-        | some v => [.notify "PlacementViolation" s!"the recreated pod {r.pod} was bound to {p.node} in violation of: {v}; no new reservation is made; the move follows the STUCK path"]
-        | none => []
+        if !p.checked then (r', extra)
+        else match p.violation with
+          | some v =>
+            ({ r' with phase := .held, phaseMs := now, holdUntilMs := now + violationStopMs, watch := false,
+                       violation := v, gen := o.gen,
+                       reason := s!"the recreated pod was bound to {p.node} in violation of: {v}" },
+             extra ++ [.notify "PlacementViolation" s!"the recreated pod {r.pod} was bound to {p.node} in violation of: {v}; no new reservation is made; the move is stopped (STUCK) and no further move starts for {violationStopMs / 3600000} h"])
+          | none => ({ r' with watch := false }, extra)
       else if p.unschedulable && p.ageMs >= cfg.stealGraceMs then
-        [.notify "Stolen" s!"the recreated pod {r.pod} is still Unschedulable {p.ageMs / 1000} s after its reservation's room was handed over; it is itself the autoscaler's demand, no second reservation is made"]
-      else []
+        (r', extra ++ [.notify "Stolen" s!"the recreated pod {r.pod} is still Unschedulable {p.ageMs / 1000} s after its reservation's room was handed over; it is itself the autoscaler's demand, no second reservation is made"])
+      else (r', extra)
   let lost : Reservation × List RsvAction :=
     if released then gone "the reservation was lost after the old pod was released; no new attempt"
     else if r.tries < cfg.maxAttempts then
@@ -632,24 +659,25 @@ def rsvStep (cfg : Cfg) (cluster : String) (r : Reservation) (o : RsvObs) : Rese
        del ++ [.retry])
     else held s!"the reservation was lost {r.tries} time(s) before the release; no more attempts (reserveCapacity.maxAttempts {cfg.maxAttempts})" []
   match r.phase with
-  | .gone => (r, del)
+  | .gone => if r.watch then afterHand r del else (r, del)
   | .held =>
-    if !o.enabled then gone "the reservation switch is off"
+    if !r.violation.isEmpty then (r, del)
+    else if !o.enabled then gone "the reservation switch is off"
     else if !o.cordoned && srcHere then gone "uncordoned: the hold is reset"
     else (r, del)
   | .handoff =>
     if !o.enabled then gone "the reservation switch is off"
     else
       match o.rpod with
-      | none => ({ r with phase := .gone, phaseMs := now, reason := "collected; the recreated pod holds the room", gen := o.gen }, primeNotes)
-      | some _ => (r, del ++ primeNotes)
+      | none => afterHand { r with phase := .gone, phaseMs := now, watch := true, reason := "collected; the recreated pod holds the room", gen := o.gen } []
+      | some _ => afterHand r del
   | _ =>
     if !o.enabled then gone "the reservation switch is off"
     else if prime.isSome then
       if released then
-        ({ r with phase := .handoff, phaseMs := now, gen := o.gen,
-                  reason := "the recreated pod exists: the reservation is collected (its room is the pod's)" },
-         del ++ [.notify "Released" s!"the recreated pod {r.pod} exists; reservation {r.podName} is deleted and its room is the pod's"] ++ primeNotes)
+        afterHand { r with phase := .handoff, phaseMs := now, gen := o.gen, watch := true,
+                           reason := "the recreated pod exists: the reservation is collected (its room is the pod's)" }
+          (del ++ [.notify "Released" s!"the recreated pod {r.pod} exists; reservation {r.podName} is deleted and its room is the pod's"])
       else gone "the pod was replaced (not by this move)"
     else if !srcHere then
       if released && o.rpod.any (fun p => !lostPod p) then (r, [])
@@ -695,6 +723,10 @@ def rsvStep (cfg : Cfg) (cluster : String) (r : Reservation) (o : RsvObs) : Rese
 def _root_.FlareOperator.NodeMove.Ledger.stepReservation (cfg : Cfg) (cluster : String) (l : Ledger) (r : Reservation) (o : RsvObs) :
     Ledger × List RsvAction :=
   let (r', acts) := rsvStep cfg cluster r o
+  -- a violation just found: the move of this record stops (stuck, never released); `next` starts none while it holds
+  let l := if r'.violation.isEmpty || !r.violation.isEmpty then l
+    else { l with moves := l.moves.map fun m =>
+             if m.id == r.moveId && !r.moveId.isEmpty then m.haltForViolation o.nowMs r'.violation else m }
   if acts.contains .retry then
     match l.consume cfg cluster r'.podUid r'.attempt o.nowMs with
     | .ok l1 => (l1.upsertRsv r', acts)

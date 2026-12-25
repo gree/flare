@@ -608,6 +608,9 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
         IO.eprintln s!"[flare-operator] NODE RESERVE: {e}; nothing is decided about reservations this pass"
         pure none
     else pure (some [])
+  -- P1: what THIS pass read of a record's reservation pod (none = the LIST failed)
+  let rsvRead : NodeMove.Reservation → Option (Option CordonReservation.RsvPod) := fun r =>
+    rsvListed.map fun l => (l.find? (·.name == r.podName)).map (·.pod)
   if let some listed := rsvListed then
     -- a reservation pod with no record is an orphan (the record is written first)
     if rcfg.enabled then
@@ -628,12 +631,14 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
           if p.uid != r.podUid then
             if !(← rsvPrimeSeenRef.get).any (·.1 == p.uid) then rsvPrimeSeenRef.modify ((p.uid, nowMono) :: ·)
           let first := ((← rsvPrimeSeenRef.get).lookup p.uid).getD nowMono
-          let violation : Option String ←
-            if p.uid != r.podUid && !p.nodeName.isEmpty && (r.phase == .handoff || r.phase == .gone) then
+          -- P2: a bound P' is judged while the record watches it (the hand-off, and `gone` with `watch`); a read that
+          -- fails leaves it unconfirmed (not cached as "no violation") and it is read again next pass
+          let vc : Option String × Bool ←
+            if p.uid != r.podUid && !p.nodeName.isEmpty && (r.phase == .handoff || r.watch) then
               match (← rsvPrimeCheckRef.get).lookup p.uid with
-              | some v => pure v
+              | some v => pure (v, true)
               | none =>
-                let v ← do
+                let res : Option (Option String) ← do
                   match ← nodesOf with
                   | .error _ => pure none
                   | .ok nodes =>
@@ -644,13 +649,19 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
                       | .error _ => pure none
                       | .ok placed =>
                         match CordonReservation.placementCheck nodes placed pfp p.nodeName [] with
-                        | .rejected w => pure (some w)
-                        | _ => pure none
-                rsvPrimeCheckRef.modify ((p.uid, v) :: ·)
-                pure v
-            else pure none
+                        | .rejected w => pure (some (some w))
+                        | _ => pure (some none)
+                match res with
+                | some v =>
+                  rsvPrimeCheckRef.modify ((p.uid, v) :: ·)
+                  pure (v, true)
+                | none =>
+                  IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}: the placement of the recreated pod on {p.nodeName} could not be checked this pass; it is read again"
+                  pure (none, false)
+            else pure (none, true)
+          let (violation, checked) := vc
           pure (some { uid := p.uid, node := p.nodeName, unschedulable := p.unschedulable,
-                       ageMs := if p.uid == r.podUid then 0 else nowMono - first, violation })
+                       ageMs := if p.uid == r.podUid then 0 else nowMono - first, violation, checked })
       let movePhase := ((ledNow.moves.filter (·.podUid == r.podUid)).getLast?).map (·.phase)
       let lp := listed.find? (·.name == r.podName)
       let pfLive : Except String NodeMove.PodFact ←
@@ -691,6 +702,12 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
         if r1.phase != r.phase then
           IO.eprintln s!"[flare-operator] NODE RESERVE {r.pod}@{r.node}: {r.phase} -> {r1.phase}{if r1.reason.isEmpty then "" else s!" — {r1.reason}"}"
       let r1 := ((← ledRef.get).reservations.find? (·.id == r.id)).getD r
+      -- a violation just found stopped the move: the same STUCK Event as any stuck move
+      if r.violation.isEmpty && !r1.violation.isEmpty then
+        if let some mv := (← ledRef.get).moves.find? (·.id == r.moveId) then
+          if mv.stuck then
+            IO.eprintln s!"[flare-operator] NODE MOVE {mv.pod}@{mv.node}: {mv.reason}"
+            Bridge.emitEvent crName ns "FlareCordonMoveStuck" s!"{mv.reason} (pod {mv.pod}, node {mv.node}, request {mv.id})" true
       for a in racts do
         match a with
         | .create => createRsv r1
@@ -785,8 +802,13 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       match rec? with
       | some r =>
         if rcfg.enabled && m.phase == .unserved && !m.stuck && r.phase == .bound && NodeMove.drained cfg obs0 then
-          -- right before `released`: a fresh read of the template and the revision (point 2)
-          noteVerdict m.pod (← placementFor m.pod r.boundNode (← planPod m.pod))
+          -- right before `released`: the room is confirmed by a read of THIS pass (P1), then a fresh read of the
+          -- template and the revision (point 2)
+          match CordonReservation.roomUnconfirmed r (rsvRead r) with
+          | some why =>
+            IO.eprintln s!"[flare-operator] NODE RESERVE {m.pod}@{r.boundNode}: the reserved room is not confirmed this pass ({why}); the old pod is not released"
+            pure (some s!"the reserved room is not confirmed this pass: {why}")
+          | none => noteVerdict m.pod (← placementFor m.pod r.boundNode (← planPod m.pod))
         else pure none
       | none => pure none
     let obs : NodeMove.Obs := { obs0 with
@@ -944,6 +966,12 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
             | none => pure plan0
           | _, some r =>
             if r.phase == .bound && r.moveId.isEmpty then
+              -- P1: before `pending` the room is confirmed by a read of THIS pass (UID, Running, not terminating, bound node)
+              match CordonReservation.roomUnconfirmed r (rsvRead r) with
+              | some why =>
+                IO.eprintln s!"[flare-operator] NODE RESERVE {p.name}@{r.boundNode}: the reserved room is not confirmed this pass ({why}); the move does not start"
+                pure { plan0 with choice := .blocked s!"the reserved room is not confirmed this pass: {why}; the old pod stays" }
+              | none =>
               match ← noteVerdict p.name (← placementFor p.name r.boundNode plan0) with
               | some why => pure { plan0 with choice := .blocked s!"{why}; the old pod stays" }
               | none => pure plan0

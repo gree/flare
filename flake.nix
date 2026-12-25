@@ -24,7 +24,11 @@
             , ... }:
     flake-utils.lib.eachDefaultSystem (system:
       let pkgs = import nixpkgs {inherit system;};
-          flare-tests-exe = flare-tests.packages.${system}.flare-tests;
+          # the sandbox setup waits for each flared to register with flarei
+          # before it sets the node's role (a fixed 1 s wait was not enough)
+          flare-tests-exe = flare-tests.packages.${system}.flare-tests.overrideAttrs (o: {
+            patches = (o.patches or []) ++ [ ./nix/flare-tests-wait-registered.patch ];
+          });
           flare-tools-exe = flare-tools.packages.${system}.flare-tools;
           # Legacy build (default, no RocksDB)
           flare = import ./nix/default.nix {

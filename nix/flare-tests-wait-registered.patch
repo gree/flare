@@ -1,0 +1,27 @@
+--- a/src/Main/Internals.hs
++++ b/src/Main/Internals.hs
+@@ -129,6 +129,7 @@
+   yieldProgress $ "Setting up " ++ fdId fd
+   port <- getPort (fdId fd)
+   let hpId = "localhost " ++ show port
++  waitRegistered ("localhost:" ++ show port ++ ":role") (150 :: Int)
+   case fdRole fd of
+     Master -> void $ assertSendTo "flarei" ("node role " ++ hpId ++ " master 1 " ++ show (fdPartition fd) ++ "\r\n") "OK\r\n"
+     Slave _ -> void $ assertSendTo "flarei" ("node role " ++ hpId ++ " slave 0 " ++ show (fdPartition fd) ++ "\r\n") "OK\r\n"
+@@ -137,6 +138,16 @@
+     Slave _ -> void $ assertSendTo "flarei" ("node role " ++ hpId ++ " slave 1 " ++ show (fdPartition fd) ++ "\r\n") "OK\r\n"
+     _ -> return ()
+ 
++-- flared registers itself with flarei asynchronously after it starts; the
++-- fixed one-second wait after startAll is not enough on a loaded host, and a
++-- "node role" sent before the registration is refused (no such node)
++waitRegistered :: String -> Int -> Sandbox ()
++waitRegistered key n = do
++  nodes <- sendTo "flarei" "stats nodes\r\n"
++  if key `isInfixOf` nodes then return ()
++  else if n <= 0 then throwError $ "not registered with flarei after 30s: " ++ key
++  else liftIO (threadDelay 200000) >> waitRegistered key (n - 1)
++
+ setupFlareCluster :: Sandbox ()
+ setupFlareCluster = withTimeout 1000 $ do
+   daemons <- getVariable "daemons" [] :: Sandbox [FlareDaemon]

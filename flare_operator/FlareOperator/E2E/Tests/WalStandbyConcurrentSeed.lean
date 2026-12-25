@@ -400,6 +400,16 @@ private def c3 : IO TestResult := do
 
 /-! ## C4 -/
 
+/-- Ask the master at `ip` for a snapshot and throw it away: its checkpoint flushes every column family, so RocksDB
+    switches to a new WAL file and the older ones can be archived and, a TTL later, purged. Without it the master of this
+    suite never flushes after the seed's own checkpoint (the load is far below the 4 MB memtables), the WAL the reader
+    stands in stays the LIVE one, which the TTL does not apply to, and a stopped reader loses nothing (CI 51784405518:
+    every slice after a 180 s stall was served). True = a snapshot was streamed. -/
+private def rollWal (ip : String) : IO Bool := do
+  match ← execInDebugPod debugPod ns s!"printf 'repl_snapshot\\r\\nquit\\r\\n' | nc -w 10 {ip} {port} | wc -c" with
+  | .ok o => return o.trim.toNat?.getD 0 > 1000
+  | .error _ => return false
+
 private def c4 : IO TestResult := do
   let c := ctx "c4-reader-behind"
   if let some why ← ready then return .fail why
@@ -410,6 +420,7 @@ private def c4 : IO TestResult := do
   -- (120 s by default) is shorter than the 3 x TTL stall and ended every attempt with spool_disk_slow first (CI 51775299649)
   if !(← restartWith kbps s!"seed_spool_max_lag_s = {3 * walTtlS + 600}\\n") then
     return .fail "the standby did not follow after the restart with the throttle"
+  let some (_, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
   let seed0 ← seedCount 0
   let seq0 := ((← stateField 0 "seed_seq").bind (·.toNat?)).getD 0
   let cursor0 := (← statusNat 0 "cursor").getD 0
@@ -420,13 +431,26 @@ private def c4 : IO TestResult := do
     return .fail (notSetUp "the standby never reported seed_stage transfer")
   let t0 ← IO.monoMsNow
   let stillTransferring ← IO.mkRef false
+  -- the master's WAL moves past the stalled reader: a WAL file switch every 20 s (the TTL purge needs a switch after the
+  -- reader's position, the TTL since that file's last write, and a later switch to run it)
+  let rolls ← IO.mkRef (0 : Nat)
+  let rolledAt ← IO.mkRef (0 : Nat)
   let ended ← sampleUntil "the seed is aborted with seed_wal_lost" 600 (do return (← abortedOf "seed_wal_lost") > aborted0) do
     if (← statusField 0 "seed_stage") == some "transfer" then stillTransferring.set true
+    let now ← IO.monoMsNow
+    if now - (← rolledAt.get) ≥ 20000 then
+      rolledAt.set now
+      if ← rollWal mIp then rolls.modify (· + 1)
   let took := ((← IO.monoMsNow) - t0) / 1000
   discard <| c.stopLoad "c4" 2
-  if !ended then return .fail s!"the seed was not aborted with seed_wal_lost within 600 s (status {(← status 0).getD "none"})"
-  c.event s!"aborted after {took} s; the transfer was still running at a sample: {← stillTransferring.get}"
-  -- promptly: while the transfer (400 s at this throttle) was still running, never after the commit
+  if !ended then
+    let n ← rolls.get
+    let why := s!"the seed was not aborted with seed_wal_lost within 600 s ({n} WAL switches on the master, status {(← status 0).getD "none"})"
+    -- fewer than the purge needs: the master's WAL never had a chance to move past the reader
+    return .fail (if n < 3 then notSetUp why else why)
+  c.event s!"{← rolls.get} WAL switches on the master; aborted after {took} s; the transfer was still running at a sample: {← stillTransferring.get}"
+  -- promptly: while the transfer was still running (the throttle is charged for the sender's CRC pass and the send
+  -- alike: about 600 s for this copy), never after the commit
   if took > 330 then return .fail s!"the abort came after {took} s: not before the end of the transfer"
   if (← seedCount 0) != seed0 then return .fail s!"seed_count {seed0} -> {← seedCount 0}: a snapshot was committed from the aborted seed"
   if ((← stateField 0 "seed_seq").bind (·.toNat?)).getD 0 != seq0 && (← stateField 0 "phase") == some "following" then

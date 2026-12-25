@@ -711,7 +711,11 @@ def rsvStep (cfg : Cfg) (cluster : String) (r : Reservation) (o : RsvObs) : Rese
         match o.rpod with
         | none => lost
         | some p =>
-          if lostPod p || p.node != r.boundNode || !p.reqMatch || !o.roomOk then lost
+          -- `reqMatch`/`roomOk` are the plan's judgement BEFORE the release (the plan is the old pod's, with R excluded). Once
+          -- the move is past `released` the old pod is being re-seeded (volume Retain, claim deleted ...): the plan changes with
+          -- it and no longer says anything about R. R holds the room until the hand-off; only R itself being lost
+          -- (terminating/finished, or not on the bound node) ends it.
+          if lostPod p || p.node != r.boundNode || (!released && (!p.reqMatch || !o.roomOk)) then lost
           else if now >= r.phaseMs + cfg.boundMaxMs then
             held s!"the reservation was bound for over {cfg.boundMaxMs / 1000} s without the move landing; deleted (the move is not released)" []
           else (r, [])

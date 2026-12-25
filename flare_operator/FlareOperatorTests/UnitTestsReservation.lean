@@ -397,7 +397,18 @@ def results : List (String × Bool) := Id.run do
   let s20 := rsvStep cfg "c" b { o0 3000 (some (rp "Running" "n9")) with roomOk := false, movePhase := some .unserved }
   r := r ++ [("reserve U5: bound, N no longer ok before released -> asks again (attempt+1)", phaseOf s20 == .requested && (acts s20).contains .retry)]
   let s21 := rsvStep cfg "c" b { o0 3000 (some (rp "Running" "n9")) with roomOk := false, movePhase := some .released }
-  r := r ++ [("reserve U5: the room lost after released -> gone, never re-requested", phaseOf s21 == .gone)]
+  r := r ++ [("reserve U5: after released the plan's room judgement (roomOk/reqMatch) no longer ends R: stays bound until the hand-off (E1 reseed S1)",
+              phaseOf s21 == .bound && acts s21 == [])]
+  for ph in [NodeMove.Phase.released, .deleted, .resyncing, .reseeding] do
+    let sE1 := rsvStep cfg "c" b { o0 3000 (some { rp "Running" "n9" with reqMatch := false }) with roomOk := false, movePhase := some ph }
+    r := r ++ [(s!"reserve U5: E1 — old pod released ({repr ph}), reseed in progress, R live: stays bound, nothing deleted",
+                phaseOf sE1 == .bound && acts sE1 == [])]
+  let s21b := rsvStep cfg "c" b { o0 3000 (some (rp "Running" "n8")) with movePhase := some .reseeding }
+  r := r ++ [("reserve U5: released, R moved off the bound node -> gone, never re-requested", phaseOf s21b == .gone && !(acts s21b).contains .retry)]
+  let s21c := rsvStep cfg "c" b { o0 3000 none with movePhase := some .reseeding }
+  r := r ++ [("reserve U5: released, R gone from the LIST -> gone (P1 negative case kept)", phaseOf s21c == .gone && !(acts s21c).contains .retry)]
+  let s21d := rsvStep cfg "c" b { o0 3000 (some (rp "Failed" "n9")) with movePhase := some .reseeding }
+  r := r ++ [("reserve U5: released, R Failed -> gone", phaseOf s21d == .gone)]
   let s22 := rsvStep cfg "c" b { o0 3000 (some { rp "Running" "n9" with reqMatch := false }) with movePhase := some .proxied }
   r := r ++ [("reserve U5: R's requests no longer the pod's (template changed) before released -> a new attempt", (acts s22).contains .retry)]
   -- the move side: lost room cancels, a release hold keeps the pod a proxy

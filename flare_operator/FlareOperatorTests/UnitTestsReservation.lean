@@ -107,6 +107,25 @@ private def revTmpl (mem : String) : Json :=
 private def primeOk (r : Except (String × String) PodFact) : Bool := match r with | .ok _ => true | _ => false
 private def primeKind (r : Except (String × String) PodFact) : String := match r with | .error (k, _) => k | _ => ""
 
+def proxyResults : List (String × Bool) := Id.run do
+  let mut r : List (String × Bool) := []
+  -- E11 (run with both workers drained): a proxy (ex-master) whose claim is node-local is planned like a data pod
+  let localNoAff : PvInfo := { pvi with localOrHost := true, hasAffinity := false }
+  let localVols : Except String (List VolRead) := .ok [{ vr localNoAff with sc := .ok { provisioner := "kubernetes.io/no-provisioner" } }]
+  let proxyPlan := planMove baseNodes mpod basePlaced localVols
+  let isBlockedPlan := match proxyPlan.choice with | .blocked _ => true | _ => false
+  let proxyCand : Cand := { cand "c-nodes-0" "uid-p" with role := "proxy", others := [], plan := proxyPlan }
+  let (pstart, pblocked) := next ({} : Config) ({} : Ledger) ["w1"] [proxyCand] 0
+  r := r ++ [("reserve U1: a proxy is planned (needsVolumePlan); an unknown role or a pod not movable is not",
+              needsVolumePlan true "proxy" && needsVolumePlan true "master" && needsVolumePlan true "slave"
+              && !needsVolumePlan true "" && !needsVolumePlan false "proxy")]
+  r := r ++ [("reserve U1: a proxy with a node-local claim is blocked, no move starts (it never ends STUCK)",
+              isBlockedPlan && (match pstart with | .start _ => false | _ => true) && pblocked.length == 1)]
+  let proxyFree := { proxyCand with plan := { choice := .noVolume } }
+  r := r ++ [("reserve U1: a proxy without a claim still starts",
+              match (next ({} : Config) ({} : Ledger) ["w1"] [proxyFree] 0).1 with | .start _ => true | _ => false)]
+  return r
+
 def results : List (String × Bool) := Id.run do
   let mut r : List (String × Bool) := []
   -- ── U1 capacity-only classification ──────────────────────────────────

@@ -923,9 +923,9 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       if movable && (role == "master" || role == "slave") && part >= 0 then
         (others, succ) ← collectCopies st pods repairLed ns cordoned k part role false
       -- the plan (keep / reseed / blocked) is made before anything is
-      -- changed, for a pod that could start (a proxy holds no data)
+      -- changed, for a pod that could start (a proxy too: its claim may be node-local)
       let plan0 : NodeMove.MovePlan ←
-        if movable && (role == "master" || role == "slave") then planPod p.name else pure {}
+        if NodeMove.needsVolumePlan movable role then planPod p.name else pure {}
       -- capacity reservation: (1) before `pending` the recreated pod must be placeable on the reserved
       -- node (an unverified or refused placement keeps the move from starting); (2) a held / waiting
       -- reservation extends the blocked text

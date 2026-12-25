@@ -69,7 +69,31 @@ private def walTtlS : Nat := 60
 
 private def ctx (test : String) : Ctx := { cfg := WalStandbyDial.cfg, suite := "wal-standby-seed", test := test }
 
-private def setup : IO Unit := setupDialWith seedCfg
+/-- Store `n` keys of `len` random letters (not compressible to nothing) through the cluster's entry point, in batches of
+    at most 1000 keys / 2 MB per exec (the kubectl wrapper ends a call after 30 s). The STORED count. -/
+private def bulkWrite (keyPrefix : String) (n len : Nat) : IO Nat := do
+  let mut stored := 0
+  let mut start := 0
+  while start < n do
+    let cnt := min 1000 (n - start)
+    let cmd := s!"(awk 'BEGIN\{srand(); p=\"\"; for(j=0;j<{len}+20000;j++) p=p sprintf(\"%c\", 97+int(rand()*26)); for(i={start};i<{start + cnt};i++)\{v=substr(p, 1+int(rand()*20000), {len}); printf \"set {keyPrefix}_%d 0 0 {len}\\r\\n%s\\r\\n\", i, v}}'; sleep 2) | nc -w 20 {extHost} {port} | grep -c STORED"
+    match ← execInDebugPod debugPod ns cmd with
+    | .ok o => stored := stored + o.trim.toNat?.getD 0
+    | .error _ => pure ()
+    start := start + cnt
+  return stored
+
+/-- The copy the standby takes in this suite must be big enough for the throttle to make a transfer last minutes:
+    `snapshot_bwlimit_kbps` has a floor of 1 KB/s, and the dial suite's copy (55 KB) is transferred in 30 s at that floor
+    (CI 51669764674: C1's seed took 32 s, C4's 66 s, so no test of this suite had the long transfer it needs). About 3 MB
+    of values, written before the standby is released, so its first seed already sees them. -/
+private def preload : IO Unit := do
+  let stored ← bulkWrite "seedfill" 1500 2000
+  IO.println s!"# preload: {stored} of 1500 keys of 2000 bytes stored"
+  if stored < 1400 then
+    throw (IO.userError s!"the preload stored only {stored} of 1500 keys: the copy would be too small for a long transfer")
+
+private def setup : IO Unit := setupDialWith seedCfg (beforeRelease := preload)
 
 /-! ## What the tests share -/
 
@@ -81,7 +105,8 @@ private def writeConf (kbps : Nat) (extra : String := "") : IO Unit :=
 private def lift : IO Unit :=
   discard <| sx "rm -f /data/conf.extra /data/seed-slow /data/seed-replay-barrier"
 
-/-- A throttle (KB/s) that makes the transfer of the standby's current copy last about `seconds`. -/
+/-- A throttle (KB/s) that makes the transfer of the standby's current copy last about `seconds` (the transfer is shorter
+    than bytes / rate by what the throttle does not count, so callers ask for about twice what they need). -/
 private def kbpsFor (seconds : Nat) : IO Nat := do
   let bytes := (← statusNat 0 "snapshot_bytes").getD 0
   return max 1 (bytes / 1024 / seconds)
@@ -107,6 +132,10 @@ private def abortedOf (reason : String) : IO Nat := do
   return hit.getD 0
 
 private def spoolNow : IO Nat := return ((← statusNat 0 "spool_bytes").getD 0)
+
+/-- The WAL reader runs: the status carries `spool_bytes=` exactly while a spool exists (the number is 0 until the master's
+    WAL has something to say, so a test without a write load cannot ask for bytes). -/
+private def readerRunning : IO Bool := return containsSubstr ((← status 0).getD "") "spool_bytes="
 
 private def spoolDirs : IO (List String) := do
   match ← sx "ls -d /data/p0/seed-spool-* 2>/dev/null" with
@@ -144,7 +173,13 @@ private def ready : IO (Option String) := do
 private def watched (run : IO TestResult) : IO TestResult := do
   let r ← run
   lift
-  if let .fail why := r then dumpDialState why
+  if let .fail why := r then
+    dumpDialState why
+    -- a failed test leaves the standby throttled and in the middle of a seed, and the master's serve slot busy: the next
+    -- test must start from a standby that follows (CI 51669764674: C5-C7 all started from phase=retry, "busy")
+    discard <| restartStandby
+    if !(← waitFollowing "the standby following again after the failed test" 900) then
+      IO.eprintln "# the standby did not follow again after the failed test: the next tests start from its state as it is"
   return r
 
 /-! ## C1 -/
@@ -152,7 +187,7 @@ private def watched (run : IO TestResult) : IO TestResult := do
 private def c1 : IO TestResult := do
   let c := ctx "c1-long-transfer"
   if let some why ← ready then return .fail why
-  let kbps ← kbpsFor 220
+  let kbps ← kbpsFor 500
   if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
   let some (_, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
   if let some why ← startLoadOrFail c "c1" then return .fail why
@@ -267,10 +302,15 @@ private def c2 : IO TestResult := do
 
 /-! ## C3 -/
 
+private def pvcUidOf (name : String) : IO String := do
+  match ← kubectlGetJsonpath "pvc" name ns "{.metadata.uid}" with
+  | .ok o => return o.trim
+  | .error _ => return ""
+
 private def c3 : IO TestResult := do
   let c := ctx "c3-slot"
   if let some why ← ready then return .fail why
-  let kbps ← kbpsFor 200
+  let kbps ← kbpsFor 500
   if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
   let some (mPod, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
   let sync ← operatorTcpCmd debugPod ns seedCfg.operatorName seedCfg.operatorPort "node sync"
@@ -284,16 +324,27 @@ private def c3 : IO TestResult := do
     return .fail (notSetUp "the master does not report an external serve in progress")
   -- the replica loses its volume and is recreated: its boot reconstruction is an in-cluster rebuild from the master
   let uid0 ← podUid replica
-  c.event s!"replica {replica} of partition 0 loses its volume while the external seed is transferring"
-  discard <| kubectl ["delete", "pvc", s!"data-{replica}", "-n", ns, "--wait=false"]
-  discard <| kubectl ["delete", "pod", replica, "-n", ns, "--force", "--grace-period=0", "--wait=false"]
+  -- the claim the pod really mounts (as the in-cluster rebuild test of wal-standby-dial reads it), and its UID: the
+  -- replacement is proven by a new pod on a NEW claim. CI 51669764674: the replica's log was the first start's (checkpoint
+  -- sequence 11, an empty copy) 35 minutes later, i.e. the pod had not been replaced, and the failed deletes were discarded.
+  let pvc ← match ← kubectlGetJsonpath "pod" replica ns "{.spec.volumes[?(@.persistentVolumeClaim)].persistentVolumeClaim.claimName}" with
+    | .ok o => pure o.trim
+    | .error _ => pure ""
+  if pvc == "" then return .fail (notSetUp s!"the volume claim of {replica} is unknown")
+  let pvcUid0 ← pvcUidOf pvc
+  c.event s!"replica {replica} of partition 0 loses its volume {pvc} while the external seed is transferring"
+  for args in [["delete", "pvc", pvc, "-n", ns, "--wait=false"], ["delete", "pod", replica, "-n", ns, "--wait=false"]] do
+    match ← kubectl args with
+    | .ok _ => pure ()
+    | .error e => return .fail (notSetUp s!"kubectl {" ".intercalate args} failed: {e.take 200}")
   let both ← IO.mkRef false
-  let ready_ ← waitForCondition s!"the replica {replica} is recreated and Ready" 420 (pollMs := 1000) do
+  let ready_ ← waitForCondition s!"the replica {replica} is recreated on a new volume and Ready" 600 (pollMs := 1000) do
     let ext := (← statNat mIp "snapshot_serve_serving.external").getD 0
     let inc := (← statNat mIp "snapshot_serve_serving.in_cluster").getD 0
     if ext == 1 && inc == 1 then both.set true
     let u ← podUid replica
-    return u != "" && u != uid0 && (← podReady replica)
+    let pu ← pvcUidOf pvc
+    return u != "" && u != uid0 && pu != "" && pu != pvcUid0 && (← podReady replica)
   let stage ← statusField 0 "seed_stage"
   lift
   if !ready_ then return .fail s!"the replica {replica} did not become Ready again"
@@ -315,7 +366,7 @@ private def c4 : IO TestResult := do
   let c := ctx "c4-reader-behind"
   if let some why ← ready then return .fail why
   -- the transfer is long, and every spool segment write waits 3 x the WAL TTL: a reader that has stopped
-  let kbps ← kbpsFor 400
+  let kbps ← kbpsFor 900
   discard <| sx s!"echo {3 * walTtlS * 1000} > /data/seed-slow"
   if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
   let seed0 ← seedCount 0
@@ -352,13 +403,13 @@ private def c4 : IO TestResult := do
 private def c5 : IO TestResult := do
   let c := ctx "c5-restart-mid-transfer"
   if let some why ← ready then return .fail why
-  let kbps ← kbpsFor 200
+  let kbps ← kbpsFor 500
   if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
   let seq0 := ((← stateField 0 "seed_seq").bind (·.toNat?)).getD 0
   let seed0 ← seedCount 0
   if !(← startReceive) then return .fail (notSetUp "the standby never reported seed_stage transfer")
-  let spooled ← waitForCondition "the spool holds WAL" 120 (pollMs := 500) do return (← spoolNow) > 0
-  if !spooled then return .fail "the standby never reported spool bytes: no WAL reader"
+  let spooled ← waitForCondition "the WAL reader runs (a spool is reported)" 120 (pollMs := 500) readerRunning
+  if !spooled then return .fail s!"the standby never reported a spool: no WAL reader (status {(← status 0).getD "none"})"
   let dirs ← spoolDirs
   if dirs.isEmpty then return .fail "no spool directory while the transfer runs"
   c.event s!"restart in the middle of the transfer; spool directories {dirs}"
@@ -390,7 +441,7 @@ private def c5 : IO TestResult := do
 private def c6 : IO TestResult := do
   let c := ctx "c6-restart-during-replay"
   if let some why ← ready then return .fail why
-  let kbps ← kbpsFor 100
+  let kbps ← kbpsFor 150
   discard <| sx "touch /data/seed-replay-barrier"
   if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
   let seed0 ← seedCount 0
@@ -441,14 +492,14 @@ private def c6 : IO TestResult := do
 /-- A seed in transfer is interrupted by `switch`; the standby then seeds once more, from the new master. -/
 private def switchDuringSeed (c : Ctx) (tag : String) (switch : String → IO Bool) : IO TestResult := do
   if let some why ← ready then return .fail why
-  let kbps ← kbpsFor 200
+  let kbps ← kbpsFor 500
   if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
   let some (m0, _) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
   let seed0 ← seedCount 0
   let seeded0 ← logCount "SEEDED from"
   if !(← startReceive) then return .fail (notSetUp "the standby never reported seed_stage transfer")
-  let spooled ← waitForCondition "the spool holds WAL" 120 (pollMs := 500) do return (← spoolNow) > 0
-  if !spooled then return .fail "the standby never reported spool bytes: no WAL reader"
+  let spooled ← waitForCondition "the WAL reader runs (a spool is reported)" 120 (pollMs := 500) readerRunning
+  if !spooled then return .fail s!"the standby never reported a spool: no WAL reader (status {(← status 0).getD "none"})"
   let failed0 ← logCount "the concurrent seed ends"
   if !(← switch m0) then
     lift

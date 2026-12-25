@@ -198,6 +198,16 @@ private def watched (test : String) (run : IO TestResult) : IO TestResult := do
 
 /-! ## C1 -/
 
+/-- Ask the master at `ip` for a snapshot and throw it away: its checkpoint flushes every column family, so RocksDB
+    switches to a new WAL file and the older ones can be archived and, a TTL later, purged. Without it the master of this
+    suite never flushes after the seed's own checkpoint (the load is far below the 4 MB memtables), the WAL the reader
+    stands in stays the LIVE one, which the TTL does not apply to, and a stopped reader loses nothing (CI 51784405518:
+    every slice after a 180 s stall was served). True = a snapshot was streamed. -/
+private def rollWal (ip : String) : IO Bool := do
+  match ← execInDebugPod debugPod ns s!"printf 'repl_snapshot\\r\\nquit\\r\\n' | nc -w 10 {ip} {port} | wc -c" with
+  | .ok o => return o.trim.toNat?.getD 0 > 1000
+  | .error _ => return false
+
 private def c1 : IO TestResult := do
   let c := ctx "c1-long-transfer"
   if let some why ← ready then return .fail why
@@ -214,7 +224,15 @@ private def c1 : IO TestResult := do
   let maxSpool ← IO.mkRef (0 : Nat)
   let maxPin ← IO.mkRef (0 : Nat)
   let sawReader ← IO.mkRef false
+  -- the master's WAL moves on during the transfer (a WAL file switch every 20 s), so the TTL can purge what the reader
+  -- has passed: without it the WAL the reader stands in stays the live one and the check below cannot fail (CI 51784405518)
+  let rolls ← IO.mkRef (0 : Nat)
+  let rolledAt ← IO.mkRef (0 : Nat)
   let done ← sampleUntil "the seed ends (following, seed_stage none)" 1500 (seedDone seed0) do
+    let now ← IO.monoMsNow
+    if now - (← rolledAt.get) ≥ 20000 then
+      rolledAt.set now
+      if ← rollWal mIp then rolls.modify (· + 1)
     maxSpool.modify (max · (← spoolNow))
     maxPin.modify (max · ((← statNat mIp "snapshot_serve_pin_seconds").getD 0))
     if containsSubstr (((← status 0).getD "")) "spool_bytes=" then sawReader.set true
@@ -222,7 +240,9 @@ private def c1 : IO TestResult := do
   let some res ← c.stopLoad "c1" 2 | return .fail (unobservable "the load's log could not be read")
   if !done then return .fail s!"the seed did not finish (status {(← status 0).getD "none"})"
   let acked := ackedOf res
-  c.event s!"transfer {took} s (WAL TTL {walTtlS} s); spool peak {← maxSpool.get} bytes; master pin peak {← maxPin.get} s; {acked.length} ACKed writes"
+  if (← rolls.get) < 3 then
+    return .fail (notSetUp s!"only {← rolls.get} WAL switches on the master during the transfer: the TTL had nothing to purge")
+  c.event s!"{← rolls.get} WAL switches on the master; transfer {took} s (WAL TTL {walTtlS} s); spool peak {← maxSpool.get} bytes; master pin peak {← maxPin.get} s; {acked.length} ACKed writes"
   if took < 3 * walTtlS then
     return .fail (notSetUp s!"the seed took {took} s: not 3 x the WAL TTL ({walTtlS} s), the production ratio is not met")
   if !(← sawReader.get) || (← maxSpool.get) == 0 then
@@ -303,15 +323,6 @@ private def c3 : IO TestResult := do
 
 /-! ## C4 -/
 
-/-- Ask the master at `ip` for a snapshot and throw it away: its checkpoint flushes every column family, so RocksDB
-    switches to a new WAL file and the older ones can be archived and, a TTL later, purged. Without it the master of this
-    suite never flushes after the seed's own checkpoint (the load is far below the 4 MB memtables), the WAL the reader
-    stands in stays the LIVE one, which the TTL does not apply to, and a stopped reader loses nothing (CI 51784405518:
-    every slice after a 180 s stall was served). True = a snapshot was streamed. -/
-private def rollWal (ip : String) : IO Bool := do
-  match ← execInDebugPod debugPod ns s!"printf 'repl_snapshot\\r\\nquit\\r\\n' | nc -w 10 {ip} {port} | wc -c" with
-  | .ok o => return o.trim.toNat?.getD 0 > 1000
-  | .error _ => return false
 
 private def c4 : IO TestResult := do
   let c := ctx "c4-reader-behind"

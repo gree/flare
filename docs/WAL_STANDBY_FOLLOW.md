@@ -267,6 +267,27 @@ TimeoutStopSec=60
 
 停止中の snapshot は次のファイルの境で止まる（swap は始まらない）。再起動は耐久 cursor の続きから（`following` のまま止まっていたとき）か、取り直し（`seeding` のとき）。
 
+### 5.2 concurrent seed の 2 つのスイッチ、混在版、巻き戻し（docs/design-concurrent-seed.md §8）
+
+| master | receiver（standby） | 結果 |
+|---|---|---|
+| 古い | 古い | 従来どおり |
+| 古い | 新しい | offer は無視され、**直列 seed**（`seed: master has no concurrent WAL`）。転送が WAL の寿命より長ければ従来どおり `lsn_purged` |
+| 新しい | 古い | token が無いので master は**転送全体の pin** を持つ（従来どおり）。`flare_node_snapshot_serve_pin_seconds` が転送の長さになる |
+| 新しい | 新しい | 同時受信（pin は attach window だけ） |
+
+順序の制約は無い（どの組でも安全）。スイッチは 2 つ:
+
+- **master 側** — CR `spec.rocksdb` / chart `cluster.rocksdb`（operator が `extra.conf` に書く。動的で pod は作り直されない）:
+  `snapshotAttachPin`（`rocksdb-snapshot-attach-pin`、既定 true）、`snapshotServeSlotsInCluster` / `snapshotServeSlotsExternal`（`rocksdb-snapshot-serve-slots-in-cluster|external`、1..16、既定 1）、
+  `seedAttachTimeoutMs`（`seed-attach-timeout-ms`、1..600000、既定 120000）。書かなければ行は出ない。**この key を知らない古い flared は未知の key を拒否する**ので、全 pod が新しい版になってから書く。
+- **receiver 側** — standby の `standby.conf` の `seed_concurrent_wal = auto|off`（既定 auto。off = 直列 seed）。CR ではなく standby 自身の設定。
+- **巻き戻し**: master の `snapshotAttachPin: false`（reload で効く。次の serve から全員が転送全体の pin に戻る）。standby 単位では `seed_concurrent_wal = off` にして再起動。どちらもデータは失わず、古い失敗（`lsn_purged`）に戻るだけ。
+
+master の指標と警報（chart `monitoring.prometheusRule.concurrentSeed.enabled`）: `flare_node_snapshot_serve_pin_seconds`、`flare_node_snapshot_serve_slot_busy_total{class}`、`flare_node_seed_attach_timeout_total`。
+receiver の指標は §5.1（`flare_standby_seed_spool_bytes`、`..._spool_full_seconds`、`..._reader_lag_seconds`、`..._aborted_total{reason}`）。理由の表と対処は docs/RUNBOOK.md の `standby-seed-spool` と `standby-seed-switches`。
+kind E2E の混在版は `wal-standby-seed-old-master`（古い master × 新しい standby）と `wal-standby-seed-old-standby`（新しい master × 古い standby）。
+
 ### 7.1 standby を FlareCluster の CR で登録する
 
 master が standby を受け付けるには、flared の `external-follower-peers`（standby の IPv4 アドレス、port なし、カンマ区切り）を設定する。operator が `extra.conf` を所有する cluster（CR に `spec.rocksdb` がある cluster。chart の既定は `maxTotalThreadQueue` などで該当）では、このファイルを手で書き換えても operator に上書きされる。**CR の `spec.externalFollower` に書く**。operator が `external-follower-*` の行を `extra.conf` に書き、全 pod に SIGHUP を送る。これらは動的な設定なので、変更で pod は作り直されない。

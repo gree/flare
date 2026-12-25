@@ -328,6 +328,19 @@ cluster:
   # backLog (flared back-log; default 8192): the listen backlog. Startup-only:
   # it takes effect when the pod restarts, a SIGHUP does not change it. The
   # kernel caps it at net.core.somaxconn (4096 on current kernels).
+  # Concurrent seed, serving side (docs/design-concurrent-seed.md §8, RUNBOOK
+  # "An external standby's seed"). Unset = flared's own defaults (attach pin
+  # on, one serve slot per class, 120 s attach timeout), nothing is written.
+  # All dynamic (SIGHUP, no restart); set them only once every pod runs a flared
+  # that knows the keys (an earlier one rejects an unknown key). Example:
+  #   rocksdb: {snapshotAttachPin: true, snapshotServeSlotsInCluster: 1,
+  #             snapshotServeSlotsExternal: 1, seedAttachTimeoutMs: 120000}
+  # snapshotAttachPin: false is the ROLLBACK: every serve keeps the whole-serve
+  # pin again (rocksdb-snapshot-attach-pin = false). slots: 1..16 serves of a
+  # class at once (in-cluster peers / external followers); seedAttachTimeoutMs:
+  # 1..600000, how long the attach pin waits for the receiver's WAL reader.
+  # The receiver's switch (seed_concurrent_wal = auto|off) is a key of the
+  # standby's own standby.conf (packaging/flare-standby), not of this chart.
   # threadPoolSize / proxyConcurrency / mutexSlot (flared thread-pool-size,
   # proxy-concurrency, mutex-slot): unset = flared's own default (5 / 2 / 64).
   # Measured on a local 1 master + 2 replica cluster at the production profile
@@ -826,3 +839,17 @@ monitoring:
       neverContactedSeconds: 600  # a configured peer never heard from since the master started, for this long ...
       neverContactedFor: 5m       # ... held for this long
       eventWindow: 10m        # re-seed / lsn_purged / refused seen within this
+    # Alerts of the concurrent seed (docs/design-concurrent-seed.md §8, RUNBOOK
+    # "An external standby's seed"): the master's pin / slot / attach-timeout and
+    # the standby's spool / reader lag / aborted attempts (the latter need the
+    # standby's metrics scraped). Off by default.
+    concurrentSeed:
+      enabled: false
+      pinSeconds: 300         # a serve's pin held longer than this (whole-serve pin) ...
+      pinFor: 2m              # ... for this long
+      slotBusyCount: 5        # serves answered busy within eventWindow
+      spoolBytes: 0           # a spool above this many bytes (0 = no alert; set it near 25 % of the spool device)
+      spoolFor: 5m
+      readerLagSeconds: 60    # the reader behind the master's head by more than this ...
+      readerLagFor: 2m        # ... for this long
+      eventWindow: 10m        # attach timeout / spool full / aborted seen within this

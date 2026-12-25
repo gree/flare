@@ -2791,6 +2791,16 @@ private def executeK8sRequest (req : K8sReconciler.K8sRequest) (crName ns : Stri
       pinnedSuccessorRef.set keptPins
       let ranked := pinnedFirst ++ (cls.ranked ++ failoverRanked).filter (!pinnedFirst.contains ·)
       let nPartsHolders ← desiredPartitionsRef.get
+      -- a `requested` handover whose old master the map no longer names the
+      -- Active master (a replaced pod registered again during this pass) holds
+      -- its successor no longer: the failover decides with it a candidate
+      -- (51726108162 placement-spread 4); a key a repair or a move holds stays
+      let staleHo := Handover.staleRequestedSuccessors (← handoverRef.get)
+        { continuation := ← historyContinuationOn } (Handover.activeMasterIn (← stateRef.get))
+      let released := staleHo.filter (← handoverOnlyHeldRef.get).contains
+      if !(released.filter heldKeys.contains).isEmpty then
+        IO.eprintln s!"[flare-operator] handover successor(s) {released.filter heldKeys.contains} no longer held this pass: their handover is still requested and the map no longer names its old master the partition's Active master"
+      let heldKeys := heldKeys.filter (!released.contains ·)
       pure (.PodListResponse podKeys (Bridge.podZones pods nodeZones) (Bridge.podNodes pods) termKeys dataKeys unhealthyKeys heldKeys
               (PromotionEvidence.unfitKeys (cls.unfit.filter (!drainOk.contains ·)) notReadyActive sourceIneligible)
               (cls.unproven.filter (!drainOk.contains ·)) ranked knownEmpty
@@ -4405,6 +4415,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
   if ← passLeaseLostRef.get then
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not renewed during the handover; no FSM step, rolling or send this pass"
     return
+  let otherHeld := heldKeys
   let heldKeys := heldKeys ++ handoverHeld.filter (fun k => !heldKeys.contains k)
   -- 2c. CORDON MOVE: a pod on a cordoned node is moved off, one at a time;
   -- the pod it empties (and a master's successor) is held out of assignment
@@ -4413,6 +4424,7 @@ private def reconcileOnceFSM (stateRef : IO.Ref FlareClusterState) (crdRef : IO.
     IO.eprintln "[flare-operator] PASS STOPPED: the lease was not confirmed during the cordon move; no FSM step, rolling or send this pass"
     return
   let heldKeys := heldKeys ++ moveHeld.filter (fun k => !heldKeys.contains k)
+  handoverOnlyHeldRef.set (handoverHeld.filter fun k => !otherHeld.contains k && !moveHeld.contains k)
   runMoveReadiness crName ns metrics leaseHeldNow
   runPlacementSpread crName ns stateRef (← crdRef.get).spec.partitions metrics leaseHeldNow
   runCountGate crName ns leaseHeldNow

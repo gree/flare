@@ -987,6 +987,23 @@ def results : List (String × Bool) := Id.run do
                 && blockedKeys { entries := [fresh] } == [fresh.successor])]
   r := r ++ [("handover: an entry that sent a map is not dropped by that rule (its own abort and rollback decide)",
               !requestedOldGone (recordSent e1 42) false)]
+  -- 51726108162 (placement-spread 4): the pod was still read Terminating, the
+  -- map already named the replaced pod a slave; the successor is not held
+  let reReg : FlareClusterState := { pair with nodeMap := pair.nodeMap.map fun (k, n) =>
+    if k == "m:12121" then (k, { n with role := .Slave, state := .Prepare }) else (k, n) }
+  r := r ++ [("handover: the map's Active master of the partition is read as such; a slave, a re-registered old master or another partition is not",
+              activeMasterIn pair "m:12121" 0 && !activeMasterIn pair "s:12121" 0
+                && !activeMasterIn reReg "m:12121" 0 && !activeMasterIn pair "m:12121" 1)]
+  r := r ++ [("handover: a requested entry whose old master the map no longer names the Active master is moot; one still the master, or one that sent a map, is not",
+              requestedOldNotMaster fresh (activeMasterIn reReg) && !requestedOldNotMaster fresh (activeMasterIn pair)
+                && !requestedOldNotMaster (recordSent e1 42) (activeMasterIn reReg))]
+  r := r ++ [("handover: a moot requested entry's successor is released; a live one's, or a sent entry's, is not",
+              staleRequestedSuccessors { entries := [fresh] } cfg (activeMasterIn reReg) == ["s:12121"]
+                && staleRequestedSuccessors { entries := [fresh] } cfg (activeMasterIn pair) == []
+                && staleRequestedSuccessors { entries := [recordSent e1 42] } cfg (activeMasterIn reReg) == [])]
+  r := r ++ [("handover: a successor another entry still blocks stays held",
+              staleRequestedSuccessors { entries := [fresh, { recordSent e1 42 with partition := 1 }] } cfg
+                (activeMasterIn reReg) == [])]
   -- V1: old master master/down, successor still slave; blocked from refill
   let e1s := recordSent e1 42
   let s1 := apply pair e1s

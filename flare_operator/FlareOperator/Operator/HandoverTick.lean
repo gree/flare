@@ -633,6 +633,11 @@ def hoDropCheck (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (e : Handove
   if e.phase == .requested && (st.lookupNode e.oldMaster).any (·.role == FlareRole.Proxy) then
     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: {e.oldMaster} was drained without it"
     return true
+  -- the map no longer names the old master the partition's Active master
+  -- (re-registered as a slave by a replaced pod, removed): the failover decides
+  if Handover.requestedOldNotMaster e (Handover.activeMasterIn st) then
+    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the map no longer names {e.oldMaster} the partition's Active master before a map was sent; the failover decides and {e.successor} is no longer held"
+    return true
   -- an aborted handover nobody retries (not Terminating, not planned, no
   -- cordon move owns it — e.g. a rolling one whose plan was lost with a
   -- restart) is closed: it kept rolling busy and the old master held for

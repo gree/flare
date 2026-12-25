@@ -407,10 +407,24 @@ def suite : TestSuite := {
         let dItems0 ← getCurrItems cfgDst.debugPod cfgDst.«namespace» dIp cfgDst.flarePort
         let fillers := 60000
         let late := 50
-        let bulk := s!"i=0; while [ $i -lt {fillers} ]; do printf 'set crp_f_%05d 0 0 1\\r\\nx\\r\\n' $i; i=$((i+1)); done; i=0; while [ $i -lt {late} ]; do printf 'set zz_k_%03d 0 0 3\\r\\nold\\r\\n' $i; i=$((i+1)); done"
-        match ← execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» s!"({bulk}) | nc -w 10 {sIp} {cfgSrc.flarePort} | grep -c STORED" with
+        -- The bulk is sent as chunks, each on its own connection and ended by
+        -- `quit` (the server answers every request before it closes, so the
+        -- client needs neither a half-close nor an idle timeout to end the
+        -- read). The replies go to a file: the first non-STORED answers are
+        -- recorded with their text and time, and a chunk with a missing or
+        -- non-STORED answer is sent once more (a set is idempotent) before it
+        -- counts as a loss. `grep -c STORED` counted NOT_STORED too and said
+        -- nothing about what the other writes got.
+        let chunk := 2000
+        let script := s!"d=/tmp/crp_bulk; rm -rf $d; mkdir -p $d; i=0; while [ $i -lt {fillers} ]; do printf 'set crp_f_%05d 0 0 1\\r\\nx\\r\\n' $i; i=$((i+1)); done > $d/all; i=0; while [ $i -lt {late} ]; do printf 'set zz_k_%03d 0 0 3\\r\\nold\\r\\n' $i; i=$((i+1)); done >> $d/all; split -l {chunk * 2} $d/all $d/c.; tot=0; for f in $d/c.?*; do case $f in *.out|*.err) continue;; esac; n=$(( $(wc -l < $f) / 2 )); try=0; while :; do try=$((try+1)); (cat $f; printf 'quit\\r\\n') | nc -w 20 {sIp} {cfgSrc.flarePort} > $f.out 2> $f.err; ok=$(grep -c '^STORED' $f.out); [ \"$ok\" = \"$n\" ] && break; echo \"chunk $f try $try at $(date +%T): $ok of $n STORED, $(wc -l < $f.out) answer lines, nc stderr: $(cat $f.err)\"; grep -v '^STORED' $f.out | head -3 | sed 's/^/  non-STORED answer: /'; [ $try -ge 2 ] && break; done; tot=$((tot+ok)); done; echo $tot"
+        match ← execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» script with
         | .error e => return .fail s!"bulk write failed: {e}"
-        | .ok o => if o.trim != toString (fillers + late) then return .fail s!"bulk write stored {o.trim} of {fillers + late}"
+        | .ok o =>
+          let ls := (o.trim.splitOn "\n").filter (· != "")
+          for l in ls.dropLast do IO.eprintln s!"# bulk write: {l}"
+          let got := ls.getLast?.getD ""
+          if got != toString (fillers + late) then
+            return .fail s!"bulk write stored {got} of {fillers + late} (the first non-STORED answers are in the log above)"
         let sd ← scriptsDir
         let some sPod ← masterPod cfgSrc | return .fail "no source master pod"
         let _ ← runProc "rm" ["-rf", s!"{vDir}/baseline-live"]

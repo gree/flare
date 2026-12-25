@@ -271,6 +271,22 @@ def requireNoSpare (c : Ctx) : IO (Except String Unit) := do
     s!"{n.name}: standby-taint={n.tainted} cordoned={n.cordoned} flared={flaredOn c pods n.name}")
   return .error (notSetUp s!"a spare node exists ({sp}), the standby taint of {← standbyRef.get} is not in place or a node holds no pod [{view}]")
 
+/-- On EVERY failure of a reservation scenario: the operator's move / reserve / blocked / readiness lines,
+    the nodes (zone, cordon, taints) and the PV node affinity, so that "no reservation pod" names its reason. -/
+def rsvFailureDump (cfg : ClusterConfig) : IO Unit := do
+  let logs ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 30000
+  let keep := (logs.splitOn "\n").filter fun l =>
+    containsSubstr l "NODE MOVE" || containsSubstr l "NODE RESERVE" || containsSubstr l "blocked"
+      || containsSubstr l "NotReady" || containsSubstr l "no node can take over"
+  IO.eprintln s!"# --- reservation diagnostics: operator lines (NODE MOVE / NODE RESERVE / blocked / readiness) ---"
+  for l in keep.reverse.take 40 |>.reverse do IO.eprintln s!"# [operator] {l.take 600}"
+  let nodes ← kubectl ["get", "nodes", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" zone=\"}{.metadata.labels.topology\\.kubernetes\\.io/zone}{\" unschedulable=\"}{.spec.unschedulable}{\" taints=\"}{.spec.taints[*].key}{\"\\n\"}{end}"]
+  IO.eprintln s!"# nodes (zone / cordon / taint keys):\n{match nodes with | .ok o => o | .error e => e.take 200}"
+  let pvs ← kubectl ["get", "pv", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" claim=\"}{.spec.claimRef.name}{\" nodeAffinity=\"}{.spec.nodeAffinity.required.nodeSelectorTerms}{\"\\n\"}{end}"]
+  IO.eprintln s!"# PV node affinity:\n{match pvs with | .ok o => o | .error e => e.take 200}"
+  let ops ← kubectl ["get", "pods", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "-o", "jsonpath={.items[*].spec.containers[*].env}"]
+  IO.eprintln s!"# operator env (switch): {match ops with | .ok o => o.take 1500 | .error e => e.take 200}"
+
 def suiteOf (slug : String) (cfg : ClusterConfig) (ca : CaState) (desc : String) (test : Ctx → IO TestResult)
     (withClass : Bool := true) (zones : List String := []) : TestSuite :=
   let c : Ctx := { cfg, suite := s!"cordon-reservation-{slug}", test := slug }
@@ -290,7 +306,9 @@ def suiteOf (slug : String) (cfg : ClusterConfig) (ca : CaState) (desc : String)
       cleanupCluster cfg
       resetNodes
       discard <| kubectl ["delete", "priorityclass", "flare-reservation", "--ignore-not-found"]
-    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    onFailure := do
+      dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+      rsvFailureDump cfg
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
     tests := [{ name := desc, run := test c }] }
 
@@ -600,6 +618,12 @@ def rsvDiag (c : Ctx) : IO Unit := do
   let logs ← operatorLogs c
   let lines := (logs.splitOn "\n").filter fun l => containsSubstr l "NODE RESERVE" || containsSubstr l "NODE MOVE started"
   c.event s!"operator: {String.intercalate " | " (lines.reverse.take 12).reverse}"
+  let lines2 := (logs.splitOn "\n").filter fun l => containsSubstr l "NODE MOVE" || containsSubstr l "blocked" || containsSubstr l "not ready" || containsSubstr l "FlareNodeReplacementNotReady"
+  c.event s!"operator (move / blocked / readiness): {String.intercalate " | " (lines2.reverse.take 12).reverse}"
+  let nodes ← kubectl ["get", "nodes", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" zone=\"}{.metadata.labels.topology\\.kubernetes\\.io/zone}{\" unsched=\"}{.spec.unschedulable}{\" taints=\"}{.spec.taints[*].key}{\"\\n\"}{end}"]
+  c.event s!"nodes: {match nodes with | .ok o => o.take 1500 | .error e => e.take 200}"
+  let pvs ← kubectl ["get", "pv", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" claim=\"}{.spec.claimRef.name}{\" affinity=\"}{.spec.nodeAffinity.required.nodeSelectorTerms}{\"\\n\"}{end}"]
+  c.event s!"PV node affinity: {match pvs with | .ok o => o.take 2500 | .error e => e.take 200}"
 
 def e11 (c : Ctx) : IO TestResult := do
   if !(← operatorUp c) then return .fail (notSetUp "the operator did not finish its startup grace period")

@@ -103,6 +103,10 @@ def capacityReason (w : String) : Bool :=
 def virtualNode (src : NodeFact) (dsCpuM dsMemB : Nat) : NodeFact :=
   { src with
     name := vnodeName, ready := true, unschedulable := false,
+    -- the source is cordoned, so the node lifecycle controller put the condition taints
+    -- (node.kubernetes.io/unschedulable, not-ready, ...) on it; a new Ready node has none
+    -- (pool taints, e.g. a dedicated one, are kept)
+    taints := src.taints.filter fun t => !t.key.startsWith "node.kubernetes.io/",
     labels := (src.labels.filter (·.1 != "kubernetes.io/hostname")) ++ [("kubernetes.io/hostname", vnodeName)],
     cpuM := src.cpuM - dsCpuM, memB := src.memB - dsMemB }
 

@@ -112,6 +112,8 @@ protected:
 	// with a missing or malformed token (refused before anything is pinned)
 	string				_seed_token;
 	bool				_seed_token_bad;
+	bool				_want_keepalive;		// server side: the requester skips KEEPALIVE lines
+	string				_fail_cause;			// client side: why the last run_client ended early ("" = it did not)
 	uint64_t			_capture_deadline_sec;
 
 public:
@@ -134,6 +136,7 @@ public:
 	uint64_t get_received_seq() const { return this->_received_seq; };
 	int64_t get_received_count() const { return this->_received_count; };
 	bool is_busy() const { return this->_busy; };
+	const string& get_failure_cause() const { return this->_fail_cause; };
 	string get_received_master_id() const { return this->_received_master_id; };
 	static const uint64_t kSpaceWatchBytes = 64ULL << 20;
 	static const int kCaptureProgressMs = 30 * 1000;
@@ -144,6 +147,10 @@ public:
 	// connected without reading. NO total deadline: a reseed throttled by
 	// bwlimit takes as long as its size needs. Tests shorten it.
 	static int reseed_progress_timeout_ms;
+	// the source's checksum pass of a file sends nothing for as long as the throttled read takes (a
+	// 256 MB file at 5 MB/s: ~50 s), and the receiver's read timeout is 30 s: a requester that asked
+	// for keepalives gets one line at most this often while the source is silent. Tests shorten it.
+	static int keepalive_interval_ms;
 
 	// Pull the snapshot from the connected source and swap it in as the
 	// local live DB (rocksdb only). Returns 0 on success; on any failure the
@@ -154,6 +161,10 @@ protected:
 	virtual int _parse_text_server_parameters();
 	virtual int _run_server();
 	virtual int _run_client();
+	// client side: record and log why the transfer ended; returns -1
+	int _fail(const string& cause);
+	// client side: the reason a read from the source failed, from the connection
+	string _read_failure();
 };
 
 }	// namespace flare

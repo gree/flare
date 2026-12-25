@@ -14652,6 +14652,41 @@ void test_seed_serve_attach_timeout_ends_inside_a_bandwidth_limited_crc_pass() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
+// a receiver that closes its connection during the bandwidth-limited CRC pass ends the serve inside the pass: the slot, the
+// checkpoint and the pin are released at once, not when the pass is done (CI 51758305569: a killed receiver left the
+// external slot busy through the next tests; the pass lasts minutes at the throttle of that suite). Both the whole-pin
+// serve (no token) and the attach serve.
+void test_seed_serve_ends_when_the_receiver_closes_during_the_crc_pass() {
+	for (int attach = 0; attach < 2; attach++) {
+		storage_rocksdb* m = make_rocksdb(wal_master_dir);
+		fill_incompressible(m, 4);
+		m->set_snapshot_bwlimit(128);				// ~128 KB/s: the CRC pass of the 4 MB lasts ~30 s
+		held_serve hs;
+		hs.start(m, attach ? seed_tok : string());
+		cut_assert_true(m->is_snapshot_serving());
+		cut_assert_false(hs.sr.done);
+		const uint64_t t0 = serve_mono_ms();
+		hs.sp.close_peer();							// the receiver goes away; nothing was ever written after the header
+		while (!hs.sr.done && serve_mono_ms() - t0 < 10000) {
+			usleep(20 * 1000);
+		}
+		const uint64_t took = serve_mono_ms() - t0;
+		cut_assert_true(hs.sr.done, cut_message("attach=%d: the serve did not end within 10 s of the receiver's close", attach));
+		cut_assert_operator(took, <, (uint64_t)5000, cut_message("attach=%d: ended after %llu ms", attach, (unsigned long long)took));
+		hs.finish();
+		cut_assert_false(m->is_snapshot_serving());
+		cut_assert_equal_int(0, seed_stats(m).pins_held);
+		cut_assert_true(m->file_deletions_enabled());
+		cut_assert_equal_int(0, count_serve_dirs(wal_master_dir));
+		string cp;
+		uint64_t seq = 0;
+		cut_assert_equal_int(0, m->create_snapshot_checkpoint(cp, seq));		// the slot is free: not -2
+		cut_assert_equal_int(0, m->remove_snapshot_checkpoint(cp));
+		m->set_snapshot_bwlimit(0);
+		drop_rocksdb(m, wal_master_dir);
+	}
+}
+
 // rocksdb-snapshot-attach-pin = off: a request with a token keeps the whole-serve pin and is answered with the plain
 // header; the token names no serve
 void test_seed_serve_attach_pin_off_keeps_the_whole_serve_pin() {

@@ -36,6 +36,7 @@ import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
 import FlareOperator.E2E.Setup
 import FlareOperator.E2E.NodeOpsHarness
+import FlareOperator.E2E.ProxyMoveEvidence
 import FlareOperator.Kubectl
 
 namespace FlareOperator.E2E.Tests.CordonReservation
@@ -644,15 +645,21 @@ def blockedRows (c : Ctx) : IO (List (String × String)) := do
       | [] => (l, "")
   | .error _ => return []
 
-/-- `(pod, reason)` of the moves in the operator's record (any phase). The reason names the plan:
-    `started (reseed; nodes N)` / `started (keep; nodes N)`; a move with no volume plan has no nodes. -/
+/-- `(pod, id)` of the moves in the operator's record (any phase). -/
 def moveRows (c : Ctx) : IO (Option (List (String × String))) := do
   match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o",
-      "jsonpath={range .status.nodeMoves.moves[*]}{.pod}{\"\\t\"}{.reason}{\"\\n\"}{end}"] with
+      "jsonpath={range .status.nodeMoves.moves[*]}{.pod}{\"\\t\"}{.id}{\"\\n\"}{end}"] with
   | .ok o => return some (((o.splitOn "\n").filter (· != "")).map fun l =>
       match l.splitOn "\t" with
       | a :: b => (a, String.intercalate "\t" b)
       | [] => (l, ""))
+  | .error _ => return none
+
+/-- The messages of the operator's FlareCordonMoveStarted events, one per line; `none` when unreadable. -/
+def moveStartMessages (c : Ctx) : IO (Option (List String)) := do
+  match ← kubectl ["get", "events", "-n", c.cfg.«namespace», "--field-selector", "reason=FlareCordonMoveStarted", "-o",
+      "jsonpath={range .items[*]}{.message}{\"\\n\"}{end}"] with
+  | .ok o => return some ((o.splitOn "\n").filter (· != ""))
   | .error _ => return none
 
 /-- The PV of claim `data-<pod>` is pinned to `node` (node-local storage). -/
@@ -711,38 +718,44 @@ def e11 (c : Ctx) : IO TestResult := do
       fails := fails ++ [s!"the proxy {old.name} was never recorded as blocked for its node-local claim: {(← blockedRows c)}"]
     if !(← waitForCondition "a reservation exists" 300 (return !(← rsvPods c).isEmpty)) then
       fails := fails ++ ["no reservation pod"]
-    -- observation window: at most one reservation; until a PLANNED move of the proxy starts (the reservation's node
-    -- came: `started (reseed|keep; nodes …)`), the old pod stays (same UID, same node). A move of the proxy with no
-    -- destination (no volume plan, the STUCK path of run 51743291299) is the failure.
+    -- observation window: at most one reservation; until a PLANNED move of the proxy starts, the old pod stays (same UID,
+    -- same node). "Planned" is proven by the operator's FlareCordonMoveStarted event of THAT move id naming a destination
+    -- (the record's reason is rewritten by later phases; a reservation alone proves nothing). No such event = a failure.
     let mut worst := 0
     let mut unread := 0
     let mut planned := false
+    let mut pendingMove : Option String := none
     for _ in [0:12] do
       worst := max worst (← rsvPods c).length
-      match ← moveRows c with
-      | some ms =>
-        match ms.find? (·.1 == old.name) with
-        | some (_, why) =>
-          -- the start's reason (`started (method[; nodes …])`) names the plan; later phases rewrite the reason,
-          -- so only a start reason with no destination is the unplanned move
-          if !planned then
-            if why.startsWith "started (" && !containsSubstr why "; nodes " then
-              fails := fails ++ [s!"a move of the proxy {old.name} started without a volume plan: {why}"]
+      if !planned then
+        match ← moveRows c with
+        | some ms =>
+          if let some (_, mid) := ms.find? (·.1 == old.name) then pendingMove := some mid
+        | none => unread := unread + 1
+      if let some mid := pendingMove then
+        if !planned then
+          match ← moveStartMessages c with
+          | some msgs =>
+            match FlareOperator.E2E.ProxyMoveEvidence.verdict old.name mid msgs with
+            | .ok true =>
+              planned := true
+              c.event s!"a planned move of the proxy started (request {mid}): {msgs.filter (fun m => containsSubstr m s!"request {mid}")}"
+            | .ok false =>
+              fails := fails ++ [s!"a move of the proxy {old.name} (request {mid}) started without a destination: {msgs}"]
               break
-            c.event s!"a planned move of the proxy started after the reservation: {why}"
-            if !containsSubstr (← rsvRecords c) old.uid then
-              fails := fails ++ [s!"the move of the proxy {old.name} started with no reservation record for it: {why}"]
-          planned := true
-        | none => pure ()
-      | none => unread := unread + 1
+            | .error _ => pure ()   -- the event may lag the record: read again next sample
+          | none => unread := unread + 1
       if !planned then
         match ← podOf c old.name with
         | some q =>
           if q.uid != old.uid || q.node != old.node then
-            fails := fails ++ [s!"the proxy {old.name} was replaced with no planned move (uid {old.uid} -> {q.uid}, node {q.node})"]
+            fails := fails ++ [s!"the proxy {old.name} was replaced with no proven planned move (uid {old.uid} -> {q.uid}, node {q.node})"]
             break
         | none => unread := unread + 1
       IO.sleep 5000
+    if let some mid := pendingMove then
+      if !planned && fails.isEmpty then
+        fails := fails ++ [s!"UNOBSERVED (counts as a failure): the move {mid} of the proxy {old.name} has no FlareCordonMoveStarted event naming its destination"]
     if unread > 0 then fails := fails ++ [s!"UNOBSERVED (counts as a failure): {unread} read(s) of the pod or the move record failed in the window"]
     if worst > 1 then fails := fails ++ [s!"{worst} reservation pods at once, 1 expected (maxInFlight)"]
     if !fails.isEmpty then rsvDiag c

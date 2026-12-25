@@ -5,6 +5,7 @@
   Called from UnitTests.run.
 -/
 import FlareOperator.StateMachine.CordonReservation
+import FlareOperator.E2E.ProxyMoveEvidence
 
 namespace FlareOperator.UnitTestsReservation
 
@@ -124,6 +125,21 @@ def proxyResults : List (String × Bool) := Id.run do
   let proxyFree := { proxyCand with plan := { choice := .noVolume } }
   r := r ++ [("reserve U1: a proxy without a claim still starts",
               match (next ({} : Config) ({} : Ledger) ["w1"] [proxyFree] 0).1 with | .start _ => true | _ => false)]
+  -- E11 harness evidence (FlareOperator.E2E.ProxyMoveEvidence): the start event of THIS move decides, never a reservation alone
+  let ev := FlareOperator.E2E.ProxyMoveEvidence.verdict
+  let planned := "moving pod p-0 (proxy) off cordoned node w1: started (reseed; nodes w4), request mv2-abc"
+  let unplanned := "moving pod p-0 (proxy) off cordoned node w1: started (keep), request mv2-abc"
+  let other := "moving pod p-0 (proxy) off cordoned node w1: started (reseed; nodes w4), request mv1-old"
+  r := r ++ [("reserve E11 evidence: a start event with a destination for this move id is planned",
+              match ev "p-0" "mv2-abc" [planned] with | .ok true => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: a start event with no destination is the unplanned move",
+              match ev "p-0" "mv2-abc" [unplanned] with | .ok false => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: the start reason already rewritten and only a reservation recorded (no start event of this move) is unobserved, not planned",
+              match ev "p-0" "mv2-abc" [] with | .error _ => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: a planned start event of ANOTHER move id does not stand for this one",
+              match ev "p-0" "mv2-abc" [other] with | .error _ => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: a move with no id in the record is unobserved",
+              match ev "p-0" "" [planned] with | .error _ => true | _ => false)]
   return r
 
 set_option maxRecDepth 20000 in

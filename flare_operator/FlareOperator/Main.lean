@@ -987,7 +987,7 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
     if ← save led then
       IO.eprintln s!"[flare-operator] NODE MOVE started: {m.pod} ({m.role}) on cordoned node {m.node}, request {m.id}"
       Bridge.emitEvent crName ns "FlareCordonMoveStarted"
-        s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}: {m.reason}" false
+        s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}: {m.reason}, request {m.id}" false
       -- C7 option B: allowed with only copies on other cordoned nodes left
       if let some c := cands.find? (·.pod == m.pod) then
         if NodeMove.leavesOnlyCordoned cordoned c.node c.others then

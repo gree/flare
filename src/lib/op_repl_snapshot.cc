@@ -393,6 +393,10 @@ int op_repl_snapshot::_run_server() {
 		// TOTAL deadline and a reader that went away must still end the serve inside the pass
 		// (as when the pass was unthrottled), not after it
 		bool				bounded;
+		// reseed and capture alike: a receiver that closed its connection ends the serve inside the pass, so the
+		// serve slot (and the checkpoint, the pin) is not held for as long as the throttled pass takes
+		// (CI 51758305569: C3's receiver was killed, the external slot stayed busy through C4-C6)
+		bool				watch_peer;
 		int					sock;
 		uint64_t			deadline_ms;
 		const char*			why;
@@ -427,14 +431,11 @@ int op_repl_snapshot::_run_server() {
 					self->last_sent_ms = t;
 				}
 			}
-			if (!self->bounded) {
-				return true;
-			}
-			if (now_ms() >= self->deadline_ms) {
+			if (self->bounded && now_ms() >= self->deadline_ms) {
 				self->why = "deadline";
 				return false;
 			}
-			if (self->sock >= 0) {
+			if (self->watch_peer && self->sock >= 0) {
 				struct pollfd pf;
 				pf.fd = self->sock;
 				pf.events = POLLRDHUP;
@@ -537,6 +538,7 @@ int op_repl_snapshot::_run_server() {
 		prog.guard = &ext_guard;
 		prog.base = ext_guard.checked;
 		prog.bounded = this->_capture && ctcp != NULL;
+		prog.watch_peer = ctcp != NULL;
 		prog.sock = ctcp != NULL ? ctcp->get_sock() : -1;
 		prog.deadline_ms = capture_deadline_ms;
 		prog.why = NULL;
@@ -547,7 +549,7 @@ int op_repl_snapshot::_run_server() {
 		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
 			if (prog.why != NULL) {
 				abort_why = prog.why;
-				log_warning("%s checksum pass ended (%s)", this->_capture ? "capture" : "snapshot", prog.why);
+				log_warning("%s checksum pass ended (%s)", this->_capture ? "capture" : "snapshot serve", prog.why);
 			} else {
 				log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
 			}

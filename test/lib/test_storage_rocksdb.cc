@@ -14496,7 +14496,8 @@ void test_seed_attach_timeout_and_serve_end_release_once() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
-// the slots by class: one per class by default; a whole-pin serve (old receiver, the push) is alone on the node
+// the slots by class: one per class by default; a whole-pin serve (an in-cluster rebuild, the push) takes the slot of its class and
+// excludes only another whole-pin serve
 void test_seed_serve_slots_by_class() {
 	storage_rocksdb* m = make_rocksdb(wal_master_dir);
 	string a, b, c, d;
@@ -14517,11 +14518,21 @@ void test_seed_serve_slots_by_class() {
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(c));
 	cut_assert_false(m->is_snapshot_serving());
-	// a whole-pin serve takes every slot
+	// a whole-pin serve takes the slot of its class only (CI 51758305569 C3: an in-cluster rebuild, which sends no seed token,
+	// must not wait for an external seed)
 	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, true));
-	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));
-	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_external, false));
+	// two whole-pin serves of different classes: still excluded (the old reasoning of the pin: one pinned serve at a time)
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_in_cluster, true));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));		// the other class runs at once
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_external, false));		// its own class is full
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	// the other way round: an in-cluster whole-pin serve (the rebuild) running, the external attach serve is admitted
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, true));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, false));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
+	cut_assert_false(m->is_snapshot_serving());
 	// configured sizes
 	m->set_snapshot_serve_slots(2, 1);
 	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_in_cluster, false));
@@ -14936,6 +14947,41 @@ void test_seed_serve_attach_timeout_ends_inside_a_bandwidth_limited_crc_pass() {
 	cut_assert_false(m->seed_attach_known(hs.token));
 	m->set_snapshot_bwlimit(0);
 	drop_rocksdb(m, wal_master_dir);
+}
+
+// a receiver that closes its connection during the bandwidth-limited CRC pass ends the serve inside the pass: the slot, the
+// checkpoint and the pin are released at once, not when the pass is done (CI 51758305569: a killed receiver left the
+// external slot busy through the next tests; the pass lasts minutes at the throttle of that suite). Both the whole-pin
+// serve (no token) and the attach serve.
+void test_seed_serve_ends_when_the_receiver_closes_during_the_crc_pass() {
+	for (int attach = 0; attach < 2; attach++) {
+		storage_rocksdb* m = make_rocksdb(wal_master_dir);
+		fill_incompressible(m, 4);
+		m->set_snapshot_bwlimit(128);				// ~128 KB/s: the CRC pass of the 4 MB lasts ~30 s
+		held_serve hs;
+		hs.start(m, attach ? seed_tok : string());
+		cut_assert_true(m->is_snapshot_serving());
+		cut_assert_false(hs.sr.done);
+		const uint64_t t0 = serve_mono_ms();
+		hs.sp.close_peer();							// the receiver goes away; nothing was ever written after the header
+		while (!hs.sr.done && serve_mono_ms() - t0 < 10000) {
+			usleep(20 * 1000);
+		}
+		const uint64_t took = serve_mono_ms() - t0;
+		cut_assert_true(hs.sr.done, cut_message("attach=%d: the serve did not end within 10 s of the receiver's close", attach));
+		cut_assert_operator(took, <, (uint64_t)5000, cut_message("attach=%d: ended after %llu ms", attach, (unsigned long long)took));
+		hs.finish();
+		cut_assert_false(m->is_snapshot_serving());
+		cut_assert_equal_int(0, seed_stats(m).pins_held);
+		cut_assert_true(m->file_deletions_enabled());
+		cut_assert_equal_int(0, count_serve_dirs(wal_master_dir));
+		string cp;
+		uint64_t seq = 0;
+		cut_assert_equal_int(0, m->create_snapshot_checkpoint(cp, seq));		// the slot is free: not -2
+		cut_assert_equal_int(0, m->remove_snapshot_checkpoint(cp));
+		m->set_snapshot_bwlimit(0);
+		drop_rocksdb(m, wal_master_dir);
+	}
 }
 
 // rocksdb-snapshot-attach-pin = off: a request with a token keeps the whole-serve pin and is answered with the plain

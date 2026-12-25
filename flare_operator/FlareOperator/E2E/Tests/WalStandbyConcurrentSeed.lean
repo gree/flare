@@ -108,7 +108,14 @@ private def lift : IO Unit :=
 /-- A throttle (KB/s) that makes the transfer of the standby's current copy last about `seconds` (the transfer is shorter
     than bytes / rate by what the throttle does not count, so callers ask for about twice what they need). -/
 private def kbpsFor (seconds : Nat) : IO Nat := do
-  let bytes := (← statusNat 0 "snapshot_bytes").getD 0
+  -- `snapshot_bytes` is a counter of the running process: 0 after any restart until a seed completes in it (CI 51758305569:
+  -- every test after C3 started from a standby the failed test had restarted, got 0, and so the 1 KB/s floor: C4 and C6
+  -- never finished their transfers). The size of the copy on disk is the same quantity and survives a restart.
+  let counted := (← statusNat 0 "snapshot_bytes").getD 0
+  let bytes ← if counted > 0 then pure counted else do
+    match ← sx "du -sk /data/p0 2>/dev/null | cut -f1" with
+    | .ok o => pure ((o.trim.toNat?.getD 0) * 1024)
+    | .error _ => pure 0
   return max 1 (bytes / 1024 / seconds)
 
 /-- The follower restarted with `writeConf` and following again. -/
@@ -169,9 +176,24 @@ private def ready : IO (Option String) := do
   if !(← waitCaughtUp 180) then return some (notSetUp "the standby is not at the masters' positions")
   return none
 
+/-- The logs of every flared pod (the current container and the one before a restart) into the test's artifact folder:
+    a test that restarts or deletes a pod (C3 deletes a replica, C7 restarts the master) would otherwise take the lines of
+    the earlier tests with it (CI 51758305569: the master's log started at C7's restart, C3-C6 were lost). Also taken
+    before a test deletes a pod, by `saveLogs` directly. -/
+private def saveLogs (test tag : String) : IO Unit := do
+  let c := ctx test
+  let some d ← c.dir | return
+  for pod in ← flaredPods do
+    for (suffix, extra) in [("", ([] : List String)), (".previous", ["--previous"])] do
+      match ← kubectl (["logs", pod, "-n", ns, "--timestamps"] ++ extra) with
+      | .ok o => IO.FS.writeFile s!"{d}/pod-{pod}-{tag}{suffix}.log" o
+      | .error _ => pure ()
+
 /-- On a failed test: the standby's and the master's state. -/
-private def watched (run : IO TestResult) : IO TestResult := do
+private def watched (test : String) (run : IO TestResult) : IO TestResult := do
+  saveLogs test "start"
   let r ← run
+  saveLogs test "end"
   lift
   if let .fail why := r then
     dumpDialState why
@@ -333,6 +355,7 @@ private def c3 : IO TestResult := do
   if pvc == "" then return .fail (notSetUp s!"the volume claim of {replica} is unknown")
   let pvcUid0 ← pvcUidOf pvc
   c.event s!"replica {replica} of partition 0 loses its volume {pvc} while the external seed is transferring"
+  saveLogs "c3-slot" "before-delete"
   for args in [["delete", "pvc", pvc, "-n", ns, "--wait=false"], ["delete", "pod", replica, "-n", ns, "--wait=false"]] do
     match ← kubectl args with
     | .ok _ => pure ()
@@ -413,6 +436,10 @@ private def c5 : IO TestResult := do
   let dirs ← spoolDirs
   if dirs.isEmpty then return .fail "no spool directory while the transfer runs"
   c.event s!"restart in the middle of the transfer; spool directories {dirs}"
+  -- the masters' sequence must move for "a new checkpoint" to be visible: a checkpoint of an idle master has the sequence
+  -- of the one before (CI 51758305569: seed_seq 64750 -> 64750 although a new seed was taken, seed_count 4 -> 5)
+  let marked ← bulkWrite "c5mark" 50 200
+  if marked < 40 then return .fail (notSetUp s!"only {marked} of 50 marker keys were stored")
   -- a seed that never reached its commit leaves the live copy exactly as it was (the staging copy and the spool are the
   -- attempt's own)
   if !(← stopStandby) then return .fail "the follower did not stop"
@@ -539,14 +566,14 @@ def suite : TestSuite := {
     discard <| kubectl ["delete", "pod", standbyPod, "-n", ns, "--ignore-not-found", "--force", "--grace-period=0"]
     cleanupCluster seedCfg
   tests := [
-    { name := "C1: a transfer of at least 3 x the WAL TTL under write load: the standby follows with no lsn_purged and no hold, exactly one new snapshot, the spool held WAL, the master's pin is the attach window only; the copies equal the masters'", run := watched c1 },
-    { name := "C2: a replica that lost its volume is rebuilt from the master under write load with the WAL reader: the master saw an attached reader, the spool was replayed past the checkpoint, the rebuild is DONE, the replica equals its master and no ACKed write is missing, the master holds no pin afterwards", run := watched c2 },
-    { name := "C3: an in-cluster rebuild of a replica of the same partition is served by the master while the external seed transfers: the replica is Ready before the external seed ends and the master never answered the in-cluster class busy", run := watched c3 },
-    { name := "C4: a reader that stops for longer than the WAL TTL ends the seed with seed_wal_lost while the transfer still runs: nothing committed, the live copy and its seed_seq untouched, the retry completes", run := watched c4 },
-    { name := "C5: the receiver restarts in the middle of the transfer: the old spool is removed, the live copy is as it was, the next attempt takes a new checkpoint and completes", run := watched c5 },
-    { name := "C6: the receiver restarts during the replay: the record still names the spool, the restarted follower resumes from it, no new snapshot, no hold, the copies equal the masters' and no ACKed write is missing", run := watched c6 },
-    { name := "C7a: a planned master switch during the seed aborts it (nothing committed) and the standby seeds once from the new master", run := watched c7planned },
-    { name := "C7b: the master pod is killed during the seed: the seed aborts (nothing committed) and the standby seeds once from the new master", run := watched c7unplanned }
+    { name := "C1: a transfer of at least 3 x the WAL TTL under write load: the standby follows with no lsn_purged and no hold, exactly one new snapshot, the spool held WAL, the master's pin is the attach window only; the copies equal the masters'", run := watched "c1-long-transfer" c1 },
+    { name := "C2: a replica that lost its volume is rebuilt from the master under write load with the WAL reader: the master saw an attached reader, the spool was replayed past the checkpoint, the rebuild is DONE, the replica equals its master and no ACKed write is missing, the master holds no pin afterwards", run := watched "c2-incluster-rebuild" c2 },
+    { name := "C3: an in-cluster rebuild of a replica of the same partition is served by the master while the external seed transfers: the replica is Ready before the external seed ends and the master never answered the in-cluster class busy", run := watched "c3-slot" c3 },
+    { name := "C4: a reader that stops for longer than the WAL TTL ends the seed with seed_wal_lost while the transfer still runs: nothing committed, the live copy and its seed_seq untouched, the retry completes", run := watched "c4-reader-behind" c4 },
+    { name := "C5: the receiver restarts in the middle of the transfer: the old spool is removed, the live copy is as it was, the next attempt takes a new checkpoint and completes", run := watched "c5-restart-mid-transfer" c5 },
+    { name := "C6: the receiver restarts during the replay: the record still names the spool, the restarted follower resumes from it, no new snapshot, no hold, the copies equal the masters' and no ACKed write is missing", run := watched "c6-restart-during-replay" c6 },
+    { name := "C7a: a planned master switch during the seed aborts it (nothing committed) and the standby seeds once from the new master", run := watched "c7a-planned-switch" c7planned },
+    { name := "C7b: the master pod is killed during the seed: the seed aborts (nothing committed) and the standby seeds once from the new master", run := watched "c7b-unplanned-switch" c7unplanned }
   ]
 }
 

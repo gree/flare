@@ -8663,6 +8663,8 @@ namespace {
 		using op_repl_snapshot::_run_server;
 		// what the request word "hdr=ext" of this release's receiver sets (the test calls _run_server, not the request parse)
 		void ask_extended_header() { this->_want_ext_header = true; }
+		// what the request word "keepalive" sets
+		void ask_keepalive() { this->_want_keepalive = true; }
 	};
 
 	struct serve_run {
@@ -9109,6 +9111,150 @@ void test_snapshot_stream_is_accepted_by_the_receiver_with_fadvise_reads() {
 	cut_assert_equal_int(0, receive_stream(slave, stream, staging));		// every FILE's CRC matched the received bytes
 	cut_assert_operator(count_files(staging), >, 0);
 	rm_dir_flat(staging);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+namespace {
+	// a stream sent in two parts with a silent gap between them (the source's throttled checksum pass
+	// before a FILE header), with KEEPALIVE lines every `ka_ms` during the gap when ka_ms > 0
+	struct gap_feed {
+		int fd;
+		string head, tail;
+		int gap_ms, ka_ms;
+		pthread_t th;
+		static void put(int fd, const string& d) {
+			size_t off = 0;
+			while (off < d.size()) {
+				ssize_t w = ::write(fd, d.data() + off, d.size() - off);
+				if (w <= 0) break;
+				off += w;
+			}
+		}
+		static void* run(void* a) {
+			gap_feed* f = static_cast<gap_feed*>(a);
+			put(f->fd, f->head);
+			for (int waited = 0; waited < f->gap_ms; ) {
+				const int step = f->ka_ms > 0 ? f->ka_ms : f->gap_ms;
+				usleep(step * 1000);
+				waited += step;
+				if (f->ka_ms > 0) put(f->fd, "KEEPALIVE\r\n");
+			}
+			put(f->fd, f->tail);
+			return NULL;
+		}
+	};
+
+	// receive `stream` split before its first FILE line, with the gap; returns run_client's result
+	int receive_with_gap(storage_rocksdb* slave, const string& stream, int gap_ms, int ka_ms, int read_timeout_ms, string& cause) {
+		const size_t at = stream.find("FILE ");
+		cut_assert_operator(at, !=, string::npos);
+		char tmpl[] = "tmp_rocksdb_snap_gap_XXXXXX";
+		string staging = mkdtemp(tmpl);
+		serve_pair sp;
+		gap_feed f;
+		f.fd = sp.afd;
+		fcntl(sp.afd, F_SETFL, fcntl(sp.afd, F_GETFL, 0) & ~O_NONBLOCK);
+		f.head = stream.substr(0, at);
+		f.tail = stream.substr(at);
+		f.gap_ms = gap_ms;
+		f.ka_ms = ka_ms;
+		pthread_create(&f.th, NULL, &gap_feed::run, &f);
+		connection_tcp* t = new connection_tcp(sp.cfd, sp.addr);
+		t->set_read_timeout(read_timeout_ms);
+		shared_connection c(t);
+		recv_op* op = new recv_op(c, slave);
+		op->set_receive_dir(staging);
+		const int r = op->_run_client();
+		cause = op->get_failure_cause();
+		sp.close_peer();
+		pthread_join(f.th, NULL);
+		delete op;
+		rm_dir_flat(staging);
+		return r;
+	}
+
+	// a throttled serve (the checksum pass of each file takes a while) to a receiver with a short
+	// read timeout; `keepalive`: whether the requester asked for the lines
+	int throttled_serve_and_receive(storage_rocksdb* m, storage_rocksdb* slave, bool keepalive, string& cause) {
+		serve_pair sp;
+		connection_tcp* st = new connection_tcp(sp.afd, sp.addr);
+		shared_connection sc(st);
+		serve_op* sop = new serve_op(sc, m);
+		sop->ask_extended_header();
+		if (keepalive) sop->ask_keepalive();
+		serve_run sr;
+		sr.op = sop;
+		sr.done = false;
+		sr.result = 0;
+		pthread_create(&sr.th, NULL, &serve_run::run, &sr);
+		char tmpl[] = "tmp_rocksdb_snap_thr_XXXXXX";
+		string staging = mkdtemp(tmpl);
+		connection_tcp* ct = new connection_tcp(sp.cfd, sp.addr);
+		ct->set_read_timeout(1000);
+		shared_connection cc(ct);
+		recv_op* rop = new recv_op(cc, slave);
+		rop->set_receive_dir(staging);
+		const int r = rop->_run_client();
+		cause = rop->get_failure_cause();
+		sp.close_peer();
+		pthread_join(sr.th, NULL);
+		delete rop;
+		delete sop;
+		rm_dir_flat(staging);
+		return r;
+	}
+}
+
+// THE ABORT: the source sends nothing while its (throttled) checksum pass reads a large file, so the
+// receiver's read timeout (30 s in flared, 1 s here) ends the transfer — silently before, with the
+// cause now stated. A node map accepted at that moment was only coincident.
+void test_snapshot_receiver_times_out_when_the_source_is_silent_and_says_why() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 1);
+	int sres = -9;
+	const string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	string cause;
+	cut_assert_equal_int(-1, receive_with_gap(slave, stream, 2500, 0, 1000, cause));
+	cut_assert_operator(cause.find("read timeout"), !=, string::npos);
+	cut_assert_operator(cause.find("waiting for file 1"), !=, string::npos);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the same silent gap with KEEPALIVE lines: the receiver waits it out and completes
+void test_snapshot_receiver_waits_out_a_silent_checksum_pass_on_keepalives() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 1);
+	int sres = -9;
+	const string stream = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	string cause;
+	cut_assert_equal_int(0, receive_with_gap(slave, stream, 2500, 300, 1000, cause));
+	cut_assert_equal_string("", cause.c_str());
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// end to end over the real serve: a 3 MB checkpoint at 1 MB/s takes seconds in each checksum pass, so
+// without keepalives the 1 s receiver timeout ends it (the observed abort); with them it completes
+void test_throttled_snapshot_serve_completes_with_keepalives_and_aborts_without() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(1024);
+	fill_incompressible(m, 3);
+	const int saved = op_repl_snapshot::keepalive_interval_ms;
+	op_repl_snapshot::keepalive_interval_ms = 200;
+	string cause;
+	cut_assert_equal_int(-1, throttled_serve_and_receive(m, slave, false, cause));
+	cut_assert_operator(cause.find("read timeout"), !=, string::npos);
+	cut_assert_equal_int(0, throttled_serve_and_receive(m, slave, true, cause));
+	op_repl_snapshot::keepalive_interval_ms = saved;
 	drop_rocksdb(slave, wal_slave_dir);
 	drop_rocksdb(m, wal_master_dir);
 }
@@ -14542,29 +14688,62 @@ void test_seed_serve_pin_ends_with_the_first_slice_from_cp_seq() {
 
 namespace {
 	// a connection whose Nth write (1-based; writeline counts) fails: a peer that went away part-way through a reply
+	// fails the write number `fail_at` (0 = none), or the write of the line `fail_line` (without its line end; "" = none)
 	struct failing_sstream : public connection_sstream {
 		int		fail_at;
 		int		calls;
-		failing_sstream(const string& in, int at) : connection_sstream(in), fail_at(at), calls(0) { }
+		string	fail_line;
+		bool	line_failed;
+		failing_sstream(const string& in, int at, const string& line = "")
+			: connection_sstream(in), fail_at(at), calls(0), fail_line(line), line_failed(false) { }
+		bool is_fail_line(const char* p, int n) {
+			if (fail_line.empty()) {
+				return false;
+			}
+			string w(p, n);
+			while (!w.empty() && (w[w.size() - 1] == '\n' || w[w.size() - 1] == '\r')) {
+				w.erase(w.size() - 1);
+			}
+			return w == fail_line;
+		}
 		virtual int write(const char* p, int bufsiz, bool buffered = false) {
-			return ++calls == fail_at ? -1 : connection_sstream::write(p, bufsiz, buffered);
+			if (++calls == fail_at) {
+				return -1;
+			}
+			if (is_fail_line(p, bufsiz)) {
+				line_failed = true;
+				return -1;
+			}
+			return connection_sstream::write(p, bufsiz, buffered);
 		}
 		virtual int writeline(const char* p) {
-			return ++calls == fail_at ? -1 : connection_sstream::writeline(p);
+			if (++calls == fail_at) {
+				return -1;
+			}
+			if (is_fail_line(p, strlen(p))) {
+				line_failed = true;
+				return -1;
+			}
+			return connection_sstream::writeline(p);
 		}
 	};
 
-	// one slice request over a connection that fails at write number `fail_at` (0 = none); returns the serve's result
-	int seed_wal_request_failing(storage_rocksdb* s, uint64_t lsn, const string& token, int fail_at, int* writes) {
+	// one slice request over a connection that fails at write number `fail_at` (0 = none) or at the line `fail_line`;
+	// returns the serve's result; *line_failed tells whether the failure was injected at that line
+	int seed_wal_request_failing(storage_rocksdb* s, uint64_t lsn, const string& token, int fail_at, int* writes,
+								 const string& fail_line = "", bool* line_failed = NULL) {
 		char req[512];
 		snprintf(req, sizeof(req), " %llu %s - 10 1048576 seed %s\r\n", (unsigned long long)lsn, s->get_master_id().c_str(), token.c_str());
-		failing_sstream* f = new failing_sstream(req, fail_at);
+		failing_sstream* f = new failing_sstream(req, fail_at, fail_line);
 		shared_connection c(f);
 		seed_wal_op op(c, s);
 		cut_assert_equal_int(0, op._parse_text_server_parameters());
 		const int r = op._run_server();
 		if (writes != NULL) {
 			*writes = f->calls;
+		}
+		if (line_failed != NULL) {
+			*line_failed = f->line_failed;
 		}
 		return r;
 	}
@@ -14580,14 +14759,10 @@ void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
 	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
 	cut_assert_equal_int(0, storage_set_string(m, "after1", "v"));
 	cut_assert_equal_int(0, storage_set_string(m, "after2", "v"));
-	// a clean run counts the writes of one slice (the last one is the END)
-	int writes = 0;
-	seed_wal_request_failing(m, hs.cp_seq + 1, hs.token, 0, &writes);	// not an attach: counts nothing but slices
-	cut_assert_true(writes >= 5, cut_message("writes=%d", writes));	// EPOCH, LSN, BATCH header, body, ..., END
 	const uint64_t slices0 = seed_stats(m).reader_slices;
-	// fail at the first line, in the middle, then at the END
-	// 1 = the EPOCH line, 2 = LSN, 3 = the BATCH header, 4 = the BATCH body, the last = END
-	const int cuts[] = { 1, 2, 3, 4, writes };
+	// fail at the first writes of the reply to the request from cp_seq:
+	// 1 = the EPOCH line, 2 = LSN, 3 = the BATCH header, 4 = the BATCH body
+	const int cuts[] = { 1, 2, 3, 4 };
 	for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
 		const int r = seed_wal_request_failing(m, hs.cp_seq, hs.token, cuts[i], NULL);
 		cut_assert_true(r < 0, cut_message("cut at write %d: result %d", cuts[i], r));
@@ -14596,6 +14771,15 @@ void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
 		cppcut_assert_equal((uint64_t)0, seed_stats(m).reader_attached);
 		cppcut_assert_equal(slices0, seed_stats(m).reader_slices);
 	}
+	// fail at the END line itself (found by its content, not by a write count), and check it was the END that failed
+	bool end_failed = false;
+	const int re = seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL, "END", &end_failed);
+	cut_assert_true(end_failed, cut_message("the END line was not written (result %d)", re));
+	cut_assert_true(re < 0, cut_message("END failed: result %d", re));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->file_deletions_enabled());
+	cppcut_assert_equal((uint64_t)0, seed_stats(m).reader_attached);
+	cppcut_assert_equal(slices0, seed_stats(m).reader_slices);
 	// the retry from the same cp_seq that goes out in full releases, once
 	cut_assert_operator(seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL), >=, 0);
 	cut_assert_equal_int(0, seed_stats(m).pins_held);

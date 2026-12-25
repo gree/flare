@@ -23,8 +23,22 @@ class snapshot_header {
 public:
 	static const char* request_word() { return "hdr=ext"; }
 
-	// true when a word of the request line (after the command) is exactly the request word
+	// the request word that asks the source to send "KEEPALIVE" lines while it is busy before a FILE
+	// header (its checksum pass over a large file is throttled and sends nothing for minutes). The
+	// previous release's sources ignore the word; this release's receivers skip the lines.
+	static const char* keepalive_word() { return "keepalive"; }
+	static const char* keepalive_line() { return "KEEPALIVE\r\n"; }
+
 	static bool request_wants_ext(const std::string& line) {
+		return request_has_word(line, request_word());
+	}
+
+	static bool request_wants_keepalive(const std::string& line) {
+		return request_has_word(line, keepalive_word());
+	}
+
+	// true when a word of the request line (after the command) is exactly `word`
+	static bool request_has_word(const std::string& line, const char* word) {
 		size_t i = 0;
 		bool first = true;		// the command itself is not a word to look at
 		while (i < line.size()) {
@@ -36,7 +50,7 @@ public:
 				j++;
 			}
 			if (j > i) {
-				if (!first && line.compare(i, j - i, request_word()) == 0) {
+				if (!first && line.compare(i, j - i, word) == 0 && strlen(word) == j - i) {
 					return true;
 				}
 				first = false;

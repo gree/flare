@@ -167,8 +167,15 @@ struct fake_server {
 	std::function<bool(int, const string&)>						cut;
 	// a request this returns true for is not even forwarded to the real server
 	std::function<bool(int)>									refuse_connect;
+	// the tokens this stand-in of the serve side registered as live serves (see serve())
+	vector<string>		opened;
 	fake_server(storage_rocksdb* s): src(s), connects(0) { pthread_mutex_init(&this->mu, NULL); }
-	~fake_server() { pthread_mutex_destroy(&this->mu); }
+	~fake_server() {
+		for (size_t i = 0; i < this->opened.size(); i++) {
+			this->src->seed_attach_close(this->opened[i]);
+		}
+		pthread_mutex_destroy(&this->mu);
+	}
 	size_t request_count() {
 		pthread_mutex_lock(&this->mu);
 		const size_t n = this->requests.size();
@@ -185,6 +192,24 @@ struct fake_server {
 	string serve(const string& req) {
 		const size_t sp = req.find(' ');
 		const string params = sp == string::npos ? string("\r\n") : req.substr(sp);
+		// The master answers a reader whose token names no live serve with seed_unknown. These tests serve a WAL
+		// from a bare storage, so the token the reader sends stands for the serve of its seed: registered here, with
+		// the checkpoint sequence the reader names first, as the master does when it serves the snapshot. The attach
+		// pin it takes is released by that first slice (lsn == cp_seq), or at the end of the stand-in.
+		{
+			string tok;
+			const size_t at = params.find(" seed ");
+			if (at != string::npos) {
+				tok = params.substr(at + 6);
+				tok = tok.substr(0, tok.find_first_of(" \r\n"));
+			}
+			if (!tok.empty() && !this->src->seed_attach_known(tok)) {
+				if (this->src->seed_attach_open(tok) == 0) {
+					this->src->seed_attach_set_seq(tok, strtoull(params.c_str(), NULL, 10));
+					this->opened.push_back(tok);
+				}
+			}
+		}
 		shared_connection c(new connection_sstream(params));
 		serving_sync_wal op(c, this->src);
 		if (op._parse_text_server_parameters() != 0) {
@@ -571,16 +596,19 @@ void test_wire_snapshot_header_both_generations() {
 	cut_assert_equal_int(-1, parse_snapshot_header("SNAPSHOT x m 2", h));
 }
 
-void test_old_server_ignores_the_token() {
-	// the real server of today parses the request with the trailing `seed <token>` and answers as without it
+void test_server_answers_a_live_token_as_without_it() {
+	// the real server parses the request with the trailing `seed <token>` and, for a token that names a live serve
+	// (registered by the stand-in), answers as without it
 	fixture f;
 	fixture_open(f, false);
 	write_keys(f, 0, 3);
 	fake_server srv(f.src);
-	const string with = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, "tok"));
+	const string with = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, "0123456789abcdef0123456789abcdef"));
 	const string without = srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, ""));
 	cut_assert_true(with.find("EPOCH ") == 0);
 	cppcut_assert_equal(without, with);
+	// a token that is not 32 hex characters is refused, not ignored
+	cut_assert_true(srv.serve(format_wal_request(f.cp, f.mid, f.epoch, 100, 1 << 20, "tok")).find("SERVER_ERROR seed_token_invalid") == 0);
 }
 // }}}
 

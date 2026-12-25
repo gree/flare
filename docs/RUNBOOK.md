@@ -917,6 +917,30 @@ The integrity check is unchanged: the receiver verifies each file's CRC before i
   disk has room; `rocksdb_snapshot_bwlimit` in `stats` shows the value in force.
 * The same limiter now also governs the snapshot-push sender (cross-cluster seed).
 
+## A seed holds the master's files only until the WAL reader attaches: the attach pin and the serve slots {#seed-attach-pin}
+
+Master side of the concurrent seed (`docs/design-concurrent-seed.md` §4). A receiver that offers a seed token
+(`repl_snapshot <bwlimit> seed <token>`) is served with the **attach pin**: file deletions are held from before the checkpoint
+until the receiver's WAL reader has been served its first slice from the checkpoint sequence (`repl_sync_wal ... seed <token>`
+with `lsn == cp_seq`), or `seed-attach-timeout-ms`, or the serve ends, whichever is first; released exactly once. A request without a
+token (an older receiver, the push, `capture`) keeps the **whole-serve pin** as before. No receiver sends the token in this release.
+
+| option (ini / extra.conf, dynamic) | default | meaning |
+|---|---|---|
+| `rocksdb-snapshot-attach-pin` | `on` | `off` = every serve keeps the whole-serve pin and answers the plain header (the rollback) |
+| `seed-attach-timeout-ms` | 120000 (1..600000) | longest the attach pin is held without the reader attaching; then the pin is released and the serve goes on (the reader, if it comes late, may get `lsn_purged`, never a silent gap) |
+| `rocksdb-snapshot-serve-slots-in-cluster` | 1 (1..16) | attach serves to cluster peers at once; a further one is answered `busy` |
+| `rocksdb-snapshot-serve-slots-external` | 1 (1..16) | the same for external followers (a class of its own: an external seed no longer blocks an in-cluster rebuild) |
+
+A serve that keeps the whole-serve pin takes every slot (it is alone on the node, as before). An attach serve is also admitted only when
+`free >= rocksdb-rebuild-reserve-bytes + sum(checkpoint size of the serves running) + its checkpoint size`; otherwise `SERVER_ERROR busy space`
+(the requester waits and retries as for `busy`). Other answers: `seed_unknown` (a `repl_sync_wal` whose token names no live serve; the reader
+stops and the seed fails closed), `seed_token_invalid` (a token that is not 32 hex characters), `seed_token_in_use`.
+
+Metrics (stats / `flare_node_*`): `snapshot_serve_pin_seconds` (the longest pin held now, else the last one released: alert when it stays above `seed-attach-timeout-ms`),
+`snapshot_serve_slot_busy_total{class="in_cluster|external"}`, `snapshot_serve_space_busy_total`, `seed_attach_timeout_total` (a reader that did not attach in time),
+`seed_attach_open`, and the attached readers `seed_reader_{slices,batches,bytes,attached,unknown}_total`.
+
 ## A planned switch waits up to 60 s: the successor prewarm {#successor-prewarm}
 
 Before V1 of a planned handover (rolling, node move, serving off, node guard) the operator sends `prewarm start 0 60000`

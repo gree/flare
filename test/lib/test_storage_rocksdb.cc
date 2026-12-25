@@ -13875,6 +13875,757 @@ void test_request_latency_during_reload_and_seed_checkpoint() {
 	drop_rocksdb(s, wal_master_dir);
 }
 
+
+// ---------------------------------------------------------------------------
+// CONCURRENT SEED, master side (docs/design-concurrent-seed.md §4, §9.1): the
+// attach registry and its pin, the serve slots by class, the space admission,
+// the wire words, and a serve end to end. "Balanced" is read from RocksDB
+// itself (file_deletions_enabled: its own count of the pins) and from the
+// registry's pin count.
+// ---------------------------------------------------------------------------
+namespace {
+	const char seed_tok[]  = "0123456789abcdef0123456789abcdef";
+	const char seed_tok2[] = "fedcba9876543210fedcba9876543210";
+
+	struct seed_serve_op : public op_repl_snapshot {
+		seed_serve_op(shared_connection c, storage* st) : op_repl_snapshot(c, st) {}
+		using op_repl_snapshot::_run_server;
+		using op_repl_snapshot::_parse_text_server_parameters;
+		void offer_seed(const string& t) { this->_seed_token = t; }
+		const string& token() const { return this->_seed_token; }
+		bool token_bad() const { return this->_seed_token_bad; }
+	};
+
+	struct seed_wal_op : public op_repl_sync_wal {
+		seed_wal_op(shared_connection c, storage* st) : op_repl_sync_wal(c, st) { }
+		using op_repl_sync_wal::_parse_text_server_parameters;
+		using op_repl_sync_wal::_run_server;
+		const string& token() const { return this->_seed_token; }
+		bool token_bad() const { return this->_seed_token_bad; }
+	};
+
+	storage_rocksdb::seed_serve_stats seed_stats(storage_rocksdb* s) {
+		storage_rocksdb::seed_serve_stats st;
+		s->get_seed_serve_stats(st);
+		return st;
+	}
+
+	// one repl_sync_wal request of the attached reader, served from `s`; returns what went on the wire
+	string seed_wal_request(storage_rocksdb* s, uint64_t lsn, const string& token) {
+		char req[512];
+		snprintf(req, sizeof(req), " %llu %s - 10 1048576%s%s\r\n", (unsigned long long)lsn, s->get_master_id().c_str(),
+			token.empty() ? "" : " seed ", token.c_str());
+		shared_connection c(new connection_sstream(req));
+		seed_wal_op op(c, s);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		op._run_server();
+		return static_cast<connection_sstream*>(c.get())->get_output();
+	}
+
+	// the header's cp_seq and the token it carries (has_seed false: the plain header)
+	bool parse_seed_header(const string& line, uint64_t& cp_seq, string& master_id, bool& has_seed, string& token, uint64_t& total) {
+		istringstream in(line);
+		string w;
+		uint64_t nfiles = 0;
+		if (!(in >> w >> cp_seq >> master_id >> nfiles) || w != "SNAPSHOT") {
+			return false;
+		}
+		has_seed = false;
+		string a;
+		if (in >> a && a == "seed") {
+			in >> token >> total;
+			has_seed = true;
+		}
+		return true;
+	}
+}
+
+// the request words: the offer parses, a malformed one is refused, one without the word is as before
+void test_seed_request_parse_snapshot_and_wal() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	{
+		shared_connection c(new connection_sstream(string(" 0 seed ") + seed_tok + "\r\n"));
+		seed_serve_op op(c, m);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_string(seed_tok, op.token().c_str());
+		cut_assert_false(op.token_bad());
+	}
+	{
+		// after the other request words, in any place
+		shared_connection c(new connection_sstream(string(" 0 hdr=ext seed ") + seed_tok2 + "\r\n"));
+		seed_serve_op op(c, m);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_string(seed_tok2, op.token().c_str());
+	}
+	const char* const plain[] = { " 0\r\n", " 0 hdr=ext\r\n", " 32768 capture 60\r\n", " 0 hdr=ext junk more\r\n" };
+	for (size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+		shared_connection c(new connection_sstream(plain[i]));
+		seed_serve_op op(c, m);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_string("", op.token().c_str());
+		cut_assert_false(op.token_bad());
+	}
+	const char* const bad[] = { " 0 seed\r\n", " 0 seed short\r\n", " 0 seed 0123456789abcdef0123456789abcdeg\r\n",
+		" 0 seed 0123456789abcdef0123456789abcdef00\r\n" };
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		shared_connection c(new connection_sstream(bad[i]));
+		seed_serve_op op(c, m);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_string("", op.token().c_str());
+		cut_assert_true(op.token_bad(), cut_message("[%s]", bad[i]));
+		// a malformed token is refused before anything is pinned
+		op._run_server();
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		cut_assert_true(out.find("SERVER_ERROR seed_token_invalid") == 0, cut_message("[%s] -> [%s]", bad[i], out.c_str()));
+	}
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_false(m->is_snapshot_serving());
+	// the reader's request
+	{
+		shared_connection c(new connection_sstream(string(" 7 mid - 10 1048576 seed ") + seed_tok + "\r\n"));
+		seed_wal_op op(c, m);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_string(seed_tok, op.token().c_str());
+		cut_assert_false(op.token_bad());
+	}
+	{
+		shared_connection c(new connection_sstream(" 7 mid - 10 1048576 seed nothex\r\n"));
+		seed_wal_op op(c, m);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_true(op.token_bad());
+		op._run_server();
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		cut_assert_true(out.find("SERVER_ERROR seed_token_invalid") == 0, cut_message("[%s]", out.c_str()));
+	}
+	{
+		// an old-style request, whatever follows it, carries no token
+		shared_connection c(new connection_sstream(" 7 mid - 10 1048576 extra junk\r\n"));
+		seed_wal_op op(c, m);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		cut_assert_equal_string("", op.token().c_str());
+		cut_assert_false(op.token_bad());
+	}
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the attach pin: held from the open, released ONCE by the first slice from cp_seq of the SAME token, not by another
+// lsn or another token; every release is one enable (read from an outer pin that must survive them all)
+void test_seed_attach_releases_on_the_first_slice_from_cp_seq_only() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	uint64_t outer = 0;
+	cut_assert_equal_int(0, m->serve_pin_take(outer));			// the observer: deletions stay off while it holds
+	cut_assert_equal_int(0, m->seed_attach_open(seed_tok));
+	cut_assert_equal_int(2, seed_stats(m).pins_held);
+	cut_assert_equal_int(-1, m->seed_attach_open(seed_tok));	// the token is live: no second serve under it
+	cut_assert_equal_int(2, seed_stats(m).pins_held);
+	cut_assert_true(m->seed_attach_known(seed_tok));
+	cut_assert_false(m->seed_attach_known(seed_tok2));
+	m->seed_attach_set_seq(seed_tok, 100);
+	cut_assert_false(m->seed_attach_served(seed_tok, 99, 1, 10));		// another lsn
+	cut_assert_false(m->seed_attach_served(seed_tok, 101, 1, 10));
+	cut_assert_false(m->seed_attach_served(seed_tok2, 100, 1, 10));		// another token: names no live serve
+	cut_assert_equal_int(2, seed_stats(m).pins_held);
+	cut_assert_true(m->seed_attach_served(seed_tok, 100, 3, 30));		// the first slice from cp_seq
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->seed_attach_served(seed_tok, 100, 1, 10));		// not twice
+	cut_assert_false(m->seed_attach_poll(seed_tok));
+	m->seed_attach_close(seed_tok);
+	m->seed_attach_close(seed_tok);
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->file_deletions_enabled());				// the observer's pin is still there: no extra enable
+	const storage_rocksdb::seed_serve_stats st = seed_stats(m);
+	cppcut_assert_equal((uint64_t)2, st.reader_attached);		// counts every slice from cp_seq (the first and the retry); only the first releases
+	cppcut_assert_equal((uint64_t)4, st.reader_slices);			// the slices of the live token: lsn 99, 101, 100 and 100 again (the other token is no reader)
+	m->serve_pin_drop(outer);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the attach window ends at the timeout (once), and the serve end releases a pin still held (once)
+void test_seed_attach_timeout_and_serve_end_release_once() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	uint64_t outer = 0;
+	cut_assert_equal_int(0, m->serve_pin_take(outer));
+	m->set_seed_attach_timeout_ms(60);
+	cut_assert_equal_int(0, m->seed_attach_open(seed_tok));
+	m->seed_attach_set_seq(seed_tok, 5);
+	cut_assert_false(m->seed_attach_poll(seed_tok));			// inside the window
+	cppcut_assert_equal((uint64_t)0, seed_stats(m).attach_timeouts);
+	usleep(150 * 1000);
+	cut_assert_true(m->seed_attach_poll(seed_tok));
+	cut_assert_false(m->seed_attach_poll(seed_tok));			// once
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	// a slice from cp_seq after the timeout releases nothing more
+	cut_assert_false(m->seed_attach_served(seed_tok, 5, 1, 1));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	m->seed_attach_close(seed_tok);
+	cut_assert_false(m->seed_attach_known(seed_tok));
+	cut_assert_false(m->file_deletions_enabled());				// the observer only
+	// the serve ends before any slice: the close releases
+	cut_assert_equal_int(0, m->seed_attach_open(seed_tok2));
+	cut_assert_equal_int(2, seed_stats(m).pins_held);
+	m->seed_attach_close(seed_tok2);
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);	// not a timeout
+	m->serve_pin_drop(outer);
+	cut_assert_true(m->file_deletions_enabled());
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the slots by class: one per class by default; a whole-pin serve (old receiver, the push) is alone on the node
+void test_seed_serve_slots_by_class() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	string a, b, c, d;
+	uint64_t sa = 0, sb = 0, sc = 0, sd = 0;
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_in_cluster, false));
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));	// same class: busy as today
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_external, false));		// the other class runs at once
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(d, sd, storage_rocksdb::serve_external, false));
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(d, sd));												// a whole-pin serve needs the node empty
+	cut_assert_true(m->is_snapshot_serving());
+	storage_rocksdb::seed_serve_stats st = seed_stats(m);
+	cppcut_assert_equal((uint64_t)2, st.slot_busy[0]);		// the in-cluster refusal and the whole-pin one (class in-cluster by default)
+	cppcut_assert_equal((uint64_t)1, st.slot_busy[1]);
+	cut_assert_equal_int(1, st.serving[0]);
+	cut_assert_equal_int(1, st.serving[1]);
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));	// the slot is back
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(c));
+	cut_assert_false(m->is_snapshot_serving());
+	// a whole-pin serve takes every slot
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, true));
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_external, false));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	// configured sizes
+	m->set_snapshot_serve_slots(2, 1);
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_in_cluster, false));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_in_cluster, false));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
+	cut_assert_false(m->is_snapshot_serving());
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// space admission: free >= floor + sum(S_cp running) + S_cp, else busy (space)
+void test_seed_serve_space_admission() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	const int64_t avail = m->rebuild_space_available();
+	cut_assert_operator(avail, >, 0);
+	const uint64_t unit = static_cast<uint64_t>(avail) / 16 < (64ULL << 20) ? static_cast<uint64_t>(avail) / 16 : (64ULL << 20);
+	if (unit < (8ULL << 20)) {
+		cut_notify("space admission: free space %lld is too small to place the margins", (long long)avail);
+		drop_rocksdb(m, wal_master_dir);
+		return;
+	}
+	m->set_rebuild_reserve_bytes(avail - 4 * (int64_t)unit);
+	string a, b, why;
+	uint64_t sa = 0, sb = 0;
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_in_cluster, false));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_external, false));
+	cut_assert_true(m->snapshot_serve_admit_space(a, unit, why));			// floor + 1u
+	cut_assert_true(m->snapshot_serve_admit_space(b, unit, why));			// floor + 1u (running) + 1u
+	string c;
+	uint64_t sc = 0;
+	m->set_snapshot_serve_slots(2, 1);
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_in_cluster, false));
+	why.clear();
+	cut_assert_false(m->snapshot_serve_admit_space(c, 3 * unit, why));		// floor + 2u + 3u > free
+	cut_assert_false(why.empty());
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).space_busy);
+	cut_assert_true(m->snapshot_serve_admit_space(c, unit, why));			// floor + 2u + 1u fits
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(c));
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the serve end to end over a stream: the token is answered with the capability, the pin is gone at the end, and the
+// slot and the registry are free; an old-style request is answered with the plain header
+void test_seed_serve_header_and_balance() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	cut_assert_equal_int(0, storage_set_string(m, "k", "v"));
+	{
+		shared_connection c(new connection_sstream(""));
+		seed_serve_op op(c, m);
+		op.offer_seed(seed_tok);
+		cut_assert_equal_int(0, op._run_server());
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		const string header = out.substr(0, out.find("\r\n"));
+		uint64_t cp = 0, total = 0;
+		string mid, tok;
+		bool has = false;
+		cut_assert_true(parse_seed_header(header, cp, mid, has, tok, total), cut_message("[%s]", header.c_str()));
+		cut_assert_true(has, cut_message("[%s]", header.c_str()));
+		cut_assert_equal_string(seed_tok, tok.c_str());
+		cut_assert_operator(total, >, (uint64_t)0);
+		cut_assert_equal_string(m->get_master_id().c_str(), mid.c_str());
+		cut_assert_true(out.size() >= 5 && out.compare(out.size() - 5, 5, "END\r\n") == 0);
+	}
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(m->seed_attach_known(seed_tok));
+	cut_assert_false(m->is_snapshot_serving());
+	cut_assert_equal_int(0, count_serve_dirs(wal_master_dir));
+	{
+		shared_connection c(new connection_sstream(""));
+		seed_serve_op op(c, m);		// no token: as before
+		cut_assert_equal_int(0, op._run_server());
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		const string header = out.substr(0, out.find("\r\n"));
+		uint64_t cp = 0, total = 0;
+		string mid, tok;
+		bool has = true;
+		cut_assert_true(parse_seed_header(header, cp, mid, has, tok, total));
+		cut_assert_false(has, cut_message("an old-style request is answered with the plain header: [%s]", header.c_str()));
+		cut_assert_equal_int(0, (int)header.compare(0, 9, "SNAPSHOT "));
+		cut_assert_equal_int(-1, (int)header.find("seed"));
+	}
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	drop_rocksdb(m, wal_master_dir);
+}
+
+namespace {
+	// a serve to a receiver that read the header and then stops reading: it stays up until the peer goes
+	// reads and drops everything a serve sends to fd until the peer is closed
+	struct stream_drainer {
+		int			fd;
+		pthread_t	th;
+		bool		started;
+		stream_drainer(): fd(-1), started(false) {}
+		void start(int f) {
+			fd = f;
+			cut_assert_equal_int(0, pthread_create(&th, NULL, &stream_drainer::run, this));
+			started = true;
+		}
+		static void* run(void* a) {
+			stream_drainer* self = static_cast<stream_drainer*>(a);
+			char buf[65536];
+			for (;;) {
+				ssize_t n = read(self->fd, buf, sizeof(buf));
+				if (n <= 0 && !(n < 0 && errno == EINTR)) {
+					break;
+				}
+			}
+			return NULL;
+		}
+		void join() {
+			if (started) {
+				pthread_join(th, NULL);
+				started = false;
+			}
+		}
+		~stream_drainer() { join(); }
+	};
+
+	struct held_serve {
+		serve_pair		sp;
+		seed_serve_op*	op;
+		serve_run		sr;
+		string			header;
+		uint64_t		cp_seq;
+		bool			has_seed;
+		string			token;
+		uint64_t		total;
+		string			master_id;
+		bool			started;
+		held_serve(): op(NULL), cp_seq(0), has_seed(false), total(0), started(false) {}
+		void start(storage_rocksdb* m, const string& offer) {
+			signal(SIGPIPE, SIG_IGN);		// as flared: a write to a peer that went away is an error, not a signal
+			connection_tcp* t = new connection_tcp(sp.afd, sp.addr);
+			shared_connection c(t);
+			op = new seed_serve_op(c, m);
+			if (!offer.empty()) {
+				op->offer_seed(offer);
+			}
+			sr.done = false;
+			sr.result = 0;
+			cut_assert_equal_int(0, pthread_create(&sr.th, NULL, &held_serve::run, this));
+			started = true;
+			header = read_line_fd(sp.cfd);
+			parse_seed_header(header, cp_seq, master_id, has_seed, token, total);
+		}
+		static void* run(void* a) {
+			held_serve* self = static_cast<held_serve*>(a);
+			self->sr.result = self->op->_run_server();
+			self->sr.done = true;
+			return NULL;
+		}
+		void finish() {
+			if (started) {
+				sp.close_peer();
+				pthread_join(sr.th, NULL);
+				started = false;
+			}
+			delete op;
+			op = NULL;
+		}
+		~held_serve() { finish(); }
+	};
+}
+
+// the whole life of an attach serve: pinned while the reader has not attached; a slice of another token or another
+// lsn does not release; the first slice from cp_seq does, while the serve goes on; the serve end then releases nothing
+// more; the WAL range after cp_seq is served from cp_seq + 1
+void test_seed_serve_pin_ends_with_the_first_slice_from_cp_seq() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 6);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
+	cut_assert_equal_string(seed_tok, hs.token.c_str());
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->file_deletions_enabled());
+	// writes after cp_seq
+	cut_assert_equal_int(0, storage_set_string(m, "after1", "v"));
+	cut_assert_equal_int(0, storage_set_string(m, "after2", "v"));
+	// the reader of ANOTHER token: seed_unknown, counted, nothing released
+	string out = seed_wal_request(m, hs.cp_seq, seed_tok2);
+	cut_assert_true(out.find("SERVER_ERROR seed_unknown") == 0, cut_message("[%s]", out.c_str()));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).reader_unknown);
+	// a slice of the right token from ANOTHER lsn (a position the serve did not name): served, not an attach
+	out = seed_wal_request(m, hs.cp_seq + 1, hs.token);
+	cut_assert_true(out.find("END") != string::npos, cut_message("[%s]", out.c_str()));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->file_deletions_enabled());
+	// the first slice from cp_seq: the WAL after it starts at cp_seq + 1, and the pin ends
+	out = seed_wal_request(m, hs.cp_seq, hs.token);
+	const vector<uint64_t> lsns = served_lsns(out);
+	cut_assert_false(lsns.empty(), cut_message("[%s]", out.c_str()));
+	cppcut_assert_equal(hs.cp_seq + 1, lsns.front());
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(hs.sr.done);				// the serve itself goes on streaming
+	cut_assert_true(m->seed_attach_known(hs.token));
+	// a second slice from cp_seq (a retry) releases nothing more
+	seed_wal_request(m, hs.cp_seq, hs.token);
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	// the receiver goes away: the serve ends, the entry is closed, the slot is free
+	hs.finish();
+	cut_assert_false(m->seed_attach_known(hs.token));
+	cut_assert_false(m->is_snapshot_serving());
+	cut_assert_equal_int(0, count_serve_dirs(wal_master_dir));
+	cut_assert_true(m->file_deletions_enabled());
+	// the same token is a token like any other once its serve is gone
+	out = seed_wal_request(m, hs.cp_seq, hs.token);
+	cut_assert_true(out.find("SERVER_ERROR seed_unknown") == 0);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+namespace {
+	// a connection whose Nth write (1-based; writeline counts) fails: a peer that went away part-way through a reply
+	// fails the write number `fail_at` (0 = none), or the write of the line `fail_line` (without its line end; "" = none)
+	struct failing_sstream : public connection_sstream {
+		int		fail_at;
+		int		calls;
+		string	fail_line;
+		bool	line_failed;
+		failing_sstream(const string& in, int at, const string& line = "")
+			: connection_sstream(in), fail_at(at), calls(0), fail_line(line), line_failed(false) { }
+		bool is_fail_line(const char* p, int n) {
+			if (fail_line.empty()) {
+				return false;
+			}
+			string w(p, n);
+			while (!w.empty() && (w[w.size() - 1] == '\n' || w[w.size() - 1] == '\r')) {
+				w.erase(w.size() - 1);
+			}
+			return w == fail_line;
+		}
+		virtual int write(const char* p, int bufsiz, bool buffered = false) {
+			if (++calls == fail_at) {
+				return -1;
+			}
+			if (is_fail_line(p, bufsiz)) {
+				line_failed = true;
+				return -1;
+			}
+			return connection_sstream::write(p, bufsiz, buffered);
+		}
+		virtual int writeline(const char* p) {
+			if (++calls == fail_at) {
+				return -1;
+			}
+			if (is_fail_line(p, strlen(p))) {
+				line_failed = true;
+				return -1;
+			}
+			return connection_sstream::writeline(p);
+		}
+	};
+
+	// one slice request over a connection that fails at write number `fail_at` (0 = none) or at the line `fail_line`;
+	// returns the serve's result; *line_failed tells whether the failure was injected at that line
+	int seed_wal_request_failing(storage_rocksdb* s, uint64_t lsn, const string& token, int fail_at, int* writes,
+								 const string& fail_line = "", bool* line_failed = NULL) {
+		char req[512];
+		snprintf(req, sizeof(req), " %llu %s - 10 1048576 seed %s\r\n", (unsigned long long)lsn, s->get_master_id().c_str(), token.c_str());
+		failing_sstream* f = new failing_sstream(req, fail_at, fail_line);
+		shared_connection c(f);
+		seed_wal_op op(c, s);
+		cut_assert_equal_int(0, op._parse_text_server_parameters());
+		const int r = op._run_server();
+		if (writes != NULL) {
+			*writes = f->calls;
+		}
+		if (line_failed != NULL) {
+			*line_failed = f->line_failed;
+		}
+		return r;
+	}
+}
+
+// a slice cut short (a send fails in the middle, or the END does not go out) neither counts nor releases the attach
+// pin: the WAL stays until a retry from the same cp_seq is served completely, and that one releases exactly once
+void test_seed_serve_incomplete_slice_keeps_the_pin_until_a_complete_retry() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 6);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
+	cut_assert_equal_int(0, storage_set_string(m, "after1", "v"));
+	cut_assert_equal_int(0, storage_set_string(m, "after2", "v"));
+	const uint64_t slices0 = seed_stats(m).reader_slices;
+	// fail at the first writes of the reply to the request from cp_seq:
+	// 1 = the EPOCH line, 2 = LSN, 3 = the BATCH header, 4 = the BATCH body
+	const int cuts[] = { 1, 2, 3, 4 };
+	for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
+		const int r = seed_wal_request_failing(m, hs.cp_seq, hs.token, cuts[i], NULL);
+		cut_assert_true(r < 0, cut_message("cut at write %d: result %d", cuts[i], r));
+		cut_assert_equal_int(1, seed_stats(m).pins_held);
+		cut_assert_false(m->file_deletions_enabled());
+		cppcut_assert_equal((uint64_t)0, seed_stats(m).reader_attached);
+		cppcut_assert_equal(slices0, seed_stats(m).reader_slices);
+	}
+	// fail at the END line itself (found by its content, not by a write count), and check it was the END that failed
+	bool end_failed = false;
+	const int re = seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL, "END", &end_failed);
+	cut_assert_true(end_failed, cut_message("the END line was not written (result %d)", re));
+	cut_assert_true(re < 0, cut_message("END failed: result %d", re));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->file_deletions_enabled());
+	cppcut_assert_equal((uint64_t)0, seed_stats(m).reader_attached);
+	cppcut_assert_equal(slices0, seed_stats(m).reader_slices);
+	// the retry from the same cp_seq that goes out in full releases, once
+	cut_assert_operator(seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL), >=, 0);
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).reader_attached);
+	cppcut_assert_equal(slices0 + 1, seed_stats(m).reader_slices);
+	seed_wal_request_failing(m, hs.cp_seq, hs.token, 0, NULL);		// a further complete slice is counted, releases nothing more
+	cppcut_assert_equal((uint64_t)2, seed_stats(m).reader_attached);
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	hs.finish();
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the client disconnects before any slice: the pin is released at the serve end, exactly once
+void test_seed_serve_pin_released_when_the_client_goes_away() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 6);
+	uint64_t outer = 0;
+	cut_assert_equal_int(0, m->serve_pin_take(outer));
+	const int saved = op_repl_snapshot::reseed_progress_timeout_ms;
+	op_repl_snapshot::reseed_progress_timeout_ms = 1500;
+	{
+		held_serve hs;
+		hs.start(m, seed_tok);
+		cut_assert_true(hs.has_seed);
+		cut_assert_equal_int(2, seed_stats(m).pins_held);
+		hs.finish();			// the client goes away
+	}
+	op_repl_snapshot::reseed_progress_timeout_ms = saved;
+	cut_assert_equal_int(1, seed_stats(m).pins_held);			// the observer's only
+	cut_assert_false(m->file_deletions_enabled());				// and no enable too many: the observer's pin still holds
+	cut_assert_false(m->seed_attach_known(seed_tok));
+	cut_assert_false(m->is_snapshot_serving());
+	m->serve_pin_drop(outer);
+	cut_assert_true(m->file_deletions_enabled());
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the attach window of a running serve times out; the serve goes on
+void test_seed_serve_attach_timeout_releases_while_the_serve_goes_on() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 6);
+	m->set_seed_attach_timeout_ms(200);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	// the serve polls the window as it streams: a reader that reads on lets it run
+	const uint64_t t0 = serve_mono_ms();
+	char buf[65536];
+	while (seed_stats(m).pins_held > 0 && serve_mono_ms() - t0 < 15000) {
+		if (::recv(hs.sp.cfd, buf, sizeof(buf), MSG_DONTWAIT) <= 0) {
+			usleep(20 * 1000);
+		}
+	}
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	cut_assert_true(m->file_deletions_enabled());
+	hs.finish();
+	cut_assert_true(m->file_deletions_enabled());
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// a low bandwidth limit makes the CRC pass of one file last seconds, with no send in it: the attach window still ends
+// on time INSIDE the pass (not after it), once; the serve goes on, and its end releases nothing more
+void test_seed_serve_attach_timeout_ends_inside_a_bandwidth_limited_crc_pass() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 4);
+	m->set_snapshot_bwlimit(1024);				// ~1 MB/s: the CRC pass of the 4 MB lasts ~4 s
+	m->set_seed_attach_timeout_ms(300);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_true(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	// the receiver reads (and drops) the stream, so the serve never waits on a full socket: what this test
+	// times is the bandwidth-limited CRC pass alone (a send blocked on a receiver that does not read is
+	// bounded by the write progress timeout, not by this window)
+	stream_drainer dr;
+	dr.start(hs.sp.cfd);
+	const uint64_t t0 = serve_mono_ms();
+	while (seed_stats(m).pins_held > 0 && serve_mono_ms() - t0 < 15000) {
+		usleep(20 * 1000);
+	}
+	const uint64_t took = serve_mono_ms() - t0;
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_operator(took, <, (uint64_t)2500, cut_message("released after %llu ms: not inside the CRC pass", (unsigned long long)took));
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(hs.sr.done);				// the transfer goes on
+	cut_assert_true(m->seed_attach_known(hs.token));
+	usleep(1200 * 1000);						// further polls of the pass release nothing more
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	::shutdown(hs.sp.cfd, SHUT_RDWR);			// wakes the drainer's read (a close alone does not)
+	dr.join();
+	hs.finish();
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).attach_timeouts);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(m->seed_attach_known(hs.token));
+	m->set_snapshot_bwlimit(0);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// rocksdb-snapshot-attach-pin = off: a request with a token keeps the whole-serve pin and is answered with the plain
+// header; the token names no serve
+void test_seed_serve_attach_pin_off_keeps_the_whole_serve_pin() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 6);
+	m->set_snapshot_attach_pin(false);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_false(hs.has_seed, cut_message("[%s]", hs.header.c_str()));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);
+	cut_assert_false(m->file_deletions_enabled());
+	const string out = seed_wal_request(m, hs.cp_seq, seed_tok);
+	cut_assert_true(out.find("SERVER_ERROR seed_unknown") == 0, cut_message("[%s]", out.c_str()));
+	cut_assert_equal_int(1, seed_stats(m).pins_held);				// still the whole-serve pin
+	cut_assert_false(m->file_deletions_enabled());
+	hs.finish();
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(m->is_snapshot_serving());
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// slots at the op: a second serve of the same class is answered busy (the pin it took is given back); a serve that
+// keeps the whole-serve pin is alone on the node; a serve that does not fit the space is answered busy space
+void test_seed_serve_busy_and_space_replies() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 6);
+	held_serve hs;
+	hs.start(m, seed_tok);
+	cut_assert_true(hs.has_seed);
+	{
+		shared_connection c(new connection_sstream(""));
+		seed_serve_op op(c, m);
+		op.offer_seed(seed_tok2);
+		op._run_server();
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		cut_assert_true(out.find("SERVER_ERROR busy") == 0, cut_message("[%s]", out.c_str()));
+	}
+	{
+		shared_connection c(new connection_sstream(""));
+		seed_serve_op op(c, m);			// an old receiver: needs the node empty
+		op._run_server();
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		cut_assert_true(out.find("SERVER_ERROR busy") == 0, cut_message("[%s]", out.c_str()));
+	}
+	cut_assert_equal_int(1, seed_stats(m).pins_held);			// only the running serve's: the refused ones gave theirs back
+	cut_assert_false(m->seed_attach_known(seed_tok2));
+	hs.finish();
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	// space
+	m->set_rebuild_reserve_bytes(m->rebuild_space_available() + (1LL << 40));
+	{
+		shared_connection c(new connection_sstream(""));
+		seed_serve_op op(c, m);
+		op.offer_seed(seed_tok);
+		op._run_server();
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		cut_assert_true(out.find("SERVER_ERROR busy space") == 0, cut_message("[%s]", out.c_str()));
+	}
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(m->is_snapshot_serving());
+	cut_assert_false(m->seed_attach_known(seed_tok));
+	cut_assert_equal_int(0, count_serve_dirs(wal_master_dir));
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).space_busy);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// A WAL range after cp_seq is kept while the attach pin is held, and may be purged after the release: the reader then
+// gets lsn_purged (never a slice that starts above its position)
+void test_seed_wal_after_cp_seq_is_kept_while_pinned_and_lsn_purged_after() {
+	const char dir[] = "tmp_rocksdb_seed_attach_purge";
+	storage_rocksdb* s = make_small_wal(dir);
+	cut_assert_equal_int(0, s->open());
+	cut_assert_equal_int(0, storage_set_string(s, "base", "v"));
+	cut_assert_equal_int(0, s->seed_attach_open(seed_tok));
+	string cp;
+	uint64_t cp_seq = 0;
+	cut_assert_equal_int(0, s->create_snapshot_checkpoint(cp, cp_seq, storage_rocksdb::serve_external, false));
+	s->seed_attach_set_seq(seed_tok, cp_seq);
+	fill_and_archive(s, "pa");
+	fill_and_archive(s, "pb");
+	sleep(3);		// past the 1 s TTL and the 1 MB cap: unpinned, the archive would go
+	cut_assert_true(serves_from(s, cp_seq), cut_message("the WAL after cp_seq is purged while the attach pin is held"));
+	{
+		const string out = seed_wal_request(s, cp_seq, seed_tok);
+		const vector<uint64_t> l = served_lsns(out);
+		cut_assert_false(l.empty(), cut_message("[%s]", out.substr(0, 200).c_str()));
+		cppcut_assert_equal(cp_seq + 1, l.front());
+	}
+	// the first slice from cp_seq released the pin (it is the one just served): the range may now go. The purge of
+	// the archive by the TTL runs at the open (as in test_wal_pin_open_control_purges_archived_wal)
+	cut_assert_equal_int(0, seed_stats(s).pins_held);
+	cut_assert_true(s->file_deletions_enabled());
+	s->remove_snapshot_checkpoint(cp);
+	s->seed_attach_close(seed_tok);
+	s->close();
+	sleep(3);
+	cut_assert_equal_int(0, s->open());
+	cut_assert_false(serves_from(s, cp_seq), cut_message("the range after cp_seq was still served after the release, the TTL and a reopen"));
+	const string purged = seed_wal_request(s, cp_seq, "");
+	cut_assert_true(purged.find("SERVER_ERROR lsn_purged") != string::npos, cut_message("[%s]", purged.substr(0, 200).c_str()));
+	const vector<uint64_t> after = served_lsns(purged);
+	cut_assert_true(after.empty());		// no slice, so no silent gap
+	s->close();
+	delete s;
+	cut_remove_path(dir, NULL);
+}
+
+
 	void teardown()
 	{
 		release_leftover_handles();		// before the directories go: see open_handles()

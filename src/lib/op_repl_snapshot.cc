@@ -69,6 +69,7 @@ op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
 		_busy(false),
 		_capture(false),
 		_want_ext_header(false),
+		_seed_token_bad(false),
 		_capture_deadline_sec(kCaptureMaxDeadlineSec) {
 }
 
@@ -112,6 +113,15 @@ int op_repl_snapshot::_parse_text_server_parameters() {
 	// Optional, anywhere after the bandwidth: "hdr=ext" — the requester reads the extra header
 	// words (see snapshot_header.h); without it the header is the previous release's.
 	this->_want_ext_header = snapshot_header::request_wants_ext(string("repl_snapshot ") + p);
+	// Optional: "seed <token>" — the receiver's offer of a concurrent seed (snapshot_header.h). A request with a
+	// malformed token is refused in _run_server; one without the word is served exactly as before.
+	{
+		const int f = snapshot_header::find_seed_token(string(p), this->_seed_token);
+		this->_seed_token_bad = f < 0;
+		if (f <= 0) {
+			this->_seed_token.clear();
+		}
+	}
 	char w[BUFSIZ];
 	cur += tok::next(cur, w, sizeof(w));
 	if (strcmp(w, "capture") == 0) {
@@ -149,6 +159,11 @@ int op_repl_snapshot::_run_server() {
 	if (rdb->is_restored_unverified()) {
 		log_warning("repl_snapshot refused: this copy is an unverified RESTORED copy", 0);
 		return this->_send_result(result_server_error, "restored_unverified");
+	}
+	// "seed" offered with a missing or malformed token: refused before anything is pinned or counted
+	if (this->_seed_token_bad) {
+		log_warning("repl_snapshot refused: malformed seed token", 0);
+		return this->_send_result(result_server_error, "seed_token_invalid");
 	}
 
 	// EXTERNAL FOLLOWER caps (external-follower-* options). Only a peer listed
@@ -238,21 +253,74 @@ int op_repl_snapshot::_run_server() {
 	string cp_path;
 	uint64_t cp_seq = 0;
 	uint64_t capture_deadline_ms = 0;
-	// PIN file deletions for the whole serve: the receiver's follow-up WAL
-	// catch-up needs the range (cp_seq, now] to still exist on THIS node when
-	// the transfer finishes; without the pin a small wal-ttl/size cap can
-	// purge it mid-stream on large transfers (unpinned in every exit path).
-	if (rdb->disable_file_deletions() < 0) {
+	// The pin on file deletions: the receiver's follow-up WAL catch-up needs the range (cp_seq, now] to still exist
+	// on THIS node. A request that offers "seed <token>" (and a node with rocksdb-snapshot-attach-pin on) is served
+	// with the ATTACH pin: held until the receiver's WAL reader has been served its first slice from cp_seq (or
+	// seed-attach-timeout-ms, or the serve ends); every other request keeps the whole-serve pin (unpinned in every
+	// exit path). One guard object releases it, exactly once, whatever the exit.
+	struct pin_guard {
+		storage_rocksdb*	rdb;
+		string				token;			// attach pin (non-empty) or the whole-serve pin (empty)
+		bool				held;
+		uint64_t			started_ms;
+		pin_guard(storage_rocksdb* r): rdb(r), held(false), started_ms(0) {}
+		int hold_whole() {
+			if (rdb->serve_pin_take(started_ms) < 0) {
+				return -1;
+			}
+			held = true;
+			return 0;
+		}
+		int hold_attach(const string& t) {
+			const int r = rdb->seed_attach_open(t);
+			if (r == 0) {
+				token = t;
+				held = true;
+			}
+			return r;
+		}
+		void poll() {
+			if (held && !token.empty()) {
+				rdb->seed_attach_poll(token);
+			}
+		}
+		void release() {
+			if (!held) {
+				return;
+			}
+			held = false;
+			if (!token.empty()) {
+				rdb->seed_attach_close(token);
+			} else {
+				rdb->serve_pin_drop(started_ms);
+			}
+		}
+		~pin_guard() { release(); }
+	} pin(rdb);
+	const bool attach = !this->_capture && !this->_seed_token.empty() && rdb->get_snapshot_attach_pin();
+	if (attach) {
+		const int pr = pin.hold_attach(this->_seed_token);
+		if (pr == -1) {
+			log_warning("repl_snapshot refused: the seed token is already serving", 0);
+			return this->_send_result(result_server_error, "seed_token_in_use");
+		}
+		if (pr < 0) {
+			return this->_send_result(result_server_error, "pin_failed");
+		}
+	} else if (pin.hold_whole() < 0) {
 		return this->_send_result(result_server_error, "pin_failed");
 	}
-	const int cr = rdb->create_snapshot_checkpoint(cp_path, cp_seq);
+	const int cr = rdb->create_snapshot_checkpoint(cp_path, cp_seq, ext ? storage_rocksdb::serve_external : storage_rocksdb::serve_in_cluster, !attach);
 	if (cr < 0) {
-		rdb->enable_file_deletions();
+		pin.release();
 		if (this->_capture) {
 			rdb->note_capture(1, cr == -2 ? "busy" : "checkpoint_failed");
 		}
-		// one serve per source (design §5): the requester waits and retries
+		// one serve per class (design §5, docs/design-concurrent-seed.md §4.2): the requester waits and retries
 		return this->_send_result(result_server_error, cr == -2 ? "busy" : "checkpoint_failed");
+	}
+	if (attach) {
+		rdb->seed_attach_set_seq(this->_seed_token, cp_seq);
 	}
 	if (ctcp != NULL) {
 		// from here every write is bounded: a peer that stays connected but
@@ -289,7 +357,7 @@ int op_repl_snapshot::_run_server() {
 	DIR* d = opendir(cp_path.c_str());
 	if (d == NULL) {
 		rdb->remove_snapshot_checkpoint(cp_path);
-		rdb->enable_file_deletions();
+		pin.release();
 		return this->_send_result(result_server_error, "checkpoint_unreadable");
 	}
 	struct dirent* ent;
@@ -325,6 +393,9 @@ int op_repl_snapshot::_run_server() {
 		int					sock;
 		uint64_t			deadline_ms;
 		const char*			why;
+		// the attach pin's window must end inside the CRC pass too: it is bandwidth-limited and can run for
+		// as long as the file takes, with no write (and so no poll of the send loop) in between
+		pin_guard*			pin;
 		static uint64_t now_ms() {
 			struct timespec t;
 			clock_gettime(CLOCK_MONOTONIC, &t);
@@ -334,6 +405,9 @@ int op_repl_snapshot::_run_server() {
 			crc_progress* self = static_cast<crc_progress*>(ctx);
 			self->guard->checked = self->base + pass_bytes;
 			self->guard->report(false);
+			if (self->pin != NULL) {
+				self->pin->poll();
+			}
 			if (!self->bounded) {
 				return true;
 			}
@@ -361,16 +435,27 @@ int op_repl_snapshot::_run_server() {
 	for (size_t i = 0; i < files.size(); i++) {
 		total_bytes += files[i].second;
 	}
+	if (attach) {
+		// space admission (docs/design-concurrent-seed.md §4.2): the serve's own checkpoint and those of the serves
+		// running must fit above the floor, else busy (reason space)
+		string why;
+		if (!rdb->snapshot_serve_admit_space(cp_path, total_bytes, why)) {
+			log_warning("snapshot serve refused (busy, space): %s", why.c_str());
+			rdb->remove_snapshot_checkpoint(cp_path);
+			pin.release();
+			return this->_send_result(result_server_error, "busy space");
+		}
+	}
 	if (ext) {
 		efr.snapshot_offer(ext_peer, total_bytes);
 	}
 	// counts=/total= only for a requester that asked (hdr=ext): the previous release's receivers
 	// and tools read a strict 4- or 5-word header (snapshot_header.h)
 	snprintf(line, sizeof(line), "%s", snapshot_header::format(cp_seq, rdb->get_master_id(), files.size(), this->_capture,
-		this->_want_ext_header, counts_present, cp_count, total_bytes).c_str());
+		this->_want_ext_header, counts_present, cp_count, total_bytes, attach ? this->_seed_token : string()).c_str());
 	if (this->_connection->write(line, strlen(line)) < 0) {
 		rdb->remove_snapshot_checkpoint(cp_path);
-		rdb->enable_file_deletions();
+		pin.release();
 		if (this->_capture) {
 			rdb->note_capture(2, write_fail::why(ctcp));
 		} else {
@@ -428,6 +513,7 @@ int op_repl_snapshot::_run_server() {
 			r = -1;
 			break;
 		}
+		pin.poll();
 		crc_progress prog;
 		prog.guard = &ext_guard;
 		prog.base = ext_guard.checked;
@@ -435,6 +521,7 @@ int op_repl_snapshot::_run_server() {
 		prog.sock = ctcp != NULL ? ctcp->get_sock() : -1;
 		prog.deadline_ms = capture_deadline_ms;
 		prog.why = NULL;
+		prog.pin = &pin;
 		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
 			if (prog.why != NULL) {
 				abort_why = prog.why;
@@ -471,6 +558,7 @@ int op_repl_snapshot::_run_server() {
 				break;
 			}
 			sent += got;
+			pin.poll();
 			ext_guard.bytes += got;
 			ext_guard.report(false);
 			if (this->_capture) {
@@ -497,7 +585,7 @@ int op_repl_snapshot::_run_server() {
 
 	rdb->peaks_sample(true, true);
 	rdb->remove_snapshot_checkpoint(cp_path);
-	rdb->enable_file_deletions();
+	pin.release();
 
 	if (r < 0) {
 		// The stream is torn mid-file; the peer detects the short read and

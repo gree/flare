@@ -495,6 +495,10 @@ int flared::startup(int argc, char **argv) {
 			rdb->set_rebuild_reserve_bytes(ini_option_object().get_rocksdb_rebuild_reserve_bytes());
 			rdb->set_snapshot_bwlimit(
 				ini_option_object().get_rocksdb_snapshot_bwlimit());
+			rdb->set_snapshot_attach_pin(ini_option_object().is_rocksdb_snapshot_attach_pin());
+			rdb->set_snapshot_serve_slots(ini_option_object().get_rocksdb_snapshot_serve_slots_in_cluster(),
+				ini_option_object().get_rocksdb_snapshot_serve_slots_external());
+			rdb->set_seed_attach_timeout_ms(ini_option_object().get_seed_attach_timeout_ms());
 			this->_storage = rdb;
 		}
 		break;
@@ -810,6 +814,10 @@ int flared::reload() {
 		rdb->set_rebuild_reserve_bytes(ini_option_object().get_rocksdb_rebuild_reserve_bytes());
 		rdb->set_snapshot_bwlimit(
 			ini_option_object().get_rocksdb_snapshot_bwlimit());
+		rdb->set_snapshot_attach_pin(ini_option_object().is_rocksdb_snapshot_attach_pin());
+		rdb->set_snapshot_serve_slots(ini_option_object().get_rocksdb_snapshot_serve_slots_in_cluster(),
+			ini_option_object().get_rocksdb_snapshot_serve_slots_external());
+		rdb->set_seed_attach_timeout_ms(ini_option_object().get_seed_attach_timeout_ms());
 	}
 #endif
 

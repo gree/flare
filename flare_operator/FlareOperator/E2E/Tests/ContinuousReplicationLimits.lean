@@ -5097,7 +5097,7 @@ def copyRetentionSuite : TestSuite := {
               if ((← c.statNat (← ip p) "rocksdb_staged_switched").getD 0) == 0 then ok := false
             let (m2, ss) ← c.p0Roles
             return ok && m2 == some m && ss.length == 2
-          let busy ← c.countSince m since "another snapshot is being served from this node (busy)"
+          let busy ← c.countSince m since "another snapshot is being served from this node (busy"  -- PR1 appends ", class=..." to the text: match the prefix
           let waited := (← c.countSince a since "busy): waiting, no dump instead") + (← c.countSince b since "busy): waiting, no dump instead")
           let serveLeft ← c.dataDirCount m "snapshot.serve."
           let reaped ← waitForCondition "each replica's retained old copy is deleted" 180 do

@@ -813,16 +813,18 @@ struct seed_wal_spool::impl {
 	}
 	// The master's serve ends (and with it the token's registry entry) as soon as its last snapshot byte is sent, while this
 	// reader goes on: through the receiver's verification, the commit and the replay. A refusal `seed_unknown` after the reader
-	// was attached (a slice was served) is that end, not a fault: the reader stops without failing, what it holds is durable
-	// (flushed on the way out), and the follower continues from the cursor with the ordinary identity and purge checks. Before
-	// the first slice it still fails closed (the attach never happened, so nothing guarantees the WAL from cp_seq).
-	// true = the attempt ends quietly. The mutex is held by the caller.
+	// was attached (a slice was served) is that end, not a fault: the attach pin was released at the first slice, so the token
+	// only labelled the reader. The reader switches to plain requests (no token) from its current position and goes on until
+	// the owner stops it; the identity it pinned (epoch, master_id, incarnation) stays required and lsn_purged etc. still fail
+	// closed. Before the first slice it fails closed (the attach never happened, so nothing guarantees the WAL from cp_seq),
+	// and a seed_unknown to a request that already carried no token is a fault.
+	// true = the reader goes on (the caller retries the same position). The mutex is held by the caller.
 	bool serve_over_locked(const string& r) {
-		if (r != kReasonSeedUnknown || this->slices == 0) {
+		if (r != kReasonSeedUnknown || this->slices == 0 || this->serve_ended) {
 			return false;
 		}
 		this->serve_ended = true;
-		log_notice("seed spool: the source's serve has ended (the token is no longer known): the reader stops at %llu",
+		log_notice("seed spool: the source's serve has ended (the token is no longer known): the reader continues with plain requests from %llu",
 			(unsigned long long)this->head);
 		return true;
 	}
@@ -1040,7 +1042,10 @@ slice seed_wal_spool::impl::exchange(uint64_t from, uint64_t max_batches, uint64
 	pthread_mutex_lock(&this->mu);
 	id = this->id;
 	pthread_mutex_unlock(&this->mu);
-	const string req = format_wal_request(from, id.master_id, id.epoch, max_batches, max_bytes, this->cfg.token);
+	pthread_mutex_lock(&this->mu);
+	const string tok = this->serve_ended ? string() : this->cfg.token;
+	pthread_mutex_unlock(&this->mu);
+	const string req = format_wal_request(from, id.master_id, id.epoch, max_batches, max_bytes, tok);
 	// a borrowed connection (the dial control connection) carries one request/response at a time, shared with the
 	// caller's own requests: the caller's lock spans the write and the whole reply
 	if (this->cfg.exchange_lock) {
@@ -1167,18 +1172,10 @@ void seed_wal_spool::impl::run() {
 				slice p = this->exchange(from, 1, 1);
 				pthread_mutex_lock(&this->mu);
 				this->probes++;
-				bool over = false;
-				if (p.st == slice::abort_attempt) {
-					if (this->serve_over_locked(p.reason)) {
-						over = true;
-					} else {
-						this->fail_locked(p.reason);
-					}
+				if (p.st == slice::abort_attempt && !this->serve_over_locked(p.reason)) {
+					this->fail_locked(p.reason);
 				}
 				pthread_mutex_unlock(&this->mu);
-				if (over) {
-					break;
-				}
 				if (p.st == slice::transport) {
 					pthread_mutex_lock(&this->mu);
 					if (this->conn) {
@@ -1204,9 +1201,11 @@ void seed_wal_spool::impl::run() {
 		slice s = this->exchange(from, this->cfg.slice_batches, want);
 		if (s.st == slice::abort_attempt) {
 			pthread_mutex_lock(&this->mu);
-			if (!this->serve_over_locked(s.reason)) {
-				this->fail_locked(s.reason);
+			if (this->serve_over_locked(s.reason)) {
+				pthread_mutex_unlock(&this->mu);
+				continue;		// the same position, now without the token
 			}
+			this->fail_locked(s.reason);
 			pthread_mutex_unlock(&this->mu);
 			break;
 		}

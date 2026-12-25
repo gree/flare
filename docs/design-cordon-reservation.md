@@ -267,6 +267,13 @@ The room exists once, as a **bound reservation Pod** `R` on the new node `N`. Fo
      `FlareCordonMovePlacementViolation` (Warning, once), metric `flare_operator_cordon_move_placement_violation`,
      log line; the record becomes `held` (reason says which constraint); **no new attempt**. The move stays in
      `resyncing` and follows today's STUCK path (`resyncTimeoutMs`, `FlareCordonMoveStuck`).
+     *(Review P1/P2, rev3.1.)* The check does not stop at the hand-off: the record keeps `watch` (also after `gone`,
+     up to 24 h) until `P'` is bound and judged, so a `P'` that stays Pending and binds after `R` is collected is
+     still checked; a failed read of `P'` is read again, never cached as "no violation". A violation is connected to
+     the stop: the move is marked STUCK at once (`FlareCordonMoveStuck`), and `NodeMove.next` starts **no further
+     move for 24 h** (conservative: the placement model was wrong for this cluster); the stop is the record's
+     `violation` field. Before `pending` and right before `released`, the old pod additionally needs a same-pass
+     read of `R` (recorded UID, Running, not terminating, on the bound node); a failed LIST or a mismatch keeps it.
    * **`P'` unbound (Pending/Unschedulable):** `P'` is itself pending demand for the CA, with the same requests
      and zone as `R` had. **Do not add a second `R` after 30 s** (or ever): that would ask the CA for the same room
      twice. The operator only reports (Event `FlareCordonReservationStolen`, Warning, once, after

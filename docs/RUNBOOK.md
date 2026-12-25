@@ -1473,6 +1473,29 @@ A new standby seed against a master of this release reads the WAL while the snap
 | `spool_io`, `spool_dirty` | the spool could not be written, or its directory holds something that is not an attempt's | check the disk and the directory |
 | HOLD with `seed_spool_replay:<reason>` | a spool segment failed its checksum, a hole, or an apply refusal during the replay: the copy holds a valid prefix | `flared --wal-standby-reset` as for any hold; the spool directory is left in place for diagnosis until the next seed or start |
 
+### An in-cluster rebuild's WAL reader (concurrent seed, PR 4) {#rebuild-seed-spool}
+
+A replica that is rebuilt from its master (`staged rebuild`) against a master of this release reads the master's WAL into a
+spool beside the staging copy while the snapshot arrives, replays it onto the staging copy, and only then runs the usual
+catch-up to L1, the verify, the seal and the switch (docs/design-concurrent-seed.md §6.1). What to look at, on the rebuilding node:
+
+* log: `seed: the master serves the concurrent WAL (checkpoint N, B bytes): the reader starts, spool <data dir>/rebuild-spool-<attempt>`,
+  then `staging copy replayed from the spool (converged): cursor M`. A master of an older release answers without the capability:
+  `seed: the master has no concurrent WAL: the serial rebuild`; `seed-concurrent-wal = off` does the same on purpose.
+* stats and `/metrics` while the reader runs: `seed_spool_bytes` (`flare_node_seed_spool_bytes`), `seed_reader_lag_seconds`
+  (`flare_node_seed_reader_lag_seconds`); an attempt that ends without a proven handoff is counted
+  `seed_aborted_total.<reason>` (`flare_node_seed_aborted_total{reason}`) with the reasons of the table above (the replay
+  reasons are the standby's `seed_spool_replay` ones: `spool_corrupt`, `seam_gap`, `apply:*`).
+* options (dynamic, every node): `seed-concurrent-wal = auto|off`, `seed-wal-spool-max-bytes` (0 = auto: min(free - files - 1 GiB,
+  25 % of the device, 256 GiB); a RAM-backed data dir: a tenth of the memory room), `seed-spool-max-lag-s` (120),
+  `seed-wal-reader-max-bps` (64 MiB/s).
+* every way an attempt ends removes the spool (`rebuild-spool-*` in the data dir; a process start removes what a crashed one
+  left). The live copy is never touched before the switch, as before. A failed attempt is retried with a new checkpoint (the
+  serial dump is NOT the fallback for a reader that failed); `no_space` parks the rebuild as for the files.
+* a reader that stops quietly because the master's serve has ended is not a failure: what it received is replayed and the
+  catch-up to L1 asks the master for the rest, from the master's own retention (`rocksdb-wal-ttl-seconds`,
+  `rocksdb-wal-size-limit-mb`), as every catch-up does.
+
 ### Upgrade an external standby to a new release {#standby-upgrade}
 
 A following standby (`flared --wal-standby-follow`, docs/WAL_STANDBY_FOLLOW.md) is

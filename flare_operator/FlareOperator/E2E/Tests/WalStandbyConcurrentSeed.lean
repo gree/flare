@@ -27,7 +27,12 @@
   C7  a master switch during the seed, planned (graceful handover) and unplanned (the pod is killed): the seed aborts, nothing
       is committed from it, and the standby seeds again from the new master and ends equal to it.
 
-  Not covered here: C2 (pull and in-cluster rebuild, PR 4), C8 (mixed versions) and C9 (counts), PR 5. The first-seed
+  C2  (in-cluster rebuild, PR 4) a replica that lost its volume is rebuilt from the master under a write load with the
+      reader: the master saw an attached reader (and no attach timeout), the replica's log shows the spool replayed
+      past the checkpoint before it caught up, the rebuild is DONE, the replica equals its master and no ACKed write is
+      missing; the master's pin ended at the attach (nothing held afterwards).
+
+  Not covered here: C2 for the pull standby, C8 (mixed versions) and C9 (counts), PR 5. The first-seed
   variant of C5 is the existing first-seed restart rule (docs/WAL_STANDBY_FOLLOW.md §4.1).
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
@@ -52,6 +57,9 @@ open FlareOperator.E2E.Tests.WalStandbyDial
 /-- The dial suite's cluster with the production time ratios at kind scale: WAL kept 60 s / 64 MB. -/
 def seedCfg : ClusterConfig :=
   { WalStandbyDial.cfg with
+    -- the in-cluster rebuild waits this long before its first replay round (C2): the WAL of the transfer and of the
+    -- scan then sits in the spool, so the replay has something to do
+    flaredEnv := WalStandbyDial.cfg.flaredEnv ++ [("FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS", "20000")],
     extraFlaredConf :=
       "rocksdb-write-buffer-size-mb = 4\nrocksdb-wal-ttl-seconds = 60\nrocksdb-wal-size-limit-mb = 64\nrocksdb-block-cache-size-mb = 64",
     crRocksdbExtra := "    writeBufferSizeMb: 4\n    walTtlSeconds: 60\n    walSizeLimitMb: 64\n    blockCacheSizeMb: 64" }
@@ -217,6 +225,80 @@ private def c1 : IO TestResult := do
   match ← verifyEqual c acked with
   | some why => return .fail why
   | none => return .pass
+
+/-! ## C2 (in-cluster) -/
+
+/-- The first run of digits after `marker` in `line`. -/
+private def numAfter (line marker : String) : Option Nat :=
+  match line.splitOn marker with
+  | _ :: rest :: _ => (rest.takeWhile Char.isDigit).toNat?
+  | _ => none
+
+private def c2 : IO TestResult := do
+  let c := ctx "c2-in-cluster"
+  if !(← waitFollowing "the standby following" 300) then return .fail (notSetUp "the standby is not following")
+  let some (mPod, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
+  let sync ← operatorTcpCmd debugPod ns seedCfg.operatorName seedCfg.operatorPort "node sync"
+  let slaves := (parseNodeSync sync).filter fun e => e.role == 1 && e.partition == 0
+  let some replica := (slaves.head?.map fun e => (e.fqdn.splitOn ".").headD e.fqdn)
+    | return .fail (notSetUp "partition 0 has no replica in the operator's map")
+  if replica == mPod then return .fail (notSetUp "the replica is the master")
+  let attached0 := (← statNat mIp "seed_reader_attached_total").getD 0
+  let timeouts0 := (← statNat mIp "seed_attach_timeout_total").getD 0
+  if let some why ← startLoadOrFail c "c2" then return .fail why
+  let uid0 ← podUid replica
+  c.event s!"replica {replica} of partition 0 loses its volume under write load; the master has attached readers {attached0}"
+  discard <| kubectl ["delete", "pvc", s!"data-{replica}", "-n", ns, "--wait=false"]
+  discard <| kubectl ["delete", "pod", replica, "-n", ns, "--force", "--grace-period=0", "--wait=false"]
+  let maxPin ← IO.mkRef (0 : Nat)
+  let readyAgain ← waitForCondition s!"the replica {replica} is recreated and Ready" 600 (pollMs := 1000) do
+    maxPin.modify (max · ((← statNat mIp "snapshot_serve_pin_seconds").getD 0))
+    let u ← podUid replica
+    return u != "" && u != uid0 && (← podReady replica)
+  let some res ← c.stopLoad "c2" 2 | return .fail (unobservable "the load's log could not be read")
+  if !readyAgain then return .fail s!"the replica {replica} did not become Ready again"
+  let acked := ackedOf res
+  -- the master served a reader of this rebuild, and its attach window did not time out
+  let attached1 := (← statNat mIp "seed_reader_attached_total").getD 0
+  let timeouts1 := (← statNat mIp "seed_attach_timeout_total").getD 0
+  c.event s!"readers attached {attached0} -> {attached1}; attach timeouts {timeouts0} -> {timeouts1}; pin peak {← maxPin.get} s; {acked.length} ACKed writes"
+  if attached1 <= attached0 then
+    return .fail "the master saw no attached WAL reader: the rebuild was the serial one (no concurrent seed)"
+  if timeouts1 != timeouts0 then
+    return .fail s!"the master's attach window timed out {timeouts1 - timeouts0} time(s): the reader did not attach"
+  if (← statNat mIp "snapshot_serve_pins_held").getD 1 != 0 || (← statNat mIp "seed_attach_open").getD 1 != 0 then
+    return .fail "the master still holds a serve pin or an open attach window after the rebuild"
+  -- the replica's own account: the spool was replayed past the checkpoint, and the rebuild is DONE
+  let lines := ((← kubectlLogs replica ns 200000).splitOn "\n")
+  let cp := (lines.findSome? fun l => if containsSubstr l "staged snapshot: checkpoint sequence" then numAfter l "checkpoint sequence " else none)
+  let replayed := (lines.findSome? fun l => if containsSubstr l "staging copy replayed from the spool" then numAfter l "cursor " else none)
+  c.event s!"replica log: checkpoint {cp}, cursor after the spool replay {replayed}"
+  if !(lines.any (containsSubstr · "the master serves the concurrent WAL")) then
+    return .fail "the replica never started the WAL reader (no capability seen)"
+  match cp, replayed with
+  | some cpSeq, some cur =>
+    if cur <= cpSeq then
+      return .fail s!"the spool replay ended at {cur}, not past the checkpoint {cpSeq}: nothing was read concurrently"
+  | _, _ => return .fail "the replica's log has no checkpoint or no spool replay line"
+  if !(lines.any (containsSubstr · "staged rebuild DONE")) then
+    return .fail "the replica's log has no `staged rebuild DONE`"
+  -- the replica equals its master (the load is stopped; wait for the last writes to arrive), no ACKed write is missing
+  let some rIp ← getPodIp replica ns | return .fail (unobservable "the replica has no IP")
+  let eq ← waitForCondition "the replica's copy equals the master's" 180 (pollMs := 2000) do
+    match ← c.ownCopy mIp, ← c.ownCopy rIp with
+    | some mc, some rc => let (miss, extra) := diffCopies mc rc; return miss == 0 && extra == 0
+    | _, _ => return false
+  if !eq then return .fail "the rebuilt replica's copy differs from the master's"
+  let mut union : List (String × String) := []
+  for p in partitions do
+    let some (_, ip) ← master p | return .fail (unobservable s!"no master of partition {p}")
+    let some copy ← c.ownCopy ip | return .fail (unobservable s!"the copy of partition {p} could not be read")
+    union := union ++ copy
+  let lost := missingAcks acked union
+  c.event s!"ACKed writes {acked.length}, missing in the cluster {lost.length}"
+  if !lost.isEmpty then
+    return .fail s!"{lost.length} ACKed write(s) are missing after the rebuild (first: {(lost.head?.map (·.key)).getD "?"})"
+  return .pass
 
 /-! ## C3 -/
 
@@ -458,6 +540,7 @@ def suite : TestSuite := {
     cleanupCluster seedCfg
   tests := [
     { name := "C1: a transfer of at least 3 x the WAL TTL under write load: the standby follows with no lsn_purged and no hold, exactly one new snapshot, the spool held WAL, the master's pin is the attach window only; the copies equal the masters'", run := watched c1 },
+    { name := "C2: a replica that lost its volume is rebuilt from the master under write load with the WAL reader: the master saw an attached reader, the spool was replayed past the checkpoint, the rebuild is DONE, the replica equals its master and no ACKed write is missing, the master holds no pin afterwards", run := watched c2 },
     { name := "C3: an in-cluster rebuild of a replica of the same partition is served by the master while the external seed transfers: the replica is Ready before the external seed ends and the master never answered the in-cluster class busy", run := watched c3 },
     { name := "C4: a reader that stops for longer than the WAL TTL ends the seed with seed_wal_lost while the transfer still runs: nothing committed, the live copy and its seed_seq untouched, the retry completes", run := watched c4 },
     { name := "C5: the receiver restarts in the middle of the transfer: the old spool is removed, the live copy is as it was, the next attempt takes a new checkpoint and completes", run := watched c5 },

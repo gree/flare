@@ -84,6 +84,27 @@ The recheck: `probe_space` (statvfs + statfs + `/proc/meminfo`) costs 9.0 µs (2
 dropped to 0 free paused the reader after 15 ms with 10 629 bytes held and nothing dropped; when the medium returned the reader resumed and caught up. With a medium that shrinks as the spool grows
 (the real case) a reader on 6000 bytes of room above the reserve stopped at 6562 bytes (room + one slice).
 
+## In-cluster rebuild (PR 4 of the design, `_staged_rebuild`)
+
+Code: `src/lib/rebuild_seed.{h,cc}` (the attempt's glue, testable without a cluster), `seed_spool::drive_replay` (the replay loop),
+`handler_reconstruction.cc` (`_staged_rebuild`). Tests: `test_seed_wal_spool.cc` (`test_drive_*`, `test_rebuild_seed_*`), kind E2E C2 in suite
+`wal-standby-seed`.
+
+* `rebuild_seed` offers `seed <token>` on the snapshot request; on the header's capability it starts the reader on its own `bounded_connection`
+  (strict identity: the probed epoch and master_id, the incarnation pinned from the first slice), with the cap/space rules of the standby
+  (`spool` beside the staging copy: `<data_dir>/rebuild-spool-<attempt>`, same device) and a watcher that closes the snapshot connection when the
+  reader fails. An old master: no capability, the serial rebuild, nothing created.
+* After the snapshot: `open_staging` -> S4 (the checkpoint is of the reader's history) -> `adopt_history(cp_seq)` as before -> `drive_replay`:
+  rounds of `replay_round` onto the staging copy (its own incarnation), a segment deleted only after the staging cursor covering it is durable,
+  until the copy has caught up with the reader (4 MiB of WAL or 2 s of the observed rate), then the reader is stopped and the last rounds run.
+  Then, unchanged: probe L1, `catch_up_to(L1)`, verify, copy-protection gate, seal, switch, `catch_up_to(now)`.
+* `drive_replay` outcomes: `converged`; `reader_ended` (the master's serve ended under the reader: quiet, what is durable is applied and the
+  catch-up asks the master for the rest); `failed` (a replay refusal, or the reader FAILED - never accepted quietly); `stopped` (shutdown).
+* Failure: the staging copy and the spool are removed, the live copy is kept (the redundant-copy discard of the operator's grant happens BEFORE
+  the copy as before; the spool is only for the staging copy). The attempt is counted `seed_aborted_total{reason}`. A reader/replay failure
+  returns (retry with a new checkpoint) and does not fall back to the serial dump; `no_space` parks the rebuild like the files' own check.
+* Test seam (E2E only): `FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS` waits before the first replay round.
+
 ## Not in this PR
 
 Options of flared (`seed-wal-spool-max-bytes`, `seed-wal-spool-dir`, `seed-spool-max-lag-s`, `seedConcurrentWal`), metrics, the control-connection mutex for dial, the E2E seam

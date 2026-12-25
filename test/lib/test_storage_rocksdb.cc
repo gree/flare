@@ -5135,6 +5135,61 @@ void test_switch_crash_after_first_rename_rolls_back_at_open() {
 	drop_rocksdb(s, wal_master_dir);
 }
 
+// concurrent seed (in-cluster rebuild): the WAL spool of an attempt that did not finish is removed at open, with its
+// staging copy; a seed-spool-* directory (a standby's) and every other entry are left alone
+void test_open_removes_an_unfinished_rebuild_spool() {
+	storage_rocksdb* s = make_rocksdb(wal_master_dir);
+	const string d = wal_master_dir;
+	cut_assert_equal_string((d + "/rebuild-spool-a9").c_str(), s->rebuild_spool_path("a9").c_str());
+	drop_rocksdb_noremove(s);
+	mkdir((d + "/rebuild-spool-a9").c_str(), 0700);
+	FILE* f = fopen((d + "/rebuild-spool-a9/1-5-1.wal").c_str(), "w");
+	fputs("x", f);
+	fclose(f);
+	mkdir((d + "/seed-spool-keep").c_str(), 0700);
+	s = make_rocksdb(wal_master_dir);
+	struct stat st;
+	cut_assert_true(stat((d + "/rebuild-spool-a9").c_str(), &st) != 0);
+	cut_assert_equal_int(0, stat((d + "/seed-spool-keep").c_str(), &st));
+	drop_rocksdb(s, wal_master_dir);
+}
+
+// the receiving side's options and what the stats show: the numbers while a reader runs, the aborts by reason
+void test_seed_receive_options_and_stats() {
+	storage_rocksdb* s = make_rocksdb(wal_master_dir);
+	storage_rocksdb::seed_receive_config c = s->get_seed_receive();
+	cut_assert_true(c.concurrent);
+	cppcut_assert_equal(static_cast<uint64_t>(0), c.spool_max_bytes);
+	cppcut_assert_equal(120, c.max_lag_s);
+	cppcut_assert_equal(static_cast<uint64_t>(64) << 20, c.reader_max_bps);
+	s->set_seed_receive(false, 123, 7, 9);
+	c = s->get_seed_receive();
+	cut_assert_false(c.concurrent);
+	cppcut_assert_equal(static_cast<uint64_t>(123), c.spool_max_bytes);
+	cppcut_assert_equal(7, c.max_lag_s);
+	cppcut_assert_equal(static_cast<uint64_t>(9), c.reader_max_bps);
+	storage_rocksdb::seed_receive_stats st;
+	s->get_seed_receive_stats(st);
+	cut_assert_false(st.active);
+	cut_assert_true(st.aborted.empty());
+	s->note_seed_receive(true, 4096, 3);
+	s->get_seed_receive_stats(st);
+	cut_assert_true(st.active);
+	cppcut_assert_equal(static_cast<uint64_t>(4096), st.spool_bytes);
+	cppcut_assert_equal(static_cast<uint64_t>(3), st.reader_lag_seconds);
+	s->note_seed_aborted("seed_wal_lost");
+	s->note_seed_aborted("seed_wal_lost");
+	s->note_seed_aborted("no_space");
+	s->note_seed_receive(false, 4096, 3);		// an inactive reader shows no numbers
+	s->get_seed_receive_stats(st);
+	cut_assert_false(st.active);
+	cppcut_assert_equal(static_cast<uint64_t>(0), st.spool_bytes);
+	cppcut_assert_equal(static_cast<uint64_t>(0), st.reader_lag_seconds);
+	cppcut_assert_equal(static_cast<uint64_t>(2), st.aborted["seed_wal_lost"]);
+	cppcut_assert_equal(static_cast<uint64_t>(1), st.aborted["no_space"]);
+	drop_rocksdb(s, wal_master_dir);
+}
+
 // a crash after staging -> live (intent phase stale): ROLL FORWARD
 void test_switch_crash_after_second_rename_rolls_forward_at_open() {
 	storage_rocksdb* s = make_rocksdb(wal_master_dir);

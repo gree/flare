@@ -139,6 +139,11 @@ private:
 	int				_rocksdb_snapshot_serve_slots_in_cluster;
 	int				_rocksdb_snapshot_serve_slots_external;
 	int				_seed_attach_timeout_ms;
+	// concurrent seed, receiving side of the in-cluster rebuild (docs/design-concurrent-seed.md §2.4, §6.1, §8)
+	bool			_seed_concurrent_wal;
+	uint64_t		_seed_wal_spool_max_bytes;
+	int				_seed_spool_max_lag_s;
+	uint64_t		_seed_wal_reader_max_bps;
 	// External followers (standbys outside the node map). Empty peers = none:
 	// nothing below has any effect and every path behaves as before.
 	string			_external_follower_peers;
@@ -362,6 +367,10 @@ public:
 	int get_rocksdb_snapshot_serve_slots_in_cluster() { return this->_rocksdb_snapshot_serve_slots_in_cluster; }
 	int get_rocksdb_snapshot_serve_slots_external() { return this->_rocksdb_snapshot_serve_slots_external; }
 	int get_seed_attach_timeout_ms() { return this->_seed_attach_timeout_ms; }
+	bool is_seed_concurrent_wal() { return this->_seed_concurrent_wal; }
+	uint64_t get_seed_wal_spool_max_bytes() { return this->_seed_wal_spool_max_bytes; }
+	int get_seed_spool_max_lag_s() { return this->_seed_spool_max_lag_s; }
+	uint64_t get_seed_wal_reader_max_bps() { return this->_seed_wal_reader_max_bps; }
 	string get_external_follower_peers() { return this->_external_follower_peers; }
 	int get_external_follower_max_followers() { return this->_external_follower_max_followers; }
 	uint64_t get_external_follower_wal_max_batches() { return this->_external_follower_wal_max_batches; }

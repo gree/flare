@@ -1652,6 +1652,114 @@ bool reader_watch::fired() const {
 }
 // }}}
 
+// {{{ drive_replay
+namespace {
+// The reader never ends by itself: whatever way drive_replay leaves (a return of any status or an exception out of a round),
+// the reader is stopped here. stop() is idempotent.
+struct reader_stop_guard {
+	seed_wal_spool& sp;
+	explicit reader_stop_guard(seed_wal_spool& s): sp(s) {}
+	~reader_stop_guard() { sp.stop(); }
+};
+uint64_t drive_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+}
+
+drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string& incarnation,
+		std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms, uint64_t max_ms) {
+	reader_stop_guard guard(sp);
+	drive_result out;
+	uint64_t idle = 0;
+	bool ended = false;
+	string ended_reason;
+	const uint64_t started_ms = drive_now_ms();
+	auto report = [&]() {
+		if (note) {
+			note(sp.snapshot());
+		}
+	};
+	for (;;) {
+		if (stop && stop()) {
+			out.st = drive_result::stopped;
+			out.cursor = stg->get_repl_last_lsn();
+			return out;
+		}
+		if (max_ms > 0 && drive_now_ms() - started_ms > max_ms) {
+			// writes outrun the replay: the live copy is kept, the caller abandons the attempt
+			out.st = drive_result::abandoned;
+			out.reason = "replay_not_converging: the copy did not catch up with the reader within " + boost::lexical_cast<string>(max_ms) + " ms";
+			out.cursor = stg->get_repl_last_lsn();
+			return out;
+		}
+		// asked BEFORE the round: what the reader made durable up to here is applied by this round, so a reader that
+		// ended is judged only after its last segment has been consumed
+		if (!ended && (sp.failed() || !sp.running())) {
+			ended = true;
+			ended_reason = sp.reason();
+		}
+		const replay_result rr = sp.replay_round(stg, incarnation, 0);
+		out.rounds++;
+		out.cursor = rr.cursor;
+		report();
+		if (rr.st == replay_result::failed) {
+			out.st = drive_result::failed;
+			out.reason = rr.reason;
+			return out;
+		}
+		const bool progressed = rr.segments > 0 || rr.applied > 0;
+		if (ended) {
+			if (progressed) {
+				continue;		// more durable segments may be left
+			}
+			if (sp.failed()) {
+				// a reader that FAILED (a purged position, another history, a spool I/O error) is never quietly accepted
+				out.st = drive_result::failed;
+				out.reason = ended_reason.empty() ? sp.reason() : ended_reason;
+				return out;
+			}
+			// the reader only ends by a stop() or a failure; a quiet end before convergence is a failure too
+			out.st = drive_result::failed;
+			out.reason = "reader_ended: " + (ended_reason.empty() ? string("the reader stopped before the copy converged") : ended_reason);
+			return out;
+		}
+		if (sp.converged_at(stg->get_repl_last_lsn())) {
+			sp.stop();		// the group in memory becomes a segment (or the reader had failed meanwhile: judged below)
+			for (;;) {
+				const replay_result last = sp.replay_round(stg, incarnation, 0);
+				out.rounds++;
+				out.cursor = last.cursor;
+				report();
+				if (last.st == replay_result::failed) {
+					out.st = drive_result::failed;
+					out.reason = last.reason;
+					return out;
+				}
+				if (last.segments == 0 && last.applied == 0) {
+					break;
+				}
+			}
+			if (sp.failed()) {
+				out.st = drive_result::failed;
+				out.reason = sp.reason();
+				return out;
+			}
+			out.st = drive_result::converged;
+			out.cursor = stg->get_repl_last_lsn();
+			return out;
+		}
+		if (!progressed) {
+			idle++;
+			usleep(static_cast<useconds_t>(idle < 5 ? idle_ms : idle_ms * 4) * 1000);
+		} else {
+			idle = 0;
+		}
+	}
+}
+// }}}
+
 }	// namespace seed_spool
 }	// namespace flare
 }	// namespace gree

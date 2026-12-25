@@ -44,6 +44,9 @@
 
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
+#include "rebuild_seed.h"
+#include "seed_wal_spool.h"
+#include <memory>
 #include "copy_switch_fs.h"
 #endif
 #include <sstream>
@@ -1450,6 +1453,9 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 			return -1;
 		}
 	};
+	// CONCURRENT SEED (design §6.1): the WAL reader and its spool belong to this attempt; the destructor stops the reader and
+	// removes the spool on EVERY way out (an abandon, a shutdown, a failure after the snapshot, the end)
+	std::unique_ptr<rebuild_seed> seed;
 	if (snapshot_ok) {
 		string dir;
 		if (rdb->make_staging_dir(attempt, dir) == 0) {
@@ -1465,34 +1471,108 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				sp->set_bwlimit(this->_reconstruction_bwlimit);
 				sp->set_receive_dir(dir);
 				sp->set_space_watch(watch);
+				{
+					const storage_rocksdb::seed_receive_config sc = rdb->get_seed_receive();
+					rebuild_seed::params rp;
+					rp.offer = sc.concurrent;
+					rp.spool_dir = rdb->rebuild_spool_path(attempt);
+					rp.base_dir = dir.substr(0, dir.rfind('/'));
+					rp.epoch = epoch;
+					rp.master_id = peer_master_id;
+					rp.cap_bytes = sc.spool_max_bytes;
+					rp.max_lag_ms = static_cast<int64_t>(sc.max_lag_s) * 1000;
+					rp.max_bps = sc.reader_max_bps;
+					rp.snapshot_bytes_per_second = this->_reconstruction_bwlimit > 0 ? this->_reconstruction_bwlimit * 1024.0 : 0;
+					rp.factory = [host, port]() { return bounded_connection(host, port); };
+					rp.publish = [rdb](bool active, uint64_t bytes, uint64_t lag) { rdb->note_seed_receive(active, bytes, lag); };
+					rp.aborted = [rdb](const string& r) { rdb->note_seed_aborted(r); };
+					seed.reset(new rebuild_seed(rp));
+					seed->attach(sp, cs);
+				}
 				received = sp->run_client() == 0;
 				busy = sp->is_busy();
 				cp_seq = sp->get_received_seq();
 				cp_count = sp->get_received_count();
 				cp_master_id = sp->get_received_master_id();
 				delete sp;
+				seed->transfer_done();
+			}
+			// a failed transfer that the seed named (the reader failed, or its space check refused): the attempt ends with that
+			// reason; the serial dump is not the answer to it (the next attempt takes a new checkpoint)
+			string seed_why;
+			const bool seed_failed = !received && seed && seed->reader_failed(seed_why);
+			if (received && seed && seed->concurrent() && seed->reader_failed(seed_why)) {
+				// the files are in but the reader failed on the way (it ended the transfer, or the last file was already in)
+				received = false;
 			}
 			if (received) {
 				stg = rdb->open_staging(attempt, true, cp_count);
 			}
 			string why;
-			if (stg == NULL) {
+			if (seed_failed || (!received && !seed_why.empty())) {
+				why = "the concurrent seed ended: " + seed_why;
+			} else if (stg == NULL) {
 				why = received ? "the received checkpoint does not open" : "the snapshot transfer failed";
 			} else if (stg->get_staging_found_epoch() != epoch) {
 				why = "the checkpoint carries history " + stg->get_staging_found_epoch() + ", not the probed " + epoch;
 			} else if (stg->get_master_id() != peer_master_id) {
 				why = "the checkpoint carries lineage " + stg->get_master_id() + ", not the probed " + peer_master_id;
+			} else if (seed && seed->concurrent() && !seed->checkpoint_matches(stg->get_staging_found_epoch(), stg->get_master_id())) {
+				seed_why = seed_spool::kReasonCheckpointIdentity;
+				why = "the checkpoint is of another history than the WAL stream (" + seed_why + ")";
 			} else if (stg->adopt_history(peer_master_id, epoch, cp_seq) < 0) {
 				why = "the checkpoint's history could not be adopted";
 			}
+			if (!seed_why.empty()) {
+				seed->note_aborted(seed_why);
+			}
+			if (why.empty() && seed && seed->concurrent()) {
+				// replay rounds of the spool onto the staging copy while the reader runs, until the copy has caught up with it
+				// (design §6.1 steps 3-4); the catch-up below then asks the source for seconds of WAL
+				this->_thread->set_op("seed_replay");
+				{
+					// TEST SEAM (E2E only, inert unless the variable is set): wait this many milliseconds before the first replay
+					// round, so a test sees WAL accumulate in the spool while the files are in (design §9.2 C2)
+					const char* hold = getenv("FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS");
+					if (hold != NULL && *hold != '\0') {
+						log_notice("staged rebuild: the seed replay is held %s ms by FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS", hold);
+						for (long left = strtol(hold, NULL, 10); left > 0 && !this->_thread->is_shutdown_request(); left -= 100) {
+							usleep(100000);
+						}
+					}
+				}
+				const seed_spool::drive_result dr = seed->replay(stg, stg->get_incarnation(),
+					[this]() { return this->_thread->is_shutdown_request(); });
+				if (dr.st == seed_spool::drive_result::failed || dr.st == seed_spool::drive_result::abandoned) {
+					seed->note_aborted(dr.reason);
+					why = "the concurrent seed ended during the replay: " + dr.reason;
+					seed_why = dr.reason;
+				} else if (dr.st == seed_spool::drive_result::stopped) {
+					why = "shutdown requested during the seed replay";
+					seed_why = "stopped";
+				} else {
+					log_notice("staging copy replayed from the spool (%s): cursor %llu, %llu rounds; the reader is stopped",
+						"converged",
+						(unsigned long long)dr.cursor, (unsigned long long)dr.rounds);
+				}
+			}
 			if (!why.empty()) {
 				abandon::now(rdb, stg, attempt, busy ? "the source is serving another snapshot (busy): waiting, no dump instead" : why);
-				if (busy || rdb->get_rebuild_blocked() == "no_space") {
+				const bool seed_refusal = !seed_why.empty();
+				const bool no_space = seed && seed->refused() == "no_space";
+				seed.reset();
+				if (no_space) {
+					return blocker::stop(rdb, "no_space", why);
+				}
+				if (busy || seed_refusal || rdb->get_rebuild_blocked() == "no_space") {
 					return -1;
 				}
 				log_notice("falling back to a staged full dump", 0);
 				attempt = storage_rocksdb::new_attempt_id();
 			} else {
+				if (seed) {
+					seed.reset();		// the reader is stopped and the spool is empty: nothing of it is kept
+				}
 				start_lsn = cp_seq;
 				used_snapshot = true;
 				log_notice("staged snapshot: checkpoint sequence %llu (attempt %s, copy %s)", (unsigned long long)cp_seq,

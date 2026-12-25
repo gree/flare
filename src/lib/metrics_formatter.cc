@@ -135,6 +135,9 @@ const stat_mapping flared_gauges[] = {
 	{ "seed_reader_bytes_total",      "flare_node_seed_reader_bytes_total",      "counter" },
 	{ "seed_reader_attached_total",   "flare_node_seed_reader_attached_total",   "counter" },
 	{ "seed_reader_unknown_total",    "flare_node_seed_reader_unknown_total",    "counter" },
+	// concurrent seed, receiving side of the in-cluster rebuild (design §8)
+	{ "seed_spool_bytes",             "flare_node_seed_spool_bytes",             "gauge"   },
+	{ "seed_reader_lag_seconds",      "flare_node_seed_reader_lag_seconds",      "gauge"   },
 	{ "total_thread_queue", "flared_thread_queue_total",               "gauge"   },
 	{ "malloc_in_use_bytes", "flared_malloc_in_use_bytes",             "gauge"   },
 	{ "malloc_free_bytes",   "flared_malloc_free_bytes",               "gauge"   },
@@ -452,6 +455,24 @@ string metrics_formatter::format(const stats_list& stats) {
 				}
 				_append_sample(out, "flare_node_snapshot_serve_slot_busy_total", string("class=\"") + classes[c] + "\"", *v);
 			}
+		}
+	}
+
+	// concurrent seed, receiving side: attempts that ended without a proven handoff, by named reason
+	{
+		static const char prefix[] = "seed_aborted_total.";
+		const size_t plen = sizeof(prefix) - 1;
+		bool header = false;
+		for (stats_list::const_iterator it = stats.begin(); it != stats.end(); it++) {
+			const string& k = it->first;
+			if (k.compare(0, plen, prefix) != 0 || k.size() == plen || !is_numeric(it->second)) {
+				continue;
+			}
+			if (!header) {
+				append_header(out, "flare_node_seed_aborted_total", "counter");
+				header = true;
+			}
+			_append_sample(out, "flare_node_seed_aborted_total", "reason=\"" + label_escape(k.substr(plen)) + "\"", it->second);
 		}
 	}
 

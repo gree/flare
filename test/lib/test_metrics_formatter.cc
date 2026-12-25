@@ -308,6 +308,26 @@ namespace test_metrics_formatter
 		cut_assert_true(contains(out, "# TYPE flare_node_external_follower_snapshot_bytes_total counter\n"));
 	}
 
+	// concurrent seed, receiving side of an in-cluster rebuild: the spool, the reader's lag, the aborts by reason
+	void test_seed_receive_metrics() {
+		push("seed_spool_bytes", "4096");
+		push("seed_reader_lag_seconds", "2");
+		push("seed_aborted_total.seed_wal_lost", "3");
+		push("seed_aborted_total.no_space", "1");
+		string out = metrics_formatter::format(stats);
+		cut_assert_true(contains(out, "# TYPE flare_node_seed_spool_bytes gauge\nflare_node_seed_spool_bytes 4096\n"));
+		cut_assert_true(contains(out, "# TYPE flare_node_seed_reader_lag_seconds gauge\nflare_node_seed_reader_lag_seconds 2\n"));
+		cut_assert_true(contains(out, "flare_node_seed_aborted_total{reason=\"seed_wal_lost\"} 3\n"));
+		cut_assert_true(contains(out, "flare_node_seed_aborted_total{reason=\"no_space\"} 1\n"));
+		cut_assert_equal_int(out.find("# TYPE flare_node_seed_aborted_total"), static_cast<int>(out.rfind("# TYPE flare_node_seed_aborted_total")));
+		// a node with no reader and no abort emits none of them
+		stats.clear();
+		push("rocksdb_corrupted", "0");
+		string none = metrics_formatter::format(stats);
+		cut_assert_false(contains(none, "seed_spool"));
+		cut_assert_false(contains(none, "seed_aborted"));
+	}
+
 	// concurrent seed, serving side: the pin, the timeouts and the busy refusals by class
 	void test_seed_serve_metrics() {
 		push("snapshot_serve_pin_seconds", "12");

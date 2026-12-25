@@ -723,10 +723,12 @@ def e11 (c : Ctx) : IO TestResult := do
       | some ms =>
         match ms.find? (·.1 == old.name) with
         | some (_, why) =>
-          if !containsSubstr why "; nodes " then
-            fails := fails ++ [s!"a move of the proxy {old.name} started without a volume plan: {why}"]
-            break
+          -- the start's reason (`started (method[; nodes …])`) names the plan; later phases rewrite the reason,
+          -- so only a start reason with no destination is the unplanned move
           if !planned then
+            if why.startsWith "started (" && !containsSubstr why "; nodes " then
+              fails := fails ++ [s!"a move of the proxy {old.name} started without a volume plan: {why}"]
+              break
             c.event s!"a planned move of the proxy started after the reservation: {why}"
             if !containsSubstr (← rsvRecords c) old.uid then
               fails := fails ++ [s!"the move of the proxy {old.name} started with no reservation record for it: {why}"]

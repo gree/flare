@@ -178,6 +178,79 @@ private def seedData (ip : String) : IO (Option String) := do
 
 initialize dstIdentRef : IO.Ref String ← IO.mkRef ""
 
+/-! ## The bulk write's answer check (pure, with negative self-checks)
+
+A set is answered by exactly `STORED`. Anything else is an explicit answer
+(SERVER_ERROR, NOT_STORED, ...) and fails the test at once: resending would
+hide it. Only a SHORT reply (fewer answer lines than sets, no error text) may
+be resent once, and the first try is reported apart from the retry. -/
+
+inductive ChunkVerdict where
+  | ok
+  | error (bad : List String)   -- explicit non-STORED answers
+  | short (got : Nat)           -- fewer answer lines than sets, no error text
+  deriving Repr, BEq
+
+/-- Strip the CR of one answer line. -/
+def stripCr (l : String) : String := l.replace "\r" ""
+
+/-- Classify one chunk's answers (CR stripped) against its `n` sets. -/
+def classifyChunk (n : Nat) (answers : List String) : ChunkVerdict :=
+  let ls := answers.map stripCr
+  let bad := ls.filter (· != "STORED")
+  if !bad.isEmpty then .error bad
+  else if ls.length < n then .short ls.length
+  else if ls.length > n then .error [s!"{ls.length} answer lines for {n} sets"]
+  else .ok
+
+inductive ChunkOutcome where
+  | pass
+  | passAfterShort (firstGot : Nat)   -- the first try was short, the resend passed
+  | fail (why : String)
+  deriving Repr, BEq
+
+/-- The outcome of a chunk given the answers of its first try and of the
+    resend (only read when the first try was short). -/
+def chunkOutcome (n : Nat) (first retry : List String) : ChunkOutcome :=
+  match classifyChunk n first with
+  | .ok => .pass
+  | .error bad => .fail s!"first try answered {bad.take 3} (explicit error: no resend)"
+  | .short g =>
+    match classifyChunk n retry with
+    | .ok => .passAfterShort g
+    | v => .fail s!"short on first try ({g} of {n}), the resend also failed: {repr v}"
+
+-- negative self-checks
+-- first try error → fail, even if a resend would pass
+#guard chunkOutcome 3 ["STORED", "SERVER_ERROR out of memory", "STORED"] ["STORED", "STORED", "STORED"]
+  matches .fail _
+#guard (match chunkOutcome 3 ["STORED", "NOT_STORED\r", "STORED"] ["STORED", "STORED", "STORED"] with
+        | .fail _ => true | _ => false)
+-- a short reply → resent and reported as short on first try
+#guard chunkOutcome 3 ["STORED", "STORED"] ["STORED", "STORED", "STORED"] == .passAfterShort 2
+#guard (match chunkOutcome 3 [] ["STORED", "STORED", "STORED"] with | .passAfterShort 0 => true | _ => false)
+-- a short first try whose resend is short or an error still fails
+#guard (match chunkOutcome 3 ["STORED"] ["STORED"] with | .fail _ => true | _ => false)
+#guard (match chunkOutcome 3 ["STORED"] ["STORED", "SERVER_ERROR x", "STORED"] with | .fail _ => true | _ => false)
+-- CR is stripped; exactly STORED is required (a NOT_STORED never counts)
+#guard chunkOutcome 2 ["STORED\r", "STORED\r"] [] == .pass
+#guard classifyChunk 1 ["NOT_STORED"] == .error ["NOT_STORED"]
+#guard classifyChunk 2 ["STORED", "STORED", "STORED"] == .error ["3 answer lines for 2 sets"]
+
+/-- Diagnostics of one nc run: `META rc secs lines`, `STDERR text`, then the answers. -/
+def parseRun (out : String) : Option (String × String × List String) :=
+  match (out.splitOn "\n").filter (· != "") with
+  | meta :: err :: answers => some (meta, err, answers)
+  | _ => none
+
+/-- The shell for one nc run of `file` against `ip:port`: the replies go to
+    `file.out`, stderr to `file.err`; prints the exit status, the elapsed
+    seconds, the answer line count, the stderr, then the CR-stripped answers.
+    `tail` is appended to the input (`quit` for the chunks, nothing for the
+    control, which is the old shape). -/
+def ncRunScript (file ip : String) (port : Nat) (wait : Nat) (tail : String) : String :=
+  s!"f={file}; t0=$(date +%s); (cat $f{tail}) | nc -w {wait} {ip} {port} > $f.out 2> $f.err; rc=$?; t1=$(date +%s); tr -d '\\r' < $f.out > $f.ans; echo \"META $rc $((t1-t0)) $(wc -l < $f.ans)\"; echo \"STDERR $(tr '\\n' ' ' < $f.err)\"; cat $f.ans; exit 0"
+
 def suite : TestSuite := {
   name := "cluster-replication-per-key-only"
   setup := do
@@ -407,10 +480,65 @@ def suite : TestSuite := {
         let dItems0 ← getCurrItems cfgDst.debugPod cfgDst.«namespace» dIp cfgDst.flarePort
         let fillers := 60000
         let late := 50
-        let bulk := s!"i=0; while [ $i -lt {fillers} ]; do printf 'set crp_f_%05d 0 0 1\\r\\nx\\r\\n' $i; i=$((i+1)); done; i=0; while [ $i -lt {late} ]; do printf 'set zz_k_%03d 0 0 3\\r\\nold\\r\\n' $i; i=$((i+1)); done"
-        match ← execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» s!"({bulk}) | nc -w 10 {sIp} {cfgSrc.flarePort} | grep -c STORED" with
-        | .error e => return .fail s!"bulk write failed: {e}"
-        | .ok o => if o.trim != toString (fillers + late) then return .fail s!"bulk write stored {o.trim} of {fillers + late}"
+        -- This bulk is the preparation before the seed (60050 = 2000 x 30 + 50
+        -- sets). Its first version lost 1-2% of the answers and the cause is
+        -- not determined: a pass after chunking / `quit` / a longer timeout
+        -- does not explain the loss. So the OLD shape runs once first as a
+        -- CONTROL (one connection, every set pipelined, no `quit`, `nc -w 10`),
+        -- with full diagnostics, and its result is logged without failing the
+        -- test: it is the experiment. The chunked write after it is the real
+        -- precondition. Each chunk is its own connection ended by `quit`; an
+        -- explicit non-STORED answer fails at once, only a short reply is
+        -- resent once (see `chunkOutcome`).
+        let chunk := 2000
+        let prep := s!"d=/tmp/crp_bulk; rm -rf $d; mkdir -p $d; i=0; while [ $i -lt {fillers} ]; do printf 'set crp_f_%05d 0 0 1\\r\\nx\\r\\n' $i; i=$((i+1)); done > $d/all; i=0; while [ $i -lt {late} ]; do printf 'set zz_k_%03d 0 0 3\\r\\nold\\r\\n' $i; i=$((i+1)); done >> $d/all; split -l {chunk * 2} $d/all $d/c.; rm -f $d/*.out $d/*.err; ls $d/c.* | tr '\\n' ' '"
+        let files ← match ← execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» prep with
+          | .error e => return .fail s!"bulk preparation failed: {e}"
+          | .ok o => pure ((o.trim.splitOn " ").filter (· != ""))
+        let nSets := fillers + late
+        -- CONTROL: the old shape, logged, never failing
+        match ← execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» (ncRunScript "/tmp/crp_bulk/all" sIp cfgSrc.flarePort 10 "") with
+        | .error e => IO.eprintln s!"# CONTROL (old shape: 1 connection, {nSets} pipelined sets, nc -w 10): the run itself failed: {e}"
+        | .ok o =>
+          match parseRun o with
+          | none => IO.eprintln s!"# CONTROL: unparsable output: {o.take 300}"
+          | some (meta, err, answers) =>
+            let bad := answers.map stripCr |>.filter (· != "STORED")
+            let stored := answers.length - bad.length
+            -- the stream stopped after `secs` seconds (nc -w 10 ends it 10 s after the last byte)
+            IO.eprintln s!"# CONTROL (old shape: 1 connection, {nSets} pipelined sets, nc -w 10): {meta} (rc secs answer-lines); {stored} of {nSets} exactly STORED; {bad.length} non-STORED; {err}; first non-STORED: {bad.take 3}"
+            if stored == nSets then
+              IO.eprintln "# CONTROL: the old shape did NOT reproduce the loss in this run, so the original loss cause is NOT identified"
+            else
+              IO.eprintln s!"# CONTROL: the old shape reproduced a loss ({nSets - stored} of {nSets} not STORED)"
+        -- the real precondition: the chunks
+        let mut tot := 0
+        let mut shorts : List String := []
+        for f in files do
+          let n := (if some f == files.getLast? then late else chunk)
+          let run := fun (_ : Nat) => execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» (ncRunScript f sIp cfgSrc.flarePort 20 "; printf 'quit\\r\\n'")
+          let get (o : Except String String) : IO (Option (String × String × List String)) := do
+            match o with
+            | .error e => IO.eprintln s!"# bulk chunk {f}: run failed: {e}"; return none
+            | .ok o => return parseRun o
+          let some (m1, e1, a1) ← get (← run 1) | return .fail s!"bulk chunk {f}: no output"
+          let first := classifyChunk n a1
+          IO.eprintln s!"# bulk chunk {f} first try: {m1} (rc secs answer-lines); stderr: {e1}; {repr first}; first non-STORED: {(a1.map stripCr).filter (· != "STORED") |>.take 3}"
+          let a2 ← match first with
+            | .short _ =>
+              let some (m2, e2, a2) ← get (← run 2) | return .fail s!"bulk chunk {f}: no output on the resend"
+              IO.eprintln s!"# bulk chunk {f} RESEND (short on first try): {m2}; stderr: {e2}"
+              pure a2
+            | _ => pure []
+          match chunkOutcome n a1 a2 with
+          | .pass => tot := tot + n
+          | .passAfterShort g =>
+            shorts := shorts ++ [s!"{f}: {g} of {n}"]
+            IO.eprintln s!"# bulk chunk {f}: short on first try ({g} of {n}), the resend passed"
+            tot := tot + n
+          | .fail why => return .fail s!"bulk chunk {f}: {why}"
+        if tot != nSets then return .fail s!"bulk write stored {tot} of {nSets}"
+        if !shorts.isEmpty then IO.eprintln s!"# bulk write: chunks short on the first try: {shorts}"
         let sd ← scriptsDir
         let some sPod ← masterPod cfgSrc | return .fail "no source master pod"
         let _ ← runProc "rm" ["-rf", s!"{vDir}/baseline-live"]
@@ -429,9 +557,13 @@ def suite : TestSuite := {
         if !started then return .fail "the seed did not start within 300 s"
         let stAtWrite ← statOf cfgSrc sIp "cluster_replication_seed"
         let over := s!"i=0; while [ $i -lt {late} ]; do printf 'set zz_k_%03d 0 0 3\\r\\nnew\\r\\n' $i; i=$((i+1)); done"
-        match ← execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» s!"({over}) | nc -w 5 {sIp} {cfgSrc.flarePort} | grep -c STORED" with
+        -- exactly `STORED` per answer line (CR stripped): a NOT_STORED is not a write
+        match ← execInDebugPod cfgSrc.debugPod cfgSrc.«namespace» s!"({over}; printf 'quit\\r\\n') | nc -w 5 {sIp} {cfgSrc.flarePort} | tr -d '\\r'" with
         | .error e => return .fail s!"overwrite failed: {e}"
-        | .ok o => if o.trim != toString late then return .fail s!"overwrite stored {o.trim} of {late}"
+        | .ok o =>
+          let ans := (o.splitOn "\n").filter (· != "")
+          if classifyChunk late ans != .ok then
+            return .fail s!"overwrite: not exactly {late} STORED answers: {ans.length} lines, first non-STORED {(ans.filter (· != "STORED")).take 3}"
         let stAfterWrite ← statOf cfgSrc sIp "cluster_replication_seed"
         let st ← waitSeed sIp st0 (fun s => s.startsWith "failed" || s.startsWith "completed") 600
         let f1 ← statNat cfgSrc sIp "cluster_replication[seed_failed]"

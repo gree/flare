@@ -1653,12 +1653,29 @@ bool reader_watch::fired() const {
 // }}}
 
 // {{{ drive_replay
+namespace {
+// The reader never ends by itself: whatever way drive_replay leaves (a return of any status or an exception out of a round),
+// the reader is stopped here. stop() is idempotent.
+struct reader_stop_guard {
+	seed_wal_spool& sp;
+	explicit reader_stop_guard(seed_wal_spool& s): sp(s) {}
+	~reader_stop_guard() { sp.stop(); }
+};
+uint64_t drive_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+}
+
 drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string& incarnation,
-		std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms) {
+		std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms, uint64_t max_ms) {
+	reader_stop_guard guard(sp);
 	drive_result out;
 	uint64_t idle = 0;
 	bool ended = false;
 	string ended_reason;
+	const uint64_t started_ms = drive_now_ms();
 	auto report = [&]() {
 		if (note) {
 			note(sp.snapshot());
@@ -1667,6 +1684,13 @@ drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string
 	for (;;) {
 		if (stop && stop()) {
 			out.st = drive_result::stopped;
+			out.cursor = stg->get_repl_last_lsn();
+			return out;
+		}
+		if (max_ms > 0 && drive_now_ms() - started_ms > max_ms) {
+			// writes outrun the replay: the live copy is kept, the caller abandons the attempt
+			out.st = drive_result::abandoned;
+			out.reason = "replay_not_converging: the copy did not catch up with the reader within " + boost::lexical_cast<string>(max_ms) + " ms";
 			out.cursor = stg->get_repl_last_lsn();
 			return out;
 		}
@@ -1696,8 +1720,9 @@ drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string
 				out.reason = ended_reason.empty() ? sp.reason() : ended_reason;
 				return out;
 			}
-			out.st = drive_result::reader_ended;
-			out.reason = ended_reason;
+			// the reader only ends by a stop() or a failure; a quiet end before convergence is a failure too
+			out.st = drive_result::failed;
+			out.reason = "reader_ended: " + (ended_reason.empty() ? string("the reader stopped before the copy converged") : ended_reason);
 			return out;
 		}
 		if (sp.converged_at(stg->get_repl_last_lsn())) {

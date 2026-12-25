@@ -1543,7 +1543,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				}
 				const seed_spool::drive_result dr = seed->replay(stg, stg->get_incarnation(),
 					[this]() { return this->_thread->is_shutdown_request(); });
-				if (dr.st == seed_spool::drive_result::failed) {
+				if (dr.st == seed_spool::drive_result::failed || dr.st == seed_spool::drive_result::abandoned) {
 					seed->note_aborted(dr.reason);
 					why = "the concurrent seed ended during the replay: " + dr.reason;
 					seed_why = dr.reason;
@@ -1552,7 +1552,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 					seed_why = "stopped";
 				} else {
 					log_notice("staging copy replayed from the spool (%s): cursor %llu, %llu rounds; the reader is stopped",
-						dr.st == seed_spool::drive_result::converged ? "converged" : "the source's serve had ended",
+						"converged",
 						(unsigned long long)dr.cursor, (unsigned long long)dr.rounds);
 				}
 			}

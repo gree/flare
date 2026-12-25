@@ -63,6 +63,7 @@ public:
 		uint64_t		floor_bytes;	// kept free besides the files and the spool
 		int64_t			max_lag_ms;		// seed-spool-max-lag-s
 		uint64_t		max_bps;		// seed-wal-reader-max-bps
+		uint64_t		replay_max_ms;	// the replay loop's deadline (0 = none): writes faster than the replay abandon the attempt
 		double			snapshot_bytes_per_second;	// the estimate of the transfer rate for the precheck (0 = 50 MiB/s)
 		seed_spool::connection_factory	factory;	// the reader's own connection to the source
 		// the medium's room (default: seed_spool::probe_space); a test substitutes it
@@ -70,7 +71,7 @@ public:
 		// every number the reader has changed (the node's stats); may be empty
 		std::function<void(bool active, uint64_t spool_bytes, uint64_t lag_s)>	publish;
 		std::function<void(const string& reason)>	aborted;		// seed_aborted_total{reason}: once per attempt
-		params(): offer(true), cap_bytes(0), floor_bytes(1ULL << 30), max_lag_ms(120000), max_bps(64ULL << 20),
+		params(): offer(true), cap_bytes(0), floor_bytes(1ULL << 30), max_lag_ms(120000), max_bps(64ULL << 20), replay_max_ms(1800000),
 			snapshot_bytes_per_second(0) {}
 	};
 

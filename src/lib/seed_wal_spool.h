@@ -360,9 +360,10 @@ private:
 struct drive_result {
 	enum status {
 		converged = 0,		// the copy holds everything the reader had; the reader is stopped
-		reader_ended,		// the reader stopped quietly before convergence (the source's serve ended): what was durable is applied
-		failed,				// `reason`: a replay refusal, or the reader failed (lsn_purged, identity, spool full for too long ...)
+		failed,				// `reason`: a replay refusal, the reader failed (lsn_purged, identity, spool full for too long ...), or it ended
+							// before convergence (reader_ended: only a stop() or a failure ends it, so that is a failure)
 		stopped,			// the caller's stop() asked
+		abandoned,			// `reason` replay_not_converging: the deadline passed before the copy caught up (writes outrun the replay)
 	};
 	status		st;
 	string		reason;
@@ -371,9 +372,10 @@ struct drive_result {
 	drive_result(): st(converged), rounds(0), cursor(0) {}
 };
 // `stop` is asked between rounds. `note` is called after each round with the reader's numbers (the metrics). `idle_ms`
-// is the wait after a round that applied nothing.
+// is the wait after a round that applied nothing. `max_ms` bounds the loop (0 = unbounded). The reader is stopped on EVERY
+// way out (converged, stopped, failed, abandoned, an exception): the reader never ends by itself.
 drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string& incarnation,
-	std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms = 50);
+	std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms = 50, uint64_t max_ms = 0);
 
 }	// namespace seed_spool
 }	// namespace flare

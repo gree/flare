@@ -217,7 +217,13 @@ void rebuild_seed::_publish() {
 
 seed_spool::drive_result rebuild_seed::replay(storage_rocksdb* stg, const string& incarnation, std::function<bool()> stop) {
 	this->_stop_watch();
-	return seed_spool::drive_replay(*this->_spool, stg, incarnation, stop, [this](const seed_spool::spool_stats&) { this->_publish(); });
+	if (!this->_spool) {
+		seed_spool::drive_result r;
+		r.st = seed_spool::drive_result::failed;
+		r.reason = "reader_ended: no reader";
+		return r;
+	}
+	return seed_spool::drive_replay(*this->_spool, stg, incarnation, stop, [this](const seed_spool::spool_stats&) { this->_publish(); }, 50, this->_p.replay_max_ms);
 }
 
 void rebuild_seed::note_aborted(const string& full_reason) {

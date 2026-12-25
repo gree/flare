@@ -52,6 +52,7 @@
 
 #include <functional>
 #include <thread>
+#include <stdexcept>
 #include <sstream>
 #include <boost/lexical_cast.hpp>
 #include <rocksdb/write_batch.h>
@@ -2543,9 +2544,9 @@ void test_drive_converges_through_a_full_spool() {
 	cppcut_assert_equal(static_cast<uint32_t>(f.src->count() - 1), f.stg->count());
 }
 
-// The master's serve ended under the reader (seed_unknown after the first slice): the reader stops quietly, what is durable is
-// applied, and the loop reports it (the caller's catch-up asks the source for the rest).
-void test_drive_a_quiet_reader_end_applies_what_is_durable_and_reports_it() {
+// The master's serve ended under the reader and a token-less request is refused too (seed_unknown twice): that is a fault of the
+// reader: the loop fails with its reason and the reader is stopped.
+void test_drive_a_reader_refused_after_the_serve_fails_the_loop() {
 	fixture f;
 	fixture_open(f, true);
 	write_keys(f, 0, 40);
@@ -2558,11 +2559,79 @@ void test_drive_a_quiet_reader_end_applies_what_is_durable_and_reports_it() {
 	seed_wal_spool sp(c, factory_for(&srv));
 	cut_assert_equal_int(0, sp.start());
 	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, std::function<void(const spool_stats&)>(), 5);
-	cppcut_assert_equal(static_cast<int>(drive_result::reader_ended), static_cast<int>(r.st));
-	cut_assert_false(sp.failed());
-	cut_assert_true(f.stg->get_repl_last_lsn() > f.cp);
+	cppcut_assert_equal(static_cast<int>(drive_result::failed), static_cast<int>(r.st));
+	cut_assert_true(!r.reason.empty());
+	cut_assert_false(sp.running());
 	cut_assert_true(f.stg->get_repl_last_lsn() < f.src->get_latest_sequence_number());
-	cppcut_assert_equal(sp.snapshot().durable_head, f.stg->get_repl_last_lsn());
+}
+
+// A reader that ends quietly before convergence (here a stop() from outside, as a caller's cleanup would) is a failure
+// (reader_ended): the only normal exit is converged.
+void test_drive_a_quiet_reader_end_is_a_failure() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 40);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.slice_batches = 5;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	int calls = 0;
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, [&]() { if (++calls == 1) { sp.stop(); } return false; },
+		std::function<void(const spool_stats&)>(), 5);
+	cppcut_assert_equal(static_cast<int>(drive_result::failed), static_cast<int>(r.st));
+	cut_assert_true(r.reason.find("reader_ended") == 0);
+	cut_assert_false(sp.running());
+}
+
+// An exception out of a round (here the note callback) still stops the reader: no thread is left polling the source.
+void test_drive_an_exception_stops_the_reader() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 40);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	bool thrown = false;
+	try {
+		drive_replay(sp, f.stg, f.stg_inc, []() { return false; },
+			[](const spool_stats&) { throw std::runtime_error("boom"); }, 5);
+	} catch (const std::runtime_error&) {
+		thrown = true;
+	}
+	cut_assert_true(thrown);
+	cut_assert_false(sp.running());
+}
+
+// The copy never catches up (the writer outruns a slow replay): the loop is bounded, abandons with a named reason and the
+// reader is stopped.
+void test_drive_that_never_converges_is_bounded_and_stops_the_reader() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 50, 200);
+	fake_server srv(f.src);
+	config c = base_config(f);
+	c.group_bytes = 2000;
+	seed_wal_spool sp(c, factory_for(&srv));
+	cut_assert_equal_int(0, sp.start());
+	int stop_writer = 0;
+	int written = 50;
+	std::thread writer([&]() {
+		while (!__atomic_load_n(&stop_writer, __ATOMIC_SEQ_CST)) {
+			char k[32];
+			snprintf(k, sizeof(k), "w%08d", written++);
+			set_key(f.src, k, string(200, 'v'));
+		}
+	});
+	// each round is slowed down, so the writer is always ahead
+	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; },
+		[](const spool_stats&) { usleep(100000); }, 5, 400);
+	__atomic_store_n(&stop_writer, 1, __ATOMIC_SEQ_CST);
+	writer.join();
+	cppcut_assert_equal(static_cast<int>(drive_result::abandoned), static_cast<int>(r.st));
+	cut_assert_true(r.reason.find("replay_not_converging") == 0);
+	cut_assert_false(sp.running());
 }
 
 // A reader that FAILED (the source purged its position) is never accepted quietly: the loop fails with the reader's reason.
@@ -2581,6 +2650,7 @@ void test_drive_a_failed_reader_fails_the_loop_with_its_reason() {
 	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return false; }, std::function<void(const spool_stats&)>(), 5);
 	cppcut_assert_equal(static_cast<int>(drive_result::failed), static_cast<int>(r.st));
 	cut_assert_equal_string(kReasonWalLost, r.reason.c_str());
+	cut_assert_false(sp.running());
 }
 
 // A damaged spool record on the receiver's disk fails the loop; the copy keeps a verified prefix only.
@@ -2611,7 +2681,7 @@ void test_drive_a_damaged_segment_fails_the_loop() {
 	cppcut_assert_equal(f.cp, f.stg->get_repl_last_lsn());
 }
 
-// The caller's stop (a shutdown) ends the loop between rounds; the reader is left to the caller's cleanup.
+// The caller's stop (a shutdown) ends the loop between rounds; the reader is stopped by the loop itself.
 void test_drive_stops_when_asked() {
 	fixture f;
 	fixture_open(f, true);
@@ -2622,6 +2692,7 @@ void test_drive_stops_when_asked() {
 	cut_assert_equal_int(0, sp.start());
 	drive_result r = drive_replay(sp, f.stg, f.stg_inc, []() { return true; }, std::function<void(const spool_stats&)>(), 5);
 	cppcut_assert_equal(static_cast<int>(drive_result::stopped), static_cast<int>(r.st));
+	cut_assert_false(sp.running());
 	sp.stop();
 	sp.cleanup();
 	cut_assert_equal_int(-1, access(spool_dir, F_OK));

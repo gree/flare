@@ -112,6 +112,19 @@ def results : List (String × Bool) := Id.run do
   -- ── U1 capacity-only classification ──────────────────────────────────
   r := r ++ [("reserve U1: the virtual node takes the pod, real nodes lack memory -> trigger",
               isTrigger (capacityOnly baseNodes mpod basePlaced plainVols "w1" 0 0))]
+  -- a cordoned node carries node.kubernetes.io/unschedulable:NoSchedule (set by the node lifecycle controller); a new node does not
+  let unschedTaint : Taint := { key := "node.kubernetes.io/unschedulable", effect := "NoSchedule" }
+  let baseTainted := baseNodes.map fun n => if n.name == "w1" then { n with taints := [unschedTaint] } else n
+  r := r ++ [("reserve U1: the cordoned source's unschedulable taint is not copied to the new node -> trigger",
+              isTrigger (capacityOnly baseTainted mpod basePlaced plainVols "w1" 0 0))]
+  -- E11: a second node is cordoned too (it holds the master); the source's own unschedulable taint, the other cordoned node, one full node
+  let twoCordoned := [{ nd "w1" "a" with unschedulable := true, taints := [unschedTaint] },
+                      { nd "w2" "a" with unschedulable := true, taints := [unschedTaint] }, nd "w3" "a"]
+  r := r ++ [("reserve U1: a second cordoned node does not stop the trigger (E11)",
+              isTrigger (capacityOnly twoCordoned mpod basePlaced plainVols "w1" 0 0))]
+  let poolTainted := baseNodes.map fun n => if n.name == "w1" then { n with taints := [unschedTaint, { key := "dedicated", effect := "NoSchedule" }] } else n
+  r := r ++ [("reserve U1: a pool taint of the source is kept on the new node (the pod does not tolerate it) -> no trigger",
+              !isTrigger (capacityOnly poolTainted mpod basePlaced plainVols "w1" 0 0))]
   let notReady := [{ nd "w1" "a" with unschedulable := true }, { nd "w2" "a" with ready := false },
                    { nd "w3" "a" with taints := [{ key := "dedicated", effect := "NoSchedule" }] }]
   r := r ++ [("reserve U1: other nodes only NotReady / tainted -> no trigger",

@@ -202,7 +202,10 @@ reservation either.
   (more, and the reservation is not made: reason `the node terms are too many to combine`, no trigger).
 * **reseed** plan: the StorageClass's `allowedTopologies` (already read: `topo` in `planMoveCore`) replace the PV's
   terms.
-* No claim (tmpfs): no volume term.
+* No claim (tmpfs): no volume term, and no trigger: `planMove` gives such a pod `noVolume`, which is never blocked
+  (the move starts, the pod is deleted, the replacement goes Pending — today's behaviour, only the
+  `NodeReplacementNotReady` warning). The reservation fires exactly when today's move is `blocked`, so only for a pod
+  with a claim; the E2E harness therefore runs on claims (local-path: reseed plan).
 * A PV with no affinity (a network SSD that follows the pod anywhere) adds no term.
   The zone is therefore chosen by the PV's own affinity (e.g. one zone), which is what pins the CA to the right
   node group; a node group in another zone cannot satisfy the reservation (§9.4).

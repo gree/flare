@@ -189,12 +189,27 @@ def reserveEnv (waitSec : Nat) : List (String × String) :=
    ("FLARE_NODE_REPLACEMENT_RESERVE_STEAL_GRACE_SECONDS", "30"),
    ("FLARE_NODE_REPLACEMENT_RESERVE_HOLD_SECONDS", "600")]
 
+/-- The pods carry a CLAIM (the default class of kind, local-path: a dynamic provisioner, reclaim
+    Delete, a PV pinned to its node — `planMove` plans reseed). Not tmpfs: a pod without a claim is
+    `noVolume`, which `planMove` never blocks — the move starts, the pod is deleted and its
+    replacement goes Pending, and the fake CA adds a node for THAT pod (run 51662803542: E1 "no
+    reservation pod", E2 "the pod was replaced", E10 "a node for a pod below its cutoff" — the
+    replacement, priority 0, was above the -3 cutoff, not the reservation at -5). The trigger is
+    "today's move is blocked for capacity only", and only a pod with a claim has such a move. -/
 def cfgOf (name : String) (env : List (String × String)) (operators : Nat := 1) : ClusterConfig :=
   { name := name, «namespace» := s!"flare-{name}", partitions := 1, replicas := 3,
-    debugPod := s!"debug-{name}", storageBackend := "rocksdb", useTmpfs := true,
+    debugPod := s!"debug-{name}", storageBackend := "rocksdb", useTmpfs := false, usePvc := true,
     drainSeconds := 60, pdbMaxUnavailable := some 1, multiNode := true,
     nodeGuard := true, nodeReplacement := true, nodeReplacementMinCopies := 2,
     operatorReplicas := operators, operatorEnv := env }
+
+/-- E13 / E18 patch the StatefulSet's pod template. The StatefulSet is OnDelete, but the OPERATOR replaces
+    pods whose revision is not the template's (`ROLLING: delete <pod>`): the patched template made it delete a
+    pod (run 51708022096: rsv-e13-nodes-2 / rsv-e18-nodes-2), which went Pending against the new template
+    (spread / 900Gi) and left a worker with no flared pod, so the spare-node precondition failed
+    (and the fake CA scaled up for that pod). With the operator's rolling off the running pods stay, the old
+    pod fits and only the recreated pod would not — the situation the scenarios describe. -/
+def rollingOff : List (String × String) := [("FLARE_OPERATOR_ROLLING", "off")]
 
 def priorityClassYaml : String :=
 "apiVersion: scheduling.k8s.io/v1
@@ -264,6 +279,22 @@ def requireNoSpare (c : Ctx) : IO (Except String Unit) := do
     s!"{n.name}: standby-taint={n.tainted} cordoned={n.cordoned} flared={flaredOn c pods n.name}")
   return .error (notSetUp s!"a spare node exists ({sp}), the standby taint of {← standbyRef.get} is not in place or a node holds no pod [{view}]")
 
+/-- On EVERY failure of a reservation scenario: the operator's move / reserve / blocked / readiness lines,
+    the nodes (zone, cordon, taints) and the PV node affinity, so that "no reservation pod" names its reason. -/
+def rsvFailureDump (cfg : ClusterConfig) : IO Unit := do
+  let logs ← kubectlLogsLabel s!"app={cfg.operatorName}" cfg.«namespace» 30000
+  let keep := (logs.splitOn "\n").filter fun l =>
+    containsSubstr l "NODE MOVE" || containsSubstr l "NODE RESERVE" || containsSubstr l "blocked"
+      || containsSubstr l "NotReady" || containsSubstr l "no node can take over"
+  IO.eprintln s!"# --- reservation diagnostics: operator lines (NODE MOVE / NODE RESERVE / blocked / readiness) ---"
+  for l in keep.reverse.take 40 |>.reverse do IO.eprintln s!"# [operator] {l.take 600}"
+  let nodes ← kubectl ["get", "nodes", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" zone=\"}{.metadata.labels.topology\\.kubernetes\\.io/zone}{\" unschedulable=\"}{.spec.unschedulable}{\" taints=\"}{.spec.taints[*].key}{\"\\n\"}{end}"]
+  IO.eprintln s!"# nodes (zone / cordon / taint keys):\n{match nodes with | .ok o => o | .error e => e.take 200}"
+  let pvs ← kubectl ["get", "pv", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" claim=\"}{.spec.claimRef.name}{\" nodeAffinity=\"}{.spec.nodeAffinity.required.nodeSelectorTerms}{\"\\n\"}{end}"]
+  IO.eprintln s!"# PV node affinity:\n{match pvs with | .ok o => o | .error e => e.take 200}"
+  let ops ← kubectl ["get", "pods", "-n", cfg.«namespace», "-l", s!"app={cfg.operatorName}", "-o", "jsonpath={.items[*].spec.containers[*].env}"]
+  IO.eprintln s!"# operator env (switch): {match ops with | .ok o => o.take 1500 | .error e => e.take 200}"
+
 def suiteOf (slug : String) (cfg : ClusterConfig) (ca : CaState) (desc : String) (test : Ctx → IO TestResult)
     (withClass : Bool := true) (zones : List String := []) : TestSuite :=
   let c : Ctx := { cfg, suite := s!"cordon-reservation-{slug}", test := slug }
@@ -278,10 +309,14 @@ def suiteOf (slug : String) (cfg : ClusterConfig) (ca : CaState) (desc : String)
       startCa ca
     teardown := do
       stopCa
-      resetNodes
+      -- the cluster first: resetNodes untaints the standby nodes and uncordons, and a pod still
+      -- Pending would land on a node the next scenario must find tainted
       cleanupCluster cfg
+      resetNodes
       discard <| kubectl ["delete", "priorityclass", "flare-reservation", "--ignore-not-found"]
-    onFailure := dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+    onFailure := do
+      dumpClusterDiagnostics cfg.«namespace» s!"app={cfg.operatorName}"
+      rsvFailureDump cfg
     afterEach := fun i => saveFullLogs cfg.«namespace» s!"after-test-{i}"
     tests := [{ name := desc, run := test c }] }
 
@@ -494,6 +529,7 @@ def e6 (c : Ctx) : IO TestResult := do
     let mut fails : List String := []
     if !(← waitForCondition "a reservation pod exists" 120 (return !(← rsvPods c).isEmpty)) then
       return .fail "no reservation pod"
+    stopDrain t.node
     uncordon t.node
     if !(← waitForCondition "the reservation pod is deleted" 180 (return (← rsvPods c).isEmpty)) then
       fails := fails ++ ["the reservation pod was not deleted after the uncordon"]
@@ -591,6 +627,12 @@ def rsvDiag (c : Ctx) : IO Unit := do
   let logs ← operatorLogs c
   let lines := (logs.splitOn "\n").filter fun l => containsSubstr l "NODE RESERVE" || containsSubstr l "NODE MOVE started"
   c.event s!"operator: {String.intercalate " | " (lines.reverse.take 12).reverse}"
+  let lines2 := (logs.splitOn "\n").filter fun l => containsSubstr l "NODE MOVE" || containsSubstr l "blocked" || containsSubstr l "not ready" || containsSubstr l "FlareNodeReplacementNotReady"
+  c.event s!"operator (move / blocked / readiness): {String.intercalate " | " (lines2.reverse.take 12).reverse}"
+  let nodes ← kubectl ["get", "nodes", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" zone=\"}{.metadata.labels.topology\\.kubernetes\\.io/zone}{\" unsched=\"}{.spec.unschedulable}{\" taints=\"}{.spec.taints[*].key}{\"\\n\"}{end}"]
+  c.event s!"nodes: {match nodes with | .ok o => o.take 1500 | .error e => e.take 200}"
+  let pvs ← kubectl ["get", "pv", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" claim=\"}{.spec.claimRef.name}{\" affinity=\"}{.spec.nodeAffinity.required.nodeSelectorTerms}{\"\\n\"}{end}"]
+  c.event s!"PV node affinity: {match pvs with | .ok o => o.take 2500 | .error e => e.take 200}"
 
 def e11 (c : Ctx) : IO TestResult := do
   if !(← operatorUp c) then return .fail (notSetUp "the operator did not finish its startup grace period")
@@ -600,12 +642,16 @@ def e11 (c : Ctx) : IO TestResult := do
     match ← requireNoSpare c with
     | .error e => return .fail e
     | .ok _ => pure ()
-    c.conditions ["E11: two workers with a flared pod cordoned at once (and drained, as in the other scenarios), maxInFlight 1"]
+    c.conditions ["E11: two workers with a flared pod cordoned at once (the replica's drained, as in the other scenarios), maxInFlight 1"]
     let mut fails : List String := []
     discard <| kubectl ["cordon", p.replica.node]
     discard <| kubectl ["cordon", p.master.node]
+    -- Only the replica's node is drained. A drain of the master's node asks the node guard to hand the
+    -- master over first; the old master turns into a PROXY, whose move has no volume plan (nothing to
+    -- block) and starts at once — it becomes the active move, so no reservation is asked for while it
+    -- runs (run 51743291299: "NODE MOVE started: rsv-e11-nodes-0 (proxy)", never a NODE RESERVE).
+    -- The master's node is cordoned only: its pod is still a data pod whose move is blocked.
     let _ ← startDrain p.replica.node 900
-    let _ ← startDrain p.master.node 900
     let two ← waitForCondition "a reservation exists" 300 (return !(← rsvPods c).isEmpty)
     if !two then
       fails := fails ++ ["no reservation pod"]
@@ -615,6 +661,7 @@ def e11 (c : Ctx) : IO TestResult := do
       worst := max worst (← rsvPods c).length
       IO.sleep 5000
     if worst > 1 then fails := fails ++ [s!"{worst} reservation pods at once, 1 expected (maxInFlight)"]
+    stopDrain p.replica.node
     uncordon p.master.node
     uncordon p.replica.node
     return result fails
@@ -883,6 +930,11 @@ def e16 (c : Ctx) : IO TestResult := do
     discard <| waitForCondition "the new operator is past its grace period" 300 do
       return containsSubstr (← operatorLogs c) "grace period over"
     let after ← rsvPods c
+    -- the fake CA's delay must outlast the operator's startup grace (120 s): with the node released while the
+    -- operator was down, the whole flow (waiting, bound, move, hand-off) ran before this look (run 51743291299:
+    -- "0 reservation pods", "never reached waiting" — the record was already collected)
+    if after.isEmpty && (← movedAway c t.pod t.uid t.node) then
+      return .fail (unobservable "the reservation was already collected (the move completed) when the new operator was past its grace period: the node came while the operator was down")
     if after.length != 1 then fails := fails ++ [s!"{after.length} reservation pods after the restart (1 expected): {after}"]
     if before.head? != after.head? then fails := fails ++ [s!"the reservation pod changed ({before} -> {after})"]
     if !(← waitForCondition "the record says waiting or later" 180 do
@@ -912,6 +964,10 @@ def e17 (c : Ctx) : IO TestResult := do
       rsvDiag c
       return .fail "no reservation pod"
     let first ← rsvPods c
+    -- the drain of startMove must not outlive the first cordon: after the uncordon the node guard
+    -- allows its evictions, the pod is replaced (new UID, Pending on the cordoned node) and there
+    -- is no pod left to move (run 51743291299: the UID changed, no move, no second reservation)
+    stopDrain t.node
     uncordon t.node
     if !(← waitForCondition "the reservation pod is deleted" 180 (return (← rsvPods c).isEmpty)) then
       fails := fails ++ ["the reservation pod was not deleted after the uncordon"]
@@ -919,6 +975,7 @@ def e17 (c : Ctx) : IO TestResult := do
     | some p => if p.uid != t.uid then return .fail (notSetUp "the pod was replaced; the same UID is the point of the scenario")
     | none => return .fail (notSetUp "the pod is gone")
     discard <| kubectl ["cordon", t.node]
+    let _ ← startDrain t.node 900
     if !(← waitForCondition "a second reservation pod exists" 180 do
         let now ← rsvPods c
         return !now.isEmpty && now != first) then
@@ -929,6 +986,7 @@ def e17 (c : Ctx) : IO TestResult := do
     if units.length != 2 then fails := fails ++ [s!"{units.length} request unit(s), 2 expected: {units}"]
     if !units.any (·.endsWith "/1") || !units.any (·.endsWith "/2") then fails := fails ++ [s!"the attempts are not 1 and 2: {units}"]
     if !units.all (·.startsWith t.uid) then fails := fails ++ [s!"a unit is not keyed by the pod UID {t.uid}: {units}"]
+    stopDrain t.node
     uncordon t.node
     return result fails
 
@@ -971,7 +1029,7 @@ def suites : List TestSuite :=
   , suiteOf "zone" { cfgOf "rsv-e8" (reserveEnv 1200) with dataZone := some "zone-a" } { maxNodes := 2, delaySec := 10, wantZone := some "zone-a", wrongFirst := true }
       "E8: the pods and their reservation require zone-a: the first node the autoscaler adds is zone-b (the reservation does not bind there), the zone-a node comes later and takes the move; the wrong node is scaled down"
       e8 (zones := ["zone-a", "zone-a", "zone-a", "zone-b", "zone-a"])
-  , suiteOf "spread-skew" (cfgOf "rsv-e13" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
+  , suiteOf "spread-skew" (cfgOf "rsv-e13" (reserveEnv 1200 ++ rollingOff)) { maxNodes := 1, delaySec := 10 }
       "E13: the reservation is placeable but the recreated pod is not (hard zone spread in the new template): the old pod is not released, FlareCordonMovePlacementRejected, no second reservation"
       e13 (zones := ["zone-a", "zone-a", "zone-a", "zone-a", "zone-b"])
   , suiteOf "template-pre-pending" (cfgOf "rsv-e14" (reserveEnv 1200)) { maxNodes := 1, delaySec := 60 }
@@ -980,13 +1038,13 @@ def suites : List TestSuite :=
   , suiteOf "template-pre-released" (cfgOf "rsv-e15" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
       "E15: the StatefulSet template cannot be read right before released: unverified, the old pod is not released; readable again, the move completes"
       e15
-  , suiteOf "crash-after-create" (cfgOf "rsv-e16" (reserveEnv 1200)) { maxNodes := 1, delaySec := 30 }
+  , suiteOf "crash-after-create" (cfgOf "rsv-e16" (reserveEnv 1200)) { maxNodes := 1, delaySec := 240 }
       "E16: the operator is killed right after the reservation pod was created, before waiting is persisted: one reservation pod, one request unit, the deadline not extended, the move completes"
       e16
   , suiteOf "recordon" (cfgOf "rsv-e17" (reserveEnv 1200)) { maxNodes := 1, delaySec := 120 }
       "E17: the same pod UID is uncordoned and cordoned again: a fresh attempt key (attempt 2), a second reservation pod, two request units"
       e17
-  , suiteOf "template-changed" (cfgOf "rsv-e18" (reserveEnv 1200)) { maxNodes := 1, delaySec := 10 }
+  , suiteOf "template-changed" (cfgOf "rsv-e18" (reserveEnv 1200 ++ rollingOff)) { maxNodes := 1, delaySec := 10 }
       "E18: OnDelete, the old pod fits and the new template (a 900Gi memory request) would not: the check reads the template, the old pod is not released"
       e18 ]
 

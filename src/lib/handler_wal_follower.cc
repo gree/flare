@@ -152,7 +152,7 @@ int handler_wal_follower::run() {
 		this->_park();
 		return -1;
 	}
-	if (stats_object != NULL) stats_object->follow_set_source(string(source), rdb->get_source_epoch());
+	if (stats_object != NULL) stats_object->follow_set_source(string(source), rdb->get_source_epoch(), rdb->get_repl_last_lsn());
 	if (stats_object != NULL) stats_object->follow_set_state(stats::follow_initial_sync, "");
 
 	int backoff = 1;

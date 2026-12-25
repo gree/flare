@@ -8476,6 +8476,32 @@ void test_follow_reasons_are_named() {
 	cut_assert_equal_string("source_has_no_epoch", handler_wal_follower::reason_for(op_repl_sync_wal::client_no_epoch));
 }
 
+// flare-continuation-seqspace: the applied position only rises within one
+// history, but a follower of another history (a continuation resumes in the
+// successor's own sequence space) starts from its own cursor: the position of
+// the history left must not stay as a high-water mark.
+void test_follow_position_restarts_when_the_history_changes() {
+	stats_object->follow_set_source("10.0.0.1:12121", "3:abc", 100);
+	stats_object->follow_note_source_position(15114800);
+	stats_object->follow_note_progress(15114727);
+	stats::follow_record r = stats_object->get_follow_record();
+	cppcut_assert_equal(static_cast<uint64_t>(15114727), r.applied_lsn);
+	// the same history again (a restarted follower): nothing is lowered
+	stats_object->follow_set_source("10.0.0.1:12121", "3:abc", 7);
+	r = stats_object->get_follow_record();
+	cppcut_assert_equal(static_cast<uint64_t>(15114727), r.applied_lsn);
+	// the continued history: the successor's own space, from S
+	stats_object->follow_set_source("10.0.0.2:12121", "4:def", 7728188);
+	r = stats_object->get_follow_record();
+	cppcut_assert_equal(static_cast<uint64_t>(7728188), r.applied_lsn);
+	cppcut_assert_equal(static_cast<uint64_t>(0), r.source_lsn);
+	stats_object->follow_note_source_position(7728880);
+	stats_object->follow_note_progress(7728500);
+	r = stats_object->get_follow_record();
+	cppcut_assert_equal(static_cast<uint64_t>(7728500), r.applied_lsn);
+	cppcut_assert_equal(static_cast<uint64_t>(7728880), r.source_lsn);
+}
+
 // The record the operator reads: state, reason, position and — always — the
 // time the source's position was observed.
 void test_follow_record_carries_state_reason_and_observation_time() {

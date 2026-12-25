@@ -945,9 +945,9 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
       if movable && (role == "master" || role == "slave") && part >= 0 then
         (others, succ) ← collectCopies st pods repairLed ns cordoned k part role false
       -- the plan (keep / reseed / blocked) is made before anything is
-      -- changed, for a pod that could start (a proxy holds no data)
+      -- changed, for a pod that could start (a proxy too: its claim may be node-local)
       let plan0 : NodeMove.MovePlan ←
-        if movable && (role == "master" || role == "slave") then planPod p.name else pure {}
+        if NodeMove.needsVolumePlan movable role then planPod p.name else pure {}
       -- capacity reservation: (1) before `pending` the recreated pod must be placeable on the reserved
       -- node (an unverified or refused placement keeps the move from starting); (2) a held / waiting
       -- reservation extends the blocked text
@@ -987,7 +987,7 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
     if ← save led then
       IO.eprintln s!"[flare-operator] NODE MOVE started: {m.pod} ({m.role}) on cordoned node {m.node}, request {m.id}"
       Bridge.emitEvent crName ns "FlareCordonMoveStarted"
-        s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}: {m.reason}" false
+        s!"moving pod {m.pod} ({m.role}) off cordoned node {m.node}: {m.reason}, request {m.id}" false
       -- C7 option B: allowed with only copies on other cordoned nodes left
       if let some c := cands.find? (·.pod == m.pod) then
         if NodeMove.leavesOnlyCordoned cordoned c.node c.others then

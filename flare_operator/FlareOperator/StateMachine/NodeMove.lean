@@ -1800,6 +1800,14 @@ def placeableNodes (nodes : List NodeFact) (pod : PodFact) (placed : List PodFac
   | .keep ns => ns
   | _ => []
 
+/-- Whether the volume plan (keep / reseed / blocked) is made for a candidate.
+    A proxy is planned too: it has no data of its own, but its recreated pod
+    needs a node its claim can reach — with a node-local claim and no plan the
+    move started, the pod was Unschedulable and the move ended STUCK. A pod
+    whose role is unknown is not planned (it is not movable). -/
+def needsVolumePlan (movable : Bool) (role : String) : Bool :=
+  movable && (role == "master" || role == "slave" || role == "proxy")
+
 /-- A flared pod on a cordoned node, with what the start decision needs. -/
 structure Cand where
   pod : String

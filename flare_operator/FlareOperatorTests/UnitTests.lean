@@ -156,7 +156,7 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNodeMoveVolume.results do
     check ctx name ok
-  for (name, ok) in FlareOperator.UnitTestsReservation.results do
+  for (name, ok) in FlareOperator.UnitTestsReservation.results ++ FlareOperator.UnitTestsReservation.proxyResults do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsMoveReadiness.results do
     check ctx name ok

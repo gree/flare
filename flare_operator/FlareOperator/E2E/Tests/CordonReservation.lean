@@ -36,6 +36,7 @@ import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
 import FlareOperator.E2E.Setup
 import FlareOperator.E2E.NodeOpsHarness
+import FlareOperator.E2E.ProxyMoveEvidence
 import FlareOperator.Kubectl
 
 namespace FlareOperator.E2E.Tests.CordonReservation
@@ -634,6 +635,39 @@ def rsvDiag (c : Ctx) : IO Unit := do
   let pvs ← kubectl ["get", "pv", "-o", "jsonpath={range .items[*]}{.metadata.name}{\" claim=\"}{.spec.claimRef.name}{\" affinity=\"}{.spec.nodeAffinity.required.nodeSelectorTerms}{\"\\n\"}{end}"]
   c.event s!"PV node affinity: {match pvs with | .ok o => o.take 2500 | .error e => e.take 200}"
 
+/-- `pod<TAB>reason` of every blocked candidate in the operator's record. -/
+def blockedRows (c : Ctx) : IO (List (String × String)) := do
+  match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o",
+      "jsonpath={range .status.nodeMoves.blocked[*]}{.pod}{\"\\t\"}{.reason}{\"\\n\"}{end}"] with
+  | .ok o => return ((o.splitOn "\n").filter (· != "")).map fun l =>
+      match l.splitOn "\t" with
+      | a :: b => (a, String.intercalate "\t" b)
+      | [] => (l, "")
+  | .error _ => return []
+
+/-- `(pod, id)` of the moves in the operator's record (any phase). -/
+def moveRows (c : Ctx) : IO (Option (List (String × String))) := do
+  match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o",
+      "jsonpath={range .status.nodeMoves.moves[*]}{.pod}{\"\\t\"}{.id}{\"\\n\"}{end}"] with
+  | .ok o => return some (((o.splitOn "\n").filter (· != "")).map fun l =>
+      match l.splitOn "\t" with
+      | a :: b => (a, String.intercalate "\t" b)
+      | [] => (l, ""))
+  | .error _ => return none
+
+/-- The messages of the operator's FlareCordonMoveStarted events, one per line; `none` when unreadable. -/
+def moveStartMessages (c : Ctx) : IO (Option (List String)) := do
+  match ← kubectl ["get", "events", "-n", c.cfg.«namespace», "--field-selector", "reason=FlareCordonMoveStarted", "-o",
+      "jsonpath={range .items[*]}{.message}{\"\\n\"}{end}"] with
+  | .ok o => return some ((o.splitOn "\n").filter (· != ""))
+  | .error _ => return none
+
+/-- The PV of claim `data-<pod>` is pinned to `node` (node-local storage). -/
+def claimPinnedTo (pod node : String) : IO Bool := do
+  match ← kubectl ["get", "pv", "-o", "jsonpath={range .items[*]}{.spec.claimRef.name}{\" \"}{.spec.nodeAffinity.required.nodeSelectorTerms}{\"\\n\"}{end}"] with
+  | .ok o => return (o.splitOn "\n").any fun l => l.startsWith s!"data-{pod} " && containsSubstr l s!"\"{node}\""
+  | .error _ => return false
+
 def e11 (c : Ctx) : IO TestResult := do
   if !(← operatorUp c) then return .fail (notSetUp "the operator did not finish its startup grace period")
   match ← c.placement with
@@ -642,28 +676,90 @@ def e11 (c : Ctx) : IO TestResult := do
     match ← requireNoSpare c with
     | .error e => return .fail e
     | .ok _ => pure ()
-    c.conditions ["E11: two workers with a flared pod cordoned at once (the replica's drained, as in the other scenarios), maxInFlight 1"]
+    c.conditions ["E11: two workers with a flared pod cordoned and drained at once (the master is handed over and turns into a proxy), maxInFlight 1"]
+    let old := p.master
+    -- the old master's claim must be node-local: that is what makes its proxy unmovable
+    if !(← claimPinnedTo old.name old.node) then
+      return .fail (notSetUp s!"the claim data-{old.name} is not pinned to {old.node}")
     let mut fails : List String := []
-    discard <| kubectl ["cordon", p.replica.node]
-    discard <| kubectl ["cordon", p.master.node]
-    -- Only the replica's node is drained. A drain of the master's node asks the node guard to hand the
-    -- master over first; the old master turns into a PROXY, whose move has no volume plan (nothing to
-    -- block) and starts at once — it becomes the active move, so no reservation is asked for while it
-    -- runs (run 51743291299: "NODE MOVE started: rsv-e11-nodes-0 (proxy)", never a NODE RESERVE).
-    -- The master's node is cordoned only: its pod is still a data pod whose move is blocked.
+    let cleanup : IO Unit := do
+      stopDrain p.replica.node
+      stopDrain old.node
+      uncordon old.node
+      uncordon p.replica.node
+    for n in [p.replica.node, old.node] do
+      if let .error e := ← kubectl ["cordon", n] then
+        cleanup
+        return .fail (notSetUp s!"cordon {n} failed: {e.take 200}")
+    -- Both nodes are drained. The drain of the master's node asks the node guard to hand the master over
+    -- first; the old master turns into a PROXY whose claim is node-local. Its move must be blocked like a
+    -- data pod's (no move started without a plan, which ended STUCK in run 51743291299), so a reservation
+    -- is asked for and at most one exists at a time.
     let _ ← startDrain p.replica.node 900
-    let two ← waitForCondition "a reservation exists" 300 (return !(← rsvPods c).isEmpty)
-    if !two then
-      fails := fails ++ ["no reservation pod"]
+    let _ ← startDrain old.node 900
+    let draining (n : String) : IO Bool := do
+      let r ← IO.Process.output { cmd := "pgrep", args := #["-f", s!"kubectl drain {n} "] }
+      return r.exitCode == 0
+    if !(← draining p.replica.node) || !(← draining old.node) then
+      cleanup
+      return .fail (notSetUp "a background drain did not start")
+    -- the precondition of the path under test: the old master is a proxy in the operator's map, same pod (UID)
+    let proxied ← waitForCondition s!"{old.name} is handed over and becomes a proxy" 240 do
+      let v ← c.nodeView
+      return v.any fun e => podOfFqdn e.fqdn == old.name && e.role == 2
+    if !proxied then
       rsvDiag c
+      cleanup
+      return .fail s!"UNOBSERVED (counts as a failure): {old.name} never became a proxy after the drain of {old.node}"
+    -- the proxy's move is blocked, for its node-local claim
+    let blockedOk ← waitForCondition s!"the proxy {old.name} is blocked (node-local claim)" 180 do
+      return (← blockedRows c).any fun (pod, why) => pod == old.name && containsSubstr why "node-local"
+    if !blockedOk then
+      fails := fails ++ [s!"the proxy {old.name} was never recorded as blocked for its node-local claim: {(← blockedRows c)}"]
+    if !(← waitForCondition "a reservation exists" 300 (return !(← rsvPods c).isEmpty)) then
+      fails := fails ++ ["no reservation pod"]
+    -- observation window: at most one reservation; until a PLANNED move of the proxy starts, the old pod stays (same UID,
+    -- same node). "Planned" is proven by the operator's FlareCordonMoveStarted event of THAT move id naming a destination
+    -- (the record's reason is rewritten by later phases; a reservation alone proves nothing). No such event = a failure.
     let mut worst := 0
+    let mut unread := 0
+    let mut planned := false
+    let mut pendingMove : Option String := none
     for _ in [0:12] do
       worst := max worst (← rsvPods c).length
+      if !planned then
+        match ← moveRows c with
+        | some ms =>
+          if let some (_, mid) := ms.find? (·.1 == old.name) then pendingMove := some mid
+        | none => unread := unread + 1
+      if let some mid := pendingMove then
+        if !planned then
+          match ← moveStartMessages c with
+          | some msgs =>
+            match FlareOperator.E2E.ProxyMoveEvidence.verdict old.name mid msgs with
+            | .ok true =>
+              planned := true
+              c.event s!"a planned move of the proxy started (request {mid}): {msgs.filter (fun m => containsSubstr m s!"request {mid}")}"
+            | .ok false =>
+              fails := fails ++ [s!"a move of the proxy {old.name} (request {mid}) started without a destination: {msgs}"]
+              break
+            | .error _ => pure ()   -- the event may lag the record: read again next sample
+          | none => unread := unread + 1
+      if !planned then
+        match ← podOf c old.name with
+        | some q =>
+          if q.uid != old.uid || q.node != old.node then
+            fails := fails ++ [s!"the proxy {old.name} was replaced with no proven planned move (uid {old.uid} -> {q.uid}, node {q.node})"]
+            break
+        | none => unread := unread + 1
       IO.sleep 5000
+    if let some mid := pendingMove then
+      if !planned && fails.isEmpty then
+        fails := fails ++ [s!"UNOBSERVED (counts as a failure): the move {mid} of the proxy {old.name} has no FlareCordonMoveStarted event naming its destination"]
+    if unread > 0 then fails := fails ++ [s!"UNOBSERVED (counts as a failure): {unread} read(s) of the pod or the move record failed in the window"]
     if worst > 1 then fails := fails ++ [s!"{worst} reservation pods at once, 1 expected (maxInFlight)"]
-    stopDrain p.replica.node
-    uncordon p.master.node
-    uncordon p.replica.node
+    if !fails.isEmpty then rsvDiag c
+    cleanup
     return result fails
 
 def e12 (c : Ctx) : IO TestResult := do

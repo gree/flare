@@ -2629,6 +2629,25 @@ model (`kind-not-modelled`: `matchLabelKeys`, `minDomains` > 1, a non-default no
 scheduler other than the default). The old pod is kept and the move is not released; the check repeats every pass, so it
 passes by itself once the template is readable / the layout fits, and it is never decided by "the old pod would fit".
 
+**`FlareCordonMovePlacementViolation`** (the recreated pod was bound to a node in violation of a constraint the check
+models, e.g. a hard spread): the move is stopped (`STUCK`, `FlareCordonMoveStuck`) and stays stopped. **For 24 h from the
+violation** (`violationStopMs`, counted from the record's `phaseMs`; the record shows `holdUntilMs`) two things hold for the
+whole cluster: **no further move starts** (every candidate is `blocked` with `moves are stopped: the recreated pod … was
+bound in violation of a constraint …`), and **the stopped move takes no step and no action** — it is not released, not
+labelled serving again, not cancelled and not finished, even when its pod later looks ready (from the pass that found the
+violation on). A move stuck for a deadline alone is not affected.
+
+```
+kubectl get flarecluster <name> -n <ns> -o jsonpath='{.status.nodeMoves.reservations}'   # violation, holdUntilMs, moveId
+kubectl get flarecluster <name> -n <ns> -o jsonpath='{.status.nodeMoves.moves}'          # the move: stuck, reason
+kubectl get events -n <ns> --field-selector reason=FlareCordonMovePlacementViolation
+```
+
+**To end it**: look at where the pod landed and fix the placement first (move the pod by hand, or accept it). Then either
+wait for the 24 h to pass, or clear the records at once by switching `reserveCapacity.enabled` off and on again (the
+operator deletes every reservation pod of the cluster and clears the records at the next pass, see above). Without the
+violation record the stopped move is stepped again like any stuck move, and the next move may start.
+
 **Delete a reservation by hand**: `kubectl delete pod <name>`. A reservation in `waiting` is treated as a missing pod and
 asked again as attempt + 1 (within `maxAttempts` and the request cap); in `bound` before the release the move is cancelled
 and the room asked for again; after the release it is just collected. After a rollback to an operator without this feature

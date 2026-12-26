@@ -424,6 +424,20 @@ def Ledger.violationHalt (l : Ledger) (now : Nat) : Option String :=
   (l.reservations.find? fun r => !r.violation.isEmpty && now < r.holdUntilMs).map fun r =>
     s!"moves are stopped: the recreated pod {r.pod} was bound in violation of a constraint ({r.violation}); no further move starts until {violationStopMs / 3600000} h after it, or until the record is cleared by hand"
 
+/-- The record of `m0` to step in the move loop of a pass: the ledger's LATEST one, since the reservation step earlier in
+    the same pass may have stopped the move for a violation (`haltForViolation`). none = no transition and no action
+    this pass: the move is gone or finished, it was stopped earlier in this very pass (`m0`, read at the start of the
+    pass, was not stuck), or it is stuck while a violation of its reservation holds (`violationStopMs`, or until the
+    record is cleared by hand). A move stuck for a deadline alone is stepped as before. -/
+def Ledger.moveForStep (l : Ledger) (m0 : Move) (now : Nat) : Option Move :=
+  match l.moves.find? (·.id == m0.id) with
+  | none => none
+  | some m =>
+    if m.finished then none
+    else if m.stuck && !m0.stuck then none
+    else if m.stuck && l.reservations.any (fun r => r.moveId == m.id && !r.violation.isEmpty && now < r.holdUntilMs) then none
+    else some m
+
 /-- THE running move (one at a time). A stuck move is not it: it waits on
     something outside the operator, holds no copy, and is never released, so
     it does not stop the next move (risk B13). -/

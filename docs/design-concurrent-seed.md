@@ -71,7 +71,8 @@ receiver -> master   repl_sync_wal <cp_seq> <master_id> <epoch> <max_batches> <m
 - The token in `repl_sync_wal` marks the request as the attached reader of that serve. It changes nothing for the
   identity checks; it only lets the master (a) end the attach pin when the first slice from `cp_seq` is served (§4.1), (b) count
   and log the reader (`seed_reader_*` metrics), (c) clamp a reader that does not match a live serve (`unknown_seed`).
-  A `repl_sync_wal` with a token that names no live serve is answered `SERVER_ERROR seed_unknown`: the reader stops and the seed fails closed.
+  A `repl_sync_wal` with a token that names no live serve is answered `SERVER_ERROR seed_unknown`: the reader stops and the seed fails closed, except before the first slice:
+  the serve of a small snapshot ends before the reader's first request, nothing was spooled, and the seed goes on as the serial one.
 
 ### 1.3 Where the second stream runs
 
@@ -140,7 +141,7 @@ Rules:
 
 1. **Precheck before the first byte** (receiver): `free(staging fs) ≥ total_bytes (from the header) + spool_min + floor`, with `spool_min = max(1 GiB, 2 × recent WAL bytes per
    second × (estimated transfer time + 600 s))`, where the rate is read from the first slices of the reader (it starts reading before the first FILE; the check is done when the
-   first FILE header arrives, so the estimate has data). Fail → `no_space` through the existing blocker path (`handler_reconstruction.cc:1397`) / the standby's `seed: no space`.
+   first FILE header arrives, so the estimate has data). Fail → the concurrent seed is not used (the reader stops, the spool is removed) and the seed goes on as the serial one, in both paths; the same when the header leaves no room for the spool.
 2. **Cap** `seed-wal-spool-max-bytes` (receiver option; 0 = auto = min(free − S − floor, 25 % of the device, 256 GiB)).
 3. **Full → pause, never drop.** At the cap the reader stops asking for new batches. The connection is kept: in dial a `stats` probe every 60 s keeps the control session from being idle (the rule of 04fe1467: a `stats` is a request,
    and the control loop answers it, `external_follower_dial.cc:599`); in cluster and pull the idle connection is simply held. The pause ends when replay frees space (replay cannot start before the files are in) or when the master has

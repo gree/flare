@@ -102,7 +102,10 @@ Code: `src/lib/rebuild_seed.{h,cc}` (the attempt's glue, testable without a clus
   catch-up asks the master for the rest); `failed` (a replay refusal, or the reader FAILED - never accepted quietly); `stopped` (shutdown).
 * Failure: the staging copy and the spool are removed, the live copy is kept (the redundant-copy discard of the operator's grant happens BEFORE
   the copy as before; the spool is only for the staging copy). The attempt is counted `seed_aborted_total{reason}`. A reader/replay failure
-  returns (retry with a new checkpoint) and does not fall back to the serial dump; `no_space` parks the rebuild like the files' own check.
+  returns (retry with a new checkpoint) and does not fall back to the serial dump.
+* Back to the serial path (not a failure, not counted): no room for the spool (header or first FILE), a reader that cannot be
+  started, or `ended_unattached()` (`seed_unknown` before the first slice): the reader and the spool are dropped, the received
+  checkpoint is used and `start_lsn = cp_seq`. The standby does the same and its follower reads on from the checkpoint.
 * Test seam (E2E only): `FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS` waits before the first replay round.
 
 ## Not in this PR

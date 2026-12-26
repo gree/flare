@@ -1244,7 +1244,7 @@ private:
 			if (!watch && spool != NULL && kick && kick->valid()) {
 				seed_spool::seed_wal_spool* sp = spool;
 				std::shared_ptr<seed_spool::socket_kick> k = kick;
-				watch.reset(new seed_spool::reader_watch([sp]() { return sp->failed(); }, [k]() { k->fire(); }));
+				watch.reset(new seed_spool::reader_watch([sp]() { return seed_spool::reader_ends_transfer(*sp); }, [k]() { k->fire(); }));
 				if (!watch->start()) {
 					watch.reset();
 				}
@@ -1257,6 +1257,24 @@ private:
 				watch.reset();
 			}
 			kick.reset();
+		}
+		// The concurrent seed is not used: the reader and its spool go and the seed is the classic serial one (the follower
+		// reads on from the checkpoint). Not a failure of the seed, so it is logged and not counted in seed_aborted.
+		void serial(const std::string& why) {
+			log_notice("partition %d: seed: %s: back to the classic serial seed", f->_p.partition, why.c_str());
+			stop_watch();
+			if (spool != NULL) {
+				spool->stop();
+				delete spool;
+				spool = NULL;
+			}
+			if (!dir.empty() && copy_fs::dir_exists(dir)) {
+				copy_fs::remove_tree_path(dir);
+			}
+			if (concurrent) {
+				concurrent = false;
+				f->_spool_ended();
+			}
 		}
 		~seed_attempt() {
 			stop_watch();
@@ -1446,8 +1464,8 @@ private:
 				return false;
 			}
 			if (mkdir_p(this->_spool_base()) < 0) {
-				why = std::string(seed_spool::kReasonSpoolIo) + ": cannot create " + this->_spool_base();
-				return false;
+				sa->serial("cannot create " + this->_spool_base());
+				return true;
 			}
 			sa->total_bytes = h.total_bytes;
 			sa->same_device = this->_c.seed_spool_dir.empty() || copy_fs::same_device(this->_c.seed_spool_dir, this->_p.data_dir);
@@ -1465,9 +1483,9 @@ private:
 				cap = seed_spool::auto_cap_disk(si.free_bytes, sa->same_device ? h.total_bytes : 0, floor, si.device_bytes);
 			}
 			if (cap == 0) {
-				why = "no_space: no room for the WAL spool beside the snapshot (" + (si.unreadable.empty() ? std::string("free ")
-					+ boost::lexical_cast<std::string>(si.free_bytes) : si.unreadable) + ")";
-				return false;
+				sa->serial("no room for the WAL spool beside the snapshot (" + (si.unreadable.empty() ? std::string("free ")
+					+ boost::lexical_cast<std::string>(si.free_bytes) : si.unreadable) + ")");
+				return true;
 			}
 			cfg.cap_bytes = cap;
 			const bool same = sa->same_device;
@@ -1477,10 +1495,8 @@ private:
 			};
 			sa->spool = new seed_spool::seed_wal_spool(cfg, io.factory);
 			if (sa->spool->start() < 0) {
-				why = sa->spool->reason();
-				delete sa->spool;
-				sa->spool = NULL;
-				return false;
+				sa->serial("the WAL reader cannot start: " + sa->spool->reason());
+				return true;
 			}
 			sa->concurrent = true;
 			sa->start_watch();
@@ -1489,7 +1505,7 @@ private:
 			return true;
 		});
 		// the precheck of space before the first byte (§2.4 rule 1): the first slices have measured the WAL rate
-		sp->set_first_file_hook([this, sa, floor](std::string& why) -> bool {
+		sp->set_first_file_hook([this, sa, floor](std::string&) -> bool {
 			if (!sa->concurrent) {
 				return true;
 			}
@@ -1504,16 +1520,16 @@ private:
 				ok = seed_spool::precheck_ok(seed_spool::probe_space(this->_spool_base()), 0, spool_min, floor, &w)
 					&& seed_spool::precheck_ok(seed_spool::probe_space(this->_p.data_dir), sa->total_bytes, 0, floor, &w);
 			}
-			if (!ok) {
-				why = "no_space: " + (w.empty() ? std::string("the files and the WAL spool do not fit") : w);
-				return false;
+			// a reader that has already failed for another reason keeps its failure: the seed ends with it
+			if (!ok && !seed_spool::reader_ends_transfer(*sa->spool)) {
+				sa->serial("no room: " + (w.empty() ? std::string("the files and the WAL spool do not fit") : w));
 			}
 			return true;
 		});
 	}
 	// the transfer's watch: an ended reader ends the transfer at once (the seed fails while the files still arrive)
 	bool _reader_alive(seed_attempt* sa, std::string& w) {
-		if (sa->spool != NULL && sa->spool->failed()) {
+		if (sa->spool != NULL && seed_spool::reader_ends_transfer(*sa->spool)) {
 			w = "seed reader: " + sa->spool->reason();
 			return false;
 		}
@@ -1564,6 +1580,12 @@ private:
 				}
 				// the reader is over (the source went away, purged the position, switched): what is durable is applied. The
 				// copy is proven and valid to its cursor; the follower asks the source from there and judges it as it always did.
+				if (sa.spool->ended_unattached()) {
+					// the reader's first request was answered only after the transfer: not a failure of the seed
+					log_notice("partition %d: seed: the source's serve ended before the WAL reader attached: back to the classic serial seed, the follower continues from %llu",
+						this->_p.partition, (unsigned long long)rr.cursor);
+					return this->_spool_handoff(sa, rec);
+				}
 				if (!reader_reason.empty()) {
 					this->_seed_aborted(sa, reader_reason);
 				}
@@ -1789,13 +1811,16 @@ private:
 		delete sp;
 		sa.stop_watch();
 		c->close();
+		if (rc == 0 && sa.spool != NULL && sa.spool->ended_unattached()) {
+			sa.serial("the source's serve ended before the WAL reader attached");
+		}
 		if (rc == 0 && sa.spool != NULL && sa.spool->failed()) {
 			this->_seed_aborted(sa, sa.spool->reason());
 			this->_set_error("seed: the WAL reader failed (" + sa.spool->reason() + ")");
 			return false;
 		}
 		if (rc != 0) {
-			if (sa.spool != NULL && sa.spool->failed()) {
+			if (sa.spool != NULL && seed_spool::reader_ends_transfer(*sa.spool)) {
 				this->_seed_aborted(sa, sa.spool->reason());
 				this->_set_error("seed: aborted (" + sa.spool->reason() + ")");
 			} else {
@@ -2061,7 +2086,10 @@ private:
 		delete sp;
 		sa.stop_watch();
 		snap->close();
-		if (sa.spool != NULL && sa.spool->failed()) {
+		if (rc == 0 && sa.spool != NULL && sa.spool->ended_unattached()) {
+			sa.serial("the source's serve ended before the WAL reader attached");
+		}
+		if (sa.spool != NULL && seed_spool::reader_ends_transfer(*sa.spool)) {
 			// the reader ended (the position was purged, the source changed or retired, the spool is full of a slow disk ...):
 			// the seed fails now, while the files were still arriving, and nothing is committed
 			const std::string why = sa.spool->reason();

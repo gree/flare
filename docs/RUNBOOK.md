@@ -1462,12 +1462,15 @@ A new standby seed against a master of this release reads the WAL while the snap
   from the spool (log `restart during the replay: the spool ... is resumed`); it takes **no** snapshot. A following
   standby that is only upgraded has no `spool` line and is not re-seeded.
 * A seed that ends is counted: `seed_aborted=<reason>:<n>` in the status line, `flare_standby_seed_aborted_total{reason}`.
+* A concurrent seed that cannot start (no room for the spool beside the files, checked at the header and at the first FILE;
+  the reader cannot be started) or whose master's serve ends before the reader attached (a small snapshot) is not a failure:
+  the seed goes on as the classic serial one, nothing is counted, and the log says `back to the classic serial seed` with the
+  reason. The serial seed has no spool: the follower needs the WAL after the checkpoint from the master's own retention.
 
 | reason | meaning | what to do |
 |---|---|---|
 | `seed_wal_lost` | the master purged the reader's position (the reader stopped for longer than `rocksdb-wal-ttl-seconds`, or the archive grew past `rocksdb-wal-size-limit-mb`: full spool, slow disk, stalled receiver) | raise the spool cap or use a faster disk (`seed_spool_dir`), lower `snapshot_bwlimit_kbps`, give the master a larger `rocksdb-wal-ttl-seconds` / `rocksdb-wal-size-limit-mb`; the request is still there and the next attempt takes a new checkpoint |
 | `spool_disk_slow` | a batch stayed in memory longer than `seed_spool_max_lag_s`: the disk cannot keep up with the WAL | faster disk for the spool, `seed_spool_dir` |
-| `no_space` | the files plus the spool do not fit (checked at the first FILE) | free space or `seed_spool_dir`; on tmpfs the spool counts as memory |
 | `source_changed`, `epoch_mismatch`, `checkpoint_identity`, `source_retired`, `source_lost`, `seed_unknown` | a master switch (planned: the retiring master; unplanned: the connection) or a change of identity during the seed | nothing is committed; the next attempt seeds from the new master (a held copy needs `--wal-standby-reset` as before) |
 | `seam_gap`, `seam_overlap`, `crc_mismatch`, `bad_batch`, `wire_fault`, `unknown_reply` | the stream broke a rule (a hole, a corrupt batch, an unexpected reply) | the seed is refused and retried; report it if it repeats |
 | `spool_io`, `spool_dirty` | the spool could not be written, or its directory holds something that is not an attempt's | check the disk and the directory |
@@ -1518,7 +1521,10 @@ catch-up to L1, the verify, the seal and the switch (docs/design-concurrent-seed
   `seed-wal-reader-max-bps` (64 MiB/s).
 * every way an attempt ends removes the spool (`rebuild-spool-*` in the data dir; a process start removes what a crashed one
   left). The live copy is never touched before the switch, as before. A failed attempt is retried with a new checkpoint (the
-  serial dump is NOT the fallback for a reader that failed); `no_space` parks the rebuild as for the files.
+  serial dump is NOT the fallback for a reader that failed).
+* no room for the spool, a reader that cannot be started, or a serve that ended before the reader attached: the attempt is
+  not refused and not counted; it goes on as the serial rebuild (log `back to the serial rebuild` with the reason) and
+  catches up from the checkpoint. Only the files' own space check parks the rebuild as `no_space`.
 * a reader that stops quietly because the master's serve has ended is not a failure: what it received is replayed and the
   catch-up to L1 asks the master for the rest, from the master's own retention (`rocksdb-wal-ttl-seconds`,
   `rocksdb-wal-size-limit-mb`), as every catch-up does.

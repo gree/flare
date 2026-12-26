@@ -799,12 +799,19 @@ struct seed_wal_spool::impl {
 		}
 		this->conn.reset();
 	}
+	bool unattached_locked() const {
+		return this->failed && this->reason == kReasonSeedUnknown && this->slices == 0 && !this->cfg.token.empty();
+	}
 	void fail_locked(const string& r) {
 		if (!this->failed) {
 			this->failed = true;
 			this->reason = r;
-			log_warning("seed spool: attempt fails: %s (head %llu, durable %llu)", r.c_str(),
-				(unsigned long long)this->head, (unsigned long long)this->durable_head);
+			if (this->unattached_locked()) {
+				log_notice("seed spool: the source's serve ended before the reader attached (%s): the reader stops", r.c_str());
+			} else {
+				log_warning("seed spool: attempt fails: %s (head %llu, durable %llu)", r.c_str(),
+					(unsigned long long)this->head, (unsigned long long)this->durable_head);
+			}
 		}
 		pthread_cond_broadcast(&this->cv);
 	}
@@ -1389,6 +1396,18 @@ bool seed_wal_spool::failed() const {
 	const bool f = this->_p->failed;
 	pthread_mutex_unlock(&this->_p->mu);
 	return f;
+}
+
+bool seed_wal_spool::ended_unattached() const {
+	pthread_mutex_lock(&this->_p->mu);
+	const bool u = this->_p->unattached_locked();
+	pthread_mutex_unlock(&this->_p->mu);
+	return u;
+}
+
+bool reader_ends_transfer(const seed_wal_spool& sp) {
+	// a failure is final and no slice follows it, so the two questions agree
+	return sp.failed() && !sp.ended_unattached();
 }
 
 string seed_wal_spool::reason() const {

@@ -311,6 +311,10 @@ private:
 	reader_watch& operator=(const reader_watch&);
 };
 
+class seed_wal_spool;
+// Whether the reader's state must end the snapshot transfer: it failed, other than by ending unattached.
+bool reader_ends_transfer(const seed_wal_spool& sp);
+
 // How the watcher ends a read blocked on the snapshot stream without touching the receiving connection: a duplicate of the
 // connection's socket, taken before the watcher starts, that fire() only shuts down. A shutdown acts on the socket, not on
 // a descriptor, so the receiver's read (or write) returns at once, and the receiver alone keeps its connection, its buffers
@@ -343,6 +347,10 @@ public:
 	void cleanup();
 
 	bool failed() const;
+	// The source's serve was gone before the reader ever attached: failed with seed_unknown to a request naming the token,
+	// and no slice was ever served (a small snapshot is sent before the reader's first request). Nothing was spooled, so
+	// the caller drops the reader and goes on with the serial seed. Every other failure answers false (fail closed).
+	bool ended_unattached() const;
 	string reason() const;
 	bool running() const;
 	spool_stats snapshot() const;

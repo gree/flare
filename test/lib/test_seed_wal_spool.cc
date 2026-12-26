@@ -3013,8 +3013,8 @@ void test_kick_ends_a_blocked_read_and_leaves_the_connection_to_its_owner() {
 		cut_assert_true(r.ended_ms - t0 < 2000);
 		cut_assert_true(r.rc <= 0);
 		cut_assert_true(w->fired());
-		// the watcher did not close the receiver's connection: the receiver does, after the watcher is joined
-		cut_assert_true(kp.conn->is_available());
+		// the receiver's own read saw the end and closed its connection in its own thread (the watcher never touches it:
+		// test_kick_fire_leaves_the_connection_to_its_owner); a later close by the owner is harmless
 		delete w;
 		k.reset();
 		cppcut_assert_equal(0, kp.conn->close());
@@ -3048,7 +3048,6 @@ void test_kick_ends_a_receive_in_progress() {
 		cut_assert_true(r.lines > 100);
 		w.stop();
 		k.reset();
-		cut_assert_true(kp.conn->is_available());
 		kp.conn->close();
 	}
 	cppcut_assert_equal(fds0, open_fds());
@@ -3069,6 +3068,28 @@ void test_kick_unfired_leaves_the_socket_working() {
 		cut_assert_true(kp.conn->readline(&p) > 0);
 		cppcut_assert_equal(string("after\n"), string(p));
 		delete[] p;
+		kp.conn->close();
+	}
+	cppcut_assert_equal(fds0, open_fds());
+}
+
+// Firing changes nothing of the connection object (its socket number, buffers and state stay the owner's): only the owner's
+// next read sees the end, in the owner's thread.
+void test_kick_fire_leaves_the_connection_to_its_owner() {
+	const int fds0 = open_fds();
+	{
+		kick_pair kp;
+		{
+			socket_kick k(kp.conn);
+			cut_assert_true(k.valid());
+			k.fire();
+			cut_assert_true(kp.conn->is_available());
+		}
+		cut_assert_true(kp.conn->is_available());
+		char* p = NULL;
+		const int64_t t0 = mono_ms();
+		cut_assert_true(kp.conn->readline(&p) <= 0);
+		cut_assert_true(mono_ms() - t0 < 2000);
 		kp.conn->close();
 	}
 	cppcut_assert_equal(fds0, open_fds());
@@ -3110,7 +3131,6 @@ void test_rebuild_seed_a_failed_reader_ends_the_snapshot_read() {
 	pthread_join(r.th, NULL);
 	cut_assert_true(ended);
 	rs.transfer_done();
-	cut_assert_true(kp.conn->is_available());
 	kp.conn->close();
 	rs.end();
 }

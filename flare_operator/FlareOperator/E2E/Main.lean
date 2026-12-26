@@ -53,6 +53,7 @@ import FlareOperator.E2E.Tests.SnapshotPushTailFailClosed
 import FlareOperator.E2E.Tests.ReadBalance
 import FlareOperator.E2E.Tests.RestoreIsolated
 import FlareOperator.E2E.Tests.NodeOpsSwitch
+import FlareOperator.E2E.Tests.CordonReservation
 import FlareOperator.E2E.Tests.ClientServingGate
 import FlareOperator.E2E.Tests.HandoverWindowE2E
 import FlareOperator.E2E.Tests.ApiserverOutage
@@ -188,4 +189,4 @@ def main (args : List String) : IO UInt32 :=
     Tests.SnapshotPushSeed.suite,
     Tests.SnapshotPushTailFailClosed.suite,
     Tests.WebhookTls.suite
-  ] ++ Tests.NodeOpsSwitch.switchSuites ++ Tests.ClientServingGate.suites ++ Tests.HandoverWindowE2E.suites ++ [Tests.ApiserverOutage.suite, Tests.NodePlacementSpread.suite, Tests.OperatorMemoryBigNamespace.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalPreForwardFlip.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyDialCount.suite, Tests.WalStandbyHold.suite, Tests.WalStandbyUpgrade.suite, Tests.WalStandbyRetire.suite, Tests.WalStandbyRestore.suite, Tests.WalStandbySplit.suite] ++ Tests.WalStandbyDialRoll.suites ++ Tests.Rc81Rollback.suites ++ [Tests.WalPreGateMixed.suite, Tests.WalPreGateMixed.stopSuite]) args
+  ] ++ Tests.NodeOpsSwitch.switchSuites ++ Tests.CordonReservation.suites ++ Tests.ClientServingGate.suites ++ Tests.HandoverWindowE2E.suites ++ [Tests.ApiserverOutage.suite, Tests.NodePlacementSpread.suite, Tests.OperatorMemoryBigNamespace.suite, Tests.WalArchive.suite, Tests.WalFollowRollover.suite, Tests.WalFollowDrain.suite, Tests.WalStandbyFollow.suite, Tests.WalPreForwardFlip.suite, Tests.WalStandbyCaps.suite, Tests.WalStandbyDial.suite, Tests.WalStandbyDialCount.suite, Tests.WalStandbyHold.suite, Tests.WalStandbyUpgrade.suite, Tests.WalStandbyRetire.suite, Tests.WalStandbyRestore.suite, Tests.WalStandbySplit.suite] ++ Tests.WalStandbyDialRoll.suites ++ Tests.Rc81Rollback.suites ++ [Tests.WalPreGateMixed.suite, Tests.WalPreGateMixed.stopSuite]) args

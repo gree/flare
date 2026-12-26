@@ -161,6 +161,11 @@ jobs:
             {"group":"node-ops-cordon-c","suites":"node-ops-switch-tmpfs-cordon-stuck,node-ops-switch-tmpfs-cordon-master-noreply"},
             {"group":"node-ops-cordon-pvc","suites":"node-ops-switch-nfs-cordon-master,node-ops-switch-nfs-cordon-replica"},
             {"group":"node-ops-cordon-volume","suites":"node-ops-switch-nfs-zone-cordon-keep,node-ops-switch-nfs-zone-cordon-hold,node-ops-switch-static-cordon-pinned,node-ops-switch-nfs-zonedyn-cordon-reseed"},
+            {"group":"node-ops-cordon-reservation","suites":"cordon-reservation-success,cordon-reservation-off,cordon-reservation-timeout,cordon-reservation-operator-restart"},
+            {"group":"node-ops-cordon-reservation-b","suites":"cordon-reservation-leader-change,cordon-reservation-uncordon,cordon-reservation-scale-down,cordon-reservation-competitor"},
+            {"group":"node-ops-cordon-reservation-c","suites":"cordon-reservation-cutoff,cordon-reservation-cap,cordon-reservation-cr-deleted"},
+            {"group":"node-ops-cordon-reservation-d","suites":"cordon-reservation-zone,cordon-reservation-spread-skew,cordon-reservation-template-changed,cordon-reservation-template-pre-pending"},
+            {"group":"node-ops-cordon-reservation-e","suites":"cordon-reservation-template-pre-released,cordon-reservation-crash-after-create,cordon-reservation-recordon"},
             {"group":"node-ops-apiserver-outage","suites":"node-ops-apiserver-outage"},
             {"group":"node-ops-placement-spread","suites":"node-ops-placement-spread"},
             {"group":"node-ops-operator-memory","suites":"operator-memory-big-namespace"},
@@ -633,10 +638,15 @@ jobs:
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then
             kindcfg=.github/kind/multinode4.yaml
           fi
+          # the cordon capacity reservation: three flared workers and two standby ones (tainted by the suite; fake autoscaler)
+          case "$SUITE_GROUP" in node-ops-cordon-reservation*) multi=1 ;; esac
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',cordon-reservation-'; then multi=1; fi
           # the standby cordon move: 2 partitions x 2 copies, one pod per worker, and a fifth worker free
           if [ "$SUITE_GROUP" = node-ops-standby-dial-cordon ] || echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then
             kindcfg=.github/kind/multinode5.yaml
           fi
+          case "$SUITE_GROUP" in node-ops-cordon-reservation*) kindcfg=.github/kind/multinode5-standby.yaml ;; esac
+          if echo ",$SUITES," | grep -q ',cordon-reservation-'; then kindcfg=.github/kind/multinode5-standby.yaml; fi
           if [ "$multi" = 1 ]; then
             kind create cluster --name flare-e2e --config "$kindcfg" --wait 240s
             kubectl get nodes -L flare-e2e/data -o wide

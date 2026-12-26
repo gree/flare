@@ -1,6 +1,6 @@
 # Design: receive the snapshot and the WAL at the same time (external standby and in-cluster rebuild)
 
-Status: design, nothing implemented. Base: `origin/feature/lossless-switch` 60d5e91b.
+Status: design; PR 1-4 implemented (master side, receiver library, standby, in-cluster rebuild). Base: `origin/feature/lossless-switch` 60d5e91b.
 Issue: flare-rebuild-wal-retention (moved into rc82). Read with `docs/WAL_STANDBY_FOLLOW.md` (§4.1, §7.2),
 `docs/design-continuous-wal-replication.md`, `docs/design-rebuild-key-scans.md`, and the branch
 `design/rebuild-wal-retention` (`docs/design-rebuild-wal-retention.md` rev 4, `docs/design-rebuild-snapshot-pin.md`).
@@ -339,7 +339,7 @@ The production ratio is: transfer ≫ WAL TTL, transfer ≫ session read deadlin
   (`R ≤ S_cp`). *On today's code:* the TTL passes during the serve, the pin is lifted at its end, the follower's first request after the commit answers `lsn_purged` → HOLD (the 12/17 failure, reproduced at scale) — the test fails on the base, passes on the change.
 - **C2 same for pull and for the in-cluster rebuild** (a replica forced to rebuild with the same limits): rebuild converges, no abandon with `purged history` (`handler_reconstruction.cc:1209-1214`).
 - **C3 slot**: during an external seed (held by the delay seam) an in-cluster rebuild from the same master is served concurrently. *Today:* `busy` until the seed ends.
-- **C4 the reader falls behind**: spool cap tiny + a pause seam so the reader stops for > TTL → the seed aborts promptly with `seed_wal_lost` while the transfer is still running, not after the commit; live copy untouched.
+- **C4 the reader falls behind**: spool cap tiny + a pause seam so the reader stops for > TTL → the seed aborts promptly with `seed_wal_lost` while the transfer is still running, not after the commit; live copy untouched. The WAL TTL applies to archived WAL files only, so the source must also switch files while the reader stands: the E2E takes a snapshot of the source every 20 s (its checkpoint flushes every column family).
   *Today:* the same condition is found only after the commit (HOLD).
 - **C5 receiver restart** mid-transfer (first seed and a later seed): staging and spool removed, next attempt succeeds with a new `cp_seq`; for the later seed the live copy and its state are byte-identical before and after the abort.
 - **C6 restart during the replay (standby)**: the copy resumes from `spool=<attempt>`, converges, no gap (apply would refuse one).

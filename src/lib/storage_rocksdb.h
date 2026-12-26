@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
@@ -421,9 +422,21 @@ protected:
 	// resumes it (rebuild_resume) when a slot is free; in_flight = a staged
 	// copy, catch-up or switch is running right now
 	bool _rebuild_parked = false;
-	discard_grant _discard_grant;
+	discard_grant_slot _discard_grant;
+	uint64_t _rebuild_attempt = 0;
+	bool _awaiting_verdict = false;
+	bool _verdict_released = false;
 	uint64_t _redundant_discards = 0;
 	bool _rebuild_in_flight = false;
+	// concurrent seed, receiving side of the in-cluster rebuild (design §6.1, §8; under _mutex_rebuild_status)
+	bool _seed_recv_concurrent = true;			// seed-concurrent-wal = auto (off = the serial rebuild)
+	uint64_t _seed_recv_spool_max_bytes = 0;	// seed-wal-spool-max-bytes, 0 = auto
+	int _seed_recv_max_lag_s = 120;				// seed-spool-max-lag-s
+	uint64_t _seed_recv_reader_max_bps = 64ULL << 20;	// seed-wal-reader-max-bps
+	bool _seed_recv_active = false;
+	uint64_t _seed_recv_spool_bytes = 0;
+	uint64_t _seed_recv_lag_s = 0;
+	std::map<std::string, uint64_t> _seed_recv_aborted;
 	// design §9 / decision 2026-10-07 item 4: measured peaks, so the reserve
 	// is set from measurements (receiver = staged rebuild, source = serve)
 	struct peak_set {
@@ -438,6 +451,42 @@ protected:
 	peak_set _peaks_serve;
 	// design §5: a snapshot (serve or push) is being served from this node
 	bool _snapshot_serving = false;
+	// CONCURRENT SEED, master side (docs/design-concurrent-seed.md §4). Under _mutex_rebuild_status.
+	// Serve slots by class: a serve that keeps the whole-serve pin (an old receiver, the push, attach-pin off) takes
+	// every slot; an attach-pin serve takes the one of its class.
+	struct serve_entry {
+		int			cls;			// serve_in_cluster / serve_external
+		bool		whole;			// whole-serve pin: excludes every other serve
+		uint64_t	bytes;			// S_cp: the checkpoint's size (0 = not admitted by space yet)
+		serve_entry(): cls(0), whole(true), bytes(0) {}
+	};
+	std::map<string, serve_entry> _serves;			// checkpoint path -> slot
+	int _serve_slots_cap[2] = { 1, 1 };				// rocksdb-snapshot-serve-slots-in-cluster / -external
+	uint64_t _serve_slot_busy[2] = { 0, 0 };		// refusals, by class of the requester
+	uint64_t _serve_space_busy = 0;					// refusals for space
+	// the pins: when each held pin began (ms, monotonic) and how long the last released one lasted
+	std::multiset<uint64_t> _serve_pins;
+	uint64_t _serve_pin_last_ms = 0;
+	bool _attach_pin_enabled = true;				// rocksdb-snapshot-attach-pin
+	int _seed_attach_timeout_ms = 120000;			// seed-attach-timeout-ms
+	struct seed_attach_entry {
+		uint64_t	cp_seq;
+		bool		seq_known;
+		bool		pinned;				// the attach pin is held (released exactly once)
+		uint64_t	pin_started_ms;
+		uint64_t	opened_ms;
+		seed_attach_entry(): cp_seq(0), seq_known(false), pinned(false), pin_started_ms(0), opened_ms(0) {}
+	};
+	std::map<string, seed_attach_entry> _seed_attach;
+	uint64_t _seed_attach_timeouts = 0;
+	uint64_t _seed_reader_slices = 0;
+	uint64_t _seed_reader_batches = 0;
+	uint64_t _seed_reader_bytes = 0;
+	uint64_t _seed_reader_attached = 0;
+	uint64_t _seed_reader_unknown = 0;
+	// under _mutex_rebuild_status: marks the pin released (once) and returns true when the caller must now call
+	// enable_file_deletions() — after it has dropped the mutex (that call takes the whole lock)
+	bool _release_seed_attach_pin_locked(seed_attach_entry& e);
 	// verification captures (repl_snapshot capture mode): counts and the
 	// last outcome ("-" none, "served", "refused:<why>", "aborted:<why>")
 	uint64_t _capture_served = 0;
@@ -648,7 +697,7 @@ protected:
 	// in-place restore (docs/plan-inplace-restore-retention.md): the switch
 	// the restore hook prepared (RESTORE.switch naming staging-<attempt>)
 	int _apply_restore_switch();
-	void _release_snapshot_serve();
+	void _release_snapshot_serve(const string& path);
 	// marker present and the live copy is the post-quarantine empty copy (or
 	// the crash came before it was recorded)
 	bool _quarantined_now();
@@ -762,7 +811,10 @@ public:
 	// everything after that seq is in the master's WAL, so a peer that swaps
 	// this checkpoint in can finish with an incremental WAL sync from out_seq.
 	// Caller must remove_snapshot_checkpoint() when done streaming.
-	int create_snapshot_checkpoint(string& out_path, uint64_t& out_seq);
+	// cls: the requester's class (serve_in_cluster / serve_external); whole_pin: the serve keeps the whole-serve pin
+	// and so excludes every other serve (the default, and what the push and an old receiver need). -2 = busy.
+	enum serve_class { serve_in_cluster = 0, serve_external = 1 };
+	int create_snapshot_checkpoint(string& out_path, uint64_t& out_seq, int cls = serve_in_cluster, bool whole_pin = true);
 	int remove_snapshot_checkpoint(const string& path);
 	// Pin SST + archived-WAL deletion while a snapshot (+ its WAL tail) is
 	// being streamed, so the needed range cannot be purged mid-transfer no
@@ -771,6 +823,45 @@ public:
 	// disk growth bounded by the transfer duration.
 	int disable_file_deletions();
 	int enable_file_deletions();
+	// Space admission of an attach serve once its checkpoint's size is known: free >= floor + sum(S_cp of the serves
+	// running) + S_cp, floor = rocksdb-rebuild-reserve-bytes (0 when unset). false = busy, reason "space" (the serve is
+	// not registered as admitted; the caller removes its checkpoint).
+	bool snapshot_serve_admit_space(const string& cp_path, uint64_t cp_bytes, string& why);
+	// the whole-serve pin (old receiver, attach-pin off): counted, timed, balanced by serve_pin_drop. 0 = pinned
+	int serve_pin_take(uint64_t& started_ms);
+	void serve_pin_drop(uint64_t started_ms);
+	// the attach pin: registers the token and takes the pin. 0 = ok, -1 = the token is live already, -2 = pin failed
+	int seed_attach_open(const string& token);
+	void seed_attach_set_seq(const string& token, uint64_t cp_seq);
+	bool seed_attach_known(const string& token);
+	// a success slice from `lsn` was served for the token: releases the pin, once, when lsn == cp_seq; counts the reader
+	// (batches and bytes of the slice). Returns true when this call released the pin.
+	bool seed_attach_served(const string& token, uint64_t lsn, uint64_t batches, uint64_t bytes);
+	// the timeout of the attach window: releases the pin (once) when it has passed. true = this call released it
+	bool seed_attach_poll(const string& token);
+	// the serve ends: releases the pin when still held, forgets the token
+	void seed_attach_close(const string& token);
+	// reader that named no live serve (answered seed_unknown)
+	void seed_attach_note_unknown();
+	void set_snapshot_attach_pin(bool on)		{ this->_attach_pin_enabled = on; }
+	bool get_snapshot_attach_pin() const		{ return this->_attach_pin_enabled; }
+	void set_seed_attach_timeout_ms(int ms)	{ this->_seed_attach_timeout_ms = ms; }
+	int get_seed_attach_timeout_ms() const		{ return this->_seed_attach_timeout_ms; }
+	void set_snapshot_serve_slots(int in_cluster, int external);
+	struct seed_serve_stats {
+		uint64_t	pin_seconds;			// the longest pin held now, else the last released one
+		int			pins_held;
+		uint64_t	slot_busy[2];
+		uint64_t	space_busy;
+		uint64_t	attach_timeouts;
+		uint64_t	reader_slices, reader_batches, reader_bytes, reader_attached, reader_unknown;
+		int			serving[2];
+		int			attach_open;
+	};
+	void get_seed_serve_stats(seed_serve_stats& out);
+	// whether RocksDB currently deletes obsolete files (its own count of the pins: every disable balanced by one
+	// enable); false = at least one pin is held. For tests and diagnostics.
+	bool file_deletions_enabled();
 	// The bytes of every WAL file this DB holds now (live and archived); ~0 = not readable now. The tail drain
 	// of a demoted master (standby_retire_policy.h) reads it to bound the WAL its file-deletion pin keeps.
 	uint64_t wal_total_bytes();
@@ -1558,6 +1649,11 @@ public:
 	// --- staging (design §3) ---
 	// A new attempt id (also names staging-/retained- directories).
 	static string new_attempt_id();
+	// The WAL spool of an in-cluster concurrent seed lives BESIDE the staging copy, on the data dir's filesystem:
+	// <data_dir>/rebuild-spool-<attempt>. The prefix is its own (a standby's seed-spool-* directories share a data dir
+	// with nothing of this), and storage open removes what an earlier process left.
+	static const char* rebuild_spool_prefix() { return "rebuild-spool-"; }
+	string rebuild_spool_path(const string& attempt) const { return this->_data_dir + "/" + rebuild_spool_prefix() + attempt; }
 	// Open a separate instance on data_dir/staging-<attempt>: a NEW empty
 	// directory (existing_files=false; refused if it exists) or the files a
 	// snapshot transfer just wrote there (existing_files=true). It always gets
@@ -1587,9 +1683,36 @@ public:
 	void set_discard_grant(const discard_grant& g);
 	bool take_discard_grant(discard_grant& g);
 	void clear_discard_grant();
+	// the staged-rebuild attempt counter (a grant is bound to it) and the
+	// operator-verdict wait before the first capacity check of an attempt
+	uint64_t get_rebuild_attempt();
+	void note_rebuild_attempt_started();
+	void begin_verdict_wait();
+	void end_verdict_wait();
+	bool is_awaiting_verdict();
+	bool is_verdict_released();
+	bool has_discard_grant();
 	bool is_copy_discarded();
 	uint64_t get_redundant_discards();
 	void note_redundant_discard();
+	// concurrent seed, receiving side of the in-cluster rebuild: the options and what the stats show
+	void set_seed_receive(bool concurrent, uint64_t spool_max_bytes, int max_lag_s, uint64_t reader_max_bps);
+	struct seed_receive_config {
+		bool		concurrent;
+		uint64_t	spool_max_bytes;
+		int			max_lag_s;
+		uint64_t	reader_max_bps;
+	};
+	seed_receive_config get_seed_receive();
+	struct seed_receive_stats {
+		bool		active;				// a reader of this node's rebuild runs now
+		uint64_t	spool_bytes;
+		uint64_t	reader_lag_seconds;
+		std::map<std::string, uint64_t>	aborted;	// seed_aborted_total{reason}
+	};
+	void get_seed_receive_stats(seed_receive_stats& out);
+	void note_seed_receive(bool active, uint64_t spool_bytes, uint64_t lag_s);
+	void note_seed_aborted(const std::string& reason);
 	void set_rebuild_in_flight(bool b);
 	bool is_rebuild_in_flight();
 	// peaks: start a measurement window, sample (at most once a second unless
@@ -1629,8 +1752,11 @@ public:
 	// between the two records). discard-before-copy needs `may_discard_live`
 	// (the caller checked this node is neither a master nor an Active slave). `result` is one of
 	// applied, already:<recorded>, refused:<reason>. 0 = answered.
+	// `gate` (discard-before-copy): held from its recheck until the
+	// copy.discarded marker is durable; a recheck that fails refuses with
+	// its reason and nothing is written or deleted.
 	int discard_copy(const string& request_id, const string& operation, const string& copy_id,
-		bool may_discard_live, string& result);
+		bool may_discard_live, string& result, discard_commit_gate* gate = NULL);
 	static const char* const kApprovalsFile;
 	uint64_t get_staged_switched();
 	uint64_t get_staged_abandoned();
@@ -1712,6 +1838,9 @@ public:
 	// that room is RAM counted against the container's memory limit.
 	// Bytes of the local DB directory (the estimate of the incoming copy).
 	uint64_t local_copy_bytes();
+	// Bytes a wipe of the local copy is sure to release: allocated blocks
+	// (not the logical size) of files with no other link. A lower bound.
+	uint64_t reclaimable_copy_bytes();
 	// Bytes free for a staging copy: free space under the data dir and, when
 	// the data dir is tmpfs, the smaller of that and the cgroup memory
 	// headroom (limit - current usage, which includes the tmpfs pages and

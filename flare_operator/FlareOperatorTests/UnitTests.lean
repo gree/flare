@@ -61,6 +61,7 @@ import FlareOperatorTests.UnitTestsContinuationWindow
 import FlareOperatorTests.UnitTestsWindowApi
 import FlareOperatorTests.UnitTestsLeaseView
 import FlareOperatorTests.UnitTestsLeaseViewWindow
+import FlareOperatorTests.UnitTestsReplacementRefuse
 import FlareOperatorTests.UnitTestsNotReadyRejoin
 import FlareOperatorTests.UnitTestsCasToken
 import FlareOperatorTests.UnitTestsPerfRound
@@ -76,6 +77,7 @@ import FlareOperatorTests.UnitTestsPlacement
 import FlareOperatorTests.UnitTestsFailover
 import FlareOperatorTests.UnitTestsNodeMove
 import FlareOperatorTests.UnitTestsNodeMoveVolume
+import FlareOperatorTests.UnitTestsReservation
 import FlareOperatorTests.UnitTestsMoveReadiness
 import FlareOperatorTests.UnitTestsPlacedPods
 import FlareOperatorTests.UnitTestsPodsByNode
@@ -121,6 +123,8 @@ def run : IO UInt32 := do
     check ctx name ok
   for (name, ok) in ← FlareOperator.UnitTestsLeaseViewWindow.resultsIO do
     check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsReplacementRefuse.results do
+    check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNotReadyRejoin.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsCasToken.results do
@@ -154,6 +158,8 @@ def run : IO UInt32 := do
   for (name, ok) in FlareOperator.UnitTestsNodeMove.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsNodeMoveVolume.results do
+    check ctx name ok
+  for (name, ok) in FlareOperator.UnitTestsReservation.results do
     check ctx name ok
   for (name, ok) in FlareOperator.UnitTestsMoveReadiness.results do
     check ctx name ok

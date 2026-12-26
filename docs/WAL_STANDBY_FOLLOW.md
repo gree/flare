@@ -45,6 +45,11 @@ cluster_partitions = 2        # restore だけが使う: 復元先の新しい�
 sync_writes = true            # 適用した group ごとに DB の WAL を fsync
 block_cache_mb = 256
 write_buffer_mb = 64
+seed_concurrent_wal = auto    # auto | off: snapshot と WAL を同時に受ける（§5.1）。off = 従来の直列 seed。`seed-concurrent-wal` とも書ける
+# seed_spool_max_bytes = 0    # WAL spool の上限（0 = 自動: min(空き - snapshot - 余裕, device の 25 %, 256 GiB)。tmpfs では MemAvailable・cgroup の 10 % まで）
+# seed_spool_dir = /var/lib/flare-standby/spool   # spool を別の device に置く（絶対パス。既定は data_dir の中）
+# seed_spool_max_lag_s = 120  # メモリにある batch が耐久にならないまま超えたら seed を止める（spool_disk_slow）
+# seed_reader_max_bps = 67108864   # WAL reader の上限（0 = なし。snapshot と NIC を取り合わないため）
 
 [partition 0]
 data_dir = /var/lib/flare-standby/p0
@@ -168,6 +173,34 @@ flared --wal-standby-reset CONFIG_FILE PARTITION REASON [--force]
 
 3. と 5. の間で落ちた場合は、記録が `seeding` のままなので次の起動で hold になる（latch が立っているので自動では seed しない。ユーザーの初期化を待つ。無駄だが安全）。ユーザーの初期化の seed も同じ境界で、5. の後に hold と要求を消す。
 
+### 5.1 snapshot と WAL を同時に受ける（concurrent seed、docs/design-concurrent-seed.md）
+
+snapshot の転送が長いと、master の WAL は転送の間に TTL・サイズ上限で消え、commit の直後の最初の `repl_sync_wal` が `lsn_purged` になる
+（hold。12/17 の障害）。新しい master（`rocksdb-snapshot-attach-pin`）に対しては、standby は snapshot の**あいだに WAL も読んで** spool に置く。
+
+1. standby は `repl_snapshot` に `seed <token>` を付けて申し出る。master が `SNAPSHOT <cp_seq> <master_id> <nfiles> seed <token> <total_bytes>` と答えたとき（これが能力）だけ
+   WAL reader を始める。答えが無ければ（古い master）**従来の直列 seed**で、ログに `seed: master has no concurrent WAL` と出る。`seed_concurrent_wal = off` でも直列。
+2. reader は `cp_seq` から WAL を読み、WAL archive の segment（`wal_archive`）として `<data_dir>/seed-spool-<attempt>/` に書く（16 MiB か 10 秒ごとに 1 segment、fsync）。
+   pull では standby 自身の別の接続、reverse dial では **master が dial した制御接続**を使う（partition ごとの mutex で、1 回に 1 つの request/response。`stats` の probe は最大 1 slice 待つ）。
+3. 最初の FILE が来た時点で**容量の事前確認**: `free ≥ total_bytes + spool_min + 余裕`（`spool_min = max(1 GiB, 2 × WAL 速度 × (転送見込み + 600 s))`）。足りなければ `no_space` で止める（何も書かない）。
+4. reader が失敗したら（`seed_wal_lost`・`source_changed`・`source_retired`・`spool_disk_slow` など）、**転送中でも**その場で seed を止める。commit はされず、live の copy・cursor・`STANDBY_STATE` はそのまま。
+5. 転送が済み、staging の識別（epoch・master_id）が reader のものと同じ（S4）で、最後の `stats` が最初と同じなら commit。**reader は動かしたまま**。同じ書き込み（`following`）で `STANDBY_STATE` に `spool <attempt>` が入る。
+6. 以後 spool を live の copy に**replay**する（`apply_wal_batches`、cursor を耐久にしてから segment を消す）。reader の head との差が 4 MiB か 2 秒分になったら reader を止め、残りを replay し、`spool` の行を消して通常の follower に渡す
+   （master には数秒前の位置だけを聞く）。status は `phase=following`・`seed_stage=spool-replay`・`spool_replay_bytes`。
+7. commit の後 reader が終わっても（source が消えた・位置が purge された・切替）、耐久の segment までは適用し、そのあとは通常の follower が cursor から続けて判断する（`lsn_purged` なら従来どおり hold）。
+   replay 自体の失敗（segment の CRC 不一致・gap・apply 拒否）は copy が検証済みの prefix までを持ったまま **HOLD_COPY**（理由 `seed_spool_replay:<reason>`、種類 `seed_spool_replay`）。
+
+**再起動**: 記録に `spool <attempt>` があるまま再起動すると、その spool の耐久 segment を先に適用し（master が purge 済みでもよい）、reader を再開して追いつき、記録から `spool` を消して follower に渡す。
+spool が無ければ cursor から follower が続ける。読めない segment は適用しない（CRC・識別・gap）。`spool` の行は書かれていないときは行ごと無い: 古い版が書いた `STANDBY_STATE` はそのまま読め、
+following の standby を新しい版に**上げても取り直さない**（snapshot なし・hold なし。単体試験と E2E `wal-standby-upgrade`）。取り直し（seeding の中断）の始めに、記録が指さない `seed-spool-*` は全部消す。
+
+**metrics / STATUS**（spool があるか、concurrent seed が 1 回でも終わったときだけ出る）: `spool_bytes`・`spool_full_seconds`（reader が満杯で聞かなかった時間）・`reader_lag_seconds`・`spool_replay_bytes`・`seed_aborted=<reason>:<n>,...`。
+Prometheus: `flare_standby_seed_spool_bytes`、`flare_standby_seed_spool_full_seconds`、`flare_standby_seed_reader_lag_seconds`、`flare_standby_seed_spool_replay_bytes`、`flare_standby_seed_aborted_total{reason}`。
+reason: `seam_gap` `seam_overlap` `crc_mismatch` `bad_batch` `source_changed` `epoch_mismatch` `source_without_identity` `wire_fault` `seed_wal_lost` `lsn_ahead` `seed_unknown` `source_retired` `source_lost` `unknown_reply`
+`spool_io` `spool_disk_slow` `spool_dirty` `checkpoint_identity` `no_space` `transfer_failed` `staged_verify` `commit_failed` `superseded`。
+
+試験用の seam（環境変数。未設定なら何もしない）: `FLARE_TEST_SEED_SPOOL_SLOW_FILE`（spool の segment 書き込みごとに、ファイルの ms だけ待つ）、`FLARE_TEST_SEED_REPLAY_BARRIER_FILE`（ファイルがある間、replay を待つ）。
+
 ## 6. stats とログ
 
 `status_interval_s` ごとに partition ごとに 1 行を `log_notice` し、同じ行を `data_dir/STANDBY_STATUS` に書く（tmp＋fsync＋rename）。
@@ -233,6 +266,27 @@ TimeoutStopSec=60
 ```
 
 停止中の snapshot は次のファイルの境で止まる（swap は始まらない）。再起動は耐久 cursor の続きから（`following` のまま止まっていたとき）か、取り直し（`seeding` のとき）。
+
+### 5.2 concurrent seed の 2 つのスイッチ、混在版、巻き戻し（docs/design-concurrent-seed.md §8）
+
+| master | receiver（standby） | 結果 |
+|---|---|---|
+| 古い | 古い | 従来どおり |
+| 古い | 新しい | offer は無視され、**直列 seed**（`seed: master has no concurrent WAL`）。転送が WAL の寿命より長ければ従来どおり `lsn_purged` |
+| 新しい | 古い | token が無いので master は**転送全体の pin** を持つ（従来どおり）。`flare_node_snapshot_serve_pin_seconds` が転送の長さになる |
+| 新しい | 新しい | 同時受信（pin は attach window だけ） |
+
+順序の制約は無い（どの組でも安全）。スイッチは 2 つ:
+
+- **master 側** — CR `spec.rocksdb` / chart `cluster.rocksdb`（operator が `extra.conf` に書く。動的で pod は作り直されない）:
+  `snapshotAttachPin`（`rocksdb-snapshot-attach-pin`、既定 true）、`snapshotServeSlotsInCluster` / `snapshotServeSlotsExternal`（`rocksdb-snapshot-serve-slots-in-cluster|external`、1..16、既定 1）、
+  `seedAttachTimeoutMs`（`seed-attach-timeout-ms`、1..600000、既定 120000）。書かなければ行は出ない。**この key を知らない古い flared は未知の key を拒否する**ので、全 pod が新しい版になってから書く。
+- **receiver 側** — standby の `standby.conf` の `seed_concurrent_wal = auto|off`（既定 auto。off = 直列 seed）。CR ではなく standby 自身の設定。
+- **巻き戻し**: master の `snapshotAttachPin: false`（reload で効く。次の serve から全員が転送全体の pin に戻る）。standby 単位では `seed_concurrent_wal = off` にして再起動。どちらもデータは失わず、古い失敗（`lsn_purged`）に戻るだけ。
+
+master の指標と警報（chart `monitoring.prometheusRule.concurrentSeed.enabled`）: `flare_node_snapshot_serve_pin_seconds`、`flare_node_snapshot_serve_slot_busy_total{class}`、`flare_node_seed_attach_timeout_total`。
+receiver の指標は §5.1（`flare_standby_seed_spool_bytes`、`..._spool_full_seconds`、`..._reader_lag_seconds`、`..._aborted_total{reason}`）。理由の表と対処は docs/RUNBOOK.md の `standby-seed-spool` と `standby-seed-switches`。
+kind E2E の混在版は `wal-standby-seed-old-master`（古い master × 新しい standby）と `wal-standby-seed-old-standby`（新しい master × 古い standby）。
 
 ### 7.1 standby を FlareCluster の CR で登録する
 

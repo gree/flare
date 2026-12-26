@@ -28,9 +28,9 @@
 #include "snapshot_reader.h"
 #include "snapshot_header.h"
 #include <boost/lexical_cast.hpp>
+#include "connection_tcp.h"
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
-#include "connection_tcp.h"
 #include "copy_capacity.h"
 #endif
 
@@ -57,6 +57,7 @@ static const size_t kSnapshotChunkBytes = 1024 * 1024;
 // by closing the connection, which ends the serve at once. The sender's
 // bwlimit sleeps are between writes and never count as a stall.
 int op_repl_snapshot::reseed_progress_timeout_ms = 120 * 1000;
+int op_repl_snapshot::keepalive_interval_ms = 10 * 1000;
 
 // {{{ ctor/dtor
 op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
@@ -69,6 +70,8 @@ op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
 		_busy(false),
 		_capture(false),
 		_want_ext_header(false),
+		_seed_token_bad(false),
+		_want_keepalive(false),
 		_capture_deadline_sec(kCaptureMaxDeadlineSec) {
 }
 
@@ -112,6 +115,16 @@ int op_repl_snapshot::_parse_text_server_parameters() {
 	// Optional, anywhere after the bandwidth: "hdr=ext" — the requester reads the extra header
 	// words (see snapshot_header.h); without it the header is the previous release's.
 	this->_want_ext_header = snapshot_header::request_wants_ext(string("repl_snapshot ") + p);
+	// Optional: "seed <token>" — the receiver's offer of a concurrent seed (snapshot_header.h). A request with a
+	// malformed token is refused in _run_server; one without the word is served exactly as before.
+	{
+		const int f = snapshot_header::find_seed_token(string(p), this->_seed_token);
+		this->_seed_token_bad = f < 0;
+		if (f <= 0) {
+			this->_seed_token.clear();
+		}
+	}
+	this->_want_keepalive = snapshot_header::request_wants_keepalive(string("repl_snapshot ") + p);
 	char w[BUFSIZ];
 	cur += tok::next(cur, w, sizeof(w));
 	if (strcmp(w, "capture") == 0) {
@@ -149,6 +162,11 @@ int op_repl_snapshot::_run_server() {
 	if (rdb->is_restored_unverified()) {
 		log_warning("repl_snapshot refused: this copy is an unverified RESTORED copy", 0);
 		return this->_send_result(result_server_error, "restored_unverified");
+	}
+	// "seed" offered with a missing or malformed token: refused before anything is pinned or counted
+	if (this->_seed_token_bad) {
+		log_warning("repl_snapshot refused: malformed seed token", 0);
+		return this->_send_result(result_server_error, "seed_token_invalid");
 	}
 
 	// EXTERNAL FOLLOWER caps (external-follower-* options). Only a peer listed
@@ -238,21 +256,74 @@ int op_repl_snapshot::_run_server() {
 	string cp_path;
 	uint64_t cp_seq = 0;
 	uint64_t capture_deadline_ms = 0;
-	// PIN file deletions for the whole serve: the receiver's follow-up WAL
-	// catch-up needs the range (cp_seq, now] to still exist on THIS node when
-	// the transfer finishes; without the pin a small wal-ttl/size cap can
-	// purge it mid-stream on large transfers (unpinned in every exit path).
-	if (rdb->disable_file_deletions() < 0) {
+	// The pin on file deletions: the receiver's follow-up WAL catch-up needs the range (cp_seq, now] to still exist
+	// on THIS node. A request that offers "seed <token>" (and a node with rocksdb-snapshot-attach-pin on) is served
+	// with the ATTACH pin: held until the receiver's WAL reader has been served its first slice from cp_seq (or
+	// seed-attach-timeout-ms, or the serve ends); every other request keeps the whole-serve pin (unpinned in every
+	// exit path). One guard object releases it, exactly once, whatever the exit.
+	struct pin_guard {
+		storage_rocksdb*	rdb;
+		string				token;			// attach pin (non-empty) or the whole-serve pin (empty)
+		bool				held;
+		uint64_t			started_ms;
+		pin_guard(storage_rocksdb* r): rdb(r), held(false), started_ms(0) {}
+		int hold_whole() {
+			if (rdb->serve_pin_take(started_ms) < 0) {
+				return -1;
+			}
+			held = true;
+			return 0;
+		}
+		int hold_attach(const string& t) {
+			const int r = rdb->seed_attach_open(t);
+			if (r == 0) {
+				token = t;
+				held = true;
+			}
+			return r;
+		}
+		void poll() {
+			if (held && !token.empty()) {
+				rdb->seed_attach_poll(token);
+			}
+		}
+		void release() {
+			if (!held) {
+				return;
+			}
+			held = false;
+			if (!token.empty()) {
+				rdb->seed_attach_close(token);
+			} else {
+				rdb->serve_pin_drop(started_ms);
+			}
+		}
+		~pin_guard() { release(); }
+	} pin(rdb);
+	const bool attach = !this->_capture && !this->_seed_token.empty() && rdb->get_snapshot_attach_pin();
+	if (attach) {
+		const int pr = pin.hold_attach(this->_seed_token);
+		if (pr == -1) {
+			log_warning("repl_snapshot refused: the seed token is already serving", 0);
+			return this->_send_result(result_server_error, "seed_token_in_use");
+		}
+		if (pr < 0) {
+			return this->_send_result(result_server_error, "pin_failed");
+		}
+	} else if (pin.hold_whole() < 0) {
 		return this->_send_result(result_server_error, "pin_failed");
 	}
-	const int cr = rdb->create_snapshot_checkpoint(cp_path, cp_seq);
+	const int cr = rdb->create_snapshot_checkpoint(cp_path, cp_seq, ext ? storage_rocksdb::serve_external : storage_rocksdb::serve_in_cluster, !attach);
 	if (cr < 0) {
-		rdb->enable_file_deletions();
+		pin.release();
 		if (this->_capture) {
 			rdb->note_capture(1, cr == -2 ? "busy" : "checkpoint_failed");
 		}
-		// one serve per source (design §5): the requester waits and retries
+		// one serve per class (design §5, docs/design-concurrent-seed.md §4.2): the requester waits and retries
 		return this->_send_result(result_server_error, cr == -2 ? "busy" : "checkpoint_failed");
+	}
+	if (attach) {
+		rdb->seed_attach_set_seq(this->_seed_token, cp_seq);
 	}
 	if (ctcp != NULL) {
 		// from here every write is bounded: a peer that stays connected but
@@ -289,7 +360,7 @@ int op_repl_snapshot::_run_server() {
 	DIR* d = opendir(cp_path.c_str());
 	if (d == NULL) {
 		rdb->remove_snapshot_checkpoint(cp_path);
-		rdb->enable_file_deletions();
+		pin.release();
 		return this->_send_result(result_server_error, "checkpoint_unreadable");
 	}
 	struct dirent* ent;
@@ -322,9 +393,21 @@ int op_repl_snapshot::_run_server() {
 		// TOTAL deadline and a reader that went away must still end the serve inside the pass
 		// (as when the pass was unthrottled), not after it
 		bool				bounded;
+		// reseed and capture alike: a receiver that closed its connection ends the serve inside the pass, so the
+		// serve slot (and the checkpoint, the pin) is not held for as long as the throttled pass takes
+		// (CI 51758305569: C3's receiver was killed, the external slot stayed busy through C4-C6)
+		bool				watch_peer;
 		int					sock;
 		uint64_t			deadline_ms;
 		const char*			why;
+		// the attach pin's window must end inside the CRC pass too: it is bandwidth-limited and can run for
+		// as long as the file takes, with no write (and so no poll of the send loop) in between
+		pin_guard*			pin;
+		// reseed: a requester that asked gets a KEEPALIVE line when the pass has sent nothing for a
+		// while, so its read timeout measures a dead source, not a throttled checksum pass
+		connection*			conn;
+		bool				keepalive;
+		uint64_t			last_sent_ms;
 		static uint64_t now_ms() {
 			struct timespec t;
 			clock_gettime(CLOCK_MONOTONIC, &t);
@@ -334,14 +417,25 @@ int op_repl_snapshot::_run_server() {
 			crc_progress* self = static_cast<crc_progress*>(ctx);
 			self->guard->checked = self->base + pass_bytes;
 			self->guard->report(false);
-			if (!self->bounded) {
-				return true;
+			if (self->pin != NULL) {
+				self->pin->poll();
 			}
-			if (now_ms() >= self->deadline_ms) {
+			if (self->keepalive && self->conn != NULL) {
+				const uint64_t t = now_ms();
+				if (t - self->last_sent_ms >= static_cast<uint64_t>(op_repl_snapshot::keepalive_interval_ms)) {
+					const char* ka = snapshot_header::keepalive_line();
+					if (self->conn->write(ka, strlen(ka)) < 0) {
+						self->why = "write";
+						return false;
+					}
+					self->last_sent_ms = t;
+				}
+			}
+			if (self->bounded && now_ms() >= self->deadline_ms) {
 				self->why = "deadline";
 				return false;
 			}
-			if (self->sock >= 0) {
+			if (self->watch_peer && self->sock >= 0) {
 				struct pollfd pf;
 				pf.fd = self->sock;
 				pf.events = POLLRDHUP;
@@ -361,16 +455,27 @@ int op_repl_snapshot::_run_server() {
 	for (size_t i = 0; i < files.size(); i++) {
 		total_bytes += files[i].second;
 	}
+	if (attach) {
+		// space admission (docs/design-concurrent-seed.md §4.2): the serve's own checkpoint and those of the serves
+		// running must fit above the floor, else busy (reason space)
+		string why;
+		if (!rdb->snapshot_serve_admit_space(cp_path, total_bytes, why)) {
+			log_warning("snapshot serve refused (busy, space): %s", why.c_str());
+			rdb->remove_snapshot_checkpoint(cp_path);
+			pin.release();
+			return this->_send_result(result_server_error, "busy space");
+		}
+	}
 	if (ext) {
 		efr.snapshot_offer(ext_peer, total_bytes);
 	}
 	// counts=/total= only for a requester that asked (hdr=ext): the previous release's receivers
 	// and tools read a strict 4- or 5-word header (snapshot_header.h)
 	snprintf(line, sizeof(line), "%s", snapshot_header::format(cp_seq, rdb->get_master_id(), files.size(), this->_capture,
-		this->_want_ext_header, counts_present, cp_count, total_bytes).c_str());
+		this->_want_ext_header, counts_present, cp_count, total_bytes, attach ? this->_seed_token : string()).c_str());
 	if (this->_connection->write(line, strlen(line)) < 0) {
 		rdb->remove_snapshot_checkpoint(cp_path);
-		rdb->enable_file_deletions();
+		pin.release();
 		if (this->_capture) {
 			rdb->note_capture(2, write_fail::why(ctcp));
 		} else {
@@ -428,17 +533,23 @@ int op_repl_snapshot::_run_server() {
 			r = -1;
 			break;
 		}
+		pin.poll();
 		crc_progress prog;
 		prog.guard = &ext_guard;
 		prog.base = ext_guard.checked;
 		prog.bounded = this->_capture && ctcp != NULL;
+		prog.watch_peer = ctcp != NULL;
 		prog.sock = ctcp != NULL ? ctcp->get_sock() : -1;
 		prog.deadline_ms = capture_deadline_ms;
 		prog.why = NULL;
+		prog.pin = &pin;
+		prog.conn = this->_connection.get();
+		prog.keepalive = this->_want_keepalive && !this->_capture;
+		prog.last_sent_ms = crc_progress::now_ms();
 		if (reader.crc(crc, buf, &crc_progress::on_bytes, &prog) < 0) {
 			if (prog.why != NULL) {
 				abort_why = prog.why;
-				log_warning("capture checksum pass ended (%s)", prog.why);
+				log_warning("%s checksum pass ended (%s)", this->_capture ? "capture" : "snapshot serve", prog.why);
 			} else {
 				log_err("failed to read checkpoint file for checksum [%s]", child.c_str());
 			}
@@ -471,6 +582,7 @@ int op_repl_snapshot::_run_server() {
 				break;
 			}
 			sent += got;
+			pin.poll();
 			ext_guard.bytes += got;
 			ext_guard.report(false);
 			if (this->_capture) {
@@ -497,7 +609,7 @@ int op_repl_snapshot::_run_server() {
 
 	rdb->peaks_sample(true, true);
 	rdb->remove_snapshot_checkpoint(cp_path);
-	rdb->enable_file_deletions();
+	pin.release();
 
 	if (r < 0) {
 		// The stream is torn mid-file; the peer detects the short read and
@@ -543,30 +655,66 @@ int op_repl_snapshot::run_client() {
 	return 0;
 }
 
+int op_repl_snapshot::_fail(const string& cause) {
+	this->_fail_cause = cause;
+	log_warning("snapshot bootstrap ended early: %s", cause.c_str());
+	return -1;
+}
+
+string op_repl_snapshot::_read_failure() {
+	connection_tcp* t = dynamic_cast<connection_tcp*>(this->_connection.get());
+	if (t == NULL) {
+		return "the read from the source failed";
+	}
+	char b[160];
+	switch (t->get_errno()) {
+	case -1:
+		snprintf(b, sizeof(b), "no data from the source for %d ms (read timeout)", t->get_read_timeout());
+		break;
+	case -2:
+		snprintf(b, sizeof(b), "the source closed the connection");
+		break;
+	case -3:
+		snprintf(b, sizeof(b), "the request deadline ran out");
+		break;
+	default:
+		snprintf(b, sizeof(b), "the read from the source failed (errno %d)", t->get_errno());
+		break;
+	}
+	return b;
+}
+
 /**
  *	CLIENT side (the reconstructing SLAVE): pull files, swap the DB in.
  */
 int op_repl_snapshot::_run_client() {
+	this->_fail_cause.clear();
 #ifdef HAVE_LIBROCKSDB
 	if (this->_storage == NULL || this->_storage->get_type() != storage::type_rocksdb) {
-		return -1;
+		return this->_fail("the local storage is not RocksDB");
 	}
 	storage_rocksdb* rdb = dynamic_cast<storage_rocksdb*>(this->_storage);
 	if (rdb == NULL) {
-		return -1;
+		return this->_fail("the local storage is not RocksDB");
 	}
 
 	{
-		char req[64];
-		snprintf(req, sizeof(req), "repl_snapshot %llu %s", (unsigned long long)this->_bwlimit, snapshot_header::request_word());
-		if (this->_connection->writeline(req) < 0) {
-			return -1;
+		char req[160];
+		snprintf(req, sizeof(req), "repl_snapshot %llu %s %s", (unsigned long long)this->_bwlimit, snapshot_header::request_word(),
+			snapshot_header::keepalive_word());
+		string line = req;
+		if (!this->_seed_offer.empty()) {
+			// the offer (an old source reads the words it knows and ignores these: it answers the plain header)
+			line += " seed " + this->_seed_offer;
+		}
+		if (this->_connection->writeline(line.c_str()) < 0) {
+			return this->_fail("the request could not be sent to the source");
 		}
 	}
 
 	char* p;
 	if (this->_connection->readline(&p) < 0) {
-		return -1;
+		return this->_fail("no reply to the snapshot request: " + this->_read_failure());
 	}
 	char q[BUFSIZ];
 	int n = util::next_word(p, q, sizeof(q));
@@ -574,6 +722,7 @@ int op_repl_snapshot::_run_client() {
 		// "SERVER_ERROR busy": the source is serving another snapshot
 		this->_busy = strcmp(q, "SERVER_ERROR") == 0 && strstr(p, "busy") != NULL;
 		log_warning("peer declined snapshot (reply=%s)%s", p, this->_busy ? " — busy: wait and retry" : "");
+		this->_fail_cause = string("the source declined: ") + p;
 		delete[] p;
 		return -1;
 	}
@@ -583,7 +732,7 @@ int op_repl_snapshot::_run_client() {
 		cp_seq = boost::lexical_cast<uint64_t>(q);
 	} catch (...) {
 		delete[] p;
-		return -1;
+		return this->_fail("the snapshot header has no readable sequence");
 	}
 	n += util::next_word(p + n, q, sizeof(q));		// master_id (informational; the
 	string peer_master_id = q;						// authoritative copy is IN the files)
@@ -593,20 +742,44 @@ int op_repl_snapshot::_run_client() {
 		nfiles = boost::lexical_cast<uint64_t>(q);
 	} catch (...) {
 		delete[] p;
-		return -1;
+		return this->_fail("the snapshot header has no readable file count");
 	}
 	// optional words after the file count: "capture" (ignored here), "counts=<n>", the live-key
 	// count at the checkpoint's sequence, and "total=<bytes>", the checkpoint's size (each absent
 	// from an older source); unknown ones are ignored
 	int64_t carried_count = -1;
 	uint64_t total_bytes = 0;
+	seed_header sh;
+	sh.cp_seq = cp_seq;
+	sh.master_id = peer_master_id;
+	sh.nfiles = nfiles;
 	for (;;) {
 		const int w = util::next_word(p + n, q, sizeof(q));
 		if (w <= 0 || q[0] == '\0') {
 			break;
 		}
 		n += w;
-		if (strncmp(q, "counts=", 7) == 0) {
+		if (strcmp(q, "seed") == 0) {
+			// "seed <token> <total_bytes>": the source's capability. Taken only when the token is the one offered.
+			char tk[BUFSIZ], tb[BUFSIZ];
+			const int w1 = util::next_word(p + n, tk, sizeof(tk));
+			if (w1 > 0) {
+				n += w1;
+			}
+			const int w2 = w1 > 0 ? util::next_word(p + n, tb, sizeof(tb)) : 0;
+			if (w2 > 0) {
+				n += w2;
+			}
+			if (w1 > 0 && w2 > 0 && !this->_seed_offer.empty() && this->_seed_offer == tk) {
+				try {
+					sh.total_bytes = boost::lexical_cast<uint64_t>(tb);
+					sh.token = tk;
+					sh.has_seed = true;
+				} catch (...) {
+					sh.has_seed = false;
+				}
+			}
+		} else if (strncmp(q, "counts=", 7) == 0) {
 			try {
 				const uint64_t c = boost::lexical_cast<uint64_t>(q + 7);
 				if (c <= (static_cast<uint64_t>(1) << 62)) {
@@ -625,12 +798,22 @@ int op_repl_snapshot::_run_client() {
 	}
 	delete[] p;
 	this->_received_count = carried_count;
+	if (sh.has_seed && total_bytes == 0) {
+		total_bytes = sh.total_bytes;		// the progress total when the extended header was not asked for
+	}
+	if (this->_header_hook) {
+		string why;
+		if (!this->_header_hook(sh, why)) {
+			log_err("snapshot transfer refused after the header: %s", why.c_str());
+			return -1;
+		}
+	}
 
 	string staging;
 	if (!this->_receive_dir.empty()) {
 		staging = this->_receive_dir;		// created (empty) by the caller, removed by it on failure
 	} else if (rdb->prepare_snapshot_staging(staging) < 0) {
-		return -1;
+		return this->_fail("the staging directory could not be prepared");
 	}
 
 	log_notice("snapshot bootstrap: receiving %llu files (seq=%llu, source master_id=%s)",
@@ -649,17 +832,32 @@ int op_repl_snapshot::_run_client() {
 			string why;
 			if (!this->_space_watch(why)) {
 				log_err("snapshot transfer stopped by the space watch (received=%llu bytes): %s", (unsigned long long)received, why.c_str());
+				this->_fail_cause = "the space watch stopped the transfer: " + why;
 				r = -1;
 				break;
 			}
 		}
-		if (this->_connection->readline(&p) < 0) {
+		// the source sends KEEPALIVE lines while its checksum pass of a large file is throttled
+		for (;;) {
+			if (this->_connection->readline(&p) < 0) {
+				this->_fail_cause = "waiting for file " + boost::lexical_cast<string>(i + 1) + " of " + boost::lexical_cast<string>(nfiles) + ": " + this->_read_failure();
+				p = NULL;
+				break;
+			}
+			util::next_word(p, q, sizeof(q));
+			if (strcmp(q, "KEEPALIVE") != 0) {
+				break;
+			}
+			delete[] p;
+		}
+		if (p == NULL) {
 			r = -1;
 			break;
 		}
 		n = util::next_word(p, q, sizeof(q));
 		if (strcmp(q, "FILE") != 0) {
 			log_err("snapshot stream desync (expected FILE, got [%s])", p);
+			this->_fail_cause = "stream desync: expected FILE";
 			delete[] p;
 			r = -1;
 			break;
@@ -671,6 +869,7 @@ int op_repl_snapshot::_run_client() {
 		try {
 			size = boost::lexical_cast<uint64_t>(q);
 		} catch (...) {
+			this->_fail_cause = "the FILE line has no readable size";
 			delete[] p;
 			r = -1;
 			break;
@@ -689,10 +888,19 @@ int op_repl_snapshot::_run_client() {
 			}
 		}
 		delete[] p;
+		if (i == 0 && this->_first_file_hook) {
+			string why;
+			if (!this->_first_file_hook(why)) {
+				log_err("snapshot transfer refused at the first file: %s", why.c_str());
+				r = -1;
+				break;
+			}
+		}
 
 		// Path-traversal guard: reject separators and dotfiles outright.
 		if (name.empty() || name[0] == '.' || name.find('/') != string::npos) {
 			log_err("refusing suspicious snapshot file name [%s]", name.c_str());
+			this->_fail_cause = "a suspicious file name was refused";
 			r = -1;
 			break;
 		}
@@ -701,6 +909,7 @@ int op_repl_snapshot::_run_client() {
 		FILE* fp = fopen(child.c_str(), "wb");
 		if (fp == NULL) {
 			log_err("failed to create staging file [%s]", child.c_str());
+			this->_fail_cause = "a staging file could not be created";
 			r = -1;
 			break;
 		}
@@ -710,6 +919,7 @@ int op_repl_snapshot::_run_client() {
 			int want = static_cast<int>(min<uint64_t>(kSnapshotChunkBytes, size - got_total));
 			char* data = NULL;
 			if (this->_connection->readsize(want, &data) < 0 || data == NULL) {
+				this->_fail_cause = "reading file " + name + " (" + boost::lexical_cast<string>(got_total) + " of " + boost::lexical_cast<string>(size) + " bytes): " + this->_read_failure();
 				r = -1;
 				break;
 			}
@@ -718,6 +928,7 @@ int op_repl_snapshot::_run_client() {
 			delete[] data;
 			if (written != static_cast<size_t>(want)) {
 				log_err("short write to staging file [%s]", child.c_str());
+				this->_fail_cause = "a short write to the staging file";
 				r = -1;
 				break;
 			}
@@ -736,6 +947,7 @@ int op_repl_snapshot::_run_client() {
 				string why;
 				if (!this->_space_watch(why)) {
 					log_err("snapshot transfer stopped by the space watch (file %s): %s", name.c_str(), why.c_str());
+					this->_fail_cause = "the space watch stopped the transfer: " + why;
 					r = -1;
 					break;
 				}
@@ -753,17 +965,20 @@ int op_repl_snapshot::_run_client() {
 			// to the logical dump and the staging dir is discarded.
 			log_err("snapshot file checksum mismatch [%s] (want=%u, got=%u) -> aborting snapshot bootstrap",
 				name.c_str(), want_crc, got_crc);
+			this->_fail_cause = "checksum mismatch in " + name;
 			r = -1;
 		}
 	}
 
 	if (r == 0) {
 		if (this->_connection->readline(&p) < 0) {
+			this->_fail_cause = "waiting for END: " + this->_read_failure();
 			r = -1;
 		} else {
 			util::next_word(p, q, sizeof(q));
 			if (strcmp(q, "END") != 0) {
 				log_err("snapshot stream missing END (got [%s])", p);
+				this->_fail_cause = "the stream has no END";
 				r = -1;
 			}
 			delete[] p;
@@ -771,8 +986,8 @@ int op_repl_snapshot::_run_client() {
 	}
 
 	if (r < 0) {
-		log_warning("snapshot bootstrap failed mid-stream (received=%llu bytes) -> removing the partial staging copy; caller falls back to full dump",
-			(unsigned long long)received);
+		log_warning("snapshot bootstrap failed mid-stream (received=%llu bytes, cause: %s) -> removing the partial staging copy; caller falls back to full dump",
+			(unsigned long long)received, this->_fail_cause.empty() ? "unknown" : this->_fail_cause.c_str());
 		if (this->_receive_dir.empty()) {
 			rdb->remove_snapshot_staging(staging);
 		}

@@ -191,6 +191,19 @@ def checkBreakerUnavailable (ctx : Ctx) : IO Unit := do
       && ({ maxConnection := some 4096 } : RocksdbConfigSpec).hasAny
       && ({ backLog := some 1024 } : RocksdbConfigSpec).hasAny
       && ({} : RocksdbConfigSpec).toExtraConf == "")
+  check ctx "the concurrent-seed serving options render into extra.conf only when set, last, with flared's bounds"
+    (({ snapshotAttachPin := some false, snapshotServeSlotsInCluster := some 2, snapshotServeSlotsExternal := some 3,
+        seedAttachTimeoutMs := some 30000 } : RocksdbConfigSpec).toExtraConf
+        == "rocksdb-snapshot-attach-pin = false\nrocksdb-snapshot-serve-slots-in-cluster = 2\nrocksdb-snapshot-serve-slots-external = 3\nseed-attach-timeout-ms = 30000"
+      && ({ seedAttachTimeoutMs := some 120000 } : RocksdbConfigSpec).toExtraConf == "seed-attach-timeout-ms = 120000"
+      && ({ snapshotAttachPin := some true } : RocksdbConfigSpec).hasAny
+      && ({ seedAttachTimeoutMs := some 1 } : RocksdbConfigSpec).hasAny
+      && ({ snapshotServeSlotsInCluster := some 16, snapshotServeSlotsExternal := some 1, seedAttachTimeoutMs := some 600000 } : RocksdbConfigSpec).seedServeValid
+      && !({ snapshotServeSlotsInCluster := some 0 } : RocksdbConfigSpec).seedServeValid
+      && !({ snapshotServeSlotsExternal := some 17 } : RocksdbConfigSpec).seedServeValid
+      && !({ seedAttachTimeoutMs := some 0 } : RocksdbConfigSpec).seedServeValid
+      && !({ seedAttachTimeoutMs := some 600001 } : RocksdbConfigSpec).seedServeValid
+      && (({} : RocksdbConfigSpec).toExtraConf.splitOn "\n").all (fun l => !l.startsWith "seed-attach" && !l.startsWith "rocksdb-snapshot-attach"))
   check ctx "maxTotalThreadQueue renders into extra.conf"
     (({ maxTotalThreadQueue := some 200000 } : RocksdbConfigSpec).toExtraConf == "max-total-thread-queue = 200000")
   check ctx "threadPoolSize / proxyConcurrency / mutexSlot render into extra.conf only when set, in the entries order"

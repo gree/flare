@@ -46,6 +46,10 @@ on:
         description: 'perf-compare: image tag of the previous release (e.g. 0.1.0-rc81; ghcr.io/gree/flare-node-rocksdb and flare-operator). Required for previous and both'
         type: string
         default: ''
+      seed_previous_tag:
+        description: 'wal-standby-seed-old-master / -old-standby (mixed versions of the concurrent seed): image tag of the previous release pulled for the old side (ghcr.io/gree/flare-node-rocksdb:<tag>). Empty = 0.1.0-rc82'
+        type: string
+        default: ''
       perf_phase_minutes:
         description: 'perf-compare: minutes of each load phase (steady, peak)'
         type: string
@@ -105,9 +109,13 @@ jobs:
           # copy-protection and authority split too (2026-10-18): in 39036409438
           # copy-protection was cut mid-E2E and authority finished its tests
           # only minutes before the limit (Lean build ~60 min on those runners).
+          # continuous-replication-redundant-discard has its own leg (2026-12-24):
+          # its six tests take ~43 min and pushed replication past its 4500 s
+          # E2E limit in 51534377126 (the last five suites never ran).
           default='[
             {"group":"topology","suites":"failover,read-balance,scale-out-master,scale-out-slave,scale-in-slave,scale-in-master,continuous-replication-enable-purged"},
-            {"group":"replication","suites":"cluster-replication,wal-retention-config,strict-durability,continuous-replication-purge,continuous-replication-limits,continuous-replication-lag-hold-tmpfs,continuous-replication-rebuild-tmpfs,continuous-replication-parked-slot,continuous-replication-redundant-discard,history-continuation-wal-pin-restart,history-continuation-handover,history-continuation-handover-follow-off,history-continuation-handover-rolling,history-continuation-recovery-replace,history-continuation-recovery-replace-refused,history-continuation-recovery-unfenced,history-continuation-recovery-breakglass,history-continuation-recovery-operator-restart"},
+            {"group":"replication","suites":"cluster-replication,wal-retention-config,strict-durability,continuous-replication-purge,continuous-replication-limits,continuous-replication-lag-hold-tmpfs,continuous-replication-rebuild-tmpfs,continuous-replication-parked-slot,history-continuation-wal-pin-restart,history-continuation-handover,history-continuation-handover-follow-off,history-continuation-handover-rolling,history-continuation-recovery-replace,history-continuation-recovery-replace-refused,history-continuation-recovery-unfenced,history-continuation-recovery-breakglass,history-continuation-recovery-operator-restart"},
+            {"group":"redundant-discard","suites":"continuous-replication-redundant-discard,history-continuation-handover-seqspace"},
             {"group":"wal-recovery","suites":"wal-bandwidth-throttle,wal-incremental-sync,wal-purged-fallback,orphan-scan-purge,terminating-pod-handling,continuous-replication-multipart-lag-hold"},
             {"group":"empty-source","suites":"empty-source"},
             {"group":"r3-source","suites":"r3-source-change,read-timeout-reload,v-capture-resources"},
@@ -161,6 +169,11 @@ jobs:
             {"group":"node-ops-cordon-c","suites":"node-ops-switch-tmpfs-cordon-stuck,node-ops-switch-tmpfs-cordon-master-noreply"},
             {"group":"node-ops-cordon-pvc","suites":"node-ops-switch-nfs-cordon-master,node-ops-switch-nfs-cordon-replica"},
             {"group":"node-ops-cordon-volume","suites":"node-ops-switch-nfs-zone-cordon-keep,node-ops-switch-nfs-zone-cordon-hold,node-ops-switch-static-cordon-pinned,node-ops-switch-nfs-zonedyn-cordon-reseed"},
+            {"group":"node-ops-cordon-reservation","suites":"cordon-reservation-success,cordon-reservation-off,cordon-reservation-timeout,cordon-reservation-operator-restart"},
+            {"group":"node-ops-cordon-reservation-b","suites":"cordon-reservation-leader-change,cordon-reservation-uncordon,cordon-reservation-scale-down,cordon-reservation-competitor"},
+            {"group":"node-ops-cordon-reservation-c","suites":"cordon-reservation-cutoff,cordon-reservation-cap,cordon-reservation-cr-deleted"},
+            {"group":"node-ops-cordon-reservation-d","suites":"cordon-reservation-zone,cordon-reservation-spread-skew,cordon-reservation-template-changed,cordon-reservation-template-pre-pending"},
+            {"group":"node-ops-cordon-reservation-e","suites":"cordon-reservation-template-pre-released,cordon-reservation-crash-after-create,cordon-reservation-recordon"},
             {"group":"node-ops-apiserver-outage","suites":"node-ops-apiserver-outage"},
             {"group":"node-ops-placement-spread","suites":"node-ops-placement-spread"},
             {"group":"node-ops-operator-memory","suites":"operator-memory-big-namespace"},
@@ -176,6 +189,8 @@ jobs:
             {"group":"wal-follow-dial-roll","suites":"wal-standby-dial-roll-p1,wal-standby-dial-roll-p2"},
             {"group":"wal-follow-hold","suites":"wal-standby-hold"},
             {"group":"wal-follow-upgrade","suites":"wal-standby-upgrade"},
+            {"group":"wal-follow-seed","suites":"wal-standby-seed"},
+            {"group":"wal-follow-seed-mixed","suites":"wal-standby-seed-old-master,wal-standby-seed-old-standby"},
             {"group":"rc81-rollback","suites":"rc81-rollback"},
             {"group":"rc81-rollback-standby","suites":"rc81-rollback-standby-rc81,rc81-rollback-standby-rc82"},
             {"group":"wal-follow-retire","suites":"wal-standby-retire"},
@@ -633,10 +648,15 @@ jobs:
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then
             kindcfg=.github/kind/multinode4.yaml
           fi
+          # the cordon capacity reservation: three flared workers and two standby ones (tainted by the suite; fake autoscaler)
+          case "$SUITE_GROUP" in node-ops-cordon-reservation*) multi=1 ;; esac
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',cordon-reservation-'; then multi=1; fi
           # the standby cordon move: 2 partitions x 2 copies, one pod per worker, and a fifth worker free
           if [ "$SUITE_GROUP" = node-ops-standby-dial-cordon ] || echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then
             kindcfg=.github/kind/multinode5.yaml
           fi
+          case "$SUITE_GROUP" in node-ops-cordon-reservation*) kindcfg=.github/kind/multinode5-standby.yaml ;; esac
+          if echo ",$SUITES," | grep -q ',cordon-reservation-'; then kindcfg=.github/kind/multinode5-standby.yaml; fi
           if [ "$multi" = 1 ]; then
             kind create cluster --name flare-e2e --config "$kindcfg" --wait 240s
             kubectl get nodes -L flare-e2e/data -o wide
@@ -927,6 +947,7 @@ jobs:
         env:
           EVALUATION: ${{ inputs.evaluation || 'none' }}
           FLARE_E2E_STANDBY_IMAGE: ${{ inputs.standby_image == 'jammy' && 'flare-standby-jammy:test' || '' }}
+          FLARE_E2E_SEED_PREV_TAG: ${{ inputs.seed_previous_tag }}
           # complete pod logs of failing suites, uploaded with ci-results
           FLARE_E2E_LOG_DIR: ${{ github.workspace }}/ci-results/logs
           SUITE_GROUP: ${{ matrix.group }}

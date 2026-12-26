@@ -237,11 +237,18 @@ struct config {
 	// reader is paused or idle (the dial caller sends its `stats` keepalive from here). Default: none.
 	std::function<void()>		before_flush;
 	std::function<void()>		keepalive;
+	// The connection the factory returns is BORROWED: already open and owned by the caller (the control connection a
+	// master dialed to a standby). The reader neither opens nor closes it; it is never retried (transport_retries 0).
+	bool						borrowed;
+	// Around every request/response of the reader (the write and the whole reply). The dial caller takes its session
+	// mutex here (and sets the read deadline), so a `stats` probe of its own never interleaves with a slice.
+	std::function<void()>		exchange_lock;
+	std::function<void()>		exchange_unlock;
 	config(): cp_seq(0), resume(false), resume_from(0), cap_bytes(0),
 		group_bytes(16ULL << 20), group_ms(10000), slice_batches(1000), slice_bytes(16ULL << 20),
 		poll_ms(500), probe_ms(60000), max_lag_ms(120000), max_bps(64ULL << 20),
 		transport_retries(3), retry_ms(1000), recheck_ms(5000), meminfo_path("/proc/meminfo"),
-		proc_cgroup("/proc/self/cgroup"), cgroup_root("/sys/fs/cgroup") {}
+		proc_cgroup("/proc/self/cgroup"), cgroup_root("/sys/fs/cgroup"), borrowed(false) {}
 };
 
 struct spool_stats {
@@ -279,6 +286,47 @@ struct replay_result {
 	uint64_t	batches;	// batches handed to apply
 	uint64_t	segments;	// segments consumed (and deleted) this round
 	replay_result(): st(progressed), cursor(0), applied(0), batches(0), segments(0) {}
+};
+
+// The watcher of a transfer: a thread that asks `failed` every `poll_ms` and, the first time it answers true, calls `on_fail`
+// once (the standby shuts down the snapshot socket through a socket_kick, which ends a read blocked on a throttled stream) and ends. stop() ends and
+// joins it without calling on_fail; it is safe to call twice and from the destructor.
+class reader_watch {
+public:
+	reader_watch(std::function<bool()> failed, std::function<void()> on_fail, int poll_ms = 100);
+	~reader_watch();
+	bool start();			// false: the thread could not be created
+	void stop();
+	bool fired() const;		// on_fail was called
+private:
+	static void* _run(void* a);
+	std::function<bool()>	_failed;
+	std::function<void()>	_on_fail;
+	int						_poll_ms;
+	pthread_t				_th;
+	bool					_running;
+	int						_stop;
+	int						_fired;
+	reader_watch(const reader_watch&);
+	reader_watch& operator=(const reader_watch&);
+};
+
+// How the watcher ends a read blocked on the snapshot stream without touching the receiving connection: a duplicate of the
+// connection's socket, taken before the watcher starts, that fire() only shuts down. A shutdown acts on the socket, not on
+// a descriptor, so the receiver's read (or write) returns at once, and the receiver alone keeps its connection, its buffers
+// and its close. The duplicate is closed by the destructor, which the owner runs after the watcher is joined: while the
+// watcher can fire, the descriptor it shuts down stays open and its number cannot be handed to another socket.
+class socket_kick {
+public:
+	explicit socket_kick(int sock);						// sock < 0 or a failed dup: valid() is false and fire() does nothing
+	explicit socket_kick(const shared_connection& c);	// the socket of an open TCP connection (other kinds: not valid)
+	~socket_kick();
+	bool valid() const { return this->_fd >= 0; }
+	void fire() const;
+private:
+	int		_fd;
+	socket_kick(const socket_kick&);
+	socket_kick& operator=(const socket_kick&);
 };
 
 class seed_wal_spool {
@@ -323,6 +371,29 @@ private:
 	seed_wal_spool(const seed_wal_spool&);
 	seed_wal_spool& operator=(const seed_wal_spool&);
 };
+
+// The in-cluster rebuild's replay loop (design §6.1 steps 3-4; PR 4): replay rounds of `sp` onto the staging copy `stg`
+// while the reader runs, until the copy has caught up with the reader (converged), then stop the reader and run the last
+// rounds. Nothing here touches the source: after it returns the caller's own catch_up_to(L1) does the remainder.
+struct drive_result {
+	enum status {
+		converged = 0,		// the copy holds everything the reader had; the reader is stopped
+		failed,				// `reason`: a replay refusal, the reader failed (lsn_purged, identity, spool full for too long ...), or it ended
+							// before convergence (reader_ended: only a stop() or a failure ends it, so that is a failure)
+		stopped,			// the caller's stop() asked
+		abandoned,			// `reason` replay_not_converging: the deadline passed before the copy caught up (writes outrun the replay)
+	};
+	status		st;
+	string		reason;
+	uint64_t	rounds;
+	uint64_t	cursor;
+	drive_result(): st(converged), rounds(0), cursor(0) {}
+};
+// `stop` is asked between rounds. `note` is called after each round with the reader's numbers (the metrics). `idle_ms`
+// is the wait after a round that applied nothing. `max_ms` bounds the loop (0 = unbounded). The reader is stopped on EVERY
+// way out (converged, stopped, failed, abandoned, an exception): the reader never ends by itself.
+drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string& incarnation,
+	std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms = 50, uint64_t max_ms = 0);
 
 }	// namespace seed_spool
 }	// namespace flare

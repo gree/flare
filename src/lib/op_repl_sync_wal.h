@@ -88,6 +88,9 @@ protected:
 	string		_client_epoch;      // the history the follower's position belongs to
 	uint64_t	_max_batches;       // 0 = unbounded (the reconstruction path)
 	uint64_t	_max_response_bytes;
+	// server side: "seed <token>" of the request (the attached reader of a concurrent seed); bad = word without a valid token
+	string		_seed_token;
+	bool		_seed_token_bad;
 	// Server -> client: the history this source is serving, and whether more
 	// updates are waiting after this response.
 	string		_server_epoch;

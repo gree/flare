@@ -917,6 +917,30 @@ The integrity check is unchanged: the receiver verifies each file's CRC before i
   disk has room; `rocksdb_snapshot_bwlimit` in `stats` shows the value in force.
 * The same limiter now also governs the snapshot-push sender (cross-cluster seed).
 
+## A seed holds the master's files only until the WAL reader attaches: the attach pin and the serve slots {#seed-attach-pin}
+
+Master side of the concurrent seed (`docs/design-concurrent-seed.md` §4). A receiver that offers a seed token
+(`repl_snapshot <bwlimit> seed <token>`) is served with the **attach pin**: file deletions are held from before the checkpoint
+until the receiver's WAL reader has been served its first slice from the checkpoint sequence (`repl_sync_wal ... seed <token>`
+with `lsn == cp_seq`), or `seed-attach-timeout-ms`, or the serve ends, whichever is first; released exactly once. A request without a
+token (an older receiver, the push, `capture`) keeps the **whole-serve pin** as before. No receiver sends the token in this release.
+
+| option (ini / extra.conf, dynamic) | default | meaning |
+|---|---|---|
+| `rocksdb-snapshot-attach-pin` | `on` | `off` = every serve keeps the whole-serve pin and answers the plain header (the rollback) |
+| `seed-attach-timeout-ms` | 120000 (1..600000) | longest the attach pin is held without the reader attaching; then the pin is released and the serve goes on (the reader, if it comes late, may get `lsn_purged`, never a silent gap) |
+| `rocksdb-snapshot-serve-slots-in-cluster` | 1 (1..16) | attach serves to cluster peers at once; a further one is answered `busy` |
+| `rocksdb-snapshot-serve-slots-external` | 1 (1..16) | the same for external followers (a class of its own: an external seed no longer blocks an in-cluster rebuild) |
+
+A serve that keeps the whole-serve pin takes every slot (it is alone on the node, as before). An attach serve is also admitted only when
+`free >= rocksdb-rebuild-reserve-bytes + sum(checkpoint size of the serves running) + its checkpoint size`; otherwise `SERVER_ERROR busy space`
+(the requester waits and retries as for `busy`). Other answers: `seed_unknown` (a `repl_sync_wal` whose token names no live serve; the reader
+stops and the seed fails closed), `seed_token_invalid` (a token that is not 32 hex characters), `seed_token_in_use`.
+
+Metrics (stats / `flare_node_*`): `snapshot_serve_pin_seconds` (the longest pin held now, else the last one released: alert when it stays above `seed-attach-timeout-ms`),
+`snapshot_serve_slot_busy_total{class="in_cluster|external"}`, `snapshot_serve_space_busy_total`, `seed_attach_timeout_total` (a reader that did not attach in time),
+`seed_attach_open`, and the attached readers `seed_reader_{slices,batches,bytes,attached,unknown}_total`.
+
 ## A planned switch waits up to 60 s: the successor prewarm {#successor-prewarm}
 
 Before V1 of a planned handover (rolling, node move, serving off, node guard) the operator sends `prewarm start 0 60000`
@@ -1424,6 +1448,80 @@ Other standby alerts (examples in docs/WAL_STANDBY_FOLLOW.md §8.2):
 progress for longer than the RPO budget: the master is unreachable, the route or
 `allow_from`/`cluster_id` changed, or the follower is down: nothing is held, it
 retries), `FlareStandbyLagging` (warning: slower than the writes).
+
+### An external standby's seed: the spool, and the reasons it ends {#standby-seed-spool}
+
+A new standby seed against a master of this release reads the WAL while the snapshot arrives
+(docs/WAL_STANDBY_FOLLOW.md §5.1, docs/design-concurrent-seed.md). What to look at:
+
+* `STANDBY_STATUS` of the partition: `seed_stage=transfer` with `spool_bytes` growing is the reader at work; after the
+  commit `seed_stage=spool-replay` with `spool_replay_bytes` falling to 0 is the replay; then the normal follow.
+  A master of an older release answers without the capability and the seed is serial (log line `seed: master has no
+  concurrent WAL`); `seed_concurrent_wal = off` does the same on purpose.
+* `STANDBY_STATE` names `spool <attempt>` between the commit and the end of the replay. A restart in that time resumes
+  from the spool (log `restart during the replay: the spool ... is resumed`); it takes **no** snapshot. A following
+  standby that is only upgraded has no `spool` line and is not re-seeded.
+* A seed that ends is counted: `seed_aborted=<reason>:<n>` in the status line, `flare_standby_seed_aborted_total{reason}`.
+
+| reason | meaning | what to do |
+|---|---|---|
+| `seed_wal_lost` | the master purged the reader's position (the reader stopped for longer than `rocksdb-wal-ttl-seconds`, or the archive grew past `rocksdb-wal-size-limit-mb`: full spool, slow disk, stalled receiver) | raise the spool cap or use a faster disk (`seed_spool_dir`), lower `snapshot_bwlimit_kbps`, give the master a larger `rocksdb-wal-ttl-seconds` / `rocksdb-wal-size-limit-mb`; the request is still there and the next attempt takes a new checkpoint |
+| `spool_disk_slow` | a batch stayed in memory longer than `seed_spool_max_lag_s`: the disk cannot keep up with the WAL | faster disk for the spool, `seed_spool_dir` |
+| `no_space` | the files plus the spool do not fit (checked at the first FILE) | free space or `seed_spool_dir`; on tmpfs the spool counts as memory |
+| `source_changed`, `epoch_mismatch`, `checkpoint_identity`, `source_retired`, `source_lost`, `seed_unknown` | a master switch (planned: the retiring master; unplanned: the connection) or a change of identity during the seed | nothing is committed; the next attempt seeds from the new master (a held copy needs `--wal-standby-reset` as before) |
+| `seam_gap`, `seam_overlap`, `crc_mismatch`, `bad_batch`, `wire_fault`, `unknown_reply` | the stream broke a rule (a hole, a corrupt batch, an unexpected reply) | the seed is refused and retried; report it if it repeats |
+| `spool_io`, `spool_dirty` | the spool could not be written, or its directory holds something that is not an attempt's | check the disk and the directory |
+| HOLD with `seed_spool_replay:<reason>` | a spool segment failed its checksum, a hole, or an apply refusal during the replay: the copy holds a valid prefix | `flared --wal-standby-reset` as for any hold; the spool directory is left in place for diagnosis until the next seed or start |
+
+#### The master's side, the two switches and the rollback {#standby-seed-switches}
+
+Two switches, one on each side; **no ordering is needed** between the chart/operator, the masters and the standbys (any pair of versions is safe).
+
+| master | receiver | result |
+|---|---|---|
+| old | old | as before |
+| old | new | the receiver's offer is ignored; the seed is serial (standby log `seed: master has no concurrent WAL`); a transfer longer than the WAL's life still ends in `lsn_purged` (HOLD), as before |
+| new | old | no token: the master keeps the **whole-serve pin** (the old behaviour); `flare_node_snapshot_serve_pin_seconds` is as long as the transfer (alert `FlareSnapshotServePinLong`) |
+| new | new | concurrent: the pin lasts only the attach window |
+
+* Master (`spec.rocksdb`, chart `cluster.rocksdb`; the operator writes them into `extra.conf`, dynamic, no pod restarts; **set them only when every pod runs a release that knows the keys**, an earlier flared rejects an unknown key):
+  `snapshotAttachPin` (`rocksdb-snapshot-attach-pin`, default true), `snapshotServeSlotsInCluster` / `snapshotServeSlotsExternal` (`rocksdb-snapshot-serve-slots-in-cluster|external`, 1..16, default 1 each),
+  `seedAttachTimeoutMs` (`seed-attach-timeout-ms`, 1..600000, default 120000). Unset writes nothing.
+* Receiver: `seed_concurrent_wal = auto|off` in the standby's `standby.conf` (default `auto`; `off` = the serial seed). It is the standby's own file (`packaging/flare-standby/standby.conf.example`), not the CR.
+* **Rollback** (a problem with the concurrent seed on the masters): set `spec.rocksdb.snapshotAttachPin: false`. Every serve keeps the whole-serve pin again, whatever the receiver offers; a reload applies it, running serves
+  keep their state, the next serve is the old one. Per standby: `seed_concurrent_wal = off` and a restart of that standby. Neither loses data; the cost is the old failure mode (a transfer longer than the WAL's life ends in `lsn_purged`).
+
+| master signal | meaning | what to do |
+|---|---|---|
+| `flare_node_snapshot_serve_pin_seconds` long (alert `FlareSnapshotServePinLong`) | a serve holds the pin for the whole transfer: an older receiver, or `snapshotAttachPin: false` | upgrade the standby / set the attach pin back on; until then the archive and compaction inputs pile up on the master |
+| `flare_node_snapshot_serve_slot_busy_total{class}` (`in_cluster` / `external`) | a serve was refused: the slot of its class was taken, or the free space did not cover the serves running plus this one (`busy space` in the master's log) | the requester retries; raise `snapshotServeSlots*` only with the disk and the sender's `snapshotBwlimit` in mind, or free space |
+| `flare_node_seed_attach_timeout_total` (alert `FlareSeedAttachTimeout`) | the receiver's WAL reader was not served its first slice within `seedAttachTimeoutMs`: the pin was released, the serve went on; the receiver then likely ends with `seed_wal_lost` | check the receiver's connection (a stuck dial connection, a receiver that took the header and died); raise the timeout only if the header-to-connect time is really long |
+
+Alerts: chart `monitoring.prometheusRule.concurrentSeed.enabled` (inside `monitoring.prometheusRule.enabled`): the three master signals above and the receiver's `flare_standby_seed_spool_bytes`
+(`spoolBytes` threshold, off at 0), `flare_standby_seed_spool_full_seconds`, `flare_standby_seed_reader_lag_seconds`, `flare_standby_seed_aborted_total{reason}` (table above).
+
+### An in-cluster rebuild's WAL reader (concurrent seed, PR 4) {#rebuild-seed-spool}
+
+A replica that is rebuilt from its master (`staged rebuild`) against a master of this release reads the master's WAL into a
+spool beside the staging copy while the snapshot arrives, replays it onto the staging copy, and only then runs the usual
+catch-up to L1, the verify, the seal and the switch (docs/design-concurrent-seed.md §6.1). What to look at, on the rebuilding node:
+
+* log: `seed: the master serves the concurrent WAL (checkpoint N, B bytes): the reader starts, spool <data dir>/rebuild-spool-<attempt>`,
+  then `staging copy replayed from the spool (converged): cursor M`. A master of an older release answers without the capability:
+  `seed: the master has no concurrent WAL: the serial rebuild`; `seed-concurrent-wal = off` does the same on purpose.
+* stats and `/metrics` while the reader runs: `seed_spool_bytes` (`flare_node_seed_spool_bytes`), `seed_reader_lag_seconds`
+  (`flare_node_seed_reader_lag_seconds`); an attempt that ends without a proven handoff is counted
+  `seed_aborted_total.<reason>` (`flare_node_seed_aborted_total{reason}`) with the reasons of the table above (the replay
+  reasons are the standby's `seed_spool_replay` ones: `spool_corrupt`, `seam_gap`, `apply:*`).
+* options (dynamic, every node): `seed-concurrent-wal = auto|off`, `seed-wal-spool-max-bytes` (0 = auto: min(free - files - 1 GiB,
+  25 % of the device, 256 GiB); a RAM-backed data dir: a tenth of the memory room), `seed-spool-max-lag-s` (120),
+  `seed-wal-reader-max-bps` (64 MiB/s).
+* every way an attempt ends removes the spool (`rebuild-spool-*` in the data dir; a process start removes what a crashed one
+  left). The live copy is never touched before the switch, as before. A failed attempt is retried with a new checkpoint (the
+  serial dump is NOT the fallback for a reader that failed); `no_space` parks the rebuild as for the files.
+* a reader that stops quietly because the master's serve has ended is not a failure: what it received is replayed and the
+  catch-up to L1 asks the master for the rest, from the master's own retention (`rocksdb-wal-ttl-seconds`,
+  `rocksdb-wal-size-limit-mb`), as every catch-up does.
 
 ### Upgrade an external standby to a new release {#standby-upgrade}
 
@@ -2466,7 +2564,8 @@ Warnings `FlareCordonMoveOnCordonedCopy` (below), `FlareCordonMoveUnschedulable`
 `FlareCordonMoveProvisioningFailed` ([prediction](#cordon-move-layout)), and for
 reseed `FlareReseedStarted` and the Warning `FlareReseedOldVolumeKept`.
 
-**Not enough copies (`FlareCordonMoveBlocked`).** The move starts only if the
+**Not enough copies (`FlareCordonMoveBlocked`).** (A block that is only a lack of capacity can be turned into a node
+request: [capacity reservation](#cordon-reservation), off by default.) The move starts only if the
 partition would keep enough *real* copies. A real copy is on another node
 than the pod being moved (a cordoned one counts too), Active in the map with its pod Ready, has the same
 `rocksdb_master_id` and `rocksdb_source_epoch` as the master, is not
@@ -2564,6 +2663,100 @@ compare-and-swap on `status.nodeMoves` just before it allows, only as the
 lease holder with at least 5 s of lease left, and re-checks the lease after
 the write; a dry run writes and allows nothing. If the write fails the
 request is refused and retried by `drain`.
+
+### A cordon with no spare node: capacity reservation {#cordon-reservation}
+
+Design: `docs/design-cordon-reservation.md` (issue `flare-cordon-autoscale-reservation`).
+**Off by default**, a chart switch only (no CR field): `nodeReplacement.reserveCapacity.enabled: true`
+(env `FLARE_NODE_REPLACEMENT_RESERVE_CAPACITY=on`; the numbers are `FLARE_NODE_REPLACEMENT_RESERVE_*`).
+Switching it off (or `nodeReplacement.enabled: false`) makes the operator delete every reservation pod of the
+cluster and clear the records at the next pass.
+
+**What it does.** A pod on a cordoned node that has no spare node is `blocked` (`FlareCordonMoveBlocked`,
+[above](#cordon-move)). When that block is **only a lack of capacity** (the operator asks: would a *new node of the source
+node's own shape*, Ready, empty but for its DaemonSet / kube-system pods, take the pod, and is at least one real node
+rejected only for cpu / memory / pod count / required anti-affinity? Other nodes that are NotReady, tainted or in another
+zone do not qualify; an unreadable or node-local volume never does), the operator makes **one reservation Pod** for the
+candidate the move would start next. It has the flared pod's effective requests, tolerations, nodeSelector, required
+nodeAffinity combined with the volume's zone term, spread and required anti-affinity; it mounts nothing, carries none of
+the flared labels, has priority class `flare-reservation` (−5, `preemptionPolicy: Never`) and
+`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`, and is owned by the FlareCluster. The autoscaler sees an
+unschedulable pod and adds a node. When the reservation runs on it the move is planned again **counting the room as free for
+this pod only**, and the usual move follows. **The old pod is never touched before the room exists**, and not released
+before the operator has checked that the *recreated* pod fits on that node (hard topology spread with the recreated pod
+itself counted, required anti-affinity both ways, required podAffinity, the volume's terms, from the StatefulSet's update
+revision template read fresh at that moment). A running reservation is necessary, never sufficient.
+
+```
+kubectl get pods -n <ns> -l flare.gree.net/reservation          # the reservation pods (name <cluster>-rsv-<uid8>-<attempt>)
+kubectl get flarecluster <name> -n <ns> -o jsonpath='{.status.nodeMoves.reservations}'   # the records
+kubectl get events -n <ns> --field-selector reason=FlareCordonReservationCreated
+```
+
+Record phases: `requested` (written, with its request unit, **before** the pod exists) → `waiting` (pod exists, no node
+yet) → `bound` (running on the new node; the move starts) → `handoff` (the recreated pod exists: the reservation is
+deleted and its room is the pod's) → `gone`; `held` after a timeout, exhausted attempts or a refusal.
+
+**Events** (on the FlareCluster): `FlareCordonReservationCreated` / `NodeReady` / `Released` (Normal), `...Stolen` /
+`...Timeout` / `...Skipped` (Warning; Skipped = a cap, no PriorityClass, a priority not below the flared pod's, a refused
+create), and on the move `FlareCordonMovePlacementUnverified` / `PlacementRejected` / `PlacementViolation` (Warning).
+**Metrics**: `flare_operator_cordon_reservations`, `..._reservation_waiting_seconds`, `..._reservation_held`,
+`..._reservation_steals`, `..._reservation_requests`, `flare_operator_cordon_move_placement_unverified{reason}`,
+`..._placement_rejected`, `..._placement_violation`. **Alert**: `FlareCordonReservationTimeout`
+(`flare_operator_cordon_reservation_held > 0`, severity warning), present only when the switch is on.
+
+**Bounds.** `waitTimeoutSeconds` (1200), `maxInFlight` (1), `maxPerCluster` (2), `maxTotal` (4), `maxAttempts` (2, only
+before the release), `maxRequestsPerWindow` (2 per `requestWindowSeconds`, 86400), `holdSeconds` (3600),
+`boundMaxSeconds` (7200). `maxRequestsPerWindow` caps the **requests the operator makes**, not nodes: **the real bound on
+nodes is the pool's maximum size** (the node group maximum of the autoscaler, owned by whoever runs the pool). A request can
+add no node (autoscaler at its maximum) or one; a recreated pod pending beside the reservation for a moment can add one more,
+which the autoscaler removes after its `scale-down-unneeded-time`.
+
+**On a timeout** (`FlareCordonReservationTimeout`): the autoscaler added no node that fits (at its maximum, quota, stockout,
+no node group matches the pod's taints / labels / zone, or its expendable cutoff is above `reserveCapacity.priority`). The
+reservation was deleted (the demand is withdrawn), the old pod was never touched and still serves, the candidate stays
+`blocked` with the text `capacity reservation timed out after N s ...`. Add a node by hand (the normal pass starts the move)
+or raise the autoscaler maximum; no new reservation is made for that pod before `holdSeconds`, an uncordon and a new cordon
+resets that.
+
+**`FlareCordonMovePlacementUnverified` / `...PlacementRejected`**: the reservation runs but the recreated pod would not
+(or could not be shown to) fit there, e.g. a hard `hostnameSpread` whose skew the recreated pod itself exceeds, a template
+that cannot be read (`template-unreadable`), a StatefulSet revision that is not yet known (`revision-unknown`: with
+`updateStrategy: OnDelete` the old pod is *not* a stand-in for its successor), or a constraint kind the check does not
+model (`kind-not-modelled`: `matchLabelKeys`, `minDomains` > 1, a non-default node inclusion policy, a scheduling gate, a
+scheduler other than the default). The old pod is kept and the move is not released; the check repeats every pass, so it
+passes by itself once the template is readable / the layout fits, and it is never decided by "the old pod would fit".
+
+**`FlareCordonMovePlacementViolation`** (the recreated pod was bound to a node in violation of a constraint the check
+models, e.g. a hard spread): the move is stopped (`STUCK`, `FlareCordonMoveStuck`) and stays stopped. **For 24 h from the
+violation** (`violationStopMs`, counted from the record's `phaseMs`; the record shows `holdUntilMs`) two things hold for the
+whole cluster: **no further move starts** (every candidate is `blocked` with `moves are stopped: the recreated pod … was
+bound in violation of a constraint …`), and **the stopped move takes no step and no action** — it is not released, not
+labelled serving again, not cancelled and not finished, even when its pod later looks ready (from the pass that found the
+violation on). A move stuck for a deadline alone is not affected.
+
+```
+kubectl get flarecluster <name> -n <ns> -o jsonpath='{.status.nodeMoves.reservations}'   # violation, holdUntilMs, moveId
+kubectl get flarecluster <name> -n <ns> -o jsonpath='{.status.nodeMoves.moves}'          # the move: stuck, reason
+kubectl get events -n <ns> --field-selector reason=FlareCordonMovePlacementViolation
+```
+
+**To end it**: look at where the pod landed and fix the placement first (move the pod by hand, or accept it). Then wait
+until the record's `holdUntilMs` has passed (24 h after the violation) and check it in the records above: from then on the
+stopped move is stepped again like any stuck move, and the next move may start. Switching `reserveCapacity.enabled` off
+does **not** end it early: a record with a violation stays `held` whatever the switch says.
+
+**Delete a reservation by hand**: `kubectl delete pod <name>`. A reservation in `waiting` is treated as a missing pod and
+asked again as attempt + 1 (within `maxAttempts` and the request cap); in `bound` before the release the move is cancelled
+and the room asked for again; after the release it is just collected. After a rollback to an operator without this feature
+the pods stay (the old operator never sees them): `kubectl delete pod -l flare.gree.net/reservation=<cluster>`.
+
+**What it depends on.** The cluster autoscaler of the pool, with `--expendable-pods-priority-cutoff` at or below
+`reserveCapacity.priority` (default −10 against −5: when the cutoff is raised, raise the priority with it; `helm template`
+fails unless `caExpendableCutoff <= priority < flaredPriority`). One flared pod per node is a precondition when the requests
+are lowered to two flared-sized requests per node (design §10.1: allocatable minus the resident pods ≥ 2 × the request,
+cpu likewise, the hard spread, the pool minimum). **RBAC it adds** (`clusterrole.yaml`): `pods` `create`,
+`scheduling.k8s.io/priorityclasses` `get`, `apps/controllerrevisions` `get`.
 
 ### Stuck moves (`FlareCordonMoveStuck`) {#cordon-move-stuck}
 

@@ -69,6 +69,18 @@ namespace gree {
 namespace flare {
 
 class op_repl_snapshot : public op {
+public:
+	// CONCURRENT SEED, client side (docs/design-concurrent-seed.md §1.2): what the source's header named. has_seed is the
+	// capability: the source answered the offer with "seed <token> <total_bytes>", so the WAL stream may be started.
+	struct seed_header {
+		uint64_t	cp_seq;
+		string		master_id;
+		uint64_t	nfiles;
+		bool		has_seed;
+		string		token;
+		uint64_t	total_bytes;
+		seed_header(): cp_seq(0), nfiles(0), has_seed(false), total_bytes(0) {}
+	};
 protected:
 	storage*			_storage;
 	uint64_t			_bwlimit;					// KB/s: client's requested cap, sent with the request (0 = no preference)
@@ -89,9 +101,19 @@ protected:
 	// client side: (received bytes so far, the total the header named; 0 = not named), at most about once a second,
 	// at the header, at each file's end and at the end
 	boost::function<void (uint64_t, uint64_t)>	_progress;
+	// client side: the receiver's offer of a concurrent seed and the hooks (see the setters)
+	string				_seed_offer;
+	boost::function<bool (const seed_header&, string&)>	_header_hook;
+	boost::function<bool (string&)>	_first_file_hook;
 	// server side: the request asked for capture mode (see the header)
 	bool				_capture;
 	bool				_want_ext_header;
+	// server side: the request offered "seed <token>" (see snapshot_header.h); _seed_token_bad = the word was there
+	// with a missing or malformed token (refused before anything is pinned)
+	string				_seed_token;
+	bool				_seed_token_bad;
+	bool				_want_keepalive;		// server side: the requester skips KEEPALIVE lines
+	string				_fail_cause;			// client side: why the last run_client ended early ("" = it did not)
 	uint64_t			_capture_deadline_sec;
 
 public:
@@ -103,9 +125,18 @@ public:
 	void set_receive_dir(const string& d) { this->_receive_dir = d; };
 	void set_space_watch(boost::function<bool (string&)> w) { this->_space_watch = w; };
 	void set_progress(boost::function<void (uint64_t, uint64_t)> f) { this->_progress = f; };
+	// Offers "seed <token>" on the request (a source that serves it answers with the capability in the header).
+	void set_seed_offer(const string& token) { this->_seed_offer = token; };
+	// Called once with the parsed header, before the first file. false (with the reason) ends the transfer: the standby
+	// starts its WAL reader here, on the capability, and refuses a header that names no room for it.
+	void set_header_hook(boost::function<bool (const seed_header&, string&)> f) { this->_header_hook = f; };
+	// Called once when the first FILE line has arrived (the reader has had a moment to measure the WAL rate): the
+	// space precheck of design §2.4 rule 1. false (with the reason) ends the transfer.
+	void set_first_file_hook(boost::function<bool (string&)> f) { this->_first_file_hook = f; };
 	uint64_t get_received_seq() const { return this->_received_seq; };
 	int64_t get_received_count() const { return this->_received_count; };
 	bool is_busy() const { return this->_busy; };
+	const string& get_failure_cause() const { return this->_fail_cause; };
 	string get_received_master_id() const { return this->_received_master_id; };
 	static const uint64_t kSpaceWatchBytes = 64ULL << 20;
 	static const int kCaptureProgressMs = 30 * 1000;
@@ -116,6 +147,10 @@ public:
 	// connected without reading. NO total deadline: a reseed throttled by
 	// bwlimit takes as long as its size needs. Tests shorten it.
 	static int reseed_progress_timeout_ms;
+	// the source's checksum pass of a file sends nothing for as long as the throttled read takes (a
+	// 256 MB file at 5 MB/s: ~50 s), and the receiver's read timeout is 30 s: a requester that asked
+	// for keepalives gets one line at most this often while the source is silent. Tests shorten it.
+	static int keepalive_interval_ms;
 
 	// Pull the snapshot from the connected source and swap it in as the
 	// local live DB (rocksdb only). Returns 0 on success; on any failure the
@@ -126,6 +161,10 @@ protected:
 	virtual int _parse_text_server_parameters();
 	virtual int _run_server();
 	virtual int _run_client();
+	// client side: record and log why the transfer ended; returns -1
+	int _fail(const string& cause);
+	// client side: the reason a read from the source failed, from the connection
+	string _read_failure();
 };
 
 }	// namespace flare

@@ -317,11 +317,95 @@ structure Blocked where
   reason : String
   deriving Repr, BEq, Inhabited
 
+/-- The phases of a capacity reservation (design-cordon-reservation §3). -/
+inductive RsvPhase where
+  | requested
+  | waiting
+  | bound
+  | handoff
+  | held
+  | gone
+  deriving Repr, BEq, Inhabited
+
+def RsvPhase.toString : RsvPhase → String
+  | .requested => "requested"
+  | .waiting => "waiting"
+  | .bound => "bound"
+  | .handoff => "handoff"
+  | .held => "held"
+  | .gone => "gone"
+
+instance : ToString RsvPhase := ⟨RsvPhase.toString⟩
+
+def RsvPhase.fromString? : String → Option RsvPhase
+  | "requested" => some .requested
+  | "waiting" => some .waiting
+  | "bound" => some .bound
+  | "handoff" => some .handoff
+  | "held" => some .held
+  | "gone" => some .gone
+  | _ => none
+
+/-- A reservation Pod that asks the cluster autoscaler for a node: the record
+    is written (CAS) BEFORE the pod is made. Keyed by the flared pod and its UID. -/
+structure Reservation where
+  /-- "rv<seq>-<podUid8>" -/
+  id : String
+  pod : String
+  podUid : String
+  node : String
+  /-- "" until the move starts -/
+  moveId : String := ""
+  /-- the key of the request unit; NEVER reused for another request of the pod UID -/
+  attempt : Nat := 1
+  /-- attempts of this request chain (a retry before `released` adds one) -/
+  tries : Nat := 1
+  /-- "<cluster>-rsv-<podUid8>-<attempt>" -/
+  podName : String
+  phase : RsvPhase := .requested
+  createdMs : Nat := 0
+  phaseMs : Nat := 0
+  deadlineMs : Nat := 0
+  /-- the node the reservation runs on ("" until bound) -/
+  boundNode : String := ""
+  /-- the uid of the reservation pod once seen (deletes carry it as a precondition) -/
+  rsvUid : String := ""
+  /-- the leader generation that wrote the step -/
+  gen : Nat := 0
+  reason : String := ""
+  /-- held: no new request for this pod before it -/
+  holdUntilMs : Nat := 0
+  /-- after the hand-off: the recreated pod is still being watched (its bind is not judged yet). Survives
+      `gone`: a `P'` that stays Pending and binds after `R` is collected is still checked -/
+  watch : Bool := false
+  /-- the recreated pod was bound in violation of a constraint (the text); moves are stopped while it holds -/
+  violation : String := ""
+  deriving Repr, BEq, Inhabited
+
+/-- how long a detected placement violation stops the moves (ms): 24 h from the detection -/
+def violationStopMs : Nat := 86400000
+
+/-- One consumed request unit (the cap on reservation REQUESTS, §5). -/
+structure ReqUnit where
+  cluster : String
+  podUid : String
+  attempt : Nat
+  atMs : Nat
+  deriving Repr, BEq, Inhabited
+
+/-- Live reservations: a pod may exist for them -/
+def Reservation.live (r : Reservation) : Bool :=
+  r.phase == .requested || r.phase == .waiting || r.phase == .bound || r.phase == .handoff
+
 structure Ledger where
   /-- the next request id number -/
   seq : Nat := 0
   moves : List Move := []
   blocked : List Blocked := []
+  /-- capacity reservations (off by default: empty, and not written when empty) -/
+  reservations : List Reservation := []
+  /-- the request units of the window (§5) -/
+  reqHistory : List ReqUnit := []
   deriving Repr, BEq, Inhabited
 
 /-- the plan was right on paper but the cluster could not place the move:
@@ -333,6 +417,26 @@ def Move.cannotPlace (m : Move) : Bool :=
 /-- Finished and nothing left to do (a cancelled move still owes the serving label). -/
 def Move.finished (m : Move) : Bool :=
   m.phase == .done || (m.phase == .cancelled && m.restored)
+
+/-- A recreated pod was bound in violation of a constraint and its record is still within the stop window:
+    no further move starts (design §4.4 (4), conservative; the text says why). -/
+def Ledger.violationHalt (l : Ledger) (now : Nat) : Option String :=
+  (l.reservations.find? fun r => !r.violation.isEmpty && now < r.holdUntilMs).map fun r =>
+    s!"moves are stopped: the recreated pod {r.pod} was bound in violation of a constraint ({r.violation}); no further move starts until {violationStopMs / 3600000} h after it, or until the record is cleared by hand"
+
+/-- The record of `m0` to step in the move loop of a pass: the ledger's LATEST one, since the reservation step earlier in
+    the same pass may have stopped the move for a violation (`haltForViolation`). none = no transition and no action
+    this pass: the move is gone or finished, it was stopped earlier in this very pass (`m0`, read at the start of the
+    pass, was not stuck), or it is stuck while a violation of its reservation holds (`violationStopMs`, or until the
+    record is cleared by hand). A move stuck for a deadline alone is stepped as before. -/
+def Ledger.moveForStep (l : Ledger) (m0 : Move) (now : Nat) : Option Move :=
+  match l.moves.find? (·.id == m0.id) with
+  | none => none
+  | some m =>
+    if m.finished then none
+    else if m.stuck && !m0.stuck then none
+    else if m.stuck && l.reservations.any (fun r => r.moveId == m.id && !r.violation.isEmpty && now < r.holdUntilMs) then none
+    else some m
 
 /-- THE running move (one at a time). A stuck move is not it: it waits on
     something outside the operator, holds no copy, and is never released, so
@@ -520,6 +624,18 @@ structure Obs where
   /-- keep move: nodes a reseed could use now (planned again by Main once the
       recreated pod has been Unschedulable long enough; none = not read) -/
   altNodes : Option Nat := none
+  /-- capacity reservation (design-cordon-reservation): the room the move
+      relies on was lost before `released` (R evicted / preempted, the node went
+      wrong); the move goes back (cancel) and the room is asked for again -/
+  roomLost : Bool := false
+  /-- capacity reservation: the move is not released while this is set (the
+      placement of the recreated pod on the candidate node is not verified, or
+      refused; §4.6); the text is the reason -/
+  releaseHold : Option String := none
+  /-- the move's reservation is in `requested` / `waiting` / `bound` / `handoff` (§4.5) -/
+  rsvInPlay : Bool := false
+  /-- the move's reservation ended (phaseMs of a `gone` / `held` record; 0 = none) -/
+  rsvEndMs : Nat := 0
   deriving Repr
 
 /-- what a reseed step asks Main to do AFTER its record was written -/
@@ -580,6 +696,11 @@ private def pastDeadline (m : Move) (now limit : Nat) : Bool :=
 private def markStuck (m : Move) (now : Nat) (why : String) : Move :=
   { m with stuck := true, stuckMs := now,
            reason := s!"STUCK in {m.phase} for {(now - m.phaseMs) / 1000} s — {why}" }
+
+/-- the recreated pod was bound in violation: the move stops here (a stuck move is never released and is not the
+    active move; `Ledger.violationHalt` keeps the next one from starting) -/
+def Move.haltForViolation (m : Move) (now : Nat) (why : String) : Move :=
+  if m.finished || m.stuck then m else markStuck m now s!"the recreated pod was bound in violation of a constraint ({why}); the move is stopped"
 
 /-- uncordon: cancel (generation + 1). The serving label is put back by a
     LATER step, once this is persisted. -/
@@ -754,6 +875,7 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
   match m.phase with
   | .pending =>
     if !o.nodeCordoned then (cancel m now "the node was uncordoned before the move started", .none)
+    else if o.roomLost then (cancel m now "the reserved room was lost before the move started", .none)
     else if o.cur.isNone || !o.podPresent m then
       (cancel m now "the pod was replaced or removed before the move started", .none)
     else if m.role == "master" then
@@ -764,7 +886,8 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
     else (goto m .proxied now, .none)
   | .handingOver =>
     let proxy := o.cur.any (·.role == some FlareRole.Proxy)
-    if !o.podPresent m then
+    if o.roomLost then (cancel m now "the reserved room was lost before the handover finished", .none)
+    else if !o.podPresent m then
       (cancel m now "the pod went away during the handover", .none)
     else if proxy && o.successorIsMaster then
       -- finished: continue the move, or (uncordoned meanwhile) end it
@@ -784,17 +907,23 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
         else (m, .none)
   | .proxied =>
     if !o.nodeCordoned then (cancel m now "the node was uncordoned", .none)
+    else if o.roomLost then (cancel m now "the reserved room was lost before the release", .none)
     else if !o.podPresent m then (cancel m now "the pod went away", .none)
     else if o.cur.any (·.serving) then (m, .removeServing)
     else (goto m .unserved now, .none)
   | .unserved =>
     if !o.nodeCordoned then (cancel m now "the node was uncordoned", .none)
     else if !o.podPresent m then (cancel m now "the pod went away", .none)
+    else if o.roomLost && !m.stuck then (cancel m now "the reserved room was lost before the release", .none)
     else if o.cur.any (·.serving) then (m, .removeServing)
     -- stuck: never released (the guard keeps holding the pod); only an
     -- uncordon (cancel) or the pod going away ends it
     else if m.stuck then (m, .none)
-    else if drained cfg o then
+    -- reserved room: drained, but the placement of the recreated pod is not
+    -- confirmed (design §4.6): the pod is NOT released, it stays a held proxy
+    else if drained cfg o && o.releaseHold.isSome && !pastDeadline m now cfg.unservedTimeoutMs then
+      ({ m with reason := s!"drained, not released: {o.releaseHold.getD ""}" }, .none)
+    else if drained cfg o && o.releaseHold.isNone then
       match m.rs with
       -- a reseed move never reaches `released`: the pod is deleted by the
       -- operator itself, after its claim (S3), and the guard keeps holding it
@@ -853,7 +982,9 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
       else if !m.stuck && !c.terminating && c.unschedulable && m.unschedMs == 0 then
         ({ m with unschedMs := now }, .none)
       else if m.unschedMs > 0 && !c.unschedulable then ({ m with unschedMs := 0 }, .none)
-      else if !m.stuck && !c.terminating && c.unschedulable && now >= m.unschedMs + cfg.unschedSwitchMs
+      -- §4.5: never while the move's reservation is in play; counted from its end
+      else if !m.stuck && !c.terminating && c.unschedulable && !o.rsvInPlay
+          && now >= (max m.unschedMs o.rsvEndMs) + cfg.unschedSwitchMs
           && m.alt.isSome && o.altNodes.any (· > 0) then
         let alt := m.alt.getD {}
         ({ m with phase := .reseeding, volume := "reseed", alt := none, unschedMs := 0, phaseMs := now, held := false,
@@ -864,7 +995,8 @@ def step (cfg : Config) (m : Move) (o : Obs) : Move × Action :=
       else if stuckNow then
         (markStuck m now
           s!"the recreated pod {m.pod} (uid {c.uid}) is not an Active, Ready, synced Slave (ready {c.ready}, active {c.active}, synced {c.synced}, terminating {c.terminating}, role {roleLabel c.role}); the next move may start", .none)
-      else if !m.stuck && !c.terminating && c.unschedulable && m.unschedMs > 0 && now >= m.unschedMs + cfg.unschedSwitchMs then
+      else if !m.stuck && !c.terminating && c.unschedulable && m.unschedMs > 0 && !o.rsvInPlay
+          && now >= (max m.unschedMs o.rsvEndMs) + cfg.unschedSwitchMs then
         let note := s!"the recreated pod {m.pod} has been Unschedulable for over {cfg.unschedSwitchMs / 1000} s; " ++
           (if m.alt.isNone then "its volume cannot be reseeded (the resync deadline makes the move STUCK)"
            else if o.altNodes.isNone then "a reseed is being planned"
@@ -1049,6 +1181,16 @@ structure AntiTerm where
   namespaces : List String := []
   deriving Repr, BEq, Inhabited
 
+/-- a `topologySpreadConstraints` entry (only what the placement check of the
+    recreated pod models; anything else is in `PodFact.unmodelled`) -/
+structure Spread where
+  maxSkew : Nat := 1
+  topologyKey : String
+  /-- DoNotSchedule (hard) -/
+  hard : Bool := true
+  selector : Option (List Req) := none
+  deriving Repr, BEq, Inhabited
+
 /-- A pod as the plan needs it: the pod that moves (every field), or one that
     is already placed (labels, node, requests). -/
 structure PodFact where
@@ -1068,6 +1210,17 @@ structure PodFact where
   /-- required nodeAffinity (terms) -/
   affinity : List (List Req) := []
   anti : List AntiTerm := []
+  /-- required podAffinity (placement check of the recreated pod) -/
+  podAff : List AntiTerm := []
+  /-- topologySpreadConstraints -/
+  spread : List Spread := []
+  /-- hard constraints of a kind the placement check does not model (matchLabelKeys,
+      minDomains > 1, a non-default node inclusion policy, a scheduling gate, a
+      resource claim, a scheduler other than the default one ...): the check fails closed -/
+  unmodelled : List String := []
+  /-- owned by a DaemonSet (a new node has such pods too: the capacity-only
+      judgement subtracts them from the virtual node) -/
+  daemon : Bool := false
   deriving Repr, BEq, Inhabited
 
 open Lean in
@@ -1116,7 +1269,40 @@ def PodFact.ofJson (j : Json) : PodFact :=
   let aff := jat j ["spec", "affinity", "nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution", "nodeSelectorTerms"]
   let antiTerms := jlist (jat j ["spec", "affinity", "podAntiAffinity", "requiredDuringSchedulingIgnoredDuringExecution"])
   let phase := jstr j ["status", "phase"]
+  let selOf := fun (sel : Json) => if sel == Json.null then none
+          else some ((jpairs (jat sel ["matchLabels"])).map (fun (k, v) => ({ key := k, op := "In", values := [v] } : Req))
+                     ++ (jlist (jat sel ["matchExpressions"])).map (Req.ofJson false))
+  let affTerm : Json → AntiTerm := fun t =>
+    { selector := selOf (jat t ["labelSelector"]), topologyKey := jstr t ["topologyKey"],
+      namespaces := jstrs (jat t ["namespaces"]) }
+  let podAffTerms := jlist (jat j ["spec", "affinity", "podAffinity", "requiredDuringSchedulingIgnoredDuringExecution"])
+  let spreads := jlist (jat j ["spec", "topologySpreadConstraints"])
+  let sched := jstr j ["spec", "schedulerName"]
+  let termUnmodelled := fun (ts : List Json) (what : String) =>
+    ts.filterMap fun t =>
+      if jhas t ["namespaceSelector"] || jhas t ["matchLabelKeys"] || jhas t ["mismatchLabelKeys"]
+      then some s!"{what} with namespaceSelector / matchLabelKeys / mismatchLabelKeys" else none
+  let unmodelled : List String :=
+    (if sched.isEmpty || sched == "default-scheduler" then [] else [s!"schedulerName {sched}"])
+    ++ (if (jlist (jat j ["spec", "schedulingGates"])).isEmpty then [] else ["scheduling gates"])
+    ++ (if (jlist (jat j ["spec", "resourceClaims"])).isEmpty then [] else ["resource claims"])
+    ++ (spreads.filterMap fun c =>
+        if jstr c ["whenUnsatisfiable"] == "DoNotSchedule" then
+          (if jhas c ["matchLabelKeys"] then some "topologySpreadConstraints with matchLabelKeys"
+           else if (match jat c ["minDomains"] with | Json.num n => n.toString != "1" | _ => false) then some "topologySpreadConstraints with minDomains > 1"
+           else if jstr c ["nodeAffinityPolicy"] == "Ignore" then some "topologySpreadConstraints with nodeAffinityPolicy Ignore"
+           else if jstr c ["nodeTaintsPolicy"] == "Honor" then some "topologySpreadConstraints with nodeTaintsPolicy Honor"
+           else none)
+        else none)
+    ++ termUnmodelled podAffTerms "required podAffinity"
+    ++ termUnmodelled antiTerms "required podAntiAffinity"
   { name := jstr j ["metadata", "name"], «namespace» := jstr j ["metadata", "namespace"],
+    podAff := podAffTerms.map affTerm, unmodelled,
+    daemon := (jlist (jat j ["metadata", "ownerReferences"])).any fun o => jstr o ["kind"] == "DaemonSet",
+    spread := spreads.map fun c =>
+      { maxSkew := (match jat c ["maxSkew"] with | Json.num n => n.toString.toNat?.getD 1 | _ => 1),
+        topologyKey := jstr c ["topologyKey"], hard := jstr c ["whenUnsatisfiable"] == "DoNotSchedule",
+        selector := selOf (jat c ["labelSelector"]) },
     node := jstr j ["spec", "nodeName"], done := phase == "Succeeded" || phase == "Failed",
     labels := jpairs (jat j ["metadata", "labels"]),
     cpuM := cpu.getD 0, memB := mem.getD 0, reqUnknown := unknown,
@@ -1684,6 +1870,8 @@ def next (cfg : Config) (l : Ledger) (cordoned : List String) (cs : List Cand) (
         if c.role == "master" && c.successor.isNone then
           some "no caught-up replica on an uncordoned node to take the master over"
         else startBlock cfg c.role [c.node] c.others
+  let halt := l.violationHalt nowMs
+  let why : Cand → Option String := fun c => match halt with | some h => some h | none => why c
   let blocked := sorted.filterMap fun c => (why c).map fun w => ({ pod := c.pod, node := c.node, reason := w } : Blocked)
   if (l.active).isSome then (.idle, blocked)
   else match sorted.find? (fun c => (why c).isNone) with
@@ -1818,10 +2006,53 @@ def Move.fromJson? (j : Json) : Option Move := do
          unschedMs := (n "unschedMs").getD 0, placeFail := (s "placeFail").getD "", rs := rs, alt := alt }
 
 open Lean in
+def Reservation.toJson (r : Reservation) : Json :=
+  Json.mkObj ([("id", Json.str r.id), ("pod", Json.str r.pod), ("podUid", Json.str r.podUid), ("node", Json.str r.node),
+    ("moveId", Json.str r.moveId), ("attempt", Json.num r.attempt), ("tries", Json.num r.tries),
+    ("podName", Json.str r.podName), ("phase", Json.str r.phase.toString), ("createdMs", Json.num r.createdMs),
+    ("phaseMs", Json.num r.phaseMs), ("deadlineMs", Json.num r.deadlineMs), ("boundNode", Json.str r.boundNode),
+    ("rsvUid", Json.str r.rsvUid), ("gen", Json.num r.gen), ("reason", Json.str r.reason),
+    ("holdUntilMs", Json.num r.holdUntilMs)] ++
+    (if r.watch then [("watch", Json.bool true)] else []) ++
+    (if r.violation.isEmpty then [] else [("violation", Json.str r.violation)]))
+
+open Lean in
+def Reservation.fromJson? (j : Json) : Option Reservation := do
+  let s := fun (k : String) => (j.getObjValAs? String k).toOption
+  let n := fun (k : String) => (j.getObjValAs? Nat k).toOption
+  let id ← s "id"
+  let pod ← s "pod"
+  let podName ← s "podName"
+  let phase ← (s "phase") >>= RsvPhase.fromString?
+  pure { id, pod, podName, phase, podUid := (s "podUid").getD "", node := (s "node").getD "",
+         moveId := (s "moveId").getD "", attempt := (n "attempt").getD 1, tries := (n "tries").getD 1,
+         createdMs := (n "createdMs").getD 0, phaseMs := (n "phaseMs").getD 0,
+         deadlineMs := (n "deadlineMs").getD 0, boundNode := (s "boundNode").getD "",
+         rsvUid := (s "rsvUid").getD "", gen := (n "gen").getD 0, reason := (s "reason").getD "",
+         holdUntilMs := (n "holdUntilMs").getD 0,
+         watch := (j.getObjValAs? Bool "watch").toOption.getD false, violation := (s "violation").getD "" }
+
+open Lean in
+def ReqUnit.toJson (u : ReqUnit) : Json :=
+  Json.mkObj [("cluster", Json.str u.cluster), ("podUid", Json.str u.podUid), ("attempt", Json.num u.attempt),
+    ("atMs", Json.num u.atMs)]
+
+open Lean in
+def ReqUnit.fromJson? (j : Json) : Option ReqUnit := do
+  let cluster ← (j.getObjValAs? String "cluster").toOption
+  let podUid ← (j.getObjValAs? String "podUid").toOption
+  let attempt ← (j.getObjValAs? Nat "attempt").toOption
+  let atMs ← (j.getObjValAs? Nat "atMs").toOption
+  pure { cluster, podUid, attempt, atMs }
+
+open Lean in
 def Ledger.toJson (l : Ledger) : Json :=
-  Json.mkObj [("seq", Json.num l.seq), ("moves", Json.arr (l.moves.map Move.toJson).toArray),
+  Json.mkObj ([("seq", Json.num l.seq), ("moves", Json.arr (l.moves.map Move.toJson).toArray),
     ("blocked", Json.arr (l.blocked.map fun b =>
-      Json.mkObj [("pod", Json.str b.pod), ("node", Json.str b.node), ("reason", Json.str b.reason)]).toArray)]
+      Json.mkObj [("pod", Json.str b.pod), ("node", Json.str b.node), ("reason", Json.str b.reason)]).toArray)] ++
+    -- written only when there is something: a cluster with the switch off keeps its record as it was
+    (if l.reservations.isEmpty then [] else [("reservations", Json.arr (l.reservations.map Reservation.toJson).toArray)]) ++
+    (if l.reqHistory.isEmpty then [] else [("reqHistory", Json.arr (l.reqHistory.map ReqUnit.toJson).toArray)]))
 
 open Lean in
 /-- Strict, like the other ledgers: one malformed move fails the whole read. -/
@@ -1836,7 +2067,15 @@ def Ledger.fromJson? (j : Json) : Option Ledger := do
         | some pod, some node => some ({ pod, node, reason := (b.getObjValAs? String "reason").toOption.getD "" } : Blocked)
         | _, _ => none
     | _ => []
-  pure { seq := (j.getObjValAs? Nat "seq").toOption.getD 0, moves, blocked }
+  let reservations ← match j.getObjVal? "reservations" with
+    | .ok (Json.arr a) => a.toList.mapM Reservation.fromJson?
+    | .ok _ => none
+    | .error _ => some []
+  let reqHistory ← match j.getObjVal? "reqHistory" with
+    | .ok (Json.arr a) => a.toList.mapM ReqUnit.fromJson?
+    | .ok _ => none
+    | .error _ => some []
+  pure { seq := (j.getObjValAs? Nat "seq").toOption.getD 0, moves, blocked, reservations, reqHistory }
 
 def Ledger.summary (l : Ledger) : String :=
   match l.moves.filter (!·.finished) with

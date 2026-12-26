@@ -1824,7 +1824,8 @@ bool storage_rocksdb::resume_rebuild() {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	const bool was = this->_rebuild_parked;
 	this->_rebuild_parked = false;
-	this->_discard_grant = discard_grant();		// a plain resume carries no discard
+	this->_discard_grant.clear();		// a plain resume carries no discard
+	this->_verdict_released = true;		// ... and ends the wait for the operator's verdict
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 	if (was) {
 		log_notice("staged rebuild RESUMED by the operator (a slot is free); the next attempt re-checks capacity, source and copy identity", 0);
@@ -1834,25 +1835,74 @@ bool storage_rocksdb::resume_rebuild() {
 
 void storage_rocksdb::set_discard_grant(const discard_grant& g) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	this->_discard_grant = g;
+	discard_grant stamped = g;
+	stamped.issued_ms = discard_grant_now_ms();
+	this->_discard_grant.set(stamped);
 	this->_rebuild_parked = false;
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
-	log_notice("staged rebuild RESUMED by the operator WITH a discard grant for copy %s (map version %llu): the live copy is discarded only if the rebuild still does not fit and every binding still holds",
-		g.copy_id.c_str(), (unsigned long long)g.map_version);
+	log_notice("staged rebuild RESUMED by the operator WITH a discard grant for copy %s (map version %llu, attempt %llu): the live copy is discarded before the copy is received, once, only if 1x + reserve fits and every binding still holds",
+		g.copy_id.c_str(), (unsigned long long)g.map_version, (unsigned long long)g.attempt);
 }
 
 bool storage_rocksdb::take_discard_grant(discard_grant& g) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	g = this->_discard_grant;
-	this->_discard_grant = discard_grant();
+	const bool had = this->_discard_grant.take(g);
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
-	return !g.empty();
+	return had;
 }
 
 void storage_rocksdb::clear_discard_grant() {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	this->_discard_grant = discard_grant();
+	this->_discard_grant.clear();
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+bool storage_rocksdb::has_discard_grant() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = !this->_discard_grant.held.empty();
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
+}
+
+uint64_t storage_rocksdb::get_rebuild_attempt() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const uint64_t n = this->_rebuild_attempt;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return n;
+}
+
+void storage_rocksdb::note_rebuild_attempt_started() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_rebuild_attempt++;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::begin_verdict_wait() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_awaiting_verdict = true;
+	this->_verdict_released = false;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::end_verdict_wait() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_awaiting_verdict = false;
+	this->_verdict_released = false;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+bool storage_rocksdb::is_awaiting_verdict() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = this->_awaiting_verdict;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
+}
+
+bool storage_rocksdb::is_verdict_released() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool b = this->_verdict_released;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return b;
 }
 
 uint64_t storage_rocksdb::get_redundant_discards() {
@@ -1865,6 +1915,49 @@ uint64_t storage_rocksdb::get_redundant_discards() {
 void storage_rocksdb::note_redundant_discard() {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	this->_redundant_discards++;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::set_seed_receive(bool concurrent, uint64_t spool_max_bytes, int max_lag_s, uint64_t reader_max_bps) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_recv_concurrent = concurrent;
+	this->_seed_recv_spool_max_bytes = spool_max_bytes;
+	this->_seed_recv_max_lag_s = max_lag_s;
+	this->_seed_recv_reader_max_bps = reader_max_bps;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+storage_rocksdb::seed_receive_config storage_rocksdb::get_seed_receive() {
+	seed_receive_config c;
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	c.concurrent = this->_seed_recv_concurrent;
+	c.spool_max_bytes = this->_seed_recv_spool_max_bytes;
+	c.max_lag_s = this->_seed_recv_max_lag_s;
+	c.reader_max_bps = this->_seed_recv_reader_max_bps;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return c;
+}
+
+void storage_rocksdb::get_seed_receive_stats(seed_receive_stats& out) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	out.active = this->_seed_recv_active;
+	out.spool_bytes = this->_seed_recv_spool_bytes;
+	out.reader_lag_seconds = this->_seed_recv_lag_s;
+	out.aborted = this->_seed_recv_aborted;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::note_seed_receive(bool active, uint64_t spool_bytes, uint64_t lag_s) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_recv_active = active;
+	this->_seed_recv_spool_bytes = active ? spool_bytes : 0;
+	this->_seed_recv_lag_s = active ? lag_s : 0;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::note_seed_aborted(const std::string& reason) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_recv_aborted[reason]++;
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 }
 
@@ -2547,6 +2640,14 @@ int storage_rocksdb::open() {
 			// the live DB is not opened over an unresolved switch (review P1)
 			log_err("storage open refused: staging copies could not be cleaned up safely (switch intent present or unreadable)", 0);
 			return -1;
+		}
+		// the WAL spool of an in-cluster rebuild that did not finish (concurrent seed, design §2.5): it belongs to the
+		// attempt whose staging copy was just removed, and nothing of an older checkpoint may be matched against a new one
+		{
+			const int sp = copy_fs::remove_prefixed(this->_data_dir, rebuild_spool_prefix());
+			if (sp > 0) {
+				log_notice("storage open: %d unfinished rebuild WAL spool(s) removed", sp);
+			}
 		}
 		// no transfer of the previous process survives it: its serve and
 		// receive areas are removed (design §5)
@@ -3597,6 +3698,38 @@ namespace {
 		return total;
 	}
 
+	// Bytes a removal of the tree really releases: allocated blocks of
+	// regular files that have no other link (a lower bound; apparent size
+	// over-counts sparse/preallocated files, and a linked file frees nothing).
+	uint64_t tree_reclaimable_bytes(const string& path) {
+		DIR* d = opendir(path.c_str());
+		if (d == NULL) {
+			return 0;
+		}
+		uint64_t total = 0;
+		struct dirent* ent;
+		while ((ent = readdir(d)) != NULL) {
+			string n = ent->d_name;
+			if (n == "." || n == "..") {
+				continue;
+			}
+			string child = path + "/" + n;
+			struct stat st;
+			if (lstat(child.c_str(), &st) != 0) {
+				continue;
+			}
+			if (S_ISDIR(st.st_mode)) {
+				total += tree_reclaimable_bytes(child);
+			} else if (S_ISREG(st.st_mode) && st.st_nlink == 1) {
+				const uint64_t alloc = static_cast<uint64_t>(st.st_blocks) * 512ULL;
+				const uint64_t logical = static_cast<uint64_t>(st.st_size);
+				total += alloc < logical ? alloc : logical;
+			}
+		}
+		closedir(d);
+		return total;
+	}
+
 	// First number in a one-line file, or -1 ("max" or unreadable).
 	int64_t read_cgroup_number(const char* path) {
 		FILE* fp = fopen(path, "r");
@@ -3690,6 +3823,10 @@ void storage_rocksdb::peaks_get(bool serve, uint64_t& data_dir_max, int64_t& mem
 
 uint64_t storage_rocksdb::local_copy_bytes() {
 	return tree_bytes(this->_data_path);
+}
+
+uint64_t storage_rocksdb::reclaimable_copy_bytes() {
+	return tree_reclaimable_bytes(this->_data_path);
 }
 
 int64_t storage_rocksdb::rebuild_space_available() {
@@ -3927,35 +4064,71 @@ void storage_rocksdb::_record_discarded_restore_chain(const string& pred, const 
 	copy_fs::fsync_dir(this->_data_dir);
 }
 
-int storage_rocksdb::create_snapshot_checkpoint(string& out_path, uint64_t& out_seq) {
+static uint64_t serve_mono_ms() {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return static_cast<uint64_t>(t.tv_sec) * 1000 + static_cast<uint64_t>(t.tv_nsec) / 1000000;
+}
+
+int storage_rocksdb::create_snapshot_checkpoint(string& out_path, uint64_t& out_seq, int cls, bool whole_pin) {
 	if (this->_db == NULL) {
 		log_err("create_snapshot_checkpoint called before DB open", 0);
 		return -1;
 	}
-
-	// COPY RETENTION (design §5): ONE serve at a time per source (a snapshot
-	// to a replica or a push), each in its own directory
-	// snapshot.serve.<request> — never a shared fixed path another transfer
-	// could recreate under a running one. -2 = busy (the caller answers
-	// "busy" and the requester waits). The slot is released by
-	// remove_snapshot_checkpoint(), which every caller runs on every exit.
-	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	if (this->_snapshot_serving) {
-		pthread_mutex_unlock(&this->_mutex_rebuild_status);
-		log_notice("snapshot serve refused: another snapshot is being served from this node (busy)", 0);
-		return -2;
+	if (cls != serve_in_cluster && cls != serve_external) {
+		cls = serve_in_cluster;
 	}
-	this->_snapshot_serving = true;
-	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+
 	// Sibling of the DB dir, never under backups/ (the pruner cannot race
 	// it); CreateCheckpoint creates the dir itself (it must not exist).
 	const string path = this->_data_dir + "/snapshot.serve." + new_attempt_id();
+
+	// COPY RETENTION (design §5), by class (docs/design-concurrent-seed.md §4.2): each serve in its own
+	// directory snapshot.serve.<request> — never a shared fixed path another transfer could recreate under a
+	// running one. A serve that keeps the whole-serve pin (whole_pin: an old receiver, the push, attach-pin off)
+	// is alone on the node: it needs every slot free and takes them all (fail safe: its reasoning is the old
+	// one-slot one). An attach-pin serve needs a free slot of its own class and no whole-pin serve running.
+	// -2 = busy (the caller answers "busy" and the requester waits). The slot is released by
+	// remove_snapshot_checkpoint(), which every caller runs on every exit.
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	bool busy = false;
+	{
+		// every serve takes a slot of its class; a whole-pin serve (an in-cluster rebuild: the receiver does not offer
+		// the seed token) only excludes another whole-pin serve. The pin is a counted DisableFileDeletions, and an
+		// attach serve of the other class reads its own checkpoint, so the two do not interfere (CI 51758305569 C3:
+		// the in-cluster rebuild waited 10 min behind an external seed, "alone on the node")
+		int in_class = 0;
+		for (std::map<string, serve_entry>::const_iterator i = this->_serves.begin(); i != this->_serves.end(); ++i) {
+			if (whole_pin && i->second.whole) {
+				busy = true;
+			}
+			if (i->second.cls == cls) {
+				in_class++;
+			}
+		}
+		if (in_class >= this->_serve_slots_cap[cls]) {
+			busy = true;
+		}
+	}
+	if (busy) {
+		this->_serve_slot_busy[cls]++;
+		pthread_mutex_unlock(&this->_mutex_rebuild_status);
+		log_notice("snapshot serve refused: another snapshot is being served from this node (busy, class=%s)",
+			cls == serve_external ? "external" : "in_cluster");
+		return -2;
+	}
+	serve_entry se;
+	se.cls = cls;
+	se.whole = whole_pin;
+	this->_serves[path] = se;
+	this->_snapshot_serving = true;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 
 	rocksdb::Checkpoint* cp = NULL;
 	rocksdb::Status s = rocksdb::Checkpoint::Create(this->_db, &cp);
 	if (!s.ok() || cp == NULL) {
 		log_err("Checkpoint::Create failed: %s", s.ToString().c_str());
-		this->_release_snapshot_serve();
+		this->_release_snapshot_serve(path);
 		return -1;
 	}
 
@@ -3969,7 +4142,7 @@ int storage_rocksdb::create_snapshot_checkpoint(string& out_path, uint64_t& out_
 	if (!s.ok()) {
 		log_err("CreateCheckpoint(%s) failed: %s", path.c_str(), s.ToString().c_str());
 		remove_tree(path);
-		this->_release_snapshot_serve();
+		this->_release_snapshot_serve(path);
 		return -1;
 	}
 
@@ -3977,6 +4150,215 @@ int storage_rocksdb::create_snapshot_checkpoint(string& out_path, uint64_t& out_
 	out_seq = seq;
 	log_notice("snapshot checkpoint created (path=%s, seq=%llu)", path.c_str(), (unsigned long long)seq);
 	return 0;
+}
+
+bool storage_rocksdb::snapshot_serve_admit_space(const string& cp_path, uint64_t cp_bytes, string& why) {
+	const int64_t avail = this->rebuild_space_available();
+	const int64_t reserve = this->_rebuild_reserve_bytes;
+	const uint64_t floor = reserve > 0 ? static_cast<uint64_t>(reserve) : 0;
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	std::map<string, serve_entry>::iterator me = this->_serves.find(cp_path);
+	uint64_t others = 0;
+	for (std::map<string, serve_entry>::const_iterator i = this->_serves.begin(); i != this->_serves.end(); ++i) {
+		if (i->first != cp_path) {
+			others += i->second.bytes;
+		}
+	}
+	const uint64_t need = floor + others + cp_bytes;
+	// unknown free space (statvfs failed) cannot show that the serve fits: refuse
+	const bool ok = avail >= 0 && static_cast<uint64_t>(avail) >= need && need >= cp_bytes;
+	if (ok && me != this->_serves.end()) {
+		me->second.bytes = cp_bytes;
+	}
+	if (!ok) {
+		this->_serve_space_busy++;
+		const int cls = me != this->_serves.end() ? me->second.cls : serve_in_cluster;
+		this->_serve_slot_busy[cls]++;
+	}
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	if (!ok) {
+		char b[256];
+		snprintf(b, sizeof(b), "free=%lld need=%llu (floor=%llu + serving=%llu + this=%llu)", (long long)avail,
+			(unsigned long long)need, (unsigned long long)floor, (unsigned long long)others, (unsigned long long)cp_bytes);
+		why = b;
+	}
+	return ok;
+}
+
+void storage_rocksdb::set_snapshot_serve_slots(int in_cluster, int external) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_serve_slots_cap[serve_in_cluster] = in_cluster < 1 ? 1 : in_cluster;
+	this->_serve_slots_cap[serve_external] = external < 1 ? 1 : external;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+int storage_rocksdb::serve_pin_take(uint64_t& started_ms) {
+	if (this->disable_file_deletions() < 0) {
+		return -1;
+	}
+	started_ms = serve_mono_ms();
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_serve_pins.insert(started_ms);
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return 0;
+}
+
+void storage_rocksdb::serve_pin_drop(uint64_t started_ms) {
+	this->enable_file_deletions();
+	const uint64_t now = serve_mono_ms();
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	std::multiset<uint64_t>::iterator i = this->_serve_pins.find(started_ms);
+	if (i != this->_serve_pins.end()) {
+		this->_serve_pins.erase(i);
+	}
+	this->_serve_pin_last_ms = now > started_ms ? now - started_ms : 0;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+// the pin of an attach entry is released here, under the mutex, exactly once (the flag is cleared with it)
+bool storage_rocksdb::_release_seed_attach_pin_locked(seed_attach_entry& e) {
+	if (!e.pinned) {
+		return false;
+	}
+	e.pinned = false;
+	const uint64_t now = serve_mono_ms();
+	std::multiset<uint64_t>::iterator i = this->_serve_pins.find(e.pin_started_ms);
+	if (i != this->_serve_pins.end()) {
+		this->_serve_pins.erase(i);
+	}
+	this->_serve_pin_last_ms = now > e.pin_started_ms ? now - e.pin_started_ms : 0;
+	return true;
+}
+
+int storage_rocksdb::seed_attach_open(const string& token) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	if (this->_seed_attach.find(token) != this->_seed_attach.end()) {
+		pthread_mutex_unlock(&this->_mutex_rebuild_status);
+		return -1;
+	}
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	// the pin is the same call as the whole-serve one: non-forced, balanced by one enable
+	if (this->disable_file_deletions() < 0) {
+		return -2;
+	}
+	seed_attach_entry e;
+	e.pinned = true;
+	e.opened_ms = e.pin_started_ms = serve_mono_ms();
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	if (this->_seed_attach.find(token) != this->_seed_attach.end()) {
+		// another serve took the token between the check and here: give the pin back
+		pthread_mutex_unlock(&this->_mutex_rebuild_status);
+		this->enable_file_deletions();
+		return -1;
+	}
+	this->_seed_attach[token] = e;
+	this->_serve_pins.insert(e.pin_started_ms);
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return 0;
+}
+
+void storage_rocksdb::seed_attach_set_seq(const string& token, uint64_t cp_seq) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	std::map<string, seed_attach_entry>::iterator i = this->_seed_attach.find(token);
+	if (i != this->_seed_attach.end()) {
+		i->second.cp_seq = cp_seq;
+		i->second.seq_known = true;
+	}
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+bool storage_rocksdb::seed_attach_known(const string& token) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	const bool k = this->_seed_attach.find(token) != this->_seed_attach.end();
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return k;
+}
+
+bool storage_rocksdb::seed_attach_served(const string& token, uint64_t lsn, uint64_t batches, uint64_t bytes) {
+	bool released = false;
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	std::map<string, seed_attach_entry>::iterator i = this->_seed_attach.find(token);
+	if (i == this->_seed_attach.end()) {
+		pthread_mutex_unlock(&this->_mutex_rebuild_status);
+		return false;
+	}
+	this->_seed_reader_slices++;
+	this->_seed_reader_batches += batches;
+	this->_seed_reader_bytes += bytes;
+	if (i->second.seq_known && lsn == i->second.cp_seq) {
+		this->_seed_reader_attached++;
+		released = this->_release_seed_attach_pin_locked(i->second);
+	}
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	if (released) {
+		this->enable_file_deletions();
+	}
+	return released;
+}
+
+bool storage_rocksdb::seed_attach_poll(const string& token) {
+	bool released = false;
+	const uint64_t now = serve_mono_ms();
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	std::map<string, seed_attach_entry>::iterator i = this->_seed_attach.find(token);
+	if (i != this->_seed_attach.end() && i->second.pinned
+			&& now >= i->second.opened_ms + static_cast<uint64_t>(this->_seed_attach_timeout_ms)) {
+		released = this->_release_seed_attach_pin_locked(i->second);
+		this->_seed_attach_timeouts++;
+	}
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	if (released) {
+		this->enable_file_deletions();
+		log_warning("seed attach timed out (%d ms): the reader did not attach; the attach pin is released, the serve goes on", this->_seed_attach_timeout_ms);
+	}
+	return released;
+}
+
+void storage_rocksdb::seed_attach_close(const string& token) {
+	bool released = false;
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	std::map<string, seed_attach_entry>::iterator i = this->_seed_attach.find(token);
+	if (i != this->_seed_attach.end()) {
+		released = this->_release_seed_attach_pin_locked(i->second);
+		this->_seed_attach.erase(i);
+	}
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	if (released) {
+		this->enable_file_deletions();
+	}
+}
+
+void storage_rocksdb::seed_attach_note_unknown() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_reader_unknown++;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+}
+
+void storage_rocksdb::get_seed_serve_stats(seed_serve_stats& o) {
+	const uint64_t now = serve_mono_ms();
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	uint64_t ms = this->_serve_pin_last_ms;
+	if (!this->_serve_pins.empty()) {
+		const uint64_t oldest = *this->_serve_pins.begin();
+		ms = now > oldest ? now - oldest : 0;
+	}
+	o.pin_seconds = ms / 1000;
+	o.pins_held = static_cast<int>(this->_serve_pins.size());
+	o.slot_busy[0] = this->_serve_slot_busy[0];
+	o.slot_busy[1] = this->_serve_slot_busy[1];
+	o.space_busy = this->_serve_space_busy;
+	o.attach_timeouts = this->_seed_attach_timeouts;
+	o.reader_slices = this->_seed_reader_slices;
+	o.reader_batches = this->_seed_reader_batches;
+	o.reader_bytes = this->_seed_reader_bytes;
+	o.reader_attached = this->_seed_reader_attached;
+	o.reader_unknown = this->_seed_reader_unknown;
+	o.serving[0] = o.serving[1] = 0;
+	for (std::map<string, serve_entry>::const_iterator i = this->_serves.begin(); i != this->_serves.end(); ++i) {
+		o.serving[i->second.cls]++;
+	}
+	o.attach_open = static_cast<int>(this->_seed_attach.size());
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 }
 
 int storage_rocksdb::disable_file_deletions() {
@@ -4009,6 +4391,17 @@ int storage_rocksdb::enable_file_deletions() {
 	}
 	pthread_rwlock_unlock(&this->_mutex_wholelock);
 	return r;
+}
+
+bool storage_rocksdb::file_deletions_enabled() {
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	string v;
+	bool on = false;
+	if (this->_db != NULL && this->_db->GetProperty("rocksdb.is-file-deletions-enabled", &v)) {
+		on = v == "1";
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	return on;
 }
 
 int storage_rocksdb::sync_wal_now() {
@@ -5371,13 +5764,14 @@ int storage_rocksdb::remove_snapshot_checkpoint(const string& path) {
 		return -1;
 	}
 	const int r = remove_tree(path);
-	this->_release_snapshot_serve();
+	this->_release_snapshot_serve(path);
 	return r;
 }
 
-void storage_rocksdb::_release_snapshot_serve() {
+void storage_rocksdb::_release_snapshot_serve(const string& path) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
-	this->_snapshot_serving = false;
+	this->_serves.erase(path);
+	this->_snapshot_serving = !this->_serves.empty();
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 }
 
@@ -6611,7 +7005,7 @@ namespace {
 }
 
 int storage_rocksdb::discard_copy(const string& request_id, const string& operation, const string& copy_id,
-		bool may_discard_live, string& result) {
+		bool may_discard_live, string& result, discard_commit_gate* gate) {
 	result.clear();
 	if (request_id.empty() || request_id.size() > 128 || request_id.find_first_of(" \t\r\n") != string::npos
 			|| copy_id.empty() || copy_id.find_first_of(" \t\r\n/") != string::npos) {
@@ -6678,13 +7072,35 @@ int storage_rocksdb::discard_copy(const string& request_id, const string& operat
 	if (operation == "discard-before-copy") {
 		// the marker BEFORE the wipe: a crash in between finishes the wipe at
 		// open, and the emptied copy is never promotable until a verified copy
-		// is switched in
-		if (this->is_switch_unresolved()) {
-			result = "refused:switch_unresolved";
+		// is switched in. The gate's last check and the marker are one step:
+		// nothing that makes the grant stale gets in between.
+		if (gate != NULL) {
+			gate->hold();
+		}
+		string refused;
+		if (gate != NULL) {
+			refused = gate->recheck();
+		}
+		if (refused.empty() && this->is_switch_unresolved()) {
+			refused = "switch_unresolved";
+		}
+		if (refused.empty() && (!this->copy_identity_consistent() || this->get_copy_id() != copy_id)) {
+			refused = this->copy_identity_consistent() ? "copy_changed" : "identity_inconsistent";
+		}
+		if (!refused.empty()) {
+			if (gate != NULL) {
+				gate->release();
+			}
+			result = "refused:" + refused;
 			append_durable(ledger, request_id + " " + result + "\n");
+			log_warning("copy discard %s refused at its commit point (%s): nothing was deleted", request_id.c_str(), refused.c_str());
 			return 0;
 		}
-		if (copy_fs::write_file_durable(this->_data_dir, kDiscardedMarkerFile, "old=" + copy_id + "\n") < 0) {
+		const int m = copy_fs::write_file_durable(this->_data_dir, kDiscardedMarkerFile, "old=" + copy_id + "\n");
+		if (gate != NULL) {
+			gate->release();
+		}
+		if (m < 0) {
 			result = "failed";
 			append_durable(ledger, request_id + " " + result + "\n");
 			log_err("copy discard %s: the discarded-copy marker could not be written; nothing was deleted", request_id.c_str());

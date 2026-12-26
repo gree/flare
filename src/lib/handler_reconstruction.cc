@@ -44,6 +44,9 @@
 
 #ifdef HAVE_LIBROCKSDB
 #include "storage_rocksdb.h"
+#include "rebuild_seed.h"
+#include "seed_wal_spool.h"
+#include <memory>
 #include "copy_switch_fs.h"
 #endif
 #include <sstream>
@@ -1223,6 +1226,25 @@ namespace {
 		}
 	}
 }
+
+/**
+ *	May the live copy be discarded for this rebuild? Same formula and same
+ *	source size as the check after the discard, on the room the discard can
+ *	be counted on to free (only what is really released).
+ */
+static bool discard_room_ok(storage_rocksdb* rdb, const copy_identity& src) {
+	uint64_t need = 0;
+	string why;
+	const uint64_t rec = rdb->reclaimable_copy_bytes();
+	const capacity_verdict v = discard_makes_room(rdb->get_rebuild_reserve_bytes(), src.size_known, src.copy_bytes,
+		rdb->rebuild_space_available(), rec, need, why);
+	if (v != capacity_ok) {
+		log_warning("redundant-copy discard grant NOT used: discarding the live copy (%llu bytes released at most) would not leave room for 1x + reserve (%s, counted after the discard); the live copy is KEPT and the rebuild stops",
+			(unsigned long long)rec, why.c_str());
+		return false;
+	}
+	return true;
+}
 #endif
 
 int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer_master_id, uint64_t l0, bool peer_wal_supported) {
@@ -1296,34 +1318,106 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 		string why;
 		capacity_verdict v = decide_rebuild_capacity(rdb->get_rebuild_reserve_bytes(), src.size_known, src.copy_bytes,
 			rdb->rebuild_space_available(), need, why);
-		// The operator's word that this copy is redundant (docs/spec.md): only
-		// here, only for "no room", and only if it then fits. A grant is used
-		// once and re-checked against every binding right before the discard.
+		// The operator's word that this copy is redundant (docs/spec.md): a
+		// copy that serves nothing is discarded BEFORE the rebuild receives
+		// the new one, whatever the room (a rebuild then needs 1x + reserve).
+		// First the operator is given a short time to say so (it decides from
+		// fresh reads of the master and another Active slave); no word, or a
+		// plain resume, and the rebuild goes on as before (2x, else it parks).
+		// A grant is used once and re-checked against every binding (pod,
+		// copy, map version, attempt, age, role) here and again at the
+		// discard's commit point, under the node map (discard_commit_gate).
+		bool waited_out = false;
+		if (rdb->is_verdict_released()) {
+			rdb->end_verdict_wait();	// a plain resume already carried the verdict: no discard, no wait
+		} else if (!rdb->has_discard_grant() && !rdb->get_copy_id().empty() && !rdb->is_copy_discarded()
+				&& this->_storage->count() > 0) {
+			// (a copy with no keys has nothing to discard: the wait would only hold its rebuild back)
+			const char* w = getenv("FLARE_REBUILD_VERDICT_WAIT_SEC");
+			const long wait_sec = w != NULL ? strtol(w, NULL, 10) : 30;
+			if (wait_sec > 0 && v != capacity_reserve_unset && v != capacity_source_unknown && v != capacity_space_unknown) {
+				rdb->begin_verdict_wait();
+				log_notice("staged rebuild: waiting up to %ld s for the operator's verdict on whether this copy is redundant (attempt %llu)", wait_sec, (unsigned long long)rdb->get_rebuild_attempt());
+				for (long i = 0; i < wait_sec * 5 && !rdb->has_discard_grant() && !rdb->is_verdict_released(); i++) {
+					if (this->_thread->is_shutdown_request()) {
+						rdb->end_verdict_wait();
+						return -1;
+					}
+					usleep(200000);
+				}
+				waited_out = !rdb->has_discard_grant() && !rdb->is_verdict_released();
+				rdb->end_verdict_wait();
+				if (waited_out) {
+					log_warning("staged rebuild: no verdict from the operator within %ld s; the rebuild goes on without a discard (2x, else parked)", wait_sec);
+				}
+			}
+		}
 		discard_grant grant;
 		const bool granted = rdb->take_discard_grant(grant);
-		if (v == capacity_insufficient && granted) {
-			const discard_grant_facts facts = op_rebuild_resume::gather_facts(this->_cluster, this->_storage);
+		// TEST SEAM (E2E only): hold with the grant taken, before any binding is
+		// re-checked, so a test can lose a copy or change the map meanwhile
+		if (granted && !this->_test_hold("FLARE_TEST_DISCARD_GRANT_HOLD_FILE", "redundant discard grant use")) {
+			return -1;
+		}
+		if ((v == capacity_insufficient || v == capacity_ok) && granted) {
+			discard_grant_facts facts = op_rebuild_resume::gather_facts(this->_cluster, this->_storage);
+			facts.now_ms = discard_grant_now_ms();
 			const string refused = check_discard_grant(grant, facts, false);
 			if (!refused.empty()) {
 				log_warning("redundant-copy discard grant NOT used (%s): the live copy is KEPT", refused.c_str());
-			} else if (!discard_makes_room(need, rdb->rebuild_space_available(), rdb->local_copy_bytes())) {
-				log_warning("redundant-copy discard grant NOT used: discarding the live copy (%llu bytes) would still leave no room (%s); the live copy is KEPT",
-					(unsigned long long)rdb->local_copy_bytes(), why.c_str());
+			} else if (!discard_room_ok(rdb, src)) {
+			// (logged by discard_room_ok; the live copy is KEPT)
 			} else {
 				char rid[256];
-				snprintf(rid, sizeof(rid), "redundant:%s:%llu", grant.copy_id.c_str(), (unsigned long long)grant.map_version);
+				// one request per grant (its acceptance stamp included): a grant
+				// refused at the commit point does not block the next one
+				snprintf(rid, sizeof(rid), "redundant:%s:%llu:%llu:%llu", grant.copy_id.c_str(), (unsigned long long)grant.map_version, (unsigned long long)grant.attempt, (unsigned long long)grant.issued_ms);
 				string result;
 				const uint64_t freed = rdb->local_copy_bytes();
-				rdb->discard_copy(rid, "discard-before-copy", grant.copy_id, true, result);
-				if (result == "applied") {
-					rdb->note_redundant_discard();
-					log_warning("REDUNDANT COPY DISCARDED on the operator's word: copy %s (%llu bytes, map version %llu, request %s); the rebuild starts into the room it freed",
-						grant.copy_id.c_str(), (unsigned long long)freed, (unsigned long long)grant.map_version, rid);
-					v = decide_rebuild_capacity(rdb->get_rebuild_reserve_bytes(), src.size_known, src.copy_bytes,
-						rdb->rebuild_space_available(), need, why);
-				} else {
-					log_warning("redundant-copy discard %s did not apply (%s): the live copy is KEPT unless it was already wiped", rid, result.c_str());
+				// TEST SEAMS (E2E only): a crash right before / right after the wipe
+				if (!this->_test_hold("FLARE_TEST_DISCARD_BEFORE_WIPE_HOLD_FILE", "redundant discard before the wipe")) {
+					return -1;
 				}
+				// copy protection, strict: the discard empties this copy BEFORE the
+				// replacement exists, so the source must hold keys and be safe to
+				// rebuild from (an emptied master of the same history is not: its
+				// dump would leave this replica empty — E2E 51534377126, H1). The
+				// operator's redundancy verdict does not read the source's items
+				string gwhy;
+				if (!copy_gate_allows(this->_copy_gate("redundant discard before the copy", gwhy, true))) {
+					log_warning("redundant-copy discard grant NOT used (copy protection refused the source: %s): the live copy is KEPT", gwhy.c_str());
+				} else {
+					// the checks above took time (room, file walk, test stops): the
+					// grant is checked again, with no map installed in between,
+					// right before the marker that commits the discard
+					struct grant_gate: public discard_commit_gate {
+						cluster* cl;
+						storage* st;
+						const discard_grant& g;
+						grant_gate(cluster* c, storage* s, const discard_grant& x): cl(c), st(s), g(x) {}
+						void hold() { if (cl != NULL) cl->hold_node_map(); }
+						string recheck() {
+							if (cl == NULL) return "role_unknown";
+							discard_grant_facts f = op_rebuild_resume::gather_facts(cl, st, true);
+							f.now_ms = discard_grant_now_ms();
+							return check_discard_grant(g, f, false);
+						}
+						void release() { if (cl != NULL) cl->release_node_map(); }
+					} gate(this->_cluster, this->_storage, grant);
+					rdb->discard_copy(rid, "discard-before-copy", grant.copy_id, true, result, &gate);
+					if (!this->_test_hold("FLARE_TEST_DISCARD_AFTER_WIPE_HOLD_FILE", "redundant discard after the wipe")) {
+						return -1;
+					}
+					if (result == "applied") {
+						rdb->note_redundant_discard();
+						log_warning("REDUNDANT COPY DISCARDED on the operator's word: copy %s (%llu bytes, map version %llu, attempt %llu, request %s); the rebuild starts into the room it freed",
+							grant.copy_id.c_str(), (unsigned long long)freed, (unsigned long long)grant.map_version, (unsigned long long)grant.attempt, rid);
+						v = decide_rebuild_capacity(rdb->get_rebuild_reserve_bytes(), src.size_known, src.copy_bytes,
+							rdb->rebuild_space_available(), need, why);
+					} else {
+						log_warning("redundant-copy discard %s did not apply (%s): the live copy is KEPT unless it was already wiped", rid, result.c_str());
+					}
+					}
 			}
 		}
 		if (v != capacity_ok) {
@@ -1332,6 +1426,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 		log_notice("staged rebuild may start: %s", why.c_str());
 	}
 	rdb->set_rebuild_blocked("");
+	rdb->note_rebuild_attempt_started();	// grants judged for an earlier attempt are void
 	// a staged copy, its catch-up or its switch is running until this returns
 	struct in_flight_guard {
 		storage_rocksdb* r;
@@ -1358,6 +1453,9 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 			return -1;
 		}
 	};
+	// CONCURRENT SEED (design §6.1): the WAL reader and its spool belong to this attempt; the destructor stops the reader and
+	// removes the spool on EVERY way out (an abandon, a shutdown, a failure after the snapshot, the end)
+	std::unique_ptr<rebuild_seed> seed;
 	if (snapshot_ok) {
 		string dir;
 		if (rdb->make_staging_dir(attempt, dir) == 0) {
@@ -1373,34 +1471,108 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				sp->set_bwlimit(this->_reconstruction_bwlimit);
 				sp->set_receive_dir(dir);
 				sp->set_space_watch(watch);
+				{
+					const storage_rocksdb::seed_receive_config sc = rdb->get_seed_receive();
+					rebuild_seed::params rp;
+					rp.offer = sc.concurrent;
+					rp.spool_dir = rdb->rebuild_spool_path(attempt);
+					rp.base_dir = dir.substr(0, dir.rfind('/'));
+					rp.epoch = epoch;
+					rp.master_id = peer_master_id;
+					rp.cap_bytes = sc.spool_max_bytes;
+					rp.max_lag_ms = static_cast<int64_t>(sc.max_lag_s) * 1000;
+					rp.max_bps = sc.reader_max_bps;
+					rp.snapshot_bytes_per_second = this->_reconstruction_bwlimit > 0 ? this->_reconstruction_bwlimit * 1024.0 : 0;
+					rp.factory = [host, port]() { return bounded_connection(host, port); };
+					rp.publish = [rdb](bool active, uint64_t bytes, uint64_t lag) { rdb->note_seed_receive(active, bytes, lag); };
+					rp.aborted = [rdb](const string& r) { rdb->note_seed_aborted(r); };
+					seed.reset(new rebuild_seed(rp));
+					seed->attach(sp, cs);
+				}
 				received = sp->run_client() == 0;
 				busy = sp->is_busy();
 				cp_seq = sp->get_received_seq();
 				cp_count = sp->get_received_count();
 				cp_master_id = sp->get_received_master_id();
 				delete sp;
+				seed->transfer_done();
+			}
+			// a failed transfer that the seed named (the reader failed, or its space check refused): the attempt ends with that
+			// reason; the serial dump is not the answer to it (the next attempt takes a new checkpoint)
+			string seed_why;
+			const bool seed_failed = !received && seed && seed->reader_failed(seed_why);
+			if (received && seed && seed->concurrent() && seed->reader_failed(seed_why)) {
+				// the files are in but the reader failed on the way (it ended the transfer, or the last file was already in)
+				received = false;
 			}
 			if (received) {
 				stg = rdb->open_staging(attempt, true, cp_count);
 			}
 			string why;
-			if (stg == NULL) {
+			if (seed_failed || (!received && !seed_why.empty())) {
+				why = "the concurrent seed ended: " + seed_why;
+			} else if (stg == NULL) {
 				why = received ? "the received checkpoint does not open" : "the snapshot transfer failed";
 			} else if (stg->get_staging_found_epoch() != epoch) {
 				why = "the checkpoint carries history " + stg->get_staging_found_epoch() + ", not the probed " + epoch;
 			} else if (stg->get_master_id() != peer_master_id) {
 				why = "the checkpoint carries lineage " + stg->get_master_id() + ", not the probed " + peer_master_id;
+			} else if (seed && seed->concurrent() && !seed->checkpoint_matches(stg->get_staging_found_epoch(), stg->get_master_id())) {
+				seed_why = seed_spool::kReasonCheckpointIdentity;
+				why = "the checkpoint is of another history than the WAL stream (" + seed_why + ")";
 			} else if (stg->adopt_history(peer_master_id, epoch, cp_seq) < 0) {
 				why = "the checkpoint's history could not be adopted";
 			}
+			if (!seed_why.empty()) {
+				seed->note_aborted(seed_why);
+			}
+			if (why.empty() && seed && seed->concurrent()) {
+				// replay rounds of the spool onto the staging copy while the reader runs, until the copy has caught up with it
+				// (design §6.1 steps 3-4); the catch-up below then asks the source for seconds of WAL
+				this->_thread->set_op("seed_replay");
+				{
+					// TEST SEAM (E2E only, inert unless the variable is set): wait this many milliseconds before the first replay
+					// round, so a test sees WAL accumulate in the spool while the files are in (design §9.2 C2)
+					const char* hold = getenv("FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS");
+					if (hold != NULL && *hold != '\0') {
+						log_notice("staged rebuild: the seed replay is held %s ms by FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS", hold);
+						for (long left = strtol(hold, NULL, 10); left > 0 && !this->_thread->is_shutdown_request(); left -= 100) {
+							usleep(100000);
+						}
+					}
+				}
+				const seed_spool::drive_result dr = seed->replay(stg, stg->get_incarnation(),
+					[this]() { return this->_thread->is_shutdown_request(); });
+				if (dr.st == seed_spool::drive_result::failed || dr.st == seed_spool::drive_result::abandoned) {
+					seed->note_aborted(dr.reason);
+					why = "the concurrent seed ended during the replay: " + dr.reason;
+					seed_why = dr.reason;
+				} else if (dr.st == seed_spool::drive_result::stopped) {
+					why = "shutdown requested during the seed replay";
+					seed_why = "stopped";
+				} else {
+					log_notice("staging copy replayed from the spool (%s): cursor %llu, %llu rounds; the reader is stopped",
+						"converged",
+						(unsigned long long)dr.cursor, (unsigned long long)dr.rounds);
+				}
+			}
 			if (!why.empty()) {
 				abandon::now(rdb, stg, attempt, busy ? "the source is serving another snapshot (busy): waiting, no dump instead" : why);
-				if (busy || rdb->get_rebuild_blocked() == "no_space") {
+				const bool seed_refusal = !seed_why.empty();
+				const bool no_space = seed && seed->refused() == "no_space";
+				seed.reset();
+				if (no_space) {
+					return blocker::stop(rdb, "no_space", why);
+				}
+				if (busy || seed_refusal || rdb->get_rebuild_blocked() == "no_space") {
 					return -1;
 				}
 				log_notice("falling back to a staged full dump", 0);
 				attempt = storage_rocksdb::new_attempt_id();
 			} else {
+				if (seed) {
+					seed.reset();		// the reader is stopped and the spool is empty: nothing of it is kept
+				}
 				start_lsn = cp_seq;
 				used_snapshot = true;
 				log_notice("staged snapshot: checkpoint sequence %llu (attempt %s, copy %s)", (unsigned long long)cp_seq,

@@ -308,7 +308,16 @@ private def getFlareClusterFromJson (json : Lean.Json) (name ns : String)
     clientIdleTimeoutSeconds := optNat rocksdbObj "clientIdleTimeoutSeconds"
     maxConnection := optNat rocksdbObj "maxConnection"
     backLog := optNat rocksdbObj "backLog"
+    snapshotAttachPin := optBool rocksdbObj "snapshotAttachPin"
+    snapshotServeSlotsInCluster := optNat rocksdbObj "snapshotServeSlotsInCluster"
+    snapshotServeSlotsExternal := optNat rocksdbObj "snapshotServeSlotsExternal"
+    seedAttachTimeoutMs := optNat rocksdbObj "seedAttachTimeoutMs"
   }
+  -- out of flared's bounds (a stale CRD): the four concurrent-seed options are ignored together
+  let rocksdb : RocksdbConfigSpec :=
+    if rocksdb.seedServeValid then rocksdb
+    else { rocksdb with snapshotServeSlotsInCluster := none, snapshotServeSlotsExternal := none,
+                        seedAttachTimeoutMs := none }
   let uid := ((json.getObjValD "metadata").getObjValD "uid").getStr?.toOption.getD ""
   let rocksdb := withExternalFollower rocksdb (spec.getObjValD "externalFollower") uid
   -- The circuit breaker knobs were published in the CRD examples and the

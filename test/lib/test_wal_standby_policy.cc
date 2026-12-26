@@ -1641,4 +1641,122 @@ namespace test_wal_standby_policy {
 		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_stage_started_seconds{partition=\"2\"} 960\n"));
 	}
 	// }}}
+
+	// {{{ the concurrent seed (docs/design-concurrent-seed.md §6.2, §8; PR 3)
+	// A state file without a spool is byte for byte what the binaries before this change wrote and read.
+	void test_state_without_a_spool_is_the_old_file() {
+		const state_record in = following();
+		const string text = format_state(in);
+		cut_assert_null(strstr(text.c_str(), "spool"));
+		state_record out;
+		cut_assert_equal_int(0, parse_state(text, out));
+		cut_assert_equal_string("", out.spool.c_str());
+	}
+
+	// An old file (written by a binary that has no spool key) is read as `following`, no spool: the standby that is upgraded
+	// keeps following and is not re-seeded.
+	void test_an_old_state_file_is_following_and_check_local_proves_it() {
+		const string old_file = "FLARE_STANDBY 1\nphase following\npartition 0\nattempt -\nsource h:1\nepoch E1\nincarnation I1\n"
+			"master_id M1\nlocal_incarnation L1\nseed_seq 100\nseeded_unix 5\nseed_count 1\nend\n";
+		state_record r;
+		cut_assert_equal_int(0, parse_state(old_file, r));
+		cut_assert_equal_int(state_record::phase_following, r.phase);
+		cut_assert_equal_string("", r.spool.c_str());
+		local_view l;
+		l.state = r;
+		l.epoch = "E1";
+		l.master_id = "M1";
+		l.incarnation = "L1";
+		l.cursor = 250;
+		const verdict v = check_local(l);
+		cut_assert_equal_int(act_follow, v.act);
+		cut_assert_equal_string("local_proven", v.reason.c_str());
+		// and the file this binary writes for it is the same file
+		cut_assert_equal_string(old_file.c_str(), format_state(r).c_str());
+	}
+
+	void test_state_spool_roundtrip() {
+		state_record in = following();
+		in.spool = "A7";
+		const string text = format_state(in);
+		cut_assert_not_null(strstr(text.c_str(), "\nspool A7\nend\n"));
+		state_record out;
+		cut_assert_equal_int(0, parse_state(text, out));
+		cut_assert_equal_string("A7", out.spool.c_str());
+		cut_assert_equal_int(state_record::phase_following, out.phase);
+		// a spool never makes a copy re-seed by itself: the verdict is the same as without it
+		local_view l;
+		l.state = out;
+		l.epoch = in.epoch;
+		l.master_id = in.master_id;
+		l.incarnation = in.local_incarnation;
+		l.cursor = in.seed_seq + 10;
+		cut_assert_equal_int(act_follow, check_local(l).act);
+		// an empty value is not a spool
+		state_record bad;
+		cut_assert_equal_int(-1, parse_state(text.substr(0, text.find("spool A7")) + "spool -\nend\n", bad));
+	}
+
+	void test_config_seed_keys() {
+		config c;
+		string err;
+		cut_assert_equal_int(0, parse_config("discovery = a:1\n[partition 0]\ndata_dir = /d\n", c, err));
+		cut_assert_true(c.seed_concurrent_wal);			// auto
+		cppcut_assert_equal(static_cast<uint64_t>(0), c.seed_spool_max_bytes);
+		cppcut_assert_equal(static_cast<uint64_t>(120), c.seed_spool_max_lag_s);
+		cppcut_assert_equal(static_cast<uint64_t>(64) << 20, c.seed_reader_max_bps);
+		cut_assert_equal_string("", c.seed_spool_dir.c_str());
+		config d;
+		cut_assert_equal_int(0, parse_config("discovery = a:1\nseed_concurrent_wal = off\nseed_spool_max_bytes = 1048576\n"
+			"seed_spool_dir = /spool\nseed_spool_max_lag_s = 30\nseed_reader_max_bps = 1000\n[partition 0]\ndata_dir = /d\n", d, err));
+		cut_assert_false(d.seed_concurrent_wal);
+		cppcut_assert_equal(static_cast<uint64_t>(1048576), d.seed_spool_max_bytes);
+		cut_assert_equal_string("/spool", d.seed_spool_dir.c_str());
+		cppcut_assert_equal(static_cast<uint64_t>(30), d.seed_spool_max_lag_s);
+		cppcut_assert_equal(static_cast<uint64_t>(1000), d.seed_reader_max_bps);
+		config e;
+		cut_assert_equal_int(0, parse_config("discovery = a:1\nseed-concurrent-wal = auto\nseed-wal-spool-max-bytes = 7\n[partition 0]\ndata_dir = /d\n", e, err));
+		cut_assert_true(e.seed_concurrent_wal);
+		cppcut_assert_equal(static_cast<uint64_t>(7), e.seed_spool_max_bytes);
+		cut_assert_equal_int(-1, parse_config("discovery = a:1\nseed_concurrent_wal = maybe\n[partition 0]\ndata_dir = /d\n", e, err));
+		config f;
+		cut_assert_equal_int(0, parse_config("discovery = a:1\nseed_spool_dir = relative\n[partition 0]\ndata_dir = /d\n", f, err));
+		cut_assert_equal_int(-1, validate_config(f, err));
+	}
+
+	void test_status_and_metrics_carry_the_spool_and_the_aborts() {
+		partition_status s;
+		s.partition = 3;
+		// no spool, no abort: the line of a serial seed is unchanged
+		cut_assert_null(strstr(format_status(s, 100).c_str(), "spool_bytes"));
+		cut_assert_null(strstr(format_metrics(s, 100).c_str(), "flare_standby_seed_spool_bytes"));
+		s.spool_active = true;
+		s.spool_bytes = 4096;
+		s.spool_full_ms = 7500;
+		s.spool_reader_lag_s = 9;
+		s.spool_replay_bytes = 2048;
+		s.seed_aborted["seed_wal_lost"] = 2;
+		s.seed_aborted["no_space"] = 1;
+		const string line = format_status(s, 100);
+		cut_assert_not_null(strstr(line.c_str(), " spool_bytes=4096 spool_full_seconds=7 reader_lag_seconds=9 spool_replay_bytes=2048 seed_aborted=no_space:1,seed_wal_lost:2"));
+		const string m = format_metrics(s, 100);
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_spool_bytes{partition=\"3\"} 4096\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_spool_full_seconds{partition=\"3\"} 7\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_reader_lag_seconds{partition=\"3\"} 9\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_spool_replay_bytes{partition=\"3\"} 2048\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_aborted_total{partition=\"3\",reason=\"seed_wal_lost\"} 2\n"));
+		cut_assert_not_null(strstr(m.c_str(), "flare_standby_seed_aborted_total{partition=\"3\",reason=\"no_space\"} 1\n"));
+		// an attempt that ended with nothing running still reports its count
+		s.spool_active = false;
+		cut_assert_not_null(strstr(format_metrics(s, 100).c_str(), "flare_standby_seed_aborted_total{partition=\"3\",reason=\"no_space\"} 1\n"));
+		s.seed.begin(90);
+		s.seed.set_stage("spool-replay", 95);
+		cut_assert_not_null(strstr(format_metrics(s, 100).c_str(), "flare_standby_seed_stage{partition=\"3\",stage=\"spool-replay\"} 1\n"));
+	}
+
+	void test_a_failed_replay_is_its_own_hold_kind() {
+		cut_assert_equal_string("seed_spool_replay", hold_kind("seed_spool_replay:seam_gap").c_str());
+		cut_assert_equal_string("cursor_unservable", hold_kind("lsn_purged").c_str());
+	}
+	// }}}
 }

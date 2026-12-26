@@ -237,11 +237,18 @@ struct config {
 	// reader is paused or idle (the dial caller sends its `stats` keepalive from here). Default: none.
 	std::function<void()>		before_flush;
 	std::function<void()>		keepalive;
+	// The connection the factory returns is BORROWED: already open and owned by the caller (the control connection a
+	// master dialed to a standby). The reader neither opens nor closes it; it is never retried (transport_retries 0).
+	bool						borrowed;
+	// Around every request/response of the reader (the write and the whole reply). The dial caller takes its session
+	// mutex here (and sets the read deadline), so a `stats` probe of its own never interleaves with a slice.
+	std::function<void()>		exchange_lock;
+	std::function<void()>		exchange_unlock;
 	config(): cp_seq(0), resume(false), resume_from(0), cap_bytes(0),
 		group_bytes(16ULL << 20), group_ms(10000), slice_batches(1000), slice_bytes(16ULL << 20),
 		poll_ms(500), probe_ms(60000), max_lag_ms(120000), max_bps(64ULL << 20),
 		transport_retries(3), retry_ms(1000), recheck_ms(5000), meminfo_path("/proc/meminfo"),
-		proc_cgroup("/proc/self/cgroup"), cgroup_root("/sys/fs/cgroup") {}
+		proc_cgroup("/proc/self/cgroup"), cgroup_root("/sys/fs/cgroup"), borrowed(false) {}
 };
 
 struct spool_stats {
@@ -279,6 +286,47 @@ struct replay_result {
 	uint64_t	batches;	// batches handed to apply
 	uint64_t	segments;	// segments consumed (and deleted) this round
 	replay_result(): st(progressed), cursor(0), applied(0), batches(0), segments(0) {}
+};
+
+// The watcher of a transfer: a thread that asks `failed` every `poll_ms` and, the first time it answers true, calls `on_fail`
+// once (the standby shuts down the snapshot socket through a socket_kick, which ends a read blocked on a throttled stream) and ends. stop() ends and
+// joins it without calling on_fail; it is safe to call twice and from the destructor.
+class reader_watch {
+public:
+	reader_watch(std::function<bool()> failed, std::function<void()> on_fail, int poll_ms = 100);
+	~reader_watch();
+	bool start();			// false: the thread could not be created
+	void stop();
+	bool fired() const;		// on_fail was called
+private:
+	static void* _run(void* a);
+	std::function<bool()>	_failed;
+	std::function<void()>	_on_fail;
+	int						_poll_ms;
+	pthread_t				_th;
+	bool					_running;
+	int						_stop;
+	int						_fired;
+	reader_watch(const reader_watch&);
+	reader_watch& operator=(const reader_watch&);
+};
+
+// How the watcher ends a read blocked on the snapshot stream without touching the receiving connection: a duplicate of the
+// connection's socket, taken before the watcher starts, that fire() only shuts down. A shutdown acts on the socket, not on
+// a descriptor, so the receiver's read (or write) returns at once, and the receiver alone keeps its connection, its buffers
+// and its close. The duplicate is closed by the destructor, which the owner runs after the watcher is joined: while the
+// watcher can fire, the descriptor it shuts down stays open and its number cannot be handed to another socket.
+class socket_kick {
+public:
+	explicit socket_kick(int sock);						// sock < 0 or a failed dup: valid() is false and fire() does nothing
+	explicit socket_kick(const shared_connection& c);	// the socket of an open TCP connection (other kinds: not valid)
+	~socket_kick();
+	bool valid() const { return this->_fd >= 0; }
+	void fire() const;
+private:
+	int		_fd;
+	socket_kick(const socket_kick&);
+	socket_kick& operator=(const socket_kick&);
 };
 
 class seed_wal_spool {

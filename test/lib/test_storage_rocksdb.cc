@@ -9040,6 +9040,131 @@ void test_snapshot_stream_with_a_corrupted_byte_is_refused_before_install() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
+
+// {{{ the receiver's offer of a concurrent seed (docs/design-concurrent-seed.md §1.2, PR 3): the capability is the header's
+// "seed <token> <total_bytes>", the hooks run once each, a refusal ends the transfer before a file is written
+namespace {
+	struct hook_log {
+		int					headers;
+		int					first_files;
+		op_repl_snapshot::seed_header	last;
+		hook_log(): headers(0), first_files(0) {}
+	};
+	int receive_stream_with_offer(storage_rocksdb* slave, const string& stream, string& staging, const string& offer,
+			hook_log& log, bool header_ok, bool first_file_ok) {
+		char tmpl[] = "tmp_rocksdb_snap_recv_XXXXXX";
+		staging = mkdtemp(tmpl);
+		serve_pair sp;
+		feed f;
+		f.fd = sp.afd;
+		fcntl(sp.afd, F_SETFL, fcntl(sp.afd, F_GETFL, 0) & ~O_NONBLOCK);
+		f.data = stream;
+		pthread_create(&f.th, NULL, &feed::run, &f);
+		connection_tcp* t = new connection_tcp(sp.cfd, sp.addr);
+		shared_connection c(t);
+		recv_op* op = new recv_op(c, slave);
+		op->set_receive_dir(staging);
+		op->set_seed_offer(offer);
+		op->set_header_hook([&log, header_ok](const op_repl_snapshot::seed_header& h, string& why) -> bool {
+			log.headers++;
+			log.last = h;
+			why = "refused by the test";
+			return header_ok;
+		});
+		op->set_first_file_hook([&log, first_file_ok](string& why) -> bool {
+			log.first_files++;
+			why = "no_space: refused by the test";
+			return first_file_ok;
+		});
+		int r = op->_run_client();
+		sp.close_peer();
+		pthread_join(f.th, NULL);
+		delete op;
+		return r;
+	}
+	// the stream with its header line replaced
+	string with_header(const string& stream, const string& header) {
+		const size_t e = stream.find("\r\n");
+		return header + stream.substr(e);
+	}
+}
+
+void test_the_snapshot_client_takes_the_seed_capability_from_the_header_and_starts_the_reader_once() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 2);
+	int sres = -9;
+	const string plain = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	const string token = "0123456789abcdef0123456789abcdef";
+	const string hdr = plain.substr(0, plain.find("\r\n"));
+	cut_assert_equal_int(0, (int)hdr.compare(0, 9, "SNAPSHOT "));
+	// a master that serves the offer: "seed <token> <total>" after the file count
+	string staging;
+	hook_log log;
+	cut_assert_equal_int(0, receive_stream_with_offer(slave, with_header(plain, hdr + " seed " + token + " 12345"), staging, token, log, true, true));
+	cppcut_assert_equal(1, log.headers);
+	cppcut_assert_equal(1, log.first_files);
+	cut_assert_true(log.last.has_seed);
+	cut_assert_equal_string(token.c_str(), log.last.token.c_str());
+	cppcut_assert_equal(static_cast<uint64_t>(12345), log.last.total_bytes);
+	cut_assert_true(log.last.cp_seq > 0);
+	cut_assert_operator(count_files(staging), >, 0);
+	rm_dir_flat(staging);
+	// an old master answers the plain header: no capability, the hooks still run (the standby then seeds serially)
+	hook_log old_master;
+	cut_assert_equal_int(0, receive_stream_with_offer(slave, plain, staging, token, old_master, true, true));
+	cppcut_assert_equal(1, old_master.headers);
+	cut_assert_false(old_master.last.has_seed);
+	rm_dir_flat(staging);
+	// a header that names another token is not the capability of this offer
+	hook_log other;
+	cut_assert_equal_int(0, receive_stream_with_offer(slave, with_header(plain, hdr + " seed ffffffffffffffffffffffffffffffff 99"), staging, token, other, true, true));
+	cut_assert_false(other.last.has_seed);
+	rm_dir_flat(staging);
+	// no offer made: the capability words are not taken
+	hook_log no_offer;
+	cut_assert_equal_int(0, receive_stream_with_offer(slave, with_header(plain, hdr + " seed " + token + " 5"), staging, "", no_offer, true, true));
+	cut_assert_false(no_offer.last.has_seed);
+	rm_dir_flat(staging);
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+void test_the_snapshot_client_ends_the_transfer_when_a_hook_refuses() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	storage_rocksdb* slave = make_rocksdb(wal_slave_dir);
+	m->set_snapshot_bwlimit(0);
+	fill_incompressible(m, 2);
+	int sres = -9;
+	const string plain = serve_whole_stream(m, &sres);
+	cut_assert_equal_int(0, sres);
+	const string token = "0123456789abcdef0123456789abcdef";
+	const string hdr = plain.substr(0, plain.find("\r\n"));
+	const string seeded = with_header(plain, hdr + " seed " + token + " 1");
+	const uint64_t before = slave->get_repl_last_lsn();
+	string staging;
+	// the header hook refuses: no file is written
+	hook_log h1;
+	cut_assert_equal_int(-1, receive_stream_with_offer(slave, seeded, staging, token, h1, false, true));
+	cppcut_assert_equal(1, h1.headers);
+	cppcut_assert_equal(0, h1.first_files);
+	cppcut_assert_equal(0, count_files(staging));
+	rm_dir_flat(staging);
+	// the first-file hook (the space precheck) refuses: no byte of a file is kept
+	hook_log h2;
+	cut_assert_equal_int(-1, receive_stream_with_offer(slave, seeded, staging, token, h2, true, false));
+	cppcut_assert_equal(1, h2.headers);
+	cppcut_assert_equal(1, h2.first_files);
+	cppcut_assert_equal(0, count_files(staging));
+	rm_dir_flat(staging);
+	cppcut_assert_equal(before, slave->get_repl_last_lsn());
+	drop_rocksdb(slave, wal_slave_dir);
+	drop_rocksdb(m, wal_master_dir);
+}
+// }}}
+
 	// {{{ WAL archive (wal_archive.h)
 	const char wa_restore_dir[] = "tmp_rocksdb_wa_restore";
 	const char wa_seg_dir[] = "tmp_rocksdb_wa_segments";
@@ -14074,7 +14199,8 @@ void test_seed_attach_timeout_and_serve_end_release_once() {
 	drop_rocksdb(m, wal_master_dir);
 }
 
-// the slots by class: one per class by default; a whole-pin serve (old receiver, the push) is alone on the node
+// the slots by class: one per class by default; a whole-pin serve (an in-cluster rebuild, the push) takes the slot of its class and
+// excludes only another whole-pin serve
 void test_seed_serve_slots_by_class() {
 	storage_rocksdb* m = make_rocksdb(wal_master_dir);
 	string a, b, c, d;
@@ -14095,11 +14221,21 @@ void test_seed_serve_slots_by_class() {
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(c));
 	cut_assert_false(m->is_snapshot_serving());
-	// a whole-pin serve takes every slot
+	// a whole-pin serve takes the slot of its class only (CI 51758305569 C3: an in-cluster rebuild, which sends no seed token,
+	// must not wait for an external seed)
 	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, true));
-	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));
-	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_external, false));
+	// two whole-pin serves of different classes: still excluded (the old reasoning of the pin: one pinned serve at a time)
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_in_cluster, true));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, false));		// the other class runs at once
+	cut_assert_equal_int(-2, m->create_snapshot_checkpoint(c, sc, storage_rocksdb::serve_external, false));		// its own class is full
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	// the other way round: an in-cluster whole-pin serve (the rebuild) running, the external attach serve is admitted
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(b, sb, storage_rocksdb::serve_in_cluster, true));
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_external, false));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
+	cut_assert_false(m->is_snapshot_serving());
 	// configured sizes
 	m->set_snapshot_serve_slots(2, 1);
 	cut_assert_equal_int(0, m->create_snapshot_checkpoint(a, sa, storage_rocksdb::serve_in_cluster, false));
@@ -14514,6 +14650,41 @@ void test_seed_serve_attach_timeout_ends_inside_a_bandwidth_limited_crc_pass() {
 	cut_assert_false(m->seed_attach_known(hs.token));
 	m->set_snapshot_bwlimit(0);
 	drop_rocksdb(m, wal_master_dir);
+}
+
+// a receiver that closes its connection during the bandwidth-limited CRC pass ends the serve inside the pass: the slot, the
+// checkpoint and the pin are released at once, not when the pass is done (CI 51758305569: a killed receiver left the
+// external slot busy through the next tests; the pass lasts minutes at the throttle of that suite). Both the whole-pin
+// serve (no token) and the attach serve.
+void test_seed_serve_ends_when_the_receiver_closes_during_the_crc_pass() {
+	for (int attach = 0; attach < 2; attach++) {
+		storage_rocksdb* m = make_rocksdb(wal_master_dir);
+		fill_incompressible(m, 4);
+		m->set_snapshot_bwlimit(128);				// ~128 KB/s: the CRC pass of the 4 MB lasts ~30 s
+		held_serve hs;
+		hs.start(m, attach ? seed_tok : string());
+		cut_assert_true(m->is_snapshot_serving());
+		cut_assert_false(hs.sr.done);
+		const uint64_t t0 = serve_mono_ms();
+		hs.sp.close_peer();							// the receiver goes away; nothing was ever written after the header
+		while (!hs.sr.done && serve_mono_ms() - t0 < 10000) {
+			usleep(20 * 1000);
+		}
+		const uint64_t took = serve_mono_ms() - t0;
+		cut_assert_true(hs.sr.done, cut_message("attach=%d: the serve did not end within 10 s of the receiver's close", attach));
+		cut_assert_operator(took, <, (uint64_t)5000, cut_message("attach=%d: ended after %llu ms", attach, (unsigned long long)took));
+		hs.finish();
+		cut_assert_false(m->is_snapshot_serving());
+		cut_assert_equal_int(0, seed_stats(m).pins_held);
+		cut_assert_true(m->file_deletions_enabled());
+		cut_assert_equal_int(0, count_serve_dirs(wal_master_dir));
+		string cp;
+		uint64_t seq = 0;
+		cut_assert_equal_int(0, m->create_snapshot_checkpoint(cp, seq));		// the slot is free: not -2
+		cut_assert_equal_int(0, m->remove_snapshot_checkpoint(cp));
+		m->set_snapshot_bwlimit(0);
+		drop_rocksdb(m, wal_master_dir);
+	}
 }
 
 // rocksdb-snapshot-attach-pin = off: a request with a token keeps the whole-serve pin and is answered with the plain

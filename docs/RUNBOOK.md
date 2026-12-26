@@ -1449,6 +1449,30 @@ progress for longer than the RPO budget: the master is unreachable, the route or
 `allow_from`/`cluster_id` changed, or the follower is down: nothing is held, it
 retries), `FlareStandbyLagging` (warning: slower than the writes).
 
+### An external standby's seed: the spool, and the reasons it ends {#standby-seed-spool}
+
+A new standby seed against a master of this release reads the WAL while the snapshot arrives
+(docs/WAL_STANDBY_FOLLOW.md §5.1, docs/design-concurrent-seed.md). What to look at:
+
+* `STANDBY_STATUS` of the partition: `seed_stage=transfer` with `spool_bytes` growing is the reader at work; after the
+  commit `seed_stage=spool-replay` with `spool_replay_bytes` falling to 0 is the replay; then the normal follow.
+  A master of an older release answers without the capability and the seed is serial (log line `seed: master has no
+  concurrent WAL`); `seed_concurrent_wal = off` does the same on purpose.
+* `STANDBY_STATE` names `spool <attempt>` between the commit and the end of the replay. A restart in that time resumes
+  from the spool (log `restart during the replay: the spool ... is resumed`); it takes **no** snapshot. A following
+  standby that is only upgraded has no `spool` line and is not re-seeded.
+* A seed that ends is counted: `seed_aborted=<reason>:<n>` in the status line, `flare_standby_seed_aborted_total{reason}`.
+
+| reason | meaning | what to do |
+|---|---|---|
+| `seed_wal_lost` | the master purged the reader's position (the reader stopped for longer than `rocksdb-wal-ttl-seconds`, or the archive grew past `rocksdb-wal-size-limit-mb`: full spool, slow disk, stalled receiver) | raise the spool cap or use a faster disk (`seed_spool_dir`), lower `snapshot_bwlimit_kbps`, give the master a larger `rocksdb-wal-ttl-seconds` / `rocksdb-wal-size-limit-mb`; the request is still there and the next attempt takes a new checkpoint |
+| `spool_disk_slow` | a batch stayed in memory longer than `seed_spool_max_lag_s`: the disk cannot keep up with the WAL | faster disk for the spool, `seed_spool_dir` |
+| `no_space` | the files plus the spool do not fit (checked at the first FILE) | free space or `seed_spool_dir`; on tmpfs the spool counts as memory |
+| `source_changed`, `epoch_mismatch`, `checkpoint_identity`, `source_retired`, `source_lost`, `seed_unknown` | a master switch (planned: the retiring master; unplanned: the connection) or a change of identity during the seed | nothing is committed; the next attempt seeds from the new master (a held copy needs `--wal-standby-reset` as before) |
+| `seam_gap`, `seam_overlap`, `crc_mismatch`, `bad_batch`, `wire_fault`, `unknown_reply` | the stream broke a rule (a hole, a corrupt batch, an unexpected reply) | the seed is refused and retried; report it if it repeats |
+| `spool_io`, `spool_dirty` | the spool could not be written, or its directory holds something that is not an attempt's | check the disk and the directory |
+| HOLD with `seed_spool_replay:<reason>` | a spool segment failed its checksum, a hole, or an apply refusal during the replay: the copy holds a valid prefix | `flared --wal-standby-reset` as for any hold; the spool directory is left in place for diagnosis until the next seed or start |
+
 ### Upgrade an external standby to a new release {#standby-upgrade}
 
 A following standby (`flared --wal-standby-follow`, docs/WAL_STANDBY_FOLLOW.md) is

@@ -2643,10 +2643,10 @@ kubectl get flarecluster <name> -n <ns> -o jsonpath='{.status.nodeMoves.moves}' 
 kubectl get events -n <ns> --field-selector reason=FlareCordonMovePlacementViolation
 ```
 
-**To end it**: look at where the pod landed and fix the placement first (move the pod by hand, or accept it). Then either
-wait for the 24 h to pass, or clear the records at once by switching `reserveCapacity.enabled` off and on again (the
-operator deletes every reservation pod of the cluster and clears the records at the next pass, see above). Without the
-violation record the stopped move is stepped again like any stuck move, and the next move may start.
+**To end it**: look at where the pod landed and fix the placement first (move the pod by hand, or accept it). Then wait
+until the record's `holdUntilMs` has passed (24 h after the violation) and check it in the records above: from then on the
+stopped move is stepped again like any stuck move, and the next move may start. Switching `reserveCapacity.enabled` off
+does **not** end it early: a record with a violation stays `held` whatever the switch says.
 
 **Delete a reservation by hand**: `kubectl delete pod <name>`. A reservation in `waiting` is treated as a missing pod and
 asked again as attempt + 1 (within `maxAttempts` and the request cap); in `bound` before the release the move is cancelled

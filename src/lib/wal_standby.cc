@@ -1234,26 +1234,29 @@ private:
 		bool						same_device;	// the spool shares the device of the snapshot files
 		std::string					reason;			// the named reason this attempt ended with ("" = none)
 		// The watcher: a reader that fails ends the transfer AT ONCE (the seed fails while the files still arrive), not at the
-		// next check between files: it closes the snapshot connection, which ends a read blocked on a throttled stream.
-		shared_connection			abort_conn;
+		// next check between files: it shuts down the snapshot socket through `kick`, which ends a read blocked on a throttled
+		// stream. The receiver alone closes the connection; stop_watch joins the watcher before it does.
+		std::shared_ptr<seed_spool::socket_kick>	kick;
 		std::unique_ptr<seed_spool::reader_watch>	watch;
 		explicit seed_attempt(partition_runner* f_): f(f_), spool(NULL), concurrent(false), keep(false), total_bytes(0), received(0),
 			same_device(true) {}
 		void start_watch() {
-			if (!watch && spool != NULL && abort_conn) {
+			if (!watch && spool != NULL && kick && kick->valid()) {
 				seed_spool::seed_wal_spool* sp = spool;
-				shared_connection c = abort_conn;
-				watch.reset(new seed_spool::reader_watch([sp]() { return sp->failed(); }, [c]() { c->close(); }));
+				std::shared_ptr<seed_spool::socket_kick> k = kick;
+				watch.reset(new seed_spool::reader_watch([sp]() { return sp->failed(); }, [k]() { k->fire(); }));
 				if (!watch->start()) {
 					watch.reset();
 				}
 			}
 		}
+		// joins the watcher, then closes the duplicate: the receiver's close that follows is the socket's last
 		void stop_watch() {
 			if (watch) {
 				watch->stop();
 				watch.reset();
 			}
+			kick.reset();
 		}
 		~seed_attempt() {
 			stop_watch();
@@ -1759,7 +1762,7 @@ private:
 			~staging_guard() { if (armed) rdb->remove_snapshot_staging(dir); }
 		} sguard = { this->_rdb, staging, true };
 		seed_attempt sa(this);
-		sa.abort_conn = c;
+		sa.kick.reset(new seed_spool::socket_kick(c));
 		op_repl_snapshot* sp = new op_repl_snapshot(c, this->_rdb);
 		sp->set_receive_dir(staging);
 		sp->set_progress([this, &sa](uint64_t got, uint64_t total) {
@@ -2026,7 +2029,7 @@ private:
 			~staging_guard() { if (armed) rdb->remove_snapshot_staging(dir); }
 		} sguard = { this->_rdb, staging, true };
 		seed_attempt sa(this);
-		sa.abort_conn = shared_connection(snap);
+		sa.kick.reset(new seed_spool::socket_kick(snap->get_sock()));
 		op_repl_snapshot* sp = new op_repl_snapshot(shared_connection(snap), this->_rdb);
 		sp->set_receive_dir(staging);
 		sp->set_progress([this, &sa](uint64_t got, uint64_t total) {

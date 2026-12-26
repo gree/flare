@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -43,6 +44,7 @@
 
 #include <rocksdb/write_batch.h>
 
+#include "connection_tcp.h"
 #include "logger.h"
 #include "op_repl_sync_wal.h"
 #include "storage_rocksdb.h"
@@ -1605,6 +1607,34 @@ replay_result seed_wal_spool::replay_round(storage_rocksdb* stg, const string& i
 	}
 	res.cursor = stg->get_repl_last_lsn();
 	return res;
+}
+// }}}
+
+// {{{ socket_kick
+socket_kick::socket_kick(int sock): _fd(sock >= 0 ? fcntl(sock, F_DUPFD_CLOEXEC, 0) : -1) {
+	if (sock >= 0 && this->_fd < 0) {
+		log_warning("socket_kick: cannot duplicate socket %d: %s (%d)", sock, strerror(errno), errno);
+	}
+}
+
+static int socket_of(const shared_connection& c) {
+	const connection_tcp* t = dynamic_cast<const connection_tcp*>(c.get());
+	return t != NULL ? t->get_sock() : -1;
+}
+
+socket_kick::socket_kick(const shared_connection& c): socket_kick(socket_of(c)) {
+}
+
+socket_kick::~socket_kick() {
+	if (this->_fd >= 0) {
+		::close(this->_fd);
+	}
+}
+
+void socket_kick::fire() const {
+	if (this->_fd >= 0) {
+		::shutdown(this->_fd, SHUT_RDWR);
+	}
 }
 // }}}
 

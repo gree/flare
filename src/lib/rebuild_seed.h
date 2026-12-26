@@ -29,7 +29,8 @@
  *	factory and the snapshot operation.
  *
  *	A master that does not answer the offer with the capability (an old master) leaves concurrent() false and the
- *	rebuild is the serial one it always was. Every way out of an attempt removes the spool (the destructor does, and so
+ *	rebuild is the serial one it always was. So does a concurrent seed that cannot start (no room for the spool, the
+ *	reader cannot be started) or whose serve ended before the reader attached: the attempt goes on serially. Every way out of an attempt removes the spool (the destructor does, and so
  *	does end()); the live copy is never touched by this class.
  */
 #ifndef	REBUILD_SEED_H
@@ -78,26 +79,29 @@ public:
 	explicit rebuild_seed(const params& p);
 	~rebuild_seed();
 
-	// The offer on the request and the hooks on the header and the first file. `snapshot_conn` is closed by the watcher
-	// when the reader fails, which ends a transfer blocked on a throttled stream at once.
+	// The offer on the request and the hooks on the header and the first file. The watcher shuts `snapshot_conn`'s socket
+	// down (through a socket_kick taken here) when the reader fails, which ends a transfer blocked on a throttled stream at
+	// once; the connection itself stays the receiver's, who closes it after transfer_done().
 	void attach(op_repl_snapshot* sp, shared_connection snapshot_conn);
 	// The hooks attach() binds (public so a test drives them without a transfer): the header (capability, reader start),
 	// the first file (space precheck), the progress (bytes received so far).
 	bool on_header(const op_repl_snapshot::seed_header& h, string& why);
 	bool on_first_file(string& why);
 	void on_progress(uint64_t received);
-	// The header named the capability and the reader runs.
+	// The header named the capability and the reader runs (false again after a return to the serial rebuild).
 	bool concurrent() const { return this->_concurrent; }
-	// The reader failed (or the header/first-file check refused): the named reason ("" = none).
+	// The reader failed (or the header check refused): the named reason ("" = none). A reader that ended unattached is
+	// not a failure.
 	bool reader_failed(string& reason) const;
-	// The reason the transfer was refused by a hook (no_space, source_changed, ...): "" when it was not.
+	// The reason the transfer was refused by a hook (source_changed): "" when it was not.
 	string refused() const { return this->_refused; }
 	// S4: the staged checkpoint belongs to the history the reader follows.
 	bool checkpoint_matches(const string& staged_epoch, const string& staged_master_id) const;
-	// The transfer is over: stop the watcher (the reader goes on).
+	// The transfer is over: stop the watcher (the reader goes on, unless it ended unattached: then it is dropped).
 	void transfer_done();
 	// Replay rounds onto `stg` until it holds everything the reader had; the reader is stopped when this returns
-	// converged. `stop` is asked between rounds.
+	// converged. `stop` is asked between rounds. A reader that turns out to have ended unattached is dropped and the
+	// result is converged with concurrent() false: `stg` is still the checkpoint.
 	seed_spool::drive_result replay(storage_rocksdb* stg, const string& incarnation, std::function<bool()> stop);
 	// Counted once per attempt (the part of the reason before ':').
 	void note_aborted(const string& reason);
@@ -110,6 +114,7 @@ public:
 
 private:
 	void _publish();
+	void _serial(const string& why);
 	void _stop_watch();
 	params								_p;
 	string								_token;
@@ -121,7 +126,7 @@ private:
 	uint64_t							_behind_since_ms;
 	string								_refused;
 	string								_aborted;
-	shared_connection					_snapshot_conn;
+	std::shared_ptr<seed_spool::socket_kick>	_kick;
 	std::unique_ptr<seed_spool::seed_wal_spool>	_spool;
 	std::unique_ptr<seed_spool::reader_watch>	_watch;
 	rebuild_seed(const rebuild_seed&);

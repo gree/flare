@@ -60,7 +60,7 @@ void rebuild_seed::attach(op_repl_snapshot* sp, shared_connection snapshot_conn)
 		return;
 	}
 	this->_token = seed_spool::make_token();
-	this->_snapshot_conn = snapshot_conn;
+	this->_kick.reset(new seed_spool::socket_kick(snapshot_conn));
 	sp->set_seed_offer(this->_token);
 	sp->set_header_hook([this](const op_repl_snapshot::seed_header& h, string& why) -> bool { return this->on_header(h, why); });
 	// the precheck of space before the first byte (§2.4 rule 1): the first slices have measured the WAL rate
@@ -119,10 +119,9 @@ bool rebuild_seed::on_header(const op_repl_snapshot::seed_header& h, string& why
 		cap = seed_spool::auto_cap_disk(si.free_bytes, h.total_bytes, this->_p.floor_bytes, si.device_bytes);
 	}
 	if (cap == 0) {
-		why = "no_space: no room for the WAL spool beside the snapshot (" + (si.unreadable.empty() ? string("free ")
-			+ boost::lexical_cast<string>(si.free_bytes) : si.unreadable) + ")";
-		this->_refused = "no_space";
-		return false;
+		this->_serial("no room for the WAL spool beside the snapshot (" + (si.unreadable.empty() ? string("free ")
+			+ boost::lexical_cast<string>(si.free_bytes) : si.unreadable) + ")");
+		return true;
 	}
 	cfg.cap_bytes = cap;
 	const uint64_t floor = this->_p.floor_bytes;
@@ -132,16 +131,14 @@ bool rebuild_seed::on_header(const op_repl_snapshot::seed_header& h, string& why
 	};
 	this->_spool.reset(new seed_spool::seed_wal_spool(cfg, this->_p.factory));
 	if (this->_spool->start() < 0) {
-		why = this->_spool->reason();
-		this->_refused = why;
-		this->_spool.reset();
-		return false;
+		this->_serial("the WAL reader cannot start: " + this->_spool->reason());
+		return true;
 	}
 	this->_concurrent = true;
-	if (this->_snapshot_conn) {
+	if (this->_kick && this->_kick->valid()) {
 		seed_spool::seed_wal_spool* spool = this->_spool.get();
-		shared_connection c = this->_snapshot_conn;
-		this->_watch.reset(new seed_spool::reader_watch([spool]() { return spool->failed(); }, [c]() { c->close(); }));
+		std::shared_ptr<seed_spool::socket_kick> k = this->_kick;
+		this->_watch.reset(new seed_spool::reader_watch([spool]() { return seed_spool::reader_ends_transfer(*spool); }, [k]() { k->fire(); }));
 		if (!this->_watch->start()) {
 			this->_watch.reset();
 		}
@@ -152,7 +149,7 @@ bool rebuild_seed::on_header(const op_repl_snapshot::seed_header& h, string& why
 	return true;
 }
 
-bool rebuild_seed::on_first_file(string& why) {
+bool rebuild_seed::on_first_file(string&) {
 	if (!this->_concurrent) {
 		return true;
 	}
@@ -162,11 +159,30 @@ bool rebuild_seed::on_first_file(string& why) {
 	string w;
 	// the spool and the snapshot files share the data dir's filesystem: both must fit
 	if (!seed_spool::precheck_ok(this->_p.probe(this->_p.base_dir), this->_total_bytes, spool_min, this->_p.floor_bytes, &w)) {
-		why = "no_space: " + (w.empty() ? string("the files and the WAL spool do not fit") : w);
-		this->_refused = "no_space";
-		return false;
+		// a reader that has already failed for another reason keeps its failure: the attempt ends with it
+		if (!seed_spool::reader_ends_transfer(*this->_spool)) {
+			this->_serial("no room: " + (w.empty() ? string("the files and the WAL spool do not fit") : w));
+		}
 	}
 	return true;
+}
+
+// The concurrent seed is not used: the reader and its spool go, the transfer goes on and the rebuild is the serial one
+// (catch-up from the checkpoint's sequence). Not a failure of the seed, so it is logged and not counted as aborted.
+void rebuild_seed::_serial(const string& why) {
+	log_notice("seed: %s: back to the serial rebuild", why.c_str());
+	this->_stop_watch();
+	if (this->_spool) {
+		this->_spool->stop();
+		this->_spool.reset();
+	}
+	if (!this->_p.spool_dir.empty() && copy_fs::dir_exists(this->_p.spool_dir)) {
+		copy_fs::remove_tree_path(this->_p.spool_dir);
+	}
+	if (this->_concurrent && this->_p.publish) {
+		this->_p.publish(false, 0, 0);
+	}
+	this->_concurrent = false;
 }
 
 void rebuild_seed::on_progress(uint64_t got) {
@@ -175,7 +191,7 @@ void rebuild_seed::on_progress(uint64_t got) {
 }
 
 bool rebuild_seed::reader_failed(string& reason) const {
-	if (this->_spool && this->_spool->failed()) {
+	if (this->_spool && seed_spool::reader_ends_transfer(*this->_spool)) {
 		reason = this->_spool->reason();
 		return true;
 	}
@@ -190,15 +206,20 @@ bool rebuild_seed::checkpoint_matches(const string& staged_epoch, const string& 
 	return !this->_spool || this->_spool->checkpoint_matches(staged_epoch, staged_master_id);
 }
 
+// joins the watcher, then closes the duplicate: the receiver's close is then the socket's last
 void rebuild_seed::_stop_watch() {
 	if (this->_watch) {
 		this->_watch->stop();
 		this->_watch.reset();
 	}
+	this->_kick.reset();
 }
 
 void rebuild_seed::transfer_done() {
 	this->_stop_watch();
+	if (this->_spool && this->_spool->ended_unattached()) {
+		this->_serial("the source's serve ended before the WAL reader attached");
+	}
 }
 
 void rebuild_seed::_publish() {
@@ -223,7 +244,15 @@ seed_spool::drive_result rebuild_seed::replay(storage_rocksdb* stg, const string
 		r.reason = "reader_ended: no reader";
 		return r;
 	}
-	return seed_spool::drive_replay(*this->_spool, stg, incarnation, stop, [this](const seed_spool::spool_stats&) { this->_publish(); }, 50, this->_p.replay_max_ms);
+	seed_spool::drive_result r = seed_spool::drive_replay(*this->_spool, stg, incarnation, stop,
+		[this](const seed_spool::spool_stats&) { this->_publish(); }, 50, this->_p.replay_max_ms);
+	// the reader's first request was answered only after the transfer: nothing was spooled, the copy is still the checkpoint
+	if (r.st == seed_spool::drive_result::failed && this->_spool->ended_unattached()) {
+		this->_serial("the source's serve ended before the WAL reader attached");
+		r.st = seed_spool::drive_result::converged;
+		r.reason.clear();
+	}
+	return r;
 }
 
 void rebuild_seed::note_aborted(const string& full_reason) {

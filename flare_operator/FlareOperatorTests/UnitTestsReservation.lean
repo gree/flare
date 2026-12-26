@@ -614,6 +614,26 @@ def results : List (String × Bool) := Id.run do
   let nxtCtl := NodeMove.next {} { moves := [] } ["w1"] [cNext] 10000
   r := r ++ [("reserve P2: control: without a violation the same candidate starts; after the stop window it starts again",
               (match nxtCtl.1 with | .start _ => true | _ => false) && (match nxt1.1 with | .start _ => true | _ => false))]
+  -- review of 59f819f5 (P2): the move loop of the same pass must not step the record read before the violation
+  let mvOld := (g2.1.moves.find? (·.id == "mv1")).getD mvR
+  let mvNow := (viol.1.moves.find? (·.id == "mv1")).getD mvR
+  let servingCur : NodeMove.CurPod := { uid := "uid-new", terminating := false, ready := true, serving := true, role := some .Slave, active := true, synced := true }
+  let servingObs : NodeMove.Obs := { nowMs := 9500, nodeCordoned := true, cur := some servingCur }
+  r := r ++ [("reserve P2 (review of 59f819f5): control: the record read before the violation would step to done and lose STUCK",
+              !mvOld.stuck && (let s := NodeMove.step {} mvOld servingObs; s.1.phase == .done && !s.1.stuck))]
+  r := r ++ [("reserve P2 (review of 59f819f5): a move stopped by a violation earlier in the same pass is not stepped",
+              (viol.1.moveForStep mvOld 9500).isNone)]
+  r := r ++ [("reserve P2 (review of 59f819f5): nor in a later pass while the violation holds; after the stop window it is stepped again",
+              mvNow.stuck && (viol.1.moveForStep mvNow 9600).isNone
+              && (viol.1.moveForStep mvNow (violRec.holdUntilMs + 1)).isSome)]
+  r := r ++ [("reserve P2 (review of 59f819f5): the final ledger keeps the move STUCK and starts no next move",
+              (viol.1.moves.find? (·.id == "mv1")).any (·.stuck)
+              && (match (NodeMove.next {} viol.1 ["w1"] [cNext] 9600).1 with | .idle => true | _ => false))]
+  let dlStuck : Move := { mvR with stuck := true, stuckMs := 9000 }
+  r := r ++ [("reserve P2 (review of 59f819f5): control: a move stuck for a deadline alone (no violation) is stepped; a finished or missing one is not",
+              ({ moves := [dlStuck], reservations := [pb] : Ledger }.moveForStep dlStuck 9600).isSome
+              && ({ moves := [{ mvR with phase := .done }] : Ledger }.moveForStep mvR 9600).isNone
+              && ({ moves := [] : Ledger }.moveForStep mvR 9600).isNone)]
   -- a gone record that was never handed over is not a watch
   let plainGone : Reservation := { b with phase := .gone, phaseMs := 3000 }
   r := r ++ [("reserve P2: a gone record without a hand-off ignores a bound P' (control)",

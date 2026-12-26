@@ -724,7 +724,9 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
     if ledP != (← ledRef.get) then
       let _ ← save ledP
   -- ── the running move ────────────────────────────────────────────────
-  for m in led0.moves.filter (!·.finished) do
+  for m0 in led0.moves.filter (!·.finished) do
+    -- the latest record: a move the reservation step above stopped for a violation takes no step and no action
+    let some m := (← ledRef.get).moveForStep m0 wallNow | continue
     let st ← stateRef.get
     if m.phase == .reseeding && gen?.isNone then
       IO.eprintln s!"[flare-operator] NODE MOVE {m.pod}: the leadership generation could not be read; no reseed step is taken this pass"

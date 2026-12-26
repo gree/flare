@@ -40,10 +40,13 @@
 #include <wal_archive.h>
 #include <util.h>
 #include "connection_iostream.h"
+#include <connection_tcp.h>
 
 #include <dirent.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <time.h>
@@ -1555,6 +1558,44 @@ void test_reader_unknown_seed_before_any_slice_still_fails_closed() {
 	fixture_close(f);
 }
 
+// ended_unattached() is exactly "seed_unknown before the first slice": that alone does not end a transfer. After a slice the
+// same answer is the end of the serve (the reader goes on); every other failure stays a failure.
+void test_reader_ended_unattached_only_for_seed_unknown_before_the_first_slice() {
+	struct { const char* error; int served; bool failed; bool unattached; } cases[] = {
+		{ "seed_unknown", 0, true, true },
+		{ "seed_unknown", 1, false, false },
+		{ "lsn_purged", 0, true, false },
+		{ "epoch_mismatch", 0, true, false },
+		{ "identity_changed", 0, true, false },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		fixture f;
+		fixture_open(f, false);
+		write_keys(f, 0, 30);
+		fake_server srv(f.src);
+		const string err = cases[i].error;
+		const int served = cases[i].served;
+		srv.tamper = [err, served](int idx, const string& req, const string& reply) -> string {
+			return idx >= served && req.find(" seed ") != string::npos ? "SERVER_ERROR " + err + "\r\n" : reply;
+		};
+		config c = base_config(f);
+		c.slice_batches = 5;
+		seed_wal_spool sp(c, factory_for(&srv));
+		cut_assert_false(sp.ended_unattached());
+		cut_assert_equal_int(0, sp.start());
+		if (cases[i].failed) {
+			cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+		} else {
+			cut_assert_true(wait_until([&]() { return sp.snapshot().head >= f.cp + 30; }, 5000));
+			cut_assert_false(sp.failed());
+		}
+		cppcut_assert_equal(cases[i].unattached, sp.ended_unattached());
+		cppcut_assert_equal(cases[i].failed && !cases[i].unattached, reader_ends_transfer(sp));
+		sp.stop();
+		fixture_close(f);
+	}
+}
+
 void test_reader_reconnects_and_keeps_its_position_then_gives_up() {
 	fixture f;
 	fixture_open(f, false);
@@ -2833,27 +2874,43 @@ void test_rebuild_seed_another_lineage_in_the_header_is_refused() {
 	cut_assert_equal_int(-1, access(spool_dir, F_OK));
 }
 
-// No room for a spool beside the files: refused at the header as no_space (the rebuild then parks, as for the files)
-void test_rebuild_seed_no_room_at_the_header_is_no_space() {
+// No room for a spool beside the files (a RAM-backed medium whose cgroup has no room left beyond its margin): the transfer
+// is not refused. No reader starts, no spool stays, nothing counts as aborted: the rebuild is the serial one.
+void test_rebuild_seed_no_room_at_the_header_is_the_serial_rebuild() {
 	fixture f;
 	fixture_open(f, true);
 	fake_server srv(f.src);
 	seed_log lg;
-	// free space below the files and the floor: the automatic cap is 0
-	rebuild_seed rs(seed_params(f, srv, lg, 2ULL << 20));
+	rebuild_seed::params p = seed_params(f, srv, lg);
+	p.probe = [](const string&) {
+		space_info si;
+		si.ok = true;
+		si.ram_backed = true;
+		si.mem_available = 8ULL << 30;
+		si.cgroup_limited = true;
+		si.cgroup_room = 0;
+		si.free_bytes = 0;
+		return si;
+	};
+	rebuild_seed rs(p);
 	string why;
-	cut_assert_false(rs.on_header(capability(f, 8ULL << 20), why));
-	cut_assert_true(why.find("no_space") == 0);
-	cut_assert_equal_string("no_space", rs.refused().c_str());
+	cut_assert_true(rs.on_header(capability(f, 8ULL << 20), why));
 	cut_assert_false(rs.concurrent());
+	cut_assert_true(rs.spool() == NULL);
+	cut_assert_equal_string("", rs.refused().c_str());
+	string r;
+	cut_assert_false(rs.reader_failed(r));
 	cut_assert_equal_int(-1, access(spool_dir, F_OK));
-	rs.note_aborted(why);
-	cppcut_assert_equal(static_cast<size_t>(1), lg.aborted.size());
-	cut_assert_equal_string("no_space", lg.aborted[0].c_str());
+	cut_assert_true(rs.on_first_file(why));
+	rs.transfer_done();
+	rs.note_aborted("x");
+	cut_assert_true(lg.aborted.empty());
+	cut_assert_true(srv.log().empty());
 }
 
 // The precheck at the first file measures again: the medium shrank (another writer), the files and the spool no longer fit.
-void test_rebuild_seed_first_file_precheck_refuses_when_the_files_do_not_fit() {
+// The reader stops and the spool goes; the transfer goes on.
+void test_rebuild_seed_first_file_precheck_failing_returns_to_the_serial_rebuild() {
 	fixture f;
 	fixture_open(f, true);
 	fake_server srv(f.src);
@@ -2872,11 +2929,36 @@ void test_rebuild_seed_first_file_precheck_refuses_when_the_files_do_not_fit() {
 	cut_assert_true(rs.on_header(capability(f, 10ULL << 20), why));
 	cut_assert_true(rs.concurrent());
 	free_now = 5ULL << 20;		// less than the files (10 MiB) + the spool minimum (1 GiB) + the floor
-	cut_assert_false(rs.on_first_file(why));
-	cut_assert_true(why.find("no_space") == 0);
-	cut_assert_equal_string("no_space", rs.refused().c_str());
-	rs.end();
+	cut_assert_true(rs.on_first_file(why));
+	cut_assert_false(rs.concurrent());
+	cut_assert_true(rs.spool() == NULL);
+	cut_assert_equal_string("", rs.refused().c_str());
+	string r;
+	cut_assert_false(rs.reader_failed(r));
+	cut_assert_false(lg.active);
 	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	rs.note_aborted("x");
+	cut_assert_true(lg.aborted.empty());
+}
+
+// The refusal can also arrive only during the replay: the copy is left at the checkpoint and the attempt goes on serially.
+void test_rebuild_seed_an_unattached_end_found_by_the_replay_is_the_serial_rebuild() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 20);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string&) -> string { return "SERVER_ERROR seed_unknown\r\n"; };
+	seed_log lg;
+	rebuild_seed rs(seed_params(f, srv, lg));
+	string why;
+	cut_assert_true(rs.on_header(capability(f), why));
+	const uint64_t cursor = f.stg->get_repl_last_lsn();
+	const seed_spool::drive_result dr = rs.replay(f.stg, f.stg_inc, []() { return false; });
+	cppcut_assert_equal(static_cast<int>(drive_result::converged), static_cast<int>(dr.st));
+	cppcut_assert_equal(cursor, f.stg->get_repl_last_lsn());
+	cut_assert_false(rs.concurrent());
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	cut_assert_true(lg.aborted.empty());
 }
 
 // A reader that fails (the source purged its position) is reported with its named reason; the abort is counted once, by
@@ -2906,9 +2988,206 @@ void test_rebuild_seed_a_failed_reader_is_reported_and_counted_once() {
 	rs.end();
 	cut_assert_equal_int(-1, access(spool_dir, F_OK));
 }
+// }}}
 
-// The transfer watcher: a reader that fails closes the snapshot connection at once, so the transfer does not run on.
-void test_rebuild_seed_a_failed_reader_closes_the_snapshot_connection() {
+// {{{ socket_kick (review of 8da3236c, P1): the watcher shuts the snapshot socket down through a duplicate and never touches
+// the receiving connection — a close from the watcher thread freed the read buffer the receiver was reading
+int open_fds() {
+	int n = 0;
+	DIR* d = opendir("/proc/self/fd");
+	if (d == NULL) {
+		return -1;
+	}
+	while (readdir(d) != NULL) {
+		n++;
+	}
+	closedir(d);
+	return n;
+}
+
+struct kick_pair {
+	int peer;
+	shared_connection conn;		// the receiver's side: a real socket, read with a long read timeout
+	kick_pair(): peer(-1) {
+		int sv[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+		struct sockaddr_un a;
+		memset(&a, 0, sizeof(a));
+		a.sun_family = AF_UNIX;
+		connection_tcp* t = new connection_tcp(sv[0], a);
+		t->set_read_timeout(20000);
+		conn = shared_connection(t);
+		peer = sv[1];
+	}
+	~kick_pair() {
+		if (peer >= 0) {
+			close(peer);
+		}
+	}
+};
+
+struct kick_reader {
+	shared_connection conn;
+	int lines;
+	int rc;
+	int done;
+	int64_t ended_ms;
+	pthread_t th;
+	explicit kick_reader(shared_connection c): conn(c), lines(0), rc(0), done(0), ended_ms(0) {}
+	static void* run(void* a) {
+		kick_reader* r = static_cast<kick_reader*>(a);
+		for (;;) {
+			char* p = NULL;
+			const int n = r->conn->readline(&p);
+			if (n <= 0) {
+				r->rc = n;
+				break;
+			}
+			delete[] p;
+			__atomic_add_fetch(&r->lines, 1, __ATOMIC_SEQ_CST);
+		}
+		r->ended_ms = mono_ms();
+		__atomic_store_n(&r->done, 1, __ATOMIC_SEQ_CST);
+		return NULL;
+	}
+};
+
+struct kick_writer {
+	int fd;
+	int stop;
+	pthread_t th;
+	explicit kick_writer(int f): fd(f), stop(0) {}
+	static void* run(void* a) {
+		kick_writer* w = static_cast<kick_writer*>(a);
+		const string line(1000, 'x');
+		const string msg = line + "\r\n";
+		while (!__atomic_load_n(&w->stop, __ATOMIC_SEQ_CST)) {
+			if (send(w->fd, msg.data(), msg.size(), MSG_NOSIGNAL) < 0) {
+				break;
+			}
+		}
+		return NULL;
+	}
+};
+
+// The reader is blocked in a read (nothing arrives): a failure ends it at once, not at the 20 s read timeout; the receiver's
+// connection stays its own (still open until it closes it, once); the duplicate is closed when the watcher is stopped.
+void test_kick_ends_a_blocked_read_and_leaves_the_connection_to_its_owner() {
+	const int fds0 = open_fds();
+	{
+		kick_pair kp;
+		kick_reader r(kp.conn);
+		cut_assert_equal_int(0, pthread_create(&r.th, NULL, &kick_reader::run, &r));
+		std::shared_ptr<socket_kick> k(new socket_kick(kp.conn));
+		cut_assert_true(k->valid());
+		int failed = 0;
+		reader_watch* w = new reader_watch([&failed]() { return __atomic_load_n(&failed, __ATOMIC_SEQ_CST) != 0; }, [k]() { k->fire(); }, 10);
+		cut_assert_true(w->start());
+		usleep(200000);
+		cut_assert_false(__atomic_load_n(&r.done, __ATOMIC_SEQ_CST) != 0);
+		const int64_t t0 = mono_ms();
+		__atomic_store_n(&failed, 1, __ATOMIC_SEQ_CST);
+		cut_assert_true(wait_until([&]() { return __atomic_load_n(&r.done, __ATOMIC_SEQ_CST) != 0; }, 5000));
+		pthread_join(r.th, NULL);
+		cut_assert_true(r.ended_ms - t0 < 2000);
+		cut_assert_true(r.rc <= 0);
+		cut_assert_true(w->fired());
+		// the receiver's own read saw the end and closed its connection in its own thread (the watcher never touches it:
+		// test_kick_fire_leaves_the_connection_to_its_owner); a later close by the owner is harmless
+		delete w;
+		k.reset();
+		cppcut_assert_equal(0, kp.conn->close());
+		cut_assert_false(kp.conn->is_available());
+	}
+	cppcut_assert_equal(fds0, open_fds());
+}
+
+// The reader is receiving (the peer streams lines without pause): a failure ends the receive at once, with what had arrived.
+void test_kick_ends_a_receive_in_progress() {
+	const int fds0 = open_fds();
+	{
+		kick_pair kp;
+		kick_reader r(kp.conn);
+		kick_writer wr(kp.peer);
+		cut_assert_equal_int(0, pthread_create(&wr.th, NULL, &kick_writer::run, &wr));
+		cut_assert_equal_int(0, pthread_create(&r.th, NULL, &kick_reader::run, &r));
+		std::shared_ptr<socket_kick> k(new socket_kick(kp.conn));
+		int failed = 0;
+		reader_watch w([&failed]() { return __atomic_load_n(&failed, __ATOMIC_SEQ_CST) != 0; }, [k]() { k->fire(); }, 10);
+		cut_assert_true(w.start());
+		cut_assert_true(wait_until([&]() { return __atomic_load_n(&r.lines, __ATOMIC_SEQ_CST) > 100; }, 5000));
+		const int64_t t0 = mono_ms();
+		__atomic_store_n(&failed, 1, __ATOMIC_SEQ_CST);
+		const bool ended = wait_until([&]() { return __atomic_load_n(&r.done, __ATOMIC_SEQ_CST) != 0; }, 5000);
+		__atomic_store_n(&wr.stop, 1, __ATOMIC_SEQ_CST);
+		pthread_join(wr.th, NULL);
+		cut_assert_true(ended);
+		pthread_join(r.th, NULL);
+		cut_assert_true(r.ended_ms - t0 < 2000);
+		cut_assert_true(r.lines > 100);
+		w.stop();
+		k.reset();
+		kp.conn->close();
+	}
+	cppcut_assert_equal(fds0, open_fds());
+}
+
+// The kick is stopped before any failure: nothing is shut down, the connection still carries data, and the duplicate is gone.
+void test_kick_unfired_leaves_the_socket_working() {
+	const int fds0 = open_fds();
+	{
+		kick_pair kp;
+		{
+			socket_kick k(kp.conn);
+			cut_assert_true(k.valid());
+		}
+		const string msg = "after\r\n";
+		cppcut_assert_equal(static_cast<ssize_t>(msg.size()), send(kp.peer, msg.data(), msg.size(), MSG_NOSIGNAL));
+		char* p = NULL;
+		cut_assert_true(kp.conn->readline(&p) > 0);
+		cppcut_assert_equal(string("after\n"), string(p));
+		delete[] p;
+		kp.conn->close();
+	}
+	cppcut_assert_equal(fds0, open_fds());
+}
+
+// Firing changes nothing of the connection object (its socket number, buffers and state stay the owner's): only the owner's
+// next read sees the end, in the owner's thread.
+void test_kick_fire_leaves_the_connection_to_its_owner() {
+	const int fds0 = open_fds();
+	{
+		kick_pair kp;
+		{
+			socket_kick k(kp.conn);
+			cut_assert_true(k.valid());
+			k.fire();
+			cut_assert_true(kp.conn->is_available());
+		}
+		cut_assert_true(kp.conn->is_available());
+		char* p = NULL;
+		const int64_t t0 = mono_ms();
+		cut_assert_true(kp.conn->readline(&p) <= 0);
+		cut_assert_true(mono_ms() - t0 < 2000);
+		kp.conn->close();
+	}
+	cppcut_assert_equal(fds0, open_fds());
+}
+
+// A connection that is not a socket gives no kick (the watcher is then not started; the check between files remains).
+void test_kick_is_not_valid_without_a_socket() {
+	shared_connection c(new buffer_conn(""));
+	socket_kick k(c);
+	cut_assert_false(k.valid());
+	k.fire();
+	cut_assert_true(c->is_available());
+	socket_kick none(-1);
+	cut_assert_false(none.valid());
+}
+
+// The rebuild's transfer watcher: a reader that fails ends a read blocked on the snapshot socket at once, so the transfer
+// does not run on; the connection stays open for the receiver to close.
+void test_rebuild_seed_a_failed_reader_ends_the_snapshot_read() {
 	fixture f;
 	fixture_open(f, true);
 	write_keys(f, 0, 20);
@@ -2916,15 +3195,58 @@ void test_rebuild_seed_a_failed_reader_closes_the_snapshot_connection() {
 	srv.tamper = [](int, const string&, const string&) -> string { return "SERVER_ERROR lsn_purged\r\n"; };
 	seed_log lg;
 	rebuild_seed rs(seed_params(f, srv, lg));
-	shared_connection snap(new buffer_conn(""));
-	// attach() needs an op_repl_snapshot; the watcher is started by on_header through the connection given to attach, so
-	// give it through the same door with a snapshot operation on a dummy connection
-	op_repl_snapshot sp(snap, f.src);
-	rs.attach(&sp, snap);
+	kick_pair kp;
+	kick_reader r(kp.conn);
+	cut_assert_equal_int(0, pthread_create(&r.th, NULL, &kick_reader::run, &r));
+	// attach() needs an op_repl_snapshot; the watcher is started by on_header on the socket of the connection given to attach
+	op_repl_snapshot sp(kp.conn, f.src);
+	rs.attach(&sp, kp.conn);
 	string why;
 	cut_assert_true(rs.on_header(capability(f), why));
-	cut_assert_true(wait_until([&]() { return !snap->is_available(); }, 5000));
+	const bool ended = wait_until([&]() { return __atomic_load_n(&r.done, __ATOMIC_SEQ_CST) != 0; }, 5000);
+	if (!ended) {
+		shutdown(kp.peer, SHUT_RDWR);	// unblock the reader so the test fails instead of hanging
+	}
+	pthread_join(r.th, NULL);
+	cut_assert_true(ended);
+	rs.transfer_done();
+	kp.conn->close();
 	rs.end();
+}
+// The serve of a small snapshot ends before the reader's first request: the reader's failure does not end the transfer (the
+// snapshot socket is not shut down) and, the files being in, the rebuild goes on serially.
+void test_rebuild_seed_an_unattached_end_leaves_the_transfer_alone() {
+	fixture f;
+	fixture_open(f, true);
+	write_keys(f, 0, 20);
+	fake_server srv(f.src);
+	srv.tamper = [](int, const string&, const string&) -> string { return "SERVER_ERROR seed_unknown\r\n"; };
+	seed_log lg;
+	rebuild_seed rs(seed_params(f, srv, lg));
+	kick_pair kp;
+	kick_reader r(kp.conn);
+	cut_assert_equal_int(0, pthread_create(&r.th, NULL, &kick_reader::run, &r));
+	op_repl_snapshot sp(kp.conn, f.src);
+	rs.attach(&sp, kp.conn);
+	string why;
+	cut_assert_true(rs.on_header(capability(f), why));
+	cut_assert_true(wait_until([&]() { return rs.spool()->failed(); }, 5000));
+	usleep(500000);		// several polls of the watcher
+	const bool kicked = __atomic_load_n(&r.done, __ATOMIC_SEQ_CST) != 0;
+	string reason;
+	const bool failed = rs.reader_failed(reason);
+	shutdown(kp.peer, SHUT_RDWR);	// ends the reading thread
+	pthread_join(r.th, NULL);
+	cut_assert_false(kicked);
+	cut_assert_false(failed);
+	rs.transfer_done();
+	cut_assert_false(rs.concurrent());
+	cut_assert_true(rs.spool() == NULL);
+	cut_assert_false(lg.active);
+	cut_assert_equal_int(-1, access(spool_dir, F_OK));
+	rs.note_aborted("x");
+	cut_assert_true(lg.aborted.empty());
+	kp.conn->close();
 }
 // }}}
 

@@ -289,7 +289,7 @@ struct replay_result {
 };
 
 // The watcher of a transfer: a thread that asks `failed` every `poll_ms` and, the first time it answers true, calls `on_fail`
-// once (the standby closes the snapshot connection, which ends a read blocked on a throttled stream) and ends. stop() ends and
+// once (the standby shuts down the snapshot socket through a socket_kick, which ends a read blocked on a throttled stream) and ends. stop() ends and
 // joins it without calling on_fail; it is safe to call twice and from the destructor.
 class reader_watch {
 public:
@@ -311,6 +311,28 @@ private:
 	reader_watch& operator=(const reader_watch&);
 };
 
+class seed_wal_spool;
+// Whether the reader's state must end the snapshot transfer: it failed, other than by ending unattached.
+bool reader_ends_transfer(const seed_wal_spool& sp);
+
+// How the watcher ends a read blocked on the snapshot stream without touching the receiving connection: a duplicate of the
+// connection's socket, taken before the watcher starts, that fire() only shuts down. A shutdown acts on the socket, not on
+// a descriptor, so the receiver's read (or write) returns at once, and the receiver alone keeps its connection, its buffers
+// and its close. The duplicate is closed by the destructor, which the owner runs after the watcher is joined: while the
+// watcher can fire, the descriptor it shuts down stays open and its number cannot be handed to another socket.
+class socket_kick {
+public:
+	explicit socket_kick(int sock);						// sock < 0 or a failed dup: valid() is false and fire() does nothing
+	explicit socket_kick(const shared_connection& c);	// the socket of an open TCP connection (other kinds: not valid)
+	~socket_kick();
+	bool valid() const { return this->_fd >= 0; }
+	void fire() const;
+private:
+	int		_fd;
+	socket_kick(const socket_kick&);
+	socket_kick& operator=(const socket_kick&);
+};
+
 class seed_wal_spool {
 public:
 	seed_wal_spool(const config& cfg, connection_factory factory);
@@ -325,6 +347,10 @@ public:
 	void cleanup();
 
 	bool failed() const;
+	// The source's serve was gone before the reader ever attached: failed with seed_unknown to a request naming the token,
+	// and no slice was ever served (a small snapshot is sent before the reader's first request). Nothing was spooled, so
+	// the caller drops the reader and goes on with the serial seed. Every other failure answers false (fail closed).
+	bool ended_unattached() const;
 	string reason() const;
 	bool running() const;
 	spool_stats snapshot() const;

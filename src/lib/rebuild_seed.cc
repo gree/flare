@@ -60,7 +60,7 @@ void rebuild_seed::attach(op_repl_snapshot* sp, shared_connection snapshot_conn)
 		return;
 	}
 	this->_token = seed_spool::make_token();
-	this->_snapshot_conn = snapshot_conn;
+	this->_kick.reset(new seed_spool::socket_kick(snapshot_conn));
 	sp->set_seed_offer(this->_token);
 	sp->set_header_hook([this](const op_repl_snapshot::seed_header& h, string& why) -> bool { return this->on_header(h, why); });
 	// the precheck of space before the first byte (§2.4 rule 1): the first slices have measured the WAL rate
@@ -138,10 +138,10 @@ bool rebuild_seed::on_header(const op_repl_snapshot::seed_header& h, string& why
 		return false;
 	}
 	this->_concurrent = true;
-	if (this->_snapshot_conn) {
+	if (this->_kick && this->_kick->valid()) {
 		seed_spool::seed_wal_spool* spool = this->_spool.get();
-		shared_connection c = this->_snapshot_conn;
-		this->_watch.reset(new seed_spool::reader_watch([spool]() { return spool->failed(); }, [c]() { c->close(); }));
+		std::shared_ptr<seed_spool::socket_kick> k = this->_kick;
+		this->_watch.reset(new seed_spool::reader_watch([spool]() { return spool->failed(); }, [k]() { k->fire(); }));
 		if (!this->_watch->start()) {
 			this->_watch.reset();
 		}
@@ -190,11 +190,13 @@ bool rebuild_seed::checkpoint_matches(const string& staged_epoch, const string& 
 	return !this->_spool || this->_spool->checkpoint_matches(staged_epoch, staged_master_id);
 }
 
+// joins the watcher, then closes the duplicate: the receiver's close is then the socket's last
 void rebuild_seed::_stop_watch() {
 	if (this->_watch) {
 		this->_watch->stop();
 		this->_watch.reset();
 	}
+	this->_kick.reset();
 }
 
 void rebuild_seed::transfer_done() {

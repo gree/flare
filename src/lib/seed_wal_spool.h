@@ -289,7 +289,7 @@ struct replay_result {
 };
 
 // The watcher of a transfer: a thread that asks `failed` every `poll_ms` and, the first time it answers true, calls `on_fail`
-// once (the standby closes the snapshot connection, which ends a read blocked on a throttled stream) and ends. stop() ends and
+// once (the standby shuts down the snapshot socket through a socket_kick, which ends a read blocked on a throttled stream) and ends. stop() ends and
 // joins it without calling on_fail; it is safe to call twice and from the destructor.
 class reader_watch {
 public:
@@ -309,6 +309,24 @@ private:
 	int						_fired;
 	reader_watch(const reader_watch&);
 	reader_watch& operator=(const reader_watch&);
+};
+
+// How the watcher ends a read blocked on the snapshot stream without touching the receiving connection: a duplicate of the
+// connection's socket, taken before the watcher starts, that fire() only shuts down. A shutdown acts on the socket, not on
+// a descriptor, so the receiver's read (or write) returns at once, and the receiver alone keeps its connection, its buffers
+// and its close. The duplicate is closed by the destructor, which the owner runs after the watcher is joined: while the
+// watcher can fire, the descriptor it shuts down stays open and its number cannot be handed to another socket.
+class socket_kick {
+public:
+	explicit socket_kick(int sock);						// sock < 0 or a failed dup: valid() is false and fire() does nothing
+	explicit socket_kick(const shared_connection& c);	// the socket of an open TCP connection (other kinds: not valid)
+	~socket_kick();
+	bool valid() const { return this->_fd >= 0; }
+	void fire() const;
+private:
+	int		_fd;
+	socket_kick(const socket_kick&);
+	socket_kick& operator=(const socket_kick&);
 };
 
 class seed_wal_spool {

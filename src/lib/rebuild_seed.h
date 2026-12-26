@@ -78,8 +78,9 @@ public:
 	explicit rebuild_seed(const params& p);
 	~rebuild_seed();
 
-	// The offer on the request and the hooks on the header and the first file. `snapshot_conn` is closed by the watcher
-	// when the reader fails, which ends a transfer blocked on a throttled stream at once.
+	// The offer on the request and the hooks on the header and the first file. The watcher shuts `snapshot_conn`'s socket
+	// down (through a socket_kick taken here) when the reader fails, which ends a transfer blocked on a throttled stream at
+	// once; the connection itself stays the receiver's, who closes it after transfer_done().
 	void attach(op_repl_snapshot* sp, shared_connection snapshot_conn);
 	// The hooks attach() binds (public so a test drives them without a transfer): the header (capability, reader start),
 	// the first file (space precheck), the progress (bytes received so far).
@@ -121,7 +122,7 @@ private:
 	uint64_t							_behind_since_ms;
 	string								_refused;
 	string								_aborted;
-	shared_connection					_snapshot_conn;
+	std::shared_ptr<seed_spool::socket_kick>	_kick;
 	std::unique_ptr<seed_spool::seed_wal_spool>	_spool;
 	std::unique_ptr<seed_spool::reader_watch>	_watch;
 	rebuild_seed(const rebuild_seed&);

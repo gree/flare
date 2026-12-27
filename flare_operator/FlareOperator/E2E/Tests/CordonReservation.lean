@@ -444,7 +444,10 @@ def e3 (c : Ctx) : IO TestResult := do
     let held ← waitForCondition "the record is held" 240 do
       return containsSubstr (← rsvRecords c) "\"held\""
     if !held then fails := fails ++ ["the reservation did not time out into `held`"]
-    if !(← rsvPods c).isEmpty then fails := fails ++ ["the reservation pod was not deleted at the timeout"]
+    -- the operator writes `held` first and deletes the pod after it in the same pass (and the pod takes its grace
+    -- period): the pod is waited for, not read once right after `held` (CI 52075398990: E10 read it in between)
+    if !(← waitForCondition "the reservation pod is deleted after the timeout" 60 (return (← rsvPods c).isEmpty)) then
+      fails := fails ++ ["the reservation pod was not deleted at the timeout"]
     if (← eventCount c "FlareCordonReservationTimeout") == 0 then fails := fails ++ ["no FlareCordonReservationTimeout event"]
     let metrics ← operatorLogs c
     if !containsSubstr metrics "NODE RESERVE" then fails := fails ++ ["no NODE RESERVE log line"]
@@ -613,7 +616,10 @@ def e10 (c : Ctx) : IO TestResult := do
       return containsSubstr (← rsvRecords c) "\"held\""
     if !held then fails := fails ++ ["the reservation did not time out although the CA ignores it"]
     if (← caState.get).releasedTotal != 0 then fails := fails ++ ["the CA added a node for a pod below its cutoff"]
-    if !(← rsvPods c).isEmpty then fails := fails ++ ["the reservation pod was not deleted at the timeout"]
+    -- the operator writes `held` first and deletes the pod after it in the same pass (and the pod takes its grace
+    -- period): the pod is waited for, not read once right after `held` (CI 52075398990: E10 read it in between)
+    if !(← waitForCondition "the reservation pod is deleted after the timeout" 60 (return (← rsvPods c).isEmpty)) then
+      fails := fails ++ ["the reservation pod was not deleted at the timeout"]
     return result fails
 
 /-! ## E11 cap: two cordoned nodes, E12 CR deleted -/

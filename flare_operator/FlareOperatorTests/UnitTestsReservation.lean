@@ -560,6 +560,14 @@ def results : List (String × Bool) := Id.run do
               && (roomUnconfirmed pb (some (some (rp "Running" "n8")))).isSome
               && (roomUnconfirmed { pb with rsvUid := "" } okRead).isSome
               && (roomUnconfirmed { pb with phase := .waiting } okRead).isSome)]
+  -- ── point 1 is not skipped: room found while R is still requested / waiting does not start the move (E14) ──
+  let wb : Reservation := { b with moveId := "" }
+  r := r ++ [("reserve point 1: R requested or waiting (no move linked) -> the move does not start, whatever room the planner found",
+              (startWaitsForBind { wb with phase := .requested }).isSome && (startWaitsForBind { wb with phase := .waiting }).isSome)]
+  r := r ++ [("reserve point 1: R bound (point 1 runs next), held / gone (planned as before) or already linked to a move -> not held back",
+              (startWaitsForBind { wb with phase := .bound }).isNone && (startWaitsForBind { wb with phase := .held }).isNone
+              && (startWaitsForBind { wb with phase := .gone }).isNone
+              && (startWaitsForBind { wb with phase := .waiting, moveId := "mv1" }).isNone)]
   -- the negative case: LIST failed, R gone, the placement on the bound node is possible -> the old pod is kept
   let placementPossible : Option String := none
   let holdOf := fun (rd : Option (Option RsvPod)) =>

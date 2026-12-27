@@ -328,6 +328,38 @@ def rsvPods (c : Ctx) : IO (List String) := do
   | .ok o => return (o.splitOn "\n").filter (· != "")
   | .error _ => return []
 
+/-- The reservation pods as LISTed; a failed LIST is `.error` (not measured), never read as "no pod". -/
+def rsvPodsRead (c : Ctx) : IO (Except String (List String)) := do
+  match ← kubectl ["get", "pods", "-n", c.cfg.«namespace», "-l", "flare.gree.net/reservation", "-o",
+      "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"] with
+  | .ok o => return .ok ((o.splitOn "\n").filter (· != ""))
+  | .error e => return .error e
+
+/-- A LIST read as "the reservation pod is deleted": only a LIST that succeeded with no pod; a failed LIST is not. -/
+def rsvListDeleted : Except String (List String) → Bool
+  | .ok [] => true
+  | _ => false
+
+-- the three readings, checked when this file is built: succeeded and empty / succeeded with a pod / failed
+example : rsvListDeleted (.ok []) = true := rfl
+example : rsvListDeleted (.ok ["rsv-e10-rsv-1"]) = false := rfl
+example : rsvListDeleted (.error "the server is unavailable") = false := rfl
+
+/-- Waits up to `secs` for a LIST that succeeds AND has no reservation pod (only that counts as deleted); a failed
+    LIST is retried. none = deleted; some = why not: the pod still there, or (the last LIST failed) not measured.
+    The operator writes `held` first and deletes the pod after it in the same pass, and the pod takes its grace period,
+    so the pod is waited for, not read once right after `held` (CI 52075398990: E10 read it in between). -/
+def waitRsvPodsGone (c : Ctx) (secs : Nat) : IO (Option String) := do
+  let last ← IO.mkRef (Except.error "no LIST was made" : Except String (List String))
+  let gone ← waitForCondition "the reservation pod is deleted after the timeout" secs do
+    let r ← rsvPodsRead c
+    last.set r
+    return rsvListDeleted r
+  if gone then return none
+  match ← last.get with
+  | .ok l => return some s!"the reservation pod was not deleted at the timeout (still listed: {String.intercalate ", " l})"
+  | .error e => return some s!"UNMEASURED: the deletion of the reservation pod could not be confirmed (the last LIST failed: {e})"
+
 def rsvRecords (c : Ctx) : IO String := do
   match ← kubectl ["get", "flarecluster", c.cfg.name, "-n", c.cfg.«namespace», "-o", "jsonpath={.status.nodeMoves.reservations}"] with
   | .ok o => return o
@@ -444,7 +476,7 @@ def e3 (c : Ctx) : IO TestResult := do
     let held ← waitForCondition "the record is held" 240 do
       return containsSubstr (← rsvRecords c) "\"held\""
     if !held then fails := fails ++ ["the reservation did not time out into `held`"]
-    if !(← rsvPods c).isEmpty then fails := fails ++ ["the reservation pod was not deleted at the timeout"]
+    if let some why ← waitRsvPodsGone c 60 then fails := fails ++ [why]
     if (← eventCount c "FlareCordonReservationTimeout") == 0 then fails := fails ++ ["no FlareCordonReservationTimeout event"]
     let metrics ← operatorLogs c
     if !containsSubstr metrics "NODE RESERVE" then fails := fails ++ ["no NODE RESERVE log line"]
@@ -613,7 +645,7 @@ def e10 (c : Ctx) : IO TestResult := do
       return containsSubstr (← rsvRecords c) "\"held\""
     if !held then fails := fails ++ ["the reservation did not time out although the CA ignores it"]
     if (← caState.get).releasedTotal != 0 then fails := fails ++ ["the CA added a node for a pod below its cutoff"]
-    if !(← rsvPods c).isEmpty then fails := fails ++ ["the reservation pod was not deleted at the timeout"]
+    if let some why ← waitRsvPodsGone c 60 then fails := fails ++ [why]
     return result fails
 
 /-! ## E11 cap: two cordoned nodes, E12 CR deleted -/

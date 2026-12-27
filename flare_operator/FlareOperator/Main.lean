@@ -967,7 +967,10 @@ private def runNodeMoves (crName ns : String) (stateRef : IO.Ref FlareClusterSta
             | some note => pure { plan0 with choice := .blocked s!"{w}; {note}" }
             | none => pure plan0
           | _, some r =>
-            if r.phase == .bound && r.moveId.isEmpty then
+            if let some why := CordonReservation.startWaitsForBind r then
+              -- point 1 runs against the bound node: room found meanwhile does not start the move before that
+              pure { plan0 with choice := .blocked s!"{why}; the old pod stays" }
+            else if r.phase == .bound && r.moveId.isEmpty then
               -- P1: before `pending` the room is confirmed by a read of THIS pass (UID, Running, not terminating, bound node)
               match CordonReservation.roomUnconfirmed r (rsvRead r) with
               | some why =>

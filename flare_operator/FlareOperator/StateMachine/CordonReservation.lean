@@ -610,6 +610,15 @@ def roomUnconfirmed (r : Reservation) (read : Option (Option RsvPod)) : Option S
       else if p.node != r.boundNode then some s!"reservation pod {r.podName} runs on {p.node}, not on {r.boundNode}"
       else none
 
+/-- Point 1 is not skipped: a pod whose reservation is still `requested` / `waiting` (no move linked, no room bound) does
+    not start its move although the planner meanwhile finds room (often the node the autoscaler added for `R`, before
+    `R` is bound to it). It starts once `R` is bound and point 1 has passed; a record that times out is `held`, and the
+    move is planned as before. none = the reservation does not hold the start back; some = why the old pod stays. -/
+def startWaitsForBind (r : Reservation) : Option String :=
+  if r.moveId.isEmpty && (r.phase == .requested || r.phase == .waiting) then
+    some s!"capacity reservation {r.podName} is {r.phase}: the move starts once it is bound and the placement of the recreated pod is checked"
+  else none
+
 private def lostPod (p : RsvPod) : Bool := p.terminating || p.phase == "Succeeded" || p.phase == "Failed"
 
 private def movePast (o : RsvObs) : Bool :=

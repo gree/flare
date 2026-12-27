@@ -358,7 +358,9 @@ at `released`), and `P'` is added**.
   `FlareCordonMovePlacementUnverified` (Warning, once per pod and reason, naming the constraint), metric
   `flare_operator_cordon_move_placement_unverified`, log line. It is never released on the argument "R fits".
   The check runs at **two points**: (1) **before `pending`** (the move does not start when `P'` could not be placed on
-  `N`), and (2) **right before `released`**, in `released`'s guard, with a **fresh read** of the template and revision
+  `N`; while `R` is still `requested` / `waiting` the move does not start either, even when room appears meanwhile —
+  typically the node the autoscaler added for `R`, before `R` is bound to it — so point 1 is never skipped; a record
+  that times out is `held` and the move is planned as before), and (2) **right before `released`**, in `released`'s guard, with a **fresh read** of the template and revision
   (the template may have changed while `R` waited or the move ran; a result computed at point 1 is never reused at
   point 2). `unverified` at either point keeps the old pod; at point 2 the move is held in its pre-`released` state (it
   is not cancelled by `unverified` alone, and `R` stays until the move is cancelled or the template is readable

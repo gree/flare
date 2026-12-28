@@ -30,7 +30,8 @@
  *
  *	A master that does not answer the offer with the capability (an old master) leaves concurrent() false and the
  *	rebuild is the serial one it always was. So does a concurrent seed that cannot start (no room for the spool, the
- *	reader cannot be started) or whose serve ended before the reader attached: the attempt goes on serially. Every way out of an attempt removes the spool (the destructor does, and so
+ *	reader cannot be started) or whose serve ended before the reader attached: the attempt goes on serially. A master that
+ *	refuses the offer for lack of space ("busy space") ends the attempt; the next ones offer no token (params.memory). Every way out of an attempt removes the spool (the destructor does, and so
  *	does end()); the live copy is never touched by this class.
  */
 #ifndef	REBUILD_SEED_H
@@ -72,8 +73,9 @@ public:
 		// every number the reader has changed (the node's stats); may be empty
 		std::function<void(bool active, uint64_t spool_bytes, uint64_t lag_s)>	publish;
 		std::function<void(const string& reason)>	aborted;		// seed_aborted_total{reason}: once per attempt
+		storage_rocksdb*	memory;		// where a "busy space" refusal is kept across attempts (NULL = nowhere)
 		params(): offer(true), cap_bytes(0), floor_bytes(1ULL << 30), max_lag_ms(120000), max_bps(64ULL << 20), replay_max_ms(1800000),
-			snapshot_bytes_per_second(0) {}
+			snapshot_bytes_per_second(0), memory(NULL) {}
 	};
 
 	explicit rebuild_seed(const params& p);
@@ -98,7 +100,8 @@ public:
 	// S4: the staged checkpoint belongs to the history the reader follows.
 	bool checkpoint_matches(const string& staged_epoch, const string& staged_master_id) const;
 	// The transfer is over: stop the watcher (the reader goes on, unless it ended unattached: then it is dropped).
-	void transfer_done();
+	// busy_space = the source refused the offer for lack of space (op_repl_snapshot::is_busy_space).
+	void transfer_done(bool busy_space = false);
 	// Replay rounds onto `stg` until it holds everything the reader had; the reader is stopped when this returns
 	// converged. `stop` is asked between rounds. A reader that turns out to have ended unattached is dropped and the
 	// result is converged with concurrent() false: `stg` is still the checkpoint.

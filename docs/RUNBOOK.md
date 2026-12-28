@@ -1516,6 +1516,10 @@ catch-up to L1, the verify, the seal and the switch (docs/design-concurrent-seed
   (`flare_node_seed_reader_lag_seconds`); an attempt that ends without a proven handoff is counted
   `seed_aborted_total.<reason>` (`flare_node_seed_aborted_total{reason}`) with the reasons of the table above (the replay
   reasons are the standby's `seed_spool_replay` ones: `spool_corrupt`, `seam_gap`, `apply:*`).
+* a master without room for the concurrent seed's serve (`busy space`; the master logs `snapshot serve refused (busy,
+  space)`): the node logs `the concurrent seed is given up: the source has no room for it`, counts
+  `seed_aborted_total.source_no_space`, and the next attempts are the serial rebuild (no seed token) until a
+  reconstruction completes or the source changes. No action is needed.
 * options (dynamic, every node): `seed-concurrent-wal = auto|off`, `seed-wal-spool-max-bytes` (0 = auto: min(free - files - 1 GiB,
   25 % of the device, 256 GiB); a RAM-backed data dir: a tenth of the memory room), `seed-spool-max-lag-s` (120),
   `seed-wal-reader-max-bps` (64 MiB/s).

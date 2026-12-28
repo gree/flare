@@ -188,6 +188,13 @@ int handler_reconstruction::run() {
 			result = this->_run_once();
 		}
 		if (result == 0) {
+#ifdef HAVE_LIBROCKSDB
+			// a later rebuild offers the concurrent seed again (the room may have changed)
+			storage_rocksdb* srdb = dynamic_cast<storage_rocksdb*>(this->_storage);
+			if (srdb != NULL) {
+				srdb->clear_seed_space_refusal();
+			}
+#endif
 			if (stats_object != NULL) {
 				stats_object->reconstruction_succeeded_from(this->_reconstruction_id, string(source));
 			}
@@ -1463,6 +1470,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 			shared_connection cs(bounded_connection(host, port));
 			bool received = false;
 			bool busy = false;
+			bool busy_space = false;
 			uint64_t cp_seq = 0;
 			int64_t cp_count = -1;
 			string cp_master_id;
@@ -1486,16 +1494,18 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 					rp.factory = [host, port]() { return bounded_connection(host, port); };
 					rp.publish = [rdb](bool active, uint64_t bytes, uint64_t lag) { rdb->note_seed_receive(active, bytes, lag); };
 					rp.aborted = [rdb](const string& r) { rdb->note_seed_aborted(r); };
+					rp.memory = rdb;
 					seed.reset(new rebuild_seed(rp));
 					seed->attach(sp, cs);
 				}
 				received = sp->run_client() == 0;
 				busy = sp->is_busy();
+				busy_space = sp->is_busy_space();
 				cp_seq = sp->get_received_seq();
 				cp_count = sp->get_received_count();
 				cp_master_id = sp->get_received_master_id();
 				delete sp;
-				seed->transfer_done();
+				seed->transfer_done(busy_space);
 			}
 			// a failed transfer that the seed named (the reader failed, or its header check refused): the attempt ends with that
 			// reason; the serial dump is not the answer to it (the next attempt takes a new checkpoint)
@@ -1557,7 +1567,8 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				}
 			}
 			if (!why.empty()) {
-				abandon::now(rdb, stg, attempt, busy ? "the source is serving another snapshot (busy): waiting, no dump instead" : why);
+				abandon::now(rdb, stg, attempt, busy_space ? "the source has no room for a concurrent seed (busy space): the next attempt is the serial rebuild"
+					: busy ? "the source is serving another snapshot (busy): waiting, no dump instead" : why);
 				const bool seed_refusal = !seed_why.empty();
 				seed.reset();
 				if (busy || seed_refusal || rdb->get_rebuild_blocked() == "no_space") {

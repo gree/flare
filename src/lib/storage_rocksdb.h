@@ -422,6 +422,10 @@ protected:
 	// resumes it (rebuild_resume) when a slot is free; in_flight = a staged
 	// copy, catch-up or switch is running right now
 	bool _rebuild_parked = false;
+	// the source that refused a concurrent seed for lack of space (note_seed_space_refusal)
+	bool _seed_space_refused = false;
+	string _seed_space_master_id;
+	string _seed_space_epoch;
 	discard_grant_slot _discard_grant;
 	uint64_t _rebuild_attempt = 0;
 	bool _awaiting_verdict = false;
@@ -827,6 +831,9 @@ public:
 	// running) + S_cp, floor = rocksdb-rebuild-reserve-bytes (0 when unset). false = busy, reason "space" (the serve is
 	// not registered as admitted; the caller removes its checkpoint).
 	bool snapshot_serve_admit_space(const string& cp_path, uint64_t cp_bytes, string& why);
+	// The same admission BEFORE the checkpoint, on an estimate of its size, so that a serve that is refused changes
+	// nothing on the source (CreateCheckpoint flushes the memtables). false = busy, reason "space".
+	bool snapshot_serve_admit_estimate(int cls, string& why);
 	// the whole-serve pin (old receiver, attach-pin off): counted, timed, balanced by serve_pin_drop. 0 = pinned
 	int serve_pin_take(uint64_t& started_ms);
 	void serve_pin_drop(uint64_t started_ms);
@@ -1713,6 +1720,14 @@ public:
 	void get_seed_receive_stats(seed_receive_stats& out);
 	void note_seed_receive(bool active, uint64_t spool_bytes, uint64_t lag_s);
 	void note_seed_aborted(const std::string& reason);
+	// The source refused this node's concurrent seed for lack of space ("busy space"): while the source is the same
+	// history (master_id, epoch), the next rebuild attempts offer no seed token (the serial rebuild; the source serves
+	// it under its whole-serve pin, with no space admission). Held in memory: it outlives attempts, a park and the
+	// handler; cleared by a completed reconstruction and by another source.
+	void note_seed_space_refusal(const std::string& master_id, const std::string& epoch);
+	// false = refused before by this very source. Another source clears the record.
+	bool seed_offer_allowed(const std::string& master_id, const std::string& epoch);
+	void clear_seed_space_refusal();
 	void set_rebuild_in_flight(bool b);
 	bool is_rebuild_in_flight();
 	// peaks: start a measurement window, sample (at most once a second unless

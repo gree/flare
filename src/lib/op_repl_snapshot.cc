@@ -68,6 +68,7 @@ op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
 		_received_seq(0),
 		_received_count(-1),
 		_busy(false),
+		_busy_space(false),
 		_capture(false),
 		_want_ext_header(false),
 		_seed_token_bad(false),
@@ -312,6 +313,17 @@ int op_repl_snapshot::_run_server() {
 		}
 	} else if (pin.hold_whole() < 0) {
 		return this->_send_result(result_server_error, "pin_failed");
+	}
+	if (attach) {
+		// the space admission on an estimate, before the checkpoint: a refused serve must not flush the memtables, which
+		// grows what the receiver's serial attempt has to fit (design-concurrent-seed.md §4.2). The exact admission
+		// after the checkpoint stays.
+		string why;
+		if (!rdb->snapshot_serve_admit_estimate(ext ? storage_rocksdb::serve_external : storage_rocksdb::serve_in_cluster, why)) {
+			log_warning("snapshot serve refused (busy, space): %s", why.c_str());
+			pin.release();
+			return this->_send_result(result_server_error, "busy space");
+		}
 	}
 	const int cr = rdb->create_snapshot_checkpoint(cp_path, cp_seq, ext ? storage_rocksdb::serve_external : storage_rocksdb::serve_in_cluster, !attach);
 	if (cr < 0) {
@@ -720,7 +732,9 @@ int op_repl_snapshot::_run_client() {
 	int n = util::next_word(p, q, sizeof(q));
 	if (strcmp(q, "SNAPSHOT") != 0) {
 		// "SERVER_ERROR busy": the source is serving another snapshot
+		// "SERVER_ERROR busy space": it has no room for a concurrent seed's serve (_run_server, design §4.2)
 		this->_busy = strcmp(q, "SERVER_ERROR") == 0 && strstr(p, "busy") != NULL;
+		this->_busy_space = this->_busy && strstr(p, "busy space") != NULL;
 		log_warning("peer declined snapshot (reply=%s)%s", p, this->_busy ? " — busy: wait and retry" : "");
 		this->_fail_cause = string("the source declined: ") + p;
 		delete[] p;

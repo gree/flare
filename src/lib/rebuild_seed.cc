@@ -59,6 +59,10 @@ void rebuild_seed::attach(op_repl_snapshot* sp, shared_connection snapshot_conn)
 		log_notice("seed: seed-concurrent-wal = off: the serial rebuild", 0);
 		return;
 	}
+	if (this->_p.memory != NULL && !this->_p.memory->seed_offer_allowed(this->_p.master_id, this->_p.epoch)) {
+		log_notice("seed: this source had no room for a concurrent seed (busy space): no seed token, the serial rebuild", 0);
+		return;
+	}
 	this->_token = seed_spool::make_token();
 	this->_kick.reset(new seed_spool::socket_kick(snapshot_conn));
 	sp->set_seed_offer(this->_token);
@@ -215,8 +219,12 @@ void rebuild_seed::_stop_watch() {
 	this->_kick.reset();
 }
 
-void rebuild_seed::transfer_done() {
+void rebuild_seed::transfer_done(bool busy_space) {
 	this->_stop_watch();
+	// only an attempt that offered: the refusal answers the token
+	if (busy_space && !this->_token.empty() && this->_p.memory != NULL) {
+		this->_p.memory->note_seed_space_refusal(this->_p.master_id, this->_p.epoch);
+	}
 	if (this->_spool && this->_spool->ended_unattached()) {
 		this->_serial("the source's serve ended before the WAL reader attached");
 	}

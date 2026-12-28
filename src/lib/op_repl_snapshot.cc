@@ -314,6 +314,17 @@ int op_repl_snapshot::_run_server() {
 	} else if (pin.hold_whole() < 0) {
 		return this->_send_result(result_server_error, "pin_failed");
 	}
+	if (attach) {
+		// the space admission on an estimate, before the checkpoint: a refused serve must not flush the memtables, which
+		// grows what the receiver's serial attempt has to fit (design-concurrent-seed.md §4.2). The exact admission
+		// after the checkpoint stays.
+		string why;
+		if (!rdb->snapshot_serve_admit_estimate(ext ? storage_rocksdb::serve_external : storage_rocksdb::serve_in_cluster, why)) {
+			log_warning("snapshot serve refused (busy, space): %s", why.c_str());
+			pin.release();
+			return this->_send_result(result_server_error, "busy space");
+		}
+	}
 	const int cr = rdb->create_snapshot_checkpoint(cp_path, cp_seq, ext ? storage_rocksdb::serve_external : storage_rocksdb::serve_in_cluster, !attach);
 	if (cr < 0) {
 		pin.release();

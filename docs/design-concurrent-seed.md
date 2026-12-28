@@ -216,6 +216,11 @@ The slot is a bool, `_snapshot_serving` (`storage_rocksdb.cc:3857-3863`, cleared
 rebuilds, and the rebuilds of two replicas of the same master still queue behind each other (their cost is bandwidth, which the
 sender's `bwlimit` already caps per serve; two in-cluster serves would double it, which is why the default stays 1).
 
+**A refused serve does not change the source.** `CreateCheckpoint` flushes the memtables, which grows what the receiver's next (serial) attempt has to fit. So an attach serve is first admitted on an
+estimate, before the checkpoint: `free ≥ floor + Σ (S_cp of the serves running) + E`, where `E` is the live SST bytes plus the live blob bytes plus the memtable bytes of all column families (values of 4 KiB and more are in blob files).
+If it does not fit, no checkpoint is made and the reply, the log line and the counters are those of the space refusal. A request with no free slot is not judged by the estimate: it is `busy`, as above. The exact admission
+above, on the checkpoint's size, still runs afterwards, for an estimate that was too low. An estimate that is too high (memtable arenas) refuses a serve that would have fitted: the rebuild then goes the serial way.
+
 **An in-cluster receiver refused for space goes back to the serial rebuild.** The space admission applies only to an attach serve (a request with the seed token), and waiting does not help on a small medium
 (a RAM-backed data directory where the checkpoint and the floor never fit): retrying with the token would fail forever. So on `SERVER_ERROR busy space` the in-cluster rebuild records the source
 (`master_id`, `epoch`), ends the attempt as for any `busy`, and its next attempts offer no token: the serial rebuild, which the master serves under the whole-serve pin with no space admission

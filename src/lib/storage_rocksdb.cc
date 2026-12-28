@@ -4210,7 +4210,54 @@ bool storage_rocksdb::snapshot_serve_admit_space(const string& cp_path, uint64_t
 }
 
 bool storage_rocksdb::snapshot_serve_admit_estimate(int cls, string& why) {
-	return true;
+	if (cls != serve_in_cluster && cls != serve_external) {
+		cls = serve_in_cluster;
+	}
+	// what the checkpoint would hold: the live SST and blob files of every family, plus the memtables it flushes.
+	// A property that cannot be read counts as 0: the admission after the checkpoint is the exact one.
+	static const char* const props[] = {
+		"rocksdb.live-sst-files-size", "rocksdb.live-blob-file-size", "rocksdb.cur-size-all-mem-tables",
+	};
+	uint64_t estimate = 0;
+	pthread_rwlock_rdlock(&this->_mutex_wholelock);
+	for (size_t i = 0; this->_db != NULL && i < sizeof(props) / sizeof(props[0]); i++) {
+		uint64_t v = 0;
+		if (this->_db->GetAggregatedIntProperty(props[i], &v)) {
+			estimate += v;
+		}
+	}
+	pthread_rwlock_unlock(&this->_mutex_wholelock);
+	const int64_t avail = this->rebuild_space_available();
+	const int64_t reserve = this->_rebuild_reserve_bytes;
+	const uint64_t floor = reserve > 0 ? static_cast<uint64_t>(reserve) : 0;
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	uint64_t others = 0;
+	int in_class = 0;
+	bool whole = false;
+	for (std::map<string, serve_entry>::const_iterator i = this->_serves.begin(); i != this->_serves.end(); ++i) {
+		others += i->second.bytes;
+		whole = whole || i->second.whole;
+		if (i->second.cls == cls) {
+			in_class++;
+		}
+	}
+	// a request with no free slot is create_snapshot_checkpoint's "busy" (wait and offer again), not "space"
+	const bool no_slot = whole || in_class >= this->_serve_slots_cap[cls];
+	const uint64_t need = floor + others + estimate;
+	const bool ok = no_slot || (avail >= 0 && static_cast<uint64_t>(avail) >= need && need >= estimate);
+	if (!ok) {
+		this->_serve_space_busy++;
+		this->_serve_slot_busy[cls]++;
+	}
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	if (!ok) {
+		char b[256];
+		snprintf(b, sizeof(b), "free=%lld need=%llu (floor=%llu + serving=%llu + estimate=%llu), before the checkpoint",
+			(long long)avail, (unsigned long long)need, (unsigned long long)floor, (unsigned long long)others,
+			(unsigned long long)estimate);
+		why = b;
+	}
+	return ok;
 }
 
 void storage_rocksdb::set_snapshot_serve_slots(int in_cluster, int external) {

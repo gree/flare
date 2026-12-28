@@ -37,6 +37,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -52,6 +53,20 @@ namespace flare {
 typedef class connection_tcp connection_tcp;
 typedef boost::shared_ptr<connection_tcp> shared_connection_tcp;
 
+// orders shutdown_both() (any thread) against the release of the descriptor
+// number by the owning thread; a leaf lock, never held over I/O or close()
+class connection_tcp_sock_mutex {
+public:
+	connection_tcp_sock_mutex() { pthread_mutex_init(&this->_mu, NULL); };
+	~connection_tcp_sock_mutex() { pthread_mutex_destroy(&this->_mu); };
+	void lock() { pthread_mutex_lock(&this->_mu); };
+	void unlock() { pthread_mutex_unlock(&this->_mu); };
+private:
+	pthread_mutex_t		_mu;
+	connection_tcp_sock_mutex(const connection_tcp_sock_mutex&);
+	connection_tcp_sock_mutex& operator=(const connection_tcp_sock_mutex&);
+};
+
 /**
  *	network connection class
  */
@@ -64,6 +79,7 @@ protected:
 	int									_port;
 	string							_path;
 	int									_sock;
+	connection_tcp_sock_mutex		_sock_mu;
 	int									_read_timeout;
 	int									_errno;
 	char*								_read_buf;
@@ -178,8 +194,16 @@ public:
 	bool sender_given_up() const { return this->_sender_given_up; };
 	void set_dial_label(const string& l) { this->_dial_label = l; };
 	const string& get_dial_label() const { return this->_dial_label; };
-	// wakes a thread blocked in read()/write() on this socket from another thread (the descriptor stays open until close())
-	void shutdown_both() { const int s = this->_sock; if (s >= 0) { this->_sys_shutdown(s); } };
+	// wakes a thread blocked in read()/write() on this socket from another thread (the descriptor stays open until close()).
+	// Safe against the owner's close(), its own on an I/O error included: the number is never one another socket may have
+	// taken (see _release_sock).
+	void shutdown_both() {
+		this->_sock_mu.lock();
+		if (this->_sock >= 0) {
+			this->_sys_shutdown(this->_sock);
+		}
+		this->_sock_mu.unlock();
+	};
 	void set_sender_given_up(bool v) { this->_sender_given_up = v; };
 	virtual int read(char** p, int expect_len, bool readline, bool& actual);
 	virtual int readline(char** p);
@@ -265,6 +289,7 @@ private:
 	void _stamp_request_arrival(uint64_t at_ms = 0);
 	static uint64_t _now_ms();
 	void _abort_close();
+	int _release_sock();
 	// off: offset of p in the buffer last returned by a socket read() (-1 = unknown)
 	int _add_read_buf(char* p, int len, int off = -1);
 	uint64_t _recv_ms_at(int off) const;

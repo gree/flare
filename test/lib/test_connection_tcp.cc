@@ -1013,6 +1013,58 @@ namespace test_connection_tcp
 	}
 	// }}}
 
+	// {{{ peek_closed() from another thread against the owner's close(): the owner calls close() after peek_closed() has
+	// read the number and before it uses it; if the number is released, an unrelated live socket takes it
+	class closed_during_peek_conn : public connection_tcp {
+	public:
+		pthread_t closer;
+		int close_done, number, peer;
+		bool started, released;
+		closed_during_peek_conn(int sock, const struct sockaddr_un& a): connection_tcp(sock, a), closer(), close_done(0), number(-1), peer(-1), started(false), released(false) { }
+		static void* run_close(void* p) {
+			closed_during_peek_conn* c = static_cast<closed_during_peek_conn*>(p);
+			c->close();
+			__atomic_store_n(&c->close_done, 1, __ATOMIC_SEQ_CST);
+			return NULL;
+		}
+	protected:
+		virtual ssize_t _sys_peek(int fd) {
+			this->started = pthread_create(&this->closer, NULL, &closed_during_peek_conn::run_close, this) == 0;
+			for (int i = 0; i < 300 && !__atomic_load_n(&this->close_done, __ATOMIC_SEQ_CST); i++) {
+				usleep(1000);
+			}
+			this->released = fcntl(fd, F_GETFD) < 0;
+			if (this->released && take_number(fd, this->peer)) {
+				this->number = fd;
+			}
+			return connection_tcp::_sys_peek(fd);
+		}
+	};
+
+	void test_peek_closed_looks_at_its_own_socket_while_the_owner_closes_it()
+	{
+		int sv[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		closed_during_peek_conn c(sv[0], addr);
+		::close(sv[1]);		// the peer is gone: the only right answer is "closed"
+		const bool closed = c.peek_closed();
+		cut_assert_true(c.started);
+		pthread_join(c.closer, NULL);
+		const bool released = c.released;
+		if (c.number >= 0) {
+			::close(c.number);
+			::close(c.peer);
+		}
+		cut_assert_true(closed, cut_message("peek_closed() looked at the unrelated socket that had taken the number"));
+		cut_assert_false(released, cut_message("close() released the number while peek_closed() held it"));
+		cut_assert_false(c.is_available());
+		cut_assert_true(c.peek_closed());
+	}
+	// }}}
+
 	void teardown()
 	{
 		delete stats_object;

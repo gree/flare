@@ -149,6 +149,8 @@ protected:
 	// read and used (close() and shutdown_both() run on different threads).
 	virtual int _sys_close(int fd) { return ::close(fd); };
 	virtual int _sys_shutdown(int fd) { return ::shutdown(fd, SHUT_RDWR); };
+	// one byte looked at without consuming it and without waiting (peek_closed)
+	virtual ssize_t _sys_peek(int fd) { char b; return ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT); };
 
 public:
 	static int read_timeout;												// msec, connections this process opens
@@ -203,6 +205,16 @@ public:
 			this->_sys_shutdown(this->_sock);
 		}
 		this->_sock_mu.unlock();
+	};
+	// true when this connection is closed, the peer closed its end or the socket is broken: nothing is consumed, nothing is
+	// waited for
+	bool peek_closed() {
+		const int sock = this->_sock;
+		if (sock < 0) {
+			return true;
+		}
+		const ssize_t n = this->_sys_peek(sock);
+		return n == 0 || (n < 0 && !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
 	};
 	void set_sender_given_up(bool v) { this->_sender_given_up = v; };
 	virtual int read(char** p, int expect_len, bool readline, bool& actual);

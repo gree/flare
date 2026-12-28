@@ -308,22 +308,7 @@ private:
 
 	// the peer closed its end (or the socket is broken): a read of one byte without waiting says so without consuming anything
 	static bool _peer_closed(const shared_connection_tcp& c) {
-		if (!c) {
-			return true;
-		}
-		const int sock = c->get_sock();
-		if (sock < 0) {
-			return true;
-		}
-		char b;
-		const ssize_t n = recv(sock, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-		if (n == 0) {
-			return true;
-		}
-		if (n < 0) {
-			return !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
-		}
-		return false;
+		return !c || c->peek_closed();
 	}
 
 	shared_dial_session _take_hold() {

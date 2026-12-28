@@ -215,7 +215,7 @@ void rebuild_seed::_stop_watch() {
 	this->_kick.reset();
 }
 
-void rebuild_seed::transfer_done() {
+void rebuild_seed::transfer_done(bool) {
 	this->_stop_watch();
 	if (this->_spool && this->_spool->ended_unattached()) {
 		this->_serial("the source's serve ended before the WAL reader attached");

@@ -95,6 +95,7 @@ protected:
 	uint64_t			_received_seq;
 	int64_t				_received_count;	// the live-key count the source stated for the checkpoint (-1 = none)
 	bool				_busy;		// the source answered busy (one serve at a time)
+	bool				_busy_space;	// ... "busy space": no room beside a concurrent seed's serve (design §4.2)
 	string				_received_master_id;
 	// checked between files and every kSpaceWatchBytes; false stops the transfer
 	boost::function<bool (string&)>	_space_watch;
@@ -136,6 +137,8 @@ public:
 	uint64_t get_received_seq() const { return this->_received_seq; };
 	int64_t get_received_count() const { return this->_received_count; };
 	bool is_busy() const { return this->_busy; };
+	// Also busy, and the reason is space: asking again with the seed token cannot help on a small medium.
+	bool is_busy_space() const { return this->_busy_space; };
 	const string& get_failure_cause() const { return this->_fail_cause; };
 	string get_received_master_id() const { return this->_received_master_id; };
 	static const uint64_t kSpaceWatchBytes = 64ULL << 20;

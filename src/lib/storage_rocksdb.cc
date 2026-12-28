@@ -1961,6 +1961,16 @@ void storage_rocksdb::note_seed_aborted(const std::string& reason) {
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 }
 
+void storage_rocksdb::note_seed_space_refusal(const std::string&, const std::string&) {
+}
+
+bool storage_rocksdb::seed_offer_allowed(const std::string&, const std::string&) {
+	return true;
+}
+
+void storage_rocksdb::clear_seed_space_refusal() {
+}
+
 void storage_rocksdb::set_rebuild_in_flight(bool b) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	this->_rebuild_in_flight = b;

@@ -1713,6 +1713,14 @@ public:
 	void get_seed_receive_stats(seed_receive_stats& out);
 	void note_seed_receive(bool active, uint64_t spool_bytes, uint64_t lag_s);
 	void note_seed_aborted(const std::string& reason);
+	// The source refused this node's concurrent seed for lack of space ("busy space"): while the source is the same
+	// history (master_id, epoch), the next rebuild attempts offer no seed token (the serial rebuild; the source serves
+	// it under its whole-serve pin, with no space admission). Held in memory: it outlives attempts, a park and the
+	// handler; cleared by a completed reconstruction and by another source.
+	void note_seed_space_refusal(const std::string& master_id, const std::string& epoch);
+	// false = refused before by this very source. Another source clears the record.
+	bool seed_offer_allowed(const std::string& master_id, const std::string& epoch);
+	void clear_seed_space_refusal();
 	void set_rebuild_in_flight(bool b);
 	bool is_rebuild_in_flight();
 	// peaks: start a measurement window, sample (at most once a second unless

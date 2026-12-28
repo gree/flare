@@ -3250,4 +3250,92 @@ void test_rebuild_seed_an_unattached_end_leaves_the_transfer_alone() {
 }
 // }}}
 
+// {{{ "busy space": the source has no room for a concurrent seed, so the rebuild goes back to the serial one
+// One in-cluster transfer as _staged_rebuild runs it (offer, request, reply, transfer_done), against a source that answers
+// `reply`. Returns the request the source got.
+string offered_transfer(fixture& f, fake_server& srv, const string& reply, const string& master_id, const string& epoch) {
+	shared_connection c(new connection_sstream(reply));
+	op_repl_snapshot sp(c, f.stg);
+	seed_log lg;
+	rebuild_seed::params p = seed_params(f, srv, lg);
+	p.master_id = master_id;
+	p.epoch = epoch;
+	p.memory = f.stg;
+	rebuild_seed rs(p);
+	rs.attach(&sp, c);
+	cut_assert_equal_int(-1, sp.run_client());
+	rs.transfer_done(sp.is_busy_space());
+	return static_cast<connection_sstream*>(c.get())->get_output();
+}
+
+bool offers_token(const string& request) {
+	return request.find(" seed ") != string::npos;
+}
+
+uint64_t refused_for_space(storage_rocksdb* s) {
+	storage_rocksdb::seed_receive_stats st;
+	s->get_seed_receive_stats(st);
+	return st.aborted["source_no_space"];
+}
+
+void test_busy_space_is_told_apart_from_busy() {
+	fixture f;
+	fixture_open(f, true);
+	{
+		shared_connection c(new connection_sstream("SERVER_ERROR busy space\r\n"));
+		op_repl_snapshot sp(c, f.stg);
+		cut_assert_equal_int(-1, sp.run_client());
+		cut_assert_true(sp.is_busy());
+		cut_assert_true(sp.is_busy_space());
+	}
+	{
+		shared_connection c(new connection_sstream("SERVER_ERROR busy\r\n"));
+		op_repl_snapshot sp(c, f.stg);
+		cut_assert_equal_int(-1, sp.run_client());
+		cut_assert_true(sp.is_busy());
+		cut_assert_false(sp.is_busy_space());
+	}
+}
+
+void test_rebuild_seed_busy_space_ends_the_offer_to_that_source() {
+	fixture f;
+	fixture_open(f, true);
+	fake_server srv(f.src);
+	cut_assert_true(offers_token(offered_transfer(f, srv, "SERVER_ERROR busy space\r\n", f.mid, f.epoch)));
+	cppcut_assert_equal(static_cast<uint64_t>(1), refused_for_space(f.stg));
+	// every later attempt at the same source is the serial one, whatever it is answered
+	cut_assert_false(offers_token(offered_transfer(f, srv, "SERVER_ERROR busy\r\n", f.mid, f.epoch)));
+	cut_assert_false(offers_token(offered_transfer(f, srv, "SERVER_ERROR busy\r\n", f.mid, f.epoch)));
+	cppcut_assert_equal(static_cast<uint64_t>(1), refused_for_space(f.stg));
+}
+
+void test_rebuild_seed_plain_busy_keeps_the_offer() {
+	fixture f;
+	fixture_open(f, true);
+	fake_server srv(f.src);
+	cut_assert_true(offers_token(offered_transfer(f, srv, "SERVER_ERROR busy\r\n", f.mid, f.epoch)));
+	cut_assert_true(offers_token(offered_transfer(f, srv, "SERVER_ERROR busy\r\n", f.mid, f.epoch)));
+	cppcut_assert_equal(static_cast<uint64_t>(0), refused_for_space(f.stg));
+}
+
+void test_seed_space_refusal_is_cleared_by_success_and_by_another_source() {
+	fixture f;
+	fixture_open(f, true);
+	f.stg->note_seed_space_refusal("m1", "e1");
+	cut_assert_false(f.stg->seed_offer_allowed("m1", "e1"));
+	// a completed reconstruction
+	f.stg->clear_seed_space_refusal();
+	cut_assert_true(f.stg->seed_offer_allowed("m1", "e1"));
+	// another epoch: offered, and the record of the old history is gone
+	f.stg->note_seed_space_refusal("m1", "e1");
+	cut_assert_false(f.stg->seed_offer_allowed("m1", "e1"));
+	cut_assert_true(f.stg->seed_offer_allowed("m1", "e2"));
+	cut_assert_true(f.stg->seed_offer_allowed("m1", "e1"));
+	// another lineage
+	f.stg->note_seed_space_refusal("m1", "e1");
+	cut_assert_true(f.stg->seed_offer_allowed("m2", "e1"));
+	cut_assert_true(f.stg->seed_offer_allowed("m1", "e1"));
+}
+// }}}
+
 }	// namespace test_seed_wal_spool

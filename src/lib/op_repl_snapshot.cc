@@ -68,6 +68,7 @@ op_repl_snapshot::op_repl_snapshot(shared_connection c, storage* st):
 		_received_seq(0),
 		_received_count(-1),
 		_busy(false),
+		_busy_space(false),
 		_capture(false),
 		_want_ext_header(false),
 		_seed_token_bad(false),

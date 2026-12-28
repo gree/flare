@@ -1783,6 +1783,8 @@ namespace test_wal_standby {
 		// the status file is written once a second: wait for the next one
 		usleep(1500000);
 		out.status = read_whole(dir + "/" + kStatusFileName);
+		// one line per partition: its last field must not keep the newline
+		out.status = out.status.substr(0, out.status.find('\n'));
 		sp.stop = 1;
 		pthread_join(sp.thread, NULL);
 		__atomic_store_n(&m.stop, 1, __ATOMIC_SEQ_CST);

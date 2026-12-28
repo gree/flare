@@ -1497,7 +1497,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				delete sp;
 				seed->transfer_done();
 			}
-			// a failed transfer that the seed named (the reader failed, or its space check refused): the attempt ends with that
+			// a failed transfer that the seed named (the reader failed, or its header check refused): the attempt ends with that
 			// reason; the serial dump is not the answer to it (the next attempt takes a new checkpoint)
 			string seed_why;
 			const bool seed_failed = !received && seed && seed->reader_failed(seed_why);
@@ -1550,7 +1550,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 				} else if (dr.st == seed_spool::drive_result::stopped) {
 					why = "shutdown requested during the seed replay";
 					seed_why = "stopped";
-				} else {
+				} else if (seed->concurrent()) {
 					log_notice("staging copy replayed from the spool (%s): cursor %llu, %llu rounds; the reader is stopped",
 						"converged",
 						(unsigned long long)dr.cursor, (unsigned long long)dr.rounds);
@@ -1559,11 +1559,7 @@ int handler_reconstruction::_staged_rebuild(bool snapshot_ok, const string& peer
 			if (!why.empty()) {
 				abandon::now(rdb, stg, attempt, busy ? "the source is serving another snapshot (busy): waiting, no dump instead" : why);
 				const bool seed_refusal = !seed_why.empty();
-				const bool no_space = seed && seed->refused() == "no_space";
 				seed.reset();
-				if (no_space) {
-					return blocker::stop(rdb, "no_space", why);
-				}
 				if (busy || seed_refusal || rdb->get_rebuild_blocked() == "no_space") {
 					return -1;
 				}

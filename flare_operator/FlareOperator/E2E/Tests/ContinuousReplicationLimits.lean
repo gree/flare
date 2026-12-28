@@ -1447,15 +1447,8 @@ def parkedSlotSuite : TestSuite := {
         let mPod := podOf mFqdn
         let some mIp ← getPodIp mPod ns | return .fail "no master IP"
         let some s1Ip ← getPodIp s1 ns | return .fail "no IP for the first slave"
-        -- 2000 keys x 50000 B, as in redundantDiscardSuite: the source reports
-        -- ~200 MB, so the emptied s2's 1x + reserve (~335 MB) fits the 384Mi
-        -- tmpfs with ~35 MB to spare, and the parked s1's old copy plus 1x +
-        -- reserve does not. 2400 keys left 1.3 MB: the in-cluster seed's
-        -- "busy space" refusal takes a checkpoint (a memtable flush, ~3 MB more
-        -- source copy) before the serial attempt, which then parked (E2E
-        -- 52225339011, 52255339513)
-        let big ← c.bulkWriteRandom mIp "rnd" 2000 50000
-        if big < 2000 then return .fail s!"stored {big}/2000 random values"
+        let big ← c.bulkWriteRandom mIp "rnd" 2400 50000
+        if big < 2400 then return .fail s!"stored {big}/2400 random values"
         for (pod, label) in [(s1, "first"), (s2, "second")] do
           let some ip ← getPodIp pod ns | return .fail s!"no IP for {pod}"
           if !(← convergedItems c mIp ip s!"{label} replica matches the master") then

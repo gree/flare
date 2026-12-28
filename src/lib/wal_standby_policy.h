@@ -106,10 +106,19 @@ struct seed_space_refusal {
 	std::string	master_id;
 	std::string	epoch;
 	seed_space_refusal(): refused(false) {}
-	void note(const std::string&, const std::string&) {}
+	void note(const std::string& m, const std::string& e) {
+		refused = true;
+		master_id = m;
+		epoch = e;
+	}
 	// false = offer no token; asked about another source, the record is dropped
-	bool offer_allowed(const std::string&, const std::string&) { return true; }
-	void clear() {}
+	bool offer_allowed(const std::string& m, const std::string& e) {
+		if (refused && (master_id != m || epoch != e)) {
+			refused = false;
+		}
+		return !refused;
+	}
+	void clear() { refused = false; }
 };
 // }}}
 

@@ -228,6 +228,10 @@ above, on the checkpoint's size, still runs afterwards, for an estimate that was
 refusal). It is cleared when a reconstruction completes, and when the source's `master_id` or `epoch` changes. A plain `busy` records nothing: the receiver waits and offers the token again. The refusal is
 logged and counted `seed_aborted_total{reason="source_no_space"}`. The serial attempt needs the source to be serving nothing else (the whole-serve pin), and the WAL after the checkpoint in the master's own retention.
 
+**An external standby refused for space goes back to the serial seed too** (pull and reverse dial). On `SERVER_ERROR busy space` the standby records the source (`master_id`, `epoch`), logs that the concurrent seed is given up,
+counts `seed_aborted_total{reason="source_no_space"}`, and its next attempts send no token. The record is held in the follower process, one per partition: a restart forgets it (one more refusal). It is cleared when a seed
+is proven, and when the source's `master_id` or `epoch` changes. A plain `busy` records nothing. The serial seed has no spool, so the WAL after the checkpoint has to stay in the master's own retention until the follower reads it.
+
 ### 4.3 Detecting a reader that falls behind: `lsn_purged`, and no silent corruption
 
 After attach the master keeps nothing for the reader. What protects it is the lag: a reader that is seconds behind needs the newest few MB of the log, and RocksDB purges the archive oldest-first by TTL

@@ -719,7 +719,9 @@ int op_repl_snapshot::_run_client() {
 	int n = util::next_word(p, q, sizeof(q));
 	if (strcmp(q, "SNAPSHOT") != 0) {
 		// "SERVER_ERROR busy": the source is serving another snapshot
+		// "SERVER_ERROR busy space": it has no room for a concurrent seed's serve (_run_server, design §4.2)
 		this->_busy = strcmp(q, "SERVER_ERROR") == 0 && strstr(p, "busy") != NULL;
+		this->_busy_space = this->_busy && strstr(p, "busy space") != NULL;
 		log_warning("peer declined snapshot (reply=%s)%s", p, this->_busy ? " — busy: wait and retry" : "");
 		this->_fail_cause = string("the source declined: ") + p;
 		delete[] p;

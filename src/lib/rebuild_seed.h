@@ -30,7 +30,8 @@
  *
  *	A master that does not answer the offer with the capability (an old master) leaves concurrent() false and the
  *	rebuild is the serial one it always was. So does a concurrent seed that cannot start (no room for the spool, the
- *	reader cannot be started) or whose serve ended before the reader attached: the attempt goes on serially. Every way out of an attempt removes the spool (the destructor does, and so
+ *	reader cannot be started) or whose serve ended before the reader attached: the attempt goes on serially. A master that
+ *	refuses the offer for lack of space ("busy space") ends the attempt; the next ones offer no token (params.memory). Every way out of an attempt removes the spool (the destructor does, and so
  *	does end()); the live copy is never touched by this class.
  */
 #ifndef	REBUILD_SEED_H

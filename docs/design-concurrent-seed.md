@@ -216,6 +216,13 @@ The slot is a bool, `_snapshot_serving` (`storage_rocksdb.cc:3857-3863`, cleared
 rebuilds, and the rebuilds of two replicas of the same master still queue behind each other (their cost is bandwidth, which the
 sender's `bwlimit` already caps per serve; two in-cluster serves would double it, which is why the default stays 1).
 
+**An in-cluster receiver refused for space goes back to the serial rebuild.** The space admission applies only to an attach serve (a request with the seed token), and waiting does not help on a small medium
+(a RAM-backed data directory where the checkpoint and the floor never fit): retrying with the token would fail forever. So on `SERVER_ERROR busy space` the in-cluster rebuild records the source
+(`master_id`, `epoch`), ends the attempt as for any `busy`, and its next attempts offer no token: the serial rebuild, which the master serves under the whole-serve pin with no space admission
+(as before the concurrent seed). The record is held on the node's storage object, so it covers the handler's retries and the attempt after a park and `rebuild_resume`; a process restart forgets it (one more
+refusal). It is cleared when a reconstruction completes, and when the source's `master_id` or `epoch` changes. A plain `busy` records nothing: the receiver waits and offers the token again. The refusal is
+logged and counted `seed_aborted_total{reason="source_no_space"}`. The serial attempt needs the source to be serving nothing else (the whole-serve pin), and the WAL after the checkpoint in the master's own retention.
+
 ### 4.3 Detecting a reader that falls behind: `lsn_purged`, and no silent corruption
 
 After attach the master keeps nothing for the reader. What protects it is the lag: a reader that is seconds behind needs the newest few MB of the log, and RocksDB purges the archive oldest-first by TTL

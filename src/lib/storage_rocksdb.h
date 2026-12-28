@@ -422,6 +422,10 @@ protected:
 	// resumes it (rebuild_resume) when a slot is free; in_flight = a staged
 	// copy, catch-up or switch is running right now
 	bool _rebuild_parked = false;
+	// the source that refused a concurrent seed for lack of space (note_seed_space_refusal)
+	bool _seed_space_refused = false;
+	string _seed_space_master_id;
+	string _seed_space_epoch;
 	discard_grant_slot _discard_grant;
 	uint64_t _rebuild_attempt = 0;
 	bool _awaiting_verdict = false;

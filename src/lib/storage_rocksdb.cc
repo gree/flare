@@ -1961,14 +1961,31 @@ void storage_rocksdb::note_seed_aborted(const std::string& reason) {
 	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 }
 
-void storage_rocksdb::note_seed_space_refusal(const std::string&, const std::string&) {
+void storage_rocksdb::note_seed_space_refusal(const std::string& master_id, const std::string& epoch) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_space_refused = true;
+	this->_seed_space_master_id = master_id;
+	this->_seed_space_epoch = epoch;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	this->note_seed_aborted("source_no_space");
+	log_warning("the concurrent seed is given up: the source has no room for it (busy space; master_id=%s, epoch=%s): the next attempts offer no seed token (the serial rebuild) until a reconstruction completes or the source changes",
+		master_id.c_str(), epoch.c_str());
 }
 
-bool storage_rocksdb::seed_offer_allowed(const std::string&, const std::string&) {
-	return true;
+bool storage_rocksdb::seed_offer_allowed(const std::string& master_id, const std::string& epoch) {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	if (this->_seed_space_refused && (this->_seed_space_master_id != master_id || this->_seed_space_epoch != epoch)) {
+		this->_seed_space_refused = false;
+	}
+	const bool allowed = !this->_seed_space_refused;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
+	return allowed;
 }
 
 void storage_rocksdb::clear_seed_space_refusal() {
+	pthread_mutex_lock(&this->_mutex_rebuild_status);
+	this->_seed_space_refused = false;
+	pthread_mutex_unlock(&this->_mutex_rebuild_status);
 }
 
 void storage_rocksdb::set_rebuild_in_flight(bool b) {

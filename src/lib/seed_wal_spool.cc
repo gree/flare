@@ -755,7 +755,8 @@ struct seed_wal_spool::impl {
 	bool				failed;
 	string				reason;
 	wal_archive::identity	id;
-	shared_connection	conn;			// guarded by mu, so stop() can close it under a blocked read
+	shared_connection	conn;			// guarded by mu; used and closed by the reader alone
+	std::shared_ptr<socket_kick>	kick;	// guarded by mu, set and dropped with conn: what stop() wakes the reader with (none if borrowed)
 	// spool state, guarded by mu
 	uint64_t			head;
 	uint64_t			durable_head;
@@ -799,6 +800,7 @@ struct seed_wal_spool::impl {
 			this->conn->close();
 		}
 		this->conn.reset();
+		this->kick.reset();		// the duplicate closes here, or when the stop() that holds it returns
 	}
 	bool unattached_locked() const {
 		return this->failed && this->reason == kReasonSeedUnknown && this->slices == 0 && !this->cfg.token.empty();
@@ -1035,9 +1037,23 @@ slice seed_wal_spool::impl::exchange(uint64_t from, uint64_t max_batches, uint64
 		if (!c || (!this->cfg.borrowed && c->open() < 0)) {
 			return s;
 		}
+		// The duplicate stop() shuts down is taken HERE, by the reader, before the connection is published and before its
+		// first I/O: the connection closes its own socket on an I/O error, outside mu, so a number looked up later may
+		// already be another socket's. No duplicate (out of descriptors): the connection is not used, since a read on it
+		// could not be woken and stop() would wait out the read timeout. It counts as a failed open: the reader reconnects,
+		// and ends as source_lost when the retries run out.
+		std::shared_ptr<socket_kick> k;
+		if (!this->cfg.borrowed && dynamic_cast<const connection_tcp*>(c.get()) != NULL) {
+			k.reset(new socket_kick(c));
+			if (!k->valid()) {
+				c->close();
+				s.reason = "socket_kick_unavailable";
+				return s;
+			}
+		}
 		pthread_mutex_lock(&this->mu);
 		if (this->stop_req) {
-			// stop() looked for a connection to close before this one existed
+			// stop() looked for a kick before this one existed
 			pthread_mutex_unlock(&this->mu);
 			if (!this->cfg.borrowed) {
 				c->close();
@@ -1046,6 +1062,7 @@ slice seed_wal_spool::impl::exchange(uint64_t from, uint64_t max_batches, uint64
 			return s;
 		}
 		this->conn = c;
+		this->kick = k;
 		pthread_mutex_unlock(&this->mu);
 	}
 	wal_archive::identity id;
@@ -1348,16 +1365,14 @@ void seed_wal_spool::stop() {
 	if (!p->started) {
 		return;
 	}
-	// a read blocked on the source ends now, by a shutdown of a duplicate of the reader's socket: the reader alone keeps its
-	// connection, its buffers and its close. Closing the connection from here raced the reader's own read and close (a
-	// second close of the descriptor, read buffers freed under the reader). The duplicate is taken under the mutex, where
-	// the reader cannot close the connection (it does so only under it), and is closed after the join.
-	std::unique_ptr<socket_kick> kick;
+	// A read blocked on the source ends now, by a shutdown of the duplicate the reader took when it opened its connection:
+	// the reader alone keeps its connection, its buffers and its close, and this thread never looks at the connection or
+	// its socket number (the connection closes that itself on an I/O error, and the number is then free for any socket).
+	// The reference taken here keeps the duplicate open while it is fired, whatever the reader drops meanwhile.
+	std::shared_ptr<socket_kick> kick;
 	pthread_mutex_lock(&p->mu);
 	p->stop_req = true;
-	if (p->conn && !p->cfg.borrowed) {
-		kick.reset(new socket_kick(p->conn));
-	}
+	kick = p->kick;
 	pthread_cond_broadcast(&p->cv);
 	pthread_mutex_unlock(&p->mu);
 	if (kick) {

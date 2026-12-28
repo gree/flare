@@ -1238,6 +1238,31 @@ def drainHeldKeys (l : Ledger) (cfg : Config := {}) : List String :=
   (l.entries.filter fun e => e.phase == .requested || e.phase.oldIsDown || e.phase == .promoting
       || drainRetained cfg e).map (·.oldMaster)
 
+/-- A handover still `requested` (no map sent) whose old master is no longer the
+    Active master of its partition in the map `isMaster` reads (re-registered as
+    a slave, drained to a proxy, removed): nothing is left to hand over, so the
+    failover decides. The pod list the handover started from can be older than
+    the map: a replaced pod can register again during the same pass
+    (51726108162, node-ops-placement-spread 4: the old pod was still read
+    Terminating, the map already named it a slave, and the successor held on a
+    free node let the failover seat the copy beside the other master). -/
+def requestedOldNotMaster (e : Entry) (isMaster : String → Nat → Bool) : Bool :=
+  e.phase == .requested && !isMaster e.oldMaster e.partition
+
+/-- `isMaster` read from a map: the key is the Active master of the partition. -/
+def activeMasterIn (s : FlareClusterState) (key : String) (partition : Nat) : Bool :=
+  (s.lookupNode key).any fun n =>
+    n.role == FlareRole.Master && n.state == FlareState.Active && n.partition == Int.ofNat partition
+
+/-- The successors `blockedKeys` holds only for a handover that
+    `requestedOldNotMaster` makes moot: the failover may take them this pass.
+    A key another entry still holds (blocked, drain-held) stays held. -/
+def staleRequestedSuccessors (l : Ledger) (cfg : Config) (isMaster : String → Nat → Bool)
+    : List String :=
+  let (stale, live) := l.entries.partition fun e => requestedOldNotMaster e isMaster
+  let stillHeld := blockedKeys { l with entries := live } ++ drainHeldKeys l cfg
+  ((stale.map (·.successor)).filter (!stillHeld.contains ·)).eraseDups
+
 /-- Old masters a running handover owns: the plain drain path leaves them. -/
 def ownedMasters (l : Ledger) : List String :=
   (l.entries.filter fun e => e.phase != .done && !(e.phase == .aborted && e.v1.isNone)).map (·.oldMaster)

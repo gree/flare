@@ -1473,6 +1473,7 @@ A new standby seed against a master of this release reads the WAL while the snap
 | `spool_disk_slow` | a batch stayed in memory longer than `seed_spool_max_lag_s`: the disk cannot keep up with the WAL | faster disk for the spool, `seed_spool_dir` |
 | `source_changed`, `epoch_mismatch`, `checkpoint_identity`, `source_retired`, `source_lost`, `seed_unknown` | a master switch (planned: the retiring master; unplanned: the connection) or a change of identity during the seed | nothing is committed; the next attempt seeds from the new master (a held copy needs `--wal-standby-reset` as before) |
 | `seam_gap`, `seam_overlap`, `crc_mismatch`, `bad_batch`, `wire_fault`, `unknown_reply` | the stream broke a rule (a hole, a corrupt batch, an unexpected reply) | the seed is refused and retried; report it if it repeats |
+| `source_no_space` | the master has no room for a concurrent seed's serve (`busy space`; it logs `snapshot serve refused (busy, space)`) | nothing: the next attempts are the serial seed. Keep the master's `rocksdb-wal-ttl-seconds` / `rocksdb-wal-size-limit-mb` large enough for the whole transfer, or free room on the master |
 | `spool_io`, `spool_dirty` | the spool could not be written, or its directory holds something that is not an attempt's | check the disk and the directory |
 | HOLD with `seed_spool_replay:<reason>` | a spool segment failed its checksum, a hole, or an apply refusal during the replay: the copy holds a valid prefix | `flared --wal-standby-reset` as for any hold; the spool directory is left in place for diagnosis until the next seed or start |
 
@@ -1520,6 +1521,11 @@ catch-up to L1, the verify, the seal and the switch (docs/design-concurrent-seed
   space)`): the node logs `the concurrent seed is given up: the source has no room for it`, counts
   `seed_aborted_total.source_no_space`, and the next attempts are the serial rebuild (no seed token) until a
   reconstruction completes or the source changes. No action is needed.
+  An **external standby** does the same (pull and reverse dial): it logs `the concurrent seed is given up: the source
+  has no room for it`, `STANDBY_STATUS` shows `seed_aborted=source_no_space:<n>`
+  (`flare_standby_seed_aborted_total{reason="source_no_space"}`), and the next attempts are the classic serial seed
+  (log `no seed token, the classic serial seed`) until a seed is proven, the source changes, or the process restarts.
+  The serial seed needs the master's WAL retention to cover the whole transfer.
 * options (dynamic, every node): `seed-concurrent-wal = auto|off`, `seed-wal-spool-max-bytes` (0 = auto: min(free - files - 1 GiB,
   25 % of the device, 256 GiB); a RAM-backed data dir: a tenth of the memory room), `seed-spool-max-lag-s` (120),
   `seed-wal-reader-max-bps` (64 MiB/s).

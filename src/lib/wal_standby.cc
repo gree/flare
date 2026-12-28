@@ -698,6 +698,7 @@ private:
 	int						_fatal;			// set by the worker, read by the main thread: flag_get / flag_set only
 	int						_loaded;		// the same: the files next to the database are read
 	state_record			_state;
+	seed_space_refusal		_seed_space;	// the worker thread only
 	int64_t					_last_seed_unix;
 	int						_backoff_ms;
 	unsigned				_unprovable;
@@ -1098,6 +1099,7 @@ private:
 		if (!this->_write_proven()) {
 			return;
 		}
+		this->_seed_space.clear();
 		this->_first_seed_running = false;
 		const bool was_held = this->_held;
 		const hold_record before = this->_hold;
@@ -1450,6 +1452,11 @@ private:
 			log_notice("partition %d: seed: seed_concurrent_wal = off: the classic serial seed", this->_p.partition);
 			return;
 		}
+		if (!this->_seed_space.offer_allowed(before.master_id, before.epoch)) {
+			log_notice("partition %d: seed: the source had no room for a concurrent seed (busy space; master_id %s, epoch %s): no seed token, the classic serial seed",
+				this->_p.partition, before.master_id.c_str(), before.epoch.c_str());
+			return;
+		}
 		sa->token = seed_spool::make_token();
 		sa->dir = this->_spool_path(attempt);
 		sp->set_seed_offer(sa->token);
@@ -1526,6 +1533,19 @@ private:
 			}
 			return true;
 		});
+	}
+	// The source refused the offer for lack of space: waiting does not make room, so the next attempts at it offer no token.
+	// Without a token there is nothing to record (a serve that does not attach is not admitted on space).
+	void _note_seed_space_refusal(const seed_attempt& sa, const source_identity& before) {
+		if (sa.token.empty()) {
+			return;
+		}
+		this->_seed_space.note(before.master_id, before.epoch);
+		pthread_mutex_lock(&this->_mu);
+		this->_st.seed_aborted["source_no_space"]++;
+		pthread_mutex_unlock(&this->_mu);
+		log_warning("partition %d: the concurrent seed is given up: the source has no room for it (busy space; master_id %s, epoch %s): the next attempts offer no seed token "
+			"(the classic serial seed) until a seed is proven or the source changes", this->_p.partition, before.master_id.c_str(), before.epoch.c_str());
 	}
 	// the transfer's watch: an ended reader ends the transfer at once (the seed fails while the files still arrive)
 	bool _reader_alive(seed_attempt* sa, std::string& w) {
@@ -1806,6 +1826,7 @@ private:
 		});
 		const int rc = sp->run_client();
 		const bool busy = sp->is_busy();
+		const bool busy_space = sp->is_busy_space();
 		const uint64_t seq = sp->get_received_seq();
 		const int64_t carried = sp->get_received_count();
 		delete sp;
@@ -1820,15 +1841,19 @@ private:
 			return false;
 		}
 		if (rc != 0) {
+			if (busy_space) {
+				this->_note_seed_space_refusal(sa, before);
+			}
 			if (sa.spool != NULL && seed_spool::reader_ends_transfer(*sa.spool)) {
 				this->_seed_aborted(sa, sa.spool->reason());
 				this->_set_error("seed: aborted (" + sa.spool->reason() + ")");
 			} else {
 				this->_seed_aborted(sa, "transfer_failed");
-				this->_set_error(busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
+				this->_set_error(busy_space ? "seed: the source has no room for a concurrent seed (busy space)"
+						: busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
 			}
 			log_warning("partition %d: seed from %s %s; the copy in %s is NOT continued (record: seeding)", this->_p.partition,
-				source.c_str(), busy ? "is busy" : "failed", this->_p.data_dir.c_str());
+				source.c_str(), busy_space ? "has no room" : busy ? "is busy" : "failed", this->_p.data_dir.c_str());
 			return false;
 		}
 		// staging checks (the live copy is still untouched): the staged copy opens and carries the probed history, and (S4) the
@@ -2081,6 +2106,7 @@ private:
 		});
 		const int rc = sp->run_client();
 		const bool busy = sp->is_busy();
+		const bool busy_space = sp->is_busy_space();
 		const uint64_t seq = sp->get_received_seq();
 		const int64_t carried = sp->get_received_count();
 		delete sp;
@@ -2103,10 +2129,14 @@ private:
 			return false;
 		}
 		if (rc != 0) {
+			if (busy_space) {
+				this->_note_seed_space_refusal(sa, before);
+			}
 			this->_seed_aborted(sa, "transfer_failed");
-			this->_set_error(busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
+			this->_set_error(busy_space ? "seed: the source has no room for a concurrent seed (busy space)"
+					: busy ? "seed: the source is serving another snapshot (busy)" : "seed: the snapshot transfer failed");
 			log_warning("partition %d: seed from %s %s; the copy in %s is NOT continued (record: seeding)", this->_p.partition,
-				source.c_str(), busy ? "is busy" : "failed", this->_p.data_dir.c_str());
+				source.c_str(), busy_space ? "has no room" : busy ? "is busy" : "failed", this->_p.data_dir.c_str());
 			return false;
 		}
 		// 4. staging checks (still no lock): the staged copy opens, carries the probed history

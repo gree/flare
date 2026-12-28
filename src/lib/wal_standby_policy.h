@@ -98,6 +98,30 @@ inline seq_verdict check_batch_sequence(uint64_t cursor, bool first, uint64_t ne
 }
 // }}}
 
+// {{{ "busy space": the source has no room for a concurrent seed's serve (docs/design-concurrent-seed.md §4.2)
+// Only a request with the seed token is admitted on space, so after such a refusal the next attempts at that source
+// (master_id, epoch) offer none: the classic serial seed. In memory only: a restart offers once more.
+struct seed_space_refusal {
+	bool		refused;
+	std::string	master_id;
+	std::string	epoch;
+	seed_space_refusal(): refused(false) {}
+	void note(const std::string& m, const std::string& e) {
+		refused = true;
+		master_id = m;
+		epoch = e;
+	}
+	// false = offer no token; asked about another source, the record is dropped
+	bool offer_allowed(const std::string& m, const std::string& e) {
+		if (refused && (master_id != m || epoch != e)) {
+			refused = false;
+		}
+		return !refused;
+	}
+	void clear() { refused = false; }
+};
+// }}}
+
 // {{{ durable state (STANDBY_STATE in the data directory)
 /**
  *	What the follower durably knows about the copy in its data directory.

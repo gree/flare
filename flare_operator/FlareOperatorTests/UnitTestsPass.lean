@@ -171,6 +171,12 @@ def results : IO (List (String × Bool)) := do
   let (lost1, gap1) ← simulate 31000 5000 lease 180000 fun _ => .renewed
   r := r ++ [(s!"lease: a 31 s pass with the keeper renewing every 5 s never goes {lease} ms without a renewal (longest gap {gap1} ms), not lost",
               lost1 == none && gap1 ≤ 5000)]
+  -- 300000 renews: at 416 bytes each that would be 120 MiB of stack, so a
+  -- keeper whose loop grows the stack per renew overflows here (production:
+  -- an 8 MiB stack, 16-26 hours)
+  let (lostDeep, gapDeep) ← simulate (300000 * 3000) 3000 lease 0 fun _ => .renewed
+  r := r ++ [("lease: 300000 renews in one keeper run keep the stack flat (the recursive keeper overflowed after ~20000) and stay held",
+              lostDeep == none && gapDeep ≤ 3000)]
   let (lost2, _) ← simulate 31000 5000 lease 180000 fun t => if t < 10000 || t > 15000 then .renewed else .failed
   r := r ++ [("lease: a 10 s API outage inside the lease is not a loss", lost2 == none)]
   let (lost3, _) ← simulate 60000 5000 lease 180000 fun t => if t < 10000 then .renewed else .failed

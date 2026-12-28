@@ -70,22 +70,31 @@ def handsOver (r : Renewal) : Bool := r == .renewed
     clock (ms); `passStart` is the start of the running pass (none = between
     passes); `sleep` waits; `done` ends the loop (tests); `onLost` is told once
     and the loop ends. `lastOk` is the time of the last accepted renewal (the
-    caller renewed just before starting the keeper). -/
-partial def run (renew : IO Renewal) (now : IO Nat) (passStart : IO (Option Nat))
+    caller renewed just before starting the keeper).
+
+    A loop, not a recursion: the recursive form compiled to calls that never
+    returned (run → its continuations → run), so every renew left 416 bytes
+    on the keeper thread's stack. Renewing every 3-4.5 s, the 8 MiB stack ran
+    out after 16-26 hours: the kubectl child forked from that thread overflowed
+    before its exec ("Stack overflow detected"), the renews failed, and the
+    process lost the lease or died in pthread_create (SIGSEGV). -/
+def run (renew : IO Renewal) (now : IO Nat) (passStart : IO (Option Nat))
     (sleep : Nat → IO Unit) (done : IO Bool) (onLost : String → IO Unit)
     (leaseMs periodMs passDeadlineMs : Nat) (lastOk : Nat) : IO Unit := do
-  if ← done then return
-  sleep periodMs
-  if ← done then return
-  let r ← renew
-  let t ← now
-  let lastOk := if r == .renewed then t else lastOk
-  let passAge := match ← passStart with
-    | some s => t - s
-    | none => 0
-  match decide r (t - lastOk) leaseMs passAge passDeadlineMs with
-  | .keep => run renew now passStart sleep done onLost leaseMs periodMs passDeadlineMs lastOk
-  | .lost why => onLost why
+  let mut lastOk := lastOk
+  repeat
+    if ← done then return
+    sleep periodMs
+    if ← done then return
+    let r ← renew
+    let t ← now
+    if r == .renewed then lastOk := t
+    let passAge := match ← passStart with
+      | some s => t - s
+      | none => 0
+    match decide r (t - lastOk) leaseMs passAge passDeadlineMs with
+    | .keep => pure ()
+    | .lost why => onLost why; return
 
 /-- A lease changes hands only when it has run out. The holder's pod object
     being NotFound does not prove its process stopped (force delete, node

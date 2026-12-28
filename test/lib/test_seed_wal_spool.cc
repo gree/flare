@@ -1194,6 +1194,50 @@ void test_reader_on_a_borrowed_connection_is_opened_by_nobody_and_never_closed_a
 	pthread_mutex_destroy(&m);
 }
 
+// The reader's own connection is closed by the reader alone: stop() wakes a blocked read with a shutdown and never closes
+// the connection from the stopping thread, so the reader's read, its buffers and its close never race a second close
+// (kind E2E: "close() failed: Bad file descriptor" in the reader thread on every seed, once followed by the heap abort
+// "corrupted size vs. prev_size" in the replacement flared).
+class close_watch_conn : public fake_conn {
+public:
+	close_watch_conn(fake_server* s, pthread_t stopper, int* closes, int* by_stopper):
+		fake_conn(s), _stopper(stopper), _closes(closes), _by_stopper(by_stopper) { }
+	virtual int close() {
+		__sync_fetch_and_add(this->_closes, 1);
+		if (pthread_equal(pthread_self(), this->_stopper)) {
+			__sync_fetch_and_add(this->_by_stopper, 1);
+		}
+		return fake_conn::close();
+	}
+private:
+	pthread_t	_stopper;
+	int*		_closes;
+	int*		_by_stopper;
+};
+
+void test_stop_leaves_the_close_of_the_reader_s_own_connection_to_the_reader() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 20, 100);
+	fake_server srv(f.src);
+	int closes = 0, by_stopper = 0;
+	const pthread_t me = pthread_self();
+	config c = base_config(f);
+	seed_wal_spool sp(c, [&]() -> shared_connection {
+		return shared_connection(new close_watch_conn(&srv, me, &closes, &by_stopper));
+	});
+	cut_assert_equal_int(0, sp.start());
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	// caught up: the reader holds its connection and waits for the next poll
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	sp.stop();
+	cut_assert_false(sp.failed());
+	// the stopping thread closed nothing, and every connection the reader opened was closed once (by the reader)
+	cppcut_assert_equal(0, by_stopper);
+	cut_assert_true(srv.connects >= 1);
+	cppcut_assert_equal(srv.connects, closes);
+}
+
 // A borrowed connection that breaks ends the attempt as source_lost at once (no reconnect: the session is the caller's).
 void test_reader_on_a_borrowed_connection_that_breaks_fails_without_a_retry() {
 	fixture f;

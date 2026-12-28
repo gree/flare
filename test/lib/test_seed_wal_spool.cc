@@ -52,6 +52,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #include <functional>
 #include <thread>
@@ -1192,6 +1196,50 @@ void test_reader_on_a_borrowed_connection_is_opened_by_nobody_and_never_closed_a
 	cppcut_assert_equal(locks, unlocks);
 	cppcut_assert_equal(static_cast<size_t>(locks), srv.request_count());
 	pthread_mutex_destroy(&m);
+}
+
+// The reader's own connection is closed by the reader alone: stop() wakes a blocked read with a shutdown and never closes
+// the connection from the stopping thread, so the reader's read, its buffers and its close never race a second close
+// (kind E2E: "close() failed: Bad file descriptor" in the reader thread on every seed, once followed by the heap abort
+// "corrupted size vs. prev_size" in the replacement flared).
+class close_watch_conn : public fake_conn {
+public:
+	close_watch_conn(fake_server* s, pthread_t stopper, int* closes, int* by_stopper):
+		fake_conn(s), _stopper(stopper), _closes(closes), _by_stopper(by_stopper) { }
+	virtual int close() {
+		__sync_fetch_and_add(this->_closes, 1);
+		if (pthread_equal(pthread_self(), this->_stopper)) {
+			__sync_fetch_and_add(this->_by_stopper, 1);
+		}
+		return fake_conn::close();
+	}
+private:
+	pthread_t	_stopper;
+	int*		_closes;
+	int*		_by_stopper;
+};
+
+void test_stop_leaves_the_close_of_the_reader_s_own_connection_to_the_reader() {
+	fixture f;
+	fixture_open(f, false);
+	write_keys(f, 0, 20, 100);
+	fake_server srv(f.src);
+	int closes = 0, by_stopper = 0;
+	const pthread_t me = pthread_self();
+	config c = base_config(f);
+	seed_wal_spool sp(c, [&]() -> shared_connection {
+		return shared_connection(new close_watch_conn(&srv, me, &closes, &by_stopper));
+	});
+	cut_assert_equal_int(0, sp.start());
+	const uint64_t latest = f.src->get_latest_sequence_number();
+	// caught up: the reader holds its connection and waits for the next poll
+	cut_assert_true(wait_until([&]() { return sp.snapshot().durable_head == latest; }, 5000));
+	sp.stop();
+	cut_assert_false(sp.failed());
+	// the stopping thread closed nothing, and every connection the reader opened was closed once (by the reader)
+	cppcut_assert_equal(0, by_stopper);
+	cut_assert_true(srv.connects >= 1);
+	cppcut_assert_equal(srv.connects, closes);
 }
 
 // A borrowed connection that breaks ends the attempt as source_lost at once (no reconnect: the session is the caller's).
@@ -3335,6 +3383,281 @@ void test_seed_space_refusal_is_cleared_by_success_and_by_another_source() {
 	f.stg->note_seed_space_refusal("m1", "e1");
 	cut_assert_true(f.stg->seed_offer_allowed("m2", "e1"));
 	cut_assert_true(f.stg->seed_offer_allowed("m1", "e1"));
+}
+// }}}
+
+// {{{ the reader's stop on REAL sockets (review of 1ec7fe12, P1): the TCP connection closes its own socket on an I/O error,
+// so a stop() that looks the number up may duplicate, and shut down, whatever socket has taken that number meanwhile
+// a source on 127.0.0.1 that reads each connection's request line and then does what `on_request` says (default: nothing)
+struct tcp_source {
+	int									lfd;
+	int									port;
+	std::function<void(int, int)>		on_request;		// (index of the connection, its socket)
+	int									requests;		// request lines received
+	int									quit;
+	vector<int>							fds;
+	pthread_t							th;
+	bool								started;
+	tcp_source(): lfd(-1), port(0), requests(0), quit(0), started(false) { }
+	~tcp_source() {
+		__atomic_store_n(&this->quit, 1, __ATOMIC_SEQ_CST);
+		if (this->started) {
+			pthread_join(this->th, NULL);
+		}
+		for (size_t i = 0; i < this->fds.size(); i++) {
+			if (this->fds[i] >= 0) {
+				close(this->fds[i]);
+			}
+		}
+		if (this->lfd >= 0) {
+			close(this->lfd);
+		}
+	}
+	void start() {
+		this->lfd = socket(AF_INET, SOCK_STREAM, 0);
+		cut_assert_true(this->lfd >= 0);
+		struct sockaddr_in a;
+		memset(&a, 0, sizeof(a));
+		a.sin_family = AF_INET;
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		cut_assert_equal_int(0, bind(this->lfd, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)));
+		cut_assert_equal_int(0, listen(this->lfd, 16));
+		socklen_t len = sizeof(a);
+		cut_assert_equal_int(0, getsockname(this->lfd, reinterpret_cast<struct sockaddr*>(&a), &len));
+		this->port = ntohs(a.sin_port);
+		cut_assert_equal_int(0, pthread_create(&this->th, NULL, &tcp_source::run, this));
+		this->started = true;
+	}
+	int request_count() {
+		return __atomic_load_n(&this->requests, __ATOMIC_SEQ_CST);
+	}
+	static void* run(void* p) {
+		tcp_source* s = static_cast<tcp_source*>(p);
+		vector<bool> got;
+		while (!__atomic_load_n(&s->quit, __ATOMIC_SEQ_CST)) {
+			vector<struct pollfd> pf;
+			struct pollfd l = { s->lfd, POLLIN, 0 };
+			pf.push_back(l);
+			for (size_t i = 0; i < s->fds.size(); i++) {
+				struct pollfd c = { got[i] ? -1 : s->fds[i], POLLIN, 0 };
+				pf.push_back(c);
+			}
+			if (poll(&pf[0], pf.size(), 10) <= 0) {
+				continue;
+			}
+			for (size_t i = 0; i < s->fds.size(); i++) {
+				if (pf[i + 1].revents == 0) {
+					continue;
+				}
+				char b[512];
+				const ssize_t n = recv(s->fds[i], b, sizeof(b), 0);
+				if (n <= 0) {
+					got[i] = true;
+				} else if (memchr(b, '\n', n) != NULL) {
+					got[i] = true;
+					__atomic_add_fetch(&s->requests, 1, __ATOMIC_SEQ_CST);
+					if (s->on_request) {
+						s->on_request(static_cast<int>(i), s->fds[i]);
+					}
+				}
+			}
+			if (pf[0].revents & POLLIN) {
+				const int c = accept(s->lfd, NULL, NULL);
+				if (c >= 0) {
+					s->fds.push_back(c);
+					got.push_back(false);
+				}
+			}
+		}
+		return NULL;
+	}
+};
+
+// a connection of the reader to `port`, with a read timeout far longer than what a stop may take
+shared_connection tcp_reader_conn(connection_tcp* t) {
+	t->set_read_timeout(20000);
+	t->set_connect_timeout_ms(3000);
+	return shared_connection(t);
+}
+
+bool is_shut(int fd) {
+	struct pollfd p = { fd, POLLRDHUP, 0 };
+	return poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP)) != 0;
+}
+
+// what the reader's thread did inside its read
+struct reuse_state {
+	int		number;		// the descriptor number the reader's connection had
+	int		peer;		// the other end of the unrelated socket that now has that number
+	int		original;	// the test's own descriptor of the reader's socket
+	int		reused;		// set once the number is taken
+	int		kicked;		// stop() shut down one of the two sockets
+	reuse_state(): number(-1), peer(-1), original(-1), reused(0), kicked(0) { }
+};
+
+// At its first receive the connection is put where connection_tcp::close() is between ::close() and `_sock = -1` (an I/O
+// error of the reader): the socket's number is gone from the connection and an unrelated socket has it. It stays there until
+// stop() has shut a socket down, then the read fails as on a reset.
+class reusing_conn : public connection_tcp {
+public:
+	reusing_conn(int port, reuse_state* s): connection_tcp("127.0.0.1", port), _s(s) { }
+protected:
+	virtual ssize_t _sys_read(char* buf, size_t len) {
+		if (__atomic_load_n(&this->_s->reused, __ATOMIC_SEQ_CST)) {
+			return connection_tcp::_sys_read(buf, len);
+		}
+		int sv[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+			return connection_tcp::_sys_read(buf, len);
+		}
+		this->_s->original = fcntl(this->_sock, F_DUPFD_CLOEXEC, 0);
+		this->_s->number = this->_sock;
+		this->_s->peer = sv[1];
+		dup2(sv[0], this->_sock);		// closes the reader's socket number and gives it to the unrelated socket at once
+		::close(sv[0]);
+		__atomic_store_n(&this->_s->reused, 1, __ATOMIC_SEQ_CST);
+		for (int i = 0; i < 2000; i++) {
+			if (is_shut(this->_s->original) || is_shut(this->_s->number)) {
+				__atomic_store_n(&this->_s->kicked, 1, __ATOMIC_SEQ_CST);
+				break;
+			}
+			usleep(5000);
+		}
+		this->_sock = -1;		// the number is the unrelated socket's: the connection must not close it
+		errno = ECONNRESET;
+		return -1;
+	}
+private:
+	reuse_state*	_s;
+};
+
+void test_stop_does_not_shut_down_a_socket_that_took_the_number_of_the_reader_s_closed_one() {
+	fixture f;
+	fixture_open(f, false);
+	tcp_source src;
+	src.on_request = [](int, int fd) { send(fd, "E", 1, MSG_NOSIGNAL); };	// something to receive
+	src.start();
+	reuse_state st;
+	config c = base_config(f);
+	const int port = src.port;
+	seed_wal_spool sp(c, [&st, port]() { return tcp_reader_conn(new reusing_conn(port, &st)); });
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return __atomic_load_n(&st.reused, __ATOMIC_SEQ_CST) != 0; }, 5000));
+	sp.stop();
+	cut_assert_true(st.kicked != 0);
+	// the unrelated socket still carries data both ways
+	char b = 0;
+	const ssize_t sent = send(st.number, "a", 1, MSG_NOSIGNAL);
+	const ssize_t got = recv(st.peer, &b, 1, MSG_DONTWAIT);
+	const ssize_t sent_back = send(st.peer, "b", 1, MSG_NOSIGNAL);
+	const ssize_t got_back = recv(st.number, &b, 1, MSG_DONTWAIT);
+	close(st.number);
+	close(st.peer);
+	close(st.original);
+	cppcut_assert_equal(static_cast<ssize_t>(1), sent);
+	cppcut_assert_equal(static_cast<ssize_t>(1), got);
+	cppcut_assert_equal(static_cast<ssize_t>(1), sent_back);
+	cppcut_assert_equal(static_cast<ssize_t>(1), got_back);
+}
+
+// The source closes the first connection (an I/O error of the reader, which closes its socket itself and reconnects) and
+// never answers on the second: stop() ends that blocked read at once, and no descriptor of either connection is left open.
+void test_stop_ends_a_blocked_read_of_the_connection_opened_after_the_source_closed_one() {
+	fixture f;
+	fixture_open(f, false);
+	const int fds0 = open_fds();
+	{
+		tcp_source src;
+		src.on_request = [](int idx, int fd) {
+			if (idx == 0) {
+				shutdown(fd, SHUT_RDWR);
+			}
+		};
+		src.start();
+		config c = base_config(f);
+		const int port = src.port;
+		seed_wal_spool sp(c, [port]() { return tcp_reader_conn(new connection_tcp("127.0.0.1", port)); });
+		cut_assert_equal_int(0, sp.start());
+		cut_assert_true(wait_until([&]() { return src.request_count() == 2; }, 5000));
+		usleep(200000);		// into the poll of the reply
+		const int64_t t0 = mono_ms();
+		sp.stop();
+		cut_assert_true(mono_ms() - t0 < 2000);
+		cut_assert_false(sp.failed());
+	}
+	cppcut_assert_equal(fds0, open_fds());
+}
+
+// The source closes each connection while the reader is stopped: whichever comes first, the stop returns at once and
+// leaves no descriptor behind.
+void test_stop_while_the_source_closes_the_connection() {
+	fixture f;
+	fixture_open(f, false);
+	const int fds0 = open_fds();
+	for (int i = 0; i < 50; i++) {
+		int closing = 0;		// outlives the source's thread
+		tcp_source src;
+		src.on_request = [&closing](int, int fd) {
+			shutdown(fd, SHUT_RDWR);
+			__atomic_store_n(&closing, 1, __ATOMIC_SEQ_CST);
+		};
+		src.start();
+		config c = base_config(f);
+		c.transport_retries = 1000;
+		c.retry_ms = 0;
+		const int port = src.port;
+		seed_wal_spool sp(c, [port]() { return tcp_reader_conn(new connection_tcp("127.0.0.1", port)); });
+		cut_assert_equal_int(0, sp.start());
+		cut_assert_true(wait_until([&]() { return __atomic_load_n(&closing, __ATOMIC_SEQ_CST) != 0; }, 5000));
+		usleep(i * 20);
+		const int64_t t0 = mono_ms();
+		sp.stop();
+		cut_assert_true(mono_ms() - t0 < 2000);
+		cut_assert_false(sp.failed());
+	}
+	cppcut_assert_equal(fds0, open_fds());
+}
+
+// a connection whose socket cannot be duplicated (fcntl answers EBADF for the number it names after the open)
+class undupable_conn : public connection_tcp {
+public:
+	undupable_conn(int port, int* writes): connection_tcp("127.0.0.1", port), _writes(writes) { }
+	virtual int open() {
+		const int r = connection_tcp::open();
+		if (r == 0) {
+			::close(this->_sock);
+			this->_sock = 1 << 29;
+		}
+		return r;
+	}
+	virtual int write(const char* p, int n, bool buffered = false) {
+		__atomic_add_fetch(this->_writes, 1, __ATOMIC_SEQ_CST);
+		return connection_tcp::write(p, n, buffered);
+	}
+	virtual int close() {
+		this->_sock = -1;		// already closed in open()
+		return 0;
+	}
+private:
+	int*	_writes;
+};
+
+// A connection stop() could not wake is not used: no I/O on it, a reconnect, and after the retries source_lost by name.
+void test_reader_does_no_io_on_a_connection_it_cannot_kick() {
+	fixture f;
+	fixture_open(f, false);
+	tcp_source src;
+	src.start();
+	int writes = 0;
+	config c = base_config(f);
+	c.transport_retries = 2;
+	const int port = src.port;
+	seed_wal_spool sp(c, [port, &writes]() { return tcp_reader_conn(new undupable_conn(port, &writes)); });
+	cut_assert_equal_int(0, sp.start());
+	cut_assert_true(wait_until([&]() { return sp.failed(); }, 5000));
+	sp.stop();
+	cut_assert_equal_string((string(kReasonSourceLost) + ": socket_kick_unavailable").c_str(), sp.reason().c_str());
+	cppcut_assert_equal(0, writes);
 }
 // }}}
 

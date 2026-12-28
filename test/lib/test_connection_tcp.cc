@@ -900,6 +900,119 @@ namespace test_connection_tcp
 		cut_assert_false(cp.c->request_deadline_expired());
 	}
 
+	// {{{ shutdown_both() from another thread against the owner's close(), on real sockets: the owner closes its socket by
+	// itself on an I/O error, so the number another thread reads may already belong to an unrelated socket
+	bool shut_down(int fd) {
+		struct pollfd p = { fd, POLLRDHUP, 0 };
+		return poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP)) != 0;
+	}
+
+	// an unrelated socket pair whose first end is given the number `fd` (just freed)
+	bool take_number(int fd, int& peer) {
+		int sv[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+			return false;
+		}
+		if (sv[1] == fd) {
+			peer = sv[0];
+			return true;
+		}
+		if (sv[0] != fd) {
+			if (dup2(sv[0], fd) != fd) {
+				return false;
+			}
+			::close(sv[0]);
+		}
+		peer = sv[1];
+		return true;
+	}
+
+	void* call_shutdown_both(void* p) {
+		static_cast<connection_tcp*>(p)->shutdown_both();
+		return NULL;
+	}
+
+	// close() of the owner: once the kernel has released the number, an unrelated socket takes it and another thread calls
+	// shutdown_both() before close() goes on
+	class reused_at_close_conn : public connection_tcp {
+	public:
+		int number, peer;
+		bool hit;
+		reused_at_close_conn(int sock, const struct sockaddr_un& a): connection_tcp(sock, a), number(-1), peer(-1), hit(false) { }
+	protected:
+		virtual int _sys_close(int fd) {
+			const int r = connection_tcp::_sys_close(fd);
+			pthread_t t;
+			if (take_number(fd, this->peer) && pthread_create(&t, NULL, &call_shutdown_both, this) == 0) {
+				this->number = fd;
+				pthread_join(t, NULL);
+				this->hit = shut_down(this->peer);
+			}
+			return r;
+		}
+	};
+
+	void test_shutdown_both_during_the_owners_close_spares_the_socket_that_took_the_number()
+	{
+		int sv[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		reused_at_close_conn c(sv[0], addr);
+		c.set_read_timeout(3000);
+		::close(sv[1]);
+		char* line = NULL;
+		cut_assert_operator(c.readline(&line), <, 0);		// end of stream: the connection closes itself
+		cut_assert_equal_int(sv[0], c.number);
+		const bool hit = c.hit;
+		::close(c.number);
+		::close(c.peer);
+		cut_assert_false(hit, cut_message("shutdown_both() shut down the unrelated socket that had taken the number"));
+	}
+
+	// shutdown_both() is held between reading the number and using it while the owner calls close()
+	class closed_during_shutdown_conn : public connection_tcp {
+	public:
+		pthread_t closer;
+		int close_done;
+		bool started, released;
+		closed_during_shutdown_conn(int sock, const struct sockaddr_un& a): connection_tcp(sock, a), closer(), close_done(0), started(false), released(false) { }
+		static void* run_close(void* p) {
+			closed_during_shutdown_conn* c = static_cast<closed_during_shutdown_conn*>(p);
+			c->close();
+			__atomic_store_n(&c->close_done, 1, __ATOMIC_SEQ_CST);
+			return NULL;
+		}
+	protected:
+		virtual int _sys_shutdown(int fd) {
+			this->started = pthread_create(&this->closer, NULL, &closed_during_shutdown_conn::run_close, this) == 0;
+			for (int i = 0; i < 300 && !__atomic_load_n(&this->close_done, __ATOMIC_SEQ_CST); i++) {
+				usleep(1000);
+			}
+			this->released = fcntl(fd, F_GETFD) < 0;		// the number is free: any new socket may get it
+			return connection_tcp::_sys_shutdown(fd);
+		}
+	};
+
+	void test_the_number_is_not_released_while_shutdown_both_is_using_it()
+	{
+		int sv[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		closed_during_shutdown_conn c(sv[0], addr);
+		c.shutdown_both();
+		cut_assert_true(c.started);
+		pthread_join(c.closer, NULL);
+		cut_assert_true(shut_down(sv[1]));
+		::close(sv[1]);
+		cut_assert_false(c.is_available());
+		cut_assert_false(c.released, cut_message("close() released the number while shutdown_both() held it"));
+	}
+	// }}}
+
 	void teardown()
 	{
 		delete stats_object;

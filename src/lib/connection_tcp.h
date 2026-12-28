@@ -128,6 +128,11 @@ protected:
 	// the syscall read, and the clock stamped on the chunk it returned.
 	virtual ssize_t _sys_read(char* buf, size_t len) { return ::read(this->_sock, buf, len); };
 	virtual uint64_t _recv_clock() { return connection_tcp::_now_ms(); };
+	// The two calls made on the descriptor number that decide WHICH socket is
+	// hit, as virtual methods only so a test can act between the number being
+	// read and used (close() and shutdown_both() run on different threads).
+	virtual int _sys_close(int fd) { return ::close(fd); };
+	virtual int _sys_shutdown(int fd) { return ::shutdown(fd, SHUT_RDWR); };
 
 public:
 	static int read_timeout;												// msec, connections this process opens
@@ -174,7 +179,7 @@ public:
 	void set_dial_label(const string& l) { this->_dial_label = l; };
 	const string& get_dial_label() const { return this->_dial_label; };
 	// wakes a thread blocked in read()/write() on this socket from another thread (the descriptor stays open until close())
-	void shutdown_both() { const int s = this->_sock; if (s >= 0) { ::shutdown(s, SHUT_RDWR); } };
+	void shutdown_both() { const int s = this->_sock; if (s >= 0) { this->_sys_shutdown(s); } };
 	void set_sender_given_up(bool v) { this->_sender_given_up = v; };
 	virtual int read(char** p, int expect_len, bool readline, bool& actual);
 	virtual int readline(char** p);

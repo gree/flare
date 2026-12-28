@@ -9,6 +9,8 @@
  */
 #include <cppcutter.h>
 #include <errno.h>
+#include <pthread.h>
+#include <algorithm>
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -99,6 +101,42 @@ namespace test_standby_hold {
 		return s;
 	}
 
+	// the runner's connection inside its own close(): the number has been released and an unrelated socket has it
+	struct drop_in_close_conn : public connection_tcp {
+		dial_slot* slot;
+		shared_dial_session session;
+		int number, peer;
+		bool hit;
+		drop_in_close_conn(int sock, const struct sockaddr_un& a): connection_tcp(sock, a), slot(NULL), number(-1), peer(-1), hit(false) { }
+		static void* run_drop(void* p) {
+			drop_in_close_conn* c = static_cast<drop_in_close_conn*>(p);
+			c->slot->drop(c->session);
+			return NULL;
+		}
+		virtual int _sys_close(int fd) {
+			const int r = connection_tcp::_sys_close(fd);
+			int sv[2];
+			pthread_t t;
+			if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+				return r;
+			}
+			if (sv[1] == fd) {
+				std::swap(sv[0], sv[1]);
+			} else if (sv[0] != fd && dup2(sv[0], fd) == fd) {
+				::close(sv[0]);
+				sv[0] = fd;
+			}
+			if (sv[0] == fd && pthread_create(&t, NULL, &drop_in_close_conn::run_drop, this) == 0) {
+				this->number = fd;
+				this->peer = sv[1];
+				pthread_join(t, NULL);
+				struct pollfd p = { sv[1], POLLRDHUP, 0 };
+				this->hit = poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP)) != 0;
+			}
+			return r;
+		}
+	};
+
 	void setup()
 	{
 		stats_object = new stats();
@@ -130,6 +168,37 @@ namespace test_standby_hold {
 			return slot.adopt(new_s, 1000, why);
 		}
 	};
+
+	// the main thread's drop() at a stop while the thread that reads the session closes it on an error
+	void test_drop_during_the_sessions_own_close_spares_the_socket_that_took_the_number()
+	{
+		dial_slot slot(0, kHoldMs);
+		int sv[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		drop_in_close_conn* c = new drop_in_close_conn(sv[0], addr);
+		shared_dial_session s(new dial_session());
+		s->conn.reset(c);
+		s->hello.partition = 0;
+		s->hello.cluster_id = "uid-1";
+		s->hello.id = ident("old");
+		s->from = "10.0.0.1:1";
+		string why;
+		cut_assert_equal_int(dial_slot::adopt_done, slot.adopt(s, 1000, why));
+		c->slot = &slot;
+		c->session = s;
+		::close(sv[1]);		// the master is gone: the next read ends in the connection's own close()
+		char* line = NULL;
+		cut_assert_operator(c->readline(&line), <, 0);
+		c->session.reset();
+		cut_assert_equal_int(sv[0], c->number);
+		const bool hit = c->hit;
+		::close(c->number);
+		::close(c->peer);
+		cut_assert_false(hit, cut_message("drop() shut down the unrelated socket that had taken the number"));
+	}
 
 	void test_the_first_hello_is_adopted_with_the_first_session()
 	{

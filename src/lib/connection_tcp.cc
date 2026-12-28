@@ -929,7 +929,7 @@ string connection_tcp::get_path() const {
  */
 int connection_tcp::close() {
 	if (this->_sock >= 0) {
-		if (::close(this->_sock) < 0) {
+		if (this->_sys_close(this->_sock) < 0) {
 			log_err("close() failed: %s (%d)", strerror(errno), errno);
 		} else {
 			log_debug("socket closed(%d)", this->_sock);

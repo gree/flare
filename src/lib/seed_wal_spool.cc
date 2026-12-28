@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <memory>
 #include <sstream>
 
 #include <boost/lexical_cast.hpp>
@@ -1347,13 +1348,20 @@ void seed_wal_spool::stop() {
 	if (!p->started) {
 		return;
 	}
+	// a read blocked on the source ends now, by a shutdown of a duplicate of the reader's socket: the reader alone keeps its
+	// connection, its buffers and its close. Closing the connection from here raced the reader's own read and close (a
+	// second close of the descriptor, read buffers freed under the reader). The duplicate is taken under the mutex, where
+	// the reader cannot close the connection (it does so only under it), and is closed after the join.
+	std::unique_ptr<socket_kick> kick;
 	pthread_mutex_lock(&p->mu);
 	p->stop_req = true;
-	shared_connection c = p->conn;
+	if (p->conn && !p->cfg.borrowed) {
+		kick.reset(new socket_kick(p->conn));
+	}
 	pthread_cond_broadcast(&p->cv);
 	pthread_mutex_unlock(&p->mu);
-	if (c && !p->cfg.borrowed) {
-		c->close();		// a read blocked on the source ends now
+	if (kick) {
+		kick->fire();
 	}
 	pthread_join(p->thread, NULL);
 	p->started = false;

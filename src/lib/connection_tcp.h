@@ -53,8 +53,9 @@ namespace flare {
 typedef class connection_tcp connection_tcp;
 typedef boost::shared_ptr<connection_tcp> shared_connection_tcp;
 
-// orders shutdown_both() (any thread) against the release of the descriptor
-// number by the owning thread; a leaf lock, never held over I/O or close()
+// orders shutdown_both() and peek_closed() (any thread) against the release of
+// the descriptor number by the owning thread; a leaf lock, never held over
+// blocking I/O or close()
 class connection_tcp_sock_mutex {
 public:
 	connection_tcp_sock_mutex() { pthread_mutex_init(&this->_mu, NULL); };
@@ -206,15 +207,18 @@ public:
 		}
 		this->_sock_mu.unlock();
 	};
-	// true when this connection is closed, the peer closed its end or the socket is broken: nothing is consumed, nothing is
-	// waited for
+	// true when this connection is closed, the peer closed its end or the socket is broken: no byte is consumed and none is
+	// waited for. Safe from any thread like shutdown_both(): the peek runs under _sock_mu (it does not block), so it never
+	// reads a socket that took the number of this connection's closed one.
 	bool peek_closed() {
-		const int sock = this->_sock;
-		if (sock < 0) {
-			return true;
+		this->_sock_mu.lock();
+		bool closed = true;
+		if (this->_sock >= 0) {
+			const ssize_t n = this->_sys_peek(this->_sock);
+			closed = n == 0 || (n < 0 && !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
 		}
-		const ssize_t n = this->_sys_peek(sock);
-		return n == 0 || (n < 0 && !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+		this->_sock_mu.unlock();
+		return closed;
 	};
 	void set_sender_given_up(bool v) { this->_sender_given_up = v; };
 	virtual int read(char** p, int expect_len, bool readline, bool& actual);

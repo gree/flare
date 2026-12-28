@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <connection_tcp.h>
 
 #include <fstream>
@@ -1571,6 +1572,261 @@ namespace test_wal_standby {
 		src->close();
 		delete src;
 		cut_remove_path(root.c_str(), NULL);
+	}
+	// }}}
+
+	// {{{ "busy space": the source has no room for a concurrent seed, so the next attempt is the serial seed
+	// A master as the standby sees it up to the refusal: `stats` names its identity, repl_snapshot is answered `reply`.
+	// Pull mode: the standby connects here. Reverse dial: this side dials `standby_port`, as the master does.
+	struct refusing_master {
+		int					listen_fd, port, standby_port;
+		string				reply;
+		pthread_t			th;
+		pthread_mutex_t		mu;
+		vector<string>		snapshots;		// the repl_snapshot request lines
+		string				epoch;
+		int					stop;
+		refusing_master(const string& r): listen_fd(-1), port(0), standby_port(0), reply(r), epoch("e1"), stop(0) {
+			pthread_mutex_init(&this->mu, NULL);
+		}
+		~refusing_master() { pthread_mutex_destroy(&this->mu); }
+		bool stopping() { return __atomic_load_n(&this->stop, __ATOMIC_SEQ_CST) != 0; }
+		vector<string> requests() {
+			pthread_mutex_lock(&this->mu);
+			const vector<string> v = this->snapshots;
+			pthread_mutex_unlock(&this->mu);
+			return v;
+		}
+		void set_epoch(const string& e) {
+			pthread_mutex_lock(&this->mu);
+			this->epoch = e;
+			pthread_mutex_unlock(&this->mu);
+		}
+		string current_epoch() {
+			pthread_mutex_lock(&this->mu);
+			const string e = this->epoch;
+			pthread_mutex_unlock(&this->mu);
+			return e;
+		}
+	};
+	// one line, the newline stripped; false = the peer closed or the fake is stopping
+	bool fake_read_line(refusing_master& m, int fd, string& line) {
+		line.clear();
+		while (!m.stopping()) {
+			struct pollfd pf = { fd, POLLIN, 0 };
+			if (poll(&pf, 1, 50) <= 0) {
+				continue;
+			}
+			char ch;
+			if (read(fd, &ch, 1) != 1) {
+				return false;
+			}
+			if (ch == '\n') {
+				return true;
+			}
+			if (ch != '\r') {
+				line += ch;
+			}
+		}
+		return false;
+	}
+	void fake_write(int fd, const string& s) {
+		(void)send(fd, s.data(), s.size(), MSG_NOSIGNAL);
+	}
+	string fake_stats(refusing_master& m) {
+		return "STAT rocksdb_source_epoch " + m.current_epoch() + "\r\nSTAT rocksdb_incarnation i1\r\nSTAT rocksdb_master_id m1\r\nEND\r\n";
+	}
+	void fake_record(refusing_master& m, const string& line) {
+		pthread_mutex_lock(&m.mu);
+		m.snapshots.push_back(line);
+		pthread_mutex_unlock(&m.mu);
+	}
+	static void* refusing_pull_main(void* arg) {
+		refusing_master& m = *static_cast<refusing_master*>(arg);
+		while (!m.stopping()) {
+			struct pollfd pf = { m.listen_fd, POLLIN, 0 };
+			if (poll(&pf, 1, 50) <= 0) {
+				continue;
+			}
+			const int fd = accept(m.listen_fd, NULL, NULL);
+			if (fd < 0) {
+				continue;
+			}
+			string line;
+			while (fake_read_line(m, fd, line)) {
+				if (line == "stats") {
+					fake_write(fd, fake_stats(m));
+				} else if (line.compare(0, 14, "repl_snapshot ") == 0) {
+					fake_record(m, line);
+					fake_write(fd, m.reply);
+					break;
+				} else {
+					break;
+				}
+			}
+			close(fd);
+		}
+		return NULL;
+	}
+	int fake_connect(int port) {
+		const int fd = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in a;
+		memset(&a, 0, sizeof(a));
+		a.sin_family = AF_INET;
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		a.sin_port = htons(port);
+		if (connect(fd, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)) != 0) {
+			close(fd);
+			return -1;
+		}
+		return fd;
+	}
+	static void* refusing_dial_main(void* arg) {
+		refusing_master& m = *static_cast<refusing_master*>(arg);
+		while (!m.stopping()) {
+			const int ctl = fake_connect(m.standby_port);
+			if (ctl < 0) {
+				usleep(50000);
+				continue;
+			}
+			const string id = " cid " + m.current_epoch() + " i1 m1";
+			fake_write(ctl, "repl_dial 0" + id + "\r\n");
+			string line;
+			while (fake_read_line(m, ctl, line)) {
+				if (line == "stats") {
+					fake_write(ctl, fake_stats(m));
+					continue;
+				}
+				istringstream is(line);
+				string verb, partition, gen, attempt;
+				is >> verb >> partition >> gen >> attempt;
+				if (verb != "repl_snapshot_request") {
+					continue;		// repl_dial_ok
+				}
+				fake_write(ctl, "OK\r\n");
+				const int snap = fake_connect(m.standby_port);
+				if (snap < 0) {
+					break;
+				}
+				fake_write(snap, "repl_dial_snapshot 0" + id + " " + gen + " " + attempt + "\r\n");
+				string request;
+				if (fake_read_line(m, snap, request)) {
+					fake_record(m, request);
+					fake_write(snap, m.reply);
+				}
+				close(snap);
+			}
+			close(ctl);
+		}
+		return NULL;
+	}
+
+	struct refused_run {
+		vector<string>	requests;
+		string			status;
+	};
+	bool offers_seed_token(const string& request) {
+		return request.find(" seed ") != string::npos;
+	}
+	// The standby seeds against a source that refuses every snapshot with `reply` until it has asked `asks` times.
+	// `change_epoch`: the source is another history after the first refusal.
+	void run_against_refusing_master(bool dial, const string& reply, size_t asks, bool change_epoch, refused_run& out) {
+		const string root = "tmp_standby_busy_space";
+		cut_remove_path(root.c_str(), NULL);
+		mkdir(root.c_str(), 0700);
+		char cwd[4096];
+		cut_assert_not_null(getcwd(cwd, sizeof(cwd)));
+		const string dir = string(cwd) + "/" + root + "/p0";
+		signal(SIGPIPE, SIG_IGN);
+
+		refusing_master m(reply);
+		m.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+		cut_assert_operator(m.listen_fd, >=, 0);
+		struct sockaddr_in a;
+		memset(&a, 0, sizeof(a));
+		a.sin_family = AF_INET;
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		cut_assert_equal_int(0, bind(m.listen_fd, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)));
+		socklen_t l = sizeof(a);
+		cut_assert_equal_int(0, getsockname(m.listen_fd, reinterpret_cast<struct sockaddr*>(&a), &l));
+		m.port = ntohs(a.sin_port);
+
+		standby_process sp;
+		sp.config_path = dir + ".conf";
+		{
+			ofstream f(sp.config_path.c_str());
+			f << "status_interval_s = 1\nblock_cache_mb = 8\nwrite_buffer_mb = 8\nretry_initial_ms = 100\nretry_max_ms = 100\n"
+				<< "reseed_min_interval_s = 0\n";
+			if (dial) {
+				// the port just bound is free again for the standby: the fake master dials it
+				close(m.listen_fd);
+				m.listen_fd = -1;
+				m.standby_port = m.port;
+				f << "mode = dial\nlisten = 127.0.0.1:" << m.standby_port << "\ncluster_id = cid\nallow_from = 127.0.0.1/32\n"
+					<< "[partition 0]\ndata_dir = " << dir << "\n";
+			} else {
+				cut_assert_equal_int(0, listen(m.listen_fd, 4));
+				f << "[partition 0]\nsource = 127.0.0.1:" << m.port << "\ndata_dir = " << dir << "\n";
+			}
+		}
+		cut_assert_equal_int(0, pthread_create(&m.th, NULL, dial ? &refusing_dial_main : &refusing_pull_main, &m));
+		cut_assert_equal_int(0, pthread_create(&sp.thread, NULL, &run_standby_process, &sp));
+		bool changed = false;
+		for (int i = 0; i < 800 && m.requests().size() < asks; i++) {
+			usleep(5000);
+			if (change_epoch && !changed && m.requests().size() >= 1) {
+				m.set_epoch("e2");
+				changed = true;
+			}
+		}
+		out.requests = m.requests();
+		// the status file is written once a second: wait for the next one
+		usleep(1500000);
+		out.status = read_whole(dir + "/" + kStatusFileName);
+		sp.stop = 1;
+		pthread_join(sp.thread, NULL);
+		__atomic_store_n(&m.stop, 1, __ATOMIC_SEQ_CST);
+		pthread_join(m.th, NULL);
+		if (m.listen_fd >= 0) {
+			close(m.listen_fd);
+		}
+		cut_remove_path(root.c_str(), NULL);
+		cut_assert_equal_int(0, sp.rc);
+		cut_assert_operator_int(static_cast<int>(out.requests.size()), >=, static_cast<int>(asks));
+	}
+	void assert_space_refusal_goes_serial(bool dial) {
+		refused_run r;
+		run_against_refusing_master(dial, "SERVER_ERROR busy space\r\n", 3, false, r);
+		cut_assert_true(offers_seed_token(r.requests[0]));
+		for (size_t i = 1; i < r.requests.size(); i++) {
+			cut_assert_false(offers_seed_token(r.requests[i]), cut_message("%s", r.requests[i].c_str()));
+		}
+		// counted once: the serial attempts answered the same are not concurrent seeds
+		cut_assert_equal_string("source_no_space:1", status_value(r.status, "seed_aborted").c_str(), cut_message("%s", r.status.c_str()));
+	}
+	void test_standby_refused_busy_space_asks_for_the_serial_seed_next() {
+		assert_space_refusal_goes_serial(false);
+	}
+	void test_dial_standby_refused_busy_space_asks_for_the_serial_seed_next() {
+		assert_space_refusal_goes_serial(true);
+	}
+	void test_standby_refused_plain_busy_keeps_the_offer() {
+		refused_run r;
+		run_against_refusing_master(false, "SERVER_ERROR busy\r\n", 3, false, r);
+		for (size_t i = 0; i < r.requests.size(); i++) {
+			cut_assert_true(offers_seed_token(r.requests[i]));
+		}
+		cut_assert_null(strstr(r.status.c_str(), "source_no_space"));
+	}
+	void test_standby_offers_again_to_another_source_history() {
+		refused_run r;
+		run_against_refusing_master(false, "SERVER_ERROR busy space\r\n", 4, true, r);
+		// the first request at e1 and the first at e2 offer; nothing else does
+		size_t offers = 0;
+		for (size_t i = 0; i < r.requests.size(); i++) {
+			offers += offers_seed_token(r.requests[i]) ? 1 : 0;
+		}
+		cut_assert_equal_int(2, static_cast<int>(offers));
 	}
 	// }}}
 }

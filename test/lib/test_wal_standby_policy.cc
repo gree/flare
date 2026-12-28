@@ -1759,4 +1759,28 @@ namespace test_wal_standby_policy {
 		cut_assert_equal_string("cursor_unservable", hold_kind("lsn_purged").c_str());
 	}
 	// }}}
+
+	// {{{ "busy space"
+	void test_a_space_refusal_ends_the_offer_to_that_source_only() {
+		seed_space_refusal r;
+		cut_assert_true(r.offer_allowed("m1", "e1"));
+		r.note("m1", "e1");
+		cut_assert_false(r.offer_allowed("m1", "e1"));
+		cut_assert_false(r.offer_allowed("m1", "e1"));
+		// another epoch: offered, and the record of the old history is gone
+		cut_assert_true(r.offer_allowed("m1", "e2"));
+		cut_assert_true(r.offer_allowed("m1", "e1"));
+		// another lineage
+		r.note("m1", "e1");
+		cut_assert_true(r.offer_allowed("m2", "e1"));
+		cut_assert_true(r.offer_allowed("m1", "e1"));
+	}
+	void test_a_space_refusal_is_cleared_by_a_proven_seed() {
+		seed_space_refusal r;
+		r.note("m1", "e1");
+		cut_assert_false(r.offer_allowed("m1", "e1"));
+		r.clear();
+		cut_assert_true(r.offer_allowed("m1", "e1"));
+	}
+	// }}}
 }

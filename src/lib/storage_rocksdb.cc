@@ -4209,6 +4209,10 @@ bool storage_rocksdb::snapshot_serve_admit_space(const string& cp_path, uint64_t
 	return ok;
 }
 
+bool storage_rocksdb::snapshot_serve_admit_estimate(int cls, string& why) {
+	return true;
+}
+
 void storage_rocksdb::set_snapshot_serve_slots(int in_cluster, int external) {
 	pthread_mutex_lock(&this->_mutex_rebuild_status);
 	this->_serve_slots_cap[serve_in_cluster] = in_cluster < 1 ? 1 : in_cluster;

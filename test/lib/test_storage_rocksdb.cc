@@ -46,6 +46,7 @@
 #include <limits>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/inotify.h>
 #include <pthread.h>
 #include <atomic>
 #include <thread>
@@ -14563,6 +14564,97 @@ void test_seed_serve_space_admission() {
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(a));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(b));
 	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(c));
+	drop_rocksdb(m, wal_master_dir);
+}
+
+namespace {
+	// every name created in dir while this lives (a checkpoint that is removed again is still seen)
+	struct created_names {
+		int fd;
+		created_names(const char* dir): fd(inotify_init1(IN_NONBLOCK)) {
+			if (fd >= 0 && inotify_add_watch(fd, dir, IN_CREATE | IN_MOVED_TO) < 0) {
+				::close(fd);
+				fd = -1;
+			}
+		}
+		~created_names() { if (fd >= 0) ::close(fd); }
+		// how many of the names seen since the last call start with prefix
+		int count(const string& prefix) {
+			int n = 0;
+			char b[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
+			ssize_t r;
+			while ((r = read(fd, b, sizeof(b))) > 0) {
+				for (char* p = b; p < b + r;) {
+					const struct inotify_event* e = reinterpret_cast<const struct inotify_event*>(p);
+					if (e->len > 0 && string(e->name).compare(0, prefix.size(), prefix) == 0) n++;
+					p += sizeof(struct inotify_event) + e->len;
+				}
+			}
+			return n;
+		}
+	};
+}
+
+// a serve refused for space changes nothing on the source: no checkpoint directory and no memtable flush
+// (a flush grows the WAL/SST bytes the receiver's next, serial, attempt has to fit)
+void test_seed_serve_space_refusal_leaves_the_source_unflushed() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 3);
+	const uint64_t entries = m->int_property_for_test("rocksdb.num-entries-active-mem-table");
+	const uint64_t sst = m->int_property_for_test("rocksdb.live-sst-files-size");
+	const uint64_t blob = m->int_property_for_test("rocksdb.live-blob-file-size");
+	cut_assert_operator(entries, >, (uint64_t)0);
+	m->set_rebuild_reserve_bytes(m->rebuild_space_available() + (1LL << 40));
+	created_names created(wal_master_dir);
+	cut_assert_operator(created.fd, >=, 0);
+	{
+		shared_connection c(new connection_sstream(""));
+		seed_serve_op op(c, m);
+		op.offer_seed(seed_tok);
+		op._run_server();
+		const string out = static_cast<connection_sstream*>(c.get())->get_output();
+		cut_assert_true(out.find("SERVER_ERROR busy space") == 0, cut_message("[%s]", out.c_str()));
+	}
+	cut_assert_equal_int(0, created.count("snapshot.serve."));
+	cppcut_assert_equal(entries, m->int_property_for_test("rocksdb.num-entries-active-mem-table"));
+	cppcut_assert_equal(sst, m->int_property_for_test("rocksdb.live-sst-files-size"));
+	cppcut_assert_equal(blob, m->int_property_for_test("rocksdb.live-blob-file-size"));
+	cut_assert_equal_int(0, seed_stats(m).pins_held);
+	cut_assert_true(m->file_deletions_enabled());
+	cut_assert_false(m->is_snapshot_serving());
+	cut_assert_false(m->seed_attach_known(seed_tok));
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).space_busy);
+	cppcut_assert_equal((uint64_t)1, seed_stats(m).slot_busy[0]);
+	drop_rocksdb(m, wal_master_dir);
+}
+
+// the estimate counts what the checkpoint would hold: the memtables (flushed by it) and, once flushed, the files —
+// values of 4 KB and more are in blob files, not SSTs. A serve the slots refuse anyway is not answered "space"
+void test_seed_serve_space_estimate() {
+	storage_rocksdb* m = make_rocksdb(wal_master_dir);
+	fill_incompressible(m, 3);
+	const int64_t margin = 256 * 1024;
+	string why;
+	m->set_rebuild_reserve_bytes(0);
+	cut_assert_true(m->snapshot_serve_admit_estimate(storage_rocksdb::serve_in_cluster, why));
+	cppcut_assert_equal((uint64_t)0, seed_stats(m).space_busy);
+	// in the memtables only
+	m->set_rebuild_reserve_bytes(m->rebuild_space_available() - margin);
+	cut_assert_false(m->snapshot_serve_admit_estimate(storage_rocksdb::serve_in_cluster, why));
+	cut_assert_true(why.find("estimate") != string::npos, cut_message("[%s]", why.c_str()));
+	// in the blob and SST files
+	m->set_rebuild_reserve_bytes(0);
+	string cp;
+	uint64_t seq = 0;
+	cut_assert_equal_int(0, m->create_snapshot_checkpoint(cp, seq, storage_rocksdb::serve_in_cluster, false));
+	cut_assert_operator(m->int_property_for_test("rocksdb.live-blob-file-size"), >, (uint64_t)(2 << 20));
+	m->set_rebuild_reserve_bytes(m->rebuild_space_available() - margin);
+	// the in-cluster slot is taken: create answers "busy", the estimate does not turn it into "space"
+	cut_assert_true(m->snapshot_serve_admit_estimate(storage_rocksdb::serve_in_cluster, why));
+	cut_assert_false(m->snapshot_serve_admit_estimate(storage_rocksdb::serve_external, why));
+	cut_assert_equal_int(0, m->remove_snapshot_checkpoint(cp));
+	cut_assert_false(m->snapshot_serve_admit_estimate(storage_rocksdb::serve_in_cluster, why));
+	cppcut_assert_equal((uint64_t)3, seed_stats(m).space_busy);
 	drop_rocksdb(m, wal_master_dir);
 }
 

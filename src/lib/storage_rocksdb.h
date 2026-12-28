@@ -831,6 +831,9 @@ public:
 	// running) + S_cp, floor = rocksdb-rebuild-reserve-bytes (0 when unset). false = busy, reason "space" (the serve is
 	// not registered as admitted; the caller removes its checkpoint).
 	bool snapshot_serve_admit_space(const string& cp_path, uint64_t cp_bytes, string& why);
+	// The same admission BEFORE the checkpoint, on an estimate of its size, so that a serve that is refused changes
+	// nothing on the source (CreateCheckpoint flushes the memtables). false = busy, reason "space".
+	bool snapshot_serve_admit_estimate(int cls, string& why);
 	// the whole-serve pin (old receiver, attach-pin off): counted, timed, balanced by serve_pin_drop. 0 = pinned
 	int serve_pin_take(uint64_t& started_ms);
 	void serve_pin_drop(uint64_t started_ms);

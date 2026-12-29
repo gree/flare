@@ -5,6 +5,7 @@
   Called from UnitTests.run.
 -/
 import FlareOperator.StateMachine.CordonReservation
+import FlareOperator.E2E.ProxyMoveEvidence
 
 namespace FlareOperator.UnitTestsReservation
 
@@ -106,6 +107,40 @@ private def revTmpl (mem : String) : Json :=
 
 private def primeOk (r : Except (String × String) PodFact) : Bool := match r with | .ok _ => true | _ => false
 private def primeKind (r : Except (String × String) PodFact) : String := match r with | .error (k, _) => k | _ => ""
+
+def proxyResults : List (String × Bool) := Id.run do
+  let mut r : List (String × Bool) := []
+  -- E11 (run with both workers drained): a proxy (ex-master) whose claim is node-local is planned like a data pod
+  let localNoAff : PvInfo := { pvi with localOrHost := true, hasAffinity := false }
+  let localVols : Except String (List VolRead) := .ok [{ vr localNoAff with sc := .ok { provisioner := "kubernetes.io/no-provisioner" } }]
+  let proxyPlan := planMove baseNodes mpod basePlaced localVols
+  let isBlockedPlan := match proxyPlan.choice with | .blocked _ => true | _ => false
+  let proxyCand : Cand := { cand "c-nodes-0" "uid-p" with role := "proxy", others := [], plan := proxyPlan }
+  let (pstart, pblocked) := next ({} : Config) ({} : Ledger) ["w1"] [proxyCand] 0
+  r := r ++ [("reserve U1: a proxy is planned (needsVolumePlan); an unknown role or a pod not movable is not",
+              needsVolumePlan true "proxy" && needsVolumePlan true "master" && needsVolumePlan true "slave"
+              && !needsVolumePlan true "" && !needsVolumePlan false "proxy")]
+  r := r ++ [("reserve U1: a proxy with a node-local claim is blocked, no move starts (it never ends STUCK)",
+              isBlockedPlan && (match pstart with | .start _ => false | _ => true) && pblocked.length == 1)]
+  let proxyFree := { proxyCand with plan := { choice := .noVolume } }
+  r := r ++ [("reserve U1: a proxy without a claim still starts",
+              match (next ({} : Config) ({} : Ledger) ["w1"] [proxyFree] 0).1 with | .start _ => true | _ => false)]
+  -- E11 harness evidence (FlareOperator.E2E.ProxyMoveEvidence): the start event of THIS move decides, never a reservation alone
+  let ev := FlareOperator.E2E.ProxyMoveEvidence.verdict
+  let planned := "moving pod p-0 (proxy) off cordoned node w1: started (reseed; nodes w4), request mv2-abc"
+  let unplanned := "moving pod p-0 (proxy) off cordoned node w1: started (keep), request mv2-abc"
+  let other := "moving pod p-0 (proxy) off cordoned node w1: started (reseed; nodes w4), request mv1-old"
+  r := r ++ [("reserve E11 evidence: a start event with a destination for this move id is planned",
+              match ev "p-0" "mv2-abc" [planned] with | .ok true => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: a start event with no destination is the unplanned move",
+              match ev "p-0" "mv2-abc" [unplanned] with | .ok false => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: the start reason already rewritten and only a reservation recorded (no start event of this move) is unobserved, not planned",
+              match ev "p-0" "mv2-abc" [] with | .error _ => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: a planned start event of ANOTHER move id does not stand for this one",
+              match ev "p-0" "mv2-abc" [other] with | .error _ => true | _ => false)]
+  r := r ++ [("reserve E11 evidence: a move with no id in the record is unobserved",
+              match ev "p-0" "" [planned] with | .error _ => true | _ => false)]
+  return r
 
 set_option maxRecDepth 20000 in
 def results : List (String × Bool) := Id.run do

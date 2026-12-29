@@ -18,8 +18,12 @@
   C3  during an external seed an in-cluster rebuild (a replica of the same partition on an empty volume) is served by the
       same master concurrently: the replica is Ready again while the external seed is still transferring, and the master
       never answered the in-cluster class busy.
-  C4  a reader that stops for longer than the TTL: the seed ends at once with seed_wal_lost, WHILE the transfer runs (not
-      after the commit); the live copy, its cursor and its seed_seq are untouched; with the stall lifted the retry completes.
+  C4  a reader that stops for longer than the TTL: the seed ends with seed_wal_lost when the reader asks again, WHILE the
+      transfer runs (not after the commit); the live copy, its cursor and its seed_seq are untouched; with the stall lifted
+      the retry completes. Two things make the master really lose the reader's position: seed_spool_max_lag_s is raised
+      (the default 120 s is shorter than the 180 s stall and ends the seed as spool_disk_slow first), and the master is
+      made to take checkpoints (`checkpointMaster`): the suite's writes never fill a memtable, so no WAL file would
+      otherwise be archived, let alone purged.
   C5  the receiver restarts in the middle of the transfer (a later seed): the staging directory and the spool are removed,
       the live copy is as it was, the next attempt takes a new checkpoint and completes.
   C6  the receiver restarts during the replay: STANDBY_STATE still names the spool, the restarted process resumes from it
@@ -105,11 +109,27 @@ private def writeConf (kbps : Nat) (extra : String := "") : IO Unit :=
 private def lift : IO Unit :=
   discard <| sx "rm -f /data/conf.extra /data/seed-slow /data/seed-replay-barrier"
 
+/-- The first run of digits after `marker` in `line`. -/
+private def numAfter (line marker : String) : Option Nat :=
+  match line.splitOn marker with
+  | _ :: rest :: _ => (rest.takeWhile Char.isDigit).toNat?
+  | _ => none
+
+/-- The size of the standby's copy of partition 0. `snapshot_bytes` of the status is the running process's own count and is
+    0 after a restart (a test that follows a restart got 1 KB/s from it, a transfer of over half an hour), so the last
+    `SEEDED from` line of the pod's log is read then. -/
+private def copyBytes : IO Nat := do
+  let now := (← statusNat 0 "snapshot_bytes").getD 0
+  if now > 0 then return now
+  let seeded := (← standbyLines).filter (containsSubstr · "partition 0: SEEDED from")
+  let some n := seeded.getLast?.bind (numAfter · "(reverse dial): ")
+    | throw (IO.userError "the size of the standby's copy is unknown: no snapshot_bytes in the status and no SEEDED line in the log")
+  return n
+
 /-- A throttle (KB/s) that makes the transfer of the standby's current copy last about `seconds` (the transfer is shorter
     than bytes / rate by what the throttle does not count, so callers ask for about twice what they need). -/
 private def kbpsFor (seconds : Nat) : IO Nat := do
-  let bytes := (← statusNat 0 "snapshot_bytes").getD 0
-  return max 1 (bytes / 1024 / seconds)
+  return max 1 ((← copyBytes) / 1024 / seconds)
 
 /-- The follower restarted with `writeConf` and following again. -/
 private def restartWith (kbps : Nat) (extra : String := "") : IO Bool := do
@@ -227,12 +247,6 @@ private def c1 : IO TestResult := do
   | none => return .pass
 
 /-! ## C2 (in-cluster) -/
-
-/-- The first run of digits after `marker` in `line`. -/
-private def numAfter (line marker : String) : Option Nat :=
-  match line.splitOn marker with
-  | _ :: rest :: _ => (rest.takeWhile Char.isDigit).toNat?
-  | _ => none
 
 private def pvcUidOf (name : String) : IO String := do
   match ← kubectlGetJsonpath "pvc" name ns "{.metadata.uid}" with
@@ -377,13 +391,26 @@ private def c3 : IO TestResult := do
 
 /-! ## C4 -/
 
+/-- Make the master take a checkpoint: it flushes every column family, so the WAL files up to here are archived, and the
+    archive is purged by the 60 s TTL at a later flush. A `repl_snapshot` with a seed token is served beside the standby's
+    own serve; only the header line is read. True when the header came. -/
+private def checkpointMaster (ip : String) (n : Nat) : IO Bool := do
+  let digits := toString n
+  let token := String.mk (List.replicate (32 - digits.length) '0') ++ digits
+  match ← execInDebugPod debugPod ns s!"(printf 'repl_snapshot 0 seed {token}\\r\\n'; sleep 2) | nc -w 3 {ip} {port} | head -n 1" with
+  | .ok o => return o.startsWith "SNAPSHOT "
+  | .error _ => return false
+
 private def c4 : IO TestResult := do
   let c := ctx "c4-reader-behind"
   if let some why ← ready then return .fail why
   -- the transfer is long, and every spool segment write waits 3 x the WAL TTL: a reader that has stopped
   let kbps ← kbpsFor 900
   discard <| sx s!"echo {3 * walTtlS * 1000} > /data/seed-slow"
-  if !(← restartWith kbps) then return .fail "the standby did not follow after the restart with the throttle"
+  -- the spool's own lag bound out of the way: the stall is to be ended by what the master answers
+  if !(← restartWith kbps "seed_spool_max_lag_s = 3600\\n") then
+    return .fail "the standby did not follow after the restart with the throttle"
+  let some (_, mIp) ← master 0 | return .fail (notSetUp "the master of partition 0 is not known")
   let seed0 ← seedCount 0
   let seq0 := ((← stateField 0 "seed_seq").bind (·.toNat?)).getD 0
   let cursor0 := (← statusNat 0 "cursor").getD 0
@@ -394,13 +421,23 @@ private def c4 : IO TestResult := do
     return .fail (notSetUp "the standby never reported seed_stage transfer")
   let t0 ← IO.monoMsNow
   let stillTransferring ← IO.mkRef false
+  let checkpoints ← IO.mkRef (0 : Nat)
+  let nextCheckpoint ← IO.mkRef (t0 + 20000)
   let ended ← sampleUntil "the seed is aborted with seed_wal_lost" 600 (do return (← abortedOf "seed_wal_lost") > aborted0) do
     if (← statusField 0 "seed_stage") == some "transfer" then stillTransferring.set true
+    -- every 20 s while the reader is stopped: one archives the file with its position, a later one purges it
+    let now ← IO.monoMsNow
+    if now ≥ (← nextCheckpoint.get) then
+      nextCheckpoint.set (now + 20000)
+      if ← checkpointMaster mIp now then checkpoints.modify (· + 1)
   let took := ((← IO.monoMsNow) - t0) / 1000
   discard <| c.stopLoad "c4" 2
-  if !ended then return .fail s!"the seed was not aborted with seed_wal_lost within 600 s (status {(← status 0).getD "none"})"
+  c.event s!"checkpoints of the master taken while the reader was stopped: {← checkpoints.get}"
+  if !ended then
+    if (← checkpoints.get) == 0 then return .fail (notSetUp "no checkpoint of the master could be taken: its WAL was never purged")
+    return .fail s!"the seed was not aborted with seed_wal_lost within 600 s (status {(← status 0).getD "none"})"
   c.event s!"aborted after {took} s; the transfer was still running at a sample: {← stillTransferring.get}"
-  -- promptly: while the transfer (400 s at this throttle) was still running, never after the commit
+  -- promptly: while the transfer (over 400 s at this throttle) was still running, never after the commit
   if took > 330 then return .fail s!"the abort came after {took} s: not before the end of the transfer"
   if (← seedCount 0) != seed0 then return .fail s!"seed_count {seed0} -> {← seedCount 0}: a snapshot was committed from the aborted seed"
   if ((← stateField 0 "seed_seq").bind (·.toNat?)).getD 0 != seq0 && (← stateField 0 "phase") == some "following" then
@@ -432,6 +469,9 @@ private def c5 : IO TestResult := do
   -- attempt's own)
   if !(← stopStandby) then return .fail "the follower did not stop"
   lift
+  -- writes while the follower is down: without any the master's sequence stands still, and a new checkpoint carries the
+  -- same number as the one before it (seed_seq 65575 -> 65575 with no load, CI 52332192547)
+  if (← bulkWrite "seedmark" 20 100) == 0 then return .fail (notSetUp "no write was stored while the follower was down")
   startStandby
   let up ← waitForCondition "the restarted follower writes its status" 120 do
     return (← status 0).isSome

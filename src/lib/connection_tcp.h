@@ -37,6 +37,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -52,6 +53,21 @@ namespace flare {
 typedef class connection_tcp connection_tcp;
 typedef boost::shared_ptr<connection_tcp> shared_connection_tcp;
 
+// orders shutdown_both() and peek_closed() (any thread) against the release of
+// the descriptor number by the owning thread; a leaf lock, never held over
+// blocking I/O or close()
+class connection_tcp_sock_mutex {
+public:
+	connection_tcp_sock_mutex() { pthread_mutex_init(&this->_mu, NULL); };
+	~connection_tcp_sock_mutex() { pthread_mutex_destroy(&this->_mu); };
+	void lock() { pthread_mutex_lock(&this->_mu); };
+	void unlock() { pthread_mutex_unlock(&this->_mu); };
+private:
+	pthread_mutex_t		_mu;
+	connection_tcp_sock_mutex(const connection_tcp_sock_mutex&);
+	connection_tcp_sock_mutex& operator=(const connection_tcp_sock_mutex&);
+};
+
 /**
  *	network connection class
  */
@@ -64,6 +80,7 @@ protected:
 	int									_port;
 	string							_path;
 	int									_sock;
+	connection_tcp_sock_mutex		_sock_mu;
 	int									_read_timeout;
 	int									_errno;
 	char*								_read_buf;
@@ -128,6 +145,13 @@ protected:
 	// the syscall read, and the clock stamped on the chunk it returned.
 	virtual ssize_t _sys_read(char* buf, size_t len) { return ::read(this->_sock, buf, len); };
 	virtual uint64_t _recv_clock() { return connection_tcp::_now_ms(); };
+	// The two calls made on the descriptor number that decide WHICH socket is
+	// hit, as virtual methods only so a test can act between the number being
+	// read and used (close() and shutdown_both() run on different threads).
+	virtual int _sys_close(int fd) { return ::close(fd); };
+	virtual int _sys_shutdown(int fd) { return ::shutdown(fd, SHUT_RDWR); };
+	// one byte looked at without consuming it and without waiting (peek_closed)
+	virtual ssize_t _sys_peek(int fd) { char b; return ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT); };
 
 public:
 	static int read_timeout;												// msec, connections this process opens
@@ -173,8 +197,29 @@ public:
 	bool sender_given_up() const { return this->_sender_given_up; };
 	void set_dial_label(const string& l) { this->_dial_label = l; };
 	const string& get_dial_label() const { return this->_dial_label; };
-	// wakes a thread blocked in read()/write() on this socket from another thread (the descriptor stays open until close())
-	void shutdown_both() { const int s = this->_sock; if (s >= 0) { ::shutdown(s, SHUT_RDWR); } };
+	// wakes a thread blocked in read()/write() on this socket from another thread (the descriptor stays open until close()).
+	// Safe against the owner's close(), its own on an I/O error included: the number is never one another socket may have
+	// taken (see _release_sock).
+	void shutdown_both() {
+		this->_sock_mu.lock();
+		if (this->_sock >= 0) {
+			this->_sys_shutdown(this->_sock);
+		}
+		this->_sock_mu.unlock();
+	};
+	// true when this connection is closed, the peer closed its end or the socket is broken: no byte is consumed and none is
+	// waited for. Safe from any thread like shutdown_both(): the peek runs under _sock_mu (it does not block), so it never
+	// reads a socket that took the number of this connection's closed one.
+	bool peek_closed() {
+		this->_sock_mu.lock();
+		bool closed = true;
+		if (this->_sock >= 0) {
+			const ssize_t n = this->_sys_peek(this->_sock);
+			closed = n == 0 || (n < 0 && !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+		}
+		this->_sock_mu.unlock();
+		return closed;
+	};
 	void set_sender_given_up(bool v) { this->_sender_given_up = v; };
 	virtual int read(char** p, int expect_len, bool readline, bool& actual);
 	virtual int readline(char** p);
@@ -260,6 +305,7 @@ private:
 	void _stamp_request_arrival(uint64_t at_ms = 0);
 	static uint64_t _now_ms();
 	void _abort_close();
+	int _release_sock();
 	// off: offset of p in the buffer last returned by a socket read() (-1 = unknown)
 	int _add_read_buf(char* p, int len, int off = -1);
 	uint64_t _recv_ms_at(int off) const;

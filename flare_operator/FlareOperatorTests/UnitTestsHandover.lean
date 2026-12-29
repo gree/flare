@@ -905,6 +905,37 @@ private def prewarmRpcResults : List (String × Bool) := Id.run do
                 && Kubectl.timeoutSecs 100 == "0.100" && Kubectl.timeoutSecs 60000 == "60.000")]
   return r
 
+/-- E2E 52367042204 (node-ops S8 / S9 / S10): an abort with no rollback map
+    (the old master Terminating) starts again in `requested` with V1 already
+    sent. The map names the old master master/down, and that entry is not moot. -/
+private def reRequestedResults : List (String × Bool) := Id.run do
+  let cfg : Config := {}
+  let sent := recordSent (step cfg fresh (okObs 1100)).1 42
+  let again := restartAfterDemote { sent with phase := .aborted } "s:12121" 2000
+  let third := restartAfterDemote { again with phase := .aborted } "s:12121" 3000
+  let demoted := apply pair sent
+  let kept := fun (e : Entry) =>
+    !requestedOldNotMaster e (activeMasterIn demoted)
+      && staleRequestedSuccessors { entries := [e] } cfg (activeMasterIn demoted) == []
+  let reReg : FlareClusterState := { pair with nodeMap := pair.nodeMap.map fun (k, n) =>
+    if k == "m:12121" then (k, { n with role := .Slave, state := .Prepare }) else (k, n) }
+  -- a retry after the rollback is a new entry that sent no map of its own
+  let retried := retryDecision cfg (some { sent with phase := .aborted, vBack := some 44, rbWindowClosed := true, oldUid := "p1" })
+    "m:12121" "p1" 100000 0 (some "s:12121")
+  let mut r : List (String × Bool) := []
+  r := r ++ [("handover: a handover started again after its demote (V1 sent, the old master master/down) is not moot and its successor stays held",
+              again.phase == .requested && again.attempt == 2 && again.v1 == some 42
+                && roleOf demoted "m:12121" == some (.Master, .Down) && kept again)]
+  r := r ++ [("handover: nor is the third attempt",
+              third.phase == .requested && third.attempt == 3 && third.v1 == some 42 && kept third)]
+  r := r ++ [("handover: nor is it for the next leader, which reads it from the ledger JSON",
+              (Entry.fromJson? (Entry.toJson again)).any kept)]
+  r := r ++ [("handover: a retry after the rollback map (attempt 2, no map sent by it) is still moot when the old master registered again as a slave",
+              retried.any fun e => e.attempt == 2 && e.v1.isNone
+                && requestedOldNotMaster e (activeMasterIn reReg) && !requestedOldNotMaster e (activeMasterIn pair)
+                && staleRequestedSuccessors { entries := [e] } cfg (activeMasterIn reReg) == ["s:12121"])]
+  return r
+
 -- the checks are one long `do` (each `r := r ++ …` nests the rest): past
 -- ~70 of them the default recursion depth is exceeded
 set_option maxRecDepth 4096 in
@@ -1622,6 +1653,7 @@ def results : List (String × Bool) := Id.run do
   r := r ++ prewarmRpcResults
   r := r ++ prewarmOutcomeResults
   r := r ++ rereadResults
+  r := r ++ reRequestedResults
   r := r ++ preDrainResults
   r := r ++ statusWriteResults
   return r

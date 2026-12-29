@@ -631,17 +631,19 @@ def hoDropCheck (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (e : Handove
     if HandoverDrive.derivedDiscardDue contOn e then
       let _ ← discardDerived ns (HandoverDrive.derivedHid e) (HandoverDrive.derivedDiscardTargets e (discardPodKeys pods st e.partition))
     return true
-  -- nothing was sent and the old master's pod is gone or replaced: the
+  -- still `requested` and the old master's pod is gone or replaced: the
   -- failover of this pass decides, with the successor no longer held
   if Handover.requestedOldGone e oldSameProcess then
-    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the old master {e.oldMaster} is gone before a map was sent; the failover decides and {e.successor} is no longer held"
+    let sent := if e.v1.isNone then "before a map was sent" else "before the handover started again after its demote (V1 was sent)"
+    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the old master {e.oldMaster} is gone {sent}; the failover decides and {e.successor} is no longer held"
     return true
   -- the one-map drain took it before a map was sent
   if e.phase == .requested && (st.lookupNode e.oldMaster).any (·.role == FlareRole.Proxy) then
     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: {e.oldMaster} was drained without it"
     return true
-  -- the map no longer names the old master the partition's Active master
-  -- (re-registered as a slave by a replaced pod, removed): the failover decides
+  -- no map sent yet (`v1` unset) and the map no longer names the old master
+  -- the partition's Active master (re-registered as a slave by a replaced pod,
+  -- removed): the failover decides
   if Handover.requestedOldNotMaster e (Handover.activeMasterIn st) then
     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the map no longer names {e.oldMaster} the partition's Active master before a map was sent; the failover decides and {e.successor} is no longer held"
     return true

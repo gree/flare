@@ -10,13 +10,22 @@ A leg (one seed under load) is written by the suite:
    "load_start", "trigger" (epoch s), "lines": [{"src": receiver, "line": "<kubectl --timestamps line>"}],
    "caught_up": epoch s | null (external standby at the master's position), "master_before", "master_after",
    "attached_before", "attached_after" (the master's seed_reader_attached_total),
-   "samples": [{"pod", "role", ...seed_load_sample.sh}], "loads": [[partial per section] per writer pod]}
+   "samples": [{"pod", "role", ...seed_load_sample.sh, gauges every ~10 s}],
+   "counters": [{"pod", "role", ...seed_load_counters.sh, cumulative counters ~2/s} of master, writers, runner],
+   "loads": [[partial per section] per writer pod]}
+A leg without "counters" (before they existed) has its counters in "samples", every ~10 s.
 
 SECTIONS  before = [load start + 30 s, trigger); prepare = [trigger, first transfer start); transfer = [first
 transfer start, last transfer end) by the receivers' "snapshot bootstrap: receiving" / "snapshot received into";
 catchup = [transfer end, seed done) ("staged rebuild DONE" in the replica; the standby at the master's
 position); after = [done, done + 300 s). A leg that was not the seed it claims to be (serial fallback in an
-`auto` leg, a transfer too short, ...) is listed with its reasons and left out of the comparison.
+`auto` leg, a transfer too short, ...) is listed with its reasons and left out of the comparison ("problems").
+
+RESOURCES  A rate (and the master's working set) is measured in a section only if EVERY pod of its role has at least
+two samples of it inside the section, and they span MIN_COVER of the section: nothing is taken from outside the
+section or extrapolated. Otherwise it is 未計測 (null). In before / transfer / catchup / after that makes the leg
+incomplete ("unmeasured"): it is not a measurement, the suite fails it, and it is no baseline and gets no ratio;
+its values are still listed. `prepare` can be under a second and is not required.
 """
 import calendar
 import glob
@@ -33,6 +42,8 @@ SECTIONS = ["before", "prepare", "transfer", "catchup", "after"]
 WARMUP_S = 30
 AFTER_S = 300
 MIN_TRANSFER_S = 60
+MIN_COVER = 0.8
+REQUIRED = ["before", "transfer", "catchup", "after"]
 
 START = "snapshot bootstrap: receiving"
 END = "snapshot received into"
@@ -150,70 +161,113 @@ def load_rows(leg):
     return rows
 
 
-def series(leg, role, b0, b1):
+def series(samples, role, key, b0, b1):
+    """pod -> sorted [(t, value)] of `key` in [b0, b1], for every pod of `role` seen anywhere in the leg."""
     by_pod = {}
-    for s in leg.get("samples", []):
-        if s.get("role") == role and b0 <= s["t"] < b1:
-            by_pod.setdefault(s["pod"], []).append(s)
-    return [sorted(v, key=lambda s: s["t"]) for v in by_pod.values()]
+    for s in samples:
+        if s.get("role") == role:
+            pts = by_pod.setdefault(s["pod"], [])
+            if b0 <= s["t"] <= b1 and s.get(key) is not None:
+                pts.append((s["t"], s[key]))
+    return {pod: sorted(v) for pod, v in by_pod.items()}
+
+
+def counters(leg):
+    return leg.get("counters") or leg.get("samples", [])
+
+
+def coverage(leg, role, key, b0, b1):
+    """(samples, covered seconds, why not measured or None) of the role's worst pod."""
+    pods = series(counters(leg), role, key, b0, b1)
+    if not pods:
+        return 0, 0.0, "no sample of role %s" % role
+    span, n, pod = min((v[-1][0] - v[0][0] if v else 0.0, len(v), pod) for pod, v in pods.items())
+    if n < 2 or span <= 0:
+        return n, span, "%s: %d sample(s) in %.1f s" % (pod, n, b1 - b0)
+    if span < MIN_COVER * (b1 - b0):
+        return n, span, "samples cover %.1f of %.1f s" % (span, b1 - b0)
+    return n, span, None
 
 
 def rate(leg, role, key, b0, b1, scale):
-    """Sum over the role's pods of (increase of a cumulative counter / elapsed) / scale."""
-    total, seen = 0.0, False
-    for pod in series(leg, role, b0, b1):
-        pts = [(s["t"], s[key]) for s in pod if s.get(key) is not None]
-        if len(pts) > 1 and pts[-1][0] > pts[0][0]:
-            d = pts[-1][1] - pts[0][1]
-            if d >= 0:      # a restarted container starts from 0: not a rate
-                total += d / (pts[-1][0] - pts[0][0]) / scale
-                seen = True
-    return round(total, 2) if seen else None
+    """(sum over the role's pods of (increase of a cumulative counter / elapsed) / scale, None) or (None, why)."""
+    why = coverage(leg, role, key, b0, b1)[2]
+    if why:
+        return None, why
+    total = 0.0
+    for pod, pts in series(counters(leg), role, key, b0, b1).items():
+        if any(b[1] < a[1] for a, b in zip(pts, pts[1:])):
+            return None, "%s: the counter went back (a restarted container)" % pod
+        total += (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]) / scale
+    return round(total, 6), None
 
 
 def peak(leg, role, key, b0, b1, scale):
-    v = [s[key] for pod in series(leg, role, b0, b1) for s in pod if s.get(key) is not None]
-    return round(max(v) / scale, 2) if v else None
+    """The maximum of a counter-sampled value, under the same coverage rule as a rate."""
+    why = coverage(leg, role, key, b0, b1)[2]
+    if why:
+        return None, why
+    return round(max(v for pts in series(counters(leg), role, key, b0, b1).values() for _, v in pts) / scale, 2), None
+
+
+def gauge(leg, role, key, b0, b1, scale):
+    """The maximum of a ~10 s gauge: an observation, not required (a short section may have none)."""
+    v = [x for pts in series(leg.get("samples", []), role, key, b0, b1).values() for _, x in pts]
+    return (round(max(v) / scale, 2), None) if v else (None, "no sample")
 
 
 MB = 1048576.0
+PIN = "master serve pin の観測値 max（整数秒、10 s 標本）"
+SAMPLER = "of which the counter sampler, CPU cores"      # part of "master CPU cores": reported, not required
 # name -> (role, how, key, scale)
 RESOURCES = [
     ("master CPU cores", "master", rate, "cpu_usec", 1e6),
-    ("master throttled s/s", "master", rate, "throttled_usec", 1e6),
+    (SAMPLER, "master", rate, "sampler_usec", 1e6),
+    ("master throttled ms/s", "master", rate, "throttled_usec", 1e3),
     ("master working set max MB", "master", peak, "working_set_b", MB),
-    ("master mem stall s/s", "master", rate, "mem_some_us", 1e6),
+    ("master mem stall ms/s", "master", rate, "mem_some_us", 1e3),
     ("master read MB/s (flared)", "master", rate, "proc_rbytes", MB),
     ("master write MB/s (flared)", "master", rate, "proc_wbytes", MB),
     ("master read MB/s (cgroup)", "master", rate, "cg_rbytes", MB),
     ("master write MB/s (cgroup)", "master", rate, "cg_wbytes", MB),
-    ("master io stall s/s", "master", rate, "io_some_us", 1e6),
+    ("master io stall ms/s", "master", rate, "io_some_us", 1e3),
     ("node disk read MB/s", "runner", rate, "disk_rbytes", MB),
     ("node disk write MB/s", "runner", rate, "disk_wbytes", MB),
     ("node disk read wait ms/s", "runner", rate, "disk_read_ms", 1),
     ("node disk write wait ms/s", "runner", rate, "disk_write_ms", 1),
-    ("master pin max s", "master", peak, "pin_s", 1),
-    ("master data dir max MB", "master", peak, "data_kb", 1024),
-    ("replica spool max MB", "replica", peak, "spool_kb", 1024),
-    ("standby spool max MB", "standby", peak, "spool_kb", 1024),
-    ("runner CPU stall s/s", "runner", rate, "cpu_some_us", 1e6),
-    ("runner mem stall s/s", "runner", rate, "mem_some_us", 1e6),
-    ("writers throttled s/s", "writer", rate, "throttled_usec", 1e6),
+    (PIN, "master", gauge, "pin_s", 1),
+    ("master data dir max MB", "master", gauge, "data_kb", 1024),
+    ("replica spool max MB", "replica", gauge, "spool_kb", 1024),
+    ("standby spool max MB", "standby", gauge, "spool_kb", 1024),
+    ("runner CPU stall ms/s", "runner", rate, "cpu_some_us", 1e3),
+    ("runner mem stall ms/s", "runner", rate, "mem_some_us", 1e3),
+    ("writers throttled ms/s", "writer", rate, "throttled_usec", 1e3),
 ]
 
 
 def evaluate(leg):
-    res = {"leg": leg["leg"], "path": leg["path"], "method": leg["method"], "problems": problems(leg)}
+    res = {"leg": leg["leg"], "path": leg["path"], "method": leg["method"], "problems": problems(leg),
+           "unmeasured": [], "sections": []}
     try:
         b = bounds(leg)
     except ValueError:
-        res["sections"] = []
         return res
     loads = load_rows(leg)
-    res["sections"] = [
-        {"name": n, "start": b[i], "secs": round(b[i + 1] - b[i], 1), "load": loads[i],
-         "resources": {r[0]: r[2](leg, r[1], r[3], b[i], b[i + 1], r[4]) for r in RESOURCES}}
-        for i, n in enumerate(SECTIONS)]
+    for i, n in enumerate(SECTIONS):
+        b0, b1 = b[i], b[i + 1]
+        values, missing = {}, {}
+        for name, role, how, key, scale in RESOURCES:
+            values[name], why = how(leg, role, key, b0, b1, scale)
+            if why and how is not gauge and name != SAMPLER:
+                missing.setdefault(why, []).append(name)
+        sampling = {}
+        for role, key in (("master", "cpu_usec"), ("runner", "disk_rbytes"), ("writer", "throttled_usec")):
+            count, span, _ = coverage(leg, role, key, b0, b1)
+            sampling[role] = {"samples": count, "span_s": round(span, 1)}
+        res["sections"].append({"name": n, "start": b0, "secs": round(b1 - b0, 1), "load": loads[i],
+                                "resources": values, "sampling": sampling})
+        if n in REQUIRED:
+            res["unmeasured"] += ["%s: %s (%s)" % (n, ", ".join(names), why) for why, names in missing.items()]
     for s in res["sections"]:
         if s["load"].get("rejected"):
             res["problems"].append("%s: load rejected: %s" % (s["name"], s["load"]["rejected"]))
@@ -224,17 +278,41 @@ def fmt(v):
     return "-" if v is None else ("%.1f" % v if isinstance(v, float) else str(v))
 
 
+def fmt_resource(v):
+    """A resource value: a small non-zero one is never shown as 0."""
+    if v is None:
+        return "未計測"
+    if v == 0:
+        return "0"
+    if abs(v) < 0.001:
+        return "<0.001"
+    return "%.3f" % v if abs(v) < 1 else "%.1f" % v
+
+
 def markdown(legs):
     out = ["# seed-load: client latency and master resources while a seed runs", "",
-           "No pass/fail threshold: numbers only. `off` (serial seed) is the baseline. A section shorter than the "
-           "sampling interval has no resource values (-). Disk `node` values are of the whole runner.", ""]
+           "No pass/fail threshold: numbers only. `off` (serial seed) is the baseline. Disk `node` values are of the "
+           "whole runner. 未計測: the samples do not cover the section (a rate needs two samples of every pod spanning "
+           "%d %% of it); it is not zero." % round(MIN_COVER * 100), "",
+           "serve pin の観測値（整数秒、10 s 標本の最大）: `snapshot_serve_pin_seconds` は pin の総時間ではない。採取時点で"
+           "残っている最古の serve pin の経過秒、pin が無ければ最後に解除した pin の長さ（整数秒に切り捨て）。0 は「pin が無い」"
+           "ことを示さない（1 秒未満の pin も 0 になる）。0 でない値も、いま pin があることを示さない。", ""]
     bad = [l for l in legs if l["problems"]]
     if bad:
         out += ["## Legs that are NOT a measurement (left out of the comparison)", ""]
         out += ["- %s (%s, %s): %s" % (l["leg"], l["path"], l["method"], "; ".join(l["problems"])) for l in bad]
         out += [""]
     good = [l for l in legs if not l["problems"]]
-    base = {l["path"]: l for l in good if l["method"] == "off"}
+    partial = [l for l in good if l["unmeasured"]]
+    if partial:
+        out += ["## Incomplete legs: NOT a measurement (resources 未計測; no baseline, no ratio)", ""]
+        out += ["- %s (%s, %s): %s" % (l["leg"], l["path"], l["method"], "; ".join(l["unmeasured"])) for l in partial]
+        out += [""]
+
+    def method(l):
+        return l["method"] + (" (incomplete)" if l["unmeasured"] else "")
+
+    base = {l["path"]: l for l in good if l["method"] == "off" and not l["unmeasured"]}
     out += ["## Client requests", "",
             "| path | method | section | s | requests | /s | p50 ms | p99 ms | p99 vs off | p99.9 ms | max ms | >100 ms | >2 s | errors |",
             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -243,20 +321,25 @@ def markdown(legs):
             d = s["load"]
             ratio = None
             off = base.get(l["path"])
-            if off is not None and l["method"] != "off":
+            if off is not None and l["method"] != "off" and not l["unmeasured"]:
                 o = off["sections"][i]["load"].get("p99_ms")
                 if o and d.get("p99_ms") is not None:
                     ratio = "x%.2f" % (d["p99_ms"] / o)
             kinds = ",".join("%s=%d" % kv for kv in sorted(d.get("error_kinds", {}).items()))
-            row = [l["path"], l["method"], s["name"], s["secs"], d.get("total"), d.get("rate_per_s"), d.get("p50_ms"),
+            row = [l["path"], method(l), s["name"], s["secs"], d.get("total"), d.get("rate_per_s"), d.get("p50_ms"),
                    d.get("p99_ms"), ratio, d.get("p999_ms"), d.get("max_ms"), d.get("over_100ms"), d.get("over_2s"),
                    "%s%s" % (d.get("errors"), " (%s)" % kinds if kinds else "")]
             out.append("| " + " | ".join(fmt(x) for x in row) + " |")
     for l in good:
-        out += ["", "## Resources: %s, %s" % (l["path"], l["method"]), "",
+        out += ["", "## Resources: %s, %s" % (l["path"], method(l)), "",
                 "| value | " + " | ".join(SECTIONS) + " |", "|---|" + "---|" * len(SECTIONS)]
         for r in RESOURCES:
-            out.append("| %s | %s |" % (r[0], " | ".join(fmt(s["resources"][r[0]]) for s in l["sections"])))
+            out.append("| %s | %s |" % (r[0], " | ".join(fmt_resource(s["resources"][r[0]]) for s in l["sections"])))
+        for role in ("master", "runner", "writer"):
+            got = [s.get("sampling", {}).get(role) for s in l["sections"]]
+            out.append("| %s counter samples (covered s / section s) | %s |" % (role, " | ".join(
+                "-" if g is None else "%d (%.1f / %.1f)" % (g["samples"], g["span_s"], s["secs"])
+                for g, s in zip(got, l["sections"]))))
     return "\n".join(out) + "\n"
 
 
@@ -278,7 +361,8 @@ def main(argv):
         return 64
     if argv[1] == "report":
         for l in report(argv[2]):
-            print("%s: %s" % (l["leg"], "; ".join(l["problems"]) or "ok"))
+            why = l["problems"] + ["unmeasured " + u for u in l["unmeasured"]]
+            print("%s: %s" % (l["leg"], "; ".join(why) or "ok"))
         return 0
     with open(argv[2]) as f:
         leg = json.load(f)

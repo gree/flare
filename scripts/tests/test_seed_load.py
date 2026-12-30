@@ -1,6 +1,8 @@
 """Unit tests of seed-load's section summarizer and report (no cluster)."""
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -79,6 +81,13 @@ def sampled(l, step=1.0, drop=lambda t, pod: False):
     return l
 
 
+def loads():
+    """One writer pod's partial of every section: not rejected."""
+    return [[{"load": "x", "workers": 1, "sets": 1, "gets": 0, "hits": 0, "misses": 0, "span_s": 10.0, "total": 1, "errors": 0, "error_kinds": {}, "first_error_wall_us": None,
+              "last_error_wall_us": None, "hist": {}, "max_ms": 1.0, "over_100ms": 0, "over_2s": 0, "slowest": []}
+             for _ in rep.SECTIONS]]
+
+
 def short_catchup():
     """A catch-up of 11.5 s: [T0 + 500.5, T0 + 512]."""
     l = leg("off", OFF, attached=(0, 0))
@@ -100,7 +109,7 @@ class Resources(unittest.TestCase):
     def test_dropped_samples_are_reported(self):
         lost = lambda t, pod: pod == "m" and T0 + 500 < t < T0 + 512
         got = rep.evaluate(sampled(short_catchup(), drop=lost))
-        self.assertTrue(any(u.startswith("catchup: master io stall") for u in got["unmeasured"]))
+        self.assertTrue(any(u.startswith("catchup:") and "master io stall" in u for u in got["unmeasured"]))
         self.assertFalse(any("node disk" in u for u in got["unmeasured"]))
         self.assertIsNone(got["sections"][3]["resources"]["master working set max MB"])
 
@@ -126,8 +135,7 @@ class Resources(unittest.TestCase):
             for method, lines, att, step in (("off", OFF, (0, 0), 10), ("auto", AUTO, (0, 1), 1)):
                 l = sampled(leg(method, lines, attached=att), step=step)
                 l["caught_up"] = T0 + 512
-                l["loads"] = [[{"span_s": 10.0, "total": 1, "errors": 0, "error_kinds": {}, "hist": {}, "max_ms": 1.0, "over_100ms": 0,
-                                "over_2s": 0} for _ in rep.SECTIONS]]
+                l["loads"] = loads()
                 with open(os.path.join(d, method + "-external.leg.json"), "w") as f:
                     json.dump(l, f)
             rep.report(d)
@@ -140,7 +148,9 @@ class Resources(unittest.TestCase):
 
 class Format(unittest.TestCase):
     def test_small_stall_is_not_zero(self):
-        got = rep.evaluate(sampled(short_catchup()))
+        l = sampled(short_catchup())
+        l["loads"] = loads()
+        got = rep.evaluate(l)
         for s in got["sections"]:
             s["resources"]["master io stall ms/s"] = 0.01 if s["name"] == "transfer" else 0.0
             s["resources"]["master pin max s"] = 0.0
@@ -162,6 +172,53 @@ class Format(unittest.TestCase):
         self.assertIn("0 は「pin が無い」ことを示さない", md)
 
 
+class Counters(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("awk") and os.path.exists("/proc/diskstats"), "needs awk and /proc")
+    def test_the_sampler_keeps_the_wall_clock_with_a_date_without_nanoseconds(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "seed_load_counters.sh")
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "date")                   # busybox prints no %N
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nexec %s +%%s\n" % shutil.which("date"))
+            os.chmod(fake, 0o755)
+            stop = os.path.join(d, "stop")
+            p = subprocess.Popen(["sh", script, "", "", stop], stdout=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"]))
+            time.sleep(1.6)
+            open(stop, "w").close()
+            rows = [json.loads(l) for l in p.communicate(timeout=10)[0].splitlines()]
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertLess(abs(rows[-1]["t"] - time.time()), 5)
+        self.assertTrue(0.3 < rows[1]["t"] - rows[0]["t"] < 1.5, rows)
+
+    @unittest.skipUnless(shutil.which("awk") and os.path.exists("/proc/diskstats"), "needs awk and /proc")
+    def test_the_sampler_prints_a_line_per_sample_until_stopped(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "seed_load_counters.sh")
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("cpu.stat", "usage_usec 12\nnr_throttled 0\nthrottled_usec 3\n"),
+                               ("memory.current", "1000\n"), ("memory.stat", "inactive_file 400\n"),
+                               ("io.pressure", "some avg10=0.00 total=7\nfull avg10=0.00 total=5\n"),
+                               ("io.stat", "8:0 rbytes=10 wbytes=20\n8:16 rbytes=1 wbytes=2\n")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            stop = os.path.join(d, "stop")
+            p = subprocess.Popen(["sh", script, "1", "/x", stop], stdout=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, SEED_LOAD_CGROUP=d))
+            time.sleep(1.6)
+            open(stop, "w").close()
+            rows = [json.loads(l) for l in p.communicate(timeout=10)[0].splitlines()]
+        self.assertGreaterEqual(len(rows), 2)
+        got = rows[0]
+        self.assertEqual([got[k] for k in ("cpu_usec", "throttled_usec", "working_set_b", "io_some_us", "io_full_us",
+                                           "cg_rbytes", "cg_wbytes")], [12, 3, 600, 7, 5, 11, 22])
+        self.assertIsNone(got["mem_some_us"])     # a flared never gets the machine's figure
+        self.assertGreater(rows[-1]["sampler_usec"], 0)
+        self.assertLess(abs(got["t"] - time.time()), 30)
+        for r in rep.RESOURCES:
+            if r[2] is not rep.gauge:
+                self.assertIn(r[3], got)
+
+
 class Summarize(unittest.TestCase):
     def test_sections_merge_and_report(self):
         with tempfile.TemporaryDirectory() as d:
@@ -177,15 +234,16 @@ class Summarize(unittest.TestCase):
             self.assertEqual(parts[2]["over_2s"], 1)
             self.assertEqual(parts[2]["error_kinds"], {"TIMEOUT": 1})
             l["loads"] = [parts]
-            l["samples"] = [{"t": T0 + t, "pod": "m", "role": "master", "cpu_usec": c} for t, c in ((40, 0), (50, 5000000))]
+            l["counters"] = [{"t": T0 + t, "pod": "m", "role": "master", "cpu_usec": t * 500000} for t in range(31, 330)]
             with open(os.path.join(d, "auto-external.leg.json"), "w") as f:
                 json.dump(l, f)
             got = rep.report(d)[0]
             self.assertEqual(got["problems"], [])
+            self.assertTrue(got["unmeasured"])
             self.assertEqual(got["sections"][0]["resources"]["master CPU cores"], 0.5)
             self.assertIsNone(got["sections"][1]["load"]["p99_ms"])
             with open(os.path.join(d, "seed-load.md")) as f:
-                self.assertIn("| external | auto | transfer |", f.read())
+                self.assertIn("| external | auto (incomplete) | transfer |", f.read())
 
 
 if __name__ == "__main__":

@@ -19,12 +19,15 @@
     c3          both at once (auto only)
 
   Every leg: 30 s of warm-up, 300 s before, the seed, 300 s after. The sections are cut by the receivers' log lines
-  (`kubectl logs --timestamps`); scripts/seed_load_report.py has the rules. The load writers, the samples
-  (scripts/seed_load_sample.sh: every flared pod, the standby, the writer pods, the runner) and the logs use one
-  clock (the kind nodes are containers of the runner).
+  (`kubectl logs --timestamps`); scripts/seed_load_report.py has the rules. The load writers, the samples and the
+  logs use one clock (the kind nodes are containers of the runner). Two kinds of samples:
+    gauges    scripts/seed_load_sample.sh, every ~10 s by `kubectl exec`: every flared pod, the standby, the writer
+              pods, the runner
+    counters  scripts/seed_load_counters.sh, ~2/s by a loop that stays in the target: the master, the writer pods,
+              the runner. A catch-up of ~10 s needs them; a leg whose counters do not cover a section fails.
 
   Result: $FLARE_E2E_SEEDLOAD_DIR (default ../ci-results/seed-load)/seed-load.{md,json} and one <leg>.leg.json per
-  leg (the raw events, samples and load partials), rewritten after every leg.
+  leg (the raw events, samples, counters and load partials), rewritten after every leg.
 -/
 import FlareOperator.E2E.Framework
 import FlareOperator.E2E.Helpers
@@ -159,18 +162,22 @@ private structure Target where
   port : String := ""
   dataDir : String := ""
 
+/-- `sh args…` in the target (the runner: here). -/
+private def shIn (t : Target) (args : List String) (secs : Nat := 25) : IO (Except String String) :=
+  if t.role == "runner" then hostCmd "timeout" (["-k", "5", toString secs, "sh"] ++ args)
+  else
+    let cont := if t.container.isEmpty then [] else ["-c", t.container]
+    kubectlLong secs (["exec", t.pod, "-n", ns] ++ cont ++ ["--", "sh"] ++ args)
+
+private def parseSample (t : Target) (line : String) : Option Json :=
+  match Json.parse line.trim with
+  | .ok j => some ((j.setObjVal! "pod" (Json.str t.pod)).setObjVal! "role" (Json.str t.role))
+  | .error _ => none
+
 private def sampleOne (script : String) (t : Target) : IO (Option Json) := do
-  let args := ["-c", script, "sh", t.port, t.dataDir]
-  let res ← if t.role == "runner" then hostCmd "timeout" (["-k", "5", "25", "sh"] ++ args)
-    else
-      let cont := if t.container.isEmpty then [] else ["-c", t.container]
-      kubectlLong 25 (["exec", t.pod, "-n", ns] ++ cont ++ ["--", "sh"] ++ args)
-  match res with
+  match ← shIn t ["-c", script, "sh", t.port, t.dataDir] with
   | .error _ => return none
-  | .ok o =>
-    match Json.parse o.trim with
-    | .ok j => return some ((j.setObjVal! "pod" (Json.str t.pod)).setObjVal! "role" (Json.str t.role))
-    | .error _ => return none
+  | .ok o => return parseSample t o
 
 /-- One sample of every target, taken side by side. -/
 private def sampleAll (script : String) (targets : List Target) : IO (List Json) := do
@@ -179,6 +186,46 @@ private def sampleAll (script : String) (targets : List Target) : IO (List Json)
   for t in tasks do
     if let .ok (some j) ← IO.wait t then out := out ++ [j]
   return out
+
+/-! The counter loops (scripts/seed_load_counters.sh), one per leg in the master, the writer pods and the runner. -/
+
+private def counted (targets : List Target) : List Target :=
+  targets.filter fun t => t.role == "master" || t.role == "writer" || t.role == "runner"
+
+private def counterOut (leg : String) : String := s!"/tmp/sl-{leg}.jsonl"
+private def counterStop (leg : String) : String := s!"/tmp/sl-{leg}.stop"
+
+/-- Start the loops and see each of them print (a loop that prints nothing would leave the whole leg unmeasured). -/
+private def startCounters (script leg : String) (targets : List Target) : IO (Except String Unit) := do
+  let run := s!"rm -f {counterStop leg}; nohup sh -c \"$1\" sh \"$2\" \"$3\" {counterStop leg} >{counterOut leg} 2>/tmp/sl-{leg}.err </dev/null &"
+  for t in counted targets do
+    match ← shIn t ["-c", run, "sh", script, t.port, t.dataDir] with
+    | .ok _ => pure ()
+    | .error e => return .error s!"the counter loop did not start in {t.pod}: {e.take 200}"
+  IO.sleep 5000
+  for t in counted targets do
+    match ← shIn t ["-c", s!"cat {counterOut leg}"] with
+    | .error e => return .error s!"the counters of {t.pod} could not be read: {e.take 200}"
+    | .ok o =>
+      if ((o.splitOn "\n").filterMap (parseSample t)).length < 2 then
+        let why := match ← shIn t ["-c", s!"head -c 300 /tmp/sl-{leg}.err"] with | .ok x => x | .error x => x
+        return .error s!"the counter loop of {t.pod} printed no samples: {o.take 200} {why.take 300}"
+  return .ok ()
+
+private def stopCounters (leg : String) (targets : List Target) : IO Unit := do
+  for t in counted targets do
+    discard <| shIn t ["-c", s!"touch {counterStop leg}"]
+
+/-- Stop the loops and read what they printed. -/
+private def readCounters (leg : String) (targets : List Target) : IO (List Json) := do
+  stopCounters leg targets
+  IO.sleep 2000
+  let mut out : Array Json := #[]
+  for t in counted targets do
+    match ← shIn t ["-c", s!"cat {counterOut leg}"] 120 with
+    | .ok o => out := out ++ ((o.splitOn "\n").filterMap (parseSample t)).toArray
+    | .error e => IO.eprintln s!"# the counters of {t.pod} were not read: {e.take 200}"
+  return out.toList
 
 private def needles : List String :=
   ["snapshot bootstrap: receiving", "snapshot received into", "staged rebuild DONE", "serves the concurrent WAL",
@@ -291,6 +338,13 @@ private def runLeg (spec : LegSpec) : IO (Option String) := do
       stopLoads c names
       removeLoads c names
       return some (notSetUp s!"the load {name} did not start")
+  match ← startCounters (← readScript "seed_load_counters.sh") spec.id targets with
+  | .ok () => pure ()
+  | .error e =>
+    stopCounters spec.id targets
+    stopLoads c names
+    removeLoads c names
+    return some (notSetUp e)
   let loadStart ← epochNow
   c.event s!"leg {spec.id}: {spec.path}, {spec.method}; master {mPod}, replica {replica}; load {rate}/s x {writersPerLoad} writer(s) x {partitions.length}"
   let samples ← IO.mkRef (#[] : Array Json)
@@ -359,6 +413,7 @@ private def runLeg (spec : LegSpec) : IO (Option String) := do
       if spec.inCluster then collect "replica" replica
   let attached1 ← statNat mIp "seed_reader_attached_total"
   let masterAfter := ((← master 0).map (·.1)).getD ""
+  let counters ← readCounters spec.id targets
   stopLoads c names
   let natJ (n : Option Nat) : Json := match n with | some v => Lean.toJson v | none => Json.null
   let legJson (loads : List Json) : Json := Json.mkObj [
@@ -370,9 +425,10 @@ private def runLeg (spec : LegSpec) : IO (Option String) := do
     ("loads", Json.arr loads.toArray)]
   let evs := Json.arr ((← lines.get).map fun (s, l) => Json.mkObj [("src", Json.str s), ("line", Json.str l)])
   let smp := Json.arr (← samples.get)
+  let ctr := Json.arr counters.toArray
   let file := s!"{dir}/{spec.id}.leg.json"
   let write (loads : List Json) : IO Unit :=
-    IO.FS.writeFile file (((legJson loads).setObjVal! "lines" evs).setObjVal! "samples" smp).compress
+    IO.FS.writeFile file ((((legJson loads).setObjVal! "lines" evs).setObjVal! "samples" smp).setObjVal! "counters" ctr).compress
   write []
   match problem with
   | some why =>
@@ -427,6 +483,11 @@ private def runMethod (method : String) (legs : List LegSpec) : IO TestResult :=
         let names := partitions.map fun i => s!"{leg.id}-p{i}"
         stopLoads (ctx leg.id) names
         removeLoads (ctx leg.id) names
+        -- and its counter loops on the runner and the pods (they also stop by themselves after an hour)
+        let pods := (← flaredPods).map (fun p => ({ pod := p, role := "master", container := "flared" } : Target))
+          ++ (List.range writerPods).map (fun i => { pod := loadWriterPodN (ctx leg.id) i, role := "writer" })
+          ++ [{ pod := "runner", role := "runner" }]
+        stopCounters leg.id pods
     if !failed.isEmpty then
       onFailureDial
       return .fail s!"{failed}"

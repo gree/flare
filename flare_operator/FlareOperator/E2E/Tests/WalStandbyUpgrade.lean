@@ -3,12 +3,12 @@
   from its cursor, without a new snapshot (issue flare-standby-upgrade-no-reseed; docs/RUNBOOK.md
   "Upgrading an external standby").
 
-  The standby's own records (STANDBY_STATE, STANDBY_LATCH, STANDBY_HOLD, STANDBY_RESET_*) are written by
-  wal_standby.cc / wal_standby_policy.h, which are byte-identical in v0.1.0-rc81 and this build; the
-  database it keeps differs only by keys and column families that appear when the durable count is
-  armed (never on a standby). The suite shows that on the running pair:
+  The previous release is `FLARE_E2E_PREV_TAG` (default 0.1.0-rc82). The standby's own records
+  (STANDBY_STATE, STANDBY_LATCH, STANDBY_HOLD, STANDBY_RESET_*) are written by wal_standby.cc /
+  wal_standby_policy.h, which changed since both rc81 and rc82, so what the suite shows on the running
+  pair is that the new process reads what the old one wrote:
 
-  - the OLD build is the published release image ghcr.io/gree/flare-node-rocksdb:0.1.0-rc81 (the same
+  - the OLD build is the published release image ghcr.io/gree/flare-node-rocksdb:<tag> (the same
     mechanism as continuous-replication-upgrade: a released image, pulled IfNotPresent), used as the
     standby pod's image. The masters are of THIS build (the cluster's own image): the masters' version is
     not the subject, and a standby is upgraded while its masters already are (the operator order of the
@@ -18,7 +18,7 @@
     under test (the package replaced) and the follower started again with the same data directory and
     the same configuration, while the write load keeps running.
 
-  U0  the standby on rc81 seeds once and follows: seed_count 1, "seed from" once per partition, latch,
+  U0  the standby on the previous release seeds once and follows: seed_count 1, "seed from" once per partition, latch,
       no hold; the masters' snapshot_count for it recorded.
   U1  under write load the follower is stopped, the image is replaced by this build, the follower is
       started again: following within a bound, NO new snapshot (no "seed from" line in the new
@@ -29,7 +29,7 @@
   U2  a second restart of this build (the clean close of the first one left its own records in the
       database) also continues: no snapshot, no hold, equal.
 
-  Not claimed: a downgrade back to rc81 (docs/RUNBOOK.md: it needs a reset).
+  Not claimed: a downgrade back to the previous release (docs/RUNBOOK.md: it needs a reset).
 
   The kind pods cannot be run from a kjob pod: the CI dispatch of this suite is the coder's.
 -/
@@ -50,8 +50,17 @@ open FlareOperator.E2E.NodeOps
 open FlareOperator.Kubectl
 open FlareOperator.E2E.Tests.WalStandbyDial
 
+/-- The image tag of the previous release this suite and the rollback suites compare against:
+    `FLARE_E2E_PREV_TAG`, default 0.1.0-rc82 (the release an rc83 user upgrades from). -/
+initialize prevTag : String ← do
+  return ((← IO.getEnv "FLARE_E2E_PREV_TAG").map String.trim).filter (· != "") |>.getD "0.1.0-rc82"
+
+/-- "rc82" of "0.1.0-rc82", for test names and log lines. -/
+def relOfTag (tag : String) : String := (tag.splitOn "-").getLast?.getD tag
+def prevRel : String := relOfTag prevTag
+
 /-- The previous release, as published (see publish-images.yaml). -/
-def oldImage : String := "ghcr.io/gree/flare-node-rocksdb:0.1.0-rc81"
+def oldImage : String := s!"ghcr.io/gree/flare-node-rocksdb:{prevTag}"
 
 private def uns : String := WalStandbyDial.cfg.«namespace»
 private def ctx (test : String) : Ctx := { cfg := WalStandbyDial.cfg, suite := "wal-standby-upgrade", test := test }
@@ -62,7 +71,7 @@ initialize oldBuildMissing : IO.Ref (Option String) ← IO.mkRef none
 /-- Per partition: (seed_count, seed_seq) of STANDBY_STATE and the follower's cursor, and the masters'
     snapshot_count for this standby, before the upgrade. -/
 initialize before : IO.Ref (List (Nat × Nat × Nat × Nat × Nat)) ← IO.mkRef []
-/-- U1 replaced the standby's image with this build (U2 restarts THIS build; without it U2 would see rc81's process). -/
+/-- U1 replaced the standby's image with this build (U2 restarts THIS build; without it U2 would see the old release's process). -/
 initialize upgraded : IO.Ref Bool ← IO.mkRef false
 
 private def setup : IO Unit := do
@@ -160,17 +169,17 @@ private def upgradePackage (newImage : String) : IO (Option String) := do
 
 private def u0 : IO TestResult := do
   if let some r ← notThere then return r
-  let c := ctx "u0-rc81-seed"
+  let c := ctx "u0-prev-seed"
   let img ← podImage
   if img != oldImage then return .fail (notSetUp s!"the standby pod runs {img}, expected {oldImage}")
   c.event s!"standby image {img}; flared: {((← sx "flared --version 2>&1 | head -1").toOption.getD "?").trim}"
-  if !(← waitFollowing "the rc81 standby seeded and following (both partitions)" 480) then
-    return .fail s!"the rc81 standby is not following (p0 {(← status 0).getD "none"}; p1 {(← status 1).getD "none"})"
+  if !(← waitFollowing s!"the {prevRel} standby seeded and following (both partitions)" 480) then
+    return .fail s!"the {prevRel} standby is not following (p0 {(← status 0).getD "none"}; p1 {(← status 1).getD "none"})"
   let mut rows : List (Nat × Nat × Nat × Nat × Nat) := []
   for p in partitions do
     if (← seedCount p) != 1 then return .fail s!"partition {p}: seed_count is {← seedCount p}, expected 1"
-    if (← seedLines p) < 1 then return .fail s!"partition {p}: no \"seed from\" line on the rc81 standby"
-    if (← holdFileExists p) then return .fail s!"partition {p}: a hold on the rc81 standby before the upgrade"
+    if (← seedLines p) < 1 then return .fail s!"partition {p}: no \"seed from\" line on the {prevRel} standby"
+    if (← holdFileExists p) then return .fail s!"partition {p}: a hold on the {prevRel} standby before the upgrade"
     let snaps ← snapshotsOf p
     if snaps < 1 then return .fail (notSetUp s!"partition {p}: the master counts no snapshot for the standby")
     rows := rows ++ [(p, 1, ← stateNat p "seed_seq", 0, snaps)]
@@ -192,15 +201,15 @@ private def u1 : IO TestResult := do
   IO.sleep 25000
   -- the cursor just before the stop (the follower writes it into its status every 2 s)
   -- under a running load the cursor is never exactly at the masters' heads at one sample (the status is written every
-  -- 2 s), so "caught up" is not a precondition here: the rc81 follower must be following on both partitions, and the
+  -- 2 s), so "caught up" is not a precondition here: the old follower must be following on both partitions, and the
   -- cursor recorded below is a lower bound that the upgraded process must pass (verifyEqual checks the catch-up at the end)
-  if !(← waitFollowing "the rc81 standby following under load" 180) then
+  if !(← waitFollowing s!"the {prevRel} standby following under load" 180) then
     discard <| c.stopLoad "u1" 2
-    return .fail (notSetUp s!"the rc81 standby is not following under load (p0 {(← status 0).getD "none"}; p1 {(← status 1).getD "none"})")
+    return .fail (notSetUp s!"the {prevRel} standby is not following under load (p0 {(← status 0).getD "none"}; p1 {(← status 1).getD "none"})")
   let mut cursors : List (Nat × Nat) := []
   for p in partitions do
     cursors := cursors ++ [(p, (← statusNat p "cursor").getD 0)]
-  c.event s!"cursors when the rc81 follower is stopped (at least): {cursors}"
+  c.event s!"cursors when the {prevRel} follower is stopped (at least): {cursors}"
   match ← upgradePackage newImage with
   | some why =>
     discard <| c.stopLoad "u1" 2
@@ -223,6 +232,7 @@ private def u1 : IO TestResult := do
     if (← snapshotsOf p) != snaps0 then return .fail s!"partition {p}: the master's snapshot_count for the standby moved from {snaps0} to {← snapshotsOf p}"
     if (← heldNow p) || (← holdFileExists p) then return .fail s!"partition {p}: the upgraded standby holds ({(← statusField p "hold_reason").getD "-"})"
   if (← logCount "HOLD_COPY") != 0 then return .fail "the upgraded process logged HOLD_COPY"
+  c.event "the concurrent seed is not used by this upgrade: the upgraded process took no seed at all (no \"seed from\" line, seed_count and seed_seq unchanged), it continued from its cursor"
   -- continued, not restarted: the cursor moved on from where the old follower was (the load kept running)
   for (p, cur0) in cursors do
     let cur := (← statusNat p "cursor").getD 0
@@ -263,7 +273,7 @@ def suite : TestSuite := {
   onFailure := onFailureDial
   teardown := teardownDial
   tests := [
-    { name := "U0: the standby of the previous release (rc81) seeds once and follows the masters of this build: seed_count 1, one \"seed from\" per partition, no hold", run := u0 },
+    { name := s!"U0: the standby of the previous release ({prevRel}) seeds once and follows the masters of this build: seed_count 1, one \"seed from\" per partition, no hold", run := u0 },
     { name := "U1: under write load the standby is upgraded to this build (stop, package replaced, start, same data directory and conf): it follows within 180 s with no new snapshot and no hold, the cursor continues, the copies equal the masters' and every ACKed write is present", run := u1 },
     { name := "U2: a second restart of this build also continues: no snapshot, no hold, the cursor does not go back, the copies equal the masters'", run := u2 }
   ]

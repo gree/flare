@@ -1544,8 +1544,11 @@ catch-up to L1, the verify, the seal and the switch (docs/design-concurrent-seed
 A following standby (`flared --wal-standby-follow`, docs/WAL_STANDBY_FOLLOW.md) is
 upgraded in place. It continues from its durable cursor: **no snapshot is taken
 and nothing is held**, because what it keeps on disk is read the same way by the
-new release. Compatibility checked against `v0.1.0-rc81` (suite
-`wal-standby-upgrade` runs it under write load):
+new release. Compatibility checked against `v0.1.0-rc82` (suite
+`wal-standby-upgrade` runs it under write load against the previous release,
+`FLARE_E2E_PREV_TAG`, default rc82; set it to `0.1.0-rc81` to run it against rc81).
+The table below was written for rc81 (rc82 already writes and reads the format-2
+latch):
 
 | On disk | rc81 -> this release | this release -> rc81 |
 |---|---|---|

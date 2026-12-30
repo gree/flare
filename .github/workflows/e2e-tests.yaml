@@ -50,6 +50,10 @@ on:
         description: 'wal-standby-seed-old-master / -old-standby (mixed versions of the concurrent seed): image tag of the previous release pulled for the old side (ghcr.io/gree/flare-node-rocksdb:<tag>). Empty = 0.1.0-rc82'
         type: string
         default: ''
+      prev_release_tag:
+        description: 'prev-rollback, prev-rollback-standby-old / -new, wal-standby-upgrade: image tag of the previous release they compare against (flared and operator, ghcr.io/gree/*:<tag>). Empty = 0.1.0-rc82'
+        type: string
+        default: ''
       perf_phase_minutes:
         description: 'perf-compare: minutes of each load phase (steady, peak)'
         type: string
@@ -192,8 +196,8 @@ jobs:
             {"group":"wal-follow-seed","suites":"wal-standby-seed"},
             {"group":"wal-follow-seed-mixed","suites":"wal-standby-seed-old-master,wal-standby-seed-old-standby"},
             {"group":"wal-follow-seed-space","suites":"wal-standby-seed-space"},
-            {"group":"rc81-rollback","suites":"rc81-rollback"},
-            {"group":"rc81-rollback-standby","suites":"rc81-rollback-standby-rc81,rc81-rollback-standby-rc82"},
+            {"group":"prev-rollback","suites":"prev-rollback"},
+            {"group":"prev-rollback-standby","suites":"prev-rollback-standby-old,prev-rollback-standby-new"},
             {"group":"wal-follow-retire","suites":"wal-standby-retire"},
             {"group":"node-ops-standby-dial-cordon","suites":"wal-standby-dial-cordon-p2"},
             {"group":"continuous-replication","suites":"copy-retention-measure,continuous-replication,continuous-replication-scale,continuous-replication-sustained,continuous-replication-outage,continuous-replication-outage-tmpfs,visibility-bench"}
@@ -472,6 +476,7 @@ jobs:
           SUITES: ${{ matrix.suites }}
           GROUP: ${{ matrix.group }}
           REF: ${{ github.ref }}
+          PREV_TAG: ${{ inputs.prev_release_tag }}
         run: |
           sha=$(git rev-parse HEAD)
           tree=$(git rev-parse 'HEAD^{tree}')
@@ -484,6 +489,7 @@ jobs:
             echo "- tree: $tree"
             echo "- scope: $scope"
             echo "- suites: $SUITES"
+            echo "- previous release input: ${PREV_TAG:-empty (suite default)}"
             if [ "$scope" = single-suite ]; then
               echo "- SINGLE-SUITE run: evidence for these suites only, never the full CI of this revision"
             fi
@@ -949,6 +955,7 @@ jobs:
           EVALUATION: ${{ inputs.evaluation || 'none' }}
           FLARE_E2E_STANDBY_IMAGE: ${{ inputs.standby_image == 'jammy' && 'flare-standby-jammy:test' || '' }}
           FLARE_E2E_SEED_PREV_TAG: ${{ inputs.seed_previous_tag }}
+          FLARE_E2E_PREV_TAG: ${{ inputs.prev_release_tag }}
           # complete pod logs of failing suites, uploaded with ci-results
           FLARE_E2E_LOG_DIR: ${{ github.workspace }}/ci-results/logs
           SUITE_GROUP: ${{ matrix.group }}

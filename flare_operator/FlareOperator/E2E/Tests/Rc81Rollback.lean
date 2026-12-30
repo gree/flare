@@ -1,16 +1,18 @@
 /-
   E2E/Tests/Rc81Rollback.lean — data and configuration written by this build stay usable by the previous
-  release (v0.1.0-rc81), on the running cluster: the rollback path of issue flare-rc82-rollback-compat.
+  release, on the running cluster: the rollback path of issues flare-rc82-rollback-compat and
+  flare-rc83-rollback-rc82. The previous release is `FLARE_E2E_PREV_TAG` (default 0.1.0-rc82; 0.1.0-rc81 can be
+  given), used for the flared image, the operator image, the image judgement and the log labels alike.
 
   What the single-binary round trip (scripts/rc81_rc82_roundtrip.py) cannot show, these suites do on kind:
 
-  suite rc81-rollback (R0..R2): one partition, three replicas, PVC, write load.
-    R0  the cluster is created by the RELEASED operator and flared (ghcr.io/gree/*:0.1.0-rc81, pulled): a
-        fixed key set (some deleted: tombstones) is written; the images are rc81.
+  suite prev-rollback (R0, R1, R1S, R2): one partition, three replicas, PVC, write load.
+    R0  the cluster is created by the RELEASED operator and flared (ghcr.io/gree/*:<tag>, pulled): a
+        fixed key set (some deleted: tombstones) is written; the images are the old ones.
     R1  mixed rolling UP: the operator is raised to this build and the flared image of the StatefulSet
         follows (OnDelete: the operator replaces one pod at a time) while a load writes. At every poll the
-        pods' images and roles are read; at the first moments of each mixed kind - (A) an rc81 master with
-        a rebuilt rc82 slave and (B) an rc82 master with an rc81 slave still in place - every Ready copy's
+        pods' images and roles are read; at the first moments of each mixed kind - (A) an old master with
+        a rebuilt new slave and (B) a new master with an old slave still in place - every Ready copy's
         dump is read: no reserved key in it, the fixed keys present. Both kinds must occur (else the test
         reports that it did not set up: a roll that never mixes proves nothing). The operator moves the master
         last, so kind B does not come by itself: when the roll stands in kind A with a slave still on the source
@@ -18,27 +20,34 @@
         The clusters on released images run with the WAL-follow lines production has (`followConf`): the history
         continuation needs them. Requests over 2 s are listed with their send time against the timeline. At the end: every copy
         has the same curr_items, the same dump, every ACKed write is on every copy.
-    R2  rollback: a planned handover on the rc82 cluster (the handover-done record and the count record
-        are written), then, under load, the operator and the flared image go back to rc81, pod by pod, by
-        the rc81 operator's own rolling. Per mixed moment and at the end: curr_items equals the dump's
+    R1S the concurrent seed (new in rc83: rc82 and older neither offer nor answer the seed token) on the data
+        the previous release wrote: a PVC roll catches replicas up from the WAL and takes no full copy, so one
+        replica's volume is deleted on the all-new cluster under load. Its log and the master's counters must show
+        the concurrent path (reader attached, spool replayed past the checkpoint, no fall back to serial); R2 then
+        rolls this copy back to the previous release.
+    R2  rollback: a planned handover on the new cluster (the handover-done record and the count record
+        are written), then, under load, the operator and the flared image go back, pod by pod, by
+        the old operator's own rolling. Per mixed moment and at the end: curr_items equals the dump's
         count on every copy, copies equal, no reserved key (`\001flare.*`, `__flare_*`) in a dump, in a
         `get` of the reserved names or in `stats`, every ACKed write (of R1 and R2) present, no flared
-        container restarted, no open error in the rc81 logs, and the rc81 tombstone counter (the live
+        container restarted, no open error in the old pods' logs, and the old release's tombstone counter (the live
         count of the metadata family) equals a scan of it on every copy after the WAL-replicated batches.
 
-  suites rc81-rollback-standby-rc81 / rc81-rollback-standby-rc82 (S0..S3): an external standby both ways,
+  suites prev-rollback-standby-old / prev-rollback-standby-new (S0..S4): an external standby both ways,
     on the cluster and standby pod of wal-standby-dial:
-    standby-rc81: rc82 masters (this build), standby pod on the released image;
-    standby-rc82: rc81 masters and operator (released images), standby pod of this build.
+    standby-old: masters of this build, standby pod on the released image;
+    standby-new: masters and operator of the released images, standby pod of this build.
+    The concurrent seed cannot run in either pair (one side does not know the token); the versions of that are
+    asserted by wal-standby-seed-old-master / -old-standby and are not repeated here.
     S0  the standby seeds once from a data set of several MB (the snapshot is transferred in slices),
         one "seed from" per partition, no hold; the copies equal.
     S1  follow under write load: every ACKed write on the standby, copies equal, no reserved key.
     S2  reconnect (stop and start of the follower) under load: the cursor continues, no new snapshot, no hold.
     S3  a planned handover of a master under load: the standby continues (continued_count +1), no snapshot,
         no hold, copies equal.
-    The rc81 masters run with the follow lines production has (`followConf`; the harness does not add them to a
-    released image): without them a handover cannot continue the history and the standby holds, with rc81's own
-    standby as well. In standby-rc82 the masters are rc81: their tombstone counter must equal a scan after every phase.
+    The old masters run with the follow lines production has (`followConf`; the harness does not add them to a
+    released image): without them a handover cannot continue the history and the standby holds, with the old release's own
+    standby as well. In standby-new the masters are old: their tombstone counter must equal a scan after every phase.
 
   A released image that cannot be pulled, or a container that is not recreated from the image asked for,
   is reported as `not set up` with that reason, never as a pass.
@@ -67,12 +76,19 @@ open FlareOperator.Kubectl
 /-- The previous release's flared (the same image the standby upgrade suite uses). -/
 def oldFlared : String := WalStandbyUpgrade.oldImage
 /-- The previous release's operator: the same tag. -/
-def oldOperator : String := "ghcr.io/gree/flare-operator:0.1.0-rc81"
+def oldOperator : String := s!"ghcr.io/gree/flare-operator:{WalStandbyUpgrade.prevTag}"
+private def prevRel : String := WalStandbyUpgrade.prevRel
 /-- This build's images (loaded into kind by the workflow). -/
 def newFlared : String := "flare-node-rocksdb:test"
 def newOperator : String := "flare-operator:test"
 
-def isOld (image : String) : Bool := containsSubstr image "0.1.0-rc81"
+/-- A published release image (this build's are the local `:test` ones). -/
+def isOld (image : String) : Bool := image.startsWith "ghcr.io/gree/"
+
+/-- "rc82" for a released image, "new" for this build's: from the image itself, so that a suite pinned to
+    another release (wal-pre-gate-mixed) is labelled with what it runs. -/
+def relLabel (image : String) : String :=
+  if isOld image then WalStandbyUpgrade.relOfTag ((image.splitOn ":").getLast?.getD image) else "new"
 
 /-! ## Reserved names -/
 
@@ -142,7 +158,7 @@ def observe (c : Ctx) : IO (List PodObs) := do
   return out
 
 def obsLine (o : PodObs) : String :=
-  s!"{o.name}:{if isOld o.image then "rc81" else "rc82"}:{o.role}/{o.state}:ready={o.ready}:items={o.items.getD 0}"
+  s!"{o.name}:{relLabel o.image}:{o.role}/{o.state}:ready={o.ready}:items={o.items.getD 0}"
 
 /-- The kind of mix: (A) the master still on the source image and a rebuilt slave on the target;
     (B) the master on the target image and a slave still on the source. -/
@@ -244,30 +260,33 @@ def finalCompare (c : Ctx) (label : String) (nPods : Nat) (acked : List WriteRec
     released image does not get them from the harness (`walFollowByDefault`: an older release keeps its own
     defaults, which are off), but the history continuation needs the replicas to follow: without them a handover
     rebuilds the replicas and an external standby holds (`not_continued`). The suites that run the released
-    images set them explicitly, as production does. The keys and the CR fields exist in rc81. -/
+    images set them explicitly, as production does. The keys and the CR fields exist in rc81 and rc82. -/
 def followConf : String :=
   "repl-identity-forward = true\nrepl-follow-enabled = true\nrepl-follow-poll-interval-usec = 200000"
 def followCr : String :=
   "    replIdentityForward: true\n    replFollowEnabled: true\n    replFollowPollIntervalUsec: 200000"
 
 def rbCfg : ClusterConfig := {
-  name := "rc81-rb"
-  «namespace» := "flare-rc81-rb"
+  name := "prev-rb"
+  «namespace» := "flare-prev-rb"
   partitions := 1
   replicas := 3
   operatorName := "flare-operator"
-  debugPod := "debug-rc81-rb"
+  debugPod := "debug-prev-rb"
   storageBackend := "rocksdb"
   usePvc := true
   drainSeconds := 20
   flaredMemoryLimit := "1Gi"
   flaredMemoryRequest := "512Mi"
-  -- the 100 ms window is the planned-operation setting of this build (the released operator ignores it, and a
-  -- window handover needs both pods to be of this build: the mixed ones keep the ordinary sequence)
+  -- the 100 ms window: the rc81 operator ignores it; the rc82 operator knows it too, so with rc82 as the previous
+  -- release its handovers may also take the window sequence
   operatorEnv := [("FLARE_OPERATOR_HISTORY_CONTINUATION", "on"), ("FLARE_OPERATOR_HANDOVER_WINDOW", "on")]
-  extraFlaredConf := followConf
+  -- R1S: the snapshot of a few MB takes some seconds, so the WAL reader attaches while the serve is running; the
+  -- hold (a test seam of this build's rebuild, unknown to older releases) leaves WAL in the spool to replay
+  extraFlaredConf := followConf ++ "\nrocksdb-snapshot-bwlimit = 256"
   reserveInCr := true
-  crRocksdbExtra := followCr
+  crRocksdbExtra := followCr ++ "\n    snapshotBwlimit: 256"
+  flaredEnv := [("FLARE_TEST_REBUILD_SEED_REPLAY_HOLD_MS", "20000")]
   -- the node guard turns the master's graceful delete into the ordered handover
   nodeGuard := true
   flaredImageOverride := some oldFlared
@@ -275,7 +294,7 @@ def rbCfg : ClusterConfig := {
 }
 
 private def rbNs : String := rbCfg.«namespace»
-private def rbCtx (test : String) : Ctx := { cfg := rbCfg, suite := "rc81-rollback", test := test }
+private def rbCtx (test : String) : Ctx := { cfg := rbCfg, suite := "prev-rollback", test := test }
 private def rbHost : String := s!"{rbCfg.name}-0.{rbNs}.svc.cluster.local"
 
 /-- Why the released images cannot be used (set by the setup); every test then reports not set up. -/
@@ -400,20 +419,20 @@ private def stallStep (c : Ctx) (obs : List PodObs) (tracks : List SlaveTrack) :
             | some t => if s ≤ t.items && mItems > s + stallGap then t.stuck + 1 else 0
             | none => 0
           if stuck == 1 then
-            c.event s!"slave {o.name} ({if isOld o.image then "rc81" else "rc82"}) did not move while master {m.name} is at {mItems} (slave {s})"
+            c.event s!"slave {o.name} ({relLabel o.image}) did not move while master {m.name} is at {mItems} (slave {s})"
           if stuck ≥ stallPolls && why.isNone then
             why := some s!"slave {o.name} ({o.image}) stopped following: curr_items {s} for {stuck + 1} polls while master {m.name} ({m.image}) went to {mItems}; slave: {← followReport c o.ip}; master: {← followReport c m.ip}"
           next := next ++ [{ name := o.name, image := o.image, ip := o.ip, items := s, stuck := stuck }]
     return (next, why)
 
-/-- A rc82 slave's process (boot id) and how many reconstructions (replica rebuilds) it had started when last seen. -/
+/-- A new slave's process (boot id) and how many reconstructions (replica rebuilds) it had started when last seen. -/
 structure RebuildTrack where
   name : String
   boot : String
   started : Nat
 
-/-- The rollback must continue the history on the rc82 slaves (the rc81 operator's prepare is accepted once the
-    rc82 leader generation is quiet), never rebuild them: an Active rc82 slave of the same process that started a
+/-- The rollback must continue the history on the new slaves (the old operator's prepare is accepted once the
+    new leader generation is quiet), never rebuild them: an Active new slave of the same process that started a
     reconstruction since the last poll was rebuilt instead of continuing. Pods are told apart by their boot id, so a
     pod the roll recreated starts a new track. -/
 private def rebuildStep (c : Ctx) (obs : List PodObs) (tracks : List RebuildTrack) : IO (List RebuildTrack × Option String) := do
@@ -426,7 +445,7 @@ private def rebuildStep (c : Ctx) (obs : List PodObs) (tracks : List RebuildTrac
         let started := ((statOf st "reconstruction_started").bind (·.toNat?)).getD 0
         if let some t := tracks.find? fun t => t.name == o.name && t.boot == boot then
           if started > t.started && why.isNone then
-            why := some s!"the rc82 slave {o.name} started a reconstruction ({t.started} -> {started}) during the rollback: it was rebuilt, not continued; {← followReport c o.ip}"
+            why := some s!"the new slave {o.name} started a reconstruction ({t.started} -> {started}) during the rollback: it was rebuilt, not continued; {← followReport c o.ip}"
         next := next ++ [{ name := o.name, boot := boot, started := started }]
   return (next, why)
 
@@ -458,7 +477,7 @@ private def rollWatch (c : Ctx) (toNew : Bool) (fixed : List (String × String))
     polls := polls + 1
     let obs ← observe c
     let opImg := ((← kubectlGetJsonpath "deployment" c.cfg.operatorName ns "{.spec.template.spec.containers[?(@.name==\"flare-operator\")].image}").toOption.getD "").trim
-    c.art "timeline.txt" s!"{← utcNow} POLL operator={if isOld opImg then "rc81" else "rc82"} {obs.map obsLine}"
+    c.art "timeline.txt" s!"{← utcNow} POLL operator={relLabel opImg} {obs.map obsLine}"
     let kind := mixKind toNew obs
     let (tracks', stalled) ← stallStep c obs tracks
     tracks := tracks'
@@ -510,6 +529,19 @@ private def reportSlow (c : Ctx) (name : String) (res : LoadResult) : IO Unit :=
   for r in slow.take 8 do
     c.event s!"{name}: a request waited {(r.m1 - r.m0) / 1000} ms, sent {wallClockUtc r.t0} UTC -> {r.peer} {r.reply} (resolve {r.rd / 1000} ms, connect {r.cd / 1000} ms)"
 
+/-- Which way each pod's current process got its copy, as its log says (a replaced container's log is gone).
+    Reporting only: a PVC roll normally takes no full copy, so the concurrent seed does not run in it (R1S). -/
+private def reportCopyPaths (c : Ctx) (label : String) : IO Unit := do
+  for pod in (← c.pods).getD [] do
+    let lines := (← kubectlLogs pod.name c.cfg.«namespace» 200000).splitOn "\n"
+    let hits := lines.filter fun l =>
+      containsSubstr l "seed: " || containsSubstr l "staged rebuild" || containsSubstr l "reconstruction via"
+    if hits.isEmpty then
+      c.event s!"{label}: {pod.name}: no copy or catch-up line in the log: no full copy, the concurrent seed did not run"
+    else
+      for l in hits.take 8 do
+        c.event s!"{label}: {pod.name}: {l.take 300}"
+
 private def startRbLoad (c : Ctx) (name : String) : IO (Option String) := do
   match ← c.ensureLoadWriter with
   | .error e => return some (notSetUp e)
@@ -519,7 +551,7 @@ private def startRbLoad (c : Ctx) (name : String) : IO (Option String) := do
 
 private def r0 : IO TestResult := do
   if let some r ← rbNotThere then return r
-  let c := rbCtx "r0-rc81-cluster"
+  let c := rbCtx "r0-prev-cluster"
   let ns := rbNs
   for pod in (← c.pods).getD [] do
     let img ← podImageOf ns pod.name
@@ -527,24 +559,24 @@ private def r0 : IO TestResult := do
   let opImg := ((← kubectlGetJsonpath "deployment" rbCfg.operatorName ns "{.spec.template.spec.containers[?(@.name==\"flare-operator\")].image}").toOption.getD "").trim
   if opImg != oldOperator then return .fail (notSetUp s!"the operator runs '{opImg}', expected {oldOperator}")
   let some (mPod, mIp) ← masterIp c | return .fail (notSetUp "no master")
-  c.conditions [s!"rc81 operator {oldOperator}, flared {oldFlared}", s!"master {mPod}"]
+  c.conditions [s!"{prevRel} operator {oldOperator}, flared {oldFlared}", s!"master {mPod}"]
   let n := 200
   let stored ← writeKeys rbCfg.debugPod ns mIp rbCfg.flarePort "pre" n
-  if stored < n then return .fail (notSetUp s!"only {stored}/{n} fixed keys stored on rc81")
+  if stored < n then return .fail (notSetUp s!"only {stored}/{n} fixed keys stored on {prevRel}")
   -- deletions leave tombstones in the metadata family
   let del := 20
   discard <| execInDebugPod rbCfg.debugPod ns
     s!"(awk 'BEGIN\{for(i=0;i<{del};i++) printf \"delete pre_%d\\r\\n\", i}'; sleep 2) | nc -w 30 {mIp} {rbCfg.flarePort}"
   let fixed := (List.range n).filter (· ≥ del) |>.map fun i => (s!"pre_{i}", s!"val_{i}")
   rbFixed.set fixed
-  let ok ← waitForCondition "rc81 copies equal" 120 do
+  let ok ← waitForCondition s!"{prevRel} copies equal" 120 do
     let obs ← observe c
     let ms := obs.filter fun o => o.role == "master"
     return obs.length == 3 && (match ms.head? with
       | some m => m.items == some (n - del) && obs.all (·.items == m.items)
       | none => false)
-  if !ok then return .fail s!"the rc81 copies do not hold {n - del} items ({(← observe c).map obsLine})"
-  c.event s!"rc81 baseline: {n - del} fixed keys on 3 copies"
+  if !ok then return .fail s!"the {prevRel} copies do not hold {n - del} items ({(← observe c).map obsLine})"
+  c.event s!"{prevRel} baseline: {n - del} fixed keys on 3 copies"
   return .pass
 
 private def r1 : IO TestResult := do
@@ -568,6 +600,7 @@ private def r1 : IO TestResult := do
   | .ok (a, b) =>
     c.event s!"{(loadStats res).summary "r1"}"
     reportSlow c "r1" res
+    reportCopyPaths c "r1"
     if acked.length < 400 then return .fail (notSetUp s!"only {acked.length} ACKed writes")
     -- the final state is compared first: a data difference is a verdict, a roll that never mixed is not
     if let some why ← finalCompare c "R1 end" 3 (acked ++ []) then
@@ -575,11 +608,90 @@ private def r1 : IO TestResult := do
     for pod in (← c.pods).getD [] do
       if (← podImageOf rbNs pod.name) != newFlared then return .fail s!"{pod.name} is not on {newFlared} after the roll"
     rbUp.set true
-    if !a then return .fail (notSetUp "the roll never showed an rc81 master with an rc82 slave (kind A): the mixed state was not checked")
-    if !b then return .fail (notSetUp "the roll never showed an rc82 master with an rc81 slave (kind B): the mixed state was not checked")
+    if !a then return .fail (notSetUp "the roll never showed an old master with a new slave (kind A): the mixed state was not checked")
+    if !b then return .fail (notSetUp "the roll never showed a new master with an old slave (kind B): the mixed state was not checked")
     return .pass
 
-/-- A planned handover on the rc82 cluster: graceful deletes of the master until the node guard lets the pod go. -/
+/-- Store the values that make R1S's snapshot transfer long enough for the WAL reader to attach to it
+    (`snapshotBwlimit` of the cluster): keys `from..to-1` of 2000 random letters, not compressible to nothing.
+    At most 2 MB per exec (the kubectl wrapper ends a call after 30 s). -/
+private def bulkFill («from» «to» : Nat) : IO Nat := do
+  let cmd := s!"(awk 'BEGIN\{srand(); p=\"\"; for(j=0;j<22000;j++) p=p sprintf(\"%c\", 97+int(rand()*26)); for(i={«from»};i<{«to»};i++)\{v=substr(p, 1+int(rand()*20000), 2000); printf \"set seedfill_%d 0 0 2000\\r\\n%s\\r\\n\", i, v}}'; sleep 2) | nc -w 20 {rbHost} {rbCfg.flarePort} | grep -c STORED"
+  match ← execInDebugPod rbCfg.debugPod rbNs cmd with
+  | .ok o => return o.trim.toNat?.getD 0
+  | .error _ => return 0
+
+private def pvcUidOf (name : String) : IO String := do
+  match ← kubectlGetJsonpath "pvc" name rbNs "{.metadata.uid}" with
+  | .ok o => return o.trim
+  | .error _ => return ""
+
+private def numAfter (line marker : String) : Option Nat :=
+  match line.splitOn marker with
+  | _ :: rest :: _ => (rest.takeWhile Char.isDigit).toNat?
+  | _ => none
+
+private def statNatAt (c : Ctx) (ip key : String) : IO (Option Nat) := do
+  return (← c.stats ip).bind fun st => (statOf st key).bind (·.toNat?)
+
+private def r1s : IO TestResult := do
+  if let some r ← rbNotThere then return r
+  let c := rbCtx "r1s-concurrent-seed"
+  let ns := rbNs
+  if !(← rbUp.get) then return .fail (notSetUp "R1 did not bring the cluster to this build")
+  let some (mPod, mIp) ← masterIp c | return .fail (notSetUp "no master")
+  let some replica := (← observe c).find? fun o => o.ready && o.role == "slave" && o.name != mPod
+    | return .fail (notSetUp "no replica")
+  let filled := (← bulkFill 0 750) + (← bulkFill 750 1500)
+  if filled < 1400 then return .fail (notSetUp s!"only {filled}/1500 fill values stored: the transfer would be too short")
+  let some attached0 ← statNatAt c mIp "seed_reader_attached_total"
+    | return .fail (unobservable s!"seed_reader_attached_total of {mPod}")
+  let timeouts0 := (← statNatAt c mIp "seed_attach_timeout_total").getD 0
+  let pvc ← match ← kubectlGetJsonpath "pod" replica.name ns "{.spec.volumes[?(@.persistentVolumeClaim)].persistentVolumeClaim.claimName}" with
+    | .ok o => pure o.trim
+    | .error _ => pure ""
+  if pvc == "" then return .fail (notSetUp s!"the volume claim of {replica.name} is unknown")
+  let uid0 ← podUidOf ns replica.name
+  let pvcUid0 ← pvcUidOf pvc
+  if let some why ← startRbLoad c "r1s" then return .fail why
+  c.event s!"replica {replica.name} loses its volume {pvc} under write load; master {mPod}, attached readers {attached0}"
+  for args in [["delete", "pvc", pvc, "-n", ns, "--wait=false"], ["delete", "pod", replica.name, "-n", ns, "--wait=false"]] do
+    match ← kubectl args with
+    | .ok _ => pure ()
+    | .error e =>
+      discard <| c.stopLoad "r1s" 2
+      return .fail (notSetUp s!"kubectl {" ".intercalate args} failed: {e.take 200}")
+  let rebuilt ← waitForCondition s!"{replica.name} is recreated on a new claim and its rebuild is done" 600 (pollMs := 2000) do
+    let u ← podUidOf ns replica.name
+    let pu ← pvcUidOf pvc
+    if u == "" || u == uid0 || pu == "" || pu == pvcUid0 then return false
+    return containsSubstr (← kubectlLogs replica.name ns 200000) "staged rebuild DONE"
+  let some res ← c.stopLoad "r1s" 2 | return .fail (unobservable "the load's log could not be read")
+  let acked := (← rbAcked.get) ++ WalStandbyDial.ackedOf res
+  rbAcked.set acked
+  let lines := (← kubectlLogs replica.name ns 200000).splitOn "\n"
+  for l in (lines.filter fun l => containsSubstr l "seed: " || containsSubstr l "staged ").take 12 do
+    c.event s!"r1s: {replica.name}: {l.take 300}"
+  if !rebuilt then return .fail s!"{replica.name} did not log `staged rebuild DONE` on a new claim within 600 s"
+  if !(lines.any (containsSubstr · "the master serves the concurrent WAL")) then
+    return .fail "the rebuilt replica never started the WAL reader: the concurrent seed was not used"
+  if lines.any (containsSubstr · "back to the serial rebuild") then
+    return .fail "the concurrent seed fell back to the serial rebuild"
+  let cp := lines.findSome? fun l => if containsSubstr l "staged snapshot: checkpoint sequence" then numAfter l "checkpoint sequence " else none
+  let replayed := lines.findSome? fun l => if containsSubstr l "staging copy replayed from the spool" then numAfter l "cursor " else none
+  match cp, replayed with
+  | some cpSeq, some cur =>
+    if cur <= cpSeq then return .fail s!"the spool replay ended at {cur}, not past the checkpoint {cpSeq}"
+  | _, _ => return .fail "the replica's log has no checkpoint or no spool replay line"
+  let attached1 := (← statNatAt c mIp "seed_reader_attached_total").getD 0
+  let timeouts1 := (← statNatAt c mIp "seed_attach_timeout_total").getD 0
+  c.event s!"concurrent seed used: readers attached {attached0} -> {attached1}; attach timeouts {timeouts0} -> {timeouts1}; checkpoint {cp}, cursor after the spool replay {replayed}"
+  if attached1 <= attached0 then return .fail "the master counted no attached WAL reader"
+  if timeouts1 != timeouts0 then return .fail "the master's attach window timed out"
+  if let some why ← finalCompare c "R1S end" 3 acked then return .fail why
+  return .pass
+
+/-- A planned handover on the new cluster: graceful deletes of the master until the node guard lets the pod go. -/
 private def plannedSwitchRb (c : Ctx) : IO Bool := do
   let ns := c.cfg.«namespace»
   let some (m0, _) ← masterIp c | return false
@@ -603,7 +715,7 @@ private def openErrorNeedles : List String :=
 
 private def r2 : IO TestResult := do
   if let some r ← rbNotThere then return r
-  let c := rbCtx "r2-rollback-to-rc81"
+  let c := rbCtx "r2-rollback-to-prev"
   let fixed ← rbFixed.get
   if !(← rbUp.get) then return .fail (notSetUp "R1 did not bring the cluster to this build")
   -- the handover on this build: the handover-done record and the count record are written by it
@@ -617,14 +729,14 @@ private def r2 : IO TestResult := do
     pure n
   c.event s!"handover on this build done; {hLogs} pod log(s) mention a handover"
   -- the rollback happens later than the last leader operation of this build: the leader generation it installed
-  -- must have been quiet for the time flared waits before an old-form operator retires it (60 s)
+  -- must have been quiet for the time flared waits before an old-form (rc81) operator retires it (60 s)
   IO.sleep 75000
   if let some why ← startRbLoad c "r2" then return .fail why
   IO.sleep 10000
   if let some why ← setImages c oldOperator oldFlared then
     discard <| c.stopLoad "r2" 2
     return .fail why
-  c.event "operator and flared image back to rc81: the rc81 operator's OnDelete rolling replaces the pods one at a time"
+  c.event s!"operator and flared image back to {prevRel}: the {prevRel} operator's OnDelete rolling replaces the pods one at a time"
   let r ← rollWatch c false fixed
   IO.sleep 15000
   let some res ← c.stopLoad "r2" 2 | return .fail (unobservable "the load's log could not be read")
@@ -634,33 +746,35 @@ private def r2 : IO TestResult := do
   | .ok (a, b) =>
     c.event s!"{(loadStats res).summary "r2"}"
     reportSlow c "r2" res
+    reportCopyPaths c "r2"
     if (WalStandbyDial.ackedOf res).length < 400 then return .fail (notSetUp s!"only {(WalStandbyDial.ackedOf res).length} ACKed writes under the rollback")
-    -- no container restarted, no open error in an rc81 log
+    -- no container restarted, no open error in an old pod's log
     for pod in (← c.pods).getD [] do
       if (← podImageOf rbNs pod.name) != oldFlared then return .fail s!"{pod.name} is not on {oldFlared} after the rollback"
       if (← restartsOf rbNs pod.name) != 0 then
-        return .fail s!"{pod.name} (rc81) restarted its container: {(← kubectl ["logs", "-n", rbNs, pod.name, "-c", "flared", "--previous", "--tail=30"]).toOption.getD ""}"
+        return .fail s!"{pod.name} ({prevRel}) restarted its container: {(← kubectl ["logs", "-n", rbNs, pod.name, "-c", "flared", "--previous", "--tail=30"]).toOption.getD ""}"
       for flag in [[], ["--previous"]] do
         match ← kubectl (["logs", "-n", rbNs, pod.name, "-c", "flared", "--tail=-1"] ++ flag) with
         | .ok o =>
           for l in o.splitOn "\n" do
             if openErrorNeedles.any (containsSubstr l ·) then
-              return .fail s!"{pod.name} (rc81) logged an open/storage error: {l.take 300}"
+              return .fail s!"{pod.name} ({prevRel}) logged an open/storage error: {l.take 300}"
         | .error _ => pure ()
     if let some why ← finalCompare c "R2 end" 3 acked then return .fail why
-    if !a then return .fail (notSetUp "the rollback never showed an rc82 master with an rc81 slave (kind A): the mixed state was not checked")
-    if !b then return .fail (notSetUp "the rollback never showed an rc81 master with an rc82 slave (kind B): the mixed state was not checked")
+    if !a then return .fail (notSetUp "the rollback never showed a new master with an old slave (kind A): the mixed state was not checked")
+    if !b then return .fail (notSetUp "the rollback never showed an old master with a new slave (kind B): the mixed state was not checked")
     return .pass
 
 def rollingSuite : TestSuite := {
-  name := "rc81-rollback"
+  name := "prev-rollback"
   setup := rbSetup
   onFailure := dumpClusterDiagnostics rbNs s!"app={rbCfg.operatorName}"
   teardown := cleanupCluster rbCfg
   tests := [
-    { name := "R0: the cluster made by the released operator and flared (rc81) holds a fixed key set, some deleted: three equal copies on rc81 images", run := r0 },
-    { name := "R1: mixed rolling up under write load (rc81 -> this build, OnDelete one pod at a time): in the rc81-master/rc82-slave and the rc82-master/rc81-slave states every copy's dump has no reserved key and the fixed keys; at the end curr_items, dumps, ACKed writes and tombstone counters agree on every copy", run := r1 },
-    { name := "R2: after a handover on this build, rollback to rc81 under write load (operator and flared one pod at a time): per mixed state and at the end curr_items = dump count, copies equal, no reserved key in dump / get / stats, every ACKed write present, no container restart, no open error, tombstone counter = scan", run := r2 }
+    { name := s!"R0: the cluster made by the released operator and flared ({prevRel}) holds a fixed key set, some deleted: three equal copies on {prevRel} images", run := r0 },
+    { name := s!"R1: mixed rolling up under write load ({prevRel} -> this build, OnDelete one pod at a time): in the old-master/new-slave and the new-master/old-slave states every copy's dump has no reserved key and the fixed keys; at the end curr_items, dumps, ACKed writes and tombstone counters agree on every copy", run := r1 },
+    { name := s!"R1S: on the data written by {prevRel}, a replica that lost its volume is rebuilt under write load with the concurrent seed (its log and the master's counters say so), and every copy agrees", run := r1s },
+    { name := s!"R2: after a handover on this build, rollback to {prevRel} under write load (operator and flared one pod at a time): per mixed state and at the end curr_items = dump count, copies equal, no reserved key in dump / get / stats, every ACKed write present, no container restart, no open error, tombstone counter = scan", run := r2 }
   ]
 }
 
@@ -716,7 +830,7 @@ private def sbThere : IO (Option TestResult) := do
   | some why => return some (.fail (notSetUp why))
   | none => return none
 
-/-- Masters of both partitions: the live tombstone counter equals a scan (rc81 masters: the metadata family
+/-- Masters of both partitions: the live tombstone counter equals a scan (old masters: the metadata family
     that this build's batches reach through the WAL). -/
 private def mastersTombstones (c : Ctx) : IO (Option String) := do
   for p in WalStandbyDial.partitions do
@@ -850,7 +964,7 @@ private def s3 (suite : String) (mastersOld : Bool) : IO TestResult := do
   let some res ← c.stopLoad "s3" 2 | return .fail (unobservable "the load's log could not be read")
   if !moved then return .fail (notSetUp s!"the master did not move away from {m0}")
   if !continued then
-    return .fail s!"the standby did not continue after the handover ({if mastersOld then "rc81" else "rc82"} masters; status {(← WalStandbyDial.status 0).getD "none"})"
+    return .fail s!"the standby did not continue after the handover ({if mastersOld then prevRel else "new"} masters; status {(← WalStandbyDial.status 0).getD "none"})"
   if (← WalStandbyDial.seedCount 0) != seed0 then return .fail s!"the handover took a snapshot (seed_count {seed0} -> {← WalStandbyDial.seedCount 0})"
   if (← WalStandbyDial.heldNow 0) then return .fail s!"the standby holds after the handover ({(← WalStandbyDial.statusField 0 "hold_reason").getD "-"})"
   let acked := WalStandbyDial.ackedOf res
@@ -877,17 +991,17 @@ private def standbySuite (name : String) (mastersOld standbyOld : Bool) (title :
     { name := s!"S1: {title} follows under write load: every ACKed write on the standby, copies equal", run := s1 name },
     { name := s!"S2: {title} reconnects from its cursor under load: no new snapshot, no hold, the cursor does not go back, copies equal", run := s2 name },
     { name := s!"S3: {title} keeps following through a planned handover under load: continued_count +1, no snapshot, no hold, copies equal", run := s3 name mastersOld },
-    { name := s!"S4: {title}: the masters' tombstone counters equal a scan (rc81 masters read; this build's masters are read by rc81-rollback)", run := tombstonesTest name }
+    { name := s!"S4: {title}: the masters' tombstone counters equal a scan (old masters read; this build's masters are read by prev-rollback)", run := tombstonesTest name }
   ]
 }
 
-/-- rc82 masters, rc81 standby. -/
+/-- New masters, old standby. -/
 def standbyOldSuite : TestSuite :=
-  standbySuite "rc81-rollback-standby-rc81" false true "the standby of the previous release (rc81) on this build's masters"
+  standbySuite "prev-rollback-standby-old" false true s!"the standby of the previous release ({prevRel}) on this build's masters"
 
-/-- rc81 masters and operator, rc82 standby. -/
+/-- Old masters and operator, new standby. -/
 def standbyNewSuite : TestSuite :=
-  standbySuite "rc81-rollback-standby-rc82" true false "the standby of this build on the previous release's masters (rc81)"
+  standbySuite "prev-rollback-standby-new" true false s!"the standby of this build on the previous release's masters ({prevRel})"
 
 def suites : List TestSuite := [rollingSuite, standbyOldSuite, standbyNewSuite]
 

@@ -19,7 +19,7 @@
   pod by name while the roll runs; the ones that arrive at an rc82 slave are held there.
 
   suite wal-pre-gate-mixed (G0..G2), the cluster created by the RELEASED operator and flared (rc81; the images
-  and the way to run them are those of rc81-rollback):
+  pinned to rc81; the way to run them is that of prev-rollback):
     G0  the rc81 cluster stands with three copies, the hold file is on every node, the images are rc81.
     G1  the images are raised to this build under a write load (operator and flared; the OnDelete roll
         replaces the slaves, then the master by a planned handover) while probes are held at the rc82
@@ -67,6 +67,11 @@ open FlareOperator.E2E.NodeOps
 open FlareOperator.E2E.Tests.Rc81Rollback
 open FlareOperator.Kubectl
 
+/-- Pinned, NOT `FLARE_E2E_PREV_TAG`: what this suite tests (an old master that judges a forwarded write by the
+    sender's role) is rc81's; an rc82 master judges the mark and needs no gate. -/
+private def rc81Flared : String := "ghcr.io/gree/flare-node-rocksdb:0.1.0-rc81"
+private def rc81Operator : String := "ghcr.io/gree/flare-operator:0.1.0-rc81"
+
 private def holdFile : String := "/data/pre-send-hold"
 private def holdPrefix : String := "pghold_"
 
@@ -90,8 +95,8 @@ def cfg : ClusterConfig := {
   reserveInCr := true
   crRocksdbExtra := followCr
   nodeGuard := true
-  flaredImageOverride := some oldFlared
-  operatorImageOverride := some oldOperator
+  flaredImageOverride := some rc81Flared
+  operatorImageOverride := some rc81Operator
 }
 
 private def ns : String := cfg.«namespace»
@@ -122,7 +127,7 @@ private def setup : IO Unit := do
     discard <| waitClusterSettled cfg 300
   catch e =>
     match ← pullFailure ns with
-    | some why => pgMissing.set (some s!"the released images ({oldFlared}, {oldOperator}) cannot be pulled ({why})")
+    | some why => pgMissing.set (some s!"the released images ({rc81Flared}, {rc81Operator}) cannot be pulled ({why})")
     | none => throw e
   if (← pgMissing.get).isNone then
     if let some why ← pullFailure ns then
@@ -179,10 +184,10 @@ private def g0 : IO TestResult := do
   let c := ctx "g0-rc81-cluster"
   for pod in (← c.pods).getD [] do
     let img ← podImageOf ns pod.name
-    if img != oldFlared then return .fail (notSetUp s!"{pod.name} runs {img}, expected {oldFlared}")
+    if img != rc81Flared then return .fail (notSetUp s!"{pod.name} runs {img}, expected {rc81Flared}")
     if !(← setHold pod.name true) then return .fail (notSetUp s!"the hold file could not be created on {pod.name}")
   let opImg := ((← kubectlGetJsonpath "deployment" cfg.operatorName ns "{.spec.template.spec.containers[?(@.name==\"flare-operator\")].image}").toOption.getD "").trim
-  if opImg != oldOperator then return .fail (notSetUp s!"the operator runs '{opImg}', expected {oldOperator}")
+  if opImg != rc81Operator then return .fail (notSetUp s!"the operator runs '{opImg}', expected {rc81Operator}")
   let some (mPod, mIp) ← masterIp c | return .fail (notSetUp "no master")
   let n := 100
   let stored ← writeKeys debugPod ns mIp port "pre" n

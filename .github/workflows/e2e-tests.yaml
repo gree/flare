@@ -183,6 +183,7 @@ jobs:
             {"group":"node-ops-operator-memory","suites":"operator-memory-big-namespace"},
             {"group":"stats-cost","suites":"stats-cost"},
             {"group":"perf-compare","suites":"perf-compare"},
+            {"group":"seed-load","suites":"seed-load"},
             {"group":"wal-archive","suites":"wal-archive"},
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-restore"},
             {"group":"wal-pre-forward-flip","suites":"wal-pre-forward-flip"},
@@ -212,7 +213,9 @@ jobs:
             # the performance comparison is a release measurement, not a PR check: its leg is in the
             # matrix only when asked for (perf_image_set); its suite stays in all_suites so the
             # shard check below still sees it assigned
-            matrix=$(echo "$default" | jq -c '[.[] | select(.group != "perf-compare")]')
+            # seed-load (latency and master I/O while a seed runs) is a manual measurement too: run it
+            # with suites=seed-load
+            matrix=$(echo "$default" | jq -c '[.[] | select(.group != "perf-compare" and .group != "seed-load")]')
           fi
           # Skip the matrix only when ALL of these hold, otherwise run it:
           #  1. this push (before..after) touched nothing but docs/ or *.md;
@@ -455,7 +458,7 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && format('e2e-manual-{0}-{1}', github.run_id, matrix.group) || format('e2e-{0}-{1}-{2}', github.head_ref || github.ref, inputs.evaluation || 'none', matrix.group) }}
       cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
-    timeout-minutes: ${{ (matrix.group == 'perf-compare' || (matrix.group == 'single-suite' && inputs.suites == 'perf-compare')) && 480 || (inputs.evaluation != '' && inputs.evaluation != 'none' && 240 || 150) }}
+    timeout-minutes: ${{ (matrix.group == 'perf-compare' || (matrix.group == 'single-suite' && inputs.suites == 'perf-compare')) && 480 || (matrix.group == 'seed-load' || (matrix.group == 'single-suite' && inputs.suites == 'seed-load')) && 300 || (inputs.evaluation != '' && inputs.evaluation != 'none' && 240 || 150) }}
     strategy:
       fail-fast: false
       matrix:
@@ -495,6 +498,15 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "E2E-EVIDENCE commit=$sha tree=$tree scope=$scope event=$EVENT group=$GROUP suites=$SUITES"
+
+      # seed-load holds 2.5 GB per partition on three copies and on the standby, plus checkpoints and
+      # staging copies: about 25 GB of the runner's disk
+      - name: Free runner disk (seed-load)
+        if: contains(format(',{0},', matrix.suites), ',seed-load,')
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
 
       # The Lean build is cached between runs of the same branch (and from the
       # default branch): lake rebuilds only the modules whose inputs changed.
@@ -569,6 +581,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_verify_copy.py'
           python3 -m unittest discover -s scripts/tests -p 'test_snapshot_receive.py'
           python3 -m unittest discover -s scripts/tests -p 'test_perf_compare.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_seed_load.py'
 
       - name: Build Lean operator and tests
         env:
@@ -991,6 +1004,9 @@ jobs:
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',replica-repair-recreate-stress,'; then limit=7000; fi
           # a manual single-suite run that includes empty-source gets its budget
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',empty-source,'; then limit=7000; fi
+          # seed-load: two methods, each a cluster with 2.5 GB per partition, and five measured legs
+          # (auto 52693302624 alone took 60 min); the job's timeout-minutes for it is 300
+          if [ "$SUITE_GROUP" = seed-load ] || { [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',seed-load,'; }; then limit=16800; fi
           # A single-suite manual run (group "single-suite") takes the profile too;
           # otherwise suites=... with an evaluation silently measured nothing.
           if [ "$SUITE_GROUP" = continuous-replication ] || [ "$SUITE_GROUP" = single-suite ]; then

@@ -58,6 +58,110 @@ class Report(unittest.TestCase):
         self.assertEqual(rep.problems(leg("auto", AUTO[:2])), ["standby: no transfer end line"])
 
 
+def counters(t, pod, role):
+    """One counter sample: every cumulative counter grows by a fixed step per second."""
+    s = {"t": t, "pod": pod, "role": role, "working_set_b": 100 * 1048576}
+    for r in rep.RESOURCES:
+        if r[2] is rep.rate and r[1] == role:
+            s[r[3]] = (t - T0) * 1000
+    return s
+
+
+def sampled(l, step=1.0, drop=lambda t, pod: False):
+    """`l` with counter samples of the master, a writer and the runner every `step` s over the whole leg."""
+    l["samples"] = []
+    t = T0 + 0.25
+    while t < T0 + 830:
+        for pod, role in (("m", "master"), ("w", "writer"), ("runner", "runner")):
+            if not drop(t, pod):
+                l["samples"].append(counters(t, pod, role))
+        t += step
+    return l
+
+
+def short_catchup():
+    """A catch-up of 11.5 s: [T0 + 500.5, T0 + 512]."""
+    l = leg("off", OFF, attached=(0, 0))
+    l["caught_up"] = T0 + 512
+    return l
+
+
+class Resources(unittest.TestCase):
+    def test_short_catchup_is_measured_with_one_second_samples(self):
+        got = rep.evaluate(sampled(short_catchup()))
+        self.assertEqual(got["unmeasured"], [])
+        self.assertAlmostEqual(got["sections"][3]["resources"]["master CPU cores"], 0.001)
+
+    def test_coarse_samples_do_not_measure_a_short_catchup(self):
+        got = rep.evaluate(sampled(short_catchup(), step=10))
+        self.assertTrue(any(u.startswith("catchup: master CPU cores") for u in got["unmeasured"]), got["unmeasured"])
+        self.assertIsNone(got["sections"][3]["resources"]["master CPU cores"])
+
+    def test_dropped_samples_are_reported(self):
+        lost = lambda t, pod: pod == "m" and T0 + 500 < t < T0 + 512
+        got = rep.evaluate(sampled(short_catchup(), drop=lost))
+        self.assertTrue(any(u.startswith("catchup: master io stall") for u in got["unmeasured"]))
+        self.assertFalse(any("node disk" in u for u in got["unmeasured"]))
+        self.assertIsNone(got["sections"][3]["resources"]["master working set max MB"])
+
+    def test_samples_that_stop_inside_a_section_do_not_measure_it(self):
+        got = rep.evaluate(sampled(short_catchup(), drop=lambda t, pod: pod == "runner" and t > T0 + 700))
+        self.assertTrue(any(u.startswith("after: node disk read MB/s") for u in got["unmeasured"]))
+
+    def test_one_missing_writer_pod_is_not_a_partial_sum(self):
+        l = sampled(short_catchup())
+        l["samples"].append(counters(T0 + 40, "w2", "writer"))
+        self.assertTrue(any("writers throttled" in u for u in rep.evaluate(l)["unmeasured"]))
+
+    def test_sub_second_prepare_does_not_fail_the_leg(self):
+        # trigger T0 + 330, transfer start T0 + 330.4: no sample pair inside prepare
+        l = sampled(leg("off", [OFF[0], line(T0 + 330, OFF[1].split(" NTC ")[1]), OFF[2]], attached=(0, 0)), step=2)
+        got = rep.evaluate(l)
+        self.assertLess(got["sections"][1]["secs"], 1)
+        self.assertIsNone(got["sections"][1]["resources"]["master CPU cores"])
+        self.assertEqual(got["unmeasured"], [])
+
+    def test_unmeasured_leg_is_listed_and_is_no_baseline(self):
+        with tempfile.TemporaryDirectory() as d:
+            for method, lines, att, step in (("off", OFF, (0, 0), 10), ("auto", AUTO, (0, 1), 1)):
+                l = sampled(leg(method, lines, attached=att), step=step)
+                l["caught_up"] = T0 + 512
+                l["loads"] = [[{"span_s": 10.0, "total": 1, "errors": 0, "error_kinds": {}, "hist": {}, "max_ms": 1.0, "over_100ms": 0,
+                                "over_2s": 0} for _ in rep.SECTIONS]]
+                with open(os.path.join(d, method + "-external.leg.json"), "w") as f:
+                    json.dump(l, f)
+            rep.report(d)
+            with open(os.path.join(d, "seed-load.md")) as f:
+                md = f.read()
+            self.assertIn("未計測", md)
+            self.assertIn("off (incomplete)", md)
+            self.assertNotIn("| x", md)
+
+
+class Format(unittest.TestCase):
+    def test_small_stall_is_not_zero(self):
+        got = rep.evaluate(sampled(short_catchup()))
+        for s in got["sections"]:
+            s["resources"]["master io stall ms/s"] = 0.01 if s["name"] == "transfer" else 0.0
+            s["resources"]["master pin max s"] = 0.0
+        got["sections"][0]["resources"]["master io stall ms/s"] = 12.3456
+        row = [l for l in rep.markdown([got]).splitlines() if l.startswith("| master io stall ms/s")][0]
+        self.assertEqual([c.strip() for c in row.split("|")[2:-1]], ["12.3", "0", "0.010", "0", "0"])
+
+    def test_stall_is_in_ms_per_s(self):
+        l = sampled(short_catchup())
+        for s in l["samples"]:
+            if s["role"] == "master":
+                s["io_some_us"] = (s["t"] - T0) * 20000  # 20 ms of stall per second
+        got = rep.evaluate(l)
+        self.assertAlmostEqual(got["sections"][2]["resources"]["master io stall ms/s"], 20.0)
+
+    def test_pin_is_explained(self):
+        md = rep.markdown([])
+        self.assertIn("serve pin の観測値", md)
+        self.assertIn("0 は「pin が無い」ことを示さない", md)
+
+
 class Summarize(unittest.TestCase):
     def test_sections_merge_and_report(self):
         with tempfile.TemporaryDirectory() as d:

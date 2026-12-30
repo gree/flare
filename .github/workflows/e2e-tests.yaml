@@ -997,6 +997,9 @@ jobs:
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',replica-repair-recreate-stress,'; then limit=7000; fi
           # a manual single-suite run that includes empty-source gets its budget
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',empty-source,'; then limit=7000; fi
+          # seed-load: two methods, each a cluster with 2.5 GB per partition, and five measured legs
+          # (auto 52693302624 alone took 60 min); the job's timeout-minutes for it is 300
+          if [ "$SUITE_GROUP" = seed-load ] || { [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',seed-load,'; }; then limit=16800; fi
           # A single-suite manual run (group "single-suite") takes the profile too;
           # otherwise suites=... with an evaluation silently measured nothing.
           if [ "$SUITE_GROUP" = continuous-replication ] || [ "$SUITE_GROUP" = single-suite ]; then

@@ -227,7 +227,7 @@ the instance before merging (pf-dev PR moc2-k8s#9362).
 
 ```bash
 kubectl -n <ns> logs deploy/<release>-flare-operator | grep -E 'ROLLING:|REDUNDANT COPY'
-kubectl -n <ns> get pods -l app=flare -L controller-revision-hash \
+kubectl -n <ns> get pods -l app=flare \
   -o custom-columns=NAME:.metadata.name,READY:.status.containerStatuses[0].ready,IMAGE:.spec.containers[0].image
 kubectl -n <ns> get flarecluster <name> -o jsonpath='{.status.conditions}'
 ```
@@ -293,7 +293,8 @@ replica is rebuilding.
 
 1. **Remove** `snapshotAttachPin`, `snapshotServeSlotsInCluster`,
    `snapshotServeSlotsExternal` and `seedAttachTimeoutMs` from
-   `cluster.rocksdb` / `spec.rocksdb`. Removing is required:
+   `cluster.rocksdb` / `spec.rocksdb` (reused Helm values keep a key that was
+   given with `--set`: pass `--set cluster.rocksdb.<key>=null`). Removing is required:
    `snapshotAttachPin: false` still writes a key, and **an rc82 flared does not
    start with a key it does not know.** Check that no `rocksdb-snapshot-attach-pin`,
    `rocksdb-snapshot-serve-slots-*` or `seed-*` line is left, hand-added ones too:

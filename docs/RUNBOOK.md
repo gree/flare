@@ -2143,9 +2143,11 @@ server (`Forbidden: updates to statefulset spec …`). Volumes cannot shrink.
      kubectl -n <ns> logs deploy/<release>-flare-operator | grep 'ROLLING:'
      ```
 
-     After each replaced pod, before the next is replaced (rolling waits for
-     this by itself; check it anyway): the pod is `1/1`, its partition's copies
-     are Active and caught up, and `df` shows the new size. Do not delete all
+     After each replaced pod, before the next is replaced: the pod is `1/1`
+     and its partition's copies are Active and caught up (rolling waits for
+     this by itself), and `df` shows the new size (rolling does not check the
+     disk or the claim: check it yourself, and stop the rolling with
+     `FLARE_OPERATOR_ROLLING=off` if it does not). Do not delete all
      pods at once and do not delete a claim: neither is needed.
    - The claim shows `Resizing` or a `VolumeResizeFailed` Event: the driver or
      the storage backend is still working or refused; read the Event before
@@ -3270,13 +3272,16 @@ verified for a pool change, so size the new pool first.
   next move by itself from any node that is still cordoned (another flared pod
   on the same node, or the other old nodes when you cordoned them all). To
   pause:
-  1. Uncordon every cordoned node whose flared pods have not been moved yet
-     (`kubectl uncordon <node>`). Leave cordoned only the node of the running
-     move, if you want that move to finish.
+  1. Uncordon **every** cordoned node that still carries a flared pod,
+     the node of the running move included (`kubectl uncordon <node>`). A node
+     left cordoned for its running move to finish starts its next flared pod's
+     move as soon as that one is done.
   2. The running move: before `released`, the uncordon of its node cancels it
-     (`cancelled`; see Uncordon under [cordon moves](#cordon-move) and the
-     phase table); from `released` on it completes whatever you do. Find it and
-     its phase:
+     (`cancelled`; a master's handover that is already running is not
+     interrupted, and the move ends right after it; see Uncordon under
+     [cordon moves](#cordon-move) and the phase table). From `released` on it
+     completes whatever you do, and its pod may come back to the uncordoned
+     node. Find it and its phase:
 
      ```bash
      kubectl -n <ns> get flarecluster <name> -o jsonpath='{.status.nodeMoves}'

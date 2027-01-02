@@ -2834,7 +2834,7 @@ operator records a move in `status.nodeMoves` and walks it through:
 | `reseeding` | (the plan is reseed, or a keep move switched to it; replaces `released` … `done`) the steps S0–S6 above; the node guard keeps holding the pod's eviction, the operator deletes the pod itself (S3) |
 | `released` | written **only by the operator**. The node guard now lets an eviction or delete of this pod through. If nothing evicts within 60 s the operator deletes it (UID precondition) |
 | `deleted` | the old pod is gone; waiting for the StatefulSet to recreate it (counts against `resyncTimeoutSeconds`, like `resyncing`) |
-| `resyncing` | the StatefulSet recreated it on another node; the operator seats it as a replica; when Ready, Active and synced (R3 eligible) as a Slave it gets the serving label back — never while it is Terminating. Bounded: a pod that does not become such a Slave within `nodeReplacement.resyncTimeoutSeconds` (the chart sets 3600 s; an operator run without that setting uses 1800 s; counted from entering `deleted` / `resyncing`) makes the move [stuck](#cordon-move-stuck) |
+| `resyncing` | the StatefulSet recreated it on another node; the operator seats it as a replica; when Ready, Active and synced (R3 eligible) as a Slave it gets the serving label back — never while it is Terminating. Bounded: a pod that does not become such a Slave within `nodeReplacement.resyncTimeoutSeconds` (3600 s by default, in the chart and in the operator alike; counted from entering `deleted` / `resyncing`) makes the move [stuck](#cordon-move-stuck) |
 | `done` | finished |
 | `cancelled` | the node was uncordoned before `released` (see below) |
 

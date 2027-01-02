@@ -3018,6 +3018,169 @@ the Service selector loses the serving label requirement.
   moved and nothing is changed for it: `FlareCordonMoveBlocked`, its eviction
   stays held, it keeps serving; the move starts by itself when a node appears.
 
+## Moving to another node pool {#node-pool}
+
+There are two tools. Do not run them at the same time.
+
+| | cordon the old nodes ([cordon move](#cordon-move)) | change the pod template (rolling) |
+|---|---|---|
+| what moves the pod | the move, one pod in the cluster at a time | the operator's rolling, one pod at a time |
+| volume handling | planned per pod: keep or reseed | none: the claim stays as it is |
+| capacity checked before the pod is touched | yes (a prediction) | **no** |
+| client traffic | drained from the client Service first | the [preStop drain](#graceful-delete-proxy-first) |
+| a pod with no place | not touched, `FlareCordonMoveBlocked` | deleted, then Pending; rolling stops |
+
+Prefer the cordon move. Change the template only when the pods must carry a new
+rule (a toleration, an affinity).
+
+**The chart has no `nodeSelector`, `affinity`, `tolerations` or
+`priorityClassName` for flared pods.** The top-level `nodeSelector` / `affinity`
+/ `tolerations` values are for the operator pod. Add flared's rules with your
+own overlay (kustomize or a post-renderer) on the StatefulSet
+`<cluster>-nodes`, for example:
+
+```yaml
+# kustomization.yaml
+patches:
+- target: {kind: StatefulSet, name: <cluster>-nodes}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/affinity
+      value:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: <pool label>, operator: In, values: [<old pool>, <new pool>]}
+```
+
+**The new pool.**
+
+- Nodes: one per flared pod (`partitions × replicas`) or more. The chart's
+  `hostnameSpread: soft` only prefers that. Keep spares.
+- CPU and memory: each node has the pod's **requests** free. On tmpfs also make
+  sure the node can really hold the memory limit (the data lives in it).
+- Zones: for a kept volume, nodes in the zone of that volume. For a reseed, a
+  zone the StorageClass's `allowedTopologies` permits;
+  `volumeBindingMode: WaitForFirstConsumer` lets the scheduler pick it.
+- Taints: the old pods must already tolerate them. A move is planned from the
+  **live pod's** selectors, affinity and tolerations, not from the new template.
+  So either do not taint the new pool, or first roll out the toleration.
+- If the pods are pinned to the old pool by an overlay, first widen the rule to
+  allow both pools (a rolling) and narrow it after the move.
+- The operator pods need a place too (chart values `nodeSelector`, `affinity`,
+  `tolerations`).
+
+**Check before you cordon.** `NodeReplacementReady` should be `True`
+([what it checks](#cordon-move)):
+
+```bash
+kubectl -n <ns> get flarecluster <name> -o jsonpath='{.status.conditions[?(@.type=="NodeReplacementReady")]}'
+```
+
+It asks, for each pod **alone**, whether some spare node can take it, and a
+spare node in the old pool counts. `True` does not say the new pool can hold all
+the pods. Count that yourself.
+
+**Procedure (cordon move).** The copy count must reach
+`nodeReplacement.minCopies` ([check it](#cordon-move)).
+
+1. `kubectl cordon <old node>`. For each flared pod on it the operator runs one
+   move; replicas before masters, and a master is handed over first.
+2. Watch until its moves are `done`:
+
+   ```bash
+   kubectl -n <ns> get flarecluster <name> -o jsonpath='{.status.nodeMoves}'
+   kubectl -n <ns> get pods -l app=flare -o wide
+   kubectl -n <ns> logs deploy/<release>-flare-operator | grep 'NODE MOVE'
+   ```
+
+3. Check every pod is `1/1`, then cordon the next node.
+
+`kubectl drain <node> --ignore-daemonsets --delete-emptydir-data` is not needed
+for the flared pods (the operator deletes a released pod itself after 60 s). Use
+it for everything else on the node; for a flared pod it gets 429 until the move
+has released it.
+
+**How many at once.** One move runs at a time in the whole cluster, however many
+nodes are cordoned. Cordoning one node at a time has a cost: the scheduler may
+put a moved pod on an old node that is not cordoned yet, and that pod moves (on
+tmpfs: copies) again. Cordoning all old nodes at once avoids this; the moves
+still run one by one. Then a partition's other copies may all sit on cordoned
+nodes while one moves (`FlareCordonMoveOnCordonedCopy`): do not remove those
+nodes until the moves are done. E2E `node-ops-switch-tmpfs-cordon-two-nodes`
+covers two cordoned nodes, not a whole pool.
+
+**How long.** Per pod: the wait until clients have left (up to the client idle
+timeout, 600 s by default; see [unserved](#cordon-move)), the preStop drain, the
+start, and for tmpfs or a reseed the copy (about
+`2 × copy size ÷ snapshotBwlimit`). Time the first move
+(`flare_operator_cordon_move_last_unserved_seconds` is the first part) and
+multiply by the number of pods.
+
+**tmpfs and PV.**
+
+| data | what a move does | the new pool needs |
+|---|---|---|
+| tmpfs | empty pod, full copy | room |
+| PV, **keep** | same claim, old data, catch-up | nodes where the volume can attach (its zone) |
+| PV, **reseed** | new volume, full copy; old volume released after the check | a zone the StorageClass can provision in |
+
+Moving to a pool in other zones therefore reseeds. With no spare node the pod is
+left alone; [capacity reservation](#cordon-reservation) (off by default) can ask
+the autoscaler for a node. It judges by the shape of the **old** node and is not
+verified for a pool change, so size the new pool first.
+
+**Stop or go back.**
+
+- Pause: cordon no further node. Pods not yet moved keep serving.
+- Cancel the running move: `kubectl uncordon <node>`, before it is `released`.
+  After that it completes, and the pod may return to the uncordoned node.
+- Move back: uncordon the old nodes, cordon the new ones, same procedure.
+
+**Before you delete the old pool.**
+
+- No flared pod and no operator pod on it (`kubectl get pods -o wide`).
+- Every move is `done` or `cancelled`, `status.nodeMoves.blocked` is empty, every
+  pod is `1/1`. The record keeps only the latest few moves: judge by the pods,
+  not by counting `done`.
+- No PV of the cluster is bound to an old node or a zone only the old pool has
+  (`kubectl get pv -o yaml`, `spec.nodeAffinity`).
+- No old volume kept by a failed reseed (`FlareReseedOldVolumeKept`).
+
+**Template change (rolling).** After the overlay is applied, follow `ROLLING:`
+([Upgrading a release](#upgrading)). Rolling does not check that the new pod
+fits. If it stays Pending, rolling stops at that one pod. To go back, revert the
+overlay, then delete the Pending pod yourself (without `--force`): rolling does
+not replace anything while a pod is not Ready. Not verified: no E2E changes a
+selector or affinity (`node-ops-switch-tmpfs-helm-upgrade` rolls a label
+change).
+
+## The node pool does not fit the pods {#pool-mismatch}
+
+| what you see | meaning | what to do |
+|---|---|---|
+| condition `NodeReplacementReady=False` `NoSpareNode`, alert `FlareNodeReplacementNotReady` | the named pod would have nowhere to go if its node were cordoned | add a node as the message says, before you cordon |
+| the same, `StorageNotReseedable` | the named pod's volume cannot be re-created (static or local, `Retain`, class unreadable) | keep a node that can attach it, or move its data another way |
+| `FlareCordonMoveBlocked`, `no node can take over its data. keep: …; reseed: …` | no node passes the plan. Nothing was changed; the pod serves | read the reasons below, fix one; the move starts by itself. Or `kubectl uncordon` |
+| `FlareCordonMoveUnschedulable`, `FlareCordonMoveProvisioningFailed`, alert `FlareCordonMoveCannotPlace` | the recreated pod or its new volume did not get a place | `kubectl describe pod` / `pvc`; add a node or fix the StorageClass. After 60 s it switches to reseed if possible, after 3600 s it is [stuck](#cordon-move-stuck) |
+| a pod Pending `Unschedulable` during `ROLLING:` | the new template's requests or rules fit no node | add a node, or revert the change and delete the Pending pod ([above](#node-pool)) |
+
+Reasons in the blocked text:
+
+| reason | fix |
+|---|---|
+| `without the free cpu` / `free memory the pod requests`, `full (pod count)` | larger or more nodes |
+| `tainted <key>:<effect>, which the pod does not tolerate` | remove the taint, or roll out the toleration first |
+| `not matching the pod's nodeSelector` / `nodeAffinity` | label the nodes, or widen the rule (the live pod's rule counts) |
+| `excluded by the pod's required podAntiAffinity` | more nodes or zones |
+| `outside volume <pv>'s nodeAffinity` | a node in the volume's zone (otherwise only a reseed) |
+| `outside the StorageClass's allowedTopologies` | a node in a zone the class allows |
+| `reseed: not possible (…)` | the class is `kubernetes.io/no-provisioner`, the PV is not `Delete` or not provisioned by the class, or they cannot be read: [reseed conditions](#cordon-move) |
+
+The plan does not read topology spread constraints, a StorageClass's real
+capacity, or whether the memory limit fits the node.
+
 ## FlarePlacementNotSpread (warning, ticket) {#placement-spread}
 
 **What it means.** The operator reads the Kubernetes node of every flared pod

@@ -26,6 +26,7 @@
  */
 #include "op_repl_sync_wal.h"
 #include "external_follower.h"
+#include "snapshot_header.h"
 #include "wal_standby_policy.h"
 #include "standby_retire_policy.h"
 
@@ -59,6 +60,7 @@ op_repl_sync_wal::op_repl_sync_wal(shared_connection c, storage* st):
 		_interval_usec(0),
 		_max_batches(0),
 		_max_response_bytes(0),
+		_seed_token_bad(false),
 		_more_available(false),
 		_applied(0),
 		_skipped(0),
@@ -181,6 +183,16 @@ int op_repl_sync_wal::_parse_text_server_parameters() {
 		}
 	}
 
+	// CONCURRENT SEED: a trailing "seed <token>" marks this request as the attached reader of that serve
+	// (docs/design-concurrent-seed.md §1.2). It changes nothing in the checks below; a malformed token is refused.
+	{
+		const int f = snapshot_header::find_seed_token(string(p + n), this->_seed_token);
+		this->_seed_token_bad = f < 0;
+		if (f <= 0) {
+			this->_seed_token.clear();
+		}
+	}
+
 	delete[] p;
 	return 0;
 }
@@ -202,6 +214,18 @@ int op_repl_sync_wal::_run_server() {
 	if (rocksdb->is_restored_unverified()) {
 		log_warning("repl_sync_wal refused: this copy is an unverified RESTORED copy", 0);
 		return this->_send_result(result_server_error, "restored_unverified");
+	}
+
+	// CONCURRENT SEED reader: the token must name a live serve (docs/design-concurrent-seed.md §1.2), else the
+	// reader stops and its seed fails closed. Checked before anything is counted or written.
+	if (this->_seed_token_bad) {
+		log_warning("repl_sync_wal refused: malformed seed token", 0);
+		return this->_send_result(result_server_error, "seed_token_invalid");
+	}
+	if (!this->_seed_token.empty() && !rocksdb->seed_attach_known(this->_seed_token)) {
+		log_warning("repl_sync_wal refused: the seed token names no live serve", 0);
+		rocksdb->seed_attach_note_unknown();
+		return this->_send_result(result_server_error, "seed_unknown");
 	}
 
 	// EXTERNAL FOLLOWER caps (external-follower-* options): only a peer listed
@@ -285,7 +309,11 @@ int op_repl_sync_wal::_run_server() {
 		snprintf(line, sizeof(line), "EPOCH %s %llu %s %s%s", server_epoch.c_str(),
 			(unsigned long long)server_latest, identity_incarnation.empty() ? "-" : identity_incarnation.c_str(),
 			server_master_id.empty() ? "-" : server_master_id.c_str(), line_delimiter);
-		this->_connection->write(line, strlen(line));
+		// a reply whose EPOCH line did not go out is incomplete: it must
+		// not reach the END below and count (release a seed's attach pin)
+		if (this->_connection->write(line, strlen(line)) < 0) {
+			return -1;
+		}
 	}
 
 	// Get updates since requested LSN. The slice is always bounded: a client
@@ -399,7 +427,9 @@ int op_repl_sync_wal::_run_server() {
 		// Send LSN marker
 		char lsn_line[BUFSIZ];
 		snprintf(lsn_line, sizeof(lsn_line), "LSN %llu%s", (unsigned long long)seq, line_delimiter);
-		this->_connection->write(lsn_line, strlen(lsn_line));
+		if (this->_connection->write(lsn_line, strlen(lsn_line)) < 0) {
+			return -1;
+		}
 
 		// Stream entries from WriteBatch
 		// We need to iterate through the batch and send each key-value pair
@@ -417,9 +447,12 @@ int op_repl_sync_wal::_run_server() {
 		uint32_t batch_crc = util::crc32(0, reinterpret_cast<const uint8_t*>(batch_data.data()), batch_data.size());
 		char batch_line[BUFSIZ];
 		snprintf(batch_line, sizeof(batch_line), "BATCH %zu %u%s", batch_data.size(), batch_crc, line_delimiter);
-		this->_connection->write(batch_line, strlen(batch_line));
-		this->_connection->write(batch_data.data(), batch_data.size());
-		this->_connection->write(line_delimiter, strlen(line_delimiter));
+		// a failed write ends this serve: the slice is incomplete, so the seed attach pin below must stay
+		if (this->_connection->write(batch_line, strlen(batch_line)) < 0
+				|| this->_connection->write(batch_data.data(), batch_data.size()) < 0
+				|| this->_connection->write(line_delimiter, strlen(line_delimiter)) < 0) {
+			return -1;
+		}
 
 		// Throttling: sleep according to the configured bandwidth
 		// cap for the bytes we just sent, then apply any additional
@@ -451,7 +484,9 @@ int op_repl_sync_wal::_run_server() {
 		if (t.covers_s) {
 			// everything up to S is in this reply (or the follower already has it): S is final
 			const string line = wal_standby::dial::format_tail_end(this->_retire_s) + line_delimiter;
-			this->_connection->write(line.c_str(), line.size());
+			if (this->_connection->write(line.c_str(), line.size()) < 0) {
+				return -1;
+			}
 			this->_tail_end_sent = true;
 			more = false;
 		}
@@ -462,9 +497,24 @@ int op_repl_sync_wal::_run_server() {
 		static const char* const more_line = "MORE";
 		char line[BUFSIZ];
 		snprintf(line, sizeof(line), "%s%s", more_line, line_delimiter);
-		this->_connection->write(line, strlen(line));
+		if (this->_connection->write(line, strlen(line)) < 0) {
+			return -1;
+		}
 	}
-	return this->_send_result(result_end);
+	const int sent = this->_send_result(result_end);
+	// count and release only when every write of the reply and the END went out: a slice cut
+	// short keeps the pin, and the reader's retry from the same cp_seq releases it (once)
+	if (sent >= 0 && !this->_seed_token.empty()) {
+		// a success slice for the token: counts the reader and, when it starts at cp_seq, ends the attach pin (once)
+		uint64_t bytes = 0;
+		for (size_t i = 0; i < updates.size(); i++) {
+			bytes += updates[i].second.Data().size();
+		}
+		if (rocksdb->seed_attach_served(this->_seed_token, this->_lsn, updates.size(), bytes)) {
+			log_notice("seed attach: the reader was served its first slice from %llu; the attach pin is released", (unsigned long long)this->_lsn);
+		}
+	}
+	return sent;
 #else
 	log_warning("repl_sync_wal requested but RocksDB not compiled in", 0);
 	return this->_send_result(result_server_error, "not_compiled");

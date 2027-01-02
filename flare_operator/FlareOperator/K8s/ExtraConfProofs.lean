@@ -32,7 +32,7 @@ theorem keys_prefixFree : RocksdbConfigSpec.keys.Pairwise PrefixFree := by
   unfold PrefixFree RocksdbConfigSpec.keys RocksdbConfigSpec.entries
   decide
 
-theorem keys_length : RocksdbConfigSpec.keys.length = 41 := by
+theorem keys_length : RocksdbConfigSpec.keys.length = 45 := by
   simp [RocksdbConfigSpec.keys, RocksdbConfigSpec.entries]
 
 /-- The line order is fixed by the key list, whatever the values are. -/
@@ -520,13 +520,49 @@ theorem externalFollowerClusterId_none (r : RocksdbConfigSpec) (h : r.externalFo
     ∀ s, ("external-follower-cluster-id = " ++ s) ∉ r.lines :=
   not_mem_none r "external-follower-cluster-id" (by simp [RocksdbConfigSpec.entries, h])
 
+theorem snapshotAttachPin_some (r : RocksdbConfigSpec) (b : Bool) (h : r.snapshotAttachPin = some b) :
+    r.lines.count ("rocksdb-snapshot-attach-pin = " ++ (if b then "true" else "false")) = 1 :=
+  count_some r "rocksdb-snapshot-attach-pin" (if b then "true" else "false") (by simp [RocksdbConfigSpec.entries, h])
+
+theorem snapshotAttachPin_false (r : RocksdbConfigSpec) (h : r.snapshotAttachPin = some false) :
+    r.lines.count "rocksdb-snapshot-attach-pin = false" = 1 := by
+  simpa using snapshotAttachPin_some r false h
+
+theorem snapshotAttachPin_none (r : RocksdbConfigSpec) (h : r.snapshotAttachPin = none) :
+    ∀ s, ("rocksdb-snapshot-attach-pin = " ++ s) ∉ r.lines :=
+  not_mem_none r "rocksdb-snapshot-attach-pin" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem snapshotServeSlotsInCluster_some (r : RocksdbConfigSpec) (v : Nat) (h : r.snapshotServeSlotsInCluster = some v) :
+    r.lines.count ("rocksdb-snapshot-serve-slots-in-cluster = " ++ toString v) = 1 :=
+  count_some r "rocksdb-snapshot-serve-slots-in-cluster" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem snapshotServeSlotsInCluster_none (r : RocksdbConfigSpec) (h : r.snapshotServeSlotsInCluster = none) :
+    ∀ s, ("rocksdb-snapshot-serve-slots-in-cluster = " ++ s) ∉ r.lines :=
+  not_mem_none r "rocksdb-snapshot-serve-slots-in-cluster" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem snapshotServeSlotsExternal_some (r : RocksdbConfigSpec) (v : Nat) (h : r.snapshotServeSlotsExternal = some v) :
+    r.lines.count ("rocksdb-snapshot-serve-slots-external = " ++ toString v) = 1 :=
+  count_some r "rocksdb-snapshot-serve-slots-external" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem snapshotServeSlotsExternal_none (r : RocksdbConfigSpec) (h : r.snapshotServeSlotsExternal = none) :
+    ∀ s, ("rocksdb-snapshot-serve-slots-external = " ++ s) ∉ r.lines :=
+  not_mem_none r "rocksdb-snapshot-serve-slots-external" (by simp [RocksdbConfigSpec.entries, h])
+
+theorem seedAttachTimeoutMs_some (r : RocksdbConfigSpec) (v : Nat) (h : r.seedAttachTimeoutMs = some v) :
+    r.lines.count ("seed-attach-timeout-ms = " ++ toString v) = 1 :=
+  count_some r "seed-attach-timeout-ms" (toString v) (by simp [RocksdbConfigSpec.entries, h])
+
+theorem seedAttachTimeoutMs_none (r : RocksdbConfigSpec) (h : r.seedAttachTimeoutMs = none) :
+    ∀ s, ("seed-attach-timeout-ms = " ++ s) ∉ r.lines :=
+  not_mem_none r "seed-attach-timeout-ms" (by simp [RocksdbConfigSpec.entries, h])
+
 /-- A zero is rendered like any other value. -/
 theorem zero_is_rendered (r : RocksdbConfigSpec) (h : r.walTtlSeconds = some 0) :
     r.lines.count "rocksdb-wal-ttl-seconds = 0" = 1 := walTtlSeconds_some r 0 h
 
 /-! ## `hasAny` and the empty string -/
 
--- The normalisation of the 41-way disjunction against the 41 entries outgrew the default budget once the
+-- The normalisation of the 45-way disjunction against the 45 entries outgrew the default budget once the
 -- thread, connection and external-follower keys were all present (a deterministic timeout at 200000).
 set_option maxHeartbeats 1000000 in
 theorem hasAny_false_iff_lines_nil (r : RocksdbConfigSpec) :

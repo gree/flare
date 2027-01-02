@@ -167,6 +167,24 @@ spec:
          archive is retained up to walSizeLimitMb (flared default 10240=10Gi) on
          the RAM-backed data dir, so on a tmpfs cluster cap it well under
          tmpfs.sizeLimit (e.g. ~5%) or the archive can fill the RAM disk. */}}
+  {{- /* The concurrent-seed serving options are checked here too (flared clamps outside
+         the bounds and logs; the CRD refuses them): a bad value fails the render. */}}
+  {{- with $c.rocksdb }}
+  {{- range $k := (list "snapshotServeSlotsInCluster" "snapshotServeSlotsExternal") }}
+  {{- if hasKey $c.rocksdb $k }}
+  {{- $v := get $c.rocksdb $k | int }}
+  {{- if or (lt $v 1) (gt $v 16) }}
+  {{- fail (printf "cluster.rocksdb.%s: %d is out of range 1..16" $k $v) }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- if hasKey $c.rocksdb "seedAttachTimeoutMs" }}
+  {{- $t := get $c.rocksdb "seedAttachTimeoutMs" | int }}
+  {{- if or (lt $t 1) (gt $t 600000) }}
+  {{- fail (printf "cluster.rocksdb.seedAttachTimeoutMs: %d is out of range 1..600000" $t) }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   {{- with $c.rocksdb }}
   rocksdb:
     {{- toYaml . | nindent 4 }}

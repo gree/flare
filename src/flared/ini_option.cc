@@ -57,6 +57,47 @@ static bool validate_external_follower_dial(const string& dial, int interval_ms,
 	return wal_standby::dial::dial_hosts_are_peers(targets, external_follower_registry::parse_peers(peers), err);
 }
 
+namespace {
+	// out-of-range values are cut to the nearest valid one, with a warning (the options are dynamic: a bad reload must not stop the node)
+	int clamp_serve_slots(int v, const char* name) {
+		const int max = ini_option::max_rocksdb_snapshot_serve_slots;
+		if (v < 1 || v > max) {
+			const int c = v < 1 ? 1 : max;
+			log_warning("%s=%d is out of range 1..%d: using %d", name, v, max, c);
+			return c;
+		}
+		return v;
+	}
+	// seed-concurrent-wal: auto (offer the token, default) | off (the serial rebuild)
+	bool parse_seed_concurrent_wal(const string& v, bool current) {
+		if (v == "auto") {
+			return true;
+		}
+		if (v == "off") {
+			return false;
+		}
+		log_warning("seed-concurrent-wal=%s is not auto or off: keeping %s", v.c_str(), current ? "auto" : "off");
+		return current;
+	}
+	int clamp_spool_lag(int v) {
+		if (v < 1 || v > 86400) {
+			const int c = v < 1 ? 1 : 86400;
+			log_warning("seed-spool-max-lag-s=%d is out of range 1..86400: using %d", v, c);
+			return c;
+		}
+		return v;
+	}
+	int clamp_attach_timeout(int v) {
+		const int max = ini_option::max_seed_attach_timeout_ms;
+		if (v < 1 || v > max) {
+			const int c = v < 1 ? ini_option::default_seed_attach_timeout_ms : max;
+			log_warning("seed-attach-timeout-ms=%d is out of range 1..%d: using %d", v, max, c);
+			return c;
+		}
+		return v;
+	}
+}
+
 // {{{ ctor/dtor
 /**
  *	ctor for ini_option
@@ -133,6 +174,14 @@ ini_option::ini_option():
 		_rocksdb_backup_keep(default_rocksdb_backup_keep),
 		_rocksdb_rebuild_reserve_bytes(-1),
 		_rocksdb_snapshot_bwlimit(default_rocksdb_snapshot_bwlimit),
+		_rocksdb_snapshot_attach_pin(true),
+		_rocksdb_snapshot_serve_slots_in_cluster(1),
+		_rocksdb_snapshot_serve_slots_external(1),
+		_seed_attach_timeout_ms(default_seed_attach_timeout_ms),
+		_seed_concurrent_wal(true),
+		_seed_wal_spool_max_bytes(0),
+		_seed_spool_max_lag_s(120),
+		_seed_wal_reader_max_bps(64ULL << 20),
 		_external_follower_peers(""),
 		_external_follower_max_followers(1),
 		_external_follower_wal_max_batches(0),
@@ -555,6 +604,30 @@ int ini_option::load() {
 		if (opt_var_map.count("rocksdb-snapshot-bwlimit")) {
 			this->_rocksdb_snapshot_bwlimit = opt_var_map["rocksdb-snapshot-bwlimit"].as<int>();
 		}
+		if (opt_var_map.count("rocksdb-snapshot-attach-pin")) {
+			this->_rocksdb_snapshot_attach_pin = opt_var_map["rocksdb-snapshot-attach-pin"].as<bool>();
+		}
+		if (opt_var_map.count("rocksdb-snapshot-serve-slots-in-cluster")) {
+			this->_rocksdb_snapshot_serve_slots_in_cluster = clamp_serve_slots(opt_var_map["rocksdb-snapshot-serve-slots-in-cluster"].as<int>(), "rocksdb-snapshot-serve-slots-in-cluster");
+		}
+		if (opt_var_map.count("rocksdb-snapshot-serve-slots-external")) {
+			this->_rocksdb_snapshot_serve_slots_external = clamp_serve_slots(opt_var_map["rocksdb-snapshot-serve-slots-external"].as<int>(), "rocksdb-snapshot-serve-slots-external");
+		}
+		if (opt_var_map.count("seed-attach-timeout-ms")) {
+			this->_seed_attach_timeout_ms = clamp_attach_timeout(opt_var_map["seed-attach-timeout-ms"].as<int>());
+		}
+		if (opt_var_map.count("seed-concurrent-wal")) {
+			this->_seed_concurrent_wal = parse_seed_concurrent_wal(opt_var_map["seed-concurrent-wal"].as<string>(), this->_seed_concurrent_wal);
+		}
+		if (opt_var_map.count("seed-wal-spool-max-bytes")) {
+			this->_seed_wal_spool_max_bytes = opt_var_map["seed-wal-spool-max-bytes"].as<uint64_t>();
+		}
+		if (opt_var_map.count("seed-spool-max-lag-s")) {
+			this->_seed_spool_max_lag_s = clamp_spool_lag(opt_var_map["seed-spool-max-lag-s"].as<int>());
+		}
+		if (opt_var_map.count("seed-wal-reader-max-bps")) {
+			this->_seed_wal_reader_max_bps = opt_var_map["seed-wal-reader-max-bps"].as<uint64_t>();
+		}
 		if (opt_var_map.count("external-follower-peers")) {
 			this->_external_follower_peers = opt_var_map["external-follower-peers"].as<string>();
 		}
@@ -793,6 +866,46 @@ int ini_option::reload() {
 		if (opt_var_map.count("rocksdb-snapshot-bwlimit")) {
 			log_notice("  rocksdb_snapshot_bwlimit: %d -> %d", this->_rocksdb_snapshot_bwlimit, opt_var_map["rocksdb-snapshot-bwlimit"].as<int>());
 			this->_rocksdb_snapshot_bwlimit = opt_var_map["rocksdb-snapshot-bwlimit"].as<int>();
+		}
+		if (opt_var_map.count("rocksdb-snapshot-attach-pin")) {
+			log_notice("  rocksdb_snapshot_attach_pin: %s -> %s", this->_rocksdb_snapshot_attach_pin ? "on" : "off",
+				opt_var_map["rocksdb-snapshot-attach-pin"].as<bool>() ? "on" : "off");
+			this->_rocksdb_snapshot_attach_pin = opt_var_map["rocksdb-snapshot-attach-pin"].as<bool>();
+		}
+		if (opt_var_map.count("rocksdb-snapshot-serve-slots-in-cluster")) {
+			const int v = clamp_serve_slots(opt_var_map["rocksdb-snapshot-serve-slots-in-cluster"].as<int>(), "rocksdb-snapshot-serve-slots-in-cluster");
+			log_notice("  rocksdb_snapshot_serve_slots_in_cluster: %d -> %d", this->_rocksdb_snapshot_serve_slots_in_cluster, v);
+			this->_rocksdb_snapshot_serve_slots_in_cluster = v;
+		}
+		if (opt_var_map.count("rocksdb-snapshot-serve-slots-external")) {
+			const int v = clamp_serve_slots(opt_var_map["rocksdb-snapshot-serve-slots-external"].as<int>(), "rocksdb-snapshot-serve-slots-external");
+			log_notice("  rocksdb_snapshot_serve_slots_external: %d -> %d", this->_rocksdb_snapshot_serve_slots_external, v);
+			this->_rocksdb_snapshot_serve_slots_external = v;
+		}
+		if (opt_var_map.count("seed-attach-timeout-ms")) {
+			const int v = clamp_attach_timeout(opt_var_map["seed-attach-timeout-ms"].as<int>());
+			log_notice("  seed_attach_timeout_ms: %d -> %d", this->_seed_attach_timeout_ms, v);
+			this->_seed_attach_timeout_ms = v;
+		}
+		if (opt_var_map.count("seed-concurrent-wal")) {
+			const bool v = parse_seed_concurrent_wal(opt_var_map["seed-concurrent-wal"].as<string>(), this->_seed_concurrent_wal);
+			log_notice("  seed_concurrent_wal: %s -> %s", this->_seed_concurrent_wal ? "auto" : "off", v ? "auto" : "off");
+			this->_seed_concurrent_wal = v;
+		}
+		if (opt_var_map.count("seed-wal-spool-max-bytes")) {
+			const uint64_t v = opt_var_map["seed-wal-spool-max-bytes"].as<uint64_t>();
+			log_notice("  seed_wal_spool_max_bytes: %llu -> %llu", (unsigned long long)this->_seed_wal_spool_max_bytes, (unsigned long long)v);
+			this->_seed_wal_spool_max_bytes = v;
+		}
+		if (opt_var_map.count("seed-spool-max-lag-s")) {
+			const int v = clamp_spool_lag(opt_var_map["seed-spool-max-lag-s"].as<int>());
+			log_notice("  seed_spool_max_lag_s: %d -> %d", this->_seed_spool_max_lag_s, v);
+			this->_seed_spool_max_lag_s = v;
+		}
+		if (opt_var_map.count("seed-wal-reader-max-bps")) {
+			const uint64_t v = opt_var_map["seed-wal-reader-max-bps"].as<uint64_t>();
+			log_notice("  seed_wal_reader_max_bps: %llu -> %llu", (unsigned long long)this->_seed_wal_reader_max_bps, (unsigned long long)v);
+			this->_seed_wal_reader_max_bps = v;
 		}
 		if (opt_var_map.count("external-follower-peers")) {
 			log_notice("  external_follower_peers: %s -> %s", this->_external_follower_peers.c_str(), opt_var_map["external-follower-peers"].as<string>().c_str());
@@ -1242,6 +1355,14 @@ int ini_option::_setup_config_option(program_options::options_description& optio
 		("rocksdb-rebuild-reserve-bytes",		program_options::value<long long>(),	"bytes kept free besides the staging copy during a rebuild (compaction, WAL catch-up, quarantine). UNSET = staged rebuilds STOP (stats rebuild_blocked=reserve_unset); no default is assumed (dynamic, rocksdb only)")
 		("rocksdb-backup-keep",					program_options::value<int>(),		"number of on-disk named backups (checkpoints) to retain under data-dir/backups/; oldest pruned by name order (default 7, dynamic, rocksdb only)")
 		("rocksdb-snapshot-bwlimit",			program_options::value<int>(),		"bandwidth cap in KB/s for serving a snapshot-bootstrap stream (repl_snapshot); 0 = unlimited (default 32768 = ~256 Mbps, dynamic, rocksdb only)")
+		("rocksdb-snapshot-attach-pin",			program_options::value<bool>(),		"concurrent seed, serving side: a repl_snapshot request that offers a seed token pins file deletions only until the receiver's WAL reader is served its first slice from the checkpoint sequence (or seed-attach-timeout-ms, or the serve ends), instead of for the whole serve. off = every serve keeps the whole-serve pin (the rollback); requests without a token always do (default on, dynamic, rocksdb only)")
+		("rocksdb-snapshot-serve-slots-in-cluster",	program_options::value<int>(),	"snapshot serves to in-cluster peers that may run at once (attach-pin serves only; a serve that keeps the whole-serve pin runs alone on the node); a further one is answered busy (default 1, 1..16, dynamic, rocksdb only)")
+		("rocksdb-snapshot-serve-slots-external",	program_options::value<int>(),	"snapshot serves to external followers that may run at once, a class of its own next to the in-cluster slots (attach-pin serves only; see rocksdb-snapshot-serve-slots-in-cluster); a further one is answered busy (default 1, 1..16, dynamic, rocksdb only)")
+		("seed-attach-timeout-ms",			program_options::value<int>(),		"concurrent seed, serving side: longest the attach pin is held while the receiver's WAL reader has not been served its first slice from the checkpoint sequence; after it the pin is released and the serve goes on (default 120000, 1..600000, dynamic, rocksdb only)")
+		("seed-concurrent-wal",				program_options::value<string>(),	"concurrent seed, receiving side of an in-cluster rebuild: auto = offer the seed token and, when the master answers with the capability, read its WAL into a spool while the snapshot arrives; off = the serial rebuild (default auto, dynamic, rocksdb only)")
+		("seed-wal-spool-max-bytes",			program_options::value<uint64_t>(),	"concurrent seed, receiving side: cap of the rebuild's WAL spool in bytes; at the cap the reader pauses and never drops (default 0 = auto: min(free - files - floor, 25 % of the device, 256 GiB); a RAM-backed data dir: 10 % of the memory room; dynamic, rocksdb only)")
+		("seed-spool-max-lag-s",			program_options::value<int>(),		"concurrent seed, receiving side: a batch held in memory longer than this without becoming durable ends the seed (spool_disk_slow) (default 120, 1..86400, dynamic, rocksdb only)")
+		("seed-wal-reader-max-bps",			program_options::value<uint64_t>(),	"concurrent seed, receiving side: ceiling of the WAL reader's rate in bytes per second, so a catch-up after a pause cannot starve the snapshot on a shared NIC (default 67108864, 0 = none, dynamic, rocksdb only)")
 		("external-follower-peers",			program_options::value<string>(),	"comma-separated addresses of external followers (standbys outside the node map) allowed to pull this node's WAL and snapshot; only these peers are subject to the external-follower-* caps, in-cluster replicas never are (default empty = none, dynamic)")
 		("external-follower-max-followers",	program_options::value<int>(),		"distinct external followers served at once per node (= per partition master); further ones get SERVER_ERROR external_follower_limit; 0 = unlimited (default 1, dynamic)")
 		("external-follower-wal-max-batches",	program_options::value<uint64_t>(),	"cap on WAL batches per repl_sync_wal response to an external follower; the client's own limit cannot exceed it; 0 = no cap (default 0, dynamic)")

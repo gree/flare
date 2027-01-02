@@ -122,6 +122,22 @@ const stat_mapping flared_gauges[] = {
 	{ "reconstruction_last_success_id", "flare_node_reconstruction_last_success_id", "gauge" },
 	{ "data_dir_used_bytes",     "flare_node_data_dir_used_bytes",     "gauge"   },
 	{ "data_dir_capacity_bytes", "flare_node_data_dir_capacity_bytes", "gauge"   },
+	// concurrent seed, serving side (docs/design-concurrent-seed.md §4, §8): how long file deletions have been pinned
+	// for a seed (the longest pin held now, else the last one), the attach windows that timed out, the refusals for
+	// space, and the attached WAL readers
+	{ "snapshot_serve_pin_seconds",   "flare_node_snapshot_serve_pin_seconds",   "gauge"   },
+	{ "snapshot_serve_pins_held",     "flare_node_snapshot_serve_pins_held",     "gauge"   },
+	{ "snapshot_serve_space_busy_total", "flare_node_snapshot_serve_space_busy_total", "counter" },
+	{ "seed_attach_open",             "flare_node_seed_attach_open",             "gauge"   },
+	{ "seed_attach_timeout_total",    "flare_node_seed_attach_timeout_total",    "counter" },
+	{ "seed_reader_slices_total",     "flare_node_seed_reader_slices_total",     "counter" },
+	{ "seed_reader_batches_total",    "flare_node_seed_reader_batches_total",    "counter" },
+	{ "seed_reader_bytes_total",      "flare_node_seed_reader_bytes_total",      "counter" },
+	{ "seed_reader_attached_total",   "flare_node_seed_reader_attached_total",   "counter" },
+	{ "seed_reader_unknown_total",    "flare_node_seed_reader_unknown_total",    "counter" },
+	// concurrent seed, receiving side of the in-cluster rebuild (design §8)
+	{ "seed_spool_bytes",             "flare_node_seed_spool_bytes",             "gauge"   },
+	{ "seed_reader_lag_seconds",      "flare_node_seed_reader_lag_seconds",      "gauge"   },
 	{ "total_thread_queue", "flared_thread_queue_total",               "gauge"   },
 	{ "malloc_in_use_bytes", "flared_malloc_in_use_bytes",             "gauge"   },
 	{ "malloc_free_bytes",   "flared_malloc_free_bytes",               "gauge"   },
@@ -422,6 +438,41 @@ string metrics_formatter::format(const stats_list& stats) {
 				}
 				_append_sample(out, m.metric_name, "follower=\"" + label_escape(k.substr(rlen, dot - rlen)) + "\"", it->second);
 			}
+		}
+	}
+
+	// snapshot serves refused because the slot of the requester's class was taken (or, for an attach serve, the
+	// space was short): flare_node_snapshot_serve_slot_busy_total{class="in_cluster|external"}
+	{
+		static const char* const classes[] = { "in_cluster", "external" };
+		bool header = false;
+		for (size_t c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+			const string* v = _lookup(stats, string("snapshot_serve_slot_busy_total.") + classes[c]);
+			if (v != NULL && is_numeric(*v)) {
+				if (!header) {
+					append_header(out, "flare_node_snapshot_serve_slot_busy_total", "counter");
+					header = true;
+				}
+				_append_sample(out, "flare_node_snapshot_serve_slot_busy_total", string("class=\"") + classes[c] + "\"", *v);
+			}
+		}
+	}
+
+	// concurrent seed, receiving side: attempts that ended without a proven handoff, by named reason
+	{
+		static const char prefix[] = "seed_aborted_total.";
+		const size_t plen = sizeof(prefix) - 1;
+		bool header = false;
+		for (stats_list::const_iterator it = stats.begin(); it != stats.end(); it++) {
+			const string& k = it->first;
+			if (k.compare(0, plen, prefix) != 0 || k.size() == plen || !is_numeric(it->second)) {
+				continue;
+			}
+			if (!header) {
+				append_header(out, "flare_node_seed_aborted_total", "counter");
+				header = true;
+			}
+			_append_sample(out, "flare_node_seed_aborted_total", "reason=\"" + label_escape(k.substr(plen)) + "\"", it->second);
 		}
 	}
 

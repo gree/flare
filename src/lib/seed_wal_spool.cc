@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -37,12 +38,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <memory>
 #include <sstream>
 
 #include <boost/lexical_cast.hpp>
 
 #include <rocksdb/write_batch.h>
 
+#include "connection_tcp.h"
 #include "logger.h"
 #include "op_repl_sync_wal.h"
 #include "storage_rocksdb.h"
@@ -752,7 +755,8 @@ struct seed_wal_spool::impl {
 	bool				failed;
 	string				reason;
 	wal_archive::identity	id;
-	shared_connection	conn;			// guarded by mu, so stop() can close it under a blocked read
+	shared_connection	conn;			// guarded by mu; used and closed by the reader alone
+	std::shared_ptr<socket_kick>	kick;	// guarded by mu, set and dropped with conn: what stop() wakes the reader with (none if borrowed)
 	// spool state, guarded by mu
 	uint64_t			head;
 	uint64_t			durable_head;
@@ -769,6 +773,7 @@ struct seed_wal_spool::impl {
 	bool				paused;
 	string				pause_reason;
 	bool				caught_up;
+	bool				serve_ended = false;	// the source's serve ended under the attached reader (seed_unknown after a slice)
 	int64_t				first_slice_ms;
 	uint64_t			cap_in_force;
 	uint64_t			last_lag_ms;
@@ -789,12 +794,27 @@ struct seed_wal_spool::impl {
 		pthread_mutex_destroy(&this->mu);
 	}
 
+	// the reader's own connection is closed; a borrowed one (the control connection of a dial) is only let go
+	void drop_conn_locked() {
+		if (this->conn && !this->cfg.borrowed) {
+			this->conn->close();
+		}
+		this->conn.reset();
+		this->kick.reset();		// the duplicate closes here, or when the stop() that holds it returns
+	}
+	bool unattached_locked() const {
+		return this->failed && this->reason == kReasonSeedUnknown && this->slices == 0 && !this->cfg.token.empty();
+	}
 	void fail_locked(const string& r) {
 		if (!this->failed) {
 			this->failed = true;
 			this->reason = r;
-			log_warning("seed spool: attempt fails: %s (head %llu, durable %llu)", r.c_str(),
-				(unsigned long long)this->head, (unsigned long long)this->durable_head);
+			if (this->unattached_locked()) {
+				log_notice("seed spool: the source's serve ended before the reader attached (%s): the reader stops", r.c_str());
+			} else {
+				log_warning("seed spool: attempt fails: %s (head %llu, durable %llu)", r.c_str(),
+					(unsigned long long)this->head, (unsigned long long)this->durable_head);
+			}
 		}
 		pthread_cond_broadcast(&this->cv);
 	}
@@ -802,6 +822,23 @@ struct seed_wal_spool::impl {
 		pthread_mutex_lock(&this->mu);
 		this->fail_locked(r);
 		pthread_mutex_unlock(&this->mu);
+	}
+	// The master's serve ends (and with it the token's registry entry) as soon as its last snapshot byte is sent, while this
+	// reader goes on: through the receiver's verification, the commit and the replay. A refusal `seed_unknown` after the reader
+	// was attached (a slice was served) is that end, not a fault: the attach pin was released at the first slice, so the token
+	// only labelled the reader. The reader switches to plain requests (no token) from its current position and goes on until
+	// the owner stops it; the identity it pinned (epoch, master_id, incarnation) stays required and lsn_purged etc. still fail
+	// closed. Before the first slice it fails closed (the attach never happened, so nothing guarantees the WAL from cp_seq),
+	// and a seed_unknown to a request that already carried no token is a fault.
+	// true = the reader goes on (the caller retries the same position). The mutex is held by the caller.
+	bool serve_over_locked(const string& r) {
+		if (r != kReasonSeedUnknown || this->slices == 0 || this->serve_ended) {
+			return false;
+		}
+		this->serve_ended = true;
+		log_notice("seed spool: the source's serve has ended (the token is no longer known): the reader continues with plain requests from %llu",
+			(unsigned long long)this->head);
+		return true;
 	}
 	// waits up to ms (woken early by stop or a replay freeing space); the mutex is held by the caller
 	void wait_locked(int64_t ms) {
@@ -997,30 +1034,61 @@ slice seed_wal_spool::impl::exchange(uint64_t from, uint64_t max_batches, uint64
 	pthread_mutex_unlock(&this->mu);
 	if (!c) {
 		c = this->factory();
-		if (!c || c->open() < 0) {
+		if (!c || (!this->cfg.borrowed && c->open() < 0)) {
 			return s;
+		}
+		// The duplicate stop() shuts down is taken HERE, by the reader, before the connection is published and before its
+		// first I/O: the connection closes its own socket on an I/O error, outside mu, so a number looked up later may
+		// already be another socket's. No duplicate (out of descriptors): the connection is not used, since a read on it
+		// could not be woken and stop() would wait out the read timeout. It counts as a failed open: the reader reconnects,
+		// and ends as source_lost when the retries run out.
+		std::shared_ptr<socket_kick> k;
+		if (!this->cfg.borrowed && dynamic_cast<const connection_tcp*>(c.get()) != NULL) {
+			k.reset(new socket_kick(c));
+			if (!k->valid()) {
+				c->close();
+				s.reason = "socket_kick_unavailable";
+				return s;
+			}
 		}
 		pthread_mutex_lock(&this->mu);
 		if (this->stop_req) {
-			// stop() looked for a connection to close before this one existed
+			// stop() looked for a kick before this one existed
 			pthread_mutex_unlock(&this->mu);
-			c->close();
+			if (!this->cfg.borrowed) {
+				c->close();
+			}
 			s.reason = "stopped";
 			return s;
 		}
 		this->conn = c;
+		this->kick = k;
 		pthread_mutex_unlock(&this->mu);
 	}
 	wal_archive::identity id;
 	pthread_mutex_lock(&this->mu);
 	id = this->id;
 	pthread_mutex_unlock(&this->mu);
-	const string req = format_wal_request(from, id.master_id, id.epoch, max_batches, max_bytes, this->cfg.token);
+	pthread_mutex_lock(&this->mu);
+	const string tok = this->serve_ended ? string() : this->cfg.token;
+	pthread_mutex_unlock(&this->mu);
+	const string req = format_wal_request(from, id.master_id, id.epoch, max_batches, max_bytes, tok);
+	// a borrowed connection (the dial control connection) carries one request/response at a time, shared with the
+	// caller's own requests: the caller's lock spans the write and the whole reply
+	if (this->cfg.exchange_lock) {
+		this->cfg.exchange_lock();
+	}
 	if (c->write(req.data(), static_cast<int>(req.size())) < 0) {
+		if (this->cfg.exchange_unlock) {
+			this->cfg.exchange_unlock();
+		}
 		s.reason = "write_failed";
 		return s;
 	}
 	s = read_slice(c, id, from);
+	if (this->cfg.exchange_unlock) {
+		this->cfg.exchange_unlock();
+	}
 	if (s.st == slice::ok) {
 		pthread_mutex_lock(&this->mu);
 		if (this->id.incarnation.empty()) {
@@ -1131,15 +1199,14 @@ void seed_wal_spool::impl::run() {
 				slice p = this->exchange(from, 1, 1);
 				pthread_mutex_lock(&this->mu);
 				this->probes++;
-				if (p.st == slice::abort_attempt) {
+				if (p.st == slice::abort_attempt && !this->serve_over_locked(p.reason)) {
 					this->fail_locked(p.reason);
 				}
 				pthread_mutex_unlock(&this->mu);
 				if (p.st == slice::transport) {
 					pthread_mutex_lock(&this->mu);
 					if (this->conn) {
-						this->conn->close();
-						this->conn.reset();
+						this->drop_conn_locked();
 					}
 					pthread_mutex_unlock(&this->mu);
 				}
@@ -1160,14 +1227,19 @@ void seed_wal_spool::impl::run() {
 		const uint64_t want = std::min<uint64_t>(this->cfg.slice_bytes != 0 ? this->cfg.slice_bytes : ~0ULL, std::max<uint64_t>(room, 1));
 		slice s = this->exchange(from, this->cfg.slice_batches, want);
 		if (s.st == slice::abort_attempt) {
-			this->fail(s.reason);
+			pthread_mutex_lock(&this->mu);
+			if (this->serve_over_locked(s.reason)) {
+				pthread_mutex_unlock(&this->mu);
+				continue;		// the same position, now without the token
+			}
+			this->fail_locked(s.reason);
+			pthread_mutex_unlock(&this->mu);
 			break;
 		}
 		if (s.st == slice::transport) {
 			pthread_mutex_lock(&this->mu);
 			if (this->conn) {
-				this->conn->close();
-				this->conn.reset();
+				this->drop_conn_locked();
 			}
 			const bool over = ++retries > this->cfg.transport_retries;
 			if (over) {
@@ -1226,8 +1298,7 @@ void seed_wal_spool::impl::run() {
 	pthread_mutex_lock(&this->mu);
 	const bool ok = !this->failed;
 	if (this->conn) {
-		this->conn->close();
-		this->conn.reset();
+		this->drop_conn_locked();
 	}
 	pthread_mutex_unlock(&this->mu);
 	if (ok) {
@@ -1294,13 +1365,18 @@ void seed_wal_spool::stop() {
 	if (!p->started) {
 		return;
 	}
+	// A read blocked on the source ends now, by a shutdown of the duplicate the reader took when it opened its connection:
+	// the reader alone keeps its connection, its buffers and its close, and this thread never looks at the connection or
+	// its socket number (the connection closes that itself on an I/O error, and the number is then free for any socket).
+	// The reference taken here keeps the duplicate open while it is fired, whatever the reader drops meanwhile.
+	std::shared_ptr<socket_kick> kick;
 	pthread_mutex_lock(&p->mu);
 	p->stop_req = true;
-	shared_connection c = p->conn;
+	kick = p->kick;
 	pthread_cond_broadcast(&p->cv);
 	pthread_mutex_unlock(&p->mu);
-	if (c) {
-		c->close();		// a read blocked on the source ends now
+	if (kick) {
+		kick->fire();
 	}
 	pthread_join(p->thread, NULL);
 	p->started = false;
@@ -1343,6 +1419,18 @@ bool seed_wal_spool::failed() const {
 	const bool f = this->_p->failed;
 	pthread_mutex_unlock(&this->_p->mu);
 	return f;
+}
+
+bool seed_wal_spool::ended_unattached() const {
+	pthread_mutex_lock(&this->_p->mu);
+	const bool u = this->_p->unattached_locked();
+	pthread_mutex_unlock(&this->_p->mu);
+	return u;
+}
+
+bool reader_ends_transfer(const seed_wal_spool& sp) {
+	// a failure is final and no slice follows it, so the two questions agree
+	return sp.failed() && !sp.ended_unattached();
 }
 
 string seed_wal_spool::reason() const {
@@ -1561,6 +1649,186 @@ replay_result seed_wal_spool::replay_round(storage_rocksdb* stg, const string& i
 	}
 	res.cursor = stg->get_repl_last_lsn();
 	return res;
+}
+// }}}
+
+// {{{ socket_kick
+socket_kick::socket_kick(int sock): _fd(sock >= 0 ? fcntl(sock, F_DUPFD_CLOEXEC, 0) : -1) {
+	if (sock >= 0 && this->_fd < 0) {
+		log_warning("socket_kick: cannot duplicate socket %d: %s (%d)", sock, strerror(errno), errno);
+	}
+}
+
+static int socket_of(const shared_connection& c) {
+	const connection_tcp* t = dynamic_cast<const connection_tcp*>(c.get());
+	return t != NULL ? t->get_sock() : -1;
+}
+
+socket_kick::socket_kick(const shared_connection& c): socket_kick(socket_of(c)) {
+}
+
+socket_kick::~socket_kick() {
+	if (this->_fd >= 0) {
+		::close(this->_fd);
+	}
+}
+
+void socket_kick::fire() const {
+	if (this->_fd >= 0) {
+		::shutdown(this->_fd, SHUT_RDWR);
+	}
+}
+// }}}
+
+// {{{ reader_watch
+reader_watch::reader_watch(std::function<bool()> failed, std::function<void()> on_fail, int poll_ms):
+		_failed(failed), _on_fail(on_fail), _poll_ms(poll_ms > 0 ? poll_ms : 1), _running(false), _stop(0), _fired(0) {
+}
+
+reader_watch::~reader_watch() {
+	this->stop();
+}
+
+void* reader_watch::_run(void* a) {
+	reader_watch* w = static_cast<reader_watch*>(a);
+	while (!__atomic_load_n(&w->_stop, __ATOMIC_SEQ_CST)) {
+		if (w->_failed && w->_failed()) {
+			__atomic_store_n(&w->_fired, 1, __ATOMIC_SEQ_CST);
+			if (w->_on_fail) {
+				w->_on_fail();
+			}
+			break;
+		}
+		usleep(static_cast<useconds_t>(w->_poll_ms) * 1000);
+	}
+	return NULL;
+}
+
+bool reader_watch::start() {
+	if (!this->_running) {
+		this->_running = pthread_create(&this->_th, NULL, &reader_watch::_run, this) == 0;
+	}
+	return this->_running;
+}
+
+void reader_watch::stop() {
+	if (this->_running) {
+		__atomic_store_n(&this->_stop, 1, __ATOMIC_SEQ_CST);
+		pthread_join(this->_th, NULL);
+		this->_running = false;
+	}
+}
+
+bool reader_watch::fired() const {
+	return __atomic_load_n(&this->_fired, __ATOMIC_SEQ_CST) != 0;
+}
+// }}}
+
+// {{{ drive_replay
+namespace {
+// The reader never ends by itself: whatever way drive_replay leaves (a return of any status or an exception out of a round),
+// the reader is stopped here. stop() is idempotent.
+struct reader_stop_guard {
+	seed_wal_spool& sp;
+	explicit reader_stop_guard(seed_wal_spool& s): sp(s) {}
+	~reader_stop_guard() { sp.stop(); }
+};
+uint64_t drive_now_ms() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+}
+
+drive_result drive_replay(seed_wal_spool& sp, storage_rocksdb* stg, const string& incarnation,
+		std::function<bool()> stop, std::function<void(const spool_stats&)> note, int idle_ms, uint64_t max_ms) {
+	reader_stop_guard guard(sp);
+	drive_result out;
+	uint64_t idle = 0;
+	bool ended = false;
+	string ended_reason;
+	const uint64_t started_ms = drive_now_ms();
+	auto report = [&]() {
+		if (note) {
+			note(sp.snapshot());
+		}
+	};
+	for (;;) {
+		if (stop && stop()) {
+			out.st = drive_result::stopped;
+			out.cursor = stg->get_repl_last_lsn();
+			return out;
+		}
+		if (max_ms > 0 && drive_now_ms() - started_ms > max_ms) {
+			// writes outrun the replay: the live copy is kept, the caller abandons the attempt
+			out.st = drive_result::abandoned;
+			out.reason = "replay_not_converging: the copy did not catch up with the reader within " + boost::lexical_cast<string>(max_ms) + " ms";
+			out.cursor = stg->get_repl_last_lsn();
+			return out;
+		}
+		// asked BEFORE the round: what the reader made durable up to here is applied by this round, so a reader that
+		// ended is judged only after its last segment has been consumed
+		if (!ended && (sp.failed() || !sp.running())) {
+			ended = true;
+			ended_reason = sp.reason();
+		}
+		const replay_result rr = sp.replay_round(stg, incarnation, 0);
+		out.rounds++;
+		out.cursor = rr.cursor;
+		report();
+		if (rr.st == replay_result::failed) {
+			out.st = drive_result::failed;
+			out.reason = rr.reason;
+			return out;
+		}
+		const bool progressed = rr.segments > 0 || rr.applied > 0;
+		if (ended) {
+			if (progressed) {
+				continue;		// more durable segments may be left
+			}
+			if (sp.failed()) {
+				// a reader that FAILED (a purged position, another history, a spool I/O error) is never quietly accepted
+				out.st = drive_result::failed;
+				out.reason = ended_reason.empty() ? sp.reason() : ended_reason;
+				return out;
+			}
+			// the reader only ends by a stop() or a failure; a quiet end before convergence is a failure too
+			out.st = drive_result::failed;
+			out.reason = "reader_ended: " + (ended_reason.empty() ? string("the reader stopped before the copy converged") : ended_reason);
+			return out;
+		}
+		if (sp.converged_at(stg->get_repl_last_lsn())) {
+			sp.stop();		// the group in memory becomes a segment (or the reader had failed meanwhile: judged below)
+			for (;;) {
+				const replay_result last = sp.replay_round(stg, incarnation, 0);
+				out.rounds++;
+				out.cursor = last.cursor;
+				report();
+				if (last.st == replay_result::failed) {
+					out.st = drive_result::failed;
+					out.reason = last.reason;
+					return out;
+				}
+				if (last.segments == 0 && last.applied == 0) {
+					break;
+				}
+			}
+			if (sp.failed()) {
+				out.st = drive_result::failed;
+				out.reason = sp.reason();
+				return out;
+			}
+			out.st = drive_result::converged;
+			out.cursor = stg->get_repl_last_lsn();
+			return out;
+		}
+		if (!progressed) {
+			idle++;
+			usleep(static_cast<useconds_t>(idle < 5 ? idle_ms : idle_ms * 4) * 1000);
+		} else {
+			idle = 0;
+		}
+	}
 }
 // }}}
 

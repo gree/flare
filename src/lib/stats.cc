@@ -319,8 +319,19 @@ int stats::follow_set_state(follow_state st, const string& reason) {
 	return 0;
 }
 
-int stats::follow_set_source(const string& source, const string& source_epoch) {
+int stats::follow_set_source(const string& source, const string& source_epoch, uint64_t position) {
 	pthread_mutex_lock(&this->_mutex_follow);
+	if (source_epoch != this->_follow_source_epoch) {
+		// Another history: the positions of the one left are in another
+		// sequence space (a continuation resumes in the successor's own, which
+		// a successor rebuilt by a full dump has not shared with the old
+		// master). follow_note_progress only ever raises, so the old high
+		// would read as "ahead of the master's head: another sequence space".
+		// Restart from the cursor the follower starts at.
+		this->_follow_applied_lsn = position;
+		this->_follow_source_lsn = 0;
+		this->_follow_source_lsn_observed_at = 0;
+	}
 	this->_follow_source = source;
 	this->_follow_source_epoch = source_epoch;
 	pthread_mutex_unlock(&this->_mutex_follow);

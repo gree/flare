@@ -287,6 +287,15 @@ private def statsOf (ip : String) : IO (Option String) := do
 private def statNat (ip key : String) : IO (Option Nat) := do
   return (← statsOf ip).bind fun o => (statOf o key).bind (·.toNat?)
 
+/-- The master's stats lines that say whether something pins the WAL archive (a serve pin, an open attach window, a WAL pin) and
+how big the live WAL / archive is: dumped when T4's archive did not roll over, so the failure shows whether a pin is held. -/
+private def pinStatsDump (ip : String) : IO String := do
+  let some o ← statsOf ip | return "(the master's stats could not be read)"
+  let wanted := ["snapshot_serve_pins_held", "snapshot_serve_pin_seconds", "seed_attach_open", "seed_attach_timeout_total",
+    "rocksdb_snapshot_serving", "wal_pin_", "rocksdb_live_wal_bytes", "wal_archive", "archive"]
+  let lines := (o.splitOn "\n").map String.trimRight |>.filter fun l => wanted.any (containsSubstr l ·)
+  return if lines.isEmpty then "(no matching stats lines)" else String.intercalate "; " (lines.map fun l => (l.replace "STAT " ""))
+
 /-- (master pod, master ip) of partition 0 in the operator's map. -/
 private def master : IO (Option (String × String)) := do
   let sync ← operatorTcpCmd debugPod ns cfg.operatorName cfg.operatorPort "node sync"
@@ -522,8 +531,10 @@ private def t4 : IO TestResult := do
           IO.sleep 15000
           isPurged ← purged mIp cursor0
   if !isPurged then
+    let pins ← pinStatsDump mIp
+    c.event s!"master pin stats at the failed precondition: {pins}"
     startStandby
-    return .fail (notSetUp s!"the master still serves the follower's position {cursor0} after the writes: the archive did not roll over")
+    return .fail (notSetUp s!"the master still serves the follower's position {cursor0} after the writes: the archive did not roll over; master stats: {pins}")
   startStandby
   if let some why ← holdThenReset c seed0 "e2e-lsn-purged" then return .fail why
   let reseeded ← waitForCondition "the standby re-seeded after lsn_purged" 480 do

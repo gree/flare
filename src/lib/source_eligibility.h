@@ -89,9 +89,10 @@ enum source_decision {
  *	- Probe incomplete or no master: Unknown. An eligible binding to the SAME
  *	  source stays as it is (an unobservable master is not a history change);
  *	  anything else waits non-eligible, keeping the copy.
- *	- Lineage differs: needs_rebuild, except for an eligible continued copy
- *	  whose same source still reports the lineage AND history the copy left
- *	  (within the grace window): keep.
+ *	- Lineage differs: needs_rebuild, except for a continued copy whose
+ *	  probed master still reports the lineage AND history the copy left
+ *	  (within the grace window): keep when eligible for that very source,
+ *	  else wait (revalidating, the copy is kept).
  *	- Epochs both present: equal = same history (rebind to `current`),
  *	  different = needs_rebuild.
  *	- The binding has an epoch but the peer reports none: cannot confirm, wait.
@@ -112,15 +113,24 @@ inline source_decision decide_source(const source_binding& b, const std::string&
 		return (b.st == source_binding::eligible && same_source) ? decision_keep : decision_wait_unknown;
 	}
 	if (p.master_id != b.master_id) {
-		// Exception: a continued copy, still eligible for this very source,
-		// probing a successor that reports BOTH the master_id and the epoch
-		// the copy left (it commits after its replicas). Temporary: keep.
-		// Anything else is a different lineage.
-		if (b.st == source_binding::eligible && same_source
-			&& !b.source_epoch.empty()
+		// Exception: a continued copy probing a successor that reports BOTH
+		// the master_id and the epoch the copy left (it commits after its
+		// replicas), within the grace window. Temporary, never a rebuild.
+		// This is also the case of a successor whose own copy was rebuilt by
+		// a full dump (its sequence space differs from the cursor it
+		// followed): its continuation commit mints a NEW master_id, so the
+		// replicas that committed first carry a lineage the successor has
+		// not taken yet. By then the binding is usually `revalidating` (the
+		// map that demoted the old master named no master, which withdrew
+		// eligibility) and still names the old master as its source: that
+		// copy waits (non-eligible, kept) and is rebound once the successor
+		// reports the committed history; only a binding that is eligible
+		// for this very source is kept as it is. Anything else is a
+		// different lineage.
+		if (!b.source_epoch.empty()
 			&& p.epoch_token && !p.source_epoch.empty() && p.source_epoch != b.source_epoch
 			&& p.continued_source_behind && p.continued_left_master_id) {
-			return decision_keep;
+			return (b.st == source_binding::eligible && same_source) ? decision_keep : decision_wait_unknown;
 		}
 		return decision_needs_rebuild;
 	}

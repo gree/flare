@@ -141,5 +141,5 @@ if ENABLE_KYOTOCABINET
 libflare_la_SOURCES += storage_kch.h storage_kch.cc
 endif
 if ENABLE_ROCKSDB
-libflare_la_SOURCES += live_count.h storage_rocksdb.h storage_rocksdb.cc storage_rocksdb_handover.cc wal_archive.h wal_archive.cc seed_wal_spool.h seed_wal_spool.cc wal_standby.h wal_standby.cc
+libflare_la_SOURCES += live_count.h storage_rocksdb.h storage_rocksdb.cc storage_rocksdb_handover.cc wal_archive.h wal_archive.cc seed_wal_spool.h seed_wal_spool.cc rebuild_seed.h rebuild_seed.cc wal_standby.h wal_standby.cc
 endif

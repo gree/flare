@@ -36,12 +36,17 @@ int op_rebuild_resume::_parse_text_server_parameters() {
 		this->_grant.copy_id = q;
 		n += util::next_word(p+n, q, sizeof(q));
 		this->_grant.map_version = strtoull(q, NULL, 10);
+		const int m = util::next_word(p+n, q, sizeof(q));
+		if (m > 0) {
+			this->_grant.attempt = strtoull(q, NULL, 10);
+			this->_grant.attempt_given = true;
+		}
 	}
 	delete[] p;
 	return 0;
 }
 
-discard_grant_facts op_rebuild_resume::gather_facts(cluster* cl, storage* st) {
+discard_grant_facts op_rebuild_resume::gather_facts(cluster* cl, storage* st, bool map_held) {
 	discard_grant_facts f;
 #ifdef HAVE_LIBROCKSDB
 	storage_rocksdb* rdb = st ? dynamic_cast<storage_rocksdb*>(st) : NULL;
@@ -53,18 +58,22 @@ discard_grant_facts op_rebuild_resume::gather_facts(cluster* cl, storage* st) {
 		f.quarantined = rdb->is_quarantined();
 		f.switch_unresolved = rdb->is_switch_unresolved();
 		f.parked_no_space = rdb->is_rebuild_parked() && rdb->get_rebuild_blocked() == "no_space";
+		f.awaiting_verdict = rdb->is_awaiting_verdict();
+		f.rebuild_attempt = rdb->get_rebuild_attempt();
+		f.now_ms = discard_grant_now_ms();
 	}
 	if (cl != NULL) {
 		cluster::role r = cluster::role_proxy;
 		cluster::state s = cluster::state_active;
 		int partition = -1;
-		f.role_known = cl->get_own_assignment(r, s, partition);
+		f.role_known = map_held ? cl->get_own_assignment_held(r, s, partition) : cl->get_own_assignment(r, s, partition);
 		f.serving_or_master = !f.role_known || r == cluster::role_master || (r == cluster::role_slave && s == cluster::state_active);
 		f.own_map_version = cl->get_node_map_version();
 	}
 #else
 	(void)cl;
 	(void)st;
+	(void)map_held;
 #endif
 	return f;
 }

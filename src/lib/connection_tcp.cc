@@ -323,7 +323,7 @@ int connection_tcp::_open(string host, int port) {
 					host.c_str(), port, ip, util::strerror(err), err, this->_connect_timeout_ms, this->_connect_retry_wait);
 			}
 			// a failed connect leaves the socket unusable: start a fresh one
-			::close(this->_sock);
+			this->_release_sock();
 			this->_sock = socket(AF_INET, SOCK_STREAM, 0);
 			if (this->_sock < 0) {
 				this->_errno = errno;
@@ -929,18 +929,30 @@ string connection_tcp::get_path() const {
  */
 int connection_tcp::close() {
 	if (this->_sock >= 0) {
-		if (::close(this->_sock) < 0) {
-			log_err("close() failed: %s (%d)", strerror(errno), errno);
-		} else {
-			log_debug("socket closed(%d)", this->_sock);
-		}
-		this->_sock = -1;
+		this->_release_sock();
 	} else {
 		log_info("close() called but socket seems to be already closed [%d]", this->_sock);
 	}
 	this->_clear_read_buf();
 	this->_clear_write_buf();
 	return 0;
+}
+
+// Takes the number out of the object BEFORE the kernel frees it: a
+// shutdown_both() of another thread either runs first (the socket is still
+// open) or finds -1. close() itself runs outside the lock.
+int connection_tcp::_release_sock() {
+	this->_sock_mu.lock();
+	const int fd = this->_sock;
+	this->_sock = -1;
+	this->_sock_mu.unlock();
+	const int r = this->_sys_close(fd);
+	if (r < 0) {
+		log_err("close() failed: %s (errno:%d fd:%d)", strerror(errno), errno, fd);
+	} else {
+		log_debug("socket closed(%d)", fd);
+	}
+	return r;
 }
 
 /**

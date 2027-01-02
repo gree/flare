@@ -46,6 +46,14 @@ on:
         description: 'perf-compare: image tag of the previous release (e.g. 0.1.0-rc81; ghcr.io/gree/flare-node-rocksdb and flare-operator). Required for previous and both'
         type: string
         default: ''
+      seed_previous_tag:
+        description: 'wal-standby-seed-old-master / -old-standby (mixed versions of the concurrent seed): image tag of the previous release pulled for the old side (ghcr.io/gree/flare-node-rocksdb:<tag>). Empty = 0.1.0-rc82'
+        type: string
+        default: ''
+      prev_release_tag:
+        description: 'prev-rollback, prev-rollback-standby-old / -new, wal-standby-upgrade: image tag of the previous release they compare against (flared and operator, ghcr.io/gree/*:<tag>). Empty = 0.1.0-rc82'
+        type: string
+        default: ''
       perf_phase_minutes:
         description: 'perf-compare: minutes of each load phase (steady, peak)'
         type: string
@@ -105,9 +113,13 @@ jobs:
           # copy-protection and authority split too (2026-10-18): in 39036409438
           # copy-protection was cut mid-E2E and authority finished its tests
           # only minutes before the limit (Lean build ~60 min on those runners).
+          # continuous-replication-redundant-discard has its own leg (2026-12-24):
+          # its six tests take ~43 min and pushed replication past its 4500 s
+          # E2E limit in 51534377126 (the last five suites never ran).
           default='[
             {"group":"topology","suites":"failover,read-balance,scale-out-master,scale-out-slave,scale-in-slave,scale-in-master,continuous-replication-enable-purged"},
-            {"group":"replication","suites":"cluster-replication,wal-retention-config,strict-durability,continuous-replication-purge,continuous-replication-limits,continuous-replication-lag-hold-tmpfs,continuous-replication-rebuild-tmpfs,continuous-replication-parked-slot,continuous-replication-redundant-discard,history-continuation-wal-pin-restart,history-continuation-handover,history-continuation-handover-follow-off,history-continuation-handover-rolling,history-continuation-recovery-replace,history-continuation-recovery-replace-refused,history-continuation-recovery-unfenced,history-continuation-recovery-breakglass,history-continuation-recovery-operator-restart"},
+            {"group":"replication","suites":"cluster-replication,wal-retention-config,strict-durability,continuous-replication-purge,continuous-replication-limits,continuous-replication-lag-hold-tmpfs,continuous-replication-rebuild-tmpfs,continuous-replication-parked-slot,history-continuation-wal-pin-restart,history-continuation-handover,history-continuation-handover-follow-off,history-continuation-handover-rolling,history-continuation-recovery-replace,history-continuation-recovery-replace-refused,history-continuation-recovery-unfenced,history-continuation-recovery-breakglass,history-continuation-recovery-operator-restart"},
+            {"group":"redundant-discard","suites":"continuous-replication-redundant-discard,history-continuation-handover-seqspace"},
             {"group":"wal-recovery","suites":"wal-bandwidth-throttle,wal-incremental-sync,wal-purged-fallback,orphan-scan-purge,terminating-pod-handling,continuous-replication-multipart-lag-hold"},
             {"group":"empty-source","suites":"empty-source"},
             {"group":"r3-source","suites":"r3-source-change,read-timeout-reload,v-capture-resources"},
@@ -161,11 +173,17 @@ jobs:
             {"group":"node-ops-cordon-c","suites":"node-ops-switch-tmpfs-cordon-stuck,node-ops-switch-tmpfs-cordon-master-noreply"},
             {"group":"node-ops-cordon-pvc","suites":"node-ops-switch-nfs-cordon-master,node-ops-switch-nfs-cordon-replica"},
             {"group":"node-ops-cordon-volume","suites":"node-ops-switch-nfs-zone-cordon-keep,node-ops-switch-nfs-zone-cordon-hold,node-ops-switch-static-cordon-pinned,node-ops-switch-nfs-zonedyn-cordon-reseed"},
+            {"group":"node-ops-cordon-reservation","suites":"cordon-reservation-success,cordon-reservation-off,cordon-reservation-timeout,cordon-reservation-operator-restart"},
+            {"group":"node-ops-cordon-reservation-b","suites":"cordon-reservation-leader-change,cordon-reservation-uncordon,cordon-reservation-scale-down,cordon-reservation-competitor"},
+            {"group":"node-ops-cordon-reservation-c","suites":"cordon-reservation-cutoff,cordon-reservation-cap,cordon-reservation-cr-deleted"},
+            {"group":"node-ops-cordon-reservation-d","suites":"cordon-reservation-zone,cordon-reservation-spread-skew,cordon-reservation-template-changed,cordon-reservation-template-pre-pending"},
+            {"group":"node-ops-cordon-reservation-e","suites":"cordon-reservation-template-pre-released,cordon-reservation-crash-after-create,cordon-reservation-recordon"},
             {"group":"node-ops-apiserver-outage","suites":"node-ops-apiserver-outage"},
             {"group":"node-ops-placement-spread","suites":"node-ops-placement-spread"},
             {"group":"node-ops-operator-memory","suites":"operator-memory-big-namespace"},
             {"group":"stats-cost","suites":"stats-cost"},
             {"group":"perf-compare","suites":"perf-compare"},
+            {"group":"seed-load","suites":"seed-load"},
             {"group":"wal-archive","suites":"wal-archive"},
             {"group":"wal-follow","suites":"wal-follow-rollover,wal-follow-drain,wal-standby-follow,wal-standby-caps,wal-standby-restore"},
             {"group":"wal-pre-forward-flip","suites":"wal-pre-forward-flip"},
@@ -176,8 +194,11 @@ jobs:
             {"group":"wal-follow-dial-roll","suites":"wal-standby-dial-roll-p1,wal-standby-dial-roll-p2"},
             {"group":"wal-follow-hold","suites":"wal-standby-hold"},
             {"group":"wal-follow-upgrade","suites":"wal-standby-upgrade"},
-            {"group":"rc81-rollback","suites":"rc81-rollback"},
-            {"group":"rc81-rollback-standby","suites":"rc81-rollback-standby-rc81,rc81-rollback-standby-rc82"},
+            {"group":"wal-follow-seed","suites":"wal-standby-seed"},
+            {"group":"wal-follow-seed-mixed","suites":"wal-standby-seed-old-master,wal-standby-seed-old-standby"},
+            {"group":"wal-follow-seed-space","suites":"wal-standby-seed-space"},
+            {"group":"prev-rollback","suites":"prev-rollback"},
+            {"group":"prev-rollback-standby","suites":"prev-rollback-standby-old,prev-rollback-standby-new"},
             {"group":"wal-follow-retire","suites":"wal-standby-retire"},
             {"group":"node-ops-standby-dial-cordon","suites":"wal-standby-dial-cordon-p2"},
             {"group":"continuous-replication","suites":"copy-retention-measure,continuous-replication,continuous-replication-scale,continuous-replication-sustained,continuous-replication-outage,continuous-replication-outage-tmpfs,visibility-bench"}
@@ -192,7 +213,9 @@ jobs:
             # the performance comparison is a release measurement, not a PR check: its leg is in the
             # matrix only when asked for (perf_image_set); its suite stays in all_suites so the
             # shard check below still sees it assigned
-            matrix=$(echo "$default" | jq -c '[.[] | select(.group != "perf-compare")]')
+            # seed-load (latency and master I/O while a seed runs) is a manual measurement too: run it
+            # with suites=seed-load
+            matrix=$(echo "$default" | jq -c '[.[] | select(.group != "perf-compare" and .group != "seed-load")]')
           fi
           # Skip the matrix only when ALL of these hold, otherwise run it:
           #  1. this push (before..after) touched nothing but docs/ or *.md;
@@ -435,7 +458,7 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && format('e2e-manual-{0}-{1}', github.run_id, matrix.group) || format('e2e-{0}-{1}-{2}', github.head_ref || github.ref, inputs.evaluation || 'none', matrix.group) }}
       cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
-    timeout-minutes: ${{ (matrix.group == 'perf-compare' || (matrix.group == 'single-suite' && inputs.suites == 'perf-compare')) && 480 || (inputs.evaluation != '' && inputs.evaluation != 'none' && 240 || 150) }}
+    timeout-minutes: ${{ (matrix.group == 'perf-compare' || (matrix.group == 'single-suite' && inputs.suites == 'perf-compare')) && 480 || (matrix.group == 'seed-load' || (matrix.group == 'single-suite' && inputs.suites == 'seed-load')) && 300 || (inputs.evaluation != '' && inputs.evaluation != 'none' && 240 || 150) }}
     strategy:
       fail-fast: false
       matrix:
@@ -456,6 +479,7 @@ jobs:
           SUITES: ${{ matrix.suites }}
           GROUP: ${{ matrix.group }}
           REF: ${{ github.ref }}
+          PREV_TAG: ${{ inputs.prev_release_tag }}
         run: |
           sha=$(git rev-parse HEAD)
           tree=$(git rev-parse 'HEAD^{tree}')
@@ -468,11 +492,21 @@ jobs:
             echo "- tree: $tree"
             echo "- scope: $scope"
             echo "- suites: $SUITES"
+            echo "- previous release input: ${PREV_TAG:-empty (suite default)}"
             if [ "$scope" = single-suite ]; then
               echo "- SINGLE-SUITE run: evidence for these suites only, never the full CI of this revision"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "E2E-EVIDENCE commit=$sha tree=$tree scope=$scope event=$EVENT group=$GROUP suites=$SUITES"
+
+      # seed-load holds 2.5 GB per partition on three copies and on the standby, plus checkpoints and
+      # staging copies: about 25 GB of the runner's disk
+      - name: Free runner disk (seed-load)
+        if: contains(format(',{0},', matrix.suites), ',seed-load,')
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
 
       # The Lean build is cached between runs of the same branch (and from the
       # default branch): lake rebuilds only the modules whose inputs changed.
@@ -547,6 +581,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_verify_copy.py'
           python3 -m unittest discover -s scripts/tests -p 'test_snapshot_receive.py'
           python3 -m unittest discover -s scripts/tests -p 'test_perf_compare.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_seed_load.py'
 
       - name: Build Lean operator and tests
         env:
@@ -633,10 +668,15 @@ jobs:
           if [ "$SUITE_GROUP" = node-ops-switch-continuation ] || echo ",$SUITES," | grep -q ',node-ops-switch-tmpfs-continuation-cordon-master,'; then
             kindcfg=.github/kind/multinode4.yaml
           fi
+          # the cordon capacity reservation: three flared workers and two standby ones (tainted by the suite; fake autoscaler)
+          case "$SUITE_GROUP" in node-ops-cordon-reservation*) multi=1 ;; esac
+          if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',cordon-reservation-'; then multi=1; fi
           # the standby cordon move: 2 partitions x 2 copies, one pod per worker, and a fifth worker free
           if [ "$SUITE_GROUP" = node-ops-standby-dial-cordon ] || echo ",$SUITES," | grep -q ',wal-standby-dial-cordon-p2,'; then
             kindcfg=.github/kind/multinode5.yaml
           fi
+          case "$SUITE_GROUP" in node-ops-cordon-reservation*) kindcfg=.github/kind/multinode5-standby.yaml ;; esac
+          if echo ",$SUITES," | grep -q ',cordon-reservation-'; then kindcfg=.github/kind/multinode5-standby.yaml; fi
           if [ "$multi" = 1 ]; then
             kind create cluster --name flare-e2e --config "$kindcfg" --wait 240s
             kubectl get nodes -L flare-e2e/data -o wide
@@ -927,6 +967,8 @@ jobs:
         env:
           EVALUATION: ${{ inputs.evaluation || 'none' }}
           FLARE_E2E_STANDBY_IMAGE: ${{ inputs.standby_image == 'jammy' && 'flare-standby-jammy:test' || '' }}
+          FLARE_E2E_SEED_PREV_TAG: ${{ inputs.seed_previous_tag }}
+          FLARE_E2E_PREV_TAG: ${{ inputs.prev_release_tag }}
           # complete pod logs of failing suites, uploaded with ci-results
           FLARE_E2E_LOG_DIR: ${{ github.workspace }}/ci-results/logs
           SUITE_GROUP: ${{ matrix.group }}
@@ -962,6 +1004,9 @@ jobs:
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',replica-repair-recreate-stress,'; then limit=7000; fi
           # a manual single-suite run that includes empty-source gets its budget
           if [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',empty-source,'; then limit=7000; fi
+          # seed-load: two methods, each a cluster with 2.5 GB per partition, and five measured legs
+          # (auto 52693302624 alone took 60 min); the job's timeout-minutes for it is 300
+          if [ "$SUITE_GROUP" = seed-load ] || { [ "$SUITE_GROUP" = single-suite ] && echo ",$SUITES," | grep -q ',seed-load,'; }; then limit=16800; fi
           # A single-suite manual run (group "single-suite") takes the profile too;
           # otherwise suites=... with an evaluation silently measured nothing.
           if [ "$SUITE_GROUP" = continuous-replication ] || [ "$SUITE_GROUP" = single-suite ]; then

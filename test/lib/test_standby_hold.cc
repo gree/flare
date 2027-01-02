@@ -9,6 +9,8 @@
  */
 #include <cppcutter.h>
 #include <errno.h>
+#include <pthread.h>
+#include <algorithm>
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -99,6 +101,100 @@ namespace test_standby_hold {
 		return s;
 	}
 
+	// the runner's connection inside its own close(): the number has been released and an unrelated socket has it
+	struct drop_in_close_conn : public connection_tcp {
+		dial_slot* slot;
+		shared_dial_session session;
+		int number, peer;
+		bool hit;
+		drop_in_close_conn(int sock, const struct sockaddr_un& a): connection_tcp(sock, a), slot(NULL), number(-1), peer(-1), hit(false) { }
+		static void* run_drop(void* p) {
+			drop_in_close_conn* c = static_cast<drop_in_close_conn*>(p);
+			c->slot->drop(c->session);
+			return NULL;
+		}
+		virtual int _sys_close(int fd) {
+			const int r = connection_tcp::_sys_close(fd);
+			int sv[2];
+			pthread_t t;
+			if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+				return r;
+			}
+			if (sv[1] == fd) {
+				std::swap(sv[0], sv[1]);
+			} else if (sv[0] != fd && dup2(sv[0], fd) == fd) {
+				::close(sv[0]);
+				sv[0] = fd;
+			}
+			if (sv[0] == fd && pthread_create(&t, NULL, &drop_in_close_conn::run_drop, this) == 0) {
+				this->number = fd;
+				this->peer = sv[1];
+				pthread_join(t, NULL);
+				struct pollfd p = { sv[1], POLLRDHUP, 0 };
+				this->hit = poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP)) != 0;
+			}
+			return r;
+		}
+	};
+
+	// the current session's connection: once armed, its owner (the runner, or the seed's WAL reader) closes it between the
+	// slot's reading of the number and its use; if the number is released, an unrelated live socket takes it
+	struct closed_during_peek_conn : public connection_tcp {
+		bool armed, started;
+		pthread_t closer;
+		int close_done, number, peer;
+		closed_during_peek_conn(int sock, const struct sockaddr_un& a): connection_tcp(sock, a), armed(false), started(false), closer(), close_done(0), number(-1), peer(-1) { }
+		void finish() {
+			if (started) { pthread_join(closer, NULL); started = false; }
+			if (number >= 0) { ::close(number); ::close(peer); number = peer = -1; }
+		}
+		static void* run_close(void* p) {
+			closed_during_peek_conn* c = static_cast<closed_during_peek_conn*>(p);
+			c->close();
+			__atomic_store_n(&c->close_done, 1, __ATOMIC_SEQ_CST);
+			return NULL;
+		}
+		virtual ssize_t _sys_peek(int fd) {
+			if (!armed) {
+				return connection_tcp::_sys_peek(fd);
+			}
+			armed = false;
+			started = pthread_create(&closer, NULL, &closed_during_peek_conn::run_close, this) == 0;
+			for (int i = 0; i < 300 && !__atomic_load_n(&close_done, __ATOMIC_SEQ_CST); i++) {
+				usleep(1000);
+			}
+			int sv[2];
+			if (fcntl(fd, F_GETFD) < 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+				if (sv[1] == fd) {
+					std::swap(sv[0], sv[1]);
+				} else if (sv[0] != fd && dup2(sv[0], fd) == fd) {
+					::close(sv[0]);
+					sv[0] = fd;
+				}
+				number = sv[0];
+				peer = sv[1];
+			}
+			return connection_tcp::_sys_peek(fd);
+		}
+	};
+
+	static closed_during_peek_conn* session_closed_during_peek(master_end& m, shared_dial_session& s) {
+		int sv[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		closed_during_peek_conn* c = new closed_during_peek_conn(sv[0], addr);
+		s.reset(new dial_session());
+		s->conn.reset(c);
+		m.fd = sv[1];
+		s->hello.partition = 0;
+		s->hello.cluster_id = "uid-1";
+		s->hello.id = ident("old");
+		s->from = "10.0.0.1:1";
+		return c;
+	}
+
 	void setup()
 	{
 		stats_object = new stats();
@@ -130,6 +226,37 @@ namespace test_standby_hold {
 			return slot.adopt(new_s, 1000, why);
 		}
 	};
+
+	// the main thread's drop() at a stop while the thread that reads the session closes it on an error
+	void test_drop_during_the_sessions_own_close_spares_the_socket_that_took_the_number()
+	{
+		dial_slot slot(0, kHoldMs);
+		int sv[2];
+		cut_assert_equal_int(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		drop_in_close_conn* c = new drop_in_close_conn(sv[0], addr);
+		shared_dial_session s(new dial_session());
+		s->conn.reset(c);
+		s->hello.partition = 0;
+		s->hello.cluster_id = "uid-1";
+		s->hello.id = ident("old");
+		s->from = "10.0.0.1:1";
+		string why;
+		cut_assert_equal_int(dial_slot::adopt_done, slot.adopt(s, 1000, why));
+		c->slot = &slot;
+		c->session = s;
+		::close(sv[1]);		// the master is gone: the next read ends in the connection's own close()
+		char* line = NULL;
+		cut_assert_operator(c->readline(&line), <, 0);
+		c->session.reset();
+		cut_assert_equal_int(sv[0], c->number);
+		const bool hit = c->hit;
+		::close(c->number);
+		::close(c->peer);
+		cut_assert_false(hit, cut_message("drop() shut down the unrelated socket that had taken the number"));
+	}
 
 	void test_the_first_hello_is_adopted_with_the_first_session()
 	{
@@ -314,6 +441,47 @@ namespace test_standby_hold {
 		cut_assert_equal_int(dial_slot::adopt_done, f.hello_new());
 		cut_assert_equal_string("repl_dial_ok 2", f.new_end.line().c_str());
 	}
+
+	// {{{ the old session's connection is closed by its owner while the slot looks at it
+	void test_a_new_hello_is_not_held_for_a_session_closed_while_it_is_looked_at()
+	{
+		fixture f;
+		closed_during_peek_conn* c = session_closed_during_peek(f.old_end, f.old_s);
+		string why;
+		cut_assert_equal_int(dial_slot::adopt_done, f.slot.adopt(f.old_s, 1000, why));
+		cut_assert_equal_string("repl_dial_ok 1", f.old_end.line().c_str());
+		f.old_end.close_now();		// the old master is gone
+		c->armed = true;
+		const dial_slot::adopt_result r = f.hello_new();
+		const bool looked = !c->armed;
+		c->finish();
+		cut_assert_true(looked);
+		cut_assert_equal_int(dial_slot::adopt_done, r);
+		cut_assert_equal_string("repl_dial_ok 2", f.new_end.line().c_str());
+	}
+
+	void test_a_session_closed_while_it_is_looked_at_is_gone_not_timed_out()
+	{
+		fixture f;
+		closed_during_peek_conn* c = session_closed_during_peek(f.old_end, f.old_s);
+		string why;
+		cut_assert_equal_int(dial_slot::adopt_done, f.slot.adopt(f.old_s, 1000, why));
+		cut_assert_equal_string("repl_dial_ok 1", f.old_end.line().c_str());
+		cut_assert_equal_int(dial_slot::adopt_held, f.hello_new());
+		cut_assert_equal_string("repl_dial_wait", f.new_end.line().c_str());
+		f.old_end.close_now();
+		c->armed = true;
+		f.slot.tick(after_limit(), false);
+		const bool looked = !c->armed;
+		c->finish();
+		cut_assert_true(looked);
+		cut_assert_equal_string("repl_dial_ok 2", f.new_end.line().c_str());
+		uint64_t holds = 0, timeouts = 0;
+		unsigned holding = 1;
+		f.slot.hold_stats(holds, timeouts, holding);
+		cppcut_assert_equal(static_cast<uint64_t>(0), timeouts);
+	}
+	// }}}
 
 	// {{{ rollback: who may dial again after the old master's tail was acknowledged
 	void test_after_the_ack_the_same_master_dialing_again_is_taken()

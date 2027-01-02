@@ -35,7 +35,18 @@ rules:
   # Pods (list flared pods, delete dead pods, self-label leader/standby)
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch", "delete", "patch"]
+    # create: the capacity reservation pod (nodeReplacement.reserveCapacity; the
+    # operator's code makes pods in exactly one function, and the namespace's
+    # quota and PodSecurity still apply)
+    verbs: ["get", "list", "watch", "create", "delete", "patch"]
+  # The reservation pod's PriorityClass must exist before the operator makes one;
+  # the update revision's template is read to judge where the recreated pod fits
+  - apiGroups: ["scheduling.k8s.io"]
+    resources: ["priorityclasses"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["controllerrevisions"]
+    verbs: ["get"]
   # Nodes (read zone labels for topology-aware role placement)
   - apiGroups: [""]
     resources: ["nodes"]

@@ -19,6 +19,13 @@ open FlareOperator.Metrics.Prometheus
 open FlareOperator.Metrics.HttpServer
 open FlareOperator.Health.HealthCheck
 
+/-- The replacement-refusal TEST SEAM decision (pure). `refuseSet`/`refuseExists`: the old env
+    FLARE_TEST_REPLACEMENT_REFUSE_FILE is set / its file exists (refuse while it exists).
+    `unlessSet`/`unlessExists`: FLARE_TEST_REPLACEMENT_REFUSE_UNLESS_FILE is set / its file exists
+    (refuse while it does NOT exist: a pod created later refuses by default). Neither set = never. -/
+def replacementRefuseDecide (refuseSet refuseExists unlessSet unlessExists : Bool) : Bool :=
+  (refuseSet && refuseExists) || (unlessSet && !unlessExists)
+
 /-- THE ORDINARY SEQUENCE's promotion gates, decided before V1 (see the call). -/
 def legacyGatesBeforeV1 (stateRef : IO.Ref FlareClusterState) (winCommit : WinCommitReq → IO Bool)
     (e1 : Handover.Entry) (succUid : String) : IO Unit := do
@@ -624,14 +631,21 @@ def hoDropCheck (hc : HoCtx) (tk : HoTick) (st : FlareClusterState) (e : Handove
     if HandoverDrive.derivedDiscardDue contOn e then
       let _ ← discardDerived ns (HandoverDrive.derivedHid e) (HandoverDrive.derivedDiscardTargets e (discardPodKeys pods st e.partition))
     return true
-  -- nothing was sent and the old master's pod is gone or replaced: the
+  -- still `requested` and the old master's pod is gone or replaced: the
   -- failover of this pass decides, with the successor no longer held
   if Handover.requestedOldGone e oldSameProcess then
-    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the old master {e.oldMaster} is gone before a map was sent; the failover decides and {e.successor} is no longer held"
+    let sent := if e.v1.isNone then "before a map was sent" else "before the handover started again after its demote (V1 was sent)"
+    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the old master {e.oldMaster} is gone {sent}; the failover decides and {e.successor} is no longer held"
     return true
   -- the one-map drain took it before a map was sent
   if e.phase == .requested && (st.lookupNode e.oldMaster).any (·.role == FlareRole.Proxy) then
     IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: {e.oldMaster} was drained without it"
+    return true
+  -- no map sent yet (`v1` unset) and the map no longer names the old master
+  -- the partition's Active master (re-registered as a slave by a replaced pod,
+  -- removed): the failover decides
+  if Handover.requestedOldNotMaster e (Handover.activeMasterIn st) then
+    IO.eprintln s!"[flare-operator] HANDOVER p{e.partition} dropped: the map no longer names {e.oldMaster} the partition's Active master before a map was sent; the failover decides and {e.successor} is no longer held"
     return true
   -- an aborted handover nobody retries (not Terminating, not planned, no
   -- cordon move owns it — e.g. a rolling one whose plan was lost with a
@@ -1529,17 +1543,23 @@ def hoPromote (hc : HoCtx) (tk : HoTick) (ac : HoAcc) (rd : HoRd) (sp : HoStep) 
     -- a window entry: the gates were decided before the window; only the
     -- cheap re-validation runs here (false = the ordinary gates)
     let seamRefuse ← if e1.gen > 0 then windowFailSeam "promotion" else pure false
-    -- TEST SEAM (FLARE_TEST_REPLACEMENT_REFUSE_FILE, unset in production): while the
-    -- file exists the promotion gates refuse the REPLACEMENT of a stopped successor
-    -- (its V3), every tick, like a refusal that stands (815fb2b2 A3b)
+    -- TEST SEAM (unset in production): the promotion gates refuse the REPLACEMENT of a
+    -- stopped successor (its V3), every tick, like a refusal that stands (815fb2b2 A3b).
+    -- _REFUSE_FILE: refuse while the file exists; _REFUSE_UNLESS_FILE: refuse while it does
+    -- NOT exist (a pod created later, e.g. a new leader, refuses by default)
     let seamRefuse ← if seamRefuse || e1.fencedOut.isEmpty then pure seamRefuse else
-      match ← IO.getEnv "FLARE_TEST_REPLACEMENT_REFUSE_FILE" with
-      | some f =>
-        if ← (System.FilePath.mk f).pathExists then
-          IO.eprintln s!"[flare-operator] TEST SEAM: the promotion gates refuse the replacement {e1.successor} of {e1.fencedOut} (FLARE_TEST_REPLACEMENT_REFUSE_FILE)"
-          pure true
-        else pure false
-      | none => pure false
+      let refuseFile ← IO.getEnv "FLARE_TEST_REPLACEMENT_REFUSE_FILE"
+      let unlessFile ← IO.getEnv "FLARE_TEST_REPLACEMENT_REFUSE_UNLESS_FILE"
+      let refuseExists ← match refuseFile with
+        | some f => (System.FilePath.mk f).pathExists
+        | none => pure false
+      let unlessExists ← match unlessFile with
+        | some f => (System.FilePath.mk f).pathExists
+        | none => pure true
+      if replacementRefuseDecide refuseFile.isSome refuseExists unlessFile.isSome unlessExists then
+        IO.eprintln s!"[flare-operator] TEST SEAM: the promotion gates refuse the replacement {e1.successor} of {e1.fencedOut} (FLARE_TEST_REPLACEMENT_REFUSE_FILE / _UNLESS_FILE)"
+        pure true
+      else pure false
     let noFast ← windowNoFast e.partition
     let fastDone ← if e1.gen > 0 && !seamRefuse && !noFast then
         -- (a) before the V2 commit the required participants (the successor and the sealed

@@ -274,6 +274,19 @@ structure RocksdbConfigSpec where
   externalFollowerDial : Option (List (String × Nat)) := none
   externalFollowerDialIntervalSeconds : Option Nat := none
   externalFollowerClusterId : Option String := none
+  /-- Concurrent seed, SERVING side (docs/design-concurrent-seed.md §8, PR 5): the
+      master's options, written like the other keys here (all dynamic, SIGHUP).
+      `snapshotAttachPin`: flared `rocksdb-snapshot-attach-pin` (false = every serve
+      keeps the whole-serve pin: the rollback; flared default true).
+      `snapshotServeSlotsInCluster` / `snapshotServeSlotsExternal`: flared
+      `rocksdb-snapshot-serve-slots-in-cluster` / `-external` (1..16, default 1 each).
+      `seedAttachTimeoutMs`: flared `seed-attach-timeout-ms` (1..600000, default 120000).
+      A flared of an earlier release rejects these keys: set them only once every pod
+      runs this release. -/
+  snapshotAttachPin : Option Bool := none
+  snapshotServeSlotsInCluster : Option Nat := none
+  snapshotServeSlotsExternal : Option Nat := none
+  seedAttachTimeoutMs : Option Nat := none
   deriving Repr, BEq
 
 /-- `a.b.c.d`, each part 1-3 decimal digits and at most 255 (IPv4 only, no
@@ -313,6 +326,16 @@ def RocksdbConfigSpec.externalFollowerValid (r : RocksdbConfigSpec) : Bool :=
   peersOk && inRange r.externalFollowerMaxFollowers && inRange r.externalFollowerSnapshotBwlimitKbps &&
     inRange r.externalFollowerSnapshotMaxConcurrent && dialOk && intervalOk && clusterOk
 
+/-- flared's bounds of the concurrent-seed serving options (it clamps and logs outside them;
+    the CRD enforces the same, this is for a spec that did not go through it). -/
+def seedServeSlotsMax : Nat := 16
+def seedAttachTimeoutMsMax : Nat := 600000
+
+def RocksdbConfigSpec.seedServeValid (r : RocksdbConfigSpec) : Bool :=
+  r.snapshotServeSlotsInCluster.all (fun n => decide (1 ≤ n) && decide (n ≤ seedServeSlotsMax)) &&
+  r.snapshotServeSlotsExternal.all (fun n => decide (1 ≤ n) && decide (n ≤ seedServeSlotsMax)) &&
+  r.seedAttachTimeoutMs.all (fun n => decide (1 ≤ n) && decide (n ≤ seedAttachTimeoutMsMax))
+
 /-- True when at least one rocksdb field has been set by the user. -/
 def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
   r.blockCacheSizeMb.isSome || r.writeBufferSizeMb.isSome || r.maxWriteBufferNumber.isSome ||
@@ -330,7 +353,9 @@ def RocksdbConfigSpec.hasAny (r : RocksdbConfigSpec) : Bool :=
   r.externalFollowerSnapshotBwlimitKbps.isSome || r.externalFollowerWalMaxBatches.isSome ||
   r.externalFollowerWalMaxBytes.isSome || r.externalFollowerSnapshotMaxConcurrent.isSome ||
   r.externalFollowerDial.isSome || r.externalFollowerDialIntervalSeconds.isSome ||
-  r.externalFollowerClusterId.isSome
+  r.externalFollowerClusterId.isSome ||
+  r.snapshotAttachPin.isSome || r.snapshotServeSlotsInCluster.isSome ||
+  r.snapshotServeSlotsExternal.isSome || r.seedAttachTimeoutMs.isSome
 
 /-- A field's rendered value. `noinline`: inlined, each `Option.map` became a
     two-way match with the rest of the `entries` list copied into both
@@ -397,7 +422,11 @@ def RocksdbConfigSpec.entries (r : RocksdbConfigSpec) : List (String × Option S
     ("external-follower-snapshot-max-concurrent", natValue r.externalFollowerSnapshotMaxConcurrent),
     ("external-follower-dial", dialValue r.externalFollowerDial),
     ("external-follower-dial-interval-ms", secondsAsMsValue r.externalFollowerDialIntervalSeconds),
-    ("external-follower-cluster-id", r.externalFollowerClusterId) ]
+    ("external-follower-cluster-id", r.externalFollowerClusterId),
+    ("rocksdb-snapshot-attach-pin", boolValue r.snapshotAttachPin),
+    ("rocksdb-snapshot-serve-slots-in-cluster", natValue r.snapshotServeSlotsInCluster),
+    ("rocksdb-snapshot-serve-slots-external", natValue r.snapshotServeSlotsExternal),
+    ("seed-attach-timeout-ms", natValue r.seedAttachTimeoutMs) ]
 
 /-- The flared keys, in line order. -/
 def RocksdbConfigSpec.keys : List String :=

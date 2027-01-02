@@ -1,6 +1,6 @@
 # Design: receive the snapshot and the WAL at the same time (external standby and in-cluster rebuild)
 
-Status: design, nothing implemented. Base: `origin/feature/lossless-switch` 60d5e91b.
+Status: design; PR 1-4 implemented (master side, receiver library, standby, in-cluster rebuild). Base: `origin/feature/lossless-switch` 60d5e91b.
 Issue: flare-rebuild-wal-retention (moved into rc82). Read with `docs/WAL_STANDBY_FOLLOW.md` (§4.1, §7.2),
 `docs/design-continuous-wal-replication.md`, `docs/design-rebuild-key-scans.md`, and the branch
 `design/rebuild-wal-retention` (`docs/design-rebuild-wal-retention.md` rev 4, `docs/design-rebuild-snapshot-pin.md`).
@@ -71,7 +71,8 @@ receiver -> master   repl_sync_wal <cp_seq> <master_id> <epoch> <max_batches> <m
 - The token in `repl_sync_wal` marks the request as the attached reader of that serve. It changes nothing for the
   identity checks; it only lets the master (a) end the attach pin when the first slice from `cp_seq` is served (§4.1), (b) count
   and log the reader (`seed_reader_*` metrics), (c) clamp a reader that does not match a live serve (`unknown_seed`).
-  A `repl_sync_wal` with a token that names no live serve is answered `SERVER_ERROR seed_unknown`: the reader stops and the seed fails closed.
+  A `repl_sync_wal` with a token that names no live serve is answered `SERVER_ERROR seed_unknown`: the reader stops and the seed fails closed, except before the first slice:
+  the serve of a small snapshot ends before the reader's first request, nothing was spooled, and the seed goes on as the serial one.
 
 ### 1.3 Where the second stream runs
 
@@ -140,7 +141,7 @@ Rules:
 
 1. **Precheck before the first byte** (receiver): `free(staging fs) ≥ total_bytes (from the header) + spool_min + floor`, with `spool_min = max(1 GiB, 2 × recent WAL bytes per
    second × (estimated transfer time + 600 s))`, where the rate is read from the first slices of the reader (it starts reading before the first FILE; the check is done when the
-   first FILE header arrives, so the estimate has data). Fail → `no_space` through the existing blocker path (`handler_reconstruction.cc:1397`) / the standby's `seed: no space`.
+   first FILE header arrives, so the estimate has data). Fail → the concurrent seed is not used (the reader stops, the spool is removed) and the seed goes on as the serial one, in both paths; the same when the header leaves no room for the spool.
 2. **Cap** `seed-wal-spool-max-bytes` (receiver option; 0 = auto = min(free − S − floor, 25 % of the device, 256 GiB)).
 3. **Full → pause, never drop.** At the cap the reader stops asking for new batches. The connection is kept: in dial a `stats` probe every 60 s keeps the control session from being idle (the rule of 04fe1467: a `stats` is a request,
    and the control loop answers it, `external_follower_dial.cc:599`); in cluster and pull the idle connection is simply held. The pause ends when replay frees space (replay cannot start before the files are in) or when the master has
@@ -214,6 +215,22 @@ The slot is a bool, `_snapshot_serving` (`storage_rocksdb.cc:3857-3863`, cleared
 `rebuild_space_available() ≥ floor + Σ (S_cp of the serves running) + S_cp` (the worst case that all replaced files of every serve stay); otherwise `busy` with reason `space`. External seeds then no longer block
 rebuilds, and the rebuilds of two replicas of the same master still queue behind each other (their cost is bandwidth, which the
 sender's `bwlimit` already caps per serve; two in-cluster serves would double it, which is why the default stays 1).
+
+**A refused serve does not change the source.** `CreateCheckpoint` flushes the memtables, which grows what the receiver's next (serial) attempt has to fit. So an attach serve is first admitted on an
+estimate, before the checkpoint: `free ≥ floor + Σ (S_cp of the serves running) + E`, where `E` is the live SST bytes plus the live blob bytes plus the memtable bytes of all column families (values of 4 KiB and more are in blob files).
+If it does not fit, no checkpoint is made and the reply, the log line and the counters are those of the space refusal. A request with no free slot is not judged by the estimate: it is `busy`, as above. The exact admission
+above, on the checkpoint's size, still runs afterwards, for an estimate that was too low. An estimate that is too high (memtable arenas) refuses a serve that would have fitted: the rebuild then goes the serial way.
+
+**An in-cluster receiver refused for space goes back to the serial rebuild.** The space admission applies only to an attach serve (a request with the seed token), and waiting does not help on a small medium
+(a RAM-backed data directory where the checkpoint and the floor never fit): retrying with the token would fail forever. So on `SERVER_ERROR busy space` the in-cluster rebuild records the source
+(`master_id`, `epoch`), ends the attempt as for any `busy`, and its next attempts offer no token: the serial rebuild, which the master serves under the whole-serve pin with no space admission
+(as before the concurrent seed). The record is held on the node's storage object, so it covers the handler's retries and the attempt after a park and `rebuild_resume`; a process restart forgets it (one more
+refusal). It is cleared when a reconstruction completes, and when the source's `master_id` or `epoch` changes. A plain `busy` records nothing: the receiver waits and offers the token again. The refusal is
+logged and counted `seed_aborted_total{reason="source_no_space"}`. The serial attempt needs the source to be serving nothing else (the whole-serve pin), and the WAL after the checkpoint in the master's own retention.
+
+**An external standby refused for space goes back to the serial seed too** (pull and reverse dial). On `SERVER_ERROR busy space` the standby records the source (`master_id`, `epoch`), logs that the concurrent seed is given up,
+counts `seed_aborted_total{reason="source_no_space"}`, and its next attempts send no token. The record is held in the follower process, one per partition: a restart forgets it (one more refusal). It is cleared when a seed
+is proven, and when the source's `master_id` or `epoch` changes. A plain `busy` records nothing. The serial seed has no spool, so the WAL after the checkpoint has to stay in the master's own retention until the follower reads it.
 
 ### 4.3 Detecting a reader that falls behind: `lsn_purged`, and no silent corruption
 
@@ -339,7 +356,7 @@ The production ratio is: transfer ≫ WAL TTL, transfer ≫ session read deadlin
   (`R ≤ S_cp`). *On today's code:* the TTL passes during the serve, the pin is lifted at its end, the follower's first request after the commit answers `lsn_purged` → HOLD (the 12/17 failure, reproduced at scale) — the test fails on the base, passes on the change.
 - **C2 same for pull and for the in-cluster rebuild** (a replica forced to rebuild with the same limits): rebuild converges, no abandon with `purged history` (`handler_reconstruction.cc:1209-1214`).
 - **C3 slot**: during an external seed (held by the delay seam) an in-cluster rebuild from the same master is served concurrently. *Today:* `busy` until the seed ends.
-- **C4 the reader falls behind**: spool cap tiny + a pause seam so the reader stops for > TTL → the seed aborts promptly with `seed_wal_lost` while the transfer is still running, not after the commit; live copy untouched.
+- **C4 the reader falls behind**: spool cap tiny + a pause seam so the reader stops for > TTL → the seed aborts promptly with `seed_wal_lost` while the transfer is still running, not after the commit; live copy untouched. The WAL TTL applies to archived WAL files only, so the source must also switch files while the reader stands: the E2E takes a snapshot of the source every 20 s (its checkpoint flushes every column family).
   *Today:* the same condition is found only after the commit (HOLD).
 - **C5 receiver restart** mid-transfer (first seed and a later seed): staging and spool removed, next attempt succeeds with a new `cp_seq`; for the later seed the live copy and its state are byte-identical before and after the abort.
 - **C6 restart during the replay (standby)**: the copy resumes from `spool=<attempt>`, converges, no gap (apply would refuse one).

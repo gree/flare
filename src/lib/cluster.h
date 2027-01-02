@@ -487,6 +487,14 @@ public:
 	bool apply_source_decision(unsigned long long generation, const string& current, source_decision d, const string& reason);
 	// own (role, state, partition) from the current map
 	bool get_own_assignment(role& r, state& st, int& partition);
+	// Holds the node map (read lock) so no map is installed meanwhile: this
+	// node's role, state and node_map_version stay what they are until
+	// release_node_map(). Keep it short — a map waiting to be installed
+	// holds back writes. While held, read this node's assignment with
+	// get_own_assignment_held (never get_own_assignment: no nested lock).
+	void hold_node_map() { pthread_rwlock_rdlock(&this->_mutex_node_map); }
+	void release_node_map() { pthread_rwlock_unlock(&this->_mutex_node_map); }
+	bool get_own_assignment_held(role& r, state& st, int& partition);
 	// true when this node's copy is being rebuilt, so a forward carrying
 	// another history is expected to be refused: own assignment is a slave in
 	// state_prepare, or (backstop) the storage reports a parked / in-flight

@@ -409,6 +409,44 @@ spec:
                         back-log; the kernel also caps it at
                         net.core.somaxconn). Startup-only: it takes effect
                         when the pod restarts; a SIGHUP does not change it.
+                    snapshotAttachPin:
+                      type: boolean
+                      description: >-
+                        Concurrent seed, serving side (docs/design-concurrent-seed.md
+                        §8; flared rocksdb-snapshot-attach-pin; default true; dynamic).
+                        true: a snapshot serve whose receiver offers a seed token pins
+                        file deletions only until the receiver's WAL reader is served
+                        its first slice (or seedAttachTimeoutMs). false = every serve
+                        keeps the whole-serve pin: the rollback. Needs a flared of the
+                        release that has the key (an earlier one rejects it).
+                    snapshotServeSlotsInCluster:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      maximum: 16
+                      description: >-
+                        Snapshot serves to in-cluster peers that may run at once, a
+                        class of its own (flared rocksdb-snapshot-serve-slots-in-cluster;
+                        default 1; dynamic). A further one is answered busy.
+                    snapshotServeSlotsExternal:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      maximum: 16
+                      description: >-
+                        Snapshot serves to external followers that may run at once, a
+                        class of its own next to the in-cluster slots (flared
+                        rocksdb-snapshot-serve-slots-external; default 1; dynamic).
+                    seedAttachTimeoutMs:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      maximum: 600000
+                      description: >-
+                        Longest the attach pin is held while the receiver's WAL reader
+                        has not been served its first slice from the checkpoint
+                        sequence (flared seed-attach-timeout-ms; default 120000;
+                        dynamic). After it the pin is released and the serve goes on.
                     readUnavailableError:
                       type: boolean
                       description: >-

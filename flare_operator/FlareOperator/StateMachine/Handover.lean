@@ -1238,6 +1238,40 @@ def drainHeldKeys (l : Ledger) (cfg : Config := {}) : List String :=
   (l.entries.filter fun e => e.phase == .requested || e.phase.oldIsDown || e.phase == .promoting
       || drainRetained cfg e).map (·.oldMaster)
 
+/-- A handover still `requested` that has sent no map (`v1` unset) and whose old master is no longer the
+    Active master of its partition in the map `isMaster` reads (re-registered as
+    a slave, drained to a proxy, removed): nothing is left to hand over, so the
+    failover decides. The pod list the handover started from can be older than
+    the map: a replaced pod can register again during the same pass
+    (51726108162, node-ops-placement-spread 4: the old pod was still read
+    Terminating, the map already named it a slave, and the successor held on a
+    free node let the failover seat the copy beside the other master).
+
+    `requested` alone does not mean that no map was sent: `restartAfterDemote`
+    (the old master terminating, so no V1') goes back to `requested` with V1
+    out and keeps `v1`; there the map names the old master master/down because
+    this handover demoted it (E2E 52367042204 S8 / S9 / S10: the entry was
+    dropped and the one-map drain took the master). `v1` is the record, kept in
+    the ledger across leaders. `attempt` is not: a retry after V1' is a new
+    entry with `v1` unset, its old master the Active master again, so the rule
+    above applies to it too. -/
+def requestedOldNotMaster (e : Entry) (isMaster : String → Nat → Bool) : Bool :=
+  e.phase == .requested && e.v1.isNone && !isMaster e.oldMaster e.partition
+
+/-- `isMaster` read from a map: the key is the Active master of the partition. -/
+def activeMasterIn (s : FlareClusterState) (key : String) (partition : Nat) : Bool :=
+  (s.lookupNode key).any fun n =>
+    n.role == FlareRole.Master && n.state == FlareState.Active && n.partition == Int.ofNat partition
+
+/-- The successors `blockedKeys` holds only for a handover that
+    `requestedOldNotMaster` makes moot: the failover may take them this pass.
+    A key another entry still holds (blocked, drain-held) stays held. -/
+def staleRequestedSuccessors (l : Ledger) (cfg : Config) (isMaster : String → Nat → Bool)
+    : List String :=
+  let (stale, live) := l.entries.partition fun e => requestedOldNotMaster e isMaster
+  let stillHeld := blockedKeys { l with entries := live } ++ drainHeldKeys l cfg
+  ((stale.map (·.successor)).filter (!stillHeld.contains ·)).eraseDups
+
 /-- Old masters a running handover owns: the plain drain path leaves them. -/
 def ownedMasters (l : Ledger) : List String :=
   (l.entries.filter fun e => e.phase != .done && !(e.phase == .aborted && e.v1.isNone)).map (·.oldMaster)

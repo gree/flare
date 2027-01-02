@@ -596,6 +596,10 @@ initialize rollingHandoverRef : IO.Ref (List (String × String)) ← IO.mkRef []
     in `requested` logs it when it changes, not on every tick (review of
     644b3b8). -/
 initialize handoverHeldLogRef : IO.Ref (List (Nat × String)) ← IO.mkRef []
+/-- The keys of this pass's held list that only the handover ledger holds (not
+    a replica repair or a cordon move): the FSM read releases those of them a
+    `requested` handover no longer needs (`Handover.staleRequestedSuccessors`). -/
+initialize handoverOnlyHeldRef : IO.Ref (List String) ← IO.mkRef []
 /-- the successor prewarms of planned handovers still in `requested`: (partition, successor, monotonic ms the
     `prewarm start` was issued; none = nothing (more) to wait for: refused, unreadable, finished or timed out).
     Dropped when the entry leaves `requested` or changes successor. Per process: a restarted operator asks

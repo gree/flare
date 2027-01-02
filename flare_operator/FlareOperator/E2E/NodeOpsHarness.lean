@@ -459,6 +459,12 @@ def startDrain (node : String) (timeoutSec : Nat) : IO String := do
     s!"(kubectl drain {node} --ignore-daemonsets --delete-emptydir-data --timeout={timeoutSec}s > {stem}.out 2>&1; echo $? > {stem}.rc) >/dev/null 2>&1 &"] }
   return stem
 
+/-- Stop the background `kubectl drain` of `node` (the trailing space keeps `worker` from matching
+    `worker2`). A drain left running keeps retrying its evictions: once the node is uncordoned the
+    node guard allows them, and the pod is replaced (a new UID) behind the test's back. -/
+def stopDrain (node : String) : IO Unit :=
+  discard <| IO.Process.output { cmd := "pkill", args := #["-TERM", "-f", s!"kubectl drain {node} "] }
+
 /-- `some (exit code, output)` once the drain finished. -/
 def drainResult (stem : String) : IO (Option (String × String)) := do
   try

@@ -471,6 +471,11 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 			// automatic retry); in_flight = a staged copy / catch-up / switch
 			// running now; serving = a snapshot is being served from here
 			_send_stat("rebuild_parked"                     , rdb->is_rebuild_parked() ? 1 : 0);
+			// the redundant-copy grant binds to this attempt; awaiting = flared
+			// holds its first capacity check for the operator's verdict
+			_send_stat("rebuild_attempt"                    , static_cast<long long>(rdb->get_rebuild_attempt()));
+			_send_stat("rebuild_awaiting_verdict"           , rdb->is_awaiting_verdict() ? 1 : 0);
+			_send_stat("rebuild_discard_grant_pending"      , rdb->has_discard_grant() ? 1 : 0);
 			{
 				// measured peaks (reserve sizing): receiver = the last staged
 				// rebuild, source = the last serve (snapshot or dump)
@@ -505,6 +510,39 @@ int op_stats::_send_stats(thread_pool* req_tp, thread_pool* other_tp, storage* s
 				_send_stat("rocksdb_bulk_chain"                 , flat.empty() ? string("-") : flat);
 			}
 			_send_stat("rocksdb_snapshot_serving"           , rdb->is_snapshot_serving() ? 1 : 0);
+			{
+				// concurrent seed, serving side (docs/design-concurrent-seed.md §4, §8)
+				storage_rocksdb::seed_serve_stats ss;
+				rdb->get_seed_serve_stats(ss);
+				_send_stat("snapshot_serve_pin_seconds"             , ss.pin_seconds);
+				_send_stat("snapshot_serve_pins_held"               , ss.pins_held);
+				_send_stat("snapshot_serve_slot_busy_total.in_cluster", ss.slot_busy[0]);
+				_send_stat("snapshot_serve_slot_busy_total.external"  , ss.slot_busy[1]);
+				_send_stat("snapshot_serve_space_busy_total"        , ss.space_busy);
+				_send_stat("snapshot_serve_serving.in_cluster"      , ss.serving[0]);
+				_send_stat("snapshot_serve_serving.external"        , ss.serving[1]);
+				_send_stat("seed_attach_open"                       , ss.attach_open);
+				_send_stat("seed_attach_timeout_total"              , ss.attach_timeouts);
+				_send_stat("seed_reader_slices_total"               , ss.reader_slices);
+				_send_stat("seed_reader_batches_total"              , ss.reader_batches);
+				_send_stat("seed_reader_bytes_total"                , ss.reader_bytes);
+				_send_stat("seed_reader_attached_total"             , ss.reader_attached);
+				_send_stat("seed_reader_unknown_total"              , ss.reader_unknown);
+			}
+			{
+				// concurrent seed, receiving side of the in-cluster rebuild (design §8): the WAL spool, the reader's lag, the
+				// attempts that ended without a proven handoff by reason. Only while a reader runs or an attempt has ended.
+				storage_rocksdb::seed_receive_stats rs;
+				rdb->get_seed_receive_stats(rs);
+				if (rs.active || !rs.aborted.empty()) {
+					_send_stat("seed_spool_bytes"                   , static_cast<long long>(rs.spool_bytes));
+					_send_stat("seed_reader_lag_seconds"            , static_cast<long long>(rs.reader_lag_seconds));
+					for (std::map<std::string, uint64_t>::const_iterator it = rs.aborted.begin(); it != rs.aborted.end(); ++it) {
+						const string k = string("seed_aborted_total.") + it->first;
+						_send_stat(k.c_str(), static_cast<long long>(it->second));
+					}
+				}
+			}
 			{
 				uint64_t cs = 0, cr = 0, ca = 0;
 				string cl;

@@ -923,7 +923,8 @@ Master side of the concurrent seed (`docs/design-concurrent-seed.md` §4). A rec
 (`repl_snapshot <bwlimit> seed <token>`) is served with the **attach pin**: file deletions are held from before the checkpoint
 until the receiver's WAL reader has been served its first slice from the checkpoint sequence (`repl_sync_wal ... seed <token>`
 with `lsn == cp_seq`), or `seed-attach-timeout-ms`, or the serve ends, whichever is first; released exactly once. A request without a
-token (an older receiver, the push, `capture`) keeps the **whole-serve pin** as before. No receiver sends the token in this release.
+token (an older receiver, the push, `capture`) keeps the **whole-serve pin** as before. Receivers of this release send the
+token: an in-cluster rebuild ([its reader](#rebuild-seed-spool)) and an external standby ([its seed](#standby-seed-spool)).
 
 | option (ini / extra.conf, dynamic) | default | meaning |
 |---|---|---|
@@ -957,9 +958,12 @@ successor that cannot be asked does not delay V1. There is no switch to turn it 
 
 ## A replica's rebuild parked on `no_space` (tmpfs) {#rebuild-no-space}
 
-**What you see.** The operator now handles the usual case itself. You see:
+**What you see.** The operator now handles the usual case itself. Normally it
+does so before the rebuild receives anything, so nothing parks: a rebuilding
+replica that holds keys waits up to 30 s (`FLARE_REBUILD_VERDICT_WAIT_SEC`) for
+the verdict (`REDUNDANT COPY WAITING: …` while a reason may still pass). You see:
 
-- **The operator log:** `REDUNDANT COPY DISCARD GRANTED: <pod key> (pod UID …, copy …, node map version …)`.
+- **The operator log:** `REDUNDANT COPY DISCARD GRANTED before the first rebuild: <pod key> (…)`, or for a rebuild that had already parked `REDUNDANT COPY DISCARD GRANTED (parked for room): <pod key> (…)`.
 - **Its flared log:** `REDUNDANT COPY DISCARDED on the operator's word: copy <id> …; the rebuild starts into the room it freed`.
 - **Then** the pod rebuilds from the master and becomes `1/1`. Stats
   `rebuild_redundant_discards` is 1 on that pod. `rocksdb_copy_discarded` is 1
@@ -998,12 +1002,13 @@ signs:
   rebuilt from a master that then handed over, for example the replica the
   rolling update replaced first. History continuation is off, so the new
   master's history starts anew and the replica cannot follow it.
-- A rebuild receives the new copy beside the old one, so it needs room for
-  the copy and the reserve. On tmpfs that is memory, and room for two copies is
+- A rebuild that keeps the old copy receives the new one beside it, so it
+  needs room for the copy and the reserve. On tmpfs that is memory, and room for two copies is
   usually not there. On pf-dev, 2026-11-10: it needed 7.43 GB (copy 5.02 GB +
   reserve 2.42 GB) with 3.38 GB free in an 8 GiB tmpfs.
 - flared never discards a copy on its own (it sees only itself). The operator
-  tells it when the copy is redundant: the partition has a master and at least
+  tells it when the copy is redundant (before the first rebuild attempt,
+  whatever the room): the partition has a master and at least
   one other Active slave of the master's history on another Pod
   ([spec](spec.md)). If that is not so, or the operator's switch is off, the
   rebuild parks and stays parked. A resume checks the space again and parks
@@ -1528,7 +1533,10 @@ catch-up to L1, the verify, the seal and the switch (docs/design-concurrent-seed
   The serial seed needs the master's WAL retention to cover the whole transfer.
 * options (dynamic, every node): `seed-concurrent-wal = auto|off`, `seed-wal-spool-max-bytes` (0 = auto: min(free - files - 1 GiB,
   25 % of the device, 256 GiB); a RAM-backed data dir: a tenth of the memory room), `seed-spool-max-lag-s` (120),
-  `seed-wal-reader-max-bps` (64 MiB/s).
+  `seed-wal-reader-max-bps` (64 MiB/s). These are flared options with **no CR
+  or chart field**, and the operator writes `extra.conf` from the CR, so a line
+  added by hand is lost at its next write. To stop the concurrent seed from the
+  CR, use `snapshotAttachPin: false` on the serving side.
 * every way an attempt ends removes the spool (`rebuild-spool-*` in the data dir; a process start removes what a crashed one
   left). The live copy is never touched before the switch, as before. A failed attempt is retried with a new checkpoint (the
   serial dump is NOT the fallback for a reader that failed).
@@ -1590,7 +1598,8 @@ A directory that does not continue for any
 other reason is a finding: keep the directory, do not reset, report it with
 `STANDBY_STATE`, `STANDBY_HOLD` and the journal.
 
-**Downgrade.** Going back to an older release (rc81 or earlier) after the new one
+**Downgrade.** For rc83 back to rc82, see
+[Going back from rc83 to rc82](#rollback-rc82). Going back to an older release (rc81 or earlier) after the new one
 has run is **not supported on the same directory**: the old release does not know
 the keys and column families of the new one (table above). Downgrade means a new
 seed: stop the follower, move the data directory aside (keep it until the new copy

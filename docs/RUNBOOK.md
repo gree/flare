@@ -2120,8 +2120,39 @@ server (`Forbidden: updates to statefulset spec …`). Volumes cannot shrink.
      -p '{"spec":{"resources":{"requests":{"storage":"<size>"}}}}'
    ```
 
-   Wait until `.status.capacity.storage` shows the new size and `df` in the pod
-   agrees. Whether the file system grows while mounted depends on the CSI driver.
+   Whether the file system grows while mounted depends on the CSI driver
+   (online expansion). Look at the claim:
+
+   ```bash
+   kubectl -n <ns> get pvc data-<cluster>-nodes-<n> \
+     -o jsonpath='{.status.capacity.storage}{" "}{.status.conditions}{"\n"}'
+   kubectl -n <ns> describe pvc data-<cluster>-nodes-<n>   # Events
+   ```
+
+   - `.status.capacity.storage` shows the new size and `df` on the data dir in
+     the pod agrees: done for this claim.
+   - The condition `FileSystemResizePending` (or an Event saying the file
+     system is resized when a pod mounts it): the driver grows the file system
+     only when the volume is mounted again, so waiting does not finish it. Grow
+     every claim first, then restart the pods with the operator's rolling, one at
+     a time, replicas first and a master last through the ordered handover
+     ([upgrading](#upgrading)):
+
+     ```bash
+     kubectl -n <ns> rollout restart statefulset/<cluster>-nodes
+     kubectl -n <ns> logs deploy/<release>-flare-operator | grep 'ROLLING:'
+     ```
+
+     After each replaced pod, before the next is replaced (rolling waits for
+     this by itself; check it anyway): the pod is `1/1`, its partition's copies
+     are Active and caught up, and `df` shows the new size. Do not delete all
+     pods at once and do not delete a claim: neither is needed.
+   - The claim shows `Resizing` or a `VolumeResizeFailed` Event: the driver or
+     the storage backend is still working or refused; read the Event before
+     going on.
+
+   Step 3 below deletes only the StatefulSet object and keeps the pods: it does
+   **not** remount a volume and does not finish a pending file-system resize.
 3. Update the template, so that new claims (a scale-out, a
    [reseed](#cordon-move)) get the new size too. Delete **only** the
    StatefulSet object, then upgrade:
@@ -3106,7 +3137,11 @@ rule (a toleration, an affinity).
 `priorityClassName` for flared pods.** The top-level `nodeSelector` / `affinity`
 / `tolerations` values are for the operator pod. Add flared's rules with your
 own overlay (kustomize or a post-renderer) on the StatefulSet
-`<cluster>-nodes`, for example:
+`<cluster>-nodes`.
+
+**Only when the StatefulSet has no `affinity` yet** (in the manifest rendered
+with your current overlay, `.spec.template.spec.affinity` of the StatefulSet is
+absent), an `add` like this is enough:
 
 ```yaml
 # kustomization.yaml
@@ -3122,6 +3157,35 @@ patches:
             - matchExpressions:
               - {key: <pool label>, operator: In, values: [<old pool>, <new pool>]}
 ```
+
+**When an `affinity` is already there** (your overlay already pins a pool, or
+sets `podAntiAffinity` or other node rules), do not use that `add`: a JSON
+Patch `add` on an existing member replaces its whole value (RFC 6902 §4.1), so
+every other rule under `affinity` would be dropped. Edit the overlay that sets
+it instead and change only the pool expression:
+
+- keep `podAntiAffinity`, `podAffinity` and every other `matchExpressions`
+  entry as they are;
+- change the pool entry's `values` in **every** `nodeSelectorTerms` term
+  (`[<old pool>]` → `[<old pool>, <new pool>]`). Do not add a new term for the
+  new pool: terms are ORed, so a term with only the pool entry drops the other
+  node rules for pods placed through it.
+- Before applying, render and compare with what runs now: the StatefulSet's
+  diff must show only the pool `values` changed (`kubectl diff`, or the Argo CD
+  diff, the same).
+
+```bash
+# render with the same values and overlay / post-renderer the release uses
+helm template <release> ./helm/flare-operator -n <ns> -f <values.yaml> \
+  --post-renderer <your renderer> > new.yaml      # or: kustomize build --enable-helm <overlay dir>
+kubectl -n <ns> get sts <cluster>-nodes -o yaml > live.yaml
+# compare .spec.template.spec.affinity of the StatefulSet in the two files
+```
+
+The overlay is part of the release from then on: **every later `helm upgrade`
+(including the StatefulSet re-creation in [#resize](#resize)) must run with the
+same overlay or post-renderer**. Without it the rendered StatefulSet loses the
+rules, and the template change rolls every pod again.
 
 **The new pool.**
 
@@ -3202,9 +3266,31 @@ verified for a pool change, so size the new pool first.
 
 **Stop or go back.**
 
-- Pause: cordon no further node. Pods not yet moved keep serving.
+- Pause: cordoning no further node is **not** a pause. The operator starts the
+  next move by itself from any node that is still cordoned (another flared pod
+  on the same node, or the other old nodes when you cordoned them all). To
+  pause:
+  1. Uncordon every cordoned node whose flared pods have not been moved yet
+     (`kubectl uncordon <node>`). Leave cordoned only the node of the running
+     move, if you want that move to finish.
+  2. The running move: before `released`, the uncordon of its node cancels it
+     (`cancelled`; see Uncordon under [cordon moves](#cordon-move) and the
+     phase table); from `released` on it completes whatever you do. Find it and
+     its phase:
+
+     ```bash
+     kubectl -n <ns> get flarecluster <name> -o jsonpath='{.status.nodeMoves}'
+     ```
+
+  3. Check that no new move starts: once the running one is `done` or
+     `cancelled`, `status.nodeMoves` has no unfinished move, and no cordoned
+     node (`kubectl get nodes`) still carries a flared pod
+     (`kubectl get pods -l app=flare -o wide`). Pods not yet moved keep serving.
+
+  To go on, cordon again.
 - Cancel the running move: `kubectl uncordon <node>`, before it is `released`.
-  After that it completes, and the pod may return to the uncordoned node.
+  After that it completes, and the pod may return to the uncordoned node. Nodes
+  still cordoned go on starting their moves (see Pause).
 - Move back: uncordon the old nodes, cordon the new ones, same procedure.
 
 **Before you delete the old pool.**

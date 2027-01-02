@@ -2072,6 +2072,74 @@ At the bound, forwards are dropped and counted in `proxy_write_dropped`, and
 the follower repairs them from the WAL. That repair needs WAL retention, so
 `walSizeLimitMb` must cover the backlog.
 
+## Growing memory and disk {#resize}
+
+Change the values, not the live objects. A pod template change is applied by
+the operator's rolling: one pod at a time, masters last through the handover
+([node guard](#node-guard)). Before you start: every pod `1/1`, `ROLLING:` idle,
+no cordon move, no [parked rebuild](#rebuild-no-space), a recent backup.
+
+**A node must have room for the new requests.** There is no surge pod: the old
+pod is deleted first, then the new one needs its requests on some node. If none
+has them it stays Pending and rolling stops there, with that partition one copy
+short. See [pool mismatch](#pool-mismatch). If the nodes are too small, move to
+a [larger node pool](#node-pool) first.
+
+**Memory.** Raise `cluster.resources.requests` / `limits`. Size the limit by
+[#sizing](#sizing). The scheduler and the cordon move look at **requests only**,
+not the limit or `tmpfs.sizeLimit`. A request far below real use lets pods be
+placed on a node that cannot hold them.
+
+RocksDB budgets (`blockCacheSizeMb`, `writeBufferSizeMb`,
+`maxWriteBufferNumber`) are startup-only and need the memory first. Raise the
+limit and let rolling finish. Then change `spec.rocksdb`, wait for the new
+`extra.conf` to reach the pods, and `kubectl rollout restart
+statefulset/<cluster>-nodes -n <ns>` (rolling again).
+
+**tmpfs.** Raise `cluster.tmpfs.sizeLimit` together with the memory limit (and
+requests) in one upgrade. The chart warns when floor + `sizeLimit` does not fit
+the limit. Keep `walSizeLimitMb` in proportion.
+
+- Every replaced pod comes back with an **empty** tmpfs and copies its partition
+  again. While it does, the partition has one copy fewer.
+- Time, roughly: pods × (the [preStop drain](#graceful-delete-proxy-first) + the
+  start + the copy). A copy takes about `2 × copy size ÷ snapshotBwlimit`
+  ([#snapshot-read-limit](#snapshot-read-limit)). Time the first pod and
+  multiply.
+
+**PV.** A StatefulSet's `volumeClaimTemplates` cannot be changed. A
+`helm upgrade` with only a new `cluster.persistence.size` is refused by the API
+server (`Forbidden: updates to statefulset spec …`). Volumes cannot shrink.
+
+1. The claims' StorageClass must have `allowVolumeExpansion: true`.
+2. Grow each claim:
+
+   ```bash
+   kubectl -n <ns> patch pvc data-<cluster>-nodes-<n> --type=merge \
+     -p '{"spec":{"resources":{"requests":{"storage":"<size>"}}}}'
+   ```
+
+   Wait until `.status.capacity.storage` shows the new size and `df` in the pod
+   agrees. Whether the file system grows while mounted depends on the CSI driver.
+3. Update the template, so that new claims (a scale-out, a
+   [reseed](#cordon-move)) get the new size too. Delete **only** the
+   StatefulSet object, then upgrade:
+
+   ```bash
+   kubectl -n <ns> delete statefulset <cluster>-nodes --cascade=orphan   # pods and claims stay; the guard allows it
+   helm upgrade <release> ./helm/flare-operator -n <ns> --reset-then-reuse-values \
+     --set cluster.persistence.size=<size>                               # creates it again
+   ```
+
+   Never delete it without `--cascade=orphan`. Do the two commands together: a
+   pod deleted in between is not recreated. Afterwards check
+   `kubectl get pods` and the `ROLLING:` log; if the recreated StatefulSet has a
+   new update revision, the operator replaces the pods one at a time, on their
+   existing claims.
+
+Not verified: no E2E grows a PV or changes `tmpfs.sizeLimit` or the memory limit
+on a live cluster, and step 3 has not been run by a test.
+
 ## Scaling
 
 - Scale OUT (more partitions/replicas): edit the FlareCluster spec;

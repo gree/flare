@@ -27,6 +27,8 @@ helm upgrade flare ./helm/flare-operator -n flare-system -f <values.yaml> \
 # CRDs upgrade in-band because crds.install defaults to true.
 ```
 
+From rc82, read [From rc82 to rc83](#upgrade-rc82-rc83) first.
+
 **Do not use `--reuse-values` for the first upgrade from rc68 or older.** It
 builds on the old release's values and ignores the new chart's defaults. The
 values added since rc68 (`nodeGuard`, `nodeReplacement`, `legacyMasterSwitch`)
@@ -160,6 +162,87 @@ enough, the chart renders `spec.rocksdb` with `toYaml` and keeps the key),
 then drop the patch once the new CRD is in. Check the PR's diff report for
 the instance before merging (pf-dev PR moc2-k8s#9362).
 
+### From rc82 to rc83 {#upgrade-rc82-rc83}
+
+**Before you start.**
+
+- Every flared pod is `1/1`, the last `ROLLING:` line is `idle (…)` (or there is
+  none), no `HANDOVER` is running, and `status.nodeMoves` has no move other than
+  `done` / `cancelled`.
+- **No rebuild is parked** (`flare_node_rebuild_parked` is 0 on every pod). The
+  rc83 operator grants a copy discard only to a flared that reports its rebuild
+  attempt, and an rc82 flared does not. A parked rc82 replica is then only
+  resumed without a discard. It stays not Ready, and rolling waits for it.
+  Replace it as in [A rebuild parked on `no_space`](#rebuild-no-space), step 2.
+  The same applies if an rc82 replica parks during the upgrade. (Read from the
+  code; no test covers this pair.)
+- Do **not** add the new `cluster.rocksdb` keys (below) in this upgrade. An rc82
+  flared rejects a config file with an unknown key: a reload fails and a restart
+  does not start.
+- Take a backup (docs/BACKUP_RESTORE.md).
+
+**What changes in behaviour.**
+
+- **A redundant copy is discarded before the rebuild, not only when it parks.**
+  On by default. rc82 discarded a copy only for a rebuild parked on `no_space`.
+  In rc83 a rebuilding replica that holds keys waits up to 30 s for the
+  operator's verdict. If the partition has a master and another Active replica
+  of the master's history, its copy is wiped **before** the new one arrives
+  (`REDUNDANT COPY DISCARD GRANTED before the first rebuild: …`). The rebuild
+  then needs room for one copy plus the reserve. If the rebuild fails after
+  that, this replica is empty until a later attempt succeeds. Turn it off with
+  `FLARE_OPERATOR_REDUNDANT_COPY_DISCARD=off` in the operator's `env`. It needs
+  `FLARE_POD_UID` on the flared pods; the rc82 chart already sets it, an older
+  chart does not. Details: [#rebuild-no-space](#rebuild-no-space).
+- **Concurrent seed.** A full copy now reads the master's WAL while the snapshot
+  arrives. Both ends must run rc83: master and rebuilding replica in the
+  cluster, master and standby outside it. Any other pair copies serially, as
+  before ([the table](#standby-seed-switches)). An rc82 standby with an rc83
+  master keeps the whole-serve pin.
+- **The operator's lease keeper.** rc83 fixes a fault of the rc82 one: after
+  many hours of renewals the leader could lose the Lease or crash.
+
+**What is new in the CR and the chart.**
+
+| item | default | note |
+|---|---|---|
+| `spec.rocksdb.snapshotAttachPin`, `snapshotServeSlotsInCluster`, `snapshotServeSlotsExternal`, `seedAttachTimeoutMs` | unset (flared: on, 1, 1, 120000) | new CRD fields. Set them only after every pod runs rc83 ([#standby-seed-switches](#standby-seed-switches)) |
+| `nodeReplacement.reserveCapacity.*` | off | [capacity reservation](#cordon-reservation). On, it also creates the PriorityClass `flare-reservation` (cluster-scoped) |
+| `monitoring.prometheusRule.concurrentSeed.enabled` | off | the concurrent seed alerts |
+| ClusterRole | always | adds `pods` `create`, `priorityclasses` `get`, `controllerrevisions` `get`. With `rbac.create=false`, add them yourself |
+
+**Order.**
+
+1. Multi-cluster layout only: upgrade `flare-crds` first ([above](#upgrading)).
+2. `helm upgrade` with the rc83 chart and both image tags (`0.1.0-rc83`). The
+   chart brings the CRD and the ClusterRole, so upgrade it, not only the images.
+   The operator Deployment rolls; the operator then replaces the flared pods one
+   at a time, masters last.
+3. Check (below).
+4. External standbys, one host at a time
+   ([#standby-upgrade](#standby-upgrade)).
+5. Only then, if wanted, set the new `cluster.rocksdb` keys.
+
+**Check.**
+
+```bash
+kubectl -n <ns> logs deploy/<release>-flare-operator | grep -E 'ROLLING:|REDUNDANT COPY'
+kubectl -n <ns> get pods -l app=flare -L controller-revision-hash \
+  -o custom-columns=NAME:.metadata.name,READY:.status.containerStatuses[0].ready,IMAGE:.spec.containers[0].image
+kubectl -n <ns> get flarecluster <name> -o jsonpath='{.status.conditions}'
+```
+
+Done: `ROLLING: idle (every pod is on the update revision)`, every pod Ready on
+the rc83 image. On PVC a rolling upgrade usually catches replicas up from the
+WAL and takes no full copy, so the seed counters may stay 0. After a full copy
+between two rc83 pods the master's `seed_reader_attached_total` has risen.
+
+**What is tested.** E2E `prev-rollback` R1 raises the operator, then the flared
+image, from rc82 under write load (PVC, 1 partition, 3 copies, images set with
+`kubectl`). `wal-standby-upgrade` upgrades a following standby;
+`wal-standby-seed-old-master` / `-old-standby` run the mixed seed pairs. Not
+verified: an rc82 → rc83 upgrade through `helm upgrade`, or on tmpfs.
+
 ### Rolling a release back {#rollback}
 
 **A `helm rollback` to rc68 or older is not loss-free.** The rc68 chart has
@@ -200,6 +283,74 @@ combination is not exercised by a test.
 The node map format is unchanged since rc68. For an operator older than the
 history record, see
 [Rolling the operator back past the history record](#history-record).
+
+### Going back from rc83 to rc82 {#rollback-rc82}
+
+Do the checks of [Rolling a release back](#rollback) first. Also wait until no
+replica is rebuilding.
+
+**Take these out while everything is still rc83.**
+
+1. **Remove** `snapshotAttachPin`, `snapshotServeSlotsInCluster`,
+   `snapshotServeSlotsExternal` and `seedAttachTimeoutMs` from
+   `cluster.rocksdb` / `spec.rocksdb`. Removing is required:
+   `snapshotAttachPin: false` still writes a key, and **an rc82 flared does not
+   start with a key it does not know.** Check that no `rocksdb-snapshot-attach-pin`,
+   `rocksdb-snapshot-serve-slots-*` or `seed-*` line is left, hand-added ones too:
+
+   ```bash
+   kubectl -n <ns> get configmap <cluster>-config -o jsonpath='{.data.extra\.conf}'
+   ```
+
+2. Set `nodeReplacement.reserveCapacity.enabled: false` and wait until
+   `kubectl get pods -n <ns> -l flare.gree.net/reservation` is empty. An rc82
+   operator never sees these pods.
+
+`snapshotAttachPin: false` and `seed-concurrent-wal = off` are for a problem
+with the concurrent seed **while you stay on rc83**
+([#standby-seed-switches](#standby-seed-switches)). They are not a step of this
+rollback.
+
+**Roll back.** Keep the rc83 chart and CRDs and put back both image tags. This
+is closest to what is tested:
+
+```bash
+helm upgrade <release> ./helm/flare-operator -n <ns> --reset-then-reuse-values \
+  --set image.tag=0.1.0-rc82 --set cluster.image.tag=0.1.0-rc82
+```
+
+The rc82 operator replaces the flared pods one at a time. A `helm rollback` to
+the rc82 chart also removes the new CRD fields and RBAC; it is not tested.
+
+**What rc82 does with what rc83 left.**
+
+- `copy.discarded` (a discard that was cut short): rc82 knows the marker. It
+  finishes the wipe at start, and the copy is not promotable until a verified
+  copy is switched in. Do not delete the file.
+- Redundant discard: back to parked rebuilds only. An rc83 flared that still
+  waits for a verdict gets none from the rc82 operator and goes on after 30 s.
+- `rebuild-spool-*` directories: rc83 removes them when an attempt ends and at
+  process start. rc82 does not know them. One left on a PVC by an rc83 flared
+  that was killed mid-rebuild stays and uses disk.
+- Serves: an rc82 master keeps the whole-serve pin. An rc83 standby with rc82
+  masters copies serially; it may stay on rc83.
+
+**Taking an external standby back to rc82 too** (only if needed; not tested in
+place). First check `STANDBY_STATE` of every partition: `phase following` and
+**no `spool` line** (an rc82 standby cannot read a state file with that line).
+Remove `seed_concurrent_wal`, `seed_spool_dir`, `seed_spool_max_bytes`,
+`seed_spool_max_lag_s` and `seed_reader_max_bps` from `standby.conf`: an rc82
+standby does not start with a key it does not know.
+
+**What is tested.** E2E `prev-rollback` R2: after the upgrade and one full copy
+by concurrent seed, the operator and flared images go back to rc82 under write
+load; every acknowledged write is on every copy, the copies are equal, no
+reserved key shows and no flared restarts (PVC, 1 partition, 3 copies).
+`prev-rollback-standby-old` / `-new`: an rc82 standby with rc83 masters, and an
+rc83 standby with rc82 masters (follow, reconnect, planned handover). The suites
+take the tag from `FLARE_E2E_PREV_TAG` (default `0.1.0-rc82`). Not covered:
+tmpfs, several partitions, `helm rollback`, the new `rocksdb` keys, cordon
+moves or reservations, and an in-place downgrade of a standby.
 
 ## On-call overview {#on-call}
 
